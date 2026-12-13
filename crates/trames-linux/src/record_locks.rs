@@ -162,6 +162,36 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn maximum_byte_ofd_conflict_reports_eof_and_no_process_owner() {
+        let mut linux = Linux::new(0x8000);
+        let a = linux.vfs.open_at(AT_FDCWD, b"/locks", 0x42, 0o600).unwrap();
+        let b = linux.vfs.open_at(AT_FDCWD, b"/locks", 2, 0).unwrap();
+        let mut m = memory();
+        let mut request = flock(1, 0, i64::MAX, 1);
+        request[24..28].fill(0);
+        m.write_array(0x1000, request).unwrap();
+        let file = linux.vfs.record_file(a).unwrap();
+        control(&file, 37, 0x1000, &mut m).unwrap();
+        let mut epoch = FileEpoch::default();
+        let direct = crate::DirectSyscalls::new(linux.vfs.direct_descriptors())
+            .with_files(epoch.capture(&linux.vfs, true))
+            .with_lock_context(linux.vfs.record_lock_context(1));
+        for command in [5, 36] {
+            let mut query = flock(1, 0, 0, 0);
+            query[24..28].fill(0);
+            m.write_array(0x1000, query).unwrap();
+            assert_eq!(
+                direct.invoke_file(25, [b as u64, command, 0x1000, 0, 0, 0], &mut m),
+                Some(Ok(0))
+            );
+            let result = m.read_array::<32>(0x1000).unwrap();
+            assert_eq!(&result[8..16], &i64::MAX.to_le_bytes());
+            assert_eq!(&result[16..24], &[0; 8]);
+            assert_eq!(&result[24..28], &(-1i32).to_le_bytes());
+        }
+        epoch.finish();
+    }
+    #[test]
     fn owner_and_worker_share_flock_abi_access_errors_and_range_rules() {
         for (command, kind, whence, start, length, expected) in [
             (6, 1, 0, 4, 8, Ok(0)),
@@ -169,6 +199,8 @@ mod tests {
             (5, 1, 1, 0, 0, Ok(0)),
             (5, 2, 0, 0, 0, Err(Errno(22))),
             (6, 1, 0, -1, 0, Err(Errno(22))),
+            (6, 1, 0, -4, 1, Err(Errno(22))),
+            (6, 1, 2, i64::MAX - 23, -1, Err(Errno(75))),
             (6, 1, 0, i64::MAX, 2, Err(Errno(75))),
             (6, 1, 3, 0, 0, Err(Errno(22))),
             (6, 3, 0, 0, 0, Err(Errno(22))),

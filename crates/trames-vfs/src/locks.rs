@@ -3,41 +3,32 @@
 use super::*;
 use std::sync::Mutex;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RecordLock {
-    pub kind: u16,
-    pub start: u64,
-    pub end: u64,
-    pub owner: u64,
+use trames_kernel_files::locks::{Error, Ranges, Wait, WaitGraph};
+pub use trames_kernel_files::locks::{RecordLock, OFD_LOCK_OWNER};
+
+pub(super) fn errno(error: Error) -> Errno {
+    Errno(match error {
+        Error::Invalid => 22,
+        Error::Overflow => 75,
+        Error::Conflict => 11,
+        Error::NoLocks => 37,
+        Error::Deadlock => 35,
+    })
 }
 
-/// Only inode registration and process exit visit the registry. Ordinary lock
-/// queries/changes/close use the individual inode object, never this mutex.
+/// Only registration and process exit visit the registry. Ordinary lock
+/// queries, changes and close serialize on the individual inode.
 #[derive(Default)]
-pub(super) struct Registry(Mutex<RegistryEntries>, Mutex<WaitGraph>);
-type WaitGraph = BTreeMap<u32, Vec<std::sync::Weak<Waiting>>>;
-struct Waiting {
-    records: Arc<Records>,
-    requested: RecordLock,
-}
+pub(super) struct Registry(Mutex<RegistryEntries>, Mutex<WaitGraph<Arc<Records>>>);
 struct WaitRegistration {
-    registry: std::sync::Weak<Registry>,
-    edge: Arc<Waiting>,
+    registry: Arc<Registry>,
+    edge: Arc<Wait<Arc<Records>>>,
+    _file: SharedFd,
 }
 impl Drop for WaitRegistration {
     fn drop(&mut self) {
-        if let Some(registry) = self.registry.upgrade() {
-            let mut graph = registry.1.lock().unwrap();
-            let owner = self.edge.requested.owner as u32;
-            if let Some(edges) = graph.get_mut(&owner) {
-                edges.retain(|edge| {
-                    edge.strong_count() != 0
-                        && !std::ptr::eq(edge.as_ptr(), Arc::as_ptr(&self.edge))
-                });
-                if edges.is_empty() {
-                    graph.remove(&owner);
-                }
-            }
+        if self.edge.posix() {
+            self.registry.1.lock().unwrap().remove(&self.edge);
         }
     }
 }
@@ -54,35 +45,6 @@ impl Default for RegistryEntries {
     }
 }
 impl Registry {
-    fn wait(
-        self: &Arc<Self>,
-        records: Arc<Records>,
-        requested: RecordLock,
-    ) -> Result<Arc<WaitRegistration>> {
-        let mut graph = self.1.lock().unwrap();
-        let origin = requested.owner as u32;
-        let mut pending = records.holders(requested);
-        let mut seen = std::collections::BTreeSet::new();
-        while let Some(owner) = pending.pop() {
-            if owner == origin {
-                return Err(Errno(35));
-            }
-            if !seen.insert(owner) {
-                continue;
-            }
-            if let Some(edges) = graph.get(&owner) {
-                for edge in edges.iter().filter_map(std::sync::Weak::upgrade) {
-                    pending.extend(edge.records.holders(edge.requested));
-                }
-            }
-        }
-        let edge = Arc::new(Waiting { records, requested });
-        graph.entry(origin).or_default().push(Arc::downgrade(&edge));
-        Ok(Arc::new(WaitRegistration {
-            registry: Arc::downgrade(self),
-            edge,
-        }))
-    }
     fn create(&self) -> Arc<Records> {
         let records = Arc::new(Records::default());
         let mut all = self.0.lock().unwrap();
@@ -112,7 +74,7 @@ impl Registry {
 }
 #[derive(Default)]
 pub(super) struct Records(
-    Mutex<Vec<RecordLock>>,
+    Mutex<Ranges>,
     std::sync::OnceLock<Arc<readiness::Readiness>>,
 );
 impl Records {
@@ -122,101 +84,27 @@ impl Records {
         }
     }
     fn release(&self, owner: u64) {
-        let mut locks = self.0.lock().unwrap();
-        let before = locks.len();
-        locks.retain(|lock| lock.owner != owner);
-        let changed = before != locks.len();
-        drop(locks);
+        let changed = self.0.lock().unwrap().release(owner);
         if changed {
             self.notify();
         }
     }
-    fn holders(&self, requested: RecordLock) -> Vec<u32> {
-        self.0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|lock| conflicts(**lock, requested))
-            .filter_map(|lock| u32::try_from(lock.owner).ok())
-            .collect()
-    }
     pub(super) fn conflict(&self, requested: RecordLock) -> Option<RecordLock> {
-        conflict(&self.0.lock().unwrap(), requested)
+        self.0.lock().unwrap().conflict(requested)
     }
-    pub(super) fn set(&self, requested: RecordLock) -> Result<()> {
-        let mut locks = self.0.lock().unwrap();
-        // Conflict detection and commit are a single inode transaction. The
-        // old owner-only two-step algorithm cannot arbitrate concurrent CPUs.
-        if conflict(&locks, requested).is_some() {
-            return Err(Errno(11));
-        }
-        let releases = locks.iter().any(|old| {
-            old.owner == requested.owner
-                && old.start < requested.end
-                && requested.start < old.end
-                && (requested.kind == 2 || requested.kind == 0 && old.kind == 1)
-        });
-        let mut next = Vec::new();
-        for &lock in locks.iter() {
-            if lock.owner != requested.owner
-                || requested.start >= lock.end
-                || lock.start >= requested.end
-            {
-                next.push(lock);
-            } else {
-                if lock.start < requested.start {
-                    next.push(RecordLock {
-                        end: requested.start,
-                        ..lock
-                    });
-                }
-                if lock.end > requested.end {
-                    next.push(RecordLock {
-                        start: requested.end,
-                        ..lock
-                    });
-                }
-            }
-        }
-        if requested.kind != 2 {
-            next.push(requested);
-        }
-        next.sort_by_key(|l| (l.owner, l.kind, l.start));
-        let mut merged: Vec<RecordLock> = Vec::new();
-        for lock in next {
-            if let Some(last) = merged
-                .last_mut()
-                .filter(|l| l.owner == lock.owner && l.kind == lock.kind && l.end >= lock.start)
-            {
-                last.end = last.end.max(lock.end);
-            } else {
-                merged.push(lock);
-            }
-        }
-        if merged.len() > 1024 {
-            return Err(Errno(37));
-        }
-        *locks = merged;
-        drop(locks);
-        if releases {
+    fn update(
+        &self,
+        change: impl FnOnce(&mut Ranges) -> std::result::Result<bool, Error>,
+    ) -> Result<()> {
+        let wake = change(&mut self.0.lock().unwrap()).map_err(errno)?;
+        if wake {
             self.notify();
         }
         Ok(())
     }
-}
-fn conflict(locks: &[RecordLock], requested: RecordLock) -> Option<RecordLock> {
-    locks
-        .iter()
-        .filter(|lock| conflicts(**lock, requested))
-        .min_by_key(|lock| lock.start)
-        .copied()
-}
-fn conflicts(lock: RecordLock, requested: RecordLock) -> bool {
-    lock.owner != requested.owner
-        && requested.kind != 2
-        && (requested.kind == 1 || lock.kind == 1)
-        && requested.start < lock.end
-        && lock.start < requested.end
+    pub(super) fn set(&self, requested: RecordLock) -> Result<()> {
+        self.update(|ranges| ranges.set(requested))
+    }
 }
 
 pub(super) fn normalize(
@@ -226,39 +114,9 @@ pub(super) fn normalize(
     base: u64,
     owner: u32,
 ) -> Result<RecordLock> {
-    if kind > 2 {
-        return Err(Errno(22));
-    }
-    let mut low = base as i128 + start as i128;
-    let high = if length == 0 {
-        u64::MAX
-    } else {
-        let other = low + length as i128;
-        if length < 0 {
-            let previous = low;
-            low = other;
-            previous
-        } else {
-            other
-        }
-        .try_into()
-        .map_err(|_| Errno(75))?
-    };
-    if low < 0 {
-        return Err(Errno(22));
-    }
-    if low > i64::MAX as i128 || (high != u64::MAX && high - 1 > i64::MAX as u64) {
-        return Err(Errno(75));
-    }
-    Ok(RecordLock {
-        kind,
-        start: low as u64,
-        end: high,
-        owner: owner as u64,
-    })
+    RecordLock::normalize(kind, start, length, base, owner).map_err(errno)
 }
 
-pub const OFD_LOCK_OWNER: u64 = 1 << 63;
 pub(super) struct OfdOwner {
     records: Arc<Records>,
     owner: u64,
@@ -327,32 +185,41 @@ impl RecordLockRequest {
             .and_then(|r| u32::try_from(r.owner).ok())
     }
     pub fn wait(self) -> Result<RecordWait> {
-        let registration = (self.requested.owner & OFD_LOCK_OWNER == 0)
-            .then(|| self.registry.wait(self.records.clone(), self.requested))
-            .transpose()?;
-        Ok(RecordWait {
-            request: self,
-            _registration: registration,
-        })
+        let edge = Arc::new(Wait::new(self.records, self.requested));
+        if edge.posix() {
+            self.registry
+                .1
+                .lock()
+                .unwrap()
+                .register(&edge, |wait, holders| {
+                    wait.holders(&wait.resource.0.lock().unwrap(), holders);
+                })
+                .map_err(errno)?;
+        }
+        Ok(RecordWait(Arc::new(WaitRegistration {
+            registry: self.registry,
+            edge,
+            _file: self._file,
+        })))
     }
 }
-/// The accepted range, original OFD and optional POSIX deadlock edge. Waiting
-/// never reimports a guest flock structure or resolves its numeric FD again.
+/// Clones retain the same normalized request and completion state. Neither
+/// retry nor cancellation needs the numeric FD or the user's flock buffer.
 #[derive(Clone)]
-pub struct RecordWait {
-    request: RecordLockRequest,
-    _registration: Option<Arc<WaitRegistration>>,
-}
+pub struct RecordWait(Arc<WaitRegistration>);
 impl RecordWait {
     pub fn try_lock(&self) -> Result<()> {
-        self.request.try_lock()
+        let edge = &self.0.edge;
+        edge.resource.update(|ranges| edge.try_lock(ranges))
     }
     pub fn holder(&self) -> Option<u32> {
-        self.request.holder()
+        let edge = &self.0.edge;
+        edge.holder(&edge.resource.0.lock().unwrap())
     }
     pub fn subscribe(&self, signal: &Arc<IoSignal>) -> IoSubscription {
-        self.request
-            .records
+        self.0
+            .edge
+            .resource
             .1
             .get_or_init(Arc::default)
             .subscribe(signal)
@@ -416,9 +283,7 @@ impl RecordFile {
         Ok(self.records()?.conflict(requested))
     }
     fn writable(&self, requested: RecordLock) -> Result<()> {
-        let flags = self.flags();
-        if requested.kind == 0 && !fd_can_read(flags) || requested.kind == 1 && !fd_can_write(flags)
-        {
+        if !requested.permitted(self.flags()) {
             Err(Errno(9))
         } else {
             Ok(())
@@ -451,7 +316,7 @@ impl Vfs {
                 .open
                 .borrow()
                 .existing_record_locks()
-                .is_some_and(|records| Arc::ptr_eq(&records, &wait.request.records))
+                .is_some_and(|records| Arc::ptr_eq(&records, &wait.0.edge.resource))
         })
     }
     pub fn normalize_ofd_lock(
@@ -700,6 +565,18 @@ mod tests {
         child.close(other).ok();
     }
     #[test]
+    fn record_range_rejects_negative_start_before_computing_end() {
+        assert_eq!(normalize(1, -4, 1, 0, 1), Err(Errno(22)));
+    }
+    #[test]
+    fn record_range_validates_seek_base_before_backwards_length() {
+        assert_eq!(normalize(1, i64::MAX - 9, -1, 10, 1), Err(Errno(75)));
+    }
+    #[test]
+    fn record_range_at_the_last_byte_extends_through_eof() {
+        assert_eq!(normalize(1, i64::MAX, 1, 0, 1).unwrap().end, u64::MAX);
+    }
+    #[test]
     fn backward_ranges_readers_and_overflow_are_checked() {
         let mut v = Vfs::default();
         let fd = v.open_at(AT_FDCWD, b"/locks", 0x42, 0o600).unwrap();
@@ -735,6 +612,7 @@ mod tests {
                 .0
                 .lock()
                 .unwrap()
+                .as_slice()
                 .len(),
             1
         );
@@ -749,6 +627,7 @@ mod tests {
                 .0
                 .lock()
                 .unwrap()
+                .as_slice()
                 .len(),
             0
         );
@@ -805,7 +684,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        assert_eq!(records.0.lock().unwrap().len(), 2);
+        assert_eq!(records.0.lock().unwrap().as_slice().len(), 2);
     }
     #[test]
     fn ranges_split_merge_and_overflow_leave_existing_locks_intact() {
@@ -819,11 +698,11 @@ mod tests {
         records.set(lock(1, 0, 20)).unwrap();
         records.set(lock(2, 5, 10)).unwrap();
         assert_eq!(
-            *records.0.lock().unwrap(),
+            records.0.lock().unwrap().as_slice(),
             vec![lock(1, 0, 5), lock(1, 10, 20)]
         );
         records.set(lock(1, 5, 10)).unwrap();
-        assert_eq!(*records.0.lock().unwrap(), vec![lock(1, 0, 20)]);
+        assert_eq!(records.0.lock().unwrap().as_slice(), vec![lock(1, 0, 20)]);
         assert_eq!(normalize(1, i64::MIN, 0, 0, 1), Err(Errno(22)));
         assert_eq!(normalize(1, 0, 2, i64::MAX as u64, 1), Err(Errno(75)));
         assert_eq!(normalize(1, 4, -4, 0, 1).unwrap(), lock(1, 0, 4));
@@ -831,7 +710,7 @@ mod tests {
             normalize(1, i64::MAX, 0, 0, 1).unwrap(),
             lock(1, i64::MAX as u64, u64::MAX)
         );
-        assert_eq!(*records.0.lock().unwrap(), vec![lock(1, 0, 20)]);
+        assert_eq!(records.0.lock().unwrap().as_slice(), vec![lock(1, 0, 20)]);
     }
     #[test]
     fn shared_file_locks_release_on_any_process_alias_close_and_exit() {

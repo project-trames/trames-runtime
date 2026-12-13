@@ -2,10 +2,11 @@
 //! Inode-local flock arbitration; the actual OFD lease owns its lock lifetime.
 use super::*;
 use std::sync::Mutex;
+use trames_kernel_files::locks::{Flock, WholeFile};
 
 #[derive(Default)]
 pub(super) struct Whole {
-    owners: Mutex<BTreeMap<u64, u32>>,
+    owners: Mutex<WholeFile>,
     readiness: Arc<readiness::Readiness>,
 }
 pub(super) struct Owner {
@@ -14,12 +15,8 @@ pub(super) struct Owner {
     #[cfg(all(feature = "hostfs", unix))]
     native: Option<hostfs::native_wait::Flock>,
 }
-pub(super) fn validate(operation: u32) -> Result<u32> {
-    if operation & !15 != 0 || !matches!(operation & !4, 1 | 2 | 8) {
-        Err(Errno(22))
-    } else {
-        Ok(operation & !4)
-    }
+pub(super) fn validate(operation: u32) -> Result<Flock> {
+    Flock::parse(operation).map_err(locks::errno)
 }
 /// An accepted shared request owns its complete original OFD. Excluded owner
 /// controls retain their separate joined lease in Process.
@@ -85,30 +82,16 @@ impl Owner {
         #[cfg(all(feature = "hostfs", unix))]
         if let Some(native) = &self.native {
             let result = native.apply(operation);
-            if kind == 8 {
+            if kind == Flock::Unlock {
                 self.whole.readiness.notify_locked();
             }
             return result;
         }
-        let mut owners = self.whole.owners.lock().unwrap();
-        if owners.get(&self.id) == Some(&kind) {
-            return Ok(());
-        }
-        // Conversion releases the old lock even if the new kind conflicts.
-        let removed = owners.remove(&self.id).is_some();
-        let result = if kind != 8 && owners.values().any(|other| kind == 2 || *other == 2) {
-            Err(Errno(11))
-        } else {
-            if kind != 8 {
-                owners.insert(self.id, kind);
-            }
-            Ok(())
-        };
-        drop(owners);
+        let (result, removed) = self.whole.owners.lock().unwrap().apply(self.id, kind);
         if removed {
             self.whole.readiness.notify_locked();
         }
-        result
+        result.map_err(locks::errno)
     }
 }
 impl Drop for Owner {
@@ -119,7 +102,7 @@ impl Drop for Owner {
             self.whole.readiness.notify_locked();
             return;
         }
-        let removed = self.whole.owners.lock().unwrap().remove(&self.id).is_some();
+        let removed = self.whole.owners.lock().unwrap().release(self.id);
         // Last-close can run on any worker. Wake after releasing the inode lock;
         // no owner map scan or acknowledgement is needed to unlock the file.
         if removed {

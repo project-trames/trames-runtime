@@ -137,3 +137,55 @@ fn ofd_waits_keep_the_original_description_and_do_not_enter_posix_deadlock_detec
     assert_eq!(wait.try_lock(), Ok(()));
     drop((wait, subscription));
 }
+
+#[test]
+fn completed_record_wait_snapshot_cannot_create_a_phantom_cycle() {
+    let mut a = Vfs::default();
+    a.set_lock_owner(1);
+    let x = file(&mut a, b"/x");
+    let y = file(&mut a, b"/y");
+    let mut b = a.clone_with_files(false);
+    b.set_lock_owner(2);
+    locked(&a, x, 1);
+    locked(&b, y, 1);
+    let pending = wait(&a, y).wait().unwrap();
+    let snapshot = pending.clone();
+    assert_eq!(pending.try_lock(), Err(Errno(11)));
+    locked(&b, y, 2);
+    pending.try_lock().unwrap();
+    drop(pending);
+    locked(&a, y, 2);
+    locked(&b, y, 1);
+    // A still owns X, but its earlier wait for Y has completed.
+    let reverse = wait(&b, x).wait().expect("no cycle with a retired request");
+    assert_eq!(reverse.try_lock(), Err(Errno(11)));
+    drop((snapshot, reverse));
+    assert!(a.record_locks.1.lock().unwrap().is_empty());
+}
+
+#[test]
+fn completed_record_wait_replay_does_not_reacquire_after_unlock() {
+    for ofd in [false, true] {
+        let mut v = Vfs::default();
+        let x = file(&mut v, b"/x");
+        let y = file(&mut v, b"/x");
+        let mut peer = v.clone_with_files(false);
+        peer.set_lock_owner(2);
+        let request = if ofd {
+            v.normalize_ofd_lock(x, 1, 0, 0, 8)
+        } else {
+            v.normalize_lock(x, 1, 0, 0, 8)
+        }
+        .unwrap();
+        locked(&peer, y, 1);
+        let pending = v.retain_record_lock(x, request).unwrap().wait().unwrap();
+        assert_eq!(pending.try_lock(), Err(Errno(11)));
+        locked(&peer, y, 2);
+        let snapshot = pending.clone();
+        pending.try_lock().unwrap();
+        v.record_lock_set(x, RecordLock { kind: 2, ..request })
+            .unwrap();
+        snapshot.try_lock().unwrap();
+        assert_eq!(wait(&peer, y).try_lock(), Ok(()));
+    }
+}

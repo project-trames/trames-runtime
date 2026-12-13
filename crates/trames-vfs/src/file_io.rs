@@ -430,9 +430,7 @@ impl DirectFile {
         self.locks.conflict(requested)
     }
     pub fn record_lock_set(&self, requested: RecordLock) -> Result<()> {
-        if (requested.kind == 0 && !fd_can_read(self.prepared.0.flags))
-            || (requested.kind == 1 && !fd_can_write(self.prepared.0.flags))
-        {
+        if !requested.permitted(self.prepared.0.flags) {
             return Err(Errno(9));
         }
         self.locks.set(requested)

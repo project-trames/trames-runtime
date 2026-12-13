@@ -6,6 +6,7 @@
 extern crate alloc;
 
 pub mod io;
+pub mod locks;
 mod numbers;
 mod position;
 pub mod status;
