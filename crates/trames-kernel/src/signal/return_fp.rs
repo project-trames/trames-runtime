@@ -2,11 +2,10 @@
 //! Native ARM64 record discovery precedes FP, TPIDR2, ZA and ZT restoration.
 //! Each completed stage survives a later fault, on this same task.
 //! Reference: Linux v6.12 arch/arm64/kernel/signal.c, restore_sigframe().
-use super::frame::{EXTRA_MAGIC, SVE_MAGIC, TPIDR2_MAGIC, ZA_MAGIC, ZT_MAGIC};
-use super::*;
-use crate::user_copy::{Copies, CopyError};
-use trames_execution::{Aarch64State, SmeConfig, SmeState};
-use trames_memory::{MemoryError, PAGE_SIZE};
+use super::aarch64::{EXTRA_MAGIC, SVE_MAGIC, TPIDR2_MAGIC, ZA_MAGIC, ZT_MAGIC};
+use crate::user_access::{Failure, Inputs, Source, PAGE_SIZE};
+use alloc::{boxed::Box, vec, vec::Vec};
+use trames_execution::{Aarch64Abi, Aarch64State, GuestAbi, SmeConfig, SmeState};
 
 const FPSIMD_MAGIC: u32 = 0x46508001;
 #[derive(Clone, Copy)]
@@ -35,92 +34,139 @@ enum Phase {
     ZtPayload,
     Done,
 }
-pub(super) struct Floating {
+pub struct VectorRestore<F> {
+    scan: Scan,
     address: u64,
     config: Option<SmeConfig>,
     sme2: bool,
     phase: Phase,
     records: Records,
-    copies: Copies,
+    copies: Inputs<Failure<F>>,
     registers: Option<Box<SmeState>>,
     sve_payload: Vec<u8>,
     copied: usize,
     streaming: bool,
 }
-fn copied<T>(result: Result<T, MemoryError>) -> Result<T, CopyError> {
-    result.map_err(|error| match error {
-        MemoryError::Pending(fault) => CopyError::Page(fault),
-        _ => CopyError::Error(Errno(14)),
+fn copied<T, F>(result: Result<T, Failure<F>>) -> Result<T, Failure<F>> {
+    result.map_err(|e| match e {
+        Failure::Error(_) => Failure::Error(14),
+        other => other,
     })
 }
-fn invalid<T>() -> Result<T, CopyError> {
-    Err(CopyError::Error(Errno(22)))
+fn invalid<T, F>() -> Result<T, Failure<F>> {
+    Err(Failure::Error(22))
 }
 // __get_user_error still accesses the second scalar after a permanent error
 // in the first. A genuine page wait suspends before that second access.
-fn pair<const A: usize, const B: usize>(
-    copies: &Copies,
-    memory: &impl CpuMemory,
+fn pair<const A: usize, const B: usize, F: Clone>(
+    copies: &Inputs<Failure<F>>,
+    memory: &mut Source<impl FnMut(u64, &mut [u8]) -> Result<(), Failure<F>>>,
     first: u64,
     second: u64,
-) -> Result<([u8; A], [u8; B]), CopyError> {
+) -> Result<([u8; A], [u8; B]), Failure<F>> {
     let a = copies.read_array::<A>(memory, first);
-    if let Err(MemoryError::Pending(fault)) = &a {
-        return Err(CopyError::Page(fault.clone()));
+    if let Err(Failure::Page(fault)) = &a {
+        return Err(Failure::Page(fault.clone()));
     }
     let b = copies.read_array::<B>(memory, second);
-    if let Err(MemoryError::Pending(fault)) = &b {
-        return Err(CopyError::Page(fault.clone()));
+    if let Err(Failure::Page(fault)) = &b {
+        return Err(Failure::Page(fault.clone()));
     }
     Ok((copied(a)?, copied(b)?))
 }
-fn discover(
-    copies: &Copies,
-    memory: &impl CpuMemory,
+/// Only the current record can be incomplete. A regular header consists
+/// of two aligned u32 fields. Remember the first result if the second
+/// suspends, even if the first had a permanent get_user error.
+struct Scan {
+    offset: u64,
+    limit: u64,
+    extra: bool,
+    first: Option<Result<u32, u32>>,
+    extension: Option<Record>,
+}
+impl Default for Scan {
+    fn default() -> Self {
+        Self {
+            offset: 592,
+            limit: super::aarch64::FRAME_SIZE as u64,
+            extra: false,
+            first: None,
+            extension: None,
+        }
+    }
+}
+impl Scan {
+    fn header<F>(
+        &mut self,
+        memory: &mut Source<impl FnMut(u64, &mut [u8]) -> Result<(), Failure<F>>>,
+        address: u64,
+    ) -> Result<(u32, u32), Failure<F>> {
+        let mut scalar = |at| {
+            let mut bytes = [0; 4];
+            (memory.read)(at, &mut bytes)?;
+            Ok(u32::from_le_bytes(bytes))
+        };
+        let first = match self.first.take() {
+            Some(result) => result,
+            None => match scalar(address) {
+                Err(Failure::Page(f)) => return Err(Failure::Page(f)),
+                Err(Failure::Error(_)) => Err(14),
+                Ok(v) => Ok(v),
+            },
+        };
+        let size = match scalar(address + 4) {
+            Err(Failure::Page(f)) => {
+                self.first = Some(first);
+                return Err(Failure::Page(f));
+            }
+            Err(Failure::Error(_)) => return Err(Failure::Error(14)),
+            Ok(v) => v,
+        };
+        Ok((first.map_err(Failure::Error)?, size))
+    }
+}
+fn discover<F: Clone>(
+    scan: &mut Scan,
+    records: &mut Records,
+    copies: &Inputs<Failure<F>>,
+    memory: &mut Source<impl FnMut(u64, &mut [u8]) -> Result<(), Failure<F>>>,
     frame: u64,
     sme: bool,
     sme2: bool,
-) -> Result<Records, CopyError> {
-    let mut records = Records::default();
-    let mut base = frame + 592;
-    let mut offset = 0u64;
-    let mut limit = 4096u64;
-    let mut extra = false;
+) -> Result<(), Failure<F>> {
     loop {
-        if offset & 15 != 0 || limit.saturating_sub(offset) < 8 {
+        if scan.offset & 15 != 0 || scan.limit.saturating_sub(scan.offset) < 8 {
             return invalid();
         }
-        let address = base + offset;
-        let (magic, size) = pair::<4, 4>(copies, memory, address, address + 4)?;
-        let magic = u32::from_le_bytes(magic);
-        let size = u32::from_le_bytes(size);
-        if size as u64 > limit - offset {
+        let address = frame + scan.offset;
+        let (magic, size) = if let Some(record) = scan.extension {
+            (EXTRA_MAGIC, record.size)
+        } else {
+            scan.header(memory, address)?
+        };
+        if size as u64 > scan.limit - scan.offset {
             return invalid();
         }
         let record = Record { address, size };
         let slot = match magic {
-            0 => {
-                if size != 0 {
-                    return invalid();
-                }
-                return Ok(records);
-            }
+            0 => return if size == 0 { Ok(()) } else { invalid() },
             FPSIMD_MAGIC => Some(&mut records.fp),
             SVE_MAGIC if sme => Some(&mut records.sve),
             TPIDR2_MAGIC if sme => Some(&mut records.tls),
             ZA_MAGIC if sme => Some(&mut records.za),
             ZT_MAGIC if sme2 => Some(&mut records.zt),
-            0x45535201 => None, // ESR records are ignored, including repetitions.
+            0x45535201 => None,
             EXTRA_MAGIC => {
-                if extra || size < 32 {
+                if scan.extra || size < 32 {
                     return invalid();
                 }
-                let (data, bytes) = pair::<8, 4>(copies, memory, address + 8, address + 16)?;
-                if limit - offset - (size as u64) < 16 {
+                scan.extension = Some(record);
+                let (data, bytes) = pair::<8, 4, _>(copies, memory, address + 8, address + 16)?;
+                if scan.limit - scan.offset - (size as u64) < 16 {
                     return invalid();
                 }
                 let end = address + size as u64;
-                let (end_magic, end_size) = pair::<4, 4>(copies, memory, end, end + 4)?;
+                let (end_magic, end_size) = pair::<4, 4, _>(copies, memory, end, end + 4)?;
                 if end_magic != [0; 4] || end_size != [0; 4] {
                     return invalid();
                 }
@@ -132,45 +178,46 @@ fn discover(
                     || bytes > frame + 256 * 1024 - data
                     || (data & 0x00ff_ffff_ffff_ffff)
                         .checked_add(bytes)
-                        .is_none_or(|end| end > trames_memory::ADDRESS_LIMIT)
+                        .is_none_or(|end| end > Aarch64Abi::ADDRESS_LIMIT)
                 {
                     return invalid();
                 }
-                base = data;
-                offset = 0;
-                limit = bytes;
-                extra = true;
+                scan.offset = data - frame;
+                scan.limit = scan.offset + bytes;
+                scan.extra = true;
+                scan.extension = None;
                 continue;
             }
             _ => return invalid(),
         };
+        if size < 8 {
+            return invalid();
+        }
         if let Some(slot) = slot {
             if slot.is_some() {
                 return invalid();
             }
             *slot = Some(record);
         }
-        if size < 8 {
-            return invalid();
-        }
-        offset += size as u64;
+        scan.offset += size as u64;
     }
 }
-fn payload(
-    memory: &impl CpuMemory,
+
+fn payload<F>(
+    memory: &mut Source<impl FnMut(u64, &mut [u8]) -> Result<(), Failure<F>>>,
     address: u64,
     bytes: &mut [u8],
     cursor: &mut usize,
-) -> Result<(), CopyError> {
+) -> Result<(), Failure<F>> {
     while *cursor < bytes.len() {
         let at = address + *cursor as u64;
         let count = (bytes.len() - *cursor).min((PAGE_SIZE - at % PAGE_SIZE) as usize);
-        copied(memory.read(at, &mut bytes[*cursor..*cursor + count]))?;
+        copied((memory.read)(at, &mut bytes[*cursor..*cursor + count]))?;
         *cursor += count;
     }
     Ok(())
 }
-impl Floating {
+impl<F: Clone> VectorRestore<F> {
     pub fn new(
         address: u64,
         config: Option<SmeConfig>,
@@ -178,6 +225,7 @@ impl Floating {
         registers: Option<&SmeState>,
     ) -> Self {
         Self {
+            scan: Scan::default(),
             address,
             config,
             sme2,
@@ -209,15 +257,38 @@ impl Floating {
             })
         })
     }
-    pub fn progress(
+    pub fn resume(
         &mut self,
         state: &mut Aarch64State,
-        memory: &impl CpuMemory,
-    ) -> Result<(), CopyError> {
+        read: impl FnMut(u64, &mut [u8]) -> Result<(), Failure<F>>,
+    ) -> Result<(), Failure<F>> {
+        self.resume_with(state, true, read)
+    }
+    fn resume_with(
+        &mut self,
+        state: &mut Aarch64State,
+        retain: bool,
+        read: impl FnMut(u64, &mut [u8]) -> Result<(), Failure<F>>,
+    ) -> Result<(), Failure<F>> {
+        let memory = &mut Source { retain, read };
         loop {
             match self.phase {
                 Phase::Parse => {
-                    self.records = discover(
+                    if self.address & 15 != 0
+                        || (self.address & 0x00ff_ffff_ffff_ffff)
+                            + super::aarch64::FRAME_SIZE as u64
+                            > Aarch64Abi::ADDRESS_LIMIT
+                    {
+                        return Err(Failure::Error(14));
+                    }
+                    if self.config.is_some_and(|c| !matches!(c.vl, 16 | 32 | 64))
+                        || self.registers.as_ref().is_some_and(|r| !r.valid())
+                    {
+                        return invalid();
+                    }
+                    discover(
+                        &mut self.scan,
+                        &mut self.records,
                         &self.copies,
                         memory,
                         self.address,
@@ -237,7 +308,7 @@ impl Floating {
                     if record.size < 16 {
                         return invalid();
                     }
-                    let (vl, flags) = pair::<2, 2>(
+                    let (vl, flags) = pair::<2, 2, _>(
                         &self.copies,
                         memory,
                         record.address + 8,
@@ -299,10 +370,10 @@ impl Floating {
                         return invalid();
                     }
                     let vectors = self.copies.read_array::<512>(memory, record.address + 16);
-                    if let Err(MemoryError::Pending(fault)) = &vectors {
-                        return Err(CopyError::Page(fault.clone()));
+                    if let Err(Failure::Page(fault)) = &vectors {
+                        return Err(Failure::Page(fault.clone()));
                     }
-                    let (fpsr, fpcr) = pair::<4, 4>(
+                    let (fpsr, fpcr) = pair::<4, 4, _>(
                         &self.copies,
                         memory,
                         record.address + 8,
@@ -415,5 +486,107 @@ impl Floating {
                 Phase::Done => return Ok(()),
             }
         }
+    }
+}
+
+#[cfg(all(feature = "hosted", not(feature = "guest-amd64")))]
+pub(super) type Floating = VectorRestore<trames_memory::PageFault>;
+#[cfg(all(feature = "hosted", not(feature = "guest-amd64")))]
+impl Floating {
+    pub fn progress(
+        &mut self,
+        state: &mut Aarch64State,
+        memory: &impl trames_memory::CpuMemory,
+    ) -> Result<(), crate::user_copy::CopyError> {
+        use crate::user_copy::CopyError;
+        self.resume_with(state, memory.async_faults_possible(), |address, bytes| {
+            memory.read(address, bytes).map_err(|error| match error {
+                trames_memory::MemoryError::Pending(fault) => Failure::Page(fault),
+                _ => Failure::Error(14),
+            })
+        })
+        .map_err(|error| match error {
+            Failure::Page(fault) => CopyError::Page(fault),
+            Failure::Error(errno) => CopyError::Error(crate::files::Errno(errno)),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn second_header_field_wait_does_not_forget_an_earlier_permanent_error() {
+        let mut task = VectorRestore::new(0, None, false, None);
+        let mut state = Aarch64State::default();
+        let mut calls = 0;
+        let mut read = |at: u64, bytes: &mut [u8]| {
+            calls += 1;
+            match calls {
+                1 => {
+                    assert_eq!(at, 592);
+                    Err(Failure::Error(5))
+                }
+                2 => {
+                    assert_eq!(at, 596);
+                    Err(Failure::Page(7))
+                }
+                3 => {
+                    assert_eq!(at, 596);
+                    bytes.fill(0);
+                    Ok(())
+                }
+                _ => panic!("repeated header access"),
+            }
+        };
+        assert_eq!(task.resume(&mut state, &mut read), Err(Failure::Page(7)));
+        assert_eq!(task.resume(&mut state, read), Err(Failure::Error(14)));
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn extended_record_walk_keeps_only_the_current_header_across_waits() {
+        const DATA: usize = 1168;
+        const N: usize = 8192;
+        let mut mem = vec![0u8; DATA + (N + 1) * 16];
+        let mut word = |at: usize, v: u32| mem[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        word(592, FPSIMD_MAGIC);
+        word(596, 528);
+        word(1120, EXTRA_MAGIC);
+        word(1124, 32);
+        word(1128, DATA as u32);
+        word(1136, ((N + 1) * 16) as u32);
+        for i in 0..N {
+            word(DATA + 16 * i, 0x45535201);
+            word(DATA + 16 * i + 4, 16);
+        }
+        let mut restore = VectorRestore::new(0, None, false, None);
+        let mut state = Aarch64State::default();
+        let mut next = DATA;
+        let mut waits = 0;
+        let mut read = |at: u64, bytes: &mut [u8]| {
+            let at = at as usize;
+            if at >= DATA {
+                assert_eq!(at, next);
+                assert_eq!(bytes.len(), 4);
+                if at == DATA + waits * 1024 + 4 && waits < N / 64 {
+                    waits += 1;
+                    return Err(Failure::Page(at));
+                }
+                next += if at & 15 == 0 { 4 } else { 12 };
+            }
+            bytes.copy_from_slice(&mem[at..at + bytes.len()]);
+            Ok(())
+        };
+        for i in 0..N / 64 {
+            let at = DATA + i * 1024 + 4;
+            assert_eq!(
+                restore.resume(&mut state, &mut read),
+                Err(Failure::Page(at))
+            );
+            assert_eq!(restore.scan.offset, (at - 4) as u64);
+        }
+        assert_eq!(restore.resume(&mut state, read), Ok(()));
+        assert_eq!((next, waits), (mem.len(), N / 64));
     }
 }

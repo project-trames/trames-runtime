@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! AArch64 signal entry. Build one final buffer and retain the byte
 //! cursor across page waits. Architectural changes commit after copyout.
+pub use super::return_fp::VectorRestore;
 pub use super::return_gprs::Gprs;
 use super::*;
 use crate::{

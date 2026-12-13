@@ -122,16 +122,6 @@ pub(crate) struct View<'a, M> {
     index: usize,
 }
 impl Copies {
-    #[cfg(not(feature = "guest-amd64"))]
-    pub fn read_array<const N: usize>(
-        &self,
-        memory: &impl CpuMemory,
-        address: u64,
-    ) -> Result<[u8; N], MemoryError> {
-        let mut bytes = [0; N];
-        self.read(memory, address, &mut bytes)?;
-        Ok(bytes)
-    }
     fn read(
         &self,
         memory: &impl CpuMemory,

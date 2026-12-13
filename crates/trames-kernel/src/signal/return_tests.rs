@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::frame::{EXTRA_MAGIC, TPIDR2_MAGIC, ZA_MAGIC};
+use super::aarch64::{EXTRA_MAGIC, TPIDR2_MAGIC, ZA_MAGIC};
 use super::*;
 use std::{cell::RefCell, sync::Arc};
 use trames_execution::{Aarch64State, SmeConfig, SmeState};

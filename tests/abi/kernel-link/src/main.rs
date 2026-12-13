@@ -275,6 +275,40 @@ fn arm_signal_frame() -> Result<(), u32> {
     if state.pc != 0x4010 || state.sp != 0x3000 || published != 32 || state.x(1) != 117 {
         return Err(39);
     }
+    let mut restore = trames_kernel::signal::aarch64::VectorRestore::<u32>::new(
+        sp as u64,
+        Some(SmeConfig::default()),
+        true,
+        None,
+    );
+    let paused = restore.resume(&mut state, |at, data| {
+        if at == 0x2000 {
+            return Err(Failure::Page(8));
+        }
+        data.copy_from_slice(&mem[at as usize..][..data.len()]);
+        Ok(())
+    });
+    if paused != Err(Failure::Page(8)) || state.tpidr2_el0 != 31 {
+        return Err(40);
+    }
+    let partial = restore.result().flatten().ok_or(41u32)?;
+    if partial.svcr != 1 || partial.za[0] != 0x55 || partial.za[96] != 0 {
+        return Err(42);
+    }
+    mem[0x1fa0] = 0;
+    restore
+        .resume(&mut state, |at, data| {
+            if at < 0x2000 {
+                return Err(Failure::Error(14));
+            }
+            data.copy_from_slice(&mem[at as usize..][..data.len()]);
+            Ok(())
+        })
+        .map_err(|_| 43u32)?;
+    let restored = restore.take_result().flatten().ok_or(44u32)?;
+    if restored.svcr != 3 || restored.za != regs.za || restored.zt != regs.zt {
+        return Err(45);
+    }
     Ok(())
 }
 
