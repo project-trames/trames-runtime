@@ -122,6 +122,57 @@ class ScrollTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize(self.report, self.samples, 0, events, 8)
 
+    def test_scene_intervals_include_late_frames_without_counting_overlap_twice(self):
+        events = self.timed_frames()
+        events[2].update(revision=40, picked_us=13_445_000, scene={
+            "revision": 40, "submitted_us": 11_100_000, "gpu_submission": True,
+            "ready_us": 11_200_000, "published_us": 11_300_000})
+        self.samples[2]["pauses_ns"] = [[1_120_000_000, 100_000_000]]
+        first = summarize(self.report, self.samples, 0, events)["passes"][0]["presentation"]
+        self.assertEqual(first["timed_scenes"], 1)
+        self.assertEqual(first["gpu_submissions"], 1)
+        self.assertEqual(first["submit_to_ready_p95_ns"], 100_000_000)
+        self.assertEqual(first["pickup_to_queue_p95_ns"], 1_000_000)
+        gap = first["gaps_over_500ms"][-1]
+        self.assertEqual(gap["submissions"], 0)
+        self.assertEqual(gap["before_queue_ns"], 2_296_000_000)
+        self.assertEqual(gap["submit_to_ready_ns"], 50_000_000)
+        self.assertEqual(gap["outside_all_ns"], 0)
+        events[2]["revision"] += 1
+        with self.assertRaisesRegex(ValueError, "revisions"):
+            summarize(self.report, self.samples, 0, events)
+        events[2]["revision"] -= 1
+        events[2]["picked_us"] = 11_100_000
+        with self.assertRaisesRegex(ValueError, "scene timestamps"):
+            summarize(self.report, self.samples, 0, events)
+
+    def test_submission_before_pass_end_acknowledged_after_pass(self):
+        events = self.timed_frames()
+        events.append(dict(events[3], sequence=4, revision=7, picked_us=18_000_000,
+                           queued_us=18_001_000, delivered_us=18_004_000,
+                           timing=dict(apply_us=18_002_000, ack_us=18_003_000, software=False),
+                           scene=dict(revision=7, submitted_us=17_500_000, ready_us=17_600_000,
+                                      published_us=17_601_000, gpu_submission=False)))
+        second = summarize(self.report, self.samples, 0, events)["passes"][1]["presentation"]
+        self.assertEqual(second["submissions"], 1)
+        self.assertEqual(second["timed_scenes"], 0)
+        self.assertEqual(second["before_queue_ns"], 150_000_000)
+        self.assertEqual(second["acks"], 1)
+
+    def test_image_delays_clip_and_overlap_the_frame_and_pause_only_once(self):
+        events = self.timed_frames()
+        self.samples[3]["pauses_ns"] = [[1_200_000_000, 200_000_000]]
+        self.report.update(requested=2, requests=[["0.png", 1100], ["1.png", 1300]],
+                           decoded=[[1, 1500], [0, 1350]])
+        self.report["passes"][0].update(before=0, after=2)
+        def gap():
+            first = summarize(self.report, self.samples, 0, events)["passes"][0]
+            return first["presentation"]["gaps_over_500ms"][-1]
+        self.assertEqual(gap()["response_to_decode_ns"], 350_000_000)
+        self.assertEqual(gap()["outside_including_images_ns"], 1_946_000_000)
+        self.report["decoded"].pop()
+        self.assertNotIn("response_to_decode_ns", gap())
+
     def test_wheel_excludes_pending_frames_and_later_actions(self):
         events = self.timed_frames()
         report = {"origin": 11000, "valid": True, "wheels": [[100, 149], [2000, 2010]],

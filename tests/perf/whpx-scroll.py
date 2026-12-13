@@ -58,10 +58,11 @@ def covered(spans, start, end):
     return total
 
 
-def frame_timeline(events, origin, results, window_id, phases, pauses):
+def frame_timeline(events, origin, results, window_id, phases, pauses, image_waits=None):
     # Use the same window for both passes. Never pool multiple HWNDs, even
     # if one contributes most of the frame traffic.
     rows = []
+    scenes = []
     seen = set()
     begin, finish = results[0]["pass_ns"][0], results[-1]["pass_ns"][1]
     for event in events:
@@ -69,7 +70,9 @@ def frame_timeline(events, origin, results, window_id, phases, pauses):
             continue
         queued = event["queued_us"] * 1000 - origin
         delivered = event["delivered_us"] * 1000 - origin
-        if delivered < begin or queued >= finish:
+        scene = event.get("scene")
+        submitted = scene["submitted_us"] * 1000 - origin if scene else queued
+        if delivered < begin or min(queued, submitted) >= finish:
             continue
         if window_id is not None and event["window"] != window_id:
             continue
@@ -85,21 +88,43 @@ def frame_timeline(events, origin, results, window_id, phases, pauses):
         ack = timing["ack_us"] * 1000 - origin
         if not queued <= apply <= ack <= delivered:
             raise ValueError("frame timestamps out of order")
+        if scene:
+            if scene["revision"] != event["revision"]:
+                raise ValueError("scene and frame revisions differ")
+            ready = scene["ready_us"] * 1000 - origin
+            published = scene["published_us"] * 1000 - origin
+            picked = event["picked_us"] * 1000 - origin
+            if not submitted <= ready <= published <= picked <= queued:
+                raise ValueError("scene timestamps out of order")
+            scenes.append((submitted, ready, published, picked, queued, ack, scene["gpu_submission"]))
         rows.append((queued, apply, ack, delivered, timing["software"], event["window"]))
     if len({row[-1] for row in rows}) != 1:
         raise ValueError("expected a single active presenter window, specify --window")
 
+    stages = ("submit_to_ready", "ready_to_publish", "publish_to_pickup", "pickup_to_queue")
+    before_queue = [(r[0], r[4]) for r in scenes]
+    in_flight = [(r[0], r[3]) for r in rows]
+
     def interval(start, end):
         acks = sorted(row[2] for row in rows if start <= row[2] < end)
-        return {
+        stats = {
             "queued": sum(start <= r[0] < end for r in rows),
             "acks": len(acks),
             "max_silence_ns": max(b - a for a, b in zip([start] + acks, acks + [end])),
             "in_flight_ns": covered(((r[0], r[3]) for r in rows), start, end),
             "applying_ns": covered(((r[1], r[2]) for r in rows), start, end),
         }
+        if scenes:
+            # Clip the full spans, including frames queued after a gap or pass.
+            # A newer image may be pending while an older frame is in flight.
+            stats["submissions"] = sum(start <= r[0] < end for r in scenes)
+            stats["before_queue_ns"] = covered(before_queue, start, end)
+            for i, label in enumerate(stages):
+                stats[label + "_ns"] = covered(((r[i], r[i+1]) for r in scenes), start, end)
+            stats["outside_all_ns"] = end - start - covered(
+                pauses + in_flight + before_queue, start, end)
+        return stats
 
-    in_flight = [(r[0], r[3]) for r in rows]
     for result, phase in zip(results, phases):
         start, end = result["pass_ns"]
         active = [r for r in rows if start <= r[2] < end]
@@ -115,6 +140,14 @@ def frame_timeline(events, origin, results, window_id, phases, pauses):
         for i, label in enumerate(("queue_to_apply", "apply_to_ack", "ack_to_delivery")):
             times = sorted(r[i + 1] - r[i] for r in active)
             result["presentation"][label + "_p95_ns"] = times[math.ceil(.95 * len(times)) - 1]
+        if scenes:
+            measured = [r for r in scenes if start <= r[5] < end]
+            result["presentation"]["timed_scenes"] = len(measured)
+            result["presentation"]["gpu_submissions"] = sum(r[6] for r in measured)
+            if measured:
+                for i, label in enumerate(stages):
+                    times = sorted(r[i + 1] - r[i] for r in measured)
+                    result["presentation"][label + "_p95_ns"] = times[math.ceil(.95 * len(times)) - 1]
         long_gaps = []
         frames = phase["frames"]
         for a, b in zip([0] + frames, frames):
@@ -128,6 +161,11 @@ def frame_timeline(events, origin, results, window_id, phases, pauses):
                 "pause_union_ns": covered(pauses, left, right),
                 "outside_both_ns": right - left - covered(pauses + in_flight, left, right),
             })
+            if image_waits is not None:
+                gap = long_gaps[-1]
+                gap["response_to_decode_ns"] = covered(image_waits, left, right)
+                gap["outside_including_images_ns"] = right - left - covered(
+                    pauses + in_flight + before_queue + image_waits, left, right)
         result["presentation"]["gaps_over_500ms"] = long_gaps
 
 
@@ -221,13 +259,19 @@ def summarize(report, samples, last_write_ns, events=None, window_id=None):
         for result in results:
             result["pause_union_ns"] = covered(pauses, *result["pass_ns"])
             result["pause_in_longest_gap_ns"] = covered(pauses, *result["longest_gap_ns"])
-    if events is not None:
-        frame_timeline(events, origin, results, window_id, report["passes"], pauses)
     # A valid slow run can still have outstanding requests. Keep the WHPX
     # timeline without biasing the latency summary toward completed images.
+    image_waits = None
     if (report.get("requested") and len(report["requests"]) == report["requested"]
             and len(report["decoded"]) == report["requested"]):
         aligned["images"] = image_timings(report)
+        responses = dict(report["requests"])
+        # Promise completion can be delayed by the same stall. Count overlap,
+        # never attribute this interval to image decoder CPU consumption.
+        image_waits = [(page + round(responses[f"{i}.png"] * 1_000_000),
+                        page + round(end * 1_000_000)) for i, end in report["decoded"]]
+    if events is not None:
+        frame_timeline(events, origin, results, window_id, report["passes"], pauses, image_waits)
     return aligned
 
 
