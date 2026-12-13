@@ -8,83 +8,42 @@ use crate::{
     task_parent::Parents,
 };
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex, Weak,
 };
 use trames_vfs::PidNamespace;
 
-pub struct Family {
-    id: AtomicU32,
-    parent: AtomicU32,
-    subreaper: AtomicBool,
-    live: AtomicBool,
-    exec_generation: AtomicU64,
+use crate::lifecycle::family::{Displaced, Identity, Process};
+pub type Family = Process<Resources>;
+pub struct Resources {
     metadata: AtomicU64,
     credential_identity: AtomicUsize,
     presence: AtomicUsize,
-    parent_changed: AtomicBool,
     registry: std::sync::OnceLock<Weak<Families>>,
-    status: std::sync::OnceLock<i32>,
     host_status: std::sync::OnceLock<Arc<std::sync::atomic::AtomicI32>>,
     host_ready: std::sync::OnceLock<Arc<trames_shared::Readiness>>,
 }
-impl Default for Family {
+impl Default for Resources {
     fn default() -> Self {
         Self {
-            id: AtomicU32::new(0),
-            parent: AtomicU32::new(0),
-            subreaper: AtomicBool::new(false),
-            live: AtomicBool::new(true),
-            exec_generation: AtomicU64::new(0),
             metadata: AtomicU64::new(u64::MAX),
             credential_identity: AtomicUsize::new(0),
             presence: AtomicUsize::new(0),
-            parent_changed: AtomicBool::new(false),
             registry: Default::default(),
-            status: Default::default(),
             host_status: Default::default(),
             host_ready: Default::default(),
         }
     }
 }
 impl Family {
-    pub fn execed(&self) -> bool {
-        self.exec_generation() != 0
-    }
-    pub fn exec_generation(&self) -> u64 {
-        self.exec_generation.load(Ordering::Relaxed)
-    }
-    pub fn mark_exec(&self) {
-        self.exec_generation.fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn parent(&self) -> u32 {
-        self.parent.load(Ordering::Relaxed)
-    }
-    /// Birth/bootstrap only; an existing relationship moves through Families.
-    pub fn set_parent(&self, parent: u32) {
-        self.parent.store(parent, Ordering::Relaxed);
-        self.parent_changed.store(true, Ordering::Relaxed);
-    }
-    pub fn subreaper(&self) -> bool {
-        self.subreaper.load(Ordering::Relaxed)
-    }
-    pub fn set_subreaper(&self, value: bool) {
-        self.subreaper.store(value, Ordering::Relaxed);
-    }
-    pub fn live(&self) -> bool {
-        self.live.load(Ordering::Relaxed)
-    }
     pub fn registry(&self) -> Option<Arc<Families>> {
-        self.registry.get()?.upgrade()
-    }
-    pub fn status(&self) -> Option<i32> {
-        self.status.get().copied()
+        self.resources.registry.get()?.upgrade()
     }
     pub fn bind_host_ready(&self, ready: Arc<trames_shared::Readiness>) {
-        self.host_ready.get_or_init(|| ready);
+        self.resources.host_ready.get_or_init(|| ready);
     }
     pub fn bind_host_status(&self, status: Arc<std::sync::atomic::AtomicI32>) {
-        self.host_status.get_or_init(|| status);
+        self.resources.host_status.get_or_init(|| status);
     }
 }
 pub struct Binding {
@@ -98,18 +57,17 @@ pub struct Binding {
     pub presence: crate::task::Visibility,
 }
 type State = crate::lifecycle::family::Graph<Family, Binding>;
-impl crate::lifecycle::family::Identity for Family {
-    fn id(&self) -> u32 {
-        self.id.load(Ordering::Relaxed)
-    }
-    fn live(&self) -> bool {
-        self.live()
-    }
-    fn subreaper(&self) -> bool {
-        self.subreaper()
-    }
-    fn completed(&self) -> bool {
-        self.status().is_some()
+#[derive(Default)]
+struct Publication {
+    notices: Vec<crate::children::Notice>,
+    displaced: Option<Displaced<Family, Binding>>,
+}
+impl Publication {
+    fn finish(self) {
+        drop(self.displaced);
+        for notice in self.notices {
+            notice.notify();
+        }
     }
 }
 impl crate::lifecycle::family::Job for Binding {
@@ -128,11 +86,7 @@ impl crate::lifecycle::family::Job for Binding {
     }
 }
 impl State {
-    fn publish(
-        &mut self,
-        family: &Arc<Family>,
-        mut binding: Binding,
-    ) -> Vec<crate::children::Notice> {
+    fn publish(&mut self, family: &Arc<Family>, mut binding: Binding) -> Publication {
         let group = binding.control.job_ids().0;
         if group != 0 {
             binding.group = group;
@@ -141,16 +95,17 @@ impl State {
         let id = binding.id;
         let presence = binding.presence.identity();
         let credential_identity = Arc::as_ptr(&binding.credentials) as usize;
-        family.id.store(id, Ordering::Relaxed);
+        family.publish_id(id);
         let parent = self.entries.get(&family.parent()).map(|e| e.family.clone());
-        self.bind(family, binding);
+        let displaced = self.bind(family, binding);
         let notices = self.attach(id, parent, None);
-        family.metadata.store(metadata, Ordering::Relaxed);
+        family.resources.metadata.store(metadata, Ordering::Relaxed);
         family
+            .resources
             .credential_identity
             .store(credential_identity, Ordering::Relaxed);
-        family.presence.store(presence, Ordering::Relaxed);
-        notices
+        family.resources.presence.store(presence, Ordering::Relaxed);
+        Publication { notices, displaced }
     }
     fn attach(
         &mut self,
@@ -165,11 +120,7 @@ impl State {
             .and_then(|p| self.original(p))
             .map(|e| (e.binding.children.clone(), e.binding.control.clone()));
         let entry = self.entries.get_mut(&id).unwrap();
-        family.parent.store(
-            parent.as_ref().map_or(0, |p| p.id.load(Ordering::Relaxed)),
-            Ordering::Relaxed,
-        );
-        family.parent_changed.store(false, Ordering::Relaxed);
+        family.attach_parent(parent.as_ref().map_or(0, |p| p.id()));
         entry
             .binding
             .control
@@ -203,21 +154,22 @@ impl Families {
     /// Structural birth publishes parents before children, before admission.
     /// Refresh also preserves this original family across nonleader exec.
     pub fn publish(self: &Arc<Self>, family: &Arc<Family>, binding: Binding) {
-        family.registry.get_or_init(|| Arc::downgrade(self));
+        family
+            .resources
+            .registry
+            .get_or_init(|| Arc::downgrade(self));
         let metadata = binding.group as u64;
-        if family.id.load(Ordering::Relaxed) == binding.id
-            && family.metadata.load(Ordering::Relaxed) == metadata
-            && family.credential_identity.load(Ordering::Relaxed)
+        if family.id() == binding.id
+            && family.resources.metadata.load(Ordering::Relaxed) == metadata
+            && family.resources.credential_identity.load(Ordering::Relaxed)
                 == Arc::as_ptr(&binding.credentials) as usize
-            && family.presence.load(Ordering::Relaxed) == binding.presence.identity()
-            && !family.parent_changed.load(Ordering::Relaxed)
+            && family.resources.presence.load(Ordering::Relaxed) == binding.presence.identity()
+            && !family.parent_changed()
         {
             return;
         }
-        let notices = self.0.lock().unwrap().publish(family, binding);
-        for notice in notices {
-            notice.notify();
-        }
+        let publication = self.0.lock().unwrap().publish(family, binding);
+        publication.finish();
     }
     /// Commit original PID/group membership and family birth against namespace
     /// shutdown under their existing relationship lock. The closure performs
@@ -227,15 +179,18 @@ impl Families {
         family: &Arc<Family>,
         operation: impl FnOnce() -> Result<(Option<Binding>, R), trames_vfs::Errno>,
     ) -> Result<R, trames_vfs::Errno> {
-        family.registry.get_or_init(|| Arc::downgrade(self));
-        let (notices, value) = {
+        family
+            .resources
+            .registry
+            .get_or_init(|| Arc::downgrade(self));
+        let (publication, value) = {
             let mut state = self.0.lock().unwrap();
             let (binding, value) = operation()?;
-            let notices = binding.map_or_else(Vec::new, |binding| state.publish(family, binding));
-            (notices, value)
+            let publication = binding.map(|binding| state.publish(family, binding));
+            (publication, value)
         };
-        for notice in notices {
-            notice.notify();
+        if let Some(publication) = publication {
+            publication.finish();
         }
         Ok(value)
     }
@@ -254,7 +209,10 @@ impl Families {
             let id = entry.binding.id;
             let parent = entry.parent.upgrade();
             state.entries.get_mut(&id).unwrap().binding.group = group;
-            family.metadata.store(group as u64, Ordering::Relaxed);
+            family
+                .resources
+                .metadata
+                .store(group as u64, Ordering::Relaxed);
             (state.attach(id, parent, None), result)
         };
         for notice in notices {
@@ -323,7 +281,7 @@ impl Families {
                     affected.extend(state.job_link(child));
                 }
             }
-            family.live.store(false, Ordering::Relaxed);
+            family.retire();
             let namespace = entry.binding.namespace.clone();
             let id = entry.binding.id;
             if namespace.is_nested() && namespace.init() == id {
@@ -413,7 +371,7 @@ impl Families {
     pub fn complete(&self, family: &Arc<Family>, status: i32) -> bool {
         let (exits, reaped, host_notices, reap_notices) = {
             let mut state = self.0.lock().unwrap();
-            let id = family.id.load(Ordering::Relaxed);
+            let id = family.id();
             let mut exits = Vec::new();
             let mut host_notices = Vec::new();
             let mut reap_notices = Vec::new();
@@ -436,13 +394,13 @@ impl Families {
                     // publishing its own exit to its outer parent.
                     reap_notices.extend(entry.binding.children.reap_exited());
                 }
-                current
-                    .status
-                    .set(status)
-                    .expect("one original family completion");
-                if let Some(host) = current.host_status.get() {
+                assert!(
+                    current.publish_status(status),
+                    "one original family completion"
+                );
+                if let Some(host) = current.resources.host_status.get() {
                     host.store(status, Ordering::Relaxed);
-                    host_notices.extend(current.host_ready.get().cloned());
+                    host_notices.extend(current.resources.host_ready.get().cloned());
                 }
                 let mut usage = entry.binding.control.usage();
                 usage.include(entry.binding.children.usage());

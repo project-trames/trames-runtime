@@ -183,6 +183,7 @@ fn transaction() -> Result<(), u32> {
     policy_and_timer()?;
     interval_expiration()?;
     cpu_sleep_wake()?;
+    process_completion()?;
     signal_frame()?;
     arm_signal_frame()?;
     let mut tty = Terminal::default();
@@ -1481,6 +1482,32 @@ fn cpu_sleep_wake() -> Result<(), u32> {
     wait.expire(ns(6), |_| calls += 1);
     if !wait.ready() || calls != 1 || arena::remaining() != before {
         return Err(146);
+    }
+    Ok(())
+}
+
+fn process_completion() -> Result<(), u32> {
+    use trames_kernel::lifecycle::family::{Graph, Process};
+    let init = Arc::new(Process::new(1, ()));
+    let child = Arc::new(Process::new(7, ()));
+    let mut graph = Graph::default();
+    drop(graph.bind(&init, ()));
+    drop(graph.bind(&child, ()));
+    init.retire();
+    graph.wait_for(&init, [&child]);
+    let finish = |_: &Graph<Process, ()>,
+                  entry: &trames_kernel::lifecycle::family::Entry<Process, ()>,
+                  status: i32| {
+        entry.family.publish_status(status);
+    };
+    graph.complete_ready(&init, black_box(17), finish);
+    if init.live() || init.status().is_some() {
+        return Err(147);
+    }
+    child.retire();
+    graph.complete_ready(&child, 0, finish);
+    if child.status() != Some(0) || init.status() != Some(17) || init.publish_status(19) {
+        return Err(148);
     }
     Ok(())
 }

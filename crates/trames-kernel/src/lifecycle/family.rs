@@ -8,6 +8,16 @@ use alloc::{
     vec::Vec,
 };
 
+mod process;
+pub use process::Process;
+
+/// Return the displaced ownership to the graph owner. Release resources
+/// after unlocking, including the old weak topology on numeric PID reuse.
+pub enum Displaced<F, B> {
+    Refresh(B),
+    Replacement(Entry<F, B>),
+}
+
 pub trait Identity {
     fn id(&self) -> u32;
     fn live(&self) -> bool;
@@ -75,18 +85,21 @@ impl<F: Identity, B> Graph<F, B> {
     }
     /// Exec refreshes a binding in place. PID reuse replaces the entire entry,
     /// including exit dependencies, and must retire the previous reverse link.
-    pub fn bind(&mut self, family: &Arc<F>, binding: B) {
+    #[must_use = "drop displaced resources after releasing the graph lock"]
+    pub fn bind(&mut self, family: &Arc<F>, binding: B) -> Option<Displaced<F, B>> {
         let id = family.id();
         match self.entries.entry(id) {
-            Slot::Occupied(mut slot) if Arc::ptr_eq(&slot.get().family, family) => {
-                slot.get_mut().binding = binding;
-            }
+            Slot::Occupied(mut slot) if Arc::ptr_eq(&slot.get().family, family) => Some(
+                Displaced::Refresh(core::mem::replace(&mut slot.get_mut().binding, binding)),
+            ),
             Slot::Occupied(mut slot) => {
                 let old = slot.insert(Entry::new(family, binding));
                 self.unlink(id, &old.parent);
+                Some(Displaced::Replacement(old))
             }
             Slot::Vacant(slot) => {
                 slot.insert(Entry::new(family, binding));
+                None
             }
         }
     }
@@ -229,29 +242,13 @@ impl<F: Identity, B: Job> Graph<F, B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::cell::Cell;
-    struct Process(u32, Cell<Option<i32>>);
-    impl Identity for Process {
-        fn id(&self) -> u32 {
-            self.0
-        }
-        fn live(&self) -> bool {
-            self.1.get().is_none()
-        }
-        fn subreaper(&self) -> bool {
-            false
-        }
-        fn completed(&self) -> bool {
-            self.1.get().is_some()
-        }
-    }
     fn process(g: &mut Graph<Process, ()>, id: u32) -> Arc<Process> {
-        let p = Arc::new(Process(id, Cell::new(None)));
-        g.bind(&p, ());
+        let p = Arc::new(Process::new(id, ()));
+        drop(g.bind(&p, ()));
         p
     }
     fn publish(_: &Graph<Process, ()>, p: &Entry<Process, ()>, status: i32) {
-        assert!(p.family.1.replace(Some(status)).is_none());
+        assert!(p.family.publish_status(status));
     }
     #[test]
     fn exit_chain_runs_iteratively_in_original_status_order() {
@@ -265,7 +262,7 @@ mod tests {
         }
         g.complete_ready(chain.last().unwrap(), 4096, publish);
         for p in chain {
-            assert_eq!(p.1.get(), Some(p.id() as i32));
+            assert_eq!(p.status(), Some(p.id() as i32));
         }
     }
     #[test]
@@ -283,6 +280,6 @@ mod tests {
         g.complete_ready(&victim, 3, publish);
         assert!(!new.completed());
         g.complete_ready(&new, 55, publish);
-        assert_eq!(new.1.get(), Some(55));
+        assert_eq!(new.status(), Some(55));
     }
 }
