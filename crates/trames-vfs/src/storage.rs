@@ -432,10 +432,10 @@ impl FileData {
             _ => None,
         }
     }
-    pub(super) fn activate_metadata(&self, mode: u32, times: [Timestamp; 3]) {
+    pub(super) fn activate_metadata(&self, meta: file_data::FileMeta) {
         match self {
-            Self::Plain(data) => data.activate(mode, times),
-            Self::Mapped(data) => data.activate_metadata(mode, times),
+            Self::Plain(data) => data.activate(meta),
+            Self::Mapped(data) => data.activate_metadata(meta),
             _ => (),
         }
     }

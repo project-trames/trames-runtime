@@ -74,6 +74,37 @@ fn idmapped_paths_and_original_ofds_keep_distinct_ownership_after_detach() {
     assert_eq!(direct.stat().unwrap(), stat);
 }
 #[test]
+fn idmapped_setgid_write_projects_the_current_group_through_the_accepted_mount() {
+    let mut v = setup();
+    let original = v.open_at(AT_FDCWD, b"/source/file", 0x42, 0o600).unwrap();
+    let map = mapping(&v, b"0 1000 100\n", b"0 2000 100\n");
+    let tree = mapped(&mut v, b"/source", b"/mapped", map);
+    let fd = v.open_at(AT_FDCWD, b"/mapped/file", 2, 0).unwrap();
+    v.credentials = Credentials::user(1000, 2002);
+    let files = file_io::FileEpoch::default().capture(&v, true);
+    let direct = files.get(fd).unwrap();
+    let plain = files.get(original).unwrap();
+    v.credentials = Credentials::default();
+    v.close(tree).unwrap();
+    v.umount(b"/mapped", 2).unwrap();
+    let mut cache = DiskReadCache::default();
+    for (file, group, expected) in [
+        (&direct, 2, 0o2745),
+        (&plain, 2, 0o745),
+        (&direct, 3, 0o745),
+    ] {
+        v.chown_fd(original, u32::MAX, group).unwrap();
+        v.chmod_fd(original, 0o6745).unwrap();
+        assert_eq!(file.write(b"x", Some(0), &mut cache), Some(Ok(1)));
+        let stat = v.stat_fd(original).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(stat[16..20].try_into().unwrap()) & 0o7777,
+            expected
+        );
+    }
+}
+
+#[test]
 fn idmapped_creation_dac_chmod_chown_and_unmapped_ids_use_the_actual_mount() {
     let mut v = setup();
     let map = mapping(&v, b"0 1000 100\n", b"0 2000 100\n");

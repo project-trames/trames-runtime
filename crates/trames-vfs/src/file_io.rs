@@ -11,13 +11,44 @@ pub struct DirectFile {
     locks: Arc<locks::Records>,
     prepared: PreparedFile,
     file: Option<SharedFd>,
-    clear_setid: bool,
     unlimited: bool,
 }
 /// Joined admission records policy and weak resource identities once. Promoting
 /// this capability never borrows an inode or repeats a pathname/stat lookup.
 #[derive(Clone)]
-pub struct PreparedFile(Arc<FileAuthority>, FileSizeLimit);
+pub struct PreparedFile(Arc<FileAuthority>, FileSizeLimit, Writer);
+
+/// Caller policy belongs to the submitting task, not the cached OFD.
+/// Only supplemental groups require shared storage. The inode's group
+/// and its mount projection are read lazily on a non-executable SGID write.
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+enum Writer {
+    Fsetid,
+    Primary(u32),
+    Groups(Arc<[u32]>),
+}
+impl Writer {
+    fn capture(c: &Credentials) -> Self {
+        if c.has_cap(capabilities::FSETID) {
+            Self::Fsetid
+        } else if c.groups.is_empty() {
+            Self::Primary(c.fsgid)
+        } else {
+            Self::Groups(
+                core::iter::once(c.fsgid)
+                    .chain(c.groups.iter().copied())
+                    .collect(),
+            )
+        }
+    }
+    fn in_group(&self, gid: u32) -> bool {
+        match self {
+            Self::Fsetid => true,
+            Self::Primary(id) => *id == gid,
+            Self::Groups(groups) => groups.contains(&gid),
+        }
+    }
+}
 struct FileAuthority {
     original: std::sync::Weak<SharedOpenDescription>,
     data: std::sync::Weak<PlainFile>,
@@ -31,7 +62,6 @@ struct FileAuthority {
     notification: std::sync::Weak<FileClose>,
     write_error: Option<Errno>,
     unlimited: bool,
-    clear_setid: bool,
     mount_flags: Option<Arc<mounts::MountFlags>>,
 }
 impl PreparedFile {
@@ -52,7 +82,6 @@ impl PreparedFile {
             locks: self.0.locks.upgrade()?,
             prepared: self.clone(),
             file: Some(file),
-            clear_setid: self.0.clear_setid,
             unlimited: self.0.unlimited,
         })
     }
@@ -79,7 +108,7 @@ pub struct DirectFiles(
 #[derive(Clone)]
 struct PublishedFiles {
     epoch: Arc<PublishedEpoch>,
-    clear_setid: bool,
+    writer: Writer,
     unlimited: bool,
     limit: FileSizeLimit,
 }
@@ -106,7 +135,9 @@ impl DirectFiles {
         let Some(publication) = self.3.as_ref() else {
             return;
         };
-        if let Some((prepared, _, _)) = FileEpoch::prepare_open(vfs, open, publication.unlimited) {
+        if let Some((prepared, _, _)) =
+            FileEpoch::prepare_open(vfs, open, publication.unlimited, &publication.writer)
+        {
             let _ = open.file_authority.set(PublishedFile {
                 epoch: Arc::downgrade(&publication.epoch),
                 prepared,
@@ -123,7 +154,7 @@ impl DirectFiles {
                 if let Some(published) = file.open.file_authority.get() {
                     if published.epoch.as_ptr() == Arc::as_ptr(&publication.epoch) {
                         if let Some(mut fast) = published.prepared.accept(Some(file.clone())) {
-                            fast.clear_setid = publication.clear_setid;
+                            fast.prepared.2 = publication.writer.clone();
                             fast.unlimited = publication.unlimited;
                             fast.prepared.1 = publication.limit.clone();
                             return Some(FileAccess::Fast(fast));
@@ -173,7 +204,7 @@ impl DirectFiles {
         };
         accepted.file = Some(file);
         if let Some(publication) = publication {
-            accepted.clear_setid = publication.clear_setid;
+            accepted.prepared.2 = publication.writer.clone();
             accepted.unlimited = publication.unlimited;
             accepted.prepared.1 = publication.limit.clone();
         }
@@ -193,19 +224,19 @@ impl DirectFiles {
 #[derive(Default)]
 pub struct FileEpoch {
     published: Arc<PublishedEpoch>,
-    prepared: BTreeMap<(usize, bool, bool), PreparedFile>,
-    captures: BTreeMap<(usize, u64, bool, bool, u64, usize), DirectFiles>,
+    prepared: BTreeMap<(usize, bool), Arc<FileAuthority>>,
+    captures: BTreeMap<(usize, u64, Writer, bool, u64, usize), DirectFiles>,
 }
 impl FileEpoch {
     pub fn capture(&mut self, vfs: &Vfs, unlimited: bool) -> DirectFiles {
         let mask = vfs.file_descriptors();
-        let clear_setid = !vfs.credentials.has_cap(capabilities::FSETID);
+        let writer = Writer::capture(&vfs.credentials);
         let membership = vfs.shared_files();
         let (identity, revision) = membership.capture_identity();
         let key = (
             identity,
             revision,
-            clear_setid,
+            writer.clone(),
             unlimited,
             FD_FLAGS_REVISION.load(Ordering::Relaxed),
             vfs.file_size_limit.identity(),
@@ -226,7 +257,7 @@ impl FileEpoch {
                 continue;
             }
             let open = descriptor.open.borrow();
-            let Some(prepared) = self.capture_open(vfs, &open, unlimited) else {
+            let Some(prepared) = self.capture_open(vfs, &open, unlimited, &writer) else {
                 continue;
             };
             if matches!(descriptor.open, open_handle::OpenView::Shared(_)) {
@@ -241,7 +272,7 @@ impl FileEpoch {
             Some(membership),
             Some(PublishedFiles {
                 epoch: self.published.clone(),
-                clear_setid,
+                writer,
                 unlimited,
                 limit: vfs.file_size_limit.clone(),
             }),
@@ -261,6 +292,7 @@ impl FileEpoch {
         rings: impl IntoIterator<Item = Arc<Uring>>,
     ) -> BTreeMap<usize, PreparedFile> {
         let mut files = BTreeMap::new();
+        let writer = Writer::capture(&vfs.credentials);
         for ring in rings {
             let state = ring.state.lock().unwrap();
             let retained = state
@@ -274,7 +306,7 @@ impl FileEpoch {
                     files.entry(file.identity())
                 {
                     if let Some(cap) = file.with_retained(vfs, |file| {
-                        self.capture_open(vfs, &file.0.open.borrow(), unlimited)
+                        self.capture_open(vfs, &file.0.open.borrow(), unlimited, &writer)
                     }) {
                         slot.insert(cap);
                     }
@@ -288,25 +320,26 @@ impl FileEpoch {
         vfs: &Vfs,
         o: &OpenDescription,
         unlimited: bool,
+        writer: &Writer,
     ) -> Option<PreparedFile> {
-        let clear_setid = !vfs.credentials.has_cap(capabilities::FSETID);
-        let prepared_key = (Arc::as_ptr(&o.shared) as usize, clear_setid, unlimited);
+        let prepared_key = (Arc::as_ptr(&o.shared) as usize, unlimited);
         if let Some(prepared) = self.prepared.get(&prepared_key) {
             return Some(PreparedFile(
-                prepared.0.clone(),
+                prepared.clone(),
                 vfs.file_size_limit.clone(),
+                writer.clone(),
             ));
         }
-        let (prepared, _, _) = Self::prepare_open(vfs, o, unlimited)?;
-        self.prepared.insert(prepared_key, prepared.clone());
+        let (prepared, _, _) = Self::prepare_open(vfs, o, unlimited, writer)?;
+        self.prepared.insert(prepared_key, prepared.0.clone());
         Some(prepared)
     }
     fn prepare_open(
         vfs: &Vfs,
         o: &OpenDescription,
         unlimited: bool,
+        writer: &Writer,
     ) -> Option<(PreparedFile, NodeRef, Arc<PlainFile>)> {
-        let clear_setid = !vfs.credentials.has_cap(capabilities::FSETID);
         if o.read_node.is_some() {
             return None;
         }
@@ -320,7 +353,7 @@ impl FileEpoch {
             return None;
         }
         let data = data.clone();
-        data.activate(n.mode, n.times);
+        data.activate(n.file_metadata_snapshot());
         let notification = o
             .notification
             .as_ref()
@@ -342,10 +375,10 @@ impl FileEpoch {
                 notification,
                 write_error,
                 unlimited,
-                clear_setid,
                 mount_flags: o.mount.as_ref().map(|m| m.flags.clone()),
             }),
             vfs.file_size_limit.clone(),
+            writer.clone(),
         );
         Some((prepared, node.clone(), data))
     }
@@ -612,7 +645,16 @@ impl DirectFile {
             return None;
         }
         if result.is_ok_and(|n| n != 0) {
-            self.data.modified(self.clear_setid);
+            let writer = &self.prepared.2;
+            self.data.modified(matches!(writer, Writer::Fsetid), |gid| {
+                let mount = self
+                    .file
+                    .as_ref()
+                    .and_then(|file| file.open.mount_resource.get());
+                writer.in_group(mount.map_or(gid, |mount| {
+                    mounts::idmap::Ids::from_mount(&mount.identity).visible(true, gid)
+                }))
+            });
             self.notify_io(inotify::MODIFY);
         }
         Some(result)
@@ -705,6 +747,42 @@ mod tests {
         vfs.import_file(b"/data", bytes).unwrap();
         let fd = vfs.open_at(AT_FDCWD, b"/data", 2, 0).unwrap();
         (vfs, fd)
+    }
+    #[test]
+    fn accepted_setgid_write_uses_caller_groups_and_live_inode_group() {
+        let (mut v, fd) = memory_file(vec![0; 2]);
+        let mut epoch = FileEpoch::default();
+        let manager = epoch.capture(&v, true);
+        v.credentials = Credentials::user(1000, 1000);
+        let outside = epoch.capture(&v, true);
+        v.credentials.groups.push(3000);
+        let member = epoch.capture(&v, true);
+        v.credentials = Credentials::default();
+        let other = v.open_at(AT_FDCWD, b"/late", O_CREAT | 2, 0o755).unwrap();
+        let desc = v.descriptor(other).unwrap();
+        manager.publish_open(&v, &desc.open.borrow());
+        let mut cache = DiskReadCache::default();
+        for fd in [fd, other] {
+            let allowed = member.get(fd).unwrap();
+            let denied = outside.get(fd).unwrap();
+            let FileAccess::Fast(resolved) = outside.resolve(fd).unwrap() else {
+                panic!()
+            };
+            for (file, gid, expected) in [
+                (&allowed, 3000, 0o2745),
+                (&denied, 3000, 0o745),
+                (&resolved, 3000, 0o745),
+                (&allowed, 4000, 0o745),
+                (&allowed, 1000, 0o2745),
+            ] {
+                v.chown_fd(fd, u32::MAX, gid).unwrap();
+                v.chmod_fd(fd, 0o6745).unwrap();
+                assert_eq!(file.write(b"x", Some(0), &mut cache), Some(Ok(1)));
+                let mode =
+                    u32::from_le_bytes(file.stat().unwrap()[16..20].try_into().unwrap()) & 0o7777;
+                assert_eq!(mode, expected, "fd={fd}, gid={gid}");
+            }
+        }
     }
     #[test]
     fn prepared_file_cache_keeps_fork_membership_separate_and_clone_files_shared() {

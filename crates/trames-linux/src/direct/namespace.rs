@@ -547,6 +547,36 @@ mod tests {
     use super::*;
     use trames_memory::{Memory, Permissions};
     #[test]
+    fn omitted_chown_ids_revoke_setid_on_owner_and_worker_paths() {
+        for worker in [false, true] {
+            let mut v = trames_vfs::Vfs::default();
+            v.import_file(b"/file", vec![]).unwrap();
+            let fd = v.open_at(-100, b"/file", 2, 0).unwrap();
+            let direct = DirectSyscalls::default().with_paths(v.path_queries());
+            let mut memory = Memory::default();
+            memory.map(0x1000, 4096, Permissions::RW).unwrap();
+            memory.write(0x1000, b"/file\0").unwrap();
+            let cwd = trames_vfs::AT_FDCWD as i64 as u64;
+            let omit = u32::MAX as u64;
+            for (number, args) in [
+                (54, [cwd, 0x1000, omit, omit, 0, 0]),
+                (54, [fd as u64, 0x1010, omit, omit, 0x1000, 0]),
+                (55, [fd as u64, u64::MAX, u64::MAX, 0, 0, 0]),
+            ] {
+                v.chmod_fd(fd, 0o6755).unwrap();
+                let result = if worker {
+                    direct.invoke_path(number, args, &mut memory).unwrap()
+                } else {
+                    owner(number, args, &mut memory, &mut v)
+                };
+                assert_eq!(result, Ok(0), "number={number} worker={worker}");
+                let mode = u32::from_le_bytes(v.stat_fd(fd).unwrap()[16..20].try_into().unwrap());
+                assert_eq!(mode & 0o7777, 0o755);
+            }
+        }
+    }
+
+    #[test]
     fn posix_acl_flags_and_mask_match_on_owner_and_worker_paths() {
         for worker in [false, true] {
             let mut v = trames_vfs::Vfs::default();

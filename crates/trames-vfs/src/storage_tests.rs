@@ -846,6 +846,164 @@ fn pseudo_views_do_not_enter_the_manifest_or_consume_disk_quota() {
     assert_eq!(v.stat_at(AT_FDCWD, b"/proc/1/status"), Err(Errno(2)));
 }
 #[test]
+fn omitted_chown_matches_linux_owner_group_mode_and_capability_matrix() {
+    let mut v = Vfs::default();
+    v.mkdir_at(AT_FDCWD, b"/tmp", 0o755).unwrap();
+    v.mount(None, b"/tmp", Some(b"tmpfs"), 0, None).unwrap();
+    let fd = v.open_at(AT_FDCWD, b"/tmp/file", 0x42, 0o755).unwrap();
+    let mut record = [0u8; 20];
+    record[..4].copy_from_slice(&0x0200_0000u32.to_le_bytes());
+    for owner in [0, 65534] {
+        for member in [false, true] {
+            for mode in [0o755, 0o4755, 0o2755, 0o2745, 0o6745, 0o6755] {
+                for caps in [false, true] {
+                    v.chown_fd(fd, owner, 0).unwrap();
+                    v.chmod_fd(fd, mode).unwrap();
+                    if caps {
+                        v.set_xattr(fd as i32, None, true, file_caps::NAME, Some(&record), 0)
+                            .unwrap();
+                    }
+                    let after = if member && mode & 0o010 == 0 {
+                        mode & 0o2777
+                    } else {
+                        mode & 0o777
+                    };
+                    let denied = owner == 0 && after != mode;
+                    v.credentials = Credentials::user(65534, if member { 0 } else { 65534 });
+                    let result = v.chown_fd(fd, u32::MAX, u32::MAX);
+                    assert_eq!(
+                        result,
+                        if denied { Err(Errno(1)) } else { Ok(()) },
+                        "owner={owner} member={member} mode={mode:o} caps={caps}"
+                    );
+                    v.credentials = Credentials::default();
+                    let stat = v.stat_fd(fd).unwrap();
+                    assert_eq!(
+                        u32::from_le_bytes(stat[16..20].try_into().unwrap()) & 0o7777,
+                        if denied { mode } else { after }
+                    );
+                    let xattr = v.get_xattr(fd as i32, None, true, file_caps::NAME);
+                    if caps && denied {
+                        assert_eq!(xattr.unwrap(), record);
+                        v.set_xattr(fd as i32, None, true, file_caps::NAME, None, 0)
+                            .unwrap();
+                    } else {
+                        assert_eq!(xattr, Err(Errno(61)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn omitted_chown_denial_preserves_caps_and_success_revokes_them_across_reopen() {
+    let dir = Temp::new();
+    let path = b"/cap-file";
+    let mut record = [0u8; 20];
+    record[..4].copy_from_slice(&0x0200_0000u32.to_le_bytes());
+    {
+        let mut v = dir.open();
+        v.import_reader(path, &mut &b"data"[..], true).unwrap();
+        let fd = v.open_at(AT_FDCWD, path, 2, 0).unwrap();
+        v.chmod_fd(fd, 0o6755).unwrap();
+        v.set_xattr(fd as i32, None, true, file_caps::NAME, Some(&record), 0)
+            .unwrap();
+        v.credentials = Credentials::user(1000, 1000);
+        assert_eq!(v.chown_fd(fd, u32::MAX, u32::MAX), Err(Errno(1)));
+        v.credentials = Credentials::default();
+        assert_eq!(
+            v.get_xattr(fd as i32, None, true, file_caps::NAME).unwrap(),
+            record
+        );
+        v.chmod_fd(fd, 0o755).unwrap();
+        v.credentials = Credentials::user(1000, 1000);
+        v.chown_fd(fd, u32::MAX, u32::MAX).unwrap();
+        v.credentials = Credentials::default();
+        assert_eq!(
+            v.get_xattr(fd as i32, None, true, file_caps::NAME),
+            Err(Errno(61))
+        );
+    }
+    let v = dir.open();
+    assert_eq!(
+        v.get_xattr(AT_FDCWD, Some(path), true, file_caps::NAME),
+        Err(Errno(61))
+    );
+    assert_eq!(v.executable(path).unwrap(), b"data");
+}
+
+#[test]
+fn write_and_truncate_strip_non_executable_setgid_only_outside_the_group() {
+    let mut v = Vfs::default();
+    let fd = v.open_at(AT_FDCWD, b"/file", 0x42, 0o755).unwrap();
+    v.chown_fd(fd, 1000, 3000).unwrap();
+    for member in [false, true] {
+        for op in 0..3 {
+            v.credentials = Credentials::default();
+            v.chmod_fd(fd, 0o6745).unwrap();
+            v.credentials = Credentials::user(1000, 1000);
+            if member {
+                v.credentials.groups.push(3000);
+            }
+            match op {
+                0 => {
+                    v.pwrite(fd, b"x", 0).unwrap();
+                }
+                1 => v.truncate_fd(fd, 0).unwrap(),
+                _ => v.chown_fd(fd, u32::MAX, 1000).unwrap(),
+            }
+            let mode =
+                u32::from_le_bytes(v.stat_fd(fd).unwrap()[16..20].try_into().unwrap()) & 0o7777;
+            assert_eq!(
+                mode,
+                if member { 0o2745 } else { 0o745 },
+                "op={op} member={member}"
+            );
+            if op == 2 {
+                v.credentials = Credentials::default();
+                v.chown_fd(fd, u32::MAX, 3000).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn chown_kills_setid_for_non_directories_even_when_both_ids_are_omitted() {
+    let mut v = Vfs::default();
+    v.import_file(b"/file", vec![]).unwrap();
+    v.mkdir_at(AT_FDCWD, b"/dir", 0o755).unwrap();
+    v.mknod_at(AT_FDCWD, b"/fifo", 0o10666, 0).unwrap();
+    for path in [b"/file".as_slice(), b"/dir", b"/fifo"] {
+        v.chown_at(AT_FDCWD, path, 1000, 1000, false).unwrap();
+    }
+    let fd = v.open_at(AT_FDCWD, b"/file", 0, 0).unwrap();
+    v.credentials = Credentials::user(1000, 1000);
+    for path in [b"/file".as_slice(), b"/dir", b"/fifo"] {
+        for (mode, stripped) in [(0o6755, 0o755), (0o6745, 0o2745)] {
+            let expected = if path == b"/dir" { mode } else { stripped };
+            for (uid, gid) in [(u32::MAX, u32::MAX), (1000, u32::MAX), (u32::MAX, 1000)] {
+                v.chmod_at(AT_FDCWD, path, mode).unwrap();
+                v.chown_at(AT_FDCWD, path, uid, gid, false).unwrap();
+                let stat = v.stat_at(AT_FDCWD, path).unwrap();
+                let after = u32::from_le_bytes(stat[16..20].try_into().unwrap()) & 0o7777;
+                assert_eq!(
+                    after, expected,
+                    "path={path:?} mode={mode:o} uid={uid} gid={gid}"
+                );
+            }
+        }
+    }
+    v.chmod_fd(fd, 0o6755).unwrap();
+    assert_eq!(v.chown_fd(fd, 1001, u32::MAX), Err(Errno(1)));
+    let mode =
+        |v: &Vfs| u32::from_le_bytes(v.stat_fd(fd).unwrap()[16..20].try_into().unwrap()) & 0o7777;
+    assert_eq!(mode(&v), 0o6755);
+    v.chown_fd(fd, u32::MAX, u32::MAX).unwrap();
+    assert_eq!(mode(&v), 0o755);
+}
+
+#[test]
 fn setgid_inheritance_and_setid_bits_follow_guest_ownership() {
     let mut v = Vfs::default();
     v.mkdir_at(AT_FDCWD, b"/shared", 0o777).unwrap();

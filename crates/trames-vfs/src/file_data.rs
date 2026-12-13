@@ -38,6 +38,9 @@ pub(super) struct PlainFile {
 }
 #[derive(Clone, Copy)]
 pub(super) struct FileMeta {
+    // Kept with the mode so a prepared write sees the current owning group
+    // without acquiring the inode lock under the metadata lock.
+    pub gid: u32,
     pub mode: u32,
     pub times: [Timestamp; 3],
 }
@@ -283,12 +286,12 @@ impl PlainFile {
             meta: Mutex::new(None),
         })
     }
-    pub fn activate(&self, mode: u32, times: [Timestamp; 3]) {
+    pub fn activate(&self, initial: FileMeta) {
         let mut meta = self.meta.lock().unwrap();
         // A live mirror may survive an aborted cohort; never overwrite its
         // already-completed effects with stale coordinator fields.
         if meta.is_none() {
-            *meta = Some(FileMeta { mode, times });
+            *meta = Some(initial);
         }
     }
     pub(super) fn begin_transaction(
@@ -312,6 +315,9 @@ impl PlainFile {
     pub(super) fn patch_metadata(&self, before: FileMeta, after: FileMeta) {
         let mut meta = self.meta.lock().unwrap();
         if let Some(meta) = meta.as_mut() {
+            if before.gid != after.gid {
+                meta.gid = after.gid;
+            }
             if before.mode != after.mode {
                 meta.mode = after.mode;
             }
@@ -338,15 +344,10 @@ impl PlainFile {
         }
         *meta
     }
-    pub fn modified(&self, clear_setid: bool) -> Option<FileMeta> {
+    pub fn modified(&self, fsetid: bool, in_group: impl FnOnce(u32) -> bool) -> Option<FileMeta> {
         let mut meta = self.meta.lock().unwrap();
         if let Some(meta) = meta.as_mut() {
-            if clear_setid {
-                meta.mode &= !0o4000;
-                if meta.mode & 0o10 != 0 {
-                    meta.mode &= !0o2000;
-                }
-            }
+            meta.mode &= !dac::write_mask(meta.mode, fsetid, || in_group(meta.gid));
             meta.times[1] = Timestamp::now();
             meta.times[2] = meta.times[1];
         }

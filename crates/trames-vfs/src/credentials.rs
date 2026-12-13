@@ -373,6 +373,15 @@ pub struct Credentials {
     pub groups: Vec<u32>,
     pub caps: capabilities::Capabilities,
 }
+impl Errno {
+    pub(super) fn chown(error: dac::ChownError) -> Self {
+        match error {
+            dac::ChownError::Denied => Errno(1),
+            dac::ChownError::Overflow => Errno(75),
+        }
+    }
+}
+
 impl dac::Subject for Credentials {
     fn fsuid(&self) -> u32 {
         self.fsuid
@@ -1115,40 +1124,34 @@ impl Vfs {
         filesystem: Option<&FsHandle>,
         ids: mounts::idmap::Ids<'_>,
     ) -> Result<()> {
+        let (stored_uid, stored_gid) = (ids.stored(false, uid)?, ids.stored(true, gid)?);
         let _metadata = node.metadata.lock().unwrap();
         #[cfg(all(feature = "hostfs", unix))]
         if let Some(host) = node.host.get() {
             host.metadata_file()?.refresh_permissions(&node)?;
         }
         self.pseudo_metadata_mutable(&node)?;
-        let n = node.borrow_mut();
-        let c = &self.credentials;
+        let n = node.borrow();
         let (owner, group) = ids.owner(n.uid, n.gid);
-        if uid == u32::MAX && owner == u32::MAX || gid == u32::MAX && group == u32::MAX {
-            return Err(Errno(75));
-        }
-        let capable = c.inode_cap(capabilities::CHOWN, owner, group);
-        if uid != u32::MAX
-            && !(c.fsuid == owner && uid == n.uid
-                || capable
-                || owner == u32::MAX && ids.fs_capable(c, capabilities::CHOWN))
-        {
-            return Err(Errno(1));
-        }
-        if gid != u32::MAX
-            && !(c.fsuid == owner && (gid == n.gid || c.in_group(ids.visible(true, gid)))
-                || capable
-                || group == u32::MAX && ids.fs_capable(c, capabilities::CHOWN))
-        {
-            return Err(Errno(1));
-        }
+        let inode = dac::Inode {
+            uid: owner,
+            gid: group,
+            mode: n.file_metadata().mode,
+            directory: matches!(n.content, Content::Directory),
+        };
+        let kill = inode
+            .chown(&self.credentials, uid, gid, || {
+                ids.fs_capable(&self.credentials, capabilities::CHOWN)
+            })
+            .map_err(Errno::chown)?;
+        let (uid, gid) = (stored_uid, stored_gid);
         drop(n);
         if let Some(fs) = filesystem {
             fs.prepare_metadata(&node)?;
         }
         let mut n = node.borrow_mut();
         let old = (n.uid, n.gid, n.mode, n.times[2]);
-        if uid != u32::MAX || gid != u32::MAX {
+        if !inode.directory {
             n.revoke_file_caps()?;
         }
         #[cfg(all(feature = "hostfs", unix))]
@@ -1165,12 +1168,7 @@ impl Vfs {
         if gid != u32::MAX {
             n.gid = gid;
         }
-        if matches!(n.content, Content::File(_)) && (uid != u32::MAX || gid != u32::MAX) {
-            n.mode &= !0o4000;
-            if n.mode & 0o0010 != 0 {
-                n.mode &= !0o2000;
-            }
-        }
+        n.mode &= !kill;
         n.times[2] = storage::Timestamp::now();
         drop(n);
         if let Err(error) = filesystem.map_or(Ok(()), |fs| fs.checkpoint_metadata(&node)) {
@@ -1221,8 +1219,8 @@ impl Vfs {
         let ids = target.path.ids(self);
         self.chown_node(
             target.node.clone(),
-            ids.stored(false, uid)?,
-            ids.stored(true, gid)?,
+            uid,
+            gid,
             Some(&target.path.filesystem(self)),
             ids,
         )
@@ -1265,14 +1263,15 @@ impl Vfs {
             let c = &self.credentials;
             return socket
                 .chown(uid, gid, |[current_uid, current_gid]| {
-                    if !c.inode_cap(capabilities::CHOWN, current_uid, current_gid)
-                        && (c.fsuid != current_uid
-                            || uid != u32::MAX && uid != current_uid
-                            || gid != u32::MAX && gid != current_gid && !c.in_group(gid))
-                    {
-                        return Err(trames_net::NetError(1));
+                    dac::Inode {
+                        uid: current_uid,
+                        gid: current_gid,
+                        mode: 0,
+                        directory: false,
                     }
-                    Ok(())
+                    .chown(c, uid, gid, || false)
+                    .map(|_| ())
+                    .map_err(|e| trames_net::NetError(Errno::chown(e).0))
                 })
                 .map_err(|e| Errno(e.0));
         }
@@ -1280,8 +1279,8 @@ impl Vfs {
         let ids = self.open_ids(open.mount.as_ref());
         self.chown_node(
             node,
-            ids.stored(false, uid)?,
-            ids.stored(true, gid)?,
+            uid,
+            gid,
             open.node
                 .as_ref()
                 .map(|_| open.mount.as_ref().map_or(&self.fs, |m| &m.fs)),

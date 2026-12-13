@@ -564,8 +564,8 @@ impl MappedData {
     pub(super) fn metadata(&self) -> Option<file_data::FileMeta> {
         self.data.borrow().metadata()
     }
-    pub(super) fn activate_metadata(&self, mode: u32, times: [storage::Timestamp; 3]) {
-        self.data.borrow().activate_metadata(mode, times);
+    pub(super) fn activate_metadata(&self, meta: file_data::FileMeta) {
+        self.data.borrow().activate_metadata(meta);
     }
     pub(super) fn patch_metadata(&self, before: file_data::FileMeta, after: file_data::FileMeta) {
         self.data.borrow().patch_metadata(before, after);

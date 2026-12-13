@@ -750,7 +750,10 @@ impl Vfs {
                     }
                     drop(position);
                     if result.as_ref().is_ok_and(|(n, _)| *n != 0) {
-                        data.modified(!self.credentials.has_cap(capabilities::FSETID));
+                        data.modified(self.credentials.has_cap(capabilities::FSETID), |gid| {
+                            self.credentials
+                                .in_group(self.open_ids(o.mount.as_ref()).visible(true, gid))
+                        });
                     }
                     drop(n);
                     if result.as_ref().is_ok_and(|(n, _)| *n != 0) {
@@ -868,18 +871,19 @@ impl Vfs {
             }
         };
         if !readonly && result.is_ok_and(|n| n != 0) {
-            let clear_setid = !self.credentials.has_cap(capabilities::FSETID);
+            let fsetid = self.credentials.has_cap(capabilities::FSETID);
+            let in_group = |gid| {
+                self.credentials
+                    .in_group(self.open_ids(o.mount.as_ref()).visible(true, gid))
+            };
             let shared = if let Content::File(storage::FileData::Plain(data)) = &n.content {
-                data.modified(clear_setid)
+                data.modified(fsetid, in_group)
             } else {
                 None
             };
             if shared.is_none() {
-                if clear_setid && matches!(n.content, Content::File(_)) {
-                    n.mode &= !0o4000;
-                    if n.mode & 0o10 != 0 {
-                        n.mode &= !0o2000;
-                    }
+                if matches!(n.content, Content::File(_)) {
+                    n.mode &= !dac::write_mask(n.mode, fsetid, || in_group(n.gid));
                 }
                 n.times[1] = storage::Timestamp::now();
                 n.times[2] = n.times[1];

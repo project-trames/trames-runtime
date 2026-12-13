@@ -327,12 +327,15 @@ impl Vfs {
         }
         if !state.metadata_done {
             let meta = n.file_metadata();
-            if !self.credentials.has_cap(capabilities::FSETID) {
-                n.mode = meta.mode & !0o4000;
-                if n.mode & 0o10 != 0 {
-                    n.mode &= !0o2000;
-                }
-            }
+            n.mode = meta.mode
+                & !dac::write_mask(
+                    meta.mode,
+                    self.credentials.has_cap(capabilities::FSETID),
+                    || {
+                        self.credentials
+                            .in_group(self.open_ids(open.mount.as_ref()).visible(true, n.gid))
+                    },
+                );
             n.times[1] = storage::Timestamp::now();
             n.times[2] = n.times[1];
             state.metadata_done = true;

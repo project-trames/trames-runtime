@@ -138,6 +138,40 @@ fn local_xattr_permissions_precede_the_per_opcode_unsupported_cache() {
     assert_eq!(c.read(8192), Err(Errno(11)));
 }
 #[test]
+fn local_chown_omitted_ids_checks_mode_before_removing_capabilities() {
+    for (mode, denied) in [(0o106755, true), (0o102745, true), (0o100755, false)] {
+        let (v, dev) = mounted_local();
+        let c = dev.connection().unwrap();
+        let work = waiting(v.path_queries().namespace_work(NamespaceCall::Chown {
+            fd: AT_FDCWD,
+            path: Some(b"/mnt/file".to_vec()),
+            uid: u32::MAX,
+            gid: u32::MAX,
+            nofollow: false,
+            empty: false,
+        }));
+        let work = root(c, work);
+        answer(c, &receive(c, 1, 1), &lookup_entry(70, mode));
+        if denied {
+            assert!(matches!(finish(work), Err(Errno(1))));
+        } else {
+            let work = waiting(work);
+            let get = receive(c, 22, 70);
+            c.write(&reply(id(&get), -61, &[])).unwrap();
+            let work = waiting(work);
+            answer(c, &receive(c, 3, 70), &attributes(170, mode, 0));
+            let work = waiting(work);
+            let set = receive(c, 4, 70);
+            assert_eq!(&set[40..44], &[0; 4]);
+            answer(c, &set, &attributes(170, mode, 0));
+            assert!(matches!(finish(work), Ok(FileValue::Count(0))));
+        }
+        receive(c, 2, 70);
+        assert_eq!(c.read(8192), Err(Errno(11)));
+    }
+}
+
+#[test]
 fn local_chmod_denial_sends_no_setattr_and_does_not_keep_a_mount_writer() {
     let (mut v, dev) = mounted_local();
     let c = dev.connection().unwrap();

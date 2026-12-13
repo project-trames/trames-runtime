@@ -102,13 +102,16 @@ impl Attributes {
         let owner = c.fsuid == node.uid || c.inode_cap(capabilities::FOWNER, node.uid, node.gid);
         match self.change {
             AttributeChange::Mode(_) if !owner => Err(Errno(1)),
-            AttributeChange::Owner(uid, gid)
-                if !c.inode_cap(capabilities::CHOWN, node.uid, node.gid)
-                    && (c.fsuid != node.uid
-                        || uid != u32::MAX && uid != node.uid
-                        || gid != u32::MAX && gid != node.gid && !c.in_group(gid)) =>
-            {
-                Err(Errno(1))
+            AttributeChange::Owner(uid, gid) => {
+                dac::Inode {
+                    uid: node.uid,
+                    gid: node.gid,
+                    mode: node.mode,
+                    directory: self.node.directory,
+                }
+                .chown(c, uid, gid, || false)
+                .map_err(Errno::chown)?;
+                Ok(())
             }
             AttributeChange::Times(times) if !owner => {
                 if times.is_some_and(|t| !t.iter().all(|p| p[1] == UTIME_NOW)) {
@@ -184,13 +187,17 @@ impl Attributes {
                 }
                 // Without negotiated HANDLE_KILLPRIV Linux refreshes the inode
                 // before calculating the mode removed by non-directory chown.
-                if !self.node.directory {
-                    let mode = self.node.borrow().mode;
-                    let kill = (mode & 0o4000) | if mode & 0o2010 == 0o2010 { 0o2000 } else { 0 };
-                    if kill != 0 {
-                        valid |= 1;
-                        body[68..72].copy_from_slice(&(mode & !kill).to_le_bytes());
-                    }
+                let node = self.node.borrow();
+                let inode = dac::Inode {
+                    uid: node.uid,
+                    gid: node.gid,
+                    mode: node.mode,
+                    directory: self.node.directory,
+                };
+                let kill = inode.chown_mask(&self.credentials);
+                if kill != 0 {
+                    valid |= 1;
+                    body[68..72].copy_from_slice(&(node.mode & !kill).to_le_bytes());
                 }
             }
             AttributeChange::Times(times) => {
@@ -221,13 +228,11 @@ impl Attributes {
                 valid = 8 | 512; // SIZE | LOCKOWNER
                 body[16..24].copy_from_slice(&length.to_le_bytes());
                 body[24..32].copy_from_slice(&self.lock_owner.to_le_bytes());
-                if !self.credentials.has_cap(capabilities::FSETID) {
-                    let mode = self.node.borrow().mode;
-                    let kill = (mode & 0o4000) | if mode & 0o2010 == 0o2010 { 0o2000 } else { 0 };
-                    if kill != 0 {
-                        valid |= 1;
-                        body[68..72].copy_from_slice(&(mode & !kill).to_le_bytes());
-                    }
+                let node = self.node.borrow();
+                let kill = killpriv::mode_mask(&node, &self.credentials);
+                if kill != 0 {
+                    valid |= 1;
+                    body[68..72].copy_from_slice(&(node.mode & !kill).to_le_bytes());
                 }
             }
         }

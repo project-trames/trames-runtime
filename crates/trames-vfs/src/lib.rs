@@ -494,7 +494,7 @@ impl Inode {
             }
         }
         if let Content::File(data) = &node.content {
-            data.activate_metadata(node.mode, node.times);
+            data.activate_metadata(node.file_metadata_snapshot());
         }
         node.identity = trames_memory::new_backing_identity();
         Self {
@@ -543,10 +543,7 @@ impl Inode {
         let canonical = state_guard.file_metadata();
         state_guard.mode = canonical.mode;
         state_guard.times = canonical.times;
-        let before = file_data::FileMeta {
-            mode: state_guard.mode,
-            times: state_guard.times,
-        };
+        let before = state_guard.file_metadata_snapshot();
         InodeWrite {
             owner_cell: self,
             state_guard,
@@ -592,11 +589,8 @@ impl std::ops::DerefMut for InodeWrite<'_> {
 impl Drop for InodeWrite<'_> {
     fn drop(&mut self) {
         if let Content::File(data) = &self.state_guard.content {
-            let after = file_data::FileMeta {
-                mode: self.state_guard.mode,
-                times: self.state_guard.times,
-            };
-            data.activate_metadata(after.mode, after.times);
+            let after = self.state_guard.file_metadata_snapshot();
+            data.activate_metadata(after);
             data.patch_metadata(self.before, after);
         }
         if self.state_guard.seals.is_none() {
@@ -655,7 +649,11 @@ impl Node {
                 return meta;
             }
         }
+        self.file_metadata_snapshot()
+    }
+    fn file_metadata_snapshot(&self) -> file_data::FileMeta {
         file_data::FileMeta {
+            gid: self.gid,
             mode: self.mode,
             times: self.times,
         }

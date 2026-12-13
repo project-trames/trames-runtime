@@ -24,11 +24,10 @@ pub(super) fn removed_capabilities(fs: &Mounted, result: Result<Vec<u8>>) -> Res
         Err(error) => Err(error),
     }
 }
-fn mode_mask(mode: u32, credentials: &Credentials) -> u32 {
-    if credentials.has_cap(capabilities::FSETID) {
-        return 0;
-    }
-    (mode & 0o4000) | if mode & 0o2010 == 0o2010 { 0o2000 } else { 0 }
+pub(super) fn mode_mask(node: &Node, credentials: &Credentials) -> u32 {
+    dac::write_mask(node.mode, credentials.has_cap(capabilities::FSETID), || {
+        credentials.in_group(node.gid)
+    })
 }
 #[derive(Clone, Copy)]
 enum Phase {
@@ -52,7 +51,7 @@ impl Preparation {
         &self.node
     }
     fn next_mode(&self) -> Option<Phase> {
-        (mode_mask(self.node.borrow().mode, &self.credentials) != 0).then_some(Phase::Refresh)
+        (mode_mask(&self.node.borrow(), &self.credentials) != 0).then_some(Phase::Refresh)
     }
     fn request(&self) -> Result<Arc<Request>> {
         let fs = &self.file.reference.fs;
@@ -74,11 +73,12 @@ impl Preparation {
                 (3, vec![0; 16])
             }
             Phase::Mode => {
-                let mode = self.node.borrow().mode;
+                let node = self.node.borrow();
                 let mut body = vec![0; 88];
                 body[..4].copy_from_slice(&1u32.to_le_bytes());
-                body[68..72]
-                    .copy_from_slice(&(mode & !mode_mask(mode, &self.credentials)).to_le_bytes());
+                body[68..72].copy_from_slice(
+                    &(node.mode & !mode_mask(&node, &self.credentials)).to_le_bytes(),
+                );
                 (4, body)
             }
         };
@@ -103,7 +103,7 @@ impl File {
         let phase = if fs.xattr_unsupported.load(Ordering::Relaxed) & 2 == 0 {
             Some(Phase::Capabilities)
         } else {
-            (mode_mask(node.borrow().mode, &v.credentials) != 0).then_some(Phase::Refresh)
+            (mode_mask(&node.borrow(), &v.credentials) != 0).then_some(Phase::Refresh)
         };
         let Some(phase) = phase else {
             return self.request(v, opcode, &body, ResultKind::File(result));
@@ -164,7 +164,7 @@ impl Metadata {
             }
             Phase::Refresh => {
                 fs.refresh_permission_attr(&preparation.node, &mut result?, version, false)?;
-                (mode_mask(preparation.node.borrow().mode, &preparation.credentials) != 0)
+                (mode_mask(&preparation.node.borrow(), &preparation.credentials) != 0)
                     .then_some(Phase::Mode)
             }
             Phase::Mode => {
