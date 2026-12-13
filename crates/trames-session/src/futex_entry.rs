@@ -361,7 +361,7 @@ mod tests {
         let table = futex::Futexes::default();
         let mut m = memory();
         word(&mut m, 0x1ff8, 0x3000, true);
-        let memory = Faults {
+        let mut memory = Faults {
             memory: m,
             at: 0x2000,
             wait: Arc::new(PageWait::default()),
@@ -372,7 +372,6 @@ mod tests {
             Err(Error::Page(_))
         ));
         assert_eq!(table.wake((0, 7, 0x3000), 1, 1), 0);
-        let mut memory = memory;
         memory
             .memory
             .write_array(0x1ff8, 99u64.to_le_bytes())
@@ -385,6 +384,56 @@ mod tests {
         };
         assert_eq!(table.wake((0, 7, 0x3000), 1, 1), 1);
         assert!(woken(&wait));
+    }
+    #[test]
+    fn absolute_futex_deadlines_keep_the_session_epoch_through_fault_and_pause() {
+        for (number, args) in [
+            (98, [0x3000, 137, 0, 0x1100, 0, 1]),
+            (449, [0x1000, 1, 0, 0x1100, 1, 0]),
+            (455, [0x3000, 0, 1, 130, 0x1100, 1]),
+        ] {
+            let clock = trames_shared::monotonic::Monotonic::session(false, false);
+            let table = futex::Futexes::with_clock(clock.clone());
+            let started = Instant::now();
+            let expected = clock.epoch(started) + Duration::from_secs(10);
+            let mut memory = Faults {
+                memory: memory(),
+                at: 0x3000,
+                wait: Arc::default(),
+            };
+            word(&mut memory.memory, 0x1000, 0x3000, true);
+            memory
+                .memory
+                .write_array(0x1100, 10u64.to_le_bytes())
+                .unwrap();
+            let mut call = Call::new(number, args);
+            assert!(matches!(
+                call.progress(&table, &mut memory, (7, 1), started, None),
+                Err(Error::Page(_))
+            ));
+            clock.set_paused(true);
+            memory
+                .memory
+                .write_array(0x1100, 500u64.to_le_bytes())
+                .unwrap();
+            memory.wait.finish();
+            let Ok(Ready::Wait(WaitState::Futex {
+                wait,
+                deadline: Some(deadline),
+            })) = call.progress(&table, &mut memory, (7, 1), started, None)
+            else {
+                panic!("original wait")
+            };
+            assert_eq!(deadline.host(), None);
+            clock.set_paused(false);
+            assert_eq!(
+                deadline.host(),
+                clock.host_deadline(expected),
+                "number={number}"
+            );
+            assert_eq!(table.wake((0, 7, 0x3000), 1, 1), 1);
+            assert!(wait.woken());
+        }
     }
     #[test]
     fn live_value_fault_retains_vector_identity_and_absolute_timeout() {
