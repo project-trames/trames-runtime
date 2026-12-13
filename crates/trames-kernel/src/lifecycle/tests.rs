@@ -68,13 +68,16 @@ fn exec_moves_lease_and_stop_only_follows_the_original() {
     let (a, b) = (thread(3), thread(4));
     group.enter(&a, 3);
     group.enter(&b, 4);
-    let wait = group.migrate(&b, Arc::default).unwrap();
+    let (wait, _) = group.migrate(&b, Arc::default).unwrap();
     assert_eq!(group.begin_stop(19, || true), Some(true));
     let displaced = group.register(&b, 3).unwrap();
     assert!(Arc::ptr_eq(&a, &displaced.task.unwrap()));
-    assert!(group.finish(3, &Arc::downgrade(&a), None).is_empty());
+    assert!(group.finish(3, &Arc::downgrade(&a), None).is_none());
     assert_eq!(group.acknowledge(), None);
-    let requests = group.finish(4, &Arc::downgrade(&b), Some(true));
+    let requests = group
+        .finish(4, &Arc::downgrade(&b), Some(true))
+        .unwrap()
+        .migrations;
     assert!(requests[0].ptr_eq(&Arc::downgrade(&wait)));
     assert_eq!(group.acknowledge(), None);
     group.hold(3, false);
@@ -195,7 +198,7 @@ fn displacement_and_late_exit_do_not_steal_a_migration_or_charge_twice() {
     let (a, b) = (thread(3), thread(4));
     group.register(&a, 3);
     group.enter(&b, 4);
-    let wait = group.migrate(&b, Arc::default).unwrap();
+    let (wait, _) = group.migrate(&b, Arc::default).unwrap();
     let check = |group: &TaskGroup<Thread, ()>| {
         let usage = group.usage(8192);
         assert_eq!(usage.peak_bytes, 8192);
@@ -236,5 +239,41 @@ fn accounting_moves_only_on_matching_final_cleanup() {
     assert_eq!(
         group.io_usage().text(),
         b"rchar: 8\nwchar: 0\nsyscr: 1\nsyscw: 0\n"
+    );
+}
+
+#[test]
+fn slot_tokens_follow_rekeyed_leases_and_pending_work_without_backend_callbacks() {
+    let mut group = TaskGroup::<Thread, (), u32>::default();
+    let (a, b) = (thread(3), thread(4));
+    let (old, live) = (Arc::downgrade(&a), Arc::downgrade(&b));
+    group.enter(&a, 3);
+    group.enter(&b, 4);
+    assert_eq!(group.bind_interrupt(3, &old, 10).unwrap().pending, None);
+    let (wait, target) = group.migrate(&b, Arc::default).unwrap();
+    assert_eq!(target, None);
+    assert_eq!(group.register(&b, 3).unwrap().interrupt, Some(10));
+    assert_eq!(group.bind_interrupt(3, &old, 77).err(), Some(77));
+    let binding = group.bind_interrupt(4, &live, 11).unwrap();
+    assert_eq!(binding.pending, Some(11));
+    assert_eq!(binding.previous, None);
+    assert_eq!(group.interrupt_target(3), Some(&11));
+    assert_eq!(
+        group
+            .interrupt_targets()
+            .copied()
+            .collect::<alloc::vec::Vec<_>>(),
+        [11]
+    );
+    let released = group.finish(4, &live, None).unwrap();
+    assert_eq!(released.interrupt, Some(11));
+    assert!(released.migrations[0].ptr_eq(&Arc::downgrade(&wait)));
+    assert!(group.interrupt_targets().next().is_none());
+    assert_eq!(group.bind_interrupt(3, &live, 12).err(), Some(12));
+    group.enter(&b, 3);
+    group.kill();
+    assert_eq!(
+        group.bind_interrupt(3, &live, 13).unwrap().pending,
+        Some(13)
     );
 }

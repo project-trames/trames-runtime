@@ -10,6 +10,14 @@ use std::sync::{
     Arc, Mutex, Weak,
 };
 
+type InterruptTarget = Arc<dyn trames_execution::ExecutionInterrupt>;
+
+fn interrupt_all(targets: Vec<InterruptTarget>) {
+    for target in targets {
+        target.request_exit();
+    }
+}
+
 #[derive(Default)]
 pub struct Group {
     pub(crate) posix_timers: std::sync::OnceLock<Arc<crate::timers::CpuSchedule>>,
@@ -27,7 +35,8 @@ pub struct Group {
 }
 #[derive(Default)]
 struct State {
-    group: crate::lifecycle::group::TaskGroup<IoTask, crate::completion::Completion>,
+    group:
+        crate::lifecycle::group::TaskGroup<IoTask, crate::completion::Completion, InterruptTarget>,
     child: Weak<Child>,
     tgid: u32,
 }
@@ -63,6 +72,9 @@ impl crate::lifecycle::group::Accounting for IoTask {
     }
 }
 impl State {
+    fn interrupts(&self) -> Vec<InterruptTarget> {
+        self.group.interrupt_targets().cloned().collect()
+    }
     fn tasks(&self) -> Vec<Arc<IoTask>> {
         self.group.live_members().map(|(_, t)| t).collect()
     }
@@ -143,7 +155,7 @@ impl Group {
     /// Original members observe one terminal request at their next boundary.
     /// Kicks and readiness target existing executors; no owner RPC is needed.
     pub fn request_exit(&self, status: i32) -> i32 {
-        let (status, tasks) = {
+        let (status, tasks, targets) = {
             let mut state = self.state.lock().unwrap();
             let status = state.group.begin_group_exit(status);
             if self.termination.load(Ordering::Relaxed) != 0 {
@@ -151,9 +163,9 @@ impl Group {
             }
             self.termination.store(status as u32 + 1, Ordering::Relaxed);
             state.group.kill();
-            state.group.interrupt_all();
-            (status, state.tasks())
+            (status, state.tasks(), state.interrupts())
         };
+        interrupt_all(targets);
         for task in tasks {
             task.wake_control();
         }
@@ -205,16 +217,17 @@ impl Group {
         self.state.lock().unwrap().group.live_members().collect()
     }
     pub(crate) fn finish_exit(&self, pid: u32, task: &Arc<IoTask>) -> Option<i32> {
-        let (notice, status, migrations) = {
+        let (notice, cleanup) = {
             let mut state = self.state.lock().unwrap();
             let cleanup = state.group.finish_exit(pid, task)?;
-            (state.acknowledge(), cleanup.status, cleanup.migrations)
+            (state.acknowledge(), cleanup)
         };
-        complete_migrations(migrations);
+        drop(cleanup.interrupt);
+        complete_migrations(cleanup.migrations);
         if let Some(notice) = notice {
             notice.publish();
         }
-        status
+        cleanup.status
     }
     pub fn pidfd(&self) -> Option<Arc<trames_vfs::PidFd>> {
         let state = self.state.lock().unwrap();
@@ -243,13 +256,31 @@ impl Group {
         if !task.scheduling.replace_affinity(mask) {
             return None;
         }
-        let wait = state.group.migrate(task, Arc::default);
+        let migration = state
+            .group
+            .migrate(task, Arc::default)
+            .map(|(wait, target)| (wait, target.cloned()));
         drop(state);
+        let wait = migration.map(|(wait, target)| {
+            if let Some(target) = target {
+                target.request_exit();
+            }
+            wait
+        });
         task.wake_control();
         wait
     }
     pub fn interrupt_member(&self, pid: u32) {
-        self.state.lock().unwrap().group.interrupt_member(pid);
+        let target = self
+            .state
+            .lock()
+            .unwrap()
+            .group
+            .interrupt_target(pid)
+            .cloned();
+        if let Some(target) = target {
+            target.request_exit();
+        }
     }
     pub fn quiescent(&self, pid: u32) -> bool {
         self.state.lock().unwrap().group.quiescent(pid)
@@ -308,21 +339,22 @@ impl Group {
         }
     }
     pub(crate) fn retire(&self, pid: u32, original: &IoTask, mark: impl FnOnce()) {
-        let (notice, migrations) = {
+        let (notice, removed) = {
             let mut s = self.state.lock().unwrap();
             mark();
             let Some(removed) = s.group.retire(pid, original) else {
                 return;
             };
-            (s.acknowledge(), removed.migrations)
+            (s.acknowledge(), removed)
         };
-        complete_migrations(migrations);
+        drop(removed.interrupt);
+        complete_migrations(removed.migrations);
         if let Some(notice) = notice {
             notice.publish();
         }
     }
     pub fn consume_stop(&self, signal: u32, take: impl FnOnce() -> bool) -> bool {
-        let (tasks, notice) = {
+        let (tasks, notice, targets) = {
             let mut state = self.state.lock().unwrap();
             let Some(first) = state.group.begin_stop(signal, take) else {
                 return false;
@@ -331,11 +363,11 @@ impl Group {
                 self.stop_generation.fetch_add(1, Ordering::Relaxed);
                 self.stopped.store(true, Ordering::Relaxed);
             }
-            state.group.interrupt_all();
             let tasks = state.tasks();
             let notice = state.acknowledge();
-            (tasks, notice)
+            (tasks, notice, state.interrupts())
         };
+        interrupt_all(targets);
         if let Some(notice) = notice {
             notice.publish();
         }
@@ -464,24 +496,33 @@ impl Group {
         self.state.lock().unwrap().tasks().into_iter().next()
     }
     fn finish(&self, pid: u32, task: &Weak<IoTask>, held: Option<bool>) {
-        let (notice, migrations) = {
-            let mut s = self.state.lock().unwrap();
-            let migrations = s.group.finish(pid, task, held);
-            (s.acknowledge(), migrations)
+        let (notice, release) = {
+            let mut state = self.state.lock().unwrap();
+            let Some(release) = state.group.finish(pid, task, held) else {
+                return;
+            };
+            (state.acknowledge(), release)
         };
-        complete_migrations(migrations);
+        drop(release.interrupt);
+        complete_migrations(release.migrations);
         if let Some(notice) = notice {
             notice.publish();
         }
     }
 }
 impl Lease {
-    pub fn bind_interrupt(&self, interrupt: Arc<dyn trames_execution::ExecutionInterrupt>) -> bool {
+    pub fn bind_interrupt(&self, interrupt: InterruptTarget) -> bool {
         let mut state = self.group.state.lock().unwrap();
-        if !state.group.bind_interrupt(self.pid, &self.task, interrupt) {
-            return false;
+        let result = state.group.bind_interrupt(self.pid, &self.task, interrupt);
+        let ready = result.is_ok()
+            && (!self.group.stopped() || self.task.upgrade().is_some_and(|t| !t.job_stopped()));
+        drop(state);
+        if let Ok(binding) = result {
+            if let Some(target) = binding.pending {
+                target.request_exit();
+            }
         }
-        !self.group.stopped() || self.task.upgrade().is_some_and(|t| !t.job_stopped())
+        ready
     }
     pub fn finish(mut self, held: Option<bool>) {
         self.held = held;
@@ -515,6 +556,10 @@ mod tests {
         }
         let kick = Arc::new(Kick::default());
         assert!(running.bind_interrupt(kick.clone()));
+        assert!(
+            kick.0.swap(false, Ordering::Relaxed),
+            "migration preceded interrupt binding"
+        );
         assert!(!stale.bind_interrupt(Arc::new(Kick::default())));
         drop(stale);
         group.interrupt_member(42);
@@ -610,6 +655,66 @@ mod tests {
         b.exit();
         assert!(!group.has_live_members());
         assert_eq!(group.usage().cpu, Duration::from_secs(6));
+    }
+    #[test]
+    fn execution_interrupts_and_released_handles_run_after_unlock() {
+        struct Probe {
+            group: Weak<Group>,
+            calls: Arc<AtomicUsize>,
+            drops: Arc<AtomicUsize>,
+            blocked: Arc<AtomicUsize>,
+        }
+        impl Probe {
+            fn check(&self) {
+                let group = self.group.upgrade().unwrap();
+                if group.state.try_lock().is_err() {
+                    self.blocked.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        impl trames_execution::ExecutionInterrupt for Probe {
+            fn request_exit(&self) {
+                self.check();
+                self.calls.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.check();
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let (a, b, _child) = family();
+        let group = a.lifecycle();
+        let (calls, drops, blocked) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let probe = || {
+            Arc::new(Probe {
+                group: Arc::downgrade(&group),
+                calls: calls.clone(),
+                drops: drops.clone(),
+                blocked: blocked.clone(),
+            })
+        };
+        let first = group.enter(&a, 42);
+        let second = group.enter(&b, 43);
+        assert!(first.bind_interrupt(probe()));
+        assert!(first.bind_interrupt(probe()));
+        assert!(second.bind_interrupt(probe()));
+        group.interrupt_member(42);
+        let wait = group.affinity(&a, 2).unwrap();
+        assert!(!wait.finished());
+        assert!(group.consume_stop(19, || true));
+        group.request_exit(9);
+        assert_eq!(calls.load(Ordering::Relaxed), 6);
+        drop(first);
+        assert!(wait.finished());
+        drop(second);
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
+        assert_eq!(blocked.load(Ordering::Relaxed), 0);
     }
     fn family() -> (Arc<IoTask>, Arc<IoTask>, Arc<Child>) {
         let a = Arc::new(IoTask::default());
