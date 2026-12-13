@@ -6,6 +6,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
 };
+use trames_net::batch::{BatchProgress, Direction};
 
 pub(super) fn number(number: u32) -> bool {
     matches!(number, 206 | 207 | 211 | 212 | 243 | 269)
@@ -19,12 +20,10 @@ pub(super) struct Message {
 #[derive(Default)]
 struct State {
     fault: Option<trames_memory::PageFault>,
-    sent: Option<u64>,
+    batch: BatchProgress,
     copy: Option<crate::copy_replay::Replay>,
     finish_copy: Option<crate::copy_replay::Replay>,
     input: Option<Box<file_input::Bytes>>,
-    completed: u64,
-    requested: u64,
     batch_header: Option<u64>,
     active: Option<Prepared>,
     terminal: Option<Result<u64, Errno>>,
@@ -123,7 +122,7 @@ impl Message {
         if state.partial.is_none() {
             let prefix = state.active.as_ref().and_then(Prepared::partial);
             let partial = if let Some(header) = state.batch_header {
-                let count = state.completed + u64::from(prefix.is_some());
+                let count = state.batch.completed() + u64::from(prefix.is_some());
                 if count == 0 {
                     return None;
                 }
@@ -165,7 +164,7 @@ impl Message {
                     state.fault = Some(fault);
                     return Some(Err(Errno(14)));
                 }
-                Err(_) if state.completed != 0 => Ok(state.completed),
+                Err(_) if state.batch.completed() != 0 => Ok(state.batch.completed()),
                 Err(_) => Err(Errno(14)),
             });
         }
@@ -235,15 +234,12 @@ impl Message {
         let batch = matches!(number, 243 | 269);
         let receive = number == 243;
         let original_flags = socket_flags(number, a);
-        let count = if batch {
-            if receive {
-                a[2] as u32 as u64
-            } else {
-                (a[2] as u32).min(1024) as u64
-            }
+        let direction = if receive {
+            Direction::Receive
         } else {
-            1
+            Direction::Send
         };
+        let count = if batch { direction.count(a[2]) } else { 1 };
         loop {
             if state.partial.is_some() {
                 return self.partial_result(&mut state, memory).unwrap();
@@ -251,21 +247,17 @@ impl Message {
             if state.terminal.is_some() {
                 return self.finish_state(&mut state, memory);
             }
-            if state.completed == count {
+            if state.batch.completed() == count {
                 state.terminal = Some(Ok(count));
                 continue;
             }
-            let flags = if receive {
-                crate::network_batch::Receive::flags(original_flags, state.completed)
-            } else {
-                original_flags
-            };
+            let flags = direction.flags(original_flags, state.batch.completed());
             let result = (|| {
-                if let Some(sent) = state.sent {
+                if let Some(sent) = state.batch.pending() {
                     return Ok(sent);
                 }
                 let header = if batch {
-                    a[1].checked_add(state.completed * 64).ok_or(Errno(14))?
+                    state.batch.header(a[1]).ok_or(Errno(14))?
                 } else {
                     a[1]
                 };
@@ -313,7 +305,7 @@ impl Message {
                             requested,
                         )
                     };
-                    state.requested = requested;
+                    state.batch.set_requested(requested);
                     state.active = Some(prepared);
                 }
                 if state.recheck {
@@ -346,7 +338,7 @@ impl Message {
             match result {
                 Ok(sent) if !batch => state.terminal = Some(Ok(sent)),
                 Ok(sent) => {
-                    state.sent = Some(sent);
+                    state.batch.transferred(sent);
                     // msg_len copyout follows the transport effect. A failed
                     // copyout must never replay a send or count this item.
                     let header = state.batch_header.unwrap();
@@ -367,29 +359,22 @@ impl Message {
                         return Err(Errno(14));
                     }
                     if copied.is_err() {
-                        state.terminal = Some(if state.completed == 0 {
-                            Err(Errno(14))
-                        } else {
-                            Ok(state.completed)
-                        });
+                        state.terminal = Some(state.batch.fail(Errno(14)));
                         continue;
                     }
-                    state.completed += 1;
                     state.active = None;
-                    state.sent = None;
                     state.copy = None;
                     state.input = None;
-                    if !receive && sent < state.requested
-                        || self.receive.as_ref().is_some_and(|r| r.expired())
-                    {
-                        state.terminal = Some(Ok(state.completed));
+                    if state.batch.published(direction, || {
+                        self.receive.as_ref().is_some_and(|r| r.expired())
+                    }) {
+                        state.terminal = Some(Ok(state.batch.completed()));
                     }
                 }
                 Err(Errno(11))
-                    if state.completed == 0
-                        || receive
-                            && flags & 0x40 == 0
-                            && socket.flags() & trames_vfs::O_NONBLOCK == 0 =>
+                    if state.batch.retry(direction, flags, || {
+                        socket.flags() & trames_vfs::O_NONBLOCK != 0
+                    }) =>
                 {
                     state.recheck = true;
                     return Err(Errno(11));
@@ -403,11 +388,7 @@ impl Message {
                     if error.0 == 32 && signals_pipe(number, a) {
                         self.pipe.store(true, Ordering::Relaxed);
                     }
-                    state.terminal = Some(if state.completed == 0 {
-                        Err(error)
-                    } else {
-                        Ok(state.completed)
-                    });
+                    state.terminal = Some(state.batch.fail(error));
                 }
             }
         }
@@ -469,6 +450,46 @@ mod tests {
         let rx = v.socket_operation(peer).unwrap();
         rx.set_option(1, 18, 6).unwrap();
         (v, tx, peer, rx)
+    }
+    #[test]
+    fn zero_length_send_is_not_repeated_when_batch_length_copy_faults() {
+        let (_v, fd, socket) = socket();
+        for failed in [false, true] {
+            let mut m = memory();
+            m.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+            m.unmap(0x3000, PAGE_SIZE).unwrap();
+            let page = crate::direct::file::copyout_tests::install(&mut m, 0x3000);
+            let header = 0x3000 - 56 - 2;
+            m.write_array(header, [0u8; 56]).unwrap();
+            let args = [fd as u64, header, 1, 0, 0, 0];
+            let call = Message::new(269, args, &m, 16, Some(trames_net::MAX_TRANSFER)).unwrap();
+            let mut sends = 0;
+            assert_eq!(
+                call.progress_with(&socket, 269, args, &mut m, |bytes, _, _| {
+                    sends += 1;
+                    assert!(bytes.is_empty());
+                    Ok(0)
+                }),
+                Err(Errno(14))
+            );
+            assert_eq!(sends, 1);
+            assert!(call.take_fault().is_some());
+            m.write(0x2ffe, b"ZZ").unwrap();
+            if failed {
+                m.unmap(0x3000, PAGE_SIZE).unwrap();
+            } else {
+                page.finish();
+            }
+            for _ in 0..2 {
+                assert_eq!(
+                    call.progress_with(&socket, 269, args, &mut m, |_, _, _| panic!(
+                        "repeated send"
+                    )),
+                    if failed { Err(Errno(14)) } else { Ok(1) }
+                );
+            }
+            assert_eq!(m.read_array::<2>(0x2ffe).unwrap(), *b"ZZ");
+        }
     }
     #[test]
     fn partial_batch_length_copy_keeps_original_progress_through_page_wait_and_failure() {

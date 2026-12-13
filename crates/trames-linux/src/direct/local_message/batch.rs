@@ -2,6 +2,7 @@
 //! A single retained batch owns its progress, current message and resolved target.
 use super::*;
 use std::sync::Mutex;
+use trames_net::batch::{BatchProgress, Direction};
 
 pub(super) struct Batch {
     state: Mutex<State>,
@@ -10,13 +11,11 @@ pub(super) struct Batch {
 #[derive(Default)]
 struct State {
     fault: Option<trames_memory::PageFault>,
-    sent: Option<u64>,
+    batch: BatchProgress,
     copy: Option<crate::copy_replay::Replay>,
     finish_copy: Option<crate::copy_replay::Replay>,
     input: Option<Box<file_input::Bytes>>,
-    completed: u64,
     active: Option<RetainedByte>,
-    requested: u64,
     terminal: Option<Result<u64, Errno>>,
     finished: bool,
     pipe: bool,
@@ -54,9 +53,7 @@ impl Batch {
         self.state.lock().unwrap().fault.take()
     }
     pub fn new(number: u32, args: [u64; 6], memory: &impl CpuMemory) -> Result<Self, Errno> {
-        if args[3] as u32 & 0x8000_0000 != 0 {
-            return Err(Errno(22));
-        }
+        trames_net::batch::check_flags(args[3] as u32).map_err(|e| Errno(e.0))?;
         Ok(Self {
             state: Mutex::default(),
             receive: if number == 243 {
@@ -78,10 +75,10 @@ impl Batch {
     pub fn partial_receive(&self, memory: &mut impl CpuMemory) -> Option<Result<u64, Errno>> {
         self.receive.as_ref()?;
         let mut state = self.state.lock().unwrap();
-        if state.completed == 0 {
+        if state.batch.completed() == 0 {
             return None;
         }
-        let result = Ok(state.completed);
+        let result = Ok(state.batch.completed());
         state.terminal = Some(result);
         let result = if memory.async_faults_possible() {
             let copies = state.finish_copy.get_or_insert_with(Default::default);
@@ -134,11 +131,12 @@ impl Batch {
         let a = accepted.args;
         let receive = self.receive.is_some();
         let operation = if receive { 212 } else { 211 };
-        let count = if receive {
-            a[2] as u32 as u64
+        let direction = if receive {
+            Direction::Receive
         } else {
-            (a[2] as u32).min(1024) as u64
+            Direction::Send
         };
+        let count = direction.count(a[2]);
         loop {
             if let Some(result) = state.terminal {
                 let result = if !state.finished {
@@ -161,22 +159,18 @@ impl Batch {
                 state.terminal = Some(result);
                 return Some(result);
             }
-            if state.completed == count {
+            if state.batch.completed() == count {
                 state.terminal = Some(Ok(count));
                 continue;
             }
-            let flags = if receive {
-                crate::network_batch::Receive::flags(a[3] as u32, state.completed)
-            } else {
-                a[3] as u32
-            };
+            let flags = direction.flags(a[3] as u32, state.batch.completed());
             let mut deferred = false;
             let result = (|| {
-                let header = a[1].checked_add(state.completed * 64).ok_or(Errno(14))?;
+                let header = state.batch.header(a[1]).ok_or(Errno(14))?;
                 let item_args = [a[0], header, flags as u64, 0, 0, 0];
                 if state.active.is_none() {
                     if !receive {
-                        state.requested = if memory.async_faults_possible() {
+                        let requested = if memory.async_faults_possible() {
                             let input = state.input.get_or_insert_with(Default::default);
                             let reader = file_input::Reader::new(memory, input);
                             let result = crate::network_batch::requested(&reader, header);
@@ -188,6 +182,7 @@ impl Batch {
                         } else {
                             crate::network_batch::requested(memory, header)?
                         };
+                        state.batch.set_requested(requested);
                     }
                     match direct.prepare_local_context(
                         fd,
@@ -205,7 +200,7 @@ impl Batch {
                         }
                     }
                 }
-                let sent = if let Some(sent) = state.sent {
+                let sent = if let Some(sent) = state.batch.pending() {
                     sent
                 } else {
                     direct
@@ -221,7 +216,7 @@ impl Batch {
                             Err(Errno(11))
                         })?
                 };
-                state.sent = Some(sent);
+                state.batch.transferred(sent);
                 // Match Linux: msg_len copyout follows transport effects.
                 // A later EFAULT cannot undo delivery or replay this packet.
                 let address = header.checked_add(56).ok_or(Errno(14))?;
@@ -255,22 +250,18 @@ impl Batch {
                 return None;
             }
             match result {
-                Ok(sent) => {
-                    let short = !receive && sent < state.requested
-                        || self.receive.as_ref().is_some_and(|r| r.expired());
-                    state.completed += 1;
+                Ok(_) => {
+                    let short = state.batch.published(direction, || {
+                        self.receive.as_ref().is_some_and(|r| r.expired())
+                    });
                     state.active = None;
-                    state.sent = None;
                     state.copy = None;
                     state.input = None;
                     if short {
-                        state.terminal = Some(Ok(state.completed));
+                        state.terminal = Some(Ok(state.batch.completed()));
                     }
                 }
-                Err(Errno(11))
-                    if state.completed == 0
-                        || receive && flags & 0x40 == 0 && !fd.nonblocking() =>
-                {
+                Err(Errno(11)) if state.batch.retry(direction, flags, || fd.nonblocking()) => {
                     return Some(Err(Errno(11)))
                 }
                 Err(error) => {
@@ -281,11 +272,7 @@ impl Batch {
                     {
                         state.pipe = true;
                     }
-                    state.terminal = Some(if state.completed == 0 {
-                        Err(error)
-                    } else {
-                        Ok(state.completed)
-                    });
+                    state.terminal = Some(state.batch.fail(error));
                 }
             }
         }

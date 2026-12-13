@@ -10,6 +10,7 @@ use core::{
     time::Duration,
 };
 
+pub mod batch;
 mod control;
 mod progress;
 mod send;

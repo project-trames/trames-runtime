@@ -702,8 +702,10 @@ impl DirectSyscalls {
         {
             return None;
         }
-        if matches!(number, 243 | 269) && args[3] as u32 & 0x8000_0000 != 0 {
-            return Some(Err(Errno(22)));
+        if matches!(number, 243 | 269) {
+            if let Err(e) = trames_net::batch::check_flags(args[3] as u32) {
+                return Some(Err(Errno(e.0)));
+            }
         }
         let factory = self.resources.as_ref()?;
         let accepted = factory.socket_control_operation(args[0] as u32)?;

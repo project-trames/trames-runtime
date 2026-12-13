@@ -4,32 +4,20 @@ use super::Linux;
 use trames_memory::CpuMemory;
 #[cfg(test)]
 use trames_memory::Memory;
+use trames_net::batch::{self, BatchProgress, Direction};
 use trames_vfs::{Errno, FdKind};
 #[cfg(all(test, feature = "guest-amd64"))]
 mod amd64_tests;
 
 type Result<T> = std::result::Result<T, Errno>;
-fn word(memory: &impl CpuMemory, address: u64, offset: u64) -> Result<u64> {
-    memory
-        .read_array::<8>(address.checked_add(offset).ok_or(Errno(14))?)
-        .map(u64::from_le_bytes)
-        .map_err(|_| Errno(14))
-}
 pub(crate) fn requested(memory: &impl CpuMemory, header: u64) -> Result<u64> {
-    let vectors = word(memory, header, 16)?;
-    let count = word(memory, header, 24)?;
-    if count > 1024 {
-        return Err(Errno(90));
-    }
-    let mut total = 0u64;
-    for index in 0..count {
-        let length = word(memory, vectors, index * 16 + 8)?;
-        total = total
-            .checked_add(length)
-            .filter(|&n| n <= i64::MAX as u64)
-            .ok_or(Errno(22))?;
-    }
-    Ok(total)
+    batch::requested(header, |address| {
+        memory
+            .read_array::<8>(address)
+            .map(u64::from_le_bytes)
+            .map_err(|_| trames_net::NetError(14))
+    })
+    .map_err(|e| Errno(e.0))
 }
 /// Timeout is checked between received messages, matching Linux (it does not
 /// wake an empty receive queue). Socket SO_RCVTIMEO keeps its existing wait.
@@ -39,9 +27,7 @@ pub(crate) struct Receive {
 }
 impl Receive {
     pub fn new(a: [u64; 6], memory: &impl CpuMemory) -> Result<Self> {
-        if a[3] as u32 & 0x8000_0000 != 0 {
-            return Err(Errno(22));
-        }
+        batch::check_flags(a[3] as u32).map_err(|e| Errno(e.0))?;
         let timeout = if a[4] == 0 {
             None
         } else {
@@ -58,14 +44,6 @@ impl Receive {
     pub fn expired(&self) -> bool {
         self.timeout
             .is_some_and(|(_, end)| std::time::Instant::now() >= end)
-    }
-    pub fn flags(flags: u32, completed: u64) -> u32 {
-        (flags & !0x10000)
-            | if completed != 0 && flags & 0x10000 != 0 {
-                0x40
-            } else {
-                0
-            }
     }
     pub fn finish(&self, result: Result<u64>, memory: &mut impl CpuMemory) -> Result<u64> {
         if result.is_ok_and(|n| n != 0) {
@@ -90,22 +68,23 @@ impl Linux {
         if self.vfs.fd_kind(a[0] as u32)? != FdKind::Socket {
             return Err(Errno(88));
         }
-        let mut completed = 0;
-        while completed < a[2] as u32 as u64 {
+        let mut progress = BatchProgress::default();
+        while progress.completed() < Direction::Receive.count(a[2]) {
             let item = (|| {
-                let header = a[1].checked_add(completed * 64).ok_or(Errno(14))?;
+                let header = progress.header(a[1]).ok_or(Errno(14))?;
                 let received = self.network_syscall(
                     212,
                     [
                         a[0],
                         header,
-                        Receive::flags(a[3] as u32, completed) as u64,
+                        Direction::Receive.flags(a[3] as u32, progress.completed()) as u64,
                         0,
                         0,
                         0,
                     ],
                     memory,
                 )?;
+                progress.transferred(received);
                 memory
                     .write(
                         header.checked_add(56).ok_or(Errno(14))?,
@@ -115,21 +94,13 @@ impl Linux {
                 Ok(())
             })();
             if let Err(error) = item {
-                return receive.finish(
-                    if completed == 0 {
-                        Err(error)
-                    } else {
-                        Ok(completed)
-                    },
-                    memory,
-                );
+                return receive.finish(progress.fail(error), memory);
             }
-            completed += 1;
-            if receive.expired() {
+            if progress.published(Direction::Receive, || receive.expired()) {
                 break;
             }
         }
-        receive.finish(Ok(completed), memory)
+        receive.finish(Ok(progress.completed()), memory)
     }
     /// Batch sends can deliver SIGPIPE after earlier messages succeeded, even
     /// though the syscall returns a positive count instead of the final EPIPE.
@@ -145,9 +116,7 @@ impl Linux {
         // reports completed messages after later errors, and stops on a short
         // stream send. It writes msg_len after sending (an EFAULT cannot undo I/O).
         let flags = a[3] as u32;
-        if flags & 0x8000_0000 != 0 {
-            return Err(Errno(22));
-        }
+        batch::check_flags(flags).map_err(|e| Errno(e.0))?;
         if self.vfs.fd_kind(a[0] as u32)? != FdKind::Socket {
             return Err(Errno(88));
         }
@@ -156,26 +125,26 @@ impl Linux {
             .direct_descriptors()
             .get(a[0] as u32)
             .is_some_and(|fd| matches!(fd.local_kind(), 2 | 5));
-        let count = (a[2] as u32).min(1024) as u64;
-        let mut completed = 0;
-        while completed < count {
-            let send: Result<bool> = (|| {
-                let header = a[1].checked_add(completed * 64).ok_or(Errno(14))?;
-                let length = requested(memory, header)?;
+        let count = Direction::Send.count(a[2]);
+        let mut progress = BatchProgress::default();
+        while progress.completed() < count {
+            let send: Result<()> = (|| {
+                let header = progress.header(a[1]).ok_or(Errno(14))?;
+                progress.set_requested(requested(memory, header)?);
                 let sent =
                     self.network_syscall(211, [a[0], header, flags as u64, 0, 0, 0], memory)?;
+                progress.transferred(sent);
                 memory
                     .write(
                         header.checked_add(56).ok_or(Errno(14))?,
                         &(sent as u32).to_le_bytes(),
                     )
                     .map_err(|_| Errno(14))?;
-                Ok(sent < length)
+                Ok(())
             })();
             match send {
-                Ok(short) => {
-                    completed += 1;
-                    if short {
+                Ok(()) => {
+                    if progress.published(Direction::Send, || false) {
                         break;
                     }
                 }
@@ -183,15 +152,11 @@ impl Linux {
                     if error.0 == 32 && !packet_unix && flags & 0x4000 == 0 {
                         self.batch_pipe_signal = true;
                     }
-                    return if completed == 0 {
-                        Err(error)
-                    } else {
-                        Ok(completed)
-                    };
+                    return progress.fail(error);
                 }
             }
         }
-        Ok(completed)
+        Ok(progress.completed())
     }
 }
 
