@@ -7,6 +7,22 @@ use std::{
     sync::Arc,
 };
 use trames_memory::{Access, FastmemAllocator, FastmemMapping, FastmemStorage, HardwarePageInfo};
+#[derive(Default)]
+struct Publications {
+    private: bool,
+    pages: Vec<u64>,
+}
+impl Publications {
+    fn add(&mut self, page: u64, token: Option<&trames_memory::HardwareWriteFrame>) {
+        if token.is_some_and(|token| !token.needs_publication()) {
+            self.private = true;
+        } else {
+            // A missing token during revalidation still requires publication.
+            self.pages.push(page);
+        }
+    }
+}
+
 struct Resident {
     mapping: Arc<FastmemMapping>,
     info: Vec<HardwarePageInfo>,
@@ -66,7 +82,10 @@ impl Arena {
     /// consumed by sync. Legacy page loans end before leaving their CPU borrow.
     pub fn project(&mut self, memory: &mut impl CpuMemory, address: u64, write: bool) -> bool {
         if let Some(view) = memory.fastmem_view() {
-            return self.project_resident(view, address, write);
+            // Keep the mapping generation stable through the whole host
+            // granule, including alias installation. Resume this CPU or wait
+            // for a host borrow only after leaving the read scope.
+            return view.with_mapping_read(|v| self.project_resident(v, address, write));
         }
         let Some(reservation) = &self.reservation else {
             return false;
@@ -244,7 +263,7 @@ impl Arena {
     }
     fn project_resident(
         &mut self,
-        view: &mut trames_memory::parallel::View,
+        view: &trames_memory::parallel::View,
         address: u64,
         write: bool,
     ) -> bool {
@@ -268,10 +287,19 @@ impl Arena {
         let allocation = std::cell::OnceCell::new();
         let mut owners = Vec::with_capacity(granule / PAGE_SIZE as usize);
         let mut infos = Vec::with_capacity(owners.capacity());
+        let mut publications = Publications::default();
         for offset in (0..granule).step_by(PAGE_SIZE as usize) {
-            let Ok((storage, info)) = (unsafe {
-                view.export_hardware_page_with_mapping(
-                    guest + offset as u64,
+            let page = guest + offset as u64;
+            let fault = if address & !(PAGE_SIZE - 1) == page {
+                address
+            } else {
+                page
+            };
+            // SAFETY: sole arena installer under the mapping read scope.
+            // Every subpage must be admitted before binding the host alias.
+            let Ok(admission) = (unsafe {
+                view.admit_hardware_page(
+                    fault,
                     access,
                     |bytes| match allocation.get_or_init(|| self.allocator.allocate(guest)) {
                         Ok(allocation) => Ok(allocation.page(offset, bytes)),
@@ -282,6 +310,8 @@ impl Arena {
             }) else {
                 return false;
             };
+            let info = admission.info;
+            let storage = admission.owner;
             if info.exclusive
                 || !info.permissions.read
                 || write && (!info.writable || info.permissions.execute)
@@ -299,6 +329,9 @@ impl Arena {
                     return false;
                 }
             }
+            if write {
+                publications.add(page, admission.write.as_ref());
+            }
             infos.push(info);
             owners.push(storage);
         }
@@ -313,7 +346,7 @@ impl Arena {
                 {
                     binding.write = true;
                     binding.info = infos;
-                    self.refresh_publication(view, guest);
+                    self.install_publications(guest, publications);
                     return true;
                 }
             }
@@ -333,29 +366,27 @@ impl Arena {
             },
         );
         if write {
-            self.refresh_publication(view, guest);
+            self.install_publications(guest, publications);
         }
         true
     }
     fn refresh_publication(&mut self, view: &trames_memory::parallel::View, guest: u64) {
+        let mut publications = Publications::default();
+        for i in 0..self.resident[&guest].info.len() {
+            let page = guest + i as u64 * PAGE_SIZE;
+            publications.add(page, view.hardware_write_frame(page).ok().as_ref());
+        }
+        self.install_publications(guest, publications);
+    }
+    fn install_publications(&mut self, guest: u64, publications: Publications) {
         let binding = self.resident.get_mut(&guest).unwrap();
         self.private_writers -= usize::from(binding.private_writes);
-        binding.private_writes = false;
-        let mut publications = Vec::new();
-        for i in 0..binding.info.len() {
-            let page = guest + i as u64 * PAGE_SIZE;
-            match view.hardware_write_frame(page) {
-                Ok(token) if !token.needs_publication() => binding.private_writes = true,
-                // Keep the original fresh-page path for shared providers and
-                // exceptional admission failures; never omit their publication.
-                _ => publications.push(page),
-            }
-        }
+        binding.private_writes = publications.private;
         self.private_writers += usize::from(binding.private_writes);
-        if publications.is_empty() {
+        if publications.pages.is_empty() {
             self.publications.remove(&guest);
         } else {
-            self.publications.insert(guest, publications);
+            self.publications.insert(guest, publications.pages);
         }
     }
     fn remove_resident(&mut self, guest: u64) {
@@ -415,6 +446,64 @@ impl Drop for Arena {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cpu_native_and_resident_grants_follow_protect_and_replacement() {
+        use trames_memory::{Memory, NativeMemory, Permissions};
+
+        let page = trames_memory::host_mapping_granule() as u64;
+        let address = page * 2 - 7;
+        let mut memory = Memory::default();
+        memory.map(page, page, Permissions::RW).unwrap();
+        let mut registry = trames_memory::parallel::Registry::default();
+        registry.use_hardware();
+        let mut arena = Arena::new().unwrap();
+        for (permissions, replace, readable) in [
+            (Permissions::RW, false, Some(0)),
+            (Permissions::R, false, Some(41)),
+            (Permissions::NONE, false, None),
+            (Permissions::RW, false, Some(41)),
+            (Permissions::R, true, Some(0)),
+        ] {
+            if replace {
+                memory.map_fixed(page, page, permissions).unwrap();
+            } else {
+                memory.protect(page, page, permissions).unwrap();
+            }
+            let mut view = memory.parallel_view(&mut registry).unwrap();
+            view.enable_hardware();
+            arena.sync(&mut view);
+            if !permissions.write {
+                assert_eq!(arena.private_writers, 0);
+                assert!(arena.publications.is_empty());
+                assert!(!arena.resident.contains_key(&page));
+            }
+            assert_eq!(view.read_array::<1>(address).ok(), readable.map(|v| [v]));
+            assert_eq!(
+                view.native_read_array::<1>(address).ok(),
+                readable.map(|v| [v])
+            );
+            assert_eq!(arena.project(&mut view, address, false), permissions.read);
+            if let Some(value) = readable {
+                // SAFETY: this thread owns the live readable alias. No loan
+                // or raw address survives this read or a mapping change.
+                assert_eq!(
+                    unsafe { *((arena.base().unwrap() + address as usize) as *const u8) },
+                    value
+                );
+            }
+            assert_eq!(arena.project(&mut view, address, true), permissions.write);
+            assert_eq!(view.write_array(address, [41]).is_ok(), permissions.write);
+            assert_eq!(
+                view.fill_with(address, 1, |bytes| bytes.fill(41)).is_ok(),
+                permissions.write
+            );
+            if permissions.write {
+                assert_eq!(arena.private_writers, 1);
+                assert!(arena.publications.is_empty());
+            }
+        }
+    }
+
     #[test]
     fn journal_sync_visits_only_changed_granules_and_batches_adjacent_retirement() {
         let granule = trames_memory::host_mapping_granule() as u64;
