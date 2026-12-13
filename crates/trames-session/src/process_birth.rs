@@ -8,7 +8,7 @@ use crate::profile::GuestAbi;
 use trames_execution::CloneRegisters;
 #[cfg(not(feature = "guest-amd64"))]
 use trames_execution::SyscallEntry;
-use trames_kernel::clone::{ChildStartFor, CloneFor, CLONE_PIDFD, CLONE_SETTLS};
+use trames_kernel::clone::CloneFor;
 
 /// Borrow the original CPU: no architectural snapshot/copy on ARM's birth path.
 struct ChildRegisters<'a, C>(&'a mut C);
@@ -325,17 +325,7 @@ impl Birth {
         let entry = p.cpu.captured_syscall(0);
         let request = CloneFor::import(entry, &mut p.memory)
             .expect("task birth entry must be clone/clone3")?;
-        let target = request
-            .cgroup
-            .map(|fd| p.linux.vfs.clone_cgroup_destination(fd))
-            .transpose()?;
-        self.birth_with_pidfd(
-            pid,
-            p,
-            request.arguments.birth_arguments(),
-            request.pidfd_address,
-            target.as_ref(),
-        )
+        self.birth(pid, p, request)
     }
 
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -345,55 +335,41 @@ impl Birth {
         p: &mut Process<C>,
         a: [u64; 6],
     ) -> Result<Child<C>, Errno> {
-        if a[0] & CLONE_PIDFD != 0 && a[0] & (0x100000 | 0x400000) != 0 {
-            return Err(Errno(22));
-        }
-        self.birth_with_pidfd(pid, p, a, a[2], None)
+        let request = CloneFor::legacy(trames_kernel::clone::CloneArguments {
+            flags: a[0],
+            stack: a[1],
+            parent_tid: a[2],
+            tls: a[3],
+            child_tid: a[4],
+        })
+        .map_err(Errno)?;
+        self.birth(pid, p, request)
     }
-    fn birth_with_pidfd<C: Cpu>(
+
+    fn birth<C: Cpu>(
         &self,
         pid: u32,
         p: &mut Process<C>,
-        a: [u64; 6],
-        pidfd_address: u64,
-        target: Option<&trames_vfs::CgroupDestination>,
+        request: CloneFor<GuestAbi>,
     ) -> Result<Child<C>, Errno> {
-        const ALLOWED: u64 = 0xff
-            | CLONE_PIDFD
-            | 0xf00
-            | 0x4000
-            | 0x8000
-            | 0x10000
-            | 0xfc0000
-            | 0x1000000
-            | (1 << 32)
-            | trames_vfs::CLONE_NEWUSER
-            | trames_vfs::CLONE_NEWUTS
-            | trames_vfs::CLONE_NEWNS
-            | trames_vfs::CLONE_NEWPID
-            | trames_vfs::CLONE_NEWNET
-            | trames_vfs::CLONE_NEWIPC
-            | trames_vfs::CLONE_NEWCGROUP;
-        let threaded = a[0] & 0x10000 != 0;
-        let shared_vm = a[0] & 0x100 != 0;
-        if threaded && a[0] & CLONE_PIDFD != 0
-            || a[0] & !ALLOWED != 0
-            || a[0] & trames_vfs::CLONE_NEWUSER != 0 && a[0] & (0x200 | 0x10000) != 0
-            || (a[0] & trames_vfs::CLONE_NEWPID != 0 && a[0] & (0x10000 | 0x8000) != 0)
-            || (threaded
-                && p.linux.vfs.pid_namespace().id() != p.linux.vfs.pid_children_namespace().id())
-            || (a[0] & 0x8000 != 0 && p.linux.vfs.visible_pid(p.tgid) == 1)
-            || (a[0] & trames_vfs::CLONE_NEWNS != 0 && a[0] & 0x200 != 0)
-            || (a[0] & trames_vfs::CLONE_NEWIPC != 0 && a[0] & 0x40000 != 0)
-            || (a[0] & 255 > 64)
-            || (threaded && (a[0] & 0x900 != 0x900 || a[0] & 255 != 0))
-            || (a[0] & 0x800 != 0 && !shared_vm)
-            || (a[0] & (1 << 32) != 0 && a[0] & 0x800 != 0)
-        {
-            return Err(Errno(22));
-        }
-        let child_start =
-            ChildStartFor::<GuestAbi>::new(a[1], (a[0] & CLONE_SETTLS != 0).then_some(a[3]))?;
+        let vfs = &p.linux.vfs;
+        let destination = request
+            .cgroup
+            .map(|fd| vfs.clone_cgroup_destination(fd))
+            .transpose()?;
+        let target = destination.as_ref();
+        let plan = request
+            .admit(
+                || vfs.pid_namespace().id() == vfs.pid_children_namespace().id(),
+                || vfs.visible_pid(p.tgid) == 1,
+                || {
+                    vfs.credentials
+                        .has_local_cap(trames_vfs::capabilities::SYS_ADMIN)
+                },
+            )
+            .map_err(Errno)?;
+        let threaded = plan.threaded;
+        let shared_vm = plan.share_vm;
         let slot = self.reserve_task(&p.linux.vfs)?;
         let id = self.ids.allocate().ok_or(Errno(11))?;
         let memory = if shared_vm {
@@ -408,37 +384,37 @@ impl Birth {
         }
         let mut child = p.fork_state(
             memory,
-            a[0] & 0x400 != 0,
-            a[0] & 0x200 != 0,
-            a[0] & 0x800 != 0,
+            plan.share_files,
+            plan.share_fs,
+            plan.share_sighand,
             Arc::new(slot.into_presence()),
         );
-        if a[0] & 0x40000 != 0 {
+        if plan.share_sem_undo {
             child.linux.vfs.share_sem_undo_from(&p.linux.vfs);
         }
-        if a[0] & (1 << 32) != 0 {
+        if plan.clear_sighand {
             // Reset before any PID, signal policy or family publication.
             child.signals.actions = child.signals.actions.exec();
         }
-        if a[0] & trames_vfs::CLONE_NEWUSER != 0 {
+        if plan.new_user {
             child.linux.vfs.unshare_user()?;
         }
-        if a[0] & trames_vfs::CLONE_NEWPID != 0 {
+        if plan.new_pid {
             child.linux.vfs.unshare_pid()?;
         }
-        if a[0] & trames_vfs::CLONE_NEWUTS != 0 {
+        if plan.new_uts {
             child.linux.vfs.unshare_uts()?;
         }
-        if a[0] & trames_vfs::CLONE_NEWNS != 0 {
+        if plan.new_mounts {
             child.linux.vfs.unshare_mounts()?;
         }
-        if a[0] & trames_vfs::CLONE_NEWNET != 0 {
+        if plan.new_net {
             child.linux.vfs.unshare_net()?;
         }
-        if a[0] & trames_vfs::CLONE_NEWIPC != 0 {
+        if plan.new_ipc {
             child.linux.vfs.unshare_ipc()?;
         }
-        if a[0] & trames_vfs::CLONE_NEWCGROUP != 0 {
+        if plan.new_cgroup {
             child.linux.vfs.unshare_cgroup_at(target)?;
         }
         // PID namespace init inherits its parent's PGID/SID/tty, as
@@ -447,7 +423,7 @@ impl Birth {
         let resource = self.resource_id();
         if shared_vm {
             child.membarrier_registered = p.membarrier_registered.clone();
-            if a[0] & 0x4000 == 0 {
+            if !plan.vfork {
                 child.signals.alt_stack = AltStack::default();
             }
         } else {
@@ -470,15 +446,13 @@ impl Birth {
             child.limits = p.limits.clone();
             child.limits.bind(&mut child.linux.vfs);
         }
-        child
-            .linux
-            .fork_tid(if a[0] & 0x200000 != 0 { a[4] } else { 0 });
-        let inherit_parent = threaded || a[0] & 0x8000 != 0;
+        child.linux.fork_tid(plan.clear_tid);
+        let inherit_parent = plan.inherit_parent;
         if !inherit_parent {
             child.family.set_parent(p.tgid);
             child.parentage.set_parent_thread(pid);
         }
-        child_start.apply(&mut ChildRegisters(&mut child.cpu));
+        plan.start.apply(&mut ChildRegisters(&mut child.cpu));
         // CLONE_THREAD shares the process wait event. Its reap target must
         // remain the leader; a departing worker owns only its thread presence.
         if !inherit_parent {
@@ -486,7 +460,7 @@ impl Birth {
                 &child.signals.presence,
                 &child.parentage,
                 trames_kernel::children::ExitSignal::new(
-                    (a[0] & 255) as u32,
+                    plan.exit_signal,
                     p.family.exec_generation(),
                 ),
             );
@@ -494,7 +468,7 @@ impl Birth {
         // Source callers already admitted this resource without blocking their
         // executor. Joined/bootstrap callers use the same short transaction.
         // Fork Files first: only CLONE_FILES children share the returned descriptor.
-        let pidfd = if a[0] & CLONE_PIDFD != 0 {
+        let pidfd = if let Some(pidfd_address) = plan.pidfd {
             let target = child.wait_event.pidfd(id);
             let slot = p
                 .linux
@@ -553,13 +527,13 @@ impl Birth {
         // copyout faults. CHILD_CLEARTID only records its address.
         let parent_tid = p.linux.vfs.visible_pid(id);
         let child_tid = child.linux.vfs.visible_pid(id);
-        if a[0] & 0x100000 != 0 {
-            let _ = p.memory.write(a[2], &parent_tid.to_le_bytes());
+        if let Some(address) = plan.parent_tid {
+            let _ = p.memory.write(address, &parent_tid.to_le_bytes());
         }
-        if a[0] & 0x1000000 != 0 {
-            let _ = child.memory.write(a[4], &child_tid.to_le_bytes());
+        if let Some(address) = plan.child_tid {
+            let _ = child.memory.write(address, &child_tid.to_le_bytes());
         }
-        let value = if a[0] & 0x4000 != 0 {
+        let value = if plan.vfork {
             let release = Arc::new(trames_kernel::vfork::Release::for_vfork(
                 id,
                 child.linux.vfs.pid_namespace(),
@@ -573,11 +547,10 @@ impl Birth {
         };
         // Linux classifies births by the exit signal, with VFORK taking
         // precedence. CLONE_UNTRACED suppresses automatic tracing.
-        let vfork = a[0] & 0x4000 != 0;
-        if a[0] & 0x800000 == 0 {
+        if plan.trace {
             p.signals
                 .io
-                .trace_birth(&child.signals.io, vfork, (a[0] & 0xff) as u32, || {
+                .trace_birth(&child.signals.io, plan.vfork, plan.exit_signal, || {
                     let mut state = p.cpu.architectural_state();
                     trames_execution::ArchitecturalState::set_syscall_result(
                         &mut state,
@@ -631,6 +604,38 @@ mod tests {
             Err(Errno(22))
         ));
         assert_eq!(birth.ids.created(), created);
+    }
+
+    #[test]
+    fn clone3_namespace_checks_precede_task_capacity_and_pid_allocation() {
+        let kernel = super::super::tests::kernel();
+        let mut parent = super::super::tests::admitted_process(&kernel);
+        let mut birth = Birth::capture(&kernel);
+        birth.capacity = Arc::new(trames_kernel::task::Capacity::new(1));
+        let occupied = birth.capacity.reserve().unwrap();
+        let created = birth.ids.created();
+        parent.memory.write(0x1000, &[0; 88]).unwrap();
+        let admin = 1u64 << trames_vfs::capabilities::SYS_ADMIN;
+        let ipc = trames_vfs::CLONE_NEWIPC;
+        for (caps, flags, error) in [
+            (0, ipc | 0x40000, 1),
+            (admin, ipc | 0x40000, 22),
+            (0, ipc, 1),
+            (admin, ipc, 11),
+            (0, 0, 11),
+        ] {
+            parent.linux.vfs.credentials.caps.effective = caps;
+            parent
+                .memory
+                .write_array(0x1000, flags.to_le_bytes())
+                .unwrap();
+            assert!(
+                matches!(birth.clone_entry(1,&mut parent,435,[0x1000,88,0,0,0,0]),Err(Errno(e)) if e == error)
+            );
+        }
+        assert_eq!(birth.ids.created(), created);
+        drop(occupied);
+        assert!(birth.capacity.reserve().is_some());
     }
 
     #[test]

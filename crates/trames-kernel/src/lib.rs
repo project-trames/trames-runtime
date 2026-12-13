@@ -5,6 +5,7 @@
 #![recursion_limit = "512"]
 extern crate alloc;
 pub mod clock;
+pub mod clone;
 pub use trames_kernel_files as files;
 pub use trames_kernel_files::credentials;
 pub mod futex;
@@ -15,6 +16,7 @@ pub mod preemption;
 pub mod scheduling;
 pub mod signal;
 pub mod sync;
+pub mod task;
 pub mod timers;
 
 #[cfg(not(feature = "guest-amd64"))]
@@ -25,8 +27,6 @@ pub type GuestState = <GuestAbi as trames_execution::ExecutionArchitecture>::Sta
 // Still transitively dependent on VFS, Memory or host synchronization.
 #[cfg(feature = "hosted")]
 pub mod children;
-#[cfg(feature = "hosted")]
-pub mod clone;
 #[cfg(feature = "hosted")]
 pub mod completion;
 #[cfg(feature = "hosted")]
@@ -41,8 +41,6 @@ pub mod power;
 pub mod query;
 #[cfg(feature = "hosted")]
 pub mod rseq;
-#[cfg(feature = "hosted")]
-pub mod task;
 #[cfg(feature = "hosted")]
 pub mod task_control;
 #[cfg(feature = "hosted")]

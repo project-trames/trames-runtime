@@ -2,6 +2,7 @@
 //! Nested PID translation and publication. The caller serializes one Numbers
 //! per namespace, including termination, and acquires ancestors root first.
 //! Root PIDs are already global. No map is needed for a root-only birth.
+mod limit;
 use alloc::{
     collections::BTreeMap,
     sync::{Arc, Weak},
@@ -10,6 +11,7 @@ use core::{
     ops::DerefMut,
     sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
 };
+pub use limit::{TaskLimit, MAX_TASKS};
 
 #[derive(Default)]
 pub struct State {

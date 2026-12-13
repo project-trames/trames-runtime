@@ -1,23 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! PID visibility is independent of the executor that later drops its projection.
+pub use crate::files::pid::TaskLimit;
 pub use crate::identity::Ids;
-use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc,
-};
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// Admission belongs to the original session resource, not its task table.
 /// Reserved construction, live tasks and unreaped zombies all consume a slot.
 pub struct Capacity {
-    limit: trames_vfs::TaskLimit,
+    limit: TaskLimit,
     used: AtomicUsize,
 }
 impl Capacity {
     pub fn new(limit: usize) -> Self {
-        Self::with_limit(trames_vfs::TaskLimit::new(limit))
+        Self::with_limit(TaskLimit::new(limit))
     }
-    pub fn with_limit(limit: trames_vfs::TaskLimit) -> Self {
+    pub fn with_limit(limit: impl Into<TaskLimit>) -> Self {
         Self {
-            limit,
+            limit: limit.into(),
             used: AtomicUsize::new(0),
         }
     }
@@ -60,6 +59,7 @@ struct Visible {
 #[derive(Clone, Default)]
 pub struct Visibility(Arc<Visible>);
 impl Visibility {
+    #[cfg(feature = "hosted")]
     pub(crate) fn identity(&self) -> usize {
         Arc::as_ptr(&self.0) as usize
     }
@@ -99,10 +99,12 @@ impl Drop for Presence {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
+    use alloc::vec::Vec;
     #[test]
     fn live_limit_changes_reuse_existing_admission_without_revoking_tasks() {
-        let limit = trames_vfs::TaskLimit::new(3);
+        let limit = TaskLimit::new(3);
         let capacity = Arc::new(Capacity::with_limit(limit.clone()));
         let tasks: Vec<_> = (0..3)
             .map(|_| capacity.reserve().unwrap().into_presence())

@@ -8,14 +8,14 @@ fn memory() -> Memory {
     memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
     memory
 }
-fn import<A: CloneAbi>(
+fn import<A: CloneAbi + UserAbi>(
     memory: &mut Memory,
     number: u64,
     args: [u64; 6],
 ) -> Result<CloneFor<A>, Errno> {
     CloneFor::import(SyscallEntry::new(number, args, 0x4000, 0x4002), memory).unwrap()
 }
-fn clone3<A: CloneAbi>(
+fn clone3<A: CloneAbi + UserAbi>(
     memory: &mut Memory,
     words: [u64; 11],
     size: u64,
@@ -43,8 +43,14 @@ fn legacy_entry_uses_each_guest_argument_order_and_low_32_flag_bits() {
     assert_eq!(x.arguments.flags, 17);
     assert_eq!(arm.arguments.flags, 17);
     assert_eq!(
-        x.arguments.birth_arguments(),
-        [17, 0x7001, 0x1100, 0x1300, 0x1200, 0]
+        x.arguments,
+        CloneArguments {
+            flags: 17,
+            stack: 0x7001,
+            parent_tid: 0x1100,
+            tls: 0x1300,
+            child_tid: 0x1200
+        }
     );
     assert!(
         CloneFor::<X86_64Abi>::import(SyscallEntry::new(220, raw, 0, 4), &mut memory).is_none()
@@ -63,7 +69,16 @@ fn fork_vfork_decode_only_for_amd64_and_ignore_unused_registers() {
     let mut memory = memory();
     for (number, flags) in [(57, 17), (58, 0x4111)] {
         let call = import::<X86_64Abi>(&mut memory, number, [u64::MAX; 6]).unwrap();
-        assert_eq!(call.arguments.birth_arguments(), [flags, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            call.arguments,
+            CloneArguments {
+                flags,
+                stack: 0,
+                parent_tid: 0,
+                tls: 0,
+                child_tid: 0
+            }
+        );
         assert_eq!((call.pidfd_address, call.cgroup), (0, None));
         assert!(CloneFor::<Aarch64Abi>::import(
             SyscallEntry::new(number, [0; 6], 0, 4),
@@ -100,8 +115,14 @@ fn clone3_versions_share_named_fields_and_snapshot_imported_input() {
         let arm = clone3::<Aarch64Abi>(&mut memory, words, size).unwrap();
         assert_eq!(x.arguments, arm.arguments);
         assert_eq!(
-            x.arguments.birth_arguments(),
-            [words[0] | 17, 0x8000, 0x1300, 0x12345, 0x1200, 0]
+            x.arguments,
+            CloneArguments {
+                flags: words[0] | 17,
+                stack: 0x8000,
+                parent_tid: 0x1300,
+                tls: 0x12345,
+                child_tid: 0x1200
+            }
         );
         assert_eq!((x.pidfd_address, x.cgroup), (0x1100, None));
         memory.write(0x1000, &[0xff; 96]).unwrap();
@@ -270,10 +291,7 @@ fn amd64_child_edits_only_return_stack_and_requested_fs_context() {
         0xff00_0000_0000_1000,
         u64::MAX,
     ] {
-        assert_eq!(
-            ChildStartFor::<X86_64Abi>::new(0x8000, Some(tls)),
-            Err(Errno(1))
-        );
+        assert_eq!(ChildStartFor::<X86_64Abi>::new(0x8000, Some(tls)), Err(1));
     }
 }
 

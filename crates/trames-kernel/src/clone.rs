@@ -1,11 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Import task-creation arguments before the original birth transaction.
 //! This module owns no PID table, task slot, VM, files or scheduling authority.
+use crate::credentials::namespace::transition::{SIGHAND, THREAD, VM};
 use core::marker::PhantomData;
 use trames_execution::{Aarch64Abi, CloneRegisters, GuestAbi, SyscallEntry, X86_64Abi};
+mod admission;
+pub use admission::BirthPlan;
+#[cfg(feature = "hosted")]
 use trames_memory::{CpuMemory, UserAbi};
+#[cfg(feature = "hosted")]
 use trames_vfs::Errno;
 
+const VFORK: u64 = 0x4000;
+const PARENT: u64 = 0x8000;
+const PARENT_SETTID: u64 = 0x100000;
+const DETACHED: u64 = 0x400000;
+const CLEAR_SIGHAND: u64 = 1 << 32;
+const MAX_ARGS: u64 = 4096;
+#[cfg(feature = "hosted")]
+const _: () = assert!(MAX_ARGS == trames_memory::PAGE_SIZE);
 pub const CLONE_PIDFD: u64 = 0x1000;
 pub const CLONE_SETTLS: u64 = 0x80000;
 pub const CLONE_INTO_CGROUP: u64 = 1 << 33;
@@ -19,24 +32,9 @@ pub struct CloneArguments {
     pub child_tid: u64,
     pub tls: u64,
 }
-impl CloneArguments {
-    /// Existing session birth transaction's internal argument order. This is
-    /// not a guest syscall identity and must not be used for seccomp/ptrace.
-    #[inline]
-    pub fn birth_arguments(self) -> [u64; 6] {
-        [
-            self.flags,
-            self.stack,
-            self.parent_tid,
-            self.tls,
-            self.child_tid,
-            0,
-        ]
-    }
-}
 
-/// Sealed through UserAbi/GuestAbi; both implementations are host independent.
-pub trait CloneAbi: UserAbi {
+/// Sealed through GuestAbi. Neither implementation depends on the host.
+pub trait CloneAbi: GuestAbi {
     const CLONE_NUMBER: u32;
     fn legacy_arguments(args: [u64; 6]) -> CloneArguments;
     fn simple_flags(number: u32) -> Option<u64>;
@@ -79,7 +77,7 @@ impl CloneAbi for X86_64Abi {
     fn simple_flags(number: u32) -> Option<u64> {
         match number {
             57 => Some(17),
-            58 => Some(0x4100 | 17),
+            58 => Some(VFORK | VM | 17),
             _ => None,
         }
     }
@@ -99,17 +97,29 @@ pub struct CloneFor<A: CloneAbi> {
     pub cgroup: Option<u32>,
     abi: PhantomData<A>,
 }
-impl<A: CloneAbi> CloneFor<A> {
-    /// Unknown syscall numbers return None; policy must use the original entry.
+#[cfg(feature = "hosted")]
+impl<A: CloneAbi + UserAbi> CloneFor<A> {
     pub fn import(
         entry: SyscallEntry<A>,
         memory: &mut impl CpuMemory,
     ) -> Option<Result<Self, Errno>> {
+        Self::decode(entry, |address, bytes| {
+            A::with_user(memory, |user| user.read(address, bytes).map_err(|_| 14u32))
+        })
+        .map(|result| result.map_err(Errno))
+    }
+}
+
+impl<A: CloneAbi> CloneFor<A> {
+    /// Policy sees the original entry. The deployment supplies one ABI-aware
+    /// user copy for clone3, and no copy for legacy calls or invalid lengths.
+    pub fn decode(
+        entry: SyscallEntry<A>,
+        read: impl FnOnce(u64, &mut [u8]) -> Result<(), u32>,
+    ) -> Option<Result<Self, u32>> {
         let number = entry.dispatch_number();
         if number == 435 {
-            return Some(A::with_user(memory, |memory| {
-                Self::clone3(entry.args[0], entry.args[1], memory)
-            }));
+            return Some(Self::clone3(entry.args[0], entry.args[1], read));
         }
         let arguments = if number == A::CLONE_NUMBER {
             A::legacy_arguments(entry.args)
@@ -122,62 +132,73 @@ impl<A: CloneAbi> CloneFor<A> {
                 tls: 0,
             }
         };
-        // Legacy clone aliases pidfd and parent_tid; clone3 has separate fields.
-        if arguments.flags & CLONE_PIDFD != 0 && arguments.flags & (0x100000 | 0x400000) != 0 {
-            return Some(Err(Errno(22)));
+        Some(Self::legacy(arguments))
+    }
+
+    pub fn legacy(arguments: CloneArguments) -> Result<Self, u32> {
+        // Legacy clone aliases pidfd and parent_tid. clone3 has separate fields.
+        if arguments.flags & CLONE_PIDFD != 0 && arguments.flags & (PARENT_SETTID | DETACHED) != 0 {
+            return Err(22);
         }
-        Some(Ok(Self {
+        Ok(Self {
             pidfd_address: arguments.parent_tid,
             arguments,
             cgroup: None,
             abi: PhantomData,
-        }))
+        })
     }
-    fn clone3(address: u64, size: u64, memory: &mut impl CpuMemory) -> Result<Self, Errno> {
+
+    fn clone3(
+        address: u64,
+        size: u64,
+        read: impl FnOnce(u64, &mut [u8]) -> Result<(), u32>,
+    ) -> Result<Self, u32> {
         if size < 64 {
-            return Err(Errno(22));
+            return Err(22);
         }
-        if size > trames_memory::PAGE_SIZE {
-            return Err(Errno(7));
+        if size > MAX_ARGS {
+            return Err(7);
         }
-        let mut bytes = vec![0; size as usize];
-        memory.read(address, &mut bytes).map_err(|_| Errno(14))?;
-        if bytes
-            .get(88..)
-            .is_some_and(|tail| tail.iter().any(|b| *b != 0))
-        {
-            return Err(Errno(7));
+        // v0..v2 fit in a small, zero-extended stack snapshot. Only a future
+        // extension needs scratch space, bounded by a guest page.
+        let mut header = [0u8; 88];
+        let len = size as usize;
+        if len <= header.len() {
+            read(address, &mut header[..len])?;
+        } else {
+            let mut bytes = alloc::vec![0;len];
+            read(address, &mut bytes)?;
+            let (known, tail) = bytes.split_at(header.len());
+            if tail.iter().any(|b| *b != 0) {
+                return Err(7);
+            }
+            header.copy_from_slice(known);
         }
-        let word = |offset: usize| {
-            let mut value = [0; 8];
-            let start = offset.min(bytes.len());
-            let count = bytes.len().saturating_sub(offset).min(8);
-            value[..count].copy_from_slice(&bytes[start..start + count]);
-            u64::from_le_bytes(value)
-        };
+        let word =
+            |offset: usize| u64::from_le_bytes(header[offset..offset + 8].try_into().unwrap());
         let flags = word(0);
         let signal = word(32);
-        if flags & (0xff | 0x0040_0000) != 0
-            || flags & (1 << 32) != 0 && flags & 0x800 != 0
-            || flags & (0x8000 | 0x10000) != 0 && signal != 0
+        if flags & (0xff | DETACHED) != 0
+            || flags & CLEAR_SIGHAND != 0 && flags & SIGHAND != 0
+            || flags & (PARENT | THREAD) != 0 && signal != 0
             || signal > 64
             || word(64) != 0
             || word(72) != 0
-            || flags & CLONE_INTO_CGROUP != 0 && (bytes.len() < 88 || word(80) > i32::MAX as u64)
+            || flags & CLONE_INTO_CGROUP != 0 && (len < 88 || word(80) > i32::MAX as u64)
         {
-            return Err(Errno(22));
+            return Err(22);
         }
         let stack = word(40);
         let size = word(48);
         if (stack == 0) != (size == 0) {
-            return Err(Errno(22));
+            return Err(22);
         }
         let top = stack
             .checked_add(size)
             .filter(|top| *top <= A::ADDRESS_LIMIT)
-            .ok_or(Errno(22))?;
-        if flags & CLONE_PIDFD != 0 && flags & 0x100000 != 0 && word(8) == word(24) {
-            return Err(Errno(22));
+            .ok_or(22u32)?;
+        if flags & CLONE_PIDFD != 0 && flags & PARENT_SETTID != 0 && word(8) == word(24) {
+            return Err(22);
         }
         Ok(Self {
             arguments: CloneArguments {
@@ -192,7 +213,7 @@ impl<A: CloneAbi> CloneFor<A> {
             abi: PhantomData,
         })
     }
-    pub fn child_start(&self) -> Result<ChildStartFor<A>, Errno> {
+    pub fn child_start(&self) -> Result<ChildStartFor<A>, u32> {
         ChildStartFor::new(
             self.arguments.stack,
             (self.arguments.flags & CLONE_SETTLS != 0).then_some(self.arguments.tls),
@@ -210,9 +231,9 @@ pub struct ChildStartFor<A: CloneAbi> {
     abi: PhantomData<A>,
 }
 impl<A: CloneAbi> ChildStartFor<A> {
-    pub fn new(stack: u64, tls: Option<u64>) -> Result<Self, Errno> {
+    pub fn new(stack: u64, tls: Option<u64>) -> Result<Self, u32> {
         if tls.is_some_and(|tls| !A::valid_tls(tls)) {
-            return Err(Errno(1));
+            return Err(1);
         }
         Ok(Self {
             stack,
@@ -238,5 +259,5 @@ impl<A: CloneAbi> ChildStartFor<A> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "hosted"))]
 mod tests;

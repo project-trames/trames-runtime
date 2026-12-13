@@ -272,7 +272,7 @@ impl std::ops::Index<usize> for FdMask {
 /// Default environment task admission ceiling. This is a counter, not a
 /// preallocated table, thread pool, PID range or memory reservation. A browser
 /// can exceed 256 live threads during ordinary multi-process page loading.
-pub const MAX_TASKS: usize = 65_536;
+pub use trames_kernel_files::pid::MAX_TASKS;
 pub const PIPE_CAPACITY: usize = 65536;
 pub const AT_FDCWD: i32 = -100;
 pub use trames_kernel_files::open::{O_CLOEXEC, O_DIRECTORY, O_LARGEFILE, O_NOFOLLOW, O_TMPFILE};

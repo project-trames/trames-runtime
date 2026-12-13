@@ -56,6 +56,8 @@ pub fn child_start_amd64(
     stack: u64,
     tls: Option<u64>,
 ) -> Result<(), trames_vfs::Errno> {
-    ChildStartFor::<X86_64Abi>::new(stack, tls)?.apply(state);
+    ChildStartFor::<X86_64Abi>::new(stack, tls)
+        .map_err(trames_vfs::Errno)?
+        .apply(state);
     Ok(())
 }
