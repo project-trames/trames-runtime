@@ -1139,19 +1139,11 @@ impl DirectSyscalls {
         }
         if matches!(number, 56 | 437) {
             let paths = vfs.path_queries();
-            let decoded = (|| {
-                let (flags, mode, policy) = if number == 437 {
-                    Linux::decode_open_how(memory, args[2], args[3])?
-                } else {
-                    (args[2] as u32, args[3] as u32, 0)
-                };
-                Ok((Linux::path(memory, args[1])?, flags, mode, policy))
-            })();
-            let (path, flags, mode, policy) = match decoded {
+            let (path, how) = match Linux::import_open(memory, args, number == 437) {
                 Ok(value) => value,
                 Err(error) => return Some(IoAttempt::Complete(Err(error))),
             };
-            match paths.open_at_resolve(args[0] as i32, &path, flags, mode, policy, &self.files) {
+            match paths.open_with(args[0] as i32, &path, how, &self.files) {
                 Some(Ok(fd)) => {
                     if let Some(open) = paths.pending_fifo_open(fd) {
                         return Some(self.start_fifo_open(open, number, args, pid, target));

@@ -103,7 +103,10 @@ fn native_uring_open_import_normalizes_only_metadata_and_preserves_raw_sqe_flags
         )
         .unwrap();
         assert_eq!(imported.sqe.op_flags(), 0x10000);
-        assert_eq!(imported.how, Some((trames_vfs::O_DIRECTORY, 0, 0)));
+        assert_eq!(
+            imported.how,
+            Some(trames_vfs::OpenHow::legacy(trames_vfs::O_DIRECTORY, 0).unwrap())
+        );
     }
     add(&mut memory, &ring, entry);
     assert_eq!(

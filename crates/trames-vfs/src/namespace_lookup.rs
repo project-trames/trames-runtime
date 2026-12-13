@@ -331,9 +331,10 @@ impl Vfs {
     pub(super) fn check_resolve_mount(
         from: &ResolvedPath,
         to: &ResolvedPath,
-        policy: u64,
+        policy: Resolve,
     ) -> Result<()> {
-        if policy & 1 != 0 && from.mount.as_ref().map(|m| m.id) != to.mount.as_ref().map(|m| m.id) {
+        if policy.no_xdev() && from.mount.as_ref().map(|m| m.id) != to.mount.as_ref().map(|m| m.id)
+        {
             return Err(Errno(18));
         }
         Ok(())
@@ -645,25 +646,21 @@ impl Vfs {
         accepted: Option<&Descriptor>,
     ) -> Result<PathWalk> {
         self.begin_proc_query();
-        if path.is_empty() {
-            return Err(Errno(2));
-        }
-        if path.len() >= MAX_PATH || path.contains(&0) {
-            return Err(Errno(36));
-        }
-        let scoped = policy & (8 | 16) != 0;
+        open::validate_path(path).map_err(Errno::open)?;
+        let policy = Resolve::new(policy).map_err(Errno::open)?;
+        let scoped = policy.scoped();
         let sequence = scoped.then(|| self.path_sequence());
         let climbed = false;
-        let base = if scoped || path[0] != b'/' {
+        let base = if policy.needs_base(path[0] == b'/') {
             Some(self.path_base(dirfd, accepted)?)
         } else {
             None
         };
         let boundary = scoped.then(|| base.as_ref().unwrap().clone());
-        if policy & 8 != 0 && path[0] == b'/' {
-            return Err(Errno(18));
+        if path[0] == b'/' {
+            policy.leave_base().map_err(Errno::open)?;
         }
-        let root = if policy & 16 != 0 {
+        let root = if policy.in_root() {
             boundary.clone().unwrap()
         } else {
             self.root_location()?
@@ -673,11 +670,7 @@ impl Vfs {
         } else {
             base.unwrap()
         };
-        let parts: VecDeque<Vec<u8>> = path
-            .split(|&b| b == b'/')
-            .filter(|p| !p.is_empty())
-            .map(|p| p.to_vec())
-            .collect();
+        let parts = open::split_path(path);
         let trailing = path.last() == Some(&b'/');
         let links = 0;
         Ok(PathWalk {
@@ -965,9 +958,7 @@ impl Vfs {
                     }
                 }
                 if boundary.as_ref() == Some(&current) {
-                    if policy & 8 != 0 {
-                        return Err(Errno(18));
-                    }
+                    policy.leave_base().map_err(Errno::open)?;
                     continue;
                 }
                 let parent = self.parent_location_in(&current, &root)?;
@@ -1131,10 +1122,10 @@ impl Vfs {
                 {
                     return Err(Errno(40));
                 }
-                if policy & (2 | 4 | 8 | 16) != 0 && self.is_proc_magic_link(&current) {
-                    // Explicit NO_MAGICLINKS/NO_SYMLINKS takes precedence;
-                    // scoped lookups reject the object jump with EXDEV.
-                    return Err(Errno(if policy & (2 | 4) != 0 { 40 } else { 18 }));
+                if let Some(error) = policy.magic_error() {
+                    if self.is_proc_magic_link(&current) {
+                        return Err(Errno::open(error));
+                    }
                 }
                 // An nsfs magic link names an original kernel object, not its
                 // display label. Accept that object once for open/metadata.
@@ -1147,7 +1138,7 @@ impl Vfs {
                             .is_some_and(|m| m.namespace.is_some()))
                 {
                     if let Some(namespace) = self.namespace_for_path(&current)? {
-                        if policy & 1 != 0 {
+                        if policy.no_xdev() {
                             return Err(Errno(18));
                         }
                         let target = retain_magic.then(|| {
@@ -1274,15 +1265,15 @@ impl Vfs {
                         {
                             return Err(Errno(13));
                         }
-                        if policy & 4 != 0
-                            || links >= 40
-                            || current
-                                .mount
-                                .as_ref()
-                                .is_some_and(|m| m.flags.get() & mounts::MS_NOSYMFOLLOW != 0)
-                        {
-                            return Err(Errno(40));
-                        }
+                        policy
+                            .check_link(
+                                links,
+                                current
+                                    .mount
+                                    .as_ref()
+                                    .is_some_and(|m| m.flags.get() & mounts::MS_NOSYMFOLLOW != 0),
+                            )
+                            .map_err(Errno::open)?;
                         drop(n);
                         // A daemon wait may outlive rename/replacement of the
                         // mountpoint's parent. Retain that accepted directory,
@@ -1355,42 +1346,26 @@ impl Vfs {
                         }
                         let caller_target = self.proc_caller_link(&current)?;
                         let target = caller_target.as_deref().unwrap_or(target);
-                        if policy & 4 != 0
-                            || current
-                                .mount
-                                .as_ref()
-                                .is_some_and(|m| m.flags.get() & mounts::MS_NOSYMFOLLOW != 0)
-                        {
-                            return Err(Errno(40));
-                        }
-                        if policy & 8 != 0 && target.starts_with(b"/") {
-                            return Err(Errno(18));
-                        }
-                        if target.starts_with(b"/") {
+                        policy
+                            .check_link(
+                                links,
+                                current
+                                    .mount
+                                    .as_ref()
+                                    .is_some_and(|m| m.flags.get() & mounts::MS_NOSYMFOLLOW != 0),
+                            )
+                            .map_err(Errno::open)?;
+                        let absolute = target.starts_with(b"/");
+                        if absolute {
+                            policy.leave_base().map_err(Errno::open)?;
                             Self::check_resolve_mount(&current, &root, policy)?;
                         }
                         self.check_proc_inspection(&current, true)?;
                         links += 1;
-                        if links > 40 {
-                            return Err(Errno(40));
-                        }
-                        let absolute = target.starts_with(b"/");
-                        let mut expanded: VecDeque<_> = target
-                            .split(|&b| b == b'/')
-                            .filter(|p| !p.is_empty())
-                            .map(|p| p.to_vec())
-                            .collect();
-                        if target.ends_with(b"/") {
-                            expanded.push_back(b".".to_vec());
-                        }
+                        open::prepend_link(&mut parts, target).map_err(Errno::open)?;
                         let mount = current.mount.as_deref().map(|m| &**m);
                         mounts::link_accessed(&node, n, mount);
                         current = if absolute { root.clone() } else { parent };
-                        expanded.append(&mut parts);
-                        if expanded.iter().map(|p| p.len() + 1).sum::<usize>() >= MAX_PATH {
-                            return Err(Errno(36));
-                        }
-                        parts = expanded;
                     }
                 }
             }

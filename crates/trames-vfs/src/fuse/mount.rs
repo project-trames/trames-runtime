@@ -976,9 +976,13 @@ impl Metadata {
                 return Err(Errno(13));
             }
             drop(parent);
-            if continuation.policy & 4 != 0 || walk.flags.get() & mounts::MS_NOSYMFOLLOW != 0 {
-                return Err(Errno(40));
-            }
+            continuation
+                .policy
+                .check_link(
+                    continuation.links,
+                    walk.flags.get() & mounts::MS_NOSYMFOLLOW != 0,
+                )
+                .map_err(Errno::open)?;
             walk.fs
                 .check_inode(self.reference.as_ref().unwrap().leaf.as_ref().unwrap())?;
             let request = Arc::new(walk.fs.connection.request(5, node, walk.caller, &[])?);

@@ -1,6 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! VFS open ops; original resource and namespace boundaries.
 use super::*;
+impl Errno {
+    pub fn open(error: open::Error) -> Self {
+        Self(match error {
+            open::Error::NotFound => 2,
+            open::Error::Again => 11,
+            open::Error::CrossDevice => 18,
+            open::Error::Invalid => 22,
+            open::Error::TooLong => 36,
+            open::Error::Loop => 40,
+        })
+    }
+}
+
+// Pre-decoded syscall and ring submissions bypass these raw VFS helpers.
+pub(super) fn options(flags: u32, mode: u32, policy: u64) -> Result<OpenHow> {
+    if policy == 0 {
+        OpenHow::legacy(flags, mode)
+    } else {
+        OpenHow::strict(flags.into(), mode.into(), policy)
+    }
+    .map_err(Errno::open)
+}
 impl Vfs {
     #[cfg(test)]
     pub(super) fn available(&self, min: u32) -> Result<u32> {
@@ -17,10 +39,13 @@ impl Vfs {
         mode: u32,
         policy: u64,
     ) -> Result<u32> {
+        self.open_with(dirfd, path, options(flags, mode, policy)?)
+    }
+    pub fn open_with(&mut self, dirfd: i32, path: &[u8], how: OpenHow) -> Result<u32> {
         if self.host_resources() {
             let paths = self.path_queries();
             let files = FileEpoch::default().capture(self, true);
-            if let Some(result) = paths.open_at_resolve(dirfd, path, flags, mode, policy, &files) {
+            if let Some(result) = paths.open_with(dirfd, path, how, &files) {
                 return result;
             }
             let work = paths.take_open_work().ok_or(Errno(95))?;
@@ -29,51 +54,20 @@ impl Vfs {
                 _ => Err(Errno(5)),
             };
         }
-        self.open_at_resolve_published::<false>(dirfd, path, flags, mode, policy, None)
+        self.open_published::<false>(dirfd, path, how, None)
     }
-    pub(super) fn open_at_resolve_published<const PATH_TRUNCATE: bool>(
+    pub(super) fn open_published<const PATH_TRUNCATE: bool>(
         &mut self,
         dirfd: i32,
         path: &[u8],
-        flags: u32,
-        mode: u32,
-        policy: u64,
+        how: OpenHow,
         publication: Option<&DirectFiles>,
     ) -> Result<u32> {
-        if policy & !63 != 0 || policy & 24 == 24 {
-            return Err(Errno(22));
-        }
         // No host-I/O-free lookup guarantee exists for the disk-backed namespace.
-        if policy & 32 != 0 {
+        if how.resolve().cached() {
             return Err(Errno(11));
         }
-        const ALLOWED: u32 = 3
-            | tmpfile::BIT
-            | 0x40
-            | 0x80
-            | 0x100
-            | 0x200
-            | 0x400
-            | 0x800
-            | O_DIRECT
-            | O_DIRECTORY
-            | O_NOFOLLOW
-            | O_LARGEFILE
-            | O_NOATIME
-            | O_CLOEXEC
-            | O_PATH
-            | 0x101000;
-        let flags = if flags & O_PATH != 0 {
-            flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        } else {
-            flags
-        };
-        if flags & !ALLOWED != 0
-            || flags & (O_CREAT | O_DIRECTORY) == (O_CREAT | O_DIRECTORY)
-            || flags & tmpfile::BIT != 0 && (flags & O_DIRECTORY == 0 || flags & 3 == 0)
-        {
-            return Err(Errno(22));
-        }
+        let (flags, mode, policy) = (how.flags(), how.mode(), how.resolve().bits());
         if flags & 0x40 != 0 && path.last() == Some(&b'/') {
             if path.len() >= MAX_PATH {
                 return Err(Errno(36));
@@ -93,7 +87,7 @@ impl Vfs {
         let resolved = self.resolve_entry_operation(
             dirfd,
             path,
-            flags & O_NOFOLLOW == 0 && flags & 0xc0 != 0xc0,
+            how.follow_final(),
             true,
             policy,
             true,
@@ -127,7 +121,7 @@ impl Vfs {
                 self,
                 dirfd,
                 path,
-                flags & O_NOFOLLOW == 0 && flags & 0xc0 != 0xc0,
+                how.follow_final(),
                 true,
                 policy,
                 true,

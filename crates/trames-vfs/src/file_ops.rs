@@ -1026,7 +1026,12 @@ impl Vfs {
         self.resize_fd(fd, memfd::FileResize::Truncate(length))
     }
     pub fn truncate_at(&mut self, path: &[u8], length: u64) -> Result<()> {
-        let fd = self.open_at_resolve_published::<true>(AT_FDCWD, path, 1, 0, 0, None)?;
+        let fd = self.open_published::<true>(
+            AT_FDCWD,
+            path,
+            OpenHow::legacy(1, 0).map_err(Errno::open)?,
+            None,
+        )?;
         let result = self.truncate_fd(fd, length);
         self.close(fd)?;
         result

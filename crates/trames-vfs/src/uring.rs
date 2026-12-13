@@ -361,7 +361,7 @@ pub struct UringRequest {
     pub parts: Option<Vec<(u64, usize)>>,
     pub requested: u64,
     pub path: Option<Vec<u8>>,
-    pub how: Option<(u32, u32, u64)>,
+    pub how: Option<OpenHow>,
     pub started: bool,
     /// An accepted operation is finishing a user copy, independently of the
     /// SQE's nonblocking transport/file policy.

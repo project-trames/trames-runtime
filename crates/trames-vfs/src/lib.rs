@@ -242,7 +242,8 @@ pub fn kernel_log_capacity() -> usize {
 /// Bound one owned regular-file write without imposing the stream chunk size
 /// on writev callers such as localedef. Storage is allocated only on demand.
 pub const MAX_FILE_WRITE: usize = 8 * 1024 * 1024;
-pub const MAX_PATH: usize = 4096;
+use trames_kernel_files::open::{self, Resolve};
+pub use trames_kernel_files::open::{OpenHow, MAX_PATH};
 pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_NODES: usize = 1024;
 /// Initial RLIMIT_NOFILE soft limit (Linux INR_OPEN_CUR). Applications can
@@ -272,18 +273,13 @@ impl std::ops::Index<usize> for FdMask {
 pub const MAX_TASKS: usize = 65_536;
 pub const PIPE_CAPACITY: usize = 65536;
 pub const AT_FDCWD: i32 = -100;
-const O_CREAT: u32 = 0x40;
-const O_TRUNC: u32 = 0x200;
-pub const O_DIRECTORY: u32 = 0x4000;
-pub const O_TMPFILE: u32 = tmpfile::BIT | O_DIRECTORY;
-pub const O_NOFOLLOW: u32 = 0x8000;
+pub use trames_kernel_files::open::{O_CLOEXEC, O_DIRECTORY, O_LARGEFILE, O_NOFOLLOW, O_TMPFILE};
+use trames_kernel_files::open::{O_CREAT, O_TRUNC};
 pub use trames_kernel_files::status::{
     fd_can_read, fd_can_write, O_DIRECT, O_NOATIME, O_NONBLOCK, O_PATH,
 };
-pub const O_LARGEFILE: u32 = 0x20000;
 pub const UTIME_NOW: i64 = 1_073_741_823;
 pub const UTIME_OMIT: i64 = 1_073_741_822;
-pub const O_CLOEXEC: u32 = 0x80000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Errno(pub u32);
 impl fmt::Display for Errno {
@@ -795,7 +791,7 @@ struct PathWalk {
     trailing: bool,
     follow_final: bool,
     retain_magic: bool,
-    policy: u64,
+    policy: Resolve,
     stop_magic: bool,
     sequence: Option<u64>,
     climbed: bool,

@@ -808,6 +808,20 @@ pub(crate) fn import_request(
     if request.error.is_some() {
         return Some(request);
     }
+    if matches!(s.opcode(), 18 | 28) {
+        let how = if s.opcode() == 18 {
+            trames_vfs::OpenHow::legacy(open_flags(s.op_flags()), s.length()).map_err(Errno::open)
+        } else {
+            Linux::decode_open_how_with(memory, s.offset(), s.length() as u64, open_flags)
+        };
+        match how {
+            Ok(how) => request.how = Some(how),
+            Err(e) => {
+                request.error = Some(e);
+                return Some(request);
+            }
+        }
+    }
     let path_op = matches!(s.opcode(), 18 | 21 | 28);
     if path_op {
         let path = if s.opcode() == 21 && s.address() == 0 && s.op_flags() & 0x1000 != 0 {
@@ -828,7 +842,12 @@ pub(crate) fn import_request(
         s.opcode(),
         1 | 2 | 3 | 4 | 5 | 6 | 13 | 16 | 17 | 22 | 23 | 26 | 27 | 34 | 55 | 56 | 57
     ) || s.opcode() == 14 && s.op_flags() & 2 != 0;
-    if takes_file || path_op && s.fd() != -100 && !absolute {
+    // An absolute IN_ROOT name still depends on the submitted directory.
+    // Retain it before a worker can close and reuse the numeric descriptor.
+    let needs_base = request
+        .how
+        .map_or(!absolute, |how| how.resolve().needs_base(absolute));
+    if takes_file || path_op && s.fd() != -100 && needs_base {
         let file = if s.flags() & 1 != 0 || s.opcode() == 14 && s.op_flags() & 8 != 0 {
             state.fixed_file(s.fd() as usize).ok_or(Errno(9))
         } else {
@@ -887,16 +906,6 @@ pub(crate) fn import_request(
         })();
         match address {
             Ok(bytes) => request.path = Some(bytes),
-            Err(e) => request.error = Some(e),
-        }
-    }
-    if s.opcode() == 18 {
-        request.how = Some((open_flags(s.op_flags()), s.length(), 0));
-    }
-    if s.opcode() == 28 {
-        let how = Linux::decode_open_how_with(memory, s.offset(), s.length() as u64, open_flags);
-        match how {
-            Ok(how) => request.how = Some(how),
             Err(e) => request.error = Some(e),
         }
     }
@@ -1293,6 +1302,74 @@ pub(crate) mod tests {
         assert!(l.progress_uring(&mut m, 7));
         assert_eq!(cq(&mut m, &r), (1, 1));
         assert_eq!(m.read_array::<1>(0x2000).unwrap(), *b"x");
+    }
+    #[test]
+    fn open_import_absolute_in_root_keeps_directory_after_reuse() {
+        check_scoped_reuse(false);
+    }
+    #[test]
+    fn linked_openat2_keeps_directory_and_operands_while_waiting() {
+        check_scoped_reuse(true);
+    }
+    fn check_scoped_reuse(linked: bool) {
+        let (mut l, mut m, ring_fd, r) = setup(4);
+        for (dir, byte) in [(b"/a", b'a'), (b"/b", b'b')] {
+            l.vfs.mkdir_at(-100, dir, 0o755).unwrap();
+            l.vfs
+                .import_file(&[&dir[..], b"/leaf"].concat(), vec![byte])
+                .unwrap();
+        }
+        let dir = l.vfs.open_at(-100, b"/a", 0, 0).unwrap();
+        let mut s = sqe(28, dir, 1);
+        s[8..16].copy_from_slice(&0x2200u64.to_le_bytes());
+        s[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        put(&mut s, 24, 24);
+        m.write(0x2000, b"/leaf\0").unwrap();
+        m.write_array(0x2210, 16u64.to_le_bytes()).unwrap();
+        let gate = l.vfs.eventfd(0, 0).unwrap();
+        let imported = if linked {
+            let mut first = sqe(22, gate, 0);
+            first[1] = 4; // IOSQE_IO_LINK
+            first[16..24].copy_from_slice(&0x2400u64.to_le_bytes());
+            put(&mut first, 24, 8);
+            add(&mut m, &r, first);
+            add(&mut m, &r, s);
+            enter(&mut l, &mut m, ring_fd, 2);
+            assert_eq!(m.read_u64(0x2400).unwrap(), 0);
+            None
+        } else {
+            let req = import_request(
+                UringSqe(s),
+                0,
+                &*r.state.lock().unwrap(),
+                &m,
+                7,
+                None,
+                l.uring_clock,
+                |fd| Some(l.vfs.retain_uring_file(fd)),
+            )
+            .unwrap();
+            assert_eq!(req.error, None);
+            Some(req)
+        };
+        l.vfs.close(dir).unwrap();
+        assert_eq!(l.vfs.open_at(-100, b"/b", 0, 0), Ok(dir));
+        m.write_array(0x2210, 0u64.to_le_bytes()).unwrap();
+        m.write(0x2000, b"/gone\0").unwrap();
+        let opened = if let Some(mut req) = imported {
+            execute::retained(&mut l.vfs, &mut req, &mut m, None)
+                .unwrap()
+                .0
+        } else {
+            l.vfs.write(gate, &1u64.to_le_bytes()).unwrap();
+            assert!(l.progress_uring(&mut m, 7));
+            assert_eq!(cq(&mut m, &r), (0, 8));
+            let (tag, fd) = cq(&mut m, &r);
+            assert_eq!(tag, 1);
+            assert!(fd >= 0, "openat2 returned {fd}");
+            fd
+        };
+        assert_eq!(l.vfs.pread(opened as u32, 1, 0).unwrap(), b"a");
     }
     #[test]
     fn malformed_absolute_open_cannot_clear_invalid_flags_or_allocate_a_file() {

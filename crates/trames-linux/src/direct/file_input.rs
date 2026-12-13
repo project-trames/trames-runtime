@@ -512,21 +512,9 @@ impl PathInput {
             );
         }
         if matches!(number, 56 | 437) {
-            let (flags, mode, policy) = if number == 437 {
-                Linux::decode_open_how(reader, a[2], a[3])?
-            } else {
-                (a[2] as u32, a[3] as u32, 0)
-            };
-            let path = Linux::path(reader, a[1])?;
+            let (path, how) = Linux::import_open(reader, a, number == 437)?;
             return Ok(
-                match self.paths.open_at_resolve(
-                    a[0] as i32,
-                    &path,
-                    flags,
-                    mode,
-                    policy,
-                    &self.files,
-                ) {
+                match self.paths.open_with(a[0] as i32, &path, how, &self.files) {
                     Some(result) => {
                         let fd = result?;
                         if let Some(open) = self.paths.pending_fifo_open(fd) {

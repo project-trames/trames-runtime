@@ -274,35 +274,18 @@ impl Metadata {
             base,
             operation,
         } = *link;
-        if walk.policy & 4 != 0 {
-            return Err(Errno(40));
-        }
-        if walk.policy & 8 != 0 && target.starts_with(b"/") {
-            return Err(Errno(18));
-        }
+        walk.policy
+            .check_link(walk.links, false)
+            .map_err(Errno::open)?;
         walk.links += 1;
-        if walk.links > 40 {
-            return Err(Errno(40));
-        }
         walk.current = if target.starts_with(b"/") {
+            walk.policy.leave_base().map_err(Errno::open)?;
             Vfs::check_resolve_mount(&walk.current, &walk.root, walk.policy)?;
             walk.root.clone()
         } else {
             base
         };
-        let mut parts: VecDeque<_> = target
-            .split(|byte| *byte == b'/')
-            .filter(|part| !part.is_empty())
-            .map(<[u8]>::to_vec)
-            .collect();
-        if target.ends_with(b"/") {
-            parts.push_back(b".".to_vec());
-        }
-        parts.append(&mut walk.parts);
-        if parts.iter().map(|part| part.len() + 1).sum::<usize>() >= MAX_PATH {
-            return Err(Errno(36));
-        }
-        walk.parts = parts;
+        open::prepend_link(&mut walk.parts, &target).map_err(Errno::open)?;
         self.resume_walk(v, walk, operation)
     }
 }

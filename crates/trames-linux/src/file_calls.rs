@@ -4,7 +4,7 @@ use crate::MAX_WRITE;
 #[cfg(test)]
 use trames_memory::Memory;
 use trames_memory::{Access, CpuMemory};
-use trames_vfs::{Errno, Vfs};
+use trames_vfs::{Errno, OpenHow, Vfs};
 type Result<T> = std::result::Result<T, Errno>;
 /// Shared transfer prelude. It accepts the caller's actual VFS bindings and
 /// imports pointers before data effects; source rejection uses the same order.
@@ -143,19 +143,25 @@ pub(crate) fn vector_flags(flags: u64) -> Result<()> {
     }
 }
 impl Linux {
-    pub(crate) fn decode_open_how(
+    pub(crate) fn import_open(
         memory: &impl CpuMemory,
-        address: u64,
-        size: u64,
-    ) -> Result<(u32, u32, u64)> {
-        Self::decode_open_how_with(memory, address, size, crate::uring::open_flags)
+        a: [u64; 6],
+        extended: bool,
+    ) -> Result<(Vec<u8>, OpenHow)> {
+        let how = if extended {
+            Self::decode_open_how_with(memory, a[2], a[3], crate::uring::open_flags)?
+        } else {
+            // The syscall ABI adapter already translated the register flags.
+            OpenHow::legacy(a[2] as u32, a[3] as u32).map_err(Errno::open)?
+        };
+        Ok((Self::path(memory, a[1])?, how))
     }
     pub(crate) fn decode_open_how_with(
         memory: &impl CpuMemory,
         address: u64,
         size: u64,
         normalize_flags: impl FnOnce(u32) -> u32,
-    ) -> Result<(u32, u32, u64)> {
+    ) -> Result<OpenHow> {
         if size < 24 {
             return Err(Errno(22));
         }
@@ -173,25 +179,8 @@ impl Linux {
         if tail.iter().any(|b| *b != 0) {
             return Err(Errno(7));
         }
-        if flags > u32::MAX as u64
-            || mode & !0o7777 != 0
-            || mode != 0 && flags & 0x400040 == 0
-            || resolve & !63 != 0
-        {
-            return Err(Errno(22));
-        }
-        let flags = u64::from(normalize_flags(flags as u32));
-        if flags & trames_vfs::O_PATH as u64 != 0
-            && flags
-                & !((trames_vfs::O_PATH
-                    | trames_vfs::O_NOFOLLOW
-                    | trames_vfs::O_DIRECTORY
-                    | trames_vfs::O_CLOEXEC) as u64)
-                != 0
-        {
-            return Err(Errno(22));
-        }
-        Ok((flags as u32, mode as u32, resolve))
+        let flags = (flags & !u64::from(u32::MAX)) | u64::from(normalize_flags(flags as u32));
+        OpenHow::strict(flags, mode, resolve).map_err(Errno::open)
     }
 
     pub(super) fn file_syscall(
@@ -216,12 +205,8 @@ impl Linux {
                 Ok(0)
             }
             437 => {
-                let (flags, mode, resolve) = Self::decode_open_how(memory, a[2], a[3])?;
-                let path = Self::path(memory, a[1])?;
-                Ok(self
-                    .vfs
-                    .open_at_resolve(a[0] as i32, &path, flags, mode, resolve)?
-                    as u64)
+                let (path, how) = Self::import_open(memory, a, true)?;
+                Ok(self.vfs.open_with(a[0] as i32, &path, how)? as u64)
             }
             286 | 287 => {
                 vector_flags(a[5])?;
@@ -443,6 +428,118 @@ mod tests {
             assert_eq!(l.vfs.seek(from, 0, 1).unwrap(), 0);
             assert_eq!(l.vfs.seek(to, 0, 1).unwrap(), 0);
             assert_eq!(l.vfs.pread(to, 8, 0).unwrap(), b"");
+        }
+    }
+    #[test]
+    fn open_import_legacy_masks_unknown_bits_and_keeps_async_and_sync() {
+        let mut l = Linux::new(0);
+        let mut m = Memory::default();
+        m.map(0x1000, 4096, Permissions::RW).unwrap();
+        m.write(0x1000, b"/file\0").unwrap();
+        l.vfs.import_file(b"/file", vec![]).unwrap();
+        for (flags, expected) in [(0x80000000, 0), (0x2000, 0x2000), (0x100000, 0x101000)] {
+            let fd = l
+                .syscall(
+                    56,
+                    [(-100i64) as u64, 0x1000, flags, 0xffff, 0, 0],
+                    &mut m,
+                    &mut CapturedOutput::default(),
+                )
+                .unwrap() as u32;
+            assert_eq!(l.vfs.flags(fd), Ok(trames_vfs::O_LARGEFILE | expected));
+            l.vfs.close(fd).unwrap();
+        }
+    }
+    #[test]
+    fn open_import_legacy_rejects_invalid_creation_before_path_fault() {
+        let mut l = Linux::new(0);
+        let mut m = Memory::default();
+        for flags in [trames_vfs::O_DIRECTORY | 0x40, trames_vfs::O_TMPFILE] {
+            let a = [(-100i64) as u64, 0, flags as u64, 0, 0, 0];
+            assert_eq!(
+                l.syscall(56, a, &mut m, &mut CapturedOutput::default()),
+                Err(Errno(22))
+            );
+            let direct = crate::DirectSyscalls::new(l.vfs.direct_descriptors())
+                .with_paths(l.vfs.path_queries());
+            assert_eq!(direct.invoke_path(56, a, &mut m), Some(Err(Errno(22))));
+        }
+    }
+    #[test]
+    fn open_import_how_rejects_invalid_flags_before_path_fault() {
+        let mut l = Linux::new(0);
+        let mut m = Memory::default();
+        m.map(0x1000, 4096, Permissions::RW).unwrap();
+        for (flags, resolve, expected) in [
+            (0x80000000u64, 0u64, 22),
+            (0, 24, 22),
+            (0x80000000, 32, 22),
+            (0x40, 32, 11),
+            (0x200, 32, 11),
+            (0, 32, 14),
+        ] {
+            m.write_array(0x1100, flags.to_le_bytes()).unwrap();
+            m.write_array(0x1110, resolve.to_le_bytes()).unwrap();
+            let a = [(-100i64) as u64, 0, 0x1100, 24, 0, 0];
+            assert_eq!(
+                l.file_syscall(437, a, &mut m, &mut CapturedOutput::default()),
+                Err(Errno(expected))
+            );
+            let direct = crate::DirectSyscalls::new(l.vfs.direct_descriptors())
+                .with_paths(l.vfs.path_queries());
+            assert_eq!(
+                direct.invoke_path(437, a, &mut m),
+                Some(Err(Errno(expected)))
+            );
+        }
+    }
+    #[test]
+    fn open_import_rejects_invalid_how_before_cached_fallback() {
+        let mut l = Linux::new(0);
+        let mut m = Memory::default();
+        m.map(0x1000, 4096, Permissions::RW).unwrap();
+        m.write(0x1000, b"/file\0").unwrap();
+        m.write_array(0x1100, 0x80000000u64.to_le_bytes()).unwrap();
+        m.write_array(0x1110, 32u64.to_le_bytes()).unwrap();
+        let a = [(-100i64) as u64, 0x1000, 0x1100, 24, 0, 0];
+        assert_eq!(
+            l.file_syscall(437, a, &mut m, &mut CapturedOutput::default()),
+            Err(Errno(22))
+        );
+    }
+    #[test]
+    fn openat2_scoped_link_targets_and_parent_steps_stay_at_the_original_root() {
+        let mut l = Linux::new(0);
+        let mut m = Memory::default();
+        m.map(0x1000, 4096, Permissions::RW).unwrap();
+        l.vfs.mkdir_at(-100, b"/base", 0o755).unwrap();
+        l.vfs.import_file(b"/leaf", b"outside".to_vec()).unwrap();
+        l.vfs
+            .import_file(b"/base/leaf", b"inside".to_vec())
+            .unwrap();
+        let root = l.vfs.open_at(-100, b"/base", 0, 0).unwrap();
+        l.vfs.symlink_at(b"/leaf", root as i32, b"link").unwrap();
+        for (name, policy, expected) in [
+            (&b"/leaf"[..], 16u64, 0),
+            (b"../leaf", 16, 0),
+            (b"link", 16, 0),
+            (b"/leaf", 8, 18),
+            (b"../leaf", 8, 18),
+            (b"link", 8, 18),
+            (b"link", 8 | 4, 40),
+            (b"link", 16 | 4, 40),
+        ] {
+            m.write(0x1000, &[name, b"\0"].concat()).unwrap();
+            m.write_array(0x1110, policy.to_le_bytes()).unwrap();
+            let a = [root as u64, 0x1000, 0x1100, 24, 0, 0];
+            let result = l.file_syscall(437, a, &mut m, &mut CapturedOutput::default());
+            if expected == 0 {
+                let fd = result.unwrap() as u32;
+                assert_eq!(l.vfs.pread(fd, 8, 0).unwrap(), b"inside");
+                l.vfs.close(fd).unwrap();
+            } else {
+                assert_eq!(result, Err(Errno(expected)));
+            }
         }
     }
     #[test]

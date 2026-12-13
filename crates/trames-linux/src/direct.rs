@@ -1107,42 +1107,20 @@ impl DirectSyscalls {
             };
         }
         let result = if matches!(number, 56 | 437) {
-            let parameters = (|| {
-                let (flags, mode, policy) = if number == 437 {
-                    Linux::decode_open_how(memory, a[2], a[3])?
-                } else {
-                    (a[2] as u32, a[3] as u32, 0)
-                };
-                Ok((Linux::path(memory, a[1])?, flags, mode, policy))
-            })();
-            match parameters {
-                Ok((path, flags, mode, policy)) => {
-                    match paths.open_at_resolve(
-                        a[0] as i32,
-                        &path,
-                        flags,
-                        mode,
-                        policy,
-                        &self.files,
-                    ) {
-                        Some(Ok(fd)) => {
-                            if let Some(open) = paths.pending_fifo_open(fd) {
-                                self.prepare_fifo_open(number, a, open);
-                                return None;
-                            }
-                            Ok(u64::from(fd))
+            match Linux::import_open(memory, a, number == 437) {
+                Ok((path, how)) => match paths.open_with(a[0] as i32, &path, how, &self.files) {
+                    Some(Ok(fd)) => {
+                        if let Some(open) = paths.pending_fifo_open(fd) {
+                            self.prepare_fifo_open(number, a, open);
+                            return None;
                         }
-                        Some(Err(error)) => Err(error),
-                        None => {
-                            return self.prepare_open_work(
-                                number,
-                                a,
-                                paths.take_open_work()?,
-                                memory,
-                            );
-                        }
+                        Ok(u64::from(fd))
                     }
-                }
+                    Some(Err(error)) => Err(error),
+                    None => {
+                        return self.prepare_open_work(number, a, paths.take_open_work()?, memory);
+                    }
+                },
                 Err(e) => Err(e),
             }
         } else {

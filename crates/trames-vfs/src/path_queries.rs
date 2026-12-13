@@ -448,31 +448,21 @@ impl PathQueries {
     pub fn retain_context(&self) -> Self {
         self.view.borrow().path_queries()
     }
-    #[allow(clippy::too_many_arguments)] // Original openat2 operands and source Files authority.
     pub fn uring_open(
         &self,
         file: Option<&UringFile>,
         dirfd: i32,
         path: &[u8],
-        flags: u32,
-        mode: u32,
-        policy: u64,
+        how: OpenHow,
         files: &DirectFiles,
     ) -> Option<Result<u32>> {
         let operation = |v: &mut Vfs| {
             if let Some(file) = file {
                 v.with_uring_path_fd(file, |v, alias| {
-                    v.open_at_resolve_published::<false>(
-                        alias as i32,
-                        path,
-                        flags,
-                        mode,
-                        policy,
-                        Some(files),
-                    )
+                    v.open_published::<false>(alias as i32, path, how, Some(files))
                 })
             } else {
-                v.open_at_resolve_published::<false>(dirfd, path, flags, mode, policy, Some(files))
+                v.open_published::<false>(dirfd, path, how, Some(files))
             }
         };
         let result = self.uring_query(operation);
@@ -660,12 +650,23 @@ impl PathQueries {
         policy: u64,
         files: &DirectFiles,
     ) -> Option<Result<u32>> {
+        match open_ops::options(flags, mode, policy) {
+            Ok(how) => self.open_with(dirfd, path, how, files),
+            Err(error) => Some(Err(error)),
+        }
+    }
+    pub fn open_with(
+        &self,
+        dirfd: i32,
+        path: &[u8],
+        how: OpenHow,
+        files: &DirectFiles,
+    ) -> Option<Result<u32>> {
         // Truncation can change mapped backing lifetimes and remains joined.
         let mut view = self.view.borrow_mut();
         let deferred = view.query.as_ref().unwrap().deferred.clone();
         deferred.store(false, Ordering::Relaxed);
-        let result =
-            view.open_at_resolve_published::<false>(dirfd, path, flags, mode, policy, Some(files));
+        let result = view.open_published::<false>(dirfd, path, how, Some(files));
         (!deferred.swap(false, Ordering::Relaxed)).then_some(result)
     }
     pub(super) fn query<T>(&self, operation: impl FnOnce(&Vfs) -> Result<T>) -> Option<Result<T>> {

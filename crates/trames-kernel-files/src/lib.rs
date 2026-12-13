@@ -8,6 +8,7 @@ extern crate alloc;
 pub mod io;
 pub mod locks;
 mod numbers;
+pub mod open;
 mod position;
 pub mod status;
 use alloc::{

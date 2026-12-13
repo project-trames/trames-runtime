@@ -277,11 +277,10 @@ impl Execution {
                 }
             }
             18 | 28 => {
-                let (flags, mode, policy) = request.how.unwrap_or((s.op_flags(), s.length(), 0));
                 if s.opcode() == 28 && s.op_flags() != 0 {
                     return Some(Err(Errno(22)));
                 }
-                return file::open(self, call, request, memory, actor, flags, mode, policy);
+                return file::open(self, call, request, memory, actor);
             }
             19 => {
                 if s.op_flags() != 0 || s.length() != 0 {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Real anonymous regular inodes. No temporary pathname enters the namespace.
 use super::*;
-pub(super) const BIT: u32 = 0x400000;
+pub(super) use trames_kernel_files::open::TMPFILE_BIT as BIT;
 impl Vfs {
     pub(super) fn open_tmpfile<const PATH_TRUNCATE: bool>(
         &mut self,

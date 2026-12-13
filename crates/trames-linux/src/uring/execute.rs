@@ -290,16 +290,14 @@ pub(crate) fn retained(
             .map(|()| (0, true)),
         18 | 28 => {
             let path = request.path.as_deref().unwrap();
-            let (flags, mode, resolve) = request.how.unwrap_or((s.op_flags(), s.length(), 0));
+            let how = request.how.ok_or(Errno(22))?;
             if s.opcode() == 28 && s.op_flags() != 0 {
                 return Err(Errno(22));
             }
             if let Some(file) = &request.file {
-                vfs.with_uring_install(file, |v, fd| {
-                    v.open_at_resolve(fd as i32, path, flags, mode, resolve)
-                })
+                vfs.with_uring_install(file, |v, fd| v.open_with(fd as i32, path, how))
             } else {
-                vfs.open_at_resolve(s.fd(), path, flags, mode, resolve)
+                vfs.open_with(s.fd(), path, how)
             }
             .map(|fd| (fd as i32, true))
         }

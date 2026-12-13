@@ -2077,11 +2077,8 @@ impl Linux {
             64 => self.write(a, memory, io),
             66 => self.writev(a, memory, io),
             56 => {
-                let path = Self::path(memory, a[1])?;
-                Ok(self
-                    .vfs
-                    .open_at(a[0] as i32, &path, a[2] as u32, a[3] as u32)?
-                    as u64)
+                let (path,how) = Self::import_open(memory,a,false)?;
+                Ok(self.vfs.open_with(a[0] as i32,&path,how)? as u64)
             },
             57 => {
                 self.vfs.close(a[0] as u32)?;

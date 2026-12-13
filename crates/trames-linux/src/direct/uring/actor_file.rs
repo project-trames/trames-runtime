@@ -536,16 +536,12 @@ pub(super) fn execute(
     }
 }
 
-#[allow(clippy::too_many_arguments)] // Imported openat operands and original source context.
 pub(super) fn open(
     execution: &Execution,
     call: &mut Accepted,
     request: &mut Request,
     memory: &mut impl CpuMemory,
     actor: &UringActor,
-    flags: u32,
-    mode: u32,
-    policy: u64,
 ) -> Option<Result<(i32, bool)>> {
     if let Some(open) = &mut call.fifo_open {
         return Some(
@@ -562,13 +558,14 @@ pub(super) fn open(
     }
     let work = {
         let paths = execution.paths.lock().unwrap();
+        let Some(how) = request.how else {
+            return Some(Err(Errno(22)));
+        };
         match paths.uring_open(
             request.file.as_ref(),
             request.sqe.fd(),
             request.path.as_deref()?,
-            flags,
-            mode,
-            policy,
+            how,
             &execution.files,
         ) {
             Some(Ok(fd)) => {
