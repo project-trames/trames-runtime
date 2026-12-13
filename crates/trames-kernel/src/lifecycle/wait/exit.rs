@@ -67,37 +67,35 @@ impl Record {
     }
 }
 
-// Action order within a child is retirement, then pidfd publication.
-// Hold one child's actions inline and allocate only for a multi-child sweep.
-type Actions<R, T> = (Option<R>, Option<(T, bool)>);
-pub enum Completion<R, T> {
+/// A single registration lives inline. Additional registrations share a
+/// flat buffer, so neither delivery nor cancellation recurses on the stack.
+#[derive(Default)]
+pub enum Batch<T> {
+    #[default]
     Empty,
-    One(Actions<R, T>),
-    Many(alloc::vec::Vec<Actions<R, T>>),
+    One(T),
+    Many(alloc::vec::Vec<T>),
 }
-impl<R, T> Completion<R, T> {
-    pub fn push(&mut self, retire: Option<R>, publish: Option<(T, bool)>) {
-        if retire.is_none() && publish.is_none() {
-            return;
-        }
-        let item = (retire, publish);
+impl<T> Batch<T> {
+    pub fn append(&mut self, item: T) {
         match self {
             Self::Empty => *self = Self::One(item),
-            Self::One(first) => *self = Self::Many(alloc::vec![core::mem::take(first), item]),
+            Self::One(_) => {
+                let Self::One(first) = core::mem::take(self) else {
+                    unreachable!()
+                };
+                *self = Self::Many(alloc::vec![first, item]);
+            }
             Self::Many(all) => all.push(item),
         }
     }
-
-    /// Consume the detached actions once outside the structural guard.
-    pub fn deliver(self, mut retire: impl FnMut(R), mut publish: impl FnMut(T, bool)) {
-        let mut apply = |(cleanup, target): Actions<R, T>| {
-            if let Some(cleanup) = cleanup {
-                retire(cleanup);
-            }
-            if let Some((target, reaped)) = target {
-                publish(target, reaped);
-            }
-        };
+    pub fn take(&mut self) -> Option<Self> {
+        match core::mem::take(self) {
+            Self::Empty => None,
+            batch => Some(batch),
+        }
+    }
+    pub fn drain(self, mut apply: impl FnMut(T)) {
         match self {
             Self::Empty => (),
             Self::One(first) => apply(first),
@@ -106,9 +104,49 @@ impl<R, T> Completion<R, T> {
     }
 }
 
+// Action order within a child's exit notice is retirement, then pidfd publication.
+type Actions<R, T> = (Option<R>, Option<(T, bool)>);
+pub type Completion<R, T> = Batch<Actions<R, T>>;
+impl<R, T> Batch<Actions<R, T>> {
+    pub fn push(&mut self, retire: Option<R>, publish: Option<(T, bool)>) {
+        if retire.is_some() || publish.is_some() {
+            self.append((retire, publish));
+        }
+    }
+
+    /// Consume the detached actions once outside the structural guard.
+    pub fn deliver(self, mut retire: impl FnMut(R), mut publish: impl FnMut(T, bool)) {
+        self.drain(|(cleanup, target)| {
+            if let Some(cleanup) = cleanup {
+                retire(cleanup);
+            }
+            if let Some((target, reaped)) = target {
+                publish(target, reaped);
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_registrations_detach_once_in_original_order() {
+        let mut batch = Batch::default();
+        assert!(batch.take().is_none());
+        batch.append(0);
+        assert!(matches!(batch, Batch::One(0)));
+        for id in 1..4096 {
+            batch.append(id);
+        }
+        let mut next = 0;
+        batch.take().unwrap().drain(|id| {
+            assert_eq!(id, next);
+            next += 1;
+        });
+        assert_eq!(next, 4096);
+        assert!(batch.take().is_none());
+    }
     #[test]
     fn deferred_exit_keeps_first_status_and_uses_latest_adoption() {
         let tracer = Arc::new(1);

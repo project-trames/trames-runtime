@@ -184,6 +184,7 @@ fn transaction() -> Result<(), u32> {
     interval_expiration()?;
     cpu_sleep_wake()?;
     process_completion()?;
+    reap_batch()?;
     signal_frame()?;
     arm_signal_frame()?;
     let mut tty = Terminal::default();
@@ -1553,6 +1554,31 @@ fn process_completion() -> Result<(), u32> {
     graph.complete_ready(&child, 0, finish);
     if child.status() != Some(0) || init.status() != Some(17) || init.publish_status(19) {
         return Err(148);
+    }
+    Ok(())
+}
+
+fn reap_batch() -> Result<(), u32> {
+    use trames_kernel::lifecycle::wait::exit::Batch;
+    let before = arena::remaining();
+    let mut pending = Batch::default();
+    pending.append(black_box(0u32));
+    if arena::remaining() != before {
+        return Err(153);
+    }
+    for index in 1..256 {
+        pending.append(index);
+    }
+    let mut next = 0;
+    let mut ordered = true;
+    let callbacks = pending.take().ok_or(154u32)?;
+    let before = arena::remaining();
+    callbacks.drain(|n| {
+        ordered &= n == next;
+        next += 1;
+    });
+    if !ordered || next != 256 || pending.take().is_some() || arena::remaining() != before {
+        return Err(155);
     }
     Ok(())
 }

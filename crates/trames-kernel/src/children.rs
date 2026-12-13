@@ -5,7 +5,7 @@ pub use crate::lifecycle::wait::{ExitSignal, Wait};
 use crate::lifecycle::{
     members::Members,
     wait::{
-        exit::{Completion, Observation},
+        exit::{Batch, Completion, Observation},
         output::Output,
         Record,
     },
@@ -31,7 +31,7 @@ pub struct Children {
 #[derive(Default)]
 pub struct Child(Mutex<State>);
 type OnReap = Box<dyn FnOnce() + Send>;
-type Cleanup = Completion<OnReap, Arc<trames_vfs::PidFd>>;
+type Cleanup = Completion<Batch<OnReap>, Arc<trames_vfs::PidFd>>;
 pub(crate) struct Notice(
     Option<Arc<Children>>,
     Weak<crate::task_control::Group>,
@@ -39,8 +39,10 @@ pub(crate) struct Notice(
 );
 impl Notice {
     fn deliver(self) -> Weak<crate::task_control::Group> {
-        self.2
-            .deliver(|retire| retire(), |pid, reaped| pid.publish(reaped));
+        self.2.deliver(
+            |batch| batch.drain(|retire| retire()),
+            |pid, reaped| pid.publish(reaped),
+        );
         if let Some(parent) = self.0 {
             parent.changed.notify_locked();
         }
@@ -65,7 +67,7 @@ struct State {
     parent: Weak<Children>,
     parent_group: Weak<crate::task_control::Group>,
     observer: Option<Box<Observation<Child>>>,
-    on_reap: Option<OnReap>,
+    on_reap: Batch<OnReap>,
     pidfd: Option<Arc<trames_vfs::PidFd>>,
     presence: crate::task::Visibility,
     group_usage: Weak<crate::task_control::Group>,
@@ -93,13 +95,7 @@ impl Child {
             retire();
         } else {
             // A nonleader exec may replace a retired leader and keep its wait event.
-            state.on_reap = Some(match state.on_reap.take() {
-                Some(previous) => Box::new(move || {
-                    previous();
-                    retire();
-                }),
-                None => retire,
-            });
+            state.on_reap.append(retire);
         }
     }
 
@@ -302,7 +298,7 @@ impl Child {
                 children_usage: real.children_usage.clone(),
                 parent: Arc::downgrade(family),
                 parent_group: Arc::downgrade(tracer.lifecycle()),
-                on_reap: Some(Box::new(move || {
+                on_reap: Batch::One(Box::new(move || {
                     if let Some(queue) = queue.upgrade() {
                         let detached = queue.entries.lock().unwrap().unobserve(id, &identity);
                         drop(detached);
@@ -639,8 +635,8 @@ impl Children {
             if let Some(pid) = pidfd {
                 pid.publish(true);
             }
-            if let Some(retire) = cleanup {
-                retire();
+            if let Some(batch) = cleanup {
+                batch.drain(|retire| retire());
             }
             if event.consumed {
                 self.changed.notify_locked();
@@ -1018,6 +1014,34 @@ mod tests {
     }
     fn child_for_reuse(family: &Arc<Children>) -> Arc<Child> {
         child(family, 42, 7)
+    }
+    #[test]
+    fn repeated_leader_reap_callbacks_run_in_order_with_bounded_stack() {
+        let family = Arc::new(Children::default());
+        let child = child(&family, 42, 7);
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        for n in 0..256 {
+            let samples = samples.clone();
+            let original = Arc::downgrade(&child);
+            child.on_reap(Box::new(move || {
+                let marker = 0u8;
+                let at = std::hint::black_box(&marker) as *const u8 as usize;
+                assert!(original.upgrade().unwrap().reaped());
+                let mut samples = samples.lock().unwrap();
+                assert_eq!(samples.len(), n);
+                samples.push(at);
+            }));
+        }
+        child.exited(0);
+        assert_eq!(
+            family.wait(wait4(0), &PidNamespace::default(), 1, &mut memory()),
+            Ok(Some(42))
+        );
+        let samples = samples.lock().unwrap();
+        assert_eq!(samples.len(), 256);
+        let span = samples.iter().max().unwrap() - samples.iter().min().unwrap();
+        eprintln!("256 retirement callback stack marker span: {span} bytes");
+        assert!(span < 4096, "callback stack grew by {span} bytes");
     }
     #[test]
     fn reap_cleanup_runs_outside_child_locks_in_both_registration_orders() {
