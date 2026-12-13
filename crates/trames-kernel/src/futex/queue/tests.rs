@@ -6,11 +6,6 @@ use core::cell::RefCell;
 // Single-thread adapter forces a borrow failure on accidental recursive lock
 // acquisition. The kernel does not require a hosted mutex or a Send executor.
 struct Local;
-impl<T> Lock<T> for RefCell<T> {
-    fn guard(&self) -> impl DerefMut<Target = T> {
-        self.borrow_mut()
-    }
-}
 impl Platform for Local {
     type Target = u32;
     type Mutex<T> = RefCell<T>;

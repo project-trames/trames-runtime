@@ -11,6 +11,7 @@ pub mod lifecycle;
 pub mod placement;
 pub mod preemption;
 pub mod scheduling;
+pub mod sync;
 
 #[cfg(not(feature = "guest-amd64"))]
 pub type GuestAbi = trames_execution::Aarch64Abi;

@@ -8,10 +8,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{
-    ops::DerefMut,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
-};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub type Key = (u64, u64, u64);
 const SHARDS: usize = 64;
@@ -21,12 +18,10 @@ pub fn shard((a, b, c): Key) -> usize {
     ((a ^ b.rotate_left(17) ^ (c >> 2) ^ (c >> 12)) as usize) & (SHARDS - 1)
 }
 
-/// Acquiring this guard excludes other owners until drop. Implementations
-/// must allow locks on distinct buckets in ascending order, then ticket locks.
-pub trait Lock<T>: From<T> {
-    fn guard(&self) -> impl DerefMut<Target = T>;
-}
-
+pub use crate::sync::Lock;
+/// Implementations permit distinct buckets in ascending order, then tickets.
+/// Bucket operations may touch guest memory and allocate, so these cannot
+/// simply be mapped to a Guest spinlock.
 pub trait Platform: Sized {
     type Target: ?Sized;
     type Mutex<T>: Lock<T>;
@@ -37,11 +32,6 @@ mod hosted {
     extern crate std;
     use super::*;
     pub struct Hosted<W: ?Sized>(core::marker::PhantomData<fn(&W)>);
-    impl<T> Lock<T> for std::sync::Mutex<T> {
-        fn guard(&self) -> impl DerefMut<Target = T> {
-            self.lock().unwrap()
-        }
-    }
     impl<W: ?Sized> Platform for Hosted<W> {
         type Target = W;
         type Mutex<T> = std::sync::Mutex<T>;

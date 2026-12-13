@@ -2,6 +2,7 @@
 //! Original task-body custody. CPU/View execution does not hold this guard.
 use super::*;
 use std::ops::{Deref, DerefMut};
+use trames_kernel::sync::try_or_wait;
 use trames_shared::{Custody, OwnedRead, OwnedWrite};
 
 type Slot<C> = Option<Box<Process<C>>>;
@@ -90,19 +91,18 @@ impl AdmissionWait {
     }
 }
 fn obtain<T>(
-    mut acquire: impl FnMut() -> Option<T>,
+    acquire: impl FnMut() -> Option<T>,
     subscribe: impl FnOnce(&Arc<trames_shared::IoSignal>) -> Vec<trames_shared::IoSubscription>,
     target: &std::sync::Weak<dyn trames_shared::IoWake>,
     pid: u32,
 ) -> Result<T, AdmissionWait> {
-    if let Some(permit) = acquire() {
-        return Ok(permit);
-    }
-    let signal = trames_shared::IoSignal::new(pid, target.clone());
-    let subscriptions = subscribe(&signal);
-    acquire().ok_or(AdmissionWait {
-        signal,
-        subscriptions,
+    try_or_wait(acquire, || {
+        let signal = trames_shared::IoSignal::new(pid, target.clone());
+        let subscriptions = subscribe(&signal);
+        AdmissionWait {
+            signal,
+            subscriptions,
+        }
     })
 }
 pub(crate) fn admit<C: Cpu>(
@@ -166,33 +166,16 @@ pub(crate) fn admit_on<C: Cpu>(
     Option<(trames_memory::MemoryAdmission, Admission<C>)>,
     Vec<trames_shared::IoSubscription>,
 > {
-    let permit = if let Some(permit) = task.try_admit() {
-        permit
-    } else {
-        let subscription = task.subscribe(signal);
-        match task.try_admit() {
-            Some(permit) => {
-                drop(subscription);
-                permit
-            }
-            None => return Err(vec![subscription]),
-        }
-    };
+    let permit = try_or_wait(|| task.try_admit(), || task.subscribe(signal))
+        .map_err(|subscription| vec![subscription])?;
     let Some(task) = task.try_read_body() else {
         return Ok(None);
     };
-    let memory = if let Some(memory) = task.memory.try_admit() {
-        memory
-    } else {
-        let subscription = task.memory.subscribe_custody(signal);
-        match task.memory.try_admit() {
-            Some(memory) => {
-                drop(subscription);
-                memory
-            }
-            None => return Err(subscription.into_iter().collect()),
-        }
-    };
+    let memory = try_or_wait(
+        || task.memory.try_admit(),
+        || task.memory.subscribe_custody(signal),
+    )
+    .map_err(|subscription| subscription.into_iter().collect::<Vec<_>>())?;
     Ok(Some((memory, permit)))
 }
 pub(crate) struct Read<C: Cpu> {
