@@ -33,41 +33,13 @@ pub struct PipeEndpoint {
 }
 impl PipeEndpoint {
     fn open(data: Arc<PipeResource>, flags: u32, fifo: bool) -> Result<Arc<Self>> {
-        let read = fd_can_read(flags);
-        let write = fd_can_write(flags);
-        if !read && !write {
-            return Err(Errno(22));
-        }
-        let mut p = data.lock().unwrap();
-        // Admission and reader/writer publication form one pipe transaction.
-        // Another worker's last close cannot fit between the ENXIO check and
-        // installing the newly opened FIFO endpoint.
-        if fifo && write && !read && flags & O_NONBLOCK != 0 && p.readers == 0 {
-            return Err(Errno(6));
-        }
-        let initial_write_epoch = p.write_epoch.wrapping_sub(u64::from(p.writers != 0));
-        let waiting = if fifo && flags & O_NONBLOCK == 0 {
-            if read && !write && p.writers == 0 {
-                Some(p.write_epoch)
-            } else if write && !read && p.readers == 0 {
-                Some(p.read_epoch)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if read {
-            p.readers += 1;
-            p.read_epoch = p.read_epoch.wrapping_add(1);
-            p.io_epoch[1] = p.io_epoch[1].wrapping_add(1);
-        }
-        if write {
-            p.writers += 1;
-            p.write_epoch = p.write_epoch.wrapping_add(1);
-            p.io_epoch[0] = p.io_epoch[0].wrapping_add(1);
-        }
-        drop(p);
+        let admission = data.lock().unwrap().open(flags, fifo)?;
+        let trames_kernel_files::pipe::Admission {
+            read,
+            write,
+            initial_write_epoch,
+            waiting,
+        } = admission;
         Ok(Arc::new(Self {
             data,
             read,
@@ -95,11 +67,7 @@ impl PipeEndpoint {
             return true;
         }
         let p = self.data.lock().unwrap();
-        let ready = if self.read {
-            p.writers != 0 || p.write_epoch != self.wait_epoch
-        } else {
-            p.readers != 0 || p.read_epoch != self.wait_epoch
-        };
+        let ready = p.open_ready(self.read, self.wait_epoch);
         if ready {
             // Only a monotonic "FIFO handshake already completed" bit.
             // Epoch is immutable; actual resource publication uses pipe lock.
@@ -110,18 +78,7 @@ impl PipeEndpoint {
 }
 impl Drop for PipeEndpoint {
     fn drop(&mut self) {
-        let mut p = self.data.lock().unwrap();
-        p.readers -= u32::from(self.read);
-        p.writers -= u32::from(self.write);
-        if self.read {
-            p.io_epoch[1] = p.io_epoch[1].wrapping_add(1);
-        }
-        if self.write {
-            p.io_epoch[0] = p.io_epoch[0].wrapping_add(1);
-        }
-        if p.readers == 0 && p.writers == 0 {
-            p.bytes.clear();
-        }
+        self.data.lock().unwrap().close(self.read, self.write);
     }
 }
 
@@ -283,7 +240,7 @@ mod tests {
         assert!(old_node.upgrade().is_none());
         let data = old.data.lock().unwrap();
         assert_eq!((data.readers, data.writers), (0, 0));
-        assert!(data.bytes.is_empty());
+        assert!(data.buffered() == 0);
     }
 
     #[test]
@@ -476,6 +433,17 @@ mod tests {
         }
     }
     #[test]
+    fn empty_pipe_write_after_reader_close_has_no_effect() {
+        let mut v = Vfs::default();
+        let [reader, writer] = v.pipe(O_NONBLOCK).unwrap();
+        let fds = v.direct_descriptors();
+        v.close(reader).unwrap();
+        assert_eq!(v.write(writer, b""), Ok(0));
+        assert_eq!(fds.get(writer).unwrap().write(b""), Ok(0));
+        assert_eq!(v.write(writer, b"x"), Err(Errno(32)));
+    }
+
+    #[test]
     fn final_reader_drop_on_worker_produces_epipe_and_releases_last_buffer() {
         let mut v = Vfs::default();
         let [reader, writer] = v.pipe(O_NONBLOCK).unwrap();
@@ -494,6 +462,6 @@ mod tests {
         v.close(writer).unwrap();
         let p = data.lock().unwrap();
         assert_eq!((p.readers, p.writers), (0, 0));
-        assert!(p.bytes.is_empty());
+        assert!(p.buffered() == 0);
     }
 }

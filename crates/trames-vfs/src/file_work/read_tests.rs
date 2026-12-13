@@ -176,7 +176,7 @@ fn query_splice_keeps_its_outer_transfer_while_a_regular_child_waits_for_io() {
                     .data
                     .lock()
                     .unwrap()
-                    .write_reserved,
+                    .reserved(),
                 0
             );
             assert_eq!(v.read(reader, 1), Err(Errno(11)));

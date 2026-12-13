@@ -9,29 +9,16 @@ pub(super) struct ReadLease {
 }
 impl ReadLease {
     pub(super) fn take(pipe: Arc<PipeResource>, count: usize) -> Result<(Self, Vec<u8>)> {
-        let mut data = pipe.lock().unwrap();
-        if data.read_reserved || data.bytes.is_empty() && data.writers != 0 {
-            return Err(Errno(11));
-        }
-        let bytes = data.bytes.iter().take(count).copied().collect();
-        data.read_reserved = true;
-        data.io_epoch[0] = data.io_epoch[0].wrapping_add(1);
-        drop(data);
+        let bytes = pipe.lock().unwrap().reserve_read(count)?;
         Ok((Self { pipe }, bytes))
     }
     pub(super) fn commit(&self, count: usize) {
-        let mut data = self.pipe.lock().unwrap();
-        data.bytes.drain(..count);
-        if count != 0 {
-            data.io_epoch[1] = data.io_epoch[1].wrapping_add(1);
-        }
+        self.pipe.lock().unwrap().consume(count);
     }
 }
 impl Drop for ReadLease {
     fn drop(&mut self) {
-        let mut data = self.pipe.lock().unwrap();
-        data.read_reserved = false;
-        data.io_epoch[0] = data.io_epoch[0].wrapping_add(1);
+        self.pipe.lock().unwrap().release_read();
     }
 }
 impl read_reply::CommitRead for ReadLease {
@@ -45,44 +32,20 @@ pub(super) struct WriteLease {
 }
 impl WriteLease {
     pub(super) fn take(pipe: Arc<PipeResource>, count: usize, file_pages: bool) -> Result<Self> {
-        let mut data = pipe.lock().unwrap();
-        if data.readers == 0 {
-            return Err(Errno(32));
-        }
-        let count = count.min(data.transfer_room(file_pages));
-        if count == 0 {
-            return Err(Errno(11));
-        }
-        data.write_reserved += count;
-        data.io_epoch[1] = data.io_epoch[1].wrapping_add(1);
-        drop(data);
+        let count = pipe.lock().unwrap().reserve_write(count, file_pages)?;
         Ok(Self { pipe, count })
     }
     pub(super) fn commit(&mut self, bytes: &[u8]) -> Result<usize> {
-        let mut data = self.pipe.lock().unwrap();
-        if data.readers == 0 {
-            return Err(Errno(32));
-        }
-        data.bytes.extend(bytes);
-        // Release our reserved capacity in the same transaction as publishing
-        // bytes, so another writer never observes an overfull pipe.
-        data.write_reserved -= self.count;
-        self.count = 0;
-        if !bytes.is_empty() {
-            data.io_epoch[0] = data.io_epoch[0].wrapping_add(1);
-        }
-        data.io_epoch[1] = data.io_epoch[1].wrapping_add(1);
-        Ok(bytes.len())
+        self.pipe
+            .lock()
+            .unwrap()
+            .commit_write(&mut self.count, bytes)
     }
 }
 impl Drop for WriteLease {
     fn drop(&mut self) {
-        // A successful commit transfers this reservation into bytes and disarms
-        // its count. Failed/cancelled reads return all reserved capacity.
         if self.count != 0 {
-            let mut data = self.pipe.lock().unwrap();
-            data.write_reserved -= self.count;
-            data.io_epoch[1] = data.io_epoch[1].wrapping_add(1);
+            self.pipe.lock().unwrap().release_write(self.count);
         }
     }
 }
@@ -360,7 +323,7 @@ impl StreamTransfer {
             if write {
                 data.readers == 0 || data.transfer_room(self.input.open.is_regular_file()) != 0
             } else {
-                !data.read_reserved && (!data.bytes.is_empty() || data.writers == 0)
+                data.can_read()
             }
         } else if let Some(socket) = &file.open.socket {
             socket.poll(if write { 4 } else { 1 }).unwrap_or(8) != 0
@@ -519,14 +482,12 @@ impl StreamTransfer {
         // EOF in a drained pipe never waits for space in an unrelated sink.
         if let Some(pipe) = source_pipe.as_ref().filter(|_| self.stage.is_none()) {
             let data = pipe.lock().unwrap();
-            if self.mode == TransferMode::Tee
-                && (data.read_reserved || data.bytes.is_empty() && data.writers != 0)
-            {
+            if self.mode == TransferMode::Tee && !data.can_read() {
                 drop(data);
                 self.blocked(false);
                 return Err(Errno(11));
             }
-            if !data.read_reserved && data.bytes.is_empty() && data.writers == 0 {
+            if data.eof() {
                 return Ok(FileValue::Transfer {
                     count: 0,
                     from: 0,
@@ -799,7 +760,7 @@ mod tests {
             Ok(PIPE_CAPACITY - 2)
         );
         drop(write);
-        assert_eq!(pipe.lock().unwrap().bytes.len(), PIPE_CAPACITY);
+        assert_eq!(pipe.lock().unwrap().buffered(), PIPE_CAPACITY);
         assert_eq!(v.read(r, 2).unwrap(), b"ab");
         let write = WriteLease::take(pipe.clone(), 2, false).unwrap();
         drop(write);

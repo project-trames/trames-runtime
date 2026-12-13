@@ -21,7 +21,7 @@ mod fs_context;
 mod path_cache;
 mod path_position;
 mod path_queries;
-pub mod poll_mask;
+pub use trames_kernel_files::poll_mask;
 pub mod posix_mq;
 mod sysv_ipc;
 pub mod sysv_message;
@@ -272,7 +272,7 @@ impl std::ops::Index<usize> for FdMask {
 /// preallocated table, thread pool, PID range or memory reservation. A browser
 /// can exceed 256 live threads during ordinary multi-process page loading.
 pub use trames_kernel_files::pid::MAX_TASKS;
-pub const PIPE_CAPACITY: usize = 65536;
+pub use trames_kernel_files::pipe::PIPE_CAPACITY;
 pub const AT_FDCWD: i32 = -100;
 pub use trames_kernel_files::open::{O_CLOEXEC, O_DIRECTORY, O_LARGEFILE, O_NOFOLLOW, O_TMPFILE};
 use trames_kernel_files::open::{O_CREAT, O_TRUNC};

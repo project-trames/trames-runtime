@@ -158,104 +158,8 @@ impl EventCounter {
     }
 }
 
-pub(super) struct PipeData {
-    pub bytes: VecDeque<u8>,
-    pub capacity: usize,
-    pub readers: u32,
-    pub writers: u32,
-    pub read_epoch: u64,
-    pub write_epoch: u64,
-    pub io_epoch: [u64; 2],
-    pub read_reserved: bool,
-    pub write_reserved: usize,
-}
-impl PipeData {
-    pub(super) fn new() -> Self {
-        Self {
-            bytes: VecDeque::new(),
-            capacity: PIPE_CAPACITY,
-            readers: 0,
-            writers: 0,
-            read_epoch: 0,
-            write_epoch: 0,
-            io_epoch: [0; 2],
-            read_reserved: false,
-            write_reserved: 0,
-        }
-    }
-    pub(super) fn write_room(&self) -> usize {
-        self.capacity - self.bytes.len() - self.write_reserved
-    }
-    // File splice inserts a page buffer. Free bytes at the tail of an
-    // occupied page can serve byte writes but cannot accept a file page.
-    pub(super) fn transfer_room(&self, file_pages: bool) -> usize {
-        let room = self.write_room();
-        if file_pages {
-            room & !(trames_memory::PAGE_SIZE as usize - 1)
-        } else {
-            room
-        }
-    }
-    pub(super) fn readable(&self) -> bool {
-        !self.read_reserved && !self.bytes.is_empty()
-    }
-    pub(super) fn poll(
-        &self,
-        read: bool,
-        write: bool,
-        initial_write_epoch: u64,
-        events: u16,
-    ) -> u16 {
-        let mut ready = 0;
-        if read {
-            if self.readable() {
-                ready |= events & poll_mask::READ_NORMAL;
-            }
-            if self.writers == 0 && self.write_epoch != initial_write_epoch {
-                ready |= 16;
-            }
-        }
-        if write {
-            if self.write_room() >= 4096 {
-                ready |= events & poll_mask::WRITE_NORMAL;
-            }
-            if self.readers == 0 {
-                ready |= 8;
-            }
-        }
-        ready
-    }
-    // The original pipe algorithms, shared by VFS and worker-local calls.
-    pub(super) fn read(&mut self, count: usize) -> Result<Vec<u8>> {
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-        if self.read_reserved || self.bytes.is_empty() && self.writers != 0 {
-            return Err(Errno(11));
-        }
-        let n = count.min(self.bytes.len());
-        if n != 0 {
-            self.io_epoch[1] = self.io_epoch[1].wrapping_add(1);
-        }
-        Ok(self.bytes.drain(..n).collect())
-    }
-    pub(super) fn write(&mut self, bytes: &[u8]) -> Result<usize> {
-        if self.readers == 0 {
-            return Err(Errno(32));
-        }
-        if bytes.is_empty() {
-            return Ok(0);
-        }
-        let room = self.write_room();
-        if room == 0 || bytes.len() <= 4096 && room < bytes.len() {
-            return Err(Errno(11));
-        }
-        let n = room.min(bytes.len());
-        self.bytes.extend(&bytes[..n]);
-        self.io_epoch[0] = self.io_epoch[0].wrapping_add(1);
-        Ok(n)
-    }
-}
+use trames_kernel_files::pipe::PipeData;
+const _: () = assert!(trames_memory::PAGE_SIZE as usize == trames_kernel_files::pipe::PAGE_BYTES);
 
 // Every legacy, splice and native-relay path also uses this guard. Notifications
 // happen after unlock, so a wake callback can safely retry the same pipe.
@@ -1419,7 +1323,7 @@ impl DirectFd {
         match &self.resource {
             ByteResource::Unix { data, side } => data.readable_bytes(*side),
             ByteResource::UnixDatagram(data) => data.readable_bytes(0),
-            ByteResource::Pipe { data, .. } => data.lock().unwrap().bytes.len(),
+            ByteResource::Pipe { data, .. } => data.lock().unwrap().buffered(),
             ByteResource::Pty { data, master } => data.readable_bytes(*master),
             ByteResource::Inotify(queue) => queue.available(),
             _ => unreachable!("readable byte resource"),

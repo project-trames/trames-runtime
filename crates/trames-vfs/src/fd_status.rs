@@ -150,26 +150,9 @@ impl DescriptorControl {
                 let pipe = open.shared.pipe.as_ref().ok_or(Errno(9))?;
                 let mut data = pipe.pipe.data.lock().unwrap();
                 if command == 1031 {
-                    let requested = argument as u32;
-                    if requested > i32::MAX as u32 {
-                        return Err(Errno(22));
-                    }
-                    let size = requested
-                        .max(4096)
-                        .checked_next_power_of_two()
-                        .ok_or(Errno(22))? as usize;
-                    if size > 1024 * 1024 && !credentials.has_cap(capabilities::SYS_RESOURCE) {
-                        return Err(Errno(1));
-                    }
-                    if size < data.bytes.len() + data.write_reserved {
-                        return Err(Errno(16));
-                    }
-                    if size != data.capacity {
-                        data.capacity = size;
-                        data.io_epoch[1] = data.io_epoch[1].wrapping_add(1);
-                    }
+                    data.resize(argument, || credentials.has_cap(capabilities::SYS_RESOURCE))?;
                 }
-                Ok(data.capacity as u64)
+                Ok(data.capacity() as u64)
             }
             1 | 3 => query_fd_flags(
                 flags.get() | if self.0.cloexec.get() { O_CLOEXEC } else { 0 },

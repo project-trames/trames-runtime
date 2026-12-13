@@ -131,17 +131,13 @@ impl PipeRelay {
     fn pump(&mut self) -> bool {
         let mut pipe = self.guest.data.lock().unwrap();
         if self.to_native {
-            if pipe.read_reserved {
-                return true;
+            if !pipe.readable() {
+                return !pipe.eof();
             }
-            if pipe.bytes.is_empty() {
-                return pipe.writers != 0;
-            }
-            let bytes = pipe.bytes.iter().take(16384).copied().collect::<Vec<_>>();
+            let bytes = pipe.prefix(16384);
             match self.host.write(&bytes) {
                 Ok(n) => {
-                    pipe.bytes.drain(..n);
-                    pipe.io_epoch[1] = pipe.io_epoch[1].wrapping_add(1);
+                    pipe.consume(n);
                     true
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
@@ -159,8 +155,7 @@ impl PipeRelay {
             match self.host.read(&mut bytes) {
                 Ok(0) => false,
                 Ok(n) => {
-                    pipe.bytes.extend(&bytes[..n]);
-                    pipe.io_epoch[0] = pipe.io_epoch[0].wrapping_add(1);
+                    pipe.append(&bytes[..n]);
                     true
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
@@ -579,9 +574,9 @@ impl Connection {
         let importer = &services.importer;
         let mut progress = false;
         self.relays.retain_mut(|relay| {
-            let before = relay.guest.data.lock().unwrap().bytes.len();
+            let before = relay.guest.data.lock().unwrap().buffered();
             let alive = relay.pump();
-            progress |= !alive || relay.guest.data.lock().unwrap().bytes.len() != before;
+            progress |= !alive || relay.guest.data.lock().unwrap().buffered() != before;
             alive
         });
         self.exports.retain(|(lease, _)| !lease.claimed());
@@ -789,7 +784,7 @@ impl Connection {
             }
             let pipe = relay.guest.data.lock().unwrap();
             let needed = if relay.to_native {
-                !pipe.bytes.is_empty()
+                pipe.readable()
             } else {
                 pipe.write_room() != 0
             };

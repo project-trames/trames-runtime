@@ -16,6 +16,8 @@ mod numbers;
 pub mod open;
 pub mod permission;
 pub mod pid;
+pub mod pipe;
+pub mod poll_mask;
 mod position;
 pub mod status;
 pub mod terminal;

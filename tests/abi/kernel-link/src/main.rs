@@ -16,7 +16,7 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 use trames_kernel::{
-    files::{terminal::Terminal, Table},
+    files::{pipe::PipeData, terminal::Terminal, Table},
     identity::Ids,
     net::channel::Channel,
     sync::{
@@ -152,6 +152,22 @@ fn transaction() -> Result<(), u32> {
     if files.remove(&tx) != Some(0) || files.available(0, 64) != Some(tx) {
         return Err(14);
     }
+    let mut pipe = PipeData::default();
+    let reader = pipe.open(0, true).map_err(|e| e.0)?;
+    pipe.open(1, true).map_err(|e| e.0)?;
+    let mut room = pipe.reserve_write(8, false).map_err(|e| e.0)?;
+    pipe.commit_write(&mut room, black_box(b"tty"))
+        .map_err(|e| e.0)?;
+    pipe.close(false, true);
+    if !pipe.open_ready(reader.read, reader.waiting.unwrap())
+        || room != 0
+        || pipe.poll(true, false, reader.initial_write_epoch, 1) != 17
+        || pipe.read(8).map_err(|e| e.0)? != b"tty"
+        || !pipe.eof()
+    {
+        return Err(19);
+    }
+    pipe.close(true, false);
     let mut tty = Terminal::default();
     let (n, signals, status) = tty.master_input(black_box(b"ab\x7fc\r")).map_err(|e| e.0)?;
     if n != 5
