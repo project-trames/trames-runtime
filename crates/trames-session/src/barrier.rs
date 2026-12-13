@@ -5,7 +5,6 @@ pub(crate) use trames_kernel::barrier::{Action, Scope};
 use trames_vfs::{Errno, IoSignal, IoSubscription, Readiness};
 pub(crate) type Request = trames_kernel::barrier::Request<Arc<Readiness>>;
 pub(crate) type Dispatch = trames_kernel::barrier::Dispatch<Arc<Readiness>>;
-pub(crate) type Participants = trames_kernel::barrier::Participants<Arc<Readiness>>;
 
 pub(crate) fn prepare(registered: &AtomicU32, command: u64, flags: u64) -> Result<Action, Errno> {
     trames_kernel::barrier::prepare(registered, command, flags).map_err(Errno)

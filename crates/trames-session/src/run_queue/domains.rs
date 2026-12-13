@@ -16,12 +16,11 @@ pub(crate) struct Domain {
     interrupts: Mutex<BTreeMap<usize, Active>>,
     membarrier_registered: Option<Arc<std::sync::atomic::AtomicU32>>,
 }
-struct Active {
-    interrupt: Option<Arc<dyn trames_engine::ExecutionInterrupt>>,
-    pending: Arc<AtomicBool>,
-    barriers: crate::barrier::Participants,
-    parked: Option<Arc<Paused>>,
-}
+type Active = trames_kernel::execution::Lease<
+    Arc<dyn trames_engine::ExecutionInterrupt>,
+    Paused,
+    Arc<trames_vfs::Readiness>,
+>;
 
 /// Bound once per running job, not per instruction, syscall or CPU slice.
 /// Publication and pause share this object lock, closing the pre-entry race.
@@ -30,7 +29,6 @@ pub(crate) struct ExecutionGuard {
     domain: Arc<Domain>,
     slot: usize,
     pending: Arc<AtomicBool>,
-    scoped: bool,
 }
 impl Drop for ExecutionGuard {
     fn drop(&mut self) {
@@ -41,7 +39,7 @@ impl Drop for ExecutionGuard {
             .unwrap()
             .remove(&self.slot)
             .expect("original execution lease");
-        active.barriers.retire();
+        active.retire();
     }
 }
 impl ExecutionGuard {
@@ -53,8 +51,7 @@ impl ExecutionGuard {
         let running = active
             .get_mut(&self.slot)
             .expect("original execution lease");
-        let previous = running.interrupt.replace(interrupt);
-        let ready = (self.scoped || !self.domain.paused()) && !self.pending();
+        let (previous, ready) = running.bind(interrupt, self.domain.paused());
         drop(active);
         drop(previous);
         ready
@@ -89,44 +86,22 @@ impl Domain {
     ) -> Option<ExecutionGuard> {
         let mut active = self.interrupts.lock().unwrap();
         let host_paused = self.host_pause.load(Ordering::Relaxed);
-        if (self.paused() || host_paused) && !scoped {
-            return None;
-        }
-        // Accepted scoped work may finish while paused, but its optional guest
-        // instruction batch must not start. Ordinary entry keeps one lease.
-        pending.store(host_paused, Ordering::Relaxed);
+        let lease = Active::enter(&pending, scoped, self.paused(), host_paused)?;
         assert!(
-            active
-                .insert(
-                    slot,
-                    Active {
-                        interrupt: None,
-                        pending: pending.clone(),
-                        barriers: Default::default(),
-                        parked: None,
-                    }
-                )
-                .is_none(),
+            active.insert(slot, lease).is_none(),
             "one running job per worker"
         );
         Some(ExecutionGuard {
             domain: self.clone(),
             slot,
             pending,
-            scoped,
         })
     }
     pub fn barrier(&self, request: &crate::barrier::Dispatch, caller: usize) {
         let mut exits = Vec::new();
         let mut active = self.interrupts.lock().unwrap();
         for (&slot, running) in active.iter_mut() {
-            if !running
-                .barriers
-                .enlist(request, slot, caller, &running.pending)
-            {
-                continue;
-            }
-            if let Some(interrupt) = &running.interrupt {
+            if let Some(interrupt) = running.barrier(request, slot, caller) {
                 exits.push(ExecutionRequest::Control(interrupt.clone()));
             }
         }
@@ -145,11 +120,11 @@ impl Domain {
         // A CPU published before pause is kicked, including a not-yet-entered
         // CPU (the backend must latch the request). A later binder cannot enter.
         for active in self.interrupts.lock().unwrap().values() {
-            if let Some(parked) = &active.parked {
+            let (target, parked) = active.interrupt();
+            if let Some(parked) = parked {
                 parked.abort();
             }
-            active.pending.store(true, Ordering::Relaxed);
-            if let Some(interrupt) = &active.interrupt {
+            if let Some(interrupt) = target {
                 exits.push(ExecutionRequest::Control(interrupt.clone()));
             }
         }
@@ -164,8 +139,7 @@ impl Domain {
         self.memory_pause.store(true, Ordering::Relaxed);
         self.paused.store(true, Ordering::Relaxed);
         for active in self.interrupts.lock().unwrap().values() {
-            active.pending.store(true, Ordering::Relaxed);
-            if let Some(interrupt) = &active.interrupt {
+            if let (Some(interrupt), _) = active.interrupt() {
                 exits.push(ExecutionRequest::Memory(interrupt.clone()));
             }
         }
@@ -432,31 +406,31 @@ impl<C: Cpu> Domains<C> {
         }
         true
     }
-    pub fn can_pause_memory(&self, pid: u32, slot: usize) -> bool {
-        let entry = &self.entries[&self.tasks[&pid]];
-        self.source_lifecycle
-            && entry.domain.memory_pause_requested()
-            && !entry.owned
-            && !entry.domain.host_pause.load(Ordering::Relaxed)
-            && entry
-                .domain
-                .interrupts
-                .lock()
-                .unwrap()
-                .get(&slot)
-                .is_some_and(|active| active.barriers.is_empty() && active.parked.is_none())
-    }
-    pub fn pause_memory_worker(&mut self, paused: Arc<Paused>) {
-        let entry = self.entry(paused.pid);
-        entry
+    pub fn pause_memory_worker(
+        &mut self,
+        pid: u32,
+        slot: usize,
+        view: &mut Option<Box<trames_memory::parallel::View>>,
+    ) -> Option<Arc<Paused>> {
+        if !self.source_lifecycle {
+            return None;
+        }
+        let entry = self.entry(pid);
+        if !entry.domain.memory_pause_requested()
+            || entry.owned
+            || entry.domain.host_pause.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        let paused = entry
             .domain
             .interrupts
             .lock()
             .unwrap()
-            .get_mut(&paused.slot)
-            .expect("original execution lease")
-            .parked = Some(paused.clone());
-        assert!(entry.parked.insert(paused.pid, paused).is_none());
+            .get_mut(&slot)?
+            .park(|| Paused::new(pid, slot, view.take().expect("running View")))?;
+        assert!(entry.parked.insert(pid, paused.clone()).is_none());
+        Some(paused)
     }
 
     pub fn hold(&mut self, job: Box<Job<C>>) {
@@ -733,12 +707,6 @@ impl<C: Cpu> Domains<C> {
                 }
                 entry.parked.remove(&peer.pid);
             }
-            if let Some(active) = entry.domain.interrupts.lock().unwrap().get_mut(&peer.slot) {
-                active.parked = None;
-                if active.barriers.is_empty() && !entry.domain.host_pause.load(Ordering::Relaxed) {
-                    active.pending.store(false, Ordering::Relaxed);
-                }
-            }
         }
         for id in &ids {
             let entry = self.entries.get_mut(id).unwrap();
@@ -787,7 +755,13 @@ impl<C: Cpu> Domains<C> {
         }
         for peer in &peers {
             if !peer.aborted() {
-                self.entry(peer.pid).parked.remove(&peer.pid);
+                // Only this successful handoff can retract a mapping kick.
+                // Cancellation and a control upgrade require a cold return.
+                let entry = self.entry(peer.pid);
+                entry.parked.remove(&peer.pid);
+                if let Some(active) = entry.domain.interrupts.lock().unwrap().get_mut(&peer.slot) {
+                    active.resume(peer, entry.domain.host_pause.load(Ordering::Relaxed));
+                }
             }
         }
         let mut ready = Vec::new();
@@ -1408,9 +1382,9 @@ mod tests {
         assert_eq!(kick.0.load(Ordering::Relaxed), 1);
         assert_eq!(other_kick.0.load(Ordering::Relaxed), 0);
         assert!(!unrelated.paused());
-        assert!(domains.can_pause_memory(2, 1));
-        let paused = Paused::new(2, 1, peer.work.memory.take().unwrap());
-        domains.pause_memory_worker(paused.clone());
+        let paused = domains
+            .pause_memory_worker(2, 1, &mut peer.work.memory)
+            .unwrap();
         assert!(domains.suspended(original.id));
         assert_eq!(domains.entries[&original.id].running, 1); // occupied original slot
         let mut checkpoint = domains.take(false).unwrap();
@@ -1446,6 +1420,61 @@ mod tests {
     }
 
     #[test]
+    fn mapping_restore_preserves_late_requests_until_the_original_lease_returns() {
+        for reason in ["barrier", "control", "cancel"] {
+            let epoch = Epoch::new(Arc::new(Control::new(10000)));
+            let mut domains = Domains::<Cpu> {
+                source_lifecycle: true,
+                ..Default::default()
+            };
+            let mut memory = memory();
+            let mut registry = Default::default();
+            let mut peer = job(
+                1,
+                Box::new(memory.parallel_view(&mut registry).unwrap()),
+                &epoch,
+            );
+            send(|exits| domains.register(&mut peer, exits));
+            domains.running(1);
+            let original = peer.domain.clone().unwrap();
+            let guard = original.enter(0, Arc::default()).unwrap();
+            assert!(send(|exits| domains.pause_mappings(original.id, exits)));
+            let paused = domains
+                .pause_memory_worker(1, 0, &mut peer.work.memory)
+                .unwrap();
+            let checkpoint = domains.take(true).unwrap();
+            paused.retire_view();
+            paused.prepare(Box::new(memory.parallel_view(&mut registry).unwrap()));
+            let mut request = None;
+            match reason {
+                "control" => send(|exits| domains.pause_bytes(original.id, exits)),
+                "barrier" => {
+                    let dispatch = crate::barrier::Dispatch::begin();
+                    original.barrier(&dispatch, 1);
+                    request = Some(dispatch.publish());
+                }
+                _ => (),
+            }
+            let (_, peers) = send(|exits| domains.restore(checkpoint, reason != "cancel", exits));
+            for p in peers {
+                p.resume();
+            }
+            assert!(guard.pending(), "{reason} lost the exit request");
+            peer.work.memory = paused.wait();
+            assert_eq!(peer.work.memory.is_some(), reason == "barrier");
+            if let Some(request) = &request {
+                assert!(!request.ready());
+            }
+            drop(guard);
+            if let Some(request) = request {
+                assert_eq!(request.finish(), Some(0));
+            }
+            let returned = domains.returned(1);
+            assert_eq!(returned.is_some(), reason != "barrier");
+        }
+    }
+
+    #[test]
     fn mapping_pause_upgrade_and_stop_require_cold_return_before_new_checkpoint() {
         for reason in 0..3 {
             let epoch = Epoch::new(Arc::new(Control::new(10000)));
@@ -1467,8 +1496,9 @@ mod tests {
                 .bind_interrupt(0, Arc::new(Interrupt(Default::default())))
                 .unwrap();
             assert!(send(|exits| domains.pause_mappings(original.id, exits)));
-            let paused = Paused::new(1, 0, peer.work.memory.take().unwrap());
-            domains.pause_memory_worker(paused.clone());
+            let paused = domains
+                .pause_memory_worker(1, 0, &mut peer.work.memory)
+                .unwrap();
             assert!(domains.suspended(original.id));
             match reason {
                 0 => send(|exits| domains.pause_bytes(original.id, exits)), // fork / proc / layout

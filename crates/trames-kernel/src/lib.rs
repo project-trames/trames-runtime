@@ -8,6 +8,7 @@ pub mod barrier;
 pub mod clock;
 pub mod clone;
 pub mod completion;
+pub mod execution;
 pub use trames_kernel_files as files;
 pub use trames_kernel_files::credentials;
 pub mod futex;
