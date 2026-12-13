@@ -301,10 +301,10 @@ impl Memory {
     pub(crate) fn worker_dirty_backing(&self, base: u64) -> Option<bool> {
         let snapshot = &self.parallel_cache.as_ref()?.snapshot;
         let frame = &snapshot.frames[*snapshot.pages.get(&base)?];
-        let hardware = snapshot.dirty_pages.hardware[frame.root_frame / 64].load(Ordering::Relaxed);
+
         (frame.bytes.dirty.load(Ordering::Relaxed) != 0
-            || hardware & (1 << (frame.root_frame % 64)) != 0)
-            .then_some(frame.bytes.private_source)
+            || snapshot.dirty_pages.armed(frame.root_frame))
+        .then_some(frame.bytes.private_source)
     }
 }
 
@@ -660,7 +660,7 @@ impl Memory {
                         && !self.parallel_reservations_dirty
                 })
                 .map_or_else(
-                    || DirtyPages::new(self.frames.len()),
+                    || Arc::new(DirtyPages::new(self.frames.len())),
                     |c| c.snapshot.dirty_pages.clone(),
                 ),
             frames,
@@ -719,7 +719,7 @@ impl Memory {
             self.release_layout_publication();
             return Ok(());
         };
-        let result = (|| {
+        let result = {
             let mut published = std::collections::HashSet::new();
             let mut joined = JoinedWrites::default();
             let journal = &cache.snapshot.dirty_pages;
@@ -729,149 +729,122 @@ impl Memory {
                 state.harvest_hardware_writes(&mut |va| {
                     let frame = &cache.snapshot.frames[cache.snapshot.pages[&va]];
                     debug_assert!(frame.hardware_writer_versions && frame.permissions.write);
-                    let word = frame.root_frame / 64;
-                    let bit = 1 << (frame.root_frame % 64);
-                    journal.hardware[word].fetch_or(bit, Ordering::Relaxed);
-                    journal[word].fetch_or(bit, Ordering::Relaxed);
+                    if retain_dirty {
+                        journal.arm(frame.root_frame);
+                    } else {
+                        journal.arm_joined(frame.root_frame);
+                    }
                 });
             }
-            // All hardware workers have joined. Re-arm even after an error;
-            // pending masks survive until their provider actually succeeds.
-            journal.stamp.store(0, Ordering::Relaxed);
-            for (word_index, word) in journal.iter().enumerate() {
-                // This mm's workers are joined, so its bitmap is stable. A
-                // shared ConcurrentPage's dirty mask may also include other-mm
-                // stores; swap harvests them without clearing their own bitmap.
-                let mut pending = word.load(Ordering::Relaxed);
-                while pending != 0 {
-                    let bit = pending.trailing_zeros() as usize;
-                    let index = cache.snapshot.positions[word_index * 64 + bit]
-                        .expect("dirty mapped frame");
-                    let frame = &cache.snapshot.frames[index];
-                    debug_assert!(frame.permissions.write);
-                    let mut dirty = frame.bytes.dirty.swap(0, Ordering::Relaxed);
-                    let mask = 1 << bit;
-                    let hardware = &journal.hardware[word_index];
-                    let armed = hardware.load(Ordering::Relaxed) & mask != 0;
-                    // Another mm may already have taken the physical mask.
-                    // Keep the original per-allocation alias coalescing here.
-                    if armed
-                        && (!cache.snapshot.has_aliases || published.insert(frame.bytes.identity))
-                    {
-                        dirty = u64::MAX;
-                    } else if armed && dirty == 0 {
-                        hardware.fetch_and(!mask, Ordering::Relaxed);
-                    }
-                    if dirty == 0 {
-                        pending &= pending - 1;
-                        if !retain_dirty {
-                            word.store(pending, Ordering::Relaxed);
-                        }
-                        continue;
-                    }
-                    if frame.direct {
-                        let page = self.frames[frame.root_frame]
-                            .as_mut()
-                            .expect("mapped shared bytes");
-                        assert!(
-                            direct_matches(page, frame),
-                            "mapping changes require joined commit"
-                        );
-                        if let Some(backing) = page.backing.as_ref().filter(|b| b.shared) {
-                            // Dirty byte ranges still drive persistence/version
-                            // hooks; the backing already owns these exact bytes.
-                            while dirty != 0 {
-                                let first = dirty.trailing_zeros() as usize;
-                                let count = (dirty >> first).trailing_ones() as usize;
-                                if let Err(error) = backing.object.publish_joined_write(
-                                    first * 64,
-                                    count * 64,
-                                    &mut joined,
-                                ) {
-                                    frame.bytes.dirty.fetch_or(dirty, Ordering::Relaxed);
-                                    return Err(error);
-                                }
-                                dirty &= if count == 64 {
-                                    0
-                                } else {
-                                    !(((1u64 << count) - 1) << first)
-                                };
-                            }
-                        }
-                        // The bytes are already authoritative. Only publish the
-                        // coordinator's instruction/data generations here.
-                        page.data_revision = page.data_revision.wrapping_add(1);
-                        self.revision = self.revision.wrapping_add(1);
-                        if page.permissions.execute {
-                            page.instruction_revision = self.code_revision.wrapping_add(1);
-                            self.advance_code_revision();
-                        }
-                    } else {
-                        let guard = frame
-                            .bytes
-                            .mutable()
-                            .expect("dirty writable page")
-                            .lock(0, PAGE_SIZE as usize);
+            journal.commit(retain_dirty, |root, armed| {
+                let index = cache.snapshot.positions[root].expect("dirty mapped frame");
+                let frame = &cache.snapshot.frames[index];
+                debug_assert!(frame.permissions.write);
+                let mut dirty = frame.bytes.dirty.swap(0, Ordering::Relaxed);
+                // Another mm may already have taken the physical mask.
+                // Keep the original per-allocation alias coalescing here.
+                if armed && (!cache.snapshot.has_aliases || published.insert(frame.bytes.identity))
+                {
+                    dirty = u64::MAX;
+                }
+                if dirty == 0 {
+                    return Ok(());
+                }
+                if frame.direct {
+                    let page = self.frames[frame.root_frame]
+                        .as_mut()
+                        .expect("mapped shared bytes");
+                    assert!(
+                        direct_matches(page, frame),
+                        "mapping changes require joined commit"
+                    );
+                    if let Some(backing) = page.backing.as_ref().filter(|b| b.shared) {
+                        // Dirty byte ranges still drive persistence/version
+                        // hooks; the backing already owns these exact bytes.
                         while dirty != 0 {
                             let first = dirty.trailing_zeros() as usize;
                             let count = (dirty >> first).trailing_ones() as usize;
-                            if let Err(error) = guard.with_read(first * 64, count * 64, |bytes| {
-                                self.write(frame.base + (first * 64) as u64, bytes)
-                            }) {
+                            if let Err(error) = backing.object.publish_joined_write(
+                                first * 64,
+                                count * 64,
+                                &mut joined,
+                            ) {
                                 frame.bytes.dirty.fetch_or(dirty, Ordering::Relaxed);
                                 return Err(error);
                             }
-                            // Coalesce adjacent dirty fragments without writing through
-                            // a clean hole or overwriting another backing alias's bytes.
-                            if count == 64 {
-                                dirty = 0;
+                            dirty &= if count == 64 {
+                                0
                             } else {
-                                dirty &= !(((1u64 << count) - 1) << first);
-                            }
+                                !(((1u64 << count) - 1) << first)
+                            };
                         }
                     }
-                    if armed {
-                        hardware.fetch_and(!mask, Ordering::Relaxed);
+                    // The bytes are already authoritative. Only publish the
+                    // coordinator's instruction/data generations here.
+                    page.data_revision = page.data_revision.wrapping_add(1);
+                    self.revision = self.revision.wrapping_add(1);
+                    if page.permissions.execute {
+                        page.instruction_revision = self.code_revision.wrapping_add(1);
+                        self.advance_code_revision();
                     }
-                    let page = self.frames[frame.root_frame]
-                        .as_ref()
-                        .expect("committed page");
-                    if page.instruction_revision != frame.code_revision
-                        || (!frame.direct
-                            && page
-                                .backing
-                                .as_ref()
-                                .is_some_and(|b| !b.shared && b.private_copy))
-                    {
-                        self.parallel_mappings.insert(frame.base);
-                    }
-                    frame
-                        .native_retryable
-                        .store(page.native_retryable(), Ordering::Relaxed);
-                    frame
-                        .native_one_shot
-                        .store(page.native_one_shot(), Ordering::Relaxed);
-                    frame.native_live_private.store(
-                        page.backing
-                            .as_ref()
-                            .is_some_and(|b| !b.shared && !b.private_copy && !frame.direct),
-                        Ordering::Relaxed,
-                    );
-                    frame
-                        .data_revision
-                        .store(page.data_revision, Ordering::Relaxed);
-                    frame.backing_version.store(
-                        page.backing.as_ref().map_or(0, |b| b.object.version()),
-                        Ordering::Relaxed,
-                    );
-                    pending &= pending - 1;
-                    if !retain_dirty {
-                        word.store(pending, Ordering::Relaxed);
+                } else {
+                    let guard = frame
+                        .bytes
+                        .mutable()
+                        .expect("dirty writable page")
+                        .lock(0, PAGE_SIZE as usize);
+                    while dirty != 0 {
+                        let first = dirty.trailing_zeros() as usize;
+                        let count = (dirty >> first).trailing_ones() as usize;
+                        if let Err(error) = guard.with_read(first * 64, count * 64, |bytes| {
+                            self.write(frame.base + (first * 64) as u64, bytes)
+                        }) {
+                            frame.bytes.dirty.fetch_or(dirty, Ordering::Relaxed);
+                            return Err(error);
+                        }
+                        // Coalesce adjacent dirty fragments without writing through
+                        // a clean hole or overwriting another backing alias's bytes.
+                        if count == 64 {
+                            dirty = 0;
+                        } else {
+                            dirty &= !(((1u64 << count) - 1) << first);
+                        }
                     }
                 }
-            }
-            Ok(())
-        })();
+                let page = self.frames[frame.root_frame]
+                    .as_ref()
+                    .expect("committed page");
+                if page.instruction_revision != frame.code_revision
+                    || (!frame.direct
+                        && page
+                            .backing
+                            .as_ref()
+                            .is_some_and(|b| !b.shared && b.private_copy))
+                {
+                    self.parallel_mappings.insert(frame.base);
+                }
+                frame
+                    .native_retryable
+                    .store(page.native_retryable(), Ordering::Relaxed);
+                frame
+                    .native_one_shot
+                    .store(page.native_one_shot(), Ordering::Relaxed);
+                frame.native_live_private.store(
+                    page.backing
+                        .as_ref()
+                        .is_some_and(|b| !b.shared && !b.private_copy && !frame.direct),
+                    Ordering::Relaxed,
+                );
+                frame
+                    .data_revision
+                    .store(page.data_revision, Ordering::Relaxed);
+                frame.backing_version.store(
+                    page.backing.as_ref().map_or(0, |b| b.object.version()),
+                    Ordering::Relaxed,
+                );
+                Ok(())
+            })
+        };
         // Private RAM already is the coordinator's canonical storage. One
         // conservative VM generation replaces per-page fake dirty writes.
         // Guest code stores use architectural IC/DC maintenance; actual host

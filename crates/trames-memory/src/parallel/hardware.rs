@@ -497,13 +497,10 @@ impl View {
         }
     }
     pub(crate) fn hardware_batch_stamp(&self) -> u64 {
-        self.snapshot.dirty_pages.stamp.load(Ordering::Relaxed)
+        self.snapshot.dirty_pages.stamp()
     }
     pub(crate) fn set_hardware_batch_stamp(&self, stamp: u64) {
-        self.snapshot
-            .dirty_pages
-            .stamp
-            .store(stamp, Ordering::Relaxed);
+        self.snapshot.dirty_pages.set_stamp(stamp);
     }
     pub(crate) fn arm_hardware_write(
         &self,
@@ -531,13 +528,9 @@ impl View {
         if let Some(error) = &frame.error {
             return Err(error.clone());
         }
-        let word = token.root / 64;
-        let bit = 1 << (token.root % 64);
-        let journal = &self.snapshot.dirty_pages;
         // Keep live smaps and native observers of other aliases up to date.
         frame.bytes.dirty.store(u64::MAX, Ordering::Relaxed);
-        journal.hardware[word].fetch_or(bit, Ordering::Relaxed);
-        journal[word].fetch_or(bit, Ordering::Relaxed);
+        self.snapshot.dirty_pages.arm(token.root);
         Ok(())
     }
     pub fn mark_hardware_frame_write(
@@ -585,19 +578,18 @@ impl View {
     /// Preserve the original before-run metadata timing; no deferred bytes or
     /// whole-VM historical set. Host bounds/permissions still reject bad groups.
     pub fn mark_hardware_write_word(&self, word: usize, bits: u64) -> Result<(), MemoryError> {
-        let dirty = self
-            .snapshot
-            .dirty_pages
-            .get(word)
-            .ok_or(MemoryError::InvalidRange)?;
-        struct Published<'a>(&'a AtomicU64, u64);
+        let dirty = &self.snapshot.dirty_pages;
+        if word >= dirty.word_count() {
+            return Err(MemoryError::InvalidRange);
+        }
+        struct Published<'a>(&'a DirtyPages, usize, u64);
         impl Drop for Published<'_> {
             fn drop(&mut self) {
                 // Also retain an accepted prefix if a later member faults.
-                self.0.fetch_or(self.1, Ordering::Relaxed);
+                self.0.mark_word(self.1, self.2);
             }
         }
-        let mut published = Published(dirty, 0);
+        let mut published = Published(dirty, word, 0);
         let mut remaining = bits;
         while remaining != 0 {
             let bit = remaining.trailing_zeros() as usize;
@@ -620,7 +612,7 @@ impl View {
             if frame.permissions.execute {
                 frame.bytes.code_epoch.fetch_add(1, Ordering::Release);
             }
-            published.1 |= 1 << bit;
+            published.2 |= 1 << bit;
             remaining &= remaining - 1;
         }
         Ok(())
@@ -709,8 +701,7 @@ impl View {
         if frame.root_frame == usize::MAX {
             self.snapshot.anonymous_dirty.store(true, Ordering::Relaxed);
         } else {
-            self.snapshot.dirty_pages[frame.root_frame / 64]
-                .fetch_or(1 << (frame.root_frame % 64), Ordering::Relaxed);
+            self.snapshot.dirty_pages.mark(frame.root_frame, false);
         }
         if frame.permissions.execute {
             frame.bytes.code_epoch.fetch_add(1, Ordering::Release);

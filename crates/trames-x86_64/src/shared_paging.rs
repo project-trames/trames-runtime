@@ -9,6 +9,7 @@
 //! withdrawal advance a generation; their old owners survive until the transport
 //! proves every possible user has flushed or stopped with mandatory preentry
 //! invalidation. This is an amd64 MMU implementation, not an ARM BBM protocol.
+mod writes;
 use crate::paging::{MapError, TablePage, BLOCK_SIZE, PAGE_SIZE};
 use parking_lot::{Mutex, MutexGuard};
 use std::{
@@ -20,6 +21,7 @@ use std::{
     },
 };
 use trames_execution::{GuestAbi, X86_64Abi};
+use trames_memory::parallel::HardwareAdmission;
 use trames_memory::{parallel::View, Access, HardwarePageInfo, HardwareRange, HardwareStorage};
 const PHYSICAL: u64 = 0x000f_ffff_ffff_f000;
 const NX: u64 = 1 << 63;
@@ -114,6 +116,7 @@ pub struct SharedTables<P: TablePage + Send + Sync> {
     tlb_generation: AtomicU64,
     retired: Mutex<VecDeque<(u64, Retired<P>)>>,
     physical_limit: u64,
+    writers: writes::Writers,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MapResult {
@@ -162,13 +165,14 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
             tlb_generation: AtomicU64::new(0),
             retired: Mutex::new(VecDeque::new()),
             physical_limit: 1 << physical_bits,
+            writers: writes::Writers::new(),
         })
     }
     /// Inspect only registered 4K writer leaves, retaining the mm's shard
     /// lock during the walk. The caller has joined all hardware actors and
     /// does not reverse the shard -> binding lock order on live paths.
     /// A cleared D bit needs a mandatory flush even on a previously idle CPU.
-    pub fn harvest_dirty<'a>(
+    fn harvest_dirty<'a>(
         &self,
         chunks: impl Iterator<Item = (u64, &'a [u64; 8])>,
         mark: &mut dyn FnMut(u64),
@@ -433,6 +437,9 @@ impl<P: TablePage + Send + Sync> SharedTables<P> {
                     shard = chunk.shard;
                 }
             }
+        }
+        if removed != 0 {
+            self.writers.remove(range);
         }
         Ok(removed)
     }
@@ -801,13 +808,18 @@ impl<P: TablePage + Send + Sync> ChunkGuard<'_, P> {
         *count += run.len() as u16;
         Ok(true)
     }
+    /// Install the authorization and its associated writer as one operation.
     pub fn map_4k<E>(
         &mut self,
         va: u64,
-        storage: Arc<dyn HardwareStorage>,
-        info: HardwarePageInfo,
+        admission: HardwareAdmission,
         mut alloc: impl FnMut() -> Result<P, E>,
     ) -> Result<MapResult, MapError<E>> {
+        let HardwareAdmission {
+            owner: storage,
+            info,
+            write,
+        } = admission;
         address(va)?;
         assert_eq!(va >> 21, self.key);
         physical(storage.physical_address(), self.tables.physical_limit)?;
@@ -816,6 +828,9 @@ impl<P: TablePage + Send + Sync> ChunkGuard<'_, P> {
             unreachable!()
         };
         let index = ((va >> 12) & 511) as usize;
+        // All fallible validation and table allocation completed. No writer
+        // may become visible before membership, or survive a failed install.
+        tables.writers.replace(va, write);
         let new_flags = flags(info);
         let gpa = storage.physical_address();
         if leaves[index]
@@ -945,6 +960,25 @@ impl<P: TablePage + Send + Sync> ChunkGuard<'_, P> {
 
 #[cfg(test)]
 mod tests {
+    impl<P: TablePage + Send + Sync> ChunkGuard<'_, P> {
+        fn map_test_page<E>(
+            &mut self,
+            va: u64,
+            owner: Arc<dyn HardwareStorage>,
+            info: HardwarePageInfo,
+            alloc: impl FnMut() -> Result<P, E>,
+        ) -> Result<MapResult, MapError<E>> {
+            self.map_4k(
+                va,
+                HardwareAdmission {
+                    owner,
+                    info,
+                    write: None,
+                },
+                alloc,
+            )
+        }
+    }
     use super::*;
     use std::{
         alloc::{alloc_zeroed, dealloc, Layout},
@@ -1063,6 +1097,63 @@ mod tests {
         }
     }
     #[test]
+    fn failed_install_never_registers_a_writer_and_withdrawal_removes_it() {
+        let pool = Pool::new();
+        let tables = SharedTables::<Page>::new(36).unwrap();
+        let va = BLOCK_SIZE;
+        let mut memory = trames_memory::Memory::default();
+        memory
+            .map_shared_anonymous(va, PAGE_SIZE, Permissions::RW, false)
+            .unwrap();
+        memory.prepare_hardware().unwrap();
+        let mut registry = trames_memory::parallel::Registry::default();
+        registry.use_hardware();
+        let mut view = memory.parallel_view(&mut registry).unwrap();
+        view.enable_hardware();
+        let mut admit = || {
+            view.with_mapping_read(|memory| {
+                // SAFETY: single hardware actor, no live competing byte users.
+                unsafe {
+                    memory.admit_hardware_page(
+                        va,
+                        Access::Write,
+                        |bytes| {
+                            let page = Ram::new(0x1000_0000, 4096);
+                            if let Some(bytes) = bytes {
+                                std::ptr::copy_nonoverlapping(
+                                    bytes.as_ptr(),
+                                    page.pointer(),
+                                    bytes.len(),
+                                );
+                            }
+                            Ok(page)
+                        },
+                        |_| panic!("anonymous import"),
+                    )
+                }
+                .unwrap()
+            })
+        };
+        let admission = admit();
+        assert!(admission.write.as_ref().unwrap().needs_publication());
+        assert!(matches!(
+            tables.lock(va).map_4k(va, admission, || Err("allocation")),
+            Err(MapError::Storage("allocation"))
+        ));
+        assert_eq!(tables.writer_counts(), (0, 0));
+        let admission = admit();
+        tables
+            .lock(va)
+            .map_4k(va, admission, || pool.page())
+            .unwrap();
+        assert_eq!(tables.writer_counts(), (1, 0));
+        tables
+            .invalidate_range(va..va + PAGE_SIZE, || pool.page())
+            .unwrap();
+        assert_eq!(tables.writer_counts(), (0, 0));
+    }
+
+    #[test]
     fn harvest_only_tracked_dirty_leaves_and_rearm_tlb() {
         let pool = Pool::new();
         let tables = SharedTables::<Page>::new(36).unwrap();
@@ -1146,7 +1237,7 @@ mod tests {
         for va in [0x4000, 1 << 44] {
             tables
                 .lock(va)
-                .map_4k(va, ram.clone(), info(true), || pool.page())
+                .map_test_page(va, ram.clone(), info(true), || pool.page())
                 .unwrap();
         }
         drop(ram);
@@ -1189,7 +1280,7 @@ mod tests {
                     if !chunk.satisfies(0x400000, Access::Write) {
                         admits.fetch_add(1, Ordering::Relaxed);
                         chunk
-                            .map_4k(0x400000, ram.clone(), info(true), || pool.page())
+                            .map_test_page(0x400000, ram.clone(), info(true), || pool.page())
                             .unwrap();
                     }
                 });
@@ -1233,7 +1324,7 @@ mod tests {
                     assert!(chunk.satisfies(base, Access::Write));
                     assert!(!chunk.satisfies(base + PAGE_SIZE, Access::Read));
                     chunk
-                        .map_4k(
+                        .map_test_page(
                             base + PAGE_SIZE,
                             Ram::new(0x2_0000_0000 + base, 4096),
                             info(false),
@@ -1326,7 +1417,7 @@ mod tests {
         let old = Arc::downgrade(&small);
         tables
             .lock(0)
-            .map_4k(0, small.clone(), info(true), || pool.page())
+            .map_test_page(0, small.clone(), info(true), || pool.page())
             .unwrap();
         drop(small);
         let large = Ram::new(0x3000_0000, BLOCK_SIZE as usize);
@@ -1344,11 +1435,11 @@ mod tests {
         let b = SharedTables::<Page>::new(36).unwrap();
         let pool = Pool::new();
         a.lock(0)
-            .map_4k(0, Ram::new(0x1000_0000, 4096), info(false), || pool.page())
+            .map_test_page(0, Ram::new(0x1000_0000, 4096), info(false), || pool.page())
             .unwrap();
         let high = 1 << 39;
         b.lock(high)
-            .map_4k(high, Ram::new(0x1000_1000, 4096), info(true), || {
+            .map_test_page(high, Ram::new(0x1000_1000, 4096), info(true), || {
                 pool.page()
             })
             .unwrap();
@@ -1374,7 +1465,7 @@ mod tests {
         let ram = Ram::new(0x1000_0000, 4096);
         assert!(tables
             .lock(0)
-            .map_4k(0, ram.clone(), info(false), || Err::<Page, _>(
+            .map_test_page(0, ram.clone(), info(false), || Err::<Page, _>(
                 "out of pages"
             ))
             .is_err());
@@ -1383,7 +1474,7 @@ mod tests {
         let last = X86_64Abi::ADDRESS_LIMIT - PAGE_SIZE;
         tables
             .lock(last)
-            .map_4k(last, ram, info(false), || pool.page())
+            .map_test_page(last, ram, info(false), || pool.page())
             .unwrap();
         assert!(tables
             .lock(last)
@@ -1424,7 +1515,7 @@ mod tests {
             .unwrap();
             tables
                 .lock(va)
-                .map_4k(va, storage, metadata, || pool.page())
+                .map_test_page(va, storage, metadata, || pool.page())
                 .unwrap();
         }
         drop(view);
@@ -1455,12 +1546,12 @@ mod tests {
         let ram = Ram::new(0x1000_0000, 4096);
         tables
             .lock(0)
-            .map_4k(0, ram.clone(), info(true), || pool.page())
+            .map_test_page(0, ram.clone(), info(true), || pool.page())
             .unwrap();
         assert_eq!(
             tables
                 .lock(0)
-                .map_4k(0, ram.clone(), info(true), || pool.page())
+                .map_test_page(0, ram.clone(), info(true), || pool.page())
                 .unwrap(),
             MapResult::AlreadyPresent
         );
@@ -1468,7 +1559,7 @@ mod tests {
         assert_eq!(
             tables
                 .lock(0)
-                .map_4k(0, ram, info(false), || pool.page())
+                .map_test_page(0, ram, info(false), || pool.page())
                 .unwrap(),
             MapResult::Replaced
         );

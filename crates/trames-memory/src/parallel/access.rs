@@ -439,15 +439,9 @@ impl View {
             self.snapshot.anonymous_dirty.store(true, Ordering::Relaxed);
         }
         if len != 0 && frame.root_frame != usize::MAX {
-            let word = &self.snapshot.dirty_pages[frame.root_frame / 64];
-            let bit = 1 << (frame.root_frame % 64);
-            if word.load(Ordering::Relaxed) & bit == 0 {
-                if state.is_exclusive() {
-                    word.store(word.load(Ordering::Relaxed) | bit, Ordering::Relaxed);
-                } else {
-                    word.fetch_or(bit, Ordering::Relaxed);
-                }
-            }
+            self.snapshot
+                .dirty_pages
+                .mark(frame.root_frame, state.is_exclusive());
         }
     }
     #[inline]
@@ -461,9 +455,7 @@ impl View {
             && if frame.root_frame == usize::MAX {
                 self.snapshot.anonymous_dirty.load(Ordering::Relaxed)
             } else {
-                self.snapshot.dirty_pages[frame.root_frame / 64].load(Ordering::Relaxed)
-                    & (1 << (frame.root_frame % 64))
-                    != 0
+                self.snapshot.dirty_pages.contains(frame.root_frame)
             }
     }
     pub(super) fn load_frame(&self, frame: &Frame, address: u64) -> Result<(), MemoryError> {

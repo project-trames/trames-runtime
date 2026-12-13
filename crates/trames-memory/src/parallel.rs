@@ -480,30 +480,7 @@ fn direct_matches(page: &Page, frame: &Frame) -> bool {
         .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
 }
 
-// A retained snapshot shares the same journal and re-arm boundary. The
-// second mask belongs to this mm: another mm may drain ConcurrentPage::dirty
-// while our writable PTE remains live. Neither mask owns guest bytes.
-struct DirtyPages {
-    words: Box<[AtomicU64]>,
-    hardware: Box<[AtomicU64]>,
-    stamp: AtomicU64,
-}
-impl DirtyPages {
-    fn new(pages: usize) -> Arc<Self> {
-        let words = || (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
-        Arc::new(Self {
-            words: words(),
-            hardware: words(),
-            stamp: AtomicU64::new(0),
-        })
-    }
-}
-impl std::ops::Deref for DirtyPages {
-    type Target = [AtomicU64];
-    fn deref(&self) -> &Self::Target {
-        &self.words
-    }
-}
+use trames_execution::memory::dirty::DirtyPages;
 
 pub(super) struct Snapshot {
     hardware_publication: (u64, u64),
@@ -568,10 +545,7 @@ impl SnapshotCache {
     }
 
     pub(super) fn has_uncommitted(&self) -> bool {
-        self.snapshot
-            .dirty_pages
-            .iter()
-            .any(|word| word.load(Ordering::Relaxed) != 0)
+        self.snapshot.dirty_pages.pending()
     }
     pub(super) fn code_epoch(&self) -> u64 {
         if self.snapshot.dynamic_code {

@@ -5,7 +5,7 @@ use crate::{
     storage::{ControlPage, Vm},
 };
 use crate::{Error, Result};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use std::sync::{
     atomic::{
         AtomicBool, AtomicU64,
@@ -14,10 +14,9 @@ use std::sync::{
     Arc,
 };
 use trames_execution::GuestAbi;
-use trames_memory::HardwareWrites as Writes;
 use trames_memory::{
     parallel::{Registry, View},
-    HardwareWriteFrame, Memory, MemoryError,
+    Memory, MemoryError,
 };
 use trames_x86_64::shared_paging::SharedTables;
 
@@ -31,8 +30,6 @@ pub(super) struct SharedSpace {
     prepared: Mutex<()>,
     version: AtomicU64,
     publication: [AtomicU64; 2],
-    pub(super) writes: RwLock<Writes>,
-    has_writes: AtomicBool,
     ranges_enabled: AtomicBool,
     poisoned: AtomicBool,
     // Leases are registered on mm switches only, not per fault or instruction.
@@ -43,6 +40,9 @@ pub(super) struct SharedSpace {
 impl trames_memory::ExecutionState for SharedSpace {
     fn invalidate_instructions(&self) { /* amd64 coherent instruction fetch */
     }
+    fn harvest_hardware_writes(&self, mark: &mut dyn FnMut(u64)) {
+        self.tables.harvest_writes(mark);
+    }
     fn concurrent_mappings(&self) -> bool {
         true
     }
@@ -52,17 +52,10 @@ impl trames_memory::ExecutionState for SharedSpace {
     ) -> std::result::Result<u64, MemoryError> {
         let removed = self
             .tables
-            .invalidate_range(range.clone(), || self.vm.control_page());
+            .invalidate_range(range, || self.vm.control_page());
         match removed {
             Ok(0) => Ok(0),
-            Ok(_count) => {
-                if self.has_writes.load(Relaxed) {
-                    let mut writes = self.writes.write();
-                    writes.remove_range(range);
-                    self.has_writes.store(!writes.is_empty(), Relaxed);
-                }
-                Ok(self.tables.tlb_generation())
-            }
+            Ok(_) => Ok(self.tables.tlb_generation()),
             Err(_) => {
                 self.poison();
                 Err(MemoryError::BackingIo(5))
@@ -129,8 +122,6 @@ impl SharedSpace {
                 prepared: Mutex::new(()),
                 version: AtomicU64::new(u64::MAX),
                 publication: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
-                writes: RwLock::new(Writes::default()),
-                has_writes: AtomicBool::new(false),
                 ranges_enabled: AtomicBool::new(false),
                 poisoned: AtomicBool::new(false),
                 tlb: Default::default(),
@@ -179,23 +170,9 @@ impl SharedSpace {
             self.inspections[0].fetch_add(_stats.examined, Relaxed);
             self.inspections[1].fetch_add(_stats.chunks, Relaxed);
         }
-        let addresses = self.writes.read().refresh_addresses(changes.as_deref());
-        for address in addresses {
-            let token = if self
-                .tables
-                .lock(address)
-                .satisfies(address, trames_memory::Access::Write)
-            {
-                Some(
-                    memory
-                        .hardware_write_frame(address)
-                        .map_err(|e| Error(e.to_string()))?,
-                )
-            } else {
-                None
-            };
-            self.record_write(address, token);
-        }
+        self.tables
+            .refresh_writes(memory, changes.as_deref())
+            .map_err(|e| Error(e.to_string()))?;
         // Mapping/cow/schema edits are still behind Runtime's original joined
         // boundary. No old execution View can run. Every CPU compares the new
         // table generation and flushes before reentry, including inactive roots.
@@ -211,22 +188,9 @@ impl SharedSpace {
             .store(memory.hardware_view_version().0, Release);
         Ok(())
     }
-    pub fn record_write(&self, address: u64, token: Option<HardwareWriteFrame>) {
-        if !self.has_writes.load(Relaxed) && token.as_ref().is_none_or(|t| !t.needs_publication()) {
-            return;
-        }
-        let mut writes = self.writes.write();
-        writes.replace(address, token);
-        self.has_writes.store(!writes.is_empty(), Relaxed);
-    }
     pub fn publish(&self, memory: &View) -> Result<()> {
-        if !self.has_writes.load(Relaxed) {
-            memory.mark_hardware_private_writes();
-            return Ok(());
-        }
-        self.writes
-            .read()
-            .publish(memory)
+        self.tables
+            .publish_writes(memory)
             .map_err(|e| Error(e.to_string()))
     }
     pub fn register(&self, slot: usize, interrupt: &Arc<Interrupt>) {

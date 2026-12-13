@@ -371,13 +371,11 @@ impl Memory {
         if self.has_parallel_users() {
             return 0;
         }
-        if self.parallel_cache.as_ref().is_some_and(|cache| {
-            cache
-                .snapshot
-                .dirty_pages
-                .iter()
-                .any(|word| word.load(Ordering::Relaxed) != 0)
-        }) {
+        if self
+            .parallel_cache
+            .as_ref()
+            .is_some_and(|cache| cache.snapshot.dirty_pages.pending())
+        {
             return 0;
         }
         let generation = backing::private_invalidation_revision();
@@ -410,11 +408,7 @@ impl Memory {
         let Some(snapshot) = Arc::get_mut(&mut cache.snapshot) else {
             return 0;
         };
-        if snapshot
-            .dirty_pages
-            .iter()
-            .any(|word| word.load(Ordering::Relaxed) != 0)
-        {
+        if snapshot.dirty_pages.pending() {
             return 0; // uncommitted worker effects still own their original frames
         }
         if self.parallel_anonymous_dirty || !changes.is_empty() {
@@ -604,14 +598,11 @@ impl Memory {
                 })
         });
         snapshot.positions.resize(self.frames.len(), None);
-        if snapshot.dirty_pages.len() < self.frames.len().div_ceil(64) {
+        if snapshot.dirty_pages.word_count() < self.frames.len().div_ceil(64) {
             // All worker writes have been committed. A new bitmap changes no
             // page identity or exclusive-monitor generation.
-            debug_assert!(snapshot
-                .dirty_pages
-                .iter()
-                .all(|word| word.load(Ordering::Relaxed) == 0));
-            snapshot.dirty_pages = DirtyPages::new(self.frames.len());
+            debug_assert!(!snapshot.dirty_pages.pending());
+            snapshot.dirty_pages = Arc::new(DirtyPages::new(self.frames.len()));
         }
         // Remove the whole changed set before adding it: munmap may have reused
         // a stable root-frame slot at a different virtual address.

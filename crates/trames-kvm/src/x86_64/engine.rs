@@ -249,10 +249,10 @@ impl Executor {
             vm.publish_code(owner.physical_address(), owner.pointer())
                 .map_err(Self::host)?;
         }
-        // Membership must be visible BEFORE a sibling can write the new PTE.
-        space.record_write(va, write);
         chunk
-            .map_4k(va, owner, info, || vm.control_page())
+            .map_4k(va, HardwareAdmission { owner, info, write }, || {
+                vm.control_page()
+            })
             .map_err(Self::host)?;
         chunk.set_version(memory.hardware_mapping_chunk_version(va));
         Ok(())

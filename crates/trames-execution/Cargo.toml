@@ -25,3 +25,7 @@ path = "../../tests/abi/amd64-kvm-context.rs"
 [[example]]
 name = "amd64-kvm-interrupt"
 path = "../../tests/abi/amd64-kvm-interrupt.rs"
+
+[[example]]
+name = "dirty-journal"
+path = "../../tests/perf/dirty-journal.rs"
