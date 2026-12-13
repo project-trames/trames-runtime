@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use trames_engine::DecodeStats;
+use trames_kernel::placement::{Claim, Reservations};
 use trames_kernel::sync::binding::Binding;
 mod accepted;
 pub(super) use accepted::{ChildWait, SignalWait};
@@ -470,6 +471,7 @@ pub(super) struct Job<C: Cpu> {
     pub work: Work<C>,
     pub stats: Stats,
     pub affinity: u64,
+    claim: Claim,
     pub waiting: Option<WaitState>,
     /// restart_syscall is a new guest entry only after an actual group stop.
     pub restart_wait: Option<WaitState>,
@@ -520,6 +522,7 @@ impl<C: Cpu> Job<C> {
                 .map_or(0, |s| s.io_signals.lifecycle().stop_generation()),
             work,
             affinity,
+            claim: Claim::default(),
             waiting,
             restart_wait: None,
             parked_interest: Default::default(),
@@ -899,7 +902,7 @@ struct Queues<C: Cpu> {
     completing: usize,
     finished: Vec<Done<C>>,
     retirement_notified: bool,
-    initial_slots: BTreeMap<u32, usize>,
+    initial_slots: Reservations,
     gpu_peak_pending: usize,
     host_waiting: bool,
     host_wait_deadline: Option<Instant>,
@@ -917,10 +920,7 @@ struct Queues<C: Cpu> {
 impl<C: Cpu> Queues<C> {
     fn targets(&self) -> impl ExactSizeIterator<Item = (u64, usize)> + '_ {
         self.ready.iter().map(|job| {
-            let mask = self
-                .initial_slots
-                .get(&job.work.pid)
-                .map_or_else(|| job.affinity(), |slot| 1 << slot);
+            let mask = job.claim.target(job.affinity());
             (mask, job.stats.worker)
         })
     }
@@ -1315,7 +1315,7 @@ impl<C: Cpu> Epoch<C> {
         #[cfg(all(test, trames_interpreter_conformance))]
         self.changed.notify_all();
     }
-    fn ready(&self, q: &mut Queues<C>, job: Box<Job<C>>, exits: &mut ExitRequests) {
+    fn ready(&self, q: &mut Queues<C>, mut job: Box<Job<C>>, exits: &mut ExitRequests) {
         if job.work.memory.is_none() {
             // A dormant original actor has no byte View until an actual event
             // makes it runnable. Existing workers prepare only this mm under
@@ -1335,22 +1335,24 @@ impl<C: Cpu> Epoch<C> {
         }
         q.idle_notified = false;
         let slot = job.stats.worker;
+        let affinity = job.affinity();
         if job.stats.assignments != 0
-            && job.affinity() & (1 << slot) != 0
-            && q.sleeping_slots & (1 << slot) != 0
-            && q.ready.len() < q.sleeping_slots.count_ones() as usize
-            && !q.initial_slots.values().any(|&reserved| reserved == slot)
+            && q.initial_slots.returning(
+                &mut job.claim,
+                slot,
+                affinity,
+                q.sleeping_slots,
+                q.ready.len(),
+            )
         {
             // Reserve the first claim on an idle original executor, retaining
-            // its MMU/native caches. Never wait for a busy CPU; new tasks have
-            // no prior executor and remain freely stealable.
-            q.initial_slots.insert(job.work.pid, slot);
+            // its MMU/native caches. Never wait for a busy CPU.
             q.sleeping_slots &= !(1 << slot);
             #[cfg(test)]
             self.wake_traffic[0].fetch_add(1, Ordering::Relaxed);
             self.slot_changed[slot].notify_one();
         }
-        self.activate_for(q, job.affinity());
+        self.activate_for(q, affinity);
         q.ready.push_back(job);
         self.refresh_ready(q);
     }
@@ -1749,16 +1751,23 @@ impl<C: Cpu> Epoch<C> {
         let mut q = self.queues.lock();
         // Initial placement belongs to runnable work. A parked parent must
         // not reserve a CPU that its child's new peer can later occupy.
+        let Queues {
+            ready,
+            initial_slots,
+            ..
+        } = &mut *q;
         for &(pid, slot) in chosen {
-            if q.ready.iter().any(|job| job.work.pid == pid) {
-                q.initial_slots.insert(pid, slot);
+            if let Some(job) = ready.iter_mut().find(|job| job.work.pid == pid) {
+                let affinity = job.affinity();
+                initial_slots.assign(&mut job.claim, slot, affinity);
             }
         }
         self.refresh_ready(&q);
     }
     fn capture_paused(&self, q: &mut Queues<C>) {
         if q.domains.all_paused() {
-            for job in q.ready.drain(..) {
+            for mut job in q.ready.drain(..) {
+                q.initial_slots.release(&mut job.claim);
                 q.domains.hold(job);
             }
             for job in std::mem::take(&mut q.parked).into_values() {
@@ -1768,8 +1777,9 @@ impl<C: Cpu> Epoch<C> {
             // Queue membership retains the original registered domain. Rotate
             // exactly the initial length, preserving FIFO and deque capacity.
             for _ in 0..q.ready.len() {
-                let job = q.ready.pop_front().unwrap();
+                let mut job = q.ready.pop_front().unwrap();
                 if job.domain.as_ref().expect("registered ready job").paused() {
+                    q.initial_slots.release(&mut job.claim);
                     q.domains.hold(job);
                 } else {
                     q.ready.push_back(job);
@@ -1855,7 +1865,6 @@ impl<C: Cpu> Epoch<C> {
         })?;
         let done = q.finished.swap_remove(index);
         assert!(q.members.remove(&pid));
-        q.initial_slots.remove(&pid);
         self.refresh_ready(&q);
         q.domains.retire(pid);
         Some(done)
@@ -1863,40 +1872,24 @@ impl<C: Cpu> Epoch<C> {
     pub fn forget_checkpoint_member(&self, pid: u32) {
         let mut q = self.queues.lock();
         assert!(q.members.remove(&pid));
-        q.initial_slots.remove(&pid);
         self.refresh_ready(&q);
         q.domains.forget_owned(pid);
     }
     /// Extend existing CPU participation only when ready/running work needs
     /// it, including a child whose affinity excludes every active executor.
-    pub fn additional_slots(&self, active: u64, cpus: usize) -> Vec<usize> {
+    pub fn additional_slots(&self, active: u64, cpus: usize) -> impl Iterator<Item = usize> {
         let q = self.queues.lock();
-        if self.host_pause.load(Ordering::Relaxed) {
-            return Vec::new();
-        }
-        let valid = if cpus == 64 {
-            u64::MAX
+        let mask = if self.host_pause.load(Ordering::Relaxed) {
+            0
         } else {
-            (1u64 << cpus) - 1
+            trames_kernel::placement::additional(
+                active,
+                cpus,
+                q.running,
+                q.ready.iter().map(|job| job.affinity()),
+            )
         };
-        let desired = (q.running + q.ready.len()).min(cpus);
-        let eligible = q.ready.iter().fold(0, |mask, job| mask | job.affinity()) & valid;
-        let mut selected = active;
-        for job in &q.ready {
-            let choices = job.affinity() & valid;
-            if choices != 0 && choices & selected == 0 {
-                selected |= 1 << choices.trailing_zeros();
-            }
-        }
-        let mut available = eligible & !selected;
-        while (selected.count_ones() as usize) < desired && available != 0 {
-            let bit = 1 << available.trailing_zeros();
-            selected |= bit;
-            available &= !bit;
-        }
-        (0..cpus)
-            .filter(|slot| (selected & !active) & (1 << slot) != 0)
-            .collect()
+        (0..cpus).filter(move |slot| mask & (1 << slot) != 0)
     }
     fn claim_checkpoint(
         q: &mut Queues<C>,
@@ -2374,7 +2367,7 @@ impl<C: Cpu> Epoch<C> {
                     None
                 } else {
                     let reserved = (!q.initial_slots.is_empty())
-                        .then_some(|job: &Job<C>| q.initial_slots.get(&job.work.pid).copied());
+                        .then_some(|job: &Job<C>| job.claim.slot(|| job.affinity()));
                     trames_kernel::placement::select(
                         q.ready.iter().map(Box::as_ref),
                         slot,
@@ -2447,7 +2440,7 @@ impl<C: Cpu> Epoch<C> {
                     share.start(q.cpu_service_floor);
                 }
                 let work = &mut job.work;
-                q.initial_slots.remove(&work.pid);
+                q.initial_slots.release(&mut job.claim);
                 if job.stats.worker != slot {
                     work.cpu.clear_exclusive();
                 }
@@ -2904,6 +2897,7 @@ impl<C: Cpu> Epoch<C> {
         let mut done = std::mem::take(&mut q.finished);
         q.retirement_notified = false;
         let mut jobs: Vec<_> = q.ready.drain(..).collect();
+        q.initial_slots = Reservations::default();
         jobs.extend(std::mem::take(&mut q.parked).into_values());
         let waits = std::mem::take(&mut q.custody_waits);
         let mut peers = Vec::new();
@@ -3051,7 +3045,12 @@ impl<C: Cpu> trames_vfs::IoWake for Epoch<C> {
             self.ready(&mut q, job, &mut exits);
             self.notify(&mut q);
         }
-        if q.ready.iter().any(|job| {
+        let Queues {
+            ready,
+            initial_slots,
+            ..
+        } = &mut *q;
+        if let Some(job) = ready.iter_mut().find(|job| {
             job.work.pid == signal.pid
                 && job
                     .work
@@ -3060,14 +3059,9 @@ impl<C: Cpu> trames_vfs::IoWake for Epoch<C> {
                     .and_then(|s| s.io_wake.as_ref())
                     .is_some_and(|s| Arc::ptr_eq(s, signal))
         }) {
-            let mask = q
-                .ready
-                .iter()
-                .find(|j| j.work.pid == signal.pid)
-                .unwrap()
-                .affinity();
+            let mask = job.affinity();
+            initial_slots.release(&mut job.claim);
             self.activate_for(&mut q, mask);
-            q.initial_slots.remove(&signal.pid);
             self.refresh_ready(&q);
             self.notify(&mut q);
         }

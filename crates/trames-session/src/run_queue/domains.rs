@@ -1082,7 +1082,7 @@ mod tests {
                     .iter()
                     .all(|j| j.domain.as_ref().unwrap().interrupted()));
             }
-            assert!(epoch.additional_slots(1, 4).is_empty());
+            assert!(epoch.additional_slots(1, 4).next().is_none());
             assert!(!epoch.idle());
             let (send, receive) = std::sync::mpsc::channel();
             let worker_epoch = epoch.clone();
@@ -1425,6 +1425,40 @@ mod tests {
         assert!(!pause.can_extend_slice());
     }
 
+    #[test]
+    fn checkpoint_affinity_change_releases_the_original_slot() {
+        let epoch = Epoch::new(Arc::new(Control::new(1000)));
+        let mut first = memory();
+        let mut second = memory();
+        let mut registry = Default::default();
+        let view = Box::new(first.parallel_view(&mut registry).unwrap());
+        let id = view.instruction_identity().0;
+        epoch.add(job(1, view, &epoch));
+        epoch.assign(&[(1, 0)]);
+        let mut exits = Vec::new();
+        let mut checkpoint = {
+            let mut q = epoch.queues.lock();
+            q.domains.pause_bytes(id, &mut exits);
+            epoch.capture_paused(&mut q);
+            q.domains.take(false).unwrap()
+        };
+        dispatch_exits(exits);
+        checkpoint.jobs[0].affinity = 2;
+        epoch.restore_checkpoint(checkpoint, true);
+        let view = Box::new(second.parallel_view(&mut registry).unwrap());
+        let mut peer = job(2, view, &epoch);
+        peer.affinity = 1;
+        epoch.add(peer);
+
+        let peer = epoch.take(0).unwrap();
+        assert_eq!(peer.work.pid, 2);
+        let moved = epoch.take(1).unwrap();
+        assert_eq!(moved.work.pid, 1);
+        for task in [peer, moved] {
+            epoch.finish(task.finish(Some(SliceOutcome::Yield { instructions: 0 }), 0));
+        }
+        assert_eq!(epoch.drain().len(), 2);
+    }
     #[test]
     fn checkpoint_keeps_foreign_queue_order_and_registered_deadlines() {
         let epoch = Epoch::new(Arc::new(Control::new(1000)));

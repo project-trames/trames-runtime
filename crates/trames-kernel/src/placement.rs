@@ -78,6 +78,92 @@ pub fn assign_into<const N: usize>(
     &output[..selected]
 }
 
+/// One first-dispatch preference per runnable job. Only ready jobs own a
+/// claim. Leaving the queue, including for a checkpoint, releases the bit.
+#[derive(Default)]
+pub struct Claim(u64);
+
+impl Claim {
+    /// An affinity update may precede its queue notification.
+    pub fn slot(&self, affinity: impl FnOnce() -> u64) -> Option<usize> {
+        (self.0 != 0 && self.0 & affinity() != 0).then(|| self.0.trailing_zeros() as usize)
+    }
+
+    pub fn target(&self, affinity: u64) -> u64 {
+        if self.0 & affinity != 0 {
+            self.0
+        } else {
+            affinity
+        }
+    }
+}
+
+/// Queue-local reservation bits. Mutate together with the original job under
+/// the queue's existing lock. No allocation or lookup by numeric task ID.
+#[derive(Default)]
+pub struct Reservations(u64);
+
+impl Reservations {
+    pub fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn assign(&mut self, claim: &mut Claim, slot: usize, affinity: u64) -> bool {
+        let bit = 1u64 << slot;
+        if bit & affinity == 0 || bit & self.0 != 0 || claim.0 != 0 {
+            return false;
+        }
+        self.0 |= bit;
+        claim.0 = bit;
+        true
+    }
+
+    /// Prefer a returning task's cache only when there is idle capacity.
+    pub fn returning(
+        &mut self,
+        claim: &mut Claim,
+        slot: usize,
+        affinity: u64,
+        sleeping: u64,
+        ready: usize,
+    ) -> bool {
+        ready < sleeping.count_ones() as usize && self.assign(claim, slot, affinity & sleeping)
+    }
+
+    pub fn release(&mut self, claim: &mut Claim) {
+        self.0 &= !core::mem::take(&mut claim.0);
+    }
+}
+
+/// New participants for an existing execution epoch. Pick one CPU for each
+/// uncovered affinity first, then fill spare capacity in CPU order. Snapshot
+/// each ready task once and return only bits that need activation.
+pub fn additional(
+    active: u64,
+    cpus: usize,
+    running: usize,
+    ready: impl ExactSizeIterator<Item = u64>,
+) -> u64 {
+    assert!(cpus <= 64);
+    let valid = u64::MAX.checked_shr((64 - cpus) as u32).unwrap_or(0);
+    let desired = (running + ready.len()).min(cpus);
+    let mut selected = active & valid;
+    let mut eligible = 0;
+    for mask in ready {
+        let choices = mask & valid;
+        eligible |= choices;
+        if choices & selected == 0 {
+            selected |= choices.isolate_lowest_one();
+        }
+    }
+    let mut available = eligible & !selected;
+    while (selected.count_ones() as usize) < desired && available != 0 {
+        selected |= available.isolate_lowest_one();
+        available &= available - 1;
+    }
+    selected & !active
+}
+
 /// Greedy coverage for wake selection and cooperative preemption hints.
 /// Busy and free masks are disjoint. A slot can cover one ready actor.
 /// This does not change a job's placement or reserve a CPU for it.
@@ -160,6 +246,39 @@ pub fn select<T: Copy>(
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn claims_require_idle_capacity_and_live_affinity() {
+        let mut claims = Reservations::default();
+        let mut a = Claim::default();
+        let mut b = Claim::default();
+        assert!(!claims.returning(&mut a, 1, 3, 2, 1));
+        assert!(!claims.returning(&mut a, 1, 3, 1, 0));
+        assert!(claims.returning(&mut a, 1, 3, 2, 0));
+        assert!(!claims.assign(&mut b, 1, 2));
+        assert_eq!(a.slot(|| 3), Some(1));
+        assert_eq!(a.target(3), 2);
+        assert_eq!(a.slot(|| 1), None);
+        assert_eq!(a.target(1), 1);
+        claims.release(&mut a);
+        assert!(claims.assign(&mut b, 1, 2));
+        claims.release(&mut a);
+        assert!(!claims.is_empty());
+        claims.release(&mut b);
+        assert!(claims.is_empty());
+    }
+
+    #[test]
+    fn capacity_covers_pinned_peers_before_filling_and_reads_each_mask_once() {
+        let mut reads = 0;
+        let ready = [15, 8, 4].into_iter().inspect(|_| reads += 1);
+        assert_eq!(additional(1, 4, 0, ready), 12);
+        assert_eq!(reads, 3);
+        assert_eq!(additional(1, 4, 1, [15, 8, 4].into_iter()), 14);
+        assert_eq!(additional(1, 4, 1, [16, 1].into_iter()), 0);
+        assert_eq!(additional(0, 64, 0, [1 << 63].into_iter()), 1 << 63);
+        assert_eq!(additional(0, 0, 0, [1].into_iter()), 0);
+    }
 
     #[test]
     fn failed_branches_preserve_owners_and_try_the_next_slot() {
