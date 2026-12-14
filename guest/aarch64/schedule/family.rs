@@ -217,7 +217,7 @@ pub(super) fn exit(task: Key, status: u64, failure: bool) {
         // have been restored. Several exits may precede that selection.
         wake_parent(*parent)
     }
-    files::close_all();
+    files::release_cwd();
 }
 
 fn wake_parent(parent: Key) {
@@ -296,8 +296,8 @@ pub(super) fn restore(task: Key, id: usize, next: &mut Frame) {
             .unwrap();
         (child.borrowed.unwrap_or(id), child.child_tid.take())
     };
+    files::activate(id, task.slot);
     if id != memory::bank() {
-        files::activate(id);
         memory::activate(id, owner);
         count(4);
     }

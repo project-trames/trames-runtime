@@ -100,7 +100,7 @@ def guest(args, image, folder, address):
     if b' '.join(b' '.join(replies).split()) != EXPECTED:
         raise ValueError(output)
     print(address, calls, faults, stack, ns, 'ENOSYS', sorted(missing), warnings, flush=True)
-    allowed = {26, 43, 434, 436}
+    allowed = {26, 43, 434}
     known = [b'Failed to set fd limit to 65536: Operation not permitted',
              b'Cannot initialize inotify: Function not implemented']
     if address.startswith('unix:path='):

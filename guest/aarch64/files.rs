@@ -19,6 +19,8 @@ const CWD: u32 = (-100i32) as u32;
 type ResultCode = Result<u64, u32>;
 
 mod control;
+mod descriptors;
+pub use descriptors::{inherit, leave};
 mod event;
 mod namespace;
 mod pipe;
@@ -90,7 +92,6 @@ struct Context {
     cwd: usize,
     cwd_pin: Option<Rc<()>>,
     mask: u32,
-    table: Table<Slot>,
 }
 
 struct Files {
@@ -104,7 +105,7 @@ struct Files {
     cwd: usize,
     cwd_pin: Option<Rc<()>>,
     mask: u32,
-    table: Table<Slot>,
+    table: descriptors::Tables,
 }
 struct Single(RefCell<Option<Files>>);
 // SAFETY: only the single-vCPU, fixed-memory launch profile enters
@@ -135,7 +136,7 @@ pub fn mount(root: Root, terminal: Option<usize>) {
         cwd: 0,
         cwd_pin: None,
         mask: 0o022,
-        table,
+        table: descriptors::Tables::new(table),
     });
 }
 pub fn release() {
@@ -145,31 +146,33 @@ pub fn release() {
 pub fn fork(id: usize) {
     let mut owner = FILES.0.borrow_mut();
     let files = owner.as_mut().unwrap();
+    files.table.inherit(id, false);
     files.inactive[id] = Some(Context {
         cwd: files.cwd,
         cwd_pin: files.cwd_pin.clone(),
         mask: files.mask,
-        table: files.table.fork(),
     });
 }
 
-pub fn activate(id: usize) {
+pub fn activate(id: usize, task: usize) {
     use core::mem::replace;
     let mut owner = FILES.0.borrow_mut();
     let files = owner.as_mut().unwrap();
+    files.table.select(task);
+    if id == memory::bank() {
+        return;
+    }
     let next = files.inactive[id].take().unwrap();
     files.inactive[memory::bank()] = Some(Context {
         cwd: replace(&mut files.cwd, next.cwd),
         cwd_pin: replace(&mut files.cwd_pin, next.cwd_pin),
         mask: replace(&mut files.mask, next.mask),
-        table: replace(&mut files.table, next.table),
     });
 }
 
-pub fn close_all() {
+pub fn release_cwd() {
     let mut owner = FILES.0.borrow_mut();
     let files = owner.as_mut().unwrap();
-    files.table = Table::default();
     files.cwd_pin = None;
     files.cwd = 0;
 }
@@ -335,7 +338,7 @@ impl Files {
             // notifying so dup3 sees EBUSY until publication or rollback.
             let ticket = self.table.reserve::<1>(process::nofile()).unwrap();
             assert_eq!(ticket.numbers(), [n]);
-            self.resume = Some(Resume::Open(memory::bank(), ticket, slot));
+            self.resume = Some(Resume::Open(crate::schedule::slot(), ticket, slot));
         } else {
             self.table.insert(n, slot);
         }
@@ -583,6 +586,7 @@ impl Files {
             56 => self.open(fd, a),
             59 => self.pipe(a[0], a[1] as u32),
             57 => self.table.remove(&fd).map(|_| 0).ok_or(9),
+            436 => self.table.close_range(fd, a[1] as u32, a[2] as u32),
             61 => self.directory(fd, a[1], a[2] as u32),
             78 => {
                 if a[3] as i32 <= 0 {
@@ -777,13 +781,8 @@ impl Files {
         let resume = self.resume.take().unwrap();
         Outcome::Ready(match resume {
             Resume::Bind(binding) => binding.complete(self, result),
-            Resume::Open(id, ticket, slot) => {
-                // Completion may interrupt a different address space.
-                let table = if id == memory::bank() {
-                    &mut self.table
-                } else {
-                    &mut self.inactive[id].as_mut().unwrap().table
-                };
+            Resume::Open(task, ticket, slot) => {
+                let table = self.table.issuing(task);
                 match result {
                     Ok(_) => Ok(table.publish(ticket, [slot])[0] as u64),
                     Err(e) => {

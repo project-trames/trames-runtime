@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Descriptor ownership is independent of the address space. Each live
+//! task names one table. During a switch only the selected index changes.
+use super::{Slot, Table};
+use crate::schedule::{slot, TASKS};
+use alloc::boxed::Box;
+use core::ops::{Deref, DerefMut};
+
+const NONE: usize = TASKS;
+const UNSHARE: u32 = 2;
+const CLOEXEC: u32 = 4;
+
+pub(super) struct Tables {
+    active: usize,
+    owner: [usize; TASKS],
+    members: [u16; TASKS],
+    entries: [Option<Box<Table<Slot>>>; TASKS],
+}
+impl Tables {
+    pub(super) fn new(table: Table<Slot>) -> Self {
+        let mut this = Self {
+            active: 0,
+            owner: [NONE; TASKS],
+            members: [0; TASKS],
+            entries: [const { None }; TASKS],
+        };
+        this.entries[0] = Some(Box::new(table));
+        this.join(0, 0);
+        this
+    }
+    fn join(&mut self, task: usize, id: usize) {
+        assert_eq!(self.owner[task], NONE);
+        self.owner[task] = id;
+        self.members[id] |= 1 << task;
+    }
+    fn copy(&mut self) -> usize {
+        // Fork has a free task slot. Unsharing is needed only if two
+        // slots name one table. Both guarantee a free table index.
+        let id = self.entries.iter().position(Option::is_none).unwrap();
+        self.entries[id] = Some(Box::new(self.fork()));
+        id
+    }
+    pub(super) fn inherit(&mut self, task: usize, shared: bool) {
+        let id = if shared { self.active } else { self.copy() };
+        self.join(task, id);
+    }
+    pub(super) fn select(&mut self, task: usize) {
+        self.active = self.owner[task];
+    }
+    pub(super) fn leave(&mut self, task: usize) {
+        let id = core::mem::replace(&mut self.owner[task], NONE);
+        self.members[id] &= !(1 << task);
+        if self.members[id] == 0 {
+            self.entries[id] = None;
+        }
+    }
+    pub(super) fn issuing(&mut self, task: usize) -> &mut Table<Slot> {
+        // An open reservation belongs to the parked issuer even when a
+        // peer sharing its address space has since detached its files.
+        self.entries[self.owner[task]].as_deref_mut().unwrap()
+    }
+    pub(super) fn close_range(&mut self, first: u32, last: u32, flags: u32) -> Result<u64, u32> {
+        if first > last || flags & !(UNSHARE | CLOEXEC) != 0 {
+            return Err(22);
+        }
+        let task = slot();
+        if flags & UNSHARE != 0 && self.members[self.active] != 1 << task {
+            // Table::fork copies descriptor flags, shares descriptions
+            // and excludes unpublished reservations. No wait in between.
+            let id = self.copy();
+            self.leave(task);
+            self.join(task, id);
+            self.active = id;
+        }
+        if flags & CLOEXEC != 0 {
+            self.mark_exec(first, last)?;
+        } else {
+            drop(self.take_range(first, last));
+        }
+        Ok(0)
+    }
+}
+impl Deref for Tables {
+    type Target = Table<Slot>;
+    fn deref(&self) -> &Self::Target {
+        self.entries[self.active].as_deref().unwrap()
+    }
+}
+impl DerefMut for Tables {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.entries[self.active].as_deref_mut().unwrap()
+    }
+}
+pub fn inherit(task: usize) {
+    super::FILES
+        .0
+        .borrow_mut()
+        .as_mut()
+        .unwrap()
+        .table
+        .inherit(task, true);
+}
+pub fn leave(task: usize) {
+    super::FILES
+        .0
+        .borrow_mut()
+        .as_mut()
+        .unwrap()
+        .table
+        .leave(task);
+}

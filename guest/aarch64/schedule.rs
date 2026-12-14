@@ -243,6 +243,9 @@ pub fn clone_thread(
     for address in [plan.parent_tid, plan.child_tid].into_iter().flatten() {
         memory::store_tid(address, task.tid);
     }
+    if super::exec::enabled() {
+        super::files::inherit(task.slot);
+    }
     let mut child = *frame;
     plan.start.apply(&mut child);
     {
@@ -282,6 +285,9 @@ fn retire(task: Key, status: u64, failure: bool) {
     }
     if memory::bank() != 0 {
         family::exit(task, status, failure)
+    }
+    if super::exec::enabled() {
+        super::files::leave(task.slot);
     }
     {
         let mut slot = SLOTS[task.slot].0.borrow_mut();
