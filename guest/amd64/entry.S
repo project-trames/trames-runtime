@@ -89,7 +89,15 @@ _start:
 // Boot Rust can use SIMD in B. Install the architectural initial state
 // both before calling it and before starting the first thread.
 initial_fp:
+.if user_avx
+    push rax
+    mov eax, 7
+    xor edx, edx
+    xrstor64 [rip + clean_fp]
+    pop rax
+.else
     fxrstor64 [rip + clean_fp]
+.endif
     ret
 
 .macro save
@@ -129,10 +137,43 @@ initial_fp:
 
 // Use a fresh, aligned area per entry. A fault inside a syscall must
 // preserve the interrupted kernel's vectors as well as the outer user image.
+.macro save_fp base
+.if user_avx
+    // Only x87, SSE and AVX. Clear the full 64-byte header including
+    // XCOMP_BV and reserved bits on each reuse of stack or task storage.
+    .irp off,512,520,528,536,544,552,560,568
+        mov qword ptr [\base + \off], 0
+    .endr
+    mov eax, 7
+    xor edx, edx
+    xsave64 [\base]
+.else
+    fxsave64 [\base]
+.endif
+.endm
+
+.macro restore_fp base
+.if user_avx
+    mov eax, 7
+    xor edx, edx
+    xrstor64 [\base]
+.else
+    fxrstor64 [\base]
+.endif
+.endm
+
 .macro enter_fp
 .if kernel_simd
-    sub rsp, 512
-    fxsave64 [rsp]
+.if user_avx
+    // RBX is already in the trap frame and callee-saved across Rust.
+    mov rbx, rsp
+    and rsp, -64
+.endif
+    sub rsp, fp_bytes
+    save_fp rsp
+.if user_avx
+    vzeroupper
+.endif
     fninit
     ldmxcsr [rip + default_mxcsr]
     pxor xmm0, xmm0
@@ -141,8 +182,12 @@ initial_fp:
 .endm
 .macro leave_fp
 .if kernel_simd
-    fxrstor64 [rsp]
-    add rsp, 512
+    restore_fp rsp
+.if user_avx
+    mov rsp, rbx
+.else
+    add rsp, fp_bytes
+.endif
 .endif
 .endm
 
@@ -150,7 +195,11 @@ initial_fp:
     mov edi, eax
     mov rsi, rsp
 .if kernel_simd
-    add rsi, 512
+.if user_avx
+    mov rsi, rbx
+.else
+    add rsi, fp_bytes
+.endif
     mov rdx, rsp
 .else
     xor edx, edx
@@ -243,7 +292,11 @@ syscall_entry:
 1:
 .if lose_xmm14
     // Only the explicitly broken test image corrupts the saved user lane.
+.if user_avx
+    mov qword ptr [rsp + 576 + 14*16], 0
+.else
     mov qword ptr [rsp + 160 + 14*16], 0
+.endif
 .endif
     leave_fp
     restore
@@ -269,12 +322,12 @@ page_entry:
 .if !kernel_simd
 .global snapshot_fp
 snapshot_fp:
-    fxsave64 [rdi]
+    save_fp rdi
     ret
 .global switch_fp
 switch_fp:
-    fxsave64 [rdi]
-    fxrstor64 [rsi]
+    save_fp rdi
+    restore_fp rsi
     ret
 .endif
 
@@ -316,9 +369,9 @@ idtr:
     .quad idt
 
 .section .rodata,"a"
-.balign 16
+.balign 64
 clean_fp:
     .short 0x37f
     .zero 22
     .long 0x1f80, 0xffff
-    .zero 480
+    .zero fp_bytes - 32

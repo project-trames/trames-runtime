@@ -20,6 +20,17 @@ int main(int argc, char **argv) {
         fgetc(image) != EOF || ferror(image)) return 2;
     fclose(image);
 
+    int avx = ((const uint64_t *)ram)[0x11f010 / 8] == 1;
+    if (avx) {
+        UINT64 bits = 0;
+        UINT32 written = 0;
+        CHECK(WHvGetCapability(WHvCapabilityCodeProcessorXsaveFeatures, &bits,
+                               sizeof(bits), &written));
+        if (written != sizeof(bits) || (bits & 5) != 5) {
+            fputs("WHPX lacks AVX state\n", stderr);
+            return 2;
+        }
+    }
     WHV_PARTITION_HANDLE vm;
     UINT32 count = 1;
     CHECK(WHvCreatePartition(&vm));
@@ -46,13 +57,19 @@ int main(int argc, char **argv) {
     }
     values[6].Reg64 = 0x80010033;
     values[7].Reg64 = 0x1000;
-    values[8].Reg64 = 0x620;
+    values[8].Reg64 = 0x620 | (avx ? 1u << 18 : 0);
     values[9].Reg64 = 0xd01;
     values[10].Reg64 = 0x10000;
     values[11].Reg64 = 0x100000;
     values[12].Reg64 = 2;
     CHECK(WHvSetVirtualProcessorRegisters(vm, 0, names, ARRAYSIZE(names), values));
 
+    if (avx) {
+        WHV_REGISTER_NAME name = WHvX64RegisterXCr0;
+        WHV_REGISTER_VALUE xcr0 = {0};
+        xcr0.Reg64 = 7;
+        CHECK(WHvSetVirtualProcessorRegisters(vm, 0, &name, 1, &xcr0));
+    }
     WHV_RUN_VP_EXIT_CONTEXT stop = {0};
     struct stamp start = sample();
     CHECK(WHvRunVirtualProcessor(vm, 0, &stop, sizeof(stop)));

@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Two threads of one address space, one CPU. A scheduling decision is
 //! consumed only after dispatch returns and its stack has unwound.
-use super::{arena, console, finish, futex, Frame, PREEMPT};
+use super::{arena, console, finish, futex, FpImage, Frame, PREEMPT};
 use core::{
     arch::asm,
     mem::MaybeUninit,
     sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
-use trames_execution::{
-    CloneRegisters, GuestAbi, SyscallEntry, ThreadAddresses, X86_64Abi, X86_64FpState,
-};
+use trames_execution::{CloneRegisters, GuestAbi, SyscallEntry, ThreadAddresses, X86_64Abi};
 use trames_kernel::{
     clone::{CloneFor, CLONE_SETTLS},
     identity::Ids,
@@ -41,8 +39,8 @@ struct Context {
     tid: u32,
     frame: Frame,
     fs: u64,
-    // FXSAVE does not define every padding byte. Only hardware consumes it.
-    fp: MaybeUninit<X86_64FpState>,
+    // Hardware does not define every padding byte. Only hardware consumes it.
+    fp: MaybeUninit<FpImage>,
 }
 
 #[derive(Default)]
@@ -88,7 +86,7 @@ pub fn retire() {
 pub fn clone_thread(
     entry: SyscallEntry<X86_64Abi>,
     frame: &Frame,
-    _image: *const MaybeUninit<X86_64FpState>,
+    _image: *const MaybeUninit<FpImage>,
 ) -> Result<u64, u32> {
     let request = CloneFor::decode(entry, |_, _| Err(14)).ok_or(38u32)??;
     let args = request.arguments;
@@ -151,16 +149,12 @@ fn read_fs() -> u64 {
 
 #[cfg(not(kernel_simd))]
 unsafe extern "C" {
-    fn snapshot_fp(image: *mut X86_64FpState);
-    fn switch_fp(old: *mut X86_64FpState, new: *const X86_64FpState);
+    fn snapshot_fp(image: *mut FpImage);
+    fn switch_fp(old: *mut FpImage, new: *const FpImage);
 }
 
 #[no_mangle]
-extern "C" fn switch_task(
-    action: Action,
-    frame: &mut Frame,
-    _image: *mut MaybeUninit<X86_64FpState>,
-) {
+extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut MaybeUninit<FpImage>) {
     assert!(action != Action::Return && !PREEMPT.disabled());
     let action = if action == Action::Park && console::commit(current().tid) {
         Action::Yield

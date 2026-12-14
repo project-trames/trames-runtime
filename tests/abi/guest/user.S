@@ -76,6 +76,9 @@ _start:
     mov r8d, 0x1c0000
     mov r12d, 0x5a5a
     movq xmm13, r12
+#if USER_AVX
+    vinsertf128 ymm13, ymm13, xmm13, 1
+#endif
     mov eax, 56
     syscall
     test rax, rax
@@ -98,6 +101,12 @@ child:
     jne fail
     cmp r12d, 0x5a5a
     jne fail
+#if USER_AVX
+    vextractf128 xmm12, ymm13, 1
+    movq rax, xmm12
+    cmp rax, r12
+    jne fail
+#endif
     movq rax, xmm13
     cmp rax, r12
     jne fail
@@ -132,6 +141,10 @@ second:
 seed:
     .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         movq xmm\n, rbx
+#if USER_AVX
+        vinsertf128 ymm\n, ymm\n, xmm\n, 1
+        vextractf128 [rsp - 1536 + 16*\n], ymm\n, 1
+#endif
         pinsrw xmm\n, ebx, 7
         inc rbx
     .endr
@@ -359,6 +372,16 @@ wake:
     cmp dword ptr [rdi], 2
     jne fail
 verify:
+#if USER_AVX
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        vextractf128 [rsp - 1280 + 16*\n], ymm\n, 1
+    .endr
+    lea rsi, [rsp - 1536]
+    lea rdi, [rsp - 1280]
+    mov ecx, 32
+    repe cmpsq
+    jne fail
+#endif
     // Compare defined baseline state through XMM15. Both areas began
     // zero-filled. PUSHFQ only used the tail outside the compared region.
     fxsave64 [rsp - 512]

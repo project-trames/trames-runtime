@@ -82,7 +82,7 @@ def inspect_elf(image, arch):
         raise RuntimeError(f'entry point outside executable code in {image}')
 
 
-def inspect_code(image, arch, *, guest=False, simd=False):
+def inspect_code(image, arch, *, guest=False, simd=False, avx=False):
     libdir = subprocess.check_output(['rustc', '--print', 'target-libdir'], text=True).strip()
     tools = Path(libdir).parent / 'bin'
     suffix = '.exe' if sys.platform == 'win32' else ''
@@ -101,6 +101,7 @@ def inspect_code(image, arch, *, guest=False, simd=False):
     else:
         forbidden = re.compile(r'%(?:[xyz]?mm\d+|k[0-7]|st\b)|^(?:f\w+|vzero\w+|[vx]?(?:ld|st)mxcsr|x(?:save|rstor)\w*|emms)\b')
         exit_op = 'syscall'
+    save, restore = ('xsave64', 'xrstor64') if avx else ('fxsave64', 'fxrstor64')
     exits = []
     extended = []
     switches = []
@@ -116,13 +117,13 @@ def inspect_code(image, arch, *, guest=False, simd=False):
             continue
         instructions += 1
         asm = match[1].split(' <', 1)[0]
-        if guest and symbol == 'initial_fp' and asm.split()[0] == 'fxrstor64':
+        if guest and symbol == 'initial_fp' and asm.split()[0] == restore:
             initial.append(asm)
             continue
-        if guest and not simd and symbol == 'snapshot_fp' and asm.split()[0] == 'fxsave64':
+        if guest and not simd and symbol == 'snapshot_fp' and asm.split()[0] == save:
             switches.append('clone')
             continue
-        if guest and not simd and symbol == 'switch_fp' and asm.split()[0] in ('fxsave64', 'fxrstor64'):
+        if guest and not simd and symbol == 'switch_fp' and asm.split()[0] in (save, restore):
             switches.append(asm.split()[0])
             continue
         if simd and forbidden.search(asm):
@@ -136,12 +137,12 @@ def inspect_code(image, arch, *, guest=False, simd=False):
             exits.append((symbol, asm.split()[0]))
     if guest and len(initial) != 1:
         raise RuntimeError(f'unexpected boot FP restore: {initial}')
-    if guest and not simd and switches != ['clone', 'fxsave64', 'fxrstor64']:
+    if guest and not simd and switches != ['clone', save, restore]:
         raise RuntimeError(f'unexpected task FP handoff: {switches}')
     if simd:
         for name in ('syscall_entry', 'page_entry', 'timer_return'):
             ops = [op for sym, op in extended if sym == name]
-            if not ops or ops[0] != 'fxsave64' or ops[-1] != 'fxrstor64':
+            if not ops or ops[0] != save or ops[-1] != restore:
                 raise RuntimeError(f'unprotected vector state in {name}: {ops}')
         if any(sym in ('_start', 'timer_entry', 'spurious', 'double_fault') for sym, _ in extended):
             raise RuntimeError('unexpected vector instruction during boot or interrupt')

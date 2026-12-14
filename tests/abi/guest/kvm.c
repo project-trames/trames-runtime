@@ -22,6 +22,23 @@ static int check(int result, const char *name) {
 }
 #define call(fd, op, arg) check(ioctl(fd, op, arg), #op)
 
+static void enable_avx(int kvm, int cpu) {
+    const unsigned max = 256;
+    struct kvm_cpuid2 *id = calloc(1, sizeof(*id) + max * sizeof(id->entries[0]));
+    if (!id || !call(kvm, KVM_CHECK_EXTENSION, KVM_CAP_XCRS)) exit(2);
+    id->nent = max;
+    call(kvm, KVM_GET_SUPPORTED_CPUID, id);
+    int features = 0, state = 0;
+    for (unsigned i = 0; i < id->nent; ++i) {
+        const struct kvm_cpuid_entry2 *leaf = &id->entries[i];
+        if (leaf->function == 1) features = (leaf->ecx & 0x14000000) == 0x14000000;
+        if (leaf->function == 13 && leaf->index == 0) state = (leaf->eax & 7) == 7;
+    }
+    if (!features || !state) { fputs("KVM lacks AVX state\n", stderr); exit(2); }
+    call(cpu, KVM_SET_CPUID2, id);
+    free(id);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     alarm(5);
@@ -44,6 +61,8 @@ int main(int argc, char **argv) {
     int size = call(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
     struct kvm_run *run = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, cpu, 0);
     if (run == MAP_FAILED) return 2;
+    int avx = ((const uint64_t *)ram)[0x11f010 / 8] == 1;
+    if (avx) enable_avx(kvm, cpu);
     struct kvm_sregs s;
     call(cpu, KVM_GET_SREGS, &s);
     s.cs = (struct kvm_segment){.selector = 8, .type = 11, .s = 1, .present = 1,
@@ -53,9 +72,13 @@ int main(int argc, char **argv) {
                              .db = 1, .limit = 0xffffffff, .g = 1};
     s.cr0 = 0x80010033; // paging, supervisor write protect, protected mode
     s.cr3 = 0x1000;
-    s.cr4 = 0x620;      // PAE, OSFXSR, OSXMMEXCPT. No AVX.
+    s.cr4 = 0x620 | (avx ? 1u << 18 : 0); // optional OSXSAVE
     s.efer = 0xd01;     // NXE, long mode, SYSCALL
     call(cpu, KVM_SET_SREGS, &s);
+    if (avx) {
+        struct kvm_xcrs xs = {.nr_xcrs = 1, .xcrs = {{.xcr = 0, .value = 7}}};
+        call(cpu, KVM_SET_XCRS, &xs);
+    }
     struct kvm_regs regs = {.rip = 0x10000, .rsp = 0x100000, .rflags = 2};
     call(cpu, KVM_SET_REGS, &regs);
 

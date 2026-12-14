@@ -25,15 +25,28 @@ use schedule::Action;
 
 global_asm!(
     ".set initial_sp, {initial_sp}",
+    ".set user_avx, {avx}",
+    ".set fp_bytes, {fp_bytes}",
     ".set kernel_simd, {enabled}",
     ".set lose_xmm14, {negative}",
     ".set overflow_probe, {overflow}",
     include_str!("entry.S"),
+    avx = const cfg!(user_avx) as u8,
+    fp_bytes = const size_of::<FpImage>(),
     overflow = const cfg!(overflow_probe) as u8,
     negative = const cfg!(lose_xmm14) as u8,
     initial_sp = const image::SP,
     enabled = const cfg!(kernel_simd) as u8,
 );
+
+#[cfg(not(user_avx))]
+type FpImage = trames_execution::X86_64FpState;
+
+// Internal hardware scratch only. XSAVE may leave bytes undefined, so keep
+// the whole image in MaybeUninit until XRSTOR. Never expose it as user ABI.
+#[cfg(user_avx)]
+#[repr(C, align(64))]
+struct FpImage([u8; trames_execution::X86_64AvxState::XSAVE_SIZE]);
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
@@ -87,10 +100,7 @@ extern "C" fn preempt() -> Action {
 }
 
 #[no_mangle]
-extern "C" fn dispatch(
-    frame: &mut Frame,
-    image: *const core::mem::MaybeUninit<trames_execution::X86_64FpState>,
-) -> Action {
+extern "C" fn dispatch(frame: &mut Frame, image: *const core::mem::MaybeUninit<FpImage>) -> Action {
     // The fixture contains only unprefixed SYSCALL instructions.
     let entry = SyscallEntry::<X86_64Abi>::new(
         frame.rax,
