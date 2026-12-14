@@ -23,7 +23,7 @@ pub use pages::{brk, install, mapping};
 pub(crate) use pages::{has_cold, has_shared_writer, missing};
 pub(crate) use pages::{release_files, retire_files, Mapping, Source};
 
-pub const BANKS: usize = 4;
+pub const BANKS: usize = 16;
 // Tag every dynamic user leaf, including read-only aliases, zero pages
 // and execute-only pages. Static SMP translations remain global.
 fn user_page(frame: u64, rights: Permissions) -> u64 {
@@ -35,8 +35,9 @@ fn user_page(frame: u64, rights: Permissions) -> u64 {
 }
 // Each 1 GiB L1 block is a sparse EL1-only direct map. L3 entries
 // expose individual private frames to EL0, never the staging block.
-const FIRST: u64 = 1 << 30;
-const EXEC: u64 = 2 << 30;
+const FIRST: u64 = 12 << 30;
+const POOL: u64 = BANKS as u64 * SIZE;
+const EXEC: u64 = FIRST + POOL;
 const BLOCK: u64 = 2 << 20;
 const ENTRIES: usize = (SIZE / PAGE_SIZE) as usize;
 // The linked kernel occupies a separate L2 slot just above the ELF window.
@@ -45,8 +46,8 @@ const KERNEL_TEXT: u64 = 260 << 20;
 const ARCHIVE: usize = 704 << 20;
 const ARCHIVE_MAX: usize = 192 << 20;
 const TABLES: u64 = 400 << 20;
-const METADATA: u64 = 402 << 20;
-const STACKS: u64 = 412 << 20;
+const STACKS: u64 = 410 << 20;
+const SMALL_HEAP: usize = 412 << 20;
 const HEAP: usize = 414 << 20;
 const EXTENDED_END: u64 = 510 << 20;
 pub(crate) fn usage() -> (usize, usize, usize) {
@@ -82,14 +83,14 @@ pub const STACK_SIZE: usize = 0x1f0000 - STACK as usize;
 const _: () = assert!(
     BASE + SIZE <= KERNEL_TEXT
         && KERNEL_TEXT + BLOCK <= TABLES
-        && TABLES + BANKS as u64 * ENTRIES as u64 * 8 <= METADATA
-        && METADATA + BANKS as u64 * size_of::<pages::Map>() as u64 <= STACKS
-        && STACKS as usize + BANKS * STACK_SIZE <= HEAP
+        && TABLES + BANKS as u64 * ENTRIES as u64 * 8 <= STACKS
+        && STACKS as usize + BANKS * STACK_SIZE <= SMALL_HEAP
         && EXTENDED_END <= crate::ENDPOINT
         && crate::irq::REDIST + BLOCK as usize <= ARCHIVE
         && (ARCHIVE + ARCHIVE_MAX) as u64 <= backing::BASE
-        && backing::END <= FIRST
-        && BANKS as u64 * SIZE == 1 << 30
+        && backing::END <= 1 << 30
+        && POOL.is_multiple_of(1 << 30)
+        && EXEC + POOL == sparse::GRANT
 );
 // Process identity and translation owner differ during vfork. The
 // original process remains parked until exec commits or its child exits.
@@ -125,10 +126,12 @@ pub(super) fn init() {
         for addr in archive_window().step_by(BLOCK as usize) {
             directory(addr as u64).write_volatile(addr as u64 | PXN | UXN | 0x781);
         }
-        for addr in [FIRST, EXEC, sparse::GRANT] {
+        for (addr, size) in [(FIRST, POOL), (EXEC, POOL), (sparse::GRANT, sparse::BYTES)] {
             if addr != EXEC || scratch_enabled() {
-                let l1 = (0x2000 + (addr >> 30) * 8) as *mut u64;
-                l1.write_volatile(addr | PXN | UXN | 0x701);
+                for block in (addr..addr + size).step_by(1 << 30) {
+                    let l1 = (0x2000 + (block >> 30) * 8) as *mut u64;
+                    l1.write_volatile(block | PXN | UXN | 0x701);
+                }
             }
         }
         for addr in (TABLES..EXTENDED_END).step_by(BLOCK as usize).chain(
@@ -143,7 +146,7 @@ pub(super) fn init() {
         }
         context::init();
         crate::arena::extend(
-            (STACKS as usize + BANKS * STACK_SIZE).next_multiple_of(65536),
+            SMALL_HEAP,
             HEAP,
             HEAP..HEAP + (56 << 20),
             HEAP + (56 << 20)..EXTENDED_END as usize,

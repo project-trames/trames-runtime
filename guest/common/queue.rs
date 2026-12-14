@@ -10,8 +10,12 @@ use trames_kernel::{
 #[cfg(target_arch = "x86_64")]
 pub const TASKS: usize = 16;
 #[cfg(target_arch = "aarch64")]
-pub const TASKS: usize = 64;
-pub(super) const ALL: u64 = u64::MAX >> (u64::BITS as usize - TASKS);
+pub const TASKS: usize = 128;
+#[cfg(target_arch = "x86_64")]
+pub(crate) type TaskMask = u64;
+#[cfg(target_arch = "aarch64")]
+pub(crate) type TaskMask = u128;
+pub(super) const ALL: TaskMask = TaskMask::MAX >> (TaskMask::BITS as usize - TASKS);
 
 // The monotonic TID distinguishes successive occupants of the same slot.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,7 +53,7 @@ pub(super) struct Queue {
     pub(super) results: [Option<u64>; TASKS],
     head: usize,
     pub(super) count: usize,
-    pub(super) free: u64,
+    pub(super) free: TaskMask,
     #[cfg(target_arch = "x86_64")]
     pub(super) remote: Option<Key>,
 }

@@ -72,9 +72,18 @@ fn gather<const N: usize>(args: [u64; 6]) -> Result<u64, u32> {
     output(args[0], parts)
 }
 
+// Service launches have a consumer. Hand off a complete page before
+// another writer can see a full, yet permanently writable descriptor.
+// The single dynamic vCPU cannot switch tasks between the unlock and bell.
+fn drain(used: usize) {
+    if used == 4092 && crate::exec::enabled() && crate::files::forwarding() {
+        crate::files::bell(crate::ENDPOINT + 64);
+    }
+}
+
 // sendfile from a pinned read-only archive region. No user buffer.
 pub fn send(data: &[u8]) -> Result<u64, u32> {
-    let _space = smp::lock(owner());
+    let space = smp::lock(owner());
     let console = 0x6000 as *mut u32;
     // SAFETY: SPACE owns the output page. The slice belongs to the
     // separate read-only archive and is bounded by its file extent.
@@ -86,6 +95,8 @@ pub fn send(data: &[u8]) -> Result<u64, u32> {
         }
         core::ptr::copy_nonoverlapping(data.as_ptr(), (0x6004 + used) as *mut u8, n);
         console.write((used + n) as u32);
+        drop(space);
+        drain(used + n);
         Ok(n as u64)
     }
 }
@@ -129,6 +140,8 @@ fn output(fd: u64, parts: impl IntoIterator<Item = (u64, u64)>) -> Result<u64, u
     }
     // SAFETY: count is bounded by the output page.
     unsafe { console.write((used + copied) as u32) }
+    drop(space);
+    drain(used + copied);
     Ok(copied as u64)
 }
 

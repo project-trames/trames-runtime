@@ -35,6 +35,12 @@ function request(path, status = 200, body) {
       res.on('data', chunk => chunks.push(chunk));
       res.on('end', () => {
         const data = Buffer.concat(chunks);
+        // listen() can precede Express route installation. Retry only
+        // the readiness probe, never a failed authenticated operation.
+        if (path === '/healthz' && res.statusCode === 404 && data.includes('Cannot GET /healthz')) {
+          reject(Object.assign(Error('health endpoint not ready'), {code: 'NOT_READY'}));
+          return;
+        }
         if (res.statusCode !== status) {
           console.error('Response', data.toString().replaceAll(env.PASSWORD || '', '').slice(-600));
         }
@@ -68,7 +74,7 @@ async function main() {
       assert.ok(['alive', 'expired'].includes(health.status) && 'lastHeartbeat' in health);
       break;
     } catch (e) {
-      if (i >= 300 || !['ENOENT', 'ECONNREFUSED'].includes(e.code)) throw e;
+      if (i >= 300 || !['ENOENT', 'ECONNREFUSED', 'NOT_READY'].includes(e.code)) throw e;
       await delay(25);
     }
   }

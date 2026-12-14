@@ -60,19 +60,20 @@ static int recycle(void){
     check(!init());
     for(word round=0;round<6;round++){
         int gate[2];pipe(gate);
-        long kids[3];
+        enum { N = 15 };
+        long kids[N];
         word v=500+round;
         fill(v);
-        for(word i=0;i<3;i++){
+        for(word i=0;i<N;i++){
             long child=fork();
             check(child>=0);
             if(!child){
                 closefd(gate[1]);
                 check(valid(v));
-                volatile word stack=1000+round*3+i;
+                volatile word stack=1000+round*N+i;
                 fill(stack);
                 take(gate[0]);
-                check(stack==1000+round*3+i && valid(stack));
+                check(stack==1000+round*N+i && valid(stack));
                 check(!call(226,low,P,0));
                 check(call(179,low,0,0)==-14);
                 check(!call(226,low,P,3) && valid(stack));
@@ -81,9 +82,9 @@ static int recycle(void){
             kids[i]=child;
         }
         closefd(gate[0]);
-        for(int i=0;i<3;i++){put(gate[1]);}
+        for(int i=0;i<N;i++){put(gate[1]);}
         closefd(gate[1]);
-        for(int i=0;i<3;i++)check(reap(kids[i]));
+        for(int i=0;i<N;i++)check(reap(kids[i]));
         check(valid(v));
     }
     return 0;

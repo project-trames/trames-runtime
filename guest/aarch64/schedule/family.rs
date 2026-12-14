@@ -170,6 +170,17 @@ pub fn create(
 }
 
 pub(super) fn exit(pid: u32, status: u64, failure: bool) {
+    // PID 1 may translate a worker's fatal signal into a clean exit.
+    // Record the first abnormal termination even when the bank is reused.
+    if failure && matches!(status, 4 | 6 | 7 | 8 | 11) {
+        // SAFETY: single-vCPU dynamic report, following the five process counters.
+        unsafe {
+            let report = 0xaa28 as *mut u64;
+            if report.read_volatile() == 0 {
+                report.write_volatile((pid as u64) << 32 | status);
+            }
+        }
+    }
     let mut family = FAMILY.0.borrow_mut();
 
     for item in &mut family.children {

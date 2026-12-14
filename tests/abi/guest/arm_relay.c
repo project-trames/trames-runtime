@@ -67,6 +67,12 @@ static int serve(int listener) {
     return 0;
 }
 int main(void) {
+    // A forwarded service can outlive the boot console page. Include a
+    // vectored short write, then continue the same data on stderr.
+    static unsigned char log[6000];
+    for (unsigned i=0;i<sizeof(log);i++) log[i]=(unsigned char)i;
+    struct vector parts[]={{log,3000},{log+3000,3000}};
+    check(call(66,1,parts,2)==4092 && put(2,log+4092,sizeof(log)-4092)==1908);
     struct address addr={2,0x901f,{127,0,0,1}};
     int listener=call(198,2,1,6);
     check(listener>=0 && !call(200,listener,&addr,16) && !call(201,listener,9,0));

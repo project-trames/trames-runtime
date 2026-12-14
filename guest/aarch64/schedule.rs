@@ -25,7 +25,7 @@ pub use registration::{release_robust, robust, target};
 mod queue;
 pub use queue::TASKS;
 // Local slot membership, distinct from a TID, signal set or futex bitset.
-pub(crate) type TaskMask = u64;
+pub(crate) use queue::TaskMask;
 const _: () = assert!(TASKS <= TaskMask::BITS as usize);
 use queue::{Departure, Key, Queue, Saved, State};
 

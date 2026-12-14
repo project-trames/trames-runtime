@@ -7,8 +7,8 @@
 #define signal(p,s) call(129,p,s,0)
 #define waitfor(p,st,opt) four(260,p,st,opt,0)
 #define NOTHREAD 0x20000000
-static char stack[64][16384] __attribute__((aligned(16)));
-static int joined[64], gate, pipes[2], ready, events;
+static char stack[128][16384] __attribute__((aligned(16)));
+static int joined[128], gate, pipes[2], ready, events;
 static long parent, child, result;
 enum { FUTEX, PIPE, SURVIVE, WAIT, BIRTH, VFORK, FINISH, MANY };
 extern long spawn(word,void *,word,word,int *,word);
@@ -153,25 +153,25 @@ static int stop(void) {
     closefd(fd);
     return 0;
 }
-// Keep slots 1..63 live across the pipe and eventfd wakeups. An
+// Keep slots 1..127 live across the pipe and eventfd wakeups. An
 // additional task is refused only in the fixed-size Guest profile.
 static int many(int guest){
-    char bytes[63]={0};
+    char bytes[127]={0};
     check(!call(59,pipes,0,0));
     events=call(19,0,1,0);
     check(events>=0);
     for(int wave=0;wave<2;wave++){
         ready=0;
         gate=0;
-        for(int i=0;i<63;i++)check(start(i,MANY)>0);
-        if(guest)check(start(63,FINISH)==-11);
-        while(__atomic_load_n(&ready,__ATOMIC_ACQUIRE)!=63)check(!later());
-        check(!later() && call(64,pipes[1],bytes,63)==63);
-        check(!later() && call(64,events,&(word){63},8)==8);
+        for(int i=0;i<127;i++)check(start(i,MANY)>0);
+        if(guest)check(start(127,FINISH)==-11);
+        while(__atomic_load_n(&ready,__ATOMIC_ACQUIRE)!=127)check(!later());
+        check(!later() && call(64,pipes[1],bytes,127)==127);
+        check(!later() && call(64,events,&(word){127},8)==8);
         check(!later());
         __atomic_store_n(&gate,1,__ATOMIC_RELEASE);
-        check(call(98,&gate,129,63)>=0);
-        for(int i=0;i<63;i++)check(join(i));
+        check(call(98,&gate,129,127)>=0);
+        for(int i=0;i<127;i++)check(join(i));
     }
     return 0;
 }

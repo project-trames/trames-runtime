@@ -14,7 +14,7 @@ use trames_kernel::files::{
     CloseOnExec, FileSlot, PositionState, Reservation, Seek, SeekError, Table,
 };
 
-fn bell(port: u64) {
+pub(crate) fn bell(port: u64) {
     // SAFETY: EL1 device stores from W0. No preemption pin, queue
     // guard or user mapping is held across the external request.
     unsafe {

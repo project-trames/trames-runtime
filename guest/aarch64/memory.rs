@@ -19,7 +19,7 @@ use trames_kernel::sync::guest::{Guard, SpinLock};
 const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
 const ZERO: u64 = 0x8000;
-const FRAME: u64 = 0xfffff000;
+const FRAME: u64 = ((1 << 36) - 1) & !(PAGE_SIZE - 1);
 const USER: u64 = 64;
 const RO: u64 = 128;
 const SLOTS: usize = COUNT / FRAMES;

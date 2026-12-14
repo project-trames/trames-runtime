@@ -12,6 +12,17 @@ enum { LANES = 8, RING = 65536, STRIDE = 3 * RING, HEADER = 4096,
        FORWARD_IRQ = 37, OPEN = 1 << 8, STOP = 1 << 9, FIN = 1, RESET = 2 };
 enum { GENERATION, STATUS, RX_TAIL, TX_HEAD, DONE, FLAGS, RX_HEAD, TX_TAIL, WANT_TX };
 _Static_assert(HEADER + LANES * STRIDE <= 2 << 20 && ATOMIC_INT_LOCK_FREE == 2, "stream layout");
+// Keep a bounded diagnostic prefix without stalling Guest stdout/stderr.
+static unsigned char service_log[65536];
+static size_t captured, discarded;
+static void capture_log(unsigned char *ram, size_t n) {
+    size_t room = sizeof(service_log) - captured;
+    size_t keep = n < room ? n : room;
+    memcpy(service_log + captured, ram + 0x6004, keep);
+    captured += keep;
+    discarded += n - keep;
+}
+
 static int listener = -1;
 static uint16_t port;
 static unsigned char *window;
@@ -23,6 +34,7 @@ struct stream {
     bool eof, shutdown, failed;
 };
 static struct stream streams[LANES];
+static unsigned long long retired_before_stop;
 
 static void nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL);
@@ -234,6 +246,7 @@ static void *network(void *unused) {
             ready |= (bits & OPEN) != 0;
         }
         if (p[2].revents) {
+            retired_before_stop = retired;
             stopping = true;
             notify_guest(STOP);
         }

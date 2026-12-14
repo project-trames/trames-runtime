@@ -28,12 +28,11 @@ struct Local(Cell<Group>);
 // SAFETY: only the dynamic single-vCPU profile mutates these cells.
 // Static CPUs use the constant initial PID without reading the cells.
 unsafe impl Sync for Local {}
-static GROUPS: [Local; memory::BANKS] = [
-    Local(Cell::new(Group::new(1, 1))),
-    Local(Cell::new(Group::new(0, 0))),
-    Local(Cell::new(Group::new(0, 0))),
-    Local(Cell::new(Group::new(0, 0))),
-];
+static GROUPS: [Local; memory::BANKS] = {
+    let mut groups = [const { Local(Cell::new(Group::new(0, 0))) }; memory::BANKS];
+    groups[0] = Local(Cell::new(Group::new(1, 1)));
+    groups
+};
 
 fn here() -> &'static Cell<Group> {
     &GROUPS[memory::bank()].0

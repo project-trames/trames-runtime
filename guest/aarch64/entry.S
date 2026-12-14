@@ -24,6 +24,7 @@ _start:
     msr ttbr0_el1, x0
     mov x0, #0x3510
     movk x0, #0x80, lsl #16
+    movk x0, #1, lsl #32 // IPS=36 bits for the dynamic banks above 4 GiB
     msr tcr_el1, x0
     mov x0, #0x4ff
     msr mair_el1, x0

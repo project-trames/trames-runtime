@@ -72,9 +72,9 @@ def probe(runner, image, volume, folder, program, native=None):
         raise ValueError(report)
     ram = bundle(image, stream.getvalue(), ['/bin/probe', 'replace'], b'')
     report = run(runner, folder / 'probe.ram', ram, b'', 0x4d350000,
-                 (folder / 'private', '8192'), process=True)
+                 (folder / 'private', '8192'), process=True, child_signal=11)
     print('capacity', *report, flush=True)
-    if report[:2] != (4, 1) or report[3] != 4:
+    if report[:2] != (16, 1) or report[3] != 16:
         raise ValueError(report)
 
 

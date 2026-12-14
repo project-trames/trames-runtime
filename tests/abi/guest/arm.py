@@ -15,7 +15,7 @@ PAGE = 4096
 STACK_GUARD = 0xef000
 # Boot allocator metadata after the second downward-growing stack.
 ARENA, INPUT = 0x112000, 0x11f000
-BOOT, DATA, RODATA = 0x10000, 0x20000, 0x90000
+BOOT, DATA, RODATA = 0x10000, 0x20000, 0xd0000
 INPUT_END, USER_BASE = 0x170000, 0x180000
 # VA above the dynamic ELF range. IPA immediately after the static loan pool.
 TEXT, TEXT_TABLE = 260 << 20, 0xc000

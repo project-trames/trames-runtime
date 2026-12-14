@@ -220,13 +220,14 @@ static int send_file(void) {
 }
 
 static int limits(void) {
-    int p[32][2], n=0;
-    for (;n<32;n++) {
+    // Up to 32 queue blocks can be free. Require a real ENOMEM on the next pair.
+    int p[33][2], n=0;
+    for (;n<33;n++) {
         long created=call(59,p[n],0,0);
         if (created==-12) break;
         check(created==0);
     }
-    check(n>1 && n<31);
+    check(n>1 && n<=32);
     closefd(p[0][0]);
     closefd(p[0][1]);
     check(call(59,p[0],0,0)==0 && p[0][0]==3 && p[0][1]==4);

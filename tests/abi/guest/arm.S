@@ -266,14 +266,14 @@ text_execute:
     mov x19, #0x10400000
     br x19
 constants_read:
-    mov x19, #0x90000
+    mov x19, #0xd0000
     b denied
 constants_write:
-    mov x19, #0x90000
+    mov x19, #0xd0000
     str xzr, [x19]
     b fail
 constants_execute:
-    mov x19, #0x90000
+    mov x19, #0xd0000
     br x19
 stack_guard:
     mov x19, #0xef

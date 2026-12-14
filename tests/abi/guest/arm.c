@@ -57,11 +57,12 @@ static uint64_t now(void) {
 // archive. Do not read this region from the launch bundle.
 enum { CHILD_BASE = 400 << 20, CHILD_BYTES = 110 << 20,
        // Sparse anonymous backing. One 256 MiB range per process.
-       USER_BASE = 1 << 30, USER_BYTES = 1 << 30,
-       EXEC_BASE = 2u << 30, EXEC_BYTES = USER_BYTES,
+       USER_BASE = UINT64_C(12) << 30, USER_BYTES = UINT64_C(16) << 28,
+       EXEC_BASE = USER_BASE + USER_BYTES, EXEC_BYTES = USER_BYTES,
        // Anonymous sparse mappings. EL1 owns the ranges, translation
        // tables and resident frame allocation within this grant.
-       SPARSE_BASE = 3u << 30, SPARSE_BYTES = USER_BYTES,
+       SPARSE_BASE = EXEC_BASE + EXEC_BYTES, SPARSE_STRIDE = 512 << 20,
+       SPARSE_DATA = 32 << 20, SPARSE_BYTES = UINT64_C(16) * SPARSE_STRIDE,
        // Sparse data for Guest-owned clean file pages. The first 2 MiB
        // holds EL1 metadata and is never exposed through an EL0 PTE.
        FILE_BASE = 896 << 20, FILE_BYTES = 128 << 20 };
@@ -69,7 +70,7 @@ _Static_assert(RAM <= ENDPOINT && TEXT_VA + TEXT_BYTES <= CHILD_BASE &&
                CHILD_BASE + CHILD_BYTES <= VOLUME && VOLUME + MAX_VOLUME <= FILE_BASE &&
                FILE_BASE + FILE_BYTES <= USER_BASE && (uint64_t)USER_BASE + USER_BYTES <= EXEC_BASE &&
                (uint64_t)EXEC_BASE + EXEC_BYTES <= SPARSE_BASE &&
-               (uint64_t)SPARSE_BASE + SPARSE_BYTES <= (UINT64_C(1) << 32),
+               (uint64_t)SPARSE_BASE + SPARSE_BYTES <= (UINT64_C(1) << 36),
                "overlapping Guest grants");
 static bool exec_scratch;
 static size_t ram_size = RAM;
@@ -79,11 +80,16 @@ static int provider;
 // The dynamic grants and their IPAs are 2 MiB multiples. Align the
 // corresponding host addresses so KVM can use block mappings where Linux
 // backs them with transparent huge pages. Never fault in the reservation
-// eagerly. Sparse frame pools, exec staging and file cache stay demand-paged
-// at the host's default granularity.
+// eagerly. Sparse metadata, exec staging and the file cache retain
+// the host default granularity.
 static unsigned char *allocate_ram(bool dynamic) {
     const int prot = PROT_READ | PROT_WRITE;
-    const int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#if defined(__linux__) && defined(MAP_NORESERVE)
+    // The single-vCPU fixture reserves address slots for *all* processes.
+    // Commit backing only for touched pages, without changing host policy.
+    if (dynamic) flags |= MAP_NORESERVE;
+#endif
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     if (dynamic) {
         const size_t dense = RAM + volume_bytes + CHILD_BYTES + USER_BYTES;
@@ -95,6 +101,11 @@ static unsigned char *allocate_ram(bool dynamic) {
             if (munmap(aligned + ram_size, BLOCK_BYTES - prefix)) exit(2);
             // A hint only. Hosts without THP keep the same valid mappings.
             (void)madvise(aligned, dense, MADV_HUGEPAGE);
+            // EL1 allocates sparse data frames consecutively even for
+            // scattered VAs. Leave the per-bank roots and metadata alone.
+            for (size_t i = 0; i < SPARSE_BYTES; i += SPARSE_STRIDE)
+                (void)madvise(aligned + dense + i + SPARSE_DATA,
+                              SPARSE_STRIDE - SPARSE_DATA, MADV_HUGEPAGE);
             return aligned;
         }
     }
@@ -215,6 +226,13 @@ static bool launch_device(unsigned char *ram, uint64_t address) {
             if (getentropy(ram + 0x132000 + i, 256)) exit(2);
         return true;
     }
+    if (listener >= 0 && address == ENDPOINT + 64) {
+        uint32_t *used = (uint32_t *)(ram + 0x6000);
+        if (*used != 4092) exit(2);
+        capture_log(ram, *used);
+        *used = 0;
+        return true;
+    }
     if (listener >= 0 && address == FORWARD_BELL) {
         notify_host();
         return true;
@@ -250,6 +268,7 @@ static void end_interrupts(void) {
         if (pthread_join(timer_thread, NULL)) exit(2);
         close(grant[0]);
         if (listener >= 0) {
+            printf("DRAINED %llu\n", retired_before_stop);
             printf("FORWARD %llu %llu %llu %llu %llu %llu %llu\n",
                    accepted, retired, inbound, outbound, bells, interrupts, blocked);
         }
@@ -566,8 +585,10 @@ int main(int argc, char **argv) {
     // workbench over a guest socket. Keep the default short watchdog.
     unsigned watchdog = 5;
 #ifdef GUEST_STORE
-    const char *service = getenv("TRAMES_GUEST_SERVICE_TEST");
-    if (writable && !tty && service && !strcmp(service, "1")) watchdog = 30;
+    const char *service_test = getenv("TRAMES_GUEST_SERVICE_TEST");
+    if (writable && !tty && service_test && !strcmp(service_test, "1")) watchdog = 30;
+    // A browser starts extension, agent and terminal hosts in the same VM.
+    if (listener >= 0 && service_test && !strcmp(service_test, "browser")) watchdog = 90;
 #endif
     alarm(tty && isatty(STDIN_FILENO) && isatty(output) ? 300 : watchdog);
     FILE *file = fopen(argv[1], "rb");
@@ -583,7 +604,8 @@ int main(int argc, char **argv) {
     if (exec_scratch) ram_size += EXEC_BYTES + FILE_BYTES;
     size_t image_size = launch ? RAM + volume_bytes : RAM;
     unsigned char *ram = allocate_ram(launch);
-    if (ram == MAP_FAILED || fread(ram, 1, image_size, file) != image_size ||
+    if (ram == MAP_FAILED) { perror("mmap guest RAM"); return 2; }
+    if (fread(ram, 1, image_size, file) != image_size ||
         fgetc(file) != EOF || ferror(file)) return 2;
     fclose(file);
     // An old boot image followed by a large volume can have a valid
@@ -680,8 +702,16 @@ int main(int argc, char **argv) {
            (unsigned long long)report[15], (unsigned long long)report[16]);
     uint32_t n = *(uint32_t *)(ram + 0x6000);
     if (n > 4092 || report[0] != report[1]) return 2;
+    if (listener >= 0) {
+        capture_log(ram, n);
+        printf("LOG %zu %zu\n", captured, discarded);
+    }
     printf("OUTPUT ");
-    for (uint32_t i = 0; i < n; ++i) printf("%02x", ram[0x6004 + i]);
+    if (listener >= 0) {
+        for (size_t i = 0; i < captured; ++i) printf("%02x", service_log[i]);
+    } else {
+        for (uint32_t i = 0; i < n; ++i) printf("%02x", ram[0x6004 + i]);
+    }
     putchar('\n');
     if (launch) {
         uint64_t *missing = (uint64_t *)(ram + 0xa800);
@@ -699,6 +729,8 @@ int main(int argc, char **argv) {
             for (uint32_t i = 0; i < power[2]; ++i) printf("%02x", ram[0xab0c + i]);
             putchar('\n');
         }
+        uint64_t fatal = *(uint64_t *)(ram + 0xaa28);
+        if (fatal) printf("CHILD_FAULT %u %u\n", (uint32_t)(fatal >> 32), (uint32_t)fatal);
         printf("ENOSYS");
         for (unsigned i = 0; i < 512; ++i) {
             if (missing[i / 64] & (UINT64_C(1) << (i % 64))) printf(" %u", i);

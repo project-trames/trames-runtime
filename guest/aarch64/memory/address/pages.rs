@@ -93,9 +93,7 @@ pub(super) struct Map {
     mapped: [bool; ENTRIES],
     pages: [Page; ENTRIES],
 }
-fn metadata(id: usize) -> *mut Map {
-    (METADATA as *mut Map).wrapping_add(id)
-}
+use super::sparse::metadata;
 fn with_map<T>(f: impl FnOnce(&mut Map) -> T) -> T {
     // SAFETY: the dynamic profile is single-CPU with IRQ masked for the
     // entire operation. No callback can schedule, reenter or retain a

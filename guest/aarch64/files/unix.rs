@@ -24,7 +24,9 @@ pub(super) use address::Binding;
 use message::Message;
 
 const CAP: usize = 8192;
-const SOCKETS: usize = 32;
+// Shared by local streams, IPC pairs, pending accepts and forwarded clients.
+// Reservations are charged on creation, without preallocating channel buffers.
+const SOCKETS: usize = 256;
 // Bound the number of pending rights bundles independently of bytes.
 struct Bundle {
     fds: Vec<Rc<Description>>,

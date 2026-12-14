@@ -80,7 +80,7 @@ static void load_checkpoint(void) {
         if (r[0] != 0x1840 + cpu || !r[2] || r[2] > header[2]) exit(2);
         cores[cpu].prior = *(uint32_t *)(base + 0xa104 + cpu * 512);
         if (damage && r[1]) {
-            if (r[3] < 0x20000 || r[3] >= 0x90000 || r[3] % 8) exit(2);
+            if (r[3] < 0x20000 || r[3] >= 0xd0000 || r[3] % 8) exit(2);
             *(uint64_t *)(base + r[3]) ^= UINT64_C(1) << 60;
         }
     }

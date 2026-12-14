@@ -154,7 +154,7 @@ def reject(runner, ram, disk):
                 raise ValueError('accepted invalid grant')
 
 
-def run(runner, ram, disk, test, service=True):
+def launch(runner, ram, disk, test, service=True, *, environment=ENVIRONMENT):
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
         listener.listen()
@@ -163,9 +163,11 @@ def run(runner, ram, disk, test, service=True):
         fd = listener.fileno()
         proc = subprocess.Popen([runner, ram, '--forward-store', disk, str(8 << 20), str(fd), '8080'],
                                 pass_fds=(fd,), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, env=ENVIRONMENT)
+                                stderr=subprocess.PIPE, env=environment)
     try:
         count = test(address)
+        if service and proc.poll() is not None:
+            raise ValueError('service stopped before shutdown request')
         if not service:
             proc.wait(timeout=4)
     finally:
@@ -178,8 +180,9 @@ def run(runner, ram, disk, test, service=True):
         print('runner', proc.returncode, errors.decode(errors='replace')[-500:], flush=True)
         for line in report.splitlines():
             if line.startswith('OUTPUT '):
-                print(bytes.fromhex(line[7:]).decode(errors='replace')[-1100:])
-            elif line.split(' ')[0] in ('RESULT', 'FORWARD', 'PROCESS', 'FAULT', 'ENOSYS', 'IO'):
+                if service:
+                    print(bytes.fromhex(line[7:]).decode(errors='replace')[-1600:])
+            elif line.split(' ')[0] in ('RESULT', 'LOG', 'DRAINED', 'CHILD_FAULT', 'FORWARD', 'PROCESS', 'FAULT', 'ENOSYS', 'IO', 'STORE'):
                 print(line, flush=True)
     if proc.returncode:
         raise ValueError(proc.returncode)
@@ -190,6 +193,20 @@ def run(runner, ram, disk, test, service=True):
     opened, closed, rx, tx, bells, irq, stalls = map(int, fields['FORWARD'].split())
     if opened != closed or not bells or not irq or not rx or not tx:
         raise ValueError(fields['FORWARD'])
+    requests, service_ns = map(int, fields['STORE'].split())
+    if (not requests and service_ns) or (service and not (requests and service_ns)):
+        raise ValueError(('invalid storage accounting', fields['STORE']))
+    if 'CHILD_FAULT' in fields:
+        raise ValueError(('fatal child signal', fields['CHILD_FAULT']))
+    captured, discarded = map(int, fields['LOG'].split())
+    if discarded or captured != len(bytes.fromhex(fields['OUTPUT'])):
+        raise ValueError(('incomplete service log', fields['LOG']))
+    return count, fields
+
+
+def run(runner, ram, disk, test, service=True):
+    count, fields = launch(runner, ram, disk, test, service)
+    opened, _, rx, tx, _, _, stalls = map(int, fields["FORWARD"].split())
     if service:
         queued, observed = map(int, fields['IO'].split()[:2])
         text = bytes.fromhex(fields['OUTPUT']).decode(errors='replace')
@@ -206,6 +223,7 @@ def run(runner, ram, disk, test, service=True):
                                          'disconnected gracefully'))):
             raise ValueError('missing management session lifecycle')
     elif (opened != 36 or fields['ENOSYS'] or not stalls
+          or bytes.fromhex(fields['OUTPUT']) != (bytes(range(256))*24)[:6000]
           or rx != 160*32771+34 or tx != 160*32771+34):
         raise ValueError(fields['FORWARD'])
 

@@ -125,7 +125,7 @@ def bundle(image, volume, argv, stdin, environ=ENV):
 
 
 def run(runner, path, ram, expected, code, store=None, control='--store', process=False, directory=None, reads=None,
-        terminal=None, power=None, expected_missing=()):
+        terminal=None, power=None, expected_missing=(), child_signal=None):
     path.write_bytes(ram)
     mode = ['--exec'] if store is None else [control, *store]
     if terminal is None:
@@ -142,6 +142,10 @@ def run(runner, path, ram, expected, code, store=None, control='--store', proces
     status, calls, faults, stack, ns = (int(v, 0) for v in re.search(r'^RESULT (.*)$', out, re.M)[1].split())
     output = bytes.fromhex(re.search(r'^OUTPUT (.*)$', out, re.M)[1])
     missing = set(map(int, re.search(r'^ENOSYS(.*)$', out, re.M)[1].split()))
+    if child_signal is not None:
+        fatal = re.findall(r'^CHILD_FAULT (\d+) (\d+)$', out, re.M)
+        if len(fatal) != 1 or int(fatal[0][0]) <= 1 or int(fatal[0][1]) != child_signal:
+            raise ValueError(('unexpected child fault', fatal, child_signal))
     if power is not None:
         pid, cad, command = power
         if f'\nPOWER {pid} {cad} {command.hex()}\n' not in out:

@@ -8,6 +8,7 @@ import subprocess
 import tarfile
 import tempfile
 
+from arm_debian import LIB
 from arm_node import ENV, LIBS, MAX_VOLUME, bundle, run, userspace
 
 VERSION = b'4.141.0 8b41915d25547e2edd553bab03ea4cbd621f98c5 with Code 1.141.0\n'
@@ -50,9 +51,9 @@ def opened(root, folder):
     return paths
 
 
-def volume(package, manifest, root, extra=(), directories=()):
+def volume(package, manifest, root, extra=(), directories=(), *, support=None, suffixes=()):
     wanted = set(manifest.read_text().splitlines()).union(extra)
-    files = {'etc/config.yaml': CONFIG}
+    files = {'etc/config.yaml': CONFIG, **(support or {})}
     with tarfile.open(package) as archive:
         entry, = [e for e in archive if e.isfile() and e.name.endswith('/lib/node')]
         base = entry.name[:-len('lib/node')]
@@ -61,7 +62,7 @@ def volume(package, manifest, root, extra=(), directories=()):
             if not item.isfile() or not item.name.startswith(base):
                 continue
             path = item.name[len(base):]
-            if path not in wanted and not path.startswith(directories):
+            if path not in wanted and not path.startswith(directories) and not path.endswith(suffixes):
                 continue
             size += item.size
             if size > MAX_VOLUME or any(p in ('', '.', '..') for p in path.split('/')):
@@ -70,7 +71,7 @@ def volume(package, manifest, root, extra=(), directories=()):
             wanted.discard(path)
     if wanted:
         raise ValueError(f'missing package files {sorted(wanted)}')
-    dirs = sorted({str(d) for f in files for d in Path(f).parents if len(d.parts) >= 3})
+    dirs = sorted({str(d) for f in files for d in Path(f).parents if len(d.parts) >= 3 and str(d) != LIB})
     return userspace(root, (), LIBS, files, directories=dirs)
 
 

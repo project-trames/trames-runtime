@@ -74,6 +74,24 @@ static int cycle(void){
     return 0;
 }
 
+// Cross the old bank ceiling and verify accounting, discard and reuse.
+static int resident(void){
+    static word info[32];
+    long p=map(0,256*M,3,0);
+    check(p>0 && !call(179,info,0,0));
+    word before=info[5];
+    for(word i=0;i<256*M;i+=P) byte(p+i)=(i/P)%251+1;
+    check(!call(179,info,0,0) && info[5]+256*M==before);
+    for(word i=0;i<256*M;i+=P) check(byte(p+i)==(i/P)%251+1);
+    check(!discard(p,256*M));
+    check(!call(179,info,0,0) && info[5]==before);
+    for(word i=0;i<256*M;i+=M) check(!byte(p+i));
+    byte(p+255*M)=77;
+    check(byte(p+255*M)==77 && !unmap(p,256*M));
+    check(!call(179,info,0,0) && info[5]==before);
+    return 0;
+}
+
 static int usage(void){
     static word info[32];
     check(!call(179,info,0,0));
@@ -98,6 +116,7 @@ int main(int argc,char **argv,char **env){
         case 'i':return inherit();
         case 'c':return cycle();
         case 'u':return usage();
+        case 'b':return resident();
         case 'e':{
             check(map(6*G,2*G,3,0x100000)==6*G);
             byte(6*G)=1;

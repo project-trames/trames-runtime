@@ -9,7 +9,7 @@ import struct
 import subprocess
 import tempfile
 
-from arm import RAM, TEXT
+from arm import RAM, RODATA, TEXT
 
 MESSAGE = b'Trames init\n'
 TOKEN = b'M5armEL0' + struct.pack('<II', 0, 4096)
@@ -23,9 +23,9 @@ DENIED = {
     7: (0x24, 15, 0x1b0000),  # EL1 zero segment read
     8: (0x24, 15, 0x1b0000),  # EL1 zero segment write
     9: (0x24, 7, 0xef000),    # first EL1 stack guard
-    10: (0x24, 15, 0x90000),  # EL1 constants read
-    11: (0x24, 15, 0x90000),  # EL1 constants write
-    12: (0x20, 15, 0x90000),  # EL1 constants execute
+    10: (0x24, 15, RODATA),  # EL1 constants read
+    11: (0x24, 15, RODATA),  # EL1 constants write
+    12: (0x20, 15, RODATA),  # EL1 constants execute
     13: (0x24, 15, TEXT),      # EL1 text read
     14: (0x24, 15, TEXT),      # EL1 text write
     15: (0x20, 15, TEXT),      # EL1 text execute
