@@ -34,6 +34,10 @@ PLACEMENT = SERVICE.replace(b'/bin/true', (
     b":/bin/dash -ec 'read -r group </proc/self/cgroup; "
     b"test \"$group\" = 0::/system.slice/trames.service; exec /bin/true'"
 ))
+# PID 1 calls reboot(POWER_OFF) only after successful service completion.
+# The readback on a fresh boot independently proves the unit ran in its cgroup.
+POWER_OFF = PLACEMENT.replace(b'[Service]', b'SuccessAction=poweroff-immediate\n[Service]').replace(
+    b'exec /bin/true', b'echo "$group" >/tmp/placed; exec /bin/true')
 CASES = (
     ('init-version', ['/bin/dash', '-c', '/usr/lib/systemd/systemd --version; exit $?'], None),
     ('ctl-version', ['/bin/systemctl', '--version'], None),
@@ -114,7 +118,7 @@ def check_service(output):
         offset += match.end()
 
 
-def launch(runner, folder, ram, pid1=False, console=False, service=False):
+def launch(runner, folder, ram, pid1=False, console=False, service=False, poweroff=False):
     path = folder / 'launch.ram'
     path.write_bytes(ram)
     # The tty runner streams the guest console to stdout and writes its
@@ -149,8 +153,16 @@ def launch(runner, folder, ram, pid1=False, console=False, service=False):
     status, calls, faults, stack, ns = [int(v, 0) for v in
                                        re.search(r'^RESULT (.*)$', out, re.M)[1].split()]
     data = bytes.fromhex(re.search(r'^OUTPUT (.*)$', out, re.M)[1])
-    if (status != 0x4d350000 or 'FAULT 0 0 0\n' not in out or not 0 < stack < 65536
-            or '\nENOSYS\n' not in out):
+    missing = set(map(int, re.search(r'^ENOSYS(.*)$', out, re.M)[1].split()))
+    if poweroff:
+        if console:
+            check_service(output)
+            if 'Powering off immediately: unit trames.service succeeded' not in output:
+                raise ValueError('missing systemd poweroff action')
+        if not re.search(r'^POWER 1 0 $', out, re.M) or data:
+            raise ValueError(out)
+    if (status != (0x4d350101 if poweroff else 0x4d350000) or 'FAULT 0 0 0\n' not in out or not 0 < stack < 65536
+            or missing - ({219, 264, 280} if poweroff else set())):
         raise ValueError((out, data))
     return data, (calls, faults, stack, ns)
 
@@ -159,6 +171,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', action='store_true')
     boot = parser.add_mutually_exclusive_group()
+    boot.add_argument('--poweroff', action='store_true', help='verify successful unit shutdown and readback')
     boot.add_argument('--service', action='store_true', help='verify PID 1 launched the oneshot in its cgroup')
     boot.add_argument('--pid1-console', action='store_true', help='boot PID 1 with a piped guest console')
     boot.add_argument('--pid1', action='store_true', help='diagnose the early manager boot separately')
@@ -166,19 +179,29 @@ def main():
     parser.add_argument('root', type=Path)
     parser.add_argument('images', nargs='+', type=Path)
     args = parser.parse_args()
-    archive = volume(args.root, PLACEMENT if args.service else SERVICE)
+    archive = volume(args.root, POWER_OFF if args.poweroff else PLACEMENT if args.service else SERVICE)
     if len(archive) <= 10 * MIB:
         raise ValueError('fixture did not exercise the large archive slot')
     version = native(args.root.resolve()) if args.native else None
     print('archive', len(archive), flush=True)
     for image in args.images:
         print(image, flush=True)
-        if args.pid1 or args.pid1_console or args.service:
+        if args.pid1 or args.pid1_console or args.service or args.poweroff:
             argv = ['/' + INIT, '--system', '--unit=trames.service', '--log-level=debug']
-            with tempfile.TemporaryDirectory() as tmp:
-                ram = bundle(image, archive, argv, b'', ENVIRONMENT)
-                launch(args.runner, Path(tmp), ram, pid1=True, console=args.pid1_console or args.service,
-                       service=args.service)
+            for console in ((False, True) if args.poweroff else (args.pid1_console or args.service,)):
+                with tempfile.TemporaryDirectory() as tmp:
+                    folder = Path(tmp)
+                    ram = bundle(image, archive, argv, b'', ENVIRONMENT)
+                    result = launch(args.runner, folder, ram, pid1=True, console=console,
+                                    service=args.service, poweroff=args.poweroff)
+                    if args.poweroff:
+                        name = 'tty' if console else 'headless'
+                        print(name + '-poweroff', *result[1], flush=True)
+                        read = ['/bin/dash', '-ec', 'read -r group </tmp/placed; echo "$group"']
+                        data, stats = launch(args.runner, folder, bundle(image, archive, read, b'', ENVIRONMENT))
+                        if data != b'0::/system.slice/trames.service\n':
+                            raise ValueError(data)
+                        print(name + '-readback', *stats, flush=True)
             continue
         for name, argv, expected in CASES:
             with tempfile.TemporaryDirectory() as tmp:

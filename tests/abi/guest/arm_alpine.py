@@ -128,7 +128,7 @@ def bundle(image, volume, argv, stdin, environ=ENV):
 
 
 def run(runner, path, ram, expected, code, store=None, control='--store', process=False, directory=None, reads=None,
-        terminal=None):
+        terminal=None, power=None):
     path.write_bytes(ram)
     mode = ['--exec'] if store is None else [control, *store]
     if terminal is None:
@@ -145,6 +145,10 @@ def run(runner, path, ram, expected, code, store=None, control='--store', proces
     status, calls, faults, stack, ns = (int(v, 0) for v in re.search(r'^RESULT (.*)$', out, re.M)[1].split())
     output = bytes.fromhex(re.search(r'^OUTPUT (.*)$', out, re.M)[1])
     missing = set(map(int, re.search(r'^ENOSYS(.*)$', out, re.M)[1].split()))
+    if power is not None:
+        pid, cad, command = power
+        if f'\nPOWER {pid} {cad} {command.hex()}\n' not in out:
+            raise ValueError(f'unexpected power report {out}')
     if ((status, output) != (code, expected) or not 0 < stack < 65536
             or missing):
         raise ValueError(f'unexpected result {result}')

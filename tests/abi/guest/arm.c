@@ -621,6 +621,15 @@ int main(int argc, char **argv) {
         printf("PROCESS %llu %llu %llu %llu %llu\n", (unsigned long long)tasks[0],
                (unsigned long long)tasks[1], (unsigned long long)tasks[2],
                (unsigned long long)tasks[3], (unsigned long long)tasks[4]);
+        if (result >= 0x4d350100 && result <= 0x4d350103) {
+            uint32_t power[3];
+            memcpy(power, ram + 0xab00, sizeof(power));
+            if (!power[0] || power[1] > 1 || power[2] > 255 ||
+                (power[2] && result != 0x4d350103)) return 2;
+            printf("POWER %u %u ", power[0], power[1]);
+            for (uint32_t i = 0; i < power[2]; ++i) printf("%02x", ram[0xab0c + i]);
+            putchar('\n');
+        }
         printf("ENOSYS");
         for (unsigned i = 0; i < 512; ++i) {
             if (missing[i / 64] & (UINT64_C(1) << (i % 64))) printf(" %u", i);

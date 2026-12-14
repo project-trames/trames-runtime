@@ -317,6 +317,13 @@ impl Probe {
                 }
             }
             139 => self.input(sp, FRAME_SIZE as u64)?,
+            142 if matches!(
+                crate::power::request([a, b, c, d, e, f]),
+                Ok(trames_kernel::power::Request::RestartWithCommand)
+            ) =>
+            {
+                self.bounded_string(d, crate::power::MAX_COMMAND as u64)?
+            }
             148 | 150 => {
                 for out in [a, b, c] {
                     self.output(out, 4)?;

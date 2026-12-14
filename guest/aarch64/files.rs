@@ -277,17 +277,11 @@ fn empty_path(at: u64, flags: u32) -> Result<bool, u32> {
 }
 
 fn path(at: u64, out: &mut [u8]) -> Result<&[u8], u32> {
-    let mut done = 0;
-    while done < out.len() {
-        let addr = at.checked_add(done as u64).ok_or(14u32)?;
-        let n = 128.min(out.len() - done).min(4096 - (addr as usize & 4095));
-        memory::read(addr, &mut out[done..done + n])?;
-        if let Some(end) = out[done..done + n].iter().position(|&b| b == 0) {
-            return Ok(&out[..done + end]);
-        }
-        done += n;
+    let len = memory::read_string(at, out)?;
+    if len == out.len() {
+        return Err(36);
     }
-    Err(36)
+    Ok(&out[..len])
 }
 
 mod launch;

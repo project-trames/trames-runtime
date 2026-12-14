@@ -17,9 +17,18 @@ pub fn prepare(
     .map_err(Errno)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Request {
+    Halt,
+    PowerOff,
+    Restart,
+    RestartWithCommand,
+    CtrlAltDel(bool),
+}
+
 /// Use authority in the PID namespace's owning user namespace. Only the
 /// caller can act on an accepted request, and only on the current instance.
-pub fn validate(can_boot: bool, nested: bool, args: [u64; 6]) -> Result<(), u32> {
+pub fn request(can_boot: bool, nested: bool, args: [u64; 6]) -> Result<Request, u32> {
     if !can_boot {
         return Err(1);
     }
@@ -31,17 +40,53 @@ pub fn validate(can_boot: bool, nested: bool, args: [u64; 6]) -> Result<(), u32>
     {
         return Err(22);
     }
-    match args[2] as u32 {
-        0xcdef_0123 | 0x4321_fedc => {}
-        0x0123_4567 | 0xa1b2_c3d4 | 0x4558_4543 | 0xd000_fce2 | 0x89ab_cdef | 0 => return Err(95),
+    let action = match args[2] as u32 {
+        0xcdef_0123 => Request::Halt,
+        0x4321_fedc => Request::PowerOff,
+        0x0123_4567 => Request::Restart,
+        0xa1b2_c3d4 => Request::RestartWithCommand,
+        0x89ab_cdef => Request::CtrlAltDel(true),
+        0 => Request::CtrlAltDel(false),
+        0x4558_4543 | 0xd000_fce2 => return Err(95), // kexec and hibernation
         _ => return Err(22),
-    }
+    };
     // Existing nested restart/status translation is unsupported. In particular,
     // its PID 1 may never shut down the containing userspace Linux instance.
     if nested {
         return Err(95);
     }
-    Ok(())
+    Ok(action)
+}
+
+/// The Hosted session implements terminal stop only.
+pub fn validate(can_boot: bool, nested: bool, args: [u64; 6]) -> Result<(), u32> {
+    match request(can_boot, nested, args)? {
+        Request::Halt | Request::PowerOff => Ok(()),
+        _ => Err(95),
+    }
+}
+
+#[test]
+fn guest_power_decodes_only_authorized_instance_actions() {
+    for (cmd, expected) in [
+        (0xcdef_0123, Ok(Request::Halt)),
+        (0x4321_fedc, Ok(Request::PowerOff)),
+        (0x0123_4567, Ok(Request::Restart)),
+        (0xa1b2_c3d4, Ok(Request::RestartWithCommand)),
+        (0x89ab_cdef, Ok(Request::CtrlAltDel(true))),
+        (0, Ok(Request::CtrlAltDel(false))),
+        (0x4558_4543, Err(95)),
+        (0xd000_fce2, Err(95)),
+        (1, Err(22)),
+    ] {
+        let args = [0xfee1_dead, 0x2812_1969, cmd | (1u64 << 40), u64::MAX, 0, 0];
+        assert_eq!(request(true, false, args), expected);
+        assert_eq!(request(false, false, args), Err(1));
+        assert_eq!(
+            request(true, true, args),
+            Err(if cmd == 1 { 22 } else { 95 })
+        );
+    }
 }
 
 #[cfg(test)]

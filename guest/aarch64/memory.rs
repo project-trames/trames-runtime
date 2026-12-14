@@ -316,6 +316,22 @@ pub fn read(va: u64, bytes: &mut [u8]) -> Result<(), u32> {
     })
 }
 
+/// Returns the byte count before NUL, or the full capacity if truncated.
+/// Never touch the page after a terminator.
+pub fn read_string(at: u64, out: &mut [u8]) -> Result<usize, u32> {
+    let mut done = 0;
+    while done < out.len() {
+        let addr = at.checked_add(done as u64).ok_or(14u32)?;
+        let n = 128.min(out.len() - done).min(4096 - (addr as usize & 4095));
+        read(addr, &mut out[done..done + n])?;
+        if let Some(end) = out[done..done + n].iter().position(|&b| b == 0) {
+            return Ok(done + end);
+        }
+        done += n;
+    }
+    Ok(done)
+}
+
 pub fn check_read(va: u64, len: usize) -> Result<(), u32> {
     transfer(va, len, Access::Read, |_, _, _| {})
 }

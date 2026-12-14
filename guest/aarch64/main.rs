@@ -18,6 +18,7 @@ mod exec;
 mod files;
 mod irq;
 mod memory;
+mod power;
 mod process;
 #[path = "../common/root.rs"]
 mod root;
@@ -168,6 +169,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
     }
     let result = match number {
         172 | 178 => Ok(u64::from(schedule::current().query(number).unwrap())),
+        142 if exec::enabled() => power::reboot(args),
         154..=157 if exec::enabled() => schedule::family::job(number, args),
         173 => Ok(schedule::family::parent()),
         n if trames_kernel::credentials::credential_entry(n, args) && exec::enabled() => {
@@ -350,13 +352,17 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
 }
 
 fn finish_group(status: u64) -> ! {
+    finish_instance(0x4d350000 | status as u32 & 255)
+}
+
+fn finish_instance(code: u32) -> ! {
     if exec::enabled() {
         memory::release_files();
         files::release()
     }
     schedule::release_group();
     arena::report();
-    finish(0x4d350000 | status as u32 & 255)
+    finish(code)
 }
 
 fn finish(code: u32) -> ! {

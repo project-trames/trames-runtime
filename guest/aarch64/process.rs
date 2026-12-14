@@ -67,20 +67,16 @@ impl trames_kernel::files::permission::Subject for Subject<'_> {
     }
 }
 
+pub fn has_cap(cap: u32) -> bool {
+    schedule::with_state(|task| task.ids.get_or_insert_with(Default::default).has_cap(cap))
+}
+
 pub fn sys_admin() -> bool {
-    schedule::with_state(|task| {
-        task.ids
-            .get_or_insert_with(Default::default)
-            .has_cap(trames_kernel::credentials::capabilities::SYS_ADMIN)
-    })
+    has_cap(trames_kernel::credentials::capabilities::SYS_ADMIN)
 }
 
 pub fn wake_alarm() -> bool {
-    schedule::with_state(|task| {
-        task.ids
-            .get_or_insert_with(Default::default)
-            .has_cap(trames_kernel::credentials::capabilities::WAKE_ALARM)
-    })
+    has_cap(trames_kernel::credentials::capabilities::WAKE_ALARM)
 }
 
 mod uts;
