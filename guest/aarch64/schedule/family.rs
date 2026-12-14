@@ -4,6 +4,10 @@
 use super::*;
 use crate::{files, process};
 use alloc::{rc::Rc, sync::Arc};
+mod groups;
+use groups::recipient;
+pub(super) use groups::{exit_status, hold, join, leave, pid, task_pid};
+pub use groups::{members, terminate};
 pub(super) mod pidfd;
 pub use pidfd::{getfd as pidfd_getfd, open as pidfd_open};
 use trames_kernel::{
@@ -17,19 +21,18 @@ use trames_kernel::{
 
 struct Child {
     pidfd: Option<Rc<files::pidfd::Target>>,
-    task: Key,
     session: u32,
     execed: bool,
     child_tid: Option<u64>,
-    borrowed: Option<usize>,
+    borrowed: Option<(usize, Key)>,
     record: Record,
-    parent: Key,
+    parent: u32,
     uid: u32,
 }
 struct Family {
     threads: [Option<Rc<files::pidfd::Target>>; TASKS],
     children: [Option<Child>; TASKS],
-    waiting: [Option<Call<Key>>; memory::BANKS],
+    waiting: [Option<Call<Key>>; TASKS],
 }
 struct Single(RefCell<Family>);
 // SAFETY: used only on CPU 0 in the single-CPU dynamic profile. All
@@ -38,7 +41,7 @@ unsafe impl Sync for Single {}
 static FAMILY: Single = Single(RefCell::new(Family {
     threads: [const { None }; TASKS],
     children: [const { None }; TASKS],
-    waiting: [const { None }; memory::BANKS],
+    waiting: [const { None }; TASKS],
 }));
 
 fn count(index: usize) {
@@ -65,25 +68,17 @@ pub fn parent() -> u64 {
         .children
         .iter()
         .flatten()
-        .find(|c| c.record.id == active().tid)
+        .find(|c| c.record.id == current().tgid)
         .unwrap();
-    child.parent.tid.into()
+    child.parent.into()
 }
 
-pub fn has_children() -> bool {
-    FAMILY.0.borrow().children.iter().any(Option::is_some)
+pub fn exiting() -> bool {
+    exit_status().is_some()
 }
 
-// Keep the shared-VM thread and private process profiles disjoint.
-// Slot zero is reserved for the initial process in the latter.
 pub fn isolated() -> bool {
-    if has_children() {
-        return true;
-    }
-    active() == Key::INITIAL
-        && smp::lock(&QUEUE)
-            .as_ref()
-            .is_none_or(|run| run.queue.free == (1 << TASKS) - 2)
+    members().is_power_of_two()
 }
 
 pub fn create(
@@ -107,9 +102,7 @@ pub fn create(
         return Err(38);
     }
     let birth = pidfd::Birth::prepare(plan.pidfd)?;
-    if !isolated() {
-        return Err(11);
-    }
+    let bank = groups::vacant()?;
     files::check_fork()?;
     let domain = files::group_admit(request.cgroup)?;
     let (group, session) = ids();
@@ -122,40 +115,37 @@ pub fn create(
     let task = {
         let mut owner = smp::lock(&QUEUE);
         let q = &mut owner.get_or_insert_with(Run::default).queue;
-        if q.free.trailing_zeros() as usize >= memory::BANKS {
-            return Err(11);
-        }
         q.reserve().ok_or(11u32)?
     };
-    let borrowed = plan.vfork.then(memory::owner_id);
+    groups::begin(bank, task);
+    let borrowed = plan.vfork.then(|| (memory::owner_id(), active()));
     if !plan.share_vm {
-        memory::fork(task.slot);
+        memory::fork(bank);
     }
     if let Some(address) = plan.parent_tid {
         memory::store_tid(address, task.tid);
     }
-    files::fork(task.slot, task.tid, domain);
+    files::fork(bank, task.slot, task.tid, domain);
     let state = process::fork(plan.share_vm, plan.clear_sighand);
     {
         let mut slot = SLOTS[task.slot].0.borrow_mut();
-        slot.bank = task.slot;
+        slot.bank = bank;
         slot.addresses = Some(ThreadAddresses::new(plan.clear_tid));
         slot.state = Some(state);
     }
     let mut next = *frame;
     plan.start.apply(&mut next);
     let Saved(task) = save(task, next, image);
-    let parent = active();
+    let parent = current();
     let owner = Arc::new(Parentage::default());
     owner.set_parent_thread(parent.tid);
     *child = Some(Child {
         pidfd: None,
-        task,
         session,
         execed: false,
         child_tid: plan.child_tid,
         borrowed,
-        parent,
+        parent: parent.tgid,
         uid: 0,
         record: Record {
             id: task.tid,
@@ -179,15 +169,15 @@ pub fn create(
     Ok((task.tid.into(), plan.vfork))
 }
 
-pub(super) fn exit(task: Key, status: u64, failure: bool) {
+pub(super) fn exit(pid: u32, status: u64, failure: bool) {
     let mut family = FAMILY.0.borrow_mut();
 
     for item in &mut family.children {
         let Some(child) = item else { continue };
-        if child.record.id == task.tid {
-            let parent = child.parent;
-            if child.borrowed.take().is_some() {
-                wake_parent(parent);
+        if child.record.id == pid {
+            let parent = recipient(child.parent, 17).unwrap();
+            if let Some((_, caller)) = child.borrowed.take() {
+                wake_parent(caller);
             }
             child.uid = process::ids()[0];
             let (auto, wake) = SLOTS[parent.slot]
@@ -196,12 +186,7 @@ pub(super) fn exit(task: Key, status: u64, failure: bool) {
                 .state
                 .as_mut()
                 .unwrap()
-                .notice(
-                    task.tid,
-                    child.uid,
-                    status as u8,
-                    if failure { 2 } else { 1 },
-                );
+                .notice(pid, child.uid, status as u8, if failure { 2 } else { 1 });
             child.record.finish(
                 if failure {
                     status as i32
@@ -217,34 +202,44 @@ pub(super) fn exit(task: Key, status: u64, failure: bool) {
             if child.record.reaped {
                 *item = None
             }
-        } else if child.parent == task {
-            child.record.transfer_owner(task.tid, 1);
-            child.parent = Key::INITIAL;
+        } else if child.parent == pid {
+            if let Some(owner) = &child.record.owner {
+                owner.set_parent_thread(recipient(1, 0).unwrap().tid);
+            }
+            child.parent = 1;
         }
     }
-    for call in family.waiting.iter().flatten() {
-        let (request, Some(parent)) = call.waiting().unwrap() else {
-            unreachable!()
-        };
-        let group = family.ids(parent.tid).unwrap().0;
-        let mut matches = family
-            .children
-            .iter()
-            .flatten()
-            .filter(|child| {
-                child.parent == *parent && request.matches(&child.record, |id| id, group)
-            })
-            .peekable();
-        if matches.peek().is_some()
-            && !matches.any(|child| request.event_code(&child.record).is_some())
-        {
-            continue;
-        }
-        // Recheck matching and copy out only once the parent's mappings
-        // have been restored. Several exits may precede that selection.
-        wake_parent(*parent)
-    }
+    family.wake_waiters();
+    drop(family);
     files::release_context();
+}
+
+impl Family {
+    fn wake_waiters(&self) {
+        for call in self.waiting.iter().flatten() {
+            let (request, Some(parent)) = call.waiting().unwrap() else {
+                unreachable!()
+            };
+            let pid = task_pid(parent.slot);
+            let group = self.ids(pid).unwrap().0;
+            let mut matches = self
+                .children
+                .iter()
+                .flatten()
+                .filter(|child| {
+                    child.parent == pid && request.matches(&child.record, |id| id, group)
+                })
+                .peekable();
+            if matches.peek().is_some()
+                && !matches.any(|child| request.event_code(&child.record).is_some())
+            {
+                continue;
+            }
+            // Recheck matching and copy out only once the parent's mappings
+            // have been restored. Several exits may precede that selection.
+            wake_parent(*parent)
+        }
+    }
 }
 
 fn wake_parent(parent: Key) {
@@ -257,11 +252,12 @@ fn wake_parent(parent: Key) {
 
 fn selected(parent: &Key, request: Wait) -> Option<Output> {
     let mut family = FAMILY.0.borrow_mut();
-    let group = family.ids(parent.tid).unwrap().0;
+    let pid = task_pid(parent.slot);
+    let group = family.ids(pid).unwrap().0;
     let mut found = false;
     for item in &mut family.children {
         let Some(child) = item else { continue };
-        if child.parent != *parent || !request.matches(&child.record, |id| id, group) {
+        if child.parent != pid || !request.matches(&child.record, |id| id, group) {
             continue;
         }
         found = true;
@@ -313,18 +309,22 @@ pub fn wait(number: u32, args: [u64; 6]) -> Option<Result<u64, u32>> {
     )
 }
 
-pub(super) fn restore(task: Key, id: usize, next: &mut Frame) {
+pub(super) fn restore(task: Key, id: usize) {
     let (owner, tid_address) = if id == 0 {
         (id, None)
     } else {
+        let pid = pid(id);
         let mut f = FAMILY.0.borrow_mut();
         let child = f
             .children
             .iter_mut()
             .flatten()
-            .find(|c| c.task == task)
+            .find(|c| c.record.id == pid)
             .unwrap();
-        (child.borrowed.unwrap_or(id), child.child_tid.take())
+        (
+            child.borrowed.map_or(id, |(owner, _)| owner),
+            child.child_tid.take(),
+        )
     };
     files::activate(id, task.slot);
     if id != memory::bank() {
@@ -334,27 +334,35 @@ pub(super) fn restore(task: Key, id: usize, next: &mut Frame) {
     if let Some(at) = tid_address {
         memory::store_tid(at, task.tid);
     }
-    if id == task.slot {
-        let pending = FAMILY.0.borrow_mut().waiting[id].take();
-        if let Some(call) = pending {
-            // An interrupt can race a matching child. Prefer an available
-            // event. Otherwise restart or report EINTR to the parent.
-            if let Some(result) = progress(call) {
-                next.x[0] = result.unwrap_or_else(|e| 0u64.wrapping_sub(e.into()));
+}
+pub(super) fn cancel_wait() {
+    FAMILY.0.borrow_mut().waiting[active().slot] = None;
+}
+pub(super) fn resume_wait(next: &mut Frame) -> bool {
+    let id = active().slot;
+    let pending = FAMILY.0.borrow_mut().waiting[id].take();
+    if let Some(call) = pending {
+        // An interrupt can race a matching child. Prefer an available
+        // event. Otherwise restart or report EINTR to the parent.
+        if let Some(result) = progress(call) {
+            next.x[0] = result.unwrap_or_else(|e| 0u64.wrapping_sub(e.into()));
+        } else {
+            if !process::interruptible() {
+                return false;
+            }
+            let mut pending = FAMILY.0.borrow_mut().waiting[id].take().unwrap();
+            if process::restart() {
+                next.pc -= 4;
             } else {
-                let mut pending = FAMILY.0.borrow_mut().waiting[id].take().unwrap();
-                if process::restart() {
-                    next.pc -= 4;
-                } else {
-                    next.x[0] = match pending.interrupt(&mut process::User) {
-                        Ok(value) => value,
-                        Err(Failure::Error(e)) => 0u64.wrapping_sub(e.into()),
-                        Err(Failure::Page(never)) => match never {},
-                    };
-                }
+                next.x[0] = match pending.interrupt(&mut process::User) {
+                    Ok(value) => value,
+                    Err(Failure::Error(e)) => 0u64.wrapping_sub(e.into()),
+                    Err(Failure::Page(never)) => match never {},
+                };
             }
         }
     }
+    true
 }
 
 pub fn exec() {
@@ -364,10 +372,10 @@ pub fn exec() {
         .children
         .iter_mut()
         .flatten()
-        .find(|c| c.task == active())
+        .find(|c| c.record.id == current().tgid)
     {
-        if child.borrowed.take().is_some() {
-            wake_parent(child.parent);
+        if let Some((_, caller)) = child.borrowed.take() {
+            wake_parent(caller);
             irq::competing();
         }
         child.execed = true;
@@ -387,7 +395,7 @@ impl Family {
         self.children
             .iter()
             .flatten()
-            .find(|c| c.task.tid == pid)
+            .find(|c| c.record.id == pid)
             .map(|c| (c.record.group, c.session))
     }
     fn exists(&self, group: u32, session: Option<u32>) -> bool {
@@ -420,7 +428,7 @@ pub fn background_signal(terminal: u32, foreground: u32, number: u32) -> Result<
         !c.record.exited
             && c.record.group == group
             && family
-                .ids(c.parent.tid)
+                .ids(c.parent)
                 .is_some_and(|(g, s)| g != group && s == session)
     });
     drop(family);
@@ -462,8 +470,8 @@ pub fn job(number: u32, a: [u64; 6]) -> Result<u64, u32> {
         .children
         .iter()
         .flatten()
-        .find(|c| c.task.tid == change.target)
-        .map_or((0, false), |c| (c.parent.tid, c.execed));
+        .find(|c| c.record.id == change.target)
+        .map_or((0, false), |c| (c.parent, c.execed));
     let membership = change.resolve(
         f.ids(caller).unwrap(),
         parent,
@@ -476,7 +484,7 @@ pub fn job(number: u32, a: [u64; 6]) -> Result<u64, u32> {
         .children
         .iter_mut()
         .flatten()
-        .find(|c| c.task.tid == change.target)
+        .find(|c| c.record.id == change.target)
         .unwrap();
     child.record.group = membership.group;
     child.session = membership.session;

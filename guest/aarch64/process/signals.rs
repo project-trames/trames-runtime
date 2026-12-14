@@ -155,7 +155,7 @@ pub fn restart() -> bool {
 }
 
 pub fn interruptible() -> bool {
-    schedule::with_state(|task| task.ready())
+    schedule::family::exiting() || schedule::with_state(|task| task.ready())
 }
 pub fn poll_mask(mask: u64) -> u64 {
     schedule::with_state(|task| core::mem::replace(&mut task.mask, mask))

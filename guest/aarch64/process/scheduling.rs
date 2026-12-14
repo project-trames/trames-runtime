@@ -4,22 +4,26 @@
 use super::*;
 use trames_kernel::{
     credentials::capabilities::SYS_NICE,
-    scheduling::{affinity, priority_bound, Authority, FairAttr, Import, Input, FAIR_QUANTUM_NS},
+    scheduling::{affinity, priority_bound, Authority, FairAttr, Import, Input},
 };
 
 impl State {
+    // Dynamic EL0 tasks can switch between separate page tables. Use
+    // a 2 ms base slice under contention to amortize translation teardown.
+    // A newly runnable peer still triggers the short first preemption.
+    pub(crate) const USER_SLICE_NS: u64 = 2_000_000;
     // The ready queue rotates in FIFO order. Vary the budget of the
     // selected task under contention, keeping both ends bounded. IDLE
     // receives less time than even the lowest-priority normal task.
     pub(crate) fn slice_ns(&self) -> u64 {
         if self.scheduling.policy() == 5 {
-            return FAIR_QUANTUM_NS / 8;
+            return Self::USER_SLICE_NS / 8;
         }
         let nice = self.scheduling.nice();
         if nice >= 0 {
-            FAIR_QUANTUM_NS * 4 / (4 + nice as u64)
+            Self::USER_SLICE_NS * 4 / (4 + nice as u64)
         } else {
-            FAIR_QUANTUM_NS * (4 + nice.unsigned_abs() as u64) / 4
+            Self::USER_SLICE_NS * (4 + nice.unsigned_abs() as u64) / 4
         }
     }
 }

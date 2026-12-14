@@ -16,15 +16,15 @@ use trames_kernel::files::{
 pub(super) struct Pipe {
     pub(super) attributes: metadata::Local,
     data: PipeData,
-    readers: u16,
-    writers: u16,
-    poll: u16,
+    readers: u32,
+    writers: u32,
+    poll: u32,
 }
 impl Pipe {
-    pub fn subscribe(&mut self, bit: u16) {
+    pub fn subscribe(&mut self, bit: u32) {
         self.poll |= bit
     }
-    pub fn unsubscribe(&mut self, bit: u16) {
+    pub fn unsubscribe(&mut self, bit: u32) {
         self.poll &= !bit
     }
     fn wake(&self, readers: bool) {
@@ -176,7 +176,7 @@ impl Io {
         };
         buffers.pending(root, count, end.reader)
     }
-    pub(super) fn pipe_progress(&mut self, root: &Root, bit: u16) -> Option<ResultCode> {
+    pub(super) fn pipe_progress(&mut self, root: &Root, bit: u32) -> Option<ResultCode> {
         let end = self.open.end();
         let mut pipe = end.pipe.borrow_mut();
         let data = &mut pipe.data;

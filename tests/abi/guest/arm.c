@@ -518,9 +518,14 @@ int main(int argc, char **argv) {
     gic = launch || elastic || (argc == 3 && (!strcmp(argv[2], "--gic") || !strcmp(argv[2], "--smp-gic")));
     inject = argc == 3 && !strcmp(argv[2], "--pause");
     if (argc != 2 && !inject && !pair && !gic) return 2;
-    // A real foreground PTY has an operator. Preserve the short
-    // watchdog on every automated launch (including piped --tty).
-    alarm(tty && isatty(STDIN_FILENO) && isatty(output) ? 300 : 5);
+    // The service probe boots three Node processes and reads the full
+    // workbench over a guest socket. Keep the default short watchdog.
+    unsigned watchdog = 5;
+#ifdef GUEST_STORE
+    const char *service = getenv("TRAMES_GUEST_SERVICE_TEST");
+    if (writable && !tty && service && !strcmp(service, "1")) watchdog = 30;
+#endif
+    alarm(tty && isatty(STDIN_FILENO) && isatty(output) ? 300 : watchdog);
     FILE *file = fopen(argv[1], "rb");
     if (!file) return 2;
     if (launch) {

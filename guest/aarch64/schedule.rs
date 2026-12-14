@@ -52,7 +52,7 @@ struct Io {
 
 struct Run {
     io: Io,
-    file_waiters: u16,
+    file_waiters: u32,
     alarms: [Option<Alarm>; TASKS],
     queue: Queue,
     sleeping: [bool; 2],
@@ -216,7 +216,7 @@ pub(crate) fn statistics() -> (usize, usize, u32) {
 }
 pub fn current() -> TaskIds {
     TaskIds {
-        tgid: if memory::bank() == 0 { 1 } else { active().tid },
+        tgid: family::pid(memory::bank()),
         tid: active().tid,
     }
 }
@@ -247,9 +247,6 @@ fn spawn_thread(
     frame: &Frame,
     image: *const Vectors,
 ) -> Result<u64, u32> {
-    if super::exec::enabled() && family::has_children() {
-        return Err(11);
-    }
     let birth = family::pidfd::Birth::prepare(plan.pidfd)?;
     let domain = if super::exec::enabled() {
         super::files::group_admit(None)?
@@ -265,6 +262,7 @@ fn spawn_thread(
         memory::store_tid(address, task.tid);
     }
     if super::exec::enabled() {
+        family::join(task);
         super::files::inherit(task.slot, task.tid, domain);
         if let Some(birth) = birth {
             birth.thread(task)
@@ -274,6 +272,7 @@ fn spawn_thread(
     plan.start.apply(&mut child);
     {
         let mut slot = SLOTS[task.slot].0.borrow_mut();
+        slot.bank = memory::bank();
         slot.addresses = Some(ThreadAddresses::new(plan.clear_tid));
         slot.state = Some(with_state(|parent| parent.child(true)));
     }
@@ -303,19 +302,22 @@ pub fn set_tid_address(address: u64) -> u64 {
     u64::from(task.tid)
 }
 
-fn retire(task: Key, status: u64, failure: bool) {
+fn retire(task: Key, status: u64) {
     if super::exec::enabled() {
         release_robust();
     }
-    if memory::bank() != 0 {
-        if super::exec::enabled() {
-            super::files::pty::retire(task.tid);
-        }
-        family::exit(task, status, failure)
-    } else if super::exec::enabled() {
-        family::pidfd::retire(task)
-    }
+    let mut last = false;
     if super::exec::enabled() {
+        family::cancel_wait();
+        family::pidfd::retire(task);
+        if let Some((code, fatal)) = family::leave(task, status) {
+            if memory::bank() != 0 {
+                let pid = current().tgid;
+                super::files::pty::retire(pid);
+                family::exit(pid, code, fatal);
+                last = true;
+            }
+        }
         super::files::leave(task.slot);
     }
     {
@@ -344,7 +346,7 @@ fn retire(task: Key, status: u64, failure: bool) {
     if address != 0 && memory::store_tid(address, 0) {
         wake(key(address, false).unwrap(), 1, u32::MAX);
     }
-    if memory::bank() != 0 {
+    if last {
         memory::retire_files();
     }
     record(4);
@@ -526,7 +528,7 @@ pub fn slot() -> usize {
     active().slot
 }
 pub fn park_files() {
-    let bit = 1u16 << slot();
+    let bit = 1u32 << slot();
     let mut owner = smp::lock(&QUEUE);
     let run = owner.get_or_insert_with(Run::default);
     assert_eq!(run.file_waiters & bit, 0);
@@ -535,7 +537,7 @@ pub fn park_files() {
 
 // Single CPU, no IRQ or handoff between subscribing and parking.
 // A timeout and multiple endpoints may all try to wake the same slot.
-pub fn wake_files(mask: u16) {
+pub fn wake_files(mask: u32) {
     if mask == 0 {
         return;
     }
@@ -686,7 +688,7 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut Vector
             unreachable!()
         }
         Action::Exit => {
-            retire(old, frame.x[0], false);
+            retire(old, frame.x[0]);
             None
         }
         Action::Yield | Action::Slice => Some(Departure::Yield(save(old, *frame, _image))),
@@ -705,6 +707,13 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut Vector
 fn signals(frame: &mut Frame, image: *mut Vectors, mut restore: bool) {
     loop {
         use super::files::Resumed;
+        if family::hold() || !family::exiting() && !family::resume_wait(frame) {
+            irq::stop();
+            let parked = save(active(), *frame, image);
+            select(Some(Departure::Park(parked)), false, frame, image);
+            restore = false;
+            continue;
+        }
         match super::files::resume(frame) {
             Resumed::Ready => (),
             Resumed::Exec(start) => {
@@ -720,6 +729,13 @@ fn signals(frame: &mut Frame, image: *mut Vectors, mut restore: bool) {
                 continue;
             }
         }
+        if let Some((code, _)) = family::exit_status() {
+            irq::stop();
+            retire(active(), code);
+            select(None, true, frame, image);
+            restore = false;
+            continue;
+        }
         let Err(signal) = super::process::boundary(frame, image, restore) else {
             return;
         };
@@ -729,6 +745,7 @@ fn signals(frame: &mut Frame, image: *mut Vectors, mut restore: bool) {
             }
             irq::stop();
             family::stop(signal);
+            assert!(family::hold());
             let saved = save(active(), *frame, image);
             select(Some(Departure::Park(saved)), false, frame, image);
             restore = false;
@@ -740,7 +757,8 @@ fn signals(frame: &mut Frame, image: *mut Vectors, mut restore: bool) {
             finish_group(128 + signal as u64)
         }
         irq::stop();
-        retire(active(), signal as u64, true);
+        family::terminate(signal as u64, true);
+        retire(active(), signal as u64);
         select(None, true, frame, image);
         restore = false;
     }
@@ -826,7 +844,7 @@ extern "C" fn enter_peer(frame: *mut Frame, image: *mut Vectors, restore: usize)
             if compete {
                 irq::competing();
             }
-            return restore_task(task, None, frame, image, false);
+            return restore_task(task, None, frame, image, false, false);
         }
     }
     // Idle resumes at selection, never on the saved EL1 stack.
@@ -839,7 +857,7 @@ fn select(
     frame: *mut Frame,
     _image: *mut Vectors,
 ) {
-    let (task, result) = loop {
+    let (task, result, compete) = loop {
         let mut owner = smp::lock(&QUEUE);
         let run = owner.get_or_insert_with(Run::default);
         run.sleeping[smp::cpu()] = false;
@@ -866,20 +884,10 @@ fn select(
             if kick {
                 smp::notify();
             }
-            if compete {
-                // The selected slot is ours and the queue guard is gone.
-                // The outgoing task remains ACTIVE until restore_task.
-                if super::exec::enabled() {
-                    let ns = SLOTS[task.slot].0.borrow().state.as_ref().map_or(
-                        trames_kernel::scheduling::FAIR_QUANTUM_NS,
-                        super::process::State::slice_ns,
-                    );
-                    irq::competing_for(ns);
-                } else {
-                    irq::competing();
-                }
+            if compete && !super::exec::enabled() {
+                irq::competing();
             }
-            break (task, result);
+            break (task, result, compete);
         }
         if !run.finished
             && run.retiring == 0
@@ -916,7 +924,7 @@ fn select(
             smp::sleep();
         }
     };
-    restore_task(task, result, frame, _image, true);
+    restore_task(task, result, frame, _image, true, compete);
 }
 
 fn restore_task(
@@ -925,6 +933,7 @@ fn restore_task(
     frame: *mut Frame,
     _image: *mut Vectors,
     transfer: bool,
+    compete: bool,
 ) {
     let mut slot = SLOTS[task.slot].0.borrow_mut();
     let (tid, mut next, source) = slot.saved.take().unwrap();
@@ -946,7 +955,7 @@ fn restore_task(
         let bank = slot.bank;
         let remaining = slot.remaining.take();
         drop(slot);
-        family::restore(task, bank, &mut next);
+        family::restore(task, bank);
         if let Some(ticks) = remaining {
             let addr = match next.x[8] as u32 {
                 101 => next.x[1],
@@ -964,6 +973,16 @@ fn restore_task(
             }
         }
         slot = SLOTS[task.slot].0.borrow_mut();
+        // Replacing the active user mappings can itself take longer
+        // than a slice on nested KVM. Start charging the incoming task
+        // only once it can actually use its address space.
+        if compete {
+            let ns = slot.state.as_ref().map_or(
+                super::process::State::USER_SLICE_NS,
+                super::process::State::slice_ns,
+            );
+            irq::competing_for(ns);
+        }
     }
     unsafe { frame.write(next) }
     if source != usize::MAX && source != smp::cpu() {

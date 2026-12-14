@@ -319,8 +319,13 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         63 => memory::input(args),
         64 => memory::write(args),
         66 => memory::writev(args),
-        93 | 94 if memory::bank() != 0 => return Action::Exit,
-        93 if exec::enabled() && schedule::family::has_children() => finish_group(args[0]),
+        94 if memory::bank() != 0 => {
+            schedule::family::terminate(args[0], false);
+            return Action::Exit;
+        }
+        93 if exec::enabled() && memory::bank() == 0 && schedule::family::isolated() => {
+            finish_group(args[0])
+        }
         93 => return Action::Exit,
         94 => finish_group(args[0]),
         _ => Err(38),

@@ -20,17 +20,21 @@ use trames_kernel::{
 
 #[derive(Default)]
 pub(super) struct Notify {
-    bits: Cell<u16>,
+    bits: Cell<u32>,
     generation: Cell<u64>,
 }
 impl Notify {
     pub fn epoch(&self) -> u64 {
         self.generation.get()
     }
-    pub fn add(&self, bit: u16) {
+    pub fn wake_group(&self) {
+        self.generation.set(self.epoch().wrapping_add(1));
+        schedule::wake_files(self.bits.get() & schedule::family::members());
+    }
+    pub fn add(&self, bit: u32) {
         self.bits.set(self.bits.get() | bit)
     }
-    pub fn remove(&self, bit: u16) {
+    pub fn remove(&self, bit: u32) {
         self.bits.set(self.bits.get() & !bit)
     }
     pub fn wake(&self) {
@@ -62,7 +66,7 @@ impl Drop for Counter {
     }
 }
 impl Io {
-    pub(super) fn counter(&mut self, root: &Root, bit: u16) -> Progress {
+    pub(super) fn counter(&mut self, root: &Root, bit: u32) -> Progress {
         let Object::Event(c) = &self.open.object else {
             unreachable!()
         };
@@ -126,7 +130,7 @@ pub(super) struct Sources {
     earliest: Option<u64>,
 }
 impl Sources {
-    pub fn clear(&mut self, files: &Files, bit: u16) {
+    pub fn clear(&mut self, files: &Files, bit: u32) {
         self.exhausted = false;
         self.earliest = None;
         if core::mem::take(&mut self.inbox) {
@@ -150,7 +154,7 @@ impl Sources {
     pub(super) fn signals(&mut self) {
         self.inbox = true
     }
-    pub fn subscribe(&mut self, files: &Files, bit: u16, timeout: Option<u64>) {
+    pub fn subscribe(&mut self, files: &Files, bit: u32, timeout: Option<u64>) {
         // The scheduler owns one alarm per task. A timerfd wake triggers
         // a fresh scan, never an early timeout of the enclosing wait.
         self.timer(timeout);
@@ -483,7 +487,7 @@ impl Wait {
             mask: super::poll::WaitMask::new(mask),
         })
     }
-    pub fn progress(&mut self, files: &Files, bit: u16) -> Progress {
+    pub fn progress(&mut self, files: &Files, bit: u32) -> Progress {
         self.sources.clear(files, bit);
         if let Err(e) = self.mask.begin() {
             return Progress::Ready(self.mask.finish(Err(e)));

@@ -158,7 +158,7 @@ impl End {
         p.notify.wake();
         Progress::Ready(Ok(copied as u64))
     }
-    pub(in crate::files) fn progress(&self, io: &mut Io, root: &Root, bit: u16) -> Progress {
+    pub(in crate::files) fn progress(&self, io: &mut Io, root: &Root, bit: u32) -> Progress {
         self.pair.notify.remove(bit);
         let result = match &mut io.source {
             Source::User(b) => self.transfer(b, io.read, root),

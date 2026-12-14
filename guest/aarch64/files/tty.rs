@@ -28,7 +28,7 @@ pub fn interactive() -> bool {
 pub(super) struct Device {
     pub id: usize,
     line: Terminal,
-    waiters: Cell<u16>,
+    waiters: Cell<u32>,
     granted: bool,
 }
 
@@ -110,10 +110,10 @@ impl Device {
             bell(crate::ENDPOINT + 0x28);
         }
     }
-    pub fn subscribe(&self, bit: u16) {
+    pub fn subscribe(&self, bit: u32) {
         self.waiters.set(self.waiters.get() | bit);
     }
-    pub fn unsubscribe(&self, bit: u16) {
+    pub fn unsubscribe(&self, bit: u32) {
         self.waiters.set(self.waiters.get() & !bit);
     }
     pub fn events(&self, requested: u16) -> u16 {
@@ -197,7 +197,7 @@ impl Device {
             Progress::Ready(self.send(&buf[..copied]))
         }
     }
-    pub fn progress(&mut self, io: &mut Io, root: &Root, bit: u16) -> Progress {
+    pub fn progress(&mut self, io: &mut Io, root: &Root, bit: u32) -> Progress {
         self.unsubscribe(bit);
         let result = match &mut io.source {
             Source::User(buffers) => self.transfer(buffers, io.read, root),

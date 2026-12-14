@@ -170,7 +170,7 @@ impl Files {
 
     pub(super) fn drive(&mut self, mut call: Call) -> Outcome {
         let slot = schedule::slot();
-        let bit = 1u16 << slot;
+        let bit = 1u32 << slot;
         if let Call::Vectors {
             ref open,
             read,

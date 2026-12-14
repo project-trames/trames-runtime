@@ -13,7 +13,7 @@ const CLOEXEC: u32 = 4;
 pub(super) struct Tables {
     active: usize,
     owner: [usize; TASKS],
-    members: [u16; TASKS],
+    members: [u32; TASKS],
     entries: [Option<Box<Table<Slot>>>; TASKS],
 }
 impl Tables {

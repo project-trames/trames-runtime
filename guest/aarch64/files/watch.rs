@@ -190,12 +190,9 @@ impl Files {
                         return Err(22);
                     };
                     set.set(mask);
-                    // Linux notifies the updating sighand. In the private
-                    // process profile no other task shares this sighand.
-                    // A fork peer sees the new mask on its next inbox wake.
-                    if !schedule::family::has_children() {
-                        notify.wake();
-                    }
+                    // The shared description may also be visible after fork.
+                    // Wake only subscribers in the updating thread group.
+                    notify.wake_group();
                     return Ok(fd.into());
                 }
                 (Kind::Signal(Cell::new(mask)), flags)
@@ -251,7 +248,7 @@ impl Files {
 }
 
 impl Io {
-    pub(super) fn watch(&mut self, root: &Root, bit: u16) -> Progress {
+    pub(super) fn watch(&mut self, root: &Root, bit: u32) -> Progress {
         let Object::Watch(w) = &self.open.object else {
             unreachable!()
         };

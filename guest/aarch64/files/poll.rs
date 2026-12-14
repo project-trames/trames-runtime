@@ -195,7 +195,7 @@ impl Poll {
             mask: WaitMask::new(mask),
         })
     }
-    pub fn progress(&mut self, files: &Files, bit: u16) -> Progress {
+    pub fn progress(&mut self, files: &Files, bit: u32) -> Progress {
         self.sources.clear(files, bit);
         if let Err(e) = self.mask.begin() {
             return Progress::Ready(self.mask.finish(Err(e)));

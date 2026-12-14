@@ -232,11 +232,11 @@ pub fn group_admit(fd: Option<u32>) -> Result<usize, u32> {
     };
     files.root.group_admit(crate::schedule::slot(), target)
 }
-pub fn fork(id: usize, tid: u32, group: usize) {
+pub fn fork(id: usize, task: usize, tid: u32, group: usize) {
     let mut owner = FILES.0.borrow_mut();
     let files = owner.as_mut().unwrap();
-    files.root.group_birth(group, id, tid, tid);
-    files.table.inherit(id, false);
+    files.root.group_birth(group, task, tid, tid);
+    files.table.inherit(task, false);
     files.inactive[id] = Some(Context {
         cwd: files.cwd,
         cwd_pin: files.cwd_pin.clone(),

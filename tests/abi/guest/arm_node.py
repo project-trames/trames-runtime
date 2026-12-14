@@ -22,6 +22,9 @@ CASES = {
     'event-loop': (['-e', "setTimeout(()=>console.log('tick'),1)"], b'tick\n'),
     'worker': (['-e', "require('fs').stat('/tmp',(e,b)=>{if(e)throw e;console.log(b.isDirectory())})"],
                b'true\n'),
+    'spawn': (['-e', "const c=require('node:child_process').spawnSync(process.execPath,['--version']);"
+               "if(c.error)throw c.error;if(c.status!==0||c.stderr.length)throw Error(c.stderr);"
+               "process.stdout.write(c.stdout)"], b'v24.21.0\n'),
     'thread': (['-e', "const {Worker}=require('worker_threads');"
                 "const w=new Worker(\"require('worker_threads').parentPort.postMessage(42)\",{eval:true});"
                 "w.on('message',m=>console.log(m))"], b'42\n'),

@@ -7,7 +7,10 @@ use trames_kernel::{
     identity::Ids,
 };
 
+#[cfg(target_arch = "x86_64")]
 pub const TASKS: usize = 16;
+#[cfg(target_arch = "aarch64")]
+pub const TASKS: usize = 32;
 
 // The monotonic TID distinguishes successive occupants of the same slot.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,6 +85,12 @@ impl Queue {
         (live, runnable, self.ids.created())
     }
     pub(super) fn reserve(&mut self) -> Option<Key> {
+        // Static ARM programs have stacks for 16 tasks. Dynamic users
+        // supply their own stacks and can use all 32 scheduler slots.
+        #[cfg(target_arch = "aarch64")]
+        if !crate::exec::enabled() && self.free & 0xffff == 0 {
+            return None;
+        }
         if self.free == 0 {
             return None;
         }

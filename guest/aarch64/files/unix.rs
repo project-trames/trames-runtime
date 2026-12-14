@@ -383,7 +383,7 @@ impl Request {
     pub(super) fn restartable(&self) -> bool {
         self.deadline.is_none()
     }
-    pub(super) fn progress(&mut self, files: &mut Files, bit: u16) -> Option<ResultCode> {
+    pub(super) fn progress(&mut self, files: &mut Files, bit: u32) -> Option<ResultCode> {
         let socket = self.open.socket().unwrap();
         socket.notify.remove(bit);
         if let Some(other) = self.other.take() {

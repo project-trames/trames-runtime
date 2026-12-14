@@ -8,7 +8,7 @@ use trames_kernel::files::status::O_NONBLOCK;
 
 impl Child {
     pub(super) fn observer(&mut self) -> Rc<Target> {
-        let id = self.task.tid;
+        let id = self.record.id;
         let target = self
             .pidfd
             .get_or_insert_with(|| Target::new(id, id, self.record.exited));
@@ -33,7 +33,7 @@ pub fn open(a: [u64; 6]) -> Result<u64, u32> {
         .children
         .iter_mut()
         .flatten()
-        .find(|c| c.task.tid == id)
+        .find(|c| c.record.id == id)
     {
         child.observer()
     } else {
@@ -42,7 +42,7 @@ pub fn open(a: [u64; 6]) -> Result<u64, u32> {
             return Err(2);
         }
         family.threads[slot]
-            .get_or_insert_with(|| Target::new(id, 1, false))
+            .get_or_insert_with(|| Target::new(id, super::task_pid(slot), false))
             .clone()
     };
     drop(family);
@@ -96,7 +96,7 @@ impl Birth {
         self.install(child.observer(), 0)
     }
     pub(in crate::schedule) fn thread(self, task: Key) {
-        let target = Target::new(task.tid, 1, false);
+        let target = Target::new(task.tid, current().tgid, false);
         FAMILY.0.borrow_mut().threads[task.slot] = Some(target.clone());
         self.install(target, THREAD)
     }

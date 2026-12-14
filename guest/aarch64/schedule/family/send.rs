@@ -64,17 +64,11 @@ pub(super) fn interrupt(key: Key) {
 }
 
 fn publish(f: &mut Family, key: Key, signal: Option<u8>) {
-    let Some(child) = f.children.iter().flatten().find(|c| c.task == key) else {
+    let pid = task_pid(key.slot);
+    let Some(child) = f.children.iter_mut().flatten().find(|c| c.record.id == pid) else {
         return;
     };
-    let parent = child.parent;
-    let group = f.ids(parent.tid).unwrap().0;
-    let child = f
-        .children
-        .iter_mut()
-        .flatten()
-        .find(|c| c.task == key)
-        .unwrap();
+    let parent = recipient(child.parent, 17).unwrap();
     let status = signal.map_or(0xffff, |s| (s as i32) << 8 | 0x7f);
     if !child.record.publish(Some(status), false) {
         return;
@@ -95,38 +89,34 @@ fn publish(f: &mut Family, key: Key, signal: Option<u8>) {
         .as_mut()
         .unwrap()
         .notice(
-            key.tid,
+            pid,
             uid,
             signal.unwrap_or(18),
             if signal.is_some() { 5 } else { 6 },
         );
-    if ready
-        || f.waiting[parent.slot].as_ref().is_some_and(|call| {
-            let (request, _) = call.waiting().unwrap();
-            request.event_code(&child.record).is_some()
-                && request.matches(&child.record, |id| id, group)
-        })
-    {
+    f.wake_waiters();
+    if ready {
         interrupt(parent);
     }
 }
 
 pub(in crate::schedule) fn stop(signal: u8) {
+    groups::stop();
     publish(&mut FAMILY.0.borrow_mut(), active(), Some(signal));
 }
 
 fn deliver(f: &mut Family, key: Key, sig: u32, info: Info) -> Result<(), u32> {
+    let pid = task_pid(key.slot);
     let stopped = f
         .children
         .iter()
         .flatten()
-        .any(|c| c.task == key && c.record.stopped);
+        .any(|c| c.record.id == pid && c.record.stopped);
     if stopped && matches!(sig, 9 | 18) {
         if sig == 18 {
             publish(f, key, None);
         }
-        wake_parent(key);
-        irq::competing();
+        groups::resume(SLOTS[key.slot].0.borrow().bank);
     }
     let ready = SLOTS[key.slot]
         .0
@@ -134,7 +124,7 @@ fn deliver(f: &mut Family, key: Key, sig: u32, info: Info) -> Result<(), u32> {
         .state
         .get_or_insert_with(Default::default)
         .enqueue(sig, info)?;
-    if ready && !stopped {
+    if ready && (!stopped || matches!(sig, 9 | 18)) {
         interrupt(key);
     }
     Ok(())
@@ -150,13 +140,14 @@ pub fn terminal_signal(session: u32, group: u32, number: u32) {
         ..Default::default()
     };
     if session == 1 && group == 1 {
-        deliver(&mut f, Key::INITIAL, number, info).unwrap();
+        deliver(&mut f, recipient(1, number).unwrap(), number, info).unwrap();
     }
     for i in 0..TASKS {
         let Some(c) = &f.children[i] else { continue };
         if c.session == session && c.record.group == group && !c.record.exited {
-            let key = c.task;
-            deliver(&mut f, key, number, info).unwrap();
+            if let Some(key) = recipient(c.record.id, number) {
+                deliver(&mut f, key, number, info).unwrap();
+            }
         }
     }
 }
@@ -242,11 +233,10 @@ fn route(scope: Scope, target: i32, sig: u32, user: Option<[u8; 48]>) -> Result<
         .queue
         .state;
     let mut result = Err(3);
-    let mut sent_initial = false;
     // Zombie records retain numeric identity and credentials, never a
     // live task slot. A successful existence test cannot signal a new owner.
     for child in f.children.iter().flatten().filter(|c| c.record.exited) {
-        let id = child.task.tid;
+        let id = child.record.id;
         let matched = if matches!(scope, Scope::Group) {
             child.record.group == target as u32
         } else if let Scope::Thread(owner) = scope {
@@ -267,22 +257,25 @@ fn route(scope: Scope, target: i32, sig: u32, user: Option<[u8; 48]>) -> Result<
             }
         }
     }
+    // Select one recipient per process even if many workers share it.
+    let mut visited = 0u32;
     for (slot, (tid, state)) in live.into_iter().enumerate() {
         if state == State::Empty {
             continue;
         }
-        let key = Key { slot, tid };
-        let pid = if SLOTS[slot].0.borrow().bank == 0 {
-            1
-        } else {
-            tid
-        };
+        let bank = SLOTS[slot].0.borrow().bank;
+        let pid = pid(bank);
         let (pgid, sid) = f.ids(pid).unwrap();
-        if let Scope::Thread(owner) = scope {
+        let key = if let Scope::Thread(owner) = scope {
             if target as u32 != tid || owner.is_some_and(|p| p != pid) {
                 continue;
             }
+            Key { slot, tid }
         } else {
+            if visited & (1 << bank) != 0 {
+                continue;
+            }
+            visited |= 1 << bank;
             let matches = if matches!(scope, Scope::Group) {
                 pgid == target as u32
             } else {
@@ -293,13 +286,17 @@ fn route(scope: Scope, target: i32, sig: u32, user: Option<[u8; 48]>) -> Result<
                     n => pid == n as u32,
                 }
             };
-            if !matches || pid == 1 && sent_initial {
+            if !matches {
                 continue;
             }
-        }
+            let Some(key) = recipient(pid, sig) else {
+                continue;
+            };
+            key
+        };
         if !cap
             && !(sig == 18 && session == sid)
-            && !SLOTS[slot]
+            && !SLOTS[key.slot]
                 .0
                 .borrow_mut()
                 .state
@@ -314,7 +311,6 @@ fn route(scope: Scope, target: i32, sig: u32, user: Option<[u8; 48]>) -> Result<
         if sig != 0 {
             deliver(&mut f, key, sig, info)?;
         }
-        sent_initial |= pid == 1;
         result = Ok(0);
     }
     result

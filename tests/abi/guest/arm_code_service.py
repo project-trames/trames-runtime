@@ -93,6 +93,7 @@ def trace(package, folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', action='store_true', help='trace trusted package on arm64 Linux')
+    parser.add_argument('--client', action='store_true', help='also run the HTTP client inside the Guest')
     parser.add_argument('package', type=Path)
     parser.add_argument('manifest', type=Path)
     parser.add_argument('root', type=Path)
@@ -106,6 +107,9 @@ def main():
         print('traced files', len(paths), flush=True)
     data = volume(args.package, args.manifest, args.root)
     argv = arguments('/' + PREFIX, '/tmp/editor.sock', '/etc/config.yaml')
+    if args.client:
+        client = Path(__file__).with_name('arm_code_client.js').read_text()
+        argv = [argv[0], '-e', client, *argv[1:]]
     ram = bundle(args.image, data, argv, b'', dict(ENV, HOME='/tmp', TMPDIR='/tmp'))
     with args.output.open('xb') as output:
         output.write(ram)

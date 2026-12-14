@@ -36,7 +36,7 @@ pub(crate) fn visit(mut f: impl FnMut(u32, u32, &mut process::State)) {
             continue;
         }
         let mut slot = SLOTS[id].0.borrow_mut();
-        let tgid = if slot.bank == 0 { 1 } else { tid };
+        let tgid = family::pid(slot.bank);
         if let Some(group) = family::group_of(tgid) {
             f(tid, group, slot.state.get_or_insert_with(Default::default));
         }
