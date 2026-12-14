@@ -471,7 +471,14 @@ impl Root {
         if self.domain(id) {
             parts(id).1 != 0
         } else {
-            matches!(self.node(id).name, b"/proc/self/cgroup" | b"/proc/1/cgroup")
+            matches!(
+                self.node(id).name,
+                b"/proc/self/cgroup"
+                    | b"/proc/1/cgroup"
+                    | b"/proc/uptime"
+                    | b"/proc/loadavg"
+                    | b"/proc/meminfo"
+            )
         }
     }
     pub fn group_xattrs(
@@ -512,11 +519,14 @@ impl Root {
         }
         Ok(())
     }
-    pub fn group_read(&self, id: usize, owner: u32) -> Result<Vec<u8>, u32> {
-        let d = &self.3.domains;
+    pub fn control_read(&mut self, id: usize, owner: u32) -> Result<Vec<u8>, u32> {
         if self.domain(id) {
-            return d.read(id);
+            return self.3.domains.read(id);
         }
+        if let Some(bytes) = crate::system_info::proc_file(self, id) {
+            return Ok(bytes);
+        }
+        let d = &self.3.domains;
         // An inherited /proc/self/cgroup fd still refers to the opener.
         let pid = if self.node(id).name == b"/proc/1/cgroup" {
             1

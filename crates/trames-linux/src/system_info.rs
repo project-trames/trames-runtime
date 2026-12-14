@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Common sysinfo ABI, over original session statistics rather than a VFS copy.
 use crate::Linux;
+use trames_kernel::system_info::{Snapshot, SIZE, UNIT};
 use trames_memory::{Access, CpuMemory};
 use trames_vfs::Errno;
 #[derive(Clone, Copy, Default)]
@@ -20,7 +21,7 @@ pub fn sysinfo<M: CpuMemory>(
     address: u64,
     observe: impl FnOnce(&M) -> Option<SystemInfo>,
 ) -> Option<Result<u64, Errno>> {
-    if let Err(e) = Linux::check(memory, address, 112, Access::Write) {
+    if let Err(e) = Linux::check(memory, address, SIZE, Access::Write) {
         return Some(Err(e));
     }
     let info = observe(memory)?;
@@ -32,26 +33,16 @@ pub fn sysinfo<M: CpuMemory>(
             .map_err(|_| Errno(14)),
     )
 }
-pub(crate) fn encode(info: SystemInfo) -> [u8; 112] {
-    let mut out = [0; 112];
-    for (offset, value) in [
-        (
-            0,
-            info.uptime
-                .as_secs()
-                .saturating_add(u64::from(info.uptime.subsec_nanos() != 0)),
-        ),
-        (32, info.total as u64),
-        (40, info.free as u64),
-    ] {
-        out[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+pub(crate) fn encode(info: SystemInfo) -> [u8; SIZE] {
+    Snapshot {
+        uptime: info.uptime,
+        load: info.load.map(|v| (v * UNIT as f64) as u64),
+        total: info.total as u64,
+        free: info.free as u64,
+        tasks: info.tasks,
+        ..Snapshot::default()
     }
-    for (i, load) in info.load.iter().enumerate() {
-        out[8 + i * 8..16 + i * 8].copy_from_slice(&((load * 65536.0) as u64).to_le_bytes());
-    }
-    out[80..82].copy_from_slice(&(info.tasks as u16).to_le_bytes());
-    out[104..108].copy_from_slice(&1u32.to_le_bytes());
-    out
+    .encode()
 }
 
 #[cfg(test)]

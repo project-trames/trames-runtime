@@ -28,6 +28,15 @@ const METADATA: u64 = 22 << 20;
 const POOLS: u64 = 24 << 20;
 const STACKS: u64 = 26 << 20;
 const EXTENDED_END: u64 = 124 << 20;
+pub(crate) fn usage() -> (usize, usize, usize) {
+    let (files, held) = backing::usage();
+    let (heap, used) = crate::arena::usage();
+    let private = pages::private_bytes();
+    // Only reusable frame and heap grants. Exclude archive, tables,
+    // reserved stacks and exec staging, none of which can satisfy faults.
+    let total = BANKS * SIZE as usize + files + heap;
+    (total, total - private - held - used, private)
+}
 pub fn extended_heap() -> bool {
     // Immutable EL1 launch record. Older providers only back through 28 MiB.
     unsafe { (0x11f0b0 as *const u64).read() == EXTENDED_END }

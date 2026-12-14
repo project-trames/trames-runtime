@@ -67,6 +67,20 @@ impl Default for Queue {
     }
 }
 impl Queue {
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn statistics(&self) -> (usize, usize, u32) {
+        let mut live = 0;
+        let mut runnable = 0;
+        for &(_, state) in &self.state {
+            if matches!(state, State::Active | State::Ready | State::BootReady) {
+                runnable += 1;
+                live += 1;
+            } else if state == State::Sleeping {
+                live += 1;
+            }
+        }
+        (live, runnable, self.ids.created())
+    }
     pub(super) fn reserve(&mut self) -> Option<Key> {
         if self.free == 0 {
             return None;

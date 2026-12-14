@@ -57,6 +57,9 @@ const EMPTY: Page = Page {
 };
 
 pub(super) struct Map {
+    // Private resident frames only. A fork copies them, vfork borrows
+    // the parent's map. Shared file frames are charged once by the pool.
+    private_pages: usize,
     files: usize,
     volume: usize,
     heap: u64,
@@ -117,7 +120,11 @@ impl Page {
     fn update(&self, i: usize) {
         publish(address(i), self.translation(owner_id(), i));
     }
-    fn discard(&mut self) {
+    fn private_frame(&self) -> bool {
+        self.resident && !self.zero && (self.file.is_none() || self.cow)
+    }
+    fn discard(&mut self, private_pages: &mut usize) {
+        *private_pages -= usize::from(self.private_frame());
         self.resident = false;
         self.zero = false;
         self.cow = false;
@@ -125,6 +132,8 @@ impl Page {
 }
 impl Map {
     fn set(&mut self, i: usize, next: Page) {
+        self.private_pages -= usize::from(self.pages[i].private_frame());
+        self.private_pages += usize::from(next.private_frame());
         self.files += usize::from(next.open.is_some());
         self.files -= usize::from(self.pages[i].open.is_some());
         self.volume += usize::from(next.file.is_some());
@@ -133,6 +142,16 @@ impl Map {
         self.pages[i] = next;
     }
 }
+pub(super) fn private_bytes() -> usize {
+    (0..BANKS)
+        .map(|id| {
+            // SAFETY: dynamic launches have one vCPU. This runs outside
+            // map edits and only reads one scalar per address space.
+            (unsafe { (*metadata(id)).private_pages }) * PAGE_SIZE as usize
+        })
+        .sum()
+}
+
 pub(super) fn init_heap(heap: u64) {
     with_map(|m| {
         m.heap = heap;
@@ -162,7 +181,7 @@ pub(super) fn revoke_eof() {
         }
         for (i, p) in m.pages.iter_mut().enumerate() {
             if p.resident && p.file.as_ref().is_some_and(Frame::beyond) {
-                p.discard();
+                p.discard(&mut m.private_pages);
                 if id == owner_id() {
                     p.update(i);
                 } else {
@@ -182,6 +201,7 @@ pub(crate) fn retire_files() {
     }
     with_map(|m| {
         if m.files == 0 {
+            m.private_pages = 0;
             return;
         }
         for i in 0..ENTRIES {
@@ -190,6 +210,7 @@ pub(crate) fn retire_files() {
                 m.mapped[i] = false;
             }
         }
+        m.private_pages = 0;
     });
 }
 pub(crate) fn release_files() {
@@ -229,12 +250,13 @@ pub(super) fn fork(id: usize) {
         assert_eq!(child.files, 0);
         child.heap = src.heap;
         child.current = src.current;
+        child.private_pages = src.private_pages;
         child.mapped.copy_from_slice(&src.mapped);
         child.files = src.files;
         child.volume = src.volume;
         for (i, p) in child.pages.iter_mut().enumerate() {
             *p = src.pages[i].clone();
-            if p.resident && !p.zero && (p.file.is_none() || p.cow) {
+            if p.private_frame() {
                 (private(id, i) as *mut u8)
                     .copy_from_nonoverlapping(private(parent, i) as *const u8, PAGE_SIZE as usize);
                 if p.rights.execute {
@@ -268,6 +290,7 @@ pub fn install(va: u64, rights: Permissions, bytes: &[u8]) {
             clean_code(frame);
         }
         m.mapped[i] = true;
+        m.private_pages += 1;
         m.pages[i] = Page {
             rights,
             resident: true,
@@ -355,6 +378,7 @@ pub(in crate::memory) fn admit(va: u64, access: Access) -> bool {
                     );
                 }
                 page.cow = true;
+                m.private_pages += 1;
             } else if page.resident {
                 return true;
             }
@@ -377,6 +401,7 @@ pub(in crate::memory) fn admit(va: u64, access: Access) -> bool {
                 }
             };
             fill(i, data);
+            m.private_pages += 1;
         }
         page.resident = true;
         page.zero = zero;
@@ -573,7 +598,7 @@ pub fn mapping(number: u32, a: [u64; 6]) -> Result<u64, u32> {
                 let p = &mut m.pages[i];
                 match edit {
                     AnonymousEdit::Protect(rights) => p.rights = rights,
-                    AnonymousEdit::Discard => p.discard(),
+                    AnonymousEdit::Discard => p.discard(&mut m.private_pages),
                     AnonymousEdit::Unmap => unreachable!(),
                 }
                 p.update(i);

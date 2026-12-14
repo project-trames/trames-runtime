@@ -60,6 +60,9 @@ pub(super) const PROC: &[Node] = &[
         FILE | 0o444,
         b"nodev\tproc\nnodev\tsysfs\nnodev\tdevtmpfs\nnodev\ttmpfs\nnodev\tdevpts\nnodev\tcgroup2\n",
     ),
+    entry(b"/proc/meminfo", FILE|0o444,b""),
+    entry(b"/proc/uptime", FILE|0o444,b""),
+    entry(b"/proc/loadavg", FILE|0o444,b""),
     dir(b"/proc/1"),
     entry(b"/proc/1/cgroup",FILE|0o444,b""),
     dir(b"/proc/self"),
@@ -341,6 +344,18 @@ impl Root {
         let m = self.mounted(id).ok_or(19u32)?;
         let dir = self.cover(m.child(self, m.local(id, 0), b"pts").map_err(|_| 19u32)?);
         self.pts(dir).and_then(|p| p.child(b"ptmx")).ok_or(19)
+    }
+    pub fn shared_bytes(&self) -> u64 {
+        // Bind mounts refer to one Ram. Its allocated file bytes are
+        // already charged to the arena or the shared frame pool.
+        self.3
+            .rams
+            .values()
+            .map(|ram| {
+                let c = ram.capacity();
+                c.bytes - c.available
+            })
+            .sum()
     }
     pub fn ram_root(&self, id: usize) -> Option<&Ram> {
         self.3.rams.get(&self.mounted(id)?.ram?).map(|r| r.as_ref())

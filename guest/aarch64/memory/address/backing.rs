@@ -265,6 +265,14 @@ impl Frame {
         pool(|p| p.slots[self.0.get() as usize].beyond)
     }
 }
+pub(super) fn usage() -> (usize, usize) {
+    if !enabled() {
+        return (0, 0);
+    }
+    // Each live slot already reserves one usable frame, even when
+    // the first data read is deferred. Aliases only raise refs.
+    (COUNT * SIZE, pool(|p| p.live) * SIZE)
+}
 pub(super) fn cold() -> bool {
     enabled() && pool(|p| p.cold != 0)
 }

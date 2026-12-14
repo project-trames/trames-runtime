@@ -629,6 +629,7 @@ impl Files {
         let fd = a[0] as u32;
         match n {
             52..=55 | 452 => self.metadata(n, a),
+            179 => crate::system_info::sysinfo(&mut self.root, a[0]),
             48 | 439 => self.access(
                 fd,
                 a[1],

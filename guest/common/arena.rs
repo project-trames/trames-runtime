@@ -349,6 +349,8 @@ unsafe impl GlobalAlloc for Arena {
 
 #[cfg(not(test))]
 #[global_allocator]
+// Keep the boot allocator metadata in its own EL1 RW/XN window.
+#[cfg_attr(target_arch = "aarch64", link_section = ".arena")]
 static HEAP: Arena = Arena::new();
 
 /// SAFETY: range is fresh zeroed memory, exclusively donated to this
@@ -404,6 +406,24 @@ fn check_gate() {
     if !super::boot_cpu() || super::PREEMPT.disabled() {
         super::finish(0xbad9)
     }
+}
+
+/// Allocatable payload bytes and allocator charges, including the
+/// original arena, the block pool and optional large extents.
+#[cfg(all(target_arch = "aarch64", not(test)))]
+pub fn usage() -> (usize, usize) {
+    check_gate();
+    // SAFETY: read scalars on the sole dynamic CPU outside allocation.
+    let s = unsafe { &*HEAP.state.get() };
+    let large = if s.extents.base == 0 {
+        0
+    } else {
+        s.extents.used.len() * ROW
+    };
+    let total = CAPACITY * (1 + s.pools.len() / STRIDE)
+        + s.blocks.all.count_ones() as usize * BLOCK
+        + large;
+    (total, s.used)
 }
 
 /// Resident memory available to heap-backed files and metadata. Percentage

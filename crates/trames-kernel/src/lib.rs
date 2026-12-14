@@ -28,6 +28,7 @@ pub mod scheduling;
 pub mod seccomp;
 pub mod signal;
 pub mod sync;
+pub mod system_info;
 pub mod task;
 pub mod timers;
 pub mod usage;

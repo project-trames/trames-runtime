@@ -207,6 +207,13 @@ pub fn release_group() {
     }
 }
 
+pub(crate) fn statistics() -> (usize, usize, u32) {
+    // Only copy bounded queue state. Sampling the clock and formatting
+    // proc files must not take place under the scheduler guard.
+    smp::lock(&QUEUE)
+        .as_ref()
+        .map_or((1, 1, 1), |run| run.queue.statistics())
+}
 pub fn current() -> TaskIds {
     TaskIds {
         tgid: if memory::bank() == 0 { 1 } else { active().tid },
@@ -893,7 +900,11 @@ fn select(
             io_record(4)
         }
         drop(owner);
-        smp::sleep();
+        if super::exec::enabled() {
+            super::system_info::idle();
+        } else {
+            smp::sleep();
+        }
     };
     restore_task(task, result, frame, _image, true);
 }

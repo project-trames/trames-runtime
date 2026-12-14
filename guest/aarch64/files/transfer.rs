@@ -118,7 +118,7 @@ impl Transfer {
             return Step::Ready(Ok(n as u64));
         }
         if pos == 0 || control.image.borrow().is_empty() {
-            match root.group_read(self.id, control.owner) {
+            match root.control_read(self.id, control.owner) {
                 Ok(data) => *control.image.borrow_mut() = data,
                 Err(e) => return Step::Ready(Err(e)),
             }

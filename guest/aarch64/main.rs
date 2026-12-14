@@ -23,6 +23,7 @@ mod process;
 mod root;
 mod schedule;
 mod smp;
+mod system_info;
 mod time;
 #[path = "../common/window.rs"]
 mod window;
@@ -264,6 +265,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         | 85..=88
         | 78..=83
         | 166
+        | 179
         | 222
         | 223
         | 267
