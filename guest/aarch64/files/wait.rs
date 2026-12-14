@@ -55,6 +55,9 @@ impl From<Option<ResultCode>> for Progress {
 }
 impl Files {
     pub(super) fn begin(&self, n: u32, a: [u64; 6]) -> Option<Result<Call, u32>> {
+        if n == 424 {
+            return Some(pidfd::Signal::new(self, a).map(|s| Call::PidSignal(Box::new(s))));
+        }
         if n == 27 {
             return Some(inotify::Add::new(self, a).map(Call::AddWatch));
         }
@@ -77,6 +80,9 @@ impl Files {
         }
         if matches!(n, 63..=68) {
             let open = &self.table.get(&(a[0] as u32))?.open;
+            if matches!(open.object, Object::Info(_)) {
+                return Some(fdinfo::Read::new(open, n, a).map(Call::FdInfo));
+            }
             if let Object::Node(id) = open.object {
                 if self.root.node(id).kind() == FILE
                     && (self.root.writable(id) || (matches!(n, 63 | 65 | 67) && memory::has_cold()))
@@ -186,6 +192,8 @@ impl Files {
         }
         let progress = match &mut call {
             Call::Exec(_) | Call::Vectors { .. } | Call::Page { .. } => unreachable!(),
+            Call::FdInfo(read) => read.run(self),
+            Call::PidSignal(send) => send.run(&self.root),
             Call::AddWatch(add) => Progress::Ready(add.run(self)),
             Call::Filesystem(query) => {
                 if query.needs_capacity() {
@@ -431,6 +439,8 @@ pub(super) enum Call {
     Exec(Box<launch::Pending>),
     Map(memory::Mapping),
     AddWatch(inotify::Add),
+    PidSignal(Box<pidfd::Signal>),
+    FdInfo(fdinfo::Read),
     Filesystem(statfs::Query),
     Page {
         source: memory::FileFrame,

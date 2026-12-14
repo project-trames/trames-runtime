@@ -3,7 +3,9 @@
 //! records outlive slot reuse and are matched only by monotonic PID.
 use super::*;
 use crate::{files, process};
-use alloc::sync::Arc;
+use alloc::{rc::Rc, sync::Arc};
+pub(super) mod pidfd;
+pub use pidfd::{getfd as pidfd_getfd, open as pidfd_open};
 use trames_kernel::{
     clone::CloneFor,
     lifecycle::{
@@ -14,6 +16,7 @@ use trames_kernel::{
 };
 
 struct Child {
+    pidfd: Option<Rc<files::pidfd::Target>>,
     task: Key,
     session: u32,
     execed: bool,
@@ -24,6 +27,7 @@ struct Child {
     uid: u32,
 }
 struct Family {
+    threads: [Option<Rc<files::pidfd::Target>>; TASKS],
     children: [Option<Child>; TASKS],
     waiting: [Option<Call<Key>>; memory::BANKS],
 }
@@ -32,6 +36,7 @@ struct Single(RefCell<Family>);
 // borrows end before returning to assembly, including when parking.
 unsafe impl Sync for Single {}
 static FAMILY: Single = Single(RefCell::new(Family {
+    threads: [const { None }; TASKS],
     children: [const { None }; TASKS],
     waiting: [const { None }; memory::BANKS],
 }));
@@ -46,6 +51,7 @@ fn count(index: usize) {
 
 pub(super) fn release() {
     let mut family = FAMILY.0.borrow_mut();
+    family.threads.fill_with(|| None);
     family.children.fill_with(|| None);
     family.waiting.fill_with(|| None);
 }
@@ -80,13 +86,27 @@ pub fn isolated() -> bool {
             .is_none_or(|run| run.queue.free == (1 << TASKS) - 2)
 }
 
-pub fn fork(
+pub fn create(
     entry: SyscallEntry<Aarch64Abi>,
     frame: &Frame,
     image: *const Vectors,
-) -> Result<u64, u32> {
-    let request = CloneFor::decode(entry, |_, _| Err(14)).ok_or(38u32)??;
-    let plan = request.admit(|| true, || true, || false)?;
+) -> Result<(u64, bool), u32> {
+    let request = CloneFor::decode(entry, memory::read).ok_or(38u32)??;
+    if request.cgroup.is_some() {
+        return Err(95);
+    }
+    let args = request.arguments;
+    let plan = request.admit_with_thread_pidfd(true, || true, || true, || false)?;
+    if plan.threaded {
+        let plan = queue::thread_plan(args, plan)?;
+        return spawn_thread(plan, frame, image).map(|tid| (tid, false));
+    }
+    // Only private processes and vfork share the single-CPU loader.
+    let extras = 0x1000 | 0x80000 | 0x100000 | 0x200000 | 0x1000000;
+    if !matches!(args.flags & !extras, 17 | 0x4111) {
+        return Err(38);
+    }
+    let birth = pidfd::Birth::prepare(plan.pidfd)?;
     if !isolated() {
         return Err(11);
     }
@@ -127,6 +147,7 @@ pub fn fork(
     let owner = Arc::new(Parentage::default());
     owner.set_parent_thread(parent.tid);
     *child = Some(Child {
+        pidfd: None,
         task,
         session,
         execed: false,
@@ -141,6 +162,9 @@ pub fn fork(
             ..Default::default()
         },
     });
+    if let Some(birth) = birth {
+        birth.process(child.as_mut().unwrap())
+    }
     drop(family);
     {
         let mut owner = smp::lock(&QUEUE);
@@ -150,7 +174,7 @@ pub fn fork(
     }
     irq::competing();
     count(0);
-    Ok(task.tid.into())
+    Ok((task.tid.into(), plan.vfork))
 }
 
 pub(super) fn exit(task: Key, status: u64, failure: bool) {
@@ -184,6 +208,7 @@ pub(super) fn exit(task: Key, status: u64, failure: bool) {
                 },
                 Some((auto, 0)),
             );
+            child.publish();
             if wake {
                 send::interrupt(parent);
             }
@@ -247,6 +272,7 @@ fn selected(parent: &Key, request: Wait) -> Option<Output> {
                 Default::default(),
             );
             if child.record.reaped {
+                child.publish();
                 *item = None;
                 count(3)
             }
@@ -277,10 +303,12 @@ fn progress(mut call: Call<Key>) -> Option<Result<u64, u32>> {
 }
 
 pub fn wait(number: u32, args: [u64; 6]) -> Option<Result<u64, u32>> {
-    progress(match Wait::parse(active().tid, number, args, |_| Err(9)) {
-        Ok(request) => Call::accepted(request),
-        Err(e) => Call::rejected(number, args, e),
-    })
+    progress(
+        match Wait::parse(active().tid, number, args, files::pidfd::wait) {
+            Ok(request) => Call::accepted(request),
+            Err(e) => Call::rejected(number, args, e),
+        },
+    )
 }
 
 pub(super) fn restore(task: Key, id: usize, next: &mut Frame) {
@@ -456,4 +484,4 @@ pub fn job(number: u32, a: [u64; 6]) -> Result<u64, u32> {
 
 mod send;
 pub(super) use send::stop;
-pub use send::{send, terminal_signal};
+pub use send::{pid_signal, send, terminal_signal};

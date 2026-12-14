@@ -54,6 +54,9 @@ impl Tables {
             self.entries[id] = None;
         }
     }
+    pub(super) fn member(&self, task: usize) -> &Table<Slot> {
+        self.entries[self.owner[task]].as_deref().unwrap()
+    }
     pub(super) fn issuing(&mut self, task: usize) -> &mut Table<Slot> {
         // An open reservation belongs to the parked issuer even when a
         // peer sharing its address space has since detached its files.

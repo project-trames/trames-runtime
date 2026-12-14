@@ -147,6 +147,30 @@ impl Root {
                 time: 0,
             });
         }
+        // The dynamic ARM profile resolves numeric fdinfo leaves from
+        // the active table. Mount its directories before assigning IDs.
+        #[cfg(target_arch = "aarch64")]
+        if !nodes
+            .iter()
+            .any(|n| n.name.starts_with(b"/proc/") || n.name == b"/proc" && n.kind() != DIR)
+        {
+            for name in [b"/proc".as_slice(), b"/proc/self", b"/proc/self/fdinfo"] {
+                if nodes.iter().any(|n| n.name == name) {
+                    continue;
+                }
+                if nodes.len() == MAX {
+                    return None;
+                }
+                nodes.push(Node {
+                    name,
+                    data: &[],
+                    mode: DIR | 0o555,
+                    uid: 0,
+                    gid: 0,
+                    time: 0,
+                });
+            }
+        }
         nodes.sort_unstable_by_key(|n| n.name);
         if nodes.first()?.name != b"/"
             || nodes[0].kind() != DIR

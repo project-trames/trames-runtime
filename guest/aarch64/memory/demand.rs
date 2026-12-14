@@ -233,6 +233,19 @@ impl Probe {
                 self.output(c, len)?;
             }
             138 => self.input(c, 128)?,
+            435 if (64..=4096).contains(&b) => {
+                self.input(a, b)?;
+                let [flags, pidfd, child, parent] = self.words::<4>(a)?;
+                if flags & 0x1000 != 0 {
+                    self.output(pidfd, 4)?
+                }
+                if flags & 0x100000 != 0 {
+                    self.output(parent, 4)?
+                }
+                if flags & 0x1200000 != 0 {
+                    self.output(child, 4)?
+                }
+            }
             139 => self.input(sp, FRAME_SIZE as u64)?,
             148 | 150 => {
                 for out in [a, b, c] {

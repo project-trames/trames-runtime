@@ -70,7 +70,10 @@ impl Files {
                     Object::Pipe(end) => return end.pipe.borrow().attributes.change(change),
                     Object::Socket(s) => return s.attributes.change(change),
                     Object::Stream(c) => return self.streams[*c as usize].change(change),
-                    Object::Event(_) | Object::Epoll(_) | Object::Watch(_) => return Err(95),
+                    Object::Info(_) => return Err(1),
+                    Object::Pid(_) | Object::Event(_) | Object::Epoll(_) | Object::Watch(_) => {
+                        return Err(95)
+                    }
                 }
             }
         } else {

@@ -40,10 +40,12 @@ pub fn remove(parent: Inode, i: Inode) -> Result<(), u32> {
     }
 }
 
+pub fn owner(i: Inode) -> bool {
+    with(|c| c.0.fsuid == i.uid || c.0.inode_cap(FOWNER, i.uid, i.gid))
+}
+
 pub fn link(i: Inode) -> Result<(), u32> {
-    if with(|c| c.0.fsuid == i.uid || c.0.inode_cap(FOWNER, i.uid, i.gid))
-        || dac::safe_hardlink_mode(i.mode) && super::access(i, 6).is_ok()
-    {
+    if owner(i) || dac::safe_hardlink_mode(i.mode) && super::access(i, 6).is_ok() {
         Ok(())
     } else {
         Err(1)

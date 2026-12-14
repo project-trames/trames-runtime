@@ -182,20 +182,15 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         139 if exec::enabled() => return Action::Sigreturn,
         136 if exec::enabled() => process::control(number, args, frame.sp),
         132 | 134 | 135 => process::control(number, args, frame.sp),
-        220 if exec::enabled()
-            && matches!(
-                args[0] as u32 & !(0x80000 | 0x100000 | 0x200000 | 0x1000000),
-                17 | 0x4111
-            ) =>
-        {
-            match schedule::family::fork(entry, frame, image) {
-                Ok(pid) if args[0] & 0x4000 != 0 => {
-                    frame.x[0] = pid;
-                    return Action::Park;
-                }
-                other => other,
+        220 | 435 if exec::enabled() => match schedule::family::create(entry, frame, image) {
+            Ok((pid, true)) => {
+                frame.x[0] = pid;
+                return Action::Park;
             }
-        }
+            other => other.map(|(id, _)| id),
+        },
+        434 if exec::enabled() => schedule::family::pidfd_open(args),
+        438 if exec::enabled() => schedule::family::pidfd_getfd(args),
         220 => schedule::clone_thread(entry, frame, image),
         221 if exec::enabled() => {
             if !schedule::family::isolated() {
@@ -240,6 +235,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         214 => memory::brk(args[0]),
         17
         | 19..=22
+        | 424
         | 441
         | 198..=212
         | 242
@@ -333,7 +329,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
     );
     if exec::enabled()
         && (matches!(number, 135 | 293)
-            || (io || matches!(number, 22 | 441 | 72 | 73 | 129..=131 | 138 | 240))
+            || (io || matches!(number, 22 | 441 | 72 | 73 | 129..=131 | 138 | 240 | 424))
                 && process::interruptible())
     {
         Action::Deliver

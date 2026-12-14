@@ -100,10 +100,10 @@ def guest(args, image, folder, address):
     if b' '.join(b' '.join(replies).split()) != EXPECTED:
         raise ValueError(output)
     print(address, calls, faults, stack, ns, 'ENOSYS', sorted(missing), warnings, flush=True)
-    allowed = {434}
-    known = [b'Failed to set fd limit to 65536: Operation not permitted']
-    if (missing or warnings) and (not args.diagnose or missing - allowed
-                                  or any(not line.endswith(tuple(known)) for line in warnings)):
+    known = (len(warnings) == 1
+             and warnings[0].endswith(b'Failed to set fd limit to 65536: Operation not permitted')
+             and re.search(rb'\[session uid=0 pid=2 pidfd=[0-9]+\]', warnings[0]))
+    if missing or (warnings and not (args.diagnose and known)):
         raise ValueError((missing, warnings))
 
 

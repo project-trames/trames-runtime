@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Select a mount once. Retain its grant while awaiting the volume
 //! snapshot, then copy into the issuing task even if the fd was replaced.
-use super::{memory, vectors, wait::Progress, Files, Object, Root, CWD};
+use super::{fdinfo, memory, vectors, wait::Progress, Files, Leaf, Object, Root, CWD};
 use alloc::rc::Rc;
 use trames_kernel::files::statfs::{self, Capacity};
 
@@ -14,6 +14,11 @@ impl Files {
     pub(super) fn device(&self, id: usize) -> u64 {
         if self.root.writable(id) || self.root.writable_dir(id) {
             VOLUME
+        } else if matches!(
+            self.root.node(id).name,
+            b"/proc" | b"/proc/self" | b"/proc/self/fdinfo"
+        ) {
+            fdinfo::DEVICE
         } else {
             ARCHIVE
         }
@@ -33,10 +38,16 @@ impl Query {
             pin: None,
         };
         if n == 43 {
-            return Ok(query.node(files, files.lookup(CWD, args[0], true, false)?));
+            return match files.lookup_leaf(CWD, args[0], true)? {
+                Leaf::Node(id) => Ok(query.node(files, id)),
+                Leaf::Info(_) => Ok(query.procfs()),
+                Leaf::Missing(..) => Err(2),
+            };
         }
         let (magic, device) = match &files.slot(args[0] as u32)?.open.object {
             Object::Node(id) => return Ok(query.node(files, *id)),
+            Object::Info(_) => return Ok(query.procfs()),
+            Object::Pid(_) => (0x50494446, 10),
             Object::Pipe(_) => (statfs::PIPE, 6),
             Object::Stream(_) => (statfs::PIPE, 3),
             Object::Socket(_) => (statfs::SOCKET, 8),
@@ -45,7 +56,15 @@ impl Query {
         query.result = Some(Capacity::default().encode(magic, device, VALID));
         Ok(query)
     }
+    fn procfs(mut self) -> Self {
+        self.result =
+            Some(Capacity::default().encode(0x9fa0, fdinfo::DEVICE, VALID | NOSUID | 4 | 8));
+        self
+    }
     fn node(mut self, files: &Files, id: usize) -> Self {
+        if files.device(id) == fdinfo::DEVICE {
+            return self.procfs();
+        }
         if files.device(id) == VOLUME {
             self.pin = files.root.pin(id);
         } else {

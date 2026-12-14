@@ -10,7 +10,7 @@ use alloc::rc::Rc;
 use core::cell::RefCell;
 use trames_kernel::files::{
     open::{self, OpenHow, MAX_PATH, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_LARGEFILE, O_TRUNC},
-    status::{Status, O_APPEND, O_PATH},
+    status::{Status, O_APPEND, O_NOATIME, O_PATH},
     CloseOnExec, FileSlot, PositionState, Reservation, Seek, SeekError, Table,
 };
 
@@ -20,11 +20,14 @@ type ResultCode = Result<u64, u32>;
 
 mod control;
 mod descriptors;
+mod fdinfo;
 pub use descriptors::{inherit, leave};
+use fdinfo::Leaf;
 mod event;
 mod inotify;
 mod metadata;
 mod namespace;
+pub mod pidfd;
 mod pipe;
 mod poll;
 mod statfs;
@@ -37,6 +40,8 @@ mod watch;
 pub use tty::{interactive, listening, receive};
 
 enum Object {
+    Info(fdinfo::Info),
+    Pid(pidfd::Handle),
     Pipe(pipe::End),
     Socket(Rc<unix::Socket>),
     Event(event::Counter),
@@ -261,6 +266,8 @@ impl Files {
                     Object::Stream(c) => Some(self.streams[*c as usize].inode()),
                     Object::Pipe(end) => Some(end.pipe.borrow().attributes.inode()),
                     Object::Socket(s) => Some(s.attributes.inode()),
+                    Object::Info(_) => return fdinfo::Info::access(mode),
+                    Object::Pid(_) => return Ok(0),
                     Object::Watch(_) | Object::Event(_) | Object::Epoll(_) => {
                         return if mode & 1 != 0 { Err(13) } else { Ok(0) }
                     }
@@ -276,8 +283,11 @@ impl Files {
             self.base(fd)?
         } else {
             let start = if name[0] == b'/' { 0 } else { self.base(fd)? };
-            self.root
-                .resolve(start, name, flags & 0x100 == 0, |i| check(i, 1))?
+            match self.leaf(start, name, flags & 0x100 == 0, |i| check(i, 1))? {
+                Leaf::Node(id) => id,
+                Leaf::Info(_) => return fdinfo::Info::access(mode),
+                Leaf::Missing(..) => return Err(2),
+            }
         };
         let node = self.root.node(id);
         if mode != 0 {
@@ -305,24 +315,33 @@ impl Files {
             return Err(2);
         }
         let base = if name[0] == b'/' { 0 } else { self.base(fd)? };
-        let mut missing = None;
-        let (id, created) = match self.root.walk(
-            base,
-            name,
-            how.follow_final(),
-            process::check_execute,
-            (flags & O_CREAT != 0).then_some(&mut missing),
-        ) {
-            Err(2) if flags & O_CREAT != 0 => {
-                if name.ends_with(b"/") {
-                    return Err(21);
+        let (id, created) =
+            match self.leaf(base, name, how.follow_final(), process::check_execute)? {
+                Leaf::Missing(dir, part) if flags & O_CREAT != 0 => {
+                    if name.ends_with(b"/") {
+                        return Err(21);
+                    }
+                    (self.create_leaf(dir, &part, how.mode(), FILE)?, true)
                 }
-                let (dir, part) = missing.ok_or(2u32)?;
-                (self.create_leaf(dir, &part, how.mode(), FILE)?, true)
-            }
-            Ok(_) if flags & O_CREAT != 0 && flags & 0x80 != 0 => return Err(17),
-            result => (result?, false),
-        };
+                Leaf::Missing(..) => return Err(2),
+                _ if flags & O_CREAT != 0 && flags & 0x80 != 0 => return Err(17),
+                Leaf::Info(info) => {
+                    if flags & O_DIRECTORY != 0 {
+                        return Err(20);
+                    }
+                    if flags & (3 | O_TRUNC) != 0 {
+                        return Err(13);
+                    }
+                    let flags = if flags & O_PATH == 0 {
+                        (flags | O_LARGEFILE) & !(O_CREAT | 0x80)
+                    } else {
+                        flags
+                    };
+                    self.table.insert(n, Slot::new(Object::Info(info), flags));
+                    return Ok(n.into());
+                }
+                Leaf::Node(id) => (id, false),
+            };
         if !created {
             let node = self.root.node(id);
             if flags & O_DIRECTORY != 0 && node.kind() != DIR {
@@ -354,6 +373,9 @@ impl Files {
                     want |= 2
                 }
                 process::access(node.inode(), want)?;
+                if flags & O_NOATIME != 0 && !process::permission::owner(node.inode()) {
+                    return Err(1);
+                }
                 if node.kind() != NULL && flags & O_TRUNC != 0 {
                     self.resize(id, 0)?
                 }
@@ -420,17 +442,20 @@ impl Files {
                 Ok(0)
             }
             3 => Ok(slot.open.flags.get().into()),
-            4 if matches!(
-                slot.open.object,
-                Object::Socket(_) | Object::Event(_) | Object::Watch(_) | Object::Epoll(_)
-            ) =>
-            {
+            4 => {
+                if slot.open.flags.path_only() {
+                    return Err(9);
+                }
+                if let Object::Node(id) = slot.open.object {
+                    if arg & !slot.open.flags.get() & O_NOATIME != 0
+                        && !process::permission::owner(self.root.node(id).inode())
+                    {
+                        return Err(1);
+                    }
+                }
                 pipe::control(&slot.open, cmd, arg)
             }
-            4 if self.is_tty(&slot.open) && !slot.open.flags.path_only() => {
-                pipe::control(&slot.open, cmd, arg)
-            }
-            4 | 1031 | 1032 if matches!(slot.open.object, Object::Pipe(_)) => {
+            1031 | 1032 if matches!(slot.open.object, Object::Pipe(_)) => {
                 pipe::control(&slot.open, cmd, arg)
             }
             1031 | 1032 => Err(9),
@@ -451,7 +476,7 @@ impl Files {
         let mut done = 0usize;
         let mut pos = ofd.pos.borrow().value;
         self.root.directory_page(dir, pos)?;
-        while let Some((id, name, next)) = self.root.next(dir, pos) {
+        while let Some((ino, kind, name, next)) = self.dirent(dir, pos) {
             let len = (20 + name.len()).next_multiple_of(8);
             if len > count as usize - done {
                 if done == 0 {
@@ -460,11 +485,11 @@ impl Files {
                 break;
             }
             let mut record = [0u8; 280];
-            record[..8].copy_from_slice(&self.root.number(id).to_le_bytes());
+            record[..8].copy_from_slice(&ino.to_le_bytes());
             record[8..16].copy_from_slice(&next.to_le_bytes());
             record[16..18].copy_from_slice(&(len as u16).to_le_bytes());
-            record[18] = (self.root.node(id).kind() >> 12) as u8;
-            record[19..19 + name.len()].copy_from_slice(name);
+            record[18] = kind;
+            record[19..19 + name.len()].copy_from_slice(&name);
             if let Err(e) = memory::store(address.wrapping_add(done as u64), &record[..len]) {
                 if done == 0 {
                     return Err(e);
@@ -479,6 +504,27 @@ impl Files {
         Ok(done as u64)
     }
 
+    fn slot_stat(&self, slot: &Slot) -> Result<[u8; 128], u32> {
+        Ok(match &slot.open.object {
+            Object::Info(info) => info.stat(),
+            Object::Pid(h) => h.0.stat(),
+            Object::Pipe(end) => end.stat(),
+            Object::Socket(s) => s.stat(),
+            Object::Event(_) | Object::Watch(_) | Object::Epoll(_) => event::stat(),
+            Object::Stream(channel) => {
+                let mut out = stream_stat(*channel);
+                self.streams[*channel as usize].fill(&mut out);
+                out
+            }
+            Object::Node(id) => stat(
+                self.device(*id),
+                self.root.number(*id),
+                self.root.links(*id)?,
+                self.root.node(*id),
+                self.root.length(*id) as u64,
+            ),
+        })
+    }
     fn stat_at(&self, n: u32, a: [u64; 6]) -> ResultCode {
         let fd = a[0] as u32;
         let flags = a[3] as u32;
@@ -491,29 +537,17 @@ impl Files {
         }
         let by_fd = n == 80 || empty_path(a[1], flags)?;
         let id = if by_fd && fd != CWD {
-            let bytes = match &self.slot(fd)?.open.object {
-                Object::Pipe(end) => end.stat(),
-                Object::Socket(s) => s.stat(),
-                Object::Event(_) | Object::Watch(_) | Object::Epoll(_) => event::stat(),
-                Object::Stream(channel) => {
-                    let mut out = stream_stat(*channel);
-                    self.streams[*channel as usize].fill(&mut out);
-                    out
-                }
-                Object::Node(id) => stat(
-                    self.device(*id),
-                    self.root.number(*id),
-                    self.root.links(*id)?,
-                    self.root.node(*id),
-                    self.root.length(*id) as u64,
-                ),
-            };
+            let bytes = self.slot_stat(self.slot(fd)?)?;
             memory::store(output, &bytes)?;
             return Ok(0);
         } else if by_fd {
             self.cwd
         } else {
-            self.lookup(fd, a[1], flags & 0x100 == 0, false)?
+            match self.lookup_leaf(fd, a[1], flags & 0x100 == 0)? {
+                Leaf::Node(id) => id,
+                Leaf::Info(info) => return memory::store(output, &info.stat()).map(|_| 0),
+                Leaf::Missing(..) => return Err(2),
+            }
         };
         memory::store(
             output,
@@ -682,6 +716,9 @@ impl Files {
                     Object::Pipe(_) | Object::Socket(_) => Err(29),
                     // timerfd and signalfd use noop_llseek but do not
                     // advertise positional I/O.
+                    Object::Info(ref info) => info.seek(ofd, a),
+                    Object::Pid(_) if n == 62 => Err(29),
+                    Object::Pid(_) => Err(22),
                     Object::Watch(_) if n == 62 => Ok(0),
                     Object::Watch(_) if matches!(n, 67 | 68) => Err(29),
                     Object::Epoll(_) | Object::Event(_) | Object::Watch(_) => Err(22),
@@ -1020,9 +1057,9 @@ pub(crate) fn ioctl_buffer(fd: u32, cmd: u32) -> Option<(usize, bool)> {
 pub(crate) fn prepare_vectors(fd: u32) -> bool {
     let owner = FILES.0.borrow();
     let files = owner.as_ref().unwrap();
-    files
-        .slot(fd)
-        .is_ok_and(|slot| matches!(slot.open.object, Object::Node(_)) && !files.is_tty(&slot.open))
+    files.slot(fd).is_ok_and(|slot| {
+        matches!(slot.open.object, Object::Node(_) | Object::Info(_)) && !files.is_tty(&slot.open)
+    })
 }
 pub use wait::{resume, Resumed};
 

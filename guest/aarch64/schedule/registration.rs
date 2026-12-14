@@ -8,7 +8,7 @@ use trames_kernel::{
     query::Snapshot,
 };
 
-fn live(tid: u32) -> Result<usize, u32> {
+pub(crate) fn live(tid: u32) -> Result<usize, u32> {
     if tid == 0 || tid == active().tid {
         return Ok(active().slot);
     }

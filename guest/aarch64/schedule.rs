@@ -19,6 +19,7 @@ use trames_kernel::{
 
 pub mod family;
 mod registration;
+pub(crate) use registration::live;
 pub use registration::{release_robust, robust, target};
 #[path = "../common/queue.rs"]
 mod queue;
@@ -231,10 +232,18 @@ pub fn clone_thread(
     frame: &Frame,
     image: *const Vectors,
 ) -> Result<u64, u32> {
-    let plan = queue::thread(entry)?;
+    spawn_thread(queue::thread(entry)?, frame, image)
+}
+
+fn spawn_thread(
+    plan: trames_kernel::clone::BirthPlan<Aarch64Abi>,
+    frame: &Frame,
+    image: *const Vectors,
+) -> Result<u64, u32> {
     if super::exec::enabled() && family::has_children() {
         return Err(11);
     }
+    let birth = family::pidfd::Birth::prepare(plan.pidfd)?;
     let task = smp::lock(&QUEUE)
         .get_or_insert_with(Run::default)
         .queue
@@ -245,6 +254,9 @@ pub fn clone_thread(
     }
     if super::exec::enabled() {
         super::files::inherit(task.slot);
+        if let Some(birth) = birth {
+            birth.thread(task)
+        }
     }
     let mut child = *frame;
     plan.start.apply(&mut child);
@@ -285,6 +297,8 @@ fn retire(task: Key, status: u64, failure: bool) {
     }
     if memory::bank() != 0 {
         family::exit(task, status, failure)
+    } else if super::exec::enabled() {
+        family::pidfd::retire(task)
     }
     if super::exec::enabled() {
         super::files::leave(task.slot);

@@ -153,6 +153,13 @@ pub(super) fn thread<A: CloneAbi>(entry: SyscallEntry<A>) -> Result<BirthPlan<A>
     let request = CloneFor::decode(entry, |_, _| Err(14)).ok_or(38u32)??;
     let args = request.arguments;
     let plan = request.admit(|| true, || true, || false)?;
+    thread_plan(args, plan)
+}
+
+pub(super) fn thread_plan<A: CloneAbi>(
+    args: trames_kernel::clone::CloneArguments,
+    plan: BirthPlan<A>,
+) -> Result<BirthPlan<A>, u32> {
     // This boot profile has one shared VM, filesystem and descriptor set.
     // Only offer the forms whose side effects are implemented here.
     use trames_kernel::credentials::namespace::transition::{
@@ -162,7 +169,10 @@ pub(super) fn thread<A: CloneAbi>(entry: SyscallEntry<A>) -> Result<BirthPlan<A>
     const TID_FLAGS: u64 = 0x100000 | 0x200000 | 0x1000000;
     // This profile has no semop and therefore no undo entries. Accept
     // both empty and shared empty undo lists via common clone admission.
-    if !plan.threaded || args.flags & !(CLONE_SETTLS | TID_FLAGS | SYSVSEM) != SHARED_THREAD {
+    if !plan.threaded
+        || args.flags & !(CLONE_SETTLS | TID_FLAGS | SYSVSEM | trames_kernel::clone::CLONE_PIDFD)
+            != SHARED_THREAD
+    {
         return Err(38);
     }
     if args.stack >= A::ADDRESS_LIMIT {

@@ -82,6 +82,12 @@ impl Drop for Watch {
 }
 
 impl Watch {
+    pub(super) fn signal_mask(&self) -> Option<u64> {
+        match &self.kind {
+            Kind::Signal(mask) => Some(mask.get()),
+            _ => None,
+        }
+    }
     pub(super) fn events(&self, sources: &mut Sources, mask: u16) -> (u16, [u64; 2]) {
         sources.track(&self.notify);
         match &self.kind {

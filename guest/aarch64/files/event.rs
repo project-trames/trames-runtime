@@ -188,7 +188,7 @@ impl Sources {
                 self.tty = true;
                 (files.tty.as_ref().unwrap().events(mask), none)
             }
-            Object::Node(_) => (mask & 0x145, none),
+            Object::Node(_) | Object::Info(_) => (mask & 0x145, none),
             Object::Pipe(end) => {
                 if !self.pipes.iter().any(|p| Rc::ptr_eq(p, &end.pipe)) {
                     self.pipes.push(end.pipe.clone())
@@ -198,6 +198,10 @@ impl Sources {
             Object::Socket(s) => {
                 self.track(&s.notify);
                 s.events(mask)
+            }
+            Object::Pid(h) => {
+                self.track(&h.0.notify);
+                h.0.identity.poll(mask)
             }
             Object::Watch(w) => w.events(self, mask),
             Object::Event(c) => {
@@ -297,7 +301,7 @@ impl Epoll {
                 child.check(self, self.above() + 1)?
             }
         }
-        if matches!(open.object, Object::Node(_)) && !files.is_tty(open) {
+        if matches!(open.object, Object::Node(_) | Object::Info(_)) && !files.is_tty(open) {
             return Err(1);
         }
         let mut items = self.items.borrow_mut();
