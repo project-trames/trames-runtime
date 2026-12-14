@@ -73,5 +73,6 @@ int main(int argc, char **argv) {
     }
     uint32_t result = *(uint32_t *)((char *)run + run->io.data_offset);
     printf("KVM_RUN=1 exit=OUT result=%#x rip=%llx\n", result, regs.rip);
+    if ((result >> 8) == 0x4d3500) return (int)(result & 255);
     return result != 0x4d340001;
 }

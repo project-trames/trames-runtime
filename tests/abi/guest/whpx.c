@@ -66,6 +66,9 @@ int main(int argc, char **argv) {
     WHV_X64_IO_PORT_ACCESS_CONTEXT io = stop.IoPortAccess;
     printf("port=%#x result=%#llx write=%u size=%u\n", (unsigned)io.PortNumber, io.Rax,
            (unsigned)io.AccessInfo.IsWrite, (unsigned)io.AccessInfo.AccessSize);
-    return !(io.PortNumber == 0xf4 && io.AccessInfo.IsWrite &&
-             io.AccessInfo.AccessSize == 4 && (UINT32)io.Rax == 0x4d340001);
+    if (io.PortNumber != 0xf4 || !io.AccessInfo.IsWrite || io.AccessInfo.AccessSize != 4)
+        return 1;
+    UINT32 result = (UINT32)io.Rax;
+    if ((result >> 8) == 0x4d3500) return (int)(result & 255);
+    return result != 0x4d340001;
 }

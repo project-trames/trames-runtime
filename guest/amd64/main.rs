@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Fixed, single-vCPU bring-up. Only the paired static ABI probe is supported.
+//! Fixed, single-vCPU bring-up. Trusted static ELF programs in a fixed boot window.
 #![no_std]
 #![no_main]
 
@@ -16,6 +16,7 @@ use trames_kernel::sync::guest::{Preemption, SpinLock};
 extern crate alloc;
 #[path = "../../tests/abi/kernel-link/src/arena.rs"]
 mod arena;
+mod console;
 mod futex;
 mod image;
 mod schedule;
@@ -92,7 +93,14 @@ extern "C" fn dispatch(
         frame.rip,
     );
     let call = entry.dispatch_number();
+    if (0x7fff0000..=0x7fff0003).contains(&call) && !image::probe() {
+        frame.rax = (-38i64) as u64;
+        return Action::Return;
+    }
     frame.rax = match call {
+        1 | 3 | 32 => {
+            console::run(call, entry.args).unwrap_or_else(|n| 0u64.wrapping_sub(u64::from(n)))
+        }
         39 | 186 => u64::from(
             schedule::current()
                 .query(if call == 39 { 172 } else { 178 })
@@ -132,7 +140,9 @@ extern "C" fn dispatch(
             pc
         }
         24 => {
-            nested_fault();
+            if image::probe() {
+                nested_fault();
+            }
             frame.rax = 0;
             return Action::Yield;
         }
@@ -145,6 +155,11 @@ extern "C" fn dispatch(
                 return futex::dispatch(entry.args, frame);
             }
             (-14i64) as u64
+        }
+        231 if !image::probe() => finish_program(entry.args[0]),
+        60 if !image::probe() => {
+            schedule::retire();
+            return Action::Exit;
         }
         60 => {
             let resident = *PAGE.try_lock(&PREEMPT, 0).unwrap() == Residency::RESIDENT;
@@ -199,6 +214,10 @@ extern "C" fn page_fault(address: u64, error: u64) {
         asm!("invlpg [{}]", in(reg) base, options(nostack, preserves_flags));
     }
     *state = Residency::RESIDENT;
+}
+
+fn finish_program(status: u64) -> ! {
+    finish(0x4d350000 | (status as u32 & 255))
 }
 
 fn finish(code: u32) -> ! {

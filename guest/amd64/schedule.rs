@@ -173,6 +173,9 @@ extern "C" fn switch_task(
     };
     let mut next = match other {
         Some(saved) => saved,
+        None if action == Action::Exit && !super::image::probe() => {
+            super::finish_program(frame.rdi)
+        }
         None if action == Action::Exit => {
             assert!(futex::idle() && !arena::UNDER_GATE.load(Relaxed) && arena::remaining() != 0);
             finish(0x4d340001)

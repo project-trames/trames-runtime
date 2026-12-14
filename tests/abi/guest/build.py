@@ -16,7 +16,7 @@ PAGE = 4096
 NX = 1 << 63
 
 
-def pack(kernel, user):
+def pack(kernel, user, *, program=False):
     ram = bytearray(2 << 20)
 
     def put(addr, value):
@@ -46,6 +46,8 @@ def pack(kernel, user):
     if len(data) > 0x50000:
         raise ValueError('user ELF exceeds the boot file window')
     put(0x11f000, len(data))
+    put(0x11f008, int(program))
+    map_pages(0x6000, 0x7000, NX | 2)
     ram[0x120000:0x120000 + len(data)] = data
     map_pages(0x11f000, 0x170000, NX)
     # Poison the private backing. Guest must clear BSS and publish user PTEs.
@@ -76,7 +78,11 @@ def main():
     parser.add_argument('--simd', action='store_true', help='enable SSE2 and save state on entry')
     parser.add_argument('--negative', action='store_true', help='lose XMM14 on purpose (SSE2 only)')
     parser.add_argument('--overflow', action='store_true', help='fault on the main stack guard')
+    parser.add_argument('--program', type=Path, help='trusted static ELF in the boot window')
+    parser.add_argument('--init', action='store_true', help='build the standalone Linux init example')
     options = parser.parse_args()
+    if options.program and options.init:
+        parser.error('choose a user program or --init')
     if options.overflow and options.negative:
         parser.error('choose one failure probe')
     simd = options.simd
@@ -111,13 +117,19 @@ def main():
     inspect_code(kernel, 'x86_64', guest=True, simd=simd)
     tools = Path(subprocess.check_output(['rustc', '--print', 'target-libdir'],
                                          text=True).strip()).parent / 'bin'
-    obj = directory / 'guest-user.o'
-    subprocess.run(['clang', '--target=x86_64-linux-gnu', '-c', HERE / 'user.S',
-                    '-o', obj], check=True)
-    subprocess.run([tools / 'rust-lld', '-flavor', 'gnu', '-m', 'elf_x86_64',
-                    '-T', HERE / 'user.ld', obj, '-o', user], check=True)
-    image = directory / 'guest.ram'
-    image.write_bytes(pack(kernel, user))
+    if options.program:
+        user = options.program
+    else:
+        if options.init:
+            user = directory / 'guest-init'
+        obj = user.with_suffix('.o')
+        source = HERE / ('init.S' if options.init else 'user.S')
+        subprocess.run(['clang', '--target=x86_64-linux-gnu', '-c', source, '-o', obj], check=True)
+        subprocess.run([tools / 'rust-lld', '-flavor', 'gnu', '-m', 'elf_x86_64',
+                        '-T', HERE / 'user.ld', obj, '-o', user], check=True)
+    program = bool(options.program or options.init)
+    image = directory / ('program.ram' if program else 'guest.ram')
+    image.write_bytes(pack(kernel, user, program=program))
     print(image)
 
 

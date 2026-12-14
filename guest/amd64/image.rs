@@ -14,6 +14,11 @@ const PAGES: usize = ((END - BASE) / PAGE_SIZE) as usize;
 const NX: u64 = 1 << 63;
 pub const SP: u64 = 0x1eff00;
 
+pub fn probe() -> bool {
+    // SAFETY: the fixed boot record is immutable and supervisor-only.
+    unsafe { (0x11f008 as *const u64).read() == 0 }
+}
+
 #[no_mangle]
 extern "C" fn load_user() -> u64 {
     // SAFETY: fixed supervisor-only boot record and immutable file window.

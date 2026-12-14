@@ -35,6 +35,15 @@ static struct stamp sample(void) {
 }
 
 static void report(void *ram, struct stamp start, struct stamp end) {
+    if (((const uint64_t *)ram)[0x11f008 / 8] == 1) {
+        const unsigned char *console = (const unsigned char *)ram + 0x6000;
+        uint32_t n = *(const uint32_t *)console;
+        if (n > 4092) { puts("invalid console length"); return; }
+        printf("OUTPUT ");
+        for (uint32_t i = 0; i < n; ++i) printf("%02x", (unsigned)console[4+i]);
+        putchar('\n');
+        return;
+    }
     const uint64_t *ticks = (const uint64_t *)((char *)ram + 0x190000);
     const unsigned char *stack = (const unsigned char *)ram + 0xf0000;
     unsigned untouched = 0;

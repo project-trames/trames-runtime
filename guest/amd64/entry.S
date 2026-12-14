@@ -220,7 +220,10 @@ syscall_entry:
     enter_fp
     // The null probe pays the same entry and FP policy, with no Rust call.
     cmp dword ptr [rdi + 14*8], 0x7fff0000
+    jne 3f
+    cmp qword ptr [0x11f008], 0
     je 1f
+3:
 .if kernel_simd
     mov rsi, rsp
 .else
