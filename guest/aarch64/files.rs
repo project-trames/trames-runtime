@@ -11,7 +11,7 @@ use core::cell::RefCell;
 use trames_kernel::files::{
     open::{self, OpenHow, MAX_PATH, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_LARGEFILE, O_TRUNC},
     status::{O_APPEND, O_PATH},
-    CloseOnExec, FileSlot, PositionState, Seek, SeekError, Table,
+    CloseOnExec, FileSlot, PositionState, Reservation, Seek, SeekError, Table,
 };
 
 const LIMIT: u32 = 64;
@@ -56,7 +56,20 @@ impl FileSlot for Slot {
     }
 }
 
+// Owned continuation. The descriptor may be closed or replaced while
+// a write is outstanding. Hold the description itself, never a borrow.
+enum Resume {
+    Open(Reservation<1>, Slot),
+    Write {
+        open: Rc<Description>,
+        pos: Option<u64>,
+    },
+    Return(u64),
+    Sync,
+}
+
 struct Files {
+    resume: Option<Resume>,
     root: Root,
     cwd: usize,
     mask: u32,
@@ -74,6 +87,7 @@ pub fn mount(root: Root) {
         table.insert(fd, Slot::new(Object::Stream(fd), u32::from(fd != 0)));
     }
     *FILES.0.borrow_mut() = Some(Files {
+        resume: None,
         root,
         cwd: 0,
         mask: 0o022,
@@ -159,45 +173,57 @@ impl Files {
                 }
                 (
                     self.root
-                        .create(dir, part, how.mode() & 0o777 & !self.mask, wall_seconds())?,
+                        .create(dir, part, how.mode() & 0o777 & !self.mask)?,
                     true,
                 )
             }
             Ok(_) if flags & O_CREAT != 0 && flags & 0x80 != 0 => return Err(17),
             result => (result?, false),
         };
-        let node = self.root.node(id);
-        if flags & O_DIRECTORY != 0 && node.kind() != DIR {
-            return Err(20);
-        }
-        if flags & O_PATH == 0 && !created {
-            if node.kind() == LINK {
-                return Err(40);
+        if !created {
+            let node = self.root.node(id);
+            if flags & O_DIRECTORY != 0 && node.kind() != DIR {
+                return Err(20);
             }
-            let writing = flags & (3 | O_TRUNC) != 0;
-            if writing {
-                if node.kind() == DIR {
-                    return Err(21);
+            if flags & O_PATH == 0 {
+                if node.kind() == LINK {
+                    return Err(40);
                 }
-                if !self.root.writable(id) {
-                    return Err(30);
+                let writing = flags & (3 | O_TRUNC) != 0;
+                if writing {
+                    if node.kind() == DIR {
+                        return Err(21);
+                    }
+                    if !self.root.writable(id) {
+                        return Err(30);
+                    }
+                }
+                let mut want = if flags & 3 == 1 { 0 } else { 4 };
+                if writing {
+                    want |= 2
+                }
+                process::access(node.inode(), want)?;
+                if flags & O_TRUNC != 0 {
+                    self.root.resize(id, 0)?
                 }
             }
-            let mut want = if flags & 3 == 1 { 0 } else { 4 };
-            if writing {
-                want |= 2
-            }
-            process::access(node.inode(), want)?;
-            if flags & O_TRUNC != 0 {
-                self.root.resize(id, 0, wall_seconds())?
-            }
         }
+        let delayed = created || flags & O_TRUNC != 0;
         let flags = if flags & O_PATH == 0 {
             (flags | O_LARGEFILE) & !(O_CREAT | 0x80 | O_TRUNC)
         } else {
             flags
         };
-        self.table.insert(n, Slot::new(Object::Node(id), flags));
+        let slot = Slot::new(Object::Node(id), flags);
+        if delayed {
+            // No scheduling point since available(). Reserve before
+            // notifying so dup3 sees EBUSY until publication or rollback.
+            let ticket = self.table.reserve::<1>(LIMIT).unwrap();
+            assert_eq!(ticket.numbers(), [n]);
+            self.resume = Some(Resume::Open(ticket, slot));
+        } else {
+            self.table.insert(n, slot);
+        }
         Ok(n.into())
     }
     fn change(&mut self, id: usize) -> ResultCode {
@@ -314,7 +340,7 @@ impl Files {
                 if a[1] > i64::MAX as u64 {
                     return Err(22);
                 }
-                self.root.resize(id, a[1], wall_seconds())?;
+                self.root.resize(id, a[1])?;
                 Ok(0)
             }
             166 => Ok(core::mem::replace(&mut self.mask, fd & 0o777) as u64),
@@ -459,14 +485,14 @@ impl Files {
                             if ofd.flags & O_APPEND != 0 {
                                 pos = self.root.data(id).len() as u64
                             }
-                            let written = write_file(&mut self.root, id, pos, n, a)?;
-                            if n != 68 && written != 0 {
-                                ofd.pos.borrow_mut().value = pos + written
+                            write_file(&mut self.root, id, pos, n, a)?;
+                            if self.root.pending() {
+                                self.resume = Some(Resume::Write {
+                                    open: ofd.clone(),
+                                    pos: (n != 68).then_some(pos),
+                                });
                             }
-                            if ofd.flags & 0x1000 != 0 && written != 0 {
-                                self.root.flush(id, ofd.flags & 0x100000 == 0)?;
-                            }
-                            return Ok(written);
+                            return Ok(0);
                         }
                         if ofd.flags & 1 != 0 {
                             return Err(9);
@@ -511,7 +537,7 @@ impl Files {
 // Snapshot user bytes before I/O. A short write remains visible only
 // for the completed prefix. Each request has one fixed transfer window.
 #[inline(never)]
-fn write_file(root: &mut Root, id: usize, pos: u64, n: u32, args: [u64; 6]) -> ResultCode {
+fn write_file(root: &mut Root, id: usize, pos: u64, n: u32, args: [u64; 6]) -> Result<(), u32> {
     let mut payload = [0u8; 8192];
     let mut used = 0;
     let count = if n == 66 { args[2] } else { 1 };
@@ -550,12 +576,106 @@ fn write_file(root: &mut Root, id: usize, pos: u64, n: u32, args: [u64; 6]) -> R
             break;
         }
     }
-    root.write(id, pos, &payload[..used], wall_seconds())
-        .map(|n| n as u64)
+    root.write(id, pos, &payload[..used])
 }
 
-pub fn call(n: u32, args: [u64; 6]) -> ResultCode {
-    FILES.0.borrow_mut().as_mut().unwrap().call(n, args)
+pub enum Outcome {
+    Ready(ResultCode),
+    Submit,
+    Wait,
+    Stale,
+}
+
+impl Files {
+    fn conflicts(&self, n: u32, a: [u64; 6]) -> bool {
+        let fd = a[0] as u32;
+        match n {
+            45 | 46 | 81..=83 | 267 => true,
+            56 => a[2] as u32 & (O_CREAT | O_TRUNC) != 0,
+            64 | 66 | 68 => self
+                .table
+                .get(&fd)
+                .is_some_and(|s| matches!(s.open.object, Object::Node(_))),
+            62 | 63 | 71 => {
+                let Some(Resume::Write { open, pos: Some(_) }) = &self.resume else {
+                    return false;
+                };
+                let input = if n == 71 { a[1] as u32 } else { fd };
+                (n != 71 || a[2] == 0)
+                    && self
+                        .table
+                        .get(&input)
+                        .is_some_and(|s| Rc::ptr_eq(&s.open, open))
+            }
+            _ => false,
+        }
+    }
+
+    fn complete(&mut self) -> Outcome {
+        let Some(result) = self.root.complete(wall_seconds()) else {
+            return Outcome::Stale;
+        };
+        let resume = self.resume.take().unwrap();
+        Outcome::Ready(match resume {
+            Resume::Open(ticket, slot) => match result {
+                Ok(_) => Ok(self.table.publish(ticket, [slot])[0] as u64),
+                Err(e) => {
+                    self.table.cancel(ticket);
+                    Err(e)
+                }
+            },
+            Resume::Write { open, pos } => {
+                let n = match result {
+                    Ok(n) => n as u64,
+                    Err(e) => return Outcome::Ready(Err(e)),
+                };
+                if let Some(pos) = pos {
+                    open.pos.borrow_mut().value = pos + n
+                }
+                if open.flags & 0x1000 != 0 {
+                    let Object::Node(id) = open.object else {
+                        unreachable!()
+                    };
+                    if let Err(e) = self.root.flush(id, open.flags & 0x100000 == 0) {
+                        return Outcome::Ready(Err(e));
+                    }
+                    self.resume = Some(Resume::Return(n));
+                    return Outcome::Submit;
+                }
+                Ok(n)
+            }
+            Resume::Sync => Ok(0),
+            Resume::Return(value) => result.map(|_| value),
+        })
+    }
+}
+
+pub fn call(n: u32, args: [u64; 6]) -> Outcome {
+    let mut owner = FILES.0.borrow_mut();
+    let files = owner.as_mut().unwrap();
+    let busy = files.root.pending();
+    if busy && files.conflicts(n, args) {
+        return Outcome::Wait;
+    }
+    let result = files.call(n, args);
+    if busy && result.is_ok() {
+        super::schedule::io_record(3)
+    }
+    if !busy && files.root.pending() {
+        let value = result.unwrap();
+        files.resume.get_or_insert(if n == 81 {
+            Resume::Sync
+        } else {
+            Resume::Return(value)
+        });
+        Outcome::Submit
+    } else {
+        Outcome::Ready(result)
+    }
+}
+
+pub fn complete() -> Outcome {
+    FILES.0.borrow_mut().as_mut().unwrap().complete()
 }
 
 pub fn events(fd: i32, requested: u16, eof: bool) -> u16 {

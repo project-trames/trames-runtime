@@ -66,8 +66,9 @@ impl Registers for Frame {
 }
 
 fn store_notify() {
-    // SAFETY: dedicated device port. The runner stops the sole vCPU
-    // until the result is written. No spin guard spans this transfer.
+    assert!(!smp::pin().disabled());
+    // SAFETY: the doorbell publishes the staged request after registering
+    // the waiter. IRQs stay masked until its frame is saved.
     unsafe {
         asm!("dsb ish", "str w0, [x1]", "dmb ish", in("w0") 1u32, in("x1") 0x600010u64, options(nostack))
     }
@@ -81,7 +82,7 @@ extern "C" fn load_user() -> exec::Start {
         let (start, heap, volume) = exec::load::<Aarch64Abi>(memory::install, process::access);
         let mut volume = volume;
         // SAFETY: sole boot owner, once, before entering the first task.
-        unsafe { volume.attach(store_notify) }.unwrap_or_else(|| finish(0xe01c));
+        unsafe { volume.attach() }.unwrap_or_else(|| finish(0xe01c));
         files::mount(volume);
         memory::init_program(heap);
         return start;
@@ -166,7 +167,22 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         | 267
             if exec::enabled() =>
         {
-            files::call(number, args)
+            match files::call(number, args) {
+                files::Outcome::Ready(result) => result,
+                files::Outcome::Submit => {
+                    schedule::park_io(false);
+                    store_notify();
+                    return Action::Park;
+                }
+                files::Outcome::Wait => {
+                    // Not admitted. No input was copied or side effect
+                    // performed. Re-enter the original SVC after wake.
+                    frame.pc -= 4;
+                    schedule::park_io(true);
+                    return Action::Park;
+                }
+                files::Outcome::Stale => unreachable!(),
+            }
         }
         160 => memory::store(
             args[0],

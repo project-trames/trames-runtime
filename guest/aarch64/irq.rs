@@ -9,6 +9,7 @@ use trames_kernel::placement::FAIR_QUANTUM_NS;
 const DIST: usize = 0x8000000;
 const REDIST: usize = 0xa000000;
 const RECALL: u64 = 32;
+const STORE: u64 = 35;
 const TIMER: u64 = 27;
 const SGI: u64 = 1;
 
@@ -76,7 +77,15 @@ extern "C" fn init_irq() {
         // SAFETY: optional edge-triggered SPI, routed by Aff0. The
         // provider sends only after both CPUs have entered the guest.
         unsafe {
-            if (0x11f020 as *const u64).read() == 1 {
+            if super::exec::enabled() {
+                // SPI 35: edge-triggered storage completion on CPU 0.
+                write(DIST + 0x84, 8);
+                write(DIST + 0x420, 0x80808080);
+                write(DIST + 0xc08, 0x80);
+                ((DIST + 0x6118) as *mut u64).write_volatile(0);
+                write(DIST + 0x104, 8);
+                wait_clear(DIST, 1 << 31);
+            } else if (0x11f020 as *const u64).read() == 1 {
                 let target = (0x11f030 as *const u64).read();
                 assert!(target < n as u64);
                 // SPI 32 carries recalls, 33 and 34 request a safe
@@ -329,6 +338,7 @@ fn acknowledge(user: bool) -> Action {
             }
         }
         RECALL => Action::Return,
+        STORE if super::exec::enabled() => Action::Return,
         33 | 34 if id == 33 + smp::cpu() as u64 => Action::Freeze,
         SGI => {
             // The CPU may already be executing an unopposed task when
@@ -349,7 +359,11 @@ fn acknowledge(user: bool) -> Action {
     unsafe { asm!("msr ICC_EOIR1_EL1, {}", "isb", in(reg) id, options(nostack)) }
     // No active GIC interrupt, preemption pin or scheduler guard may
     // span an external return. The memory owner rechecks under SPACE.
-    if id == RECALL {
+    if id == STORE {
+        if super::schedule::complete_io() && user {
+            return Action::Slice;
+        }
+    } else if id == RECALL {
         memory::recall(user);
     } else if expired {
         memory::expire();

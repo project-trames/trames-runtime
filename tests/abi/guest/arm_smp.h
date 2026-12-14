@@ -36,9 +36,6 @@ static void stop_peer(int sig) {
 enum { POOL_BASE = 2 << 20, RANGE = 64 * 4096, SLOTS = 8 };
 static unsigned char *base;
 static void *loans[SLOTS];
-#ifndef __APPLE__
-static int provider;
-#endif
 
 // Serialized by the device lock, never by a Guest guard. Refuse stale
 // replays, duplicate grants, unverifiable aliases and unowned returns.

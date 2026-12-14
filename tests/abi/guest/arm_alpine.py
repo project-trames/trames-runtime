@@ -116,9 +116,9 @@ def bundle(image, volume, argv, stdin):
     return ram
 
 
-def run(runner, path, ram, expected, code, store=None):
+def run(runner, path, ram, expected, code, store=None, control='--store'):
     path.write_bytes(ram)
-    mode = ['--exec'] if store is None else ['--store', *store]
+    mode = ['--exec'] if store is None else [control, *store]
     result = subprocess.run([runner, path, *mode], capture_output=True, text=True, timeout=8)
     out = result.stdout
     if result.returncode or 'FAULT 0 0 0\n' not in out:
@@ -131,7 +131,10 @@ def run(runner, path, ram, expected, code, store=None):
         raise ValueError(f'unexpected result {result}')
     if store is not None:
         count, service = map(int, re.search(r'^STORE (.*)$', out, re.M)[1].split())
-        return calls, faults, stack, ns, count, service
+        io = list(map(int, re.search(r'^IO (.*)$', out, re.M)[1].split()))
+        if control == '--store' and (io[0] != io[1] or io[0] > count or (count and not io[0])):
+            raise ValueError(f'lost or duplicated wake {result}')
+        return calls, faults, stack, ns, count, service, *io
     return calls, faults, stack, ns, sorted(missing)
 
 

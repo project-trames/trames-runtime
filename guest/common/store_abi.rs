@@ -2,7 +2,7 @@
 //! Single owner, single outstanding transfer. No guest-provided addresses.
 //! Handles are indexes into this launch's immutable grant table. They
 //! cannot be removed or reused until the VM and its store are closed.
-pub const VERSION: u64 = u64::from_le_bytes(*b"TRMOBJ01");
+pub const VERSION: u64 = u64::from_le_bytes(*b"TRMOBJ02");
 pub const MAX: usize = 16;
 pub const SIZE: usize = 8192;
 pub const PREFIX: &[u8] = b"/tmp/";
@@ -13,6 +13,9 @@ pub const FLUSH: u64 = 4;
 pub const SYNC_VOLUME: u64 = 5;
 pub const DIRECTORY_HANDLE: usize = MAX;
 pub const CONTROL: usize = 0x134000;
+// Completion words are separate from the immutable submitted request.
+// The host stores the result before release-publishing the serial.
+pub const COMPLETION: usize = 0x136100;
 pub const INDEX: usize = 0x138000;
 pub const CONTENT: usize = 0x140000;
 pub const HEADER: usize = 64;

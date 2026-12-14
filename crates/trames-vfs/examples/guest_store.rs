@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Host adapter for the isolated, single-vCPU persistence fixture.
 //! VFS owns the existing v4 lock, recovery, quota, objects and journal.
+#![recursion_limit = "512"]
 #[path = "../../../guest/common/store_abi.rs"]
 mod abi;
 use abi::*;
+// Reuse the session disk executor without pulling in a CPU or session.
+#[path = "../../trames-session/src/workers/disk_queue.rs"]
+mod disk_queue;
 use std::{
     ffi::{c_char, c_void, CStr},
     path::Path,
     slice,
 };
+use std::{sync::mpsc, time::Instant};
 use trames_vfs::{DiskOptions, Errno, StorageLimits, Vfs};
 
 type Result<T> = std::result::Result<T, Errno>;
@@ -86,6 +91,7 @@ impl Store {
         let mut nonce = [0; 8];
         getrandom::fill(&mut nonce).map_err(|_| Errno(5))?;
         let epoch = u64::from_le_bytes(nonce).max(1);
+        ram[COMPLETION..COMPLETION + 16].fill(0);
         ram[CONTROL..CONTROL + 8].copy_from_slice(&VERSION.to_le_bytes());
         ram[CONTROL + 8..CONTROL + 16].copy_from_slice(&epoch.to_le_bytes());
         ram[CONTROL + 16..CONTROL + 24].copy_from_slice(&(files.len() as u64).to_le_bytes());
@@ -101,7 +107,8 @@ impl Store {
         let [version, epoch, serial, op, handle, arg, length, pending] = std::array::from_fn(|i| {
             u64::from_le_bytes(packet[i * 8..i * 8 + 8].try_into().unwrap())
         });
-        if version != VERSION
+        if self.epoch == 0
+            || version != VERSION
             || epoch != self.epoch
             || self.serial.checked_add(1) != Some(serial)
             || pending != u64::MAX
@@ -144,6 +151,71 @@ impl Store {
     }
 }
 
+type Signal = extern "C" fn(u64, i64, u64);
+
+struct Job {
+    owner: Box<Store>,
+    packet: Box<[u8; HEADER + SIZE]>,
+    send: mpsc::Sender<Box<Store>>,
+    signal: Signal,
+    delay: u32,
+}
+impl Job {
+    fn finish(self, status: i64, started: Instant) {
+        let serial = u64::from_le_bytes(self.packet[16..24].try_into().unwrap());
+        // The next submission may arrive as soon as the interrupt is visible.
+        // Return ownership first. This queue has a single possible grant.
+        if self.send.send(self.owner).is_ok() {
+            (self.signal)(serial, status, started.elapsed().as_nanos() as u64);
+        }
+    }
+}
+
+impl disk_queue::Work for Job {
+    fn run(mut self) {
+        let start = Instant::now();
+        if self.delay != 0 {
+            std::thread::sleep(std::time::Duration::from_millis(self.delay.into()));
+        }
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.owner.apply(&self.packet)
+        }));
+        let status = match outcome {
+            Ok(Ok(n)) => n as i64,
+            Ok(Err(e)) => -i64::from(e.0),
+            // Unknown commit state. Never retry against this owner.
+            Err(_) => {
+                self.owner.epoch = 0;
+                -5
+            }
+        };
+        self.finish(status, start);
+    }
+    fn fail(mut self) {
+        self.owner.epoch = 0;
+        self.finish(-5, Instant::now())
+    }
+    fn may_run_inline(&self) -> bool {
+        false
+    }
+}
+struct Device {
+    queue: disk_queue::Queue<Job>,
+    send: mpsc::Sender<Box<Store>>,
+    receive: mpsc::Receiver<Box<Store>>,
+}
+impl Device {
+    fn new(store: Store) -> Self {
+        let (send, receive) = mpsc::channel();
+        assert!(send.send(Box::new(store)).is_ok());
+        Self {
+            queue: disk_queue::Queue::new(1),
+            send,
+            receive,
+        }
+    }
+}
+
 // SAFETY: arm.c supplies a live C path and exclusive, stopped VM RAM.
 // Only its single run loop owns the returned allocation.
 #[no_mangle]
@@ -153,7 +225,7 @@ unsafe extern "C" fn store_open(path: *const c_char, budget: u64, ram: *mut u8) 
     };
     let ram = unsafe { slice::from_raw_parts_mut(ram, CONTENT + MAX * SIZE) };
     match Store::open(Path::new(path), budget, ram) {
-        Ok(store) => Box::into_raw(Box::new(store)).cast(),
+        Ok(store) => Box::into_raw(Box::new(Device::new(store))).cast(),
         Err(e) => {
             eprintln!("store open {e:?}");
             std::ptr::null_mut()
@@ -161,26 +233,34 @@ unsafe extern "C" fn store_open(path: *const c_char, budget: u64, ram: *mut u8) 
     }
 }
 #[no_mangle]
-unsafe extern "C" fn store_call(store: *mut c_void, ram: *mut u8) {
-    // SAFETY: fixed window, VM stopped for the entire transfer. Snapshot
-    // before validation so no references into guest RAM reach the backend.
-    let (store, packet) = unsafe {
-        (
-            &mut *store.cast::<Store>(),
-            ram.add(CONTROL).cast::<[u8; HEADER + SIZE]>(),
-        )
+unsafe extern "C" fn store_call(
+    device: *mut c_void,
+    ram: *const u8,
+    signal: Signal,
+    delay: u32,
+) -> bool {
+    // SAFETY: arm.c stops the sole vCPU while copying this fixed window.
+    // No pointer into RAM or Guest frame is passed to the worker.
+    let device = unsafe { &*device.cast::<Device>() };
+    let Ok(owner) = device.receive.try_recv() else {
+        return false;
     };
-    let request = unsafe { packet.read() };
-    let status = match store.apply(&request) {
-        Ok(n) => n as i64,
-        Err(e) => -i64::from(e.0),
-    };
-    unsafe { ram.add(CONTROL + 56).cast::<i64>().write(status) };
+    let packet = Box::new(unsafe { ram.add(CONTROL).cast::<[u8; HEADER + SIZE]>().read() });
+    device.queue.submit(Job {
+        owner,
+        packet,
+        send: device.send.clone(),
+        signal,
+        delay,
+    });
+    true
 }
 #[no_mangle]
-unsafe extern "C" fn store_close(store: *mut c_void) {
-    // SAFETY: once, after the VM has stopped and no transfer is pending.
-    drop(unsafe { Box::from_raw(store.cast::<Store>()) })
+unsafe extern "C" fn store_close(device: *mut c_void) {
+    // SAFETY: once after the last run. Drain while the GIC and the
+    // completion area are still valid, including on exit_group.
+    let device = unsafe { Box::from_raw(device.cast::<Device>()) };
+    device.queue.shutdown();
 }
 
 #[cfg(test)]

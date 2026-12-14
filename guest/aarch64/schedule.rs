@@ -37,7 +37,16 @@ struct Alarm {
     bucket: Option<usize>,
 }
 
+// The external grant is single-flight. Only the TID-tagged owner can
+// receive its result. Other callers have not yet entered their syscall.
+#[derive(Default)]
+struct Io {
+    owner: Option<Key>,
+    waiting: [Option<Key>; TASKS],
+}
+
 struct Run {
+    io: Io,
     alarms: [Option<Alarm>; TASKS],
     queue: Queue,
     sleeping: [bool; 2],
@@ -51,6 +60,7 @@ struct Run {
 impl Default for Run {
     fn default() -> Self {
         Self {
+            io: Io::default(),
             alarms: [None; TASKS],
             queue: Queue::default(),
             sleeping: [false; 2],
@@ -433,6 +443,62 @@ pub fn expire() -> bool {
     ready
 }
 
+// Single-CPU boot profile, IRQs masked. No queue lock crosses a
+// doorbell, a cache copy, or a task handoff.
+pub fn park_io(wait: bool) {
+    let key = active();
+    let mut owner = smp::lock(&QUEUE);
+    let run = owner.get_or_insert_with(Run::default);
+    if wait {
+        assert!(run.io.owner.is_some());
+        assert!(run.io.waiting[key.slot].replace(key).is_none());
+        io_record(2);
+    } else {
+        assert!(run.io.owner.replace(key).is_none());
+        io_record(0);
+    }
+}
+
+pub fn complete_io() -> bool {
+    use super::files::Outcome;
+    let value = match super::files::complete() {
+        Outcome::Stale => {
+            io_record(5);
+            return false;
+        }
+        Outcome::Submit => {
+            // A synchronous write now needs its flush. The original
+            // owner and backpressure waiters stay parked.
+            super::store_notify();
+            return false;
+        }
+        Outcome::Ready(value) => value.unwrap_or_else(|e| 0u64.wrapping_sub(e.into())),
+        Outcome::Wait => unreachable!(),
+    };
+    let mut guard = smp::lock(&QUEUE);
+    let run = guard.as_mut().unwrap();
+    let key = run.io.owner.take().unwrap();
+    let q = &mut run.queue;
+    assert!(q.results[key.slot].replace(value).is_none());
+    q.enqueue(key, State::Sleeping);
+    for waiter in &mut run.io.waiting {
+        if let Some(key) = waiter.take() {
+            assert!(q.results[key.slot].is_none());
+            q.enqueue(key, State::Sleeping);
+        }
+    }
+    io_record(1);
+    true
+}
+
+pub fn io_record(index: usize) {
+    // SAFETY: distinct from all other reports, owned by boot CPU.
+    unsafe {
+        let p = (0xa900 as *mut u64).add(index);
+        p.write_volatile(p.read_volatile() + 1);
+    }
+}
+
 // Births, transfers, waits, wakes, individual exits, early wakes, migrations.
 fn record(index: usize) {
     // Indices 24 and 25 count completed sleeps and futex timeouts.
@@ -583,6 +649,7 @@ fn select(
         }
         if !run.finished
             && run.retiring == 0
+            && run.io.owner.is_none()
             && run.alarms.iter().all(Option::is_none)
             && !q
                 .state
@@ -601,6 +668,9 @@ fn select(
         }
         run.untimed[smp::cpu()] = false;
         run.sleeping[smp::cpu()] = true;
+        if run.io.owner.is_some() {
+            io_record(4)
+        }
         drop(owner);
         smp::sleep();
     };

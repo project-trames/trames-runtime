@@ -34,18 +34,46 @@ static uint64_t now(void) {
 }
 
 static size_t ram_size = RAM;
+#ifndef __APPLE__
+static int provider;
+#endif
 #ifdef GUEST_STORE
 enum { STORE_PORT = ENDPOINT + 16 };
 extern void *store_open(const char *, uint64_t, unsigned char *);
-extern void store_call(void *, unsigned char *);
+typedef void (*store_signal)(uint64_t, int64_t, uint64_t);
+extern bool store_call(void *, const unsigned char *, store_signal, uint32_t);
 extern void store_close(void *);
 static void *store;
-static uint64_t requests, service;
+static _Atomic uint64_t *completion;
+static uint64_t requests, service, delivered, early;
+static bool delay_io, early_io;
+static void pulse(unsigned id);
+
+// Only the existing disk worker writes the response. The single vCPU
+// may be executing a different task, or asleep with IRQs masked.
+static void completed(uint64_t serial, int64_t result, uint64_t ns) {
+    service += ns;
+    ++delivered;
+    atomic_store_explicit(&completion[1], (uint64_t)result, memory_order_relaxed);
+    atomic_store_explicit(&completion[0], serial, memory_order_release);
+    pulse(35);
+}
 static void transfer(unsigned char *ram) {
-    uint64_t start = now();
-    store_call(store, ram);
-    service += now() - start;
+    if (!store_call(store, ram, completed, delay_io ? 60 : 0)) exit(2);
     ++requests;
+    // Timing control only. The normal path immediately reenters.
+    if (delay_io) pulse(35); // inject a stale interrupt before the real reply
+    if (early_io) {
+        usleep(20000);
+        if (atomic_load_explicit(&completion[0], memory_order_acquire) == requests) ++early;
+    }
+}
+static void drain(void) {
+    if (store) {
+        store_close(store);
+        store = NULL;
+        if (requests != delivered) exit(2);
+    }
 }
 #endif
 
@@ -183,6 +211,9 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     if (stop->reason != HV_EXIT_REASON_EXCEPTION || (syndrome >> 26) != 0x24 ||
         (syndrome & 0x1df0040) != 0x1800040 ||
         stop->exception.physical_address != ENDPOINT) exit(2);
+#ifdef GUEST_STORE
+    drain();
+#endif
     CHECK(hv_vcpu_destroy(cpu));
     CHECK(hv_vm_destroy());
     return (uint32_t)value;
@@ -259,6 +290,7 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     CALL(vm, KVM_ARM_PREFERRED_TARGET, &init);
     CALL(cpu, KVM_ARM_VCPU_INIT, &init);
     create_gic(vm);
+    provider = vm;
     reg(cpu, KVM_REG_ARM_CORE_REG(regs.pc), 0x10000);
     reg(cpu, KVM_REG_ARM_CORE_REG(regs.pstate), 0x3c5);
     reg(cpu, KVM_REG_ARM_CORE_REG(regs.regs[0]), 0);
@@ -291,6 +323,9 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
         stop->mmio.len != 4 || stop->mmio.phys_addr != ENDPOINT) exit(2);
     uint32_t value;
     memcpy(&value, stop->mmio.data, sizeof(value));
+#ifdef GUEST_STORE
+    drain();
+#endif
     munmap(stop, size);
     close(cpu);
     close(vm);
@@ -304,7 +339,9 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
 int main(int argc, char **argv) {
     bool launch = argc == 3 && !strcmp(argv[2], "--exec");
 #ifdef GUEST_STORE
-    bool writable = argc == 5 && !strcmp(argv[2], "--store");
+    delay_io = argc == 5 && !strcmp(argv[2], "--store-delay");
+    early_io = argc == 5 && !strcmp(argv[2], "--store-early");
+    bool writable = delay_io || early_io || (argc == 5 && !strcmp(argv[2], "--store"));
     launch |= writable;
 #endif
     if (launch) ram_size = RAM + CAPACITY;
@@ -335,6 +372,7 @@ int main(int argc, char **argv) {
         memset(ram + 0x134000, 0, 0x160000 - 0x134000);
 #ifdef GUEST_STORE
         if (writable) {
+            completion = (_Atomic uint64_t *)(ram + 0x136100);
             store = store_open(argv[3], strtoull(argv[4], NULL, 10), ram);
             if (!store) return 2;
         }
@@ -355,8 +393,13 @@ int main(int argc, char **argv) {
     uint64_t ns;
     uint32_t result = pair ? run_pair(ram, &ns) : run(ram, &ns);
 #ifdef GUEST_STORE
-    if (store) {
-        store_close(store);
+    if (writable) {
+        uint64_t records[6];
+        memcpy(records, ram + 0xa900, sizeof(records));
+        printf("IO %llu %llu %llu %llu %llu %llu %llu\n", (unsigned long long)records[0],
+               (unsigned long long)records[1], (unsigned long long)records[2],
+               (unsigned long long)records[3], (unsigned long long)records[4],
+               (unsigned long long)records[5], (unsigned long long)early);
         printf("STORE %llu %llu\n", (unsigned long long)requests, (unsigned long long)service);
     }
 #endif
