@@ -324,6 +324,8 @@
 
 **第二百零三批进度**见 [AArch64 Guest UNIX 套接字按需访问映射缓冲区](../validation/common-kernel-guest-arm-socket-pages-20261214.md)。M6 的单 vCPU 动态入口已将 UNIX 套接字的普通、向量、地址、控制消息和批量收发接入缺页等待。向 4 MiB 冷映射接收一字节，HVF 实测数据读块从 512 降至 1，嵌套 KVM 也只读 1 块。验证了冷页故障、描述符复用和并发读者。接下来把终端和事件设备的用户缓冲区准备移到实际可传输的位置。
 
+**第二百零四批进度**见 [AArch64 Guest 终端和事件设备按需访问映射缓冲区](../validation/common-kernel-guest-arm-device-pages-20261214.md)。M6 的单 vCPU 动态入口已将终端、标准流、eventfd、timerfd、signalfd、epoll、ppoll 和 pselect6 的缓冲区缺页接入等待恢复。HVF 上使用 4 MiB 缓冲区读一个 eventfd 计数，数据读块从 512 降至 1。已验证一次性事件、重复信号、临时信号掩码、并发替换映射及文件描述符。下一步用 Debian 的 D-Bus 守护进程与客户端检验真实服务的启动和通信，继续推进 systemd 所需的运行环境。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
