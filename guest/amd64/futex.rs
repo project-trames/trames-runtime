@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Fixed-memory adapter for the common futex table. There is at most one
 //! blocked peer in this two-thread fixture, and no host notification driver.
-use super::{schedule, Frame, PREEMPT};
+use super::{schedule, Cpu, Frame, PREEMPT};
 use alloc::sync::Arc;
 use core::{cell::RefCell, convert::Infallible, ops::DerefMut};
 use trames_kernel::{
@@ -12,23 +12,13 @@ use trames_kernel::{
         },
         queue::{Key, Platform, Resume, Selection, Table, Wait},
     },
-    sync::{
-        guest::{Local, Preemption, SingleCpu},
-        Lock, ShortLocks,
-    },
+    sync::{guest::Local, Lock, ShortLocks},
     user_access::Failure,
 };
 
-struct Cpu;
-impl SingleCpu for Cpu {
-    fn preemption() -> &'static Preemption {
-        &PREEMPT
-    }
-}
-
 // Ticket edits are bounded. Bucket edits may allocate, so exclude reentry
 // on this single CPU with a checked borrow instead of a spinlock.
-struct Bucket<T>(RefCell<T>);
+pub(super) struct Bucket<T>(RefCell<T>);
 impl<T> From<T> for Bucket<T> {
     fn from(value: T) -> Self {
         Self(RefCell::new(value))

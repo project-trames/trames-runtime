@@ -11,7 +11,7 @@ use trames_execution::{
     memory::residency::{Admission, Residency},
     SyscallEntry, X86_64Abi,
 };
-use trames_kernel::sync::guest::{Preemption, SpinLock};
+use trames_kernel::sync::guest::{Preemption, SingleCpu, SpinLock};
 
 extern crate alloc;
 #[path = "../../tests/abi/kernel-link/src/arena.rs"]
@@ -66,6 +66,13 @@ unsafe extern "C" {
     static mut deferred: u64;
 }
 
+struct Cpu;
+impl SingleCpu for Cpu {
+    fn preemption() -> &'static Preemption {
+        &PREEMPT
+    }
+}
+
 static PREEMPT: Preemption = Preemption::new();
 static NESTED: SpinLock<Residency> = SpinLock::new(Residency::ABSENT);
 static PAGE: SpinLock<Residency> = SpinLock::new(Residency::ABSENT);
@@ -94,14 +101,13 @@ extern "C" fn dispatch(
         frame.rip,
     );
     let call = entry.dispatch_number();
-    if (0x7fff0000..=0x7fff0003).contains(&call) && !image::probe() {
+    if (0x7fff0000..=0x7fff0004).contains(&call) && !image::probe() {
         frame.rax = (-38i64) as u64;
         return Action::Return;
     }
     frame.rax = match call {
-        1 | 3 | 32 => {
-            console::run(call, entry.args).unwrap_or_else(|n| 0u64.wrapping_sub(u64::from(n)))
-        }
+        1 | 3 | 32 => return console::run(call, frame, false),
+        0x7fff0004 => return console::run(32, frame, true),
         39 | 186 => u64::from(
             schedule::current()
                 .query(if call == 39 { 172 } else { 178 })

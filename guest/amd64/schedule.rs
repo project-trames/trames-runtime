@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Two threads of one address space, one CPU. A scheduling decision is
 //! consumed only after dispatch returns and its stack has unwound.
-use super::{arena, finish, futex, Frame, PREEMPT};
+use super::{arena, console, finish, futex, Frame, PREEMPT};
 use core::{
     arch::asm,
     mem::MaybeUninit,
@@ -162,7 +162,12 @@ extern "C" fn switch_task(
     _image: *mut MaybeUninit<X86_64FpState>,
 ) {
     assert!(action != Action::Return && !PREEMPT.disabled());
-    if futex::peer_blocked() {
+    let action = if action == Action::Park && console::commit(current().tid) {
+        Action::Yield
+    } else {
+        action
+    };
+    if futex::peer_blocked() || console::peer_blocked() {
         // The only runnable task may yield, but cannot resume the waiter.
         assert!(action == Action::Yield);
         return;
@@ -177,6 +182,7 @@ extern "C" fn switch_task(
             super::finish_program(frame.rdi)
         }
         None if action == Action::Exit => {
+            assert!(console::probe_complete());
             assert!(futex::idle() && !arena::UNDER_GATE.load(Relaxed) && arena::remaining() != 0);
             finish(0x4d340001)
         }
@@ -184,6 +190,7 @@ extern "C" fn switch_task(
         None => return,
     };
     futex::resume(next.tid, &mut next.frame);
+    console::resume(next.tid, &mut next.frame);
     let tid = CURRENT.load(Relaxed);
     let queue = [(next.tid, 1), (tid, 1)];
     let count = if action == Action::Yield { 2 } else { 1 };

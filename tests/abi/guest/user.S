@@ -272,6 +272,22 @@ signal_peer:
     mov eax, 24
     syscall
 wait_test:
+    // Thread 1 obtains an early offer and yields. A normal dup in thread
+    // 2 must sleep behind the reservation until thread 1 resumes.
+    mov edi, 1
+    cmp qword ptr fs:[0], 1
+    jne second_dup
+    mov eax, 0x7fff0004
+    syscall
+    cmp rax, 3
+    jne fail
+    jmp dup_done
+second_dup:
+    mov eax, 32
+    syscall
+    cmp rax, 4
+    jne fail
+dup_done:
     mov edi, 0x1a0010
     xor r10d, r10d
     cmp qword ptr fs:[0], 1
