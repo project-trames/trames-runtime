@@ -331,6 +331,25 @@ impl Message {
         if self.read {
             return self.receive(files, socket, immediate, pages);
         }
+        if socket.route.is_some() {
+            if self.rights.is_some() || self.send.is_some() {
+                return Err(95);
+            }
+            let n = self.buffers.remaining;
+            if n == 0 {
+                return Err(61);
+            }
+            if n > socket
+                .with_data(|d, s| d.buffer_size(s, false))
+                .saturating_sub(32)
+            {
+                return Err(90);
+            }
+            pages.require(self.buffers.pending(&files.root, n, false))?;
+            let mut bytes = vec![0; n];
+            self.buffers.peek(&mut bytes)?;
+            return socket.route_request(files, self.addr.as_deref(), &bytes);
+        }
         if self.addr.is_some() && socket.kind != 2 {
             return Err(106);
         }

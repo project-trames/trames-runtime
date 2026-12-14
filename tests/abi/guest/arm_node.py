@@ -20,6 +20,11 @@ CASES = {
     'compute': (['-e', "function sum(n){let s=0;for(let i=0;i<n;i++)s+=i;return s}"
                    "let s=0;for(let j=0;j<5000;j++)s+=sum(1000);console.log(s)"], b'2497500000\n'),
     'event-loop': (['-e', "setTimeout(()=>console.log('tick'),1)"], b'tick\n'),
+    'interfaces': (['-e', "const os=require('node:os');for(let i=0;i<4;i++){"
+                     "const lo=os.networkInterfaces().lo;"
+                     "for(const cidr of ['127.0.0.1/8','::1/128'])"
+                     "if(!lo.some(a=>a.internal&&a.cidr===cidr&&a.mac==='00:00:00:00:00:00'))"
+                     "throw Error(JSON.stringify(lo))}console.log('loopback ok')"], b'loopback ok\n'),
     'worker': (['-e', "require('fs').stat('/tmp',(e,b)=>{if(e)throw e;console.log(b.isDirectory())})"],
                b'true\n'),
     'spawn': (['-e', "const c=require('node:child_process').spawnSync(process.execPath,['--version']);"

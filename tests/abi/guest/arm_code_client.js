@@ -42,6 +42,39 @@ async function main() {
     process.argv[1] + '/lib/vscode/out/vs/code/browser/workbench/workbench.js');
   assert.ok(script.equals(original), 'workbench response differs from package');
   assert.equal(JSON.parse(await get('/manifest.json')).name, 'code-server');
+  // Normal HTTP completion may precede asynchronous storage initialization.
+  // In the persistence probe, observe a committed marker and a complete cache
+  // through the Guest filesystem before ending the service's PID namespace.
+  if (process.env.CHECK_SESSION) {
+    const fs = require('node:fs');
+    const {DatabaseSync} = require('node:sqlite');
+    const root = '/tmp/.local/share/code-server/';
+    const cache = root + 'CachedProfilesData/__default__profile__/extensions.builtin.cache';
+    const saved = (dir, key) => {
+      const file = dir + '/state.vscdb';
+      if (!fs.existsSync(file)) return false;
+      const db = new DatabaseSync(file, {readOnly: true});
+      try {
+        return db.prepare('SELECT value FROM ItemTable WHERE key=?').get(key)?.value.length;
+      } finally {
+        db.close();
+      }
+    };
+    for (let i = 0; ; ++i) {
+      if (i === 100) throw Error('missing session or extension cache');
+      await delay(50);
+      try {
+        if (!saved(root + 'User/globalStorage', 'telemetry.currentSessionDate') ||
+            !saved('/tmp/.vscode-oss-shared/sharedStorage', '__$__isNewStorageMarker')) continue;
+        const contents = JSON.parse(fs.readFileSync(cache, 'utf8'));
+        assert.ok(contents.result.length > 0);
+        console.log('session committed', contents.result.length);
+        break;
+      } catch (e) {
+        if (e.code !== 'ENOENT' && !(e instanceof SyntaxError) && e.errcode !== 5) throw e;
+      }
+    }
+  }
   process.exit(0);
 }
 main();

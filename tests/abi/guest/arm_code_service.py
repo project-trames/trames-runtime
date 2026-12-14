@@ -95,8 +95,12 @@ def main():
     parser.add_argument('--native', action='store_true', help='trace trusted package on arm64 Linux')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--client', action='store_true', help='also run the HTTP client inside the Guest')
+    mode.add_argument('--persist', action='store_true',
+                      help='run the HTTP client and wait for the extension cache and session commit')
     mode.add_argument('--check-storage', action='store_true',
                       help='inspect both SQLite databases after rebooting on the same service disk')
+    mode.add_argument('--check-persistence', action='store_true',
+                      help='require both session markers and the extension cache on reboot')
     parser.add_argument('package', type=Path)
     parser.add_argument('manifest', type=Path)
     parser.add_argument('root', type=Path)
@@ -110,13 +114,16 @@ def main():
         print('traced files', len(paths), flush=True)
     data = volume(args.package, args.manifest, args.root)
     argv = arguments('/' + PREFIX, '/tmp/editor.sock', '/etc/config.yaml')
-    if args.client:
+    if args.client or args.persist:
         client = Path(__file__).with_name('arm_code_client.js').read_text()
         argv = [argv[0], '-e', client, *argv[1:]]
-    elif args.check_storage:
+    elif args.check_storage or args.check_persistence:
         check_db = Path(__file__).with_name('arm_code_storage.js').read_text()
         argv = [argv[0], '--no-warnings', '-e', check_db]
-    ram = bundle(args.image, data, argv, b'', dict(ENV, HOME='/tmp', TMPDIR='/tmp'))
+    env = dict(ENV, HOME='/tmp', TMPDIR='/tmp')
+    if args.persist or args.check_persistence:
+        env['CHECK_SESSION'] = '1'
+    ram = bundle(args.image, data, argv, b'', env)
     with args.output.open('xb') as output:
         output.write(ram)
     print('packed archive', len(data), 'boot image', len(ram), flush=True)

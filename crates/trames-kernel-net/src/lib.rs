@@ -13,6 +13,7 @@ use core::{
 pub mod batch;
 pub mod channel;
 mod control;
+pub mod netlink;
 mod progress;
 mod send;
 mod settings;

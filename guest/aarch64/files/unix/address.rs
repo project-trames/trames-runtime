@@ -67,6 +67,9 @@ impl Files {
     pub(in crate::files) fn bind(&mut self, a: [u64; 6]) -> Result<Option<u64>, u32> {
         let s = self.slot(a[0] as u32)?.open.socket()?.clone();
         let name = input(a[1], a[2] as u32)?;
+        if s.route.is_some() {
+            return s.bind_route(self, &name).map(Some);
+        }
         // Only pathname binds need the volume. Classify the same snapshot
         // that bind consumes, so user memory cannot change the decision.
         if self.root.pending() && name.get(2).is_some_and(|&b| b != 0) {
@@ -162,6 +165,9 @@ impl Socket {
         bytes: &[u8],
         wait: &mut Option<Rc<Notify>>,
     ) -> ResultCode {
+        if self.route.is_some() {
+            return self.connect_route(files, bytes);
+        }
         if self.kind == 2 && bytes[..2] == [0, 0] && self.link.borrow().addressed {
             self.link.borrow_mut().peer = None;
             return Ok(0);
@@ -190,7 +196,7 @@ impl Socket {
             *wait = Some(remote.notify.clone());
             return Err(11);
         }
-        let accepted = files.unix.allocate(self.kind)?;
+        let accepted = files.unix.allocate(self.kind, None)?;
         *accepted.name.borrow_mut() = remote.name.borrow().clone();
         accepted.inherit(&remote);
         Self::pair(self, &accepted, l.identity);

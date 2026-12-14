@@ -31,6 +31,7 @@ impl Socket {
             208 | 209 if a[1] as u32 != 1 => Err(92),
             208 => self.set(a[2] as u32, a[3], a[4] as u32),
             209 => self.get(a[2] as u32, a[3], a[4]),
+            210 if self.route.is_some() => Err(95),
             210 => {
                 self.with_data(|d, s| d.shutdown(s, a[1] as u32))
                     .map_err(|e| e.0)?;
@@ -102,7 +103,7 @@ impl Socket {
         let opt = &self.options;
         let v = match key {
             2 | 6 | 9 | 15 => u32::from(opt.toggles.get() & (1 << key) != 0),
-            3 => self.kind,
+            3 => self.route.unwrap_or(self.kind),
             4 => self.with_data(|d, s| d.take_error(s)),
             7 | 8 => self.with_data(|d, s| d.buffer_size(s, key == 8)) as u32,
             13 => return output(&net::linger_bytes(opt.linger.get())),
@@ -125,7 +126,13 @@ impl Socket {
             29 | 35 | 63 | 64 => u32::from(opt.stamp.get() == key),
             30 => self.listener.borrow().is_some().into(),
             38 => 0,
-            39 => 1,
+            39 => {
+                if self.route.is_some() {
+                    16
+                } else {
+                    1
+                }
+            }
             _ => return Err(92),
         };
         output(&v.to_le_bytes())

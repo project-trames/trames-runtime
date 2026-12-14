@@ -9,5 +9,15 @@ for (const dir of ['.local/share/code-server/User/globalStorage',
   assert.deepEqual(db.prepare('PRAGMA integrity_check').all().map(row => row.integrity_check), ['ok']);
   const count = db.prepare('SELECT count(*) AS n FROM ItemTable').get().n;
   console.log('integrity ok', dir, count);
+  if (process.env.CHECK_SESSION) {
+    const key = dir.endsWith('/globalStorage') ? 'telemetry.currentSessionDate' : '__$__isNewStorageMarker';
+    assert.ok(db.prepare('SELECT value FROM ItemTable WHERE key=?').get(key)?.value.length);
+  }
   db.close();
+}
+if (process.env.CHECK_SESSION) {
+  const cache = '/tmp/.local/share/code-server/CachedProfilesData/__default__profile__/extensions.builtin.cache';
+  const contents = JSON.parse(require('node:fs').readFileSync(cache, 'utf8'));
+  assert.ok(contents.result.length > 0);
+  console.log('session recovered', contents.result.length);
 }

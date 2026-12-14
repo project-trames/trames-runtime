@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! AF_UNIX in the single-vCPU launch namespace. Pending connections own
+//! AF_UNIX and NETLINK_ROUTE in the single-vCPU launch namespace. Pending connections own
 //! their server endpoint. Names, peers and readiness waits never own an OFD.
 use super::{event::Notify, *};
 use crate::{irq, schedule, time};
@@ -17,6 +17,7 @@ mod address;
 mod batch;
 mod control;
 mod message;
+mod route;
 pub(super) use address::Binding;
 use message::Message;
 
@@ -42,6 +43,7 @@ pub(super) struct Namespace {
     quota: Arc<net::Quota<SOCKETS>>,
     bundles: Arc<net::Quota<128>>,
     names: Vec<Weak<Socket>>,
+    ports: Vec<Weak<Socket>>,
 }
 
 struct Listener {
@@ -75,6 +77,8 @@ pub(super) struct Socket {
     _reservation: net::Reservation<SOCKETS>,
     id: u64,
     kind: u32,
+    // Both Linux NETLINK_ROUTE socket types use the datagram transport.
+    route: Option<u32>,
     pub(super) attributes: metadata::Local,
     name: Rc<RefCell<Vec<u8>>>,
     inode: Cell<Option<u64>>,
@@ -102,20 +106,25 @@ fn flags(raw: u32) -> Result<u32, u32> {
     Ok(raw | 2)
 }
 impl Namespace {
-    fn allocate(&mut self, kind: u32) -> Result<Rc<Socket>, u32> {
+    fn allocate(&mut self, kind: u32, route: Option<u32>) -> Result<Rc<Socket>, u32> {
         let ticket = self.quota.reserve().map_err(|e| e.0)?;
         self.next += 1;
         let notify = Rc::new(Notify::default());
         let mut channel = Data::new(kind, false, CAP);
-        if kind == 2 {
+        if kind == 2 && route.is_none() {
             channel.set_datagram_backlog(sysctl::datagram_backlog());
         }
         Ok(Rc::new(Socket {
             _reservation: ticket,
             id: self.next,
             kind,
+            route,
             attributes: metadata::Local::new(0o140777),
-            name: Rc::new(RefCell::new(vec![1, 0])),
+            name: Rc::new(RefCell::new(if route.is_some() {
+                net::netlink::address(0)
+            } else {
+                vec![1, 0]
+            })),
             inode: Cell::new(None),
             binding: Cell::new(false),
             listener: Default::default(),
@@ -124,7 +133,7 @@ impl Namespace {
                 data: Rc::new(RefCell::new(channel)),
                 side: 0,
                 peer: None,
-                addressed: kind == 2,
+                addressed: kind == 2 && route.is_none(),
             }),
             space_epoch: Cell::new(0),
             budget: Arc::new(DatagramBudget::new(CAP, Wake(notify.clone()))),
@@ -160,6 +169,9 @@ impl Socket {
         self.link.borrow().peer.as_ref()?.socket.upgrade()
     }
     fn peer_name(&self) -> Result<Vec<u8>, u32> {
+        if self.route.is_some() {
+            return Ok(net::netlink::KERNEL_ADDRESS.to_vec());
+        }
         Ok(self
             .link
             .borrow()
@@ -256,27 +268,40 @@ impl Description {
 
 impl Files {
     pub(super) fn socket_create(&mut self, n: u32, a: [u64; 6]) -> ResultCode {
-        if a[0] as u32 != 1 {
+        let route = a[0] as u32 == 16;
+        if a[0] as u32 != 1 && !route {
             return Err(97);
         }
         let raw = a[1] as u32;
         let kind = raw & 15;
         let status = flags(raw & !15)?;
-        if !matches!(kind, 1 | 2 | 5) {
+        if route {
+            if !matches!(kind, 2 | 3) {
+                return Err(94);
+            }
+            if a[2] as u32 != 0 {
+                return Err(93);
+            }
+            if n == 199 {
+                return Err(95);
+            }
+        } else if !matches!(kind, 1 | 2 | 5) {
             return Err(94);
         }
         if a[2] as u32 > 1 {
             return Err(93);
         }
         crate::files::sysctl::admit(if n == 198 { 1 } else { 2 })?;
-        let first = self.unix.allocate(kind)?;
+        let first = self
+            .unix
+            .allocate(if route { 2 } else { kind }, route.then_some(kind))?;
         if n == 198 {
             let fd = self.table.available(0, process::nofile()).ok_or(24u32)?;
             self.table
                 .insert(fd, Slot::new(Object::Socket(first), status));
             return Ok(fd.into());
         }
-        let second = self.unix.allocate(kind)?;
+        let second = self.unix.allocate(kind, None)?;
         let ticket = self.table.reserve::<2>(process::nofile())?;
         let [r, w] = ticket.numbers();
         if let Err(e) = memory::store(a[3], &(u64::from(r) | (u64::from(w) << 32)).to_le_bytes()) {
@@ -358,6 +383,7 @@ impl Request {
         let socket = open.socket()?;
         let receive = matches!(n, 63 | 65 | 202 | 207 | 212 | 242 | 243);
         let op = match n {
+            202 | 242 if socket.route.is_some() => return Err(95),
             202 | 242 => {
                 Operation::Accept(flags(if n == 242 { a[3] as u32 } else { 0 })?, a[1], a[2])
             }

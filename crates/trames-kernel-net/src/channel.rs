@@ -145,6 +145,36 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
             self.used[side]
         }
     }
+    /// Publish a netlink kernel response atomically. An overfull queue must never
+    /// expose a multipart dump without its terminating datagram.
+    pub fn kernel_reply(&mut self, side: usize, replies: Vec<Vec<u8>>) -> Result<()> {
+        if self.kind != 2 {
+            return Err(NetError(95));
+        }
+        let queue = &mut self.queues[side];
+        let total = replies
+            .iter()
+            .try_fold(self.used[side], |n, v| n.checked_add(v.len()))
+            .ok_or(NetError(105))?;
+        if total > self.receive_limit[side] || replies.len() > 128usize.saturating_sub(queue.len())
+        {
+            return Err(NetError(105));
+        }
+        queue.try_reserve(replies.len()).map_err(|_| NetError(12))?;
+        // Linux accepts SO_TIMESTAMP here but does not stamp netlink replies.
+        for data in replies {
+            queue.push_back(Packet {
+                data,
+                rights: None,
+                credentials: Some([0; 3]),
+                timestamp: None,
+                source: None,
+            });
+            self.epochs[side][0] = self.epochs[side][0].wrapping_add(1);
+        }
+        self.used[side] = total;
+        Ok(())
+    }
     pub fn set_passcred(&mut self, side: usize, enabled: bool) {
         self.passcred[side] = enabled;
     }

@@ -5,65 +5,13 @@ use crate::{
     netlink::{attr, message},
     NetError, Network,
 };
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 #[path = "rtnetlink_ethernet.rs"]
 mod ethernet;
 type Result<T> = std::result::Result<T, NetError>;
-fn u32v(v: &[u8]) -> Result<u32> {
-    Ok(u32::from_le_bytes(v.try_into().map_err(|_| NetError(22))?))
-}
-fn repeated_attrs(mut bytes: &[u8]) -> Result<Vec<(u16, &[u8])>> {
-    let mut out = vec![];
-    while !bytes.is_empty() {
-        if bytes.len() < 4 {
-            return Err(NetError(22));
-        }
-        let n = u16::from_le_bytes(bytes[..2].try_into().unwrap()) as usize;
-        let kind = u16::from_le_bytes(bytes[2..4].try_into().unwrap()) & 0x3fff;
-        if n < 4 || n > bytes.len() {
-            return Err(NetError(22));
-        }
-        out.push((kind, &bytes[4..n]));
-        if n == bytes.len() {
-            break;
-        }
-        bytes = bytes.get((n + 3) & !3..).ok_or(NetError(22))?;
-    }
-    Ok(out)
-}
-fn attrs(bytes: &[u8]) -> Result<Vec<(u16, &[u8])>> {
-    let a = repeated_attrs(bytes)?;
-    let mut seen = std::collections::BTreeSet::new();
-    if a.iter().any(|(k, _)| !seen.insert(*k)) {
-        return Err(NetError(22));
-    }
-    Ok(a)
-}
-fn get<'a>(attrs: &[(u16, &'a [u8])], kind: u16) -> Option<&'a [u8]> {
-    attrs.iter().find_map(|(k, v)| (*k == kind).then_some(*v))
-}
-fn text(bytes: &[u8]) -> Result<&[u8]> {
-    // Linux NLA_STRING accepts either representation. Go netlink sends kind
-    // and rename attributes without a NUL, but creation names include one.
-    let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
-    if bytes.is_empty() || bytes.contains(&0) {
-        return Err(NetError(22));
-    }
-    Ok(bytes)
-}
-fn ip(family: u8, bytes: &[u8]) -> Result<IpAddr> {
-    match family {
-        2 => Ok(Ipv4Addr::from(<[u8; 4]>::try_from(bytes).map_err(|_| NetError(22))?).into()),
-        10 => Ok(Ipv6Addr::from(<[u8; 16]>::try_from(bytes).map_err(|_| NetError(22))?).into()),
-        _ => Err(NetError(97)),
-    }
-}
-fn octets(ip: IpAddr) -> Vec<u8> {
-    match ip {
-        IpAddr::V4(a) => a.octets().to_vec(),
-        IpAddr::V6(a) => a.octets().to_vec(),
-    }
-}
+use trames_kernel_net::netlink::{
+    attrs, get, ip, octets, repeated_attrs, text, u32v, Link, Prefix, RouteInfo,
+};
 fn link_flags(d: &Device, carrier: bool) -> u32 {
     match d.kind {
         DeviceKind::Loopback => 8 | if d.up { 0x41 } else { 0 },
@@ -91,40 +39,30 @@ fn requested_up(d: &Device, state: u32, change: u32) -> Result<Option<bool>> {
 }
 
 pub(crate) fn link_data(g: &Topology, d: &Device) -> Vec<u8> {
-    let mut data = vec![0; 16];
-    data[2..4].copy_from_slice(&d.kind.hardware_type().to_le_bytes());
-    data[4..8].copy_from_slice(&d.index.to_le_bytes());
     let carrier = g.carrier(d);
-    let flags = link_flags(d, carrier);
-    data[8..12].copy_from_slice(&flags.to_le_bytes());
-    data[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
-    let mut name = d.name.clone();
-    name.push(0);
-    attr(&mut data, 3, &name);
-    attr(&mut data, 4, &d.mtu.to_le_bytes());
-    attr(&mut data, 1, &d.mac);
-    attr(
-        &mut data,
-        2,
-        &if d.kind == DeviceKind::Loopback {
+    let mut data = Link {
+        hardware: d.kind.hardware_type(),
+        index: d.index,
+        flags: link_flags(d, carrier),
+        name: &d.name,
+        mtu: d.mtu,
+        mac: d.mac,
+        broadcast: if d.kind == DeviceKind::Loopback {
             [0; 6]
         } else {
             [255; 6]
         },
-    );
-    attr(
-        &mut data,
-        16,
-        &[if !carrier {
+        state: if !carrier {
             2
         } else if matches!(d.kind, DeviceKind::Loopback | DeviceKind::Dummy) {
             0
         } else {
             6
-        }],
-    );
-    attr(&mut data, 33, &[u8::from(carrier)]);
-    attr(&mut data, 13, &d.tx_queue_len.to_le_bytes());
+        },
+        carrier,
+        tx_queue_len: d.tx_queue_len,
+    }
+    .encode();
     if let Some(master) = d.master {
         attr(&mut data, 10, &master.to_le_bytes());
     }
@@ -1087,26 +1025,11 @@ fn prefix_change(ns: u64, device: u32, address: Address, add: bool) -> (u64, u16
     )
 }
 pub(crate) fn address_data(d: &Device, a: Address) -> Vec<u8> {
-    let mut data = vec![
-        if a.ip.is_ipv4() { 2 } else { 10 },
-        a.prefix,
-        0x80,
-        if a.ip.is_loopback() {
-            254
-        } else if matches!(a.ip, IpAddr::V6(ip) if ip.is_unicast_link_local()) {
-            253
-        } else {
-            0
-        },
-    ];
-    data.extend_from_slice(&d.index.to_le_bytes());
-    attr(&mut data, 1, &octets(a.ip));
-    attr(&mut data, 2, &octets(a.ip));
-    let mut name = d.name.clone();
-    name.push(0);
-    attr(&mut data, 3, &name);
-    attr(&mut data, 8, &0x80u32.to_le_bytes());
-    data
+    Prefix {
+        ip: a.ip,
+        prefix: a.prefix,
+    }
+    .encode(d.index, &d.name)
 }
 pub(crate) fn policy_route_data(table: u32, entry: crate::netdev::PolicyRoute) -> Vec<u8> {
     let mut bytes = route_data(entry.route);
@@ -1150,34 +1073,19 @@ fn rule_data(rule: &crate::netdev::Rule) -> Vec<u8> {
     bytes
 }
 fn route_data(r: Route) -> Vec<u8> {
-    let mut data = vec![
-        if r.destination.ip.is_ipv4() { 2 } else { 10 },
-        r.destination.prefix,
-        0,
-        0,
-        254,
-        r.protocol,
-        if r.gateway.is_none() { 253 } else { 0 },
-        1,
-        0,
-        0,
-        0,
-        0,
-    ];
-    if r.onlink {
-        data[8] |= 4;
+    RouteInfo {
+        destination: Prefix {
+            ip: r.destination.ip,
+            prefix: r.destination.prefix,
+        },
+        device: r.device,
+        gateway: r.gateway,
+        metric: r.metric,
+        protocol: r.protocol,
+        onlink: r.onlink,
+        table: 254,
+        scope: if r.gateway.is_none() { 253 } else { 0 },
+        kind: 1,
     }
-    if r.destination.prefix != 0 {
-        attr(&mut data, 1, &octets(r.destination.ip));
-    }
-    if r.device != 0 {
-        attr(&mut data, 4, &r.device.to_le_bytes());
-    }
-    if let Some(g) = r.gateway {
-        attr(&mut data, 5, &octets(g));
-    }
-    if r.metric != 0 {
-        attr(&mut data, 6, &r.metric.to_le_bytes());
-    }
-    data
+    .encode()
 }

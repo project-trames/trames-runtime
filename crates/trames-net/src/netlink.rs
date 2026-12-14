@@ -224,13 +224,8 @@ struct Datagram {
     source: [u8; 12],
     sender: [u32; 3],
 }
-fn source(port: u32, groups: u32) -> [u8; 12] {
-    let mut bytes = [0; 12];
-    bytes[..2].copy_from_slice(&16u16.to_le_bytes());
-    bytes[4..8].copy_from_slice(&port.to_le_bytes());
-    bytes[8..12].copy_from_slice(&groups.to_le_bytes());
-    bytes
-}
+pub(crate) use trames_kernel_net::netlink::{address, attr, message, KERNEL_ADDRESS};
+use trames_kernel_net::netlink::{decode, source};
 fn enqueue(
     listener: &Socket,
     data: &[u8],
@@ -257,41 +252,6 @@ fn enqueue(
         });
         listener.read_epoch.update(|n| n.wrapping_add(1));
     }
-}
-pub(super) const KERNEL_ADDRESS: [u8; 12] = [16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-pub(super) fn address(port: u32) -> Vec<u8> {
-    let mut bytes = KERNEL_ADDRESS.to_vec();
-    bytes[4..8].copy_from_slice(&port.to_le_bytes());
-    bytes
-}
-fn decode(bytes: &[u8]) -> Result<(u32, u32)> {
-    if bytes.len() < 12 {
-        return Err(NetError(22));
-    }
-    if bytes[..2] != 16u16.to_le_bytes() {
-        return Err(NetError(97));
-    }
-    Ok((
-        u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-        u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-    ))
-}
-pub(crate) fn attr(out: &mut Vec<u8>, kind: u16, data: &[u8]) {
-    out.extend_from_slice(&((data.len() + 4) as u16).to_le_bytes());
-    out.extend_from_slice(&kind.to_le_bytes());
-    out.extend_from_slice(data);
-    out.resize((out.len() + 3) & !3, 0);
-}
-pub(crate) fn message(kind: u16, flags: u16, sequence: u32, port: u32, data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16 + data.len());
-    out.extend_from_slice(&((16 + data.len()) as u32).to_le_bytes());
-    out.extend_from_slice(&kind.to_le_bytes());
-    out.extend_from_slice(&flags.to_le_bytes());
-    out.extend_from_slice(&sequence.to_le_bytes());
-    out.extend_from_slice(&port.to_le_bytes());
-    out.extend_from_slice(data);
-    out.resize((out.len() + 3) & !3, 0);
-    out
 }
 // Drop upgraded owners outside the registry: final close may notify again.
 fn live_listeners(registry: &SharedState<Vec<Weak<Socket>>>) -> Vec<Arc<Socket>> {
