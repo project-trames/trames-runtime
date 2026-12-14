@@ -29,6 +29,7 @@ struct Grant {
     parent: usize,
     object: u64,
     directory: bool,
+    link_size: usize,
     name: Option<Vec<u8>>,
     fd: Option<u32>,
 }
@@ -58,6 +59,7 @@ impl Store {
         }
         let directory = fs.open_at(ROOT, dir, DIRECTORY | NOFOLLOW, 0)?;
         let mut files = Vec::with_capacity(MAX);
+        let mut links_end = CONTENT;
         let mut dirs = vec![(DIRECTORY_HANDLE, directory)];
         let mut identities = Vec::new();
         while let Some((parent, fd)) = dirs.pop() {
@@ -99,13 +101,10 @@ impl Store {
                             dirs.push((slot, child));
                             (Some(child), Vec::new())
                         }
-                        8 if size <= SIZE as u64 => {
+                        8 if size <= LIMIT => {
+                            // Regular contents never travel in the boot index.
                             let child = fs.open_at(dir, name, NOFOLLOW | 2, 0)?;
-                            let bytes = fs.pread(child, SIZE, 0)?;
-                            if bytes.len() as u64 != size {
-                                return Err(Errno(5));
-                            }
-                            (Some(child), bytes)
+                            (Some(child), Vec::new())
                         }
                         10 if size > 0 && size < 4096 => {
                             let bytes = fs.readlink_at(dir, name)?;
@@ -120,20 +119,28 @@ impl Store {
                     identities.push((identity, links));
                     let at = INDEX + slot * RECORD;
                     let rec = &mut ram[at..at + RECORD];
-                    rec[..8].copy_from_slice(&(data.len() as u64).to_le_bytes());
+                    let length = if ent[18] == 4 { 0 } else { size };
+                    rec[..8].copy_from_slice(&length.to_le_bytes());
                     rec[8..12].copy_from_slice(&stat[16..20]);
                     rec[12..16].copy_from_slice(&(name.len() as u32).to_le_bytes());
                     rec[16..24].copy_from_slice(&stat[88..96]);
                     rec[24..24 + name.len()].copy_from_slice(name);
                     rec[PARENT..PARENT + 4].copy_from_slice(&(parent as u32).to_le_bytes());
                     rec[OWNER..OWNER + 4].copy_from_slice(&(owner as u32).to_le_bytes());
-                    let pos = CONTENT + slot * SIZE;
-                    ram[pos..pos + data.len()].copy_from_slice(&data);
+                    if owner == slot && !data.is_empty() {
+                        let end = links_end + data.len();
+                        if end > CONTENT + BLOCKS * SIZE {
+                            return Err(Errno(28));
+                        }
+                        ram[links_end..end].copy_from_slice(&data);
+                        links_end = end;
+                    }
                     files.push(Grant {
                         token: slot as u64,
                         parent,
                         object: owner as u64,
                         directory: ent[18] == 4,
+                        link_size: data.len(),
                         name: Some(name.to_vec()),
                         fd: opened,
                     });
@@ -198,6 +205,7 @@ impl Store {
             return Err(Errno(22));
         }
         let mut object = handle;
+        let mut link_size = 0;
         let fd = match op {
             SOCKET => {
                 self.fs.mknod_at(dir, name, 0o140000 | mode, 0)?;
@@ -214,6 +222,19 @@ impl Store {
                 }
             }
             SYMLINK if mode == 0o777 => {
+                // A successful edit must still fit on the next boot.
+                // Only distinct, linked symlink inodes occupy boot bytes.
+                let mut seen = std::collections::BTreeSet::new();
+                let used: usize = self
+                    .files
+                    .iter()
+                    .filter(|g| g.link_size != 0 && g.name.is_some() && seen.insert(g.object))
+                    .map(|g| g.link_size)
+                    .sum();
+                link_size = extra.len();
+                if used + link_size > BLOCKS * SIZE {
+                    return Err(Errno(28));
+                }
                 self.fs.symlink_at(extra, dir, name)?;
                 None
             }
@@ -225,6 +246,7 @@ impl Store {
                 }
                 let from = self.directory_fd(alias.parent)?;
                 object = alias.object;
+                link_size = alias.link_size;
                 let copy = alias.fd.map(|fd| self.fs.dup(fd, 0, false)).transpose()?;
                 if let Err(e) = self
                     .fs
@@ -248,6 +270,7 @@ impl Store {
             parent,
             object,
             directory: op == MKDIR,
+            link_size,
             name: Some(name.to_vec()),
             fd,
         };
@@ -258,10 +281,11 @@ impl Store {
         }
         Ok(id)
     }
-    fn apply(&mut self, packet: &[u8; HEADER + SIZE]) -> Result<usize> {
-        let [version, epoch, serial, op, handle, arg, length, pending] = std::array::from_fn(|i| {
-            u64::from_le_bytes(packet[i * 8..i * 8 + 8].try_into().unwrap())
-        });
+    fn apply(&mut self, packet: &[u8; HEADER + SIZE], reply: &mut Vec<u8>) -> Result<usize> {
+        let [version, epoch, serial, op, handle, arg, length, pending, retired] =
+            std::array::from_fn(|i| {
+                u64::from_le_bytes(packet[i * 8..i * 8 + 8].try_into().unwrap())
+            });
         if self.epoch == 0
             || version != VERSION
             || epoch != self.epoch
@@ -271,9 +295,7 @@ impl Store {
             return Err(Errno(71));
         }
         self.serial = serial;
-        let retired = op >> RETIRE_SHIFT;
-        let op = op & ((1 << RETIRE_SHIFT) - 1);
-        if retired >> self.files.len() != 0
+        if self.files.len() < 64 && retired >> self.files.len() != 0
             || self
                 .files
                 .iter()
@@ -353,15 +375,19 @@ impl Store {
         }
         let fd = grant.fd.ok_or(Errno(9))?;
         match op {
-            WRITE if length > 0 && arg <= SIZE as u64 - length => self.fs.pwrite(fd, bytes, arg),
-            RESIZE if length == 0 && arg <= SIZE as u64 => self.fs.truncate_fd(fd, arg).map(|_| 0),
+            READ if length == 0 && arg < LIMIT && arg.is_multiple_of(SIZE as u64) => {
+                *reply = self.fs.pread(fd, SIZE, arg)?;
+                Ok(reply.len())
+            }
+            WRITE if length > 0 && arg <= LIMIT - length => self.fs.pwrite(fd, bytes, arg),
+            RESIZE if length == 0 && arg <= LIMIT => self.fs.truncate_fd(fd, arg).map(|_| 0),
             FLUSH if length == 0 && arg <= 1 => self.fs.sync_fd(fd, arg == 1).map(|_| 0),
             _ => Err(Errno(22)),
         }
     }
 }
 
-type Signal = extern "C" fn(u64, i64, u64);
+type Signal = extern "C" fn(u64, i64, u64, *const u8, usize);
 
 struct Job {
     owner: Box<Store>,
@@ -371,12 +397,18 @@ struct Job {
     delay: u32,
 }
 impl Job {
-    fn finish(self, status: i64, started: Instant) {
+    fn finish(self, status: i64, started: Instant, reply: &[u8]) {
         let serial = u64::from_le_bytes(self.packet[16..24].try_into().unwrap());
         // The next submission may arrive as soon as the interrupt is visible.
         // Return ownership first. This queue has a single possible grant.
         if self.send.send(self.owner).is_ok() {
-            (self.signal)(serial, status, started.elapsed().as_nanos() as u64);
+            (self.signal)(
+                serial,
+                status,
+                started.elapsed().as_nanos() as u64,
+                reply.as_ptr(),
+                reply.len(),
+            );
         }
     }
 }
@@ -387,8 +419,9 @@ impl disk_queue::Work for Job {
         if self.delay != 0 {
             std::thread::sleep(std::time::Duration::from_millis(self.delay.into()));
         }
+        let mut reply = Vec::new();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.owner.apply(&self.packet)
+            self.owner.apply(&self.packet, &mut reply)
         }));
         let status = match outcome {
             Ok(Ok(n)) => n as i64,
@@ -399,11 +432,11 @@ impl disk_queue::Work for Job {
                 -5
             }
         };
-        self.finish(status, start);
+        self.finish(status, start, if status > 0 { &reply } else { &[] });
     }
     fn fail(mut self) {
         self.owner.epoch = 0;
-        self.finish(-5, Instant::now())
+        self.finish(-5, Instant::now(), &[])
     }
     fn may_run_inline(&self) -> bool {
         false
@@ -433,7 +466,7 @@ unsafe extern "C" fn store_open(path: *const c_char, budget: u64, ram: *mut u8) 
     let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else {
         return std::ptr::null_mut();
     };
-    let ram = unsafe { slice::from_raw_parts_mut(ram, CONTENT + MAX * SIZE) };
+    let ram = unsafe { slice::from_raw_parts_mut(ram, CONTENT + BLOCKS * SIZE) };
     match Store::open(Path::new(path), budget, ram) {
         Ok(store) => Box::into_raw(Box::new(Device::new(store))).cast(),
         Err(e) => {
@@ -500,7 +533,7 @@ mod tests {
         id: u64,
         arg: u64,
         data: &[u8],
-        change: impl FnOnce(&mut [u64; 8]),
+        change: impl FnOnce(&mut [u64; 9]),
     ) -> Result<usize> {
         let mut msg = [
             VERSION,
@@ -511,6 +544,7 @@ mod tests {
             arg,
             data.len() as u64,
             u64::MAX,
+            0,
         ];
         change(&mut msg);
         let mut packet = [0; HEADER + SIZE];
@@ -518,13 +552,98 @@ mod tests {
             chunk.copy_from_slice(&value.to_le_bytes())
         }
         packet[HEADER..HEADER + data.len()].copy_from_slice(data);
-        s.apply(&packet)
+        s.apply(&packet, &mut Vec::new())
+    }
+
+    #[test]
+    fn link_budget_counts_live_inodes_before_commit() {
+        let temp = Temp::new();
+        let mut ram = vec![0; CONTENT + BLOCKS * SIZE];
+        let mut s = Store::open(&temp.0, 1048576, &mut ram).unwrap();
+        let payload = |slot| [format!("s{slot}\0").as_bytes(), &[b'x'; 4095]].concat();
+        for slot in 0..32 {
+            assert_eq!(
+                send(&mut s, SYMLINK, slot, 0o777, &payload(slot), |_| {}),
+                Ok(slot as usize)
+            );
+        }
+        let alias = [b"other\0".as_slice(), &0u64.to_le_bytes()].concat();
+        assert_eq!(send(&mut s, HARDLINK, 32, 0, &alias, |_| {}), Ok(32));
+        assert_eq!(send(&mut s, REMOVE, 0, 0, b"", |_| {}), Ok(0));
+        assert_eq!(
+            send(&mut s, SYMLINK, 33, 0o777, &payload(33), |_| {}),
+            Err(Errno(28))
+        );
+        assert_eq!(send(&mut s, REMOVE, 32, 0, b"", |_| {}), Ok(0));
+        assert_eq!(
+            send(&mut s, SYMLINK, 33, 0o777, &payload(33), |_| {}),
+            Ok(33)
+        );
+        drop(s);
+        assert_eq!(
+            Store::open(&temp.0, 1048576, &mut ram).unwrap().files.len(),
+            32
+        );
+    }
+    #[test]
+    fn reads_are_bounded_and_boot_never_materializes_regular_contents() {
+        let temp = Temp::new();
+        let mut ram = vec![0xa5; CONTENT + BLOCKS * SIZE];
+        let mut s = Store::open(&temp.0, 1048576, &mut ram).unwrap();
+        for slot in 0..MAX as u64 {
+            let name = format!("file{slot:02}");
+            assert_eq!(
+                send(&mut s, CREATE, slot, 0o600, name.as_bytes(), |_| {}),
+                Ok(slot as usize)
+            );
+        }
+        let offset = (SIZE * 21) as u64;
+        let last = MAX as u64 - 1;
+        assert_eq!(send(&mut s, WRITE, last, offset + 3, b"end", |_| {}), Ok(3));
+        drop(s);
+        let mut s = Store::open(&temp.0, 1048576, &mut ram).unwrap();
+        assert!(ram[CONTENT..].iter().all(|&b| b == 0xa5));
+        let id = s
+            .files
+            .iter()
+            .position(|g| g.name.as_deref() == Some(b"file63"))
+            .unwrap() as u64;
+        assert_eq!(
+            send(&mut s, READ, id, offset + 1, b"", |_| {}),
+            Err(Errno(22))
+        );
+        assert_eq!(send(&mut s, READ, id, offset, b"x", |_| {}), Err(Errno(22)));
+        assert_eq!(
+            send(&mut s, READ, id + GENERATION, offset, b"", |_| {}),
+            Err(Errno(9))
+        );
+        for (at, expected) in [
+            (0, vec![0; SIZE]),
+            (offset, b"\0\0\0end".to_vec()),
+            (offset + SIZE as u64, Vec::new()),
+        ] {
+            let mut packet = [0; HEADER + SIZE];
+            let req = [VERSION, s.epoch, s.serial + 1, READ, id, at, 0, u64::MAX, 0];
+            for (out, value) in packet.chunks_exact_mut(8).zip(req) {
+                out.copy_from_slice(&value.to_le_bytes())
+            }
+            let mut reply = Vec::new();
+            assert_eq!(s.apply(&packet, &mut reply), Ok(expected.len()));
+            assert_eq!(reply, expected);
+        }
+        assert_eq!(send(&mut s, REMOVE, last, 0, b"", |_| {}), Ok(0));
+        assert_eq!(
+            send(&mut s, CREATE, GENERATION + last, 0o600, b"reused", |h| h
+                [8] =
+                1 << last),
+            Ok(last as usize)
+        );
     }
 
     #[test]
     fn tree_reopens_without_following_links_and_rejects_stale_directories() {
         let temp = Temp::new();
-        let mut ram = vec![0; CONTENT + SIZE * MAX];
+        let mut ram = vec![0; CONTENT + SIZE * BLOCKS];
         let mut s = Store::open(&temp.0, 128, &mut ram).unwrap();
         let inside = |id, mode| location(Some(id), mode).unwrap();
         assert_eq!(send(&mut s, MKDIR, 0, 0o755, b"dir", |_| {}), Ok(0));
@@ -569,21 +688,16 @@ mod tests {
         );
         assert_eq!(s.files[file].object, s.files[alias].object);
         assert_eq!(s.files[file].parent, dir);
-        assert_eq!(&ram[CONTENT + file * SIZE..][..4], b"abcd");
-        assert_eq!(&ram[CONTENT + link * SIZE..][..8], b"../alias");
+        assert_eq!(send(&mut s, READ, file as u64, 0, b"", |_| {}), Ok(4));
+        assert_eq!(&ram[CONTENT..][..8], b"../alias");
         for id in [file, link, dir] {
             assert_eq!(send(&mut s, REMOVE, id as u64, 0, b"", |_| {}), Ok(0));
         }
-        let reuse = 1u64 << (RETIRE_SHIFT + dir as u32);
+        let reuse = 1u64 << dir;
         assert_eq!(
-            send(
-                &mut s,
-                MKDIR | reuse,
-                dir as u64 + GENERATION,
-                0o755,
-                b"new",
-                |_| {}
-            ),
+            send(&mut s, MKDIR, dir as u64 + GENERATION, 0o755, b"new", |m| {
+                m[8] = reuse
+            }),
             Ok(dir)
         );
         assert_eq!(
@@ -613,7 +727,7 @@ mod tests {
     #[test]
     fn nodes_survive_reopen_and_stale_handles_cannot_edit_replacements() {
         let temp = Temp::new();
-        let mut ram = vec![0; CONTENT + SIZE * MAX];
+        let mut ram = vec![0; CONTENT + SIZE * BLOCKS];
         let mut s = Store::open(&temp.0, 16, &mut ram).unwrap();
         assert_eq!(send(&mut s, SOCKET, 0, 0o755, b"sock", |_| {}), Ok(0));
         assert_eq!(send(&mut s, WRITE, 0, 0, b"x", |_| {}), Err(Errno(9)));
@@ -623,9 +737,9 @@ mod tests {
         );
         assert_eq!(send(&mut s, CREATE, 1, 0o600, b"file", |_| {}), Ok(1));
         assert_eq!(send(&mut s, WRITE, 1, 0, b"abc", |_| {}), Ok(3));
-        let retired = 2 << RETIRE_SHIFT;
+        let retired = 2;
         assert_eq!(
-            send(&mut s, retired | REMOVE, 1, 0, b"", |_| {}),
+            send(&mut s, REMOVE, 1, 0, b"", |m| m[8] = retired),
             Err(Errno(22))
         );
         assert_eq!(send(&mut s, RENAME, 0, 1, b"file", |_| {}), Err(Errno(17)));
@@ -637,14 +751,8 @@ mod tests {
             Err(Errno(22))
         );
         assert_eq!(
-            send(
-                &mut s,
-                retired | CREATE,
-                GENERATION + 1,
-                0o600,
-                b"new",
-                |_| {}
-            ),
+            send(&mut s, CREATE, GENERATION + 1, 0o600, b"new", |m| m[8] =
+                retired),
             Ok(1)
         );
         assert_eq!(send(&mut s, REMOVE, 1, 0, b"", |_| {}), Err(Errno(9)));
@@ -665,7 +773,7 @@ mod tests {
     #[test]
     fn grants_are_exclusive_and_reject_stale_or_invalid_transfers() {
         let temp = Temp::new();
-        let mut ram = vec![0; CONTENT + SIZE * MAX];
+        let mut ram = vec![0; CONTENT + SIZE * BLOCKS];
         let mut s = Store::open(&temp.0, 8, &mut ram).unwrap();
         assert!(matches!(Store::open(&temp.0, 8, &mut ram), Err(Errno(16))));
         let epoch = s.epoch;
@@ -699,7 +807,7 @@ mod tests {
         assert_eq!(send(&mut s, WRITE, 1, 0, b"wrong", |_| {}), Err(Errno(9)));
         for (op, id, arg) in [
             (WRITE, 0, u64::MAX),
-            (WRITE, 0, SIZE as u64 - 4),
+            (WRITE, 0, LIMIT - 4),
             (WRITE, MAX as u64, 0),
             (WRITE, u64::MAX, 0),
             (RESIZE, 0, 1),

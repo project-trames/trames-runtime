@@ -47,17 +47,25 @@ static void pulse(unsigned id);
 #ifdef GUEST_STORE
 enum { STORE_PORT = ENDPOINT + 16 };
 extern void *store_open(const char *, uint64_t, unsigned char *);
-typedef void (*store_signal)(uint64_t, int64_t, uint64_t);
+typedef void (*store_signal)(uint64_t, int64_t, uint64_t, const unsigned char *, size_t);
 extern bool store_call(void *, const unsigned char *, store_signal, uint32_t);
 extern void store_close(void *);
 static void *store;
 static _Atomic uint64_t *completion;
+static unsigned char *response;
 static uint64_t requests, service, delivered, early;
 static bool delay_io, early_io;
 
 // Only the existing disk worker writes the response. The single vCPU
 // may be executing a different task, or asleep with IRQs masked.
-static void completed(uint64_t serial, int64_t result, uint64_t ns) {
+static void completed(uint64_t serial, int64_t result, uint64_t ns,
+                      const unsigned char *bytes, size_t length) {
+    // Copy while the worker owns the reply. Only this fixed supervisor
+    // window can be written. Publish the serial after the bytes.
+    if (length) {
+        if (length > 8192 || (int64_t)length != result) abort();
+        memcpy(response, bytes, length);
+    }
     service += ns;
     ++delivered;
     atomic_store_explicit(&completion[1], (uint64_t)result, memory_order_relaxed);
@@ -446,6 +454,7 @@ int main(int argc, char **argv) {
 #ifdef GUEST_STORE
         if (writable) {
             completion = (_Atomic uint64_t *)(ram + 0x136100);
+            response = ram + 0x13c000;
             store = store_open(argv[3], strtoull(argv[4], NULL, 10), ram);
             if (!store) return 2;
         }

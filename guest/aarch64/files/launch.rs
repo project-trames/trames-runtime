@@ -35,6 +35,7 @@ pub fn execve(args: [u64; 6]) -> Result<Option<Start>, u32> {
     let mut owner = FILES.0.borrow_mut();
     let files = owner.as_mut().unwrap();
     if files.root.pending() {
+        files.defer_exec(args[0], true);
         return Ok(None);
     }
     let mut filename = [0; MAX_PATH];
@@ -50,7 +51,9 @@ pub fn execve(args: [u64; 6]) -> Result<Option<Start>, u32> {
         used = 1
     }
     let envc = vector(args[2], &mut strings, &mut used, MAX_ITEMS - argc)?;
+    let missing = core::cell::Cell::new(None);
     let image = Image {
+        missing: &missing,
         root: &files.root,
         cwd: files.cwd,
         name,
@@ -59,7 +62,7 @@ pub fn execve(args: [u64; 6]) -> Result<Option<Start>, u32> {
         envc,
         ids: process::ids(),
     };
-    let (start, _) = image
+    let launched = image
         .launch::<Aarch64Abi>(
             memory::install,
             process::access,
@@ -71,7 +74,13 @@ pub fn execve(args: [u64; 6]) -> Result<Option<Start>, u32> {
                 entropy,
             )),
         )
-        .map_err(|e| if e >= 0xe000 { 8 } else { e })?;
+        .map_err(|e| if e >= 0xe000 { 8 } else { e });
+    if let Some((id, pos)) = missing.get() {
+        files.root.fetch(id, pos)?;
+        files.defer_exec(args[0], false);
+        return Ok(None);
+    }
+    let (start, _) = launched?;
     memory::sync_code();
     drop(files.table.take_exec());
     process::exec();

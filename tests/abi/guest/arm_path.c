@@ -228,7 +228,7 @@ static int absent(void){
 }
 static int full(void){
     char name[]="f0";
-    for(int i=0;i<16;i++){
+    for(int i=0;i<64;i++){
         name[1]='A'+i;
         check(!node(name,0100600));
     }

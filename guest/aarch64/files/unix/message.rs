@@ -128,7 +128,7 @@ pub(super) struct Message {
     read: bool,
     buffers: Buffers,
     staged: Vec<u8>,
-    send: Option<Send>,
+    pub(super) send: Option<Send>,
     addr: Option<Vec<u8>>,
     output: Option<(u64, u64)>,
     header: Option<Header>,

@@ -23,6 +23,7 @@ mod event;
 mod namespace;
 mod pipe;
 mod poll;
+mod transfer;
 mod tty;
 mod unix;
 mod vectors;
@@ -79,10 +80,7 @@ impl FileSlot for Slot {
 enum Resume {
     Bind(unix::Binding),
     Open(usize, Reservation<1>, Slot),
-    Write {
-        open: Rc<Description>,
-        pos: Option<u64>,
-    },
+    Transfer(usize),
     Return(u64),
     Sync,
 }
@@ -450,7 +448,7 @@ impl Files {
                     self.root.number(*id),
                     self.root.links(*id),
                     self.root.node(*id),
-                    self.root.data(*id).len() as u64,
+                    self.root.length(*id) as u64,
                 ),
             };
             memory::store(output, &bytes)?;
@@ -466,7 +464,7 @@ impl Files {
                 self.root.number(id),
                 self.root.links(id),
                 self.root.node(id),
-                self.root.data(id).len() as u64,
+                self.root.length(id) as u64,
             ),
         )?;
         Ok(0)
@@ -584,20 +582,6 @@ impl Files {
             59 => self.pipe(a[0], a[1] as u32),
             57 => self.table.remove(&fd).map(|_| 0).ok_or(9),
             61 => self.directory(fd, a[1], a[2] as u32),
-            71 => {
-                let output = &self.slot(fd)?.open;
-                let discard = matches!(output.object,Object::Node(id) if self.root.node(id).kind()==NULL && output.flags.get()&3!=0);
-                if !discard && !matches!(output.object, Object::Stream(1 | 2)) {
-                    return Err(9);
-                }
-                wait::Send::new(self, a)?.progress(&self.root, |bytes| {
-                    if discard {
-                        Ok(bytes.len() as u64)
-                    } else {
-                        memory::send(bytes)
-                    }
-                })
-            }
             78 => {
                 if a[3] as i32 <= 0 {
                     return Err(22);
@@ -607,7 +591,7 @@ impl Files {
                 if node.kind() != LINK {
                     return Err(22);
                 }
-                let data = self.root.data(id);
+                let data = self.root.link_data(id);
                 let len = data.len().min(a[3] as usize);
                 memory::store(a[2], &data[..len])?;
                 Ok(len as u64)
@@ -665,35 +649,15 @@ impl Files {
                                 .borrow_mut()
                                 .seek(
                                     Seek::File,
-                                    self.root.data(id).len() as u64,
+                                    self.root.length(id) as u64,
                                     a[1] as i64,
                                     a[2] as u32,
                                 )
                                 .map_err(|e| if e == SeekError::NoExtent { 6 } else { 22 });
                         }
+                        // Mutable ordinary files use the transfer continuation.
                         if matches!(n, 64 | 66 | 68) {
-                            if !matches!(ofd.flags.get() & 3, 1 | 2) {
-                                return Err(9);
-                            }
-                            let mut pos = if n == 68 {
-                                a[3]
-                            } else {
-                                ofd.pos.borrow().value
-                            };
-                            if pos > i64::MAX as u64 {
-                                return Err(22);
-                            }
-                            if ofd.flags.get() & O_APPEND != 0 {
-                                pos = self.root.data(id).len() as u64
-                            }
-                            write_file(&mut self.root, id, pos, n, a)?;
-                            if self.root.pending() {
-                                self.resume = Some(Resume::Write {
-                                    open: ofd.clone(),
-                                    pos: (n != 68).then_some(pos),
-                                });
-                            }
-                            return Ok(0);
+                            return Err(9);
                         }
                         if ofd.flags.get() & 1 != 0 {
                             return Err(9);
@@ -709,7 +673,7 @@ impl Files {
                         if start > i64::MAX as u64 {
                             return Err(22);
                         }
-                        let data = self.root.data(id).get(start as usize..).unwrap_or_default();
+                        let data = node.data.get(start as usize..).unwrap_or_default();
                         let len = data.len().min(a[2] as usize);
                         let mut done = 0;
                         while done < len {
@@ -771,51 +735,6 @@ fn null_io(flags: u32, n: u32, a: [u64; 6]) -> ResultCode {
     Ok(total)
 }
 
-// Snapshot user bytes before I/O. A short write remains visible only
-// for the completed prefix. Each request has one fixed transfer window.
-#[inline(never)]
-fn write_file(root: &mut Root, id: usize, pos: u64, n: u32, args: [u64; 6]) -> Result<(), u32> {
-    let mut payload = [0u8; 8192];
-    let mut used = 0;
-    let count = if n == 66 { args[2] } else { 1 };
-    if count > 1024 {
-        return Err(22);
-    }
-    'parts: for i in 0..count {
-        let (base, len) = if n == 66 {
-            let mut bytes = [0; 16];
-            memory::read(args[1].wrapping_add(16 * i), &mut bytes)?;
-            (
-                u64::from_le_bytes(bytes[..8].try_into().unwrap()),
-                u64::from_le_bytes(bytes[8..].try_into().unwrap()),
-            )
-        } else {
-            (args[1], args[2])
-        };
-        if len > i64::MAX as u64 {
-            return Err(22);
-        }
-        let mut done = 0;
-        let limit = (len as usize).min(payload.len() - used);
-        while done < limit {
-            let at = base.wrapping_add(done as u64);
-            let take = (limit - done).min(4096 - (at as usize & 4095));
-            if let Err(e) = memory::read(at, &mut payload[used..used + take]) {
-                if used == 0 {
-                    return Err(e);
-                }
-                break 'parts;
-            }
-            used += take;
-            done += take;
-        }
-        if used == payload.len() {
-            break;
-        }
-    }
-    root.write(id, pos, &payload[..used])
-}
-
 pub enum Outcome {
     Blocked,
     Restart,
@@ -836,9 +755,16 @@ impl Files {
                 .get(&fd)
                 .is_some_and(|s| matches!(s.open.object, Object::Node(_))),
             62 | 63 | 65 | 71 => {
-                let Some(Resume::Write { open, pos: Some(_) }) = &self.resume else {
+                let Some(Resume::Transfer(slot)) = &self.resume else {
                     return false;
                 };
+                let Some(wait::Call::Regular(io)) = &self.waiting[*slot] else {
+                    return false;
+                };
+                if !io.shared() {
+                    return false;
+                }
+                let open = &io.open;
                 let input = if n == 71 { a[1] as u32 } else { fd };
                 (n != 71 || a[2] == 0)
                     && self
@@ -872,26 +798,7 @@ impl Files {
                     }
                 }
             }
-            Resume::Write { open, pos } => {
-                let n = match result {
-                    Ok(n) => n as u64,
-                    Err(e) => return Outcome::Ready(Err(e)),
-                };
-                if let Some(pos) = pos {
-                    open.pos.borrow_mut().value = pos + n
-                }
-                if open.flags.get() & 0x1000 != 0 {
-                    let Object::Node(id) = open.object else {
-                        unreachable!()
-                    };
-                    if let Err(e) = self.root.flush(id, open.flags.get() & 0x100000 == 0) {
-                        return Outcome::Ready(Err(e));
-                    }
-                    self.resume = Some(Resume::Return(n));
-                    return Outcome::Submit;
-                }
-                Ok(n)
-            }
+            Resume::Transfer(slot) => return self.complete_transfer(slot, result),
             Resume::Sync => Ok(0),
             Resume::Return(value) => result.map(|_| value),
         })

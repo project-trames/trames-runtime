@@ -6,6 +6,7 @@ SECTIONS {
     .rodata ALIGN(4096) : { *(.rodata .rodata.*) }
     .data ALIGN(4096) : { *(.data .data.*) *(.got .got.*) }
     .bss ALIGN(4096) (NOLOAD) : { *(.bss .bss.*) }
-    ASSERT(. < 0xbf000, "guest overlaps kernel stack guard")
+    /* Match each image builder's first unmapped stack guard. */
+    ASSERT(. < (DEFINED(arm_stack_guard) ? arm_stack_guard : 0xbf000), "guest overlaps kernel stack guard")
     /DISCARD/ : { *(.eh_frame*) *(.comment*) }
 }

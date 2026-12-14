@@ -181,11 +181,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
                         };
                         return Action::Exec;
                     }
-                    Ok(None) => {
-                        frame.pc -= 4;
-                        schedule::park_io(true);
-                        return Action::Park;
-                    }
+                    Ok(None) => return Action::Park,
                     Err(e) => Err(e),
                 }
             }

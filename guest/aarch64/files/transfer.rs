@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Continuations for ordinary files on the writable volume. Only drive()
+//! touches the user's mappings. A completion can interrupt a different bank.
+use super::{vectors::Buffers, *};
+use crate::root::BLOCK_SIZE;
+use trames_kernel::files::status::{fd_can_read, fd_can_write};
+
+pub(super) struct Transfer {
+    pub open: Rc<Description>,
+    id: usize,
+    buffers: Buffers,
+    write: bool,
+    position: Option<u64>,
+    done: u64,
+    posted: usize,
+    posted_at: u64,
+}
+pub(super) enum Step {
+    Ready(ResultCode),
+    Wait,
+    Read(usize, usize),
+    Write,
+}
+impl Transfer {
+    pub fn new(open: &Rc<Description>, id: usize, n: u32, args: [u64; 6]) -> Result<Self, u32> {
+        let write = matches!(n, 64 | 66 | 68);
+        let flags = open.flags.get();
+        if !(if write {
+            fd_can_write(flags)
+        } else {
+            fd_can_read(flags)
+        }) {
+            return Err(9);
+        }
+        let position = matches!(n, 67 | 68).then_some(args[3]);
+        if position.is_some_and(|pos| pos > i64::MAX as u64) {
+            return Err(22);
+        }
+        Ok(Self {
+            open: open.clone(),
+            id,
+            write,
+            position,
+            done: 0,
+            posted: 0,
+            posted_at: 0,
+            buffers: Buffers::import(matches!(n, 65 | 66), args[1], args[2])?,
+        })
+    }
+    pub fn writing(&self) -> bool {
+        self.write
+    }
+    pub fn shared(&self) -> bool {
+        self.position.is_none()
+    }
+    pub fn failure(&self, e: u32) -> ResultCode {
+        if self.done == 0 {
+            Err(e)
+        } else {
+            Ok(self.done)
+        }
+    }
+    fn start(&self) -> u64 {
+        self.position
+            .unwrap_or_else(|| self.open.pos.borrow().value)
+    }
+    fn advance(&mut self, end: u64, count: usize) {
+        if let Some(pos) = &mut self.position {
+            *pos = end
+        } else {
+            self.open.pos.borrow_mut().value = end
+        }
+        self.done += count as u64;
+    }
+    pub fn drive(&mut self, root: &mut Root) -> Step {
+        if self.buffers.remaining == 0 {
+            return Step::Ready(Ok(self.done));
+        }
+        if self.write {
+            if root.pending() {
+                return Step::Wait;
+            }
+            return match self.post(root) {
+                Ok(()) => Step::Write,
+                Err(e) => Step::Ready(self.failure(e)),
+            };
+        }
+        while self.buffers.remaining != 0 {
+            let pos = self.start() as usize;
+            let Some(data) = root.range(self.id, pos) else {
+                return Step::Read(self.id, pos);
+            };
+            if data.is_empty() {
+                break;
+            }
+            let before = self.buffers.remaining;
+            let result = self.buffers.store(&data[..before.min(data.len())]);
+            let n = before - self.buffers.remaining;
+            self.advance((pos + n) as u64, n);
+            if let Err(e) = result {
+                return Step::Ready(self.failure(e));
+            }
+        }
+        Step::Ready(Ok(self.done))
+    }
+    #[inline(never)]
+    fn post(&mut self, root: &mut Root) -> Result<(), u32> {
+        let mut payload = [0; BLOCK_SIZE];
+        let before = self.buffers.remaining;
+        let result = self
+            .buffers
+            .copy(true, &mut payload[..BLOCK_SIZE.min(before)]);
+        self.posted = before - self.buffers.remaining;
+        if let Err(e) = result {
+            if self.posted == 0 {
+                return Err(e);
+            }
+            self.buffers.remaining = 0;
+        }
+        let pos = if self.open.flags.get() & O_APPEND != 0 {
+            root.length(self.id) as u64
+        } else {
+            self.start()
+        };
+        self.posted_at = pos;
+        root.write(self.id, pos, &payload[..self.posted])
+    }
+    // A successful full block may leave more user bytes to snapshot on
+    // dispatch. A short write stops the syscall at the committed prefix.
+    pub fn written(&mut self, n: usize) -> Option<u64> {
+        let end = self.posted_at + n as u64;
+        self.advance(end, n);
+        (self.buffers.remaining == 0 || n != self.posted).then_some(self.done)
+    }
+}

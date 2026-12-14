@@ -39,8 +39,8 @@ def check(runner, template, archive, temp, argc):
     ram = bundle(template, archive, ['/bin/busybox', 'cat', 'tmp/check'], b'')
     expected = {1: b'AB', 2: b'AB', 3: b'A', 4: b'A', 5: b'A', 6: b'B', 7: b''}
     out = run(runner, path, ram, expected[argc], 0x4d350000, store)
-    if out[4] != 0:
-        raise ValueError(f'new VM modified the object {out}')
+    if out[4] != int(bool(expected[argc])):
+        raise ValueError(f'unexpected cold read count {out}')
 
 
 if __name__ == '__main__':

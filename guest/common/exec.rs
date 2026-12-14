@@ -5,7 +5,8 @@ use super::{
     finish,
     root::{Root, FILE},
 };
-use core::{ptr, slice};
+use alloc::{borrow::Cow, vec::Vec};
+use core::{cell::Cell, ptr, slice};
 use trames_execution::{
     elf::{Header, Layout, Segment, PAGE_SIZE, PH_SIZE},
     memory::Permissions,
@@ -162,6 +163,7 @@ pub fn load<A: GuestAbi>(
         argc,
         envc,
         ids: [0; 4],
+        missing: &Cell::new(None),
     };
     let (start, heap) = image
         .launch::<A>(page, check, None)
@@ -177,6 +179,7 @@ pub struct Image<'a> {
     pub argc: usize,
     pub envc: usize,
     pub ids: [u32; 4],
+    pub missing: &'a Cell<Option<(usize, usize)>>,
 }
 
 impl Image<'_> {
@@ -195,12 +198,14 @@ impl Image<'_> {
             argc,
             envc,
             ids,
+            missing,
         } = self;
         let size = strings.len();
         if size > 4096 || name.len() > 4096 || argc == 0 || argc + envc > MAX_ITEMS {
             return Err(7);
         }
-        let executable = |path: &[u8]| -> Result<&[u8], u32> {
+        let mut available = super::root::BLOCKS;
+        let mut executable = |path: &[u8]| -> Result<Cow<'_, [u8]>, u32> {
             let id = root.resolve(cwd, path, true, check).map_err(|e| {
                 if replace.is_some() {
                     e
@@ -212,16 +217,38 @@ impl Image<'_> {
             if node.kind() != FILE || check(node.inode(), 1).is_err() {
                 return Err(if replace.is_some() { 13 } else { 0xe01b });
             }
-            Ok(root.data(id))
+            if !root.writable(id) {
+                return Ok(Cow::Borrowed(node.data));
+            }
+            // Both writable inputs need to be resident before commit.
+            // Never fault in more blocks than can coexist in the cache.
+            let size = root.length(id);
+            available = available
+                .checked_sub(size.div_ceil(super::root::BLOCK_SIZE))
+                .ok_or(8u32)?;
+            // Check residency before allocating or copying the image.
+            for pos in (0..size).step_by(super::root::BLOCK_SIZE) {
+                if root.range(id, pos).is_none() {
+                    missing.set(Some((id, pos)));
+                    return Err(11);
+                }
+            }
+            let mut image = Vec::new();
+            image.try_reserve_exact(size).map_err(|_| 12u32)?;
+            while image.len() < size {
+                image.extend_from_slice(root.range(id, image.len()).unwrap());
+            }
+            Ok(Cow::Owned(image))
         };
         let program = executable(name)?;
-        let linker = Header::<A>::parse(program, BASE)
+        let linker = Header::<A>::parse(&program, BASE)
             .map_err(|_| 0xe012u32)?
             .interpreter
             .ok_or(0xe013u32)?;
-        let app = Plan::parse::<A>(program, BASE, Some(linker))?;
+        let app = Plan::parse::<A>(&program, BASE, Some(linker))?;
+        let loader = executable(linker)?;
         let ld = Plan::parse::<A>(
-            executable(linker)?,
+            &loader,
             app.layout.end.next_multiple_of(65536).max(BASE + SIZE / 2),
             None,
         )?;

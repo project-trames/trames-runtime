@@ -19,7 +19,7 @@ def probe(runner, template, archive, app, temp):
         tar.addfile(entry, io.BytesIO(app))
     path = temp / 'image.ram'
     store = (temp / 'disk', '8')
-    for argv, count in [(['/bin/probe'], 6), (['/bin/busybox', 'cat', 'tmp/check'], 0)]:
+    for argv, count in [(['/bin/probe'], 6), (['/bin/busybox', 'cat', 'tmp/check'], 1)]:
         ram = bundle(template, stream.getvalue(), argv, b'')
         result = run(runner, path, ram, b'aXc\0\n', 0x4d350000, store)
         if result[4] != count:

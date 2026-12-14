@@ -2,6 +2,7 @@
 //! Continuations own their descriptor and user cursor across handoffs.
 use super::{
     poll::Poll,
+    transfer::{Step, Transfer},
     vectors::{Buffers, MAX},
     *,
 };
@@ -24,10 +25,21 @@ impl Files {
         if matches!(n, 72 | 73) {
             return Some(Poll::new(n, a).map(Call::Poll));
         }
+        if matches!(n, 63..=68) {
+            let open = &self.table.get(&(a[0] as u32))?.open;
+            if let Object::Node(id) = open.object {
+                if self.root.writable(id) && self.root.node(id).kind() == FILE {
+                    return Some(Transfer::new(open, id, n, a).map(Call::Regular));
+                }
+            }
+        }
         if !matches!(n, 63..=66 | 71) {
             return None;
         }
-        let open = &self.table.get(&(a[0] as u32))?.open;
+        let Some(output) = self.table.get(&(a[0] as u32)) else {
+            return Some(Err(9));
+        };
+        let open = &output.open;
         let tty = self.is_tty(open);
         if !tty
             && !matches!(
@@ -35,6 +47,13 @@ impl Files {
                 Object::Pipe(_) | Object::Event(_) | Object::Watch(_)
             )
         {
+            if n == 71 {
+                let discard = matches!(open.object,Object::Node(id) if self.root.node(id).kind()==NULL && open.flags.get()&3!=0);
+                if !discard && !matches!(open.object, Object::Stream(1 | 2)) {
+                    return Some(Err(9));
+                }
+                return Some(Send::new(self, a).map(|file| Call::Sink(file, discard)));
+            }
             return None;
         }
         let read = matches!(n, 63 | 65);
@@ -64,7 +83,35 @@ impl Files {
     pub(super) fn drive(&mut self, mut call: Call) -> Outcome {
         let slot = schedule::slot();
         let bit = 1u16 << slot;
+        let input = match &call {
+            Call::Io(Io {
+                source: Source::File(file),
+                ..
+            })
+            | Call::Sink(file, _) => Some(file),
+            Call::Unix(req) => req.input_file(),
+            _ => None,
+        };
+        if let Some(file) = input {
+            let pos = file.position as usize;
+            if file.count != 0 && self.root.range(file.id, pos).is_none() {
+                let id = file.id;
+                return self.handoff(call, Step::Read(id, pos));
+            }
+        }
         let result = match &mut call {
+            Call::Exec(_) => unreachable!(),
+            Call::Regular(io) => {
+                let step = io.drive(&mut self.root);
+                return self.handoff(call, step);
+            }
+            Call::Sink(file, discard) => Some(file.progress(&self.root, |bytes| {
+                if *discard {
+                    Ok(bytes.len() as u64)
+                } else {
+                    memory::send(bytes)
+                }
+            })),
             Call::Io(io) if self.is_tty(&io.open) => {
                 self.tty.as_mut().unwrap().progress(io, &self.root, bit)
             }
@@ -91,9 +138,92 @@ impl Files {
         schedule::park_files();
         Outcome::Blocked
     }
+    fn handoff(&mut self, call: Call, step: Step) -> Outcome {
+        let wait = match step {
+            Step::Ready(result) => {
+                if let Call::Regular(io) = call {
+                    let outcome = self.finish_file(io, result);
+                    if matches!(outcome, Outcome::Submit) {
+                        schedule::park_io(false);
+                        crate::store_notify();
+                        return Outcome::Blocked;
+                    }
+                    return outcome;
+                }
+                return Outcome::Ready(result);
+            }
+            Step::Read(id, pos) if !self.root.pending() => {
+                if let Err(e) = self.root.fetch(id, pos) {
+                    return Outcome::Ready(Err(e));
+                }
+                false
+            }
+            Step::Read(..) | Step::Wait => true,
+            Step::Write => false,
+        };
+        self.park_transfer(call, wait);
+        Outcome::Blocked
+    }
+    pub(super) fn defer_exec(&mut self, name: u64, wait: bool) {
+        self.park_transfer(Call::Exec(name), wait);
+    }
+    fn park_transfer(&mut self, call: Call, wait: bool) {
+        let slot = schedule::slot();
+        assert!(self.waiting[slot].replace(call).is_none());
+        schedule::park_io(wait);
+        if !wait {
+            assert!(self.resume.replace(Resume::Transfer(slot)).is_none());
+            crate::store_notify();
+        }
+    }
+
+    pub(super) fn complete_transfer(&mut self, slot: usize, result: Result<usize, u32>) -> Outcome {
+        // Publication may interrupt another task. Complete only kernel state
+        // here. The original owner copies user data when its bank is active.
+        let waiting = &mut self.waiting[slot];
+        let done = match (waiting.as_mut(), result) {
+            (Some(Call::Regular(io)), Err(e)) => Some(io.failure(e)),
+            (Some(Call::Regular(io)), Ok(n)) if io.writing() => io.written(n).map(Ok),
+            (_, Err(e)) => {
+                *waiting = None;
+                return Outcome::Ready(Err(e));
+            }
+            _ => None,
+        };
+        if let Some(result) = done {
+            let Some(Call::Regular(io)) = waiting.take() else {
+                unreachable!()
+            };
+            return self.finish_file(io, result);
+        }
+        // drive() replaces the placeholder before returning to user mode.
+        Outcome::Ready(Ok(0))
+    }
+
+    // A later fault or quota error may have left a committed prefix.
+    // Honor O_DSYNC/O_SYNC before reporting that prefix to the caller.
+    fn finish_file(&mut self, io: Transfer, result: ResultCode) -> Outcome {
+        let flags = io.open.flags.get();
+        if let Ok(total) = result {
+            if total != 0 && io.writing() && flags & 0x1000 != 0 {
+                let Object::Node(id) = io.open.object else {
+                    unreachable!()
+                };
+                if let Err(e) = self.root.flush(id, flags & 0x100000 == 0) {
+                    return Outcome::Ready(Err(e));
+                }
+                self.resume = Some(Resume::Return(total));
+                return Outcome::Submit;
+            }
+        }
+        Outcome::Ready(result)
+    }
 }
 
 pub(super) enum Call {
+    Exec(u64),
+    Regular(Transfer),
+    Sink(Send, bool),
     Io(Io),
     Unix(Box<unix::Request>),
     Epoll(event::Wait),
@@ -153,7 +283,10 @@ impl Send {
         write: impl FnOnce(&[u8]) -> ResultCode,
     ) -> ResultCode {
         let pos = self.position;
-        let bytes = root.data(self.id).get(pos as usize..).unwrap_or_default();
+        if self.count == 0 {
+            return Ok(0);
+        }
+        let bytes = root.range(self.id, pos as usize).ok_or(5u32)?;
         let n = bytes.len().min(self.count);
         if n == 0 {
             return Ok(0);
@@ -176,6 +309,11 @@ pub fn resume(frame: &mut crate::Frame) -> bool {
     let Some(call) = files.waiting[schedule::slot()].take() else {
         return true;
     };
+    if let Call::Exec(name) = call {
+        frame.pc -= 4;
+        frame.x[0] = name;
+        return true;
+    }
     match files.drive(call) {
         Outcome::Restart => {
             // No transferred bytes. Signal delivery saves the SVC

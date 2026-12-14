@@ -99,25 +99,43 @@ impl Buffers {
     // Copy exactly the requested prefix or leave the cursor at the
     // first fault. A caller must commit at most the successful prefix.
     pub fn copy(&mut self, write: bool, mut bytes: &mut [u8]) -> Result<(), u32> {
-        while !bytes.is_empty() {
+        self.consume(bytes.len(), |base, n| {
+            let (part, tail) = core::mem::take(&mut bytes).split_at_mut(n);
+            bytes = tail;
+            if write {
+                memory::read(base, part)
+            } else {
+                memory::store(base, part)
+            }
+        })
+    }
+    pub fn store(&mut self, mut data: &[u8]) -> Result<(), u32> {
+        self.consume(data.len(), |base, n| {
+            let (part, tail) = data.split_at(n);
+            data = tail;
+            memory::store(base, part)
+        })
+    }
+    fn consume(
+        &mut self,
+        mut count: usize,
+        mut copy: impl FnMut(u64, usize) -> Result<(), u32>,
+    ) -> Result<(), u32> {
+        while count > 0 {
             let (base, len) = if self.parts.is_empty() {
                 &mut self.single
             } else {
                 &mut self.parts[self.current]
             };
-            let n = bytes.len().min(*len).min(4096 - (*base as usize & 4095));
-            if write {
-                memory::read(*base, &mut bytes[..n])?
-            } else {
-                memory::store(*base, &bytes[..n])?
-            }
+            let n = count.min(*len).min(4096 - (*base as usize & 4095));
+            copy(*base, n)?;
             *base += n as u64;
             *len -= n;
             self.remaining -= n;
             if *len == 0 {
                 self.current += 1
             }
-            bytes = &mut bytes[n..];
+            count -= n;
         }
         Ok(())
     }

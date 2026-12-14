@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Write-through object cache for the fixed single-vCPU launch. Only a
-//! successful completion changes visible data. Reads never notify the host.
+//! successful completion changes visible data. Cold reads fetch one aligned
+//! block into a fixed-size cache shared by all names of each inode.
 #[path = "store_abi.rs"]
 mod abi;
 use super::{Node, Root, DIR, FILE, LINK, SOCK};
 pub(super) use abi::PREFIX;
 use abi::*;
+pub use abi::{BLOCKS, SIZE as BLOCK_SIZE};
 use alloc::{rc::Rc, vec::Vec};
 
 struct Request {
@@ -24,8 +26,9 @@ struct Leaf {
 
 // Directory entries retain their own open grants. All aliases of one
 // inode address the same data page range and metadata, even after unlink.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct Object {
+    link: Vec<u8>,
     token: u64,
     len: usize,
     mode: u32,
@@ -39,15 +42,68 @@ pub(super) struct Volume {
     serial: u64,
     pending: Option<Request>,
     leaves: Vec<Leaf>,
-    objects: [Object; MAX],
-    pins: [Rc<()>; MAX],
-    cache: &'static mut [[u8; SIZE]; MAX],
+    objects: Vec<Object>,
+    pins: Vec<Rc<()>>,
+    blocks: Cache,
 }
 
+// The inode token includes its generation. Reusing a directory slot
+// cannot make an old cache entry match the new file. Unwritten tails
+// are zero, including after a shrink followed by an extension.
+struct Cache {
+    tags: [Option<(u64, usize)>; BLOCKS],
+    next: usize,
+    bytes: &'static mut [[u8; SIZE]; BLOCKS],
+}
+impl Cache {
+    fn slot(&self, token: u64, base: usize) -> Option<usize> {
+        self.tags.iter().position(|&tag| tag == Some((token, base)))
+    }
+    fn install(&mut self, token: u64, base: usize, data: &[u8]) {
+        let slot = self.next;
+        self.next = (slot + 1) % BLOCKS;
+        self.tags[slot] = Some((token, base));
+        self.bytes[slot][..data.len()].copy_from_slice(data);
+        self.bytes[slot][data.len()..].fill(0);
+    }
+    fn truncate(&mut self, token: u64, end: usize) {
+        for (i, tag) in self.tags.iter_mut().enumerate() {
+            if let Some((key, base)) = *tag {
+                if key != token {
+                    continue;
+                }
+                if base >= end {
+                    *tag = None
+                } else if end - base < SIZE {
+                    self.bytes[i][end - base..].fill(0)
+                }
+            }
+        }
+    }
+    fn patch(&mut self, token: u64, old: usize, mut pos: usize, mut data: &[u8]) {
+        while !data.is_empty() {
+            let start = pos % SIZE;
+            let base = pos - start;
+            let n = data.len().min(SIZE - start);
+            // A partial overwrite of a cold block does not establish
+            // the missing prefix or suffix. Fetch it on the next read.
+            if self.slot(token, base).is_none()
+                && (base >= old || start == 0 && n >= old.saturating_sub(base).min(SIZE))
+            {
+                self.install(token, base, &[]);
+            }
+            if let Some(i) = self.slot(token, base) {
+                self.bytes[i][start..start + n].copy_from_slice(&data[..n]);
+            }
+            data = &data[n..];
+            pos += n;
+        }
+    }
+}
 impl Volume {
     pub(super) fn node(&self, id: usize) -> Node<'_> {
         let leaf = &self.leaves[id];
-        let object = self.objects[leaf.object];
+        let object = &self.objects[leaf.object];
         Node {
             name: &leaf.name,
             data: &[],
@@ -122,7 +178,7 @@ impl Volume {
         )
     }
     fn free_object(&self, slot: usize) -> usize {
-        let mut used = 0u32;
+        let mut used = 0u64;
         for (i, leaf) in self.leaves.iter().enumerate() {
             if i != slot {
                 used |= 1 << leaf.object
@@ -151,18 +207,19 @@ impl Volume {
             VERSION,
             self.epoch,
             self.serial,
-            op | (self.retired() << RETIRE_SHIFT),
+            op,
             handle,
             arg,
             bytes.len() as u64,
             u64::MAX,
+            if op == READ { 0 } else { self.retired() },
         ];
         assert!(bytes.len() <= SIZE);
         // SAFETY: the sole producer prepares this fixed window before
-        // ringing the doorbell. Only the separate completion words are
+        // ringing the doorbell. Only the separate response and completion words are
         // writable by the provider until the matching interrupt.
         unsafe {
-            (CONTROL as *mut [u64; 8]).write(header);
+            (CONTROL as *mut [u64; 9]).write(header);
             core::ptr::copy_nonoverlapping(
                 bytes.as_ptr(),
                 (CONTROL + HEADER) as *mut u8,
@@ -203,10 +260,15 @@ impl Root {
             serial: 0,
             pending: None,
             leaves: Vec::with_capacity(MAX),
-            objects: [Object::default(); MAX],
-            pins: core::array::from_fn(|_| Rc::new(())),
-            cache: unsafe { &mut *(CONTENT as *mut [[u8; SIZE]; MAX]) },
+            objects: (0..MAX).map(|_| Object::default()).collect(),
+            pins: (0..MAX).map(|_| Rc::new(())).collect(),
+            blocks: Cache {
+                tags: [None; BLOCKS],
+                next: 0,
+                bytes: unsafe { &mut *(CONTENT as *mut [[u8; SIZE]; BLOCKS]) },
+            },
         };
+        let mut link_at = 0;
         let names = unsafe { &*(INDEX as *const [[u8; RECORD]; MAX]) };
         for (id, rec) in names.iter().enumerate().take(count as usize) {
             let size = u64::from_le_bytes(rec[..8].try_into().ok()?) as usize;
@@ -223,7 +285,7 @@ impl Root {
                 }
                 v.base + raw_parent
             };
-            if size > SIZE || len > NAME || object > id {
+            if size as u64 > LIMIT || len > NAME || object > id {
                 return None;
             }
             let name = &rec[24..24 + len];
@@ -233,12 +295,26 @@ impl Root {
             match mode & !0o777 {
                 DIR if size == 0 && object == id => (),
                 SOCK if size == 0 => (),
-                LINK if size > 0 && size < 4096 && !v.cache[id][..size].contains(&0) => (),
+                LINK if size > 0 && size < 4096 => (),
                 FILE => (),
                 _ => return None,
             }
             if object == id {
+                // The boot index packs symlink targets into the otherwise
+                // unused cache region. Copy only these before reusing it.
+                let link = if mode & !0o777 == LINK {
+                    let end = link_at + size;
+                    let data = v.blocks.bytes.as_flattened().get(link_at..end)?;
+                    if data.contains(&0) {
+                        return None;
+                    }
+                    link_at = end;
+                    data.to_vec()
+                } else {
+                    Vec::new()
+                };
                 v.objects[id] = Object {
+                    link,
                     token: id as u64,
                     len: size,
                     mode,
@@ -247,7 +323,6 @@ impl Root {
             } else if v.leaves[object].object != object
                 || v.objects[object].mode != mode
                 || v.objects[object].len != size
-                || v.cache[id][..size] != v.cache[object][..size]
             {
                 return None;
             }
@@ -270,14 +345,40 @@ impl Root {
     pub fn writable(&self, id: usize) -> bool {
         self.1.as_ref().is_some_and(|v| id >= v.base)
     }
-    pub fn data(&self, id: usize) -> &[u8] {
+    pub fn length(&self, id: usize) -> usize {
         if let Some(v) = &self.1 {
             if let Some(i) = id.checked_sub(v.base) {
-                let o = v.leaves[i].object;
-                return &v.cache[o][..v.objects[o].len];
+                return v.objects[v.leaves[i].object].len;
+            }
+        }
+        self.0[id].data.len()
+    }
+    pub fn link_data(&self, id: usize) -> &[u8] {
+        if let Some(v) = &self.1 {
+            if let Some(i) = id.checked_sub(v.base) {
+                return &v.objects[v.leaves[i].object].link;
             }
         }
         self.0[id].data
+    }
+    // Some(empty) is EOF, None is a miss. Static data remains contiguous.
+    pub fn range(&self, id: usize, pos: usize) -> Option<&[u8]> {
+        if let Some(v) = &self.1 {
+            if let Some(i) = id.checked_sub(v.base) {
+                let o = &v.objects[v.leaves[i].object];
+                if pos >= o.len {
+                    return Some(&[]);
+                }
+                let offset = pos % SIZE;
+                let slot = v.blocks.slot(o.token, pos - offset)?;
+                return Some(&v.blocks.bytes[slot][offset..SIZE.min(o.len - (pos - offset))]);
+            }
+        }
+        Some(self.0[id].data.get(pos..).unwrap_or_default())
+    }
+    pub fn fetch(&mut self, index: usize, pos: usize) -> Result<(), u32> {
+        let (v, id) = self.grant(index)?;
+        v.request(READ, id, (pos - pos % SIZE) as u64, &[])
     }
     // One pin per open description. dup, fork, parked calls and SCM_RIGHTS
     // all keep that description alive without a descriptor-table scan.
@@ -389,7 +490,7 @@ impl Root {
     }
     pub fn resize(&mut self, index: usize, len: u64) -> Result<(), u32> {
         let (v, id) = self.grant(index)?;
-        if len > SIZE as u64 {
+        if len > LIMIT {
             return Err(27);
         }
         v.request(RESIZE, id, len, &[])
@@ -399,10 +500,10 @@ impl Root {
         if bytes.is_empty() {
             return Ok(());
         }
-        if pos >= SIZE as u64 {
+        if pos >= LIMIT {
             return Err(27);
         }
-        let bytes = &bytes[..bytes.len().min(SIZE - pos as usize)];
+        let bytes = &bytes[..bytes.len().min((LIMIT - pos) as usize)];
         v.request(WRITE, id, pos, bytes)
     }
     pub fn pending(&self) -> bool {
@@ -445,8 +546,8 @@ impl Root {
                         MKDIR => DIR,
                         _ => LINK,
                     };
-                    v.cache[object][..extra.len()].copy_from_slice(extra);
                     v.objects[object] = Object {
+                        link: extra.to_vec(),
                         token,
                         len: extra.len(),
                         mode: kind | perm,
@@ -487,8 +588,8 @@ impl Root {
                 let id = v.leaves[id].object;
                 let old = v.objects[id].len;
                 let end = arg as usize;
-                if end > old {
-                    v.cache[id][old..end].fill(0)
+                if end < old {
+                    v.blocks.truncate(v.objects[id].token, end)
                 }
                 v.objects[id].len = end;
                 v.objects[id].time = time;
@@ -497,12 +598,20 @@ impl Root {
                 let at = arg as usize;
                 let id = v.leaves[id].object;
                 let old = v.objects[id].len;
-                if at > old {
-                    v.cache[id][old..at].fill(0)
-                }
-                v.cache[id][at..at + n].copy_from_slice(&bytes[..n]);
+                v.blocks.patch(v.objects[id].token, old, at, &bytes[..n]);
                 v.objects[id].len = old.max(at + n);
                 v.objects[id].time = time;
+            }
+            READ => {
+                let o = &v.objects[v.leaves[id].object];
+                let base = arg as usize;
+                if n == 0 || n != SIZE.min(o.len.saturating_sub(base)) {
+                    return Some(Err(5));
+                }
+                // SAFETY: the provider copied into this fixed response
+                // area before release-publishing the matching serial.
+                let data = unsafe { core::slice::from_raw_parts(RESPONSE as *const u8, n) };
+                v.blocks.install(o.token, base, data);
             }
             FLUSH | SYNC_VOLUME if n == 0 => {}
             _ => return Some(Err(5)),

@@ -12,6 +12,7 @@ sys.path.insert(0, str(HERE.parent / 'kernel-link'))
 from check import inspect_code, inspect_elf, kernel_inputs
 
 PAGE = 4096
+STACK_GUARD = 0xef000
 PXN = 1 << 53
 UXN = 1 << 54
 RW = PXN | UXN | 0x703
@@ -42,7 +43,7 @@ def pack(kernel, user):
     pages(0x1000, 0x5000, RW)
     pages(0x6000, 0x8000, RW)
     pages(0xa000, 0xc000, RW)
-    for stack in (0xf0000, 0x102000):
+    for stack in (STACK_GUARD + PAGE, 0x102000):
         pages(stack, stack + 65536, RW)
         ram[stack:stack + 65536] = b'\xa5' * 65536
     pages(0x11f000, 0x170000, RW | 128)
@@ -63,7 +64,7 @@ def pack(kernel, user):
         kind, flags, off, va, _, size, mem = struct.unpack_from('<IIQQQQQ', data, ph + i * stride)
         if kind != 1 or not mem:
             continue
-        if not (0x10000 <= va < va + mem <= 0xef000 and size <= mem and
+        if not (0x10000 <= va < va + mem <= STACK_GUARD and size <= mem and
                 off + size <= len(data) and flags in (4, 5, 6)):
             raise ValueError('unexpected kernel segment')
         pages(va & -PAGE, va + mem, {4: RW | 128, 5: UXN | 0x783, 6: RW}[flags])
@@ -90,7 +91,8 @@ def build(simd, negative, clobber, pause):
         directory.mkdir(exist_ok=True)
     src = Path('guest/aarch64')
     kernel = directory / 'guest-kernel'
-    subprocess.run([*args, '-Cno-redzone=yes', '-Clink-arg=-Tguest/common/kernel.ld',
+    subprocess.run([*args, '-Cno-redzone=yes', f'-Clink-arg=--defsym=arm_stack_guard={STACK_GUARD}',
+                    '-Clink-arg=-Tguest/common/kernel.ld',
                     src / 'main.rs', '-o', kernel], check=True)
     inspect_elf(kernel, 'aarch64')
     inspect_code(kernel, 'aarch64', guest=True, simd=simd)

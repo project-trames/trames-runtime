@@ -40,6 +40,7 @@ impl Node<'_> {
 
 #[path = "store.rs"]
 mod store;
+pub use store::{BLOCKS, BLOCK_SIZE};
 pub struct Root(Vec<Node<'static>>, Option<store::Volume>);
 
 fn field(bytes: &[u8]) -> &[u8] {
@@ -353,7 +354,7 @@ impl Root {
             if node.kind() == LINK && (pos < MAX_PATH || follow) {
                 policy.check_link(links, false).map_err(|_| 40u32)?;
                 links += 1;
-                let target = self.data(next);
+                let target = self.link_data(next);
                 if target.len() >= pos {
                     return Err(36);
                 }

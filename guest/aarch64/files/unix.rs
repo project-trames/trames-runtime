@@ -276,6 +276,13 @@ pub(super) struct Request {
     other: Option<Rc<Notify>>,
 }
 impl Request {
+    pub(super) fn input_file(&self) -> Option<&wait::Send> {
+        if let Operation::Message(msg) = &self.op {
+            msg.send.as_ref()
+        } else {
+            None
+        }
+    }
     pub(super) fn new(files: &Files, n: u32, a: [u64; 6]) -> Result<Self, u32> {
         let open = files.slot(a[0] as u32)?.open.clone();
         let socket = open.socket()?;

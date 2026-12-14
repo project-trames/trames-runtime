@@ -48,7 +48,7 @@ _start:
     mov x2, #1
     mov x3, #1
     expect 68, 1
-    .irp addr, 0x134, 0x138, 0x140
+    .irp addr, 0x134, 0x138, 0x13c, 0x140
     mov x0, x19
     mov x1, #\addr
     lsl x1, x1, #12
