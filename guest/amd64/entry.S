@@ -277,6 +277,8 @@ wake_entry:
     push rax
     push rdx
     mov rdx, [rip + \request]
+    cmp rdx, -1 // Empty rendezvous after short lock contention.
+    je 2f
     mov eax, edx
     shr rdx, 32
 1:
@@ -284,6 +286,7 @@ wake_entry:
     add rax, 4096
     cmp rax, rdx
     jb 1b
+2:
     mov dword ptr [0x50b0], 0
     // Aligned release store on amd64, after the last invalidation.
     mov qword ptr [rip + \request], 0
@@ -397,9 +400,9 @@ syscall_entry:
 4:
     cmp byte ptr gs:[32], 0
     je 2f
-    mov byte ptr gs:[32], 0
     test eax, eax
-    jnz 2f // the original operation already selected a scheduling point
+    jnz 2f // switch_local consumes the pending tick after dispatch.
+    mov byte ptr gs:[32], 0
     call preempt
 2:
     test eax, eax

@@ -86,6 +86,22 @@ fn by(at: u64) {
     arm(at, ticks.clamp(1, u64::from(u32::MAX)) as u32);
 }
 
+// A timer can fire inside a nested IPI rendezvous just before a syscall
+// parks. Retire the one-shot before selecting the next deadline, even if
+// dispatch has already requested a switch.
+pub fn deferred() {
+    let pending: u8;
+    // SAFETY: boot CPU kernel GS and IF clear, private pending byte.
+    unsafe {
+        core::arch::asm!("mov {}, gs:[32]", "mov byte ptr gs:[32], 0",
+            out(reg_byte) pending, options(nostack, preserves_flags));
+    }
+    if pending != 0 {
+        expired();
+        super::time::expire();
+    }
+}
+
 pub fn expired() {
     if ARMED.load(Relaxed) != 0 {
         ARMED.store(0, Relaxed);
@@ -112,7 +128,7 @@ pub fn idle(remote: bool) -> bool {
         if super::time::expire() {
             return true;
         }
-        if remote && super::smp::returned() {
+        if (remote && super::smp::returned()) || super::futex::pending() {
             return true;
         }
         if let Some(at) = super::time::next() {

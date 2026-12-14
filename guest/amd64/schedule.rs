@@ -69,6 +69,7 @@ enum State {
     Active,
     Ready,
     Sleeping,
+    RemoteSleeping,
 }
 
 struct Queue {
@@ -117,16 +118,7 @@ impl Queue {
         self.count += 1;
     }
 
-    fn collect(&mut self) {
-        if let Some(task) = self.remote {
-            if smp::returned() {
-                self.remote = None;
-                self.enqueue(task, State::Remote);
-            }
-        }
-    }
-
-    fn handoff(&mut self, departure: Departure) -> Option<Key> {
+    fn handoff(&mut self, departure: Departure) {
         match departure {
             Departure::Yield(Saved(old)) => self.enqueue(old, State::Active),
             Departure::Park(Saved(old)) => {
@@ -139,7 +131,6 @@ impl Queue {
                 self.free |= 1 << old.slot;
             }
         }
-        self.select()
     }
 
     fn select(&mut self) -> Option<Key> {
@@ -232,6 +223,57 @@ pub fn publish(key: Key, result: Option<u64>) -> bool {
     true
 }
 
+// Only the boot CPU publishes runnable tasks. A peer can be selected
+// between registering its wait and releasing its saved frame. Leave the
+// result in the queue in that case, never touch its live register slot.
+pub fn wake_futex(key: Key) {
+    let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
+    let queue = owner.as_mut().unwrap();
+    let (tid, state) = queue.state[key.slot];
+    assert!(tid == key.tid && queue.results[key.slot].is_none());
+    match state {
+        State::Remote => {
+            queue.results[key.slot] = Some(0);
+            futex::early();
+        }
+        State::RemoteSleeping if queue.remote.is_none() => {
+            queue.state[key.slot].1 = State::Remote;
+            queue.remote = Some(key);
+            drop(owner);
+            smp::launch(key, Some(0));
+        }
+        State::RemoteSleeping | State::Sleeping => {
+            queue.results[key.slot] = Some(0);
+            queue.enqueue(key, state);
+            drop(owner);
+            super::quantum::competing();
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn collect() {
+    let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
+    let Some(queue) = owner.as_mut() else { return };
+    let Some(task) = queue.remote else { return };
+    if !smp::returned() {
+        return;
+    }
+    if !smp::parked() {
+        assert!(queue.results[task.slot].is_none());
+        queue.remote = None;
+        queue.enqueue(task, State::Remote);
+    } else if let Some(result) = queue.results[task.slot].take() {
+        // Wake won before collection. The loan is renewed only after
+        // acquiring the complete GPR, FS and FP image.
+        drop(owner);
+        smp::launch(task, Some(result));
+    } else {
+        queue.remote = None;
+        queue.state[task.slot].1 = State::RemoteSleeping;
+    }
+}
+
 pub fn remote_active() -> bool {
     QUEUE
         .try_lock(&PREEMPT, 0)
@@ -281,7 +323,6 @@ pub fn retire() {
         .addresses
         .take()
         .map_or(0, |addresses| addresses.take_clear_tid());
-    futex::retire(task);
     if clear != 0 {
         futex::clear_tid(clear)
     }
@@ -338,7 +379,7 @@ pub fn clone_thread(
         queue.state[task.slot] = (tid, State::Remote);
         queue.remote = Some(task);
         drop(owner);
-        smp::launch(task);
+        smp::launch(task, None);
     } else {
         queue.enqueue(task, State::Starting);
         drop(owner);
@@ -362,8 +403,8 @@ unsafe extern "C" {
 
 #[no_mangle]
 extern "C" fn next_remote(frame: &mut Frame, image: *mut MaybeUninit<FpImage>) {
-    let task = smp::service();
-    assert!(!restore(task, None, frame, image, true));
+    let (task, result) = smp::service();
+    assert!(!restore(task, result, frame, image, true));
 }
 
 #[no_mangle]
@@ -405,23 +446,24 @@ fn switch_local(action: Action, frame: &mut Frame, _image: *mut MaybeUninit<FpIm
         action
     };
     // A yield with no peer keeps the live frame and vectors untouched.
-    if action == Action::Yield
-        && QUEUE
+    if action == Action::Yield {
+        super::quantum::deferred();
+        collect();
+        futex::drain();
+        if QUEUE
             .try_lock(&PREEMPT, 0)
             .unwrap()
-            .as_mut()
-            .is_none_or(|q| {
-                q.collect();
-                q.count == 0
-            })
-    {
-        super::quantum::schedule(false);
-        console::resume(old, frame);
-        return false;
+            .as_ref()
+            .is_none_or(|q| q.count == 0)
+        {
+            super::quantum::schedule(false);
+            console::resume(old, frame);
+            return false;
+        }
     }
     // Keep ownership until every register is safe in the task's own slot.
     // Only the CPU retains the return buffer. No task refers to the entry stack.
-    let mut departure = Some(if action == Action::Exit {
+    let departure = if action == Action::Exit {
         Departure::Exit(old)
     } else {
         let saved = save(
@@ -439,16 +481,21 @@ fn switch_local(action: Action, frame: &mut Frame, _image: *mut MaybeUninit<FpIm
         } else {
             Departure::Yield(saved)
         }
-    });
+    };
+    QUEUE
+        .try_lock(&PREEMPT, 0)
+        .unwrap()
+        .get_or_insert_with(Queue::default)
+        .handoff(departure);
     let (chosen, result, competing) = loop {
+        super::quantum::deferred();
+        // A peer may already have selected the outgoing wait. Consume
+        // its delivery only after saving and marking that task asleep.
+        collect();
+        futex::drain();
         let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
-        let queue = owner.get_or_insert_with(Queue::default);
-        queue.collect();
-        let next = if let Some(departure) = departure.take() {
-            queue.handoff(departure)
-        } else {
-            queue.select()
-        };
+        let queue = owner.as_mut().unwrap();
+        let next = queue.select();
         if let Some(next) = next {
             break (
                 Some(next),

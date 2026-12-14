@@ -117,7 +117,7 @@ extern "C" fn dispatch(frame: &mut Frame, image: *const core::mem::MaybeUninit<F
     if smp::secondary() {
         // Stay local for CPU-owned state. Forward before any side
         // effect or allocation, with the original syscall frame intact.
-        if !matches!(call, 39 | 186 | 218) {
+        if !matches!(call, 39 | 186 | 218) && !(call == 202 && futex::local(entry.args)) {
             return Action::Forward;
         }
         smp::hot_call();

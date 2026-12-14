@@ -56,6 +56,11 @@ static void report(void *ram, struct stamp start, struct stamp end) {
         const uint64_t *heap = (const uint64_t *)ram + 0xa000 / 8;
         printf("HEAP %llu %llu %llu\n", (unsigned long long)heap[0],
                (unsigned long long)heap[1], (unsigned long long)heap[2]);
+        const uint64_t *futex = (const uint64_t *)ram + 0xa220 / 8;
+        printf("FUTEX %llu %llu %llu %llu %llu %llu\n", (unsigned long long)futex[0],
+               (unsigned long long)futex[1], (unsigned long long)futex[2],
+               (unsigned long long)futex[3], (unsigned long long)futex[4],
+               (unsigned long long)futex[5]);
         const uint64_t *timer = (const uint64_t *)ram + 0xa020 / 8;
         printf("TIMER %llu %llu %llu\n",
                (unsigned long long)((const uint64_t *)ram)[0x11f028 / 8],

@@ -343,6 +343,24 @@ pub fn contains(address: u64) -> bool {
     (BASE..END).contains(&address)
 }
 
+/// Revalidate a preflighted aligned futex word under its bucket. IF
+/// stays clear through the load, so the other CPU cannot finish the
+/// shootdown required to recycle the backing frame. Use the pinned
+/// supervisor alias even if the user leaf is concurrently replaced.
+pub fn resident_word(address: u64) -> Result<u32, u32> {
+    let word = leaf(start(address, 4).ok_or(14u32)?).load(Acquire);
+    if word & 5 != 5 {
+        return Err(14);
+    }
+    let frame = word & FRAME;
+    if frame == ZERO {
+        return Ok(0);
+    }
+    let alias = END + frame - BASE + address % PAGE_SIZE;
+    // SAFETY: present pool frame, resident alias, ordinary aligned load.
+    Ok(unsafe { super::user::load_word(alias) })
+}
+
 /// Kernel copies and hardware faults share admission. Both processors
 /// can fill an absent leaf or promote a shared read-only zero mapping.
 pub fn admit(address: u64, access: Access, fault: Option<bool>) -> bool {

@@ -46,7 +46,13 @@ def exercise(runner, source):
             print(source, waves, mode, counts, allocated, freed, peak, fired, flush=True)
             if bool(fired) != bool(preempt):
                 raise ValueError('unexpected preemption mode')
-            if allocated != freed or allocated < waves * 15 or not 0 < peak <= 128 * 1024:
+            waits, wakes, expired, *rest = map(int, re.search(r'^FUTEX (.*)$', result, re.M)[1].split())
+            outstanding = 15 if mode in (1, 3) else 0
+            if (waits != wakes + expired + outstanding or any(rest)
+                    or (not preempt and waits < waves * 15)
+                    or (mode == 2 and expired != waves * 16)):
+                raise ValueError('unexpected wait accounting')
+            if allocated != freed or not 0 < peak <= 128 * 1024:
                 raise ValueError('unexpected heap accounting')
             if mode == 2:
                 halts = int(re.findall(r'^IDLE (\d+) ', result, re.M)[0])
@@ -63,13 +69,11 @@ def exercise(runner, source):
             expected = (0, 1, 0, 0) if mode else (waves, waves, 5 * waves, 10 * waves)
             if counts != expected:
                 raise ValueError('lost task or unexpected wake count')
-            # The first join creates the parent's target and touches a
-            # new futex bucket after the first broadcast. Compare steady
-            # peaks from the next broadcast, with those objects resident.
-            if waves == 2:
-                warm = peak
-            if waves > 2 and peak != warm:
-                raise ValueError('peak grew with task reuse')
+            # Only the fixed console setup allocates, independent of wave count.
+            if warm is None:
+                warm = allocated, peak
+            if (allocated, peak) != warm:
+                raise ValueError('allocation count or peak grew with task reuse')
 
 
 if __name__ == '__main__':

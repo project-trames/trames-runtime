@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The secondary executes one borrowed task at a time. Only the boot
-//! CPU edits mappings, mutates the run queue and owns blocking objects.
+//! CPU edits mappings, mutates the run queue and owns deadlines.
 use super::{anonymous, finish, schedule, PREEMPT};
 use core::{
     arch::asm,
@@ -71,6 +71,18 @@ fn wait(cpu: usize) {
         // restores the interrupted GPRs and flags. No FP is used there.
         unsafe { asm!("sti", "hlt", "cli", options(nostack)) }
     }) {}
+}
+
+pub fn pin() -> &'static Preemption {
+    if secondary() {
+        &SECONDARY
+    } else {
+        &PREEMPT
+    }
+}
+
+pub fn reschedule_boot() {
+    interrupt(1, 66);
 }
 
 fn advance(cpu: usize, expected: u64) {
@@ -169,7 +181,7 @@ pub fn shutdown() {
 }
 
 enum Request {
-    Run(schedule::Key),
+    Run(schedule::Key, Option<u64>),
     Read {
         base: u64,
         pages: usize,
@@ -240,17 +252,29 @@ pub fn shootdown(base: u64, pages: usize) {
     INVALIDATED.store(INVALIDATED.load(Relaxed) + pages as u64, Relaxed);
 }
 
+// A contended bucket owner runs with IF clear. Once its handler has
+// acknowledged this empty interval it has necessarily dropped the guard.
+// Use the existing bidirectional IPI slots so opposing requests can cross.
+pub fn wait_for_peer() {
+    rendezvous(secondary(), 0, 0);
+}
+
 fn rendezvous(remote: bool, base: u64, pages: usize) {
     let (word, pin, vector) = if remote {
-        assert!(pages == 1);
+        assert!(pages <= 1);
         (&PROMOTE, &SECONDARY, 69)
     } else {
         (&SHOOT, &PREEMPT, 67)
     };
     assert!(!pin.disabled() && word.load(Relaxed) == 0);
     let end = base + 4096 * pages as u64;
-    assert!(base < end && end <= 0x400000);
-    word.store((end << 32) | base, Release);
+    let message = if pages == 0 {
+        u64::MAX
+    } else {
+        assert!(base < end && end <= 0x400000);
+        (end << 32) | base
+    };
+    word.store(message, Release);
     interrupt(remote as usize, vector);
     while word.load(Acquire) != 0 {
         // SAFETY: IF masked, no guard. The timer gate records a deferred
@@ -271,19 +295,25 @@ pub fn invalidate(base: u64, pages: usize) {
 // One outstanding loan. The boot CPU owns its key until acquire of
 // RETURNED. No completion can cross the next publication of Request::Run.
 static STOPPING: AtomicBool = AtomicBool::new(false);
+static PARKED: AtomicBool = AtomicBool::new(false);
 static RETURNED: AtomicBool = AtomicBool::new(true);
 static STARTS: AtomicU32 = AtomicU32::new(0);
 static CALLS: AtomicU32 = AtomicU32::new(0);
 static FAULTS: AtomicU32 = AtomicU32::new(0);
 static HOT: AtomicU32 = AtomicU32::new(0);
 
-pub fn launch(key: schedule::Key) {
+pub fn launch(key: schedule::Key, result: Option<u64>) {
     RETURNED.store(false, Relaxed);
-    submit(Request::Run(key));
+    submit(Request::Run(key, result));
 }
 
 pub fn returned() -> bool {
     RETURNED.load(Acquire)
+}
+
+// Read only after acquiring RETURNED and before the next launch.
+pub fn parked() -> bool {
+    PARKED.load(Relaxed)
 }
 
 pub fn hot_call() {
@@ -294,25 +324,26 @@ pub fn complete(action: schedule::Action) {
     let counter = match action {
         schedule::Action::Forward => Some(&CALLS),
         schedule::Action::Fault => Some(&FAULTS),
-        schedule::Action::Yield => None,
+        schedule::Action::Yield | schedule::Action::Park => None,
         _ => unreachable!(),
     };
     if let Some(c) = counter {
         c.store(c.load(Relaxed) + 1, Relaxed);
     }
+    PARKED.store(action == schedule::Action::Park, Relaxed);
     RETURNED.store(true, Release);
     // The boot CPU may be running a user loop with no timer armed.
     interrupt(1, 66);
 }
 
-pub fn service() -> schedule::Key {
+pub fn service() -> (schedule::Key, Option<u64>) {
     // All translation exercises finish before the first user task.
     let (mut reads, mut batches, mut invalidated) = (0u64, 0u64, 0u64);
     loop {
         wait(1);
         let request = REQUEST.try_lock(&SECONDARY, 0).unwrap().take().unwrap();
         match request {
-            Request::Run(key) => {
+            Request::Run(key, result) => {
                 // The stop IPI can wake our idle HLT before we consume
                 // Run. From this check through IRET interrupts are masked.
                 if STOPPING.load(Acquire) {
@@ -329,7 +360,7 @@ pub fn service() -> schedule::Key {
                 // translations left over from earlier tasks before reentry.
                 unsafe { asm!("mov cr3, {}", in(reg) 0x1000u64, options(nostack, preserves_flags)) }
                 STARTS.store(STARTS.load(Relaxed) + 1, Relaxed);
-                return key;
+                return (key, result);
             }
             Request::Read {
                 base,

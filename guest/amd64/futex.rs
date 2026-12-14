@@ -1,55 +1,44 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Guest-owned futex registrations. A wait belongs to the specific task
-//! occupying a slot, and wake selection carries its original ticket.
-use super::{schedule, Cpu, Frame, PREEMPT};
-use alloc::sync::Arc;
-use core::arch::asm;
-use core::{cell::RefCell, convert::Infallible, ops::DerefMut};
+//! Single-word waits in a shared VM. Neither registration nor delivery
+//! needs a heap, a host lock or a live kernel stack while blocked.
+use super::{
+    anonymous,
+    schedule::{self, Action, TASKS},
+    smp, time, user, Frame,
+};
+use core::{
+    arch::asm,
+    convert::Infallible,
+    sync::atomic::{
+        AtomicU32, AtomicU64,
+        Ordering::{Acquire, Relaxed, Release},
+    },
+};
 use trames_kernel::{
     futex::{
         entry::{
-            legacy::{Checked, Modify, Update},
-            Access, Call, Ready,
+            legacy::{self, Checked},
+            Access,
         },
-        queue::{Key, Platform, Resume, Selection, Table, Ticket, Wait},
+        queue::{bounded::Bucket, shard, Key, SHARDS},
+        WaitRequest,
     },
-    sync::{guest::Local, Lock, ShortLocks},
+    sync::guest::{Guard, SpinLock},
     user_access::Failure,
 };
 
-// Ticket edits are bounded. Bucket edits may allocate, so exclude reentry
-// on this single CPU with a checked borrow instead of a spinlock.
-pub(super) struct Bucket<T>(RefCell<T>);
-impl<T> From<T> for Bucket<T> {
-    fn from(value: T) -> Self {
-        Self(RefCell::new(value))
-    }
-}
-impl<T> Lock<T> for Bucket<T> {
-    fn guard(&self) -> impl DerefMut<Target = T> {
-        self.0.borrow_mut()
-    }
-}
-impl Platform for Cpu {
-    type Target = schedule::Key;
-    type TicketLock<T> = <Local<Cpu> as ShortLocks>::Gate<T>;
-    type Mutex<T> = Bucket<T>;
-}
+type Waiters = Bucket<schedule::Key, TASKS>;
+static QUEUES: [SpinLock<Waiters>; SHARDS] = [const { SpinLock::new(Waiters::EMPTY) }; SHARDS];
 
-#[derive(Default)]
-struct Queue {
-    table: Arc<Table<Cpu>>,
-    tasks: [Option<Task>; schedule::TASKS],
+fn lock(index: usize) -> Guard<'static, Waiters> {
+    let pin = smp::pin();
+    loop {
+        if let Some(bucket) = QUEUES[index].try_lock(pin, 16) {
+            return bucket;
+        }
+        smp::wait_for_peer();
+    }
 }
-struct Task {
-    target: Arc<schedule::Key>,
-    blocked: Option<(Arc<Wait<Cpu>>, bool)>,
-}
-struct Single(RefCell<Option<Queue>>);
-// SAFETY: one vCPU, interrupts masked in dispatch. Only syscall and scheduler
-// entry access this cell. No borrow survives return to assembly.
-unsafe impl Sync for Single {}
-static STATE: Single = Single(RefCell::new(None));
 
 struct Words;
 type Fault = Failure<Infallible>;
@@ -64,17 +53,6 @@ impl Checked for Words {
 }
 impl Access for Words {
     type Fault = Infallible;
-    fn word(&self, address: u64) -> Result<u32, Fault> {
-        self.check(address, false)?;
-        // SAFETY: aligned, pinned user word. An ordinary amd64 load
-        // is indivisible here and needs no writable alias (including
-        // for read-only futex keys). Only this CPU can issue a wake.
-        let word: u32;
-        unsafe {
-            asm!("mov {:e}, [{}]", out(reg) word, in(reg) address, options(nostack, preserves_flags));
-        }
-        Ok(word)
-    }
     fn read(&self, address: u64, out: &mut [u8]) -> Result<(), Fault> {
         super::user::read(address, out)
     }
@@ -83,105 +61,126 @@ impl Access for Words {
         Ok(None)
     }
 }
-impl Modify for Words {
-    fn update(&mut self, _: u64, _: Update) -> Result<u32, Fault> {
-        Err(Failure::Error(38))
+
+fn errno(failure: Fault) -> u32 {
+    match failure {
+        Failure::Error(code) => code,
+        Failure::Page(never) => match never {},
     }
 }
 
-pub fn dispatch(args: [u64; 6], frame: &mut Frame) -> schedule::Action {
-    use schedule::Action;
-    let mut state = STATE.0.borrow_mut();
-    let q = state.get_or_insert_with(Queue::default);
-    let mut call = Call::<u64>::new(98, args);
-    let task = schedule::key();
-    let result = match args[1] {
-        0 | 128 | 9 | 137 | 265 | 393 => {
-            let slot = q.tasks[task.slot].get_or_insert_with(|| Task {
-                target: Arc::new(task),
-                blocked: None,
-            });
-            assert!(*slot.target == task && slot.blocked.is_none());
-            call.legacy_wait(
-                &q.table,
-                &Words,
-                (1, task.tid),
-                Some(Arc::downgrade(&slot.target)),
-                super::time::deadline,
-            )
-        }
-        1 | 129 | 10 | 138 => call.legacy_queue(&q.table, &mut Words, 1),
-        _ => Err(Failure::Error(38)),
-    };
-    frame.rax = match result {
-        Err(Failure::Error(errno)) => 0u64.wrapping_sub(u64::from(errno)),
-        Err(Failure::Page(never)) => match never {},
-        Ok(Ready::Wait(wait, at)) => {
-            q.tasks[task.slot].as_mut().unwrap().blocked = Some((wait, at.is_some()));
-            drop(state);
-            if let Some(at) = at {
-                super::time::register(at, super::time::Kind::Futex);
-            }
-            return Action::Park;
-        }
-        Ok(Ready::Queue(selected)) => {
-            drop(state);
-            deliver(selected)
-        }
+// The boot CPU still owns clocks and faultable timespec copies.
+pub fn local(args: [u64; 6]) -> bool {
+    matches!(args[1], 1 | 129 | 10 | 138)
+        || (matches!(args[1], 0 | 128 | 9 | 137 | 265 | 393) && args[3] == 0)
+}
+
+pub fn dispatch(args: [u64; 6], frame: &mut Frame) -> Action {
+    frame.rax = match execute(args) {
+        Ok(Some(value)) => value,
+        Ok(None) => return Action::Park,
+        Err(code) => 0u64.wrapping_sub(u64::from(code)),
     };
     Action::Return
 }
 
-fn accept(key: &schedule::Key, ticket: &Arc<Ticket<Cpu>>) -> bool {
-    assert!(!PREEMPT.disabled());
-    let (wait, timed) = {
-        let mut state = STATE.0.borrow_mut();
-        let slot = state.as_mut().unwrap().tasks[key.slot].as_mut().unwrap();
-        assert!(core::ptr::eq(key, &*slot.target) && ticket.pid == key.tid);
-        slot.blocked.take().unwrap()
-    };
-    assert!(Arc::ptr_eq(&wait.ticket, ticket) && wait.woken());
-    if timed {
-        super::time::cancel(*key);
+fn execute(args: [u64; 6]) -> Result<Option<u64>, u32> {
+    match args[1] {
+        0 | 128 | 9 | 137 | 265 | 393 => {
+            let key = legacy::parameters(&Words, 1, args).map_err(errno)?;
+            let request = WaitRequest::parse(args, |address| {
+                let mut record = [0; 16];
+                user::read(address, &mut record).map_err(errno)?;
+                Ok(record)
+            })?;
+            let deadline = request.timeout.map(time::deadline).transpose()?;
+            let task = schedule::key();
+            let address = args[0];
+            let index = shard(key);
+            lock(index).register(key, &request, task, || {
+                if anonymous::contains(address) {
+                    return anonymous::resident_word(address);
+                }
+                // SAFETY: parameters checked alignment and the pinned ELF leaf.
+                Ok(unsafe { user::load_word(address) })
+            })?;
+            record(0, 1);
+            if let Some(at) = deadline {
+                time::register(at, time::Kind::Futex(index));
+            }
+            Ok(None)
+        }
+        1 | 129 | 10 | 138 => {
+            let key = legacy::parameters(&Words, 1, args).map_err(errno)?;
+            let (count, bits) = legacy::wake_parameters(args)?;
+            Ok(Some(wake(key, count, bits)))
+        }
+        _ => Err(38),
     }
-    let value = wait.complete(Resume::Wake, |_| unreachable!());
-    schedule::wake(*key, Some(value))
 }
 
-pub fn timeout(key: schedule::Key) -> u64 {
-    let wait = {
-        let mut state = STATE.0.borrow_mut();
-        let slot = state.as_mut().unwrap().tasks[key.slot].as_mut().unwrap();
-        assert!(*slot.target == key);
-        let (wait, timed) = slot.blocked.take().unwrap();
-        assert!(timed && wait.ticket.pid == key.tid);
-        wait
-    };
-    // All queue guards and borrows are gone before the final Drop unlinks.
-    wait.complete(Resume::Deadline, drop)
+pub fn timeout(index: usize, task: schedule::Key) -> bool {
+    let won = lock(index).cancel(task);
+    if won {
+        record(2, 1);
+    }
+    won
 }
 
-fn deliver(selected: Selection<Cpu>) -> u64 {
-    // Every target is local. Consume the common winners in FIFO order
-    // without building a cross-executor group and a Vec per sleeping task.
-    assert_eq!(selected.moved, 0);
-    let count = selected.tickets.len();
-    selected.tickets.drain(|ticket| {
-        let (ticket, target) = ticket.delivery().unwrap();
-        // A selected waiter cannot exit until this dispatch has unwound.
-        assert!(accept(&target.unwrap(), &ticket));
-    });
-    count as u64
+// One producer on the secondary, one consumer on the boot CPU. A slot
+// cannot register again until the boot CPU consumes its previous wake.
+// Publish a whole selection before sending at most one reschedule IPI.
+const _: () = assert!(TASKS <= u32::BITS as usize);
+static TIDS: [AtomicU32; TASKS] = [const { AtomicU32::new(0) }; TASKS];
+static PENDING: AtomicU32 = AtomicU32::new(0);
+
+fn wake(key: Key, count: u32, bits: u32) -> u64 {
+    let mut out = [schedule::key(); TASKS];
+    let n = lock(shard(key)).wake(key, count, bits, &mut out);
+    if n == 0 {
+        return 0;
+    }
+    record(1, n as u64);
+    if smp::secondary() {
+        let mut mask = 0;
+        for task in &out[..n] {
+            TIDS[task.slot].store(task.tid, Relaxed);
+            mask |= 1 << task.slot;
+        }
+        let previous = PENDING.fetch_or(mask, Release);
+        assert!(previous & mask == 0);
+        if previous == 0 {
+            smp::reschedule_boot();
+        }
+    } else {
+        for &task in &out[..n] {
+            deliver(task);
+        }
+    }
+    n as u64
 }
 
-pub fn retire(key: schedule::Key) {
-    let slot = STATE
-        .0
-        .borrow_mut()
-        .as_mut()
-        .and_then(|q| q.tasks[key.slot].take());
-    if let Some(slot) = slot {
-        assert!(*slot.target == key && slot.blocked.is_none());
+fn deliver(task: schedule::Key) {
+    time::cancel(task);
+    schedule::wake_futex(task);
+}
+
+pub fn pending() -> bool {
+    PENDING.load(Acquire) != 0
+}
+
+pub fn drain() {
+    if !pending() {
+        return;
+    }
+    let mut mask = PENDING.swap(0, Acquire);
+    while mask != 0 {
+        let slot = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        deliver(schedule::Key {
+            slot,
+            tid: TIDS[slot].load(Relaxed),
+        });
     }
 }
 
@@ -200,23 +199,32 @@ pub fn clear_tid(address: u64) {
     if !store_tid(address, 0) {
         return;
     }
-    let mut state = STATE.0.borrow_mut();
-    let Some(q) = state.as_mut() else { return };
     let key = trames_kernel::futex::resolve_key(1, address, false, |_| Ok(None), || 14u32).unwrap();
-    let selected = q.table.wake_local(key, 1, u32::MAX);
-    drop(state);
-    deliver(selected);
+    wake(key, 1, u32::MAX);
 }
 
 pub fn idle() -> bool {
-    STATE
-        .0
-        .borrow()
-        .as_ref()
-        .is_none_or(|q| q.table.is_empty() && q.tasks.iter().all(Option::is_none))
+    !pending() && (0..SHARDS).all(|index| lock(index).is_empty())
+}
+
+// Separate single-writer counters avoid locked increments on the hot path.
+// Boot waits, wakes, timeouts, wakes before collection, peer waits and wakes.
+#[repr(align(64))]
+struct Stats([AtomicU64; 4]);
+static STATS: [Stats; 2] = [const { Stats([const { AtomicU64::new(0) }; 4]) }; 2];
+
+fn record(field: usize, value: u64) {
+    let counter = &STATS[smp::secondary() as usize].0[field];
+    counter.store(counter.load(Relaxed) + value, Relaxed);
+}
+
+pub fn early() {
+    record(3, 1);
 }
 
 pub fn shutdown() {
-    let owner = STATE.0.borrow_mut().take();
-    drop(owner);
+    let values: [u64; 6] = core::array::from_fn(|i| STATS[i / 4].0[i % 4].load(Relaxed));
+    // SAFETY: supervisor results after the last secondary loan. Any
+    // outstanding group-exit waits contain scalar keys only.
+    unsafe { (0xa220 as *mut [u64; 6]).write_volatile(values) }
 }

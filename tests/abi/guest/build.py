@@ -92,6 +92,7 @@ def main():
     parser.add_argument('--overflow', action='store_true', help='fault on the main stack guard')
     programs = parser.add_mutually_exclusive_group()
     programs.add_argument('--sleep', action='store_true', help='run timed waits and idle wakeups')
+    programs.add_argument('--handoff', action='store_true', help='exercise cross-CPU futex handoff')
     programs.add_argument('--shared', action='store_true', help='race anonymous page fills and revoke live translations')
     programs.add_argument('--parallel', action='store_true', help='exercise dual CPU clone and migration')
     programs.add_argument('--preempt', action='store_true', help='run competing CPU-bound threads')
@@ -145,7 +146,7 @@ def main():
     inspect_code(kernel, 'x86_64', guest=True, simd=simd, avx=options.avx)
     tools = Path(subprocess.check_output(['rustc', '--print', 'target-libdir'],
                                          text=True).strip()).parent / 'bin'
-    workload = next((item for item in ('memory', 'threads', 'preempt', 'sleep', 'parallel', 'shared') if getattr(options, item)), None)
+    workload = next((item for item in ('memory', 'threads', 'preempt', 'sleep', 'parallel', 'shared', 'handoff') if getattr(options, item)), None)
     if options.program:
         user = options.program
     else:

@@ -71,3 +71,13 @@ pub fn write(mut address: u64, mut data: &[u8]) -> Result<(), u32> {
     }
     Ok(())
 }
+
+/// # Safety
+/// Aligned resident word pinned until the load completes.
+pub unsafe fn load_word(address: u64) -> u32 {
+    let word: u32;
+    unsafe {
+        core::arch::asm!("mov {:e}, [{}]", out(reg) word, in(reg) address, options(nostack, preserves_flags));
+    }
+    word
+}

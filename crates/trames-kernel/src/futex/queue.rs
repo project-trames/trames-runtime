@@ -15,7 +15,8 @@ mod dispatch;
 pub use dispatch::Effect;
 
 pub type Key = (u64, u64, u64);
-const SHARDS: usize = 64;
+pub mod bounded;
+pub const SHARDS: usize = 64;
 
 pub fn shard((a, b, c): Key) -> usize {
     // Word offset must participate (page-aligned addresses otherwise collide).

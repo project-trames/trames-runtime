@@ -37,6 +37,20 @@ pub fn parameters<M: Checked>(memory: &M, vm: u64, a: [u64; 6]) -> Result<Key, F
     key(memory, vm, a[0], a[1] as u32)
 }
 
+/// Legacy WAKE and WAKE_BITSET both select at least one eligible
+/// registration, even when the signed count is zero or negative.
+pub fn wake_parameters(a: [u64; 6]) -> Result<(u32, u32), u32> {
+    let bits = match a[1] & 127 {
+        1 => u32::MAX,
+        10 => a[5] as u32,
+        _ => return Err(38),
+    };
+    if bits == 0 {
+        return Err(22);
+    }
+    Ok(((a[2] as i32).max(1) as u32, bits))
+}
+
 impl<D> Call<D> {
     pub fn is_pi(&self) -> bool {
         self.is_legacy() && matches!(self.args[1] & 127, 6..=8)
@@ -120,14 +134,9 @@ impl<D> Call<D> {
         let a = self.args;
         let first = parameters(memory, vm, a)?;
         let selected = match a[1] & 127 {
-            op @ (1 | 10) => {
-                let bits = if op == 10 { a[5] as u32 } else { u32::MAX };
-                if bits == 0 {
-                    return Err(Error(22));
-                }
-                table
-                    .wake_regular(first, (a[2] as i32).max(1) as u32, bits)
-                    .map_err(Error)?
+            1 | 10 => {
+                let (count, bits) = wake_parameters(a).map_err(Error)?;
+                table.wake_regular(first, count, bits).map_err(Error)?
             }
             op @ (3 | 4) => {
                 if a[4] & 3 != 0 || a[2] > i32::MAX as u64 || a[3] > i32::MAX as u64 {

@@ -107,7 +107,7 @@ pub fn sleep(number: u32, args: [u64; 6], frame: &mut Frame) -> schedule::Action
 #[derive(Clone, Copy)]
 pub enum Kind {
     Sleep,
-    Futex,
+    Futex(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -120,7 +120,7 @@ struct Alarm {
 // At most one blocked operation per task. Keep the earliest deadline at
 // the front. Neither the timer interrupt nor cancellation allocates.
 struct Timers(RefCell<[Option<Alarm>; schedule::TASKS]>);
-// SAFETY: single vCPU with IF clear. No borrow spans an idle instruction,
+// SAFETY: boot CPU only with IF clear. No borrow spans an idle instruction,
 // callbacks into the wait object, or a task switch.
 unsafe impl Sync for Timers {}
 static TIMERS: Timers = Timers(RefCell::new([None; schedule::TASKS]));
@@ -136,10 +136,13 @@ pub fn register(at: u64, kind: Kind) {
 
 pub fn cancel(owner: schedule::Key) {
     let mut timers = TIMERS.0.borrow_mut();
-    let i = timers
+    let Some(i) = timers
         .iter()
         .position(|t| t.is_some_and(|t| t.owner == owner))
-        .unwrap();
+    else {
+        // Untimed, or the deadline was consumed after a peer won.
+        return;
+    };
     timers[i] = None;
     timers[i..].rotate_left(1);
     // The earlier one-shot may still fire. It can only inspect the new head.
@@ -167,7 +170,12 @@ pub fn expire() -> bool {
         };
         let code = match alarm.kind {
             Kind::Sleep => 0,
-            Kind::Futex => super::futex::timeout(alarm.owner),
+            Kind::Futex(shard) => {
+                if !super::futex::timeout(shard, alarm.owner) {
+                    continue;
+                }
+                (-110i64) as u64
+            }
         };
         assert!(schedule::publish(alarm.owner, Some(code)));
         ready = true;

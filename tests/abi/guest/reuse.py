@@ -30,12 +30,14 @@ def stress(runner, source):
             allocations, releases, peak = map(
                 int, re.findall(r'^HEAP (\d+) (\d+) (\d+)$', result, re.M)[0])
             print(source, rounds, allocations, releases, peak, flush=True)
-            if allocations < 2 * rounds or allocations != releases or not 0 < peak <= 128 * 1024:
+            waits, wakes, *rest = map(int, re.search(r'^FUTEX (.*)$', result, re.M)[1].split())
+            if (waits < 2 * rounds or waits != wakes or any(rest)
+                    or allocations != releases or not 0 < peak <= 128 * 1024):
                 raise ValueError('unexpected task progress or heap accounting')
             if initial is None:
-                initial = peak
-            if peak != initial:
-                raise ValueError('peak grew with round-trip count')
+                initial = allocations, peak
+            if (allocations, peak) != initial:
+                raise ValueError('allocation count or peak grew with round-trip count')
 
 
 if __name__ == '__main__':
