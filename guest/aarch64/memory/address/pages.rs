@@ -247,6 +247,33 @@ pub fn install(va: u64, rights: Permissions, bytes: &[u8]) {
     })
 }
 
+pub(crate) fn has_cold() -> bool {
+    with_map(|m| m.files != 0) && backing::cold()
+}
+
+// Inspect metadata only. Ordinary validation and COW promotion still
+// happen at the actual access, after any wait and bank switch.
+pub(crate) fn missing(at: u64, len: u64, access: Access) -> Option<(u64, Frame)> {
+    if len == 0 || !contains(at) {
+        return None;
+    }
+    let last = at.saturating_add(len - 1).min(BASE + SIZE - 1);
+    with_map(|m| {
+        for i in index(at)..=index(last) {
+            let page = &m.pages[i];
+            if !page.rights.allows(access) || page.beyond() {
+                break;
+            }
+            if let Some(file) = &page.file {
+                if file.cold() {
+                    return Some((address(i).max(at), file.clone()));
+                }
+            }
+        }
+        None
+    })
+}
+
 pub(crate) fn fault_signal(va: u64, access: Access) -> (u32, i32) {
     if !contains(va) {
         // Stack and signal trampoline are mapped outside the arena.
@@ -281,6 +308,9 @@ pub(in crate::memory) fn admit(va: u64, access: Access) -> bool {
             return false;
         }
         if let Some(file) = &page.file {
+            if file.cold() {
+                return false;
+            }
             if access == Access::Write && !page.cow {
                 // SAFETY: distinct, pinned frames and no EL0 writer. Use
                 // the supervisor alias even for execute-only mappings.
@@ -408,7 +438,8 @@ impl Mapping {
         if let Source::Volume(id, _pin) = &self.source {
             while self.frames.len() < (self.req.len / PAGE_SIZE) as usize {
                 let pos = self.args[5] as usize + self.frames.len() * PAGE_SIZE as usize;
-                let Some(frame) = Frame::get(root, *id, pos)? else {
+                let Some(frame) = Frame::get(root, *id, pos, self.req.flags & 0xc000 == 0x4000)?
+                else {
                     return Ok(Some((*id, pos)));
                 };
                 self.frames.push(frame);

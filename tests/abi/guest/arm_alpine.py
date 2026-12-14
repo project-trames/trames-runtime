@@ -120,7 +120,7 @@ def bundle(image, volume, argv, stdin, environ=ENV):
     return ram
 
 
-def run(runner, path, ram, expected, code, store=None, control='--store', process=False, directory=None):
+def run(runner, path, ram, expected, code, store=None, control='--store', process=False, directory=None, reads=None):
     path.write_bytes(ram)
     mode = ['--exec'] if store is None else [control, *store]
     result = subprocess.run([runner, path, *mode], capture_output=True, text=True, timeout=8)
@@ -135,6 +135,9 @@ def run(runner, path, ram, expected, code, store=None, control='--store', proces
         raise ValueError(f'unexpected result {result}')
     if store is not None:
         count, service = map(int, re.search(r'^STORE (.*)$', out, re.M)[1].split())
+        if reads is not None:
+            records = re.search(r'^BLOCKS(.*)$', out, re.M)[1].split()
+            reads.extend(tuple(map(int, entry.split(','))) for entry in records)
         if directory is not None:
             directory.extend(map(int, re.search(r'^DIRECTORY (.*)$', out, re.M)[1].split()))
             if len(directory) != 3 or sum(directory) > count:

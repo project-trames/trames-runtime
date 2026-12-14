@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Continuations for ordinary files on the writable volume. Only drive()
+//! Continuations for ordinary files and mapped user buffers. Only drive()
 //! touches the user's mappings. A completion can interrupt a different bank.
 use super::{vectors::Buffers, *};
 use crate::root::BLOCK_SIZE;
@@ -19,6 +19,7 @@ pub(super) enum Step {
     Ready(ResultCode),
     Wait,
     Read(usize, usize),
+    Page(memory::FileFrame),
     Write,
 }
 impl Transfer {
@@ -80,6 +81,9 @@ impl Transfer {
             if root.pending() {
                 return Step::Wait;
             }
+            if let Some(page) = self.buffers.pending(root, BLOCK_SIZE, false) {
+                return Step::Page(page);
+            }
             return match self.post(root) {
                 Ok(()) => Step::Write,
                 Err(e) => Step::Ready(self.failure(e)),
@@ -94,7 +98,11 @@ impl Transfer {
                 break;
             }
             let before = self.buffers.remaining;
-            let result = self.buffers.store(&data[..before.min(data.len())]);
+            let count = before.min(data.len()).min(BLOCK_SIZE);
+            if let Some(page) = self.buffers.pending(root, count, true) {
+                return Step::Page(page);
+            }
+            let result = self.buffers.store(&data[..count]);
             let n = before - self.buffers.remaining;
             self.advance((pos + n) as u64, n);
             if let Err(e) = result {

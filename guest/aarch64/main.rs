@@ -117,6 +117,16 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
             return Action::Return;
         }
         0x20 | 0x24 if exec::enabled() => {
+            if let Some(result) = memory::user_fault(far, esr, frame.x[0]) {
+                match result {
+                    Ok(true) => return Action::Park,
+                    Ok(false) => return Action::Return,
+                    Err(_) => {
+                        process::fault(7, 2, far);
+                        return Action::Deliver;
+                    }
+                }
+            }
             let (number, code) = memory::fault_signal(far, esr);
             process::fault(number, code, far);
             return Action::Deliver;
@@ -133,6 +143,19 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
     let entry = SyscallEntry::aarch64(frame);
     let number = entry.dispatch_number();
     let args = entry.args;
+    if exec::enabled() {
+        match memory::prepare(number, args, frame.sp) {
+            Ok(true) => {
+                frame.pc -= 4;
+                return Action::Park;
+            }
+            Err(_) => {
+                frame.x[0] = (-14i64) as u64;
+                return Action::Return;
+            }
+            Ok(false) => {}
+        }
+    }
     let result = match number {
         172 | 178 => Ok(u64::from(schedule::current().query(number).unwrap())),
         154..=157 if exec::enabled() => schedule::family::job(number, args),

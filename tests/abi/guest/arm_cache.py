@@ -48,15 +48,26 @@ def check(args, archive, image=None):
         'x': ('install-libraries', lib_blocks + 2),
         'y': ('mapped-libraries', loaded + lib_blocks),
         'z': ('vfork-libraries', loaded + lib_blocks),
-        # 21 cold blocks, three writes, three resizes, two unlinks
+        # Two cold blocks, three writes, three resizes, two unlinks
         # and one create/write pair after the descriptors are closed.
-        'A': ('file-mapping', 21 + 3 + 3 + 2 + 2),
+        'A': ('file-mapping', 2 + 3 + 3 + 2 + 2),
         'B': ('mapping-rollback', 4),
         'C': ('mapping-write-race', 4),
+        'D': ('install-sparse', 9),
+        'E': ('sparse-mapping', 5),
+        'F': ('partial-vectors', 5 + 2),
+        'G': ('cold-code', 1),
+        'H': ('unlinked-fault', 3 + 3),
+        'I': ('populate-pages', 3),
+        'J': ('shared-fault', 1),
+        'K': ('failed-fault', 3),
+        'L': ('no-access', 0),
+        'M': ('replace-pending', 1),
     }
     groups = ['abcdeffgh' if image else 'abcdefgh', 'j', 'aA']
     if image:
         groups += ['i', 'B', 'aC', 'kl', 'mn', 'okwpqvturs', 'oxyz']
+    groups += ['DEFGIJKLMH' if image else 'DEFGILH']
     for group in groups:
         with tempfile.TemporaryDirectory() as d:
             folder = Path(d)
@@ -72,7 +83,12 @@ def check(args, archive, image=None):
                     print('native', label, flush=True)
                     continue
                 mode = '--store'
-                if k in 'wC':
+                audit = None
+                if k in 'yzEL':
+                    mode, audit = '--store-audit', []
+                if k == 'K':
+                    mode = '--store-fail-read'
+                if k in 'wCJM':
                     mode = '--store-delay'
                 if k == 'f':
                     mode = '--store-early' if group[i-1] == k else '--store-delay'
@@ -83,12 +99,27 @@ def check(args, archive, image=None):
                 store = (folder / 'disk', str(limit))
                 directory = []
                 result = run(args.runner, folder / 'image.ram', ram, b'', 0x4d350000, store, mode,
-                             directory=directory)
-                lookups = 0 if k in 'aijmoB' or k == 'k' and i == 0 else (
-                    4 if k in 'yz' else 3 if k in 'vA' else 2 if k in 'dfgpqsuwxC' else 1)
+                             directory=directory, reads=audit)
+                lookups = 0 if k in 'aijmoBD' or k == 'k' and i == 0 else (
+                    4 if k in 'yz' else 3 if k in 'vA' else 2 if k in 'dfgpqsuwxCFH' else 1)
                 # Bash checks the link count of its working directory.
                 if directory != [lookups, 0, int(k in 'pquvyz')]:
                     raise ValueError(f'{label} unexpected namespace requests {directory}')
+                if k == 'E' and sorted(audit) != [(0, block * 8192) for block in (0, 128, 256, 384, 511)]:
+                    raise ValueError(f'unexpected sparse offsets {audit}')
+                if k == 'L' and audit:
+                    raise ValueError(f'protected mapping read {audit}')
+                if k in 'yz':
+                    # bash and its interpreter are opened first. Both
+                    # dependency handles must read distinct partial sets.
+                    counts = [sum(handle == i for handle, _ in audit) for i in range(4)]
+                    print('blocks', label, *counts, flush=True)
+                    if (len(audit) != len(set(audit)) or sum(counts) != len(audit)
+                            or any(pos % 8192 for _, pos in audit)
+                            or counts[:2] != [elf_blocks(bash), elf_blocks(ld)]
+                            or not min(counts[2:]) or sum(counts[2:]) >= lib_blocks):
+                        raise ValueError(f'unexpected ELF reads {counts}')
+                    expected = len(audit)
                 expected += sum(directory)
                 count, _, parked, completed, blocked, progress, idle, stale, early = result[4:]
                 print(label, *result, *directory, flush=True)
@@ -101,7 +132,7 @@ def check(args, archive, image=None):
                 # image can begin first, or finish before the other starts.
                 if k == 'v' and blocked > 2 * (small + 1) + 1:
                     raise ValueError(f'small exec starved: {result}')
-                contenders = 2 if k in 'wC' else 1
+                contenders = 2 if k in 'wC' else int(k != 'M')
                 if mode == '--store-delay' and (blocked != contenders or not min(progress, idle, stale)):
                     raise ValueError(f'no concurrent progress: {result}')
                 if mode == '--store-early' and not early:

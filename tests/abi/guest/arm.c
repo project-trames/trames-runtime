@@ -59,7 +59,11 @@ static void *store;
 static _Atomic uint64_t *completion;
 static unsigned char *response;
 static uint64_t requests, service, delivered, early, metadata[3];
-static bool delay_io, early_io;
+static bool delay_io, early_io, fail_reads, audit_reads;
+// Limited to the explicit cold-read probe. Each record is a generation-
+// tagged file handle and a byte offset, never a Guest memory address.
+static uint64_t audit[1024][2];
+static size_t audited;
 
 // Only the existing disk worker writes the response. The single vCPU
 // may be executing a different task, or asleep with IRQs masked.
@@ -67,6 +71,14 @@ static void completed(uint64_t serial, int64_t result, uint64_t ns,
                       const unsigned char *bytes, size_t length) {
     // Copy while the worker owns the reply. Only this fixed supervisor
     // window can be written. Publish the serial after the bytes.
+    // Negative control for demand faults. Directory replies use the
+    // same completion path, so fail only data READ packets (opcode 12).
+    if (fail_reads && length) {
+        const unsigned char *ram = response - 0x13c000;
+        uint64_t op;
+        memcpy(&op, ram + 0x134000 + 24, sizeof(op));
+        if (op == 12) { result = -5; length = 0; }
+    }
     if (length) {
         if (length > 8192 || (int64_t)length != result) abort();
         memcpy(response, bytes, length);
@@ -80,6 +92,10 @@ static void completed(uint64_t serial, int64_t result, uint64_t ns,
 static void transfer(unsigned char *ram) {
     uint64_t op;
     memcpy(&op, ram + 0x134000 + 24, sizeof(op));
+    if (audit_reads && op == 12) {
+        if (audited == sizeof(audit)/sizeof(audit[0])) exit(2);
+        memcpy(audit[audited++], ram + 0x134000 + 32, sizeof(audit[0]));
+    }
     bool query = op >= 13 && op <= 15;
     if (query) ++metadata[op - 13];
     if (!store_call(store, ram, completed, delay_io && !query ? 60 : 0)) exit(2);
@@ -444,7 +460,9 @@ int main(int argc, char **argv) {
 #ifdef GUEST_STORE
     delay_io = argc == 5 && !strcmp(argv[2], "--store-delay");
     early_io = argc == 5 && !strcmp(argv[2], "--store-early");
-    bool writable = tty_store || delay_io || early_io || (argc == 5 && !strcmp(argv[2], "--store"));
+    fail_reads = argc == 5 && !strcmp(argv[2], "--store-fail-read");
+    audit_reads = argc == 5 && !strcmp(argv[2], "--store-audit");
+    bool writable = tty_store || audit_reads || fail_reads || delay_io || early_io || (argc == 5 && !strcmp(argv[2], "--store"));
     launch |= writable;
     exec_scratch = writable;
 #endif
@@ -514,6 +532,12 @@ int main(int argc, char **argv) {
                (unsigned long long)records[1], (unsigned long long)records[2],
                (unsigned long long)records[3], (unsigned long long)records[4],
                (unsigned long long)records[5], (unsigned long long)early);
+        if (audit_reads) {
+            printf("BLOCKS");
+            for (size_t i = 0; i < audited; ++i)
+                printf(" %llu,%llu", (unsigned long long)audit[i][0], (unsigned long long)audit[i][1]);
+            putchar('\n');
+        }
         printf("DIRECTORY %llu %llu %llu\n", (unsigned long long)metadata[0],
                (unsigned long long)metadata[1], (unsigned long long)metadata[2]);
         printf("STORE %llu %llu\n", (unsigned long long)requests, (unsigned long long)service);

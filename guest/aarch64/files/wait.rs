@@ -9,6 +9,38 @@ use super::{
 use crate::schedule;
 use alloc::boxed::Box;
 use trames_kernel::files::status::{fd_can_read, fd_can_write};
+// A demand read takes the same storage grant as an ordinary read.
+// The sleeping task retains its exact faulting PC and registers. For
+// syscall input the caller rewinds the SVC before handing off.
+pub(crate) fn demand(
+    source: memory::FileFrame,
+    x0: u64,
+    trap: Option<(u64, u64)>,
+) -> Result<bool, u32> {
+    let mut owner = FILES.0.borrow_mut();
+    let files = owner.as_mut().unwrap();
+    if source.supply(&files.root) {
+        return Ok(false);
+    }
+    if files.root.pending() {
+        // Nothing submitted. On wake retry against the live translation,
+        // which may have been replaced while this task was sleeping.
+        schedule::park_io(true);
+    } else {
+        let (id, pos) = source.source();
+        files.root.fetch(id, pos)?;
+        files.park_transfer(
+            Call::Page {
+                source,
+                x0,
+                trap,
+                ready: false,
+            },
+            false,
+        );
+    }
+    Ok(true)
+}
 impl Files {
     pub(super) fn begin(&self, n: u32, a: [u64; 6]) -> Option<Result<Call, u32>> {
         if n == 222 {
@@ -31,7 +63,9 @@ impl Files {
         if matches!(n, 63..=68) {
             let open = &self.table.get(&(a[0] as u32))?.open;
             if let Object::Node(id) = open.object {
-                if self.root.writable(id) && self.root.node(id).kind() == FILE {
+                if self.root.node(id).kind() == FILE
+                    && (self.root.writable(id) || (matches!(n, 63 | 65 | 67) && memory::has_cold()))
+                {
                     return Some(Transfer::new(open, id, n, a).map(Call::Regular));
                 }
             }
@@ -103,7 +137,7 @@ impl Files {
             }
         }
         let result = match &mut call {
-            Call::Exec(_) => unreachable!(),
+            Call::Exec(_) | Call::Page { .. } => unreachable!(),
             Call::Map(map) => {
                 let step = match map.advance(&self.root) {
                     Ok(Some((id, pos))) => Step::Read(id, pos),
@@ -146,7 +180,12 @@ impl Files {
             Call::Epoll(wait) => wait.progress(self, bit),
             Call::Io(io) if matches!(io.open.object, Object::Watch(_)) => io.watch(bit),
             Call::Io(io) if matches!(io.open.object, Object::Event(_)) => io.counter(bit),
-            Call::Io(io) => io.pipe_progress(&self.root, bit),
+            Call::Io(io) => {
+                if let Some(page) = io.pipe_page(&self.root) {
+                    return self.handoff(call, Step::Page(page));
+                }
+                io.pipe_progress(&self.root, bit)
+            }
             Call::Poll(poll) => poll.progress(self, bit),
         };
         if self.root.query_needed() {
@@ -188,7 +227,15 @@ impl Files {
                 }
                 false
             }
-            Step::Read(..) | Step::Wait => true,
+            Step::Page(page) if !self.root.pending() => {
+                let (id, pos) = page.source();
+                if let Err(e) = self.root.fetch(id, pos) {
+                    return Outcome::Ready(Err(e));
+                }
+                self.park(call, Some(Resume::Buffer(schedule::slot(), page)));
+                return Outcome::Blocked;
+            }
+            Step::Page(_) | Step::Read(..) | Step::Wait => true,
             Step::Write => false,
         };
         self.park_transfer(call, wait);
@@ -207,11 +254,13 @@ impl Files {
         self.park_transfer(Call::Exec(pending), wait);
     }
     fn park_transfer(&mut self, call: Call, wait: bool) {
-        let slot = schedule::slot();
-        assert!(self.waiting[slot].replace(call).is_none());
-        schedule::park_io(wait);
-        if !wait {
-            assert!(self.resume.replace(Resume::Transfer(slot)).is_none());
+        self.park(call, (!wait).then(|| Resume::Transfer(schedule::slot())));
+    }
+    fn park(&mut self, call: Call, resume: Option<Resume>) {
+        assert!(self.waiting[schedule::slot()].replace(call).is_none());
+        schedule::park_io(resume.is_none());
+        if let Some(resume) = resume {
+            assert!(self.resume.replace(resume).is_none());
             crate::store_notify();
         }
     }
@@ -220,7 +269,23 @@ impl Files {
         // Publication may interrupt another task. Complete only kernel state
         // here. The original owner copies user data when its bank is active.
         let waiting = &mut self.waiting[slot];
+        if let Some(Call::Page {
+            source, x0, ready, ..
+        }) = waiting
+        {
+            let original = *x0;
+            // The source pins an inode, never a user VA. No publication
+            // into the currently active (possibly unrelated) page table.
+            *ready = result.is_ok() && source.supply(&self.root);
+            // On error defer SIGBUS/EFAULT to the issuing task.
+            return Outcome::Ready(Ok(original));
+        }
         let done = match (waiting.as_mut(), result) {
+            (Some(Call::Io(io)), Err(_)) if io.done != 0 => {
+                let done = io.done;
+                waiting.take();
+                return Outcome::Ready(Ok(done as u64));
+            }
             (Some(Call::Regular(io)), Err(e)) => Some(io.failure(e)),
             (Some(Call::Regular(io)), Ok(n)) if io.writing() => io.written(n).map(Ok),
             (_, Err(e)) => {
@@ -262,6 +327,12 @@ impl Files {
 pub(super) enum Call {
     Exec(Box<launch::Pending>),
     Map(memory::Mapping),
+    Page {
+        source: memory::FileFrame,
+        x0: u64,
+        trap: Option<(u64, u64)>,
+        ready: bool,
+    },
     Path(u32, [u64; 6]),
     Regular(Transfer),
     Sink(Send, bool),
@@ -364,6 +435,21 @@ pub fn resume(frame: &mut crate::Frame) -> Resumed {
     let Some(call) = files.waiting[schedule::slot()].take() else {
         return Resumed::Ready;
     };
+    if let Call::Page {
+        trap,
+        source,
+        ready,
+        ..
+    } = call
+    {
+        if let Some((va, esr)) = trap {
+            memory::finish_fault(va, esr, &source, ready);
+        } else if !ready {
+            frame.pc += 4;
+            frame.x[0] = (-14i64) as u64;
+        }
+        return Resumed::Ready;
+    }
     let result = if let Call::Exec(pending) = call {
         match pending.advance(files) {
             Ok(Some(start)) => return Resumed::Exec(start),

@@ -81,6 +81,7 @@ enum Resume {
     Bind(unix::Binding),
     Open(usize, Reservation<1>, Slot),
     Transfer(usize),
+    Buffer(usize, memory::FileFrame),
     Return(u64),
     Sync,
 }
@@ -756,7 +757,7 @@ impl Files {
                 .get(&fd)
                 .is_some_and(|s| matches!(s.open.object, Object::Node(_))),
             62 | 63 | 65 | 71 => {
-                let Some(Resume::Transfer(slot)) = &self.resume else {
+                let Some(Resume::Transfer(slot) | Resume::Buffer(slot, _)) = &self.resume else {
                     return false;
                 };
                 let Some(wait::Call::Regular(io)) = &self.waiting[*slot] else {
@@ -800,6 +801,15 @@ impl Files {
                 }
             }
             Resume::Transfer(slot) => return self.complete_transfer(slot, result),
+            Resume::Buffer(slot, page) => {
+                if result.is_ok() && page.supply(&self.root) {
+                    // This is neither a completed write nor an endpoint
+                    // read. The original transfer resumes at its cursor.
+                    Ok(0)
+                } else {
+                    return self.complete_transfer(slot, Err(14));
+                }
+            }
             Resume::Sync => Ok(0),
             Resume::Return(value) => result.map(|_| value),
         })
@@ -888,6 +898,22 @@ pub fn complete() -> Outcome {
     FILES.0.borrow_mut().as_mut().unwrap().complete()
 }
 
+pub(crate) use wait::demand;
+// These objects have their own transfer cursor or consume no payload.
+pub(crate) fn deferred(fd: u32) -> bool {
+    let owner = FILES.0.borrow();
+    let files = owner.as_ref().unwrap();
+    let Ok(slot) = files.slot(fd) else {
+        return true;
+    };
+    match slot.open.object {
+        Object::Pipe(_) => true,
+        Object::Node(id) => {
+            matches!(files.root.node(id).kind(), FILE | NULL) && !files.is_tty(&slot.open)
+        }
+        _ => false,
+    }
+}
 pub use wait::{resume, Resumed};
 
 // AArch64 Linux struct stat, with stable mount-local inode numbers.

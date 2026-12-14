@@ -11,10 +11,11 @@ use core::{
 
 mod backing;
 mod pages;
-pub(crate) use backing::changed;
+pub(crate) use backing::{changed, Frame as FileFrame};
 pub(super) use pages::admit;
 pub(crate) use pages::fault_signal;
 pub use pages::{brk, install, mapping};
+pub(crate) use pages::{has_cold, missing};
 pub(crate) use pages::{release_files, retire_files, Mapping, Source};
 
 pub const BANKS: usize = 4;

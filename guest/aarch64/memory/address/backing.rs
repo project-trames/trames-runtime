@@ -3,7 +3,7 @@
 //! frames. A private write promotes the translation to its bank's frame.
 //! Only the single-vCPU dynamic profile enters here, with IRQs masked.
 use super::{clean_code, pages, sync_code, BLOCK, PAGE_SIZE};
-use crate::root::Root;
+use crate::root::{Root, BLOCK_SIZE};
 use alloc::rc::Rc;
 use core::{mem::MaybeUninit, num::NonZeroU16};
 
@@ -25,6 +25,8 @@ struct Slot {
     inode: u64,
     offset: usize,
     pin: MaybeUninit<Rc<()>>,
+    id: usize,
+    ready: bool,
     refs: u32,
     next: u16,
     beyond: bool,
@@ -35,6 +37,7 @@ struct Pool {
     slots: [Slot; COUNT + 1],
     used: usize,
     free: u16,
+    cold: usize,
     live: usize,
 }
 const _: () = assert!(COUNT < u16::MAX as usize && size_of::<Pool>() as u64 <= BLOCK);
@@ -69,8 +72,9 @@ impl Pool {
         &mut self,
         inode: u64,
         offset: usize,
-        pin: Rc<()>,
-        data: &[u8],
+        id: usize,
+        root: &Root,
+        data: Option<&[u8]>,
     ) -> Result<u16, u32> {
         let i = if self.free != 0 {
             let i = self.free;
@@ -87,19 +91,28 @@ impl Pool {
         self.slots[i as usize] = Slot {
             inode,
             offset,
-            pin: MaybeUninit::new(pin),
+            pin: MaybeUninit::new(root.pin(id).unwrap()),
+            id,
+            ready: data.is_some(),
             refs: 1,
             next: *head,
-            beyond: data.is_empty(),
+            beyond: offset >= root.length(id),
             code: false,
         };
         *head = i;
         self.live += 1;
         // Keep holes beyond EOF sparse. Growth zeroes the old contents
         // before publishing a valid page, including after slot reuse.
-        if data.is_empty() {
-            return Ok(i);
+        if let Some(bytes) = data {
+            if !bytes.is_empty() {
+                Self::fill(i, bytes);
+            }
+        } else {
+            self.cold += 1;
         }
+        Ok(i)
+    }
+    fn fill(i: u16, data: &[u8]) {
         // SAFETY: unpublished clean frame, separate from the read cache.
         let dst = address(i) as *mut u8;
         let n = SIZE.min(data.len());
@@ -107,7 +120,23 @@ impl Pool {
             dst.copy_from_nonoverlapping(data.as_ptr(), n);
             dst.add(n).write_bytes(0, SIZE - n);
         }
-        Ok(i)
+    }
+    fn supply(&mut self, inode: u64, base: usize, data: &[u8]) {
+        if self.cold == 0 {
+            return;
+        }
+        for off in (0..data.len()).step_by(SIZE) {
+            let i = self.find(inode, base + off);
+            if i == 0 {
+                continue;
+            }
+            let slot = &mut self.slots[i as usize];
+            if !slot.ready && !slot.beyond {
+                Self::fill(i, &data[off..]);
+                slot.ready = true;
+                self.cold -= 1;
+            }
+        }
     }
     fn affected(
         &mut self,
@@ -140,6 +169,9 @@ impl Pool {
         if slot.refs != 0 {
             return;
         }
+        if !slot.ready {
+            self.cold -= 1;
+        }
         // SAFETY: initialized once per allocation, dropped on last release.
         unsafe { slot.pin.assume_init_drop() };
         let b = bucket(slot.inode, slot.offset);
@@ -158,25 +190,54 @@ impl Pool {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct Frame(NonZeroU16);
 impl Frame {
-    pub(crate) fn get(root: &Root, id: usize, pos: usize) -> Result<Option<Self>, u32> {
+    pub(crate) fn get(
+        root: &Root,
+        id: usize,
+        pos: usize,
+        populate: bool,
+    ) -> Result<Option<Self>, u32> {
         if !enabled() {
             return Err(19);
         }
         let inode = root.number(id);
         let index = pool(|p| {
             let i = p.find(inode, pos);
-            if i != 0 {
+            if i != 0 && (p.slots[i as usize].ready || !populate) {
                 p.slots[i as usize].refs += 1;
                 return Ok(i);
             }
-            let Some(data) = root.range(id, pos) else {
+            let data = root.range(id, pos);
+            if populate && data.is_none() {
                 return Ok(0);
-            };
-            p.allocate(inode, pos, root.pin(id).unwrap(), data)
+            }
+            if i != 0 {
+                p.supply(inode, pos, data.unwrap());
+                p.slots[i as usize].refs += 1;
+                return Ok(i);
+            }
+            p.allocate(inode, pos, id, root, data)
         })?;
         Ok(NonZeroU16::new(index).map(Self))
+    }
+    pub(super) fn cold(&self) -> bool {
+        pool(|p| !p.slots[self.0.get() as usize].ready)
+    }
+    pub(crate) fn source(&self) -> (usize, usize) {
+        pool(|p| {
+            let s = &p.slots[self.0.get() as usize];
+            (s.id, s.offset - s.offset % BLOCK_SIZE)
+        })
+    }
+    pub(crate) fn supply(&self, root: &Root) -> bool {
+        let (id, base) = self.source();
+        let Some(data) = root.range(id, base) else {
+            return false;
+        };
+        pool(|p| p.supply(root.number(id), base, data));
+        !self.cold()
     }
     pub(super) fn address(&self, execute: bool) -> u64 {
         if execute {
@@ -187,6 +248,9 @@ impl Frame {
     pub(super) fn beyond(&self) -> bool {
         pool(|p| p.slots[self.0.get() as usize].beyond)
     }
+}
+pub(super) fn cold() -> bool {
+    enabled() && pool(|p| p.cold != 0)
 }
 impl Clone for Frame {
     fn clone(&self) -> Self {
@@ -219,10 +283,18 @@ pub(crate) fn changed(inode: u64, old: usize, at: usize, bytes: &[u8]) {
             return;
         }
         if end != old {
+            let mut removed = 0;
             p.affected(inode, old.min(end), old.max(end), |base, s| {
                 if end < old && s.offset >= end {
+                    if !s.ready {
+                        removed += 1;
+                        s.ready = true;
+                    }
                     s.beyond = true;
                     revoke = true;
+                    return;
+                }
+                if !s.ready {
                     return;
                 }
                 if end < old || s.beyond {
@@ -239,6 +311,7 @@ pub(crate) fn changed(inode: u64, old: usize, at: usize, bytes: &[u8]) {
                     }
                 }
             });
+            p.cold -= removed;
         }
         let mut done = 0;
         while done < bytes.len() {
@@ -246,7 +319,8 @@ pub(crate) fn changed(inode: u64, old: usize, at: usize, bytes: &[u8]) {
             let off = pos % SIZE;
             let n = (SIZE - off).min(bytes.len() - done);
             let i = p.find(inode, pos - off);
-            if i != 0 {
+            // A cold page will read the committed bytes on demand.
+            if i != 0 && p.slots[i as usize].ready {
                 let base = address(i);
                 // SAFETY: source is in the separate completion packet.
                 unsafe {

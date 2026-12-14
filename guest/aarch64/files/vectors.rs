@@ -68,6 +68,37 @@ impl Buffers {
         })
     }
 
+    // Only probe the prefix the endpoint can transfer now. Importing an
+    // iovec doesn't imply reading any of the pages named by that iovec.
+    pub fn pending(
+        &self,
+        root: &crate::root::Root,
+        count: usize,
+        write: bool,
+    ) -> Option<memory::FileFrame> {
+        if count == 0 || !memory::has_cold() {
+            return None;
+        }
+        let mut left = count.min(self.remaining);
+        let parts = if self.parts.is_empty() {
+            core::slice::from_ref(&self.single)
+        } else {
+            &self.parts[self.current..]
+        };
+        for &(at, len) in parts {
+            let n = left.min(len);
+            while let Some(source) = memory::cold_buffer(at, n, write) {
+                if !source.supply(root) {
+                    return Some(source);
+                }
+            }
+            left -= n;
+            if left == 0 {
+                break;
+            }
+        }
+        None
+    }
     pub fn peek(&self, mut out: &mut [u8]) -> Result<(), u32> {
         if self.parts.is_empty() {
             return memory::read(self.single.0, out);

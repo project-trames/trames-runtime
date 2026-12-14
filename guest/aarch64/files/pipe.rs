@@ -163,6 +163,21 @@ impl Files {
 }
 
 impl Io {
+    pub(super) fn pipe_page(&self, root: &Root) -> Option<memory::FileFrame> {
+        let Source::User(buffers) = &self.source else {
+            return None;
+        };
+        let end = self.open.end();
+        let count = {
+            let pipe = end.pipe.borrow();
+            if end.reader {
+                pipe.data.buffered()
+            } else {
+                pipe.data.write_count(buffers.remaining).ok()?
+            }
+        };
+        buffers.pending(root, count, end.reader)
+    }
     pub(super) fn pipe_progress(&mut self, root: &Root, bit: u16) -> Option<ResultCode> {
         let end = self.open.end();
         let mut pipe = end.pipe.borrow_mut();

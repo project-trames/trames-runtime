@@ -312,7 +312,7 @@ static int racing(void) {
         return 0;
     }
     volatile unsigned char *p=(void *)map(0,3*block,1,2,f,0);
-    check((long)p>0 && reap(child));
+    check((long)p>0 && p[block]==pattern(block) && p[2*block]==pattern(2*block) && reap(child));
     check(p[0]=='z' && p[1]==pattern(1) && p[2*block]==pattern(2*block));
     return 0;
 }
@@ -342,6 +342,142 @@ static int pressure(void) {
     check(reap(child) && p[0]=='b');
     check(map(p,span,3,0x12,g,0)==(long)p && p[0]=='c');
     check(!call(215,p,span,0) && !call(215,q,span,0));
+    return 0;
+}
+#define mib (1UL<<20)
+static int big_file(void) {
+    long f=open("big",fresh);
+    check(f>=0 && !truncate(f,4*mib));
+    check(pwrite(f,"A",1,0)==1 && pwrite(f,"B",1,mib+4096)==1);
+    check(pwrite(f,"C",1,2*mib)==1 && pwrite(f,"DE",2,3*mib)==2);
+    check(pwrite(f,"F",1,4*mib-1)==1);
+    // add x0,x0,#1 / ret. The cold instruction fetch must preserve x0.
+    const unsigned code[]={0x91000400,0xd65f03c0};
+    check(pwrite(f,code,sizeof code,3*mib+block)==sizeof code);
+    check(pwrite(f,"big",4,100)==4);
+    return 0;
+}
+static int few_pages(void) {
+    long f=open("big",0);
+    check(f>=0);
+    volatile unsigned char *p=(void *)map(0,4*mib,3,2,f,0);
+    check((long)p>0);
+    closefd(f);
+    long source=open("/bin/true",0);
+    check(source==f);
+    int pipe[2];
+    check(!call(59,pipe,0,0));
+    // Kernel reads and writes fault distinct cold blocks before EL0.
+    check(write(pipe[1],p+2*mib,1)==1 && read(pipe[0],data,1)==1 && data[0]=='C');
+    check(read(source,p+3*mib,1)==1 && p[3*mib]==127 && p[3*mib+1]=='E');
+    check(!call(233,p+3*mib,4096,4) && p[3*mib]=='D');
+    check(p[0]=='A' && p[mib+4096]=='B' && p[4*mib-1]=='F');
+    check(!call(215,p,4*mib,0));
+    return 0;
+}
+static int vector_pages(void) {
+    long f=open("big",0),src=open("/bin/true",0);
+    check(f>=0 && src>=0);
+    unsigned char *p=(void *)map(0,4*mib,3,2,f,0);
+    check((long)p>0);
+    int pipe[2];
+    check(!call(59,pipe,0,0) && write(pipe[1],"uv",2)==2);
+    // A one-byte suffix, despite the large final destination.
+    struct vector v[]={{p,1},{p+2*mib,mib}};
+    check(call(65,pipe[0],v,2)==2 && p[0]=='u' && p[2*mib]=='v');
+    check(seek(src,-1,2)>0 && read(src,p+mib,mib)==1);
+    check(!read(src,p+3*mib,mib));
+    long dst=open("copy",fresh);
+    struct vector source[]={{p+3*mib,2},{p+4*mib-1,1}};
+    check(dst>=0 && call(66,dst,source,2)==3 && seek(dst,0,1)==3);
+    check(pread(dst,data,3,0)==3 && data[0]=='D' && data[1]=='E' && data[2]=='F');
+    return 0;
+}
+static int executable(void) {
+    long f=open("big",0);
+    check(f>=0);
+    long pc=map(0,4096,5,2,f,3*mib+block);
+    check(pc>0);
+    closefd(f);
+    word value=0x1020304050607080UL;
+    check(((word (*)(word))pc)(value)==value+1);
+    return 0;
+}
+static int names(void) {
+    long f=open("big",0);
+    check(f>=0);
+    volatile unsigned char *p=(void *)map(0,4*mib,3,2,f,0);
+    check((long)p>0);
+    closefd(f);
+    // openat's directory fd is x0. The first argument must survive a
+    // cold path copy without repeating an open or changing the fd table.
+    check(open(p+100,0)==f);
+    check(!call(35,-100,"big",0));
+    closefd(f);
+    check(open("replacement",fresh)==f && write(f,"!",1)==1);
+    check(p[mib+4096]=='B' && p[4*mib-1]=='F');
+    return 0;
+}
+static int populate_pages(void) {
+    long f=open("big",0);
+    check(f>=0 && map(0,3*block,1,0x4002,f,0)>0);
+    return 0;
+}
+static int together(void) {
+    long f=open("big",0);
+    volatile unsigned char *p=(void *)map(0,4*mib,1,2,f,0);
+    check(f>=0 && (long)p>0);
+    long child=call(220,17,0,0);
+    if(!child) {
+        check(!later() && !seek(f,0,1) && p[mib+4096]=='B');
+        return 0;
+    }
+    check(child>0 && p[mib+4096]=='B' && reap(child));
+    return 0;
+}
+static int failure(void) {
+    long f=open("big",0),src=open("/bin/true",0);
+    volatile unsigned char *p=(void *)map(0,4*mib,3,2,f,0);
+    check(f>=0 && src>=0 && (long)p>0);
+    check(read(src,p,1)==-14 && !seek(src,0,1));
+    check(open(p+100,0)==-14);
+    long child=call(220,17,0,0);
+    if(!child) { (void)p[0];return 99; }
+    int status=-1;
+    check(child>0 && call(260,child,&status,0)==child && (status&~128)==7);
+    return 0;
+}
+static int untouched(void) {
+    long f=open("big",0);
+    volatile unsigned char *p=(void *)map(0,4*mib,0,2,f,0);
+    check(f>=0 && (long)p>0);
+    long child=call(220,17,0,0);
+    if(!child) { (void)p[0];return 99; }
+    int status=-1;
+    check(child>0 && call(260,child,&status,0)==child && (status&~128)==11);
+    check(!call(226,p,4*mib,3) && !call(215,p,4*mib,0));
+    return 0;
+}
+// A peer replaces the mapping while its old inode read is in flight.
+// A late completion cannot reinstall the old frame into this address.
+static char peer_stack[16384] __attribute__((aligned(16)));
+static volatile unsigned char *shared;
+static long descriptor;
+extern long spawn(word flags, void *top);
+asm(".global spawn\nspawn:\n mov x8,#220\n svc 0\n cbz x0,remapper\n ret\n");
+__attribute__((used,noreturn)) static void remapper(void) {
+    if(later() || seek(descriptor,0,1) ||
+       map(shared,4096,3,0x32,-1,0)!=(long)shared)call(94,211,0,0);
+    shared[0]='r';
+    call(93,0,0,0);
+    __builtin_unreachable();
+}
+static int remap_pending(void) {
+    descriptor=open("big",0);
+    shared=(void *)map(0,4096,1,2,descriptor,0);
+    check(descriptor>=0 && (long)shared>0);
+    check(spawn(0x10f00,peer_stack+sizeof peer_stack)>0);
+    check(shared[0]=='r' && pread(descriptor,data,1,0)==1 && data[0]=='A');
     return 0;
 }
 int main(int argc,char **argv) {
@@ -384,6 +520,16 @@ int main(int argc,char **argv) {
         case 'A':return mapping();
         case 'B':return pressure();
         case 'C':return racing();
+        case 'D':return big_file();
+        case 'E':return few_pages();
+        case 'F':return vector_pages();
+        case 'G':return executable();
+        case 'H':return names();
+        case 'I':return populate_pages();
+        case 'J':return together();
+        case 'K':return failure();
+        case 'L':return untouched();
+        case 'M':return remap_pending();
         default:return 253;
     }
 }
