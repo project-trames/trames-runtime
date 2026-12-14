@@ -96,11 +96,12 @@ def inspect_code(image, arch, *, guest=False, simd=False, avx=False):
     # Screen the entire linked text, including compiler-provided memory helpers.
     # This is a regression check on disassembly, not an instruction verifier.
     if arch == 'aarch64':
-        forbidden = re.compile(r'\b(?:[bhsdqvzp]\d+|fpcr|fpsr|ffr)\b|^f\w+|^sm(start|stop)\b')
+        forbidden = re.compile(r'\b(?:[bhsdqvzp]\d+|fpcr|fpsr|ffr)\b|^f\w+|^sm(start|stop)\b', re.I)
         exit_op = 'svc'
     else:
         forbidden = re.compile(r'%(?:[xyz]?mm\d+|k[0-7]|st\b)|^(?:f\w+|vzero\w+|[vx]?(?:ld|st)mxcsr|x(?:save|rstor)\w*|emms)\b')
         exit_op = 'syscall'
+    arm_guest = arch == 'aarch64' and guest
     save, restore = ('xsave64', 'xrstor64') if avx else ('fxsave64', 'fxrstor64')
     exits = []
     extended = []
@@ -117,6 +118,9 @@ def inspect_code(image, arch, *, guest=False, simd=False, avx=False):
             continue
         instructions += 1
         asm = match[1].split(' <', 1)[0]
+        if arm_guest and symbol == 'initial_fp' and forbidden.search(asm):
+            initial.append(asm)
+            continue
         if guest and symbol == 'initial_fp' and asm.split()[0] == restore:
             initial.append(asm)
             continue
@@ -135,6 +139,16 @@ def inspect_code(image, arch, *, guest=False, simd=False, avx=False):
             if guest and symbol == 'dispatch' and asm.split() == ['int', '$0x40']:
                 continue
             exits.append((symbol, asm.split()[0]))
+    if arm_guest:
+        saved = [op for name, op in extended if name == 'sync_entry']
+        if len(initial) != 34 or exits or any(name in ('_start', 'unexpected', 'vectors', 'leave_vm')
+                                             for name, _ in extended):
+            raise RuntimeError(f'unexpected ARM boot or exit instructions: {initial}, {exits}')
+        expected = ['stp'] * 16 + ['mrs'] * 2 + ['msr'] * 4 + ['ldp'] * 16 if simd else []
+        if saved != expected:
+            raise RuntimeError(f'unexpected ARM exception FP handoff: {saved}')
+        print(f'{arch}: inspected {instructions} instructions, no hypercalls')
+        return
     if guest and len(initial) != 1:
         raise RuntimeError(f'unexpected boot FP restore: {initial}')
     if guest and not simd and switches != [save, restore]:

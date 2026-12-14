@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Build an identical AArch64 boot image for HVF and KVM."""
+import argparse
+from pathlib import Path
+import struct
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / 'kernel-link'))
+from check import inspect_code, inspect_elf, kernel_inputs
+
+PAGE = 4096
+PXN = 1 << 53
+UXN = 1 << 54
+RW = PXN | UXN | 0x703
+
+
+def pack(kernel, user):
+    ram = bytearray(4 << 20)
+
+    def put(offset, value):
+        struct.pack_into('<Q', ram, offset, value)
+
+    def pages(start, end, flags):
+        for addr in range(start, end, PAGE):
+            offset = 0x4000 + addr // PAGE * 8
+            if addr >= 0x200000 or struct.unpack_from('<Q', ram, offset)[0]:
+                raise ValueError(f'overlapping page {addr:#x}')
+            put(offset, addr | flags)
+
+    put(0x1000, 0x2003)
+    put(0x2000, 0x3003)
+    put(0x3000, 0x4003)
+    put(0x3008, 0x7003)
+    put(0x3010, 0x200000 | (RW & ~2))  # EL1 direct map
+    put(0x3018, 0x600000 | PXN | UXN | 0x405)  # terminal device
+    pages(0x1000, 0x5000, RW)
+    pages(0x6000, 0x8000, RW)
+    pages(0xa000, 0xb000, RW)
+    pages(0xf0000, 0x100000, RW)
+    ram[0xf0000:0x100000] = b'\xa5' * 65536
+    pages(0x11f000, 0x170000, RW | 128)
+    pages(0x180000, 0x190000, RW)
+    ram[0x180000:0x190000] = b'\xcc' * 65536
+    pages(0x1e0000, 0x1f0000, RW | 64)
+    data = user.read_bytes()
+    if len(data) > 0x50000:
+        raise ValueError('user file exceeds boot window')
+    put(0x11f000, len(data))
+    ram[0x120000:0x120000 + len(data)] = data
+    data = kernel.read_bytes()
+    entry, ph = struct.unpack_from('<QQ', data, 24)
+    stride, count = struct.unpack_from('<HH', data, 54)
+    if entry != 0x10000:
+        raise ValueError('unexpected boot address')
+    for i in range(count):
+        kind, flags, off, va, _, size, mem = struct.unpack_from('<IIQQQQQ', data, ph + i * stride)
+        if kind != 1 or not mem:
+            continue
+        if not (0x10000 <= va < va + mem <= 0xef000 and size <= mem and
+                off + size <= len(data) and flags in (4, 5, 6)):
+            raise ValueError('unexpected kernel segment')
+        pages(va & -PAGE, va + mem, {4: RW | 128, 5: UXN | 0x783, 6: RW}[flags])
+        ram[va:va + size] = data[off:off + size]
+    return ram
+
+
+def build(simd, negative, clobber):
+    target = 'aarch64-unknown-none' if simd else 'aarch64-unknown-none-softfloat'
+    args, directory = kernel_inputs(target, [], rebuild_core=simd)
+    if simd:
+        args.extend(['--cfg', 'kernel_simd'])
+    if clobber:
+        args.extend(['--cfg', 'clobber_q'])
+        directory = directory / 'clobber'
+        directory.mkdir(exist_ok=True)
+    if negative:
+        args.extend(['--cfg', 'lose_q31'])
+        directory = directory / 'negative'
+        directory.mkdir(exist_ok=True)
+    src = Path('guest/aarch64')
+    kernel = directory / 'guest-kernel'
+    subprocess.run([*args, '-Cno-redzone=yes', '-Clink-arg=-Tguest/common/kernel.ld',
+                    src / 'main.rs', '-o', kernel], check=True)
+    inspect_elf(kernel, 'aarch64')
+    inspect_code(kernel, 'aarch64', guest=True, simd=simd)
+    tools = Path(subprocess.check_output(['rustc', '--print', 'target-libdir'],
+                                         text=True).strip()).parent / 'bin'
+    user = directory / 'guest-arm'
+    obj = user.with_suffix('.o')
+    subprocess.run(['clang', '--target=aarch64-linux-gnu', '-c', HERE / 'arm.S', '-o', obj], check=True)
+    subprocess.run([tools / 'rust-lld', '-flavor', 'gnu', '-m', 'aarch64elf', '-z', 'max-page-size=4096',
+                    '-T', HERE / 'user.ld', obj, '-o', user], check=True)
+    inspect_elf(user, 'aarch64')
+    image = directory / 'arm.ram'
+    image.write_bytes(pack(kernel, user))
+    print(image)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--simd', action='store_true')
+    parser.add_argument('--negative', action='store_true', help='drop the upper half of Q31 on return')
+    parser.add_argument('--clobber', action='store_true', help='clear all vectors inside the exception handler')
+    args = parser.parse_args()
+    if args.negative and not args.simd:
+        parser.error('--negative requires --simd')
+    if args.clobber and (not args.simd or args.negative):
+        parser.error('--clobber requires --simd without --negative')
+    build(args.simd, args.negative, args.clobber)

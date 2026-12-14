@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Identity entry, EL1h with interrupts masked. The runner installs only
+// physical RAM and the initial PC/PSTATE, never live user translations.
+.section .text.boot,"ax"
+.global _start
+_start:
+    msr daifset, #15
+    mov x0, #0x100000
+    mov sp, x0
+    adr x0, vectors
+    msr vbar_el1, x0
+    mov x0, #0x300000
+    msr cpacr_el1, x0
+    mov x0, #2
+    msr cntkctl_el1, x0
+    mov x0, #0x1000
+    msr ttbr0_el1, x0
+    mov x0, #0x3510
+    movk x0, #0x80, lsl #16
+    msr tcr_el1, x0
+    mov x0, #0x4ff
+    msr mair_el1, x0
+    isb
+    tlbi vmalle1
+    dsb sy
+    isb
+    mov x0, #0xd805
+    movk x0, #0x34d4, lsl #16
+    msr sctlr_el1, x0
+    isb
+    bl load_user
+    msr elr_el1, x0
+    mov x0, #0x3c0
+    msr spsr_el1, x0
+    mov x0, #{sp_low}
+    movk x0, #{sp_high}, lsl #16
+    msr sp_el0, x0
+    msr tpidr_el0, xzr
+    bl initial_fp
+    .irp r,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30
+    mov x\r, xzr
+    .endr
+    eret
+
+.p2align 11
+vectors:
+    .rept 8
+        b unexpected
+        .balign 128
+    .endr
+    b sync_entry
+    .balign 128
+    .rept 7
+        b unexpected
+        .balign 128
+    .endr
+
+unexpected:
+    mrs x0, esr_el1
+    mrs x1, elr_el1
+    mrs x2, far_el1
+    mov x3, #0xa000
+    stp x0, x1, [x3,#64]
+    str x2, [x3,#80]
+    mov w0, #0xbad1
+    b leave_vm
+
+// No vector state from kernel initialization can reach the new task.
+.arch_extension simd
+initial_fp:
+    msr fpcr, xzr
+    msr fpsr, xzr
+    .irp r,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    movi v\r\().16b, #0
+    .endr
+    ret
+
+.macro xpairs op
+    \op x0, x1, [sp, #0]
+    \op x2, x3, [sp, #16]
+    \op x4, x5, [sp, #32]
+    \op x6, x7, [sp, #48]
+    \op x8, x9, [sp, #64]
+    \op x10, x11, [sp, #80]
+    \op x12, x13, [sp, #96]
+    \op x14, x15, [sp, #112]
+    \op x16, x17, [sp, #128]
+    \op x18, x19, [sp, #144]
+    \op x20, x21, [sp, #160]
+    \op x22, x23, [sp, #176]
+    \op x24, x25, [sp, #192]
+    \op x26, x27, [sp, #208]
+    \op x28, x29, [sp, #224]
+.endm
+
+.macro qpairs op
+    \op q0, q1, [sp, #0]
+    \op q2, q3, [sp, #32]
+    \op q4, q5, [sp, #64]
+    \op q6, q7, [sp, #96]
+    \op q8, q9, [sp, #128]
+    \op q10, q11, [sp, #160]
+    \op q12, q13, [sp, #192]
+    \op q14, q15, [sp, #224]
+    \op q16, q17, [sp, #256]
+    \op q18, q19, [sp, #288]
+    \op q20, q21, [sp, #320]
+    \op q22, q23, [sp, #352]
+    \op q24, q25, [sp, #384]
+    \op q26, q27, [sp, #416]
+    \op q28, q29, [sp, #448]
+    \op q30, q31, [sp, #480]
+.endm
+
+sync_entry:
+    sub sp, sp, #288
+    xpairs stp
+    mrs x9, sp_el0
+    stp x30, x9, [sp,#240]
+    mrs x9, elr_el1
+    mrs x10, spsr_el1
+    stp x9, x10, [sp,#256]
+    mrs x9, tpidr_el0
+    stp x9, xzr, [sp,#272]
+    mov x0, sp
+.if kernel_simd
+    sub sp, sp, #528
+    qpairs stp
+    mrs x9, fpcr
+    mrs x10, fpsr
+    str x9, [sp,#512]
+    str x10, [sp,#520]
+    // User rounding and exceptions must not affect kernel execution.
+    msr fpcr, xzr
+    msr fpsr, xzr
+.if clobber_q
+    bl initial_fp
+.endif
+.endif
+    mrs x1, esr_el1
+    mrs x2, far_el1
+    bl dispatch
+.if kernel_simd
+    ldr x9, [sp,#512]
+    ldr x10, [sp,#520]
+    msr fpcr, x9
+    msr fpsr, x10
+.if lose_q31
+    str xzr, [sp,#504] // negative control: lose only Q31's upper half
+.endif
+    qpairs ldp
+    add sp, sp, #528
+.endif
+    ldr x9, [sp,#272]
+    msr tpidr_el0, x9
+    ldp x9, x10, [sp,#256]
+    msr elr_el1, x9
+    msr spsr_el1, x10
+    ldp x30, x9, [sp,#240]
+    msr sp_el0, x9
+    xpairs ldp
+    add sp, sp, #288
+    eret
+
+.global leave_vm
+leave_vm:
+    mov x1, #0x600000
+    dsb sy
+    str w0, [x1]
+    b .

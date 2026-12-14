@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Single-vCPU EL1 boot with a static Linux EL0 program.
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+use core::arch::{asm, global_asm};
+use trames_execution::{Aarch64Abi, Registers, SyscallEntry};
+use trames_kernel::{identity::TaskIds, sync::guest::Preemption};
+
+#[path = "../common/arena.rs"]
+mod arena;
+#[path = "../common/image.rs"]
+mod boot;
+mod memory;
+#[path = "../common/window.rs"]
+mod window;
+
+static PREEMPT: Preemption = Preemption::new();
+fn boot_cpu() -> bool {
+    true
+}
+
+global_asm!(
+    ".set kernel_simd, {simd}",
+    ".set lose_q31, {negative}",
+    ".set clobber_q, {clobber}",
+    include_str!("entry.S"),
+    clobber = const cfg!(clobber_q) as u8,
+    negative = const cfg!(lose_q31) as u8,
+    simd = const cfg!(kernel_simd) as u8,
+    sp_low = const boot::SP & 65535,
+    sp_high = const boot::SP >> 16,
+);
+
+#[repr(C, align(16))]
+struct Frame {
+    x: [u64; 31],
+    sp: u64,
+    pc: u64,
+    state: u64,
+    tls: u64,
+    reserved: u64,
+}
+const _: () = assert!(size_of::<Frame>() == 288 && core::mem::offset_of!(Frame, pc) == 256);
+impl Registers for Frame {
+    fn x(&self, index: usize) -> u64 {
+        self.x[index]
+    }
+    fn set_x(&mut self, index: usize, value: u64) {
+        self.x[index] = value;
+    }
+    fn pc(&self) -> u64 {
+        self.pc
+    }
+}
+
+#[no_mangle]
+extern "C" fn load_user() -> u64 {
+    memory::init();
+    boot::load::<Aarch64Abi>(memory::user_page, memory::publish)
+}
+
+fn count(offset: usize) {
+    // SAFETY: private report page, one CPU with all interrupts masked.
+    unsafe {
+        let p = (0xa020 as *mut u64).add(offset);
+        p.write_volatile(p.read_volatile() + 1);
+    }
+}
+
+#[no_mangle]
+extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64) {
+    // SVC #1 is reserved for the entry-only timing image. Preserve the
+    // complete user frame without decoding an ordinary Linux call.
+    // SAFETY: pinned, immutable supervisor boot record.
+    if esr >> 26 == 0x15 && esr & 65535 == 1 && unsafe { (0x11f008 as *const u64).read() } == 1 {
+        return;
+    }
+    match esr >> 26 {
+        0x15 if esr & 65535 == 0 => {}
+        0x20 | 0x24 if memory::fault(far, esr) => {
+            count(1);
+            return;
+        }
+        _ => {
+            // SAFETY: preserve the faulting PC before the terminal MMIO.
+            unsafe {
+                (0xa040 as *mut [u64; 3]).write_volatile([esr, frame.pc, far]);
+            }
+            finish(0xbad2)
+        }
+    }
+    count(0);
+    let entry = SyscallEntry::aarch64(frame);
+    let number = entry.dispatch_number();
+    let args = entry.args;
+    let result = match number {
+        172 | 178 => Ok(u64::from(
+            TaskIds { tid: 1, tgid: 1 }.query(number).unwrap(),
+        )),
+        222 | 215 | 226 | 233 => memory::mapping(number, args),
+        64 => memory::write(args),
+        93 | 94 => {
+            arena::report();
+            finish(0x4d350000 | args[0] as u32 & 255)
+        }
+        _ => Err(38),
+    };
+    frame.set_x(
+        0,
+        result.unwrap_or_else(|e| 0u64.wrapping_sub(u64::from(e))),
+    );
+}
+
+fn finish(code: u32) -> ! {
+    // SAFETY: terminal, supervisor-only device page. No return frame.
+    unsafe { asm!("b leave_vm", in("w0") code, options(noreturn, nostack)) }
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+    finish(0xbad3)
+}
