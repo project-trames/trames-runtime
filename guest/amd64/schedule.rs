@@ -480,6 +480,9 @@ extern "C" fn switch_task(
     // replay of user instructions and no recursive scheduler frames.
     while action != Action::Return && switch_local(action, frame, image) {
         action = super::dispatch(frame, image);
+        if action == Action::Return {
+            action = super::quantum::after_forward();
+        }
     }
     0
 }

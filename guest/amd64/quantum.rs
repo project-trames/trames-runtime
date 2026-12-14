@@ -86,19 +86,38 @@ fn by(at: u64) {
     arm(at, ticks.clamp(1, u64::from(u32::MAX)) as u32);
 }
 
-// A timer can fire inside a nested IPI rendezvous just before a syscall
-// parks. Retire the one-shot before selecting the next deadline, even if
-// dispatch has already requested a switch.
-pub fn deferred() {
-    let pending: u8;
-    // SAFETY: boot CPU kernel GS and IF clear, private pending byte.
+// Both latches belong to this CPU. Interrupts stay masked until the
+// next explicit rendezvous, idle wait or IRET.
+fn take_events() -> (bool, bool) {
+    let (timer, reschedule): (u8, u8);
+    // SAFETY: boot CPU kernel GS and IF clear, private pending bytes.
     unsafe {
-        core::arch::asm!("mov {}, gs:[32]", "mov byte ptr gs:[32], 0",
-            out(reg_byte) pending, options(nostack, preserves_flags));
+        core::arch::asm!(
+            "mov {}, gs:[32]", "mov {}, gs:[256]",
+            "mov byte ptr gs:[32], 0", "mov byte ptr gs:[256], 0",
+            out(reg_byte) timer, out(reg_byte) reschedule, options(nostack, preserves_flags));
     }
-    if pending != 0 {
+    (timer != 0, reschedule != 0)
+}
+
+// A scheduling point already collects returned frames and remote wakes.
+// Retire any expired one-shot before selecting the next deadline.
+pub fn deferred() {
+    if take_events().0 {
         expired();
         super::time::expire();
+    }
+}
+
+// A transferred syscall runs inside switch_task, below the normal entry
+// assembly's pending-event checks. Check again after dispatch unwinds.
+// Only a completed Return can be converted into a scheduling request.
+pub fn after_forward() -> super::schedule::Action {
+    use super::schedule::Action;
+    match take_events() {
+        (true, _) => super::preempt(),
+        (false, true) => Action::Yield,
+        _ => Action::Return,
     }
 }
 

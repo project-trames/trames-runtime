@@ -122,6 +122,13 @@ extern "C" fn dispatch(frame: &mut Frame, image: *const core::mem::MaybeUninit<F
         }
         smp::hot_call();
     }
+    // Force the timer gate during a transferred dup. No automatic
+    // quantum can rescue a missed scheduling point in this test.
+    #[cfg(deferred_probe)]
+    if call == 32 {
+        // SAFETY: boot CPU, CPL0 and a complete syscall frame.
+        unsafe { asm!("int 64") }
+    }
     if (0x7fff0000..=0x7fff0004).contains(&call) && !image::probe() {
         frame.rax = (-38i64) as u64;
         return Action::Return;
