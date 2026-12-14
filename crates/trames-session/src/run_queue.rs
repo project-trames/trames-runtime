@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use trames_engine::DecodeStats;
+use trames_kernel::parked::Review;
 use trames_kernel::placement::{Claim, Reservations};
 use trames_kernel::sync::binding::Binding;
 use trames_kernel::wake::idle::{Decision, Idle, Service};
@@ -78,7 +79,7 @@ pub(super) enum WaitState {
     Namespace(Arc<NamespaceWait>),
     Policy(Arc<PolicyWait>),
     Barrier(Arc<crate::barrier::Wait>),
-    Page(Arc<PageWait>),
+    Page(Arc<PageWait>, Review<Instant>),
     Delivery(Arc<Delivery>),
     /// Retry the retained pending CPU syscall after original task/mm custody.
     /// This is not a completed guest wait and must not overwrite its arguments.
@@ -111,11 +112,14 @@ impl PageWait {
     pub fn deadline(&self) -> Option<Instant> {
         self.pending.deadline()
     }
-    pub fn bind(&self, signal: &Arc<trames_vfs::IoSignal>) {
-        let installed = Binding::bind(&self.subscription, || {
+    fn subscribe(&self, signal: &Arc<trames_vfs::IoSignal>) -> bool {
+        Binding::bind(&self.subscription, || {
             Some((signal.clone(), self.pending.subscribe(signal)))
-        });
-        if installed && self.pending.ready() {
+        })
+    }
+    #[cfg(test)]
+    pub fn bind(&self, signal: &Arc<trames_vfs::IoSignal>) {
+        if self.subscribe(signal) && self.pending.ready() {
             signal.notify();
         }
     }
@@ -180,6 +184,30 @@ impl CompletionWait {
     }
 }
 impl WaitState {
+    pub fn page(wait: Arc<PageWait>) -> Self {
+        Self::Page(wait, Review::Pending(None))
+    }
+
+    /// The notification stays latched from the last provider read through
+    /// queue publication. An unrelated wake may request one harmless review.
+    fn prepare_page(
+        slot: &mut Option<Self>,
+        signal: Option<&Arc<trames_vfs::IoSignal>>,
+        bind: bool,
+    ) {
+        if let Some(Self::Page(wait, review)) = slot {
+            if let Some(signal) = signal {
+                if signal.ready() {
+                    signal.reset();
+                }
+                if bind {
+                    wait.subscribe(signal);
+                }
+            }
+            *review = Review::sample(|| wait.ready(), || wait.deadline());
+        }
+    }
+
     pub fn copy_pending(&self) -> bool {
         match self {
             Self::Signal(wait) => !wait.interruptible(),
@@ -200,7 +228,7 @@ impl WaitState {
             Self::Cgroup(deadline) => (*deadline, Retry),
             Self::Custody(wait) => (wait.deadline()?, Retry),
             Self::Signal(wait) => (wait.deadline()?, Recheck),
-            Self::Page(wait) => (wait.deadline()?, Recheck),
+            Self::Page(_, review) => (review.deadline()?, Recheck),
             Self::Child(wait) => (wait.deadline()?, Recheck),
             Self::Delivery(wait) => (wait.deadline()?, Recheck),
             Self::OwnerEvent
@@ -695,6 +723,11 @@ impl<C: Cpu> Job<C> {
         .flatten()
         .min()
     }
+    fn page_runnable(&self) -> bool {
+        matches!(&self.waiting, Some(WaitState::Page(_, review)) if review.runnable(|| {
+            self.work.syscalls.as_ref().and_then(|s| s.io_wake.as_ref()).is_some_and(|signal| signal.ready())
+        }))
+    }
     fn ring_ready(&self) -> bool {
         if self
             .work
@@ -744,7 +777,7 @@ impl<C: Cpu> Job<C> {
                 || (matches!(&self.waiting, Some(WaitState::Namespace(wait)) if wait.ready())
                     || matches!(&self.waiting, Some(WaitState::Policy(wait)) if wait.ready())
                     || matches!(&self.waiting, Some(WaitState::Barrier(wait)) if wait.ready()))
-                || matches!(&self.waiting, Some(WaitState::Page(wait)) if wait.ready())
+                || self.page_runnable()
                 || matches!(&self.waiting, Some(WaitState::Delivery(wait)) if wait.ready())
                 || self.work.syscalls.as_ref().is_some_and(|snapshot| {
                     matches!(&self.waiting, Some(WaitState::Signal(wait)) if !wait.interruptible() && wait.ready(&snapshot.io_signals))
@@ -762,7 +795,7 @@ impl<C: Cpu> Job<C> {
         {
             return true;
         }
-        if matches!(&self.waiting, Some(WaitState::Page(wait)) if wait.ready()) {
+        if self.page_runnable() {
             return true;
         }
         if matches!(&self.waiting, Some(WaitState::Delivery(wait)) if wait.ready()) {
@@ -1595,15 +1628,17 @@ impl<C: Cpu> Epoch<C> {
             if let Some(WaitState::Policy(wait)) = &job.waiting {
                 wait.bind(&signal);
             }
-            if let Some(WaitState::Page(wait)) = &job.waiting {
-                wait.bind(&signal);
-            }
             snapshot.io_wake = Some(signal);
             if let Err(error) = snapshot.direct.bind_host_protocol(&self.io_target) {
                 self.fail_host_io(error);
             }
             job.uring = snapshot.direct.uring_background(pid, &self.io_target);
         }
+        WaitState::prepare_page(
+            &mut job.waiting,
+            job.work.syscalls.as_ref().and_then(|s| s.io_wake.as_ref()),
+            true,
+        );
     }
     pub fn add(self: &Arc<Self>, job: Box<Job<C>>) {
         self.add_inner(job, None);
@@ -2183,7 +2218,10 @@ impl<C: Cpu> Epoch<C> {
             if let Some(memory) = job.work.memory.as_deref_mut() {
                 memory.park_mappings();
             }
-            job.rearm_signals();
+            // A page may have become ready while this scope was paused.
+            if !matches!(job.waiting, Some(WaitState::Page(..))) {
+                job.rearm_signals();
+            }
             if job.waiting.as_ref().is_some_and(|w| w.woken()) {
                 job.finish_wake(&mut exits);
                 job.stats.resumes += 1;
@@ -2567,16 +2605,20 @@ impl<C: Cpu> Epoch<C> {
             q.sleeping_slots &= !(1 << slot);
         }
     }
-    pub fn park(&self, mut job: Box<Job<C>>, waiting: Option<WaitState>) {
+    pub fn park(&self, mut job: Box<Job<C>>, mut waiting: Option<WaitState>) {
         let mut exits = ExitRequests::default();
         if let Some(snapshot) = &job.work.syscalls {
             snapshot.io_signals.proc_view.waiting(waiting.is_some());
-            if let (Some(WaitState::Page(wait)), Some(signal)) = (&waiting, &snapshot.io_wake) {
-                wait.bind(signal);
-            }
         }
+        WaitState::prepare_page(
+            &mut waiting,
+            job.work.syscalls.as_ref().and_then(|s| s.io_wake.as_ref()),
+            true,
+        );
         let mut q = self.queues.lock();
-        job.rearm_signals();
+        if !matches!(waiting, Some(WaitState::Page(..))) {
+            job.rearm_signals();
+        }
         self.returned_slot(&mut q, job.stats.worker);
         if let Some(view) = q.domains.returned(job.work.pid) {
             assert!(job.work.memory.is_none());
@@ -2625,8 +2667,15 @@ impl<C: Cpu> Epoch<C> {
         if let Some(snapshot) = &job.work.syscalls {
             snapshot.io_signals.proc_view.waiting(job.guest_waiting());
         }
+        WaitState::prepare_page(
+            &mut job.waiting,
+            job.work.syscalls.as_ref().and_then(|s| s.io_wake.as_ref()),
+            false,
+        );
         let mut q = self.queues.lock();
-        job.rearm_signals();
+        if !matches!(job.waiting, Some(WaitState::Page(..))) {
+            job.rearm_signals();
+        }
         self.returned_slot(&mut q, job.stats.worker);
         if let Some(view) = q.domains.returned(job.work.pid) {
             assert!(job.work.memory.is_none());

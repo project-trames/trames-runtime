@@ -471,9 +471,13 @@ fn page_subscription_returning_late_cannot_displace_the_current_executor() {
 
 fn page_review(maintenance: bool) {
     use trames_execution::SyscallRegisters;
-    struct Resource(Instant);
+    struct Resource(Instant, Weak<Epoch<Fixture<false>>>);
     impl trames_shared::ResourceWait for Resource {
         fn ready(&self) -> bool {
+            assert!(
+                self.1.upgrade().unwrap().queues.try_lock().is_some(),
+                "page readiness under scheduler lock"
+            );
             false
         }
         fn subscribe(
@@ -483,6 +487,10 @@ fn page_review(maintenance: bool) {
             Vec::new()
         }
         fn deadline(&self) -> Option<Instant> {
+            assert!(
+                self.1.upgrade().unwrap().queues.try_lock().is_some(),
+                "page deadline under scheduler lock"
+            );
             Some(self.0)
         }
     }
@@ -491,10 +499,10 @@ fn page_review(maintenance: bool) {
     e.add(job(1, &e, &mut m));
     let mut task = e.take_with_engine(0, &mut ()).unwrap();
     task.work.cpu.set_syscall_result(0x5a5a);
-    let resource = Arc::new(Resource(Instant::now()));
+    let resource = Arc::new(Resource(Instant::now(), Arc::downgrade(&e)));
     let pending = trames_memory::PageWait::resource(resource);
     let wait = PageWait::new(pending.clone());
-    let state = Some(WaitState::Page(wait.clone()));
+    let state = Some(WaitState::page(wait.clone()));
     if maintenance {
         task.waiting = state;
         e.park_maintenance(task);
@@ -503,7 +511,7 @@ fn page_review(maintenance: bool) {
     }
     let task = e.take_with_engine(0, &mut ()).unwrap();
     assert_eq!(task.work.cpu.syscall_result(), 0x5a5a);
-    assert!(matches!(&task.waiting, Some(WaitState::Page(w)) if Arc::ptr_eq(w, &wait)));
+    assert!(matches!(&task.waiting, Some(WaitState::Page(w, _)) if Arc::ptr_eq(w, &wait)));
     assert!(!wait.ready());
     pending.finish();
     assert!(wait.ready());
@@ -541,7 +549,7 @@ fn page_reporting_the_query_time_can_resume_without_an_external_wake() {
     let credit = Arc::new(Credit(AtomicBool::new(false)));
     let wait = PageWait::new(trames_memory::PageWait::resource(credit.clone()));
     let mut task = job(1, &e, &mut m);
-    task.waiting = Some(WaitState::Page(wait.clone()));
+    task.waiting = Some(WaitState::page(wait.clone()));
     e.add(task);
     assert_eq!(e.queues.lock().parked.len(), 1);
     // A runnable peer keeps this regression bounded even if the resource
@@ -553,6 +561,6 @@ fn page_reporting_the_query_time_can_resume_without_an_external_wake() {
     let q = e.queues.lock();
     assert!(q.parked.is_empty());
     assert!(
-        matches!(&q.ready.front().unwrap().waiting, Some(WaitState::Page(w)) if Arc::ptr_eq(w, &wait))
+        matches!(&q.ready.front().unwrap().waiting, Some(WaitState::Page(w, _)) if Arc::ptr_eq(w, &wait))
     );
 }

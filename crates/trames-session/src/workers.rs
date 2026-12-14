@@ -808,7 +808,7 @@ impl<C: Cpu> Starter<C> {
                                             if delivered.completion.as_ref().is_some_and(|completion|completion.io.is_some()) { syscalls += 1; }
                                             match crate::profile::user(work.memory.as_deref_mut().expect("signal View"), |memory| snapshot.finish_delivery(&mut work.cpu, memory, &mut work.trace, delivered)) {
                                                 Ok(Some(fault)) => {
-                                                    parked=Some(crate::run_queue::WaitState::Page(crate::run_queue::PageWait::new(fault.wait)));
+                                                    parked=Some(crate::run_queue::WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
                                                     break SliceOutcome::Yield { instructions:0 };
                                                 }
                                                 Err(_) => { snapshot.io_signals.lifecycle().request_exit(11); },
@@ -833,7 +833,7 @@ impl<C: Cpu> Starter<C> {
                                         if delivered.completion.as_ref().is_some_and(|completion|completion.io.is_some()) { syscalls += 1; }
                                         match crate::profile::user(work.memory.as_deref_mut().expect("signal View"), |memory| snapshot.finish_delivery(&mut work.cpu, memory, &mut work.trace, delivered)) {
                                             Ok(Some(fault)) => {
-                                                parked=Some(crate::run_queue::WaitState::Page(crate::run_queue::PageWait::new(fault.wait)));
+                                                parked=Some(crate::run_queue::WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
                                                 break SliceOutcome::Yield { instructions:0 };
                                             }
                                             Err(_) => { snapshot.io_signals.lifecycle().request_exit(11); },
@@ -846,7 +846,7 @@ impl<C: Cpu> Starter<C> {
                                     continue;
                                 }
                                 if snapshot.io_signals.has_pending_frame() {
-                                    if matches!(&job.waiting, Some(crate::run_queue::WaitState::Page(wait)) if !wait.ready()) {
+                                    if matches!(&job.waiting, Some(crate::run_queue::WaitState::Page(wait, _)) if !wait.ready()) {
                                         parked=job.waiting.take();
                                         break SliceOutcome::Yield { instructions:0 };
                                     }
@@ -856,7 +856,7 @@ impl<C: Cpu> Starter<C> {
                                     }
                                     match snapshot.resume_io_frame(&mut work.cpu, work.memory.as_deref_mut().expect("original signal frame View")) {
                                         Ok((Some(fault), _)) => {
-                                            parked=Some(crate::run_queue::WaitState::Page(crate::run_queue::PageWait::new(fault.wait)));
+                                            parked=Some(crate::run_queue::WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
                                             break SliceOutcome::Yield { instructions:0 };
                                         }
                                         Err((_, true)) => {
@@ -878,7 +878,7 @@ impl<C: Cpu> Starter<C> {
                                 job.waiting = None;
                             }
                             work.trace.flush();
-                            if let Some(crate::run_queue::WaitState::Page(wait)) = &job.waiting {
+                            if let Some(crate::run_queue::WaitState::Page(wait, _)) = &job.waiting {
                                 if wait.ready() { job.waiting = None; }
                             }
                             if let Some(crate::run_queue::WaitState::Barrier(wait)) = &job.waiting {
@@ -1080,7 +1080,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                         Ok(true) => {},
                                         Ok(false) => continue,
                                         Err(fault) => {
-                                            parked = Some(crate::run_queue::WaitState::Page(crate::run_queue::PageWait::new(fault.wait)));
+                                            parked = Some(crate::run_queue::WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
                                             break SliceOutcome::Yield { instructions: 0 };
                                         }
                                     }
@@ -1249,7 +1249,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                             }
                             if let (SliceOutcome::Fault(fault),Some(snapshot)) = (&result,work.syscalls.as_ref()) {
                                 if let Some(pending) = fault.pending_page() {
-                                    parked = Some(crate::run_queue::WaitState::Page(crate::run_queue::PageWait::new(pending.wait.clone())));
+                                    parked = Some(crate::run_queue::WaitState::page(crate::run_queue::PageWait::new(pending.wait.clone())));
                                     break SliceOutcome::Yield { instructions: 0 };
                                 }
                                 if let Some(caught) = snapshot.synchronous_fault(fault) {
@@ -1405,7 +1405,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                             }
                                         };
                                         if let Some(pending) = fault.pending_page() {
-                                            parked = Some(crate::run_queue::WaitState::Page(crate::run_queue::PageWait::new(pending.wait.clone())));
+                                            parked = Some(crate::run_queue::WaitState::page(crate::run_queue::PageWait::new(pending.wait.clone())));
                                             break SliceOutcome::Yield { instructions: 0 };
                                         }
                                         if let Some(caught) = work.syscalls.as_ref().and_then(|s| s.synchronous_fault(&fault)) {

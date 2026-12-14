@@ -205,3 +205,22 @@ fn recheck_observes_provider_time_without_extending_the_scan() {
     assert_eq!(queue.expired(6), [4]);
     assert_eq!(queue.next_deadline(), Some(9));
 }
+
+#[test]
+fn subscribed_review_preserves_wakes_during_the_provider_query() {
+    use super::Review;
+    let notified = core::cell::Cell::new(false);
+    let pending = Review::sample(
+        || false,
+        || {
+            notified.set(true);
+            Some(42)
+        },
+    );
+    assert_eq!(pending.deadline(), Some(42));
+    assert!(pending.runnable(|| notified.replace(false)));
+    assert!(!pending.runnable(|| notified.get()));
+    let ready = Review::<u64>::sample(|| true, || panic!());
+    assert!(ready.runnable(|| panic!()));
+    assert_eq!(ready.deadline(), None);
+}

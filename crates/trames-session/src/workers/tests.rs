@@ -4066,6 +4066,55 @@ fn unshare_worker_distinguishes_sighand_subsets_and_pid_for_children() {
 }
 
 #[test]
+fn page_notification_during_deadline_sampling_survives_park_publication() {
+    use crate::run_queue::{Epoch, Job, PageWait, WaitState};
+    use trames_shared::{IoSignal, IoSubscription, ResourceWait};
+
+    struct Resource(Arc<IoSignal>);
+    impl ResourceWait for Resource {
+        fn ready(&self) -> bool {
+            false
+        }
+        fn subscribe(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
+            assert!(Arc::ptr_eq(signal, &self.0));
+            Vec::new()
+        }
+        fn deadline(&self) -> Option<Instant> {
+            self.0.notify();
+            None
+        }
+    }
+
+    let control = Arc::new(Control::new(100));
+    let epoch = Epoch::unpreempted(control.clone());
+    let mut item = work(1, &[0xd4000001], 0, control.clone());
+    item.syscalls = Some(syscall_snapshot());
+    epoch.add(Job::new(item, 1, 0, None));
+    let task = epoch.take(0).unwrap();
+    let signal = task
+        .work
+        .syscalls
+        .as_ref()
+        .unwrap()
+        .io_wake
+        .clone()
+        .unwrap();
+    let pending = trames_memory::PageWait::resource(Arc::new(Resource(signal)));
+    let wait = PageWait::new(pending);
+    epoch.park(task, Some(WaitState::page(wait.clone())));
+    // Bound a lost-wakeup regression with an unrelated runnable peer.
+    epoch.add(Job::new(work(2, &[0xd4000001], 0, control), 1, 0, None));
+    let mut task = epoch.take(0).unwrap();
+    assert_eq!(task.work.pid, 1);
+    assert!(
+        matches!(task.waiting.take(), Some(WaitState::Page(original, _)) if Arc::ptr_eq(&original, &wait))
+    );
+    epoch.park(task, None);
+    epoch.stop();
+    assert_eq!(epoch.drain().len(), 2);
+}
+
+#[test]
 fn resumed_seccomp_dispatch_checks_live_registers_and_task_before_reusing_a_verdict() {
     use trames_kernel::seccomp::{Filter, Instruction};
     let deny = |errno| {

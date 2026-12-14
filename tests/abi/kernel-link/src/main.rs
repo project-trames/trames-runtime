@@ -102,6 +102,10 @@ pub extern "C" fn kernel_probe() -> u32 {
 fn transaction() -> Result<(), u32> {
     syscall_policy()?;
     io_completion()?;
+    let review = trames_kernel::parked::Review::sample(|| black_box(false), || Some(11u64));
+    if !review.runnable(|| black_box(true)) || review.deadline() != Some(11) {
+        return Err(200);
+    }
     let clock = trames_kernel::clock::deadline::Deadline::new(black_box(11u64), None);
     let before = arena::remaining();
     let probe = clock.probe().ok_or(199u32)?;

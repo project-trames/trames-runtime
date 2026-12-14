@@ -37,6 +37,34 @@ impl Expiry {
     }
 }
 
+/// Queue-visible hints for an already subscribed resource. The executing
+/// task samples the provider before entering the scheduler. The queue reads
+/// only these values and a latched wake. Neither a wake nor a deadline
+/// retires the original operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Review<T> {
+    Ready,
+    Pending(Option<T>),
+}
+impl<T: Copy> Review<T> {
+    pub fn sample(ready: impl FnOnce() -> bool, deadline: impl FnOnce() -> Option<T>) -> Self {
+        if ready() {
+            Self::Ready
+        } else {
+            Self::Pending(deadline())
+        }
+    }
+    pub fn deadline(&self) -> Option<T> {
+        match *self {
+            Self::Ready => None,
+            Self::Pending(at) => at,
+        }
+    }
+    pub fn runnable(&self, notified: impl FnOnce() -> bool) -> bool {
+        matches!(self, Self::Ready) || notified()
+    }
+}
+
 pub trait Wait {
     type Time: Copy + Ord;
     fn deadline(&self) -> Option<Self::Time>;

@@ -203,7 +203,7 @@ fn execute_user<C: Cpu>(
                             job.pending_cpu = Some(result);
                             job.pending_accounted = true;
                             parked =
-                                Some(WaitState::Page(crate::run_queue::PageWait::new(fault.wait)));
+                                Some(WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
                             break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                         }
                     },
@@ -258,7 +258,7 @@ fn execute_user<C: Cpu>(
             job.pending_entry = Some(Box::new(PendingEntry::ArchPrctl(call)));
             job.pending_cpu = Some(result);
             job.pending_accounted = true;
-            parked = Some(WaitState::Page(crate::run_queue::PageWait::new(fault.wait)));
+            parked = Some(WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
             break 'entry Some(SliceOutcome::Yield { instructions: 0 });
         }
         if matches!(job.pending_entry.as_deref(), Some(PendingEntry::Futex(_)))
@@ -308,7 +308,7 @@ fn execute_user<C: Cpu>(
                         job.pending_entry = Some(Box::new(PendingEntry::Futex(call)));
                         job.pending_cpu = Some(result);
                         job.pending_accounted = true;
-                        parked = Some(WaitState::Page(crate::run_queue::PageWait::new(fault.wait)));
+                        parked = Some(WaitState::page(crate::run_queue::PageWait::new(fault.wait)));
                         break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                     }
                 }
@@ -478,7 +478,7 @@ fn execute_user<C: Cpu>(
             match snapshot.return_io_signal(&mut work.cpu, memory) {
                 Ok(None) => work.trace.record(work.cpu.syscall_result()),
                 Ok(Some(fault)) => {
-                    parked = Some(crate::run_queue::WaitState::Page(
+                    parked = Some(crate::run_queue::WaitState::page(
                         crate::run_queue::PageWait::new(fault.wait),
                     ));
                     syscalls += 1;

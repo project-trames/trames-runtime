@@ -63,7 +63,7 @@ impl<'a> Retained<'a> {
                 WaitState::Namespace(_)
                 | WaitState::Policy(_)
                 | WaitState::Barrier(_)
-                | WaitState::Page(_) => true,
+                | WaitState::Page(..) => true,
                 WaitState::Completion(wait) => !wait.release.finished(),
                 _ => wait.copy_pending(),
             })
