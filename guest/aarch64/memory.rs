@@ -26,7 +26,7 @@ const SLOTS: usize = COUNT / FRAMES;
 static POOL: Extents<SLOTS> = Extents::new();
 mod console;
 mod extent;
-pub use console::{input, poll, send, write, writev};
+pub use console::{eof, input, send, write, writev};
 pub(super) use extent::{expire, recall};
 struct Space {
     loans: extent::Loans,

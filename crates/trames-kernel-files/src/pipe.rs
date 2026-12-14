@@ -48,6 +48,23 @@ impl PipeData {
             write_reserved: 0,
         }
     }
+    /// A fixed-memory embedding can provision the entire queue before
+    /// publishing either descriptor. Hosted pipes may still grow lazily.
+    pub fn provision(&mut self) -> Result<()> {
+        self.bytes
+            .try_reserve_exact(self.capacity - self.bytes.len())
+            .map_err(|_| Errno(12))
+    }
+    /// Peek into resident scratch space without allocating or consuming.
+    /// The owner commits only bytes actually delivered to the reader.
+    pub fn peek(&self, out: &mut [u8]) -> usize {
+        let (first, second) = self.bytes.as_slices();
+        let a = first.len().min(out.len());
+        let b = second.len().min(out.len() - a);
+        out[..a].copy_from_slice(&first[..a]);
+        out[a..a + b].copy_from_slice(&second[..b]);
+        a + b
+    }
     pub fn write_room(&self) -> usize {
         self.capacity - self.bytes.len() - self.write_reserved
     }
@@ -98,18 +115,23 @@ impl PipeData {
         }
         Ok(self.bytes.drain(..n).collect())
     }
-    pub fn write(&mut self, bytes: &[u8]) -> Result<usize> {
-        if bytes.is_empty() {
+    /// Decide on the whole remaining request before copying a page.
+    /// Small writes must fit in one transaction, including writev.
+    pub fn write_count(&self, requested: usize) -> Result<usize> {
+        if requested == 0 {
             return Ok(0);
         }
         if self.readers == 0 {
             return Err(Errno(32));
         }
         let room = self.write_room();
-        if room == 0 || bytes.len() <= 4096 && room < bytes.len() {
+        if room == 0 || requested <= PAGE_BYTES && room < requested {
             return Err(Errno(11));
         }
-        let n = room.min(bytes.len());
+        Ok(room.min(requested))
+    }
+    pub fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+        let n = self.write_count(bytes.len())?;
         self.append(&bytes[..n]);
         Ok(n)
     }
@@ -280,6 +302,21 @@ impl PipeData {
 mod tests {
     use super::*;
     use alloc::vec;
+    #[test]
+    fn provisioned_queue_peeks_across_wrap_without_consuming() {
+        let mut p = PipeData::default();
+        p.resize(4096, || false).unwrap();
+        p.provision().unwrap();
+        p.open(2, false).unwrap();
+        p.write(&[1; 4096]).unwrap();
+        p.consume(4094);
+        p.write(&[2; 3]).unwrap();
+        let mut out = [0; 6];
+        assert_eq!(p.peek(&mut out), 5);
+        assert_eq!(out, [1, 1, 2, 2, 2, 0]);
+        p.consume(1);
+        assert_eq!(p.read(4).unwrap(), [1, 2, 2, 2]);
+    }
     #[test]
     fn fifo_open_remembers_even_a_transient_peer_and_hangup() {
         let mut p = PipeData::default();

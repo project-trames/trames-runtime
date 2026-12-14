@@ -10,7 +10,7 @@ use alloc::rc::Rc;
 use core::cell::RefCell;
 use trames_kernel::files::{
     open::{self, OpenHow, MAX_PATH, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_LARGEFILE, O_TRUNC},
-    status::{O_APPEND, O_PATH},
+    status::{Status, O_APPEND, O_PATH},
     CloseOnExec, FileSlot, PositionState, Reservation, Seek, SeekError, Table,
 };
 
@@ -18,14 +18,19 @@ const LIMIT: u32 = 64;
 const CWD: u32 = (-100i32) as u32;
 type ResultCode = Result<u64, u32>;
 
-#[derive(Clone, Copy)]
+mod control;
+mod pipe;
+mod poll;
+mod vectors;
+
 enum Object {
+    Pipe(pipe::End),
     Stream(u32),
     Node(usize),
 }
 struct Description {
     object: Object,
-    flags: u32,
+    flags: Status,
     pos: RefCell<PositionState>,
 }
 struct Slot {
@@ -37,7 +42,7 @@ impl Slot {
         Self {
             open: Rc::new(Description {
                 object,
-                flags: flags & !O_CLOEXEC,
+                flags: Status::new(flags & !O_CLOEXEC),
                 pos: RefCell::default(),
             }),
             flag: (flags & O_CLOEXEC != 0).into(),
@@ -75,6 +80,8 @@ struct Context {
 }
 
 struct Files {
+    waiting: [Option<pipe::Call>; crate::schedule::TASKS],
+    next_pipe: u64,
     inactive: [Option<Context>; memory::BANKS],
     resume: Option<Resume>,
     root: Root,
@@ -94,6 +101,8 @@ pub fn mount(root: Root) {
         table.insert(fd, Slot::new(Object::Stream(fd), u32::from(fd != 0)));
     }
     *FILES.0.borrow_mut() = Some(Files {
+        waiting: [const { None }; crate::schedule::TASKS],
+        next_pipe: 1,
         inactive: [const { None }; memory::BANKS],
         resume: None,
         root,
@@ -159,7 +168,7 @@ impl Files {
         }
         match self.slot(fd)?.open.object {
             Object::Node(id) => Ok(id),
-            Object::Stream(_) => Err(20),
+            Object::Stream(_) | Object::Pipe(_) => Err(20),
         }
     }
     fn lookup(&self, fd: u32, at: u64, follow: bool, empty: bool) -> Result<usize, u32> {
@@ -284,13 +293,17 @@ impl Files {
                 slot.flag.set(arg & 1 != 0);
                 Ok(0)
             }
-            3 => Ok(slot.open.flags.into()),
+            3 => Ok(slot.open.flags.get().into()),
+            4 | 1031 | 1032 if matches!(slot.open.object, Object::Pipe(_)) => {
+                pipe::control(&slot.open, cmd, arg)
+            }
+            1031 | 1032 => Err(9),
             _ => Err(38),
         }
     }
     fn directory(&self, fd: u32, address: u64, count: u32) -> ResultCode {
         let ofd = &self.slot(fd)?.open;
-        if ofd.flags & O_PATH != 0 {
+        if ofd.flags.get() & O_PATH != 0 {
             return Err(9);
         }
         let Object::Node(dir) = ofd.object else {
@@ -328,6 +341,39 @@ impl Files {
         Ok(done as u64)
     }
 
+    fn stat_at(&self, n: u32, a: [u64; 6]) -> ResultCode {
+        let fd = a[0] as u32;
+        let flags = a[3] as u32;
+        if n == 79 && flags & !0x1900 != 0 {
+            return Err(22);
+        }
+        let output = if n == 79 { a[2] } else { a[1] };
+        if n == 80 && fd == CWD {
+            return Err(9);
+        }
+        if let Some(slot) = self.table.get(&fd) {
+            if let Object::Pipe(end) = &slot.open.object {
+                let mut first = [0];
+                if n == 79 && flags & 0x1000 != 0 {
+                    memory::read(a[1], &mut first)?
+                }
+                if n == 80 || flags & 0x1000 != 0 && first[0] == 0 {
+                    memory::store(output, &end.stat())?;
+                    return Ok(0);
+                }
+            }
+        }
+        let id = if n == 80 {
+            self.base(fd)?
+        } else {
+            self.lookup(fd, a[1], flags & 0x100 == 0, flags & 0x1000 != 0)?
+        };
+        memory::store(
+            output,
+            &stat(id, self.root.node(id), self.root.data(id).len() as u64),
+        )?;
+        Ok(0)
+    }
     fn call(&mut self, n: u32, mut a: [u64; 6]) -> ResultCode {
         let fd = a[0] as u32;
         match n {
@@ -352,10 +398,13 @@ impl Files {
                 Ok(a[1] as u32 as u64)
             }
             25 => self.fcntl(fd, a[1] as u32, a[2] as u32),
-            29 => {
-                self.slot(fd)?;
-                Err(25)
+            29 if matches!(a[1] as u32, 0x5421 | 0x5450 | 0x5451) => {
+                self.slot(fd)?.status_ioctl(a[1] as u32, a[2])
             }
+            29 => match &self.slot(fd)?.open.object {
+                Object::Pipe(end) => end.ioctl(a[1] as u32, a[2]),
+                _ => Err(25),
+            },
             45 | 46 => {
                 let id = if n == 45 {
                     let id = self.lookup(CWD, a[0], true, false)?;
@@ -366,10 +415,10 @@ impl Files {
                     id
                 } else {
                     let slot = self.slot(fd)?;
-                    if slot.open.flags & O_PATH != 0 {
+                    if slot.open.flags.get() & O_PATH != 0 {
                         return Err(9);
                     }
-                    if !matches!(slot.open.flags & 3, 1 | 2) {
+                    if !matches!(slot.open.flags.get() & 3, 1 | 2) {
                         return Err(22);
                     }
                     self.base(fd).map_err(|_| 22u32)?
@@ -391,7 +440,7 @@ impl Files {
             }
             267 => {
                 let slot = self.slot(fd)?;
-                if slot.open.flags & O_PATH != 0 {
+                if slot.open.flags.get() & O_PATH != 0 {
                     return Err(9);
                 }
                 match slot.open.object {
@@ -400,7 +449,7 @@ impl Files {
                 }
             }
             82 | 83 => {
-                if self.slot(fd)?.open.flags & O_PATH != 0 {
+                if self.slot(fd)?.open.flags.get() & O_PATH != 0 {
                     return Err(9);
                 }
                 let id = self.base(fd).map_err(|_| 22u32)?;
@@ -414,13 +463,14 @@ impl Files {
             50 if fd == CWD => Err(9),
             50 => self.change(self.base(fd)?),
             56 => self.open(fd, a),
+            59 => self.pipe(a[0], a[1] as u32),
             57 => self.table.remove(&fd).map(|_| 0).ok_or(9),
             61 => self.directory(fd, a[1], a[2] as u32),
             71 => {
                 let input = &self.slot(a[1] as u32)?.open;
                 let output = &self.slot(fd)?.open;
-                let discard = matches!(output.object,Object::Node(id) if self.root.node(id).kind()==NULL && output.flags&3!=0);
-                if input.flags & (O_PATH | 1) != 0
+                let discard = matches!(output.object,Object::Node(id) if self.root.node(id).kind()==NULL && output.flags.get()&3!=0);
+                if input.flags.get() & (O_PATH | 1) != 0
                     || !discard && !matches!(output.object, Object::Stream(1 | 2))
                 {
                     return Err(9);
@@ -468,34 +518,15 @@ impl Files {
                 memory::store(a[2], &node.data[..len])?;
                 Ok(len as u64)
             }
-            79 | 80 => {
-                let (id, addr) = if n == 79 {
-                    let flags = a[3] as u32;
-                    if flags & !0x1900 != 0 {
-                        return Err(22);
-                    }
-                    (
-                        self.lookup(fd, a[1], flags & 0x100 == 0, flags & 0x1000 != 0)?,
-                        a[2],
-                    )
-                } else {
-                    if fd == CWD {
-                        return Err(9);
-                    }
-                    (self.base(fd)?, a[1])
-                };
-                memory::store(
-                    addr,
-                    &stat(id, self.root.node(id), self.root.data(id).len() as u64),
-                )?;
-                Ok(0)
-            }
+            79 | 80 => self.stat_at(n, a),
+            65 => self.readv(a),
             62..=64 | 66..=68 => {
                 let ofd = &self.table.get(&fd).ok_or(9u32)?.open;
-                if ofd.flags & O_PATH != 0 {
+                if ofd.flags.get() & O_PATH != 0 {
                     return Err(9);
                 }
                 match ofd.object {
+                    Object::Pipe(_) => Err(29),
                     Object::Stream(channel) => {
                         a[0] = channel.into();
                         match n {
@@ -509,7 +540,7 @@ impl Files {
                     Object::Node(id) => {
                         let node = self.root.node(id);
                         if node.kind() == NULL {
-                            return null_io(ofd.flags, n, a);
+                            return null_io(ofd.flags.get(), n, a);
                         }
                         if n == 62 {
                             return ofd
@@ -524,7 +555,7 @@ impl Files {
                                 .map_err(|e| if e == SeekError::NoExtent { 6 } else { 22 });
                         }
                         if matches!(n, 64 | 66 | 68) {
-                            if !matches!(ofd.flags & 3, 1 | 2) {
+                            if !matches!(ofd.flags.get() & 3, 1 | 2) {
                                 return Err(9);
                             }
                             let mut pos = if n == 68 {
@@ -535,7 +566,7 @@ impl Files {
                             if pos > i64::MAX as u64 {
                                 return Err(22);
                             }
-                            if ofd.flags & O_APPEND != 0 {
+                            if ofd.flags.get() & O_APPEND != 0 {
                                 pos = self.root.data(id).len() as u64
                             }
                             write_file(&mut self.root, id, pos, n, a)?;
@@ -547,7 +578,7 @@ impl Files {
                             }
                             return Ok(0);
                         }
-                        if ofd.flags & 1 != 0 {
+                        if ofd.flags.get() & 1 != 0 {
                             return Err(9);
                         }
                         if node.kind() != FILE {
@@ -669,6 +700,7 @@ fn write_file(root: &mut Root, id: usize, pos: u64, n: u32, args: [u64; 6]) -> R
 }
 
 pub enum Outcome {
+    Blocked,
     Ready(ResultCode),
     Submit,
     Wait,
@@ -685,7 +717,7 @@ impl Files {
                 .table
                 .get(&fd)
                 .is_some_and(|s| matches!(s.open.object, Object::Node(_))),
-            62 | 63 | 71 => {
+            62 | 63 | 65 | 71 => {
                 let Some(Resume::Write { open, pos: Some(_) }) = &self.resume else {
                     return false;
                 };
@@ -729,11 +761,11 @@ impl Files {
                 if let Some(pos) = pos {
                     open.pos.borrow_mut().value = pos + n
                 }
-                if open.flags & 0x1000 != 0 {
+                if open.flags.get() & 0x1000 != 0 {
                     let Object::Node(id) = open.object else {
                         unreachable!()
                     };
-                    if let Err(e) = self.root.flush(id, open.flags & 0x100000 == 0) {
+                    if let Err(e) = self.root.flush(id, open.flags.get() & 0x100000 == 0) {
                         return Outcome::Ready(Err(e));
                     }
                     self.resume = Some(Resume::Return(n));
@@ -753,6 +785,12 @@ pub fn call(n: u32, args: [u64; 6]) -> Outcome {
     let busy = files.root.pending();
     if busy && files.conflicts(n, args) {
         return Outcome::Wait;
+    }
+    if let Some(call) = files.begin(n, args) {
+        return match call {
+            Ok(call) => files.drive(call),
+            Err(e) => Outcome::Ready(Err(e)),
+        };
     }
     let result = files.call(n, args);
     if busy && result.is_ok() {
@@ -775,24 +813,7 @@ pub fn complete() -> Outcome {
     FILES.0.borrow_mut().as_mut().unwrap().complete()
 }
 
-pub fn events(fd: i32, requested: u16, eof: bool) -> u16 {
-    if fd < 0 {
-        return 0;
-    }
-    let owner = FILES.0.borrow();
-    let Ok(slot) = owner.as_ref().unwrap().slot(fd as u32) else {
-        return 0x20;
-    };
-    if slot.open.flags & O_PATH != 0 {
-        return 0x20;
-    }
-    match slot.open.object {
-        Object::Stream(0) if eof => 0x10,
-        Object::Stream(0) => requested & 0x41,
-        Object::Stream(_) => requested & 0x104,
-        Object::Node(_) => requested & 0x145,
-    }
-}
+pub use pipe::resume;
 
 // AArch64 Linux struct stat, with stable mount-local inode numbers.
 fn stat(id: usize, node: Node, size: u64) -> [u8; 128] {

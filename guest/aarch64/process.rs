@@ -5,7 +5,9 @@ use super::{memory, schedule, smp};
 use core::convert::Infallible;
 mod signals;
 use signals::Signals;
-pub use signals::{boundary, suspend};
+pub use signals::{
+    boundary, broken_pipe, interruptible, poll_mask, restart, restore_on_return, suspend,
+};
 use trames_execution::Aarch64Abi;
 use trames_kernel::{
     credentials::{

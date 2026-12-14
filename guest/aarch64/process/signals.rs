@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Single-vCPU SIGCHLD delivery. Only the coalesced notice and old
+//! Single-vCPU SIGCHLD and SIGPIPE delivery. Only the coalesced notice and old
 //! suspend mask survive a park. Signal frames live on user stacks.
 use super::*;
 use crate::{schedule::Vectors, Frame};
@@ -9,6 +9,7 @@ use trames_kernel::{
     sync::guest::Gate,
 };
 
+const PIPE: u64 = 1 << 12;
 const CHLD: u64 = 1 << 16;
 type Table = Gate<Active, ActionTable>;
 
@@ -16,6 +17,7 @@ type Table = Gate<Active, ActionTable>;
 pub(super) struct Signals {
     actions: Option<Sighand<Table>>,
     pending: Option<Info>,
+    pipe: Option<Info>,
     suspended: Option<u64>,
     depth: u32,
 }
@@ -43,6 +45,9 @@ impl Signals {
     }
     pub(super) fn action(&mut self, signal: usize, next: Option<Action>) -> Action {
         let prev = self.table().exchange(signal, next, |_| {});
+        if signal == 13 && next.is_some_and(|a| a.handler == 1) {
+            self.pipe = None
+        }
         if signal == 17 && next.is_some_and(|a| a.handler <= 1) {
             self.pending = None
         }
@@ -54,12 +59,36 @@ impl Signals {
         }
     }
     pub(super) fn pending(&self) -> u64 {
-        if self.pending.is_some() {
-            CHLD
-        } else {
-            0
-        }
+        u64::from(self.pending.is_some()) * CHLD | u64::from(self.pipe.is_some()) * PIPE
     }
+}
+
+pub fn broken_pipe() {
+    let sender = schedule::current().tgid;
+    let uid = super::ids()[0];
+    schedule::with_state(|task| {
+        if task.signals.table().get(13).handler != 1 {
+            task.signals.pipe.get_or_insert(Info {
+                sender,
+                uid,
+                ..Default::default()
+            });
+        }
+    })
+}
+
+pub fn restart() -> bool {
+    schedule::with_state(|task| task.signals.table().get(17).flags & 0x10000000 != 0)
+}
+
+pub fn interruptible() -> bool {
+    schedule::with_state(|task| task.ready())
+}
+pub fn poll_mask(mask: u64) -> u64 {
+    schedule::with_state(|task| core::mem::replace(&mut task.mask, mask))
+}
+pub fn restore_on_return(mask: u64) {
+    schedule::with_state(|task| task.signals.suspended = Some(mask))
 }
 
 impl State {
@@ -69,7 +98,7 @@ impl State {
             self.signals.pending.get_or_insert(Info {
                 sender,
                 uid,
-                status: if failure { 11 } else { status.into() },
+                status: status.into(),
                 code: if failure { 2 } else { 1 },
                 ..Default::default()
             });
@@ -79,13 +108,15 @@ impl State {
             self.signals.suspended.is_some() && self.ready(),
         )
     }
-    fn ready(&self) -> bool {
-        self.signals.pending() & !self.mask != 0
-            && self
-                .signals
-                .actions
-                .as_ref()
-                .is_some_and(|a| a.get(17).handler > 1)
+    pub fn ready(&self) -> bool {
+        let ready = self.signals.pending() & !self.mask;
+        ready & PIPE != 0
+            || ready & CHLD != 0
+                && self
+                    .signals
+                    .actions
+                    .as_ref()
+                    .is_some_and(|a| a.get(17).handler > 1)
     }
 }
 
@@ -110,7 +141,7 @@ pub fn suspend(args: [u64; 6]) -> Result<bool, u32> {
     }))
 }
 
-pub fn boundary(frame: &mut Frame, image: *mut Vectors, restore: bool) -> Result<(), ()> {
+pub fn boundary(frame: &mut Frame, image: *mut Vectors, restore: bool) -> Result<(), u8> {
     if !restore && !schedule::with_state(|task| task.ready()) {
         return Ok(());
     }
@@ -118,7 +149,7 @@ pub fn boundary(frame: &mut Frame, image: *mut Vectors, restore: bool) -> Result
 }
 
 #[inline(never)]
-fn transfer(frame: &mut Frame, image: *mut Vectors, restore: bool) -> Result<(), ()> {
+fn transfer(frame: &mut Frame, image: *mut Vectors, restore: bool) -> Result<(), u8> {
     let fp = Vectors::capture(image);
     let mut state = Aarch64State {
         registers: frame.x,
@@ -147,24 +178,34 @@ fn transfer(frame: &mut Frame, image: *mut Vectors, restore: bool) -> Result<(),
                 |at, bytes| User.load(at, bytes),
                 |_| {},
             )
-            .map_err(|_| ())?;
+            .map_err(|_| 11u8)?;
     }
-    if signal.mask & CHLD == 0 {
-        let (pending, suspended) = schedule::with_state(|task| {
-            (task.signals.pending.take(), task.signals.suspended.take())
-        });
-        if let Some(info) = pending {
-            let action = signal.actions.get(17);
-            if action.handler > 1 {
-                let mut encoded = signal
-                    .prepare_sme_restoring(&state, 17, info, action, None, suspended)
-                    .map_err(|_| ())?;
-                // The fixed EL0 trampoline is at 0x1d0000, three MiB
-                // below this layout limit in the common signal ABI.
-                encoded.copy_out(0x4d0000, memory::store).map_err(|_| ())?;
-                encoded.commit(&mut signal, &mut state);
-                signal.actions.accept_handler(17, action);
-            }
+    let selected = schedule::with_state(|task| {
+        let s = &mut task.signals;
+        let (number, info) = if signal.mask & PIPE == 0 && s.pipe.is_some() {
+            (13, s.pipe.take()?)
+        } else if signal.mask & CHLD == 0 {
+            (17, s.pending.take()?)
+        } else {
+            return None;
+        };
+        Some((number, info, s.suspended.take()))
+    });
+    if let Some((number, info, suspended)) = selected {
+        let action = signal.actions.get(number as usize);
+        if number == 13 && action.handler == 0 {
+            return Err(13);
+        }
+        if action.handler > 1 {
+            let mut encoded = signal
+                .prepare_sme_restoring(&state, number, info, action, None, suspended)
+                .map_err(|_| 11u8)?;
+            // Fixed EL0 fallback trampoline is at 0x1d0000.
+            encoded
+                .copy_out(0x4d0000, memory::store)
+                .map_err(|_| 11u8)?;
+            encoded.commit(&mut signal, &mut state);
+            signal.actions.accept_handler(number, action);
         }
     }
     schedule::with_state(|task| {

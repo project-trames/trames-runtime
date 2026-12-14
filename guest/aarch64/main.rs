@@ -117,7 +117,10 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         }
         // A private child's unresolvable EL0 instruction or data
         // abort terminates that child. Keep the parent runnable.
-        0x20 | 0x24 if memory::bank() != 0 => return Action::Fault,
+        0x20 | 0x24 if memory::bank() != 0 => {
+            frame.x[0] = 11;
+            return Action::Fault;
+        }
         _ => {
             // SAFETY: preserve the faulting PC before the terminal MMIO.
             unsafe {
@@ -202,8 +205,9 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         | 50
         | 56
         | 57
-        | 61..=64
-        | 66..=68
+        | 59
+        | 61..=68
+        | 73
         | 71
         | 78..=83
         | 166
@@ -211,6 +215,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
             if exec::enabled() =>
         {
             match files::call(number, args) {
+                files::Outcome::Blocked => return Action::Park,
                 files::Outcome::Ready(result) => result,
                 files::Outcome::Submit => {
                     schedule::park_io(false);
@@ -239,11 +244,6 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         63 => memory::input(args),
         64 => memory::write(args),
         66 => memory::writev(args),
-        73 if exec::enabled() => match memory::poll(args) {
-            Ok(None) => return Action::Park,
-            Ok(Some(value)) => Ok(value),
-            Err(code) => Err(code),
-        },
         93 | 94 if memory::bank() != 0 => return Action::Exit,
         93 if exec::enabled() && schedule::family::has_children() => finish_group(args[0]),
         93 => return Action::Exit,
@@ -263,7 +263,9 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         0,
         result.unwrap_or_else(|e| 0u64.wrapping_sub(u64::from(e))),
     );
-    if number == 135 && exec::enabled() {
+    if exec::enabled()
+        && (number == 135 || matches!(number, 64 | 66 | 71 | 73) && process::interruptible())
+    {
         Action::Deliver
     } else {
         Action::Return

@@ -20,7 +20,8 @@ use trames_kernel::{
 pub mod family;
 #[path = "../common/queue.rs"]
 mod queue;
-use queue::{Departure, Key, Queue, Saved, State, TASKS};
+pub use queue::TASKS;
+use queue::{Departure, Key, Queue, Saved, State};
 
 struct Active(Cell<Key>);
 // SAFETY: indexed by immutable TPIDR_EL1. IRQs remain masked.
@@ -48,6 +49,7 @@ struct Io {
 
 struct Run {
     io: Io,
+    file_waiters: u16,
     alarms: [Option<Alarm>; TASKS],
     queue: Queue,
     sleeping: [bool; 2],
@@ -62,6 +64,7 @@ impl Default for Run {
     fn default() -> Self {
         Self {
             io: Io::default(),
+            file_waiters: 0,
             alarms: [None; TASKS],
             queue: Queue::default(),
             sleeping: [false; 2],
@@ -451,6 +454,7 @@ pub fn expire() -> bool {
             0
         };
         run.alarms[task.slot] = None;
+        run.file_waiters &= !(1 << task.slot);
         run.queue.enqueue(task, State::Sleeping);
         run.queue.results[task.slot] = Some(result);
         ready = true;
@@ -469,6 +473,44 @@ pub fn expire() -> bool {
 
 // Single-CPU boot profile, IRQs masked. No queue lock crosses a
 // doorbell, a cache copy, or a task handoff.
+pub fn slot() -> usize {
+    active().slot
+}
+pub fn park_files() {
+    let bit = 1u16 << slot();
+    let mut owner = smp::lock(&QUEUE);
+    let run = owner.get_or_insert_with(Run::default);
+    assert_eq!(run.file_waiters & bit, 0);
+    run.file_waiters |= bit;
+}
+
+// Single CPU, no IRQ or handoff between subscribing and parking.
+// A timeout and multiple endpoints may all try to wake the same slot.
+pub fn wake_files(mask: u16) {
+    if mask == 0 {
+        return;
+    }
+    let mut owner = smp::lock(&QUEUE);
+    let Some(run) = owner.as_mut() else { return };
+    let mut ready = mask & run.file_waiters;
+    if ready == 0 {
+        return;
+    }
+    run.file_waiters &= !ready;
+    while ready != 0 {
+        let slot = ready.trailing_zeros() as usize;
+        ready &= ready - 1;
+        let tid = run.queue.state[slot].0;
+        run.alarms[slot] = None;
+        run.queue.enqueue(Key { slot, tid }, State::Sleeping);
+    }
+    run.kick();
+    let due = run.next_alarm(0).map_or(0, |a| a.at);
+    drop(owner);
+    irq::task_deadline(due);
+    irq::competing();
+}
+
 pub fn park_io(wait: bool) {
     let key = active();
     let mut owner = smp::lock(&QUEUE);
@@ -497,7 +539,7 @@ pub fn complete_io() -> bool {
             return false;
         }
         Outcome::Ready(value) => value.unwrap_or_else(|e| 0u64.wrapping_sub(e.into())),
-        Outcome::Wait => unreachable!(),
+        Outcome::Wait | Outcome::Blocked => unreachable!(),
     };
     let mut guard = smp::lock(&QUEUE);
     let run = guard.as_mut().unwrap();
@@ -596,14 +638,24 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut Vector
 }
 
 fn signals(frame: &mut Frame, image: *mut Vectors, mut restore: bool) {
-    while super::process::boundary(frame, image, restore).is_err() {
-        // Malformed user signal frames cannot supply EL1 state. The
-        // parent can still observe and reap this child as SIGSEGV.
+    loop {
+        if !super::files::resume(frame) {
+            irq::stop();
+            let parked = save(active(), *frame, image);
+            select(Some(Departure::Park(parked)), false, frame, image);
+            restore = false;
+            continue;
+        }
+        let Err(signal) = super::process::boundary(frame, image, restore) else {
+            return;
+        };
+        // Default fatal action or invalid user signal frame. Retire
+        // just the issuing process, publishing its signal to the parent.
         if memory::bank() == 0 {
-            finish_group(139)
+            finish_group(128 + signal as u64)
         }
         irq::stop();
-        retire(active(), 0, true);
+        retire(active(), signal as u64, true);
         select(None, true, frame, image);
         restore = false;
     }

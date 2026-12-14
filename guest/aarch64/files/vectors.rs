@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Capture vector metadata once. Payload addresses remain user addresses,
+//! resolved against the issuing task when the transfer can make progress.
+use super::{memory, Files, ResultCode};
+use alloc::vec::Vec;
+
+pub(super) const MAX: usize = 0x7ffff000;
+
+pub(super) struct Buffers {
+    single: (u64, usize),
+    parts: Vec<(u64, usize)>,
+    current: usize,
+    pub remaining: usize,
+}
+
+impl Buffers {
+    pub fn import(vector: bool, at: u64, count: u64) -> Result<Self, u32> {
+        if !vector {
+            if count > i64::MAX as u64 {
+                return Err(22);
+            }
+            let remaining = MAX.min(count as usize);
+            return Ok(Self {
+                single: (at, remaining),
+                parts: Vec::new(),
+                current: 0,
+                remaining,
+            });
+        }
+        let n = count as usize;
+        if n > 1024 {
+            return Err(22);
+        }
+        let mut parts = Vec::new();
+        parts.try_reserve_exact(n).map_err(|_| 12u32)?;
+        let mut remaining = 0;
+        for i in 0..n {
+            let mut bytes = [0; 16];
+            memory::read(at.checked_add(i as u64 * 16).ok_or(14u32)?, &mut bytes)?;
+            let base = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+            let len = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+            if len > i64::MAX as u64 {
+                return Err(22);
+            }
+            let len = (len as usize).min(MAX - remaining);
+            if len != 0 {
+                parts.push((base, len));
+                remaining += len
+            }
+        }
+        Ok(Self {
+            single: (0, 0),
+            parts,
+            current: 0,
+            remaining,
+        })
+    }
+
+    // Copy exactly the requested prefix or leave the cursor at the
+    // first fault. A caller must commit at most the successful prefix.
+    pub fn copy(&mut self, write: bool, mut bytes: &mut [u8]) -> Result<(), u32> {
+        while !bytes.is_empty() {
+            let (base, len) = if self.parts.is_empty() {
+                &mut self.single
+            } else {
+                &mut self.parts[self.current]
+            };
+            let n = bytes.len().min(*len).min(4096 - (*base as usize & 4095));
+            if write {
+                memory::read(*base, &mut bytes[..n])?
+            } else {
+                memory::store(*base, &bytes[..n])?
+            }
+            *base += n as u64;
+            *len -= n;
+            self.remaining -= n;
+            if *len == 0 {
+                self.current += 1
+            }
+            bytes = &mut bytes[n..];
+        }
+        Ok(())
+    }
+}
+
+impl Files {
+    // Regular files and boot streams complete reads synchronously.
+    pub(super) fn readv(&mut self, args: [u64; 6]) -> ResultCode {
+        let flags = self.slot(args[0] as u32)?.open.flags.get();
+        if !trames_kernel::files::status::fd_can_read(flags) {
+            return Err(9);
+        }
+        let buffers = Buffers::import(true, args[1], args[2])?;
+        let mut done = 0;
+        for (at, len) in buffers.parts {
+            match self.call(63, [args[0], at, len as u64, 0, 0, 0]) {
+                Err(e) if done == 0 => return Err(e),
+                Err(_) => break,
+                Ok(n) => {
+                    done += n;
+                    if n < len as u64 {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(done)
+    }
+}

@@ -28,7 +28,34 @@ impl Link {
     };
 }
 
+// Optional pre-mapped extension. A bitmap keeps large queues and the
+// immutable root index from fragmenting the resident small-object heap.
+const BLOCK: usize = 65536;
+#[derive(Default)]
+struct Blocks {
+    base: usize,
+    free: u32,
+    all: u32,
+}
+impl Blocks {
+    fn claim(&mut self) -> *mut u8 {
+        if self.free == 0 {
+            return null_mut();
+        }
+        let i = self.free.trailing_zeros();
+        self.free &= !(1 << i);
+        (self.base + i as usize * BLOCK) as *mut u8
+    }
+    fn release(&mut self, addr: usize) {
+        let i = (addr - self.base) / BLOCK;
+        let bit = 1u32 << i;
+        assert!(self.all & bit != 0 && self.free & bit == 0);
+        self.free |= bit;
+    }
+}
+
 struct Buddy {
+    blocks: Blocks,
     heads: [u16; TOP + 1],
     links: [Link; COUNT],
     used: usize,
@@ -40,6 +67,11 @@ struct Buddy {
 impl Buddy {
     const fn new() -> Self {
         let mut heap = Self {
+            blocks: Blocks {
+                base: 0,
+                free: 0,
+                all: 0,
+            },
             heads: [END; TOP + 1],
             links: [Link::INACTIVE; COUNT],
             used: 0,
@@ -118,7 +150,10 @@ impl Buddy {
     }
 
     fn empty(&self) -> bool {
-        self.heads[TOP] == 0 && self.used == 0 && self.requests == self.releases
+        self.blocks.free == self.blocks.all
+            && self.heads[TOP] == 0
+            && self.used == 0
+            && self.requests == self.releases
     }
 }
 
@@ -155,6 +190,19 @@ unsafe impl GlobalAlloc for Arena {
         check_gate();
         // SAFETY: exclusive CPU ownership, no live borrow of the backing.
         let state = unsafe { &mut *self.state.get() };
+        if state.blocks.all != 0
+            && layout.size() > BLOCK / 2
+            && layout.size() <= BLOCK
+            && layout.align() <= BLOCK
+        {
+            let p = state.blocks.claim();
+            if !p.is_null() {
+                state.used += BLOCK;
+                state.peak = state.peak.max(state.used);
+                state.requests += 1;
+            }
+            return p;
+        }
         match state.claim(layout) {
             // SAFETY: offset designates a newly reserved block in bytes.
             Some(offset) => unsafe { self.base().add(offset) },
@@ -166,13 +214,37 @@ unsafe impl GlobalAlloc for Arena {
         #[cfg(not(test))]
         check_gate();
         // SAFETY: GlobalAlloc requires the original live pointer and layout.
-        unsafe { (*self.state.get()).release(ptr as usize - self.base() as usize, layout) }
+        let state = unsafe { &mut *self.state.get() };
+        if (ptr as usize).wrapping_sub(self.base() as usize) < CAPACITY {
+            state.release(ptr as usize - self.base() as usize, layout)
+        } else {
+            state.blocks.release(ptr as usize);
+            state.used -= BLOCK;
+            state.releases += 1;
+        }
     }
 }
 
 #[cfg(not(test))]
 #[global_allocator]
 static HEAP: Arena = Arena::new();
+
+/// SAFETY: the boot CPU donates this exclusive, aligned supervisor
+/// range for the rest of the VM lifetime, before any allocation.
+#[cfg(all(target_arch = "aarch64", not(test)))]
+pub unsafe fn extend(base: usize, end: usize) {
+    assert!(base != 0 && base.is_multiple_of(BLOCK) && end > base && end.is_multiple_of(BLOCK));
+    let n = (end - base) / BLOCK;
+    assert!(n <= 32);
+    let all = u32::MAX >> (32 - n);
+    let state = unsafe { &mut *HEAP.state.get() };
+    assert!(state.empty() && state.blocks.all == 0);
+    state.blocks = Blocks {
+        base,
+        all,
+        free: all,
+    };
+}
 
 #[cfg(not(test))]
 fn check_gate() {
@@ -201,6 +273,20 @@ pub fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn large_blocks_reuse_freed_slots() {
+        let mut blocks = Blocks {
+            base: BLOCK,
+            free: 7,
+            all: 7,
+        };
+        assert_eq!(blocks.claim() as usize, BLOCK);
+        let second = blocks.claim();
+        assert_eq!(blocks.claim() as usize, 3 * BLOCK);
+        assert!(blocks.claim().is_null());
+        blocks.release(second as usize);
+        assert_eq!(blocks.claim(), second);
+    }
     #[test]
     fn exhaust_fragment_and_coalesce() {
         let mut heap = Buddy::new();

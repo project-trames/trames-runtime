@@ -22,7 +22,9 @@ pub(super) fn init() {
             ((0x3000 as *mut u64).add((addr >> 21) as usize))
                 .write_volatile(addr | PXN | UXN | 0x701);
         }
-        asm!("dsb ishst", "isb", options(nostack))
+        asm!("dsb ishst", "isb", options(nostack));
+        // Child L3s and stacks end below this exclusive supervisor range.
+        crate::arena::extend(TABLES as usize + BANKS * STACK_SIZE, 28 << 20);
     }
 }
 

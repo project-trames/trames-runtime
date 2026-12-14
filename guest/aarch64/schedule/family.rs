@@ -155,7 +155,7 @@ pub(super) fn exit(task: Key, status: u64, failure: bool) {
                 .notice(task.tid, child.uid, status as u8, failure);
             child.record.finish(
                 if failure {
-                    11
+                    status as i32
                 } else {
                     ((status & 255) as i32) << 8
                 },
@@ -163,6 +163,15 @@ pub(super) fn exit(task: Key, status: u64, failure: bool) {
             );
             if wake {
                 wake_parent(parent)
+            } else if SLOTS[parent.slot]
+                .0
+                .borrow()
+                .state
+                .as_ref()
+                .unwrap()
+                .ready()
+            {
+                wake_files(1 << parent.slot)
             }
 
             if child.record.reaped {
