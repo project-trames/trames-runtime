@@ -4,6 +4,16 @@
 .intel_syntax noprefix
 .global _start
 _start:
+    fxsave64 [rsp - 1024]
+    cmp word ptr [rsp - 1024], 0x37f
+    jne fail
+    cmp dword ptr [rsp - 1024 + 24], 0x1f80
+    jne fail
+    lea rdi, [rsp - 1024 + 160]
+    xor eax, eax
+    mov ecx, 32
+    repe scasq
+    jne fail
     mov ax, cs
     and eax, 3
     cmp eax, 3
@@ -13,6 +23,31 @@ _start:
     mov fs:[0], rax
     cmp eax, 1
     jne 1f
+    cmp qword ptr [rsp], 1
+    jne fail
+    mov rax, [rsp + 8]
+    cmp dword ptr [rax], 0x696e692f
+    jne fail
+    cmp word ptr [rax + 4], 0x74
+    jne fail
+    cmp qword ptr [rsp + 40], 0x180040
+    jne fail
+    cmp qword ptr [rsp + 56], 56
+    jne fail
+    cmp qword ptr [rsp + 72], 2
+    jne fail
+    cmp qword ptr [rsp + 88], 4096
+    jne fail
+    lea rax, [rip + _start]
+    cmp [rsp + 104], rax
+    jne fail
+    cmp qword ptr [rip + initialized], 0x1234
+    jne fail
+    cmp qword ptr [rip + zeroed], 0
+    jne fail
+    cmp qword ptr [rip + zeroed + 8184], 0
+    jne fail
+    mov qword ptr [rip + zeroed], 1
     call timings
 1:
     mov rbp, rsp
@@ -22,7 +57,7 @@ _start:
     je second
     cmp qword ptr fs:[0], 1
     jne fail
-    cmp rsp, 0x1f0000
+    cmp rsp, 0x1eff00
     jne fail
     fld1
     fldcw [rip + cw]
@@ -304,3 +339,9 @@ timings:
     stamp
     mov [0x190008], rax
     ret
+.data
+initialized:
+    .quad 0x1234
+.bss
+zeroed:
+    .zero 8192

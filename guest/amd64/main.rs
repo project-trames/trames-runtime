@@ -17,16 +17,19 @@ extern crate alloc;
 #[path = "../../tests/abi/kernel-link/src/arena.rs"]
 mod arena;
 mod futex;
+mod image;
 mod schedule;
 use schedule::Action;
 
 global_asm!(
+    ".set initial_sp, {initial_sp}",
     ".set kernel_simd, {enabled}",
     ".set lose_xmm14, {negative}",
     ".set overflow_probe, {overflow}",
     include_str!("entry.S"),
     overflow = const cfg!(overflow_probe) as u8,
     negative = const cfg!(lose_xmm14) as u8,
+    initial_sp = const image::SP,
     enabled = const cfg!(kernel_simd) as u8,
 );
 

@@ -13,10 +13,22 @@ pub type LoadedElf = LoadedElfFor<Aarch64Abi>;
 pub const INTERPRETER_BASE: u64 = 0x7000_0000_0000;
 use trames_memory::{MappingFileInfo, Memory, MemoryError, Permissions, PAGE_SIZE};
 
-const EH_SIZE: usize = 64;
-const PH_SIZE: usize = 56;
-/// Bounded input for large unmodified Go executables, including dockerd.
-pub const MAX_ELF_SIZE: usize = 256 * 1024 * 1024;
+pub use trames_execution::elf::MAX_ELF_SIZE;
+use trames_execution::elf::{Error as PlanError, Header, Segment};
+#[cfg(test)]
+use trames_execution::elf::{EH_SIZE, PH_SIZE};
+const _: () = assert!(PAGE_SIZE == trames_execution::elf::PAGE_SIZE);
+
+impl From<PlanError> for ElfError {
+    fn from(error: PlanError) -> Self {
+        match error {
+            PlanError::Invalid(s) => Self::Invalid(s),
+            PlanError::Unsupported(s) => Self::Unsupported(s),
+            PlanError::SegmentMapping(s) => Self::SegmentMapping(s),
+            PlanError::Interpreter(n) => Self::Interpreter(n),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum ElfError {
@@ -63,38 +75,6 @@ pub struct LoadedElfFor<A: GuestAbi> {
 }
 #[cfg(test)]
 mod load_tests;
-
-#[derive(Debug)]
-struct Segment {
-    offset: usize,
-    filesz: usize,
-    memsz: u64,
-    permissions: Permissions,
-    base: u64,
-    size: u64,
-}
-
-fn u16_at(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes(
-        bytes[offset..offset + 2]
-            .try_into()
-            .expect("validated header"),
-    )
-}
-fn u32_at(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(
-        bytes[offset..offset + 4]
-            .try_into()
-            .expect("validated header"),
-    )
-}
-fn u64_at(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(
-        bytes[offset..offset + 8]
-            .try_into()
-            .expect("validated header"),
-    )
-}
 
 pub fn load(bytes: &[u8], memory_limit: usize) -> Result<LoadedElf, ElfError> {
     load_for::<Aarch64Abi>(bytes, memory_limit)
@@ -160,7 +140,7 @@ pub fn load_with_files_for_va_limit<A: GuestAbi>(
     mut resolve: impl FnMut(&[u8]) -> Result<(Vec<u8>, Option<MappingFileInfo>), ElfError>,
     va_limit: u64,
 ) -> Result<LoadedElfFor<A>, ElfError> {
-    let header = Header::parse::<A>(bytes, 0x4000_0000)?;
+    let header = Header::<A>::parse(bytes, 0x4000_0000)?;
     // Linux opens and validates PT_INTERP before begin_new_exec. A missing
     // loader must still return ENOENT even if a later PT_LOAD cannot map.
     let interpreter = header.interpreter.map(&mut resolve).transpose()?;
@@ -196,7 +176,7 @@ pub fn load_with_files_for_va_limit<A: GuestAbi>(
 /// Validate the original header and identify an input which must be accepted
 /// before segment mappings start. Shared with the synchronous loader's parser.
 pub fn interpreter_for<A: GuestAbi>(bytes: &[u8]) -> Result<Option<&[u8]>, ElfError> {
-    Ok(Header::parse::<A>(bytes, 0x4000_0000)?.interpreter)
+    Ok(Header::<A>::parse(bytes, 0x4000_0000)?.interpreter)
 }
 struct Image {
     entry: u64,
@@ -204,87 +184,6 @@ struct Image {
     phnum: u16,
     bias: u64,
     executable: trames_memory::ExecutableRanges,
-}
-struct Header<'a> {
-    bias: u64,
-    phoff: usize,
-    phend: usize,
-    phnum: u16,
-    interpreter: Option<&'a [u8]>,
-}
-impl<'a> Header<'a> {
-    fn parse<A: GuestAbi>(bytes: &'a [u8], dynamic_bias: u64) -> Result<Self, ElfError> {
-        use ElfError::{Invalid, Unsupported};
-        if bytes.len() < EH_SIZE || bytes.len() > MAX_ELF_SIZE {
-            return Err(Invalid("file size"));
-        }
-        if &bytes[..4] != b"\x7fELF" {
-            return Err(Invalid("magic"));
-        }
-        if bytes[4] != 2 || bytes[5] != 1 || bytes[6] != 1 {
-            return Err(Unsupported("requires ELF64 little-endian version 1"));
-        }
-        let bias = match u16_at(bytes, 16) {
-            2 => 0,
-            3 => dynamic_bias,
-            _ => return Err(Unsupported("requires ET_EXEC or ET_DYN")),
-        };
-        if u16_at(bytes, 18) != A::ELF_MACHINE {
-            return Err(Unsupported("machine does not match selected guest ABI"));
-        }
-        if u32_at(bytes, 20) != 1 {
-            return Err(Invalid("header version"));
-        }
-        if u32_at(bytes, 48) != 0 {
-            return Err(Invalid("e_flags must be zero"));
-        }
-        let phoff =
-            usize::try_from(u64_at(bytes, 32)).map_err(|_| Invalid("program header offset"))?;
-        let phnum = u16_at(bytes, 56);
-        if u16_at(bytes, 54) != PH_SIZE as u16 || phnum == 0 || phnum > 1024 || phoff < EH_SIZE {
-            return Err(Invalid("program header table"));
-        }
-        let phend = phoff
-            .checked_add(phnum as usize * PH_SIZE)
-            .filter(|&end| end <= bytes.len())
-            .ok_or(Invalid("truncated program headers"))?;
-        let mut interpreter = None;
-        for pos in (phoff..phend).step_by(PH_SIZE) {
-            if u32_at(bytes, pos) != 3 {
-                continue;
-            }
-            if interpreter.is_some() {
-                return Err(Invalid("duplicate PT_INTERP"));
-            }
-            let offset = usize::try_from(u64_at(bytes, pos + 8))
-                .map_err(|_| Invalid("interpreter offset"))?;
-            let size = usize::try_from(u64_at(bytes, pos + 32))
-                .map_err(|_| Invalid("interpreter size"))?;
-            let end = offset
-                .checked_add(size)
-                .filter(|&e| e <= bytes.len())
-                .ok_or(Invalid("interpreter range"))?;
-            if !(2..=4096).contains(&size) {
-                return Err(Invalid("interpreter size"));
-            }
-            let path = &bytes[offset..end];
-            if path[size - 1] != 0 {
-                return Err(Invalid("interpreter path"));
-            }
-            let name = path.split(|&c| c == 0).next().unwrap();
-            if name.is_empty() {
-                return Err(ElfError::Interpreter(13));
-            }
-            interpreter = Some(name);
-        }
-        Ok(Self {
-            bias,
-            phoff,
-            phend,
-            phnum,
-            interpreter,
-        })
-    }
 }
 struct ImageWork<A: GuestAbi> {
     abi: PhantomData<A>,
@@ -299,103 +198,19 @@ struct ImageWork<A: GuestAbi> {
     phend: usize,
 }
 impl<A: GuestAbi> ImageWork<A> {
-    fn new(bytes: &[u8], memory: &Memory, header: Header<'_>) -> Result<Self, ElfError> {
-        use ElfError::{Invalid, SegmentMapping};
-        let Header {
+    fn new(memory: &Memory, header: Header<'_, A>) -> Result<Self, ElfError> {
+        use ElfError::SegmentMapping;
+        let mut segments = Vec::new();
+        let trames_execution::elf::Layout {
+            entry,
+            code,
+            data,
+            end,
             bias,
             phoff,
             phend,
             phnum,
-            interpreter,
-        } = header;
-        let entry = u64_at(bytes, 24)
-            .checked_add(bias)
-            .ok_or(SegmentMapping("entry overflow"))?;
-        let mut segments = Vec::new();
-        let mut code = (u64::MAX, 0u64);
-        let mut data = (0u64, 0u64);
-        for pos in (phoff..phend).step_by(PH_SIZE) {
-            if u32_at(bytes, pos) != 1 {
-                continue;
-            }
-            let flags = u32_at(bytes, pos + 4);
-            if flags & !7 != 0 {
-                return Err(Invalid("PT_LOAD flags"));
-            }
-            let offset =
-                usize::try_from(u64_at(bytes, pos + 8)).map_err(|_| Invalid("segment offset"))?;
-            let address = u64_at(bytes, pos + 16)
-                .checked_add(bias)
-                .ok_or(SegmentMapping("segment bias overflow"))?;
-            let filesz =
-                usize::try_from(u64_at(bytes, pos + 32)).map_err(|_| Invalid("segment size"))?;
-            let memsz = u64_at(bytes, pos + 40);
-            let align = u64_at(bytes, pos + 48);
-            if filesz as u64 > memsz {
-                return Err(SegmentMapping("p_filesz exceeds p_memsz"));
-            }
-            if filesz != 0
-                && offset
-                    .checked_add(filesz)
-                    .is_none_or(|end| end > bytes.len().next_multiple_of(PAGE_SIZE as usize))
-            {
-                return Err(Invalid("segment outside file"));
-            }
-            if filesz != 0 && address % PAGE_SIZE != offset as u64 % PAGE_SIZE {
-                return Err(SegmentMapping("segment page offset"));
-            }
-            if align > 1 && (!align.is_power_of_two() || address % align != offset as u64 % align) {
-                return Err(Invalid("segment alignment"));
-            }
-            let end = address
-                .checked_add(memsz)
-                .filter(|&end| address < A::ADDRESS_LIMIT && end <= A::ADDRESS_LIMIT)
-                .ok_or(SegmentMapping("segment address range"))?;
-            // Linux binfmt_elf records file-backed ends, excluding the BSS tail.
-            let file_end = address + filesz as u64;
-            code.0 = code.0.min(address);
-            if flags & 1 != 0 {
-                code.1 = code.1.max(file_end);
-            }
-            data.0 = data.0.max(address);
-            data.1 = data.1.max(file_end);
-            if memsz == 0 {
-                continue;
-            }
-            let base = address & !(PAGE_SIZE - 1);
-            let page_end = end
-                .checked_add(PAGE_SIZE - 1)
-                .ok_or(SegmentMapping("page range"))?
-                & !(PAGE_SIZE - 1);
-            let permissions = Permissions {
-                read: flags & 4 != 0,
-                write: flags & 2 != 0,
-                execute: flags & 1 != 0,
-            };
-            segments.push(Segment {
-                offset,
-                filesz,
-                memsz,
-                permissions,
-                base,
-                size: page_end - base,
-            });
-        }
-        // PT_INTERP supplies the first instruction. The main entry is AT_ENTRY
-        // data for that loader, including executables with no main entry point.
-        if interpreter.is_none()
-            && (!entry.is_multiple_of(A::INSTRUCTION_ALIGNMENT)
-                || !segments
-                    .iter()
-                    .any(|s| s.permissions.execute && (s.base..s.base + s.size).contains(&entry)))
-        {
-            return Err(Invalid("entry is not aligned inside an executable mapping"));
-        }
-        let end = segments
-            .iter()
-            .map(|s| s.base + s.size)
-            .max()
-            .ok_or(Invalid("no load segments"))?;
+        } = header.plan(|segment| segments.push(segment))?;
         // A fixed segment in a single image may replace an earlier segment.
         // A separately placed PIE interpreter must not replace the main image.
         if bias != 0 && segments.iter().any(|s| !memory.is_free(s.base, s.size)) {
@@ -449,17 +264,8 @@ impl<A: GuestAbi> ImageWork<A> {
             }
             let mut file_pages = 0;
             if s.filesz != 0 {
-                // mmap exposes the prefix of the first file page and the last
-                // page up to EOF. BSS starts exactly at p_filesz when present.
-                let start = s.offset & !(PAGE_SIZE as usize - 1);
-                let file_end = s.offset + s.filesz;
-                let end = if s.memsz == s.filesz as u64 {
-                    file_end.next_multiple_of(PAGE_SIZE as usize)
-                } else {
-                    file_end
-                }
-                .min(bytes.len());
-                file_pages = (file_end.next_multiple_of(PAGE_SIZE as usize) - start) as u64;
+                let (start, end, pages) = s.file_range(bytes.len());
+                file_pages = pages;
                 if !self.recorded {
                     if let Some(file) = file {
                         memory.record_image_file(s.base, file_pages, start as u64, file.clone());
@@ -484,17 +290,7 @@ impl<A: GuestAbi> ImageWork<A> {
                     }
                 }
             }
-            // Linux allocates complete anonymous BSS pages with brk semantics.
-            // The partial BSS tail inside a file page keeps the segment protection.
-            let permissions = Permissions {
-                read: s.permissions.read
-                    || A::ELF_IMPLICIT_READ && (s.permissions.write || s.permissions.execute),
-                ..s.permissions
-            };
-            let anonymous = Permissions {
-                execute: s.permissions.execute,
-                ..Permissions::RW
-            };
+            let (permissions, anonymous) = s.protections::<A>();
             if file_pages == s.size || anonymous == permissions {
                 if self.protected == 0 {
                     memory.protect(s.base, s.size, permissions)?;

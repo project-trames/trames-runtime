@@ -38,7 +38,7 @@ impl<A: GuestAbi> LoaderFor<A> {
     ) -> Result<Self, ElfError> {
         let mut memory = Memory::new(memory_limit);
         memory.set_va_limit(va_limit)?;
-        let header = Header::parse::<A>(&bytes, 0x4000_0000)?;
+        let header = Header::<A>::parse(&bytes, 0x4000_0000)?;
         if header.interpreter.is_some() != interpreter.is_some() {
             return Err(ElfError::Interpreter(2));
         }
@@ -46,7 +46,7 @@ impl<A: GuestAbi> LoaderFor<A> {
         if let Some((bytes, _)) = &interpreter {
             loader_header::<A>(bytes, INTERPRETER_BASE.min(va_limit / 2))?;
         }
-        let work = Some(ImageWork::<A>::new(&bytes, &memory, header)?);
+        let work = Some(ImageWork::<A>::new(&memory, header)?);
         Ok(Self {
             abi: PhantomData,
             bytes,
@@ -88,7 +88,6 @@ impl<A: GuestAbi> LoaderFor<A> {
             let memory = self.memory.as_mut().unwrap();
             if self.work.is_none() {
                 self.work = Some(ImageWork::<A>::new(
-                    bytes,
                     memory,
                     loader_header::<A>(bytes, INTERPRETER_BASE.min(memory.va_limit() / 2))?,
                 )?);
@@ -126,8 +125,8 @@ impl<A: GuestAbi> LoaderFor<A> {
         }))
     }
 }
-fn loader_header<A: GuestAbi>(bytes: &[u8], base: u64) -> Result<Header<'_>, ElfError> {
-    let header = Header::parse::<A>(bytes, base).map_err(|error| match error {
+fn loader_header<A: GuestAbi>(bytes: &[u8], base: u64) -> Result<Header<'_, A>, ElfError> {
+    let header = Header::<A>::parse(bytes, base).map_err(|error| match ElfError::from(error) {
         ElfError::Invalid(_) | ElfError::Unsupported(_) => ElfError::Interpreter(80),
         error => error,
     })?;

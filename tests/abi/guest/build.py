@@ -42,24 +42,32 @@ def pack(kernel, user):
     map_pages(0x1c0000, 0x1d0000, NX | 6)
     map_pages(0x1e0000, 0x1f0000, NX | 6)
     # 0x1a0000 is reserved, zero-filled, and initially non-present.
-    for elf, start, end, access in [(kernel, 0x10000, 0xef000, 0),
-                                    (user, 0x180000, 0x190000, 4)]:
-        inspect_elf(elf, 'x86_64')
-        data = elf.read_bytes()
-        entry, ph = struct.unpack_from('<QQ', data, 24)
-        stride, count = struct.unpack_from('<HH', data, 54)
-        if entry != start:
-            raise ValueError(f'unexpected entry {entry:#x}')
-        for i in range(count):
-            kind, flags, off, va, _, size, mem = struct.unpack_from(
-                '<IIQQQQQ', data, ph + i * stride)
-            if kind != 1 or not mem:
-                continue
-            if not (start <= va < va + mem <= end and size <= mem and
-                    off + size <= len(data) and flags in (4, 5, 6)):
-                raise ValueError(f'unexpected segment {va:#x} size {mem:#x}')
-            map_pages(va & -PAGE, va + mem, access | (flags & 2) | (0 if flags & 1 else NX))
-            ram[va:va + size] = data[off:off + size]
+    data = user.read_bytes()
+    if len(data) > 0x50000:
+        raise ValueError('user ELF exceeds the boot file window')
+    put(0x11f000, len(data))
+    ram[0x120000:0x120000 + len(data)] = data
+    map_pages(0x11f000, 0x170000, NX)
+    # Poison the private backing. Guest must clear BSS and publish user PTEs.
+    ram[0x180000:0x190000] = bytes([0xcc]) * 0x10000
+    map_pages(0x180000, 0x190000, NX | 2)
+    elf, start, end = kernel, 0x10000, 0xef000
+    inspect_elf(elf, 'x86_64')
+    data = elf.read_bytes()
+    entry, ph = struct.unpack_from('<QQ', data, 24)
+    stride, count = struct.unpack_from('<HH', data, 54)
+    if entry != start:
+        raise ValueError(f'unexpected entry {entry:#x}')
+    for i in range(count):
+        kind, flags, off, va, _, size, mem = struct.unpack_from(
+            '<IIQQQQQ', data, ph + i * stride)
+        if kind != 1 or not mem:
+            continue
+        if not (start <= va < va + mem <= end and size <= mem and
+                off + size <= len(data) and flags in (4, 5, 6)):
+            raise ValueError(f'unexpected segment {va:#x} size {mem:#x}')
+        map_pages(va & -PAGE, va + mem, (flags & 2) | (0 if flags & 1 else NX))
+        ram[va:va + size] = data[off:off + size]
     return ram
 
 

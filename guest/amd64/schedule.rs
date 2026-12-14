@@ -49,7 +49,7 @@ impl Context {
         Self {
             tid: 2,
             frame: Frame {
-                rip: 0x180000,
+                rip: super::image::ENTRY.load(Relaxed),
                 cs: 35,
                 flags: 0x202,
                 rsp: 0x1d0000,

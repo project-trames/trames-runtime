@@ -59,12 +59,38 @@ _start:
     mov ax, 27
     mov ds, ax
     mov es, ax
+    call initial_fp
+    call load_user
+    call initial_fp
+    // Preserve only the validated entry. The next user task gets its own
+    // initial FP state on the normal task handoff path.
     push 27
-    push 0x1f0000
+    push initial_sp
     push 0x202
     push 35
-    push 0x180000
+    push rax
+    xor eax, eax
+    xor ebx, ebx
+    xor ecx, ecx
+    xor edx, edx
+    xor esi, esi
+    xor edi, edi
+    xor ebp, ebp
+    xor r8d, r8d
+    xor r9d, r9d
+    xor r10d, r10d
+    xor r11d, r11d
+    xor r12d, r12d
+    xor r13d, r13d
+    xor r14d, r14d
+    xor r15d, r15d
     iretq
+
+// Boot Rust can use SIMD in B. Install the architectural initial state
+// both before calling it and before starting the first thread.
+initial_fp:
+    fxrstor64 [rip + clean_fp]
+    ret
 
 .macro save
     push rax
@@ -276,3 +302,11 @@ idt:
 idtr:
     .short 4095
     .quad idt
+
+.section .rodata,"a"
+.balign 16
+clean_fp:
+    .short 0x37f
+    .zero 22
+    .long 0x1f80, 0xffff
+    .zero 480

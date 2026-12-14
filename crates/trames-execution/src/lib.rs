@@ -5,6 +5,7 @@
 /// Native run admission and interruption reasons shared by hardware transports.
 pub mod run_request;
 
+pub mod elf;
 /// Page access and translation rights shared by the kernel and execution engines.
 pub mod memory;
 mod syscall;
