@@ -19,32 +19,32 @@ use trames_kernel::sync::guest::{Guard, SpinLock};
 const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
 const ZERO: u64 = 0x8000;
-const FRAME: u64 = 0x1fff000;
+const FRAME: u64 = 0xfffff000;
 const USER: u64 = 64;
 const RO: u64 = 128;
 const SLOTS: usize = COUNT / FRAMES;
 static POOL: Extents<SLOTS> = Extents::new();
 mod console;
+pub mod entropy;
 mod extent;
 pub use console::{eof, input, send, write, writev};
 pub(super) use extent::{expire, recall};
 struct Space {
     loans: extent::Loans,
-    heap: u64,
-    current: u64,
     input: core::ops::Range<usize>,
     mapped: [bool; COUNT],
     rights: [Permissions; COUNT],
     frame: [u64; COUNT],
 }
 mod address;
-pub use address::{activate, bank, fork, replace, BANKS};
-use address::{fresh, owner, table};
+
+pub use address::{activate, bank, fork, install, owner_id, replace, BANKS, STACK_SIZE};
+fn owner() -> &'static SpinLock<Space> {
+    &SPACE
+}
 
 const EMPTY: Space = Space {
     loans: extent::Loans::EMPTY,
-    heap: 0,
-    current: 0,
     input: 0..0,
     mapped: [false; COUNT],
     rights: [Permissions::NONE; COUNT],
@@ -72,8 +72,11 @@ pub fn user_page(frame: u64, p: Permissions) -> u64 {
 }
 
 fn leaf(va: u64) -> *mut u64 {
+    if address::contains(va) {
+        return address::entry(va);
+    }
     assert!(va < END);
-    let table = if va < BASE { 0x4000 } else { table(bank()) };
+    let table = if va < BASE { 0x4000 } else { 0x7000 };
     (table + ((va >> 12) & 511) * 8) as *mut u64
 }
 
@@ -111,7 +114,7 @@ pub fn publish(va: u64, next: u64) {
         if old == next {
             return;
         }
-        if next != 0 && next & UXN == 0 {
+        if next != 0 && next & UXN == 0 && next & FRAME != ZERO {
             clean_code(next & FRAME);
             sync_code();
         }
@@ -150,9 +153,11 @@ impl Space {
             return true;
         }
         let frame = if access == Access::Write {
-            let Some((frame, alias)) = fresh(i) else {
+            let Some(index) = POOL.take() else {
                 return false;
             };
+            let off = index as u64 * PAGE_SIZE;
+            let (frame, alias) = (BASE + off, END + off);
             // SAFETY: private, unpublished frame in the EL1-only direct map.
             unsafe { (alias as *mut u8).write_bytes(0, PAGE_SIZE as usize) }
             frame
@@ -164,36 +169,6 @@ impl Space {
     }
 }
 
-// Boot owns the fixed pool. Fill the frame through its private alias
-// before publishing the final rights, including for executable pages.
-pub fn install(va: u64, rights: Permissions, bytes: &[u8]) {
-    assert!(va.is_multiple_of(PAGE_SIZE) && bytes.len() <= PAGE_SIZE as usize);
-    let i = window::start(va, PAGE_SIZE).unwrap();
-    let (frame, alias) = fresh(i).unwrap();
-    // SAFETY: the reserved frame cannot alias the input or be accessed
-    // by a task before init_program completes.
-    unsafe {
-        let dst = alias as *mut u8;
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
-        dst.add(bytes.len())
-            .write_bytes(0, PAGE_SIZE as usize - bytes.len());
-    }
-    if rights.execute {
-        clean_code(frame);
-    }
-    let mut space = smp::lock(owner());
-    assert!(!space.mapped[i]);
-    space.mapped[i] = true;
-    space.frame[i] = frame;
-    space.rights[i] = rights;
-    // SAFETY: the launch window is initially empty, no EL0 has run
-    // and there is no peer. Publish all fresh leaves in one batch.
-    unsafe {
-        assert_eq!(leaf(va).read_volatile(), 0);
-        leaf(va).write_volatile(user_page(frame, rights));
-    }
-}
-
 pub fn init_program(base: u64) {
     sync_code();
     // SAFETY: read-only byte count for the fixed boot input window.
@@ -201,40 +176,19 @@ pub fn init_program(base: u64) {
     if size > 65536 {
         super::finish(0xe019);
     }
-    let mut space = smp::lock(owner());
-    space.heap = base;
-    space.current = base;
-    space.input = 0..size;
+    address::init_heap(base);
+    smp::lock(owner()).input = 0..size;
 }
-
 pub fn brk(address: u64) -> Result<u64, u32> {
-    let mut space = smp::lock(owner());
-    if space.heap == 0 {
+    if !crate::exec::enabled() {
         return Err(38);
     }
-    if !(space.heap..=END).contains(&address) {
-        return Ok(space.current);
-    }
-    let index = |at: u64| (at - BASE).div_ceil(PAGE_SIZE) as usize;
-    let old = index(space.current);
-    let new = index(address);
-    if new > old && space.mapped[old..new].contains(&true) {
-        return Ok(space.current);
-    }
-    for i in old..new {
-        space.mapped[i] = true;
-        space.update(i, Permissions::RW, 0);
-    }
-    for i in new..old {
-        space.mapped[i] = false;
-        space.update(i, Permissions::NONE, 0);
-    }
-    space.current = address;
-    extent::trim(space);
-    Ok(address)
+    address::brk(address)
 }
-
 pub fn mapping(number: u32, args: [u64; 6]) -> Result<u64, u32> {
+    if crate::exec::enabled() {
+        return address::mapping(number, args);
+    }
     let mut space = smp::lock(owner());
     if number == 222 {
         let (range, p) = window::place::<Aarch64Abi>(&space.mapped, args)?;
@@ -263,20 +217,29 @@ pub fn mapping(number: u32, args: [u64; 6]) -> Result<u64, u32> {
     Ok(0)
 }
 
-pub fn fault(va: u64, esr: u64) -> bool {
-    let Some(i) = window::start(va, 1) else {
-        return false;
-    };
-    let access = if esr >> 26 == 0x20 {
+fn fault_access(esr: u64) -> Access {
+    if esr >> 26 == 0x20 {
         Access::Execute
     } else if esr & 64 != 0 {
         Access::Write
     } else {
         Access::Read
-    };
+    }
+}
+pub fn fault_signal(va: u64, esr: u64) -> (u32, i32) {
+    address::fault_signal(va, fault_access(esr))
+}
+pub fn fault(va: u64, esr: u64) -> bool {
+    let access = fault_access(esr);
     if !matches!(esr & 63, 7 | 15) {
         return false;
     }
+    if crate::exec::enabled() {
+        return address::contains(va) && address::admit(va, access);
+    }
+    let Some(i) = window::start(va, 1) else {
+        return false;
+    };
     #[cfg(not(pause_probe))]
     let space = smp::lock(owner());
     #[cfg(pause_probe)]
@@ -303,6 +266,9 @@ fn pin_page(
     at: u64,
     access: Access,
 ) -> Option<Guard<'static, Space>> {
+    if crate::exec::enabled() && address::contains(at) {
+        return address::admit(at, access).then_some(space);
+    }
     if at >= END {
         return None;
     }
@@ -348,6 +314,10 @@ pub fn store(va: u64, bytes: &[u8]) -> Result<(), u32> {
 
 // Resolve zero-page promotion before taking a wait bucket.
 fn word(space: &mut Space, va: u64, write: bool) -> Option<*mut u32> {
+    if va & 3 == 0 && crate::exec::enabled() && address::contains(va) {
+        let access = if write { Access::Write } else { Access::Read };
+        return address::admit(va, access).then_some(va as *mut u32);
+    }
     if va & 3 != 0 || va >= END {
         return None;
     }
@@ -372,6 +342,16 @@ pub fn with_word<T>(va: u64, f: impl FnOnce(*mut u32) -> Result<T, u32>) -> Resu
     f(p)
 }
 
+pub fn compare_exchange(va: u64, expected: u32, next: u32) -> Result<u32, u32> {
+    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    let mut space = smp::lock(owner());
+    let p = word(&mut space, va, true).ok_or(14u32)?;
+    // SAFETY: aligned writable word pinned until the exchange completes.
+    let word = unsafe { AtomicU32::from_ptr(p) };
+    Ok(word
+        .compare_exchange(expected, next, Relaxed, Relaxed)
+        .unwrap_or_else(|v| v))
+}
 pub fn store_tid(va: u64, tid: u32) -> bool {
     let mut space = smp::lock(owner());
     if va & 3 == 0 {

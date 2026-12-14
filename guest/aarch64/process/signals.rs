@@ -19,6 +19,9 @@ type Table = Gate<Active, ActionTable>;
 pub(super) struct Signals {
     actions: Option<Sighand<Table>>,
     queue: PendingQueue<()>,
+    // Synchronous data/instruction aborts keep their own siginfo even
+    // if an asynchronous instance of the same signal is already queued.
+    fault: Option<(u32, Info)>,
     suspended: Option<u64>,
     depth: u32,
 }
@@ -79,6 +82,19 @@ impl Signals {
         }
         None
     }
+}
+
+pub fn fault(number: u32, code: i32, address: u64) {
+    schedule::with_state(|t| {
+        t.signals.fault = Some((
+            number,
+            Info {
+                code,
+                fault: Some(address),
+                ..Default::default()
+            },
+        ));
+    });
 }
 
 pub fn broken_pipe() {
@@ -193,7 +209,15 @@ pub fn suspend(args: [u64; 6]) -> Result<bool, u32> {
 }
 
 pub fn boundary(frame: &mut Frame, image: *mut Vectors, restore: bool) -> Result<(), u8> {
-    if !restore && !schedule::with_state(|task| task.ready()) {
+    if !restore {
+        schedule::with_state(|task| {
+            if let Some(mut resume) = task.rseq.begin_resume(frame.pc, 0) {
+                frame.pc = resume.advance(&task.rseq, &mut User).map_err(|_| 11u8)?;
+            }
+            Ok::<_, u8>(())
+        })?;
+    }
+    if !restore && !schedule::with_state(|task| task.signals.fault.is_some() || task.ready()) {
         return Ok(());
     }
     transfer(frame, image, restore)
@@ -233,6 +257,9 @@ fn transfer(frame: &mut Frame, image: *mut Vectors, restore: bool) -> Result<(),
     }
     let selected = schedule::with_state(|task| {
         let s = &mut task.signals;
+        if let Some((number, info)) = s.fault.take() {
+            return Some((number, info, None));
+        }
         let number = s.next(signal.mask)?;
         let info = *s.queue.remove(&number)?;
         Some((number, info, s.suspended.take()))
@@ -240,6 +267,9 @@ fn transfer(frame: &mut Frame, image: *mut Vectors, restore: bool) -> Result<(),
     let mut stop = None;
     if let Some((number, info, suspended)) = selected {
         let action = signal.actions.get(number as usize);
+        if info.fault.is_some() && (action.handler <= 1 || signal.mask & (1 << (number - 1)) != 0) {
+            return Err(number as u8);
+        }
         match disposition(number, action) {
             Disposition::Terminate => return Err(number as u8),
             Disposition::Stop => {
@@ -251,6 +281,12 @@ fn transfer(frame: &mut Frame, image: *mut Vectors, restore: bool) -> Result<(),
             _ => {}
         }
         if action.handler > 1 {
+            schedule::with_state(|task| {
+                if let Some(mut resume) = task.rseq.begin_signal(state.pc) {
+                    state.pc = resume.advance(&task.rseq, &mut User).map_err(|_| 11u8)?;
+                }
+                Ok::<_, u8>(())
+            })?;
             let mut encoded = signal
                 .prepare_sme_restoring(&state, number, info, action, None, suspended)
                 .map_err(|_| 11u8)?;

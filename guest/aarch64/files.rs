@@ -14,7 +14,7 @@ use trames_kernel::files::{
     CloseOnExec, FileSlot, PositionState, Reservation, Seek, SeekError, Table,
 };
 
-const LIMIT: u32 = 64;
+pub const LIMIT: u32 = 64;
 const CWD: u32 = (-100i32) as u32;
 type ResultCode = Result<u64, u32>;
 
@@ -192,13 +192,50 @@ impl Files {
         let start = if name[0] == b'/' { 0 } else { self.base(fd)? };
         self.root.resolve(start, name, follow, process::access)
     }
+    fn access(&self, fd: u32, at: u64, mode: u32, flags: u32) -> ResultCode {
+        if mode & !7 != 0 || flags & !0x1300 != 0 {
+            return Err(22);
+        }
+        let mut bytes = [0u8; MAX_PATH];
+        let name = path(at, &mut bytes)?;
+        let check = |inode, want| process::access_as(inode, want, flags & 0x200 == 0);
+        let id = if name.is_empty() {
+            if flags & 0x1000 == 0 {
+                return Err(2);
+            }
+            if fd != CWD
+                && matches!(
+                    self.slot(fd)?.open.object,
+                    Object::Stream(_) | Object::Pipe(_)
+                )
+            {
+                return if mode & 1 != 0 { Err(13) } else { Ok(0) };
+            }
+            self.base(fd)?
+        } else {
+            let start = if name[0] == b'/' { 0 } else { self.base(fd)? };
+            self.root.resolve(start, name, flags & 0x100 == 0, check)?
+        };
+        let node = self.root.node(id);
+        if mode != 0 {
+            check(node.inode(), mode)?;
+        }
+        if mode & 2 != 0
+            && !matches!(node.kind(), NULL | LINK)
+            && !self.root.writable(id)
+            && !self.root.writable_dir(id)
+        {
+            return Err(30);
+        }
+        Ok(0)
+    }
     fn open(&mut self, fd: u32, args: [u64; 6]) -> ResultCode {
         let how = OpenHow::legacy(args[2] as u32, args[3] as u32).map_err(|_| 22u32)?;
         let flags = how.flags();
         if flags & open::TMPFILE_BIT != 0 {
             return Err(95);
         }
-        let n = self.table.available(0, LIMIT).ok_or(24u32)?;
+        let n = self.table.available(0, process::nofile()).ok_or(24u32)?;
         let mut bytes = [0; MAX_PATH];
         let name = path(args[1], &mut bytes)?;
         if name.is_empty() {
@@ -281,7 +318,7 @@ impl Files {
         if delayed {
             // No scheduling point since available(). Reserve before
             // notifying so dup3 sees EBUSY until publication or rollback.
-            let ticket = self.table.reserve::<1>(LIMIT).unwrap();
+            let ticket = self.table.reserve::<1>(process::nofile()).unwrap();
             assert_eq!(ticket.numbers(), [n]);
             self.resume = Some(Resume::Open(memory::bank(), ticket, slot));
         } else {
@@ -303,7 +340,7 @@ impl Files {
         match cmd {
             0 | 1030 => self
                 .table
-                .duplicate(fd, arg, LIMIT, cmd == 1030)
+                .duplicate(fd, arg, process::nofile(), cmd == 1030)
                 .map(u64::from),
             1 => Ok(slot.flag.get().into()),
             2 => {
@@ -371,22 +408,28 @@ impl Files {
         if n == 80 && fd == CWD {
             return Err(9);
         }
-        if let Some(slot) = self.table.get(&fd) {
-            if let Object::Pipe(end) = &slot.open.object {
+        let by_fd = n == 80
+            || flags & 0x1000 != 0 && {
                 let mut first = [0];
-                if n == 79 && flags & 0x1000 != 0 {
-                    memory::read(a[1], &mut first)?
+                if a[1] != 0 {
+                    memory::read(a[1], &mut first)?;
                 }
-                if n == 80 || flags & 0x1000 != 0 && first[0] == 0 {
-                    memory::store(output, &end.stat())?;
-                    return Ok(0);
+                first[0] == 0
+            };
+        let id = if by_fd && fd != CWD {
+            let bytes = match &self.slot(fd)?.open.object {
+                Object::Pipe(end) => end.stat(),
+                Object::Stream(channel) => stream_stat(*channel),
+                Object::Node(id) => {
+                    stat(*id, self.root.node(*id), self.root.data(*id).len() as u64)
                 }
-            }
-        }
-        let id = if n == 80 {
-            self.base(fd)?
+            };
+            memory::store(output, &bytes)?;
+            return Ok(0);
+        } else if by_fd {
+            self.cwd
         } else {
-            self.lookup(fd, a[1], flags & 0x100 == 0, flags & 0x1000 != 0)?
+            self.lookup(fd, a[1], flags & 0x100 == 0, false)?
         };
         memory::store(
             output,
@@ -397,6 +440,12 @@ impl Files {
     fn call(&mut self, n: u32, mut a: [u64; 6]) -> ResultCode {
         let fd = a[0] as u32;
         match n {
+            48 | 439 => self.access(
+                fd,
+                a[1],
+                a[2] as u32,
+                if n == 439 { a[3] as u32 } else { 0 },
+            ),
             17 => {
                 let name = self.root.node(self.cwd).name;
                 if a[1] <= name.len() as u64 {
@@ -406,12 +455,15 @@ impl Files {
                 memory::store(a[0] + name.len() as u64, &[0])?;
                 Ok(name.len() as u64 + 1)
             }
-            23 => self.table.duplicate(fd, 0, LIMIT, false).map(u64::from),
+            23 => self
+                .table
+                .duplicate(fd, 0, process::nofile(), false)
+                .map(u64::from),
             24 => {
                 if a[2] as u32 & !O_CLOEXEC != 0 {
                     return Err(22);
                 }
-                if a[1] as u32 >= LIMIT {
+                if a[1] as u32 >= process::nofile() {
                     return Err(9);
                 }
                 self.table.duplicate_to(fd, a[1] as u32, a[2] != 0)?;
@@ -519,6 +571,21 @@ impl Files {
                 Ok(len as u64)
             }
             79 | 80 => self.stat_at(n, a),
+            223 => {
+                // The archive is already resident and has no readahead
+                // or evictable page cache. Advice is advisory only.
+                let desc = &self.slot(fd)?.open;
+                if desc.flags.path_only() {
+                    return Err(9);
+                }
+                if matches!(desc.object, Object::Stream(_) | Object::Pipe(_)) {
+                    return Err(29);
+                }
+                if (a[2] as i64) < 0 || a[3] as u32 > 5 {
+                    return Err(22);
+                }
+                Ok(0)
+            }
             65 => self.readv(a),
             62..=64 | 66..=68 => {
                 let ofd = &self.table.get(&fd).ok_or(9u32)?.open;
@@ -812,6 +879,28 @@ pub fn call(n: u32, args: [u64; 6]) -> Outcome {
     }
 }
 
+// The archive is immutable for the VM lifetime. Never retain a reference
+// to the mutable v4 cache, or an fd that can be reused after mmap.
+pub fn mapping(fd: u32, write_shared: bool) -> Result<&'static [u8], u32> {
+    let owner = FILES.0.borrow();
+    let files = owner.as_ref().unwrap();
+    let desc = &files.slot(fd)?.open;
+    if desc.flags.path_only() {
+        return Err(9);
+    }
+    if desc.flags.get() & 3 == 1 || write_shared && desc.flags.get() & 3 != 2 {
+        return Err(13);
+    }
+    let Object::Node(id) = desc.object else {
+        return Err(19);
+    };
+    let node = files.root.node(id);
+    if node.kind() != FILE || files.root.writable(id) {
+        return Err(19);
+    }
+    Ok(node.data)
+}
+
 pub fn complete() -> Outcome {
     FILES.0.borrow_mut().as_mut().unwrap().complete()
 }
@@ -842,4 +931,15 @@ fn stat(id: usize, node: Node, size: u64) -> [u8; 128] {
         bytes[i..i + 8].copy_from_slice(&node.time.to_le_bytes())
     }
     bytes
+}
+
+// Boot streams have a stable identity across dup, fork and exec.
+fn stream_stat(channel: u32) -> [u8; 128] {
+    let mut b = [0; 128];
+    b[..8].copy_from_slice(&3u64.to_le_bytes());
+    b[8..16].copy_from_slice(&(u64::from(channel) + 1).to_le_bytes());
+    b[16..20].copy_from_slice(&0o10600u32.to_le_bytes());
+    b[20..24].copy_from_slice(&1u32.to_le_bytes());
+    b[56..60].copy_from_slice(&4096u32.to_le_bytes());
+    b
 }

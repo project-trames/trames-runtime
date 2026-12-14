@@ -17,6 +17,8 @@ struct Child {
     task: Key,
     session: u32,
     execed: bool,
+    child_tid: Option<u64>,
+    borrowed: Option<usize>,
     record: Record,
     parent: Key,
     uid: u32,
@@ -84,9 +86,6 @@ pub fn fork(
     image: *const Vectors,
 ) -> Result<u64, u32> {
     let request = CloneFor::decode(entry, |_, _| Err(14)).ok_or(38u32)??;
-    if request.arguments.stack != 0 {
-        return Err(22);
-    }
     let plan = request.admit(|| true, || true, || false)?;
     if !isolated() {
         return Err(11);
@@ -106,12 +105,19 @@ pub fn fork(
         }
         q.reserve().ok_or(11u32)?
     };
-    memory::fork(task.slot);
+    let borrowed = plan.vfork.then(memory::owner_id);
+    if !plan.share_vm {
+        memory::fork(task.slot);
+    }
+    if let Some(address) = plan.parent_tid {
+        memory::store_tid(address, task.tid);
+    }
     files::fork(task.slot);
-    let state = process::fork();
+    let state = process::fork(plan.share_vm);
     {
         let mut slot = SLOTS[task.slot].0.borrow_mut();
         slot.bank = task.slot;
+        slot.addresses = Some(ThreadAddresses::new(plan.clear_tid));
         slot.state = Some(state);
     }
     let mut next = *frame;
@@ -124,6 +130,8 @@ pub fn fork(
         task,
         session,
         execed: false,
+        child_tid: plan.child_tid,
+        borrowed,
         parent,
         uid: 0,
         record: Record {
@@ -152,6 +160,9 @@ pub(super) fn exit(task: Key, status: u64, failure: bool) {
         let Some(child) = item else { continue };
         if child.record.id == task.tid {
             let parent = child.parent;
+            if child.borrowed.take().is_some() {
+                wake_parent(parent);
+            }
             child.uid = process::ids()[0];
             let (auto, wake) = SLOTS[parent.slot]
                 .0
@@ -273,10 +284,25 @@ pub fn wait(number: u32, args: [u64; 6]) -> Option<Result<u64, u32>> {
 }
 
 pub(super) fn restore(task: Key, id: usize, next: &mut Frame) {
+    let (owner, tid_address) = if id == 0 {
+        (id, None)
+    } else {
+        let mut f = FAMILY.0.borrow_mut();
+        let child = f
+            .children
+            .iter_mut()
+            .flatten()
+            .find(|c| c.task == task)
+            .unwrap();
+        (child.borrowed.unwrap_or(id), child.child_tid.take())
+    };
     if id != memory::bank() {
         files::activate(id);
-        memory::activate(id);
+        memory::activate(id, owner);
         count(4);
+    }
+    if let Some(at) = tid_address {
+        memory::store_tid(at, task.tid);
     }
     if id == task.slot {
         let pending = FAMILY.0.borrow_mut().waiting[id].take();
@@ -310,6 +336,10 @@ pub fn exec() {
         .flatten()
         .find(|c| c.task == active())
     {
+        if child.borrowed.take().is_some() {
+            wake_parent(child.parent);
+            irq::competing();
+        }
         child.execed = true;
         child.record.exec();
     }

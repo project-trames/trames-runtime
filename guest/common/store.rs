@@ -128,6 +128,10 @@ impl Root {
         self.1 = Some(v);
         Some(())
     }
+    #[cfg(target_arch = "aarch64")]
+    pub fn writable_dir(&self, id: usize) -> bool {
+        self.1.as_ref().is_some_and(|v| v.dir == id)
+    }
     pub fn writable(&self, id: usize) -> bool {
         self.1.as_ref().is_some_and(|v| id >= v.base)
     }

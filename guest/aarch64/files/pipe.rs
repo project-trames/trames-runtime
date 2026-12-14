@@ -134,7 +134,7 @@ impl Files {
         if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
             return Err(22);
         }
-        let ticket = self.table.reserve::<2>(LIMIT)?;
+        let ticket = self.table.reserve::<2>(process::nofile())?;
         let mut pipe = Pipe::default();
         let [r, w] = ticket.numbers();
         let pair = (r as u64) | ((w as u64) << 32);

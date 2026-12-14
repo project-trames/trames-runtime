@@ -4,7 +4,6 @@
 use super::{
     finish,
     root::{Root, FILE},
-    window,
 };
 use core::{ptr, slice};
 use trames_execution::{
@@ -14,6 +13,10 @@ use trames_execution::{
 };
 use trames_kernel::files::permission::Inode;
 
+// The provider supplies no stage-1 user mappings. The image, brk and
+// file/anonymous mmap occupy one contiguous user arena above device VAs.
+pub const BASE: u64 = 512 << 20;
+pub const SIZE: u64 = 64 << 20;
 const INPUT: usize = 0x800000;
 const LIMIT: usize = 10 << 20;
 const STRINGS: u64 = 0x1ef000;
@@ -42,43 +45,48 @@ impl<'a> Plan<'a> {
         if header.interpreter != interp {
             return Err(0xe013);
         }
-        let mut segments = [None; 16];
+        let mut segments: [Option<Segment>; 16] = [None; 16];
         let mut used = 0;
-        let mut pages = [false; window::COUNT];
+
         let mut error = None;
-        let layout = header
-            .plan(|s| {
-                if error.is_some() {
-                    return;
-                }
-                let Some(first) = window::start(s.base, s.size) else {
-                    error = Some(0xe014);
-                    return;
-                };
-                if used == segments.len() || s.base < bias {
-                    error = Some(0xe014);
-                    return;
-                }
-                let (start, end, file_pages) = s.file_range(bytes.len());
-                if start > end || end - start > s.size as usize {
-                    error = Some(0xe014);
-                    return;
-                }
-                let (file, anon) = s.protections::<A>();
-                for (i, offset) in (0..s.size).step_by(PAGE_SIZE as usize).enumerate() {
-                    let p = if offset < file_pages { file } else { anon };
-                    if !p.read
-                        || p.write && p.execute
-                        || core::mem::replace(&mut pages[first + i], true)
+        let layout =
+            header
+                .plan(|s| {
+                    if error.is_some() {
+                        return;
+                    }
+                    if used == segments.len()
+                        || s.base < bias
+                        || s.base
+                            .checked_add(s.size)
+                            .is_none_or(|end| end > BASE + SIZE)
                     {
+                        error = Some(0xe014);
+                        return;
+                    }
+                    let (start, end, file_pages) = s.file_range(bytes.len());
+                    if start > end || end - start > s.size as usize {
+                        error = Some(0xe014);
+                        return;
+                    }
+                    let (file, anon) = s.protections::<A>();
+                    if segments[..used].iter().flatten().any(|other| {
+                        s.base < other.base + other.size && other.base < s.base + s.size
+                    }) {
                         error = Some(0xe015);
                         return;
                     }
-                }
-                segments[used] = Some(s);
-                used += 1;
-            })
-            .map_err(|_| 0xe016u32)?;
+                    for offset in (0..s.size).step_by(PAGE_SIZE as usize) {
+                        let p = if offset < file_pages { file } else { anon };
+                        if !p.read || p.write && p.execute {
+                            error = Some(0xe015);
+                            return;
+                        }
+                    }
+                    segments[used] = Some(s);
+                    used += 1;
+                })
+                .map_err(|_| 0xe016u32)?;
         if let Some(e) = error {
             return Err(e);
         }
@@ -177,7 +185,7 @@ impl Image<'_> {
         self,
         page: impl Fn(u64, Permissions, &[u8]),
         check: impl Fn(Inode, u32) -> Result<(), u32> + Copy,
-        replace: Option<fn(u64)>,
+        replace: Option<(fn(u64), [u8; 16])>,
     ) -> Result<(Start, u64), u32> {
         let Self {
             root,
@@ -207,14 +215,14 @@ impl Image<'_> {
             Ok(root.data(id))
         };
         let program = executable(name)?;
-        let linker = Header::<A>::parse(program, window::BASE)
+        let linker = Header::<A>::parse(program, BASE)
             .map_err(|_| 0xe012u32)?
             .interpreter
             .ok_or(0xe013u32)?;
-        let app = Plan::parse::<A>(program, window::BASE, Some(linker))?;
+        let app = Plan::parse::<A>(program, BASE, Some(linker))?;
         let ld = Plan::parse::<A>(
             executable(linker)?,
-            app.layout.end.next_multiple_of(65536),
+            app.layout.end.next_multiple_of(65536).max(BASE + SIZE / 2),
             None,
         )?;
         let mut stack = [0u64; MAX_ITEMS + 48];
@@ -269,18 +277,12 @@ impl Image<'_> {
         let sp = (random - (end * 8) as u64) & !15;
         // All fallible work precedes the commit. The two layouts occupy
         // disjoint ranges in a fully backed fixed-size address space.
-        let entropy = if let Some(reset) = replace {
-            use core::sync::atomic::{AtomicUsize, Ordering};
-            static USED: AtomicUsize = AtomicUsize::new(0);
-            let offset = USED
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                    (v < 4096).then_some(v + 16)
-                })
-                .map_err(|_| 11u32)?;
+        let entropy = if let Some((reset, sample)) = replace {
             reset(app.layout.end);
-            0x13a000 + offset
+            sample
         } else {
-            0x11f080
+            // SAFETY: immutable boot-time AT_RANDOM sample.
+            unsafe { (0x11f080 as *const [u8; 16]).read() }
         };
         app.install::<A>(&page);
         ld.install::<A>(&page);
@@ -290,7 +292,7 @@ impl Image<'_> {
             ptr::copy_nonoverlapping(strings.as_ptr(), STRINGS as *mut u8, size);
             ptr::copy_nonoverlapping(name.as_ptr(), filename as *mut u8, name.len());
             ((STRINGS - 1) as *mut u8).write(0);
-            ptr::copy_nonoverlapping(entropy as *const u8, random as *mut u8, 16);
+            ptr::copy_nonoverlapping(entropy.as_ptr(), random as *mut u8, 16);
             ptr::copy_nonoverlapping(stack.as_ptr(), sp as *mut u64, end);
         }
         Ok((

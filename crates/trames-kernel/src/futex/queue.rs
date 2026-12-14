@@ -778,80 +778,88 @@ impl<P: Platform> Table<P> {
                 }
             }
         }
-        if head == 0 {
-            return;
-        }
-        let Ok(header) = memory.read::<24>(head) else {
-            return;
-        };
-        let first = u64::from_le_bytes(header[..8].try_into().unwrap());
-        let offset = i64::from_le_bytes(header[8..16].try_into().unwrap());
-        let pending = u64::from_le_bytes(header[16..].try_into().unwrap());
-        fn release<P: Platform, M: Words>(
-            table: &Table<P>,
-            vm: u64,
-            publish: &mut impl FnMut(Selection<P>),
-            memory: &mut M,
-            entry: u64,
-            offset: i64,
-            tid: u32,
-        ) {
-            // PI lists use bit zero as a tag. Ordinary robust pthread mutexes
-            // use the same atomic word and shared-key wake as Linux do_exit.
-            let address = (entry & !1).wrapping_add_signed(offset);
-            if address & 3 != 0 {
-                return;
-            }
-            // A tagged PI owner must pass ownership to the queued waiter
-            // and publish OWNER_DIED in the same CAS. A plain wake cannot
-            // complete FUTEX_LOCK_PI or give its caller the mutex.
-            if entry & 1 != 0 {
-                if let Ok(key) = memory.key(vm, address) {
+        walk_robust(memory, head, tid, |memory, address, pi| {
+            if let Ok(key) = memory.key(vm, address) {
+                if pi {
                     if let Ok(effect) =
-                        table.pi_release(key, memory, address, tid, PiRelease::RobustEntry)
+                        self.pi_release(key, memory, address, tid, PiRelease::RobustEntry)
                     {
                         publish(effect);
                     }
-                }
-                return;
-            }
-            let old = (|| -> Result<(u32, bool), M::Error> {
-                loop {
-                    let word = u32::from_le_bytes(memory.read(address)?);
-                    if word & 0x3fff_ffff != tid {
-                        return Ok((word, false));
-                    }
-                    let next = (word & 0x8000_0000) | 0x4000_0000;
-                    let observed = memory.compare_exchange(address, word, next)?;
-                    if observed == word {
-                        return Ok((word, true));
-                    }
-                }
-            })();
-            if let Ok((word, true)) = old {
-                if word & 0x8000_0000 != 0 {
-                    if let Ok(key) = memory.key(vm, address) {
-                        publish(table.wake_local(key, 1, u32::MAX));
-                    }
+                } else {
+                    publish(self.wake_local(key, 1, u32::MAX));
                 }
             }
+        });
+    }
+}
+
+/// Walk one user list, including the pending entry, with a bounded
+/// traversal. The callback either transfers a tagged PI lock (true) or
+/// wakes a waiter after a successful OWNER_DIED exchange (false).
+pub fn walk_robust<M: Words>(
+    memory: &mut M,
+    head: u64,
+    tid: u32,
+    mut notify: impl FnMut(&mut M, u64, bool),
+) {
+    if head == 0 {
+        return;
+    }
+    let Ok(header) = memory.read::<24>(head) else {
+        return;
+    };
+    let first = u64::from_le_bytes(header[..8].try_into().unwrap());
+    let offset = i64::from_le_bytes(header[8..16].try_into().unwrap());
+    let pending = u64::from_le_bytes(header[16..].try_into().unwrap());
+    let mut release = |memory: &mut M, entry: u64| {
+        // PI lists use bit zero as a tag. Ordinary robust pthread mutexes
+        // use the same atomic word and shared-key wake as Linux do_exit.
+        let address = (entry & !1).wrapping_add_signed(offset);
+        if address & 3 != 0 {
+            return;
         }
-        let mut entry = first;
-        for _ in 0..2048 {
-            if entry & !1 == head || entry & !1 == 0 {
-                break;
+        // A tagged PI owner must pass ownership to the queued waiter
+        // and publish OWNER_DIED in the same CAS. A plain wake cannot
+        // complete FUTEX_LOCK_PI or give its caller the mutex.
+        if entry & 1 != 0 {
+            notify(memory, address, true);
+            return;
+        }
+        let old = (|| -> Result<(u32, bool), M::Error> {
+            loop {
+                let word = u32::from_le_bytes(memory.read(address)?);
+                if word & 0x3fff_ffff != tid {
+                    return Ok((word, false));
+                }
+                let next = (word & 0x8000_0000) | 0x4000_0000;
+                let observed = memory.compare_exchange(address, word, next)?;
+                if observed == word {
+                    return Ok((word, true));
+                }
             }
-            let Ok(next) = memory.read::<8>(entry & !1) else {
-                break;
-            };
-            if entry & !1 != pending & !1 {
-                release(self, vm, &mut publish, memory, entry, offset, tid);
+        })();
+        if let Ok((word, true)) = old {
+            if word & 0x8000_0000 != 0 {
+                notify(memory, address, false);
             }
-            entry = u64::from_le_bytes(next);
         }
-        if pending & !1 != 0 {
-            release(self, vm, &mut publish, memory, pending, offset, tid);
+    };
+    let mut entry = first;
+    for _ in 0..2048 {
+        if entry & !1 == head || entry & !1 == 0 {
+            break;
         }
+        let Ok(next) = memory.read::<8>(entry & !1) else {
+            break;
+        };
+        if entry & !1 != pending & !1 {
+            release(memory, entry);
+        }
+        entry = u64::from_le_bytes(next);
+    }
+    if pending & !1 != 0 {
+        release(memory, pending);
     }
 }
 

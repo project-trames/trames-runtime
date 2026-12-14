@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The thread group owns its limits across exec. Fork takes an independent
+//! snapshot. Only NOFILE is adjustable in the fixed-capacity boot profile.
+use super::*;
+use alloc::rc::Rc;
+use trames_kernel::{
+    credentials::capabilities,
+    limits::{self, FixedLimits, MutableLimits, Policy, Transfer},
+};
+
+pub(super) type Limits = Rc<Policy<Local<Active>>>;
+const FDS: u64 = crate::files::LIMIT as u64;
+const FIXED: FixedLimits = FixedLimits {
+    stack: memory::STACK_SIZE as u64,
+    tasks: schedule::TASKS as u64,
+    address_space: crate::exec::SIZE,
+};
+
+impl State {
+    pub(super) fn policy(&mut self) -> &Limits {
+        self.limits.get_or_insert_with(|| {
+            let mut values = MutableLimits([(0, 0); 11]);
+            for resource in 0..=15 {
+                if let Some(idx) = MutableLimits::index(resource) {
+                    let max = match resource {
+                        7 => FDS,
+                        8 | 12 | 13 => 0,
+                        _ => FIXED.value(resource).unwrap(),
+                    };
+                    values.0[idx] = (max, max);
+                }
+            }
+            Rc::new(Policy::new(values))
+        })
+    }
+}
+
+pub(super) fn copy(parent: &Limits) -> Limits {
+    Rc::new(Policy::new(parent.snapshot()))
+}
+pub fn nofile() -> u32 {
+    schedule::with_state(|s| s.limits.as_ref().map_or(FDS, |p| p.get(7).0) as u32)
+}
+
+pub fn limits(number: u32, args: [u64; 6]) -> Result<u64, u32> {
+    let tid = if number == 261 { args[0] as u32 } else { 0 };
+    let mut transfer = Transfer::new(number, args);
+    result(transfer.advance(&mut User, |resource, next| {
+        let caller = schedule::with_state(|t| t.ids.get_or_insert_with(Default::default).clone());
+        schedule::target(tid, |t| {
+            if tid != 0 && tid != schedule::current().tid {
+                limits::authorize(&caller, t.ids.get_or_insert_with(Default::default))?;
+            }
+            let privileged = caller.has_cap(capabilities::SYS_RESOURCE);
+            let p = t.policy();
+            if resource != 7 && next.is_some() {
+                let old = p.exchange(resource, None, FIXED, FDS, |_| {}, privileged)?;
+                if next != Some(old) {
+                    // Keep common validation and privilege errors, without
+                    // committing a limit we cannot enforce.
+                    Policy::<Local<Active>>::new(p.snapshot()).exchange(
+                        resource,
+                        next,
+                        FIXED,
+                        FDS,
+                        |_| {},
+                        privileged,
+                    )?;
+                    return Err(95);
+                }
+                return Ok(old);
+            }
+            p.exchange(resource, next, FIXED, FDS, |_| {}, privileged)
+        })?
+    }))
+    .map(|_| 0)
+}

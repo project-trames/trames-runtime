@@ -32,32 +32,52 @@ pub fn place<A: MappingAbi>(
     if req.shared || req.flags & 0x20 == 0 || req.flags & (0x40 | 0x2000 | 0x8000) != 0 {
         return Err(38);
     }
-    if req.len > END - BASE {
+    placement::<A>(mapped, BASE, args, req, false)
+}
+
+/// Fixed and hinted addresses have the same validation in both launch
+/// profiles. Dynamic images place unhinted mappings above the brk area.
+pub fn placement<A: MappingAbi>(
+    mapped: &[bool],
+    base: u64,
+    args: [u64; 6],
+    req: Request,
+    top_down: bool,
+) -> Result<(Range<usize>, Permissions), u32> {
+    let limit = base + mapped.len() as u64 * PAGE_SIZE;
+    let index = |addr: u64| {
+        if addr < base || addr.checked_add(req.len)? > limit {
+            return None;
+        }
+        Some(((addr - base) / PAGE_SIZE) as usize)
+    };
+    if req.len > limit - base {
         return Err(12);
     }
     let count = (req.len / PAGE_SIZE) as usize;
     let free = |i: usize| mapped[i..i + count].iter().all(|p| !p);
     let first = if req.fixed {
-        let i = start(args[0], req.len).ok_or(12u32)?;
+        let i = index(args[0]).ok_or(12u32)?;
         if req.flags & 0x100000 != 0 && !free(i) {
             return Err(17);
         }
         i
     } else if let Some(i) = A::hint_address(args[0], req.flags)
-        .and_then(|addr| start(addr, req.len))
+        .and_then(index)
         .filter(|&i| free(i))
     {
         i
     } else {
         let mut run = 0;
-        let last = mapped
-            .iter()
-            .position(|p| {
-                run = if *p { 0 } else { run + 1 };
-                run == count
-            })
-            .ok_or(12u32)?;
-        last + 1 - count
+        let mut fits = |p: &bool| {
+            run = if *p { 0 } else { run + 1 };
+            run == count
+        };
+        if top_down {
+            mapped.iter().rposition(&mut fits).ok_or(12u32)?
+        } else {
+            mapped.iter().position(&mut fits).ok_or(12u32)? + 1 - count
+        }
     };
     let rights = A::permissions(args[2]);
     Ok((first..first + count, rights))

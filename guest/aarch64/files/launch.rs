@@ -31,6 +31,7 @@ fn vector(mut at: u64, bytes: &mut [u8], used: &mut usize, limit: usize) -> Resu
 // has been copied or committed yet.
 #[inline(never)]
 pub fn execve(args: [u64; 6]) -> Result<Option<Start>, u32> {
+    let entropy = memory::entropy::sample();
     let mut owner = FILES.0.borrow_mut();
     let files = owner.as_mut().unwrap();
     if files.root.pending() {
@@ -59,7 +60,17 @@ pub fn execve(args: [u64; 6]) -> Result<Option<Start>, u32> {
         ids: process::ids(),
     };
     let (start, _) = image
-        .launch::<Aarch64Abi>(memory::install, process::access, Some(memory::replace))
+        .launch::<Aarch64Abi>(
+            memory::install,
+            process::access,
+            Some((
+                |heap| {
+                    crate::schedule::release_robust();
+                    memory::replace(heap);
+                },
+                entropy,
+            )),
+        )
         .map_err(|e| if e >= 0xe000 { 8 } else { e })?;
     memory::sync_code();
     drop(files.table.take_exec());

@@ -100,3 +100,17 @@ pub fn sleep(number: u32, args: [u64; 6]) -> Result<Option<u64>, u32> {
     schedule::alarm(at, None);
     Ok(None)
 }
+
+pub fn timeofday(tv: u64, zone: u64) -> Result<u64, u32> {
+    if tv != 0 {
+        let now = realtime(irq::ticks());
+        let mut out = [0; 16];
+        out[..8].copy_from_slice(&now.as_secs().to_le_bytes());
+        out[8..].copy_from_slice(&u64::from(now.subsec_micros()).to_le_bytes());
+        memory::store(tv, &out)?;
+    }
+    if zone != 0 {
+        memory::store(zone, &[0; 8])?;
+    }
+    Ok(0)
+}

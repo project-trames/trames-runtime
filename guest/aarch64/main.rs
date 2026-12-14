@@ -116,11 +116,10 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
             count(1);
             return Action::Return;
         }
-        // A private child's unresolvable EL0 instruction or data
-        // abort terminates that child. Keep the parent runnable.
-        0x20 | 0x24 if memory::bank() != 0 => {
-            frame.x[0] = 11;
-            return Action::Fault;
+        0x20 | 0x24 if exec::enabled() => {
+            let (number, code) = memory::fault_signal(far, esr);
+            process::fault(number, code, far);
+            return Action::Deliver;
         }
         _ => {
             // SAFETY: preserve the faulting PC before the terminal MMIO.
@@ -150,7 +149,20 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         139 if exec::enabled() => return Action::Sigreturn,
         136 if exec::enabled() => process::control(number, args, frame.sp),
         132 | 134 | 135 => process::control(number, args, frame.sp),
-        220 if exec::enabled() && args[0] == 17 => schedule::family::fork(entry, frame, image),
+        220 if exec::enabled()
+            && matches!(
+                args[0] as u32 & !(0x80000 | 0x100000 | 0x200000 | 0x1000000),
+                17 | 0x4111
+            ) =>
+        {
+            match schedule::family::fork(entry, frame, image) {
+                Ok(pid) if args[0] & 0x4000 != 0 => {
+                    frame.x[0] = pid;
+                    return Action::Park;
+                }
+                other => other,
+            }
+        }
         220 => schedule::clone_thread(entry, frame, image),
         221 if exec::enabled() => {
             if !schedule::family::isolated() {
@@ -182,7 +194,12 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
             Some(result) => result,
             None => return Action::Park,
         },
+        99 | 100 if exec::enabled() => schedule::robust(number, args),
+        163 | 164 | 261 if exec::enabled() => process::limits(number, args),
         96 => Ok(schedule::set_tid_address(args[0])),
+        169 if exec::enabled() => time::timeofday(args[0], args[1]),
+        278 if exec::enabled() => memory::entropy::get(args),
+        293 if exec::enabled() => process::register(args),
         113 => time::get(args[0] as u32, args[1]),
         98 | 101 | 115 => match if number == 98 {
             schedule::futex(args)
@@ -204,6 +221,8 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         | 29
         | 45
         | 46
+        | 48
+        | 439
         | 49
         | 50
         | 56
@@ -214,6 +233,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         | 71
         | 78..=83
         | 166
+        | 223
         | 267
             if exec::enabled() =>
         {
@@ -277,7 +297,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         result.unwrap_or_else(|e| 0u64.wrapping_sub(u64::from(e))),
     );
     if exec::enabled()
-        && (number == 135
+        && (matches!(number, 135 | 293)
             || matches!(number,29 | 63..=66 | 71 | 73 | 129..=131 | 138 | 240)
                 && process::interruptible())
     {

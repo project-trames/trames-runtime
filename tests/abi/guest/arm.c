@@ -36,7 +36,9 @@ static uint64_t now(void) {
 
 // Anonymous child frames and translation tables, outside the disk
 // archive. Do not read this region from the launch bundle.
-enum { CHILD_BASE = 20 << 20, CHILD_BYTES = 8 << 20 };
+enum { CHILD_BASE = 20 << 20, CHILD_BYTES = 8 << 20,
+       // Sparse anonymous backing. One 64 MiB range per process.
+       USER_BASE = 256 << 20, USER_BYTES = 4 * (64 << 20) };
 static size_t ram_size = RAM;
 #ifndef __APPLE__
 static int provider;
@@ -114,6 +116,17 @@ static void *interrupt(void *unused) {
 
 #include "arm_tty.h"
 
+// One read-only supervisor page per single-vCPU dynamic launch.
+// The provider only replaces it while that vCPU is stopped.
+static bool launch_device(unsigned char *ram, uint64_t address) {
+    if (ram_size > RAM && address == ENDPOINT + 48) {
+        for (int i = 0; i < 4096; i += 256)
+            if (getentropy(ram + 0x132000 + i, 256)) exit(2);
+        return true;
+    }
+    return tty && terminal(ram, address);
+}
+
 static void begin_interrupts(unsigned char *ram) {
     if (tty) {
         if (pipe(grant) || pthread_create(&timer_thread, NULL, receive, ram)) exit(2);
@@ -188,6 +201,8 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
         CHECK(hv_vm_map(ram + RAM, VOLUME, CAPACITY, HV_MEMORY_READ));
         CHECK(hv_vm_map(ram + RAM + CAPACITY, CHILD_BASE, CHILD_BYTES,
                         HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+        CHECK(hv_vm_map(ram + RAM + CAPACITY + CHILD_BYTES, USER_BASE, USER_BYTES,
+                        HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
     }
     hv_vcpu_t cpu;
     hv_vcpu_exit_t *stop;
@@ -201,10 +216,12 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     uint64_t begin = now();
     for (;;) {
         CHECK(hv_vcpu_run(cpu));
-        if (tty && stop->reason == HV_EXIT_REASON_EXCEPTION &&
+        if (stop->reason == HV_EXIT_REASON_EXCEPTION &&
             (stop->exception.syndrome >> 26) == 0x24 &&
-            (stop->exception.syndrome & 0x1df0040) == 0x1800040 &&
-            terminal(ram, stop->exception.physical_address)) {
+            // Doorbells use only the address. Require a valid 32-bit
+            // write, without constraining the compiler's source register.
+            (stop->exception.syndrome & 0x1c00040) == 0x1800040 &&
+            launch_device(ram, stop->exception.physical_address)) {
             uint64_t address;
             CHECK(hv_vcpu_get_reg(cpu, HV_REG_PC, &address));
             CHECK(hv_vcpu_set_reg(cpu, HV_REG_PC, address + 4));
@@ -318,6 +335,11 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
             .userspace_addr = (uintptr_t)(ram + RAM + CAPACITY),
         };
         CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
+        region = (struct kvm_userspace_memory_region){
+            .slot = 3, .guest_phys_addr = USER_BASE, .memory_size = USER_BYTES,
+            .userspace_addr = (uintptr_t)(ram + RAM + CAPACITY + CHILD_BYTES),
+        };
+        CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
     }
     int cpu = CALL(vm, KVM_CREATE_VCPU, 0);
     struct kvm_vcpu_init init = {0};
@@ -335,9 +357,9 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     uint64_t begin = now();
     for (;;) {
         int result = ioctl(cpu, KVM_RUN, 0);
-        if (tty && result == 0 && stop->exit_reason == KVM_EXIT_MMIO &&
+        if (result == 0 && stop->exit_reason == KVM_EXIT_MMIO &&
             stop->mmio.is_write && stop->mmio.len == 4 &&
-            terminal(ram, stop->mmio.phys_addr)) continue;
+            launch_device(ram, stop->mmio.phys_addr)) continue;
 #ifdef GUEST_STORE
         if (store && result == 0 && stop->exit_reason == KVM_EXIT_MMIO &&
             stop->mmio.phys_addr == STORE_PORT && stop->mmio.is_write && stop->mmio.len == 4) {
@@ -390,7 +412,7 @@ int main(int argc, char **argv) {
     bool writable = tty_store || delay_io || early_io || (argc == 5 && !strcmp(argv[2], "--store"));
     launch |= writable;
 #endif
-    if (launch) ram_size = RAM + CAPACITY + CHILD_BYTES;
+    if (launch) ram_size = RAM + CAPACITY + CHILD_BYTES + USER_BYTES;
     size_t image_size = launch ? RAM + CAPACITY : RAM;
     bool save_idle = argc == 4 && !strcmp(argv[2], "--save-idle");
     if (save_idle || (argc == 4 && !strcmp(argv[2], "--save"))) save_path = argv[3];
@@ -428,9 +450,8 @@ int main(int argc, char **argv) {
             if (!store) return 2;
         }
 #endif
+        launch_device(ram, ENDPOINT + 48);
         if (getentropy(ram + 0x11f080, 16)) return 2;
-        for (size_t i = 0; i < 4096; i += 256)
-            if (getentropy(ram + 0x13a000 + i, 256)) return 2;
     }
     if (elastic && !restoring) *(uint64_t *)(ram + 0x11f020) = 1;
     if (retain && !restoring) {

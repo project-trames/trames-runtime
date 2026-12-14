@@ -104,10 +104,14 @@ fn output(fd: u64, parts: impl IntoIterator<Item = (u64, u64)>) -> Result<u64, u
         let mut offset = 0;
         while offset < len {
             let va = base.wrapping_add(offset as u64);
-            if va >= END
-                || window::start(va, 1).is_some_and(|i| !space.admit(i, Access::Read))
-                || !accessible(va, false)
-            {
+            let readable = if crate::exec::enabled() && address::contains(va) {
+                address::admit(va, Access::Read)
+            } else {
+                va < END
+                    && window::start(va, 1).is_none_or(|i| space.admit(i, Access::Read))
+                    && accessible(va, false)
+            };
+            if !readable {
                 if copied == 0 {
                     return Err(14);
                 }

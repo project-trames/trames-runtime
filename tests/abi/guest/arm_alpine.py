@@ -90,7 +90,7 @@ def native(temp, binaries):
         print('native', name, code, result.stdout, flush=True)
 
 
-def bundle(image, volume, argv, stdin):
+def bundle(image, volume, argv, stdin, environ=ENV):
     ram = bytearray(image.read_bytes())
     if len(ram) != 4 * MIB:
         raise ValueError('expected ARM boot template')
@@ -108,7 +108,7 @@ def bundle(image, volume, argv, stdin):
     # A dedicated, read-only archive slot above the terminal MMIO.
     for addr in range(8 * MIB, 18 * MIB, 2 * MIB):
         struct.pack_into('<Q', ram, 0x3000 + (addr >> 21) * 8, addr | (3 << 53) | 0x781)
-    env = [f'{k}={v}' for k, v in ENV.items()]
+    env = [f'{k}={v}' for k, v in environ.items()]
     strings = b''.join(s.encode() + b'\0' for s in argv + env)
     if len(strings) > 4096 or len(stdin) > 65536:
         raise ValueError('launch data too large')
@@ -120,7 +120,8 @@ def bundle(image, volume, argv, stdin):
     return ram
 
 
-def run(runner, path, ram, expected, code, store=None, control='--store', process=False):
+def run(runner, path, ram, expected, code, store=None, control='--store', process=False,
+        expected_missing=frozenset()):
     path.write_bytes(ram)
     mode = ['--exec'] if store is None else [control, *store]
     result = subprocess.run([runner, path, *mode], capture_output=True, text=True, timeout=8)
@@ -131,7 +132,7 @@ def run(runner, path, ram, expected, code, store=None, control='--store', proces
     output = bytes.fromhex(re.search(r'^OUTPUT (.*)$', out, re.M)[1])
     missing = set(map(int, re.search(r'^ENOSYS(.*)$', out, re.M)[1].split()))
     if ((status, output) != (code, expected) or not 0 < stack < 65536
-            or missing):
+            or missing != expected_missing):
         raise ValueError(f'unexpected result {result}')
     if store is not None:
         count, service = map(int, re.search(r'^STORE (.*)$', out, re.M)[1].split())

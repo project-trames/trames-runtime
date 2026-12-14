@@ -3,10 +3,12 @@
 //! Threads share dispositions. Task state follows the saved thread slot.
 use super::{memory, schedule, smp};
 use core::convert::Infallible;
+mod resources;
 mod signals;
+pub use resources::{limits, nofile};
 use signals::Signals;
 pub use signals::{
-    boundary, broken_pipe, interruptible, poll_mask, restart, restore_on_return, suspend,
+    boundary, broken_pipe, fault, interruptible, poll_mask, restart, restore_on_return, suspend,
 };
 use trames_execution::Aarch64Abi;
 use trames_kernel::{
@@ -69,8 +71,23 @@ pub fn root_owner() -> bool {
 }
 
 pub fn access(inode: trames_kernel::files::permission::Inode, want: u32) -> Result<(), u32> {
+    access_as(inode, want, false)
+}
+pub fn access_as(
+    inode: trames_kernel::files::permission::Inode,
+    want: u32,
+    real: bool,
+) -> Result<(), u32> {
     schedule::with_state(|task| {
-        let caller = Subject(task.ids.get_or_insert_with(Default::default));
+        let ids = task.ids.get_or_insert_with(Default::default);
+        let mut view;
+        let caller = if real {
+            view = ids.clone();
+            view.use_real_ids();
+            Subject(&view)
+        } else {
+            Subject(ids)
+        };
         if inode
             .allows(&caller, want, || None, |_, id| id)
             .map_err(|_| 5u32)?
@@ -87,12 +104,17 @@ pub struct State {
     // The boot heap is single-CPU. Static SMP profiles keep this
     // absent until a per-CPU allocator can own credential lifetimes.
     ids: Option<Identity<Initial>>,
+    limits: Option<resources::Limits>,
+    rseq: RseqFor<Local<Active>>,
     signals: Signals,
     mask: u64,
     alt: AltStack,
 }
 
 impl State {
+    pub fn preempt(&self) {
+        self.rseq.preempt()
+    }
     pub fn child(&mut self) -> Self {
         // CLONE_VM threads inherit the mask but not the alternate stack.
         Self {
@@ -101,6 +123,8 @@ impl State {
                 child.caps.no_new_privs = parent.caps.no_new_privs.fork();
                 child
             }),
+            limits: super::exec::enabled().then(|| self.policy().clone()),
+            rseq: Default::default(),
             signals: self.signals.thread(),
             mask: self.mask,
             alt: AltStack::default(),
@@ -132,9 +156,13 @@ pub fn credential(number: u32, arg: u64) -> Result<u64, u32> {
 // Static SMP boots have no heap. Only their one thread group uses this table.
 static ACTIONS: SpinLock<Option<ActionTable>> = SpinLock::new(None);
 
-pub fn fork() -> State {
+pub fn fork(shared: bool) -> State {
     schedule::with_state(|task| {
         let mut child = task.child();
+        child.limits = Some(resources::copy(task.policy()));
+        if !shared {
+            child.rseq.inherit(&task.rseq);
+        }
         child.alt = task.alt;
         child.signals = task.signals.fork();
         child
@@ -151,6 +179,7 @@ pub fn ids() -> [u32; 4] {
 pub fn exec() {
     schedule::with_state(|task| {
         task.alt = AltStack::default();
+        task.rseq.clear();
         task.signals.exec();
     });
 }
@@ -190,7 +219,7 @@ impl Controls for Active {
         schedule::with_state(|task| task.signals.pending() & task.mask)
     }
     fn rseq(&self) -> &RseqFor<Self::Locks> {
-        unreachable!("rseq not admitted")
+        unreachable!("registration uses the current slot directly")
     }
 }
 
@@ -212,4 +241,31 @@ pub fn control(number: u32, args: [u64; 6], sp: u64) -> Result<u64, u32> {
         Err(Failure::Error(code)) => Err(code),
         Err(Failure::Page(never)) => match never {},
     }
+}
+
+pub fn register(args: [u64; 6]) -> Result<u64, u32> {
+    schedule::with_state(|t| {
+        result(trames_kernel::rseq::Call::new(args).advance(&t.rseq, &mut User))
+    })
+    .map(|_| 0)
+}
+pub fn result<T>(value: Result<T, Failure<Infallible>>) -> Result<T, u32> {
+    match value {
+        Ok(v) => Ok(v),
+        Err(Failure::Error(code)) => Err(code),
+        Err(Failure::Page(never)) => match never {},
+    }
+}
+pub fn inspect(target: &mut State) -> Result<(), u32> {
+    let ids = target.ids.get_or_insert_with(Default::default);
+    schedule::with_state(|caller| {
+        let c = caller.ids.get_or_insert_with(Default::default);
+        if c.has_cap(trames_kernel::credentials::capabilities::SYS_PTRACE)
+            || [ids.uid, ids.euid, ids.suid] == [c.euid; 3]
+        {
+            Ok(())
+        } else {
+            Err(1)
+        }
+    })
 }

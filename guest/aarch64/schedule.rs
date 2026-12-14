@@ -18,6 +18,8 @@ use trames_kernel::{
 };
 
 pub mod family;
+mod registration;
+pub use registration::{release_robust, robust, target};
 #[path = "../common/queue.rs"]
 mod queue;
 pub use queue::TASKS;
@@ -115,7 +117,6 @@ pub enum Action {
     Exec,
     Deliver,
     Sigreturn,
-    Fault,
 }
 
 #[repr(C, align(16))]
@@ -176,6 +177,11 @@ fn save(task: Key, frame: Frame, _image: *const Vectors) -> Saved {
     // A clone can first run on either CPU. Count migration only for a
     // previously running task, never its initial placement.
     let source = if task == active() {
+        if super::exec::enabled() {
+            if let Some(state) = slot.state.as_ref() {
+                state.preempt();
+            }
+        }
         smp::cpu()
     } else {
         usize::MAX
@@ -271,6 +277,9 @@ pub fn set_tid_address(address: u64) -> u64 {
 }
 
 fn retire(task: Key, status: u64, failure: bool) {
+    if super::exec::enabled() {
+        release_robust();
+    }
     if memory::bank() != 0 {
         family::exit(task, status, failure)
     }
@@ -617,19 +626,14 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut Vector
         Action::Return | Action::Freeze | Action::Exec | Action::Deliver | Action::Sigreturn => {
             unreachable!()
         }
-        Action::Exit | Action::Fault => {
-            retire(old, frame.x[0], action == Action::Fault);
+        Action::Exit => {
+            retire(old, frame.x[0], false);
             None
         }
         Action::Yield | Action::Slice => Some(Departure::Yield(save(old, *frame, _image))),
         Action::Park => Some(Departure::Park(save(old, *frame, _image))),
     };
-    select(
-        departure,
-        matches!(action, Action::Exit | Action::Fault),
-        frame,
-        _image,
-    );
+    select(departure, action == Action::Exit, frame, _image);
     // A peer may have taken the last rival before handoff.
     if action == Action::Slice && active() != old {
         irq::rotation();
