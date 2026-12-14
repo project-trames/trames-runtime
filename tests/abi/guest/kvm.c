@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// One vCPU, one fixed RAM slot. Run only the matching trusted test image.
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/kvm.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+enum { RAM = 2 << 20 };
+
+static int check(int result, const char *name) {
+    if (result < 0) {
+        perror(name);
+        exit(2);
+    }
+    return result;
+}
+#define call(fd, op, arg) check(ioctl(fd, op, arg), #op)
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    alarm(5);
+    FILE *image = fopen(argv[1], "rb");
+    void *ram = mmap(NULL, RAM, PROT_READ | PROT_WRITE,
+                     MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    if (!image || ram == MAP_FAILED || fread(ram, 1, RAM, image) != RAM ||
+        fgetc(image) != EOF || ferror(image)) return 2;
+    fclose(image);
+
+    int kvm = check(open("/dev/kvm", O_RDWR | O_CLOEXEC), "open kvm");
+    if (call(kvm, KVM_GET_API_VERSION, 0) != KVM_API_VERSION) return 2;
+    int vm = call(kvm, KVM_CREATE_VM, 0);
+    struct kvm_userspace_memory_region region = {
+        .memory_size = RAM, .userspace_addr = (uintptr_t)ram,
+    };
+    call(vm, KVM_SET_USER_MEMORY_REGION, &region);
+    int cpu = call(vm, KVM_CREATE_VCPU, 0);
+    int size = call(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
+    struct kvm_run *run = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, cpu, 0);
+    if (run == MAP_FAILED) return 2;
+    struct kvm_sregs s;
+    call(cpu, KVM_GET_SREGS, &s);
+    s.cs = (struct kvm_segment){.selector = 8, .type = 11, .s = 1, .present = 1,
+                                .l = 1, .limit = 0xffffffff, .g = 1};
+    s.ds = s.es = s.fs = s.gs = s.ss =
+        (struct kvm_segment){.selector = 16, .type = 3, .s = 1, .present = 1,
+                             .db = 1, .limit = 0xffffffff, .g = 1};
+    s.cr0 = 0x80010033; // paging, supervisor write protect, protected mode
+    s.cr3 = 0x1000;
+    s.cr4 = 0x620;      // PAE, OSFXSR, OSXMMEXCPT. No AVX.
+    s.efer = 0xd01;     // NXE, long mode, SYSCALL
+    call(cpu, KVM_SET_SREGS, &s);
+    struct kvm_regs regs = {.rip = 0x10000, .rsp = 0x100000, .rflags = 2};
+    call(cpu, KVM_SET_REGS, &regs);
+
+    // No loop servicing guest syscalls or faults. Anything except the final
+    // verification result (including a reset on a triple fault) fails the run.
+    call(cpu, KVM_RUN, 0);
+    call(cpu, KVM_GET_REGS, &regs);
+    if (run->exit_reason != KVM_EXIT_IO || run->io.port != 0xf4 ||
+        run->io.direction != KVM_EXIT_IO_OUT || run->io.count != 1 || run->io.size != 4) {
+        fprintf(stderr, "exit=%u rip=%llx rsp=%llx rax=%llx\n",
+                run->exit_reason, regs.rip, regs.rsp, regs.rax);
+        return 1;
+    }
+    uint32_t result = *(uint32_t *)((char *)run + run->io.data_offset);
+    printf("KVM_RUN=1 exit=OUT result=%#x rip=%llx\n", result, regs.rip);
+    return result != 0x4d340001;
+}

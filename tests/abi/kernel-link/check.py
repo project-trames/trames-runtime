@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 
-def build(target, features):
+def kernel_inputs(target, features):
     # Use Cargo's exact artifacts. A second manifest would resolve a different
     # lockfile, and building this as an example would add hosted dev dependencies.
     stream = subprocess.check_output([
@@ -41,6 +41,12 @@ def build(target, features):
                 image = path.with_name('trames-kernel-link')
     if libs != {'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net'} or not image:
         raise RuntimeError(f'unexpected kernel link inputs for {target}: {libs}')
+    return args, image.parent
+
+
+def build(target, features):
+    args, directory = kernel_inputs(target, features)
+    image = directory / 'trames-kernel-link'
     source = Path(__file__).parent / 'src' / 'main.rs'
     subprocess.run([*args, source, '-o', image], check=True)
     return image
@@ -65,7 +71,7 @@ def inspect_elf(image, arch):
         raise RuntimeError(f'entry point outside executable code in {image}')
 
 
-def inspect_code(image, arch):
+def inspect_code(image, arch, *, guest=False):
     libdir = subprocess.check_output(['rustc', '--print', 'target-libdir'], text=True).strip()
     tools = Path(libdir).parent / 'bin'
     suffix = '.exe' if sys.platform == 'win32' else ''
@@ -100,9 +106,10 @@ def inspect_code(image, arch):
             raise RuntimeError(f'unexpected instruction in {image}: {line}')
         if asm.split()[0] in ('svc', 'hvc', 'smc', 'syscall', 'sysenter', 'int'):
             exits.append((symbol, asm.split()[0]))
-    if exits != [('_start', exit_op)]:
+    if exits != ([] if guest else [('_start', exit_op)]):
         raise RuntimeError(f'unexpected host calls in {image}: {exits}')
-    print(f'{arch}: inspected {instructions} instructions, only the test exit enters Linux')
+    status = 'no Linux calls' if guest else 'only the test exit enters Linux'
+    print(f'{arch}: inspected {instructions} instructions, {status}')
 
 
 def main():

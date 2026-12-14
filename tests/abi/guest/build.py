@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Build trusted amd64 fixture ELFs and one identical RAM image for VM transports."""
+from pathlib import Path
+import struct
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / 'kernel-link'))
+from check import inspect_code, inspect_elf, kernel_inputs
+
+PAGE = 4096
+NX = 1 << 63
+
+
+def pack(kernel, user):
+    ram = bytearray(2 << 20)
+
+    def put(addr, value):
+        struct.pack_into('<Q', ram, addr, value)
+
+    for base in (0x1000, 0x2000, 0x3000):
+        put(base, (base + PAGE) | 7)
+
+    def map_pages(start, end, flags):
+        for addr in range(start, end, PAGE):
+            offset = 0x4000 + addr // PAGE * 8
+            if struct.unpack_from('<Q', ram, offset)[0]:
+                raise ValueError(f'overlapping page at {addr:#x}')
+            put(offset, addr | flags | 1)
+
+    map_pages(0x1000, 0x5000, NX | 2)
+    map_pages(0xf0000, 0x100000, NX | 2)
+    map_pages(0x1e0000, 0x1f0000, NX | 6)
+    # 0x1a0000 is reserved, zero-filled, and initially non-present.
+    for elf, start, end, access in [(kernel, 0x10000, 0xef000, 0),
+                                    (user, 0x180000, 0x190000, 4)]:
+        inspect_elf(elf, 'x86_64')
+        data = elf.read_bytes()
+        entry, ph = struct.unpack_from('<QQ', data, 24)
+        stride, count = struct.unpack_from('<HH', data, 54)
+        if entry != start:
+            raise ValueError(f'unexpected entry {entry:#x}')
+        for i in range(count):
+            kind, flags, off, va, _, size, mem = struct.unpack_from(
+                '<IIQQQQQ', data, ph + i * stride)
+            if kind != 1 or not mem:
+                continue
+            if not (start <= va < va + mem <= end and size <= mem and
+                    off + size <= len(data) and flags in (4, 5, 6)):
+                raise ValueError(f'unexpected segment {va:#x} size {mem:#x}')
+            map_pages(va & -PAGE, va + mem, access | (flags & 2) | (0 if flags & 1 else NX))
+            ram[va:va + size] = data[off:off + size]
+    return ram
+
+
+def main():
+    args, directory = kernel_inputs('x86_64-unknown-none', ['--features', 'guest-amd64'])
+    kernel = directory / 'guest-kernel'
+    user = directory / 'guest-user'
+    src = Path('guest/amd64')
+    subprocess.run([*args, '-Cno-redzone=yes', f'-Clink-arg=-T{src}/kernel.ld',
+                    src / 'main.rs', '-o', kernel], check=True)
+    inspect_code(kernel, 'x86_64', guest=True)
+    tools = Path(subprocess.check_output(['rustc', '--print', 'target-libdir'],
+                                         text=True).strip()).parent / 'bin'
+    obj = directory / 'guest-user.o'
+    subprocess.run(['clang', '--target=x86_64-linux-gnu', '-c', HERE / 'user.S',
+                    '-o', obj], check=True)
+    subprocess.run([tools / 'rust-lld', '-flavor', 'gnu', '-m', 'elf_x86_64',
+                    '-T', HERE / 'user.ld', obj, '-o', user], check=True)
+    image = directory / 'guest.ram'
+    image.write_bytes(pack(kernel, user))
+    print(image)
+
+
+if __name__ == '__main__':
+    main()
