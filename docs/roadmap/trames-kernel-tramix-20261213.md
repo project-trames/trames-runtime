@@ -308,6 +308,8 @@
 
 **第一百九十五批进度**见 [AArch64 Guest 定时器、信号文件描述符和 pselect6](../validation/common-kernel-guest-arm-watch-20261214.md)。M6 的单 vCPU 动态入口已接入 timerfd、signalfd4 和 pselect6，复用 Guest 调度器计时和信号队列。31 组原生 Linux 对照与 186 次 Guest 启动通过，另通过 168 次套接字与 78 次 Debian 回归。下一步扩展文件系统节点和路径套接字，继续向实际服务启动推进。
 
+**第一百九十六批进度**见 [AArch64 Guest 文件系统 UNIX 套接字与 v4 节点生命周期](../validation/common-kernel-guest-arm-path-20261214.md)。M6 的单 vCPU 动态入口已支持在可写 /tmp 下绑定 UNIX 套接字、删除、覆盖和交换名称。两端通过 132 次路径测试和 204 次 Alpine 存储测试。下一步扩展可写子目录和链接语义，再继续接入实际应用。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
