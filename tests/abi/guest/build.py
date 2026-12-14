@@ -17,7 +17,7 @@ NX = 1 << 63
 
 
 def pack(kernel, user, *, program=False, avx=False):
-    ram = bytearray(2 << 20)
+    ram = bytearray(4 << 20)
 
     def put(addr, value):
         struct.pack_into('<Q', ram, addr, value)
@@ -41,7 +41,8 @@ def pack(kernel, user, *, program=False, avx=False):
     map_pages(0x190000, 0x191000, NX | 6)  # probe timing records
     map_pages(0x1c0000, 0x1d0000, NX | 6)
     map_pages(0x1e0000, 0x1f0000, NX | 6)
-    # 0x1a0000 is reserved, zero-filled, and initially non-present.
+    # Guest initializes the next leaf table. 0x8000 remains a zero frame.
+    map_pages(0x7000, 0x8000, NX | 2)
     data = user.read_bytes()
     if len(data) > 0x50000:
         raise ValueError('user ELF exceeds the boot file window')
@@ -79,12 +80,12 @@ def main():
     parser.add_argument('--simd', action='store_true', help='enable SSE2 and save state on entry')
     parser.add_argument('--negative', action='store_true', help='damage XMM14 or the upper half of YMM14 (requires --simd)')
     parser.add_argument('--overflow', action='store_true', help='fault on the main stack guard')
-    parser.add_argument('--program', type=Path, help='trusted static ELF in the boot window')
+    programs = parser.add_mutually_exclusive_group()
+    programs.add_argument('--memory', action='store_true', help='build the page and futex workload')
+    programs.add_argument('--program', type=Path, help='trusted static ELF in the boot window')
     parser.add_argument('--avx', action='store_true', help='preserve user YMM upper halves via XSAVE')
-    parser.add_argument('--init', action='store_true', help='build the standalone Linux init example')
+    programs.add_argument('--init', action='store_true', help='build the standalone Linux init example')
     options = parser.parse_args()
-    if options.program and options.init:
-        parser.error('choose a user program or --init')
     if options.overflow and options.negative:
         parser.error('choose one failure probe')
     simd = options.simd
@@ -116,7 +117,6 @@ def main():
         directory = directory / 'negative'
         directory.mkdir(exist_ok=True)
     kernel = directory / 'guest-kernel'
-    user = directory / 'guest-user'
     src = Path('guest/amd64')
     subprocess.run([*args, '-Cno-redzone=yes', f'-Clink-arg=-T{src}/kernel.ld',
                     src / 'main.rs', '-o', kernel], check=True)
@@ -126,16 +126,16 @@ def main():
     if options.program:
         user = options.program
     else:
-        if options.init:
-            user = directory / 'guest-init'
+        name = 'memory' if options.memory else 'init' if options.init else 'user'
+        user = directory / f'guest-{name}'
         obj = user.with_suffix('.o')
-        source = HERE / ('init.S' if options.init else 'user.S')
+        source = HERE / f'{name}.S'
         subprocess.run(['clang', '--target=x86_64-linux-gnu', '-c',
                         f'-DUSER_AVX={int(options.avx)}', source, '-o', obj], check=True)
         subprocess.run([tools / 'rust-lld', '-flavor', 'gnu', '-m', 'elf_x86_64',
                         '-T', HERE / 'user.ld', obj, '-o', user], check=True)
-    program = bool(options.program or options.init)
-    image = directory / ('program.ram' if program else 'guest.ram')
+    program = bool(options.program or options.init or options.memory)
+    image = directory / ('memory.ram' if options.memory else 'program.ram' if program else 'guest.ram')
     image.write_bytes(pack(kernel, user, program=program, avx=options.avx))
     print(image)
 

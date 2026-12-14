@@ -102,7 +102,10 @@ pub fn dispatch(args: [u64; 6], frame: &mut Frame) -> schedule::Action {
         Err(Failure::Error(errno)) => 0u64.wrapping_sub(u64::from(errno)),
         Err(Failure::Page(never)) => match never {},
         Ok(Ready::Wait(wait, _)) => {
-            assert!(q.blocked.is_none() && q.completed.is_none());
+            // A waker may immediately park on the next turn before the
+            // peer consumes its result. Both records must survive the switch.
+            assert!(q.blocked.is_none());
+            assert!(q.completed.is_none_or(|(owner, _)| owner != pid));
             q.blocked = Some(wait);
             return Action::Park;
         }
@@ -118,6 +121,7 @@ fn deliver(q: &mut Queue, selected: Selection<Cpu>) -> u64 {
             let wait = q.blocked.take().unwrap();
             assert!(Arc::ptr_eq(&wait.ticket, ticket) && wait.woken());
             let value = wait.complete(Resume::Wake, |_| unreachable!());
+            assert!(q.completed.is_none());
             q.completed = Some((ticket.pid, value));
             true
         },

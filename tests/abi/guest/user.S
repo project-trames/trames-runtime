@@ -49,8 +49,22 @@ _start:
     jne fail
     mov qword ptr [rip + zeroed], 1
     call timings
+    // The scratch word, TID addresses and futexes now belong to an
+    // ordinary private mapping. First read and first store fault separately.
+    mov edi, 0x200000
+    mov esi, 4096
+    mov edx, 3
+    mov r10d, 0x100022
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, 9
+    syscall
+    cmp rax, rdi
+    jne fail
+    cmp qword ptr [rdi], 0
+    jne fail
     // Invalid flags and invalid TLS cannot publish a task or consume a TID.
-    mov edi, 0x1a0028
+    mov edi, 0x200028
     mov dword ptr [rdi], 1
     mov eax, 218
     syscall
@@ -71,8 +85,8 @@ _start:
     cmp rax, -1
     jne fail
     mov edi, 0x1390f00
-    mov edx, 0x1a0020
-    mov r10d, 0x1a0024
+    mov edx, 0x200020
+    mov r10d, 0x200024
     mov r8d, 0x1c0000
     mov r12d, 0x5a5a
     movq xmm13, r12
@@ -196,17 +210,17 @@ after_pid:
     cmp qword ptr fs:[0], 1
     jne peer
     xor eax, eax
-    cmp [0x1a0000], rax
+    cmp [0x200000], rax
     jne fail
-    mov [0x1a0000], rbx
+    mov [0x200000], rbx
     mov r12, 0
     jmp handoff
 peer:
     mov r12, 1
 handoff:
-    cmp [0x1a0008], r12
+    cmp [0x200008], r12
     jne fail
-    inc qword ptr [0x1a0008]
+    inc qword ptr [0x200008]
     mov eax, 24
     syscall
     test rax, rax
@@ -218,10 +232,10 @@ handoff:
     add r12, 2
     cmp r12, 64
     jb handoff
-    cmp qword ptr [0x1a0008], 64
+    cmp qword ptr [0x200008], 64
     jne fail
     mov rax, 0x123456789abcdef0
-    cmp [0x1a0000], rax
+    cmp [0x200000], rax
     jne fail
     cmp r8, 8
     jne fail
@@ -253,7 +267,7 @@ handoff:
     mov ecx, 0x23456789
     mov r11d, 0x6543210
 compute:
-    cmp dword ptr [0x1a0018], 1
+    cmp dword ptr [0x200018], 1
     je resumed
     dec eax
     jnz compute
@@ -269,7 +283,7 @@ resumed:
     syscall
     cmp rax, 0x1234
     jne fail
-    cmp dword ptr [0x1a001c], 1
+    cmp dword ptr [0x20001c], 1
     jne fail
     lea rdi, [rip + compute]
     lea rsi, [rip + resumed]
@@ -278,10 +292,10 @@ resumed:
     mov [0x190ff8], rax
     jmp wait_test
 signal_peer:
-    mov dword ptr [0x1a0018], 1
+    mov dword ptr [0x200018], 1
     mov eax, 24
     syscall
-    mov dword ptr [0x1a001c], 1
+    mov dword ptr [0x20001c], 1
     mov eax, 24
     syscall
 wait_test:
@@ -301,7 +315,7 @@ second_dup:
     cmp rax, 4
     jne fail
 dup_done:
-    mov edi, 0x1a0010
+    mov edi, 0x200010
     xor r10d, r10d
     cmp qword ptr fs:[0], 1
     jne wake
@@ -323,7 +337,7 @@ dup_done:
     jne fail
     // Join on CLONE_CHILD_CLEARTID. The shared key must differ from
     // the private key even though both threads use the same virtual word.
-    mov edi, 0x1a0024
+    mov edi, 0x200024
     xor esi, esi
     mov edx, 2
     mov eax, 202
@@ -332,7 +346,7 @@ dup_done:
     jne fail
     cmp dword ptr [rdi], 0
     jne fail
-    cmp dword ptr [0x1a0028], 1
+    cmp dword ptr [0x200028], 1
     jne fail
     jmp verify
 wake:
@@ -362,7 +376,7 @@ wake:
     syscall
     cmp qword ptr fs:[0], 2
     jne fail
-    mov edi, 0x1a0024
+    mov edi, 0x200024
     mov esi, 129
     mov edx, 1
     mov eax, 202

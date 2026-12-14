@@ -108,5 +108,6 @@ extern "C" fn load_user() -> u64 {
             asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags));
         }
     }
+    super::anonymous::init();
     layout.entry
 }

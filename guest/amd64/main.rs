@@ -14,6 +14,7 @@ use trames_execution::{
 use trames_kernel::sync::guest::{Preemption, SingleCpu, SpinLock};
 
 extern crate alloc;
+mod anonymous;
 #[path = "../../tests/abi/kernel-link/src/arena.rs"]
 mod arena;
 mod console;
@@ -88,7 +89,6 @@ impl SingleCpu for Cpu {
 
 static PREEMPT: Preemption = Preemption::new();
 static NESTED: SpinLock<Residency> = SpinLock::new(Residency::ABSENT);
-static PAGE: SpinLock<Residency> = SpinLock::new(Residency::ABSENT);
 
 // Called only after moving the complete user frame off the interrupt
 // stack or after unwinding dispatch. Never consume while a guard is live.
@@ -118,6 +118,9 @@ extern "C" fn dispatch(frame: &mut Frame, image: *const core::mem::MaybeUninit<F
     frame.rax = match call {
         1 | 3 | 32 => return console::run(call, frame, false),
         0x7fff0004 => return console::run(32, frame, true),
+        9 | 10 | 11 | 28 => {
+            anonymous::syscall(call, entry.args).unwrap_or_else(|n| 0u64.wrapping_sub(u64::from(n)))
+        }
         39 | 186 => u64::from(
             schedule::current()
                 .query(if call == 39 { 172 } else { 178 })
@@ -133,7 +136,7 @@ extern "C" fn dispatch(frame: &mut Frame, image: *const core::mem::MaybeUninit<F
         0x7fff0002 => {
             // Deterministically enter the same IST gate while pinned. A
             // CPL0 interrupt must not replace this partially completed call.
-            let guard = PAGE.try_lock(&PREEMPT, 0).unwrap();
+            let guard = NESTED.try_lock(&PREEMPT, 0).unwrap();
             let tid = schedule::current().tid;
             // SAFETY: synchronous gate 64 uses IST1. The APIC one-shot has
             // completed. No interrupt is in service when issuing this EOI.
@@ -173,9 +176,8 @@ extern "C" fn dispatch(frame: &mut Frame, image: *const core::mem::MaybeUninit<F
             return Action::Exit;
         }
         60 => {
-            let resident = *PAGE.try_lock(&PREEMPT, 0).unwrap() == Residency::RESIDENT;
             let nested = *NESTED.try_lock(&PREEMPT, 0).unwrap() == Residency::RESIDENT;
-            if entry.args[0] != 0 || !resident || !nested || PREEMPT.disabled() {
+            if entry.args[0] != 0 || !nested || PREEMPT.disabled() {
                 finish(0xbad1)
             }
             schedule::retire();
@@ -205,23 +207,30 @@ fn nested_fault() {
 
 #[no_mangle]
 extern "C" fn page_fault(address: u64, error: u64) {
-    // Accept only separate pre-zeroed frames for user and nested faults.
-    // Reject fetches, protection, reserved bits and wrong privilege.
-    let base = address & !4095;
-    let (page, flags) = match (base, error) {
-        (0x1a0000, 4 | 6) => (&PAGE, 7),
-        (0x1b0000, 0) => (&NESTED, 3),
-        _ => finish(0xbad20000 | error as u32),
+    use trames_execution::memory::Access;
+    let access = match error {
+        4 => Some(Access::Read),
+        6 | 7 => Some(Access::Write),
+        20 => Some(Access::Execute),
+        _ => None,
     };
-    let mut state = page.try_lock(&PREEMPT, 0).unwrap();
-    if state.admission(error == 6) != Admission::FirstTouch {
+    if access.is_some_and(|a| anonymous::admit(address, a, Some(error & 1 != 0))) {
+        return;
+    }
+    // The only permitted supervisor fault is the nested-entry test.
+    let base = address & !4095;
+    if error != 0 || base != 0x1b0000 || !image::probe() {
+        finish(0xbad20000 | error as u32)
+    }
+    let mut state = NESTED.try_lock(&PREEMPT, 0).unwrap();
+    if state.admission(false) != Admission::FirstTouch {
         finish(0xbad3)
     }
     // SAFETY: one resident supervisor-only page table. No other CPU or
     // writer can own this PTE. User access begins after the local invalidation.
     unsafe {
         let leaf = (0x4000 + base / 4096 * 8) as *mut u64;
-        leaf.write_volatile(base | (1 << 63) | flags);
+        leaf.write_volatile(base | (1 << 63) | 3);
         asm!("invlpg [{}]", in(reg) base, options(nostack, preserves_flags));
     }
     *state = Residency::RESIDENT;

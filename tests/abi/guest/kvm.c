@@ -11,7 +11,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-enum { RAM = 2 << 20 };
+enum { RAM = 4 << 20 };
 
 static int check(int result, const char *name) {
     if (result < 0) {

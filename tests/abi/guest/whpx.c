@@ -10,7 +10,7 @@
     fprintf(stderr, "%s failed: %#lx\n", #expr, (unsigned long)hr); return 2; \
 } } while (0)
 
-enum { RAM = 2 << 20 };
+enum { RAM = 4 << 20 };
 
 int main(int argc, char **argv) {
     if (argc != 2) return 2;

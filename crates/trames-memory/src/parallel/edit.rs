@@ -2,13 +2,6 @@
 //! Original-mm anonymous edits; complex mappings keep joined custody.
 use super::*;
 
-#[derive(Clone, Copy, Debug)]
-pub enum AnonymousEdit {
-    Unmap,
-    Protect(Permissions),
-    Discard,
-}
-
 impl View {
     /// Covers cold metadata lookup and PTE installation. End the closure
     /// before waiting for any TLB acknowledgement.

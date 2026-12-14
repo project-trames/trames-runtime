@@ -4,6 +4,7 @@
 
 pub mod changes;
 pub mod dirty;
+pub mod mapping;
 pub mod residency;
 pub mod revocation;
 

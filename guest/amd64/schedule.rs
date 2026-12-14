@@ -191,7 +191,9 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut MaybeU
     let mut slot = [(0, 0)];
     assert!(assign_into(queue[..count].iter().copied(), 1, &mut slot) == [(next.tid, 0)]);
     assert!(next.tid != tid && next.frame.cs == 35 && next.frame.ss == 27);
-    assert!((0x180000..0x190000).contains(&next.frame.rip));
+    // A task may return into executable anonymous memory. IRET targets
+    // CPL3 and the current page tables enforce user and execute rights.
+    assert!(next.frame.rip < X86_64Abi::ADDRESS_LIMIT);
     assert!(next.frame.rsp < 1 << 47 && next.frame.flags & 0x37000 == 0);
 
     let mut saved = Context {

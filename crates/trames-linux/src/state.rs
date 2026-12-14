@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::{errno, io_errno, OutputFd, SyscallOutcome, MAX_WRITE};
 use crate::LinuxMemoryAbi;
+use trames_execution::memory::mapping;
 use trames_execution::{Aarch64Abi, Registers};
 use trames_memory::{
     Access, CpuMemory, Memory, MemoryError, Permissions, UserMemoryAccess, ADDRESS_LIMIT, PAGE_SIZE,
@@ -1093,12 +1094,7 @@ impl Linux {
         out
     }
     pub(crate) fn page_length(len: u64) -> Result<u64> {
-        if len == 0 {
-            return Err(Errno(22));
-        }
-        len.checked_add(PAGE_SIZE - 1)
-            .map(|n| n & !(PAGE_SIZE - 1))
-            .ok_or(Errno(22))
+        mapping::page_length(len).map_err(Errno)
     }
     #[cfg(test)]
     fn brk(&mut self, address: u64, memory: &mut Memory) -> u64 {
@@ -1389,37 +1385,15 @@ impl Linux {
         a: [u64; 6],
         memory: &Memory,
     ) -> Result<MmapPlan> {
-        let len = Self::page_length(a[1]).map_err(|e| if a[1] != 0 { Errno(12) } else { e })?;
-        let reservation = a[2] == 0 && a[3] & 0x23 == 0x22;
-        if a[3] & 0x23 != 0x22 && len > trames_memory::MAX_DESCRIBED_BYTES as u64 {
-            return Err(Errno(12));
-        }
-        let flags = a[3];
-        let shared = flags & 3 != 2;
-        // Linux currently treats MAP_STACK as an advisory no-op. glibc uses
-        // it for thread-stack reservations even when the initial prot is NONE.
-        const ALLOWED: u64 = 3
-            | 0x10
-            | 0x20
-            | 0x800
-            | 0x1000
-            | 0x2000
-            | 0x4000
-            | 0x8000
-            | 0x10000
-            | 0x20000
-            | 0x100000;
-        if a[2] & !7 != 0
-            || flags & !(ALLOWED | A::MMAP_FLAGS_EXTRA) != 0
-            || flags & 3 == 0
-            || !a[5].is_multiple_of(PAGE_SIZE)
-        {
-            return Err(Errno(22));
-        }
-        if flags & 3 == 3 && flags & 0x20 != 0 {
-            return Err(Errno(22));
-        }
-        let fixed = flags & (0x10 | 0x100000) != 0;
+        let request = mapping::Request::parse::<A>(a, trames_memory::MAX_DESCRIBED_BYTES as u64)
+            .map_err(Errno)?;
+        let mapping::Request {
+            len,
+            flags,
+            shared,
+            fixed,
+            reservation,
+        } = request;
         // RLIMIT_AS covers virtual ownership, not resident bytes or lazy budgets.
         let limit = self.vfs.memory_resource_limits().address_space();
         if limit != u64::MAX {
@@ -1444,12 +1418,7 @@ impl Linux {
                 return Err(Errno(12));
             }
         }
-        if fixed && !a[0].is_multiple_of(PAGE_SIZE) {
-            return Err(Errno(22));
-        }
-        if fixed && !A::mapping_fits(a[0], len) {
-            return Err(Errno(12));
-        }
+        request.validate_fixed::<A>(a[0]).map_err(Errno)?;
         let hint = A::hint_address(a[0], flags);
         let hinted = !fixed
             && a[0] != 0
