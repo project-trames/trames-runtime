@@ -13,6 +13,7 @@ use trames_kernel::sync::guest::Preemption;
 mod arena;
 #[path = "../common/image.rs"]
 mod boot;
+mod irq;
 mod memory;
 mod schedule;
 mod smp;

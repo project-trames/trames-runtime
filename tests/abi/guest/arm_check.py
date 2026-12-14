@@ -104,7 +104,7 @@ def threads(runner, image, path, negative=False, pause=False):
         print('threads', waves, rounds, hex(code), calls, stack, ns, *tasks, flush=True)
 
 
-def pair(runner, image, path, hold=False):
+def pair(runner, image, path, hold=False, gic=False):
     data = bytearray(image.with_name('threads.ram').read_bytes())
     offset = data.index(b'M5thread') + 8
     cases = [(0, 1024, 2), (0, 64, 128), (4, 4096, 0),
@@ -114,7 +114,8 @@ def pair(runner, image, path, hold=False):
     for mode, waves, rounds in cases:
         struct.pack_into('<III', data, offset, waves, rounds, mode)
         path.write_bytes(data)
-        result = subprocess.run([runner, path, '--smp'], capture_output=True, text=True, timeout=8)
+        flag = '--smp-gic' if gic else '--smp'
+        result = subprocess.run([runner, path, flag], capture_output=True, text=True, timeout=8)
         out = result.stdout
         if result.returncode or 'OUTPUT \n' not in out:
             raise ValueError(f'pair {mode}: {result.returncode} {out} {result.stderr}')
@@ -157,12 +158,77 @@ def pair(runner, image, path, hold=False):
             owner, waiter = sorted(reports, key=lambda r: -r[1])
             if owner[1] < 3000000 or any(owner[2:]) or waiter[1] or not all(waiter[2:]):
                 raise ValueError(f'bad lock accounting: {out}')
+            if gic:
+                reports = re.findall(r'^DEFERRED (.*)$', out, re.M)
+                rows = [list(map(int, row.split())) for row in re.findall(r'^IRQ (.*)$', out, re.M)]
+                if len(reports) != 1 or len(rows) != 2 or sleeps or kicks:
+                    raise ValueError(f'missing deferred IRQ test: {out}')
+                cpu, ctl, before = map(int, reports[0].split())
+                if (cpu != owner[0] or ctl & 7 != 5 or rows[cpu][0] != cpu
+                        or rows[cpu][4] <= before or any(r[5] for r in rows)):
+                    raise ValueError(f'bad deferred timer: {out}')
+                print('deferred', cpu, hex(ctl), before, rows[cpu][4], flush=True)
             print('holder', owner[0], 'pause_ns', owner[1], 'wait_ns',
                   round(1e9 * waiter[2] / waiter[3]), flush=True)
         elif reports:
             raise ValueError('unexpected lock interruption')
         print('pair', mode, waves, rounds, calls, faults, switches, waits, early, migrations,
               sleeps, kicks, cpus[0][1], cpus[1][1], ns, flush=True)
+
+
+def preempt(runner, image, path, negative=False):
+    data = bytearray(image.with_name('threads.ram').read_bytes())
+    offset = data.index(b'M5thread') + 8
+    # The ring needs all 16 participants. Even one full traversal after
+    # startup is impossible with two CPUs and only voluntary scheduling.
+    cases = [(1, 8, 1, 8)] if negative else [
+        (1, None, 0, 0), (1, 8, 1, 64), (2, 8, 1, 64),
+        (2, 0, 1024, 2), (2, 0, 64, 128),
+    ]
+    for n, mode, waves, rounds in cases:
+        if mode is not None:
+            struct.pack_into('<III', data, offset, waves, rounds, mode)
+            if negative:
+                struct.pack_into('<Q', data, 0x11f010, 2)
+            path.write_bytes(data)
+        flag = '--gic' if n == 1 else '--smp-gic'
+        result = subprocess.run([runner, image if mode is None else path, flag],
+                                capture_output=True, text=True, timeout=8)
+        out = result.stdout
+        if result.returncode or 'FAULT 0 0 0\n' not in out:
+            raise ValueError(f'preempt {n} {mode}: {result.returncode} {out} {result.stderr}')
+        code, calls, faults, stack, ns = (int(v, 0) for v in re.search(r'^RESULT (.*)$', out, re.M)[1].split())
+        births, switches, waits, wakes, exits = map(int, re.search(r'^TASKS (.*)$', out, re.M)[1].split())
+        rows = [list(map(int, row.split())) for row in re.findall(r'^IRQ (.*)$', out, re.M)]
+        if len(rows) != n or not ns or not 0 < stack < 65536:
+            raise ValueError(f'bad clock report: {out}')
+        for i, (cpu, ticks, hz, arms, fired, slices, ipis, spurious, idle) in enumerate(rows):
+            if (cpu != i or not hz or ticks != (hz + 3999) // 4000 or slices > fired
+                    or (n == 1 and (ipis or idle))):
+                raise ValueError(f'bad timer programming: {out}')
+        cpus = [list(map(int, r.split())) for r in re.findall(r'^CPU (.*)$', out, re.M)]
+        if n == 2 and (len(cpus) != 2 or any(c[2] or c[3] or not c[4] or not 0 < c[1] < 65536
+                                             for c in cpus)):
+            raise ValueError(f'host idle or missing CPU: {out}')
+        arms, fired, slices, ipis, spurious, idle = [sum(r[j] for r in rows) for j in range(3, 9)]
+        if negative:
+            if code != 0x4d350063 or not slices or not switches:
+                raise ValueError(f'IRQ damage not detected: {out}')
+        elif mode is None:
+            if ((code, calls, faults, switches) != (0x4d350025, 4107, 7, 0)
+                    or any((arms, fired, slices, ipis, spurious, idle))):
+                raise ValueError(f'unnecessary tick: {out}')
+        else:
+            if ((code, births, exits) != (0x4d350025, 15 * waves, 15 * waves + 1)
+                    or waits != wakes or switches < births or slices > switches):
+                raise ValueError(f'bad completion: {out}')
+            if mode == 8:
+                if faults != 15 or any(r[5] < rounds - 1 for r in rows):
+                    raise ValueError(f'CPU monopolized: {out}')
+            elif not waits or not idle or not ipis or faults != 15:
+                raise ValueError(f'no idle delivery: {out}')
+        print('preempt', n, mode, waves, rounds, hex(code), switches, waits, arms, fired,
+              *(r[5] for r in rows), ipis, spurious, idle, ns, flush=True)
 
 
 def exercise(args, directory):
@@ -174,6 +240,15 @@ def exercise(args, directory):
         result = subprocess.run([native], capture_output=True, timeout=8)
         if result.returncode != 37 or result.stdout:
             raise ValueError(f'bad native threads: {result}')
+        if args.preempt:
+            data = bytearray(native.read_bytes())
+            struct.pack_into('<III', data, data.index(b'M5thread') + 8, 1, 4, 8)
+            ring = directory / 'ring'
+            ring.write_bytes(data)
+            ring.chmod(0o700)
+            result = subprocess.run([ring], capture_output=True, timeout=10)
+            if result.returncode != 37 or result.stdout:
+                raise ValueError(f'bad native preemption: {result}')
         print('native passed', flush=True)
     runner = args.runner.resolve()
     images = [args.integer, args.simd, args.clobber, args.negative]
@@ -194,14 +269,21 @@ def exercise(args, directory):
             run(runner, path, selector)
         print(image, 'passed', ns, stack, len(DENIED), flush=True)
         threads(runner, image, path)
+        if args.preempt:
+            preempt(runner, image, path)
         if args.smp:
             pair(runner, image, path)
         if args.hold and image != args.clobber:
-            pair(runner, image.parent / 'pause' / image.name, path, hold=True)
+            probe = image.parent / 'pause' / image.name
+            pair(runner, probe, path, hold=True)
+            if args.preempt:
+                pair(runner, probe, path, hold=True, gic=True)
         if args.pause:
             threads(runner, image, path, pause=True)
     run(runner, args.negative, negative=True)
     threads(runner, args.negative, path, negative=True)
+    if args.preempt:
+        preempt(runner, args.negative, path, negative=True)
     print('lost Q31 upper half detected', flush=True)
     if not args.samples:
         return
@@ -226,6 +308,7 @@ def exercise(args, directory):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', type=Path)
+    parser.add_argument('--preempt', action='store_true', help='enable GICv3, virtual timers and cross-CPU interrupts')
     parser.add_argument('--hold', action='store_true', help='use separate --pause images to suspend a lock holder')
     parser.add_argument('--smp', action='store_true', help='exercise migration, idle, concurrent walks and revocation')
     parser.add_argument('--pause', action='store_true', help='force EL0 and EL1 stops on the host')

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! EL1 CPU-local state and the idle doorbell. Active vCPUs share Guest
-//! objects directly. Only a CPU armed for sleep needs a host notification.
+//! objects directly. Use SGIs when available and MMIO for cooperative idle.
 use core::arch::asm;
 use trames_kernel::sync::guest::{Guard, Preemption, SpinLock};
 
@@ -44,8 +44,16 @@ fn doorbell(value: u32) {
 }
 
 pub fn sleep() {
-    doorbell(1)
+    if super::irq::pair() {
+        super::irq::sleep()
+    } else {
+        doorbell(1)
+    }
 }
 pub fn notify() {
-    doorbell(2)
+    if super::irq::pair() {
+        super::irq::notify()
+    } else {
+        doorbell(2)
+    }
 }

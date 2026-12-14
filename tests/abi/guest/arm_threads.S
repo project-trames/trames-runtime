@@ -49,8 +49,11 @@ _start:
     b.ne fail
     cmp w25, #2
     b.eq deadlock
+    cmp w25, #8
+    b.eq thread_test
     cmp w25, #4
     b.hs parallel
+thread_test:
     mov x9, #82
     msr tpidr_el0, x9
     .irp r,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
@@ -83,6 +86,8 @@ spawn:
     cmp x9, x0
     b.ne fail
     cbz w25, accepted
+    cmp w25, #8
+    b.eq accepted
     cmp x0, x26
     b.ls fail
     mov x26, x0
@@ -92,6 +97,8 @@ accepted:
     cmp x19, #16
     b.lo spawn
     cbz w25, start_children
+    cmp w25, #8
+    b.eq start_children
     b spawn
 capacity:
     cmn x0, #11
@@ -102,6 +109,12 @@ capacity:
     cmn w10, #1
     b.ne fail
 start_children:
+    cmp w25, #8
+    b.ne cooperative
+    mov x19, #0
+    bl rotate
+    b join_all
+cooperative:
     mov x8, #124
     svc #0
     cbnz x0, fail
@@ -213,6 +226,11 @@ child:
     lsl x27, x27, #22
     msr fpcr, x27
     msr fpsr, x19
+    cmp w25, #8
+    b.ne register_wait
+    bl rotate
+    b verify
+register_wait:
     adr x0, ready
 2:
     ldaxr w9, [x0]
@@ -253,6 +271,8 @@ verify:
     svc #0
     cmp x0, x26
     b.ne fail
+    cmp w25, #8
+    b.eq done
     cbz w24, done
     sub w24, w24, #1
     mov x8, #124
@@ -266,6 +286,35 @@ done:
     mov x8, #93
     svc #0
     b fail
+
+// Sixteen CPU-bound participants. No syscall, yield or memory fault
+// between turns. A cooperative scheduler cannot complete this ring.
+rotate:
+    adr x10, gate
+    mov w11, w19
+    mov w12, w24
+    mov x0, x26
+    mov x1, x20
+    mov x8, #0x456
+1:
+    cmp w19, #16
+2:
+    ldar w9, [x10]
+    eor w9, w9, w11
+    cbnz w9, 2b
+    b.hs fail
+    cmp x0, x26
+    b.ne fail
+    cmp x1, x20
+    b.ne fail
+    cmp x8, #0x456
+    b.ne fail
+    add w9, w11, #1
+    stlr w9, [x10]
+    add w11, w11, #16
+    subs w12, w12, #1
+    b.ne 1b
+    ret
 
 check_vectors:
     sub sp, sp, #512

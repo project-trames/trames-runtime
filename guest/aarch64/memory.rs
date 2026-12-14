@@ -277,6 +277,9 @@ mod probe {
     pub fn acquire(i: usize, access: Access) -> Guard<'static, Space> {
         let pin = smp::pin();
         assert!(!pin.disabled());
+        if access == Access::Write && PHASE.load(Acquire) == 0 {
+            super::super::irq::competing();
+        }
         let mut began = None;
         let guard = loop {
             if let Some(g) = SPACE.try_lock(pin, 12) {
@@ -303,6 +306,7 @@ mod probe {
             unsafe {
                 asm!("dsb ish", "str w0, [x1]", in("w0") 3u32, in("x1") 0x600008u64, options(nostack))
             }
+            super::super::irq::check_deferred();
             PHASE.store(2, Release);
         }
         guard

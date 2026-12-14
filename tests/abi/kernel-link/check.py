@@ -144,8 +144,8 @@ def inspect_code(image, arch, *, guest=False, simd=False, avx=False):
             exits.append((symbol, asm.split()[0]))
     if arm_guest:
         saved = [op for name, op in extended if name == 'sync_entry']
-        if len(initial) != 34 or exits or any(name in ('_start', 'unexpected', 'vectors', 'leave_vm')
-                                             for name, _ in extended):
+        integer = {'_start', 'unexpected', 'vectors', 'leave_vm', 'peer_entry', 'irq_entry', 'dispatch_irq'}
+        if len(initial) != 34 or exits or any(name in integer for name, _ in extended):
             raise RuntimeError(f'unexpected ARM boot or exit instructions: {initial}, {exits}')
         expected = ['stp'] * 16 + ['mrs'] * 2 + ['msr'] * 4 + ['ldp'] * 16 if simd else []
         transfer = [] if simd else (

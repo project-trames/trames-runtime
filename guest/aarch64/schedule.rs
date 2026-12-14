@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Cooperative scheduling across two vCPUs. Returns to assembly separate dispatch
+//! Voluntary and timer-driven scheduling across two vCPUs. Returns to assembly separate dispatch
 //! from task transfer. No pointer into an EL1 frame survives that transfer.
-use super::{finish, finish_group, memory, smp, Frame};
+use super::{finish, finish_group, irq, memory, smp, Frame};
 use core::{
     arch::asm,
     cell::{Cell, RefCell},
@@ -32,6 +32,9 @@ fn active() -> Key {
 struct Run {
     queue: Queue,
     sleeping: [bool; 2],
+    // If selected without competition, a CPU may run indefinitely
+    // unless the first new arrival requests a local timer.
+    untimed: [bool; 2],
     status: Option<u64>,
     retiring: usize,
     finished: bool,
@@ -41,6 +44,7 @@ impl Default for Run {
         Self {
             queue: Queue::default(),
             sleeping: [false; 2],
+            untimed: [true, false],
             status: None,
             retiring: 0,
             finished: false,
@@ -50,7 +54,16 @@ impl Default for Run {
 impl Run {
     // Under the same lock as sleep registration and ready publication.
     fn kick(&mut self) -> bool {
-        self.queue.count != 0 && core::mem::take(&mut self.sleeping[1 - smp::cpu()])
+        let cpu = smp::cpu();
+        let peer = 1 - cpu;
+        if self.queue.count == 0 {
+            return false;
+        }
+        self.untimed[cpu] = false;
+        if core::mem::take(&mut self.sleeping[peer]) {
+            return true;
+        }
+        irq::pair() && core::mem::take(&mut self.untimed[peer])
     }
 }
 static QUEUE: SpinLock<Option<Run>> = SpinLock::new(None);
@@ -62,6 +75,7 @@ static WAITERS: [SpinLock<Waiters>; SHARDS] = [const { SpinLock::new(Waiters::EM
 pub enum Action {
     Return = 0,
     Yield,
+    Slice,
     Park,
     Exit,
 }
@@ -173,6 +187,7 @@ pub fn clone_thread(
     if kick {
         smp::notify();
     }
+    irq::competing();
     record(0);
     Ok(u64::from(task.tid))
 }
@@ -286,6 +301,7 @@ fn wake(key: WordKey, limit: u32, bits: u32) -> u64 {
         if kick {
             smp::notify();
         }
+        irq::competing();
     }
     n as u64
 }
@@ -303,23 +319,31 @@ fn record(index: usize) {
 extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut Vectors) {
     assert!(!smp::pin().disabled());
     let old = active();
-    if action == Action::Yield
-        && smp::lock(&QUEUE)
-            .as_ref()
-            .is_none_or(|r| r.queue.count == 0)
-    {
-        return;
+    if matches!(action, Action::Yield | Action::Slice) {
+        let mut owner = smp::lock(&QUEUE);
+        let Some(run) = owner.as_mut() else { return };
+        if run.queue.count == 0 {
+            if action == Action::Slice {
+                run.untimed[smp::cpu()] = true;
+            }
+            return;
+        }
     }
+    irq::stop();
     let departure = match action {
         Action::Return => unreachable!(),
         Action::Exit => {
             retire(old, frame.x[0]);
             None
         }
-        Action::Yield => Some(Departure::Yield(save(old, *frame, _image))),
+        Action::Yield | Action::Slice => Some(Departure::Yield(save(old, *frame, _image))),
         Action::Park => Some(Departure::Park(save(old, *frame, _image))),
     };
     select(departure, action == Action::Exit, frame, _image);
+    // A peer may have taken the last rival before handoff.
+    if action == Action::Slice && active() != old {
+        irq::rotation();
+    }
 }
 
 #[no_mangle]
@@ -336,6 +360,7 @@ fn select(
     let (task, result) = loop {
         let mut owner = smp::lock(&QUEUE);
         let run = owner.get_or_insert_with(Run::default);
+        run.sleeping[smp::cpu()] = false;
         let q = &mut run.queue;
         // A peer may be delivering the last wake without an active slot.
         if core::mem::take(&mut retired) {
@@ -352,10 +377,15 @@ fn select(
         }
         if let Some((task, _)) = q.select() {
             let result = q.results[task.slot].take();
+            let compete = q.count != 0;
+            run.untimed[smp::cpu()] = !compete;
             let kick = run.kick();
             drop(owner);
             if kick {
                 smp::notify();
+            }
+            if compete {
+                irq::competing();
             }
             break (task, result);
         }
@@ -376,6 +406,7 @@ fn select(
             // No external wake source or timer in this profile.
             finish(0xbad6);
         }
+        run.untimed[smp::cpu()] = false;
         run.sleeping[smp::cpu()] = true;
         drop(owner);
         smp::sleep();
@@ -388,7 +419,8 @@ fn select(
         // Negative image only: damage the saved high half of Q31 on
         // delivery, even when exception entry and clone were correct.
         #[cfg(lose_q31)]
-        {
+        // SAFETY: immutable supervisor-only fault injection selector.
+        if unsafe { (0x11f010 as *const u64).read() } == 1 {
             slot.fp.lanes[63] = 0;
         }
     }

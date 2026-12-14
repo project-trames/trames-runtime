@@ -36,6 +36,9 @@ def pack(kernel, user):
     put(0x3008, 0x7003)
     put(0x3010, 0x200000 | (RW & ~2))  # EL1 direct map
     put(0x3018, 0x600000 | PXN | UXN | 0x405)  # terminal device
+    # GICv3 distributor and redistributors, EL1 Device-nGnRE.
+    for addr in (0x8000000, 0xa000000):
+        put(0x3000 + (addr >> 21) * 8, addr | PXN | UXN | 0x405)
     pages(0x1000, 0x5000, RW)
     pages(0x6000, 0x8000, RW)
     pages(0xa000, 0xb000, RW)

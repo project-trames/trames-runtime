@@ -34,10 +34,18 @@ _start:
     movk x0, #0x34d4, lsl #16
     msr sctlr_el1, x0
     isb
+    bl init_irq
     cbnz x19, peer_entry
     bl load_user
     msr elr_el1, x0
+    // Only EL0 admits IRQs. EL1 dispatch and transfer run masked.
+    mov x1, #0xf000
+    movk x1, #0x11, lsl #16
+    ldr x1, [x1,#24]
     mov x0, #0x3c0
+    cbz x1, 1f
+    bic x0, x0, #0x80
+1:
     msr spsr_el1, x0
     mov x0, #{sp_low}
     movk x0, #{sp_high}, lsl #16
@@ -57,7 +65,9 @@ vectors:
     .endr
     b sync_entry
     .balign 128
-    .rept 7
+    b irq_entry
+    .balign 128
+    .rept 6
         b unexpected
         .balign 128
     .endr
@@ -151,11 +161,19 @@ peer_entry:
 .endif
     mov x1, sp
     bl enter_peer
+    mov x19, #0
     b .Lreturn_user
 
+irq_entry:
+    sub sp, sp, #288
+    xpairs stp
+    mov x19, #1
+    b .Lsaved
 sync_entry:
     sub sp, sp, #288
     xpairs stp
+    mov x19, #0
+.Lsaved:
     mrs x9, sp_el0
     stp x30, x9, [sp,#240]
     mrs x9, elr_el1
@@ -178,10 +196,15 @@ sync_entry:
     bl initial_fp
 .endif
 .endif
+    cbnz x19, .Lirq
     mrs x1, esr_el1
     mrs x2, far_el1
     mov x3, sp
     bl dispatch
+    b .Laction
+.Lirq:
+    bl dispatch_irq
+.Laction:
     cbz w0, .Lreturn_user
     // No syscall borrow or stack-local state survives this boundary.
     mov x2, sp
@@ -202,7 +225,13 @@ sync_entry:
     mov x9, #0xf000
     movk x9, #0x11, lsl #16
     ldr x9, [x9,#16]
-    cbnz x9, 2f
+    // Mode 2 isolates damage to an asynchronous IRQ return. x19
+    // is callee-saved up to this point, even across task selection.
+    cbz x9, 3f
+    cmp x9, #2
+    b.ne 2f
+    cbz x19, 2f
+3:
     str xzr, [sp,#504] // negative control: lose only Q31's upper half
 2:
 .endif

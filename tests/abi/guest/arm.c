@@ -33,7 +33,8 @@ static uint64_t now(void) {
 
 // Test-only timer. A missed pulse is harmless. The owner never waits for
 // an acknowledgement from a guest that may already have terminated.
-static bool inject;
+static bool inject, gic;
+enum { DIST = 0x8000000, REDIST = 0xa000000 };
 static pthread_t timer_thread;
 static atomic_bool running;
 static unsigned stops[2], pending;
@@ -94,13 +95,34 @@ static void paused(unsigned char *ram, uint64_t pc, uint64_t state) {
 #define CHECK(expr) do { hv_return_t e = (expr); if (e != HV_SUCCESS) { \
     fprintf(stderr, "%s: %#x\n", #expr, e); exit(2); } } while (0)
 
+static void create_gic(void) {
+    if (!gic) return;
+    if (__builtin_available(macOS 15.0, *)) {
+        hv_gic_config_t config = hv_gic_config_create();
+        if (!config) exit(2);
+        CHECK(hv_gic_config_set_distributor_base(config, DIST));
+        CHECK(hv_gic_config_set_redistributor_base(config, REDIST));
+        CHECK(hv_gic_create(config));
+        os_release(config);
+        uint32_t irq;
+        CHECK(hv_gic_get_intid(HV_GIC_INT_EL1_VIRTUAL_TIMER, &irq));
+        if (irq != 27) exit(2);
+    } else exit(2);
+}
+
+static void affinity(hv_vcpu_t cpu, unsigned index) {
+    if (gic) CHECK(hv_vcpu_set_sys_reg(cpu, HV_SYS_REG_MPIDR_EL1, 0x80000000u | index));
+}
+
 static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     sys_icache_invalidate(ram, RAM);
     CHECK(hv_vm_create(NULL));
+    create_gic();
     CHECK(hv_vm_map(ram, 0, RAM, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
     hv_vcpu_t cpu;
     hv_vcpu_exit_t *stop;
     CHECK(hv_vcpu_create(&cpu, &stop, NULL));
+    affinity(cpu, 0);
     CHECK(hv_vcpu_set_reg(cpu, HV_REG_PC, 0x10000));
     CHECK(hv_vcpu_set_reg(cpu, HV_REG_CPSR, 0x3c5));
     CHECK(hv_vcpu_set_reg(cpu, HV_REG_X0, 0));
@@ -140,6 +162,28 @@ static int checked(int result, const char *name) {
     return result;
 }
 #define CALL(fd, op, argument) checked(ioctl(fd, op, argument), #op)
+// Create after all vCPUs, before their first KVM_RUN. The in-kernel
+// VGIC owns the virtual timer PPI; no userspace timer injection.
+static void create_gic(int vm) {
+    if (!gic) return;
+    struct kvm_create_device device = { .type = KVM_DEV_TYPE_ARM_VGIC_V3 };
+    CALL(vm, KVM_CREATE_DEVICE, &device);
+    uint64_t base = DIST;
+    struct kvm_device_attr attr = {
+        .group = KVM_DEV_ARM_VGIC_GRP_ADDR,
+        .attr = KVM_VGIC_V3_ADDR_TYPE_DIST, .addr = (uintptr_t)&base,
+    };
+    CALL(device.fd, KVM_SET_DEVICE_ATTR, &attr);
+    base = REDIST;
+    attr.attr = KVM_VGIC_V3_ADDR_TYPE_REDIST;
+    CALL(device.fd, KVM_SET_DEVICE_ATTR, &attr);
+    attr = (struct kvm_device_attr){
+        .group = KVM_DEV_ARM_VGIC_GRP_CTRL, .attr = KVM_DEV_ARM_VGIC_CTRL_INIT,
+    };
+    CALL(device.fd, KVM_SET_DEVICE_ATTR, &attr);
+    close(device.fd);
+}
+
 static void reg(int cpu, uint64_t offset, uint64_t value) {
     struct kvm_one_reg entry = {
         .id = KVM_REG_ARM64 | KVM_REG_SIZE_U64 | KVM_REG_ARM_CORE | offset,
@@ -173,6 +217,7 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     struct kvm_vcpu_init init = {0};
     CALL(vm, KVM_ARM_PREFERRED_TARGET, &init);
     CALL(cpu, KVM_ARM_VCPU_INIT, &init);
+    create_gic(vm);
     reg(cpu, KVM_REG_ARM_CORE_REG(regs.pc), 0x10000);
     reg(cpu, KVM_REG_ARM_CORE_REG(regs.pstate), 0x3c5);
     reg(cpu, KVM_REG_ARM_CORE_REG(regs.regs[0]), 0);
@@ -209,9 +254,10 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
 #include "arm_smp.h"
 
 int main(int argc, char **argv) {
-    bool pair = argc == 3 && !strcmp(argv[2], "--smp");
+    bool pair = argc == 3 && (!strcmp(argv[2], "--smp") || !strcmp(argv[2], "--smp-gic"));
+    gic = argc == 3 && (!strcmp(argv[2], "--gic") || !strcmp(argv[2], "--smp-gic"));
     inject = argc == 3 && !strcmp(argv[2], "--pause");
-    if (argc != 2 && !inject && !pair) return 2;
+    if (argc != 2 && !inject && !pair && !gic) return 2;
     alarm(5);
     FILE *file = fopen(argv[1], "rb");
     unsigned char *ram = mmap(NULL, RAM, PROT_READ | PROT_WRITE,
@@ -219,8 +265,19 @@ int main(int argc, char **argv) {
     if (!file || ram == MAP_FAILED || fread(ram, 1, RAM, file) != RAM ||
         fgetc(file) != EOF || ferror(file)) return 2;
     fclose(file);
+    if (gic) *(uint64_t *)(ram + 0x11f018) = pair ? 2 : 1;
     uint64_t ns;
     uint32_t result = pair ? run_pair(ram, &ns) : run(ram, &ns);
+    if (gic) {
+        for (unsigned cpu = 0; cpu < (pair ? 2u : 1u); ++cpu) {
+            uint64_t *r = (uint64_t *)(ram + 0xa000 + 512 * cpu);
+            if (r[30]) printf("DEFERRED %u %llu %llu\n", cpu, (unsigned long long)r[30],
+                              (unsigned long long)r[31]);
+            printf("IRQ %u", cpu);
+            for (int n = 22; n < 30; ++n) printf(" %llu", (unsigned long long)r[n]);
+            putchar('\n');
+        }
+    }
     uint64_t report[19];
     memcpy(report, ram + 0xa000, sizeof(report));
     if (pair) {

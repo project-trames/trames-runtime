@@ -74,6 +74,7 @@ static void *execute(void *arg) {
     struct worker *w = arg;
 #ifdef __APPLE__
     CHECK(hv_vcpu_create(&w->cpu, &w->stop, NULL));
+    affinity(w->cpu, w->index);
     CHECK(hv_vcpu_set_reg(w->cpu, HV_REG_PC, 0x10000));
     CHECK(hv_vcpu_set_reg(w->cpu, HV_REG_CPSR, 0x3c5));
     CHECK(hv_vcpu_set_reg(w->cpu, HV_REG_X0, w->index));
@@ -128,6 +129,7 @@ static uint32_t run_pair(unsigned char *ram, uint64_t *elapsed) {
 #ifdef __APPLE__
     sys_icache_invalidate(ram, RAM);
     CHECK(hv_vm_create(NULL));
+    create_gic();
     CHECK(hv_vm_map(ram, 0, RAM, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
 #else
     struct sigaction action = { .sa_handler = stop_peer };
@@ -155,6 +157,7 @@ static uint32_t run_pair(unsigned char *ram, uint64_t *elapsed) {
         cores[i].stop = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, cpu, 0);
         if (cores[i].stop == MAP_FAILED) exit(2);
     }
+    create_gic(vm);
 #endif
     uint64_t begin = now();
     for (unsigned i = 0; i < 2; ++i) {
