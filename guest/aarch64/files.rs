@@ -25,6 +25,7 @@ mod event;
 mod namespace;
 mod pipe;
 mod poll;
+mod statfs;
 mod transfer;
 mod tty;
 mod unix;
@@ -450,6 +451,7 @@ impl Files {
                 Object::Event(_) | Object::Watch(_) | Object::Epoll(_) => event::stat(),
                 Object::Stream(channel) => stream_stat(*channel),
                 Object::Node(id) => stat(
+                    self.device(*id),
                     self.root.number(*id),
                     self.root.links(*id)?,
                     self.root.node(*id),
@@ -466,6 +468,7 @@ impl Files {
         memory::store(
             output,
             &stat(
+                self.device(id),
                 self.root.number(id),
                 self.root.links(id)?,
                 self.root.node(id),
@@ -775,7 +778,15 @@ impl Files {
     }
 
     fn complete(&mut self) -> Outcome {
-        let Some(result) = self.root.complete(wall_seconds(), memory::changed) else {
+        let Some(result) = self.root.complete(wall_seconds(), memory::changed, |data| {
+            let Some(Resume::Transfer(task)) = &self.resume else {
+                unreachable!()
+            };
+            let Some(wait::Call::Filesystem(query)) = &mut self.waiting[*task] else {
+                unreachable!()
+            };
+            query.receive(data);
+        }) else {
             return Outcome::Stale;
         };
         let resume = self.resume.take().unwrap();
@@ -827,6 +838,16 @@ impl Files {
     fn admit(&mut self, n: u32, args: [u64; 6], busy: bool) -> Outcome {
         if busy && self.conflicts(n, args) {
             return Outcome::Wait;
+        }
+        if matches!(n, 43 | 44) {
+            let result = statfs::Query::new(self, n, args);
+            if self.root.query_needed() {
+                return self.query(wait::Call::Path(n, args));
+            }
+            return match result {
+                Ok(query) => self.drive(wait::Call::Filesystem(query)),
+                Err(e) => Outcome::Ready(Err(e)),
+            };
         }
         if let Some(call) = self.begin(n, args) {
             return match call {
@@ -932,9 +953,9 @@ pub(crate) fn prepare_vectors(fd: u32) -> bool {
 pub use wait::{resume, Resumed};
 
 // AArch64 Linux struct stat, with stable mount-local inode numbers.
-fn stat(number: u64, links: u32, node: Node<'_>, size: u64) -> [u8; 128] {
+fn stat(device: u64, number: u64, links: u32, node: Node<'_>, size: u64) -> [u8; 128] {
     let mut bytes = [0; 128];
-    bytes[..8].copy_from_slice(&1u64.to_le_bytes());
+    bytes[..8].copy_from_slice(&device.to_le_bytes());
     bytes[8..16].copy_from_slice(&number.to_le_bytes());
     bytes[16..20].copy_from_slice(&node.mode.to_le_bytes());
     bytes[20..24].copy_from_slice(&links.to_le_bytes());

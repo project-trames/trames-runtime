@@ -132,7 +132,7 @@ impl Probe {
                 self.string(b)?;
                 self.string(d)?;
             }
-            45 | 49 => self.string(a)?,
+            43 | 45 | 49 => self.string(a)?,
             59 => self.output(a, 8)?,
             61 => self.output(b, c)?,
             65 | 66 if c <= 1024 && files::prepare_vectors(a as u32) => self.input(b, c * 16)?,

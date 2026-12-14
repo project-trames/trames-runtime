@@ -41,7 +41,7 @@ impl Node<'_> {
 #[path = "store.rs"]
 mod store;
 pub use store::BLOCK_SIZE;
-pub struct Root(Vec<Node<'static>>, Option<store::Volume>);
+pub struct Root(Vec<Node<'static>>, Option<store::Volume>, u64);
 
 fn field(bytes: &[u8]) -> &[u8] {
     bytes.split(|&b| b == 0).next().unwrap()
@@ -70,6 +70,7 @@ impl Root {
     // unsupported records, collisions or a missing parent directory.
     pub fn mount(mut bytes: &'static [u8]) -> Option<Self> {
         const _: () = assert!(size_of::<Node>() * MAX <= 65536);
+        let archive = bytes.len() as u64;
         let mut nodes = Vec::with_capacity(MAX);
         loop {
             let h = bytes.get(..512)?;
@@ -153,7 +154,7 @@ impl Root {
         {
             return None;
         }
-        let root = Self(nodes, None);
+        let root = Self(nodes, None, archive);
         for node in &root.0[1..] {
             let parent = root.find(parent(node.name)).ok()?;
             if root.node(parent).kind() != DIR {
@@ -161,6 +162,10 @@ impl Root {
             }
         }
         Some(root)
+    }
+
+    pub fn archive_size(&self) -> (u64, u64) {
+        (self.2, self.0.len() as u64)
     }
 
     // Install only before attaching a writable overlay or issuing any

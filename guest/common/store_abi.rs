@@ -3,7 +3,7 @@
 //! Handles include a slot and a generation. Only unlinked grants without
 //! live file descriptions may be retired and replaced. The final header
 //! word bounds a separate retirement bitmap indexed by slot.
-pub const VERSION: u64 = u64::from_le_bytes(*b"TRMOBJ06");
+pub const VERSION: u64 = u64::from_le_bytes(*b"TRMOBJ07");
 pub const MAX: usize = GENERATION as usize - 1;
 pub const SIZE: usize = 8192;
 pub const PREFIX: &[u8] = b"/tmp/";
@@ -24,6 +24,10 @@ pub const LIMIT: u64 = i64::MAX as u64;
 pub const LOOKUP: u64 = 13;
 pub const LIST: u64 = 14;
 pub const ROOT_STAT: u64 = 15;
+pub const CAPACITY: u64 = 16;
+// Byte budget, available bytes, node budget, available nodes. Only
+// the Guest knows the Linux ABI, mount flags and device number.
+pub const CAPACITY_SIZE: usize = 4 * 8;
 pub const PAGE: usize = 32;
 pub const DIRECTORY_HANDLE: usize = MAX;
 pub const CONTROL: usize = 0x134000;

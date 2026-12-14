@@ -23,6 +23,7 @@ pub mod pid;
 pub mod pipe;
 pub mod poll_mask;
 mod position;
+pub mod statfs;
 pub mod status;
 pub mod terminal;
 pub mod timerfd;

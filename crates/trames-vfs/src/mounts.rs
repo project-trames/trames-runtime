@@ -124,7 +124,7 @@ pub(super) enum Kind {
 impl Kind {
     fn statfs_magic(self) -> u64 {
         match self {
-            Kind::Root => 0x5452414d4553u64,
+            Kind::Root => trames_kernel_files::statfs::TRAMES,
             Kind::Tmpfs => 0x01021994,
             Kind::Ramfs => 0x858458f6,
             Kind::Debugfs => 0x64626720,
@@ -2945,7 +2945,6 @@ impl Vfs {
         if let Some(host) = &m.fs.host {
             return host.statfs(stat_flags);
         }
-        let mut out = [0; 120];
         if let Some(fs) = &m.fs.fuse {
             let query = self.query.as_ref().ok_or(Errno(95))?;
             query.prepared.borrow_mut().fuse = Some(Box::new(fuse::Metadata::statfs(
@@ -2956,33 +2955,12 @@ impl Vfs {
             )?));
             return query.defer();
         }
-        let magic = m.kind.statfs_magic();
-        let capacity = Self::filesystem_capacity(&m.fs.borrow());
-        if matches!(m.kind, Kind::Root | Kind::Tmpfs | Kind::Overlay) {
-            for (offset, value) in [
-                (16, capacity.budget_bytes / 4096),
-                (24, capacity.available_bytes / 4096),
-                (32, capacity.available_bytes / 4096),
-                (40, capacity.node_limit as u64),
-                (
-                    48,
-                    capacity.node_limit.saturating_sub(capacity.nodes_used) as u64,
-                ),
-            ] {
-                out[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-            }
-        }
-        for (offset, value) in [
-            (0, magic),
-            (8, 4096),
-            (56, m.device()),
-            (64, 255),
-            (72, 4096),
-            (80, stat_flags),
-        ] {
-            out[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-        }
-        Ok(out)
+        let capacity = if matches!(m.kind, Kind::Root | Kind::Tmpfs | Kind::Overlay) {
+            Self::filesystem_capacity(&m.fs.borrow()).statfs()
+        } else {
+            Default::default()
+        };
+        Ok(capacity.encode(m.kind.statfs_magic(), m.device(), stat_flags))
     }
 }
 

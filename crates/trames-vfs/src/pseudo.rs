@@ -61,6 +61,31 @@ pub struct FdInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statfs_anonymous_files_use_their_device_and_no_disk_budget() {
+        let mut v = Vfs::default();
+        let [read, write] = v.pipe(0).unwrap();
+        let [left, right] = v.socketpair(1, 1, 0).unwrap();
+        let event = v.eventfd(0, 0).unwrap();
+        for (fd, magic) in [
+            (read, 0x50495045),
+            (write, 0x50495045),
+            (left, 0x534f434b),
+            (right, 0x534f434b),
+            (event, 0x09041934),
+        ] {
+            let device = u64::from_le_bytes(v.stat_fd(fd).unwrap()[..8].try_into().unwrap());
+            let data = v.statfs_fd(fd).unwrap();
+            let words: [u64; 15] =
+                std::array::from_fn(|i| u64::from_le_bytes(data[i * 8..][..8].try_into().unwrap()));
+            assert_eq!(
+                words,
+                [magic, 4096, 0, 0, 0, 0, 0, device, 255, 4096, 32, 0, 0, 0, 0]
+            );
+        }
+    }
+
     #[test]
     fn proc_cache_pressure_reclaims_unreferenced_entries_and_preserves_open_inodes() {
         let mut cache = PseudoFs::default();
@@ -1899,35 +1924,28 @@ impl Vfs {
         self.statfs_open(&open)
     }
     fn statfs_open(&self, o: &OpenDescription) -> Result<[u8; 120]> {
+        use trames_kernel_files::statfs;
+        let special = if o.native_image.is_some() {
+            Some((0x444d4142, 16))
+        } else if o.namespace_resource.is_some() {
+            Some((0x6e736673, 17))
+        } else if o.anonymous.is_some() {
+            Some((statfs::ANON_INODE, 16))
+        } else if o.socket.is_some() || o.local.is_some() {
+            Some((statfs::SOCKET, 5))
+        } else if o.pipe.is_some() && o.node.is_none() {
+            Some((statfs::PIPE, 6))
+        } else {
+            None
+        };
+        if let Some((magic, device)) = special {
+            return Ok(statfs::Capacity::default().encode(magic, device, 32));
+        }
         let inode = o.node.clone().or_else(|| match &o.control {
             Some(events::SharedControl::FuseFile(file)) => file.inode(),
             _ => None,
         });
-        let mut out = self.mount_statfs(o.mount.as_deref(), inode)?;
-        if o.namespace_resource.is_some()
-            || o.socket.is_some()
-            || o.local.is_some()
-            || (o.pipe.is_some() && o.node.is_none())
-            || o.anonymous.is_some()
-            || o.native_image.is_some()
-        {
-            out.fill(0);
-            let magic = if o.native_image.is_some() {
-                0x444d4142u64
-            } else if o.namespace_resource.is_some() {
-                0x6e736673u64
-            } else if o.anonymous.is_some() {
-                0x09041934u64
-            } else if o.socket.is_some() || o.local.is_some() {
-                0x534f434bu64
-            } else {
-                0x50495045
-            };
-            out[..8].copy_from_slice(&magic.to_le_bytes());
-            out[8..16].copy_from_slice(&4096u64.to_le_bytes());
-            out[64..72].copy_from_slice(&255u64.to_le_bytes());
-        }
-        Ok(out)
+        self.mount_statfs(o.mount.as_deref(), inode)
     }
     pub(super) fn refresh_pseudo_fd(&self, fd: u32) -> Result<()> {
         let o_descriptor = self.descriptor(fd)?;

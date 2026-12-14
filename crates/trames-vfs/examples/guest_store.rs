@@ -399,6 +399,18 @@ impl Store {
         }
         if handle == DIRECTORY_HANDLE as u64 && length == 0 {
             return match op {
+                CAPACITY if arg == 0 => {
+                    let c = self.fs.capacity();
+                    for value in [
+                        c.budget_bytes,
+                        c.available_bytes,
+                        c.node_limit as u64,
+                        c.node_limit.saturating_sub(c.nodes_used) as u64,
+                    ] {
+                        reply.extend_from_slice(&value.to_le_bytes());
+                    }
+                    Ok(CAPACITY_SIZE)
+                }
                 ROOT_STAT if arg == 0 => {
                     let stat = self.fs.stat_fd(self.directory)?;
                     Ok(u32::from_le_bytes(stat[20..24].try_into().unwrap()) as usize)
@@ -696,6 +708,53 @@ mod tests {
             after = s.files.last().unwrap().name.clone().unwrap();
         }
     }
+    #[test]
+    fn capacity_uses_volume_quota_after_retiring_closed_grants() {
+        let temp = Temp::new();
+        let mut ram = vec![0; CONTENT + SIZE * BLOCKS];
+        let mut s = Store::open(&temp.0, 8192, &mut ram).unwrap();
+        let root = DIRECTORY_HANDLE as u64;
+        let snapshot = |s: &mut Store, retire: bool| {
+            let mut packet = [0; HEADER + SIZE];
+            let words = [
+                VERSION,
+                s.epoch,
+                s.serial + 1,
+                CAPACITY,
+                root,
+                0,
+                0,
+                u64::MAX,
+                u64::from(retire),
+            ];
+            for (chunk, n) in packet.chunks_exact_mut(8).zip(words) {
+                chunk.copy_from_slice(&n.to_le_bytes())
+            }
+            let mut reply = Vec::new();
+            assert_eq!(
+                s.apply(&packet, if retire { &[1] } else { &[] }, &mut reply),
+                Ok(CAPACITY_SIZE)
+            );
+            assert_eq!(reply.len(), CAPACITY_SIZE);
+            let data: [u64; 4] = std::array::from_fn(|i| {
+                u64::from_le_bytes(reply[i * 8..][..8].try_into().unwrap())
+            });
+            data
+        };
+        assert_eq!(send(&mut s, CAPACITY, root, 1, b"", |_| {}), Err(Errno(22)));
+        assert_eq!(
+            send(&mut s, CAPACITY, root, 0, b"x", |_| {}),
+            Err(Errno(22))
+        );
+        let initial = snapshot(&mut s, false);
+        assert_eq!(initial[..2], [8192, 8192]);
+        assert_eq!(send(&mut s, CREATE, 0, 0o600, b"data", |_| {}), Ok(0));
+        assert_eq!(send(&mut s, WRITE, 0, 0, b"data", |_| {}), Ok(4));
+        assert_eq!(send(&mut s, REMOVE, 0, 0, b"", |_| {}), Ok(0));
+        assert_eq!(snapshot(&mut s, false)[1], 8188);
+        assert_eq!(snapshot(&mut s, true), initial);
+    }
+
     #[test]
     fn symlinks_span_pages_without_a_boot_budget() {
         let temp = Temp::new();

@@ -183,6 +183,19 @@ impl Files {
         }
         let progress = match &mut call {
             Call::Exec(_) | Call::Vectors { .. } | Call::Page { .. } => unreachable!(),
+            Call::Filesystem(query) => {
+                if query.needs_capacity() {
+                    let wait = self.root.pending();
+                    if !wait {
+                        if let Err(e) = self.root.capacity() {
+                            return Outcome::Ready(Err(e));
+                        }
+                    }
+                    self.park_transfer(call, wait);
+                    return Outcome::Blocked;
+                }
+                query.copy(&self.root)
+            }
             Call::Map(map) => {
                 let step = match map.advance(&self.root) {
                     Ok(Some((id, pos))) => Step::Read(id, pos),
@@ -406,6 +419,7 @@ impl Files {
 pub(super) enum Call {
     Exec(Box<launch::Pending>),
     Map(memory::Mapping),
+    Filesystem(statfs::Query),
     Page {
         source: memory::FileFrame,
         x0: u64,

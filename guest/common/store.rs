@@ -516,6 +516,7 @@ impl Root {
         &mut self,
         time: u64,
         changed: impl FnOnce(u64, usize, usize, &[u8]),
+        capacity: impl FnOnce([u64; 4]),
     ) -> Option<Result<usize, u32>> {
         use core::sync::atomic::{AtomicU64, Ordering};
         let v = self.1.as_mut()?;
@@ -541,6 +542,15 @@ impl Root {
                 // SAFETY: the matching serial publishes this bounded response.
                 let data = unsafe { core::slice::from_raw_parts(RESPONSE as *const u8, n) };
                 return Some(v.receive(op, arg, bytes, data));
+            }
+            CAPACITY if n == CAPACITY_SIZE => {
+                // SAFETY: the matching release-published serial makes
+                // exactly four little-endian words available until reuse.
+                let data = unsafe { (RESPONSE as *const [u64; 4]).read() }.map(u64::from_le);
+                if data[1] > data[0] || data[3] > data[2] {
+                    return Some(Err(5));
+                }
+                capacity(data);
             }
             ROOT_STAT if (2..=u32::MAX as usize).contains(&n) => v.root_links = Some(n as u32),
             CREATE | SOCKET | MKDIR | SYMLINK | HARDLINK if n == id => {
@@ -670,6 +680,14 @@ impl Root {
             _ => return Some(Err(5)),
         }
         Some(Ok(n))
+    }
+    pub fn capacity(&mut self) -> Result<(), u32> {
+        // Include the retirement bitmap so a final close is accounted
+        // for before the provider samples its remaining budget.
+        self.1
+            .as_mut()
+            .ok_or(5u32)?
+            .request(CAPACITY, DIRECTORY_HANDLE, 0, &[])
     }
     pub fn sync_volume(&mut self) -> Result<(), u32> {
         if let Some(v) = &mut self.1 {

@@ -2199,22 +2199,20 @@ impl Vfs {
         }
     }
     pub fn storage_stat(&self) -> [u8; 120] {
-        let c = self.capacity();
-        let mut out = [0; 120];
-        for (offset, value) in [
-            (0, 0x5452414d4553u64),
-            (8, 4096),
-            (16, c.budget_bytes / 4096),
-            (24, c.available_bytes / 4096),
-            (32, c.available_bytes / 4096),
-            (40, c.node_limit as u64),
-            (48, c.node_limit.saturating_sub(c.nodes_used) as u64),
-            (64, 255),
-            (72, 4096),
-        ] {
-            out[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        self.capacity()
+            .statfs()
+            .encode(trames_kernel_files::statfs::TRAMES, 0, 0)
+    }
+}
+
+impl StorageCapacity {
+    pub(super) fn statfs(&self) -> trames_kernel_files::statfs::Capacity {
+        trames_kernel_files::statfs::Capacity {
+            bytes: self.budget_bytes,
+            available: self.available_bytes,
+            nodes: self.node_limit as u64,
+            free_nodes: self.node_limit.saturating_sub(self.nodes_used) as u64,
         }
-        out
     }
 }
 
