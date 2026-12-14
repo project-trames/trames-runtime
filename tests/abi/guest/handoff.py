@@ -21,7 +21,7 @@ def samples(data, rounds, waves):
         yield values[:count]
 
 
-def check(runner, path, rounds, waves, latency):
+def check(runner, path, rounds, waves, latency, owner=None):
     result = subprocess.run([runner, path], capture_output=True, text=True, timeout=10)
     output = result.stdout
 
@@ -30,6 +30,15 @@ def check(runner, path, rounds, waves, latency):
 
     if result.returncode or re.findall(r'result=(0x\w+)', output) != ['0x4d350100', '0x4d350000']:
         raise ValueError(f'{path} {rounds} {waves}: {result.returncode} {output[-800:]} {result.stderr[-300:]}')
+    entries = list(map(int, re.findall(r'^(?:KVM_RUN|WHvRunVirtualProcessor)=(\d+) ', output, re.M)))
+    if entries != [1 + (owner == cpu) for cpu in (1, 0)]:
+        raise ValueError(f'unexpected vCPU entries: {entries}')
+    if owner is not None:
+        i = 2 * (1 - owner)
+        delay, halts = row('CONTENDED')[i:i+2]
+        if delay < 10_000_000 or not halts:
+            raise ValueError(f'no sustained peer contention: {owner} {delay} {halts}')
+        print('paused', owner, delay, halts, flush=True)
     n = waves * rounds
     starts, calls, forwarded, faults = row('REMOTE')
     waits, wakes, expired, early, peer_waits, peer_wakes = row('FUTEX')
@@ -65,6 +74,12 @@ def exercise(runner, source):
         path = Path(directory) / 'handoff.ram'
         heaps = set()
         latency = ([], [])
+        if struct.unpack_from('<Q', ram, 0x11f060)[0]:
+            for owner in (0, 1) * 3:
+                struct.pack_into('<Q', ram, 0x11f060, owner + 1)
+                path.write_bytes(ram)
+                check(runner, path, 64, 8, latency, owner)
+            return
         for rounds, waves in [(1, 128), (64, 8), (512, 8), (512, 8), (512, 8)]:
             struct.pack_into('<II', ram, offset, rounds, waves)
             path.write_bytes(ram)

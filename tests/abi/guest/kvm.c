@@ -43,6 +43,9 @@ static void enable_avx(int kvm, int cpu) {
 struct processor {
     int cpu;
     struct kvm_run *run;
+    unsigned index;
+    unsigned entries;
+    int pause;
 };
 
 static struct processor create_cpu(int kvm, int vm, void *ram, unsigned index) {
@@ -79,12 +82,24 @@ static struct processor create_cpu(int kvm, int vm, void *ram, unsigned index) {
         struct kvm_mp_state mp = {.mp_state = KVM_MP_STATE_RUNNABLE};
         call(cpu, KVM_SET_MP_STATE, &mp);
     }
-    return (struct processor){cpu, run};
+    return (struct processor){cpu, run, index, 0, ((uint64_t *)ram)[0x11f060 / 8] == index + 1};
 }
 
 static void *execute(void *arg) {
     struct processor *p = arg;
     call(p->cpu, KVM_RUN, 0);
+    p->entries = 1;
+    if (p->pause) {
+        struct kvm_run *run = p->run;
+        if (run->exit_reason != KVM_EXIT_IO || run->io.port != 0xf5 ||
+            run->io.direction != KVM_EXIT_IO_OUT || run->io.count != 1 || run->io.size != 4 ||
+            *(uint32_t *)((char *)run + run->io.data_offset) != (0x4d355000u | p->index))
+            exit(2);
+        // Only a --pause image can opt in. KVM completes OUT on reentry.
+        if (usleep(30000)) exit(2);
+        call(p->cpu, KVM_RUN, 0);
+        ++p->entries;
+    }
     return NULL;
 }
 
@@ -116,8 +131,8 @@ int main(int argc, char **argv) {
     struct processor second = {0};
     pthread_t peer;
     if (dual) second = create_cpu(kvm, vm, ram, 1);
-    // No loop servicing guest syscalls or faults. Anything except the final
-    // verification result (including a reset on a triple fault) fails the run.
+    // Only the opt-in lock-owner probe has one intermediate exit.
+    // There is no loop servicing guest syscalls or faults.
     set_epoch(ram);
     struct stamp start = sample();
     if (dual && pthread_create(&peer, NULL, execute, &second)) return 2;
@@ -142,6 +157,6 @@ static uint32_t result_of(struct processor *p) {
         exit(1);
     }
     uint32_t result = *(uint32_t *)((char *)run + run->io.data_offset);
-    printf("KVM_RUN=1 exit=OUT result=%#x rip=%llx\n", result, regs.rip);
+    printf("KVM_RUN=%u exit=OUT result=%#x rip=%llx\n", p->entries, result, regs.rip);
     return result;
 }

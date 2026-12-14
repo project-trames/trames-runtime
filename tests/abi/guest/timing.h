@@ -61,6 +61,12 @@ static void report(void *ram, struct stamp start, struct stamp end) {
                (unsigned long long)futex[1], (unsigned long long)futex[2],
                (unsigned long long)futex[3], (unsigned long long)futex[4],
                (unsigned long long)futex[5]);
+        if (((const uint64_t *)ram)[0x11f060 / 8]) {
+            const uint64_t *wait = (const uint64_t *)ram + 0xa250 / 8;
+            printf("CONTENDED %llu %llu %llu %llu\n", (unsigned long long)wait[0],
+                   (unsigned long long)wait[1], (unsigned long long)wait[2],
+                   (unsigned long long)wait[3]);
+        }
         const uint64_t *timer = (const uint64_t *)ram + 0xa020 / 8;
         printf("TIMER %llu %llu %llu\n",
                (unsigned long long)((const uint64_t *)ram)[0x11f028 / 8],

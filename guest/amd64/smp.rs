@@ -256,10 +256,25 @@ pub fn shootdown(base: u64, pages: usize) {
 // acknowledged this empty interval it has necessarily dropped the guard.
 // Use the existing bidirectional IPI slots so opposing requests can cross.
 pub fn wait_for_peer() {
-    rendezvous(secondary(), 0, 0);
+    let remote = secondary();
+    #[cfg(pause_probe)]
+    let start = super::time::now();
+    let _halts = rendezvous(remote, 0, 0);
+    #[cfg(pause_probe)]
+    {
+        let ns = super::time::now() - start;
+        // SAFETY: a private supervisor row per CPU. Keep only the
+        // longest empty rendezvous and its actual STI/HLT count.
+        unsafe {
+            let row = (0xa250 as *mut [u64; 2]).add(remote as usize);
+            if ns > row.read_volatile()[0] {
+                row.write_volatile([ns, _halts]);
+            }
+        }
+    }
 }
 
-fn rendezvous(remote: bool, base: u64, pages: usize) {
+fn rendezvous(remote: bool, base: u64, pages: usize) -> u64 {
     let (word, pin, vector) = if remote {
         assert!(pages <= 1);
         (&PROMOTE, &SECONDARY, 69)
@@ -276,10 +291,24 @@ fn rendezvous(remote: bool, base: u64, pages: usize) {
     };
     word.store(message, Release);
     interrupt(remote as usize, vector);
+    #[cfg(pause_probe)]
+    let mut halts = 0;
     while word.load(Acquire) != 0 {
+        #[cfg(pause_probe)]
+        {
+            halts += 1;
+        }
         // SAFETY: IF masked, no guard. The timer gate records a deferred
         // event consumed on return from the enclosing fault/syscall.
         unsafe { asm!("sti", "hlt", "cli", options(nostack)) }
+    }
+    #[cfg(pause_probe)]
+    {
+        halts
+    }
+    #[cfg(not(pause_probe))]
+    {
+        0
     }
 }
 

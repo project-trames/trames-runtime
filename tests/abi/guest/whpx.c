@@ -17,6 +17,8 @@ struct processor {
     UINT32 index;
     WHV_RUN_VP_EXIT_CONTEXT stop;
     HRESULT hr;
+    unsigned entries;
+    int pause;
 };
 
 static int create_cpu(WHV_PARTITION_HANDLE vm, UINT32 index, int avx) {
@@ -60,12 +62,31 @@ static int create_cpu(WHV_PARTITION_HANDLE vm, UINT32 index, int avx) {
 static DWORD WINAPI execute(void *arg) {
     struct processor *p = arg;
     p->hr = WHvRunVirtualProcessor(p->vm, p->index, &p->stop, sizeof(p->stop));
+    p->entries = 1;
+    if (p->pause && SUCCEEDED(p->hr)) {
+        // The pause probe emits exactly one two-byte OUT imm8, EAX.
+        const WHV_X64_IO_PORT_ACCESS_CONTEXT *io = &p->stop.IoPortAccess;
+        if (p->stop.ExitReason != WHvRunVpExitReasonX64IoPortAccess ||
+            io->PortNumber != 0xf5 || !io->AccessInfo.IsWrite || io->AccessInfo.AccessSize != 4 ||
+            io->Rax != (0x4d355000u | p->index) || p->stop.VpContext.InstructionLength != 2) {
+            p->hr = E_FAIL;
+            return 1;
+        }
+        Sleep(30);
+        WHV_REGISTER_NAME name = WHvX64RegisterRip;
+        WHV_REGISTER_VALUE rip = {0};
+        rip.Reg64 = p->stop.VpContext.Rip + 2;
+        p->hr = WHvSetVirtualProcessorRegisters(p->vm, p->index, &name, 1, &rip);
+        if (FAILED(p->hr)) return 1;
+        p->hr = WHvRunVirtualProcessor(p->vm, p->index, &p->stop, sizeof(p->stop));
+        ++p->entries;
+    }
     return 0;
 }
 
 static UINT32 result_of(const struct processor *p) {
     const WHV_RUN_VP_EXIT_CONTEXT *stop = &p->stop;
-    printf("WHvRunVirtualProcessor=1 reason=%u rip=%#llx\n",
+    printf("WHvRunVirtualProcessor=%u reason=%u rip=%#llx\n", p->entries,
            (unsigned)stop->ExitReason, stop->VpContext.Rip);
     if (stop->ExitReason != WHvRunVpExitReasonX64IoPortAccess) return 1;
     WHV_X64_IO_PORT_ACCESS_CONTEXT io = stop->IoPortAccess;
@@ -122,6 +143,7 @@ int main(int argc, char **argv) {
         if (create_cpu(vm, i, avx)) return 2;
         cpus[i].vm = vm;
         cpus[i].index = i;
+        cpus[i].pause = ((UINT64 *)ram)[0x11f060 / 8] == i + 1;
     }
     HANDLE peer = NULL;
     set_epoch(ram);

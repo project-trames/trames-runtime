@@ -34,9 +34,29 @@ fn lock(index: usize) -> Guard<'static, Waiters> {
     let pin = smp::pin();
     loop {
         if let Some(bucket) = QUEUES[index].try_lock(pin, 16) {
+            #[cfg(pause_probe)]
+            pause_owner();
             return bucket;
         }
         smp::wait_for_peer();
+    }
+}
+
+// Only the separately compiled test image can exit while holding a
+// lock. The runner delays exactly one processor without editing the lock.
+#[cfg(pause_probe)]
+fn pause_owner() {
+    use core::sync::atomic::AtomicBool;
+    static FIRED: AtomicBool = AtomicBool::new(false);
+    let cpu = smp::secondary() as u64;
+    // SAFETY: fixed boot selector, CPL0 only. OUT preserves the frame.
+    unsafe {
+        if (0x11f060 as *const u64).read() == cpu + 1 && !FIRED.load(Relaxed) {
+            assert!(smp::pin().disabled());
+            FIRED.store(true, Relaxed);
+            asm!("out 0xf5, eax", in("eax") 0x4d355000u32 | cpu as u32,
+                options(nostack, preserves_flags));
+        }
     }
 }
 

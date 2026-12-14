@@ -87,6 +87,7 @@ def pack(kernel, user, *, program=False, avx=False, memory=False, smp=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--smp', action='store_true', help='boot a second vCPU for guest IPIs')
+    parser.add_argument('--pause', action='store_true', help='test-only exit with a held futex bucket')
     parser.add_argument('--simd', action='store_true', help='enable SSE2 and save state on entry')
     parser.add_argument('--negative', action='store_true', help='damage XMM14 or the upper half of YMM14 (requires --simd)')
     parser.add_argument('--overflow', action='store_true', help='fault on the main stack guard')
@@ -102,6 +103,8 @@ def main():
     parser.add_argument('--avx', action='store_true', help='preserve user YMM upper halves via XSAVE')
     programs.add_argument('--init', action='store_true', help='build the standalone Linux init example')
     options = parser.parse_args()
+    if options.pause and not (options.handoff and options.smp):
+        parser.error('--pause requires --smp --handoff')
     if options.smp and (options.overflow or options.negative):
         parser.error('failure probes require one processor')
     if options.overflow and options.negative:
@@ -139,6 +142,10 @@ def main():
     if options.smp:
         directory = directory / 'smp'
         directory.mkdir(exist_ok=True)
+    if options.pause:
+        args.extend(['--cfg', 'pause_probe'])
+        directory = directory / 'pause'
+        directory.mkdir(exist_ok=True)
     kernel = directory / 'guest-kernel'
     src = Path('guest/amd64')
     subprocess.run([*args, '-Cno-redzone=yes', f'-Clink-arg=-T{src}/kernel.ld',
@@ -163,6 +170,10 @@ def main():
     if workload:
         image = directory / f'{workload}.ram'
     image.write_bytes(pack(kernel, user, program=program, avx=options.avx, memory=options.memory, smp=options.smp))
+    if options.pause:
+        with image.open('r+b') as f:
+            f.seek(0x11f060)
+            f.write(struct.pack('<Q', 1))  # default to pausing CPU 0
     print(image)
 
 
