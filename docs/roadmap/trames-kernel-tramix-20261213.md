@@ -384,6 +384,8 @@
 
 **第二百三十三批进度**见 [AArch64 Guest 多线程进程与 code-server 服务](../validation/common-kernel-guest-arm-family-20261215.md)。M6 在 HVF 与嵌套 KVM 跑通多线程 Node 创建子进程。HVF 三种镜像均收到四个 HTTP 200，工作台脚本逐字节一致。嵌套 KVM 的服务仍超时，HVF 仍有 SQLite 文件锁和网卡枚举错误。
 
+**第二百三十四批进度**见 [AArch64 Guest 文件锁与 SQLite 持久化](../validation/common-kernel-guest-arm-file-locks-20261215.md)。M6 接入 POSIX、OFD 和 flock。HVF 与嵌套 KVM 跑通 SQLite 跨进程写竞争和冷启动读回。HVF 上 code-server 两份数据库通过完整性校验，仍需解决 Guest 网卡查询和嵌套 KVM 服务超时。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
