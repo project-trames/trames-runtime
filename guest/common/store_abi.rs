@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Single owner, single outstanding transfer. No guest-provided addresses.
+//! Handles are indexes into this launch's immutable grant table. They
+//! cannot be removed or reused until the VM and its store are closed.
+pub const VERSION: u64 = u64::from_le_bytes(*b"TRMOBJ01");
+pub const MAX: usize = 16;
+pub const SIZE: usize = 8192;
+pub const PREFIX: &[u8] = b"/tmp/";
+pub const CREATE: u64 = 1;
+pub const WRITE: u64 = 2;
+pub const RESIZE: u64 = 3;
+pub const FLUSH: u64 = 4;
+pub const SYNC_VOLUME: u64 = 5;
+pub const DIRECTORY_HANDLE: usize = MAX;
+pub const CONTROL: usize = 0x134000;
+pub const INDEX: usize = 0x138000;
+pub const CONTENT: usize = 0x140000;
+pub const HEADER: usize = 64;
+pub const RECORD: usize = 128;
+pub const NAME: usize = 100 - PREFIX.len();
+
+pub fn component(name: &[u8]) -> bool {
+    name.len() <= NAME
+        && !matches!(name, b"" | b"." | b"..")
+        && !name.contains(&0)
+        && !name.contains(&b'/')
+}

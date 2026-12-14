@@ -65,12 +65,23 @@ impl Registers for Frame {
     }
 }
 
+fn store_notify() {
+    // SAFETY: dedicated device port. The runner stops the sole vCPU
+    // until the result is written. No spin guard spans this transfer.
+    unsafe {
+        asm!("dsb ish", "str w0, [x1]", "dmb ish", in("w0") 1u32, in("x1") 0x600010u64, options(nostack))
+    }
+}
+
 #[no_mangle]
 extern "C" fn load_user() -> exec::Start {
     time::init();
     memory::init();
     if exec::enabled() {
         let (start, heap, volume) = exec::load::<Aarch64Abi>(memory::install, process::access);
+        let mut volume = volume;
+        // SAFETY: sole boot owner, once, before entering the first task.
+        unsafe { volume.attach(store_notify) }.unwrap_or_else(|| finish(0xe01c));
         files::mount(volume);
         memory::init_program(heap);
         return start;
@@ -138,7 +149,21 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         }
         222 | 215 | 226 | 233 => memory::mapping(number, args),
         214 => memory::brk(args[0]),
-        17 | 23..=25 | 29 | 49 | 50 | 56 | 57 | 61..=64 | 66 | 67 | 71 | 78..=80
+        17
+        | 23..=25
+        | 29
+        | 45
+        | 46
+        | 49
+        | 50
+        | 56
+        | 57
+        | 61..=64
+        | 66..=68
+        | 71
+        | 78..=83
+        | 166
+        | 267
             if exec::enabled() =>
         {
             files::call(number, args)

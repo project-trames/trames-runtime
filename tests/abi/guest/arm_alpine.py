@@ -95,6 +95,10 @@ def bundle(image, volume, argv, stdin):
     if len(ram) != 4 * MIB:
         raise ValueError('expected ARM boot template')
     ram[0x11f000:0x170000] = bytes(0x51000)
+    # Private EL1 cache and one fixed host transfer window. Static ELF
+    # launches still map their entire boot input read-only.
+    for address in range(0x134000, 0x160000, 4096):
+        struct.pack_into('<Q', ram, 0x4000 + address // 4096 * 8, address | (3 << 53) | 0x703)
     ram.extend(volume)
     ram.extend(bytes(14 * MIB - len(ram)))
     # A dedicated, read-only archive slot above the terminal MMIO.
@@ -112,9 +116,10 @@ def bundle(image, volume, argv, stdin):
     return ram
 
 
-def run(runner, path, ram, expected, code):
+def run(runner, path, ram, expected, code, store=None):
     path.write_bytes(ram)
-    result = subprocess.run([runner, path, '--exec'], capture_output=True, text=True, timeout=8)
+    mode = ['--exec'] if store is None else ['--store', *store]
+    result = subprocess.run([runner, path, *mode], capture_output=True, text=True, timeout=8)
     out = result.stdout
     if result.returncode or 'FAULT 0 0 0\n' not in out:
         raise ValueError(result)
@@ -124,6 +129,9 @@ def run(runner, path, ram, expected, code):
     if ((status, output) != (code, expected) or not 0 < stack < 65536
             or missing):
         raise ValueError(f'unexpected result {result}')
+    if store is not None:
+        count, service = map(int, re.search(r'^STORE (.*)$', out, re.M)[1].split())
+        return calls, faults, stack, ns, count, service
     return calls, faults, stack, ns, sorted(missing)
 
 

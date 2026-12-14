@@ -4,12 +4,13 @@
 use super::{
     memory, process,
     root::{Node, Root, DIR, FILE, LINK},
+    time::wall_seconds,
 };
 use alloc::rc::Rc;
 use core::cell::RefCell;
 use trames_kernel::files::{
     open::{self, OpenHow, MAX_PATH, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_LARGEFILE, O_TRUNC},
-    status::O_PATH,
+    status::{O_APPEND, O_PATH},
     CloseOnExec, FileSlot, PositionState, Seek, SeekError, Table,
 };
 
@@ -58,6 +59,7 @@ impl FileSlot for Slot {
 struct Files {
     root: Root,
     cwd: usize,
+    mask: u32,
     table: Table<Slot>,
 }
 struct Single(RefCell<Option<Files>>);
@@ -74,6 +76,7 @@ pub fn mount(root: Root) {
     *FILES.0.borrow_mut() = Some(Files {
         root,
         cwd: 0,
+        mask: 0o022,
         table,
     });
 }
@@ -120,29 +123,77 @@ impl Files {
     fn open(&mut self, fd: u32, args: [u64; 6]) -> ResultCode {
         let how = OpenHow::legacy(args[2] as u32, args[3] as u32).map_err(|_| 22u32)?;
         let flags = how.flags();
-        if flags & (3 | O_TRUNC | open::TMPFILE_BIT) != 0 {
-            return Err(30);
+        if flags & open::TMPFILE_BIT != 0 {
+            return Err(95);
         }
-        let id = match self.lookup(fd, args[1], how.follow_final(), false) {
-            Err(2) if flags & O_CREAT != 0 => return Err(30),
-            result => result?,
+        let n = self.table.available(0, LIMIT).ok_or(24u32)?;
+        let mut bytes = [0; MAX_PATH];
+        let name = path(args[1], &mut bytes)?;
+        if name.is_empty() {
+            return Err(2);
+        }
+        let base = if name[0] == b'/' { 0 } else { self.base(fd)? };
+        let (id, created) = match self
+            .root
+            .resolve(base, name, how.follow_final(), process::access)
+        {
+            Err(2) if flags & O_CREAT != 0 => {
+                let split = name.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+                let (parent, part) = name.split_at(split);
+                if part.is_empty() {
+                    return Err(21);
+                }
+                let dir = if parent.is_empty() {
+                    base
+                } else {
+                    self.root.resolve(base, parent, true, process::access)?
+                };
+                let node = self.root.node(dir);
+                if node.kind() != DIR {
+                    return Err(20);
+                }
+                process::access(node.inode(), 3)?;
+                // Initial v4 grants support root-owned files only.
+                if !process::root_owner() {
+                    return Err(95);
+                }
+                (
+                    self.root
+                        .create(dir, part, how.mode() & 0o777 & !self.mask, wall_seconds())?,
+                    true,
+                )
+            }
+            Ok(_) if flags & O_CREAT != 0 && flags & 0x80 != 0 => return Err(17),
+            result => (result?, false),
         };
-        if flags & O_CREAT != 0 && flags & 0x80 != 0 {
-            return Err(17);
-        }
         let node = self.root.node(id);
         if flags & O_DIRECTORY != 0 && node.kind() != DIR {
             return Err(20);
         }
-        if flags & O_PATH == 0 {
+        if flags & O_PATH == 0 && !created {
             if node.kind() == LINK {
                 return Err(40);
             }
-            process::access(node.inode(), 4)?;
+            let writing = flags & (3 | O_TRUNC) != 0;
+            if writing {
+                if node.kind() == DIR {
+                    return Err(21);
+                }
+                if !self.root.writable(id) {
+                    return Err(30);
+                }
+            }
+            let mut want = if flags & 3 == 1 { 0 } else { 4 };
+            if writing {
+                want |= 2
+            }
+            process::access(node.inode(), want)?;
+            if flags & O_TRUNC != 0 {
+                self.root.resize(id, 0, wall_seconds())?
+            }
         }
-        let n = self.table.available(0, LIMIT).ok_or(24u32)?;
         let flags = if flags & O_PATH == 0 {
-            (flags | O_LARGEFILE) & !(O_CREAT | 0x80)
+            (flags | O_LARGEFILE) & !(O_CREAT | 0x80 | O_TRUNC)
         } else {
             flags
         };
@@ -242,6 +293,54 @@ impl Files {
                 self.slot(fd)?;
                 Err(25)
             }
+            45 | 46 => {
+                let id = if n == 45 {
+                    let id = self.lookup(CWD, a[0], true, false)?;
+                    if self.root.node(id).kind() == DIR {
+                        return Err(21);
+                    }
+                    process::access(self.root.node(id).inode(), 2)?;
+                    id
+                } else {
+                    let slot = self.slot(fd)?;
+                    if slot.open.flags & O_PATH != 0 {
+                        return Err(9);
+                    }
+                    if !matches!(slot.open.flags & 3, 1 | 2) {
+                        return Err(22);
+                    }
+                    self.base(fd).map_err(|_| 22u32)?
+                };
+                if a[1] > i64::MAX as u64 {
+                    return Err(22);
+                }
+                self.root.resize(id, a[1], wall_seconds())?;
+                Ok(0)
+            }
+            166 => Ok(core::mem::replace(&mut self.mask, fd & 0o777) as u64),
+            81 => {
+                // Linux sync(2) does not report writeback errors.
+                let _ = self.root.sync_volume();
+                Ok(0)
+            }
+            267 => {
+                let slot = self.slot(fd)?;
+                if slot.open.flags & O_PATH != 0 {
+                    return Err(9);
+                }
+                match slot.open.object {
+                    Object::Node(_) => self.root.sync_volume().map(|_| 0),
+                    _ => Err(22),
+                }
+            }
+            82 | 83 => {
+                if self.slot(fd)?.open.flags & O_PATH != 0 {
+                    return Err(9);
+                }
+                let id = self.base(fd).map_err(|_| 22u32)?;
+                self.root.flush(id, n == 83)?;
+                Ok(0)
+            }
             49 => self.change(self.lookup(CWD, a[0], true, false)?),
             50 if fd == CWD => Err(9),
             50 => self.change(self.base(fd)?),
@@ -250,7 +349,7 @@ impl Files {
             61 => self.directory(fd, a[1], a[2] as u32),
             71 => {
                 let input = &self.slot(a[1] as u32)?.open;
-                if input.flags & O_PATH != 0
+                if input.flags & (O_PATH | 1) != 0
                     || !matches!(self.slot(fd)?.open.object, Object::Stream(1 | 2))
                 {
                     return Err(9);
@@ -272,7 +371,7 @@ impl Files {
                 if pos > i64::MAX as u64 {
                     return Err(22);
                 }
-                let data = node.data.get(pos as usize..).unwrap_or_default();
+                let data = self.root.data(id).get(pos as usize..).unwrap_or_default();
                 let sent = memory::send(&data[..data.len().min(a[3] as usize)])?;
                 if a[2] == 0 {
                     input.pos.borrow_mut().value = pos + sent;
@@ -309,11 +408,14 @@ impl Files {
                     }
                     (self.base(fd)?, a[1])
                 };
-                memory::store(addr, &stat(id, self.root.node(id)))?;
+                memory::store(
+                    addr,
+                    &stat(id, self.root.node(id), self.root.data(id).len() as u64),
+                )?;
                 Ok(0)
             }
-            62..=64 | 66 | 67 => {
-                let ofd = &self.slot(fd)?.open;
+            62..=64 | 66..=68 => {
+                let ofd = &self.table.get(&fd).ok_or(9u32)?.open;
                 if ofd.flags & O_PATH != 0 {
                     return Err(9);
                 }
@@ -321,7 +423,7 @@ impl Files {
                     Object::Stream(channel) => {
                         a[0] = channel.into();
                         match n {
-                            62 | 67 => Err(29),
+                            62 | 67 | 68 => Err(29),
                             63 => memory::input(a),
                             64 => memory::write(a),
                             66 => memory::writev(a),
@@ -334,10 +436,39 @@ impl Files {
                             return ofd
                                 .pos
                                 .borrow_mut()
-                                .seek(Seek::File, node.data.len() as u64, a[1] as i64, a[2] as u32)
+                                .seek(
+                                    Seek::File,
+                                    self.root.data(id).len() as u64,
+                                    a[1] as i64,
+                                    a[2] as u32,
+                                )
                                 .map_err(|e| if e == SeekError::NoExtent { 6 } else { 22 });
                         }
-                        if n == 64 || n == 66 {
+                        if matches!(n, 64 | 66 | 68) {
+                            if !matches!(ofd.flags & 3, 1 | 2) {
+                                return Err(9);
+                            }
+                            let mut pos = if n == 68 {
+                                a[3]
+                            } else {
+                                ofd.pos.borrow().value
+                            };
+                            if pos > i64::MAX as u64 {
+                                return Err(22);
+                            }
+                            if ofd.flags & O_APPEND != 0 {
+                                pos = self.root.data(id).len() as u64
+                            }
+                            let written = write_file(&mut self.root, id, pos, n, a)?;
+                            if n != 68 && written != 0 {
+                                ofd.pos.borrow_mut().value = pos + written
+                            }
+                            if ofd.flags & 0x1000 != 0 && written != 0 {
+                                self.root.flush(id, ofd.flags & 0x100000 == 0)?;
+                            }
+                            return Ok(written);
+                        }
+                        if ofd.flags & 1 != 0 {
                             return Err(9);
                         }
                         if node.kind() != FILE {
@@ -351,7 +482,7 @@ impl Files {
                         if start > i64::MAX as u64 {
                             return Err(22);
                         }
-                        let data = node.data.get(start as usize..).unwrap_or_default();
+                        let data = self.root.data(id).get(start as usize..).unwrap_or_default();
                         let len = data.len().min(a[2] as usize);
                         let mut done = 0;
                         while done < len {
@@ -375,6 +506,52 @@ impl Files {
             _ => Err(38),
         }
     }
+}
+
+// Snapshot user bytes before I/O. A short write remains visible only
+// for the completed prefix. Each request has one fixed transfer window.
+#[inline(never)]
+fn write_file(root: &mut Root, id: usize, pos: u64, n: u32, args: [u64; 6]) -> ResultCode {
+    let mut payload = [0u8; 8192];
+    let mut used = 0;
+    let count = if n == 66 { args[2] } else { 1 };
+    if count > 1024 {
+        return Err(22);
+    }
+    'parts: for i in 0..count {
+        let (base, len) = if n == 66 {
+            let mut bytes = [0; 16];
+            memory::read(args[1].wrapping_add(16 * i), &mut bytes)?;
+            (
+                u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                u64::from_le_bytes(bytes[8..].try_into().unwrap()),
+            )
+        } else {
+            (args[1], args[2])
+        };
+        if len > i64::MAX as u64 {
+            return Err(22);
+        }
+        let mut done = 0;
+        let limit = (len as usize).min(payload.len() - used);
+        while done < limit {
+            let at = base.wrapping_add(done as u64);
+            let take = (limit - done).min(4096 - (at as usize & 4095));
+            if let Err(e) = memory::read(at, &mut payload[used..used + take]) {
+                if used == 0 {
+                    return Err(e);
+                }
+                break 'parts;
+            }
+            used += take;
+            done += take;
+        }
+        if used == payload.len() {
+            break;
+        }
+    }
+    root.write(id, pos, &payload[..used], wall_seconds())
+        .map(|n| n as u64)
 }
 
 pub fn call(n: u32, args: [u64; 6]) -> ResultCode {
@@ -401,7 +578,7 @@ pub fn events(fd: i32, requested: u16, eof: bool) -> u16 {
 }
 
 // AArch64 Linux struct stat, with stable mount-local inode numbers.
-fn stat(id: usize, node: Node) -> [u8; 128] {
+fn stat(id: usize, node: Node, size: u64) -> [u8; 128] {
     let mut bytes = [0; 128];
     bytes[..8].copy_from_slice(&1u64.to_le_bytes());
     bytes[8..16].copy_from_slice(&(id as u64 + 1).to_le_bytes());
@@ -409,7 +586,6 @@ fn stat(id: usize, node: Node) -> [u8; 128] {
     bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
     bytes[24..28].copy_from_slice(&node.uid.to_le_bytes());
     bytes[28..32].copy_from_slice(&node.gid.to_le_bytes());
-    let size = node.data.len() as u64;
     bytes[48..56].copy_from_slice(&size.to_le_bytes());
     bytes[56..60].copy_from_slice(&4096u32.to_le_bytes());
     bytes[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes());

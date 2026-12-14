@@ -56,6 +56,13 @@ impl trames_kernel::files::permission::Subject for Subject<'_> {
     }
 }
 
+pub fn root_owner() -> bool {
+    schedule::with_state(|task| {
+        let ids = task.ids.get_or_insert_with(Default::default);
+        ids.fsuid == 0 && ids.fsgid == 0
+    })
+}
+
 pub fn access(inode: trames_kernel::files::permission::Inode, want: u32) -> Result<(), u32> {
     schedule::with_state(|task| {
         let caller = Subject(task.ids.get_or_insert_with(Default::default));

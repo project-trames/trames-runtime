@@ -34,6 +34,20 @@ static uint64_t now(void) {
 }
 
 static size_t ram_size = RAM;
+#ifdef GUEST_STORE
+enum { STORE_PORT = ENDPOINT + 16 };
+extern void *store_open(const char *, uint64_t, unsigned char *);
+extern void store_call(void *, unsigned char *);
+extern void store_close(void *);
+static void *store;
+static uint64_t requests, service;
+static void transfer(unsigned char *ram) {
+    uint64_t start = now();
+    store_call(store, ram);
+    service += now() - start;
+    ++requests;
+}
+#endif
 
 // Test-only timer. A missed pulse is harmless. The owner never waits for
 // an acknowledgement from a guest that may already have terminated.
@@ -139,6 +153,18 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     uint64_t begin = now();
     for (;;) {
         CHECK(hv_vcpu_run(cpu));
+#ifdef GUEST_STORE
+        if (store && stop->reason == HV_EXIT_REASON_EXCEPTION &&
+            stop->exception.physical_address == STORE_PORT &&
+            (stop->exception.syndrome >> 26) == 0x24 &&
+            (stop->exception.syndrome & 0x1df0040) == 0x1800040) {
+            uint64_t address;
+            CHECK(hv_vcpu_get_reg(cpu, HV_REG_PC, &address));
+            transfer(ram);
+            CHECK(hv_vcpu_set_reg(cpu, HV_REG_PC, address + 4));
+            continue;
+        }
+#endif
         if (!inject || stop->reason != HV_EXIT_REASON_CANCELED) break;
         uint64_t pc, state;
         CHECK(hv_vcpu_get_reg(cpu, HV_REG_PC, &pc));
@@ -243,6 +269,13 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     uint64_t begin = now();
     for (;;) {
         int result = ioctl(cpu, KVM_RUN, 0);
+#ifdef GUEST_STORE
+        if (store && result == 0 && stop->exit_reason == KVM_EXIT_MMIO &&
+            stop->mmio.phys_addr == STORE_PORT && stop->mmio.is_write && stop->mmio.len == 4) {
+            transfer(ram);
+            continue;
+        }
+#endif
         if (result >= 0) break;
         if (!inject || errno != EINTR || stop->exit_reason != KVM_EXIT_INTR) {
             checked(result, "KVM_RUN");
@@ -270,6 +303,10 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
 
 int main(int argc, char **argv) {
     bool launch = argc == 3 && !strcmp(argv[2], "--exec");
+#ifdef GUEST_STORE
+    bool writable = argc == 5 && !strcmp(argv[2], "--store");
+    launch |= writable;
+#endif
     if (launch) ram_size = RAM + CAPACITY;
     bool save_idle = argc == 4 && !strcmp(argv[2], "--save-idle");
     if (save_idle || (argc == 4 && !strcmp(argv[2], "--save"))) save_path = argv[3];
@@ -295,6 +332,13 @@ int main(int argc, char **argv) {
     fclose(file);
     if (!restoring) *(uint64_t *)(ram + 0x11f048) = launch;
     if (launch) {
+        memset(ram + 0x134000, 0, 0x160000 - 0x134000);
+#ifdef GUEST_STORE
+        if (writable) {
+            store = store_open(argv[3], strtoull(argv[4], NULL, 10), ram);
+            if (!store) return 2;
+        }
+#endif
         if (getentropy(ram + 0x11f080, 16)) return 2;
     }
     if (elastic && !restoring) *(uint64_t *)(ram + 0x11f020) = 1;
@@ -310,6 +354,12 @@ int main(int argc, char **argv) {
     if (gic && !restoring) *(uint64_t *)(ram + 0x11f018) = pair ? 2 : 1;
     uint64_t ns;
     uint32_t result = pair ? run_pair(ram, &ns) : run(ram, &ns);
+#ifdef GUEST_STORE
+    if (store) {
+        store_close(store);
+        printf("STORE %llu %llu\n", (unsigned long long)requests, (unsigned long long)service);
+    }
+#endif
     if (gic) {
         for (unsigned cpu = 0; cpu < (pair ? 2u : 1u); ++cpu) {
             uint64_t *r = (uint64_t *)(ram + 0xa000 + 512 * cpu);

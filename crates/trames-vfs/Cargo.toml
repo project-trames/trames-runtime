@@ -35,3 +35,7 @@ libc = "=0.2.190"
 
 [lints]
 workspace = true
+
+[[example]]
+name = "guest_store"
+crate-type = ["staticlib"]

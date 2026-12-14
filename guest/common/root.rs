@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! A read-only boot volume. Only the index is allocated. Names, links
-//! and data refer to the provider's immutable, supervisor-only archive.
+//! Sorted, immutable archive with optional append-only object grants.
+//! The mutable file cache is separate from static archive references.
 use alloc::vec::Vec;
 use trames_kernel::files::{
     open::{validate_path, Resolve, MAX_PATH},
@@ -35,7 +35,9 @@ impl Node {
     }
 }
 
-pub struct Root(Vec<Node>);
+#[path = "store.rs"]
+mod store;
+pub struct Root(Vec<Node>, Option<store::Volume>);
 
 fn field(bytes: &[u8]) -> &[u8] {
     bytes.split(|&b| b == 0).next().unwrap()
@@ -136,7 +138,7 @@ impl Root {
         {
             return None;
         }
-        let root = Self(nodes);
+        let root = Self(nodes, None);
         for node in &root.0[1..] {
             let parent = root.find(parent(node.name)).ok()?;
             if root.node(parent).kind() != DIR {
@@ -150,7 +152,16 @@ impl Root {
         self.0[id]
     }
     fn find(&self, name: &[u8]) -> Result<usize, u32> {
-        self.0
+        if let Some(v) = &self.1 {
+            if name.starts_with(store::PREFIX) {
+                return self.0[v.base..]
+                    .iter()
+                    .position(|n| n.name == name)
+                    .map(|i| v.base + i)
+                    .ok_or(2);
+            }
+        }
+        self.0[..self.1.as_ref().map_or(self.0.len(), |v| v.base)]
             .binary_search_by_key(&name, |n| n.name)
             .map_err(|_| 2)
     }
@@ -164,6 +175,11 @@ impl Root {
             _ => {}
         }
         let mut i = (pos as usize - 2).max(dir + 1);
+        if let Some(v) = &self.1 {
+            if dir == v.dir {
+                i = i.max(v.base);
+            }
+        }
         while let Some(node) = self.0.get(i) {
             let suffix = node.name.strip_prefix(path)?;
             if let Some(name) = if dir == 0 {

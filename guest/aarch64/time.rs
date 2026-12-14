@@ -40,6 +40,10 @@ fn realtime(now: u64) -> Duration {
     Duration::from_nanos(wall.saturating_add(elapsed(now)))
 }
 
+pub fn wall_seconds() -> u64 {
+    realtime(irq::ticks()).as_secs()
+}
+
 pub fn deadline(timeout: Timeout) -> Result<u64, u32> {
     if !irq::enabled() {
         return Err(38);
