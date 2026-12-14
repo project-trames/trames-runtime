@@ -354,6 +354,8 @@
 
 **第二百一十八批进度**见 [AArch64 Guest 常量区与 PID 1 控制台诊断](../validation/common-kernel-guest-arm-layout-20261215.md)。M6 将常量移入独立只读区，最小栈保护页间距增至 61,432 字节。两端各通过 1,410 次动态场景。PID 1 在 cgroup 挂载失败后主动冻结，服务启动仍未通过。
 
+**第二百一十九批进度**见 [AArch64 Guest cgroup2 与 Debian PID 1 服务验收](../validation/common-kernel-guest-arm-cgroup-20261215.md)。M6 在 HVF 和嵌套 KVM 上各通过 1,446 次动态场景及三次 PID 1 服务验收。原版 systemd 通过 CLONE_INTO_CGROUP 创建子进程，服务检查自己的组路径并成功退出。未验证完整发行版启动与关机。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
