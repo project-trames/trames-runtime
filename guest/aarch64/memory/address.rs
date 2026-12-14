@@ -2,7 +2,7 @@
 //! Single-vCPU dynamic images. Each bank owns one leaf table per 2 MiB,
 //! sparse private frames and a stack. Only EL1 sees the direct aliases.
 //! Stage 2 supplies storage, never a user translation or file-fault handler.
-use super::{clean_code, irq, leaf, sync_code, user_page, Permissions, PAGE_SIZE, PXN, UXN};
+use super::{clean_code, irq, sync_code, Permissions, PAGE_SIZE, PXN, UXN};
 use crate::exec::{BASE, SIZE};
 use core::{
     arch::asm,
@@ -10,6 +10,8 @@ use core::{
 };
 
 mod backing;
+mod context;
+pub(super) use context::{invalidate, stack_entry};
 mod pages;
 mod sparse;
 pub(crate) const ADDRESS_BYTES: u64 = SIZE + sparse::SIZE;
@@ -21,6 +23,15 @@ pub(crate) use pages::{has_cold, has_shared_writer, missing};
 pub(crate) use pages::{release_files, retire_files, Mapping, Source};
 
 pub const BANKS: usize = 4;
+// Tag every dynamic user leaf, including read-only aliases, zero pages
+// and execute-only pages. Static SMP translations remain global.
+fn user_page(frame: u64, rights: Permissions) -> u64 {
+    const NG: u64 = 1 << 11;
+    match super::user_page(frame, rights) {
+        0 => 0,
+        pte => pte | NG,
+    }
+}
 // Each 1 GiB L1 block is a sparse EL1-only direct map. L3 entries
 // expose individual private frames to EL0, never the staging block.
 const FIRST: u64 = 1 << 30;
@@ -129,12 +140,7 @@ pub(super) fn init() {
         ) {
             directory(addr).write_volatile(addr | PXN | UXN | 0x701);
         }
-        for addr in (STACK..0x1e0000).step_by(PAGE_SIZE as usize) {
-            assert_eq!(leaf(addr).read_volatile(), 0);
-            leaf(addr).write_volatile(user_page(addr, Permissions::RW));
-        }
-        install_tables(0);
-        asm!("dsb ishst", "isb", options(nostack));
+        context::init();
         crate::arena::extend(
             (STACKS as usize + BANKS * STACK_SIZE).next_multiple_of(65536),
             HEAP,
@@ -181,8 +187,9 @@ pub(super) fn init_heap(heap: u64) {
 #[inline(never)]
 pub fn fork(id: usize) {
     assert!(id != 0 && id < BANKS && id != owner_id() && crate::exec::enabled() && !irq::pair());
+    context::recycle(id);
     // SAFETY: child bank is inactive. Its previous translations have
-    // already been retired by detach, and ownership has not been published.
+    // been retired and ownership has not been published.
     unsafe {
         core::ptr::copy_nonoverlapping(STACK as *const u8, stack(id) as *mut u8, STACK_SIZE);
     }
@@ -191,65 +198,24 @@ pub fn fork(id: usize) {
     sync_code();
 }
 
-unsafe fn install_tables(id: usize) {
-    sparse::switch(Some(id));
-    for offset in (0..SIZE).step_by(BLOCK as usize) {
-        // SAFETY: boot or detach left each of these entries invalid.
-        unsafe {
-            directory(BASE + offset)
-                .write_volatile((table(id) as u64 + offset / PAGE_SIZE * 8) | 3);
-        }
-    }
-}
-
-fn detach() {
-    sparse::switch(None);
-    // SAFETY: EL1 owns all tables. Retire stale user and stack aliases
-    // before changing bank or recycling any backing storage.
-    unsafe {
-        for offset in (0..SIZE).step_by(BLOCK as usize) {
-            directory(BASE + offset).write_volatile(0);
-        }
-        for offset in (0..STACK_SIZE).step_by(PAGE_SIZE as usize) {
-            leaf(STACK + offset as u64).write_volatile(0);
-        }
-        asm!(
-            "dsb ishst",
-            "tlbi vmalle1",
-            "dsb ish",
-            "isb",
-            options(nostack)
-        );
-    }
-}
-fn attach(id: usize) {
-    // SAFETY: the old translations have been retired by detach.
-    unsafe {
-        install_tables(id);
-        for offset in (0..STACK_SIZE).step_by(PAGE_SIZE as usize) {
-            leaf(STACK + offset as u64)
-                .write_volatile(user_page(stack(id) + offset as u64, Permissions::RW));
-        }
-        asm!("dsb ishst", "isb", options(nostack));
-    }
-}
 pub fn activate(id: usize, owner: usize) {
     assert!(id < BANKS && owner < BANKS);
     ACTIVE.store(id, Relaxed);
     if owner_id() == owner {
         return;
     }
-    detach();
+    context::select(owner);
     OWNER.store(owner, Relaxed);
-    attach(owner);
 }
 pub fn replace(heap: u64) {
     let id = bank();
-    detach();
+    // Do not invalidate a vfork parent's borrowed address space.
+    context::detach();
+    context::recycle(id);
     OWNER.store(id, Relaxed);
     pages::reset(heap);
     sparse::reset(id);
-    attach(id);
+    context::select(id);
     // SAFETY: the new image owns all stack pages.
     unsafe { (STACK as *mut u8).write_bytes(0, STACK_SIZE) }
 }

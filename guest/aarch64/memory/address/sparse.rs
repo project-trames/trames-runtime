@@ -15,7 +15,13 @@ use trames_execution::{
 pub(super) const GRANT: u64 = 3 << 30;
 const STRIDE: u64 = 256 << 20;
 const L2: u64 = 2 << 20;
+// Per-bank permanent roots occupy the gap between sparse L2 and L3.
+const ROOT: u64 = 3 << 20;
 const L3: u64 = 16 << 20;
+pub(super) const ROOT_ROOM: u64 = L3 - ROOT;
+pub(super) fn root(id: usize) -> u64 {
+    base(id) + ROOT
+}
 const DATA: u64 = 32 << 20;
 pub(super) const CAPACITY: usize = (STRIDE - DATA) as usize;
 const WORDS: usize = CAPACITY / PAGE_SIZE as usize / 64;
@@ -34,7 +40,8 @@ struct Space {
 const _: () = assert!(
     GRANT + STRIDE * BANKS as u64 == START
         && size_of::<Space>() <= L2 as usize
-        && L2 + TABLE_COUNT as u64 * 8 <= L3
+        && L2 + TABLE_COUNT as u64 * 8 <= ROOT
+        && ROOT < L3
         && L3 + TABLE_COUNT as u64 * PAGE_SIZE <= DATA
         && END <= 1 << 39
 );
@@ -69,13 +76,11 @@ pub(super) fn entry(va: u64) -> *mut u64 {
     ((base(owner_id()) + L3) as *mut u64).wrapping_add(((va - START) / PAGE_SIZE) as usize)
 }
 
-pub(super) fn switch(id: Option<usize>) {
+pub(super) fn install(id: usize, l1: u64) {
     for n in 0..SIZE >> 30 {
-        let slot = (0x2000 + ((START >> 30) + n) * 8) as *mut u64;
-        let desc = id.map_or(0, |id| (base(id) + L2 + n * PAGE_SIZE) | 3);
-        // SAFETY: called before initial entry or under the address-space
-        // switch's break-before-make and full stage-1 invalidation.
-        unsafe { slot.write_volatile(desc) }
+        let slot = (l1 + ((START >> 30) + n) * 8) as *mut u64;
+        // SAFETY: the bank's root is unpublished during construction.
+        unsafe { slot.write((base(id) + L2 + n * PAGE_SIZE) | 3) }
     }
 }
 

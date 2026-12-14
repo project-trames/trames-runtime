@@ -227,8 +227,8 @@ pub(crate) fn has_shared_writer(includes: impl Fn(&Description) -> bool) -> bool
 }
 pub(super) fn revoke_eof() {
     for id in 0..BANKS {
-        // SAFETY: no map borrow during completion. Inactive tables are
-        // detached and their TLBs have already been invalidated.
+        // SAFETY: no map borrow during completion. Inactive owners
+        // can still have cached translations under their own ASIDs.
         let m = unsafe { &mut *metadata(id) };
         if m.volume == 0 {
             continue;
@@ -243,6 +243,7 @@ pub(super) fn revoke_eof() {
                     unsafe {
                         table(id).add(i).write_volatile(0);
                     }
+                    invalidate(id, address(i));
                 }
             }
         }

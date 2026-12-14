@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Permanent single-vCPU translation roots. ASID 0 belongs to the
+//! supervisor bootstrap, 1..=BANKS to the corresponding translation
+//! owners. A vfork borrower runs under its parent's TTBR until exec.
+use super::*;
+
+// TCR_EL1.A1=0, AS=0. Use only the low eight bits of TTBR0_EL1.ASID.
+// Each root copies L0, L1, low L2 and the mixed supervisor/stack L3.
+// Supervisor blocks and the read-only signal trampoline are identical
+// everywhere. Only bank-private mappings need nG.
+const BOOT: u64 = 0x1000;
+const ROOT_BYTES: u64 = 4 * PAGE_SIZE;
+const _: () = assert!(BANKS <= 255 && ROOT_BYTES <= sparse::ROOT_ROOM);
+
+fn asid(id: usize) -> u64 {
+    ((id as u64) + 1) << 48
+}
+fn low(root: u64, va: u64) -> *mut u64 {
+    (root + 3 * PAGE_SIZE + (va / PAGE_SIZE) * 8) as *mut u64
+}
+pub(in crate::memory) fn stack_entry(va: u64) -> *mut u64 {
+    low(sparse::root(owner_id()), va)
+}
+
+pub(super) fn init() {
+    assert!(!irq::pair());
+    // SAFETY: no user access has occurred. Remove the static boot
+    // stack's global leaves before installing dynamic non-global aliases.
+    // The EL1 stack and all supervisor mappings stay unchanged.
+    unsafe {
+        for va in (STACK..STACK + STACK_SIZE as u64).step_by(PAGE_SIZE as usize) {
+            low(BOOT, va).write_volatile(0);
+        }
+        asm!(
+            "dsb ishst",
+            "tlbi vmalle1",
+            "dsb ish",
+            "isb",
+            options(nostack)
+        );
+        for id in 0..BANKS {
+            let root = sparse::root(id);
+            (root as *mut u8).copy_from_nonoverlapping(BOOT as *const u8, ROOT_BYTES as usize);
+            let l1 = root + PAGE_SIZE;
+            let l2 = l1 + PAGE_SIZE;
+            (root as *mut u64).write(l1 | 3);
+            (l1 as *mut u64).write(l2 | 3);
+            (l2 as *mut u64).write((l2 + PAGE_SIZE) | 3);
+            sparse::install(id, l1);
+            for offset in (0..SIZE).step_by(BLOCK as usize) {
+                let slot = (l2 + 8 * ((BASE + offset) / BLOCK)) as *mut u64;
+                slot.write((table(id) as u64 + offset / PAGE_SIZE * 8) | 3);
+            }
+            for off in (0..STACK_SIZE as u64).step_by(PAGE_SIZE as usize) {
+                low(root, STACK + off).write(user_page(stack(id) + off, Permissions::RW));
+            }
+        }
+    }
+    select(0);
+}
+
+fn switch(ttbr: u64) {
+    // SAFETY: IRQs are masked throughout the switch. Every root has
+    // identical mappings for the executing code, EL1 stack and grants.
+    unsafe { asm!("dsb ishst", "msr ttbr0_el1, {}", "isb", in(reg) ttbr, options(nostack)) }
+}
+pub(super) fn select(id: usize) {
+    switch(sparse::root(id) | asid(id))
+}
+pub(super) fn detach() {
+    switch(BOOT)
+}
+
+// Caller has selected another root. Retire cached table walks as well
+// as leaves before overwriting the bank on fork or successful exec.
+pub(super) fn recycle(id: usize) {
+    // SAFETY: the single dynamic vCPU is the only possible observer.
+    unsafe {
+        asm!("dsb ishst", "tlbi aside1, {}", "dsb ish", "isb",
+            in(reg) asid(id), options(nostack))
+    }
+}
+
+// The old entry has already been cleared. In particular, shrinking a
+// file can revoke translations in an inactive but still cached ASID.
+pub(in crate::memory) fn invalidate(id: usize, va: u64) {
+    // SAFETY: all private leaves, including execute-only pages, carry
+    // nG. No other CPU executes this launch or aliases its page tables.
+    unsafe {
+        asm!("dsb ishst", "tlbi vae1, {}", "dsb ish", "isb",
+            in(reg) asid(id) | (va >> 12), options(nostack))
+    }
+}

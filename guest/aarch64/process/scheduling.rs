@@ -9,7 +9,7 @@ use trames_kernel::{
 
 impl State {
     // Dynamic EL0 tasks can switch between separate page tables. Use
-    // a 2 ms base slice under contention to amortize translation teardown.
+    // a 2 ms base slice under contention to amortize task and address-space switches.
     // A newly runnable peer still triggers the short first preemption.
     pub(crate) const USER_SLICE_NS: u64 = 2_000_000;
     // The ready queue rotates in FIFO order. Vary the budget of the

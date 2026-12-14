@@ -89,6 +89,9 @@ fn leaf(va: u64) -> *mut u64 {
         return address::entry(va);
     }
     assert!(va < END);
+    if va < BASE && super::exec::enabled() {
+        return address::stack_entry(va);
+    }
     let table = if va < BASE { 0x4000 } else { 0x7000 };
     (table + ((va >> 12) & 511) * 8) as *mut u64
 }
@@ -133,8 +136,12 @@ pub fn publish(va: u64, next: u64) {
         }
         if old & 1 != 0 {
             slot.write_volatile(0);
-            asm!("dsb ishst", "tlbi vaae1is, {}", "dsb ish", "isb",
-                in(reg) va >> 12, options(nostack));
+            if super::exec::enabled() {
+                address::invalidate(owner_id(), va);
+            } else {
+                asm!("dsb ishst", "tlbi vaae1is, {}", "dsb ish", "isb",
+                    in(reg) va >> 12, options(nostack));
+            }
         }
         if next != 0 {
             slot.write_volatile(next);

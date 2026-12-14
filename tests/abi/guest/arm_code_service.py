@@ -90,16 +90,31 @@ def trace(package, folder):
     return paths
 
 
+def boot(image, data, mode):
+    argv = arguments('/' + PREFIX, '/tmp/editor.sock', '/etc/config.yaml')
+    if mode in ('client', 'persist'):
+        client = Path(__file__).with_name('arm_code_client.js').read_text()
+        argv = [argv[0], '-e', client, *argv[1:]]
+    elif mode in ('check-storage', 'check-persistence'):
+        check_db = Path(__file__).with_name('arm_code_storage.js').read_text()
+        argv = [argv[0], '--no-warnings', '-e', check_db]
+    env = dict(ENV, HOME='/tmp', TMPDIR='/tmp')
+    if mode in ('persist', 'check-persistence'):
+        env['CHECK_SESSION'] = '1'
+    return bundle(image, data, argv, b'', env)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', action='store_true', help='trace trusted package on arm64 Linux')
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--client', action='store_true', help='also run the HTTP client inside the Guest')
-    mode.add_argument('--persist', action='store_true',
+    mode.add_argument('--client', dest='mode', action='store_const', const='client',
+                      help='also run the HTTP client inside the Guest')
+    mode.add_argument('--persist', dest='mode', action='store_const', const='persist',
                       help='run the HTTP client and wait for the extension cache and session commit')
-    mode.add_argument('--check-storage', action='store_true',
+    mode.add_argument('--check-storage', dest='mode', action='store_const', const='check-storage',
                       help='inspect both SQLite databases after rebooting on the same service disk')
-    mode.add_argument('--check-persistence', action='store_true',
+    mode.add_argument('--check-persistence', dest='mode', action='store_const', const='check-persistence',
                       help='require both session markers and the extension cache on reboot')
     parser.add_argument('package', type=Path)
     parser.add_argument('manifest', type=Path)
@@ -113,17 +128,7 @@ def main():
         args.manifest.write_text(''.join(f'{p}\n' for p in sorted(paths)))
         print('traced files', len(paths), flush=True)
     data = volume(args.package, args.manifest, args.root)
-    argv = arguments('/' + PREFIX, '/tmp/editor.sock', '/etc/config.yaml')
-    if args.client or args.persist:
-        client = Path(__file__).with_name('arm_code_client.js').read_text()
-        argv = [argv[0], '-e', client, *argv[1:]]
-    elif args.check_storage or args.check_persistence:
-        check_db = Path(__file__).with_name('arm_code_storage.js').read_text()
-        argv = [argv[0], '--no-warnings', '-e', check_db]
-    env = dict(ENV, HOME='/tmp', TMPDIR='/tmp')
-    if args.persist or args.check_persistence:
-        env['CHECK_SESSION'] = '1'
-    ram = bundle(args.image, data, argv, b'', env)
+    ram = boot(args.image, data, args.mode)
     with args.output.open('xb') as output:
         output.write(ram)
     print('packed archive', len(data), 'boot image', len(ram), flush=True)

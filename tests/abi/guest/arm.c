@@ -76,6 +76,34 @@ static size_t ram_size = RAM;
 #ifndef __APPLE__
 static int provider;
 #endif
+// The dynamic grants and their IPAs are 2 MiB multiples. Align the
+// corresponding host addresses so KVM can use block mappings where Linux
+// backs them with transparent huge pages. Never fault in the reservation
+// eagerly. Sparse frame pools, exec staging and file cache stay demand-paged
+// at the host's default granularity.
+static unsigned char *allocate_ram(bool dynamic) {
+    const int prot = PROT_READ | PROT_WRITE;
+    const int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (dynamic) {
+        const size_t dense = RAM + volume_bytes + CHILD_BYTES + USER_BYTES;
+        unsigned char *base = mmap(NULL, ram_size + BLOCK_BYTES, prot, flags, -1, 0);
+        if (base != MAP_FAILED) {
+            size_t prefix = (-(uintptr_t)base) & (BLOCK_BYTES - 1);
+            unsigned char *aligned = base + prefix;
+            if (prefix && munmap(base, prefix)) exit(2);
+            if (munmap(aligned + ram_size, BLOCK_BYTES - prefix)) exit(2);
+            // A hint only. Hosts without THP keep the same valid mappings.
+            (void)madvise(aligned, dense, MADV_HUGEPAGE);
+            return aligned;
+        }
+    }
+#else
+    (void)dynamic;
+#endif
+    return mmap(NULL, ram_size, prot, flags, -1, 0);
+}
+
 static void pulse(unsigned id);
 #ifdef GUEST_STORE
 enum { STORE_PORT = ENDPOINT + 16 };
@@ -538,8 +566,7 @@ int main(int argc, char **argv) {
     if (launch) ram_size = RAM + volume_bytes + CHILD_BYTES + USER_BYTES + SPARSE_BYTES;
     if (exec_scratch) ram_size += EXEC_BYTES + FILE_BYTES;
     size_t image_size = launch ? RAM + volume_bytes : RAM;
-    unsigned char *ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE,
-                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    unsigned char *ram = allocate_ram(launch);
     if (ram == MAP_FAILED || fread(ram, 1, image_size, file) != image_size ||
         fgetc(file) != EOF || ferror(file)) return 2;
     fclose(file);
