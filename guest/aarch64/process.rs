@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! One thread group, one initial user namespace. Only the signal
+//! dispositions are shared. Task state follows the saved thread slot.
+use super::{memory, schedule, smp};
+use core::convert::Infallible;
+use trames_execution::Aarch64Abi;
+use trames_kernel::{
+    credentials::{
+        namespace::{self, Hierarchy, Layer},
+        Identity, Namespace,
+    },
+    rseq::RseqFor,
+    signal::{Action, ActionTable, AltStack, ControlOperation, Controls, MaskInput},
+    sync::guest::{Local, Preemption, SingleCpu, SpinLock},
+    user_access::{Failure, UserMemory},
+};
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Initial;
+impl Hierarchy for Initial {
+    fn layer(&self) -> Option<&Layer<Self>> {
+        None
+    }
+}
+impl Namespace for Initial {
+    fn is_initial(&self) -> bool {
+        true
+    }
+    fn local(&self, group: bool, id: u32) -> Option<u32> {
+        namespace::local(self, group, id)
+    }
+    fn global(&self, group: bool, id: u32) -> Option<u32> {
+        namespace::global(self, group, id)
+    }
+    fn visible(&self, group: bool, id: u32) -> u32 {
+        self.local(group, id).unwrap_or(65534)
+    }
+    fn may_setgroups(&self) -> bool {
+        namespace::may_setgroups(self)
+    }
+    fn root_applies(&self, root: u32) -> bool {
+        namespace::root_applies(self, root)
+    }
+}
+
+#[derive(Default)]
+pub struct State {
+    // The boot heap is single-CPU. Static SMP profiles keep this
+    // absent until a per-CPU allocator can own credential lifetimes.
+    ids: Option<Identity<Initial>>,
+    mask: u64,
+    alt: AltStack,
+}
+
+impl State {
+    pub fn child(&self) -> Self {
+        // CLONE_VM threads inherit the mask but not the alternate stack.
+        Self {
+            ids: self.ids.as_ref().map(|parent| {
+                let mut child = parent.clone();
+                child.caps.no_new_privs = parent.caps.no_new_privs.fork();
+                child
+            }),
+            mask: self.mask,
+            alt: AltStack::default(),
+        }
+    }
+}
+
+pub fn credential(number: u32, arg: u64) -> Result<u64, u32> {
+    if !super::exec::enabled() {
+        return Err(38);
+    }
+    schedule::with_state(|task| {
+        let ids = task.ids.get_or_insert_with(Default::default);
+        match number {
+            174..=177 => {
+                let id = [ids.uid, ids.euid, ids.gid, ids.egid][(number - 174) as usize];
+                Ok(u64::from(ids.local_id(number >= 176, id)))
+            }
+            144 | 146 => {
+                let group = number == 144;
+                ids.set_id(group, ids.mapped_id(group, arg as u32)?)?;
+                Ok(0)
+            }
+            _ => unreachable!(),
+        }
+    })
+}
+
+static ACTIONS: SpinLock<Option<ActionTable>> = SpinLock::new(None);
+struct Active;
+impl SingleCpu for Active {
+    // The task can migrate between calls. Only its current owner can
+    // access its local controls, and EL1 dispatch is not preemptible.
+    fn preemption() -> &'static Preemption {
+        smp::pin()
+    }
+}
+impl Controls for Active {
+    type Locks = Local<Active>;
+    fn action(&self, signal: usize, next: Option<Action>) -> Action {
+        smp::lock(&ACTIONS)
+            .get_or_insert_with(ActionTable::default)
+            .exchange(signal, next, |_| {})
+    }
+    fn mask(&self, input: MaskInput) -> u64 {
+        schedule::with_state(|task| {
+            let old = task.mask;
+            if let Some(next) = input.apply(old) {
+                task.mask = next
+            }
+            old
+        })
+    }
+    fn stack(&self, sp: u64, next: Option<AltStack>) -> Result<AltStack, u32> {
+        schedule::with_state(|task| task.alt.update::<Aarch64Abi>(sp, next))
+    }
+    fn pending(&self) -> u64 {
+        unreachable!("pending query not admitted")
+    }
+    fn rseq(&self) -> &RseqFor<Self::Locks> {
+        unreachable!("rseq not admitted")
+    }
+}
+
+struct User;
+impl UserMemory for User {
+    type Fault = Infallible;
+    fn load(&mut self, at: u64, bytes: &mut [u8]) -> Result<(), Failure<Self::Fault>> {
+        memory::read(at, bytes).map_err(Failure::Error)
+    }
+    fn store(&mut self, at: u64, bytes: &[u8]) -> Result<(), Failure<Self::Fault>> {
+        memory::store(at, bytes).map_err(Failure::Error)
+    }
+}
+
+pub fn control(number: u32, args: [u64; 6], sp: u64) -> Result<u64, u32> {
+    // No task borrow or action-table lock spans a user copy.
+    match ControlOperation::new(number, args, sp).progress(&mut User, &Active) {
+        Ok(()) => Ok(0),
+        Err(Failure::Error(code)) => Err(code),
+        Err(Failure::Page(never)) => match never {},
+    }
+}

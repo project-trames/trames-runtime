@@ -73,7 +73,7 @@ pub fn get(clock: u32, address: u64) -> Result<u64, u32> {
     let mut bytes = [0; 16];
     bytes[..8].copy_from_slice(&value.as_secs().to_le_bytes());
     bytes[8..].copy_from_slice(&u64::from(value.subsec_nanos()).to_le_bytes());
-    memory::store_time(address, bytes)?;
+    memory::store(address, &bytes)?;
     Ok(0)
 }
 

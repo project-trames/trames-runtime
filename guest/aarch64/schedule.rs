@@ -115,6 +115,7 @@ unsafe extern "C" {
 }
 
 struct Slot {
+    state: Option<super::process::State>,
     addresses: Option<ThreadAddresses>,
     saved: Option<(u32, Frame, usize)>,
     fp: Vectors,
@@ -126,6 +127,7 @@ struct OwnedSlot(RefCell<Slot>);
 unsafe impl Sync for OwnedSlot {}
 static SLOTS: [OwnedSlot; TASKS] = [const {
     OwnedSlot(RefCell::new(Slot {
+        state: None,
         addresses: None,
         saved: None,
         fp: Vectors {
@@ -158,6 +160,21 @@ fn save(task: Key, frame: Frame, _image: *const Vectors) -> Saved {
     };
     slot.saved = Some((task.tid, frame, source));
     Saved(task)
+}
+
+pub fn with_state<T>(f: impl FnOnce(&mut super::process::State) -> T) -> T {
+    let mut slot = SLOTS[active().slot].0.borrow_mut();
+    f(slot.state.get_or_insert_with(Default::default))
+}
+
+pub fn release_group() {
+    // Only the single-CPU launch profile has heap-backed identities.
+    // No slot is borrowed once the last syscall has unwound.
+    if super::exec::enabled() {
+        for slot in &SLOTS {
+            slot.0.borrow_mut().state = None;
+        }
+    }
 }
 
 pub fn current() -> TaskIds {
@@ -196,7 +213,11 @@ pub fn clone_thread(
     }
     let mut child = *frame;
     plan.start.apply(&mut child);
-    SLOTS[task.slot].0.borrow_mut().addresses = Some(ThreadAddresses::new(plan.clear_tid));
+    {
+        let mut slot = SLOTS[task.slot].0.borrow_mut();
+        slot.addresses = Some(ThreadAddresses::new(plan.clear_tid));
+        slot.state = Some(with_state(|parent| parent.child()));
+    }
     let Saved(task) = save(task, child, image);
     let kick = {
         let mut owner = smp::lock(&QUEUE);
@@ -224,6 +245,7 @@ pub fn set_tid_address(address: u64) -> u64 {
 }
 
 fn retire(task: Key, status: u64) {
+    SLOTS[task.slot].0.borrow_mut().state = None;
     let address = SLOTS[task.slot]
         .0
         .borrow_mut()

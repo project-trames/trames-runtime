@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Shared-address-space EL1 boot with a static Linux EL0 program.
+//! Shared-address-space EL1 boot with a Linux EL0 program.
 #![no_std]
 #![no_main]
 
@@ -13,8 +13,11 @@ use trames_kernel::sync::guest::Preemption;
 mod arena;
 #[path = "../common/image.rs"]
 mod boot;
+#[path = "../common/exec.rs"]
+mod exec;
 mod irq;
 mod memory;
+mod process;
 mod schedule;
 mod smp;
 mod time;
@@ -34,8 +37,6 @@ global_asm!(
     clobber = const cfg!(clobber_q) as u8,
     negative = const cfg!(lose_q31) as u8,
     simd = const cfg!(kernel_simd) as u8,
-    sp_low = const boot::SP & 65535,
-    sp_high = const boot::SP >> 16,
 );
 
 #[derive(Clone, Copy)]
@@ -62,10 +63,18 @@ impl Registers for Frame {
 }
 
 #[no_mangle]
-extern "C" fn load_user() -> u64 {
+extern "C" fn load_user() -> exec::Start {
     time::init();
     memory::init();
-    boot::load::<Aarch64Abi>(memory::user_page, memory::publish)
+    if exec::enabled() {
+        let (start, heap) = exec::load::<Aarch64Abi>(memory::install);
+        memory::init_program(heap);
+        return start;
+    }
+    exec::Start {
+        entry: boot::load::<Aarch64Abi>(memory::user_page, memory::publish),
+        sp: boot::SP,
+    }
 }
 
 fn count(offset: usize) {
@@ -104,6 +113,9 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
     let args = entry.args;
     let result = match number {
         172 | 178 => Ok(u64::from(schedule::current().query(number).unwrap())),
+        173 => Ok(0), // The initial thread group has no visible parent.
+        144 | 146 | 174..=177 => process::credential(number, args[0]),
+        132 | 134 | 135 => process::control(number, args, frame.sp),
         220 => schedule::clone_thread(entry, frame, image),
         96 => Ok(schedule::set_tid_address(args[0])),
         113 => time::get(args[0] as u32, args[1]),
@@ -121,11 +133,32 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
             return Action::Yield;
         }
         222 | 215 | 226 | 233 => memory::mapping(number, args),
+        214 => memory::brk(args[0]),
+        // The three boot streams are non-seekable and not TTYs.
+        25 | 29 if args[0] as u32 > 2 => Err(9),
+        25 if args[1] as u32 == 3 => Ok(u64::from(args[0] as u32 != 0)), // F_GETFL
+        29 => Err(25),
+        63 => memory::input(args),
         64 => memory::write(args),
+        66 => memory::writev(args),
+        73 if exec::enabled() => match memory::poll(args) {
+            Ok(None) => return Action::Park,
+            Ok(Some(value)) => Ok(value),
+            Err(code) => Err(code),
+        },
         93 => return Action::Exit,
         94 => finish_group(args[0]),
         _ => Err(38),
     };
+    if result == Err(38) && exec::enabled() {
+        // SAFETY: bounded, single-vCPU launch report. Keep unsupported
+        // call numbers visible even when libc falls back successfully.
+        unsafe {
+            let n = (number as usize).min(511);
+            let p = (0xa800 as *mut u64).add(n / 64);
+            p.write_volatile(p.read_volatile() | (1 << (n % 64)));
+        }
+    }
     frame.set_x(
         0,
         result.unwrap_or_else(|e| 0u64.wrapping_sub(u64::from(e))),
@@ -134,6 +167,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
 }
 
 fn finish_group(status: u64) -> ! {
+    schedule::release_group();
     arena::report();
     finish(0x4d350000 | status as u32 & 255)
 }

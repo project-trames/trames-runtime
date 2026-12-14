@@ -24,16 +24,24 @@ const USER: u64 = 64;
 const RO: u64 = 128;
 const SLOTS: usize = COUNT / FRAMES;
 static POOL: Extents<SLOTS> = Extents::new();
+mod console;
 mod extent;
+pub use console::{input, poll, write, writev};
 pub(super) use extent::{expire, recall};
 struct Space {
     loans: extent::Loans,
+    heap: u64,
+    current: u64,
+    input: core::ops::Range<usize>,
     mapped: [bool; COUNT],
     rights: [Permissions; COUNT],
     frame: [u64; COUNT],
 }
 static SPACE: SpinLock<Space> = SpinLock::new(Space {
     loans: extent::Loans::EMPTY,
+    heap: 0,
+    current: 0,
+    input: 0..0,
     mapped: [false; COUNT],
     rights: [Permissions::NONE; COUNT],
     frame: [0; COUNT],
@@ -61,6 +69,31 @@ fn leaf(va: u64) -> *mut u64 {
     (table + ((va >> 12) & 511) * 8) as *mut u64
 }
 
+fn clean_code(frame: u64) {
+    let base = if frame >= BASE {
+        END + frame - BASE
+    } else {
+        frame
+    };
+    let ctr: u64;
+    // SAFETY: the frame is pinned through its supervisor alias.
+    // CTR_EL0.IDC means the barrier in sync_code suffices for D-cache.
+    unsafe {
+        asm!("mrs {}, ctr_el0", out(reg) ctr, options(nostack));
+        if ctr & (1 << 28) == 0 {
+            for a in (base..base + PAGE_SIZE).step_by(4 << ((ctr >> 16) & 15)) {
+                asm!("dc cvau, {}", in(reg) a, options(nostack));
+            }
+        }
+    }
+}
+
+fn sync_code() {
+    // SAFETY: complete all cleans and invalidate instruction aliases
+    // before any CPU can execute newly installed code.
+    unsafe { asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)) }
+}
+
 pub fn publish(va: u64, next: u64) {
     let slot = leaf(va);
     // SAFETY: EL1 owns the pinned leaf table. Break before make, and
@@ -71,19 +104,8 @@ pub fn publish(va: u64, next: u64) {
             return;
         }
         if next != 0 && next & UXN == 0 {
-            // Publish newly copied code through the kernel alias.
-            let frame = next & FRAME;
-            let base = if frame >= BASE {
-                END + frame - BASE
-            } else {
-                frame
-            };
-            let ctr: u64;
-            asm!("mrs {}, ctr_el0", out(reg) ctr, options(nostack));
-            for a in (base..base + PAGE_SIZE).step_by(4 << ((ctr >> 16) & 15)) {
-                asm!("dc cvau, {}", in(reg) a, options(nostack));
-            }
-            asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack));
+            clean_code(next & FRAME);
+            sync_code();
         }
         if old & 1 != 0 {
             slot.write_volatile(0);
@@ -133,6 +155,77 @@ impl Space {
         self.update(i, p, frame);
         true
     }
+}
+
+// Boot owns the fixed pool. Fill the frame through its private alias
+// before publishing the final rights, including for executable pages.
+pub fn install(va: u64, rights: Permissions, bytes: &[u8]) {
+    assert!(va.is_multiple_of(PAGE_SIZE) && bytes.len() <= PAGE_SIZE as usize);
+    let i = window::start(va, PAGE_SIZE).unwrap();
+    let offset = POOL.take().unwrap() as u64 * PAGE_SIZE;
+    // SAFETY: the reserved frame cannot alias the input or be accessed
+    // by a task before init_program completes.
+    unsafe {
+        let dst = (END + offset) as *mut u8;
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+        dst.add(bytes.len())
+            .write_bytes(0, PAGE_SIZE as usize - bytes.len());
+    }
+    let frame = BASE + offset;
+    if rights.execute {
+        clean_code(frame);
+    }
+    let mut space = smp::lock(&SPACE);
+    assert!(!space.mapped[i]);
+    space.mapped[i] = true;
+    space.frame[i] = frame;
+    space.rights[i] = rights;
+    // SAFETY: the launch window is initially empty, no EL0 has run
+    // and there is no peer. Publish all fresh leaves in one batch.
+    unsafe {
+        assert_eq!(leaf(va).read_volatile(), 0);
+        leaf(va).write_volatile(user_page(frame, rights));
+    }
+}
+
+pub fn init_program(base: u64) {
+    sync_code();
+    // SAFETY: read-only byte count for the fixed boot input window.
+    let size = unsafe { (0x11f090 as *const usize).read() };
+    if size > 65536 {
+        super::finish(0xe019);
+    }
+    let mut space = smp::lock(&SPACE);
+    space.heap = base;
+    space.current = base;
+    space.input = 0..size;
+}
+
+pub fn brk(address: u64) -> Result<u64, u32> {
+    let mut space = smp::lock(&SPACE);
+    if space.heap == 0 {
+        return Err(38);
+    }
+    if !(space.heap..=END).contains(&address) {
+        return Ok(space.current);
+    }
+    let index = |at: u64| (at - BASE).div_ceil(PAGE_SIZE) as usize;
+    let old = index(space.current);
+    let new = index(address);
+    if new > old && space.mapped[old..new].contains(&true) {
+        return Ok(space.current);
+    }
+    for i in old..new {
+        space.mapped[i] = true;
+        space.update(i, Permissions::RW, 0);
+    }
+    for i in new..old {
+        space.mapped[i] = false;
+        space.update(i, Permissions::NONE, 0);
+    }
+    space.current = address;
+    extent::trim(space);
+    Ok(address)
 }
 
 pub fn mapping(number: u32, args: [u64; 6]) -> Result<u64, u32> {
@@ -199,80 +292,52 @@ unsafe fn copy(dst: usize, src: usize, n: usize) {
     }
 }
 
-fn transfer(va: u64, bytes: &mut [u8], access: Access) -> Result<(), u32> {
+fn pin_page(
+    mut space: Guard<'static, Space>,
+    at: u64,
+    access: Access,
+) -> Option<Guard<'static, Space>> {
+    if at >= END {
+        return None;
+    }
+    if let Some(i) = window::start(at, 1) {
+        space = extent::prepare(space, i, access)?;
+        if !space.admit(i, access) {
+            return None;
+        }
+    }
+    accessible(at, access == Access::Write).then_some(space)
+}
+
+fn transfer(
+    va: u64,
+    len: usize,
+    access: Access,
+    mut part: impl FnMut(usize, usize, usize),
+) -> Result<(), u32> {
     let mut done = 0;
-    while done < bytes.len() {
-        let at = va
-            .checked_add(done as u64)
-            .filter(|&p| p < END)
-            .ok_or(14u32)?;
-        let mut space = smp::lock(&SPACE);
-        if let Some(i) = window::start(at, 1) {
-            space = extent::prepare(space, i, access).ok_or(14u32)?;
-            if !space.admit(i, access) {
-                return Err(14);
-            }
-        }
-        if !accessible(at, access == Access::Write) {
-            return Err(14);
-        }
-        let n = (bytes.len() - done).min(4096 - (at as usize & 4095));
-        let kernel = bytes[done..].as_mut_ptr() as usize;
-        // SAFETY: SPACE pins this page through the last access. The
-        // supervisor buffer is disjoint from every EL0 mapping.
-        unsafe {
-            match access {
-                Access::Read => copy(kernel, at as usize, n),
-                Access::Write => copy(at as usize, kernel, n),
-                Access::Execute => unreachable!(),
-            }
-        }
+    while done < len {
+        let at = va.checked_add(done as u64).ok_or(14u32)?;
+        let _space = pin_page(smp::lock(&SPACE), at, access).ok_or(14u32)?;
+        let n = (len - done).min(4096 - (at as usize & 4095));
+        part(at as usize, done, n);
         done += n;
     }
     Ok(())
 }
 
 pub fn read(va: u64, bytes: &mut [u8]) -> Result<(), u32> {
-    transfer(va, bytes, Access::Read)
+    transfer(va, bytes.len(), Access::Read, |at, done, n| {
+        // SAFETY: transfer pins the source and bounds the destination.
+        unsafe { copy(bytes[done..].as_mut_ptr() as usize, at, n) }
+    })
 }
 
-pub fn store_time(va: u64, mut bytes: [u8; 16]) -> Result<(), u32> {
-    transfer(va, &mut bytes, Access::Write)
-}
-
-// The console is a bounded output record shared with the test runner.
-// Never borrow user memory beyond the page whose access was just admitted.
-pub fn write(args: [u64; 6]) -> Result<u64, u32> {
-    if !matches!(args[0], 1 | 2) {
-        return Err(9);
-    }
-    let mut space = smp::lock(&SPACE);
-    let console = 0x6000 as *mut u32;
-    // SAFETY: SPACE serializes this EL1-only bounded output record.
-    let used = unsafe { console.read() } as usize;
-    let len = (args[2] as usize).min(4092 - used);
-    let mut copied = 0;
-    while copied < len {
-        let va = args[1].checked_add(copied as u64).ok_or(14u32)?;
-        if let Some(i) = window::start(va, 1) {
-            space.admit(i, Access::Read);
-        }
-        if va >= END || !accessible(va, false) {
-            if copied == 0 {
-                return Err(14);
-            }
-            break;
-        }
-        let n = (len - copied).min(4096 - (va as usize & 4095));
-        // SAFETY: the pinned source and bounded console do not overlap.
-        unsafe { copy(0x6004 + used + copied, va as usize, n) }
-        copied += n;
-    }
-    // SAFETY: count is bounded by the output page.
-    unsafe {
-        console.write((used + copied) as u32);
-    }
-    Ok(copied as u64)
+pub fn store(va: u64, bytes: &[u8]) -> Result<(), u32> {
+    transfer(va, bytes.len(), Access::Write, |at, done, n| {
+        // SAFETY: transfer pins the destination and bounds the source.
+        unsafe { copy(at, bytes[done..].as_ptr() as usize, n) }
+    })
 }
 
 // Resolve zero-page promotion before taking a wait bucket.

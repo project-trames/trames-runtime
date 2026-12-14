@@ -18,6 +18,7 @@
 #include <Hypervisor/Hypervisor.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach_time.h>
+#include <sys/random.h>
 #else
 #include <fcntl.h>
 #include <linux/kvm.h>
@@ -31,6 +32,8 @@ static uint64_t now(void) {
     if (clock_gettime(CLOCK_MONOTONIC, &t)) exit(2);
     return t.tv_sec * UINT64_C(1000000000) + t.tv_nsec;
 }
+
+static size_t ram_size = RAM;
 
 // Test-only timer. A missed pulse is harmless. The owner never waits for
 // an acknowledgement from a guest that may already have terminated.
@@ -122,7 +125,7 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     sys_icache_invalidate(ram, RAM);
     CHECK(hv_vm_create(NULL));
     create_gic();
-    CHECK(hv_vm_map(ram, 0, RAM, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+    CHECK(hv_vm_map(ram, 0, ram_size, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
     hv_vcpu_t cpu;
     hv_vcpu_exit_t *stop;
     CHECK(hv_vcpu_create(&cpu, &stop, NULL));
@@ -214,7 +217,7 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     if (CALL(kvm, KVM_GET_API_VERSION, 0) != KVM_API_VERSION) exit(2);
     int vm = CALL(kvm, KVM_CREATE_VM, 0);
     struct kvm_userspace_memory_region region = {
-        .memory_size = RAM, .userspace_addr = (uintptr_t)ram,
+        .memory_size = ram_size, .userspace_addr = (uintptr_t)ram,
     };
     CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
     int cpu = CALL(vm, KVM_CREATE_VCPU, 0);
@@ -258,6 +261,8 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
 #include "arm_smp.h"
 
 int main(int argc, char **argv) {
+    bool launch = argc == 3 && !strcmp(argv[2], "--exec");
+    if (launch) ram_size = ENDPOINT;
     bool save_idle = argc == 4 && !strcmp(argv[2], "--save-idle");
     if (save_idle || (argc == 4 && !strcmp(argv[2], "--save"))) save_path = argv[3];
     damage = argc == 3 && !strcmp(argv[2], "--damage");
@@ -270,16 +275,20 @@ int main(int argc, char **argv) {
     retain = save_path || restoring || recall || (argc == 3 && !strcmp(argv[2], "--retain"));
     elastic = retain || refuse || revoke_grant || (argc == 3 && !strcmp(argv[2], "--elastic"));
     bool pair = elastic || (argc == 3 && (!strcmp(argv[2], "--smp") || !strcmp(argv[2], "--smp-gic")));
-    gic = elastic || (argc == 3 && (!strcmp(argv[2], "--gic") || !strcmp(argv[2], "--smp-gic")));
+    gic = launch || elastic || (argc == 3 && (!strcmp(argv[2], "--gic") || !strcmp(argv[2], "--smp-gic")));
     inject = argc == 3 && !strcmp(argv[2], "--pause");
     if (argc != 2 && !inject && !pair && !gic) return 2;
     alarm(5);
     FILE *file = fopen(argv[1], "rb");
-    unsigned char *ram = mmap(NULL, RAM, PROT_READ | PROT_WRITE,
+    unsigned char *ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE,
                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (!file || ram == MAP_FAILED || fread(ram, 1, RAM, file) != RAM ||
+    if (!file || ram == MAP_FAILED || fread(ram, 1, ram_size, file) != ram_size ||
         fgetc(file) != EOF || ferror(file)) return 2;
     fclose(file);
+    if (!restoring) *(uint64_t *)(ram + 0x11f048) = launch;
+    if (launch) {
+        if (getentropy(ram + 0x11f080, 16)) return 2;
+    }
     if (elastic && !restoring) *(uint64_t *)(ram + 0x11f020) = 1;
     if (retain && !restoring) {
         *(uint64_t *)(ram + 0x11f028) = SLOTS - 1;
@@ -329,6 +338,14 @@ int main(int argc, char **argv) {
     printf("OUTPUT ");
     for (uint32_t i = 0; i < n; ++i) printf("%02x", ram[0x6004 + i]);
     putchar('\n');
-    munmap(ram, RAM);
+    if (launch) {
+        uint64_t *missing = (uint64_t *)(ram + 0xa800);
+        printf("ENOSYS");
+        for (unsigned i = 0; i < 512; ++i) {
+            if (missing[i / 64] & (UINT64_C(1) << (i % 64))) printf(" %u", i);
+        }
+        putchar('\n');
+    }
+    munmap(ram, ram_size);
     return 0;
 }

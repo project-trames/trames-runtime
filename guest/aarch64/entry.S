@@ -40,6 +40,7 @@ _start:
     cbnz x19, peer_entry
     bl load_user
     msr elr_el1, x0
+    msr sp_el0, x1
     // Only EL0 admits IRQs. EL1 dispatch and transfer run masked.
     mov x1, #0xf000
     movk x1, #0x11, lsl #16
@@ -49,9 +50,6 @@ _start:
     bic x0, x0, #0x80
 1:
     msr spsr_el1, x0
-    mov x0, #{sp_low}
-    movk x0, #{sp_high}, lsl #16
-    msr sp_el0, x0
     msr tpidr_el0, xzr
     bl initial_fp
     .irp r,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30
