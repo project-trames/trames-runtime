@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Trusted AArch64 fixture. One EL1 entry and a terminal 32-bit MMIO store.
+// Trusted AArch64 fixture. Normally one EL1 entry and one terminal MMIO.
+// --pause additionally forces asynchronous stops without editing guest state.
+#include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -25,6 +31,65 @@ static uint64_t now(void) {
     return t.tv_sec * UINT64_C(1000000000) + t.tv_nsec;
 }
 
+// Test-only timer. A missed pulse is harmless. The owner never waits for
+// an acknowledgement from a guest that may already have terminated.
+static bool inject;
+static pthread_t timer_thread;
+static atomic_bool running;
+static unsigned stops[2], pending;
+#ifdef __APPLE__
+static hv_vcpu_t target;
+#else
+static pthread_t target;
+static void cancel_run(int signal_number) { (void)signal_number; }
+#endif
+
+static void *interrupt(void *unused) {
+    (void)unused;
+    for (unsigned i = 0; i < 128; ++i) {
+        usleep(280 + 17 * (i % 11));
+        if (!atomic_load(&running)) break;
+#ifdef __APPLE__
+        if (hv_vcpus_exit(&target, 1) != HV_SUCCESS) exit(2);
+#else
+        if (pthread_kill(target, SIGUSR1)) exit(2);
+#endif
+    }
+    return NULL;
+}
+
+static void begin_interrupts(void) {
+    if (!inject) return;
+#ifndef __APPLE__
+    struct sigaction action = { .sa_handler = cancel_run };
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGUSR1, &action, NULL)) exit(2);
+    target = pthread_self();
+#endif
+    atomic_store(&running, true);
+    if (pthread_create(&timer_thread, NULL, interrupt, NULL)) exit(2);
+}
+
+static void end_interrupts(void) {
+    if (!inject) return;
+    atomic_store(&running, false);
+    if (pthread_join(timer_thread, NULL)) exit(2);
+    printf("PAUSES %u %u %u\n", stops[0], stops[1], pending);
+}
+
+static void paused(unsigned char *ram, uint64_t pc, uint64_t state) {
+    // One stopped vCPU. Count actual execution levels, not requests sent.
+    unsigned el = (state >> 2) & 3;
+    if (el > 1 || (pc & 3) ||
+        (el == 0 && (pc < 0x180000 || pc >= 0x190000)) ||
+        (el == 1 && (pc < 0x10000 || pc >= 0xef000))) exit(2);
+    ++stops[el];
+    volatile uint64_t *report = (volatile uint64_t *)(ram + 0xa060);
+    if (el && report[2] > report[3]) ++pending;
+    // Exercise descheduling even if the driver would immediately reenter.
+    usleep(120);
+}
+
 #ifdef __APPLE__
 #define CHECK(expr) do { hv_return_t e = (expr); if (e != HV_SUCCESS) { \
     fprintf(stderr, "%s: %#x\n", #expr, e); exit(2); } } while (0)
@@ -38,9 +103,19 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     CHECK(hv_vcpu_create(&cpu, &stop, NULL));
     CHECK(hv_vcpu_set_reg(cpu, HV_REG_PC, 0x10000));
     CHECK(hv_vcpu_set_reg(cpu, HV_REG_CPSR, 0x3c5));
+    target = cpu;
+    begin_interrupts();
     uint64_t begin = now();
-    CHECK(hv_vcpu_run(cpu));
+    for (;;) {
+        CHECK(hv_vcpu_run(cpu));
+        if (!inject || stop->reason != HV_EXIT_REASON_CANCELED) break;
+        uint64_t pc, state;
+        CHECK(hv_vcpu_get_reg(cpu, HV_REG_PC, &pc));
+        CHECK(hv_vcpu_get_reg(cpu, HV_REG_CPSR, &state));
+        paused(ram, pc, state);
+    }
     *elapsed = now() - begin;
+    end_interrupts();
     uint64_t value, pc;
     CHECK(hv_vcpu_get_reg(cpu, HV_REG_X0, &value));
     CHECK(hv_vcpu_get_reg(cpu, HV_REG_PC, &pc));
@@ -72,6 +147,18 @@ static void reg(int cpu, uint64_t offset, uint64_t value) {
     CALL(cpu, KVM_SET_ONE_REG, &entry);
 }
 
+static uint64_t read_core(int cpu, uint64_t offset) {
+    uint64_t value;
+    struct kvm_one_reg entry = {
+        .id = KVM_REG_ARM64 | KVM_REG_SIZE_U64 | KVM_REG_ARM_CORE | offset,
+        .addr = (uintptr_t)&value,
+    };
+    int result;
+    do { result = ioctl(cpu, KVM_GET_ONE_REG, &entry); } while (result < 0 && errno == EINTR);
+    checked(result, "KVM_GET_ONE_REG");
+    return value;
+}
+
 static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     __builtin___clear_cache((char *)ram, (char *)ram + RAM);
     int kvm = checked(open("/dev/kvm", O_RDWR | O_CLOEXEC), "open kvm");
@@ -90,9 +177,20 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     int size = CALL(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
     struct kvm_run *stop = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, cpu, 0);
     if (stop == MAP_FAILED) exit(2);
+    begin_interrupts();
     uint64_t begin = now();
-    CALL(cpu, KVM_RUN, 0);
+    for (;;) {
+        int result = ioctl(cpu, KVM_RUN, 0);
+        if (result >= 0) break;
+        if (!inject || errno != EINTR || stop->exit_reason != KVM_EXIT_INTR) {
+            checked(result, "KVM_RUN");
+        }
+        uint64_t pc = read_core(cpu, KVM_REG_ARM_CORE_REG(regs.pc));
+        uint64_t state = read_core(cpu, KVM_REG_ARM_CORE_REG(regs.pstate));
+        paused(ram, pc, state);
+    }
     *elapsed = now() - begin;
+    end_interrupts();
     printf("KVM reason=%u ipa=%#llx\n", stop->exit_reason, stop->mmio.phys_addr);
     if (stop->exit_reason != KVM_EXIT_MMIO || !stop->mmio.is_write ||
         stop->mmio.len != 4 || stop->mmio.phys_addr != ENDPOINT) exit(2);
@@ -107,7 +205,8 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
 #endif
 
 int main(int argc, char **argv) {
-    if (argc != 2) return 2;
+    inject = argc == 3 && !strcmp(argv[2], "--pause");
+    if (argc != 2 && !inject) return 2;
     alarm(5);
     FILE *file = fopen(argv[1], "rb");
     unsigned char *ram = mmap(NULL, RAM, PROT_READ | PROT_WRITE,

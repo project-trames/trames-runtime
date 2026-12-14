@@ -57,7 +57,7 @@ def run(runner, image, selector=0, negative=False):
     return ns, stack
 
 
-def threads(runner, image, path, negative=False):
+def threads(runner, image, path, negative=False, pause=False):
     token = b'M5thread' + struct.pack('<III', 8, 4, 0)
     data = bytearray(image.with_name('threads.ram').read_bytes())
     if len(data) != 4 << 20 or data.count(token) != 1:
@@ -65,11 +65,14 @@ def threads(runner, image, path, negative=False):
     offset = data.index(token) + 8
     cases = [(1, 4, 1), (1, 4, 3)] if negative else [(1, 0, 1), (8, 4, 1), (1024, 2, 1),
                                          (1, 1024, 1), (1, 0, 2)]
+    if pause:
+        cases = [(8192, 2, 1)]
     for waves, rounds, mode in cases:
         struct.pack_into('<III', data, offset, waves, rounds, 1 if mode == 3 else mode)
         struct.pack_into('<Q', data, 0x11f010, int(mode == 3))
         path.write_bytes(data)
-        result = subprocess.run([runner, path], capture_output=True, text=True, timeout=8)
+        command = [runner, path, '--pause'] if pause else [runner, path]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=8)
         out = result.stdout
         if result.returncode or 'FAULT 0 0 0\n' not in out or 'OUTPUT \n' not in out:
             raise ValueError(f'threads: {out} {result.stderr}')
@@ -93,6 +96,11 @@ def threads(runner, image, path, negative=False):
             if ((code, calls, faults) != (0x4d350025, 9 + (117 + 30 * rounds) * waves, 16)
                     or tasks != expected):
                 raise ValueError(f'bad task accounting: {out}')
+        if pause:
+            user, kernel, pending = map(int, re.search(r'^PAUSES (.*)$', out, re.M)[1].split())
+            if not (user and kernel and 0 < pending <= kernel):
+                raise ValueError(f'missing asynchronous coverage: {out}')
+            print('pauses EL0 EL1 EL1_with_waits', user, kernel, pending, flush=True)
         print('threads', waves, rounds, hex(code), calls, stack, ns, *tasks, flush=True)
 
 
@@ -125,6 +133,8 @@ def exercise(args, directory):
             run(runner, path, selector)
         print(image, 'passed', ns, stack, len(DENIED), flush=True)
         threads(runner, image, path)
+        if args.pause:
+            threads(runner, image, path, pause=True)
     run(runner, args.negative, negative=True)
     threads(runner, args.negative, path, negative=True)
     print('lost Q31 upper half detected', flush=True)
@@ -151,6 +161,7 @@ def exercise(args, directory):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', type=Path)
+    parser.add_argument('--pause', action='store_true', help='force EL0 and EL1 stops on the host')
     parser.add_argument('--samples', type=int, default=0)
     for arg in ['runner', 'integer', 'simd', 'negative', 'clobber']:
         parser.add_argument(arg, type=Path)
