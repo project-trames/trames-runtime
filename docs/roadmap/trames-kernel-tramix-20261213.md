@@ -350,6 +350,8 @@
 
 **第二百一十六批进度**见 [AArch64 Guest 伪终端与 devpts](../validation/common-kernel-guest-arm-pty-20261214.md)。M6 已在 Guest 内跑通 Debian dash 伪终端会话，PID 1 能挂载 devpts，仍未启动测试服务。HVF 和嵌套 KVM 各通过 1,368 次动态场景和 8 次双核快照恢复。下一步处理 cgroup2 与挂载接口。
 
+**第二百一十七批进度**见 [AArch64 Guest 描述符挂载接口与 tmpfs 共享视图](../validation/common-kernel-guest-arm-mountfd-20261215.md)。M6 接入七个描述符挂载调用。HVF 与嵌套 KVM 各通过 1,410 次动态场景和 8 次双核快照恢复。PID 1 的缺失调用列表为空，cgroup2 仍返回 ENODEV，尚未启动测试服务。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
