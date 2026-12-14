@@ -44,7 +44,7 @@ fn doorbell(value: u32) {
 }
 
 pub fn sleep() {
-    if super::irq::pair() {
+    if super::irq::enabled() {
         super::irq::sleep()
     } else {
         doorbell(1)

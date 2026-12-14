@@ -285,12 +285,19 @@ int main(int argc, char **argv) {
         *(uint64_t *)(ram + 0x11f028) = SLOTS - 1;
         *(uint64_t *)(ram + 0x11f030) = recall_idle || save_idle;
     }
+    if (!restoring) {
+        struct timespec wall;
+        if (clock_gettime(CLOCK_REALTIME, &wall)) return 2;
+        *(uint64_t *)(ram + 0x11f040) = wall.tv_sec * UINT64_C(1000000000) + wall.tv_nsec;
+    }
     if (gic && !restoring) *(uint64_t *)(ram + 0x11f018) = pair ? 2 : 1;
     uint64_t ns;
     uint32_t result = pair ? run_pair(ram, &ns) : run(ram, &ns);
     if (gic) {
         for (unsigned cpu = 0; cpu < (pair ? 2u : 1u); ++cpu) {
             uint64_t *r = (uint64_t *)(ram + 0xa000 + 512 * cpu);
+            if (r[36] || r[37]) printf("TIMERS %u %llu %llu\n", cpu,
+                    (unsigned long long)r[36], (unsigned long long)r[37]);
             if (r[30]) printf("DEFERRED %u %llu %llu %llu\n", cpu, (unsigned long long)r[30],
                               (unsigned long long)r[31], (unsigned long long)r[32]);
             printf("IRQ %u", cpu);

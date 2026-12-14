@@ -29,7 +29,7 @@ def save(runner, image, directory):
     directory.mkdir(mode=0o700)
     data = bytearray(image.with_name('threads.ram').read_bytes())
     index = data.index(b'M5thread') + 8
-    for mode, rounds in ((13, 0), (14, 64), (15, 4)):
+    for mode, rounds in ((13, 0), (14, 64), (15, 4), (18, 0)):
         struct.pack_into('<III', data, index, 1, rounds, mode)
         path = directory / f'{mode}.snap'
         with tempfile.TemporaryDirectory() as temp:
@@ -44,7 +44,8 @@ def save(runner, image, directory):
                 or (faults, live, mask, g0 + g1, r0 + r1, d0, d1, exits)
                 != (1023, 130, 130, 7, 5, 0, 0, 0)):
             raise ValueError(f'incomplete quiescence: {out}')
-        if ((mode == 13 and (a, b, births, switches) != (1, 0, 0, 0))
+        if ((mode == 18 and (a, b, births, switches, waits, wakes) != (0, 0, 0, 0, 1, 0))
+                or (mode == 13 and (a, b, births, switches) != (1, 0, 0, 0))
                 or (mode == 14 and (not a or not b or a == b or births != 15))
                 or (mode == 15 and (sorted([a, b]) != [0, 1] or births != 15 or waits - wakes != 15))):
             raise ValueError(f'bad saved tasks: {out}')
@@ -55,7 +56,7 @@ def save(runner, image, directory):
 
 
 def restore(runner, directory):
-    for mode in (13, 14, 15):
+    for mode in (13, 14, 15, 18):
         path = directory / f'{mode}.snap'
         out = run(runner, path, '--restore')
         code, calls, faults, stack, ns = row(out, 'RESULT')
@@ -64,9 +65,13 @@ def restore(runner, directory):
         missed, expiry = row(out, 'RESUMED')
         if ((code, faults, live, g0, g1, r0 + r1, d0, d1) != (0x4d350025, 1471, 0, 0, 0, 2, 0, 0)
                 or not 0 < stack < 65536 or not 50000000 < expiry < ns
-                or missed != (2 << 32 | 0x820002) or waits != wakes):
+                or missed != (2 << 32 | 0x820002) or waits - wakes != int(mode == 18)):
             raise ValueError(f'bad restored VM: {out}')
-        if mode == 13:
+        if mode == 18:
+            if ((calls, births, switches, waits, exits) != (14, 0, 1, 1, 1)
+                    or row(out, 'TIMERS') != (0, 0, 1) or ns < 125000000):
+                raise ValueError(f'bad restored deadline: {out}')
+        elif mode == 13:
             if (calls, births, switches, exits) != (11, 0, 0, 1):
                 raise ValueError(f'bad idle restore: {out}')
         elif (births, exits) != (15, 16) or (mode == 15 and wakes < 15):

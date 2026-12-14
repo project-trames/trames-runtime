@@ -14,11 +14,20 @@ static uint64_t *saved_cpu(unsigned index) {
 static void request_checkpoint(void) {
     _Atomic uint32_t *phase = (_Atomic uint32_t *)(base + 0x1e0000);
     uint64_t until = now() + 2000000000;
-    while (atomic_load_explicit(phase, memory_order_acquire) != 1) check_timeout(until);
+    uint32_t state;
+    while (!(state = atomic_load_explicit(phase, memory_order_acquire))) check_timeout(until);
+    if (state != 1 && state != 3) exit(2);
     // The last two ranges each have one active page. Preserve both the
     // pending recall and its timer across creation of the new VM.
     command(1, 2, 500000, 1);
-    command(2, 0, 100000, 2);
+    unsigned count = 1;
+    // State 3 enters a timed wait just after publication. A duplicate
+    // recall acknowledged from idle proves CPU 0 has saved its frame.
+    while (state == 3 && (sample(3) & 1)) {
+        check_timeout(until);
+        command(1, 2, 500000, ++count);
+    }
+    command(2, 0, 100000, count + 1);
     pulse(33);
     pulse(34);
 }

@@ -17,6 +17,7 @@ mod irq;
 mod memory;
 mod schedule;
 mod smp;
+mod time;
 #[path = "../common/window.rs"]
 mod window;
 
@@ -62,6 +63,7 @@ impl Registers for Frame {
 
 #[no_mangle]
 extern "C" fn load_user() -> u64 {
+    time::init();
     memory::init();
     boot::load::<Aarch64Abi>(memory::user_page, memory::publish)
 }
@@ -104,7 +106,12 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         172 | 178 => Ok(u64::from(schedule::current().query(number).unwrap())),
         220 => schedule::clone_thread(entry, frame, image),
         96 => Ok(schedule::set_tid_address(args[0])),
-        98 => match schedule::futex(args) {
+        113 => time::get(args[0] as u32, args[1]),
+        98 | 101 | 115 => match if number == 98 {
+            schedule::futex(args)
+        } else {
+            time::sleep(number, args)
+        } {
             Ok(None) => return Action::Park,
             Ok(Some(value)) => Ok(value),
             Err(code) => Err(code),

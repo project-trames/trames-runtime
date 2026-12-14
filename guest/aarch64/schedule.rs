@@ -29,7 +29,16 @@ fn active() -> Key {
     ACTIVE[smp::cpu()].0.get()
 }
 
+#[derive(Clone, Copy)]
+struct Alarm {
+    at: u64,
+    cpu: usize,
+    task: Key,
+    bucket: Option<usize>,
+}
+
 struct Run {
+    alarms: [Option<Alarm>; TASKS],
     queue: Queue,
     sleeping: [bool; 2],
     // If selected without competition, a CPU may run indefinitely
@@ -42,6 +51,7 @@ struct Run {
 impl Default for Run {
     fn default() -> Self {
         Self {
+            alarms: [None; TASKS],
             queue: Queue::default(),
             sleeping: [false; 2],
             untimed: [true, false],
@@ -52,6 +62,15 @@ impl Default for Run {
     }
 }
 impl Run {
+    fn next_alarm(&self, cpu: usize) -> Option<Alarm> {
+        self.alarms
+            .iter()
+            .flatten()
+            .filter(|alarm| alarm.cpu == cpu)
+            .min_by_key(|alarm| alarm.at)
+            .copied()
+    }
+
     // Under the same lock as sleep registration and ready publication.
     fn kick(&mut self) -> bool {
         let cpu = smp::cpu();
@@ -241,7 +260,12 @@ pub fn futex(args: [u64; 6]) -> Result<Option<u64>, u32> {
     let key = key(args[0], args[1] & 128 != 0)?;
     match args[1] {
         0 | 128 | 9 | 137 | 265 | 393 => {
-            let request = WaitRequest::parse(args, |_| Err(38))?;
+            let request = WaitRequest::parse(args, |va| {
+                let mut bytes = [0; 16];
+                memory::read(va, &mut bytes)?;
+                Ok(bytes)
+            })?;
+            let deadline = request.timeout.map(super::time::deadline).transpose()?;
             let bucket = &WAITERS[shard(key)];
             loop {
                 // Resolve a possible zero page first. Never wait for the
@@ -267,6 +291,9 @@ pub fn futex(args: [u64; 6]) -> Result<Option<u64>, u32> {
                 }
             }
             record(2);
+            if let Some(at) = deadline {
+                alarm(at, Some(shard(key)));
+            }
             Ok(None)
         }
         1 | 129 | 10 | 138 => {
@@ -287,6 +314,9 @@ fn wake(key: WordKey, limit: u32, bits: u32) -> u64 {
         for &task in &out[..n] {
             let (tid, state) = queue.state[task.slot];
             assert!(tid == task.tid && queue.results[task.slot].is_none());
+            // A canceled local timer may still fire once. Expiry
+            // rechecks the current owner and deadline under QUEUE.
+            run.alarms[task.slot] = None;
             match state {
                 State::Sleeping => queue.enqueue(task, State::Sleeping),
                 // Selected before the other CPU handed off its frame.
@@ -307,8 +337,83 @@ fn wake(key: WordKey, limit: u32, bits: u32) -> u64 {
     n as u64
 }
 
+// Only this CPU can install an alarm on its clock. IRQs remain masked
+// from registration to handoff, so expiry always sees a saved frame.
+pub fn alarm(at: u64, bucket: Option<usize>) {
+    let cpu = smp::cpu();
+    let task = active();
+    let mut owner = smp::lock(&QUEUE);
+    let run = owner.get_or_insert_with(Run::default);
+    if run.queue.results[task.slot].is_some() {
+        // The peer has already claimed the futex and latched success.
+        return;
+    }
+    assert!(run.alarms[task.slot].is_none());
+    run.alarms[task.slot] = Some(Alarm {
+        at,
+        cpu,
+        task,
+        bucket,
+    });
+    let due = run.next_alarm(cpu).unwrap().at;
+    drop(owner);
+    irq::task_deadline(due);
+}
+
+#[inline(never)]
+pub fn expire() -> bool {
+    let mut ready = false;
+    let mut kick = false;
+    let cpu = smp::cpu();
+    let now = irq::ticks();
+    let due = loop {
+        let mut owner = smp::lock(&QUEUE);
+        let run = owner.as_mut().unwrap();
+        let Some(alarm) = run.next_alarm(cpu) else {
+            break 0;
+        };
+        if alarm.at > now {
+            break alarm.at;
+        }
+        let task = alarm.task;
+        let result = if let Some(index) = alarm.bucket {
+            // Never wait for the futex lock under QUEUE. Rearm the
+            // overdue PPI on contention. Removing the exact waiter
+            // chooses a single winner against an explicit wake.
+            let Some(mut bucket) = WAITERS[index].try_lock(smp::pin(), 0) else {
+                break alarm.at;
+            };
+            if !bucket.cancel(task) {
+                // The waking CPU has removed it and will deliver success.
+                run.alarms[task.slot] = None;
+                continue;
+            }
+            record(25);
+            0u64.wrapping_sub(110)
+        } else {
+            record(24);
+            0
+        };
+        run.alarms[task.slot] = None;
+        run.queue.enqueue(task, State::Sleeping);
+        run.queue.results[task.slot] = Some(result);
+        ready = true;
+        // An idle owner returns straight to selection. A single ready
+        // task does not need a second CPU to leave WFI.
+        if !run.sleeping[cpu] || run.queue.count > 1 {
+            kick |= run.kick();
+        }
+    };
+    irq::task_deadline(due);
+    if kick {
+        smp::notify();
+    }
+    ready
+}
+
 // Births, transfers, waits, wakes, individual exits, early wakes, migrations.
 fn record(index: usize) {
+    // Indices 24 and 25 count completed sleeps and futex timeouts.
     // SAFETY: each CPU owns a distinct report area.
     unsafe {
         let p = ((0xa060 + smp::cpu() * 512) as *mut u64).add(index);
@@ -456,6 +561,7 @@ fn select(
         }
         if !run.finished
             && run.retiring == 0
+            && run.alarms.iter().all(Option::is_none)
             && !q
                 .state
                 .iter()

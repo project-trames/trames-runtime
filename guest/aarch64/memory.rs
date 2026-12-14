@@ -187,6 +187,59 @@ pub fn fault(va: u64, esr: u64) -> bool {
     extent::prepare(space, i, access).is_some_and(|mut space| space.admit(i, access))
 }
 
+// SAFETY: both regions are accessible for n > 0 bytes and disjoint.
+// Other CPUs can concurrently access EL0 bytes. Never form Rust
+// references to them or assume that multiple loads are atomic.
+unsafe fn copy(dst: usize, src: usize, n: usize) {
+    unsafe {
+        asm!("2:", "ldrb {byte:w}, [{src}], #1", "strb {byte:w}, [{dst}], #1",
+             "subs {left}, {left}, #1", "b.ne 2b",
+             byte = out(reg) _, src = inout(reg) src => _,
+             dst = inout(reg) dst => _, left = inout(reg) n => _, options(nostack));
+    }
+}
+
+fn transfer(va: u64, bytes: &mut [u8], access: Access) -> Result<(), u32> {
+    let mut done = 0;
+    while done < bytes.len() {
+        let at = va
+            .checked_add(done as u64)
+            .filter(|&p| p < END)
+            .ok_or(14u32)?;
+        let mut space = smp::lock(&SPACE);
+        if let Some(i) = window::start(at, 1) {
+            space = extent::prepare(space, i, access).ok_or(14u32)?;
+            if !space.admit(i, access) {
+                return Err(14);
+            }
+        }
+        if !accessible(at, access == Access::Write) {
+            return Err(14);
+        }
+        let n = (bytes.len() - done).min(4096 - (at as usize & 4095));
+        let kernel = bytes[done..].as_mut_ptr() as usize;
+        // SAFETY: SPACE pins this page through the last access. The
+        // supervisor buffer is disjoint from every EL0 mapping.
+        unsafe {
+            match access {
+                Access::Read => copy(kernel, at as usize, n),
+                Access::Write => copy(at as usize, kernel, n),
+                Access::Execute => unreachable!(),
+            }
+        }
+        done += n;
+    }
+    Ok(())
+}
+
+pub fn read(va: u64, bytes: &mut [u8]) -> Result<(), u32> {
+    transfer(va, bytes, Access::Read)
+}
+
+pub fn store_time(va: u64, mut bytes: [u8; 16]) -> Result<(), u32> {
+    transfer(va, &mut bytes, Access::Write)
+}
+
 // The console is a bounded output record shared with the test runner.
 // Never borrow user memory beyond the page whose access was just admitted.
 pub fn write(args: [u64; 6]) -> Result<u64, u32> {
@@ -204,25 +257,15 @@ pub fn write(args: [u64; 6]) -> Result<u64, u32> {
         if let Some(i) = window::start(va, 1) {
             space.admit(i, Access::Read);
         }
-        // SAFETY: low leaves are pinned, no other writer during this copy.
-        if va >= END || unsafe { leaf(va).read_volatile() } & (USER | 1) != USER | 1 {
+        if va >= END || !accessible(va, false) {
             if copied == 0 {
                 return Err(14);
             }
             break;
         }
         let n = (len - copied).min(4096 - (va as usize & 4095));
-        // SAFETY: user readable identity mapping or admitted anonymous page.
-        // No aliases to the supervisor-only console are exposed to EL0.
-        // A peer can concurrently write ordinary user data. Use real
-        // loads, never a Rust slice or a noalias contract for user bytes.
-        unsafe {
-            asm!("2:", "ldrb {byte:w}, [{src}], #1", "strb {byte:w}, [{dst}], #1",
-                 "subs {left}, {left}, #1", "b.ne 2b",
-                 byte = out(reg) _, src = inout(reg) va => _,
-                 dst = inout(reg) 0x6004usize + used + copied => _,
-                 left = inout(reg) n => _, options(nostack));
-        }
+        // SAFETY: the pinned source and bounded console do not overlap.
+        unsafe { copy(0x6004 + used + copied, va as usize, n) }
         copied += n;
     }
     // SAFETY: count is bounded by the output page.
@@ -243,9 +286,13 @@ fn word(space: &mut Space, va: u64, write: bool) -> Option<*mut u32> {
             return None;
         }
     }
+    accessible(va, write).then_some(va as *mut u32)
+}
+
+fn accessible(va: u64, write: bool) -> bool {
     // SAFETY: leaf is pinned and only EL1 mutates this translation.
     let pte = unsafe { leaf(va).read_volatile() };
-    (pte & (USER | 1) == USER | 1 && (!write || pte & RO == 0)).then_some(va as *mut u32)
+    pte & (USER | 1) == USER | 1 && (!write || pte & RO == 0)
 }
 
 pub fn with_word<T>(va: u64, f: impl FnOnce(*mut u32) -> Result<T, u32>) -> Result<T, u32> {

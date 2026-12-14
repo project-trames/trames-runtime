@@ -351,6 +351,45 @@ def pressure(runner, image, path):
         print('recall', mode, faults, g0, g1, r0, r1, hex(delayed), hex(missed), elapsed, rotations, ns, flush=True)
 
 
+def timers(runner, image, path, native=False):
+    data = bytearray(image.read_bytes())
+    offset = data.index(b'M5thread') + 8
+    for mode, pair in [(16, False), (16, True), (17, True)]:
+        if native and not pair:
+            continue
+        waves = 64 if mode == 16 else 256
+        struct.pack_into('<III', data, offset, waves, 0, mode)
+        path.write_bytes(data)
+        if native:
+            path.chmod(0o700)
+        command = [path] if native else [runner, path, '--smp-gic' if pair else '--gic']
+        result = subprocess.run(command, capture_output=True, text=True, timeout=8)
+        out = result.stdout
+        if native:
+            if result.returncode != 37 or out:
+                raise ValueError(f'native timers {mode}: {result}')
+            continue
+        if (result.returncode or 'RESULT 0x4d350025 ' not in out or 'FAULT 0 0 0\n' not in out
+                or 'OUTPUT \n' not in out):
+            raise ValueError(f'timers {mode} {pair}: {result}')
+        reports = [list(map(int, row.split())) for row in re.findall(r'^TIMERS (.*)$', out, re.M)]
+        sleeps = sum(row[1] for row in reports)
+        expired = sum(row[2] for row in reports)
+        cpus = [list(map(int, row.split())) for row in re.findall(r'^CPU (.*)$', out, re.M)]
+        if len(cpus) != 2 * int(pair) or any(r[2] or r[3] for r in cpus):
+            raise ValueError(f'unexpected host idle/kick: {out}')
+        births, transfers, waits, wakes, exits = map(int, re.search(r'^TASKS (.*)$', out, re.M)[1].split())
+        if mode == 16:
+            if ((births, waits, wakes, exits, expired) != (0, waves + 2, 0, 1, waves + 2)
+                    or not waves <= sleeps <= waves + 1 or transfers != sleeps + waits):
+                raise ValueError(f'incorrect sleep or timeout: {out}')
+        elif ((births, waits, exits, sleeps) != (1, waves, 2, 0)
+              or wakes + expired != waits or not 0 < wakes <= waves // 2):
+            raise ValueError(f'lost or repeated completion: {out}')
+        print('timers', mode, 'cpus', 1 + pair, 'sleeps', sleeps, 'timeouts', expired,
+              'wakes', wakes, flush=True)
+
+
 def exercise(args, directory):
     if args.native:
         result = subprocess.run([args.native.resolve()], capture_output=True, timeout=8)
@@ -369,6 +408,8 @@ def exercise(args, directory):
             result = subprocess.run([ring], capture_output=True, timeout=10)
             if result.returncode != 37 or result.stdout:
                 raise ValueError(f'bad native preemption: {result}')
+        if args.timers:
+            timers(None, native, directory / 'timers', native=True)
         print('native passed', flush=True)
     runner = args.runner.resolve()
     images = [args.integer, args.simd, args.clobber, args.negative]
@@ -389,6 +430,8 @@ def exercise(args, directory):
             run(runner, path, selector)
         print(image, 'passed', ns, stack, len(DENIED), flush=True)
         threads(runner, image, path)
+        if args.timers:
+            timers(runner, image.with_name('threads.ram'), path)
         if args.preempt:
             preempt(runner, image, path)
         if args.elastic:
@@ -432,6 +475,7 @@ def exercise(args, directory):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', type=Path)
+    parser.add_argument('--timers', action='store_true', help='sleep and race timed futex waits against wake')
     parser.add_argument('--pressure', action='store_true', help='deliver memory targets and enforce deadlines')
     parser.add_argument('--elastic', action='store_true', help='grow and retire physical ranges on two CPUs')
     parser.add_argument('--preempt', action='store_true', help='enable GICv3, virtual timers and cross-CPU interrupts')

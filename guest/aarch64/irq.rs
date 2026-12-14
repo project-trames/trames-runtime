@@ -123,11 +123,13 @@ extern "C" fn init_irq() {
 struct Deadlines {
     slice: AtomicU64,
     memory: AtomicU64,
+    task: AtomicU64,
 }
 static CLOCK: [Deadlines; 2] = [const {
     Deadlines {
         slice: AtomicU64::new(0),
         memory: AtomicU64::new(0),
+        task: AtomicU64::new(0),
     }
 }; 2];
 
@@ -146,10 +148,12 @@ pub fn hz() -> u64 {
 fn program(cpu: usize) {
     let slice = CLOCK[cpu].slice.load(Relaxed);
     let recall = CLOCK[cpu].memory.load(Relaxed);
-    let next = match (slice, recall) {
-        (0, other) | (other, 0) => other,
-        _ => slice.min(recall),
-    };
+    let task = CLOCK[cpu].task.load(Relaxed);
+    let next = [slice, recall, task]
+        .into_iter()
+        .filter(|&at| at != 0)
+        .min()
+        .unwrap_or(0);
     // SAFETY: this CPU owns CNTV. An overdue absolute deadline raises
     // the PPI immediately on return to EL0 or on entry to WFI.
     unsafe {
@@ -160,6 +164,12 @@ fn program(cpu: usize) {
                  in(reg) next, in(reg) 1u64, options(nostack));
         }
     }
+}
+
+pub fn task_deadline(due: u64) {
+    let cpu = smp::cpu();
+    CLOCK[cpu].task.store(due, Relaxed);
+    program(cpu);
 }
 
 pub fn memory_deadline(due: u64) {
@@ -209,6 +219,10 @@ pub fn stop() {
     }
 }
 
+pub fn enabled() -> bool {
+    cores() != 0
+}
+
 pub fn pair() -> bool {
     cores() == 2
 }
@@ -227,7 +241,7 @@ pub fn sleep() {
 }
 
 fn wait(idle: bool) {
-    assert!(pair() && !smp::pin().disabled());
+    assert!(enabled() && !smp::pin().disabled());
     stop();
     record(7);
     // SAFETY: PSTATE.I stays set. A pending enabled interrupt wakes WFI
@@ -286,6 +300,7 @@ fn acknowledge(user: bool) -> Action {
     // SAFETY: read the Group 1 acknowledge register exactly once.
     unsafe { asm!("mrs {}, ICC_IAR1_EL1", out(reg) id, options(nostack)) }
     let mut expired = false;
+    let mut task_due = false;
     let action = match id {
         TIMER => {
             let cpu = smp::cpu();
@@ -295,6 +310,11 @@ fn acknowledge(user: bool) -> Action {
             expired = due != 0 && now >= due;
             if expired {
                 CLOCK[cpu].memory.store(0, Relaxed);
+            }
+            let alarm = CLOCK[cpu].task.load(Relaxed);
+            task_due = alarm != 0 && now >= alarm;
+            if task_due {
+                CLOCK[cpu].task.store(0, Relaxed);
             }
             let rotate = slice != 0 && now >= slice;
             if rotate {
@@ -333,6 +353,9 @@ fn acknowledge(user: bool) -> Action {
         memory::recall(user);
     } else if expired {
         memory::expire();
+    }
+    if task_due && super::schedule::expire() && user {
+        return Action::Slice;
     }
     action
 }

@@ -55,6 +55,10 @@ _start:
     b.eq deadlock
     cmp w25, #8
     b.eq thread_test
+    cmp w25, #16
+    b.eq timers
+    cmp w25, #17
+    b.eq parallel
     cmp w25, #13
     b.hs recall_solo
     cmp w25, #4
@@ -396,6 +400,8 @@ parallel:
     ldr w9, [x2]
     cmp w9, w0
     b.ne fail
+    cmp w25, #17
+    b.eq race_parent
     cmp w25, #9
     b.hs loans_parent
 again:
@@ -457,6 +463,8 @@ peer:
     ldr w9, [x27]
     cmp x9, x0
     b.ne fail
+    cmp w25, #17
+    b.eq race_peer
     cmp w25, #9
     b.hs loans_peer
 peer_round:
@@ -568,6 +576,8 @@ recall_sparse:
     loan_pages 64,512,1,fill
     discard 65,383
     discard 449,63
+    cmp w25, #18
+    b.eq freeze_wait
     cmp w25, #14
     b.lo 1f
     mov w23, #1
@@ -658,6 +668,233 @@ fail:
     mov x8, #94
     svc #0
     brk #0
+// Stop with both CPUs idle and two distinct deadlines on CPU 0.
+// After resume, memory pressure must fire before the user timeout.
+freeze_wait:
+    mov x15, #0x1e0000
+    add x19, x15, #16
+    mov x0, #1
+    mov x1, x19
+    mov x8, #113
+    svc #0
+    cbnz x0, fail
+    ldp x9, x10, [x19]
+    mov x11, #0xca00
+    movk x11, #0x3b9a, lsl #16
+    madd x12, x9, x11, x10
+    mov x13, #0x6800
+    movk x13, #0x989, lsl #16  // 160ms
+    add x12, x12, x13
+    stp xzr, x13, [x19]
+    mov w26, #3
+    stlr w26, [x15]
+    add x0, x15, #8
+    mov x1, #128
+    mov x2, #0
+    mov x3, x19
+    mov x8, #98
+    svc #0
+    cmn x0, #110
+    b.ne fail
+    mov x0, #1
+    mov x1, x19
+    mov x8, #113
+    svc #0
+    cbnz x0, fail
+    ldp x9, x10, [x19]
+    madd x9, x9, x11, x10
+    cmp x9, x12
+    b.lo fail
+    mov w26, #2
+    ldar w9, [x15]
+    cmp w9, w26
+    b.ne fail
+    mov x17, #0
+    b released
+
+// Both halves of each timespec touch a different page. The clock
+// write must promote the original zero mapping without touching code.
+timers:
+    add x19, x28, #4088
+    mov x0, #1
+    adr x1, _start
+    mov x8, #113
+    svc #0
+    cmn x0, #14
+    b.ne fail
+    mov x0, #0x10000
+    mov x1, #0
+    mov x8, #101
+    svc #0
+    cmn x0, #14
+    b.ne fail
+    mov x0, #1
+    mov x1, x19
+    mov x8, #113
+    svc #0
+    cbnz x0, fail
+    mov x20, #0xca00
+    movk x20, #0x3b9a, lsl #16  // 1s
+    stp xzr, x20, [x19]
+    mov x0, x19
+    mov x1, #0
+    mov x8, #101
+    svc #0
+    cmn x0, #22
+    b.ne fail
+    stp xzr, xzr, [x19]
+    mov x0, x28
+    mov x1, #137
+    mov x2, #1
+    mov x3, x19
+    mov x5, #1
+    mov x8, #98
+    svc #0
+    cmn x0, #11
+    b.ne fail
+    mov x0, #7
+    mov x1, x19
+    mov x8, #113
+    svc #0
+    cbnz x0, fail
+    ldp x9, x10, [x19]
+    mov x11, #0x4240
+    movk x11, #15, lsl #16  // 1ms
+    add x10, x10, x11
+    cmp x10, x20
+    b.lo 2f
+    sub x10, x10, x20
+    add x9, x9, #1
+2:
+    stp x9, x10, [x19]
+    mov x0, #1
+    mov x1, #1
+    mov x2, x19
+    mov x3, #0
+    mov x8, #115
+    svc #0
+    cbnz x0, fail
+    mov x0, #1
+    mov x1, x19
+    mov x8, #113
+    svc #0
+    cbnz x0, fail
+    ldp x11, x12, [x19]
+    cmp x11, x9
+    b.lo fail
+    b.hi 3f
+    cmp x12, x10
+    b.lo fail
+3:
+    mov x0, x28
+    mov x1, #137
+    mov x2, #0
+    mov x3, x19
+    mov x5, #1
+    mov x8, #98
+    svc #0
+    cmn x0, #110
+    b.ne fail
+    mov x0, #0
+    mov x1, x19
+    mov x8, #113
+    svc #0
+    cbnz x0, fail
+    ldr x9, [x19]
+    cbz x9, fail
+    mov x0, x28
+    mov x1, #393
+    mov x2, #0
+    mov x3, x19
+    mov x5, #1
+    mov x8, #98
+    svc #0
+    cmn x0, #110
+    b.ne fail
+    mov x9, #50000
+    stp xzr, x9, [x19]
+4:
+    mov x0, x19
+    mov x1, #0
+    mov x8, #101
+    svc #0
+    cbnz x0, fail
+    mov x0, x28
+    mov x1, #128
+    mov x2, #0
+    mov x3, x19
+    mov x8, #98
+    svc #0
+    cmn x0, #110
+    b.ne fail
+    subs w23, w23, #1
+    b.ne 4b
+    mov x0, #37
+    mov x8, #93
+    svc #0
+    b fail
+
+// Reuse the same key and slot. On even rounds wake only after
+// timeout. On odd rounds race the waiter until one side wins.
+race_parent:
+    add x19, x28, #4088
+    add x22, x28, #8
+5:
+    mov x9, #50000
+    tbz w23, #0, 6f
+    tbnz w23, #1, 6f
+    lsl x9, x9, #6
+6:
+    stp xzr, x9, [x19]
+    signal x20
+    mov x0, x28
+    mov x1, #128
+    mov x2, #0
+    mov x3, x19
+    mov x8, #98
+    svc #0
+    stlr w26, [x22]
+    await x21
+    ldr w9, [x28,#4]
+    cmp w9, #1
+    b.hi fail
+    b.eq 7f
+    cmn x0, #110
+    b.ne fail
+    b 8f
+7:
+    cbnz x0, fail
+    tbz w23, #0, fail
+8:
+    subs w23, w23, #1
+    b.ne 5b
+    b complete
+
+race_peer:
+    add x22, x28, #8
+5:
+    add w26, w26, #1
+    await x20
+    tbnz w23, #0, 6f
+    await x22
+6:
+    mov x0, x28
+    mov x1, #129
+    mov x2, #1
+    mov x8, #98
+    svc #0
+    cbnz x0, 7f
+    ldar w9, [x22]
+    cmp w9, w26
+    b.ne 6b
+7:
+    str w0, [x28,#4]
+    stlr w26, [x21]
+    subs w23, w23, #1
+    b.ne 5b
+    add w26, w26, #1
+    await x20
+    b peer_exit
 .data
 .balign 8
 .ascii "M5thread"
