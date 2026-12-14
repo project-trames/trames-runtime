@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Sorted, immutable archive with optional append-only object grants.
+//! Sorted, immutable archive with optional mutable object grants.
 //! The mutable file cache is separate from static archive references.
 use alloc::vec::Vec;
 use trames_kernel::files::{
@@ -11,11 +11,12 @@ const MAX: usize = 1024;
 pub const NULL: u32 = 0o020000;
 pub const DIR: u32 = 0o040000;
 pub const FILE: u32 = 0o100000;
+pub const SOCK: u32 = 0o140000;
 pub const LINK: u32 = 0o120000;
 
 #[derive(Clone, Copy)]
-pub struct Node {
-    pub name: &'static [u8],
+pub struct Node<'a> {
+    pub name: &'a [u8],
     pub data: &'static [u8],
     pub mode: u32,
     pub uid: u32,
@@ -23,7 +24,7 @@ pub struct Node {
     pub time: u64,
 }
 
-impl Node {
+impl Node<'_> {
     pub fn kind(self) -> u32 {
         self.mode & 0o170000
     }
@@ -39,7 +40,7 @@ impl Node {
 
 #[path = "store.rs"]
 mod store;
-pub struct Root(Vec<Node>, Option<store::Volume>);
+pub struct Root(Vec<Node<'static>>, Option<store::Volume>);
 
 fn field(bytes: &[u8]) -> &[u8] {
     bytes.split(|&b| b == 0).next().unwrap()
@@ -188,26 +189,27 @@ impl Root {
         );
         Some(id)
     }
-    pub fn node(&self, id: usize) -> Node {
+    pub fn node(&self, id: usize) -> Node<'_> {
+        if let Some(v) = &self.1 {
+            if let Some(slot) = id.checked_sub(v.base) {
+                return v.node(slot);
+            }
+        }
         self.0[id]
     }
     fn find(&self, name: &[u8]) -> Result<usize, u32> {
         if let Some(v) = &self.1 {
             if name.starts_with(store::PREFIX) {
-                return self.0[v.base..]
-                    .iter()
-                    .position(|n| n.name == name)
-                    .map(|i| v.base + i)
-                    .ok_or(2);
+                return v.lookup(name).map(|i| v.base + i).ok_or(2);
             }
         }
-        self.0[..self.1.as_ref().map_or(self.0.len(), |v| v.base)]
+        self.0
             .binary_search_by_key(&name, |n| n.name)
             .map_err(|_| 2)
     }
 
     // Cookies index the sorted volume, independent of user buffer size.
-    pub fn next(&self, dir: usize, pos: u64) -> Option<(usize, &'static [u8], u64)> {
+    pub fn next(&self, dir: usize, pos: u64) -> Option<(usize, &[u8], u64)> {
         let path = self.node(dir).name;
         match pos {
             0 => return Some((dir, b".", 1)),
@@ -217,7 +219,7 @@ impl Root {
         let mut i = (pos as usize - 2).max(dir + 1);
         if let Some(v) = &self.1 {
             if dir == v.dir {
-                i = i.max(v.base);
+                return v.next(i.max(v.base) - v.base);
             }
         }
         while let Some(node) = self.0.get(i) {

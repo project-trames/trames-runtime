@@ -3,7 +3,7 @@
 //! description and its offset live until the final reference is dropped.
 use super::{
     memory, process,
-    root::{Node, Root, DIR, FILE, LINK, NULL},
+    root::{Node, Root, DIR, FILE, LINK, NULL, SOCK},
     time::wall_seconds,
 };
 use alloc::rc::Rc;
@@ -20,6 +20,7 @@ type ResultCode = Result<u64, u32>;
 
 mod control;
 mod event;
+mod namespace;
 mod pipe;
 mod poll;
 mod tty;
@@ -42,6 +43,7 @@ struct Description {
     object: Object,
     flags: Status,
     pos: RefCell<PositionState>,
+    _pin: Option<Rc<()>>,
 }
 struct Slot {
     open: Rc<Description>,
@@ -54,6 +56,7 @@ impl Slot {
                 object,
                 flags: Status::new(flags & !O_CLOEXEC),
                 pos: RefCell::default(),
+                _pin: None,
             }),
             flag: (flags & O_CLOEXEC != 0).into(),
         }
@@ -74,6 +77,7 @@ impl FileSlot for Slot {
 // Owned continuation. The descriptor may be closed or replaced while
 // a write is outstanding. Hold the description itself, never a borrow.
 enum Resume {
+    Bind(unix::Binding),
     Open(usize, Reservation<1>, Slot),
     Write {
         open: Rc<Description>,
@@ -261,30 +265,10 @@ impl Files {
             .resolve(base, name, how.follow_final(), process::access)
         {
             Err(2) if flags & O_CREAT != 0 => {
-                let split = name.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
-                let (parent, part) = name.split_at(split);
-                if part.is_empty() {
+                if name.ends_with(b"/") {
                     return Err(21);
                 }
-                let dir = if parent.is_empty() {
-                    base
-                } else {
-                    self.root.resolve(base, parent, true, process::access)?
-                };
-                let node = self.root.node(dir);
-                if node.kind() != DIR {
-                    return Err(20);
-                }
-                process::access(node.inode(), 3)?;
-                // Initial v4 grants support root-owned files only.
-                if !process::root_owner() {
-                    return Err(95);
-                }
-                (
-                    self.root
-                        .create(dir, part, how.mode() & 0o777 & !self.mask)?,
-                    true,
-                )
+                (self.create_leaf(base, name, how.mode(), FILE)?, true)
             }
             Ok(_) if flags & O_CREAT != 0 && flags & 0x80 != 0 => return Err(17),
             result => (result?, false),
@@ -295,6 +279,9 @@ impl Files {
                 return Err(20);
             }
             if flags & O_PATH == 0 {
+                if node.kind() == SOCK {
+                    return Err(6);
+                }
                 if node.kind() == LINK {
                     return Err(40);
                 }
@@ -328,7 +315,8 @@ impl Files {
         } else {
             flags
         };
-        let slot = Slot::new(Object::Node(id), flags);
+        let mut slot = Slot::new(Object::Node(id), flags);
+        Rc::get_mut(&mut slot.open).unwrap()._pin = self.root.pin(id);
         if delayed {
             // No scheduling point since available(). Reserve before
             // notifying so dup3 sees EBUSY until publication or rollback.
@@ -401,7 +389,7 @@ impl Files {
                 break;
             }
             let mut record = [0u8; 128];
-            record[..8].copy_from_slice(&(id as u64 + 1).to_le_bytes());
+            record[..8].copy_from_slice(&self.root.number(id).to_le_bytes());
             record[8..16].copy_from_slice(&next.to_le_bytes());
             record[16..18].copy_from_slice(&(len as u16).to_le_bytes());
             record[18] = (self.root.node(id).kind() >> 12) as u8;
@@ -443,9 +431,11 @@ impl Files {
                 Object::Socket(s) => s.stat(),
                 Object::Event(_) | Object::Watch(_) | Object::Epoll(_) => event::stat(),
                 Object::Stream(channel) => stream_stat(*channel),
-                Object::Node(id) => {
-                    stat(*id, self.root.node(*id), self.root.data(*id).len() as u64)
-                }
+                Object::Node(id) => stat(
+                    self.root.number(*id),
+                    self.root.node(*id),
+                    self.root.data(*id).len() as u64,
+                ),
             };
             memory::store(output, &bytes)?;
             return Ok(0);
@@ -456,7 +446,11 @@ impl Files {
         };
         memory::store(
             output,
-            &stat(id, self.root.node(id), self.root.data(id).len() as u64),
+            &stat(
+                self.root.number(id),
+                self.root.node(id),
+                self.root.data(id).len() as u64,
+            ),
         )?;
         Ok(0)
     }
@@ -481,6 +475,7 @@ impl Files {
             19..=21 => self.event(n, a),
             74 | 85..=87 => self.watch(n, a),
             198 | 199 => self.socket_create(n, a),
+            33 | 35 | 38 | 276 => self.namespace(n, a),
             23 => self
                 .table
                 .duplicate(fd, 0, process::nofile(), false)
@@ -532,7 +527,7 @@ impl Files {
                 if a[1] > i64::MAX as u64 {
                     return Err(22);
                 }
-                if self.root.node(id).kind() == NULL {
+                if matches!(self.root.node(id).kind(), NULL | SOCK) {
                     return Err(22);
                 }
                 self.root.resize(id, a[1])?;
@@ -815,7 +810,7 @@ impl Files {
     fn conflicts(&self, n: u32, a: [u64; 6]) -> bool {
         let fd = a[0] as u32;
         match n {
-            45 | 46 | 81..=83 | 267 => true,
+            33 | 35 | 38 | 45 | 46 | 81..=83 | 267 | 276 => true,
             56 => a[2] as u32 & (O_CREAT | O_TRUNC) != 0,
             64 | 66 | 68 => self
                 .table
@@ -842,6 +837,7 @@ impl Files {
         };
         let resume = self.resume.take().unwrap();
         Outcome::Ready(match resume {
+            Resume::Bind(binding) => binding.complete(self, result),
             Resume::Open(id, ticket, slot) => {
                 // Completion may interrupt a different address space.
                 let table = if id == memory::bank() {
@@ -896,7 +892,14 @@ pub fn call(n: u32, args: [u64; 6]) -> Outcome {
             Err(e) => Outcome::Ready(Err(e)),
         };
     }
-    let result = files.call(n, args);
+    let result = if n == 200 {
+        let Some(result) = files.bind(args).transpose() else {
+            return Outcome::Wait;
+        };
+        result
+    } else {
+        files.call(n, args)
+    };
     if busy && result.is_ok() {
         super::schedule::io_record(3)
     }
@@ -942,12 +945,12 @@ pub fn complete() -> Outcome {
 pub use wait::resume;
 
 // AArch64 Linux struct stat, with stable mount-local inode numbers.
-fn stat(id: usize, node: Node, size: u64) -> [u8; 128] {
+fn stat(number: u64, node: Node<'_>, size: u64) -> [u8; 128] {
     let mut bytes = [0; 128];
     bytes[..8].copy_from_slice(&1u64.to_le_bytes());
-    bytes[8..16].copy_from_slice(&(id as u64 + 1).to_le_bytes());
+    bytes[8..16].copy_from_slice(&number.to_le_bytes());
     bytes[16..20].copy_from_slice(&node.mode.to_le_bytes());
-    bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+    bytes[20..24].copy_from_slice(&u32::from(!node.name.is_empty()).to_le_bytes());
     bytes[24..28].copy_from_slice(&node.uid.to_le_bytes());
     bytes[28..32].copy_from_slice(&node.gid.to_le_bytes());
     if node.kind() == NULL {

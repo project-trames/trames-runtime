@@ -22,10 +22,17 @@ const NOFOLLOW: u32 = 0x8000;
 const ROOT: i32 = -100;
 const CREATE_EXCLUSIVE_RDWR: u32 = 0x40 | 0x80 | 2;
 
+// The adapter holds VFS files, never a host UNIX socket. A socket node
+// persists but only the running Guest can associate it with an endpoint.
+struct Grant {
+    token: u64,
+    name: Option<Vec<u8>>,
+    fd: Option<u32>,
+}
 struct Store {
     fs: Vfs,
     directory: u32,
-    files: Vec<u32>,
+    files: Vec<Grant>,
     epoch: u64,
     serial: u64,
 }
@@ -62,21 +69,34 @@ impl Store {
                 if matches!(name, b"." | b"..") {
                     continue;
                 }
-                if ent[18] != 8 || !component(name) || files.len() == MAX {
+                if !matches!(ent[18], 8 | 12) || !component(name) || files.len() == MAX {
                     return Err(Errno(22));
                 }
-                let fd = fs.open_at(directory as i32, name, NOFOLLOW | 2, 0)?;
-                let stat = fs.stat_fd(fd)?;
+                let socket = ent[18] == 12;
+                let stat = fs.stat_at(directory as i32, name)?;
+                let mode = u32::from_le_bytes(stat[16..20].try_into().unwrap());
+                if mode & !0o777 != if socket { 0o140000 } else { 0o100000 } {
+                    return Err(Errno(22));
+                }
                 let size = u64::from_le_bytes(stat[48..56].try_into().unwrap());
-                // Only root-owned, singly linked regular files can be granted.
+                // Only root-owned, singly linked leaves under the directory grant.
                 let links = u32::from_le_bytes(stat[20..24].try_into().unwrap());
                 if size > SIZE as u64 || links != 1 || stat[24..32] != [0; 8] {
                     return Err(Errno(22));
                 }
-                let data = fs.pread(fd, SIZE, 0)?;
-                if data.len() != size as usize {
-                    return Err(Errno(5));
-                }
+                let (fd, data) = if socket {
+                    if size != 0 {
+                        return Err(Errno(22));
+                    }
+                    (None, Vec::new())
+                } else {
+                    let fd = fs.open_at(directory as i32, name, NOFOLLOW | 2, 0)?;
+                    let data = fs.pread(fd, SIZE, 0)?;
+                    if data.len() != size as usize {
+                        return Err(Errno(5));
+                    }
+                    (Some(fd), data)
+                };
                 let at = INDEX + files.len() * RECORD;
                 ram[at..at + 8].copy_from_slice(&size.to_le_bytes());
                 ram[at + 8..at + 12].copy_from_slice(&stat[16..20]);
@@ -85,7 +105,11 @@ impl Store {
                 ram[at + 24..at + 24 + name.len()].copy_from_slice(name);
                 let pos = CONTENT + files.len() * SIZE;
                 ram[pos..pos + data.len()].copy_from_slice(&data);
-                files.push(fd);
+                files.push(Grant {
+                    token: files.len() as u64,
+                    name: Some(name.to_vec()),
+                    fd,
+                });
             }
         }
         let mut nonce = [0; 8];
@@ -116,6 +140,26 @@ impl Store {
             return Err(Errno(71));
         }
         self.serial = serial;
+        let retired = op >> RETIRE_SHIFT;
+        let op = op & ((1 << RETIRE_SHIFT) - 1);
+        if retired >> self.files.len() != 0
+            || self
+                .files
+                .iter()
+                .enumerate()
+                .any(|(id, g)| retired & (1 << id) != 0 && g.name.is_some())
+        {
+            return Err(Errno(22));
+        }
+        // Final close is piggybacked on the next request. Quota for an
+        // unlinked file is released before the next write is admitted.
+        for (id, grant) in self.files.iter_mut().enumerate() {
+            if retired & (1 << id) != 0 {
+                if let Some(fd) = grant.fd.take() {
+                    self.fs.close(fd)?;
+                }
+            }
+        }
         if handle == DIRECTORY_HANDLE as u64 && length == 0 {
             return match op {
                 SYNC_VOLUME if arg == 0 => self.fs.sync().map(|_| 0),
@@ -123,25 +167,71 @@ impl Store {
                 _ => Err(Errno(22)),
             };
         }
-        if handle >= MAX as u64 || length > SIZE as u64 {
+        let id = (handle % GENERATION) as usize;
+        if id >= MAX || length > SIZE as u64 {
             return Err(Errno(22));
         }
-        let id = handle as usize;
         let bytes = &packet[HEADER..HEADER + length as usize];
-        if op == CREATE {
-            if self.files.len() != id || !component(bytes) || arg > 0o777 {
+        let dir = self.directory as i32;
+        if matches!(op, CREATE | SOCKET) {
+            let fresh = id == self.files.len() && handle == id as u64;
+            let reuse = self.files.get(id).is_some_and(|g| {
+                retired & (1 << id) != 0 && g.token.checked_add(GENERATION) == Some(handle)
+            });
+            if !(fresh || reuse) || !component(bytes) || arg > 0o777 {
                 return Err(Errno(22));
             }
-            let fd = self.fs.open_at(
-                self.directory as i32,
-                bytes,
-                NOFOLLOW | CREATE_EXCLUSIVE_RDWR,
-                arg as u32,
-            )?;
-            self.files.push(fd);
+            let fd = if op == SOCKET {
+                self.fs.mknod_at(dir, bytes, 0o140000 | arg as u32, 0)?;
+                None
+            } else {
+                Some(
+                    self.fs
+                        .open_at(dir, bytes, NOFOLLOW | CREATE_EXCLUSIVE_RDWR, arg as u32)?,
+                )
+            };
+            let grant = Grant {
+                token: handle,
+                name: Some(bytes.to_vec()),
+                fd,
+            };
+            if fresh {
+                self.files.push(grant)
+            } else {
+                self.files[id] = grant
+            }
             return Ok(id);
         }
-        let fd = *self.files.get(id).ok_or(Errno(9))?;
+        let grant = self
+            .files
+            .get(id)
+            .filter(|g| g.token == handle)
+            .ok_or(Errno(9))?;
+        if op == REMOVE && arg == 0 && bytes.is_empty() {
+            self.fs
+                .unlink_at(dir, grant.name.as_deref().ok_or(Errno(2))?, false)?;
+            self.files[id].name = None;
+            return Ok(0);
+        }
+        if op == RENAME && component(bytes) && arg <= 2 {
+            let old = grant.name.as_deref().ok_or(Errno(2))?;
+            let dest = self
+                .files
+                .iter()
+                .position(|g| g.name.as_deref() == Some(bytes));
+            self.fs.rename_at(dir, old, dir, bytes, arg as u32)?;
+            if dest != Some(id) {
+                let old = self.files[id].name.replace(bytes.to_vec());
+                if let Some(target) = dest {
+                    self.files[target].name = if arg == 2 { old } else { None };
+                }
+            }
+            return Ok(0);
+        }
+        if matches!(op, REMOVE | RENAME) {
+            return Err(Errno(22));
+        }
+        let fd = grant.fd.ok_or(Errno(9))?;
         match op {
             WRITE if length > 0 && arg <= SIZE as u64 - length => self.fs.pwrite(fd, bytes, arg),
             RESIZE if length == 0 && arg <= SIZE as u64 => self.fs.truncate_fd(fd, arg).map(|_| 0),
@@ -311,6 +401,58 @@ mod tests {
         s.apply(&packet)
     }
 
+    #[test]
+    fn nodes_survive_reopen_and_stale_handles_cannot_edit_replacements() {
+        let temp = Temp::new();
+        let mut ram = vec![0; CONTENT + SIZE * MAX];
+        let mut s = Store::open(&temp.0, 16, &mut ram).unwrap();
+        assert_eq!(send(&mut s, SOCKET, 0, 0o755, b"sock", |_| {}), Ok(0));
+        assert_eq!(send(&mut s, WRITE, 0, 0, b"x", |_| {}), Err(Errno(9)));
+        assert_eq!(
+            send(&mut s, RENAME, 0, 0, b"../other", |_| {}),
+            Err(Errno(22))
+        );
+        assert_eq!(send(&mut s, CREATE, 1, 0o600, b"file", |_| {}), Ok(1));
+        assert_eq!(send(&mut s, WRITE, 1, 0, b"abc", |_| {}), Ok(3));
+        let retired = 2 << RETIRE_SHIFT;
+        assert_eq!(
+            send(&mut s, retired | REMOVE, 1, 0, b"", |_| {}),
+            Err(Errno(22))
+        );
+        assert_eq!(send(&mut s, RENAME, 0, 1, b"file", |_| {}), Err(Errno(17)));
+        assert_eq!(send(&mut s, RENAME, 0, 2, b"file", |_| {}), Ok(0));
+        assert_eq!(send(&mut s, RENAME, 0, 0, b"sock", |_| {}), Ok(0));
+        assert_eq!(send(&mut s, WRITE, 1, 3, b"d", |_| {}), Ok(1));
+        assert_eq!(
+            send(&mut s, CREATE, GENERATION + 1, 0o600, b"new", |_| {}),
+            Err(Errno(22))
+        );
+        assert_eq!(
+            send(
+                &mut s,
+                retired | CREATE,
+                GENERATION + 1,
+                0o600,
+                b"new",
+                |_| {}
+            ),
+            Ok(1)
+        );
+        assert_eq!(send(&mut s, REMOVE, 1, 0, b"", |_| {}), Err(Errno(9)));
+        assert_eq!(send(&mut s, WRITE, 1, 0, b"bad", |_| {}), Err(Errno(9)));
+        assert_eq!(
+            send(&mut s, WRITE, GENERATION + 1, 0, b"new", |_| {}),
+            Ok(3)
+        );
+        drop(s);
+        let mut s = Store::open(&temp.0, 16, &mut ram).unwrap();
+        assert_eq!(s.files.len(), 2);
+        let id = s.files.iter().position(|g| g.fd.is_none()).unwrap();
+        assert_eq!(s.files[id].name.as_deref(), Some(b"sock".as_slice()));
+        assert_eq!(send(&mut s, REMOVE, id as u64, 0, b"", |_| {}), Ok(0));
+        drop(s);
+        assert_eq!(Store::open(&temp.0, 16, &mut ram).unwrap().files.len(), 1);
+    }
     #[test]
     fn grants_are_exclusive_and_reject_stale_or_invalid_transfers() {
         let temp = Temp::new();

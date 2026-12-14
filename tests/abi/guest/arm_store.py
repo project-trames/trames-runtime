@@ -69,6 +69,12 @@ def check(runner, image, volume, temp, native=None):
     boot('private', 'umask 077; echo hidden >/tmp/private; umask', b'0077\n', calls=2)
     boot('mode', ['stat', '-c', '%a:%s', '/tmp/private'], b'600:7\n', calls=0)
     boot('final', ['cat', '/tmp/private'], b'hidden\n', calls=0)
+    boot('rename', ['mv', '/tmp/note', '/tmp/moved'], calls=1)
+    boot('after-rename', ['cat', '/tmp/moved'], b'x\nok\n', calls=0)
+    boot('replace', ['mv', '-f', '/tmp/other', '/tmp/moved'], calls=1)
+    boot('after-replace', ['cat', '/tmp/moved'], b'second\n', calls=0)
+    boot('remove', ['rm', '/tmp/moved'], calls=1)
+    boot('after-remove', ['ls', '-1', '/tmp'], b'private\nspan\n', calls=0)
 
 
 if __name__ == '__main__':

@@ -23,9 +23,8 @@ impl Socket {
         self.options.linger.set(listener.options.linger.get());
         self.options.toggles.set(listener.options.toggles.get());
     }
-    pub(super) fn control(self: &Rc<Self>, files: &mut Files, n: u32, a: [u64; 6]) -> ResultCode {
+    pub(super) fn control(self: &Rc<Self>, n: u32, a: [u64; 6]) -> ResultCode {
         match n {
-            200 => self.bind(files, &address::input(a[1], a[2] as u32)?),
             201 => self.listen(a[1] as u32),
             204 => address::output(a[1], a[2], &self.name.borrow()),
             205 => address::output(a[1], a[2], &self.peer_name()?),

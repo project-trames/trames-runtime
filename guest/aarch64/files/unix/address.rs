@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Binary abstract names are scoped to this Guest. Never ask the
-//! provider to resolve a UNIX path or open a local host connection.
+//! Abstract names and live endpoints are local to this Guest. The store
+//! persists only a socket inode. Resolve the current path before looking
+//! up its generation, never match live sockets by the spelling of a path.
 use super::*;
 
 pub(super) fn input(at: u64, len: u32) -> Result<Vec<u8>, u32> {
@@ -21,6 +22,25 @@ pub(super) fn output(at: u64, len: u64, bytes: &[u8]) -> ResultCode {
     memory::store(at, &bytes[..bytes.len().min(max as usize)])?;
     memory::store(len, &(bytes.len() as u32).to_le_bytes())?;
     Ok(0)
+}
+
+pub(in crate::files) struct Binding {
+    socket: Rc<Socket>,
+    name: Vec<u8>,
+    id: usize,
+}
+impl Binding {
+    pub(in crate::files) fn complete(
+        self,
+        files: &mut Files,
+        result: Result<usize, u32>,
+    ) -> ResultCode {
+        self.socket.binding.set(false);
+        result.map_err(|e| if e == 17 { 98 } else { e })?;
+        self.socket.inode.set(Some(files.root.number(self.id)));
+        self.socket.publish(files, self.name);
+        Ok(0)
+    }
 }
 
 impl Namespace {
@@ -44,6 +64,16 @@ impl Namespace {
     }
 }
 impl Files {
+    pub(in crate::files) fn bind(&mut self, a: [u64; 6]) -> Result<Option<u64>, u32> {
+        let s = self.slot(a[0] as u32)?.open.socket()?.clone();
+        let name = input(a[1], a[2] as u32)?;
+        // Only pathname binds need the volume. Classify the same snapshot
+        // that bind consumes, so user memory cannot change the decision.
+        if self.root.pending() && name.get(2).is_some_and(|&b| b != 0) {
+            return Ok(None);
+        }
+        s.bind(self, &name).map(Some)
+    }
     pub(super) fn destination(&self, kind: u32, bytes: &[u8]) -> Result<Rc<Socket>, u32> {
         let (name, abstract_name) = channel::address(bytes).map_err(|e| e.0)?;
         if !abstract_name {
@@ -51,14 +81,26 @@ impl Files {
                 self.root
                     .resolve(self.cwd, &name[2..name.len() - 1], true, process::access)?;
             process::access(self.root.node(id).inode(), 2)?;
-            return Err(111);
+            let number = self.root.number(id);
+            let socket = self
+                .unix
+                .names
+                .iter()
+                .filter_map(Weak::upgrade)
+                .find(|s| s.inode.get() == Some(number))
+                .ok_or(111u32)?;
+            return if socket.kind == kind {
+                Ok(socket)
+            } else {
+                Err(91)
+            };
         }
         self.unix.lookup(kind, &name).ok_or(111)
     }
 }
 impl Socket {
     pub(super) fn bind(self: &Rc<Self>, files: &mut Files, bytes: &[u8]) -> ResultCode {
-        if self.name.borrow().len() != 2 {
+        if self.binding.get() || self.name.borrow().len() != 2 {
             return Err(22);
         }
         files.unix.names.retain(|w| w.strong_count() != 0);
@@ -73,28 +115,26 @@ impl Socket {
                     Err(2) => (),
                     Err(e) => return Err(e),
                 }
-                let parent = match path.iter().rposition(|&c| c == b'/') {
-                    Some(i) => files
-                        .root
-                        .resolve(files.cwd, &path[..=i], true, process::access)?,
-                    None => files.cwd,
-                };
-                process::access(files.root.node(parent).inode(), 3)?;
-                // The v4 grant currently creates regular files only.
-                return Err(if files.root.writable_dir(parent) {
-                    95
-                } else {
-                    30
-                });
+                let id = files.create_leaf(files.cwd, path, 0o777, SOCK)?;
+                self.binding.set(true);
+                files.resume = Some(Resume::Bind(Binding {
+                    socket: self.clone(),
+                    name,
+                    id,
+                }));
+                return Ok(0);
             }
             if files.unix.lookup(self.kind, &name).is_some() {
                 return Err(98);
             }
             name
         };
+        self.publish(files, name);
+        Ok(0)
+    }
+    fn publish(self: &Rc<Self>, files: &mut Files, name: Vec<u8>) {
         *self.name.borrow_mut() = name;
         files.unix.names.push(Rc::downgrade(self));
-        Ok(0)
     }
     pub(super) fn listen(&self, backlog: u32) -> ResultCode {
         if self.kind == 2 {

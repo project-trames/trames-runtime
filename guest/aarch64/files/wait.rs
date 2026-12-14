@@ -13,7 +13,7 @@ impl Files {
         if matches!(n, 22 | 441) {
             return Some(event::Wait::new(self, n, a).map(Call::Epoll));
         }
-        if matches!(n, 200..=212 | 242 | 243 | 269)
+        if matches!(n, 201..=212 | 242 | 243 | 269)
             || matches!(n, 63..=66 | 71)
                 && self
                     .slot(a[0] as u32)

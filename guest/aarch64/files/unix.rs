@@ -17,6 +17,7 @@ mod address;
 mod batch;
 mod control;
 mod message;
+pub(super) use address::Binding;
 use message::Message;
 
 const CAP: usize = 8192;
@@ -76,6 +77,8 @@ pub(super) struct Socket {
     kind: u32,
     creator: [u32; 3],
     name: Rc<RefCell<Vec<u8>>>,
+    inode: Cell<Option<u64>>,
+    binding: Cell<bool>,
     listener: RefCell<Option<Listener>>,
     pending_accept: Cell<bool>,
     link: RefCell<Link>,
@@ -107,6 +110,8 @@ impl Namespace {
             kind,
             creator: identity(),
             name: Rc::new(RefCell::new(vec![1, 0])),
+            inode: Cell::new(None),
+            binding: Cell::new(false),
             listener: Default::default(),
             pending_accept: Cell::new(false),
             link: RefCell::new(Link {
@@ -312,7 +317,7 @@ impl Request {
         let expired = self.deadline.is_some_and(|at| irq::ticks() >= at);
         let interrupted = process::interruptible();
         let result = match &mut self.op {
-            Operation::Control(n, a) => return Some(socket.control(files, *n, *a)),
+            Operation::Control(n, a) => return Some(socket.control(*n, *a)),
             Operation::Accept(status, at, len) => socket.accept(files, *status, *at, *len),
             Operation::Connect(addr) => socket.connect(files, addr, &mut self.other),
             Operation::Batch(batch) => {
