@@ -20,6 +20,7 @@ mod console;
 mod futex;
 mod image;
 mod schedule;
+mod user;
 use schedule::Action;
 
 global_asm!(
@@ -149,13 +150,7 @@ extern "C" fn dispatch(
         56 => schedule::clone_thread(entry, frame, image)
             .unwrap_or_else(|n| 0u64.wrapping_sub(u64::from(n))),
         218 => schedule::set_tid_address(entry.args[0]),
-        202 => {
-            let resident = *PAGE.try_lock(&PREEMPT, 0).unwrap() == Residency::RESIDENT;
-            if resident {
-                return futex::dispatch(entry.args, frame);
-            }
-            (-14i64) as u64
-        }
+        202 => return futex::dispatch(entry.args, frame),
         231 if !image::probe() => finish_program(entry.args[0]),
         60 if !image::probe() => {
             schedule::retire();

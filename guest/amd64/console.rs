@@ -70,19 +70,10 @@ fn write(mut address: u64, count: usize) -> Result<u64, u32> {
     let limit = count.min(capacity);
     let mut copied = 0;
     while copied < limit {
-        // This profile has one 512-entry leaf table. Never follow the
-        // guest pointer until its user and present bits are both set.
-        let page = address / PAGE as u64;
-        if page >= 512 {
+        let n = super::user::span(address, false).min(limit - copied);
+        if n == 0 {
             break;
         }
-        // SAFETY: pinned, supervisor-only leaf table. No other CPU can
-        // revoke the mapping between this load and the bounded copy.
-        let leaf = unsafe { (0x4000 as *const u64).add(page as usize).read_volatile() };
-        if leaf & 5 != 5 {
-            break;
-        }
-        let n = (PAGE - (address as usize % PAGE)).min(limit - copied);
         // SAFETY: only validated user pages, no alias with the kernel
         // output page. The current user thread is stopped in this syscall.
         unsafe {

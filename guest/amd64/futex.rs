@@ -61,8 +61,8 @@ static STATE: Single = Single(RefCell::new(None));
 struct Words;
 type Fault = Failure<Infallible>;
 impl Checked for Words {
-    fn check(&self, address: u64, _: bool) -> Result<(), Fault> {
-        if (0x1a0000..=0x1a0ffc).contains(&address) && address & 3 == 0 {
+    fn check(&self, address: u64, write: bool) -> Result<(), Fault> {
+        if address & 3 == 0 && super::user::span(address, write) >= 4 {
             Ok(())
         } else {
             Err(Failure::Error(14))
@@ -73,7 +73,7 @@ impl Access for Words {
     type Fault = Infallible;
     fn word(&self, address: u64) -> Result<u32, Fault> {
         self.check(address, false)?;
-        // SAFETY: an aligned word on the sole resident user data page. User
+        // SAFETY: an aligned word within a resident user page. User
         // mode cannot run concurrently or revoke it during this comparison.
         Ok(unsafe { (address as *const u32).read_volatile() })
     }
@@ -138,14 +138,11 @@ fn deliver(q: &mut Queue, selected: Selection<Cpu>) -> u64 {
 }
 
 pub fn store_tid(address: u64, tid: u32) -> bool {
-    if Words.check(address, true).is_err()
-        || *super::PAGE.try_lock(&PREEMPT, 0).unwrap()
-            != trames_execution::memory::residency::Residency::RESIDENT
-    {
+    if Words.check(address, true).is_err() {
         return false;
     }
-    // SAFETY: the sole aligned guest word is resident and writable. No user
-    // or revocation can race the store in this synchronous one-vCPU profile.
+    // SAFETY: the aligned word is resident and writable. Neither user
+    // execution nor revocation can race this single-CPU store.
     unsafe { (address as *mut u32).write_volatile(tid) }
     true
 }
