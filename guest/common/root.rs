@@ -40,6 +40,8 @@ impl Node<'_> {
 
 #[path = "mounts.rs"]
 mod mounts;
+#[path = "ramfs.rs"]
+mod ramfs;
 pub use mounts::Tree;
 #[path = "store.rs"]
 mod store;
@@ -415,6 +417,12 @@ impl Root {
             };
             let node = self.node(next);
             if node.kind() == LINK && (pos < MAX_PATH || follow) {
+                if self
+                    .mounted(next)
+                    .is_some_and(|m| m.flags & trames_kernel::files::mount::MS_NOSYMFOLLOW != 0)
+                {
+                    return Err(40);
+                }
                 // As in Hosted, a sticky world-writable directory
                 // protects the final link even from a privileged follower.
                 if pos == MAX_PATH

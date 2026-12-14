@@ -41,6 +41,20 @@ impl Files {
             if a[4] != 0 && !path(a[4], &mut buf)?.is_empty() {
                 return Err(95);
             }
+            if flags & MS_RDONLY != 0 {
+                if let Some(m) = self
+                    .root
+                    .mounted(target)
+                    .filter(|m| m.is_root(target) && m.ram.is_some())
+                {
+                    if memory::has_shared_writer(|d| {
+                        matches!(d.object, Object::Node(id)
+                            if self.root.mounted(id).is_some_and(|p| p.serial == m.serial))
+                    }) {
+                        return Err(16);
+                    }
+                }
+            }
             self.root.remount(target, options)?;
         } else if flags & BIND != 0 {
             let id = self.lookup(CWD, a[0], true, false)?;
@@ -59,7 +73,12 @@ impl Files {
             } else {
                 path(a[4], &mut buf)?
             };
-            let tree = Tree::new(&kind, data, self.tty.is_some())?;
+            let tree = Tree::new(
+                &kind,
+                data,
+                self.tty.is_some(),
+                process::permission::new_inode(0, true, None),
+            )?;
             let flags = if !options.strict_atime && flags & MS_NOATIME == 0 {
                 flags | MS_RELATIME
             } else {

@@ -30,6 +30,7 @@ pub mod status;
 pub mod statx;
 pub mod terminal;
 pub mod timerfd;
+pub mod tmpfs;
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,

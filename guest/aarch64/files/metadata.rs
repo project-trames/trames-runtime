@@ -87,13 +87,33 @@ impl Files {
             return Err(95);
         }
         let next = change.apply(node.inode())?;
-        self.root
-            .attributes(id, next, matches!(change, Change::Owner(..)))?;
+        if self.root.ram(id).is_some() {
+            self.root.ram_mut(id)?.attributes(id, next);
+            self.hub
+                .edit(crate::root::Edit::Attributes(self.root.entry(id)));
+        } else {
+            self.root
+                .attributes(id, next, matches!(change, Change::Owner(..)))?;
+        }
         Ok(0)
     }
 
-    pub(super) fn resize(&mut self, id: usize, len: u64) -> Result<(), u32> {
+    pub(super) fn resize(&mut self, id: usize, len: u64, opening: bool) -> Result<(), u32> {
         let clear = process::permission::write_mask(self.root.node(id).inode());
-        self.root.resize(id, len, clear)
+        if self.root.ram(id).is_some() {
+            let old = self.root.length(id);
+            self.root
+                .ram_mut(id)?
+                .resize(id, len, clear, wall_seconds())?;
+            memory::changed(self.root.number(id), old, len as usize, &[]);
+            // O_TRUNC emits MODIFY via the new description after OPEN.
+            if !opening {
+                self.hub
+                    .edit(crate::root::Edit::Resize(self.root.entry(id)));
+            }
+            Ok(())
+        } else {
+            self.root.resize(id, len, clear)
+        }
     }
 }

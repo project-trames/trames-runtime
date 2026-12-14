@@ -313,6 +313,12 @@ impl Files {
             }
         };
         let node = self.root.node(id);
+        if mode & 1 != 0 && node.kind() == FILE && self.root.noexec(id) {
+            return Err(13);
+        }
+        if mode & 2 != 0 && node.kind() != NULL && self.root.read_only(id) {
+            return Err(30);
+        }
         if mode != 0 {
             check(node.inode(), mode)?;
         }
@@ -396,7 +402,7 @@ impl Files {
                     if node.kind() == DIR {
                         return Err(21);
                     }
-                    if node.kind() != NULL && !self.root.writable(id) {
+                    if node.kind() != NULL && (!self.root.writable(id) || self.root.read_only(id)) {
                         return Err(30);
                     }
                 }
@@ -409,7 +415,7 @@ impl Files {
                     return Err(1);
                 }
                 if node.kind() != NULL && flags & O_TRUNC != 0 {
-                    self.resize(id, 0)?
+                    self.resize(id, 0, true)?
                 }
             }
         }
@@ -421,7 +427,7 @@ impl Files {
         };
         let mut slot = Slot::new(Object::Node(id), flags);
         Rc::get_mut(&mut slot.open).unwrap()._pin = self.root.pin(id);
-        if delayed {
+        if delayed && self.root.ram(id).is_none() {
             // No scheduling point since available(). Reserve before
             // notifying so dup3 sees EBUSY until publication or rollback.
             let ticket = self.table.reserve::<1>(process::nofile()).unwrap();
@@ -429,6 +435,9 @@ impl Files {
             self.resume = Some(Resume::Open(crate::schedule::slot(), ticket, slot));
         } else {
             self.hub.open(&self.root, &mut slot);
+            if delayed && !created {
+                slot.open.modified();
+            }
             self.table.insert(n, slot);
         }
         Ok(n.into())
@@ -615,7 +624,7 @@ impl Files {
                 if matches!(self.root.node(id).kind(), NULL | SOCK) {
                     return Err(22);
                 }
-                self.resize(id, a[1])?;
+                self.resize(id, a[1], false)?;
                 Ok(0)
             }
             166 => Ok(core::mem::replace(&mut self.mask, fd & 0o777) as u64),
@@ -630,6 +639,7 @@ impl Files {
                     return Err(9);
                 }
                 match slot.open.object {
+                    Object::Node(id) if self.root.ram(id).is_some() => Ok(0),
                     Object::Node(_) => self.root.sync_volume().map(|_| 0),
                     _ => Err(22),
                 }
@@ -925,6 +935,7 @@ impl Files {
             return Outcome::Wait;
         }
         if matches!(n, 43 | 44) {
+            self.root.reap_ram();
             let result = statfs::Query::new(self, n, args);
             if self.root.query_needed() {
                 return self.query(wait::Call::Path(n, args));
@@ -980,16 +991,30 @@ impl Files {
                 return Err(19);
             };
             let node = self.root.node(id);
-            if node.kind() != FILE || self.root.mounted(id).is_some() {
+            if a[2] & 4 != 0 && self.root.noexec(id) {
+                return Err(1);
+            }
+            if node.kind() != FILE || self.root.mounted(id).is_some() && self.root.ram(id).is_none()
+            {
                 return Err(19);
             }
             if self.root.writable(id) {
-                // No writable shared mappings without dirty writeback.
-                // A read-only descriptor cannot be upgraded via mprotect.
-                if shared && access == 2 {
+                let read_only = self.root.read_only(id);
+                if shared && read_only && a[2] & 2 != 0 {
+                    return Err(30);
+                }
+                let shared_write = shared && access == 2 && !read_only;
+                // Only tmpfs can retain the mapped frames as its file data.
+                // Provider-backed files still need explicit dirty writeback.
+                if shared_write && self.root.ram(id).is_none() {
                     return Err(19);
                 }
-                Ok(memory::Source::Volume(id, desc.clone()))
+                Ok(memory::Source::Volume(
+                    id,
+                    desc.clone(),
+                    shared_write,
+                    self.root.noexec(id),
+                ))
             } else {
                 Ok(memory::Source::Archive(node.data, desc.clone()))
             }

@@ -214,7 +214,7 @@ impl Files {
                 query.copy(&self.root)
             }
             Call::Map(map) => {
-                let step = match map.advance(&self.root) {
+                let step = match map.advance(&mut self.root) {
                     Ok(Some((id, pos))) => Step::Read(id, pos),
                     Ok(None) => Step::Ready(map.commit()),
                     Err(e) => Step::Ready(Err(e)),
@@ -430,6 +430,9 @@ impl Files {
                 let Object::Node(id) = io.open.object else {
                     unreachable!()
                 };
+                if self.root.ram(id).is_some() {
+                    return Outcome::Ready(result);
+                }
                 if let Err(e) = self.root.flush(id, flags & 0x100000 == 0) {
                     return Outcome::Ready(Err(e));
                 }

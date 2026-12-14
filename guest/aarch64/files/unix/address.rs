@@ -114,6 +114,11 @@ impl Socket {
                     Err(e) => return Err(e),
                 }
                 let id = files.create_leaf(files.cwd, path, 0o777, SOCK)?;
+                if files.root.ram(id).is_some() {
+                    self.inode.set(Some(files.root.number(id)));
+                    self.publish(files, name);
+                    return Ok(0);
+                }
                 self.binding.set(true);
                 files.resume = Some(Resume::Bind(Binding {
                     socket: self.clone(),

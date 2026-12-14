@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Clean pages of files on a writable volume. EL0 can only read these
-//! frames. A private write promotes the translation to its bank's frame.
+//! File frames. Private writes promote the translation to a bank-local
+//! frame. Only tmpfs may grant EL0 shared writes to a retained frame.
 //! Only the single-vCPU dynamic profile enters here, with IRQs masked.
 use super::{clean_code, pages, sync_code, BLOCK, PAGE_SIZE};
 use crate::root::{Root, BLOCK_SIZE};
@@ -24,7 +24,7 @@ pub(super) fn enabled() -> bool {
 struct Slot {
     inode: u64,
     offset: usize,
-    pin: MaybeUninit<Rc<()>>,
+    pin: MaybeUninit<Option<Rc<()>>>,
     id: usize,
     ready: bool,
     refs: u32,
@@ -91,7 +91,14 @@ impl Pool {
         self.slots[i as usize] = Slot {
             inode,
             offset,
-            pin: MaybeUninit::new(root.pin(id).unwrap()),
+            // Every mapping retains its open description. A tmpfs inode can
+            // itself retain a frame, so the frame must not pin the inode.
+            // Disk pages still need their original grant for cold faults.
+            pin: MaybeUninit::new(if root.ram(id).is_some() {
+                None
+            } else {
+                root.pin(id)
+            }),
             id,
             ready: data.is_some(),
             refs: 1,
@@ -222,6 +229,15 @@ impl Frame {
         })?;
         Ok(NonZeroU16::new(index).map(Self))
     }
+    pub(crate) fn exclusive(&self) -> bool {
+        pool(|p| p.slots[self.0.get() as usize].refs == 1)
+    }
+    pub(crate) fn resident_bytes(&self) -> &[u8] {
+        // SAFETY: retained tmpfs frames are initialized and never cold.
+        // IRQs are masked. No EL0 task can run until the borrow ends.
+        // Callers snapshot data before copying to any user alias.
+        unsafe { core::slice::from_raw_parts(address(self.0.get()) as *const u8, SIZE) }
+    }
     pub(super) fn cold(&self) -> bool {
         pool(|p| !p.slots[self.0.get() as usize].ready)
     }
@@ -297,18 +313,24 @@ pub(crate) fn changed(inode: u64, old: usize, at: usize, bytes: &[u8]) {
                 if !s.ready {
                     return;
                 }
-                if end < old || s.beyond {
-                    let start = if s.beyond { 0 } else { end - s.offset };
-                    // SAFETY: no EL0 writer to the clean frame. Newly
-                    // valid pages are still absent from every table.
-                    unsafe {
-                        (base as *mut u8).add(start).write_bytes(0, SIZE - start);
-                    }
-                    s.beyond = false;
-                    if s.code {
-                        clean_code(base);
-                        code = true;
-                    }
+                // EL0 can dirty the tail of the last partial page past
+                // EOF. Clear newly exposed bytes before applying a write.
+                let (start, limit) = if s.beyond {
+                    (0, SIZE)
+                } else if end < old {
+                    (end - s.offset, SIZE)
+                } else {
+                    (old.saturating_sub(s.offset), SIZE.min(end - s.offset))
+                };
+                // SAFETY: EL0 is stopped and affected() visits only
+                // pages intersecting the changed interval.
+                unsafe {
+                    (base as *mut u8).add(start).write_bytes(0, limit - start);
+                }
+                s.beyond = false;
+                if s.code {
+                    clean_code(base);
+                    code = true;
                 }
             });
             p.cold -= removed;
@@ -322,7 +344,7 @@ pub(crate) fn changed(inode: u64, old: usize, at: usize, bytes: &[u8]) {
             // A cold page will read the committed bytes on demand.
             if i != 0 && p.slots[i as usize].ready {
                 let base = address(i);
-                // SAFETY: source is in the separate completion packet.
+                // SAFETY: source is a separate packet or EL1 snapshot.
                 unsafe {
                     (base as *mut u8)
                         .add(off)

@@ -420,14 +420,23 @@ impl Root {
     }
     #[cfg(target_arch = "aarch64")]
     pub fn writable_dir(&self, id: usize) -> bool {
+        if self.ram(id).is_some() {
+            return self.node(id).kind() == DIR;
+        }
         self.1
             .as_ref()
             .is_some_and(|v| v.dir == id || id >= v.base && v.node(id - v.base).kind() == DIR)
     }
     pub fn writable(&self, id: usize) -> bool {
+        if self.ram(id).is_some() {
+            return !self.mount_root(id);
+        }
         self.1.as_ref().is_some_and(|v| id >= v.base)
     }
     pub fn length(&self, id: usize) -> usize {
+        if let Some(r) = self.ram(id) {
+            return r.length(id);
+        }
         if let Some(v) = &self.1 {
             if let Some(i) = id.checked_sub(v.base) {
                 return v.objects[v.leaves[i].object].len;
@@ -436,6 +445,9 @@ impl Root {
         self.node(id).data.len()
     }
     pub fn link_data(&self, id: usize) -> &[u8] {
+        if let Some(r) = self.ram(id) {
+            return r.target(id);
+        }
         if let Some(v) = &self.1 {
             if let Some(i) = id.checked_sub(v.base) {
                 return &v.objects[v.leaves[i].object].link;
@@ -445,6 +457,9 @@ impl Root {
     }
     // Some(empty) is EOF, None is a miss. Static data remains contiguous.
     pub fn range(&self, id: usize, pos: usize) -> Option<&[u8]> {
+        if let Some(r) = self.ram(id) {
+            return Some(r.range(id, pos));
+        }
         if let Some(v) = &self.1 {
             if let Some(i) = id.checked_sub(v.base) {
                 let o = &v.objects[v.leaves[i].object];
@@ -465,6 +480,9 @@ impl Root {
     // One pin per open description. dup, fork, parked calls and SCM_RIGHTS
     // all keep that description alive without a descriptor-table scan.
     pub fn pin(&self, index: usize) -> Option<Rc<()>> {
+        if let Some(r) = self.ram(index) {
+            return Some(r.pin(index));
+        }
         if let Some(m) = self.mounted(index) {
             return Some(m.pin.clone());
         }
@@ -472,12 +490,18 @@ impl Root {
         Some(v.pins[index.checked_sub(v.base)?].clone())
     }
     pub fn revision(&self, index: usize) -> u64 {
+        if let Some(r) = self.ram(index) {
+            return r.revision(index);
+        }
         let Some(v) = &self.1 else { return 0 };
         index
             .checked_sub(v.base)
             .map_or(0, |i| v.objects[v.leaves[i].object].revision)
     }
     pub fn entry(&self, index: usize) -> Entry<'_> {
+        if let Some(r) = self.ram(index).filter(|_| !self.mount_root(index)) {
+            return r.entry(index);
+        }
         if let Some(v) = &self.1 {
             if index >= v.base {
                 return v.entry(index - v.base);
@@ -509,6 +533,9 @@ impl Root {
         index as u64 + 1
     }
     pub fn links(&self, index: usize) -> Result<u32, u32> {
+        if let Some(r) = self.ram(index) {
+            return Ok(r.links(index));
+        }
         let Some(v) = &self.1 else { return Ok(1) };
         if index == v.dir {
             return v.root_links.ok_or_else(|| v.need(ROOT_STAT, index, &[]));
@@ -873,6 +900,9 @@ impl Root {
     }
 
     pub fn flush(&mut self, index: usize, data_only: bool) -> Result<(), u32> {
+        if self.ram(index).is_some() {
+            return Ok(());
+        }
         if let Some(v) = &mut self.1 {
             if index == v.dir {
                 return v.request(FLUSH, DIRECTORY_HANDLE, data_only.into(), &[]);

@@ -39,7 +39,7 @@ struct Space {
 }
 mod address;
 mod demand;
-pub(crate) use address::{archive_window, extended_heap, has_cold, FileFrame};
+pub(crate) use address::{archive_window, extended_heap, has_cold, has_shared_writer, FileFrame};
 pub(crate) fn cold_buffer(at: u64, len: usize, write: bool) -> Option<FileFrame> {
     let access = if write { Access::Write } else { Access::Read };
     address::missing(at, len as u64, access).map(|(_, source)| source)

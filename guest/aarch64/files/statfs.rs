@@ -72,15 +72,14 @@ impl Query {
     fn node(mut self, files: &Files, id: usize) -> Self {
         if let Some(m) = files.root.mounted(id) {
             self.result = Some(
-                Capacity {
-                    bytes: m.tree.bytes,
-                    ..Default::default()
-                }
-                .encode(
-                    m.tree.magic,
-                    m.tree.device,
-                    trames_kernel::files::mount::statfs_flags(m.flags),
-                ),
+                m.ram
+                    .as_ref()
+                    .map_or_else(Capacity::default, |r| r.capacity())
+                    .encode(
+                        m.tree.magic,
+                        m.tree.device,
+                        trames_kernel::files::mount::statfs_flags(m.flags),
+                    ),
             );
             return self;
         }

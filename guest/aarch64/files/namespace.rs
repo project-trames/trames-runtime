@@ -44,6 +44,15 @@ impl Files {
             kind == DIR,
             Some(self.root.node(dir).inode()),
         );
+        if self.root.ram(dir).is_some() {
+            let id = self
+                .root
+                .ram_mut(dir)?
+                .create(dir, part, inode, kind, &[], wall_seconds())?;
+            self.hub
+                .edit(crate::root::Edit::Create(self.root.entry(id), false));
+            return Ok(id);
+        }
         self.root.create(dir, part, inode, kind)
     }
     fn start_at(&self, fd: u64, name: &[u8]) -> Result<usize, u32> {
@@ -84,6 +93,31 @@ impl Files {
         }
         if !self.root.writable_dir(dir) {
             return Err(if source.is_some() { 18 } else { 30 });
+        }
+        if source.is_some_and(|id| self.mount_id(id) != self.mount_id(dir)) {
+            return Err(18);
+        }
+        if self.root.ram(dir).is_some() {
+            match self.root.child(dir, part) {
+                Ok(_) => return Err(17),
+                Err(2) => (),
+                Err(e) => return Err(e),
+            }
+            let next = if let Some(id) = source {
+                process::permission::link(self.root.node(id).inode())?;
+                self.root.ram_mut(dir)?.link(id, dir, part)?
+            } else {
+                let inode =
+                    process::permission::new_inode(0o777, false, Some(self.root.node(dir).inode()));
+                self.root
+                    .ram_mut(dir)?
+                    .create(dir, part, inode, LINK, target, wall_seconds())?
+            };
+            self.hub.edit(crate::root::Edit::Create(
+                self.root.entry(next),
+                source.is_some(),
+            ));
+            return Ok(0);
         }
         if let Some(id) = source {
             process::permission::link(self.root.node(id).inode())?;
@@ -164,7 +198,13 @@ impl Files {
         }
         process::permission::remove(self.root.node(old_dir).inode(), self.root.node(id).inode())?;
         if n == 35 {
-            self.root.unlink(id)?;
+            if self.root.ram(id).is_some() {
+                self.root
+                    .ram_mut(id)?
+                    .unlink(id, |edit| self.hub.edit(edit))?;
+            } else {
+                self.root.unlink(id)?;
+            }
             return Ok(0);
         }
         let raw = path(a[3], &mut bytes)?;
@@ -180,7 +220,7 @@ impl Files {
         if matches!(part, b"." | b"..") {
             return Err(16);
         }
-        if !self.root.writable_dir(dir) {
+        if !self.root.writable_dir(dir) || self.mount_id(id) != self.mount_id(dir) {
             return Err(18);
         }
         // Resolve before submission so a cold destination and a cached
@@ -197,6 +237,9 @@ impl Files {
                 if flags == 1 {
                     return Err(17);
                 }
+                if !self.root.writable(other) {
+                    return Err(30);
+                }
                 let target = self.root.node(other);
                 process::permission::remove(self.root.node(dir).inode(), target.inode())?;
                 if flags == 2 && moved && target.kind() == DIR {
@@ -206,7 +249,13 @@ impl Files {
             Err(2) if flags != 2 => (),
             Err(e) => return Err(e),
         }
-        self.root.rename(id, dir, part, flags)?;
+        if self.root.ram(id).is_some() {
+            self.root
+                .ram_mut(id)?
+                .rename(id, dir, part, flags, |edit| self.hub.edit(edit))?;
+        } else {
+            self.root.rename(id, dir, part, flags)?;
+        }
         Ok(0)
     }
 }

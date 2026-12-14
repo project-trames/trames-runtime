@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Boot namespace. An attachment owns a view of a fixed kernel tree.
 //! No pathname, device or mount request crosses the provider boundary.
-use super::{parent, Node, Root, Vec, DIR, FILE, MAX, NULL};
+use super::{parent, ramfs::Ram, Node, Root, Vec, DIR, FILE, MAX, NULL};
 use alloc::{borrow::Cow, collections::BTreeMap, rc::Rc};
 use trames_kernel::files::mount::*;
 
 const SLOTS: usize = 32;
-const WIDTH: usize = 32;
+pub(super) const FIXED: usize = 32;
+pub(super) const WIDTH: usize = 4096;
 pub(super) const STORE_BASE: usize = MAX + SLOTS * WIDTH;
 
 const fn entry(name: &'static [u8], mode: u32, data: &'static [u8]) -> Node<'static> {
@@ -49,65 +50,59 @@ pub(super) const PROC: &[Node] = &[
     entry(
         b"/proc/filesystems",
         FILE | 0o444,
-        b"nodev\tproc\nnodev\tsysfs\nnodev\tdevtmpfs\n",
+        b"nodev\tproc\nnodev\tsysfs\nnodev\tdevtmpfs\nnodev\ttmpfs\n",
     ),
     dir(b"/proc/self"),
     dir(b"/proc/self/fd"),
     dir(b"/proc/self/fdinfo"),
 ];
-const _: () = assert!(SYS.len() <= WIDTH && DEV.len() <= WIDTH && PROC.len() <= WIDTH);
+const TMP: &[Node] = &[dir(b"/tmpfs")];
+const _: () = assert!(SYS.len() <= FIXED && DEV.len() <= FIXED && PROC.len() <= FIXED);
 
 #[derive(Clone, Copy)]
 pub struct Tree {
     pub magic: u64,
     pub device: u64,
-    pub bytes: u64,
+    options: Option<trames_kernel::files::tmpfs::Options>,
     nodes: &'static [Node<'static>],
 }
 impl Tree {
-    pub fn new(kind: &[u8], data: &[u8], tty: bool) -> Result<Self, u32> {
+    pub fn new(
+        kind: &[u8],
+        data: &[u8],
+        tty: bool,
+        owner: trames_kernel::files::permission::Inode,
+    ) -> Result<Self, u32> {
         let (magic, device, nodes) = match kind {
             b"sysfs" => (0x62656572, 12, SYS),
             b"proc" => (0x9fa0, 11, PROC),
+            b"tmpfs" => (0x01021994, 0, TMP),
             b"devtmpfs" => (0x01021994, 13, if tty { DEV } else { &DEV[..3] }),
             _ => return Err(19),
         };
-        let mut bytes = 0;
-        if !data.is_empty() {
-            if kind != b"devtmpfs" {
+        let options = if matches!(kind, b"tmpfs" | b"devtmpfs") {
+            let memory = crate::arena::metadata_capacity() as u64;
+            let mut o = trames_kernel::files::tmpfs::Options::parse(
+                data,
+                memory,
+                memory / 2,
+                WIDTH - FIXED + 1,
+                if kind == b"tmpfs" { 0o1777 } else { 0o755 },
+            )
+            .map_err(|e| e.0)?;
+            o.uid.get_or_insert(owner.uid);
+            o.gid.get_or_insert(owner.gid);
+            Some(o)
+        } else {
+            if !data.is_empty() {
                 return Err(95);
             }
-            // The device inventory is fixed, with no user-allocatable pages.
-            for opt in data.split(|&b| b == b',') {
-                match opt {
-                    b"mode=0755" | b"mode=755" => (),
-                    _ if opt.starts_with(b"size=") => {
-                        let n = &opt[5..];
-                        let scale = match n.last() {
-                            Some(b'k' | b'K') => 1024,
-                            Some(b'm' | b'M') => 1 << 20,
-                            Some(b'g' | b'G') => 1 << 30,
-                            _ => 1,
-                        };
-                        let digits = &n[..n.len() - usize::from(scale != 1)];
-                        if !digits.iter().all(u8::is_ascii_digit) {
-                            return Err(22);
-                        }
-                        bytes = core::str::from_utf8(digits)
-                            .ok()
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .and_then(|n| n.checked_mul(scale))
-                            .and_then(|n| n.checked_next_multiple_of(4096))
-                            .ok_or(22u32)?;
-                    }
-                    _ => return Err(95),
-                }
-            }
-        }
+            None
+        };
         Ok(Self {
             magic,
             device,
-            bytes,
+            options,
             nodes,
         })
     }
@@ -115,6 +110,7 @@ impl Tree {
 
 pub struct Mount {
     pub tree: Tree,
+    pub ram: Option<alloc::boxed::Box<Ram>>,
     pub flags: u64,
     pub serial: u64,
     first: usize,
@@ -132,20 +128,44 @@ fn index(id: usize) -> usize {
     (id - MAX) % WIDTH
 }
 impl Mount {
+    fn busy(&self) -> bool {
+        Rc::strong_count(&self.pin) > 1 || self.ram.as_ref().is_some_and(|r| r.busy())
+    }
+    fn dynamic(&self, id: usize) -> Option<&Ram> {
+        if index(id) == 0 || index(id) >= FIXED {
+            self.ram.as_deref()
+        } else {
+            None
+        }
+    }
     // Kernel tree aliases share inode identity independent of attachment.
     pub(super) fn number(&self, id: usize) -> u64 {
+        if let Some(r) = self.dynamic(id) {
+            return r.number(id);
+        }
         (self.tree.device << 48) | (index(id) + 1) as u64
     }
     pub fn is_root(&self, id: usize) -> bool {
         index(id) == self.first
     }
-    pub(super) fn node(&self, id: usize) -> Node<'static> {
+    pub(super) fn node(&self, id: usize) -> Node<'_> {
+        if let Some(r) = self.dynamic(id) {
+            return r.node(id);
+        }
         self.tree.nodes[index(id)]
     }
     fn local(&self, id: usize, i: usize) -> usize {
         id - index(id) + i
     }
     pub(super) fn child(&self, dir: usize, part: &[u8]) -> Result<usize, u32> {
+        if let Some(r) = self.dynamic(dir) {
+            if let Some(id) = r.child(dir, part) {
+                return Ok(id);
+            }
+            if !self.is_root(dir) {
+                return Err(2);
+            }
+        }
         let path = self.node(dir).name;
         self.tree
             .nodes
@@ -156,7 +176,10 @@ impl Mount {
             .map(|i| self.local(dir, i))
             .ok_or(2)
     }
-    pub(super) fn next(&self, dir: usize, pos: u64) -> Option<(usize, &'static [u8], u64)> {
+    pub(super) fn next(&self, dir: usize, pos: u64) -> Option<(usize, &[u8], u64)> {
+        if !self.is_root(dir) && self.ram.is_some() {
+            return self.dynamic(dir)?.next(dir, pos);
+        }
         let path = self.node(dir).name;
         self.tree
             .nodes
@@ -172,6 +195,7 @@ impl Mount {
                     )
                 })
             })
+            .or_else(|| self.dynamic(dir)?.next(dir, pos))
     }
 }
 #[derive(Default)]
@@ -205,7 +229,7 @@ impl Mounts {
             if let Some(m) = item {
                 groups[i] = self.group(i);
                 if let Some(g) = groups[i] {
-                    if Rc::strong_count(&m.pin) > 1 {
+                    if m.busy() {
                         keep |= 1 << g;
                     }
                 }
@@ -227,12 +251,47 @@ impl Root {
     pub fn mounted(&self, id: usize) -> Option<&Mount> {
         self.3.slots.get(slot(id)?)?.as_ref()
     }
+    pub fn ram(&self, id: usize) -> Option<&Ram> {
+        self.mounted(id)?.dynamic(id)
+    }
+    pub fn read_only(&self, id: usize) -> bool {
+        self.mounted(id).is_some_and(|m| m.flags & MS_RDONLY != 0)
+    }
+    pub fn noexec(&self, id: usize) -> bool {
+        self.mounted(id).is_some_and(|m| m.flags & MS_NOEXEC != 0)
+    }
+    pub fn ram_mut(&mut self, id: usize) -> Result<&mut Ram, u32> {
+        if self.read_only(id) {
+            return Err(30);
+        }
+        let m = self.3.slots[slot(id).ok_or(30u32)?].as_mut().ok_or(30u32)?;
+        m.ram.as_deref_mut().ok_or(30)
+    }
+    pub fn reclaim_frames(&mut self) {
+        self.reap_ram();
+        for m in self.3.slots.iter_mut().flatten() {
+            if let Some(r) = &mut m.ram {
+                r.reclaim_frames();
+            }
+        }
+    }
+    pub fn reap_ram(&mut self) {
+        self.3.collect();
+        for m in self.3.slots.iter_mut().flatten() {
+            if let Some(r) = &mut m.ram {
+                r.reap();
+            }
+        }
+    }
     pub fn mount_root(&self, id: usize) -> bool {
         self.mounted(id).is_some_and(|m| m.is_root(id))
     }
     pub(super) fn view_parent(&self, mut id: usize) -> Result<usize, u32> {
         while let Some(m) = self.mounted(id) {
             if !m.is_root(id) {
+                if let Some(r) = m.dynamic(id) {
+                    return Ok(r.parent(id));
+                }
                 let path = parent(m.node(id).name);
                 let i = m
                     .tree
@@ -252,20 +311,24 @@ impl Root {
     pub(super) fn view_path(&self, mut dir: usize) -> Result<Cow<'_, [u8]>, u32> {
         let mut parts = Vec::new();
         while let Some(m) = self.mounted(dir) {
-            let prefix = m.tree.nodes[m.first].name;
-            parts.push(&m.node(dir).name[prefix.len()..]);
+            if let Some(r) = m.dynamic(dir) {
+                parts.push(r.relative(dir)?);
+            } else {
+                let prefix = m.tree.nodes[m.first].name;
+                parts.push(m.node(dir).name[prefix.len()..].to_vec());
+            }
             dir = m.covered.ok_or(2u32)?;
         }
         let mut path = self.directory_path(dir)?.into_owned();
         for part in parts.into_iter().rev() {
-            path.extend_from_slice(part);
+            path.extend_from_slice(&part);
         }
         Ok(Cow::Owned(path))
     }
     pub fn attach_tree(
         &mut self,
         target: usize,
-        tree: Tree,
+        mut tree: Tree,
         source: Option<usize>,
         flags: u64,
     ) -> Result<(), u32> {
@@ -278,7 +341,16 @@ impl Root {
         if slot(target).is_some_and(|i| self.3.group(i).is_some()) {
             return Err(22);
         }
-        let guard = if self.writable(target) {
+        if self.node(target).name.is_empty() {
+            return Err(2);
+        }
+        if source.is_some() && tree.options.is_some() {
+            return Err(95);
+        }
+        if crate::arena::metadata_room() < 24576 {
+            return Err(12);
+        }
+        let guard = if self.writable(target) && self.ram(target).is_none() {
             self.pin(target)
         } else {
             None
@@ -295,7 +367,14 @@ impl Root {
         }
         let first = source.map_or(0, index);
         self.3.serial += 1;
+        if tree.device == 0 {
+            tree.device = 64 + self.3.serial;
+        }
+        let ram = tree.options.map(|opts| {
+            alloc::boxed::Box::new(Ram::new(base(i), self.3.serial, opts, tree.nodes[0].name))
+        });
         let m = Mount {
+            ram,
             tree,
             flags,
             serial: self.3.serial + 16,
@@ -332,10 +411,7 @@ impl Root {
     pub fn detach_tree(&mut self, id: usize, lazy: bool) -> Result<(), u32> {
         let i = self.attached(id)?;
         let m = self.3.slots[i].as_mut().unwrap();
-        if !lazy
-            && (Rc::strong_count(&m.pin) > 1
-                || self.3.edges.keys().any(|&key| slot(key) == Some(i)))
-        {
+        if !lazy && (m.busy() || self.3.edges.keys().any(|&key| slot(key) == Some(i))) {
             return Err(16);
         }
         self.3.edges.remove(&m.covered.take().unwrap());

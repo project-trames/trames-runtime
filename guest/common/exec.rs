@@ -242,7 +242,7 @@ impl Image<'_> {
                 }
             })?;
             let node = root.node(id);
-            if node.kind() != FILE || check(node.inode()).is_err() {
+            if node.kind() != FILE || root.noexec(id) || check(node.inode()).is_err() {
                 return Err(if replace.is_some() { 13 } else { 0xe01b });
             }
             Ok(id)

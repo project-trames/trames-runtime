@@ -2593,93 +2593,17 @@ fn copy_mount_root(
 pub(super) fn below(path: &[u8], root: &[u8]) -> bool {
     path == root || path.starts_with(root) && (root == b"/" || path.get(root.len()) == Some(&b'/'))
 }
-fn tmpfs_quantity(value: &str) -> Result<u64> {
-    let (number, shift) = match value.as_bytes().last() {
-        Some(b'k' | b'K') => (&value[..value.len() - 1], 10),
-        Some(b'm' | b'M') => (&value[..value.len() - 1], 20),
-        Some(b'g' | b'G') => (&value[..value.len() - 1], 30),
-        Some(b't' | b'T') => (&value[..value.len() - 1], 40),
-        Some(b'p' | b'P') => (&value[..value.len() - 1], 50),
-        Some(b'e' | b'E') => (&value[..value.len() - 1], 60),
-        _ => (value, 0),
-    };
-    number
-        .parse::<u64>()
-        .map_err(|_| Errno(22))?
-        .checked_mul(1u64 << shift)
-        .ok_or(Errno(22))
-}
 type TmpfsOptions = (u64, usize, u32, Option<u32>, Option<u32>);
 fn tmpfs_options(data: &[u8], memory: u64) -> Result<TmpfsOptions> {
-    let mut size = MAX_FILE_BYTES as u64;
-    let mut nodes = MAX_NODES;
-    let mut mode = 0o1777;
-    let mut uid = None;
-    let mut gid = None;
-    for item in data.split(|b| *b == b',').filter(|v| !v.is_empty()) {
-        let at = item.iter().position(|b| *b == b'=').ok_or(Errno(22))?;
-        let (key, value) = (&item[..at], &item[at + 1..]);
-        let value = std::str::from_utf8(value).map_err(|_| Errno(22))?;
-        match key {
-            b"uid" | b"gid" => {
-                let id = value.parse::<u32>().map_err(|_| Errno(22))?;
-                if id == u32::MAX {
-                    return Err(Errno(22));
-                }
-                if key == b"uid" {
-                    uid = Some(id);
-                } else {
-                    gid = Some(id);
-                }
-            }
-            b"mode" => {
-                mode = u32::from_str_radix(value, 8).map_err(|_| Errno(22))?;
-                if mode & !0o7777 != 0 {
-                    return Err(Errno(22));
-                }
-            }
-            b"size" => {
-                let bytes = if let Some(percent) = value.strip_suffix('%') {
-                    let percent = percent.parse::<u64>().map_err(|_| Errno(22))?;
-                    // Use the same session capacity reported by /proc/meminfo.
-                    // The mount records a ceiling; it does not reserve memory.
-                    u64::try_from((memory as u128 * percent as u128) / 100)
-                        .map_err(|_| Errno(22))?
-                } else {
-                    tmpfs_quantity(value)?
-                };
-                size = if bytes == 0 {
-                    i64::MAX as u64
-                } else {
-                    bytes.checked_add(4095).ok_or(Errno(22))? & !4095
-                };
-                if size > i64::MAX as u64 {
-                    return Err(Errno(22));
-                }
-            }
-            b"nr_blocks" => {
-                let blocks = tmpfs_quantity(value)?;
-                size = if blocks == 0 {
-                    i64::MAX as u64
-                } else {
-                    blocks
-                        .checked_mul(trames_memory::PAGE_SIZE)
-                        .filter(|&v| v <= i64::MAX as u64)
-                        .ok_or(Errno(22))?
-                };
-            }
-            b"nr_inodes" => {
-                let quantity = tmpfs_quantity(value)?;
-                nodes = if quantity == 0 {
-                    usize::MAX
-                } else {
-                    usize::try_from(quantity).map_err(|_| Errno(22))?
-                };
-            }
-            _ => return Err(Errno(95)),
-        }
-    }
-    Ok((size, nodes, mode, uid, gid))
+    let o = trames_kernel_files::tmpfs::Options::parse(
+        data,
+        memory,
+        MAX_FILE_BYTES as u64,
+        MAX_NODES,
+        0o1777,
+    )
+    .map_err(|e| Errno(e.0))?;
+    Ok((o.bytes, o.nodes, o.mode, o.uid, o.gid))
 }
 
 fn escape_mount_field(bytes: &[u8]) -> String {

@@ -73,13 +73,17 @@ impl Files {
         Ok(0)
     }
     fn node_stat(&self, id: usize) -> Result<[u8; 128], u32> {
-        Ok(stat(
+        let mut bytes = stat(
             self.device(id),
             self.root.number(id),
             self.root.links(id)?,
             self.root.node(id),
             self.root.length(id) as u64,
-        ))
+        );
+        if let Some(r) = self.root.ram(id) {
+            bytes[64..72].copy_from_slice(&((r.allocated(id) / 512) as u64).to_le_bytes());
+        }
+        Ok(bytes)
     }
 }
 

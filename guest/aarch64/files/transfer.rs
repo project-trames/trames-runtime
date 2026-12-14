@@ -78,17 +78,27 @@ impl Transfer {
             return Step::Ready(Ok(self.done));
         }
         if self.write {
-            if root.pending() {
+            if root.pending() && root.ram(self.id).is_none() {
                 return Step::Wait;
             }
-            if let Some(page) = self.buffers.pending(root, BLOCK_SIZE, false) {
-                return Step::Page(page);
+            loop {
+                if let Some(page) = self.buffers.pending(root, BLOCK_SIZE, false) {
+                    return Step::Page(page);
+                }
+                match self.post(root) {
+                    Ok(None) => return Step::Write,
+                    Ok(Some(n)) => {
+                        if let Some(total) = self.written(n) {
+                            return Step::Ready(Ok(total));
+                        }
+                    }
+                    Err(e) => return Step::Ready(self.failure(e)),
+                }
             }
-            return match self.post(root) {
-                Ok(()) => Step::Write,
-                Err(e) => Step::Ready(self.failure(e)),
-            };
         }
+        // read(2) may target a writable alias of the very frame being
+        // read. End the source borrow before touching the user destination.
+        let mut snapshot = [0u8; 4096];
         while self.buffers.remaining != 0 {
             let pos = self.start() as usize;
             let Some(data) = root.range(self.id, pos) else {
@@ -102,7 +112,12 @@ impl Transfer {
             if let Some(page) = self.buffers.pending(root, count, true) {
                 return Step::Page(page);
             }
-            let result = self.buffers.store(&data[..count]);
+            let result = if root.ram(self.id).is_some() {
+                snapshot[..count].copy_from_slice(&data[..count]);
+                self.buffers.store(&snapshot[..count])
+            } else {
+                self.buffers.store(&data[..count])
+            };
             let n = before - self.buffers.remaining;
             self.advance((pos + n) as u64, n);
             if let Err(e) = result {
@@ -112,7 +127,7 @@ impl Transfer {
         Step::Ready(Ok(self.done))
     }
     #[inline(never)]
-    fn post(&mut self, root: &mut Root) -> Result<(), u32> {
+    fn post(&mut self, root: &mut Root) -> Result<Option<usize>, u32> {
         let mut payload = [0; BLOCK_SIZE];
         let before = self.buffers.remaining;
         let result = self
@@ -132,7 +147,21 @@ impl Transfer {
         };
         self.posted_at = pos;
         let clear = process::permission::write_mask(root.node(self.id).inode());
-        root.write(self.id, pos, &payload[..self.posted], clear)
+        if root.ram(self.id).is_some() {
+            let old = root.length(self.id);
+            let n = root.ram_mut(self.id)?.write(
+                self.id,
+                pos,
+                &payload[..self.posted],
+                clear,
+                wall_seconds(),
+            )?;
+            memory::changed(root.number(self.id), old, pos as usize, &payload[..n]);
+            Ok(Some(n))
+        } else {
+            root.write(self.id, pos, &payload[..self.posted], clear)?;
+            Ok(None)
+        }
     }
     // A successful full block may leave more user bytes to snapshot on
     // dispatch. A short write stops the syscall at the committed prefix.

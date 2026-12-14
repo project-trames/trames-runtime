@@ -20,6 +20,14 @@ use trames_execution::{
 use alloc::{rc::Rc, vec::Vec};
 use backing::Frame;
 
+// Zero-filled map metadata represents private, empty pages.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Sharing {
+    Private = 0,
+    ReadOnly,
+    Writable,
+}
 #[derive(Clone)]
 struct Page {
     // A mapping keeps the originating open description, distinct from
@@ -32,7 +40,8 @@ struct Page {
     rights: Permissions,
     resident: bool,
     zero: bool,
-    shared: bool,
+    sharing: Sharing,
+    noexec: bool,
 }
 const EMPTY: Page = Page {
     open: None,
@@ -43,7 +52,8 @@ const EMPTY: Page = Page {
     rights: Permissions::NONE,
     resident: false,
     zero: false,
-    shared: false,
+    sharing: Sharing::Private,
+    noexec: false,
 };
 
 pub(super) struct Map {
@@ -84,7 +94,7 @@ impl Page {
     fn translation(&self, id: usize, i: usize) -> u64 {
         let frame = self.frame(id, i);
         let mut rights = self.rights;
-        if self.file.is_some() && !self.cow {
+        if self.file.is_some() && !self.cow && self.sharing != Sharing::Writable {
             rights.write = false;
         }
         if rights.execute && !rights.read {
@@ -127,6 +137,19 @@ pub(super) fn init_heap(heap: u64) {
     with_map(|m| {
         m.heap = heap;
         m.current = heap;
+    })
+}
+/// Include mappings that can regain write access with mprotect, even
+/// after close or fork. The open description pins the mount.
+pub(crate) fn has_shared_writer(includes: impl Fn(&Description) -> bool) -> bool {
+    (0..BANKS).any(|id| {
+        // SAFETY: remount runs with IRQs masked on the sole dynamic
+        // vCPU and holds no map borrow. No callback can schedule.
+        let m = unsafe { &*metadata(id) };
+        m.volume != 0
+            && m.pages
+                .iter()
+                .any(|p| p.sharing == Sharing::Writable && p.open.as_deref().is_some_and(&includes))
     })
 }
 pub(super) fn revoke_eof() {
@@ -322,7 +345,7 @@ pub(in crate::memory) fn admit(va: u64, access: Access) -> bool {
             if file.cold() {
                 return false;
             }
-            if access == Access::Write && !page.cow {
+            if access == Access::Write && !page.cow && page.sharing != Sharing::Writable {
                 // SAFETY: distinct, pinned frames and no EL0 writer. Use
                 // the supervisor alias even for execute-only mappings.
                 unsafe {
@@ -394,7 +417,7 @@ pub fn brk(addr: u64) -> Result<u64, u32> {
 pub(crate) enum Source {
     Anonymous,
     Archive(&'static [u8], Rc<Description>),
-    Volume(usize, Rc<Description>),
+    Volume(usize, Rc<Description>, bool, bool),
 }
 pub(crate) struct Mapping {
     args: [u64; 6],
@@ -445,15 +468,26 @@ impl Mapping {
     // Reserve all sources before replacing even one MAP_FIXED page.
     // A miss parks only the calling task. The mapping is placed again
     // after resumption in case another thread edited the address space.
-    pub(crate) fn advance(&mut self, root: &Root) -> Result<Option<(usize, usize)>, u32> {
-        if let Source::Volume(id, _pin) = &self.source {
+    pub(crate) fn advance(&mut self, root: &mut Root) -> Result<Option<(usize, usize)>, u32> {
+        if let Source::Volume(id, _pin, shared_write, _) = &self.source {
             while self.frames.len() < (self.req.len / PAGE_SIZE) as usize {
                 let pos = self.args[5] as usize + self.frames.len() * PAGE_SIZE as usize;
-                let Some(frame) = Frame::get(root, *id, pos, self.req.flags & 0xc000 == 0x4000)?
-                else {
+                let populate = self.req.flags & 0xc000 == 0x4000;
+                let frame = match Frame::get(root, *id, pos, populate) {
+                    Err(12) => {
+                        root.reclaim_frames();
+                        Frame::get(root, *id, pos, populate)?
+                    }
+                    other => other?,
+                };
+                let Some(frame) = frame else {
                     return Ok(Some((*id, pos)));
                 };
                 self.frames.push(frame);
+            }
+            if *shared_write {
+                root.ram_mut(*id)?
+                    .share(*id, self.args[5] as usize, &self.frames)?;
             }
         }
         Ok(None)
@@ -469,14 +503,21 @@ impl Mapping {
             let (range, rights) = window::placement::<Aarch64Abi>(&m.mapped, BASE, a, req, true)?;
             let first = range.start;
             let open = match &self.source {
-                Source::Volume(_, file) | Source::Archive(_, file) => Some(file),
+                Source::Volume(_, file, ..) | Source::Archive(_, file) => Some(file),
                 Source::Anonymous => None,
             };
             let mut frames = self.frames.drain(..);
             for i in range {
                 let mut p = Page {
                     rights,
-                    shared: req.shared,
+                    sharing: if !req.shared {
+                        Sharing::Private
+                    } else if matches!(self.source, Source::Volume(_, _, true, _)) {
+                        Sharing::Writable
+                    } else {
+                        Sharing::ReadOnly
+                    },
+                    noexec: matches!(self.source, Source::Volume(_, _, _, true)),
                     file: frames.next(),
                     open: open.cloned(),
                     ..EMPTY
@@ -515,7 +556,9 @@ pub fn mapping(number: u32, a: [u64; 6]) -> Result<u64, u32> {
             return Err(12);
         }
         if let AnonymousEdit::Protect(p) = edit {
-            if p.write && m.pages[range.clone()].iter().any(|p| p.shared) {
+            if m.pages[range.clone()].iter().any(|page| {
+                p.write && page.sharing == Sharing::ReadOnly || p.execute && page.noexec
+            }) {
                 return Err(13);
             }
         }
