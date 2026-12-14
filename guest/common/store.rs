@@ -17,7 +17,10 @@ pub enum Attribute {
 use abi::*;
 use alloc::{boxed::Box, collections::BTreeSet, rc::Rc, vec::Vec};
 use core::cell::RefCell;
-use trames_kernel::files::permission::Inode;
+use trames_kernel::files::{
+    permission::Inode,
+    times::{Times, Update},
+};
 #[path = "store/directory.rs"]
 mod directory;
 use directory::{Cursor, Query};
@@ -37,6 +40,7 @@ pub enum Edit<'a> {
     Create(Entry<'a>, bool),
     Attributes(Entry<'a>),
     Resize(Entry<'a>),
+    Times(Entry<'a>, u32),
     Remove(Entry<'a>),
     Move {
         source: Entry<'a>,
@@ -75,11 +79,12 @@ struct Object {
     len: usize,
     mode: u32,
     owner: u64,
-    time: u64,
+    times: Times,
 }
 
 pub(super) struct Volume {
     pub(super) dir: usize,
+    root_times: Times,
     pub(super) base: usize,
     epoch: u64,
     serial: u64,
@@ -189,7 +194,7 @@ impl Volume {
             mode: object.mode,
             uid: unpack(object.owner).0,
             gid: unpack(object.owner).1,
-            time: object.time,
+            time: 0,
         }
     }
     pub(super) fn parent(&self, id: usize) -> usize {
@@ -403,6 +408,8 @@ impl Root {
         // SAFETY: the loader grants these nonoverlapping private ranges.
         let v = Volume {
             dir,
+            // SAFETY: the provider supplied the root stat before boot.
+            root_times: Times::decode(unsafe { &*((CONTROL + 40) as *const [u8; 48]) }).ok()?,
             base: super::mounts::STORE_BASE,
             epoch,
             serial: 0,
@@ -642,6 +649,26 @@ impl Root {
         let id = index.checked_sub(v.base).ok_or(30u32)?;
         Ok((v, id))
     }
+    pub fn stat_times(&self, index: usize, stat: &mut [u8; 128]) {
+        if let Some(r) = self.ram(index) {
+            r.times(index).fill(stat);
+        } else if let Some(v) = &self.1 {
+            if index == v.dir {
+                v.root_times.fill(stat);
+            } else if index >= v.base {
+                v.objects[v.leaves[index - v.base].object].times.fill(stat);
+            }
+        }
+    }
+    pub fn set_times(&mut self, index: usize, update: Update) -> Result<(), u32> {
+        let v = self.1.as_mut().ok_or(30u32)?;
+        let id = if index == v.dir {
+            DIRECTORY_HANDLE
+        } else {
+            index.checked_sub(v.base).ok_or(30u32)?
+        };
+        v.request(UTIMENS, id, 0, &update.encode())
+    }
     pub fn post_xattr(
         &mut self,
         index: usize,
@@ -719,7 +746,6 @@ impl Root {
 
     pub fn complete(
         &mut self,
-        time: u64,
         changed: impl FnOnce(u64, usize, usize, &[u8]),
         capacity: impl FnOnce([u64; 4]),
         edit: impl FnOnce(Edit<'_>),
@@ -754,6 +780,11 @@ impl Root {
                 // SAFETY: the matching serial publishes this bounded response.
                 let data = unsafe { core::slice::from_raw_parts(RESPONSE as *const u8, n) };
                 return Some(v.receive(op, arg, bytes, data));
+            }
+            UTIMENS if n == 0 => {
+                let pair = Update::decode(bytes.try_into().unwrap());
+                let update = Update::new(Some(pair)).unwrap().unwrap();
+                edit(Edit::Times(v.entry(id), update.event()));
             }
             XGET | XLIST if n <= XATTR_SIZE => {}
             XSET | XREMOVE if n == 0 => edit(Edit::Attributes(v.entry(id))),
@@ -804,7 +835,7 @@ impl Root {
                         len: extra.len(),
                         mode: kind | perm,
                         owner: attributes,
-                        time,
+                        times: Times::default(),
                     })
                 };
                 v.objects[object].refs += 1;
@@ -895,7 +926,6 @@ impl Root {
                 v.objects[id].revision = v.serial;
                 changed(v.base as u64 + v.objects[id].token + 1, old, end, &[]);
                 v.objects[id].len = end;
-                v.objects[id].time = time;
             }
             WRITE if n > 0 && n <= len => {
                 let at = arg as usize;
@@ -911,7 +941,6 @@ impl Root {
                     &bytes[..n],
                 );
                 v.objects[id].len = old.max(at + n);
-                v.objects[id].time = time;
             }
             READ => {
                 let o = &v.objects[v.leaves[id].object];
@@ -926,6 +955,20 @@ impl Root {
             }
             FLUSH | SYNC_VOLUME if n == 0 => {}
             _ => return Some(Err(5)),
+        }
+        if returns_times(op) {
+            // SAFETY: the same release-published serial covers the complete
+            // stat triplet. Neither reads nor directory replies enter here.
+            let raw = unsafe { &*(RESPONSE as *const [u8; 48]) };
+            let times = match Times::decode(raw) {
+                Ok(t) => t,
+                Err(e) => return Some(Err(e)),
+            };
+            if id == DIRECTORY_HANDLE {
+                v.root_times = times;
+            } else {
+                v.objects[v.leaves[id].object].times = times;
+            }
         }
         Some(Ok(n))
     }

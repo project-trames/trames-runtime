@@ -57,7 +57,7 @@ impl Files {
             let id = self
                 .root
                 .ram_mut(dir)?
-                .create(dir, part, inode, kind, &[], wall_seconds())?;
+                .create(dir, part, inode, kind, &[], file_now())?;
             self.hub
                 .edit(crate::root::Edit::Create(self.root.entry(id), false));
             return Ok(id);
@@ -120,7 +120,7 @@ impl Files {
                     process::permission::new_inode(0o777, false, Some(self.root.node(dir).inode()));
                 self.root
                     .ram_mut(dir)?
-                    .create(dir, part, inode, LINK, target, wall_seconds())?
+                    .create(dir, part, inode, LINK, target, file_now())?
             };
             self.hub.edit(crate::root::Edit::Create(
                 self.root.entry(next),

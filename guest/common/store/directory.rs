@@ -137,10 +137,10 @@ impl Volume {
             let size = u64::from_le_bytes(h[..8].try_into().unwrap());
             let mode = u32::from_le_bytes(h[8..12].try_into().unwrap());
             let links = u32::from_le_bytes(h[12..16].try_into().unwrap());
-            let time = u64::from_le_bytes(h[16..24].try_into().unwrap());
-            let token = u64::from_le_bytes(h[24..32].try_into().unwrap());
-            let n = u16::from_le_bytes(h[32..34].try_into().unwrap()) as usize;
-            let owner = u64::from_le_bytes(h[34..42].try_into().unwrap());
+            let times = Times::decode(h[34..RECORD].try_into().unwrap())?;
+            let token = u64::from_le_bytes(h[16..24].try_into().unwrap());
+            let n = u16::from_le_bytes(h[24..26].try_into().unwrap()) as usize;
+            let owner = u64::from_le_bytes(h[26..34].try_into().unwrap());
             let name = data.get(RECORD..RECORD + n).ok_or(5u32)?;
             data = &data[RECORD + n..];
             if !component(name)
@@ -175,7 +175,7 @@ impl Volume {
                     refs: 0,
                     token,
                     len: size as usize,
-                    time,
+                    times,
                     mode,
                     owner,
                     links,

@@ -231,6 +231,16 @@ impl Probe {
                 self.output(d, 32)?;
             }
             87 => self.output(b, 32)?,
+            88 => {
+                if c != 0 {
+                    use trames_kernel::files::times::UTIME_OMIT;
+                    let [_, access, _, modify] = self.words(c)?;
+                    if access as i64 == UTIME_OMIT && modify as i64 == UTIME_OMIT {
+                        return Ok(());
+                    }
+                }
+                self.string(b)?;
+            }
             90 | 91 => {
                 self.input(a, 4)?;
                 let mut version = [0; 4];

@@ -758,27 +758,19 @@ impl Vfs {
                 flags,
             });
         }
-        if times.is_some_and(|t| t.iter().all(|pair| pair[1] == UTIME_OMIT)) {
+        let Some(update) = trames_kernel_files::times::Update::new(times).map_err(Errno)? else {
             return Ok(());
-        }
+        };
         if flags & !0x1100 != 0 || path.is_none() && dirfd != AT_FDCWD && flags != 0 {
             return Err(Errno(22));
         }
         let now = storage::Timestamp::now();
-        let mut values = [Some(now); 2];
-        if let Some(times) = times {
-            for i in 0..2 {
-                values[i] = match times[i][1] {
-                    UTIME_NOW => Some(now),
-                    UTIME_OMIT => None,
-                    nanos if (0..1_000_000_000).contains(&nanos) => Some(storage::Timestamp {
-                        seconds: times[i][0],
-                        nanos: nanos as u32,
-                    }),
-                    _ => return Err(Errno(22)),
-                };
-            }
-        }
+        let values = update.values([now.seconds, now.nanos.into()]).map(|v| {
+            v.map(|[seconds, nanos]| storage::Timestamp {
+                seconds,
+                nanos: nanos as u32,
+            })
+        });
         let empty_path = path == Some(&[][..]) && flags & 0x1000 != 0;
         let path = if dirfd == AT_FDCWD && flags & 0x1000 != 0 && path.is_none_or(|p| p.is_empty())
         {
@@ -856,7 +848,7 @@ impl Vfs {
             let (uid, gid) = ids.owner(n.uid, n.gid);
             let owner = self.credentials.fsuid == uid
                 || self.credentials.inode_cap(capabilities::FOWNER, uid, gid);
-            let explicit = times.is_some_and(|t| !t.iter().all(|pair| pair[1] == UTIME_NOW));
+            let explicit = update.explicit();
             if !explicit && !owner && !self.credentials.allows_mapped(&n, 2, ids) {
                 return Err(Errno(13));
             }
@@ -885,12 +877,7 @@ impl Vfs {
             node.borrow_mut().times = old;
             return Err(e);
         }
-        let mask = match (values[0].is_some(), values[1].is_some()) {
-            (true, false) => inotify::ACCESS,
-            (false, true) => inotify::MODIFY,
-            _ => inotify::ATTRIB,
-        };
-        inotify::notify(&node, mask, link.as_ref());
+        inotify::notify(&node, update.event(), link.as_ref());
         Ok(())
     }
 }

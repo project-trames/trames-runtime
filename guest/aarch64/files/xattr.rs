@@ -275,6 +275,9 @@ impl Files {
                 return Err(30);
             };
             attrs::update(map, req.name, (req.op == Set).then_some(value), req.flags)?;
+            if ram {
+                self.root.ram_mut(id)?.times_mut(id).changed(file_now());
+            }
             self.hub.edit(Edit::Attributes(self.root.entry(id)));
             return Ok(Outcome::Ready(Ok(0)));
         } else {

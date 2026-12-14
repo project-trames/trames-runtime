@@ -341,11 +341,11 @@ impl Hub {
                     false,
                 );
             }
-            Edit::Attributes(e) | Edit::Resize(e) => {
-                let mask = if matches!(edit, Edit::Attributes(_)) {
-                    fs::ATTRIB
-                } else {
-                    fs::MODIFY
+            Edit::Attributes(e) | Edit::Resize(e) | Edit::Times(e, _) => {
+                let mask = match edit {
+                    Edit::Times(_, mask) => mask,
+                    Edit::Attributes(_) => fs::ATTRIB,
+                    _ => fs::MODIFY,
                 };
                 if e.name.is_empty() {
                     ix.file(e.id, mask)

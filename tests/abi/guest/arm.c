@@ -71,7 +71,7 @@ static void pulse(unsigned id);
 #ifdef GUEST_STORE
 enum { STORE_PORT = ENDPOINT + 16 };
 extern void *store_open(const char *, uint64_t, unsigned char *);
-typedef void (*store_signal)(uint64_t, int64_t, uint64_t, const unsigned char *, size_t);
+typedef void (*store_signal)(uint64_t, int64_t, uint64_t, const unsigned char *, size_t, bool);
 extern bool store_call(void *, const unsigned char *, store_signal, uint32_t);
 extern void store_close(void *);
 static void *store;
@@ -87,7 +87,7 @@ static size_t audited;
 // Only the existing disk worker writes the response. The single vCPU
 // may be executing a different task, or asleep with IRQs masked.
 static void completed(uint64_t serial, int64_t result, uint64_t ns,
-                      const unsigned char *bytes, size_t length) {
+                      const unsigned char *bytes, size_t length, bool times) {
     // Copy while the worker owns the reply. Only this fixed supervisor
     // window can be written. Publish the serial after the bytes.
     // Negative control for demand faults. Directory replies use the
@@ -99,7 +99,7 @@ static void completed(uint64_t serial, int64_t result, uint64_t ns,
         if (op == 12) { result = -5; length = 0; }
     }
     if (length) {
-        if (length > 65536 || (int64_t)length != result) abort();
+        if (length > 65536 || (times ? length != 48 : (int64_t)length != result)) abort();
         // Large xattr replies use the separate 64 KiB supervisor window.
         memcpy(length > 8192 ? response + (0x160000 - 0x13c000) : response, bytes, length);
     }

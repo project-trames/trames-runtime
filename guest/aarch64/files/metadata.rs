@@ -5,39 +5,138 @@
 use super::*;
 use core::cell::Cell;
 use process::permission::Change;
-use trames_kernel::files::permission::Inode;
+use trames_kernel::files::{
+    permission::Inode,
+    times::{Times, Update},
+};
 
-pub(super) struct Local(Cell<Inode>);
+fn allow_times(inode: Inode, update: Update) -> Result<(), u32> {
+    if process::permission::owner(inode) {
+        return Ok(());
+    }
+    if update.explicit() {
+        return Err(1);
+    }
+    process::access(inode, 2)
+}
+
+pub(super) struct Local(Cell<Inode>, Cell<Times>);
 impl Default for Local {
     fn default() -> Self {
-        Self(Cell::new(Inode {
-            mode: 0o10600,
-            uid: 0,
-            gid: 0,
-            directory: false,
-        }))
+        Self(
+            Cell::new(Inode {
+                mode: 0o10600,
+                uid: 0,
+                gid: 0,
+                directory: false,
+            }),
+            Cell::default(),
+        )
     }
 }
 impl Local {
     pub(super) fn new(mode: u32) -> Self {
-        Self(Cell::new(process::permission::new_inode(mode, false, None)))
+        Self(
+            Cell::new(process::permission::new_inode(mode, false, None)),
+            Cell::new(Times::new(file_now())),
+        )
     }
     pub(super) fn inode(&self) -> Inode {
         self.0.get()
     }
     pub(super) fn fill(&self, out: &mut [u8; 128]) {
+        self.1.get().fill(out);
         let i = self.0.get();
         out[16..20].copy_from_slice(&i.mode.to_le_bytes());
         out[24..28].copy_from_slice(&i.uid.to_le_bytes());
         out[28..32].copy_from_slice(&i.gid.to_le_bytes());
     }
+    fn set_times(&self, update: Update) -> ResultCode {
+        allow_times(self.inode(), update)?;
+        let mut times = self.1.get();
+        times.apply(update, file_now());
+        self.1.set(times);
+        Ok(0)
+    }
     fn change(&self, change: Change) -> ResultCode {
         self.0.set(change.apply(self.0.get())?);
+        let mut times = self.1.get();
+        times.changed(file_now());
+        self.1.set(times);
         Ok(0)
     }
 }
 
 impl Files {
+    pub(super) fn utimens(
+        &mut self,
+        [dir, path, at, flags, ..]: [u64; 6],
+    ) -> Result<Option<u64>, u32> {
+        let raw = if at == 0 {
+            None
+        } else {
+            let mut bytes = [0; 32];
+            memory::read(at, &mut bytes)?;
+            Some(Update::decode(&bytes))
+        };
+        // Both OMIT values short-circuit even an unreadable pathname.
+        let Some(update) = Update::new(raw)? else {
+            return Ok(Some(0));
+        };
+        let fd = dir as u32;
+        let flags = flags as u32;
+        if flags & !0x1100 != 0 || path == 0 && fd != CWD && flags != 0 {
+            return Err(22);
+        }
+        let empty = empty_path(path, flags)?;
+        let id = if path == 0 || empty {
+            if fd == CWD {
+                if !empty {
+                    return Err(14);
+                }
+                self.cwd
+            } else {
+                let open = &self.slot(fd)?.open;
+                if !empty && open.flags.get() & O_PATH != 0 {
+                    return Err(9);
+                }
+                match &open.object {
+                    Object::Node(id) => *id,
+                    Object::Pipe(end) => {
+                        return end.pipe.borrow().attributes.set_times(update).map(Some)
+                    }
+                    Object::Socket(s) => return s.attributes.set_times(update).map(Some),
+                    Object::Stream(c) => {
+                        return self.streams[*c as usize].set_times(update).map(Some)
+                    }
+                    _ => return Err(95),
+                }
+            }
+        } else {
+            self.lookup(fd, path, flags & 0x100 == 0, false)?
+        };
+        if self.root.read_only(id) || !self.root.writable(id) && !self.root.writable_dir(id) {
+            return Err(30);
+        }
+        allow_times(self.root.node(id).inode(), update)?;
+        if self.root.ram(id).is_some() {
+            self.root
+                .ram_mut(id)?
+                .times_mut(id)
+                .apply(update, file_now());
+            self.hub.edit(crate::root::Edit::Times(
+                self.root.entry(id),
+                update.event(),
+            ));
+        } else if self.root.pending() {
+            // Re-resolve after the current grant completes. No effects yet.
+            return Ok(None);
+        } else {
+            self.root.set_times(id, update)?;
+        }
+        Ok(Some(0))
+    }
+
     pub(super) fn metadata(&mut self, n: u32, a: [u64; 6]) -> ResultCode {
         let fd = a[0] as u32;
         let (change, flags) = match n {
@@ -114,9 +213,7 @@ impl Files {
         let clear = process::permission::write_mask(self.root.node(id).inode());
         if self.root.ram(id).is_some() {
             let old = self.root.length(id);
-            self.root
-                .ram_mut(id)?
-                .resize(id, len, clear, wall_seconds())?;
+            self.root.ram_mut(id)?.resize(id, len, clear, file_now())?;
             memory::changed(self.root.number(id), old, len as usize, &[]);
             // O_TRUNC emits MODIFY via the new description after OPEN.
             if !opening {

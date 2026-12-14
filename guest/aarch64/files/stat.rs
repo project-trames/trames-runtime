@@ -89,6 +89,7 @@ impl Files {
             self.root.node(id),
             self.root.length(id) as u64,
         );
+        self.root.stat_times(id, &mut bytes);
         if let Some(pts) = self.root.pts(id) {
             pts.stat(id, &mut bytes);
         }

@@ -4,7 +4,7 @@
 //! live file descriptions may be retired and replaced. Word 8 bounds the retirement bitmap.
 //! Word 9 carries creation ownership or the set-ID bits to drop and
 //! group membership for an already authorized write or ownership edit.
-pub const VERSION: u64 = u64::from_le_bytes(*b"TRMOBJ09");
+pub const VERSION: u64 = u64::from_le_bytes(*b"TRMOBJ10");
 pub const MAX: usize = GENERATION as usize - 1;
 pub const SIZE: usize = 8192;
 pub const PREFIX: &[u8] = b"/tmp/";
@@ -32,6 +32,28 @@ pub const XSET: u64 = 19;
 pub const XGET: u64 = 20;
 pub const XLIST: u64 = 21;
 pub const XREMOVE: u64 = 22;
+pub const UTIMENS: u64 = 23;
+/// These operations have no ordinary reply bytes. Publish the resulting
+/// inode times with the status in the same completion.
+pub fn returns_times(op: u64) -> bool {
+    matches!(
+        op,
+        CREATE
+            | MKDIR
+            | SYMLINK
+            | SOCKET
+            | HARDLINK
+            | CHMOD
+            | CHOWN
+            | WRITE
+            | RESIZE
+            | XSET
+            | XREMOVE
+            | UTIMENS
+            | RENAME
+            | REMOVE
+    )
+}
 // Only the storage owner accesses this fixed EL1 window. Unlike ordinary
 // file blocks a binary xattr must be transferred as one atomic operation.
 pub const XATTR: usize = 0x160000;
@@ -65,9 +87,10 @@ const _: () = assert!(
         && XATTR + XATTR_SIZE <= 0x170000
 );
 // Each metadata reply packs a bounded sequence of records: length,
-// mode, nlink, mtime, canonical grant token, name length, uid, gid, name and
+// mode, nlink, canonical grant token, name length, uid, gid, the three
+// canonical 16-byte stat timestamps, name and
 // (only for symlinks) target. The final byte announces end of directory.
-pub const RECORD: usize = 42;
+pub const RECORD: usize = 34 + 48;
 pub const NAME: usize = 255;
 const _: () = assert!(RECORD + NAME + 4095 < SIZE);
 

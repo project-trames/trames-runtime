@@ -4,7 +4,7 @@
 use super::{
     memory, process,
     root::{Node, Root, DIR, FILE, LINK, NULL, SOCK},
-    time::wall_seconds,
+    time::file_now,
 };
 use alloc::rc::Rc;
 use core::cell::RefCell;
@@ -939,7 +939,6 @@ impl Files {
     fn complete(&mut self) -> Outcome {
         let mut truncated = false;
         let Some(result) = self.root.complete(
-            wall_seconds(),
             memory::changed,
             |data| {
                 let Some(Resume::Transfer(task)) = &self.resume else {
@@ -1051,7 +1050,12 @@ impl Files {
                 Err(e) => Outcome::Ready(Err(e)),
             };
         }
-        let result = if n == 200 {
+        let result = if n == 88 {
+            let Some(result) = self.utimens(args).transpose() else {
+                return Outcome::Wait;
+            };
+            result
+        } else if n == 200 {
             let Some(result) = self.bind(args).transpose() else {
                 return Outcome::Wait;
             };

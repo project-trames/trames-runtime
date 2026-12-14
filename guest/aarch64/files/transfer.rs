@@ -239,7 +239,7 @@ pub(super) fn post_file(
         let old = root.length(id);
         let n = root
             .ram_mut(id)?
-            .write(id, pos, payload, clear, wall_seconds())?;
+            .write(id, pos, payload, clear, file_now())?;
         memory::changed(root.number(id), old, pos as usize, &payload[..n]);
         Ok(Some(n))
     } else {

@@ -11,6 +11,7 @@ use alloc::{
 use trames_kernel::files::{
     permission::Inode,
     statfs::Capacity,
+    times::{Stamp, Times},
     tmpfs::{Options, Sparse, PAGE},
 };
 
@@ -26,7 +27,7 @@ struct Object {
     mode: u32,
     uid: u32,
     gid: u32,
-    time: u64,
+    times: Times,
     revision: u64,
     links: u32,
     refs: usize,
@@ -56,12 +57,12 @@ impl Object {
         self.shared
             .retain(|i, frame| *i < eof || !frame.exclusive());
     }
-    fn new(inode: Inode, kind: u32, link: &[u8], time: u64) -> Self {
+    fn new(inode: Inode, kind: u32, link: &[u8], time: Stamp) -> Self {
         Self {
             mode: kind | (inode.mode & 0o7777),
             uid: inode.uid,
             gid: inode.gid,
-            time,
+            times: Times::new(time),
             links: if kind == DIR { 2 } else { 1 },
             refs: 1,
             target: link.to_vec(),
@@ -101,7 +102,7 @@ impl Ram {
                     pin: Rc::new(()),
                 },
             )]),
-            objects: BTreeMap::from([(ino, Object::new(inode, DIR, &[], 0))]),
+            objects: BTreeMap::from([(ino, Object::new(inode, DIR, &[], crate::time::file_now()))]),
             dead: Default::default(),
             next: ino + 1,
             hint: root + super::mounts::FIXED,
@@ -170,7 +171,7 @@ impl Ram {
             mode: o.mode,
             uid: o.uid,
             gid: o.gid,
-            time: o.time,
+            time: 0,
         }
     }
     pub(super) fn parent(&self, id: usize) -> usize {
@@ -293,6 +294,9 @@ impl Ram {
         n.parent = parent;
         n.part = part.clone();
         self.object_mut(parent).children.insert(part, id);
+        self.object_mut(parent)
+            .times
+            .modified(crate::time::file_now());
     }
     fn disconnect(&mut self, id: usize) -> Vec<u8> {
         let parent = self.parent(id);
@@ -301,6 +305,9 @@ impl Ram {
         }
         let part = core::mem::take(&mut self.names.get_mut(&id).unwrap().part);
         self.object_mut(parent).children.remove(&part);
+        let now = crate::time::file_now();
+        self.object_mut(parent).times.modified(now);
+        self.object_mut(id).times.changed(now);
         part
     }
     fn detach(&mut self, id: usize) {
@@ -341,7 +348,7 @@ impl Ram {
         inode: Inode,
         kind: u32,
         target: &[u8],
-        time: u64,
+        time: Stamp,
     ) -> Result<usize, u32> {
         let id = self.vacant(dir, part)?;
         if self.objects.len() >= self.limit {
@@ -375,6 +382,7 @@ impl Ram {
         let o = self.object_mut(source);
         o.links += 1;
         o.refs += 1;
+        o.times.changed(crate::time::file_now());
         self.install(id, ino, self.key(dir), part);
         Ok(self.view(dir, id))
     }
@@ -465,6 +473,12 @@ impl Ram {
         self.reap();
         Ok(())
     }
+    pub fn times(&self, id: usize) -> &Times {
+        &self.object(id).times
+    }
+    pub fn times_mut(&mut self, id: usize) -> &mut Times {
+        &mut self.object_mut(id).times
+    }
     pub fn xattrs(&self, id: usize) -> &trames_kernel::files::xattr::Attributes {
         &self.object(id).xattrs
     }
@@ -476,6 +490,7 @@ impl Ram {
         o.mode = (o.mode & !0o7777) | (inode.mode & 0o7777);
         o.uid = inode.uid;
         o.gid = inode.gid;
+        o.times.changed(crate::time::file_now());
     }
     /// All frames have been populated and pinned by the mmap transaction.
     /// Reserve holes inside EOF before publishing any writable translation.
@@ -514,7 +529,7 @@ impl Ram {
         self.used += (holes * PAGE) as u64;
         Ok(())
     }
-    pub fn resize(&mut self, id: usize, end: u64, clear: u32, time: u64) -> Result<(), u32> {
+    pub fn resize(&mut self, id: usize, end: u64, clear: u32, time: Stamp) -> Result<(), u32> {
         if end > i64::MAX as u64 {
             return Err(27);
         }
@@ -539,7 +554,7 @@ impl Ram {
             o.trim();
         }
         o.mode &= !clear;
-        o.time = time;
+        o.times.modified(time);
         o.revision += 1;
         let after = o.allocated();
         self.used = self.used - before as u64 + after as u64;
@@ -551,7 +566,7 @@ impl Ram {
         at: u64,
         bytes: &[u8],
         clear: u32,
-        time: u64,
+        time: Stamp,
     ) -> Result<usize, u32> {
         if at >= i64::MAX as u64 {
             return Err(27);
@@ -599,7 +614,7 @@ impl Ram {
             n += count;
         }
         o.mode &= !clear;
-        o.time = time;
+        o.times.modified(time);
         o.revision += 1;
         self.used += (o.allocated() - before) as u64;
         Ok(n)

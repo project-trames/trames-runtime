@@ -280,8 +280,7 @@ use trames_kernel_files::open::{O_CREAT, O_TRUNC};
 pub use trames_kernel_files::status::{
     fd_can_read, fd_can_write, O_DIRECT, O_NOATIME, O_NONBLOCK, O_PATH,
 };
-pub const UTIME_NOW: i64 = 1_073_741_823;
-pub const UTIME_OMIT: i64 = 1_073_741_822;
+pub use trames_kernel_files::times::{UTIME_NOW, UTIME_OMIT};
 pub use trames_kernel_files::Errno;
 type Result<T> = std::result::Result<T, Errno>;
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -79,6 +79,7 @@ impl Store {
         let mode = u32::from_le_bytes(stat[16..20].try_into().unwrap());
         ram[CONTROL + 24..CONTROL + 32].copy_from_slice(&pack(mode, 0).to_le_bytes());
         ram[CONTROL + 32..CONTROL + 40].copy_from_slice(&stat[24..32]);
+        ram[CONTROL + 40..CONTROL + 88].copy_from_slice(&stat[72..120]);
         Ok(Self {
             fs,
             directory,
@@ -332,10 +333,10 @@ impl Store {
                 };
                 reply.extend_from_slice(&size.to_le_bytes());
                 reply.extend_from_slice(&stat[16..24]);
-                reply.extend_from_slice(&stat[88..96]);
                 reply.extend_from_slice(&object.to_le_bytes());
                 reply.extend_from_slice(&(name.len() as u16).to_le_bytes());
                 reply.extend_from_slice(&stat[24..32]);
+                reply.extend_from_slice(&stat[72..120]);
                 reply.extend_from_slice(&name);
                 reply.extend_from_slice(&data);
                 self.publish(
@@ -359,6 +360,17 @@ impl Store {
         }
         reply.push(u8::from(end));
         Ok(reply.len())
+    }
+
+    fn granted_fd(&self, handle: u64) -> Result<u32> {
+        if handle == DIRECTORY_HANDLE as u64 {
+            return Ok(self.directory);
+        }
+        self.files
+            .get((handle % GENERATION) as usize)
+            .filter(|g| g.token == handle)
+            .and_then(|g| g.fd)
+            .ok_or(Errno(9))
     }
 
     fn xattr(
@@ -517,6 +529,20 @@ impl Store {
                 self.fs.close(fd)?;
             }
         }
+        if op == UTIMENS {
+            use trames_kernel_files::times::Update;
+            if length != 32 || arg != 0 {
+                return Err(Errno(22));
+            }
+            let pair = Update::decode(packet[HEADER..HEADER + 32].try_into().unwrap());
+            Update::new(Some(pair)).map_err(Errno)?.ok_or(Errno(22))?;
+            // The caller already resolved symlinks and checked O_PATH.
+            // Always target the retained inode, including after unlink.
+            let fd = self.granted_fd(handle)?;
+            self.fs
+                .set_times_flags(fd as i32, Some(b""), Some(pair), 0x1000)?;
+            return Ok(0);
+        }
         if matches!(op, XSET | XGET | XLIST | XREMOVE) && length <= NAME as u64 {
             return self.xattr(
                 handle,
@@ -630,7 +656,7 @@ impl Store {
     }
 }
 
-type Signal = extern "C" fn(u64, i64, u64, *const u8, usize);
+type Signal = extern "C" fn(u64, i64, u64, *const u8, usize, bool);
 
 struct Job {
     value: Vec<u8>,
@@ -642,7 +668,7 @@ struct Job {
     delay: u32,
 }
 impl Job {
-    fn finish(self, status: i64, started: Instant, reply: &[u8]) {
+    fn finish(self, status: i64, started: Instant, reply: &[u8], times: bool) {
         let serial = u64::from_le_bytes(self.packet[16..24].try_into().unwrap());
         // The next submission may arrive as soon as the interrupt is visible.
         // Return ownership first. This queue has a single possible grant.
@@ -653,6 +679,7 @@ impl Job {
                 started.elapsed().as_nanos() as u64,
                 reply.as_ptr(),
                 reply.len(),
+                times,
             );
         }
     }
@@ -665,9 +692,22 @@ impl disk_queue::Work for Job {
             std::thread::sleep(std::time::Duration::from_millis(self.delay.into()));
         }
         let mut reply = Vec::new();
+        let op = u64::from_le_bytes(self.packet[24..32].try_into().unwrap());
+        let times = returns_times(op);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.owner
                 .apply(&self.packet, &self.bitmap, &self.value, &mut reply)
+                .inspect(|_| {
+                    if times {
+                        // A committed edit retains its grant until at least the
+                        // next submission. Never report a retryable failure
+                        // after commit if the owner lost that invariant.
+                        let handle = u64::from_le_bytes(self.packet[32..40].try_into().unwrap());
+                        let fd = self.owner.granted_fd(handle).expect("committed grant");
+                        let stat = self.owner.fs.stat_fd(fd).expect("committed stat");
+                        reply.extend_from_slice(&stat[72..120]);
+                    }
+                })
         }));
         let status = match outcome {
             Ok(Ok(n)) => n as i64,
@@ -678,11 +718,16 @@ impl disk_queue::Work for Job {
                 -5
             }
         };
-        self.finish(status, start, if status > 0 { &reply } else { &[] });
+        self.finish(
+            status,
+            start,
+            if status >= 0 { &reply } else { &[] },
+            times && status >= 0,
+        );
     }
     fn fail(mut self) {
         self.owner.epoch = 0;
-        self.finish(-5, Instant::now(), &[])
+        self.finish(-5, Instant::now(), &[], false)
     }
     fn may_run_inline(&self) -> bool {
         false
@@ -1098,6 +1143,33 @@ mod tests {
             ),
             Ok(4)
         );
+    }
+
+    #[test]
+    fn times_validate_the_entire_pair_and_reject_retired_generations() {
+        let temp = Temp::new();
+        let mut ram = vec![0; CONTENT + SIZE * BLOCKS];
+        let mut s = Store::open(&temp.0, 16, &mut ram).unwrap();
+        assert_eq!(send(&mut s, CREATE, 0, 0o600, b"f", |_| {}), Ok(0));
+        let mut data = [0; 32];
+        data[..8].copy_from_slice(&(-42i64).to_le_bytes());
+        data[8..16].copy_from_slice(&19u64.to_le_bytes());
+        assert_eq!(
+            send(&mut s, UTIMENS, GENERATION, 0, &data, |_| {}),
+            Err(Errno(9))
+        );
+        assert_eq!(
+            send(&mut s, UTIMENS, 0, 0, &data[..31], |_| {}),
+            Err(Errno(22))
+        );
+        assert_eq!(send(&mut s, UTIMENS, 0, 0, &data, |_| {}), Ok(0));
+        let fd = s.granted_fd(0).unwrap();
+        let stat = s.fs.stat_fd(fd).unwrap();
+        assert_eq!(&stat[72..104], &data);
+        data[0] = 1;
+        data[24..].copy_from_slice(&1_000_000_000u64.to_le_bytes());
+        assert_eq!(send(&mut s, UTIMENS, 0, 0, &data, |_| {}), Err(Errno(22)));
+        assert_eq!(&s.fs.stat_fd(fd).unwrap()[72..120], &stat[72..120]);
     }
 
     #[test]

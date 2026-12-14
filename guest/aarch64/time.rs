@@ -67,8 +67,8 @@ pub fn timestamp() -> [u64; 2] {
     [t.as_secs(), t.subsec_nanos().into()]
 }
 
-pub fn wall_seconds() -> u64 {
-    realtime(irq::ticks()).as_secs()
+pub fn file_now() -> trames_kernel::files::times::Stamp {
+    timestamp().map(|x| x as i64)
 }
 
 pub fn deadline(timeout: Timeout) -> Result<u64, u32> {

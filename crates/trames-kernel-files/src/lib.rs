@@ -31,6 +31,7 @@ pub mod status;
 pub mod statx;
 pub mod terminal;
 pub mod timerfd;
+pub mod times;
 pub mod tmpfs;
 pub mod xattr;
 use alloc::{
