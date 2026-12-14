@@ -3,6 +3,8 @@
 //! Threads share dispositions. Task state follows the saved thread slot.
 use super::{memory, schedule, smp};
 use core::convert::Infallible;
+mod credentials;
+pub use credentials::{credential, group_count, inspect, ExecIdentity, MAX_GROUPS};
 mod resources;
 mod signals;
 pub use resources::{limits, nofile};
@@ -113,6 +115,7 @@ pub struct State {
     // The boot heap is single-CPU. Static SMP profiles keep this
     // absent until a per-CPU allocator can own credential lifetimes.
     ids: Option<Identity<Initial>>,
+    dump: credentials::Dump,
     limits: Option<resources::Limits>,
     rseq: RseqFor<Local<Active>>,
     signals: Signals,
@@ -124,7 +127,7 @@ impl State {
     pub fn preempt(&self) {
         self.rseq.preempt()
     }
-    pub fn child(&mut self) -> Self {
+    pub fn child(&mut self, share_vm: bool) -> Self {
         // CLONE_VM threads inherit the mask but not the alternate stack.
         Self {
             ids: self.ids.as_ref().map(|parent| {
@@ -132,6 +135,7 @@ impl State {
                 child.caps.no_new_privs = parent.caps.no_new_privs.fork();
                 child
             }),
+            dump: self.dump.child(share_vm),
             limits: super::exec::enabled().then(|| self.policy().clone()),
             rseq: Default::default(),
             signals: self.signals.thread(),
@@ -141,33 +145,12 @@ impl State {
     }
 }
 
-pub fn credential(number: u32, arg: u64) -> Result<u64, u32> {
-    if !super::exec::enabled() {
-        return Err(38);
-    }
-    schedule::with_state(|task| {
-        let ids = task.ids.get_or_insert_with(Default::default);
-        match number {
-            174..=177 => {
-                let id = [ids.uid, ids.euid, ids.gid, ids.egid][(number - 174) as usize];
-                Ok(u64::from(ids.local_id(number >= 176, id)))
-            }
-            144 | 146 => {
-                let group = number == 144;
-                ids.set_id(group, ids.mapped_id(group, arg as u32)?)?;
-                Ok(0)
-            }
-            _ => unreachable!(),
-        }
-    })
-}
-
 // Static SMP boots have no heap. Only their one thread group uses this table.
 static ACTIONS: SpinLock<Option<ActionTable>> = SpinLock::new(None);
 
 pub fn fork(shared: bool) -> State {
     schedule::with_state(|task| {
-        let mut child = task.child();
+        let mut child = task.child(shared);
         child.limits = Some(resources::copy(task.policy()));
         if !shared {
             child.rseq.inherit(&task.rseq);
@@ -185,8 +168,9 @@ pub fn ids() -> [u32; 4] {
     })
 }
 
-pub fn exec() {
+pub fn exec(identity: ExecIdentity, readable: bool) {
     schedule::with_state(|task| {
+        identity.commit(task, readable);
         task.alt = AltStack::default();
         task.rseq.clear();
         task.signals.exec();
@@ -264,17 +248,4 @@ pub fn result<T>(value: Result<T, Failure<Infallible>>) -> Result<T, u32> {
         Err(Failure::Error(code)) => Err(code),
         Err(Failure::Page(never)) => match never {},
     }
-}
-pub fn inspect(target: &mut State) -> Result<(), u32> {
-    let ids = target.ids.get_or_insert_with(Default::default);
-    schedule::with_state(|caller| {
-        let c = caller.ids.get_or_insert_with(Default::default);
-        if c.has_cap(trames_kernel::credentials::capabilities::SYS_PTRACE)
-            || [ids.uid, ids.euid, ids.suid] == [c.euid; 3]
-        {
-            Ok(())
-        } else {
-            Err(1)
-        }
-    })
 }

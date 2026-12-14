@@ -171,6 +171,25 @@ impl Probe {
                 self.output(d, 32)?;
             }
             87 => self.output(b, 32)?,
+            90 | 91 => {
+                self.input(a, 4)?;
+                let mut version = [0; 4];
+                read(a, &mut version).map_err(|_| Stop::Invalid)?;
+                let len = match u32::from_le_bytes(version) {
+                    0x1998_0330 => 12,
+                    0x2007_1026 | 0x2008_0522 => 24,
+                    _ => {
+                        self.output(a, 4)?;
+                        return Ok(());
+                    }
+                };
+                self.input(a, 8)?;
+                if n == 90 {
+                    self.output(b, len)?
+                } else {
+                    self.input(b, len)?
+                }
+            }
             95 => {
                 self.output(c, 128)?;
                 self.output(e, 144)?;
@@ -190,7 +209,7 @@ impl Probe {
                 self.input(a, 16)?;
                 self.output(b, 16)?;
             }
-            113 => self.output(b, 16)?,
+            113 | 114 => self.output(b, 16)?,
             115 => {
                 self.input(c, 16)?;
                 self.output(d, 16)?;
@@ -215,6 +234,18 @@ impl Probe {
             }
             138 => self.input(c, 128)?,
             139 => self.input(sp, FRAME_SIZE as u64)?,
+            148 | 150 => {
+                for out in [a, b, c] {
+                    self.output(out, 4)?;
+                }
+            }
+            158 => {
+                let count = crate::process::group_count();
+                if a as i32 >= count as i32 {
+                    self.output(b, count as u64 * 4)?;
+                }
+            }
+            159 if a as u32 <= crate::process::MAX_GROUPS => self.input(b, a as u32 as u64 * 4)?,
             160 => self.output(a, 390)?,
             163 => self.output(b, 16)?,
             164 => self.input(b, 16)?,

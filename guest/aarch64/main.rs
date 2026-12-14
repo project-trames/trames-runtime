@@ -160,7 +160,9 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         172 | 178 => Ok(u64::from(schedule::current().query(number).unwrap())),
         154..=157 if exec::enabled() => schedule::family::job(number, args),
         173 => Ok(schedule::family::parent()),
-        144 | 146 | 174..=177 => process::credential(number, args[0]),
+        n if trames_kernel::credentials::credential_entry(n, args) && exec::enabled() => {
+            process::credential(number, args)
+        }
         129..=131 | 138 | 240 if exec::enabled() => schedule::family::send(number, args),
         133 if exec::enabled() => match process::suspend(args) {
             Ok(ready) => {
@@ -211,7 +213,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         169 if exec::enabled() => time::timeofday(args[0], args[1]),
         278 if exec::enabled() => memory::entropy::get(args),
         293 if exec::enabled() => process::register(args),
-        113 => time::get(args[0] as u32, args[1]),
+        113 | 114 => time::get(number, args[0] as u32, args[1]),
         98 | 101 | 115 => match if number == 98 {
             schedule::futex(args)
         } else {

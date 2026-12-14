@@ -314,6 +314,10 @@ pub fn read(va: u64, bytes: &mut [u8]) -> Result<(), u32> {
     })
 }
 
+pub fn check_read(va: u64, len: usize) -> Result<(), u32> {
+    transfer(va, len, Access::Read, |_, _, _| {})
+}
+
 pub fn check_store(va: u64, len: usize) -> Result<(), u32> {
     transfer(va, len, Access::Write, |_, _, _| {})
 }

@@ -94,12 +94,17 @@ pub fn deadline(timeout: Timeout) -> Result<u64, u32> {
     )
 }
 
-pub fn get(clock: u32, address: u64) -> Result<u64, u32> {
-    let now = irq::ticks();
-    let value = match clock {
-        0 => realtime(now),
-        1 | 7 => Duration::from_nanos(elapsed(now)),
-        _ => return Err(22),
+pub fn get(number: u32, clock: u32, address: u64) -> Result<u64, u32> {
+    if !matches!(clock, 0 | 1 | 7) {
+        return Err(22);
+    }
+    let value = if number == 114 {
+        if address == 0 {
+            return Ok(0);
+        }
+        Duration::from_nanos(SECOND.div_ceil(HZ.load(Relaxed)))
+    } else {
+        sample(clock).0
     };
     let mut bytes = [0; 16];
     bytes[..8].copy_from_slice(&value.as_secs().to_le_bytes());

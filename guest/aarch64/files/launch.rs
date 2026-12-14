@@ -72,6 +72,8 @@ impl Pending {
             files.defer_exec(self, true);
             return Ok(None);
         }
+        let identity = process::ExecIdentity::new()?;
+        let readable = core::cell::Cell::new(true);
         let image = Image {
             // SAFETY: the active bank is isolated. The exclusive Files borrow
             // covers the entire launch, and no scratch reference escapes it.
@@ -83,12 +85,18 @@ impl Pending {
             strings: &self.strings,
             argc: self.argc,
             envc: self.envc,
-            ids: process::ids(),
+            ids: identity.ids(),
         };
         let launched = image
             .launch::<Aarch64Abi>(
                 memory::install,
-                process::access,
+                |inode, want| {
+                    process::access(inode, want)?;
+                    if !inode.directory && want == 1 && process::access(inode, 4).is_err() {
+                        readable.set(false)
+                    }
+                    Ok(())
+                },
                 Some((
                     |heap| {
                         crate::schedule::release_robust();
@@ -111,7 +119,7 @@ impl Pending {
         let (start, _) = launched?;
         memory::sync_code();
         drop(files.table.take_exec());
-        process::exec();
+        process::exec(identity, readable.get());
         Ok(Some(start))
     }
 }

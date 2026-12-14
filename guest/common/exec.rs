@@ -275,7 +275,7 @@ impl Image<'_> {
             17,
             100,
             23,
-            0,
+            u64::from(ids[0] != ids[1] || ids[2] != ids[3]),
             25,
             random,
             31,

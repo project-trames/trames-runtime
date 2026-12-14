@@ -40,7 +40,7 @@ CASES = [
 ]
 
 
-def volume(root, probe):
+def userspace(root, programs, libs, files):
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode='w', format=tarfile.USTAR_FORMAT) as archive:
         def add(path, payload=b'', kind=tarfile.REGTYPE, link='', mode=0o755):
@@ -50,16 +50,23 @@ def volume(root, probe):
             archive.addfile(entry, io.BytesIO(payload))
         for directory in ('', 'usr', 'usr/bin', 'usr/lib', LIB, 'dev', 'etc', 'tmp'):
             add(directory, kind=tarfile.DIRTYPE)
-        for path, link in [('bin', 'usr/bin'), ('lib', 'usr/lib'), ('usr/bin/sh', 'dash'),
-                           ('usr/lib/' + LD, 'aarch64-linux-gnu/' + LD)]:
-            add(path, kind=tarfile.SYMTYPE, link=link)
-        for name in PROGRAMS:
+        add('bin', kind=tarfile.SYMTYPE, link='usr/bin')
+        add('lib', kind=tarfile.SYMTYPE, link='usr/lib')
+        if 'dash' in programs:
+            add('usr/bin/sh', kind=tarfile.SYMTYPE, link='dash')
+        add('usr/lib/' + LD, kind=tarfile.SYMTYPE, link='aarch64-linux-gnu/' + LD)
+        for name in programs:
             add('usr/bin/' + name, (root / 'usr/bin' / name).read_bytes())
-        for name in (LD, 'libc.so.6', 'libtinfo.so.6'):
+        for name in libs:
             add(LIB + '/' + name, (root / LIB / name).read_bytes())
-        add('usr/bin/probe', probe.read_bytes())
-        add('sample', SAMPLE, mode=0o644)
+        for path, payload in files.items():
+            add(path, payload, mode=0o755 if path.startswith('usr/bin/') else 0o644)
     return data.getvalue()
+
+
+def volume(root, probe):
+    return userspace(root, PROGRAMS, (LD, 'libc.so.6', 'libtinfo.so.6'),
+                     {'usr/bin/probe': probe.read_bytes(), 'sample': SAMPLE})
 
 
 def check(args, folder, archive, cases, image=None):
@@ -91,17 +98,25 @@ def check(args, folder, archive, cases, image=None):
 def main(cases=CASES):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', action='store_true')
+    parser.add_argument('--credentials', action='store_true', help='run arm_credentials.c as the probe')
     parser.add_argument('runner', type=Path)
     parser.add_argument('root', type=Path)
     parser.add_argument('probe', type=Path)
     parser.add_argument('images', nargs='+', type=Path)
     args = parser.parse_args()
+    native_cases = cases
+    if args.credentials:
+        # Only the private Guest starts as root. Never change host IDs.
+        native_cases = [(name, ['probe', name], b'', b'', 0) for name in
+                        ('query', 'capabilities', 'sharing')]
+        cases = native_cases + [(name, ['probe', name], b'', b'', 0) for name in
+                                ('groups', 'restrict', 'inspection', 'exec')]
     archive = volume(args.root, args.probe)
     with tempfile.TemporaryDirectory() as directory:
         folder = Path(directory)
         (folder / 'sample').write_bytes(SAMPLE)
         if args.native:
-            check(args, folder, archive, cases)
+            check(args, folder, archive, native_cases)
         for image in args.images:
             print(image, flush=True)
             check(args, folder, archive, cases, image)

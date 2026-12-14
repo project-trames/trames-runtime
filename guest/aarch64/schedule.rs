@@ -248,7 +248,7 @@ pub fn clone_thread(
     {
         let mut slot = SLOTS[task.slot].0.borrow_mut();
         slot.addresses = Some(ThreadAddresses::new(plan.clear_tid));
-        slot.state = Some(with_state(|parent| parent.child()));
+        slot.state = Some(with_state(|parent| parent.child(true)));
     }
     let Saved(task) = save(task, child, image);
     let kick = {
