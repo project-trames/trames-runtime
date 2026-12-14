@@ -192,6 +192,7 @@ impl<C: Cpu> Lifecycle<C> {
         let retry = job.retry.take();
         let source = retry.as_ref().and_then(|call| call.retained_byte.clone());
         let socket = retry.as_ref().and_then(|call| call.retained_socket.clone());
+        let mut packet_unix = source.as_ref().is_some_and(|file| file.packet_unix());
         let attempt = if let Some(call) = retry {
             if let Some(file) = call.file_checkpoint {
                 Some(self.file_boundary_user(epoch, job, p, file, number, args))
@@ -398,6 +399,7 @@ impl<C: Cpu> Lifecycle<C> {
                 }
             }
             Some(IoAttempt::ByteCheckpoint(file)) => {
+                packet_unix = file.packet_unix();
                 let attempt = snapshot.direct.start_original_byte(
                     file,
                     number,
@@ -506,17 +508,14 @@ impl<C: Cpu> Lifecycle<C> {
         };
         snapshot.io_signals.io.complete(number, args[3], value);
         let raw = value.unwrap_or_else(super::super::error);
-        if (raw == super::super::error(Errno(32))
-            && matches!(number, 64 | 66 | 71 | 76..=77 | 206 | 211 | 269)
-            && match number {
-                206 => args[3] & 0x4000 == 0,
-                211 => args[2] & 0x4000 == 0,
-                269 => args[3] & 0x4000 == 0,
-                _ => true,
-            })
+        // Consume the original batch flag even when the terminal EPIPE
+        // itself requests a signal. Never carry it into the next syscall.
+        let batch_pipe = p.linux.take_batch_pipe_signal()
             || source.as_ref().is_some_and(|file| file.batch_pipe_signal())
-            || socket.as_ref().is_some_and(|call| call.pipe_signal())
-            || p.linux.take_batch_pipe_signal()
+            || socket.as_ref().is_some_and(|call| call.pipe_signal());
+        if batch_pipe
+            || value == Err(Errno(32))
+                && trames_kernel::net::SocketCall::new(number, &args).signals_pipe_for(packet_unix)
         {
             trames_vfs::TaskSignal::raise(&*snapshot.io_signals, 13);
         }
@@ -762,6 +761,89 @@ mod tests {
         k
     }
 
+    fn cold_job(k: &mut Kernel<Cpu>) -> (Lifecycle<Cpu>, Arc<Epoch<Cpu>>, Box<Job<Cpu>>) {
+        let lifecycle = Lifecycle::capture(k);
+        let epoch = Epoch::with_events(Arc::new(Control::new(10000)), k.workers.events(), true);
+        epoch.bind_session(true);
+        epoch.bind_lifecycle(Lifecycle::capture(k));
+        let view = k
+            .prepare_parallel_views(&[(1, 0)])
+            .unwrap()
+            .pop()
+            .unwrap()
+            .2;
+        epoch.add(k.capture_worker(
+            1,
+            view,
+            &epoch.control,
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut Default::default(),
+        ));
+        let mut job = epoch.take(0).unwrap();
+        drop(job.work.memory.take());
+        (lifecycle, epoch, job)
+    }
+
+    #[test]
+    fn retained_epipe_uses_original_unix_transport_after_descriptor_reuse() {
+        for kind in [2, 5, 1] {
+            let args = [4, 0x1000, 512, 0, 0, 0];
+            let mut k = fixture(64, args);
+            let (tx, rx) = {
+                let original = k.processes.handle(&1).unwrap();
+                let mut p = original.write();
+                let vfs = &mut p.linux.vfs;
+                let [tx, rx] = vfs.socketpair(1, kind, 0).unwrap();
+                assert_eq!(tx, 4);
+                let sender = vfs.local_socket(tx).unwrap().unwrap();
+                sender.set_reuse(7, 1024).unwrap();
+                for n in 0..=128 {
+                    match vfs.write(tx, &[0x55; 512]) {
+                        Ok(_) => assert!(n < 128),
+                        Err(Errno(11)) => break,
+                        other => panic!("fill original socket {other:?}"),
+                    }
+                }
+                (tx, rx)
+            };
+            let (lifecycle, epoch, mut job) = cold_job(&mut k);
+            let original = k.processes.handle(&1).unwrap();
+            let mut p = original.write();
+            p.memory.commit_parallel().unwrap();
+            job.checkpoint = Some(SliceOutcome::Syscall { instructions: 0 });
+            assert!(lifecycle
+                .dispatch_call(&epoch, &mut job, &mut p, 64, args)
+                .unwrap()
+                .is_none());
+            let wait = job.io.take().expect("capacity wait");
+            job.retry = Some(crate::run_queue::IoCall::from(&wait));
+            drop(wait);
+            p.linux.vfs.close(tx).unwrap();
+            let replacement_kind = if kind == 1 { 2 } else { 1 };
+            let [new_tx, _] = p.linux.vfs.socketpair(1, replacement_kind, 0).unwrap();
+            assert_eq!(new_tx, tx);
+            p.linux
+                .vfs
+                .local_socket(rx)
+                .unwrap()
+                .unwrap()
+                .shutdown(0)
+                .unwrap();
+            job.checkpoint = Some(SliceOutcome::Syscall { instructions: 0 });
+            assert!(lifecycle
+                .dispatch_call(&epoch, &mut job, &mut p, 64, args)
+                .unwrap()
+                .is_none());
+            assert_eq!(job.work.cpu.x(0) as i64, -32, "kind={kind}");
+            assert_eq!(p.pending_bits() & (1 << 12) != 0, kind == 1, "kind={kind}");
+            drop(p);
+            epoch.park(job, None);
+            epoch.stop();
+            drop(epoch.drain());
+        }
+    }
+
     #[test]
     fn cold_original_memory_matches_canonical_terminal_results_across_the_full_abi() {
         let mut compared = 0;
@@ -788,27 +870,7 @@ mod tests {
                 // times() returns elapsed USER_HZ ticks, not a stable ABI value.
                 // Give both paths the same origin and bracket the later read.
                 k.started = canonical.started;
-                let lifecycle = Lifecycle::capture(&k);
-                let epoch =
-                    Epoch::with_events(Arc::new(Control::new(10000)), k.workers.events(), true);
-                epoch.bind_session(true);
-                epoch.bind_lifecycle(Lifecycle::capture(&k));
-                let view = k
-                    .prepare_parallel_views(&[(1, 0)])
-                    .unwrap()
-                    .pop()
-                    .unwrap()
-                    .2;
-                epoch.add(k.capture_worker(
-                    1,
-                    view,
-                    &epoch.control,
-                    &mut Default::default(),
-                    &mut Default::default(),
-                    &mut Default::default(),
-                ));
-                let mut job = epoch.take(0).unwrap();
-                drop(job.work.memory.take());
+                let (lifecycle, epoch, mut job) = cold_job(&mut k);
                 let original = k.processes.handle(&1).unwrap();
                 let mut p = original.write();
                 p.memory.commit_parallel().unwrap();

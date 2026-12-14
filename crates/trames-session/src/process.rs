@@ -3058,7 +3058,7 @@ impl<C: Cpu> Kernel<C> {
             .filter(|file| file.local_message_entry().is_some())
             .cloned();
         let batch_signal_source = local.clone();
-        let packet_unix = if matches!(number, 64 | 66 | 206 | 211 | 269) {
+        let packet_unix = if matches!(number, 64 | 66 | 206 | 211 | 269 | 287) {
             local
                 .as_ref()
                 .map(trames_linux::RetainedByte::packet_unix)
@@ -3470,13 +3470,6 @@ impl<C: Cpu> Kernel<C> {
             p.tcp_liveness = None;
             p.retained_byte = None;
         }
-        let signal_pipe = match number {
-            64 | 66 | 71 | 76 | 77 => true,
-            206 => a[3] & 0x4000 == 0,
-            211 => a[2] & 0x4000 == 0,
-            269 => a[3] & 0x4000 == 0,
-            _ => false,
-        };
         let batch_pipe_signal = p.linux.take_batch_pipe_signal()
             || socket_signal_source
                 .as_ref()
@@ -3484,7 +3477,10 @@ impl<C: Cpu> Kernel<C> {
             || batch_signal_source
                 .as_ref()
                 .is_some_and(|file| file.batch_pipe_signal());
-        if signal_pipe && !packet_unix && raw == Some(error(Errno(32))) || batch_pipe_signal {
+        if batch_pipe_signal
+            || raw == Some(error(Errno(32)))
+                && trames_kernel::net::SocketCall::new(number, &a).signals_pipe_for(packet_unix)
+        {
             Self::queue_one(pid, p, 13, pid);
         }
         if p.linux.take_file_size_signal() {

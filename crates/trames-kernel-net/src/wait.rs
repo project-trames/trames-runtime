@@ -28,8 +28,17 @@ impl SocketCall {
         }
     }
     pub fn signals_pipe(self) -> bool {
-        matches!(self.number, 64 | 66 | 287)
-            || matches!(self.number, 206 | 211 | 269) && self.flags & MSG_NOSIGNAL == 0
+        self.signals_pipe_for(false)
+    }
+    /// Called on EPIPE, including a batch error after a successful prefix.
+    /// Use the original endpoint, never a lookup by its recycled fd number.
+    pub fn signals_pipe_for(self, packet_unix: bool) -> bool {
+        match self.number {
+            71 | 76 | 77 => true,
+            64 | 66 | 287 => !packet_unix,
+            206 | 211 | 269 => !packet_unix && self.flags & MSG_NOSIGNAL == 0,
+            _ => false,
+        }
     }
     pub fn waits(
         self,
@@ -64,6 +73,31 @@ mod tests {
                 assert!(!call.waits(error, true, || panic!(), || panic!()));
                 assert!(!call.waits(error, false, || panic!(), || panic!()));
             }
+        }
+    }
+
+    #[test]
+    fn broken_pipe_depends_on_the_original_transport_and_message_flags() {
+        for number in [64, 66, 287] {
+            let call = SocketCall::new(number, &[u64::MAX; 6]);
+            assert!(call.signals_pipe());
+            assert!(!call.signals_pipe_for(true));
+        }
+        for number in [206, 211, 269] {
+            let mut args = [0; 6];
+            let slot = if number == 211 { 2 } else { 3 };
+            args[5 - slot] = u64::from(MSG_NOSIGNAL);
+            let call = SocketCall::new(number, &args);
+            assert!(call.signals_pipe());
+            assert!(!call.signals_pipe_for(true));
+            args[slot] = u64::from(MSG_NOSIGNAL);
+            assert!(!SocketCall::new(number, &args).signals_pipe());
+        }
+        for number in [71, 76, 77] {
+            assert!(SocketCall::new(number, &[u64::MAX; 6]).signals_pipe());
+        }
+        for number in [63, 65, 68, 70, 207, 212, 243, 285, 286] {
+            assert!(!SocketCall::new(number, &[0; 6]).signals_pipe());
         }
     }
 

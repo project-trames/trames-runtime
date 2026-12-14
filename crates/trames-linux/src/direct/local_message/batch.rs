@@ -265,10 +265,9 @@ impl Batch {
                     return Some(Err(Errno(11)))
                 }
                 Err(error) => {
-                    if !receive
-                        && error.0 == 32
-                        && fd.local_kind() == 1
-                        && a[3] as u32 & 0x4000 == 0
+                    if error.0 == 32
+                        && trames_net::SocketCall::new(accepted.number, &a)
+                            .signals_pipe_for(fd.local_kind() != 1)
                     {
                         state.pipe = true;
                     }

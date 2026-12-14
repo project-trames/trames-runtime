@@ -149,7 +149,9 @@ impl Linux {
                     }
                 }
                 Err(error) => {
-                    if error.0 == 32 && !packet_unix && flags & 0x4000 == 0 {
+                    if error.0 == 32
+                        && trames_net::SocketCall::new(269, &a).signals_pipe_for(packet_unix)
+                    {
                         self.batch_pipe_signal = true;
                     }
                     return progress.fail(error);
@@ -186,6 +188,30 @@ mod tests {
         }
         (linux, memory, fds)
     }
+    #[test]
+    fn first_epipe_has_one_consumable_batch_signal_only_for_streams() {
+        for kind in [1, 2, 5] {
+            for flags in [0, 0x4000] {
+                let (mut linux, mut memory, _) = setup();
+                let [tx, rx] = linux.vfs.socketpair(1, kind, 0).unwrap();
+                linux
+                    .vfs
+                    .local_socket(rx)
+                    .unwrap()
+                    .unwrap()
+                    .shutdown(0)
+                    .unwrap();
+                assert_eq!(
+                    linux.send_messages([tx as u64, 0x1000, 1, flags, 0, 0], &mut memory),
+                    Err(Errno(32)),
+                    "kind={kind} flags={flags}",
+                );
+                assert_eq!(linux.take_batch_pipe_signal(), kind == 1 && flags == 0);
+                assert!(!linux.take_batch_pipe_signal());
+            }
+        }
+    }
+
     #[test]
     fn batches_preserve_datagrams_lengths_and_partial_progress() {
         let (mut linux, mut memory, fds) = setup();

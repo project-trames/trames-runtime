@@ -1594,7 +1594,18 @@ impl DirectSyscalls {
         args: [u64; 6],
         result: Result<u64, Errno>,
     ) -> Result<u64, Errno> {
-        if result == Err(Errno(32)) && signals_pipe(number, args) {
+        self.signal_pipe_for(number, args, result, || false)
+    }
+    fn signal_pipe_for(
+        &self,
+        number: u32,
+        args: [u64; 6],
+        result: Result<u64, Errno>,
+        packet_unix: impl FnOnce() -> bool,
+    ) -> Result<u64, Errno> {
+        if result == Err(Errno(32))
+            && trames_net::SocketCall::new(number, &args).signals_pipe_for(packet_unix())
+        {
             if let Some(task) = &self.task_signal {
                 task.raise(13);
             }
@@ -1608,10 +1619,7 @@ impl DirectSyscalls {
         args: [u64; 6],
         result: Result<u64, Errno>,
     ) -> Result<u64, Errno> {
-        if result == Err(Errno(32)) && matches!(fd.local_kind(), 2 | 5) {
-            return result;
-        }
-        self.pipe_signal(number, args, result)
+        self.signal_pipe_for(number, args, result, || matches!(fd.local_kind(), 2 | 5))
     }
     fn complete_tcp(&self, result: Result<u64, Errno>) -> IoAttempt {
         self.completed.set(self.completed.get() + 1);
