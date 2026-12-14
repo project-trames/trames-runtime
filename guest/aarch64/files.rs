@@ -471,7 +471,7 @@ impl Files {
         )?;
         Ok(0)
     }
-    fn call(&mut self, n: u32, mut a: [u64; 6]) -> ResultCode {
+    fn call(&mut self, n: u32, a: [u64; 6]) -> ResultCode {
         let fd = a[0] as u32;
         match n {
             48 | 439 => self.access(
@@ -627,16 +627,8 @@ impl Files {
                     Object::Watch(_) if n == 62 => Ok(0),
                     Object::Watch(_) if matches!(n, 67 | 68) => Err(29),
                     Object::Epoll(_) | Object::Event(_) | Object::Watch(_) => Err(22),
-                    Object::Stream(channel) => {
-                        a[0] = channel.into();
-                        match n {
-                            62 | 67 | 68 => Err(29),
-                            63 => memory::input(a),
-                            64 => memory::write(a),
-                            66 => memory::writev(a),
-                            _ => unreachable!(),
-                        }
-                    }
+                    // Stream read/write and vectors use the I/O continuation.
+                    Object::Stream(_) => Err(29),
                     Object::Node(id) => {
                         let node = self.root.node(id);
                         if self.is_tty(ofd) {
@@ -825,6 +817,15 @@ pub fn call(n: u32, args: [u64; 6]) -> Outcome {
 impl Files {
     fn dispatch(&mut self, n: u32, args: [u64; 6]) -> Outcome {
         let busy = self.root.pending();
+        let outcome = self.admit(n, args, busy);
+        // Count synchronous work while another task owns storage, including
+        // operations that completed on their first continuation attempt.
+        if busy && matches!(outcome, Outcome::Ready(Ok(_))) {
+            super::schedule::io_record(3)
+        }
+        outcome
+    }
+    fn admit(&mut self, n: u32, args: [u64; 6], busy: bool) -> Outcome {
         if busy && self.conflicts(n, args) {
             return Outcome::Wait;
         }
@@ -844,9 +845,6 @@ impl Files {
         };
         if self.root.query_needed() {
             return self.query(wait::Call::Path(n, args));
-        }
-        if busy && result.is_ok() {
-            super::schedule::io_record(3)
         }
         if !busy && self.root.pending() {
             let value = result.unwrap();
@@ -899,28 +897,38 @@ pub fn complete() -> Outcome {
 }
 
 pub(crate) use wait::demand;
-// Describe the work still needed before the descriptor owns its cursor.
-pub(crate) enum Prepare {
-    None,
-    Vectors,
-    All,
-}
-pub(crate) fn prepare_io(fd: u32) -> Prepare {
+
+// The ioctl third argument may be a scalar. Only prepare the bytes the
+// selected endpoint actually imports or exports.
+pub(crate) fn ioctl_buffer(fd: u32, cmd: u32) -> Option<(usize, bool)> {
     let owner = FILES.0.borrow();
     let files = owner.as_ref().unwrap();
-    let Ok(slot) = files.slot(fd) else {
-        return Prepare::None;
-    };
-    match slot.open.object {
-        Object::Socket(_) => Prepare::None,
-        Object::Pipe(_) => Prepare::Vectors,
-        Object::Node(id)
-            if matches!(files.root.node(id).kind(), FILE | NULL) && !files.is_tty(&slot.open) =>
-        {
-            Prepare::Vectors
-        }
-        _ => Prepare::All,
+    let open = &files.slot(fd).ok()?.open;
+    if open.flags.path_only() {
+        return None;
     }
+    match cmd {
+        0x5421 => return Some((4, false)),
+        0x5450 | 0x5451 => return None,
+        _ => {}
+    }
+    match &open.object {
+        Object::Watch(w) => w.input_len(cmd).map(|len| (len, false)),
+        Object::Socket(_) if matches!(cmd, 0x5411 | 0x541b) => Some((4, true)),
+        Object::Pipe(_) if cmd == 0x541b => Some((4, true)),
+        _ if files.is_tty(open) => files.tty.as_ref()?.ioctl_buffer(cmd),
+        _ => None,
+    }
+}
+
+// Ordinary files still import iovecs on entry. Device continuations
+// keep the open description across vector, payload and readiness waits.
+pub(crate) fn prepare_vectors(fd: u32) -> bool {
+    let owner = FILES.0.borrow();
+    let files = owner.as_ref().unwrap();
+    files
+        .slot(fd)
+        .is_ok_and(|slot| matches!(slot.open.object, Object::Node(_)) && !files.is_tty(&slot.open))
 }
 pub use wait::{resume, Resumed};
 

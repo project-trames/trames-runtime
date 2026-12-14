@@ -28,6 +28,7 @@ mod console;
 pub mod entropy;
 mod extent;
 pub use console::{eof, input, send, write, writev};
+pub(crate) use console::{stream, stream_capacity};
 pub(super) use extent::{expire, recall};
 struct Space {
     loans: extent::Loans,

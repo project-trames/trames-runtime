@@ -2,7 +2,7 @@
 //! Resolve cold file pages before crossing a syscall's first effect.
 //! Nested descriptors use ordinary guest reads. Payload probing never
 //! promotes a COW page, changes a file offset or consumes input. Regular
-//! files, pipes and sockets resolve the available payload in their continuation.
+//! files, sockets and devices resolve the available payload in their continuation.
 //! In particular no page wait can retain a descriptor borrow or a lock.
 use super::{address, fault_access, read, Access, PAGE_SIZE};
 use crate::files;
@@ -105,34 +105,23 @@ impl Probe {
         }
         Ok(())
     }
-    fn vectors(&self, at: u64, n: u64, access: Access) -> Check {
-        if n > 1024 {
-            return Ok(());
-        }
-        let mut left = 0x7ffff000;
-        for i in 0..n {
-            let [base, len] = self.words(at.saturating_add(i * 16))?;
-            let bytes = len.min(left);
-            self.range(base, bytes, access)?;
-            left -= bytes;
-        }
-        Ok(())
-    }
     fn arguments(&self, n: u32, [a, b, c, d, e, f]: [u64; 6], sp: u64) -> Check {
         use Access::{Read, Write};
         match n {
             17 => self.output(a, b.min(4096))?,
-            21 => self.input(d, 16)?,
+            21 if b as u32 != 2 => self.input(d, 16)?,
             22 | 441 => {
-                self.output(b, (c as u32 as u64).min(64) * 16)?;
-                self.input(e, 8)?;
+                if f == 8 {
+                    self.input(e, 8)?;
+                }
                 if n == 441 {
                     self.input(d, 16)?;
                 }
             }
             29 => {
-                self.input(c, 64)?;
-                self.output(c, 64)?;
+                if let Some((len, write)) = files::ioctl_buffer(a as u32, b as u32) {
+                    self.range(c, len as u64, if write { Write } else { Read })?;
+                }
             }
             33..=35 | 48 | 56 | 439 => self.string(b)?,
             36 => {
@@ -146,23 +135,13 @@ impl Probe {
             45 | 49 => self.string(a)?,
             59 => self.output(a, 8)?,
             61 => self.output(b, c)?,
-            63..=68 => match files::prepare_io(a as u32) {
-                files::Prepare::None => {}
-                files::Prepare::Vectors => {
-                    if matches!(n, 65 | 66) && c <= 1024 {
-                        self.input(b, c * 16)?;
-                    }
-                }
-                files::Prepare::All => match n {
-                    63 | 67 => self.output(b, c)?,
-                    64 | 68 => self.input(b, c)?,
-                    _ => self.vectors(b, c, if n == 65 { Read } else { Write })?,
-                },
-            },
+            65 | 66 if c <= 1024 && files::prepare_vectors(a as u32) => self.input(b, c * 16)?,
             71 => self.input(c, 8)?,
             72 => {
-                for set in [b, c, d] {
-                    self.input(set, 8)?;
+                if a as i32 > 0 {
+                    for set in [b, c, d] {
+                        self.input(set, 8)?;
+                    }
                 }
                 self.input(e, 16)?;
                 if f != 0 {
@@ -171,7 +150,9 @@ impl Probe {
                 }
             }
             73 => {
-                self.input(a, b.min(64) * 8)?;
+                if b as u32 <= crate::process::nofile() {
+                    self.input(a, b as u32 as u64 * 8)?;
+                }
                 self.input(c, 16)?;
                 self.input(d, 8)?;
             }

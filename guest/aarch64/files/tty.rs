@@ -3,7 +3,7 @@
 //! and blocked operations belong to the Guest, including across exec.
 use super::{
     vectors::Buffers,
-    wait::{Io, Source},
+    wait::{Io, Progress, Source},
     *,
 };
 use crate::schedule::{self, family};
@@ -148,52 +148,69 @@ impl Device {
         Ok(sent as u64)
     }
     #[inline(never)]
-    fn transfer(&mut self, b: &mut Buffers, read: bool) -> ResultCode {
-        if b.remaining == 0 {
-            return Ok(0);
+    fn transfer(&mut self, b: &mut Buffers, read: bool, root: &Root) -> Progress {
+        let left = b.remaining;
+        if left == 0 {
+            return Progress::Ready(Ok(0));
         }
         let mut buf = [0; 4096];
-        let left = b.remaining;
-        if read {
-            family::background_signal(self.line.foreground, 21)?;
-            let n = self
-                .line
-                .peek_input(&mut buf[..left.min(4096)])
-                .map_err(|e| e.0)?;
-            let result = b.copy(false, &mut buf[..n]);
-            let copied = left - b.remaining;
-            if copied == 0 {
-                result?;
+        let n = if read {
+            if let Err(e) = family::background_signal(self.line.foreground, 21) {
+                return Progress::Ready(Err(e));
             }
-            self.line.consume_input(copied);
-            self.grant();
-            Ok(copied as u64)
+            match self.line.peek_input(&mut buf[..left.min(4096)]) {
+                Ok(n) => n,
+                Err(e) => return Progress::Ready(Err(e.0)),
+            }
         } else {
             if self.line.flow_stopped {
-                return Err(11);
+                return Progress::Ready(Err(11));
             }
-            let result = b.copy(true, &mut buf[..left.min(2046)]);
-            let copied = left - b.remaining;
-            if copied == 0 {
-                result?;
+            left.min(2046)
+        };
+        if let Some(page) = b.pending(root, n, read) {
+            return Progress::Page(page);
+        }
+        let result = b.copy(!read, &mut buf[..n]);
+        let copied = left - b.remaining;
+        if copied == 0 {
+            if let Err(e) = result {
+                return Progress::Ready(Err(e));
             }
-            self.send(&buf[..copied])
+        }
+        if read {
+            // A successful zero-length canonical VEOF is still a record.
+            self.line.consume_input(copied);
+            self.grant();
+            Progress::Ready(Ok(copied as u64))
+        } else {
+            Progress::Ready(self.send(&buf[..copied]))
         }
     }
-    pub fn progress(&mut self, io: &mut Io, root: &Root, bit: u16) -> Option<ResultCode> {
+    pub fn progress(&mut self, io: &mut Io, root: &Root, bit: u16) -> Progress {
         self.unsubscribe(bit);
         let result = match &mut io.source {
-            Source::User(buffers) => self.transfer(buffers, io.read),
-            Source::File(send) => send.progress(root, |bytes| self.send(bytes)),
+            Source::User(buffers) => self.transfer(buffers, io.read, root),
+            Source::File(send) => Progress::Ready(send.progress(root, |bytes| self.send(bytes))),
         };
-        if result == Err(11) && io.open.flags.get() & O_NONBLOCK == 0 {
+        if matches!(result, Progress::Ready(Err(11))) && io.open.flags.get() & O_NONBLOCK == 0 {
             if process::interruptible() {
-                return Some(Err(4));
+                return Progress::Ready(Err(4));
             }
             self.subscribe(bit);
-            return None;
+            return Progress::Wait;
         }
-        Some(result)
+        result
+    }
+    pub fn ioctl_buffer(&self, cmd: u32) -> Option<(usize, bool)> {
+        if let Some(snapshot) = self.line.snapshot(cmd) {
+            return Some((snapshot.bytes().len(), true));
+        }
+        if matches!(cmd, 0x540f | 0x5411 | 0x541b | 0x5429) {
+            return Some((4, true));
+        }
+        let len = input_len(cmd);
+        (len != 0).then_some((len, false))
     }
     pub fn ioctl(&mut self, cmd: u32, arg: u64) -> ResultCode {
         if let Some(snapshot) = self.line.snapshot(cmd) {

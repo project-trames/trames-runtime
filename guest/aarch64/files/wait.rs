@@ -41,6 +41,18 @@ pub(crate) fn demand(
     }
     Ok(true)
 }
+// The device never parks itself on a storage grant. Returning Page
+// drops the queue borrow and any temporary buffers before the handoff.
+pub(super) enum Progress {
+    Ready(ResultCode),
+    Wait,
+    Page(memory::FileFrame),
+}
+impl From<Option<ResultCode>> for Progress {
+    fn from(result: Option<ResultCode>) -> Self {
+        result.map_or(Self::Wait, Self::Ready)
+    }
+}
 impl Files {
     pub(super) fn begin(&self, n: u32, a: [u64; 6]) -> Option<Result<Call, u32>> {
         if n == 222 {
@@ -78,7 +90,9 @@ impl Files {
         };
         let open = &output.open;
         let tty = self.is_tty(open);
+        let stream = n != 71 && matches!(open.object, Object::Stream(_));
         if !tty
+            && !stream
             && !matches!(
                 open.object,
                 Object::Pipe(_) | Object::Event(_) | Object::Watch(_)
@@ -102,6 +116,14 @@ impl Files {
         }) {
             return Some(Err(9));
         }
+        if matches!(n, 65 | 66) && a[2] <= 1024 && memory::has_cold() {
+            return Some(Ok(Call::Vectors {
+                open: open.clone(),
+                read,
+                at: a[1],
+                count: a[2],
+            }));
+        }
         let source = if n == 71 {
             Send::new(self, a).map(Source::File)
         } else {
@@ -112,6 +134,7 @@ impl Files {
                 open: open.clone(),
                 read,
                 source,
+                counter_value: None,
                 done: 0,
             })
         }))
@@ -120,6 +143,28 @@ impl Files {
     pub(super) fn drive(&mut self, mut call: Call) -> Outcome {
         let slot = schedule::slot();
         let bit = 1u16 << slot;
+        if let Call::Vectors {
+            ref open,
+            read,
+            at,
+            count,
+        } = call
+        {
+            if let Some(page) = vectors::pending_range(&self.root, at, count as usize * 16, false) {
+                return self.handoff(call, Step::Page(page));
+            }
+            let buffers = match Buffers::import(true, at, count) {
+                Ok(b) => b,
+                Err(e) => return Outcome::Ready(Err(e)),
+            };
+            call = Call::Io(Io {
+                open: open.clone(),
+                read,
+                source: Source::User(buffers),
+                counter_value: None,
+                done: 0,
+            });
+        }
         let input = match &call {
             Call::Io(Io {
                 source: Source::File(file),
@@ -136,8 +181,8 @@ impl Files {
                 return self.handoff(call, Step::Read(id, pos));
             }
         }
-        let result = match &mut call {
-            Call::Exec(_) | Call::Page { .. } => unreachable!(),
+        let progress = match &mut call {
+            Call::Exec(_) | Call::Vectors { .. } | Call::Page { .. } => unreachable!(),
             Call::Map(map) => {
                 let step = match map.advance(&self.root) {
                     Ok(Some((id, pos))) => Step::Read(id, pos),
@@ -166,13 +211,14 @@ impl Files {
                 let step = io.drive(&mut self.root);
                 return self.handoff(call, step);
             }
-            Call::Sink(file, discard) => Some(file.progress(&self.root, |bytes| {
+            Call::Sink(file, discard) => Progress::Ready(file.progress(&self.root, |bytes| {
                 if *discard {
                     Ok(bytes.len() as u64)
                 } else {
                     memory::send(bytes)
                 }
             })),
+            Call::Io(io) if matches!(io.open.object, Object::Stream(_)) => io.stream(&self.root),
             Call::Io(io) if self.is_tty(&io.open) => {
                 self.tty.as_mut().unwrap().progress(io, &self.root, bit)
             }
@@ -181,23 +227,28 @@ impl Files {
                 if let Some(page) = req.take_page() {
                     return self.handoff(call, Step::Page(page));
                 }
-                result
+                result.into()
             }
             Call::Epoll(wait) => wait.progress(self, bit),
-            Call::Io(io) if matches!(io.open.object, Object::Watch(_)) => io.watch(bit),
-            Call::Io(io) if matches!(io.open.object, Object::Event(_)) => io.counter(bit),
+            Call::Io(io) if matches!(io.open.object, Object::Watch(_)) => io.watch(&self.root, bit),
+            Call::Io(io) if matches!(io.open.object, Object::Event(_)) => {
+                io.counter(&self.root, bit)
+            }
             Call::Io(io) => {
                 if let Some(page) = io.pipe_page(&self.root) {
                     return self.handoff(call, Step::Page(page));
                 }
-                io.pipe_progress(&self.root, bit)
+                io.pipe_progress(&self.root, bit).into()
             }
             Call::Poll(poll) => poll.progress(self, bit),
         };
         if self.root.query_needed() {
             return self.query(call);
         }
-        if let Some(result) = result {
+        if let Progress::Page(page) = progress {
+            return self.handoff(call, Step::Page(page));
+        }
+        if let Progress::Ready(result) = progress {
             // A socket timeout suppresses SA_RESTART, including when a
             // signal was already pending on initial entry.
             if result == Err(4)
@@ -236,7 +287,11 @@ impl Files {
             Step::Page(page) if !self.root.pending() => {
                 let (id, pos) = page.source();
                 if let Err(e) = self.root.fetch(id, pos) {
-                    return Outcome::Ready(call.query_error(e));
+                    return Outcome::Ready(match call {
+                        Call::Epoll(mut wait) => wait.mask.finish(Err(e)),
+                        Call::Poll(mut wait) => wait.mask.finish(Err(e)),
+                        _ => call.query_error(e),
+                    });
                 }
                 self.park(call, Some(Resume::Buffer(schedule::slot(), page)));
                 return Outcome::Blocked;
@@ -287,6 +342,16 @@ impl Files {
             return Outcome::Ready(Ok(original));
         }
         let done = match (waiting.as_mut(), result) {
+            // A temporary signal mask belongs to the issuer, not the task
+            // interrupted by completion. Restore it only on that task.
+            (Some(Call::Epoll(wait)), Err(e)) => {
+                wait.mask.fail(e);
+                return Outcome::Ready(Ok(0));
+            }
+            (Some(Call::Poll(wait)), Err(e)) => {
+                wait.mask.fail(e);
+                return Outcome::Ready(Ok(0));
+            }
             (Some(Call::Unix(req)), Err(e)) => {
                 if req.defer_error(e) {
                     return Outcome::Ready(Ok(0));
@@ -350,6 +415,12 @@ pub(super) enum Call {
     Path(u32, [u64; 6]),
     Regular(Transfer),
     Sink(Send, bool),
+    Vectors {
+        open: Rc<Description>,
+        read: bool,
+        at: u64,
+        count: u64,
+    },
     Io(Io),
     Unix(Box<unix::Request>),
     Epoll(event::Wait),
@@ -366,8 +437,22 @@ impl Call {
 pub(super) struct Io {
     pub(super) open: Rc<Description>,
     pub(super) source: Source,
+    pub(super) counter_value: Option<[u8; 8]>,
     pub(super) done: usize,
     pub(super) read: bool,
+}
+impl Io {
+    fn stream(&self, root: &Root) -> Progress {
+        let (Object::Stream(channel), Source::User(b)) = (&self.open.object, &self.source) else {
+            unreachable!()
+        };
+        if memory::has_cold() {
+            if let Some(page) = b.pending(root, memory::stream_capacity(self.read), self.read) {
+                return Progress::Page(page);
+            }
+        }
+        Progress::Ready(memory::stream(*channel, b.spans()))
+    }
 }
 pub(super) enum Source {
     User(Buffers),

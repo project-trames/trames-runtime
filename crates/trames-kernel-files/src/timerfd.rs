@@ -152,6 +152,11 @@ impl Timer {
         self.epoch = self.epoch.wrapping_add(1);
         Ok(())
     }
+    /// Cancellation is readable for poll, but returns an error without
+    /// copying a count into the caller's buffer.
+    pub fn has_ticks(&self) -> bool {
+        self.pending != 0 && !self.cancelled
+    }
     pub fn take_ticks(&mut self) -> Result<u64, Errno> {
         let pending = core::mem::take(&mut self.pending);
         if core::mem::take(&mut self.cancelled) {
@@ -167,6 +172,17 @@ impl Timer {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cancellation_needs_no_output_buffer() {
+        let mut t = Timer::default();
+        assert!(!t.has_ticks());
+        t.set_ticks(2).unwrap();
+        assert!(t.has_ticks());
+        t.clock_changed();
+        assert_eq!(t.poll(1).0, 1);
+        assert!(!t.has_ticks());
+        assert_eq!(t.take_ticks(), Err(Errno(125)));
+    }
     #[test]
     fn restored_count_replaces_pending_without_rearming() {
         let mut t = Timer::default();

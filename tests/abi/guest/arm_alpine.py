@@ -120,11 +120,19 @@ def bundle(image, volume, argv, stdin, environ=ENV):
     return ram
 
 
-def run(runner, path, ram, expected, code, store=None, control='--store', process=False, directory=None, reads=None):
+def run(runner, path, ram, expected, code, store=None, control='--store', process=False, directory=None, reads=None,
+        terminal=None):
     path.write_bytes(ram)
     mode = ['--exec'] if store is None else [control, *store]
-    result = subprocess.run([runner, path, *mode], capture_output=True, text=True, timeout=8)
-    out = result.stdout
+    if terminal is None:
+        result = subprocess.run([runner, path, *mode], capture_output=True, text=True, timeout=8)
+        out = result.stdout
+    else:
+        payload, echo = terminal
+        result = subprocess.run([runner, path, *mode], input=payload, capture_output=True, timeout=8)
+        out = result.stderr.decode()
+        if result.stdout != echo:
+            raise ValueError(f'terminal output {len(result.stdout)} bytes {result.stdout[:80]!r} {out}')
     if result.returncode or 'FAULT 0 0 0\n' not in out:
         raise ValueError(result)
     status, calls, faults, stack, ns = (int(v, 0) for v in re.search(r'^RESULT (.*)$', out, re.M)[1].split())

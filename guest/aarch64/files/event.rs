@@ -3,7 +3,7 @@
 //! until it next runs. Subscriptions never keep an open endpoint alive.
 use super::{
     pipe::Pipe,
-    wait::{Io, Source},
+    wait::{Io, Progress, Source},
     *,
 };
 use crate::{irq, schedule, time};
@@ -62,40 +62,56 @@ impl Drop for Counter {
     }
 }
 impl Io {
-    pub(super) fn counter(&mut self, bit: u16) -> Option<ResultCode> {
+    pub(super) fn counter(&mut self, root: &Root, bit: u16) -> Progress {
         let Object::Event(c) = &self.open.object else {
             unreachable!()
         };
         c.notify.remove(bit);
         let Source::User(b) = &mut self.source else {
-            return Some(Err(22));
+            return Progress::Ready(Err(22));
         };
         if b.remaining < 8 || !self.read && b.remaining != 8 {
-            return Some(Err(22));
+            return Progress::Ready(Err(22));
         }
         let r = if self.read {
+            if memory::has_cold() && c.data.poll(1) != 0 {
+                if let Some(page) = b.pending(root, 8, true) {
+                    return Progress::Page(page);
+                }
+            }
             c.data.read().map_err(|e| e.0).and_then(|v| {
                 c.notify.wake();
                 b.copy(false, &mut v.to_le_bytes()).map(|_| 8)
             })
         } else {
-            let mut bytes = [0; 8];
-            if let Err(e) = b.peek(&mut bytes) {
-                return Some(Err(e));
+            // An overflowing write sleeps with its original operand, even
+            // if another thread overwrites or unmaps the input meanwhile.
+            if self.counter_value.is_none() {
+                if let Some(page) = b.pending(root, 8, false) {
+                    return Progress::Page(page);
+                }
+                let mut bytes = [0; 8];
+                if let Err(e) = b.peek(&mut bytes) {
+                    return Progress::Ready(Err(e));
+                }
+                self.counter_value = Some(bytes);
             }
-            c.data.write(&bytes).map_err(|e| e.0).map(|_| {
-                c.notify.wake();
-                8
-            })
+            c.data
+                .write(self.counter_value.as_ref().unwrap())
+                .map_err(|e| e.0)
+                .map(|_| {
+                    c.notify.wake();
+                    8
+                })
         };
         if r == Err(11) && self.open.flags.get() & O_NONBLOCK == 0 {
             if process::interruptible() {
-                return Some(Err(4));
+                return Progress::Ready(Err(4));
             }
             c.notify.add(bit);
-            return None;
+            return Progress::Wait;
         }
-        Some(r)
+        Progress::Ready(r)
     }
 }
 
@@ -370,8 +386,7 @@ pub(super) struct Wait {
     out: u64,
     max: usize,
     deadline: Option<u64>,
-    mask: Option<u64>,
-    saved: Option<u64>,
+    pub mask: super::poll::WaitMask,
 }
 impl Wait {
     pub fn new(files: &Files, n: u32, a: [u64; 6]) -> Result<Self, u32> {
@@ -406,15 +421,14 @@ impl Wait {
             out: a[1],
             max: a[2] as u32 as usize,
             deadline,
-            mask,
-            saved: None,
+            mask: super::poll::WaitMask::new(mask),
         })
     }
-    pub fn progress(&mut self, files: &Files, bit: u16) -> Option<ResultCode> {
-        if let Some(mask) = self.mask.take() {
-            self.saved = Some(process::poll_mask(mask))
-        }
+    pub fn progress(&mut self, files: &Files, bit: u16) -> Progress {
         self.sources.clear(files, bit);
+        if let Err(e) = self.mask.begin() {
+            return Progress::Ready(self.mask.finish(Err(e)));
+        }
         let Object::Epoll(ep) = &self.open.object else {
             unreachable!()
         };
@@ -422,49 +436,74 @@ impl Wait {
         let mut items = ep.items.borrow_mut();
         items.retain(|it| it.open.strong_count() != 0);
         let eof = memory::eof();
-        let mut result = Ok(0);
         let mut count = 0;
+        // Keep the resident path allocation-free. Only stage observations
+        // when output could fault. No positive edge or ONESHOT is consumed
+        // until every actual record has backing and its copy succeeds.
+        let cold = memory::has_cold()
+            && memory::cold_buffer(self.out, 16 * self.max.min(items.len()), true).is_some();
+        let mut staged = Vec::new();
+        let mut failure = None;
         for step in 0..items.len() {
             let i = (ep.first.get() + step) % items.len();
             let item = &mut items[i];
             let Some((ready, epoch)) = item.sample(files, &mut self.sources, eof) else {
                 continue;
             };
-            let Some((events, data)) = item.state.scan(Scan::Prepare, ready, epoch) else {
+            let Some(record) = item.state.scan(Scan::Prepare, ready, epoch) else {
                 continue;
             };
-            let mut out = [0; 16];
-            out[..4].copy_from_slice(&events.to_le_bytes());
-            out[8..].copy_from_slice(&data.to_le_bytes());
-            if memory::store(self.out.wrapping_add(16 * count as u64), &out).is_err() {
-                if count == 0 {
-                    result = Err(14)
+            if cold {
+                let at = self.out.wrapping_add(staged.len() as u64 * 16);
+                if let Some(page) = vectors::pending_range(&files.root, at, 16, true) {
+                    return Progress::Page(page);
                 }
+                staged.push((i, ready, epoch, record));
+                if staged.len() == self.max {
+                    break;
+                }
+            } else {
+                if let Err(e) = self.publish(count, record) {
+                    failure = Some(e);
+                    break;
+                }
+                item.state.observe(ready, epoch);
+                count += 1;
+                if count == self.max {
+                    ep.first.set(i + 1);
+                    break;
+                }
+            }
+        }
+        for (i, ready, epoch, record) in staged {
+            if let Err(e) = self.publish(count, record) {
+                failure = Some(e);
                 break;
             }
-            item.state.observe(ready, epoch);
+            items[i].state.observe(ready, epoch);
             count += 1;
-            result = Ok(count as u64);
             if count == self.max {
                 ep.first.set(i + 1);
-                break;
             }
         }
-        if result == Ok(0) {
-            if process::interruptible() {
-                result = Err(4)
-            } else if self.deadline.is_none_or(|d| irq::ticks() < d) {
-                self.sources.subscribe(files, bit, self.deadline);
-                return None;
-            }
-        }
-        if let Some(saved) = self.saved {
-            if result == Err(4) {
-                process::restore_on_return(saved)
-            } else {
-                process::poll_mask(saved);
-            }
-        }
-        Some(result)
+        let result = if count != 0 {
+            Ok(count as u64)
+        } else if let Some(e) = failure {
+            Err(e)
+        } else if process::interruptible() {
+            Err(4)
+        } else if self.deadline.is_none_or(|d| irq::ticks() < d) {
+            self.sources.subscribe(files, bit, self.deadline);
+            return Progress::Wait;
+        } else {
+            Ok(0)
+        };
+        Progress::Ready(self.mask.finish(result))
+    }
+    fn publish(&self, count: usize, (events, data): (u32, u64)) -> Result<(), u32> {
+        let mut out = [0; 16];
+        out[..4].copy_from_slice(&events.to_le_bytes());
+        out[8..].copy_from_slice(&data.to_le_bytes());
+        memory::store(self.out.wrapping_add(count as u64 * 16), &out)
     }
 }

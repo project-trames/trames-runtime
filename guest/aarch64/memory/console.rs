@@ -132,6 +132,39 @@ fn output(fd: u64, parts: impl IntoIterator<Item = (u64, u64)>) -> Result<u64, u
     Ok(copied as u64)
 }
 
+// Dynamic launches resolve missing backing outside the console guard,
+// then recheck the actual prefix under that guard in input/output.
+pub(crate) fn stream_capacity(read: bool) -> usize {
+    let space = smp::lock(owner());
+    if read {
+        return space.input.len();
+    }
+    // SAFETY: the same guard protects the console count in output/send.
+    4092 - unsafe { (0x6000 as *const u32).read() } as usize
+}
+pub(crate) fn stream(channel: u32, parts: &[(u64, usize)]) -> Result<u64, u32> {
+    if channel != 0 {
+        return output(
+            channel.into(),
+            parts.iter().map(|&(at, len)| (at, len as u64)),
+        );
+    }
+    let mut done = 0;
+    for &(at, len) in parts {
+        match input([0, at, len as u64, 0, 0, 0]) {
+            Ok(n) => {
+                done += n;
+                if n < len as u64 {
+                    break;
+                }
+            }
+            Err(e) if done == 0 => return Err(e),
+            Err(_) => break,
+        }
+    }
+    Ok(done)
+}
+
 pub fn eof() -> bool {
     smp::lock(owner()).input.is_empty()
 }

@@ -97,6 +97,9 @@ pub fn signalfd_events(mask: u64) -> (bool, u64) {
         (s.pending() & mask != 0, s.generation)
     })
 }
+pub fn signalfd_count(mask: u64) -> usize {
+    schedule::with_state(|task| task.signals.queue.matching_count(mask))
+}
 pub fn signalfd_read(mask: u64) -> Option<[u8; 128]> {
     schedule::with_state(|task| {
         let queue = &mut task.signals.queue;

@@ -465,9 +465,28 @@ static volatile unsigned char *shared;
 static long descriptor;
 static struct vector *volatile active_vector;
 static int sender,donor_fd,reader;
+static int event_fd;
+static volatile word operand;
 extern long spawn(word flags, void *top);
 asm(".global spawn\nspawn:\n mov x8,#220\n svc 0\n cbz x0,remapper\n ret\n");
 __attribute__((used,noreturn)) static void remapper(void) {
+    if(event_fd){
+        word value=1;
+        if(later())call(94,214,0,0);
+        if(shared){
+            // Replace the poll output while the waiter is asleep.
+            if(map(shared,4096,3,0x12,descriptor,0)!=(long)shared ||
+               write(event_fd,&value,8)!=8)call(94,215,0,0);
+        }else if(descriptor){
+            if(call(24,descriptor,event_fd,0)!=event_fd ||
+               seek(descriptor,0,1))call(94,216,0,0);
+        }else{
+            operand=42;
+            if(read(event_fd,&value,8)!=8 || value!=~1UL)call(94,217,0,0);
+        }
+        call(93,0,0,0);
+        __builtin_unreachable();
+    }
     if(reader){
         // A synchronous seek after the competing read also records that
         // the original storage request is still outstanding.
@@ -655,6 +674,151 @@ static int socket_compete(void) {
     check(read(reader,data,1)==-11);
     return 0;
 }
+#define cold_device() long f=open("big",0); \
+    unsigned char *p=(void *)map(0,4*mib,3,2,f,0); \
+    check(f>=0 && (long)p>0)
+static int event_short(void) {
+    cold_device();
+    long fd=call(19,37,NB,0);
+    check(fd>=0 && read(fd,p,4*mib)==8 && *(word *)p==37);
+    check(read(fd,p+mib,3*mib)==-11);
+    return 0;
+}
+static int event_empty(void) {
+    cold_device();
+    word mask=1UL<<9;
+    long fd=call(19,0,NB,0),t=call(85,1,NB,0),s=four(74,-1,&mask,8,NB);
+    long ep=call(20,0,0,0);
+    struct event ev={1,73};
+    check(fd>=0 && t>=0 && s>=0 && ep>=0 && !ctl(ep,1,fd,&ev));
+    check(read(fd,p,mib)==-11 && read(t,p+mib,mib)==-11 && read(s,p+2*mib,mib)==-11);
+    check(read(s,p,127)==-22 && read(t,p,7)==-22 && write(fd,p,7)==-22);
+    check(!wait(ep,p+3*mib,64,0) && !ctl(ep,2,fd,p));
+    return 0;
+}
+static int event_vectors(void) {
+    cold_device();
+    long fd=call(19,0,NB,0),t=call(85,1,NB,0);
+    struct vector out[]={{p+mib,8},{p+block,mib}};
+    check(fd>=0 && t>=0 && write(fd,p,8)==8);
+    check(call(65,fd,out,2)==8 && *(word *)(p+mib)==65);
+    check(!call(29,t,0x40085400,p+2*mib) && read(t,p+3*mib,mib)==8);
+    check(*(word *)(p+3*mib)==67 && read(t,p+block,8)==-11);
+    // An int input ends at a block boundary. FIONBIO must not read past it.
+    check(!call(29,fd,0x5421,p+3*block-4) && !(call(25,fd,3,0)&NB));
+    return 0;
+}
+static int event_signals(void) {
+    cold_device();
+    word set=1UL<<39,other=set|(1UL<<9);
+    long pid=call(172,0,0,0),fd=four(74,-1,&set,8,NB);
+    int raw[32]={40,0,-1,0,(int)pid,(int)call(174,0,0,0),17};
+    unsigned char *dst=p+block-128;
+    check(fd>=0 && !four(135,0,&other,0,8) && !call(129,pid,10,0));
+    check(!call(138,pid,40,raw));
+    raw[6]++;
+    check(!call(138,pid,40,raw));
+    check(read(fd,dst,mib)==256 && *(int *)(dst+44)==17 && *(int *)(dst+128+44)==18);
+    check(read(fd,p+2*mib,mib)==-11 && four(74,fd,&other,8,NB)==fd);
+    check(read(fd,p+3*mib,mib)==128 && *(unsigned *)(p+3*mib)==10);
+    return 0;
+}
+static int event_edges(void) {
+    cold_device();
+    long a=call(19,1,NB,0),b=call(19,1,NB,0),ep=call(20,0,0,0);
+    struct event ev={0xc0000001,22},*out=(void *)(p+block-16);
+    check(a>=0 && b>=0 && ep>=0 && !ctl(ep,1,a,&ev));
+    ev.data=23;
+    check(!ctl(ep,1,b,&ev) && wait(ep,out,64,0)==2);
+    check(out[0].data+out[1].data==45 && out[0].mask==1 && out[1].mask==1);
+    check(!wait(ep,p+mib,64,0));
+    ev.data=24;
+    struct duration zero={0};
+    check(!ctl(ep,3,a,&ev) && six(441,ep,p+3*block-16,64,&zero,0,8)==1);
+    check(((struct event *)(p+3*block-16))->data==24 && !wait(ep,p+mib,64,0));
+    return 0;
+}
+static int event_failure(void) {
+    cold_device();
+    word mask=1UL<<9,temporary=1UL<<11,value=7,after=0;
+    long fd=call(19,5,NB,0),t=call(85,1,NB,0),ep=call(20,0,0,0),s=four(74,-1,&mask,8,NB);
+    check(fd>=0 && t>=0 && ep>=0 && s>=0 && !four(135,0,&mask,0,8));
+    check(!call(29,t,0x40085400,&value));
+    struct event ev={0xc0000001,11},out[2];
+    check(!ctl(ep,1,fd,&ev));
+    ev.data=12;
+    check(!ctl(ep,1,t,&ev));
+    // The first record is writable, the second needs a failing read.
+    check(map(p+4096,4096,3,0x32,-1,0)==(long)(p+4096));
+    check(six(22,ep,p+block-16,2,0,&temporary,8)==-14);
+    check(!*(word *)(p+block-8));
+    check(!four(135,0,0,&after,8) && (after&(mask|temporary))==mask);
+    check(wait(ep,out,2,0)==2 && out[0].data+out[1].data==23);
+    check(read(fd,p,8)==-14 && read(fd,&value,8)==8 && value==5);
+    check(read(t,p,8)==-14 && read(t,&value,8)==8 && value==7);
+    check(!call(129,call(172,0,0,0),10,0));
+    check(read(s,p,128)==-14 && read(s,data,128)==128 && data[0]==10);
+    check(write(fd,p,8)==-14 && read(fd,&value,8)==-11);
+    return 0;
+}
+static int event_terminal(void) {
+    cold_device();
+    struct vector in[]={{p,1},{p+mib,mib},{p+3*mib,mib}};
+    check(call(65,0,in,3)==3 && p[0]=='o' && p[mib]=='k' && p[mib+1]=='\n');
+    check(!read(0,p+3*mib,mib));
+    check(!call(29,0,0x5413,p+4*block-8));
+    struct vector out[]={{p+2*mib,mib},{p+3*mib,mib}};
+    check(call(66,1,out,2)==2046);
+    return 0;
+}
+static int event_remap(int select) {
+    descriptor=open("big",0);
+    event_fd=call(19,0,NB,0);
+    shared=(void *)map(0,4096,3,0x22,-1,0);
+    check(descriptor>=0 && event_fd>0 && (long)shared>0);
+    volatile struct pollfd *poll=(void *)shared;
+    volatile word *set=(void *)shared;
+    struct duration timeout={2,0};
+    if(select)*set=1UL<<event_fd;
+    else *poll=(struct pollfd){event_fd,1,0};
+    check(spawn(0x10f00,peer_stack+sizeof peer_stack)>0);
+    if(select){
+        check(six(72,event_fd+1,set,0,0,&timeout,0)==1);
+        check(*set==(1UL<<event_fd));
+    }else{
+        check(six(73,poll,1,&timeout,0,8,0)==1);
+        check(poll->fd==65 && poll->ready==1);
+    }
+    return 0;
+}
+static int event_operand(void) {
+    event_fd=call(19,0,0,0);
+    word full=~1UL,value=0;
+    operand=9;
+    check(event_fd>0 && write(event_fd,&full,8)==8);
+    check(spawn(0x10f00,peer_stack+sizeof peer_stack)>0);
+    check(write(event_fd,&operand,8)==8 && operand==42);
+    check(read(event_fd,&value,8)==8 && value==9);
+    return 0;
+}
+static int event_replace(void) {
+    cold_device();
+    descriptor=f;
+    event_fd=call(19,17,NB,0);
+    check(event_fd>0 && spawn(0x10f00,peer_stack+sizeof peer_stack)>0);
+    check(read(event_fd,p,8)==8 && *(word *)p==17);
+    check(read(event_fd,data,1)==1 && data[0]=='A');
+    return 0;
+}
+static int event_streams(void) {
+    cold_device();
+    struct vector in[]={{p,1},{p+mib,mib},{p+3*mib,mib}};
+    check(call(65,0,in,3)==3 && p[0]=='o' && p[mib]=='k' && p[mib+1]=='\n');
+    check(!read(0,p+3*mib,mib));
+    struct vector out[]={{p+2*mib,mib},{p+3*mib,mib}};
+    check(call(66,1,out,2)==4092 && !write(2,p+3*mib,mib));
+    return 0;
+}
 int main(int argc,char **argv) {
     if(argc!=2 || call(49,"tmp",0,0))return 254;
     switch(argv[1][0]){
@@ -718,6 +882,18 @@ int main(int argc,char **argv) {
         case 'X':return socket_room();
         case 'Y':return socket_address();
         case 'Z':return socket_compete();
+        case '0':return event_short();
+        case '1':return event_empty();
+        case '2':return event_vectors();
+        case '3':return event_signals();
+        case '4':return event_edges();
+        case '5':return event_failure();
+        case '6':return event_terminal();
+        case '7':return event_remap(0);
+        case '8':return event_operand();
+        case '9':return event_replace();
+        case '+':return event_remap(1);
+        case '-':return event_streams();
         default:return 253;
     }
 }

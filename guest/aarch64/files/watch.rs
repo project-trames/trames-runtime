@@ -3,7 +3,7 @@
 //! clock. No callback or borrowed task state has to survive a handoff.
 use super::{
     event::{Notify, Sources},
-    wait::{Io, Source},
+    wait::{Io, Progress, Source},
     *,
 };
 use crate::{schedule, time};
@@ -106,6 +106,9 @@ impl Watch {
         }
     }
 
+    pub(super) fn input_len(&self, cmd: u32) -> Option<usize> {
+        matches!((&self.kind, cmd), (Kind::Timer(_), 0x40085400)).then_some(8)
+    }
     pub(super) fn ioctl(&self, cmd: u32, arg: u64) -> ResultCode {
         // _IOW('T', 0, __u64)
         let (Kind::Timer(clock), 0x40085400) = (&self.kind, cmd) else {
@@ -205,62 +208,75 @@ impl Files {
 }
 
 impl Io {
-    pub(super) fn watch(&mut self, bit: u16) -> Option<ResultCode> {
+    pub(super) fn watch(&mut self, root: &Root, bit: u16) -> Progress {
         let Object::Watch(w) = &self.open.object else {
             unreachable!()
         };
         w.notify.remove(bit);
         let Source::User(b) = &mut self.source else {
-            return Some(Err(22));
+            return Progress::Ready(Err(22));
         };
         if !self.read {
-            return Some(Err(22));
+            return Progress::Ready(Err(22));
         }
         let mut deadline = None;
         match &w.kind {
             Kind::Timer(clock) => {
                 if b.remaining < 8 {
-                    return Some(Err(22));
+                    return Progress::Ready(Err(22));
                 }
                 let mut c = clock.borrow_mut();
                 let (now, ticks) = c.sample();
+                if c.timer.has_ticks() {
+                    if let Some(page) = b.pending(root, 8, true) {
+                        return Progress::Page(page);
+                    }
+                }
                 match c.timer.take_ticks() {
                     Ok(count) => {
                         if c.timer.rearm() {
                             w.notify.wake()
                         }
-                        return Some(b.copy(false, &mut count.to_le_bytes()).map(|_| 8));
+                        return Progress::Ready(b.copy(false, &mut count.to_le_bytes()).map(|_| 8));
                     }
                     Err(e) if e.0 == 11 => deadline = c.deadline(now, ticks),
-                    Err(e) => return Some(Err(e.0)),
+                    Err(e) => return Progress::Ready(Err(e.0)),
                 }
             }
             Kind::Signal(set) => {
                 process::signalfd_wait(false);
                 if b.remaining < 128 {
-                    return Some(Err(22));
+                    return Progress::Ready(Err(22));
                 }
                 let interest = set.get();
+                // A read only emits whole records. Resolve all matching
+                // records before removing even the first one from the inbox.
+                if memory::has_cold() {
+                    let count = process::signalfd_count(interest).min(b.remaining / 128);
+                    if let Some(page) = b.pending(root, count * 128, true) {
+                        return Progress::Page(page);
+                    }
+                }
                 let mut done = 0;
                 while b.remaining >= 128 {
                     let Some(mut record) = process::signalfd_read(interest) else {
                         break;
                     };
                     if let Err(e) = b.copy(false, &mut record) {
-                        return Some(if done == 0 { Err(e) } else { Ok(done) });
+                        return Progress::Ready(if done == 0 { Err(e) } else { Ok(done) });
                     }
                     done += 128;
                 }
                 if done != 0 {
-                    return Some(Ok(done));
+                    return Progress::Ready(Ok(done));
                 }
             }
         }
         if self.open.flags.get() & O_NONBLOCK != 0 {
-            return Some(Err(11));
+            return Progress::Ready(Err(11));
         }
         if process::interruptible() {
-            return Some(Err(4));
+            return Progress::Ready(Err(4));
         }
         if matches!(w.kind, Kind::Signal(_)) {
             process::signalfd_wait(true)
@@ -269,6 +285,6 @@ impl Io {
         if let Some(at) = deadline {
             schedule::alarm(at, None)
         }
-        None
+        Progress::Wait
     }
 }

@@ -82,6 +82,14 @@ impl Buffers {
         })
     }
 
+    pub fn spans(&self) -> &[(u64, usize)] {
+        if self.parts.is_empty() {
+            core::slice::from_ref(&self.single)
+        } else {
+            &self.parts[self.current..]
+        }
+    }
+
     // Only probe the prefix the endpoint can transfer now. Importing an
     // iovec doesn't imply reading any of the pages named by that iovec.
     pub fn pending(
@@ -94,12 +102,7 @@ impl Buffers {
             return None;
         }
         let mut left = count.min(self.remaining);
-        let parts = if self.parts.is_empty() {
-            core::slice::from_ref(&self.single)
-        } else {
-            &self.parts[self.current..]
-        };
-        for &(at, len) in parts {
+        for &(at, len) in self.spans() {
             let n = left.min(len);
             if let Some(source) = pending_range(root, at, n, write) {
                 return Some(source);
@@ -188,7 +191,7 @@ impl Buffers {
 }
 
 impl Files {
-    // Regular files and boot streams complete reads synchronously.
+    // Immutable files without cold buffers can complete synchronously.
     pub(super) fn readv(&mut self, args: [u64; 6]) -> ResultCode {
         let flags = self.slot(args[0] as u32)?.open.flags.get();
         if !trames_kernel::files::status::fd_can_read(flags) {

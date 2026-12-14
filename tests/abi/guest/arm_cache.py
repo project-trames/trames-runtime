@@ -76,15 +76,32 @@ def check(args, archive, image=None):
         'X': ('socket-room', 1),
         'Y': ('socket-address', 3),
         'Z': ('socket-compete', 1),
+        '0': ('event-short', 1),
+        '1': ('event-empty', 0),
+        '2': ('event-vectors', 5),
+        '3': ('event-signals', 3),
+        '4': ('event-edges', 3),
+        '5': ('event-failure', 5),
+        '6': ('event-terminal', 4),
+        '7': ('event-ppoll', 1),
+        '8': ('event-operand', 0),
+        '9': ('event-replace', 1),
+        '+': ('event-pselect', 1),
+        '-': ('event-streams', 3),
     }
     groups = ['abcdeffgh' if image else 'abcdefgh', 'j', 'aA']
     if image:
         groups += ['i', 'B', 'aC', 'kl', 'mn', 'okwpqvturs', 'oxyz']
     groups += ['DEFGIJKLMH' if image else 'DEFGILH']
     groups += ['DNOPQRSTUVWXYZ' if image else 'DNOPQTUY']
-    socket_blocks = {'N': [0], 'O': [0, 128, 256, 384], 'P': [0, 128, 255, 256],
-                     'Q': [0, 1, 128, 129, 256, 384], 'T': [], 'U': [1, 2], 'X': [0],
-                     'Y': [0, 1, 256]}
+    groups += ['D0123456789+-' if image else 'D01234']
+    expected_blocks = {
+        'N': [0], 'O': [0, 128, 256, 384], 'P': [0, 128, 255, 256],
+        'Q': [0, 1, 128, 129, 256, 384], 'T': [], 'U': [1, 2], 'X': [0],
+        'Y': [0, 1, 256], '0': [0], '1': [], '2': [0, 2, 128, 256, 384],
+        '3': [0, 1, 384], '4': [0, 1, 2], '7': [0], '8': [], '+': [0],
+        '-': [0, 128, 256],
+    }
     for group in groups:
         with tempfile.TemporaryDirectory() as d:
             folder = Path(d)
@@ -101,31 +118,35 @@ def check(args, archive, image=None):
                     continue
                 mode = '--store'
                 audit = None
-                if k in 'yzEL' or k in socket_blocks:
+                if k in 'yzEL' or k in expected_blocks:
                     mode, audit = '--store-audit', []
-                if k in 'KRSW':
+                if k == '6':
+                    mode = '--tty-store'
+                if k in 'KRSW5':
                     mode = '--store-fail-read'
-                if k in 'wCJMVZ':
+                if k in 'wCJMVZ9':
                     mode = '--store-delay'
                 if k == 'f':
                     mode = '--store-early' if group[i-1] == k else '--store-delay'
                     label += mode
                 print('running', label, flush=True)
-                ram = bundle(image, archive, ['/bin/probe', k], b'')
+                stdin, stdout = (b'ok\n', b'C' + bytes(4091)) if k == '-' else (b'', b'')
+                ram = bundle(image, archive, ['/bin/probe', k], stdin)
                 limit = 8192 if k == 'i' else (12 if 'x' in group else 8) << 20
                 store = (folder / 'disk', str(limit))
                 directory = []
-                result = run(args.runner, folder / 'image.ram', ram, b'', 0x4d350000, store, mode,
-                             directory=directory, reads=audit)
-                lookups = 0 if k in 'aijmoBD' or k == 'k' and i == 0 else (
+                result = run(args.runner, folder / 'image.ram', ram, stdout, 0x4d350000, store, mode,
+                             directory=directory, reads=audit,
+                             terminal=(b'ok\r\x04', b'ok\r\nC' + bytes(2045)) if k == '6' else None)
+                lookups = 0 if k in 'aijmoBD8' or k == 'k' and i == 0 else (
                     4 if k in 'yz' else 3 if k in 'vA' else 2 if k in 'dfgpqsuwxCFH' else 1)
                 # Bash checks the link count of its working directory.
                 if directory != [lookups, 0, int(k in 'pquvyz')]:
                     raise ValueError(f'{label} unexpected namespace requests {directory}')
                 if k == 'E' and sorted(audit) != [(0, block * 8192) for block in (0, 128, 256, 384, 511)]:
                     raise ValueError(f'unexpected sparse offsets {audit}')
-                if k in socket_blocks and sorted(audit) != [(0, b * 8192) for b in socket_blocks[k]]:
-                    raise ValueError(f'{label} unexpected socket reads {audit}')
+                if k in expected_blocks and sorted(audit) != [(0, b * 8192) for b in expected_blocks[k]]:
+                    raise ValueError(f'{label} unexpected block reads {audit}')
                 if k == 'L' and audit:
                     raise ValueError(f'protected mapping read {audit}')
                 if k in 'yz':
@@ -151,7 +172,7 @@ def check(args, archive, image=None):
                 # image can begin first, or finish before the other starts.
                 if k == 'v' and blocked > 2 * (small + 1) + 1:
                     raise ValueError(f'small exec starved: {result}')
-                contenders = 2 if k in 'wC' else int(k not in 'MVZ')
+                contenders = 2 if k in 'wC' else int(k not in 'MVZ9')
                 if mode == '--store-delay' and (blocked != contenders or not min(progress, idle, stale)):
                     raise ValueError(f'no concurrent progress: {result}')
                 if mode == '--store-early' and not early:

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! ppoll and pselect6 keep the original descriptor numbers and absolute deadline.
 //! A watch retains readiness sources without postponing EOF or EPIPE.
-use super::{event::Sources, *};
+use super::{event::Sources, wait::Progress, *};
 use crate::{irq, time};
 use alloc::vec::Vec;
 
@@ -93,14 +93,52 @@ fn sets(a: [u64; 6]) -> Result<(Output, Vec<Item>), u32> {
     Ok((Output::Sets(out), items))
 }
 
+// poll and epoll temporarily replace the issuing task's mask. A page
+// completion may run with another task active, so it only latches errors.
+pub(super) struct WaitMask {
+    requested: Option<u64>,
+    saved: Option<u64>,
+    error: Option<u32>,
+}
+impl WaitMask {
+    pub fn new(requested: Option<u64>) -> Self {
+        Self {
+            requested,
+            saved: None,
+            error: None,
+        }
+    }
+    pub fn fail(&mut self, error: u32) {
+        self.error = Some(error);
+    }
+    pub fn begin(&mut self) -> Result<(), u32> {
+        if let Some(e) = self.error.take() {
+            return Err(e);
+        }
+        if let Some(mask) = self.requested.take() {
+            self.saved = Some(process::poll_mask(mask));
+        }
+        Ok(())
+    }
+    pub fn finish(&mut self, result: ResultCode) -> ResultCode {
+        if let Some(saved) = self.saved.take() {
+            if result == Err(4) {
+                process::restore_on_return(saved);
+            } else {
+                process::poll_mask(saved);
+            }
+        }
+        result
+    }
+}
+
 pub(super) struct Poll {
     output: Output,
     sources: Sources,
     items: Vec<Item>,
     deadline: Option<u64>,
     timeout: u64,
-    mask: Option<u64>,
-    saved: Option<u64>,
+    pub mask: WaitMask,
 }
 impl Poll {
     pub fn new(n: u32, a: [u64; 6]) -> Result<Self, u32> {
@@ -150,27 +188,22 @@ impl Poll {
             items,
             deadline,
             timeout,
-            mask,
-            saved: None,
+            mask: WaitMask::new(mask),
         })
     }
-    pub fn progress(&mut self, files: &Files, bit: u16) -> Option<ResultCode> {
+    pub fn progress(&mut self, files: &Files, bit: u16) -> Progress {
+        self.sources.clear(files, bit);
+        if let Err(e) = self.mask.begin() {
+            return Progress::Ready(self.mask.finish(Err(e)));
+        }
         if matches!(self.output, Output::Sets(_))
             && self
                 .items
                 .iter()
                 .any(|item| !files.table.contains_key(&(item.fd as u32)))
         {
-            self.sources.clear(files, bit);
-            if let Some(saved) = self.saved {
-                process::poll_mask(saved);
-            }
-            return Some(Err(9));
+            return Progress::Ready(self.mask.finish(Err(9)));
         }
-        if let Some(mask) = self.mask.take() {
-            self.saved = Some(process::poll_mask(mask))
-        }
-        self.sources.clear(files, bit);
         let eof = memory::eof();
         let mut ready = 0;
         for item in &mut self.items {
@@ -188,13 +221,30 @@ impl Poll {
             // Empty sets can still wait for a signal from a sibling
             // thread. A shared VM does not need a child process to wake.
             self.sources.subscribe(files, bit, self.deadline);
-            return None;
+            return Progress::Wait;
         }
-        if let Some(mask) = self.saved {
-            if interrupted {
-                process::restore_on_return(mask)
-            } else {
-                process::poll_mask(mask);
+        // Input was imported at entry. A peer may have replaced the
+        // output pages during a wait for readiness.
+        if memory::has_cold() {
+            let pending = |at, n| vectors::pending_range(&files.root, at, n, true);
+            if !interrupted {
+                let page = match self.output {
+                    Output::Array(base) => {
+                        (0..self.items.len()).find_map(|i| pending(base + i as u64 * 8 + 6, 2))
+                    }
+                    Output::Sets(out) => out
+                        .into_iter()
+                        .filter(|&at| at != 0)
+                        .find_map(|at| pending(at, 8)),
+                };
+                if let Some(page) = page {
+                    return Progress::Page(page);
+                }
+            }
+            if self.timeout != 0 {
+                if let Some(page) = pending(self.timeout, 16) {
+                    return Progress::Page(page);
+                }
             }
         }
         if let Some(at) = self.deadline {
@@ -207,10 +257,12 @@ impl Poll {
             bytes[8..].copy_from_slice(&((ticks % hz) * 1_000_000_000 / hz).to_le_bytes());
             let _ = memory::store(self.timeout, &bytes);
         }
-        if interrupted {
-            return Some(Err(4));
-        }
-        Some(self.publish(ready))
+        let result = if interrupted {
+            Err(4)
+        } else {
+            self.publish(ready)
+        };
+        Progress::Ready(self.mask.finish(result))
     }
 
     fn publish(&self, ready: u64) -> ResultCode {

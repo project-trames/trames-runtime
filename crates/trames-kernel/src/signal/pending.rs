@@ -185,6 +185,20 @@ impl<S> PendingQueue<S> {
         let sig = self.next(mask)?;
         Some((sig, self.remove(&sig)?))
     }
+    /// Number of records readable by signalfd, including repeated deliveries
+    /// of the same signal. Never scan individual queued payloads.
+    pub fn matching_count(&self, mask: u64) -> usize {
+        if self.bits & mask == 0 {
+            return 0;
+        }
+        if self.bits & !mask == 0 {
+            return self.count;
+        }
+        self.queues
+            .iter()
+            .filter_map(|(&sig, q)| (mask & (1u64 << (sig - 1)) != 0).then_some(q.len()))
+            .sum()
+    }
     pub fn next(&self, mask: u64) -> Option<u32> {
         select(self.bits() & mask)
     }
@@ -272,6 +286,10 @@ mod tests {
         assert_eq!(q.push(34, info(9999)), Err(11));
         q.push(9, info(1)).unwrap();
         q.push(9, info(2)).unwrap();
+        assert_eq!(q.matching_count(0), 0);
+        assert_eq!(q.matching_count(1 << 8), 1);
+        assert_eq!(q.matching_count(1 << 33), 4096);
+        assert_eq!(q.matching_count(u64::MAX), 4097);
         assert_eq!(q.remove(&9).unwrap().sender, 1);
         assert!(!q.contains_key(&9));
         for i in 0..4096 {
