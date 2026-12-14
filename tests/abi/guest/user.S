@@ -130,6 +130,55 @@ handoff:
     jne fail
     cmp rdx, 18
     jne fail
+    mov edi, 0x1a0010
+    xor r10d, r10d
+    cmp qword ptr fs:[0], 1
+    jne wake
+    // A mismatched word must never publish a waiter.
+    mov esi, 128
+    mov edx, 1
+    mov eax, 202
+    syscall
+    cmp rax, -11
+    jne fail
+    xor edx, edx
+    mov eax, 202
+    syscall
+    test rax, rax
+    jne fail
+    cmp dword ptr [rdi], 1
+    jne fail
+    cmp qword ptr fs:[0], 1
+    jne fail
+    jmp verify
+wake:
+    // Yield while the peer is asleep. Only an exact wake may resume it.
+    mov eax, 24
+    syscall
+    test rax, rax
+    jne fail
+    mov esi, 129
+    mov edx, 1
+    add edi, 4
+    mov eax, 202
+    syscall
+    test rax, rax
+    jne fail
+    sub edi, 4
+    mov dword ptr [rdi], 1
+    mov eax, 202
+    syscall
+    cmp rax, 1
+    jne fail
+    mov eax, 202
+    syscall
+    test rax, rax
+    jne fail
+    mov eax, 24
+    syscall
+    cmp qword ptr fs:[0], 2
+    jne fail
+verify:
     // Compare defined baseline state through XMM15. Both areas began
     // zero-filled. PUSHFQ only used the tail outside the compared region.
     fxsave64 [rsp - 512]

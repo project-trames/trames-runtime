@@ -4,7 +4,6 @@
 #![no_main]
 
 use core::{
-    alloc::{GlobalAlloc, Layout},
     arch::{asm, global_asm},
     panic::PanicInfo,
 };
@@ -14,6 +13,10 @@ use trames_execution::{
 };
 use trames_kernel::sync::guest::{Preemption, SpinLock};
 
+extern crate alloc;
+#[path = "../../tests/abi/kernel-link/src/arena.rs"]
+mod arena;
+mod futex;
 mod schedule;
 use schedule::Action;
 
@@ -75,6 +78,13 @@ extern "C" fn dispatch(frame: &mut Frame) -> Action {
             nested_fault();
             frame.rax = 0;
             return Action::Yield;
+        }
+        202 => {
+            let resident = *PAGE.try_lock(&PREEMPT, 0).unwrap() == Residency::RESIDENT;
+            if resident {
+                return futex::dispatch(entry.args, frame);
+            }
+            (-14i64) as u64
         }
         60 => {
             let resident = *PAGE.try_lock(&PREEMPT, 0).unwrap() == Residency::RESIDENT;
@@ -138,18 +148,4 @@ fn finish(code: u32) -> ! {
 #[panic_handler]
 fn panic(_: &PanicInfo<'_>) -> ! {
     finish(0xbad4)
-}
-
-// No dynamic allocations are permitted during the fixed-memory probe.
-struct NoHeap;
-#[global_allocator]
-static HEAP: NoHeap = NoHeap;
-// SAFETY: no allocation ever succeeds.
-unsafe impl GlobalAlloc for NoHeap {
-    unsafe fn alloc(&self, _: Layout) -> *mut u8 {
-        core::ptr::null_mut()
-    }
-    unsafe fn dealloc(&self, _: *mut u8, _: Layout) {
-        finish(0xbad5)
-    }
 }

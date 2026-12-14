@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Two threads of one address space, one CPU. A scheduling decision is
 //! consumed only after dispatch returns and its stack has unwound.
-use super::{finish, Frame, PREEMPT};
+use super::{arena, finish, futex, Frame, PREEMPT};
 use core::{
     arch::asm,
     mem::MaybeUninit,
@@ -27,6 +27,7 @@ pub enum Action {
     Return = 0,
     Yield = 1,
     Exit = 2,
+    Park = 3,
 }
 
 struct Context {
@@ -73,19 +74,29 @@ extern "C" fn switch_task(
     _image: *mut MaybeUninit<X86_64FpState>,
 ) {
     assert!(action != Action::Return && !PREEMPT.disabled());
+    if futex::peer_blocked() {
+        // The only runnable task may yield, but cannot resume the waiter.
+        assert!(action == Action::Yield);
+        return;
+    }
     let other = {
         let mut peer = PEER.try_lock(&PREEMPT, 0).unwrap();
         core::mem::replace(&mut *peer, Peer::Exited)
     };
-    let next = match other {
+    let mut next = match other {
         Peer::New => Context::second(),
         Peer::Saved(saved) => saved,
-        Peer::Exited if action == Action::Exit => finish(0x4d340001),
+        Peer::Exited if action == Action::Exit => {
+            assert!(futex::idle() && !arena::UNDER_GATE.load(Relaxed) && arena::remaining() != 0);
+            finish(0x4d340001)
+        }
+        Peer::Exited if action == Action::Park => finish(0xbad6),
         Peer::Exited => return,
     };
+    futex::resume(next.tid, &mut next.frame);
     let tid = CURRENT.load(Relaxed);
     let queue = [(next.tid, 1), (tid, 1)];
-    let count = if action == Action::Exit { 1 } else { 2 };
+    let count = if action == Action::Yield { 2 } else { 1 };
     let mut slot = [(0, 0)];
     assert!(assign_into(queue[..count].iter().copied(), 1, &mut slot) == [(next.tid, 0)]);
     assert!(next.tid != tid && next.frame.cs == 35 && next.frame.ss == 27);
@@ -116,7 +127,7 @@ extern "C" fn switch_task(
         }
     }
     *frame = next.frame;
-    if action == Action::Yield {
+    if action != Action::Exit {
         *PEER.try_lock(&PREEMPT, 0).unwrap() = Peer::Saved(saved);
     }
     CURRENT.store(next.tid, Relaxed);
