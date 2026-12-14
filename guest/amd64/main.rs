@@ -230,6 +230,12 @@ extern "C" fn page_fault(address: u64, error: u64) {
     if access.is_some_and(|a| anonymous::admit(address, a, Some(error & 1 != 0))) {
         return;
     }
+    // A denied user access may be retried here after migration. Both
+    // processors must leave the VM even on failure. No kernel object is
+    // borrowed at CPL3. Keep the original hardware error for the runner.
+    if error & 4 != 0 && smp::enabled() {
+        shutdown(0xbad20000 | error as u32)
+    }
     // The only permitted supervisor fault is the nested-entry test.
     let base = address & !4095;
     if error != 0 || base != 0x1b0000 || !image::probe() {

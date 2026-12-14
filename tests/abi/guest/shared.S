@@ -88,6 +88,10 @@ verify:
     lea rsi, [r13 + 4096]
     mov edx, 1
     mov eax, 10
+    cmp dword ptr [rip + deny], 2
+    jne 1f
+    mov eax, 11
+1:
     syscall
     test rax, rax
     jne fail
@@ -194,6 +198,20 @@ fill:
     cmp rsi, r15
     jb fill
     mov [rip + done], r14d
+    cmp dword ptr [rip + deny], 0
+    je read_only
+    // Both probes first cache a writable translation, then wait until
+    // the owner's mprotect or munmap has actually returned.
+1:
+    cmp [rip + protected], r14d
+    jne 1b
+    cmp dword ptr [rip + deny], 1
+    jne 2f
+    mov dword ptr [r12], 77
+    jmp fail
+2:
+    mov eax, [r12]
+    jmp fail
 read_only:
     cmp [r12 + 8], r14d
     jne fail
@@ -230,6 +248,7 @@ fail:
 .ascii "M5shared"
 pages: .long 64
 rounds: .long 32
+deny: .long 0
 .bss
 .balign 64
 tid: .zero 4

@@ -32,6 +32,17 @@ def check(runner, path, pages, rounds):
           flush=True)
 
 
+def reject(runner, path, error):
+    result = subprocess.run([runner, path], capture_output=True, text=True, timeout=8)
+    output = result.stdout
+    expected = ['0x4d350100', f'{0xbad20000 | error:#x}']
+    if (result.returncode != 1 or re.findall(r'result=(0x\w+)', output) != expected
+            or re.findall(r'^REMOTE (.*)$', output, re.M) != ['1 1 0 1']
+            or re.findall(r'^SHARED (.*)$', output, re.M) != ['2 2 3 2']):
+        raise ValueError(f'unexpected denial: {result.returncode} {output[-800:]} {result.stderr[-300:]}')
+    print('denied', error, flush=True)
+
+
 def exercise(runner, source):
     ram = bytearray(source.read_bytes())
     token = b'M5shared' + struct.pack('<II', 64, 32)
@@ -46,6 +57,10 @@ def exercise(runner, source):
             struct.pack_into('<II', ram, offset, pages, rounds)
             path.write_bytes(ram)
             check(runner, path, pages, rounds)
+        for selector, error in [(1, 7), (2, 4)]:
+            struct.pack_into('<III', ram, offset, 1, 1, selector)
+            path.write_bytes(ram)
+            reject(runner, path, error)
 
 
 if __name__ == '__main__':
