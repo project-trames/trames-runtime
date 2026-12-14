@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The secondary executes one borrowed task at a time. Only the boot
-//! CPU mutates the run queue, anonymous mappings and blocking objects.
+//! CPU edits mappings, mutates the run queue and owns blocking objects.
 use super::{anonymous, finish, schedule, PREEMPT};
 use core::{
     arch::asm,
     sync::atomic::{
-        AtomicBool, AtomicU32,
+        AtomicBool, AtomicU32, AtomicU64,
         Ordering::{Acquire, Relaxed, Release},
     },
 };
@@ -120,6 +120,11 @@ extern "C" fn start_cpu(cpu: usize) {
     let id = unsafe { (0x5020 as *const u32).read_volatile() } & 0xff00_0000;
     CPUS[cpu].apic.store(id, Relaxed);
     if cpu == 0 {
+        BOOT_APIC.store(id, Relaxed);
+    } else {
+        PEER_APIC.store(id, Relaxed);
+    }
+    if cpu == 0 {
         for i in 0..n {
             advance(cpu, 2 * i);
             kick(cpu);
@@ -147,6 +152,17 @@ pub fn shutdown() {
                 super::quantum::halt();
             }
         }
+        // SAFETY: after the last task handoff both counters are stable.
+        unsafe {
+            (0xa1c0 as *mut [u64; 6]).write_volatile([
+                LOCAL_FAULTS.load(Relaxed),
+                BATCHES.load(Relaxed),
+                INVALIDATED.load(Relaxed),
+                PROMOTIONS.load(Relaxed),
+                RETRIES[0].load(Relaxed),
+                RETRIES[1].load(Relaxed),
+            ]);
+        }
         submit(Request::Stop);
         report(0, n);
     }
@@ -166,8 +182,8 @@ enum Request {
     Stop,
 }
 
-// One owner of the page tables, one remote reader. Only one transaction
-// can be outstanding. The lock never spans an IPI, page access or halt.
+// The boot CPU hands one request to the secondary at a time. Live
+// invalidations have independent interrupt slots, never this lock.
 static REQUEST: SpinLock<Option<Request>> = SpinLock::new(None);
 
 fn submit(request: Request) {
@@ -178,6 +194,75 @@ fn submit(request: Request) {
     kick(0);
 }
 
+// One outstanding range per direction. Unlike REQUEST, each handler also
+// runs while the other CPU executes user code, or just entered idle.
+// Its assembly handler consumes the packed interval and releases zero
+// after INVLPG, then sends an interrupt to close the check/sleep gap.
+#[no_mangle]
+static SHOOT: AtomicU64 = AtomicU64::new(0);
+#[no_mangle]
+static BOOT_APIC: AtomicU32 = AtomicU32::new(0);
+#[no_mangle]
+static PEER_APIC: AtomicU32 = AtomicU32::new(0);
+#[no_mangle]
+static PROMOTE: AtomicU64 = AtomicU64::new(0);
+static PROMOTIONS: AtomicU64 = AtomicU64::new(0);
+static BATCHES: AtomicU64 = AtomicU64::new(0);
+static INVALIDATED: AtomicU64 = AtomicU64::new(0);
+static LOCAL_FAULTS: AtomicU64 = AtomicU64::new(0);
+static RETRIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub fn sharing() -> bool {
+    !returned()
+}
+
+pub fn retry_fill(address: u64) {
+    let remote = secondary();
+    if sharing() {
+        rendezvous(remote, address, 1);
+        let count = &RETRIES[remote as usize];
+        count.store(count.load(Relaxed) + 1, Relaxed);
+    }
+}
+
+pub fn shootdown(base: u64, pages: usize) {
+    if !sharing() {
+        // Before the next user loan the secondary reloads CR3.
+        return;
+    }
+    let remote = secondary();
+    rendezvous(remote, base, pages);
+    if remote {
+        PROMOTIONS.store(PROMOTIONS.load(Relaxed) + 1, Relaxed);
+        return;
+    }
+    BATCHES.store(BATCHES.load(Relaxed) + 1, Relaxed);
+    INVALIDATED.store(INVALIDATED.load(Relaxed) + pages as u64, Relaxed);
+}
+
+fn rendezvous(remote: bool, base: u64, pages: usize) {
+    let (word, pin, vector) = if remote {
+        assert!(pages == 1);
+        (&PROMOTE, &SECONDARY, 69)
+    } else {
+        (&SHOOT, &PREEMPT, 67)
+    };
+    assert!(!pin.disabled() && word.load(Relaxed) == 0);
+    let end = base + 4096 * pages as u64;
+    assert!(base < end && end <= 0x400000);
+    word.store((end << 32) | base, Release);
+    interrupt(remote as usize, vector);
+    while word.load(Acquire) != 0 {
+        // SAFETY: IF masked, no guard. The timer gate records a deferred
+        // event consumed on return from the enclosing fault/syscall.
+        unsafe { asm!("sti", "hlt", "cli", options(nostack)) }
+    }
+}
+
+pub fn local_fault() {
+    LOCAL_FAULTS.store(LOCAL_FAULTS.load(Relaxed) + 1, Relaxed);
+}
+
 pub fn invalidate(base: u64, pages: usize) {
     submit(Request::Invalidate { base, pages });
     wait(0);
@@ -186,7 +271,7 @@ pub fn invalidate(base: u64, pages: usize) {
 // One outstanding loan. The boot CPU owns its key until acquire of
 // RETURNED. No completion can cross the next publication of Request::Run.
 static STOPPING: AtomicBool = AtomicBool::new(false);
-static RETURNED: AtomicBool = AtomicBool::new(false);
+static RETURNED: AtomicBool = AtomicBool::new(true);
 static STARTS: AtomicU32 = AtomicU32::new(0);
 static CALLS: AtomicU32 = AtomicU32::new(0);
 static FAULTS: AtomicU32 = AtomicU32::new(0);
@@ -235,14 +320,14 @@ pub fn service() -> schedule::Key {
                     continue;
                 }
                 if STARTS.load(Relaxed) == 0 {
-                    // SAFETY: switch to the pinned low 2 MiB only. The
-                    // non-PCID CR3 write flushes all earlier translations,
-                    // including any loans used by the boot test.
+                    // SAFETY: the supervisor test has finished.
                     unsafe {
                         (0xa180 as *mut [u64; 3]).write_volatile([reads, batches, invalidated]);
-                        asm!("mov cr3, {}", in(reg) 0xb000u64, options(nostack, preserves_flags));
                     }
                 }
+                // SAFETY: no global user entries and no PCID. Discard any
+                // translations left over from earlier tasks before reentry.
+                unsafe { asm!("mov cr3, {}", in(reg) 0x1000u64, options(nostack, preserves_flags)) }
                 STARTS.store(STARTS.load(Relaxed) + 1, Relaxed);
                 return key;
             }

@@ -5,6 +5,10 @@ use core::{
     arch::asm,
     cell::{RefCell, RefMut},
     ops::Range,
+    sync::atomic::{
+        AtomicU16, AtomicU64,
+        Ordering::{AcqRel, Acquire, Relaxed, Release},
+    },
 };
 use trames_execution::{
     elf::PAGE_SIZE,
@@ -23,53 +27,113 @@ const TABLE: u64 = 0x7000;
 const ZERO: u64 = 0x8000;
 const NX: u64 = 1 << 63;
 
-#[derive(Clone, Copy)]
-struct Page {
-    rights: Option<Permissions>,
-    state: Residency,
-    frame: u64,
+// A leaf, including a non-present one, carries the software rights in
+// bits 9..11. A single CAS therefore validates permission and residency
+// together. A PROT_NONE leaf retains its frame but is not accessible.
+const FRAME: u64 = 0x3ff000;
+
+fn leaf(index: usize) -> &'static AtomicU64 {
+    // SAFETY: aligned, resident supervisor RW table. Hardware sets A/D
+    // concurrently. All software transitions compare the full old word.
+    unsafe { AtomicU64::from_ptr((TABLE as *mut u64).add(index)) }
 }
 
-impl Page {
-    const EMPTY: Self = Self {
-        rights: None,
-        state: Residency::ABSENT,
-        frame: 0,
-    };
+fn permissions(word: u64) -> Permissions {
+    Permissions {
+        read: word & 512 != 0,
+        write: word & 1024 != 0,
+        execute: word & 2048 != 0,
+    }
+}
 
-    fn leaf(self) -> u64 {
-        let Some(rights) = self.rights else { return 0 };
-        if !self.state.present() || !rights.read {
-            return 0;
+fn residency(frame: u64) -> Residency {
+    match frame {
+        0 => Residency::ABSENT,
+        ZERO => Residency::ZERO,
+        _ => Residency::RESIDENT,
+    }
+}
+
+fn encode(rights: Permissions, frame: u64) -> u64 {
+    let state = residency(frame);
+    let word = (rights.bits() << 9) | frame;
+    if !state.present() || !rights.read {
+        return word;
+    }
+    let rights = rights.admitted(state.write_ready());
+    word | 5 | if rights.write { 2 } else { 0 } | if rights.execute { 0 } else { NX }
+}
+
+// A tagged free list retains LIFO reuse and avoids holding a lock during
+// page zeroing. Links live outside the frames and can safely be observed
+// by a contender even after another CPU popped the same index.
+const EMPTY: u16 = COUNT as u16;
+const FRESH: u16 = 1 << 15;
+static HEAD: AtomicU64 = AtomicU64::new(FRESH as u64);
+static LINKS: [AtomicU16; COUNT] = [const { AtomicU16::new(EMPTY) }; COUNT];
+
+fn advance(head: u64, next: u16) -> u64 {
+    (head & !0xffff).wrapping_add(1 << 16) | u64::from(next)
+}
+
+fn take_frame() -> Option<u64> {
+    let mut head = HEAD.load(Acquire);
+    loop {
+        let token = head as u16;
+        let index = token & !FRESH;
+        if index == EMPTY {
+            return None;
         }
-        let rights = rights.admitted(self.state.write_ready());
-        self.frame | 5 | if rights.write { 2 } else { 0 } | if rights.execute { 0 } else { NX }
+        let next = if token & FRESH != 0 {
+            FRESH | (index + 1)
+        } else {
+            LINKS[index as usize].load(Relaxed)
+        };
+        match HEAD.compare_exchange(head, advance(head, next), AcqRel, Acquire) {
+            Ok(_) => {
+                let frame = BASE + u64::from(index) * PAGE_SIZE;
+                if token & FRESH == 0 {
+                    // SAFETY: exclusively claimed and no stale translation
+                    // survives publication to HEAD. Only use the direct map.
+                    unsafe { ((END + frame - BASE) as *mut u8).write_bytes(0, PAGE_SIZE as usize) };
+                }
+                return Some(frame);
+            }
+            Err(actual) => head = actual,
+        }
+    }
+}
+
+fn release(frame: u64) {
+    let index = ((frame - BASE) / PAGE_SIZE) as usize;
+    let mut head = HEAD.load(Relaxed);
+    loop {
+        LINKS[index].store(head as u16, Relaxed);
+        match HEAD.compare_exchange(head, advance(head, index as u16), Release, Relaxed) {
+            Ok(_) => return,
+            Err(actual) => head = actual,
+        }
     }
 }
 
 struct Space {
-    pages: [Page; COUNT],
-    fresh: usize,
-    recycled: [u64; COUNT],
-    available: usize,
-    // The boot CPU owns the pool and all PTE writes. The peer can hold
-    // translations only in the one explicitly lent contiguous interval.
-    peer: Option<Range<usize>>,
-    invalidate: bool,
+    mapped: [bool; COUNT],
+    retired: [u64; COUNT],
     retiring: usize,
+    // Boot-only translation exercise, before any user thread runs.
+    peer: Option<Range<usize>>,
+    invalidate: Option<Range<usize>>,
 }
 struct Local(RefCell<Space>);
-// SAFETY: only the boot vCPU enters this object. The peer reads published
-// user pages and invalidates its own TLB without entering the allocator.
+// SAFETY: the boot vCPU alone edits VMAs and retires frames. First touch
+// on either CPU uses only the atomic leaf and free list.
 unsafe impl Sync for Local {}
 static SPACE: Local = Local(RefCell::new(Space {
-    pages: [Page::EMPTY; COUNT],
-    fresh: 0,
-    recycled: [0; COUNT],
-    available: 0,
-    peer: None,
-    invalidate: false,
+    mapped: [false; COUNT],
+    retired: [0; COUNT],
     retiring: 0,
+    peer: None,
+    invalidate: None,
 }));
 
 pub fn init() {
@@ -116,12 +180,10 @@ fn prepare_pool() {
     }
 }
 
-fn publish(index: usize, leaf: u64) {
+fn flush(index: usize) {
     let address = BASE + index as u64 * PAGE_SIZE;
-    // SAFETY: the boot CPU is the only PTE writer. Local invalidation
-    // precedes remote notification. Retired frames are still unavailable.
+    // SAFETY: CPL0, no PCID. Each caller invalidates its own translation.
     unsafe {
-        (TABLE as *mut u64).add(index).write_volatile(leaf);
         asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags));
     }
 }
@@ -134,34 +196,39 @@ fn start(address: u64, len: u64) -> Option<usize> {
 }
 
 impl Space {
-    fn take_frame(&mut self) -> u64 {
-        if self.available == 0 {
-            // At most one frame per slot. A full pool implies all slots
-            // already have private storage, so a new claim cannot occur.
-            assert!(self.fresh < COUNT);
-            let frame = BASE + self.fresh as u64 * PAGE_SIZE;
-            self.fresh += 1;
-            return frame;
+    fn changed(&mut self, index: usize, old: u64, next: u64) {
+        if old & 1 != 0 {
+            flush(index);
+            self.invalidate.get_or_insert(index..index + 1).end = index + 1;
         }
-        self.available -= 1;
-        let frame = self.recycled[self.available];
-        // SAFETY: the old leaf was invalidated before recycling. This
-        // pinned supervisor alias is the sole access until publication.
-        unsafe { ((END + frame - BASE) as *mut u8).write_bytes(0, PAGE_SIZE as usize) };
-        frame
+        let frame = old & FRAME;
+        if residency(frame).owns_rss() && next & FRAME != frame {
+            self.retired[self.retiring] = frame;
+            self.retiring += 1;
+        }
     }
 
-    fn replace(&mut self, index: usize, page: Page) {
-        let old = core::mem::replace(&mut self.pages[index], page);
-        if old.leaf() != page.leaf() {
-            if old.leaf() != 0 && self.peer.as_ref().is_some_and(|r| r.contains(&index)) {
-                self.invalidate = true;
+    fn replace(&mut self, index: usize, edit: AnonymousEdit) {
+        let slot = leaf(index);
+        let mut old = slot.load(Acquire);
+        loop {
+            let frame = old & FRAME;
+            let next = match edit {
+                AnonymousEdit::Unmap => 0,
+                AnonymousEdit::Protect(rights) => encode(rights, frame),
+                AnonymousEdit::Discard => encode(permissions(old), 0),
+            };
+            // Ignore hardware A/D only when deciding if anything changed.
+            if old & !0x60 == next {
+                return;
             }
-            publish(index, page.leaf());
-        }
-        if old.state.owns_rss() && !page.state.owns_rss() {
-            self.recycled[self.available + self.retiring] = old.frame;
-            self.retiring += 1;
+            match slot.compare_exchange(old, next, AcqRel, Acquire) {
+                Ok(_) => {
+                    self.changed(index, old, next);
+                    return;
+                }
+                Err(actual) => old = actual,
+            }
         }
     }
 
@@ -177,7 +244,7 @@ impl Space {
             return Err(12);
         }
         let count = (req.len / PAGE_SIZE) as usize;
-        let free = |i: usize| self.pages[i..i + count].iter().all(|p| p.rights.is_none());
+        let free = |i: usize| self.mapped[i..i + count].iter().all(|p| !p);
         let first = if req.fixed {
             let i = start(args[0], req.len).ok_or(12u32)?;
             if req.flags & 0x100000 != 0 && !free(i) {
@@ -192,24 +259,22 @@ impl Space {
         } else {
             let mut run = 0;
             let last = self
-                .pages
+                .mapped
                 .iter()
                 .position(|p| {
-                    run = if p.rights.is_some() { 0 } else { run + 1 };
+                    run = if *p { 0 } else { run + 1 };
                     run == count
                 })
                 .ok_or(12u32)?;
             last + 1 - count
         };
-        let rights = Some(X86_64Abi::permissions(args[2]));
+        let rights = X86_64Abi::permissions(args[2]);
         for i in first..first + count {
-            self.replace(
-                i,
-                Page {
-                    rights,
-                    ..Page::EMPTY
-                },
-            );
+            // Replace in one atomic step, including MAP_FIXED.
+            let next = encode(rights, 0);
+            let old = leaf(i).swap(next, AcqRel);
+            self.changed(i, old, next);
+            self.mapped[i] = true;
         }
         Ok(BASE + first as u64 * PAGE_SIZE)
     }
@@ -221,39 +286,35 @@ impl Space {
         };
         let first = start(addr, len).ok_or(12u32)?;
         let end = first + (len / PAGE_SIZE) as usize;
-        if op != AnonymousEdit::Unmap && self.pages[first..end].iter().any(|p| p.rights.is_none()) {
+        if op != AnonymousEdit::Unmap && self.mapped[first..end].iter().any(|p| !p) {
             return Err(12);
         }
         for i in first..end {
-            let old = self.pages[i];
-            let page = match op {
-                AnonymousEdit::Unmap => Page::EMPTY,
-                AnonymousEdit::Protect(rights) => Page {
-                    rights: Some(rights),
-                    ..old
-                },
-                AnonymousEdit::Discard => Page {
-                    rights: old.rights,
-                    ..Page::EMPTY
-                },
-            };
-            self.replace(i, page);
+            self.replace(i, op);
+            if op == AnonymousEdit::Unmap {
+                self.mapped[i] = false;
+            }
         }
         Ok(0)
     }
 }
 
-/// Complete a range edit before making its retired frames reusable. The
-/// peer flushes the full lease, so partial overlap also ends the lease.
+// All changes in one edit are ascending. Flush their bounding interval
+// once. Neither the VMA borrow nor a lock survives the remote rendezvous.
 fn complete(mut space: RefMut<'static, Space>) {
-    if space.invalidate {
-        let range = space.peer.take().unwrap();
-        space.invalidate = false;
+    if let Some(range) = space.invalidate.take() {
+        let test = space.peer.take();
         drop(space);
-        super::smp::invalidate(BASE + range.start as u64 * PAGE_SIZE, range.len());
+        if let Some(lease) = test {
+            super::smp::invalidate(BASE + lease.start as u64 * PAGE_SIZE, lease.len());
+        } else {
+            super::smp::shootdown(BASE + range.start as u64 * PAGE_SIZE, range.len());
+        }
         space = SPACE.0.borrow_mut();
     }
-    space.available += space.retiring;
+    for &frame in &space.retired[..space.retiring] {
+        release(frame);
+    }
     space.retiring = 0;
 }
 
@@ -261,7 +322,7 @@ pub(super) fn lend(address: u64, count: usize) {
     let first = start(address, count as u64 * PAGE_SIZE).unwrap();
     let mut space = SPACE.0.borrow_mut();
     let range = first..first + count;
-    assert!(space.peer.is_none() && space.pages[range.clone()].iter().all(|p| p.leaf() != 0));
+    assert!(space.peer.is_none() && range.clone().all(|i| leaf(i).load(Acquire) & 1 != 0));
     space.peer = Some(range);
 }
 
@@ -282,44 +343,90 @@ pub fn contains(address: u64) -> bool {
     (BASE..END).contains(&address)
 }
 
-/// Both kernel user copies and hardware faults use this admission. Never
-/// resolve protection faults except a store to the shared read-only zero page.
+/// Kernel copies and hardware faults share admission. Both processors
+/// can fill an absent leaf or promote a shared read-only zero mapping.
 pub fn admit(address: u64, access: Access, fault: Option<bool>) -> bool {
     let Some(i) = start(address, 1) else {
         return false;
     };
-    let mut space = SPACE.0.borrow_mut();
-    let mut page = space.pages[i];
-    if !page.rights.is_some_and(|p| p.allows(access)) {
-        return false;
-    }
     let write = access == Access::Write;
-    if let Some(protection) = fault {
-        // Never retry a fault on a leaf that is already admitted.
-        if protection != page.state.present()
-            || (protection && !(write && page.state == Residency::ZERO))
-        {
+    let slot = leaf(i);
+    let mut old = slot.load(Acquire);
+    loop {
+        let rights = permissions(old);
+        if !rights.allows(access) {
             return false;
         }
-    }
-    if page.state == Residency::ZERO && !write {
-        return true;
-    }
-    match page.state.admission(write) {
-        Admission::Ready => return true,
-        Admission::FirstTouch if write => {
-            page.frame = space.take_frame();
-            page.state = Residency::RESIDENT;
+        let state = residency(old & FRAME);
+        if state.admission(write) == Admission::Ready || (state == Residency::ZERO && !write) {
+            if fault.is_some() {
+                // A racing fill or permission change completed between
+                // hardware observation and entry. Retry the updated leaf.
+                if !super::smp::enabled() {
+                    return false;
+                }
+                flush(i);
+            } else if write && super::smp::sharing() {
+                // The peer can be waiting for us to invalidate a cached
+                // zero translation. A CPL0 store must not fault on that alias.
+                flush(i);
+            }
+            return true;
         }
-        Admission::FirstTouch => {
-            page.frame = ZERO;
-            page.state = Residency::ZERO;
+        let frame = if write {
+            let Some(frame) = take_frame() else {
+                // The peer may have claimed the last frame for this very
+                // leaf. Its fill runs with IF clear through publication
+                // (or release of the losing candidate). One rendezvous
+                // observes that decision without spinning on a paused CPU.
+                if slot.load(Acquire) == old {
+                    super::smp::retry_fill(BASE + i as u64 * PAGE_SIZE);
+                }
+                let actual = slot.load(Acquire);
+                if actual == old && HEAD.load(Acquire) as u16 & !FRESH == EMPTY {
+                    // The owner may still be retiring a whole range.
+                    // Its scheduler can retry after completing the edit.
+                    assert!(super::smp::secondary());
+                    return false;
+                }
+                old = actual;
+                continue;
+            };
+            frame
+        } else {
+            ZERO
+        };
+        match slot.compare_exchange(old, encode(rights, frame), AcqRel, Acquire) {
+            Ok(_) => {
+                flush(i);
+                if state == Residency::ZERO {
+                    super::smp::shootdown(BASE + i as u64 * PAGE_SIZE, 1);
+                }
+                return true;
+            }
+            Err(actual) => {
+                // The candidate was never published, so no TLB can name it.
+                if write {
+                    release(frame);
+                }
+                old = actual;
+            }
         }
-        _ => return false,
     }
-    space.replace(i, page);
-    if space.invalidate {
-        complete(space);
+}
+
+#[no_mangle]
+extern "C" fn remote_admit(address: u64, error: u64) -> u32 {
+    let access = match error {
+        4 => Access::Read,
+        6 | 7 => Access::Write,
+        20 => Access::Execute,
+        _ => return 0,
+    };
+    if admit(address, access, Some(error & 1 != 0)) {
+        super::smp::local_fault();
+        1
+    } else {
+        0
     }
-    true
 }

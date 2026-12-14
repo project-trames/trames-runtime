@@ -99,6 +99,12 @@ static int report_smp(void *ram, uint32_t peer_result) {
     }
     const uint32_t *tasks = (const uint32_t *)ram + 0xa1a0 / 4;
     printf("REMOTE %u %u %u %u\n", tasks[0], tasks[1], tasks[2], tasks[3]);
+    const uint64_t *shared = (const uint64_t *)ram + 0xa1c0 / 8;
+    printf("SHARED %llu %llu %llu %llu\n", (unsigned long long)shared[0],
+           (unsigned long long)shared[1], (unsigned long long)shared[2],
+           (unsigned long long)shared[3]);
+    printf("RETRY %llu %llu\n", (unsigned long long)shared[4],
+           (unsigned long long)shared[5]);
     const uint64_t *tlb = (const uint64_t *)ram + 0xa180 / 8;
     printf("TLB %llu %llu %llu\n", (unsigned long long)tlb[0],
            (unsigned long long)tlb[1], (unsigned long long)tlb[2]);

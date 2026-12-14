@@ -34,6 +34,9 @@ _start:
     gate 64, timer_entry, 1
     gate 65, wake_entry, 1
     gate 66, reschedule_entry, 1
+    gate 67, revoke_entry, 1
+    gate 68, acknowledged, 1
+    gate 69, promote_entry, 1
     gate 255, spurious, 1
     lidt [r12 + 130]
 .if overflow_probe
@@ -266,10 +269,44 @@ wake_entry:
 2:
     iretq
 
+// PTE revocation is independent of task ownership. Use the private IST,
+// preserve live registers, and never enter Rust or touch vector state.
+// Independent slots allow simultaneous requests with IF enabled only
+// across STI/HLT. All intervals are below 4 GiB.
+.macro invalidate request, target
+    push rax
+    push rdx
+    mov rdx, [rip + \request]
+    mov eax, edx
+    shr rdx, 32
+1:
+    invlpg [rax]
+    add rax, 4096
+    cmp rax, rdx
+    jb 1b
+    mov dword ptr [0x50b0], 0
+    // Aligned release store on amd64, after the last invalidation.
+    mov qword ptr [rip + \request], 0
+    mov eax, [rip + \target]
+    mov dword ptr [0x5310], eax
+    mov dword ptr [0x5300], 0x4000 | 68
+    pop rdx
+    pop rax
+    iretq
+.endm
+revoke_entry:
+    invalidate SHOOT, BOOT_APIC
+promote_entry:
+    invalidate PROMOTE, PEER_APIC
+acknowledged:
+    mov dword ptr [0x50b0], 0
+    iretq
+
 // A remote task became runnable, or the group is shutting down.
 reschedule_entry:
     test byte ptr [rsp + 8], 3
     jnz 3f
+    mov byte ptr gs:[256], 1
     mov dword ptr [0x50b0], 0
     iretq
 3:
@@ -311,6 +348,7 @@ timer_entry:
     iretq
 
 timer_return:
+    mov byte ptr gs:[256], 0
     enter_fp
     mov eax, yield_action // Yield. Rescheduling IPIs do not consume a timer.
     cmp byte ptr gs:[32], 0
@@ -348,6 +386,15 @@ syscall_entry:
     xor esi, esi
 .endif
     call dispatch
+    cmp byte ptr gs:[256], 0
+    je 4f
+    mov byte ptr gs:[256], 0
+    test eax, eax
+    jnz 4f
+    cmp byte ptr gs:[32], 0
+    jne 4f
+    mov eax, yield_action
+4:
     cmp byte ptr gs:[32], 0
     je 2f
     mov byte ptr gs:[32], 0
@@ -392,14 +439,13 @@ secondary_idle:
 
 page_entry:
     // Hardware aligns RSP and pushes SS:RSP, flags, CS:RIP and error.
-    // Only the boot CPU owns mutable mappings. A fault from the secondary
-    // user window moves the exact instruction to that CPU for retry.
+    // Both CPUs can fill anonymous leaves in the shared address space.
+    // Only the boot CPU can edit permissions and recycle backing.
     test byte ptr [rsp + 16], 3
     jz 1f
     swapgs
     cmp qword ptr gs:[56], 0
     jne remote_fault
-    swapgs
     jmp 2f
 1:
     cmp qword ptr gs:[56], 0
@@ -416,14 +462,45 @@ page_entry:
     add rsp, 8
     restore
     add rsp, 8
+    test byte ptr [rsp + 8], 3
+    jz 3f
+    cmp byte ptr gs:[32], 0
+    jne 4f
+    cmp byte ptr gs:[256], 0
+    jne 4f
+    swapgs
+3:
     iretq
+4:
+    // An IPI wait may have let a timer or a task return through.
+    save
+    jmp timer_return
 
 remote_fault:
     cld
+    push qword ptr [rsp]
+    pop qword ptr gs:[264]
     add rsp, 8
     save
     enter_fp
+    mov rdi, cr2
+    mov rsi, gs:[264]
+    call remote_admit
+    test eax, eax
+    jz 1f
+    cmp byte ptr gs:[256], 0
+    jne 2f
+    leave_fp
+    restore
+    swapgs
+    iretq
+1:
     mov eax, fault_action
+    jmp 3f
+2:
+    mov eax, yield_action
+3:
+    mov byte ptr gs:[256], 0
     schedule_from_stack
     ud2
 
@@ -464,6 +541,7 @@ default_mxcsr:
     .zero 50
     .short 104 // no I/O bitmap within the TSS limit
     .quad 1 // GS:[248] current task, initially slot zero / TID one
+    .quad 0, 0 // reschedule pending, secondary fault code
     .balign 4096
 .Lidt\@:
     .zero 4096

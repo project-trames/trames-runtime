@@ -140,13 +140,11 @@ def inspect_code(image, arch, *, guest=False, simd=False, avx=False):
     if guest and not simd and switches != [save, restore]:
         raise RuntimeError(f'unexpected task FP handoff: {switches}')
     if simd:
-        for name in ('syscall_entry', 'page_entry', 'timer_return', 'secondary_idle'):
+        for name in ('syscall_entry', 'page_entry', 'timer_return', 'secondary_idle', 'remote_fault'):
             ops = [op for sym, op in extended if sym == name]
             if not ops or ops[0] != save or ops[-1] != restore:
                 raise RuntimeError(f'unprotected vector state in {name}: {ops}')
-        if [op for sym, op in extended if sym == 'remote_fault'][:1] != [save]:
-            raise RuntimeError('unprotected migration on page fault')
-        if any(sym in ('_start', 'reschedule_entry', 'timer_entry', 'wake_entry', 'spurious', 'double_fault') for sym, _ in extended):
+        if any(sym in ('_start', 'revoke_entry', 'promote_entry', 'acknowledged', 'reschedule_entry', 'timer_entry', 'wake_entry', 'spurious', 'double_fault') for sym, _ in extended):
             raise RuntimeError('unexpected vector instruction during boot or interrupt')
     if exits != ([] if guest else [('_start', exit_op)]):
         raise RuntimeError(f'unexpected host calls in {image}: {exits}')
