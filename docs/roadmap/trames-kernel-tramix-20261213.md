@@ -388,6 +388,8 @@
 
 **第二百三十五批进度**见 [AArch64 Guest 网卡枚举与 code-server 会话读回](../validation/common-kernel-guest-arm-route-20261215.md)。M6 接入只读 NETLINK_ROUTE。HVF 与嵌套 KVM 跑通 Node 网卡枚举。HVF 三种镜像重启后读回实际会话数据和扩展缓存。嵌套 KVM 仍有应用层启动超时，Guest 只有回环接口。
 
+**第二百三十六批进度**见 [AArch64 Guest 地址空间切换与嵌套 KVM 服务验收](../validation/common-kernel-guest-arm-asid-20261215.md)。M6 在单 vCPU 动态镜像按地址空间保留页表和 ASID。Linux 测试运行器对密集区提示使用透明大页。HVF 和嵌套 KVM 的三种镜像均通过 code-server HTTP、会话提交与重启读回。仍需验证外部网络、产品内存压力及桌面交互。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
