@@ -240,6 +240,8 @@
 
 **第一百四十八、一百四十九批进度**见 [用户线程创建与退出唤醒](../validation/common-kernel-guest-clone-20261214.md)。静态用户程序通过 clone 创建第二个线程，并通过共享 futex 等待子线程清理 TID。KVM 和 WHPX 均通过两版。移除了调度器预造的第二份线程现场。
 
+**第一百五十批进度**见 [普通 Linux 静态程序与 Guest 输出](../validation/common-kernel-guest-init-20261214.md)。同一 amd64 ELF 在原生 Linux、KVM 和 WHPX 上都输出 `Trames init` 并返回 37。Guest 使用通用描述符表，普通程序禁用探针专用调用。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
