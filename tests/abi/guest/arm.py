@@ -13,6 +13,8 @@ from check import inspect_code, inspect_elf, kernel_inputs
 
 PAGE = 4096
 STACK_GUARD = 0xef000
+# Private EL1 zero segment between the resident arena and EL0 sigreturn.
+BSS, BSS_END = 0x1b0000, 0x1d0000
 PXN = 1 << 53
 UXN = 1 << 54
 RW = PXN | UXN | 0x703
@@ -50,7 +52,7 @@ def pack(kernel, user):
     pages(0x180000, 0x190000, RW)
     ram[0x180000:0x190000] = b'\xcc' * 65536
     # Resident boot arena payload in guest/common/arena.rs. EL1 RW, XN.
-    pages(0x190000, 0x1b0000, RW)
+    pages(0x190000, BSS, RW)
     pages(0x1e0000, 0x1f0000, RW | 64)
     data = user.read_bytes()
     if len(data) > 0x50000:
@@ -62,15 +64,22 @@ def pack(kernel, user):
     stride, count = struct.unpack_from('<HH', data, 54)
     if entry != 0x10000:
         raise ValueError('unexpected boot address')
+    zero = False
     for i in range(count):
         kind, flags, off, va, _, size, mem = struct.unpack_from('<IIQQQQQ', data, ph + i * stride)
         if kind != 1 or not mem:
             continue
-        if not (0x10000 <= va < va + mem <= STACK_GUARD and size <= mem and
-                off + size <= len(data) and flags in (4, 5, 6)):
+        if va == BSS:
+            if zero or size or flags != 6 or va + mem > BSS_END:
+                raise ValueError('unexpected EL1 zero segment')
+            zero = True
+        elif not (0x10000 <= va < va + mem <= STACK_GUARD and size <= mem and
+                  off + size <= len(data) and flags in (4, 5, 6)):
             raise ValueError('unexpected kernel segment')
         pages(va & -PAGE, va + mem, {4: RW | 128, 5: UXN | 0x783, 6: RW}[flags])
         ram[va:va + size] = data[off:off + size]
+    if not zero:
+        raise ValueError('missing EL1 zero segment')
     return ram
 
 
@@ -94,6 +103,7 @@ def build(simd, negative, clobber, pause):
     src = Path('guest/aarch64')
     kernel = directory / 'guest-kernel'
     subprocess.run([*args, '-Cno-redzone=yes', f'-Clink-arg=--defsym=arm_stack_guard={STACK_GUARD}',
+                    f'-Clink-arg=--defsym=arm_bss={BSS}', f'-Clink-arg=--defsym=arm_bss_end={BSS_END}',
                     '-Clink-arg=-Tguest/common/kernel.ld',
                     src / 'main.rs', '-o', kernel], check=True)
     inspect_elf(kernel, 'aarch64')

@@ -38,6 +38,36 @@ impl Transfer {
     }
 }
 
+/// Register layout after the architecture adapter has translated the
+/// syscall number. Pointers and size_t are LP64, fds and flags are not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopyArgs {
+    pub input: u32,
+    pub output: u32,
+    pub from: u64,
+    pub to: u64,
+    pub count: u64,
+    pub flags: u32,
+}
+
+impl CopyArgs {
+    pub fn decode(number: u32, args: [u64; 6]) -> Self {
+        let [input, from, output, to, count, flags] = match number {
+            285 => args,
+            71 => [args[1], args[2], args[0], 0, args[3], 0],
+            _ => unreachable!("only copy_file_range and sendfile"),
+        };
+        Self {
+            input: input as u32,
+            output: output as u32,
+            from,
+            to,
+            count,
+            flags: flags as u32,
+        }
+    }
+}
+
 /// Ordinary reads and writes validate the original range before EOF, transport
 /// chunking or O_APPEND can change the effective offset or count.
 pub fn check_range(offset: u64, count: u64) -> Result<(), Error> {
@@ -176,6 +206,35 @@ impl WriteProgress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copy_layout_preserves_offsets_and_narrows_unsigned_ints() {
+        let high = 1 << 32;
+        let args = [high + 1, high + 2, high + 3, high + 4, high + 5, high];
+        let range = CopyArgs::decode(285, args);
+        assert_eq!(
+            range,
+            CopyArgs {
+                input: 1,
+                output: 3,
+                from: high + 2,
+                to: high + 4,
+                count: high + 5,
+                flags: 0
+            }
+        );
+        let send = CopyArgs::decode(71, args);
+        assert_eq!(
+            send,
+            CopyArgs {
+                input: 2,
+                output: 1,
+                from: high + 3,
+                to: 0,
+                count: high + 4,
+                flags: 0
+            }
+        );
+    }
     #[test]
     fn modes_distinguish_copy_from_streams() {
         assert_eq!(

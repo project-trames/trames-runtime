@@ -146,22 +146,7 @@ impl Transfer {
             self.start()
         };
         self.posted_at = pos;
-        let clear = process::permission::write_mask(root.node(self.id).inode());
-        if root.ram(self.id).is_some() {
-            let old = root.length(self.id);
-            let n = root.ram_mut(self.id)?.write(
-                self.id,
-                pos,
-                &payload[..self.posted],
-                clear,
-                wall_seconds(),
-            )?;
-            memory::changed(root.number(self.id), old, pos as usize, &payload[..n]);
-            Ok(Some(n))
-        } else {
-            root.write(self.id, pos, &payload[..self.posted], clear)?;
-            Ok(None)
-        }
+        post_file(root, self.id, pos, &payload[..self.posted])
     }
     // A successful full block may leave more user bytes to snapshot on
     // dispatch. A short write stops the syscall at the committed prefix.
@@ -169,5 +154,27 @@ impl Transfer {
         let end = self.posted_at + n as u64;
         self.advance(end, n);
         (self.buffers.remaining == 0 || n != self.posted).then_some(self.done)
+    }
+}
+
+/// Submit one bounded snapshot. RAM commits inline, a provider grant
+/// publishes its accepted prefix in Root::complete.
+pub(super) fn post_file(
+    root: &mut Root,
+    id: usize,
+    pos: u64,
+    payload: &[u8],
+) -> Result<Option<usize>, u32> {
+    let clear = process::permission::write_mask(root.node(id).inode());
+    if root.ram(id).is_some() {
+        let old = root.length(id);
+        let n = root
+            .ram_mut(id)?
+            .write(id, pos, payload, clear, wall_seconds())?;
+        memory::changed(root.number(id), old, pos as usize, &payload[..n]);
+        Ok(Some(n))
+    } else {
+        root.write(id, pos, payload, clear)?;
+        Ok(None)
     }
 }

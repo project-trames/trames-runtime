@@ -54,7 +54,16 @@ impl From<Option<ResultCode>> for Progress {
     }
 }
 impl Files {
+    pub(super) fn regular_target(&self, fd: u32) -> bool {
+        self.table.get(&fd).is_some_and(|s| {
+            matches!(s.open.object,
+            Object::Node(id) if self.root.node(id).kind() == FILE)
+        })
+    }
     pub(super) fn begin(&self, n: u32, a: [u64; 6]) -> Option<Result<Call, u32>> {
+        if n == 285 || n == 71 && self.regular_target(a[0] as u32) {
+            return Some(copy::Copy::new(self, n, a).map(Call::Copy));
+        }
         if n == 424 {
             return Some(pidfd::Signal::new(self, a).map(|s| Call::PidSignal(Box::new(s))));
         }
@@ -237,6 +246,10 @@ impl Files {
                     outcome => outcome,
                 };
             }
+            Call::Copy(copy) => {
+                let step = copy.drive(self);
+                return self.handoff(call, step);
+            }
             Call::Regular(io) => {
                 let step = io.drive(&mut self.root);
                 return self.handoff(call, step);
@@ -311,6 +324,10 @@ impl Files {
             }
             Step::Read(id, pos) if !self.root.pending() => {
                 if let Err(e) = self.root.fetch(id, pos) {
+                    if let Call::Copy(mut copy) = call {
+                        copy.fail(e);
+                        return self.drive(Call::Copy(copy));
+                    }
                     return Outcome::Ready(Err(e));
                 }
                 false
@@ -371,6 +388,10 @@ impl Files {
             *ready = result.is_ok() && source.supply(&self.root);
             // On error defer SIGBUS/EFAULT to the issuing task.
             return Outcome::Ready(Ok(original));
+        }
+        if let Some(Call::Copy(copy)) = waiting {
+            copy.complete(result);
+            return Outcome::Ready(Ok(0));
         }
         let done = match (waiting.as_mut(), result) {
             // A temporary signal mask belongs to the issuer, not the task
@@ -459,6 +480,7 @@ pub(super) enum Call {
     },
     Path(u32, [u64; 6]),
     Regular(Transfer),
+    Copy(copy::Copy),
     Sink(Send, bool),
     Vectors {
         open: Rc<Description>,

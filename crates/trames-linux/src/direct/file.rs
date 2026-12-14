@@ -189,6 +189,7 @@ pub enum FileOutput {
     CopyOffsets {
         from: u64,
         to: u64,
+        range: bool,
     },
 }
 impl FileOutput {
@@ -2366,25 +2367,31 @@ fn copy_import<Q: std::borrow::Borrow<trames_vfs::PathQueries>>(
         return Some(Ok((
             target,
             transfer,
-            FileOutput::CopyOffsets { from: 0, to: 0 },
+            FileOutput::CopyOffsets {
+                from: 0,
+                to: 0,
+                range: false,
+            },
         )));
     }
     let range = number == 285;
     let splice = number == 76;
-    if range && a[5] != 0 || splice && a[5] & !15 != 0 {
-        return Some(Err(Errno(22)));
-    }
     let (input, output, from, to, count, flags) = if splice {
-        (a[0], a[2], a[1], a[3], a[4], a[5] as u32)
-    } else if range {
-        (a[0], a[2], a[1], a[3], a[4], 0)
+        if a[5] & !15 != 0 {
+            return Some(Err(Errno(22)));
+        }
+        (a[0] as u32, a[2] as u32, a[1], a[3], a[4], a[5] as u32)
     } else {
-        (a[1], a[0], a[2], 0, a[3], 0)
+        let args = trames_kernel::files::io::CopyArgs::decode(number, a);
+        if args.flags != 0 {
+            return Some(Err(Errno(22)));
+        }
+        (args.input, args.output, args.from, args.to, args.count, 0)
     };
     // Resolve each original OFD once. A concurrent close/reuse must not retarget
     // a pair already accepted while deciding between file and stream work.
-    let input = files.lookup(input as u32);
-    let output = files.lookup(output as u32);
+    let input = files.lookup(input);
+    let output = files.lookup(output);
     let (input, output) = match (input, output) {
         (Some(Ok(input)), Some(Ok(output))) => (input, output),
         (input, output) => {
@@ -2417,7 +2424,9 @@ fn copy_import<Q: std::borrow::Borrow<trames_vfs::PathQueries>>(
             return Ok(None);
         }
         Linux::check(memory, pointer, 8, Access::Read)?;
-        Linux::check(memory, pointer, 8, Access::Write)?;
+        if !range {
+            Linux::check(memory, pointer, 8, Access::Write)?;
+        }
         let value = memory.read_u64(pointer).map_err(|_| Errno(14))?;
         if !range && value > i64::MAX as u64 {
             Err(Errno(22))
@@ -2443,7 +2452,7 @@ fn copy_import<Q: std::borrow::Borrow<trames_vfs::PathQueries>>(
         return Some(Ok((
             target,
             Ok(command),
-            FileOutput::CopyOffsets { from, to },
+            FileOutput::CopyOffsets { from, to, range },
         )));
     }
     if splice || input.file_target().is_none() || output.file_target().is_none() {
@@ -2474,20 +2483,20 @@ fn copy_import<Q: std::borrow::Borrow<trames_vfs::PathQueries>>(
     }
     let input = input.file_target().expect("accepted regular input");
     let output = output.file_target().expect("accepted regular output");
-    let command = if range && a[5] != 0 {
-        Err(Errno(22))
-    } else {
-        Ok(trames_vfs::FileCommand::Copy {
-            input,
-            transfer: Arc::new(std::sync::Mutex::new(trames_vfs::FileCopy::new(
-                offset(from),
-                offset(to),
-                count,
-                range,
-            ))),
-        })
-    };
-    Some(Ok((output, command, FileOutput::CopyOffsets { from, to })))
+    let command = Ok(trames_vfs::FileCommand::Copy {
+        input,
+        transfer: Arc::new(std::sync::Mutex::new(trames_vfs::FileCopy::new(
+            offset(from),
+            offset(to),
+            count,
+            range,
+        ))),
+    });
+    Some(Ok((
+        output,
+        command,
+        FileOutput::CopyOffsets { from, to, range },
+    )))
 }
 
 #[cfg(test)]

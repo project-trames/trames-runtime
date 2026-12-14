@@ -35,6 +35,7 @@ const CWD: u32 = (-100i32) as u32;
 type ResultCode = Result<u64, u32>;
 
 mod control;
+mod copy;
 mod descriptors;
 mod fdinfo;
 pub use descriptors::{inherit, leave};
@@ -820,23 +821,29 @@ impl Files {
                 .table
                 .get(&fd)
                 .is_some_and(|s| matches!(s.open.object, Object::Node(_))),
+            285 | 71 if n == 285 || self.regular_target(fd) => {
+                // A tmpfs-to-tmpfs copy has no interaction with the store.
+                let args = trames_kernel::files::io::CopyArgs::decode(n, a);
+                [args.input, args.output].iter().any(|fd| self.table.get(fd).is_some_and(|s|
+                    matches!(s.open.object, Object::Node(id) if self.root.writable(id) && self.root.ram(id).is_none())
+                ))
+            }
             62 | 63 | 65 | 71 => {
                 let Some(Resume::Transfer(slot) | Resume::Buffer(slot, _)) = &self.resume else {
                     return false;
                 };
-                let Some(wait::Call::Regular(io)) = &self.waiting[*slot] else {
-                    return false;
-                };
-                if !io.shared() {
-                    return false;
-                }
-                let open = &io.open;
                 let input = if n == 71 { a[1] as u32 } else { fd };
                 (n != 71 || a[2] == 0)
                     && self
                         .table
                         .get(&input)
-                        .is_some_and(|s| Rc::ptr_eq(&s.open, open))
+                        .is_some_and(|s| match &self.waiting[*slot] {
+                            Some(wait::Call::Regular(io)) => {
+                                io.shared() && Rc::ptr_eq(&s.open, &io.open)
+                            }
+                            Some(wait::Call::Copy(copy)) => copy.shares(&s.open),
+                            _ => false,
+                        })
             }
             _ => false,
         }
@@ -1003,10 +1010,12 @@ impl Files {
                 if shared && read_only && a[2] & 2 != 0 {
                     return Err(30);
                 }
-                let shared_write = shared && access == 2 && !read_only;
-                // Only tmpfs can retain the mapped frames as its file data.
-                // Provider-backed files still need explicit dirty writeback.
-                if shared_write && self.root.ram(id).is_none() {
+                // A read-only view of a provider file can observe write
+                // completions even if the descriptor also allows writes.
+                // Only tmpfs can retain EL0 writes without provider flush.
+                let shared_write =
+                    shared && access == 2 && !read_only && self.root.ram(id).is_some();
+                if shared && a[2] & 2 != 0 && !shared_write {
                     return Err(19);
                 }
                 Ok(memory::Source::Volume(
@@ -1049,6 +1058,10 @@ pub(crate) fn ioctl_buffer(fd: u32, cmd: u32) -> Option<(usize, bool)> {
         _ if files.is_tty(open) => files.tty.as_ref()?.ioctl_buffer(cmd),
         _ => None,
     }
+}
+
+pub(crate) fn regular_target(fd: u32) -> bool {
+    FILES.0.borrow().as_ref().unwrap().regular_target(fd)
 }
 
 // Ordinary files still import iovecs on entry. Device continuations

@@ -168,15 +168,23 @@ impl FileCopyout {
                 let FileOutput::CopyOffsets {
                     from: input,
                     to: output,
+                    range,
                 } = output
                 else {
                     unreachable!("accepted copy output")
                 };
-                if *input != 0 {
-                    copy.push_bytes(*input, Bytes::Word(from.to_le_bytes()));
+                if *range {
+                    // Both stores are attempted after a nonempty range,
+                    // including when only the first pointer is read-only.
+                    copy.continue_errors();
                 }
-                if let Some(to) = to.filter(|_| *output != 0) {
-                    copy.push_bytes(*output, Bytes::Word(to.to_le_bytes()));
+                if !*range || count != 0 {
+                    if *input != 0 {
+                        copy.push_bytes(*input, Bytes::Word(from.to_le_bytes()));
+                    }
+                    if let Some(to) = to.filter(|_| *output != 0) {
+                        copy.push_bytes(*output, Bytes::Word(to.to_le_bytes()));
+                    }
                 }
                 copy.outcome = Ok(count);
             }

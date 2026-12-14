@@ -64,6 +64,12 @@ _start:
     ldr w21, [x21]
     cmp w21, #1
     b.eq privileged
+    cmp w21, #7
+    b.eq kernel_zero
+    cmp w21, #8
+    b.eq kernel_write
+    cmp w21, #9
+    b.eq stack_guard
     cmp w21, #4
     b.eq execute
     mov x0, x19
@@ -230,6 +236,17 @@ timing:
 readonly:
     str xzr, [x23]
     b fail
+kernel_zero:
+    mov x19, #0x1b0000
+    b denied
+kernel_write:
+    mov x19, #0x1b0000
+    str xzr, [x19]
+    b fail
+stack_guard:
+    mov x19, #0xef
+    lsl x19, x19, #12
+    b denied
 privileged:
     mov x19, #0x400000
 denied:

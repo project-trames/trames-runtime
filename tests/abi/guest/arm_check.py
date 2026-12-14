@@ -18,6 +18,9 @@ DENIED = {
     3: (0x24, 7, 0x200000),   # after munmap
     4: (0x20, 15, 0x200000),  # UXN
     5: (0x24, 15, 0x201000),  # write after RX
+    7: (0x24, 15, 0x1b0000),  # EL1 zero segment read
+    8: (0x24, 15, 0x1b0000),  # EL1 zero segment write
+    9: (0x24, 7, 0xef000),    # first EL1 stack guard
 }
 
 
@@ -49,7 +52,7 @@ def run(runner, image, selector=0, negative=False):
                 for offset in (1, 2)]
     elif selector:
         if (code != 0xbad2 or (esr >> 26, esr & 63, far) != DENIED[selector]
-                or bool(esr & 64) != (selector == 5) or output
+                or bool(esr & 64) != (selector in (5, 8)) or output
                 or not (pc == far if selector == 4 else 0x180000 <= pc < 0x181000)):
             raise ValueError(f'bad denial {selector}: {out}')
     elif (code, count, faults, output, esr, pc, far) != (0x4d350025, calls + 11, 7, MESSAGE, 0, 0, 0):

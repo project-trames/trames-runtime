@@ -19,12 +19,22 @@ fn regular_file(vfs: &Vfs, fd: u32, copy: bool) -> Result<[u8; 128]> {
     }
     Ok(stat)
 }
-fn copy_offset(vfs: &Vfs, fd: u32, pointer: u64, memory: &impl CpuMemory) -> Result<u64> {
+fn copy_offset(
+    vfs: &Vfs,
+    fd: u32,
+    pointer: u64,
+    memory: &impl CpuMemory,
+    range: bool,
+) -> Result<u64> {
     if pointer == 0 {
         return Err(Errno(22));
     }
     Linux::check(memory, pointer, 8, Access::Read)?;
-    Linux::check(memory, pointer, 8, Access::Write)?;
+    // copy_file_range may transfer bytes before a read-only offset
+    // faults on writeback. An unreadable offset still fails admission.
+    if !range {
+        Linux::check(memory, pointer, 8, Access::Write)?;
+    }
     vfs.fd_kind(fd)?;
     let offset = memory.read_u64(pointer).map_err(|_| Errno(14))?;
     Ok(offset)
@@ -56,12 +66,18 @@ pub(crate) fn splice_parameters(
     let from = if a[1] == 0 {
         None
     } else {
-        Some(signed_offset(copy_offset(vfs, input, a[1], memory)?, 22)?)
+        Some(signed_offset(
+            copy_offset(vfs, input, a[1], memory, false)?,
+            22,
+        )?)
     };
     let to = if a[3] == 0 {
         None
     } else {
-        Some(signed_offset(copy_offset(vfs, output, a[3], memory)?, 22)?)
+        Some(signed_offset(
+            copy_offset(vfs, output, a[3], memory, false)?,
+            22,
+        )?)
     };
     Ok((from, to))
 }
@@ -82,12 +98,15 @@ impl CopyParameters {
         memory: &impl CpuMemory,
     ) -> Result<Self> {
         let copy = number == 285;
-        let (input, output, in_pointer, out_pointer, mut count) = if copy {
-            (a[0] as u32, a[2] as u32, a[1], a[3], a[4])
-        } else {
-            (a[1] as u32, a[0] as u32, a[2], 0, a[3])
-        };
-        if copy && a[5] != 0 {
+        let trames_kernel::files::io::CopyArgs {
+            input,
+            output,
+            from: in_pointer,
+            to: out_pointer,
+            mut count,
+            flags,
+        } = trames_kernel::files::io::CopyArgs::decode(number, a);
+        if flags != 0 {
             return Err(Errno(22));
         }
         if !copy {
@@ -98,7 +117,7 @@ impl CopyParameters {
         let from_offset = if in_pointer == 0 {
             vfs.seek(input, 0, 1)?
         } else {
-            let offset = copy_offset(vfs, input, in_pointer, memory)?;
+            let offset = copy_offset(vfs, input, in_pointer, memory, copy)?;
             if copy {
                 offset
             } else {
@@ -117,7 +136,7 @@ impl CopyParameters {
             let offset = if out_pointer == 0 {
                 vfs.seek(output, 0, 1)?
             } else {
-                copy_offset(vfs, output, out_pointer, memory)?
+                copy_offset(vfs, output, out_pointer, memory, true)?
             };
             count = vfs.copy_file_range_length(&from, &to, from_offset, offset, count)?;
             Some(offset)
@@ -273,15 +292,18 @@ impl Linux {
                     }
                     n
                 };
-                if in_pointer != 0 {
-                    memory
-                        .write(in_pointer, &(from_offset + written).to_le_bytes())
-                        .map_err(|_| Errno(14))?;
-                }
-                if let Some(to) = to_offset.filter(|_| out_pointer != 0) {
-                    memory
-                        .write(out_pointer, &(to + written).to_le_bytes())
-                        .map_err(|_| Errno(14))?;
+                if written != 0 || number == 71 {
+                    let mut publish = |pointer, offset: u64| {
+                        if pointer == 0 {
+                            return Ok(());
+                        }
+                        memory
+                            .write(pointer, &(offset + written).to_le_bytes())
+                            .map_err(|_| Errno(14))
+                    };
+                    let first = publish(in_pointer, from_offset);
+                    let second = to_offset.map_or(Ok(()), |to| publish(out_pointer, to));
+                    first.and(second)?;
                 }
                 Ok(written)
             }

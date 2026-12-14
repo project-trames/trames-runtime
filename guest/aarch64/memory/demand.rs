@@ -142,7 +142,9 @@ impl Probe {
             59 => self.output(a, 8)?,
             61 => self.output(b, c)?,
             65 | 66 if c <= 1024 && files::prepare_vectors(a as u32) => self.input(b, c * 16)?,
-            71 => self.input(c, 8)?,
+            // File-to-file transfers retain both original descriptions
+            // before importing offsets in their own continuation.
+            71 if !files::regular_target(a as u32) => self.input(c, 8)?,
             72 => {
                 if a as i32 > 0 {
                     let bytes = files::select_bytes(a as u32);

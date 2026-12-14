@@ -907,6 +907,69 @@ fn finite_file_limit_returns_partial_progress_then_one_original_signal_boundary(
     epoch.finish();
 }
 #[test]
+fn copy_range_publishes_both_offsets_after_data_even_on_readonly_fault() {
+    for retained in [false, true] {
+        let mut linux = Linux::new(0x100000);
+        linux
+            .vfs
+            .import_file(b"/input", b"abcdef".to_vec())
+            .unwrap();
+        let input = linux.vfs.open_at(-100, b"/input", 0, 0).unwrap();
+        let output = linux.vfs.open_at(-100, b"/output", 0x42, 0o600).unwrap();
+        let mut memory = Memory::default();
+        memory.map(0x1000, PAGE_SIZE, Permissions::R).unwrap();
+        memory.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let direct = DirectSyscalls::new(linux.vfs.direct_descriptors())
+            .with_paths(linux.vfs.path_queries())
+            .with_resources(linux.vfs.descriptor_factory())
+            .with_file_executor(Arc::new(Queue(send)));
+        let target = t();
+        for (n, expected) in [(0, Ok(0)), (3, Err(Errno(14)))] {
+            let args = [input as u64, 0x1000, output as u64, 0x2000, n, 1 << 32];
+            let value = if retained {
+                match direct.start_file_call(285, args, &mut memory, 1, &Arc::downgrade(&target)) {
+                    Some(IoAttempt::Complete(value)) => value,
+                    Some(IoAttempt::Blocked(wait)) => {
+                        let pending = wait.file_pending().unwrap();
+                        let (work, result) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+                        result.complete(work.run());
+                        match direct.start_retained_file(
+                            pending,
+                            285,
+                            args,
+                            &mut memory,
+                            1,
+                            &Arc::downgrade(&target),
+                        ) {
+                            IoAttempt::Complete(value) => value,
+                            _ => panic!("copy did not finish"),
+                        }
+                    }
+                    _ => panic!("expected original file pair"),
+                }
+            } else {
+                linux.syscall(
+                    285,
+                    args,
+                    &mut memory,
+                    &mut crate::CapturedOutput::default(),
+                )
+            };
+            assert_eq!(value, expected, "retained={retained} count={n}");
+            assert_eq!(memory.read_u64(0x1000).unwrap(), 0);
+            assert_eq!(memory.read_u64(0x2000).unwrap(), n);
+            assert_eq!(
+                linux.vfs.pread(output, 8, 0).unwrap(),
+                &b"abc"[..n as usize]
+            );
+            assert_eq!(linux.vfs.seek(input, 0, 1).unwrap(), 0);
+            assert_eq!(linux.vfs.seek(output, 0, 1).unwrap(), 0);
+        }
+    }
+}
+
+#[test]
 fn source_file_copy_preserves_explicit_offsets_and_implicit_cursors() {
     let mut v = trames_vfs::Vfs::default();
     v.import_file(b"/source", b"abcdef".to_vec()).unwrap();

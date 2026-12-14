@@ -264,6 +264,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         | 222
         | 223
         | 267
+        | 285
         | 291
             if exec::enabled() =>
         {
