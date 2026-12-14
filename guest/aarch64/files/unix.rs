@@ -262,25 +262,57 @@ impl Files {
     }
 }
 
+// A pending frame takes precedence over readiness, timeouts and EAGAIN.
+// Only Files::drive may park, after all channel and table borrows end.
+#[derive(Default)]
+struct Pages(Option<memory::FileFrame>);
+impl Pages {
+    fn require(&mut self, source: Option<memory::FileFrame>) -> Result<(), u32> {
+        if source.is_some() {
+            self.0 = source;
+            return Err(11);
+        }
+        Ok(())
+    }
+    fn range(&mut self, files: &Files, at: u64, n: usize, write: bool) -> Result<(), u32> {
+        if n != 0 && memory::has_cold() {
+            self.require(vectors::pending_range(&files.root, at, n, write))?;
+        }
+        Ok(())
+    }
+}
+
 enum Operation {
     Control(u32, [u64; 6]),
     Connect(Vec<u8>),
     Accept(u32, u64, u64),
+    Import(message::Import, u32, [u64; 6]),
     Message(Message),
     Batch(batch::Batch),
 }
 pub(super) struct Request {
     open: Rc<Description>,
     op: Operation,
+    pages: Pages,
     deadline: Option<u64>,
     other: Option<Rc<Notify>>,
 }
 impl Request {
-    // A directory transport error on a later sendmmsg destination
-    // cannot undo messages already published to their recipients.
+    pub(super) fn take_page(&mut self) -> Option<memory::FileFrame> {
+        self.pages.0.take()
+    }
+    pub(super) fn defer_error(&mut self, error: u32) -> bool {
+        if let Operation::Batch(batch) = &mut self.op {
+            batch.fail(error);
+            return true;
+        }
+        false
+    }
+    // Storage errors cannot undo bytes or records already transferred.
     pub(super) fn query_error(&self, error: u32) -> ResultCode {
         match &self.op {
             Operation::Batch(batch) if batch.completed() != 0 => Ok(batch.completed()),
+            Operation::Message(msg) if msg.done != 0 => Ok(msg.done as u64),
             _ => Err(error),
         }
     }
@@ -296,14 +328,14 @@ impl Request {
         let socket = open.socket()?;
         let receive = matches!(n, 63 | 65 | 202 | 207 | 212 | 242 | 243);
         let op = match n {
-            243 | 269 => Operation::Batch(batch::Batch::new(socket, n, a)?),
             202 | 242 => {
                 Operation::Accept(flags(if n == 242 { a[3] as u32 } else { 0 })?, a[1], a[2])
             }
             203 => Operation::Connect(address::input(a[1], a[2] as u32)?),
-            63..=66 | 71 | 206 | 207 | 211 | 212 => {
-                Operation::Message(Message::new(files, socket, n, a)?)
+            65 | 66 | 206 | 211 | 212 | 243 | 269 => {
+                Operation::Import(message::Import::default(), n, a)
             }
+            63 | 64 | 71 | 207 => Operation::Message(Message::new(files, socket, n, a)?),
             _ => Operation::Control(n, a),
         };
         let timeout = socket.options.timeouts[usize::from(receive)].get();
@@ -313,6 +345,7 @@ impl Request {
         Ok(Self {
             open,
             op,
+            pages: Pages::default(),
             deadline,
             other: None,
         })
@@ -326,12 +359,20 @@ impl Request {
         if let Some(other) = self.other.take() {
             other.remove(bit)
         }
+        if let Operation::Import(import, n, a) = &mut self.op {
+            match import.operation(files, socket, *n, *a, &mut self.pages) {
+                Ok(op) => self.op = op,
+                Err(_) if self.pages.0.is_some() => return None,
+                Err(e) => return Some(Err(e)),
+            }
+        }
         let mut nonblock = self.open.flags.get() & O_NONBLOCK != 0;
         let mut done = 0;
         let mut signal = false;
         let expired = self.deadline.is_some_and(|at| irq::ticks() >= at);
         let interrupted = process::interruptible();
         let result = match &mut self.op {
+            Operation::Import(..) => unreachable!(),
             Operation::Control(n, a) => return Some(socket.control(*n, *a)),
             Operation::Accept(status, at, len) => socket.accept(files, *status, *at, *len),
             Operation::Connect(addr) => socket.connect(files, addr, &mut self.other),
@@ -343,6 +384,7 @@ impl Request {
                     nonblock || expired || interrupted,
                     &mut self.other,
                     &mut self.deadline,
+                    &mut self.pages,
                 )
             }
             Operation::Message(msg) => {
@@ -353,12 +395,13 @@ impl Request {
                     socket,
                     nonblock || expired || interrupted,
                     &mut self.other,
+                    &mut self.pages,
                 );
                 done = msg.done;
                 r
             }
         };
-        if files.root.query_needed() {
+        if self.pages.0.is_some() || files.root.query_needed() {
             return None;
         }
         if result == Err(11) && !nonblock && !expired && !interrupted {

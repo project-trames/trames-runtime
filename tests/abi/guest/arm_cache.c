@@ -463,9 +463,26 @@ static int untouched(void) {
 static char peer_stack[16384] __attribute__((aligned(16)));
 static volatile unsigned char *shared;
 static long descriptor;
+static struct vector *volatile active_vector;
+static int sender,donor_fd,reader;
 extern long spawn(word flags, void *top);
 asm(".global spawn\nspawn:\n mov x8,#220\n svc 0\n cbz x0,remapper\n ret\n");
 __attribute__((used,noreturn)) static void remapper(void) {
+    if(reader){
+        // A synchronous seek after the competing read also records that
+        // the original storage request is still outstanding.
+        if(later() || read(reader,data,1)!=1 || data[0]!='x' ||
+           seek(descriptor,0,1))call(94,213,0,0);
+        call(93,0,0,0);
+        __builtin_unreachable();
+    }
+    if(active_vector){
+        if(later() || call(24,descriptor,donor_fd,0)!=donor_fd ||
+           call(24,descriptor,sender,0)!=sender)call(94,212,0,0);
+        active_vector->at="!";
+        call(93,0,0,0);
+        __builtin_unreachable();
+    }
     if(later() || seek(descriptor,0,1) ||
        map(shared,4096,3,0x32,-1,0)!=(long)shared)call(94,211,0,0);
     shared[0]='r';
@@ -478,6 +495,164 @@ static int remap_pending(void) {
     check(descriptor>=0 && (long)shared>0);
     check(spawn(0x10f00,peer_stack+sizeof peer_stack)>0);
     check(shared[0]=='r' && pread(descriptor,data,1,0)==1 && data[0]=='A');
+    return 0;
+}
+struct msghdr {
+    void *name; word size; struct vector *vec; word count;
+    void *control; word capacity; unsigned flags;
+};
+struct mmsg { struct msghdr h; unsigned len; };
+struct rights { word len; int level,type,fd; };
+_Static_assert(sizeof(struct mmsg)==64,"LP64 mmsghdr");
+#define sockpair(kind) check(!four(199,1,(kind)|NB,0,pair))
+#define cold_socket(kind) int pair[2]; long f=open("big",0); \
+    unsigned char *p=(void *)map(0,4*mib,3,2,f,0); \
+    check(f>=0 && (long)p>0); sockpair(kind)
+static int socket_short(void) {
+    cold_socket(1);
+    check(write(pair[0],"x",1)==1 && four(207,pair[1],p,4*mib,0)==1 && *p=='x');
+    check(read(pair[1],p+mib,3*mib)==-11);
+    return 0;
+}
+static int socket_vectors(void) {
+    cold_socket(5);
+    struct vector tx[]={{p,1},{p+mib+4096,1}};
+    struct vector peek={p+2*mib,1};
+    struct msghdr h={.vec=&peek,.count=1,.control=p+2*block,.capacity=65536};
+    struct vector rx[]={{p+3*mib,mib},{p+4*block,mib}};
+    check(call(66,pair[0],tx,2)==2);
+    check(call(212,pair[1],&h,0x22)==2 && p[2*mib]=='A' && (h.flags&32) && !h.capacity);
+    check(call(65,pair[1],rx,2)==2 && p[3*mib]=='A' && p[3*mib+1]=='B');
+    check(call(65,pair[1],rx,2)==-11);
+    return 0;
+}
+static int socket_rights(int fail) {
+    cold_socket(2);
+    long donor=open("/bin/true",0);
+    struct rights rights={20,1,1,donor},*out=(void *)(p+2*mib-16);
+    struct vector tx={fail?(void *)"A":p,1},rx={fail?data:p+mib,mib};
+    struct msghdr a={.vec=&tx,.count=1,.control=&rights,.capacity=24};
+    struct msghdr b={.vec=&rx,.count=1,.control=out,.capacity=65536};
+    check(donor>=0 && call(211,pair[0],&a,0)==1);
+    closefd(donor);
+    if(fail){
+        check(call(212,pair[1],&b,0)==-14 && !data[0] && b.capacity==65536);
+        b.control=out=&rights;
+        b.capacity=24;
+    }
+    check(call(212,pair[1],&b,0x40000000)==1 && b.capacity==24);
+    check(*(unsigned char *)rx.at=='A' && out->len==20 && out->fd==donor);
+    check(call(25,donor,1,0)==1 && read(donor,data,1)==1 && data[0]==127);
+    check(read(pair[1],data,1)==-11);
+    return 0;
+}
+static int socket_lengths(void) {
+    cold_socket(2);
+    // Both first msg_len fields are on cold pages, after the transfer.
+    // The second send is a zero datagram with an all-zero header.
+    struct mmsg *a=(void *)(p+block-56),*b=(void *)(p+mib+block-56);
+    struct vector tx={p+2*mib,1}, rx={p+3*mib,mib};
+    a[0].h=(struct msghdr){.vec=&tx,.count=1};
+    b[0].h=(struct msghdr){.vec=&rx,.count=1};
+    check(four(269,pair[0],a,2,0)==2 && a[0].len==1 && !a[1].len);
+    check(six(243,pair[1],b,2,0,0,0)==2 && b[0].len==1 && !b[1].len);
+    check(p[3*mib]=='C' && read(pair[1],data,1)==-11);
+    return 0;
+}
+static int socket_prefix(void) {
+    cold_socket(2);
+    struct vector tx={"x",1},rx={data,1},bad={p,1};
+    struct mmsg a[2]={{{.vec=&tx,.count=1},7},{{.vec=&bad,.count=1},7}};
+    struct mmsg b[2]={{{.vec=&rx,.count=1},7},{{.vec=&bad,.count=1},7}};
+    check(four(269,pair[0],a,2,0)==1 && a[0].len==1 && a[1].len==7);
+    check(write(pair[0],"y",1)==1);
+    check(six(243,pair[1],b,2,0,0,0)==1 && b[0].len==1 && b[1].len==7);
+    int err=0,len=4;
+    check(!six(209,pair[1],1,4,&err,&len,0) && err==14);
+    check(data[0]=='x' && read(pair[1],data,1)==1 && data[0]=='y');
+    check(read(pair[1],data,1)==-11);
+    return 0;
+}
+static int socket_rejected(void) {
+    cold_socket(2);
+    check(four(206,pair[0],p,4*mib,0)==-90);
+    struct vector too_big={p,4*mib};
+    struct mmsg a[2]={{{.vec=&too_big,.count=1},7},{{.vec=(void *)(p+block),.count=1},7}};
+    check(four(269,pair[0],a,2,0)==-90 && a[0].len==7);
+    check(call(212,pair[1],&a[0],0)==-11);
+    check(write(pair[0],"x",1)==1);
+    unsigned len=110;
+    check(six(207,pair[1],data,1,0,p,&len)==1 && !len && data[0]=='x');
+    return 0;
+}
+static int socket_metadata(void) {
+    cold_socket(2);
+    // Zeroed file ranges form an empty iovec and an empty msghdr.
+    struct msghdr h={.vec=(void *)(p+block),.count=1};
+    check(call(211,pair[0],&h,0)==0);
+    check(call(212,pair[1],p+2*block,0)==0);
+    check(read(pair[1],data,1)==-11);
+    return 0;
+}
+static int socket_race(void) {
+    cold_socket(2);
+    descriptor=f;
+    sender=pair[0];
+    donor_fd=open("/bin/true",0);
+    struct rights rights={20,1,1,donor_fd};
+    struct vector tx={p,1},rx={data,1};
+    struct msghdr h={.vec=&tx,.count=1,.control=&rights,.capacity=24};
+    active_vector=&tx;
+    check(donor_fd>=0 && spawn(0x10f00,peer_stack+sizeof peer_stack)>0);
+    check(call(211,sender,&h,0)==1 && tx.at!=p);
+    check(read(sender,data,1)==1 && *data=='A');
+    h.vec=&rx;
+    check(call(212,pair[1],&h,0)==1 && data[0]=='A');
+    check(rights.fd!=donor_fd && read(rights.fd,data,1)==1 && *data==127);
+    return 0;
+}
+static int socket_partial(void) {
+    cold_socket(1);
+    check(!call(25,pair[0],4,0) && !call(25,pair[1],4,0));
+    struct vector tx[]={{data,block},{p,1}};
+    struct mmsg a={.h={.vec=tx,.count=2}};
+    data[0]='T';
+    long child=call(220,17,0,0);
+    if(!child){
+        check(read(pair[1],data,block)==block && data[0]=='T');
+        return 0;
+    }
+    check(child>0 && four(269,pair[0],&a,1,0)==1 && a.len==block);
+    check(reap(child) && four(207,pair[1],data,1,64)==-11);
+    return 0;
+}
+static int socket_room(void) {
+    cold_socket(1);
+    check(four(206,pair[0],p,4*mib,0)==block);
+    check(write(pair[0],p+mib,mib)==-11);
+    check(read(pair[1],data,block)==block && data[0]=='A');
+    return 0;
+}
+static int socket_address(void) {
+    const char src[]={1,0,0,'s'},dst[]={1,0,0,'d'};
+    long f=open("big",0),a=call(198,1,2|NB,0),b=call(198,1,2|NB,0);
+    unsigned char *p=(void *)map(0,4*mib,3,2,f,0),*name=p+2*block-4;
+    check(f>=0 && a>=0 && b>=0 && (long)p>0);
+    check(!call(200,a,src,4) && !call(200,b,dst,4));
+    check(six(206,a,p+2*mib,1,0,dst,4)==1);
+    // The first four file bytes hold 65. Copy only the actual 4-byte name.
+    check(six(207,b,data,1,0,name,p)==1 && *(unsigned *)p==4);
+    check(data[0]=='C' && name[0]==1 && name[3]=='s');
+    return 0;
+}
+static int socket_compete(void) {
+    cold_socket(2);
+    descriptor=f;
+    reader=pair[1];
+    check(write(pair[0],"x",1)==1 && write(pair[0],"y",1)==1);
+    check(spawn(0x10f00,peer_stack+sizeof peer_stack)>0);
+    check(read(reader,p,1)==1 && *p=='y' && data[0]=='x');
+    check(read(reader,data,1)==-11);
     return 0;
 }
 int main(int argc,char **argv) {
@@ -530,6 +705,19 @@ int main(int argc,char **argv) {
         case 'K':return failure();
         case 'L':return untouched();
         case 'M':return remap_pending();
+        case 'N':return socket_short();
+        case 'O':return socket_vectors();
+        case 'P':return socket_rights(0);
+        case 'Q':return socket_lengths();
+        case 'R':return socket_rights(1);
+        case 'S':return socket_prefix();
+        case 'T':return socket_rejected();
+        case 'U':return socket_metadata();
+        case 'V':return socket_race();
+        case 'W':return socket_partial();
+        case 'X':return socket_room();
+        case 'Y':return socket_address();
+        case 'Z':return socket_compete();
         default:return 253;
     }
 }

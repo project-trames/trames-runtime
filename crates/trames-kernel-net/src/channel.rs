@@ -271,8 +271,34 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
         clock: impl FnOnce() -> [u64; 2],
         charge: impl FnOnce(usize) -> Result<C>,
     ) -> Result<usize> {
+        self.send_with::<ADDRESSED, WHOLE>(
+            side,
+            bytes.len(),
+            rights,
+            identity,
+            explicit,
+            clock,
+            charge,
+            |n| Ok(&bytes[..n]),
+        )
+    }
+
+    /// Request only the prefix that fits. Failure to supply that prefix
+    /// leaves both the queue and the sender's accounting untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_with<'a, const ADDRESSED: bool, const WHOLE: bool>(
+        &mut self,
+        side: usize,
+        length: usize,
+        rights: Option<&R>,
+        identity: Option<[u32; 3]>,
+        explicit: bool,
+        clock: impl FnOnce() -> [u64; 2],
+        charge: impl FnOnce(usize) -> Result<C>,
+        supply: impl FnOnce(usize) -> Result<&'a [u8]>,
+    ) -> Result<usize> {
         self.send_check(side)?;
-        if self.kind == 1 && bytes.is_empty() {
+        if self.kind == 1 && length == 0 {
             return Ok(0);
         }
         let peer = 1 - side;
@@ -284,19 +310,19 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
 
         let timestamp = (self.timestamp[peer] != 0).then(clock);
         let queue = &mut self.queues[peer];
-        if self.kind != 1 && bytes.len() > self.send_limit[side].saturating_sub(32) {
+        if self.kind != 1 && length > self.send_limit[side].saturating_sub(32) {
             return Err(NetError(90));
         }
         // AF_UNIX flow control uses the sender's SO_SNDBUF. SO_RCVBUF is
         // observable but does not constrain the peer's write budget.
         let room = self.send_limit[side].saturating_sub(self.used[peer]);
-        if (WHOLE && room < bytes.len())
-            || (self.kind != 1 && (room < bytes.len() || queue.len() >= 128))
-            || (self.kind == 1 && room == 0 && !bytes.is_empty())
+        if (WHOLE && room < length)
+            || (self.kind != 1 && (room < length || queue.len() >= 128))
+            || (self.kind == 1 && room == 0 && length != 0)
         {
             return Err(NetError(11));
         }
-        let count = room.min(bytes.len());
+        let count = room.min(length);
         let merge = self.kind == 1
             && rights.is_none()
             && queue.back().is_some_and(|p| {
@@ -305,6 +331,8 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
         if !merge && queue.len() >= 128 {
             return Err(NetError(11));
         }
+        let bytes = supply(count)?;
+        assert_eq!(bytes.len(), count);
         if merge && count != 0 {
             // Compact only on append, and only if the bytes already consumed
             // cover the cost of moving the live suffix. For multiple records the
@@ -316,7 +344,7 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
                 tail.drain(..head);
                 self.head[peer] = 0;
             }
-            tail.extend_from_slice(&bytes[..count]);
+            tail.extend_from_slice(bytes);
         } else if count != 0 || self.kind != 1 {
             // Compile distinct paired/addressed entry points. Ordinary
             // streams and socketpairs never execute sender-budget code.
@@ -326,7 +354,7 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
                 None
             };
             queue.push_back(Packet {
-                data: bytes[..count].to_vec(),
+                data: bytes.to_vec(),
                 rights: rights.cloned(),
                 credentials,
                 timestamp,
@@ -347,6 +375,21 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
         ancillary: bool,
         message: bool,
     ) -> (Option<Result<Received<R>>>, Option<C>) {
+        self.receive_if::<ADDRESSED>(side, count, flags, ancillary, message, |_| true)
+    }
+
+    /// Inspect the exact ready record before dequeue, including the metadata
+    /// boundary of a stream. A rejected copy leaves bytes, rights, epochs and
+    /// the sender's charge intact. Never block or reenter from the callback.
+    pub fn receive_if<const ADDRESSED: bool>(
+        &mut self,
+        side: usize,
+        count: usize,
+        flags: u32,
+        ancillary: bool,
+        message: bool,
+        accept: impl FnOnce(&Received<R>) -> bool,
+    ) -> (Option<Result<Received<R>>>, Option<C>) {
         let mut retired = None;
         let result = (|| {
             let options = [u32::from(self.passcred[side]), self.timestamp[side]];
@@ -356,51 +399,48 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
             // read(0) does not wait or consume a pending error. Socket receive
             // APIs instead inspect the queue, error and shutdown state.
             if self.kind == 1 && count == 0 && !message {
-                return Some(Ok(Received::empty(options)));
+                let out = Received::empty(options);
+                return accept(&out).then_some(Ok(out));
             }
             if queue.is_empty() {
                 let error = core::mem::take(&mut self.error[side]);
                 return Some(if error != 0 {
                     Err(NetError(error))
                 } else if eof {
-                    Ok(Received::empty(options))
+                    let out = Received::empty(options);
+                    return accept(&out).then_some(Ok(out));
                 } else {
                     Err(NetError(11))
                 });
             }
             if self.kind == 1 && count == 0 && message {
-                let mut rights = None;
-                let mut credentials = None;
-                let mut timestamp = None;
-                if let Some(packet) = queue.front_mut() {
-                    if !ancillary
-                        && (packet.rights.is_some()
-                            || packet.credentials.is_some()
-                            || packet.timestamp.is_some())
-                    {
-                        return None;
-                    }
-                    // recvmsg(0) detaches SCM_RIGHTS without consuming payload.
-                    // PEEK duplicates the same original OFDs and leaves metadata.
-                    rights = if flags & 2 != 0 {
-                        packet.rights.clone()
-                    } else {
-                        packet.rights.take()
-                    };
-                    credentials = packet.credentials;
-                    timestamp = packet.timestamp;
+                let packet = queue.front_mut().expect("stream packet");
+                if !ancillary
+                    && (packet.rights.is_some()
+                        || packet.credentials.is_some()
+                        || packet.timestamp.is_some())
+                {
+                    return None;
                 }
-                return Some(Ok(Received {
+                let out = Received {
                     has_sender: true,
                     data: Vec::new(),
                     length: 0,
                     truncated: false,
-                    rights,
-                    credentials,
-                    timestamp,
+                    rights: packet.rights.clone(),
+                    credentials: packet.credentials,
+                    timestamp: packet.timestamp,
                     source: Vec::new(),
                     options,
-                }));
+                };
+                if !accept(&out) {
+                    return None;
+                }
+                // recvmsg(0) detaches SCM_RIGHTS without consuming payload.
+                if flags & 2 == 0 {
+                    packet.rights = None;
+                }
+                return Some(Ok(out));
             }
             if self.kind != 1 {
                 let packet = queue.front().expect("packet");
@@ -426,6 +466,9 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
                         .map_or_else(Vec::new, |charge| charge.as_ref().to_vec()),
                     options,
                 };
+                if !accept(&out) {
+                    return None;
+                }
                 if flags & 2 == 0 {
                     // The returned rights clone keeps every original OFD
                     // alive. Only the sender charge can notify on retirement;
@@ -476,22 +519,38 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
                     break;
                 }
             }
+            if flags & 2 == 0
+                && (flags & 0x100 != 0 || self.receive_low_water[side] > 1)
+                && flags & 0x40 == 0
+                && !eof
+                && !boundary
+                && bytes.len()
+                    < if flags & 0x100 != 0 {
+                        count
+                    } else {
+                        count.min(self.receive_low_water[side])
+                    }
+                && rights.is_none()
+            {
+                return Some(Err(NetError(11)));
+            }
+            let length = bytes.len();
+            let out = Received {
+                has_sender: true,
+                data: bytes,
+                length,
+                truncated: false,
+                rights,
+                credentials,
+                timestamp,
+                source: Vec::new(),
+                options,
+            };
+            if !accept(&out) {
+                return None;
+            }
             if flags & 2 == 0 {
-                if (flags & 0x100 != 0 || self.receive_low_water[side] > 1)
-                    && flags & 0x40 == 0
-                    && !eof
-                    && !boundary
-                    && bytes.len()
-                        < if flags & 0x100 != 0 {
-                            count
-                        } else {
-                            count.min(self.receive_low_water[side])
-                        }
-                    && rights.is_none()
-                {
-                    return Some(Err(NetError(11)));
-                }
-                let mut remaining = bytes.len();
+                let mut remaining = length;
                 while remaining != 0 {
                     let packet = queue.front_mut().expect("stream bytes");
                     let n = remaining.min(packet.data.len() - self.head[side]);
@@ -503,23 +562,12 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
                         queue.pop_front();
                     }
                 }
-                self.used[side] -= bytes.len();
-                if !bytes.is_empty() {
+                self.used[side] -= length;
+                if length != 0 {
                     self.epochs[peer][1] = self.epochs[peer][1].wrapping_add(1);
                 }
             }
-            let length = bytes.len();
-            Some(Ok(Received {
-                has_sender: true,
-                data: bytes,
-                length,
-                truncated: false,
-                rights,
-                credentials,
-                timestamp,
-                source: Vec::new(),
-                options,
-            }))
+            Some(Ok(out))
         })();
         (result, retired)
     }
@@ -600,6 +648,87 @@ mod tests {
             .0
             .unwrap()
             .unwrap()
+    }
+    #[test]
+    fn supply_observes_admission_and_can_defer_without_charging() {
+        let mut q = Queue::new(1, true, 4);
+        send(&mut q, b"123", None);
+        assert_eq!(
+            q.send_with::<false, false>(
+                0,
+                4,
+                None,
+                None,
+                false,
+                || unreachable!(),
+                |_| unreachable!(),
+                |n| {
+                    assert_eq!(n, 1);
+                    Err(NetError(14))
+                }
+            ),
+            Err(NetError(14))
+        );
+        assert_eq!(read(&mut q, 8, 0).data, b"123");
+        let mut q = Queue::new(2, true, 128);
+        assert_eq!(
+            q.send_with::<true, true>(
+                0,
+                97,
+                None,
+                None,
+                false,
+                || unreachable!(),
+                |_| unreachable!(),
+                |_| panic!()
+            ),
+            Err(NetError(90))
+        );
+        assert_eq!(
+            q.send_with::<true, true>(
+                0,
+                1,
+                None,
+                None,
+                false,
+                || unreachable!(),
+                |_| unreachable!(),
+                |_| Err(NetError(14))
+            ),
+            Err(NetError(14))
+        );
+        assert_eq!(q.poll(1, 1, None).0, 0);
+    }
+
+    #[test]
+    fn only_ready_records_reach_copy_admission() {
+        let mut q = Queue::new(1, true, 8192);
+        send(&mut q, b"a", None);
+        assert!(matches!(
+            q.receive_if::<false>(1, 2, 0x100, true, true, |_| panic!())
+                .0,
+            Some(Err(NetError(11)))
+        ));
+        send(&mut q, b"b", Some(&42));
+        send(&mut q, b"c", None);
+        for flags in [0, 2, 0x100] {
+            let before = q.poll(0, 4, None);
+            let (record, charge) = q.receive_if::<false>(1, 8, flags, true, true, |msg| {
+                assert_eq!(msg.data, b"ab");
+                assert_eq!(msg.rights, Some(42));
+                false
+            });
+            assert!(record.is_none() && charge.is_none());
+            assert_eq!(q.poll(0, 4, None), before);
+            assert_eq!(q.readable_bytes(1), 3);
+        }
+        assert_eq!(read(&mut q, 1, 0).data, b"a");
+        assert!(q
+            .receive_if::<false>(1, 0, 0, true, true, |_| false)
+            .0
+            .is_none());
+        assert_eq!(read(&mut q, 0, 0).rights, Some(42));
+        assert_eq!(read(&mut q, 2, 0).data, b"bc");
     }
     #[test]
     fn deferred_error_is_local_and_consumed_once() {
@@ -712,6 +841,11 @@ mod tests {
             ),
             Ok(0)
         );
+        let (msg, token) = q.receive_if::<true>(0, 8, 0, true, true, |msg| {
+            assert_eq!(msg.source, b"src");
+            false
+        });
+        assert!(msg.is_none() && token.is_none());
         for flags in [2, 0] {
             let (msg, token) = q.receive::<true>(0, 8, flags, true, true);
             let msg = msg.unwrap().unwrap();

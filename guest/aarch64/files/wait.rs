@@ -176,7 +176,13 @@ impl Files {
             Call::Io(io) if self.is_tty(&io.open) => {
                 self.tty.as_mut().unwrap().progress(io, &self.root, bit)
             }
-            Call::Unix(req) => req.progress(self, bit),
+            Call::Unix(req) => {
+                let result = req.progress(self, bit);
+                if let Some(page) = req.take_page() {
+                    return self.handoff(call, Step::Page(page));
+                }
+                result
+            }
             Call::Epoll(wait) => wait.progress(self, bit),
             Call::Io(io) if matches!(io.open.object, Object::Watch(_)) => io.watch(bit),
             Call::Io(io) if matches!(io.open.object, Object::Event(_)) => io.counter(bit),
@@ -230,7 +236,7 @@ impl Files {
             Step::Page(page) if !self.root.pending() => {
                 let (id, pos) = page.source();
                 if let Err(e) = self.root.fetch(id, pos) {
-                    return Outcome::Ready(Err(e));
+                    return Outcome::Ready(call.query_error(e));
                 }
                 self.park(call, Some(Resume::Buffer(schedule::slot(), page)));
                 return Outcome::Blocked;
@@ -281,6 +287,14 @@ impl Files {
             return Outcome::Ready(Ok(original));
         }
         let done = match (waiting.as_mut(), result) {
+            (Some(Call::Unix(req)), Err(e)) => {
+                if req.defer_error(e) {
+                    return Outcome::Ready(Ok(0));
+                }
+                let result = req.query_error(e);
+                waiting.take();
+                return Outcome::Ready(result);
+            }
             (Some(Call::Io(io)), Err(_)) if io.done != 0 => {
                 let done = io.done;
                 waiting.take();

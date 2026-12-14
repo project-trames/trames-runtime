@@ -899,19 +899,27 @@ pub fn complete() -> Outcome {
 }
 
 pub(crate) use wait::demand;
-// These objects have their own transfer cursor or consume no payload.
-pub(crate) fn deferred(fd: u32) -> bool {
+// Describe the work still needed before the descriptor owns its cursor.
+pub(crate) enum Prepare {
+    None,
+    Vectors,
+    All,
+}
+pub(crate) fn prepare_io(fd: u32) -> Prepare {
     let owner = FILES.0.borrow();
     let files = owner.as_ref().unwrap();
     let Ok(slot) = files.slot(fd) else {
-        return true;
+        return Prepare::None;
     };
     match slot.open.object {
-        Object::Pipe(_) => true,
-        Object::Node(id) => {
-            matches!(files.root.node(id).kind(), FILE | NULL) && !files.is_tty(&slot.open)
+        Object::Socket(_) => Prepare::None,
+        Object::Pipe(_) => Prepare::Vectors,
+        Object::Node(id)
+            if matches!(files.root.node(id).kind(), FILE | NULL) && !files.is_tty(&slot.open) =>
+        {
+            Prepare::Vectors
         }
-        _ => false,
+        _ => Prepare::All,
     }
 }
 pub use wait::{resume, Resumed};

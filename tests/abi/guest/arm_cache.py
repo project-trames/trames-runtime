@@ -63,11 +63,28 @@ def check(args, archive, image=None):
         'K': ('failed-fault', 3),
         'L': ('no-access', 0),
         'M': ('replace-pending', 1),
+        'N': ('socket-short', 1),
+        'O': ('socket-vectors', 4),
+        'P': ('socket-rights', 4),
+        'Q': ('socket-lengths', 6),
+        'R': ('socket-fault', 1),
+        'S': ('socket-prefix', 2),
+        'T': ('socket-rejected', 0),
+        'U': ('socket-metadata', 2),
+        'V': ('socket-replace', 1),
+        'W': ('socket-partial', 1),
+        'X': ('socket-room', 1),
+        'Y': ('socket-address', 3),
+        'Z': ('socket-compete', 1),
     }
     groups = ['abcdeffgh' if image else 'abcdefgh', 'j', 'aA']
     if image:
         groups += ['i', 'B', 'aC', 'kl', 'mn', 'okwpqvturs', 'oxyz']
     groups += ['DEFGIJKLMH' if image else 'DEFGILH']
+    groups += ['DNOPQRSTUVWXYZ' if image else 'DNOPQTUY']
+    socket_blocks = {'N': [0], 'O': [0, 128, 256, 384], 'P': [0, 128, 255, 256],
+                     'Q': [0, 1, 128, 129, 256, 384], 'T': [], 'U': [1, 2], 'X': [0],
+                     'Y': [0, 1, 256]}
     for group in groups:
         with tempfile.TemporaryDirectory() as d:
             folder = Path(d)
@@ -84,11 +101,11 @@ def check(args, archive, image=None):
                     continue
                 mode = '--store'
                 audit = None
-                if k in 'yzEL':
+                if k in 'yzEL' or k in socket_blocks:
                     mode, audit = '--store-audit', []
-                if k == 'K':
+                if k in 'KRSW':
                     mode = '--store-fail-read'
-                if k in 'wCJM':
+                if k in 'wCJMVZ':
                     mode = '--store-delay'
                 if k == 'f':
                     mode = '--store-early' if group[i-1] == k else '--store-delay'
@@ -107,6 +124,8 @@ def check(args, archive, image=None):
                     raise ValueError(f'{label} unexpected namespace requests {directory}')
                 if k == 'E' and sorted(audit) != [(0, block * 8192) for block in (0, 128, 256, 384, 511)]:
                     raise ValueError(f'unexpected sparse offsets {audit}')
+                if k in socket_blocks and sorted(audit) != [(0, b * 8192) for b in socket_blocks[k]]:
+                    raise ValueError(f'{label} unexpected socket reads {audit}')
                 if k == 'L' and audit:
                     raise ValueError(f'protected mapping read {audit}')
                 if k in 'yz':
@@ -132,7 +151,7 @@ def check(args, archive, image=None):
                 # image can begin first, or finish before the other starts.
                 if k == 'v' and blocked > 2 * (small + 1) + 1:
                     raise ValueError(f'small exec starved: {result}')
-                contenders = 2 if k in 'wC' else int(k != 'M')
+                contenders = 2 if k in 'wC' else int(k not in 'MVZ')
                 if mode == '--store-delay' and (blocked != contenders or not min(progress, idle, stale)):
                     raise ValueError(f'no concurrent progress: {result}')
                 if mode == '--store-early' and not early:

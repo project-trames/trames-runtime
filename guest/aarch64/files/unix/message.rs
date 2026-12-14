@@ -7,31 +7,36 @@ use net::{NetError, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, MSG_WAITALL};
 
 struct Header {
     at: u64,
+    iov: u64,
+    count: u64,
     name: u64,
     size: u32,
     control: u64,
     capacity: u64,
 }
 impl Header {
-    fn import(at: u64) -> Result<(Self, Buffers), u32> {
+    fn import(at: u64) -> Result<Self, u32> {
         let mut raw = [0; 56];
         memory::read(at, &mut raw)?;
         let word = |idx: usize| u64::from_le_bytes(raw[idx..idx + 8].try_into().unwrap());
         if word(24) > 1024 {
             return Err(90);
         }
-        Ok((
-            Self {
-                at,
-                name: word(0),
-                size: word(8) as u32,
-                control: word(32),
-                capacity: word(40),
-            },
-            Buffers::import(true, word(16), word(24))?,
-        ))
+        Ok(Self {
+            at,
+            iov: word(16),
+            count: word(24),
+            name: word(0),
+            size: word(8) as u32,
+            control: word(32),
+            capacity: word(40),
+        })
     }
-    fn import_control(&self, files: &Files) -> Result<(Option<Rights>, bool), u32> {
+    fn import_control(
+        &self,
+        files: &Files,
+        pages: &mut Pages,
+    ) -> Result<(Option<Rights>, bool), u32> {
         if self.capacity > 65536 {
             return Err(105);
         }
@@ -39,8 +44,11 @@ impl Header {
         let fds = net::local_input(
             self.capacity,
             |offset, bytes| {
-                memory::read(self.control.checked_add(offset).ok_or(NetError(14))?, bytes)
-                    .map_err(NetError)
+                let at = self.control.checked_add(offset).ok_or(NetError(14))?;
+                pages
+                    .range(files, at, bytes.len(), false)
+                    .map_err(NetError)?;
+                memory::read(at, bytes).map_err(NetError)
             },
             |ids| {
                 if ids != credentials() {
@@ -66,13 +74,12 @@ impl Header {
             explicit,
         ))
     }
-    fn export(
+    fn control<'a>(
         &self,
-        files: &mut Files,
+        scratch: &'a mut [u8; net::LOCAL_CONTROL_INLINE],
         msg: &channel::Received<Rights>,
-        flags: u32,
-        name: &[u8],
-    ) -> Result<(), u32> {
+        install: impl FnOnce(usize) -> (Vec<u32>, bool),
+    ) -> (alloc::borrow::Cow<'a, [u8]>, bool) {
         let cred = (msg.options[0] != 0 && msg.has_sender)
             .then(|| msg.credentials.unwrap_or([0, 65534, 65534]));
         let stamp = msg.timestamp.filter(|_| msg.options[1] != 0).map(|mut ts| {
@@ -81,20 +88,61 @@ impl Header {
             }
             (msg.options[1], ts)
         });
+        net::local_control(scratch, self.capacity as usize, cred, stamp, install)
+    }
+
+    // Plan with the same control encoder as export. A cold destination
+    // must not reserve file numbers while another task can fill the table.
+    fn prepare(
+        &self,
+        files: &Files,
+        pages: &mut Pages,
+        msg: &channel::Received<Rights>,
+        name: usize,
+    ) -> Result<(), u32> {
+        if self.name != 0 {
+            pages.range(files, self.name, name.min(self.size as usize), true)?;
+            pages.range(files, self.at + 8, 4, true)?;
+        }
+        if self.capacity != 0 {
+            let mut scratch = [0; net::LOCAL_CONTROL_INLINE];
+            let (data, _) = self.control(&mut scratch, msg, |slots| {
+                let count = msg.rights.as_ref().map_or(0, |r| r.fds.len().min(slots));
+                let mut next = 0;
+                let mut fds = Vec::new();
+                for _ in 0..count {
+                    let Some(fd) = files.table.available(next, process::nofile()) else {
+                        break;
+                    };
+                    fds.push(fd);
+                    next = fd + 1;
+                }
+                (fds, false)
+            });
+            pages.range(files, self.control, data.len(), true)?;
+        }
+        pages.range(files, self.at + 40, 12, true)
+    }
+    fn export(
+        &self,
+        files: &mut Files,
+        msg: &channel::Received<Rights>,
+        flags: u32,
+        name: &[u8],
+    ) -> Result<(), u32> {
         let mut scratch = [0; net::LOCAL_CONTROL_INLINE];
         let mut installed = Vec::new();
-        let (data, lost) =
-            net::local_control(&mut scratch, self.capacity as usize, cred, stamp, |slots| {
-                let Some(rights) = msg.rights.as_ref() else {
-                    return (Vec::new(), false);
-                };
-                let mut iter = rights.fds.iter().take(slots).map(|o| Slot {
-                    open: o.clone(),
-                    flag: (flags & 0x40000000 != 0).into(),
-                });
-                installed = files.table.receive(&mut iter, process::nofile());
-                (installed.clone(), installed.len() < rights.fds.len())
+        let (data, lost) = self.control(&mut scratch, msg, |slots| {
+            let Some(rights) = msg.rights.as_ref() else {
+                return (Vec::new(), false);
+            };
+            let mut iter = rights.fds.iter().take(slots).map(|o| Slot {
+                open: o.clone(),
+                flag: (flags & 0x40000000 != 0).into(),
             });
+            installed = files.table.receive(&mut iter, process::nofile());
+            (installed.clone(), installed.len() < rights.fds.len())
+        });
         let out_flags = (flags & 0x40000000)
             | if msg.truncated { MSG_TRUNC } else { 0 }
             | if lost { 8 } else { 0 };
@@ -121,13 +169,88 @@ fn credentials() -> [u32; 3] {
     [schedule::current().tgid, uid, gid]
 }
 
+// An imported header and vector list are snapshots. A control or payload
+// wait may resume after another thread has rewritten the original msghdr.
+#[derive(Default)]
+pub(super) struct Import {
+    header: Option<Header>,
+    buffers: Option<Buffers>,
+    addr: Option<Vec<u8>>,
+}
+impl Import {
+    pub(super) fn operation(
+        &mut self,
+        files: &Files,
+        socket: &Socket,
+        n: u32,
+        a: [u64; 6],
+        pages: &mut Pages,
+    ) -> Result<Operation, u32> {
+        match n {
+            211 | 212 => {
+                return self
+                    .load(files, socket, n, a[1], a[2] as u32, pages)
+                    .map(Operation::Message)
+            }
+            243 | 269 => {
+                if n == 243 && a[4] != 0 {
+                    pages.range(files, a[4], 16, false)?;
+                }
+                return batch::Batch::new(socket, n, a).map(Operation::Batch);
+            }
+            65 | 66 if a[2] <= 1024 => pages.range(files, a[1], a[2] as usize * 16, false)?,
+            206 if a[4] != 0 && (2..=110).contains(&(a[5] as u32)) => {
+                pages.range(files, a[4], a[5] as u32 as usize, false)?
+            }
+            _ => {}
+        }
+        Message::new(files, socket, n, a).map(Operation::Message)
+    }
+
+    pub(super) fn load(
+        &mut self,
+        files: &Files,
+        socket: &Socket,
+        n: u32,
+        at: u64,
+        flags: u32,
+        pages: &mut Pages,
+    ) -> Result<Message, u32> {
+        if self.header.is_none() {
+            pages.range(files, at, 56, false)?;
+            self.header = Some(Header::import(at)?);
+        }
+        let h = self.header.as_ref().unwrap();
+        if self.buffers.is_none() {
+            pages.range(files, h.iov, h.count as usize * 16, false)?;
+            self.buffers = Some(Buffers::import(true, h.iov, h.count)?);
+        }
+        let (rights, explicit) = if n == 211 {
+            if self.addr.is_none() && h.name != 0 && h.size != 0 {
+                if (2..=110).contains(&h.size) {
+                    pages.range(files, h.name, h.size as usize, false)?;
+                }
+                self.addr = Some(address::input(h.name, h.size)?);
+            }
+            h.import_control(files, pages)?
+        } else {
+            (None, false)
+        };
+        let mut msg = Message::from_buffers(socket, n, flags, self.buffers.take().unwrap())?;
+        msg.header = self.header.take();
+        msg.addr = self.addr.take();
+        msg.rights = rights;
+        msg.explicit = explicit;
+        Ok(msg)
+    }
+}
+
 pub(super) struct Message {
     pub flags: u32,
     pub done: usize,
     n: u32,
     read: bool,
-    buffers: Buffers,
-    staged: Vec<u8>,
+    pub(super) buffers: Buffers,
     pub(super) send: Option<Send>,
     addr: Option<Vec<u8>>,
     output: Option<(u64, u64)>,
@@ -137,44 +260,33 @@ pub(super) struct Message {
 }
 impl Message {
     pub(super) fn new(files: &Files, socket: &Socket, n: u32, a: [u64; 6]) -> Result<Self, u32> {
+        let flags = if matches!(n, 206 | 207) {
+            a[3] as u32
+        } else {
+            0
+        };
+        let send = if n == 71 {
+            Some(Send::new(files, a)?)
+        } else {
+            None
+        };
+        let buffers = if n == 71 {
+            Buffers::import(false, 0, 0)?
+        } else {
+            Buffers::import(matches!(n, 65 | 66), a[1], a[2])?
+        };
+        let mut msg = Self::from_buffers(socket, n, flags, buffers)?;
+        msg.send = send;
+        if n == 206 && a[4] != 0 && a[5] != 0 {
+            msg.addr = Some(address::input(a[4], a[5] as u32)?);
+        }
+        if n == 207 && a[4] != 0 {
+            msg.output = Some((a[4], a[5]));
+        }
+        Ok(msg)
+    }
+    fn from_buffers(socket: &Socket, n: u32, flags: u32, buffers: Buffers) -> Result<Self, u32> {
         let read = matches!(n, 63 | 65 | 207 | 212);
-        let flags = match n {
-            206 | 207 => a[3] as u32,
-            211 | 212 => a[2] as u32,
-            _ => 0,
-        };
-        let mut header = None;
-        let mut addr = None;
-        let mut output = None;
-        let mut rights = None;
-        let mut explicit = false;
-        let mut send = None;
-        let buffers = match n {
-            211 | 212 => {
-                let (h, b) = Header::import(a[1])?;
-                if !read {
-                    (rights, explicit) = h.import_control(files)?;
-                    if h.name != 0 && h.size != 0 {
-                        addr = Some(address::input(h.name, h.size)?);
-                    }
-                }
-                header = Some(h);
-                b
-            }
-            71 => {
-                send = Some(Send::new(files, a)?);
-                Buffers::import(false, 0, 0)?
-            }
-            _ => {
-                if n == 206 && a[4] != 0 && a[5] != 0 {
-                    addr = Some(address::input(a[4], a[5] as u32)?)
-                }
-                if n == 207 && a[4] != 0 {
-                    output = Some((a[4], a[5]))
-                }
-                Buffers::import(matches!(n, 65 | 66), a[1], a[2])?
-            }
-        };
         if read {
             channel::check_receive(socket.kind, buffers.remaining.min(CAP), flags, CAP)
                 .map_err(|e| e.0)?;
@@ -187,13 +299,12 @@ impl Message {
             n,
             read,
             buffers,
-            staged: Vec::new(),
-            send,
-            addr,
-            output,
-            header,
-            rights,
-            explicit,
+            send: None,
+            addr: None,
+            output: None,
+            header: None,
+            rights: None,
+            explicit: false,
         })
     }
 
@@ -203,9 +314,10 @@ impl Message {
         socket: &Rc<Socket>,
         immediate: bool,
         wait: &mut Option<Rc<Notify>>,
+        pages: &mut Pages,
     ) -> ResultCode {
         if self.read {
-            return self.receive(files, socket, immediate);
+            return self.receive(files, socket, immediate, pages);
         }
         if self.addr.is_some() && socket.kind != 2 {
             return Err(106);
@@ -244,85 +356,55 @@ impl Message {
         if let Some(rights) = &self.rights {
             target.check_cycle(rights)?
         }
-        let send = |bytes: &[u8], rights: Option<&Rights>, explicit: bool| -> ResultCode {
-            let clock = || time::timestamp();
-            let n = if addressed {
-                socket
-                    .with_data(|d, s| {
-                        assert_eq!(s, 0);
-                        d.check_datagram_send(bytes.len())
-                    })
-                    .map_err(|e| e.0)?;
-                let source = socket.budget.source(socket.name.borrow().clone());
-                target.with_data(|d, _| {
-                    d.send::<true, true>(
-                        1,
-                        bytes,
-                        rights,
-                        Some(credentials()),
-                        explicit,
-                        clock,
-                        |n| source.charge::<Rights>(n),
-                    )
-                })
-            } else {
-                socket.with_data(|d, s| {
-                    d.send::<false, false>(
-                        s,
-                        bytes,
-                        rights,
-                        Some(credentials()),
-                        explicit,
-                        clock,
-                        |_| unreachable!(),
-                    )
-                })
-            }
-            .map_err(|e| e.0)?;
-            if let Some(r) = rights.filter(|_| n != 0 || socket.kind != 1) {
-                target.incoming.borrow_mut().push(Rc::downgrade(r));
-            }
-            target.notify.wake();
-            Ok(n as u64)
+        let dest = Destination {
+            socket,
+            target: &target,
+            addressed,
         };
         if let Some(file) = &self.send {
-            return file.progress(&files.root, |bytes| send(bytes, None, false));
+            return file.progress(&files.root, |bytes| {
+                dest.send(bytes.len(), None, false, |n| Ok(&bytes[..n]))
+            });
         }
         if socket.kind != 1 && self.buffers.remaining > CAP {
             return Err(90);
         }
+        let mut staged = Vec::new();
         loop {
-            if self.staged.is_empty() {
-                let max = if socket.kind == 1 {
-                    socket.with_data(|d, s| {
-                        d.buffer_size(s, false).saturating_sub(d.outgoing_bytes(s))
-                    })
-                } else {
-                    CAP
-                };
-                if max == 0 && self.buffers.remaining != 0 {
-                    socket.with_data(|d, s| d.send_check(s)).map_err(|e| e.0)?;
-                    return Err(11);
-                }
-                self.staged.resize(max.min(self.buffers.remaining), 0);
-                self.buffers.copy(true, &mut self.staged)?;
-            }
-            let n = send(&self.staged, self.rights.as_ref(), self.explicit)? as usize;
+            let buffers = &mut self.buffers;
+            let bytes = &mut staged;
+            let pages = &mut *pages;
+            let root = &files.root;
+            let n = dest.send(
+                buffers.remaining,
+                self.rights.as_ref(),
+                self.explicit,
+                move |n| {
+                    pages
+                        .require(buffers.pending(root, n, false))
+                        .map_err(NetError)?;
+                    bytes.resize(n, 0);
+                    buffers.peek(bytes).map_err(NetError)?;
+                    Ok(bytes.as_slice())
+                },
+            )? as usize;
+            self.buffers.advance(n);
             self.done += n;
             self.rights = None;
             self.explicit = false;
-            self.staged.drain(..n);
-            if immediate
-                || socket.kind != 1
-                || n == 0
-                || self.buffers.remaining == 0 && self.staged.is_empty()
-            {
+            if immediate || socket.kind != 1 || n == 0 || self.buffers.remaining == 0 {
                 return Ok(self.done as u64);
             }
         }
     }
 
-    fn receive(&mut self, files: &mut Files, socket: &Socket, immediate: bool) -> ResultCode {
+    fn receive(
+        &mut self,
+        files: &mut Files,
+        socket: &Socket,
+        immediate: bool,
+        pages: &mut Pages,
+    ) -> ResultCode {
         let stream = socket.kind == 1;
         if socket.kind != 2 && socket.link.borrow().peer.is_none() {
             return Err(if stream { 22 } else { 107 });
@@ -336,19 +418,53 @@ impl Message {
             CAP
         };
         let count = self.buffers.remaining.min(cap);
-        if stream && count != 0 {
-            let available = socket.with_data(|d, s| d.readable_bytes(s));
-            self.buffers.check_write(count.min(available))?;
-        }
         let addressed = socket.link.borrow().addressed;
+        let peer = if addressed {
+            Vec::new()
+        } else {
+            socket.peer_name()?
+        };
+        let mut admitted: Result<(), u32> = Ok(());
+        let accept = |msg: &channel::Received<Rights>| {
+            admitted = (|| {
+                if memory::has_cold() {
+                    pages.require(self.buffers.pending(&files.root, msg.data.len(), true))?;
+                    let len = if addressed {
+                        msg.source.len()
+                    } else {
+                        peer.len()
+                    };
+                    let len = if len == 2 { 0 } else { len };
+                    if let Some((at, size)) = self.output {
+                        pages.range(files, size, 4, false)?;
+                        let mut raw = [0; 4];
+                        memory::read(size, &mut raw)?;
+                        let max = i32::from_le_bytes(raw);
+                        if max > 0 {
+                            pages.range(files, at, len.min(max as usize), true)?;
+                        }
+                        pages.range(files, size, 4, true)?;
+                    }
+                    if let Some(h) = &self.header {
+                        h.prepare(files, pages, msg, len)?;
+                    }
+                }
+                if stream && !msg.data.is_empty() {
+                    self.buffers.check_write(msg.data.len())?;
+                }
+                Ok(())
+            })();
+            admitted.is_ok()
+        };
         let (result, charge) = socket.with_data(|d, s| {
             if addressed {
-                d.receive::<true>(s, count, flags, true, self.n >= 207)
+                d.receive_if::<true>(s, count, flags, true, self.n >= 207, accept)
             } else {
-                d.receive::<false>(s, count, flags, true, self.n >= 207)
+                d.receive_if::<false>(s, count, flags, true, self.n >= 207, accept)
             }
         });
         drop(charge);
+        admitted?;
         let mut msg = result.unwrap().map_err(|e| e.0)?;
         if flags & MSG_PEEK == 0 && msg.has_sender {
             socket.changed()
@@ -362,7 +478,7 @@ impl Message {
         let name = if addressed {
             core::mem::take(&mut msg.source)
         } else {
-            socket.peer_name()?
+            peer
         };
         let name = if name.len() == 2 { &[][..] } else { &name };
         if let Some((at, len)) = self.output {
@@ -383,6 +499,72 @@ impl Message {
             return Err(11);
         }
         Ok(self.done as u64)
+    }
+}
+
+struct Destination<'a> {
+    socket: &'a Socket,
+    target: &'a Socket,
+    addressed: bool,
+}
+impl Destination<'_> {
+    fn send<'a>(
+        &self,
+        length: usize,
+        rights: Option<&Rights>,
+        explicit: bool,
+        supply: impl FnOnce(usize) -> Result<&'a [u8], NetError>,
+    ) -> ResultCode {
+        let Self {
+            socket,
+            target,
+            addressed,
+        } = *self;
+        let clock = || time::timestamp();
+        let n = if addressed {
+            socket
+                .with_data(|d, s| {
+                    assert_eq!(s, 0);
+                    d.check_datagram_send(length)
+                })
+                .map_err(|e| e.0)?;
+            let (used, limit, _) = socket.budget.snapshot();
+            if used >= limit {
+                return Err(11);
+            }
+            let source = socket.budget.source(socket.name.borrow().clone());
+            target.with_data(|d, _| {
+                d.send_with::<true, true>(
+                    1,
+                    length,
+                    rights,
+                    Some(credentials()),
+                    explicit,
+                    clock,
+                    |n| source.charge::<Rights>(n),
+                    supply,
+                )
+            })
+        } else {
+            socket.with_data(|d, s| {
+                d.send_with::<false, false>(
+                    s,
+                    length,
+                    rights,
+                    Some(credentials()),
+                    explicit,
+                    clock,
+                    |_| unreachable!(),
+                    supply,
+                )
+            })
+        }
+        .map_err(|e| e.0)?;
+        if let Some(r) = rights.filter(|_| n != 0 || socket.kind != 1) {
+            target.incoming.borrow_mut().push(Rc::downgrade(r));
+        }
+        target.notify.wake();
+        Ok(n as u64)
     }
 }
 

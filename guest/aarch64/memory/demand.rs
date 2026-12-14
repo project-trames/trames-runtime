@@ -2,7 +2,7 @@
 //! Resolve cold file pages before crossing a syscall's first effect.
 //! Nested descriptors use ordinary guest reads. Payload probing never
 //! promotes a COW page, changes a file offset or consumes input. Regular
-//! files and pipes resolve the available payload in their continuation.
+//! files, pipes and sockets resolve the available payload in their continuation.
 //! In particular no page wait can retain a descriptor borrow or a lock.
 use super::{address, fault_access, read, Access, PAGE_SIZE};
 use crate::files;
@@ -118,12 +118,6 @@ impl Probe {
         }
         Ok(())
     }
-    fn message(&self, at: u64, access: Access) -> Check {
-        let [name, size, iov, count, control, len, _] = self.words(at)?;
-        self.vectors(iov, count, access)?;
-        self.range(name, (size as u32).min(110) as u64, access)?;
-        self.range(control, len.min(65536), access)
-    }
     fn arguments(&self, n: u32, [a, b, c, d, e, f]: [u64; 6], sp: u64) -> Check {
         use Access::{Read, Write};
         match n {
@@ -151,14 +145,20 @@ impl Probe {
             }
             45 | 49 => self.string(a)?,
             59 => self.output(a, 8)?,
-            63..=68 if files::deferred(a as u32) => {
-                if matches!(n, 65 | 66) && c <= 1024 {
-                    self.input(b, c * 16)?;
+            61 => self.output(b, c)?,
+            63..=68 => match files::prepare_io(a as u32) {
+                files::Prepare::None => {}
+                files::Prepare::Vectors => {
+                    if matches!(n, 65 | 66) && c <= 1024 {
+                        self.input(b, c * 16)?;
+                    }
                 }
-            }
-            61 | 63 | 67 => self.output(b, c)?,
-            64 | 68 => self.input(b, c)?,
-            65 | 66 => self.vectors(b, c, if n == 65 { Write } else { Read })?,
+                files::Prepare::All => match n {
+                    63 | 67 => self.output(b, c)?,
+                    64 | 68 => self.input(b, c)?,
+                    _ => self.vectors(b, c, if n == 65 { Read } else { Write })?,
+                },
+            },
             71 => self.input(c, 8)?,
             72 => {
                 for set in [b, c, d] {
@@ -247,21 +247,11 @@ impl Probe {
                 self.input(c, 4)?;
                 self.output(b, 110)?;
             }
-            206 => {
-                self.input(b, c)?;
-                self.input(e, f.min(110))?;
-            }
-            207 => {
-                self.output(b, c)?;
-                self.input(f, 4)?;
-                self.output(e, 110)?;
-            }
             208 => self.input(d, e.min(16))?,
             209 => {
                 self.input(e, 4)?;
                 self.output(d, 16)?;
             }
-            211 | 212 => self.message(b, if n == 211 { Read } else { Write })?,
             220 => {
                 self.output(c, 4)?;
                 self.output(e, 4)?;
@@ -272,16 +262,6 @@ impl Probe {
                 self.argv(c)?;
             }
             240 => self.input(d, 128)?,
-            243 | 269 => {
-                if n == 243 {
-                    self.input(e, 16)?;
-                }
-                for i in 0..c.min(1024) {
-                    let at = b.saturating_add(i * 64);
-                    self.message(at, if n == 269 { Read } else { Write })?;
-                    self.output(at.saturating_add(56), 4)?;
-                }
-            }
             260 => {
                 self.output(b, 4)?;
                 self.output(d, 144)?;

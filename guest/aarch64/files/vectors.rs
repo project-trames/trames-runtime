@@ -16,6 +16,20 @@ fn range(base: u64, count: u64) -> Result<(), u32> {
 
 pub(super) const MAX: usize = 0x7ffff000;
 
+pub(super) fn pending_range(
+    root: &crate::root::Root,
+    at: u64,
+    len: usize,
+    write: bool,
+) -> Option<memory::FileFrame> {
+    while let Some(source) = memory::cold_buffer(at, len, write) {
+        if !source.supply(root) {
+            return Some(source);
+        }
+    }
+    None
+}
+
 pub(super) struct Buffers {
     single: (u64, usize),
     parts: Vec<(u64, usize)>,
@@ -87,10 +101,8 @@ impl Buffers {
         };
         for &(at, len) in parts {
             let n = left.min(len);
-            while let Some(source) = memory::cold_buffer(at, n, write) {
-                if !source.supply(root) {
-                    return Some(source);
-                }
+            if let Some(source) = pending_range(root, at, n, write) {
+                return Some(source);
             }
             left -= n;
             if left == 0 {
@@ -139,6 +151,9 @@ impl Buffers {
                 memory::store(base, part)
             }
         })
+    }
+    pub fn advance(&mut self, count: usize) {
+        self.consume(count, |_, _| Ok(())).unwrap();
     }
     pub fn store(&mut self, mut data: &[u8]) -> Result<(), u32> {
         self.consume(data.len(), |base, n| {
