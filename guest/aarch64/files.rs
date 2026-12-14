@@ -149,6 +149,7 @@ struct Context {
 }
 
 struct Files {
+    keys: process::keys::Registry,
     handle_generation: u32,
     hub: inotify::Hub,
     streams: [metadata::Local; 3],
@@ -185,6 +186,7 @@ pub fn mount(root: Root, terminal: Option<usize>, inputs: [usize; 2]) {
         }
     }
     let mut files = Files {
+        keys: Default::default(),
         handle_generation: u32::from_le_bytes(memory::entropy::sample()[..4].try_into().unwrap()),
         hub: Default::default(),
         streams: Default::default(),

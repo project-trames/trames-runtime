@@ -48,7 +48,7 @@ mod memory_abi;
 pub use memory_abi::LinuxMemoryAbi;
 mod memory_lock;
 mod memory_queries;
-pub use keyctl::keyctl;
+pub use keyctl::{key_syscall, keyctl};
 mod personality;
 pub use personality::TaskPersonality;
 mod mempolicy;

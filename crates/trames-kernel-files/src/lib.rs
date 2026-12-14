@@ -16,6 +16,7 @@ pub mod eventfd;
 pub mod handle;
 pub mod inotify;
 pub mod io;
+pub mod keyrings;
 pub mod limits;
 pub mod locks;
 pub mod memfd;

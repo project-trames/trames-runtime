@@ -304,3 +304,34 @@ fn copy_range_flags_truncate_to_native_unsigned_int_before_validation() {
     assert_eq!(call.number, 285);
     assert_eq!(call.args, [3, 0x1000, 4, 0x1010, 4, 0]);
 }
+
+#[test]
+fn x86_session_key_calls_route_native_numbers_and_keep_restart_distinct() {
+    let mut linux = Linux::new(0);
+    let mut m = memory();
+    m.write(0x1000, b"user\0").unwrap();
+    m.write(0x1100, b"probe\0").unwrap();
+    m.write(0x1200, b"a\0b").unwrap();
+    let root = session(&mut linux, &mut m, 250, [1, 0, 0, 0, 0, 0]);
+    assert!((1..1 << 31).contains(&root));
+    let id = session(
+        &mut linux,
+        &mut m,
+        248,
+        [0x1000, 0x1100, 0x1200, 3, root, 0],
+    );
+    assert!((1..1 << 31).contains(&id));
+    assert_eq!(
+        session(&mut linux, &mut m, 249, [0x1000, 0x1100, 0, 0, 0, 0]),
+        id
+    );
+    assert_eq!(
+        session(&mut linux, &mut m, 250, [11, id, 0x1300, 3, 0, 0]),
+        3
+    );
+    assert_eq!(m.read_array::<3>(0x1300).unwrap(), *b"a\0b");
+    assert_eq!(
+        X86_64Abi::session_call(SyscallEntry::new(219, [0; 6], 0, 2)).number,
+        128
+    );
+}

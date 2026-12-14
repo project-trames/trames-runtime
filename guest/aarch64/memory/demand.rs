@@ -110,6 +110,25 @@ impl Probe {
         use trames_kernel::files::handle;
         use Access::{Read, Write};
         match n {
+            217 if d <= 32767 => {
+                self.bounded_string(a, 32)?;
+                self.string(b)?;
+                self.input(c, d)?;
+            }
+            218 => {
+                self.bounded_string(a, 32)?;
+                self.string(b)?;
+                self.string(c)?;
+            }
+            219 => match a as u32 {
+                1 => self.string(b)?,
+                2 if d <= 32767 => self.input(c, d)?,
+                10 => {
+                    self.bounded_string(c, 32)?;
+                    self.string(d)?;
+                }
+                _ => (),
+            },
             5..=16 | 463..=466 => {
                 if n >= 463 {
                     if matches!(n, 463 | 464) && (16..=4096).contains(&f) {

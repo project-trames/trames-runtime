@@ -103,7 +103,8 @@ def pack(kernel, user):
 
 def build(simd, negative, clobber, pause):
     target = 'aarch64-unknown-none' if simd else 'aarch64-unknown-none-softfloat'
-    args, directory = kernel_inputs(target, [], rebuild_core=simd)
+    # Bound EL1 code growth from inlining without borrowing either vCPU stack.
+    args, directory = kernel_inputs(target, [], rebuild_core=simd, opt_level=2)
     if simd:
         args.extend(['--cfg', 'kernel_simd'])
     if pause:

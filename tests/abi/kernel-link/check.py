@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 
-def kernel_inputs(target, features, *, rebuild_core=False):
+def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3):
     # Use Cargo's exact artifacts. A second manifest would resolve a different
     # lockfile, and building this as an example would add hosted dev dependencies.
     extra = ['-Zbuild-std=core,alloc', '-Zbuild-std-features=compiler-builtins-mem',
@@ -23,7 +23,7 @@ def kernel_inputs(target, features, *, rebuild_core=False):
     ], text=True)
     args = [
         'rustc', '--edition=2021', '--target', target, '-Cpanic=abort',
-        '-Copt-level=3', '-Clto=thin', '-Crelocation-model=static', '-Dwarnings',
+        f'-Copt-level={opt_level}', '-Clto=thin', '-Crelocation-model=static', '-Dwarnings',
     ]
     if rebuild_core:
         args.append('-Zunstable-options')

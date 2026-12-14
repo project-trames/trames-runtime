@@ -381,3 +381,104 @@ fn prctl_tid_and_auxv_resume_faulting_output_without_restarting() {
         }
     }
 }
+
+#[test]
+fn add_key_import_is_atomic_across_fault_or_cancel_and_request_sees_original_payload() {
+    for cancel in [false, true] {
+        let (mut memory, page) = memory();
+        let keys = SessionKeys::default();
+        let registry = Arc::new(KeyRegistry::default());
+        let c = Credentials::user(1000, 2000);
+        let root = keys.join(&registry, &c, None).unwrap();
+        memory.write(0x1000, b"user\0").unwrap();
+        memory.write(0x1100, b"probe\0").unwrap();
+        memory.write(0x2ff8, b"original").unwrap();
+        let mut add = TaskCopyCall::key_syscall(
+            217,
+            keys.clone(),
+            registry.clone(),
+            c.clone(),
+            [0x1000, 0x1100, 0x2ff8, 12, root, 0],
+        );
+        let lookup = |memory: &mut Memory| {
+            crate::key_syscall(
+                218,
+                &keys,
+                &registry,
+                &c,
+                [0x1000, 0x1100, 0, 0, 0, 0],
+                memory,
+            )
+        };
+        assert_eq!(add.check(&mut memory), None);
+        assert_eq!(lookup(&mut memory), Err(Errno(126)));
+        memory.write(0x2ff8, b"replaced").unwrap();
+        if cancel {
+            add.cancel();
+        }
+        page.finish();
+        let result = add.check(&mut memory).unwrap();
+        if cancel {
+            assert_eq!(result, Err(Errno(4)));
+            assert_eq!(lookup(&mut memory), Err(Errno(126)));
+        } else {
+            let id = result.unwrap();
+            assert_eq!(lookup(&mut memory), Ok(id));
+            assert_eq!(
+                crate::keyctl(
+                    &keys,
+                    &registry,
+                    &c,
+                    [11, id, 0x1200, 12, 0, 0],
+                    &mut memory
+                ),
+                Ok(12)
+            );
+            assert_eq!(
+                memory.read_array::<12>(0x1200).unwrap(),
+                *b"original\0\0\0\0"
+            );
+        }
+    }
+}
+
+#[test]
+fn read_key_owns_bytes_across_update_and_unlink() {
+    let (mut memory, page) = memory();
+    let keys = SessionKeys::default();
+    let registry = Arc::new(KeyRegistry::default());
+    let c = Credentials::user(1000, 2000);
+    let root = keys.join(&registry, &c, None).unwrap();
+    memory.write(0x1000, b"user\0").unwrap();
+    memory.write(0x1100, b"probe\0").unwrap();
+    memory.write(0x1200, b"original-tail").unwrap();
+    let id = crate::key_syscall(
+        217,
+        &keys,
+        &registry,
+        &c,
+        [0x1000, 0x1100, 0x1200, 13, root, 0],
+        &mut memory,
+    )
+    .unwrap();
+    let mut read = TaskCopyCall::keys(
+        keys.clone(),
+        registry.clone(),
+        c.clone(),
+        [11, id, 0x2ff8, 13, 0, 0],
+    );
+    assert_eq!(read.check(&mut memory), None);
+    assert_eq!(
+        crate::keyctl(&keys, &registry, &c, [2, id, 0x1100, 5, 0, 0], &mut memory),
+        Ok(0)
+    );
+    keys.clear(&registry, &c, root as i32).unwrap();
+    memory.write(0x2ff8, b"replaced").unwrap();
+    page.finish();
+    assert_eq!(read.check(&mut memory), Some(Ok(13)));
+    assert_eq!(memory.read_array::<13>(0x2ff8).unwrap(), *b"replaced-tail");
+    assert!(matches!(
+        keys.access(&registry, &c, id as i32, KeyOperation::Describe),
+        Err(Errno(126))
+    ));
+}

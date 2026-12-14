@@ -52,13 +52,18 @@ CASES = (
 )
 
 
-def volume(root, unit=SERVICE):
+def volume(root, unit=SERVICE, keys=None):
+    extra = {}
+    if keys:
+        unit = unit.replace(b'[Service]', b'[Service]\nKeyringMode=shared').replace(
+            b'exec /bin/true', b'exec /bin/probe s')
+        extra['usr/bin/probe'] = keys.read_bytes()
     return userspace(root, PROGRAMS, LIBS, {
         'etc/os-release': b'ID=debian\nVERSION_ID=13\n',
         'etc/passwd': b'root:x:0:0:root:/root:/bin/sh\n',
         'etc/group': b'root:x:0:\n',
         'etc/machine-id': b'd40458e667e24553be822dbf27801e42\n',
-        UNIT: unit,
+        UNIT: unit, **extra,
     }, directories=DIRECTORIES, executables=(INIT, 'usr/lib/systemd/systemd-executor'))
 
 
@@ -164,7 +169,7 @@ def launch(runner, folder, ram, pid1=False, console=False, service=False, powero
         if not re.search(r'^POWER 1 0 $', out, re.M) or data:
             raise ValueError(out)
     if (status != (0x4d350101 if poweroff else 0x4d350000) or 'FAULT 0 0 0\n' not in out or not 0 < stack < 65536
-            or missing - ({219, 280} if poweroff else set())):
+            or missing - ({280} if poweroff else set())):
         raise ValueError((out, data))
     return data, (calls, faults, stack, ns)
 
@@ -172,6 +177,7 @@ def launch(runner, folder, ram, pid1=False, console=False, service=False, powero
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', action='store_true')
+    parser.add_argument('--keys', type=Path, help='probe the shared session in the service')
     boot = parser.add_mutually_exclusive_group()
     boot.add_argument('--poweroff', action='store_true', help='verify successful unit shutdown and readback')
     boot.add_argument('--service', action='store_true', help='verify PID 1 launched the oneshot in its cgroup')
@@ -181,7 +187,7 @@ def main():
     parser.add_argument('root', type=Path)
     parser.add_argument('images', nargs='+', type=Path)
     args = parser.parse_args()
-    archive = volume(args.root, POWER_OFF if args.poweroff else PLACEMENT if args.service else SERVICE)
+    archive = volume(args.root, POWER_OFF if args.poweroff else PLACEMENT if args.service else SERVICE, args.keys)
     if len(archive) <= 10 * MIB:
         raise ValueError('fixture did not exercise the large archive slot')
     version = native(args.root.resolve()) if args.native else None

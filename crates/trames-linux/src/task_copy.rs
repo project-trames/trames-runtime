@@ -10,6 +10,7 @@ mod tests;
 enum Owner {
     Name(TaskName),
     Keys {
+        number: u32,
         keys: SessionKeys,
         registry: Arc<KeyRegistry>,
         credentials: Credentials,
@@ -35,8 +36,18 @@ impl TaskCopyCall {
         credentials: Credentials,
         args: [u64; 6],
     ) -> Self {
+        Self::key_syscall(219, keys, registry, credentials, args)
+    }
+    pub fn key_syscall(
+        number: u32,
+        keys: SessionKeys,
+        registry: Arc<KeyRegistry>,
+        credentials: Credentials,
+        args: [u64; 6],
+    ) -> Self {
         Self::new(
             Owner::Keys {
+                number,
                 keys,
                 registry,
                 credentials,
@@ -129,10 +140,12 @@ impl TaskCopyCall {
                         .map(|value| (value, None))
                 }
                 Owner::Keys {
+                    number,
                     keys,
                     registry,
                     credentials,
                 } => crate::keyctl::prepare(
+                    *number,
                     keys,
                     registry,
                     credentials,

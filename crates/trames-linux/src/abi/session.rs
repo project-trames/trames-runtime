@@ -417,6 +417,8 @@ impl SessionSyscallAbi for X86_64Abi {
             242 => 182, // mq_timedsend
             243 => 183, // mq_timedreceive
             245 => 185, // mq_getsetattr
+            248 => 217, // add_key
+            249 => 218, // request_key
             250 => 219, // keyctl
             251 => 30,  // ioprio_set
             252 => 31,  // ioprio_get

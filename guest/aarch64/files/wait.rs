@@ -61,6 +61,9 @@ impl Files {
         })
     }
     pub(super) fn begin(&self, n: u32, a: [u64; 6]) -> Option<Result<Call, u32>> {
+        if matches!(n, 217..=219) {
+            return Some(process::keys::invoke(&self.keys, n, a).map(Call::Keys));
+        }
         if n == 285 || n == 71 && self.regular_target(a[0] as u32) {
             return Some(copy::Copy::new(self, n, a).map(Call::Copy));
         }
@@ -211,6 +214,20 @@ impl Files {
             Call::FdInfo(read) => read.run(self),
             Call::PidSignal(send) => send.run(&self.root),
             Call::AddWatch(add) => Progress::Ready(add.run(self)),
+            Call::Keys(reply) => {
+                if let Some((at, bytes)) = &reply.output {
+                    if memory::has_cold() {
+                        if let Some(page) =
+                            vectors::pending_range(&self.root, *at, bytes.len(), true)
+                        {
+                            return self.handoff(call, Step::Page(page));
+                        }
+                    }
+                    Progress::Ready(memory::store(*at, bytes).map(|_| reply.value))
+                } else {
+                    Progress::Ready(Ok(reply.value))
+                }
+            }
             Call::Handle(export) => export.copy(&self.root),
             Call::Xattr(reply) => {
                 if reply.pending() {
@@ -494,6 +511,7 @@ pub(super) enum Call {
     FdInfo(fdinfo::Read),
     Filesystem(statfs::Query),
     Handle(handle::Export),
+    Keys(process::keys::Answer),
     Xattr(xattr::Reply),
     Page {
         source: memory::FileFrame,

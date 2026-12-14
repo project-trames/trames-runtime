@@ -1097,7 +1097,7 @@ fn execute_user<C: Cpu>(
                     break 'entry None;
                 }
                 if memory.async_faults_possible()
-                    && (number == 219
+                    && (matches!(number, 217..=219)
                         || number == 167
                             && matches!(
                                 crate::profile::argument(&work.cpu, 0) as u32,
@@ -1105,13 +1105,14 @@ fn execute_user<C: Cpu>(
                             ))
                 {
                     let args = std::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
-                    let mut call = if number == 219 {
+                    let mut call = if matches!(number, 217..=219) {
                         let (registry, credentials) = snapshot
                             .namespaces
                             .as_ref()
                             .expect("original key capability")
                             .key_resources();
-                        trames_linux::TaskCopyCall::keys(
+                        trames_linux::TaskCopyCall::key_syscall(
+                            number,
                             snapshot.session_keys.clone(),
                             registry,
                             credentials,

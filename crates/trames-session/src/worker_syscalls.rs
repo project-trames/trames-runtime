@@ -864,7 +864,7 @@ impl Snapshot {
                 number,
                 std::array::from_fn(|i| crate::profile::argument(cpu, i)),
             ),
-            219 => self.namespaces.is_some(),
+            217..=219 => self.namespaces.is_some(),
             number if trames_kernel::scheduling::call(number) => true,
             93 | 94 => self.exit_files.is_some(),
             100 | 142 | 153 | 165 | 241 | 434 | 438 => true,
@@ -990,7 +990,7 @@ impl Snapshot {
         // futex/epoll checkpoint. Ordinary unfiltered calls keep the old path.
         if !matches!(
             crate::profile::number(cpu),
-            25 | 92 | 219 | 99..=101 | 113..=115 | 117 | 124 | 139 | 154..=157 | 163 | 164 | 261 | 166 | 168 | 169 | 172..=179 | 270 | 271 | 278 | 293
+            25 | 92 | 217..=219 | 99..=101 | 113..=115 | 117 | 124 | 139 | 154..=157 | 163 | 164 | 261 | 166 | 168 | 169 | 172..=179 | 270 | 271 | 278 | 293
         ) && !(crate::profile::number(cpu) == 29
             && trames_vfs::DescriptorControl::status_ioctl_request(
                 crate::profile::argument(cpu, 1) as u32,
@@ -1099,18 +1099,20 @@ impl Snapshot {
                 crate::profile::argument(cpu, 1),
                 memory,
             ),
-            219 => self
-                .namespaces
-                .as_ref()?
-                .with_key_registry(|registry, credentials| {
-                    trames_linux::keyctl(
-                        &self.session_keys,
-                        registry,
-                        credentials,
-                        std::array::from_fn(|i| crate::profile::argument(cpu, i)),
-                        memory,
-                    )
-                }),
+            number @ 217..=219 => {
+                self.namespaces
+                    .as_ref()?
+                    .with_key_registry(|registry, credentials| {
+                        trames_linux::key_syscall(
+                            number,
+                            &self.session_keys,
+                            registry,
+                            credentials,
+                            std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+                            memory,
+                        )
+                    })
+            }
             92 => self.personality.call(crate::profile::argument(cpu, 0)),
             96 => {
                 self.io_signals

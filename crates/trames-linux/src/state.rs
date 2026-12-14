@@ -1802,11 +1802,12 @@ impl Linux {
         let old_ids = matches!(number, 143..=147 | 149 | 151 | 152).then(|| self.vfs.fs_identity());
         let result = if self.task_copies.contains_key(&task)
             || memory.async_faults_possible()
-                && (number == 219 || number == 167 && matches!(a[0], 15 | 16))
+                && (matches!(number, 217..=219) || number == 167 && matches!(a[0], 15 | 16))
         {
             let mut call = self.task_copies.remove(&task).unwrap_or_else(|| {
-                if number == 219 {
-                    crate::TaskCopyCall::keys(
+                if matches!(number, 217..=219) {
+                    crate::TaskCopyCall::key_syscall(
+                        number as u32,
                         self.session_keys.clone(),
                         self.vfs.key_registry(),
                         self.vfs.credentials.clone(),
@@ -1918,7 +1919,7 @@ impl Linux {
             5..=17 | 33..=41 | 43 | 44 | 49..=55 | 88 | 180 | 181 | 276 | 279 | 428..=433 | 442 | 452 | 457 | 458 => {
                 crate::direct::namespace::owner(number as u32, a, memory, &mut self.vfs)
             },
-            219 => crate::keyctl(&self.session_keys, &self.vfs.key_registry(), &self.vfs.credentials, a, memory),
+            217..=219 => crate::key_syscall(number as u32, &self.session_keys, &self.vfs.key_registry(), &self.vfs.credentials, a, memory),
             92 => self.personality.call(a[0]),
             425 => self.uring_setup(a, memory),
             426 => self

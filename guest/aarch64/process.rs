@@ -4,6 +4,7 @@
 use super::{memory, schedule, smp};
 use core::convert::Infallible;
 mod credentials;
+pub(crate) mod keys;
 pub use credentials::{credential, group_count, inspect, ExecIdentity, MAX_GROUPS};
 mod resources;
 mod signals;
@@ -27,7 +28,7 @@ use trames_kernel::{
 };
 
 #[derive(Clone, Default, PartialEq, Eq)]
-struct Initial;
+pub(crate) struct Initial;
 impl Hierarchy for Initial {
     fn layer(&self) -> Option<&Layer<Self>> {
         None
@@ -122,6 +123,7 @@ pub struct State {
     // absent until a per-CPU allocator can own credential lifetimes.
     name: Name,
     ids: Option<Identity<Initial>>,
+    keys: Option<keys::Selection>,
     dump: credentials::Dump,
     limits: Option<resources::Limits>,
     rseq: RseqFor<Local<Active>>,
@@ -138,6 +140,7 @@ impl State {
         // CLONE_VM threads inherit the mask but not the alternate stack.
         Self {
             name: self.name,
+            keys: self.keys.as_ref().map(|k| k.fork()),
             ids: self.ids.as_ref().map(|parent| {
                 let mut child = parent.clone();
                 child.caps.no_new_privs = parent.caps.no_new_privs.fork();
