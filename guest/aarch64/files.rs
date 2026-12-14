@@ -42,6 +42,8 @@ mod xattr;
 pub use descriptors::{inherit, leave};
 use fdinfo::Leaf;
 mod event;
+mod handle;
+pub(crate) use handle::can_import;
 mod inotify;
 mod memfd;
 mod metadata;
@@ -147,6 +149,7 @@ struct Context {
 }
 
 struct Files {
+    handle_generation: u32,
     hub: inotify::Hub,
     streams: [metadata::Local; 3],
     tty: Option<tty::Device>,
@@ -182,6 +185,7 @@ pub fn mount(root: Root, terminal: Option<usize>, inputs: [usize; 2]) {
         }
     }
     let mut files = Files {
+        handle_generation: u32::from_le_bytes(memory::entropy::sample()[..4].try_into().unwrap()),
         hub: Default::default(),
         streams: Default::default(),
         tty: terminal.map(tty::Device::new),
@@ -440,6 +444,9 @@ impl Files {
                 }
                 Leaf::Node(id) => (id, false),
             };
+        self.open_node(n, id, flags, created)
+    }
+    fn open_node(&mut self, n: u32, id: usize, flags: u32, created: bool) -> ResultCode {
         // A persistent create reserves an index. Its node is not
         // readable until the pending grant completes.
         let mut device = false;
@@ -752,6 +759,7 @@ impl Files {
             50 if fd == CWD => Err(9),
             50 => self.change(self.base(fd)?),
             56 => self.open(fd, a),
+            265 => self.open_handle(a),
             59 => self.pipe(a[0], a[1] as u32),
             57 => self.table.remove(&fd).map(|_| 0).ok_or(9),
             436 => self.table.close_range(fd, a[1] as u32, a[2] as u32),
@@ -1027,7 +1035,7 @@ impl Files {
         if (matches!(
             n,
             19 | 20 | 23 | 24 | 26 | 40 | 428
-                ..=433 | 442 | 56 | 59 | 74 | 85 | 198 | 199 | 202 | 242 | 279 | 437
+                ..=433 | 442 | 56 | 59 | 74 | 85 | 198 | 199 | 202 | 242 | 265 | 279 | 437
         ) || n == 25 && matches!(args[1] as u32, 0 | 1030))
             && crate::arena::metadata_room() < 8192
         {
@@ -1040,6 +1048,16 @@ impl Files {
             return self
                 .xattr(n, args)
                 .unwrap_or_else(|e| Outcome::Ready(Err(e)));
+        }
+        if n == 264 {
+            let result = self.name_handle(args);
+            if self.root.query_needed() {
+                return self.query(wait::Call::Path(n, args));
+            }
+            return match result {
+                Ok(export) => self.drive(wait::Call::Handle(export)),
+                Err(e) => Outcome::Ready(Err(e)),
+            };
         }
         if matches!(n, 43 | 44) {
             self.root.reap_ram();

@@ -157,6 +157,17 @@ impl Domains {
         };
         (14 << 48) | (serial << 4) | k as u64
     }
+    pub(super) fn by_number(&self, via: usize, first: usize, ino: u64) -> Option<usize> {
+        // Controller files acquire fresh serials when enabled again.
+        let k = ino as usize % WIDTH;
+        self.groups.iter().enumerate().find_map(|(g, _)| {
+            let id = local(via, g, k);
+            (self.visible(g, k)
+                && self.number(id) == ino
+                && self.ancestors(g).any(|p| p == first / WIDTH))
+            .then_some(id)
+        })
+    }
     pub(super) fn pin(&self, id: usize) -> Rc<()> {
         self.groups[parts(id).0].pin.clone()
     }

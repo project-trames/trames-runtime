@@ -397,6 +397,34 @@ impl Root {
             r.reap();
         }
     }
+    /// Resolve only within the chosen view. Never interpret an inode
+    /// supplied by a task as a table index or a provider token.
+    pub fn by_number(&self, anchor: usize, ino: u64, connected: bool) -> Option<usize> {
+        let m = self.mounted(anchor)?;
+        let first = if connected { index(anchor) } else { m.first };
+        if self.domain(anchor) {
+            if connected && self.node(anchor).kind() != DIR && self.number(anchor) != ino {
+                return None;
+            }
+            return self.3.domains.by_number(anchor, first, ino);
+        }
+        if let Some(r) = self.ram_root(anchor) {
+            if let Some(id) = r.by_number(anchor, first, ino) {
+                return Some(id);
+            }
+        }
+        // Fixed sysfs and devtmpfs entries have no dynamic name slots.
+        let root = m.tree.nodes.get(first)?.name;
+        m.tree.nodes.iter().enumerate().find_map(|(i, n)| {
+            let id = m.local(anchor, i);
+            (self.number(id) == ino
+                && (i == first
+                    || n.name
+                        .strip_prefix(root)
+                        .is_some_and(|p| p.starts_with(b"/"))))
+            .then_some(id)
+        })
+    }
     pub fn mount_root(&self, id: usize) -> bool {
         self.mounted(id).is_some_and(|m| m.is_root(id))
     }

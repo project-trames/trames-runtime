@@ -107,6 +107,7 @@ impl Probe {
         Ok(())
     }
     fn arguments(&self, n: u32, [a, b, c, d, e, f]: [u64; 6], sp: u64) -> Check {
+        use trames_kernel::files::handle;
         use Access::{Read, Write};
         match n {
             5..=16 | 463..=466 => {
@@ -222,6 +223,15 @@ impl Probe {
                 self.output(c, 128)?;
             }
             80 => self.output(b, 128)?,
+            264 if handle::valid(e as u32) => self.string(b)?,
+            265 => {
+                let [header] = self.words(b)?;
+                if let Ok(len) = handle::length(header) {
+                    if files::can_import(a as u32) {
+                        self.input(b.saturating_add(8), len as u64)?;
+                    }
+                }
+            }
             291 if trames_kernel::files::statx::valid(c as u32, d as u32) => {
                 self.string(b)?;
                 self.output(e, trames_kernel::files::statx::SIZE as u64)?;

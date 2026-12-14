@@ -104,6 +104,8 @@ def native(root):
 def check_service(output):
     # The manager remains live after a oneshot exits. A watchdog alone
     # cannot distinguish this from PID 1 freezing on a boot error.
+    if 'Failed to get cgroup ID' in output:
+        raise ValueError('manager could not obtain a cgroup handle')
     if 'Freezing execution.' in output or 'trames.service: Failed with result' in output:
         raise ValueError('manager froze or the service failed')
     offset = 0
@@ -162,7 +164,7 @@ def launch(runner, folder, ram, pid1=False, console=False, service=False, powero
         if not re.search(r'^POWER 1 0 $', out, re.M) or data:
             raise ValueError(out)
     if (status != (0x4d350101 if poweroff else 0x4d350000) or 'FAULT 0 0 0\n' not in out or not 0 < stack < 65536
-            or missing - ({219, 264, 280} if poweroff else set())):
+            or missing - ({219, 280} if poweroff else set())):
         raise ValueError((out, data))
     return data, (calls, faults, stack, ns)
 

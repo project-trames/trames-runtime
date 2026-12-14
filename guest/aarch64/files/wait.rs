@@ -211,6 +211,7 @@ impl Files {
             Call::FdInfo(read) => read.run(self),
             Call::PidSignal(send) => send.run(&self.root),
             Call::AddWatch(add) => Progress::Ready(add.run(self)),
+            Call::Handle(export) => export.copy(&self.root),
             Call::Xattr(reply) => {
                 if reply.pending() {
                     self.park_transfer(call, false);
@@ -492,6 +493,7 @@ pub(super) enum Call {
     PidSignal(Box<pidfd::Signal>),
     FdInfo(fdinfo::Read),
     Filesystem(statfs::Query),
+    Handle(handle::Export),
     Xattr(xattr::Reply),
     Page {
         source: memory::FileFrame,

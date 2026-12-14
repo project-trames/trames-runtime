@@ -191,6 +191,25 @@ impl Ram {
     pub(super) fn number(&self, id: usize) -> u64 {
         self.names[&self.key(id)].ino
     }
+    // Handles identify an inode, not a reusable name slot. Prefer a live
+    // alias; a removed name can still be held by an open description.
+    pub(super) fn by_number(&self, via: usize, first: usize, ino: u64) -> Option<usize> {
+        self.objects.get(&ino)?;
+        let mut pinned = None;
+        for (&key, name) in &self.names {
+            if name.ino != ino || first != 0 && !self.below(key, self.root + first) {
+                continue;
+            }
+            let id = self.view(via, key);
+            if key == self.root || !name.part.is_empty() {
+                return Some(id);
+            }
+            if Rc::strong_count(&name.pin) > 1 {
+                pinned = Some(id);
+            }
+        }
+        pinned
+    }
     fn object(&self, id: usize) -> &Object {
         &self.objects[&self.number(id)]
     }
