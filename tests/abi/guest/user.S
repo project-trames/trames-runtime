@@ -10,8 +10,17 @@ _start:
     jne fail
     mov rbp, rsp
     mov rbx, 0x123456789abcdef0
-    movq xmm0, rbx
-    movq xmm15, rbx
+    fninit
+    fld1
+    fldcw [rip + cw]
+    ldmxcsr [rip + user_mxcsr]
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        movq xmm\n, rbx
+        pinsrw xmm\n, ebx, 7
+        inc rbx
+    .endr
+    sub rbx, 16
+    fxsave64 [rsp - 1024]
     mov r8, 8
     mov r9, 9
     mov r10, 10
@@ -48,7 +57,6 @@ after_pid:
     and r11d, 0x401
     cmp r11d, 0x401
     jne fail
-    // Don't rely on arithmetic flags left by the initial CPL check.
     mov eax, 186
     syscall
     cmp rax, 1
@@ -87,11 +95,13 @@ after_pid:
     jne fail
     cmp rdx, 18
     jne fail
-    movq rax, xmm0
-    cmp rax, rbx
-    jne fail
-    movq rax, xmm15
-    cmp rax, rbx
+    // Compare defined baseline state through XMM15. Both areas began
+    // zero-filled. PUSHFQ only used the tail outside the compared region.
+    fxsave64 [rsp - 512]
+    lea rsi, [rsp - 1024]
+    lea rdi, [rsp - 512]
+    mov ecx, 52
+    repe cmpsq
     jne fail
     mov rax, 0x123456789abcdef0
     cmp rax, rbx
@@ -106,3 +116,8 @@ finish:
     mov eax, 60
     syscall
     ud2
+.balign 4
+user_mxcsr:
+    .long 0x5f80
+cw:
+    .short 0x077f

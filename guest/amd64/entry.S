@@ -79,6 +79,25 @@ _start:
     pop rax
 .endm
 
+// Use a fresh, aligned area per entry. A fault inside a syscall must
+// preserve the interrupted kernel's vectors as well as the outer user image.
+.macro enter_fp
+.if kernel_simd
+    sub rsp, 512
+    fxsave64 [rsp]
+    fninit
+    ldmxcsr [rip + default_mxcsr]
+    pxor xmm0, xmm0
+    pxor xmm15, xmm15
+.endif
+.endm
+.macro leave_fp
+.if kernel_simd
+    fxrstor64 [rsp]
+    add rsp, 512
+.endif
+.endm
+
 syscall_entry:
     swapgs
     mov gs:[8], rsp
@@ -90,7 +109,9 @@ syscall_entry:
     push rcx
     save
     mov rdi, rsp
+    enter_fp
     call dispatch
+    leave_fp
     restore
     swapgs
     iretq
@@ -103,13 +124,18 @@ page_entry:
     mov rdi, cr2
     mov rsi, [rsp + 15*8]
     sub rsp, 8
+    enter_fp
     call page_fault
+    leave_fp
     add rsp, 8
     restore
     add rsp, 8
     iretq
 
 .section .data,"aw"
+.balign 16
+default_mxcsr:
+    .long 0x1f80
 .balign 16
 cpu:
     .quad 0x100000, 0

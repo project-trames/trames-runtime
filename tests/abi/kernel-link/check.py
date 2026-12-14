@@ -11,35 +11,45 @@ import subprocess
 import sys
 
 
-def kernel_inputs(target, features):
+def kernel_inputs(target, features, *, rebuild_core=False):
     # Use Cargo's exact artifacts. A second manifest would resolve a different
     # lockfile, and building this as an example would add hosted dev dependencies.
+    extra = ['-Zbuild-std=core,alloc', '-Zjson-target-spec'] if rebuild_core else []
     stream = subprocess.check_output([
         'cargo', 'build', '--locked', '--release', '--lib', '-p', 'trames-kernel',
-        '--no-default-features', '--target', target, *features,
+        '--no-default-features', '--target', target, *features, *extra,
         '--message-format=json-render-diagnostics',
     ], text=True)
     args = [
         'rustc', '--edition=2021', '--target', target, '-Cpanic=abort',
         '-Copt-level=3', '-Clto=thin', '-Crelocation-model=static', '-Dwarnings',
     ]
+    if rebuild_core:
+        args.append('-Zunstable-options')
     libs = set()
     image = None
     for message in map(json.loads, stream.splitlines()):
         if message['reason'] != 'compiler-artifact':
             continue
         name = message['target']['name']
+        if rebuild_core and message['target']['kind'] == ['custom-build']:
+            continue
         libs.add(name)
         for path in map(Path, message['filenames']):
             if path.suffix not in ('.rmeta', '.rlib'):
                 continue
             # Some Cargo layouts keep full metadata in a separate .rmeta.
             args.extend(['-L', f'dependency={path.parent}'])
+            if rebuild_core and name in ('core', 'alloc', 'compiler_builtins'):
+                args.extend(['--extern', f'noprelude:{name}={path}'])
             if name in ('trames_kernel', 'trames_execution'):
                 args.extend(['--extern', f'{name}={path}'])
             if name == 'trames_kernel' and path.suffix == '.rlib':
                 image = path.with_name('trames-kernel-link')
-    if libs != {'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net'} or not image:
+    expected = {'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net'}
+    if rebuild_core:
+        expected.update(('core', 'alloc', 'compiler_builtins'))
+    if libs != expected or not image:
         raise RuntimeError(f'unexpected kernel link inputs for {target}: {libs}')
     return args, image.parent
 
@@ -71,7 +81,7 @@ def inspect_elf(image, arch):
         raise RuntimeError(f'entry point outside executable code in {image}')
 
 
-def inspect_code(image, arch, *, guest=False):
+def inspect_code(image, arch, *, guest=False, simd=False):
     libdir = subprocess.check_output(['rustc', '--print', 'target-libdir'], text=True).strip()
     tools = Path(libdir).parent / 'bin'
     suffix = '.exe' if sys.platform == 'win32' else ''
@@ -91,6 +101,7 @@ def inspect_code(image, arch, *, guest=False):
         forbidden = re.compile(r'%(?:[xyz]?mm\d+|k[0-7]|st\b)|^(?:f\w+|vzero\w+|[vx]?(?:ld|st)mxcsr|x(?:save|rstor)\w*|emms)\b')
         exit_op = 'syscall'
     exits = []
+    extended = []
     instructions = 0
     symbol = None
     for line in listing.splitlines():
@@ -102,10 +113,19 @@ def inspect_code(image, arch, *, guest=False):
             continue
         instructions += 1
         asm = match[1].split(' <', 1)[0]
-        if '<unknown>' in asm or forbidden.search(asm):
+        if simd and forbidden.search(asm):
+            extended.append((symbol, asm.split()[0]))
+        if '<unknown>' in asm or (not simd and forbidden.search(asm)):
             raise RuntimeError(f'unexpected instruction in {image}: {line}')
         if asm.split()[0] in ('svc', 'hvc', 'smc', 'syscall', 'sysenter', 'int'):
             exits.append((symbol, asm.split()[0]))
+    if simd:
+        for name in ('syscall_entry', 'page_entry'):
+            ops = [op for sym, op in extended if sym == name]
+            if not ops or ops[0] != 'fxsave64' or ops[-1] != 'fxrstor64':
+                raise RuntimeError(f'unprotected vector state in {name}: {ops}')
+        if any(sym == '_start' for sym, _ in extended):
+            raise RuntimeError('unexpected vector instruction during boot')
     if exits != ([] if guest else [('_start', exit_op)]):
         raise RuntimeError(f'unexpected host calls in {image}: {exits}')
     status = 'no Linux calls' if guest else 'only the test exit enters Linux'

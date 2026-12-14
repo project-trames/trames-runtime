@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Build with cl /O2 whpx.c WinHvPlatform.lib. Run with an external timeout.
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <WinHvPlatform.h>
+#include <stdio.h>
+
+#define CHECK(expr) do { HRESULT hr = (expr); if (FAILED(hr)) { \
+    fprintf(stderr, "%s failed: %#lx\n", #expr, (unsigned long)hr); return 2; \
+} } while (0)
+
+enum { RAM = 2 << 20 };
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    FILE *image = NULL;
+    void *ram = VirtualAlloc(NULL, RAM, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!ram || fopen_s(&image, argv[1], "rb") || fread(ram, 1, RAM, image) != RAM ||
+        fgetc(image) != EOF || ferror(image)) return 2;
+    fclose(image);
+
+    WHV_PARTITION_HANDLE vm;
+    UINT32 count = 1;
+    CHECK(WHvCreatePartition(&vm));
+    CHECK(WHvSetPartitionProperty(vm, WHvPartitionPropertyCodeProcessorCount,
+                                  &count, sizeof(count)));
+    CHECK(WHvSetupPartition(vm));
+    CHECK(WHvMapGpaRange(vm, ram, 0, RAM, WHvMapGpaRangeFlagRead |
+                         WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute));
+    CHECK(WHvCreateVirtualProcessor(vm, 0, 0));
+    const WHV_REGISTER_NAME names[] = {
+        WHvX64RegisterCs, WHvX64RegisterSs, WHvX64RegisterDs, WHvX64RegisterEs,
+        WHvX64RegisterFs, WHvX64RegisterGs,
+        WHvX64RegisterCr0, WHvX64RegisterCr3, WHvX64RegisterCr4, WHvX64RegisterEfer,
+        WHvX64RegisterRip, WHvX64RegisterRsp, WHvX64RegisterRflags,
+    };
+    WHV_REGISTER_VALUE values[ARRAYSIZE(names)] = {0};
+    for (unsigned i = 0; i < 6; ++i) {
+        values[i].Segment.Limit = 0xffffffff;
+        values[i].Segment.Selector = i ? 16 : 8;
+        values[i].Segment.Attributes = i ? 0xc093 : 0xa09b;
+    }
+    values[6].Reg64 = 0x80010033;
+    values[7].Reg64 = 0x1000;
+    values[8].Reg64 = 0x620;
+    values[9].Reg64 = 0xd01;
+    values[10].Reg64 = 0x10000;
+    values[11].Reg64 = 0x100000;
+    values[12].Reg64 = 2;
+    CHECK(WHvSetVirtualProcessorRegisters(vm, 0, names, ARRAYSIZE(names), values));
+
+    WHV_RUN_VP_EXIT_CONTEXT stop = {0};
+    CHECK(WHvRunVirtualProcessor(vm, 0, &stop, sizeof(stop)));
+    CHECK(WHvDeleteVirtualProcessor(vm, 0));
+    CHECK(WHvDeletePartition(vm));
+    VirtualFree(ram, 0, MEM_RELEASE);
+    printf("WHvRunVirtualProcessor=1 reason=%u rip=%#llx\n",
+           (unsigned)stop.ExitReason, stop.VpContext.Rip);
+    if (stop.ExitReason != WHvRunVpExitReasonX64IoPortAccess) return 1;
+    WHV_X64_IO_PORT_ACCESS_CONTEXT io = stop.IoPortAccess;
+    printf("port=%#x result=%#llx write=%u size=%u\n", (unsigned)io.PortNumber, io.Rax,
+           (unsigned)io.AccessInfo.IsWrite, (unsigned)io.AccessInfo.AccessSize);
+    return !(io.PortNumber == 0xf4 && io.AccessInfo.IsWrite &&
+             io.AccessInfo.AccessSize == 4 && (UINT32)io.Rax == 0x4d340001);
+}

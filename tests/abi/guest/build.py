@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Build trusted amd64 fixture ELFs and one identical RAM image for VM transports."""
+import argparse
+import json
 from pathlib import Path
 import struct
 import subprocess
@@ -56,13 +58,28 @@ def pack(kernel, user):
 
 
 def main():
-    args, directory = kernel_inputs('x86_64-unknown-none', ['--features', 'guest-amd64'])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--simd', action='store_true', help='enable SSE2 and save state on entry')
+    simd = parser.parse_args().simd
+    target = 'x86_64-unknown-none'
+    if simd:
+        # Keep the kernel code model, no red zone, same linker and panic policy.
+        spec = json.loads(subprocess.check_output([
+            'rustc', '--print', 'target-spec-json', '-Zunstable-options', '--target', target]))
+        del spec['rustc-abi'], spec['metadata']
+        spec['features'] = '+sse,+sse2,-avx,-avx2'
+        target = Path('target/guest-sse.json')
+        target.parent.mkdir(exist_ok=True)
+        target.write_text(json.dumps(spec))
+    args, directory = kernel_inputs(target, ['--features', 'guest-amd64'], rebuild_core=simd)
+    if simd:
+        args.extend(['--cfg', 'kernel_simd'])
     kernel = directory / 'guest-kernel'
     user = directory / 'guest-user'
     src = Path('guest/amd64')
     subprocess.run([*args, '-Cno-redzone=yes', f'-Clink-arg=-T{src}/kernel.ld',
                     src / 'main.rs', '-o', kernel], check=True)
-    inspect_code(kernel, 'x86_64', guest=True)
+    inspect_code(kernel, 'x86_64', guest=True, simd=simd)
     tools = Path(subprocess.check_output(['rustc', '--print', 'target-libdir'],
                                          text=True).strip()).parent / 'bin'
     obj = directory / 'guest-user.o'
