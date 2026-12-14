@@ -85,7 +85,13 @@ impl<const N: usize> Extents<N> {
 
     /// Diagnostic sample. Never authorize withdrawal using this count.
     pub fn occupied(&self) -> u32 {
-        let live = self.live();
+        self.occupied_in(u64::MAX)
+    }
+
+    /// Number of frames in use in the selected live ranges. Exclude
+    /// permanent ranges when reporting obstacles to a provider recall.
+    pub fn occupied_in(&self, ranges: u64) -> u32 {
+        let live = self.live() & ranges;
         self.free
             .iter()
             .enumerate()
@@ -112,6 +118,8 @@ mod tests {
         assert_eq!(pool.take(), Some(2 * FRAMES));
         assert_eq!(pool.live(), 13);
         assert_eq!(pool.occupied(), 65);
+        assert_eq!(pool.occupied_in(!1), 1);
+        assert_eq!(pool.occupied_in(1), 64);
         assert!(!pool.withdraw(0) && !pool.withdraw(1) && !pool.withdraw(2));
         assert!(pool.withdraw(3));
         pool.release(2 * FRAMES);

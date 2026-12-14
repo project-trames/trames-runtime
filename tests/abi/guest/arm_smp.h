@@ -53,6 +53,9 @@ static void exchange(struct worker *w, uint32_t data) {
         *reply = 0;
         return;
     }
+    // The second recall closes slot 2. Delay stage-2 retirement, not
+    // the user mapping change, to distinguish this from a pinned frame.
+    if (delay_return && !grow && slot == 2) usleep(10000);
     uint64_t ipa = POOL_BASE + RANGE * slot;
     if (grow) {
         loans[slot] = mmap(NULL, RANGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -188,6 +191,8 @@ static void *execute(void *arg) {
     return NULL;
 }
 
+#include "arm_pressure.h"
+
 static uint32_t run_pair(unsigned char *ram, uint64_t *elapsed) {
     base = ram;
     size_t initial = elastic ? POOL_BASE + RANGE : RAM;
@@ -230,10 +235,12 @@ static uint32_t run_pair(unsigned char *ram, uint64_t *elapsed) {
         cores[i].index = i;
         if (pthread_create(&cores[i].thread, NULL, execute, &cores[i])) exit(2);
     }
+    if (recall) drive_pressure();
     for (unsigned i = 0; i < 2; ++i) {
         if (pthread_join(cores[i].thread, NULL)) exit(2);
     }
     *elapsed = now() - begin;
+    if (recall) pressure_result();
 #ifdef __APPLE__
     CHECK(hv_vm_destroy());
 #else

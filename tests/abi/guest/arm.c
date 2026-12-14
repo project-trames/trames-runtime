@@ -34,6 +34,7 @@ static uint64_t now(void) {
 // Test-only timer. A missed pulse is harmless. The owner never waits for
 // an acknowledgement from a guest that may already have terminated.
 static bool inject, gic, elastic, refuse, revoke_grant;
+static bool recall, recall_idle, retain, delay_return;
 enum { DIST = 0x8000000, REDIST = 0xa000000 };
 static pthread_t timer_thread;
 static atomic_bool running;
@@ -256,7 +257,11 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
 int main(int argc, char **argv) {
     refuse = argc == 3 && !strcmp(argv[2], "--refuse");
     revoke_grant = argc == 3 && !strcmp(argv[2], "--revoke");
-    elastic = refuse || revoke_grant || (argc == 3 && !strcmp(argv[2], "--elastic"));
+    delay_return = argc == 3 && !strcmp(argv[2], "--delay-return");
+    recall_idle = delay_return || (argc == 3 && !strcmp(argv[2], "--recall-idle"));
+    recall = recall_idle || (argc == 3 && !strcmp(argv[2], "--recall"));
+    retain = recall || (argc == 3 && !strcmp(argv[2], "--retain"));
+    elastic = retain || refuse || revoke_grant || (argc == 3 && !strcmp(argv[2], "--elastic"));
     bool pair = elastic || (argc == 3 && (!strcmp(argv[2], "--smp") || !strcmp(argv[2], "--smp-gic")));
     gic = elastic || (argc == 3 && (!strcmp(argv[2], "--gic") || !strcmp(argv[2], "--smp-gic")));
     inject = argc == 3 && !strcmp(argv[2], "--pause");
@@ -269,6 +274,10 @@ int main(int argc, char **argv) {
         fgetc(file) != EOF || ferror(file)) return 2;
     fclose(file);
     if (elastic) *(uint64_t *)(ram + 0x11f020) = 1;
+    if (retain) {
+        *(uint64_t *)(ram + 0x11f028) = SLOTS - 1;
+        *(uint64_t *)(ram + 0x11f030) = recall_idle;
+    }
     if (gic) *(uint64_t *)(ram + 0x11f018) = pair ? 2 : 1;
     uint64_t ns;
     uint32_t result = pair ? run_pair(ram, &ns) : run(ram, &ns);

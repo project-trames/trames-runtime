@@ -55,6 +55,8 @@ _start:
     b.eq deadlock
     cmp w25, #8
     b.eq thread_test
+    cmp w25, #13
+    b.hs recall_solo
     cmp w25, #4
     b.hs parallel
 thread_test:
@@ -115,6 +117,14 @@ capacity:
 start_children:
     cmp w25, #8
     b.ne cooperative
+    adr x9, config
+    ldr w9, [x9,#8]
+    cmp w9, #14
+    b.ne 1f
+    mov x15, #0x1e0000
+    mov w9, #1
+    stlr w9, [x15]
+1:
     mov x19, #0
     bl rotate
     b join_all
@@ -176,6 +186,10 @@ join_all:
     b.ne fail
     subs w23, w23, #1
     b.ne wave
+    adr x9, config
+    ldr w9, [x9,#8]
+    cmp w9, #14
+    b.eq recall_joined
     mov x0, x28
     mov x1, #65536
     mov x8, #215
@@ -526,7 +540,49 @@ loans_wait:
     await x21
     subs w23, w23, #1
     b.ne loans_round
+    cmp w25, #12
+    b.eq recall_sparse
     b complete
+recall_solo:
+    mov w23, #0
+    loan_pages 0,64,1,fill
+recall_sparse:
+    // Retain only two live frames in separate physical ranges. All
+    // other pages are available to satisfy an asynchronous host recall.
+    loan_pages 64,512,1,fill
+    discard 65,383
+    discard 449,63
+    cmp w25, #14
+    b.ne 1f
+    mov w23, #1
+    mov w25, #8
+    b thread_test
+recall_joined:
+    mov x15, #0x1e0000
+    mov w23, #0
+    mov w26, #2
+    b released
+1:
+    mov x17, x26
+    mov x15, #0x1e0000
+    mov w26, #1
+    stlr w26, [x15]
+    mov w26, #2
+    // No yield, syscall or memory fault until the host has observed
+    // both the partial return and the missed deadline.
+released:
+    await x15
+    mov x26, x17
+    loan_pages 64,65,1,check
+    loan_pages 448,449,1,check
+    discard 64,448
+    loan_pages 64,512,1,zero
+    cmp w25, #12
+    b.eq complete
+    mov x0, #37
+    mov x8, #93
+    svc #0
+    b fail
 revoke_pending:
     mov x15, #0x1e0000
     await x15

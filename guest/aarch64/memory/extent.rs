@@ -2,10 +2,17 @@
 //! Grow the physical pool only after a write exhausts resident frames.
 //! A returning slot stays reserved through stage-1 and stage-2 retirement.
 use super::*;
+use core::sync::atomic::{
+    AtomicU64,
+    Ordering::{Acquire, Release},
+};
 
 pub(super) struct Loans {
     pub(super) released: u64,
     returning: u64,
+    target: u32,
+    serial: u64,
+    due: u64,
     growing: bool,
     waiting: bool,
 }
@@ -14,6 +21,9 @@ impl Loans {
     pub const EMPTY: Self = Self {
         released: 0,
         returning: 0,
+        target: 0,
+        serial: 0,
+        due: 0,
         growing: false,
         waiting: false,
     };
@@ -39,6 +49,10 @@ pub(super) fn init() {
     }
     if dynamic {
         assert!(irq::pair());
+        // SAFETY: supervisor-only startup policy, excluding slot 0.
+        let keep = unsafe { (0x11f028 as *const u64).read() };
+        assert!(keep < SLOTS as u64);
+        smp::lock(&SPACE).loans.target = keep as u32;
         install(0);
     } else {
         for slot in 0..SLOTS {
@@ -128,7 +142,7 @@ pub(super) fn prepare(
                     || !space.rights[i].write
                 {
                     space.loans.released |= 1 << slot;
-                    trim(space);
+                    reclaim(space, true);
                     space = smp::lock(&SPACE);
                     continue;
                 }
@@ -146,16 +160,96 @@ pub(super) fn prepare(
     Some(space)
 }
 
-pub(super) fn trim(mut space: Guard<'static, Space>) {
-    // Only slots that lost a mapping in this edit could have emptied.
-    // No other operation releases a published user frame.
+// The command and each result are aligned, single-copy atomic words.
+// Results count a withdrawn range as live until stage 2 acknowledges it.
+fn mailbox(i: usize) -> &'static AtomicU64 {
+    // SAFETY: a dedicated resident EL1 record, shared with the provider.
+    unsafe { AtomicU64::from_ptr((0xa400 + i * 8) as *mut u64) }
+}
+
+impl Loans {
+    fn report(&mut self) {
+        if self.serial == 0 {
+            return;
+        }
+        let live = (POOL.live() | self.returning) & !1;
+        let sample =
+            self.serial | self.returning << 24 | live << 16 | u64::from(POOL.occupied_in(!1));
+        if self.due != 0 {
+            if live.count_ones() <= self.target {
+                self.due = 0;
+            } else if irq::ticks() >= self.due {
+                // Preserve the missed target after subsequent recovery.
+                mailbox(2).store(sample, Release);
+                self.due = 0;
+            }
+        }
+        mailbox(1).store(sample, Release);
+    }
+}
+
+#[inline(never)]
+pub(crate) fn recall(user: bool) {
+    let word = mailbox(0).load(Acquire);
+    let serial = word & !0xffff_ffff;
+    let target = word as u8 as u32;
+    let mut space = smp::lock(&SPACE);
+    let state = &mut space.loans;
+    // Duplicate and out-of-order commands cannot move a deadline.
+    if serial > state.serial && target < SLOTS as u32 {
+        state.report();
+        state.serial = serial;
+        state.target = target;
+        let us = word >> 8 & 0xff_ffff;
+        state.due = irq::ticks()
+            .saturating_add((irq::hz() * us).div_ceil(1_000_000))
+            .max(1);
+        state.report();
+        state.released = POOL.live() & !1;
+        reclaim(space, false);
+        space = smp::lock(&SPACE);
+        let due = space.loans.due;
+        drop(space);
+        if due != 0 {
+            mailbox(4).store(irq::rotations(), Release);
+        }
+        irq::memory_deadline(due);
+    } else {
+        drop(space);
+    }
+    // One writer, the configured SPI target. High word counts deliveries.
+    let n = (mailbox(3).load(Acquire) >> 32) + 1;
+    mailbox(3).store(
+        n << 32 | (smp::cpu() as u64) << 8 | u64::from(user),
+        Release,
+    );
+}
+
+#[inline(never)]
+pub(crate) fn expire() {
+    let before = mailbox(4).load(Acquire);
+    mailbox(4).store(irq::rotations() - before, Release);
+    smp::lock(&SPACE).loans.report();
+}
+
+pub(super) fn trim(space: Guard<'static, Space>) {
+    reclaim(space, false);
+}
+
+fn reclaim(mut space: Guard<'static, Space>, unused_grant: bool) {
+    // Ordinary edits nominate only the slots that lost a mapping.
+    // A new provider target also examines previously retained slots.
     let mut candidates = core::mem::take(&mut space.loans.released) & !1;
     if candidates == 0 || !elastic() {
         return;
     }
     while candidates != 0 {
-        let slot = candidates.trailing_zeros() as usize;
-        candidates &= candidates - 1;
+        if !unused_grant && POOL.live().count_ones() <= space.loans.target + 1 {
+            break;
+        }
+        // Match the allocator's low-first packing by trimming high slots first.
+        let slot = candidates.ilog2() as usize;
+        candidates &= !(1 << slot);
         if !POOL.withdraw(slot) {
             continue;
         }
@@ -175,7 +269,11 @@ pub(super) fn trim(mut space: Guard<'static, Space>) {
         }
         assert!(exchange(slot, false));
         space = smp::lock(&SPACE);
+        // Observe a deadline crossed during an external operation
+        // before removing the last outstanding range from the sample.
+        space.loans.report();
         space.loans.returning &= !(1 << slot);
+        space.loans.report();
         if space.loans.waiting {
             complete(space);
             if candidates == 0 {
@@ -184,4 +282,5 @@ pub(super) fn trim(mut space: Guard<'static, Space>) {
             space = smp::lock(&SPACE);
         }
     }
+    space.loans.report();
 }

@@ -25,6 +25,7 @@ const RO: u64 = 128;
 const SLOTS: usize = COUNT / FRAMES;
 static POOL: Extents<SLOTS> = Extents::new();
 mod extent;
+pub(super) use extent::{expire, recall};
 struct Space {
     loans: extent::Loans,
     mapped: [bool; COUNT],

@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! EL1 virtual timer and GICv3 CPU interface. Exceptions from EL0 arrive
 //! with IRQs masked. Neither an object guard nor a syscall is preempted.
-use super::{finish, schedule::Action, smp};
+use super::{finish, memory, schedule::Action, smp};
 use core::arch::asm;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use trames_kernel::placement::FAIR_QUANTUM_NS;
 
 const DIST: usize = 0x8000000;
 const REDIST: usize = 0xa000000;
+const RECALL: u64 = 32;
 const TIMER: u64 = 27;
 const SGI: u64 = 1;
 
@@ -69,6 +71,20 @@ extern "C" fn init_irq() {
     if smp::cpu() == 0 {
         write(DIST, 0x12);
         wait_clear(DIST, 1 << 31);
+        // SAFETY: optional edge-triggered SPI, routed by Aff0. The
+        // provider sends only after both CPUs have entered the guest.
+        unsafe {
+            if (0x11f020 as *const u64).read() == 1 {
+                let target = (0x11f030 as *const u64).read();
+                assert!(target < n as u64);
+                write(DIST + 0x84, 1);
+                write(DIST + 0x420, 0x80808080);
+                write(DIST + 0xc08, 2);
+                ((DIST + 0x6100) as *mut u64).write_volatile(target);
+                write(DIST + 0x104, 1);
+                wait_clear(DIST, 1 << 31);
+            }
+        }
     }
     let redist = (0..n)
         .map(|i| REDIST + i * 0x20000)
@@ -95,22 +111,70 @@ extern "C" fn init_irq() {
     }
 }
 
+// Only the local CPU updates its deadlines. IRQs are masked at EL1.
+// A memory recall must neither postpone a slice nor switch tasks early.
+#[repr(align(128))]
+struct Deadlines {
+    slice: AtomicU64,
+    memory: AtomicU64,
+}
+static CLOCK: [Deadlines; 2] = [const {
+    Deadlines {
+        slice: AtomicU64::new(0),
+        memory: AtomicU64::new(0),
+    }
+}; 2];
+
+pub fn ticks() -> u64 {
+    let value;
+    // SAFETY: synchronized read of the Guest virtual counter.
+    unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) value, options(nostack)) }
+    value
+}
+
+pub fn hz() -> u64 {
+    // SAFETY: constant after local GIC initialization.
+    unsafe { report(1).read() }
+}
+
+fn program(cpu: usize) {
+    let slice = CLOCK[cpu].slice.load(Relaxed);
+    let recall = CLOCK[cpu].memory.load(Relaxed);
+    let next = match (slice, recall) {
+        (0, other) | (other, 0) => other,
+        _ => slice.min(recall),
+    };
+    // SAFETY: this CPU owns CNTV. An overdue absolute deadline raises
+    // the PPI immediately on return to EL0 or on entry to WFI.
+    unsafe {
+        if next == 0 {
+            asm!("msr cntv_ctl_el0, xzr", "isb", options(nostack));
+        } else {
+            asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
+                 in(reg) next, in(reg) 1u64, options(nostack));
+        }
+    }
+}
+
+pub fn memory_deadline(due: u64) {
+    let cpu = smp::cpu();
+    CLOCK[cpu].memory.store(due, Relaxed);
+    program(cpu);
+}
+
 pub fn competing() {
     if cores() == 0 {
         return;
     }
     assert!(!smp::pin().disabled());
-    let ctl: u64;
-    // SAFETY: this CPU owns CNTV. Further arrivals must never extend
-    // the current slice, even when the interrupt is already pending.
-    unsafe {
-        asm!("mrs {}, cntv_ctl_el0", out(reg) ctl, options(nostack));
-        if ctl & 1 != 0 {
-            return;
-        }
-        asm!("msr cntv_tval_el0, {ticks}", "msr cntv_ctl_el0, {one}", "isb",
-            ticks=in(reg) report(0).read(), one=in(reg) 1u64, options(nostack));
+    let cpu = smp::cpu();
+    if CLOCK[cpu].slice.load(Relaxed) != 0 {
+        return;
     }
+    // SAFETY: constant after local GIC initialization.
+    let quantum = unsafe { report(0).read() };
+    CLOCK[cpu].slice.store(ticks() + quantum, Relaxed);
+    program(cpu);
     record(2);
 }
 
@@ -133,8 +197,9 @@ pub fn check_deferred() {
 
 pub fn stop() {
     if cores() != 0 {
-        // SAFETY: cancel only this CPU's one-shot while IRQs are masked.
-        unsafe { asm!("msr cntv_ctl_el0, xzr", "isb", options(nostack)) }
+        let cpu = smp::cpu();
+        CLOCK[cpu].slice.store(0, Relaxed);
+        program(cpu);
     }
 }
 
@@ -165,19 +230,12 @@ pub fn sleep() {
 // An outstanding physical grant is completed by the peer. Preserve
 // the absolute deadline across WFI, including an already expired slice.
 pub fn wait_for_memory() {
-    let (ctl, deadline): (u64, u64);
-    // SAFETY: local timer, IRQs masked throughout the EL1 fault.
-    unsafe {
-        asm!("mrs {}, cntv_ctl_el0", "mrs {}, cntv_cval_el0",
-             out(reg) ctl, out(reg) deadline, options(nostack));
-    }
+    let cpu = smp::cpu();
+    let deadline = CLOCK[cpu].slice.load(Relaxed);
     sleep();
-    if ctl & 1 != 0 {
-        // SAFETY: restoring CVAL also reasserts an elapsed timer.
-        unsafe {
-            asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
-                 in(reg) deadline, in(reg) 1u64, options(nostack));
-        }
+    if deadline != 0 {
+        CLOCK[cpu].slice.store(deadline, Relaxed);
+        program(cpu);
     } else {
         // A coalesced reschedule SGI may also have been consumed.
         competing();
@@ -186,6 +244,11 @@ pub fn wait_for_memory() {
 
 pub fn rotation() {
     record(4);
+}
+
+pub fn rotations() -> u64 {
+    // SAFETY: per-CPU counter, no concurrent writers.
+    unsafe { report(4).read_volatile() }
 }
 
 #[no_mangle]
@@ -198,12 +261,30 @@ fn acknowledge(user: bool) -> Action {
     let id: u64;
     // SAFETY: read the Group 1 acknowledge register exactly once.
     unsafe { asm!("mrs {}, ICC_IAR1_EL1", out(reg) id, options(nostack)) }
+    let mut expired = false;
     let action = match id {
         TIMER => {
-            stop();
+            let cpu = smp::cpu();
+            let now = ticks();
+            let slice = CLOCK[cpu].slice.load(Relaxed);
+            let due = CLOCK[cpu].memory.load(Relaxed);
+            expired = due != 0 && now >= due;
+            if expired {
+                CLOCK[cpu].memory.store(0, Relaxed);
+            }
+            let rotate = slice != 0 && now >= slice;
+            if rotate {
+                CLOCK[cpu].slice.store(0, Relaxed);
+            }
+            program(cpu);
             record(3);
-            Action::Slice
+            if rotate {
+                Action::Slice
+            } else {
+                Action::Return
+            }
         }
+        RECALL => Action::Return,
         SGI => {
             // The CPU may already be executing an unopposed task when
             // the other CPU publishes a new competitor.
@@ -221,5 +302,12 @@ fn acknowledge(user: bool) -> Action {
     };
     // SAFETY: source is inactive; EOImode=0 also deactivates the PPI.
     unsafe { asm!("msr ICC_EOIR1_EL1, {}", "isb", in(reg) id, options(nostack)) }
+    // No active GIC interrupt, preemption pin or scheduler guard may
+    // span an external return. The memory owner rechecks under SPACE.
+    if id == RECALL {
+        memory::recall(user);
+    } else if expired {
+        memory::expire();
+    }
     action
 }

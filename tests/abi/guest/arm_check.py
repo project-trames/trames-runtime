@@ -297,6 +297,60 @@ def elastic(runner, image, path):
         print('elastic', mode, waves, flag, hex(code), faults, g0, g1, r0, r1, live, ns, flush=True)
 
 
+def pressure(runner, image, path):
+    data = bytearray(image.with_name('threads.ram').read_bytes())
+    offset = data.index(b'M5thread') + 8
+    for mode, waves, flag in ((9, 32, '--retain'), (12, 32, '--recall'),
+                              (13, 1, '--recall-idle'), (13, 1, '--delay-return'),
+                              (14, 1, '--recall')):
+        struct.pack_into('<III', data, offset, waves, 32 if mode == 14 else 0, mode)
+        path.write_bytes(data)
+        result = subprocess.run([runner, path, flag], capture_output=True, text=True, timeout=8)
+        out = result.stdout
+
+        def row(label):
+            return tuple(int(v, 0) for v in re.search(rf'^{label} (.*)$', out, re.M)[1].split())
+
+        if result.returncode or 'OUTPUT \n' not in out or 'FAULT 0 0 0\n' not in out:
+            raise ValueError(f'pressure {mode}: {result.returncode} {out} {result.stderr}')
+        live, g0, g1, r0, r1, d0, d1 = row('LOANS')
+        code, calls, faults, _, ns = row('RESULT')
+        births, switches, waits, wakes, exits = row('TASKS')
+        cpus = [list(map(int, r.split())) for r in re.findall(r'^CPU (.*)$', out, re.M)]
+        irqs = [list(map(int, r.split())) for r in re.findall(r'^IRQ (.*)$', out, re.M)]
+        if (len(cpus) != 2 or len(irqs) != 2 or not ns or code != 0x4d350025 or d0 or d1
+                or g0 + g1 != 7 or any(c[2] or c[3] or not 0 < c[1] < 65536 for c in cpus)):
+            raise ValueError(f'bad pressure run: {out}')
+        if mode in (9, 12):
+            parallel_irqs(out, cpus)
+            if ((births, waits, wakes, exits) != (1, 0, 0, 2)
+                    or (calls, faults) != ((75, 33343) if mode == 9 else (78, 34239))):
+                raise ValueError(f'bad reuse: {out}')
+        if mode == 9:
+            if live != 0xfe or r0 or r1:
+                raise ValueError(f'premature retirement: {out}')
+            print('retained', waves, faults, g0, g1, live, ns, flush=True)
+            continue
+        partial, final, missed, delivery, elapsed, rotations = row('PRESSURE')
+        delayed, = row('INFLIGHT')
+        if delayed != ((2 << 32 | 0x04860002) if flag == '--delay-return' else 0):
+            raise ValueError(f'bad external return accounting: {out}')
+        # The intermediate target retains slots 1, 2 and 7. The deadline
+        # misses on two occupied pages, never an unconfirmed return.
+        if (partial != (1 << 32 | 0x860002) or missed != (3 << 32 | 0x820002)
+                or final != 3 << 32 or delivery != (6 << 32 | (256 if mode == 13 else 1))
+                or not 5000000 <= elapsed < 1000000000 or live or r0 + r1 != 7
+                or not irqs[int(mode == 13)][4]):
+            raise ValueError(f'bad recall completion: {out}')
+        if mode == 13 and ((calls, faults, births, switches, waits, exits) != (11, 1471, 0, 0, 0, 1)
+                           or (r0, r1) != (2, 5) or cpus[1][4] or not irqs[1][8] or rotations):
+            raise ValueError(f'no idle recall: {out}')
+        if mode == 14 and ((faults, births, exits) != (1471, 15, 16) or waits != wakes
+                           or not 0 < rotations <= irqs[0][5] or any(r[5] < 31 for r in irqs)):
+            raise ValueError(f'timer conflict: {out}')
+        print('recall', mode, faults, g0, g1, r0, r1, hex(delayed), hex(missed), elapsed, rotations, ns, flush=True)
+
+
 def exercise(args, directory):
     if args.native:
         result = subprocess.run([args.native.resolve()], capture_output=True, timeout=8)
@@ -339,6 +393,8 @@ def exercise(args, directory):
             preempt(runner, image, path)
         if args.elastic:
             elastic(runner, image, path)
+        if args.pressure:
+            pressure(runner, image, path)
         if args.smp:
             pair(runner, image, path)
         if args.hold and image != args.clobber:
@@ -376,6 +432,7 @@ def exercise(args, directory):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', type=Path)
+    parser.add_argument('--pressure', action='store_true', help='deliver memory targets and enforce deadlines')
     parser.add_argument('--elastic', action='store_true', help='grow and retire physical ranges on two CPUs')
     parser.add_argument('--preempt', action='store_true', help='enable GICv3, virtual timers and cross-CPU interrupts')
     parser.add_argument('--hold', action='store_true', help='use separate --pause images to suspend a lock holder')
