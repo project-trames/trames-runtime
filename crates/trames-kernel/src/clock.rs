@@ -2,6 +2,7 @@
 //! Timer policy over elapsed time supplied by the clock owner. CPU and wall
 //! clocks must not drift when several periods expire before delivery.
 use core::time::Duration;
+pub mod deadline;
 pub mod sleep;
 
 pub fn timespec_duration(bytes: [u8; 16]) -> Result<Duration, u32> {

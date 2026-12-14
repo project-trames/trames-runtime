@@ -18,6 +18,7 @@ use trames_engine::DecodeStats;
 use trames_kernel::placement::{Claim, Reservations};
 use trames_kernel::sync::binding::Binding;
 use trames_kernel::wake::idle::{Decision, Idle, Service};
+use trames_kernel::{clock::deadline::Deadline, sync::batch::Batch};
 mod accepted;
 pub(super) use accepted::{ChildWait, SignalWait};
 mod control;
@@ -966,20 +967,24 @@ impl<C: Cpu> Queues<C> {
         })
     }
 }
+type Resources = Batch<Arc<dyn trames_shared::ResourceWait>>;
+
 struct CustodyWait<C: Cpu> {
     checkpoint: Checkpoint<C>,
+    registration: CustodyRegistration,
+}
+struct CustodyRegistration {
     signal: Arc<trames_vfs::IoSignal>,
     _subscriptions: Vec<trames_vfs::IoSubscription>,
+    clock: Option<(Instant, Arc<Deadline<Resources>>)>,
 }
 impl<C: Cpu> CustodyWait<C> {
     fn deadline(&self) -> Option<Instant> {
-        self._subscriptions
-            .iter()
-            .filter_map(trames_vfs::IoSubscription::deadline)
-            .min()
+        let (origin, clock) = self.registration.clock.as_ref()?;
+        origin.checked_add(Duration::from_nanos(clock.next()?))
     }
     fn ready(&self) -> bool {
-        self.signal.ready()
+        self.registration.signal.ready()
             || self
                 .deadline()
                 .is_some_and(|deadline| deadline <= Instant::now())
@@ -1930,10 +1935,43 @@ impl<C: Cpu> Epoch<C> {
         };
         (0..cpus).filter(move |slot| mask & (1 << slot) != 0)
     }
+    /// Dynamic resources can acquire their own locks and notify this
+    /// queue. Copy only probe handles while locked. Registrations stay
+    /// with the checkpoint and can still be claimed by a concurrent wake.
+    fn refresh_custody(&self, q: &mut parking_lot::MutexGuard<'_, Queues<C>>) {
+        let mut probes = Batch::Empty;
+        for wait in &q.custody_waits {
+            if let Some((_, clock)) = &wait.registration.clock {
+                if !wait.registration.signal.ready() {
+                    if let Some(probe) = clock.probe() {
+                        probes.append(probe);
+                    }
+                }
+            }
+        }
+        if probes.is_empty() {
+            return;
+        }
+        q.completing += 1;
+        parking_lot::MutexGuard::unlocked(q, || {
+            probes.drain(|probe| {
+                probe.refresh(|sources| self.resource_deadline(sources));
+            });
+        });
+        q.completing -= 1;
+    }
+
+    fn resource_deadline(&self, sources: &Resources) -> Option<u64> {
+        sources
+            .iter()
+            .filter_map(|s| s.deadline())
+            .min()
+            .map(|at| self.deadline_ticks(at))
+    }
     fn claim_checkpoint(
         q: &mut Queues<C>,
         source: bool,
-    ) -> Option<(Checkpoint<C>, Vec<trames_vfs::IoSubscription>)> {
+    ) -> Option<(Checkpoint<C>, Option<CustodyRegistration>)> {
         if let Some(index) = q.custody_waits.iter().position(|wait| {
             #[cfg(all(test, trames_interpreter_conformance))]
             {
@@ -1954,16 +1992,17 @@ impl<C: Cpu> Epoch<C> {
             }
         }) {
             let wait = q.custody_waits.swap_remove(index);
-            Some((wait.checkpoint, wait._subscriptions))
+            Some((wait.checkpoint, Some(wait.registration)))
         } else {
-            q.domains
-                .take(source)
-                .map(|checkpoint| (checkpoint, Vec::new()))
+            q.domains.take(source).map(|checkpoint| (checkpoint, None))
         }
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub fn take_checkpoint(&self) -> Option<Checkpoint<C>> {
-        let claimed = Self::claim_checkpoint(&mut self.queues.lock(), false);
+        let mut q = self.queues.lock();
+        self.refresh_custody(&mut q);
+        let claimed = Self::claim_checkpoint(&mut q, false);
+        drop(q);
         // Subscription destruction stays outside the queue mutex.
         claimed.map(|(checkpoint, _subscriptions)| checkpoint)
     }
@@ -1978,26 +2017,39 @@ impl<C: Cpu> Epoch<C> {
         for peer in &checkpoint.peers {
             peer.abort();
         }
-        let mut q = self.queues.lock();
-        let deadline = subscriptions
+        let mut sources = Batch::Empty;
+        for resource in subscriptions
             .iter()
-            .filter_map(trames_vfs::IoSubscription::deadline)
-            .min();
-        let ready = signal.ready() || deadline.is_some_and(|deadline| deadline <= Instant::now());
+            .filter_map(|entry| entry.resource_wait())
+        {
+            sources.append(resource.clone());
+        }
+        let clock = (!sources.is_empty()).then(|| {
+            let first = self.resource_deadline(&sources);
+            (self.deadline_origin, Deadline::new(sources, first))
+        });
+        let wait = CustodyWait {
+            checkpoint,
+            registration: CustodyRegistration {
+                signal,
+                _subscriptions: subscriptions,
+                clock,
+            },
+        };
+        let mut q = self.queues.lock();
+        let deadline = wait.deadline();
+        let ready = wait.registration.signal.ready()
+            || deadline.is_some_and(|deadline| deadline <= Instant::now());
         #[cfg(all(test, trames_interpreter_conformance))]
         let source = q.domains.source_lifecycle
             && crate::process::lifecycle::eligible(
-                checkpoint.jobs.iter().map(Box::as_ref),
-                checkpoint.proc_reads,
-                checkpoint.mm_only,
-                checkpoint.source_retry,
-                checkpoint.layout_only,
+                wait.checkpoint.jobs.iter().map(Box::as_ref),
+                wait.checkpoint.proc_reads,
+                wait.checkpoint.mm_only,
+                wait.checkpoint.source_retry,
+                wait.checkpoint.layout_only,
             );
-        q.custody_waits.push(CustodyWait {
-            checkpoint,
-            signal,
-            _subscriptions: subscriptions,
-        });
+        q.custody_waits.push(wait);
         // Publication and wake share this mutex. A release before publication
         // is latched in the signal; a later release finds the published wait.
         self.publish_deadline(deadline);
@@ -2222,6 +2274,12 @@ impl<C: Cpu> Epoch<C> {
         loop {
             if self.dispatch_finished(&mut q) {
                 return None;
+            }
+            if !q.custody_waits.is_empty() {
+                self.refresh_custody(&mut q);
+                if self.dispatch_finished(&mut q) {
+                    return None;
+                }
             }
             // Timer/sleeper events can make a dormant mm need its first View.
             // Publish those scopes before claiming source work, so one executor
@@ -2874,7 +2932,7 @@ impl<C: Cpu> Epoch<C> {
         let mut subscriptions = Vec::new();
         for wait in waits {
             peers.extend(q.domains.restore(wait.checkpoint, false, &mut exits).1);
-            subscriptions.extend(wait._subscriptions);
+            subscriptions.push(wait.registration);
         }
         jobs.extend(q.domains.drain());
         let retired = std::mem::take(&mut q.retired);
@@ -2970,7 +3028,7 @@ impl<C: Cpu> trames_vfs::IoWake for Epoch<C> {
         if let Some(_wait) = q
             .custody_waits
             .iter()
-            .find(|wait| Arc::ptr_eq(&wait.signal, signal))
+            .find(|wait| Arc::ptr_eq(&wait.registration.signal, signal))
         {
             // A completed image/custody wait may have no runnable CPU yet.
             // Return an existing busy slot for its source continuation, just
@@ -3126,8 +3184,67 @@ mod tests {
         }
     }
     #[test]
+    fn custody_deadline_callback_can_publish_readiness_or_stop_the_source_slot() {
+        struct Resource {
+            epoch: Weak<Epoch>,
+            signal: Arc<trames_vfs::IoSignal>,
+            armed: AtomicBool,
+            stop: bool,
+        }
+        impl trames_shared::ResourceWait for Resource {
+            fn ready(&self) -> bool {
+                self.signal.ready()
+            }
+            fn subscribe(&self, _: &Arc<trames_vfs::IoSignal>) -> Vec<trames_vfs::IoSubscription> {
+                Vec::new()
+            }
+            fn deadline(&self) -> Option<Instant> {
+                if self.armed.swap(false, Ordering::Relaxed) {
+                    let epoch = self.epoch.upgrade().unwrap();
+                    assert!(epoch.queues.try_lock().is_some());
+                    if self.stop {
+                        epoch.stop();
+                    } else {
+                        self.signal.notify();
+                    }
+                }
+                None
+            }
+        }
+        for stop in [false, true] {
+            let epoch = Epoch::new(Arc::new(Control::new(100)));
+            epoch.add(job(1, &epoch));
+            let original = epoch.take(0).unwrap();
+            epoch.checkpoint(original, SliceOutcome::Syscall { instructions: 0 });
+            let checkpoint = epoch.take_checkpoint().unwrap();
+            let signal = trames_vfs::IoSignal::new(1, epoch.io_target.clone());
+            let resource = Arc::new(Resource {
+                epoch: Arc::downgrade(&epoch),
+                signal: signal.clone(),
+                armed: AtomicBool::new(false),
+                stop,
+            });
+            let subscriptions =
+                trames_memory::PageWait::resource(resource.clone()).subscribe(&signal);
+            epoch.defer_checkpoint(checkpoint, signal, subscriptions);
+            resource.armed.store(true, Ordering::Relaxed);
+            if stop {
+                assert!(epoch.take(0).is_none());
+            } else {
+                let checkpoint = epoch.take_checkpoint().expect("reentrant resource wake");
+                assert!(epoch.take_checkpoint().is_none());
+                epoch.restore_checkpoint(checkpoint, true);
+                epoch.stop();
+            }
+            assert!(!resource.armed.load(Ordering::Relaxed));
+            assert_eq!(epoch.drain().len(), 1);
+            assert_eq!(Arc::strong_count(&resource), 1);
+        }
+    }
+
+    #[test]
     fn a_resource_deadline_reclaims_its_original_checkpoint_without_a_notification() {
-        struct Budget(Mutex<Instant>);
+        struct Budget(Mutex<Instant>, std::sync::Weak<Epoch>);
         impl trames_shared::ResourceWait for Budget {
             fn ready(&self) -> bool {
                 *self.0.lock().unwrap() <= Instant::now()
@@ -3136,6 +3253,11 @@ mod tests {
                 Vec::new()
             }
             fn deadline(&self) -> Option<Instant> {
+                let epoch = self.1.upgrade().unwrap();
+                assert!(
+                    epoch.queues.try_lock().is_some(),
+                    "deadline provider must be able to reenter the scheduler"
+                );
                 Some(*self.0.lock().unwrap())
             }
         }
@@ -3144,7 +3266,10 @@ mod tests {
         let original = epoch.take(0).unwrap();
         epoch.checkpoint(original, SliceOutcome::Syscall { instructions: 0 });
         let checkpoint = epoch.take_checkpoint().unwrap();
-        let budget = Arc::new(Budget(Mutex::new(Instant::now() + Duration::from_secs(60))));
+        let budget = Arc::new(Budget(
+            Mutex::new(Instant::now() + Duration::from_secs(60)),
+            Arc::downgrade(&epoch),
+        ));
         let page = trames_memory::PageWait::resource(budget.clone());
         let signal = trames_vfs::IoSignal::new(1, epoch.io_target.clone());
         let subscriptions = page.subscribe(&signal);

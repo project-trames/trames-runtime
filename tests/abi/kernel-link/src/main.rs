@@ -102,6 +102,16 @@ pub extern "C" fn kernel_probe() -> u32 {
 fn transaction() -> Result<(), u32> {
     syscall_policy()?;
     io_completion()?;
+    let clock = trames_kernel::clock::deadline::Deadline::new(black_box(11u64), None);
+    let before = arena::remaining();
+    let probe = clock.probe().ok_or(199u32)?;
+    if clock.probe().is_some() {
+        return Err(199);
+    }
+    probe.refresh(|at| Some(*at));
+    if clock.next() != Some(11) || arena::remaining() != before {
+        return Err(199);
+    }
     let tid = Ids::default().allocate().ok_or(10u32)?;
     let mut files = Table::default();
     let reservation = files.reserve::<2>(black_box(64))?;

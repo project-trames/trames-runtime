@@ -409,11 +409,14 @@ impl IoSubscription {
         self.dynamic = Some(Box::new(DynamicSource::Resource(wait)));
         self
     }
-    pub fn deadline(&self) -> Option<Instant> {
+    pub fn resource_wait(&self) -> Option<&Arc<dyn ResourceWait>> {
         match self.dynamic.as_deref() {
-            Some(DynamicSource::Resource(wait)) => wait.deadline(),
+            Some(DynamicSource::Resource(wait)) => Some(wait),
             _ => None,
         }
+    }
+    pub fn deadline(&self) -> Option<Instant> {
+        self.resource_wait().and_then(|wait| wait.deadline())
     }
     pub fn retain_signal(mut self, signal: Arc<IoSignal>) -> Self {
         self.retained_signal = Some(signal);
