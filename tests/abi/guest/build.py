@@ -34,6 +34,7 @@ def pack(kernel, user):
 
     map_pages(0x1000, 0x5000, NX | 2)
     map_pages(0xf0000, 0x100000, NX | 2)
+    map_pages(0x1c0000, 0x1d0000, NX | 6)
     map_pages(0x1e0000, 0x1f0000, NX | 6)
     # 0x1a0000 is reserved, zero-filled, and initially non-present.
     for elf, start, end, access in [(kernel, 0x10000, 0xef000, 0),

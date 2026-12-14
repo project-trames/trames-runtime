@@ -8,12 +8,30 @@ _start:
     and eax, 3
     cmp eax, 3
     jne fail
+    mov eax, 186
+    syscall
+    mov fs:[0], rax
     mov rbp, rsp
     mov rbx, 0x123456789abcdef0
     fninit
+    cmp qword ptr fs:[0], 2
+    je second
+    cmp qword ptr fs:[0], 1
+    jne fail
+    cmp rsp, 0x1f0000
+    jne fail
     fld1
     fldcw [rip + cw]
     ldmxcsr [rip + user_mxcsr]
+    jmp seed
+second:
+    cmp rsp, 0x1d0000
+    jne fail
+    not rbx
+    fldpi
+    fldcw [rip + cw2]
+    ldmxcsr [rip + mxcsr2]
+seed:
     .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         movq xmm\n, rbx
         pinsrw xmm\n, ebx, 7
@@ -24,7 +42,6 @@ _start:
     mov r8, 8
     mov r9, 9
     mov r10, 10
-    mov r12, 12
     mov r13, 13
     mov r14, 14
     mov r15, 15
@@ -59,29 +76,47 @@ after_pid:
     jne fail
     mov eax, 186
     syscall
-    cmp rax, 1
+    cmp rax, fs:[0]
     jne fail
     mov eax, -1
     syscall
     cmp rax, -38
     jne fail
+    cmp qword ptr fs:[0], 1
+    jne peer
     xor eax, eax
     cmp [0x1a0000], rax
     jne fail
     mov [0x1a0000], rbx
+    mov r12, 0
+    jmp handoff
+peer:
+    mov r12, 1
+handoff:
+    cmp [0x1a0008], r12
+    jne fail
+    inc qword ptr [0x1a0008]
     mov eax, 24
     syscall
     test rax, rax
     jne fail
-    cmp [0x1a0000], rbx
+    mov eax, 186
+    syscall
+    cmp rax, fs:[0]
+    jne fail
+    add r12, 2
+    cmp r12, 64
+    jb handoff
+    cmp qword ptr [0x1a0008], 64
+    jne fail
+    mov rax, 0x123456789abcdef0
+    cmp [0x1a0000], rax
     jne fail
     cmp r8, 8
     jne fail
     cmp r9, 9
     jne fail
     cmp r10, 10
-    jne fail
-    cmp r12, 12
     jne fail
     cmp r13, 13
     jne fail
@@ -104,9 +139,13 @@ after_pid:
     repe cmpsq
     jne fail
     mov rax, 0x123456789abcdef0
+    cmp qword ptr fs:[0], 1
+    je check
+    not rax
+check:
     cmp rax, rbx
     jne fail
-    cmp rsp, 0x1f0000
+    cmp rsp, rbp
     jne fail
     xor edi, edi
     jmp finish
@@ -121,3 +160,8 @@ user_mxcsr:
     .long 0x5f80
 cw:
     .short 0x077f
+.balign 4
+mxcsr2:
+    .long 0x3f80
+cw2:
+    .short 0x0b7f

@@ -14,7 +14,8 @@ import sys
 def kernel_inputs(target, features, *, rebuild_core=False):
     # Use Cargo's exact artifacts. A second manifest would resolve a different
     # lockfile, and building this as an example would add hosted dev dependencies.
-    extra = ['-Zbuild-std=core,alloc', '-Zjson-target-spec'] if rebuild_core else []
+    extra = ['-Zbuild-std=core,alloc', '-Zbuild-std-features=compiler-builtins-mem',
+             '-Zjson-target-spec'] if rebuild_core else []
     stream = subprocess.check_output([
         'cargo', 'build', '--locked', '--release', '--lib', '-p', 'trames-kernel',
         '--no-default-features', '--target', target, *features, *extra,
@@ -102,6 +103,7 @@ def inspect_code(image, arch, *, guest=False, simd=False):
         exit_op = 'syscall'
     exits = []
     extended = []
+    switches = []
     instructions = 0
     symbol = None
     for line in listing.splitlines():
@@ -113,12 +115,17 @@ def inspect_code(image, arch, *, guest=False, simd=False):
             continue
         instructions += 1
         asm = match[1].split(' <', 1)[0]
+        if guest and not simd and symbol == 'switch_fp' and asm.split()[0] in ('fxsave64', 'fxrstor64'):
+            switches.append(asm.split()[0])
+            continue
         if simd and forbidden.search(asm):
             extended.append((symbol, asm.split()[0]))
         if '<unknown>' in asm or (not simd and forbidden.search(asm)):
             raise RuntimeError(f'unexpected instruction in {image}: {line}')
         if asm.split()[0] in ('svc', 'hvc', 'smc', 'syscall', 'sysenter', 'int'):
             exits.append((symbol, asm.split()[0]))
+    if guest and not simd and switches != ['fxsave64', 'fxrstor64']:
+        raise RuntimeError(f'unexpected task FP handoff: {switches}')
     if simd:
         for name in ('syscall_entry', 'page_entry'):
             ops = [op for sym, op in extended if sym == name]

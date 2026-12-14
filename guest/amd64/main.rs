@@ -12,11 +12,10 @@ use trames_execution::{
     memory::residency::{Admission, Residency},
     SyscallEntry, X86_64Abi,
 };
-use trames_kernel::{
-    identity::TaskIds,
-    placement::assign_into,
-    sync::guest::{Preemption, SpinLock},
-};
+use trames_kernel::sync::guest::{Preemption, SpinLock};
+
+mod schedule;
+use schedule::Action;
 
 global_asm!(
     ".set kernel_simd, {enabled}",
@@ -24,6 +23,7 @@ global_asm!(
     enabled = const cfg!(kernel_simd) as u8,
 );
 
+#[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct Frame {
     r15: u64,
@@ -52,11 +52,9 @@ const _: () = assert!(size_of::<Frame>() == 160 && core::mem::offset_of!(Frame, 
 static PREEMPT: Preemption = Preemption::new();
 static NESTED: SpinLock<Residency> = SpinLock::new(Residency::ABSENT);
 static PAGE: SpinLock<Residency> = SpinLock::new(Residency::ABSENT);
-const INIT: TaskIds = TaskIds { tgid: 1, tid: 1 };
-static READY: SpinLock<TaskIds> = SpinLock::new(INIT);
 
 #[no_mangle]
-extern "C" fn dispatch(frame: &mut Frame) {
+extern "C" fn dispatch(frame: &mut Frame) -> Action {
     // The fixture contains only unprefixed SYSCALL instructions.
     let entry = SyscallEntry::<X86_64Abi>::new(
         frame.rax,
@@ -68,29 +66,27 @@ extern "C" fn dispatch(frame: &mut Frame) {
     );
     let call = entry.dispatch_number();
     frame.rax = match call {
-        39 | 186 => u64::from(INIT.query(if call == 39 { 172 } else { 178 }).unwrap()),
+        39 | 186 => u64::from(
+            schedule::current()
+                .query(if call == 39 { 172 } else { 178 })
+                .unwrap(),
+        ),
         24 => {
             nested_fault();
-            let current = READY.try_lock(&PREEMPT, 0).unwrap();
-            let mut slots = [(0, 0)];
-            let chosen = assign_into([(current.tid, 1)], 1, &mut slots);
-            assert!(chosen == [(current.tid, 0)]);
-            drop(current);
-            0
+            frame.rax = 0;
+            return Action::Yield;
         }
         60 => {
             let resident = *PAGE.try_lock(&PREEMPT, 0).unwrap() == Residency::RESIDENT;
             let nested = *NESTED.try_lock(&PREEMPT, 0).unwrap() == Residency::RESIDENT;
-            finish(
-                if entry.args[0] == 0 && resident && nested && !PREEMPT.disabled() {
-                    0x4d340001
-                } else {
-                    0xbad1
-                },
-            )
+            if entry.args[0] != 0 || !resident || !nested || PREEMPT.disabled() {
+                finish(0xbad1)
+            }
+            return Action::Exit;
         }
         _ => (-38i64) as u64,
     };
+    Action::Return
 }
 
 // Deliberate CPL0 fault before taking any queue guard. The nested frame

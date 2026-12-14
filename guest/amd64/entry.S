@@ -34,6 +34,9 @@ _start:
     mov ecx, 0xc0000102
     lea rax, [rip + cpu]
     wrmsr
+    mov ecx, 0xc0000100
+    mov eax, 0x1e0000
+    wrmsr
     mov ax, 27
     mov ds, ax
     mov es, ax
@@ -111,6 +114,18 @@ syscall_entry:
     mov rdi, rsp
     enter_fp
     call dispatch
+    test eax, eax
+    jz 1f
+    mov edi, eax
+    mov rsi, rsp
+.if kernel_simd
+    add rsi, 512
+    mov rdx, rsp
+.else
+    xor edx, edx
+.endif
+    call switch_task
+1:
     leave_fp
     restore
     swapgs
@@ -131,6 +146,14 @@ page_entry:
     restore
     add rsp, 8
     iretq
+
+.if !kernel_simd
+.global switch_fp
+switch_fp:
+    fxsave64 [rdi]
+    fxrstor64 [rsi]
+    ret
+.endif
 
 .section .data,"aw"
 .balign 16
