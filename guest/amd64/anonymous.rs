@@ -65,14 +65,11 @@ fn encode(rights: Permissions, frame: u64) -> u64 {
 }
 
 #[cfg(elastic)]
-mod extent;
+pub(crate) mod extent;
 
 // A tagged free list retains LIFO reuse and avoids holding a lock during
 // page zeroing. Links live outside the frames and can safely be observed
 // by a contender even after another CPU popped the same index.
-#[cfg(elastic)]
-const EMPTY: u16 = extent::FIRST as u16;
-#[cfg(not(elastic))]
 const EMPTY: u16 = COUNT as u16;
 const FRESH: u16 = 1 << 15;
 static HEAD: AtomicU64 = AtomicU64::new(FRESH as u64);
@@ -94,7 +91,14 @@ fn take_frame() -> Option<u64> {
             return None;
         }
         let next = if token & FRESH != 0 {
-            FRESH | (index + 1)
+            let next = index + 1;
+            #[cfg(elastic)]
+            let next = if next as usize == extent::first() {
+                EMPTY
+            } else {
+                next
+            };
+            FRESH | next
         } else {
             LINKS[index as usize].load(Relaxed)
         };
@@ -116,7 +120,7 @@ fn take_frame() -> Option<u64> {
 fn release(frame: u64) {
     let index = ((frame - BASE) / PAGE_SIZE) as usize;
     #[cfg(elastic)]
-    if index >= extent::FIRST {
+    if index >= extent::first() {
         extent::release(index);
         return;
     }

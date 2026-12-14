@@ -162,13 +162,24 @@ pub fn shutdown() {
     TIMERS.0.borrow_mut().fill(None);
 }
 
-pub fn next() -> Option<u64> {
+fn next_task() -> Option<u64> {
     TIMERS.0.borrow()[0].map(|t| t.at)
+}
+
+pub fn next() -> Option<u64> {
+    let task = next_task();
+    #[cfg(elastic)]
+    if let Some(limit) = super::anonymous::extent::deadline() {
+        return Some(task.map_or(limit, |at| at.min(limit)));
+    }
+    task
 }
 
 pub fn expire() -> bool {
     let mut ready = false;
-    while let Some(at) = next() {
+    #[cfg(elastic)]
+    super::anonymous::extent::expire();
+    while let Some(at) = next_task() {
         if at > now() {
             break;
         }

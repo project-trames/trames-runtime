@@ -1,16 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! A 64-frame loan above the permanent pool. Only the boot CPU negotiates
-//! with the provider. A zero bitmap permits neither allocation nor return.
-use super::{AcqRel, Acquire, AtomicU64, Relaxed, Release, BASE, COUNT, END, NX, PAGE_SIZE};
-use crate::smp;
-use core::arch::asm;
+//! Physical loans above the permanent pool. Only boot talks to the
+//! provider. Both CPUs can fill and roll back candidate frames.
+use super::{AtomicU64, Relaxed, BASE, COUNT, END, NX, PAGE_SIZE};
+use crate::{smp, time};
+use core::{arch::asm, sync::atomic::AtomicBool};
+use trames_execution::memory::extent::{Extents, FRAMES};
 
-pub(super) const FIRST: usize = COUNT - 64;
+const LIMIT: usize = 4;
 const ALIASES: usize = 0xb000;
-const ALL: u64 = u64::MAX;
-static FREE: AtomicU64 = AtomicU64::new(0);
-// Boot-only. Odd sequence numbers request a grant, even numbers return it.
+static POOL: Extents<LIMIT> = Extents::new();
+// The remaining state belongs to the boot CPU with interrupts masked.
 static SEQ: AtomicU64 = AtomicU64::new(0);
+static DENIED: AtomicBool = AtomicBool::new(false);
+static PRESSURE: AtomicU64 = AtomicU64::new(0);
+static DEADLINE: AtomicU64 = AtomicU64::new(0);
+
+fn slots() -> usize {
+    // SAFETY: immutable supervisor record checked at boot.
+    unsafe { (0x11f070 as *const usize).read() }
+}
+
+pub(super) fn first() -> usize {
+    COUNT - slots() * FRAMES
+}
 
 fn alias(i: usize) -> &'static AtomicU64 {
     // SAFETY: resident supervisor page, one aligned PTE per frame.
@@ -22,7 +34,8 @@ fn map(i: usize) {
 }
 
 pub(super) fn init() {
-    for i in 0..FIRST {
+    assert!((1..=LIMIT).contains(&slots()));
+    for i in 0..first() {
         map(i);
     }
     // SAFETY: only boot writes the directory, before any anonymous access.
@@ -30,80 +43,140 @@ pub(super) fn init() {
 }
 
 pub(super) fn take() -> Option<u64> {
-    let mut bits = FREE.load(Acquire);
-    while bits != 0 {
-        let n = bits.trailing_zeros();
-        match FREE.compare_exchange(bits, bits & (bits - 1), AcqRel, Acquire) {
-            Ok(_) => {
-                let offset = (FIRST as u64 + u64::from(n)) * PAGE_SIZE;
-                // SAFETY: an unset bit pins the grant through publication or
-                // rollback. The provider does not promise zero-filled pages.
-                unsafe { ((END + offset) as *mut u8).write_bytes(0, PAGE_SIZE as usize) };
-                return Some(BASE + offset);
-            }
-            Err(current) => bits = current,
-        }
-    }
-    None
+    let offset = (first() + POOL.take()?) as u64 * PAGE_SIZE;
+    // SAFETY: the frame pins its range through publication or rollback.
+    // The provider does not promise zero-filled pages.
+    unsafe { ((END + offset) as *mut u8).write_bytes(0, PAGE_SIZE as usize) };
+    Some(BASE + offset)
 }
 
 pub(super) fn release(i: usize) {
-    let bit = 1 << (i - FIRST);
-    assert_eq!(FREE.fetch_or(bit, Release) & bit, 0);
+    POOL.release(i - first());
 }
 
-fn exchange() -> bool {
-    assert!(!smp::secondary() && !crate::PREEMPT.disabled());
-    // Reserve MAX for explicit refusal. Stop before reusing any sequence.
-    let seq = u32::try_from(SEQ.load(Relaxed) + 1).unwrap();
-    if seq == u32::MAX {
+fn exchange(slot: usize, grow: bool) -> bool {
+    assert!(!smp::secondary() && !crate::PREEMPT.disabled() && slot < slots());
+    let seq = SEQ.load(Relaxed) + 1;
+    // Leave room for all outstanding returns. Never recycle an old ID.
+    if grow && seq + LIMIT as u64 >= 1 << 28 {
         return false;
     }
-    // SAFETY: boot-only synchronous port. The runner writes the sequence
-    // into a pinned supervisor word before resuming this instruction stream.
+    assert!(seq < 1 << 28);
+    let request = (seq as u32) << 4 | (slot as u32) << 1 | u32::from(grow);
+    SEQ.store(seq, Relaxed);
+    // SAFETY: boot-only synchronous port. The runner writes a completion
+    // to a pinned supervisor word before resuming this instruction stream.
     let reply = unsafe {
-        asm!("out 0xf6, eax", in("eax") seq, options(nostack, preserves_flags));
+        asm!("out 0xf6, eax", in("eax") request, options(nostack, preserves_flags));
         (0xa280 as *const u32).read_volatile()
     };
-    if reply != seq {
-        // No access on denied/stale grants. Never recycle an unacknowledged
-        // return or submit a duplicate request after a terminal failure.
-        SEQ.store(u32::MAX as u64, Relaxed);
-        return false;
-    }
-    SEQ.store(u64::from(seq), Relaxed);
-    true
+    reply == request
 }
 
-// Called after the last-frame rendezvous. A secondary fault can migrate to
-// boot if replenishment is required. No scheduling guard crosses the OUT.
-pub(super) fn retry() -> bool {
-    if FREE.load(Acquire) != 0 {
-        return true;
-    }
-    if smp::secondary() || SEQ.load(Relaxed) & 1 != 0 || !exchange() {
-        return false;
-    }
-    for i in FIRST..COUNT {
-        map(i);
-    }
-    FREE.store(ALL, Release);
-    true
-}
-
-// This provider requests the entire extent back as soon as it is idle.
-// User PTE retirement (including remote acknowledgement) precedes release.
-// Closing admission and checking for outstanding fills are one operation.
-pub(super) fn trim() {
-    if FREE.load(Relaxed) != ALL || FREE.compare_exchange(ALL, 0, AcqRel, Relaxed).is_err() {
+// The host publishes {serial, budget in microseconds, desired live ranges}
+// at a transport completion. Ignore stale targets and do not extend a
+// running deadline on duplicate delivery.
+fn observe() {
+    // SAFETY: pinned supervisor word. The provider updates it only while
+    // this CPU is stopped at the synchronous port.
+    let word = unsafe { (0xa288 as *const u64).read_volatile() };
+    if word >> 32 <= PRESSURE.load(Relaxed) >> 32 || word as u8 as usize > slots() {
         return;
     }
-    for i in FIRST..COUNT {
-        alias(i).store(0, Relaxed);
-        let address = END + i as u64 * PAGE_SIZE;
-        // SAFETY: local supervisor alias, no PCID.
-        unsafe { asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags)) }
+    PRESSURE.store(word, Relaxed);
+    let budget = (word >> 8) & 0xff_ffff;
+    DEADLINE.store(time::now().saturating_add(budget * 1000).max(1), Relaxed);
+    report();
+    if deadline().is_some() {
+        crate::quantum::schedule(false);
     }
-    smp::shootdown(END + FIRST as u64 * PAGE_SIZE, COUNT - FIRST);
-    assert!(exchange());
+}
+
+pub(crate) fn deadline() -> Option<u64> {
+    let at = DEADLINE.load(Relaxed);
+    (at != 0).then_some(at)
+}
+
+pub(crate) fn expire() {
+    if deadline().is_some_and(|at| time::now() >= at) {
+        report();
+    }
+}
+
+fn target() -> u32 {
+    PRESSURE.load(Relaxed) as u8 as u32
+}
+
+// The current sample can advance after a timeout. Preserve a separate
+// snapshot of the missed target so late recovery cannot erase it.
+fn report() {
+    let command = PRESSURE.load(Relaxed);
+    if command == 0 {
+        return;
+    }
+    let live = POOL.live();
+    let reached = live.count_ones() <= target();
+    let late = deadline().is_some_and(|at| time::now() >= at);
+    let sample = (command & !0xffff_ffff) | (live << 16) | u64::from(POOL.occupied());
+    // SAFETY: dedicated boot-only records inspected at provider exits.
+    unsafe {
+        (0xa290 as *mut u64).write_volatile(sample);
+        if late && !reached {
+            (0xa298 as *mut u64).write_volatile(sample);
+        }
+    }
+    if reached || late {
+        DEADLINE.store(0, Relaxed);
+    }
+}
+
+// A secondary fault migrates to boot if replenishment is required. No
+// guard crosses the OUT. A refusal blocks further grants but not returns.
+pub(super) fn retry() -> bool {
+    if POOL.available() {
+        return true;
+    }
+    if smp::secondary() || DENIED.load(Relaxed) {
+        return false;
+    }
+    let slot = POOL.live().trailing_ones() as usize;
+    if slot >= slots() {
+        return false;
+    }
+    if !exchange(slot, true) {
+        DENIED.store(true, Relaxed);
+        observe();
+        return false;
+    }
+    let start = first() + slot * FRAMES;
+    for i in start..start + FRAMES {
+        map(i);
+    }
+    POOL.publish(slot);
+    observe();
+    true
+}
+
+// User retirement including remote acknowledgement precedes frame release.
+// Close each empty range first. A pinned neighbour never blocks its return.
+pub(super) fn trim() {
+    for slot in (0..slots()).rev() {
+        if POOL.live().count_ones() <= target() {
+            break;
+        }
+        if !POOL.withdraw(slot) {
+            continue;
+        }
+        let start = first() + slot * FRAMES;
+        for i in start..start + FRAMES {
+            alias(i).store(0, Relaxed);
+            let address = END + i as u64 * PAGE_SIZE;
+            // SAFETY: local supervisor alias, no PCID.
+            unsafe { asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags)) }
+        }
+        smp::shootdown(END + start as u64 * PAGE_SIZE, FRAMES);
+        assert!(exchange(slot, false));
+        observe();
+    }
+    report();
 }
