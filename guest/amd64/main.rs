@@ -138,6 +138,7 @@ extern "C" fn dispatch(
         }
         56 => schedule::clone_thread(entry, frame, image)
             .unwrap_or_else(|n| 0u64.wrapping_sub(u64::from(n))),
+        218 => schedule::set_tid_address(entry.args[0]),
         202 => {
             let resident = *PAGE.try_lock(&PREEMPT, 0).unwrap() == Residency::RESIDENT;
             if resident {
@@ -151,6 +152,7 @@ extern "C" fn dispatch(
             if entry.args[0] != 0 || !resident || !nested || PREEMPT.disabled() {
                 finish(0xbad1)
             }
+            schedule::retire();
             return Action::Exit;
         }
         _ => (-38i64) as u64,

@@ -10,7 +10,7 @@ use trames_kernel::{
             legacy::{Checked, Modify, Update},
             Access, Call, Ready,
         },
-        queue::{Key, Platform, Resume, Table, Wait},
+        queue::{Key, Platform, Resume, Selection, Table, Wait},
     },
     sync::{
         guest::{Local, Preemption, SingleCpu},
@@ -81,7 +81,8 @@ impl Access for Words {
         Err(Failure::Error(38))
     }
     fn shared_key(&self, _: u64) -> Result<Option<Key>, Fault> {
-        Err(Failure::Error(38))
+        // This single-VM anonymous mapping has no shared file identity.
+        Ok(None)
     }
 }
 impl Modify for Words {
@@ -97,14 +98,14 @@ pub fn dispatch(args: [u64; 6], frame: &mut Frame) -> schedule::Action {
     let mut call = Call::<()>::new(98, args);
     let pid = schedule::current().tid;
     let result = match args[1] {
-        128 if args[3] == 0 => call.legacy_wait(
+        0 | 128 if args[3] == 0 => call.legacy_wait(
             &q.table,
             &Words,
             (1, pid),
             Some(Arc::downgrade(&q.target)),
             |_| Err(38),
         ),
-        129 => call.legacy_queue(&q.table, &mut Words, 1),
+        1 | 129 => call.legacy_queue(&q.table, &mut Words, 1),
         _ => Err(Failure::Error(38)),
     };
     frame.rax = match result {
@@ -115,23 +116,49 @@ pub fn dispatch(args: [u64; 6], frame: &mut Frame) -> schedule::Action {
             q.blocked = Some(wait);
             return Action::Park;
         }
-        Ok(Ready::Queue(selected)) => {
-            let (effect, rejected) = selected.dispatch(
-                |_, ticket| {
-                    assert!(!PREEMPT.disabled());
-                    let wait = q.blocked.take().unwrap();
-                    assert!(Arc::ptr_eq(&wait.ticket, ticket) && wait.woken());
-                    let value = wait.complete(Resume::Wake, |_| unreachable!());
-                    q.completed = Some((ticket.pid, value));
-                    true
-                },
-                |_, _| unreachable!(),
-            );
-            assert!(rejected.is_empty());
-            effect.woken
-        }
+        Ok(Ready::Queue(selected)) => deliver(q, selected),
     };
     Action::Return
+}
+
+fn deliver(q: &mut Queue, selected: Selection<Cpu>) -> u64 {
+    let (effect, rejected) = selected.dispatch(
+        |_, ticket| {
+            assert!(!PREEMPT.disabled());
+            let wait = q.blocked.take().unwrap();
+            assert!(Arc::ptr_eq(&wait.ticket, ticket) && wait.woken());
+            let value = wait.complete(Resume::Wake, |_| unreachable!());
+            q.completed = Some((ticket.pid, value));
+            true
+        },
+        |_, _| unreachable!(),
+    );
+    assert!(rejected.is_empty());
+    effect.woken
+}
+
+pub fn store_tid(address: u64, tid: u32) -> bool {
+    if Words.check(address, true).is_err()
+        || *super::PAGE.try_lock(&PREEMPT, 0).unwrap()
+            != trames_execution::memory::residency::Residency::RESIDENT
+    {
+        return false;
+    }
+    // SAFETY: the sole aligned guest word is resident and writable. No user
+    // or revocation can race the store in this synchronous one-vCPU profile.
+    unsafe { (address as *mut u32).write_volatile(tid) }
+    true
+}
+
+pub fn clear_tid(address: u64) {
+    if !store_tid(address, 0) {
+        return;
+    }
+    let mut state = STATE.0.borrow_mut();
+    let Some(q) = state.as_mut() else { return };
+    let key = trames_kernel::futex::resolve_key(1, address, false, |_| Ok(None), || 14u32).unwrap();
+    let selected = q.table.wake_local(key, 1, u32::MAX);
+    deliver(q, selected);
 }
 
 pub fn peer_blocked() -> bool {

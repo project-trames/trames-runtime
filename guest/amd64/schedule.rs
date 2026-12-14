@@ -7,7 +7,9 @@ use core::{
     mem::MaybeUninit,
     sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
-use trames_execution::{CloneRegisters, GuestAbi, SyscallEntry, X86_64Abi, X86_64FpState};
+use trames_execution::{
+    CloneRegisters, GuestAbi, SyscallEntry, ThreadAddresses, X86_64Abi, X86_64FpState,
+};
 use trames_kernel::{
     clone::{CloneFor, CLONE_SETTLS},
     identity::Ids,
@@ -35,6 +37,7 @@ pub enum Action {
 }
 
 struct Context {
+    addresses: ThreadAddresses,
     tid: u32,
     frame: Frame,
     fs: u64,
@@ -45,6 +48,7 @@ struct Context {
 #[derive(Default)]
 struct Queue {
     ids: Ids,
+    active: ThreadAddresses,
     peer: Option<Context>,
 }
 
@@ -61,6 +65,26 @@ impl CloneRegisters for Context {
     }
 }
 
+pub fn set_tid_address(address: u64) -> u64 {
+    let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
+    owner
+        .get_or_insert_with(Queue::default)
+        .active
+        .set_clear_tid(address);
+    u64::from(current().tid)
+}
+
+pub fn retire() {
+    let clear = QUEUE
+        .try_lock(&PREEMPT, 0)
+        .unwrap()
+        .as_ref()
+        .map_or(0, |queue| queue.active.take_clear_tid());
+    if clear != 0 {
+        futex::clear_tid(clear)
+    }
+}
+
 pub fn clone_thread(
     entry: SyscallEntry<X86_64Abi>,
     frame: &Frame,
@@ -73,13 +97,15 @@ pub fn clone_thread(
     // Only offer the forms whose side effects are implemented here.
     use trames_kernel::credentials::namespace::transition::{FILES, FS, SIGHAND, THREAD, VM};
     const SHARED_THREAD: u64 = VM | FS | FILES | SIGHAND | THREAD;
-    if !plan.threaded || args.flags & !CLONE_SETTLS != SHARED_THREAD {
+    const TID_FLAGS: u64 = 0x100000 | 0x200000 | 0x1000000;
+    if !plan.threaded || args.flags & !(CLONE_SETTLS | TID_FLAGS) != SHARED_THREAD {
         return Err(38);
     }
     if args.stack >= X86_64Abi::ADDRESS_LIMIT {
         return Err(22);
     }
     let mut child = Context {
+        addresses: ThreadAddresses::new(plan.clear_tid),
         tid: 0,
         frame: *frame,
         fs: read_fs(),
@@ -102,8 +128,17 @@ pub fn clone_thread(
         return Err(11);
     }
     let tid = queue.ids.allocate().ok_or(11u32)?;
+    drop(owner);
+    // A single CPU owns birth until dispatch returns. Keep user stores
+    // outside the queue guard, and only publish the initialized context.
+    if let Some(address) = plan.parent_tid {
+        futex::store_tid(address, tid);
+    }
+    if let Some(address) = plan.child_tid {
+        futex::store_tid(address, tid);
+    }
     child.tid = tid;
-    queue.peer = Some(child);
+    QUEUE.try_lock(&PREEMPT, 0).unwrap().as_mut().unwrap().peer = Some(child);
     Ok(u64::from(tid))
 }
 
@@ -156,6 +191,7 @@ extern "C" fn switch_task(
     assert!(next.frame.rsp < 1 << 47 && next.frame.flags & 0x37000 == 0);
 
     let mut saved = Context {
+        addresses: ThreadAddresses::default(),
         tid,
         frame: *frame,
         fs: 0,
@@ -177,8 +213,13 @@ extern "C" fn switch_task(
         }
     }
     *frame = next.frame;
-    if action != Action::Exit {
-        QUEUE.try_lock(&PREEMPT, 0).unwrap().as_mut().unwrap().peer = Some(saved);
+    {
+        let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
+        let queue = owner.as_mut().unwrap();
+        saved.addresses = core::mem::replace(&mut queue.active, next.addresses);
+        if action != Action::Exit {
+            queue.peer = Some(saved);
+        }
     }
     CURRENT.store(next.tid, Relaxed);
     assert!(!PREEMPT.disabled());

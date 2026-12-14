@@ -50,6 +50,12 @@ _start:
     mov qword ptr [rip + zeroed], 1
     call timings
     // Invalid flags and invalid TLS cannot publish a task or consume a TID.
+    mov edi, 0x1a0028
+    mov dword ptr [rdi], 1
+    mov eax, 218
+    syscall
+    cmp rax, 1
+    jne fail
     mov edi, 0x10000
     mov esi, 0x1d0000
     xor edx, edx
@@ -64,6 +70,9 @@ _start:
     syscall
     cmp rax, -1
     jne fail
+    mov edi, 0x1390f00
+    mov edx, 0x1a0020
+    mov r10d, 0x1a0024
     mov r8d, 0x1c0000
     mov r12d, 0x5a5a
     movq xmm13, r12
@@ -73,6 +82,8 @@ _start:
     jz child
     cmp eax, 2
     jne fail
+    cmp dword ptr [rdx], 2
+    jne fail
     pxor xmm13, xmm13
     // The only peer slot is occupied. This rejected call must not replace it.
     mov eax, 56
@@ -81,6 +92,8 @@ _start:
     jne fail
     jmp active
 child:
+    cmp dword ptr [r10], 2
+    jne fail
     cmp rsp, rsi
     jne fail
     cmp r12d, 0x5a5a
@@ -279,6 +292,19 @@ wait_test:
     jne fail
     cmp qword ptr fs:[0], 1
     jne fail
+    // Join on CLONE_CHILD_CLEARTID. The shared key must differ from
+    // the private key even though both threads use the same virtual word.
+    mov edi, 0x1a0024
+    xor esi, esi
+    mov edx, 2
+    mov eax, 202
+    syscall
+    test rax, rax
+    jne fail
+    cmp dword ptr [rdi], 0
+    jne fail
+    cmp dword ptr [0x1a0028], 1
+    jne fail
     jmp verify
 wake:
     // Yield while the peer is asleep. Only an exact wake may resume it.
@@ -306,6 +332,15 @@ wake:
     mov eax, 24
     syscall
     cmp qword ptr fs:[0], 2
+    jne fail
+    mov edi, 0x1a0024
+    mov esi, 129
+    mov edx, 1
+    mov eax, 202
+    syscall
+    test rax, rax
+    jne fail
+    cmp dword ptr [rdi], 2
     jne fail
 verify:
     // Compare defined baseline state through XMM15. Both areas began
