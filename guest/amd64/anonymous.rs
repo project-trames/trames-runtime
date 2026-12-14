@@ -67,6 +67,40 @@ pub fn init() {
     unsafe {
         (0x3008 as *mut u64).write_volatile(TABLE | 7);
         (0x3010 as *mut u64).write_volatile(BASE | NX | 0x83);
+        #[cfg(memory_probe)]
+        prepare_pool();
+    }
+}
+
+/// A controlled experiment only. Do not change ownership or publish user
+/// leaves. The two halves of the workload consume frames in allocation order.
+#[cfg(memory_probe)]
+fn prepare_pool() {
+    fn ticks() -> u64 {
+        let (low, high): (u32, u32);
+        // SAFETY: test launchers provide an amd64 TSC. Keep memory clobbers
+        // so all stores stay between the measurements.
+        unsafe {
+            asm!("lfence", "rdtsc", "lfence", out("eax") low, out("edx") high, options(nostack, preserves_flags));
+        }
+        u64::from(low) | (u64::from(high) << 32)
+    }
+    // SAFETY: boot has just installed the supervisor-only direct map. The
+    // probe owns an immutable request and a separate resident report page.
+    unsafe {
+        let count = (0x11f018 as *const u64).read();
+        assert!(count <= COUNT as u64);
+        let elapsed = if count == 0 {
+            0
+        } else {
+            let start = ticks();
+            for i in 0..count {
+                ((END + i * PAGE_SIZE) as *mut u8).write_volatile(0);
+            }
+            ticks().wrapping_sub(start)
+        };
+        (0x9000 as *mut u64).write_volatile(count);
+        (0x9008 as *mut u64).write_volatile(elapsed);
     }
 }
 

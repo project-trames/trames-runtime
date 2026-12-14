@@ -41,6 +41,11 @@ static void report(void *ram, struct stamp start, struct stamp end) {
         if (n > 4092) { puts("invalid console length"); return; }
         printf("CLOCK %.0f %llu\n", (end.wall - start.wall) * 1e9,
                (unsigned long long)(end.tsc - start.tsc));
+        if (((const uint64_t *)ram)[0x11f020 / 8] == 1) {
+            const uint64_t *prep = (const uint64_t *)ram + 0x9000 / 8;
+            printf("PREPARE %llu %llu\n", (unsigned long long)prep[0],
+                   (unsigned long long)prep[1]);
+        }
         printf("OUTPUT ");
         for (uint32_t i = 0; i < n; ++i) printf("%02x", (unsigned)console[4+i]);
         putchar('\n');

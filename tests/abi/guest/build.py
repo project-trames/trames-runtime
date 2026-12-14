@@ -16,7 +16,7 @@ PAGE = 4096
 NX = 1 << 63
 
 
-def pack(kernel, user, *, program=False, avx=False):
+def pack(kernel, user, *, program=False, avx=False, memory=False):
     ram = bytearray(4 << 20)
 
     def put(addr, value):
@@ -43,6 +43,9 @@ def pack(kernel, user, *, program=False, avx=False):
     map_pages(0x1e0000, 0x1f0000, NX | 6)
     # Guest initializes the next leaf table. 0x8000 remains a zero frame.
     map_pages(0x7000, 0x8000, NX | 2)
+    if memory:
+        map_pages(0x9000, 0xa000, NX | 2)
+        put(0x11f020, 1)
     data = user.read_bytes()
     if len(data) > 0x50000:
         raise ValueError('user ELF exceeds the boot file window')
@@ -104,6 +107,8 @@ def main():
     args, directory = kernel_inputs(target, ['--features', 'guest-amd64'], rebuild_core=simd)
     if simd:
         args.extend(['--cfg', 'kernel_simd'])
+    if options.memory:
+        args.extend(['--cfg', 'memory_probe'])
     if options.avx:
         args.extend(['--cfg', 'user_avx'])
         directory = directory / 'avx'
@@ -136,7 +141,7 @@ def main():
                         '-T', HERE / 'user.ld', obj, '-o', user], check=True)
     program = bool(options.program or options.init or options.memory)
     image = directory / ('memory.ram' if options.memory else 'program.ram' if program else 'guest.ram')
-    image.write_bytes(pack(kernel, user, program=program, avx=options.avx))
+    image.write_bytes(pack(kernel, user, program=program, avx=options.avx, memory=options.memory))
     print(image)
 
 
