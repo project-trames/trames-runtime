@@ -121,9 +121,9 @@ def inspect_code(image, arch, *, guest=False, simd=False, avx=False):
             initial.append(asm)
             continue
         if guest and not simd and symbol == 'snapshot_fp' and asm.split()[0] == save:
-            switches.append('clone')
+            switches.append(save)
             continue
-        if guest and not simd and symbol == 'switch_fp' and asm.split()[0] in (save, restore):
+        if guest and not simd and symbol == 'resume_fp' and asm.split()[0] == restore:
             switches.append(asm.split()[0])
             continue
         if simd and forbidden.search(asm):
@@ -137,7 +137,7 @@ def inspect_code(image, arch, *, guest=False, simd=False, avx=False):
             exits.append((symbol, asm.split()[0]))
     if guest and len(initial) != 1:
         raise RuntimeError(f'unexpected boot FP restore: {initial}')
-    if guest and not simd and switches != ['clone', save, restore]:
+    if guest and not simd and switches != [save, restore]:
         raise RuntimeError(f'unexpected task FP handoff: {switches}')
     if simd:
         for name in ('syscall_entry', 'page_entry', 'timer_return'):

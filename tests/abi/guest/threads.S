@@ -21,6 +21,21 @@ wave:
     inc r14d
     mov dword ptr [rip + ready], 0
     mov dword ptr [rip + gate], 0
+    cmp dword ptr [rip + mode], 2
+    jb setup
+    // All tasks use one absolute deadline, including the parent in mode 2.
+    mov edi, 1
+    lea rsi, [rip + deadline]
+    mov eax, 228
+    syscall
+    test rax, rax
+    jne fail
+    add qword ptr [rsi + 8], 20000000
+    cmp qword ptr [rsi + 8], 1000000000
+    jb setup
+    inc qword ptr [rsi]
+    sub qword ptr [rsi + 8], 1000000000
+setup:
     mov r15, r13
     xor r12d, r12d
 spawn:
@@ -64,7 +79,12 @@ check_ready:
     call wait_word
     jmp check_ready
 release:
-    cmp dword ptr [rip + abandon], 0
+    cmp dword ptr [rip + mode], 2
+    jne check_exit
+    call wait_deadline
+    jmp join_all
+check_exit:
+    cmp dword ptr [rip + mode], 0
     jne report
     lea rdi, [rip + gate]
     mov dword ptr [rdi], 1
@@ -81,6 +101,7 @@ release:
     cmp rax, 15
     ja fail
     add [rip + rest], eax
+join_all:
     mov rdi, r13
     xor r12d, r12d
 join:
@@ -136,6 +157,11 @@ child:
     syscall
     cmp rax, 1
     ja fail
+    cmp dword ptr [rip + mode], 2
+    jb normal
+    call wait_deadline
+    jmp released
+normal:
     lea rdi, [rip + gate]
 await_release:
     cmp dword ptr [rdi], 1
@@ -167,6 +193,18 @@ depart:
     xor edi, edi
     syscall
     ud2
+wait_deadline:
+    lea rdi, [rip + gate]
+    mov esi, 137
+    xor edx, edx
+    lea r10, [rip + deadline]
+    mov r9d, 1
+    mov eax, 202
+    syscall
+    cmp rax, -110
+    jne fail
+    lock inc dword ptr [rip + rest]
+    ret
 wait_word:
     mov eax, 202
     xor r10d, r10d
@@ -186,7 +224,7 @@ finish:
 .data
 .ascii "M4threads"
 waves: .long 64
-abandon: .long 0
+mode: .long 0
 .balign 4
 ready: .long 0
 gate: .long 0
@@ -194,3 +232,5 @@ completed: .long 0
 full: .long 0
 partial: .long 0
 rest: .long 0
+.balign 8
+deadline: .quad 0, 0

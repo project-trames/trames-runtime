@@ -334,10 +334,9 @@ page_entry:
 snapshot_fp:
     save_fp rdi
     ret
-.global switch_fp
-switch_fp:
-    save_fp rdi
-    restore_fp rsi
+.global resume_fp
+resume_fp:
+    restore_fp rdi
     ret
 .endif
 

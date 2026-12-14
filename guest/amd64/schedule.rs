@@ -36,10 +36,14 @@ pub enum Action {
 }
 
 struct Context {
-    addresses: ThreadAddresses,
     tid: u32,
     frame: Frame,
     fs: u64,
+}
+
+struct Slot {
+    addresses: Option<ThreadAddresses>,
+    registers: Option<Context>,
     // Hardware does not define every padding byte. Only hardware consumes it.
     fp: MaybeUninit<FpImage>,
 }
@@ -70,7 +74,6 @@ enum State {
 
 struct Queue {
     ids: Ids,
-    active: ThreadAddresses,
     state: [(u32, State); TASKS],
     // Only runnable slots are linked. Never poll the blocked operations.
     ready: [Key; TASKS],
@@ -85,7 +88,6 @@ impl Default for Queue {
         state[0] = (1, State::Active);
         Self {
             ids: Ids::default(),
-            active: ThreadAddresses::default(),
             state,
             ready: [Key::INITIAL; TASKS],
             results: [None; TASKS],
@@ -114,17 +116,18 @@ impl Queue {
         self.count += 1;
     }
 
-    fn handoff(&mut self, old: Key, action: Action) -> Option<Key> {
-        assert!(self.state[old.slot] == (old.tid, State::Active));
-        match action {
-            Action::Yield if self.count == 0 => return Some(old),
-            Action::Yield => self.enqueue(old, State::Active),
-            Action::Park => self.state[old.slot].1 = State::Sleeping,
-            Action::Exit => {
+    fn handoff(&mut self, departure: Departure) -> Option<Key> {
+        match departure {
+            Departure::Yield(Saved(old)) => self.enqueue(old, State::Active),
+            Departure::Park(Saved(old)) => {
+                assert!(self.state[old.slot] == (old.tid, State::Active));
+                self.state[old.slot].1 = State::Sleeping;
+            }
+            Departure::Exit(old) => {
+                assert!(self.state[old.slot] == (old.tid, State::Active));
                 self.state[old.slot] = (0, State::Empty);
                 self.free |= 1 << old.slot;
             }
-            Action::Return => unreachable!(),
         }
         self.select()
     }
@@ -143,11 +146,43 @@ impl Queue {
     }
 }
 
-struct Contexts(RefCell<[Option<Context>; TASKS]>);
-// SAFETY: the single CPU owns the register bank. No borrow survives a
-// callback, memory access through a user pointer or return to assembly.
-unsafe impl Sync for Contexts {}
-static SAVED: Contexts = Contexts(RefCell::new([const { None }; TASKS]));
+// Only a completed save can be handed to the scheduler. The slot owns
+// the FP area throughout its lifetime, including during an idle interrupt.
+struct Saved(Key);
+enum Departure {
+    Yield(Saved),
+    Park(Saved),
+    Exit(Key),
+}
+
+struct LocalSlot(RefCell<Slot>);
+// SAFETY: one CPU, interrupts masked, exclusive ownership during creation,
+// save and restore. No borrow survives a callback or a scheduler boundary.
+unsafe impl Sync for LocalSlot {}
+static SLOTS: [LocalSlot; TASKS] = [const {
+    LocalSlot(RefCell::new(Slot {
+        addresses: None,
+        registers: None,
+        fp: MaybeUninit::uninit(),
+    }))
+}; TASKS];
+
+fn save(task: Key, registers: Context, _image: *const MaybeUninit<FpImage>) -> Saved {
+    let mut slot = SLOTS[task.slot].0.borrow_mut();
+    assert!(slot.registers.is_none() && task.tid == registers.tid);
+    // SAFETY: integer Rust never uses vectors. In the SSE2 build only the
+    // entry image holds user state. Do not read live kernel FP registers.
+    unsafe {
+        #[cfg(not(kernel_simd))]
+        snapshot_fp(slot.fp.as_mut_ptr());
+        #[cfg(kernel_simd)]
+        {
+            slot.fp = _image.read();
+        }
+    }
+    slot.registers = Some(registers);
+    Saved(task)
+}
 
 pub fn key() -> Key {
     let bits = CURRENT.load(Relaxed);
@@ -168,8 +203,8 @@ pub fn wake(key: Key, result: Option<u64>) -> bool {
     true
 }
 
-// Expiration during idle has no active peer. The interrupted thread's
-// frame may still be live on the kernel stack, so publish by slot only.
+// A wake supplies a scalar result without touching the saved registers.
+// Timer delivery may run with no active peer during idle.
 pub fn publish(key: Key, result: Option<u64>) -> bool {
     let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
     let Some(queue) = owner.as_mut() else {
@@ -186,8 +221,10 @@ pub fn publish(key: Key, result: Option<u64>) -> bool {
 
 pub fn shutdown() {
     *QUEUE.try_lock(&PREEMPT, 0).unwrap() = None;
-    for slot in SAVED.0.borrow_mut().iter_mut() {
-        *slot = None;
+    for slot in &SLOTS {
+        let mut slot = slot.0.borrow_mut();
+        slot.registers = None;
+        slot.addresses = None;
     }
 }
 
@@ -205,21 +242,25 @@ impl CloneRegisters for Context {
 }
 
 pub fn set_tid_address(address: u64) -> u64 {
-    let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
-    owner
-        .get_or_insert_with(Queue::default)
-        .active
+    let task = key();
+    SLOTS[task.slot]
+        .0
+        .borrow_mut()
+        .addresses
+        .get_or_insert_with(ThreadAddresses::default)
         .set_clear_tid(address);
-    u64::from(current().tid)
+    u64::from(task.tid)
 }
 
 pub fn retire() {
-    let clear = QUEUE
-        .try_lock(&PREEMPT, 0)
-        .unwrap()
-        .as_ref()
-        .map_or(0, |queue| queue.active.take_clear_tid());
-    futex::retire(key());
+    let task = key();
+    let clear = SLOTS[task.slot]
+        .0
+        .borrow_mut()
+        .addresses
+        .take()
+        .map_or(0, |addresses| addresses.take_clear_tid());
+    futex::retire(task);
     if clear != 0 {
         futex::clear_tid(clear)
     }
@@ -244,24 +285,6 @@ pub fn clone_thread(
     if args.stack >= X86_64Abi::ADDRESS_LIMIT {
         return Err(22);
     }
-    let mut child = Context {
-        addresses: ThreadAddresses::new(plan.clear_tid),
-        tid: 0,
-        frame: *frame,
-        fs: read_fs(),
-        fp: MaybeUninit::uninit(),
-    };
-    plan.start.apply(&mut child);
-    // SAFETY: syscall entry owns either the live FP registers (integer
-    // build) or the aligned saved user image. Never clone Rust's XMM state.
-    unsafe {
-        #[cfg(not(kernel_simd))]
-        snapshot_fp(child.fp.as_mut_ptr());
-        #[cfg(kernel_simd)]
-        {
-            child.fp = _image.read();
-        }
-    }
     let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
     let queue = owner.get_or_insert_with(Queue::default);
     let task = queue.reserve().ok_or(11u32)?;
@@ -275,8 +298,14 @@ pub fn clone_thread(
     if let Some(address) = plan.child_tid {
         futex::store_tid(address, tid);
     }
-    child.tid = tid;
-    SAVED.0.borrow_mut()[task.slot] = Some(child);
+    let mut child = Context {
+        tid,
+        frame: *frame,
+        fs: read_fs(),
+    };
+    plan.start.apply(&mut child);
+    SLOTS[task.slot].0.borrow_mut().addresses = Some(ThreadAddresses::new(plan.clear_tid));
+    let Saved(task) = save(task, child, _image);
     QUEUE
         .try_lock(&PREEMPT, 0)
         .unwrap()
@@ -297,7 +326,7 @@ fn read_fs() -> u64 {
 #[cfg(not(kernel_simd))]
 unsafe extern "C" {
     fn snapshot_fp(image: *mut FpImage);
-    fn switch_fp(old: *mut FpImage, new: *const FpImage);
+    fn resume_fp(image: *const FpImage);
 }
 
 #[no_mangle]
@@ -309,12 +338,43 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut MaybeU
     } else {
         action
     };
-    let mut first = true;
+    // A yield with no peer keeps the live frame and vectors untouched.
+    if action == Action::Yield
+        && QUEUE
+            .try_lock(&PREEMPT, 0)
+            .unwrap()
+            .as_ref()
+            .is_none_or(|q| q.count == 0)
+    {
+        super::quantum::schedule(false);
+        console::resume(old, frame);
+        return;
+    }
+    // Keep ownership until every register is safe in the task's own slot.
+    // Only the CPU retains the return buffer. No task refers to the entry stack.
+    let mut departure = Some(if action == Action::Exit {
+        Departure::Exit(old)
+    } else {
+        let saved = save(
+            old,
+            Context {
+                tid: old.tid,
+                frame: *frame,
+                fs: read_fs(),
+            },
+            _image,
+        );
+        if action == Action::Park {
+            Departure::Park(saved)
+        } else {
+            Departure::Yield(saved)
+        }
+    });
     let (chosen, result, competing) = loop {
         let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
         let queue = owner.get_or_insert_with(Queue::default);
-        let next = if first {
-            queue.handoff(old, action)
+        let next = if let Some(departure) = departure.take() {
+            queue.handoff(departure)
         } else {
             queue.select()
         };
@@ -329,7 +389,6 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut MaybeU
             break (None, None, false);
         }
         drop(owner);
-        first = false;
         if !super::quantum::idle() {
             // No future clock event and this boot has no external devices.
             finish(0xbad6);
@@ -343,16 +402,8 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut MaybeU
         super::shutdown(0x4d340001)
     };
     super::quantum::schedule(competing);
-    if chosen == old {
-        // Early mutex offer or the current task's own idle timeout.
-        if let Some(value) = result {
-            frame.rax = value;
-        }
-        console::resume(old, frame);
-        return;
-    }
-    let mut next = SAVED.0.borrow_mut()[chosen.slot].take().unwrap();
-    assert!(next.tid == chosen.tid && next.tid != old.tid);
+    let mut next = SLOTS[chosen.slot].0.borrow_mut().registers.take().unwrap();
+    assert_eq!(next.tid, chosen.tid);
     if let Some(value) = result {
         next.frame.rax = value;
     }
@@ -363,37 +414,21 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut MaybeU
     assert!(next.frame.rip < X86_64Abi::ADDRESS_LIMIT);
     assert!(next.frame.rsp < 1 << 47 && next.frame.flags & 0x37000 == 0);
 
-    let mut saved = Context {
-        addresses: ThreadAddresses::default(),
-        tid: old.tid,
-        frame: *frame,
-        fs: 0,
-        fp: MaybeUninit::uninit(),
-    };
-    // SAFETY: no other CPU or asynchronous switch. Only the trusted bootstrap
-    // or a previous switch supplies FS and the aligned, private FP image.
+    // SAFETY: selection claimed this slot, including the FP image, before
+    // dropping the queue guard. Only restore a complete trusted snapshot.
+    let slot = SLOTS[chosen.slot].0.borrow();
     unsafe {
-        saved.fs = read_fs();
         asm!("wrmsr", in("ecx") FS_BASE, in("eax") next.fs as u32,
              in("edx") (next.fs >> 32) as u32, options(nostack));
         #[cfg(not(kernel_simd))]
-        switch_fp(saved.fp.as_mut_ptr(), next.fp.as_ptr());
+        resume_fp(slot.fp.as_ptr());
         #[cfg(kernel_simd)]
         {
             // Replace the *entry* image. Live vectors here belong to Rust.
-            saved.fp = _image.read();
-            _image.write(next.fp);
+            _image.write((&raw const slot.fp).read());
         }
     }
     *frame = next.frame;
-    {
-        let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
-        let queue = owner.as_mut().unwrap();
-        saved.addresses = core::mem::replace(&mut queue.active, next.addresses);
-    }
-    if action != Action::Exit {
-        SAVED.0.borrow_mut()[old.slot] = Some(saved);
-    }
     CURRENT.store(chosen.bits(), Relaxed);
     assert!(!PREEMPT.disabled());
 }

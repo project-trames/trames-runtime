@@ -31,10 +31,11 @@ def exercise(runner, source):
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / 'threads.ram'
         warm = None
-        cases = ((1, 0, 0), (2, 0, 0), (64, 0, 0), (1024, 0, 0), (1, 1, 0), (1024, 0, 1))
-        for waves, abandon, preempt in cases:
+        cases = ((1, 0, 0), (2, 0, 0), (64, 0, 0), (1024, 0, 0), (1, 1, 0),
+                 (1024, 0, 1), (4, 2, 1), (1, 3, 0))
+        for waves, mode, preempt in cases:
             struct.pack_into('<Q', ram, 0x11f030, int(not preempt))
-            struct.pack_into('<II', ram, offset, waves, abandon)
+            struct.pack_into('<II', ram, offset, waves, mode)
             path.write_bytes(ram)
             result = invoke(runner, path, 0x4d350000)
             output = bytes.fromhex(re.findall(r'^OUTPUT ([0-9a-f]+)$', result, re.M)[0])
@@ -42,11 +43,16 @@ def exercise(runner, source):
             allocated, freed, peak = map(
                 int, re.findall(r'^HEAP (\d+) (\d+) (\d+)$', result, re.M)[0])
             fired = int(re.findall(r'^TIMER \d+ \d+ (\d+)$', result, re.M)[0])
-            print(source, waves, abandon, counts, allocated, freed, peak, fired, flush=True)
+            print(source, waves, mode, counts, allocated, freed, peak, fired, flush=True)
             if bool(fired) != bool(preempt):
                 raise ValueError('unexpected preemption mode')
             if allocated != freed or allocated < waves * 15 or not 0 < peak <= 128 * 1024:
                 raise ValueError('unexpected heap accounting')
+            if mode == 2:
+                halts = int(re.findall(r'^IDLE (\d+) ', result, re.M)[0])
+                if counts != (waves, waves, 0, 16 * waves) or not halts:
+                    raise ValueError('lost timeout or failed to idle')
+                continue
             if preempt:
                 # A time slice may expire between publishing readiness and WAIT.
                 done, full, first, rest = counts
@@ -54,7 +60,7 @@ def exercise(runner, source):
                         or first + rest > waves * 15):
                     raise ValueError('lost task under preemption')
                 continue
-            expected = (0, 1, 0, 0) if abandon else (waves, waves, 5 * waves, 10 * waves)
+            expected = (0, 1, 0, 0) if mode else (waves, waves, 5 * waves, 10 * waves)
             if counts != expected:
                 raise ValueError('lost task or unexpected wake count')
             # The first join creates the parent's target and touches a
