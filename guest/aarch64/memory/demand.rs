@@ -109,6 +109,34 @@ impl Probe {
     fn arguments(&self, n: u32, [a, b, c, d, e, f]: [u64; 6], sp: u64) -> Check {
         use Access::{Read, Write};
         match n {
+            5..=16 | 463..=466 => {
+                if n >= 463 {
+                    if matches!(n, 463 | 464) && (16..=4096).contains(&f) {
+                        self.input(e, f)?;
+                        if n == 463 {
+                            let [value, fields] = self.words(e)?;
+                            let size = fields as u32;
+                            if size <= 65536 {
+                                self.input(value, size.into())?;
+                            }
+                        }
+                    }
+                    if n != 465 {
+                        self.bounded_string(d, 256)?;
+                    }
+                    self.string(b)?;
+                } else {
+                    if !matches!(n, 7 | 10 | 13 | 16) {
+                        self.string(a)?;
+                    }
+                    if !matches!(n, 11..=13) {
+                        self.bounded_string(b, 256)?;
+                    }
+                    if n <= 7 && d <= 65536 {
+                        self.input(c, d)?;
+                    }
+                }
+            }
             17 => self.output(a, b.min(4096))?,
             21 if b as u32 != 2 => self.input(d, 16)?,
             22 | 441 => {

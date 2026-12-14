@@ -6,14 +6,8 @@ enum AttributeNode {
     #[cfg(all(feature = "hostfs", unix))]
     Host(hostfs::XattrTarget),
 }
-pub(super) const XATTR_BUDGET: usize = 1024 * 1024;
-pub(super) fn trusted_attribute(name: &[u8]) -> bool {
-    name.strip_prefix(b"trusted.")
-        .is_some_and(|suffix| !suffix.is_empty())
-}
-pub(super) fn xattr_size(attrs: &BTreeMap<Vec<u8>, Vec<u8>>) -> usize {
-    attrs.iter().map(|(k, v)| k.len() + 1 + v.len()).sum()
-}
+use trames_kernel_files::xattr;
+pub(super) use trames_kernel_files::xattr::{trusted_attribute, xattr_size, XATTR_BUDGET};
 
 /// One accepted capability update owns its original inode and implicit mapped
 /// writeback. A resource wait must not rerun already completed provider pages.
@@ -321,7 +315,7 @@ impl Vfs {
             }
             return Ok(());
         }
-        if name.starts_with(b"user.") && name.len() > 5 {
+        if xattr::user_attribute(name) {
             if !matches!(node.content, Content::File(_) | Content::Directory) {
                 return Err(Errno(if write { 1 } else { 61 }));
             }
@@ -567,12 +561,8 @@ impl Vfs {
         if name == acl::ACCESS && value.is_none() && old.is_none() && lower_acl_remove {
             return Err(Errno(61));
         }
-        if flags & 1 != 0 && old.is_some() {
-            return Err(Errno(17));
-        }
-        if (flags & 2 != 0 || value.is_none() && !acl::name(name)) && old.is_none() {
-            return Err(Errno(61));
-        }
+        xattr::check_update(old.is_some(), flags, value.is_none() && !acl::name(name))
+            .map_err(Errno)?;
         let old_times = n.times;
         let old_mode = n.mode;
         let mut next = value
@@ -610,7 +600,7 @@ impl Vfs {
         } else {
             n.xattrs.remove(name);
         }
-        let invalid = n.xattrs.len() > 128 || xattr_size(&n.xattrs) > 65536;
+        let invalid = n.xattrs.len() > xattr::COUNT || xattr_size(&n.xattrs) > xattr::MAX;
         n.times[2] = storage::Timestamp::now();
         drop(n);
         let used: usize = fs

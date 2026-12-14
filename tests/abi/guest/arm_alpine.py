@@ -96,9 +96,9 @@ def bundle(image, volume, argv, stdin, environ=ENV):
     if len(ram) != 4 * MIB:
         raise ValueError('expected ARM boot template')
     ram[0x11f000:0x170000] = bytes(0x51000)
-    # Private EL1 cache and one fixed host transfer window. Static ELF
+    # Private EL1 cache and fixed storage transfer windows. Static ELF
     # launches still map their entire boot input read-only.
-    for address in range(0x134000, 0x160000, 4096):
+    for address in range(0x134000, 0x170000, 4096):
         struct.pack_into('<Q', ram, 0x4000 + address // 4096 * 8, address | (3 << 53) | 0x703)
     # Read-only, executable EL0 rt_sigreturn fallback for handlers
     # without SA_RESTORER. mov x8, #139 followed by svc #0.

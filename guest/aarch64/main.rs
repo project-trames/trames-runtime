@@ -235,7 +235,8 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         222 if !exec::enabled() || args[3] & 0x20 != 0 => memory::mapping(number, args),
         215 | 226 | 233 => memory::mapping(number, args),
         214 => memory::brk(args[0]),
-        17
+        5..=17
+        | 463..=466
         | 19..=22
         | 424
         | 428..=433

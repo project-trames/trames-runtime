@@ -22,6 +22,7 @@ struct Name {
 }
 #[derive(Default)]
 struct Object {
+    xattrs: trames_kernel::files::xattr::Attributes,
     mode: u32,
     uid: u32,
     gid: u32,
@@ -463,6 +464,12 @@ impl Ram {
         self.connect(id, dir, part.to_vec());
         self.reap();
         Ok(())
+    }
+    pub fn xattrs(&self, id: usize) -> &trames_kernel::files::xattr::Attributes {
+        &self.object(id).xattrs
+    }
+    pub fn xattrs_mut(&mut self, id: usize) -> &mut trames_kernel::files::xattr::Attributes {
+        &mut self.object_mut(id).xattrs
     }
     pub fn attributes(&mut self, id: usize, inode: Inode) {
         let o = self.object_mut(id);

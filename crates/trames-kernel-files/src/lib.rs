@@ -32,6 +32,7 @@ pub mod statx;
 pub mod terminal;
 pub mod timerfd;
 pub mod tmpfs;
+pub mod xattr;
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,

@@ -99,8 +99,9 @@ static void completed(uint64_t serial, int64_t result, uint64_t ns,
         if (op == 12) { result = -5; length = 0; }
     }
     if (length) {
-        if (length > 8192 || (int64_t)length != result) abort();
-        memcpy(response, bytes, length);
+        if (length > 65536 || (int64_t)length != result) abort();
+        // Large xattr replies use the separate 64 KiB supervisor window.
+        memcpy(length > 8192 ? response + (0x160000 - 0x13c000) : response, bytes, length);
     }
     service += ns;
     ++delivered;
@@ -533,7 +534,7 @@ int main(int argc, char **argv) {
             if (signal(SIGALRM, timed_out) == SIG_ERR) return 2;
         }
         if (tty && *(uint64_t *)(ram + 0x11f090)) return 2;
-        memset(ram + 0x134000, 0, 0x160000 - 0x134000);
+        memset(ram + 0x134000, 0, 0x170000 - 0x134000);
 #ifdef GUEST_STORE
         if (writable) {
             completion = (_Atomic uint64_t *)(ram + 0x136100);

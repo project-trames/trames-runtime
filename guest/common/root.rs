@@ -47,7 +47,7 @@ mod ramfs;
 pub use mounts::Tree;
 #[path = "store.rs"]
 mod store;
-pub use store::{Edit, Entry, BLOCK_SIZE};
+pub use store::{xattr_reply, Attribute, Edit, Entry, BLOCK_SIZE};
 pub struct Root(
     Vec<Node<'static>>,
     Option<store::Volume>,

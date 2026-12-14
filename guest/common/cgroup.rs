@@ -52,6 +52,7 @@ struct Pids {
 }
 #[derive(Default)]
 struct Group {
+    xattrs: trames_kernel::files::xattr::Attributes,
     name: Vec<u8>,
     parent: usize,
     pin: Rc<()>,
@@ -314,6 +315,7 @@ impl Domains {
         {
             return Err(16);
         }
+        self.groups[g].xattrs.clear();
         self.groups[g].name.clear();
         Ok(())
     }
@@ -471,6 +473,20 @@ impl Root {
         } else {
             matches!(self.node(id).name, b"/proc/self/cgroup" | b"/proc/1/cgroup")
         }
+    }
+    pub fn group_xattrs(
+        &mut self,
+        id: usize,
+    ) -> Result<&mut trames_kernel::files::xattr::Attributes, u32> {
+        let (g, k) = parts(id);
+        if k != 0 {
+            return Err(95);
+        }
+        let group = &mut self.3.domains.groups[g];
+        if group.name.is_empty() {
+            return Err(19);
+        }
+        Ok(&mut group.xattrs)
     }
     pub fn group_create(&mut self, dir: usize, name: &[u8]) -> Result<usize, u32> {
         if self.read_only(dir) {

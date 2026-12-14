@@ -4,7 +4,7 @@
 //! live file descriptions may be retired and replaced. Word 8 bounds the retirement bitmap.
 //! Word 9 carries creation ownership or the set-ID bits to drop and
 //! group membership for an already authorized write or ownership edit.
-pub const VERSION: u64 = u64::from_le_bytes(*b"TRMOBJ08");
+pub const VERSION: u64 = u64::from_le_bytes(*b"TRMOBJ09");
 pub const MAX: usize = GENERATION as usize - 1;
 pub const SIZE: usize = 8192;
 pub const PREFIX: &[u8] = b"/tmp/";
@@ -28,6 +28,14 @@ pub const ROOT_STAT: u64 = 15;
 pub const CAPACITY: u64 = 16;
 pub const CHMOD: u64 = 17;
 pub const CHOWN: u64 = 18;
+pub const XSET: u64 = 19;
+pub const XGET: u64 = 20;
+pub const XLIST: u64 = 21;
+pub const XREMOVE: u64 = 22;
+// Only the storage owner accesses this fixed EL1 window. Unlike ordinary
+// file blocks a binary xattr must be transferred as one atomic operation.
+pub const XATTR: usize = 0x160000;
+pub const XATTR_SIZE: usize = 65536;
 pub fn pack(lo: u32, hi: u32) -> u64 {
     u64::from(lo) | (u64::from(hi) << 32)
 }
@@ -53,7 +61,8 @@ const _: () = assert!(
         && COMPLETION + 16 <= RETIRED
         && RETIRED + MAX.div_ceil(64) * 8 <= RESPONSE
         && RESPONSE + SIZE <= CONTENT
-        && CONTENT + BLOCKS * SIZE <= 0x160000
+        && CONTENT + BLOCKS * SIZE <= XATTR
+        && XATTR + XATTR_SIZE <= 0x170000
 );
 // Each metadata reply packs a bounded sequence of records: length,
 // mode, nlink, mtime, canonical grant token, name length, uid, gid, name and

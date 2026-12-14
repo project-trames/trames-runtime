@@ -31,6 +31,7 @@ struct Grant {
     parent: usize,
     object: u64,
     directory: bool,
+    path_only: bool,
     inode: Option<u64>,
     name: Option<Vec<u8>>,
     fd: Option<u32>,
@@ -151,6 +152,7 @@ impl Store {
             return Err(Errno(22));
         }
         let mut object = handle;
+        let mut path_only = matches!(op, SOCKET | SYMLINK);
         let mut inode = None;
         let fd = match op {
             SOCKET | MKDIR | SYMLINK => {
@@ -197,6 +199,7 @@ impl Store {
                     ),
                 };
                 object = alias.object;
+                path_only = alias.path_only;
                 inode = alias.inode;
                 let copy = alias.fd.map(|fd| self.fs.dup(fd, 0, false)).transpose()?;
                 if let Err(e) = self.fs.link_at(from, &original, dir, name) {
@@ -218,6 +221,7 @@ impl Store {
             parent,
             object,
             directory: op == MKDIR,
+            path_only,
             inode,
             name: Some(name.to_vec()),
             fd,
@@ -341,6 +345,7 @@ impl Store {
                         parent,
                         object,
                         directory: kind == 0o040000,
+                        path_only: matches!(kind, 0o120000 | 0o140000),
                         inode: Some(ino),
                         name: Some(name),
                         fd,
@@ -356,10 +361,67 @@ impl Store {
         Ok(reply.len())
     }
 
+    fn xattr(
+        &mut self,
+        handle: u64,
+        op: u64,
+        arg: u64,
+        name: &[u8],
+        value: &[u8],
+        reply: &mut Vec<u8>,
+    ) -> Result<usize> {
+        use trames_kernel_files::xattr::{trusted_attribute, user_attribute};
+        if name.len() > NAME
+            || name.contains(&0)
+            || (op != XLIST && !user_attribute(name) && !trusted_attribute(name))
+        {
+            return Err(Errno(22));
+        }
+        let (fd, path) = if handle == DIRECTORY_HANDLE as u64 {
+            (self.directory as i32, None)
+        } else {
+            let grant = self
+                .files
+                .get((handle % GENERATION) as usize)
+                .filter(|g| g.token == handle)
+                .ok_or(Errno(9))?;
+            let fd = grant.fd.ok_or(Errno(9))?;
+            if grant.path_only {
+                // The private VFS does not accept f*xattr on O_PATH.
+                // Use only the owner's current direct child, never follow
+                // its target or accept a pathname from the packet.
+                (
+                    self.directory_fd(grant.parent)?,
+                    Some(grant.name.as_deref().ok_or(Errno(2))?),
+                )
+            } else {
+                (fd as i32, None)
+            }
+        };
+        let (len, flags) = unpack(arg);
+        match op {
+            XGET if arg == 0 => *reply = self.fs.get_xattr(fd, path, false, name)?,
+            XLIST if arg == 0 && name.is_empty() => {
+                *reply = self.fs.list_xattrs(fd, path, false)?
+            }
+            XSET if len as usize == value.len() && value.len() <= XATTR_SIZE && flags & !3 == 0 => {
+                self.fs
+                    .set_xattr(fd, path, false, name, Some(value), flags)?
+            }
+            XREMOVE if arg == 0 => self.fs.set_xattr(fd, path, false, name, None, 0)?,
+            _ => return Err(Errno(22)),
+        }
+        if reply.len() > XATTR_SIZE {
+            return Err(Errno(7));
+        }
+        Ok(reply.len())
+    }
+
     fn apply(
         &mut self,
         packet: &[u8; HEADER + SIZE],
         bitmap: &[u64],
+        value: &[u8],
         reply: &mut Vec<u8>,
     ) -> Result<usize> {
         let [version, epoch, serial, op, handle, arg, length, pending, retired, attributes] =
@@ -392,7 +454,13 @@ impl Store {
             _ if attributes != 0 => return Err(Errno(22)),
             _ => (),
         }
-        let result = self.execute(packet, bitmap, reply, [op, handle, arg, length, retired]);
+        let result = self.execute(
+            packet,
+            bitmap,
+            value,
+            reply,
+            [op, handle, arg, length, retired],
+        );
         let ids = &mut self.fs.credentials;
         (ids.fsuid, ids.fsgid, ids.caps.effective) = saved;
         result
@@ -414,6 +482,7 @@ impl Store {
         &mut self,
         packet: &[u8; HEADER + SIZE],
         bitmap: &[u64],
+        value: &[u8],
         reply: &mut Vec<u8>,
         [op, handle, arg, length, retired]: [u64; 5],
     ) -> Result<usize> {
@@ -447,6 +516,16 @@ impl Store {
             if let Some(fd) = self.files[id].fd.take() {
                 self.fs.close(fd)?;
             }
+        }
+        if matches!(op, XSET | XGET | XLIST | XREMOVE) && length <= NAME as u64 {
+            return self.xattr(
+                handle,
+                op,
+                arg,
+                &packet[HEADER..HEADER + length as usize],
+                value,
+                reply,
+            );
         }
         if handle == DIRECTORY_HANDLE as u64 && matches!(op, LOOKUP | LIST) && length <= NAME as u64
         {
@@ -554,6 +633,7 @@ impl Store {
 type Signal = extern "C" fn(u64, i64, u64, *const u8, usize);
 
 struct Job {
+    value: Vec<u8>,
     bitmap: Vec<u64>,
     owner: Box<Store>,
     packet: Box<[u8; HEADER + SIZE]>,
@@ -586,7 +666,8 @@ impl disk_queue::Work for Job {
         }
         let mut reply = Vec::new();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.owner.apply(&self.packet, &self.bitmap, &mut reply)
+            self.owner
+                .apply(&self.packet, &self.bitmap, &self.value, &mut reply)
         }));
         let status = match outcome {
             Ok(Ok(n)) => n as i64,
@@ -660,7 +741,16 @@ unsafe extern "C" fn store_call(
         slice::from_raw_parts(ram.add(RETIRED).cast::<u64>(), words.min(MAX.div_ceil(64)))
     }
     .to_vec();
+    let op = u64::from_le_bytes(packet[24..32].try_into().unwrap());
+    let len = u32::from_le_bytes(packet[40..44].try_into().unwrap()) as usize;
+    let value = if op == XSET && len <= XATTR_SIZE {
+        // SAFETY: the stopped CPU owns this fixed, bounded supervisor window.
+        unsafe { slice::from_raw_parts(ram.add(XATTR), len) }.to_vec()
+    } else {
+        Vec::new()
+    };
     device.queue.submit(Job {
+        value,
         bitmap,
         owner,
         packet,
@@ -727,7 +817,7 @@ mod tests {
             chunk.copy_from_slice(&value.to_le_bytes())
         }
         packet[HEADER..HEADER + data.len()].copy_from_slice(data);
-        s.apply(&packet, &bitmap, &mut Vec::new())
+        s.apply(&packet, &bitmap, &[], &mut Vec::new())
     }
 
     fn query(s: &mut Store, dir: Option<u64>, op: u64, part: &[u8]) -> Result<Vec<u8>> {
@@ -749,7 +839,7 @@ mod tests {
         }
         packet[HEADER..HEADER + part.len()].copy_from_slice(part);
         let mut reply = Vec::new();
-        let n = s.apply(&packet, &[], &mut reply)?;
+        let n = s.apply(&packet, &[], &[], &mut reply)?;
         assert_eq!(n, reply.len());
         assert!(n > 0 && n <= SIZE);
         Ok(reply)
@@ -792,7 +882,7 @@ mod tests {
             }
             let mut reply = Vec::new();
             assert_eq!(
-                s.apply(&packet, if retire { &[1] } else { &[] }, &mut reply),
+                s.apply(&packet, if retire { &[1] } else { &[] }, &[], &mut reply),
                 Ok(CAPACITY_SIZE)
             );
             assert_eq!(reply.len(), CAPACITY_SIZE);
@@ -909,7 +999,7 @@ mod tests {
                 out.copy_from_slice(&value.to_le_bytes())
             }
             let mut reply = Vec::new();
-            assert_eq!(s.apply(&packet, &[], &mut reply), Ok(expected.len()));
+            assert_eq!(s.apply(&packet, &[], &[], &mut reply), Ok(expected.len()));
             assert_eq!(reply, expected);
         }
         let last = id;
@@ -1008,6 +1098,32 @@ mod tests {
             ),
             Ok(4)
         );
+    }
+
+    #[test]
+    fn attributes_check_generation_namespace_and_payload_before_commit() {
+        let temp = Temp::new();
+        let mut ram = vec![0; CONTENT + SIZE * BLOCKS];
+        let mut s = Store::open(&temp.0, 16, &mut ram).unwrap();
+        assert_eq!(send(&mut s, CREATE, 0, 0o600, b"a", |_| {}), Ok(0));
+        let key = b"user.k";
+        assert_eq!(
+            send(&mut s, XSET, GENERATION, 0, key, |_| {}),
+            Err(Errno(9))
+        );
+        assert_eq!(send(&mut s, XSET, 0, 1, key, |_| {}), Err(Errno(22)));
+        assert_eq!(
+            send(&mut s, XSET, 0, 0, b"security.capability", |_| {}),
+            Err(Errno(22))
+        );
+        assert_eq!(
+            send(&mut s, XSET, 0, 0, b"user.a\0b", |_| {}),
+            Err(Errno(22))
+        );
+        assert_eq!(send(&mut s, XGET, 0, 0, key, |_| {}), Err(Errno(61)));
+        assert_eq!(send(&mut s, XSET, 0, 0, key, |_| {}), Ok(0));
+        assert_eq!(send(&mut s, XLIST, 0, 0, b"", |_| {}), Ok(key.len() + 1));
+        assert_eq!(send(&mut s, XREMOVE, 0, 0, key, |_| {}), Ok(0));
     }
 
     #[test]

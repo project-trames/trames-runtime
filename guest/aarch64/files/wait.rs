@@ -211,6 +211,13 @@ impl Files {
             Call::FdInfo(read) => read.run(self),
             Call::PidSignal(send) => send.run(&self.root),
             Call::AddWatch(add) => Progress::Ready(add.run(self)),
+            Call::Xattr(reply) => {
+                if reply.pending() {
+                    self.park_transfer(call, false);
+                    return Outcome::Blocked;
+                }
+                reply.copy(&self.root)
+            }
             Call::Filesystem(query) => {
                 if query.needs_capacity() {
                     let wait = self.root.pending();
@@ -399,6 +406,13 @@ impl Files {
             copy.complete(result);
             return Outcome::Ready(Ok(0));
         }
+        let result = match (waiting.as_mut(), result) {
+            (Some(Call::Xattr(reply)), Ok(n)) => crate::root::xattr_reply(n).map(|bytes| {
+                reply.receive(bytes);
+                n
+            }),
+            (_, result) => result,
+        };
         let done = match (waiting.as_mut(), result) {
             // A temporary signal mask belongs to the issuer, not the task
             // interrupted by completion. Restore it only on that task.
@@ -478,6 +492,7 @@ pub(super) enum Call {
     PidSignal(Box<pidfd::Signal>),
     FdInfo(fdinfo::Read),
     Filesystem(statfs::Query),
+    Xattr(xattr::Reply),
     Page {
         source: memory::FileFrame,
         x0: u64,

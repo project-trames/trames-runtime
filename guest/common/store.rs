@@ -7,6 +7,13 @@ mod abi;
 use super::{Node, Root, DIR, FILE, LINK, SOCK};
 pub(super) use abi::PREFIX;
 pub use abi::SIZE as BLOCK_SIZE;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Attribute {
+    Set,
+    Get,
+    List,
+    Remove,
+}
 use abi::*;
 use alloc::{boxed::Box, collections::BTreeSet, rc::Rc, vec::Vec};
 use core::cell::RefCell;
@@ -635,6 +642,39 @@ impl Root {
         let id = index.checked_sub(v.base).ok_or(30u32)?;
         Ok((v, id))
     }
+    pub fn post_xattr(
+        &mut self,
+        index: usize,
+        action: Attribute,
+        name: &[u8],
+        value: &[u8],
+        flags: u32,
+    ) -> Result<(), u32> {
+        let v = self.1.as_mut().ok_or(30u32)?;
+        let id = if index == v.dir {
+            DIRECTORY_HANDLE
+        } else {
+            index.checked_sub(v.base).ok_or(30u32)?
+        };
+        let op = match action {
+            Attribute::Set => XSET,
+            Attribute::Get => XGET,
+            Attribute::List => XLIST,
+            Attribute::Remove => XREMOVE,
+        };
+        if value.len() > XATTR_SIZE || name.len() > NAME {
+            return Err(7);
+        }
+        if op == XSET {
+            // SAFETY: the storage slot has no outstanding job. EL1 owns
+            // this mapped window until the request is published.
+            assert!(v.pending.is_none());
+            unsafe {
+                core::ptr::copy_nonoverlapping(value.as_ptr(), XATTR as *mut u8, value.len())
+            };
+        }
+        v.request(op, id, pack(value.len() as u32, flags), name)
+    }
     pub fn attributes(&mut self, index: usize, next: Inode, owner: bool) -> Result<(), u32> {
         let old = self.node(index).inode();
         let v = self.1.as_mut().ok_or(30u32)?;
@@ -715,6 +755,8 @@ impl Root {
                 let data = unsafe { core::slice::from_raw_parts(RESPONSE as *const u8, n) };
                 return Some(v.receive(op, arg, bytes, data));
             }
+            XGET | XLIST if n <= XATTR_SIZE => {}
+            XSET | XREMOVE if n == 0 => edit(Edit::Attributes(v.entry(id))),
             CAPACITY if n == CAPACITY_SIZE => {
                 // SAFETY: the matching release-published serial makes
                 // exactly four little-endian words available until reuse.
@@ -917,4 +959,18 @@ impl Root {
         let (v, id) = self.grant(index)?;
         v.request(FLUSH, id, data_only.into(), &[])
     }
+}
+
+// Called only by the issuing continuation at serial acquisition, before
+// another job can reuse either window. No borrowed RAM crosses a yield.
+pub fn xattr_reply(n: usize) -> Result<Vec<u8>, u32> {
+    if n > XATTR_SIZE {
+        return Err(5);
+    }
+    let address = if n > SIZE { XATTR } else { RESPONSE };
+    let mut out = Vec::new();
+    out.try_reserve_exact(n).map_err(|_| 12u32)?;
+    // SAFETY: matching completion publishes n bytes to a fixed EL1 window.
+    out.extend_from_slice(unsafe { core::slice::from_raw_parts(address as *const u8, n) });
+    Ok(out)
 }

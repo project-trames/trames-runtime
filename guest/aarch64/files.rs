@@ -38,6 +38,7 @@ mod control;
 mod copy;
 mod descriptors;
 mod fdinfo;
+mod xattr;
 pub use descriptors::{inherit, leave};
 use fdinfo::Leaf;
 mod event;
@@ -1027,6 +1028,11 @@ impl Files {
         }
         if busy && self.conflicts(n, args) {
             return Outcome::Wait;
+        }
+        if matches!(n,5..=16|463..=466) {
+            return self
+                .xattr(n, args)
+                .unwrap_or_else(|e| Outcome::Ready(Err(e)));
         }
         if matches!(n, 43 | 44) {
             self.root.reap_ram();
