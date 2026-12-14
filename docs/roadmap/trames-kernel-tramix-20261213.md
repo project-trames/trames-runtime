@@ -346,6 +346,8 @@
 
 **第二百一十四批进度**见 [AArch64 Guest 临时文件系统与可写共享映射](../validation/common-kernel-guest-arm-tmpfs-20261214.md)。M6 已支持 tmpfs、可写设备目录和文件共享页。HVF 与嵌套 KVM 各通过 1,239 次动态场景。Debian PID 1 可以挂载 /dev/shm、/run 并创建运行目录，仍在 5 秒超时。继续处理 devpts、cgroup2 及文件复制。
 
+**第二百一十五批进度**见 [AArch64 Guest 文件复制、偏移写回与内核零初始化区](../validation/common-kernel-guest-arm-copy-20261214.md)。M6 已在 tmpfs 和持久卷跑通 Debian cat 直接复制，Guest 与 Hosted 对照 Linux 偏移写回。HVF 和嵌套 KVM 各通过 1,332 次动态场景及 8 次双核快照恢复。PID 1 仍超时，继续推进 devpts 与 cgroup2。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
