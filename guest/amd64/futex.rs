@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Fixed-memory adapter for the common futex table. There is at most one
-//! blocked peer in this two-thread fixture, and no host notification driver.
+//! Guest-owned futex registrations. A wait belongs to the specific task
+//! occupying a slot, and wake selection carries its original ticket.
 use super::{schedule, Cpu, Frame, PREEMPT};
 use alloc::sync::Arc;
 use core::{cell::RefCell, convert::Infallible, ops::DerefMut};
@@ -10,7 +10,7 @@ use trames_kernel::{
             legacy::{Checked, Modify, Update},
             Access, Call, Ready,
         },
-        queue::{Key, Platform, Resume, Selection, Table, Wait},
+        queue::{Key, Platform, Resume, Selection, Table, Ticket, Wait},
     },
     sync::{guest::Local, Lock, ShortLocks},
     user_access::Failure,
@@ -30,7 +30,7 @@ impl<T> Lock<T> for Bucket<T> {
     }
 }
 impl Platform for Cpu {
-    type Target = ();
+    type Target = schedule::Key;
     type TicketLock<T> = <Local<Cpu> as ShortLocks>::Gate<T>;
     type Mutex<T> = Bucket<T>;
 }
@@ -38,9 +38,11 @@ impl Platform for Cpu {
 #[derive(Default)]
 struct Queue {
     table: Arc<Table<Cpu>>,
-    target: Arc<()>,
+    tasks: [Option<Task>; schedule::TASKS],
+}
+struct Task {
+    target: Arc<schedule::Key>,
     blocked: Option<Arc<Wait<Cpu>>>,
-    completed: Option<(u32, u64)>,
 }
 struct Single(RefCell<Option<Queue>>);
 // SAFETY: one vCPU, interrupts masked in dispatch. Only syscall and scheduler
@@ -86,15 +88,22 @@ pub fn dispatch(args: [u64; 6], frame: &mut Frame) -> schedule::Action {
     let mut state = STATE.0.borrow_mut();
     let q = state.get_or_insert_with(Queue::default);
     let mut call = Call::<()>::new(98, args);
-    let pid = schedule::current().tid;
+    let task = schedule::key();
     let result = match args[1] {
-        0 | 128 if args[3] == 0 => call.legacy_wait(
-            &q.table,
-            &Words,
-            (1, pid),
-            Some(Arc::downgrade(&q.target)),
-            |_| Err(38),
-        ),
+        0 | 128 if args[3] == 0 => {
+            let slot = q.tasks[task.slot].get_or_insert_with(|| Task {
+                target: Arc::new(task),
+                blocked: None,
+            });
+            assert!(*slot.target == task && slot.blocked.is_none());
+            call.legacy_wait(
+                &q.table,
+                &Words,
+                (1, task.tid),
+                Some(Arc::downgrade(&slot.target)),
+                |_| Err(38),
+            )
+        }
         1 | 129 => call.legacy_queue(&q.table, &mut Words, 1),
         _ => Err(Failure::Error(38)),
     };
@@ -102,33 +111,52 @@ pub fn dispatch(args: [u64; 6], frame: &mut Frame) -> schedule::Action {
         Err(Failure::Error(errno)) => 0u64.wrapping_sub(u64::from(errno)),
         Err(Failure::Page(never)) => match never {},
         Ok(Ready::Wait(wait, _)) => {
-            // A waker may immediately park on the next turn before the
-            // peer consumes its result. Both records must survive the switch.
-            assert!(q.blocked.is_none());
-            assert!(q.completed.is_none_or(|(owner, _)| owner != pid));
-            q.blocked = Some(wait);
+            q.tasks[task.slot].as_mut().unwrap().blocked = Some(wait);
             return Action::Park;
         }
-        Ok(Ready::Queue(selected)) => deliver(q, selected),
+        Ok(Ready::Queue(selected)) => {
+            drop(state);
+            deliver(selected)
+        }
     };
     Action::Return
 }
 
-fn deliver(q: &mut Queue, selected: Selection<Cpu>) -> u64 {
-    let (effect, rejected) = selected.dispatch(
-        |_, ticket| {
-            assert!(!PREEMPT.disabled());
-            let wait = q.blocked.take().unwrap();
-            assert!(Arc::ptr_eq(&wait.ticket, ticket) && wait.woken());
-            let value = wait.complete(Resume::Wake, |_| unreachable!());
-            assert!(q.completed.is_none());
-            q.completed = Some((ticket.pid, value));
-            true
-        },
-        |_, _| unreachable!(),
-    );
-    assert!(rejected.is_empty());
-    effect.woken
+fn accept(key: &schedule::Key, ticket: &Arc<Ticket<Cpu>>) -> bool {
+    assert!(!PREEMPT.disabled());
+    let wait = {
+        let mut state = STATE.0.borrow_mut();
+        let slot = state.as_mut().unwrap().tasks[key.slot].as_mut().unwrap();
+        assert!(core::ptr::eq(key, &*slot.target) && ticket.pid == key.tid);
+        slot.blocked.take().unwrap()
+    };
+    assert!(Arc::ptr_eq(&wait.ticket, ticket) && wait.woken());
+    let value = wait.complete(Resume::Wake, |_| unreachable!());
+    schedule::wake(*key, Some(value))
+}
+
+fn deliver(selected: Selection<Cpu>) -> u64 {
+    // Every target is local. Consume the common winners in FIFO order
+    // without building a cross-executor group and a Vec per sleeping task.
+    assert_eq!(selected.moved, 0);
+    let count = selected.tickets.len();
+    selected.tickets.drain(|ticket| {
+        let (ticket, target) = ticket.delivery().unwrap();
+        // A selected waiter cannot exit until this dispatch has unwound.
+        assert!(accept(&target.unwrap(), &ticket));
+    });
+    count as u64
+}
+
+pub fn retire(key: schedule::Key) {
+    let slot = STATE
+        .0
+        .borrow_mut()
+        .as_mut()
+        .and_then(|q| q.tasks[key.slot].take());
+    if let Some(slot) = slot {
+        assert!(*slot.target == key && slot.blocked.is_none());
+    }
 }
 
 pub fn store_tid(address: u64, tid: u32) -> bool {
@@ -149,27 +177,8 @@ pub fn clear_tid(address: u64) {
     let Some(q) = state.as_mut() else { return };
     let key = trames_kernel::futex::resolve_key(1, address, false, |_| Ok(None), || 14u32).unwrap();
     let selected = q.table.wake_local(key, 1, u32::MAX);
-    deliver(q, selected);
-}
-
-pub fn peer_blocked() -> bool {
-    STATE.0.borrow().as_ref().is_some_and(|q| {
-        q.blocked
-            .as_ref()
-            .is_some_and(|wait| wait.ticket.pid != schedule::current().tid)
-    })
-}
-
-pub fn resume(tid: u32, frame: &mut Frame) {
-    if let Some((owner, result)) = STATE
-        .0
-        .borrow_mut()
-        .as_mut()
-        .and_then(|q| q.completed.take())
-    {
-        assert_eq!(owner, tid);
-        frame.rax = result;
-    }
+    drop(state);
+    deliver(selected);
 }
 
 pub fn idle() -> bool {
@@ -177,7 +186,7 @@ pub fn idle() -> bool {
         .0
         .borrow()
         .as_ref()
-        .is_none_or(|q| q.table.is_empty() && q.blocked.is_none() && q.completed.is_none())
+        .is_none_or(|q| q.table.is_empty() && q.tasks.iter().all(Option::is_none))
 }
 
 pub fn shutdown() {

@@ -238,6 +238,7 @@ extern "C" fn page_fault(address: u64, error: u64) {
 fn shutdown(code: u32) -> ! {
     // No task can run after this point. Release registrations and file
     // ownership before checking that the heap fully coalesced.
+    schedule::shutdown();
     futex::shutdown();
     console::shutdown();
     arena::report();

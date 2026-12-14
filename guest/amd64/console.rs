@@ -2,7 +2,7 @@
 //! A bounded boot console. The VM owner reads it after the final OUT.
 //! All descriptor operations, access checks and writes run on the guest CPU.
 use super::{
-    schedule::{current, Action},
+    schedule::{self, Action, Key, TASKS},
     Cpu, Frame, PREEMPT,
 };
 use alloc::{rc::Rc, sync::Arc};
@@ -33,15 +33,18 @@ impl FileSlot for Slot {
 }
 // A new target per acquisition prevents late wakes from being delivered
 // to a different operation on a reused thread. Only this CPU can wake it.
-struct Signal(Rc<Cell<bool>>);
+struct Signal(Key, Rc<Cell<bool>>);
 impl Wake for Signal {
     fn wake(&self) {
-        assert!(!PREEMPT.disabled() && !self.0.replace(true));
+        assert!(!PREEMPT.disabled() && !self.1.replace(true));
+        // Cancellation on group shutdown can pass an offer on after the
+        // scheduler has retired the group. No slot may be revived then.
+        schedule::wake(self.0, None);
     }
 }
 
 struct Pending {
-    tid: u32,
+    task: Key,
     number: u32,
     ticket: Waiting<Local<Cpu>, Signal>,
     signal: Rc<Cell<bool>>,
@@ -56,9 +59,7 @@ impl Pending {
 struct Files {
     gate: Arc<Mutex<Local<Cpu>, Signal>>,
     table: Table<Slot>,
-    // At most two threads. Both can have a pending operation when one
-    // has a reservation and the other queues before the first runs.
-    pending: [Option<Pending>; 2],
+    pending: [Option<Pending>; TASKS],
     early: usize,
     slept: usize,
 }
@@ -77,7 +78,7 @@ impl Default for Files {
         Self {
             gate: Arc::default(),
             table,
-            pending: [None, None],
+            pending: [const { None }; TASKS],
             early: 0,
             slept: 0,
         }
@@ -119,7 +120,7 @@ pub fn run(number: u32, frame: &mut Frame, inject: bool) -> Action {
     let gate = &files.gate;
     let mut enter = || {
         gate.enter(
-            || Signal(signal.insert(Rc::default()).clone()),
+            || Signal(schedule::key(), signal.insert(Rc::default()).clone()),
             || apply(&mut files.table, number, frame.rdi as u32),
         )
     };
@@ -136,9 +137,11 @@ pub fn run(number: u32, frame: &mut Frame, inject: bool) -> Action {
             Action::Return
         }
         Err(ticket) => {
-            let slot = files.pending.iter_mut().find(|p| p.is_none()).unwrap();
+            let task = schedule::key();
+            let slot = &mut files.pending[task.slot];
+            assert!(slot.is_none());
             *slot = Some(Pending {
-                tid: current().tid,
+                task,
                 number,
                 ticket,
                 signal: signal.unwrap(),
@@ -151,15 +154,15 @@ pub fn run(number: u32, frame: &mut Frame, inject: bool) -> Action {
 
 // Called only after unwinding dispatch. Return true when the original task
 // stays runnable. A futex waiter has no descriptor ticket.
-pub fn commit(tid: u32) -> bool {
+pub fn commit(task: Key) -> bool {
     let mut owner = FILES.0.borrow_mut();
     let Some(files) = owner.as_mut() else {
         return false;
     };
-    let Some(p) = files.pending.iter_mut().flatten().find(|p| p.tid == tid) else {
+    let Some(p) = files.pending[task.slot].as_mut() else {
         return false;
     };
-    assert!(p.park.is_none());
+    assert!(p.task == task && p.park.is_none());
     let park = p.ticket.commit_park();
     p.park = Some(park);
     match park {
@@ -174,26 +177,13 @@ pub fn commit(tid: u32) -> bool {
     }
 }
 
-pub fn peer_blocked() -> bool {
-    FILES.0.borrow().as_ref().is_some_and(|f| {
-        f.pending
-            .iter()
-            .flatten()
-            .any(|p| p.tid != current().tid && !p.ready())
-    })
-}
-
-pub fn resume(tid: u32, frame: &mut Frame) {
+pub fn resume(task: Key, frame: &mut Frame) {
     let mut owner = FILES.0.borrow_mut();
     let Some(files) = owner.as_mut() else { return };
-    let Some(slot) = files
-        .pending
-        .iter_mut()
-        .find(|p| p.as_ref().is_some_and(|p| p.tid == tid))
-    else {
+    let Some(p) = files.pending[task.slot].take() else {
         return;
     };
-    let p = slot.take().unwrap();
+    assert!(p.task == task);
     assert!(p.ready() && (p.park == Some(Park::Sleep)) == p.signal.get());
     let result = p
         .ticket

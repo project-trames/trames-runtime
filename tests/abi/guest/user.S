@@ -102,11 +102,6 @@ _start:
     cmp dword ptr [rdx], 2
     jne fail
     pxor xmm13, xmm13
-    // The only peer slot is occupied. This rejected call must not replace it.
-    mov eax, 56
-    syscall
-    cmp rax, -11
-    jne fail
     jmp active
 child:
     cmp dword ptr [r10], 2

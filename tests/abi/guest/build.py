@@ -85,6 +85,7 @@ def main():
     parser.add_argument('--negative', action='store_true', help='damage XMM14 or the upper half of YMM14 (requires --simd)')
     parser.add_argument('--overflow', action='store_true', help='fault on the main stack guard')
     programs = parser.add_mutually_exclusive_group()
+    programs.add_argument('--threads', action='store_true', help='exercise task reuse and batch wake')
     programs.add_argument('--memory', action='store_true', help='build the page and futex workload')
     programs.add_argument('--program', type=Path, help='trusted static ELF in the boot window')
     parser.add_argument('--avx', action='store_true', help='preserve user YMM upper halves via XSAVE')
@@ -129,10 +130,11 @@ def main():
     inspect_code(kernel, 'x86_64', guest=True, simd=simd, avx=options.avx)
     tools = Path(subprocess.check_output(['rustc', '--print', 'target-libdir'],
                                          text=True).strip()).parent / 'bin'
+    workload = next((item for item in ('memory', 'threads') if getattr(options, item)), None)
     if options.program:
         user = options.program
     else:
-        name = 'memory' if options.memory else 'init' if options.init else 'user'
+        name = workload or ('init' if options.init else 'user')
         user = directory / f'guest-{name}'
         obj = user.with_suffix('.o')
         source = HERE / f'{name}.S'
@@ -140,8 +142,10 @@ def main():
                         f'-DUSER_AVX={int(options.avx)}', source, '-o', obj], check=True)
         subprocess.run([tools / 'rust-lld', '-flavor', 'gnu', '-m', 'elf_x86_64',
                         '-T', HERE / 'user.ld', obj, '-o', user], check=True)
-    program = bool(options.program or options.init or options.memory)
-    image = directory / ('memory.ram' if options.memory else 'program.ram' if program else 'guest.ram')
+    program = bool(options.program or options.init or workload)
+    image = directory / ('program.ram' if program else 'guest.ram')
+    if workload:
+        image = directory / f'{workload}.ram'
     image.write_bytes(pack(kernel, user, program=program, avx=options.avx, memory=options.memory))
     print(image)
 

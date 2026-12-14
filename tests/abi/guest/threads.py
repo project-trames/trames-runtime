@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Exercise slot reuse, bounded wake, broadcast and exit with live waiters."""
+import argparse
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from memory import invoke
+
+
+def native(program):
+    data = subprocess.check_output([program.resolve()], timeout=8)
+    waves, full, first, rest = struct.unpack('<4I', data)
+    print(program, waves, full, first, rest, flush=True)
+    # Native tasks can still be between publishing readiness and WAIT.
+    if waves != 64 or full > waves or first > waves * 5 or first + rest > waves * 15:
+        raise ValueError('unexpected native progress')
+
+
+def exercise(runner, source):
+    ram = bytearray(source.read_bytes())
+    token = b'M4threads' + struct.pack('<II', 64, 0)
+    if ram.count(token) != 1:
+        raise ValueError('expected a guest-threads image')
+    offset = ram.index(token) + len(b'M4threads')
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / 'threads.ram'
+        warm = None
+        for waves, abandon in ((1, 0), (2, 0), (64, 0), (1024, 0), (1, 1)):
+            struct.pack_into('<II', ram, offset, waves, abandon)
+            path.write_bytes(ram)
+            result = invoke(runner, path, 0x4d350000)
+            output = bytes.fromhex(re.findall(r'^OUTPUT ([0-9a-f]+)$', result, re.M)[0])
+            counts = struct.unpack('<4I', output)
+            allocated, freed, peak = map(
+                int, re.findall(r'^HEAP (\d+) (\d+) (\d+)$', result, re.M)[0])
+            print(source, waves, abandon, counts, allocated, freed, peak, flush=True)
+            expected = (0, 1, 0, 0) if abandon else (waves, waves, 5 * waves, 10 * waves)
+            if counts != expected:
+                raise ValueError('lost task or unexpected wake count')
+            if allocated != freed or allocated < waves * 15 or not 0 < peak <= 128 * 1024:
+                raise ValueError('unexpected heap accounting')
+            # The first join creates the parent's target and touches a
+            # new futex bucket after the first broadcast. Compare steady
+            # peaks from the next broadcast, with those objects resident.
+            if waves == 2:
+                warm = peak
+            if waves > 2 and peak != warm:
+                raise ValueError('peak grew with task reuse')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--native', type=Path)
+    parser.add_argument('runner', type=Path)
+    parser.add_argument('images', nargs='+', type=Path)
+    args = parser.parse_args()
+    if args.native:
+        native(args.native)
+    for image in args.images:
+        exercise(args.runner.resolve(), image)

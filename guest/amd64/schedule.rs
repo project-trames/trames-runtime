@@ -1,27 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Two threads of one address space, one CPU. A scheduling decision is
+//! One address space, one boot CPU. A scheduling decision is
 //! consumed only after dispatch returns and its stack has unwound.
 use super::{console, finish, futex, FpImage, Frame, PREEMPT};
 use core::{
     arch::asm,
+    cell::RefCell,
     mem::MaybeUninit,
-    sync::atomic::{AtomicU32, Ordering::Relaxed},
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
 use trames_execution::{CloneRegisters, GuestAbi, SyscallEntry, ThreadAddresses, X86_64Abi};
 use trames_kernel::{
     clone::{CloneFor, CLONE_SETTLS},
     identity::Ids,
 };
-use trames_kernel::{identity::TaskIds, placement::assign_into, sync::guest::SpinLock};
+use trames_kernel::{identity::TaskIds, sync::guest::SpinLock};
 
 const FS_BASE: u32 = 0xc0000100;
-static CURRENT: AtomicU32 = AtomicU32::new(1);
+static CURRENT: AtomicU64 = AtomicU64::new(Key::INITIAL.bits());
 static QUEUE: SpinLock<Option<Queue>> = SpinLock::new(None);
 
 pub fn current() -> TaskIds {
     TaskIds {
         tgid: 1,
-        tid: CURRENT.load(Relaxed),
+        tid: key().tid,
     }
 }
 
@@ -43,11 +44,136 @@ struct Context {
     fp: MaybeUninit<FpImage>,
 }
 
-#[derive(Default)]
+pub const TASKS: usize = 16;
+
+// The monotonic TID distinguishes successive occupants of the same slot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Key {
+    pub slot: usize,
+    pub tid: u32,
+}
+impl Key {
+    const INITIAL: Self = Self { slot: 0, tid: 1 };
+    const fn bits(self) -> u64 {
+        ((self.slot as u64) << 32) | self.tid as u64
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Empty,
+    Starting,
+    Active,
+    Ready,
+    Sleeping,
+}
+
 struct Queue {
     ids: Ids,
     active: ThreadAddresses,
-    peer: Option<Context>,
+    state: [(u32, State); TASKS],
+    // Only runnable slots are linked. Never poll the blocked operations.
+    ready: [Key; TASKS],
+    head: usize,
+    count: usize,
+    free: u64,
+}
+impl Default for Queue {
+    fn default() -> Self {
+        let mut state = [(0, State::Empty); TASKS];
+        state[0] = (1, State::Active);
+        Self {
+            ids: Ids::default(),
+            active: ThreadAddresses::default(),
+            state,
+            ready: [Key::INITIAL; TASKS],
+            head: 0,
+            count: 0,
+            free: ((1 << TASKS) - 1) & !1,
+        }
+    }
+}
+impl Queue {
+    fn reserve(&mut self) -> Option<Key> {
+        if self.free == 0 {
+            return None;
+        }
+        let slot = self.free.trailing_zeros() as usize;
+        let tid = self.ids.allocate()?;
+        self.free &= !(1 << slot);
+        self.state[slot] = (tid, State::Starting);
+        Some(Key { slot, tid })
+    }
+
+    fn enqueue(&mut self, key: Key, from: State) {
+        assert!(self.state[key.slot] == (key.tid, from) && self.count < TASKS);
+        self.state[key.slot].1 = State::Ready;
+        self.ready[(self.head + self.count) % TASKS] = key;
+        self.count += 1;
+    }
+
+    fn handoff(&mut self, old: Key, action: Action) -> Option<Key> {
+        assert!(self.state[old.slot] == (old.tid, State::Active));
+        match action {
+            Action::Yield if self.count == 0 => return Some(old),
+            Action::Yield => self.enqueue(old, State::Active),
+            Action::Park => self.state[old.slot].1 = State::Sleeping,
+            Action::Exit => {
+                self.state[old.slot] = (0, State::Empty);
+                self.free |= 1 << old.slot;
+            }
+            Action::Return => unreachable!(),
+        }
+        if self.count == 0 {
+            return None;
+        }
+        // The single boot CPU is eligible for every ready thread.
+        let next = self.ready[self.head];
+        self.head = (self.head + 1) % TASKS;
+        self.count -= 1;
+        assert!(self.state[next.slot] == (next.tid, State::Ready));
+        self.state[next.slot].1 = State::Active;
+        Some(next)
+    }
+}
+
+struct Contexts(RefCell<[Option<Context>; TASKS]>);
+// SAFETY: the single CPU owns the register bank. No borrow survives a
+// callback, memory access through a user pointer or return to assembly.
+unsafe impl Sync for Contexts {}
+static SAVED: Contexts = Contexts(RefCell::new([const { None }; TASKS]));
+
+pub fn key() -> Key {
+    let bits = CURRENT.load(Relaxed);
+    Key {
+        slot: (bits >> 32) as usize,
+        tid: bits as u32,
+    }
+}
+
+// Called after the original object has selected the exact operation ticket.
+// A stale owner cannot publish a recycled slot. The queue lock covers only
+// the state transition and an optional scalar syscall result.
+pub fn wake(key: Key, result: Option<u64>) -> bool {
+    let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
+    let Some(queue) = owner.as_mut() else {
+        return false;
+    };
+    if queue.state[key.slot] != (key.tid, State::Sleeping) {
+        return false;
+    }
+    if let Some(result) = result {
+        SAVED.0.borrow_mut()[key.slot].as_mut().unwrap().frame.rax = result;
+    }
+    queue.enqueue(key, State::Sleeping);
+    true
+}
+
+pub fn shutdown() {
+    *QUEUE.try_lock(&PREEMPT, 0).unwrap() = None;
+    for slot in SAVED.0.borrow_mut().iter_mut() {
+        *slot = None;
+    }
 }
 
 impl CloneRegisters for Context {
@@ -78,6 +204,7 @@ pub fn retire() {
         .unwrap()
         .as_ref()
         .map_or(0, |queue| queue.active.take_clear_tid());
+    futex::retire(key());
     if clear != 0 {
         futex::clear_tid(clear)
     }
@@ -122,10 +249,8 @@ pub fn clone_thread(
     }
     let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
     let queue = owner.get_or_insert_with(Queue::default);
-    if queue.peer.is_some() {
-        return Err(11);
-    }
-    let tid = queue.ids.allocate().ok_or(11u32)?;
+    let task = queue.reserve().ok_or(11u32)?;
+    let tid = task.tid;
     drop(owner);
     // A single CPU owns birth until dispatch returns. Keep user stores
     // outside the queue guard, and only publish the initialized context.
@@ -136,7 +261,13 @@ pub fn clone_thread(
         futex::store_tid(address, tid);
     }
     child.tid = tid;
-    QUEUE.try_lock(&PREEMPT, 0).unwrap().as_mut().unwrap().peer = Some(child);
+    SAVED.0.borrow_mut()[task.slot] = Some(child);
+    QUEUE
+        .try_lock(&PREEMPT, 0)
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .enqueue(task, State::Starting);
     Ok(u64::from(tid))
 }
 
@@ -156,41 +287,39 @@ unsafe extern "C" {
 #[no_mangle]
 extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut MaybeUninit<FpImage>) {
     assert!(action != Action::Return && !PREEMPT.disabled());
-    let action = if action == Action::Park && console::commit(current().tid) {
+    let old = key();
+    let action = if action == Action::Park && console::commit(old) {
         Action::Yield
     } else {
         action
     };
-    if futex::peer_blocked() || console::peer_blocked() {
-        // The only runnable task may yield, but cannot resume the waiter.
-        assert!(action == Action::Yield);
-        return;
-    }
-    let other = {
+    let (chosen, last) = {
         let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
-        owner.as_mut().and_then(|queue| queue.peer.take())
+        let queue = owner.get_or_insert_with(Queue::default);
+        let chosen = queue.handoff(old, action);
+        (chosen, queue.free == (1 << TASKS) - 1)
     };
-    let mut next = match other {
-        Some(saved) => saved,
-        None if action == Action::Exit && !super::image::probe() => {
+    let Some(chosen) = chosen else {
+        if !last {
+            // No external or timed wakes in this profile. A blocked peer
+            // must not be resumed just because the last runnable task left.
+            finish(0xbad6);
+        }
+        if !super::image::probe() {
             super::finish_program(frame.rdi)
         }
-        None if action == Action::Exit => {
-            assert!(console::probe_complete());
-            assert!(futex::idle());
-            super::shutdown(0x4d340001)
-        }
-        None if action == Action::Park => finish(0xbad6),
-        None => return,
+        assert!(console::probe_complete() && futex::idle());
+        super::shutdown(0x4d340001)
     };
-    futex::resume(next.tid, &mut next.frame);
-    console::resume(next.tid, &mut next.frame);
-    let tid = CURRENT.load(Relaxed);
-    let queue = [(next.tid, 1), (tid, 1)];
-    let count = if action == Action::Yield { 2 } else { 1 };
-    let mut slot = [(0, 0)];
-    assert!(assign_into(queue[..count].iter().copied(), 1, &mut slot) == [(next.tid, 0)]);
-    assert!(next.tid != tid && next.frame.cs == 35 && next.frame.ss == 27);
+    if chosen == old {
+        // Release may have offered a mutex before committing the park.
+        console::resume(old, frame);
+        return;
+    }
+    let mut next = SAVED.0.borrow_mut()[chosen.slot].take().unwrap();
+    assert!(next.tid == chosen.tid && next.tid != old.tid);
+    console::resume(chosen, &mut next.frame);
+    assert!(next.frame.cs == 35 && next.frame.ss == 27);
     // A task may return into executable anonymous memory. IRET targets
     // CPL3 and the current page tables enforce user and execute rights.
     assert!(next.frame.rip < X86_64Abi::ADDRESS_LIMIT);
@@ -198,7 +327,7 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut MaybeU
 
     let mut saved = Context {
         addresses: ThreadAddresses::default(),
-        tid,
+        tid: old.tid,
         frame: *frame,
         fs: 0,
         fp: MaybeUninit::uninit(),
@@ -223,10 +352,10 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut MaybeU
         let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
         let queue = owner.as_mut().unwrap();
         saved.addresses = core::mem::replace(&mut queue.active, next.addresses);
-        if action != Action::Exit {
-            queue.peer = Some(saved);
-        }
     }
-    CURRENT.store(next.tid, Relaxed);
+    if action != Action::Exit {
+        SAVED.0.borrow_mut()[old.slot] = Some(saved);
+    }
+    CURRENT.store(chosen.bits(), Relaxed);
     assert!(!PREEMPT.disabled());
 }
