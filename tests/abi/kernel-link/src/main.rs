@@ -777,7 +777,7 @@ fn syscall_policy() -> Result<(), u32> {
         Arc::default(),
     ));
     let owner = Arc::new(Task(child, Arc::default()));
-    use trames_kernel::seccomp::entry::{Call, Entries};
+    use trames_kernel::seccomp::entry::{Call, Dispatch, Entries};
     let call = Call {
         number: 99,
         pc: 0x4004,
@@ -827,8 +827,9 @@ fn syscall_policy() -> Result<(), u32> {
     let before = arena::remaining();
     if !entries.begin(call)
         || entries.verdict(call, || unreachable!()).data() != 7
-        || entries.restore(&saved, Call { pc: 0x4008, ..call })
-        || !entries.restore(&saved, call)
+        || entries.dispatch(Call { pc: 0x4008, ..call }, Some(&saved)) != Dispatch::Evaluated
+        || entries.denied().unwrap().verdict().data() != 7
+        || entries.dispatch(call, Some(&saved)) != Dispatch::Restored
         || entries.verdict(call, || unreachable!()).data() != 13
         || arena::remaining() != before
     {

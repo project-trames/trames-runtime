@@ -4066,6 +4066,65 @@ fn unshare_worker_distinguishes_sighand_subsets_and_pid_for_children() {
 }
 
 #[test]
+fn resumed_seccomp_dispatch_checks_live_registers_and_task_before_reusing_a_verdict() {
+    use trames_kernel::seccomp::{Filter, Instruction};
+    let deny = |errno| {
+        Arc::new(
+            Filter::validate(vec![Instruction {
+                code: 6,
+                yes: 0,
+                no: 0,
+                value: 0x50000u32 | errno,
+            }])
+            .unwrap(),
+        )
+    };
+    for change in 0..=9 {
+        let mut item = work(22, &[0xd4000001], 0, Arc::new(Control::new(100)));
+        item.memory = None;
+        item.cpu.set_x(8, 172);
+        let mut snapshot = syscall_snapshot();
+        snapshot.seccomp.push(deny(13));
+        snapshot
+            .seccomp
+            .dispatch_entry(172, 0x1000, [0; 6], &mut None);
+        let saved = snapshot.seccomp.entry_cpu(&item.cpu);
+        // A peer publishes a policy after admission. The initial register
+        // snapshot remains valid only for the unmodified, original call.
+        snapshot.seccomp.clone().push(deny(7));
+        match change {
+            0 => (),
+            1 => item.cpu.set_x(8, 173),
+            2 => item.cpu.pc += 4,
+            3..=8 => item.cpu.set_x(change - 3, 1 << 48),
+            _ => {
+                snapshot.seccomp = Default::default();
+                snapshot.seccomp.push(deny(7));
+            }
+        }
+        item.syscalls = Some(snapshot);
+        let mut job = crate::run_queue::Job::new(item, 1, 0, None);
+        job.seccomp_entry = Some(saved);
+        let step = crate::syscall_dispatch::execute(
+            &mut job,
+            &mut Memory::default(),
+            None,
+            0,
+            true,
+            SliceOutcome::Syscall { instructions: 0 },
+        );
+        assert_eq!(step.syscalls, 1);
+        assert!(step.outcome.is_none() && step.parked.is_none());
+        assert_eq!(
+            job.work.cpu.x(0) as i64,
+            if change == 0 { -13 } else { -7 },
+            "change={change}"
+        );
+        assert_eq!(job.seccomp_entry.is_some(), change == 0);
+    }
+}
+
+#[test]
 fn futex_pi_fast_acquire_and_unlock_retire_in_place_without_a_sleep() {
     let control = Arc::new(Control::new(100));
     let epoch = crate::run_queue::Epoch::unpreempted(control.clone());

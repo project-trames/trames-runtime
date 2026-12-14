@@ -290,15 +290,7 @@ impl Dispatch {
         job.pending_entry = p.pending_entry.take();
         job.pending_accounted = job.pending_cpu.is_some();
         if matches!(job.pending_cpu, Some(SliceOutcome::Syscall { .. })) {
-            if let Some(entry) = p.seccomp_entry.take() {
-                job.work
-                    .syscalls
-                    .as_mut()
-                    .expect("source policy")
-                    .seccomp
-                    .restore_entry(&entry, &job.work.cpu);
-                job.seccomp_entry = Some(entry);
-            }
+            job.seccomp_entry = p.seccomp_entry.take();
         }
         if let State::Gpu {
             job: compile,
@@ -331,15 +323,7 @@ impl Dispatch {
                 }
                 job.pending_cpu = Some(SliceOutcome::Syscall { instructions: 0 });
                 job.pending_accounted = true;
-                if let Some(entry) = p.seccomp_entry.take() {
-                    job.work
-                        .syscalls
-                        .as_mut()
-                        .unwrap()
-                        .seccomp
-                        .restore_entry(&entry, &job.work.cpu);
-                    job.seccomp_entry = Some(entry);
-                }
+                job.seccomp_entry = p.seccomp_entry.take();
             }
         }
         let io_retry = match p.state {

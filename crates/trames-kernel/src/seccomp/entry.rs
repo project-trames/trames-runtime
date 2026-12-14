@@ -12,6 +12,15 @@ pub struct Call {
     pub args: [u64; 6],
 }
 
+/// Whether a previous scheduling token remains valid for this dispatch.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dispatch {
+    Restored,
+    Unfiltered,
+    Evaluated,
+}
+
 pub struct Accepted<M> {
     owner: Arc<M>,
     call: Call,
@@ -90,6 +99,18 @@ impl<M: Member> Entries<M> {
         let id = core::ptr::from_ref(current).addr();
         if self.captured.as_ref().is_none_or(|(old, _)| *old != id) {
             self.captured = Some((id, current.clone()));
+        }
+    }
+    /// Check the live register bank immediately before dispatch. A pending
+    /// token can outlive a change of registers or even the original task.
+    /// A mismatch starts a new entry against the current published policy.
+    pub fn dispatch(&mut self, call: Call, saved: Option<&Accepted<M>>) -> Dispatch {
+        if saved.is_some_and(|entry| self.restore(entry, call)) {
+            Dispatch::Restored
+        } else if self.begin(call) {
+            Dispatch::Evaluated
+        } else {
+            Dispatch::Unfiltered
         }
     }
     /// Only filtered entries need an eager evaluation. The caller can account
@@ -208,6 +229,29 @@ mod tests {
         assert!(!entries.restore(&saved, CALL));
         assert!(resumed.restore(&saved, CALL));
         assert!(resumed.verdict(CALL, || panic!()).allowed());
+    }
+
+    #[test]
+    fn dispatch_changes_policy_only_for_a_new_call_or_owner() {
+        let owner = task();
+        let mut e = Entries::new(owner.clone());
+        assert_eq!(e.dispatch(CALL, None), Dispatch::Unfiltered);
+        let saved = e.accept(CALL, || ());
+        install(&owner, 0x50007);
+        assert_eq!(e.dispatch(CALL, Some(&saved)), Dispatch::Restored);
+        assert!(e.denied().is_none());
+        let changed = Call {
+            pc: CALL.pc + 4,
+            ..CALL
+        };
+        assert_eq!(e.dispatch(changed, Some(&saved)), Dispatch::Evaluated);
+        let denied = e.denied().unwrap();
+        assert_eq!(denied.verdict().data(), 7);
+        let mut other = Entries::new(task());
+        assert_eq!(other.dispatch(changed, Some(&denied)), Dispatch::Unfiltered);
+        assert!(other.denied().is_none());
+        assert_eq!(e.dispatch(CALL, None), Dispatch::Evaluated);
+        assert!(e.denied().is_some());
     }
 
     #[test]

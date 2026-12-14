@@ -100,10 +100,13 @@ fn execute_user<C: Cpu>(
             let began = snapshot.profile.then(Instant::now);
             if !resumed_policy {
                 job.seccomp_entry = None;
-                snapshot
-                    .seccomp
-                    .begin_entry(number, work.cpu.program_counter(), args);
             }
+            snapshot.seccomp.dispatch_entry(
+                number,
+                work.cpu.program_counter(),
+                args,
+                &mut job.seccomp_entry,
+            );
             if let Some(began) = began {
                 syscall_time += began.elapsed();
             }

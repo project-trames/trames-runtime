@@ -76,17 +76,6 @@ impl Seccomp {
         }
         (policy, entry)
     }
-    pub(super) fn restore_entry<C: crate::profile::Cpu>(&mut self, entry: &EntryDecision, cpu: &C) {
-        let call = Call {
-            number: cpu.syscall_number() as u32,
-            pc: cpu.program_counter(),
-            args: cpu.syscall_arguments(),
-        };
-        assert!(
-            self.entries.restore(&entry.0, call),
-            "original accepted syscall"
-        );
-    }
     pub(super) fn bind(&self, task: &Arc<trames_kernel::signal::IoTask>, pid: u32) {
         let binding = self.entries.owner().binding.get_or_init(|| Binding {
             task: Arc::downgrade(task),
@@ -143,8 +132,21 @@ impl Seccomp {
     fn capture_entry(&mut self) {
         self.entries.capture();
     }
-    pub(crate) fn begin_entry(&mut self, number: u32, pc: u64, args: [u64; 6]) {
-        if self.entries.begin(Call { number, pc, args }) {
+    pub(crate) fn dispatch_entry(
+        &mut self,
+        number: u32,
+        pc: u64,
+        args: [u64; 6],
+        saved: &mut Option<EntryDecision>,
+    ) {
+        use trames_kernel::seccomp::entry::Dispatch;
+        let status = self
+            .entries
+            .dispatch(Call { number, pc, args }, saved.as_ref().map(|e| &e.0));
+        if status != Dispatch::Restored {
+            *saved = None;
+        }
+        if status == Dispatch::Evaluated {
             self.note_evaluation();
         }
     }
@@ -194,7 +196,7 @@ impl EntryDecision {
 }
 impl Seccomp {
     #[cfg(all(test, trames_interpreter_conformance))]
-    fn push(&mut self, filter: Arc<Filter>) {
+    pub(crate) fn push(&mut self, filter: Arc<Filter>) {
         self.entries.clear();
         self.entries.owner().published.install(&filter).unwrap();
     }
@@ -1552,7 +1554,7 @@ mod tests {
             .unwrap(),
         ));
         let args = [11, 0, 0, 0, 0, 0];
-        policy.begin_entry(172, 0x4004, args);
+        policy.dispatch_entry(172, 0x4004, args, &mut None);
         assert!(policy.entry_decision(172, 0x4004, args).allowed());
         assert_eq!(policy.evaluations(), 1);
         let changed = [12, 0, 0, 0, 0, 0];
