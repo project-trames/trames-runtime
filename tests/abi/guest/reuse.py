@@ -14,6 +14,7 @@ from memory import invoke, unpack
 
 def stress(runner, source):
     ram = bytearray(source.read_bytes())
+    struct.pack_into('<Q', ram, 0x11f030, 1)  # deterministic cooperative schedule
     token = b'M4memory' + struct.pack('<II', 0, 66)
     if ram.count(token) != 1:
         raise ValueError('requires a guest-memory image with the default turn limit')

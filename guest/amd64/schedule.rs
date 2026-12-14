@@ -166,6 +166,8 @@ pub fn wake(key: Key, result: Option<u64>) -> bool {
         SAVED.0.borrow_mut()[key.slot].as_mut().unwrap().frame.rax = result;
     }
     queue.enqueue(key, State::Sleeping);
+    drop(owner);
+    super::quantum::competing();
     true
 }
 
@@ -268,6 +270,7 @@ pub fn clone_thread(
         .as_mut()
         .unwrap()
         .enqueue(task, State::Starting);
+    super::quantum::competing();
     Ok(u64::from(tid))
 }
 
@@ -293,12 +296,15 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut MaybeU
     } else {
         action
     };
-    let (chosen, last) = {
+    let (chosen, last, competing) = {
         let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
         let queue = owner.get_or_insert_with(Queue::default);
         let chosen = queue.handoff(old, action);
-        (chosen, queue.free == (1 << TASKS) - 1)
+        (chosen, queue.free == (1 << TASKS) - 1, queue.count != 0)
     };
+    if competing {
+        super::quantum::competing();
+    }
     let Some(chosen) = chosen else {
         if !last {
             // No external or timed wakes in this profile. A blocked peer

@@ -42,6 +42,10 @@ static void report(void *ram, struct stamp start, struct stamp end) {
         const uint64_t *heap = (const uint64_t *)ram + 0xa000 / 8;
         printf("HEAP %llu %llu %llu\n", (unsigned long long)heap[0],
                (unsigned long long)heap[1], (unsigned long long)heap[2]);
+        const uint64_t *timer = (const uint64_t *)ram + 0xa020 / 8;
+        printf("TIMER %llu %llu %llu\n",
+               (unsigned long long)((const uint64_t *)ram)[0x11f028 / 8],
+               (unsigned long long)timer[0], (unsigned long long)timer[1]);
         printf("CLOCK %.0f %llu\n", (end.wall - start.wall) * 1e9,
                (unsigned long long)(end.tsc - start.tsc));
         if (((const uint64_t *)ram)[0x11f020 / 8] == 1) {

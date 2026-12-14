@@ -40,6 +40,12 @@ int main(int argc, char **argv) {
     CHECK(WHvSetPartitionProperty(vm, WHvPartitionPropertyCodeLocalApicEmulationMode,
                                   &apic, sizeof(apic)));
     CHECK(WHvSetupPartition(vm));
+    UINT64 interrupt_hz = 0;
+    UINT32 bytes = 0;
+    CHECK(WHvGetPartitionProperty(vm, WHvPartitionPropertyCodeInterruptClockFrequency,
+                                  &interrupt_hz, sizeof(interrupt_hz), &bytes));
+    if (bytes != sizeof(interrupt_hz) || !interrupt_hz) return 2;
+    ((UINT64 *)ram)[0x11f028 / 8] = interrupt_hz;
     CHECK(WHvMapGpaRange(vm, ram, 0, RAM, WHvMapGpaRangeFlagRead |
                          WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute));
     CHECK(WHvCreateVirtualProcessor(vm, 0, 0));

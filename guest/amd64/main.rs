@@ -19,6 +19,7 @@ mod arena;
 mod console;
 mod futex;
 mod image;
+mod quantum;
 mod schedule;
 mod user;
 use schedule::Action;
@@ -93,6 +94,7 @@ static NESTED: SpinLock<Residency> = SpinLock::new(Residency::ABSENT);
 // stack or after unwinding dispatch. Never consume while a guard is live.
 #[no_mangle]
 extern "C" fn preempt() -> Action {
+    quantum::expired();
     PREEMPT.request();
     assert!(PREEMPT.take_request());
     Action::Yield
@@ -242,6 +244,7 @@ fn shutdown(code: u32) -> ! {
     futex::shutdown();
     console::shutdown();
     arena::report();
+    quantum::report();
     finish(code)
 }
 

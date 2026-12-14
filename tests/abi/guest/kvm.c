@@ -49,6 +49,9 @@ int main(int argc, char **argv) {
         fgetc(image) != EOF || ferror(image)) return 2;
     fclose(image);
 
+    // The KVM test profile uses a 1 GHz local APIC bus, independent of TSC.
+    ((uint64_t *)ram)[0x11f028 / 8] = 1000000000;
+
     int kvm = check(open("/dev/kvm", O_RDWR | O_CLOEXEC), "open kvm");
     if (call(kvm, KVM_GET_API_VERSION, 0) != KVM_API_VERSION) return 2;
     int vm = call(kvm, KVM_CREATE_VM, 0);

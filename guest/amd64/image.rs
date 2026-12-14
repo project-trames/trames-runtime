@@ -21,6 +21,7 @@ pub fn probe() -> bool {
 
 #[no_mangle]
 extern "C" fn load_user() -> u64 {
+    super::quantum::init();
     // SAFETY: fixed supervisor-only boot record and immutable file window.
     let size = unsafe { (0x11f000 as *const usize).read() };
     if size > 0x50000 {

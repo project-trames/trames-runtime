@@ -31,7 +31,9 @@ def exercise(runner, source):
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / 'threads.ram'
         warm = None
-        for waves, abandon in ((1, 0), (2, 0), (64, 0), (1024, 0), (1, 1)):
+        cases = ((1, 0, 0), (2, 0, 0), (64, 0, 0), (1024, 0, 0), (1, 1, 0), (1024, 0, 1))
+        for waves, abandon, preempt in cases:
+            struct.pack_into('<Q', ram, 0x11f030, int(not preempt))
             struct.pack_into('<II', ram, offset, waves, abandon)
             path.write_bytes(ram)
             result = invoke(runner, path, 0x4d350000)
@@ -39,12 +41,22 @@ def exercise(runner, source):
             counts = struct.unpack('<4I', output)
             allocated, freed, peak = map(
                 int, re.findall(r'^HEAP (\d+) (\d+) (\d+)$', result, re.M)[0])
-            print(source, waves, abandon, counts, allocated, freed, peak, flush=True)
+            fired = int(re.findall(r'^TIMER \d+ \d+ (\d+)$', result, re.M)[0])
+            print(source, waves, abandon, counts, allocated, freed, peak, fired, flush=True)
+            if bool(fired) != bool(preempt):
+                raise ValueError('unexpected preemption mode')
+            if allocated != freed or allocated < waves * 15 or not 0 < peak <= 128 * 1024:
+                raise ValueError('unexpected heap accounting')
+            if preempt:
+                # A time slice may expire between publishing readiness and WAIT.
+                done, full, first, rest = counts
+                if (done != waves or full != waves or first > waves * 5
+                        or first + rest > waves * 15):
+                    raise ValueError('lost task under preemption')
+                continue
             expected = (0, 1, 0, 0) if abandon else (waves, waves, 5 * waves, 10 * waves)
             if counts != expected:
                 raise ValueError('lost task or unexpected wake count')
-            if allocated != freed or allocated < waves * 15 or not 0 < peak <= 128 * 1024:
-                raise ValueError('unexpected heap accounting')
             # The first join creates the parent's target and touches a
             # new futex bucket after the first broadcast. Compare steady
             # peaks from the next broadcast, with those objects resident.
