@@ -3,7 +3,11 @@
 //! A cold target/source can replay the call after provider completion.
 use super::*;
 use crate::root::Tree;
-use trames_kernel::files::mount::*;
+use trames_kernel::files::mount::{
+    propagation::{Change, MASK, REC},
+    *,
+};
+const MOVE: u64 = 8192;
 
 impl Files {
     pub(super) fn mount_id(&self, id: usize) -> u64 {
@@ -26,11 +30,38 @@ impl Files {
         }
         let options = normalize(a[3]);
         let flags = options.flags;
-        if flags & !(ATTRS | BIND | REMOUNT) != 0 {
+        let mut buf = [0; MAX_PATH];
+        if flags & MASK != 0 {
+            // Linux copies even unused non-null mount arguments before
+            // publishing a propagation change.
+            for arg in [a[0], a[2], a[4]] {
+                if arg != 0 {
+                    path(arg, &mut buf)?;
+                }
+            }
+            let change = Change::decode(flags & !REC).map_err(|e| e.0)?;
+            if options.strict_atime {
+                return Err(22);
+            }
+            let target = self.lookup(CWD, a[1], true, false)?;
+            self.root.propagation(target, flags & REC != 0, change)?;
+            return Ok(0);
+        }
+        if flags & !(ATTRS | BIND | REMOUNT | REC | MOVE) != 0 {
             return Err(95);
         }
         let target = self.root.cover(self.lookup(CWD, a[1], true, false)?);
-        let mut buf = [0; MAX_PATH];
+        if flags & MOVE != 0 {
+            if flags != MOVE {
+                return Err(22);
+            }
+            let src = self.lookup(CWD, a[0], true, false)?;
+            self.root.move_tree(src, target)?;
+            return Ok(0);
+        }
+        if flags & REC != 0 && flags & BIND == 0 {
+            return Err(22);
+        }
         if a[0] != 0 && flags & BIND == 0 {
             path(a[0], &mut buf)?;
         }
@@ -84,8 +115,9 @@ impl Files {
             if self.root.node(id).kind() != DIR {
                 return Err(20);
             }
-            let m = self.root.mounted(id).ok_or(95u32)?;
-            self.root.attach_tree(target, m.tree, Some(id), m.flags)?;
+            self.root.mounted(id).ok_or(95u32)?;
+            let copy = self.root.clone_tree(id, flags & REC != 0)?;
+            self.root.move_tree(copy, target)?;
         } else {
             if a[2] == 0 {
                 return Err(22);
@@ -102,7 +134,7 @@ impl Files {
             } else {
                 flags
             };
-            self.root.attach_tree(target, tree, None, flags)?;
+            self.root.attach_tree(target, tree, flags)?;
         }
         Ok(0)
     }

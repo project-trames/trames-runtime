@@ -202,7 +202,8 @@ impl Vfs {
                 if mask & (MNT_BASIC | PROPAGATE_FROM) != 0 {
                     let state = m.propagation();
                     let state = if state.master.is_some() {
-                        state.resolved(&propagation::live_groups(&admin.namespaces()))
+                        let alive = propagation::live_groups(&admin.namespaces());
+                        state.resolved(|g| alive.contains(&g.id))
                     } else {
                         state
                     };
@@ -256,7 +257,13 @@ impl Vfs {
                                 root.mountpoint(m).is_some().then_some(group.id)
                             })
                             .collect();
-                        reply.u64(96, state.dominating_group(&visible));
+                        reply.u64(
+                            96,
+                            state
+                                .masters()
+                                .find(|g| visible.contains(&g.id))
+                                .map_or(0, |g| g.id),
+                        );
                     }
                 }
                 if mask & FS_TYPE != 0 {

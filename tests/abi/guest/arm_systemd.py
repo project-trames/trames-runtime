@@ -52,12 +52,17 @@ CASES = (
 )
 
 
-def volume(root, unit=SERVICE, keys=None, sysctl=None):
+def volume(root, unit=SERVICE, keys=None, sysctl=None, propagation=None):
     extra = {}
     if keys:
         unit = unit.replace(b'[Service]', b'[Service]\nKeyringMode=shared').replace(
             b'exec /bin/true', b'exec /bin/probe s')
         extra['usr/bin/probe'] = keys.read_bytes()
+    directories = DIRECTORIES
+    if propagation:
+        directories += ('probe-a', 'probe-b')
+        unit = unit.replace(b'exec /bin/true', b'exec /bin/probe P')
+        extra['usr/bin/probe'] = propagation.read_bytes()
     if sysctl:
         unit = unit.replace(b'exec /bin/true', b'exec /bin/probe s')
         extra['usr/bin/probe'] = sysctl.read_bytes()
@@ -67,7 +72,7 @@ def volume(root, unit=SERVICE, keys=None, sysctl=None):
         'etc/group': b'root:x:0:\n',
         'etc/machine-id': b'd40458e667e24553be822dbf27801e42\n',
         UNIT: unit, **extra,
-    }, directories=DIRECTORIES, executables=(INIT, 'usr/lib/systemd/systemd-executor'))
+    }, directories=directories, executables=(INIT, 'usr/lib/systemd/systemd-executor'))
 
 
 def check_output(output, expected, version):
@@ -117,6 +122,8 @@ def check_service(output):
                     'Failed to read AF_UNIX datagram queue length', 'Failed at setting rlimit 1048576'):
         if failure in output:
             raise ValueError(f'manager sysctl regression: {failure}')
+    if 'Failed to set up the root directory for shared mount propagation' in output:
+        raise ValueError('manager could not share the root mount tree')
     if 'Failed to get cgroup ID' in output:
         raise ValueError('manager could not obtain a cgroup handle')
     if 'Freezing execution.' in output or 'trames.service: Failed with result' in output:
@@ -186,6 +193,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', action='store_true')
     probe = parser.add_mutually_exclusive_group()
+    probe.add_argument('--propagation', type=Path, help='verify shared root from inside the service')
     probe.add_argument('--sysctl', type=Path, help='check manager policy in the service')
     probe.add_argument('--keys', type=Path, help='probe the shared session in the service')
     boot = parser.add_mutually_exclusive_group()
@@ -197,7 +205,10 @@ def main():
     parser.add_argument('root', type=Path)
     parser.add_argument('images', nargs='+', type=Path)
     args = parser.parse_args()
-    archive = volume(args.root, POWER_OFF if args.poweroff else PLACEMENT if args.service else SERVICE, args.keys, args.sysctl)
+    if args.propagation and not (args.service or args.poweroff):
+        parser.error('--propagation requires --service or --poweroff')
+    archive = volume(args.root, POWER_OFF if args.poweroff else PLACEMENT if args.service else SERVICE,
+                     args.keys, args.sysctl, args.propagation)
     if len(archive) <= 10 * MIB:
         raise ValueError('fixture did not exercise the large archive slot')
     version = native(args.root.resolve()) if args.native else None

@@ -6,6 +6,11 @@ use crate::files::pty::Instance;
 use alloc::{borrow::Cow, collections::BTreeMap, rc::Rc};
 use trames_kernel::files::{mount::*, terminal::devpts::DevptsOptions};
 
+#[path = "mount_propagation.rs"]
+mod events;
+use events::State;
+use propagation::Change;
+
 const SLOTS: usize = 32;
 // A private shmem superblock has no namespace edge. It must remain
 // available even when all public mount slots have been occupied.
@@ -176,6 +181,7 @@ pub struct Mount {
     pub context: Rc<()>,
     pub writers: Rc<()>,
     movable: bool,
+    state: State,
 }
 fn base(slot: usize) -> usize {
     MAX + slot * WIDTH
@@ -287,6 +293,8 @@ pub(super) struct Mounts {
     rams: BTreeMap<u64, alloc::boxed::Box<Ram>>,
     edges: BTreeMap<usize, usize>,
     serial: u64,
+    next_group: u64,
+    archive: State,
 }
 impl Mounts {
     pub(super) fn new(builtin_proc: bool) -> Self {
@@ -336,12 +344,18 @@ impl Mounts {
                 }
             }
         }
+        let mut lost_group = false;
         for (i, item) in self.slots.iter_mut().enumerate() {
             if groups[i].is_some_and(|g| keep & (1 << g) == 0) {
-                if let Some(id) = item.take().unwrap().covered {
+                let removed = item.take().unwrap();
+                lost_group |= removed.state.shared.is_some();
+                if let Some(id) = removed.covered {
                     self.edges.remove(&id);
                 }
             }
+        }
+        if lost_group {
+            self.normalize_groups();
         }
         self.rams
             .retain(|key, _| self.slots.iter().flatten().any(|m| m.ram == Some(*key)));
@@ -526,20 +540,13 @@ impl Root {
             None
         })
     }
-    pub fn attach_tree(
-        &mut self,
-        target: usize,
-        tree: Tree,
-        source: Option<usize>,
-        flags: u64,
-    ) -> Result<(), u32> {
+    pub fn attach_tree(&mut self, target: usize, tree: Tree, flags: u64) -> Result<(), u32> {
         let guard = self.target_pin(target)?;
         if slot(target).is_some_and(|i| self.3.group(i).is_some()) {
             return Err(22);
         }
-        let id = self.detached_tree(tree, source, flags)?;
-        self.link_tree(id, target, guard);
-        Ok(())
+        let id = self.detached_tree(tree, None, flags)?;
+        self.publish_tree(id, target, guard)
     }
     // One internal shmem instance for the lifetime of the Guest.
     pub fn shmem(&mut self, owner: trames_kernel::files::permission::Inode) -> Result<usize, u32> {
@@ -632,6 +639,10 @@ impl Root {
             context: Rc::new(()),
             writers: Rc::new(()),
             movable: !shmem,
+            state: source
+                .and_then(|id| self.mounted(id))
+                .map(|m| m.state.clone())
+                .unwrap_or_default(),
             pin: Rc::new(()),
         };
         if i >= self.3.slots.len() {
@@ -667,12 +678,19 @@ impl Root {
                 }
             }
         }
+        if m.covered
+            .is_some_and(|at| self.parent_state(at).shared.is_some())
+        {
+            return Err(22);
+        }
         let guard = self.target_pin(target)?;
-        self.link_tree(id, target, guard);
-        Ok(())
+        self.publish_tree(id, target, guard)
     }
     fn clone_one(&mut self, id: usize) -> Result<usize, u32> {
         let m = self.mounted(id).ok_or(22u32)?;
+        if m.state.unbindable {
+            return Err(22);
+        }
         if self.node(id).kind() != DIR {
             return Err(95);
         }
@@ -697,9 +715,12 @@ impl Root {
         true
     }
     pub fn clone_tree(&mut self, id: usize, recursive: bool) -> Result<usize, u32> {
+        Ok(self.copy_views(id, recursive)?[0].1)
+    }
+    fn copy_views(&mut self, id: usize, recursive: bool) -> Result<Vec<(usize, usize)>, u32> {
         let copy = self.clone_one(id)?;
         if !recursive {
-            return Ok(copy);
+            return Ok(Vec::from([(id, copy)]));
         }
         // Keep the incomplete tree private, including during slot collection.
         // On failure the temporary pin drops and the next collection reaps
@@ -718,6 +739,9 @@ impl Root {
                 })
                 .collect();
             for (target, child) in children {
+                if self.mounted(child).unwrap().state.unbindable {
+                    continue;
+                }
                 let dst = clone - index(clone) + index(target);
                 let pin = self.target_pin(dst)?;
                 let member = self.clone_one(child)?;
@@ -725,7 +749,7 @@ impl Root {
                 views.push((child, member));
             }
         }
-        Ok(copy)
+        Ok(views)
     }
     /// Collect all affected mounts before applying any attribute. Failure on
     /// a child must also leave the parent unchanged.
@@ -736,14 +760,18 @@ impl Root {
         a: Attributes,
         check: impl Fn(&Self, u64) -> Result<(), u32>,
     ) -> Result<(), u32> {
-        if !self.mount_root(id) {
-            return Err(22);
+        let change = if a.propagation == 0 {
+            None
+        } else {
+            Some(Change::decode(a.propagation).map_err(|e| e.0)?)
+        };
+        if id == 0 && (a.set | a.clear) != 0 {
+            return Err(95);
         }
-        let root = slot(id).unwrap();
-        let mut selected = 0u64;
+        let selected = self.selected(id, recursive)?;
         for (i, m) in self.3.slots.iter().enumerate() {
             let Some(m) = m else { continue };
-            if i != root && (!recursive || !self.3.inside(i, root)) {
+            if selected & (1 << i) == 0 {
                 continue;
             }
             if a.set & !m.flags & MS_RDONLY != 0 && m.ram.is_some() {
@@ -752,7 +780,9 @@ impl Root {
                 }
                 check(self, m.serial)?;
             }
-            selected |= 1 << i;
+        }
+        if let Some(change) = change {
+            self.apply_change(id, selected, change)?;
         }
         for (i, m) in self.3.slots.iter_mut().enumerate() {
             if selected & (1 << i) != 0 {
@@ -817,18 +847,6 @@ impl Root {
             0
         };
         m.flags = (options.flags & ATTRS) | times;
-        Ok(())
-    }
-    pub fn detach_tree(&mut self, id: usize, lazy: bool) -> Result<(), u32> {
-        let i = self.attached(id)?;
-        let m = self.3.slots[i].as_mut().unwrap();
-        if !lazy && (m.busy() || self.3.edges.keys().any(|&key| slot(key) == Some(i))) {
-            return Err(16);
-        }
-        self.3.edges.remove(&m.covered.take().unwrap());
-        m._target = None;
-        m.movable = false;
-        self.3.collect();
         Ok(())
     }
 }

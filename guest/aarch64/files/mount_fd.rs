@@ -215,8 +215,8 @@ impl Files {
         if attrs.is_empty() {
             return Ok(0);
         }
-        // This namespace has only private mounts and no user namespace FDs.
-        if attrs.idmap || !matches!(attrs.propagation, 0 | 0x40000) {
+        // User namespace descriptors are not available in this profile.
+        if attrs.idmap {
             return Err(95);
         }
         let id = self.lookup(

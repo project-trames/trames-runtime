@@ -26,7 +26,7 @@ impl Drop for Group {
         }
     }
 }
-type Link = Option<Arc<Group>>;
+use trames_kernel_files::mount::propagation::{Change, REC};
 #[derive(Default, Debug)]
 struct GroupIds {
     last: u64,
@@ -50,45 +50,7 @@ impl Groups {
         }))
     }
 }
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
-pub(super) struct State {
-    pub shared: Link,
-    pub master: Link,
-    pub unbindable: bool,
-    lineage: Vec<Arc<Group>>,
-}
-impl State {
-    pub(super) fn has_relations(&self) -> bool {
-        self.shared.is_some() || self.master.is_some()
-    }
-    pub(super) fn inherited_slave(mut self) -> Self {
-        if let Some(shared) = self.shared.take() {
-            if let Some(master) = self.master.replace(shared) {
-                self.lineage.insert(0, master);
-            }
-        }
-        self
-    }
-    pub(super) fn resolved(mut self, alive: &BTreeSet<u64>) -> Self {
-        while self.master.as_ref().is_some_and(|g| !alive.contains(&g.id)) {
-            self.master = if self.lineage.is_empty() {
-                None
-            } else {
-                Some(self.lineage.remove(0))
-            };
-        }
-        self
-    }
-
-    pub(super) fn dominating_group(&self, visible: &BTreeSet<u64>) -> u64 {
-        self.master
-            .iter()
-            .chain(&self.lineage)
-            .map(|g| g.id)
-            .find(|id| visible.contains(id))
-            .unwrap_or(0)
-    }
-}
+pub(super) type State = trames_kernel_files::mount::propagation::State<Arc<Group>>;
 fn members(namespaces: &[MountNamespace]) -> Vec<Arc<Mount>> {
     namespaces
         .iter()
@@ -102,13 +64,13 @@ pub(super) fn live_groups(namespaces: &[MountNamespace]) -> BTreeSet<u64> {
         .collect()
 }
 pub(super) fn normalize(mounts: &[Arc<Mount>]) {
-    let alive = mounts
+    let alive: BTreeSet<_> = mounts
         .iter()
         .filter_map(|m| Some(m.propagation().shared?.id))
         .collect();
     for mount in mounts {
         let old = mount.propagation();
-        let next = old.clone().resolved(&alive);
+        let next = old.clone().resolved(|g| alive.contains(&g.id));
         if old != next {
             mount.set_propagation(next);
         }
@@ -159,52 +121,28 @@ impl Vfs {
         selected: &[Arc<Mount>],
         operation: u64,
     ) -> Result<Vec<(Arc<Mount>, State)>> {
-        const PRIVATE: u64 = 1 << 18;
-        const SLAVE: u64 = 1 << 19;
-        const SHARED: u64 = 1 << 20;
-        const UNBINDABLE: u64 = 1 << 17;
-        if !matches!(operation, PRIVATE | SLAVE | SHARED | UNBINDABLE) {
-            return Err(Errno(22));
-        }
+        let change = Change::decode(operation).map_err(|e| Errno(e.0))?;
         let namespace = self.mounts.as_ref().ok_or(Errno(22))?;
         let namespaces = namespace.0.borrow().admin.namespaces();
         let mounts = members(&namespaces);
-        let alive = mounts
+        let alive: BTreeSet<_> = mounts
             .iter()
             .filter_map(|m| Some(m.propagation().shared?.id))
             .collect();
         let mut updates = Vec::with_capacity(selected.len());
         for mount in selected {
-            let mut state = mount.propagation().resolved(&alive);
-            match operation {
-                PRIVATE => state = State::default(),
-                UNBINDABLE => {
-                    state = State {
-                        unbindable: true,
-                        ..State::default()
-                    }
-                }
-                SHARED => {
-                    state.unbindable = false;
-                    if state.shared.is_none() {
-                        state.shared = Some(self.pseudo.borrow().mount_policy.groups.allocate()?);
-                    }
-                }
-                SLAVE => {
-                    if state.shared.is_some()
-                        && mounts
-                            .iter()
-                            .any(|m| m.id != mount.id && m.propagation().shared == state.shared)
-                    {
-                        if let Some(master) = state.master.take() {
-                            state.lineage.insert(0, master);
-                        }
-                        state.master = state.shared.take();
-                    }
-                    state.shared = None;
-                }
-                _ => unreachable!(),
-            }
+            let state = mount
+                .propagation()
+                .resolved(|g| alive.contains(&g.id))
+                .changed(
+                    change,
+                    |group| {
+                        mounts.iter().any(|m| {
+                            m.id != mount.id && m.propagation().shared.as_ref() == Some(group)
+                        })
+                    },
+                    || self.pseudo.borrow().mount_policy.groups.allocate(),
+                )?;
             updates.push((mount.clone(), state));
         }
         Ok(updates)
@@ -220,15 +158,8 @@ impl Vfs {
         }
     }
     pub(super) fn change_propagation(&self, target: &ResolvedPath, flags: u64) -> Result<()> {
-        const REC: u64 = 16384;
-        const PRIVATE: u64 = 1 << 18;
-        const SLAVE: u64 = 1 << 19;
-        const SHARED: u64 = 1 << 20;
-        const UNBINDABLE: u64 = 1 << 17;
         let operation = flags & !REC;
-        if !matches!(operation, PRIVATE | SLAVE | SHARED | UNBINDABLE)
-            || !self.is_mount_root(target)
-        {
+        if Change::decode(operation).is_err() || !self.is_mount_root(target) {
             return Err(Errno(22));
         }
         let namespace = self.mounts.as_ref().ok_or(Errno(22))?;

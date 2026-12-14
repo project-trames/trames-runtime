@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Linux mount ABI shared by Hosted and the in-Guest namespace.
+pub mod propagation;
 pub const MS_RDONLY: u64 = 1;
 pub const MS_NOSUID: u64 = 2;
 pub const MS_NODEV: u64 = 4;
@@ -72,7 +73,7 @@ impl Attributes {
     pub fn decode(set: u64, clear: u64, propagation: u64) -> Result<Self, crate::Errno> {
         if (set | clear) & !(0xff | IDMAP | NOSYMFOLLOW) != 0
             || clear & IDMAP != 0
-            || !matches!(propagation, 0 | 0x20000 | 0x40000 | 0x80000 | 0x100000)
+            || propagation != 0 && propagation::Change::decode(propagation).is_err()
         {
             return Err(crate::Errno(22));
         }

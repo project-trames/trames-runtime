@@ -1749,11 +1749,7 @@ impl Vfs {
         data: Option<&[u8]>,
     ) -> Result<()> {
         use policy::{ATTRS, BIND, REMOUNT};
-        const REC: u64 = 16384;
-        const PRIVATE: u64 = 1 << 18;
-        const SLAVE: u64 = 1 << 19;
-        const SHARED: u64 = 1 << 20;
-        const UNBINDABLE: u64 = 1 << 17;
+        use trames_kernel_files::mount::propagation::{MASK, REC};
         if !self.credentials.has_ns_cap(
             &self
                 .mounts
@@ -1781,7 +1777,7 @@ impl Vfs {
         {
             return Err(Errno(22));
         }
-        if flags & (PRIVATE | SLAVE | SHARED | UNBINDABLE) != 0 {
+        if flags & MASK != 0 {
             let _change = self.path_change();
             return self.change_propagation(&target, flags);
         }
@@ -2802,7 +2798,7 @@ pub(super) fn table_text(snapshot: &NamespaceSnapshot, info: bool, cgroup_root: 
                 escape_mount_field(&target),
                 flags,
                 {
-                    let p = m.propagation().resolved(&alive);
+                    let p = m.propagation().resolved(|g| alive.contains(&g.id));
                     let mut tags = String::new();
                     if let Some(group) = p.shared {
                         tags.push_str(&format!(" shared:{}", group.id));
