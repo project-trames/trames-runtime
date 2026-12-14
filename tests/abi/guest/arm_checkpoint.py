@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import time
 
+from arm import RAM, TEXT_IPA
+
 
 def row(out, label):
     match = re.search(rf'^{label} (.*)$', out, re.M)
@@ -50,7 +52,7 @@ def save(runner, image, directory):
                 or (mode == 15 and (sorted([a, b]) != [0, 1] or births != 15 or waits - wakes != 15))):
             raise ValueError(f'bad saved tasks: {out}')
         raw = path.read_bytes()
-        if len(raw) != 4 << 20 or any(raw[p:p+65536] != b'\xa5' * 65536 for p in (0xf0000, 0x102000)):
+        if len(raw) != RAM or any(raw[p:p+65536] != b'\xa5' * 65536 for p in (0xf0000, 0x102000)):
             raise ValueError('checkpoint contains an old kernel stack')
         print('saved', mode, a, b, calls, switches, waits - wakes, clock, flush=True)
 
@@ -88,11 +90,13 @@ def restore(runner, directory):
     with tempfile.TemporaryDirectory() as temp:
         bad = Path(temp) / 'bad.snap'
         data = bytearray((directory / '13.snap').read_bytes())
-        data[0x240000] ^= 1
-        bad.write_bytes(data)
-        result = subprocess.run([runner.resolve(), bad, '--restore'], capture_output=True, timeout=8)
-        if result.returncode != 2 or b'damaged ARM checkpoint' not in result.stderr:
-            raise ValueError(f'bad image accepted: {result}')
+        for offset in (0x240000, TEXT_IPA):
+            data[offset] ^= 1
+            bad.write_bytes(data)
+            data[offset] ^= 1
+            result = subprocess.run([runner.resolve(), bad, '--restore'], capture_output=True, timeout=8)
+            if result.returncode != 2 or b'damaged ARM checkpoint' not in result.stderr:
+                raise ValueError(f'bad image accepted: {result}')
     print('detected checkpoint and post-load vector corruption', flush=True)
 
 

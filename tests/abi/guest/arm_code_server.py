@@ -31,6 +31,12 @@ def trace(package, manifest, folder):
                             capture_output=True, timeout=30, check=True)
     if (result.stdout, result.stderr) != (VERSION, b''):
         raise ValueError(result)
+    paths = opened(root, folder)
+    manifest.write_text(''.join(f'{p}\n' for p in sorted(paths)))
+    print('native', VERSION, len(paths), flush=True)
+
+
+def opened(root, folder):
     paths = {'lib/node'}
     pattern = re.compile(r'openat\([^,]+, "(' + re.escape(str(root)) + r'/[^"]+)".*\)\s+= \d+')
     for line in (line for part in folder.glob('opens.*') for line in part.read_text().splitlines()):
@@ -41,8 +47,7 @@ def trace(package, manifest, folder):
                 paths.add(str(path.relative_to(root)))
     if not {'package.json', 'out/node/entry.js', 'lib/vscode/package.json'} <= paths:
         raise ValueError('incomplete code-server trace')
-    manifest.write_text(''.join(f'{p}\n' for p in sorted(paths)))
-    print('native', VERSION, len(paths), flush=True)
+    return paths
 
 
 def volume(package, manifest, root):

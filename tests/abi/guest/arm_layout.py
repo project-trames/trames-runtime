@@ -6,7 +6,8 @@ from pathlib import Path
 import struct
 import tempfile
 
-from arm import ARENA, INPUT, RW, PAGE, RODATA, STACK_GUARD, USER_BASE, pack
+from arm import (ARENA, BOOT, DATA, INPUT, INPUT_END, PAGE, RODATA, RW, STACK_GUARD,
+                 TEXT, TEXT_END, TEXT_IPA, TEXT_TABLE, USER_BASE, UXN, pack)
 
 
 def verify(kernel):
@@ -15,42 +16,45 @@ def verify(kernel):
     stride, count = struct.unpack_from('<HH', elf, 54)
     headers = [ph + i * stride for i in range(count)]
     segments = {i: struct.unpack_from('<IIQQQQQ', elf, i) for i in headers}
-    header, = [i for i, seg in segments.items() if seg[0] == 1 and seg[3] == RODATA]
-    _, _, offset, _, _, size, _ = segments[header]
-    heap, = [i for i, seg in segments.items() if seg[0] == 1 and seg[3] == ARENA]
-    _, _, src, _, _, length, _ = segments[heap]
     user = kernel.with_name('guest-arm')
     ram = pack(kernel, user)
-    if ram[ARENA:ARENA + length] != elf[src:src + length]:
-        raise ValueError('allocator differs from linked image')
-    for addr in range(ARENA, INPUT + PAGE, PAGE):
-        pte = struct.unpack_from('<Q', ram, 0x4000 + addr // PAGE * 8)[0]
-        expected = addr | RW | 128 if addr == INPUT else addr | RW if addr < ARENA + length else 0
-        if pte != expected:
-            raise ValueError(f'{addr:#x}: allocator PTE {pte:#x}, expected {expected:#x}')
-    if ram[RODATA:RODATA + size] != elf[offset:offset + size]:
-        raise ValueError('constants differ from linked image')
-    for addr in [STACK_GUARD, 0x101000, *range(RODATA, USER_BASE, PAGE)]:
-        pte = struct.unpack_from('<Q', ram, 0x4000 + addr // PAGE * 8)[0]
-        # EL1 read-only, PXN + UXN. Leave guards and unused tail unmapped.
-        expected = addr | (3 << 53) | 0x783 if RODATA <= addr < RODATA + size else 0
-        if pte != expected:
-            raise ValueError(f'{addr:#x}: PTE {pte:#x}, expected {expected:#x}')
 
-    limit = USER_BASE - RODATA
+    def check(offset, expected):
+        pte = struct.unpack_from('<Q', ram, offset)[0]
+        if pte != expected:
+            raise ValueError(f'{offset:#x}: PTE {pte:#x}, expected {expected:#x}')
+
+    check(0x3000 + (TEXT >> 21) * 8, TEXT_TABLE | 3)
+    check(0x4000 + TEXT_TABLE // PAGE * 8, TEXT_TABLE | RW | 128)
+    for addr in [STACK_GUARD, 0x101000, *range(INPUT_END, USER_BASE, PAGE)]:
+        check(0x4000 + addr // PAGE * 8, 0)
+    check(0x4000 + INPUT // PAGE * 8, INPUT | RW | 128)
+    rx = UXN | 0x783
+    gaps = {}
     with tempfile.TemporaryDirectory() as directory:
         bad = Path(directory) / 'bad.elf'
-        for target, start, capacity, length, label, wrong in [
-                (header, RODATA, limit, size, 'constants', 6),
-                (heap, ARENA, INPUT - ARENA, length, 'allocator', 4)]:
-            reject_invalid(elf, bad, user, target, start, capacity, length, label, wrong)
-    end = max(va + mem for kind, _, _, va, _, _, mem in segments.values() if kind == 1 and va < STACK_GUARD)
-    print(kernel, 'guard gap', STACK_GUARD - end, 'constants gap', limit - size)
+        for label, start, end, flags in [
+                ('bootstrap', BOOT, DATA, rx), ('data', DATA, RODATA, RW),
+                ('constants', RODATA, STACK_GUARD, RW | 128), ('allocator', ARENA, INPUT, RW),
+                ('text', TEXT, TEXT_END, rx)]:
+            target, = [i for i, seg in segments.items() if seg[0] == 1 and seg[3] == start]
+            _, _, src, _, _, size, _ = segments[target]
+            ipa = TEXT_IPA if start == TEXT else start
+            if ram[ipa:ipa + size] != elf[src:src + size]:
+                raise ValueError(f'{label} differs from linked image')
+            table = TEXT_TABLE if start == TEXT else 0x4000 + start // PAGE * 8
+            for off in range(0, end - start, PAGE):
+                check(table + off // PAGE * 8, (ipa + off) | flags if off < size else 0)
+            limit = PAGE if start == BOOT else end - start
+            reject_invalid(elf, bad, user, target, start, limit, size, label)
+            gaps[label] = limit - size
+    print(kernel, 'remaining bytes', gaps)
 
 
-def reject_invalid(elf, bad, user, header, start, limit, size, label, wrong):
+def reject_invalid(elf, bad, user, header, start, limit, size, label):
     for name, field, fmt, *values in [
-            ('missing', 0, 'I', 0), ('permissions', 4, 'I', wrong), ('executable', 4, 'I', 5),
+            ('missing', 0, 'I', 0), ('writable code', 4, 'I', 7),
+            ('permissions', 4, 'I', 6 if label in ('bootstrap', 'constants', 'text') else 5),
             ('truncated', 8, 'Q', len(elf)), ('underflow', 16, 'Q', start - PAGE),
             ('zero fill', 40, 'Q', size + 1), ('overflow', 32, 'QQ', limit + 1, limit + 1)]:
         data = bytearray(elf)

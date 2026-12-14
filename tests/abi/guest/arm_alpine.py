@@ -11,9 +11,11 @@ import subprocess
 import tarfile
 import tempfile
 
+from arm import RAM, TEXT, TEXT_IPA
+
 INTERP = '/lib/ld-musl-aarch64.so.1'
 MIB = 1 << 20
-MAX_VOLUME = 128 * MIB
+MAX_VOLUME = 192 * MIB
 ENV = {'HOME': '/', 'PATH': '/bin:/usr/bin', 'PWD': '/', 'LABEL': 'trames'}
 CASES = [
     ('args', ['/bin/sh', '-c', 'echo "$LABEL $0 $# $1 $2 $((6*7))"; exit 37',
@@ -93,7 +95,7 @@ def native(temp, binaries):
 
 def bundle(image, volume, argv, stdin, environ=ENV):
     ram = bytearray(image.read_bytes())
-    if len(ram) != 4 * MIB:
+    if len(ram) != RAM:
         raise ValueError('expected ARM boot template')
     ram[0x11f000:0x170000] = bytes(0x51000)
     # Private EL1 cache and fixed storage transfer windows. Static ELF
@@ -172,11 +174,19 @@ def check_archive_grants(runner, path, image, volume):
             continue
         ram = bundle(image, volume.ljust(size, b'\0'), ['/bin/sh', '-c', 'exit 37'], b'')
         run(runner, path, ram, b'', 0x4d350025)
-        struct.pack_into('<Q', ram, 0x11f050, len(ram) - 4 * MIB + 1)
+        struct.pack_into('<Q', ram, 0x11f050, len(ram) - RAM + 1)
         if run(runner, path, ram, b'', 0xe011)[0]:
             raise ValueError('entered userspace past the provider grant')
-        print('archive grant', size, len(ram) - 4 * MIB, flush=True)
-    for size in (12 * MIB, 15 * MIB, 4 * MIB + MAX_VOLUME + 2 * MIB):
+        print('archive grant', size, len(ram) - RAM, flush=True)
+    # A pre-extension template with enough trailing archive bytes to
+    # satisfy the new minimum size must still fail before entering EL1.
+    old = bundle(image, volume.ljust(12 * MIB, b'\0'), ['/bin/sh'], b'')
+    struct.pack_into('<Q', old, 0x3000 + (TEXT >> 21) * 8, 0)
+    del old[TEXT_IPA:RAM]
+    path.write_bytes(old)
+    if subprocess.run([runner, path, '--exec'], capture_output=True, timeout=8).returncode != 2:
+        raise ValueError('accepted old kernel layout')
+    for size in (RAM + 8 * MIB, RAM + 11 * MIB, RAM + MAX_VOLUME + 2 * MIB):
         with path.open('wb') as f:
             f.truncate(size)
         result = subprocess.run([runner, path, '--exec'], capture_output=True, timeout=8)
@@ -206,12 +216,12 @@ def guest(runner, temp, image, binaries, offsets, volume):
     check_boundary(runner, path, image, volume)
     # Invalid metadata must terminate before the first EL0 call.
     bad = [
-        ('oversize', 0x11f050, '<Q', len(ram) - 4 * MIB + 1, 0xe011),
-        ('bad checksum', 4 * MIB, 'B', 0, 0xe01a),
+        ('oversize', 0x11f050, '<Q', len(ram) - RAM + 1, 0xe011),
+        ('bad checksum', RAM, 'B', 0, 0xe01a),
         ('truncated volume', 0x11f050, '<Q', 1030, 0xe01a),
         ('missing executable', 0x121001, 'B', 0, 0xe013),
-        ('wrong interpreter', 4 * MIB + offsets[0] + binaries[0].index(INTERP.encode()) + 1, 'B', 88, 0xe013),
-        ('wrong machine', 4 * MIB + offsets[1] + 18, '<H', 62, 0xe012),
+        ('wrong interpreter', RAM + offsets[0] + binaries[0].index(INTERP.encode()) + 1, 'B', 88, 0xe013),
+        ('wrong machine', RAM + offsets[1] + 18, '<H', 62, 0xe012),
         ('missing string', 0x11f058, '<Q', len(argv) + 1, 0xe018),
         ('oversize input', 0x11f090, '<Q', 65537, 0xe019),
     ]
@@ -219,7 +229,7 @@ def guest(runner, temp, image, binaries, offsets, volume):
     count = struct.unpack_from('<H', binaries[0], 56)[0]
     load = next(i for i in range(phoff, phoff + count * 56, 56)
                 if struct.unpack_from('<I', binaries[0], i)[0] == 1)
-    bad.append(('writable code', 4 * MIB + offsets[0] + load + 4, '<I', 7, 0xe015))
+    bad.append(('writable code', RAM + offsets[0] + load + 4, '<I', 7, 0xe015))
     for name, offset, fmt, value, code in bad:
         altered = ram.copy()
         struct.pack_into(fmt, altered, offset, value)
@@ -236,7 +246,7 @@ def guest(runner, temp, image, binaries, offsets, volume):
     ]
     for name, offset, field, width, value, code in headers:
         altered = shell.copy()
-        start = 4 * MIB + offset
+        start = RAM + offset
         header = memoryview(altered)[start:start+512]
         header[field:field+width] = value.ljust(width, b'\0')
         header[148:156] = b' ' * 8

@@ -9,6 +9,8 @@ import struct
 import subprocess
 import tempfile
 
+from arm import RAM, TEXT
+
 MESSAGE = b'Trames init\n'
 TOKEN = b'M5armEL0' + struct.pack('<II', 0, 4096)
 # ESR exception class, fault status code and FAR.
@@ -21,9 +23,12 @@ DENIED = {
     7: (0x24, 15, 0x1b0000),  # EL1 zero segment read
     8: (0x24, 15, 0x1b0000),  # EL1 zero segment write
     9: (0x24, 7, 0xef000),    # first EL1 stack guard
-    10: (0x24, 15, 0x170000),  # EL1 constants read
-    11: (0x24, 15, 0x170000),  # EL1 constants write
-    12: (0x20, 15, 0x170000),  # EL1 constants execute
+    10: (0x24, 15, 0x90000),  # EL1 constants read
+    11: (0x24, 15, 0x90000),  # EL1 constants write
+    12: (0x20, 15, 0x90000),  # EL1 constants execute
+    13: (0x24, 15, TEXT),      # EL1 text read
+    14: (0x24, 15, TEXT),      # EL1 text write
+    15: (0x20, 15, TEXT),      # EL1 text execute
 }
 
 
@@ -55,8 +60,8 @@ def run(runner, image, selector=0, negative=False):
                 for offset in (1, 2)]
     elif selector:
         if (code != 0xbad2 or (esr >> 26, esr & 63, far) != DENIED[selector]
-                or bool(esr & 64) != (selector in (5, 8, 11)) or output
-                or not (pc == far if selector in (4, 12) else 0x180000 <= pc < 0x181000)):
+                or bool(esr & 64) != (selector in (5, 8, 11, 14)) or output
+                or not (pc == far if selector in (4, 12, 15) else 0x180000 <= pc < 0x181000)):
             raise ValueError(f'bad denial {selector}: {out}')
     elif (code, count, faults, output, esr, pc, far) != (0x4d350025, calls + 11, 7, MESSAGE, 0, 0, 0):
         raise ValueError(f'bad user result: {out}')
@@ -66,7 +71,7 @@ def run(runner, image, selector=0, negative=False):
 def threads(runner, image, path, negative=False, pause=False):
     token = b'M5thread' + struct.pack('<III', 8, 4, 0)
     data = bytearray(image.with_name('threads.ram').read_bytes())
-    if len(data) != 4 << 20 or data.count(token) != 1:
+    if len(data) != RAM or data.count(token) != 1:
         raise ValueError('bad thread image')
     offset = data.index(token) + 8
     cases = [(1, 4, 1), (1, 4, 3)] if negative else [(1, 0, 1), (8, 4, 1), (1024, 2, 1),
@@ -420,7 +425,7 @@ def exercise(args, directory):
     runner = args.runner.resolve()
     images = [args.integer, args.simd, args.clobber, args.negative]
     data = [path.read_bytes() for path in images]
-    if (any(len(b) != 4 << 20 or b.count(TOKEN) != 1 for b in data)
+    if (any(len(b) != RAM or b.count(TOKEN) != 1 for b in data)
             or len({b[0x11f000:0x170000] for b in data}) != 1):
         raise ValueError('different boot inputs')
     thread_inputs = [p.with_name('threads.ram').read_bytes()[0x11f000:0x170000] for p in images]

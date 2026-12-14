@@ -1,22 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Sorted, immutable archive with optional mutable object grants.
 //! The mutable file cache is separate from static archive references.
-use alloc::vec::Vec;
+use alloc::{borrow::Cow, vec::Vec};
 use trames_kernel::files::{
     open::{validate_path, Resolve, MAX_PATH},
     permission::Inode,
 };
 
 const MAX: usize = 1024;
+const USTAR_PATH: usize = 155 + 1 + 100;
 pub const NULL: u32 = 0o020000;
 pub const DIR: u32 = 0o040000;
 pub const FILE: u32 = 0o100000;
 pub const SOCK: u32 = 0o140000;
 pub const LINK: u32 = 0o120000;
 
+pub type Node<'a> = NamedNode<&'a [u8]>;
+type ArchiveNode = NamedNode<Cow<'static, [u8]>>;
+
 #[derive(Clone, Copy)]
-pub struct Node<'a> {
-    pub name: &'a [u8],
+pub struct NamedNode<N> {
+    pub name: N,
     pub data: &'static [u8],
     pub mode: u32,
     pub uid: u32,
@@ -24,10 +28,22 @@ pub struct Node<'a> {
     pub time: u64,
 }
 
-impl Node<'_> {
-    pub fn kind(self) -> u32 {
+impl<N> NamedNode<N> {
+    fn with_name<T>(&self, name: T) -> NamedNode<T> {
+        NamedNode {
+            name,
+            data: self.data,
+            mode: self.mode,
+            uid: self.uid,
+            gid: self.gid,
+            time: self.time,
+        }
+    }
+    pub fn kind(&self) -> u32 {
         self.mode & 0o170000
     }
+}
+impl Node<'_> {
     pub fn inode(self) -> Inode {
         Inode {
             uid: self.uid,
@@ -49,12 +65,7 @@ pub(crate) use ramfs::Retired;
 #[path = "store.rs"]
 mod store;
 pub use store::{xattr_reply, Attribute, Edit, Entry, BLOCK_SIZE};
-pub struct Root(
-    Vec<Node<'static>>,
-    Option<store::Volume>,
-    u64,
-    mounts::Mounts,
-);
+pub struct Root(Vec<ArchiveNode>, Option<store::Volume>, u64, mounts::Mounts);
 
 fn field(bytes: &[u8]) -> &[u8] {
     bytes.split(|&b| b == 0).next().unwrap()
@@ -79,10 +90,10 @@ fn octal(bytes: &[u8]) -> Option<u64> {
 }
 
 impl Root {
-    // Restricted ustar/GNU short-name input. Fail the entire mount on
+    // Restricted ustar or GNU short-name input. Fail the entire mount on
     // unsupported records, collisions or a missing parent directory.
     pub fn mount(mut bytes: &'static [u8]) -> Option<Self> {
-        const _: () = assert!(size_of::<Node>() * MAX <= 65536);
+        const _: () = assert!(size_of::<ArchiveNode>() * MAX <= 65536);
         let archive = bytes.len() as u64;
         let mut nodes = Vec::with_capacity(MAX);
         loop {
@@ -99,11 +110,7 @@ impl Root {
                 .map(|&b| u64::from(b))
                 .sum::<u64>()
                 + 8 * 32;
-            if sum != octal(&h[148..156])?
-                || &h[257..262] != b"ustar"
-                || h[345] != 0
-                || nodes.len() == MAX
-            {
+            if sum != octal(&h[148..156])? || &h[257..262] != b"ustar" || nodes.len() == MAX {
                 return None;
             }
             let kind = match h[156] {
@@ -112,14 +119,33 @@ impl Root {
                 b'5' => DIR,
                 _ => return None,
             };
-            let name = field(&h[..100]).strip_prefix(b".")?;
-            let name = if kind == DIR && name != b"/" {
-                name.strip_suffix(b"/").unwrap_or(name)
+            let leaf = field(&h[..100]);
+            let prefix = field(&h[345..500]);
+            // Only POSIX ustar uses the prefix as part of the path.
+            // Borrow ordinary names. Root owns and releases only joins.
+            let name = if prefix.is_empty() {
+                let path = leaf.strip_prefix(b".")?;
+                Cow::Borrowed(if kind == DIR && path != b"/" {
+                    path.strip_suffix(b"/").unwrap_or(path)
+                } else {
+                    path
+                })
             } else {
-                name
+                if h[262] != 0 || &h[263..265] != b"00" || leaf.is_empty() {
+                    return None;
+                }
+                let prefix = prefix.strip_prefix(b".")?;
+                let mut path = Vec::with_capacity(prefix.len() + 1 + leaf.len());
+                path.extend_from_slice(prefix);
+                path.push(b'/');
+                path.extend_from_slice(leaf);
+                if kind == DIR && path.ends_with(b"/") {
+                    path.pop();
+                }
+                Cow::Owned(path)
             };
             if !name.starts_with(b"/")
-                || name != b"/"
+                || name.as_ref() != b"/"
                     && name[1..]
                         .split(|&b| b == b'/')
                         .any(|p| matches!(p, b"" | b"." | b".."))
@@ -138,7 +164,7 @@ impl Root {
             if kind == LINK && data.is_empty() {
                 return None;
             }
-            nodes.push(Node {
+            nodes.push(ArchiveNode {
                 name,
                 data,
                 mode: kind | (octal(&h[100..108])? as u32 & 0o7777),
@@ -150,9 +176,13 @@ impl Root {
         }
         // Reserve the null device in the Guest namespace. Archive
         // entries must never redirect a shell's implicit background I/O.
-        if nodes.len() < MAX && nodes.iter().any(|n| n.name == b"/dev" && n.kind() == DIR) {
-            nodes.push(Node {
-                name: b"/dev/null",
+        if nodes.len() < MAX
+            && nodes
+                .iter()
+                .any(|n| n.name.as_ref() == b"/dev" && n.kind() == DIR)
+        {
+            nodes.push(ArchiveNode {
+                name: Cow::Borrowed(b"/dev/null"),
                 data: &[],
                 mode: NULL | 0o666,
                 uid: 0,
@@ -162,9 +192,9 @@ impl Root {
         }
         // The dynamic ARM profile resolves numeric fdinfo leaves from
         // the active table. Mount its directories before assigning IDs.
-        let builtin_proc = !nodes
-            .iter()
-            .any(|n| n.name.starts_with(b"/proc/") || n.name == b"/proc" && n.kind() != DIR);
+        let builtin_proc = !nodes.iter().any(|n| {
+            n.name.starts_with(b"/proc/") || n.name.as_ref() == b"/proc" && n.kind() != DIR
+        });
         if builtin_proc {
             for &node in mounts::PROC {
                 if nodes.iter().any(|n| n.name == node.name) {
@@ -173,11 +203,11 @@ impl Root {
                 if nodes.len() == MAX {
                     return None;
                 }
-                nodes.push(node);
+                nodes.push(node.with_name(Cow::Borrowed(node.name)));
             }
         }
-        nodes.sort_unstable_by_key(|n| n.name);
-        if nodes.first()?.name != b"/"
+        nodes.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        if nodes.first()?.name.as_ref() != b"/"
             || nodes[0].kind() != DIR
             || nodes.windows(2).any(|w| w[0].name == w[1].name)
         {
@@ -185,7 +215,7 @@ impl Root {
         }
         let root = Self(nodes, None, archive, mounts::Mounts::new(builtin_proc));
         for node in &root.0[1..] {
-            let parent = root.find(parent(node.name)).ok()?;
+            let parent = root.find(parent(&node.name)).ok()?;
             if root.node(parent).kind() != DIR {
                 return None;
             }
@@ -209,12 +239,12 @@ impl Root {
         }
         let id = self
             .0
-            .binary_search_by_key(&b"/dev/tty".as_slice(), |n| n.name)
+            .binary_search_by(|n| n.name.as_ref().cmp(b"/dev/tty"))
             .err()?;
         self.0.insert(
             id,
-            Node {
-                name: b"/dev/tty",
+            ArchiveNode {
+                name: Cow::Borrowed(b"/dev/tty"),
                 data: &[],
                 mode: NULL | 0o666,
                 uid: 0,
@@ -233,11 +263,11 @@ impl Root {
         if id >= MAX {
             return self.mounted(id).unwrap().node(self, id);
         }
-        self.0[id]
+        self.0[id].with_name(&self.0[id].name)
     }
     fn find(&self, name: &[u8]) -> Result<usize, u32> {
         self.0
-            .binary_search_by_key(&name, |n| n.name)
+            .binary_search_by(|n| n.name.as_ref().cmp(name))
             .map_err(|_| 2)
     }
 
@@ -253,7 +283,6 @@ impl Root {
         self.find(parent(self.node(dir).name))
     }
     pub fn directory_path(&self, mut dir: usize) -> Result<alloc::borrow::Cow<'_, [u8]>, u32> {
-        use alloc::borrow::Cow;
         if let Some(v) = &self.1 {
             if dir >= v.base {
                 let mut names = Vec::new();
@@ -290,7 +319,7 @@ impl Root {
                 return v.child(dir, part);
             }
         }
-        let mut name = [0; 100];
+        let mut name = [0; USTAR_PATH];
         let base = if dir == 0 {
             &[][..]
         } else {

@@ -34,6 +34,7 @@ static void stop_peer(int sig) {
 #endif
 
 enum { POOL_BASE = 2 << 20, RANGE = 64 * 4096, SLOTS = 8 };
+_Static_assert(POOL_BASE + RANGE * SLOTS == TEXT_IPA, "loan pool overlaps EL1");
 static unsigned char *base;
 static void *loans[SLOTS];
 
@@ -207,6 +208,8 @@ static uint32_t run_pair(unsigned char *ram, uint64_t *elapsed) {
     CHECK(hv_vm_create(NULL));
     create_gic();
     CHECK(hv_vm_map(ram, 0, initial, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+    if (elastic) CHECK(hv_vm_map(ram + TEXT_IPA, TEXT_IPA, TEXT_BYTES,
+                                HV_MEMORY_READ | HV_MEMORY_EXEC));
 #else
     struct sigaction action = { .sa_handler = stop_peer };
     sigemptyset(&action.sa_mask);
@@ -221,6 +224,13 @@ static uint32_t run_pair(unsigned char *ram, uint64_t *elapsed) {
         .memory_size = initial, .userspace_addr = (uintptr_t)ram,
     };
     CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
+    if (elastic) {
+        struct kvm_userspace_memory_region text = {
+            .slot = SLOTS, .guest_phys_addr = TEXT_IPA, .memory_size = TEXT_BYTES,
+            .userspace_addr = (uintptr_t)(ram + TEXT_IPA),
+        };
+        CALL(vm, KVM_SET_USER_MEMORY_REGION, &text);
+    }
     int size = CALL(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
     for (unsigned i = 0; i < 2; ++i) {
         int cpu = CALL(vm, KVM_CREATE_VCPU, i);

@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Fixed ELF layout, private lazy faults and supervisor isolation."""
 import argparse
+import io
 from pathlib import Path
 import struct
 import subprocess
+import tarfile
 import tempfile
 
+from arm import RAM, TEXT
 from arm_debian import LD, bundle, run, userspace
 
 
@@ -46,20 +49,36 @@ def main():
             if result.stdout or result.stderr:
                 raise ValueError(result)
             print('native faults', flush=True)
+        directory = 'usr/bin/' + 'a' * 94
         files = {'usr/bin/probe': probe, 'usr/bin/low': misplaced(probe, 0x200000),
-                 'usr/bin/high': misplaced(probe, 272 << 20)}
-        volume = userspace(args.root, (), (LD, 'libc.so.6'), files)
+                 'usr/bin/high': misplaced(probe, 704 << 20), 'usr/bin/text': misplaced(probe, TEXT),
+                 directory + '/probe': probe}
+        volume = userspace(args.root, (), (LD, 'libc.so.6'), files, directories=[directory])
         for image in args.images:
             print(image, flush=True)
-            for name in ('faults', 'guard', 'low', 'high'):
-                reject = name in ('low', 'high')
-                argv = ['/bin/' + (name if reject else 'probe'), name]
+            for name in ('faults', 'guard', 'low', 'high', 'text', 'long'):
+                reject = name in ('low', 'high', 'text')
+                path = '/' + directory + '/probe' if name == 'long' else '/bin/' + (name if reject else 'probe')
+                argv = [path, 'guard' if name == 'long' else name]
                 ram = bundle(image, volume, argv, b'')
                 report = run(args.runner, folder / 'boot.ram', ram, b'',
                              0xe014 if reject else 0x4d350000)
                 if reject and any(report[:2]):
                     raise ValueError(f'entered EL0 for {name}')
                 print(name, *report, flush=True)
+            # A normalizing parser would accept this as a distinct file
+            # under /usr/bin. A traversal must instead fail the mount.
+            with tarfile.open(fileobj=io.BytesIO(volume)) as archive:
+                start = RAM + archive.getmember('./' + directory + '/probe').offset
+            header = memoryview(ram)[start:start + 512]
+            if not header[345]:
+                raise ValueError('expected split ustar path')
+            header[:100] = b'other'.ljust(100, b'\0')
+            header[345:500] = b'./usr/bin/../bin'.ljust(155, b'\0')
+            header[148:156] = b' ' * 8
+            header[148:156] = f'{sum(header):06o}\0 '.encode()
+            run(args.runner, folder / 'boot.ram', ram, b'', 0xe01a)
+            print('rejected prefix traversal', flush=True)
 
 
 if __name__ == '__main__':

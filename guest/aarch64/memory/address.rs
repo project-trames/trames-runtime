@@ -27,7 +27,11 @@ const FIRST: u64 = 1 << 30;
 const EXEC: u64 = 2 << 30;
 const BLOCK: u64 = 2 << 20;
 const ENTRIES: usize = (SIZE / PAGE_SIZE) as usize;
-const ARCHIVE: usize = 272 << 20;
+// The linked kernel occupies a separate L2 slot just above the ELF window.
+const KERNEL_TEXT: u64 = 260 << 20;
+// The immutable archive follows the distributor and redistributors.
+const ARCHIVE: usize = 704 << 20;
+const ARCHIVE_MAX: usize = 192 << 20;
 const TABLES: u64 = 400 << 20;
 const METADATA: u64 = 402 << 20;
 const STACKS: u64 = 412 << 20;
@@ -54,7 +58,7 @@ pub(crate) fn archive_window() -> core::ops::Range<usize> {
     if grant != sparse::GRANT
         || !extended_heap()
         || scratch_enabled() != backing::enabled()
-        || !(10 << 20..=128 << 20).contains(&bytes)
+        || !(10 << 20..=ARCHIVE_MAX).contains(&bytes)
         || !bytes.is_multiple_of(BLOCK as usize)
     {
         crate::finish(0xe011)
@@ -64,12 +68,14 @@ pub(crate) fn archive_window() -> core::ops::Range<usize> {
 const STACK: u64 = 0x1d2000;
 pub const STACK_SIZE: usize = 0x1f0000 - STACK as usize;
 const _: () = assert!(
-    BASE + SIZE <= ARCHIVE as u64
-        && ARCHIVE as u64 + (128 << 20) <= TABLES
+    BASE + SIZE <= KERNEL_TEXT
+        && KERNEL_TEXT + BLOCK <= TABLES
         && TABLES + BANKS as u64 * ENTRIES as u64 * 8 <= METADATA
         && METADATA + BANKS as u64 * size_of::<pages::Map>() as u64 <= STACKS
         && STACKS as usize + BANKS * STACK_SIZE <= HEAP
         && EXTENDED_END <= crate::ENDPOINT
+        && crate::irq::REDIST + BLOCK as usize <= ARCHIVE
+        && (ARCHIVE + ARCHIVE_MAX) as u64 <= backing::BASE
         && backing::END <= FIRST
         && BANKS as u64 * SIZE == 1 << 30
 );

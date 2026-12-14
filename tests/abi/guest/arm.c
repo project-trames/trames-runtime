@@ -27,8 +27,9 @@
 #include <sys/ioctl.h>
 #endif
 
-enum { RAM = 4 << 20, ENDPOINT = 6 << 20, VOLUME = 272 << 20, CAPACITY = 10 << 20,
-       MAX_VOLUME = 128 << 20, BLOCK_BYTES = 2 << 20 };
+enum { TEXT_IPA = 4 << 20, TEXT_VA = 260 << 20, TEXT_BYTES = 2 << 20,
+       RAM = TEXT_IPA + TEXT_BYTES, ENDPOINT = 6 << 20, VOLUME = 704 << 20, CAPACITY = 10 << 20,
+       MAX_VOLUME = 192 << 20, BLOCK_BYTES = 2 << 20 };
 static size_t volume_bytes = CAPACITY;
 
 // Optional diagnostics for a frozen PID 1. The single-vCPU launch leaves
@@ -64,7 +65,8 @@ enum { CHILD_BASE = 400 << 20, CHILD_BYTES = 110 << 20,
        // Sparse data for Guest-owned clean file pages. The first 2 MiB
        // holds EL1 metadata and is never exposed through an EL0 PTE.
        FILE_BASE = 896 << 20, FILE_BYTES = 128 << 20 };
-_Static_assert(VOLUME + MAX_VOLUME <= CHILD_BASE && CHILD_BASE + CHILD_BYTES <= FILE_BASE &&
+_Static_assert(RAM <= ENDPOINT && TEXT_VA + TEXT_BYTES <= CHILD_BASE &&
+               CHILD_BASE + CHILD_BYTES <= VOLUME && VOLUME + MAX_VOLUME <= FILE_BASE &&
                FILE_BASE + FILE_BYTES <= USER_BASE && (uint64_t)USER_BASE + USER_BYTES <= EXEC_BASE &&
                (uint64_t)EXEC_BASE + EXEC_BYTES <= SPARSE_BASE &&
                (uint64_t)SPARSE_BASE + SPARSE_BYTES <= (UINT64_C(1) << 32),
@@ -221,7 +223,8 @@ static void paused(unsigned char *ram, uint64_t pc, uint64_t state) {
     unsigned el = (state >> 2) & 3;
     if (el > 1 || (pc & 3) ||
         (el == 0 && (pc < 0x180000 || pc >= 0x190000)) ||
-        (el == 1 && (pc < 0x10000 || pc >= 0xef000))) exit(2);
+        (el == 1 && (pc < 0x10000 || pc >= 0x11000) &&
+         (pc < TEXT_VA || pc >= TEXT_VA + TEXT_BYTES))) exit(2);
     ++stops[el];
     volatile uint64_t *report = (volatile uint64_t *)(ram + 0xa060);
     if (el && report[2] > report[3]) ++pending;
@@ -535,6 +538,9 @@ int main(int argc, char **argv) {
     if (ram == MAP_FAILED || fread(ram, 1, image_size, file) != image_size ||
         fgetc(file) != EOF || ferror(file)) return 2;
     fclose(file);
+    // An old boot image followed by a large volume can have a valid
+    // total length but lacks the dedicated kernel text translation.
+    if (*(uint64_t *)(ram + 0x3000 + TEXT_VA / BLOCK_BYTES * 8) != 0xc003) return 2;
     if (!restoring) *(uint64_t *)(ram + 0x11f048) = launch;
     if (launch) {
         *(uint64_t *)(ram + 0x11f098) = tty;

@@ -10,7 +10,7 @@ int main(int argc,char **argv){
     check(argc==2 && (word)main>=0x400000 && (word)main<0x600000);
     if(argv[1][0]=='g'){
         // These EL1-only VAs must never become valid user buffers.
-        const word protected[]={272,400,412,512,640,672,896,1024,2048};
+        const word protected[]={260,272,400,412,512,640,672,704,896,1024,2048,3072};
         for(unsigned i=0;i<sizeof(protected)/sizeof(word);i++){
             word at=protected[i]<<20;
             check(call(179,at,0,0)==-14);

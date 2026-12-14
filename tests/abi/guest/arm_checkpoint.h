@@ -2,7 +2,7 @@
 // Trusted, same-build snapshots for the two-CPU ARM fixture. Devices
 // have drained before freeze and are recreated from the loan manifest.
 #include <fcntl.h>
-#define ARM_SAVED UINT64_C(0x3150414e534d5241)
+#define ARM_SAVED UINT64_C(0x3250414e534d5241)
 #ifdef __APPLE__
 static uint64_t offset;
 #endif
@@ -80,7 +80,7 @@ static void load_checkpoint(void) {
         if (r[0] != 0x1840 + cpu || !r[2] || r[2] > header[2]) exit(2);
         cores[cpu].prior = *(uint32_t *)(base + 0xa104 + cpu * 512);
         if (damage && r[1]) {
-            if (r[3] < 0x10000 || r[3] >= 0xef000 || r[3] % 8) exit(2);
+            if (r[3] < 0x20000 || r[3] >= 0x90000 || r[3] % 8) exit(2);
             *(uint64_t *)(base + r[3]) ^= UINT64_C(1) << 60;
         }
     }

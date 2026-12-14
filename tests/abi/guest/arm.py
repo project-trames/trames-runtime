@@ -15,8 +15,12 @@ PAGE = 4096
 STACK_GUARD = 0xef000
 # Boot allocator metadata after the second downward-growing stack.
 ARENA, INPUT = 0x112000, 0x11f000
-# Private EL1 constants between the immutable boot input and the user image.
-RODATA, USER_BASE = 0x170000, 0x180000
+BOOT, DATA, RODATA = 0x10000, 0x20000, 0x90000
+INPUT_END, USER_BASE = 0x170000, 0x180000
+# VA above the dynamic ELF range. IPA immediately after the static loan pool.
+TEXT, TEXT_TABLE = 260 << 20, 0xc000
+TEXT_IPA, RAM = 4 << 20, 6 << 20
+TEXT_END = TEXT + RAM - TEXT_IPA
 # Private EL1 zero segment between the resident arena and EL0 sigreturn.
 BSS, BSS_END = 0x1b0000, 0x1d0000
 PXN = 1 << 53
@@ -25,7 +29,7 @@ RW = PXN | UXN | 0x703
 
 
 def pack(kernel, user):
-    ram = bytearray(4 << 20)
+    ram = bytearray(RAM)
 
     def put(offset, value):
         struct.pack_into('<Q', ram, offset, value)
@@ -37,6 +41,7 @@ def pack(kernel, user):
                 raise ValueError(f'overlapping page {addr:#x}')
             put(offset, addr | flags)
 
+    put(0x3000 + (TEXT >> 21) * 8, TEXT_TABLE | 3)
     put(0x1000, 0x2003)
     put(0x2000, 0x3003)
     put(0x3000, 0x4003)
@@ -50,10 +55,11 @@ def pack(kernel, user):
     pages(0x1000, 0x5000, RW)
     pages(0x6000, 0x8000, RW)
     pages(0xa000, 0xc000, RW)
+    pages(TEXT_TABLE, TEXT_TABLE + PAGE, RW | 128)
     for stack in (STACK_GUARD + PAGE, 0x102000):
         pages(stack, stack + 65536, RW)
         ram[stack:stack + 65536] = b'\xa5' * 65536
-    pages(INPUT, RODATA, RW | 128)
+    pages(INPUT, INPUT_END, RW | 128)
     pages(USER_BASE, 0x190000, RW)
     ram[USER_BASE:0x190000] = b'\xcc' * 65536
     # Resident boot arena payload in guest/common/arena.rs. EL1 RW, XN.
@@ -67,38 +73,30 @@ def pack(kernel, user):
     data = kernel.read_bytes()
     entry, ph = struct.unpack_from('<QQ', data, 24)
     stride, count = struct.unpack_from('<HH', data, 54)
-    if entry != 0x10000:
+    if entry != BOOT:
         raise ValueError('unexpected boot address')
-    allocator = constants = zero = False
+    # One PT_LOAD per region. Keep holes and both stack guards unmapped.
+    regions = {
+        BOOT: (BOOT + PAGE, 5), DATA: (RODATA, 6), RODATA: (STACK_GUARD, 4),
+        ARENA: (INPUT, 6), BSS: (BSS_END, 6), TEXT: (TEXT_END, 5),
+    }
     for i in range(count):
         kind, flags, off, va, _, size, mem = struct.unpack_from('<IIQQQQQ', data, ph + i * stride)
-        if kind != 1 or not mem:
+        if kind != 1:
             continue
-        if va == ARENA:
-            if (allocator or flags != 6 or size != mem or off + size > len(data)
-                    or va + mem > INPUT):
-                raise ValueError('unexpected EL1 allocator segment')
-            allocator = True
-        elif va == RODATA:
-            if (constants or flags != 4 or size != mem or off + size > len(data)
-                    or va + mem > USER_BASE):
-                raise ValueError('unexpected EL1 constants segment')
-            constants = True
-        elif va == BSS:
-            if zero or size or flags != 6 or va + mem > BSS_END:
-                raise ValueError('unexpected EL1 zero segment')
-            zero = True
-        elif not (0x10000 <= va < va + mem <= STACK_GUARD and size <= mem and
-                  off + size <= len(data) and flags in (5, 6)):
-            raise ValueError('unexpected kernel segment')
-        pages(va & -PAGE, va + mem, {4: RW | 128, 5: UXN | 0x783, 6: RW}[flags])
-        ram[va:va + size] = data[off:off + size]
-    if not allocator:
-        raise ValueError('missing EL1 allocator segment')
-    if not constants:
-        raise ValueError('missing EL1 constants segment')
-    if not zero:
-        raise ValueError('missing EL1 zero segment')
+        region = regions.pop(va, None)
+        if (not region or not mem or va + mem > region[0] or flags != region[1]
+                or size != (0 if va == BSS else mem) or off + size > len(data)):
+            raise ValueError(f'unexpected EL1 segment {va:#x}')
+        if va == TEXT:
+            for offset in range(0, mem, PAGE):
+                put(TEXT_TABLE + offset // PAGE * 8, (TEXT_IPA + offset) | UXN | 0x783)
+            ram[TEXT_IPA:TEXT_IPA + size] = data[off:off + size]
+        else:
+            pages(va, va + mem, {4: RW | 128, 5: UXN | 0x783, 6: RW}[flags])
+            ram[va:va + size] = data[off:off + size]
+    if regions:
+        raise ValueError(f'missing EL1 segments {sorted(regions)}')
     return ram
 
 
@@ -125,7 +123,9 @@ def build(simd, negative, clobber, pause):
     subprocess.run([*args, '-Cno-redzone=yes', f'-Clink-arg=--defsym=arm_stack_guard={STACK_GUARD}',
                     f'-Clink-arg=--defsym=arm_arena={ARENA}', f'-Clink-arg=--defsym=arm_input={INPUT}',
                     f'-Clink-arg=--defsym=arm_rodata={RODATA}',
-                    f'-Clink-arg=--defsym=arm_rodata_end={USER_BASE}',
+                    f'-Clink-arg=--defsym=arm_data={DATA}',
+                    f'-Clink-arg=--defsym=arm_text={TEXT}',
+                    f'-Clink-arg=--defsym=arm_text_end={TEXT_END}',
                     f'-Clink-arg=--defsym=arm_bss={BSS}', f'-Clink-arg=--defsym=arm_bss_end={BSS_END}',
                     '-Clink-arg=-Tguest/aarch64/kernel.ld',
                     src / 'main.rs', '-o', kernel], check=True)

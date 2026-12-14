@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use trames_kernel::placement::FAIR_QUANTUM_NS;
 
 const DIST: usize = 0x28000000;
-const REDIST: usize = 0x2a000000;
+pub(super) const REDIST: usize = 0x2a000000;
 const RECALL: u64 = 32;
 const STORE: u64 = 35;
 const TTY: u64 = 36;

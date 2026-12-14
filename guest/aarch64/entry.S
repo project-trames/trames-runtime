@@ -14,7 +14,7 @@ _start:
     cmp x19, #0
     csel x0, x0, x1, eq
     mov sp, x0
-    adr x0, vectors
+    adr x0, boot_vectors
     msr vbar_el1, x0
     mov x0, #0x300000
     msr cpacr_el1, x0
@@ -34,6 +34,23 @@ _start:
     mov x0, #0xd805
     movk x0, #0x34d4, lsl #16
     msr sctlr_el1, x0
+    isb
+    // Only this identity page is needed before the translated branch.
+    // Keep normal exception entry and Rust in the same branch range.
+    adrp x0, kernel_entry
+    add x0, x0, :lo12:kernel_entry
+    br x0
+.p2align 11
+boot_vectors:
+    .rept 16
+        b .
+        .balign 128
+    .endr
+
+.section .text.entry,"ax"
+kernel_entry:
+    adr x0, vectors
+    msr vbar_el1, x0
     isb
     bl init_irq
     cbnz x20, peer_entry

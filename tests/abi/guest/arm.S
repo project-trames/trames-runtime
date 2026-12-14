@@ -76,6 +76,12 @@ _start:
     b.eq constants_write
     cmp w21, #12
     b.eq constants_execute
+    cmp w21, #13
+    b.eq text_read
+    cmp w21, #14
+    b.eq text_write
+    cmp w21, #15
+    b.eq text_execute
     cmp w21, #4
     b.eq execute
     mov x0, x19
@@ -249,15 +255,25 @@ kernel_write:
     mov x19, #0x1b0000
     str xzr, [x19]
     b fail
+text_read:
+    mov x19, #0x10400000
+    b denied
+text_write:
+    mov x19, #0x10400000
+    str xzr, [x19]
+    b fail
+text_execute:
+    mov x19, #0x10400000
+    br x19
 constants_read:
-    mov x19, #0x170000
+    mov x19, #0x90000
     b denied
 constants_write:
-    mov x19, #0x170000
+    mov x19, #0x90000
     str xzr, [x19]
     b fail
 constants_execute:
-    mov x19, #0x170000
+    mov x19, #0x90000
     br x19
 stack_guard:
     mov x19, #0xef

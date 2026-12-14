@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Trace an isolated Linux code-server and pack its service boot image."""
+import argparse
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import subprocess
+import tarfile
+import tempfile
+import time
+from urllib.parse import urljoin
+
+from arm_code_server import CONFIG, ENV, PREFIX, bundle, opened, volume
+
+
+def arguments(root, address, config):
+    # No TCP listener. Both native sockets live inside the private temp tree.
+    return [f'{root}/lib/node', str(root), '--socket', str(address), '--disable-telemetry',
+            '--disable-update-check', '--auth', 'none', '--config', str(config)]
+
+
+def request(address, url):
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(10)
+        sock.connect(str(address))
+        sock.sendall(f'GET {url} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n'.encode())
+        with http.client.HTTPResponse(sock) as response:
+            response.begin()
+            if response.status != 200:
+                raise ValueError((url, response.status))
+            data = response.read()
+            print('native', url, response.status, len(data), flush=True)
+            return data
+
+
+def check(address):
+    health = json.loads(request(address, '/healthz'))
+    if health.get('status') not in ('alive', 'expired') or 'lastHeartbeat' not in health:
+        raise ValueError(health)
+    html = request(address, '/')
+    match = re.search(rb'src="([a-zA-Z0-9._/-]+/workbench\.js)"', html)
+    if not match:
+        raise ValueError(('no workbench script', html[-340:]))
+    script = request(address, urljoin('/', match[1].decode()))
+    if len(script) < 1024 * 1024 or script.lstrip().startswith(b'<'):
+        raise ValueError('invalid workbench script')
+    if json.loads(request(address, '/manifest.json')).get('name') != 'code-server':
+        raise ValueError('invalid web manifest')
+
+
+def trace(package, folder):
+    with tarfile.open(package) as archive:
+        archive.extractall(folder, filter='data')
+    root, = folder.iterdir()
+    config = folder / 'config.yaml'
+    config.write_bytes(CONFIG)
+    address = folder / 'editor.sock'
+    log = folder / 'server.log'
+    command = ['strace', '-ff', '-s', '512', '-e', 'trace=openat', '-o', folder / 'opens',
+               *arguments(root, address, config)]
+    env = dict(ENV, HOME=str(folder), PWD=str(folder), TMPDIR=str(folder))
+    with log.open('w') as out:
+        child = subprocess.Popen(command, cwd=folder, env=env, start_new_session=True,
+                                 stdout=out, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 20
+            while not address.is_socket() or 'HTTP server listening' not in log.read_text():
+                if child.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError(log.read_text())
+                time.sleep(0.05)
+            check(address)
+        finally:
+            # Stop the whole isolated server tree, including the wrapper.
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+                child.wait(timeout=3)
+            except ProcessLookupError:
+                child.wait()
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+    paths = opened(root, folder)
+    if not any(p.endswith('/workbench.js') for p in paths):
+        raise ValueError('trace missed the workbench script')
+    return paths
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--native', action='store_true', help='trace trusted package on arm64 Linux')
+    parser.add_argument('package', type=Path)
+    parser.add_argument('manifest', type=Path)
+    parser.add_argument('root', type=Path)
+    parser.add_argument('image', type=Path)
+    parser.add_argument('output', type=Path, help='new image for the Guest --store runner')
+    args = parser.parse_args()
+    if args.native:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = trace(args.package, Path(tmp).resolve())
+        args.manifest.write_text(''.join(f'{p}\n' for p in sorted(paths)))
+        print('traced files', len(paths), flush=True)
+    data = volume(args.package, args.manifest, args.root)
+    argv = arguments('/' + PREFIX, '/tmp/editor.sock', '/etc/config.yaml')
+    ram = bundle(args.image, data, argv, b'', dict(ENV, HOME='/tmp', TMPDIR='/tmp'))
+    with args.output.open('xb') as output:
+        output.write(ram)
+    print('packed archive', len(data), 'boot image', len(ram), flush=True)
+
+
+if __name__ == '__main__':
+    main()
