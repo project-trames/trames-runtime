@@ -147,6 +147,22 @@ wait_ready:
     b.eq wait_ready
     b fail
 broadcast:
+    adr x9, config
+    ldr w9, [x9,#8]
+    cmp w9, #15
+    b.ne 2f
+    // All children have published readiness. Let any last runnable
+    // child enter FUTEX_WAIT_BITSET before requesting a checkpoint.
+    mov x8, #124
+    svc #0
+    mov x15, #0x1e0000
+    mov w9, #1
+    stlr w9, [x15]
+1:
+    ldar w9, [x15]
+    cmp w9, #2
+    b.ne 1b
+2:
     adr x0, gate
     mov w9, #1
     stlr w9, [x0]
@@ -189,7 +205,7 @@ join_all:
     adr x9, config
     ldr w9, [x9,#8]
     cmp w9, #14
-    b.eq recall_joined
+    b.hs recall_joined
     mov x0, x28
     mov x1, #65536
     mov x8, #215
@@ -553,9 +569,10 @@ recall_sparse:
     discard 65,383
     discard 449,63
     cmp w25, #14
-    b.ne 1f
+    b.lo 1f
     mov w23, #1
     mov w25, #8
+    csel w25, w25, wzr, eq
     b thread_test
 recall_joined:
     mov x15, #0x1e0000

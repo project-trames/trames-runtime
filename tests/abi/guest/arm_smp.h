@@ -6,6 +6,8 @@ struct worker {
     pthread_t thread;
     unsigned sleeps, kicks, grants, returns, denied;
     uint64_t held;
+    unsigned prior;
+    bool frozen;
 #ifdef __APPLE__
     hv_vcpu_t cpu;
     hv_vcpu_exit_t *stop;
@@ -42,7 +44,7 @@ static int provider;
 // replays, duplicate grants, unverifiable aliases and unowned returns.
 static void exchange(struct worker *w, uint32_t data) {
     unsigned slot = data >> 1 & 7, grow = data & 1;
-    unsigned seq = w->grants + w->returns + w->denied + 1;
+    unsigned seq = w->prior + w->grants + w->returns + w->denied + 1;
     if (!slot || (data >> 4) != seq || grow == !!loans[slot]) exit(2);
     uint32_t *reply = (uint32_t *)(base + 0xa100 + 512 * w->index);
     uint64_t *aliases = (uint64_t *)(base + 0xb000);
@@ -109,7 +111,12 @@ static void device(struct worker *w, uint64_t ipa, uint32_t data) {
         pthread_mutex_unlock(&gate);
         return;
     }
-    if (ipa == ENDPOINT) {
+    if (save_path && ipa == ENDPOINT + 24 && data == 0x1840 + me) {
+        w->frozen = true;
+        pthread_cond_broadcast(&bell);
+        while (!cores[peer].frozen && !atomic_load(&done))
+            pthread_cond_wait(&bell, &gate);
+    } else if (ipa == ENDPOINT) {
         status = data;
         atomic_store(&done, true);
         pthread_cond_broadcast(&bell);
@@ -136,6 +143,9 @@ static void device(struct worker *w, uint64_t ipa, uint32_t data) {
     pthread_mutex_unlock(&gate);
 }
 
+#include "arm_pressure.h"
+#include "arm_checkpoint.h"
+
 static void *execute(void *arg) {
     struct worker *w = arg;
 #ifdef __APPLE__
@@ -143,7 +153,8 @@ static void *execute(void *arg) {
     affinity(w->cpu, w->index);
     CHECK(hv_vcpu_set_reg(w->cpu, HV_REG_PC, 0x10000));
     CHECK(hv_vcpu_set_reg(w->cpu, HV_REG_CPSR, 0x3c5));
-    CHECK(hv_vcpu_set_reg(w->cpu, HV_REG_X0, w->index));
+    CHECK(hv_vcpu_set_reg(w->cpu, HV_REG_X0, w->index | (restoring ? 2 : 0)));
+    if (restoring) CHECK(hv_vcpu_set_vtimer_offset(w->cpu, offset));
 #else
     local_run = w->stop;
 #endif
@@ -152,7 +163,7 @@ static void *execute(void *arg) {
     pthread_cond_broadcast(&bell);
     while (online < 2) pthread_cond_wait(&bell, &gate);
     pthread_mutex_unlock(&gate);
-    while (!atomic_load(&done)) {
+    while (!atomic_load(&done) && !w->frozen) {
 #ifdef __APPLE__
         CHECK(hv_vcpu_run(w->cpu));
         if (atomic_load(&done)) break;
@@ -191,8 +202,6 @@ static void *execute(void *arg) {
     return NULL;
 }
 
-#include "arm_pressure.h"
-
 static uint32_t run_pair(unsigned char *ram, uint64_t *elapsed) {
     base = ram;
     size_t initial = elastic ? POOL_BASE + RANGE : RAM;
@@ -223,18 +232,21 @@ static uint32_t run_pair(unsigned char *ram, uint64_t *elapsed) {
         CALL(cpu, KVM_ARM_VCPU_INIT, &init);
         reg(cpu, KVM_REG_ARM_CORE_REG(regs.pc), 0x10000);
         reg(cpu, KVM_REG_ARM_CORE_REG(regs.pstate), 0x3c5);
-        reg(cpu, KVM_REG_ARM_CORE_REG(regs.regs[0]), i);
+        reg(cpu, KVM_REG_ARM_CORE_REG(regs.regs[0]), i | (restoring ? 2 : 0));
         cores[i].cpu = cpu;
         cores[i].stop = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, cpu, 0);
         if (cores[i].stop == MAP_FAILED) exit(2);
     }
     create_gic(vm);
 #endif
+    if (restoring) load_checkpoint();
     uint64_t begin = now();
     for (unsigned i = 0; i < 2; ++i) {
         cores[i].index = i;
         if (pthread_create(&cores[i].thread, NULL, execute, &cores[i])) exit(2);
     }
+    if (save_path) request_checkpoint();
+    if (restoring && !damage) await_expiry();
     if (recall) drive_pressure();
     for (unsigned i = 0; i < 2; ++i) {
         if (pthread_join(cores[i].thread, NULL)) exit(2);
@@ -268,9 +280,11 @@ static uint32_t run_pair(unsigned char *ram, uint64_t *elapsed) {
         unsigned live = 0;
         for (unsigned i = 1; i < SLOTS; ++i) {
             if (!loans[i]) continue;
+            if (save_path) memcpy(ram + POOL_BASE + RANGE * i, loans[i], RANGE);
             live |= 1u << i;
             if (munmap(loans[i], RANGE)) exit(2);
         }
+        if (save_path) save_checkpoint(live);
         printf("LOANS %u %u %u %u %u %u %u\n", live, cores[0].grants, cores[1].grants,
                cores[0].returns, cores[1].returns, cores[0].denied, cores[1].denied);
     }

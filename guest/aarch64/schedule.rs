@@ -78,6 +78,7 @@ pub enum Action {
     Slice,
     Park,
     Exit,
+    Freeze,
 }
 
 #[repr(C, align(16))]
@@ -329,9 +330,18 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut Vector
             return;
         }
     }
+    if action == Action::Freeze {
+        // The slot stays Active. No other CPU can select its saved
+        // frame, and the running thread is not counted as a transfer.
+        save(old, *frame, _image);
+        let slot = SLOTS[old.slot].0.borrow();
+        let lane = core::ptr::addr_of!(slot.fp.lanes[63]) as u64;
+        drop(slot);
+        freeze(old.tid, lane);
+    }
     irq::stop();
     let departure = match action {
-        Action::Return => unreachable!(),
+        Action::Return | Action::Freeze => unreachable!(),
         Action::Exit => {
             retire(old, frame.x[0]);
             None
@@ -346,8 +356,63 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut Vector
     }
 }
 
+// Freeze records are outside both kernel stacks. The host waits for
+// both stores, then discards the stacks and the whole virtual machine.
+fn checkpoint() -> *mut u64 {
+    (0xa500 + smp::cpu() * 64) as *mut u64
+}
+
+fn freeze(tid: u32, lane: u64) -> ! {
+    assert!(!smp::pin().disabled());
+    let cpu = smp::cpu();
+    // SAFETY: per-CPU supervisor records. The test runner uses the
+    // saved Q31 address for a corruption control only.
+    unsafe {
+        checkpoint().cast::<[u64; 4]>().write_volatile([
+            0x1840 + cpu as u64,
+            tid as u64,
+            irq::ticks(),
+            lane,
+        ]);
+        asm!("dsb sy", "str w0, [x1]", "2: b 2b", in("w0") 0x1840u32 + cpu as u32,
+             in("x1") 0x600018u64, options(noreturn, nostack));
+    }
+}
+
+pub fn freeze_idle() -> ! {
+    freeze(0, 0)
+}
+
 #[no_mangle]
-extern "C" fn enter_peer(frame: *mut Frame, image: *mut Vectors) {
+extern "C" fn enter_peer(frame: *mut Frame, image: *mut Vectors, restore: usize) {
+    if restore != 0 {
+        // SAFETY: this CPU owns the saved header and a fresh stack.
+        let (tag, tid, frozen) = unsafe {
+            let p = checkpoint();
+            (p.read(), p.add(1).read(), p.add(2).read())
+        };
+        assert!(tag == 0x1840 + smp::cpu() as u64 && irq::ticks() >= frozen);
+        irq::resume_clock();
+        if tid != 0 {
+            let task = active();
+            let mut owner = smp::lock(&QUEUE);
+            let run = owner.get_or_insert_with(Run::default);
+            assert!(
+                tid == u64::from(task.tid)
+                    && run.queue.state[task.slot] == (task.tid, State::Active)
+            );
+            // A competing task may have arrived while this CPU was
+            // frozen. Reconstruct pending SGIs from the ready queue.
+            let compete = run.queue.count != 0;
+            run.untimed[smp::cpu()] = !compete;
+            drop(owner);
+            if compete {
+                irq::competing();
+            }
+            return restore_task(task, None, frame, image, false);
+        }
+    }
+    // Idle resumes at selection, never on the saved EL1 stack.
     select(None, false, frame, image)
 }
 
@@ -411,6 +476,16 @@ fn select(
         drop(owner);
         smp::sleep();
     };
+    restore_task(task, result, frame, _image, true);
+}
+
+fn restore_task(
+    task: Key,
+    result: Option<u64>,
+    frame: *mut Frame,
+    _image: *mut Vectors,
+    transfer: bool,
+) {
     let mut slot = SLOTS[task.slot].0.borrow_mut();
     let (tid, mut next, source) = slot.saved.take().unwrap();
     assert!(task.tid == tid && next.state & 31 == 0);
@@ -431,7 +506,9 @@ fn select(
     if source != usize::MAX && source != smp::cpu() {
         record(6);
     }
-    record(1);
+    if transfer {
+        record(1);
+    }
     // SAFETY: selected task owns a complete image. Replace only the
     // return buffer in B. In A only integer code follows resume_fp.
     unsafe {

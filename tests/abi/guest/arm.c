@@ -17,6 +17,7 @@
 #ifdef __APPLE__
 #include <Hypervisor/Hypervisor.h>
 #include <libkern/OSCacheControl.h>
+#include <mach/mach_time.h>
 #else
 #include <fcntl.h>
 #include <linux/kvm.h>
@@ -35,6 +36,8 @@ static uint64_t now(void) {
 // an acknowledgement from a guest that may already have terminated.
 static bool inject, gic, elastic, refuse, revoke_grant;
 static bool recall, recall_idle, retain, delay_return;
+static const char *save_path;
+static bool restoring, damage;
 enum { DIST = 0x8000000, REDIST = 0xa000000 };
 static pthread_t timer_thread;
 static atomic_bool running;
@@ -255,12 +258,16 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
 #include "arm_smp.h"
 
 int main(int argc, char **argv) {
+    bool save_idle = argc == 4 && !strcmp(argv[2], "--save-idle");
+    if (save_idle || (argc == 4 && !strcmp(argv[2], "--save"))) save_path = argv[3];
+    damage = argc == 3 && !strcmp(argv[2], "--damage");
+    restoring = damage || (argc == 3 && !strcmp(argv[2], "--restore"));
     refuse = argc == 3 && !strcmp(argv[2], "--refuse");
     revoke_grant = argc == 3 && !strcmp(argv[2], "--revoke");
     delay_return = argc == 3 && !strcmp(argv[2], "--delay-return");
     recall_idle = delay_return || (argc == 3 && !strcmp(argv[2], "--recall-idle"));
     recall = recall_idle || (argc == 3 && !strcmp(argv[2], "--recall"));
-    retain = recall || (argc == 3 && !strcmp(argv[2], "--retain"));
+    retain = save_path || restoring || recall || (argc == 3 && !strcmp(argv[2], "--retain"));
     elastic = retain || refuse || revoke_grant || (argc == 3 && !strcmp(argv[2], "--elastic"));
     bool pair = elastic || (argc == 3 && (!strcmp(argv[2], "--smp") || !strcmp(argv[2], "--smp-gic")));
     gic = elastic || (argc == 3 && (!strcmp(argv[2], "--gic") || !strcmp(argv[2], "--smp-gic")));
@@ -273,12 +280,12 @@ int main(int argc, char **argv) {
     if (!file || ram == MAP_FAILED || fread(ram, 1, RAM, file) != RAM ||
         fgetc(file) != EOF || ferror(file)) return 2;
     fclose(file);
-    if (elastic) *(uint64_t *)(ram + 0x11f020) = 1;
-    if (retain) {
+    if (elastic && !restoring) *(uint64_t *)(ram + 0x11f020) = 1;
+    if (retain && !restoring) {
         *(uint64_t *)(ram + 0x11f028) = SLOTS - 1;
-        *(uint64_t *)(ram + 0x11f030) = recall_idle;
+        *(uint64_t *)(ram + 0x11f030) = recall_idle || save_idle;
     }
-    if (gic) *(uint64_t *)(ram + 0x11f018) = pair ? 2 : 1;
+    if (gic && !restoring) *(uint64_t *)(ram + 0x11f018) = pair ? 2 : 1;
     uint64_t ns;
     uint32_t result = pair ? run_pair(ram, &ns) : run(ram, &ns);
     if (gic) {

@@ -7,6 +7,7 @@ _start:
     msr daifset, #15
     // X0 is supplied by the vCPU creator. The kernel owns TPIDR_EL1.
     and x19, x0, #1
+    and x20, x0, #2 // fresh CPU returning to a quiescent image
     msr tpidr_el1, x19
     mov x0, #0x100000
     add x1, x0, #18, lsl #12
@@ -35,6 +36,7 @@ _start:
     msr sctlr_el1, x0
     isb
     bl init_irq
+    cbnz x20, peer_entry
     cbnz x19, peer_entry
     bl load_user
     msr elr_el1, x0
@@ -160,6 +162,7 @@ peer_entry:
     sub sp, sp, #528
 .endif
     mov x1, sp
+    mov x2, x20
     bl enter_peer
     mov x19, #0
     b .Lreturn_user

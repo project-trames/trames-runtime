@@ -21,22 +21,26 @@ static void check_timeout(uint64_t until) {
     usleep(100);
 }
 
-static void command(unsigned serial, unsigned keep, unsigned us, unsigned count) {
-    uint64_t word = (uint64_t)serial << 32 | (uint64_t)us << 8 | keep;
-    atomic_store_explicit(mailbox(0), word, memory_order_release);
+static void pulse(unsigned id) {
 #ifdef __APPLE__
     if (__builtin_available(macOS 15.0, *)) {
-        CHECK(hv_gic_set_spi(32, true));
-        CHECK(hv_gic_set_spi(32, false));
+        CHECK(hv_gic_set_spi(id, true));
+        CHECK(hv_gic_set_spi(id, false));
     } else exit(2);
 #else
     struct kvm_irq_level irq = {
-        .irq = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | 32u, .level = 1,
+        .irq = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | id, .level = 1,
     };
     CALL(provider, KVM_IRQ_LINE, &irq);
     irq.level = 0;
     CALL(provider, KVM_IRQ_LINE, &irq);
 #endif
+}
+
+static void command(unsigned serial, unsigned keep, unsigned us, unsigned count) {
+    uint64_t word = (uint64_t)serial << 32 | (uint64_t)us << 8 | keep;
+    atomic_store_explicit(mailbox(0), word, memory_order_release);
+    pulse(32);
     uint64_t until = now() + 1000000000;
     while (sample(3) >> 32 < count) check_timeout(until);
 }

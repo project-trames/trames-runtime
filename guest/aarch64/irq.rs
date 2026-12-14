@@ -65,6 +65,8 @@ extern "C" fn init_irq() {
     assert!(ticks != 0 && ticks <= i32::MAX as u64);
     // SAFETY: per-CPU clock values, immutable after this point.
     unsafe {
+        let previous = report(1).read();
+        assert!(previous == 0 || previous == hz);
         report(0).write(ticks);
         report(1).write(hz);
     }
@@ -77,11 +79,15 @@ extern "C" fn init_irq() {
             if (0x11f020 as *const u64).read() == 1 {
                 let target = (0x11f030 as *const u64).read();
                 assert!(target < n as u64);
-                write(DIST + 0x84, 1);
-                write(DIST + 0x420, 0x80808080);
-                write(DIST + 0xc08, 2);
+                // SPI 32 carries recalls, 33 and 34 request a safe
+                // checkpoint on each CPU. Give the latter lower priority.
+                write(DIST + 0x84, 7);
+                write(DIST + 0x420, 0x80a0a080);
+                write(DIST + 0xc08, 0x2a);
                 ((DIST + 0x6100) as *mut u64).write_volatile(target);
-                write(DIST + 0x104, 1);
+                ((DIST + 0x6108) as *mut u64).write_volatile(0);
+                ((DIST + 0x6110) as *mut u64).write_volatile(1);
+                write(DIST + 0x104, 7);
                 wait_clear(DIST, 1 << 31);
             }
         }
@@ -217,6 +223,10 @@ pub fn notify() {
 }
 
 pub fn sleep() {
+    wait(true);
+}
+
+fn wait(idle: bool) {
     assert!(pair() && !smp::pin().disabled());
     stop();
     record(7);
@@ -224,7 +234,10 @@ pub fn sleep() {
     // even if sent between publishing idle and entering this instruction.
     // A stale PPI or unrelated wake simply rechecks the run queue.
     unsafe { asm!("dsb sy", "wfi", "isb", options(nostack)) }
-    acknowledge(false);
+    if acknowledge(false) == Action::Freeze {
+        assert!(idle);
+        super::schedule::freeze_idle();
+    }
 }
 
 // An outstanding physical grant is completed by the peer. Preserve
@@ -232,7 +245,14 @@ pub fn sleep() {
 pub fn wait_for_memory() {
     let cpu = smp::cpu();
     let deadline = CLOCK[cpu].slice.load(Relaxed);
-    sleep();
+    // SAFETY: this WFI is inside a fault, unlike scheduler idle.
+    // Defer checkpoint SPIs until the fault has unwound. SGI, recall
+    // and timer interrupts remain enabled in the CPU interface.
+    unsafe {
+        asm!("msr ICC_PMR_EL1, {}", "isb", in(reg) 0xa0u64, options(nostack));
+        wait(false);
+        asm!("msr ICC_PMR_EL1, {}", "isb", in(reg) 255u64, options(nostack));
+    }
     if deadline != 0 {
         CLOCK[cpu].slice.store(deadline, Relaxed);
         program(cpu);
@@ -240,6 +260,10 @@ pub fn wait_for_memory() {
         // A coalesced reschedule SGI may also have been consumed.
         competing();
     }
+}
+
+pub fn resume_clock() {
+    program(smp::cpu());
 }
 
 pub fn rotation() {
@@ -285,6 +309,7 @@ fn acknowledge(user: bool) -> Action {
             }
         }
         RECALL => Action::Return,
+        33 | 34 if id == 33 + smp::cpu() as u64 => Action::Freeze,
         SGI => {
             // The CPU may already be executing an unopposed task when
             // the other CPU publishes a new competitor.
