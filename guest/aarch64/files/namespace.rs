@@ -13,8 +13,7 @@ impl Files {
         let dir = if prefix.is_empty() {
             start
         } else {
-            self.root
-                .resolve(start, prefix, true, process::check_execute)?
+            self.resolve(start, prefix, true)?
         };
         let node = self.root.node(dir);
         if node.kind() != DIR {
@@ -114,9 +113,7 @@ impl Files {
         let name = trim(raw);
         // Never follow the final link for a namespace edit, even with
         // a trailing slash. Otherwise unlinkat could remove its target.
-        let found = self
-            .root
-            .resolve(start, name, false, process::check_execute);
+        let found = self.resolve(start, name, false);
         if matches!(n, 33 | 34) {
             match found {
                 Ok(_) => return Err(17),
@@ -152,7 +149,7 @@ impl Files {
         if n == 35 && flags != 0 && !directory {
             return Err(20);
         }
-        if name == b"/" {
+        if name == b"/" || self.root.mount_root(id) {
             return Err(16);
         }
         let (old_dir, part) = self.parent(start, name)?;
@@ -194,6 +191,9 @@ impl Files {
         }
         match self.root.child(dir, part) {
             Ok(other) => {
+                if self.root.mount_root(other) {
+                    return Err(16);
+                }
                 if flags == 1 {
                     return Err(17);
                 }

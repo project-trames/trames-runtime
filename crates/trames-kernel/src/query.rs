@@ -140,6 +140,13 @@ impl Snapshot {
         Ok(0)
     }
 }
+/// Both UTS setters take a Linux int, even on LP64. Negative values and
+/// lengths exceeding the payload capacity fail before probing user pages.
+pub fn uts_length(raw: u64) -> Option<usize> {
+    let n = raw as u32;
+    (n <= 64).then_some(n as usize)
+}
+
 /// Linux new_utsname. Namespace owners supply their current names,
 /// and the caller supplies its architecture and release personality.
 pub fn uts(machine: &[u8], hostname: &[u8], domainname: &[u8], uname26: bool) -> [u8; 390] {

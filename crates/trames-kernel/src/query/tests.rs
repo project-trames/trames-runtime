@@ -158,3 +158,11 @@ fn cancelled_output_never_retries_and_late_cancel_keeps_a_completed_result() {
     assert_eq!(complete.advance(&mut memory, || panic!()), Ok(0));
     assert_eq!(memory.stores.len(), 3);
 }
+
+#[test]
+fn uts_length_uses_the_low_signed_word() {
+    assert_eq!(super::uts_length(0), Some(0));
+    assert_eq!(super::uts_length(0x100000040), Some(64));
+    assert_eq!(super::uts_length(65), None);
+    assert_eq!(super::uts_length(u64::MAX), None);
+}

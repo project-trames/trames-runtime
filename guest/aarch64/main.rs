@@ -244,7 +244,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         | 243
         | 269
         | 23..=29
-        | 33..=38
+        | 33..=40
         | 276
         | 43..=46
         | 48
@@ -289,6 +289,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
                 files::Outcome::Stale => unreachable!(),
             }
         }
+        160 | 170 | 171 if exec::enabled() => process::uts(number, args),
         160 => memory::store(
             args[0],
             &trames_kernel::query::uts(b"aarch64", b"trames", b"(none)", false),

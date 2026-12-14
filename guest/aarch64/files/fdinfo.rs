@@ -15,6 +15,9 @@ pub(super) enum Leaf {
     Missing(usize, Vec<u8>),
 }
 pub(super) struct Info {
+    pub(super) dir: usize,
+    pub(super) link: bool,
+    _pin: Option<Rc<()>>,
     tid: u32,
     fd: u32,
     image: RefCell<Vec<u8>>,
@@ -22,19 +25,26 @@ pub(super) struct Info {
 fn number(fd: u32) -> u64 {
     0x100000000 + u64::from(fd)
 }
+fn descriptor_number(name: &[u8]) -> Result<u32, u32> {
+    if name.len() > 1 && name[0] == b'0' || !name.iter().all(u8::is_ascii_digit) {
+        return Err(2);
+    }
+    let fd = core::str::from_utf8(name)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or(2u32)?;
+    Ok(fd)
+}
 impl Info {
-    fn select(files: &Files, name: &[u8]) -> Result<Self, u32> {
-        if name.len() > 1 && name[0] == b'0' || !name.iter().all(u8::is_ascii_digit) {
-            return Err(2);
-        }
-        let fd = core::str::from_utf8(name)
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .ok_or(2u32)?;
+    fn select(files: &Files, dir: usize, name: &[u8]) -> Result<Self, u32> {
+        let fd = descriptor_number(name)?;
         if !files.table.contains_key(&fd) {
             return Err(2);
         }
         Ok(Self {
+            dir,
+            link: files.root.node(dir).name == b"/proc/self/fd",
+            _pin: files.root.pin(dir),
             tid: schedule::current().tid,
             fd,
             image: RefCell::default(),
@@ -44,8 +54,17 @@ impl Info {
         let mut b = stream_stat(0);
         let ids = process::ids();
         b[..8].copy_from_slice(&DEVICE.to_le_bytes());
-        b[8..16].copy_from_slice(&number(self.fd).to_le_bytes());
-        b[16..20].copy_from_slice(&0o100444u32.to_le_bytes());
+        let ino = number(self.fd) + if self.link { 1 << 32 } else { 0 };
+        let mode = if self.link {
+            LINK | 0o700
+        } else {
+            FILE | 0o444
+        };
+        b[8..16].copy_from_slice(&ino.to_le_bytes());
+        b[16..20].copy_from_slice(&mode.to_le_bytes());
+        if self.link {
+            b[48..56].copy_from_slice(&64u64.to_le_bytes());
+        }
         b[24..28].copy_from_slice(&ids[1].to_le_bytes());
         b[28..32].copy_from_slice(&ids[3].to_le_bytes());
         b
@@ -56,6 +75,32 @@ impl Info {
         } else {
             Ok(0)
         }
+    }
+    fn target(&self, files: &Files) -> Result<Vec<u8>, u32> {
+        if !self.link {
+            return Err(22);
+        }
+        let task = schedule::live(self.tid).map_err(|_| 2u32)?;
+        let slot = files.table.member(task).get(&self.fd).ok_or(2u32)?;
+        if let Object::Node(id) = slot.open.object {
+            return files.root.directory_path(id).map(Cow::into_owned);
+        }
+        let stat = files.slot_stat(slot)?;
+        let ino = u64::from_le_bytes(stat[8..16].try_into().unwrap());
+        Ok(match &slot.open.object {
+            Object::Pipe(_) | Object::Stream(_) => format!("pipe:[{ino}]"),
+            Object::Socket(_) => format!("socket:[{ino}]"),
+            Object::Info(info) => {
+                let mut path = files.root.directory_path(info.dir)?.into_owned();
+                path.extend_from_slice(format!("/{}", info.fd).as_bytes());
+                return Ok(path);
+            }
+            Object::Pid(_) => "anon_inode:[pidfd]".into(),
+            Object::Epoll(_) => "anon_inode:[eventpoll]".into(),
+            Object::Event(_) => "anon_inode:[eventfd]".into(),
+            _ => return Err(95),
+        }
+        .into_bytes())
     }
     fn render(&self, files: &Files) -> Result<Vec<u8>, u32> {
         let task = schedule::live(self.tid).map_err(|_| 2u32)?;
@@ -68,7 +113,11 @@ impl Info {
             "pos:\t{}\nflags:\t0{:o}\nmnt_id:\t{}\nino:\t{}\n",
             open.pos.borrow().value,
             flags,
-            word(0),
+            match &open.object {
+                Object::Node(id) => files.mount_id(*id),
+                Object::Info(info) => files.mount_id(info.dir),
+                _ => word(0),
+            },
             word(8)
         );
         match &open.object {
@@ -102,7 +151,41 @@ impl Info {
     }
 }
 
+fn copy_link(data: &[u8], a: [u64; 6]) -> ResultCode {
+    let len = data.len().min(a[3] as usize);
+    memory::store(a[2], &data[..len])?;
+    Ok(len as u64)
+}
 impl Files {
+    pub(super) fn readlink(&self, fd: u32, a: [u64; 6]) -> ResultCode {
+        if a[3] as i32 <= 0 {
+            return Err(22);
+        }
+        let id = if a[1] != 0 && empty_path(a[1], 0x1000)? {
+            match &self.slot(fd)?.open.object {
+                Object::Info(info) => return copy_link(&info.target(self)?, a),
+                Object::Node(id) => *id,
+                _ => return Err(22),
+            }
+        } else {
+            match self.lookup_leaf(fd, a[1], false)? {
+                Leaf::Info(info) => return copy_link(&info.target(self)?, a),
+                Leaf::Node(id) => id,
+                Leaf::Missing(..) => return Err(2),
+            }
+        };
+        if self.root.node(id).kind() != LINK {
+            return Err(22);
+        }
+        copy_link(self.root.link_data(id), a)
+    }
+    pub(super) fn descriptor_node(&self, name: &[u8]) -> Result<usize, u32> {
+        let fd = descriptor_number(name)?;
+        match self.table.get(&fd).ok_or(2u32)?.open.object {
+            Object::Node(id) => Ok(id),
+            _ => Err(6),
+        }
+    }
     pub(super) fn leaf(
         &self,
         base: usize,
@@ -113,13 +196,14 @@ impl Files {
         let mut missing = None;
         match self
             .root
-            .walk(base, path, follow, search, Some(&mut missing))
-        {
+            .walk(base, path, follow, search, Some(&mut missing), |name| {
+                self.descriptor_node(name)
+            }) {
             Ok(id) => Ok(Leaf::Node(id)),
             Err(2) if missing.is_some() => {
                 let (dir, part) = missing.unwrap();
-                if self.root.node(dir).name == DIR_NAME {
-                    Info::select(self, &part).map(Leaf::Info)
+                if matches!(self.root.node(dir).name, DIR_NAME | b"/proc/self/fd") {
+                    Info::select(self, dir, &part).map(Leaf::Info)
                 } else {
                     Ok(Leaf::Missing(dir, part))
                 }
@@ -138,12 +222,17 @@ impl Files {
         self.leaf(base, name, follow, process::check_execute)
     }
     pub(super) fn dirent(&self, dir: usize, pos: u64) -> Option<(u64, u8, Cow<'_, [u8]>, u64)> {
-        if pos >= 2 && self.root.node(dir).name == DIR_NAME {
+        let links = self.root.node(dir).name == b"/proc/self/fd";
+        if pos >= 2 && (links || self.root.node(dir).name == DIR_NAME) {
             let start = u32::try_from(pos - 2).ok()?;
             let (&fd, _) = self.table.range(start..).next()?;
             return Some((
-                number(fd),
-                8,
+                if links {
+                    number(fd) + (1 << 32)
+                } else {
+                    number(fd)
+                },
+                if links { 10 } else { 8 },
                 Cow::Owned(format!("{fd}").into_bytes()),
                 u64::from(fd) + 3,
             ));

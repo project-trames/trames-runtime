@@ -249,8 +249,7 @@ impl DirectSyscalls {
         if let Err(error) = uts.writable() {
             return Some(Err(error));
         }
-        let length = args[1] as u32 as i32;
-        if !(0..=64).contains(&length) {
+        if trames_kernel::query::uts_length(args[1]).is_none() {
             return Some(Err(Errno(22)));
         }
         let call = Box::new(UtsInput {

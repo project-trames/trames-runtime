@@ -133,7 +133,12 @@ impl Probe {
                 self.string(b)?;
                 self.string(d)?;
             }
-            43 | 45 | 49 => self.string(a)?,
+            39 | 43 | 45 | 49 => self.string(a)?,
+            40 => {
+                for addr in [a, b, c, e] {
+                    self.string(addr)?;
+                }
+            }
             59 => self.output(a, 8)?,
             61 => self.output(b, c)?,
             65 | 66 if c <= 1024 && files::prepare_vectors(a as u32) => self.input(b, c * 16)?,
@@ -266,6 +271,11 @@ impl Probe {
             }
             159 if a as u32 <= crate::process::MAX_GROUPS => self.input(b, a as u32 as u64 * 4)?,
             160 => self.output(a, 390)?,
+            170 | 171 if crate::process::sys_admin() => {
+                if let Some(n) = trames_kernel::query::uts_length(b) {
+                    self.input(a, n as u64)?;
+                }
+            }
             163 => self.output(b, 16)?,
             164 => self.input(b, 16)?,
             167 if a as u32 == 15 => {

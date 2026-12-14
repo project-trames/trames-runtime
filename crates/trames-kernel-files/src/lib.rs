@@ -16,6 +16,7 @@ pub mod inotify;
 pub mod io;
 pub mod limits;
 pub mod locks;
+pub mod mount;
 mod numbers;
 pub mod open;
 pub mod perf;

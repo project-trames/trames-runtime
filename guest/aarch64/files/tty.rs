@@ -33,8 +33,18 @@ pub(super) struct Device {
 }
 
 impl Files {
+    pub(super) fn console(&self, open: &Description) -> bool {
+        matches!(open.object,Object::Node(id) if self.root.mounted(id).is_some() && self.root.node(id).name==b"/dev/console")
+    }
+    pub(super) fn terminal(&self, id: usize) -> bool {
+        self.tty.as_ref().is_some_and(|d| {
+            d.id == id
+                || self.root.mounted(id).is_some()
+                    && matches!(self.root.node(id).name, b"/dev/tty" | b"/dev/console")
+        })
+    }
     pub(super) fn is_tty(&self, open: &Description) -> bool {
-        matches!(open.object,Object::Node(id) if self.tty.as_ref().is_some_and(|d|d.id==id))
+        matches!(open.object,Object::Node(id) if self.terminal(id))
     }
 }
 

@@ -157,12 +157,7 @@ impl Add {
         })
     }
     pub(super) fn run(&self, files: &Files) -> ResultCode {
-        let id = files.root.resolve(
-            files.cwd,
-            &self.path,
-            self.mask & fs::DONT_FOLLOW == 0,
-            process::check_execute,
-        )?;
+        let id = files.resolve(files.cwd, &self.path, self.mask & fs::DONT_FOLLOW == 0)?;
         let node = files.root.node(id);
         if self.mask & fs::ONLYDIR != 0 && node.kind() != DIR {
             return Err(20);

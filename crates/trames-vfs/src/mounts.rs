@@ -20,16 +20,13 @@ mod worker_tests;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use task_credentials::namespace::transition::CLONE_NEWNS;
-pub(super) const MS_RDONLY: u64 = 1;
-pub(super) const MS_NOSUID: u64 = 2;
-pub(super) const MS_NODEV: u64 = 4;
-pub(super) const MS_NOEXEC: u64 = 8;
-pub(super) const MS_NOSYMFOLLOW: u64 = 256;
-pub(super) const MS_NOATIME: u64 = 1 << 10;
-pub(super) const MS_NODIRATIME: u64 = 1 << 11;
-const MS_STRICTATIME: u64 = 1 << 24;
-const ATIME_FLAGS: u64 = MS_NOATIME | MS_NODIRATIME | MS_RELATIME;
-pub(super) const MS_RELATIME: u64 = 1 << 21;
+use trames_kernel_files::mount as policy;
+#[cfg(test)]
+use trames_kernel_files::mount::MS_STRICTATIME;
+pub(super) use trames_kernel_files::mount::{
+    ATIME_FLAGS, MS_NOATIME, MS_NODEV, MS_NODIRATIME, MS_NOEXEC, MS_NOSUID, MS_NOSYMFOLLOW,
+    MS_RDONLY, MS_RELATIME,
+};
 const LOCK_ATTACHMENT: u64 = 1 << 63;
 fn hides_locked_child(mounts: &[Arc<Mount>], parent: &Arc<Mount>, key: &[u8]) -> bool {
     mounts.iter().any(|child| {
@@ -294,10 +291,7 @@ impl MountFlags {
         self.local() | u64::from(self.1.as_ref().is_some_and(|ro| ro.load(Ordering::Relaxed)))
     }
     pub(super) fn statfs(&self) -> u64 {
-        let flags = self.get();
-        32 | (flags & (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME | MS_NODIRATIME))
-            | if flags & MS_RELATIME != 0 { 4096 } else { 0 }
-            | if flags & MS_NOSYMFOLLOW != 0 { 8192 } else { 0 }
+        policy::statfs_flags(self.get())
     }
     fn local(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
@@ -1754,15 +1748,12 @@ impl Vfs {
         flags: u64,
         data: Option<&[u8]>,
     ) -> Result<()> {
-        const BIND: u64 = 4096;
+        use policy::{ATTRS, BIND, REMOUNT};
         const REC: u64 = 16384;
-        const REMOUNT: u64 = 32;
         const PRIVATE: u64 = 1 << 18;
         const SLAVE: u64 = 1 << 19;
         const SHARED: u64 = 1 << 20;
         const UNBINDABLE: u64 = 1 << 17;
-        const ATTRS: u64 =
-            MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOSYMFOLLOW | ATIME_FLAGS;
         if !self.credentials.has_ns_cap(
             &self
                 .mounts
@@ -1775,22 +1766,11 @@ impl Vfs {
             return Err(Errno(1));
         }
         self.landlock_check_mount()?;
-        let flags = if flags & 0xffff0000 == 0xc0ed0000 {
-            flags & 0xffff
-        } else {
-            flags
-        };
-        // MS_SILENT only suppresses kernel mount diagnostics.
-        let flags = flags & !0x8000;
-        // Strict atime is the absence of relatime in the selected VFS model.
-        // Linux gives MS_STRICTATIME precedence when both are supplied.
-        let preserve_atime = flags & (ATIME_FLAGS | MS_STRICTATIME) == 0;
-        let strict_atime = flags & MS_STRICTATIME != 0;
-        let flags = if strict_atime {
-            flags & !(MS_STRICTATIME | MS_NOATIME | MS_RELATIME)
-        } else {
-            flags
-        };
+        let policy::Options {
+            flags,
+            preserve_atime,
+            strict_atime,
+        } = policy::normalize(flags);
         let target = self.mount_location(target, true)?;
         let target_node = self.node(&target)?;
         let parent = target.mount.as_ref().ok_or(Errno(22))?.clone();
@@ -2374,7 +2354,7 @@ impl Vfs {
         ) {
             return Err(Errno(1));
         }
-        if flags & !(2 | 8) != 0 {
+        if !policy::valid_umount(flags) {
             return Err(Errno(22));
         }
         self.landlock_check_mount()?;

@@ -43,11 +43,8 @@ fn uts_call_with_release(
     } else {
         debug_assert!(matches!(number, 161 | 162));
         uts.writable()?;
-        let length = a[1] as u32 as i32;
-        if !(0..=64).contains(&length) {
-            return Err(Errno(22));
-        }
-        let mut name = vec![0; length as usize];
+        let length = trames_kernel::query::uts_length(a[1]).ok_or(Errno(22))?;
+        let mut name = vec![0; length];
         memory.read(a[0], &mut name).map_err(|_| Errno(14))?;
         uts.set(number == 162, &name)?;
     }

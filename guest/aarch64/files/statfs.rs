@@ -12,11 +12,19 @@ const RDONLY: u64 = 1;
 const NOSUID: u64 = 2;
 impl Files {
     pub(super) fn device(&self, id: usize) -> u64 {
+        if let Some(m) = self.root.mounted(id) {
+            return m.tree.device;
+        }
         if self.root.writable(id) || self.root.writable_dir(id) {
             VOLUME
         } else if matches!(
             self.root.node(id).name,
-            b"/proc" | b"/proc/self" | b"/proc/self/fdinfo"
+            b"/proc"
+                | b"/proc/cmdline"
+                | b"/proc/filesystems"
+                | b"/proc/self"
+                | b"/proc/self/fd"
+                | b"/proc/self/fdinfo"
         ) {
             fdinfo::DEVICE
         } else {
@@ -40,13 +48,13 @@ impl Query {
         if n == 43 {
             return match files.lookup_leaf(CWD, args[0], true)? {
                 Leaf::Node(id) => Ok(query.node(files, id)),
-                Leaf::Info(_) => Ok(query.procfs()),
+                Leaf::Info(info) => Ok(query.node(files, info.dir)),
                 Leaf::Missing(..) => Err(2),
             };
         }
         let (magic, device) = match &files.slot(args[0] as u32)?.open.object {
             Object::Node(id) => return Ok(query.node(files, *id)),
-            Object::Info(_) => return Ok(query.procfs()),
+            Object::Info(info) => return Ok(query.node(files, info.dir)),
             Object::Pid(_) => (0x50494446, 10),
             Object::Pipe(_) => (statfs::PIPE, 6),
             Object::Stream(_) => (statfs::PIPE, 3),
@@ -62,6 +70,20 @@ impl Query {
         self
     }
     fn node(mut self, files: &Files, id: usize) -> Self {
+        if let Some(m) = files.root.mounted(id) {
+            self.result = Some(
+                Capacity {
+                    bytes: m.tree.bytes,
+                    ..Default::default()
+                }
+                .encode(
+                    m.tree.magic,
+                    m.tree.device,
+                    trames_kernel::files::mount::statfs_flags(m.flags),
+                ),
+            );
+            return self;
+        }
         if files.device(id) == fdinfo::DEVICE {
             return self.procfs();
         }

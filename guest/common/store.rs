@@ -396,7 +396,7 @@ impl Root {
         // SAFETY: the loader grants these nonoverlapping private ranges.
         let v = Volume {
             dir,
-            base: self.0.len(),
+            base: super::mounts::STORE_BASE,
             epoch,
             serial: 0,
             pending: None,
@@ -433,7 +433,7 @@ impl Root {
                 return v.objects[v.leaves[i].object].len;
             }
         }
-        self.0[id].data.len()
+        self.node(id).data.len()
     }
     pub fn link_data(&self, id: usize) -> &[u8] {
         if let Some(v) = &self.1 {
@@ -441,7 +441,7 @@ impl Root {
                 return &v.objects[v.leaves[i].object].link;
             }
         }
-        self.0[id].data
+        self.node(id).data
     }
     // Some(empty) is EOF, None is a miss. Static data remains contiguous.
     pub fn range(&self, id: usize, pos: usize) -> Option<&[u8]> {
@@ -456,7 +456,7 @@ impl Root {
                 return Some(&v.blocks.bytes[slot][offset..SIZE.min(o.len - (pos - offset))]);
             }
         }
-        Some(self.0[id].data.get(pos..).unwrap_or_default())
+        Some(self.node(id).data.get(pos..).unwrap_or_default())
     }
     pub fn fetch(&mut self, index: usize, pos: usize) -> Result<(), u32> {
         let (v, id) = self.grant(index)?;
@@ -465,6 +465,9 @@ impl Root {
     // One pin per open description. dup, fork, parked calls and SCM_RIGHTS
     // all keep that description alive without a descriptor-table scan.
     pub fn pin(&self, index: usize) -> Option<Rc<()>> {
+        if let Some(m) = self.mounted(index) {
+            return Some(m.pin.clone());
+        }
         let v = self.1.as_ref()?;
         Some(v.pins[index.checked_sub(v.base)?].clone())
     }
@@ -499,6 +502,9 @@ impl Root {
             if index >= v.base {
                 return v.number(index);
             }
+        }
+        if let Some(m) = self.mounted(index) {
+            return m.number(index);
         }
         index as u64 + 1
     }

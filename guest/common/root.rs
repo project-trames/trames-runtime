@@ -38,10 +38,18 @@ impl Node<'_> {
     }
 }
 
+#[path = "mounts.rs"]
+mod mounts;
+pub use mounts::Tree;
 #[path = "store.rs"]
 mod store;
 pub use store::{Edit, Entry, BLOCK_SIZE};
-pub struct Root(Vec<Node<'static>>, Option<store::Volume>, u64);
+pub struct Root(
+    Vec<Node<'static>>,
+    Option<store::Volume>,
+    u64,
+    mounts::Mounts,
+);
 
 fn field(bytes: &[u8]) -> &[u8] {
     bytes.split(|&b| b == 0).next().unwrap()
@@ -154,21 +162,14 @@ impl Root {
             .iter()
             .any(|n| n.name.starts_with(b"/proc/") || n.name == b"/proc" && n.kind() != DIR)
         {
-            for name in [b"/proc".as_slice(), b"/proc/self", b"/proc/self/fdinfo"] {
-                if nodes.iter().any(|n| n.name == name) {
+            for &node in mounts::PROC {
+                if nodes.iter().any(|n| n.name == node.name) {
                     continue;
                 }
                 if nodes.len() == MAX {
                     return None;
                 }
-                nodes.push(Node {
-                    name,
-                    data: &[],
-                    mode: DIR | 0o555,
-                    uid: 0,
-                    gid: 0,
-                    time: 0,
-                });
+                nodes.push(node);
             }
         }
         nodes.sort_unstable_by_key(|n| n.name);
@@ -178,7 +179,7 @@ impl Root {
         {
             return None;
         }
-        let root = Self(nodes, None, archive);
+        let root = Self(nodes, None, archive, Default::default());
         for node in &root.0[1..] {
             let parent = root.find(parent(node.name)).ok()?;
             if root.node(parent).kind() != DIR {
@@ -225,6 +226,9 @@ impl Root {
                 return v.node(slot);
             }
         }
+        if id >= MAX {
+            return self.mounted(id).unwrap().node(id);
+        }
         self.0[id]
     }
     fn find(&self, name: &[u8]) -> Result<usize, u32> {
@@ -238,6 +242,9 @@ impl Root {
             if dir >= v.base {
                 return Ok(v.parent(dir));
             }
+        }
+        if self.mounted(dir).is_some() {
+            return self.view_parent(dir);
         }
         self.find(parent(self.node(dir).name))
     }
@@ -262,9 +269,18 @@ impl Root {
                 return Ok(Cow::Owned(path));
             }
         }
+        if self.mounted(dir).is_some() {
+            return self.view_path(dir);
+        }
         Ok(Cow::Borrowed(self.node(dir).name))
     }
     pub fn child(&self, dir: usize, part: &[u8]) -> Result<usize, u32> {
+        self.lookup_child(dir, part).map(|id| self.3.cross(id))
+    }
+    fn lookup_child(&self, dir: usize, part: &[u8]) -> Result<usize, u32> {
+        if let Some(m) = self.mounted(dir) {
+            return m.child(dir, part);
+        }
         if let Some(v) = &self.1 {
             if dir == v.dir || dir >= v.base {
                 return v.child(dir, part);
@@ -301,6 +317,9 @@ impl Root {
                 return v.next(dir, (pos as usize - 2).saturating_sub(v.base));
             }
         }
+        if let Some(m) = self.mounted(dir) {
+            return m.next(dir, pos);
+        }
         let mut i = (pos as usize - 2).max(dir + 1);
         while let Some(node) = self.0.get(i) {
             let suffix = node.name.strip_prefix(path)?;
@@ -327,7 +346,7 @@ impl Root {
         follow: bool,
         search: impl Fn(Inode) -> Result<u32, u32>,
     ) -> Result<usize, u32> {
-        self.walk(start, path, follow, search, None)
+        self.walk(start, path, follow, search, None, |_| Err(2))
     }
 
     // Capture only a missing final component, after expanding symlinks.
@@ -339,6 +358,7 @@ impl Root {
         follow: bool,
         search: impl Fn(Inode) -> Result<u32, u32>,
         mut missing: Option<&mut Option<(usize, Vec<u8>)>>,
+        descriptor: impl Fn(&[u8]) -> Result<usize, u32>,
     ) -> Result<usize, u32> {
         validate_path(path).map_err(|_| if path.is_empty() { 2u32 } else { 36 })?;
         let mut current = if path[0] == b'/' { 0 } else { start };
@@ -369,6 +389,20 @@ impl Root {
                 }
                 _ if part.len() > 255 => return Err(36),
                 _ => {}
+            }
+            // /proc/self/fd jumps to a pinned path, even if the name was
+            // renamed or overmounted. Never re-resolve its printable name.
+            if dir.name == b"/proc/self/fd" && (pos < MAX_PATH || follow) {
+                policy.check_link(links, false).map_err(|_| 40u32)?;
+                if self
+                    .mounted(current)
+                    .is_some_and(|m| m.flags & trames_kernel::files::mount::MS_NOSYMFOLLOW != 0)
+                {
+                    return Err(40);
+                }
+                links += 1;
+                current = descriptor(part)?;
+                continue;
             }
             let next = match self.child(current, part) {
                 Err(2) if pos == MAX_PATH => {

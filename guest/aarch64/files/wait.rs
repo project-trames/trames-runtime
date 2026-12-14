@@ -99,7 +99,8 @@ impl Files {
         };
         let open = &output.open;
         let tty = self.is_tty(open);
-        let stream = n != 71 && matches!(open.object, Object::Stream(_));
+        let console = self.console(open) && !tty;
+        let stream = n != 71 && (console || matches!(open.object, Object::Stream(_)));
         if !tty
             && !stream
             && !matches!(
@@ -108,8 +109,12 @@ impl Files {
             )
         {
             if n == 71 {
-                let discard = matches!(open.object,Object::Node(id) if self.root.node(id).kind()==NULL && open.flags.get()&3!=0);
-                if !discard && !matches!(open.object, Object::Stream(1 | 2)) {
+                let discard = !console
+                    && matches!(open.object,Object::Node(id) if self.root.node(id).kind()==NULL && open.flags.get()&3!=0);
+                if !discard
+                    && !(console && fd_can_write(open.flags.get()))
+                    && !matches!(open.object, Object::Stream(1 | 2))
+                {
                     return Some(Err(9));
                 }
                 return Some(Send::new(self, a).map(|file| Call::Sink(file, discard)));
@@ -247,6 +252,7 @@ impl Files {
             Call::Io(io) if self.is_tty(&io.open) => {
                 self.tty.as_mut().unwrap().progress(io, &self.root, bit)
             }
+            Call::Io(io) if self.console(&io.open) => io.stream(&self.root),
             Call::Unix(req) => {
                 let result = req.progress(self, bit);
                 if let Some(page) = req.take_page() {
@@ -479,7 +485,13 @@ pub(super) struct Io {
 }
 impl Io {
     fn stream(&self, root: &Root) -> Progress {
-        let (Object::Stream(channel), Source::User(b)) = (&self.open.object, &self.source) else {
+        let channel = match self.open.object {
+            Object::Stream(channel) => channel,
+            // A noninteractive /dev/console shares the boot input/output queues.
+            Object::Node(_) => u32::from(!self.read),
+            _ => unreachable!(),
+        };
+        let Source::User(b) = &self.source else {
             unreachable!()
         };
         if memory::has_cold() {
@@ -487,7 +499,7 @@ impl Io {
                 return Progress::Page(page);
             }
         }
-        Progress::Ready(memory::stream(*channel, b.spans()))
+        Progress::Ready(memory::stream(channel, b.spans()))
     }
 }
 pub(super) enum Source {

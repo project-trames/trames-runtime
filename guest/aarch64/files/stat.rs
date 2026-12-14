@@ -35,6 +35,7 @@ impl Files {
             } else {
                 let slot = self.slot(fd)?;
                 let node = match slot.open.object {
+                    Object::Info(ref info) => Some(info.dir),
                     Object::Node(id) => Some(id),
                     _ => None,
                 };
@@ -43,16 +44,23 @@ impl Files {
         } else {
             match self.lookup_leaf(fd, a[1], flags & 0x100 == 0)? {
                 Leaf::Node(id) => (self.node_stat(id)?, Some(id)),
-                Leaf::Info(info) => (info.stat(), None),
+                Leaf::Info(info) => (info.stat(), Some(info.dir)),
                 Leaf::Missing(..) => return Err(2),
             }
         };
         if n == 291 {
-            // The boot profile has one mount per backing device. Keep
-            // ordinary IDs consistent with fdinfo, including anonymous fds.
-            let mount = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+            // Bind aliases share a device, but each attachment has its own ID.
+            let mount = node.map_or_else(
+                || u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                |id| self.mount_id(id),
+            );
             let unique = (node.is_some() || mount == fdinfo::DEVICE).then_some((1 << 31) + mount);
             let root = node.is_some_and(|id| {
+                if self.root.mounted(id).is_some() {
+                    // Generated proc leaves borrow their parent for mount selection.
+                    return self.root.mount_root(id)
+                        && u32::from_le_bytes(bytes[16..20].try_into().unwrap()) & 0o170000 == DIR;
+                }
                 id == 0
                     || self.root.node(id).name == b"/proc"
                     || self.root.writable_dir(id) && !self.root.writable(id)
@@ -85,10 +93,10 @@ fn stat(device: u64, number: u64, links: u32, node: Node<'_>, size: u64) -> [u8;
     bytes[24..28].copy_from_slice(&node.uid.to_le_bytes());
     bytes[28..32].copy_from_slice(&node.gid.to_le_bytes());
     if node.kind() == NULL {
-        let dev: u64 = if node.name == b"/dev/tty" {
-            0x500
-        } else {
-            0x103
+        let dev: u64 = match node.name {
+            b"/dev/tty" => 0x500,
+            b"/dev/console" => 0x501,
+            _ => 0x103,
         };
         bytes[32..40].copy_from_slice(&dev.to_le_bytes())
     }

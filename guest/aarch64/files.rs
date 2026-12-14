@@ -42,6 +42,7 @@ use fdinfo::Leaf;
 mod event;
 mod inotify;
 mod metadata;
+mod mount;
 mod namespace;
 pub mod pidfd;
 mod pipe;
@@ -264,8 +265,13 @@ impl Files {
             return if empty { self.base(fd) } else { Err(2) };
         }
         let start = if name[0] == b'/' { 0 } else { self.base(fd)? };
+        self.resolve(start, name, follow)
+    }
+    fn resolve(&self, start: usize, name: &[u8], follow: bool) -> Result<usize, u32> {
         self.root
-            .resolve(start, name, follow, process::check_execute)
+            .walk(start, name, follow, process::check_execute, None, |name| {
+                self.descriptor_node(name)
+            })
     }
     fn access(&self, fd: u32, at: u64, mode: u32, flags: u32) -> ResultCode {
         if mode & !7 != 0 || flags & !0x1300 != 0 {
@@ -343,6 +349,9 @@ impl Files {
                 Leaf::Missing(..) => return Err(2),
                 _ if flags & O_CREAT != 0 && flags & 0x80 != 0 => return Err(17),
                 Leaf::Info(info) => {
+                    if info.link && flags & O_PATH == 0 {
+                        return Err(40);
+                    }
                     if flags & O_DIRECTORY != 0 {
                         return Err(20);
                     }
@@ -371,9 +380,15 @@ impl Files {
                 if node.kind() == LINK {
                     return Err(40);
                 }
-                if self.tty.as_ref().is_some_and(|d| d.id == id)
-                    && crate::schedule::family::ids().1 != 1
+                if node.kind() == NULL
+                    && self
+                        .root
+                        .mounted(id)
+                        .is_some_and(|m| m.flags & trames_kernel::files::mount::MS_NODEV != 0)
                 {
+                    return Err(13);
+                }
+                if self.terminal(id) && crate::schedule::family::ids().1 != 1 {
                     return Err(6);
                 }
                 let writing = flags & (3 | O_TRUNC) != 0;
@@ -545,6 +560,7 @@ impl Files {
             26 | 28 | 74 | 85..=87 => self.watch(n, a),
             198 | 199 => self.socket_create(n, a),
             33..=38 | 276 => self.namespace(n, a),
+            39 | 40 => self.mount_call(n, a),
             23 => self
                 .table
                 .duplicate(fd, 0, process::nofile(), false)
@@ -637,20 +653,7 @@ impl Files {
             57 => self.table.remove(&fd).map(|_| 0).ok_or(9),
             436 => self.table.close_range(fd, a[1] as u32, a[2] as u32),
             61 => self.directory(fd, a[1], a[2] as u32),
-            78 => {
-                if a[3] as i32 <= 0 {
-                    return Err(22);
-                }
-                let id = self.lookup(fd, a[1], false, true)?;
-                let node = self.root.node(id);
-                if node.kind() != LINK {
-                    return Err(22);
-                }
-                let data = self.root.link_data(id);
-                let len = data.len().min(a[3] as usize);
-                memory::store(a[2], &data[..len])?;
-                Ok(len as u64)
-            }
+            78 => self.readlink(fd, a),
             79 | 80 | 291 => self.stat_at(n, a),
             223 => {
                 // The archive is already resident and has no readahead
@@ -687,7 +690,7 @@ impl Files {
                     Object::Stream(_) => Err(29),
                     Object::Node(id) => {
                         let node = self.root.node(id);
-                        if self.is_tty(ofd) {
+                        if self.is_tty(ofd) || self.console(ofd) {
                             return Err(29);
                         }
                         if node.kind() == NULL {
@@ -801,7 +804,7 @@ impl Files {
     fn conflicts(&self, n: u32, a: [u64; 6]) -> bool {
         let fd = a[0] as u32;
         match n {
-            33..=38 | 45 | 46 | 52..=55 | 452 | 81..=83 | 267 | 276 => true,
+            33..=40 | 45 | 46 | 52..=55 | 452 | 81..=83 | 267 | 276 => true,
             56 => a[2] as u32 & (O_CREAT | O_TRUNC) != 0,
             64 | 66 | 68 => self
                 .table
@@ -912,7 +915,7 @@ impl Files {
         // tasks keep private tables. Close and shrink must stay available.
         if (matches!(
             n,
-            19 | 20 | 23 | 24 | 26 | 56 | 59 | 74 | 85 | 198 | 199 | 202 | 242 | 437
+            19 | 20 | 23 | 24 | 26 | 40 | 56 | 59 | 74 | 85 | 198 | 199 | 202 | 242 | 437
         ) || n == 25 && matches!(args[1] as u32, 0 | 1030))
             && crate::arena::metadata_room() < 8192
         {
@@ -977,7 +980,7 @@ impl Files {
                 return Err(19);
             };
             let node = self.root.node(id);
-            if node.kind() != FILE {
+            if node.kind() != FILE || self.root.mounted(id).is_some() {
                 return Err(19);
             }
             if self.root.writable(id) {

@@ -77,12 +77,7 @@ impl Files {
     pub(super) fn destination(&self, kind: u32, bytes: &[u8]) -> Result<Rc<Socket>, u32> {
         let (name, abstract_name) = channel::address(bytes).map_err(|e| e.0)?;
         if !abstract_name {
-            let id = self.root.resolve(
-                self.cwd,
-                &name[2..name.len() - 1],
-                true,
-                process::check_execute,
-            )?;
+            let id = self.resolve(self.cwd, &name[2..name.len() - 1], true)?;
             process::access(self.root.node(id).inode(), 2)?;
             let number = self.root.number(id);
             let socket = self
@@ -113,10 +108,7 @@ impl Socket {
             let (name, abstract_name) = channel::address(bytes).map_err(|e| e.0)?;
             if !abstract_name {
                 let path = &name[2..name.len() - 1];
-                match files
-                    .root
-                    .resolve(files.cwd, path, false, process::check_execute)
-                {
+                match files.resolve(files.cwd, path, false) {
                     Ok(_) => return Err(98),
                     Err(2) => (),
                     Err(e) => return Err(e),
