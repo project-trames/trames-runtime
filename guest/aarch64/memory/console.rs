@@ -72,6 +72,24 @@ fn gather<const N: usize>(args: [u64; 6]) -> Result<u64, u32> {
     output(args[0], parts)
 }
 
+// sendfile from a pinned read-only archive region. No user buffer.
+pub fn send(data: &[u8]) -> Result<u64, u32> {
+    let _space = smp::lock(&SPACE);
+    let console = 0x6000 as *mut u32;
+    // SAFETY: SPACE owns the output page. The slice belongs to the
+    // separate read-only archive and is bounded by its file extent.
+    unsafe {
+        let used = console.read() as usize;
+        let n = data.len().min(4092 - used);
+        if n == 0 && !data.is_empty() {
+            return Err(28);
+        }
+        core::ptr::copy_nonoverlapping(data.as_ptr(), (0x6004 + used) as *mut u8, n);
+        console.write((used + n) as u32);
+        Ok(n as u64)
+    }
+}
+
 fn output(fd: u64, parts: impl IntoIterator<Item = (u64, u64)>) -> Result<u64, u32> {
     if !matches!(fd as u32, 1 | 2) {
         return Err(9);
@@ -136,13 +154,7 @@ pub fn poll(args: [u64; 6]) -> Result<Option<u64>, u32> {
         read(args[0].checked_add(i as u64 * 8).ok_or(14u32)?, &mut item)?;
         let fd = i32::from_le_bytes(item[..4].try_into().unwrap());
         let requested = u16::from_le_bytes(item[4..6].try_into().unwrap());
-        *revents = match fd {
-            ..=-1 => 0,
-            0 if eof => 0x10,
-            0 => requested & 0x41,
-            1 | 2 => requested & 0x104,
-            _ => 0x20,
-        };
+        *revents = crate::files::events(fd, requested, eof);
         ready += u64::from(*revents != 0);
     }
     if ready == 0 && timeout.is_none() {

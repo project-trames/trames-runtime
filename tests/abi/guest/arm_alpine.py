@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Run the distribution's unmodified BusyBox and musl on native Linux and ARM Guest."""
 import argparse
+import gzip
 import hashlib
 from pathlib import Path
 import re
@@ -27,11 +28,24 @@ CASES = [
               'i=0; s=0; while [ "$i" -lt 100 ]; do i=$((i+1)); s=$((s+i)); done; '
               'case "$s" in 5050) echo ok;; *) exit 9;; esac'], b'', b'ok\n', 0),
     ('printf', ['/bin/busybox', 'printf', '%04d:%s\\n', '17', 'alpine'], b'', b'0017:alpine\n', 0),
+    ('redirect', ['/bin/sh', '-c', 'read version < etc/alpine-release; read input; echo "$version:$input"'],
+     b'after\n', b'3.22.6:after\n', 0),
+    ('source', ['/bin/sh', '-c', '. ./etc/os-release; echo "$ID $VERSION_ID"'], b'', b'alpine 3.22.6\n', 0),
+    ('cwd', ['/bin/sh', '-c', 'cd -P etc && [ -f alpine-release ] && [ -L os-release ] && '
+             'cd -P ../usr/lib && echo "${PWD##*/}"'], b'', b'lib\n', 0),
+    ('aliases', ['/bin/sh', '-c', 'exec 3< etc/os-release; read a <&3; read b <&3; exec 3<&-; '
+                 'echo "$a $b"'], b'', b'NAME="Alpine Linux" ID=alpine\n', 0),
+    ('list', ['/bin/busybox', 'ls', '-1', 'etc/profile.d'], b'',
+     b'20locale.sh\nREADME\ncolor_prompt.sh.disabled\n', 0),
+    ('glob', ['/bin/sh', '-c', 'echo etc/profile.d/*.sh'], b'', b'etc/profile.d/20locale.sh\n', 0),
+    ('cat', ['/bin/busybox', 'cat', 'etc/alpine-release'], b'', b'3.22.6\n', 0),
+    ('link', ['/bin/busybox', 'readlink', 'etc/os-release'], b'', b'../usr/lib/os-release\n', 0),
+    ('uname', ['/bin/busybox', 'uname', '-sm'], b'', b'Linux aarch64\n', 0),
     ('sleep', ['/bin/busybox', 'sleep', '0.01'], b'', b'', 0),
 ]
 
 
-def files(rootfs):
+def files(rootfs, temp):
     with tarfile.open(rootfs) as archive:
         if archive.getmember('./bin/sh').linkname not in ('/bin/busybox', 'busybox'):
             raise ValueError('not a BusyBox shell')
@@ -43,7 +57,22 @@ def files(rootfs):
             data = archive.extractfile(item).read()
             print(path, len(data), hashlib.sha256(data).hexdigest(), flush=True)
             binaries.append(data)
-        return binaries
+        for path in ('etc/alpine-release', 'usr/lib/os-release', 'etc/profile.d/20locale.sh',
+                     'etc/profile.d/README', 'etc/profile.d/color_prompt.sh.disabled'):
+            dest = temp / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(archive.extractfile('./' + path).read())
+        target = archive.getmember('./etc/os-release').linkname
+        if target != '../usr/lib/os-release':
+            raise ValueError('unexpected relative link')
+        (temp / 'etc/os-release').symlink_to(target)
+        offsets = [archive.getmember('.' + path).offset_data for path in ('/bin/busybox', INTERP)]
+        offsets.append(archive.getmember('./bin/sh').offset)
+    with gzip.open(rootfs, 'rb') as stream:
+        volume = stream.read(10 * MIB + 1)
+    if len(volume) > 10 * MIB:
+        raise ValueError('oversized archive')
+    return binaries, offsets, volume
 
 
 def native(temp, binaries):
@@ -54,31 +83,31 @@ def native(temp, binaries):
     (temp / 'sh').symlink_to(app)
     for name, argv, stdin, expected, code in CASES:
         # Invoke this distribution's own loader, independent of the host libc.
-        result = subprocess.run([loader, temp / Path(argv[0]).name, *argv[1:]], env=ENV,
+        result = subprocess.run([loader, temp / Path(argv[0]).name, *argv[1:]], env=ENV, cwd=temp,
                                 input=stdin, capture_output=True, timeout=5)
         if (result.returncode, result.stdout, result.stderr) != (code, expected, b''):
             raise ValueError(f'native {name}: {result}')
         print('native', name, code, result.stdout, flush=True)
 
 
-def bundle(image, binaries, argv, stdin):
+def bundle(image, volume, argv, stdin):
     ram = bytearray(image.read_bytes())
     if len(ram) != 4 * MIB:
         raise ValueError('expected ARM boot template')
     ram[0x11f000:0x170000] = bytes(0x51000)
-    ram.extend(bytes(2 * MIB))
-    # Immutable file input at EL1 VA 8 MiB, distinct from the writable
-    # frame pool's alias at 4 MiB and terminal MMIO at 6 MiB.
-    struct.pack_into('<Q', ram, 0x3020, 0x400000 | (3 << 53) | 0x781)
+    ram.extend(volume)
+    ram.extend(bytes(14 * MIB - len(ram)))
+    # A dedicated, read-only archive slot above the terminal MMIO.
+    for addr in range(8 * MIB, 18 * MIB, 2 * MIB):
+        struct.pack_into('<Q', ram, 0x3000 + (addr >> 21) * 8, addr | (3 << 53) | 0x781)
     env = [f'{k}={v}' for k, v in ENV.items()]
     strings = b''.join(s.encode() + b'\0' for s in argv + env)
     if len(strings) > 4096 or len(stdin) > 65536:
         raise ValueError('launch data too large')
-    app, ld = binaries
-    struct.pack_into('<6Q', ram, 0x11f050, len(app), len(ld), len(argv), len(env), len(strings), len(INTERP))
+    name = argv[0].encode()
+    struct.pack_into('<5Q', ram, 0x11f050, len(volume), len(argv), len(env), len(strings), len(name))
     struct.pack_into('<Q', ram, 0x11f090, len(stdin))
-    for start, data in [(4 * MIB, app), (5 * MIB, ld), (0x120000, strings),
-                        (0x121000, INTERP.encode()), (0x122000, stdin)]:
+    for start, data in [(0x120000, strings), (0x121000, name), (0x122000, stdin)]:
         ram[start:start+len(data)] = data
     return ram
 
@@ -93,39 +122,70 @@ def run(runner, path, ram, expected, code):
     output = bytes.fromhex(re.search(r'^OUTPUT (.*)$', out, re.M)[1])
     missing = set(map(int, re.search(r'^ENOSYS(.*)$', out, re.M)[1].split()))
     if ((status, output) != (code, expected) or not 0 < stack < 65536
-            or not missing <= {17, 79, 160}):
+            or missing):
         raise ValueError(f'unexpected result {result}')
     return calls, faults, stack, ns, sorted(missing)
 
 
-def guest(runner, temp, image, binaries):
+def check_boundary(runner, path, image, volume):
+    # Only the Guest has this read-only root and these absolute names.
+    boundary = ['/bin/sh', '-c', 'cd /etc/../../..; pwd -P; echo changed > /etc/alpine-release; '
+            'read version < /etc/alpine-release; echo "$version"']
+    expected = b"/\n/bin/sh: can't create /etc/alpine-release: Read-only file system\n3.22.6\n"
+    run(runner, path, bundle(image, volume, boundary, b''), expected, 0x4d350000)
+    print('root boundary and write rejection passed', flush=True)
+
+
+def guest(runner, temp, image, binaries, offsets, volume):
     print(image, flush=True)
     path = temp / 'launch.ram'
     for name, argv, stdin, expected, code in CASES:
-        ram = bundle(image, binaries, argv, stdin)
+        ram = bundle(image, volume, argv, stdin)
         report = run(runner, path, ram, expected, 0x4d350000 | code)
         if not report[0] or (name == 'sleep' and report[3] < 10000000):
             raise ValueError(f'bad {name} result: {report}')
         print('guest', name, code, expected, *report, flush=True)
+    check_boundary(runner, path, image, volume)
     # Invalid metadata must terminate before the first EL0 call.
     bad = [
-        ('oversize', 0x11f050, '<Q', MIB + 1, 0xe011),
-        ('wrong interpreter', 0x121001, 'B', 0, 0xe013),
-        ('wrong machine', 5 * MIB + 18, '<H', 62, 0xe012),
-        ('missing string', 0x11f060, '<Q', len(argv) + 1, 0xe018),
+        ('oversize', 0x11f050, '<Q', 10 * MIB + 1, 0xe011),
+        ('bad checksum', 4 * MIB, 'B', 0, 0xe01a),
+        ('truncated volume', 0x11f050, '<Q', 1030, 0xe01a),
+        ('missing executable', 0x121001, 'B', 0, 0xe013),
+        ('wrong interpreter', 4 * MIB + offsets[0] + binaries[0].index(INTERP.encode()) + 1, 'B', 88, 0xe013),
+        ('wrong machine', 4 * MIB + offsets[1] + 18, '<H', 62, 0xe012),
+        ('missing string', 0x11f058, '<Q', len(argv) + 1, 0xe018),
         ('oversize input', 0x11f090, '<Q', 65537, 0xe019),
     ]
     phoff = struct.unpack_from('<Q', binaries[0], 32)[0]
     count = struct.unpack_from('<H', binaries[0], 56)[0]
     load = next(i for i in range(phoff, phoff + count * 56, 56)
                 if struct.unpack_from('<I', binaries[0], i)[0] == 1)
-    bad.append(('writable code', 4 * MIB + load + 4, '<I', 7, 0xe015))
+    bad.append(('writable code', 4 * MIB + offsets[0] + load + 4, '<I', 7, 0xe015))
     for name, offset, fmt, value, code in bad:
         altered = ram.copy()
         struct.pack_into(fmt, altered, offset, value)
         if run(runner, path, altered, b'', code)[0]:
             raise ValueError(f'entered userspace on {name}')
-    print('rejected', len(bad), flush=True)
+    # Keep the tar checksum valid so each case reaches its intended check.
+    shell = bundle(image, volume, ['/bin/sh', '-c', 'exit 1'], b'')
+    headers = [
+        ('duplicate', offsets[2], 0, 100, b'./bin/busybox', 0xe01a),
+        ('parent traversal', offsets[2], 0, 100, b'./bin/../sh', 0xe01a),
+        ('orphan', offsets[2], 0, 100, b'./missing/sh', 0xe01a),
+        ('loop', offsets[2], 157, 100, b'/bin/sh', 0xe013),
+        ('no execute bit', offsets[0] - 512, 100, 8, b'0000644', 0xe01b),
+    ]
+    for name, offset, field, width, value, code in headers:
+        altered = shell.copy()
+        start = 4 * MIB + offset
+        header = memoryview(altered)[start:start+512]
+        header[field:field+width] = value.ljust(width, b'\0')
+        header[148:156] = b' ' * 8
+        header[148:156] = f'{sum(header):06o}\0 '.encode()
+        if run(runner, path, altered, b'', code)[0]:
+            raise ValueError(f'entered userspace on {name}')
+    print('rejected', len(bad) + len(headers), flush=True)
 
 
 if __name__ == '__main__':
@@ -135,10 +195,10 @@ if __name__ == '__main__':
     parser.add_argument('rootfs', type=Path)
     parser.add_argument('images', type=Path, nargs='+')
     args = parser.parse_args()
-    fileset = files(args.rootfs)
     with tempfile.TemporaryDirectory() as directory:
         temp = Path(directory)
+        fileset, offsets, volume = files(args.rootfs, temp)
         if args.native:
             native(temp, fileset)
         for template in args.images:
-            guest(args.runner.resolve(), temp, template, fileset)
+            guest(args.runner.resolve(), temp, template, fileset, offsets, volume)

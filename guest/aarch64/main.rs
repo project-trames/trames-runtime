@@ -15,9 +15,12 @@ mod arena;
 mod boot;
 #[path = "../common/exec.rs"]
 mod exec;
+mod files;
 mod irq;
 mod memory;
 mod process;
+#[path = "../common/root.rs"]
+mod root;
 mod schedule;
 mod smp;
 mod time;
@@ -67,7 +70,8 @@ extern "C" fn load_user() -> exec::Start {
     time::init();
     memory::init();
     if exec::enabled() {
-        let (start, heap) = exec::load::<Aarch64Abi>(memory::install);
+        let (start, heap, volume) = exec::load::<Aarch64Abi>(memory::install, process::access);
+        files::mount(volume);
         memory::init_program(heap);
         return start;
     }
@@ -134,6 +138,16 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         }
         222 | 215 | 226 | 233 => memory::mapping(number, args),
         214 => memory::brk(args[0]),
+        17 | 23..=25 | 29 | 49 | 50 | 56 | 57 | 61..=64 | 66 | 67 | 71 | 78..=80
+            if exec::enabled() =>
+        {
+            files::call(number, args)
+        }
+        160 => memory::store(
+            args[0],
+            &trames_kernel::query::uts(b"aarch64", b"trames", b"(none)", false),
+        )
+        .map(|_| 0),
         // The three boot streams are non-seekable and not TTYs.
         25 | 29 if args[0] as u32 > 2 => Err(9),
         25 if args[1] as u32 == 3 => Ok(u64::from(args[0] as u32 != 0)), // F_GETFL
@@ -167,6 +181,9 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
 }
 
 fn finish_group(status: u64) -> ! {
+    if exec::enabled() {
+        files::release()
+    }
     schedule::release_group();
     arena::report();
     finish(0x4d350000 | status as u32 & 255)

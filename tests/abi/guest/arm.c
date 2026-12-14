@@ -25,7 +25,7 @@
 #include <sys/ioctl.h>
 #endif
 
-enum { RAM = 4 << 20, ENDPOINT = 6 << 20 };
+enum { RAM = 4 << 20, ENDPOINT = 6 << 20, VOLUME = 8 << 20, CAPACITY = 10 << 20 };
 
 static uint64_t now(void) {
     struct timespec t;
@@ -125,7 +125,8 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     sys_icache_invalidate(ram, RAM);
     CHECK(hv_vm_create(NULL));
     create_gic();
-    CHECK(hv_vm_map(ram, 0, ram_size, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+    CHECK(hv_vm_map(ram, 0, RAM, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+    if (ram_size > RAM) CHECK(hv_vm_map(ram + RAM, VOLUME, CAPACITY, HV_MEMORY_READ));
     hv_vcpu_t cpu;
     hv_vcpu_exit_t *stop;
     CHECK(hv_vcpu_create(&cpu, &stop, NULL));
@@ -217,9 +218,16 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     if (CALL(kvm, KVM_GET_API_VERSION, 0) != KVM_API_VERSION) exit(2);
     int vm = CALL(kvm, KVM_CREATE_VM, 0);
     struct kvm_userspace_memory_region region = {
-        .memory_size = ram_size, .userspace_addr = (uintptr_t)ram,
+        .memory_size = RAM, .userspace_addr = (uintptr_t)ram,
     };
     CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
+    if (ram_size > RAM) {
+        region = (struct kvm_userspace_memory_region){
+            .slot = 1, .flags = KVM_MEM_READONLY, .guest_phys_addr = VOLUME,
+            .memory_size = CAPACITY, .userspace_addr = (uintptr_t)(ram + RAM),
+        };
+        CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
+    }
     int cpu = CALL(vm, KVM_CREATE_VCPU, 0);
     struct kvm_vcpu_init init = {0};
     CALL(vm, KVM_ARM_PREFERRED_TARGET, &init);
@@ -262,7 +270,7 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
 
 int main(int argc, char **argv) {
     bool launch = argc == 3 && !strcmp(argv[2], "--exec");
-    if (launch) ram_size = ENDPOINT;
+    if (launch) ram_size = RAM + CAPACITY;
     bool save_idle = argc == 4 && !strcmp(argv[2], "--save-idle");
     if (save_idle || (argc == 4 && !strcmp(argv[2], "--save"))) save_path = argv[3];
     damage = argc == 3 && !strcmp(argv[2], "--damage");

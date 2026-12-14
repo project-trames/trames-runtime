@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! A read-only boot volume. Only the index is allocated. Names, links
+//! and data refer to the provider's immutable, supervisor-only archive.
+use alloc::vec::Vec;
+use trames_kernel::files::{
+    open::{validate_path, Resolve, MAX_PATH},
+    permission::Inode,
+};
+
+pub const DIR: u32 = 0o040000;
+pub const FILE: u32 = 0o100000;
+pub const LINK: u32 = 0o120000;
+
+#[derive(Clone, Copy)]
+pub struct Node {
+    pub name: &'static [u8],
+    pub data: &'static [u8],
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub time: u64,
+}
+
+impl Node {
+    pub fn kind(self) -> u32 {
+        self.mode & 0o170000
+    }
+    pub fn inode(self) -> Inode {
+        Inode {
+            uid: self.uid,
+            gid: self.gid,
+            mode: self.mode,
+            directory: self.kind() == DIR,
+        }
+    }
+}
+
+pub struct Root(Vec<Node>);
+
+fn field(bytes: &[u8]) -> &[u8] {
+    bytes.split(|&b| b == 0).next().unwrap()
+}
+fn octal(bytes: &[u8]) -> Option<u64> {
+    let digits = bytes.trim_ascii_start();
+    let end = digits
+        .iter()
+        .position(|&b| b == 0 || b == b' ')
+        .unwrap_or(digits.len());
+    if end == 0 || digits[end..].iter().any(|&b| b != 0 && b != b' ') {
+        return None;
+    }
+    let mut value = 0u64;
+    for &c in &digits[..end] {
+        if !(b'0'..=b'7').contains(&c) {
+            return None;
+        }
+        value = value.checked_mul(8)?.checked_add(u64::from(c - b'0'))?;
+    }
+    Some(value)
+}
+
+impl Root {
+    // Restricted ustar/GNU short-name input. Fail the entire mount on
+    // unsupported records, collisions or a missing parent directory.
+    pub fn mount(mut bytes: &'static [u8]) -> Option<Self> {
+        const MAX: usize = 1024;
+        const _: () = assert!(size_of::<Node>() * MAX <= 65536);
+        let mut nodes = Vec::with_capacity(MAX);
+        loop {
+            let h = bytes.get(..512)?;
+            if h.iter().all(|&b| b == 0) {
+                if bytes.len() < 1024 || bytes.iter().any(|&b| b != 0) {
+                    return None;
+                }
+                break;
+            }
+            let sum = h[..148]
+                .iter()
+                .chain(&h[156..])
+                .map(|&b| u64::from(b))
+                .sum::<u64>()
+                + 8 * 32;
+            if sum != octal(&h[148..156])?
+                || &h[257..262] != b"ustar"
+                || h[345] != 0
+                || nodes.len() == MAX
+            {
+                return None;
+            }
+            let kind = match h[156] {
+                b'0' | 0 => FILE,
+                b'2' => LINK,
+                b'5' => DIR,
+                _ => return None,
+            };
+            let name = field(&h[..100]).strip_prefix(b".")?;
+            let name = if kind == DIR && name != b"/" {
+                name.strip_suffix(b"/").unwrap_or(name)
+            } else {
+                name
+            };
+            if !name.starts_with(b"/")
+                || name != b"/"
+                    && name[1..]
+                        .split(|&b| b == b'/')
+                        .any(|p| matches!(p, b"" | b"." | b".."))
+            {
+                return None;
+            }
+            let size = usize::try_from(octal(&h[124..136])?).ok()?;
+            if size > bytes.len() - 512 || kind != FILE && size != 0 {
+                return None;
+            }
+            let data = if kind == LINK {
+                field(&h[157..257])
+            } else {
+                &bytes[512..512 + size]
+            };
+            if kind == LINK && data.is_empty() {
+                return None;
+            }
+            nodes.push(Node {
+                name,
+                data,
+                mode: kind | (octal(&h[100..108])? as u32 & 0o7777),
+                uid: octal(&h[108..116])?.try_into().ok()?,
+                gid: octal(&h[116..124])?.try_into().ok()?,
+                time: octal(&h[136..148])?,
+            });
+            bytes = bytes.get(512 + size.next_multiple_of(512)..)?;
+        }
+        nodes.sort_unstable_by_key(|n| n.name);
+        if nodes.first()?.name != b"/"
+            || nodes[0].kind() != DIR
+            || nodes.windows(2).any(|w| w[0].name == w[1].name)
+        {
+            return None;
+        }
+        let root = Self(nodes);
+        for node in &root.0[1..] {
+            let parent = root.find(parent(node.name)).ok()?;
+            if root.node(parent).kind() != DIR {
+                return None;
+            }
+        }
+        Some(root)
+    }
+
+    pub fn node(&self, id: usize) -> Node {
+        self.0[id]
+    }
+    fn find(&self, name: &[u8]) -> Result<usize, u32> {
+        self.0
+            .binary_search_by_key(&name, |n| n.name)
+            .map_err(|_| 2)
+    }
+
+    // Cookies index the sorted volume, independent of user buffer size.
+    pub fn next(&self, dir: usize, pos: u64) -> Option<(usize, &'static [u8], u64)> {
+        let path = self.node(dir).name;
+        match pos {
+            0 => return Some((dir, b".", 1)),
+            1 => return Some((self.find(parent(path)).ok()?, b"..", 2)),
+            _ => {}
+        }
+        let mut i = (pos as usize - 2).max(dir + 1);
+        while let Some(node) = self.0.get(i) {
+            let suffix = node.name.strip_prefix(path)?;
+            if let Some(name) = if dir == 0 {
+                Some(suffix)
+            } else {
+                suffix.strip_prefix(b"/")
+            } {
+                if !name.contains(&b'/') {
+                    return Some((i, name, i as u64 + 3));
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    // A bounded suffix buffer avoids allocating a Vec for every component.
+    // Follow ".." only after resolving links, never above the volume root.
+    pub fn resolve(
+        &self,
+        start: usize,
+        path: &[u8],
+        follow: bool,
+        check: impl Fn(Inode, u32) -> Result<(), u32>,
+    ) -> Result<usize, u32> {
+        validate_path(path).map_err(|_| if path.is_empty() { 2u32 } else { 36 })?;
+        let mut current = if path[0] == b'/' { 0 } else { start };
+        let mut pending = [0u8; MAX_PATH];
+        let mut pos = MAX_PATH - path.len();
+        pending[pos..].copy_from_slice(path);
+        let policy = Resolve::new(0).unwrap();
+        let mut links = 0;
+        while pos < MAX_PATH {
+            let dir = self.node(current);
+            if dir.kind() != DIR {
+                return Err(20);
+            }
+            check(dir.inode(), 1)?;
+            while pos < MAX_PATH && pending[pos] == b'/' {
+                pos += 1
+            }
+            let begin = pos;
+            while pos < MAX_PATH && pending[pos] != b'/' {
+                pos += 1
+            }
+            let part = &pending[begin..pos];
+            match part {
+                b"" | b"." => continue,
+                b".." => {
+                    current = self.find(parent(dir.name))?;
+                    continue;
+                }
+                _ if part.len() > 255 => return Err(36),
+                _ => {}
+            }
+            let mut name = [0u8; 100];
+            let prefix = if current == 0 { 0 } else { dir.name.len() };
+            let end = prefix + 1 + part.len();
+            if end > name.len() {
+                return Err(2);
+            }
+            name[..prefix].copy_from_slice(&dir.name[..prefix]);
+            name[prefix] = b'/';
+            name[prefix + 1..end].copy_from_slice(part);
+            let next = self.find(&name[..end])?;
+            let node = self.node(next);
+            if node.kind() == LINK && (pos < MAX_PATH || follow) {
+                policy.check_link(links, false).map_err(|_| 40u32)?;
+                links += 1;
+                if node.data.len() >= pos {
+                    return Err(36);
+                }
+                let end = pos;
+                pos -= node.data.len();
+                pending[pos..end].copy_from_slice(node.data);
+                if node.data[0] == b'/' {
+                    current = 0
+                }
+            } else {
+                current = next
+            }
+        }
+        Ok(current)
+    }
+}
+
+fn parent(path: &[u8]) -> &[u8] {
+    &path[..path.iter().rposition(|&b| b == b'/').unwrap().max(1)]
+}

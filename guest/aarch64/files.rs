@@ -1,0 +1,420 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Single-CPU boot file owner. Descriptors may be replaced, but the file
+//! description and its offset live until the final reference is dropped.
+use super::{
+    memory, process,
+    root::{Node, Root, DIR, FILE, LINK},
+};
+use alloc::rc::Rc;
+use core::cell::RefCell;
+use trames_kernel::files::{
+    open::{self, OpenHow, MAX_PATH, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_LARGEFILE, O_TRUNC},
+    status::O_PATH,
+    CloseOnExec, FileSlot, PositionState, Seek, SeekError, Table,
+};
+
+const LIMIT: u32 = 64;
+const CWD: u32 = (-100i32) as u32;
+type ResultCode = Result<u64, u32>;
+
+#[derive(Clone, Copy)]
+enum Object {
+    Stream(u32),
+    Node(usize),
+}
+struct Description {
+    object: Object,
+    flags: u32,
+    pos: RefCell<PositionState>,
+}
+struct Slot {
+    open: Rc<Description>,
+    flag: CloseOnExec,
+}
+impl Slot {
+    fn new(object: Object, flags: u32) -> Self {
+        Self {
+            open: Rc::new(Description {
+                object,
+                flags: flags & !O_CLOEXEC,
+                pos: RefCell::default(),
+            }),
+            flag: (flags & O_CLOEXEC != 0).into(),
+        }
+    }
+}
+impl FileSlot for Slot {
+    fn flag(&self) -> &CloseOnExec {
+        &self.flag
+    }
+    fn copy_with(&self, flag: CloseOnExec) -> Self {
+        Self {
+            open: self.open.clone(),
+            flag,
+        }
+    }
+}
+
+struct Files {
+    root: Root,
+    cwd: usize,
+    table: Table<Slot>,
+}
+struct Single(RefCell<Option<Files>>);
+// SAFETY: only the single-vCPU, fixed-memory launch profile enters
+// here. IRQs stay masked and no borrow crosses a scheduling point.
+unsafe impl Sync for Single {}
+static FILES: Single = Single(RefCell::new(None));
+
+pub fn mount(root: Root) {
+    let mut table = Table::default();
+    for fd in 0..3 {
+        table.insert(fd, Slot::new(Object::Stream(fd), u32::from(fd != 0)));
+    }
+    *FILES.0.borrow_mut() = Some(Files {
+        root,
+        cwd: 0,
+        table,
+    });
+}
+pub fn release() {
+    FILES.0.borrow_mut().take();
+}
+
+fn path(at: u64, out: &mut [u8; MAX_PATH]) -> Result<&[u8], u32> {
+    let mut done = 0;
+    while done < out.len() {
+        let addr = at.checked_add(done as u64).ok_or(14u32)?;
+        let n = 128.min(out.len() - done).min(4096 - (addr as usize & 4095));
+        memory::read(addr, &mut out[done..done + n])?;
+        if let Some(end) = out[done..done + n].iter().position(|&b| b == 0) {
+            return Ok(&out[..done + end]);
+        }
+        done += n;
+    }
+    Err(36)
+}
+
+impl Files {
+    fn slot(&self, fd: u32) -> Result<&Slot, u32> {
+        self.table.get(&fd).ok_or(9)
+    }
+    fn base(&self, fd: u32) -> Result<usize, u32> {
+        if fd == CWD {
+            return Ok(self.cwd);
+        }
+        match self.slot(fd)?.open.object {
+            Object::Node(id) => Ok(id),
+            Object::Stream(_) => Err(20),
+        }
+    }
+    fn lookup(&self, fd: u32, at: u64, follow: bool, empty: bool) -> Result<usize, u32> {
+        let mut bytes = [0u8; MAX_PATH];
+        let name = path(at, &mut bytes)?;
+        if name.is_empty() {
+            return if empty { self.base(fd) } else { Err(2) };
+        }
+        let start = if name[0] == b'/' { 0 } else { self.base(fd)? };
+        self.root.resolve(start, name, follow, process::access)
+    }
+    fn open(&mut self, fd: u32, args: [u64; 6]) -> ResultCode {
+        let how = OpenHow::legacy(args[2] as u32, args[3] as u32).map_err(|_| 22u32)?;
+        let flags = how.flags();
+        if flags & (3 | O_TRUNC | open::TMPFILE_BIT) != 0 {
+            return Err(30);
+        }
+        let id = match self.lookup(fd, args[1], how.follow_final(), false) {
+            Err(2) if flags & O_CREAT != 0 => return Err(30),
+            result => result?,
+        };
+        if flags & O_CREAT != 0 && flags & 0x80 != 0 {
+            return Err(17);
+        }
+        let node = self.root.node(id);
+        if flags & O_DIRECTORY != 0 && node.kind() != DIR {
+            return Err(20);
+        }
+        if flags & O_PATH == 0 {
+            if node.kind() == LINK {
+                return Err(40);
+            }
+            process::access(node.inode(), 4)?;
+        }
+        let n = self.table.available(0, LIMIT).ok_or(24u32)?;
+        let flags = if flags & O_PATH == 0 {
+            (flags | O_LARGEFILE) & !(O_CREAT | 0x80)
+        } else {
+            flags
+        };
+        self.table.insert(n, Slot::new(Object::Node(id), flags));
+        Ok(n.into())
+    }
+    fn change(&mut self, id: usize) -> ResultCode {
+        let node = self.root.node(id);
+        if node.kind() != DIR {
+            return Err(20);
+        }
+        process::access(node.inode(), 1)?;
+        self.cwd = id;
+        Ok(0)
+    }
+    fn fcntl(&mut self, fd: u32, cmd: u32, arg: u32) -> ResultCode {
+        let slot = self.slot(fd)?;
+        match cmd {
+            0 | 1030 => self
+                .table
+                .duplicate(fd, arg, LIMIT, cmd == 1030)
+                .map(u64::from),
+            1 => Ok(slot.flag.get().into()),
+            2 => {
+                slot.flag.set(arg & 1 != 0);
+                Ok(0)
+            }
+            3 => Ok(slot.open.flags.into()),
+            _ => Err(38),
+        }
+    }
+    fn directory(&self, fd: u32, address: u64, count: u32) -> ResultCode {
+        let ofd = &self.slot(fd)?.open;
+        if ofd.flags & O_PATH != 0 {
+            return Err(9);
+        }
+        let Object::Node(dir) = ofd.object else {
+            return Err(20);
+        };
+        if self.root.node(dir).kind() != DIR {
+            return Err(20);
+        }
+        let mut done = 0usize;
+        let mut pos = ofd.pos.borrow().value;
+        while let Some((id, name, next)) = self.root.next(dir, pos) {
+            let len = (20 + name.len()).next_multiple_of(8);
+            if len > count as usize - done {
+                if done == 0 {
+                    return Err(22);
+                }
+                break;
+            }
+            let mut record = [0u8; 128];
+            record[..8].copy_from_slice(&(id as u64 + 1).to_le_bytes());
+            record[8..16].copy_from_slice(&next.to_le_bytes());
+            record[16..18].copy_from_slice(&(len as u16).to_le_bytes());
+            record[18] = (self.root.node(id).kind() >> 12) as u8;
+            record[19..19 + name.len()].copy_from_slice(name);
+            if let Err(e) = memory::store(address.wrapping_add(done as u64), &record[..len]) {
+                if done == 0 {
+                    return Err(e);
+                }
+                break;
+            }
+            pos = next;
+            done += len;
+        }
+        ofd.pos.borrow_mut().value = pos;
+        Ok(done as u64)
+    }
+
+    fn call(&mut self, n: u32, mut a: [u64; 6]) -> ResultCode {
+        let fd = a[0] as u32;
+        match n {
+            17 => {
+                let name = self.root.node(self.cwd).name;
+                if a[1] <= name.len() as u64 {
+                    return Err(34);
+                }
+                memory::store(a[0], name)?;
+                memory::store(a[0] + name.len() as u64, &[0])?;
+                Ok(name.len() as u64 + 1)
+            }
+            23 => self.table.duplicate(fd, 0, LIMIT, false).map(u64::from),
+            24 => {
+                if a[2] as u32 & !O_CLOEXEC != 0 {
+                    return Err(22);
+                }
+                if a[1] as u32 >= LIMIT {
+                    return Err(9);
+                }
+                self.table.duplicate_to(fd, a[1] as u32, a[2] != 0)?;
+                Ok(a[1] as u32 as u64)
+            }
+            25 => self.fcntl(fd, a[1] as u32, a[2] as u32),
+            29 => {
+                self.slot(fd)?;
+                Err(25)
+            }
+            49 => self.change(self.lookup(CWD, a[0], true, false)?),
+            50 if fd == CWD => Err(9),
+            50 => self.change(self.base(fd)?),
+            56 => self.open(fd, a),
+            57 => self.table.remove(&fd).map(|_| 0).ok_or(9),
+            61 => self.directory(fd, a[1], a[2] as u32),
+            71 => {
+                let input = &self.slot(a[1] as u32)?.open;
+                if input.flags & O_PATH != 0
+                    || !matches!(self.slot(fd)?.open.object, Object::Stream(1 | 2))
+                {
+                    return Err(9);
+                }
+                let Object::Node(id) = input.object else {
+                    return Err(22);
+                };
+                let node = self.root.node(id);
+                if node.kind() != FILE {
+                    return Err(22);
+                }
+                let pos = if a[2] == 0 {
+                    input.pos.borrow().value
+                } else {
+                    let mut bytes = [0; 8];
+                    memory::read(a[2], &mut bytes)?;
+                    u64::from_le_bytes(bytes)
+                };
+                if pos > i64::MAX as u64 {
+                    return Err(22);
+                }
+                let data = node.data.get(pos as usize..).unwrap_or_default();
+                let sent = memory::send(&data[..data.len().min(a[3] as usize)])?;
+                if a[2] == 0 {
+                    input.pos.borrow_mut().value = pos + sent;
+                } else {
+                    memory::store(a[2], &(pos + sent).to_le_bytes())?;
+                }
+                Ok(sent)
+            }
+            78 => {
+                if a[3] as i32 <= 0 {
+                    return Err(22);
+                }
+                let node = self.root.node(self.lookup(fd, a[1], false, true)?);
+                if node.kind() != LINK {
+                    return Err(22);
+                }
+                let len = node.data.len().min(a[3] as usize);
+                memory::store(a[2], &node.data[..len])?;
+                Ok(len as u64)
+            }
+            79 | 80 => {
+                let (id, addr) = if n == 79 {
+                    let flags = a[3] as u32;
+                    if flags & !0x1900 != 0 {
+                        return Err(22);
+                    }
+                    (
+                        self.lookup(fd, a[1], flags & 0x100 == 0, flags & 0x1000 != 0)?,
+                        a[2],
+                    )
+                } else {
+                    if fd == CWD {
+                        return Err(9);
+                    }
+                    (self.base(fd)?, a[1])
+                };
+                memory::store(addr, &stat(id, self.root.node(id)))?;
+                Ok(0)
+            }
+            62..=64 | 66 | 67 => {
+                let ofd = &self.slot(fd)?.open;
+                if ofd.flags & O_PATH != 0 {
+                    return Err(9);
+                }
+                match ofd.object {
+                    Object::Stream(channel) => {
+                        a[0] = channel.into();
+                        match n {
+                            62 | 67 => Err(29),
+                            63 => memory::input(a),
+                            64 => memory::write(a),
+                            66 => memory::writev(a),
+                            _ => unreachable!(),
+                        }
+                    }
+                    Object::Node(id) => {
+                        let node = self.root.node(id);
+                        if n == 62 {
+                            return ofd
+                                .pos
+                                .borrow_mut()
+                                .seek(Seek::File, node.data.len() as u64, a[1] as i64, a[2] as u32)
+                                .map_err(|e| if e == SeekError::NoExtent { 6 } else { 22 });
+                        }
+                        if n == 64 || n == 66 {
+                            return Err(9);
+                        }
+                        if node.kind() != FILE {
+                            return Err(21);
+                        }
+                        let start = if n == 67 {
+                            a[3]
+                        } else {
+                            ofd.pos.borrow().value
+                        };
+                        if start > i64::MAX as u64 {
+                            return Err(22);
+                        }
+                        let data = node.data.get(start as usize..).unwrap_or_default();
+                        let len = data.len().min(a[2] as usize);
+                        let mut done = 0;
+                        while done < len {
+                            let at = a[1].wrapping_add(done as u64);
+                            let end = len.min(done + 4096 - (at as usize & 4095));
+                            if let Err(e) = memory::store(at, &data[done..end]) {
+                                if done == 0 {
+                                    return Err(e);
+                                }
+                                break;
+                            }
+                            done = end;
+                        }
+                        if n == 63 {
+                            ofd.pos.borrow_mut().value = start + done as u64
+                        }
+                        Ok(done as u64)
+                    }
+                }
+            }
+            _ => Err(38),
+        }
+    }
+}
+
+pub fn call(n: u32, args: [u64; 6]) -> ResultCode {
+    FILES.0.borrow_mut().as_mut().unwrap().call(n, args)
+}
+
+pub fn events(fd: i32, requested: u16, eof: bool) -> u16 {
+    if fd < 0 {
+        return 0;
+    }
+    let owner = FILES.0.borrow();
+    let Ok(slot) = owner.as_ref().unwrap().slot(fd as u32) else {
+        return 0x20;
+    };
+    if slot.open.flags & O_PATH != 0 {
+        return 0x20;
+    }
+    match slot.open.object {
+        Object::Stream(0) if eof => 0x10,
+        Object::Stream(0) => requested & 0x41,
+        Object::Stream(_) => requested & 0x104,
+        Object::Node(_) => requested & 0x145,
+    }
+}
+
+// AArch64 Linux struct stat, with stable mount-local inode numbers.
+fn stat(id: usize, node: Node) -> [u8; 128] {
+    let mut bytes = [0; 128];
+    bytes[..8].copy_from_slice(&1u64.to_le_bytes());
+    bytes[8..16].copy_from_slice(&(id as u64 + 1).to_le_bytes());
+    bytes[16..20].copy_from_slice(&node.mode.to_le_bytes());
+    bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+    bytes[24..28].copy_from_slice(&node.uid.to_le_bytes());
+    bytes[28..32].copy_from_slice(&node.gid.to_le_bytes());
+    let size = node.data.len() as u64;
+    bytes[48..56].copy_from_slice(&size.to_le_bytes());
+    bytes[56..60].copy_from_slice(&4096u32.to_le_bytes());
+    bytes[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes());
+    for i in [72, 88, 104] {
+        bytes[i..i + 8].copy_from_slice(&node.time.to_le_bytes())
+    }
+    bytes
+}

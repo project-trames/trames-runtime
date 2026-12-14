@@ -59,25 +59,7 @@ pub(crate) fn fields(uts: &UtsAccess, uname26: bool) -> [u8; 390] {
     #[cfg(feature = "guest-amd64")]
     let machine = b"x86_64".as_slice();
     let [hostname, domainname] = uts.names();
-    let mut fields = [0; 390];
-    for (i, text) in [
-        b"Linux".as_slice(),
-        hostname.as_slice(),
-        if uname26 {
-            b"2.6.60-trames"
-        } else {
-            b"6.0.0-trames"
-        },
-        b"#1 Trames compatibility runtime",
-        machine,
-        domainname.as_slice(),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        fields[i * 65..i * 65 + text.len()].copy_from_slice(text);
-    }
-    fields
+    trames_kernel::query::uts(machine, &hostname, &domainname, uname26)
 }
 
 #[cfg(test)]

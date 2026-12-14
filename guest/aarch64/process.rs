@@ -43,6 +43,33 @@ impl Namespace for Initial {
     }
 }
 
+struct Subject<'a>(&'a Identity<Initial>);
+impl trames_kernel::files::permission::Subject for Subject<'_> {
+    fn fsuid(&self) -> u32 {
+        self.0.fsuid
+    }
+    fn in_group(&self, gid: u32) -> bool {
+        self.0.in_group(gid)
+    }
+    fn inode_cap(&self, cap: u32, uid: u32, gid: u32) -> bool {
+        self.0.inode_cap(cap, uid, gid)
+    }
+}
+
+pub fn access(inode: trames_kernel::files::permission::Inode, want: u32) -> Result<(), u32> {
+    schedule::with_state(|task| {
+        let caller = Subject(task.ids.get_or_insert_with(Default::default));
+        if inode
+            .allows(&caller, want, || None, |_, id| id)
+            .map_err(|_| 5u32)?
+        {
+            Ok(())
+        } else {
+            Err(13)
+        }
+    })
+}
+
 #[derive(Default)]
 pub struct State {
     // The boot heap is single-CPU. Static SMP profiles keep this

@@ -140,5 +140,30 @@ impl Snapshot {
         Ok(0)
     }
 }
+/// Linux new_utsname. Namespace owners supply their current names,
+/// and the caller supplies its architecture and release personality.
+pub fn uts(machine: &[u8], hostname: &[u8], domainname: &[u8], uname26: bool) -> [u8; 390] {
+    let mut fields = [0; 390];
+    for (i, text) in [
+        b"Linux".as_slice(),
+        hostname,
+        if uname26 {
+            b"2.6.60-trames"
+        } else {
+            b"6.0.0-trames"
+        },
+        b"#1 Trames compatibility runtime",
+        machine,
+        domainname,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let text = &text[..text.len().min(64)];
+        fields[i * 65..i * 65 + text.len()].copy_from_slice(text);
+    }
+    fields
+}
+
 #[cfg(test)]
 mod tests;

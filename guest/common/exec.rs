@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Boot a PIE and its ELF interpreter from an immutable launch bundle.
 //! The provider supplies file bytes, paths and arguments, never user PTEs.
-use super::{finish, window};
+use super::{
+    finish,
+    root::{Root, FILE},
+    window,
+};
 use core::{ptr, slice};
 use trames_execution::{
     elf::{Header, Layout, Segment, PAGE_SIZE, PH_SIZE},
     memory::Permissions,
     GuestAbi,
 };
+use trames_kernel::files::permission::Inode;
 
 const INPUT: usize = 0x800000;
-const LIMIT: usize = 1 << 20;
+const LIMIT: usize = 10 << 20;
 const STRINGS: u64 = 0x1ef000;
 const MAX_ITEMS: usize = 128;
 
@@ -104,12 +109,13 @@ impl<'a> Plan<'a> {
     }
 }
 
-pub fn load<A: GuestAbi>(page: impl Fn(u64, Permissions, &[u8])) -> (Start, u64) {
-    // SAFETY: boot owns the fixed launch record and two read-only 1 MiB
-    // slots. The stack is private until the first task enters userspace.
-    let [main, loader, argc, envc, size, path] = unsafe { (0x11f050 as *const [usize; 6]).read() };
-    if main > LIMIT
-        || loader > LIMIT
+pub fn load<A: GuestAbi>(
+    page: impl Fn(u64, Permissions, &[u8]),
+    check: impl Fn(Inode, u32) -> Result<(), u32> + Copy,
+) -> (Start, u64, Root) {
+    // SAFETY: boot owns the launch record and the fixed input windows.
+    let [volume, argc, envc, size, path] = unsafe { (0x11f050 as *const [usize; 5]).read() };
+    if volume > LIMIT
         || argc == 0
         || argc > MAX_ITEMS
         || envc > MAX_ITEMS - argc
@@ -119,16 +125,37 @@ pub fn load<A: GuestAbi>(page: impl Fn(u64, Permissions, &[u8])) -> (Start, u64)
     {
         finish(0xe011)
     }
-    let (program, interp, name, strings) = unsafe {
+    // SAFETY: the entire bounded archive is mapped read-only at EL1
+    // until VM destruction. No user translation can alias these bytes.
+    let (archive, name, strings) = unsafe {
         (
-            slice::from_raw_parts(INPUT as *const u8, main),
-            slice::from_raw_parts((INPUT + LIMIT) as *const u8, loader),
+            slice::from_raw_parts(INPUT as *const u8, volume),
             slice::from_raw_parts(0x121000 as *const u8, path),
             slice::from_raw_parts(0x120000 as *const u8, size),
         )
     };
-    let app = Plan::parse::<A>(program, window::BASE, Some(name));
-    let ld = Plan::parse::<A>(interp, app.layout.end.next_multiple_of(65536), None);
+    let root = Root::mount(archive).unwrap_or_else(|| finish(0xe01a));
+    let executable = |path: &[u8]| {
+        let id = root
+            .resolve(0, path, true, check)
+            .unwrap_or_else(|_| finish(0xe013));
+        let node = root.node(id);
+        if node.kind() != FILE || check(node.inode(), 1).is_err() {
+            finish(0xe01b)
+        }
+        node.data
+    };
+    let program = executable(name);
+    let linker = Header::<A>::parse(program, window::BASE)
+        .unwrap_or_else(|_| finish(0xe012))
+        .interpreter
+        .unwrap_or_else(|| finish(0xe013));
+    let app = Plan::parse::<A>(program, window::BASE, Some(linker));
+    let ld = Plan::parse::<A>(
+        executable(linker),
+        app.layout.end.next_multiple_of(65536),
+        None,
+    );
     let mut stack = [0u64; MAX_ITEMS + 48];
     stack[0] = argc as u64;
     let mut pos = 0;
@@ -193,5 +220,6 @@ pub fn load<A: GuestAbi>(page: impl Fn(u64, Permissions, &[u8])) -> (Start, u64)
             sp,
         },
         app.layout.end,
+        root,
     )
 }
