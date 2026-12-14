@@ -376,6 +376,8 @@
 
 **第二百二十九批进度**见 [AArch64 Guest 匿名临时文件与只读挂载](../validation/common-kernel-guest-arm-tmpfile-20261215.md)。M6 接入 tmpfs 的 O_TMPFILE 生命周期。HVF 与嵌套 KVM 各通过 1,923 次动态场景及 30 次 systemd 主动关机与读回。code-server 原包 Node 在原生 ARM64 Linux 可运行，Guest 仍需扩展归档和用户地址布局，支持固定地址 ELF。
 
+**第二百三十批进度**见 [AArch64 Guest 固定地址 ELF、按需装载与原版 Node](../validation/common-kernel-guest-arm-node-20261215.md)。M6 在 HVF 与嵌套 KVM 跑通 code-server 4.141.0 原包 Node 的版本查询，恢复小程序连续 exec 性能。JS 仍因 V8 地址预留超过 256 MiB 窗口而失败，下一步分离虚拟区间预留和物理页分配。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
