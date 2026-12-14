@@ -119,7 +119,7 @@ impl Pending {
         let (start, _) = launched?;
         files.install_image(self.stage.inputs);
         memory::sync_code();
-        drop(files.table.take_exec());
+        files.table.close_exec();
         process::exec(identity, readable.get());
         Ok(Some(start))
     }

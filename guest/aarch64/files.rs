@@ -14,7 +14,23 @@ use trames_kernel::files::{
     CloseOnExec, FileSlot, PositionState, Reservation, Seek, SeekError, Table,
 };
 
-pub const LIMIT: u32 = 64;
+pub fn limit() -> u32 {
+    if memory::extended_heap() {
+        65536
+    } else {
+        64
+    }
+}
+
+pub(crate) fn select_bytes(count: u32) -> u64 {
+    let owner = FILES.0.borrow();
+    let cap = owner.as_ref().unwrap().table.select_capacity();
+    u64::from(count.min(cap).div_ceil(64)) * 8
+}
+
+pub fn check_fork() -> Result<(), u32> {
+    FILES.0.borrow().as_ref().unwrap().table.check_copy()
+}
 const CWD: u32 = (-100i32) as u32;
 type ResultCode = Result<u64, u32>;
 
@@ -432,6 +448,7 @@ impl Files {
     fn fcntl(&mut self, fd: u32, cmd: u32, arg: u32) -> ResultCode {
         let slot = self.slot(fd)?;
         match cmd {
+            0 | 1030 if arg >= process::nofile() => Err(22),
             0 | 1030 => self
                 .table
                 .duplicate(fd, arg, process::nofile(), cmd == 1030)
@@ -589,7 +606,7 @@ impl Files {
                 .duplicate(fd, 0, process::nofile(), false)
                 .map(u64::from),
             24 => {
-                if a[2] as u32 & !O_CLOEXEC != 0 {
+                if fd == a[1] as u32 || a[2] as u32 & !O_CLOEXEC != 0 {
                     return Err(22);
                 }
                 if a[1] as u32 >= process::nofile() {
@@ -947,6 +964,16 @@ impl Files {
         outcome
     }
     fn admit(&mut self, n: u32, args: [u64; 6], busy: bool) -> Outcome {
+        // Leave room for cleanup and pending completions even when many
+        // tasks keep private tables. Close and shrink must stay available.
+        if (matches!(
+            n,
+            19 | 20 | 23 | 24 | 26 | 56 | 59 | 74 | 85 | 198 | 199 | 202 | 242 | 437
+        ) || n == 25 && matches!(args[1] as u32, 0 | 1030))
+            && crate::arena::metadata_room() < 8192
+        {
+            return Outcome::Ready(Err(12));
+        }
         if busy && self.conflicts(n, args) {
             return Outcome::Wait;
         }

@@ -14,6 +14,11 @@ struct Header {
     control: u64,
     capacity: u64,
 }
+// Account for independent flags and table nodes before publishing
+// SCM_RIGHTS. The uninstalled suffix is reported with MSG_CTRUNC.
+fn rights_capacity(slots: usize) -> usize {
+    slots.min(crate::arena::metadata_room().saturating_sub(8192) / 128)
+}
 impl Header {
     fn import(at: u64) -> Result<Self, u32> {
         let mut raw = [0; 56];
@@ -107,7 +112,10 @@ impl Header {
         if self.capacity != 0 {
             let mut scratch = [0; net::LOCAL_CONTROL_INLINE];
             let (data, _) = self.control(&mut scratch, msg, |slots| {
-                let count = msg.rights.as_ref().map_or(0, |r| r.fds.len().min(slots));
+                let count = msg
+                    .rights
+                    .as_ref()
+                    .map_or(0, |r| r.fds.len().min(rights_capacity(slots)));
                 let mut next = 0;
                 let mut fds = Vec::new();
                 for _ in 0..count {
@@ -136,10 +144,14 @@ impl Header {
             let Some(rights) = msg.rights.as_ref() else {
                 return (Vec::new(), false);
             };
-            let mut iter = rights.fds.iter().take(slots).map(|o| Slot {
-                open: o.clone(),
-                flag: (flags & 0x40000000 != 0).into(),
-            });
+            let mut iter = rights
+                .fds
+                .iter()
+                .take(rights_capacity(slots))
+                .map(|o| Slot {
+                    open: o.clone(),
+                    flag: (flags & 0x40000000 != 0).into(),
+                });
             installed = files.table.receive(&mut iter, process::nofile());
             (installed.clone(), installed.len() < rights.fds.len())
         });

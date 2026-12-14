@@ -234,6 +234,9 @@ static int limits(void) {
         closefd(p[i][0]);
         closefd(p[i][1]);
     }
+    // Force exactly one free slot regardless of the boot soft limit.
+    word limit[2]={64,64};
+    check(call(164,7,limit,0)==0);
     for (int fd=3;fd<63;fd++) check(call(23,1,0,0)==fd);
     check(call(59,p,0,0)==-24);
     check(call(23,1,0,0)==63);

@@ -139,8 +139,9 @@ impl Probe {
             71 => self.input(c, 8)?,
             72 => {
                 if a as i32 > 0 {
+                    let bytes = files::select_bytes(a as u32);
                     for set in [b, c, d] {
-                        self.input(set, 8)?;
+                        self.input(set, bytes)?;
                     }
                 }
                 self.input(e, 16)?;

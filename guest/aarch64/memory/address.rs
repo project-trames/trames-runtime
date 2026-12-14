@@ -27,6 +27,11 @@ const TABLES: u64 = 20 << 20;
 const METADATA: u64 = 22 << 20;
 const POOLS: u64 = 24 << 20;
 const STACKS: u64 = 26 << 20;
+const EXTENDED_END: u64 = 124 << 20;
+pub fn extended_heap() -> bool {
+    // Immutable EL1 launch record. Older providers only back through 28 MiB.
+    unsafe { (0x11f0b0 as *const u64).read() == EXTENDED_END }
+}
 const STACK: u64 = 0x1d2000;
 pub const STACK_SIZE: usize = 0x1f0000 - STACK as usize;
 const _: () = assert!(
@@ -73,7 +78,12 @@ pub(super) fn init() {
         } else {
             EXEC
         };
-        for addr in (TABLES..28 << 20)
+        let end = if extended_heap() {
+            EXTENDED_END
+        } else {
+            28 << 20
+        };
+        for addr in (TABLES..end)
             .step_by(BLOCK as usize)
             .chain((FIRST..FIRST + windows).step_by(BLOCK as usize))
             .chain((EXEC..scratch_end).step_by(BLOCK as usize))
@@ -97,7 +107,12 @@ pub(super) fn init() {
         crate::arena::extend(
             (STACKS as usize + BANKS * STACK_SIZE).next_multiple_of(65536),
             28 << 20,
-            POOLS as usize..STACKS as usize,
+            if extended_heap() {
+                28 << 20..84 << 20
+            } else {
+                POOLS as usize..STACKS as usize
+            },
+            84 << 20..end.max(84 << 20) as usize,
         );
     }
 }

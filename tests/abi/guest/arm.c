@@ -36,7 +36,7 @@ static uint64_t now(void) {
 
 // Anonymous child frames and translation tables, outside the disk
 // archive. Do not read this region from the launch bundle.
-enum { CHILD_BASE = 20 << 20, CHILD_BYTES = 8 << 20,
+enum { CHILD_BASE = 20 << 20, CHILD_BYTES = 104 << 20,
        // Sparse anonymous backing. One 64 MiB range per process.
        USER_BASE = 256 << 20, USER_BYTES = 4 * (64 << 20),
        EXEC_BASE = 640 << 20, EXEC_BYTES = USER_BYTES,
@@ -498,6 +498,7 @@ int main(int argc, char **argv) {
         *(uint64_t *)(ram + 0x11f098) = tty;
         *(uint64_t *)(ram + 0x11f0a0) = exec_scratch ? EXEC_BASE : 0;
         *(uint64_t *)(ram + 0x11f0a8) = exec_scratch ? FILE_BASE : 0;
+        *(uint64_t *)(ram + 0x11f0b0) = CHILD_BASE + CHILD_BYTES;
         if (tty && *(uint64_t *)(ram + 0x11f090)) return 2;
         memset(ram + 0x134000, 0, 0x160000 - 0x134000);
 #ifdef GUEST_STORE

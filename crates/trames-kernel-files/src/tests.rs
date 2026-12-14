@@ -53,13 +53,17 @@ fn fork_resolves_only_published_slots_and_keeps_private_exec_flags() {
     parent.insert(MAX_FDS, Slot::new(99));
     let ticket = parent.reserve::<2>(8).unwrap();
     parent.mark_exec(5, 5).unwrap();
-    let mut child = parent.fork();
-    assert_eq!(child.select_capacity(), 64);
-    assert_eq!(child.available(0, 2), Some(0));
-    assert!(Arc::ptr_eq(&child[&5].file, &parent[&5].file));
-    assert!(!parent[&5].flag.same_slot(&child[&5].flag));
+    for mut child in [parent.fork(), parent.fork_incremental()] {
+        assert_eq!(child.select_capacity(), 64);
+        assert_eq!(child.available(0, 2), Some(0));
+        assert!(Arc::ptr_eq(&child[&5].file, &parent[&5].file));
+        assert!(!parent[&5].flag.same_slot(&child[&5].flag));
+        child[&5].flag.set(false);
+        assert!(parent[&5].flag.get());
+        child[&5].flag.set(true);
+        assert_eq!(child.take_exec().len(), 1);
+    }
     parent[&5].flag.set(false);
-    assert_eq!(child.take_exec().len(), 1);
     assert!(parent.take_exec().is_empty());
     assert_eq!(parent.pending(), 2);
     parent.cancel(ticket);

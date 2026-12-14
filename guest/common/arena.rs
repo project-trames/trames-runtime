@@ -54,12 +54,59 @@ impl Blocks {
     }
 }
 
+// Multi-page vectors (poll buffers, epoll interests, table snapshots).
+// A bit denotes one buddy-pool-sized extent. Keep each allocation within
+// one row so release is constant time even for large snapshots.
+const ROW: usize = 64 * CAPACITY;
+struct Extents {
+    base: usize,
+    used: [u64; 5],
+}
+impl Extents {
+    fn claim(&mut self, n: usize) -> *mut u8 {
+        if self.base == 0 || !(1..=64).contains(&n) {
+            return null_mut();
+        }
+        let mask = u64::MAX >> (64 - n);
+        for (i, row) in self.used.iter_mut().enumerate() {
+            let mut start = row.trailing_ones() as usize;
+            while start + n <= 64 {
+                let bits = mask << start;
+                let occupied = bits & *row;
+                if occupied == 0 {
+                    *row |= bits;
+                    return (self.base + i * ROW + start * CAPACITY) as *mut u8;
+                }
+                start = 64 - occupied.leading_zeros() as usize;
+            }
+        }
+        null_mut()
+    }
+    fn release(&mut self, addr: usize, n: usize) {
+        let offset = addr - self.base;
+        let row = &mut self.used[offset / ROW];
+        let bits = (u64::MAX >> (64 - n)) << (offset % ROW / CAPACITY);
+        assert_eq!(*row & bits, bits);
+        *row &= !bits;
+    }
+    fn bytes(&self) -> usize {
+        self.used
+            .iter()
+            .map(|r| r.count_ones() as usize)
+            .sum::<usize>()
+            * CAPACITY
+    }
+}
+
 // Additional small-object pools live entirely inside the donated
 // supervisor region. Keep allocator metadata out of packet payloads.
 const STRIDE: usize = BLOCK + CAPACITY;
 const _: () = assert!(core::mem::size_of::<Buddy>() <= BLOCK);
 struct Buddy {
     pools: core::ops::Range<usize>,
+    initialized: usize,
+    hint: usize,
+    extents: Extents,
     blocks: Blocks,
     heads: [u16; TOP + 1],
     links: [Link; COUNT],
@@ -73,6 +120,12 @@ impl Buddy {
     const fn new() -> Self {
         let mut heap = Self {
             pools: 0..0,
+            initialized: 0,
+            hint: 0,
+            extents: Extents {
+                base: 0,
+                used: [0; 5],
+            },
             blocks: Blocks {
                 base: 0,
                 free: 0,
@@ -157,6 +210,7 @@ impl Buddy {
 
     fn empty(&self) -> bool {
         self.blocks.free == self.blocks.all
+            && self.extents.bytes() == 0
             && self.heads[TOP] == 0
             && self.used == 0
             && self.requests == self.releases
@@ -165,6 +219,7 @@ impl Buddy {
 
 #[repr(C, align(4096))]
 struct Arena {
+    #[cfg(any(test, not(target_arch = "aarch64")))]
     bytes: UnsafeCell<[u8; CAPACITY]>,
     state: UnsafeCell<Buddy>,
 }
@@ -172,12 +227,22 @@ struct Arena {
 impl Arena {
     const fn new() -> Self {
         Self {
+            #[cfg(any(test, not(target_arch = "aarch64")))]
             bytes: UnsafeCell::new([0; CAPACITY]),
             state: UnsafeCell::new(Buddy::new()),
         }
     }
 
     fn base(&self) -> *mut u8 {
+        // The AArch64 packer reserves a separate zeroed, EL1-only
+        // window after the user ELF image. Keep the first stack guard
+        // independent of the size of the resident allocation payload.
+        #[cfg(all(not(test), target_arch = "aarch64"))]
+        {
+            const _: () = assert!(CAPACITY == 0x20000);
+            0x190000 as *mut u8
+        }
+        #[cfg(any(test, not(target_arch = "aarch64")))]
         self.bytes.get().cast()
     }
 }
@@ -209,14 +274,41 @@ unsafe impl GlobalAlloc for Arena {
             }
             return p;
         }
+        if layout.align() > 4096 {
+            return null_mut();
+        }
+        if layout.size() > CAPACITY {
+            let n = layout.size().div_ceil(CAPACITY);
+            let p = state.extents.claim(n);
+            if !p.is_null() {
+                state.used += CAPACITY * n;
+                state.peak = state.peak.max(state.used);
+                state.requests += 1;
+            }
+            return p;
+        }
         match state.claim(layout) {
             // SAFETY: offset designates a newly reserved block in bytes.
             Some(offset) => unsafe { self.base().add(offset) },
             None => {
-                for base in state.pools.clone().step_by(STRIDE) {
-                    // SAFETY: resident disjoint pools initialized by donate.
+                // Search live pools first. Touch a fresh pool only on demand.
+                let next = (state.initialized < state.pools.end).then_some(state.initialized);
+                for base in (state.hint..state.initialized)
+                    .step_by(STRIDE)
+                    .chain((state.pools.start..state.hint).step_by(STRIDE))
+                    .chain(next)
+                {
+                    // SAFETY: donated memory is exclusive and zero is valid
+                    // for all Buddy fields. Initialize in place off-stack.
                     let pool = unsafe { &mut *(base as *mut Buddy) };
+                    if base == state.initialized {
+                        pool.heads.fill(END);
+                        pool.links.fill(Link::INACTIVE);
+                        pool.insert(0, TOP);
+                        state.initialized += STRIDE;
+                    }
                     if let Some(offset) = pool.claim(layout) {
+                        state.hint = base;
                         state.used += UNIT << Buddy::order(layout);
                         state.peak = state.peak.max(state.used);
                         state.requests += 1;
@@ -233,7 +325,12 @@ unsafe impl GlobalAlloc for Arena {
         check_gate();
         // SAFETY: GlobalAlloc requires the original live pointer and layout.
         let state = unsafe { &mut *self.state.get() };
-        if (ptr as usize).wrapping_sub(self.base() as usize) < CAPACITY {
+        if layout.size() > CAPACITY {
+            let n = layout.size().div_ceil(CAPACITY);
+            state.extents.release(ptr as usize, n);
+            state.used -= CAPACITY * n;
+            state.releases += 1;
+        } else if (ptr as usize).wrapping_sub(self.base() as usize) < CAPACITY {
             state.release(ptr as usize - self.base() as usize, layout)
         } else if state.pools.contains(&(ptr as usize)) {
             let base = state.pools.start + (ptr as usize - state.pools.start) / STRIDE * STRIDE;
@@ -267,19 +364,20 @@ unsafe fn donate(state: &mut Buddy, start: usize, end: usize) {
             && state.pools.is_empty()
     );
     let end = start + (end - start) / STRIDE * STRIDE;
-    for base in (start..end).step_by(STRIDE) {
-        let pool = unsafe { &mut *(base as *mut Buddy) };
-        pool.heads.fill(END);
-        pool.links.fill(Link::INACTIVE);
-        pool.insert(0, TOP);
-    }
+    state.hint = start;
+    state.initialized = start;
     state.pools = start..end;
 }
 
 /// SAFETY: the boot CPU donates this exclusive, aligned supervisor
 /// range for the rest of the VM lifetime, before any allocation.
 #[cfg(all(target_arch = "aarch64", not(test)))]
-pub unsafe fn extend(base: usize, end: usize, pools: core::ops::Range<usize>) {
+pub unsafe fn extend(
+    base: usize,
+    end: usize,
+    pools: core::ops::Range<usize>,
+    large: core::ops::Range<usize>,
+) {
     assert!(base != 0 && base.is_multiple_of(BLOCK) && end > base && end.is_multiple_of(BLOCK));
     let n = (end - base) / BLOCK;
     assert!(n <= 32);
@@ -287,6 +385,13 @@ pub unsafe fn extend(base: usize, end: usize, pools: core::ops::Range<usize>) {
     let state = unsafe { &mut *HEAP.state.get() };
     assert!(state.empty() && state.blocks.all == 0);
     unsafe { donate(state, pools.start, pools.end) };
+    if !large.is_empty() {
+        assert!(
+            large.start >= pools.end && large.start >= end && large.start.is_multiple_of(CAPACITY)
+        );
+        assert_eq!(large.len(), state.extents.used.len() * ROW);
+        state.extents.base = large.start;
+    }
     state.blocks = Blocks {
         base,
         all,
@@ -312,7 +417,7 @@ pub fn metadata_room() -> usize {
     let blocks = (state.blocks.all ^ state.blocks.free).count_ones() as usize;
     let capacity = CAPACITY * (1 + state.pools.len() / STRIDE);
     // Leave one buddy pool's worth for syscall and transfer state.
-    capacity.saturating_sub(state.used - blocks * BLOCK + CAPACITY)
+    capacity.saturating_sub(state.used - blocks * BLOCK - state.extents.bytes() + CAPACITY)
 }
 
 #[cfg(not(test))]
@@ -359,6 +464,38 @@ mod tests {
             for base in (start..start + 2 * STRIDE).step_by(STRIDE) {
                 assert!((*(base as *const Buddy)).empty())
             }
+            std::alloc::dealloc(start as *mut u8, area);
+        }
+    }
+    #[test]
+    fn sparse_pools_and_contiguous_extents() {
+        let heap = Arena::new();
+        let area = Layout::from_size_align(5 * ROW + 2 * CAPACITY, CAPACITY).unwrap();
+        unsafe {
+            let start = std::alloc::alloc_zeroed(area) as usize;
+            assert_ne!(start, 0);
+            donate(&mut *heap.state.get(), start, start + STRIDE);
+            (*heap.state.get()).extents.base = start + 2 * BLOCK + CAPACITY;
+            let unit = Layout::from_size_align(CAPACITY + 1, 4096).unwrap();
+            let full = Layout::from_size_align(ROW, 4096).unwrap();
+            let first = heap.alloc(unit);
+            let second = heap.alloc(unit);
+            assert_eq!(second as usize, first as usize + 2 * CAPACITY);
+            let mut rows = [null_mut(); 4];
+            for p in &mut rows {
+                *p = heap.alloc(full);
+                assert!(!p.is_null());
+            }
+            assert!(heap.alloc(full).is_null());
+            heap.dealloc(first, unit);
+            assert_eq!(heap.alloc(unit), first);
+            heap.dealloc(first, unit);
+            heap.dealloc(second, unit);
+            for p in rows {
+                heap.dealloc(p, full);
+            }
+            assert_eq!((*heap.state.get()).initialized, start);
+            assert!((*heap.state.get()).empty());
             std::alloc::dealloc(start as *mut u8, area);
         }
     }

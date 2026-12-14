@@ -61,6 +61,9 @@ pub fn wait(fd: u32) -> Result<(u32, WaitKey, bool), u32> {
 // There is no switch or sibling access between selection and insertion.
 // The child copies the parent table before the new slot is published.
 pub fn available() -> Result<u32, u32> {
+    if crate::arena::metadata_room() < 8192 {
+        return Err(12);
+    }
     FILES
         .0
         .borrow()
@@ -81,6 +84,9 @@ pub fn install(fd: u32, target: Rc<Target>, flags: u32) {
         .insert(fd, slot);
 }
 pub fn copy(task: usize, fd: u32) -> ResultCode {
+    if crate::arena::metadata_room() < 8192 {
+        return Err(12);
+    }
     let mut owner = FILES.0.borrow_mut();
     let table = &mut owner.as_mut().unwrap().table;
     let copy = table

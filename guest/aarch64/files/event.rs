@@ -7,7 +7,7 @@ use super::{
     *,
 };
 use crate::{irq, schedule, time};
-use alloc::{rc::Weak, vec::Vec};
+use alloc::{collections::BTreeMap, rc::Weak, vec::Vec};
 use core::{cell::Cell, time::Duration};
 use trames_kernel::{
     files::{
@@ -117,22 +117,25 @@ impl Io {
 
 #[derive(Default)]
 pub(super) struct Sources {
-    signals: Vec<Rc<Notify>>,
-    pipes: Vec<Rc<RefCell<Pipe>>>,
+    // A retained Rc keeps the address unique for the whole wait.
+    signals: BTreeMap<*const Notify, Rc<Notify>>,
+    pipes: BTreeMap<*const RefCell<Pipe>, Rc<RefCell<Pipe>>>,
+    pub(super) exhausted: bool,
     tty: bool,
     inbox: bool,
     earliest: Option<u64>,
 }
 impl Sources {
     pub fn clear(&mut self, files: &Files, bit: u16) {
+        self.exhausted = false;
         self.earliest = None;
         if core::mem::take(&mut self.inbox) {
             process::signalfd_wait(false)
         }
-        for signal in self.signals.drain(..) {
+        for signal in core::mem::take(&mut self.signals).into_values() {
             signal.remove(bit)
         }
-        for pipe in self.pipes.drain(..) {
+        for pipe in core::mem::take(&mut self.pipes).into_values() {
             pipe.borrow_mut().unsubscribe(bit)
         }
         if core::mem::take(&mut self.tty) {
@@ -160,17 +163,21 @@ impl Sources {
         if self.tty {
             files.tty.as_ref().unwrap().subscribe(bit)
         }
-        for signal in &self.signals {
+        for signal in self.signals.values() {
             signal.add(bit)
         }
-        for pipe in &self.pipes {
+        for pipe in self.pipes.values() {
             pipe.borrow_mut().subscribe(bit)
         }
     }
     pub(super) fn track(&mut self, s: &Rc<Notify>) {
-        if !self.signals.iter().any(|old| Rc::ptr_eq(old, s)) {
-            self.signals.push(s.clone())
+        if crate::arena::metadata_room() < 8192 {
+            self.exhausted = true;
+            return;
         }
+        self.signals
+            .entry(Rc::as_ptr(s))
+            .or_insert_with(|| s.clone());
     }
     pub fn events(
         &mut self,
@@ -190,9 +197,9 @@ impl Sources {
             }
             Object::Node(_) | Object::Info(_) => (mask & 0x145, none),
             Object::Pipe(end) => {
-                if !self.pipes.iter().any(|p| Rc::ptr_eq(p, &end.pipe)) {
-                    self.pipes.push(end.pipe.clone())
-                }
+                self.pipes
+                    .entry(Rc::as_ptr(&end.pipe))
+                    .or_insert_with(|| end.pipe.clone());
                 (end.events(mask), end.epochs())
             }
             Object::Socket(s) => {
@@ -243,6 +250,9 @@ impl Interest {
 #[derive(Default)]
 pub(super) struct Epoll {
     items: RefCell<Vec<Interest>>,
+    // Keep delivery order separate from Linux's (fd, open description)
+    // identity. Each address is pinned by the matching Weak in items.
+    index: RefCell<BTreeMap<(u32, *const Description), usize>>,
     parents: RefCell<Vec<Weak<Description>>>,
     first: Cell<usize>,
     notify: Rc<Notify>,
@@ -253,6 +263,24 @@ impl Drop for Epoll {
     }
 }
 impl Epoll {
+    fn prune(&self, items: &mut Vec<Interest>) {
+        let mut index = self.index.borrow_mut();
+        let mut next = 0;
+        let mut moved = false;
+        items.retain(|it| {
+            let key = (it.fd, it.open.as_ptr());
+            if it.open.strong_count() == 0 {
+                index.remove(&key);
+                moved = true;
+                return false;
+            }
+            if moved {
+                *index.get_mut(&key).unwrap() = next;
+            }
+            next += 1;
+            true
+        });
+    }
     // Check both directions: attaching a leaf below an existing chain
     // must obey the same depth bound as adding a new root above it.
     fn above(&self) -> u8 {
@@ -305,11 +333,18 @@ impl Epoll {
             return Err(1);
         }
         let mut items = self.items.borrow_mut();
-        items.retain(|it| it.open.strong_count() != 0);
+        // Avoid rescanning every existing registration at each ADD.
+        if op == 1
+            && (items.len() >= limit() as usize
+                || items.len() == items.capacity()
+                || crate::arena::metadata_room() < 8192)
+        {
+            self.prune(&mut items);
+        }
         let target = Rc::downgrade(open);
-        let index = items
-            .iter()
-            .position(|it| it.fd == fd && it.open.ptr_eq(&target));
+        let key = (fd, target.as_ptr());
+        let mut positions = self.index.borrow_mut();
+        let index = positions.get(&key).copied();
         epoll::validate(op, events, index.map(|i| items[i].state.events), nested)
             .map_err(|e| e.0)?;
         if op != 2 && events & epoll::EXCLUSIVE != 0 {
@@ -318,14 +353,20 @@ impl Epoll {
         let state = WatchState::new(events, data, false);
         match (op, index) {
             (1, None) => {
-                if items.len() >= LIMIT as usize {
+                if items.len() >= limit() as usize {
                     return Err(28);
                 }
+                if crate::arena::metadata_room() < 8192 {
+                    return Err(12);
+                }
+                items.try_reserve(1).map_err(|_| 12u32)?;
                 if let Object::Epoll(child) = &open.object {
                     let mut parents = child.parents.borrow_mut();
                     parents.retain(|p| p.strong_count() != 0);
+                    parents.try_reserve(1).map_err(|_| 12u32)?;
                     parents.push(Rc::downgrade(&files.slot(a[0] as u32)?.open))
                 }
+                positions.insert(key, items.len());
                 items.push(Interest {
                     fd,
                     open: target,
@@ -341,7 +382,11 @@ impl Epoll {
                         parents.swap_remove(pos);
                     }
                 }
-                items.remove(i);
+                positions.remove(&key);
+                items.swap_remove(i);
+                if let Some(moved) = items.get(i) {
+                    *positions.get_mut(&(moved.fd, moved.open.as_ptr())).unwrap() = i;
+                }
             }
             (3, Some(i)) => items[i].state = state,
             _ => return Err(2),
@@ -438,7 +483,7 @@ impl Wait {
         };
         self.sources.track(&ep.notify);
         let mut items = ep.items.borrow_mut();
-        items.retain(|it| it.open.strong_count() != 0);
+        ep.prune(&mut items);
         let eof = memory::eof();
         let mut count = 0;
         // Keep the resident path allocation-free. Only stage observations
@@ -461,6 +506,9 @@ impl Wait {
                 let at = self.out.wrapping_add(staged.len() as u64 * 16);
                 if let Some(page) = vectors::pending_range(&files.root, at, 16, true) {
                     return Progress::Page(page);
+                }
+                if staged.try_reserve(1).is_err() {
+                    return Progress::Ready(self.mask.finish(Err(12)));
                 }
                 staged.push((i, ready, epoch, record));
                 if staged.len() == self.max {
@@ -497,6 +545,9 @@ impl Wait {
         } else if process::interruptible() {
             Err(4)
         } else if self.deadline.is_none_or(|d| irq::ticks() < d) {
+            if self.sources.exhausted {
+                return Progress::Ready(self.mask.finish(Err(12)));
+            }
             self.sources.subscribe(files, bit, self.deadline);
             return Progress::Wait;
         } else {

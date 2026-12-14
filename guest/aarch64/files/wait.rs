@@ -76,7 +76,7 @@ impl Files {
             return Some(unix::Request::new(self, n, a).map(|r| Call::Unix(Box::new(r))));
         }
         if matches!(n, 72 | 73) {
-            return Some(Poll::new(n, a).map(Call::Poll));
+            return Some(Poll::new(n, a, self.table.select_capacity()).map(Call::Poll));
         }
         if matches!(n, 63..=68) {
             let open = &self.table.get(&(a[0] as u32))?.open;

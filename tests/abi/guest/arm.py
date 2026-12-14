@@ -49,6 +49,8 @@ def pack(kernel, user):
     pages(0x11f000, 0x170000, RW | 128)
     pages(0x180000, 0x190000, RW)
     ram[0x180000:0x190000] = b'\xcc' * 65536
+    # Resident boot arena payload in guest/common/arena.rs. EL1 RW, XN.
+    pages(0x190000, 0x1b0000, RW)
     pages(0x1e0000, 0x1f0000, RW | 64)
     data = user.read_bytes()
     if len(data) > 0x50000:

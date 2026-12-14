@@ -42,13 +42,12 @@ pub(super) fn mask(at: u64, len: u64) -> Result<Option<u64>, u32> {
     ))
 }
 
-// The launch descriptor table fits one LP64 word. Linux counts
+// Linux clamps nfds to the allocated table, even after a limit drop, and counts
 // readiness separately in each requested set.
 enum Output {
     Array(u64),
-    Sets([u64; 3]),
+    Sets([u64; 3], usize),
 }
-const _: () = assert!(LIMIT == 64);
 const WANT: [u16; 3] = [0xc1, 0x304, 2];
 const READY: [u16; 3] = [0xc1 | 8 | 16, 0x304 | 8, 2];
 
@@ -58,39 +57,44 @@ fn word(at: u64) -> Result<u64, u32> {
     Ok(u64::from_le_bytes(bytes))
 }
 
-fn sets(a: [u64; 6]) -> Result<(Output, Vec<Item>), u32> {
+fn sets(a: [u64; 6], capacity: u32) -> Result<(Output, Vec<Item>), u32> {
     let count = a[0] as i32;
     if count < 0 {
         return Err(22);
     }
-    if count == 0 {
-        return Ok((Output::Sets([0; 3]), Vec::new()));
-    }
+    let count = (count as u32).min(capacity) as usize;
+    let words = count.div_ceil(64);
     let out = [a[1], a[2], a[3]];
-    let mut inputs = [0; 3];
-    for (i, &at) in out.iter().enumerate() {
-        if at != 0 {
-            inputs[i] = word(at)?
-        }
-    }
     let mut items = Vec::new();
-    let mut bits = (inputs[0] | inputs[1] | inputs[2]) & (u64::MAX >> (64 - count.min(64)));
-    while bits != 0 {
-        let fd = bits.trailing_zeros() as i32;
-        let mut events = 0;
-        for (i, set) in inputs.iter().enumerate() {
-            if set & (1 << fd) != 0 {
-                events |= WANT[i]
+    for index in 0..words {
+        let mut inputs = [0; 3];
+        for (i, &at) in out.iter().enumerate() {
+            if at != 0 {
+                inputs[i] = word(at.checked_add(index as u64 * 8).ok_or(14u32)?)?;
             }
         }
-        items.push(Item {
-            fd,
-            events,
-            ready: 0,
-        });
-        bits &= bits - 1;
+        let valid = (count - 64 * index).min(64);
+        let mut bits = (inputs[0] | inputs[1] | inputs[2]) & (u64::MAX >> (64 - valid));
+        items
+            .try_reserve(bits.count_ones() as usize)
+            .map_err(|_| 12u32)?;
+        while bits != 0 {
+            let bit = bits.trailing_zeros();
+            let mut events = 0;
+            for (i, set) in inputs.iter().enumerate() {
+                if set & (1 << bit) != 0 {
+                    events |= WANT[i];
+                }
+            }
+            items.push(Item {
+                fd: (index * 64) as i32 + bit as i32,
+                events,
+                ready: 0,
+            });
+            bits &= bits - 1;
+        }
     }
-    Ok((Output::Sets(out), items))
+    Ok((Output::Sets(out, words), items))
 }
 
 // poll and epoll temporarily replace the issuing task's mask. A page
@@ -141,7 +145,7 @@ pub(super) struct Poll {
     pub mask: WaitMask,
 }
 impl Poll {
-    pub fn new(n: u32, a: [u64; 6]) -> Result<Self, u32> {
+    pub fn new(n: u32, a: [u64; 6], capacity: u32) -> Result<Self, u32> {
         let timeout = if n == 72 { a[4] } else { a[2] };
         let deadline = if timeout == 0 {
             None
@@ -161,7 +165,7 @@ impl Poll {
             } else {
                 None
             };
-            let (out, items) = sets(a)?;
+            let (out, items) = sets(a, capacity)?;
             (mask, out, items)
         } else {
             let mask = mask(a[3], a[4])?;
@@ -196,7 +200,7 @@ impl Poll {
         if let Err(e) = self.mask.begin() {
             return Progress::Ready(self.mask.finish(Err(e)));
         }
-        if matches!(self.output, Output::Sets(_))
+        if matches!(self.output, Output::Sets(..))
             && self
                 .items
                 .iter()
@@ -212,7 +216,7 @@ impl Poll {
             // observes a hangup. An exception-only pselect must keep waiting.
             let visible = match self.output {
                 Output::Array(_) => item.ready != 0,
-                Output::Sets(_) => (0..3).any(|i| item.selected(i)),
+                Output::Sets(..) => (0..3).any(|i| item.selected(i)),
             };
             ready += u64::from(visible)
         }
@@ -220,6 +224,9 @@ impl Poll {
         if ready == 0 && !interrupted && self.deadline.is_none_or(|at| irq::ticks() < at) {
             // Empty sets can still wait for a signal from a sibling
             // thread. A shared VM does not need a child process to wake.
+            if self.sources.exhausted {
+                return Progress::Ready(self.mask.finish(Err(12)));
+            }
             self.sources.subscribe(files, bit, self.deadline);
             return Progress::Wait;
         }
@@ -232,10 +239,10 @@ impl Poll {
                     Output::Array(base) => {
                         (0..self.items.len()).find_map(|i| pending(base + i as u64 * 8 + 6, 2))
                     }
-                    Output::Sets(out) => out
+                    Output::Sets(out, words) => out
                         .into_iter()
                         .filter(|&at| at != 0)
-                        .find_map(|at| pending(at, 8)),
+                        .find_map(|at| pending(at, words * 8)),
                 };
                 if let Some(page) = page {
                     return Progress::Page(page);
@@ -273,20 +280,25 @@ impl Poll {
                 }
                 Ok(ready)
             }
-            Output::Sets(out) => {
+            Output::Sets(out, words) => {
                 let mut count = 0;
                 for (i, at) in out.into_iter().enumerate() {
                     if at == 0 {
                         continue;
                     }
-                    let mut result = 0u64;
-                    for item in &self.items {
-                        if item.selected(i) {
-                            result |= 1 << item.fd;
-                            count += 1
+                    // Items are sorted by fd. Emit every imported word,
+                    // including empty words and the unused high tail.
+                    let mut items = self.items.iter().peekable();
+                    for index in 0..words {
+                        let mut result = 0u64;
+                        while let Some(item) = items.next_if(|it| it.fd as usize / 64 == index) {
+                            if item.selected(i) {
+                                result |= 1 << (item.fd % 64);
+                                count += 1
+                            }
                         }
+                        memory::store(at + index as u64 * 8, &result.to_le_bytes())?;
                     }
-                    memory::store(at, &result.to_le_bytes())?;
                 }
                 Ok(count)
             }

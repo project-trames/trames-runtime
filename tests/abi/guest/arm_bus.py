@@ -100,18 +100,13 @@ def guest(args, image, folder, address):
     if b' '.join(b' '.join(replies).split()) != EXPECTED:
         raise ValueError(output)
     print(address, calls, faults, stack, ns, 'ENOSYS', sorted(missing), warnings, flush=True)
-    known = (len(warnings) == 1
-             and warnings[0].endswith(b'Failed to set fd limit to 65536: Operation not permitted')
-             and re.search(rb'\[session uid=0 pid=2 pidfd=[0-9]+\]', warnings[0]))
-    if missing or (warnings and not (args.diagnose and known)):
+    if missing or warnings:
         raise ValueError((missing, warnings))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', action='store_true')
-    parser.add_argument('--diagnose', action='store_true',
-                        help='report the known startup gaps while checking both replies and teardown')
     parser.add_argument('runner', type=Path)
     parser.add_argument('root', type=Path)
     parser.add_argument('probe', type=Path)

@@ -9,7 +9,12 @@ use trames_kernel::{
 };
 
 pub(super) type Limits = Rc<Policy<Local<Active>>>;
-const FDS: u64 = crate::files::LIMIT as u64;
+fn ceiling() -> u64 {
+    crate::files::limit().into()
+}
+fn soft() -> u64 {
+    ceiling().min(1024)
+}
 const FIXED: FixedLimits = FixedLimits {
     stack: memory::STACK_SIZE as u64,
     tasks: schedule::TASKS as u64,
@@ -23,11 +28,15 @@ impl State {
             for resource in 0..=15 {
                 if let Some(idx) = MutableLimits::index(resource) {
                     let max = match resource {
-                        7 => FDS,
+                        7 => ceiling(),
                         8 | 12 | 13 => 0,
                         _ => FIXED.value(resource).unwrap(),
                     };
-                    values.0[idx] = (max, max);
+                    values.0[idx] = if resource == 7 {
+                        (soft(), max)
+                    } else {
+                        (max, max)
+                    };
                 }
             }
             Rc::new(Policy::new(values))
@@ -39,7 +48,7 @@ pub(super) fn copy(parent: &Limits) -> Limits {
     Rc::new(Policy::new(parent.snapshot()))
 }
 pub fn nofile() -> u32 {
-    schedule::with_state(|s| s.limits.as_ref().map_or(FDS, |p| p.get(7).0) as u32)
+    schedule::with_state(|s| s.limits.as_ref().map_or_else(soft, |p| p.get(7).0) as u32)
 }
 
 pub fn limits(number: u32, args: [u64; 6]) -> Result<u64, u32> {
@@ -54,7 +63,7 @@ pub fn limits(number: u32, args: [u64; 6]) -> Result<u64, u32> {
             let privileged = caller.has_cap(capabilities::SYS_RESOURCE);
             let p = t.policy();
             if resource != 7 && next.is_some() {
-                let old = p.exchange(resource, None, FIXED, FDS, |_| {}, privileged)?;
+                let old = p.exchange(resource, None, FIXED, ceiling(), |_| {}, privileged)?;
                 if next != Some(old) {
                     // Keep common validation and privilege errors, without
                     // committing a limit we cannot enforce.
@@ -62,7 +71,7 @@ pub fn limits(number: u32, args: [u64; 6]) -> Result<u64, u32> {
                         resource,
                         next,
                         FIXED,
-                        FDS,
+                        ceiling(),
                         |_| {},
                         privileged,
                     )?;
@@ -70,7 +79,7 @@ pub fn limits(number: u32, args: [u64; 6]) -> Result<u64, u32> {
                 }
                 return Ok(old);
             }
-            p.exchange(resource, next, FIXED, FDS, |_| {}, privileged)
+            p.exchange(resource, next, FIXED, ceiling(), |_| {}, privileged)
         })?
     }))
     .map(|_| 0)

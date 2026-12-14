@@ -110,6 +110,7 @@ pub fn create(
     if !isolated() {
         return Err(11);
     }
+    files::check_fork()?;
     let (group, session) = ids();
     let mut family = FAMILY.0.borrow_mut();
     let child = family

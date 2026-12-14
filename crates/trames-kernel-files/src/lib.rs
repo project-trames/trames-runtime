@@ -261,16 +261,28 @@ impl<S: FileSlot> Table<S> {
             .map(|fd| self.remove(&fd).unwrap())
             .collect()
     }
+    fn copies(&self) -> impl Iterator<Item = (u32, S)> + '_ {
+        self.slots
+            .iter()
+            .map(|(&fd, slot)| (fd, slot.copy_with(slot.flag().fork())))
+    }
     pub fn fork(&self) -> Self {
+        self.child(self.copies().collect())
+    }
+    /// Copy directly into tree nodes when the allocator cannot guarantee
+    /// a contiguous temporary vector for BTreeMap::from_iter.
+    pub fn fork_incremental(&self) -> Self {
+        let mut slots = BTreeMap::new();
+        for (fd, slot) in self.copies() {
+            slots.insert(fd, slot);
+        }
+        self.child(slots)
+    }
+    fn child(&self, slots: BTreeMap<u32, S>) -> Self {
         let mut free = self.free.clone();
         for &fd in &self.reserved {
             free.release(fd);
         }
-        let slots = self
-            .slots
-            .iter()
-            .map(|(&fd, slot)| (fd, slot.copy_with(slot.flag().fork())))
-            .collect();
         let select_capacity = self
             .slots
             .range(..MAX_FDS)

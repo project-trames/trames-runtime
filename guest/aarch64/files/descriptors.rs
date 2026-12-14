@@ -33,11 +33,19 @@ impl Tables {
         self.owner[task] = id;
         self.members[id] |= 1 << task;
     }
+    pub(super) fn check_copy(&self) -> Result<(), u32> {
+        // Per-slot close flags, B-tree nodes and free ranges. Descriptions
+        // themselves stay shared, even for private descriptor tables.
+        if self.len() * 128 + 8192 > crate::arena::metadata_room() {
+            return Err(12);
+        }
+        Ok(())
+    }
     fn copy(&mut self) -> usize {
         // Fork has a free task slot. Unsharing is needed only if two
         // slots name one table. Both guarantee a free table index.
         let id = self.entries.iter().position(Option::is_none).unwrap();
-        self.entries[id] = Some(Box::new(self.fork()));
+        self.entries[id] = Some(Box::new(self.fork_incremental()));
         id
     }
     pub(super) fn inherit(&mut self, task: usize, shared: bool) {
@@ -62,14 +70,36 @@ impl Tables {
         // peer sharing its address space has since detached its files.
         self.entries[self.owner[task]].as_deref_mut().unwrap()
     }
+    // The boot CPU owns the table exclusively. No membership lock needs
+    // deferred teardown. Advance past survivors once, without allocating
+    // temporary fd and slot arrays while trying to recover memory.
+    fn close_matching(&mut self, mut first: u32, last: u32, exec: bool) {
+        while first <= last {
+            let Some((&fd, _)) = self
+                .range(first..=last)
+                .find(|(_, slot)| !exec || slot.flag.get())
+            else {
+                break;
+            };
+            self.remove(&fd);
+            if fd == last {
+                break;
+            }
+            first = fd + 1;
+        }
+    }
+    pub(super) fn close_exec(&mut self) {
+        self.close_matching(0, u32::MAX, true);
+    }
     pub(super) fn close_range(&mut self, first: u32, last: u32, flags: u32) -> Result<u64, u32> {
         if first > last || flags & !(UNSHARE | CLOEXEC) != 0 {
             return Err(22);
         }
         let task = slot();
         if flags & UNSHARE != 0 && self.members[self.active] != 1 << task {
-            // Table::fork copies descriptor flags, shares descriptions
+            // The child table copies descriptor flags, shares descriptions
             // and excludes unpublished reservations. No wait in between.
+            self.check_copy()?;
             let id = self.copy();
             self.leave(task);
             self.join(task, id);
@@ -78,7 +108,7 @@ impl Tables {
         if flags & CLOEXEC != 0 {
             self.mark_exec(first, last)?;
         } else {
-            drop(self.take_range(first, last));
+            self.close_matching(first, last, false);
         }
         Ok(0)
     }
