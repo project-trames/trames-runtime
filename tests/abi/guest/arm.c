@@ -27,9 +27,9 @@
 #include <sys/ioctl.h>
 #endif
 
-enum { RAM = 4 << 20, ENDPOINT = 6 << 20, VOLUME = 8 << 20, CAPACITY = 10 << 20,
-       LARGE_VOLUME = 192 << 20, MAX_VOLUME = 64 << 20, BLOCK_BYTES = 2 << 20 };
-static size_t volume_base = VOLUME, volume_bytes = CAPACITY;
+enum { RAM = 4 << 20, ENDPOINT = 6 << 20, VOLUME = 272 << 20, CAPACITY = 10 << 20,
+       MAX_VOLUME = 128 << 20, BLOCK_BYTES = 2 << 20 };
+static size_t volume_bytes = CAPACITY;
 
 // Optional diagnostics for a frozen PID 1. The single-vCPU launch leaves
 // the report and console mapped until exit. Never treat a timeout as a
@@ -54,14 +54,16 @@ static uint64_t now(void) {
 
 // Anonymous child frames and translation tables, outside the disk
 // archive. Do not read this region from the launch bundle.
-enum { CHILD_BASE = 20 << 20, CHILD_BYTES = 104 << 20,
-       // Sparse anonymous backing. One 64 MiB range per process.
-       USER_BASE = 256 << 20, USER_BYTES = 4 * (64 << 20),
-       EXEC_BASE = 640 << 20, EXEC_BYTES = USER_BYTES,
+enum { CHILD_BASE = 400 << 20, CHILD_BYTES = 110 << 20,
+       // Sparse anonymous backing. One 256 MiB range per process.
+       USER_BASE = 1 << 30, USER_BYTES = 1 << 30,
+       EXEC_BASE = 2u << 30, EXEC_BYTES = USER_BYTES,
        // Sparse data for Guest-owned clean file pages. The first 2 MiB
        // holds EL1 metadata and is never exposed through an EL0 PTE.
-       FILE_BASE = EXEC_BASE + EXEC_BYTES, FILE_BYTES = 128 << 20 };
-_Static_assert(LARGE_VOLUME + MAX_VOLUME <= USER_BASE, "archive overlaps user frames");
+       FILE_BASE = 896 << 20, FILE_BYTES = 128 << 20 };
+_Static_assert(VOLUME + MAX_VOLUME <= CHILD_BASE && CHILD_BASE + CHILD_BYTES <= FILE_BASE &&
+               FILE_BASE + FILE_BYTES <= USER_BASE && (uint64_t)USER_BASE + USER_BYTES <= EXEC_BASE,
+               "overlapping Guest grants");
 static bool exec_scratch;
 static size_t ram_size = RAM;
 #ifndef __APPLE__
@@ -251,7 +253,7 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     create_gic();
     CHECK(hv_vm_map(ram, 0, RAM, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
     if (ram_size > RAM) {
-        CHECK(hv_vm_map(ram + RAM, volume_base, volume_bytes, HV_MEMORY_READ));
+        CHECK(hv_vm_map(ram + RAM, VOLUME, volume_bytes, HV_MEMORY_READ));
         CHECK(hv_vm_map(ram + RAM + volume_bytes, CHILD_BASE, CHILD_BYTES,
                         HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
         CHECK(hv_vm_map(ram + RAM + volume_bytes + CHILD_BYTES, USER_BASE, USER_BYTES,
@@ -385,7 +387,7 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
     if (ram_size > RAM) {
         region = (struct kvm_userspace_memory_region){
-            .slot = 1, .flags = KVM_MEM_READONLY, .guest_phys_addr = volume_base,
+            .slot = 1, .flags = KVM_MEM_READONLY, .guest_phys_addr = VOLUME,
             .memory_size = volume_bytes, .userspace_addr = (uintptr_t)(ram + RAM),
         };
         CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
@@ -512,7 +514,6 @@ int main(int argc, char **argv) {
         if (fstat(fileno(file), &st) || st.st_size < RAM + CAPACITY ||
             st.st_size > RAM + MAX_VOLUME || st.st_size % BLOCK_BYTES) return 2;
         volume_bytes = (size_t)st.st_size - RAM;
-        if (volume_bytes > CAPACITY) volume_base = LARGE_VOLUME;
     }
     if (launch) ram_size = RAM + volume_bytes + CHILD_BYTES + USER_BYTES;
     if (exec_scratch) ram_size += EXEC_BYTES + FILE_BYTES;

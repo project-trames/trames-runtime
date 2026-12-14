@@ -39,7 +39,7 @@ fn doorbell(value: u32) {
     // SAFETY: this supervisor-only device accepts a 32-bit store. The
     // host retains a kick even if it precedes the matching sleep exit.
     unsafe {
-        asm!("dsb ish", "str w0, [x1]", in("w0") value, in("x1") 0x600008u64, options(nostack));
+        asm!("dsb ish", "str w0, [x1]", in("w0") value, in("x1") crate::ENDPOINT + 0x08, options(nostack));
     }
 }
 

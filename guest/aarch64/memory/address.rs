@@ -19,15 +19,18 @@ pub(crate) use pages::{has_cold, has_shared_writer, missing};
 pub(crate) use pages::{release_files, retire_files, Mapping, Source};
 
 pub const BANKS: usize = 4;
-const EXEC: u64 = 640 << 20;
-const FIRST: u64 = 256 << 20;
+// Each 1 GiB L1 block is a sparse EL1-only direct map. L3 entries
+// expose individual private frames to EL0, never the staging block.
+const FIRST: u64 = 1 << 30;
+const EXEC: u64 = 2 << 30;
 const BLOCK: u64 = 2 << 20;
 const ENTRIES: usize = (SIZE / PAGE_SIZE) as usize;
-const TABLES: u64 = 20 << 20;
-const METADATA: u64 = 22 << 20;
-const POOLS: u64 = 24 << 20;
-const STACKS: u64 = 26 << 20;
-const EXTENDED_END: u64 = 124 << 20;
+const ARCHIVE: usize = 272 << 20;
+const TABLES: u64 = 400 << 20;
+const METADATA: u64 = 402 << 20;
+const STACKS: u64 = 412 << 20;
+const HEAP: usize = 414 << 20;
+const EXTENDED_END: u64 = 510 << 20;
 pub(crate) fn usage() -> (usize, usize, usize) {
     let (files, held) = backing::usage();
     let (heap, used) = crate::arena::usage();
@@ -37,33 +40,34 @@ pub(crate) fn usage() -> (usize, usize, usize) {
     let total = BANKS * SIZE as usize + files + heap;
     (total, total - private - held - used, private)
 }
-pub fn extended_heap() -> bool {
-    // Immutable EL1 launch record. Older providers only back through 28 MiB.
+fn extended_heap() -> bool {
+    // SAFETY: immutable supervisor launch record.
     unsafe { (0x11f0b0 as *const u64).read() == EXTENDED_END }
 }
-// The original 10 MiB archive has its own boot-time directory entries.
-// Larger images use a disjoint read-only window between GIC and user RAM.
-const ARCHIVE: usize = 192 << 20;
 pub(crate) fn archive_window() -> core::ops::Range<usize> {
-    // SAFETY: immutable launch record, zero on the legacy provider.
+    // SAFETY: immutable supervisor launch record. Reject old layouts
+    // before publishing any of the new supervisor or user translations.
     let bytes = unsafe { (0x11f0b8 as *const usize).read() };
-    if bytes == 0 || bytes == 10 << 20 {
-        return 8 << 20..18 << 20;
-    }
-    if !(12 << 20..=64 << 20).contains(&bytes) || !bytes.is_multiple_of(BLOCK as usize) {
+    if !extended_heap()
+        || scratch_enabled() != backing::enabled()
+        || !(10 << 20..=128 << 20).contains(&bytes)
+        || !bytes.is_multiple_of(BLOCK as usize)
+    {
         crate::finish(0xe011)
     }
     ARCHIVE..ARCHIVE + bytes
 }
-const _: () = assert!(ARCHIVE + (64 << 20) <= FIRST as usize);
 const STACK: u64 = 0x1d2000;
 pub const STACK_SIZE: usize = 0x1f0000 - STACK as usize;
 const _: () = assert!(
-    TABLES + BANKS as u64 * ENTRIES as u64 * 8 <= METADATA
-        && METADATA + BANKS as u64 * size_of::<pages::Map>() as u64 <= POOLS
-        && FIRST + BANKS as u64 * SIZE <= BASE
-        && BASE + SIZE <= EXEC
-        && EXEC + BANKS as u64 * SIZE <= 1 << 30
+    BASE + SIZE <= ARCHIVE as u64
+        && ARCHIVE as u64 + (128 << 20) <= TABLES
+        && TABLES + BANKS as u64 * ENTRIES as u64 * 8 <= METADATA
+        && METADATA + BANKS as u64 * size_of::<pages::Map>() as u64 <= STACKS
+        && STACKS as usize + BANKS * STACK_SIZE <= HEAP
+        && EXTENDED_END <= crate::ENDPOINT
+        && backing::END <= FIRST
+        && BANKS as u64 * SIZE == 1 << 30
 );
 // Process identity and translation owner differ during vfork. The
 // original process remains parked until exec commits or its child exits.
@@ -96,38 +100,23 @@ pub(super) fn init() {
     // SAFETY: first CPU before EL0 or secondary tasks. Provider-created
     // anonymous ranges are fresh and zero-filled, including all L3s.
     unsafe {
-        let windows = SIZE * BANKS as u64;
-        let scratch_end = if scratch_enabled() {
-            EXEC + windows
-        } else {
-            EXEC
-        };
-        let end = if extended_heap() {
-            EXTENDED_END
-        } else {
-            28 << 20
-        };
-        let archive = archive_window();
-        if archive.start == ARCHIVE {
-            for addr in archive.step_by(BLOCK as usize) {
-                let entry = directory(addr as u64);
-                assert_eq!(entry.read_volatile(), 0);
-                entry.write_volatile(addr as u64 | PXN | UXN | 0x781);
+        for addr in archive_window().step_by(BLOCK as usize) {
+            directory(addr as u64).write_volatile(addr as u64 | PXN | UXN | 0x781);
+        }
+        for addr in [FIRST, EXEC] {
+            if addr == FIRST || scratch_enabled() {
+                let l1 = (0x2000 + (addr >> 30) * 8) as *mut u64;
+                l1.write_volatile(addr | PXN | UXN | 0x701);
             }
         }
-        for addr in (TABLES..end)
-            .step_by(BLOCK as usize)
-            .chain((FIRST..FIRST + windows).step_by(BLOCK as usize))
-            .chain((EXEC..scratch_end).step_by(BLOCK as usize))
-            .chain(
-                (backing::BASE..if backing::enabled() {
-                    backing::END
-                } else {
-                    backing::BASE
-                })
-                    .step_by(BLOCK as usize),
-            )
-        {
+        for addr in (TABLES..EXTENDED_END).step_by(BLOCK as usize).chain(
+            (backing::BASE..if backing::enabled() {
+                backing::END
+            } else {
+                backing::BASE
+            })
+                .step_by(BLOCK as usize),
+        ) {
             directory(addr).write_volatile(addr | PXN | UXN | 0x701);
         }
         for addr in (STACK..0x1e0000).step_by(PAGE_SIZE as usize) {
@@ -138,13 +127,9 @@ pub(super) fn init() {
         asm!("dsb ishst", "isb", options(nostack));
         crate::arena::extend(
             (STACKS as usize + BANKS * STACK_SIZE).next_multiple_of(65536),
-            28 << 20,
-            if extended_heap() {
-                28 << 20..84 << 20
-            } else {
-                POOLS as usize..STACKS as usize
-            },
-            84 << 20..end.max(84 << 20) as usize,
+            HEAP,
+            HEAP..HEAP + (56 << 20),
+            HEAP + (56 << 20)..EXTENDED_END as usize,
         );
     }
 }

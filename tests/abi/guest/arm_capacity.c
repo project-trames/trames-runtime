@@ -190,10 +190,6 @@ static int mapped(void) {
 int main(int argc,char **argv,char **env) {
     check(argc==2 && !call(163,7,limits,0));
     char mode=argv[1][0];
-    if(mode=='l'){
-        check(limits[0]==64 && limits[1]==64 && duplicate(1,64)==-9);
-        return 0;
-    }
     if(mode=='g'){
         check(limits[0]==1024 && limits[1]==N);
         limits[1]++;

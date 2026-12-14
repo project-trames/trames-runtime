@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Run code-server's unmodified Linux arm64 Node against Debian userland."""
+import argparse
+import hashlib
+from pathlib import Path
+import re
+import subprocess
+import tarfile
+import tempfile
+
+from arm_alpine import ENV, MAX_VOLUME
+from arm_debian import LD, bundle, run, userspace
+
+LIBS = (LD, 'libc.so.6', 'libm.so.6', 'libgcc_s.so.1', 'libstdc++.so.6',
+        'libdl.so.2', 'libpthread.so.0')
+CASES = {
+    'version': (['--version'], b'v24.21.0\n'),
+    'javascript': (['-p', "process.arch+' '+(6*7)"], b'arm64 42\n'),
+    'event-loop': (['-e', "setTimeout(()=>console.log('tick'),1)"], b'tick\n'),
+    'worker': (['-e', "require('fs').stat('/tmp',(e,b)=>{if(e)throw e;console.log(b.isDirectory())})"],
+               b'true\n'),
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('package', type=Path)
+    parser.add_argument('root', type=Path)
+    parser.add_argument('runner', type=Path)
+    parser.add_argument('images', nargs='+', type=Path)
+    parser.add_argument('--native', action='store_true', help='also check native arm64 Linux')
+    parser.add_argument('--case', action='append', choices=CASES)
+    args = parser.parse_args()
+    with tarfile.open(args.package) as package:
+        entry, = [item for item in package if item.isfile() and item.name.endswith('/lib/node')]
+        if not 0 < entry.size <= MAX_VOLUME:
+            raise ValueError('invalid Node binary size')
+        node = package.extractfile(entry).read()
+    if node[:6] != b'\x7fELF\x02\x01' or node[16:20] != b'\x02\0\xb7\0':
+        raise ValueError('expected fixed-address AArch64 Linux ELF')
+    print(entry.name, len(node), hashlib.sha256(node).hexdigest(), flush=True)
+    volume = userspace(args.root, (), LIBS, {'usr/bin/node': node})
+    print('archive', len(volume), flush=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        cases = args.case or ['version']
+        if args.native:
+            path = folder / 'node'
+            path.write_bytes(node)
+            path.chmod(0o700)
+            for name in cases:
+                argv, expected = CASES[name]
+                result = subprocess.run([path, *argv], cwd=folder, env=ENV, timeout=15,
+                                        capture_output=True, check=True)
+                if (result.stdout, result.stderr) != (expected, b''):
+                    raise ValueError(result)
+                print('native', name, expected, flush=True)
+        for image in args.images:
+            print(image, flush=True)
+            for name in cases:
+                argv, expected = CASES[name]
+                ram = bundle(image, volume, ['/usr/bin/node', *argv], b'')
+                try:
+                    result = run(args.runner, folder / 'boot.ram', ram, expected, 0x4d350000,
+                                 (folder / 'disk', '8192'))
+                except ValueError as error:
+                    # Keep a failed V8 startup visible without dumping a hex stack trace.
+                    report = error.args[0]
+                    if isinstance(report, subprocess.CompletedProcess) and report.stdout:
+                        out = re.sub(r'^OUTPUT ([0-9a-f]*)$', lambda m: bytes.fromhex(
+                            m[1]).decode(errors='replace'), report.stdout, flags=re.M)
+                        raise RuntimeError(f'{name} failed ({report.returncode})\n{out}') from None
+                    raise
+                print('guest', name, expected, *result, flush=True)
+
+
+if __name__ == '__main__':
+    main()

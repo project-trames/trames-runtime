@@ -7,7 +7,7 @@ use crate::root::{Root, BLOCK_SIZE};
 use alloc::rc::Rc;
 use core::{mem::MaybeUninit, num::NonZeroU16};
 
-pub(super) const BASE: u64 = super::EXEC + super::SIZE * super::BANKS as u64;
+pub(super) const BASE: u64 = 896 << 20;
 pub(super) const END: u64 = 1 << 30;
 const FIRST: u64 = BASE + BLOCK;
 const COUNT: usize = ((END - FIRST) / PAGE_SIZE) as usize;

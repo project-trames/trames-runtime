@@ -46,7 +46,7 @@ fn take<T>(max: usize, copy: impl FnOnce(&[u8]) -> T) -> (usize, T) {
         // store completes after the provider has replaced the page.
         unsafe {
             asm!("dsb ish","str {value:w}, [{port}]","dmb ish",
-                value=in(reg) 1u32,port=in(reg) 0x600030usize,options(nostack))
+                value=in(reg) 1u32,port=in(reg) crate::ENDPOINT as usize + 0x30,options(nostack))
         };
         offset = 0;
     }

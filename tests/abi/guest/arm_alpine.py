@@ -13,7 +13,7 @@ import tempfile
 
 INTERP = '/lib/ld-musl-aarch64.so.1'
 MIB = 1 << 20
-MAX_VOLUME = 64 * MIB
+MAX_VOLUME = 128 * MIB
 ENV = {'HOME': '/', 'PATH': '/bin:/usr/bin', 'PWD': '/', 'LABEL': 'trames'}
 CASES = [
     ('args', ['/bin/sh', '-c', 'echo "$LABEL $0 $# $1 $2 $((6*7))"; exit 37',
@@ -110,11 +110,6 @@ def bundle(image, volume, argv, stdin, environ=ENV):
     capacity = max(10 * MIB, (len(volume) + block - 1) // block * block)
     ram.extend(volume)
     ram.extend(bytes(capacity - len(volume)))
-    # Keep existing 14 MiB bundles byte-compatible. EL1 maps larger
-    # archives itself, using the grant recorded by the runner.
-    if capacity == 10 * MIB:
-        for addr in range(8 * MIB, 18 * MIB, block):
-            struct.pack_into('<Q', ram, 0x3000 + (addr >> 21) * 8, addr | (3 << 53) | 0x781)
     env = [f'{k}={v}' for k, v in environ.items()]
     strings = b''.join(s.encode() + b'\0' for s in argv + env)
     if len(strings) > 4096 or len(stdin) > 65536:

@@ -42,10 +42,11 @@ def pack(kernel, user):
     put(0x3000, 0x4003)
     put(0x3008, 0x7003)
     # EL1 installs the fixed block or elastic leaf table at 0x3010.
-    put(0x3018, 0x600000 | PXN | UXN | 0x405)  # terminal device
+    # EL1 device VAs start at 512 MiB. The low IPAs stay unchanged.
+    put(0x3800, 0x600000 | PXN | UXN | 0x405)  # terminal device
     # GICv3 distributor and redistributors, EL1 Device-nGnRE.
     for addr in (0x8000000, 0xa000000):
-        put(0x3000 + (addr >> 21) * 8, addr | PXN | UXN | 0x405)
+        put(0x3800 + (addr >> 21) * 8, addr | PXN | UXN | 0x405)
     pages(0x1000, 0x5000, RW)
     pages(0x6000, 0x8000, RW)
     pages(0xa000, 0xc000, RW)

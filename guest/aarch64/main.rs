@@ -29,6 +29,8 @@ mod time;
 #[path = "../common/window.rs"]
 mod window;
 
+// EL1 device aliases live above the entire dynamic user window.
+const ENDPOINT: u64 = 512 << 20;
 static PREEMPT: Preemption = Preemption::new();
 fn boot_cpu() -> bool {
     smp::cpu() == 0
@@ -39,6 +41,7 @@ global_asm!(
     ".set lose_q31, {negative}",
     ".set clobber_q, {clobber}",
     include_str!("entry.S"),
+    endpoint = const ENDPOINT,
     clobber = const cfg!(clobber_q) as u8,
     negative = const cfg!(lose_q31) as u8,
     simd = const cfg!(kernel_simd) as u8,
@@ -72,7 +75,7 @@ fn store_notify() {
     // SAFETY: the doorbell publishes the staged request after registering
     // the waiter. IRQs stay masked until its frame is saved.
     unsafe {
-        asm!("dsb ish", "str w0, [x1]", "dmb ish", in("w0") 1u32, in("x1") 0x600010u64, options(nostack))
+        asm!("dsb ish", "str w0, [x1]", "dmb ish", in("w0") 1u32, in("x1") crate::ENDPOINT + 0x10, options(nostack))
     }
 }
 

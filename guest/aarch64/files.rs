@@ -14,12 +14,8 @@ use trames_kernel::files::{
     CloseOnExec, FileSlot, PositionState, Reservation, Seek, SeekError, Table,
 };
 
-pub fn limit() -> u32 {
-    if memory::extended_heap() {
-        65536
-    } else {
-        64
-    }
+pub const fn limit() -> u32 {
+    65536
 }
 
 pub(crate) fn select_bytes(count: u32) -> u64 {

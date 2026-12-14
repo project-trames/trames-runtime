@@ -87,7 +87,7 @@ fn exchange(slot: usize, grow: bool) -> bool {
         assert!(seq < 1 << 28);
         reply.add(1).write(seq);
         let request = seq << 4 | (slot as u32) << 1 | u32::from(grow);
-        asm!("dsb sy", "str w0, [x1]", in("w0") request, in("x1") 0x600010u64, options(nostack));
+        asm!("dsb sy", "str w0, [x1]", in("w0") request, in("x1") crate::ENDPOINT + 0x10, options(nostack));
         reply.read_volatile() == request
     }
 }

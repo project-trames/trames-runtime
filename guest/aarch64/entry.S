@@ -252,7 +252,7 @@ sync_entry:
 
 .global leave_vm
 leave_vm:
-    mov x1, #0x600000
+    mov x1, #{endpoint}
     dsb sy
     str w0, [x1]
     b .

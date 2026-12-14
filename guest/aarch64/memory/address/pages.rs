@@ -3,6 +3,7 @@
 //! Writable-volume mappings own their clean frames through close, fork
 //! and discard. No translation holds a pointer into the eviction cache.
 use super::*;
+use crate::exec::PageData;
 use crate::{
     files::Description,
     memory::{publish, USER, ZERO},
@@ -56,7 +57,32 @@ const EMPTY: Page = Page {
     noexec: false,
 };
 
+// One bit per L3 ever touched since the last exec. A stale bit costs
+// one extra leaf scan. An untouched block has zero metadata and PTEs.
+const LEAVES: usize = (BLOCK / PAGE_SIZE) as usize;
+const _: () = assert!(ENTRIES == LEAVES * 128);
+#[derive(Clone, Copy, Default)]
+struct Touched([u64; 2]);
+impl Touched {
+    fn ranges(self) -> impl Iterator<Item = core::ops::Range<usize>> {
+        self.0.into_iter().enumerate().flat_map(|(word, mut bits)| {
+            core::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let first = (word * 64 + bits.trailing_zeros() as usize) * LEAVES;
+                bits &= bits - 1;
+                Some(first..first + LEAVES)
+            })
+        })
+    }
+    fn indices(self) -> impl Iterator<Item = usize> {
+        self.ranges().flatten()
+    }
+}
+
 pub(super) struct Map {
+    touched: Touched,
     // Private resident frames only. A fork copies them, vfork borrows
     // the parent's map. Shared file frames are charged once by the pool.
     private_pages: usize,
@@ -131,6 +157,33 @@ impl Page {
     }
 }
 impl Map {
+    fn mark(&mut self, i: usize) {
+        let block = i / LEAVES;
+        self.touched.0[block / 64] |= 1 << (block % 64);
+        self.mapped[i] = true;
+    }
+    // Owner is detached. Drop live descriptions and file frames before
+    // restoring the zero-filled representation of each used block.
+    fn clear(&mut self, id: usize) {
+        for range in self.touched.ranges() {
+            self.mapped[range.clone()].fill(false);
+            let pages = &mut self.pages[range.clone()];
+            // SAFETY: table and metadata belong exclusively to this
+            // inactive bank. No other fields in Page own resources.
+            unsafe {
+                let ptr = pages.as_mut_ptr();
+                if self.files != 0 {
+                    core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(ptr, LEAVES));
+                }
+                ptr.write_bytes(0, LEAVES);
+                table(id).add(range.start).write_bytes(0, LEAVES);
+            }
+        }
+        self.touched = Touched::default();
+        self.files = 0;
+        self.volume = 0;
+        self.private_pages = 0;
+    }
     fn set(&mut self, i: usize, next: Page) {
         self.private_pages -= usize::from(self.pages[i].private_frame());
         self.private_pages += usize::from(next.private_frame());
@@ -166,8 +219,9 @@ pub(crate) fn has_shared_writer(includes: impl Fn(&Description) -> bool) -> bool
         // vCPU and holds no map borrow. No callback can schedule.
         let m = unsafe { &*metadata(id) };
         m.volume != 0
-            && m.pages
-                .iter()
+            && m.touched
+                .indices()
+                .map(|i| &m.pages[i])
                 .any(|p| p.sharing == Sharing::Writable && p.open.as_deref().is_some_and(&includes))
     })
 }
@@ -179,7 +233,8 @@ pub(super) fn revoke_eof() {
         if m.volume == 0 {
             continue;
         }
-        for (i, p) in m.pages.iter_mut().enumerate() {
+        for i in m.touched.indices() {
+            let p = &mut m.pages[i];
             if p.resident && p.file.as_ref().is_some_and(Frame::beyond) {
                 p.discard(&mut m.private_pages);
                 if id == owner_id() {
@@ -204,7 +259,7 @@ pub(crate) fn retire_files() {
             m.private_pages = 0;
             return;
         }
-        for i in 0..ENTRIES {
+        for i in m.touched.indices() {
             if m.pages[i].open.is_some() {
                 m.set(i, EMPTY);
                 m.mapped[i] = false;
@@ -218,7 +273,8 @@ pub(crate) fn release_files() {
     for id in 0..BANKS {
         let m = unsafe { &mut *metadata(id) };
         if m.files != 0 {
-            for p in &mut m.pages {
+            for i in m.touched.indices() {
+                let p = &mut m.pages[i];
                 p.file = None;
                 p.open = None;
             }
@@ -229,15 +285,7 @@ pub(crate) fn release_files() {
 }
 
 pub(super) fn reset(heap: u64) {
-    // SAFETY: detached, no outstanding map borrow, all-zero is empty.
-    unsafe {
-        let m = metadata(owner_id());
-        if (*m).files != 0 {
-            core::ptr::drop_in_place(m);
-        }
-        m.write_bytes(0, 1);
-        table(owner_id()).write_bytes(0, ENTRIES);
-    }
+    with_map(|m| m.clear(owner_id()));
     init_heap(heap);
 }
 pub(super) fn fork(id: usize) {
@@ -248,13 +296,18 @@ pub(super) fn fork(id: usize) {
         let src = &*metadata(parent);
         let child = &mut *metadata(id);
         assert_eq!(child.files, 0);
+        child.clear(id);
+        child.touched = src.touched;
         child.heap = src.heap;
         child.current = src.current;
         child.private_pages = src.private_pages;
-        child.mapped.copy_from_slice(&src.mapped);
+        for range in src.touched.ranges() {
+            child.mapped[range.clone()].copy_from_slice(&src.mapped[range]);
+        }
         child.files = src.files;
         child.volume = src.volume;
-        for (i, p) in child.pages.iter_mut().enumerate() {
+        for i in src.touched.indices() {
+            let p = &mut child.pages[i];
             *p = src.pages[i].clone();
             if p.private_frame() {
                 (private(id, i) as *mut u8)
@@ -279,17 +332,37 @@ fn fill(i: usize, data: &[u8]) {
     }
 }
 
-pub fn install(va: u64, rights: Permissions, bytes: &[u8]) {
-    assert!(contains(va) && va.is_multiple_of(PAGE_SIZE) && bytes.len() <= PAGE_SIZE as usize);
+pub fn install(va: u64, rights: Permissions, data: PageData<'_>) {
+    assert!(contains(va) && va.is_multiple_of(PAGE_SIZE));
     let i = index(va);
     with_map(|m| {
         assert!(!m.mapped[i]);
+        m.mark(i);
+        let bytes = match data {
+            PageData::Archive(bytes) => {
+                // The detached L3 is empty. First access uses the same
+                // EL1 fault path as a private archive mmap. An empty
+                // ELF tail denotes zero-filled BSS, never a SIGBUS page.
+                m.pages[i] = Page {
+                    rights,
+                    source: if bytes.is_empty() {
+                        0
+                    } else {
+                        bytes.as_ptr() as u32
+                    },
+                    length: bytes.len() as u16,
+                    ..EMPTY
+                };
+                return;
+            }
+            PageData::Staged(bytes) => bytes,
+        };
+        assert!(bytes.len() <= PAGE_SIZE as usize);
         fill(i, bytes);
         let frame = private(owner_id(), i);
         if rights.execute {
             clean_code(frame);
         }
-        m.mapped[i] = true;
         m.private_pages += 1;
         m.pages[i] = Page {
             rights,
@@ -421,7 +494,7 @@ pub fn brk(addr: u64) -> Result<u64, u32> {
             return Ok(m.current);
         }
         for i in old..new {
-            m.mapped[i] = true;
+            m.mark(i);
             m.set(
                 i,
                 Page {
@@ -553,7 +626,7 @@ impl Mapping {
                     p.source = part.as_ptr() as u32;
                     p.length = part.len().min(PAGE_SIZE as usize) as u16;
                 }
-                m.mapped[i] = true;
+                m.mark(i);
                 m.set(i, p);
             }
             Ok(address(first))

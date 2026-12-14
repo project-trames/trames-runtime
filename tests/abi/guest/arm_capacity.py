@@ -11,7 +11,6 @@ from arm_debian import SAMPLE, bundle, check, run, volume
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', action='store_true')
-    parser.add_argument('--legacy', action='store_true', help='provider without extended heap')
     parser.add_argument('runner', type=Path)
     parser.add_argument('root', type=Path)
     parser.add_argument('probe', type=Path)
@@ -27,9 +26,6 @@ def main():
             check(args, folder, archive, cases[:-3])
         for image in args.images:
             print(image, flush=True)
-            if args.legacy:
-                check(args, folder, archive, [('legacy', ['probe', 'legacy'], b'', b'', 0)], image)
-                continue
             check(args, folder, archive, cases, image)
             with tempfile.TemporaryDirectory() as disk:
                 ram = bundle(image, archive, ['/bin/probe', 'x-page'], b'')

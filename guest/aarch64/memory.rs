@@ -39,9 +39,7 @@ struct Space {
 }
 mod address;
 mod demand;
-pub(crate) use address::{
-    archive_window, extended_heap, has_cold, has_shared_writer, usage, FileFrame,
-};
+pub(crate) use address::{archive_window, has_cold, has_shared_writer, usage, FileFrame};
 pub(crate) fn cold_buffer(at: u64, len: usize, write: bool) -> Option<FileFrame> {
     let access = if write { Access::Write } else { Access::Read };
     address::missing(at, len as u64, access).map(|(_, source)| source)
@@ -64,9 +62,11 @@ const EMPTY: Space = Space {
 static SPACE: SpinLock<Space> = SpinLock::new(EMPTY);
 
 pub fn init() {
-    extent::init();
     if super::exec::enabled() {
         address::init()
+    } else {
+        // Only the static profile uses the 4 MiB supervisor alias.
+        extent::init()
     }
 }
 
@@ -459,7 +459,7 @@ mod probe {
             PHASE.store(1, Release);
             // SAFETY: test-only suspension without changing lock ownership.
             unsafe {
-                asm!("dsb ish", "str w0, [x1]", in("w0") 3u32, in("x1") 0x600008u64, options(nostack))
+                asm!("dsb ish", "str w0, [x1]", in("w0") 3u32, in("x1") crate::ENDPOINT + 0x08, options(nostack))
             }
             super::super::irq::check_deferred();
             PHASE.store(2, Release);

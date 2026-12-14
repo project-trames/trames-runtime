@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Preflight a PIE and its interpreter before replacing any user mapping.
+//! Preflight a dynamic executable and its interpreter before replacing any user mapping.
 //! The provider supplies file bytes, paths and arguments, never user PTEs.
 use super::{
     finish,
@@ -18,9 +18,10 @@ use trames_execution::{
 use trames_kernel::files::permission::Inode;
 
 // The provider supplies no stage-1 user mappings. The image, brk and
-// file/anonymous mmap occupy one contiguous user arena above device VAs.
-pub const BASE: u64 = 512 << 20;
-pub const SIZE: u64 = 64 << 20;
+// file/anonymous mmap occupy one contiguous user arena above the boot area.
+// Keep the conventional AArch64 ET_EXEC link address available.
+pub const BASE: u64 = 4 << 20;
+pub const SIZE: u64 = 256 << 20;
 const STRINGS: u64 = 0x1ef000;
 pub const MAX_ITEMS: usize = 128;
 
@@ -33,6 +34,13 @@ pub fn enabled() -> bool {
 pub struct Start {
     pub entry: u64,
     pub sp: u64,
+}
+
+/// Only immutable archive bytes outlive the launch. The next exec can
+/// overwrite staging even if it fails before replacing the old image.
+pub enum PageData<'a> {
+    Archive(&'static [u8]),
+    Staged(&'a [u8]),
 }
 
 struct Plan {
@@ -96,7 +104,10 @@ impl Plan {
         if let Some(e) = error {
             return Err(e);
         }
-        if layout.bias != bias {
+        // Only the main executable may have fixed addresses. PT_LOAD
+        // bounds above apply to both formats, and the interpreter must
+        // still be relocatable above the last application segment.
+        if layout.bias != bias && !(bias == BASE && layout.bias == 0) {
             return Err(0xe014);
         }
         Ok(Self {
@@ -118,31 +129,28 @@ impl Plan {
         Err(0xe017)
     }
 
-    fn install<A: GuestAbi>(&self, scratch: &[u8], page: &impl Fn(u64, Permissions, &[u8])) {
+    fn install<A: GuestAbi>(&self, scratch: &[u8], page: &impl Fn(u64, Permissions, PageData<'_>)) {
         for s in self.segments.iter().flatten() {
             let (start, end, file_pages) = s.file_range(self.length);
-            let data = if let Some(bytes) = self.archive {
-                &bytes[start..end]
-            } else {
-                let at = (s.base - BASE) as usize;
-                &scratch[at..at + (end - start)]
-            };
             let (file, anon) = s.protections::<A>();
             for offset in (0..s.size).step_by(PAGE_SIZE as usize) {
                 let p = if offset < file_pages { file } else { anon };
-                let part = data.get(offset as usize..).unwrap_or_default();
-                page(
-                    s.base + offset,
-                    p,
-                    &part[..part.len().min(PAGE_SIZE as usize)],
-                );
+                let at = (offset as usize).min(end - start);
+                let limit = (at + PAGE_SIZE as usize).min(end - start);
+                let data = if let Some(bytes) = self.archive {
+                    PageData::Archive(&bytes[start + at..start + limit])
+                } else {
+                    let base = (s.base - BASE) as usize;
+                    PageData::Staged(&scratch[base + at..base + limit])
+                };
+                page(s.base + offset, p, data);
             }
         }
     }
 }
 
 pub fn load<A: GuestAbi>(
-    page: impl Fn(u64, Permissions, &[u8]),
+    page: impl Fn(u64, Permissions, PageData<'_>),
     check: impl Fn(Inode) -> Result<u32, u32> + Copy,
 ) -> (
     Start,
@@ -214,7 +222,7 @@ impl Image<'_> {
     #[inline(never)]
     pub fn launch<A: GuestAbi>(
         self,
-        page: impl Fn(u64, Permissions, &[u8]),
+        page: impl Fn(u64, Permissions, PageData<'_>),
         check: impl Fn(Inode) -> Result<u32, u32> + Copy,
         descriptor: impl Fn(&[u8]) -> Result<usize, u32>,
         replace: Option<(fn(u64), [u8; 16])>,

@@ -107,7 +107,7 @@ impl Device {
         // Allow a full editing line and every legal VMIN before throttling.
         if !self.granted && !self.line.eof && self.line.queued_input() < 256 {
             self.granted = true;
-            bell(0x600028);
+            bell(crate::ENDPOINT + 0x28);
         }
     }
     pub fn subscribe(&self, bit: u16) {
@@ -138,7 +138,7 @@ impl Device {
             unsafe {
                 core::ptr::copy_nonoverlapping(bytes.as_ptr(), 0x6004 as *mut u8, bytes.len());
                 (0x6000 as *mut u32).write_volatile(bytes.len() as u32);
-                bell(0x600020);
+                bell(crate::ENDPOINT + 0x20);
                 (0x6000 as *mut u32).write_volatile(0);
             }
         }

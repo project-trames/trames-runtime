@@ -95,6 +95,9 @@ static int tasks(void){
     int fds[2];
     check(!sys(&s)&&s.tasks==1&&s.unit==1&&!s.buffers&&!s.swap&&!s.swapfree);
     check(!s.totalhigh&&!s.freehigh&&!s.reserved&&!call(59,fds,0,0));
+    // The snapshot precedes copyout. Fault in the destination BSS
+    // before measuring the exact parent charge across fork and exit.
+    check(view("/proc/meminfo"));
     check(view("/proc/meminfo"));
     long before=field("AnonPages:");
     check(before>0);

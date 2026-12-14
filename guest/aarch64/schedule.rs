@@ -792,7 +792,7 @@ fn freeze(tid: u32, lane: u64) -> ! {
             lane,
         ]);
         asm!("dsb sy", "str w0, [x1]", "2: b 2b", in("w0") 0x1840u32 + cpu as u32,
-             in("x1") 0x600018u64, options(noreturn, nostack));
+             in("x1") crate::ENDPOINT + 0x18, options(noreturn, nostack));
     }
 }
 

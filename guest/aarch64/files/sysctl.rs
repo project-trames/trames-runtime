@@ -17,11 +17,7 @@ static PID_MAX: AtomicU32 = AtomicU32::new(4194304);
 static DGRAM: AtomicU32 = AtomicU32::new(10);
 
 pub(crate) fn nr_open() -> u32 {
-    if crate::memory::extended_heap() {
-        NR_OPEN.load(Relaxed)
-    } else {
-        super::limit()
-    }
+    NR_OPEN.load(Relaxed)
 }
 pub(super) fn datagram_backlog() -> u32 {
     DGRAM.load(Relaxed)
@@ -95,14 +91,7 @@ impl Setting {
         pos: u64,
     ) -> Result<usize, u32> {
         let (min, max) = match self {
-            Self::NrOpen => (
-                64,
-                if crate::memory::extended_heap() {
-                    MAX_FDS as u64
-                } else {
-                    64
-                },
-            ),
+            Self::NrOpen => (64, MAX_FDS as u64),
             Self::FileMax => (0, i64::MAX as u64),
             Self::Threads => (1, crate::schedule::TASKS as u64),
             Self::PidMax => (301, 4194304),
