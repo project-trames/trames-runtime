@@ -340,6 +340,8 @@
 
 **第二百一十一批进度**见 [AArch64 Guest 描述符扩容与 D-Bus 严格验收](../validation/common-kernel-guest-arm-capacity-20261214.md)。M6 单 vCPU 动态入口的描述符软限制默认为 1,024，硬限制提高到 65,536。多字 pselect6、ppoll、epoll、表复制和释放已通过高编号与内存压力验证。Debian D-Bus 两种地址在 HVF、嵌套 KVM 各三种镜像共 12 次严格验收通过，未见 ENOSYS 或启动警告。下一步从 Debian systemd 的真实启动路径确认所需接口，按子系统推进。
 
+**第二百一十二批进度**见 [AArch64 Guest Debian systemd 工具与 PID 1 早期挂载](../validation/common-kernel-guest-arm-systemd-20261214.md)。M6 接入大容量只读引导卷、通用 statx 与线程名。原版 systemd 离线工具在 HVF、嵌套 KVM 各三种镜像共 48 次通过。两端直接启动 PID 1 后都在 sysfs、devtmpfs 挂载阶段冻结，本次仅观测到 mount 未实现。下一步按挂载子系统推进，保留真实 PID 1 失败检查。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
