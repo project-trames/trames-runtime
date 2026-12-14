@@ -13,6 +13,26 @@ pub const O_CLOEXEC: u32 = 0x80000;
 pub const TMPFILE_BIT: u32 = 0x400000;
 pub const O_TMPFILE: u32 = TMPFILE_BIT | O_DIRECTORY;
 const EXCL: u32 = 0x80;
+/// Stored with the inode, independent of the open description. Consume
+/// LINKABLE only after the first successful link. Subsequent ordinary
+/// hard links are allowed while at least one name remains.
+pub mod tmpfile {
+    pub const ANONYMOUS: u8 = 1;
+    pub const LINKABLE: u8 = 2;
+
+    pub fn initial(flags: u32) -> u8 {
+        ANONYMOUS
+            | if flags & super::EXCL == 0 {
+                LINKABLE
+            } else {
+                0
+            }
+    }
+
+    pub fn may_link(state: u8, links: u32) -> bool {
+        links != 0 || state & LINKABLE != 0
+    }
+}
 const DSYNC: u32 = 0x1000;
 const SYNC: u32 = 0x100000;
 const CREATE: u32 = O_CREAT | TMPFILE_BIT;

@@ -86,3 +86,21 @@ fn expanding_links_preserves_unresolved_parents_and_directory_checks() {
     assert_eq!(validate_path(b""), Err(Error::NotFound));
     assert_eq!(validate_path(&[1; MAX_PATH]), Err(Error::TooLong));
 }
+
+#[test]
+fn tmpfile_publication_is_consumed_only_on_success() {
+    for mode in [1, 2] {
+        for extra in [0, EXCL] {
+            let flags = O_TMPFILE | O_CLOEXEC | extra | mode;
+            let how = OpenHow::legacy(flags, 0o600).unwrap();
+            assert_eq!(OpenHow::strict(flags.into(), 0o600, 0), Ok(how));
+            let initial = tmpfile::initial(how.flags());
+            assert_eq!(tmpfile::may_link(initial, 0), extra == 0);
+            let published = initial & !tmpfile::LINKABLE;
+            assert!(tmpfile::may_link(published, 1));
+            assert!(!tmpfile::may_link(published, 0));
+        }
+    }
+    assert!(!tmpfile::may_link(0, 0));
+    assert!(tmpfile::may_link(0, 2));
+}

@@ -250,7 +250,8 @@ impl Vfs {
         #[cfg(all(feature = "hostfs", unix))]
         let host_source = source.clone();
         let source = match retained.filter(|node| {
-            node.tmpfile.load(Ordering::Relaxed) & 2 != 0 && node.borrow().links == 0
+            node.tmpfile.load(Ordering::Relaxed) & tmpfile::LINKABLE != 0
+                && node.borrow().links == 0
         }) {
             Some(node) => node.clone(),
             None => self.node(source)?,
@@ -291,8 +292,7 @@ impl Vfs {
                 return Err(Errno(1));
             }
             if import_executable.is_none()
-                && n.links == 0
-                && source.tmpfile.load(Ordering::Relaxed) & 2 == 0
+                && !tmpfile::may_link(source.tmpfile.load(Ordering::Relaxed), n.links)
             {
                 return Err(Errno(2));
             }
@@ -338,7 +338,9 @@ impl Vfs {
         drop(fs);
         drop(source_metadata);
         drop(parent_times);
-        source.tmpfile.fetch_and(!2, Ordering::Relaxed);
+        source
+            .tmpfile
+            .fetch_and(!tmpfile::LINKABLE, Ordering::Relaxed);
         if let Content::File(data) = &mut source.borrow_mut().content {
             data.orphan(false);
         }

@@ -394,7 +394,7 @@ impl Files {
         let mut slot = Slot::new(Object::Node(id), flags & !pty::O_NOCTTY);
         let open = Rc::get_mut(&mut slot.open).unwrap();
         open._pin = self.root.pin(id);
-        open.retired = self.root.ram(id).and_then(|r| r.retired.clone());
+        open.retired = self.root.ram(id).and_then(|r| r.retirement(id)).cloned();
         if self.root.control(id) {
             open.control = Some(alloc::boxed::Box::new(transfer::Control::new(
                 self.root.number(id),
@@ -418,9 +418,6 @@ impl Files {
     fn open(&mut self, fd: u32, args: [u64; 6]) -> ResultCode {
         let how = OpenHow::legacy(args[2] as u32, args[3] as u32).map_err(|_| 22u32)?;
         let flags = how.flags();
-        if flags & open::TMPFILE_BIT != 0 {
-            return Err(95);
-        }
         sysctl::admit(1)?;
         let n = self.table.available(0, process::nofile()).ok_or(24u32)?;
         let mut bytes = [0; MAX_PATH];
@@ -439,6 +436,7 @@ impl Files {
                 }
                 Leaf::Missing(..) => return Err(2),
                 _ if flags & O_CREAT != 0 && flags & 0x80 != 0 => return Err(17),
+                Leaf::Info(_) if flags & open::TMPFILE_BIT != 0 => return Err(20),
                 Leaf::Info(info) => {
                     if info.link && flags & O_PATH == 0 {
                         return Err(40);
@@ -456,6 +454,9 @@ impl Files {
                     };
                     self.table.insert(n, Slot::new(Object::Info(info), flags));
                     return Ok(n.into());
+                }
+                Leaf::Node(dir) if flags & open::TMPFILE_BIT != 0 => {
+                    (self.create_tmpfile(dir, how)?, true)
                 }
                 Leaf::Node(id) => (id, false),
             };

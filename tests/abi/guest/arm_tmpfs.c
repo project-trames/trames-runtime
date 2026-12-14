@@ -152,13 +152,17 @@ static int policy(void){
     long nx=six(222,0,4096,1,2,fd,0);
     check(nx>0 && call(226,nx,4096,5)==-13);
     check(!call(36,"exec",cwd,"/run/ln"));
-    check(!mount("/run",32|1|256,0) && open("/run/ln",0)==-40);
-    check(six(222,0,4096,3,1,fd,0)==-30);
+    check(mount("/run",32|1|256,0)==-16 && put(fd,"x",1)==1);
+    check(!call(215,nx,4096,0));
+    closefd(fd);
+    fd=open("/run/exec",0);
+    check(fd>=0 && !mount("/run",32|1|256,0) && open("/run/ln",0)==-40);
+    check(six(222,0,4096,3,1,fd,0)==-13);
     long ro=six(222,0,4096,1,1,fd,0);
     check(ro>0 && call(226,ro,4096,3)==-13);
-    check(open("/run/exec",2)==-30 && put(fd,"x",1)==-30 && mkdir("/run/test")==-30);
-    check(unlink("/run/exec")==-30 && call(52,fd,0,0)==-30 && call(46,fd,0,0)==-30);
-    check(!mount("/run",32,0) && put(fd,"x",1)==1 && open("/run/ln",0)>=0);
+    check(open("/run/exec",2)==-30 && put(fd,"x",1)==-9 && mkdir("/run/test")==-30);
+    check(unlink("/run/exec")==-30 && call(52,fd,0,0)==-30 && call(45,"/run/exec",0,0)==-30);
+    check(!mount("/run",32,0) && put(open("/run/exec",2),"x",1)==1 && open("/run/ln",0)>=0);
     return 0;
 }
 static int nested(void){

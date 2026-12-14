@@ -52,20 +52,18 @@ CASES = (
 )
 
 
-def volume(root, unit=SERVICE, keys=None, sysctl=None, propagation=None):
+def volume(root, unit=SERVICE, keys=None, sysctl=None, propagation=None, tmpfile=None):
     extra = {}
-    if keys:
-        unit = unit.replace(b'[Service]', b'[Service]\nKeyringMode=shared').replace(
-            b'exec /bin/true', b'exec /bin/probe s')
-        extra['usr/bin/probe'] = keys.read_bytes()
     directories = DIRECTORIES
+    if keys:
+        unit = unit.replace(b'[Service]', b'[Service]\nKeyringMode=shared')
     if propagation:
         directories += ('probe-a', 'probe-b')
-        unit = unit.replace(b'exec /bin/true', b'exec /bin/probe P')
-        extra['usr/bin/probe'] = propagation.read_bytes()
-    if sysctl:
-        unit = unit.replace(b'exec /bin/true', b'exec /bin/probe s')
-        extra['usr/bin/probe'] = sysctl.read_bytes()
+    probe = keys or sysctl or propagation or tmpfile
+    if probe:
+        case = b'P' if propagation else b'S' if tmpfile else b's'
+        unit = unit.replace(b'exec /bin/true', b'exec /bin/probe ' + case)
+        extra['usr/bin/probe'] = probe.read_bytes()
     return userspace(root, PROGRAMS, LIBS, {
         'etc/os-release': b'ID=debian\nVERSION_ID=13\n',
         'etc/passwd': b'root:x:0:0:root:/root:/bin/sh\n',
@@ -122,6 +120,8 @@ def check_service(output):
                     'Failed to read AF_UNIX datagram queue length', 'Failed at setting rlimit 1048576'):
         if failure in output:
             raise ValueError(f'manager sysctl regression: {failure}')
+    if 'Failed to use O_TMPFILE' in output:
+        raise ValueError('manager failed to create an unnamed file')
     if 'Failed to set up the root directory for shared mount propagation' in output:
         raise ValueError('manager could not share the root mount tree')
     if 'Failed to get cgroup ID' in output:
@@ -193,6 +193,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', action='store_true')
     probe = parser.add_mutually_exclusive_group()
+    probe.add_argument('--tmpfile', type=Path, help='create and publish an unnamed file on /run')
     probe.add_argument('--propagation', type=Path, help='verify shared root from inside the service')
     probe.add_argument('--sysctl', type=Path, help='check manager policy in the service')
     probe.add_argument('--keys', type=Path, help='probe the shared session in the service')
@@ -205,10 +206,10 @@ def main():
     parser.add_argument('root', type=Path)
     parser.add_argument('images', nargs='+', type=Path)
     args = parser.parse_args()
-    if args.propagation and not (args.service or args.poweroff):
-        parser.error('--propagation requires --service or --poweroff')
+    if (args.propagation or args.tmpfile) and not (args.service or args.poweroff):
+        parser.error('mount and tmpfile probes require --service or --poweroff')
     archive = volume(args.root, POWER_OFF if args.poweroff else PLACEMENT if args.service else SERVICE,
-                     args.keys, args.sysctl, args.propagation)
+                     args.keys, args.sysctl, args.propagation, args.tmpfile)
     if len(archive) <= 10 * MIB:
         raise ValueError('fixture did not exercise the large archive slot')
     version = native(args.root.resolve()) if args.native else None

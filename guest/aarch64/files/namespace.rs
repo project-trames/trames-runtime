@@ -28,6 +28,26 @@ impl Files {
         process::access(node.inode(), 3)?;
         Ok((dir, part))
     }
+    pub(super) fn create_tmpfile(&mut self, dir: usize, how: OpenHow) -> Result<usize, u32> {
+        let parent = self.root.node(dir);
+        if parent.kind() != DIR {
+            return Err(20);
+        }
+        if self.root.read_only(dir) {
+            return Err(30);
+        }
+        process::access(parent.inode(), 3)?;
+        // A persistent volume needs explicit unnamed-object support. Never
+        // emulate it with a visible staging name or an unrelated tmpfs.
+        if self.root.ram(dir).is_none() {
+            return Err(95);
+        }
+        let inode =
+            process::permission::new_inode(how.mode() & !self.mask, false, Some(parent.inode()));
+        self.root
+            .ram_mut(dir)?
+            .temporary(dir, inode, how.flags(), file_now())
+    }
     pub(super) fn create_leaf(
         &mut self,
         start: usize,

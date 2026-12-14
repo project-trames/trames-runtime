@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Real anonymous regular inodes. No temporary pathname enters the namespace.
 use super::*;
-pub(super) use trames_kernel_files::open::TMPFILE_BIT as BIT;
+pub(super) use trames_kernel_files::open::{
+    tmpfile::{initial, may_link, LINKABLE},
+    TMPFILE_BIT as BIT,
+};
 impl Vfs {
     pub(super) fn open_tmpfile<const PATH_TRUNCATE: bool>(
         &mut self,
@@ -85,7 +88,7 @@ impl Vfs {
             xattrs: attrs,
             seals: None,
         });
-        node.tmpfile = (1 | if flags & 0x80 == 0 { 2 } else { 0 }).into();
+        node.tmpfile = initial(flags).into();
         let node = Arc::new(node);
         data.track_inode(&node)?;
         drop(data);

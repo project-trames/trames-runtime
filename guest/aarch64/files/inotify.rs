@@ -314,21 +314,25 @@ impl Hub {
         };
         let e = root.entry(id);
         let mut ix = self.0.borrow_mut();
+        let label = root.ram(id).and_then(|r| r.tmp_label(id));
         let link = ix.paths.entry(id).or_insert_with(|| Live {
             inode: e.inode,
             parent: e.parent,
-            name: e.name.to_vec(),
+            name: label.unwrap_or(e.name).to_vec(),
             directory: e.directory,
-            // A newly created memfd starts unlinked. Retire its watch
-            // when the last description (including mapped ones) dies.
-            orphan: root.ram(id).is_some_and(|r| r.retired.is_some()),
+            detached: label.is_some(),
+            orphan: open.retired.is_some() && root.links(id) == Ok(0),
             ..Live::default()
         });
         link.refs += 1;
         let close = if !notify || open.flags.path_only() {
             0
         } else {
-            ix.event(e, fs::OPEN, false);
+            if label.is_some() {
+                ix.file(id, fs::OPEN);
+            } else {
+                ix.event(e, fs::OPEN, false);
+            }
             if open.flags.get() & 3 != 0 {
                 fs::CLOSE_WRITE
             } else {
@@ -346,6 +350,14 @@ impl Hub {
         match edit {
             Edit::Create(e, alias) => {
                 if alias {
+                    // A hard link with nlink == 1 published an anonymous
+                    // inode. Original descriptions in every mount view
+                    // keep their labels but no longer own watch retirement.
+                    if e.last {
+                        for path in ix.paths.values_mut().filter(|p| p.inode == e.inode) {
+                            path.orphan = false;
+                        }
+                    }
                     ix.direct(e.inode, fs::ATTRIB)
                 }
                 ix.marks.send(

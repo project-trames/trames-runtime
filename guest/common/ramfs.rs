@@ -11,6 +11,7 @@ use alloc::{
 use core::cell::Cell;
 use trames_kernel::files::{
     memfd,
+    open::tmpfile,
     permission::Inode,
     statfs::Capacity,
     times::{Stamp, Times},
@@ -22,10 +23,14 @@ struct Name {
     part: Vec<u8>,
     ino: u64,
     pin: Rc<()>,
+    // Only anonymous descriptions need this pin. Their synthetic label
+    // follows a directory rename without making the inode a child entry.
+    anonymous_parent: Option<Rc<()>>,
 }
 #[derive(Default)]
 struct Object {
     seals: Option<u32>,
+    tmpfile: u8,
     xattrs: trames_kernel::files::xattr::Attributes,
     mode: u32,
     uid: u32,
@@ -104,7 +109,7 @@ impl Retired {
     }
 }
 pub struct Ram {
-    pub(crate) retired: Option<Rc<Retired>>,
+    retired: Option<Rc<Retired>>,
     root: usize,
     names: BTreeMap<usize, Name>,
     objects: BTreeMap<u64, Object>,
@@ -134,6 +139,7 @@ impl Ram {
                     part: name.into(),
                     ino,
                     pin: Rc::new(()),
+                    anonymous_parent: None,
                 },
             )]),
             objects: BTreeMap::from([(ino, Object::new(inode, DIR, &[], crate::time::file_now()))]),
@@ -240,9 +246,10 @@ impl Ram {
             }
             let n = &self.names[&id];
             if n.part.is_empty() {
-                return Err(2);
+                parts.push(self.tmp_label(id).ok_or(2u32)?);
+            } else {
+                parts.push(n.part.as_slice());
             }
-            parts.push(&n.part);
             id = n.parent;
         }
         let mut result = Vec::new();
@@ -332,10 +339,7 @@ impl Ram {
             if Rc::strong_count(&self.names[&id].pin) != 1 {
                 continue;
             }
-            let name = self.names.remove(&id).unwrap();
-            let o = self.objects.remove(&name.ino).unwrap();
-            self.used -= o.allocated() as u64;
-            self.hint = self.hint.min(id);
+            self.release_name(id);
         }
         while let Some(id) = self.dead.iter().copied().find(|id| {
             Rc::strong_count(&self.names[id].pin) == 1
@@ -343,14 +347,17 @@ impl Ram {
                     || !self.dead.iter().any(|child| self.parent(*child) == *id))
         }) {
             self.dead.remove(&id);
-            let n = self.names.remove(&id).unwrap();
-            self.hint = self.hint.min(id);
-            let o = self.objects.get_mut(&n.ino).unwrap();
-            o.refs -= 1;
-            if o.refs == 0 {
-                self.used -= o.allocated() as u64;
-                self.objects.remove(&n.ino);
-            }
+            self.release_name(id);
+        }
+    }
+    fn release_name(&mut self, id: usize) {
+        let n = self.names.remove(&id).unwrap();
+        self.hint = self.hint.min(id);
+        let o = self.objects.get_mut(&n.ino).unwrap();
+        o.refs -= 1;
+        if o.refs == 0 {
+            self.used -= o.allocated() as u64;
+            self.objects.remove(&n.ino);
         }
     }
     fn connect(&mut self, id: usize, parent: usize, part: Vec<u8>) {
@@ -411,8 +418,20 @@ impl Ram {
         }
         Ok(self.hint)
     }
-    // Publish a nameless inode directly into the private tree. Its
-    // diagnostic name is never a component of a lookup or readdir.
+    // Only anonymous slots join the OFD retirement queue. Named aliases
+    // use ordinary unlink/reap even when the same inode began as O_TMPFILE.
+    pub(crate) fn retirement(&self, id: usize) -> Option<&Rc<Retired>> {
+        let queue = self.retired.as_ref()?;
+        self.names[&self.key(id)]
+            .anonymous_parent
+            .as_ref()
+            .map(|_| queue)
+    }
+    pub(crate) fn tmp_label(&self, id: usize) -> Option<&[u8]> {
+        self.retirement(id)?;
+        let o = self.object(id);
+        (o.tmpfile != 0).then_some(o.target.as_slice())
+    }
     pub fn anonymous(
         &mut self,
         inode: Inode,
@@ -420,24 +439,43 @@ impl Ram {
         seals: u32,
         time: Stamp,
     ) -> Result<usize, u32> {
+        let mut o = Object::new(inode, super::FILE, &[], time);
+        o.seals = Some(seals);
+        o.target = [b"/memfd:".as_slice(), name, b" (deleted)"].concat();
+        self.orphan(self.root, o)
+    }
+    pub fn temporary(
+        &mut self,
+        dir: usize,
+        inode: Inode,
+        flags: u32,
+        time: Stamp,
+    ) -> Result<usize, u32> {
+        if self.node(dir).name.is_empty() {
+            return Err(2);
+        }
+        let mut o = Object::new(inode, super::FILE, &[], time);
+        o.tmpfile = tmpfile::initial(flags);
+        o.target = alloc::format!("#{}", self.next).into_bytes();
+        self.orphan(dir, o)
+    }
+    fn orphan(&mut self, dir: usize, mut o: Object) -> Result<usize, u32> {
         let id = self.reserve_name()?;
         if self.objects.len() >= self.limit {
             return Err(28);
         }
         let ino = self.next;
         self.next += 1;
-        let mut o = Object::new(inode, super::FILE, &[], time);
         o.links = 0;
-        o.seals = Some(seals);
-        o.target = [b"/memfd:".as_slice(), name, b" (deleted)"].concat();
         self.objects.insert(ino, o);
         self.names.insert(
             id,
             Name {
-                parent: self.root,
+                parent: self.key(dir),
                 part: Vec::new(),
                 ino,
                 pin: Rc::new(()),
+                anonymous_parent: Some(self.pin(dir)),
             },
         );
         self.retired.get_or_insert_with(|| {
@@ -446,7 +484,7 @@ impl Ram {
                 slots: [const { Cell::new(0) }; WORDS],
             })
         });
-        Ok(id)
+        Ok(self.view(dir, id))
     }
     pub fn memfd_target(&self, id: usize) -> Option<&[u8]> {
         let o = self.object(id);
@@ -495,17 +533,20 @@ impl Ram {
                 ino,
                 part: Vec::new(),
                 pin: Rc::new(()),
+                anonymous_parent: None,
             },
         );
         self.connect(id, dir, part.to_vec());
     }
     pub fn link(&mut self, source: usize, dir: usize, part: &[u8]) -> Result<usize, u32> {
-        if self.links(source) == 0 {
+        let object = self.object(source);
+        if !tmpfile::may_link(object.tmpfile, object.links) {
             return Err(2);
         }
         let id = self.vacant(dir, part)?;
         let ino = self.number(source);
         let o = self.object_mut(source);
+        o.tmpfile &= !tmpfile::LINKABLE;
         o.links += 1;
         o.refs += 1;
         o.times.changed(crate::time::file_now());

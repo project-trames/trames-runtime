@@ -251,7 +251,7 @@ impl Files {
                         (id, None)
                     };
                     let mut slot = self.node_slot(id, O_PATH | (flags & O_CLOEXEC), end);
-                    if self.root.ram(id).is_some_and(|r| r.retired.is_some()) {
+                    if slot.open.retired.is_some() {
                         self.hub.open(&self.root, &mut slot);
                     }
                     self.table.insert(number, slot);

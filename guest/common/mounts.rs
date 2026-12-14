@@ -546,6 +546,9 @@ impl Root {
             return Err(22);
         }
         let id = self.detached_tree(tree, None, flags)?;
+        if flags & MS_RDONLY != 0 && self.ram_root(id).is_some() {
+            self.reconfigure(id, &[], Some(true))?;
+        }
         self.publish_tree(id, target, guard)
     }
     // One internal shmem instance for the lifetime of the Guest.
@@ -840,6 +843,16 @@ impl Root {
     }
     pub fn remount(&mut self, id: usize, options: Options) -> Result<(), u32> {
         let i = self.attached(id)?;
+        let m = self.3.slots[i].as_ref().unwrap();
+        let readonly = options.flags & MS_RDONLY != 0;
+        if readonly && m.writers_active() {
+            return Err(16);
+        }
+        // MS_REMOUNT changes the underlying tmpfs as well as this view.
+        // MS_BIND limits the change (and writer check) to this attachment.
+        if options.flags & BIND == 0 && m.ram.is_some() {
+            self.reconfigure(id, &[], Some(readonly))?;
+        }
         let m = self.3.slots[i].as_mut().unwrap();
         let times = if options.preserve_atime {
             m.flags & ATIME_FLAGS

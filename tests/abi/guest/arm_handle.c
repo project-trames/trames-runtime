@@ -151,8 +151,12 @@ static int views(void){
     check(use(other,&h,0)==-116);
     long f=use(v,&h,2);
     check(f>=0&&call(64,f,"z",1)==1);
+    check(six(40,0,"b",0,4096|32|1,0,0)==-16);
     closefd(f);
-    check(!six(40,0,"b",0,4096|32|1,0,0));
+    check(six(40,0,"b",0,4096|32|1,0,0)==-16);
+    closefd(fd);
+    fd=open("b/x",0);
+    check(fd>=0 && !six(40,0,"b",0,4096|32|1,0,0));
     check(use(v,&h,2)==-30);
     check(!rename("a/sub/x","a/moved")&&use(v,&h,0)==-116);
     f=use(d,&h,0);

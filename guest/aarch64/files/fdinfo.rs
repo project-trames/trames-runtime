@@ -86,7 +86,11 @@ impl Info {
             if let Some(name) = files.root.ram(id).and_then(|r| r.memfd_target(id)) {
                 return Ok(name.to_vec());
             }
-            return files.root.directory_path(id).map(Cow::into_owned);
+            let mut target = files.root.directory_path(id).map(Cow::into_owned)?;
+            if files.root.ram(id).and_then(|r| r.tmp_label(id)).is_some() {
+                target.extend_from_slice(b" (deleted)");
+            }
+            return Ok(target);
         }
         let stat = files.slot_stat(slot)?;
         let ino = u64::from_le_bytes(stat[8..16].try_into().unwrap());
