@@ -34,6 +34,7 @@ def pack(kernel, user):
 
     map_pages(0x1000, 0x5000, NX | 2)
     map_pages(0xf0000, 0x100000, NX | 2)
+    map_pages(0x190000, 0x191000, NX | 6)  # probe timing records
     map_pages(0x1c0000, 0x1d0000, NX | 6)
     map_pages(0x1e0000, 0x1f0000, NX | 6)
     # 0x1a0000 is reserved, zero-filled, and initially non-present.
@@ -61,7 +62,11 @@ def pack(kernel, user):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--simd', action='store_true', help='enable SSE2 and save state on entry')
-    simd = parser.parse_args().simd
+    parser.add_argument('--negative', action='store_true', help='lose XMM14 on purpose (SSE2 only)')
+    options = parser.parse_args()
+    simd = options.simd
+    if options.negative and not simd:
+        parser.error('--negative requires --simd')
     target = 'x86_64-unknown-none'
     if simd:
         # Keep the kernel code model, no red zone, same linker and panic policy.
@@ -75,6 +80,10 @@ def main():
     args, directory = kernel_inputs(target, ['--features', 'guest-amd64'], rebuild_core=simd)
     if simd:
         args.extend(['--cfg', 'kernel_simd'])
+    if options.negative:
+        args.extend(['--cfg', 'lose_xmm14'])
+        directory = directory / 'negative'
+        directory.mkdir(exist_ok=True)
     kernel = directory / 'guest-kernel'
     user = directory / 'guest-user'
     src = Path('guest/amd64')

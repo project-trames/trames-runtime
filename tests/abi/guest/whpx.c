@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <WinHvPlatform.h>
 #include <stdio.h>
+#include "timing.h"
 
 #define CHECK(expr) do { HRESULT hr = (expr); if (FAILED(hr)) { \
     fprintf(stderr, "%s failed: %#lx\n", #expr, (unsigned long)hr); return 2; \
@@ -50,7 +51,9 @@ int main(int argc, char **argv) {
     CHECK(WHvSetVirtualProcessorRegisters(vm, 0, names, ARRAYSIZE(names), values));
 
     WHV_RUN_VP_EXIT_CONTEXT stop = {0};
+    struct stamp start = sample();
     CHECK(WHvRunVirtualProcessor(vm, 0, &stop, sizeof(stop)));
+    report(ram, start, sample());
     CHECK(WHvDeleteVirtualProcessor(vm, 0));
     CHECK(WHvDeletePartition(vm));
     VirtualFree(ram, 0, MEM_RELEASE);

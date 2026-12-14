@@ -11,6 +11,10 @@ _start:
     mov eax, 186
     syscall
     mov fs:[0], rax
+    cmp eax, 1
+    jne 1f
+    call timings
+1:
     mov rbp, rsp
     mov rbx, 0x123456789abcdef0
     fninit
@@ -214,3 +218,45 @@ mxcsr2:
     .long 0x3f80
 cw2:
     .short 0x0b7f
+
+// Each column has the same loop and result check. The first row warms up.
+// Record all ticks in a dedicated user page without calling the host.
+.macro stamp
+    lfence
+    rdtsc
+    lfence
+    shl rdx, 32
+    or rax, rdx
+.endm
+.macro batch nr, result
+    mov r14d, 4096
+    stamp
+    mov r15, rax
+2:
+    mov eax, \nr
+.if \nr != 1
+    syscall
+.endif
+    cmp eax, \result
+    jne fail
+    dec r14d
+    jnz 2b
+    stamp
+    sub rax, r15
+    mov [rdi], rax
+    add rdi, 8
+.endm
+timings:
+    mov edi, 0x190010
+    mov r13d, 101
+    stamp
+    mov [0x190000], rax
+3:
+    batch 1, 1
+    batch 0x7fff0000, 0x7fff0000
+    batch 186, 1
+    dec r13d
+    jnz 3b
+    stamp
+    mov [0x190008], rax
+    ret

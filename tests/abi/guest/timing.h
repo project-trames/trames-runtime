@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scale guest TSC samples by the host's wall time and TSC over the same
+// vCPU run. Record both spans so a clock mismatch is visible to the reader.
+#include <stdint.h>
+#ifdef _WIN32
+#include <intrin.h>
+static double now_seconds(void) {
+    LARGE_INTEGER now, hz;
+    QueryPerformanceFrequency(&hz);
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart / (double)hz.QuadPart;
+}
+#else
+#include <time.h>
+#include <x86intrin.h>
+static double now_seconds(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &now);
+    return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
+}
+#endif
+
+struct stamp {
+    double wall;
+    uint64_t tsc;
+};
+
+static struct stamp sample(void) {
+    struct stamp s;
+    s.wall = now_seconds();
+    _mm_lfence();
+    s.tsc = __rdtsc();
+    _mm_lfence();
+    return s;
+}
+
+static void report(void *ram, struct stamp start, struct stamp end) {
+    const uint64_t *ticks = (const uint64_t *)((char *)ram + 0x190000);
+    printf("SPAN %.0f %llu %llu\n", (end.wall - start.wall) * 1e9,
+           (unsigned long long)(end.tsc - start.tsc),
+           (unsigned long long)(ticks[1] - ticks[0]));
+    for (int i = 0; i < 101; ++i) {
+        printf("ROW %llu %llu %llu\n", (unsigned long long)ticks[2 + 3*i],
+               (unsigned long long)ticks[3 + 3*i], (unsigned long long)ticks[4 + 3*i]);
+    }
+}

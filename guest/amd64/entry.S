@@ -113,6 +113,9 @@ syscall_entry:
     save
     mov rdi, rsp
     enter_fp
+    // The null probe pays the same entry and FP policy, with no Rust call.
+    cmp dword ptr [rdi + 14*8], 0x7fff0000
+    je 1f
     call dispatch
     test eax, eax
     jz 1f
@@ -126,6 +129,10 @@ syscall_entry:
 .endif
     call switch_task
 1:
+.if lose_xmm14
+    // Only the explicitly broken test image corrupts the saved user lane.
+    mov qword ptr [rsp + 160 + 14*16], 0
+.endif
     leave_fp
     restore
     swapgs

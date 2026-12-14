@@ -5,6 +5,7 @@
 #include <linux/kvm.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "timing.h"
 #include <stdlib.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -59,7 +60,9 @@ int main(int argc, char **argv) {
 
     // No loop servicing guest syscalls or faults. Anything except the final
     // verification result (including a reset on a triple fault) fails the run.
+    struct stamp start = sample();
     call(cpu, KVM_RUN, 0);
+    report(ram, start, sample());
     call(cpu, KVM_GET_REGS, &regs);
     if (run->exit_reason != KVM_EXIT_IO || run->io.port != 0xf4 ||
         run->io.direction != KVM_EXIT_IO_OUT || run->io.count != 1 || run->io.size != 4) {

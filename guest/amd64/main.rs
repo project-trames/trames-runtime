@@ -22,7 +22,9 @@ use schedule::Action;
 
 global_asm!(
     ".set kernel_simd, {enabled}",
+    ".set lose_xmm14, {negative}",
     include_str!("entry.S"),
+    negative = const cfg!(lose_xmm14) as u8,
     enabled = const cfg!(kernel_simd) as u8,
 );
 
