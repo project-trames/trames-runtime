@@ -54,6 +54,17 @@ def main():
                  'usr/bin/high': misplaced(probe, 704 << 20), 'usr/bin/text': misplaced(probe, TEXT),
                  directory + '/probe': probe}
         volume = userspace(args.root, (), (LD, 'libc.so.6'), files, directories=[directory])
+        # Supply a proc subtree so only /dev/null is synthesized. The
+        # last available archive slot must not alias the first mount.
+        indexed = {'usr/bin/probe': probe, 'proc/sample': b''}
+        def archive():
+            return userspace(args.root, (), (LD, 'libc.so.6'), indexed, directories=['proc'])
+        with tarfile.open(fileobj=io.BytesIO(archive())) as initial:
+            free = 16384 - 1 - len(initial.getmembers())
+        indexed.update((f'f{i}', b'') for i in range(free))
+        full = archive()
+        indexed['overflow'] = b''
+        over = archive()
         for image in args.images:
             print(image, flush=True)
             for name in ('faults', 'guard', 'low', 'high', 'text', 'long'):
@@ -79,6 +90,10 @@ def main():
             header[148:156] = f'{sum(header):06o}\0 '.encode()
             run(args.runner, folder / 'boot.ram', ram, b'', 0xe01a)
             print('rejected prefix traversal', flush=True)
+            for data, code in ((full, 0x4d350000), (over, 0xe01a)):
+                ram = bundle(image, data, ['/bin/probe', 'guard'], b'')
+                run(args.runner, folder / 'boot.ram', ram, b'', code)
+            print('archive index boundary verified', flush=True)
 
 
 if __name__ == '__main__':

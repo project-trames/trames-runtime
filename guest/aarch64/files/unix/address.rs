@@ -67,6 +67,9 @@ impl Files {
     pub(in crate::files) fn bind(&mut self, a: [u64; 6]) -> Result<Option<u64>, u32> {
         let s = self.slot(a[0] as u32)?.open.socket()?.clone();
         let name = input(a[1], a[2] as u32)?;
+        if s.tcp.is_some() {
+            return s.bind_tcp(self, &name).map(Some);
+        }
         if s.route.is_some() {
             return s.bind_route(self, &name).map(Some);
         }
@@ -196,7 +199,7 @@ impl Socket {
             *wait = Some(remote.notify.clone());
             return Err(11);
         }
-        let accepted = files.unix.allocate(self.kind, None)?;
+        let accepted = files.unix.allocate(self.kind, 1)?;
         *accepted.name.borrow_mut() = remote.name.borrow().clone();
         accepted.inherit(&remote);
         Self::pair(self, &accepted, l.identity);
@@ -205,7 +208,13 @@ impl Socket {
         remote.notify.wake();
         Ok(0)
     }
-    pub(super) fn accept(&self, files: &mut Files, status: u32, at: u64, len: u64) -> ResultCode {
+    pub(super) fn accept(
+        self: &Rc<Self>,
+        files: &mut Files,
+        status: u32,
+        at: u64,
+        len: u64,
+    ) -> ResultCode {
         if self.kind == 2 {
             return Err(95);
         }
@@ -214,6 +223,8 @@ impl Socket {
         let mut owner = self.listener.borrow_mut();
         let l = owner.as_mut().ok_or(22u32)?;
         let next = l.pending.pop_front().ok_or(11u32)?;
+        drop(owner);
+        self.promote(files);
         self.notify.wake();
         if at != 0 {
             output(at, len, &next.peer_name()?)?;

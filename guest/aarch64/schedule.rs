@@ -24,6 +24,9 @@ pub use registration::{release_robust, robust, target};
 #[path = "../common/queue.rs"]
 mod queue;
 pub use queue::TASKS;
+// Local slot membership, distinct from a TID, signal set or futex bitset.
+pub(crate) type TaskMask = u64;
+const _: () = assert!(TASKS <= TaskMask::BITS as usize);
 use queue::{Departure, Key, Queue, Saved, State};
 
 struct Active(Cell<Key>);
@@ -44,7 +47,6 @@ struct Alarm {
 
 // The external grant is single-flight. Only the TID-tagged owner can
 // receive its result. Other callers may already have a transfer cursor.
-#[derive(Default)]
 struct Io {
     owner: Option<Key>,
     waiting: [Option<Key>; TASKS],
@@ -52,7 +54,7 @@ struct Io {
 
 struct Run {
     io: Io,
-    file_waiters: u32,
+    file_waiters: TaskMask,
     alarms: [Option<Alarm>; TASKS],
     queue: Queue,
     sleeping: [bool; 2],
@@ -66,7 +68,10 @@ struct Run {
 impl Default for Run {
     fn default() -> Self {
         Self {
-            io: Io::default(),
+            io: Io {
+                owner: None,
+                waiting: [None; TASKS],
+            },
             file_waiters: 0,
             alarms: [None; TASKS],
             queue: Queue::default(),
@@ -104,6 +109,10 @@ impl Run {
 }
 static QUEUE: SpinLock<Option<Run>> = SpinLock::new(None);
 type Waiters = Bucket<Key, TASKS>;
+// Each shard must accommodate every task waiting on the same word.
+// Place the fixed table in the existing EL1 RW data window. The boot
+// zero segment is too small for 64 full shards and the saved frames.
+#[link_section = ".data.futex"]
 static WAITERS: [SpinLock<Waiters>; SHARDS] = [const { SpinLock::new(Waiters::EMPTY) }; SHARDS];
 
 #[repr(u32)]
@@ -528,7 +537,7 @@ pub fn slot() -> usize {
     active().slot
 }
 pub fn park_files() {
-    let bit = 1u32 << slot();
+    let bit = (1 as TaskMask) << slot();
     let mut owner = smp::lock(&QUEUE);
     let run = owner.get_or_insert_with(Run::default);
     assert_eq!(run.file_waiters & bit, 0);
@@ -537,7 +546,7 @@ pub fn park_files() {
 
 // Single CPU, no IRQ or handoff between subscribing and parking.
 // A timeout and multiple endpoints may all try to wake the same slot.
-pub fn wake_files(mask: u32) {
+pub fn wake_files(mask: TaskMask) {
     if mask == 0 {
         return;
     }
@@ -902,7 +911,7 @@ fn select(
                 .iter()
                 .any(|&(_, s)| matches!(s, State::Active | State::Starting))
         {
-            let ended = q.free == (1 << TASKS) - 1;
+            let ended = q.free == queue::ALL;
             let status = run.status.unwrap_or(0);
             run.finished = true;
             drop(owner);

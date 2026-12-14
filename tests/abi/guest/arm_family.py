@@ -24,10 +24,10 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         if args.native:
-            check(args, folder, volume, cases)
+            check(args, folder, volume, cases + [('many', ['probe', 'many'], b'', b'', 0)])
         for image in args.images:
             print(image, flush=True)
-            check(args, folder, volume, cases, image)
+            check(args, folder, volume, cases + [('many', ['probe', 'many-limit'], b'', b'', 0)], image)
 
 
 if __name__ == '__main__':

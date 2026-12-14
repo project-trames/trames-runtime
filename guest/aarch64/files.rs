@@ -159,7 +159,8 @@ struct Files {
     streams: [metadata::Local; 3],
     tty: Option<tty::Device>,
     controllers: alloc::collections::BTreeMap<u32, alloc::rc::Weak<pty::Pair>>,
-    waiting: [Option<wait::Call>; crate::schedule::TASKS],
+    // Allocate the operation slots once, off the per-vCPU kernel stack.
+    waiting: alloc::boxed::Box<[Option<wait::Call>]>,
     next_pipe: u64,
     unix: unix::Namespace,
     inactive: [Option<Context>; memory::BANKS],
@@ -197,7 +198,7 @@ pub fn mount(root: Root, terminal: Option<usize>, inputs: [usize; 2]) {
         streams: Default::default(),
         tty: terminal.map(tty::Device::new),
         controllers: Default::default(),
-        waiting: [const { None }; crate::schedule::TASKS],
+        waiting: (0..crate::schedule::TASKS).map(|_| None).collect(),
         next_pipe: 1,
         unix: Default::default(),
         inactive: [const { None }; memory::BANKS],

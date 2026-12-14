@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! AF_UNIX and NETLINK_ROUTE in the single-vCPU launch namespace. Pending connections own
+//! AF_UNIX, loopback TCP and NETLINK_ROUTE in the single-vCPU launch namespace. Pending connections own
 //! their server endpoint. Names, peers and readiness waits never own an OFD.
 use super::{event::Notify, *};
+use crate::schedule::TaskMask;
 use crate::{irq, schedule, time};
 use alloc::{collections::VecDeque, rc::Weak, sync::Arc, vec, vec::Vec};
 use core::{cell::Cell, time::Duration};
@@ -18,6 +19,7 @@ mod batch;
 mod control;
 mod message;
 mod route;
+mod tcp;
 pub(super) use address::Binding;
 use message::Message;
 
@@ -40,6 +42,7 @@ impl SenderWake for Wake {
 pub(super) struct Namespace {
     next: u64,
     auto: u32,
+    tcp: tcp::Ports,
     quota: Arc<net::Quota<SOCKETS>>,
     bundles: Arc<net::Quota<128>>,
     names: Vec<Weak<Socket>>,
@@ -79,6 +82,7 @@ pub(super) struct Socket {
     kind: u32,
     // Both Linux NETLINK_ROUTE socket types use the datagram transport.
     route: Option<u32>,
+    tcp: Option<tcp::Endpoint>,
     pub(super) attributes: metadata::Local,
     name: Rc<RefCell<Vec<u8>>>,
     inode: Cell<Option<u64>>,
@@ -106,7 +110,10 @@ fn flags(raw: u32) -> Result<u32, u32> {
     Ok(raw | 2)
 }
 impl Namespace {
-    fn allocate(&mut self, kind: u32, route: Option<u32>) -> Result<Rc<Socket>, u32> {
+    fn allocate(&mut self, kind: u32, family: u32) -> Result<Rc<Socket>, u32> {
+        let route = (family == 16).then_some(kind);
+        let tcp = matches!(family, 2 | 10).then(|| tcp::Endpoint::new(family));
+        let kind = if route.is_some() { 2 } else { kind };
         let ticket = self.quota.reserve().map_err(|e| e.0)?;
         self.next += 1;
         let notify = Rc::new(Notify::default());
@@ -119,9 +126,12 @@ impl Namespace {
             id: self.next,
             kind,
             route,
+            tcp,
             attributes: metadata::Local::new(0o140777),
             name: Rc::new(RefCell::new(if route.is_some() {
                 net::netlink::address(0)
+            } else if matches!(family, 2 | 10) {
+                net::encode_address(net::inet::wildcard(family))
             } else {
                 vec![1, 0]
             })),
@@ -213,6 +223,9 @@ impl Socket {
         }
         let link = self.link.borrow();
         if link.peer.is_none() && self.kind != 2 {
+            if let Some(ip) = &self.tcp {
+                return (ip.disconnected(mask), [self.notify.epoch(); 2]);
+            }
             return ((mask & 0x104) | 16, [0; 2]);
         }
         let budget = link.addressed.then(|| self.budget.snapshot());
@@ -220,6 +233,10 @@ impl Socket {
             link.data
                 .borrow()
                 .poll(link.side, super::event::request(mask), budget);
+        if self.tcp.as_ref().is_some_and(|ip| ip.read_shutdown.get()) {
+            bits |= super::event::request(mask) & 0x2001;
+            epoch[0] = epoch[0].wrapping_add(self.notify.epoch());
+        }
         if link.addressed {
             if let Some(peer) = self.other() {
                 epoch[1] = epoch[1].wrapping_add(peer.space_epoch.get());
@@ -252,8 +269,13 @@ impl Socket {
 }
 impl Drop for Socket {
     fn drop(&mut self) {
+        if let Some(ip) = &self.tcp {
+            ip.cancel();
+        }
         self.changed();
-        let queue = self.with_data(|d, s| d.close(s, self.pending_accept.get()));
+        let reset = self.pending_accept.get()
+            || self.tcp.is_some() && self.options.linger.get() == Some(Duration::ZERO);
+        let queue = self.with_data(|d, s| d.close(s, reset));
         drop(queue);
     }
 }
@@ -268,14 +290,21 @@ impl Description {
 
 impl Files {
     pub(super) fn socket_create(&mut self, n: u32, a: [u64; 6]) -> ResultCode {
-        let route = a[0] as u32 == 16;
-        if a[0] as u32 != 1 && !route {
+        let family = a[0] as u32;
+        if !matches!(family, 1 | 2 | 10 | 16) {
             return Err(97);
         }
         let raw = a[1] as u32;
         let kind = raw & 15;
         let status = flags(raw & !15)?;
-        if route {
+        if matches!(family, 2 | 10) {
+            if kind != 1 || !matches!(a[2] as u32, 0 | 6) {
+                return Err(93);
+            }
+            if n == 199 {
+                return Err(95);
+            }
+        } else if family == 16 {
             if !matches!(kind, 2 | 3) {
                 return Err(94);
             }
@@ -288,20 +317,18 @@ impl Files {
         } else if !matches!(kind, 1 | 2 | 5) {
             return Err(94);
         }
-        if a[2] as u32 > 1 {
+        if family == 1 && a[2] as u32 > 1 {
             return Err(93);
         }
         crate::files::sysctl::admit(if n == 198 { 1 } else { 2 })?;
-        let first = self
-            .unix
-            .allocate(if route { 2 } else { kind }, route.then_some(kind))?;
+        let first = self.unix.allocate(kind, family)?;
         if n == 198 {
             let fd = self.table.available(0, process::nofile()).ok_or(24u32)?;
             self.table
                 .insert(fd, Slot::new(Object::Socket(first), status));
             return Ok(fd.into());
         }
-        let second = self.unix.allocate(kind, None)?;
+        let second = self.unix.allocate(kind, 1)?;
         let ticket = self.table.reserve::<2>(process::nofile())?;
         let [r, w] = ticket.numbers();
         if let Err(e) = memory::store(a[3], &(u64::from(r) | (u64::from(w) << 32)).to_le_bytes()) {
@@ -339,7 +366,7 @@ impl Pages {
 
 enum Operation {
     Control(u32, [u64; 6]),
-    Connect(Vec<u8>),
+    Connect(Vec<u8>, bool),
     Accept(u32, u64, u64),
     Import(message::Import, u32, [u64; 6]),
     Message(Message),
@@ -387,7 +414,7 @@ impl Request {
             202 | 242 => {
                 Operation::Accept(flags(if n == 242 { a[3] as u32 } else { 0 })?, a[1], a[2])
             }
-            203 => Operation::Connect(address::input(a[1], a[2] as u32)?),
+            203 => Operation::Connect(address::input(a[1], a[2] as u32)?, false),
             65 | 66 | 206 | 211 | 212 | 243 | 269 => {
                 Operation::Import(message::Import::default(), n, a)
             }
@@ -409,7 +436,7 @@ impl Request {
     pub(super) fn restartable(&self) -> bool {
         self.deadline.is_none()
     }
-    pub(super) fn progress(&mut self, files: &mut Files, bit: u32) -> Option<ResultCode> {
+    pub(super) fn progress(&mut self, files: &mut Files, bit: TaskMask) -> Option<ResultCode> {
         let socket = self.open.socket().unwrap();
         socket.notify.remove(bit);
         if let Some(other) = self.other.take() {
@@ -429,9 +456,15 @@ impl Request {
         let interrupted = process::interruptible();
         let result = match &mut self.op {
             Operation::Import(..) => unreachable!(),
-            Operation::Control(n, a) => return Some(socket.control(*n, *a)),
+            Operation::Control(n, a) => return Some(socket.control(files, *n, *a)),
             Operation::Accept(status, at, len) => socket.accept(files, *status, *at, *len),
-            Operation::Connect(addr) => socket.connect(files, addr, &mut self.other),
+            Operation::Connect(addr, resuming) => {
+                if socket.tcp.is_some() {
+                    socket.connect_tcp(files, addr, nonblock, resuming)
+                } else {
+                    socket.connect(files, addr, &mut self.other)
+                }
+            }
             Operation::Batch(batch) => {
                 nonblock |= batch.flags() & net::MSG_DONTWAIT != 0;
                 batch.progress(
@@ -474,6 +507,11 @@ impl Request {
             process::broken_pipe()
         }
         Some(match result {
+            Err(11)
+                if expired && socket.tcp.is_some() && matches!(self.op, Operation::Connect(..)) =>
+            {
+                Err(115)
+            }
             Err(_) if done != 0 => Ok(done as u64),
             Err(11) if interrupted && !nonblock && !expired => Err(4),
             r => r,

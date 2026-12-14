@@ -7,7 +7,11 @@ use trames_kernel::files::{
     permission::Inode,
 };
 
-const MAX: usize = 1024;
+// Keep small launches in one 64 KiB block. Larger application
+// archives grow into the boot heap's pre-mapped extent pool. MAX also
+// separates archive indices from the mount and writable object ranges.
+const INITIAL: usize = 1024;
+const MAX: usize = 16 * INITIAL;
 const USTAR_PATH: usize = 155 + 1 + 100;
 pub const NULL: u32 = 0o020000;
 pub const DIR: u32 = 0o040000;
@@ -93,9 +97,9 @@ impl Root {
     // Restricted ustar or GNU short-name input. Fail the entire mount on
     // unsupported records, collisions or a missing parent directory.
     pub fn mount(mut bytes: &'static [u8]) -> Option<Self> {
-        const _: () = assert!(size_of::<ArchiveNode>() * MAX <= 65536);
+        const _: () = assert!(size_of::<ArchiveNode>() * INITIAL <= 65536);
         let archive = bytes.len() as u64;
-        let mut nodes = Vec::with_capacity(MAX);
+        let mut nodes = Vec::with_capacity(INITIAL);
         loop {
             let h = bytes.get(..512)?;
             if h.iter().all(|&b| b == 0) {
@@ -164,6 +168,7 @@ impl Root {
             if kind == LINK && data.is_empty() {
                 return None;
             }
+            nodes.try_reserve(1).ok()?;
             nodes.push(ArchiveNode {
                 name,
                 data,
@@ -176,11 +181,14 @@ impl Root {
         }
         // Reserve the null device in the Guest namespace. Archive
         // entries must never redirect a shell's implicit background I/O.
-        if nodes.len() < MAX
-            && nodes
-                .iter()
-                .any(|n| n.name.as_ref() == b"/dev" && n.kind() == DIR)
+        if nodes
+            .iter()
+            .any(|n| n.name.as_ref() == b"/dev" && n.kind() == DIR)
         {
+            if nodes.len() == MAX {
+                return None;
+            }
+            nodes.try_reserve(1).ok()?;
             nodes.push(ArchiveNode {
                 name: Cow::Borrowed(b"/dev/null"),
                 data: &[],
@@ -203,6 +211,7 @@ impl Root {
                 if nodes.len() == MAX {
                     return None;
                 }
+                nodes.try_reserve(1).ok()?;
                 nodes.push(node.with_name(Cow::Borrowed(node.name)));
             }
         }
@@ -241,6 +250,7 @@ impl Root {
             .0
             .binary_search_by(|n| n.name.as_ref().cmp(b"/dev/tty"))
             .err()?;
+        self.0.try_reserve(1).ok()?;
         self.0.insert(
             id,
             ArchiveNode {

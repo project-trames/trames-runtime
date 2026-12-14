@@ -50,8 +50,8 @@ def opened(root, folder):
     return paths
 
 
-def volume(package, manifest, root):
-    wanted = set(manifest.read_text().splitlines())
+def volume(package, manifest, root, extra=(), directories=()):
+    wanted = set(manifest.read_text().splitlines()).union(extra)
     files = {'etc/config.yaml': CONFIG}
     with tarfile.open(package) as archive:
         entry, = [e for e in archive if e.isfile() and e.name.endswith('/lib/node')]
@@ -61,13 +61,13 @@ def volume(package, manifest, root):
             if not item.isfile() or not item.name.startswith(base):
                 continue
             path = item.name[len(base):]
-            if path not in wanted:
+            if path not in wanted and not path.startswith(directories):
                 continue
             size += item.size
             if size > MAX_VOLUME or any(p in ('', '.', '..') for p in path.split('/')):
                 raise ValueError(f'invalid archive entry {path}')
             files[f'{PREFIX}/{path}'] = archive.extractfile(item).read()
-            wanted.remove(path)
+            wanted.discard(path)
     if wanted:
         raise ValueError(f'missing package files {sorted(wanted)}')
     dirs = sorted({str(d) for f in files for d in Path(f).parents if len(d.parts) >= 3})

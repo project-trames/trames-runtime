@@ -3,6 +3,7 @@
 //! ranges. The final description reference releases OFD ranges and flock.
 //! No borrowed state survives a park, including a cold struct flock page.
 use super::{vectors, wait::Progress, Description, Files, Object, Slot};
+use crate::schedule::TaskMask;
 use crate::{memory, process, schedule};
 use alloc::{
     collections::BTreeMap,
@@ -57,12 +58,21 @@ impl Inode {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Registry {
     index: Index,
     // Index by files_struct, even after CLOSE_RANGE_UNSHARE within a TGID.
     held: [BTreeMap<Key, (u32, Rc<Inode>)>; schedule::TASKS],
     graph: WaitGraph<Key>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            index: Default::default(),
+            held: [const { BTreeMap::new() }; schedule::TASKS],
+            graph: Default::default(),
+        }
+    }
 }
 
 impl Registry {
@@ -193,7 +203,7 @@ impl Request {
         Ok(request)
     }
 
-    pub(super) fn run(&mut self, files: &mut Files, bit: u32) -> Progress {
+    pub(super) fn run(&mut self, files: &mut Files, bit: TaskMask) -> Progress {
         if let Operation::Import(at) = self.operation {
             if let Some(page) = vectors::pending_range(&files.root, at, 32, false) {
                 return Progress::Page(page);
@@ -229,7 +239,7 @@ impl Request {
         }
     }
 
-    fn attempt(&mut self, files: &mut Files, bit: u32) -> Result<bool, u32> {
+    fn attempt(&mut self, files: &mut Files, bit: TaskMask) -> Result<bool, u32> {
         let key = self
             .blocked
             .as_ref()

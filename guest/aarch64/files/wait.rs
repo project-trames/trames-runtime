@@ -7,6 +7,7 @@ use super::{
     *,
 };
 use crate::schedule;
+use crate::schedule::TaskMask;
 use alloc::boxed::Box;
 use trames_kernel::files::status::{fd_can_read, fd_can_write};
 // A demand read takes the same storage grant as an ordinary read.
@@ -173,7 +174,7 @@ impl Files {
 
     pub(super) fn drive(&mut self, mut call: Call) -> Outcome {
         let slot = schedule::slot();
-        let bit = 1u32 << slot;
+        let bit = (1 as TaskMask) << slot;
         if let Call::Vectors {
             ref open,
             read,

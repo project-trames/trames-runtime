@@ -6,6 +6,7 @@ use super::{
     wait::{Io, Progress, Source},
     *,
 };
+use crate::schedule::TaskMask;
 use crate::schedule::{self, family};
 use core::{
     arch::asm,
@@ -28,7 +29,7 @@ pub fn interactive() -> bool {
 pub(super) struct Device {
     pub id: usize,
     line: Terminal,
-    waiters: Cell<u32>,
+    waiters: Cell<TaskMask>,
     granted: bool,
 }
 
@@ -110,10 +111,10 @@ impl Device {
             bell(crate::ENDPOINT + 0x28);
         }
     }
-    pub fn subscribe(&self, bit: u32) {
+    pub fn subscribe(&self, bit: TaskMask) {
         self.waiters.set(self.waiters.get() | bit);
     }
-    pub fn unsubscribe(&self, bit: u32) {
+    pub fn unsubscribe(&self, bit: TaskMask) {
         self.waiters.set(self.waiters.get() & !bit);
     }
     pub fn events(&self, requested: u16) -> u16 {
@@ -197,7 +198,7 @@ impl Device {
             Progress::Ready(self.send(&buf[..copied]))
         }
     }
-    pub fn progress(&mut self, io: &mut Io, root: &Root, bit: u32) -> Progress {
+    pub fn progress(&mut self, io: &mut Io, root: &Root, bit: TaskMask) -> Progress {
         self.unsubscribe(bit);
         let result = match &mut io.source {
             Source::User(buffers) => self.transfer(buffers, io.read, root),

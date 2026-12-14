@@ -7,10 +7,15 @@ pub(super) struct Options {
     pub timeouts: [Cell<Option<Duration>>; 2],
     pub passcred: Cell<bool>,
     stamp: Cell<u32>,
-    linger: Cell<Option<Duration>>,
+    pub(super) linger: Cell<Option<Duration>>,
     toggles: Cell<u32>,
 }
 
+impl Options {
+    pub(super) fn enabled(&self, key: u32) -> bool {
+        self.toggles.get() & (1 << key) != 0
+    }
+}
 impl Socket {
     pub(super) fn inherit(&self, listener: &Socket) {
         let options = listener.with_data(|d, s| d.options(s));
@@ -23,18 +28,54 @@ impl Socket {
         self.options.linger.set(listener.options.linger.get());
         self.options.toggles.set(listener.options.toggles.get());
     }
-    pub(super) fn control(self: &Rc<Self>, n: u32, a: [u64; 6]) -> ResultCode {
+    pub(super) fn control(self: &Rc<Self>, files: &mut Files, n: u32, a: [u64; 6]) -> ResultCode {
         match n {
+            201 if self.tcp.is_some() => self.listen_tcp(files, a[1] as u32),
             201 => self.listen(a[1] as u32),
             204 => address::output(a[1], a[2], &self.name.borrow()),
             205 => address::output(a[1], a[2], &self.peer_name()?),
-            208 | 209 if a[1] as u32 != 1 => Err(92),
+            208 if a[1] as u32 != 1 => {
+                let ip = self.tcp.as_ref().ok_or(92u32)?;
+                if (a[4] as i32) < 4 {
+                    return Err(22);
+                }
+                let mut raw = [0; 4];
+                memory::read(a[3], &mut raw)?;
+                ip.option(a[1] as u32, a[2] as u32, Some(u32::from_le_bytes(raw)))?;
+                Ok(0)
+            }
             208 => self.set(a[2] as u32, a[3], a[4] as u32),
-            209 => self.get(a[2] as u32, a[3], a[4]),
+            209 => self.get(a[1] as u32, a[2] as u32, a[3], a[4]),
             210 if self.route.is_some() => Err(95),
+            210 if self.tcp.is_some() && self.link.borrow().peer.is_none() => {
+                if a[1] as u32 > 2 {
+                    return Err(22);
+                }
+                if self.listener.borrow().is_none() {
+                    return Err(107);
+                }
+                if a[1] as u32 != 1 {
+                    self.listener.borrow_mut().take();
+                    self.tcp.as_ref().unwrap().cancel();
+                    self.notify.wake();
+                }
+                Ok(0)
+            }
             210 => {
-                self.with_data(|d, s| d.shutdown(s, a[1] as u32))
-                    .map_err(|e| e.0)?;
+                let how = a[1] as u32;
+                if let Some(ip) = &self.tcp {
+                    if how > 2 {
+                        return Err(22);
+                    }
+                    if how != 1 {
+                        ip.read_shutdown.set(true);
+                    }
+                    if how != 0 {
+                        self.with_data(|d, s| d.shutdown(s, 1)).map_err(|e| e.0)?;
+                    }
+                } else {
+                    self.with_data(|d, s| d.shutdown(s, how)).map_err(|e| e.0)?;
+                }
                 self.changed();
                 Ok(0)
             }
@@ -73,7 +114,7 @@ impl Socket {
             13 => opt.linger.set(net::parse_linger(&input).map_err(|e| e.0)?),
             16 => {
                 opt.passcred.set(on);
-                self.with_data(|d, s| d.set_passcred(s, on))
+                self.with_data(|d, s| d.set_passcred(s, on && self.tcp.is_none()))
             }
             18 => self.with_data(|d, s| d.set_low_water(s, value.min(CAP as u32))),
             20 | 21 | 66 | 67 => opt.timeouts[usize::from(matches!(key, 20 | 66))]
@@ -87,7 +128,7 @@ impl Socket {
         }
         Ok(0)
     }
-    fn get(&self, key: u32, at: u64, len: u64) -> ResultCode {
+    fn get(&self, level: u32, key: u32, at: u64, len: u64) -> ResultCode {
         let mut raw = [0; 4];
         memory::read(len, &mut raw)?;
         let max = i32::from_le_bytes(raw);
@@ -100,14 +141,28 @@ impl Socket {
             memory::store(len, &(n as u32).to_le_bytes())?;
             Ok(0)
         };
+        if level != 1 {
+            let v = self.tcp.as_ref().ok_or(92u32)?.option(level, key, None)?;
+            return output(&v.to_le_bytes());
+        }
         let opt = &self.options;
         let v = match key {
-            2 | 6 | 9 | 15 => u32::from(opt.toggles.get() & (1 << key) != 0),
+            2 | 6 | 9 | 15 => u32::from(opt.enabled(key)),
             3 => self.route.unwrap_or(self.kind),
+            4 if self.tcp.is_some() && self.link.borrow().peer.is_none() => {
+                self.tcp.as_ref().unwrap().take_error()
+            }
             4 => self.with_data(|d, s| d.take_error(s)),
             7 | 8 => self.with_data(|d, s| d.buffer_size(s, key == 8)) as u32,
             13 => return output(&net::linger_bytes(opt.linger.get())),
             16 => opt.passcred.get().into(),
+            17 if self.tcp.is_some() => {
+                return output(
+                    [0u32, u32::MAX, u32::MAX]
+                        .map(u32::to_le_bytes)
+                        .as_flattened(),
+                )
+            }
             17 => {
                 let ids = self
                     .link
@@ -125,7 +180,9 @@ impl Socket {
             }
             29 | 35 | 63 | 64 => u32::from(opt.stamp.get() == key),
             30 => self.listener.borrow().is_some().into(),
+            38 if self.tcp.is_some() => 6,
             38 => 0,
+            39 if self.tcp.is_some() => self.tcp.as_ref().unwrap().family,
             39 => {
                 if self.route.is_some() {
                     16

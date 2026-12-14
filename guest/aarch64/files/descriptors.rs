@@ -2,6 +2,7 @@
 //! Descriptor ownership is independent of the address space. Each live
 //! task names one table. During a switch only the selected index changes.
 use super::{Files, Slot, Table};
+use crate::schedule::TaskMask;
 use crate::schedule::{slot, TASKS};
 use alloc::boxed::Box;
 use core::ops::{Deref, DerefMut};
@@ -13,7 +14,7 @@ const CLOEXEC: u32 = 4;
 pub(super) struct Tables {
     active: usize,
     owner: [usize; TASKS],
-    members: [u32; TASKS],
+    members: [TaskMask; TASKS],
     entries: [Option<Box<Table<Slot>>>; TASKS],
 }
 impl Tables {

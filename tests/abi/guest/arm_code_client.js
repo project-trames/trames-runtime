@@ -2,24 +2,62 @@
 // Run entirely inside the Guest. PID 1 exits only after receiving each response.
 const http = require('node:http');
 const assert = require('node:assert/strict');
+const env = {...process.env};
+if (env.TEST_TCP) env.PASSWORD = require('node:crypto').randomBytes(18).toString('hex');
 const server = require('node:child_process').spawn(process.execPath, process.argv.slice(1),
-                                                   {stdio: 'inherit'});
+                                                   {stdio: 'inherit', env});
 server.on('exit', (code, signal) => { throw Error('early exit ' + code + ' ' + signal); });
 
-function get(path) {
+const endpoint = process.env.TEST_TCP
+  ? {host: process.env.TEST_TCP, port: 8080}
+  : {socketPath: '/tmp/editor.sock'};
+
+let cookie;
+function request(path, status = 200, body) {
+  const headers = cookie ? {Cookie: cookie} : {};
+  if (body) {
+    headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    headers['Content-Length'] = Buffer.byteLength(body);
+    headers.Origin = 'http://' + (endpoint.host.includes(':') ? '[::1]' : endpoint.host) + ':8080';
+  }
+  const method = body ? 'POST' : 'GET';
   return new Promise((resolve, reject) => {
-    http.get({socketPath: '/tmp/editor.sock', path, agent: false}, res => {
-      assert.equal(res.statusCode, 200);
+    http.request({...endpoint, path, agent: false, method, headers}, res => {
+      if (endpoint.host) {
+        assert.equal(res.socket.remoteAddress, endpoint.host);
+        assert.equal(res.socket.remotePort, endpoint.port);
+        assert.equal(res.socket.localAddress, endpoint.host);
+        assert.ok(res.socket.localPort > 0);
+      }
+
       const chunks = [];
       res.on('error', reject);
       res.on('data', chunk => chunks.push(chunk));
       res.on('end', () => {
         const data = Buffer.concat(chunks);
-        console.log('HTTP', path, res.statusCode, data.length);
-        resolve(data);
+        if (res.statusCode !== status) {
+          console.error('Response', data.toString().replaceAll(env.PASSWORD || '', '').slice(-600));
+        }
+        assert.equal(res.statusCode, status, method + ' ' + path);
+        resolve({data, headers: res.headers});
       });
-    }).on('error', reject);
+    }).on('error', reject).end(body);
   });
+}
+
+async function get(path) {
+  const {data} = await request(path);
+  console.log('HTTP', path, 200, data.length);
+  return data;
+}
+
+async function login() {
+  assert.match((await request('/', 302)).headers.location, /login/);
+  assert.match((await request('/login')).data.toString(), /type="password"/);
+  const response = await request('/login', 302, 'password=' + env.PASSWORD);
+  cookie = response.headers['set-cookie'][0].split(';')[0];
+  assert.ok(cookie.split('=')[1]);
+  console.log('authenticated', endpoint.host);
 }
 
 async function main() {
@@ -34,6 +72,7 @@ async function main() {
       await delay(25);
     }
   }
+  if (endpoint.host) await login();
   const html = (await get('/')).toString();
   const src = html.match(/src="([a-zA-Z0-9._/-]+\/workbench\.js)"/)[1];
   const script = await get(new URL(src, 'http://localhost/').pathname);
@@ -74,6 +113,13 @@ async function main() {
         if (e.code !== 'ENOENT' && !(e instanceof SyntaxError) && e.errcode !== 5) throw e;
       }
     }
+  }
+  if (endpoint.host) {
+    const response = await request('/logout', 302);
+    assert.ok(response.headers['set-cookie'].some(c => c.startsWith(cookie.split('=')[0] + '=;')));
+    cookie = undefined;
+    assert.match((await request('/', 302)).headers.location, /login/);
+    console.log('logged out', endpoint.host);
   }
   process.exit(0);
 }

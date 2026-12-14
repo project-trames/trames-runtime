@@ -7,6 +7,7 @@ use super::{
     *,
 };
 use crate::schedule;
+use crate::schedule::TaskMask;
 use trames_kernel::files::{
     pipe::{PipeData, PAGE_BYTES, PIPE_CAPACITY},
     status::{O_ASYNC, O_DIRECT, O_NONBLOCK},
@@ -16,15 +17,15 @@ use trames_kernel::files::{
 pub(super) struct Pipe {
     pub(super) attributes: metadata::Local,
     data: PipeData,
-    readers: u32,
-    writers: u32,
-    poll: u32,
+    readers: TaskMask,
+    writers: TaskMask,
+    poll: TaskMask,
 }
 impl Pipe {
-    pub fn subscribe(&mut self, bit: u32) {
+    pub fn subscribe(&mut self, bit: TaskMask) {
         self.poll |= bit
     }
-    pub fn unsubscribe(&mut self, bit: u32) {
+    pub fn unsubscribe(&mut self, bit: TaskMask) {
         self.poll &= !bit
     }
     fn wake(&self, readers: bool) {
@@ -176,7 +177,7 @@ impl Io {
         };
         buffers.pending(root, count, end.reader)
     }
-    pub(super) fn pipe_progress(&mut self, root: &Root, bit: u32) -> Option<ResultCode> {
+    pub(super) fn pipe_progress(&mut self, root: &Root, bit: TaskMask) -> Option<ResultCode> {
         let end = self.open.end();
         let mut pipe = end.pipe.borrow_mut();
         let data = &mut pipe.data;

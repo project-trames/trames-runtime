@@ -15,7 +15,7 @@ import tempfile
 import time
 from urllib.parse import urljoin
 
-from arm_code_server import CONFIG, ENV, PREFIX, bundle, opened, volume
+from arm_code_server import CONFIG, ENV, PREFIX, bundle, opened, volume as package_volume
 
 
 def arguments(root, address, config):
@@ -90,23 +90,45 @@ def trace(package, folder):
     return paths
 
 
-def boot(image, data, mode):
+TCP = {'tcp4': '127.0.0.1', 'tcp6': '::1'}
+
+
+def volume(package, manifest, root):
+    # Native tracing visits the unauthenticated Unix endpoint. POST
+    # decoding additionally loads iconv-lite's encodings at first use.
+    return package_volume(package, manifest, root, ['src/browser/pages/login.html'],
+                          ('node_modules/iconv-lite/encodings/',))
+
+
+def boot(image, data, mode, transport='unix'):
     argv = arguments('/' + PREFIX, '/tmp/editor.sock', '/etc/config.yaml')
+    stdin = b''
+    host = TCP.get(transport)
+    if host:
+        if mode not in ('client', 'persist', 'check-storage', 'check-persistence'):
+            raise ValueError('TCP runs require the in-Guest client')
+        argv[argv.index('--auth') + 1] = 'password'
+        address = f'[{host}]' if ':' in host else host
+        argv[2:4] = ['--bind-addr', f'{address}:8080']
     if mode in ('client', 'persist'):
-        client = Path(__file__).with_name('arm_code_client.js').read_text()
-        argv = [argv[0], '-e', client, *argv[1:]]
+        stdin = Path(__file__).with_name('arm_code_client.js').read_bytes()
+        argv = [argv[0], '-e', "eval(require('node:fs').readFileSync(0, 'utf8'))", *argv[1:]]
     elif mode in ('check-storage', 'check-persistence'):
         check_db = Path(__file__).with_name('arm_code_storage.js').read_text()
         argv = [argv[0], '--no-warnings', '-e', check_db]
     env = dict(ENV, HOME='/tmp', TMPDIR='/tmp')
+    if host and mode in ('client', 'persist'):
+        env['TEST_TCP'] = host
     if mode in ('persist', 'check-persistence'):
         env['CHECK_SESSION'] = '1'
-    return bundle(image, data, argv, b'', env)
+    return bundle(image, data, argv, stdin, env)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', action='store_true', help='trace trusted package on arm64 Linux')
+    parser.add_argument('--transport', choices=['unix', *TCP], default='unix',
+                        help='Guest listener only. Native tracing stays on a private Unix socket.')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--client', dest='mode', action='store_const', const='client',
                       help='also run the HTTP client inside the Guest')
@@ -128,7 +150,7 @@ def main():
         args.manifest.write_text(''.join(f'{p}\n' for p in sorted(paths)))
         print('traced files', len(paths), flush=True)
     data = volume(args.package, args.manifest, args.root)
-    ram = boot(args.image, data, args.mode)
+    ram = boot(args.image, data, args.mode, args.transport)
     with args.output.open('xb') as output:
         output.write(ram)
     print('packed archive', len(data), 'boot image', len(ram), flush=True)

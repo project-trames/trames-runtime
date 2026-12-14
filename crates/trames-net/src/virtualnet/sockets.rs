@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
+use trames_kernel_net::inet;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PortUse {
     Ephemeral,
@@ -14,14 +15,14 @@ enum PortSlot {
 }
 
 pub(super) fn addresses_overlap(a: SocketAddr, a_dual: bool, b: SocketAddr, b_dual: bool) -> bool {
-    a.port() == b.port()
-        && if a.is_ipv4() == b.is_ipv4() {
-            a.ip().is_unspecified() || b.ip().is_unspecified() || a.ip() == b.ip()
-        } else if a.is_ipv6() {
-            a_dual && a.ip().is_unspecified()
-        } else {
-            b_dual && b.ip().is_unspecified()
-        }
+    inet::Binding {
+        local: a,
+        v6_only: !a_dual,
+    }
+    .overlaps(inet::Binding {
+        local: b,
+        v6_only: !b_dual,
+    })
 }
 
 impl Socket {
@@ -220,27 +221,10 @@ impl Socket {
         })
     }
     fn presented(&self, a: SocketAddr) -> SocketAddr {
-        if self.family == 10 && a.is_ipv4() {
-            SocketAddr::new(
-                match a.ip() {
-                    IpAddr::V4(a) => a.to_ipv6_mapped().into(),
-                    _ => unreachable!(),
-                },
-                a.port(),
-            )
-        } else {
-            a
-        }
+        inet::presented(self.family, a)
     }
     fn wildcard(&self) -> SocketAddr {
-        SocketAddr::new(
-            if self.family == 2 {
-                Ipv4Addr::UNSPECIFIED.into()
-            } else {
-                Ipv6Addr::UNSPECIFIED.into()
-            },
-            0,
-        )
+        inet::wildcard(self.family)
     }
     fn own(&self, a: IpAddr) -> bool {
         if let Some(v) = self.network.0.routing.get() {
@@ -930,19 +914,12 @@ impl Socket {
     pub fn connect(&self, a: SocketAddr) -> Result<()> {
         // Dual-stack UDP accepts a sockaddr_in directly on connect (glibc
         // probes available address families this way).
-        let mut a = if self.kind == 2 {
+        let a = if self.kind == 2 {
             self.udp_destination_address(a)?
         } else {
             self.normalize(a)?
         };
-        // Linux treats a connect to an unspecified address as local loopback.
-        if a.ip().is_unspecified() {
-            a.set_ip(if a.is_ipv4() {
-                Ipv4Addr::LOCALHOST.into()
-            } else {
-                Ipv6Addr::LOCALHOST.into()
-            });
-        }
+        let a = inet::destination(a);
         // UDP connect is also Linux's source-route probe: a zero destination
         // port selects the source without establishing a getpeername peer.
         let group_source = if (self.kind == 2 || self.raw_udp()) && self.udp_group(a.ip()) {
@@ -1269,15 +1246,7 @@ impl Socket {
             let initial = self.state.borrow();
             initial.udp_errors.as_ref().unwrap().check_pending()?;
             let a = if let Some(a) = destination {
-                let mut a = self.udp_destination_address(a)?;
-                if a.ip().is_unspecified() {
-                    a.set_ip(if a.is_ipv4() {
-                        Ipv4Addr::LOCALHOST.into()
-                    } else {
-                        Ipv6Addr::LOCALHOST.into()
-                    });
-                }
-                a
+                inet::destination(self.udp_destination_address(a)?)
             } else {
                 initial.peer.ok_or(NetError(89))?
             };

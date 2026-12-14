@@ -6,14 +6,14 @@ use super::*;
 #[derive(Clone, Copy)]
 struct Group {
     pid: u32,
-    members: u32,
-    held: u32,
+    members: TaskMask,
+    held: TaskMask,
     stopped: bool,
     exit: Option<(u64, bool)>,
 }
 
 impl Group {
-    const fn new(pid: u32, members: u32) -> Self {
+    const fn new(pid: u32, members: TaskMask) -> Self {
         Self {
             pid,
             members,
@@ -28,7 +28,6 @@ struct Local(Cell<Group>);
 // SAFETY: only the dynamic single-vCPU profile mutates these cells.
 // Static CPUs use the constant initial PID without reading the cells.
 unsafe impl Sync for Local {}
-const _: () = assert!(TASKS <= u32::BITS as usize);
 static GROUPS: [Local; memory::BANKS] = [
     Local(Cell::new(Group::new(1, 1))),
     Local(Cell::new(Group::new(0, 0))),
@@ -52,7 +51,7 @@ pub(crate) fn task_pid(slot: usize) -> u32 {
     pid(SLOTS[slot].0.borrow().bank)
 }
 
-pub fn members() -> u32 {
+pub fn members() -> TaskMask {
     here().get().members
 }
 
@@ -72,7 +71,7 @@ pub(in crate::schedule) fn join(task: Key) {
     here().set(g);
 }
 
-fn keys(mut mask: u32) -> impl Iterator<Item = Key> {
+fn keys(mut mask: TaskMask) -> impl Iterator<Item = Key> {
     let live = smp::lock(&QUEUE).as_ref().map(|r| r.queue.state);
     core::iter::from_fn(move || {
         if mask == 0 {

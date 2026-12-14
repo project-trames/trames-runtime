@@ -331,6 +331,16 @@ impl Message {
         if self.read {
             return self.receive(files, socket, immediate, pages);
         }
+        if let Some(ip) = &socket.tcp {
+            if socket.link.borrow().peer.is_none() {
+                return Err(ip.io_error(false));
+            }
+            // A connected TCP stream ignores the sendto destination and
+            // cannot transport local file descriptions or credentials.
+            self.addr = None;
+            self.rights = None;
+            self.explicit = false;
+        }
         if socket.route.is_some() {
             if self.rights.is_some() || self.send.is_some() {
                 return Err(95);
@@ -438,6 +448,9 @@ impl Message {
     ) -> ResultCode {
         let stream = socket.kind == 1;
         if socket.kind != 2 && socket.link.borrow().peer.is_none() {
+            if let Some(ip) = &socket.tcp {
+                return Err(ip.io_error(true));
+            }
             return Err(if stream { 22 } else { 107 });
         }
         let flags = self.flags | if immediate { MSG_DONTWAIT } else { 0 };
@@ -450,7 +463,7 @@ impl Message {
         };
         let count = self.buffers.remaining.min(cap);
         let addressed = socket.link.borrow().addressed;
-        let peer = if addressed {
+        let peer = if addressed || socket.tcp.is_some() {
             Vec::new()
         } else {
             socket.peer_name()?
@@ -503,6 +516,11 @@ impl Message {
         });
         drop(charge);
         admitted?;
+        if matches!(result, Some(Err(NetError(11))))
+            && socket.tcp.as_ref().is_some_and(|ip| ip.read_shutdown.get())
+        {
+            return Ok(self.done as u64);
+        }
         let mut msg = result.unwrap().map_err(|e| e.0)?;
         if flags & MSG_PEEK == 0 && msg.has_sender {
             socket.changed()

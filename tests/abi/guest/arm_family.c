@@ -7,10 +7,10 @@
 #define signal(p,s) call(129,p,s,0)
 #define waitfor(p,st,opt) four(260,p,st,opt,0)
 #define NOTHREAD 0x20000000
-static char stack[24][16384] __attribute__((aligned(16)));
-static int joined[24], gate, pipes[2];
+static char stack[64][16384] __attribute__((aligned(16)));
+static int joined[64], gate, pipes[2], ready, events;
 static long parent, child, result;
-enum { FUTEX, PIPE, SURVIVE, WAIT, BIRTH, VFORK, FINISH };
+enum { FUTEX, PIPE, SURVIVE, WAIT, BIRTH, VFORK, FINISH, MANY };
 extern long spawn(word,void *,word,word,int *,word);
 asm(".global spawn\nspawn:\n mov x8,#220\n svc 0\n cbnz x0,1f\n mov x0,x5\n b peer\n1: ret\n");
 
@@ -33,6 +33,17 @@ static void die(int status) {
 __attribute__((used,noreturn)) static void peer(int mode) {
     if (tid()==pid() || call(131,pid(),tid(),0)) die(201);
     switch(mode) {
+    case MANY: {
+        __atomic_fetch_add(&ready,1,__ATOMIC_RELEASE);
+        if (call(63,pipes[0],&(char){0},1)!=1) die(210);
+        word count=0;
+        if (call(63,events,&count,8)!=8 || count!=1) die(211);
+        while (!__atomic_load_n(&gate,__ATOMIC_ACQUIRE)) {
+            long rv=call(98,&gate,128,0);
+            if (rv && rv!=-11) die(212);
+        }
+        break;
+    }
     case FUTEX:
         call(98,&gate,128,0);
         die(202);
@@ -142,10 +153,33 @@ static int stop(void) {
     closefd(fd);
     return 0;
 }
+// Keep slots 1..63 live across the pipe and eventfd wakeups. An
+// additional task is refused only in the fixed-size Guest profile.
+static int many(int guest){
+    char bytes[63]={0};
+    check(!call(59,pipes,0,0));
+    events=call(19,0,1,0);
+    check(events>=0);
+    for(int wave=0;wave<2;wave++){
+        ready=0;
+        gate=0;
+        for(int i=0;i<63;i++)check(start(i,MANY)>0);
+        if(guest)check(start(63,FINISH)==-11);
+        while(__atomic_load_n(&ready,__ATOMIC_ACQUIRE)!=63)check(!later());
+        check(!later() && call(64,pipes[1],bytes,63)==63);
+        check(!later() && call(64,events,&(word){63},8)==8);
+        check(!later());
+        __atomic_store_n(&gate,1,__ATOMIC_RELEASE);
+        check(call(98,&gate,129,63)>=0);
+        for(int i=0;i<63;i++)check(join(i));
+    }
+    return 0;
+}
 int main(int argc,char **argv) {
     check(argc==2);
     parent=pid();
     switch(argv[1][0]) {
+    case 'm': return many(argv[1][4]=='-');
     case 'c': return capacity();
     case 'l': return survivor();
     case 'o': return ownership();

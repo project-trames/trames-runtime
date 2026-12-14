@@ -6,6 +6,7 @@ use super::{
     wait::{Io, Progress, Source},
     *,
 };
+use crate::schedule::TaskMask;
 use crate::{irq, schedule, time};
 use alloc::{collections::BTreeMap, rc::Weak, vec::Vec};
 use core::{cell::Cell, time::Duration};
@@ -20,7 +21,7 @@ use trames_kernel::{
 
 #[derive(Default)]
 pub(super) struct Notify {
-    bits: Cell<u32>,
+    bits: Cell<TaskMask>,
     generation: Cell<u64>,
 }
 impl Notify {
@@ -31,10 +32,10 @@ impl Notify {
         self.generation.set(self.epoch().wrapping_add(1));
         schedule::wake_files(self.bits.get() & schedule::family::members());
     }
-    pub fn add(&self, bit: u32) {
+    pub fn add(&self, bit: TaskMask) {
         self.bits.set(self.bits.get() | bit)
     }
-    pub fn remove(&self, bit: u32) {
+    pub fn remove(&self, bit: TaskMask) {
         self.bits.set(self.bits.get() & !bit)
     }
     pub fn wake(&self) {
@@ -66,7 +67,7 @@ impl Drop for Counter {
     }
 }
 impl Io {
-    pub(super) fn counter(&mut self, root: &Root, bit: u32) -> Progress {
+    pub(super) fn counter(&mut self, root: &Root, bit: TaskMask) -> Progress {
         let Object::Event(c) = &self.open.object else {
             unreachable!()
         };
@@ -130,7 +131,7 @@ pub(super) struct Sources {
     earliest: Option<u64>,
 }
 impl Sources {
-    pub fn clear(&mut self, files: &Files, bit: u32) {
+    pub fn clear(&mut self, files: &Files, bit: TaskMask) {
         self.exhausted = false;
         self.earliest = None;
         if core::mem::take(&mut self.inbox) {
@@ -154,7 +155,7 @@ impl Sources {
     pub(super) fn signals(&mut self) {
         self.inbox = true
     }
-    pub fn subscribe(&mut self, files: &Files, bit: u32, timeout: Option<u64>) {
+    pub fn subscribe(&mut self, files: &Files, bit: TaskMask, timeout: Option<u64>) {
         // The scheduler owns one alarm per task. A timerfd wake triggers
         // a fresh scan, never an early timeout of the enclosing wait.
         self.timer(timeout);
@@ -487,7 +488,7 @@ impl Wait {
             mask: super::poll::WaitMask::new(mask),
         })
     }
-    pub fn progress(&mut self, files: &Files, bit: u32) -> Progress {
+    pub fn progress(&mut self, files: &Files, bit: TaskMask) -> Progress {
         self.sources.clear(files, bit);
         if let Err(e) = self.mask.begin() {
             return Progress::Ready(self.mask.finish(Err(e)));

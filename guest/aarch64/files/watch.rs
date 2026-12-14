@@ -6,6 +6,7 @@ use super::{
     wait::{Io, Progress, Source},
     *,
 };
+use crate::schedule::TaskMask;
 use crate::{schedule, time};
 use core::{cell::Cell, time::Duration};
 use trames_kernel::{
@@ -248,7 +249,7 @@ impl Files {
 }
 
 impl Io {
-    pub(super) fn watch(&mut self, root: &Root, bit: u32) -> Progress {
+    pub(super) fn watch(&mut self, root: &Root, bit: TaskMask) -> Progress {
         let Object::Watch(w) = &self.open.object else {
             unreachable!()
         };
