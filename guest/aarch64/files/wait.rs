@@ -55,6 +55,9 @@ impl From<Option<ResultCode>> for Progress {
 }
 impl Files {
     pub(super) fn begin(&self, n: u32, a: [u64; 6]) -> Option<Result<Call, u32>> {
+        if n == 27 {
+            return Some(inotify::Add::new(self, a).map(Call::AddWatch));
+        }
         if n == 222 {
             return Some(self.mapping(a).map(Call::Map));
         }
@@ -183,6 +186,7 @@ impl Files {
         }
         let progress = match &mut call {
             Call::Exec(_) | Call::Vectors { .. } | Call::Page { .. } => unreachable!(),
+            Call::AddWatch(add) => Progress::Ready(add.run(self)),
             Call::Filesystem(query) => {
                 if query.needs_capacity() {
                     let wait = self.root.pending();
@@ -401,6 +405,13 @@ impl Files {
     fn finish_file(&mut self, io: Transfer, result: ResultCode) -> Outcome {
         let flags = io.open.flags.get();
         if let Ok(total) = result {
+            if total != 0 {
+                if io.writing() {
+                    io.open.modified()
+                } else {
+                    io.open.accessed()
+                }
+            }
             if total != 0 && io.writing() && flags & 0x1000 != 0 {
                 let Object::Node(id) = io.open.object else {
                     unreachable!()
@@ -419,6 +430,7 @@ impl Files {
 pub(super) enum Call {
     Exec(Box<launch::Pending>),
     Map(memory::Mapping),
+    AddWatch(inotify::Add),
     Filesystem(statfs::Query),
     Page {
         source: memory::FileFrame,
@@ -525,6 +537,9 @@ impl Send {
             return Ok(0);
         }
         let count = write(&bytes[..n])?;
+        if count != 0 {
+            self.input.accessed()
+        }
         if self.offset == 0 {
             self.input.pos.borrow_mut().value = pos + count
         } else {

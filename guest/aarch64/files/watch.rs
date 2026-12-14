@@ -65,6 +65,7 @@ impl Clock {
 }
 
 enum Kind {
+    Inotify(Rc<inotify::Instance>),
     Timer(RefCell<Clock>),
     Signal(Cell<u64>),
 }
@@ -84,6 +85,7 @@ impl Watch {
     pub(super) fn events(&self, sources: &mut Sources, mask: u16) -> (u16, [u64; 2]) {
         sources.track(&self.notify);
         match &self.kind {
+            Kind::Inotify(i) => i.events(mask),
             Kind::Timer(clock) => {
                 let mut clock = clock.borrow_mut();
                 let (now, ticks) = clock.sample();
@@ -106,10 +108,18 @@ impl Watch {
         }
     }
 
-    pub(super) fn input_len(&self, cmd: u32) -> Option<usize> {
-        matches!((&self.kind, cmd), (Kind::Timer(_), 0x40085400)).then_some(8)
+    pub(super) fn ioctl_buffer(&self, cmd: u32) -> Option<(usize, bool)> {
+        match (&self.kind, cmd) {
+            (Kind::Timer(_), 0x40085400) => Some((8, false)),
+            (Kind::Inotify(_), 0x541b) => Some((4, true)),
+            _ => None,
+        }
     }
     pub(super) fn ioctl(&self, cmd: u32, arg: u64) -> ResultCode {
+        if let (Kind::Inotify(i), 0x541b) = (&self.kind, cmd) {
+            memory::store(arg, &i.available().to_le_bytes())?;
+            return Ok(0);
+        }
         // _IOW('T', 0, __u64)
         let (Kind::Timer(clock), 0x40085400) = (&self.kind, cmd) else {
             return Err(25);
@@ -128,9 +138,34 @@ impl Watch {
 }
 
 impl Files {
+    pub(super) fn inotify(&self, fd: u32) -> Result<&Rc<inotify::Instance>, u32> {
+        match &self.slot(fd)?.open.object {
+            Object::Watch(Watch {
+                kind: Kind::Inotify(i),
+                ..
+            }) => Ok(i),
+            _ => Err(22),
+        }
+    }
     pub(super) fn watch(&mut self, n: u32, a: [u64; 6]) -> ResultCode {
         let fd = a[0] as u32;
         let (kind, flags) = match n {
+            26 => {
+                if fd & !(O_CLOEXEC | O_NONBLOCK) != 0 {
+                    return Err(22);
+                }
+                let number = self.table.available(0, process::nofile()).ok_or(24u32)?;
+                let notify = Rc::new(Notify::default());
+                let instance = inotify::Instance::new(self.hub.clone(), notify.clone());
+                let watch = Watch {
+                    kind: Kind::Inotify(Rc::new(instance)),
+                    notify,
+                };
+                self.table
+                    .insert(number, Slot::new(Object::Watch(watch), fd));
+                return Ok(number.into());
+            }
+            28 => return self.inotify(fd)?.remove(a[1] as i32),
             74 => {
                 let flags = a[3] as u32;
                 if a[2] != 8 || flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
@@ -221,6 +256,11 @@ impl Io {
         }
         let mut deadline = None;
         match &w.kind {
+            Kind::Inotify(i) => {
+                if let Some(result) = i.read(root, b) {
+                    return result;
+                }
+            }
             Kind::Timer(clock) => {
                 if b.remaining < 8 {
                     return Progress::Ready(Err(22));

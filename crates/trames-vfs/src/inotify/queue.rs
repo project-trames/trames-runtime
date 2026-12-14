@@ -8,10 +8,7 @@ use std::sync::Mutex;
 
 #[derive(Default)]
 struct State {
-    watches: BTreeMap<i32, u32>,
-    queue: VecDeque<Vec<u8>>,
-    bytes: usize,
-    epoch: u64,
+    events: trames_kernel_files::inotify::Queue,
     #[cfg(all(feature = "hostfs", unix))]
     native_wds: BTreeSet<i32>,
     // Native vnode events coalesce. Remember guest events until the next drain
@@ -31,9 +28,9 @@ pub(crate) struct Queue {
 impl Queue {
     fn change<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
         let mut state = self.state.lock().unwrap();
-        let before = state.epoch;
+        let before = state.events.epoch();
         let result = f(&mut state);
-        let changed = state.epoch != before;
+        let changed = state.events.epoch() != before;
         drop(state);
         if changed {
             self.readiness.notify_locked();
@@ -41,40 +38,16 @@ impl Queue {
         result
     }
     pub(super) fn contains(&self, wd: i32) -> bool {
-        self.state.lock().unwrap().watches.contains_key(&wd)
+        self.state.lock().unwrap().events.mask(wd).is_some()
     }
-    fn updated_mask(old: u32, mask: u32) -> Result<u32> {
-        if mask & 0x10000000 != 0 {
-            return Err(Errno(17));
-        }
-        Ok(if mask & 0x20000000 != 0 {
-            old | mask
-        } else {
-            mask
-        })
-    }
-    /// The deciding existence check and update share one queue transaction.
-    /// A one-shot consumed by a worker must never be resurrected under its
-    /// already-ignored watch descriptor by an add-watch racing with delivery.
     pub(super) fn update_watch(&self, wd: i32, mask: u32) -> Result<bool> {
-        let mut state = self.state.lock().unwrap();
-        let Some(old) = state.watches.get_mut(&wd) else {
-            return Ok(false);
-        };
-        *old = Self::updated_mask(*old, mask)?;
-        Ok(true)
+        self.state.lock().unwrap().events.update(wd, mask)
     }
     pub(super) fn set_watch(&self, wd: i32, mask: u32) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
-        if let Some(old) = state.watches.get_mut(&wd) {
-            *old = Self::updated_mask(*old, mask)?;
-        } else {
-            state.watches.insert(wd, mask);
-        }
-        Ok(())
+        self.state.lock().unwrap().events.set(wd, mask)
     }
     pub(crate) fn remove(&self, wd: i32) -> bool {
-        let removed = self.change(|state| state.remove(wd));
+        let removed = self.change(|state| state.events.remove(wd));
         #[cfg(all(feature = "hostfs", unix))]
         if removed {
             self.retire_native(wd);
@@ -104,7 +77,7 @@ impl Queue {
         // Final OFD release retires registrations. Weak prepared caches and
         // queue-only capabilities cannot keep the instance active.
         let mut state = self.state.lock().unwrap();
-        state.watches.clear();
+        state.events.clear_watches();
         #[cfg(all(feature = "hostfs", unix))]
         {
             state.native_wds.clear();
@@ -126,26 +99,15 @@ impl Queue {
         unlinked: bool,
     ) -> bool {
         let alive = self.change(|state| {
-            let Some(&watch) = state.watches.get(&wd) else {
-                return false;
-            };
-            if mask & watch & ALL == 0 || unlinked && watch & 0x04000000 != 0 {
-                return true;
-            }
             #[cfg(all(feature = "hostfs", unix))]
-            if state.native_wds.contains(&wd)
+            if state.events.interested(wd, mask, unlinked)
+                && state.native_wds.contains(&wd)
                 && mask & hostfs::notify::NATIVE_MASK != 0
                 && state.echoes.len() < MAX_EVENTS
             {
                 state.echoes.insert((wd, mask & ALL, name.to_vec()));
             }
-            state.push(wd, mask, cookie, name);
-            if watch & 0x80000000 != 0 {
-                state.remove(wd);
-                false
-            } else {
-                true
-            }
+            state.events.send(wd, mask, cookie, name, unlinked)
         });
         #[cfg(all(feature = "hostfs", unix))]
         if !alive {
@@ -184,12 +146,12 @@ impl Queue {
         source: Arc<Source>,
         directory: bool,
     ) -> Result<()> {
-        let mask = *self
+        let mask = self
             .state
             .lock()
             .unwrap()
-            .watches
-            .get(&wd)
+            .events
+            .mask(wd)
             .ok_or(Errno(22))?;
         if mask & hostfs::notify::NATIVE_MASK == 0 {
             self.retire_native(wd);
@@ -204,7 +166,7 @@ impl Queue {
             .unwrap()
             .add(wd, host, source, directory, mask)?;
         let mut state = self.state.lock().unwrap();
-        if state.watches.contains_key(&wd) {
+        if state.events.mask(wd).is_some() {
             state.native_wds.insert(wd);
         } else {
             drop(state);
@@ -241,17 +203,14 @@ impl Queue {
             let retired = self.change(|state| {
                 for event in events {
                     if event.wd == -1 {
-                        state.push(-1, 0x4000, 0, b"");
+                        state.events.overflow();
                         continue;
                     }
                     if event.mask & IGNORED != 0 {
-                        state.remove(event.wd);
+                        state.events.remove(event.wd);
                         continue;
                     }
-                    let Some(&watch) = state.watches.get(&event.wd) else {
-                        continue;
-                    };
-                    if event.mask & watch & ALL == 0 {
+                    if !state.events.interested(event.wd, event.mask, false) {
                         continue;
                     }
                     if state
@@ -260,16 +219,15 @@ impl Queue {
                     {
                         continue;
                     }
-                    state.push(event.wd, event.mask, event.cookie, &event.name);
-                    if watch & 0x80000000 != 0 {
-                        state.remove(event.wd);
-                    }
+                    state
+                        .events
+                        .send(event.wd, event.mask, event.cookie, &event.name, false);
                 }
                 state.echoes.clear();
                 let retired: Vec<_> = state
                     .native_wds
                     .iter()
-                    .filter(|wd| !state.watches.contains_key(wd))
+                    .filter(|wd| state.events.mask(**wd).is_none())
                     .copied()
                     .collect();
                 for wd in &retired {
@@ -284,76 +242,25 @@ impl Queue {
     }
     pub(crate) fn available(&self) -> usize {
         self.pump_native();
-        self.state.lock().unwrap().bytes
+        self.state.lock().unwrap().events.available()
     }
     pub(crate) fn poll(&self, events: u16) -> (u16, [u64; 2]) {
         self.pump_native();
         let state = self.state.lock().unwrap();
         (
-            if state.bytes != 0 { events & 1 } else { 0 },
-            [state.epoch, 0],
+            if state.events.available() != 0 {
+                events & 1
+            } else {
+                0
+            },
+            [state.events.epoch(), 0],
         )
     }
     pub(crate) fn read(&self, count: usize) -> Result<Vec<u8>> {
         self.pump_native();
-        self.state.lock().unwrap().read(count)
+        self.state.lock().unwrap().events.read(count)
     }
 }
-impl State {
-    fn push(&mut self, wd: i32, mask: u32, cookie: u32, name: &[u8]) {
-        let (wd, mask, cookie, name) = if self.queue.len() >= MAX_EVENTS {
-            (-1, 0x4000, 0, b"".as_slice())
-        } else {
-            (wd, mask, cookie, name)
-        };
-        let len = if name.is_empty() {
-            0
-        } else {
-            (name.len() + 1).next_multiple_of(16)
-        };
-        let mut bytes = Vec::with_capacity(16 + len);
-        bytes.extend(wd.to_le_bytes());
-        bytes.extend(mask.to_le_bytes());
-        bytes.extend(cookie.to_le_bytes());
-        bytes.extend((len as u32).to_le_bytes());
-        bytes.extend(name);
-        bytes.resize(16 + len, 0);
-        // Preserve adjacent-event coalescing and the single overflow record.
-        if self.queue.back() == Some(&bytes) || self.queue.len() > MAX_EVENTS {
-            return;
-        }
-        self.bytes += bytes.len();
-        self.queue.push_back(bytes);
-        self.epoch = self.epoch.wrapping_add(1);
-    }
-    fn remove(&mut self, wd: i32) -> bool {
-        if self.watches.remove(&wd).is_none() {
-            return false;
-        }
-        self.push(wd, IGNORED, 0, b"");
-        true
-    }
-    fn read(&mut self, count: usize) -> Result<Vec<u8>> {
-        let Some(first) = self.queue.front() else {
-            return Err(Errno(11));
-        };
-        if count < first.len() {
-            return Err(Errno(22));
-        }
-        let mut out = Vec::new();
-        while self
-            .queue
-            .front()
-            .is_some_and(|e| e.len() <= count - out.len())
-        {
-            let event = self.queue.pop_front().expect("front event");
-            self.bytes -= event.len();
-            out.extend(event);
-        }
-        Ok(out)
-    }
-}
-
 #[cfg(all(feature = "hostfs", unix))]
 impl trames_shared::HostSource for Queue {
     fn revision(&self) -> u64 {

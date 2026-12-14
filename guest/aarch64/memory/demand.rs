@@ -123,7 +123,7 @@ impl Probe {
                     self.range(c, len as u64, if write { Write } else { Read })?;
                 }
             }
-            33..=35 | 48 | 53 | 54 | 56 | 439 | 452 => self.string(b)?,
+            27 | 33..=35 | 48 | 53 | 54 | 56 | 439 | 452 => self.string(b)?,
             36 => {
                 self.string(a)?;
                 self.string(c)?;

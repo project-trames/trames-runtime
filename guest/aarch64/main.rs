@@ -79,13 +79,20 @@ extern "C" fn load_user() -> exec::Start {
     time::init();
     memory::init();
     if exec::enabled() {
-        let (start, heap, volume) =
+        let (start, heap, volume, mut inputs) =
             exec::load::<Aarch64Abi>(memory::install, process::check_execute);
         let mut volume = volume;
         let tty = files::interactive().then(|| volume.add_tty().unwrap_or_else(|| finish(0xe01d)));
         // SAFETY: sole boot owner, once, before entering the first task.
         unsafe { volume.attach() }.unwrap_or_else(|| finish(0xe01c));
-        files::mount(volume, tty);
+        // The terminal is inserted into the sorted archive after the
+        // loader resolved both executable inputs.
+        if let Some(at) = tty {
+            for id in &mut inputs {
+                *id += usize::from(*id >= at);
+            }
+        }
+        files::mount(volume, tty, inputs);
         memory::init_program(heap);
         return start;
     }
@@ -238,8 +245,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         | 242
         | 243
         | 269
-        | 23..=25
-        | 29
+        | 23..=29
         | 33..=38
         | 276
         | 43..=46

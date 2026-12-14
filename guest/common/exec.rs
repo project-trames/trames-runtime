@@ -146,7 +146,7 @@ impl Plan {
 pub fn load<A: GuestAbi>(
     page: impl Fn(u64, Permissions, &[u8]),
     check: impl Fn(Inode) -> Result<u32, u32> + Copy,
-) -> (Start, u64, Root) {
+) -> (Start, u64, Root, [usize; 2]) {
     // SAFETY: boot owns the launch record and the fixed input windows.
     let [volume, argc, envc, size, path] = unsafe { (0x11f050 as *const [usize; 5]).read() };
     if volume > LIMIT
@@ -169,6 +169,7 @@ pub fn load<A: GuestAbi>(
         )
     };
     let root = Root::mount(archive).unwrap_or_else(|| finish(0xe01a));
+    let mut stage = Stage::default();
     let image = Image {
         root: &root,
         cwd: 0,
@@ -177,13 +178,13 @@ pub fn load<A: GuestAbi>(
         argc,
         envc,
         ids: [0; 4],
-        stage: &mut Stage::default(),
+        stage: &mut stage,
         scratch: &mut [],
     };
     let (start, heap) = image
         .launch::<A>(page, check, None)
         .unwrap_or_else(|e| finish(e));
-    (start, heap, root)
+    (start, heap, root, stage.inputs)
 }
 
 pub struct Image<'a> {

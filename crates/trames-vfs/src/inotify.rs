@@ -4,22 +4,12 @@ use super::*;
 mod queue;
 pub(crate) use queue::Queue;
 
-pub(super) const ACCESS: u32 = 1;
-pub(super) const MODIFY: u32 = 2;
-pub(super) const ATTRIB: u32 = 4;
-const CLOSE_WRITE: u32 = 8;
-const CLOSE_NOWRITE: u32 = 16;
-pub(super) const OPEN: u32 = 32;
-pub(super) const MOVED_FROM: u32 = 64;
-pub(super) const MOVED_TO: u32 = 128;
-pub(super) const CREATE: u32 = 256;
-pub(super) const DELETE: u32 = 512;
-const DELETE_SELF: u32 = 1024;
-pub(super) const MOVE_SELF: u32 = 2048;
-const IGNORED: u32 = 0x8000;
-pub(super) const ISDIR: u32 = 0x40000000;
-const ALL: u32 = 0xfff;
-const MAX_EVENTS: usize = 16384;
+pub(super) use trames_kernel_files::inotify::{
+    ACCESS, ATTRIB, CLOSE_NOWRITE, CLOSE_WRITE, CREATE, DELETE, DELETE_SELF, ISDIR, MODIFY,
+    MOVED_FROM, MOVED_TO, MOVE_SELF, OPEN,
+};
+#[cfg(any(test, all(feature = "hostfs", unix)))]
+use trames_kernel_files::inotify::{ALL, IGNORED, MAX_EVENTS};
 
 #[derive(Default)]
 pub(super) struct Marks {
@@ -499,24 +489,8 @@ impl Vfs {
         }
     }
     pub fn inotify_add(&self, fd: u32, path: &[u8], mask: u32) -> Result<i32> {
-        // Linux accepts this output annotation in an add-watch request but it
-        // does not become an event selector (libmount uses IN_CREATE|IN_ISDIR).
-        let mask = mask & !ISDIR;
         let instance = self.inotify_instance(fd)?;
-        if mask & ALL == 0
-            || mask
-                & !(ALL
-                    | 0x01000000
-                    | 0x02000000
-                    | 0x04000000
-                    | 0x10000000
-                    | 0x20000000
-                    | 0x80000000)
-                != 0
-            || mask & 0x30000000 == 0x30000000
-        {
-            return Err(Errno(22));
-        }
+        let mask = trames_kernel_files::inotify::validate(mask)?;
         let MetadataTarget {
             node,
             path: target_path,

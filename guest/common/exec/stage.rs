@@ -11,6 +11,9 @@ use trames_execution::GuestAbi;
 pub struct Stage {
     app: Input,
     ld: Input,
+    // Valid after successful prepare. IDs from the last resolution
+    // refer to the paths actually installed, including hardlink aliases.
+    pub inputs: [usize; 2],
     pub missing: Option<(usize, usize)>,
 }
 
@@ -155,6 +158,7 @@ impl Stage {
         let bias = app.layout.end.next_multiple_of(65536).max(BASE + SIZE / 2);
         self.ld.inspect::<A>(&mut reader, loader, bias)?;
         let ld = self.ld.stage(&mut reader, loader, scratch)?;
+        self.inputs = [program, loader];
         Ok((app, ld))
     }
 }

@@ -100,9 +100,8 @@ def guest(args, image, folder, address):
     if b' '.join(b' '.join(replies).split()) != EXPECTED:
         raise ValueError(output)
     print(address, calls, faults, stack, ns, 'ENOSYS', sorted(missing), warnings, flush=True)
-    allowed = {26, 434}
-    known = [b'Failed to set fd limit to 65536: Operation not permitted',
-             b'Cannot initialize inotify: Function not implemented']
+    allowed = {434}
+    known = [b'Failed to set fd limit to 65536: Operation not permitted']
     if (missing or warnings) and (not args.diagnose or missing - allowed
                                   or any(not line.endswith(tuple(known)) for line in warnings)):
         raise ValueError((missing, warnings))

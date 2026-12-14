@@ -12,6 +12,7 @@ pub mod epoll;
 mod errno;
 pub use errno::Errno;
 pub mod eventfd;
+pub mod inotify;
 pub mod io;
 pub mod limits;
 pub mod locks;

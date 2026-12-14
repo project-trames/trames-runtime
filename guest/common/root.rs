@@ -40,7 +40,7 @@ impl Node<'_> {
 
 #[path = "store.rs"]
 mod store;
-pub use store::BLOCK_SIZE;
+pub use store::{Edit, Entry, BLOCK_SIZE};
 pub struct Root(Vec<Node<'static>>, Option<store::Volume>, u64);
 
 fn field(bytes: &[u8]) -> &[u8] {

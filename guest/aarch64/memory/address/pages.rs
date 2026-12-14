@@ -4,6 +4,7 @@
 //! and discard. No translation holds a pointer into the eviction cache.
 use super::*;
 use crate::{
+    files::Description,
     memory::{publish, USER, ZERO},
     root::Root,
     window,
@@ -21,6 +22,9 @@ use backing::Frame;
 
 #[derive(Clone)]
 struct Page {
+    // A mapping keeps the originating open description, distinct from
+    // the clean frame shared by different opens of the same inode.
+    open: Option<Rc<Description>>,
     file: Option<Frame>,
     cow: bool,
     source: u32, // immutable archive address, zero otherwise
@@ -31,6 +35,7 @@ struct Page {
     shared: bool,
 }
 const EMPTY: Page = Page {
+    open: None,
     file: None,
     cow: false,
     source: 0,
@@ -43,6 +48,7 @@ const EMPTY: Page = Page {
 
 pub(super) struct Map {
     files: usize,
+    volume: usize,
     heap: u64,
     current: u64,
     mapped: [bool; ENTRIES],
@@ -109,8 +115,10 @@ impl Page {
 }
 impl Map {
     fn set(&mut self, i: usize, next: Page) {
-        self.files += usize::from(next.file.is_some());
-        self.files -= usize::from(self.pages[i].file.is_some());
+        self.files += usize::from(next.open.is_some());
+        self.files -= usize::from(self.pages[i].open.is_some());
+        self.volume += usize::from(next.file.is_some());
+        self.volume -= usize::from(self.pages[i].file.is_some());
         publish(address(i), next.translation(owner_id(), i));
         self.pages[i] = next;
     }
@@ -126,7 +134,7 @@ pub(super) fn revoke_eof() {
         // SAFETY: no map borrow during completion. Inactive tables are
         // detached and their TLBs have already been invalidated.
         let m = unsafe { &mut *metadata(id) };
-        if m.files == 0 {
+        if m.volume == 0 {
             continue;
         }
         for (i, p) in m.pages.iter_mut().enumerate() {
@@ -154,7 +162,7 @@ pub(crate) fn retire_files() {
             return;
         }
         for i in 0..ENTRIES {
-            if m.pages[i].file.is_some() {
+            if m.pages[i].open.is_some() {
                 m.set(i, EMPTY);
                 m.mapped[i] = false;
             }
@@ -168,8 +176,10 @@ pub(crate) fn release_files() {
         if m.files != 0 {
             for p in &mut m.pages {
                 p.file = None;
+                p.open = None;
             }
             m.files = 0;
+            m.volume = 0;
         }
     }
 }
@@ -198,6 +208,7 @@ pub(super) fn fork(id: usize) {
         child.current = src.current;
         child.mapped.copy_from_slice(&src.mapped);
         child.files = src.files;
+        child.volume = src.volume;
         for (i, p) in child.pages.iter_mut().enumerate() {
             *p = src.pages[i].clone();
             if p.resident && !p.zero && (p.file.is_none() || p.cow) {
@@ -248,7 +259,7 @@ pub fn install(va: u64, rights: Permissions, bytes: &[u8]) {
 }
 
 pub(crate) fn has_cold() -> bool {
-    with_map(|m| m.files != 0) && backing::cold()
+    with_map(|m| m.volume != 0) && backing::cold()
 }
 
 // Inspect metadata only. Ordinary validation and COW promotion still
@@ -382,8 +393,8 @@ pub fn brk(addr: u64) -> Result<u64, u32> {
 
 pub(crate) enum Source {
     Anonymous,
-    Archive(&'static [u8]),
-    Volume(usize, Rc<()>),
+    Archive(&'static [u8], Rc<Description>),
+    Volume(usize, Rc<Description>),
 }
 pub(crate) struct Mapping {
     args: [u64; 6],
@@ -457,15 +468,20 @@ impl Mapping {
         with_map(|m| {
             let (range, rights) = window::placement::<Aarch64Abi>(&m.mapped, BASE, a, req, true)?;
             let first = range.start;
+            let open = match &self.source {
+                Source::Volume(_, file) | Source::Archive(_, file) => Some(file),
+                Source::Anonymous => None,
+            };
             let mut frames = self.frames.drain(..);
             for i in range {
                 let mut p = Page {
                     rights,
                     shared: req.shared,
                     file: frames.next(),
+                    open: open.cloned(),
                     ..EMPTY
                 };
-                if let Source::Archive(bytes) = self.source {
+                if let Source::Archive(bytes, _) = self.source {
                     let offset = a[5] as usize + (i - first) * PAGE_SIZE as usize;
                     let part = bytes.get(offset..).unwrap_or(&bytes[..0]);
                     p.source = part.as_ptr() as u32;

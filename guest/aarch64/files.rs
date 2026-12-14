@@ -22,6 +22,7 @@ mod control;
 mod descriptors;
 pub use descriptors::{inherit, leave};
 mod event;
+mod inotify;
 mod metadata;
 mod namespace;
 mod pipe;
@@ -44,10 +45,11 @@ enum Object {
     Stream(u32),
     Node(usize),
 }
-struct Description {
+pub(crate) struct Description {
     object: Object,
     flags: Status,
     pos: RefCell<PositionState>,
+    lease: Option<inotify::Lease>,
     _pin: Option<Rc<()>>,
 }
 struct Slot {
@@ -61,6 +63,7 @@ impl Slot {
                 object,
                 flags: Status::new(flags & !O_CLOEXEC),
                 pos: RefCell::default(),
+                lease: None,
                 _pin: None,
             }),
             flag: (flags & O_CLOEXEC != 0).into(),
@@ -92,11 +95,13 @@ enum Resume {
 
 struct Context {
     cwd: usize,
-    cwd_pin: Option<Rc<()>>,
+    cwd_pin: Option<Rc<Description>>,
+    image: Option<[Rc<Description>; 2]>,
     mask: u32,
 }
 
 struct Files {
+    hub: inotify::Hub,
     streams: [metadata::Local; 3],
     tty: Option<tty::Device>,
     waiting: [Option<wait::Call>; crate::schedule::TASKS],
@@ -106,7 +111,8 @@ struct Files {
     resume: Option<Resume>,
     root: Root,
     cwd: usize,
-    cwd_pin: Option<Rc<()>>,
+    cwd_pin: Option<Rc<Description>>,
+    image: Option<[Rc<Description>; 2]>,
     mask: u32,
     table: descriptors::Tables,
 }
@@ -116,7 +122,7 @@ struct Single(RefCell<Option<Files>>);
 unsafe impl Sync for Single {}
 static FILES: Single = Single(RefCell::new(None));
 
-pub fn mount(root: Root, terminal: Option<usize>) {
+pub fn mount(root: Root, terminal: Option<usize>, inputs: [usize; 2]) {
     let mut table = Table::default();
     if let Some(id) = terminal {
         let slot = Slot::new(Object::Node(id), 2 | O_LARGEFILE);
@@ -128,7 +134,8 @@ pub fn mount(root: Root, terminal: Option<usize>) {
             table.insert(fd, Slot::new(Object::Stream(fd), u32::from(fd != 0)));
         }
     }
-    *FILES.0.borrow_mut() = Some(Files {
+    let mut files = Files {
+        hub: Default::default(),
         streams: Default::default(),
         tty: terminal.map(tty::Device::new),
         waiting: [const { None }; crate::schedule::TASKS],
@@ -139,9 +146,12 @@ pub fn mount(root: Root, terminal: Option<usize>) {
         root,
         cwd: 0,
         cwd_pin: None,
+        image: None,
         mask: 0o022,
         table: descriptors::Tables::new(table),
-    });
+    };
+    files.install_image(inputs);
+    *FILES.0.borrow_mut() = Some(files);
 }
 pub fn release() {
     FILES.0.borrow_mut().take();
@@ -154,6 +164,7 @@ pub fn fork(id: usize) {
     files.inactive[id] = Some(Context {
         cwd: files.cwd,
         cwd_pin: files.cwd_pin.clone(),
+        image: files.image.clone(),
         mask: files.mask,
     });
 }
@@ -170,14 +181,16 @@ pub fn activate(id: usize, task: usize) {
     files.inactive[memory::bank()] = Some(Context {
         cwd: replace(&mut files.cwd, next.cwd),
         cwd_pin: replace(&mut files.cwd_pin, next.cwd_pin),
+        image: replace(&mut files.image, next.image),
         mask: replace(&mut files.mask, next.mask),
     });
 }
 
-pub fn release_cwd() {
+pub fn release_context() {
     let mut owner = FILES.0.borrow_mut();
     let files = owner.as_mut().unwrap();
     files.cwd_pin = None;
+    files.image = None;
     files.cwd = 0;
 }
 
@@ -361,9 +374,21 @@ impl Files {
             assert_eq!(ticket.numbers(), [n]);
             self.resume = Some(Resume::Open(crate::schedule::slot(), ticket, slot));
         } else {
+            self.hub.open(&self.root, &mut slot);
             self.table.insert(n, slot);
         }
         Ok(n.into())
+    }
+    // Program and interpreter have independent opens. Keep each alive
+    // through fork until the last process replaces or exits the image.
+    fn install_image(&mut self, inputs: [usize; 2]) {
+        self.image = Some(inputs.map(|id| {
+            let mut file = Slot::new(Object::Node(id), O_LARGEFILE);
+            Rc::get_mut(&mut file.open).unwrap()._pin = self.root.pin(id);
+            self.hub.open(&self.root, &mut file);
+            file.open.accessed();
+            file.open
+        }));
     }
     fn change(&mut self, id: usize) -> ResultCode {
         let node = self.root.node(id);
@@ -372,7 +397,14 @@ impl Files {
         }
         process::access(node.inode(), 1)?;
         self.cwd = id;
-        self.cwd_pin = self.root.pin(id);
+        // An unlinked cwd retains the directory without emitting an
+        // OPEN or CLOSE. Fork shares this reference until a chdir or exit.
+        self.cwd_pin = self.root.pin(id).map(|pin| {
+            let mut path = Slot::new(Object::Node(id), O_PATH);
+            Rc::get_mut(&mut path.open).unwrap()._pin = Some(pin);
+            self.hub.open(&self.root, &mut path);
+            path.open
+        });
         Ok(0)
     }
     fn fcntl(&mut self, fd: u32, cmd: u32, arg: u32) -> ResultCode {
@@ -443,6 +475,7 @@ impl Files {
             done += len;
         }
         ofd.pos.borrow_mut().value = pos;
+        ofd.accessed();
         Ok(done as u64)
     }
 
@@ -514,7 +547,7 @@ impl Files {
                 Ok(name.len() as u64 + 1)
             }
             19..=21 => self.event(n, a),
-            74 | 85..=87 => self.watch(n, a),
+            26 | 28 | 74 | 85..=87 => self.watch(n, a),
             198 | 199 => self.socket_create(n, a),
             33..=38 | 276 => self.namespace(n, a),
             23 => self
@@ -709,6 +742,9 @@ impl Files {
                         if n == 63 {
                             ofd.pos.borrow_mut().value = start + done as u64
                         }
+                        if done != 0 {
+                            ofd.accessed()
+                        }
                         Ok(done as u64)
                     }
                 }
@@ -796,24 +832,44 @@ impl Files {
     }
 
     fn complete(&mut self) -> Outcome {
-        let Some(result) = self.root.complete(wall_seconds(), memory::changed, |data| {
-            let Some(Resume::Transfer(task)) = &self.resume else {
-                unreachable!()
-            };
-            let Some(wait::Call::Filesystem(query)) = &mut self.waiting[*task] else {
-                unreachable!()
-            };
-            query.receive(data);
-        }) else {
+        let mut truncated = false;
+        let Some(result) = self.root.complete(
+            wall_seconds(),
+            memory::changed,
+            |data| {
+                let Some(Resume::Transfer(task)) = &self.resume else {
+                    unreachable!()
+                };
+                let Some(wait::Call::Filesystem(query)) = &mut self.waiting[*task] else {
+                    unreachable!()
+                };
+                query.receive(data);
+            },
+            |edit| {
+                if matches!(edit, crate::root::Edit::Resize(_))
+                    && matches!(self.resume, Some(Resume::Open(..)))
+                {
+                    truncated = true;
+                } else {
+                    self.hub.edit(edit)
+                }
+            },
+        ) else {
             return Outcome::Stale;
         };
         let resume = self.resume.take().unwrap();
         Outcome::Ready(match resume {
             Resume::Bind(binding) => binding.complete(self, result),
-            Resume::Open(task, ticket, slot) => {
+            Resume::Open(task, ticket, mut slot) => {
                 let table = self.table.issuing(task);
                 match result {
-                    Ok(_) => Ok(table.publish(ticket, [slot])[0] as u64),
+                    Ok(_) => {
+                        self.hub.open(&self.root, &mut slot);
+                        if truncated {
+                            slot.open.modified()
+                        }
+                        Ok(table.publish(ticket, [slot])[0] as u64)
+                    }
                     Err(e) => {
                         table.cancel(ticket);
                         Err(e)
@@ -916,15 +972,15 @@ impl Files {
             if node.kind() != FILE {
                 return Err(19);
             }
-            if let Some(pin) = self.root.pin(id) {
+            if self.root.writable(id) {
                 // No writable shared mappings without dirty writeback.
                 // A read-only descriptor cannot be upgraded via mprotect.
                 if shared && access == 2 {
                     return Err(19);
                 }
-                Ok(memory::Source::Volume(id, pin))
+                Ok(memory::Source::Volume(id, desc.clone()))
             } else {
-                Ok(memory::Source::Archive(node.data))
+                Ok(memory::Source::Archive(node.data, desc.clone()))
             }
         })
     }
@@ -951,7 +1007,7 @@ pub(crate) fn ioctl_buffer(fd: u32, cmd: u32) -> Option<(usize, bool)> {
         _ => {}
     }
     match &open.object {
-        Object::Watch(w) => w.input_len(cmd).map(|len| (len, false)),
+        Object::Watch(w) => w.ioctl_buffer(cmd),
         Object::Socket(_) if matches!(cmd, 0x5411 | 0x541b) => Some((4, true)),
         Object::Pipe(_) if cmd == 0x541b => Some((4, true)),
         _ if files.is_tty(open) => files.tty.as_ref()?.ioctl_buffer(cmd),

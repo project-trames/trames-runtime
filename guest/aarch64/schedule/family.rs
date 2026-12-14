@@ -217,7 +217,7 @@ pub(super) fn exit(task: Key, status: u64, failure: bool) {
         // have been restored. Several exits may precede that selection.
         wake_parent(*parent)
     }
-    files::release_cwd();
+    files::release_context();
 }
 
 fn wake_parent(parent: Key) {

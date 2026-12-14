@@ -15,6 +15,31 @@ use trames_kernel::files::permission::Inode;
 mod directory;
 use directory::{Cursor, Query};
 
+/// A committed namespace edit borrows the original names only during
+/// delivery. Inode numbers are shared by all aliases and include generation.
+#[derive(Clone, Copy)]
+pub struct Entry<'a> {
+    pub id: usize,
+    pub inode: u64,
+    pub parent: u64,
+    pub name: &'a [u8],
+    pub directory: bool,
+    pub last: bool,
+}
+pub enum Edit<'a> {
+    Create(Entry<'a>, bool),
+    Attributes(Entry<'a>),
+    Resize(Entry<'a>),
+    Remove(Entry<'a>),
+    Move {
+        source: Entry<'a>,
+        parent: u64,
+        name: &'a [u8],
+        target: Option<Entry<'a>>,
+        exchange: bool,
+    },
+}
+
 struct Request {
     op: u64,
     id: usize,
@@ -118,6 +143,36 @@ impl Cache {
     }
 }
 impl Volume {
+    fn number(&self, index: usize) -> u64 {
+        if index == self.dir {
+            return index as u64 + 1;
+        }
+        self.base as u64 + self.objects[self.leaves[index - self.base].object].token + 1
+    }
+    fn entry(&self, id: usize) -> Entry<'_> {
+        if id == DIRECTORY_HANDLE {
+            return Entry {
+                id: self.dir,
+                inode: self.dir as u64 + 1,
+                parent: 1,
+                name: &PREFIX[1..PREFIX.len() - 1],
+                directory: true,
+                last: false,
+            };
+        }
+        let leaf = &self.leaves[id];
+        let o = &self.objects[leaf.object];
+        let directory = o.mode & 0o170000 == DIR;
+        Entry {
+            id: self.base + id,
+            inode: self.number(self.base + id),
+            parent: self.number(leaf.parent),
+            name: &leaf.name,
+            directory,
+            last: directory || o.links == 1,
+        }
+    }
+
     pub(super) fn node(&self, id: usize) -> Node<'_> {
         let leaf = &self.leaves[id];
         let object = &self.objects[leaf.object];
@@ -419,10 +474,30 @@ impl Root {
             .checked_sub(v.base)
             .map_or(0, |i| v.objects[v.leaves[i].object].revision)
     }
+    pub fn entry(&self, index: usize) -> Entry<'_> {
+        if let Some(v) = &self.1 {
+            if index >= v.base {
+                return v.entry(index - v.base);
+            }
+        }
+        let node = self.node(index);
+        Entry {
+            id: index,
+            inode: self.number(index),
+            parent: if index == 0 {
+                0
+            } else {
+                self.number(self.parent_id(index).unwrap())
+            },
+            name: node.name.rsplit(|&b| b == b'/').next().unwrap(),
+            directory: node.kind() == DIR,
+            last: false,
+        }
+    }
     pub fn number(&self, index: usize) -> u64 {
         if let Some(v) = self.1.as_ref() {
-            if let Some(i) = index.checked_sub(v.base) {
-                return v.base as u64 + v.objects[v.leaves[i].object].token + 1;
+            if index >= v.base {
+                return v.number(index);
             }
         }
         index as u64 + 1
@@ -571,6 +646,7 @@ impl Root {
         time: u64,
         changed: impl FnOnce(u64, usize, usize, &[u8]),
         capacity: impl FnOnce([u64; 4]),
+        edit: impl FnOnce(Edit<'_>),
     ) -> Option<Result<usize, u32>> {
         use core::sync::atomic::{AtomicU64, Ordering};
         let v = self.1.as_mut()?;
@@ -666,6 +742,7 @@ impl Root {
                 } else {
                     *v.leaves[id] = leaf
                 }
+                edit(Edit::Create(v.entry(id), op == HARDLINK));
             }
             CHMOD | CHOWN if n == 0 => {
                 if id == DIRECTORY_HANDLE {
@@ -684,12 +761,23 @@ impl Root {
                         o.mode &= !(attributes as u32);
                     }
                 }
+                edit(Edit::Attributes(v.entry(id)));
             }
-            REMOVE if n == 0 => v.detach(id),
+            REMOVE if n == 0 => {
+                edit(Edit::Remove(v.entry(id)));
+                v.detach(id)
+            }
             RENAME if n == 0 => {
                 let (parent, flags) = v.destination(arg);
                 let target = v.lookup(parent, bytes);
                 if target.is_none_or(|i| v.leaves[i].object != v.leaves[id].object) {
+                    edit(Edit::Move {
+                        source: v.entry(id),
+                        parent: v.number(parent),
+                        name: bytes,
+                        target: target.map(|i| v.entry(i)),
+                        exchange: flags == 2,
+                    });
                     let old_dir = v.leaves[id].parent;
                     if v.node(id).kind() == DIR {
                         v.adjust(old_dir, false);
@@ -718,6 +806,7 @@ impl Root {
                 }
             }
             RESIZE if n == 0 => {
+                edit(Edit::Resize(v.entry(id)));
                 let id = v.leaves[id].object;
                 let old = v.objects[id].len;
                 let end = arg as usize;
