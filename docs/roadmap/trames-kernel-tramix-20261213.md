@@ -360,6 +360,8 @@
 
 **第二百二十一批进度**见 [AArch64 Guest 文件时间戳与持久卷读回](../validation/common-kernel-guest-arm-times-20261215.md)。M6 接入 utimensat，统一 stat 和 statx 的纳秒时间字段。HVF 和嵌套 KVM 各通过 1,554 次动态场景和三次 PID 1 服务验收。非终端诊断仍超时，缺失调用降至 6 个。
 
+**第二百二十二批进度**见 [AArch64 Guest 系统统计与 proc 视图](../validation/common-kernel-guest-arm-sysinfo-20261215.md)。M6 接入 sysinfo 和三个 proc 文件，按页跟踪驻留内存，启动分配器元数据移入独立段。HVF 与嵌套 KVM 各通过 1,572 次动态场景和三次 PID 1 服务验收。非终端诊断仍超时，窗口内观察到的缺失调用降至 5 个。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
