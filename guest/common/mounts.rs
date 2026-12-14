@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Boot namespace. An attachment owns a view of a fixed kernel tree.
 //! No pathname, device or mount request crosses the provider boundary.
-use super::{parent, ramfs::Ram, Node, Root, Vec, DIR, FILE, MAX, NULL};
+use super::{cgroup, parent, ramfs::Ram, Node, Root, Vec, DIR, FILE, MAX, NULL};
 use crate::files::pty::Instance;
 use alloc::{borrow::Cow, collections::BTreeMap, rc::Rc};
 use trames_kernel::files::{mount::*, terminal::devpts::DevptsOptions};
@@ -58,12 +58,16 @@ pub(super) const PROC: &[Node] = &[
     entry(
         b"/proc/filesystems",
         FILE | 0o444,
-        b"nodev\tproc\nnodev\tsysfs\nnodev\tdevtmpfs\nnodev\ttmpfs\nnodev\tdevpts\n",
+        b"nodev\tproc\nnodev\tsysfs\nnodev\tdevtmpfs\nnodev\ttmpfs\nnodev\tdevpts\nnodev\tcgroup2\n",
     ),
+    dir(b"/proc/1"),
+    entry(b"/proc/1/cgroup",FILE|0o444,b""),
     dir(b"/proc/self"),
     dir(b"/proc/self/fd"),
     dir(b"/proc/self/fdinfo"),
+    entry(b"/proc/self/cgroup", FILE | 0o444, b""),
 ];
+const CGROUP: &[Node] = &[dir(b"/cgroup2")];
 const TMP: &[Node] = &[dir(b"/tmpfs")];
 const _: () = assert!(SYS.len() <= FIXED && DEV.len() <= FIXED && PROC.len() <= FIXED);
 
@@ -78,6 +82,7 @@ pub struct Tree {
 impl Tree {
     pub fn kind(&self) -> &'static [u8] {
         match self.nodes[0].name {
+            b"/cgroup2" => b"cgroup2",
             b"/sys" => b"sysfs",
             b"/dev" => b"devtmpfs",
             b"/proc" => b"proc",
@@ -91,6 +96,7 @@ impl Tree {
         owner: trames_kernel::files::permission::Inode,
     ) -> Result<Self, u32> {
         let (magic, device, nodes) = match kind {
+            b"cgroup2" => (cgroup::MAGIC, 14, CGROUP),
             b"sysfs" => (0x62656572, 12, SYS),
             b"proc" => (0x9fa0, 11, PROC),
             b"tmpfs" => (0x01021994, 0, TMP),
@@ -112,7 +118,9 @@ impl Tree {
             o.gid.get_or_insert(owner.gid);
             Some(o)
         } else {
-            if kind != b"devpts" && !data.is_empty() {
+            if kind == b"cgroup2" {
+                cgroup::options(data)?
+            } else if kind != b"devpts" && !data.is_empty() {
                 return Err(95);
             }
             None
@@ -166,6 +174,9 @@ impl Mount {
     }
     // Kernel tree aliases share inode identity independent of attachment.
     pub(super) fn number(&self, owner: &Root, id: usize) -> u64 {
+        if self.tree.magic == cgroup::MAGIC {
+            return owner.3.domains.number(id);
+        }
         if let Some(r) = owner.ram(id) {
             return r.number(id);
         }
@@ -178,6 +189,9 @@ impl Mount {
         if let Some(r) = owner.ram(id) {
             return r.node(id);
         }
+        if self.tree.magic == cgroup::MAGIC {
+            return owner.3.domains.node(id);
+        }
         if let Some(pts) = &self.pts {
             return pts.node(id);
         }
@@ -189,6 +203,9 @@ impl Mount {
     pub(super) fn child(&self, owner: &Root, dir: usize, part: &[u8]) -> Result<usize, u32> {
         if let Some(pts) = &self.pts {
             return pts.child(part).ok_or(2);
+        }
+        if self.tree.magic == cgroup::MAGIC {
+            return owner.3.domains.child(dir, part);
         }
         if let Some(r) = owner.ram(dir) {
             if let Some(id) = r.child(dir, part) {
@@ -214,6 +231,9 @@ impl Mount {
         dir: usize,
         pos: u64,
     ) -> Option<(usize, &'a [u8], u64)> {
+        if self.tree.magic == cgroup::MAGIC {
+            return owner.3.domains.next(dir, pos);
+        }
         if (!self.is_root(dir) || self.first != 0) && self.ram.is_some() {
             return owner.ram(dir)?.next(dir, pos);
         }
@@ -238,6 +258,7 @@ impl Mount {
 }
 #[derive(Default)]
 pub(super) struct Mounts {
+    pub(super) domains: cgroup::Domains,
     slots: Vec<Option<Mount>>,
     // A bind or cloned tree has its own flags and namespace edges. Its
     // filesystem stays in this single-owner table until the last view dies.
@@ -364,6 +385,9 @@ impl Root {
     pub(super) fn view_parent(&self, mut id: usize) -> Result<usize, u32> {
         while let Some(m) = self.mounted(id) {
             if !m.is_root(id) {
+                if m.tree.magic == cgroup::MAGIC {
+                    return Ok(self.3.domains.parent(id));
+                }
                 if let Some(r) = self.ram(id) {
                     return Ok(r.parent(id));
                 }
@@ -386,7 +410,9 @@ impl Root {
     pub(super) fn view_path(&self, mut dir: usize) -> Result<Cow<'_, [u8]>, u32> {
         let mut parts = Vec::new();
         while let Some(m) = self.mounted(dir) {
-            if let Some(r) = self.ram(dir) {
+            if m.tree.magic == cgroup::MAGIC {
+                parts.push(self.3.domains.relative(dir, m.first)?)
+            } else if let Some(r) = self.ram(dir) {
                 parts.push(r.relative(dir, m.first)?);
             } else {
                 let prefix = m.tree.nodes[m.first].name;
@@ -413,7 +439,7 @@ impl Root {
         if self.3.edges.contains_key(&target) {
             return Err(16);
         }
-        Ok(if self.writable(target) {
+        Ok(if self.writable(target) || self.domain(target) {
             self.pin(target)
         } else {
             None
@@ -476,7 +502,13 @@ impl Root {
                 key
             })
         };
-        let source_pin = source.and_then(|id| self.ram(id).map(|r| r.pin(id)));
+        let source_pin = source.and_then(|id| {
+            if self.domain(id) {
+                self.pin(id)
+            } else {
+                self.ram(id).map(|r| r.pin(id))
+            }
+        });
         let m = Mount {
             pts: tree
                 .pts
@@ -646,6 +678,8 @@ impl Root {
                 self.3.rams.get_mut(&key).unwrap().reconfigure(data)?;
             } else if let Some(p) = &mut m.pts {
                 p.reconfigure(DevptsOptions::parse(data).map_err(|e| e.0)?);
+            } else if m.tree.magic == cgroup::MAGIC {
+                cgroup::options(data)?
             } else {
                 return Err(95);
             }

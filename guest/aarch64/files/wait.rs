@@ -94,7 +94,9 @@ impl Files {
             }
             if let Object::Node(id) = open.object {
                 if self.root.node(id).kind() == FILE
-                    && (self.root.writable(id) || (matches!(n, 63 | 65 | 67) && memory::has_cold()))
+                    && (open.control.is_some()
+                        || self.root.writable(id)
+                        || (matches!(n, 63 | 65 | 67) && memory::has_cold()))
                 {
                     return Some(Transfer::new(open, id, n, a).map(Call::Regular));
                 }
@@ -451,7 +453,7 @@ impl Files {
                     io.open.accessed()
                 }
             }
-            if total != 0 && io.writing() && flags & 0x1000 != 0 {
+            if total != 0 && io.writing() && flags & 0x1000 != 0 && io.open.control.is_none() {
                 let Object::Node(id) = io.open.object else {
                     unreachable!()
                 };

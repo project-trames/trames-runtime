@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The thread group owns its limits across exec. Fork takes an independent
-//! snapshot. Only NOFILE is adjustable in the fixed-capacity boot profile.
+//! snapshot. CORE and MEMLOCK are upper bounds: this boot profile never
+//! emits a core or grants a locked mapping. Raising either limit does not
+//! enable that operation. NOFILE is enforced by the descriptor allocator.
 use super::*;
 use alloc::rc::Rc;
 use trames_kernel::{
@@ -62,7 +64,7 @@ pub fn limits(number: u32, args: [u64; 6]) -> Result<u64, u32> {
             }
             let privileged = caller.has_cap(capabilities::SYS_RESOURCE);
             let p = t.policy();
-            if resource != 7 && next.is_some() {
+            if !matches!(resource, 4 | 7 | 8) && next.is_some() {
                 let old = p.exchange(resource, None, FIXED, ceiling(), |_| {}, privileged)?;
                 if next != Some(old) {
                     // Keep common validation and privilege errors, without

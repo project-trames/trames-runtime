@@ -244,6 +244,11 @@ fn spawn_thread(
         return Err(11);
     }
     let birth = family::pidfd::Birth::prepare(plan.pidfd)?;
+    let domain = if super::exec::enabled() {
+        super::files::group_admit(None)?
+    } else {
+        0
+    };
     let task = smp::lock(&QUEUE)
         .get_or_insert_with(Run::default)
         .queue
@@ -253,7 +258,7 @@ fn spawn_thread(
         memory::store_tid(address, task.tid);
     }
     if super::exec::enabled() {
-        super::files::inherit(task.slot);
+        super::files::inherit(task.slot, task.tid, domain);
         if let Some(birth) = birth {
             birth.thread(task)
         }

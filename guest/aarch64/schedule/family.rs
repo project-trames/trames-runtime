@@ -92,17 +92,17 @@ pub fn create(
     image: *const Vectors,
 ) -> Result<(u64, bool), u32> {
     let request = CloneFor::decode(entry, memory::read).ok_or(38u32)??;
-    if request.cgroup.is_some() {
-        return Err(95);
-    }
     let args = request.arguments;
     let plan = request.admit_with_thread_pidfd(true, || true, || true, || false)?;
     if plan.threaded {
+        if request.cgroup.is_some() {
+            return Err(95);
+        }
         let plan = queue::thread_plan(args, plan)?;
         return spawn_thread(plan, frame, image).map(|tid| (tid, false));
     }
     // Only private processes and vfork share the single-CPU loader.
-    let extras = 0x1000 | 0x80000 | 0x100000 | 0x200000 | 0x1000000;
+    let extras = 0x1000 | 0x80000 | 0x100000 | 0x200000 | 0x1000000 | (1 << 32);
     if !matches!(args.flags & !extras, 17 | 0x4111) {
         return Err(38);
     }
@@ -111,6 +111,7 @@ pub fn create(
         return Err(11);
     }
     files::check_fork()?;
+    let domain = files::group_admit(request.cgroup)?;
     let (group, session) = ids();
     let mut family = FAMILY.0.borrow_mut();
     let child = family
@@ -133,8 +134,8 @@ pub fn create(
     if let Some(address) = plan.parent_tid {
         memory::store_tid(address, task.tid);
     }
-    files::fork(task.slot);
-    let state = process::fork(plan.share_vm);
+    files::fork(task.slot, task.tid, domain);
+    let state = process::fork(plan.share_vm, plan.clear_sighand);
     {
         let mut slot = SLOTS[task.slot].0.borrow_mut();
         slot.bank = task.slot;

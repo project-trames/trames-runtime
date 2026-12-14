@@ -160,7 +160,7 @@ impl State {
 // Static SMP boots have no heap. Only their one thread group uses this table.
 static ACTIONS: SpinLock<Option<ActionTable>> = SpinLock::new(None);
 
-pub fn fork(shared: bool) -> State {
+pub fn fork(shared: bool, clear_sighand: bool) -> State {
     schedule::with_state(|task| {
         let mut child = task.child(shared);
         child.limits = Some(resources::copy(task.policy()));
@@ -168,7 +168,7 @@ pub fn fork(shared: bool) -> State {
             child.rseq.inherit(&task.rseq);
         }
         child.alt = task.alt;
-        child.signals = task.signals.fork();
+        child.signals = task.signals.fork(clear_sighand);
         child
     })
 }

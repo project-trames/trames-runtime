@@ -97,6 +97,8 @@ impl Pending {
                     }
                     Ok(fsuid)
                 },
+                // Resolve the pinned inode before close-on-exec, even after unlink.
+                |name| files.descriptor_node(name),
                 Some((
                     |heap| {
                         crate::schedule::release_robust();

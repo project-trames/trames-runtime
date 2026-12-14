@@ -38,6 +38,8 @@ impl Node<'_> {
     }
 }
 
+#[path = "cgroup.rs"]
+mod cgroup;
 #[path = "mounts.rs"]
 mod mounts;
 #[path = "ramfs.rs"]
@@ -341,16 +343,6 @@ impl Root {
 
     // A bounded suffix buffer avoids allocating a Vec for every component.
     // Follow ".." only after resolving links, never above the volume root.
-    pub fn resolve(
-        &self,
-        start: usize,
-        path: &[u8],
-        follow: bool,
-        search: impl Fn(Inode) -> Result<u32, u32>,
-    ) -> Result<usize, u32> {
-        self.walk(start, path, follow, search, None, |_| Err(2))
-    }
-
     // Capture only a missing final component, after expanding symlinks.
     // The caller may create it without a second walk of the original path.
     pub fn walk(

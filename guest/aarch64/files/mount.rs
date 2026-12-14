@@ -54,6 +54,14 @@ impl Files {
                 return Err(95);
             };
             if flags & MS_RDONLY != 0 {
+                if self.root.domain(target)
+                    && self
+                        .root
+                        .mounted(target)
+                        .is_some_and(|m| m.writers_active())
+                {
+                    return Err(16);
+                }
                 if let Some(m) = self
                     .root
                     .mounted(target)

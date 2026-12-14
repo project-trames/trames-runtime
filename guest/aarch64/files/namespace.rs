@@ -36,6 +36,15 @@ impl Files {
         kind: u32,
     ) -> Result<usize, u32> {
         let (dir, part) = self.parent(start, path)?;
+        if self.root.domain(dir) {
+            if kind != DIR {
+                return Err(1);
+            }
+            if !process::sys_admin() {
+                return Err(13);
+            }
+            return self.root.group_create(dir, part);
+        }
         if !self.root.writable_dir(dir) {
             return Err(30);
         }
@@ -192,6 +201,16 @@ impl Files {
             b".." if n == 35 => return Err(39),
             b"." | b".." => return Err(16),
             _ => (),
+        }
+        if self.root.domain(id) {
+            if n != 35 {
+                return Err(95);
+            }
+            if !process::sys_admin() {
+                return Err(13);
+            }
+            self.root.group_remove(id)?;
+            return Ok(0);
         }
         if !self.root.writable(id) {
             return Err(30);

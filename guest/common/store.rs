@@ -480,6 +480,9 @@ impl Root {
     // One pin per open description. dup, fork, parked calls and SCM_RIGHTS
     // all keep that description alive without a descriptor-table scan.
     pub fn pin(&self, index: usize) -> Option<Rc<()>> {
+        if self.domain(index) {
+            return Some(self.3.domains.pin(index));
+        }
         if let Some(r) = self.ram(index) {
             return Some(r.pin(index));
         }

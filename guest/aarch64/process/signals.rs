@@ -40,9 +40,14 @@ impl Signals {
             ..Self::default()
         }
     }
-    pub(super) fn fork(&self) -> Self {
+    pub(super) fn fork(&self, clear: bool) -> Self {
         Self {
-            actions: self.actions.clone(),
+            // CLONE_CLEAR_SIGHAND preserves SIG_IGN and the inherited mask.
+            actions: if clear {
+                self.actions.as_ref().map(Sighand::exec)
+            } else {
+                self.actions.clone()
+            },
             depth: self.depth,
             ..Self::default()
         }

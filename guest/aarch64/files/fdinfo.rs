@@ -185,8 +185,14 @@ impl Files {
     }
     pub(super) fn descriptor_node(&self, name: &[u8]) -> Result<usize, u32> {
         let fd = descriptor_number(name)?;
-        match self.table.get(&fd).ok_or(2u32)?.open.object {
-            Object::Node(id) => Ok(id),
+        let open = &self.table.get(&fd).ok_or(2u32)?.open;
+        match open.object {
+            Object::Node(id) => {
+                if let Some(c) = &open.control {
+                    self.root.group_check(id, c.inode)?
+                }
+                Ok(id)
+            }
             _ => Err(6),
         }
     }

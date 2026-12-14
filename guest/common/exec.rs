@@ -187,7 +187,7 @@ pub fn load<A: GuestAbi>(
         scratch: &mut [],
     };
     let (start, heap) = image
-        .launch::<A>(page, check, None)
+        .launch::<A>(page, check, |_| Err(2), None)
         .unwrap_or_else(|e| finish(e));
     (
         start,
@@ -216,6 +216,7 @@ impl Image<'_> {
         self,
         page: impl Fn(u64, Permissions, &[u8]),
         check: impl Fn(Inode) -> Result<u32, u32> + Copy,
+        descriptor: impl Fn(&[u8]) -> Result<usize, u32>,
         replace: Option<(fn(u64), [u8; 16])>,
     ) -> Result<(Start, u64), u32> {
         let Self {
@@ -234,13 +235,9 @@ impl Image<'_> {
             return Err(7);
         }
         let resolve = |path: &[u8]| -> Result<usize, u32> {
-            let id = root.resolve(cwd, path, true, check).map_err(|e| {
-                if replace.is_some() {
-                    e
-                } else {
-                    0xe013
-                }
-            })?;
+            let id = root
+                .walk(cwd, path, true, check, None, &descriptor)
+                .map_err(|e| if replace.is_some() { e } else { 0xe013 })?;
             let node = root.node(id);
             if node.kind() != FILE || root.noexec(id) || check(node.inode()).is_err() {
                 return Err(if replace.is_some() { 13 } else { 0xe01b });

@@ -80,6 +80,7 @@ pub(crate) struct Description {
     _pin: Option<Rc<()>>,
     _writer: Option<Rc<()>>,
     _mount: Option<Rc<()>>,
+    control: Option<alloc::boxed::Box<transfer::Control>>,
     pty: Option<pty::End>,
 }
 struct Slot {
@@ -97,6 +98,7 @@ impl Slot {
                 _pin: None,
                 _writer: None,
                 _mount: None,
+                control: None,
                 pty: None,
             }),
             flag: (flags & O_CLOEXEC != 0).into(),
@@ -192,9 +194,32 @@ pub fn release() {
     FILES.0.borrow_mut().take();
 }
 
-pub fn fork(id: usize) {
+pub fn group_admit(fd: Option<u32>) -> Result<usize, u32> {
     let mut owner = FILES.0.borrow_mut();
     let files = owner.as_mut().unwrap();
+    let target = if let Some(fd) = fd {
+        let Object::Node(id) = files.slot(fd)?.open.object else {
+            return Err(9);
+        };
+        if !files.root.domain(id) || files.root.node(id).kind() != DIR {
+            return Err(9);
+        }
+        if files.root.read_only(id) {
+            return Err(30);
+        }
+        if !process::sys_admin() {
+            return Err(13);
+        }
+        Some(id)
+    } else {
+        None
+    };
+    files.root.group_admit(crate::schedule::slot(), target)
+}
+pub fn fork(id: usize, tid: u32, group: usize) {
+    let mut owner = FILES.0.borrow_mut();
+    let files = owner.as_mut().unwrap();
+    files.root.group_birth(group, id, tid, tid);
     files.table.inherit(id, false);
     files.inactive[id] = Some(Context {
         cwd: files.cwd,
@@ -337,6 +362,7 @@ impl Files {
         if mode & 2 != 0
             && !matches!(node.kind(), NULL | LINK)
             && !self.root.writable(id)
+            && !self.root.domain(id)
             && !self.root.writable_dir(id)
         {
             return Err(30);
@@ -347,12 +373,17 @@ impl Files {
         let mut slot = Slot::new(Object::Node(id), flags & !pty::O_NOCTTY);
         let open = Rc::get_mut(&mut slot.open).unwrap();
         open._pin = self.root.pin(id);
-        if self.root.ram(id).is_some() {
+        if self.root.control(id) {
+            open.control = Some(alloc::boxed::Box::new(transfer::Control::new(
+                self.root.number(id),
+            )))
+        }
+        if self.root.ram(id).is_some() || self.root.domain(id) {
             open._mount = Some(self.root.mounted(id).unwrap().pin.clone());
         }
         if flags & 3 != 0
             && flags & O_PATH == 0
-            && self.root.ram(id).is_some()
+            && (self.root.ram(id).is_some() || self.root.domain(id))
             && self.root.node(id).kind() == FILE
         {
             open._writer = Some(self.root.mounted(id).unwrap().writers.clone());
@@ -438,9 +469,18 @@ impl Files {
                     if node.kind() == DIR {
                         return Err(21);
                     }
-                    if node.kind() != NULL && (!self.root.writable(id) || self.root.read_only(id)) {
+                    if node.kind() != NULL
+                        && ((!self.root.writable(id) && !self.root.domain(id))
+                            || self.root.read_only(id))
+                    {
                         return Err(30);
                     }
+                }
+                if writing
+                    && self.root.domain(id)
+                    && (!process::sys_admin() || node.mode & 0o222 == 0)
+                {
+                    return Err(13);
                 }
                 let mut want = if flags & 3 == 1 { 0 } else { 4 };
                 if writing {
@@ -450,12 +490,12 @@ impl Files {
                 if flags & O_NOATIME != 0 && !process::permission::owner(node.inode()) {
                     return Err(1);
                 }
-                if node.kind() != NULL && flags & O_TRUNC != 0 {
+                if node.kind() != NULL && !self.root.domain(id) && flags & O_TRUNC != 0 {
                     self.resize(id, 0, true)?
                 }
             }
         }
-        let delayed = created || flags & O_TRUNC != 0 && !device;
+        let delayed = created || flags & O_TRUNC != 0 && !device && !self.root.domain(id);
         let flags = if flags & O_PATH == 0 {
             (flags | O_LARGEFILE) & !(O_CREAT | 0x80 | O_TRUNC)
         } else {
@@ -682,6 +722,7 @@ impl Files {
                     return Err(9);
                 }
                 match slot.open.object {
+                    Object::Node(id) if self.root.control(id) => Err(22),
                     Object::Node(id) if self.root.ram(id).is_some() => Ok(0),
                     Object::Node(_) => self.root.sync_volume().map(|_| 0),
                     _ => Err(22),

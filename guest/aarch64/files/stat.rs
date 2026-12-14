@@ -16,7 +16,16 @@ impl Files {
                 self.streams[*channel as usize].fill(&mut out);
                 out
             }
-            Object::Node(id) => self.node_stat(*id)?,
+            Object::Node(id) => {
+                let mut bytes = self.node_stat(*id)?;
+                if let Some(ref c) = slot.open.control {
+                    bytes[8..16].copy_from_slice(&c.inode.to_le_bytes());
+                    if self.root.group_check(*id, c.inode).is_err() {
+                        bytes[20..24].fill(0)
+                    }
+                }
+                bytes
+            }
         })
     }
 

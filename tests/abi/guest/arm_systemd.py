@@ -28,6 +28,12 @@ ENVIRONMENT = {**ENV, 'SYSTEMD_LOG_TARGET': 'console', 'SYSTEMD_COLORS': '0',
 
 UNIT = 'etc/systemd/system/trames.service'
 SERVICE = b'[Unit]\nDefaultDependencies=no\n[Service]\nType=oneshot\nExecStart=/bin/true\n'
+# Disable systemd variable substitution. The child checks its own placement
+# after the executor's execve, then replaces itself with Debian's /bin/true.
+PLACEMENT = SERVICE.replace(b'/bin/true', (
+    b":/bin/dash -ec 'read -r group </proc/self/cgroup; "
+    b"test \"$group\" = 0::/system.slice/trames.service; exec /bin/true'"
+))
 CASES = (
     ('init-version', ['/bin/dash', '-c', '/usr/lib/systemd/systemd --version; exit $?'], None),
     ('ctl-version', ['/bin/systemctl', '--version'], None),
@@ -42,14 +48,14 @@ CASES = (
 )
 
 
-def volume(root):
+def volume(root, unit=SERVICE):
     return userspace(root, PROGRAMS, LIBS, {
         'etc/os-release': b'ID=debian\nVERSION_ID=13\n',
         'etc/passwd': b'root:x:0:0:root:/root:/bin/sh\n',
         'etc/group': b'root:x:0:\n',
         'etc/machine-id': b'd40458e667e24553be822dbf27801e42\n',
-        UNIT: SERVICE,
-    }, directories=DIRECTORIES, executables=(INIT,))
+        UNIT: unit,
+    }, directories=DIRECTORIES, executables=(INIT, 'usr/lib/systemd/systemd-executor'))
 
 
 def check_output(output, expected, version):
@@ -91,7 +97,24 @@ def native(root):
     return version
 
 
-def launch(runner, folder, ram, pid1=False, console=False):
+def check_service(output):
+    # The manager remains live after a oneshot exits. A watchdog alone
+    # cannot distinguish this from PID 1 freezing on a boot error.
+    if 'Freezing execution.' in output or 'trames.service: Failed with result' in output:
+        raise ValueError('manager froze or the service failed')
+    offset = 0
+    for pattern in (r'Found cgroup2 on /sys/fs/cgroup/, full unified hierarchy',
+                    r'trames\.service: Forked /bin/dash as [0-9]+ \(via CLONE_INTO_CGROUP\)',
+                    r'trames\.service: Main process exited, code=exited, status=0/SUCCESS',
+                    r'trames\.service: Job [0-9]+ trames\.service/start finished, result=done',
+                    r'Startup finished in '):
+        match = re.search(pattern, output[offset:])
+        if not match:
+            raise ValueError(f'missing or out of order: {pattern}')
+        offset += match.end()
+
+
+def launch(runner, folder, ram, pid1=False, console=False, service=False):
     path = folder / 'launch.ram'
     path.write_bytes(ram)
     # The tty runner streams the guest console to stdout and writes its
@@ -102,7 +125,14 @@ def launch(runner, folder, ram, pid1=False, console=False):
                           capture_output=True, timeout=8,
                           env={**os.environ, 'TRAMES_GUEST_TIMEOUT_REPORT': '1'})
     if console:
-        print(proc.stdout.decode(errors='replace'), end='', flush=True)
+        output = proc.stdout.decode(errors='replace')
+        print(output, end='', flush=True)
+        if service:
+            if proc.returncode != -signal.SIGALRM:
+                raise ValueError(f'PID 1 exited early: {proc.returncode}, {proc.stderr[:512]}')
+            check_service(output)
+            print('service placement and exit verified', flush=True)
+            return
         if proc.returncode == -signal.SIGALRM:
             raise TimeoutError('Guest console watchdog')
     elif proc.returncode == 128 + signal.SIGALRM and len(proc.stderr) == 4160:
@@ -129,24 +159,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', action='store_true')
     boot = parser.add_mutually_exclusive_group()
+    boot.add_argument('--service', action='store_true', help='verify PID 1 launched the oneshot in its cgroup')
     boot.add_argument('--pid1-console', action='store_true', help='boot PID 1 with a piped guest console')
     boot.add_argument('--pid1', action='store_true', help='diagnose the early manager boot separately')
     parser.add_argument('runner', type=Path)
     parser.add_argument('root', type=Path)
     parser.add_argument('images', nargs='+', type=Path)
     args = parser.parse_args()
-    archive = volume(args.root)
+    archive = volume(args.root, PLACEMENT if args.service else SERVICE)
     if len(archive) <= 10 * MIB:
         raise ValueError('fixture did not exercise the large archive slot')
     version = native(args.root.resolve()) if args.native else None
     print('archive', len(archive), flush=True)
     for image in args.images:
         print(image, flush=True)
-        if args.pid1 or args.pid1_console:
+        if args.pid1 or args.pid1_console or args.service:
             argv = ['/' + INIT, '--system', '--unit=trames.service', '--log-level=debug']
             with tempfile.TemporaryDirectory() as tmp:
                 ram = bundle(image, archive, argv, b'', ENVIRONMENT)
-                launch(args.runner, Path(tmp), ram, pid1=True, console=args.pid1_console)
+                launch(args.runner, Path(tmp), ram, pid1=True, console=args.pid1_console or args.service,
+                       service=args.service)
             continue
         for name, argv, expected in CASES:
             with tempfile.TemporaryDirectory() as tmp:

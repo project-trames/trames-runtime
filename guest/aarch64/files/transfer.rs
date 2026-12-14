@@ -5,6 +5,23 @@ use super::{vectors::Buffers, *};
 use crate::root::BLOCK_SIZE;
 use trames_kernel::files::status::{fd_can_read, fd_can_write};
 
+// Generated files snapshot at offset zero. The inode generation prevents
+// an fd surviving controller removal from modifying a replacement.
+pub(super) struct Control {
+    pub(super) inode: u64,
+    owner: u32,
+    image: RefCell<alloc::vec::Vec<u8>>,
+}
+impl Control {
+    pub(super) fn new(inode: u64) -> Self {
+        Self {
+            inode,
+            owner: crate::schedule::current().tgid,
+            image: RefCell::default(),
+        }
+    }
+}
+
 pub(super) struct Transfer {
     pub open: Rc<Description>,
     id: usize,
@@ -73,9 +90,61 @@ impl Transfer {
         }
         self.done += count as u64;
     }
+    #[inline(never)]
+    fn control(&mut self, root: &mut Root) -> Step {
+        let open = self.open.clone();
+        let control = open.control.as_ref().unwrap();
+        if let Err(e) = root.group_check(self.id, control.inode) {
+            return Step::Ready(Err(e));
+        }
+        let slot = crate::schedule::slot();
+        let pos = self.start();
+        if self.write {
+            let n = self.buffers.remaining;
+            if n > 4096 {
+                return Step::Ready(Err(7));
+            }
+            if let Some(page) = self.buffers.pending(root, n, false) {
+                return Step::Page(page);
+            }
+            let mut buf = [0; 4096];
+            if let Err(e) = self.buffers.peek(&mut buf[..n]) {
+                return Step::Ready(Err(e));
+            }
+            if let Err(e) = root.group_write(self.id, slot, &buf[..n]) {
+                return Step::Ready(Err(e));
+            }
+            self.advance(pos + n as u64, n);
+            return Step::Ready(Ok(n as u64));
+        }
+        if pos == 0 || control.image.borrow().is_empty() {
+            match root.group_read(self.id, control.owner) {
+                Ok(data) => *control.image.borrow_mut() = data,
+                Err(e) => return Step::Ready(Err(e)),
+            }
+        }
+        let image = control.image.borrow();
+        let data = image.get(pos as usize..).unwrap_or_default();
+        let n = self.buffers.remaining.min(data.len());
+        if let Some(page) = self.buffers.pending(root, n, true) {
+            return Step::Page(page);
+        }
+        let before = self.buffers.remaining;
+        let result = self.buffers.store(&data[..n]);
+        let done = before - self.buffers.remaining;
+        self.advance(pos + done as u64, done);
+        Step::Ready(if done == 0 {
+            result.map(|_| 0)
+        } else {
+            Ok(done as u64)
+        })
+    }
     pub fn drive(&mut self, root: &mut Root) -> Step {
         if self.buffers.remaining == 0 {
             return Step::Ready(Ok(self.done));
+        }
+        if self.open.control.is_some() {
+            return self.control(root);
         }
         if self.write {
             if root.pending() && root.ram(self.id).is_none() {

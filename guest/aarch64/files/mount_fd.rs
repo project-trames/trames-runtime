@@ -39,6 +39,7 @@ impl Context {
                 self.source = true;
                 return Ok(());
             }
+            (_, None) if self.kind == b"cgroup2" => {}
             (b"newinstance", None) if self.kind == b"devpts" => {}
             (_, Some(v)) if !v.is_empty() && !v.contains(&b',') => {}
             _ => return Err(22),
@@ -132,7 +133,12 @@ impl Context {
             id,
             false,
             Attributes {
-                set: attrs,
+                set: attrs
+                    | if files.root.domain(id) && self.readonly == Some(true) {
+                        MS_RDONLY
+                    } else {
+                        0
+                    },
                 clear: ATTRS,
                 propagation: 0,
                 idmap: false,

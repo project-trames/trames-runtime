@@ -27,15 +27,7 @@ pub(crate) use io::{
 
 const ROOT: u64 = 5 << 32;
 const UNLIMITED: u32 = i32::MAX as u32;
-const MAX_GROUPS: usize = 128;
-const MAX_DEPTH: usize = 32;
-const PIDS_FILES: &[(&str, u32)] = &[
-    ("pids.current", 0o444),
-    ("pids.max", 0o644),
-    ("pids.peak", 0o444),
-    ("pids.events", 0o444),
-    ("pids.events.local", 0o444),
-];
+use trames_kernel_files::cgroup::{pids_limit, MAX_DEPTH, MAX_GROUPS, PIDS_FILES};
 const FILES: &[(&str, u32)] = &[
     ("cgroup.procs", 0o644),
     ("cgroup.threads", 0o444),
@@ -2023,27 +2015,7 @@ impl CgroupFile {
                     .set_oom_group(enabled);
             }
             b"pids.max" => {
-                let limit = if text == "max" {
-                    None
-                } else {
-                    let value = text.strip_prefix('+').unwrap_or(text);
-                    let (value, radix) = if let Some(value) = value
-                        .strip_prefix("0x")
-                        .or_else(|| value.strip_prefix("0X"))
-                    {
-                        (value, 16)
-                    } else if value.len() > 1 && value.starts_with('0') {
-                        (&value[1..], 8)
-                    } else {
-                        (value, 10)
-                    };
-                    Some(
-                        u64::from_str_radix(value, radix)
-                            .ok()
-                            .filter(|n| *n <= 4194304)
-                            .ok_or(Errno(22))?,
-                    )
-                };
+                let limit = pids_limit(text).map_err(|e| Errno(e.0))?;
                 cg.groups.get_mut(&id).ok_or(Errno(19))?.pids_max = limit;
             }
             b"cgroup.procs" => {

@@ -7,6 +7,7 @@ extern crate alloc;
 
 pub mod abi;
 pub mod acl;
+pub mod cgroup;
 pub mod credentials;
 pub mod epoll;
 mod errno;

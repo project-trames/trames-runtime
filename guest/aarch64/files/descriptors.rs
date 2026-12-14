@@ -124,21 +124,17 @@ impl DerefMut for Tables {
         self.entries[self.active].as_deref_mut().unwrap()
     }
 }
-pub fn inherit(task: usize) {
-    super::FILES
-        .0
-        .borrow_mut()
-        .as_mut()
-        .unwrap()
-        .table
-        .inherit(task, true);
+pub fn inherit(task: usize, tid: u32, group: usize) {
+    let mut owner = super::FILES.0.borrow_mut();
+    let files = owner.as_mut().unwrap();
+    files
+        .root
+        .group_birth(group, task, tid, crate::schedule::current().tgid);
+    files.table.inherit(task, true);
 }
 pub fn leave(task: usize) {
-    super::FILES
-        .0
-        .borrow_mut()
-        .as_mut()
-        .unwrap()
-        .table
-        .leave(task);
+    let mut owner = super::FILES.0.borrow_mut();
+    let files = owner.as_mut().unwrap();
+    files.root.group_leave(task);
+    files.table.leave(task);
 }

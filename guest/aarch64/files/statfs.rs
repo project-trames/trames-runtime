@@ -24,6 +24,9 @@ impl Files {
                 | b"/proc/filesystems"
                 | b"/proc/self"
                 | b"/proc/self/fd"
+                | b"/proc/1"
+                | b"/proc/1/cgroup"
+                | b"/proc/self/cgroup"
                 | b"/proc/self/fdinfo"
         ) {
             fdinfo::DEVICE
