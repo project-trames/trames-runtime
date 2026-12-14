@@ -15,6 +15,7 @@ pub(crate) use pages::fault_signal;
 pub use pages::{brk, install, mapping};
 
 pub const BANKS: usize = 4;
+const EXEC: u64 = 640 << 20;
 const FIRST: u64 = 256 << 20;
 const BLOCK: u64 = 2 << 20;
 const ENTRIES: usize = (SIZE / PAGE_SIZE) as usize;
@@ -28,7 +29,8 @@ const _: () = assert!(
     TABLES + BANKS as u64 * ENTRIES as u64 * 8 <= METADATA
         && METADATA + BANKS as u64 * size_of::<pages::Map>() as u64 <= POOLS
         && FIRST + BANKS as u64 * SIZE <= BASE
-        && BASE + SIZE <= 1 << 30
+        && BASE + SIZE <= EXEC
+        && EXEC + BANKS as u64 * SIZE <= 1 << 30
 );
 // Process identity and translation owner differ during vfork. The
 // original process remains parked until exec commits or its child exits.
@@ -38,13 +40,39 @@ pub fn owner_id() -> usize {
 }
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
+fn scratch_enabled() -> bool {
+    // SAFETY: immutable EL1 launch record, zero on older runners.
+    unsafe { (0x11f0a0 as *const u64).read() == EXEC }
+}
+
+/// # Safety
+/// The caller holds the single-vCPU Files borrow exclusively and drops
+/// this slice before scheduling. No other scratch borrow may be live.
+pub(crate) unsafe fn scratch<'a>() -> &'a mut [u8] {
+    if !scratch_enabled() {
+        return &mut [];
+    }
+    // SAFETY: init maps one disjoint EL1 window per process. Use the
+    // process bank even when vfork borrows its parent's translations.
+    unsafe {
+        core::slice::from_raw_parts_mut((EXEC + bank() as u64 * SIZE) as *mut u8, SIZE as usize)
+    }
+}
+
 pub(super) fn init() {
     // SAFETY: first CPU before EL0 or secondary tasks. Provider-created
     // anonymous ranges are fresh and zero-filled, including all L3s.
     unsafe {
+        let windows = SIZE * BANKS as u64;
+        let scratch_end = if scratch_enabled() {
+            EXEC + windows
+        } else {
+            EXEC
+        };
         for addr in (TABLES..28 << 20)
             .step_by(BLOCK as usize)
-            .chain((FIRST..FIRST + SIZE * BANKS as u64).step_by(BLOCK as usize))
+            .chain((FIRST..FIRST + windows).step_by(BLOCK as usize))
+            .chain((EXEC..scratch_end).step_by(BLOCK as usize))
         {
             directory(addr).write_volatile(addr | PXN | UXN | 0x701);
         }

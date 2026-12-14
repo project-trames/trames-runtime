@@ -129,6 +129,109 @@ static int bad_image(void) {
     check(open("bad",0)>=0);
     return 0;
 }
+// Make both the actual Debian PIE and its PT_INTERP cold writable files.
+// The original /lib path is longer, so no ELF offsets need to move.
+static word field(const unsigned char *p,int bytes) {
+    word value=0;
+    for(int i=0;i<bytes;i++)value|=(word)p[i]<<(8*i);
+    return value;
+}
+static long interp_offset(long n) {
+    if(n<64 || field(data+54,2)!=56)return -1;
+    word off=field(data+32,8),count=field(data+56,2);
+    if(off>(word)n || count>((word)n-off)/56)return -1;
+    for(word i=0;i<count;i++,off+=56)
+        if(field(data+off,4)==3)return off;
+    return -1;
+}
+static const char loader[]="/tmp/ld";
+static int copy_elf(const char *src,const char *dst,int patch_interp) {
+    long in=open(src,0),out=open(dst,fresh);
+    check(in>=0 && out>=0);
+    for(long pos=0;;) {
+        long n=read(in,data,20*block);
+        check(n>=0);
+        if(!n)break;
+        if(!pos && patch_interp) {
+            long ph=interp_offset(n);
+            check(ph>=0);
+            word at=field(data+ph+8,8);
+            check(at<=(word)n-sizeof loader && field(data+ph+32,8)>=sizeof loader);
+            for(unsigned j=0;j<sizeof loader;j++)data[at+j]=loader[j];
+        }
+        check(write(out,data,n)==n);
+        pos+=n;
+    }
+    closefd(in);
+    closefd(out);
+    return 0;
+}
+static int prepare(void) {
+    check(!copy_elf("/bin/bash","bash",1));
+    check(!copy_elf("/lib/ld-linux-aarch64.so.1","ld",0));
+    // Unmapped tail larger than both the cache and the actual program.
+    check(!six(37,-100,"bash",-100,"other",0,0));
+    long f=open("bash",2);
+    check(f>=0 && !truncate(f,6*1024*1024));
+    return 0;
+}
+static int shell(int child) {
+    const char *args[]={"bash","--norc","--noprofile","-c",
+                        "test \"$LABEL:$1\" = 'continued:two words'","bash","two words",0};
+    const char *env[]={"LABEL=continued","LC_ALL=C","PATH=/bin",0};
+    long pid=child?call(220,0x4111,0,0):0;
+    if(!pid) {
+        call(221,"bash",args,env);
+        call(94,249,0,0);
+        return 249;
+    }
+    check(reap(pid));
+    return 0;
+}
+static int relocate(void) {
+    long f=open("bash",2);
+    check(f>=0 && read(f,data,block)==block);
+    long ph=interp_offset(block);
+    check(ph>=0);
+    // Move only the interpreter name across two non-PT_LOAD cache blocks.
+    word off=4*1024*1024-3;
+    check(pwrite(f,loader,sizeof loader,off)==(long)sizeof loader);
+    check(pwrite(f,&off,sizeof off,ph+8)==(long)sizeof off);
+    return 0;
+}
+static int pair(void) {
+    long a=call(220,17,0,0);
+    if(!a)return shell(0);
+    long b=call(220,17,0,0);
+    if(!b)return launch();
+    check(reap(a) && reap(b));
+    return 0;
+}
+static int changed(void) {
+    long alias=open("other",2);
+    check(alias>=0);
+    long child=call(220,17,0,0);
+    if(!child) {
+        // The first block is in flight. A same-size write through a
+        // hardlink must invalidate the pending load before its next read.
+        check(!later() && !seek(alias,0,1));
+        check(pwrite(alias,"\177",1,0)==1);
+        return 0;
+    }
+    const char *args[]={"bash","-c","exit 17",0};
+    check(child>0 && call(221,"bash",args,0)==-26);
+    check(reap(child));
+    return 0;
+}
+static int rollback(void) {
+    long fd=open("/bin/true",CE);
+    const char *args[]={"bash",0};
+    data[0]=117;
+    check(fd>=0 && call(221,"bash",args,0)==-8);
+    check(read(fd,640u<<20,1)==-14);
+    check(data[0]==117 && read(fd,data,1)==1 && data[0]==127);
+    return 0;
+}
 int main(int argc,char **argv) {
     if(argc!=2 || call(49,"tmp",0,0))return 254;
     switch(argv[1][0]){
@@ -150,6 +253,19 @@ int main(int argc,char **argv) {
             return 0;
         }
         case 'n':return bad_image();
+        case 'o':return prepare();
+        case 'p':return shell(0);
+        case 'q':return shell(1);
+        case 'r':{
+            long f=open("ld",2);
+            check(f>=0 && pwrite(f,"x",1,0)==1);
+            return 0;
+        }
+        case 's':return rollback();
+        case 't':return relocate();
+        case 'u':return shell(0);
+        case 'v':return pair();
+        case 'w':return changed();
         default:return 253;
     }
 }

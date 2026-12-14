@@ -5,8 +5,11 @@ use super::{
     finish,
     root::{Root, FILE},
 };
-use alloc::{borrow::Cow, vec::Vec};
-use core::{cell::Cell, ptr, slice};
+use alloc::vec::Vec;
+#[path = "exec/stage.rs"]
+mod stage;
+use core::{ptr, slice};
+pub use stage::Stage;
 use trames_execution::{
     elf::{Header, Layout, Segment, PAGE_SIZE, PH_SIZE},
     memory::Permissions,
@@ -34,18 +37,22 @@ pub struct Start {
     pub sp: u64,
 }
 
-struct Plan<'a> {
-    bytes: &'a [u8],
+struct Plan {
+    length: usize,
+    archive: Option<&'static [u8]>,
+    interpreter: Option<Vec<u8>>,
     segments: [Option<Segment>; 16],
     layout: Layout,
 }
 
-impl<'a> Plan<'a> {
-    fn parse<A: GuestAbi>(bytes: &'a [u8], bias: u64, interp: Option<&[u8]>) -> Result<Self, u32> {
-        let header = Header::<A>::parse(bytes, bias).map_err(|_| 0xe012u32)?;
-        if header.interpreter != interp {
-            return Err(0xe013);
-        }
+impl Plan {
+    fn parse<A: GuestAbi>(
+        header: Header<'_, A>,
+        bias: u64,
+        length: usize,
+        archive: Option<&'static [u8]>,
+    ) -> Result<Self, u32> {
+        let interpreter = header.interpreter.map(<[u8]>::to_vec);
         let mut segments: [Option<Segment>; 16] = [None; 16];
         let mut used = 0;
 
@@ -65,7 +72,7 @@ impl<'a> Plan<'a> {
                         error = Some(0xe014);
                         return;
                     }
-                    let (start, end, file_pages) = s.file_range(bytes.len());
+                    let (start, end, file_pages) = s.file_range(length);
                     if start > end || end - start > s.size as usize {
                         error = Some(0xe014);
                         return;
@@ -95,7 +102,9 @@ impl<'a> Plan<'a> {
             return Err(0xe014);
         }
         Ok(Self {
-            bytes,
+            length,
+            archive,
+            interpreter,
             segments,
             layout,
         })
@@ -103,7 +112,7 @@ impl<'a> Plan<'a> {
 
     fn phdr(&self) -> Result<u64, u32> {
         for s in self.segments.iter().flatten() {
-            let (start, end, _) = s.file_range(self.bytes.len());
+            let (start, end, _) = s.file_range(self.length);
             if start <= self.layout.phoff && self.layout.phend <= end {
                 return Ok(s.base + (self.layout.phoff - start) as u64);
             }
@@ -111,10 +120,15 @@ impl<'a> Plan<'a> {
         Err(0xe017)
     }
 
-    fn install<A: GuestAbi>(&self, page: &impl Fn(u64, Permissions, &[u8])) {
+    fn install<A: GuestAbi>(&self, scratch: &[u8], page: &impl Fn(u64, Permissions, &[u8])) {
         for s in self.segments.iter().flatten() {
-            let (start, end, file_pages) = s.file_range(self.bytes.len());
-            let data = &self.bytes[start..end];
+            let (start, end, file_pages) = s.file_range(self.length);
+            let data = if let Some(bytes) = self.archive {
+                &bytes[start..end]
+            } else {
+                let at = (s.base - BASE) as usize;
+                &scratch[at..at + (end - start)]
+            };
             let (file, anon) = s.protections::<A>();
             for offset in (0..s.size).step_by(PAGE_SIZE as usize) {
                 let p = if offset < file_pages { file } else { anon };
@@ -163,7 +177,8 @@ pub fn load<A: GuestAbi>(
         argc,
         envc,
         ids: [0; 4],
-        missing: &Cell::new(None),
+        stage: &mut Stage::default(),
+        scratch: &mut [],
     };
     let (start, heap) = image
         .launch::<A>(page, check, None)
@@ -179,7 +194,8 @@ pub struct Image<'a> {
     pub argc: usize,
     pub envc: usize,
     pub ids: [u32; 4],
-    pub missing: &'a Cell<Option<(usize, usize)>>,
+    pub stage: &'a mut Stage,
+    pub scratch: &'a mut [u8],
 }
 
 impl Image<'_> {
@@ -198,14 +214,14 @@ impl Image<'_> {
             argc,
             envc,
             ids,
-            missing,
+            stage,
+            scratch,
         } = self;
         let size = strings.len();
         if size > 4096 || name.len() > 4096 || argc == 0 || argc + envc > MAX_ITEMS {
             return Err(7);
         }
-        let mut available = super::root::BLOCKS;
-        let mut executable = |path: &[u8]| -> Result<Cow<'_, [u8]>, u32> {
+        let resolve = |path: &[u8]| -> Result<usize, u32> {
             let id = root.resolve(cwd, path, true, check).map_err(|e| {
                 if replace.is_some() {
                     e
@@ -217,41 +233,9 @@ impl Image<'_> {
             if node.kind() != FILE || check(node.inode(), 1).is_err() {
                 return Err(if replace.is_some() { 13 } else { 0xe01b });
             }
-            if !root.writable(id) {
-                return Ok(Cow::Borrowed(node.data));
-            }
-            // Both writable inputs need to be resident before commit.
-            // Never fault in more blocks than can coexist in the cache.
-            let size = root.length(id);
-            available = available
-                .checked_sub(size.div_ceil(super::root::BLOCK_SIZE))
-                .ok_or(8u32)?;
-            // Check residency before allocating or copying the image.
-            for pos in (0..size).step_by(super::root::BLOCK_SIZE) {
-                if root.range(id, pos).is_none() {
-                    missing.set(Some((id, pos)));
-                    return Err(11);
-                }
-            }
-            let mut image = Vec::new();
-            image.try_reserve_exact(size).map_err(|_| 12u32)?;
-            while image.len() < size {
-                image.extend_from_slice(root.range(id, image.len()).unwrap());
-            }
-            Ok(Cow::Owned(image))
+            Ok(id)
         };
-        let program = executable(name)?;
-        let linker = Header::<A>::parse(&program, BASE)
-            .map_err(|_| 0xe012u32)?
-            .interpreter
-            .ok_or(0xe013u32)?;
-        let app = Plan::parse::<A>(&program, BASE, Some(linker))?;
-        let loader = executable(linker)?;
-        let ld = Plan::parse::<A>(
-            &loader,
-            app.layout.end.next_multiple_of(65536).max(BASE + SIZE / 2),
-            None,
-        )?;
+        let (app, ld) = stage.prepare::<A>(root, name, resolve, scratch)?;
         let mut stack = [0u64; MAX_ITEMS + 48];
         stack[0] = argc as u64;
         let mut pos = 0;
@@ -311,8 +295,8 @@ impl Image<'_> {
             // SAFETY: immutable boot-time AT_RANDOM sample.
             unsafe { (0x11f080 as *const [u8; 16]).read() }
         };
-        app.install::<A>(&page);
-        ld.install::<A>(&page);
+        app.install::<A>(scratch, &page);
+        ld.install::<A>(scratch, &page);
         // SAFETY: checked strings fit one page and the bounded argc, envp
         // and auxiliary vector end below the private 16-byte entropy sample.
         unsafe {

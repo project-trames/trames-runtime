@@ -164,8 +164,8 @@ impl Files {
         self.park_transfer(call, wait);
         Outcome::Blocked
     }
-    pub(super) fn defer_exec(&mut self, name: u64, wait: bool) {
-        self.park_transfer(Call::Exec(name), wait);
+    pub(super) fn defer_exec(&mut self, pending: Box<launch::Pending>, wait: bool) {
+        self.park_transfer(Call::Exec(pending), wait);
     }
     fn park_transfer(&mut self, call: Call, wait: bool) {
         let slot = schedule::slot();
@@ -221,7 +221,7 @@ impl Files {
 }
 
 pub(super) enum Call {
-    Exec(u64),
+    Exec(Box<launch::Pending>),
     Regular(Transfer),
     Sink(Send, bool),
     Io(Io),
@@ -301,31 +301,41 @@ impl Send {
     }
 }
 
+pub enum Resumed {
+    Ready,
+    Parked,
+    Exec(crate::exec::Start),
+}
+
 // Called after the task's address space has been restored. Losing a
 // readiness race just parks the same continuation, with its cursor intact.
-pub fn resume(frame: &mut crate::Frame) -> bool {
+pub fn resume(frame: &mut crate::Frame) -> Resumed {
     let mut owner = FILES.0.borrow_mut();
     let files = owner.as_mut().unwrap();
     let Some(call) = files.waiting[schedule::slot()].take() else {
-        return true;
+        return Resumed::Ready;
     };
-    if let Call::Exec(name) = call {
-        frame.pc -= 4;
-        frame.x[0] = name;
-        return true;
-    }
-    match files.drive(call) {
+    let result = if let Call::Exec(pending) = call {
+        match pending.advance(files) {
+            Ok(Some(start)) => return Resumed::Exec(start),
+            Ok(None) => return Resumed::Parked,
+            Err(e) => Outcome::Ready(Err(e)),
+        }
+    } else {
+        files.drive(call)
+    };
+    match result {
         Outcome::Restart => {
             // No transferred bytes. Signal delivery saves the SVC
             // address and original arguments for SA_RESTART.
             frame.pc -= 4;
-            true
+            Resumed::Ready
         }
         Outcome::Ready(r) => {
             frame.x[0] = r.unwrap_or_else(|e| 0u64.wrapping_sub(e.into()));
-            true
+            Resumed::Ready
         }
-        Outcome::Blocked => false,
+        Outcome::Blocked => Resumed::Parked,
         _ => unreachable!(),
     }
 }

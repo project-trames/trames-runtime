@@ -41,6 +41,40 @@ fn image(pages: usize, dynamic: bool, interpreter: bool) -> Vec<u8> {
     bytes
 }
 #[test]
+fn sparse_metadata_preserves_absolute_offsets_and_rejects_short_reads() {
+    let mut bytes = image(8, true, true);
+    let ph = 8192 - 16;
+    let path = 24576 - 1;
+    bytes[32..40].copy_from_slice(&(ph as u64).to_le_bytes());
+    bytes[128..136].copy_from_slice(&(path as u64).to_le_bytes());
+    bytes.copy_within(64..176, ph);
+    bytes.copy_within(256..263, path);
+    let ranges = [0..64, ph..ph + 112, path..path + 7];
+    let mut calls = Vec::new();
+    let header = Header::<Aarch64Abi>::parse_with(bytes.len(), 0x400000, |r| {
+        calls.push(r.clone());
+        bytes.get(r)
+    })
+    .unwrap();
+    assert_eq!(calls, ranges);
+    assert_eq!(header.interpreter, Some(&b"/ld.so"[..]));
+    let layout = header.plan(|s| assert_eq!(s.filesz, bytes.len())).unwrap();
+    assert_eq!((layout.phoff, layout.phend), (ph, ph + 112));
+    assert_eq!(layout.entry, 0x401078);
+    for fail in ranges {
+        let result = Header::<Aarch64Abi>::parse_with(bytes.len(), 0x400000, |mut r| {
+            if r == fail {
+                r.end -= 1;
+            }
+            bytes.get(r)
+        });
+        assert!(matches!(
+            result,
+            Err(PlanError::Invalid("short metadata read"))
+        ));
+    }
+}
+#[test]
 fn main_and_interpreter_mapping_resume_original_pages_and_owner_after_migration() {
     for interpreted in [false, true] {
         let group = MemoryCgroup::new(None);

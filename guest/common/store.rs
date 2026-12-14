@@ -6,8 +6,8 @@
 mod abi;
 use super::{Node, Root, DIR, FILE, LINK, SOCK};
 pub(super) use abi::PREFIX;
+pub use abi::SIZE as BLOCK_SIZE;
 use abi::*;
-pub use abi::{BLOCKS, SIZE as BLOCK_SIZE};
 use alloc::{rc::Rc, vec::Vec};
 
 struct Request {
@@ -28,6 +28,7 @@ struct Leaf {
 // inode address the same data page range and metadata, even after unlink.
 #[derive(Default)]
 struct Object {
+    revision: u64,
     link: Vec<u8>,
     token: u64,
     len: usize,
@@ -314,6 +315,7 @@ impl Root {
                     Vec::new()
                 };
                 v.objects[id] = Object {
+                    revision: 0,
                     link,
                     token: id as u64,
                     len: size,
@@ -385,6 +387,12 @@ impl Root {
     pub fn pin(&self, index: usize) -> Option<Rc<()>> {
         let v = self.1.as_ref()?;
         Some(v.pins[index.checked_sub(v.base)?].clone())
+    }
+    pub fn revision(&self, index: usize) -> u64 {
+        let Some(v) = &self.1 else { return 0 };
+        index
+            .checked_sub(v.base)
+            .map_or(0, |i| v.objects[v.leaves[i].object].revision)
     }
     pub fn number(&self, index: usize) -> u64 {
         if let Some(v) = self.1.as_ref() {
@@ -547,6 +555,7 @@ impl Root {
                         _ => LINK,
                     };
                     v.objects[object] = Object {
+                        revision: 0,
                         link: extra.to_vec(),
                         token,
                         len: extra.len(),
@@ -591,6 +600,7 @@ impl Root {
                 if end < old {
                     v.blocks.truncate(v.objects[id].token, end)
                 }
+                v.objects[id].revision = v.serial;
                 v.objects[id].len = end;
                 v.objects[id].time = time;
             }
@@ -599,6 +609,7 @@ impl Root {
                 let id = v.leaves[id].object;
                 let old = v.objects[id].len;
                 v.blocks.patch(v.objects[id].token, old, at, &bytes[..n]);
+                v.objects[id].revision = v.serial;
                 v.objects[id].len = old.max(at + n);
                 v.objects[id].time = time;
             }

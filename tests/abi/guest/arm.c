@@ -38,7 +38,9 @@ static uint64_t now(void) {
 // archive. Do not read this region from the launch bundle.
 enum { CHILD_BASE = 20 << 20, CHILD_BYTES = 8 << 20,
        // Sparse anonymous backing. One 64 MiB range per process.
-       USER_BASE = 256 << 20, USER_BYTES = 4 * (64 << 20) };
+       USER_BASE = 256 << 20, USER_BYTES = 4 * (64 << 20),
+       EXEC_BASE = 640 << 20, EXEC_BYTES = USER_BYTES };
+static bool exec_scratch;
 static size_t ram_size = RAM;
 #ifndef __APPLE__
 static int provider;
@@ -211,6 +213,9 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
                         HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
         CHECK(hv_vm_map(ram + RAM + CAPACITY + CHILD_BYTES, USER_BASE, USER_BYTES,
                         HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+        if (exec_scratch)
+            CHECK(hv_vm_map(ram + ram_size - EXEC_BYTES, EXEC_BASE, EXEC_BYTES,
+                            HV_MEMORY_READ | HV_MEMORY_WRITE));
     }
     hv_vcpu_t cpu;
     hv_vcpu_exit_t *stop;
@@ -348,6 +353,13 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
             .userspace_addr = (uintptr_t)(ram + RAM + CAPACITY + CHILD_BYTES),
         };
         CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
+        if (exec_scratch) {
+            region = (struct kvm_userspace_memory_region){
+                .slot = 4, .guest_phys_addr = EXEC_BASE, .memory_size = EXEC_BYTES,
+                .userspace_addr = (uintptr_t)(ram + ram_size - EXEC_BYTES),
+            };
+            CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
+        }
     }
     int cpu = CALL(vm, KVM_CREATE_VCPU, 0);
     struct kvm_vcpu_init init = {0};
@@ -419,8 +431,10 @@ int main(int argc, char **argv) {
     early_io = argc == 5 && !strcmp(argv[2], "--store-early");
     bool writable = tty_store || delay_io || early_io || (argc == 5 && !strcmp(argv[2], "--store"));
     launch |= writable;
+    exec_scratch = writable;
 #endif
     if (launch) ram_size = RAM + CAPACITY + CHILD_BYTES + USER_BYTES;
+    if (exec_scratch) ram_size += EXEC_BYTES;
     size_t image_size = launch ? RAM + CAPACITY : RAM;
     bool save_idle = argc == 4 && !strcmp(argv[2], "--save-idle");
     if (save_idle || (argc == 4 && !strcmp(argv[2], "--save"))) save_path = argv[3];
@@ -449,6 +463,7 @@ int main(int argc, char **argv) {
     if (!restoring) *(uint64_t *)(ram + 0x11f048) = launch;
     if (launch) {
         *(uint64_t *)(ram + 0x11f098) = tty;
+        *(uint64_t *)(ram + 0x11f0a0) = exec_scratch ? EXEC_BASE : 0;
         if (tty && *(uint64_t *)(ram + 0x11f090)) return 2;
         memset(ram + 0x134000, 0, 0x160000 - 0x134000);
 #ifdef GUEST_STORE

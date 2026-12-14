@@ -170,15 +170,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
             } else {
                 match files::execve(args) {
                     Ok(Some(start)) => {
-                        schedule::family::exec();
-                        *frame = Frame {
-                            x: [0; 31],
-                            sp: start.sp,
-                            pc: start.entry,
-                            state: frame.state & 0x3c0,
-                            tls: 0,
-                            reserved: 0,
-                        };
+                        schedule::exec_frame(frame, start);
                         return Action::Exec;
                     }
                     Ok(None) => return Action::Park,

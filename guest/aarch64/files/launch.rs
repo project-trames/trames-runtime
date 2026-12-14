@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Copy all caller-owned paths and vectors before replacing the mappings.
-use super::{memory, path, process, FILES, MAX_PATH};
-use crate::exec::{Image, Start, MAX_ITEMS};
+use super::{memory, path, process, Files, FILES, MAX_PATH};
+use crate::exec::{Image, Stage, Start, MAX_ITEMS};
+use alloc::{boxed::Box, vec, vec::Vec};
 use trames_execution::Aarch64Abi;
 
 fn vector(mut at: u64, bytes: &mut [u8], used: &mut usize, limit: usize) -> Result<usize, u32> {
@@ -27,23 +28,24 @@ fn vector(mut at: u64, bytes: &mut [u8], used: &mut usize, limit: usize) -> Resu
     unreachable!()
 }
 
-// None means retry after the pending namespace/content update. Nothing
-// has been copied or committed yet.
+pub(super) struct Pending {
+    name: Vec<u8>,
+    strings: Vec<u8>,
+    argc: usize,
+    envc: usize,
+    entropy: [u8; 16],
+    stage: Stage,
+}
+
 #[inline(never)]
 pub fn execve(args: [u64; 6]) -> Result<Option<Start>, u32> {
-    let entropy = memory::entropy::sample();
-    let mut owner = FILES.0.borrow_mut();
-    let files = owner.as_mut().unwrap();
-    if files.root.pending() {
-        files.defer_exec(args[0], true);
-        return Ok(None);
-    }
-    let mut filename = [0; MAX_PATH];
-    let name = path(args[0], &mut filename)?;
-    if name.is_empty() {
+    let mut name = vec![0; MAX_PATH];
+    let len = path(args[0], &mut name)?.len();
+    if len == 0 {
         return Err(2);
     }
-    let mut strings = [0; 4096];
+    name.truncate(len);
+    let mut strings = vec![0; 4096];
     let mut used = 0;
     let mut argc = vector(args[1], &mut strings, &mut used, MAX_ITEMS)?;
     if argc == 0 {
@@ -51,38 +53,60 @@ pub fn execve(args: [u64; 6]) -> Result<Option<Start>, u32> {
         used = 1
     }
     let envc = vector(args[2], &mut strings, &mut used, MAX_ITEMS - argc)?;
-    let missing = core::cell::Cell::new(None);
-    let image = Image {
-        missing: &missing,
-        root: &files.root,
-        cwd: files.cwd,
+    strings.truncate(used);
+    let pending = Box::new(Pending {
         name,
-        strings: &strings[..used],
+        strings,
         argc,
         envc,
-        ids: process::ids(),
-    };
-    let launched = image
-        .launch::<Aarch64Abi>(
-            memory::install,
-            process::access,
-            Some((
-                |heap| {
-                    crate::schedule::release_robust();
-                    memory::replace(heap);
-                },
-                entropy,
-            )),
-        )
-        .map_err(|e| if e >= 0xe000 { 8 } else { e });
-    if let Some((id, pos)) = missing.get() {
-        files.root.fetch(id, pos)?;
-        files.defer_exec(args[0], false);
-        return Ok(None);
+        entropy: memory::entropy::sample(),
+        stage: Stage::default(),
+    });
+    pending.advance(FILES.0.borrow_mut().as_mut().unwrap())
+}
+
+impl Pending {
+    #[inline(never)]
+    pub(super) fn advance(mut self: Box<Self>, files: &mut Files) -> Result<Option<Start>, u32> {
+        if files.root.pending() {
+            files.defer_exec(self, true);
+            return Ok(None);
+        }
+        let image = Image {
+            // SAFETY: the active bank is isolated. The exclusive Files borrow
+            // covers the entire launch, and no scratch reference escapes it.
+            scratch: unsafe { memory::scratch() },
+            stage: &mut self.stage,
+            root: &files.root,
+            cwd: files.cwd,
+            name: &self.name,
+            strings: &self.strings,
+            argc: self.argc,
+            envc: self.envc,
+            ids: process::ids(),
+        };
+        let launched = image
+            .launch::<Aarch64Abi>(
+                memory::install,
+                process::access,
+                Some((
+                    |heap| {
+                        crate::schedule::release_robust();
+                        memory::replace(heap);
+                    },
+                    self.entropy,
+                )),
+            )
+            .map_err(|e| if e >= 0xe000 { 8 } else { e });
+        if let Some((id, pos)) = self.stage.missing.take() {
+            files.root.fetch(id, pos)?;
+            files.defer_exec(self, false);
+            return Ok(None);
+        }
+        let (start, _) = launched?;
+        memory::sync_code();
+        drop(files.table.take_exec());
+        process::exec();
+        Ok(Some(start))
     }
-    let (start, _) = launched?;
-    memory::sync_code();
-    drop(files.table.take_exec());
-    process::exec();
-    Ok(Some(start))
 }

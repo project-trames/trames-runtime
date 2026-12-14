@@ -42,7 +42,7 @@ struct Alarm {
 }
 
 // The external grant is single-flight. Only the TID-tagged owner can
-// receive its result. Other callers have not yet entered their syscall.
+// receive its result. Other callers may already have a transfer cursor.
 #[derive(Default)]
 struct Io {
     owner: Option<Key>,
@@ -557,13 +557,18 @@ pub fn complete_io() -> bool {
     let key = run.io.owner.take().unwrap();
     let q = &mut run.queue;
     assert!(q.results[key.slot].replace(value).is_none());
-    q.enqueue(key, State::Sleeping);
-    for waiter in &mut run.io.waiting {
-        if let Some(key) = waiter.take() {
-            assert!(q.results[key.slot].is_none());
-            q.enqueue(key, State::Sleeping);
+    // Give contenders a turn before a multi-block continuation can
+    // immediately resubmit. Rotate after the last owner so a pair of
+    // low-numbered slots cannot starve the rest. Only the owner receives
+    // a result. Each contender rechecks the grant and its own condition.
+    for step in 1..TASKS {
+        let slot = (key.slot + step) % TASKS;
+        if let Some(waiter) = run.io.waiting[slot].take() {
+            assert!(q.results[slot].is_none());
+            q.enqueue(waiter, State::Sleeping);
         }
     }
+    q.enqueue(key, State::Sleeping);
     io_record(1);
     true
 }
@@ -586,16 +591,32 @@ fn record(index: usize) {
     }
 }
 
+pub(super) fn exec_frame(frame: &mut Frame, start: super::exec::Start) {
+    family::exec();
+    *frame = Frame {
+        x: [0; 31],
+        sp: start.sp,
+        pc: start.entry,
+        state: frame.state & 0x3c0,
+        tls: 0,
+        reserved: 0,
+    };
+}
+
+fn clear_vectors(_image: *mut Vectors) {
+    let clean = Vectors {
+        lanes: [0; 64],
+        fpcr: 0,
+        fpsr: 0,
+    };
+    clean.apply(_image);
+}
+
 #[no_mangle]
 extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut Vectors) {
     assert!(!smp::pin().disabled());
     if action == Action::Exec {
-        let clean = Vectors {
-            lanes: [0; 64],
-            fpcr: 0,
-            fpsr: 0,
-        };
-        clean.apply(_image);
+        clear_vectors(_image);
         return;
     }
     if matches!(action, Action::Deliver | Action::Sigreturn) {
@@ -645,12 +666,21 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut Vector
 
 fn signals(frame: &mut Frame, image: *mut Vectors, mut restore: bool) {
     loop {
-        if !super::files::resume(frame) {
-            irq::stop();
-            let parked = save(active(), *frame, image);
-            select(Some(Departure::Park(parked)), false, frame, image);
-            restore = false;
-            continue;
+        use super::files::Resumed;
+        match super::files::resume(frame) {
+            Resumed::Ready => (),
+            Resumed::Exec(start) => {
+                exec_frame(frame, start);
+                clear_vectors(image);
+                return;
+            }
+            Resumed::Parked => {
+                irq::stop();
+                let parked = save(active(), *frame, image);
+                select(Some(Departure::Park(parked)), false, frame, image);
+                restore = false;
+                continue;
+            }
         }
         let Err(signal) = super::process::boundary(frame, image, restore) else {
             return;

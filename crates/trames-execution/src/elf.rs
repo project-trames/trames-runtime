@@ -98,7 +98,9 @@ impl Segment {
 }
 
 pub struct Header<'a, A: GuestAbi> {
-    bytes: &'a [u8],
+    headers: &'a [u8],
+    length: usize,
+    entry: u64,
     abi: PhantomData<A>,
     /// ET_DYN or PT_DYNAMIC. Static-only deployments can reject both.
     pub dynamic: bool,
@@ -110,10 +112,28 @@ pub struct Header<'a, A: GuestAbi> {
 }
 impl<'a, A: GuestAbi> Header<'a, A> {
     pub fn parse(bytes: &'a [u8], dynamic_bias: u64) -> Result<Self, Error> {
+        Self::parse_with(bytes.len(), dynamic_bias, |range| bytes.get(range))
+    }
+
+    /// Validate metadata without making the full image resident. The reader
+    /// supplies only the ELF header, program headers and optional PT_INTERP.
+    /// All ranges are file-relative and checked before invoking the reader.
+    pub fn parse_with(
+        length: usize,
+        dynamic_bias: u64,
+        mut read: impl FnMut(core::ops::Range<usize>) -> Option<&'a [u8]>,
+    ) -> Result<Self, Error> {
         use Error::{Invalid, Unsupported};
-        if bytes.len() < EH_SIZE || bytes.len() > MAX_ELF_SIZE {
+        if !(EH_SIZE..=MAX_ELF_SIZE).contains(&length) {
             return Err(Invalid("file size"));
         }
+        let mut part = |range: core::ops::Range<usize>| {
+            let n = range.len();
+            read(range)
+                .filter(|b| b.len() == n)
+                .ok_or(Invalid("short metadata read"))
+        };
+        let bytes = part(0..EH_SIZE)?;
         if &bytes[..4] != b"\x7fELF" {
             return Err(Invalid("magic"));
         }
@@ -143,11 +163,13 @@ impl<'a, A: GuestAbi> Header<'a, A> {
         }
         let phend = phoff
             .checked_add(phnum as usize * PH_SIZE)
-            .filter(|&end| end <= bytes.len())
+            .filter(|&end| end <= length)
             .ok_or(Invalid("truncated program headers"))?;
+        let entry = u64_at(bytes, 24);
+        let bytes = part(phoff..phend)?;
         let mut dynamic = kind == 3;
         let mut interpreter = None;
-        for pos in (phoff..phend).step_by(PH_SIZE) {
+        for pos in (0..bytes.len()).step_by(PH_SIZE) {
             let ty = u32_at(bytes, pos);
             dynamic |= ty == 2;
             if ty != 3 {
@@ -162,12 +184,12 @@ impl<'a, A: GuestAbi> Header<'a, A> {
                 .map_err(|_| Invalid("interpreter size"))?;
             let end = offset
                 .checked_add(size)
-                .filter(|&e| e <= bytes.len())
+                .filter(|&e| e <= length)
                 .ok_or(Invalid("interpreter range"))?;
             if !(2..=4096).contains(&size) {
                 return Err(Invalid("interpreter size"));
             }
-            let path = &bytes[offset..end];
+            let path = part(offset..end)?;
             if path[size - 1] != 0 {
                 return Err(Invalid("interpreter path"));
             }
@@ -178,7 +200,9 @@ impl<'a, A: GuestAbi> Header<'a, A> {
             interpreter = Some(name);
         }
         Ok(Self {
-            bytes,
+            headers: bytes,
+            entry,
+            length,
             abi: PhantomData,
             dynamic,
             bias,
@@ -194,20 +218,22 @@ impl<'a, A: GuestAbi> Header<'a, A> {
     pub fn plan(self, mut visit: impl FnMut(Segment)) -> Result<Layout, Error> {
         use Error::{Invalid, SegmentMapping};
         let Self {
-            bytes,
+            headers: bytes,
+            length,
+            entry,
             bias,
             phoff,
             phend,
             ..
         } = self;
-        let entry = u64_at(bytes, 24)
+        let entry = entry
             .checked_add(bias)
             .ok_or(SegmentMapping("entry overflow"))?;
         let mut entry_mapped = false;
         let mut image_end = None;
         let mut code = (u64::MAX, 0u64);
         let mut data = (0u64, 0u64);
-        for pos in (phoff..phend).step_by(PH_SIZE) {
+        for pos in (0..bytes.len()).step_by(PH_SIZE) {
             if u32_at(bytes, pos) != 1 {
                 continue;
             }
@@ -230,7 +256,7 @@ impl<'a, A: GuestAbi> Header<'a, A> {
             if filesz != 0
                 && offset
                     .checked_add(filesz)
-                    .is_none_or(|end| end > bytes.len().next_multiple_of(PAGE_SIZE as usize))
+                    .is_none_or(|end| end > length.next_multiple_of(PAGE_SIZE as usize))
             {
                 return Err(Invalid("segment outside file"));
             }

@@ -868,7 +868,7 @@ pub fn complete() -> Outcome {
     FILES.0.borrow_mut().as_mut().unwrap().complete()
 }
 
-pub use wait::resume;
+pub use wait::{resume, Resumed};
 
 // AArch64 Linux struct stat, with stable mount-local inode numbers.
 fn stat(number: u64, links: u32, node: Node<'_>, size: u64) -> [u8; 128] {
