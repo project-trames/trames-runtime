@@ -33,7 +33,7 @@ static uint64_t now(void) {
 
 // Test-only timer. A missed pulse is harmless. The owner never waits for
 // an acknowledgement from a guest that may already have terminated.
-static bool inject, gic;
+static bool inject, gic, elastic, refuse, revoke_grant;
 enum { DIST = 0x8000000, REDIST = 0xa000000 };
 static pthread_t timer_thread;
 static atomic_bool running;
@@ -254,8 +254,11 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
 #include "arm_smp.h"
 
 int main(int argc, char **argv) {
-    bool pair = argc == 3 && (!strcmp(argv[2], "--smp") || !strcmp(argv[2], "--smp-gic"));
-    gic = argc == 3 && (!strcmp(argv[2], "--gic") || !strcmp(argv[2], "--smp-gic"));
+    refuse = argc == 3 && !strcmp(argv[2], "--refuse");
+    revoke_grant = argc == 3 && !strcmp(argv[2], "--revoke");
+    elastic = refuse || revoke_grant || (argc == 3 && !strcmp(argv[2], "--elastic"));
+    bool pair = elastic || (argc == 3 && (!strcmp(argv[2], "--smp") || !strcmp(argv[2], "--smp-gic")));
+    gic = elastic || (argc == 3 && (!strcmp(argv[2], "--gic") || !strcmp(argv[2], "--smp-gic")));
     inject = argc == 3 && !strcmp(argv[2], "--pause");
     if (argc != 2 && !inject && !pair && !gic) return 2;
     alarm(5);
@@ -265,14 +268,15 @@ int main(int argc, char **argv) {
     if (!file || ram == MAP_FAILED || fread(ram, 1, RAM, file) != RAM ||
         fgetc(file) != EOF || ferror(file)) return 2;
     fclose(file);
+    if (elastic) *(uint64_t *)(ram + 0x11f020) = 1;
     if (gic) *(uint64_t *)(ram + 0x11f018) = pair ? 2 : 1;
     uint64_t ns;
     uint32_t result = pair ? run_pair(ram, &ns) : run(ram, &ns);
     if (gic) {
         for (unsigned cpu = 0; cpu < (pair ? 2u : 1u); ++cpu) {
             uint64_t *r = (uint64_t *)(ram + 0xa000 + 512 * cpu);
-            if (r[30]) printf("DEFERRED %u %llu %llu\n", cpu, (unsigned long long)r[30],
-                              (unsigned long long)r[31]);
+            if (r[30]) printf("DEFERRED %u %llu %llu %llu\n", cpu, (unsigned long long)r[30],
+                              (unsigned long long)r[31], (unsigned long long)r[32]);
             printf("IRQ %u", cpu);
             for (int n = 22; n < 30; ++n) printf(" %llu", (unsigned long long)r[n]);
             putchar('\n');

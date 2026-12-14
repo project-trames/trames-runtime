@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Two host threads for two physical execution slots. The only device
-// operations are idle, kick and termination. The host never selects tasks.
+// Two host threads for two physical execution slots. The device handles
+// idle, kick, memory grants and termination. The host never selects tasks.
 struct worker {
     unsigned index;
     pthread_t thread;
-    unsigned sleeps, kicks;
+    unsigned sleeps, kicks, grants, returns, denied;
     uint64_t held;
 #ifdef __APPLE__
     hv_vcpu_t cpu;
@@ -31,6 +31,67 @@ static void stop_peer(int sig) {
 }
 #endif
 
+enum { POOL_BASE = 2 << 20, RANGE = 64 * 4096, SLOTS = 8 };
+static unsigned char *base;
+static void *loans[SLOTS];
+#ifndef __APPLE__
+static int provider;
+#endif
+
+// Serialized by the device lock, never by a Guest guard. Refuse stale
+// replays, duplicate grants, unverifiable aliases and unowned returns.
+static void exchange(struct worker *w, uint32_t data) {
+    unsigned slot = data >> 1 & 7, grow = data & 1;
+    unsigned seq = w->grants + w->returns + w->denied + 1;
+    if (!slot || (data >> 4) != seq || grow == !!loans[slot]) exit(2);
+    uint32_t *reply = (uint32_t *)(base + 0xa100 + 512 * w->index);
+    uint64_t *aliases = (uint64_t *)(base + 0xb000);
+    for (unsigned i = slot * 64; i < (slot + 1) * 64; ++i)
+        if (aliases[i]) exit(2);
+    if (grow && refuse && slot == 2) {
+        ++w->denied;
+        *reply = 0;
+        return;
+    }
+    uint64_t ipa = POOL_BASE + RANGE * slot;
+    if (grow) {
+        loans[slot] = mmap(NULL, RANGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (loans[slot] == MAP_FAILED) exit(2);
+        memset(loans[slot], 0x80 | (seq & 127), RANGE);
+        ++w->grants;
+    } else ++w->returns;
+#ifdef __APPLE__
+    if (grow) CHECK(hv_vm_map(loans[slot], ipa, RANGE, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+    else CHECK(hv_vm_unmap(ipa, RANGE));
+#else
+    struct kvm_userspace_memory_region region = {
+        .slot = slot, .guest_phys_addr = ipa, .memory_size = grow ? RANGE : 0,
+        .userspace_addr = (uintptr_t)loans[slot],
+    };
+    CALL(provider, KVM_SET_USER_MEMORY_REGION, &region);
+#endif
+    if (!grow) {
+        if (munmap(loans[slot], RANGE)) exit(2);
+        loans[slot] = NULL;
+    }
+    if (revoke_grant && grow) {
+        // Test only. Hold the first grant until the parent has revoked
+        // write access. The handshake uses a dedicated resident user word.
+        if (slot != 1 || seq != 1) exit(2);
+        _Atomic uint32_t *phase = (_Atomic uint32_t *)(base + 0x1e0000);
+        atomic_store_explicit(phase, 1, memory_order_release);
+        uint64_t until = now() + 1000000000;
+        while (atomic_load_explicit(phase, memory_order_acquire) != 2) {
+            if (now() >= until) {
+                fprintf(stderr, "peer failed to revoke during grant\n");
+                exit(2);
+            }
+            usleep(100);
+        }
+    }
+    *reply = data;
+}
+
 static void device(struct worker *w, uint64_t ipa, uint32_t data) {
     unsigned me = w->index, peer = 1 - me;
     if (ipa == ENDPOINT + 8 && data == 3) {
@@ -54,6 +115,8 @@ static void device(struct worker *w, uint64_t ipa, uint32_t data) {
 #else
         if (pthread_kill(cores[peer].thread, SIGUSR1)) exit(2);
 #endif
+    } else if (elastic && ipa == ENDPOINT + 16) {
+        exchange(w, data);
     } else if (ipa == ENDPOINT + 8 && data == 1) {
         ++w->sleeps;
         while (!token[me] && !atomic_load(&done)) pthread_cond_wait(&bell, &gate);
@@ -126,11 +189,13 @@ static void *execute(void *arg) {
 }
 
 static uint32_t run_pair(unsigned char *ram, uint64_t *elapsed) {
+    base = ram;
+    size_t initial = elastic ? POOL_BASE + RANGE : RAM;
 #ifdef __APPLE__
     sys_icache_invalidate(ram, RAM);
     CHECK(hv_vm_create(NULL));
     create_gic();
-    CHECK(hv_vm_map(ram, 0, RAM, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+    CHECK(hv_vm_map(ram, 0, initial, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
 #else
     struct sigaction action = { .sa_handler = stop_peer };
     sigemptyset(&action.sa_mask);
@@ -140,8 +205,9 @@ static uint32_t run_pair(unsigned char *ram, uint64_t *elapsed) {
     if (CALL(kvm, KVM_GET_API_VERSION, 0) != KVM_API_VERSION ||
         !CALL(kvm, KVM_CHECK_EXTENSION, KVM_CAP_IMMEDIATE_EXIT)) exit(2);
     int vm = CALL(kvm, KVM_CREATE_VM, 0);
+    provider = vm;
     struct kvm_userspace_memory_region region = {
-        .memory_size = RAM, .userspace_addr = (uintptr_t)ram,
+        .memory_size = initial, .userspace_addr = (uintptr_t)ram,
     };
     CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
     int size = CALL(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
@@ -190,6 +256,16 @@ static uint32_t run_pair(unsigned char *ram, uint64_t *elapsed) {
         for (unsigned j = 4; j <= 18; ++j)
             printf(" %llu", (unsigned long long)r[j]);
         putchar('\n');
+    }
+    if (elastic) {
+        unsigned live = 0;
+        for (unsigned i = 1; i < SLOTS; ++i) {
+            if (!loans[i]) continue;
+            live |= 1u << i;
+            if (munmap(loans[i], RANGE)) exit(2);
+        }
+        printf("LOANS %u %u %u %u %u %u %u\n", live, cores[0].grants, cores[1].grants,
+               cores[0].returns, cores[1].returns, cores[0].denied, cores[1].denied);
     }
     return status;
 }

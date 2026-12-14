@@ -20,6 +20,10 @@ _start:
     cbnz x0, fail
     mov x0, #0
     mov x1, #65536
+    cmp w25, #9
+    b.lo 1f
+    mov x1, #0x200000
+1:
     mov x2, #3
     mov x3, #0x22
     mov x4, #-1
@@ -362,6 +366,8 @@ parallel:
     ldr w9, [x2]
     cmp w9, w0
     b.ne fail
+    cmp w25, #9
+    b.hs loans_parent
 again:
     mov x0, x28
     mov x1, #4096
@@ -421,6 +427,8 @@ peer:
     ldr w9, [x27]
     cmp x9, x0
     b.ne fail
+    cmp w25, #9
+    b.hs loans_peer
 peer_round:
     add w26, w26, #1
     await x20
@@ -449,11 +457,117 @@ peer_done:
     add w9, w9, #1
     cmp w9, w26
     b.ne fail
+peer_exit:
     // The exit store itself releases the parent without another syscall.
     mov x0, #0
     mov x8, #93
     svc #0
     b fail
+// Hold 64 pages permanently. Mode 9 makes the peer grow seven ranges,
+// mode 10 races two faults into each new range. Validate both ends of
+// each page, including after replacing a hole between two live ranges.
+.macro loan_pages start, end, step, op
+    mov x11, #\start
+1:
+    add x10, x28, x11, lsl #12
+    ldr x12, [x10]
+    ldr x13, [x10,#4088]
+    add x14, x11, x23, lsl #12
+    .ifc \op,check
+        cmp x12, x14
+        b.ne fail
+        cmp x13, x14
+        b.ne fail
+    .else
+        cbnz x12, fail
+        cbnz x13, fail
+        .ifc \op,fill
+            str x14, [x10]
+            str x14, [x10,#4088]
+        .endif
+    .endif
+    add x11, x11, #\step
+    cmp x11, #\end
+    b.lo 1b
+.endm
+.macro discard first, pages
+    add x0, x28, #\first, lsl #12
+    mov x1, #\pages
+    lsl x1, x1, #12
+    mov x2, #4
+    mov x8, #233
+    svc #0
+    cbnz x0, fail
+.endm
+.macro signal reg
+    add w26, w26, #1
+    stlr w26, [\reg]
+.endm
+loans_parent:
+    loan_pages 0,64,1,fill
+loans_round:
+    signal x20
+    cmp w25, #11
+    b.eq revoke_pending
+    cmp w25, #10
+    b.ne loans_wait
+    loan_pages 64,512,2,fill
+loans_wait:
+    await x21
+    loan_pages 64,512,1,check
+    discard 128,64
+    add x23, x23, #4096
+    loan_pages 128,192,1,fill
+    sub x23, x23, #4096
+    signal x20
+    await x21
+    discard 64,448
+    signal x20
+    await x21
+    subs w23, w23, #1
+    b.ne loans_round
+    b complete
+revoke_pending:
+    mov x15, #0x1e0000
+    await x15
+    add x0, x28, #64, lsl #12
+    mov x1, #4096
+    mov x2, #1
+    mov x8, #226
+    svc #0
+    cbnz x0, fail
+    signal x15
+    // The peer's denied write must terminate this run.
+    await x21
+    b fail
+loans_peer:
+    add w26, w26, #1
+    await x20
+    cmp w25, #10
+    b.eq loans_odd
+    loan_pages 64,512,1,fill
+    b loans_reply
+loans_odd:
+    loan_pages 65,512,2,fill
+loans_reply:
+    stlr w26, [x21]
+    add w26, w26, #1
+    await x20
+    loan_pages 64,128,1,check
+    add x23, x23, #4096
+    loan_pages 128,192,1,check
+    sub x23, x23, #4096
+    loan_pages 192,512,1,check
+    stlr w26, [x21]
+    add w26, w26, #1
+    await x20
+    loan_pages 64,512,1,zero
+    stlr w26, [x21]
+    subs w23, w23, #1
+    b.ne loans_peer
+    add w26, w26, #1
+    await x20
+    b peer_exit
 deadlock:
     mov x0, x28
     mov x2, #0

@@ -2,15 +2,19 @@
 //! The address space owns stage-1 edits. Resident user copies pin the
 //! translation until the final load/store. Only explicit futex operations
 //! need the wait bucket as well.
-use super::smp;
 use super::window::{self, BASE, COUNT, END};
+use super::{irq, smp};
 use core::arch::asm;
 use trames_execution::{
     elf::PAGE_SIZE,
-    memory::{extent::Extents, mapping::AnonymousEdit, Access, Permissions},
+    memory::{
+        extent::{Extents, FRAMES},
+        mapping::AnonymousEdit,
+        Access, Permissions,
+    },
     Aarch64Abi,
 };
-use trames_kernel::sync::guest::SpinLock;
+use trames_kernel::sync::guest::{Guard, SpinLock};
 
 const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
@@ -18,22 +22,24 @@ const ZERO: u64 = 0x8000;
 const FRAME: u64 = 0x3ff000;
 const USER: u64 = 64;
 const RO: u64 = 128;
-static POOL: Extents<8> = Extents::new();
+const SLOTS: usize = COUNT / FRAMES;
+static POOL: Extents<SLOTS> = Extents::new();
+mod extent;
 struct Space {
+    loans: extent::Loans,
     mapped: [bool; COUNT],
     rights: [Permissions; COUNT],
     frame: [u64; COUNT],
 }
 static SPACE: SpinLock<Space> = SpinLock::new(Space {
+    loans: extent::Loans::EMPTY,
     mapped: [false; COUNT],
     rights: [Permissions::NONE; COUNT],
     frame: [0; COUNT],
 });
 
 pub fn init() {
-    for slot in 0..8 {
-        POOL.publish(slot);
-    }
+    extent::init();
 }
 
 pub fn user_page(frame: u64, p: Permissions) -> u64 {
@@ -97,7 +103,9 @@ impl Space {
         self.frame[i] = frame;
         self.rights[i] = p;
         if old >= BASE && old != frame {
-            POOL.release(((old - BASE) / PAGE_SIZE) as usize);
+            let index = ((old - BASE) / PAGE_SIZE) as usize;
+            POOL.release(index);
+            self.loans.released |= 1 << (index / FRAMES);
         }
     }
 
@@ -135,6 +143,7 @@ pub fn mapping(number: u32, args: [u64; 6]) -> Result<u64, u32> {
             space.update(i, p, 0);
             space.mapped[i] = true;
         }
+        extent::trim(space);
         return Ok(BASE + first as u64 * PAGE_SIZE);
     }
     if let Some((range, edit)) = window::edit::<Aarch64Abi>(&space.mapped, number, args)? {
@@ -149,6 +158,7 @@ pub fn mapping(number: u32, args: [u64; 6]) -> Result<u64, u32> {
             };
             space.update(i, p, frame);
         }
+        extent::trim(space);
     }
     Ok(0)
 }
@@ -164,13 +174,16 @@ pub fn fault(va: u64, esr: u64) -> bool {
     } else {
         Access::Read
     };
+    if !matches!(esr & 63, 7 | 15) {
+        return false;
+    }
     #[cfg(not(pause_probe))]
-    let mut space = smp::lock(&SPACE);
+    let space = smp::lock(&SPACE);
     #[cfg(pause_probe)]
-    let mut space = probe::acquire(i, access);
+    let space = probe::acquire(i, access);
     // Another vCPU may have resolved the same fault (or replaced the
     // mapping) after the hardware walk. Retry only if still authorized.
-    matches!(esr & 63, 7 | 15) && space.admit(i, access)
+    extent::prepare(space, i, access).is_some_and(|mut space| space.admit(i, access))
 }
 
 // The console is a bounded output record shared with the test runner.
@@ -242,6 +255,14 @@ pub fn with_word<T>(va: u64, f: impl FnOnce(*mut u32) -> Result<T, u32>) -> Resu
 
 pub fn store_tid(va: u64, tid: u32) -> bool {
     let mut space = smp::lock(&SPACE);
+    if va & 3 == 0 {
+        if let Some(i) = window::start(va, 4) {
+            let Some(ready) = extent::prepare(space, i, Access::Write) else {
+                return false;
+            };
+            space = ready;
+        }
+    }
     let Some(p) = word(&mut space, va, true) else {
         return false;
     };

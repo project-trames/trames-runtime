@@ -104,6 +104,19 @@ def threads(runner, image, path, negative=False, pause=False):
         print('threads', waves, rounds, hex(code), calls, stack, ns, *tasks, flush=True)
 
 
+def parallel_irqs(out, cpus):
+    # CPU 0 can rotate the two participants until CPU 1 selects one.
+    # Only the first placement of a child is exempt from migration.
+    rows = [list(map(int, row.split())) for row in re.findall(r'^IRQ (.*)$', out, re.M)]
+    if len(rows) != 2 or [r[0] for r in rows] != [0, 1]:
+        raise ValueError(f'bad CPU reports: {out}')
+    rotations = rows[0][5]
+    if (rotations > rows[0][4] or rows[1][5] or cpus[0][13] != rotations or cpus[1][13] != 1
+            or cpus[0][18] or cpus[1][18] != int(rotations != 0)):
+        raise ValueError(f'unexplained parallel transfer: {out}')
+    return rows
+
+
 def pair(runner, image, path, hold=False, gic=False):
     data = bytearray(image.with_name('threads.ram').read_bytes())
     offset = data.index(b'M5thread') + 8
@@ -138,9 +151,11 @@ def pair(runner, image, path, hold=False, gic=False):
                     or switches < births or esr or pc or far):
                 raise ValueError(f'bad dual-CPU thread transfer: {out}')
         else:
-            # The boot CPU never schedules while its peer touches the
-            # same page. Both must make progress through real exceptions.
-            if (births != 1 or switches != 1 or waits or wakes or early or migrations
+            if gic:
+                rows = parallel_irqs(out, cpus)
+            elif switches != 1 or migrations:
+                raise ValueError(f'unexpected cooperative transfer: {out}')
+            if (births != 1 or waits or wakes or early
                     or cpus[0][12] != 1 or cpus[1][13] != 1 or sleeps > 2 or kicks > 1
                     or not (2 * waves <= faults <= 4 * waves)):
                 raise ValueError(f'bad parallel access: {out}')
@@ -160,14 +175,13 @@ def pair(runner, image, path, hold=False, gic=False):
                 raise ValueError(f'bad lock accounting: {out}')
             if gic:
                 reports = re.findall(r'^DEFERRED (.*)$', out, re.M)
-                rows = [list(map(int, row.split())) for row in re.findall(r'^IRQ (.*)$', out, re.M)]
-                if len(reports) != 1 or len(rows) != 2 or sleeps or kicks:
+                if len(reports) != 1 or sleeps or kicks:
                     raise ValueError(f'missing deferred IRQ test: {out}')
-                cpu, ctl, before = map(int, reports[0].split())
+                cpu, ctl, before, rotations = map(int, reports[0].split())
                 if (cpu != owner[0] or ctl & 7 != 5 or rows[cpu][0] != cpu
-                        or rows[cpu][4] <= before or any(r[5] for r in rows)):
+                        or rows[cpu][4] <= before or rows[cpu][5] != rotations):
                     raise ValueError(f'bad deferred timer: {out}')
-                print('deferred', cpu, hex(ctl), before, rows[cpu][4], flush=True)
+                print('deferred', cpu, hex(ctl), before, rows[cpu][4], rotations, flush=True)
             print('holder', owner[0], 'pause_ns', owner[1], 'wait_ns',
                   round(1e9 * waiter[2] / waiter[3]), flush=True)
         elif reports:
@@ -231,6 +245,58 @@ def preempt(runner, image, path, negative=False):
               *(r[5] for r in rows), ipis, spurious, idle, ns, flush=True)
 
 
+def elastic(runner, image, path):
+    data = bytearray(image.with_name('threads.ram').read_bytes())
+    offset = data.index(b'M5thread') + 8
+    for mode, waves, flag in ((9, 32, '--elastic'), (10, 32, '--elastic'),
+                              (9, 1, '--refuse'), (11, 1, '--revoke')):
+        struct.pack_into('<III', data, offset, waves, 0, mode)
+        path.write_bytes(data)
+        result = subprocess.run([runner, path, flag], capture_output=True, text=True, timeout=8)
+        out = result.stdout
+
+        def row(label):
+            return tuple(int(v, 0) for v in re.search(rf'^{label} (.*)$', out, re.M)[1].split())
+
+        if result.returncode or 'OUTPUT \n' not in out:
+            raise ValueError(f'elastic {mode} {flag}: {result.returncode} {out} {result.stderr}')
+        live, g0, g1, r0, r1, d0, d1 = row('LOANS')
+        code, calls, faults, _, ns = row('RESULT')
+        esr, pc, far = row('FAULT')
+        cpus = [list(map(int, r.split())) for r in re.findall(r'^CPU (.*)$', out, re.M)]
+        if (len(cpus) != 2 or not ns or any(c[2] or c[3] or not 0 < c[1] < 65536 for c in cpus)):
+            raise ValueError(f'bad provider run: {out}')
+        rows = parallel_irqs(out, cpus)
+        # The terminal write fault may follow an early rotation.
+        peer = int(cpus[1][8] != 0)
+        if flag == '--revoke':
+            if ((code, live, g0 + g1, r0 + r1, d0 + d1) != (0xbad2, 0, 1, 1, 0)
+                    or (g0, g1)[peer] != 1 or (r0, r1)[peer] != 1
+                    or (esr >> 26, esr & 127, far) != (0x24, 79, 0x240000)
+                    or not 0x180000 <= pc < 0x181000 or cpus[peer][8:11] != [esr, pc, far]):
+                raise ValueError(f'stale grant after mprotect: {out}')
+        elif flag == '--refuse':
+            # The child has read a zero page. Only its first write to the
+            # second loan should be refused. No writable mapping is installed.
+            if ((code, live, g0 + g1, r0 + r1, d0 + d1) != (0xbad2, 2, 1, 0, 1)
+                    or (d0, d1)[peer] != 1
+                    or (esr >> 26, esr & 127, far) != (0x24, 79, 0x280000)
+                    or not 0x180000 <= pc < 0x181000 or cpus[peer][8:11] != [esr, pc, far]):
+                raise ValueError(f'bad denial: {out}')
+        else:
+            if ((code, calls) != (0x4d350025, 11 + 2 * waves) or faults < 1024 * waves
+                    or row('TASKS') != (1, 1 + rows[0][5], 0, 0, 2) or esr or pc or far
+                    or not all(c[5] for c in cpus) or live or d0 or d1 or g0 + g1 != r0 + r1):
+                raise ValueError(f'bad pool retirement: {out}')
+            # Sequential allocation places the hole exactly inside a
+            # single range. Interleaving permits two partially full ranges.
+            if ((mode == 9 and g0 + g1 != waves * 8)
+                    or (mode == 9 and not rows[0][5] and (g0, g1, r1) != (waves, waves * 7, 0))
+                    or not 7 * waves <= r0 + r1 <= 8 * waves):
+                raise ValueError(f'bad grant count: {out}')
+        print('elastic', mode, waves, flag, hex(code), faults, g0, g1, r0, r1, live, ns, flush=True)
+
+
 def exercise(args, directory):
     if args.native:
         result = subprocess.run([args.native.resolve()], capture_output=True, timeout=8)
@@ -271,6 +337,8 @@ def exercise(args, directory):
         threads(runner, image, path)
         if args.preempt:
             preempt(runner, image, path)
+        if args.elastic:
+            elastic(runner, image, path)
         if args.smp:
             pair(runner, image, path)
         if args.hold and image != args.clobber:
@@ -308,6 +376,7 @@ def exercise(args, directory):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', type=Path)
+    parser.add_argument('--elastic', action='store_true', help='grow and retire physical ranges on two CPUs')
     parser.add_argument('--preempt', action='store_true', help='enable GICv3, virtual timers and cross-CPU interrupts')
     parser.add_argument('--hold', action='store_true', help='use separate --pause images to suspend a lock holder')
     parser.add_argument('--smp', action='store_true', help='exercise migration, idle, concurrent walks and revocation')

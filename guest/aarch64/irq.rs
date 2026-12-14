@@ -126,6 +126,7 @@ pub fn check_deferred() {
         asm!("isb", "mrs {}, cntv_ctl_el0", out(reg) ctl, options(nostack));
         report(8).write_volatile(ctl);
         report(9).write_volatile(report(3).read_volatile());
+        report(10).write_volatile(report(4).read_volatile());
     }
     assert!(smp::pin().disabled() && ctl & 7 == 5);
 }
@@ -159,6 +160,28 @@ pub fn sleep() {
     // A stale PPI or unrelated wake simply rechecks the run queue.
     unsafe { asm!("dsb sy", "wfi", "isb", options(nostack)) }
     acknowledge(false);
+}
+
+// An outstanding physical grant is completed by the peer. Preserve
+// the absolute deadline across WFI, including an already expired slice.
+pub fn wait_for_memory() {
+    let (ctl, deadline): (u64, u64);
+    // SAFETY: local timer, IRQs masked throughout the EL1 fault.
+    unsafe {
+        asm!("mrs {}, cntv_ctl_el0", "mrs {}, cntv_cval_el0",
+             out(reg) ctl, out(reg) deadline, options(nostack));
+    }
+    sleep();
+    if ctl & 1 != 0 {
+        // SAFETY: restoring CVAL also reasserts an elapsed timer.
+        unsafe {
+            asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
+                 in(reg) deadline, in(reg) 1u64, options(nostack));
+        }
+    } else {
+        // A coalesced reschedule SGI may also have been consumed.
+        competing();
+    }
 }
 
 pub fn rotation() {
