@@ -74,6 +74,7 @@ struct Queue {
     state: [(u32, State); TASKS],
     // Only runnable slots are linked. Never poll the blocked operations.
     ready: [Key; TASKS],
+    results: [Option<u64>; TASKS],
     head: usize,
     count: usize,
     free: u64,
@@ -87,6 +88,7 @@ impl Default for Queue {
             active: ThreadAddresses::default(),
             state,
             ready: [Key::INITIAL; TASKS],
+            results: [None; TASKS],
             head: 0,
             count: 0,
             free: ((1 << TASKS) - 1) & !1,
@@ -124,6 +126,10 @@ impl Queue {
             }
             Action::Return => unreachable!(),
         }
+        self.select()
+    }
+
+    fn select(&mut self) -> Option<Key> {
         if self.count == 0 {
             return None;
         }
@@ -155,6 +161,16 @@ pub fn key() -> Key {
 // A stale owner cannot publish a recycled slot. The queue lock covers only
 // the state transition and an optional scalar syscall result.
 pub fn wake(key: Key, result: Option<u64>) -> bool {
+    if !publish(key, result) {
+        return false;
+    }
+    super::quantum::competing();
+    true
+}
+
+// Expiration during idle has no active peer. The interrupted thread's
+// frame may still be live on the kernel stack, so publish by slot only.
+pub fn publish(key: Key, result: Option<u64>) -> bool {
     let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
     let Some(queue) = owner.as_mut() else {
         return false;
@@ -162,12 +178,9 @@ pub fn wake(key: Key, result: Option<u64>) -> bool {
     if queue.state[key.slot] != (key.tid, State::Sleeping) {
         return false;
     }
-    if let Some(result) = result {
-        SAVED.0.borrow_mut()[key.slot].as_mut().unwrap().frame.rax = result;
-    }
+    assert!(queue.results[key.slot].is_none());
+    queue.results[key.slot] = result;
     queue.enqueue(key, State::Sleeping);
-    drop(owner);
-    super::quantum::competing();
     true
 }
 
@@ -296,34 +309,53 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut MaybeU
     } else {
         action
     };
-    let (chosen, last, competing) = {
+    let mut first = true;
+    let (chosen, result, competing) = loop {
         let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
         let queue = owner.get_or_insert_with(Queue::default);
-        let chosen = queue.handoff(old, action);
-        (chosen, queue.free == (1 << TASKS) - 1, queue.count != 0)
-    };
-    if competing {
-        super::quantum::competing();
-    }
-    let Some(chosen) = chosen else {
-        if !last {
-            // No external or timed wakes in this profile. A blocked peer
-            // must not be resumed just because the last runnable task left.
+        let next = if first {
+            queue.handoff(old, action)
+        } else {
+            queue.select()
+        };
+        if let Some(next) = next {
+            break (
+                Some(next),
+                queue.results[next.slot].take(),
+                queue.count != 0,
+            );
+        }
+        if queue.free == (1 << TASKS) - 1 {
+            break (None, None, false);
+        }
+        drop(owner);
+        first = false;
+        if !super::quantum::idle() {
+            // No future clock event and this boot has no external devices.
             finish(0xbad6);
         }
+    };
+    let Some(chosen) = chosen else {
         if !super::image::probe() {
             super::finish_program(frame.rdi)
         }
         assert!(console::probe_complete() && futex::idle());
         super::shutdown(0x4d340001)
     };
+    super::quantum::schedule(competing);
     if chosen == old {
-        // Release may have offered a mutex before committing the park.
+        // Early mutex offer or the current task's own idle timeout.
+        if let Some(value) = result {
+            frame.rax = value;
+        }
         console::resume(old, frame);
         return;
     }
     let mut next = SAVED.0.borrow_mut()[chosen.slot].take().unwrap();
     assert!(next.tid == chosen.tid && next.tid != old.tid);
+    if let Some(value) = result {
+        next.frame.rax = value;
+    }
     console::resume(chosen, &mut next.frame);
     assert!(next.frame.cs == 35 && next.frame.ss == 27);
     // A task may return into executable anonymous memory. IRET targets

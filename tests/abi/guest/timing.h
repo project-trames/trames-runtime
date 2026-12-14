@@ -20,6 +20,20 @@ static double now_seconds(void) {
 }
 #endif
 
+static void set_epoch(void *ram) {
+#ifdef _WIN32
+    FILETIME ft;
+    GetSystemTimePreciseAsFileTime(&ft);
+    uint64_t ticks = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    uint64_t ns = (ticks - 116444736000000000ULL) * 100;
+#else
+    struct timespec wall;
+    clock_gettime(CLOCK_REALTIME, &wall);
+    uint64_t ns = (uint64_t)wall.tv_sec * 1000000000 + wall.tv_nsec;
+#endif
+    ((uint64_t *)ram)[0x11f040 / 8] = ns;
+}
+
 struct stamp {
     double wall;
     uint64_t tsc;
@@ -46,6 +60,8 @@ static void report(void *ram, struct stamp start, struct stamp end) {
         printf("TIMER %llu %llu %llu\n",
                (unsigned long long)((const uint64_t *)ram)[0x11f028 / 8],
                (unsigned long long)timer[0], (unsigned long long)timer[1]);
+        printf("IDLE %llu %llu\n", (unsigned long long)timer[2],
+               (unsigned long long)((const uint64_t *)ram)[0x11f038 / 8]);
         printf("CLOCK %.0f %llu\n", (end.wall - start.wall) * 1e9,
                (unsigned long long)(end.tsc - start.tsc));
         if (((const uint64_t *)ram)[0x11f020 / 8] == 1) {

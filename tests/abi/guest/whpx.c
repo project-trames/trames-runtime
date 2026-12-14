@@ -46,6 +46,11 @@ int main(int argc, char **argv) {
                                   &interrupt_hz, sizeof(interrupt_hz), &bytes));
     if (bytes != sizeof(interrupt_hz) || !interrupt_hz) return 2;
     ((UINT64 *)ram)[0x11f028 / 8] = interrupt_hz;
+    UINT64 tsc_hz = 0;
+    CHECK(WHvGetPartitionProperty(vm, WHvPartitionPropertyCodeProcessorClockFrequency,
+                                  &tsc_hz, sizeof(tsc_hz), &bytes));
+    if (bytes != sizeof(tsc_hz) || !tsc_hz) return 2;
+    ((UINT64 *)ram)[0x11f038 / 8] = tsc_hz;
     CHECK(WHvMapGpaRange(vm, ram, 0, RAM, WHvMapGpaRangeFlagRead |
                          WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute));
     CHECK(WHvCreateVirtualProcessor(vm, 0, 0));
@@ -77,6 +82,7 @@ int main(int argc, char **argv) {
         CHECK(WHvSetVirtualProcessorRegisters(vm, 0, &name, 1, &xcr0));
     }
     WHV_RUN_VP_EXIT_CONTEXT stop = {0};
+    set_epoch(ram);
     struct stamp start = sample();
     CHECK(WHvRunVirtualProcessor(vm, 0, &stop, sizeof(stop)));
     report(ram, start, sample());

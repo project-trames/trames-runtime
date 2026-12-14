@@ -42,7 +42,7 @@ struct Queue {
 }
 struct Task {
     target: Arc<schedule::Key>,
-    blocked: Option<Arc<Wait<Cpu>>>,
+    blocked: Option<(Arc<Wait<Cpu>>, bool)>,
 }
 struct Single(RefCell<Option<Queue>>);
 // SAFETY: one vCPU, interrupts masked in dispatch. Only syscall and scheduler
@@ -69,8 +69,8 @@ impl Access for Words {
         // mode cannot run concurrently or revoke it during this comparison.
         Ok(unsafe { (address as *const u32).read_volatile() })
     }
-    fn read(&self, _: u64, _: &mut [u8]) -> Result<(), Fault> {
-        Err(Failure::Error(38))
+    fn read(&self, address: u64, out: &mut [u8]) -> Result<(), Fault> {
+        super::user::read(address, out)
     }
     fn shared_key(&self, _: u64) -> Result<Option<Key>, Fault> {
         // This single-VM anonymous mapping has no shared file identity.
@@ -87,10 +87,10 @@ pub fn dispatch(args: [u64; 6], frame: &mut Frame) -> schedule::Action {
     use schedule::Action;
     let mut state = STATE.0.borrow_mut();
     let q = state.get_or_insert_with(Queue::default);
-    let mut call = Call::<()>::new(98, args);
+    let mut call = Call::<u64>::new(98, args);
     let task = schedule::key();
     let result = match args[1] {
-        0 | 128 if args[3] == 0 => {
+        0 | 128 | 9 | 137 | 265 | 393 => {
             let slot = q.tasks[task.slot].get_or_insert_with(|| Task {
                 target: Arc::new(task),
                 blocked: None,
@@ -101,17 +101,21 @@ pub fn dispatch(args: [u64; 6], frame: &mut Frame) -> schedule::Action {
                 &Words,
                 (1, task.tid),
                 Some(Arc::downgrade(&slot.target)),
-                |_| Err(38),
+                super::time::deadline,
             )
         }
-        1 | 129 => call.legacy_queue(&q.table, &mut Words, 1),
+        1 | 129 | 10 | 138 => call.legacy_queue(&q.table, &mut Words, 1),
         _ => Err(Failure::Error(38)),
     };
     frame.rax = match result {
         Err(Failure::Error(errno)) => 0u64.wrapping_sub(u64::from(errno)),
         Err(Failure::Page(never)) => match never {},
-        Ok(Ready::Wait(wait, _)) => {
-            q.tasks[task.slot].as_mut().unwrap().blocked = Some(wait);
+        Ok(Ready::Wait(wait, at)) => {
+            q.tasks[task.slot].as_mut().unwrap().blocked = Some((wait, at.is_some()));
+            drop(state);
+            if let Some(at) = at {
+                super::time::register(at, super::time::Kind::Futex);
+            }
             return Action::Park;
         }
         Ok(Ready::Queue(selected)) => {
@@ -124,15 +128,31 @@ pub fn dispatch(args: [u64; 6], frame: &mut Frame) -> schedule::Action {
 
 fn accept(key: &schedule::Key, ticket: &Arc<Ticket<Cpu>>) -> bool {
     assert!(!PREEMPT.disabled());
-    let wait = {
+    let (wait, timed) = {
         let mut state = STATE.0.borrow_mut();
         let slot = state.as_mut().unwrap().tasks[key.slot].as_mut().unwrap();
         assert!(core::ptr::eq(key, &*slot.target) && ticket.pid == key.tid);
         slot.blocked.take().unwrap()
     };
     assert!(Arc::ptr_eq(&wait.ticket, ticket) && wait.woken());
+    if timed {
+        super::time::cancel(*key);
+    }
     let value = wait.complete(Resume::Wake, |_| unreachable!());
     schedule::wake(*key, Some(value))
+}
+
+pub fn timeout(key: schedule::Key) -> u64 {
+    let wait = {
+        let mut state = STATE.0.borrow_mut();
+        let slot = state.as_mut().unwrap().tasks[key.slot].as_mut().unwrap();
+        assert!(*slot.target == key);
+        let (wait, timed) = slot.blocked.take().unwrap();
+        assert!(timed && wait.ticket.pid == key.tid);
+        wait
+    };
+    // All queue guards and borrows are gone before the final Drop unlinks.
+    wait.complete(Resume::Deadline, drop)
 }
 
 fn deliver(selected: Selection<Cpu>) -> u64 {

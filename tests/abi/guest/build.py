@@ -85,6 +85,7 @@ def main():
     parser.add_argument('--negative', action='store_true', help='damage XMM14 or the upper half of YMM14 (requires --simd)')
     parser.add_argument('--overflow', action='store_true', help='fault on the main stack guard')
     programs = parser.add_mutually_exclusive_group()
+    programs.add_argument('--sleep', action='store_true', help='run timed waits and idle wakeups')
     programs.add_argument('--preempt', action='store_true', help='run competing CPU-bound threads')
     programs.add_argument('--threads', action='store_true', help='exercise task reuse and batch wake')
     programs.add_argument('--memory', action='store_true', help='build the page and futex workload')
@@ -131,7 +132,7 @@ def main():
     inspect_code(kernel, 'x86_64', guest=True, simd=simd, avx=options.avx)
     tools = Path(subprocess.check_output(['rustc', '--print', 'target-libdir'],
                                          text=True).strip()).parent / 'bin'
-    workload = next((item for item in ('memory', 'threads', 'preempt') if getattr(options, item)), None)
+    workload = next((item for item in ('memory', 'threads', 'preempt', 'sleep') if getattr(options, item)), None)
     if options.program:
         user = options.program
     else:

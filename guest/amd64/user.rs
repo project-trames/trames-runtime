@@ -27,3 +27,36 @@ pub fn span(address: u64, write: bool) -> usize {
     }
     PAGE - address as usize % PAGE
 }
+
+// Single CPU, no concurrent revocation. Only the admitted prefix is
+// dereferenced. A timespec can straddle two independently protected pages.
+pub fn read(
+    mut address: u64,
+    mut out: &mut [u8],
+) -> Result<(), trames_kernel::user_access::Failure<core::convert::Infallible>> {
+    while !out.is_empty() {
+        let n = span(address, false).min(out.len());
+        if n == 0 {
+            return Err(trames_kernel::user_access::Failure::Error(14));
+        }
+        // SAFETY: resident user source and a disjoint kernel buffer.
+        unsafe { core::ptr::copy_nonoverlapping(address as *const u8, out.as_mut_ptr(), n) }
+        address += n as u64;
+        out = &mut out[n..];
+    }
+    Ok(())
+}
+
+pub fn write(mut address: u64, mut data: &[u8]) -> Result<(), u32> {
+    while !data.is_empty() {
+        let n = span(address, true).min(data.len());
+        if n == 0 {
+            return Err(14);
+        }
+        // SAFETY: resident user destination and a disjoint kernel buffer.
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), address as *mut u8, n) }
+        address += n as u64;
+        data = &data[n..];
+    }
+    Ok(())
+}

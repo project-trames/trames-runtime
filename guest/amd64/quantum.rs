@@ -5,7 +5,10 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use trames_kernel::placement::FAIR_QUANTUM_NS;
 
 static TICKS: AtomicU32 = AtomicU32::new(0);
-static ARMED: AtomicBool = AtomicBool::new(false);
+static APIC_HZ: AtomicU64 = AtomicU64::new(0);
+static ARMED: AtomicU64 = AtomicU64::new(0);
+static LONG: AtomicBool = AtomicBool::new(false);
+static HALTS: AtomicU64 = AtomicU64::new(0);
 static FIRED: AtomicU64 = AtomicU64::new(0);
 
 pub fn init() {
@@ -18,6 +21,10 @@ pub fn init() {
             (0x11f030 as *const u64).read(),
         )
     };
+    if hz == 0 {
+        super::finish(0xbadc)
+    }
+    APIC_HZ.store(hz, Relaxed);
     if super::image::probe() || cooperative == 1 {
         return;
     }
@@ -29,32 +36,92 @@ pub fn init() {
     TICKS.store(ticks, Relaxed);
 }
 
-pub fn competing() {
-    if ARMED.load(Relaxed) {
-        return;
-    }
-    let ticks = TICKS.load(Relaxed);
-    if ticks == 0 {
-        return;
-    }
+fn arm(at: u64, ticks: u32) {
     assert!(!super::PREEMPT.disabled());
-    // SAFETY: supervisor UC xAPIC, one-shot vector 64, divisor 1. Do not
-    // reset a live deadline on each clone, wake or voluntary handoff.
+    // SAFETY: supervisor UC xAPIC, one-shot vector 64, divisor 1.
     unsafe { (0x5380 as *mut u32).write_volatile(ticks) }
-    ARMED.store(true, Relaxed);
+    ARMED.store(at.max(1), Relaxed);
+    LONG.store(ticks > TICKS.load(Relaxed), Relaxed);
+}
+
+pub fn competing() {
+    let armed = ARMED.load(Relaxed);
+    let ticks = TICKS.load(Relaxed);
+    if ticks == 0 || (armed != 0 && !LONG.load(Relaxed)) {
+        return;
+    }
+    let at = super::time::now() + FAIR_QUANTUM_NS;
+    if armed == 0 || at < armed {
+        arm(at, ticks);
+    }
+}
+
+// Select the earlier event before touching the APIC. A long sleeper
+// must not cause two MMIO writes at every time slice of competing tasks.
+pub fn schedule(competes: bool) {
+    let Some(at) = super::time::next() else {
+        if competes {
+            competing();
+        }
+        return;
+    };
+    if competes && TICKS.load(Relaxed) != 0 && at > super::time::now() + FAIR_QUANTUM_NS {
+        competing();
+    } else {
+        by(at);
+    }
+}
+
+fn by(at: u64) {
+    let armed = ARMED.load(Relaxed);
+    if armed != 0 && armed <= at {
+        return;
+    }
+    let ns = at.saturating_sub(super::time::now());
+    let ticks = ns
+        .saturating_mul(APIC_HZ.load(Relaxed))
+        .div_ceil(1_000_000_000);
+    // A long timeout can span multiple countdowns. Expiration always
+    // rechecks the original absolute deadline before publishing.
+    arm(at, ticks.clamp(1, u64::from(u32::MAX)) as u32);
 }
 
 pub fn expired() {
-    if ARMED.load(Relaxed) {
-        ARMED.store(false, Relaxed);
+    if ARMED.load(Relaxed) != 0 {
+        ARMED.store(0, Relaxed);
         FIRED.store(FIRED.load(Relaxed) + 1, Relaxed);
+    }
+}
+
+unsafe extern "C" {
+    fn sleep_until_irq();
+}
+
+pub fn idle() -> bool {
+    assert!(!super::PREEMPT.disabled());
+    loop {
+        if super::time::expire() {
+            return true;
+        }
+        let Some(at) = super::time::next() else {
+            return false;
+        };
+        by(at);
+        HALTS.store(HALTS.load(Relaxed) + 1, Relaxed);
+        // SAFETY: no scheduler guard or object borrow is live. The IST
+        // handler signals a pending interrupt and returns here with IF clear.
+        unsafe { sleep_until_irq() }
+        expired();
     }
 }
 
 pub fn report() {
     // SAFETY: private supervisor result page following the heap counters.
     unsafe {
-        (0xa020 as *mut [u64; 2])
-            .write_volatile([u64::from(TICKS.load(Relaxed)), FIRED.load(Relaxed)]);
+        (0xa020 as *mut [u64; 3]).write_volatile([
+            u64::from(TICKS.load(Relaxed)),
+            FIRED.load(Relaxed),
+            HALTS.load(Relaxed),
+        ]);
     }
 }

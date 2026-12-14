@@ -61,6 +61,9 @@ int main(int argc, char **argv) {
     };
     call(vm, KVM_SET_USER_MEMORY_REGION, &region);
     int cpu = call(vm, KVM_CREATE_VCPU, 0);
+    int khz = call(cpu, KVM_GET_TSC_KHZ, 0);
+    if (!khz) return 2;
+    ((uint64_t *)ram)[0x11f038 / 8] = (uint64_t)khz * 1000;
     int size = call(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
     struct kvm_run *run = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, cpu, 0);
     if (run == MAP_FAILED) return 2;
@@ -87,6 +90,7 @@ int main(int argc, char **argv) {
 
     // No loop servicing guest syscalls or faults. Anything except the final
     // verification result (including a reset on a triple fault) fails the run.
+    set_epoch(ram);
     struct stamp start = sample();
     call(cpu, KVM_RUN, 0);
     report(ram, start, sample());

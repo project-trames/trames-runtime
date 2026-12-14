@@ -21,6 +21,7 @@ mod futex;
 mod image;
 mod quantum;
 mod schedule;
+mod time;
 mod user;
 use schedule::Action;
 
@@ -95,6 +96,7 @@ static NESTED: SpinLock<Residency> = SpinLock::new(Residency::ABSENT);
 #[no_mangle]
 extern "C" fn preempt() -> Action {
     quantum::expired();
+    time::expire();
     PREEMPT.request();
     assert!(PREEMPT.take_request());
     Action::Yield
@@ -160,6 +162,10 @@ extern "C" fn dispatch(frame: &mut Frame, image: *const core::mem::MaybeUninit<F
             }
             pc
         }
+        35 => return time::sleep(101, entry.args, frame),
+        230 => return time::sleep(115, entry.args, frame),
+        228 => time::get(entry.args[0] as u32, entry.args[1])
+            .unwrap_or_else(|n| 0u64.wrapping_sub(u64::from(n))),
         24 => {
             if image::probe() {
                 nested_fault();
@@ -241,6 +247,7 @@ fn shutdown(code: u32) -> ! {
     // No task can run after this point. Release registrations and file
     // ownership before checking that the heap fully coalesced.
     schedule::shutdown();
+    time::shutdown();
     futex::shutdown();
     console::shutdown();
     arena::report();

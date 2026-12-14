@@ -219,6 +219,16 @@ double_fault:
     out 0xf4, eax
     ud2
 
+// Single-CPU idle with IF initially clear. STI defers maskable delivery
+// through HLT so a pending timer cannot fall into a check/sleep gap.
+.global sleep_until_irq
+sleep_until_irq:
+    sti
+    hlt
+    cli
+    mov byte ptr [rip + timer_due], 0
+    ret
+
 timer_entry:
     cld
     cmp rsp, 0x112000 - 40
