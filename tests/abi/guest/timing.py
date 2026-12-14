@@ -9,7 +9,7 @@ from statistics import median
 
 
 def runs(text):
-    records = re.findall(r'(?m)^(negative|bad|guest|simd)(?:\.ram)?\nSPAN (\d+) (\d+) (\d+)\n((?:ROW [0-9 ]+\n)+)'
+    records = re.findall(r'(?m)^(negative|bad|guest|simd)(?:\.ram)?\n(?:INTERRUPTED [^\n]*\n)?SPAN (\d+) (\d+) (\d+)\n((?:ROW [0-9 ]+\n)+)'
                          r'(?:WHvRunVirtualProcessor=1 reason=2 rip=0x[0-9a-f]+\n)?'
                          r'(?:port=0xf4|KVM_RUN=1 exit=OUT) result=(0x[0-9a-f]+)', text)
     order = '-ABBAABBAAB'

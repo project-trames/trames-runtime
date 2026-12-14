@@ -134,6 +134,50 @@ handoff:
     jne fail
     cmp rdx, 18
     jne fail
+    // Thread 1 does not yield, make another syscall or touch an absent
+    // page while computing. Only the virtual timer can make thread 2 run.
+    cmp qword ptr fs:[0], 1
+    jne signal_peer
+    mov eax, 0x7fff0001
+    syscall
+    test eax, eax
+    jne fail
+    mov eax, 0x40000000
+    mov ecx, 0x23456789
+    mov r11d, 0x6543210
+compute:
+    cmp dword ptr [0x1a0018], 1
+    je resumed
+    dec eax
+    jnz compute
+    jmp fail
+resumed:
+    cmp ecx, 0x23456789
+    jne fail
+    cmp r11d, 0x6543210
+    jne fail
+    cmp qword ptr fs:[0], 1
+    jne fail
+    mov eax, 0x7fff0002
+    syscall
+    cmp rax, 0x1234
+    jne fail
+    cmp dword ptr [0x1a001c], 1
+    jne fail
+    lea rdi, [rip + compute]
+    lea rsi, [rip + resumed]
+    mov eax, 0x7fff0003
+    syscall
+    mov [0x190ff8], rax
+    jmp wait_test
+signal_peer:
+    mov dword ptr [0x1a0018], 1
+    mov eax, 24
+    syscall
+    mov dword ptr [0x1a001c], 1
+    mov eax, 24
+    syscall
+wait_test:
     mov edi, 0x1a0010
     xor r10d, r10d
     cmp qword ptr fs:[0], 1

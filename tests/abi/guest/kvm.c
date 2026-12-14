@@ -35,6 +35,7 @@ int main(int argc, char **argv) {
     int kvm = check(open("/dev/kvm", O_RDWR | O_CLOEXEC), "open kvm");
     if (call(kvm, KVM_GET_API_VERSION, 0) != KVM_API_VERSION) return 2;
     int vm = call(kvm, KVM_CREATE_VM, 0);
+    call(vm, KVM_CREATE_IRQCHIP, 0);
     struct kvm_userspace_memory_region region = {
         .memory_size = RAM, .userspace_addr = (uintptr_t)ram,
     };

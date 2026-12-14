@@ -23,7 +23,9 @@ use schedule::Action;
 global_asm!(
     ".set kernel_simd, {enabled}",
     ".set lose_xmm14, {negative}",
+    ".set overflow_probe, {overflow}",
     include_str!("entry.S"),
+    overflow = const cfg!(overflow_probe) as u8,
     negative = const cfg!(lose_xmm14) as u8,
     enabled = const cfg!(kernel_simd) as u8,
 );
@@ -54,9 +56,23 @@ struct Frame {
 }
 const _: () = assert!(size_of::<Frame>() == 160 && core::mem::offset_of!(Frame, rip) == 120);
 
+unsafe extern "C" {
+    static mut interrupted_pc: u64;
+    static mut deferred: u64;
+}
+
 static PREEMPT: Preemption = Preemption::new();
 static NESTED: SpinLock<Residency> = SpinLock::new(Residency::ABSENT);
 static PAGE: SpinLock<Residency> = SpinLock::new(Residency::ABSENT);
+
+// Called only after moving the complete user frame off the interrupt
+// stack or after unwinding dispatch. Never consume while a guard is live.
+#[no_mangle]
+extern "C" fn preempt() -> Action {
+    PREEMPT.request();
+    assert!(PREEMPT.take_request());
+    Action::Yield
+}
 
 #[no_mangle]
 extern "C" fn dispatch(frame: &mut Frame) -> Action {
@@ -76,6 +92,39 @@ extern "C" fn dispatch(frame: &mut Frame) -> Action {
                 .query(if call == 39 { 172 } else { 178 })
                 .unwrap(),
         ),
+        0x7fff0001 => {
+            // Fixture-only one-shot. The interrupt chooses the next job
+            // locally and is not delivered to the host scheduler.
+            // SAFETY: the boot image maps the UC APIC page supervisor-only.
+            unsafe { (0x5380 as *mut u32).write_volatile(1_000_000) };
+            0
+        }
+        0x7fff0002 => {
+            // Deterministically enter the same IST gate while pinned. A
+            // CPL0 interrupt must not replace this partially completed call.
+            let guard = PAGE.try_lock(&PREEMPT, 0).unwrap();
+            let tid = schedule::current().tid;
+            // SAFETY: synchronous gate 64 uses IST1. The APIC one-shot has
+            // completed. No interrupt is in service when issuing this EOI.
+            unsafe { asm!("int 64") }
+            assert!(PREEMPT.disabled() && tid == schedule::current().tid);
+            drop(guard);
+            0x1234
+        }
+        0x7fff0003 => {
+            // SAFETY: interrupt delivery is masked while inspecting the
+            // boot CPU's private samples, written only by the IST gate.
+            let (pc, count) = unsafe {
+                (
+                    (&raw const interrupted_pc).read_volatile(),
+                    (&raw const deferred).read_volatile(),
+                )
+            };
+            if count != 1 || !(entry.args[0]..entry.args[1]).contains(&pc) {
+                finish(0xbada)
+            }
+            pc
+        }
         24 => {
             nested_fault();
             frame.rax = 0;

@@ -123,16 +123,19 @@ def inspect_code(image, arch, *, guest=False, simd=False):
         if '<unknown>' in asm or (not simd and forbidden.search(asm)):
             raise RuntimeError(f'unexpected instruction in {image}: {line}')
         if asm.split()[0] in ('svc', 'hvc', 'smc', 'syscall', 'sysenter', 'int'):
+            # The CPL0 deferral probe enters the guest's own IST1 gate.
+            if guest and symbol == 'dispatch' and asm.split() == ['int', '$0x40']:
+                continue
             exits.append((symbol, asm.split()[0]))
     if guest and not simd and switches != ['fxsave64', 'fxrstor64']:
         raise RuntimeError(f'unexpected task FP handoff: {switches}')
     if simd:
-        for name in ('syscall_entry', 'page_entry'):
+        for name in ('syscall_entry', 'page_entry', 'timer_return'):
             ops = [op for sym, op in extended if sym == name]
             if not ops or ops[0] != 'fxsave64' or ops[-1] != 'fxrstor64':
                 raise RuntimeError(f'unprotected vector state in {name}: {ops}')
-        if any(sym == '_start' for sym, _ in extended):
-            raise RuntimeError('unexpected vector instruction during boot')
+        if any(sym in ('_start', 'timer_entry', 'spurious', 'double_fault') for sym, _ in extended):
+            raise RuntimeError('unexpected vector instruction during boot or interrupt')
     if exits != ([] if guest else [('_start', exit_op)]):
         raise RuntimeError(f'unexpected host calls in {image}: {exits}')
     status = 'no Linux calls' if guest else 'only the test exit enters Linux'

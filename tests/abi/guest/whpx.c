@@ -25,6 +25,9 @@ int main(int argc, char **argv) {
     CHECK(WHvCreatePartition(&vm));
     CHECK(WHvSetPartitionProperty(vm, WHvPartitionPropertyCodeProcessorCount,
                                   &count, sizeof(count)));
+    WHV_X64_LOCAL_APIC_EMULATION_MODE apic = WHvX64LocalApicEmulationModeXApic;
+    CHECK(WHvSetPartitionProperty(vm, WHvPartitionPropertyCodeLocalApicEmulationMode,
+                                  &apic, sizeof(apic)));
     CHECK(WHvSetupPartition(vm));
     CHECK(WHvMapGpaRange(vm, ram, 0, RAM, WHvMapGpaRangeFlagRead |
                          WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute));

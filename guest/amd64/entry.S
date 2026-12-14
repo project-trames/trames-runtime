@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// One resident stack with an unmapped guard. No interrupt sources yet.
+// The kernel image and all gates reside below 4 GiB. TSS and stacks
+// belong to the boot CPU. Only the local APIC timer can interrupt user mode.
+.macro gate number, target, ist
+    lea rax, [rip + \target]
+    mov [rip + idt + \number*16], ax
+    mov word ptr [rip + idt + \number*16 + 2], 8
+    mov word ptr [rip + idt + \number*16 + 4], 0x8e00 + \ist
+    shr rax, 16
+    mov [rip + idt + \number*16 + 6], ax
+.endm
 .section .text.boot,"ax"
 .global _start
 _start:
@@ -13,11 +22,21 @@ _start:
     lgdt [rip + gdtr]
     mov ax, 40
     ltr ax
-    lea rax, [rip + page_entry]
-    mov [rip + idt + 14*16], ax
-    shr rax, 16
-    mov [rip + idt + 14*16 + 6], ax
+    gate 8, double_fault, 2
+    gate 14, page_entry, 0
+    gate 64, timer_entry, 1
+    gate 255, spurious, 1
     lidt [rip + idtr]
+.if overflow_probe
+    // #PF cannot push its own frame onto the unmapped guard. #DF must
+    // switch to IST2 without trying to use this stack or enter Rust.
+    mov rsp, 0xf0000
+    push rax
+    ud2
+.endif
+    mov dword ptr [0x50f0], 0x1ff // SVR enable
+    mov dword ptr [0x53e0], 0xb   // timer divider 1
+    mov dword ptr [0x5320], 64    // one-shot, vector 64
 
     // STAR kernel CS=8, user data/code=27/35. Return via IRETQ.
     mov ecx, 0xc0000081
@@ -101,6 +120,66 @@ _start:
 .endif
 .endm
 
+.macro schedule_from_stack
+    mov edi, eax
+    mov rsi, rsp
+.if kernel_simd
+    add rsi, 512
+    mov rdx, rsp
+.else
+    xor edx, edx
+.endif
+    call switch_task
+.endm
+
+spurious:
+    iretq
+double_fault:
+    // No call, allocation or dependence on the interrupted stack.
+    mov eax, 0xbad8
+    cmp rsp, 0x118000 - 48
+    je 1f
+    mov eax, 0xbad9
+1:
+    out 0xf4, eax
+    ud2
+
+timer_entry:
+    cld
+    cmp rsp, 0x112000 - 40
+    jne double_fault
+    mov dword ptr [0x50b0], 0  // EOI
+    mov byte ptr [rip + timer_due], 1
+    test byte ptr [rsp + 8], 3
+    jz 1f
+    // CPL3 has no live kernel frames. Transfer the hardware frame and
+    // every GPR from IST1 to the resident main stack before scheduling.
+    swapgs
+    save
+    mov rax, [rsp + 15*8]
+    mov [rip + interrupted_pc], rax
+    mov rsi, rsp
+    mov rsp, gs:[0]
+    sub rsp, 160
+    mov rdi, rsp
+    mov ecx, 20
+    rep movsq
+    jmp timer_return
+1:
+    // CPL0 must reach its normal scheduling boundary first.
+    inc qword ptr [rip + deferred]
+    iretq
+
+timer_return:
+    enter_fp
+    mov byte ptr [rip + timer_due], 0
+    call preempt
+    schedule_from_stack
+    leave_fp
+    restore
+    swapgs
+    iretq
+
 syscall_entry:
     swapgs
     mov gs:[8], rsp
@@ -117,17 +196,16 @@ syscall_entry:
     cmp dword ptr [rdi + 14*8], 0x7fff0000
     je 1f
     call dispatch
+    cmp byte ptr [rip + timer_due], 0
+    je 2f
+    mov byte ptr [rip + timer_due], 0
+    test eax, eax
+    jnz 2f // the original operation already selected a scheduling point
+    call preempt
+2:
     test eax, eax
     jz 1f
-    mov edi, eax
-    mov rsi, rsp
-.if kernel_simd
-    add rsi, 512
-    mov rdx, rsp
-.else
-    xor edx, edx
-.endif
-    call switch_task
+    schedule_from_stack
 1:
 .if lose_xmm14
     // Only the explicitly broken test image corrupts the saved user lane.
@@ -164,6 +242,14 @@ switch_fp:
 
 .section .data,"aw"
 .balign 16
+.global interrupted_pc, deferred
+interrupted_pc:
+    .quad 0
+deferred:
+    .quad 0
+timer_due:
+    .byte 0
+.balign 4
 default_mxcsr:
     .long 0x1f80
 .balign 16
@@ -180,13 +266,13 @@ gdtr:
 tss:
     .long 0
     .quad 0x100000
-    .zero 90
+    .zero 24
+    .quad 0x112000, 0x118000
+    .zero 50
     .short 104
 .balign 16
 idt:
-    .zero 14*16
-    .short 0, 8, 0x8e00, 0
-    .quad 0
+    .zero 4096
 idtr:
-    .short 15*16-1
+    .short 4095
     .quad idt

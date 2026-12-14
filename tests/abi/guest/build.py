@@ -33,6 +33,10 @@ def pack(kernel, user):
             put(offset, addr | flags | 1)
 
     map_pages(0x1000, 0x5000, NX | 2)
+    put(0x4000 + 5 * 8, 0xfee00000 | NX | 0x1b)  # supervisor UC local APIC
+    ram[0xf0000:0x100000] = bytes([0xa5]) * 0x10000
+    map_pages(0x102000, 0x112000, NX | 2)  # IST1 interrupt stack
+    map_pages(0x114000, 0x118000, NX | 2)  # IST2 emergency stack
     map_pages(0xf0000, 0x100000, NX | 2)
     map_pages(0x190000, 0x191000, NX | 6)  # probe timing records
     map_pages(0x1c0000, 0x1d0000, NX | 6)
@@ -63,7 +67,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--simd', action='store_true', help='enable SSE2 and save state on entry')
     parser.add_argument('--negative', action='store_true', help='lose XMM14 on purpose (SSE2 only)')
+    parser.add_argument('--overflow', action='store_true', help='fault on the main stack guard')
     options = parser.parse_args()
+    if options.overflow and options.negative:
+        parser.error('choose one failure probe')
     simd = options.simd
     if options.negative and not simd:
         parser.error('--negative requires --simd')
@@ -80,6 +87,10 @@ def main():
     args, directory = kernel_inputs(target, ['--features', 'guest-amd64'], rebuild_core=simd)
     if simd:
         args.extend(['--cfg', 'kernel_simd'])
+    if options.overflow:
+        args.extend(['--cfg', 'overflow_probe'])
+        directory = directory / 'overflow'
+        directory.mkdir(exist_ok=True)
     if options.negative:
         args.extend(['--cfg', 'lose_xmm14'])
         directory = directory / 'negative'

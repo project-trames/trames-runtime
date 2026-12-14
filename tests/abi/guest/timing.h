@@ -36,6 +36,11 @@ static struct stamp sample(void) {
 
 static void report(void *ram, struct stamp start, struct stamp end) {
     const uint64_t *ticks = (const uint64_t *)((char *)ram + 0x190000);
+    const unsigned char *stack = (const unsigned char *)ram + 0xf0000;
+    unsigned untouched = 0;
+    while (untouched < 65536 && stack[untouched] == 0xa5) ++untouched;
+    printf("INTERRUPTED rip=%#llx stack_written=%u\n",
+           (unsigned long long)ticks[511], 65536 - untouched);
     printf("SPAN %.0f %llu %llu\n", (end.wall - start.wall) * 1e9,
            (unsigned long long)(end.tsc - start.tsc),
            (unsigned long long)(ticks[1] - ticks[0]));
