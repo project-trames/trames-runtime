@@ -370,6 +370,8 @@
 
 **第二百二十六批进度**见 [AArch64 Guest 会话密钥环与 systemd 共享模式](../validation/common-kernel-guest-arm-keys-20261215.md)。M6 接入 add_key、request_key 和 keyctl。HVF 与嵌套 KVM 各通过 1,758 次动态场景，另各十二次 systemd 主动关机并重新挂卷验证。服务可读到用户环链接，PID 1 观察窗口只剩 bpf 返回 ENOSYS。
 
+**第二百二十七批进度**见 [AArch64 Guest 系统参数与资源限制](../validation/common-kernel-guest-arm-sysctl-20261215.md)。M6 接入九个 procfs 参数。HVF 和嵌套 KVM 各通过 1,806 次动态场景，另各 18 次 systemd 主动关机及回读。服务已验证 PID 1 设置的文件和 Unix 数据报上限。PID 1 观察窗口仍缺 bpf。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
