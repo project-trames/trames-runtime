@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Private mappings in the second 2 MiB of the boot address space. A read
 //! may use a single immutable zero frame. Only first stores take pool frames.
-use core::{arch::asm, cell::RefCell};
+use core::{
+    arch::asm,
+    cell::{RefCell, RefMut},
+    ops::Range,
+};
 use trames_execution::{
     elf::PAGE_SIZE,
     memory::{
@@ -48,16 +52,24 @@ struct Space {
     fresh: usize,
     recycled: [u64; COUNT],
     available: usize,
+    // The boot CPU owns the pool and all PTE writes. The peer can hold
+    // translations only in the one explicitly lent contiguous interval.
+    peer: Option<Range<usize>>,
+    invalidate: bool,
+    retiring: usize,
 }
 struct Local(RefCell<Space>);
-// SAFETY: one vCPU. Dispatch and fault handling use only resident kernel
-// memory here. Neither can be reentered by a scheduler or user callback.
+// SAFETY: only the boot vCPU enters this object. The peer reads published
+// user pages and invalidates its own TLB without entering the allocator.
 unsafe impl Sync for Local {}
 static SPACE: Local = Local(RefCell::new(Space {
     pages: [Page::EMPTY; COUNT],
     fresh: 0,
     recycled: [0; COUNT],
     available: 0,
+    peer: None,
+    invalidate: false,
+    retiring: 0,
 }));
 
 pub fn init() {
@@ -106,8 +118,8 @@ fn prepare_pool() {
 
 fn publish(index: usize, leaf: u64) {
     let address = BASE + index as u64 * PAGE_SIZE;
-    // SAFETY: index belongs to the fixed table. Only this vCPU can have
-    // cached this translation. A frame may be recycled only after INVLPG.
+    // SAFETY: the boot CPU is the only PTE writer. Local invalidation
+    // precedes remote notification. Retired frames are still unavailable.
     unsafe {
         (TABLE as *mut u64).add(index).write_volatile(leaf);
         asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags));
@@ -142,11 +154,14 @@ impl Space {
     fn replace(&mut self, index: usize, page: Page) {
         let old = core::mem::replace(&mut self.pages[index], page);
         if old.leaf() != page.leaf() {
+            if old.leaf() != 0 && self.peer.as_ref().is_some_and(|r| r.contains(&index)) {
+                self.invalidate = true;
+            }
             publish(index, page.leaf());
         }
         if old.state.owns_rss() && !page.state.owns_rss() {
-            self.recycled[self.available] = old.frame;
-            self.available += 1;
+            self.recycled[self.available + self.retiring] = old.frame;
+            self.retiring += 1;
         }
     }
 
@@ -228,15 +243,39 @@ impl Space {
     }
 }
 
+/// Complete a range edit before making its retired frames reusable. The
+/// peer flushes the full lease, so partial overlap also ends the lease.
+fn complete(mut space: RefMut<'static, Space>) {
+    if space.invalidate {
+        let range = space.peer.take().unwrap();
+        space.invalidate = false;
+        drop(space);
+        super::smp::invalidate(BASE + range.start as u64 * PAGE_SIZE, range.len());
+        space = SPACE.0.borrow_mut();
+    }
+    space.available += space.retiring;
+    space.retiring = 0;
+}
+
+pub(super) fn lend(address: u64, count: usize) {
+    let first = start(address, count as u64 * PAGE_SIZE).unwrap();
+    let mut space = SPACE.0.borrow_mut();
+    let range = first..first + count;
+    assert!(space.peer.is_none() && space.pages[range.clone()].iter().all(|p| p.leaf() != 0));
+    space.peer = Some(range);
+}
+
 pub fn syscall(number: u32, args: [u64; 6]) -> Result<u64, u32> {
     let mut space = SPACE.0.borrow_mut();
-    match number {
+    let result = match number {
         9 => space.map(args),
         10 => space.edit(226, args),
         11 => space.edit(215, args),
         28 if args[2] == 4 => space.edit(233, args),
         _ => Err(38),
-    }
+    };
+    complete(space);
+    result
 }
 
 pub fn contains(address: u64) -> bool {
@@ -279,5 +318,8 @@ pub fn admit(address: u64, access: Access, fault: Option<bool>) -> bool {
         _ => return false,
     }
     space.replace(i, page);
+    if space.invalidate {
+        complete(space);
+    }
     true
 }

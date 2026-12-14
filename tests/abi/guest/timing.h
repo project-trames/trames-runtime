@@ -97,6 +97,9 @@ static int report_smp(void *ram, uint32_t peer_result) {
         for (unsigned j = 0; j < 6; ++j) printf(" %llu", (unsigned long long)r[j]);
         putchar('\n');
     }
+    const uint64_t *tlb = (const uint64_t *)ram + 0xa180 / 8;
+    printf("TLB %llu %llu %llu\n", (unsigned long long)tlb[0],
+           (unsigned long long)tlb[1], (unsigned long long)tlb[2]);
     return peer_result == 0x4d350100 && rows[0] == 0x100000 &&
            rows[6] == 0xd0000 && rows[1] != rows[7] &&
            rows[2] == ((uint64_t *)ram)[0x11f048 / 8] && rows[2] == rows[8];

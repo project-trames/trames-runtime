@@ -28,7 +28,7 @@
 python3 -B tests/abi/guest/build.py
 python3 -B tests/abi/guest/build.py --simd
 cmp target/{x86_64-unknown-none,guest-sse}/release/guest-user
-cc -Wall -Wextra -Werror -O2 tests/abi/guest/kvm.c -o target/guest-kvm
+cc -pthread -Wall -Wextra -Werror -O2 tests/abi/guest/kvm.c -o target/guest-kvm
 for dir in x86_64-unknown-none guest-sse; do
     timeout 8 target/guest-kvm "target/$dir/release/guest.ram"
 done

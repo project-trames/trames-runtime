@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Two processors share only the SMP handoff and immutable boot data.
+//! The secondary accesses only explicitly published ranges and SMP state.
 //! The boot CPU remains the exclusive owner of the user execution profile.
-use super::{finish, PREEMPT};
+use super::{anonymous, finish, PREEMPT};
 use core::{
     arch::asm,
     sync::atomic::{AtomicU32, Ordering::Relaxed},
@@ -108,8 +108,7 @@ extern "C" fn start_cpu(cpu: usize) {
         advance(cpu, 2 * i + 1);
         kick(cpu);
     }
-    // Remain parked while the boot CPU owns the heap and user mapping.
-    wait(cpu);
+    service();
     report(cpu, n);
     finish(0x4d350100)
 }
@@ -117,7 +116,140 @@ extern "C" fn start_cpu(cpu: usize) {
 pub fn shutdown() {
     let n = rounds();
     if n != 0 {
-        kick(0);
+        submit(Request::Stop);
         report(0, n);
     }
+}
+
+enum Request {
+    Read {
+        base: u64,
+        pages: usize,
+        generation: u64,
+    },
+    Invalidate {
+        base: u64,
+        pages: usize,
+    },
+    Stop,
+}
+
+// One owner of the page tables, one remote reader. Only one transaction
+// can be outstanding. The lock never spans an IPI, page access or halt.
+static REQUEST: SpinLock<Option<Request>> = SpinLock::new(None);
+
+fn submit(request: Request) {
+    let mut slot = REQUEST.try_lock(&PREEMPT, 0).unwrap();
+    assert!(slot.is_none());
+    *slot = Some(request);
+    drop(slot);
+    kick(0);
+}
+
+pub fn invalidate(base: u64, pages: usize) {
+    submit(Request::Invalidate { base, pages });
+    wait(0);
+}
+
+fn service() {
+    let (mut reads, mut batches, mut invalidated) = (0u64, 0u64, 0u64);
+    loop {
+        wait(1);
+        let request = REQUEST.try_lock(&SECONDARY, 0).unwrap().take().unwrap();
+        match request {
+            Request::Read {
+                base,
+                pages,
+                generation,
+            } => {
+                for i in 0..pages {
+                    let address = base + i as u64 * 4096;
+                    // SAFETY: the owner has published all leaves and will
+                    // not modify them until the acknowledgment.
+                    let observed = unsafe { (address as *const u64).read_volatile() };
+                    assert!(observed == generation << 32 | i as u64);
+                    reads += 1;
+                }
+            }
+            Request::Invalidate { base, pages } => {
+                for i in 0..pages {
+                    let address = base + i as u64 * 4096;
+                    // SAFETY: CPL0, shared address space, no PCID. The
+                    // sender cannot recycle any frame before the release.
+                    unsafe {
+                        asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags))
+                    }
+                    invalidated += 1;
+                }
+                batches += 1;
+            }
+            Request::Stop => break,
+        }
+        kick(1);
+    }
+    // SAFETY: the host reads the secondary's supervisor row after join.
+    unsafe {
+        (0xa180 as *mut [u64; 3]).write_volatile([reads, batches, invalidated]);
+    }
+}
+
+// Opt-in boot test. Use the same anonymous entry and pool as normal ELF
+// programs. Releasing in ascending order and reclaiming LIFO swaps the
+// physical backing on each round, exposing stale remote translations.
+pub fn exercise_translations() {
+    use trames_execution::memory::Access;
+    // SAFETY: the supervisor boot record is immutable.
+    let (cycles, pages) = unsafe {
+        (
+            (0x11f050 as *const u64).read(),
+            (0x11f058 as *const usize).read(),
+        )
+    };
+    if cycles == 0 {
+        return;
+    }
+    assert!(rounds() != 0 && cycles <= 4096 && (1..=512).contains(&pages));
+    let bytes = pages as u64 * 4096;
+    let base = anonymous::syscall(9, [0, bytes, 3, 0x22, u64::MAX, 0]).unwrap();
+    for generation in 1..=cycles {
+        for i in 0..pages {
+            let address = base + i as u64 * 4096;
+            assert!(anonymous::admit(address, Access::Write, None));
+            // SAFETY: each newly admitted private page belongs exclusively
+            // to this CPU until the read request is published.
+            unsafe {
+                assert!((address as *const u64).read_volatile() == 0);
+                (address as *mut u64).write_volatile(generation << 32 | i as u64);
+            }
+        }
+        anonymous::lend(base, pages);
+        submit(Request::Read {
+            base,
+            pages,
+            generation,
+        });
+        wait(0);
+        match generation % 4 {
+            0 => {
+                anonymous::syscall(11, [base, bytes, 0, 0, 0, 0]).unwrap();
+                assert!(
+                    anonymous::syscall(9, [base, bytes, 3, 0x100022, u64::MAX, 0]).unwrap() == base
+                );
+            }
+            1 => {
+                anonymous::syscall(28, [base, bytes, 4, 0, 0, 0]).unwrap();
+            }
+            2 => {
+                assert!(
+                    anonymous::syscall(9, [base, bytes, 3, 0x32, u64::MAX, 0]).unwrap() == base
+                );
+            }
+            _ => {
+                anonymous::syscall(10, [base, bytes, 0, 0, 0, 0]).unwrap();
+                anonymous::syscall(10, [base, bytes, 3, 0, 0, 0]).unwrap();
+                anonymous::syscall(28, [base, bytes, 4, 0, 0, 0]).unwrap();
+            }
+        }
+    }
+    anonymous::syscall(11, [base, bytes, 0, 0, 0, 0]).unwrap();
 }

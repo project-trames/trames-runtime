@@ -111,5 +111,6 @@ extern "C" fn load_user() -> u64 {
         }
     }
     super::anonymous::init();
+    super::smp::exercise_translations();
     layout.entry
 }

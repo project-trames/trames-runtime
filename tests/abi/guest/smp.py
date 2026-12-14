@@ -16,7 +16,7 @@ def run(command):
     return result.stdout
 
 
-def check(runner, image, rounds):
+def check(runner, image, rounds, edits, pages):
     result = run([runner, image])
     if (re.findall(r'^OUTPUT (.*)$', result, re.M) != [b'Trames init\n'.hex()]
             or re.findall(r'result=(0x\w+)', result) != ['0x4d350100', '0x4d350025']):
@@ -28,12 +28,15 @@ def check(runner, image, rounds):
         index, top, _, steps, sent, received, halts = row
         if index != cpu or top != (0xd0000 if cpu else 0x100000) or steps != rounds:
             raise ValueError(rows)
-        if sent > rounds + (1 - cpu) or received > rows[1-cpu][4] or received > halts:
+        if sent > rounds + 2 * edits + (1 - cpu) or received > rows[1-cpu][4] or received > halts:
             raise ValueError(rows)
         if rounds >= 256 and not (sent and received and halts):
             raise ValueError('missing cross-CPU interrupts')
     ns = int(re.findall(r'^CLOCK (\d+) ', result, re.M)[0])
-    print(rounds, ns, *rows[0][4:], *rows[1][4:], flush=True)
+    actual = tuple(map(int, re.findall(r'^TLB (\d+) (\d+) (\d+)$', result, re.M)[0]))
+    if actual != (edits * pages, edits, edits * pages):
+        raise ValueError(f'unexpected peer translations: {actual}')
+    print(rounds, edits, pages, ns, *rows[0][4:], *rows[1][4:], flush=True)
 
 
 def exercise(runner, source):
@@ -43,10 +46,12 @@ def exercise(runner, source):
     print(source, flush=True)
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / 'dual.ram'
-        for n in (1, 256, 4096, 4096, 4096):
-            struct.pack_into('<Q', ram, 0x11f048, n)
+        cases = [(n, 0, 0) for n in (1, 256, 4096, 4096, 4096)]
+        cases += [(16, 128, pages) for pages in (1, 8, 64, 512)]
+        for n, edits, pages in cases:
+            struct.pack_into('<3Q', ram, 0x11f048, n, edits, pages)
             path.write_bytes(ram)
-            check(runner, path, n)
+            check(runner, path, n, edits, pages)
 
 
 if __name__ == '__main__':
