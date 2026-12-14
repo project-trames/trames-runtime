@@ -88,3 +88,16 @@ static void report(void *ram, struct stamp start, struct stamp end) {
                (unsigned long long)ticks[3 + 3*i], (unsigned long long)ticks[4 + 3*i]);
     }
 }
+
+static int report_smp(void *ram, uint32_t peer_result) {
+    const uint64_t *rows = (const uint64_t *)ram + 0xa100 / 8;
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint64_t *r = rows + i * 6;
+        printf("CPU %u", i);
+        for (unsigned j = 0; j < 6; ++j) printf(" %llu", (unsigned long long)r[j]);
+        putchar('\n');
+    }
+    return peer_result == 0x4d350100 && rows[0] == 0x100000 &&
+           rows[6] == 0xd0000 && rows[1] != rows[7] &&
+           rows[2] == ((uint64_t *)ram)[0x11f048 / 8] && rows[2] == rows[8];
+}

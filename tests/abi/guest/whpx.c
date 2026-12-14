@@ -12,6 +12,70 @@
 
 enum { RAM = 4 << 20 };
 
+struct processor {
+    WHV_PARTITION_HANDLE vm;
+    UINT32 index;
+    WHV_RUN_VP_EXIT_CONTEXT stop;
+    HRESULT hr;
+};
+
+static int create_cpu(WHV_PARTITION_HANDLE vm, UINT32 index, int avx) {
+    CHECK(WHvCreateVirtualProcessor(vm, index, 0));
+    const WHV_REGISTER_NAME names[] = {
+        WHvX64RegisterCs, WHvX64RegisterSs, WHvX64RegisterDs, WHvX64RegisterEs,
+        WHvX64RegisterFs, WHvX64RegisterGs,
+        WHvX64RegisterCr0, WHvX64RegisterCr3, WHvX64RegisterCr4, WHvX64RegisterEfer,
+        WHvX64RegisterRip, WHvX64RegisterRsp, WHvX64RegisterRflags, WHvX64RegisterRdi,
+    };
+    WHV_REGISTER_VALUE values[ARRAYSIZE(names)] = {0};
+    for (unsigned i = 0; i < 6; ++i) {
+        values[i].Segment.Limit = 0xffffffff;
+        values[i].Segment.Selector = i ? 16 : 8;
+        values[i].Segment.Attributes = i ? 0xc093 : 0xa09b;
+    }
+    values[6].Reg64 = 0x80010033;
+    values[7].Reg64 = 0x1000;
+    values[8].Reg64 = 0x620 | (avx ? 1u << 18 : 0);
+    values[9].Reg64 = 0xd01;
+    values[10].Reg64 = 0x10000;
+    values[11].Reg64 = index ? 0xd0000 : 0x100000;
+    values[12].Reg64 = 2;
+    values[13].Reg64 = index;
+    CHECK(WHvSetVirtualProcessorRegisters(vm, index, names, ARRAYSIZE(names), values));
+
+    if (avx) {
+        WHV_REGISTER_NAME name = WHvX64RegisterXCr0;
+        WHV_REGISTER_VALUE xcr0 = {0};
+        xcr0.Reg64 = 7;
+        CHECK(WHvSetVirtualProcessorRegisters(vm, index, &name, 1, &xcr0));
+    }
+    if (index) {
+        WHV_REGISTER_NAME state = WHvRegisterInternalActivityState;
+        WHV_REGISTER_VALUE active = {0};
+        CHECK(WHvSetVirtualProcessorRegisters(vm, index, &state, 1, &active));
+    }
+    return 0;
+}
+
+static DWORD WINAPI execute(void *arg) {
+    struct processor *p = arg;
+    p->hr = WHvRunVirtualProcessor(p->vm, p->index, &p->stop, sizeof(p->stop));
+    return 0;
+}
+
+static UINT32 result_of(const struct processor *p) {
+    const WHV_RUN_VP_EXIT_CONTEXT *stop = &p->stop;
+    printf("WHvRunVirtualProcessor=1 reason=%u rip=%#llx\n",
+           (unsigned)stop->ExitReason, stop->VpContext.Rip);
+    if (stop->ExitReason != WHvRunVpExitReasonX64IoPortAccess) return 1;
+    WHV_X64_IO_PORT_ACCESS_CONTEXT io = stop->IoPortAccess;
+    printf("port=%#x result=%#llx write=%u size=%u\n", (unsigned)io.PortNumber, io.Rax,
+           (unsigned)io.AccessInfo.IsWrite, (unsigned)io.AccessInfo.AccessSize);
+    if (io.PortNumber != 0xf4 || !io.AccessInfo.IsWrite || io.AccessInfo.AccessSize != 4)
+        return 1;
+    return (UINT32)io.Rax;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     FILE *image = NULL;
@@ -32,7 +96,7 @@ int main(int argc, char **argv) {
         }
     }
     WHV_PARTITION_HANDLE vm;
-    UINT32 count = 1;
+    UINT32 count = ((UINT64 *)ram)[0x11f048 / 8] ? 2 : 1;
     CHECK(WHvCreatePartition(&vm));
     CHECK(WHvSetPartitionProperty(vm, WHvPartitionPropertyCodeProcessorCount,
                                   &count, sizeof(count)));
@@ -53,51 +117,33 @@ int main(int argc, char **argv) {
     ((UINT64 *)ram)[0x11f038 / 8] = tsc_hz;
     CHECK(WHvMapGpaRange(vm, ram, 0, RAM, WHvMapGpaRangeFlagRead |
                          WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute));
-    CHECK(WHvCreateVirtualProcessor(vm, 0, 0));
-    const WHV_REGISTER_NAME names[] = {
-        WHvX64RegisterCs, WHvX64RegisterSs, WHvX64RegisterDs, WHvX64RegisterEs,
-        WHvX64RegisterFs, WHvX64RegisterGs,
-        WHvX64RegisterCr0, WHvX64RegisterCr3, WHvX64RegisterCr4, WHvX64RegisterEfer,
-        WHvX64RegisterRip, WHvX64RegisterRsp, WHvX64RegisterRflags,
-    };
-    WHV_REGISTER_VALUE values[ARRAYSIZE(names)] = {0};
-    for (unsigned i = 0; i < 6; ++i) {
-        values[i].Segment.Limit = 0xffffffff;
-        values[i].Segment.Selector = i ? 16 : 8;
-        values[i].Segment.Attributes = i ? 0xc093 : 0xa09b;
+    struct processor cpus[2] = {0};
+    for (UINT32 i = 0; i < count; ++i) {
+        if (create_cpu(vm, i, avx)) return 2;
+        cpus[i].vm = vm;
+        cpus[i].index = i;
     }
-    values[6].Reg64 = 0x80010033;
-    values[7].Reg64 = 0x1000;
-    values[8].Reg64 = 0x620 | (avx ? 1u << 18 : 0);
-    values[9].Reg64 = 0xd01;
-    values[10].Reg64 = 0x10000;
-    values[11].Reg64 = 0x100000;
-    values[12].Reg64 = 2;
-    CHECK(WHvSetVirtualProcessorRegisters(vm, 0, names, ARRAYSIZE(names), values));
-
-    if (avx) {
-        WHV_REGISTER_NAME name = WHvX64RegisterXCr0;
-        WHV_REGISTER_VALUE xcr0 = {0};
-        xcr0.Reg64 = 7;
-        CHECK(WHvSetVirtualProcessorRegisters(vm, 0, &name, 1, &xcr0));
-    }
-    WHV_RUN_VP_EXIT_CONTEXT stop = {0};
+    HANDLE peer = NULL;
     set_epoch(ram);
     struct stamp start = sample();
-    CHECK(WHvRunVirtualProcessor(vm, 0, &stop, sizeof(stop)));
+    if (count == 2) {
+        peer = CreateThread(NULL, 0, execute, &cpus[1], 0, NULL);
+        if (!peer) return 2;
+    }
+    execute(&cpus[0]);
+    if (peer) {
+        if (WaitForSingleObject(peer, 5000) != WAIT_OBJECT_0) return 2;
+        CloseHandle(peer);
+    }
     report(ram, start, sample());
-    CHECK(WHvDeleteVirtualProcessor(vm, 0));
+    for (UINT32 i = 0; i < count; ++i) {
+        CHECK(cpus[i].hr);
+        CHECK(WHvDeleteVirtualProcessor(vm, i));
+    }
     CHECK(WHvDeletePartition(vm));
+    if (count == 2 && !report_smp(ram, result_of(&cpus[1]))) return 1;
     VirtualFree(ram, 0, MEM_RELEASE);
-    printf("WHvRunVirtualProcessor=1 reason=%u rip=%#llx\n",
-           (unsigned)stop.ExitReason, stop.VpContext.Rip);
-    if (stop.ExitReason != WHvRunVpExitReasonX64IoPortAccess) return 1;
-    WHV_X64_IO_PORT_ACCESS_CONTEXT io = stop.IoPortAccess;
-    printf("port=%#x result=%#llx write=%u size=%u\n", (unsigned)io.PortNumber, io.Rax,
-           (unsigned)io.AccessInfo.IsWrite, (unsigned)io.AccessInfo.AccessSize);
-    if (io.PortNumber != 0xf4 || !io.AccessInfo.IsWrite || io.AccessInfo.AccessSize != 4)
-        return 1;
-    UINT32 result = (UINT32)io.Rax;
+    UINT32 result = result_of(&cpus[0]);
     if ((result >> 8) == 0x4d3500) return (int)(result & 255);
     return result != 0x4d340001;
 }

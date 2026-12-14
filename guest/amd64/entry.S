@@ -1,32 +1,40 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The kernel image and all gates reside below 4 GiB. TSS and stacks
-// belong to the boot CPU. Only the local APIC timer can interrupt user mode.
+// Each processor owns an 8 KiB local block. R12 addresses it until
+// GS is installed. Neither LTR nor gate construction writes another CPU's tables.
 .macro gate number, target, ist
     lea rax, [rip + \target]
-    mov [rip + idt + \number*16], ax
-    mov word ptr [rip + idt + \number*16 + 2], 8
-    mov word ptr [rip + idt + \number*16 + 4], 0x8e00 + \ist
+    mov [r12 + 4096 + \number*16], ax
+    mov word ptr [r12 + 4096 + \number*16 + 2], 8
+    mov word ptr [r12 + 4096 + \number*16 + 4], 0x8e00 + \ist
     shr rax, 16
-    mov [rip + idt + \number*16 + 6], ax
+    mov [r12 + 4096 + \number*16 + 6], ax
 .endm
 .section .text.boot,"ax"
 .global _start
 _start:
     cli
     cld
-    lea rax, [rip + tss]
-    mov [rip + tss_descriptor + 2], ax
+    lea r12, [rip + cpu_blocks]
+    mov rax, rdi
+    shl rax, 13
+    add r12, rax
+    cmp rsp, [r12]
+    jne double_fault
+    lea rax, [r12 + 144]
+    mov [r12 + 106], ax
     shr rax, 16
-    mov [rip + tss_descriptor + 4], al
-    mov [rip + tss_descriptor + 7], ah
-    lgdt [rip + gdtr]
+    mov [r12 + 108], al
+    shr rax, 8
+    mov [r12 + 111], al
+    lgdt [r12 + 120]
     mov ax, 40
     ltr ax
     gate 8, double_fault, 2
     gate 14, page_entry, 0
     gate 64, timer_entry, 1
+    gate 65, wake_entry, 1
     gate 255, spurious, 1
-    lidt [rip + idtr]
+    lidt [r12 + 130]
 .if overflow_probe
     // #PF cannot push its own frame onto the unmapped guard. #DF must
     // switch to IST2 without trying to use this stack or enter Rust.
@@ -50,8 +58,8 @@ _start:
     mov ecx, 0xc0000084
     mov eax, 0x47700  // clear TF, IF, DF, IOPL, NT and AC for Rust
     wrmsr
-    mov ecx, 0xc0000102
-    lea rax, [rip + cpu]
+    mov ecx, 0xc0000101
+    mov rax, r12
     wrmsr
     mov ecx, 0xc0000100
     mov eax, 0x1e0000
@@ -59,6 +67,9 @@ _start:
     mov ax, 27
     mov ds, ax
     mov es, ax
+    call initial_fp
+    mov rdi, [r12 + 56]
+    call start_cpu
     call initial_fp
     call load_user
     call initial_fp
@@ -84,6 +95,7 @@ _start:
     xor r13d, r13d
     xor r14d, r14d
     xor r15d, r15d
+    swapgs
     iretq
 
 // Boot Rust can use SIMD in B. Install the architectural initial state
@@ -212,6 +224,8 @@ spurious:
 double_fault:
     // No call, allocation or dependence on the interrupted stack.
     mov eax, 0xbad8
+    cmp rsp, 0xe8000 - 48
+    je 1f
     cmp rsp, 0x118000 - 48
     je 1f
     mov eax, 0xbad9
@@ -226,23 +240,43 @@ sleep_until_irq:
     sti
     hlt
     cli
-    mov byte ptr [rip + timer_due], 0
+    mov byte ptr gs:[32], 0
     ret
+
+// An IPI is only a doorbell. The scheduler consumes published work
+// after returning to the interrupted stack. No GPR or FP register used.
+wake_entry:
+    test byte ptr [rsp + 8], 3
+    jz 1f
+    swapgs
+1:
+    cmp rsp, qword ptr gs:[48]
+    jne double_fault
+    inc qword ptr gs:[40]
+    mov dword ptr [0x50b0], 0
+    test byte ptr [rsp + 8], 3
+    jz 2f
+    swapgs
+2:
+    iretq
 
 timer_entry:
     cld
-    cmp rsp, 0x112000 - 40
+    test byte ptr [rsp + 8], 3
+    jz 2f
+    swapgs
+2:
+    cmp rsp, qword ptr gs:[48]
     jne double_fault
     mov dword ptr [0x50b0], 0  // EOI
-    mov byte ptr [rip + timer_due], 1
+    mov byte ptr gs:[32], 1
     test byte ptr [rsp + 8], 3
     jz 1f
     // CPL3 has no live kernel frames. Transfer the hardware frame and
     // every GPR from IST1 to the resident main stack before scheduling.
-    swapgs
     save
     mov rax, [rsp + 15*8]
-    mov [rip + interrupted_pc], rax
+    mov gs:[16], rax
     mov rsi, rsp
     mov rsp, gs:[0]
     sub rsp, 160
@@ -252,12 +286,12 @@ timer_entry:
     jmp timer_return
 1:
     // CPL0 must reach its normal scheduling boundary first.
-    inc qword ptr [rip + deferred]
+    inc qword ptr gs:[24]
     iretq
 
 timer_return:
     enter_fp
-    mov byte ptr [rip + timer_due], 0
+    mov byte ptr gs:[32], 0
     call preempt
     schedule_from_stack
     leave_fp
@@ -289,9 +323,9 @@ syscall_entry:
     xor esi, esi
 .endif
     call dispatch
-    cmp byte ptr [rip + timer_due], 0
+    cmp byte ptr gs:[32], 0
     je 2f
-    mov byte ptr [rip + timer_due], 0
+    mov byte ptr gs:[32], 0
     test eax, eax
     jnz 2f // the original operation already selected a scheduling point
     call preempt
@@ -341,41 +375,38 @@ resume_fp:
 .endif
 
 .section .data,"aw"
-.balign 16
-.global interrupted_pc, deferred
-interrupted_pc:
-    .quad 0
-deferred:
-    .quad 0
-timer_due:
-    .byte 0
 .balign 4
 default_mxcsr:
     .long 0x1f80
-.balign 16
-cpu:
-    .quad 0x100000, 0
-gdt:
+
+.macro local_cpu index, main, irq, emergency
+    // GS offsets 0..63: kernel/user SP, interrupted PC, deferred IRQs,
+    // timer pending, IPI count, expected IST1 frame and logical index.
+    .quad \main, 0, 0, 0, 0, 0, \irq - 40, \index
+.Lgdt\@:
     .quad 0, 0x00af9b000000ffff, 0x00cf93000000ffff
     .quad 0x00cff3000000ffff, 0x00affb000000ffff
-tss_descriptor:
     .quad 0x0000890000000067, 0
-gdtr:
     .short 55
-    .quad gdt
-tss:
+    .quad .Lgdt\@
+    .short 4095
+    .quad .Lidt\@
+    .zero 4
+    // TSS starts at offset 144. RSP0, IST1 and IST2 have guard pages.
     .long 0
-    .quad 0x100000
+    .quad \main
     .zero 24
-    .quad 0x112000, 0x118000
+    .quad \irq, \emergency
     .zero 50
     .short 104
-.balign 16
-idt:
+    .balign 4096
+.Lidt\@:
     .zero 4096
-idtr:
-    .short 4095
-    .quad idt
+.endm
+.balign 4096
+cpu_blocks:
+    local_cpu 0, 0x100000, 0x112000, 0x118000
+    local_cpu 1, 0xd0000, 0xe2000, 0xe8000
 
 .section .rodata,"a"
 .balign 64

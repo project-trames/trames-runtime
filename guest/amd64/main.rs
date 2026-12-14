@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Fixed, single-vCPU bring-up. Trusted static ELF programs in a fixed boot window.
+//! Fixed-memory bring-up. Trusted static ELF programs in a fixed boot window.
 #![no_std]
 #![no_main]
 
@@ -21,6 +21,7 @@ mod futex;
 mod image;
 mod quantum;
 mod schedule;
+mod smp;
 mod time;
 mod user;
 use schedule::Action;
@@ -75,11 +76,6 @@ struct Frame {
     ss: u64,
 }
 const _: () = assert!(size_of::<Frame>() == 160 && core::mem::offset_of!(Frame, rip) == 120);
-
-unsafe extern "C" {
-    static mut interrupted_pc: u64;
-    static mut deferred: u64;
-}
 
 struct Cpu;
 impl SingleCpu for Cpu {
@@ -151,12 +147,10 @@ extern "C" fn dispatch(frame: &mut Frame, image: *const core::mem::MaybeUninit<F
         0x7fff0003 => {
             // SAFETY: interrupt delivery is masked while inspecting the
             // boot CPU's private samples, written only by the IST gate.
-            let (pc, count) = unsafe {
-                (
-                    (&raw const interrupted_pc).read_volatile(),
-                    (&raw const deferred).read_volatile(),
-                )
-            };
+            let (pc, count): (u64, u64);
+            unsafe {
+                asm!("mov {}, gs:[16]", "mov {}, gs:[24]", out(reg) pc, out(reg) count, options(nostack, preserves_flags));
+            }
             if count != 1 || !(entry.args[0]..entry.args[1]).contains(&pc) {
                 finish(0xbada)
             }
@@ -246,6 +240,7 @@ extern "C" fn page_fault(address: u64, error: u64) {
 fn shutdown(code: u32) -> ! {
     // No task can run after this point. Release registrations and file
     // ownership before checking that the heap fully coalesced.
+    smp::shutdown();
     schedule::shutdown();
     time::shutdown();
     futex::shutdown();

@@ -16,7 +16,7 @@ PAGE = 4096
 NX = 1 << 63
 
 
-def pack(kernel, user, *, program=False, avx=False, memory=False):
+def pack(kernel, user, *, program=False, avx=False, memory=False, smp=False):
     ram = bytearray(4 << 20)
 
     def put(addr, value):
@@ -38,6 +38,11 @@ def pack(kernel, user, *, program=False, avx=False, memory=False):
     map_pages(0x102000, 0x112000, NX | 2)  # IST1 interrupt stack
     map_pages(0x114000, 0x118000, NX | 2)  # IST2 emergency stack
     map_pages(0xf0000, 0x100000, NX | 2)
+    if smp:
+        put(0x11f048, 256)  # two processors, initial cross-CPU round trips
+        for start, end in [(0xc0000, 0xd0000), (0xd2000, 0xe2000), (0xe4000, 0xe8000)]:
+            ram[start:end] = bytes([0xa5]) * (end - start)
+            map_pages(start, end, NX | 2)
     map_pages(0x190000, 0x191000, NX | 6)  # probe timing records
     map_pages(0x1c0000, 0x1d0000, NX | 6)
     map_pages(0x1e0000, 0x1f0000, NX | 6)
@@ -59,7 +64,7 @@ def pack(kernel, user, *, program=False, avx=False, memory=False):
     # Poison the private backing. Guest must clear BSS and publish user PTEs.
     ram[0x180000:0x190000] = bytes([0xcc]) * 0x10000
     map_pages(0x180000, 0x190000, NX | 2)
-    elf, start, end = kernel, 0x10000, 0xef000
+    elf, start, end = kernel, 0x10000, 0xbf000
     inspect_elf(elf, 'x86_64')
     data = elf.read_bytes()
     entry, ph = struct.unpack_from('<QQ', data, 24)
@@ -81,6 +86,7 @@ def pack(kernel, user, *, program=False, avx=False, memory=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--smp', action='store_true', help='boot a second vCPU for guest IPIs')
     parser.add_argument('--simd', action='store_true', help='enable SSE2 and save state on entry')
     parser.add_argument('--negative', action='store_true', help='damage XMM14 or the upper half of YMM14 (requires --simd)')
     parser.add_argument('--overflow', action='store_true', help='fault on the main stack guard')
@@ -93,6 +99,8 @@ def main():
     parser.add_argument('--avx', action='store_true', help='preserve user YMM upper halves via XSAVE')
     programs.add_argument('--init', action='store_true', help='build the standalone Linux init example')
     options = parser.parse_args()
+    if options.smp and (options.overflow or options.negative):
+        parser.error('failure probes require one processor')
     if options.overflow and options.negative:
         parser.error('choose one failure probe')
     simd = options.simd
@@ -125,6 +133,9 @@ def main():
         args.extend(['--cfg', 'lose_xmm14'])
         directory = directory / 'negative'
         directory.mkdir(exist_ok=True)
+    if options.smp:
+        directory = directory / 'smp'
+        directory.mkdir(exist_ok=True)
     kernel = directory / 'guest-kernel'
     src = Path('guest/amd64')
     subprocess.run([*args, '-Cno-redzone=yes', f'-Clink-arg=-T{src}/kernel.ld',
@@ -148,7 +159,7 @@ def main():
     image = directory / ('program.ram' if program else 'guest.ram')
     if workload:
         image = directory / f'{workload}.ram'
-    image.write_bytes(pack(kernel, user, program=program, avx=options.avx, memory=options.memory))
+    image.write_bytes(pack(kernel, user, program=program, avx=options.avx, memory=options.memory, smp=options.smp))
     print(image)
 
 

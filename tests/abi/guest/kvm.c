@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// One vCPU, one fixed RAM slot. Run only the matching trusted test image.
+// One or two vCPUs, one fixed RAM slot. Run only the matching trusted test image.
 #include <errno.h>
+#include <pthread.h>
 #include <fcntl.h>
 #include <linux/kvm.h>
 #include <stdint.h>
@@ -39,6 +40,56 @@ static void enable_avx(int kvm, int cpu) {
     free(id);
 }
 
+struct processor {
+    int cpu;
+    struct kvm_run *run;
+};
+
+static struct processor create_cpu(int kvm, int vm, void *ram, unsigned index) {
+    int cpu = call(vm, KVM_CREATE_VCPU, index);
+    int khz = call(cpu, KVM_GET_TSC_KHZ, 0);
+    if (!khz) exit(2);
+    if (!index) ((uint64_t *)ram)[0x11f038 / 8] = (uint64_t)khz * 1000;
+    int size = call(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
+    struct kvm_run *run = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, cpu, 0);
+    if (run == MAP_FAILED) exit(2);
+    int avx = ((const uint64_t *)ram)[0x11f010 / 8] == 1;
+    if (avx) enable_avx(kvm, cpu);
+    struct kvm_sregs s;
+    call(cpu, KVM_GET_SREGS, &s);
+    s.cs = (struct kvm_segment){.selector = 8, .type = 11, .s = 1, .present = 1,
+                                .l = 1, .limit = 0xffffffff, .g = 1};
+    s.ds = s.es = s.fs = s.gs = s.ss =
+        (struct kvm_segment){.selector = 16, .type = 3, .s = 1, .present = 1,
+                             .db = 1, .limit = 0xffffffff, .g = 1};
+    s.cr0 = 0x80010033; // paging, supervisor write protect, protected mode
+    s.cr3 = 0x1000;
+    s.cr4 = 0x620 | (avx ? 1u << 18 : 0); // optional OSXSAVE
+    s.efer = 0xd01;     // NXE, long mode, SYSCALL
+    call(cpu, KVM_SET_SREGS, &s);
+    if (avx) {
+        struct kvm_xcrs xs = {.nr_xcrs = 1, .xcrs = {{.xcr = 0, .value = 7}}};
+        call(cpu, KVM_SET_XCRS, &xs);
+    }
+    struct kvm_regs regs = {.rip = 0x10000, .rsp = index ? 0xd0000 : 0x100000,
+                            .rdi = index, .rflags = 2};
+    call(cpu, KVM_SET_REGS, &regs);
+
+    if (index) {
+        struct kvm_mp_state mp = {.mp_state = KVM_MP_STATE_RUNNABLE};
+        call(cpu, KVM_SET_MP_STATE, &mp);
+    }
+    return (struct processor){cpu, run};
+}
+
+static void *execute(void *arg) {
+    struct processor *p = arg;
+    call(p->cpu, KVM_RUN, 0);
+    return NULL;
+}
+
+static uint32_t result_of(struct processor *p);
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     alarm(5);
@@ -60,49 +111,37 @@ int main(int argc, char **argv) {
         .memory_size = RAM, .userspace_addr = (uintptr_t)ram,
     };
     call(vm, KVM_SET_USER_MEMORY_REGION, &region);
-    int cpu = call(vm, KVM_CREATE_VCPU, 0);
-    int khz = call(cpu, KVM_GET_TSC_KHZ, 0);
-    if (!khz) return 2;
-    ((uint64_t *)ram)[0x11f038 / 8] = (uint64_t)khz * 1000;
-    int size = call(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
-    struct kvm_run *run = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, cpu, 0);
-    if (run == MAP_FAILED) return 2;
-    int avx = ((const uint64_t *)ram)[0x11f010 / 8] == 1;
-    if (avx) enable_avx(kvm, cpu);
-    struct kvm_sregs s;
-    call(cpu, KVM_GET_SREGS, &s);
-    s.cs = (struct kvm_segment){.selector = 8, .type = 11, .s = 1, .present = 1,
-                                .l = 1, .limit = 0xffffffff, .g = 1};
-    s.ds = s.es = s.fs = s.gs = s.ss =
-        (struct kvm_segment){.selector = 16, .type = 3, .s = 1, .present = 1,
-                             .db = 1, .limit = 0xffffffff, .g = 1};
-    s.cr0 = 0x80010033; // paging, supervisor write protect, protected mode
-    s.cr3 = 0x1000;
-    s.cr4 = 0x620 | (avx ? 1u << 18 : 0); // optional OSXSAVE
-    s.efer = 0xd01;     // NXE, long mode, SYSCALL
-    call(cpu, KVM_SET_SREGS, &s);
-    if (avx) {
-        struct kvm_xcrs xs = {.nr_xcrs = 1, .xcrs = {{.xcr = 0, .value = 7}}};
-        call(cpu, KVM_SET_XCRS, &xs);
-    }
-    struct kvm_regs regs = {.rip = 0x10000, .rsp = 0x100000, .rflags = 2};
-    call(cpu, KVM_SET_REGS, &regs);
-
+    int dual = ((uint64_t *)ram)[0x11f048 / 8] != 0;
+    struct processor first = create_cpu(kvm, vm, ram, 0);
+    struct processor second = {0};
+    pthread_t peer;
+    if (dual) second = create_cpu(kvm, vm, ram, 1);
     // No loop servicing guest syscalls or faults. Anything except the final
     // verification result (including a reset on a triple fault) fails the run.
     set_epoch(ram);
     struct stamp start = sample();
-    call(cpu, KVM_RUN, 0);
+    if (dual && pthread_create(&peer, NULL, execute, &second)) return 2;
+    execute(&first);
+    if (dual && pthread_join(peer, NULL)) return 2;
     report(ram, start, sample());
+    if (dual && !report_smp(ram, result_of(&second))) return 1;
+    uint32_t result = result_of(&first);
+    if ((result >> 8) == 0x4d3500) return (int)(result & 255);
+    return result != 0x4d340001;
+}
+
+static uint32_t result_of(struct processor *p) {
+    int cpu = p->cpu;
+    struct kvm_run *run = p->run;
+    struct kvm_regs regs;
     call(cpu, KVM_GET_REGS, &regs);
     if (run->exit_reason != KVM_EXIT_IO || run->io.port != 0xf4 ||
         run->io.direction != KVM_EXIT_IO_OUT || run->io.count != 1 || run->io.size != 4) {
         fprintf(stderr, "exit=%u rip=%llx rsp=%llx rax=%llx\n",
                 run->exit_reason, regs.rip, regs.rsp, regs.rax);
-        return 1;
+        exit(1);
     }
     uint32_t result = *(uint32_t *)((char *)run + run->io.data_offset);
     printf("KVM_RUN=1 exit=OUT result=%#x rip=%llx\n", result, regs.rip);
-    if ((result >> 8) == 0x4d3500) return (int)(result & 255);
-    return result != 0x4d340001;
+    return result;
 }

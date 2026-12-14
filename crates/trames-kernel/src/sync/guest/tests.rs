@@ -95,3 +95,42 @@ fn queue_offer_cancel_and_resume_never_invoke_work_with_preemption_disabled() {
     assert!(next.resume(|| assert!(!CPU.disabled())).is_ok());
     assert!(!CPU.disabled());
 }
+
+#[test]
+fn idle_latches_early_work_coalesces_kicks_and_recovers_after_spurious_irq() {
+    let idle = Idle::new();
+    assert!(!idle.notify());
+    assert!(!idle.notify());
+    assert!(idle.wait(|| panic!("work already pending")));
+    assert!(!idle.wait(|| ()));
+    assert!(idle.wait(|| {
+        assert!(idle.notify());
+        assert!(!idle.notify());
+    }));
+    assert!(!idle.notify());
+    assert!(idle.wait(|| panic!("late wake should remain pending")));
+}
+
+#[test]
+fn idle_cross_cpu_notifies_an_armed_consumer_once() {
+    let idle = Idle::new();
+    let published = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let (armed, start) = std::sync::mpsc::channel();
+        let (kick, irq) = std::sync::mpsc::channel();
+        let word = &idle;
+        let value = &published;
+        scope.spawn(move || {
+            start.recv().unwrap();
+            value.store(42, Relaxed);
+            assert!(word.notify());
+            assert!(!word.notify());
+            kick.send(()).unwrap();
+        });
+        assert!(idle.wait(|| {
+            armed.send(()).unwrap();
+            irq.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        }));
+        assert_eq!(published.load(Relaxed), 42);
+    });
+}
