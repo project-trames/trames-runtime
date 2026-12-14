@@ -334,6 +334,8 @@
 
 **第二百零八批进度**见 [AArch64 Guest 文件权限、所有权与跨引导持久化](../validation/common-kernel-guest-arm-metadata-20261214.md)。M6 动态入口接入 fchmod、fchmodat、fchmodat2、fchown 和 fchownat。私有卷支持非 root 创建、SGID 继承和跨引导保留属主。Debian D-Bus 两种地址的诊断均只剩 26 和 434 两个未实现调用，描述符上限仍为 64。下一步按模块处理 inotify、pidfd 和描述符容量。
 
+**第二百零九批进度**见 [AArch64 Guest 文件事件与 inotify 监听](../validation/common-kernel-guest-arm-inotify-20261214.md)。M6 动态入口接入 inotify_init1、inotify_add_watch 和 inotify_rm_watch，复用 Hosted 的通用队列规则。原生 Linux 对照 16 组，HVF 和嵌套 KVM 各通过 63 次监听验证。Debian D-Bus 已能初始化文件监听，仍缺 pidfd_open 和描述符扩容。下一步处理 pidfd 的创建、信号、描述符获取、等待与回收。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
