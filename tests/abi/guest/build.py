@@ -93,6 +93,7 @@ def main():
     parser.add_argument('--overflow', action='store_true', help='fault on the main stack guard')
     programs = parser.add_mutually_exclusive_group()
     programs.add_argument('--sleep', action='store_true', help='run timed waits and idle wakeups')
+    programs.add_argument('--elastic', action='store_true', help='grow and return the final 64 anonymous frames')
     programs.add_argument('--deferred', action='store_true', help='interrupt a migrated syscall with no rescue tick')
     programs.add_argument('--deadlines', action='store_true', help='race wake against expiry on both CPUs')
     programs.add_argument('--handoff', action='store_true', help='exercise cross-CPU futex handoff')
@@ -105,6 +106,8 @@ def main():
     parser.add_argument('--avx', action='store_true', help='preserve user YMM upper halves via XSAVE')
     programs.add_argument('--init', action='store_true', help='build the standalone Linux init example')
     options = parser.parse_args()
+    if options.elastic and not options.smp:
+        parser.error('--elastic requires --smp')
     if options.deferred and not options.smp:
         parser.error('--deferred requires --smp')
     if options.pause and not (options.handoff and options.smp):
@@ -146,6 +149,10 @@ def main():
     if options.smp:
         directory = directory / 'smp'
         directory.mkdir(exist_ok=True)
+    if options.elastic:
+        args.extend(['--cfg', 'elastic'])
+        directory = directory / 'elastic'
+        directory.mkdir(exist_ok=True)
     if options.pause:
         args.extend(['--cfg', 'pause_probe'])
         directory = directory / 'pause'
@@ -161,7 +168,7 @@ def main():
     inspect_code(kernel, 'x86_64', guest=True, simd=simd, avx=options.avx)
     tools = Path(subprocess.check_output(['rustc', '--print', 'target-libdir'],
                                          text=True).strip()).parent / 'bin'
-    workload = next((item for item in ('memory', 'threads', 'preempt', 'sleep', 'parallel', 'shared', 'handoff', 'deadlines', 'deferred') if getattr(options, item)), None)
+    workload = next((item for item in ('memory', 'threads', 'preempt', 'sleep', 'parallel', 'shared', 'handoff', 'deadlines', 'deferred', 'elastic') if getattr(options, item)), None)
     if options.program:
         user = options.program
     else:
@@ -178,6 +185,12 @@ def main():
     if workload:
         image = directory / f'{workload}.ram'
     image.write_bytes(pack(kernel, user, program=program, avx=options.avx, memory=options.memory, smp=options.smp))
+    if options.elastic:
+        with image.open('r+b') as f:
+            f.seek(0x11f068)
+            f.write(struct.pack('<Q', 1))
+            f.seek(0x4000 + 11 * 8)
+            f.write(struct.pack('<Q', 0xb000 | NX | 3))  # supervisor direct-map table
     if options.pause:
         with image.open('r+b') as f:
             f.seek(0x11f060)

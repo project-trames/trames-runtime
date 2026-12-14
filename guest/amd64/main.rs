@@ -120,6 +120,16 @@ extern "C" fn dispatch(frame: &mut Frame, image: *const core::mem::MaybeUninit<F
         if !matches!(call, 35 | 39 | 186 | 202 | 218 | 228 | 230) {
             return Action::Forward;
         }
+        // clock_gettime is the only local call with a user output span.
+        // Resolve both pages before copying anything. If a missing frame
+        // requires a grant, boot must retry with the original arguments.
+        #[cfg(elastic)]
+        if call == 228
+            && matches!(entry.args[0] as u32, 0 | 1 | 7)
+            && !user::prepare_output(entry.args[1], 16)
+        {
+            return Action::Forward;
+        }
         smp::hot_call();
     }
     // Force the timer gate during a transferred dup. No automatic

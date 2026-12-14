@@ -64,9 +64,15 @@ fn encode(rights: Permissions, frame: u64) -> u64 {
     word | 5 | if rights.write { 2 } else { 0 } | if rights.execute { 0 } else { NX }
 }
 
+#[cfg(elastic)]
+mod extent;
+
 // A tagged free list retains LIFO reuse and avoids holding a lock during
 // page zeroing. Links live outside the frames and can safely be observed
 // by a contender even after another CPU popped the same index.
+#[cfg(elastic)]
+const EMPTY: u16 = extent::FIRST as u16;
+#[cfg(not(elastic))]
 const EMPTY: u16 = COUNT as u16;
 const FRESH: u16 = 1 << 15;
 static HEAD: AtomicU64 = AtomicU64::new(FRESH as u64);
@@ -82,6 +88,9 @@ fn take_frame() -> Option<u64> {
         let token = head as u16;
         let index = token & !FRESH;
         if index == EMPTY {
+            #[cfg(elastic)]
+            return extent::take();
+            #[cfg(not(elastic))]
             return None;
         }
         let next = if token & FRESH != 0 {
@@ -106,6 +115,11 @@ fn take_frame() -> Option<u64> {
 
 fn release(frame: u64) {
     let index = ((frame - BASE) / PAGE_SIZE) as usize;
+    #[cfg(elastic)]
+    if index >= extent::FIRST {
+        extent::release(index);
+        return;
+    }
     let mut head = HEAD.load(Relaxed);
     loop {
         LINKS[index].store(head as u16, Relaxed);
@@ -142,6 +156,9 @@ pub fn init() {
     // physical RAM are reachable through a supervisor-only direct map.
     unsafe {
         (0x3008 as *mut u64).write_volatile(TABLE | 7);
+        #[cfg(elastic)]
+        extent::init();
+        #[cfg(not(elastic))]
         (0x3010 as *mut u64).write_volatile(BASE | NX | 0x83);
         #[cfg(memory_probe)]
         prepare_pool();
@@ -316,6 +333,11 @@ fn complete(mut space: RefMut<'static, Space>) {
         release(frame);
     }
     space.retiring = 0;
+    #[cfg(elastic)]
+    {
+        drop(space);
+        extent::trim();
+    }
 }
 
 pub(super) fn lend(address: u64, count: usize) {
@@ -414,6 +436,11 @@ pub fn admit(address: u64, access: Access, fault: Option<bool>) -> bool {
                 if actual == old && HEAD.load(Acquire) as u16 & !FRESH == EMPTY {
                     // The owner may still be retiring a whole range.
                     // Its scheduler can retry after completing the edit.
+                    #[cfg(elastic)]
+                    if extent::retry() {
+                        continue;
+                    }
+                    #[cfg(not(elastic))]
                     assert!(super::smp::secondary());
                     return false;
                 }

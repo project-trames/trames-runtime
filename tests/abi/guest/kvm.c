@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// One or two vCPUs, one fixed RAM slot. Run only the matching trusted test image.
+// One or two vCPUs, fixed boot RAM and an optional 64-page loan. Run only the matching trusted test image.
 #include <errno.h>
 #include <pthread.h>
 #include <fcntl.h>
@@ -12,7 +12,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-enum { RAM = 4 << 20 };
+#include "extent.h"
 
 static int check(int result, const char *name) {
     if (result < 0) {
@@ -46,6 +46,7 @@ struct processor {
     unsigned index;
     unsigned entries;
     int pause;
+    struct provider *provider;
 };
 
 static struct processor create_cpu(int kvm, int vm, void *ram, unsigned index) {
@@ -82,7 +83,7 @@ static struct processor create_cpu(int kvm, int vm, void *ram, unsigned index) {
         struct kvm_mp_state mp = {.mp_state = KVM_MP_STATE_RUNNABLE};
         call(cpu, KVM_SET_MP_STATE, &mp);
     }
-    return (struct processor){cpu, run, index, 0, ((uint64_t *)ram)[0x11f060 / 8] == index + 1};
+    return (struct processor){cpu, run, index, 0, ((uint64_t *)ram)[0x11f060 / 8] == index + 1, NULL};
 }
 
 static void *execute(void *arg) {
@@ -97,6 +98,15 @@ static void *execute(void *arg) {
             exit(2);
         // Only a --pause image can opt in. KVM completes OUT on reentry.
         if (usleep(30000)) exit(2);
+        call(p->cpu, KVM_RUN, 0);
+        ++p->entries;
+    }
+    struct kvm_run *exit_info = p->run;
+    while (exit_info->exit_reason == KVM_EXIT_IO && exit_info->io.port == 0xf6) {
+        if (exit_info->io.direction != KVM_EXIT_IO_OUT || exit_info->io.count != 1 ||
+            exit_info->io.size != 4 ||
+            !handle_extent(p->provider, *(uint32_t *)((char *)exit_info + exit_info->io.data_offset)))
+            exit(2);
         call(p->cpu, KVM_RUN, 0);
         ++p->entries;
     }
@@ -122,16 +132,20 @@ int main(int argc, char **argv) {
     if (call(kvm, KVM_GET_API_VERSION, 0) != KVM_API_VERSION) return 2;
     int vm = call(kvm, KVM_CREATE_VM, 0);
     call(vm, KVM_CREATE_IRQCHIP, 0);
+    struct provider provider = {.vm = vm};
+    unsigned initial = initial_size(&provider, ram);
+    if (!initial) return 2;
     struct kvm_userspace_memory_region region = {
-        .memory_size = RAM, .userspace_addr = (uintptr_t)ram,
+        .memory_size = initial, .userspace_addr = (uintptr_t)ram,
     };
     call(vm, KVM_SET_USER_MEMORY_REGION, &region);
     int dual = ((uint64_t *)ram)[0x11f048 / 8] != 0;
     struct processor first = create_cpu(kvm, vm, ram, 0);
+    first.provider = &provider;
     struct processor second = {0};
     pthread_t peer;
     if (dual) second = create_cpu(kvm, vm, ram, 1);
-    // Only the opt-in lock-owner probe has one intermediate exit.
+    // Only the opt-in lock-owner and memory-loan probes can reenter.
     // There is no loop servicing guest syscalls or faults.
     set_epoch(ram);
     struct stamp start = sample();
@@ -139,6 +153,7 @@ int main(int argc, char **argv) {
     execute(&first);
     if (dual && pthread_join(peer, NULL)) return 2;
     report(ram, start, sample());
+    report_extent(&provider);
     if (dual && !report_smp(ram, result_of(&second))) return 1;
     uint32_t result = result_of(&first);
     if ((result >> 8) == 0x4d3500) return (int)(result & 255);

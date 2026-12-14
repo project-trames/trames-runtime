@@ -10,7 +10,7 @@
     fprintf(stderr, "%s failed: %#lx\n", #expr, (unsigned long)hr); return 2; \
 } } while (0)
 
-enum { RAM = 4 << 20 };
+#include "extent.h"
 
 struct processor {
     WHV_PARTITION_HANDLE vm;
@@ -19,6 +19,7 @@ struct processor {
     HRESULT hr;
     unsigned entries;
     int pause;
+    struct provider *provider;
 };
 
 static int create_cpu(WHV_PARTITION_HANDLE vm, UINT32 index, int avx) {
@@ -63,16 +64,21 @@ static DWORD WINAPI execute(void *arg) {
     struct processor *p = arg;
     p->hr = WHvRunVirtualProcessor(p->vm, p->index, &p->stop, sizeof(p->stop));
     p->entries = 1;
-    if (p->pause && SUCCEEDED(p->hr)) {
-        // The pause probe emits exactly one two-byte OUT imm8, EAX.
+    while (SUCCEEDED(p->hr) && p->stop.ExitReason == WHvRunVpExitReasonX64IoPortAccess &&
+           (p->pause || p->stop.IoPortAccess.PortNumber == 0xf6)) {
+        // Both protocols use OUT imm8, EAX. Resume after the two-byte instruction.
         const WHV_X64_IO_PORT_ACCESS_CONTEXT *io = &p->stop.IoPortAccess;
-        if (p->stop.ExitReason != WHvRunVpExitReasonX64IoPortAccess ||
-            io->PortNumber != 0xf5 || !io->AccessInfo.IsWrite || io->AccessInfo.AccessSize != 4 ||
-            io->Rax != (0x4d355000u | p->index) || p->stop.VpContext.InstructionLength != 2) {
+        if (!io->AccessInfo.IsWrite || io->AccessInfo.AccessSize != 4 ||
+            p->stop.VpContext.InstructionLength != 2 ||
+            (p->pause ? io->PortNumber != 0xf5 || io->Rax != (0x4d355000u | p->index)
+                      : !handle_extent(p->provider, (UINT32)io->Rax))) {
             p->hr = E_FAIL;
             return 1;
         }
-        Sleep(30);
+        if (p->pause) {
+            Sleep(30);
+            p->pause = 0;
+        }
         WHV_REGISTER_NAME name = WHvX64RegisterRip;
         WHV_REGISTER_VALUE rip = {0};
         rip.Reg64 = p->stop.VpContext.Rip + 2;
@@ -136,7 +142,11 @@ int main(int argc, char **argv) {
                                   &tsc_hz, sizeof(tsc_hz), &bytes));
     if (bytes != sizeof(tsc_hz) || !tsc_hz) return 2;
     ((UINT64 *)ram)[0x11f038 / 8] = tsc_hz;
-    CHECK(WHvMapGpaRange(vm, ram, 0, RAM, WHvMapGpaRangeFlagRead |
+    struct provider provider = {0};
+    provider.vm = vm;
+    unsigned initial = initial_size(&provider, ram);
+    if (!initial) return 2;
+    CHECK(WHvMapGpaRange(vm, ram, 0, initial, WHvMapGpaRangeFlagRead |
                          WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute));
     struct processor cpus[2] = {0};
     for (UINT32 i = 0; i < count; ++i) {
@@ -145,6 +155,7 @@ int main(int argc, char **argv) {
         cpus[i].index = i;
         cpus[i].pause = ((UINT64 *)ram)[0x11f060 / 8] == i + 1;
     }
+    cpus[0].provider = &provider;
     HANDLE peer = NULL;
     set_epoch(ram);
     struct stamp start = sample();
@@ -158,6 +169,7 @@ int main(int argc, char **argv) {
         CloseHandle(peer);
     }
     report(ram, start, sample());
+    report_extent(&provider);
     for (UINT32 i = 0; i < count; ++i) {
         CHECK(cpus[i].hr);
         CHECK(WHvDeleteVirtualProcessor(vm, i));

@@ -291,7 +291,7 @@ fn rendezvous(remote: bool, base: u64, pages: usize) -> u64 {
     let message = if pages == 0 {
         u64::MAX
     } else {
-        assert!(base < end && end <= 0x400000);
+        assert!(base < end && end <= if cfg!(elastic) { 0x600000 } else { 0x400000 });
         (end << 32) | base
     };
     word.store(message, Release);

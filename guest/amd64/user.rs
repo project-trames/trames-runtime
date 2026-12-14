@@ -71,6 +71,19 @@ pub fn read(
     Ok(())
 }
 
+#[cfg(elastic)]
+pub fn prepare_output(mut address: u64, mut len: usize) -> bool {
+    while len != 0 {
+        let n = span(address, true).min(len);
+        if n == 0 {
+            return false;
+        }
+        address += n as u64;
+        len -= n;
+    }
+    true
+}
+
 pub fn write(mut address: u64, mut data: &[u8]) -> Result<(), u32> {
     while !data.is_empty() {
         let n = span(address, true).min(data.len());
