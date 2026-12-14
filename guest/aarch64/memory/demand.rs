@@ -365,6 +365,28 @@ impl Probe {
                 }
             }
             159 if a as u32 <= crate::process::MAX_GROUPS => self.input(b, a as u32 as u64 * 4)?,
+            118 => self.input(b, 4)?,
+            119 => self.input(c, 4)?,
+            121 => self.output(b, 4)?,
+            127 => self.output(b, 16)?,
+            274 => {
+                self.input(b, 4)?;
+                let mut bytes = [0; 4];
+                read(b, &mut bytes).map_err(|_| Stop::Invalid)?;
+                let size = u32::from_le_bytes(bytes) as u64;
+                if size == 0 || (48..=4096).contains(&size) {
+                    self.input(b, size.max(48))?;
+                } else {
+                    self.output(b, 4)?;
+                }
+            }
+            275 if (48..=4096).contains(&(c as u32)) => self.output(b, 48)?,
+            122 => self.input(c, u64::from((b as u32).min(8)))?,
+            123 if b as u32 >= 8 && b as u32 & 7 == 0 => self.output(c, 8)?,
+            168 => {
+                self.output(a, 4)?;
+                self.output(b, 4)?;
+            }
             160 => self.output(a, 390)?,
             279 if trames_kernel::files::memfd::validate_flags(b as u32).is_ok() => {
                 self.bounded_string(a, (trames_kernel::files::memfd::NAME_MAX + 1) as u64)?

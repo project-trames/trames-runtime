@@ -23,6 +23,25 @@ pub(crate) fn live(tid: u32) -> Result<usize, u32> {
         .ok_or(3)
 }
 
+// Only the dynamic single-CPU profile calls this. Snapshot identities
+// before borrowing any task policy or process-group metadata.
+pub(crate) fn visit(mut f: impl FnMut(u32, u32, &mut process::State)) {
+    let states = smp::lock(&QUEUE).as_ref().map(|run| run.queue.state);
+    let Some(states) = states else {
+        with_state(|s| f(active().tid, family::ids().0, s));
+        return;
+    };
+    for (id, (tid, status)) in states.into_iter().enumerate() {
+        if status == State::Empty {
+            continue;
+        }
+        let mut slot = SLOTS[id].0.borrow_mut();
+        let tgid = if slot.bank == 0 { 1 } else { tid };
+        if let Some(group) = family::group_of(tgid) {
+            f(tid, group, slot.state.get_or_insert_with(Default::default));
+        }
+    }
+}
 pub fn target<T>(tid: u32, f: impl FnOnce(&mut process::State) -> T) -> Result<T, u32> {
     let id = live(tid)?;
     let mut slot = SLOTS[id].0.borrow_mut();

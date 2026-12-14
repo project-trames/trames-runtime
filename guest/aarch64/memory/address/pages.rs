@@ -254,6 +254,7 @@ pub(crate) fn retire_files() {
     if owner_id() != bank() {
         return;
     }
+    sparse::retire();
     with_map(|m| {
         if m.files == 0 {
             m.private_pages = 0;
@@ -333,7 +334,7 @@ fn fill(i: usize, data: &[u8]) {
 }
 
 pub fn install(va: u64, rights: Permissions, data: PageData<'_>) {
-    assert!(contains(va) && va.is_multiple_of(PAGE_SIZE));
+    assert!(low(va) && va.is_multiple_of(PAGE_SIZE));
     let i = index(va);
     with_map(|m| {
         assert!(!m.mapped[i]);
@@ -384,7 +385,7 @@ pub(crate) fn has_cold() -> bool {
 // Inspect metadata only. Ordinary validation and COW promotion still
 // happen at the actual access, after any wait and bank switch.
 pub(crate) fn missing(at: u64, len: u64, access: Access) -> Option<(u64, Frame)> {
-    if len == 0 || !contains(at) {
+    if len == 0 || !low(at) {
         return None;
     }
     let last = at.saturating_add(len - 1).min(BASE + SIZE - 1);
@@ -405,7 +406,10 @@ pub(crate) fn missing(at: u64, len: u64, access: Access) -> Option<(u64, Frame)>
 }
 
 pub(crate) fn fault_signal(va: u64, access: Access) -> (u32, i32) {
-    if !contains(va) {
+    if sparse::contains(va) {
+        return sparse::fault_signal(va, access);
+    }
+    if !low(va) {
         // Stack and signal trampoline are mapped outside the arena.
         return (
             11,
@@ -431,6 +435,9 @@ pub(crate) fn fault_signal(va: u64, access: Access) -> (u32, i32) {
     })
 }
 pub(in crate::memory) fn admit(va: u64, access: Access) -> bool {
+    if sparse::contains(va) {
+        return sparse::admit(va, access);
+    }
     let i = index(va);
     with_map(|m| {
         let page = &mut m.pages[i];
@@ -597,8 +604,21 @@ impl Mapping {
         }
         let a = self.args;
         let req = self.req;
+        let anonymous = matches!(self.source, Source::Anonymous);
+        // Keep ordinary library alignment reservations near the low
+        // file window. ld.so overlays them with fixed PT_LOAD mappings.
+        let alignment = req.reservation && req.flags & 0x800 != 0;
+        if anonymous
+            && (sparse::contains(a[0]) || (!req.fixed && !alignment && req.len >= SIZE / 8))
+        {
+            return sparse::map(a, req);
+        }
         with_map(|m| {
-            let (range, rights) = window::placement::<Aarch64Abi>(&m.mapped, BASE, a, req, true)?;
+            let (range, rights) =
+                match window::placement::<Aarch64Abi>(&m.mapped, BASE, a, req, true) {
+                    Err(12) if anonymous && !req.fixed && !alignment => return sparse::map(a, req),
+                    other => other?,
+                };
             let first = range.start;
             let open = match &self.source {
                 Source::Volume(_, file, ..) | Source::Archive(_, file) => Some(file),
@@ -645,7 +665,10 @@ pub fn mapping(number: u32, a: [u64; 6]) -> Result<u64, u32> {
     let Some((addr, len, edit)) = mapping::edit::<Aarch64Abi>(number, a[0], a[1], a[2])? else {
         return Ok(0);
     };
-    if !contains(addr) || addr.checked_add(len).is_none_or(|end| end > BASE + SIZE) {
+    if sparse::contains(addr) {
+        return sparse::edit(addr, len, edit, number == 233 && a[2] != 4);
+    }
+    if !low(addr) || addr.checked_add(len).is_none_or(|end| end > BASE + SIZE) {
         return Err(if number == 233 { 12 } else { 22 });
     }
     let range = index(addr)..index(addr + len);

@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Exercise a larger VA span than the resident-frame budget in one boot.
+#include "arm_probe.h"
+
+#define G (1UL<<30)
+#define M (1UL<<20)
+#define P 4096UL
+#define map(at,len,prot,extra) six(222,at,len,prot,0x4022|(extra),-1,0)
+#define unmap(at,len) call(215,at,len,0)
+#define protect(at,len,prot) call(226,at,len,prot)
+#define discard(at,len) call(233,at,len,4)
+#define byte(at) (*(volatile unsigned char *)(at))
+#define fork() six(220,17,0,0,0,0,0)
+
+static int range(void){
+    long p=map(0,3*G,0,0);
+    check(p>0 && (word)p>=4*G);
+    long x=p+G-P;
+    check(call(179,x,0,0)==-14);
+    check(!protect(x,3*P,3));
+    check(!byte(x) && !byte(x+P) && !byte(x+2*P));
+    byte(x)=37; byte(x+P)=41; byte(x+2*P)=43;
+    check(!protect(x,P,0) && call(179,x,0,0)==-14);
+    check(!protect(x,P,1) && byte(x)==37 && call(179,x,0,0)==-14);
+    check(!discard(x+P,P) && !byte(x+P) && byte(x+2*P)==43);
+    check(map(x,P,3,0x100000)==-17 && byte(x)==37);
+    check(map(x,P,3,0x10)==x && !byte(x));
+    check(!unmap(x+P,P));
+    check(protect(x,3*P,3)==-12);
+    check(map(x+P,P,3,0x100000)==(long)(x+P) && !byte(x+P));
+    check(!call(179,x+P-8,0,0));
+    check(!unmap(p,3*G));
+    check(call(179,x,0,0)==-14);
+    return 0;
+}
+
+static int inherit(void){
+    long p=map(0,2*G,3,0);
+    check(p>0 && !byte(p) && !byte(p+G));
+    byte(p)=3; byte(p+G)=4;
+    check(!protect(p+G,P,0));
+    long id=fork();
+    check(id>=0);
+    if(!id){
+        check(!protect(p+G,P,3) && byte(p+G)==4 && byte(p)==3);
+        byte(p)=7; byte(p+G)=9;
+        check(!unmap(p,2*G));
+        return 0;
+    }
+    check(!later() && reap(id) && !protect(p+G,P,3));
+    check(byte(p)==3 && byte(p+G)==4);
+    check(!unmap(p,2*G));
+    id=fork();
+    check(id>=0);
+    if(!id){
+        check(map(p,P,3,0x100000)==p && !byte(p));
+        return 0;
+    }
+    check(reap(id));
+    return 0;
+}
+
+static int cycle(void){
+    long p=map(0,2*G,3,0);
+    check(p>0);
+    for(word i=0;i<2*G;i+=2*M) {
+        check(!byte(p+i));
+        byte(p+i)=i/(2*M)+1;
+    }
+    for(word i=0;i<2*G;i+=2*M)check(byte(p+i)==(unsigned char)(i/(2*M)+1));
+    check(!discard(p,2*G));
+    for(word i=0;i<2*G;i+=2*M)check(!byte(p+i));
+    check(!unmap(p,2*G));
+    return 0;
+}
+
+static int usage(void){
+    static word info[32];
+    check(!call(179,info,0,0));
+    word before=info[5];
+    long p=map(0,4*G,0,0);
+    check(p>0 && !protect(p,4*G,3));
+    for(int i=0;i<4;i++)check(!byte(p+i*G));
+    check(!call(179,info,0,0) && info[5]==before);
+    for(int i=0;i<4;i++)byte(p+i*G)=11;
+    check(!call(179,info,0,0) && info[5]+4*P==before);
+    check(!protect(p,4*G,0) && !call(179,info,0,0) && info[5]+4*P==before);
+    check(!unmap(p,4*G) && !call(179,info,0,0) && info[5]==before);
+    check(map(0,8*G+P,0,0)==-12);
+    check(map(12*G-P,2*P,3,0x10)==-12 && map(3*G,P,3,0x10)==-12);
+    return 0;
+}
+
+int main(int argc,char **argv,char **env){
+    check(argc==2);
+    switch(argv[1][0]){
+        case 'r':return range();
+        case 'i':return inherit();
+        case 'c':return cycle();
+        case 'u':return usage();
+        case 'e':{
+            check(map(6*G,2*G,3,0x100000)==6*G);
+            byte(6*G)=1;
+            char *next[]={"/bin/probe","verify",0};
+            call(221,next[0],next,env);
+            return 200;
+        }
+        case 'v':{
+            check(map(6*G,2*G,3,0x100000)==6*G && !byte(6*G));
+            return 0;
+        }
+    }
+    return 1;
+}

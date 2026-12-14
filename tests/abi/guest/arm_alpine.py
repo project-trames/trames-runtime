@@ -123,7 +123,7 @@ def bundle(image, volume, argv, stdin, environ=ENV):
 
 
 def run(runner, path, ram, expected, code, store=None, control='--store', process=False, directory=None, reads=None,
-        terminal=None, power=None):
+        terminal=None, power=None, expected_missing=()):
     path.write_bytes(ram)
     mode = ['--exec'] if store is None else [control, *store]
     if terminal is None:
@@ -145,7 +145,7 @@ def run(runner, path, ram, expected, code, store=None, control='--store', proces
         if f'\nPOWER {pid} {cad} {command.hex()}\n' not in out:
             raise ValueError(f'unexpected power report {out}')
     if ((status, output) != (code, expected) or not 0 < stack < 65536
-            or missing):
+            or missing != set(expected_missing)):
         raise ValueError(f'unexpected result {result}')
     if store is not None:
         count, service = map(int, re.search(r'^STORE (.*)$', out, re.M)[1].split())

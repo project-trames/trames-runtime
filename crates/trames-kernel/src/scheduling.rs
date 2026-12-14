@@ -8,14 +8,39 @@ pub use crate::placement::{assign_cpus, FAIR_QUANTUM_NS};
 mod input;
 pub use input::{FairAttr, Import, Input};
 
-#[cfg(feature = "hosted")]
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Authority {
+pub struct Authority {
     pub uid: u32,
     pub euid: u32,
     pub permitted: u64,
     pub privileged: bool,
 }
+impl Authority {
+    pub fn check_owner(self, target: Self) -> Result<bool, u32> {
+        if !self.privileged
+            && ((self.euid != target.uid && self.euid != target.euid)
+                || target.permitted & !self.permitted != 0)
+        {
+            return Err(1);
+        }
+        Ok(self.privileged)
+    }
+}
+
+/// Import has already zero-extended a short mask and truncated its tail.
+pub fn affinity(bytes: [u8; 8], cpus: usize, allowed: u64) -> Result<u64, u32> {
+    let valid = if cpus >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << cpus) - 1
+    };
+    let mask = u64::from_le_bytes(bytes) & valid;
+    if mask & allowed == 0 {
+        return Err(22);
+    }
+    Ok(mask)
+}
+
 /// The original task's scheduling attributes, shared by its CPU job and owner.
 /// Single-field guest updates use relaxed atomics; there is no host priority change.
 pub struct Policy {
@@ -47,7 +72,7 @@ impl Policy {
     pub fn replace_affinity(&self, mask: u64) -> bool {
         self.affinity.swap(mask, Ordering::Relaxed) != mask
     }
-    pub(crate) fn cpu(&self) -> (u32, i32) {
+    pub fn cpu(&self) -> (u32, i32) {
         let value = self.cpu.load(Ordering::Relaxed);
         ((value >> 32) as u32, value as i32)
     }
@@ -68,7 +93,7 @@ impl Policy {
     pub fn policy(&self) -> u32 {
         self.cpu().0 & !RESET_ON_FORK
     }
-    pub(crate) fn io_priority(&self, effective: bool) -> u32 {
+    pub fn io_priority(&self, effective: bool) -> u32 {
         let priority = self.io.load(Ordering::Relaxed);
         if priority == NO_IO_CONTEXT {
             return 0;
@@ -80,7 +105,7 @@ impl Policy {
         }
         priority
     }
-    pub(crate) fn set_io_priority(&self, priority: u32) {
+    pub fn set_io_priority(&self, priority: u32) {
         self.io.store(priority, Ordering::Relaxed);
     }
     pub fn timer_slack(&self) -> u64 {
@@ -157,6 +182,70 @@ impl Attributes {
 
 pub(crate) const RESET_ON_FORK: u32 = 0x4000_0000;
 const NO_IO_CONTEXT: u32 = u32::MAX;
+
+pub fn priority_bound(number: u32, policy: u32) -> Result<u64, u32> {
+    match policy {
+        1 | 2 => Ok(if number == 125 { 99 } else { 1 }),
+        0 | 3 | 5 | 6 | 7 => Ok(0),
+        _ => Err(22),
+    }
+}
+
+impl FairAttr {
+    pub fn parameter(number: u32, policy: u32, priority: i32) -> Self {
+        let requested = (number == 119).then_some(policy);
+        Self {
+            policy: requested.map(|p| p & !RESET_ON_FORK),
+            reset: requested.map(|p| p & RESET_ON_FORK != 0),
+            nice: None,
+            priority: priority as u32,
+        }
+    }
+    pub fn apply_to(
+        &self,
+        caller: Authority,
+        owner: Authority,
+        target: &Policy,
+        limit: u64,
+    ) -> Result<u64, u32> {
+        match self.policy {
+            Some(1 | 2) if (1..=99).contains(&self.priority) => return Err(95),
+            // SCHED_EXT without an installed extension runs as a fair task.
+            Some(0 | 3 | 5 | 7) | None if self.priority == 0 => {}
+            _ => return Err(22),
+        }
+        let privileged = caller.check_owner(owner)?;
+        let ok = target.update_cpu(|old, old_nice| {
+            let old_policy = old & !RESET_ON_FORK;
+            let policy = self.policy.unwrap_or(old_policy);
+            let nice = self.nice.unwrap_or(old_nice);
+            let reset = self.reset.unwrap_or(old & RESET_ON_FORK != 0);
+            if !privileged
+                && ((!reset && old & RESET_ON_FORK != 0)
+                    || (nice < old_nice && (20 - nice) as u64 > limit)
+                    || (old_policy == 5 && policy != 5 && (20 - old_nice) as u64 > limit))
+            {
+                return None;
+            }
+            Some((policy | if reset { RESET_ON_FORK } else { 0 }, nice))
+        });
+        if ok {
+            Ok(0)
+        } else {
+            Err(1)
+        }
+    }
+
+    pub fn encode(target: &Policy) -> [u8; Self::SIZE as usize] {
+        let (policy, nice) = target.cpu();
+        let mut bytes = [0; Self::SIZE as usize];
+        bytes[..4].copy_from_slice(&Self::SIZE.to_le_bytes());
+        bytes[4..8].copy_from_slice(&(policy & !RESET_ON_FORK).to_le_bytes());
+        bytes[8..16].copy_from_slice(&u64::from(policy & RESET_ON_FORK != 0).to_le_bytes());
+        bytes[16..20].copy_from_slice(&nice.to_le_bytes());
+        bytes
+    }
+}
 
 pub fn call(number: u32) -> bool {
     matches!(number, 30 | 31 | 118..=123 | 125..=127 | 140 | 141 | 274 | 275)

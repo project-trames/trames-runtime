@@ -195,6 +195,10 @@ pub fn memory_deadline(due: u64) {
 }
 
 pub fn competing() {
+    competing_for(FAIR_QUANTUM_NS)
+}
+
+pub fn competing_for(ns: u64) {
     if cores() == 0 {
         return;
     }
@@ -204,7 +208,11 @@ pub fn competing() {
         return;
     }
     // SAFETY: constant after local GIC initialization.
-    let quantum = unsafe { report(0).read() };
+    let quantum = if ns == FAIR_QUANTUM_NS {
+        unsafe { report(0).read() }
+    } else {
+        (hz() * ns).div_ceil(1_000_000_000)
+    };
     CLOCK[cpu].slice.store(ticks() + quantum, Relaxed);
     program(cpu);
     record(2);

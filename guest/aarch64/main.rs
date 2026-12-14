@@ -234,6 +234,9 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
             Ok(Some(value)) => Ok(value),
             Err(code) => Err(code),
         },
+        n if exec::enabled() && (trames_kernel::scheduling::call(n) || n == 168) => {
+            process::placement(n, args)
+        }
         124 => {
             frame.x[0] = 0;
             return Action::Yield;

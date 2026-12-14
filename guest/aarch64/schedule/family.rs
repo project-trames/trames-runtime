@@ -399,6 +399,9 @@ impl Family {
                 .any(|c| c.record.group == group && session.is_none_or(|s| s == c.session))
     }
 }
+pub(super) fn group_of(tgid: u32) -> Option<u32> {
+    FAMILY.0.borrow().ids(tgid).map(|ids| ids.0)
+}
 pub fn ids() -> (u32, u32) {
     FAMILY.0.borrow().ids(current().tgid).unwrap()
 }

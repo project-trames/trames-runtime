@@ -20,7 +20,7 @@ fn soft() -> u64 {
 const FIXED: FixedLimits = FixedLimits {
     stack: memory::STACK_SIZE as u64,
     tasks: schedule::TASKS as u64,
-    address_space: crate::exec::SIZE,
+    address_space: memory::ADDRESS_BYTES,
 };
 
 impl State {

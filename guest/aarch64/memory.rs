@@ -39,7 +39,9 @@ struct Space {
 }
 mod address;
 mod demand;
-pub(crate) use address::{archive_window, has_cold, has_shared_writer, usage, FileFrame};
+pub(crate) use address::{
+    archive_window, has_cold, has_shared_writer, usage, FileFrame, ADDRESS_BYTES,
+};
 pub(crate) fn cold_buffer(at: u64, len: usize, write: bool) -> Option<FileFrame> {
     let access = if write { Access::Write } else { Access::Read };
     address::missing(at, len as u64, access).map(|(_, source)| source)
@@ -242,7 +244,7 @@ pub fn fault_signal(va: u64, esr: u64) -> (u32, i32) {
 }
 pub fn fault(va: u64, esr: u64) -> bool {
     let access = fault_access(esr);
-    if !matches!(esr & 63, 7 | 15) {
+    if !matches!(esr & 63, 7 | 15) && !(esr & 63 == 6 && crate::exec::enabled()) {
         return false;
     }
     if crate::exec::enabled() {

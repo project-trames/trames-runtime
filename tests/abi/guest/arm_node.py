@@ -17,9 +17,14 @@ LIBS = (LD, 'libc.so.6', 'libm.so.6', 'libgcc_s.so.1', 'libstdc++.so.6',
 CASES = {
     'version': (['--version'], b'v24.21.0\n'),
     'javascript': (['-p', "process.arch+' '+(6*7)"], b'arm64 42\n'),
+    'compute': (['-e', "function sum(n){let s=0;for(let i=0;i<n;i++)s+=i;return s}"
+                   "let s=0;for(let j=0;j<5000;j++)s+=sum(1000);console.log(s)"], b'2497500000\n'),
     'event-loop': (['-e', "setTimeout(()=>console.log('tick'),1)"], b'tick\n'),
     'worker': (['-e', "require('fs').stat('/tmp',(e,b)=>{if(e)throw e;console.log(b.isDirectory())})"],
                b'true\n'),
+    'thread': (['-e', "const {Worker}=require('worker_threads');"
+                "const w=new Worker(\"require('worker_threads').parentPort.postMessage(42)\",{eval:true});"
+                "w.on('message',m=>console.log(m))"], b'42\n'),
 }
 
 
@@ -44,7 +49,7 @@ def main():
     print('archive', len(volume), flush=True)
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
-        cases = args.case or ['version']
+        cases = args.case or CASES
         if args.native:
             path = folder / 'node'
             path.write_bytes(node)
@@ -61,9 +66,12 @@ def main():
             for name in cases:
                 argv, expected = CASES[name]
                 ram = bundle(image, volume, ['/usr/bin/node', *argv], b'')
+                # libuv probes io_uring_setup and falls back to epoll.
+                # Require the exact probe result, including an empty set for --version.
+                missing = () if name == 'version' else (425,)
                 try:
                     result = run(args.runner, folder / 'boot.ram', ram, expected, 0x4d350000,
-                                 (folder / 'disk', '8192'))
+                                 (folder / 'disk', '8192'), expected_missing=missing)
                 except ValueError as error:
                     # Keep a failed V8 startup visible without dumping a hex stack trace.
                     report = error.args[0]
@@ -72,7 +80,7 @@ def main():
                             m[1]).decode(errors='replace'), report.stdout, flags=re.M)
                         raise RuntimeError(f'{name} failed ({report.returncode})\n{out}') from None
                     raise
-                print('guest', name, expected, *result, flush=True)
+                print('guest', name, expected, *result, 'ENOSYS', *missing, flush=True)
 
 
 if __name__ == '__main__':

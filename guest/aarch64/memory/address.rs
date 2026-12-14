@@ -11,6 +11,8 @@ use core::{
 
 mod backing;
 mod pages;
+mod sparse;
+pub(crate) const ADDRESS_BYTES: u64 = SIZE + sparse::SIZE;
 pub(crate) use backing::{changed, Frame as FileFrame};
 pub(super) use pages::admit;
 pub(crate) use pages::fault_signal;
@@ -34,10 +36,10 @@ const EXTENDED_END: u64 = 510 << 20;
 pub(crate) fn usage() -> (usize, usize, usize) {
     let (files, held) = backing::usage();
     let (heap, used) = crate::arena::usage();
-    let private = pages::private_bytes();
+    let private = pages::private_bytes() + sparse::private_bytes();
     // Only reusable frame and heap grants. Exclude archive, tables,
     // reserved stacks and exec staging, none of which can satisfy faults.
-    let total = BANKS * SIZE as usize + files + heap;
+    let total = BANKS * (SIZE as usize + sparse::CAPACITY) + files + heap;
     (total, total - private - held - used, private)
 }
 fn extended_heap() -> bool {
@@ -48,7 +50,9 @@ pub(crate) fn archive_window() -> core::ops::Range<usize> {
     // SAFETY: immutable supervisor launch record. Reject old layouts
     // before publishing any of the new supervisor or user translations.
     let bytes = unsafe { (0x11f0b8 as *const usize).read() };
-    if !extended_heap()
+    let grant = unsafe { (0x11f0c0 as *const u64).read() };
+    if grant != sparse::GRANT
+        || !extended_heap()
         || scratch_enabled() != backing::enabled()
         || !(10 << 20..=128 << 20).contains(&bytes)
         || !bytes.is_multiple_of(BLOCK as usize)
@@ -103,8 +107,8 @@ pub(super) fn init() {
         for addr in archive_window().step_by(BLOCK as usize) {
             directory(addr as u64).write_volatile(addr as u64 | PXN | UXN | 0x781);
         }
-        for addr in [FIRST, EXEC] {
-            if addr == FIRST || scratch_enabled() {
+        for addr in [FIRST, EXEC, sparse::GRANT] {
+            if addr != EXEC || scratch_enabled() {
                 let l1 = (0x2000 + (addr >> 30) * 8) as *mut u64;
                 l1.write_volatile(addr | PXN | UXN | 0x701);
             }
@@ -137,6 +141,9 @@ pub fn bank() -> usize {
     ACTIVE.load(Relaxed)
 }
 pub(super) fn contains(va: u64) -> bool {
+    low(va) || sparse::contains(va)
+}
+fn low(va: u64) -> bool {
     (BASE..BASE + SIZE).contains(&va)
 }
 fn directory(va: u64) -> *mut u64 {
@@ -146,6 +153,9 @@ fn table(id: usize) -> *mut u64 {
     (TABLES + id as u64 * ENTRIES as u64 * 8) as *mut u64
 }
 pub(super) fn entry(va: u64) -> *mut u64 {
+    if sparse::contains(va) {
+        return sparse::entry(va);
+    }
     table(owner_id()).wrapping_add(((va - BASE) / PAGE_SIZE) as usize)
 }
 fn stack(id: usize) -> u64 {
@@ -171,10 +181,12 @@ pub fn fork(id: usize) {
         core::ptr::copy_nonoverlapping(STACK as *const u8, stack(id) as *mut u8, STACK_SIZE);
     }
     pages::fork(id);
+    sparse::fork(id);
     sync_code();
 }
 
 unsafe fn install_tables(id: usize) {
+    sparse::switch(Some(id));
     for offset in (0..SIZE).step_by(BLOCK as usize) {
         // SAFETY: boot or detach left each of these entries invalid.
         unsafe {
@@ -185,6 +197,7 @@ unsafe fn install_tables(id: usize) {
 }
 
 fn detach() {
+    sparse::switch(None);
     // SAFETY: EL1 owns all tables. Retire stale user and stack aliases
     // before changing bank or recycling any backing storage.
     unsafe {
@@ -229,6 +242,7 @@ pub fn replace(heap: u64) {
     detach();
     OWNER.store(id, Relaxed);
     pages::reset(heap);
+    sparse::reset(id);
     attach(id);
     // SAFETY: the new image owns all stack pages.
     unsafe { (STACK as *mut u8).write_bytes(0, STACK_SIZE) }

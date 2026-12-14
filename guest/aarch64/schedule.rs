@@ -19,7 +19,7 @@ use trames_kernel::{
 
 pub mod family;
 mod registration;
-pub(crate) use registration::live;
+pub(crate) use registration::{live, visit};
 pub use registration::{release_robust, robust, target};
 #[path = "../common/queue.rs"]
 mod queue;
@@ -867,7 +867,17 @@ fn select(
                 smp::notify();
             }
             if compete {
-                irq::competing();
+                // The selected slot is ours and the queue guard is gone.
+                // The outgoing task remains ACTIVE until restore_task.
+                if super::exec::enabled() {
+                    let ns = SLOTS[task.slot].0.borrow().state.as_ref().map_or(
+                        trames_kernel::scheduling::FAIR_QUANTUM_NS,
+                        super::process::State::slice_ns,
+                    );
+                    irq::competing_for(ns);
+                } else {
+                    irq::competing();
+                }
             }
             break (task, result);
         }

@@ -3,6 +3,8 @@
 //! Threads share dispositions. Task state follows the saved thread slot.
 use super::{memory, schedule, smp};
 use core::convert::Infallible;
+mod scheduling;
+pub use scheduling::placement;
 mod credentials;
 pub(crate) mod keys;
 pub use credentials::{credential, group_count, inspect, ExecIdentity, MAX_GROUPS};
@@ -122,6 +124,7 @@ pub struct State {
     // The boot heap is single-CPU. Static SMP profiles keep this
     // absent until a per-CPU allocator can own credential lifetimes.
     name: Name,
+    scheduling: trames_kernel::scheduling::Policy,
     ids: Option<Identity<Initial>>,
     keys: Option<keys::Selection>,
     dump: credentials::Dump,
@@ -138,7 +141,10 @@ impl State {
     }
     pub fn child(&mut self, share_vm: bool) -> Self {
         // CLONE_VM threads inherit the mask but not the alternate stack.
+        let scheduling = trames_kernel::scheduling::Policy::default();
+        scheduling.inherit(&self.scheduling);
         Self {
+            scheduling,
             name: self.name,
             keys: self.keys.as_ref().map(|k| k.fork()),
             ids: self.ids.as_ref().map(|parent| {

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Source/owner scheduling ABI over original task identities and attributes.
 use super::*;
-use crate::scheduling::{FairAttr, RESET_ON_FORK};
+use crate::scheduling::FairAttr;
+#[cfg(test)]
+use crate::scheduling::RESET_ON_FORK;
 #[path = "io_scheduling_call.rs"]
 mod retained;
 pub use retained::Call;
@@ -210,15 +212,11 @@ impl IoRoutes {
             {
                 return Err(Errno(14));
             }
-            FairAttr::write(&target, memory, a[1]);
+            memory.record(a[1], &FairAttr::encode(&target.scheduling));
             return Ok(0);
         }
         if matches!(number, 125 | 126) {
-            return match a[0] as u32 {
-                1 | 2 => Ok(if number == 125 { 99 } else { 1 }),
-                0 | 3 | 5 | 6 => Ok(0),
-                _ => Err(Errno(22)),
-            };
+            return crate::scheduling::priority_bound(number, a[0] as u32).map_err(Errno);
         }
         if number == 127 {
             // Only the existing OTHER/BATCH/IDLE policies can be installed.
@@ -268,13 +266,7 @@ impl IoRoutes {
                 let retained::Input::Priority(priority) = input else {
                     unreachable!("accepted sched_param");
                 };
-                let requested = (number == 119).then_some(a[1] as u32);
-                let attr = FairAttr {
-                    policy: requested.map(|p| p & !RESET_ON_FORK),
-                    reset: requested.map(|p| p & RESET_ON_FORK != 0),
-                    nice: None,
-                    priority: priority as u32,
-                };
+                let attr = FairAttr::parameter(number, a[1] as u32, priority);
                 attr.apply(source, &target)
             }
             120 => Ok(target.scheduling.cpu().0 as u64),
@@ -286,18 +278,8 @@ impl IoRoutes {
                 let retained::Input::Affinity(bytes) = input else {
                     unreachable!("accepted cpu mask");
                 };
-                let valid = if cpus >= 64 {
-                    u64::MAX
-                } else {
-                    (1u64 << cpus) - 1
-                };
-                let mask = u64::from_le_bytes(bytes) & valid;
-                if mask & target.cpuset() == 0 {
-                    return Err(Errno(22));
-                }
-                if mask == 0 {
-                    return Err(Errno(22));
-                }
+                let mask =
+                    crate::scheduling::affinity(bytes, cpus, target.cpuset()).map_err(Errno)?;
                 *migration = target.lifecycle().affinity(&target, mask);
                 Ok(0)
             }
@@ -311,58 +293,26 @@ impl IoRoutes {
 }
 
 fn check_scheduler_owner(source: &IoTask, target: &IoTask) -> Result<bool, Errno> {
-    let caller = source.scheduling.authority();
-    let auth = target.scheduling.authority();
-    if !caller.privileged
-        && ((caller.euid != auth.uid && caller.euid != auth.euid)
-            || auth.permitted & !caller.permitted != 0)
-    {
-        return Err(Errno(1));
-    }
-    Ok(caller.privileged)
+    source
+        .scheduling
+        .authority()
+        .check_owner(target.scheduling.authority())
+        .map_err(Errno)
 }
 
 impl FairAttr {
     fn apply(&self, source: &IoTask, target: &IoTask) -> Result<u64, Errno> {
-        match self.policy {
-            Some(1 | 2) if (1..=99).contains(&self.priority) => return Err(Errno(95)),
-            Some(0 | 3 | 5) | None if self.priority == 0 => {}
-            _ => return Err(Errno(22)),
-        }
-        let privileged = check_scheduler_owner(source, target)?;
         let limit = target
             .proc_limits
             .get()
             .map_or(0, |limits| limits.get(13).0);
-        let ok = target.scheduling.update_cpu(|old, old_nice| {
-            let old_policy = old & !RESET_ON_FORK;
-            let policy = self.policy.unwrap_or(old_policy);
-            let nice = self.nice.unwrap_or(old_nice);
-            let reset = self.reset.unwrap_or(old & RESET_ON_FORK != 0);
-            if !privileged
-                && ((!reset && old & RESET_ON_FORK != 0)
-                    || (nice < old_nice && (20 - nice) as u64 > limit)
-                    || (old_policy == 5 && policy != 5 && (20 - old_nice) as u64 > limit))
-            {
-                return None;
-            }
-            Some((policy | if reset { RESET_ON_FORK } else { 0 }, nice))
-        });
-        if ok {
-            Ok(0)
-        } else {
-            Err(Errno(1))
-        }
-    }
-
-    fn write(target: &IoTask, memory: &mut Output, addr: u64) {
-        let (policy, nice) = target.scheduling.cpu();
-        let mut bytes = [0; Self::SIZE as usize];
-        bytes[..4].copy_from_slice(&Self::SIZE.to_le_bytes());
-        bytes[4..8].copy_from_slice(&(policy & !RESET_ON_FORK).to_le_bytes());
-        bytes[8..16].copy_from_slice(&u64::from(policy & RESET_ON_FORK != 0).to_le_bytes());
-        bytes[16..20].copy_from_slice(&nice.to_le_bytes());
-        memory.record(addr, &bytes);
+        self.apply_to(
+            source.scheduling.authority(),
+            target.scheduling.authority(),
+            &target.scheduling,
+            limit,
+        )
+        .map_err(Errno)
     }
 }
 
@@ -530,6 +480,7 @@ mod tests {
             (3, 0, 0),
             (5, 0, 0),
             (6, 0, 0),
+            (7, 0, 0),
         ] {
             assert_eq!(call(125, [policy, 0, 0, 0, 0, 0], &mut memory), Ok(max));
             assert_eq!(call(126, [policy, 0, 0, 0, 0, 0], &mut memory), Ok(min));

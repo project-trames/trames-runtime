@@ -58,11 +58,16 @@ enum { CHILD_BASE = 400 << 20, CHILD_BYTES = 110 << 20,
        // Sparse anonymous backing. One 256 MiB range per process.
        USER_BASE = 1 << 30, USER_BYTES = 1 << 30,
        EXEC_BASE = 2u << 30, EXEC_BYTES = USER_BYTES,
+       // Anonymous sparse mappings. EL1 owns the ranges, translation
+       // tables and resident frame allocation within this grant.
+       SPARSE_BASE = 3u << 30, SPARSE_BYTES = USER_BYTES,
        // Sparse data for Guest-owned clean file pages. The first 2 MiB
        // holds EL1 metadata and is never exposed through an EL0 PTE.
        FILE_BASE = 896 << 20, FILE_BYTES = 128 << 20 };
 _Static_assert(VOLUME + MAX_VOLUME <= CHILD_BASE && CHILD_BASE + CHILD_BYTES <= FILE_BASE &&
-               FILE_BASE + FILE_BYTES <= USER_BASE && (uint64_t)USER_BASE + USER_BYTES <= EXEC_BASE,
+               FILE_BASE + FILE_BYTES <= USER_BASE && (uint64_t)USER_BASE + USER_BYTES <= EXEC_BASE &&
+               (uint64_t)EXEC_BASE + EXEC_BYTES <= SPARSE_BASE &&
+               (uint64_t)SPARSE_BASE + SPARSE_BYTES <= (UINT64_C(1) << 32),
                "overlapping Guest grants");
 static bool exec_scratch;
 static size_t ram_size = RAM;
@@ -258,6 +263,8 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
                         HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
         CHECK(hv_vm_map(ram + RAM + volume_bytes + CHILD_BYTES, USER_BASE, USER_BYTES,
                         HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+        CHECK(hv_vm_map(ram + RAM + volume_bytes + CHILD_BYTES + USER_BYTES,
+                        SPARSE_BASE, SPARSE_BYTES, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
         if (exec_scratch) {
             CHECK(hv_vm_map(ram + ram_size - FILE_BYTES - EXEC_BYTES, EXEC_BASE, EXEC_BYTES,
                             HV_MEMORY_READ | HV_MEMORY_WRITE));
@@ -401,6 +408,11 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
             .userspace_addr = (uintptr_t)(ram + RAM + volume_bytes + CHILD_BYTES),
         };
         CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
+        region = (struct kvm_userspace_memory_region){
+            .slot = 6, .guest_phys_addr = SPARSE_BASE, .memory_size = SPARSE_BYTES,
+            .userspace_addr = (uintptr_t)(ram + RAM + volume_bytes + CHILD_BYTES + USER_BYTES),
+        };
+        CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
         if (exec_scratch) {
             region = (struct kvm_userspace_memory_region){
                 .slot = 4, .guest_phys_addr = EXEC_BASE, .memory_size = EXEC_BYTES,
@@ -515,7 +527,7 @@ int main(int argc, char **argv) {
             st.st_size > RAM + MAX_VOLUME || st.st_size % BLOCK_BYTES) return 2;
         volume_bytes = (size_t)st.st_size - RAM;
     }
-    if (launch) ram_size = RAM + volume_bytes + CHILD_BYTES + USER_BYTES;
+    if (launch) ram_size = RAM + volume_bytes + CHILD_BYTES + USER_BYTES + SPARSE_BYTES;
     if (exec_scratch) ram_size += EXEC_BYTES + FILE_BYTES;
     size_t image_size = launch ? RAM + volume_bytes : RAM;
     unsigned char *ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE,
@@ -530,6 +542,7 @@ int main(int argc, char **argv) {
         *(uint64_t *)(ram + 0x11f0a8) = exec_scratch ? FILE_BASE : 0;
         *(uint64_t *)(ram + 0x11f0b0) = CHILD_BASE + CHILD_BYTES;
         *(uint64_t *)(ram + 0x11f0b8) = volume_bytes;
+        *(uint64_t *)(ram + 0x11f0c0) = SPARSE_BASE;
         if (!tty && getenv("TRAMES_GUEST_TIMEOUT_REPORT")) {
             atomic_store_explicit(&diagnostic, ram, memory_order_relaxed);
             if (signal(SIGALRM, timed_out) == SIG_ERR) return 2;
