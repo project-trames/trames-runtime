@@ -153,10 +153,10 @@ fn execute_user<C: Cpu>(
                 snapshot.io_signals.lifecycle().request_exit(31);
                 break 'entry None;
             }
-            let shared = crate::profile::number(&work.cpu);
-            if matches!(shared, 63..=71 | 285..=287) {
-                io_entry = Some((shared, crate::profile::arguments(&work.cpu)[3]));
-            }
+            io_entry =
+                trames_kernel::usage::IoEntry::capture(crate::profile::number(&work.cpu), || {
+                    crate::profile::argument(&work.cpu, 3)
+                });
         }
         if let Some(wait) = restart_wait {
             // A real Linux restart entry passed the same seccomp dispatcher.
@@ -2014,13 +2014,11 @@ fn execute_user<C: Cpu>(
     // Only a terminal, admitted syscall returns here with a result. A retained
     // call owns its accounting until completion, including across CPU custody.
     if outcome.is_none() && syscalls != 0 {
-        if let Some((number, position)) = io_entry {
-            work.syscalls
-                .as_ref()
-                .unwrap()
-                .io_signals
-                .io
-                .complete_return(number, position, work.cpu.syscall_result());
+        if let Some(entry) = io_entry {
+            entry.complete_return(
+                &work.syscalls.as_ref().unwrap().io_signals.io,
+                work.cpu.syscall_result(),
+            );
         }
     }
     Step {

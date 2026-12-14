@@ -500,7 +500,7 @@ impl<C: Cpu> Lifecycle<C> {
                         p.memory.owner_mut(),
                         &mut output,
                     );
-                    Ok(job.work.cpu.syscall_result())
+                    Errno::decode_return(job.work.cpu.syscall_result())
                 }
             }
         };
@@ -783,6 +783,7 @@ mod tests {
                     continue;
                 }
                 let expected = p.cpu.x(0);
+                let expected_io = p.signals.io.io.snapshot().text();
                 let mut k = fixture(number, args);
                 // times() returns elapsed USER_HZ ticks, not a stable ABI value.
                 // Give both paths the same origin and bracket the later read.
@@ -850,6 +851,11 @@ mod tests {
                         "syscall={number} args={args:?}"
                     );
                 }
+                assert_eq!(
+                    p.signals.io.io.snapshot().text(),
+                    expected_io,
+                    "I/O accounting for syscall={number} args={args:?}"
+                );
                 drop(p);
                 epoch.park(job, None);
                 epoch.stop();

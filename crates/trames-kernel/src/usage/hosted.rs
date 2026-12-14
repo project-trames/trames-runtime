@@ -1,17 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! ARM64 Linux resource usage from the guest execution clock and resident mm.
-use super::{ticks, times_bytes, Scope, TaskIo, Usage};
+use super::{ticks, times_bytes, Scope, Usage};
 use crate::{children::Children, signal::IoTask};
 use std::time::Duration;
 use trames_memory::CpuMemory;
 use trames_vfs::Errno;
 
-impl TaskIo {
-    #[inline]
-    pub fn complete(&self, number: u32, position: u64, result: Result<u64, Errno>) {
-        self.charge(number, position, result.map_err(|e| e.0))
-    }
-}
 impl Usage {
     pub fn write(self, memory: &mut impl CpuMemory, address: u64) -> Result<(), Errno> {
         crate::user_copy::write_bytes(memory, address, &self.encode()).map_err(|_| Errno(14))

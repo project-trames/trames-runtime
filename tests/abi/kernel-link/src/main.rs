@@ -101,6 +101,7 @@ pub extern "C" fn kernel_probe() -> u32 {
 
 fn transaction() -> Result<(), u32> {
     syscall_policy()?;
+    io_completion()?;
     let tid = Ids::default().allocate().ok_or(10u32)?;
     let mut files = Table::default();
     let reservation = files.reserve::<2>(black_box(64))?;
@@ -708,6 +709,26 @@ impl trames_kernel::futex::queue::Platform for BootCpu {
     type Target = u32;
     type TicketLock<T> = <Local as trames_kernel::sync::ShortLocks>::Gate<T>;
     type Mutex<T> = Gate<T>;
+}
+
+fn io_completion() -> Result<(), u32> {
+    use trames_kernel::{
+        files::Errno,
+        usage::{IoEntry, TaskIo},
+    };
+    let task = TaskIo::default();
+    let before = arena::remaining();
+    let transfer = IoEntry::capture(black_box(285), || unreachable!()).unwrap();
+    transfer.complete_return(&task, black_box((-14i64) as u64));
+    task.complete(64, 0, Err(Errno(9)));
+    task.complete_return(286, u64::MAX, black_box(9));
+    task.complete(71, 0, Ok(4));
+    let usage = task.snapshot();
+    if before != arena::remaining() || usage.text() != b"rchar: 13\nwchar: 4\nsyscr: 2\nsyscw: 1\n"
+    {
+        return Err(198);
+    }
+    Ok(())
 }
 
 fn syscall_policy() -> Result<(), u32> {

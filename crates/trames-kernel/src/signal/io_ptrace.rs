@@ -205,7 +205,7 @@ impl TraceStop {
                 bytes[0] = 2;
                 let value = cpu.syscall_result();
                 bytes[24..32].copy_from_slice(&value.to_le_bytes());
-                bytes[32] = u8::from((-4095..0).contains(&(value as i64)));
+                bytes[32] = u8::from(Errno::decode_return(value).is_err());
                 33
             }
             _ => 24,

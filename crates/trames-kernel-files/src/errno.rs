@@ -12,6 +12,17 @@ impl fmt::Display for Errno {
 }
 impl core::error::Error for Errno {}
 impl Errno {
+    /// Decode the 64-bit Linux syscall result register. Negative values
+    /// outside the reserved errno range are successful return values.
+    #[inline]
+    pub const fn decode_return(raw: u64) -> Result<u64, Self> {
+        if raw >= (-4095i64) as u64 {
+            Err(Self(raw.wrapping_neg() as u32))
+        } else {
+            Ok(raw)
+        }
+    }
+
     pub fn open(error: open::Error) -> Self {
         Self(match error {
             open::Error::NotFound => 2,
