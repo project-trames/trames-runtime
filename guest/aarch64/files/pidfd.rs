@@ -61,6 +61,7 @@ pub fn wait(fd: u32) -> Result<(u32, WaitKey, bool), u32> {
 // There is no switch or sibling access between selection and insertion.
 // The child copies the parent table before the new slot is published.
 pub fn available() -> Result<u32, u32> {
+    crate::files::sysctl::admit(1)?;
     if crate::arena::metadata_room() < 8192 {
         return Err(12);
     }

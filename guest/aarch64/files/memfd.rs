@@ -11,6 +11,7 @@ impl Files {
         memfd::validate_flags(flags).map_err(|e| e.0)?;
         let mut bytes = [0; memfd::NAME_MAX + 1];
         let name = path(addr, &mut bytes).map_err(|e| if e == 36 { 22 } else { e })?;
+        crate::files::sysctl::admit(1)?;
         let fd = self.table.available(0, process::nofile()).ok_or(24u32)?;
         let (mode, seals) = memfd::initial(flags);
         let inode = process::permission::new_inode(mode, false, None);

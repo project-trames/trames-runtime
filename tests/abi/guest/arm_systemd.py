@@ -52,12 +52,15 @@ CASES = (
 )
 
 
-def volume(root, unit=SERVICE, keys=None):
+def volume(root, unit=SERVICE, keys=None, sysctl=None):
     extra = {}
     if keys:
         unit = unit.replace(b'[Service]', b'[Service]\nKeyringMode=shared').replace(
             b'exec /bin/true', b'exec /bin/probe s')
         extra['usr/bin/probe'] = keys.read_bytes()
+    if sysctl:
+        unit = unit.replace(b'exec /bin/true', b'exec /bin/probe s')
+        extra['usr/bin/probe'] = sysctl.read_bytes()
     return userspace(root, PROGRAMS, LIBS, {
         'etc/os-release': b'ID=debian\nVERSION_ID=13\n',
         'etc/passwd': b'root:x:0:0:root:/root:/bin/sh\n',
@@ -109,6 +112,11 @@ def native(root):
 def check_service(output):
     # The manager remains live after a oneshot exits. A watchdog alone
     # cannot distinguish this from PID 1 freezing on a boot error.
+    for failure in ('Failed to read /proc/sys/', 'Failed to read kernel.pid_max',
+                    'Failed to read kernel.threads-max', 'Failed to bump fs.',
+                    'Failed to read AF_UNIX datagram queue length', 'Failed at setting rlimit 1048576'):
+        if failure in output:
+            raise ValueError(f'manager sysctl regression: {failure}')
     if 'Failed to get cgroup ID' in output:
         raise ValueError('manager could not obtain a cgroup handle')
     if 'Freezing execution.' in output or 'trames.service: Failed with result' in output:
@@ -177,7 +185,9 @@ def launch(runner, folder, ram, pid1=False, console=False, service=False, powero
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', action='store_true')
-    parser.add_argument('--keys', type=Path, help='probe the shared session in the service')
+    probe = parser.add_mutually_exclusive_group()
+    probe.add_argument('--sysctl', type=Path, help='check manager policy in the service')
+    probe.add_argument('--keys', type=Path, help='probe the shared session in the service')
     boot = parser.add_mutually_exclusive_group()
     boot.add_argument('--poweroff', action='store_true', help='verify successful unit shutdown and readback')
     boot.add_argument('--service', action='store_true', help='verify PID 1 launched the oneshot in its cgroup')
@@ -187,7 +197,7 @@ def main():
     parser.add_argument('root', type=Path)
     parser.add_argument('images', nargs='+', type=Path)
     args = parser.parse_args()
-    archive = volume(args.root, POWER_OFF if args.poweroff else PLACEMENT if args.service else SERVICE, args.keys)
+    archive = volume(args.root, POWER_OFF if args.poweroff else PLACEMENT if args.service else SERVICE, args.keys, args.sysctl)
     if len(archive) <= 10 * MIB:
         raise ValueError('fixture did not exercise the large archive slot')
     version = native(args.root.resolve()) if args.native else None

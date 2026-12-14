@@ -85,6 +85,15 @@ impl Queue {
         if self.free == 0 {
             return None;
         }
+        #[cfg(target_arch = "aarch64")]
+        if crate::exec::enabled()
+            && !crate::files::sysctl::task_allowed(
+                TASKS - self.free.count_ones() as usize,
+                self.ids.created(),
+            )
+        {
+            return None;
+        }
         let slot = self.free.trailing_zeros() as usize;
         let tid = self.ids.allocate()?;
         self.free &= !(1 << slot);

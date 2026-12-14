@@ -482,14 +482,15 @@ impl Root {
         if self.domain(id) {
             parts(id).1 != 0
         } else {
-            matches!(
-                self.node(id).name,
-                b"/proc/self/cgroup"
-                    | b"/proc/1/cgroup"
-                    | b"/proc/uptime"
-                    | b"/proc/loadavg"
-                    | b"/proc/meminfo"
-            )
+            self.sysctl(id).is_some()
+                || matches!(
+                    self.node(id).name,
+                    b"/proc/self/cgroup"
+                        | b"/proc/1/cgroup"
+                        | b"/proc/uptime"
+                        | b"/proc/loadavg"
+                        | b"/proc/meminfo"
+                )
         }
     }
     pub fn group_xattrs(

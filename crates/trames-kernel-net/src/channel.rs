@@ -27,6 +27,7 @@ pub struct Options {
 }
 pub struct Channel<R, C> {
     kind: u32,
+    datagram_backlog: u32,
     // Consumed prefix of the first stream record only. Never changes packet charges.
     head: [usize; 2],
     queues: [VecDeque<Packet<R, C>>; 2],
@@ -98,6 +99,7 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
     pub fn new(kind: u32, connected: bool, capacity: usize) -> Self {
         Self {
             kind,
+            datagram_backlog: 127,
             head: [0; 2],
             queues: [VecDeque::new(), VecDeque::new()],
             used: [0; 2],
@@ -119,6 +121,16 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
             receive_limit: [capacity; 2],
             receive_low_water: [1; 2],
         }
+    }
+    /// Snapshot the instance policy at socket creation. Existing sockets
+    /// and connected pairs retain their own limits.
+    pub fn set_datagram_backlog(&mut self, limit: u32) {
+        self.datagram_backlog = limit
+    }
+    /// Linux admits one more message while the receive queue length
+    /// equals the bound copied into an unconnected AF_UNIX socket.
+    pub fn datagram_full(&self, side: usize) -> bool {
+        self.queues[side].len() > self.datagram_backlog as usize
     }
     pub fn epochs(&self) -> [[u64; 2]; 2] {
         self.epochs
@@ -316,8 +328,13 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
         // AF_UNIX flow control uses the sender's SO_SNDBUF. SO_RCVBUF is
         // observable but does not constrain the peer's write budget.
         let room = self.send_limit[side].saturating_sub(self.used[peer]);
+        let slots = if ADDRESSED {
+            (self.datagram_backlog as usize).saturating_add(1).max(128)
+        } else {
+            128
+        };
         if (WHOLE && room < length)
-            || (self.kind != 1 && (room < length || queue.len() >= 128))
+            || (self.kind != 1 && (room < length || queue.len() >= slots))
             || (self.kind == 1 && room == 0 && length != 0)
         {
             return Err(NetError(11));
@@ -328,8 +345,11 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
             && queue.back().is_some_and(|p| {
                 p.rights.is_none() && p.credentials == credentials && p.timestamp == timestamp
             });
-        if !merge && queue.len() >= 128 {
+        if !merge && queue.len() >= slots {
             return Err(NetError(11));
+        }
+        if ADDRESSED && !merge {
+            queue.try_reserve(1).map_err(|_| NetError(12))?;
         }
         let bytes = supply(count)?;
         assert_eq!(bytes.len(), count);
@@ -648,6 +668,31 @@ mod tests {
             .0
             .unwrap()
             .unwrap()
+    }
+    #[test]
+    fn datagram_policy_accepts_full_backlog_plus_one_and_recovers_after_dequeue() {
+        let mut q = Queue::new(2, false, 8192);
+        q.set_datagram_backlog(512);
+        let push = |q: &mut Queue| {
+            q.send::<true, true>(
+                1,
+                b"x",
+                None,
+                None,
+                false,
+                || unreachable!(),
+                |_| Ok(Default::default()),
+            )
+        };
+        for _ in 0..513 {
+            assert!(!q.datagram_full(0));
+            assert_eq!(push(&mut q), Ok(1));
+        }
+        assert!(q.datagram_full(0));
+        assert_eq!(push(&mut q), Err(NetError(11)));
+        assert!(q.receive::<true>(0, 1, 0, false, false).0.unwrap().is_ok());
+        assert!(!q.datagram_full(0));
+        assert_eq!(push(&mut q), Ok(1));
     }
     #[test]
     fn supply_observes_admission_and_can_defer_without_charging() {

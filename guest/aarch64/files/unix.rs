@@ -84,6 +84,8 @@ pub(super) struct Socket {
     link: RefCell<Link>,
     pub(super) notify: Rc<Notify>,
     budget: Arc<DatagramBudget<Wake>>,
+    // A different sender may own the packet that frees this queue.
+    space_epoch: Cell<u64>,
     options: control::Options,
     // Mirror only weak edges for cycle checks on SCM_RIGHTS.
     incoming: RefCell<Vec<Weak<Bundle>>>,
@@ -104,6 +106,10 @@ impl Namespace {
         let ticket = self.quota.reserve().map_err(|e| e.0)?;
         self.next += 1;
         let notify = Rc::new(Notify::default());
+        let mut channel = Data::new(kind, false, CAP);
+        if kind == 2 {
+            channel.set_datagram_backlog(sysctl::datagram_backlog());
+        }
         Ok(Rc::new(Socket {
             _reservation: ticket,
             id: self.next,
@@ -115,11 +121,12 @@ impl Namespace {
             listener: Default::default(),
             pending_accept: Cell::new(false),
             link: RefCell::new(Link {
-                data: Rc::new(RefCell::new(Data::new(kind, false, CAP))),
+                data: Rc::new(RefCell::new(channel)),
                 side: 0,
                 peer: None,
                 addressed: kind == 2,
             }),
+            space_epoch: Cell::new(0),
             budget: Arc::new(DatagramBudget::new(CAP, Wake(notify.clone()))),
             notify,
             options: Default::default(),
@@ -169,6 +176,22 @@ impl Socket {
             peer.notify.wake()
         }
     }
+    fn full_for(&self, sender: &Socket) -> bool {
+        if core::ptr::eq(self, sender)
+            || self
+                .other()
+                .is_some_and(|peer| core::ptr::eq(peer.as_ref(), sender))
+        {
+            return false;
+        }
+        self.with_data(|data, side| data.datagram_full(side))
+    }
+    pub(super) fn peer_notify(&self) -> Option<Rc<Notify>> {
+        if !self.link.borrow().addressed {
+            return None;
+        }
+        self.other().map(|s| s.notify.clone())
+    }
     pub(super) fn events(&self, mask: u16) -> (u16, [u64; 2]) {
         if let Some(l) = self.listener.borrow().as_ref() {
             return (
@@ -181,10 +204,18 @@ impl Socket {
             return ((mask & 0x104) | 16, [0; 2]);
         }
         let budget = link.addressed.then(|| self.budget.snapshot());
-        let (bits, epoch) = link
-            .data
-            .borrow()
-            .poll(link.side, super::event::request(mask), budget);
+        let (mut bits, mut epoch) =
+            link.data
+                .borrow()
+                .poll(link.side, super::event::request(mask), budget);
+        if link.addressed {
+            if let Some(peer) = self.other() {
+                epoch[1] = epoch[1].wrapping_add(peer.space_epoch.get());
+                if bits & 4 != 0 && peer.full_for(self) {
+                    bits &= !4;
+                }
+            }
+        }
         (super::event::normal(bits, mask), epoch)
     }
     pub(super) fn stat(&self) -> [u8; 128] {
@@ -237,6 +268,7 @@ impl Files {
         if a[2] as u32 > 1 {
             return Err(93);
         }
+        crate::files::sysctl::admit(if n == 198 { 1 } else { 2 })?;
         let first = self.unix.allocate(kind)?;
         if n == 198 {
             let fd = self.table.available(0, process::nofile()).ok_or(24u32)?;

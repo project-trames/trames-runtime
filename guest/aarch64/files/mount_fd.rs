@@ -165,6 +165,7 @@ fn check_writers(root: &Root, serial: u64) -> Result<(), u32> {
 
 impl Files {
     fn mount_number(&self) -> Result<u32, u32> {
+        crate::files::sysctl::admit(1)?;
         self.table.available(0, process::nofile()).ok_or(24)
     }
     fn tree_fd(&mut self, fd: u32, id: usize, cloexec: bool) -> u64 {

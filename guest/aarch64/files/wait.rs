@@ -278,7 +278,7 @@ impl Files {
                 return self.handoff(call, step);
             }
             Call::Regular(io) => {
-                let step = io.drive(&mut self.root);
+                let step = io.drive(&mut self.root, &self.keys);
                 return self.handoff(call, step);
             }
             Call::Sink(file, discard) => Progress::Ready(file.progress(&self.root, |bytes| {

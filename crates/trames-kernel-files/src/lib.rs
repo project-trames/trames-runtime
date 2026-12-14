@@ -32,6 +32,7 @@ mod position;
 pub mod statfs;
 pub mod status;
 pub mod statx;
+pub mod sysctl;
 pub mod terminal;
 pub mod timerfd;
 pub mod times;

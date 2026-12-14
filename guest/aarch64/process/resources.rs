@@ -12,10 +12,10 @@ use trames_kernel::{
 
 pub(super) type Limits = Rc<Policy<Local<Active>>>;
 fn ceiling() -> u64 {
-    crate::files::limit().into()
+    crate::files::sysctl::nr_open().into()
 }
 fn soft() -> u64 {
-    ceiling().min(1024)
+    u64::from(crate::files::limit()).min(1024)
 }
 const FIXED: FixedLimits = FixedLimits {
     stack: memory::STACK_SIZE as u64,
@@ -30,7 +30,7 @@ impl State {
             for resource in 0..=15 {
                 if let Some(idx) = MutableLimits::index(resource) {
                     let max = match resource {
-                        7 => ceiling(),
+                        7 => crate::files::limit().into(),
                         8 | 12 | 13 => 0,
                         _ => FIXED.value(resource).unwrap(),
                     };

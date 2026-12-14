@@ -131,6 +131,7 @@ impl Files {
         if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
             return Err(22);
         }
+        crate::files::sysctl::admit(2)?;
         let ticket = self.table.reserve::<2>(process::nofile())?;
         let mut pipe = Pipe {
             attributes: metadata::Local::new(0o10600),

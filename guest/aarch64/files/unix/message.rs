@@ -470,7 +470,14 @@ impl Message {
         };
         let (result, charge) = socket.with_data(|d, s| {
             if addressed {
-                d.receive_if::<true>(s, count, flags, true, self.n >= 207, accept)
+                let full = d.datagram_full(s);
+                let result = d.receive_if::<true>(s, count, flags, true, self.n >= 207, accept);
+                if full && !d.datagram_full(s) {
+                    socket
+                        .space_epoch
+                        .set(socket.space_epoch.get().wrapping_add(1));
+                }
+                result
             } else {
                 d.receive_if::<false>(s, count, flags, true, self.n >= 207, accept)
             }
@@ -541,7 +548,7 @@ impl Destination<'_> {
                 })
                 .map_err(|e| e.0)?;
             let (used, limit, _) = socket.budget.snapshot();
-            if used >= limit {
+            if used >= limit || target.full_for(socket) {
                 return Err(11);
             }
             let source = socket.budget.source(socket.name.borrow().clone());

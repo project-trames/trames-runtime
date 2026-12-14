@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Dynamic EL1 instance policy. Each VM boots from a fresh data segment.
+//! No host state, shared service or allocation on the admission path.
+use super::{process, Root};
+use alloc::{format, vec::Vec};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use trames_kernel::{
+    credentials::capabilities,
+    files::{sysctl::unsigned, MAX_FDS},
+};
+
+static NR_OPEN: AtomicU32 = AtomicU32::new(65536);
+static FILE_MAX: AtomicU64 = AtomicU64::new(i64::MAX as u64);
+static FILES: AtomicU64 = AtomicU64::new(0);
+static THREADS: AtomicU32 = AtomicU32::new(crate::schedule::TASKS as u32);
+static PID_MAX: AtomicU32 = AtomicU32::new(4194304);
+static DGRAM: AtomicU32 = AtomicU32::new(10);
+
+pub(crate) fn nr_open() -> u32 {
+    if crate::memory::extended_heap() {
+        NR_OPEN.load(Relaxed)
+    } else {
+        super::limit()
+    }
+}
+pub(super) fn datagram_backlog() -> u32 {
+    DGRAM.load(Relaxed)
+}
+pub(crate) fn task_allowed(live: usize, last: u32) -> bool {
+    live < THREADS.load(Relaxed) as usize && last + 1 < PID_MAX.load(Relaxed)
+}
+
+// The single execution slot checks before creating objects. An accepted
+// open already owns a Description before it can park on provider I/O.
+// Duplicates, fork, SCM_RIGHTS and pending transfers share that charge.
+pub(super) fn admit(n: u64) -> Result<(), u32> {
+    if FILES.load(Relaxed) + n > FILE_MAX.load(Relaxed) && !process::sys_admin() {
+        Err(23)
+    } else {
+        Ok(())
+    }
+}
+pub(super) struct Charge;
+impl Charge {
+    pub(super) fn new() -> Self {
+        FILES.fetch_add(1, Relaxed);
+        Self
+    }
+}
+impl Drop for Charge {
+    fn drop(&mut self) {
+        FILES.fetch_sub(1, Relaxed);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Setting {
+    NrOpen,
+    FileMax,
+    FileNr,
+    Threads,
+    PidMax,
+    LastCap,
+    Keys(bool),
+    Datagram,
+}
+impl Setting {
+    pub(super) fn check_write(self, uid: u32) -> Result<(), u32> {
+        if uid != 0 || matches!(self, Self::LastCap | Self::FileNr) {
+            Err(13)
+        } else {
+            Ok(())
+        }
+    }
+    pub(super) fn read(self, keys: &process::keys::Registry) -> Vec<u8> {
+        let value = match self {
+            Self::NrOpen => nr_open(),
+            Self::FileMax => return format!("{}\n", FILE_MAX.load(Relaxed)).into_bytes(),
+            Self::FileNr => {
+                return format!("{}\t0\t{}\n", FILES.load(Relaxed), FILE_MAX.load(Relaxed))
+                    .into_bytes()
+            }
+            Self::Threads => THREADS.load(Relaxed),
+            Self::PidMax => PID_MAX.load(Relaxed),
+            Self::LastCap => capabilities::LAST,
+            Self::Keys(root) => keys.limit(root),
+            Self::Datagram => DGRAM.load(Relaxed),
+        };
+        format!("{value}\n").into_bytes()
+    }
+    pub(super) fn write(
+        self,
+        keys: &process::keys::Registry,
+        bytes: &[u8],
+        pos: u64,
+    ) -> Result<usize, u32> {
+        let (min, max) = match self {
+            Self::NrOpen => (
+                64,
+                if crate::memory::extended_heap() {
+                    MAX_FDS as u64
+                } else {
+                    64
+                },
+            ),
+            Self::FileMax => (0, i64::MAX as u64),
+            Self::Threads => (1, crate::schedule::TASKS as u64),
+            Self::PidMax => (301, 4194304),
+            Self::Keys(_) => (1, i32::MAX as u64),
+            Self::Datagram => (0, 1023),
+            Self::FileNr | Self::LastCap => return Err(13),
+        };
+        let (value, n) = unsigned(bytes, pos, min, max).map_err(|e| e.0)?;
+        if let Some(value) = value {
+            match self {
+                Self::NrOpen => NR_OPEN.store(value as u32, Relaxed),
+                Self::FileMax => FILE_MAX.store(value, Relaxed),
+                Self::Threads => THREADS.store(value as u32, Relaxed),
+                Self::PidMax => PID_MAX.store(value as u32, Relaxed),
+                Self::Keys(root) => keys.set_limit(root, value as u32),
+                Self::Datagram => DGRAM.store(value as u32, Relaxed),
+                Self::FileNr | Self::LastCap => unreachable!(),
+            }
+        }
+        Ok(n)
+    }
+}
+impl Root {
+    pub(crate) fn sysctl(&self, id: usize) -> Option<Setting> {
+        let name = self.proc_sys_path(id)?;
+        Some(match name {
+            b"/proc/sys/fs/nr_open" => Setting::NrOpen,
+            b"/proc/sys/fs/file-max" => Setting::FileMax,
+            b"/proc/sys/fs/file-nr" => Setting::FileNr,
+            b"/proc/sys/kernel/threads-max" => Setting::Threads,
+            b"/proc/sys/kernel/pid_max" => Setting::PidMax,
+            b"/proc/sys/kernel/cap_last_cap" => Setting::LastCap,
+            b"/proc/sys/kernel/keys/maxkeys" => Setting::Keys(false),
+            b"/proc/sys/kernel/keys/root_maxkeys" => Setting::Keys(true),
+            b"/proc/sys/net/unix/max_dgram_qlen" => Setting::Datagram,
+            _ => return None,
+        })
+    }
+}

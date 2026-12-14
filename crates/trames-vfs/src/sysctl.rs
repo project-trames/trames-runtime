@@ -272,55 +272,8 @@ impl Control {
         Ok(n)
     }
 }
-fn parse_sysctl_integer(bytes: &[u8]) -> Result<(u32, usize)> {
-    let (value, consumed) = parse_sysctl_signed_integer(bytes)?;
-    Ok((u32::try_from(value).map_err(|_| Errno(22))?, consumed))
-}
-fn parse_sysctl_signed_integer(bytes: &[u8]) -> Result<(i32, usize)> {
-    let bytes = &bytes[..bytes.len().min(4095)];
-    let start = bytes
-        .iter()
-        .position(|byte| !byte.is_ascii_whitespace())
-        .ok_or(Errno(22))?;
-    let end = bytes[start..]
-        .iter()
-        .position(|byte| matches!(byte, b' ' | b'\t' | b'\n'))
-        .map_or(bytes.len(), |end| start + end);
-    let number = &bytes[start..end];
-    if number.starts_with(b"+") {
-        return Err(Errno(22));
-    }
-    let value = parse_kernel_i32(std::str::from_utf8(number).map_err(|_| Errno(22))?)
-        .map_err(|_| Errno(22))?;
-    let consumed = bytes[end..]
-        .iter()
-        .position(|byte| !byte.is_ascii_whitespace())
-        .map_or(bytes.len(), |tail| end + tail);
-    Ok((value, consumed))
-}
-/// Linux kstrtoint with base zero, after the caller handles its input buffer.
-pub(super) fn parse_kernel_i32(input: &str) -> Result<i32> {
-    let (negative, digits) = if let Some(s) = input.strip_prefix('-') {
-        (true, s)
-    } else {
-        (false, input.strip_prefix('+').unwrap_or(input))
-    };
-    let (radix, digits) = if let Some(s) = digits
-        .strip_prefix("0x")
-        .or_else(|| digits.strip_prefix("0X"))
-    {
-        (16, s)
-    } else if digits.starts_with('0') && digits.len() > 1 {
-        (8, digits)
-    } else {
-        (10, digits)
-    };
-    if digits.is_empty() || !digits.bytes().all(|b| (b as char).is_digit(radix)) {
-        return Err(Errno(22));
-    }
-    let magnitude = i64::from_str_radix(digits, radix).map_err(|_| Errno(34))?;
-    i32::try_from(if negative { -magnitude } else { magnitude }).map_err(|_| Errno(34))
-}
+pub(super) use trames_kernel_files::sysctl::parse_kernel_i32;
+use trames_kernel_files::sysctl::{parse_sysctl_integer, parse_sysctl_signed_integer};
 fn parse_dump_filter(bytes: &[u8]) -> Result<u32> {
     // kstrtouint_from_user, base 0. The input buffer fits a binary u32,
     // one leading sign and a final newline.

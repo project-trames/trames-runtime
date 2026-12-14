@@ -160,6 +160,7 @@ impl Files {
                 if fd & !(O_CLOEXEC | O_NONBLOCK) != 0 {
                     return Err(22);
                 }
+                crate::files::sysctl::admit(1)?;
                 let number = self.table.available(0, process::nofile()).ok_or(24u32)?;
                 let notify = Rc::new(Notify::default());
                 let instance = inotify::Instance::new(self.hub.clone(), notify.clone());
@@ -237,6 +238,7 @@ impl Files {
             }
             _ => unreachable!(),
         };
+        crate::files::sysctl::admit(1)?;
         let fd = self.table.available(0, process::nofile()).ok_or(24u32)?;
         let watch = Watch {
             kind,

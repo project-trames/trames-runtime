@@ -72,6 +72,21 @@ pub(super) const PROC: &[Node] = &[
     dir(b"/proc/self/fd"),
     dir(b"/proc/self/fdinfo"),
     entry(b"/proc/self/cgroup", FILE | 0o444, b""),
+    dir(b"/proc/sys"),
+    dir(b"/proc/sys/fs"),
+    entry(b"/proc/sys/fs/file-max", FILE | 0o644, b""),
+    entry(b"/proc/sys/fs/file-nr", FILE | 0o444, b""),
+    entry(b"/proc/sys/fs/nr_open", FILE | 0o644, b""),
+    dir(b"/proc/sys/kernel"),
+    entry(b"/proc/sys/kernel/cap_last_cap", FILE | 0o444, b""),
+    entry(b"/proc/sys/kernel/pid_max", FILE | 0o644, b""),
+    entry(b"/proc/sys/kernel/threads-max", FILE | 0o644, b""),
+    dir(b"/proc/sys/kernel/keys"),
+    entry(b"/proc/sys/kernel/keys/maxkeys", FILE | 0o644, b""),
+    entry(b"/proc/sys/kernel/keys/root_maxkeys", FILE | 0o644, b""),
+    dir(b"/proc/sys/net"),
+    dir(b"/proc/sys/net/unix"),
+    entry(b"/proc/sys/net/unix/max_dgram_qlen", FILE | 0o644, b""),
 ];
 const CGROUP: &[Node] = &[dir(b"/cgroup2")];
 const TMP: &[Node] = &[dir(b"/tmpfs")];
@@ -264,6 +279,7 @@ impl Mount {
 }
 #[derive(Default)]
 pub(super) struct Mounts {
+    pub(super) builtin_proc: bool,
     pub(super) domains: cgroup::Domains,
     slots: Vec<Option<Mount>>,
     // A bind or cloned tree has its own flags and namespace edges. Its
@@ -273,6 +289,12 @@ pub(super) struct Mounts {
     serial: u64,
 }
 impl Mounts {
+    pub(super) fn new(builtin_proc: bool) -> Self {
+        Self {
+            builtin_proc,
+            ..Self::default()
+        }
+    }
     pub(super) fn cross(&self, mut id: usize) -> usize {
         while let Some(&root) = self.edges.get(&id) {
             id = root;
@@ -326,6 +348,19 @@ impl Mounts {
     }
 }
 impl Root {
+    // A matching name in a supplied archive, tmpfs or volume must never
+    // grant access to kernel policy. Bind views keep the source identity.
+    pub(crate) fn proc_sys_path(&self, id: usize) -> Option<&[u8]> {
+        if id < MAX {
+            if !self.3.builtin_proc {
+                return None;
+            }
+        } else if self.mounted(id)?.tree.magic != 0x9fa0 {
+            return None;
+        }
+        let name = self.node(id).name;
+        (name == b"/proc/sys" || name.starts_with(b"/proc/sys/")).then_some(name)
+    }
     pub fn cover(&self, id: usize) -> usize {
         self.3.cross(id)
     }

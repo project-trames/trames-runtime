@@ -162,11 +162,10 @@ impl Root {
         }
         // The dynamic ARM profile resolves numeric fdinfo leaves from
         // the active table. Mount its directories before assigning IDs.
-        #[cfg(target_arch = "aarch64")]
-        if !nodes
+        let builtin_proc = !nodes
             .iter()
-            .any(|n| n.name.starts_with(b"/proc/") || n.name == b"/proc" && n.kind() != DIR)
-        {
+            .any(|n| n.name.starts_with(b"/proc/") || n.name == b"/proc" && n.kind() != DIR);
+        if builtin_proc {
             for &node in mounts::PROC {
                 if nodes.iter().any(|n| n.name == node.name) {
                     continue;
@@ -184,7 +183,7 @@ impl Root {
         {
             return None;
         }
-        let root = Self(nodes, None, archive, Default::default());
+        let root = Self(nodes, None, archive, mounts::Mounts::new(builtin_proc));
         for node in &root.0[1..] {
             let parent = root.find(parent(node.name)).ok()?;
             if root.node(parent).kind() != DIR {

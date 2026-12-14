@@ -31,6 +31,8 @@ pub(super) struct Transfer {
     done: u64,
     posted: usize,
     posted_at: u64,
+    // Private to this read, including a positional read on a shared fd.
+    sysctl_reply: Option<alloc::vec::Vec<u8>>,
 }
 pub(super) enum Step {
     Ready(ResultCode),
@@ -62,6 +64,7 @@ impl Transfer {
             done: 0,
             posted: 0,
             posted_at: 0,
+            sysctl_reply: None,
             buffers: Buffers::import(matches!(n, 65 | 66), args[1], args[2])?,
         })
     }
@@ -91,7 +94,7 @@ impl Transfer {
         self.done += count as u64;
     }
     #[inline(never)]
-    fn control(&mut self, root: &mut Root) -> Step {
+    fn control(&mut self, root: &mut Root, keys: &process::keys::Registry) -> Step {
         let open = self.open.clone();
         let control = open.control.as_ref().unwrap();
         if let Err(e) = root.group_check(self.id, control.inode) {
@@ -99,7 +102,16 @@ impl Transfer {
         }
         let slot = crate::schedule::slot();
         let pos = self.start();
+        let setting = root.sysctl(self.id);
         if self.write {
+            if let Some(setting) = setting {
+                if root.read_only(self.id) {
+                    return Step::Ready(Err(30));
+                }
+                if let Err(e) = setting.check_write(process::ids()[1]) {
+                    return Step::Ready(Err(e));
+                }
+            }
             let n = self.buffers.remaining;
             if n > 4096 {
                 return Step::Ready(Err(7));
@@ -111,20 +123,36 @@ impl Transfer {
             if let Err(e) = self.buffers.peek(&mut buf[..n]) {
                 return Step::Ready(Err(e));
             }
-            if let Err(e) = root.group_write(self.id, slot, &buf[..n]) {
-                return Step::Ready(Err(e));
-            }
+            let result = if let Some(setting) = setting {
+                setting.write(keys, &buf[..n], pos)
+            } else {
+                root.group_write(self.id, slot, &buf[..n]).map(|_| n)
+            };
+            let n = match result {
+                Ok(n) => n,
+                Err(e) => return Step::Ready(Err(e)),
+            };
             self.advance(pos + n as u64, n);
             return Step::Ready(Ok(n as u64));
         }
-        if pos == 0 || control.image.borrow().is_empty() {
+        if let Some(setting) = setting {
+            if pos != 0 {
+                return Step::Ready(Ok(0));
+            }
+            self.sysctl_reply.get_or_insert_with(|| setting.read(keys));
+        } else if pos == 0 || control.image.borrow().is_empty() {
             match root.control_read(self.id, control.owner) {
                 Ok(data) => *control.image.borrow_mut() = data,
                 Err(e) => return Step::Ready(Err(e)),
             }
         }
         let image = control.image.borrow();
-        let data = image.get(pos as usize..).unwrap_or_default();
+        let data = self
+            .sysctl_reply
+            .as_deref()
+            .unwrap_or(&image)
+            .get(pos as usize..)
+            .unwrap_or_default();
         let n = self.buffers.remaining.min(data.len());
         if let Some(page) = self.buffers.pending(root, n, true) {
             return Step::Page(page);
@@ -139,12 +167,12 @@ impl Transfer {
             Ok(done as u64)
         })
     }
-    pub fn drive(&mut self, root: &mut Root) -> Step {
+    pub fn drive(&mut self, root: &mut Root, keys: &process::keys::Registry) -> Step {
         if self.buffers.remaining == 0 {
             return Step::Ready(Ok(self.done));
         }
         if self.open.control.is_some() {
-            return self.control(root);
+            return self.control(root, keys);
         }
         if self.write {
             if root.pending() && root.ram(self.id).is_none() {

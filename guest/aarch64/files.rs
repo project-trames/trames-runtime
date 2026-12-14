@@ -38,6 +38,7 @@ mod control;
 mod copy;
 mod descriptors;
 mod fdinfo;
+pub(crate) mod sysctl;
 mod xattr;
 pub use descriptors::{inherit, leave};
 use fdinfo::Leaf;
@@ -77,6 +78,7 @@ enum Object {
     Node(usize),
 }
 pub(crate) struct Description {
+    _charge: sysctl::Charge,
     object: Object,
     flags: Status,
     pos: RefCell<PositionState>,
@@ -103,6 +105,7 @@ impl Slot {
     fn new(object: Object, flags: u32) -> Self {
         Self {
             open: Rc::new(Description {
+                _charge: sysctl::Charge::new(),
                 object,
                 flags: Status::new(flags & !O_CLOEXEC),
                 pos: RefCell::default(),
@@ -367,6 +370,13 @@ impl Files {
         if mode & 2 != 0 && node.kind() != NULL && self.root.read_only(id) {
             return Err(30);
         }
+        if mode & 2 != 0 {
+            if let Some(setting) = self.root.sysctl(id) {
+                let ids = process::ids();
+                setting.check_write(ids[usize::from(flags & 0x200 != 0)])?;
+                return if mode & 1 != 0 { Err(13) } else { Ok(0) };
+            }
+        }
         if mode != 0 {
             check(node.inode(), mode)?;
         }
@@ -390,12 +400,14 @@ impl Files {
                 self.root.number(id),
             )))
         }
-        if self.root.ram(id).is_some() || self.root.domain(id) {
+        let mounted_control = self.root.domain(id)
+            || self.root.mounted(id).is_some() && self.root.sysctl(id).is_some();
+        if self.root.ram(id).is_some() || mounted_control {
             open._mount = Some(self.root.mounted(id).unwrap().pin.clone());
         }
         if flags & 3 != 0
             && flags & O_PATH == 0
-            && (self.root.ram(id).is_some() || self.root.domain(id))
+            && (self.root.ram(id).is_some() || mounted_control)
             && self.root.node(id).kind() == FILE
         {
             open._writer = Some(self.root.mounted(id).unwrap().writers.clone());
@@ -409,6 +421,7 @@ impl Files {
         if flags & open::TMPFILE_BIT != 0 {
             return Err(95);
         }
+        sysctl::admit(1)?;
         let n = self.table.available(0, process::nofile()).ok_or(24u32)?;
         let mut bytes = [0; MAX_PATH];
         let name = path(args[1], &mut bytes)?;
@@ -452,6 +465,7 @@ impl Files {
         // A persistent create reserves an index. Its node is not
         // readable until the pending grant completes.
         let mut device = false;
+        let mut generated = false;
         if !created {
             let node = self.root.node(id);
             device = node.kind() == NULL;
@@ -479,14 +493,15 @@ impl Files {
                 {
                     return Err(6);
                 }
+                let setting = self.root.sysctl(id);
+                generated = self.root.domain(id) || setting.is_some();
                 let writing = flags & (3 | O_TRUNC) != 0;
                 if writing {
                     if node.kind() == DIR {
                         return Err(21);
                     }
                     if node.kind() != NULL
-                        && ((!self.root.writable(id) && !self.root.domain(id))
-                            || self.root.read_only(id))
+                        && ((!self.root.writable(id) && !generated) || self.root.read_only(id))
                     {
                         return Err(30);
                     }
@@ -501,16 +516,22 @@ impl Files {
                 if writing {
                     want |= 2
                 }
-                process::access(node.inode(), want)?;
+                if let Some(setting) = setting {
+                    if writing {
+                        setting.check_write(process::ids()[1])?;
+                    }
+                } else {
+                    process::access(node.inode(), want)?;
+                }
                 if flags & O_NOATIME != 0 && !process::permission::owner(node.inode()) {
                     return Err(1);
                 }
-                if node.kind() != NULL && !self.root.domain(id) && flags & O_TRUNC != 0 {
+                if node.kind() != NULL && !generated && flags & O_TRUNC != 0 {
                     self.resize(id, 0, true)?
                 }
             }
         }
-        let delayed = created || flags & O_TRUNC != 0 && !device && !self.root.domain(id);
+        let delayed = created || flags & O_TRUNC != 0 && !device && !generated;
         let flags = if flags & O_PATH == 0 {
             (flags | O_LARGEFILE) & !(O_CREAT | 0x80 | O_TRUNC)
         } else {

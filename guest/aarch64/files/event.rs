@@ -209,6 +209,9 @@ impl Sources {
             }
             Object::Socket(s) => {
                 self.track(&s.notify);
+                if let Some(peer) = s.peer_notify() {
+                    self.track(&peer)
+                }
                 s.events(mask)
             }
             Object::Fs(_) => (0, none),
@@ -429,6 +432,7 @@ impl Files {
             }
             _ => unreachable!(),
         };
+        crate::files::sysctl::admit(1)?;
         let fd = self.table.available(0, process::nofile()).ok_or(24u32)?;
         self.table.insert(fd, Slot::new(obj, status));
         Ok(fd as u64)

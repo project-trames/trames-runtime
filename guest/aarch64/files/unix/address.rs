@@ -203,6 +203,7 @@ impl Socket {
         if self.kind == 2 {
             return Err(95);
         }
+        crate::files::sysctl::admit(1)?;
         let fd = files.table.available(0, process::nofile()).ok_or(24u32)?;
         let mut owner = self.listener.borrow_mut();
         let l = owner.as_mut().ok_or(22u32)?;

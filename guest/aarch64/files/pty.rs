@@ -197,6 +197,7 @@ impl Files {
         }
     }
     fn peer(&mut self, p: &Rc<Pair>, flags: u32) -> ResultCode {
+        crate::files::sysctl::admit(1)?;
         let fd = self.table.available(0, process::nofile()).ok_or(24u32)?;
         if flags
             & !(3 | O_NOCTTY | trames_kernel::files::status::O_NONBLOCK | O_CLOEXEC | O_LARGEFILE)

@@ -172,6 +172,7 @@ impl Files {
         if key.directory && self.root.node(id).kind() != DIR {
             return Err(116);
         }
+        crate::files::sysctl::admit(1)?;
         let n = self.table.available(0, process::nofile()).ok_or(24u32)?;
         let flags = OpenHow::legacy(flags as u32, 0).map_err(|_| 22u32)?.flags();
         if flags & open::TMPFILE_BIT != 0 {
