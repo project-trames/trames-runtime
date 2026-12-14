@@ -39,6 +39,11 @@ def pack(kernel, user, *, program=False, avx=False, memory=False, smp=False):
     map_pages(0x114000, 0x118000, NX | 2)  # IST2 emergency stack
     map_pages(0xf0000, 0x100000, NX | 2)
     if smp:
+        # Secondary user execution shares only the pinned low leaves.
+        # Root, PDPT and directory are physical pages outside the kernel ELF.
+        put(0xb000, 0xc007)
+        put(0xc000, 0xd007)
+        put(0xd000, 0x4007)
         put(0x11f048, 256)  # two processors, initial cross-CPU round trips
         for start, end in [(0xc0000, 0xd0000), (0xd2000, 0xe2000), (0xe4000, 0xe8000)]:
             ram[start:end] = bytes([0xa5]) * (end - start)
@@ -92,6 +97,7 @@ def main():
     parser.add_argument('--overflow', action='store_true', help='fault on the main stack guard')
     programs = parser.add_mutually_exclusive_group()
     programs.add_argument('--sleep', action='store_true', help='run timed waits and idle wakeups')
+    programs.add_argument('--parallel', action='store_true', help='exercise dual CPU clone and migration')
     programs.add_argument('--preempt', action='store_true', help='run competing CPU-bound threads')
     programs.add_argument('--threads', action='store_true', help='exercise task reuse and batch wake')
     programs.add_argument('--memory', action='store_true', help='build the page and futex workload')
@@ -143,7 +149,7 @@ def main():
     inspect_code(kernel, 'x86_64', guest=True, simd=simd, avx=options.avx)
     tools = Path(subprocess.check_output(['rustc', '--print', 'target-libdir'],
                                          text=True).strip()).parent / 'bin'
-    workload = next((item for item in ('memory', 'threads', 'preempt', 'sleep') if getattr(options, item)), None)
+    workload = next((item for item in ('memory', 'threads', 'preempt', 'sleep', 'parallel') if getattr(options, item)), None)
     if options.program:
         user = options.program
     else:

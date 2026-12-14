@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The secondary accesses only explicitly published ranges and SMP state.
-//! The boot CPU remains the exclusive owner of the user execution profile.
-use super::{anonymous, finish, PREEMPT};
+//! The secondary executes one borrowed task at a time. Only the boot
+//! CPU mutates the run queue, anonymous mappings and blocking objects.
+use super::{anonymous, finish, schedule, PREEMPT};
 use core::{
     arch::asm,
-    sync::atomic::{AtomicU32, Ordering::Relaxed},
+    sync::atomic::{
+        AtomicBool, AtomicU32,
+        Ordering::{Acquire, Relaxed, Release},
+    },
 };
 use trames_kernel::sync::guest::{Idle, Preemption, SpinLock};
 
@@ -31,18 +34,32 @@ fn rounds() -> u64 {
     unsafe { (0x11f048 as *const u64).read() }
 }
 
+pub fn secondary() -> bool {
+    let index: usize;
+    // SAFETY: kernel GS is installed before all scheduler entries.
+    unsafe { asm!("mov {}, gs:[56]", out(reg) index, options(nostack, preserves_flags, readonly)) }
+    index != 0
+}
+
+pub fn enabled() -> bool {
+    rounds() != 0 && !super::image::probe()
+}
+
+fn interrupt(cpu: usize, vector: u32) {
+    // SAFETY: supervisor-only UC xAPIC, physical destination. Only
+    // this CPU writes its ICR, with local interrupts masked.
+    unsafe {
+        (0x5310 as *mut u32).write_volatile(CPUS[1 - cpu].apic.load(Relaxed));
+        (0x5300 as *mut u32).write_volatile(0x4000 | vector);
+    }
+}
+
 fn kick(cpu: usize) {
     let target = &CPUS[1 - cpu];
     if target.idle.notify() {
         let local = &CPUS[cpu];
         local.kicks.store(local.kicks.load(Relaxed) + 1, Relaxed);
-        // SAFETY: supervisor-only UC xAPIC, physical destination. Only
-        // this CPU writes its ICR, with local interrupts masked. Each
-        // successive request follows the peer's acknowledgment.
-        unsafe {
-            (0x5310 as *mut u32).write_volatile(target.apic.load(Relaxed));
-            (0x5300 as *mut u32).write_volatile(0x4000 | 65);
-        }
+        interrupt(cpu, 65);
     }
 }
 
@@ -84,6 +101,14 @@ fn report(cpu: usize, count: u64) {
 
 #[no_mangle]
 extern "C" fn start_cpu(cpu: usize) {
+    // Check the boundary between the TSS and the scheduler word before
+    // enabling interrupts or entering user mode on either processor.
+    // SAFETY: kernel GS points to a resident CPU block.
+    let layout: u64;
+    unsafe {
+        asm!("mov {}, gs:[246]", out(reg) layout, options(nostack, preserves_flags, readonly))
+    }
+    assert!(layout == 104 | (1 << 16));
     let n = rounds();
     if n == 0 {
         assert!(cpu == 0);
@@ -108,20 +133,27 @@ extern "C" fn start_cpu(cpu: usize) {
         advance(cpu, 2 * i + 1);
         kick(cpu);
     }
-    service();
-    report(cpu, n);
-    finish(0x4d350100)
 }
 
 pub fn shutdown() {
     let n = rounds();
     if n != 0 {
+        if schedule::remote_active() {
+            // Break even a user loop without syscalls. The local check
+            // and STI/HLT run with IF clear until the atomic sleep.
+            STOPPING.store(true, Release);
+            interrupt(0, 66);
+            while !returned() {
+                super::quantum::halt();
+            }
+        }
         submit(Request::Stop);
         report(0, n);
     }
 }
 
 enum Request {
+    Run(schedule::Key),
     Read {
         base: u64,
         pages: usize,
@@ -151,12 +183,69 @@ pub fn invalidate(base: u64, pages: usize) {
     wait(0);
 }
 
-fn service() {
+// One outstanding loan. The boot CPU owns its key until acquire of
+// RETURNED. No completion can cross the next publication of Request::Run.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+static RETURNED: AtomicBool = AtomicBool::new(false);
+static STARTS: AtomicU32 = AtomicU32::new(0);
+static CALLS: AtomicU32 = AtomicU32::new(0);
+static FAULTS: AtomicU32 = AtomicU32::new(0);
+static HOT: AtomicU32 = AtomicU32::new(0);
+
+pub fn launch(key: schedule::Key) {
+    RETURNED.store(false, Relaxed);
+    submit(Request::Run(key));
+}
+
+pub fn returned() -> bool {
+    RETURNED.load(Acquire)
+}
+
+pub fn hot_call() {
+    HOT.store(HOT.load(Relaxed) + 1, Relaxed);
+}
+
+pub fn complete(action: schedule::Action) {
+    let counter = match action {
+        schedule::Action::Forward => Some(&CALLS),
+        schedule::Action::Fault => Some(&FAULTS),
+        schedule::Action::Yield => None,
+        _ => unreachable!(),
+    };
+    if let Some(c) = counter {
+        c.store(c.load(Relaxed) + 1, Relaxed);
+    }
+    RETURNED.store(true, Release);
+    // The boot CPU may be running a user loop with no timer armed.
+    interrupt(1, 66);
+}
+
+pub fn service() -> schedule::Key {
+    // All translation exercises finish before the first user task.
     let (mut reads, mut batches, mut invalidated) = (0u64, 0u64, 0u64);
     loop {
         wait(1);
         let request = REQUEST.try_lock(&SECONDARY, 0).unwrap().take().unwrap();
         match request {
+            Request::Run(key) => {
+                // The stop IPI can wake our idle HLT before we consume
+                // Run. From this check through IRET interrupts are masked.
+                if STOPPING.load(Acquire) {
+                    complete(schedule::Action::Yield);
+                    continue;
+                }
+                if STARTS.load(Relaxed) == 0 {
+                    // SAFETY: switch to the pinned low 2 MiB only. The
+                    // non-PCID CR3 write flushes all earlier translations,
+                    // including any loans used by the boot test.
+                    unsafe {
+                        (0xa180 as *mut [u64; 3]).write_volatile([reads, batches, invalidated]);
+                        asm!("mov cr3, {}", in(reg) 0xb000u64, options(nostack, preserves_flags));
+                    }
+                }
+                STARTS.store(STARTS.load(Relaxed) + 1, Relaxed);
+                return key;
+            }
             Request::Read {
                 base,
                 pages,
@@ -189,8 +278,18 @@ fn service() {
     }
     // SAFETY: the host reads the secondary's supervisor row after join.
     unsafe {
-        (0xa180 as *mut [u64; 3]).write_volatile([reads, batches, invalidated]);
+        if STARTS.load(Relaxed) == 0 {
+            (0xa180 as *mut [u64; 3]).write_volatile([reads, batches, invalidated]);
+        }
+        (0xa1a0 as *mut [u32; 4]).write_volatile([
+            STARTS.load(Relaxed),
+            HOT.load(Relaxed),
+            CALLS.load(Relaxed),
+            FAULTS.load(Relaxed),
+        ]);
     }
+    report(1, rounds());
+    finish(0x4d350100)
 }
 
 // Opt-in boot test. Use the same anonymous entry and pool as normal ELF

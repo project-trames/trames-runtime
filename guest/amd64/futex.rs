@@ -3,6 +3,7 @@
 //! occupying a slot, and wake selection carries its original ticket.
 use super::{schedule, Cpu, Frame, PREEMPT};
 use alloc::sync::Arc;
+use core::arch::asm;
 use core::{cell::RefCell, convert::Infallible, ops::DerefMut};
 use trames_kernel::{
     futex::{
@@ -65,9 +66,14 @@ impl Access for Words {
     type Fault = Infallible;
     fn word(&self, address: u64) -> Result<u32, Fault> {
         self.check(address, false)?;
-        // SAFETY: an aligned word within a resident user page. User
-        // mode cannot run concurrently or revoke it during this comparison.
-        Ok(unsafe { (address as *const u32).read_volatile() })
+        // SAFETY: aligned, pinned user word. An ordinary amd64 load
+        // is indivisible here and needs no writable alias (including
+        // for read-only futex keys). Only this CPU can issue a wake.
+        let word: u32;
+        unsafe {
+            asm!("mov {:e}, [{}]", out(reg) word, in(reg) address, options(nostack, preserves_flags));
+        }
+        Ok(word)
     }
     fn read(&self, address: u64, out: &mut [u8]) -> Result<(), Fault> {
         super::user::read(address, out)
@@ -183,9 +189,10 @@ pub fn store_tid(address: u64, tid: u32) -> bool {
     if Words.check(address, true).is_err() {
         return false;
     }
-    // SAFETY: the aligned word is resident and writable. Neither user
-    // execution nor revocation can race this single-CPU store.
-    unsafe { (address as *mut u32).write_volatile(tid) }
+    // SAFETY: this CPU owns revocation of the aligned, writable word.
+    unsafe {
+        asm!("mov [{}], {:e}", in(reg) address, in(reg) tid, options(nostack, preserves_flags));
+    }
     true
 }
 

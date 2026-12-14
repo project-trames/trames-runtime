@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Single-CPU boot address space. The current user is
-//! stopped throughout a syscall and no interrupt can revoke a translation.
+//! Only the boot CPU can revoke mappings. The other CPU can modify user
+//! bytes concurrently, so never lend Rust references to the user window.
+
+/// # Safety
+/// Both spans must be resident, disjoint and accessible for the duration.
+/// Use ordinary machine accesses even when another user task races a copy.
+pub unsafe fn copy(dst: *mut u8, src: *const u8, count: usize) {
+    // SAFETY: caller has admitted the spans. Kernel entries clear DF.
+    unsafe {
+        core::arch::asm!("rep movsb", inout("rdi") dst => _, inout("rsi") src => _,
+            inout("rcx") count => _, options(nostack, preserves_flags));
+    }
+}
 
 /// Return the accessible prefix up to the next page boundary. Anonymous user
 /// copies can resolve first touch before dereferencing the address.
@@ -28,7 +39,7 @@ pub fn span(address: u64, write: bool) -> usize {
     PAGE - address as usize % PAGE
 }
 
-// Single CPU, no concurrent revocation. Only the admitted prefix is
+// No concurrent revocation. Only the admitted prefix is
 // dereferenced. A timespec can straddle two independently protected pages.
 pub fn read(
     mut address: u64,
@@ -40,7 +51,7 @@ pub fn read(
             return Err(trames_kernel::user_access::Failure::Error(14));
         }
         // SAFETY: resident user source and a disjoint kernel buffer.
-        unsafe { core::ptr::copy_nonoverlapping(address as *const u8, out.as_mut_ptr(), n) }
+        unsafe { copy(out.as_mut_ptr(), address as *const u8, n) }
         address += n as u64;
         out = &mut out[n..];
     }
@@ -54,7 +65,7 @@ pub fn write(mut address: u64, mut data: &[u8]) -> Result<(), u32> {
             return Err(14);
         }
         // SAFETY: resident user destination and a disjoint kernel buffer.
-        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), address as *mut u8, n) }
+        unsafe { copy(address as *mut u8, data.as_ptr(), n) }
         address += n as u64;
         data = &data[n..];
     }

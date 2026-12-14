@@ -6,10 +6,7 @@ use super::{
     Cpu, Frame, PREEMPT,
 };
 use alloc::{rc::Rc, sync::Arc};
-use core::{
-    cell::{Cell, RefCell},
-    ptr,
-};
+use core::cell::{Cell, RefCell};
 use trames_kernel::files::{CloseOnExec, FileSlot, Table};
 use trames_kernel::sync::{
     guest::Local,
@@ -226,9 +223,9 @@ fn write(mut address: u64, count: usize) -> Result<u64, u32> {
         // SAFETY: only validated user pages, no alias with the kernel
         // output page. The current user thread is stopped in this syscall.
         unsafe {
-            ptr::copy_nonoverlapping(
-                address as *const u8,
+            super::user::copy(
                 (BASE + 4 + used + copied) as *mut u8,
+                address as *const u8,
                 n,
             );
         }

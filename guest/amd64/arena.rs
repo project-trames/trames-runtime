@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Resident boot heap, owned by the only vCPU. Free links stay outside
+//! Resident boot heap, owned by the boot vCPU. Free links stay outside
 //! allocations. No list scan or allocation is needed to return a block.
 use core::{
     alloc::{GlobalAlloc, Layout},
@@ -176,7 +176,7 @@ static HEAP: Arena = Arena::new();
 
 #[cfg(not(test))]
 fn check_gate() {
-    if super::PREEMPT.disabled() {
+    if super::smp::secondary() || super::PREEMPT.disabled() {
         super::finish(0xbad9)
     }
 }

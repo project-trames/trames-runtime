@@ -97,6 +97,8 @@ static int report_smp(void *ram, uint32_t peer_result) {
         for (unsigned j = 0; j < 6; ++j) printf(" %llu", (unsigned long long)r[j]);
         putchar('\n');
     }
+    const uint32_t *tasks = (const uint32_t *)ram + 0xa1a0 / 4;
+    printf("REMOTE %u %u %u %u\n", tasks[0], tasks[1], tasks[2], tasks[3]);
     const uint64_t *tlb = (const uint64_t *)ram + 0xa180 / 8;
     printf("TLB %llu %llu %llu\n", (unsigned long long)tlb[0],
            (unsigned long long)tlb[1], (unsigned long long)tlb[2]);

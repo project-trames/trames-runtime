@@ -27,6 +27,8 @@ mod user;
 use schedule::Action;
 
 global_asm!(
+    ".set yield_action, {yield_action}",
+    ".set fault_action, {fault_action}",
     ".set initial_sp, {initial_sp}",
     ".set user_avx, {avx}",
     ".set fp_bytes, {fp_bytes}",
@@ -34,6 +36,8 @@ global_asm!(
     ".set lose_xmm14, {negative}",
     ".set overflow_probe, {overflow}",
     include_str!("entry.S"),
+    yield_action = const Action::Yield as u32,
+    fault_action = const Action::Fault as u32,
     avx = const cfg!(user_avx) as u8,
     fp_bytes = const size_of::<FpImage>(),
     overflow = const cfg!(overflow_probe) as u8,
@@ -110,6 +114,14 @@ extern "C" fn dispatch(frame: &mut Frame, image: *const core::mem::MaybeUninit<F
         frame.rip,
     );
     let call = entry.dispatch_number();
+    if smp::secondary() {
+        // Stay local for CPU-owned state. Forward before any side
+        // effect or allocation, with the original syscall frame intact.
+        if !matches!(call, 39 | 186 | 218) {
+            return Action::Forward;
+        }
+        smp::hot_call();
+    }
     if (0x7fff0000..=0x7fff0004).contains(&call) && !image::probe() {
         frame.rax = (-38i64) as u64;
         return Action::Return;

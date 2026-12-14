@@ -94,24 +94,33 @@ pub fn expired() {
 }
 
 unsafe extern "C" {
-    fn sleep_until_irq();
+    fn sleep_until_irq() -> u32;
 }
 
-pub fn idle() -> bool {
+pub fn halt() {
+    HALTS.store(HALTS.load(Relaxed) + 1, Relaxed);
+    // SAFETY: IF is clear, with no object borrow or scheduler guard.
+    // An IPI leaves the local one-shot armed.
+    if unsafe { sleep_until_irq() } != 0 {
+        expired();
+    }
+}
+
+pub fn idle(remote: bool) -> bool {
     assert!(!super::PREEMPT.disabled());
     loop {
         if super::time::expire() {
             return true;
         }
-        let Some(at) = super::time::next() else {
+        if remote && super::smp::returned() {
+            return true;
+        }
+        if let Some(at) = super::time::next() {
+            by(at);
+        } else if !remote {
             return false;
-        };
-        by(at);
-        HALTS.store(HALTS.load(Relaxed) + 1, Relaxed);
-        // SAFETY: no scheduler guard or object borrow is live. The IST
-        // handler signals a pending interrupt and returns here with IF clear.
-        unsafe { sleep_until_irq() }
-        expired();
+        }
+        halt();
     }
 }
 

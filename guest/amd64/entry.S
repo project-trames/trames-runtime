@@ -33,6 +33,7 @@ _start:
     gate 14, page_entry, 0
     gate 64, timer_entry, 1
     gate 65, wake_entry, 1
+    gate 66, reschedule_entry, 1
     gate 255, spurious, 1
     lidt [r12 + 130]
 .if overflow_probe
@@ -70,6 +71,8 @@ _start:
     call initial_fp
     mov rdi, [r12 + 56]
     call start_cpu
+    cmp qword ptr gs:[56], 0
+    jne secondary_idle
     call initial_fp
     call load_user
     call initial_fp
@@ -217,6 +220,8 @@ initial_fp:
     xor edx, edx
 .endif
     call switch_task
+    test eax, eax
+    jnz secondary_idle
 .endm
 
 spurious:
@@ -233,13 +238,14 @@ double_fault:
     out 0xf4, eax
     ud2
 
-// Single-CPU idle with IF initially clear. STI defers maskable delivery
+// Local idle with IF initially clear. STI defers maskable delivery
 // through HLT so a pending timer cannot fall into a check/sleep gap.
 .global sleep_until_irq
 sleep_until_irq:
     sti
     hlt
     cli
+    movzx eax, byte ptr gs:[32]
     mov byte ptr gs:[32], 0
     ret
 
@@ -260,6 +266,20 @@ wake_entry:
 2:
     iretq
 
+// A remote task became runnable, or the group is shutting down.
+reschedule_entry:
+    test byte ptr [rsp + 8], 3
+    jnz 3f
+    mov dword ptr [0x50b0], 0
+    iretq
+3:
+    cld
+    swapgs
+    cmp rsp, qword ptr gs:[48]
+    jne double_fault
+    mov dword ptr [0x50b0], 0
+    jmp .Lcopy_user
+
 timer_entry:
     cld
     test byte ptr [rsp + 8], 3
@@ -274,6 +294,7 @@ timer_entry:
     jz 1f
     // CPL3 has no live kernel frames. Transfer the hardware frame and
     // every GPR from IST1 to the resident main stack before scheduling.
+.Lcopy_user:
     save
     mov rax, [rsp + 15*8]
     mov gs:[16], rax
@@ -291,8 +312,12 @@ timer_entry:
 
 timer_return:
     enter_fp
+    mov eax, yield_action // Yield. Rescheduling IPIs do not consume a timer.
+    cmp byte ptr gs:[32], 0
+    je 3f
     mov byte ptr gs:[32], 0
     call preempt
+3:
     schedule_from_stack
     leave_fp
     restore
@@ -347,9 +372,39 @@ syscall_entry:
     swapgs
     iretq
 
+// No Rust frame or guard survives the transition. The secondary consumes
+// a fully initialized slot before returning through the shared user ABI.
+secondary_idle:
+    mov rsp, gs:[0]
+    sub rsp, 160
+    mov rdi, rsp
+    xor eax, eax
+    mov ecx, 20
+    rep stosq
+    mov rdi, rsp
+    enter_fp
+    mov rsi, rsp
+    call next_remote
+    leave_fp
+    restore
+    swapgs
+    iretq
+
 page_entry:
     // Hardware aligns RSP and pushes SS:RSP, flags, CS:RIP and error.
-    // This handler never accesses GS (including faults from CPL0).
+    // Only the boot CPU owns mutable mappings. A fault from the secondary
+    // user window moves the exact instruction to that CPU for retry.
+    test byte ptr [rsp + 16], 3
+    jz 1f
+    swapgs
+    cmp qword ptr gs:[56], 0
+    jne remote_fault
+    swapgs
+    jmp 2f
+1:
+    cmp qword ptr gs:[56], 0
+    jne double_fault
+2:
     cld
     save
     mov rdi, cr2
@@ -362,6 +417,15 @@ page_entry:
     restore
     add rsp, 8
     iretq
+
+remote_fault:
+    cld
+    add rsp, 8
+    save
+    enter_fp
+    mov eax, fault_action
+    schedule_from_stack
+    ud2
 
 .if !kernel_simd
 .global snapshot_fp
@@ -398,7 +462,8 @@ default_mxcsr:
     .zero 24
     .quad \irq, \emergency
     .zero 50
-    .short 104
+    .short 104 // no I/O bitmap within the TSS limit
+    .quad 1 // GS:[248] current task, initially slot zero / TID one
     .balign 4096
 .Lidt\@:
     .zero 4096

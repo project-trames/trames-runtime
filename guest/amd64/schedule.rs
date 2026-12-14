@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! One address space, one boot CPU. A scheduling decision is
+//! One shared address space, a boot CPU and an optional secondary. A scheduling decision is
 //! consumed only after dispatch returns and its stack has unwound.
-use super::{console, finish, futex, FpImage, Frame, PREEMPT};
-use core::{
-    arch::asm,
-    cell::RefCell,
-    mem::MaybeUninit,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
-};
+use super::{console, finish, futex, smp, FpImage, Frame, PREEMPT};
+use core::{arch::asm, cell::RefCell, mem::MaybeUninit};
 use trames_execution::{CloneRegisters, GuestAbi, SyscallEntry, ThreadAddresses, X86_64Abi};
 use trames_kernel::{
     clone::{CloneFor, CLONE_SETTLS},
@@ -16,7 +11,7 @@ use trames_kernel::{
 use trames_kernel::{identity::TaskIds, sync::guest::SpinLock};
 
 const FS_BASE: u32 = 0xc0000100;
-static CURRENT: AtomicU64 = AtomicU64::new(Key::INITIAL.bits());
+
 static QUEUE: SpinLock<Option<Queue>> = SpinLock::new(None);
 
 pub fn current() -> TaskIds {
@@ -33,12 +28,15 @@ pub enum Action {
     Yield = 1,
     Exit = 2,
     Park = 3,
+    Forward = 4,
+    Fault = 5,
 }
 
 struct Context {
     tid: u32,
     frame: Frame,
     fs: u64,
+    pending_call: bool,
 }
 
 struct Slot {
@@ -67,6 +65,7 @@ impl Key {
 enum State {
     Empty,
     Starting,
+    Remote,
     Active,
     Ready,
     Sleeping,
@@ -81,6 +80,7 @@ struct Queue {
     head: usize,
     count: usize,
     free: u64,
+    remote: Option<Key>,
 }
 impl Default for Queue {
     fn default() -> Self {
@@ -93,6 +93,7 @@ impl Default for Queue {
             results: [None; TASKS],
             head: 0,
             count: 0,
+            remote: None,
             free: ((1 << TASKS) - 1) & !1,
         }
     }
@@ -114,6 +115,15 @@ impl Queue {
         self.state[key.slot].1 = State::Ready;
         self.ready[(self.head + self.count) % TASKS] = key;
         self.count += 1;
+    }
+
+    fn collect(&mut self) {
+        if let Some(task) = self.remote {
+            if smp::returned() {
+                self.remote = None;
+                self.enqueue(task, State::Remote);
+            }
+        }
     }
 
     fn handoff(&mut self, departure: Departure) -> Option<Key> {
@@ -156,8 +166,9 @@ enum Departure {
 }
 
 struct LocalSlot(RefCell<Slot>);
-// SAFETY: one CPU, interrupts masked, exclusive ownership during creation,
-// save and restore. No borrow survives a callback or a scheduler boundary.
+// SAFETY: the boot CPU owns each slot until publication under REQUEST.
+// A Remote slot belongs exclusively to the secondary until RETURNED
+// release/acquire, including during shutdown. No borrow crosses publication.
 unsafe impl Sync for LocalSlot {}
 static SLOTS: [LocalSlot; TASKS] = [const {
     LocalSlot(RefCell::new(Slot {
@@ -185,7 +196,9 @@ fn save(task: Key, registers: Context, _image: *const MaybeUninit<FpImage>) -> S
 }
 
 pub fn key() -> Key {
-    let bits = CURRENT.load(Relaxed);
+    let bits: u64;
+    // SAFETY: this CPU owns the task word following its TSS.
+    unsafe { asm!("mov {}, gs:[248]", out(reg) bits, options(nostack, preserves_flags, readonly)) }
     Key {
         slot: (bits >> 32) as usize,
         tid: bits as u32,
@@ -217,6 +230,14 @@ pub fn publish(key: Key, result: Option<u64>) -> bool {
     queue.results[key.slot] = result;
     queue.enqueue(key, State::Sleeping);
     true
+}
+
+pub fn remote_active() -> bool {
+    QUEUE
+        .try_lock(&PREEMPT, 0)
+        .unwrap()
+        .as_ref()
+        .is_some_and(|q| q.remote.is_some())
 }
 
 pub fn shutdown() {
@@ -276,10 +297,14 @@ pub fn clone_thread(
     let plan = request.admit(|| true, || current().tgid == 1, || false)?;
     // This boot profile has one shared VM, filesystem and descriptor set.
     // Only offer the forms whose side effects are implemented here.
-    use trames_kernel::credentials::namespace::transition::{FILES, FS, SIGHAND, THREAD, VM};
+    use trames_kernel::credentials::namespace::transition::{
+        FILES, FS, SIGHAND, SYSVSEM, THREAD, VM,
+    };
     const SHARED_THREAD: u64 = VM | FS | FILES | SIGHAND | THREAD;
     const TID_FLAGS: u64 = 0x100000 | 0x200000 | 0x1000000;
-    if !plan.threaded || args.flags & !(CLONE_SETTLS | TID_FLAGS) != SHARED_THREAD {
+    // This profile has no semop and therefore no undo entries. Accept
+    // both empty and shared empty undo lists via common clone admission.
+    if !plan.threaded || args.flags & !(CLONE_SETTLS | TID_FLAGS | SYSVSEM) != SHARED_THREAD {
         return Err(38);
     }
     if args.stack >= X86_64Abi::ADDRESS_LIMIT {
@@ -290,7 +315,7 @@ pub fn clone_thread(
     let task = queue.reserve().ok_or(11u32)?;
     let tid = task.tid;
     drop(owner);
-    // A single CPU owns birth until dispatch returns. Keep user stores
+    // The boot CPU owns birth until publication. Keep user stores
     // outside the queue guard, and only publish the initialized context.
     if let Some(address) = plan.parent_tid {
         futex::store_tid(address, tid);
@@ -302,17 +327,23 @@ pub fn clone_thread(
         tid,
         frame: *frame,
         fs: read_fs(),
+        pending_call: false,
     };
     plan.start.apply(&mut child);
     SLOTS[task.slot].0.borrow_mut().addresses = Some(ThreadAddresses::new(plan.clear_tid));
     let Saved(task) = save(task, child, _image);
-    QUEUE
-        .try_lock(&PREEMPT, 0)
-        .unwrap()
-        .as_mut()
-        .unwrap()
-        .enqueue(task, State::Starting);
-    super::quantum::competing();
+    let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
+    let queue = owner.as_mut().unwrap();
+    if smp::enabled() && queue.remote.is_none() {
+        queue.state[task.slot] = (tid, State::Remote);
+        queue.remote = Some(task);
+        drop(owner);
+        smp::launch(task);
+    } else {
+        queue.enqueue(task, State::Starting);
+        drop(owner);
+        super::quantum::competing();
+    }
     Ok(u64::from(tid))
 }
 
@@ -330,7 +361,42 @@ unsafe extern "C" {
 }
 
 #[no_mangle]
-extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut MaybeUninit<FpImage>) {
+extern "C" fn next_remote(frame: &mut Frame, image: *mut MaybeUninit<FpImage>) {
+    let task = smp::service();
+    assert!(!restore(task, None, frame, image, true));
+}
+
+#[no_mangle]
+extern "C" fn switch_task(
+    mut action: Action,
+    frame: &mut Frame,
+    image: *mut MaybeUninit<FpImage>,
+) -> u32 {
+    if smp::secondary() {
+        let task = key();
+        let Saved(_) = save(
+            task,
+            Context {
+                tid: task.tid,
+                frame: *frame,
+                fs: read_fs(),
+                pending_call: action == Action::Forward,
+            },
+            image,
+        );
+        smp::complete(action);
+        return 1;
+    }
+    // A migrated call has already left its original entry stack. Consume
+    // it once, on the new stack with the restored FS and FP image. No
+    // replay of user instructions and no recursive scheduler frames.
+    while action != Action::Return && switch_local(action, frame, image) {
+        action = super::dispatch(frame, image);
+    }
+    0
+}
+
+fn switch_local(action: Action, frame: &mut Frame, _image: *mut MaybeUninit<FpImage>) -> bool {
     assert!(action != Action::Return && !PREEMPT.disabled());
     let old = key();
     let action = if action == Action::Park && console::commit(old) {
@@ -343,12 +409,15 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut MaybeU
         && QUEUE
             .try_lock(&PREEMPT, 0)
             .unwrap()
-            .as_ref()
-            .is_none_or(|q| q.count == 0)
+            .as_mut()
+            .is_none_or(|q| {
+                q.collect();
+                q.count == 0
+            })
     {
         super::quantum::schedule(false);
         console::resume(old, frame);
-        return;
+        return false;
     }
     // Keep ownership until every register is safe in the task's own slot.
     // Only the CPU retains the return buffer. No task refers to the entry stack.
@@ -361,6 +430,7 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut MaybeU
                 tid: old.tid,
                 frame: *frame,
                 fs: read_fs(),
+                pending_call: false,
             },
             _image,
         );
@@ -373,6 +443,7 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut MaybeU
     let (chosen, result, competing) = loop {
         let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
         let queue = owner.get_or_insert_with(Queue::default);
+        queue.collect();
         let next = if let Some(departure) = departure.take() {
             queue.handoff(departure)
         } else {
@@ -388,8 +459,9 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut MaybeU
         if queue.free == (1 << TASKS) - 1 {
             break (None, None, false);
         }
+        let remote = queue.remote.is_some();
         drop(owner);
-        if !super::quantum::idle() {
+        if !super::quantum::idle(remote) {
             // No future clock event and this boot has no external devices.
             finish(0xbad6);
         }
@@ -402,17 +474,33 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut MaybeU
         super::shutdown(0x4d340001)
     };
     super::quantum::schedule(competing);
+    let pending = restore(chosen, result, frame, _image, false);
+    assert!(!PREEMPT.disabled());
+    pending
+}
+
+fn restore(
+    chosen: Key,
+    result: Option<u64>,
+    frame: &mut Frame,
+    _image: *mut MaybeUninit<FpImage>,
+    remote: bool,
+) -> bool {
     let mut next = SLOTS[chosen.slot].0.borrow_mut().registers.take().unwrap();
     assert_eq!(next.tid, chosen.tid);
     if let Some(value) = result {
         next.frame.rax = value;
     }
-    console::resume(chosen, &mut next.frame);
+    if !remote && !next.pending_call {
+        console::resume(chosen, &mut next.frame);
+    }
     assert!(next.frame.cs == 35 && next.frame.ss == 27);
     // A task may return into executable anonymous memory. IRET targets
     // CPL3 and the current page tables enforce user and execute rights.
     assert!(next.frame.rip < X86_64Abi::ADDRESS_LIMIT);
-    assert!(next.frame.rsp < 1 << 47 && next.frame.flags & 0x37000 == 0);
+    // Fault frames carry RF (bit 16) for the exact instruction retry.
+    // Preserve it across IRET while rejecting IOPL, NT and VM as before.
+    assert!(next.frame.rsp < 1 << 47 && next.frame.flags & 0x27000 == 0);
 
     // SAFETY: selection claimed this slot, including the FP image, before
     // dropping the queue guard. Only restore a complete trusted snapshot.
@@ -429,6 +517,7 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut MaybeU
         }
     }
     *frame = next.frame;
-    CURRENT.store(chosen.bits(), Relaxed);
-    assert!(!PREEMPT.disabled());
+    // SAFETY: interrupts masked, the slot now belongs to this CPU.
+    unsafe { asm!("mov gs:[248], {}", in(reg) chosen.bits(), options(nostack, preserves_flags)) }
+    next.pending_call
 }

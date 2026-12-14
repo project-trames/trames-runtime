@@ -21,6 +21,8 @@ def check(runner, image, rounds, edits, pages):
     if (re.findall(r'^OUTPUT (.*)$', result, re.M) != [b'Trames init\n'.hex()]
             or re.findall(r'result=(0x\w+)', result) != ['0x4d350100', '0x4d350025']):
         raise ValueError(result)
+    if re.findall(r'^REMOTE (.*)$', result, re.M) != ['1 0 0 1']:
+        raise ValueError('expected child migration on its first anonymous stack access')
     rows = [tuple(map(int, line.split())) for line in re.findall(r'^CPU (.*)$', result, re.M)]
     if len(rows) != 2 or rows[0][2] == rows[1][2]:
         raise ValueError(rows)
@@ -28,7 +30,7 @@ def check(runner, image, rounds, edits, pages):
         index, top, _, steps, sent, received, halts = row
         if index != cpu or top != (0xd0000 if cpu else 0x100000) or steps != rounds:
             raise ValueError(rows)
-        if sent > rounds + 2 * edits + (1 - cpu) or received > rows[1-cpu][4] or received > halts:
+        if sent > rounds + 2 * edits + 2 * (1 - cpu) or received > rows[1-cpu][4] or received > halts:
             raise ValueError(rows)
         if rounds >= 256 and not (sent and received and halts):
             raise ValueError('missing cross-CPU interrupts')
