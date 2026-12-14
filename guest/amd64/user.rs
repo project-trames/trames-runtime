@@ -39,8 +39,18 @@ pub fn span(address: u64, write: bool) -> usize {
     PAGE - address as usize % PAGE
 }
 
-// No concurrent revocation. Only the admitted prefix is
-// dereferenced. A timespec can straddle two independently protected pages.
+// The secondary uses the pinned supervisor alias for each anonymous
+// span. The boot CPU owns revocation and can copy through its user VA.
+// Low ELF pages remain pinned on both processors.
+fn copy_alias(address: u64, n: usize, write: bool) -> Result<Option<u64>, u32> {
+    if super::anonymous::contains(address) && super::smp::secondary() {
+        super::anonymous::resident_alias(address, n, write)
+    } else {
+        Ok(Some(address))
+    }
+}
+
+// A timespec can straddle two independently protected pages.
 pub fn read(
     mut address: u64,
     mut out: &mut [u8],
@@ -50,8 +60,11 @@ pub fn read(
         if n == 0 {
             return Err(trames_kernel::user_access::Failure::Error(14));
         }
-        // SAFETY: resident user source and a disjoint kernel buffer.
-        unsafe { copy(out.as_mut_ptr(), address as *const u8, n) }
+        match copy_alias(address, n, false).map_err(trames_kernel::user_access::Failure::Error)? {
+            None => out[..n].fill(0),
+            // SAFETY: resident source with IF masked and a disjoint buffer.
+            Some(source) => unsafe { copy(out.as_mut_ptr(), source as *const u8, n) },
+        }
         address += n as u64;
         out = &mut out[n..];
     }
@@ -64,8 +77,9 @@ pub fn write(mut address: u64, mut data: &[u8]) -> Result<(), u32> {
         if n == 0 {
             return Err(14);
         }
-        // SAFETY: resident user destination and a disjoint kernel buffer.
-        unsafe { copy(address as *mut u8, data.as_ptr(), n) }
+        let dest = copy_alias(address, n, true)?.ok_or(14u32)?;
+        // SAFETY: writable resident frame with IF masked and a disjoint buffer.
+        unsafe { copy(dest as *mut u8, data.as_ptr(), n) }
         address += n as u64;
         data = &data[n..];
     }

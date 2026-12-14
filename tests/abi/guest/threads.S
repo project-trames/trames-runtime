@@ -21,6 +21,8 @@ wave:
     inc r14d
     mov dword ptr [rip + ready], 0
     mov dword ptr [rip + gate], 0
+    cmp dword ptr [rip + mode], 4
+    je setup
     cmp dword ptr [rip + mode], 2
     jb setup
     // All tasks use one absolute deadline, including the parent in mode 2.
@@ -67,6 +69,17 @@ spawned:
     inc r12d
     cmp r12d, 16
     jb spawn
+    cmp dword ptr [rip + mode], 4
+    jne broadcast
+    // All sixteen slots are runnable. Each child must complete eight
+    // turns, with neither a yield nor a syscall inside this exchange.
+    mov dword ptr [rip + gate], 1
+busy:
+    cmp dword ptr [rip + gate], 121
+    jne busy
+    add dword ptr [rip + rest], 120
+    jmp join_all
+broadcast:
     mov eax, 24
     syscall
     lea rdi, [rip + ready]
@@ -149,6 +162,18 @@ child:
 #if USER_AVX
     vinsertf128 ymm13, ymm13, xmm13, 1
 #endif
+    cmp dword ptr [rip + mode], 4
+    jne notify
+    lea ecx, [r12 + 1]
+turn:
+    cmp dword ptr [rip + gate], ecx
+    jne turn
+    lock inc dword ptr [rip + gate]
+    add ecx, 15
+    cmp ecx, 120
+    jbe turn
+    jmp check_state
+notify:
     lea rdi, [rip + ready]
     lock inc dword ptr [rdi]
     mov eax, 202
@@ -173,6 +198,7 @@ await_release:
 released:
     mov eax, 24
     syscall
+check_state:
     cmp ebx, dword ptr fs:[0]
     jne fail
     cmp r14d, dword ptr fs:[8]

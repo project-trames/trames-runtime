@@ -30,6 +30,7 @@ pub enum Action {
     Park = 3,
     Forward = 4,
     Fault = 5,
+    Slice = 6,
 }
 
 struct Context {
@@ -42,6 +43,7 @@ struct Context {
 struct Slot {
     addresses: Option<ThreadAddresses>,
     registers: Option<Context>,
+    alarm: Option<(u64, super::time::Kind)>,
     // Hardware does not define every padding byte. Only hardware consumes it.
     fp: MaybeUninit<FpImage>,
 }
@@ -68,6 +70,7 @@ enum State {
     Remote,
     Active,
     Ready,
+    BootReady,
     Sleeping,
     RemoteSleeping,
 }
@@ -112,8 +115,12 @@ impl Queue {
     }
 
     fn enqueue(&mut self, key: Key, from: State) {
+        self.push(key, from, State::Ready);
+    }
+
+    fn push(&mut self, key: Key, from: State, ready: State) {
         assert!(self.state[key.slot] == (key.tid, from) && self.count < TASKS);
-        self.state[key.slot].1 = State::Ready;
+        self.state[key.slot].1 = ready;
         self.ready[(self.head + self.count) % TASKS] = key;
         self.count += 1;
     }
@@ -133,7 +140,7 @@ impl Queue {
         }
     }
 
-    fn select(&mut self) -> Option<Key> {
+    fn select(&mut self) -> Option<(Key, bool)> {
         if self.count == 0 {
             return None;
         }
@@ -141,9 +148,29 @@ impl Queue {
         let next = self.ready[self.head];
         self.head = (self.head + 1) % TASKS;
         self.count -= 1;
-        assert!(self.state[next.slot] == (next.tid, State::Ready));
+        let (tid, state) = self.state[next.slot];
+        assert!(tid == next.tid && matches!(state, State::Ready | State::BootReady));
         self.state[next.slot].1 = State::Active;
-        Some(next)
+        Some((next, state == State::BootReady))
+    }
+
+    // A forwarded syscall, rejected fault or descriptor continuation must
+    // run on the boot CPU. Remove the first transferable frame, keeping
+    // every other FIFO position stable. Only the live queue is examined.
+    fn lend(&mut self) -> Option<(Key, Option<u64>)> {
+        let offset = (0..self.count).find(|i| {
+            let key = self.ready[(self.head + i) % TASKS];
+            self.state[key.slot] == (key.tid, State::Ready)
+        })?;
+        let next = self.ready[(self.head + offset) % TASKS];
+        for i in (1..=offset).rev() {
+            self.ready[(self.head + i) % TASKS] = self.ready[(self.head + i - 1) % TASKS];
+        }
+        self.head = (self.head + 1) % TASKS;
+        self.count -= 1;
+        self.state[next.slot].1 = State::Remote;
+        self.remote = Some(next);
+        Some((next, self.results[next.slot].take()))
     }
 }
 
@@ -165,6 +192,7 @@ static SLOTS: [LocalSlot; TASKS] = [const {
     LocalSlot(RefCell::new(Slot {
         addresses: None,
         registers: None,
+        alarm: None,
         fp: MaybeUninit::uninit(),
     }))
 }; TASKS];
@@ -209,7 +237,7 @@ pub fn wake(key: Key, result: Option<u64>) -> bool {
 
 // A wake supplies a scalar result without touching the saved registers.
 // Timer delivery may run with no active peer during idle.
-pub fn publish(key: Key, result: Option<u64>) -> bool {
+fn publish(key: Key, result: Option<u64>) -> bool {
     let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
     let Some(queue) = owner.as_mut() else {
         return false;
@@ -219,34 +247,44 @@ pub fn publish(key: Key, result: Option<u64>) -> bool {
     }
     assert!(queue.results[key.slot].is_none());
     queue.results[key.slot] = result;
-    queue.enqueue(key, State::Sleeping);
+    queue.push(key, State::Sleeping, State::BootReady);
     true
+}
+
+// The secondary owns this slot until the release in smp::complete.
+pub fn defer_alarm(task: Key, at: u64, kind: super::time::Kind) {
+    let mut slot = SLOTS[task.slot].0.borrow_mut();
+    assert!(slot.alarm.is_none() && slot.registers.is_none());
+    slot.alarm = Some((at, kind));
 }
 
 // Only the boot CPU publishes runnable tasks. A peer can be selected
 // between registering its wait and releasing its saved frame. Leave the
 // result in the queue in that case, never touch its live register slot.
-pub fn wake_futex(key: Key) {
+pub fn complete_wait(key: Key, result: u64, notify: bool) {
     let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
     let queue = owner.as_mut().unwrap();
     let (tid, state) = queue.state[key.slot];
     assert!(tid == key.tid && queue.results[key.slot].is_none());
     match state {
         State::Remote => {
-            queue.results[key.slot] = Some(0);
+            queue.results[key.slot] = Some(result);
+            assert!(notify);
             futex::early();
         }
         State::RemoteSleeping if queue.remote.is_none() => {
             queue.state[key.slot].1 = State::Remote;
             queue.remote = Some(key);
             drop(owner);
-            smp::launch(key, Some(0));
+            smp::launch(key, Some(result));
         }
         State::RemoteSleeping | State::Sleeping => {
-            queue.results[key.slot] = Some(0);
+            queue.results[key.slot] = Some(result);
             queue.enqueue(key, state);
             drop(owner);
-            super::quantum::competing();
+            if notify {
+                super::quantum::competing();
+            }
         }
         _ => unreachable!(),
     }
@@ -262,15 +300,23 @@ fn collect() {
     if !smp::parked() {
         assert!(queue.results[task.slot].is_none());
         queue.remote = None;
-        queue.enqueue(task, State::Remote);
-    } else if let Some(result) = queue.results[task.slot].take() {
-        // Wake won before collection. The loan is renewed only after
-        // acquiring the complete GPR, FS and FP image.
-        drop(owner);
-        smp::launch(task, Some(result));
-    } else {
+        queue.push(task, State::Remote, State::BootReady);
+        return;
+    }
+    let result = queue.results[task.slot].take();
+    if result.is_none() {
         queue.remote = None;
         queue.state[task.slot].1 = State::RemoteSleeping;
+    }
+    drop(owner);
+    // The release/acquire loan also covers the deadline. A wake may
+    // already have won before the boot CPU could insert it. Discard that
+    // alarm before relaunch so it cannot target the next wait on this slot.
+    let alarm = SLOTS[task.slot].0.borrow_mut().alarm.take();
+    if let Some(result) = result {
+        smp::launch(task, Some(result));
+    } else if let Some((at, kind)) = alarm {
+        super::time::insert(task, at, kind);
     }
 }
 
@@ -288,6 +334,7 @@ pub fn shutdown() {
         let mut slot = slot.0.borrow_mut();
         slot.registers = None;
         slot.addresses = None;
+        slot.alarm = None;
     }
 }
 
@@ -440,7 +487,8 @@ extern "C" fn switch_task(
 fn switch_local(action: Action, frame: &mut Frame, _image: *mut MaybeUninit<FpImage>) -> bool {
     assert!(action != Action::Return && !PREEMPT.disabled());
     let old = key();
-    let action = if action == Action::Park && console::commit(old) {
+    let slice = action == Action::Slice;
+    let action = if slice || (action == Action::Park && console::commit(old)) {
         Action::Yield
     } else {
         action
@@ -450,15 +498,20 @@ fn switch_local(action: Action, frame: &mut Frame, _image: *mut MaybeUninit<FpIm
         super::quantum::deferred();
         collect();
         futex::drain();
-        if QUEUE
+        let (ready, remote) = QUEUE
             .try_lock(&PREEMPT, 0)
             .unwrap()
             .as_ref()
-            .is_none_or(|q| q.count == 0)
-        {
+            .map_or((false, false), |q| (q.count != 0, q.remote.is_some()));
+        if !ready {
             super::quantum::schedule(false);
             console::resume(old, frame);
             return false;
+        }
+        // Only request a peer handoff under actual runnable pressure.
+        // A bare IPI must not cause another IPI in reply indefinitely.
+        if slice && remote && smp::sharing() {
+            smp::rotate();
         }
     }
     // Keep ownership until every register is safe in the task's own slot.
@@ -496,12 +549,23 @@ fn switch_local(action: Action, frame: &mut Frame, _image: *mut MaybeUninit<FpIm
         let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
         let queue = owner.as_mut().unwrap();
         let next = queue.select();
-        if let Some(next) = next {
-            break (
-                Some(next),
-                queue.results[next.slot].take(),
-                queue.count != 0,
-            );
+        if let Some((next, boot_only)) = next {
+            // A single peer can stay local while a short forwarded call
+            // (often exit or yield) runs. Reconsider on the next full
+            // slice. With a deeper queue, fill the spare CPU immediately.
+            let balance = queue.count > 1 || (!boot_only && (slice || action != Action::Yield));
+            let loan = if balance && queue.count > 0 && queue.remote.is_none() && smp::enabled() {
+                queue.lend()
+            } else {
+                None
+            };
+            let result = queue.results[next.slot].take();
+            let competing = queue.count != 0;
+            drop(owner);
+            if let Some((task, value)) = loan {
+                smp::redistribute(task, value);
+            }
+            break (Some(next), result, competing);
         }
         if queue.free == (1 << TASKS) - 1 {
             break (None, None, false);

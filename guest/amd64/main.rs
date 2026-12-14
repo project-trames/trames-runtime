@@ -99,7 +99,7 @@ extern "C" fn preempt() -> Action {
     time::expire();
     PREEMPT.request();
     assert!(PREEMPT.take_request());
-    Action::Yield
+    Action::Slice
 }
 
 #[no_mangle]
@@ -117,7 +117,7 @@ extern "C" fn dispatch(frame: &mut Frame, image: *const core::mem::MaybeUninit<F
     if smp::secondary() {
         // Stay local for CPU-owned state. Forward before any side
         // effect or allocation, with the original syscall frame intact.
-        if !matches!(call, 39 | 186 | 218) && !(call == 202 && futex::local(entry.args)) {
+        if !matches!(call, 35 | 39 | 186 | 202 | 218 | 228 | 230) {
             return Action::Forward;
         }
         smp::hot_call();

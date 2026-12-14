@@ -89,12 +89,6 @@ fn errno(failure: Fault) -> u32 {
     }
 }
 
-// The boot CPU still owns clocks and faultable timespec copies.
-pub fn local(args: [u64; 6]) -> bool {
-    matches!(args[1], 1 | 129 | 10 | 138)
-        || (matches!(args[1], 0 | 128 | 9 | 137 | 265 | 393) && args[3] == 0)
-}
-
 pub fn dispatch(args: [u64; 6], frame: &mut Frame) -> Action {
     frame.rax = match execute(args) {
         Ok(Some(value)) => value,
@@ -182,7 +176,7 @@ fn wake(key: Key, count: u32, bits: u32) -> u64 {
 
 fn deliver(task: schedule::Key) {
     time::cancel(task);
-    schedule::wake_futex(task);
+    schedule::complete_wait(task, 0, true);
 }
 
 pub fn pending() -> bool {

@@ -20,7 +20,7 @@ static WALL: AtomicU64 = AtomicU64::new(0);
 
 fn counter() -> u64 {
     let (lo, hi): (u32, u32);
-    // SAFETY: the boot CPU has an invariant TSC for this run. Order the
+    // SAFETY: both CPUs share an invariant TSC for this run. Order the
     // sample after preceding work, including timespec import.
     unsafe {
         asm!("lfence", "rdtsc", out("eax") lo, out("edx") hi, options(nostack, preserves_flags))
@@ -127,6 +127,16 @@ static TIMERS: Timers = Timers(RefCell::new([None; schedule::TASKS]));
 
 pub fn register(at: u64, kind: Kind) {
     let owner = schedule::key();
+    if super::smp::secondary() {
+        // Resolve relative delays once, on entry. Transfer the absolute
+        // deadline with the task, even if the boot CPU is descheduled.
+        schedule::defer_alarm(owner, at, kind);
+    } else {
+        insert(owner, at, kind);
+    }
+}
+
+pub fn insert(owner: schedule::Key, at: u64, kind: Kind) {
     let mut timers = TIMERS.0.borrow_mut();
     assert!(timers.last().unwrap().is_none());
     let i = timers.partition_point(|slot| slot.is_some_and(|v| v.at <= at));
@@ -177,7 +187,7 @@ pub fn expire() -> bool {
                 (-110i64) as u64
             }
         };
-        assert!(schedule::publish(alarm.owner, Some(code)));
+        schedule::complete_wait(alarm.owner, code, false);
         ready = true;
     }
     ready

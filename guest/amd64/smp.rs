@@ -166,6 +166,11 @@ pub fn shutdown() {
         }
         // SAFETY: after the last task handoff both counters are stable.
         unsafe {
+            (0xa270 as *mut [u32; 3]).write_volatile([
+                ROTATIONS.load(Relaxed),
+                YIELDS.load(Relaxed),
+                LOANS.load(Relaxed),
+            ]);
             (0xa1c0 as *mut [u64; 6]).write_volatile([
                 LOCAL_FAULTS.load(Relaxed),
                 BATCHES.load(Relaxed),
@@ -329,11 +334,24 @@ static RETURNED: AtomicBool = AtomicBool::new(true);
 static STARTS: AtomicU32 = AtomicU32::new(0);
 static CALLS: AtomicU32 = AtomicU32::new(0);
 static FAULTS: AtomicU32 = AtomicU32::new(0);
+static ROTATIONS: AtomicU32 = AtomicU32::new(0);
+static YIELDS: AtomicU32 = AtomicU32::new(0);
+static LOANS: AtomicU32 = AtomicU32::new(0);
 static HOT: AtomicU32 = AtomicU32::new(0);
 
 pub fn launch(key: schedule::Key, result: Option<u64>) {
     RETURNED.store(false, Relaxed);
     submit(Request::Run(key, result));
+}
+
+pub fn rotate() {
+    ROTATIONS.store(ROTATIONS.load(Relaxed) + 1, Relaxed);
+    interrupt(0, 66);
+}
+
+pub fn redistribute(task: schedule::Key, value: Option<u64>) {
+    LOANS.store(LOANS.load(Relaxed) + 1, Relaxed);
+    launch(task, value);
 }
 
 pub fn returned() -> bool {
@@ -353,6 +371,7 @@ pub fn complete(action: schedule::Action) {
     let counter = match action {
         schedule::Action::Forward => Some(&CALLS),
         schedule::Action::Fault => Some(&FAULTS),
+        schedule::Action::Yield if !STOPPING.load(Acquire) => Some(&YIELDS),
         schedule::Action::Yield | schedule::Action::Park => None,
         _ => unreachable!(),
     };

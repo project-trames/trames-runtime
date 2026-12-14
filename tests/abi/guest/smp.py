@@ -22,7 +22,7 @@ def check(runner, image, rounds, edits, pages):
             or re.findall(r'result=(0x\w+)', result) != ['0x4d350100', '0x4d350025']):
         raise ValueError(result)
     if re.findall(r'^REMOTE (.*)$', result, re.M) != ['1 1 1 0']:
-        raise ValueError('expected local stack access and a local futex wake followed by yield')
+        raise ValueError(result)
     if re.findall(r'^SHARED (.*)$', result, re.M) != ['1 0 0 1']:
         raise ValueError('missing local zero promotion or unexpected shootdown')
     rows = [tuple(map(int, line.split())) for line in re.findall(r'^CPU (.*)$', result, re.M)]

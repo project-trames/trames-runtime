@@ -29,6 +29,14 @@ def exercise(runner, source):
     print(source, hz, halts, duration, second, woke, ns, flush=True)
     if not hz or halts < 2 or duration + second > ns * 1.01:
         raise ValueError('unexpected clock or idle state')
+    if re.search(r'^REMOTE ', result, re.M):
+        starts, calls, forwarded, faults = map(int, re.search(r'^REMOTE (.*)$', result, re.M)[1].split())
+        waits, wakes, expired, early, peer, peer_wakes = map(
+            int, re.search(r'^FUTEX (.*)$', result, re.M)[1].split())
+        if ((starts, calls, forwarded, faults) != (3 + woke, 6, 1, 0)
+                or peer != 1 + woke or peer_wakes or expired != 5 or early > woke
+                or waits + peer != wakes + expired):
+            raise ValueError(f'unexpected timed migration: {result}')
     return woke
 
 

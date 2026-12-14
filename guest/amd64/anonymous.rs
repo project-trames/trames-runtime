@@ -343,22 +343,32 @@ pub fn contains(address: u64) -> bool {
     (BASE..END).contains(&address)
 }
 
-/// Revalidate a preflighted aligned futex word under its bucket. IF
-/// stays clear through the load, so the other CPU cannot finish the
-/// shootdown required to recycle the backing frame. Use the pinned
-/// supervisor alias even if the user leaf is concurrently replaced.
-pub fn resident_word(address: u64) -> Result<u32, u32> {
-    let word = leaf(start(address, 4).ok_or(14u32)?).load(Acquire);
-    if word & 5 != 5 {
+/// Revalidate a preflighted single-page span with IF clear. A concurrent
+/// revoke cannot finish the shootdown and recycle the frame until we
+/// next enable interrupts. None denotes the immutable zero frame.
+/// Never keep this alias across a rendezvous or the next page admission.
+pub(super) fn resident_alias(address: u64, len: usize, write: bool) -> Result<Option<u64>, u32> {
+    let offset = address % PAGE_SIZE;
+    assert!(len as u64 <= PAGE_SIZE - offset);
+    let word = leaf(start(address, len as u64).ok_or(14u32)?).load(Acquire);
+    let required = if write { 7 } else { 5 };
+    if word & required != required {
         return Err(14);
     }
     let frame = word & FRAME;
     if frame == ZERO {
-        return Ok(0);
+        return Ok(None);
     }
-    let alias = END + frame - BASE + address % PAGE_SIZE;
-    // SAFETY: present pool frame, resident alias, ordinary aligned load.
-    Ok(unsafe { super::user::load_word(alias) })
+    Ok(Some(END + frame - BASE + offset))
+}
+
+/// The caller holds the futex bucket with IF clear.
+pub fn resident_word(address: u64) -> Result<u32, u32> {
+    match resident_alias(address, 4, false)? {
+        None => Ok(0),
+        // SAFETY: present pool frame, resident alias, ordinary aligned load.
+        Some(alias) => Ok(unsafe { super::user::load_word(alias) }),
+    }
 }
 
 /// Kernel copies and hardware faults share admission. Both processors

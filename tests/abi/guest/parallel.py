@@ -29,8 +29,16 @@ def check(runner, path, count, *, cooperative=False):
     exits = ['0x4d350100'] * (count - 1) + ['0x4d350000']
     if result.returncode or re.findall(r'result=(0x\w+)', s) != exits:
         raise ValueError(f'{path}: rc={result.returncode} {s[-500:]} {result.stderr[-250:]}')
-    if count == 2 and re.findall(r'^REMOTE (.*)$', s, re.M) != ['33 97 32 0']:
-        raise ValueError(f'unexpected task transfers: {s[-500:]}')
+    if count == 2:
+        # A full time slice can redistribute the second runnable frame
+        # after the child's yield was forwarded. Each extra loan ends
+        # in exactly one additional forwarded syscall. With two tasks
+        # there is never pressure to interrupt an active secondary.
+        requests, returns, loans = map(int, re.search(r'^BALANCE (.*)$', s, re.M)[1].split())
+        remote = tuple(map(int, re.search(r'^REMOTE (.*)$', s, re.M)[1].split()))
+        if (requests or returns or (cooperative and loans)
+                or remote != (33 + loans, 97, 32 + loans, 0)):
+            raise ValueError(f'unexpected task transfers: {s[-500:]}')
     if cooperative and not re.search(r'^TIMER \d+ 0 0$', s, re.M):
         raise ValueError('unexpected timer in cooperative run')
     alloc, free, _ = map(int, re.search(r'^HEAP (.*)$', s, re.M)[1].split())
