@@ -249,7 +249,10 @@ impl Files {
                     } else {
                         (id, None)
                     };
-                    let slot = self.node_slot(id, O_PATH | (flags & O_CLOEXEC), end);
+                    let mut slot = self.node_slot(id, O_PATH | (flags & O_CLOEXEC), end);
+                    if self.root.ram(id).is_some_and(|r| r.retired.is_some()) {
+                        self.hub.open(&self.root, &mut slot);
+                    }
                     self.table.insert(number, slot);
                     return Ok(number.into());
                 }

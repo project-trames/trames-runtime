@@ -43,6 +43,7 @@ pub use descriptors::{inherit, leave};
 use fdinfo::Leaf;
 mod event;
 mod inotify;
+mod memfd;
 mod metadata;
 mod mount;
 mod mount_fd;
@@ -79,10 +80,18 @@ pub(crate) struct Description {
     pos: RefCell<PositionState>,
     lease: Option<inotify::Lease>,
     _pin: Option<Rc<()>>,
+    retired: Option<Rc<crate::root::Retired>>,
     _writer: Option<Rc<()>>,
     _mount: Option<Rc<()>>,
     control: Option<alloc::boxed::Box<transfer::Control>>,
     pty: Option<pty::End>,
+}
+impl Drop for Description {
+    fn drop(&mut self) {
+        if let (Some(retired), Object::Node(id)) = (&self.retired, &self.object) {
+            retired.mark(*id);
+        }
+    }
 }
 struct Slot {
     open: Rc<Description>,
@@ -97,6 +106,7 @@ impl Slot {
                 pos: RefCell::default(),
                 lease: None,
                 _pin: None,
+                retired: None,
                 _writer: None,
                 _mount: None,
                 control: None,
@@ -374,6 +384,7 @@ impl Files {
         let mut slot = Slot::new(Object::Node(id), flags & !pty::O_NOCTTY);
         let open = Rc::get_mut(&mut slot.open).unwrap();
         open._pin = self.root.pin(id);
+        open.retired = self.root.ram(id).and_then(|r| r.retired.clone());
         if self.root.control(id) {
             open.control = Some(alloc::boxed::Box::new(transfer::Control::new(
                 self.root.number(id),
@@ -580,6 +591,7 @@ impl Files {
                 pipe::control(&slot.open, cmd, arg)
             }
             1031 | 1032 => Err(9),
+            1033 | 1034 => self.seals(fd, (cmd == 1033).then_some(arg)),
             _ => Err(38),
         }
     }
@@ -629,6 +641,7 @@ impl Files {
         let fd = a[0] as u32;
         match n {
             52..=55 | 452 => self.metadata(n, a),
+            279 => self.memfd_create(a[0], a[1] as u32),
             179 => crate::system_info::sysinfo(&mut self.root, a[0]),
             48 | 439 => self.access(
                 fd,
@@ -1020,7 +1033,7 @@ impl Files {
         if (matches!(
             n,
             19 | 20 | 23 | 24 | 26 | 40 | 428
-                ..=433 | 442 | 56 | 59 | 74 | 85 | 198 | 199 | 202 | 242 | 437
+                ..=433 | 442 | 56 | 59 | 74 | 85 | 198 | 199 | 202 | 242 | 279 | 437
         ) || n == 25 && matches!(args[1] as u32, 0 | 1030))
             && crate::arena::metadata_room() < 8192
         {
@@ -1111,8 +1124,13 @@ impl Files {
                 // A read-only view of a provider file can observe write
                 // completions even if the descriptor also allows writes.
                 // Only tmpfs can retain EL0 writes without provider flush.
-                let shared_write =
-                    shared && access == 2 && !read_only && self.root.ram(id).is_some();
+                let ram = self.root.ram(id);
+                let sealed = shared
+                    && ram.is_some_and(|r| trames_kernel::files::memfd::denies_write(r.seals(id)));
+                if sealed && a[2] & 2 != 0 {
+                    return Err(1);
+                }
+                let shared_write = shared && access == 2 && !read_only && !sealed && ram.is_some();
                 if shared && a[2] & 2 != 0 && !shared_write {
                     return Err(19);
                 }

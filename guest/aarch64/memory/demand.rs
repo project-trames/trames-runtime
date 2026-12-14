@@ -330,6 +330,9 @@ impl Probe {
             }
             159 if a as u32 <= crate::process::MAX_GROUPS => self.input(b, a as u32 as u64 * 4)?,
             160 => self.output(a, 390)?,
+            279 if trames_kernel::files::memfd::validate_flags(b as u32).is_ok() => {
+                self.bounded_string(a, (trames_kernel::files::memfd::NAME_MAX + 1) as u64)?
+            }
             179 => self.output(a, trames_kernel::system_info::SIZE as u64)?,
             170 | 171 if crate::process::sys_admin() => {
                 if let Some(n) = trames_kernel::query::uts_length(b) {

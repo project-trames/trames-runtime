@@ -184,6 +184,9 @@ pub(super) struct Lease {
 }
 impl Lease {
     fn event(&self, mask: u32) {
+        if self.close == 0 {
+            return;
+        }
         let mut index = self.hub.0.borrow_mut();
         if !index.marks.0.is_empty() {
             index.file(self.id, mask)
@@ -296,6 +299,15 @@ impl Index {
 
 impl Hub {
     pub(super) fn open(&self, root: &Root, slot: &mut Slot) {
+        self.register(root, slot, true);
+    }
+    // The kernel-created memfd description suppresses file events.
+    // Keep the inode watch alive for metadata edits and final deletion.
+    // A fresh open via /proc/self/fd receives ordinary file events.
+    pub(super) fn anonymous(&self, root: &Root, slot: &mut Slot) {
+        self.register(root, slot, false);
+    }
+    fn register(&self, root: &Root, slot: &mut Slot, notify: bool) {
         let open = Rc::get_mut(&mut slot.open).unwrap();
         let Object::Node(id) = open.object else {
             unreachable!()
@@ -307,10 +319,13 @@ impl Hub {
             parent: e.parent,
             name: e.name.to_vec(),
             directory: e.directory,
+            // A newly created memfd starts unlinked. Retire its watch
+            // when the last description (including mapped ones) dies.
+            orphan: root.ram(id).is_some_and(|r| r.retired.is_some()),
             ..Live::default()
         });
         link.refs += 1;
-        let close = if open.flags.path_only() {
+        let close = if !notify || open.flags.path_only() {
             0
         } else {
             ix.event(e, fs::OPEN, false);

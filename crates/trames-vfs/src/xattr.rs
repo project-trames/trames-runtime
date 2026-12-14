@@ -581,7 +581,11 @@ impl Vfs {
                 } else if name == acl::DEFAULT && !matches!(n.content, Content::Directory) {
                     return Err(Errno(13));
                 } else if name == acl::ACCESS {
-                    n.mode = acl::mode(value, n.mode);
+                    let mode = acl::mode(value, n.mode);
+                    if let Some(seals) = n.seals {
+                        trames_kernel_files::memfd::check_mode(seals, n.mode, mode)?;
+                    }
+                    n.mode = mode;
                     if !acl::extended(value) {
                         next = None;
                     }

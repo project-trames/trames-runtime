@@ -576,6 +576,9 @@ impl Vfs {
         {
             return Err(Errno(1));
         }
+        if let Some(seals) = n.seals {
+            trames_kernel_files::memfd::check_mode(seals, n.mode, mode)?;
+        }
         let old_mode = n.mode;
         let old_time = n.times[2];
         let old_acl = n.xattrs.get(acl::ACCESS).cloned();

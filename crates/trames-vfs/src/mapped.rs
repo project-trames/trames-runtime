@@ -1616,7 +1616,10 @@ impl MappingFile {
         if shared && writable && readonly {
             return Err(Errno(30));
         }
-        let sealed = node.borrow().seals.is_some_and(|s| s & 0x18 != 0);
+        let sealed = node
+            .borrow()
+            .seals
+            .is_some_and(trames_kernel_files::memfd::denies_write);
         if shared && writable && sealed {
             return Err(Errno(1));
         }

@@ -7,11 +7,14 @@ use alloc::{borrow::Cow, collections::BTreeMap, rc::Rc};
 use trames_kernel::files::{mount::*, terminal::devpts::DevptsOptions};
 
 const SLOTS: usize = 32;
+// A private shmem superblock has no namespace edge. It must remain
+// available even when all public mount slots have been occupied.
+const SHMEM: usize = SLOTS;
 pub(super) const FIXED: usize = 32;
 pub(super) const RAM_WIDTH: usize = 4096;
 // devpts has two fixed entries in addition to 4096 possible slaves.
 const WIDTH: usize = 4098;
-pub(super) const STORE_BASE: usize = MAX + SLOTS * WIDTH;
+pub(super) const STORE_BASE: usize = MAX + (SLOTS + 1) * WIDTH;
 
 const fn entry(name: &'static [u8], mode: u32, data: &'static [u8]) -> Node<'static> {
     Node {
@@ -299,8 +302,8 @@ impl Mounts {
         }
     }
     fn collect(&mut self) {
-        let mut keep = 0u32;
-        let mut groups = [None; SLOTS];
+        let mut keep = 1u64 << SHMEM;
+        let mut groups = [None; SLOTS + 1];
         for (i, item) in self.slots.iter().enumerate() {
             if let Some(m) = item {
                 groups[i] = self.group(i);
@@ -475,14 +478,36 @@ impl Root {
         self.link_tree(id, target, guard);
         Ok(())
     }
+    // One internal shmem instance for the lifetime of the Guest.
+    pub fn shmem(&mut self, owner: trames_kernel::files::permission::Inode) -> Result<usize, u32> {
+        let id = base(SHMEM);
+        if self.mounted(id).is_some() {
+            return Ok(id);
+        }
+        let mut tree = Tree::new(b"tmpfs", b"", owner)?;
+        tree.device = 16;
+        tree.options.as_mut().unwrap().bytes = trames_kernel::files::memfd::CAPACITY;
+        self.new_tree(tree, None, MS_NOSUID | MS_NODEV, true)
+    }
+
     // Allocate the instance and its stable id before publishing any edge.
     // The caller must acquire a descriptor/context reference or attach it
     // before yielding the file owner.
     pub fn detached_tree(
         &mut self,
+        tree: Tree,
+        source: Option<usize>,
+        flags: u64,
+    ) -> Result<usize, u32> {
+        self.new_tree(tree, source, flags, false)
+    }
+
+    fn new_tree(
+        &mut self,
         mut tree: Tree,
         source: Option<usize>,
         flags: u64,
+        shmem: bool,
     ) -> Result<usize, u32> {
         if source.is_some() && tree.pts.is_some() {
             return Err(95);
@@ -491,15 +516,20 @@ impl Root {
             return Err(12);
         }
         self.3.collect();
-        let i = self
-            .3
-            .slots
-            .iter()
-            .position(Option::is_none)
-            .unwrap_or(self.3.slots.len());
-        if i == SLOTS {
-            return Err(28);
-        }
+        let i = if shmem {
+            SHMEM
+        } else {
+            let i = self
+                .3
+                .slots
+                .iter()
+                .position(Option::is_none)
+                .unwrap_or(self.3.slots.len());
+            if i >= SLOTS {
+                return Err(28);
+            }
+            i
+        };
         let first = source.map_or(0, index);
         self.3.serial += 1;
         if tree.device == 0 {
@@ -538,11 +568,11 @@ impl Root {
             _target: None,
             context: Rc::new(()),
             writers: Rc::new(()),
-            movable: true,
+            movable: !shmem,
             pin: Rc::new(()),
         };
-        if i == self.3.slots.len() {
-            self.3.slots.push(None);
+        if i >= self.3.slots.len() {
+            self.3.slots.resize_with(i + 1, || None);
         }
         self.3.slots[i] = Some(m);
         Ok(base(i) + first)
@@ -647,7 +677,7 @@ impl Root {
             return Err(22);
         }
         let root = slot(id).unwrap();
-        let mut selected = 0u32;
+        let mut selected = 0u64;
         for (i, m) in self.3.slots.iter().enumerate() {
             let Some(m) = m else { continue };
             if i != root && (!recursive || !self.3.inside(i, root)) {

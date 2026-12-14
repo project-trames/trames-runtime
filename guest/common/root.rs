@@ -45,6 +45,7 @@ mod mounts;
 #[path = "ramfs.rs"]
 mod ramfs;
 pub use mounts::Tree;
+pub(crate) use ramfs::Retired;
 #[path = "store.rs"]
 mod store;
 pub use store::{xattr_reply, Attribute, Edit, Entry, BLOCK_SIZE};

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
+use trames_kernel_files::memfd as policy;
 
 /// Imported name/flags for an anonymous memory file. Validation consumes no
 /// filesystem/Files resource, and the accepted name never points into guest RAM.
@@ -8,10 +9,10 @@ pub struct MemfdParameters {
     flags: u32,
 }
 fn validate(name: &[u8], flags: u32) -> Result<()> {
-    if name.len() > 249 || flags & !3 != 0 {
+    if name.len() > policy::NAME_MAX {
         Err(Errno(22))
     } else {
-        Ok(())
+        policy::validate_flags(flags)
     }
 }
 impl MemfdParameters {
@@ -23,7 +24,7 @@ impl MemfdParameters {
         vfs.memfd_publish(&self.name, self.flags)
     }
 }
-pub const MEMFD_BYTES: u64 = 128 * 1024 * 1024;
+pub const MEMFD_BYTES: u64 = policy::CAPACITY;
 #[derive(Clone, Copy)]
 pub(super) enum FileResize {
     Truncate(u64),
@@ -255,8 +256,8 @@ impl Vfs {
             if length > i64::MAX as u64 {
                 return Err(Errno(22));
             }
-            if seals.is_some_and(|s| s & 2 != 0 && length < old || s & 4 != 0 && length > old) {
-                return Err(Errno(1));
+            if let Some(s) = seals {
+                policy::check_size(s, old, length)?;
             }
             if length > old && length > self.file_size_limit.get() {
                 self.file_size_signal.set(true);
@@ -397,6 +398,7 @@ impl Vfs {
         fs.admit_inode()?;
         let inode = fs.next_inode;
         fs.next_inode = inode.checked_add(1).ok_or(Errno(28))?;
+        let (permissions, seals) = policy::initial(flags);
         let node = Arc::new(Inode::new(Node {
             identity: 0,
             record_locks: std::sync::OnceLock::new(),
@@ -407,7 +409,7 @@ impl Vfs {
             // This unpublished inode reserves its actual original quota while
             // the native backing is created without the filesystem lock.
             content: Content::File(storage::FileData::memory(Vec::new())),
-            mode: 0o100777,
+            mode: 0o100000 | permissions,
             uid: self.credentials.fsuid,
             gid: self.credentials.fsgid,
             volatile: false,
@@ -415,7 +417,7 @@ impl Vfs {
             links: 0,
             times: [storage::Timestamp::now(); 3],
             xattrs: BTreeMap::new(),
-            seals: Some(if flags & 2 != 0 { 0 } else { 1 }),
+            seals: Some(seals),
         }));
         fs.track_inode(&node)?;
         let budget = fs.shared_budget.clone();
@@ -535,12 +537,7 @@ impl Vfs {
             None => return Err(Errno(22)),
         };
         let Some(add) = add else { return Ok(current) };
-        if add & !31 != 0 {
-            return Err(Errno(22));
-        }
-        if o.flags.get() & 3 != 2 || current & 1 != 0 {
-            return Err(Errno(1));
-        }
+        let next = policy::addition(current, add, matches!(o.flags.get() & 3, 1 | 2), n.mode)?;
         if state.lease.is_none() {
             if let Content::File(data) = &mut n.content {
                 state.lease = match data.begin_transaction()? {
@@ -557,8 +554,8 @@ impl Vfs {
             .lease
             .as_ref()
             .map(trames_shared::FileTransactionLease::enter);
-        let accepted = *state.accepted.get_or_insert(current | add);
-        if add & 8 != 0 {
+        let accepted = *state.accepted.get_or_insert(next);
+        if accepted & !current & policy::WRITE != 0 {
             if let Content::File(storage::FileData::Mapped(mapped)) = &n.content {
                 if mapped.has_writers() {
                     return Err(Errno(16));
@@ -626,6 +623,36 @@ mod source_tests;
 mod future_write_tests {
     use super::*;
     use trames_memory::{Memory, Permissions, PAGE_SIZE};
+    #[test]
+    fn memfd_execute_seals_preserve_mode_and_imply_content_protection() {
+        let mut v = Vfs::default();
+        assert!(matches!(v.memfd_create(b"conflict", 24), Err(Errno(22))));
+        let fd = v.memfd_create(b"noexec", 8).unwrap();
+        assert_eq!(v.seals(fd, None), Ok(32));
+        assert_eq!(v.chmod_fd(fd, 0o755), Err(Errno(1)));
+        v.chmod_fd(fd, 0o600).unwrap();
+        v.write(fd, b"ok").unwrap();
+        v.seals(fd, Some(1)).unwrap();
+        let exec = v.memfd_create(b"exec", 18).unwrap();
+        v.write(exec, b"image").unwrap();
+        v.seals(exec, Some(32)).unwrap();
+        assert_eq!(v.seals(exec, None), Ok(62));
+        assert_eq!(v.chmod_fd(exec, 0o600), Err(Errno(1)));
+        assert_eq!(v.pwrite(exec, b"x", 0), Err(Errno(1)));
+        assert_eq!(v.truncate_fd(exec, 0), Err(Errno(1)));
+    }
+
+    #[test]
+    fn memfd_grow_seal_returns_only_completed_pages() {
+        let mut v = Vfs::default();
+        let fd = v.memfd_create(b"short", 2).unwrap();
+        v.truncate_fd(fd, 9000).unwrap();
+        v.seals(fd, Some(4)).unwrap();
+        assert_eq!(v.pwrite(fd, &[1; 8901], 100), Ok(8092));
+        assert_eq!(v.pread(fd, 2, 8191).unwrap(), [1, 0]);
+        assert_eq!(v.pwrite(fd, &[2; 809], 8192), Err(Errno(1)));
+    }
+
     #[test]
     fn future_write_preserves_old_vma_rights_but_denies_new_write_entries() {
         let mut v = Vfs::default();

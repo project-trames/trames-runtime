@@ -83,6 +83,9 @@ impl Info {
         let task = schedule::live(self.tid).map_err(|_| 2u32)?;
         let slot = files.table.member(task).get(&self.fd).ok_or(2u32)?;
         if let Object::Node(id) = slot.open.object {
+            if let Some(name) = files.root.ram(id).and_then(|r| r.memfd_target(id)) {
+                return Ok(name.to_vec());
+            }
             return files.root.directory_path(id).map(Cow::into_owned);
         }
         let stat = files.slot_stat(slot)?;

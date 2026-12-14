@@ -832,11 +832,14 @@ impl Vfs {
                     let count = Self::write_length(position, bytes.len(), file_size_limit, || {
                         self.file_size_signal.set(true)
                     })?;
+                    let count = match seals {
+                        Some(s) => {
+                            trames_kernel_files::memfd::write_len(s, b.len(), position, count)?
+                        }
+                        None => count,
+                    };
                     let bytes = &bytes[..count];
                     let end = position + count as u64;
-                    if seals.is_some_and(|s| s & 0x18 != 0 || s & 4 != 0 && end > b.len()) {
-                        return Err(Errno(1));
-                    }
                     let available = if seals.is_some() {
                         memfd_available
                     } else {

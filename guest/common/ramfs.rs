@@ -8,7 +8,9 @@ use alloc::{
     rc::Rc,
     vec::Vec,
 };
+use core::cell::Cell;
 use trames_kernel::files::{
+    memfd,
     permission::Inode,
     statfs::Capacity,
     times::{Stamp, Times},
@@ -23,6 +25,7 @@ struct Name {
 }
 #[derive(Default)]
 struct Object {
+    seals: Option<u32>,
     xattrs: trames_kernel::files::xattr::Attributes,
     mode: u32,
     uid: u32,
@@ -70,7 +73,38 @@ impl Object {
         }
     }
 }
+// Closing an anonymous OFD can happen under the descriptor or page
+// table borrow. Queue the final release without allocating, reaching
+// back into Root, or scanning all live memfds on every write.
+const WORDS: usize = super::mounts::RAM_WIDTH.div_ceil(64);
+const _: () = assert!(WORDS <= 64);
+pub(crate) struct Retired {
+    pending: Cell<u64>,
+    slots: [Cell<u64>; WORDS],
+}
+impl Retired {
+    pub(crate) fn mark(&self, id: usize) {
+        let i = super::mounts::index(id);
+        let bits = &self.slots[i / 64];
+        bits.set(bits.get() | 1 << (i % 64));
+        self.pending.set(self.pending.get() | 1 << (i / 64));
+    }
+    fn pop(&self) -> Option<usize> {
+        let pending = self.pending.get();
+        if pending == 0 {
+            return None;
+        }
+        let i = pending.trailing_zeros() as usize;
+        let word = self.slots[i].get();
+        self.slots[i].set(word & (word - 1));
+        if word.is_power_of_two() {
+            self.pending.set(pending & (pending - 1));
+        }
+        Some(i * 64 + word.trailing_zeros() as usize)
+    }
+}
 pub struct Ram {
+    pub(crate) retired: Option<Rc<Retired>>,
     root: usize,
     names: BTreeMap<usize, Name>,
     objects: BTreeMap<u64, Object>,
@@ -104,6 +138,7 @@ impl Ram {
             )]),
             objects: BTreeMap::from([(ino, Object::new(inode, DIR, &[], crate::time::file_now()))]),
             dead: Default::default(),
+            retired: None,
             next: ino + 1,
             hint: root + super::mounts::FIXED,
             readonly: false,
@@ -270,6 +305,19 @@ impl Ram {
         }
     }
     pub(super) fn reap(&mut self) {
+        while let Some(index) = self.retired.as_ref().and_then(|r| r.pop()) {
+            let id = self.root + index;
+            // A second OFD opened through proc may still hold the pin.
+            // Its final drop will mark this slot again. Mappings and
+            // queued SCM_RIGHTS retain the OFD itself.
+            if Rc::strong_count(&self.names[&id].pin) != 1 {
+                continue;
+            }
+            let name = self.names.remove(&id).unwrap();
+            let o = self.objects.remove(&name.ino).unwrap();
+            self.used -= o.allocated() as u64;
+            self.hint = self.hint.min(id);
+        }
         while let Some(id) = self.dead.iter().copied().find(|id| {
             Rc::strong_count(&self.names[id].pin) == 1
                 && (self.node(*id).kind() != DIR
@@ -329,6 +377,9 @@ impl Ram {
         if self.child(dir, part).is_some() {
             return Err(17);
         }
+        self.reserve_name()
+    }
+    fn reserve_name(&mut self) -> Result<usize, u32> {
         self.reap();
         if crate::arena::metadata_room() < 24576 {
             return Err(12);
@@ -340,6 +391,62 @@ impl Ram {
             return Err(28);
         }
         Ok(self.hint)
+    }
+    // Publish a nameless inode directly into the private tree. Its
+    // diagnostic name is never a component of a lookup or readdir.
+    pub fn anonymous(
+        &mut self,
+        inode: Inode,
+        name: &[u8],
+        seals: u32,
+        time: Stamp,
+    ) -> Result<usize, u32> {
+        let id = self.reserve_name()?;
+        if self.objects.len() >= self.limit {
+            return Err(28);
+        }
+        let ino = self.next;
+        self.next += 1;
+        let mut o = Object::new(inode, super::FILE, &[], time);
+        o.links = 0;
+        o.seals = Some(seals);
+        o.target = [b"/memfd:".as_slice(), name, b" (deleted)"].concat();
+        self.objects.insert(ino, o);
+        self.names.insert(
+            id,
+            Name {
+                parent: self.root,
+                part: Vec::new(),
+                ino,
+                pin: Rc::new(()),
+            },
+        );
+        self.retired.get_or_insert_with(|| {
+            Rc::new(Retired {
+                pending: Cell::new(0),
+                slots: [const { Cell::new(0) }; WORDS],
+            })
+        });
+        Ok(id)
+    }
+    pub fn memfd_target(&self, id: usize) -> Option<&[u8]> {
+        let o = self.object(id);
+        o.seals.map(|_| o.target.as_slice())
+    }
+    pub fn seals(&self, id: usize) -> u32 {
+        self.object(id).seals.unwrap_or(memfd::SEAL)
+    }
+    pub fn seal(&mut self, id: usize, next: u32) {
+        let o = self.object_mut(id);
+        debug_assert!(o.seals.is_some());
+        o.seals = Some(next);
+    }
+    pub fn write_len(&self, id: usize, offset: u64, len: usize) -> Result<usize, u32> {
+        let o = self.object(id);
+        match o.seals {
+            None => Ok(len),
+            Some(s) => memfd::write_len(s, o.file.size() as u64, offset, len).map_err(|e| e.0),
+        }
     }
     pub fn create(
         &mut self,
@@ -537,8 +644,11 @@ impl Ram {
         let free = self.bytes - self.used;
         let o = self.object_mut(id);
         let before = o.allocated();
-        let end = end as usize;
         let old = o.file.size();
+        if let Some(s) = o.seals {
+            memfd::check_size(s, old as u64, end).map_err(|e| e.0)?;
+        }
+        let end = end as usize;
         if end > old {
             o.trim();
             let growth = o.span(old, end);
@@ -568,6 +678,7 @@ impl Ram {
         clear: u32,
         time: Stamp,
     ) -> Result<usize, u32> {
+        let bytes = &bytes[..self.write_len(id, at, bytes.len())?];
         if at >= i64::MAX as u64 {
             return Err(27);
         }

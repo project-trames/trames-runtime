@@ -198,7 +198,9 @@ impl Files {
             return Err(95);
         }
         let next = change.apply(node.inode())?;
-        if self.root.ram(id).is_some() {
+        if let Some(ram) = self.root.ram(id) {
+            trames_kernel::files::memfd::check_mode(ram.seals(id), node.mode, next.mode)
+                .map_err(|e| e.0)?;
             self.root.ram_mut(id)?.attributes(id, next);
             self.hub
                 .edit(crate::root::Edit::Attributes(self.root.entry(id)));

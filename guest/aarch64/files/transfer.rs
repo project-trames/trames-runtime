@@ -150,6 +150,19 @@ impl Transfer {
             if root.pending() && root.ram(self.id).is_none() {
                 return Step::Wait;
             }
+            // Apply shmem page boundaries to the entire vector before
+            // breaking it into transfer blocks of a different size.
+            if let Some(ram) = root.ram(self.id) {
+                let at = if self.open.flags.get() & O_APPEND != 0 {
+                    root.length(self.id) as u64
+                } else {
+                    self.start()
+                };
+                match ram.write_len(self.id, at, self.buffers.remaining) {
+                    Ok(n) => self.buffers.remaining = n,
+                    Err(e) => return Step::Ready(self.failure(e)),
+                }
+            }
             loop {
                 if let Some(page) = self.buffers.pending(root, BLOCK_SIZE, false) {
                     return Step::Page(page);
