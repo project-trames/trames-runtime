@@ -10,6 +10,7 @@ pub use abi::SIZE as BLOCK_SIZE;
 use abi::*;
 use alloc::{boxed::Box, collections::BTreeSet, rc::Rc, vec::Vec};
 use core::cell::RefCell;
+use trames_kernel::files::permission::Inode;
 #[path = "store/directory.rs"]
 mod directory;
 use directory::{Cursor, Query};
@@ -18,6 +19,7 @@ struct Request {
     op: u64,
     id: usize,
     arg: u64,
+    attributes: u64,
     len: usize,
 }
 
@@ -40,6 +42,7 @@ struct Object {
     token: u64,
     len: usize,
     mode: u32,
+    owner: u64,
     time: u64,
 }
 
@@ -122,8 +125,8 @@ impl Volume {
             name: &leaf.name,
             data: &[],
             mode: object.mode,
-            uid: 0,
-            gid: 0,
+            uid: unpack(object.owner).0,
+            gid: unpack(object.owner).1,
             time: object.time,
         }
     }
@@ -256,6 +259,16 @@ impl Volume {
     }
 
     fn request(&mut self, op: u64, id: usize, arg: u64, bytes: &[u8]) -> Result<(), u32> {
+        self.submit(op, id, arg, bytes, 0)
+    }
+    fn submit(
+        &mut self,
+        op: u64,
+        id: usize,
+        arg: u64,
+        bytes: &[u8],
+        attributes: u64,
+    ) -> Result<(), u32> {
         assert!(self.pending.is_none());
         let handle = self.token(op, id).ok_or(5u32)?;
         self.serial = self.serial.checked_add(1).ok_or(5u32)?;
@@ -273,13 +286,14 @@ impl Volume {
             } else {
                 self.retirement().1 as u64
             },
+            attributes,
         ];
         assert!(bytes.len() <= SIZE);
         // SAFETY: the sole producer prepares this fixed window before
         // ringing the doorbell. Only the separate response and completion words are
         // writable by the provider until the matching interrupt.
         unsafe {
-            (CONTROL as *mut [u64; 9]).write(header);
+            (CONTROL as *mut [u64; HEADER / 8]).write(header);
             core::ptr::copy_nonoverlapping(
                 bytes.as_ptr(),
                 (CONTROL + HEADER) as *mut u8,
@@ -290,28 +304,40 @@ impl Volume {
             op,
             id,
             arg,
+            attributes,
             len: bytes.len(),
         });
         Ok(())
     }
 }
 
+// The VFS also clears set-ID bits during the same disk transaction.
+// Preserve a non-executable SGID only for a member of the original group.
+fn drop_bits(mask: u32, gid: u32) -> u64 {
+    if mask == 0 {
+        0
+    } else {
+        pack(mask, if mask & 0o2000 == 0 { gid } else { u32::MAX })
+    }
+}
 impl Root {
     /// # Safety
     /// Once during boot, with exclusive ownership of the supervisor
     /// window. A zero version means the read-only profile.
     pub unsafe fn attach(&mut self) -> Option<()> {
-        let [version, epoch, cold] = unsafe { (CONTROL as *const [u64; 3]).read() };
+        let [version, epoch, cold, mode, owner] = unsafe { (CONTROL as *const [u64; 5]).read() };
         if version == 0 {
             return Some(());
         }
-        if version != VERSION || epoch == 0 || cold > 1 {
+        if version != VERSION || epoch == 0 || cold > 1 || mode & !0o7777 != u64::from(DIR) {
             return None;
         }
         let dir = self.find(&PREFIX[..PREFIX.len() - 1]).ok()?;
         if self.node(dir).kind() != DIR || self.0.iter().any(|n| n.name.starts_with(PREFIX)) {
             return None;
         }
+        self.0[dir].mode = mode as u32;
+        (self.0[dir].uid, self.0[dir].gid) = unpack(owner);
         // SAFETY: the loader grants these nonoverlapping private ranges.
         let v = Volume {
             dir,
@@ -411,17 +437,30 @@ impl Root {
         }
         Ok(v.objects[v.leaves[index - v.base].object].links)
     }
-    pub fn create(&mut self, dir: usize, part: &[u8], mode: u32, kind: u32) -> Result<usize, u32> {
+    pub fn create(
+        &mut self,
+        dir: usize,
+        part: &[u8],
+        inode: Inode,
+        kind: u32,
+    ) -> Result<usize, u32> {
         let op = match kind {
             FILE => CREATE,
             SOCK => SOCKET,
             DIR => MKDIR,
             _ => return Err(95),
         };
-        self.insert(dir, part, mode, op, &[])
+        self.insert(dir, part, Some(inode), op, &[])
     }
-    pub fn symlink(&mut self, dir: usize, part: &[u8], target: &[u8]) -> Result<(), u32> {
-        self.insert(dir, part, 0o777, SYMLINK, target).map(|_| ())
+    pub fn symlink(
+        &mut self,
+        dir: usize,
+        part: &[u8],
+        target: &[u8],
+        inode: Inode,
+    ) -> Result<(), u32> {
+        self.insert(dir, part, Some(inode), SYMLINK, target)
+            .map(|_| ())
     }
     pub fn link(&mut self, index: usize, dir: usize, part: &[u8]) -> Result<(), u32> {
         let (v, id) = self.grant(index)?;
@@ -437,17 +476,18 @@ impl Root {
             .find(|leaf| leaf.object == object && !leaf.name.is_empty())
             .unwrap_or(&v.leaves[id]);
         let token = source.token.to_le_bytes();
-        self.insert(dir, part, 0, HARDLINK, &token).map(|_| ())
+        self.insert(dir, part, None, HARDLINK, &token).map(|_| ())
     }
     fn insert(
         &mut self,
         dir: usize,
         part: &[u8],
-        mode: u32,
+        inode: Option<Inode>,
         op: u64,
         extra: &[u8],
     ) -> Result<usize, u32> {
         let v = self.1.as_mut().ok_or(30u32)?;
+        let (mode, owner) = inode.map_or((0, 0), |i| (i.mode & 0o7777, pack(i.uid, i.gid)));
         let arg = v.location(dir, mode)?;
         if !component(part) {
             return Err(36);
@@ -461,9 +501,9 @@ impl Root {
             return Err(28);
         }
         if extra.is_empty() {
-            v.request(op, id, arg, part)?
+            v.submit(op, id, arg, part, owner)?
         } else {
-            v.request(op, id, arg, &[part, &[0], extra].concat())?
+            v.submit(op, id, arg, &[part, &[0], extra].concat(), owner)?
         }
         Ok(v.base + id)
     }
@@ -477,12 +517,6 @@ impl Root {
         }
         let (v, id) = self.grant(index)?;
         let arg = v.location(dir, flags)?;
-        // An existing destination must have a grant before replacement
-        // or exchange so both ends of the move are updated atomically.
-        match v.child(dir, part) {
-            Ok(_) | Err(2) => (),
-            Err(e) => return Err(e),
-        }
         v.request(RENAME, id, arg, part)
     }
     fn grant(&mut self, index: usize) -> Result<(&mut Volume, usize), u32> {
@@ -490,14 +524,34 @@ impl Root {
         let id = index.checked_sub(v.base).ok_or(30u32)?;
         Ok((v, id))
     }
-    pub fn resize(&mut self, index: usize, len: u64) -> Result<(), u32> {
+    pub fn attributes(&mut self, index: usize, next: Inode, owner: bool) -> Result<(), u32> {
+        let old = self.node(index).inode();
+        let v = self.1.as_mut().ok_or(30u32)?;
+        let id = if index == v.dir {
+            DIRECTORY_HANDLE
+        } else {
+            index.checked_sub(v.base).ok_or(30u32)?
+        };
+        if owner {
+            v.submit(
+                CHOWN,
+                id,
+                pack(next.uid, next.gid),
+                &[],
+                drop_bits(old.mode & !next.mode, old.gid),
+            )
+        } else {
+            v.request(CHMOD, id, u64::from(next.mode & 0o7777), &[])
+        }
+    }
+    pub fn resize(&mut self, index: usize, len: u64, clear: u32) -> Result<(), u32> {
         let (v, id) = self.grant(index)?;
         if len > LIMIT {
             return Err(27);
         }
-        v.request(RESIZE, id, len, &[])
+        v.submit(RESIZE, id, len, &[], drop_bits(clear, v.node(id).gid))
     }
-    pub fn write(&mut self, index: usize, pos: u64, bytes: &[u8]) -> Result<(), u32> {
+    pub fn write(&mut self, index: usize, pos: u64, bytes: &[u8], clear: u32) -> Result<(), u32> {
         let (v, id) = self.grant(index)?;
         if bytes.is_empty() {
             return Ok(());
@@ -506,7 +560,7 @@ impl Root {
             return Err(27);
         }
         let bytes = &bytes[..bytes.len().min((LIMIT - pos) as usize)];
-        v.request(WRITE, id, pos, bytes)
+        v.submit(WRITE, id, pos, bytes, drop_bits(clear, v.node(id).gid))
     }
     pub fn pending(&self) -> bool {
         self.1.as_ref().is_some_and(|v| v.pending.is_some())
@@ -529,7 +583,13 @@ impl Root {
         }
         let status =
             unsafe { &*((COMPLETION + 8) as *const AtomicU64) }.load(Ordering::Relaxed) as i64;
-        let Request { op, id, arg, len } = v.pending.take().unwrap();
+        let Request {
+            op,
+            id,
+            arg,
+            len,
+            attributes,
+        } = v.pending.take().unwrap();
         if status < 0 {
             return Some(Err(if status >= -4095 { (-status) as u32 } else { 5 }));
         }
@@ -589,6 +649,7 @@ impl Root {
                         token,
                         len: extra.len(),
                         mode: kind | perm,
+                        owner: attributes,
                         time,
                     })
                 };
@@ -604,6 +665,24 @@ impl Root {
                     v.leaves.push(Box::new(leaf))
                 } else {
                     *v.leaves[id] = leaf
+                }
+            }
+            CHMOD | CHOWN if n == 0 => {
+                if id == DIRECTORY_HANDLE {
+                    let dir = &mut self.0[v.dir];
+                    if op == CHMOD {
+                        dir.mode = DIR | arg as u32
+                    } else {
+                        (dir.uid, dir.gid) = unpack(arg)
+                    }
+                } else {
+                    let o = &mut v.objects[v.leaves[id].object];
+                    if op == CHMOD {
+                        o.mode = (o.mode & !0o7777) | arg as u32
+                    } else {
+                        o.owner = arg;
+                        o.mode &= !(attributes as u32);
+                    }
                 }
             }
             REMOVE if n == 0 => v.detach(id),
@@ -645,6 +724,7 @@ impl Root {
                 if end < old {
                     v.blocks.truncate(v.objects[id].token, end)
                 }
+                v.objects[id].mode &= !(attributes as u32);
                 v.objects[id].revision = v.serial;
                 changed(v.base as u64 + v.objects[id].token + 1, old, end, &[]);
                 v.objects[id].len = end;
@@ -655,6 +735,7 @@ impl Root {
                 let id = v.leaves[id].object;
                 let old = v.objects[id].len;
                 v.blocks.patch(v.objects[id].token, old, at, &bytes[..n]);
+                v.objects[id].mode &= !(attributes as u32);
                 v.objects[id].revision = v.serial;
                 changed(
                     v.base as u64 + v.objects[id].token + 1,

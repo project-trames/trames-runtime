@@ -240,7 +240,7 @@ impl Root {
         }
         Ok(Cow::Borrowed(self.node(dir).name))
     }
-    fn child(&self, dir: usize, part: &[u8]) -> Result<usize, u32> {
+    pub fn child(&self, dir: usize, part: &[u8]) -> Result<usize, u32> {
         if let Some(v) = &self.1 {
             if dir == v.dir || dir >= v.base {
                 return v.child(dir, part);
@@ -301,9 +301,9 @@ impl Root {
         start: usize,
         path: &[u8],
         follow: bool,
-        check: impl Fn(Inode, u32) -> Result<(), u32>,
+        search: impl Fn(Inode) -> Result<u32, u32>,
     ) -> Result<usize, u32> {
-        self.walk(start, path, follow, check, None)
+        self.walk(start, path, follow, search, None)
     }
 
     // Capture only a missing final component, after expanding symlinks.
@@ -313,7 +313,7 @@ impl Root {
         start: usize,
         path: &[u8],
         follow: bool,
-        check: impl Fn(Inode, u32) -> Result<(), u32>,
+        search: impl Fn(Inode) -> Result<u32, u32>,
         mut missing: Option<&mut Option<(usize, Vec<u8>)>>,
     ) -> Result<usize, u32> {
         validate_path(path).map_err(|_| if path.is_empty() { 2u32 } else { 36 })?;
@@ -328,7 +328,7 @@ impl Root {
             if dir.kind() != DIR {
                 return Err(20);
             }
-            check(dir.inode(), 1)?;
+            let fsuid = search(dir.inode())?;
             while pos < MAX_PATH && pending[pos] == b'/' {
                 pos += 1
             }
@@ -357,6 +357,15 @@ impl Root {
             };
             let node = self.node(next);
             if node.kind() == LINK && (pos < MAX_PATH || follow) {
+                // As in Hosted, a sticky world-writable directory
+                // protects the final link even from a privileged follower.
+                if pos == MAX_PATH
+                    && dir.mode & 0o1002 == 0o1002
+                    && node.uid != fsuid
+                    && node.uid != dir.uid
+                {
+                    return Err(13);
+                }
                 policy.check_link(links, false).map_err(|_| 40u32)?;
                 links += 1;
                 let target = self.link_data(next);

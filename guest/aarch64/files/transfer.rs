@@ -131,7 +131,8 @@ impl Transfer {
             self.start()
         };
         self.posted_at = pos;
-        root.write(self.id, pos, &payload[..self.posted])
+        let clear = process::permission::write_mask(root.node(self.id).inode());
+        root.write(self.id, pos, &payload[..self.posted], clear)
     }
     // A successful full block may leave more user bytes to snapshot on
     // dispatch. A short write stops the syscall at the committed prefix.

@@ -20,6 +20,7 @@ use trames_vfs::{DiskOptions, Errno, StorageLimits, Vfs};
 type Result<T> = std::result::Result<T, Errno>;
 const DIRECTORY: u32 = 0x4000;
 const NOFOLLOW: u32 = 0x8000;
+const PATH_ONLY: u32 = 0x200000;
 const ROOT: i32 = -100;
 const CREATE_EXCLUSIVE_RDWR: u32 = 0x40 | 0x80 | 2;
 
@@ -73,6 +74,10 @@ impl Store {
         ram[CONTROL..CONTROL + 8].copy_from_slice(&VERSION.to_le_bytes());
         ram[CONTROL + 8..CONTROL + 16].copy_from_slice(&epoch.to_le_bytes());
         ram[CONTROL + 16..CONTROL + 24].copy_from_slice(&u64::from(cold).to_le_bytes());
+        let stat = fs.stat_fd(directory)?;
+        let mode = u32::from_le_bytes(stat[16..20].try_into().unwrap());
+        ram[CONTROL + 24..CONTROL + 32].copy_from_slice(&pack(mode, 0).to_le_bytes());
+        ram[CONTROL + 32..CONTROL + 40].copy_from_slice(&stat[24..32]);
         Ok(Self {
             fs,
             directory,
@@ -142,29 +147,36 @@ impl Store {
     fn create(&mut self, id: usize, handle: u64, op: u64, arg: u64, bytes: &[u8]) -> Result<usize> {
         let (parent, dir, mode) = self.destination(arg)?;
         let (name, extra) = entry(op, bytes).ok_or(Errno(22))?;
-        if mode > 0o777 {
+        if mode > 0o7777 {
             return Err(Errno(22));
         }
         let mut object = handle;
         let mut inode = None;
         let fd = match op {
-            SOCKET => {
-                self.fs.mknod_at(dir, name, 0o140000 | mode, 0)?;
-                None
-            }
-            MKDIR => {
-                self.fs.mkdir_at(dir, name, mode)?;
-                match self.fs.open_at(dir, name, DIRECTORY | NOFOLLOW, 0) {
+            SOCKET | MKDIR | SYMLINK => {
+                let flags = match op {
+                    SOCKET => {
+                        self.fs.mknod_at(dir, name, 0o140000 | mode, 0)?;
+                        PATH_ONLY
+                    }
+                    MKDIR => {
+                        self.fs.mkdir_at(dir, name, mode)?;
+                        DIRECTORY
+                    }
+                    SYMLINK if mode == 0o777 => {
+                        self.fs.symlink_at(extra, dir, name)?;
+                        PATH_ONLY
+                    }
+                    _ => return Err(Errno(22)),
+                };
+                // Retain the inode even after rename, unlink or name reuse.
+                match self.fs.open_at(dir, name, flags | NOFOLLOW, 0) {
                     Ok(fd) => Some(fd),
                     Err(e) => {
-                        self.fs.unlink_at(dir, name, true)?;
+                        self.fs.unlink_at(dir, name, op == MKDIR)?;
                         return Err(e);
                     }
                 }
-            }
-            SYMLINK if mode == 0o777 => {
-                self.fs.symlink_at(extra, dir, name)?;
-                None
             }
             HARDLINK if mode == 0 => {
                 let token = u64::from_le_bytes(extra.try_into().unwrap());
@@ -277,7 +289,7 @@ impl Store {
                     other => other?,
                 };
                 let mode = u32::from_le_bytes(stat[16..20].try_into().unwrap());
-                let kind = mode & !0o777;
+                let kind = mode & !0o7777;
                 let size = if kind == 0o040000 {
                     0
                 } else {
@@ -285,7 +297,7 @@ impl Store {
                 };
                 let links = u32::from_le_bytes(stat[20..24].try_into().unwrap());
                 let ino = u64::from_le_bytes(stat[8..16].try_into().unwrap());
-                if stat[24..32] != [0; 8] || links == 0 {
+                if links == 0 {
                     return Err(Errno(22));
                 }
                 let token = self.files.len() as u64;
@@ -312,13 +324,14 @@ impl Store {
                 let fd = match kind {
                     0o040000 => Some(self.fs.open_at(dir, &name, DIRECTORY | NOFOLLOW, 0)?),
                     0o100000 => Some(self.fs.open_at(dir, &name, NOFOLLOW | 2, 0)?),
-                    _ => None,
+                    _ => Some(self.fs.open_at(dir, &name, PATH_ONLY | NOFOLLOW, 0)?),
                 };
                 reply.extend_from_slice(&size.to_le_bytes());
                 reply.extend_from_slice(&stat[16..24]);
                 reply.extend_from_slice(&stat[88..96]);
                 reply.extend_from_slice(&object.to_le_bytes());
                 reply.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                reply.extend_from_slice(&stat[24..32]);
                 reply.extend_from_slice(&name);
                 reply.extend_from_slice(&data);
                 self.publish(
@@ -349,7 +362,7 @@ impl Store {
         bitmap: &[u64],
         reply: &mut Vec<u8>,
     ) -> Result<usize> {
-        let [version, epoch, serial, op, handle, arg, length, pending, retired] =
+        let [version, epoch, serial, op, handle, arg, length, pending, retired, attributes] =
             std::array::from_fn(|i| {
                 u64::from_le_bytes(packet[i * 8..i * 8 + 8].try_into().unwrap())
             });
@@ -362,6 +375,48 @@ impl Store {
             return Err(Errno(71));
         }
         self.serial = serial;
+        // The adapter is the sole owner of this isolated VFS. Scope
+        // credential overrides to one job, including every error path.
+        let (lo, hi) = unpack(attributes);
+        let ids = &mut self.fs.credentials;
+        let saved = (ids.fsuid, ids.fsgid, ids.caps.effective);
+        match op {
+            CREATE | MKDIR | SOCKET | SYMLINK if lo != u32::MAX && hi != u32::MAX => {
+                ids.fsuid = lo;
+                ids.fsgid = hi;
+            }
+            WRITE | RESIZE | CHOWN if lo != 0 && lo & !0o6000 == 0 => {
+                ids.caps.effective &= !(1 << 4); // CAP_FSETID
+                ids.fsgid = hi;
+            }
+            _ if attributes != 0 => return Err(Errno(22)),
+            _ => (),
+        }
+        let result = self.execute(packet, bitmap, reply, [op, handle, arg, length, retired]);
+        let ids = &mut self.fs.credentials;
+        (ids.fsuid, ids.fsgid, ids.caps.effective) = saved;
+        result
+    }
+
+    fn metadata(&mut self, fd: u32, op: u64, arg: u64) -> Result<usize> {
+        match op {
+            CHMOD if arg <= 0o7777 => self.fs.chmod_fd_at(fd, arg as u32)?,
+            CHOWN => {
+                let (uid, gid) = unpack(arg);
+                self.fs.chown_fd_at(fd, uid, gid)?;
+            }
+            _ => return Err(Errno(22)),
+        }
+        Ok(0)
+    }
+
+    fn execute(
+        &mut self,
+        packet: &[u8; HEADER + SIZE],
+        bitmap: &[u64],
+        reply: &mut Vec<u8>,
+        [op, handle, arg, length, retired]: [u64; 5],
+    ) -> Result<usize> {
         let retiring = |id: usize| {
             bitmap
                 .get(id / 64)
@@ -399,6 +454,7 @@ impl Store {
         }
         if handle == DIRECTORY_HANDLE as u64 && length == 0 {
             return match op {
+                CHMOD | CHOWN => self.metadata(self.directory, op, arg),
                 CAPACITY if arg == 0 => {
                     let c = self.fs.capacity();
                     for value in [
@@ -474,6 +530,9 @@ impl Store {
                 }
             }
             return Ok(0);
+        }
+        if matches!(op, CHMOD | CHOWN) && length == 0 {
+            return self.metadata(grant.fd.ok_or(Errno(9))?, op, arg);
         }
         if matches!(op, REMOVE | RENAME) || grant.directory && op != FLUSH {
             return Err(Errno(22));
@@ -646,7 +705,7 @@ mod tests {
         id: u64,
         arg: u64,
         data: &[u8],
-        change: impl FnOnce(&mut [u64; 9]),
+        change: impl FnOnce(&mut [u64; 10]),
     ) -> Result<usize> {
         let mut msg = [
             VERSION,
@@ -657,6 +716,7 @@ mod tests {
             arg,
             data.len() as u64,
             u64::MAX,
+            0,
             0,
         ];
         change(&mut msg);
@@ -951,6 +1011,34 @@ mod tests {
     }
 
     #[test]
+    fn metadata_uses_the_open_grant_and_restores_credentials_on_failure() {
+        let temp = Temp::new();
+        let mut ram = vec![0; CONTENT + SIZE * BLOCKS];
+        let mut s = Store::open(&temp.0, 16, &mut ram).unwrap();
+        let owner = pack(123, 456);
+        send(&mut s, CREATE, 0, 0o6755, b"a", |h| h[9] = owner).unwrap();
+        assert_eq!(
+            send(&mut s, CREATE, 1, 0o600, b"a", |h| h[9] = owner),
+            Err(Errno(17))
+        );
+        assert_eq!(s.fs.credentials.fsuid, 0);
+        assert_eq!(s.fs.credentials.fsgid, 0);
+        assert_eq!(send(&mut s, CHMOD, 0, 0o10000, b"", |_| {}), Err(Errno(22)));
+        assert_eq!(send(&mut s, CHOWN, 0, 0, b"x", |_| {}), Err(Errno(22)));
+        send(&mut s, REMOVE, 0, 0, b"", |_| {}).unwrap();
+        send(&mut s, CREATE, 1, 0o600, b"a", |_| {}).unwrap();
+        send(&mut s, CHOWN, 0, pack(100, 200), b"", |_| {}).unwrap();
+        send(&mut s, CHMOD, 0, 0o611, b"", |_| {}).unwrap();
+        let stat = s.fs.stat_fd(s.files[0].fd.unwrap()).unwrap();
+        assert_eq!(&stat[24..32], &pack(100, 200).to_le_bytes());
+        let replacement = s.fs.stat_fd(s.files[1].fd.unwrap()).unwrap();
+        assert_eq!(&replacement[24..32], &[0; 8]);
+        assert_eq!(&replacement[16..20], &0o100600u32.to_le_bytes());
+        send(&mut s, CREATE, GENERATION, 0o600, b"b", |h| h[8] = 1).unwrap();
+        assert_eq!(send(&mut s, CHMOD, 0, 0o777, b"", |_| {}), Err(Errno(9)));
+        assert_eq!(send(&mut s, CHOWN, 0, owner, b"", |_| {}), Err(Errno(9)));
+    }
+    #[test]
     fn nodes_survive_reopen_and_stale_handles_cannot_edit_replacements() {
         let temp = Temp::new();
         let mut ram = vec![0; CONTENT + SIZE * BLOCKS];
@@ -991,7 +1079,11 @@ mod tests {
         let mut s = Store::open(&temp.0, 16, &mut ram).unwrap();
         list(&mut s, None);
         assert_eq!(s.files.len(), 2);
-        let id = s.files.iter().position(|g| g.fd.is_none()).unwrap();
+        let id = s
+            .files
+            .iter()
+            .position(|g| g.name.as_deref() == Some(b"sock"))
+            .unwrap();
         assert_eq!(s.files[id].name.as_deref(), Some(b"sock".as_slice()));
         assert_eq!(send(&mut s, REMOVE, id as u64, 0, b"", |_| {}), Ok(0));
         drop(s);

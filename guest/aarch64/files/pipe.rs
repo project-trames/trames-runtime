@@ -14,6 +14,7 @@ use trames_kernel::files::{
 
 #[derive(Default)]
 pub(super) struct Pipe {
+    pub(super) attributes: metadata::Local,
     data: PipeData,
     readers: u16,
     writers: u16,
@@ -36,21 +37,16 @@ pub(super) struct End {
     reader: bool,
     epoch: u64,
     inode: u64,
-    uid: u32,
-    gid: u32,
 }
 impl End {
     fn slot(pipe: Rc<RefCell<Pipe>>, inode: u64, flags: u32) -> Slot {
         let admission = pipe.borrow_mut().data.open(flags, false).unwrap();
-        let [_, uid, _, gid] = process::ids();
         Slot::new(
             Object::Pipe(Self {
                 pipe,
                 reader: admission.read,
                 epoch: admission.initial_write_epoch,
                 inode,
-                uid,
-                gid,
             }),
             flags,
         )
@@ -78,10 +74,8 @@ impl End {
         let mut bytes = [0; 128];
         bytes[..8].copy_from_slice(&6u64.to_le_bytes());
         bytes[8..16].copy_from_slice(&self.inode.to_le_bytes());
-        bytes[16..20].copy_from_slice(&0o10600u32.to_le_bytes());
+        self.pipe.borrow().attributes.fill(&mut bytes);
         bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
-        bytes[24..28].copy_from_slice(&self.uid.to_le_bytes());
-        bytes[28..32].copy_from_slice(&self.gid.to_le_bytes());
         bytes[56..60].copy_from_slice(&4096u32.to_le_bytes());
         bytes
     }
@@ -138,7 +132,10 @@ impl Files {
             return Err(22);
         }
         let ticket = self.table.reserve::<2>(process::nofile())?;
-        let mut pipe = Pipe::default();
+        let mut pipe = Pipe {
+            attributes: metadata::Local::new(0o10600),
+            ..Pipe::default()
+        };
         let [r, w] = ticket.numbers();
         let pair = (r as u64) | ((w as u64) << 32);
         let result = pipe

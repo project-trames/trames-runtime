@@ -79,7 +79,8 @@ extern "C" fn load_user() -> exec::Start {
     time::init();
     memory::init();
     if exec::enabled() {
-        let (start, heap, volume) = exec::load::<Aarch64Abi>(memory::install, process::access);
+        let (start, heap, volume) =
+            exec::load::<Aarch64Abi>(memory::install, process::check_execute);
         let mut volume = volume;
         let tty = files::interactive().then(|| volume.add_tty().unwrap_or_else(|| finish(0xe01d)));
         // SAFETY: sole boot owner, once, before entering the first task.
@@ -247,7 +248,8 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         | 439
         | 49
         | 50
-        | 56
+        | 52..=56
+        | 452
         | 57
         | 59
         | 61..=68

@@ -90,12 +90,12 @@ impl Pending {
         let launched = image
             .launch::<Aarch64Abi>(
                 memory::install,
-                |inode, want| {
-                    process::access(inode, want)?;
-                    if !inode.directory && want == 1 && process::access(inode, 4).is_err() {
+                |inode| {
+                    let fsuid = process::check_execute(inode)?;
+                    if !inode.directory && process::access(inode, 4).is_err() {
                         readable.set(false)
                     }
-                    Ok(())
+                    Ok(fsuid)
                 },
                 Some((
                     |heap| {

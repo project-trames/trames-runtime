@@ -74,21 +74,19 @@ pub fn wake_alarm() -> bool {
     })
 }
 
-pub fn root_owner() -> bool {
-    schedule::with_state(|task| {
-        let ids = task.ids.get_or_insert_with(Default::default);
-        ids.fsuid == 0 && ids.fsgid == 0
-    })
-}
+pub mod permission;
 
 pub fn access(inode: trames_kernel::files::permission::Inode, want: u32) -> Result<(), u32> {
-    access_as(inode, want, false)
+    access_as(inode, want, false).map(|_| ())
+}
+pub fn check_execute(inode: trames_kernel::files::permission::Inode) -> Result<u32, u32> {
+    access_as(inode, 1, false)
 }
 pub fn access_as(
     inode: trames_kernel::files::permission::Inode,
     want: u32,
     real: bool,
-) -> Result<(), u32> {
+) -> Result<u32, u32> {
     schedule::with_state(|task| {
         let ids = task.ids.get_or_insert_with(Default::default);
         let mut view;
@@ -103,7 +101,7 @@ pub fn access_as(
             .allows(&caller, want, || None, |_, id| id)
             .map_err(|_| 5u32)?
         {
-            Ok(())
+            Ok(caller.0.fsuid)
         } else {
             Err(13)
         }

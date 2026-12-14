@@ -140,6 +140,7 @@ impl Volume {
             let time = u64::from_le_bytes(h[16..24].try_into().unwrap());
             let token = u64::from_le_bytes(h[24..32].try_into().unwrap());
             let n = u16::from_le_bytes(h[32..34].try_into().unwrap()) as usize;
+            let owner = u64::from_le_bytes(h[34..42].try_into().unwrap());
             let name = data.get(RECORD..RECORD + n).ok_or(5u32)?;
             data = &data[RECORD + n..];
             if !component(name)
@@ -155,7 +156,7 @@ impl Volume {
             }
             last = name;
             let slot = self.leaves.len();
-            let target = match mode & !0o777 {
+            let target = match mode & !0o7777 {
                 DIR if size == 0 && token == slot as u64 && links >= 2 => &[][..],
                 FILE if size <= LIMIT => &[],
                 SOCK if size == 0 => &[],
@@ -176,6 +177,7 @@ impl Volume {
                     len: size as usize,
                     time,
                     mode,
+                    owner,
                     links,
                     link: target.to_vec(),
                     ..Object::default()
@@ -187,6 +189,7 @@ impl Volume {
                         o.refs != 0
                             && o.token == token
                             && o.mode == mode
+                            && o.owner == owner
                             && o.len == size as usize
                             && o.link == target
                             && o.links == links

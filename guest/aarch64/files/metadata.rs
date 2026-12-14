@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Descriptor and path forms converge before checking the issuing task.
+//! Only the disk-backed branch can park. It submits a generation-tagged
+//! grant and never looks up the numeric fd again at completion.
+use super::*;
+use core::cell::Cell;
+use process::permission::Change;
+use trames_kernel::files::permission::Inode;
+
+pub(super) struct Local(Cell<Inode>);
+impl Default for Local {
+    fn default() -> Self {
+        Self(Cell::new(Inode {
+            mode: 0o10600,
+            uid: 0,
+            gid: 0,
+            directory: false,
+        }))
+    }
+}
+impl Local {
+    pub(super) fn new(mode: u32) -> Self {
+        Self(Cell::new(process::permission::new_inode(mode, false, None)))
+    }
+    pub(super) fn inode(&self) -> Inode {
+        self.0.get()
+    }
+    pub(super) fn fill(&self, out: &mut [u8; 128]) {
+        let i = self.0.get();
+        out[16..20].copy_from_slice(&i.mode.to_le_bytes());
+        out[24..28].copy_from_slice(&i.uid.to_le_bytes());
+        out[28..32].copy_from_slice(&i.gid.to_le_bytes());
+    }
+    fn change(&self, change: Change) -> ResultCode {
+        self.0.set(change.apply(self.0.get())?);
+        Ok(0)
+    }
+}
+
+impl Files {
+    pub(super) fn metadata(&mut self, n: u32, a: [u64; 6]) -> ResultCode {
+        let fd = a[0] as u32;
+        let (change, flags) = match n {
+            52 => (Change::Mode(a[1] as u32), 0),
+            53 => (Change::Mode(a[2] as u32), 0),
+            452 => (Change::Mode(a[2] as u32), a[3] as u32),
+            54 => (Change::Owner(a[2] as u32, a[3] as u32), a[4] as u32),
+            55 => (Change::Owner(a[1] as u32, a[2] as u32), 0),
+            _ => unreachable!(),
+        };
+        if flags & !0x1100 != 0 {
+            return Err(22);
+        }
+        let direct = matches!(n, 52 | 55);
+        // Unlike newfstatat, the mode and ownership calls require a
+        // readable pathname even when AT_EMPTY_PATH is set.
+        if !direct && a[1] == 0 {
+            return Err(14);
+        }
+        let id = if direct || empty_path(a[1], flags)? {
+            if !direct && fd == CWD {
+                self.cwd
+            } else {
+                let open = &self.slot(fd)?.open;
+                if direct && open.flags.get() & O_PATH != 0 {
+                    return Err(9);
+                }
+                match &open.object {
+                    Object::Node(id) => *id,
+                    Object::Pipe(end) => return end.pipe.borrow().attributes.change(change),
+                    Object::Socket(s) => return s.attributes.change(change),
+                    Object::Stream(c) => return self.streams[*c as usize].change(change),
+                    Object::Event(_) | Object::Epoll(_) | Object::Watch(_) => return Err(95),
+                }
+            }
+        } else {
+            self.lookup(fd, a[1], flags & 0x100 == 0, false)?
+        };
+        if !self.root.writable(id) && !self.root.writable_dir(id) {
+            return Err(30);
+        }
+        let node = self.root.node(id);
+        if node.kind() == LINK && matches!(change, Change::Mode(_)) {
+            return Err(95);
+        }
+        let next = change.apply(node.inode())?;
+        self.root
+            .attributes(id, next, matches!(change, Change::Owner(..)))?;
+        Ok(0)
+    }
+
+    pub(super) fn resize(&mut self, id: usize, len: u64) -> Result<(), u32> {
+        let clear = process::permission::write_mask(self.root.node(id).inode());
+        self.root.resize(id, len, clear)
+    }
+}

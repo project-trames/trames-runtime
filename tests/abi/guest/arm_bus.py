@@ -103,9 +103,6 @@ def guest(args, image, folder, address):
     allowed = {26, 434}
     known = [b'Failed to set fd limit to 65536: Operation not permitted',
              b'Cannot initialize inotify: Function not implemented']
-    if address.startswith('unix:path='):
-        allowed.add(53)
-        known.append(b'Could not set mode 0777 on socket /tmp/bus')
     if (missing or warnings) and (not args.diagnose or missing - allowed
                                   or any(not line.endswith(tuple(known)) for line in warnings)):
         raise ValueError((missing, warnings))

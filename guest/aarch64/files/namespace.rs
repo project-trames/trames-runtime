@@ -13,7 +13,8 @@ impl Files {
         let dir = if prefix.is_empty() {
             start
         } else {
-            self.root.resolve(start, prefix, true, process::access)?
+            self.root
+                .resolve(start, prefix, true, process::check_execute)?
         };
         let node = self.root.node(dir);
         if node.kind() != DIR {
@@ -39,12 +40,12 @@ impl Files {
         if !self.root.writable_dir(dir) {
             return Err(30);
         }
-        // The current v4 grant has a fixed owner. Never silently map a
-        // non-root creator to root on disk.
-        if !process::root_owner() {
-            return Err(95);
-        }
-        self.root.create(dir, part, mode & 0o777 & !self.mask, kind)
+        let inode = process::permission::new_inode(
+            mode & 0o7777 & !self.mask,
+            kind == DIR,
+            Some(self.root.node(dir).inode()),
+        );
+        self.root.create(dir, part, inode, kind)
     }
     fn start_at(&self, fd: u64, name: &[u8]) -> Result<usize, u32> {
         match name.first() {
@@ -85,13 +86,13 @@ impl Files {
         if !self.root.writable_dir(dir) {
             return Err(if source.is_some() { 18 } else { 30 });
         }
-        if !process::root_owner() {
-            return Err(95);
-        }
         if let Some(id) = source {
+            process::permission::link(self.root.node(id).inode())?;
             self.root.link(id, dir, part)?
         } else {
-            self.root.symlink(dir, part, target)?
+            let inode =
+                process::permission::new_inode(0o777, false, Some(self.root.node(dir).inode()));
+            self.root.symlink(dir, part, target, inode)?
         }
         Ok(0)
     }
@@ -113,7 +114,9 @@ impl Files {
         let name = trim(raw);
         // Never follow the final link for a namespace edit, even with
         // a trailing slash. Otherwise unlinkat could remove its target.
-        let found = self.root.resolve(start, name, false, process::access);
+        let found = self
+            .root
+            .resolve(start, name, false, process::check_execute);
         if matches!(n, 33 | 34) {
             match found {
                 Ok(_) => return Err(17),
@@ -152,7 +155,7 @@ impl Files {
         if name == b"/" {
             return Err(16);
         }
-        let (_, part) = self.parent(start, name)?;
+        let (old_dir, part) = self.parent(start, name)?;
         match part {
             b"." if n == 35 => return Err(22),
             b".." if n == 35 => return Err(39),
@@ -162,9 +165,7 @@ impl Files {
         if !self.root.writable(id) {
             return Err(30);
         }
-        if !process::root_owner() {
-            return Err(95);
-        }
+        process::permission::remove(self.root.node(old_dir).inode(), self.root.node(id).inode())?;
         if n == 35 {
             self.root.unlink(id)?;
             return Ok(0);
@@ -184,6 +185,26 @@ impl Files {
         }
         if !self.root.writable_dir(dir) {
             return Err(18);
+        }
+        // Resolve before submission so a cold destination and a cached
+        // one receive the same sticky and cross-directory checks.
+        let moved = old_dir != dir;
+        if moved && directory {
+            process::access(self.root.node(id).inode(), 2)?;
+        }
+        match self.root.child(dir, part) {
+            Ok(other) => {
+                if flags == 1 {
+                    return Err(17);
+                }
+                let target = self.root.node(other);
+                process::permission::remove(self.root.node(dir).inode(), target.inode())?;
+                if flags == 2 && moved && target.kind() == DIR {
+                    process::access(target.inode(), 2)?;
+                }
+            }
+            Err(2) if flags != 2 => (),
+            Err(e) => return Err(e),
         }
         self.root.rename(id, dir, part, flags)?;
         Ok(0)

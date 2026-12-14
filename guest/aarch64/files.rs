@@ -22,6 +22,7 @@ mod control;
 mod descriptors;
 pub use descriptors::{inherit, leave};
 mod event;
+mod metadata;
 mod namespace;
 mod pipe;
 mod poll;
@@ -96,6 +97,7 @@ struct Context {
 }
 
 struct Files {
+    streams: [metadata::Local; 3],
     tty: Option<tty::Device>,
     waiting: [Option<wait::Call>; crate::schedule::TASKS],
     next_pipe: u64,
@@ -127,6 +129,7 @@ pub fn mount(root: Root, terminal: Option<usize>) {
         }
     }
     *FILES.0.borrow_mut() = Some(Files {
+        streams: Default::default(),
         tty: terminal.map(tty::Device::new),
         waiting: [const { None }; crate::schedule::TASKS],
         next_pipe: 1,
@@ -178,6 +181,17 @@ pub fn release_cwd() {
     files.cwd = 0;
 }
 
+fn empty_path(at: u64, flags: u32) -> Result<bool, u32> {
+    if flags & 0x1000 == 0 {
+        return Ok(false);
+    }
+    let mut first = [0];
+    if at != 0 {
+        memory::read(at, &mut first)?;
+    }
+    Ok(first[0] == 0)
+}
+
 fn path(at: u64, out: &mut [u8]) -> Result<&[u8], u32> {
     let mut done = 0;
     while done < out.len() {
@@ -215,7 +229,8 @@ impl Files {
             return if empty { self.base(fd) } else { Err(2) };
         }
         let start = if name[0] == b'/' { 0 } else { self.base(fd)? };
-        self.root.resolve(start, name, follow, process::access)
+        self.root
+            .resolve(start, name, follow, process::check_execute)
     }
     fn access(&self, fd: u32, at: u64, mode: u32, flags: u32) -> ResultCode {
         if mode & !7 != 0 || flags & !0x1300 != 0 {
@@ -228,23 +243,28 @@ impl Files {
             if flags & 0x1000 == 0 {
                 return Err(2);
             }
-            if fd != CWD
-                && matches!(
-                    self.slot(fd)?.open.object,
-                    Object::Stream(_)
-                        | Object::Pipe(_)
-                        | Object::Socket(_)
-                        | Object::Watch(_)
-                        | Object::Event(_)
-                        | Object::Epoll(_)
-                )
-            {
-                return if mode & 1 != 0 { Err(13) } else { Ok(0) };
+            if fd != CWD {
+                let local = match &self.slot(fd)?.open.object {
+                    Object::Stream(c) => Some(self.streams[*c as usize].inode()),
+                    Object::Pipe(end) => Some(end.pipe.borrow().attributes.inode()),
+                    Object::Socket(s) => Some(s.attributes.inode()),
+                    Object::Watch(_) | Object::Event(_) | Object::Epoll(_) => {
+                        return if mode & 1 != 0 { Err(13) } else { Ok(0) }
+                    }
+                    Object::Node(_) => None,
+                };
+                if let Some(i) = local {
+                    if mode != 0 {
+                        check(i, mode)?;
+                    }
+                    return Ok(0);
+                }
             }
             self.base(fd)?
         } else {
             let start = if name[0] == b'/' { 0 } else { self.base(fd)? };
-            self.root.resolve(start, name, flags & 0x100 == 0, check)?
+            self.root
+                .resolve(start, name, flags & 0x100 == 0, |i| check(i, 1))?
         };
         let node = self.root.node(id);
         if mode != 0 {
@@ -277,7 +297,7 @@ impl Files {
             base,
             name,
             how.follow_final(),
-            process::access,
+            process::check_execute,
             (flags & O_CREAT != 0).then_some(&mut missing),
         ) {
             Err(2) if flags & O_CREAT != 0 => {
@@ -322,7 +342,7 @@ impl Files {
                 }
                 process::access(node.inode(), want)?;
                 if node.kind() != NULL && flags & O_TRUNC != 0 {
-                    self.root.resize(id, 0)?
+                    self.resize(id, 0)?
                 }
             }
         }
@@ -436,20 +456,17 @@ impl Files {
         if n == 80 && fd == CWD {
             return Err(9);
         }
-        let by_fd = n == 80
-            || flags & 0x1000 != 0 && {
-                let mut first = [0];
-                if a[1] != 0 {
-                    memory::read(a[1], &mut first)?;
-                }
-                first[0] == 0
-            };
+        let by_fd = n == 80 || empty_path(a[1], flags)?;
         let id = if by_fd && fd != CWD {
             let bytes = match &self.slot(fd)?.open.object {
                 Object::Pipe(end) => end.stat(),
                 Object::Socket(s) => s.stat(),
                 Object::Event(_) | Object::Watch(_) | Object::Epoll(_) => event::stat(),
-                Object::Stream(channel) => stream_stat(*channel),
+                Object::Stream(channel) => {
+                    let mut out = stream_stat(*channel);
+                    self.streams[*channel as usize].fill(&mut out);
+                    out
+                }
                 Object::Node(id) => stat(
                     self.device(*id),
                     self.root.number(*id),
@@ -480,6 +497,7 @@ impl Files {
     fn call(&mut self, n: u32, a: [u64; 6]) -> ResultCode {
         let fd = a[0] as u32;
         match n {
+            52..=55 | 452 => self.metadata(n, a),
             48 | 439 => self.access(
                 fd,
                 a[1],
@@ -553,7 +571,7 @@ impl Files {
                 if matches!(self.root.node(id).kind(), NULL | SOCK) {
                     return Err(22);
                 }
-                self.root.resize(id, a[1])?;
+                self.resize(id, a[1])?;
                 Ok(0)
             }
             166 => Ok(core::mem::replace(&mut self.mask, fd & 0o777) as u64),
@@ -749,7 +767,7 @@ impl Files {
     fn conflicts(&self, n: u32, a: [u64; 6]) -> bool {
         let fd = a[0] as u32;
         match n {
-            33..=38 | 45 | 46 | 81..=83 | 267 | 276 => true,
+            33..=38 | 45 | 46 | 52..=55 | 452 | 81..=83 | 267 | 276 => true,
             56 => a[2] as u32 & (O_CREAT | O_TRUNC) != 0,
             64 | 66 | 68 => self
                 .table

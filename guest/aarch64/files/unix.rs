@@ -75,7 +75,7 @@ pub(super) struct Socket {
     _reservation: net::Reservation<SOCKETS>,
     id: u64,
     kind: u32,
-    creator: [u32; 3],
+    pub(super) attributes: metadata::Local,
     name: Rc<RefCell<Vec<u8>>>,
     inode: Cell<Option<u64>>,
     binding: Cell<bool>,
@@ -108,7 +108,7 @@ impl Namespace {
             _reservation: ticket,
             id: self.next,
             kind,
-            creator: identity(),
+            attributes: metadata::Local::new(0o140777),
             name: Rc::new(RefCell::new(vec![1, 0])),
             inode: Cell::new(None),
             binding: Cell::new(false),
@@ -191,9 +191,7 @@ impl Socket {
         let mut out = stream_stat(0);
         out[..8].copy_from_slice(&8u64.to_le_bytes());
         out[8..16].copy_from_slice(&self.id.to_le_bytes());
-        out[16..20].copy_from_slice(&0o140777u32.to_le_bytes());
-        out[24..28].copy_from_slice(&self.creator[1].to_le_bytes());
-        out[28..32].copy_from_slice(&self.creator[2].to_le_bytes());
+        self.attributes.fill(&mut out);
         out
     }
     pub(super) fn ioctl(&self, cmd: u32, at: u64) -> ResultCode {

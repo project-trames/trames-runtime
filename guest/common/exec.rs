@@ -145,7 +145,7 @@ impl Plan {
 
 pub fn load<A: GuestAbi>(
     page: impl Fn(u64, Permissions, &[u8]),
-    check: impl Fn(Inode, u32) -> Result<(), u32> + Copy,
+    check: impl Fn(Inode) -> Result<u32, u32> + Copy,
 ) -> (Start, u64, Root) {
     // SAFETY: boot owns the launch record and the fixed input windows.
     let [volume, argc, envc, size, path] = unsafe { (0x11f050 as *const [usize; 5]).read() };
@@ -203,7 +203,7 @@ impl Image<'_> {
     pub fn launch<A: GuestAbi>(
         self,
         page: impl Fn(u64, Permissions, &[u8]),
-        check: impl Fn(Inode, u32) -> Result<(), u32> + Copy,
+        check: impl Fn(Inode) -> Result<u32, u32> + Copy,
         replace: Option<(fn(u64), [u8; 16])>,
     ) -> Result<(Start, u64), u32> {
         let Self {
@@ -230,7 +230,7 @@ impl Image<'_> {
                 }
             })?;
             let node = root.node(id);
-            if node.kind() != FILE || check(node.inode(), 1).is_err() {
+            if node.kind() != FILE || check(node.inode()).is_err() {
                 return Err(if replace.is_some() { 13 } else { 0xe01b });
             }
             Ok(id)

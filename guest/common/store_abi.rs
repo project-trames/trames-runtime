@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Single owner, single outstanding transfer. No guest-provided addresses.
 //! Handles include a slot and a generation. Only unlinked grants without
-//! live file descriptions may be retired and replaced. The final header
-//! word bounds a separate retirement bitmap indexed by slot.
-pub const VERSION: u64 = u64::from_le_bytes(*b"TRMOBJ07");
+//! live file descriptions may be retired and replaced. Word 8 bounds the retirement bitmap.
+//! Word 9 carries creation ownership or the set-ID bits to drop and
+//! group membership for an already authorized write or ownership edit.
+pub const VERSION: u64 = u64::from_le_bytes(*b"TRMOBJ08");
 pub const MAX: usize = GENERATION as usize - 1;
 pub const SIZE: usize = 8192;
 pub const PREFIX: &[u8] = b"/tmp/";
@@ -25,6 +26,14 @@ pub const LOOKUP: u64 = 13;
 pub const LIST: u64 = 14;
 pub const ROOT_STAT: u64 = 15;
 pub const CAPACITY: u64 = 16;
+pub const CHMOD: u64 = 17;
+pub const CHOWN: u64 = 18;
+pub fn pack(lo: u32, hi: u32) -> u64 {
+    u64::from(lo) | (u64::from(hi) << 32)
+}
+pub fn unpack(value: u64) -> (u32, u32) {
+    (value as u32, (value >> 32) as u32)
+}
 // Byte budget, available bytes, node budget, available nodes. Only
 // the Guest knows the Linux ABI, mount flags and device number.
 pub const CAPACITY_SIZE: usize = 4 * 8;
@@ -38,7 +47,7 @@ pub const RETIRED: usize = 0x138000;
 pub const CONTENT: usize = 0x140000;
 pub const BLOCKS: usize = 16;
 pub const RESPONSE: usize = 0x13c000;
-pub const HEADER: usize = 9 * 8;
+pub const HEADER: usize = 10 * 8;
 const _: () = assert!(
     CONTROL + HEADER + SIZE <= COMPLETION
         && COMPLETION + 16 <= RETIRED
@@ -47,9 +56,9 @@ const _: () = assert!(
         && CONTENT + BLOCKS * SIZE <= 0x160000
 );
 // Each metadata reply packs a bounded sequence of records: length,
-// mode, nlink, mtime, canonical grant token, name length, name and
+// mode, nlink, mtime, canonical grant token, name length, uid, gid, name and
 // (only for symlinks) target. The final byte announces end of directory.
-pub const RECORD: usize = 34;
+pub const RECORD: usize = 42;
 pub const NAME: usize = 255;
 const _: () = assert!(RECORD + NAME + 4095 < SIZE);
 
