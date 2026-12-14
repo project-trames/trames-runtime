@@ -290,6 +290,8 @@
 
 **第一百八十六批进度**见 [AArch64 Guest 首次运行 Alpine shell](../validation/common-kernel-guest-arm-alpine-20261214.md)。M6 开始验证真实程序。原版 Alpine 3.22.6 BusyBox 和 musl 在单核 HVF、嵌套 KVM 上通过 36 次启动，六个用例的输出和退出码与原生 Linux 一致。输入为预装字节流，待接入根文件系统、交互终端与 amd64 产品路径。M5 的多核验收仍保留。
 
+**第一百八十七批进度**见 [AArch64 Guest 只读 Alpine 根文件系统](../validation/common-kernel-guest-arm-root-20261214.md)。M6 的单核 Guest 直接从完整 Alpine 归档加载 shell 和 musl。HVF 与嵌套 KVM 共 90 次程序验证均与原生 Linux 对照一致，另有 6 次根目录和写入拒绝检查、84 次异常启动检查通过。下一步仍需接入可写持久化、进程和终端，扩大到 amd64 产品路径。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
