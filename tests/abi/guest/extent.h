@@ -9,13 +9,63 @@ struct provider {
     unsigned char *ram;
     uint64_t mode;
     uint32_t sequence;
+    double sent, returned;
     unsigned grants, returns, base, slots, active, peak, first_return;
 #ifdef _WIN32
     WHV_PARTITION_HANDLE vm;
+    HANDLE injection;
 #else
     int vm;
+    pthread_t injection;
 #endif
 };
+
+static void publish_pressure(struct provider *p, uint64_t word) {
+#ifdef _WIN32
+    InterlockedExchange64((volatile LONG64 *)(p->ram + 0xa288), (LONG64)word);
+#else
+    __atomic_store_n((uint64_t *)(p->ram + 0xa288), word, __ATOMIC_RELAXED);
+#endif
+}
+
+// Test-only one-shot source of external memory pressure. It never handles
+// requests or owns the slot table. The worker joins it before VM teardown.
+#ifdef _WIN32
+static DWORD WINAPI inject_pressure(void *argument) {
+    struct provider *p = argument;
+    Sleep(25);
+    p->sent = now_seconds();
+    publish_pressure(p, ((uint64_t)3 << 32) | ((uint64_t)1000000 << 8));
+    if (p->mode >= 11) return 0; // negative control: no interrupt
+    WHV_INTERRUPT_CONTROL irq = {0}; // fixed, physical, edge, CPU 0
+    irq.Vector = 66;
+    return FAILED(WHvRequestInterrupt(p->vm, &irq, sizeof(irq))) ? 1 : 0;
+}
+#else
+static void *inject_pressure(void *argument) {
+    struct provider *p = argument;
+    if (usleep(25000)) return argument;
+    p->sent = now_seconds();
+    publish_pressure(p, ((uint64_t)3 << 32) | ((uint64_t)1000000 << 8));
+    if (p->mode >= 11) return NULL;
+    struct kvm_msi msi = {.address_lo = 0xfee00000, .data = 66};
+    return ioctl(p->vm, KVM_SIGNAL_MSI, &msi) > 0 ? NULL : argument;
+}
+#endif
+
+static int join_injection(struct provider *p) {
+    if (p->mode < 9 || p->grants < 4) return 1;
+#ifdef _WIN32
+    DWORD status = 1;
+    if (WaitForSingleObject(p->injection, 5000) != WAIT_OBJECT_0 ||
+        !GetExitCodeThread(p->injection, &status)) return 0;
+    CloseHandle(p->injection);
+    return status == 0;
+#else
+    void *status = NULL;
+    return !pthread_join(p->injection, &status) && !status;
+#endif
+}
 
 static int resize_slot(struct provider *p, unsigned slot, int grow) {
     unsigned gpa = p->base + slot * EXTENT;
@@ -48,7 +98,7 @@ static unsigned initial_size(struct provider *p, void *ram) {
     p->mode = ((uint64_t *)ram)[0x11f068 / 8];
     if (!p->mode) return RAM;
     uint64_t slots = ((uint64_t *)ram)[0x11f070 / 8];
-    if (!slots || slots > MAX_SLOTS || p->mode > 8 ||
+    if (!slots || slots > MAX_SLOTS || p->mode > 12 ||
         ((uint64_t *)ram)[0x11f060 / 8]) return 0;
     p->slots = (unsigned)slots;
     unsigned bytes = p->slots * EXTENT;
@@ -104,15 +154,23 @@ static int handle_extent(struct provider *p, uint32_t request) {
         if (!p->returns) p->first_return = slot;
         ++p->returns;
         p->active &= ~(1u << slot);
+        if (!p->active && p->mode >= 9) p->returned = now_seconds();
     }
-    uint64_t *pressure = (uint64_t *)(p->ram + 0xa288);
-    if (sequence == 4 && p->mode >= 5 && p->mode <= 7) {
-        unsigned keep = p->mode == 5 ? 4 : p->mode == 6 ? 2 : 0;
+    if (sequence == 4 && p->mode >= 5 && p->mode != 8) {
+        unsigned keep = p->mode == 6 ? 2 : p->mode == 7 ? 0 : 4;
         unsigned us = p->mode == 7 ? 5000 : 1000000;
-        *pressure = ((uint64_t)2 << 32) | ((uint64_t)us << 8) | keep;
+        publish_pressure(p, ((uint64_t)2 << 32) | ((uint64_t)us << 8) | keep);
+        if (p->mode >= 9) {
+#ifdef _WIN32
+            p->injection = CreateThread(NULL, 0, inject_pressure, p, 0, NULL);
+            if (!p->injection) return 0;
+#else
+            if (pthread_create(&p->injection, NULL, inject_pressure, p)) return 0;
+#endif
+        }
     } else if (p->mode == 6 && sequence == 5) {
         // An older request must not relax the active two-slot target.
-        *pressure = ((uint64_t)1 << 32) | 4;
+        publish_pressure(p, ((uint64_t)1 << 32) | 4);
     }
     *reply = request;
     return 1;
@@ -122,6 +180,10 @@ static void report_extent(const struct provider *p) {
     if (p->mode) printf("EXTENT %u %u %u\n", (unsigned)p->sequence, p->grants, p->returns);
     if (p->slots > 1) {
         const uint64_t *samples = (const uint64_t *)(p->ram + 0xa290);
+        if (p->mode >= 9) {
+            printf("RECALL %llu %.0f\n", (unsigned long long)samples[2],
+                   (p->returned - p->sent) * 1e9);
+        }
         printf("PRESSURE %u %u %u %llu %llu\n", p->peak, p->active, p->first_return,
                (unsigned long long)samples[0], (unsigned long long)samples[1]);
     }

@@ -168,6 +168,7 @@ int main(int argc, char **argv) {
         if (WaitForSingleObject(peer, 5000) != WAIT_OBJECT_0) return 2;
         CloseHandle(peer);
     }
+    if (!join_injection(&provider)) return 2;
     report(ram, start, sample());
     report_extent(&provider);
     for (UINT32 i = 0; i < count; ++i) {

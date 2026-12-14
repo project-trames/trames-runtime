@@ -30,17 +30,26 @@ def check(runner, image, mode, waves):
             or row('EXTENT') != (requests, grants, returns)
             or re.findall(r'^OUTPUT (.*)$', out, re.M) != [struct.pack('<I', done).hex()]
             or peak != (2 if mode == 8 else 4) or bin(active).count('1') != keep
-            or (returns and first != 1)):
+            or (returns and first != (3 if mode >= 9 else 1))):
         raise ValueError(f'{mode} {waves}: {result.returncode} {out[-1000:]} {result.stderr[-250:]}')
     # A stale, more generous command must not replace serial 2. A report
     # contains {serial, live mask, occupied frame count}, sampled at boot.
     sample = (2 << 32) | (active << 16) if mode in (5, 6, 7) else 0
+    latency = 0
+    if mode >= 9:
+        sample = 3 << 32
+        path, latency = row('RECALL')
+        # The provider issues recall after 25 ms. The next guest timer
+        # or explicit yield is at 150 ms. Suppress the interrupt for the
+        # last two runs to detect accidental progress from those events.
+        if path != 1 + (mode - 9) % 2 or latency <= 0 or (latency < 75000000) != (mode < 11):
+            raise ValueError(f'wrong delivery path or delayed interrupt: {out}')
     late = (2 << 32) | (5 << 16) | 2 if mode == 7 else 0
     allocated, released, _ = row('HEAP')
     if (sample != current or late != missed or allocated != released
             or (mode == 7 and row('TIMER')[2] < 2)):
         raise ValueError(f'bad pressure completion: {out}')
-    print(mode, done, requests, grants, returns, active, missed, row('CLOCK')[0], flush=True)
+    print(mode, done, requests, grants, returns, active, missed, latency, row('CLOCK')[0], flush=True)
 
 
 def exercise(runner, source):
@@ -54,9 +63,9 @@ def exercise(runner, source):
     struct.pack_into('<Q', ram, 0x11f048, 1)
     with tempfile.TemporaryDirectory() as directory:
         image = Path(directory) / 'pressure.ram'
-        for mode, waves in [(1, 1), (1, 32), (5, 32), (6, 32), (7, 1), (8, 1)]:
+        for mode, waves in [(1, 1), (1, 32), (5, 32), (6, 32), (7, 1), (8, 1), (9, 1), (10, 1), (11, 1), (12, 1)]:
             struct.pack_into('<Q', ram, 0x11f068, mode)
-            struct.pack_into('<II', ram, offset, waves, int(mode == 7))
+            struct.pack_into('<II', ram, offset, waves, {7: 1, 9: 2, 10: 3, 11: 2, 12: 3}.get(mode, 0))
             image.write_bytes(ram)
             check(runner, image, mode, waves)
 

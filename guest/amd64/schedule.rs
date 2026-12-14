@@ -489,6 +489,8 @@ extern "C" fn switch_task(
 
 fn switch_local(action: Action, frame: &mut Frame, _image: *mut MaybeUninit<FpImage>) -> bool {
     assert!(action != Action::Return && !PREEMPT.disabled());
+    #[cfg(elastic)]
+    super::anonymous::extent::service(false);
     let old = key();
     let slice = action == Action::Slice;
     let action = if slice || (action == Action::Park && console::commit(old)) {

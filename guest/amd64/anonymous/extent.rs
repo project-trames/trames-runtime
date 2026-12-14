@@ -74,14 +74,13 @@ fn exchange(slot: usize, grow: bool) -> bool {
 }
 
 // The host publishes {serial, budget in microseconds, desired live ranges}
-// at a transport completion. Ignore stale targets and do not extend a
-// running deadline on duplicate delivery.
-fn observe() {
-    // SAFETY: pinned supervisor word. The provider updates it only while
-    // this CPU is stopped at the synchronous port.
-    let word = unsafe { (0xa288 as *const u64).read_volatile() };
+// before an interrupt or a transport completion. A single aligned word
+// carries the whole command. Duplicate delivery cannot extend a deadline.
+fn observe() -> bool {
+    // SAFETY: aligned, pinned supervisor word shared with the provider.
+    let word = unsafe { AtomicU64::from_ptr(0xa288 as *mut u64) }.load(Relaxed);
     if word >> 32 <= PRESSURE.load(Relaxed) >> 32 || word as u8 as usize > slots() {
-        return;
+        return false;
     }
     PRESSURE.store(word, Relaxed);
     let budget = (word >> 8) & 0xff_ffff;
@@ -89,6 +88,18 @@ fn observe() {
     report();
     if deadline().is_some() {
         crate::quantum::schedule(false);
+    }
+    true
+}
+
+// An interrupt is only a doorbell. The interrupted kernel may hold a
+// guard or be halfway through retiring a translation. Only examine the
+// command at boot scheduling boundaries or on return from idle.
+pub(crate) fn service(idle: bool) {
+    if observe() {
+        // SAFETY: boot-only receipt record for the test runner.
+        unsafe { (0xa2a0 as *mut u64).write_volatile(if idle { 1 } else { 2 }) };
+        trim();
     }
 }
 

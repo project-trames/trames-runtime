@@ -152,6 +152,7 @@ int main(int argc, char **argv) {
     if (dual && pthread_create(&peer, NULL, execute, &second)) return 2;
     execute(&first);
     if (dual && pthread_join(peer, NULL)) return 2;
+    if (!join_injection(&provider)) return 2;
     report(ram, start, sample());
     report_extent(&provider);
     if (dual && !report_smp(ram, result_of(&second))) return 1;

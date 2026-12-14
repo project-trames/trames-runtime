@@ -66,8 +66,8 @@ extent:
     lea rdi, [r13 + 129*4096]
     mov esi, 127*4096
     call discard
-    cmp dword ptr [rip + hold], 0
-    je check
+    cmp dword ptr [rip + hold], 1
+    jne check
     // Leave two live frames pinned past the provider deadline. The boot
     // CPU can halt while the reader runs and the earlier timer expires.
     mov eax, 35
@@ -84,6 +84,28 @@ check:
     mov rdi, r13
     mov esi, 256*4096
     call discard
+    cmp dword ptr [rip + hold], 2
+    jb next
+    ja busy
+    mov eax, 35
+    lea rdi, [rip + idle]
+    xor esi, esi
+    syscall
+    test rax, rax
+    jne fail
+    jmp next
+busy:
+    // Keep the boot task runnable, with no sleep or scheduling syscall.
+    call now
+    lea r15, [rax + 150000000]
+1:
+    call now
+    cmp rax, r15
+    jb 1b
+    // Without the external interrupt this is the first scheduling point.
+    mov eax, 24
+    syscall
+next:
     inc r14d
     cmp r14d, [rip + rounds]
     jbe parent
@@ -117,6 +139,16 @@ report:
     jne fail
     xor edi, edi
     jmp finish
+now:
+    mov eax, 228
+    mov edi, 1
+    lea rsi, [rip + clock]
+    syscall
+    test rax, rax
+    jne fail
+    imul rax, [rsi], 1000000000
+    add rax, [rsi + 8]
+    ret
 discard:
     mov edx, 4
     mov eax, 28
@@ -167,6 +199,8 @@ trimmed: .long 0
 observed: .long 0
 .balign 8
 duration: .quad 0, 20000000
+idle: .quad 0, 150000000
+clock: .quad 0, 0
 .bss
 .balign 16
 .zero 4096

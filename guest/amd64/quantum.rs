@@ -144,6 +144,8 @@ pub fn halt() {
 pub fn idle(remote: bool) -> bool {
     assert!(!super::PREEMPT.disabled());
     loop {
+        #[cfg(elastic)]
+        super::anonymous::extent::service(true);
         if super::time::expire() {
             return true;
         }
