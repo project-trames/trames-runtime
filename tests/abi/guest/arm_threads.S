@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // One Linux thread group. All stacks and TID words live in anonymous
-// memory. No host services are needed between birth and the last exit.
+// memory. The dual-CPU fixture additionally exercises idle notifications.
 .global _start
 .text
 _start:
@@ -49,6 +49,8 @@ _start:
     b.ne fail
     cmp w25, #2
     b.eq deadlock
+    cmp w25, #4
+    b.hs parallel
     mov x9, #82
     msr tpidr_el0, x9
     .irp r,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
@@ -76,7 +78,7 @@ spawn:
     cmp x19, #16
     b.eq capacity
     cmp x0, #0
-    b.le fail
+    b.le clone_failed
     ldr w9, [x20]
     cmp x9, x0
     b.ne fail
@@ -282,10 +284,139 @@ check_vectors:
     b.ne 1b
     add sp, sp, #512
     ret
+// No scheduling point in the two-party rendezvous. This test can only
+// finish with both vCPUs live. Each round races two hardware walks, then
+// two writes to distinct words of the same shared zero-page translation.
+.macro await reg
+1:
+    ldar w9, [\reg]
+    cmp w9, w26
+    b.lo 1b
+    b.ne fail
+.endm
+parallel:
+    adr x20, request
+    adr x21, reply
+    adr x27, childtid
+    mov x26, #0
+    movz x0, #0x0f00
+    movk x0, #0x139, lsl #16
+    add x1, x28, #65536
+    adr x2, parenttid
+    mov x3, x27
+    mov x4, x27
+    mov x8, #220
+    svc #0
+    cbz x0, peer
+    cmp x0, #0
+    b.le fail
+    ldr w9, [x2]
+    cmp w9, w0
+    b.ne fail
+again:
+    mov x0, x28
+    mov x1, #4096
+    mov x2, #4
+    mov x8, #233
+    svc #0
+    cbnz x0, fail
+    add w26, w26, #1
+    stlr w26, [x20]
+    ldr x9, [x28]
+    cbnz x9, fail
+    await x21
+    add w26, w26, #1
+    stlr w26, [x20]
+    str w26, [x28]
+    await x21
+    ldr w9, [x28,#4]
+    cmp w9, w26
+    b.ne fail
+    subs w23, w23, #1
+    b.ne again
+    cmp w25, #4
+    b.eq complete
+    // The peer retains a writable translation until this point. Test
+    // downgrading to R, setting PROT_NONE, and removing the page.
+    mov x0, x28
+    mov x1, #4096
+    cmp w25, #5
+    cset x2, eq
+    mov x8, #226
+    cmp w25, #7
+    b.ne 1f
+    mov x8, #215
+1:
+    svc #0
+    cbnz x0, fail
+    add w26, w26, #1
+    stlr w26, [x20]
+    await x21
+    b fail
+complete:
+    add w26, w26, #1
+    stlr w26, [x20]
+1:
+    ldar w9, [x27]
+    cbnz w9, 1b
+    mov x0, #37
+    mov x8, #93
+    svc #0
+    b fail
+peer:
+    mrs x9, tpidr_el0
+    cmp x9, x27
+    b.ne fail
+    mov x8, #178
+    svc #0
+    ldr w9, [x27]
+    cmp x9, x0
+    b.ne fail
+peer_round:
+    add w26, w26, #1
+    await x20
+    ldr x9, [x28]
+    cbnz x9, fail
+    stlr w26, [x21]
+    add w26, w26, #1
+    await x20
+    str w26, [x28,#4]
+    stlr w26, [x21]
+    subs w23, w23, #1
+    b.ne peer_round
+    add w26, w26, #1
+    await x20
+    cmp w25, #4
+    b.eq peer_done
+    cmp w25, #5
+    b.ne peer_read
+    str wzr, [x28]
+    b fail
+peer_read:
+    ldr w9, [x28]
+    b fail
+peer_done:
+    ldr w9, [x28]
+    add w9, w9, #1
+    cmp w9, w26
+    b.ne fail
+    // The exit store itself releases the parent without another syscall.
+    mov x0, #0
+    mov x8, #93
+    svc #0
+    b fail
 deadlock:
     mov x0, x28
     mov x2, #0
     svc #0
+clone_failed:
+    // Distinguish a slot that remained busy after a successful join.
+    cmn x0, #11
+    b.ne fail
+    add x0, x19, #100
+    mov x8, #94
+    svc #0
+    brk #0
 fail:
     mov x0, #99
     mov x8, #94
@@ -298,3 +429,9 @@ config: .word 8, 4, 0
 .balign 8
 gate: .word 0
 ready: .word 0
+.balign 64
+request: .word 0
+.balign 64
+reply: .word 0
+parenttid: .word 0
+childtid: .word 0

@@ -104,6 +104,67 @@ def threads(runner, image, path, negative=False, pause=False):
         print('threads', waves, rounds, hex(code), calls, stack, ns, *tasks, flush=True)
 
 
+def pair(runner, image, path, hold=False):
+    data = bytearray(image.with_name('threads.ram').read_bytes())
+    offset = data.index(b'M5thread') + 8
+    cases = [(0, 1024, 2), (0, 64, 128), (4, 4096, 0),
+             (5, 256, 0), (6, 256, 0), (7, 256, 0)]
+    if hold:
+        cases = [(4, 256, 0)]
+    for mode, waves, rounds in cases:
+        struct.pack_into('<III', data, offset, waves, rounds, mode)
+        path.write_bytes(data)
+        result = subprocess.run([runner, path, '--smp'], capture_output=True, text=True, timeout=8)
+        out = result.stdout
+        if result.returncode or 'OUTPUT \n' not in out:
+            raise ValueError(f'pair {mode}: {result.returncode} {out} {result.stderr}')
+        cpus = [list(map(int, row.split())) for row in re.findall(r'^CPU (.*)$', out, re.M)]
+        if len(cpus) != 2 or any(len(r) != 19 or r[0] != i or not 0 < r[1] < 65536 or not r[4]
+                                 for i, r in enumerate(cpus)):
+            raise ValueError(f'missing vCPU execution: {out}')
+        code, calls, faults, _, ns = (int(v, 0) for v in re.search(r'^RESULT (.*)$', out, re.M)[1].split())
+        esr, pc, far = (int(v, 0) for v in re.search(r'^FAULT (.*)$', out, re.M)[1].split())
+        totals = [sum(values) for values in zip(*cpus)]
+        sleeps, kicks = totals[2:4]
+        births, switches, waits, wakes, exits, early, migrations = totals[12:]
+        # A sleep may be ended by final shutdown instead of a kick.
+        if (not ns or calls != totals[4] or faults != totals[5] or abs(sleeps - kicks) > 1
+                or any(r[3] > cpus[1-i][2] + 1 for i, r in enumerate(cpus))):
+            raise ValueError(f'bad device accounting: {out}')
+        if mode == 0:
+            if ((code, faults, births, exits) != (0x4d350025, 15, waves * 15, waves * 15 + 1)
+                    or waits != wakes or waits < waves or early > waits or not migrations
+                    or switches < births or esr or pc or far):
+                raise ValueError(f'bad dual-CPU thread transfer: {out}')
+        else:
+            # The boot CPU never schedules while its peer touches the
+            # same page. Both must make progress through real exceptions.
+            if (births != 1 or switches != 1 or waits or wakes or early or migrations
+                    or cpus[0][12] != 1 or cpus[1][13] != 1 or sleeps > 2 or kicks > 1
+                    or not (2 * waves <= faults <= 4 * waves)):
+                raise ValueError(f'bad parallel access: {out}')
+            if mode == 4:
+                if (code, calls, exits, esr, pc, far) != (0x4d350025, waves + 11, 2, 0, 0, 0):
+                    raise ValueError(f'bad parallel completion: {out}')
+            elif ((code, calls, exits, esr >> 26, far) != (0xbad2, waves + 10, 0, 0x24, 0x200000)
+                  or esr & 63 != (15 if mode == 5 else 7) or bool(esr & 64) != (mode == 5)
+                  or not 0x180000 <= pc < 0x181000 or cpus[1][8:11] != [esr, pc, far]):
+                raise ValueError(f'bad remote revocation: {out}')
+        reports = [list(map(int, row.split())) for row in re.findall(r'^HOLD (.*)$', out, re.M)]
+        if hold:
+            if len(reports) != 2 or [r[0] for r in reports] != [0, 1]:
+                raise ValueError(f'no competing page lock: {out}')
+            owner, waiter = sorted(reports, key=lambda r: -r[1])
+            if owner[1] < 3000000 or any(owner[2:]) or waiter[1] or not all(waiter[2:]):
+                raise ValueError(f'bad lock accounting: {out}')
+            print('holder', owner[0], 'pause_ns', owner[1], 'wait_ns',
+                  round(1e9 * waiter[2] / waiter[3]), flush=True)
+        elif reports:
+            raise ValueError('unexpected lock interruption')
+        print('pair', mode, waves, rounds, calls, faults, switches, waits, early, migrations,
+              sleeps, kicks, cpus[0][1], cpus[1][1], ns, flush=True)
+
+
 def exercise(args, directory):
     if args.native:
         result = subprocess.run([args.native.resolve()], capture_output=True, timeout=8)
@@ -133,6 +194,10 @@ def exercise(args, directory):
             run(runner, path, selector)
         print(image, 'passed', ns, stack, len(DENIED), flush=True)
         threads(runner, image, path)
+        if args.smp:
+            pair(runner, image, path)
+        if args.hold and image != args.clobber:
+            pair(runner, image.parent / 'pause' / image.name, path, hold=True)
         if args.pause:
             threads(runner, image, path, pause=True)
     run(runner, args.negative, negative=True)
@@ -161,6 +226,8 @@ def exercise(args, directory):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', type=Path)
+    parser.add_argument('--hold', action='store_true', help='use separate --pause images to suspend a lock holder')
+    parser.add_argument('--smp', action='store_true', help='exercise migration, idle, concurrent walks and revocation')
     parser.add_argument('--pause', action='store_true', help='force EL0 and EL1 stops on the host')
     parser.add_argument('--samples', type=int, default=0)
     for arg in ['runner', 'integer', 'simd', 'negative', 'clobber']:

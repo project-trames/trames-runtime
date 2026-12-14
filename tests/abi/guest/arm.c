@@ -103,6 +103,7 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     CHECK(hv_vcpu_create(&cpu, &stop, NULL));
     CHECK(hv_vcpu_set_reg(cpu, HV_REG_PC, 0x10000));
     CHECK(hv_vcpu_set_reg(cpu, HV_REG_CPSR, 0x3c5));
+    CHECK(hv_vcpu_set_reg(cpu, HV_REG_X0, 0));
     target = cpu;
     begin_interrupts();
     uint64_t begin = now();
@@ -174,6 +175,7 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     CALL(cpu, KVM_ARM_VCPU_INIT, &init);
     reg(cpu, KVM_REG_ARM_CORE_REG(regs.pc), 0x10000);
     reg(cpu, KVM_REG_ARM_CORE_REG(regs.pstate), 0x3c5);
+    reg(cpu, KVM_REG_ARM_CORE_REG(regs.regs[0]), 0);
     int size = CALL(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
     struct kvm_run *stop = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, cpu, 0);
     if (stop == MAP_FAILED) exit(2);
@@ -204,9 +206,12 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
 }
 #endif
 
+#include "arm_smp.h"
+
 int main(int argc, char **argv) {
+    bool pair = argc == 3 && !strcmp(argv[2], "--smp");
     inject = argc == 3 && !strcmp(argv[2], "--pause");
-    if (argc != 2 && !inject) return 2;
+    if (argc != 2 && !inject && !pair) return 2;
     alarm(5);
     FILE *file = fopen(argv[1], "rb");
     unsigned char *ram = mmap(NULL, RAM, PROT_READ | PROT_WRITE,
@@ -215,8 +220,17 @@ int main(int argc, char **argv) {
         fgetc(file) != EOF || ferror(file)) return 2;
     fclose(file);
     uint64_t ns;
-    uint32_t result = run(ram, &ns);
-    uint64_t *report = (uint64_t *)(ram + 0xa000);
+    uint32_t result = pair ? run_pair(ram, &ns) : run(ram, &ns);
+    uint64_t report[19];
+    memcpy(report, ram + 0xa000, sizeof(report));
+    if (pair) {
+        uint64_t *peer = (uint64_t *)(ram + 0xa200);
+        for (unsigned i = 4; i <= 18; ++i) {
+            if (i >= 8 && i <= 10) continue;
+            report[i] += peer[i];
+        }
+        if (peer[8]) memcpy(&report[8], &peer[8], 3 * sizeof(uint64_t));
+    }
     size_t low = 0xf0000;
     while (low < 0x100000 && ram[low] == 0xa5) ++low;
     printf("RESULT %#x %llu %llu %zu %llu\n", result, (unsigned long long)report[4],

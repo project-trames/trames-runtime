@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Single-writer 4 KiB translation tables. All user edits complete before
-//! another instruction can run at EL0. Kernel aliases stay supervisor-only.
+//! The address space owns stage-1 edits. Resident user copies pin the
+//! translation until the final load/store. Only explicit futex operations
+//! need the wait bucket as well.
+use super::smp;
 use super::window::{self, BASE, COUNT, END};
-use core::{arch::asm, cell::RefCell};
+use core::arch::asm;
 use trames_execution::{
     elf::PAGE_SIZE,
     memory::{extent::Extents, mapping::AnonymousEdit, Access, Permissions},
     Aarch64Abi,
 };
+use trames_kernel::sync::guest::SpinLock;
 
 const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
@@ -21,15 +24,11 @@ struct Space {
     rights: [Permissions; COUNT],
     frame: [u64; COUNT],
 }
-struct Local(RefCell<Space>);
-// SAFETY: this boot has one processor. No synchronous kernel faults
-// reenter the mapping path. IRQs remain masked throughout dispatch.
-unsafe impl Sync for Local {}
-static SPACE: Local = Local(RefCell::new(Space {
+static SPACE: SpinLock<Space> = SpinLock::new(Space {
     mapped: [false; COUNT],
     rights: [Permissions::NONE; COUNT],
     frame: [0; COUNT],
-}));
+});
 
 pub fn init() {
     for slot in 0..8 {
@@ -77,7 +76,7 @@ pub fn publish(va: u64, next: u64) {
             for a in (base..base + PAGE_SIZE).step_by(4 << ((ctr >> 16) & 15)) {
                 asm!("dc cvau, {}", in(reg) a, options(nostack));
             }
-            asm!("dsb ish", "ic iallu", "dsb ish", "isb", options(nostack));
+            asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack));
         }
         if old & 1 != 0 {
             slot.write_volatile(0);
@@ -128,7 +127,7 @@ impl Space {
 }
 
 pub fn mapping(number: u32, args: [u64; 6]) -> Result<u64, u32> {
-    let mut space = SPACE.0.borrow_mut();
+    let mut space = smp::lock(&SPACE);
     if number == 222 {
         let (range, p) = window::place::<Aarch64Abi>(&space.mapped, args)?;
         let first = range.start;
@@ -165,12 +164,13 @@ pub fn fault(va: u64, esr: u64) -> bool {
     } else {
         Access::Read
     };
-    let mut space = SPACE.0.borrow_mut();
-    match (esr & 63, space.frame[i]) {
-        (7, 0) => space.admit(i, access), // translation fault, level 3
-        (15, ZERO) if access == Access::Write => space.admit(i, access),
-        _ => false,
-    }
+    #[cfg(not(pause_probe))]
+    let mut space = smp::lock(&SPACE);
+    #[cfg(pause_probe)]
+    let mut space = probe::acquire(i, access);
+    // Another vCPU may have resolved the same fault (or replaced the
+    // mapping) after the hardware walk. Retry only if still authorized.
+    matches!(esr & 63, 7 | 15) && space.admit(i, access)
 }
 
 // The console is a bounded output record shared with the test runner.
@@ -179,15 +179,16 @@ pub fn write(args: [u64; 6]) -> Result<u64, u32> {
     if !matches!(args[0], 1 | 2) {
         return Err(9);
     }
+    let mut space = smp::lock(&SPACE);
     let console = 0x6000 as *mut u32;
-    // SAFETY: this EL1-only output page has exactly one writer.
+    // SAFETY: SPACE serializes this EL1-only bounded output record.
     let used = unsafe { console.read() } as usize;
     let len = (args[2] as usize).min(4092 - used);
     let mut copied = 0;
     while copied < len {
         let va = args[1].checked_add(copied as u64).ok_or(14u32)?;
         if let Some(i) = window::start(va, 1) {
-            SPACE.0.borrow_mut().admit(i, Access::Read);
+            space.admit(i, Access::Read);
         }
         // SAFETY: low leaves are pinned, no other writer during this copy.
         if va >= END || unsafe { leaf(va).read_volatile() } & (USER | 1) != USER | 1 {
@@ -199,8 +200,14 @@ pub fn write(args: [u64; 6]) -> Result<u64, u32> {
         let n = (len - copied).min(4096 - (va as usize & 4095));
         // SAFETY: user readable identity mapping or admitted anonymous page.
         // No aliases to the supervisor-only console are exposed to EL0.
+        // A peer can concurrently write ordinary user data. Use real
+        // loads, never a Rust slice or a noalias contract for user bytes.
         unsafe {
-            core::ptr::copy_nonoverlapping(va as *const u8, (0x6004 + used + copied) as *mut u8, n);
+            asm!("2:", "ldrb {byte:w}, [{src}], #1", "strb {byte:w}, [{dst}], #1",
+                 "subs {left}, {left}, #1", "b.ne 2b",
+                 byte = out(reg) _, src = inout(reg) va => _,
+                 dst = inout(reg) 0x6004usize + used + copied => _,
+                 left = inout(reg) n => _, options(nostack));
         }
         copied += n;
     }
@@ -211,15 +218,14 @@ pub fn write(args: [u64; 6]) -> Result<u64, u32> {
     Ok(copied as u64)
 }
 
-// The single vCPU cannot revoke a mapping between this check and the
-// word access. Resolve zero-page promotion before taking a wait bucket.
-fn word(va: u64, write: bool) -> Option<*mut u32> {
+// Resolve zero-page promotion before taking a wait bucket.
+fn word(space: &mut Space, va: u64, write: bool) -> Option<*mut u32> {
     if va & 3 != 0 || va >= END {
         return None;
     }
     if let Some(i) = window::start(va, 4) {
         let access = if write { Access::Write } else { Access::Read };
-        if !SPACE.0.borrow_mut().admit(i, access) {
+        if !space.admit(i, access) {
             return None;
         }
     }
@@ -228,17 +234,77 @@ fn word(va: u64, write: bool) -> Option<*mut u32> {
     (pte & (USER | 1) == USER | 1 && (!write || pte & RO == 0)).then_some(va as *mut u32)
 }
 
-pub fn load_word(va: u64) -> Result<u32, u32> {
-    let p = word(va, false).ok_or(14u32)?;
-    // SAFETY: aligned readable user word, sole vCPU in EL1.
-    Ok(unsafe { p.read_volatile() })
+pub fn with_word<T>(va: u64, f: impl FnOnce(*mut u32) -> Result<T, u32>) -> Result<T, u32> {
+    let mut space = smp::lock(&SPACE);
+    let p = word(&mut space, va, false).ok_or(14u32)?;
+    f(p)
 }
 
 pub fn store_tid(va: u64, tid: u32) -> bool {
-    let Some(p) = word(va, true) else {
+    let mut space = smp::lock(&SPACE);
+    let Some(p) = word(&mut space, va, true) else {
         return false;
     };
-    // SAFETY: aligned writable user word, sole vCPU in EL1.
-    unsafe { p.write_volatile(tid) }
+    // SAFETY: pinned aligned writable word. A concurrent user load or
+    // store observes ordinary architectural word semantics.
+    unsafe {
+        asm!("str {tid:w}, [{p}]", p=in(reg) p, tid=in(reg) tid, options(nostack,preserves_flags))
+    }
     true
+}
+
+// Only the separate fault-injection build exits while holding a lock.
+// In the parallel test both CPUs have just read the same zero page and
+// must promote it. Detect a competing acquisition during the suspension.
+#[cfg(pause_probe)]
+mod probe {
+    use super::*;
+    use core::sync::atomic::{
+        AtomicU32,
+        Ordering::{Acquire, Release},
+    };
+    use trames_kernel::sync::guest::Guard;
+
+    static PHASE: AtomicU32 = AtomicU32::new(0);
+
+    fn ticks() -> u64 {
+        let value;
+        // SAFETY: EL1 has access to the virtual counter.
+        unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) value, options(nostack)) }
+        value
+    }
+
+    pub fn acquire(i: usize, access: Access) -> Guard<'static, Space> {
+        let pin = smp::pin();
+        assert!(!pin.disabled());
+        let mut began = None;
+        let guard = loop {
+            if let Some(g) = SPACE.try_lock(pin, 12) {
+                break g;
+            }
+            if began.is_none() && PHASE.load(Acquire) == 1 {
+                began = Some(ticks());
+            }
+        };
+        if let Some(start) = began {
+            let elapsed = ticks() - start;
+            let frequency: u64;
+            // SAFETY: this CPU alone reports the observed wait after
+            // acquiring the same lock. The peer reports the MMIO exit.
+            unsafe {
+                asm!("mrs {}, cntfrq_el0", out(reg) frequency, options(nostack));
+                ((0xa0a0 + smp::cpu() * 512) as *mut [u64; 2]).write_volatile([elapsed, frequency]);
+            }
+        }
+        if access == Access::Write && guard.frame[i] == ZERO && PHASE.load(Acquire) == 0 {
+            assert!(pin.disabled());
+            PHASE.store(1, Release);
+            // SAFETY: test-only suspension without changing lock ownership.
+            unsafe {
+                asm!("dsb ish", "str w0, [x1]", in("w0") 3u32, in("x1") 0x600008u64, options(nostack))
+            }
+            PHASE.store(2, Release);
+        }
+        guard
+    }
 }

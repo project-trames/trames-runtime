@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Single-vCPU cooperative scheduling. Returns to assembly separate dispatch
+//! Cooperative scheduling across two vCPUs. Returns to assembly separate dispatch
 //! from task transfer. No pointer into an EL1 frame survives that transfer.
-use super::{finish, finish_group, memory, Frame, PREEMPT};
-use core::cell::{Cell, RefCell};
+use super::{finish, finish_group, memory, smp, Frame};
+use core::{
+    arch::asm,
+    cell::{Cell, RefCell},
+};
 use trames_execution::{Aarch64Abi, CloneRegisters, SyscallEntry, ThreadAddresses};
+use trames_kernel::sync::guest::SpinLock;
 use trames_kernel::{
     futex::{
         entry::legacy::wake_parameters,
@@ -17,15 +21,41 @@ use trames_kernel::{
 mod queue;
 use queue::{Departure, Key, Queue, Saved, State, TASKS};
 
-struct Local<T>(T);
-// SAFETY: one CPU, all asynchronous exceptions masked. No reentrant
-// dispatch. Local borrows are dropped before returning to assembly.
-unsafe impl<T> Sync for Local<T> {}
-static ACTIVE: Local<Cell<Key>> = Local(Cell::new(Key::INITIAL));
-static QUEUE: Local<RefCell<Option<Queue>>> = Local(RefCell::new(None));
+struct Active(Cell<Key>);
+// SAFETY: indexed by immutable TPIDR_EL1. IRQs remain masked.
+unsafe impl Sync for Active {}
+static ACTIVE: [Active; 2] = [const { Active(Cell::new(Key::INITIAL)) }; 2];
+fn active() -> Key {
+    ACTIVE[smp::cpu()].0.get()
+}
+
+struct Run {
+    queue: Queue,
+    sleeping: [bool; 2],
+    status: Option<u64>,
+    retiring: usize,
+    finished: bool,
+}
+impl Default for Run {
+    fn default() -> Self {
+        Self {
+            queue: Queue::default(),
+            sleeping: [false; 2],
+            status: None,
+            retiring: 0,
+            finished: false,
+        }
+    }
+}
+impl Run {
+    // Under the same lock as sleep registration and ready publication.
+    fn kick(&mut self) -> bool {
+        self.queue.count != 0 && core::mem::take(&mut self.sleeping[1 - smp::cpu()])
+    }
+}
+static QUEUE: SpinLock<Option<Run>> = SpinLock::new(None);
 type Waiters = Bucket<Key, TASKS>;
-static WAITERS: [Local<RefCell<Waiters>>; SHARDS] =
-    [const { Local(RefCell::new(Waiters::EMPTY)) }; SHARDS];
+static WAITERS: [SpinLock<Waiters>; SHARDS] = [const { SpinLock::new(Waiters::EMPTY) }; SHARDS];
 
 #[repr(u32)]
 #[derive(PartialEq, Eq)]
@@ -52,11 +82,16 @@ unsafe extern "C" {
 
 struct Slot {
     addresses: Option<ThreadAddresses>,
-    saved: Option<(u32, Frame)>,
+    saved: Option<(u32, Frame, usize)>,
     fp: Vectors,
 }
-static SLOTS: [Local<RefCell<Slot>>; TASKS] = [const {
-    Local(RefCell::new(Slot {
+struct OwnedSlot(RefCell<Slot>);
+// SAFETY: reservation grants one CPU exclusive ownership. A completed
+// save drops all borrows before publishing through QUEUE. Selection
+// acquires that publication, including the saved FP image and TID word.
+unsafe impl Sync for OwnedSlot {}
+static SLOTS: [OwnedSlot; TASKS] = [const {
+    OwnedSlot(RefCell::new(Slot {
         addresses: None,
         saved: None,
         fp: Vectors {
@@ -80,14 +115,21 @@ fn save(task: Key, frame: Frame, _image: *const Vectors) -> Saved {
         #[cfg(not(kernel_simd))]
         snapshot_fp(&mut slot.fp);
     }
-    slot.saved = Some((task.tid, frame));
+    // A clone can first run on either CPU. Count migration only for a
+    // previously running task, never its initial placement.
+    let source = if task == active() {
+        smp::cpu()
+    } else {
+        usize::MAX
+    };
+    slot.saved = Some((task.tid, frame, source));
     Saved(task)
 }
 
 pub fn current() -> TaskIds {
     TaskIds {
         tgid: 1,
-        tid: ACTIVE.0.get().tid,
+        tid: active().tid,
     }
 }
 
@@ -110,10 +152,9 @@ pub fn clone_thread(
     image: *const Vectors,
 ) -> Result<u64, u32> {
     let plan = queue::thread(entry)?;
-    let task = QUEUE
-        .0
-        .borrow_mut()
-        .get_or_insert_with(Queue::default)
+    let task = smp::lock(&QUEUE)
+        .get_or_insert_with(Run::default)
+        .queue
         .reserve()
         .ok_or(11u32)?;
     for address in [plan.parent_tid, plan.child_tid].into_iter().flatten() {
@@ -123,18 +164,21 @@ pub fn clone_thread(
     plan.start.apply(&mut child);
     SLOTS[task.slot].0.borrow_mut().addresses = Some(ThreadAddresses::new(plan.clear_tid));
     let Saved(task) = save(task, child, image);
-    QUEUE
-        .0
-        .borrow_mut()
-        .as_mut()
-        .unwrap()
-        .enqueue(task, State::Starting);
+    let kick = {
+        let mut owner = smp::lock(&QUEUE);
+        let run = owner.as_mut().unwrap();
+        run.queue.enqueue(task, State::Starting);
+        run.kick()
+    };
+    if kick {
+        smp::notify();
+    }
     record(0);
     Ok(u64::from(task.tid))
 }
 
 pub fn set_tid_address(address: u64) -> u64 {
-    let task = ACTIVE.0.get();
+    let task = active();
     SLOTS[task.slot]
         .0
         .borrow_mut()
@@ -144,13 +188,25 @@ pub fn set_tid_address(address: u64) -> u64 {
     u64::from(task.tid)
 }
 
-pub fn retire() {
-    let address = SLOTS[ACTIVE.0.get().slot]
+fn retire(task: Key, status: u64) {
+    let address = SLOTS[task.slot]
         .0
         .borrow_mut()
         .addresses
         .take()
         .map_or(0, |a| a.take_clear_tid());
+    // A joiner may observe the zero directly, without entering futex.
+    // Release the slot before making that zero visible. The exiting CPU
+    // must not touch the slot again, even while delivering clear_tid.
+    {
+        let mut owner = smp::lock(&QUEUE);
+        let run = owner.get_or_insert_with(Run::default);
+        if task == Key::INITIAL {
+            run.status = Some(status);
+        }
+        run.queue.handoff(Departure::Exit(task));
+        run.retiring += 1;
+    }
     if address != 0 && memory::store_tid(address, 0) {
         wake(key(address, false).unwrap(), 1, u32::MAX);
     }
@@ -169,14 +225,31 @@ pub fn futex(args: [u64; 6]) -> Result<Option<u64>, u32> {
     let key = key(args[0], args[1] & 128 != 0)?;
     match args[1] {
         0 | 128 | 9 | 137 | 265 | 393 => {
-            let word = memory::load_word(args[0])?;
             let request = WaitRequest::parse(args, |_| Err(38))?;
-            // No competing user writer can run between this read and
-            // parking the task. Registration holds only scalar keys.
-            WAITERS[shard(key)]
-                .0
-                .borrow_mut()
-                .register(key, &request, ACTIVE.0.get(), || Ok(word))?;
+            let bucket = &WAITERS[shard(key)];
+            loop {
+                // Resolve a possible zero page first. Never wait for the
+                // bucket while holding the translation guard. Recheck the
+                // user word with both the PTE and the bucket pinned.
+                if memory::with_word(args[0], |p| {
+                    let Some(mut guard) = bucket.try_lock(smp::pin(), 0) else {
+                        return Ok(false);
+                    };
+                    guard.register(key, &request, active(), || {
+                        let word;
+                        // SAFETY: validated, aligned and resident until
+                        // registration. No Rust alias to user storage.
+                        unsafe {
+                            asm!("ldr {word:w}, [{p}]", word=out(reg) word, p=in(reg) p,
+                                      options(nostack,preserves_flags))
+                        }
+                        Ok(word)
+                    })?;
+                    Ok(true)
+                })? {
+                    break;
+                }
+            }
             record(2);
             Ok(None)
         }
@@ -190,59 +263,125 @@ pub fn futex(args: [u64; 6]) -> Result<Option<u64>, u32> {
 
 fn wake(key: WordKey, limit: u32, bits: u32) -> u64 {
     let mut out = [Key::INITIAL; TASKS];
-    let n = WAITERS[shard(key)]
-        .0
-        .borrow_mut()
-        .wake(key, limit, bits, &mut out);
+    let n = smp::lock(&WAITERS[shard(key)]).wake(key, limit, bits, &mut out);
     if n != 0 {
-        let mut owner = QUEUE.0.borrow_mut();
-        let queue = owner.as_mut().unwrap();
+        let mut owner = smp::lock(&QUEUE);
+        let run = owner.as_mut().unwrap();
+        let queue = &mut run.queue;
         for &task in &out[..n] {
-            queue.enqueue(task, State::Sleeping);
+            let (tid, state) = queue.state[task.slot];
+            assert!(tid == task.tid && queue.results[task.slot].is_none());
+            match state {
+                State::Sleeping => queue.enqueue(task, State::Sleeping),
+                // Selected before the other CPU handed off its frame.
+                // Only latch the result. The owner completes publication.
+                State::Active => record(5),
+                _ => unreachable!(),
+            }
             queue.results[task.slot] = Some(0);
             record(3);
+        }
+        let kick = run.kick();
+        drop(owner);
+        if kick {
+            smp::notify();
         }
     }
     n as u64
 }
 
-// Births, transfers, waits, wakes, individual exits.
+// Births, transfers, waits, wakes, individual exits, early wakes, migrations.
 fn record(index: usize) {
-    // SAFETY: pinned supervisor report with one writer.
+    // SAFETY: each CPU owns a distinct report area.
     unsafe {
-        let p = (0xa060 as *mut u64).add(index);
+        let p = ((0xa060 + smp::cpu() * 512) as *mut u64).add(index);
         p.write_volatile(p.read_volatile() + 1);
     }
 }
 
 #[no_mangle]
 extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut Vectors) {
-    assert!(!PREEMPT.disabled());
-    let old = ACTIVE.0.get();
-    if action == Action::Yield && QUEUE.0.borrow().as_ref().is_none_or(|q| q.count == 0) {
+    assert!(!smp::pin().disabled());
+    let old = active();
+    if action == Action::Yield
+        && smp::lock(&QUEUE)
+            .as_ref()
+            .is_none_or(|r| r.queue.count == 0)
+    {
         return;
     }
     let departure = match action {
         Action::Return => unreachable!(),
-        Action::Exit => Departure::Exit(old),
-        Action::Yield => Departure::Yield(save(old, *frame, _image)),
-        Action::Park => Departure::Park(save(old, *frame, _image)),
+        Action::Exit => {
+            retire(old, frame.x[0]);
+            None
+        }
+        Action::Yield => Some(Departure::Yield(save(old, *frame, _image))),
+        Action::Park => Some(Departure::Park(save(old, *frame, _image))),
     };
-    let (task, result) = {
-        let mut owner = QUEUE.0.borrow_mut();
-        let queue = owner.get_or_insert_with(Queue::default);
-        queue.handoff(departure);
-        let Some((task, _)) = queue.select() else {
-            if queue.free == (1 << TASKS) - 1 {
-                finish_group(frame.x[0]);
+    select(departure, action == Action::Exit, frame, _image);
+}
+
+#[no_mangle]
+extern "C" fn enter_peer(frame: *mut Frame, image: *mut Vectors) {
+    select(None, false, frame, image)
+}
+
+fn select(
+    mut departure: Option<Departure>,
+    mut retired: bool,
+    frame: *mut Frame,
+    _image: *mut Vectors,
+) {
+    let (task, result) = loop {
+        let mut owner = smp::lock(&QUEUE);
+        let run = owner.get_or_insert_with(Run::default);
+        let q = &mut run.queue;
+        // A peer may be delivering the last wake without an active slot.
+        if core::mem::take(&mut retired) {
+            run.retiring -= 1;
+        }
+        if let Some(out) = departure.take() {
+            let out = match out {
+                Departure::Park(saved) if q.results[saved.0.slot].is_some() => {
+                    Departure::Yield(saved)
+                }
+                other => other,
+            };
+            q.handoff(out);
+        }
+        if let Some((task, _)) = q.select() {
+            let result = q.results[task.slot].take();
+            let kick = run.kick();
+            drop(owner);
+            if kick {
+                smp::notify();
             }
-            // No timers or external wake sources in this boot profile.
+            break (task, result);
+        }
+        if !run.finished
+            && run.retiring == 0
+            && !q
+                .state
+                .iter()
+                .any(|&(_, s)| matches!(s, State::Active | State::Starting))
+        {
+            let ended = q.free == (1 << TASKS) - 1;
+            let status = run.status.unwrap_or(0);
+            run.finished = true;
+            drop(owner);
+            if ended {
+                finish_group(status);
+            }
+            // No external wake source or timer in this profile.
             finish(0xbad6);
-        };
-        (task, queue.results[task.slot].take())
+        }
+        run.sleeping[smp::cpu()] = true;
+        drop(owner);
+        smp::sleep();
     };
     let mut slot = SLOTS[task.slot].0.borrow_mut();
-    let (tid, mut next) = slot.saved.take().unwrap();
+    let (tid, mut next, source) = slot.saved.take().unwrap();
     assert!(task.tid == tid && next.state & 31 == 0);
     if let Some(value) = result {
         next.x[0] = value;
@@ -253,8 +392,13 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut Vector
             slot.fp.lanes[63] = 0;
         }
     }
-    *frame = next;
-    ACTIVE.0.set(task);
+    // SAFETY: this CPU owns the return frame. Peer entry hands us an
+    // uninitialized buffer, so do not form a reference before this store.
+    unsafe { frame.write(next) }
+    ACTIVE[smp::cpu()].0.set(task);
+    if source != usize::MAX && source != smp::cpu() {
+        record(6);
+    }
     record(1);
     // SAFETY: selected task owns a complete image. Replace only the
     // return buffer in B. In A only integer code follows resume_fp.

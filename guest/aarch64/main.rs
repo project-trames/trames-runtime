@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Single-vCPU EL1 boot with a static Linux EL0 program.
+//! Shared-address-space EL1 boot with a static Linux EL0 program.
 #![no_std]
 #![no_main]
 
@@ -15,12 +15,13 @@ mod arena;
 mod boot;
 mod memory;
 mod schedule;
+mod smp;
 #[path = "../common/window.rs"]
 mod window;
 
 static PREEMPT: Preemption = Preemption::new();
 fn boot_cpu() -> bool {
-    true
+    smp::cpu() == 0
 }
 
 global_asm!(
@@ -65,9 +66,9 @@ extern "C" fn load_user() -> u64 {
 }
 
 fn count(offset: usize) {
-    // SAFETY: private report page, one CPU with all interrupts masked.
+    // SAFETY: per-CPU report area. IRQs remain masked.
     unsafe {
-        let p = (0xa020 as *mut u64).add(offset);
+        let p = ((0xa020 + smp::cpu() * 512) as *mut u64).add(offset);
         p.write_volatile(p.read_volatile() + 1);
     }
 }
@@ -89,7 +90,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         _ => {
             // SAFETY: preserve the faulting PC before the terminal MMIO.
             unsafe {
-                (0xa040 as *mut [u64; 3]).write_volatile([esr, frame.pc, far]);
+                ((0xa040 + smp::cpu() * 512) as *mut [u64; 3]).write_volatile([esr, frame.pc, far]);
             }
             finish(0xbad2)
         }
@@ -113,10 +114,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         }
         222 | 215 | 226 | 233 => memory::mapping(number, args),
         64 => memory::write(args),
-        93 => {
-            schedule::retire();
-            return Action::Exit;
-        }
+        93 => return Action::Exit,
         94 => finish_group(args[0]),
         _ => Err(38),
     };

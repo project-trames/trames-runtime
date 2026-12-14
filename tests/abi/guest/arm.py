@@ -39,8 +39,9 @@ def pack(kernel, user):
     pages(0x1000, 0x5000, RW)
     pages(0x6000, 0x8000, RW)
     pages(0xa000, 0xb000, RW)
-    pages(0xf0000, 0x100000, RW)
-    ram[0xf0000:0x100000] = b'\xa5' * 65536
+    for stack in (0xf0000, 0x102000):
+        pages(stack, stack + 65536, RW)
+        ram[stack:stack + 65536] = b'\xa5' * 65536
     pages(0x11f000, 0x170000, RW | 128)
     pages(0x180000, 0x190000, RW)
     ram[0x180000:0x190000] = b'\xcc' * 65536
@@ -67,11 +68,15 @@ def pack(kernel, user):
     return ram
 
 
-def build(simd, negative, clobber):
+def build(simd, negative, clobber, pause):
     target = 'aarch64-unknown-none' if simd else 'aarch64-unknown-none-softfloat'
     args, directory = kernel_inputs(target, [], rebuild_core=simd)
     if simd:
         args.extend(['--cfg', 'kernel_simd'])
+    if pause:
+        args.extend(['--cfg', 'pause_probe'])
+        directory = directory / 'pause'
+        directory.mkdir(exist_ok=True)
     if clobber:
         args.extend(['--cfg', 'clobber_q'])
         directory = directory / 'clobber'
@@ -103,6 +108,7 @@ def build(simd, negative, clobber):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--simd', action='store_true')
+    parser.add_argument('--pause', action='store_true', help='test-only stop during zero-page promotion')
     parser.add_argument('--negative', action='store_true', help='drop the upper half of Q31 on return')
     parser.add_argument('--clobber', action='store_true', help='clear all vectors inside the exception handler')
     args = parser.parse_args()
@@ -110,4 +116,6 @@ if __name__ == '__main__':
         parser.error('--negative requires --simd')
     if args.clobber and (not args.simd or args.negative):
         parser.error('--clobber requires --simd without --negative')
-    build(args.simd, args.negative, args.clobber)
+    if args.pause and (args.negative or args.clobber):
+        parser.error('--pause is a separate control image')
+    build(args.simd, args.negative, args.clobber, args.pause)

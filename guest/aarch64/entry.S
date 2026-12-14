@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Identity entry, EL1h with interrupts masked. The runner installs only
-// physical RAM and the initial PC/PSTATE, never live user translations.
+// physical RAM and the initial PC/PSTATE/CPU index, never live user translations.
 .section .text.boot,"ax"
 .global _start
 _start:
     msr daifset, #15
+    // X0 is supplied by the vCPU creator. The kernel owns TPIDR_EL1.
+    and x19, x0, #1
+    msr tpidr_el1, x19
     mov x0, #0x100000
+    add x1, x0, #18, lsl #12
+    cmp x19, #0
+    csel x0, x0, x1, eq
     mov sp, x0
     adr x0, vectors
     msr vbar_el1, x0
@@ -28,6 +34,7 @@ _start:
     movk x0, #0x34d4, lsl #16
     msr sctlr_el1, x0
     isb
+    cbnz x19, peer_entry
     bl load_user
     msr elr_el1, x0
     mov x0, #0x3c0
@@ -60,6 +67,8 @@ unexpected:
     mrs x1, elr_el1
     mrs x2, far_el1
     mov x3, #0xa000
+    mrs x4, tpidr_el1
+    add x3, x3, x4, lsl #9
     stp x0, x1, [x3,#64]
     str x2, [x3,#80]
     mov w0, #0xbad1
@@ -133,6 +142,17 @@ resume_fp:
     ret
 .endif
 
+peer_entry:
+    bl initial_fp
+    sub sp, sp, #288
+    mov x0, sp
+.if kernel_simd
+    sub sp, sp, #528
+.endif
+    mov x1, sp
+    bl enter_peer
+    b .Lreturn_user
+
 sync_entry:
     sub sp, sp, #288
     xpairs stp
@@ -162,7 +182,7 @@ sync_entry:
     mrs x2, far_el1
     mov x3, sp
     bl dispatch
-    cbz w0, 1f
+    cbz w0, .Lreturn_user
     // No syscall borrow or stack-local state survives this boundary.
     mov x2, sp
 .if kernel_simd
@@ -171,7 +191,7 @@ sync_entry:
     mov x1, sp
 .endif
     bl switch_task
-1:
+.Lreturn_user:
 .if kernel_simd
     ldr x9, [sp,#512]
     ldr x10, [sp,#520]
