@@ -152,11 +152,14 @@ pub(super) fn import(
                 },
                 431 => {
                     let cmd = a[1] as u32;
-                    match cmd {
-                        0 if a[2] != 0 && a[3] == 0 && a[4] as i32 == 0 => (),
-                        1 if a[2] != 0 && a[3] != 0 && a[4] as i32 == 0 => (),
-                        6..=8 if a[2] == 0 && a[3] == 0 && a[4] as i32 == 0 => (),
-                        _ => return Err(Errno(22)),
+                    if !trames_kernel::files::mount::valid_config(
+                        a[0] as u32,
+                        cmd,
+                        a[2],
+                        a[3],
+                        a[4] as i32,
+                    ) {
+                        return Err(Errno(22));
                     }
                     M::Config {
                         fd: a[0] as u32,

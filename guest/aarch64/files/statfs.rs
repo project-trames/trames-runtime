@@ -59,7 +59,9 @@ impl Query {
             Object::Pipe(_) => (statfs::PIPE, 6),
             Object::Stream(_) => (statfs::PIPE, 3),
             Object::Socket(_) => (statfs::SOCKET, 8),
-            Object::Event(_) | Object::Watch(_) | Object::Epoll(_) => (statfs::ANON_INODE, 9),
+            Object::Fs(_) | Object::Event(_) | Object::Watch(_) | Object::Epoll(_) => {
+                (statfs::ANON_INODE, 9)
+            }
         };
         query.result = Some(Capacity::default().encode(magic, device, VALID));
         Ok(query)
@@ -72,13 +74,16 @@ impl Query {
     fn node(mut self, files: &Files, id: usize) -> Self {
         if let Some(m) = files.root.mounted(id) {
             self.result = Some(
-                m.ram
-                    .as_ref()
+                files
+                    .root
+                    .ram_root(id)
                     .map_or_else(Capacity::default, |r| r.capacity())
                     .encode(
                         m.tree.magic,
                         m.tree.device,
-                        trames_kernel::files::mount::statfs_flags(m.flags),
+                        trames_kernel::files::mount::statfs_flags(
+                            m.flags | u64::from(files.root.read_only(id)),
+                        ),
                     ),
             );
             return self;

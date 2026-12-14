@@ -528,7 +528,7 @@ impl Root {
             }
         }
         if let Some(m) = self.mounted(index) {
-            return m.number(index);
+            return m.number(self, index);
         }
         index as u64 + 1
     }

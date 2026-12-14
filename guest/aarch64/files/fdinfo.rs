@@ -96,6 +96,7 @@ impl Info {
                 return Ok(path);
             }
             Object::Pid(_) => "anon_inode:[pidfd]".into(),
+            Object::Fs(_) => "anon_inode:[fscontext]".into(),
             Object::Epoll(_) => "anon_inode:[eventpoll]".into(),
             Object::Event(_) => "anon_inode:[eventfd]".into(),
             _ => return Err(95),

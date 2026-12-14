@@ -59,36 +59,13 @@ pub struct MountAttributes {
 
 impl MountAttributes {
     pub fn new(set: u64, clear: u64, propagation: u64) -> Result<Self> {
-        const ATTR_ATIME: u64 = 0x70;
-        const ATTR_IDMAP: u64 = 0x100000;
-        const ATTR_NOSYMFOLLOW: u64 = 0x200000;
-        if (set | clear) & !(0xff | ATTR_IDMAP | ATTR_NOSYMFOLLOW) != 0
-            || clear & ATTR_IDMAP != 0
-            || !matches!(propagation, 0 | 0x20000 | 0x40000 | 0x80000 | 0x100000)
-        {
-            return Err(Errno(22));
-        }
-        let atime = match (set & ATTR_ATIME, clear & ATTR_ATIME) {
-            (0, 0) => (0, 0),
-            (0, ATTR_ATIME) => (MS_RELATIME, MS_NOATIME | MS_RELATIME),
-            (0x10, ATTR_ATIME) => (MS_NOATIME, MS_NOATIME | MS_RELATIME),
-            (0x20, ATTR_ATIME) => (0, MS_NOATIME | MS_RELATIME),
-            _ => return Err(Errno(22)),
-        };
-        let ordinary = |attrs| {
-            attrs & 15
-                | if attrs & 0x80 != 0 { MS_NODIRATIME } else { 0 }
-                | if attrs & ATTR_NOSYMFOLLOW != 0 {
-                    MS_NOSYMFOLLOW
-                } else {
-                    0
-                }
-        };
+        let decoded = trames_kernel_files::mount::Attributes::decode(set, clear, propagation)
+            .map_err(|e| Errno(e.0))?;
         Ok(Self {
-            set: ordinary(set) | atime.0,
-            clear: ordinary(clear) | atime.1,
+            set: decoded.set,
+            clear: decoded.clear,
             propagation,
-            idmap_requested: set & ATTR_IDMAP != 0,
+            idmap_requested: decoded.idmap,
             idmap: None,
         })
     }
@@ -200,6 +177,7 @@ pub(crate) struct FsContext {
     state: std::sync::Mutex<ContextState>,
 }
 enum Phase {
+    Failed,
     Parameters,
     Created(Arc<Mount>),
     Mounted(FsHandle),
@@ -671,7 +649,7 @@ impl Vfs {
     ) -> Result<()> {
         let ctx = self.fs_context(fd)?;
         let mut state = ctx.state.lock().unwrap();
-        if matches!(state.phase, Phase::Created(_))
+        if matches!(state.phase, Phase::Created(_) | Phase::Failed)
             || matches!(state.phase, Phase::Mounted(_) | Phase::Reconfigure(_))
                 && matches!(cmd, 6 | 8)
             || matches!(state.phase, Phase::Parameters) && cmd == 7
@@ -683,7 +661,11 @@ impl Vfs {
             if key.is_some() || value.is_some() {
                 return Err(Errno(22));
             }
-            return self.reconfigure_context(&ctx, &mut state);
+            let result = self.reconfigure_context(&ctx, &mut state);
+            if result.is_err() {
+                state.phase = Phase::Failed;
+            }
+            return result;
         }
         match (cmd, key, value) {
             (0, Some(key @ (b"ro" | b"rw")), None) => state.readonly = Some(key == b"ro"),
@@ -964,30 +946,15 @@ impl Vfs {
     }
     fn fsmount(&mut self, fd: u32, flags: u32, attrs: u32) -> Result<u32> {
         self.can_mount()?;
-        if flags & !1 != 0 || attrs & !(0xbf | 0x200000) != 0 {
-            return Err(Errno(22));
-        }
-        let atime = match attrs & 0x30 {
-            0 => MS_RELATIME,
-            0x10 => MS_NOATIME,
-            0x20 => 0,
-            _ => return Err(Errno(22)),
-        };
+        let attrs =
+            trames_kernel_files::mount::fsmount_flags(flags, attrs).map_err(|e| Errno(e.0))?;
         let ctx = self.fs_context(fd)?;
         let mut state = ctx.state.lock().unwrap();
         let root = match &state.phase {
             Phase::Parameters => return Err(Errno(22)),
-            Phase::Mounted(_) | Phase::Reconfigure(_) => return Err(Errno(16)),
+            Phase::Mounted(_) | Phase::Reconfigure(_) | Phase::Failed => return Err(Errno(16)),
             Phase::Created(root) => copy_mount(root)?,
         };
-        let attrs = (attrs & 15) as u64
-            | atime
-            | if attrs & 0x80 != 0 { MS_NODIRATIME } else { 0 }
-            | if attrs & 0x200000 != 0 {
-                MS_NOSYMFOLLOW
-            } else {
-                0
-            };
         let local = attrs
             | if ctx.kind == Kind::FuseControl {
                 MS_NOSUID | MS_NODEV | MS_NOEXEC
@@ -998,11 +965,15 @@ impl Vfs {
         root.inherited.store(locked, Ordering::Relaxed);
         root.flags.set(local);
         let fs = root.fs.clone();
-        let result = self.tree_descriptor(root.clone(), vec![root], flags == 1)?;
-        state.phase = Phase::Mounted(fs);
-        state.parameters.clear();
-        state.readonly = None;
-        Ok(result)
+        let result = self.tree_descriptor(root.clone(), vec![root], flags == 1);
+        // Linux consumes the created tree even if descriptor allocation
+        // fails with EMFILE. The shared context can only reconfigure now.
+        if result.is_ok() || matches!(result, Err(Errno(24))) {
+            state.phase = Phase::Mounted(fs);
+            state.parameters.clear();
+            state.readonly = None;
+        }
+        result
     }
     fn mount_operand(
         &self,
@@ -1458,9 +1429,17 @@ mod tests {
         assert_eq!(v.fsconfigure(context, 7, None, None), Err(Errno(16)));
         drop(writer);
         v.close(file).unwrap();
-        assert_eq!(v.fsconfigure(context, 7, None, None), Err(Errno(16)));
+        let retry = v.fspick(AT_FDCWD, b"/mnt", 0).unwrap();
+        v.fsconfigure(retry, 0, Some(b"ro"), None).unwrap();
+        assert_eq!(v.fsconfigure(retry, 7, None, None), Err(Errno(16)));
         drop(desc);
-        v.fsconfigure(context, 7, None, None).unwrap();
+        // A failed reconfiguration cannot be resubmitted after the
+        // writer is gone. Pick the live superblock again.
+        assert_eq!(v.fsconfigure(context, 7, None, None), Err(Errno(16)));
+        assert_eq!(v.fsconfigure(retry, 0, Some(b"ro"), None), Err(Errno(16)));
+        let fresh = v.fspick(AT_FDCWD, b"/alias", 0).unwrap();
+        v.fsconfigure(fresh, 0, Some(b"ro"), None).unwrap();
+        v.fsconfigure(fresh, 7, None, None).unwrap();
         assert_eq!(v.mkdir_at(AT_FDCWD, b"/mnt/blocked", 0o755), Err(Errno(30)));
         assert_eq!(
             v.mkdir_at(AT_FDCWD, b"/alias/blocked", 0o755),
@@ -1551,7 +1530,7 @@ mod tests {
         }
     }
     #[test]
-    fn descriptor_exhaustion_preserves_context_and_reconfiguration_reaches_bind_aliases() {
+    fn descriptor_exhaustion_consumes_creation_and_reconfiguration_reaches_bind_aliases() {
         let mut v = Vfs::default();
         let ctx = v.fsopen(b"tmpfs", 1).unwrap();
         let alias = v.dup(ctx, 0, false).unwrap();
@@ -1561,6 +1540,10 @@ mod tests {
         v.set_descriptor_limit(3);
         assert_eq!(v.fsmount(alias, 1, 0), Err(Errno(24)));
         v.set_descriptor_limit(limit);
+        assert_eq!(v.fsmount(alias, 1, 0), Err(Errno(16)));
+        v.close(alias).unwrap();
+        let alias = v.fsopen(b"tmpfs", 1).unwrap();
+        v.fsconfigure(alias, 6, None, None).unwrap();
         let root = v.fsmount(alias, 1, 0).unwrap();
         v.mkdir_at(AT_FDCWD, b"/first", 0o755).unwrap();
         v.mkdir_at(AT_FDCWD, b"/second", 0o755).unwrap();

@@ -44,6 +44,7 @@ mod event;
 mod inotify;
 mod metadata;
 mod mount;
+mod mount_fd;
 mod namespace;
 pub mod pidfd;
 mod pipe;
@@ -61,6 +62,7 @@ pub use tty::{interactive, listening, receive};
 
 enum Object {
     Info(fdinfo::Info),
+    Fs(alloc::boxed::Box<RefCell<mount_fd::Context>>),
     Pid(pidfd::Handle),
     Pipe(pipe::End),
     Socket(Rc<unix::Socket>),
@@ -76,6 +78,8 @@ pub(crate) struct Description {
     pos: RefCell<PositionState>,
     lease: Option<inotify::Lease>,
     _pin: Option<Rc<()>>,
+    _writer: Option<Rc<()>>,
+    _mount: Option<Rc<()>>,
     pty: Option<pty::End>,
 }
 struct Slot {
@@ -91,6 +95,8 @@ impl Slot {
                 pos: RefCell::default(),
                 lease: None,
                 _pin: None,
+                _writer: None,
+                _mount: None,
                 pty: None,
             }),
             flag: (flags & O_CLOEXEC != 0).into(),
@@ -297,7 +303,7 @@ impl Files {
                     Object::Socket(s) => Some(s.attributes.inode()),
                     Object::Info(_) => return fdinfo::Info::access(mode),
                     Object::Pid(_) => return Ok(0),
-                    Object::Watch(_) | Object::Event(_) | Object::Epoll(_) => {
+                    Object::Fs(_) | Object::Watch(_) | Object::Event(_) | Object::Epoll(_) => {
                         return if mode & 1 != 0 { Err(13) } else { Ok(0) }
                     }
                     Object::Node(_) => None,
@@ -336,6 +342,23 @@ impl Files {
             return Err(30);
         }
         Ok(0)
+    }
+    pub(super) fn node_slot(&self, id: usize, flags: u32, end: Option<pty::End>) -> Slot {
+        let mut slot = Slot::new(Object::Node(id), flags & !pty::O_NOCTTY);
+        let open = Rc::get_mut(&mut slot.open).unwrap();
+        open._pin = self.root.pin(id);
+        if self.root.ram(id).is_some() {
+            open._mount = Some(self.root.mounted(id).unwrap().pin.clone());
+        }
+        if flags & 3 != 0
+            && flags & O_PATH == 0
+            && self.root.ram(id).is_some()
+            && self.root.node(id).kind() == FILE
+        {
+            open._writer = Some(self.root.mounted(id).unwrap().writers.clone());
+        }
+        open.pty = end;
+        slot
     }
     fn open(&mut self, fd: u32, args: [u64; 6]) -> ResultCode {
         let how = OpenHow::legacy(args[2] as u32, args[3] as u32).map_err(|_| 22u32)?;
@@ -463,8 +486,7 @@ impl Files {
     // through fork until the last process replaces or exits the image.
     fn install_image(&mut self, inputs: [usize; 2]) {
         self.image = Some(inputs.map(|id| {
-            let mut file = Slot::new(Object::Node(id), O_LARGEFILE);
-            Rc::get_mut(&mut file.open).unwrap()._pin = self.root.pin(id);
+            let mut file = self.node_slot(id, O_LARGEFILE, None);
             self.hub.open(&self.root, &mut file);
             file.open.accessed();
             file.open
@@ -479,9 +501,8 @@ impl Files {
         self.cwd = id;
         // An unlinked cwd retains the directory without emitting an
         // OPEN or CLOSE. Fork shares this reference until a chdir or exit.
-        self.cwd_pin = self.root.pin(id).map(|pin| {
-            let mut path = Slot::new(Object::Node(id), O_PATH);
-            Rc::get_mut(&mut path.open).unwrap()._pin = Some(pin);
+        self.cwd_pin = self.root.pin(id).map(|_| {
+            let mut path = self.node_slot(id, O_PATH, None);
             self.hub.open(&self.root, &mut path);
             path.open
         });
@@ -587,6 +608,7 @@ impl Files {
             198 | 199 => self.socket_create(n, a),
             33..=38 | 276 => self.namespace(n, a),
             39 | 40 => self.mount_call(n, a),
+            428..=433 | 442 => self.mount_fd(n, a),
             23 => self
                 .table
                 .duplicate(fd, 0, process::nofile(), false)
@@ -712,6 +734,9 @@ impl Files {
                     // timerfd and signalfd use noop_llseek but do not
                     // advertise positional I/O.
                     Object::Info(ref info) => info.seek(ofd, a),
+                    Object::Fs(_) if n == 63 => Err(61),
+                    Object::Fs(_) if matches!(n, 62 | 67 | 68) => Err(29),
+                    Object::Fs(_) => Err(9),
                     Object::Pid(_) if n == 62 => Err(29),
                     Object::Pid(_) => Err(22),
                     Object::Watch(_) if n == 62 => Ok(0),
@@ -835,7 +860,7 @@ impl Files {
     fn conflicts(&self, n: u32, a: [u64; 6]) -> bool {
         let fd = a[0] as u32;
         match n {
-            33..=40 | 45 | 46 | 52..=55 | 452 | 81..=83 | 267 | 276 => true,
+            33..=40 | 428..=433 | 442 | 45 | 46 | 52..=55 | 452 | 81..=83 | 267 | 276 => true,
             56 => a[2] as u32 & (O_CREAT | O_TRUNC) != 0,
             64 | 66 | 68 => self
                 .table
@@ -952,7 +977,8 @@ impl Files {
         // tasks keep private tables. Close and shrink must stay available.
         if (matches!(
             n,
-            19 | 20 | 23 | 24 | 26 | 40 | 56 | 59 | 74 | 85 | 198 | 199 | 202 | 242 | 437
+            19 | 20 | 23 | 24 | 26 | 40 | 428
+                ..=433 | 442 | 56 | 59 | 74 | 85 | 198 | 199 | 202 | 242 | 437
         ) || n == 25 && matches!(args[1] as u32, 0 | 1030))
             && crate::arena::metadata_room() < 8192
         {

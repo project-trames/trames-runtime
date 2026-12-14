@@ -76,6 +76,15 @@ pub struct Tree {
     nodes: &'static [Node<'static>],
 }
 impl Tree {
+    pub fn kind(&self) -> &'static [u8] {
+        match self.nodes[0].name {
+            b"/sys" => b"sysfs",
+            b"/dev" => b"devtmpfs",
+            b"/proc" => b"proc",
+            b"/dev/pts" => b"devpts",
+            _ => b"tmpfs",
+        }
+    }
     pub fn new(
         kind: &[u8],
         data: &[u8],
@@ -125,13 +134,19 @@ impl Tree {
 pub struct Mount {
     pub tree: Tree,
     pub pts: Option<alloc::boxed::Box<Instance>>,
-    pub ram: Option<alloc::boxed::Box<Ram>>,
+    pub ram: Option<u64>,
+    _source: Option<Rc<()>>,
     pub flags: u64,
     pub serial: u64,
     first: usize,
     covered: Option<usize>,
     _target: Option<Rc<()>>,
-    pub(super) pin: Rc<()>,
+    pub pin: Rc<()>,
+    // A context owns the filesystem independently of a mount descriptor.
+    // It keeps a detached tree alive but does not prevent umount.
+    pub context: Rc<()>,
+    pub writers: Rc<()>,
+    movable: bool,
 }
 fn base(slot: usize) -> usize {
     MAX + slot * WIDTH
@@ -139,23 +154,19 @@ fn base(slot: usize) -> usize {
 fn slot(id: usize) -> Option<usize> {
     (MAX..STORE_BASE).contains(&id).then(|| (id - MAX) / WIDTH)
 }
-fn index(id: usize) -> usize {
+pub(super) fn index(id: usize) -> usize {
     (id - MAX) % WIDTH
 }
 impl Mount {
-    fn busy(&self) -> bool {
-        Rc::strong_count(&self.pin) > 1 || self.ram.as_ref().is_some_and(|r| r.busy())
+    pub fn writers_active(&self) -> bool {
+        Rc::strong_count(&self.writers) > 1
     }
-    fn dynamic(&self, id: usize) -> Option<&Ram> {
-        if index(id) == 0 || index(id) >= FIXED {
-            self.ram.as_deref()
-        } else {
-            None
-        }
+    fn busy(&self) -> bool {
+        Rc::strong_count(&self.pin) > 1
     }
     // Kernel tree aliases share inode identity independent of attachment.
-    pub(super) fn number(&self, id: usize) -> u64 {
-        if let Some(r) = self.dynamic(id) {
+    pub(super) fn number(&self, owner: &Root, id: usize) -> u64 {
+        if let Some(r) = owner.ram(id) {
             return r.number(id);
         }
         (self.tree.device << 48) | (index(id) + 1) as u64
@@ -163,8 +174,8 @@ impl Mount {
     pub fn is_root(&self, id: usize) -> bool {
         index(id) == self.first
     }
-    pub(super) fn node(&self, id: usize) -> Node<'_> {
-        if let Some(r) = self.dynamic(id) {
+    pub(super) fn node<'a>(&'a self, owner: &'a Root, id: usize) -> Node<'a> {
+        if let Some(r) = owner.ram(id) {
             return r.node(id);
         }
         if let Some(pts) = &self.pts {
@@ -175,19 +186,19 @@ impl Mount {
     fn local(&self, id: usize, i: usize) -> usize {
         id - index(id) + i
     }
-    pub(super) fn child(&self, dir: usize, part: &[u8]) -> Result<usize, u32> {
+    pub(super) fn child(&self, owner: &Root, dir: usize, part: &[u8]) -> Result<usize, u32> {
         if let Some(pts) = &self.pts {
             return pts.child(part).ok_or(2);
         }
-        if let Some(r) = self.dynamic(dir) {
+        if let Some(r) = owner.ram(dir) {
             if let Some(id) = r.child(dir, part) {
                 return Ok(id);
             }
-            if !self.is_root(dir) {
+            if !self.is_root(dir) || self.first != 0 {
                 return Err(2);
             }
         }
-        let path = self.node(dir).name;
+        let path = self.node(owner, dir).name;
         self.tree
             .nodes
             .iter()
@@ -197,11 +208,16 @@ impl Mount {
             .map(|i| self.local(dir, i))
             .ok_or(2)
     }
-    pub(super) fn next(&self, dir: usize, pos: u64) -> Option<(usize, &[u8], u64)> {
-        if !self.is_root(dir) && self.ram.is_some() {
-            return self.dynamic(dir)?.next(dir, pos);
+    pub(super) fn next<'a>(
+        &'a self,
+        owner: &'a Root,
+        dir: usize,
+        pos: u64,
+    ) -> Option<(usize, &'a [u8], u64)> {
+        if (!self.is_root(dir) || self.first != 0) && self.ram.is_some() {
+            return owner.ram(dir)?.next(dir, pos);
         }
-        let path = self.node(dir).name;
+        let path = self.node(owner, dir).name;
         self.tree
             .nodes
             .iter()
@@ -217,12 +233,15 @@ impl Mount {
                 })
             })
             .or_else(|| self.pts.as_ref()?.next(pos))
-            .or_else(|| self.dynamic(dir)?.next(dir, pos))
+            .or_else(|| owner.ram(dir)?.next(dir, pos))
     }
 }
 #[derive(Default)]
 pub(super) struct Mounts {
     slots: Vec<Option<Mount>>,
+    // A bind or cloned tree has its own flags and namespace edges. Its
+    // filesystem stays in this single-owner table until the last view dies.
+    rams: BTreeMap<u64, alloc::boxed::Box<Ram>>,
     edges: BTreeMap<usize, usize>,
     serial: u64,
 }
@@ -244,6 +263,17 @@ impl Mounts {
             })?;
         }
     }
+    fn inside(&self, mut i: usize, ancestor: usize) -> bool {
+        loop {
+            if i == ancestor {
+                return true;
+            }
+            let Some(parent) = self.slots[i].as_ref().unwrap().covered.and_then(slot) else {
+                return false;
+            };
+            i = parent;
+        }
+    }
     fn collect(&mut self) {
         let mut keep = 0u32;
         let mut groups = [None; SLOTS];
@@ -251,7 +281,7 @@ impl Mounts {
             if let Some(m) = item {
                 groups[i] = self.group(i);
                 if let Some(g) = groups[i] {
-                    if m.busy() {
+                    if m.busy() || Rc::strong_count(&m.context) > 1 {
                         keep |= 1 << g;
                     }
                 }
@@ -264,6 +294,8 @@ impl Mounts {
                 }
             }
         }
+        self.rams
+            .retain(|key, _| self.slots.iter().flatten().any(|m| m.ram == Some(*key)));
     }
 }
 impl Root {
@@ -286,14 +318,19 @@ impl Root {
     }
     pub fn dev_pts(&self, id: usize) -> Result<usize, u32> {
         let m = self.mounted(id).ok_or(19u32)?;
-        let dir = self.cover(m.child(m.local(id, 0), b"pts").map_err(|_| 19u32)?);
+        let dir = self.cover(m.child(self, m.local(id, 0), b"pts").map_err(|_| 19u32)?);
         self.pts(dir).and_then(|p| p.child(b"ptmx")).ok_or(19)
     }
+    pub fn ram_root(&self, id: usize) -> Option<&Ram> {
+        self.3.rams.get(&self.mounted(id)?.ram?).map(|r| r.as_ref())
+    }
     pub fn ram(&self, id: usize) -> Option<&Ram> {
-        self.mounted(id)?.dynamic(id)
+        let r = self.ram_root(id)?;
+        (!(1..FIXED).contains(&index(id))).then_some(r)
     }
     pub fn read_only(&self, id: usize) -> bool {
         self.mounted(id).is_some_and(|m| m.flags & MS_RDONLY != 0)
+            || self.ram_root(id).is_some_and(|r| r.readonly)
     }
     pub fn noexec(&self, id: usize) -> bool {
         self.mounted(id).is_some_and(|m| m.flags & MS_NOEXEC != 0)
@@ -303,22 +340,22 @@ impl Root {
             return Err(30);
         }
         let m = self.3.slots[slot(id).ok_or(30u32)?].as_mut().ok_or(30u32)?;
-        m.ram.as_deref_mut().ok_or(30)
+        self.3
+            .rams
+            .get_mut(&m.ram.ok_or(30u32)?)
+            .map(|r| r.as_mut())
+            .ok_or(30)
     }
     pub fn reclaim_frames(&mut self) {
         self.reap_ram();
-        for m in self.3.slots.iter_mut().flatten() {
-            if let Some(r) = &mut m.ram {
-                r.reclaim_frames();
-            }
+        for r in self.3.rams.values_mut() {
+            r.reclaim_frames();
         }
     }
     pub fn reap_ram(&mut self) {
         self.3.collect();
-        for m in self.3.slots.iter_mut().flatten() {
-            if let Some(r) = &mut m.ram {
-                r.reap();
-            }
+        for r in self.3.rams.values_mut() {
+            r.reap();
         }
     }
     pub fn mount_root(&self, id: usize) -> bool {
@@ -327,10 +364,10 @@ impl Root {
     pub(super) fn view_parent(&self, mut id: usize) -> Result<usize, u32> {
         while let Some(m) = self.mounted(id) {
             if !m.is_root(id) {
-                if let Some(r) = m.dynamic(id) {
+                if let Some(r) = self.ram(id) {
                     return Ok(r.parent(id));
                 }
-                let path = parent(m.node(id).name);
+                let path = parent(m.node(self, id).name);
                 let i = m
                     .tree
                     .nodes
@@ -349,11 +386,11 @@ impl Root {
     pub(super) fn view_path(&self, mut dir: usize) -> Result<Cow<'_, [u8]>, u32> {
         let mut parts = Vec::new();
         while let Some(m) = self.mounted(dir) {
-            if let Some(r) = m.dynamic(dir) {
-                parts.push(r.relative(dir)?);
+            if let Some(r) = self.ram(dir) {
+                parts.push(r.relative(dir, m.first)?);
             } else {
                 let prefix = m.tree.nodes[m.first].name;
-                parts.push(m.node(dir).name[prefix.len()..].to_vec());
+                parts.push(m.node(self, dir).name[prefix.len()..].to_vec());
             }
             dir = m.covered.ok_or(2u32)?;
         }
@@ -363,36 +400,55 @@ impl Root {
         }
         Ok(Cow::Owned(path))
     }
-    pub fn attach_tree(
-        &mut self,
-        target: usize,
-        mut tree: Tree,
-        source: Option<usize>,
-        flags: u64,
-    ) -> Result<(), u32> {
+    fn target_pin(&self, target: usize) -> Result<Option<Rc<()>>, u32> {
         if target == 0 {
             return Err(16);
         }
         if self.node(target).kind() != DIR {
             return Err(20);
         }
-        if slot(target).is_some_and(|i| self.3.group(i).is_some()) {
-            return Err(22);
-        }
         if self.node(target).name.is_empty() {
             return Err(2);
         }
-        if source.is_some() && (tree.options.is_some() || tree.pts.is_some()) {
+        if self.3.edges.contains_key(&target) {
+            return Err(16);
+        }
+        Ok(if self.writable(target) {
+            self.pin(target)
+        } else {
+            None
+        })
+    }
+    pub fn attach_tree(
+        &mut self,
+        target: usize,
+        tree: Tree,
+        source: Option<usize>,
+        flags: u64,
+    ) -> Result<(), u32> {
+        let guard = self.target_pin(target)?;
+        if slot(target).is_some_and(|i| self.3.group(i).is_some()) {
+            return Err(22);
+        }
+        let id = self.detached_tree(tree, source, flags)?;
+        self.link_tree(id, target, guard);
+        Ok(())
+    }
+    // Allocate the instance and its stable id before publishing any edge.
+    // The caller must acquire a descriptor/context reference or attach it
+    // before yielding the file owner.
+    pub fn detached_tree(
+        &mut self,
+        mut tree: Tree,
+        source: Option<usize>,
+        flags: u64,
+    ) -> Result<usize, u32> {
+        if source.is_some() && tree.pts.is_some() {
             return Err(95);
         }
         if crate::arena::metadata_room() < 24576 {
             return Err(12);
         }
-        let guard = if self.writable(target) && self.ram(target).is_none() {
-            self.pin(target)
-        } else {
-            None
-        };
         self.3.collect();
         let i = self
             .3
@@ -408,27 +464,199 @@ impl Root {
         if tree.device == 0 {
             tree.device = 64 + self.3.serial;
         }
-        let ram = tree.options.map(|opts| {
-            alloc::boxed::Box::new(Ram::new(base(i), self.3.serial, opts, tree.nodes[0].name))
-        });
+        let ram = if let Some(src) = source {
+            self.mounted(src).unwrap().ram
+        } else {
+            tree.options.map(|opts| {
+                let key = self.3.serial;
+                self.3.rams.insert(
+                    key,
+                    alloc::boxed::Box::new(Ram::new(base(i), key, opts, tree.nodes[0].name)),
+                );
+                key
+            })
+        };
+        let source_pin = source.and_then(|id| self.ram(id).map(|r| r.pin(id)));
         let m = Mount {
             pts: tree
                 .pts
                 .map(|o| alloc::boxed::Box::new(Instance::new(base(i), o))),
             ram,
+            _source: source_pin,
             tree,
             flags,
             serial: self.3.serial + 16,
             first,
-            covered: Some(target),
-            _target: guard,
+            covered: None,
+            _target: None,
+            context: Rc::new(()),
+            writers: Rc::new(()),
+            movable: true,
             pin: Rc::new(()),
         };
         if i == self.3.slots.len() {
             self.3.slots.push(None);
         }
         self.3.slots[i] = Some(m);
-        self.3.edges.insert(target, base(i) + first);
+        Ok(base(i) + first)
+    }
+    fn link_tree(&mut self, id: usize, target: usize, guard: Option<Rc<()>>) {
+        let m = self.3.slots[slot(id).unwrap()].as_mut().unwrap();
+        if let Some(old) = m.covered.replace(target) {
+            self.3.edges.remove(&old);
+        }
+        m._target = guard;
+        self.3.edges.insert(target, id);
+    }
+    pub fn move_tree(&mut self, id: usize, target: usize) -> Result<(), u32> {
+        let source = slot(id).ok_or(22u32)?;
+        let m = self.mounted(id).ok_or(22u32)?;
+        if !m.is_root(id) || !m.movable {
+            return Err(22);
+        }
+        if self.3.group(source).is_some_and(|g| g != source) {
+            return Err(22);
+        }
+        if let Some(dest) = slot(target) {
+            if self.3.inside(dest, source) {
+                return Err(22);
+            }
+            if let Some(g) = self.3.group(dest) {
+                if m.covered.is_some() || !self.3.slots[g].as_ref().unwrap().movable {
+                    return Err(22);
+                }
+            }
+        }
+        let guard = self.target_pin(target)?;
+        self.link_tree(id, target, guard);
+        Ok(())
+    }
+    fn clone_one(&mut self, id: usize) -> Result<usize, u32> {
+        let m = self.mounted(id).ok_or(22u32)?;
+        if self.node(id).kind() != DIR {
+            return Err(95);
+        }
+        self.detached_tree(m.tree, Some(id), m.flags)
+    }
+    fn within(&self, mut target: usize, ancestor: usize) -> bool {
+        if slot(target) != slot(ancestor) {
+            return false;
+        }
+        while target != ancestor {
+            if self.mount_root(target) {
+                return false;
+            }
+            let Ok(dir) = self.view_parent(target) else {
+                return false;
+            };
+            if dir == target {
+                return false;
+            }
+            target = dir;
+        }
+        true
+    }
+    pub fn clone_tree(&mut self, id: usize, recursive: bool) -> Result<usize, u32> {
+        let copy = self.clone_one(id)?;
+        if !recursive {
+            return Ok(copy);
+        }
+        // Keep the incomplete tree private, including during slot collection.
+        // On failure the temporary pin drops and the next collection reaps
+        // every edge created below this root.
+        let _guard = self.mounted(copy).unwrap().pin.clone();
+        let mut views = Vec::from([(id, copy)]);
+        let mut next = 0;
+        while let Some(&(source, clone)) = views.get(next) {
+            next += 1;
+            let children: Vec<_> = self
+                .3
+                .edges
+                .iter()
+                .filter_map(|(&target, &child)| {
+                    self.within(target, source).then_some((target, child))
+                })
+                .collect();
+            for (target, child) in children {
+                let dst = clone - index(clone) + index(target);
+                let pin = self.target_pin(dst)?;
+                let member = self.clone_one(child)?;
+                self.link_tree(member, dst, pin);
+                views.push((child, member));
+            }
+        }
+        Ok(copy)
+    }
+    /// Collect all affected mounts before applying any attribute. Failure on
+    /// a child must also leave the parent unchanged.
+    pub fn change_mounts(
+        &mut self,
+        id: usize,
+        recursive: bool,
+        a: Attributes,
+        check: impl Fn(&Self, u64) -> Result<(), u32>,
+    ) -> Result<(), u32> {
+        if !self.mount_root(id) {
+            return Err(22);
+        }
+        let root = slot(id).unwrap();
+        let mut selected = 0u32;
+        for (i, m) in self.3.slots.iter().enumerate() {
+            let Some(m) = m else { continue };
+            if i != root && (!recursive || !self.3.inside(i, root)) {
+                continue;
+            }
+            if a.set & !m.flags & MS_RDONLY != 0 && m.ram.is_some() {
+                if m.writers_active() {
+                    return Err(16);
+                }
+                check(self, m.serial)?;
+            }
+            selected |= 1 << i;
+        }
+        for (i, m) in self.3.slots.iter_mut().enumerate() {
+            if selected & (1 << i) != 0 {
+                let m = m.as_mut().unwrap();
+                m.flags = (m.flags & !a.clear) | a.set;
+            }
+        }
+        Ok(())
+    }
+    pub fn reconfigure(
+        &mut self,
+        id: usize,
+        data: &[u8],
+        readonly: Option<bool>,
+    ) -> Result<(), u32> {
+        let key = self.mounted(id).ok_or(22u32)?.ram;
+        if readonly == Some(true)
+            && key.is_some()
+            && self
+                .3
+                .slots
+                .iter()
+                .flatten()
+                .any(|m| m.ram == key && m.writers_active())
+        {
+            return Err(16);
+        }
+        let m = self.3.slots[slot(id).ok_or(22u32)?].as_mut().ok_or(22u32)?;
+        if !data.is_empty() {
+            if let Some(key) = m.ram {
+                self.3.rams.get_mut(&key).unwrap().reconfigure(data)?;
+            } else if let Some(p) = &mut m.pts {
+                p.reconfigure(DevptsOptions::parse(data).map_err(|e| e.0)?);
+            } else {
+                return Err(95);
+            }
+        }
+        if let Some(ro) = readonly {
+            if let Some(key) = m.ram {
+                self.3.rams.get_mut(&key).unwrap().readonly = ro;
+            } else {
+                m.flags = (m.flags & !MS_RDONLY) | u64::from(ro);
+            }
+        }
         Ok(())
     }
     fn attached(&self, id: usize) -> Result<usize, u32> {
@@ -457,6 +685,7 @@ impl Root {
         }
         self.3.edges.remove(&m.covered.take().unwrap());
         m._target = None;
+        m.movable = false;
         self.3.collect();
         Ok(())
     }

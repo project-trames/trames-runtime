@@ -229,7 +229,7 @@ impl Root {
             }
         }
         if id >= MAX {
-            return self.mounted(id).unwrap().node(id);
+            return self.mounted(id).unwrap().node(self, id);
         }
         self.0[id]
     }
@@ -281,7 +281,7 @@ impl Root {
     }
     fn lookup_child(&self, dir: usize, part: &[u8]) -> Result<usize, u32> {
         if let Some(m) = self.mounted(dir) {
-            return m.child(dir, part);
+            return m.child(self, dir, part);
         }
         if let Some(v) = &self.1 {
             if dir == v.dir || dir >= v.base {
@@ -320,7 +320,7 @@ impl Root {
             }
         }
         if let Some(m) = self.mounted(dir) {
-            return m.next(dir, pos);
+            return m.next(self, dir, pos);
         }
         let mut i = (pos as usize - 2).max(dir + 1);
         while let Some(node) = self.0.get(i) {

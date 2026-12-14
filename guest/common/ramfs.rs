@@ -75,6 +75,7 @@ pub struct Ram {
     dead: BTreeSet<usize>,
     next: u64,
     hint: usize,
+    pub(super) readonly: bool,
     bytes: u64,
     used: u64,
     limit: usize,
@@ -103,12 +104,33 @@ impl Ram {
             dead: Default::default(),
             next: ino + 1,
             hint: root + super::mounts::FIXED,
+            readonly: false,
             bytes: options.bytes,
             used: 0,
             limit: options
                 .nodes
                 .min(super::mounts::RAM_WIDTH - super::mounts::FIXED + 1),
         }
+    }
+    pub(super) fn reconfigure(&mut self, data: &[u8]) -> Result<(), u32> {
+        let o = Options::parse(
+            data,
+            crate::arena::metadata_capacity() as u64,
+            self.bytes,
+            self.limit,
+            0,
+        )
+        .map_err(|e| e.0)?;
+        self.reap();
+        let nodes = o
+            .nodes
+            .min(super::mounts::RAM_WIDTH - super::mounts::FIXED + 1);
+        if o.bytes < self.used || nodes < self.objects.len() {
+            return Err(22);
+        }
+        self.bytes = o.bytes;
+        self.limit = nodes;
+        Ok(())
     }
     pub fn capacity(&self) -> Capacity {
         Capacity {
@@ -118,25 +140,31 @@ impl Ram {
             free_nodes: (self.limit - self.objects.len()) as u64,
         }
     }
-    pub(super) fn busy(&self) -> bool {
-        self.names.values().any(|n| Rc::strong_count(&n.pin) > 1)
+    // Names and parent links are stored in the original instance's
+    // coordinate space. Return each lookup in the issuing mount's view.
+    fn key(&self, id: usize) -> usize {
+        self.root + super::mounts::index(id)
+    }
+    fn view(&self, via: usize, key: usize) -> usize {
+        via - super::mounts::index(via) + (key - self.root)
     }
     pub(super) fn pin(&self, id: usize) -> Rc<()> {
-        self.names[&id].pin.clone()
+        self.names[&self.key(id)].pin.clone()
     }
     pub(super) fn number(&self, id: usize) -> u64 {
-        self.names[&id].ino
+        self.names[&self.key(id)].ino
     }
     fn object(&self, id: usize) -> &Object {
         &self.objects[&self.number(id)]
     }
     fn object_mut(&mut self, id: usize) -> &mut Object {
-        self.objects.get_mut(&self.names[&id].ino).unwrap()
+        let ino = self.number(id);
+        self.objects.get_mut(&ino).unwrap()
     }
     pub(super) fn node(&self, id: usize) -> Node<'_> {
         let o = self.object(id);
         Node {
-            name: &self.names[&id].part,
+            name: &self.names[&self.key(id)].part,
             data: &[],
             mode: o.mode,
             uid: o.uid,
@@ -145,11 +173,15 @@ impl Ram {
         }
     }
     pub(super) fn parent(&self, id: usize) -> usize {
-        self.names[&id].parent
+        self.view(id, self.names[&self.key(id)].parent)
     }
-    pub(super) fn relative(&self, mut id: usize) -> Result<Vec<u8>, u32> {
+    pub(super) fn relative(&self, id: usize, first: usize) -> Result<Vec<u8>, u32> {
+        let mut id = self.key(id);
         let mut parts = Vec::new();
-        while id != self.root {
+        while id != self.root + first {
+            if id == self.root {
+                return Err(2);
+            }
             let n = &self.names[&id];
             if n.part.is_empty() {
                 return Err(2);
@@ -165,7 +197,7 @@ impl Ram {
         Ok(result)
     }
     pub(super) fn entry(&self, id: usize) -> Entry<'_> {
-        let n = &self.names[&id];
+        let n = &self.names[&self.key(id)];
         let directory = self.node(id).kind() == DIR;
         Entry {
             id,
@@ -208,7 +240,10 @@ impl Ram {
         o.file.range(at)
     }
     pub(super) fn child(&self, dir: usize, part: &[u8]) -> Option<usize> {
-        self.object(dir).children.get(part).copied()
+        self.object(dir)
+            .children
+            .get(part)
+            .map(|&id| self.view(dir, id))
     }
     pub(super) fn next(&self, dir: usize, pos: u64) -> Option<(usize, &[u8], u64)> {
         let start = self
@@ -216,8 +251,8 @@ impl Ram {
             .checked_add((pos - 2) as usize)?
             .max(self.root + super::mounts::FIXED);
         self.names.range(start..).find_map(|(&id, n)| {
-            (n.parent == dir && !n.part.is_empty()).then_some((
-                id,
+            (n.parent == self.key(dir) && !n.part.is_empty()).then_some((
+                self.view(dir, id),
                 n.part.as_slice(),
                 (id - self.root) as u64 + 3,
             ))
@@ -315,8 +350,8 @@ impl Ram {
         self.next += 1;
         self.objects
             .insert(ino, Object::new(inode, kind, target, time));
-        self.install(id, ino, dir, part);
-        Ok(id)
+        self.install(id, ino, self.key(dir), part);
+        Ok(self.view(dir, id))
     }
     fn install(&mut self, id: usize, ino: u64, dir: usize, part: &[u8]) {
         self.names.insert(
@@ -339,15 +374,15 @@ impl Ram {
         let o = self.object_mut(source);
         o.links += 1;
         o.refs += 1;
-        self.install(id, ino, dir, part);
-        Ok(id)
+        self.install(id, ino, self.key(dir), part);
+        Ok(self.view(dir, id))
     }
     pub fn unlink(&mut self, id: usize, notify: impl FnOnce(Edit<'_>)) -> Result<(), u32> {
         if !self.object(id).children.is_empty() {
             return Err(39);
         }
         notify(Edit::Remove(self.entry(id)));
-        self.detach(id);
+        self.detach(self.key(id));
         self.reap();
         Ok(())
     }
@@ -377,6 +412,7 @@ impl Ram {
         if self.node(dir).name.is_empty() {
             return Err(2);
         }
+        let (id, dir) = (self.key(id), self.key(dir));
         let target = self.child(dir, part);
         let old = self.parent(id);
         if self.below(dir, id) {

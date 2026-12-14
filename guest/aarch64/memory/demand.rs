@@ -133,7 +133,26 @@ impl Probe {
                 self.string(b)?;
                 self.string(d)?;
             }
-            39 | 43 | 45 | 49 => self.string(a)?,
+            39 | 43 | 45 | 49 | 430 => self.string(a)?,
+            428 | 433 => self.string(b)?,
+            429 => {
+                self.string(b)?;
+                self.string(d)?;
+            }
+            431 => {
+                if trames_kernel::files::mount::valid_config(a as u32, b as u32, c, d, e as i32) {
+                    if c != 0 {
+                        self.string(c)?;
+                    }
+                    if d != 0 {
+                        self.string(d)?;
+                    }
+                }
+            }
+            442 if (32..=4096).contains(&e) => {
+                self.input(d, e)?;
+                self.string(b)?;
+            }
             40 => {
                 for addr in [a, b, c, e] {
                     self.string(addr)?;

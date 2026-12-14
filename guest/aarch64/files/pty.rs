@@ -10,7 +10,7 @@ mod instance;
 mod io;
 pub(crate) use instance::Instance;
 
-const O_NOCTTY: u32 = 0x100;
+pub(super) const O_NOCTTY: u32 = 0x100;
 
 pub(super) struct Pair {
     id: usize,
@@ -218,13 +218,6 @@ impl Files {
         self.hub.open(&self.root, &mut slot);
         self.table.insert(fd, slot);
         Ok(fd.into())
-    }
-    pub(super) fn node_slot(&self, id: usize, flags: u32, end: Option<End>) -> Slot {
-        let mut slot = Slot::new(Object::Node(id), flags & !O_NOCTTY);
-        let open = Rc::get_mut(&mut slot.open).unwrap();
-        open._pin = self.root.pin(id);
-        open.pty = end;
-        slot
     }
 }
 

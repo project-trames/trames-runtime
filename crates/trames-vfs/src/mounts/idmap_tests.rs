@@ -510,7 +510,10 @@ fn tmpfile_overlay_writer_and_mapping_pin_the_actual_upper_superblock() {
     v.fsconfigure(ctx, 0, Some(b"ro"), None).unwrap();
     assert_eq!(v.fsconfigure(ctx, 7, None, None), Err(Errno(16)));
     drop(pages);
-    v.fsconfigure(ctx, 7, None, None).unwrap();
+    assert_eq!(v.fsconfigure(ctx, 7, None, None), Err(Errno(16)));
+    let fresh = v.fspick(AT_FDCWD, b"/upper-store", 0).unwrap();
+    v.fsconfigure(fresh, 0, Some(b"ro"), None).unwrap();
+    v.fsconfigure(fresh, 7, None, None).unwrap();
 }
 
 #[test]
