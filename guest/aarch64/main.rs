@@ -79,7 +79,7 @@ extern "C" fn load_user() -> exec::Start {
     time::init();
     memory::init();
     if exec::enabled() {
-        let (start, heap, volume, mut inputs) =
+        let (start, heap, volume, mut inputs, name) =
             exec::load::<Aarch64Abi>(memory::install, process::check_execute);
         let mut volume = volume;
         let tty = files::interactive().then(|| volume.add_tty().unwrap_or_else(|| finish(0xe01d)));
@@ -93,6 +93,7 @@ extern "C" fn load_user() -> exec::Start {
             }
         }
         files::mount(volume, tty, inputs);
+        process::initial_name(name);
         memory::init_program(heap);
         return start;
     }
@@ -171,6 +172,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         n if trames_kernel::credentials::credential_entry(n, args) && exec::enabled() => {
             process::credential(number, args)
         }
+        167 if exec::enabled() && matches!(args[0] as u32, 15 | 16) => process::task_name(args),
         129..=131 | 138 | 240 if exec::enabled() => schedule::family::send(number, args),
         133 if exec::enabled() => match process::suspend(args) {
             Ok(ready) => {
@@ -262,6 +264,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         | 222
         | 223
         | 267
+        | 291
             if exec::enabled() =>
         {
             match files::call(number, args) {

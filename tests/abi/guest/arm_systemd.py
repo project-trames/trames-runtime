@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Boot the Debian arm64 systemd binaries with the distribution's own dynamic libraries."""
+import argparse
+import os
+import signal
+from pathlib import Path
+import re
+import struct
+import subprocess
+import tempfile
+
+from arm_alpine import bundle, ENV, MIB
+from arm_debian import LD, LIB, userspace
+
+INIT = 'usr/lib/systemd/systemd'
+LIBS = (LD, 'libc.so.6', 'libm.so.6', 'libapparmor.so.1', 'libaudit.so.1',
+        'libcap-ng.so.0', 'libcap.so.2', 'libselinux.so.1', 'libpcre2-8.so.0',
+        'libacl.so.1', 'libblkid.so.1', 'libcrypt.so.1', 'libmount.so.1', 'libcrypto.so.3',
+        'libpam.so.0', 'libseccomp.so.2', 'libz.so.1', 'libzstd.so.1',
+        'systemd/libsystemd-core-257.so', 'systemd/libsystemd-shared-257.so')
+PROGRAMS = ('systemctl', 'systemd-analyze', 'true', 'dash')
+DIRECTORIES = (LIB + '/systemd', 'usr/lib/systemd', 'usr/lib/systemd/system',
+               'etc/systemd', 'etc/systemd/system', 'proc', 'sys', 'run', 'run/systemd', 'var', 'var/log')
+ENVIRONMENT = {**ENV, 'SYSTEMD_LOG_TARGET': 'console', 'SYSTEMD_COLORS': '0',
+               'SYSTEMD_PAGER': 'cat', 'LC_ALL': 'C'}
+
+
+UNIT = 'etc/systemd/system/trames.service'
+SERVICE = b'[Unit]\nDefaultDependencies=no\n[Service]\nType=oneshot\nExecStart=/bin/true\n'
+CASES = (
+    ('init-version', ['/bin/dash', '-c', '/usr/lib/systemd/systemd --version; exit $?'], None),
+    ('ctl-version', ['/bin/systemctl', '--version'], None),
+    ('analyze-version', ['/bin/systemd-analyze', '--version'], None),
+    ('units', ['/bin/systemctl', '--root=/', 'list-unit-files', '--no-pager', '--no-legend'],
+     b'trames.service static -\n'),
+    ('enabled', ['/bin/systemctl', '--root=/', 'is-enabled', 'trames.service'], b'static\n'),
+    ('verify', ['/bin/systemd-analyze', 'verify', '/' + UNIT], b''),
+    ('condition', ['/bin/systemd-analyze', 'condition', 'ConditionPathExists=/bin/true'],
+     b'test.service: ConditionPathExists=/bin/true succeeded.\nConditions succeeded.\n'),
+    ('compare', ['/bin/systemd-analyze', 'compare-versions', '257', 'gt', '255'], b''),
+)
+
+
+def volume(root):
+    return userspace(root, PROGRAMS, LIBS, {
+        'etc/os-release': b'ID=debian\nVERSION_ID=13\n',
+        'etc/passwd': b'root:x:0:0:root:/root:/bin/sh\n',
+        'etc/group': b'root:x:0:\n',
+        'etc/machine-id': b'd40458e667e24553be822dbf27801e42\n',
+        UNIT: SERVICE,
+    }, directories=DIRECTORIES, executables=(INIT,))
+
+
+def check_output(output, expected, version):
+    if expected is not None:
+        if output != expected:
+            raise ValueError(output)
+    else:
+        if (not re.fullmatch(rb'systemd 257 \([^\n]+\)\n[+-][^\n]+\n', output)
+                or version is not None and output != version):
+            raise ValueError(output)
+        version = output
+    return version
+
+
+def native(root):
+    # Never start a system manager on the host. Offline queries see a
+    # private root, and the two other tools see only their explicit inputs.
+    lib = root / LIB
+    loader = [lib / LD, '--inhibit-cache', '--library-path', f'{lib}:{lib}/systemd']
+    version = None
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        (folder / UNIT).parent.mkdir(parents=True)
+        (folder / UNIT).write_bytes(SERVICE)
+        (folder / 'bin').mkdir()
+        binary = folder / 'bin/true'
+        binary.write_bytes((root / 'usr/bin/true').read_bytes())
+        binary.chmod(0o755)
+        for name, argv, expected in CASES:
+            args = ([root / INIT, '--version'] if name == 'init-version' else
+                    [root / 'usr/bin' / Path(argv[0]).name,
+                     *[f'--root={tmp}' if a == '--root=/' else a for a in argv[1:]]])
+            if name == 'verify':
+                args[1:1] = ['--root=' + tmp, '--man=no', '--generators=no']
+            result = subprocess.run([*loader, *args], cwd=tmp, env=ENVIRONMENT, timeout=5,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True)
+            version = check_output(result.stdout, expected, version)
+            print('native', name, flush=True)
+    return version
+
+
+def launch(runner, folder, ram, pid1=False):
+    path = folder / 'launch.ram'
+    path.write_bytes(ram)
+    proc = subprocess.run([runner, path, '--store', folder / 'disk', '8388608'],
+                          capture_output=True, timeout=8,
+                          env={**os.environ, 'TRAMES_GUEST_TIMEOUT_REPORT': '1'})
+    if proc.returncode == 128 + signal.SIGALRM and len(proc.stderr) == 4160:
+        report = proc.stderr
+        missing = [i for i in range(512) if report[i // 8] & (1 << (i % 8))]
+        n = min(4092, struct.unpack_from('<I', report, 64)[0])
+        text = report[68:68+n].decode(errors='replace')
+        raise TimeoutError(f'Guest watchdog, ENOSYS {missing}\n{text}')
+    if proc.returncode:
+        raise ValueError((proc.returncode, proc.stderr[:512]))
+    out = proc.stdout.decode()
+    if pid1:
+        print(out, flush=True)
+    status, calls, faults, stack, ns = [int(v, 0) for v in
+                                       re.search(r'^RESULT (.*)$', out, re.M)[1].split()]
+    data = bytes.fromhex(re.search(r'^OUTPUT (.*)$', out, re.M)[1])
+    if (status != 0x4d350000 or 'FAULT 0 0 0\n' not in out or not 0 < stack < 65536
+            or '\nENOSYS\n' not in out):
+        raise ValueError((out, data))
+    return data, (calls, faults, stack, ns)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--native', action='store_true')
+    parser.add_argument('--pid1', action='store_true', help='diagnose the early manager boot separately')
+    parser.add_argument('runner', type=Path)
+    parser.add_argument('root', type=Path)
+    parser.add_argument('images', nargs='+', type=Path)
+    args = parser.parse_args()
+    archive = volume(args.root)
+    if len(archive) <= 10 * MIB:
+        raise ValueError('fixture did not exercise the large archive slot')
+    version = native(args.root.resolve()) if args.native else None
+    print('archive', len(archive), flush=True)
+    for image in args.images:
+        print(image, flush=True)
+        if args.pid1:
+            argv = ['/' + INIT, '--system', '--unit=trames.service', '--log-level=debug']
+            with tempfile.TemporaryDirectory() as tmp:
+                launch(args.runner, Path(tmp), bundle(image, archive, argv, b'', ENVIRONMENT), True)
+            continue
+        for name, argv, expected in CASES:
+            with tempfile.TemporaryDirectory() as tmp:
+                ram = bundle(image, archive, argv, b'', ENVIRONMENT)
+                output, result = launch(args.runner, Path(tmp), ram)
+                version = check_output(output, expected, version)
+                print(name, *result, flush=True)
+
+
+if __name__ == '__main__':
+    main()

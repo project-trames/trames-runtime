@@ -1008,7 +1008,7 @@ impl Linux {
     }
     fn statx(&self, a: [u64; 6], memory: &mut impl CpuMemory) -> Result<u64> {
         let flags = a[2] as u32;
-        if flags & !0x7900 != 0 || flags & 0x6000 == 0x6000 || a[3] as u32 & 0x80000000 != 0 {
+        if !trames_kernel::files::statx::valid(flags, a[3] as u32) {
             return Err(Errno(22));
         }
         Self::check(memory, a[4], 256, Access::Write)?;
@@ -1026,7 +1026,7 @@ impl Linux {
         memory: &mut impl CpuMemory,
     ) -> Result<u64> {
         let flags = a[2] as u32;
-        if flags & !0x7900 != 0 || flags & 0x6000 == 0x6000 || a[3] as u32 & 0x80000000 != 0 {
+        if !trames_kernel::files::statx::valid(flags, a[3] as u32) {
             return Err(Errno(22));
         }
         Self::check(memory, a[4], 256, Access::Write)?;
@@ -1058,40 +1058,13 @@ impl Linux {
         stat: [u8; 128],
         mount: trames_vfs::StatMount,
     ) -> [u8; 256] {
-        let mut out = [0u8; 256];
-        let unique = a[3] & 0x4000 != 0;
-        let (mount_mask, id) = if unique {
-            mount.unique_id().map_or((0, 0), |id| (0x4000u32, id))
-        } else {
-            (0x1000, mount.id)
-        };
-        out[..4].copy_from_slice(&(0x7ff | mount_mask).to_le_bytes());
-        out[4..8].copy_from_slice(&stat[56..60]);
-        const ATTR_MOUNT_ROOT: u64 = 0x2000;
-        out[8..16]
-            .copy_from_slice(&(if mount.is_root { ATTR_MOUNT_ROOT } else { 0 }).to_le_bytes());
-        out[56..64].copy_from_slice(&ATTR_MOUNT_ROOT.to_le_bytes());
-        out[16..20].copy_from_slice(&stat[20..24]);
-        out[20..24].copy_from_slice(&stat[24..28]);
-        out[24..28].copy_from_slice(&stat[28..32]);
-        out[28..30].copy_from_slice(&stat[16..18]);
-        out[32..40].copy_from_slice(&stat[8..16]);
-        out[40..48].copy_from_slice(&stat[48..56]);
-        out[48..56].copy_from_slice(&stat[64..72]);
-        for (to, from) in [(64, 72), (96, 104), (112, 88)] {
-            out[to..to + 8].copy_from_slice(&stat[from..from + 8]);
-            out[to + 8..to + 12].copy_from_slice(&stat[from + 8..from + 12]);
-        }
-        let dev = u64::from_le_bytes(stat[..8].try_into().expect("stat dev"));
-        let rdev = u64::from_le_bytes(stat[32..40].try_into().expect("stat rdev"));
-        for (offset, value) in [(128, rdev), (136, dev)] {
-            let major = ((value >> 8) & 0xfff) | ((value >> 32) & 0xfffff000);
-            let minor = (value & 0xff) | ((value >> 12) & 0xffffff00);
-            out[offset..offset + 4].copy_from_slice(&(major as u32).to_le_bytes());
-            out[offset + 4..offset + 8].copy_from_slice(&(minor as u32).to_le_bytes());
-        }
-        out[144..152].copy_from_slice(&id.to_le_bytes());
-        out
+        trames_kernel::files::statx::encode(
+            &stat,
+            a[3] as u32,
+            mount.id,
+            mount.unique_id(),
+            mount.is_root,
+        )
     }
     pub(crate) fn page_length(len: u64) -> Result<u64> {
         mapping::page_length(len).map_err(Errno)

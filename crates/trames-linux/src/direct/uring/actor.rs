@@ -303,10 +303,7 @@ impl Execution {
                     s.offset(),
                     0,
                 ];
-                if s.op_flags() & !0x7900 != 0
-                    || s.op_flags() & 0x6000 == 0x6000
-                    || s.length() & 0x8000_0000 != 0
-                {
+                if !trames_kernel::files::statx::valid(s.op_flags(), s.length()) {
                     return Some(Err(Errno(22)));
                 }
                 if let Err(e) = Linux::check(memory, s.offset(), 256, Access::Write) {

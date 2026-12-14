@@ -21,8 +21,6 @@ use trames_kernel::files::permission::Inode;
 // file/anonymous mmap occupy one contiguous user arena above device VAs.
 pub const BASE: u64 = 512 << 20;
 pub const SIZE: u64 = 64 << 20;
-const INPUT: usize = 0x800000;
-const LIMIT: usize = 10 << 20;
 const STRINGS: u64 = 0x1ef000;
 pub const MAX_ITEMS: usize = 128;
 
@@ -146,10 +144,17 @@ impl Plan {
 pub fn load<A: GuestAbi>(
     page: impl Fn(u64, Permissions, &[u8]),
     check: impl Fn(Inode) -> Result<u32, u32> + Copy,
-) -> (Start, u64, Root, [usize; 2]) {
+) -> (
+    Start,
+    u64,
+    Root,
+    [usize; 2],
+    trames_kernel::task::name::Name,
+) {
     // SAFETY: boot owns the launch record and the fixed input windows.
     let [volume, argc, envc, size, path] = unsafe { (0x11f050 as *const [usize; 5]).read() };
-    if volume > LIMIT
+    let window = super::memory::archive_window();
+    if volume > window.len()
         || argc == 0
         || argc > MAX_ITEMS
         || envc > MAX_ITEMS - argc
@@ -163,7 +168,7 @@ pub fn load<A: GuestAbi>(
     // until VM destruction. No user translation can alias these bytes.
     let (archive, name, strings) = unsafe {
         (
-            slice::from_raw_parts(INPUT as *const u8, volume),
+            slice::from_raw_parts(window.start as *const u8, volume),
             slice::from_raw_parts(0x121000 as *const u8, path),
             slice::from_raw_parts(0x120000 as *const u8, size),
         )
@@ -184,7 +189,13 @@ pub fn load<A: GuestAbi>(
     let (start, heap) = image
         .launch::<A>(page, check, None)
         .unwrap_or_else(|e| finish(e));
-    (start, heap, root, stage.inputs)
+    (
+        start,
+        heap,
+        root,
+        stage.inputs,
+        trames_kernel::task::name::executable(name),
+    )
 }
 
 pub struct Image<'a> {

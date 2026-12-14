@@ -13,6 +13,7 @@ import tempfile
 
 INTERP = '/lib/ld-musl-aarch64.so.1'
 MIB = 1 << 20
+MAX_VOLUME = 64 * MIB
 ENV = {'HOME': '/', 'PATH': '/bin:/usr/bin', 'PWD': '/', 'LABEL': 'trames'}
 CASES = [
     ('args', ['/bin/sh', '-c', 'echo "$LABEL $0 $# $1 $2 $((6*7))"; exit 37',
@@ -69,8 +70,8 @@ def files(rootfs, temp):
         offsets = [archive.getmember('.' + path).offset_data for path in ('/bin/busybox', INTERP)]
         offsets.append(archive.getmember('./bin/sh').offset)
     with gzip.open(rootfs, 'rb') as stream:
-        volume = stream.read(10 * MIB + 1)
-    if len(volume) > 10 * MIB:
+        volume = stream.read(MAX_VOLUME + 1)
+    if len(volume) > MAX_VOLUME:
         raise ValueError('oversized archive')
     return binaries, offsets, volume
 
@@ -103,11 +104,17 @@ def bundle(image, volume, argv, stdin, environ=ENV):
     # without SA_RESTORER. mov x8, #139 followed by svc #0.
     struct.pack_into('<II', ram, 0x1d0000, 0xd2801168, 0xd4000001)
     struct.pack_into('<Q', ram, 0x4000 + 0x1d0 * 8, (1 << 53) | 0x1d07c3)
+    if len(volume) > MAX_VOLUME:
+        raise ValueError('archive exceeds the EL1 window')
+    block = 2 * MIB
+    capacity = max(10 * MIB, (len(volume) + block - 1) // block * block)
     ram.extend(volume)
-    ram.extend(bytes(14 * MIB - len(ram)))
-    # A dedicated, read-only archive slot above the terminal MMIO.
-    for addr in range(8 * MIB, 18 * MIB, 2 * MIB):
-        struct.pack_into('<Q', ram, 0x3000 + (addr >> 21) * 8, addr | (3 << 53) | 0x781)
+    ram.extend(bytes(capacity - len(volume)))
+    # Keep existing 14 MiB bundles byte-compatible. EL1 maps larger
+    # archives itself, using the grant recorded by the runner.
+    if capacity == 10 * MIB:
+        for addr in range(8 * MIB, 18 * MIB, block):
+            struct.pack_into('<Q', ram, 0x3000 + (addr >> 21) * 8, addr | (3 << 53) | 0x781)
     env = [f'{k}={v}' for k, v in environ.items()]
     strings = b''.join(s.encode() + b'\0' for s in argv + env)
     if len(strings) > 4096 or len(stdin) > 65536:
@@ -159,6 +166,26 @@ def run(runner, path, ram, expected, code, store=None, control='--store', proces
     return calls, faults, stack, ns, sorted(missing)
 
 
+def check_archive_grants(runner, path, image, volume):
+    # Zero trailing tar blocks let the same executable test each slot.
+    for size in (10 * MIB + 1, MAX_VOLUME):
+        if size < len(volume):
+            continue
+        ram = bundle(image, volume.ljust(size, b'\0'), ['/bin/sh', '-c', 'exit 37'], b'')
+        run(runner, path, ram, b'', 0x4d350025)
+        struct.pack_into('<Q', ram, 0x11f050, len(ram) - 4 * MIB + 1)
+        if run(runner, path, ram, b'', 0xe011)[0]:
+            raise ValueError('entered userspace past the provider grant')
+        print('archive grant', size, len(ram) - 4 * MIB, flush=True)
+    for size in (12 * MIB, 15 * MIB, 4 * MIB + MAX_VOLUME + 2 * MIB):
+        with path.open('wb') as f:
+            f.truncate(size)
+        result = subprocess.run([runner, path, '--exec'], capture_output=True, timeout=8)
+        if result.returncode != 2 or result.stdout or result.stderr:
+            raise ValueError(f'invalid image size {size}: {result}')
+    print('rejected 3 provider sizes', flush=True)
+
+
 def check_boundary(runner, path, image, volume):
     # Only the Guest has this read-only root and these absolute names.
     boundary = ['/bin/sh', '-c', 'cd /etc/../../..; pwd -P; echo changed > /etc/alpine-release; '
@@ -180,7 +207,7 @@ def guest(runner, temp, image, binaries, offsets, volume):
     check_boundary(runner, path, image, volume)
     # Invalid metadata must terminate before the first EL0 call.
     bad = [
-        ('oversize', 0x11f050, '<Q', 10 * MIB + 1, 0xe011),
+        ('oversize', 0x11f050, '<Q', len(ram) - 4 * MIB + 1, 0xe011),
         ('bad checksum', 4 * MIB, 'B', 0, 0xe01a),
         ('truncated volume', 0x11f050, '<Q', 1030, 0xe01a),
         ('missing executable', 0x121001, 'B', 0, 0xe013),
@@ -222,6 +249,7 @@ def guest(runner, temp, image, binaries, offsets, volume):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--grants', action='store_true', help='check large read-only archive bounds')
     parser.add_argument('--native', action='store_true', help='also run the trusted binaries on AArch64 Linux')
     parser.add_argument('runner', type=Path)
     parser.add_argument('rootfs', type=Path)
@@ -233,4 +261,7 @@ if __name__ == '__main__':
         if args.native:
             native(temp, fileset)
         for template in args.images:
-            guest(args.runner.resolve(), temp, template, fileset, offsets, volume)
+            if args.grants:
+                check_archive_grants(args.runner.resolve(), temp / 'limits.ram', template, volume)
+            else:
+                guest(args.runner.resolve(), temp, template, fileset, offsets, volume)

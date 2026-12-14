@@ -32,6 +32,21 @@ pub fn extended_heap() -> bool {
     // Immutable EL1 launch record. Older providers only back through 28 MiB.
     unsafe { (0x11f0b0 as *const u64).read() == EXTENDED_END }
 }
+// The original 10 MiB archive has its own boot-time directory entries.
+// Larger images use a disjoint read-only window between GIC and user RAM.
+const ARCHIVE: usize = 192 << 20;
+pub(crate) fn archive_window() -> core::ops::Range<usize> {
+    // SAFETY: immutable launch record, zero on the legacy provider.
+    let bytes = unsafe { (0x11f0b8 as *const usize).read() };
+    if bytes == 0 || bytes == 10 << 20 {
+        return 8 << 20..18 << 20;
+    }
+    if !(12 << 20..=64 << 20).contains(&bytes) || !bytes.is_multiple_of(BLOCK as usize) {
+        crate::finish(0xe011)
+    }
+    ARCHIVE..ARCHIVE + bytes
+}
+const _: () = assert!(ARCHIVE + (64 << 20) <= FIRST as usize);
 const STACK: u64 = 0x1d2000;
 pub const STACK_SIZE: usize = 0x1f0000 - STACK as usize;
 const _: () = assert!(
@@ -83,6 +98,14 @@ pub(super) fn init() {
         } else {
             28 << 20
         };
+        let archive = archive_window();
+        if archive.start == ARCHIVE {
+            for addr in archive.step_by(BLOCK as usize) {
+                let entry = directory(addr as u64);
+                assert_eq!(entry.read_volatile(), 0);
+                entry.write_volatile(addr as u64 | PXN | UXN | 0x781);
+            }
+        }
         for addr in (TABLES..end)
             .step_by(BLOCK as usize)
             .chain((FIRST..FIRST + windows).step_by(BLOCK as usize))

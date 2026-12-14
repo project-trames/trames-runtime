@@ -120,7 +120,7 @@ impl Pending {
         files.install_image(self.stage.inputs);
         memory::sync_code();
         files.table.close_exec();
-        process::exec(identity, readable.get());
+        process::exec(identity, readable.get(), &self.name);
         Ok(Some(start))
     }
 }

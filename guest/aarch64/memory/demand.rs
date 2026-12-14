@@ -69,16 +69,17 @@ impl Probe {
         Ok(words.map(u64::from_le_bytes))
     }
     fn string(&self, at: u64) -> Check {
+        self.bounded_string(at, PAGE_SIZE)
+    }
+    fn bounded_string(&self, at: u64, limit: u64) -> Check {
         // Only a file-backed page can miss. Don't read the following
         // page of a terminated pathname just because MAX_PATH spans it.
         if at == 0 {
             return Ok(());
         }
-        let n = PAGE_SIZE - at % PAGE_SIZE;
+        let n = (PAGE_SIZE - at % PAGE_SIZE).min(limit);
         self.input(at, n)?;
-        if n == PAGE_SIZE
-            || address::missing(at.saturating_add(n), PAGE_SIZE - n, Access::Read).is_none()
-        {
+        if n == limit || address::missing(at.saturating_add(n), limit - n, Access::Read).is_none() {
             return Ok(());
         }
         let mut buf = [0u8; 128];
@@ -91,7 +92,7 @@ impl Probe {
             }
             done += len as u64;
         }
-        self.input(at + n, PAGE_SIZE - n)
+        self.input(at + n, limit - n)
     }
     fn argv(&self, at: u64) -> Check {
         if at != 0 {
@@ -167,6 +168,10 @@ impl Probe {
                 self.output(c, 128)?;
             }
             80 => self.output(b, 128)?,
+            291 if trames_kernel::files::statx::valid(c as u32, d as u32) => {
+                self.string(b)?;
+                self.output(e, trames_kernel::files::statx::SIZE as u64)?;
+            }
             86 => {
                 self.input(c, 32)?;
                 self.output(d, 32)?;
@@ -263,6 +268,11 @@ impl Probe {
             160 => self.output(a, 390)?,
             163 => self.output(b, 16)?,
             164 => self.input(b, 16)?,
+            167 if a as u32 == 15 => {
+                self.bounded_string(b, trames_kernel::task::name::LEN as u64 - 1)?
+            }
+            167 if a as u32 == 16 => self.output(b, trames_kernel::task::name::LEN as u64)?,
+
             169 => {
                 self.output(a, 16)?;
                 self.output(b, 8)?;

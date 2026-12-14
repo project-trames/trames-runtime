@@ -46,6 +46,7 @@ mod namespace;
 pub mod pidfd;
 mod pipe;
 mod poll;
+mod stat;
 mod statfs;
 mod transfer;
 mod tty;
@@ -521,63 +522,6 @@ impl Files {
         Ok(done as u64)
     }
 
-    fn slot_stat(&self, slot: &Slot) -> Result<[u8; 128], u32> {
-        Ok(match &slot.open.object {
-            Object::Info(info) => info.stat(),
-            Object::Pid(h) => h.0.stat(),
-            Object::Pipe(end) => end.stat(),
-            Object::Socket(s) => s.stat(),
-            Object::Event(_) | Object::Watch(_) | Object::Epoll(_) => event::stat(),
-            Object::Stream(channel) => {
-                let mut out = stream_stat(*channel);
-                self.streams[*channel as usize].fill(&mut out);
-                out
-            }
-            Object::Node(id) => stat(
-                self.device(*id),
-                self.root.number(*id),
-                self.root.links(*id)?,
-                self.root.node(*id),
-                self.root.length(*id) as u64,
-            ),
-        })
-    }
-    fn stat_at(&self, n: u32, a: [u64; 6]) -> ResultCode {
-        let fd = a[0] as u32;
-        let flags = a[3] as u32;
-        if n == 79 && flags & !0x1900 != 0 {
-            return Err(22);
-        }
-        let output = if n == 79 { a[2] } else { a[1] };
-        if n == 80 && fd == CWD {
-            return Err(9);
-        }
-        let by_fd = n == 80 || empty_path(a[1], flags)?;
-        let id = if by_fd && fd != CWD {
-            let bytes = self.slot_stat(self.slot(fd)?)?;
-            memory::store(output, &bytes)?;
-            return Ok(0);
-        } else if by_fd {
-            self.cwd
-        } else {
-            match self.lookup_leaf(fd, a[1], flags & 0x100 == 0)? {
-                Leaf::Node(id) => id,
-                Leaf::Info(info) => return memory::store(output, &info.stat()).map(|_| 0),
-                Leaf::Missing(..) => return Err(2),
-            }
-        };
-        memory::store(
-            output,
-            &stat(
-                self.device(id),
-                self.root.number(id),
-                self.root.links(id)?,
-                self.root.node(id),
-                self.root.length(id) as u64,
-            ),
-        )?;
-        Ok(0)
-    }
     fn call(&mut self, n: u32, a: [u64; 6]) -> ResultCode {
         let fd = a[0] as u32;
         match n {
@@ -707,7 +651,7 @@ impl Files {
                 memory::store(a[2], &data[..len])?;
                 Ok(len as u64)
             }
-            79 | 80 => self.stat_at(n, a),
+            79 | 80 | 291 => self.stat_at(n, a),
             223 => {
                 // The archive is already resident and has no readahead
                 // or evictable page cache. Advice is advisory only.
@@ -1089,32 +1033,6 @@ pub(crate) fn prepare_vectors(fd: u32) -> bool {
     })
 }
 pub use wait::{resume, Resumed};
-
-// AArch64 Linux struct stat, with stable mount-local inode numbers.
-fn stat(device: u64, number: u64, links: u32, node: Node<'_>, size: u64) -> [u8; 128] {
-    let mut bytes = [0; 128];
-    bytes[..8].copy_from_slice(&device.to_le_bytes());
-    bytes[8..16].copy_from_slice(&number.to_le_bytes());
-    bytes[16..20].copy_from_slice(&node.mode.to_le_bytes());
-    bytes[20..24].copy_from_slice(&links.to_le_bytes());
-    bytes[24..28].copy_from_slice(&node.uid.to_le_bytes());
-    bytes[28..32].copy_from_slice(&node.gid.to_le_bytes());
-    if node.kind() == NULL {
-        let dev: u64 = if node.name == b"/dev/tty" {
-            0x500
-        } else {
-            0x103
-        };
-        bytes[32..40].copy_from_slice(&dev.to_le_bytes())
-    }
-    bytes[48..56].copy_from_slice(&size.to_le_bytes());
-    bytes[56..60].copy_from_slice(&4096u32.to_le_bytes());
-    bytes[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes());
-    for i in [72, 88, 104] {
-        bytes[i..i + 8].copy_from_slice(&node.time.to_le_bytes())
-    }
-    bytes
-}
 
 // Boot streams have a stable identity across dup, fork and exec.
 fn stream_stat(channel: u32) -> [u8; 128] {

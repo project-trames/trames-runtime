@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -26,7 +27,24 @@
 #include <sys/ioctl.h>
 #endif
 
-enum { RAM = 4 << 20, ENDPOINT = 6 << 20, VOLUME = 8 << 20, CAPACITY = 10 << 20 };
+enum { RAM = 4 << 20, ENDPOINT = 6 << 20, VOLUME = 8 << 20, CAPACITY = 10 << 20,
+       LARGE_VOLUME = 192 << 20, MAX_VOLUME = 64 << 20, BLOCK_BYTES = 2 << 20 };
+static size_t volume_base = VOLUME, volume_bytes = CAPACITY;
+
+// Optional diagnostics for a frozen PID 1. The single-vCPU launch leaves
+// the report and console mapped until exit. Never treat a timeout as a
+// successful execution or use stdio from the signal handler.
+static _Atomic(unsigned char *) diagnostic;
+_Static_assert(ATOMIC_POINTER_LOCK_FREE == 2, "signal handler requires lock-free loads");
+static void timed_out(int sig) {
+    unsigned char *ram = atomic_load_explicit(&diagnostic, memory_order_relaxed);
+    if (ram) {
+        ssize_t mask = write(STDERR_FILENO, ram + 0xa800, 64);
+        ssize_t console = write(STDERR_FILENO, ram + 0x6000, 4096);
+        if (mask != 64 || console != 4096) _exit(2);
+    }
+    _exit(128 + sig);
+}
 
 static uint64_t now(void) {
     struct timespec t;
@@ -43,6 +61,7 @@ enum { CHILD_BASE = 20 << 20, CHILD_BYTES = 104 << 20,
        // Sparse data for Guest-owned clean file pages. The first 2 MiB
        // holds EL1 metadata and is never exposed through an EL0 PTE.
        FILE_BASE = EXEC_BASE + EXEC_BYTES, FILE_BYTES = 128 << 20 };
+_Static_assert(LARGE_VOLUME + MAX_VOLUME <= USER_BASE, "archive overlaps user frames");
 static bool exec_scratch;
 static size_t ram_size = RAM;
 #ifndef __APPLE__
@@ -231,10 +250,10 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     create_gic();
     CHECK(hv_vm_map(ram, 0, RAM, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
     if (ram_size > RAM) {
-        CHECK(hv_vm_map(ram + RAM, VOLUME, CAPACITY, HV_MEMORY_READ));
-        CHECK(hv_vm_map(ram + RAM + CAPACITY, CHILD_BASE, CHILD_BYTES,
+        CHECK(hv_vm_map(ram + RAM, volume_base, volume_bytes, HV_MEMORY_READ));
+        CHECK(hv_vm_map(ram + RAM + volume_bytes, CHILD_BASE, CHILD_BYTES,
                         HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
-        CHECK(hv_vm_map(ram + RAM + CAPACITY + CHILD_BYTES, USER_BASE, USER_BYTES,
+        CHECK(hv_vm_map(ram + RAM + volume_bytes + CHILD_BYTES, USER_BASE, USER_BYTES,
                         HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
         if (exec_scratch) {
             CHECK(hv_vm_map(ram + ram_size - FILE_BYTES - EXEC_BYTES, EXEC_BASE, EXEC_BYTES,
@@ -365,18 +384,18 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
     if (ram_size > RAM) {
         region = (struct kvm_userspace_memory_region){
-            .slot = 1, .flags = KVM_MEM_READONLY, .guest_phys_addr = VOLUME,
-            .memory_size = CAPACITY, .userspace_addr = (uintptr_t)(ram + RAM),
+            .slot = 1, .flags = KVM_MEM_READONLY, .guest_phys_addr = volume_base,
+            .memory_size = volume_bytes, .userspace_addr = (uintptr_t)(ram + RAM),
         };
         CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
         region = (struct kvm_userspace_memory_region){
             .slot = 2, .guest_phys_addr = CHILD_BASE, .memory_size = CHILD_BYTES,
-            .userspace_addr = (uintptr_t)(ram + RAM + CAPACITY),
+            .userspace_addr = (uintptr_t)(ram + RAM + volume_bytes),
         };
         CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
         region = (struct kvm_userspace_memory_region){
             .slot = 3, .guest_phys_addr = USER_BASE, .memory_size = USER_BYTES,
-            .userspace_addr = (uintptr_t)(ram + RAM + CAPACITY + CHILD_BYTES),
+            .userspace_addr = (uintptr_t)(ram + RAM + volume_bytes + CHILD_BYTES),
         };
         CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
         if (exec_scratch) {
@@ -466,9 +485,6 @@ int main(int argc, char **argv) {
     launch |= writable;
     exec_scratch = writable;
 #endif
-    if (launch) ram_size = RAM + CAPACITY + CHILD_BYTES + USER_BYTES;
-    if (exec_scratch) ram_size += EXEC_BYTES + FILE_BYTES;
-    size_t image_size = launch ? RAM + CAPACITY : RAM;
     bool save_idle = argc == 4 && !strcmp(argv[2], "--save-idle");
     if (save_idle || (argc == 4 && !strcmp(argv[2], "--save"))) save_path = argv[3];
     damage = argc == 3 && !strcmp(argv[2], "--damage");
@@ -488,9 +504,21 @@ int main(int argc, char **argv) {
     // watchdog on every automated launch (including piped --tty).
     alarm(tty && isatty(STDIN_FILENO) && isatty(output) ? 300 : 5);
     FILE *file = fopen(argv[1], "rb");
+    if (!file) return 2;
+    if (launch) {
+        // The file length, not the archive header, bounds the stage-2 grant.
+        struct stat st;
+        if (fstat(fileno(file), &st) || st.st_size < RAM + CAPACITY ||
+            st.st_size > RAM + MAX_VOLUME || st.st_size % BLOCK_BYTES) return 2;
+        volume_bytes = (size_t)st.st_size - RAM;
+        if (volume_bytes > CAPACITY) volume_base = LARGE_VOLUME;
+    }
+    if (launch) ram_size = RAM + volume_bytes + CHILD_BYTES + USER_BYTES;
+    if (exec_scratch) ram_size += EXEC_BYTES + FILE_BYTES;
+    size_t image_size = launch ? RAM + volume_bytes : RAM;
     unsigned char *ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE,
                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (!file || ram == MAP_FAILED || fread(ram, 1, image_size, file) != image_size ||
+    if (ram == MAP_FAILED || fread(ram, 1, image_size, file) != image_size ||
         fgetc(file) != EOF || ferror(file)) return 2;
     fclose(file);
     if (!restoring) *(uint64_t *)(ram + 0x11f048) = launch;
@@ -499,6 +527,11 @@ int main(int argc, char **argv) {
         *(uint64_t *)(ram + 0x11f0a0) = exec_scratch ? EXEC_BASE : 0;
         *(uint64_t *)(ram + 0x11f0a8) = exec_scratch ? FILE_BASE : 0;
         *(uint64_t *)(ram + 0x11f0b0) = CHILD_BASE + CHILD_BYTES;
+        *(uint64_t *)(ram + 0x11f0b8) = volume_bytes;
+        if (!tty && getenv("TRAMES_GUEST_TIMEOUT_REPORT")) {
+            atomic_store_explicit(&diagnostic, ram, memory_order_relaxed);
+            if (signal(SIGALRM, timed_out) == SIG_ERR) return 2;
+        }
         if (tty && *(uint64_t *)(ram + 0x11f090)) return 2;
         memset(ram + 0x134000, 0, 0x160000 - 0x134000);
 #ifdef GUEST_STORE
@@ -593,6 +626,8 @@ int main(int argc, char **argv) {
         }
         putchar('\n');
     }
-    munmap(ram, ram_size);
+    // Leave diagnostic pages live through process exit if a watchdog
+    // signal is already in flight on a provider thread.
+    if (!atomic_load_explicit(&diagnostic, memory_order_relaxed)) munmap(ram, ram_size);
     return 0;
 }

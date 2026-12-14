@@ -22,6 +22,7 @@ use trames_kernel::{
     rseq::RseqFor,
     signal::{Action, ActionTable, AltStack, ControlOperation, Controls, MaskInput},
     sync::guest::{Local, Preemption, SingleCpu, SpinLock},
+    task::name::{self, Name},
     user_access::{Failure, UserMemory},
 };
 
@@ -112,6 +113,7 @@ pub fn access_as(
 pub struct State {
     // The boot heap is single-CPU. Static SMP profiles keep this
     // absent until a per-CPU allocator can own credential lifetimes.
+    name: Name,
     ids: Option<Identity<Initial>>,
     dump: credentials::Dump,
     limits: Option<resources::Limits>,
@@ -128,6 +130,7 @@ impl State {
     pub fn child(&mut self, share_vm: bool) -> Self {
         // CLONE_VM threads inherit the mask but not the alternate stack.
         Self {
+            name: self.name,
             ids: self.ids.as_ref().map(|parent| {
                 let mut child = parent.clone();
                 child.caps.no_new_privs = parent.caps.no_new_privs.fork();
@@ -166,9 +169,24 @@ pub fn ids() -> [u32; 4] {
     })
 }
 
-pub fn exec(identity: ExecIdentity, readable: bool) {
+pub fn initial_name(value: Name) {
+    schedule::with_state(|task| task.name = value)
+}
+pub fn task_name(args: [u64; 6]) -> Result<u64, u32> {
+    if args[0] as u32 == 15 {
+        let value = name::import(args[1], memory::read)?;
+        schedule::with_state(|task| task.name = value);
+    } else {
+        let value = schedule::with_state(|task| task.name);
+        memory::store(args[1], &value)?;
+    }
+    Ok(0)
+}
+
+pub fn exec(identity: ExecIdentity, readable: bool, path: &[u8]) {
     schedule::with_state(|task| {
         identity.commit(task, readable);
+        task.name = name::executable(path);
         task.alt = AltStack::default();
         task.rseq.clear();
         task.signals.exec();

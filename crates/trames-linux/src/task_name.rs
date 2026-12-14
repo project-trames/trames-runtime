@@ -20,21 +20,11 @@ pub(crate) fn prepare(
     output: &mut CopiedOutput,
 ) -> Result<u64, Errno> {
     if a[0] as u32 == 15 {
-        let mut value = [0; 15];
-        let mut count = 0;
-        for i in 0..15 {
-            memory
-                .read(
-                    a[1].checked_add(i).ok_or(Errno(14))?,
-                    &mut value[count..count + 1],
-                )
-                .map_err(|_| Errno(14))?;
-            if value[count] == 0 {
-                break;
-            }
-            count += 1;
-        }
-        name.set(&value[..count]);
+        let value = trames_kernel::task::name::import(a[1], |at, bytes| {
+            memory.read(at, bytes).map_err(|_| 14u32)
+        })
+        .map_err(Errno)?;
+        name.set(&value);
     } else {
         output.push_slice(a[1], &name.bytes());
     }

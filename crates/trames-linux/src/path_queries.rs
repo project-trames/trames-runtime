@@ -65,7 +65,7 @@ pub(super) fn prepare_output(
             .map(|result| result.map(FileValue::Stat)),
         291 => {
             let flags = a[2] as u32;
-            if flags & !0x7900 != 0 || flags & 0x6000 == 0x6000 || a[3] as u32 & 0x80000000 != 0 {
+            if !trames_kernel::files::statx::valid(flags, a[3] as u32) {
                 return Some(Err(Errno(22)));
             }
             let path = if a[1] == 0 && flags & 0x1000 != 0 {
@@ -249,8 +249,7 @@ pub(super) fn call(
         291 => {
             let flags = a[2] as u32;
             let path = match (|| {
-                if flags & !0x7900 != 0 || flags & 0x6000 == 0x6000 || a[3] as u32 & 0x80000000 != 0
-                {
+                if !trames_kernel::files::statx::valid(flags, a[3] as u32) {
                     return Err(Errno(22));
                 }
                 Linux::check(memory, a[4], 256, Access::Write)?;

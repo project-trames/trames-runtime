@@ -40,7 +40,7 @@ CASES = [
 ]
 
 
-def userspace(root, programs, libs, files):
+def userspace(root, programs, libs, files, *, directories=(), executables=()):
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode='w', format=tarfile.USTAR_FORMAT) as archive:
         def add(path, payload=b'', kind=tarfile.REGTYPE, link='', mode=0o755):
@@ -48,7 +48,7 @@ def userspace(root, programs, libs, files):
             entry.type, entry.linkname, entry.mode = kind, link, mode
             entry.size = len(payload)
             archive.addfile(entry, io.BytesIO(payload))
-        for directory in ('', 'usr', 'usr/bin', 'usr/lib', LIB, 'dev', 'etc', 'tmp'):
+        for directory in ('', 'usr', 'usr/bin', 'usr/lib', LIB, 'dev', 'etc', 'tmp', *directories):
             add(directory, kind=tarfile.DIRTYPE)
         add('bin', kind=tarfile.SYMTYPE, link='usr/bin')
         add('lib', kind=tarfile.SYMTYPE, link='usr/lib')
@@ -57,6 +57,8 @@ def userspace(root, programs, libs, files):
         add('usr/lib/' + LD, kind=tarfile.SYMTYPE, link='aarch64-linux-gnu/' + LD)
         for name in programs:
             add('usr/bin/' + name, (root / 'usr/bin' / name).read_bytes())
+        for path in executables:
+            add(path, (root / path).read_bytes())
         for name in libs:
             add(LIB + '/' + name, (root / LIB / name).read_bytes())
         for path, payload in files.items():
