@@ -3,6 +3,7 @@
 // --pause additionally forces asynchronous stops without editing guest state.
 #include <errno.h>
 #include <pthread.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -40,6 +41,7 @@ static size_t ram_size = RAM;
 #ifndef __APPLE__
 static int provider;
 #endif
+static void pulse(unsigned id);
 #ifdef GUEST_STORE
 enum { STORE_PORT = ENDPOINT + 16 };
 extern void *store_open(const char *, uint64_t, unsigned char *);
@@ -50,7 +52,6 @@ static void *store;
 static _Atomic uint64_t *completion;
 static uint64_t requests, service, delivered, early;
 static bool delay_io, early_io;
-static void pulse(unsigned id);
 
 // Only the existing disk worker writes the response. The single vCPU
 // may be executing a different task, or asleep with IRQs masked.
@@ -111,7 +112,13 @@ static void *interrupt(void *unused) {
     return NULL;
 }
 
-static void begin_interrupts(void) {
+#include "arm_tty.h"
+
+static void begin_interrupts(unsigned char *ram) {
+    if (tty) {
+        if (pipe(grant) || pthread_create(&timer_thread, NULL, receive, ram)) exit(2);
+        return;
+    }
     if (!inject) return;
 #ifndef __APPLE__
     struct sigaction action = { .sa_handler = cancel_run };
@@ -124,6 +131,12 @@ static void begin_interrupts(void) {
 }
 
 static void end_interrupts(void) {
+    if (tty) {
+        close(grant[1]);
+        if (pthread_join(timer_thread, NULL)) exit(2);
+        close(grant[0]);
+        return;
+    }
     if (!inject) return;
     atomic_store(&running, false);
     if (pthread_join(timer_thread, NULL)) exit(2);
@@ -184,10 +197,19 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     CHECK(hv_vcpu_set_reg(cpu, HV_REG_CPSR, 0x3c5));
     CHECK(hv_vcpu_set_reg(cpu, HV_REG_X0, 0));
     target = cpu;
-    begin_interrupts();
+    begin_interrupts(ram);
     uint64_t begin = now();
     for (;;) {
         CHECK(hv_vcpu_run(cpu));
+        if (tty && stop->reason == HV_EXIT_REASON_EXCEPTION &&
+            (stop->exception.syndrome >> 26) == 0x24 &&
+            (stop->exception.syndrome & 0x1df0040) == 0x1800040 &&
+            terminal(ram, stop->exception.physical_address)) {
+            uint64_t address;
+            CHECK(hv_vcpu_get_reg(cpu, HV_REG_PC, &address));
+            CHECK(hv_vcpu_set_reg(cpu, HV_REG_PC, address + 4));
+            continue;
+        }
 #ifdef GUEST_STORE
         if (store && stop->reason == HV_EXIT_REASON_EXCEPTION &&
             stop->exception.physical_address == STORE_PORT &&
@@ -309,10 +331,13 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     int size = CALL(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
     struct kvm_run *stop = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, cpu, 0);
     if (stop == MAP_FAILED) exit(2);
-    begin_interrupts();
+    begin_interrupts(ram);
     uint64_t begin = now();
     for (;;) {
         int result = ioctl(cpu, KVM_RUN, 0);
+        if (tty && result == 0 && stop->exit_reason == KVM_EXIT_MMIO &&
+            stop->mmio.is_write && stop->mmio.len == 4 &&
+            terminal(ram, stop->mmio.phys_addr)) continue;
 #ifdef GUEST_STORE
         if (store && result == 0 && stop->exit_reason == KVM_EXIT_MMIO &&
             stop->mmio.phys_addr == STORE_PORT && stop->mmio.is_write && stop->mmio.len == 4) {
@@ -349,11 +374,20 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
 #include "arm_smp.h"
 
 int main(int argc, char **argv) {
-    bool launch = argc == 3 && !strcmp(argv[2], "--exec");
+    tty = argc == 3 && !strcmp(argv[2], "--tty");
+#ifdef GUEST_STORE
+    bool tty_store = argc == 5 && !strcmp(argv[2], "--tty-store");
+    tty |= tty_store;
+#endif
+    if (tty) {
+        output = dup(STDOUT_FILENO);
+        if (output < 0 || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 2;
+    }
+    bool launch = tty || (argc == 3 && !strcmp(argv[2], "--exec"));
 #ifdef GUEST_STORE
     delay_io = argc == 5 && !strcmp(argv[2], "--store-delay");
     early_io = argc == 5 && !strcmp(argv[2], "--store-early");
-    bool writable = delay_io || early_io || (argc == 5 && !strcmp(argv[2], "--store"));
+    bool writable = tty_store || delay_io || early_io || (argc == 5 && !strcmp(argv[2], "--store"));
     launch |= writable;
 #endif
     if (launch) ram_size = RAM + CAPACITY + CHILD_BYTES;
@@ -373,7 +407,9 @@ int main(int argc, char **argv) {
     gic = launch || elastic || (argc == 3 && (!strcmp(argv[2], "--gic") || !strcmp(argv[2], "--smp-gic")));
     inject = argc == 3 && !strcmp(argv[2], "--pause");
     if (argc != 2 && !inject && !pair && !gic) return 2;
-    alarm(5);
+    // A real foreground PTY has an operator. Preserve the short
+    // watchdog on every automated launch (including piped --tty).
+    alarm(tty && isatty(STDIN_FILENO) && isatty(output) ? 300 : 5);
     FILE *file = fopen(argv[1], "rb");
     unsigned char *ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE,
                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -382,6 +418,8 @@ int main(int argc, char **argv) {
     fclose(file);
     if (!restoring) *(uint64_t *)(ram + 0x11f048) = launch;
     if (launch) {
+        *(uint64_t *)(ram + 0x11f098) = tty;
+        if (tty && *(uint64_t *)(ram + 0x11f090)) return 2;
         memset(ram + 0x134000, 0, 0x160000 - 0x134000);
 #ifdef GUEST_STORE
         if (writable) {

@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! One external byte stream. Termios, input records, foreground group
+//! and blocked operations belong to the Guest, including across exec.
+use super::{
+    vectors::Buffers,
+    wait::{Io, Source},
+    *,
+};
+use crate::schedule::{self, family};
+use core::{
+    arch::asm,
+    cell::Cell,
+    sync::atomic::{AtomicU32, Ordering},
+};
+use trames_kernel::files::{
+    status::O_NONBLOCK,
+    terminal::{
+        control::{input_len, terminal_job_request},
+        Terminal,
+    },
+};
+
+pub fn interactive() -> bool {
+    // SAFETY: fixed immutable launch header, separate from boot stdin.
+    unsafe { (0x11f098 as *const u64).read() == 1 }
+}
+
+pub(super) struct Device {
+    pub id: usize,
+    line: Terminal,
+    waiters: Cell<u16>,
+    granted: bool,
+}
+
+impl Files {
+    pub(super) fn is_tty(&self, open: &Description) -> bool {
+        matches!(open.object,Object::Node(id) if self.tty.as_ref().is_some_and(|d|d.id==id))
+    }
+}
+
+pub fn listening() -> bool {
+    FILES
+        .0
+        .borrow()
+        .as_ref()
+        .and_then(|f| f.tty.as_ref())
+        .is_some_and(|d| d.granted && d.waiters.get() != 0)
+}
+
+fn bell(port: u64) {
+    // SAFETY: EL1 device stores from W0. No preemption pin, queue
+    // guard or user mapping is held across the external request.
+    unsafe { asm!("dsb ish","str w0, [x1]","dmb ish",in("w0")1u32,in("x1")port,options(nostack)) }
+}
+
+pub fn receive() {
+    let mut owner = FILES.0.borrow_mut();
+    let device = owner.as_mut().unwrap().tty.as_mut().unwrap();
+    if !core::mem::take(&mut device.granted) {
+        return;
+    }
+    // SAFETY: one SPI per grant. The provider publishes the length
+    // last and cannot write again until the next grant. EL0 has no map.
+    let len = unsafe { (&*(0x122000 as *const AtomicU32)).load(Ordering::Acquire) } as usize;
+    if len == 0 {
+        device.line.eof = true;
+        device.line.flow_stopped = false;
+        device.flush();
+    } else {
+        assert!(len <= 128);
+        // SAFETY: bytes are in the same immutable supervisor page.
+        let bytes = unsafe { core::slice::from_raw_parts(0x122004 as *const u8, len) };
+        let (used, signals, _) = device.line.master_input(bytes).unwrap();
+        assert_eq!(used, len);
+        for number in signals {
+            family::terminal_signal(device.line.foreground, number);
+        }
+        device.flush();
+        device.grant();
+    }
+    schedule::wake_files(device.waiters.get());
+}
+
+impl Device {
+    pub fn new(id: usize) -> Self {
+        let mut device = Self {
+            id,
+            line: Terminal::default(),
+            waiters: Cell::new(0),
+            granted: false,
+        };
+        device.grant();
+        device
+    }
+    fn grant(&mut self) {
+        // Bound per-record allocation even for a stream of empty VEOFs.
+        // Allow a full editing line and every legal VMIN before throttling.
+        if !self.granted && !self.line.eof && self.line.queued_input() < 256 {
+            self.granted = true;
+            bell(0x600028);
+        }
+    }
+    pub fn subscribe(&self, bit: u16) {
+        self.waiters.set(self.waiters.get() | bit);
+    }
+    pub fn unsubscribe(&self, bit: u16) {
+        self.waiters.set(self.waiters.get() & !bit);
+    }
+    pub fn events(&self, requested: u16) -> u16 {
+        let mut mask = 0;
+        if self.line.readable()
+            && (self.line.eof
+                || self.line.lflag() & 2 != 0
+                || self.line.available() >= self.line.attributes[23] as usize)
+        {
+            mask |= 0x41;
+        }
+        if !self.line.flow_stopped && self.line.output_writable() {
+            mask |= 0x104;
+        }
+        (mask & requested) | if self.line.eof { 0x10 } else { 0 }
+    }
+    fn flush(&mut self) {
+        while !self.line.flow_stopped && !self.line.output_queue.is_empty() {
+            let bytes = self.line.drain_output(4092);
+            // SAFETY: only this single-CPU profile uses the console
+            // page. The provider consumes the bounded prefix on exit.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), 0x6004 as *mut u8, bytes.len());
+                (0x6000 as *mut u32).write_volatile(bytes.len() as u32);
+                bell(0x600020);
+                (0x6000 as *mut u32).write_volatile(0);
+            }
+        }
+    }
+    fn send(&mut self, data: &[u8]) -> ResultCode {
+        if self.line.lflag() & 256 != 0 && !data.is_empty() {
+            family::background_signal(self.line.foreground, 22)?;
+        }
+        if self.line.flow_stopped && !data.is_empty() {
+            return Err(11);
+        }
+        let sent = self
+            .line
+            .queue_output(&data[..data.len().min(2046)])
+            .map_err(|e| e.0)?;
+        self.flush();
+        Ok(sent as u64)
+    }
+    #[inline(never)]
+    fn transfer(&mut self, b: &mut Buffers, read: bool) -> ResultCode {
+        if b.remaining == 0 {
+            return Ok(0);
+        }
+        let mut buf = [0; 4096];
+        let left = b.remaining;
+        if read {
+            family::background_signal(self.line.foreground, 21)?;
+            let n = self
+                .line
+                .peek_input(&mut buf[..left.min(4096)])
+                .map_err(|e| e.0)?;
+            let result = b.copy(false, &mut buf[..n]);
+            let copied = left - b.remaining;
+            if copied == 0 {
+                result?;
+            }
+            self.line.consume_input(copied);
+            self.grant();
+            Ok(copied as u64)
+        } else {
+            if self.line.flow_stopped {
+                return Err(11);
+            }
+            let result = b.copy(true, &mut buf[..left.min(2046)]);
+            let copied = left - b.remaining;
+            if copied == 0 {
+                result?;
+            }
+            self.send(&buf[..copied])
+        }
+    }
+    pub fn progress(&mut self, io: &mut Io, root: &Root, bit: u16) -> Option<ResultCode> {
+        self.unsubscribe(bit);
+        let result = match &mut io.source {
+            Source::User(buffers) => self.transfer(buffers, io.read),
+            Source::File(send) => send.progress(root, |bytes| self.send(bytes)),
+        };
+        if result == Err(11) && io.open.flags.get() & O_NONBLOCK == 0 {
+            if process::interruptible() {
+                return Some(Err(4));
+            }
+            self.subscribe(bit);
+            return None;
+        }
+        Some(result)
+    }
+    pub fn ioctl(&mut self, cmd: u32, arg: u64) -> ResultCode {
+        if let Some(snapshot) = self.line.snapshot(cmd) {
+            memory::store(arg, snapshot.bytes())?;
+            return Ok(0);
+        }
+        if matches!(cmd, 0x540f | 0x5410 | 0x5429) && family::ids().1 != self.line.session {
+            return Err(25);
+        }
+        if terminal_job_request(cmd) {
+            family::background_signal(self.line.foreground, 22)?;
+        }
+        let mut input = [0; 44];
+        let len = input_len(cmd);
+        if len > 0 {
+            memory::read(arg, &mut input[..len])?;
+        }
+        match cmd {
+            0x5402..=0x5404 | 0x402c542b..=0x402c542d => {
+                self.line.set_termios(cmd, &input).map_err(|e| e.0)?
+            }
+            0x540b => {
+                self.line.flush_queues(false, arg).map_err(|e| e.0)?;
+            }
+            0x540f | 0x5411 | 0x541b | 0x5429 => {
+                let value = match cmd {
+                    0x540f => self.line.foreground,
+                    0x5411 => self.line.output_queue.len() as u32,
+                    0x541b => self.line.available() as u32,
+                    _ => self.line.session,
+                };
+                memory::store(arg, &value.to_le_bytes())?;
+                return Ok(0);
+            }
+            0x5410 => {
+                let group = u32::from_le_bytes(input[..4].try_into().unwrap());
+                family::foreground(group)?;
+                self.line.foreground = group;
+            }
+            0x5414 => {
+                if self.line.window != input[..8] {
+                    self.line.window.copy_from_slice(&input[..8]);
+                    family::terminal_signal(self.line.foreground, 28);
+                }
+            }
+            _ => return Err(25),
+        }
+        self.grant();
+        schedule::wake_files(self.waiters.get());
+        Ok(0)
+    }
+}

@@ -9,8 +9,10 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 pub const BANKS: usize = 4;
 const FIRST: u64 = 20 << 20;
 const TABLES: u64 = 26 << 20;
-const STACK: u64 = 0x1e0000;
-const STACK_SIZE: usize = 65536;
+// Dynamic BusyBox line editing exceeds the static fixture's 64 KiB.
+// Leave a guard page above the read-only rt_sigreturn trampoline.
+const STACK: u64 = 0x1d2000;
+const STACK_SIZE: usize = 0x1f0000 - STACK as usize;
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static CHILDREN: [SpinLock<Space>; BANKS - 1] = [const { SpinLock::new(EMPTY) }; BANKS - 1];
 
@@ -22,9 +24,16 @@ pub(super) fn init() {
             ((0x3000 as *mut u64).add((addr >> 21) as usize))
                 .write_volatile(addr | PXN | UXN | 0x701);
         }
+        for addr in (STACK..0x1e0000).step_by(PAGE_SIZE as usize) {
+            assert_eq!(leaf(addr).read_volatile(), 0);
+            leaf(addr).write_volatile(user_page(addr, Permissions::RW));
+        }
         asm!("dsb ishst", "isb", options(nostack));
         // Child L3s and stacks end below this exclusive supervisor range.
-        crate::arena::extend(TABLES as usize + BANKS * STACK_SIZE, 28 << 20);
+        crate::arena::extend(
+            (TABLES as usize + BANKS * STACK_SIZE).next_multiple_of(65536),
+            28 << 20,
+        );
     }
 }
 

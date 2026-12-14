@@ -21,7 +21,10 @@ type ResultCode = Result<u64, u32>;
 mod control;
 mod pipe;
 mod poll;
+mod tty;
 mod vectors;
+mod wait;
+pub use tty::{interactive, listening, receive};
 
 enum Object {
     Pipe(pipe::End),
@@ -80,7 +83,8 @@ struct Context {
 }
 
 struct Files {
-    waiting: [Option<pipe::Call>; crate::schedule::TASKS],
+    tty: Option<tty::Device>,
+    waiting: [Option<wait::Call>; crate::schedule::TASKS],
     next_pipe: u64,
     inactive: [Option<Context>; memory::BANKS],
     resume: Option<Resume>,
@@ -95,12 +99,20 @@ struct Single(RefCell<Option<Files>>);
 unsafe impl Sync for Single {}
 static FILES: Single = Single(RefCell::new(None));
 
-pub fn mount(root: Root) {
+pub fn mount(root: Root, terminal: Option<usize>) {
     let mut table = Table::default();
-    for fd in 0..3 {
-        table.insert(fd, Slot::new(Object::Stream(fd), u32::from(fd != 0)));
+    if let Some(id) = terminal {
+        let slot = Slot::new(Object::Node(id), 2 | O_LARGEFILE);
+        for fd in 0..3 {
+            table.insert(fd, slot.copy_with(false.into()));
+        }
+    } else {
+        for fd in 0..3 {
+            table.insert(fd, Slot::new(Object::Stream(fd), u32::from(fd != 0)));
+        }
     }
     *FILES.0.borrow_mut() = Some(Files {
+        tty: terminal.map(tty::Device::new),
         waiting: [const { None }; crate::schedule::TASKS],
         next_pipe: 1,
         inactive: [const { None }; memory::BANKS],
@@ -235,6 +247,11 @@ impl Files {
                 if node.kind() == LINK {
                     return Err(40);
                 }
+                if self.tty.as_ref().is_some_and(|d| d.id == id)
+                    && crate::schedule::family::ids().1 != 1
+                {
+                    return Err(6);
+                }
                 let writing = flags & (3 | O_TRUNC) != 0;
                 if writing {
                     if node.kind() == DIR {
@@ -294,6 +311,9 @@ impl Files {
                 Ok(0)
             }
             3 => Ok(slot.open.flags.get().into()),
+            4 if self.is_tty(&slot.open) && !slot.open.flags.path_only() => {
+                pipe::control(&slot.open, cmd, arg)
+            }
             4 | 1031 | 1032 if matches!(slot.open.object, Object::Pipe(_)) => {
                 pipe::control(&slot.open, cmd, arg)
             }
@@ -401,6 +421,12 @@ impl Files {
             29 if matches!(a[1] as u32, 0x5421 | 0x5450 | 0x5451) => {
                 self.slot(fd)?.status_ioctl(a[1] as u32, a[2])
             }
+            29 if self.is_tty(&self.slot(fd)?.open) => {
+                if self.slot(fd)?.open.flags.path_only() {
+                    return Err(9);
+                }
+                self.tty.as_mut().unwrap().ioctl(a[1] as u32, a[2])
+            }
             29 => match &self.slot(fd)?.open.object {
                 Object::Pipe(end) => end.ioctl(a[1] as u32, a[2]),
                 _ => Err(25),
@@ -467,44 +493,18 @@ impl Files {
             57 => self.table.remove(&fd).map(|_| 0).ok_or(9),
             61 => self.directory(fd, a[1], a[2] as u32),
             71 => {
-                let input = &self.slot(a[1] as u32)?.open;
                 let output = &self.slot(fd)?.open;
                 let discard = matches!(output.object,Object::Node(id) if self.root.node(id).kind()==NULL && output.flags.get()&3!=0);
-                if input.flags.get() & (O_PATH | 1) != 0
-                    || !discard && !matches!(output.object, Object::Stream(1 | 2))
-                {
+                if !discard && !matches!(output.object, Object::Stream(1 | 2)) {
                     return Err(9);
                 }
-                let Object::Node(id) = input.object else {
-                    return Err(22);
-                };
-                let node = self.root.node(id);
-                if node.kind() != FILE {
-                    return Err(22);
-                }
-                let pos = if a[2] == 0 {
-                    input.pos.borrow().value
-                } else {
-                    let mut bytes = [0; 8];
-                    memory::read(a[2], &mut bytes)?;
-                    u64::from_le_bytes(bytes)
-                };
-                if pos > i64::MAX as u64 {
-                    return Err(22);
-                }
-                let data = self.root.data(id).get(pos as usize..).unwrap_or_default();
-                let bytes = &data[..data.len().min(a[3] as usize)];
-                let sent = if discard {
-                    bytes.len() as u64
-                } else {
-                    memory::send(bytes)?
-                };
-                if a[2] == 0 {
-                    input.pos.borrow_mut().value = pos + sent;
-                } else {
-                    memory::store(a[2], &(pos + sent).to_le_bytes())?;
-                }
-                Ok(sent)
+                wait::Send::new(self, a)?.progress(&self.root, |bytes| {
+                    if discard {
+                        Ok(bytes.len() as u64)
+                    } else {
+                        memory::send(bytes)
+                    }
+                })
             }
             78 => {
                 if a[3] as i32 <= 0 {
@@ -539,6 +539,9 @@ impl Files {
                     }
                     Object::Node(id) => {
                         let node = self.root.node(id);
+                        if self.is_tty(ofd) {
+                            return Err(29);
+                        }
                         if node.kind() == NULL {
                             return null_io(ofd.flags.get(), n, a);
                         }
@@ -813,7 +816,7 @@ pub fn complete() -> Outcome {
     FILES.0.borrow_mut().as_mut().unwrap().complete()
 }
 
-pub use pipe::resume;
+pub use wait::resume;
 
 // AArch64 Linux struct stat, with stable mount-local inode numbers.
 fn stat(id: usize, node: Node, size: u64) -> [u8; 128] {
@@ -825,7 +828,12 @@ fn stat(id: usize, node: Node, size: u64) -> [u8; 128] {
     bytes[24..28].copy_from_slice(&node.uid.to_le_bytes());
     bytes[28..32].copy_from_slice(&node.gid.to_le_bytes());
     if node.kind() == NULL {
-        bytes[32..40].copy_from_slice(&0x103u64.to_le_bytes())
+        let dev: u64 = if node.name == b"/dev/tty" {
+            0x500
+        } else {
+            0x103
+        };
+        bytes[32..40].copy_from_slice(&dev.to_le_bytes())
     }
     bytes[48..56].copy_from_slice(&size.to_le_bytes());
     bytes[56..60].copy_from_slice(&4096u32.to_le_bytes());

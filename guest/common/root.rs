@@ -7,6 +7,7 @@ use trames_kernel::files::{
     permission::Inode,
 };
 
+const MAX: usize = 1024;
 pub const NULL: u32 = 0o020000;
 pub const DIR: u32 = 0o040000;
 pub const FILE: u32 = 0o100000;
@@ -66,7 +67,6 @@ impl Root {
     // Restricted ustar/GNU short-name input. Fail the entire mount on
     // unsupported records, collisions or a missing parent directory.
     pub fn mount(mut bytes: &'static [u8]) -> Option<Self> {
-        const MAX: usize = 1024;
         const _: () = assert!(size_of::<Node>() * MAX <= 65536);
         let mut nodes = Vec::with_capacity(MAX);
         loop {
@@ -161,6 +161,33 @@ impl Root {
         Some(root)
     }
 
+    // Install only before attaching a writable overlay or issuing any
+    // descriptors. Later insertions could invalidate live node indices.
+    #[cfg(target_arch = "aarch64")]
+    pub fn add_tty(&mut self) -> Option<usize> {
+        if self.1.is_some()
+            || self.0.len() >= MAX
+            || self.node(self.find(b"/dev").ok()?).kind() != DIR
+        {
+            return None;
+        }
+        let id = self
+            .0
+            .binary_search_by_key(&b"/dev/tty".as_slice(), |n| n.name)
+            .err()?;
+        self.0.insert(
+            id,
+            Node {
+                name: b"/dev/tty",
+                data: &[],
+                mode: NULL | 0o666,
+                uid: 0,
+                gid: 0,
+                time: 0,
+            },
+        );
+        Some(id)
+    }
     pub fn node(&self, id: usize) -> Node {
         self.0[id]
     }

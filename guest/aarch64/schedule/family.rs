@@ -14,6 +14,9 @@ use trames_kernel::{
 };
 
 struct Child {
+    task: Key,
+    session: u32,
+    execed: bool,
     record: Record,
     parent: Key,
     uid: u32,
@@ -88,6 +91,7 @@ pub fn fork(
     if !isolated() {
         return Err(11);
     }
+    let (group, session) = ids();
     let mut family = FAMILY.0.borrow_mut();
     let child = family
         .children
@@ -117,11 +121,14 @@ pub fn fork(
     let owner = Arc::new(Parentage::default());
     owner.set_parent_thread(parent.tid);
     *child = Some(Child {
+        task,
+        session,
+        execed: false,
         parent,
         uid: 0,
         record: Record {
             id: task.tid,
-            group: 1,
+            group,
             owner: Some(owner),
             ..Default::default()
         },
@@ -152,7 +159,12 @@ pub(super) fn exit(task: Key, status: u64, failure: bool) {
                 .state
                 .as_mut()
                 .unwrap()
-                .notice(task.tid, child.uid, status as u8, failure);
+                .notice(
+                    task.tid,
+                    child.uid,
+                    status as u8,
+                    if failure { 2 } else { 1 },
+                );
             child.record.finish(
                 if failure {
                     status as i32
@@ -162,18 +174,8 @@ pub(super) fn exit(task: Key, status: u64, failure: bool) {
                 Some((auto, 0)),
             );
             if wake {
-                wake_parent(parent)
-            } else if SLOTS[parent.slot]
-                .0
-                .borrow()
-                .state
-                .as_ref()
-                .unwrap()
-                .ready()
-            {
-                wake_files(1 << parent.slot)
+                send::interrupt(parent);
             }
-
             if child.record.reaped {
                 *item = None
             }
@@ -186,11 +188,14 @@ pub(super) fn exit(task: Key, status: u64, failure: bool) {
         let (request, Some(parent)) = call.waiting().unwrap() else {
             unreachable!()
         };
+        let group = family.ids(parent.tid).unwrap().0;
         let mut matches = family
             .children
             .iter()
             .flatten()
-            .filter(|child| child.parent == *parent && request.matches(&child.record, |id| id, 1))
+            .filter(|child| {
+                child.parent == *parent && request.matches(&child.record, |id| id, group)
+            })
             .peekable();
         if matches.peek().is_some()
             && !matches.any(|child| request.event_code(&child.record).is_some())
@@ -214,10 +219,11 @@ fn wake_parent(parent: Key) {
 
 fn selected(parent: &Key, request: Wait) -> Option<Output> {
     let mut family = FAMILY.0.borrow_mut();
+    let group = family.ids(parent.tid).unwrap().0;
     let mut found = false;
     for item in &mut family.children {
         let Some(child) = item else { continue };
-        if child.parent != *parent || !request.matches(&child.record, |id| id, 1) {
+        if child.parent != *parent || !request.matches(&child.record, |id| id, group) {
             continue;
         }
         found = true;
@@ -275,16 +281,149 @@ pub(super) fn restore(task: Key, id: usize, next: &mut Frame) {
     if id == task.slot {
         let pending = FAMILY.0.borrow_mut().waiting[id].take();
         if let Some(call) = pending {
-            // An unrelated child can exit first. Only select tasks
-            // whose original wait can now complete.
-            next.x[0] = progress(call)
-                .unwrap()
-                .unwrap_or_else(|e| 0u64.wrapping_sub(e.into()));
+            // An interrupt can race a matching child. Prefer an available
+            // event. Otherwise restart or report EINTR to the parent.
+            if let Some(result) = progress(call) {
+                next.x[0] = result.unwrap_or_else(|e| 0u64.wrapping_sub(e.into()));
+            } else {
+                let mut pending = FAMILY.0.borrow_mut().waiting[id].take().unwrap();
+                if process::restart() {
+                    next.pc -= 4;
+                } else {
+                    next.x[0] = match pending.interrupt(&mut process::User) {
+                        Ok(value) => value,
+                        Err(Failure::Error(e)) => 0u64.wrapping_sub(e.into()),
+                        Err(Failure::Page(never)) => match never {},
+                    };
+                }
+            }
         }
     }
 }
 
 pub fn exec() {
+    if let Some(child) = FAMILY
+        .0
+        .borrow_mut()
+        .children
+        .iter_mut()
+        .flatten()
+        .find(|c| c.task == active())
+    {
+        child.execed = true;
+        child.record.exec();
+    }
     SLOTS[active().slot].0.borrow_mut().addresses = None;
     count(1);
 }
+
+// The initial process is always the leader of session and group 1.
+// A zombie retains its numeric identity until the parent consumes it.
+impl Family {
+    fn ids(&self, pid: u32) -> Option<(u32, u32)> {
+        if pid == 1 {
+            return Some((1, 1));
+        }
+        self.children
+            .iter()
+            .flatten()
+            .find(|c| c.task.tid == pid)
+            .map(|c| (c.record.group, c.session))
+    }
+    fn exists(&self, group: u32, session: Option<u32>) -> bool {
+        group == 1 && session.is_none_or(|s| s == 1)
+            || self
+                .children
+                .iter()
+                .flatten()
+                .any(|c| c.record.group == group && session.is_none_or(|s| s == c.session))
+    }
+}
+pub fn ids() -> (u32, u32) {
+    FAMILY.0.borrow().ids(current().tgid).unwrap()
+}
+pub fn background_signal(foreground: u32, number: u32) -> Result<(), u32> {
+    let (group, session) = ids();
+    if session != 1 || group == foreground {
+        return Ok(());
+    }
+    if with_state(|s| s.job_ignored(number)) {
+        return if number == 21 { Err(5) } else { Ok(()) };
+    }
+    // An orphaned process group has no other group in this session
+    // which can put it back in the foreground.
+    let family = FAMILY.0.borrow();
+    let managed = family.children.iter().flatten().any(|c| {
+        !c.record.exited
+            && c.record.group == group
+            && family
+                .ids(c.parent.tid)
+                .is_some_and(|(g, s)| g != group && s == session)
+    });
+    drop(family);
+    if !managed {
+        return Err(5);
+    }
+    terminal_signal(group, number);
+    Err(4)
+}
+pub fn foreground(group: u32) -> Result<(), u32> {
+    if group > i32::MAX as u32 {
+        return Err(22);
+    }
+    let f = FAMILY.0.borrow();
+    if !f.exists(group, None) {
+        return Err(3);
+    }
+    if !f.exists(group, Some(1)) {
+        return Err(1);
+    }
+    Ok(())
+}
+pub fn job(number: u32, a: [u64; 6]) -> Result<u64, u32> {
+    use trames_kernel::lifecycle::job::Change;
+    let caller = current().tgid;
+    let mut f = FAMILY.0.borrow_mut();
+    let pid = a[0] as u32;
+    let change = match number {
+        154 => Change::set_group(caller, pid, a[1] as u32, Some)?,
+        155 | 156 => {
+            let (group, session) = f.ids(if pid == 0 { caller } else { pid }).ok_or(3u32)?;
+            return Ok(if number == 155 { group } else { session } as u64);
+        }
+        157 => Change::set_session(caller),
+        _ => unreachable!(),
+    };
+    let (_, session) = f.ids(change.target).ok_or(3u32)?;
+    let (parent, execed) = f
+        .children
+        .iter()
+        .flatten()
+        .find(|c| c.task.tid == change.target)
+        .map_or((0, false), |c| (c.parent.tid, c.execed));
+    let membership = change.resolve(
+        f.ids(caller).unwrap(),
+        parent,
+        session,
+        execed,
+        Some,
+        |group, session| f.exists(group, session),
+    )?;
+    let child = f
+        .children
+        .iter_mut()
+        .flatten()
+        .find(|c| c.task.tid == change.target)
+        .unwrap();
+    child.record.group = membership.group;
+    child.session = membership.session;
+    Ok(if membership.detach_terminal {
+        membership.session as u64
+    } else {
+        0
+    })
+}
+
+mod send;
+pub(super) use send::stop;
+pub use send::{send, terminal_signal};

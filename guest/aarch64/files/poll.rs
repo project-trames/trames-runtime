@@ -29,6 +29,9 @@ impl Item {
             Object::Stream(0) if eof => 0x10,
             Object::Stream(0) => self.events & 0x41,
             Object::Stream(_) => self.events & 0x104,
+            Object::Node(_) if files.is_tty(&slot.open) => {
+                files.tty.as_ref().unwrap().events(self.events)
+            }
             Object::Node(_) => self.events & 0x145,
             Object::Pipe(end) => {
                 self.watch = Some(end.pipe.clone());
@@ -99,6 +102,9 @@ impl Poll {
         if let Some(mask) = self.mask.take() {
             self.saved = Some(process::poll_mask(mask))
         }
+        if let Some(tty) = &files.tty {
+            tty.unsubscribe(bit);
+        }
         let eof = memory::eof();
         let mut ready = 0;
         for item in &mut self.items {
@@ -109,6 +115,14 @@ impl Poll {
         if ready == 0 && !interrupted && self.deadline.is_none_or(|at| irq::ticks() < at) {
             let mut watched = false;
             for item in &self.items {
+                if item.fd >= 0
+                    && files
+                        .slot(item.fd as u32)
+                        .is_ok_and(|slot| files.is_tty(&slot.open))
+                {
+                    files.tty.as_ref().unwrap().subscribe(bit);
+                    watched = true;
+                }
                 if let Some(pipe) = &item.watch {
                     pipe.borrow_mut().subscribe(bit);
                     watched = true;

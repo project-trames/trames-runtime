@@ -10,6 +10,7 @@ const DIST: usize = 0x8000000;
 const REDIST: usize = 0xa000000;
 const RECALL: u64 = 32;
 const STORE: u64 = 35;
+const TTY: u64 = 36;
 const TIMER: u64 = 27;
 const SGI: u64 = 1;
 
@@ -78,12 +79,18 @@ extern "C" fn init_irq() {
         // provider sends only after both CPUs have entered the guest.
         unsafe {
             if super::exec::enabled() {
-                // SPI 35: edge-triggered storage completion on CPU 0.
-                write(DIST + 0x84, 8);
+                // Edge-triggered SPI 35 (disk) and optional 36 (console).
+                let tty = super::files::interactive();
+                let lines = if tty { 24 } else { 8 };
+                write(DIST + 0x84, lines);
+                if tty {
+                    write(DIST + 0x424, 0x80808080);
+                    ((DIST + 0x6120) as *mut u64).write_volatile(0);
+                }
                 write(DIST + 0x420, 0x80808080);
-                write(DIST + 0xc08, 0x80);
+                write(DIST + 0xc08, if tty { 0x280 } else { 0x80 });
                 ((DIST + 0x6118) as *mut u64).write_volatile(0);
-                write(DIST + 0x104, 8);
+                write(DIST + 0x104, lines);
                 wait_clear(DIST, 1 << 31);
             } else if (0x11f020 as *const u64).read() == 1 {
                 let target = (0x11f030 as *const u64).read();
@@ -338,6 +345,7 @@ fn acknowledge(user: bool) -> Action {
             }
         }
         RECALL => Action::Return,
+        TTY if super::files::interactive() => Action::Return,
         STORE if super::exec::enabled() => Action::Return,
         33 | 34 if id == 33 + smp::cpu() as u64 => Action::Freeze,
         SGI => {
@@ -359,7 +367,16 @@ fn acknowledge(user: bool) -> Action {
     unsafe { asm!("msr ICC_EOIR1_EL1, {}", "isb", in(reg) id, options(nostack)) }
     // No active GIC interrupt, preemption pin or scheduler guard may
     // span an external return. The memory owner rechecks under SPACE.
-    if id == STORE {
+    if id == TTY {
+        super::files::receive();
+        if user {
+            return if super::process::interruptible() {
+                Action::Deliver
+            } else {
+                Action::Slice
+            };
+        }
+    } else if id == STORE {
         if super::schedule::complete_io() && user {
             return Action::Slice;
         }

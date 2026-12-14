@@ -2,8 +2,8 @@
 //! Guest-only endpoint lifetime, wait registration and user copies.
 //! Byte queue, capacity, readiness and peer counts use the common pipe.
 use super::{
-    poll::Poll,
-    vectors::{Buffers, MAX},
+    vectors::Buffers,
+    wait::{Io, Source},
     *,
 };
 use crate::schedule;
@@ -157,127 +157,18 @@ impl Files {
         self.table.publish(ticket, ends);
         Ok(0)
     }
-
-    pub(super) fn begin(&self, n: u32, a: [u64; 6]) -> Option<Result<Call, u32>> {
-        if n == 73 {
-            return Some(Poll::new(a).map(Call::Poll));
-        }
-        if !matches!(n, 63..=66 | 71) {
-            return None;
-        }
-        let open = &self.table.get(&(a[0] as u32))?.open;
-        let Object::Pipe(end) = &open.object else {
-            return None;
-        };
-        if end.reader != matches!(n, 63 | 65) {
-            return Some(Err(9));
-        }
-        let source = if n == 71 {
-            Send::new(self, a).map(Source::File)
-        } else {
-            Buffers::import(n == 65 || n == 66, a[1], a[2]).map(Source::User)
-        };
-        Some(source.map(|source| {
-            Call::Io(Io {
-                open: open.clone(),
-                source,
-                done: 0,
-            })
-        }))
-    }
-
-    pub(super) fn drive(&mut self, mut call: Call) -> Outcome {
-        let slot = schedule::slot();
-        let bit = 1u16 << slot;
-        let result = match &mut call {
-            Call::Io(io) => io.progress(&self.root, bit),
-            Call::Poll(poll) => poll.progress(self, bit),
-        };
-        if let Some(result) = result {
-            return Outcome::Ready(result);
-        }
-        assert!(self.waiting[slot].replace(call).is_none());
-        schedule::park_files();
-        Outcome::Blocked
-    }
-}
-
-pub(super) enum Call {
-    Io(Io),
-    Poll(Poll),
-}
-pub(super) struct Io {
-    open: Rc<Description>,
-    source: Source,
-    done: usize,
-}
-enum Source {
-    User(Buffers),
-    File(Send),
-}
-
-struct Send {
-    input: Rc<Description>,
-    id: usize,
-    offset: u64,
-    position: u64,
-    count: usize,
-}
-impl Send {
-    fn new(files: &Files, a: [u64; 6]) -> Result<Self, u32> {
-        let input = files.slot(a[1] as u32)?.open.clone();
-        if input.flags.get() & (O_PATH | 1) != 0 {
-            return Err(9);
-        }
-        let Object::Node(id) = input.object else {
-            return Err(22);
-        };
-        if files.root.node(id).kind() != FILE {
-            return Err(22);
-        }
-        let position = if a[2] == 0 {
-            input.pos.borrow().value
-        } else {
-            let mut bytes = [0; 8];
-            memory::read(a[2], &mut bytes)?;
-            u64::from_le_bytes(bytes)
-        };
-        if position > i64::MAX as u64 {
-            return Err(22);
-        }
-        Ok(Self {
-            input,
-            id,
-            position,
-            offset: a[2],
-            count: (a[3] as usize).min(MAX),
-        })
-    }
-    fn progress(&self, root: &Root, data: &mut PipeData) -> ResultCode {
-        let pos = self.position;
-        let bytes = root.data(self.id).get(pos as usize..).unwrap_or_default();
-        let n = bytes.len().min(self.count);
-        if n == 0 {
-            return Ok(0);
-        }
-        let count = data.write(&bytes[..n]).map_err(|e| e.0)? as u64;
-        if self.offset == 0 {
-            self.input.pos.borrow_mut().value = pos + count
-        } else {
-            memory::store(self.offset, &(pos + count).to_le_bytes())?
-        }
-        Ok(count)
-    }
 }
 
 impl Io {
-    fn progress(&mut self, root: &Root, bit: u16) -> Option<ResultCode> {
+    pub(super) fn pipe_progress(&mut self, root: &Root, bit: u16) -> Option<ResultCode> {
         let end = self.open.end();
         let mut pipe = end.pipe.borrow_mut();
         let data = &mut pipe.data;
         let before = data.buffered();
         let result = match &mut self.source {
-            Source::File(send) => send.progress(root, data),
+            Source::File(send) => send.progress(root, |bytes| {
+                data.write(bytes).map(|n| n as u64).map_err(|e| e.0)
+            }),
             Source::User(buffers) => transfer(data, buffers, !end.reader, &mut self.done),
         };
         if before != data.buffered() {
@@ -344,29 +235,4 @@ fn transfer(
         }
     }
     Ok(*done as u64)
-}
-
-// Called after the task's address space has been restored. Losing a
-// readiness race just parks the same continuation, with its cursor intact.
-pub fn resume(frame: &mut crate::Frame) -> bool {
-    let mut owner = FILES.0.borrow_mut();
-    let files = owner.as_mut().unwrap();
-    let Some(call) = files.waiting[schedule::slot()].take() else {
-        return true;
-    };
-    let restart = matches!(&call, Call::Io(_));
-    match files.drive(call) {
-        Outcome::Ready(r) => {
-            if restart && r == Err(4) && process::restart() {
-                // No transferred bytes. Signal delivery saves the SVC
-                // address and original arguments for SA_RESTART.
-                frame.pc -= 4;
-            } else {
-                frame.x[0] = r.unwrap_or_else(|e| 0u64.wrapping_sub(e.into()));
-            }
-            true
-        }
-        Outcome::Blocked => false,
-        _ => unreachable!(),
-    }
 }

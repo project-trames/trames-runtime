@@ -1,23 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Single-vCPU SIGCHLD and SIGPIPE delivery. Only the coalesced notice and old
-//! suspend mask survive a park. Signal frames live on user stacks.
+//! Single-vCPU signal inboxes. Frames live on user stacks, never on the
+//! scheduling stack. All dequeue and disposition changes happen in EL1.
 use super::*;
 use crate::{schedule::Vectors, Frame};
 use trames_execution::Aarch64State;
 use trames_kernel::{
-    signal::{aarch64::Restore, Info, Sighand, SignalFrame, Wait},
+    signal::{
+        aarch64::Restore, discard_opposing, disposition, Disposition, Info, PendingQueue, Sighand,
+        SignalFrame, Wait,
+    },
     sync::guest::Gate,
 };
 
-const PIPE: u64 = 1 << 12;
 const CHLD: u64 = 1 << 16;
 type Table = Gate<Active, ActionTable>;
 
 #[derive(Default)]
 pub(super) struct Signals {
     actions: Option<Sighand<Table>>,
-    pending: Option<Info>,
-    pipe: Option<Info>,
+    queue: PendingQueue<()>,
     suspended: Option<u64>,
     depth: u32,
 }
@@ -45,21 +46,38 @@ impl Signals {
     }
     pub(super) fn action(&mut self, signal: usize, next: Option<Action>) -> Action {
         let prev = self.table().exchange(signal, next, |_| {});
-        if signal == 13 && next.is_some_and(|a| a.handler == 1) {
-            self.pipe = None
-        }
-        if signal == 17 && next.is_some_and(|a| a.handler <= 1) {
-            self.pending = None
+        if next.is_some_and(|a| disposition(signal as u32, a) == Disposition::Ignore) {
+            self.queue.discard(signal as u32);
         }
         prev
     }
     pub(super) fn unblock(&mut self, mask: u64) {
-        if mask & CHLD == 0 && self.pending.is_some() && self.table().get(17).handler <= 1 {
-            self.pending = None;
+        let mut bits = self.pending() & !mask;
+        while bits != 0 {
+            let number = bits.trailing_zeros() + 1;
+            if disposition(number, self.table().get(number as usize)) == Disposition::Ignore {
+                self.queue.discard(number);
+            }
+            bits &= bits - 1;
         }
     }
     pub(super) fn pending(&self) -> u64 {
-        u64::from(self.pending.is_some()) * CHLD | u64::from(self.pipe.is_some()) * PIPE
+        self.queue.bits()
+    }
+    fn next(&self, mask: u64) -> Option<u32> {
+        let mut ready = self.pending() & !mask;
+        if ready & (1 << 8) != 0 {
+            return Some(9);
+        }
+        while let Some(sig) = self.queue.next(ready) {
+            if disposition(sig, self.actions.as_ref().unwrap().get(sig as usize))
+                != Disposition::Ignore
+            {
+                return Some(sig);
+            }
+            ready &= !(1 << (sig - 1));
+        }
+        None
     }
 }
 
@@ -67,18 +85,25 @@ pub fn broken_pipe() {
     let sender = schedule::current().tgid;
     let uid = super::ids()[0];
     schedule::with_state(|task| {
-        if task.signals.table().get(13).handler != 1 {
-            task.signals.pipe.get_or_insert(Info {
+        task.enqueue(
+            13,
+            Info {
                 sender,
                 uid,
                 ..Default::default()
-            });
-        }
-    })
+            },
+        )
+        .unwrap()
+    });
 }
 
 pub fn restart() -> bool {
-    schedule::with_state(|task| task.signals.table().get(17).flags & 0x10000000 != 0)
+    schedule::with_state(|task| {
+        task.signals.next(task.mask).is_some_and(|sig| {
+            let action = task.signals.table().get(sig as usize);
+            action.flags & 0x10000000 != 0 || disposition(sig, action) == Disposition::Stop
+        })
+    })
 }
 
 pub fn interruptible() -> bool {
@@ -92,31 +117,57 @@ pub fn restore_on_return(mask: u64) {
 }
 
 impl State {
-    pub fn notice(&mut self, sender: u32, uid: u32, status: u8, failure: bool) -> (bool, bool) {
-        let action = self.signals.table().get(17);
-        if action.handler > 1 || self.mask & CHLD != 0 && action.handler != 1 {
-            self.signals.pending.get_or_insert(Info {
-                sender,
-                uid,
-                status: status.into(),
-                code: if failure { 2 } else { 1 },
-                ..Default::default()
-            });
-        }
+    pub fn sender(&mut self) -> (u32, u32, bool) {
+        let id = self.ids.get_or_insert_with(Default::default);
         (
-            action.auto_reap(),
-            self.signals.suspended.is_some() && self.ready(),
+            id.uid,
+            id.euid,
+            id.has_cap(trames_kernel::credentials::capabilities::KILL),
         )
     }
+    pub fn accepts(&self, uid: u32, euid: u32) -> bool {
+        let (real, saved) = self.ids.as_ref().map_or((0, 0), |id| (id.uid, id.suid));
+        [uid, euid].iter().any(|id| *id == real || *id == saved)
+    }
+    pub fn job_ignored(&mut self, number: u32) -> bool {
+        self.blocked(number) || self.signals.table().get(number as usize).handler == 1
+    }
+    pub fn blocked(&self, number: u32) -> bool {
+        self.mask & (1 << (number - 1)) != 0
+    }
+    pub fn enqueue(&mut self, number: u32, info: Info) -> Result<bool, u32> {
+        let action = self.signals.table().get(number as usize);
+        discard_opposing(number, |n| self.signals.queue.discard(n));
+        if disposition(number, action) != Disposition::Ignore
+            || self.blocked(number) && action.handler != 1
+        {
+            // Bound realtime FIFO storage in the resident boot heap.
+            if number >= 32 && self.signals.queue.values().take(16).count() == 16 {
+                return Err(11);
+            }
+            self.signals.queue.push(number, info)?;
+        }
+        Ok(self.ready())
+    }
+    pub fn notice(&mut self, sender: u32, uid: u32, status: u8, code: i32) -> (bool, bool) {
+        let action = self.signals.table().get(17);
+        if action.child_notice(code) && (action.handler > 1 || self.mask & CHLD != 0) {
+            self.enqueue(
+                17,
+                Info {
+                    sender,
+                    uid,
+                    status: status.into(),
+                    code,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        (action.auto_reap(), self.ready())
+    }
     pub fn ready(&self) -> bool {
-        let ready = self.signals.pending() & !self.mask;
-        ready & PIPE != 0
-            || ready & CHLD != 0
-                && self
-                    .signals
-                    .actions
-                    .as_ref()
-                    .is_some_and(|a| a.get(17).handler > 1)
+        self.signals.next(self.mask).is_some()
     }
 }
 
@@ -182,19 +233,22 @@ fn transfer(frame: &mut Frame, image: *mut Vectors, restore: bool) -> Result<(),
     }
     let selected = schedule::with_state(|task| {
         let s = &mut task.signals;
-        let (number, info) = if signal.mask & PIPE == 0 && s.pipe.is_some() {
-            (13, s.pipe.take()?)
-        } else if signal.mask & CHLD == 0 {
-            (17, s.pending.take()?)
-        } else {
-            return None;
-        };
+        let number = s.next(signal.mask)?;
+        let info = *s.queue.remove(&number)?;
         Some((number, info, s.suspended.take()))
     });
+    let mut stop = None;
     if let Some((number, info, suspended)) = selected {
         let action = signal.actions.get(number as usize);
-        if number == 13 && action.handler == 0 {
-            return Err(13);
+        match disposition(number, action) {
+            Disposition::Terminate => return Err(number as u8),
+            Disposition::Stop => {
+                stop = Some(number as u8);
+                if let Some(previous) = suspended {
+                    signal.mask = previous;
+                }
+            }
+            _ => {}
         }
         if action.handler > 1 {
             let mut encoded = signal
@@ -225,5 +279,5 @@ fn transfer(frame: &mut Frame, image: *mut Vectors, restore: bool) -> Result<(),
         fpsr: state.fpsr.into(),
     }
     .apply(image);
-    Ok(())
+    stop.map_or(Ok(()), Err)
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Finite boot streams. No external descriptor or terminal owner yet.
+//! Finite boot streams. Interactive launches use files::tty instead.
 use super::*;
 
 // A bounded, preloaded byte stream. The cursor and destination page

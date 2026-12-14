@@ -465,34 +465,67 @@ impl Terminal {
         }
         signals
     }
-    pub fn read(&mut self, count: usize) -> Result<Vec<u8>, Errno> {
+    /// Buffered records including empty EOFs, excluding the editing line.
+    pub fn queued_input(&self) -> usize {
+        self.queued_charge
+    }
+    fn read_count(&self, count: usize) -> Result<usize, Errno> {
         if count == 0 {
-            return Ok(Vec::new());
+            return Ok(0);
         }
         if self.lflag() & 2 == 0 && !self.eof {
             let minimum = self.attributes[23] as usize;
             if minimum == 0 && self.packets.is_empty() {
-                return Ok(Vec::new());
+                return Ok(0);
             }
             if self.available() < minimum.min(count) {
                 return Err(Errno(11));
             }
         }
+        match self.packets.front() {
+            Some(p) => Ok(count.min(p.len())),
+            None if self.eof => Ok(0),
+            None => Err(Errno(11)),
+        }
+    }
+    /// Copy a single record prefix. A failed user copy must not consume
+    /// the unread suffix. Pass a successful zero-byte VEOF to consume_input.
+    pub fn peek_input(&self, out: &mut [u8]) -> Result<usize, Errno> {
+        let take = self.read_count(out.len())?;
+        if take != 0 {
+            let (a, b) = self.packets.front().unwrap().as_slices();
+            let n = take.min(a.len());
+            out[..n].copy_from_slice(&a[..n]);
+            out[n..take].copy_from_slice(&b[..take - n]);
+        }
+        Ok(take)
+    }
+    pub fn consume_input(&mut self, take: usize) {
         let Some(p) = self.packets.front_mut() else {
-            return if self.eof {
-                Ok(Vec::new())
-            } else {
-                Err(Errno(11))
-            };
+            return;
         };
-        let take = count.min(p.len());
+        if take == 0 && !p.is_empty() {
+            return;
+        }
+        p.drain(..take);
         self.input_space_epoch = self.input_space_epoch.wrapping_add(1);
-        let bytes = p.drain(..take).collect();
         self.empty_eofs -= usize::from(take == 0);
         self.queued_charge -= take.max(1);
         if p.is_empty() {
             self.packets.pop_front();
         }
+    }
+    pub fn read(&mut self, count: usize) -> Result<Vec<u8>, Errno> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let take = self.read_count(count)?;
+        let bytes = self
+            .packets
+            .front()
+            .map(|p| p.iter().take(take).copied().collect())
+            .unwrap_or_default();
+        self.consume_input(take);
         Ok(bytes)
     }
     fn output_char<'a>(
@@ -563,6 +596,24 @@ fn baud_rate(flags: u32, custom: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn peek_commits_only_a_copied_prefix_and_preserves_empty_eof() {
+        let mut t = Terminal::default();
+        t.input(b"abcd\n\x04z\n");
+        let mut out = [0; 8];
+        assert_eq!(t.peek_input(&mut out), Ok(5));
+        t.consume_input(2);
+        assert_eq!(t.peek_input(&mut out), Ok(3));
+        assert_eq!(&out[..3], b"cd\n");
+        t.consume_input(3);
+        assert_eq!(t.queued_input(), 3);
+        assert_eq!(t.read(0).unwrap(), b"");
+        assert_eq!(t.peek_input(&mut out), Ok(0));
+        t.consume_input(0);
+        assert_eq!(t.read(8).unwrap(), b"z\n");
+        assert_eq!(t.queued_input(), 0);
+    }
+
     #[test]
     fn canonical_lines_erase_eof_and_control_signals() {
         let mut t = Terminal::default();

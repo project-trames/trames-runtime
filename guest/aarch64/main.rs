@@ -81,9 +81,10 @@ extern "C" fn load_user() -> exec::Start {
     if exec::enabled() {
         let (start, heap, volume) = exec::load::<Aarch64Abi>(memory::install, process::access);
         let mut volume = volume;
+        let tty = files::interactive().then(|| volume.add_tty().unwrap_or_else(|| finish(0xe01d)));
         // SAFETY: sole boot owner, once, before entering the first task.
         unsafe { volume.attach() }.unwrap_or_else(|| finish(0xe01c));
-        files::mount(volume);
+        files::mount(volume, tty);
         memory::init_program(heap);
         return start;
     }
@@ -135,8 +136,10 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
     let args = entry.args;
     let result = match number {
         172 | 178 => Ok(u64::from(schedule::current().query(number).unwrap())),
+        154..=157 if exec::enabled() => schedule::family::job(number, args),
         173 => Ok(schedule::family::parent()),
         144 | 146 | 174..=177 => process::credential(number, args[0]),
+        129..=131 | 138 | 240 if exec::enabled() => schedule::family::send(number, args),
         133 if exec::enabled() => match process::suspend(args) {
             Ok(ready) => {
                 frame.x[0] = (-4i64) as u64;
@@ -259,12 +262,24 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
             p.write_volatile(p.read_volatile() | (1 << (n % 64)));
         }
     }
+    // A background terminal operation can itself raise SIGTTIN/TTOU
+    // before parking. Leave the original arguments intact for retry.
+    if result == Err(4)
+        && matches!(number, 29 | 63..=66 | 71)
+        && exec::enabled()
+        && process::restart()
+    {
+        frame.pc -= 4;
+        return Action::Deliver;
+    }
     frame.set_x(
         0,
         result.unwrap_or_else(|e| 0u64.wrapping_sub(u64::from(e))),
     );
     if exec::enabled()
-        && (number == 135 || matches!(number, 64 | 66 | 71 | 73) && process::interruptible())
+        && (number == 135
+            || matches!(number,29 | 63..=66 | 71 | 73 | 129..=131 | 138 | 240)
+                && process::interruptible())
     {
         Action::Deliver
     } else {

@@ -133,6 +133,7 @@ unsafe extern "C" {
 }
 
 struct Slot {
+    remaining: Option<u64>,
     bank: usize,
     state: Option<super::process::State>,
     addresses: Option<ThreadAddresses>,
@@ -146,6 +147,7 @@ struct OwnedSlot(RefCell<Slot>);
 unsafe impl Sync for OwnedSlot {}
 static SLOTS: [OwnedSlot; TASKS] = [const {
     OwnedSlot(RefCell::new(Slot {
+        remaining: None,
         bank: 0,
         state: None,
         addresses: None,
@@ -649,6 +651,17 @@ fn signals(frame: &mut Frame, image: *mut Vectors, mut restore: bool) {
         let Err(signal) = super::process::boundary(frame, image, restore) else {
             return;
         };
+        if matches!(signal, 19..=22) {
+            if memory::bank() == 0 {
+                return;
+            }
+            irq::stop();
+            family::stop(signal);
+            let saved = save(active(), *frame, image);
+            select(Some(Departure::Park(saved)), false, frame, image);
+            restore = false;
+            continue;
+        }
         // Default fatal action or invalid user signal frame. Retire
         // just the issuing process, publishing its signal to the parent.
         if memory::bank() == 0 {
@@ -789,6 +802,7 @@ fn select(
         if !run.finished
             && run.retiring == 0
             && run.io.owner.is_none()
+            && !(super::exec::enabled() && super::files::listening())
             && run.alarms.iter().all(Option::is_none)
             && !q
                 .state
@@ -840,7 +854,27 @@ fn restore_task(
     // uninitialized buffer, so do not form a reference before this store.
     ACTIVE[smp::cpu()].0.set(task);
     if super::exec::enabled() {
-        family::restore(task, slot.bank, &mut next)
+        let bank = slot.bank;
+        let remaining = slot.remaining.take();
+        drop(slot);
+        family::restore(task, bank, &mut next);
+        if let Some(ticks) = remaining {
+            let addr = match next.x[8] as u32 {
+                101 => next.x[1],
+                115 if next.x[1] & 1 == 0 => next.x[3],
+                _ => 0,
+            };
+            if addr != 0 {
+                let hz = irq::hz();
+                let mut bytes = [0; 16];
+                bytes[..8].copy_from_slice(&(ticks / hz).to_le_bytes());
+                bytes[8..].copy_from_slice(&((ticks % hz) * 1_000_000_000 / hz).to_le_bytes());
+                if memory::store(addr, &bytes).is_err() {
+                    next.x[0] = (-14i64) as u64;
+                }
+            }
+        }
+        slot = SLOTS[task.slot].0.borrow_mut();
     }
     unsafe { frame.write(next) }
     if source != usize::MAX && source != smp::cpu() {
