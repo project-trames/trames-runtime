@@ -22,7 +22,7 @@ _start:
     syscall
     mov fs:[0], rax
     cmp eax, 1
-    jne 1f
+    jne fail
     cmp qword ptr [rsp], 1
     jne fail
     mov rax, [rsp + 8]
@@ -49,7 +49,53 @@ _start:
     jne fail
     mov qword ptr [rip + zeroed], 1
     call timings
-1:
+    // Invalid flags and invalid TLS cannot publish a task or consume a TID.
+    mov edi, 0x10000
+    mov esi, 0x1d0000
+    xor edx, edx
+    xor r10d, r10d
+    mov r8, -1
+    mov eax, 56
+    syscall
+    cmp rax, -22
+    jne fail
+    mov edi, 0x90f00
+    mov eax, 56
+    syscall
+    cmp rax, -1
+    jne fail
+    mov r8d, 0x1c0000
+    mov r12d, 0x5a5a
+    movq xmm13, r12
+    mov eax, 56
+    syscall
+    test rax, rax
+    jz child
+    cmp eax, 2
+    jne fail
+    pxor xmm13, xmm13
+    // The only peer slot is occupied. This rejected call must not replace it.
+    mov eax, 56
+    syscall
+    cmp rax, -11
+    jne fail
+    jmp active
+child:
+    cmp rsp, rsi
+    jne fail
+    cmp r12d, 0x5a5a
+    jne fail
+    movq rax, xmm13
+    cmp rax, r12
+    jne fail
+    cmp qword ptr fs:[0], 0
+    jne fail
+    mov eax, 186
+    syscall
+    cmp eax, 2
+    jne fail
+    mov fs:[0], rax
+active:
     mov rbp, rsp
     mov rbx, 0x123456789abcdef0
     fninit

@@ -2,11 +2,7 @@
 //! Boot the supplied static ELF. The boot protocol supplies immutable file
 //! bytes and a private, writable, NX window, never user PTEs for the image.
 use crate::finish;
-use core::{
-    arch::asm,
-    ptr, slice,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
-};
+use core::{arch::asm, ptr, slice};
 use trames_execution::{
     elf::{Header, PAGE_SIZE, PH_SIZE},
     X86_64Abi,
@@ -17,7 +13,6 @@ const END: u64 = 0x190000;
 const PAGES: usize = ((END - BASE) / PAGE_SIZE) as usize;
 const NX: u64 = 1 << 63;
 pub const SP: u64 = 0x1eff00;
-pub static ENTRY: AtomicU64 = AtomicU64::new(0);
 
 #[no_mangle]
 extern "C" fn load_user() -> u64 {
@@ -108,6 +103,5 @@ extern "C" fn load_user() -> u64 {
             asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags));
         }
     }
-    ENTRY.store(layout.entry, Relaxed);
     layout.entry
 }

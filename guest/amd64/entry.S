@@ -221,6 +221,11 @@ syscall_entry:
     // The null probe pays the same entry and FP policy, with no Rust call.
     cmp dword ptr [rdi + 14*8], 0x7fff0000
     je 1f
+.if kernel_simd
+    mov rsi, rsp
+.else
+    xor esi, esi
+.endif
     call dispatch
     cmp byte ptr [rip + timer_due], 0
     je 2f
@@ -259,6 +264,10 @@ page_entry:
     iretq
 
 .if !kernel_simd
+.global snapshot_fp
+snapshot_fp:
+    fxsave64 [rdi]
+    ret
 .global switch_fp
 switch_fp:
     fxsave64 [rdi]

@@ -78,7 +78,10 @@ extern "C" fn preempt() -> Action {
 }
 
 #[no_mangle]
-extern "C" fn dispatch(frame: &mut Frame) -> Action {
+extern "C" fn dispatch(
+    frame: &mut Frame,
+    image: *const core::mem::MaybeUninit<trames_execution::X86_64FpState>,
+) -> Action {
     // The fixture contains only unprefixed SYSCALL instructions.
     let entry = SyscallEntry::<X86_64Abi>::new(
         frame.rax,
@@ -133,6 +136,8 @@ extern "C" fn dispatch(frame: &mut Frame) -> Action {
             frame.rax = 0;
             return Action::Yield;
         }
+        56 => schedule::clone_thread(entry, frame, image)
+            .unwrap_or_else(|n| 0u64.wrapping_sub(u64::from(n))),
         202 => {
             let resident = *PAGE.try_lock(&PREEMPT, 0).unwrap() == Residency::RESIDENT;
             if resident {
