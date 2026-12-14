@@ -328,6 +328,8 @@
 
 **第二百零五批进度**见 [AArch64 Guest 身份权限与 Debian D-Bus 通信](../validation/common-kernel-guest-arm-dbus-20261214.md)。M6 单 vCPU 动态入口复用通用内核的身份、附加组、能力位及相关 prctl 操作。Debian 原版 dbus-daemon 和两个客户端在两种 UNIX 地址上完成认证和方法调用。诊断运行还会触发 5 个不同的未实现调用，严格验收尚未通过。下一步按模块处理描述符范围关闭和分离、文件系统信息与权限、inotify、pidfd 及描述符容量。
 
+**第二百零六批进度**见 [AArch64 Guest 描述符表分离和范围关闭](../validation/common-kernel-guest-arm-descriptors-20261214.md)。M6 单 vCPU 动态入口已支持 close_range 的关闭、标记、分离和组合操作。异步打开按发起任务提交。Debian 私有总线每次运行比上一批减少 63 次 Guest 系统调用。严格验收仍缺 statfs、fchmodat、inotify、pidfd 和更高的描述符容量。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
