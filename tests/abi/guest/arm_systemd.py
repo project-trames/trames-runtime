@@ -91,13 +91,21 @@ def native(root):
     return version
 
 
-def launch(runner, folder, ram, pid1=False):
+def launch(runner, folder, ram, pid1=False, console=False):
     path = folder / 'launch.ram'
     path.write_bytes(ram)
-    proc = subprocess.run([runner, path, '--store', folder / 'disk', '8388608'],
+    # The tty runner streams the guest console to stdout and writes its
+    # machine report to stderr. Piped EOF keeps the automated watchdog.
+    mode = '--tty-store' if console else '--store'
+    proc = subprocess.run([runner, path, mode, folder / 'disk', '8388608'],
+                          input=b'' if console else None,
                           capture_output=True, timeout=8,
                           env={**os.environ, 'TRAMES_GUEST_TIMEOUT_REPORT': '1'})
-    if proc.returncode == 128 + signal.SIGALRM and len(proc.stderr) == 4160:
+    if console:
+        print(proc.stdout.decode(errors='replace'), end='', flush=True)
+        if proc.returncode == -signal.SIGALRM:
+            raise TimeoutError('Guest console watchdog')
+    elif proc.returncode == 128 + signal.SIGALRM and len(proc.stderr) == 4160:
         report = proc.stderr
         missing = [i for i in range(512) if report[i // 8] & (1 << (i % 8))]
         n = min(4092, struct.unpack_from('<I', report, 64)[0])
@@ -105,7 +113,7 @@ def launch(runner, folder, ram, pid1=False):
         raise TimeoutError(f'Guest watchdog, ENOSYS {missing}\n{text}')
     if proc.returncode:
         raise ValueError((proc.returncode, proc.stderr[:512]))
-    out = proc.stdout.decode()
+    out = (proc.stderr if console else proc.stdout).decode()
     if pid1:
         print(out, flush=True)
     status, calls, faults, stack, ns = [int(v, 0) for v in
@@ -120,7 +128,9 @@ def launch(runner, folder, ram, pid1=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', action='store_true')
-    parser.add_argument('--pid1', action='store_true', help='diagnose the early manager boot separately')
+    boot = parser.add_mutually_exclusive_group()
+    boot.add_argument('--pid1-console', action='store_true', help='boot PID 1 with a piped guest console')
+    boot.add_argument('--pid1', action='store_true', help='diagnose the early manager boot separately')
     parser.add_argument('runner', type=Path)
     parser.add_argument('root', type=Path)
     parser.add_argument('images', nargs='+', type=Path)
@@ -132,10 +142,11 @@ def main():
     print('archive', len(archive), flush=True)
     for image in args.images:
         print(image, flush=True)
-        if args.pid1:
+        if args.pid1 or args.pid1_console:
             argv = ['/' + INIT, '--system', '--unit=trames.service', '--log-level=debug']
             with tempfile.TemporaryDirectory() as tmp:
-                launch(args.runner, Path(tmp), bundle(image, archive, argv, b'', ENVIRONMENT), True)
+                ram = bundle(image, archive, argv, b'', ENVIRONMENT)
+                launch(args.runner, Path(tmp), ram, pid1=True, console=args.pid1_console)
             continue
         for name, argv, expected in CASES:
             with tempfile.TemporaryDirectory() as tmp:

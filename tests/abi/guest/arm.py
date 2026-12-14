@@ -13,6 +13,8 @@ from check import inspect_code, inspect_elf, kernel_inputs
 
 PAGE = 4096
 STACK_GUARD = 0xef000
+# Private EL1 constants between the immutable boot input and the user image.
+RODATA, USER_BASE = 0x170000, 0x180000
 # Private EL1 zero segment between the resident arena and EL0 sigreturn.
 BSS, BSS_END = 0x1b0000, 0x1d0000
 PXN = 1 << 53
@@ -48,9 +50,9 @@ def pack(kernel, user):
     for stack in (STACK_GUARD + PAGE, 0x102000):
         pages(stack, stack + 65536, RW)
         ram[stack:stack + 65536] = b'\xa5' * 65536
-    pages(0x11f000, 0x170000, RW | 128)
-    pages(0x180000, 0x190000, RW)
-    ram[0x180000:0x190000] = b'\xcc' * 65536
+    pages(0x11f000, RODATA, RW | 128)
+    pages(USER_BASE, 0x190000, RW)
+    ram[USER_BASE:0x190000] = b'\xcc' * 65536
     # Resident boot arena payload in guest/common/arena.rs. EL1 RW, XN.
     pages(0x190000, BSS, RW)
     pages(0x1e0000, 0x1f0000, RW | 64)
@@ -64,20 +66,27 @@ def pack(kernel, user):
     stride, count = struct.unpack_from('<HH', data, 54)
     if entry != 0x10000:
         raise ValueError('unexpected boot address')
-    zero = False
+    constants = zero = False
     for i in range(count):
         kind, flags, off, va, _, size, mem = struct.unpack_from('<IIQQQQQ', data, ph + i * stride)
         if kind != 1 or not mem:
             continue
-        if va == BSS:
+        if va == RODATA:
+            if (constants or flags != 4 or size != mem or off + size > len(data)
+                    or va + mem > USER_BASE):
+                raise ValueError('unexpected EL1 constants segment')
+            constants = True
+        elif va == BSS:
             if zero or size or flags != 6 or va + mem > BSS_END:
                 raise ValueError('unexpected EL1 zero segment')
             zero = True
         elif not (0x10000 <= va < va + mem <= STACK_GUARD and size <= mem and
-                  off + size <= len(data) and flags in (4, 5, 6)):
+                  off + size <= len(data) and flags in (5, 6)):
             raise ValueError('unexpected kernel segment')
         pages(va & -PAGE, va + mem, {4: RW | 128, 5: UXN | 0x783, 6: RW}[flags])
         ram[va:va + size] = data[off:off + size]
+    if not constants:
+        raise ValueError('missing EL1 constants segment')
     if not zero:
         raise ValueError('missing EL1 zero segment')
     return ram
@@ -103,8 +112,10 @@ def build(simd, negative, clobber, pause):
     src = Path('guest/aarch64')
     kernel = directory / 'guest-kernel'
     subprocess.run([*args, '-Cno-redzone=yes', f'-Clink-arg=--defsym=arm_stack_guard={STACK_GUARD}',
+                    f'-Clink-arg=--defsym=arm_rodata={RODATA}',
+                    f'-Clink-arg=--defsym=arm_rodata_end={USER_BASE}',
                     f'-Clink-arg=--defsym=arm_bss={BSS}', f'-Clink-arg=--defsym=arm_bss_end={BSS_END}',
-                    '-Clink-arg=-Tguest/common/kernel.ld',
+                    '-Clink-arg=-Tguest/aarch64/kernel.ld',
                     src / 'main.rs', '-o', kernel], check=True)
     inspect_elf(kernel, 'aarch64')
     inspect_code(kernel, 'aarch64', guest=True, simd=simd)

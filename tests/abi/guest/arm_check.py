@@ -21,6 +21,9 @@ DENIED = {
     7: (0x24, 15, 0x1b0000),  # EL1 zero segment read
     8: (0x24, 15, 0x1b0000),  # EL1 zero segment write
     9: (0x24, 7, 0xef000),    # first EL1 stack guard
+    10: (0x24, 15, 0x170000),  # EL1 constants read
+    11: (0x24, 15, 0x170000),  # EL1 constants write
+    12: (0x20, 15, 0x170000),  # EL1 constants execute
 }
 
 
@@ -52,8 +55,8 @@ def run(runner, image, selector=0, negative=False):
                 for offset in (1, 2)]
     elif selector:
         if (code != 0xbad2 or (esr >> 26, esr & 63, far) != DENIED[selector]
-                or bool(esr & 64) != (selector in (5, 8)) or output
-                or not (pc == far if selector == 4 else 0x180000 <= pc < 0x181000)):
+                or bool(esr & 64) != (selector in (5, 8, 11)) or output
+                or not (pc == far if selector in (4, 12) else 0x180000 <= pc < 0x181000)):
             raise ValueError(f'bad denial {selector}: {out}')
     elif (code, count, faults, output, esr, pc, far) != (0x4d350025, calls + 11, 7, MESSAGE, 0, 0, 0):
         raise ValueError(f'bad user result: {out}')
