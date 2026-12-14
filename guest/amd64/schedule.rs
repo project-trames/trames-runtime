@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Two threads of one address space, one CPU. A scheduling decision is
 //! consumed only after dispatch returns and its stack has unwound.
-use super::{arena, console, finish, futex, FpImage, Frame, PREEMPT};
+use super::{console, finish, futex, FpImage, Frame, PREEMPT};
 use core::{
     arch::asm,
     mem::MaybeUninit,
@@ -177,8 +177,8 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut MaybeU
         }
         None if action == Action::Exit => {
             assert!(console::probe_complete());
-            assert!(futex::idle() && !arena::UNDER_GATE.load(Relaxed) && arena::remaining() != 0);
-            finish(0x4d340001)
+            assert!(futex::idle());
+            super::shutdown(0x4d340001)
         }
         None if action == Action::Park => finish(0xbad6),
         None => return,

@@ -86,6 +86,7 @@ check_all:
 
     // Warm one round trip. Start and stop with the parent running and
     // the counter even. Neither participant spins if the peer is late.
+    mov r13d, [rip + limit]
     mov edi, 0x310f00
     lea rsi, [rip + stack_top]
     lea rdx, [rip + child_tid]
@@ -116,7 +117,7 @@ mine:
     jne check_end
     begin
 check_end:
-    cmp r12d, 66
+    cmp r12d, r13d
     jne post
     record
 post:
@@ -129,7 +130,8 @@ post:
     cmp rax, 1
     ja fail
     add r12d, 2
-    cmp r12d, 68
+    lea eax, [r13 + 2]
+    cmp r12d, eax
     jb wait_turn
     je join
     xor edi, edi
@@ -150,7 +152,8 @@ join:
     je join
     jmp fail
 done:
-    cmp dword ptr [rip + turn], 68
+    lea eax, [r13 + 2]
+    cmp [rip + turn], eax
     jne fail
     mov edi, 1
     lea rsi, [rip + samples]
@@ -203,6 +206,8 @@ finish:
     .ascii "M4memory"
 scenario:
     .long 0
+limit:
+    .long 66
 .bss
 .balign 16
 turn:

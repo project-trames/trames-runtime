@@ -39,6 +39,9 @@ static void report(void *ram, struct stamp start, struct stamp end) {
         const unsigned char *console = (const unsigned char *)ram + 0x6000;
         uint32_t n = *(const uint32_t *)console;
         if (n > 4092) { puts("invalid console length"); return; }
+        const uint64_t *heap = (const uint64_t *)ram + 0xa000 / 8;
+        printf("HEAP %llu %llu %llu\n", (unsigned long long)heap[0],
+               (unsigned long long)heap[1], (unsigned long long)heap[2]);
         printf("CLOCK %.0f %llu\n", (end.wall - start.wall) * 1e9,
                (unsigned long long)(end.tsc - start.tsc));
         if (((const uint64_t *)ram)[0x11f020 / 8] == 1) {

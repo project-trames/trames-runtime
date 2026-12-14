@@ -179,3 +179,8 @@ pub fn idle() -> bool {
         .as_ref()
         .is_none_or(|q| q.table.is_empty() && q.blocked.is_none() && q.completed.is_none())
 }
+
+pub fn shutdown() {
+    let owner = STATE.0.borrow_mut().take();
+    drop(owner);
+}

@@ -251,3 +251,8 @@ fn write(mut address: u64, count: usize) -> Result<u64, u32> {
     unsafe { length.write((used + copied) as u32) }
     Ok(copied as u64)
 }
+
+pub fn shutdown() {
+    let owner = FILES.0.borrow_mut().take();
+    drop(owner);
+}

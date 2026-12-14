@@ -15,7 +15,6 @@ use trames_kernel::sync::guest::{Preemption, SingleCpu, SpinLock};
 
 extern crate alloc;
 mod anonymous;
-#[path = "../../tests/abi/kernel-link/src/arena.rs"]
 mod arena;
 mod console;
 mod futex;
@@ -236,8 +235,17 @@ extern "C" fn page_fault(address: u64, error: u64) {
     *state = Residency::RESIDENT;
 }
 
+fn shutdown(code: u32) -> ! {
+    // No task can run after this point. Release registrations and file
+    // ownership before checking that the heap fully coalesced.
+    futex::shutdown();
+    console::shutdown();
+    arena::report();
+    finish(code)
+}
+
 fn finish_program(status: u64) -> ! {
-    finish(0x4d350000 | (status as u32 & 255))
+    shutdown(0x4d350000 | (status as u32 & 255))
 }
 
 fn finish(code: u32) -> ! {

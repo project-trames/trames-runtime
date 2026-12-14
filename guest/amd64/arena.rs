@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Resident boot heap, owned by the only vCPU. Free links stay outside
+//! allocations. No list scan or allocation is needed to return a block.
+use core::{
+    alloc::{GlobalAlloc, Layout},
+    cell::UnsafeCell,
+    ptr::null_mut,
+};
+
+const UNIT: usize = 16;
+const TOP: usize = 13;
+const COUNT: usize = 1 << TOP;
+const CAPACITY: usize = UNIT * COUNT;
+const END: u16 = u16::MAX;
+
+#[derive(Clone, Copy)]
+struct Link {
+    order: u8,
+    prev: u16,
+    next: u16,
+}
+
+impl Link {
+    const INACTIVE: Self = Self {
+        order: u8::MAX,
+        prev: END,
+        next: END,
+    };
+}
+
+struct Buddy {
+    heads: [u16; TOP + 1],
+    links: [Link; COUNT],
+    used: usize,
+    peak: usize,
+    requests: u64,
+    releases: u64,
+}
+
+impl Buddy {
+    const fn new() -> Self {
+        let mut heap = Self {
+            heads: [END; TOP + 1],
+            links: [Link::INACTIVE; COUNT],
+            used: 0,
+            peak: 0,
+            requests: 0,
+            releases: 0,
+        };
+        heap.heads[TOP] = 0;
+        heap.links[0].order = TOP as u8;
+        heap
+    }
+
+    fn insert(&mut self, index: usize, order: usize) {
+        let next = self.heads[order];
+        self.links[index] = Link {
+            order: order as u8,
+            prev: END,
+            next,
+        };
+        if next != END {
+            self.links[next as usize].prev = index as u16;
+        }
+        self.heads[order] = index as u16;
+    }
+
+    fn remove(&mut self, index: usize) {
+        let Link { order, prev, next } = core::mem::replace(&mut self.links[index], Link::INACTIVE);
+        if prev == END {
+            self.heads[order as usize] = next;
+        } else {
+            self.links[prev as usize].next = next;
+        }
+        if next != END {
+            self.links[next as usize].prev = prev;
+        }
+    }
+
+    fn order(layout: Layout) -> usize {
+        let bytes = layout.size().max(layout.align()).max(UNIT);
+        bytes.next_power_of_two().ilog2() as usize - UNIT.ilog2() as usize
+    }
+
+    fn claim(&mut self, layout: Layout) -> Option<usize> {
+        if layout.size() > CAPACITY || layout.align() > 4096 {
+            return None;
+        }
+        let want = Self::order(layout);
+        let mut order = (want..=TOP).find(|&n| self.heads[n] != END)?;
+        let index = self.heads[order] as usize;
+        self.remove(index);
+        while order > want {
+            order -= 1;
+            self.insert(index + (1 << order), order);
+        }
+        self.requests = self.requests.wrapping_add(1);
+        self.used += UNIT << want;
+        self.peak = self.peak.max(self.used);
+        Some(index * UNIT)
+    }
+
+    fn release(&mut self, offset: usize, layout: Layout) {
+        let mut index = offset / UNIT;
+        let mut order = Self::order(layout);
+        self.releases = self.releases.wrapping_add(1);
+        self.used -= UNIT << order;
+        while order < TOP {
+            let peer = index ^ (1 << order);
+            if self.links[peer].order as usize != order {
+                break;
+            }
+            self.remove(peer);
+            index = index.min(peer);
+            order += 1;
+        }
+        self.insert(index, order);
+    }
+
+    fn empty(&self) -> bool {
+        self.heads[TOP] == 0 && self.used == 0 && self.requests == self.releases
+    }
+}
+
+#[repr(C, align(4096))]
+struct Arena {
+    bytes: UnsafeCell<[u8; CAPACITY]>,
+    state: UnsafeCell<Buddy>,
+}
+
+impl Arena {
+    const fn new() -> Self {
+        Self {
+            bytes: UnsafeCell::new([0; CAPACITY]),
+            state: UnsafeCell::new(Buddy::new()),
+        }
+    }
+
+    fn base(&self) -> *mut u8 {
+        self.bytes.get().cast()
+    }
+}
+
+// SAFETY: the boot CPU is the sole allocator. Entry masks interrupts and
+// allocator data is resident. No fault, callback, or task switch can reenter
+// a metadata update. The host unit tests use independent, non-Sync arenas.
+#[cfg(not(test))]
+unsafe impl Sync for Arena {}
+
+// SAFETY: claim returns disjoint power-of-two blocks. The backing begins
+// at page alignment and each offset is a multiple of its block size.
+unsafe impl GlobalAlloc for Arena {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        #[cfg(not(test))]
+        check_gate();
+        // SAFETY: exclusive CPU ownership, no live borrow of the backing.
+        let state = unsafe { &mut *self.state.get() };
+        match state.claim(layout) {
+            // SAFETY: offset designates a newly reserved block in bytes.
+            Some(offset) => unsafe { self.base().add(offset) },
+            None => null_mut(),
+        }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        #[cfg(not(test))]
+        check_gate();
+        // SAFETY: GlobalAlloc requires the original live pointer and layout.
+        unsafe { (*self.state.get()).release(ptr as usize - self.base() as usize, layout) }
+    }
+}
+
+#[cfg(not(test))]
+#[global_allocator]
+static HEAP: Arena = Arena::new();
+
+#[cfg(not(test))]
+fn check_gate() {
+    if super::PREEMPT.disabled() {
+        super::finish(0xbad9)
+    }
+}
+
+#[cfg(not(test))]
+pub fn report() {
+    // SAFETY: called after dropping the final boot objects. This CPU owns
+    // the heap and the reserved supervisor-only result page until OUT.
+    unsafe {
+        let state = &*HEAP.state.get();
+        if !state.empty() {
+            super::finish(0xbadb)
+        }
+        (0xa000 as *mut [u64; 3]).write_volatile([
+            state.requests,
+            state.releases,
+            state.peak as u64,
+        ]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exhaust_fragment_and_coalesce() {
+        let mut heap = Buddy::new();
+        let small = Layout::from_size_align(1, 1).unwrap();
+        let big = Layout::from_size_align(CAPACITY, 4096).unwrap();
+        let mut offsets = Vec::new();
+        while let Some(i) = heap.claim(small) {
+            offsets.push(i);
+        }
+        assert_eq!(offsets.len(), COUNT);
+        for &offset in offsets.iter().step_by(2) {
+            heap.release(offset, small);
+        }
+        assert!(heap
+            .claim(Layout::from_size_align(17, 1).unwrap())
+            .is_none());
+        for &offset in offsets.iter().skip(1).step_by(2) {
+            heap.release(offset, small);
+        }
+        assert!(heap.empty());
+        assert_eq!(heap.claim(big), Some(0));
+        heap.release(0, big);
+        assert!(heap.empty());
+    }
+
+    #[test]
+    fn mixed_alignment_reuse_keeps_live_bytes() {
+        let heap = Arena::new();
+        let mut live = Vec::new();
+        let mut seed = 0x614b123u32;
+        // SAFETY: only successful allocations enter live. Check initialized
+        // bytes and deallocate exactly once with their original layout.
+        unsafe {
+            for _ in 0..20000 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let layout =
+                    Layout::from_size_align((seed as usize % 3000) + 1, 1 << ((seed >> 16) % 13))
+                        .unwrap();
+                let p = heap.alloc(layout);
+                if !p.is_null() {
+                    assert_eq!(p as usize % layout.align(), 0);
+                    p.write_bytes(seed as u8, layout.size());
+                    live.push((p, layout, seed as u8));
+                }
+                if p.is_null() || seed & 3 == 0 {
+                    let (p, layout, tag) = live.swap_remove((seed as usize) % live.len());
+                    assert!(core::slice::from_raw_parts(p, layout.size())
+                        .iter()
+                        .all(|&b| b == tag));
+                    heap.dealloc(p, layout);
+                }
+            }
+            for (p, layout, _) in live {
+                heap.dealloc(p, layout);
+            }
+            assert!((*heap.state.get()).empty());
+            assert!(heap
+                .alloc(Layout::from_size_align(1, 8192).unwrap())
+                .is_null());
+            assert!(heap
+                .alloc(Layout::from_size_align(CAPACITY + 1, 8).unwrap())
+                .is_null());
+        }
+    }
+}

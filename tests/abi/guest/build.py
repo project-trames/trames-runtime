@@ -53,6 +53,7 @@ def pack(kernel, user, *, program=False, avx=False, memory=False):
     put(0x11f008, int(program))
     put(0x11f010, int(avx))
     map_pages(0x6000, 0x7000, NX | 2)
+    map_pages(0xa000, 0xb000, NX | 2)  # boot heap counters
     ram[0x120000:0x120000 + len(data)] = data
     map_pages(0x11f000, 0x170000, NX)
     # Poison the private backing. Guest must clear BSS and publish user PTEs.
