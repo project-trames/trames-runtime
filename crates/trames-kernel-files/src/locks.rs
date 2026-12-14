@@ -4,6 +4,7 @@
 //! for blocked operations. Only POSIX wait registration needs the graph.
 use crate::status::{fd_can_read, fd_can_write};
 use alloc::{collections::BTreeSet, vec::Vec};
+pub mod abi;
 mod wait;
 pub use wait::{Wait, WaitGraph};
 #[cfg(test)]

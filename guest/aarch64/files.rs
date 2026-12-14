@@ -42,6 +42,7 @@ mod event;
 mod handle;
 pub(crate) use handle::can_import;
 mod inotify;
+mod locks;
 mod memfd;
 mod metadata;
 mod mount;
@@ -74,6 +75,7 @@ enum Object {
     Node(usize),
 }
 pub(crate) struct Description {
+    locks: locks::Lease,
     _charge: sysctl::Charge,
     object: Object,
     flags: Status,
@@ -88,6 +90,7 @@ pub(crate) struct Description {
 }
 impl Drop for Description {
     fn drop(&mut self) {
+        self.release_locks();
         if let (Some(retired), Object::Node(id)) = (&self.retired, &self.object) {
             retired.mark(*id);
         }
@@ -101,6 +104,7 @@ impl Slot {
     fn new(object: Object, flags: u32) -> Self {
         Self {
             open: Rc::new(Description {
+                locks: Default::default(),
                 _charge: sysctl::Charge::new(),
                 object,
                 flags: Status::new(flags & !O_CLOEXEC),
@@ -148,6 +152,7 @@ struct Context {
 }
 
 struct Files {
+    locks: locks::Registry,
     keys: process::keys::Registry,
     handle_generation: u32,
     hub: inotify::Hub,
@@ -185,6 +190,7 @@ pub fn mount(root: Root, terminal: Option<usize>, inputs: [usize; 2]) {
         }
     }
     let mut files = Files {
+        locks: Default::default(),
         keys: Default::default(),
         handle_generation: u32::from_le_bytes(memory::entropy::sample()[..4].try_into().unwrap()),
         hub: Default::default(),
@@ -696,7 +702,9 @@ impl Files {
                 if a[1] as u32 >= process::nofile() {
                     return Err(9);
                 }
-                self.table.duplicate_to(fd, a[1] as u32, a[2] != 0)?;
+                if let Some(old) = self.table.duplicate_to(fd, a[1] as u32, a[2] != 0)? {
+                    self.closed(old);
+                }
                 Ok(a[1] as u32 as u64)
             }
             25 => self.fcntl(fd, a[1] as u32, a[2] as u32),
@@ -781,8 +789,8 @@ impl Files {
             56 => self.open(fd, a),
             265 => self.open_handle(a),
             59 => self.pipe(a[0], a[1] as u32),
-            57 => self.table.remove(&fd).map(|_| 0).ok_or(9),
-            436 => self.table.close_range(fd, a[1] as u32, a[2] as u32),
+            57 => self.close(fd),
+            436 => self.close_range(fd, a[1] as u32, a[2] as u32),
             61 => self.directory(fd, a[1], a[2] as u32),
             78 => self.readlink(fd, a),
             79 | 80 | 291 => self.stat_at(n, a),

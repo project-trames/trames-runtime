@@ -38,7 +38,10 @@ def main():
     parser.add_argument('runner', type=Path)
     parser.add_argument('images', nargs='+', type=Path)
     parser.add_argument('--native', action='store_true', help='also check native arm64 Linux')
-    parser.add_argument('--case', action='append', choices=CASES)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--case', action='append', choices=CASES)
+    mode.add_argument('--sqlite', action='store_true',
+                      help='test SQLite locking and persistence across two Guest boots')
     args = parser.parse_args()
     with tarfile.open(args.package) as package:
         entry, = [item for item in package if item.isfile() and item.name.endswith('/lib/node')]
@@ -52,29 +55,37 @@ def main():
     print('archive', len(volume), flush=True)
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
-        cases = args.case or CASES
+        if args.sqlite:
+            sqlite = Path(__file__).with_name('arm_sqlite.js').read_text()
+            cases = {phase: (['--no-warnings', '-e', sqlite, phase, 'tmp/probe.db'], expected)
+                     for phase, expected in [('seed', b'commit and rollback ok\n'),
+                                             ('verify', b'readback ok\n')]}
+            (folder / 'tmp').mkdir()
+        else:
+            cases = {name: CASES[name] for name in args.case or CASES}
         if args.native:
             path = folder / 'node'
             path.write_bytes(node)
             path.chmod(0o700)
             for name in cases:
-                argv, expected = CASES[name]
+                argv, expected = cases[name]
                 result = subprocess.run([path, *argv], cwd=folder, env=ENV, timeout=15,
                                         capture_output=True, check=True)
                 if (result.stdout, result.stderr) != (expected, b''):
                     raise ValueError(result)
                 print('native', name, expected, flush=True)
-        for image in args.images:
+        for index, image in enumerate(args.images):
+            disk = (folder / f"disk-{index}", "1048576") if args.sqlite else (folder / "disk", "8192")
             print(image, flush=True)
             for name in cases:
-                argv, expected = CASES[name]
+                argv, expected = cases[name]
                 ram = bundle(image, volume, ['/usr/bin/node', *argv], b'')
                 # libuv probes io_uring_setup and falls back to epoll.
                 # Require the exact probe result, including an empty set for --version.
                 missing = () if name == 'version' else (425,)
                 try:
                     result = run(args.runner, folder / 'boot.ram', ram, expected, 0x4d350000,
-                                 (folder / 'disk', '8192'), expected_missing=missing)
+                                 disk, expected_missing=missing)
                 except ValueError as error:
                     # Keep a failed V8 startup visible without dumping a hex stack trace.
                     report = error.args[0]

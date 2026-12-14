@@ -121,7 +121,7 @@ impl Pending {
         let (start, _) = launched?;
         files.install_image(self.stage.inputs);
         memory::sync_code();
-        files.table.close_exec();
+        files.close_exec();
         process::exec(identity, readable.get(), &self.name);
         Ok(Some(start))
     }

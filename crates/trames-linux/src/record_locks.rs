@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One flock ABI for owner Memory and worker Views; deferral precedes effects.
 use crate::Linux;
+use trames_kernel::files::locks::abi;
 use trames_memory::{Access, CpuMemory};
 use trames_vfs::{Errno, RecordLock};
 type Result<T> = std::result::Result<T, Errno>;
@@ -75,45 +76,17 @@ pub(crate) fn call(
         Ok(bytes) => bytes,
         Err(e) => return Some(Err(e)),
     };
-    if matches!(command, 36..=38) && bytes[24..28] != [0; 4] {
+    let Ok(input) = abi::decode(&bytes, matches!(command, 36..=38)) else {
         return Some(Err(Errno(22)));
-    }
-    let kind = u16::from_le_bytes(bytes[..2].try_into().unwrap());
-    let requested = normalize(
-        kind,
-        u16::from_le_bytes(bytes[2..4].try_into().unwrap()),
-        i64::from_le_bytes(bytes[8..16].try_into().unwrap()),
-        i64::from_le_bytes(bytes[16..24].try_into().unwrap()),
-    )?;
+    };
+    let requested = normalize(input.kind, input.whence, input.start, input.length)?;
     Some((|| {
         let requested = requested?;
         if matches!(command, 5 | 36) {
-            if kind == 2 {
+            if input.kind == 2 {
                 return Err(Errno(22));
             }
-            if let Some(conflict) = conflict(requested)? {
-                bytes[..2].copy_from_slice(&conflict.kind.to_le_bytes());
-                bytes[2..4].copy_from_slice(&0u16.to_le_bytes());
-                bytes[8..16].copy_from_slice(&conflict.start.to_le_bytes());
-                bytes[16..24].copy_from_slice(
-                    &(if conflict.end == u64::MAX {
-                        0
-                    } else {
-                        conflict.end - conflict.start
-                    })
-                    .to_le_bytes(),
-                );
-                bytes[24..28].copy_from_slice(
-                    &(if conflict.owner & trames_vfs::OFD_LOCK_OWNER != 0 {
-                        u32::MAX
-                    } else {
-                        visible_pid(conflict.owner as u32)
-                    })
-                    .to_le_bytes(),
-                );
-            } else {
-                bytes[..2].copy_from_slice(&2u16.to_le_bytes());
-            }
+            abi::report(&mut bytes, conflict(requested)?, visible_pid);
             memory.write_array(address, bytes).map_err(|_| Errno(14))?;
         } else {
             set(requested)?;

@@ -93,7 +93,10 @@ def trace(package, folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', action='store_true', help='trace trusted package on arm64 Linux')
-    parser.add_argument('--client', action='store_true', help='also run the HTTP client inside the Guest')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--client', action='store_true', help='also run the HTTP client inside the Guest')
+    mode.add_argument('--check-storage', action='store_true',
+                      help='inspect both SQLite databases after rebooting on the same service disk')
     parser.add_argument('package', type=Path)
     parser.add_argument('manifest', type=Path)
     parser.add_argument('root', type=Path)
@@ -110,6 +113,9 @@ def main():
     if args.client:
         client = Path(__file__).with_name('arm_code_client.js').read_text()
         argv = [argv[0], '-e', client, *argv[1:]]
+    elif args.check_storage:
+        check_db = Path(__file__).with_name('arm_code_storage.js').read_text()
+        argv = [argv[0], '--no-warnings', '-e', check_db]
     ram = bundle(args.image, data, argv, b'', dict(ENV, HOME='/tmp', TMPDIR='/tmp'))
     with args.output.open('xb') as output:
         output.write(ram)

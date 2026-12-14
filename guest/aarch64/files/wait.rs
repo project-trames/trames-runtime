@@ -61,6 +61,9 @@ impl Files {
         })
     }
     pub(super) fn begin(&self, n: u32, a: [u64; 6]) -> Option<Result<Call, u32>> {
+        if n == 32 || n == 25 && matches!(a[1] as u32, 5..=7 | 36..=38) {
+            return Some(locks::Request::new(self, n, a).map(Call::Lock));
+        }
         if matches!(n, 217..=219) {
             return Some(process::keys::invoke(&self.keys, n, a).map(Call::Keys));
         }
@@ -211,6 +214,7 @@ impl Files {
         }
         let progress = match &mut call {
             Call::Exec(_) | Call::Vectors { .. } | Call::Page { .. } => unreachable!(),
+            Call::Lock(request) => request.run(self, bit),
             Call::FdInfo(read) => read.run(self),
             Call::PidSignal(send) => send.run(&self.root),
             Call::AddWatch(add) => Progress::Ready(add.run(self)),
@@ -327,7 +331,7 @@ impl Files {
             // A socket timeout suppresses SA_RESTART, including when a
             // signal was already pending on initial entry.
             if result == Err(4)
-                && (matches!(&call, Call::Io(_))
+                && (matches!(&call, Call::Io(_) | Call::Lock(_))
                     || matches!(&call, Call::Unix(r) if r.restartable()))
                 && process::restart()
             {
@@ -504,6 +508,7 @@ impl Files {
 }
 
 pub(super) enum Call {
+    Lock(locks::Request),
     Exec(Box<launch::Pending>),
     Map(memory::Mapping),
     AddWatch(inotify::Add),

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Descriptor ownership is independent of the address space. Each live
 //! task names one table. During a switch only the selected index changes.
-use super::{Slot, Table};
+use super::{Files, Slot, Table};
 use crate::schedule::{slot, TASKS};
 use alloc::boxed::Box;
 use core::ops::{Deref, DerefMut};
@@ -70,18 +70,31 @@ impl Tables {
         // peer sharing its address space has since detached its files.
         self.entries[self.owner[task]].as_deref_mut().unwrap()
     }
+    pub(super) fn owner_id(&self) -> u32 {
+        self.active as u32
+    }
+}
+
+impl Files {
+    pub(super) fn close(&mut self, fd: u32) -> Result<u64, u32> {
+        let old = self.table.remove(&fd).ok_or(9u32)?;
+        self.closed(old);
+        Ok(0)
+    }
+
     // The boot CPU owns the table exclusively. No membership lock needs
     // deferred teardown. Advance past survivors once, without allocating
     // temporary fd and slot arrays while trying to recover memory.
     fn close_matching(&mut self, mut first: u32, last: u32, exec: bool) {
         while first <= last {
             let Some((&fd, _)) = self
+                .table
                 .range(first..=last)
                 .find(|(_, slot)| !exec || slot.flag.get())
             else {
                 break;
             };
-            self.remove(&fd);
+            self.close(fd).unwrap();
             if fd == last {
                 break;
             }
@@ -96,17 +109,17 @@ impl Tables {
             return Err(22);
         }
         let task = slot();
-        if flags & UNSHARE != 0 && self.members[self.active] != 1 << task {
+        if flags & UNSHARE != 0 && self.table.members[self.table.active] != 1 << task {
             // The child table copies descriptor flags, shares descriptions
             // and excludes unpublished reservations. No wait in between.
-            self.check_copy()?;
-            let id = self.copy();
-            self.leave(task);
-            self.join(task, id);
-            self.active = id;
+            self.table.check_copy()?;
+            let id = self.table.copy();
+            self.table.leave(task);
+            self.table.join(task, id);
+            self.table.active = id;
         }
         if flags & CLOEXEC != 0 {
-            self.mark_exec(first, last)?;
+            self.table.mark_exec(first, last)?;
         } else {
             self.close_matching(first, last, false);
         }
@@ -136,5 +149,9 @@ pub fn leave(task: usize) {
     let mut owner = super::FILES.0.borrow_mut();
     let files = owner.as_mut().unwrap();
     files.root.group_leave(task);
+    let table = files.table.owner[task];
+    if files.table.members[table] == 1 << task {
+        files.locks.leave(table as u32);
+    }
     files.table.leave(task);
 }

@@ -214,15 +214,24 @@ replaced:
     expect 134, 0
     ldr x0, [sp]
     cbnz x0, fail
-    // Fill all slots. The first child exits before the others. Wait
-    // specifically for the last child, then collect both other records.
+    // Keep all three child address spaces live until the capacity and
+    // WNOHANG checks complete, regardless of host preemption. The last
+    // child has its own gate so earlier exits cannot satisfy its wait.
     mov x25, #23
+    mov x0, sp
+    mov x1, #0
+    expect 59, 0
+    add x0, sp, #8
+    mov x1, #0
+    expect 59, 0
+    ldp w22, w23, [sp]
+    ldp w26, w27, [sp, #8]
     mov x21, #1
 2:
     mov x0, #17
     mov x1, #0
     call 220
-    cbz x0, sleeper
+    cbz x0, gated
     cmp x0, #0
     b.lt fail
     mov x20, x0
@@ -242,6 +251,27 @@ replaced:
     ldr w0, [sp, #16]
     cbnz w0, fail
     mov x25, #24
+    mov x0, x23
+    mov x1, sp
+    mov x2, #2
+    expect 64, 2
+    // Observe one earlier exit without consuming it. All four original
+    // reaps (including the later slot reuse) are still required.
+    mov x0, #0
+    mov x1, #0
+    mov x2, sp
+    mov x3, #0x1000000
+    add x3, x3, #4
+    mov x4, #0
+    expect 95, 0
+    ldr w0, [sp, #16]
+    cbz w0, fail
+    cmp w0, w20
+    b.eq fail
+    mov x0, x27
+    mov x1, sp
+    mov x2, #1
+    expect 64, 1
     mov x0, x20
     mov x1, sp
     mov x2, #0
@@ -279,14 +309,12 @@ replaced:
     b.ne fail
     mov x0, #0
     call 94
-sleeper:
-    mov x0, #0x5a00
-    movk x0, #0x262, lsl #16
-    mul x0, x0, x21
-    stp xzr, x0, [sp]
-    mov x0, sp
-    mov x1, #0
-    expect 101, 0
+gated:
+    cmp x21, #3
+    csel x0, x26, x22, eq
+    mov x1, sp
+    mov x2, #1
+    expect 63, 1
     mov x0, x21
     call 94
 bad_access:
