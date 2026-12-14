@@ -30,9 +30,10 @@ def check(runner, image, volume, temp, native=None):
             print('native', name, flush=True)
             return
         ram = bundle(image, volume, argv, b'')
-        report = run(runner, path, ram, expected, 0x4d350000 | code, (disk, str(budget)))
-        print(name, *report, flush=True)
-        if not (disk / 'manifest').is_file() or (calls is not None and report[4] != calls):
+        directory = []
+        report = run(runner, path, ram, expected, 0x4d350000 | code, (disk, str(budget)), directory=directory)
+        print(name, *report, *directory, flush=True)
+        if not (disk / 'manifest').is_file() or (calls is not None and report[4] != calls + sum(directory)):
             raise ValueError(f'unexpected store state after {name}')
 
     boot('create', 'cd /tmp && echo alpine >note && read s <note && echo "$s"', b'alpine\n', calls=2)

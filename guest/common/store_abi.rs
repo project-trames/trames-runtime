@@ -2,9 +2,9 @@
 //! Single owner, single outstanding transfer. No guest-provided addresses.
 //! Handles include a slot and a generation. Only unlinked grants without
 //! live file descriptions may be retired and replaced. The final header
-//! word carries the retirement bitmap for the previous state.
-pub const VERSION: u64 = u64::from_le_bytes(*b"TRMOBJ05");
-pub const MAX: usize = 64;
+//! word bounds a separate retirement bitmap indexed by slot.
+pub const VERSION: u64 = u64::from_le_bytes(*b"TRMOBJ06");
+pub const MAX: usize = GENERATION as usize - 1;
 pub const SIZE: usize = 8192;
 pub const PREFIX: &[u8] = b"/tmp/";
 pub const CREATE: u64 = 1;
@@ -21,28 +21,33 @@ pub const HARDLINK: u64 = 11;
 pub const GENERATION: u64 = 1 << 16;
 pub const READ: u64 = 12;
 pub const LIMIT: u64 = i64::MAX as u64;
-const _: () = assert!(MAX <= 64);
+pub const LOOKUP: u64 = 13;
+pub const LIST: u64 = 14;
+pub const ROOT_STAT: u64 = 15;
+pub const PAGE: usize = 32;
 pub const DIRECTORY_HANDLE: usize = MAX;
 pub const CONTROL: usize = 0x134000;
 // Completion words are separate from the immutable submitted request.
 // The host stores the result before release-publishing the serial.
 pub const COMPLETION: usize = 0x136100;
-pub const INDEX: usize = 0x138000;
+pub const RETIRED: usize = 0x138000;
 pub const CONTENT: usize = 0x140000;
 pub const BLOCKS: usize = 16;
 pub const RESPONSE: usize = 0x13c000;
 pub const HEADER: usize = 9 * 8;
 const _: () = assert!(
     CONTROL + HEADER + SIZE <= COMPLETION
-        && INDEX + MAX * RECORD <= RESPONSE
+        && COMPLETION + 16 <= RETIRED
+        && RETIRED + MAX.div_ceil(64) * 8 <= RESPONSE
         && RESPONSE + SIZE <= CONTENT
         && CONTENT + BLOCKS * SIZE <= 0x160000
 );
-pub const RECORD: usize = 128;
-pub const NAME: usize = 95;
-pub const PARENT: usize = 120;
-pub const OWNER: usize = 124;
-const _: () = assert!(24 + NAME <= PARENT && OWNER + 4 <= RECORD);
+// Each metadata reply packs a bounded sequence of records: length,
+// mode, nlink, mtime, canonical grant token, name length, name and
+// (only for symlinks) target. The final byte announces end of directory.
+pub const RECORD: usize = 34;
+pub const NAME: usize = 255;
+const _: () = assert!(RECORD + NAME + 4095 < SIZE);
 
 // Zero selects the top-level directory. A nested operation names its
 // parent by the live generation-tagged handle, never by a path string.

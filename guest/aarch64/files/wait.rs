@@ -101,6 +101,22 @@ impl Files {
         }
         let result = match &mut call {
             Call::Exec(_) => unreachable!(),
+            Call::Path(n, args) => {
+                // No user output or namespace change before a query.
+                // Resolve again against the now-active descriptor table.
+                return match self.dispatch(*n, *args) {
+                    Outcome::Submit => {
+                        schedule::park_io(false);
+                        crate::store_notify();
+                        Outcome::Blocked
+                    }
+                    Outcome::Wait => {
+                        self.park_transfer(call, true);
+                        Outcome::Blocked
+                    }
+                    outcome => outcome,
+                };
+            }
             Call::Regular(io) => {
                 let step = io.drive(&mut self.root);
                 return self.handoff(call, step);
@@ -122,6 +138,9 @@ impl Files {
             Call::Io(io) => io.pipe_progress(&self.root, bit),
             Call::Poll(poll) => poll.progress(self, bit),
         };
+        if self.root.query_needed() {
+            return self.query(call);
+        }
         if let Some(result) = result {
             // A socket timeout suppresses SA_RESTART, including when a
             // signal was already pending on initial entry.
@@ -164,6 +183,15 @@ impl Files {
         self.park_transfer(call, wait);
         Outcome::Blocked
     }
+    pub(super) fn query(&mut self, call: Call) -> Outcome {
+        match self.root.submit_query() {
+            Ok(wait) => {
+                self.park_transfer(call, wait);
+                Outcome::Blocked
+            }
+            Err(e) => Outcome::Ready(call.query_error(e)),
+        }
+    }
     pub(super) fn defer_exec(&mut self, pending: Box<launch::Pending>, wait: bool) {
         self.park_transfer(Call::Exec(pending), wait);
     }
@@ -185,8 +213,8 @@ impl Files {
             (Some(Call::Regular(io)), Err(e)) => Some(io.failure(e)),
             (Some(Call::Regular(io)), Ok(n)) if io.writing() => io.written(n).map(Ok),
             (_, Err(e)) => {
-                *waiting = None;
-                return Outcome::Ready(Err(e));
+                let result = waiting.take().map_or(Err(e), |call| call.query_error(e));
+                return Outcome::Ready(result);
             }
             _ => None,
         };
@@ -222,12 +250,21 @@ impl Files {
 
 pub(super) enum Call {
     Exec(Box<launch::Pending>),
+    Path(u32, [u64; 6]),
     Regular(Transfer),
     Sink(Send, bool),
     Io(Io),
     Unix(Box<unix::Request>),
     Epoll(event::Wait),
     Poll(Poll),
+}
+impl Call {
+    fn query_error(&self, error: u32) -> ResultCode {
+        match self {
+            Call::Unix(req) => req.query_error(error),
+            _ => Err(error),
+        }
+    }
 }
 pub(super) struct Io {
     pub(super) open: Rc<Description>,

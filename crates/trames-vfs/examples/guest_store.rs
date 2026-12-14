@@ -9,6 +9,7 @@ use abi::*;
 #[path = "../../trames-session/src/workers/disk_queue.rs"]
 mod disk_queue;
 use std::{
+    collections::BTreeMap,
     ffi::{c_char, c_void, CStr},
     path::Path,
     slice,
@@ -29,7 +30,7 @@ struct Grant {
     parent: usize,
     object: u64,
     directory: bool,
-    link_size: usize,
+    inode: Option<u64>,
     name: Option<Vec<u8>>,
     fd: Option<u32>,
 }
@@ -37,6 +38,9 @@ struct Store {
     fs: Vfs,
     directory: u32,
     files: Vec<Grant>,
+    names: BTreeMap<(usize, Vec<u8>), usize>,
+    // Disk inode -> canonical token and number of retained grants.
+    aliases: BTreeMap<u64, (u64, usize)>,
     epoch: u64,
     serial: u64,
 }
@@ -58,117 +62,54 @@ impl Store {
             Err(e) => return Err(e),
         }
         let directory = fs.open_at(ROOT, dir, DIRECTORY | NOFOLLOW, 0)?;
-        let mut files = Vec::with_capacity(MAX);
-        let mut links_end = CONTENT;
-        let mut dirs = vec![(DIRECTORY_HANDLE, directory)];
-        let mut identities = Vec::new();
-        while let Some((parent, fd)) = dirs.pop() {
-            loop {
-                let entries = fs.getdents(fd, 4096)?;
-                if entries.is_empty() {
-                    break;
-                }
-                let mut rest = entries.as_slice();
-                while !rest.is_empty() {
-                    let len = u16::from_le_bytes(rest[16..18].try_into().unwrap()) as usize;
-                    let (ent, tail) = rest.split_at(len);
-                    rest = tail;
-                    let name = ent[19..].split(|&b| b == 0).next().unwrap();
-                    if matches!(name, b"." | b"..") {
-                        continue;
-                    }
-                    if !component(name) || files.len() == MAX || !matches!(ent[18], 4 | 8 | 10 | 12)
-                    {
-                        return Err(Errno(22));
-                    }
-                    let dir = fd as i32;
-                    let stat = fs.stat_at_flags(dir, name, true)?;
-                    let mode = u32::from_le_bytes(stat[16..20].try_into().unwrap());
-                    let size = u64::from_le_bytes(stat[48..56].try_into().unwrap());
-                    let links = u32::from_le_bytes(stat[20..24].try_into().unwrap());
-                    let identity = u64::from_le_bytes(stat[8..16].try_into().unwrap());
-                    if mode & !0o777 != (ent[18] as u32) << 12 || stat[24..32] != [0; 8] {
-                        return Err(Errno(22));
-                    }
-                    let slot = files.len();
-                    let owner = identities
-                        .iter()
-                        .position(|&(ino, _)| ino == identity)
-                        .unwrap_or(slot);
-                    let (opened, data) = match ent[18] {
-                        4 if owner == slot => {
-                            let child = fs.open_at(dir, name, DIRECTORY | NOFOLLOW, 0)?;
-                            dirs.push((slot, child));
-                            (Some(child), Vec::new())
-                        }
-                        8 if size <= LIMIT => {
-                            // Regular contents never travel in the boot index.
-                            let child = fs.open_at(dir, name, NOFOLLOW | 2, 0)?;
-                            (Some(child), Vec::new())
-                        }
-                        10 if size > 0 && size < 4096 => {
-                            let bytes = fs.readlink_at(dir, name)?;
-                            if bytes.len() as u64 != size || bytes.contains(&0) {
-                                return Err(Errno(22));
-                            }
-                            (None, bytes)
-                        }
-                        12 if size == 0 => (None, Vec::new()),
-                        _ => return Err(Errno(22)),
-                    };
-                    identities.push((identity, links));
-                    let at = INDEX + slot * RECORD;
-                    let rec = &mut ram[at..at + RECORD];
-                    let length = if ent[18] == 4 { 0 } else { size };
-                    rec[..8].copy_from_slice(&length.to_le_bytes());
-                    rec[8..12].copy_from_slice(&stat[16..20]);
-                    rec[12..16].copy_from_slice(&(name.len() as u32).to_le_bytes());
-                    rec[16..24].copy_from_slice(&stat[88..96]);
-                    rec[24..24 + name.len()].copy_from_slice(name);
-                    rec[PARENT..PARENT + 4].copy_from_slice(&(parent as u32).to_le_bytes());
-                    rec[OWNER..OWNER + 4].copy_from_slice(&(owner as u32).to_le_bytes());
-                    if owner == slot && !data.is_empty() {
-                        let end = links_end + data.len();
-                        if end > CONTENT + BLOCKS * SIZE {
-                            return Err(Errno(28));
-                        }
-                        ram[links_end..end].copy_from_slice(&data);
-                        links_end = end;
-                    }
-                    files.push(Grant {
-                        token: slot as u64,
-                        parent,
-                        object: owner as u64,
-                        directory: ent[18] == 4,
-                        link_size: data.len(),
-                        name: Some(name.to_vec()),
-                        fd: opened,
-                    });
-                }
-            }
-        }
-        // Reject aliases outside the granted tree.
-        for (id, &(ino, links)) in identities.iter().enumerate() {
-            if !files[id].directory
-                && identities.iter().filter(|(n, _)| *n == ino).count() != links as usize
-            {
-                return Err(Errno(22));
-            }
-        }
+        // Only probe for emptiness. No descendant grant or symlink
+        // bytes exist until an explicit component or directory request.
+        let cold = !fs.disk_child_names(directory, &[], 1)?.is_empty();
+        let files = Vec::new();
         let mut nonce = [0; 8];
         getrandom::fill(&mut nonce).map_err(|_| Errno(5))?;
         let epoch = u64::from_le_bytes(nonce).max(1);
         ram[COMPLETION..COMPLETION + 16].fill(0);
         ram[CONTROL..CONTROL + 8].copy_from_slice(&VERSION.to_le_bytes());
         ram[CONTROL + 8..CONTROL + 16].copy_from_slice(&epoch.to_le_bytes());
-        ram[CONTROL + 16..CONTROL + 24].copy_from_slice(&(files.len() as u64).to_le_bytes());
+        ram[CONTROL + 16..CONTROL + 24].copy_from_slice(&u64::from(cold).to_le_bytes());
         Ok(Self {
             fs,
             directory,
             files,
+            names: BTreeMap::new(),
+            aliases: BTreeMap::new(),
             epoch,
             serial: 0,
         })
+    }
+    fn forget_slot(&mut self, id: usize) {
+        let grant = &self.files[id];
+        if let Some(name) = &grant.name {
+            self.names.remove(&(grant.parent, name.clone()));
+        }
+        if let Some(ino) = grant.inode {
+            let (_, refs) = self.aliases.get_mut(&ino).unwrap();
+            *refs -= 1;
+            if *refs == 0 {
+                self.aliases.remove(&ino);
+            }
+        }
+    }
+    fn publish(&mut self, id: usize, grant: Grant) {
+        if id < self.files.len() {
+            self.forget_slot(id);
+        }
+        if let Some(ino) = grant.inode {
+            self.aliases.entry(ino).or_insert((grant.object, 0)).1 += 1;
+        }
+        let key = (grant.parent, grant.name.clone().unwrap());
+        assert!(self.names.insert(key, id).is_none());
+        if id == self.files.len() {
+            self.files.push(grant);
+        } else {
+            self.files[id] = grant;
+        }
     }
     fn directory_fd(&self, id: usize) -> Result<i32> {
         if id == DIRECTORY_HANDLE {
@@ -205,7 +146,7 @@ impl Store {
             return Err(Errno(22));
         }
         let mut object = handle;
-        let mut link_size = 0;
+        let mut inode = None;
         let fd = match op {
             SOCKET => {
                 self.fs.mknod_at(dir, name, 0o140000 | mode, 0)?;
@@ -222,36 +163,31 @@ impl Store {
                 }
             }
             SYMLINK if mode == 0o777 => {
-                // A successful edit must still fit on the next boot.
-                // Only distinct, linked symlink inodes occupy boot bytes.
-                let mut seen = std::collections::BTreeSet::new();
-                let used: usize = self
-                    .files
-                    .iter()
-                    .filter(|g| g.link_size != 0 && g.name.is_some() && seen.insert(g.object))
-                    .map(|g| g.link_size)
-                    .sum();
-                link_size = extra.len();
-                if used + link_size > BLOCKS * SIZE {
-                    return Err(Errno(28));
-                }
                 self.fs.symlink_at(extra, dir, name)?;
                 None
             }
             HARDLINK if mode == 0 => {
-                let source = self.live(u64::from_le_bytes(extra.try_into().unwrap()))?;
-                let alias = &self.files[source];
+                let token = u64::from_le_bytes(extra.try_into().unwrap());
+                let alias = self
+                    .files
+                    .get((token % GENERATION) as usize)
+                    .filter(|g| g.token == token)
+                    .ok_or(Errno(9))?;
                 if alias.directory {
                     return Err(Errno(1));
                 }
-                let from = self.directory_fd(alias.parent)?;
+                let (from, original) = match &alias.name {
+                    Some(name) => (self.directory_fd(alias.parent)?, name.clone()),
+                    None => (
+                        ROOT,
+                        self.fs
+                            .disk_link_in_tree(PREFIX, alias.inode.ok_or(Errno(2))?)?,
+                    ),
+                };
                 object = alias.object;
-                link_size = alias.link_size;
+                inode = alias.inode;
                 let copy = alias.fd.map(|fd| self.fs.dup(fd, 0, false)).transpose()?;
-                if let Err(e) = self
-                    .fs
-                    .link_at(from, alias.name.as_deref().unwrap(), dir, name)
-                {
+                if let Err(e) = self.fs.link_at(from, &original, dir, name) {
                     if let Some(fd) = copy {
                         self.fs.close(fd)?
                     }
@@ -270,18 +206,149 @@ impl Store {
             parent,
             object,
             directory: op == MKDIR,
-            link_size,
+            inode,
             name: Some(name.to_vec()),
             fd,
         };
-        if id == self.files.len() {
-            self.files.push(grant)
-        } else {
-            self.files[id] = grant
-        }
+        self.publish(id, grant);
         Ok(id)
     }
-    fn apply(&mut self, packet: &[u8; HEADER + SIZE], reply: &mut Vec<u8>) -> Result<usize> {
+    // A page grants only direct children. Its byte cursor is independent
+    // of VFS fd positions and remains meaningful across namespace edits.
+    fn query(&mut self, op: u64, arg: u64, key: &[u8], reply: &mut Vec<u8>) -> Result<usize> {
+        let (parent, dir, room) = self.destination(arg)?;
+        let room = room as usize;
+        if !(1..=PAGE).contains(&room)
+            || self.files.len() + room > MAX
+            || !(component(key) || op == LIST && key.is_empty())
+        {
+            return Err(Errno(22));
+        }
+        let first = self.files.len();
+        let result = self.fill_page(parent, dir, op, key, room, reply);
+        if result.is_err() {
+            // The Guest never saw these provisional slots.
+            while self.files.len() > first {
+                self.forget_slot(self.files.len() - 1);
+                if let Some(fd) = self.files.pop().unwrap().fd {
+                    self.fs.close(fd)?;
+                }
+            }
+            reply.clear();
+        }
+        result
+    }
+
+    fn fill_page(
+        &mut self,
+        parent: usize,
+        dir: i32,
+        op: u64,
+        key: &[u8],
+        room: usize,
+        reply: &mut Vec<u8>,
+    ) -> Result<usize> {
+        let first = self.files.len();
+        let mut after = key.to_vec();
+        let mut end = false;
+        'pages: loop {
+            let names = if op == LOOKUP {
+                vec![key.to_vec()]
+            } else {
+                self.fs.disk_child_names(dir as u32, &after, PAGE)?
+            };
+            let last = op == LOOKUP || names.len() < PAGE;
+            for name in names {
+                if !component(&name) {
+                    return Err(Errno(22));
+                }
+                after.clone_from(&name);
+                if self.names.contains_key(&(parent, name.clone())) {
+                    if op == LOOKUP {
+                        return Err(Errno(17));
+                    }
+                    continue;
+                }
+                if self.files.len() - first >= room {
+                    break 'pages;
+                }
+                let stat = match self.fs.stat_at_flags(dir, &name, true) {
+                    Err(Errno(2)) if op == LOOKUP => break 'pages,
+                    other => other?,
+                };
+                let mode = u32::from_le_bytes(stat[16..20].try_into().unwrap());
+                let kind = mode & !0o777;
+                let size = if kind == 0o040000 {
+                    0
+                } else {
+                    u64::from_le_bytes(stat[48..56].try_into().unwrap())
+                };
+                let links = u32::from_le_bytes(stat[20..24].try_into().unwrap());
+                let ino = u64::from_le_bytes(stat[8..16].try_into().unwrap());
+                if stat[24..32] != [0; 8] || links == 0 {
+                    return Err(Errno(22));
+                }
+                let token = self.files.len() as u64;
+                let object = self.aliases.get(&ino).map_or(token, |&(token, _)| token);
+                if kind != 0o040000 && links > 1 && object == token {
+                    self.fs.disk_link_in_tree(PREFIX, ino)?;
+                }
+                let data = match kind {
+                    0o040000 if object == token => Vec::new(),
+                    0o100000 if size <= LIMIT => Vec::new(),
+                    0o120000 if size > 0 && size < 4096 => {
+                        let bytes = self.fs.readlink_at(dir, &name)?;
+                        if bytes.len() as u64 != size || bytes.contains(&0) {
+                            return Err(Errno(22));
+                        }
+                        bytes
+                    }
+                    0o140000 if size == 0 => Vec::new(),
+                    _ => return Err(Errno(22)),
+                };
+                if reply.len() + RECORD + name.len() + data.len() >= SIZE {
+                    break 'pages;
+                }
+                let fd = match kind {
+                    0o040000 => Some(self.fs.open_at(dir, &name, DIRECTORY | NOFOLLOW, 0)?),
+                    0o100000 => Some(self.fs.open_at(dir, &name, NOFOLLOW | 2, 0)?),
+                    _ => None,
+                };
+                reply.extend_from_slice(&size.to_le_bytes());
+                reply.extend_from_slice(&stat[16..24]);
+                reply.extend_from_slice(&stat[88..96]);
+                reply.extend_from_slice(&object.to_le_bytes());
+                reply.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                reply.extend_from_slice(&name);
+                reply.extend_from_slice(&data);
+                self.publish(
+                    token as usize,
+                    Grant {
+                        token,
+                        parent,
+                        object,
+                        directory: kind == 0o040000,
+                        inode: Some(ino),
+                        name: Some(name),
+                        fd,
+                    },
+                );
+            }
+            if last {
+                end = op == LIST;
+                break;
+            }
+        }
+        reply.push(u8::from(end));
+        Ok(reply.len())
+    }
+
+    fn apply(
+        &mut self,
+        packet: &[u8; HEADER + SIZE],
+        bitmap: &[u64],
+        reply: &mut Vec<u8>,
+    ) -> Result<usize> {
         let [version, epoch, serial, op, handle, arg, length, pending, retired] =
             std::array::from_fn(|i| {
                 u64::from_le_bytes(packet[i * 8..i * 8 + 8].try_into().unwrap())
@@ -295,26 +362,47 @@ impl Store {
             return Err(Errno(71));
         }
         self.serial = serial;
-        if self.files.len() < 64 && retired >> self.files.len() != 0
-            || self
-                .files
-                .iter()
-                .enumerate()
-                .any(|(id, g)| retired & (1 << id) != 0 && g.name.is_some())
+        let retiring = |id: usize| {
+            bitmap
+                .get(id / 64)
+                .is_some_and(|word| word & (1 << (id % 64)) != 0)
+        };
+        let slots = || {
+            bitmap.iter().enumerate().flat_map(|(i, &bits)| {
+                let mut remaining = bits;
+                std::iter::from_fn(move || {
+                    if remaining == 0 {
+                        return None;
+                    }
+                    let id = i * 64 + remaining.trailing_zeros() as usize;
+                    remaining &= remaining - 1;
+                    Some(id)
+                })
+            })
+        };
+        if retired != bitmap.len() as u64
+            || bitmap.len() > self.files.len().div_ceil(64)
+            || slots().any(|i| self.files.get(i).is_none_or(|g| g.name.is_some()))
         {
             return Err(Errno(22));
         }
         // Final close is piggybacked on the next request. Quota for an
         // unlinked file is released before the next write is admitted.
-        for (id, grant) in self.files.iter_mut().enumerate() {
-            if retired & (1 << id) != 0 {
-                if let Some(fd) = grant.fd.take() {
-                    self.fs.close(fd)?;
-                }
+        for id in slots() {
+            if let Some(fd) = self.files[id].fd.take() {
+                self.fs.close(fd)?;
             }
+        }
+        if handle == DIRECTORY_HANDLE as u64 && matches!(op, LOOKUP | LIST) && length <= NAME as u64
+        {
+            return self.query(op, arg, &packet[HEADER..HEADER + length as usize], reply);
         }
         if handle == DIRECTORY_HANDLE as u64 && length == 0 {
             return match op {
+                ROOT_STAT if arg == 0 => {
+                    let stat = self.fs.stat_fd(self.directory)?;
+                    Ok(u32::from_le_bytes(stat[20..24].try_into().unwrap()) as usize)
+                }
                 SYNC_VOLUME if arg == 0 => self.fs.sync().map(|_| 0),
                 FLUSH if arg <= 1 => self.fs.sync_fd(self.directory, arg == 1).map(|_| 0),
                 _ => Err(Errno(22)),
@@ -327,9 +415,10 @@ impl Store {
         let bytes = &packet[HEADER..HEADER + length as usize];
         if matches!(op, CREATE | SOCKET | MKDIR | SYMLINK | HARDLINK) {
             let fresh = id == self.files.len() && handle == id as u64;
-            let reuse = self.files.get(id).is_some_and(|g| {
-                retired & (1 << id) != 0 && g.token.checked_add(GENERATION) == Some(handle)
-            });
+            let reuse = self
+                .files
+                .get(id)
+                .is_some_and(|g| retiring(id) && g.token.checked_add(GENERATION) == Some(handle));
             if !(fresh || reuse) {
                 return Err(Errno(22));
             }
@@ -344,19 +433,23 @@ impl Store {
             let name = grant.name.as_deref().ok_or(Errno(2))?;
             self.fs
                 .unlink_at(self.directory_fd(grant.parent)?, name, grant.directory)?;
+            self.names.remove(&(grant.parent, name.to_vec()));
             self.files[id].name = None;
             return Ok(0);
         }
         if op == RENAME && component(bytes) {
             let (parent, to, flags) = self.destination(arg)?;
             let old = grant.name.as_deref().ok_or(Errno(2))?;
-            let dest = self
-                .files
-                .iter()
-                .position(|g| g.parent == parent && g.name.as_deref() == Some(bytes));
+            let dest = self.names.get(&(parent, bytes.to_vec())).copied();
             self.fs
                 .rename_at(self.directory_fd(grant.parent)?, old, to, bytes, flags)?;
             if dest.is_none_or(|i| self.files[i].object != grant.object) {
+                let original = (grant.parent, old.to_vec());
+                self.names.remove(&original);
+                self.names.insert((parent, bytes.to_vec()), id);
+                if let Some(other) = dest.filter(|_| flags == 2) {
+                    self.names.insert(original, other);
+                }
                 let old_parent = std::mem::replace(&mut self.files[id].parent, parent);
                 let old = self.files[id].name.replace(bytes.to_vec());
                 if let Some(target) = dest {
@@ -390,6 +483,7 @@ impl Store {
 type Signal = extern "C" fn(u64, i64, u64, *const u8, usize);
 
 struct Job {
+    bitmap: Vec<u64>,
     owner: Box<Store>,
     packet: Box<[u8; HEADER + SIZE]>,
     send: mpsc::Sender<Box<Store>>,
@@ -421,7 +515,7 @@ impl disk_queue::Work for Job {
         }
         let mut reply = Vec::new();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.owner.apply(&self.packet, &mut reply)
+            self.owner.apply(&self.packet, &self.bitmap, &mut reply)
         }));
         let status = match outcome {
             Ok(Ok(n)) => n as i64,
@@ -489,7 +583,14 @@ unsafe extern "C" fn store_call(
         return false;
     };
     let packet = Box::new(unsafe { ram.add(CONTROL).cast::<[u8; HEADER + SIZE]>().read() });
+    let words = u64::from_le_bytes(packet[64..72].try_into().unwrap()) as usize;
+    // SAFETY: bounded fixed EL1 bitmap, copied before resuming the vCPU.
+    let bitmap = unsafe {
+        slice::from_raw_parts(ram.add(RETIRED).cast::<u64>(), words.min(MAX.div_ceil(64)))
+    }
+    .to_vec();
     device.queue.submit(Job {
+        bitmap,
         owner,
         packet,
         send: device.send.clone(),
@@ -547,16 +648,56 @@ mod tests {
             0,
         ];
         change(&mut msg);
+        let bitmap = if msg[8] == 0 { vec![] } else { vec![msg[8]] };
+        msg[8] = bitmap.len() as u64;
         let mut packet = [0; HEADER + SIZE];
         for (chunk, value) in packet.chunks_exact_mut(8).zip(msg) {
             chunk.copy_from_slice(&value.to_le_bytes())
         }
         packet[HEADER..HEADER + data.len()].copy_from_slice(data);
-        s.apply(&packet, &mut Vec::new())
+        s.apply(&packet, &bitmap, &mut Vec::new())
     }
 
+    fn query(s: &mut Store, dir: Option<u64>, op: u64, part: &[u8]) -> Result<Vec<u8>> {
+        let mut packet = [0; HEADER + SIZE];
+        let room = if op == LOOKUP { 1 } else { PAGE as u32 };
+        let header = [
+            VERSION,
+            s.epoch,
+            s.serial + 1,
+            op,
+            DIRECTORY_HANDLE as u64,
+            location(dir, room).unwrap(),
+            part.len() as u64,
+            u64::MAX,
+            0,
+        ];
+        for (out, n) in packet.chunks_exact_mut(8).zip(header) {
+            out.copy_from_slice(&n.to_le_bytes());
+        }
+        packet[HEADER..HEADER + part.len()].copy_from_slice(part);
+        let mut reply = Vec::new();
+        let n = s.apply(&packet, &[], &mut reply)?;
+        assert_eq!(n, reply.len());
+        assert!(n > 0 && n <= SIZE);
+        Ok(reply)
+    }
+    fn list(s: &mut Store, dir: Option<u64>) -> usize {
+        let mut after = Vec::new();
+        let mut pages = 0;
+        loop {
+            let before = s.files.len();
+            let reply = query(s, dir, LIST, &after).unwrap();
+            pages += 1;
+            if reply.last() == Some(&1) {
+                return pages;
+            }
+            assert!(s.files.len() > before);
+            after = s.files.last().unwrap().name.clone().unwrap();
+        }
+    }
     #[test]
-    fn link_budget_counts_live_inodes_before_commit() {
+    fn symlinks_span_pages_without_a_boot_budget() {
         let temp = Temp::new();
         let mut ram = vec![0; CONTENT + BLOCKS * SIZE];
         let mut s = Store::open(&temp.0, 1048576, &mut ram).unwrap();
@@ -572,25 +713,41 @@ mod tests {
         assert_eq!(send(&mut s, REMOVE, 0, 0, b"", |_| {}), Ok(0));
         assert_eq!(
             send(&mut s, SYMLINK, 33, 0o777, &payload(33), |_| {}),
-            Err(Errno(28))
-        );
-        assert_eq!(send(&mut s, REMOVE, 32, 0, b"", |_| {}), Ok(0));
-        assert_eq!(
-            send(&mut s, SYMLINK, 33, 0o777, &payload(33), |_| {}),
             Ok(33)
         );
         drop(s);
-        assert_eq!(
-            Store::open(&temp.0, 1048576, &mut ram).unwrap().files.len(),
-            32
-        );
+        let mut s = Store::open(&temp.0, 1048576, &mut ram).unwrap();
+        assert!(s.files.is_empty());
+        assert_eq!(list(&mut s, None), 33);
+        assert_eq!(s.files.len(), 33);
+    }
+    #[test]
+    fn lazy_lookup_never_delegates_an_external_alias() {
+        let temp = Temp::new();
+        let mut ram = vec![0; CONTENT + BLOCKS * SIZE];
+        let mut s = Store::open(&temp.0, 1048576, &mut ram).unwrap();
+        s.fs.open_at(ROOT, b"/outside", CREATE_EXCLUSIVE_RDWR, 0o644)
+            .unwrap();
+        s.fs.link_at(ROOT, b"/outside", ROOT, b"/tmp/alias")
+            .unwrap();
+        s.fs.open_at(ROOT, b"/tmp/a", CREATE_EXCLUSIVE_RDWR, 0o644)
+            .unwrap();
+        drop(s);
+        let mut s = Store::open(&temp.0, 1048576, &mut ram).unwrap();
+        assert_eq!(query(&mut s, None, LOOKUP, b".."), Err(Errno(22)));
+        assert_eq!(query(&mut s, None, LOOKUP, b"alias"), Err(Errno(18)));
+        assert_eq!(query(&mut s, None, LIST, b""), Err(Errno(18)));
+        assert!(s.files.is_empty());
+        assert_eq!(query(&mut s, None, LOOKUP, b"missing").unwrap(), vec![0]);
+        query(&mut s, None, LOOKUP, b"a").unwrap();
+        assert_eq!(s.files.len(), 1);
     }
     #[test]
     fn reads_are_bounded_and_boot_never_materializes_regular_contents() {
         let temp = Temp::new();
         let mut ram = vec![0xa5; CONTENT + BLOCKS * SIZE];
         let mut s = Store::open(&temp.0, 1048576, &mut ram).unwrap();
-        for slot in 0..MAX as u64 {
+        for slot in 0..96u64 {
             let name = format!("file{slot:02}");
             assert_eq!(
                 send(&mut s, CREATE, slot, 0o600, name.as_bytes(), |_| {}),
@@ -598,11 +755,16 @@ mod tests {
             );
         }
         let offset = (SIZE * 21) as u64;
-        let last = MAX as u64 - 1;
+        let last = 63u64;
         assert_eq!(send(&mut s, WRITE, last, offset + 3, b"end", |_| {}), Ok(3));
         drop(s);
         let mut s = Store::open(&temp.0, 1048576, &mut ram).unwrap();
-        assert!(ram[CONTENT..].iter().all(|&b| b == 0xa5));
+        assert!(ram[RETIRED..].iter().all(|&b| b == 0xa5));
+        assert!(s.files.is_empty());
+        query(&mut s, None, LOOKUP, b"file63").unwrap();
+        assert_eq!(s.files.len(), 1);
+        assert_eq!(list(&mut s, None), 3);
+        assert_eq!(s.files.len(), 96);
         let id = s
             .files
             .iter()
@@ -628,9 +790,10 @@ mod tests {
                 out.copy_from_slice(&value.to_le_bytes())
             }
             let mut reply = Vec::new();
-            assert_eq!(s.apply(&packet, &mut reply), Ok(expected.len()));
+            assert_eq!(s.apply(&packet, &[], &mut reply), Ok(expected.len()));
             assert_eq!(reply, expected);
         }
+        let last = id;
         assert_eq!(send(&mut s, REMOVE, last, 0, b"", |_| {}), Ok(0));
         assert_eq!(
             send(&mut s, CREATE, GENERATION + last, 0o600, b"reused", |h| h
@@ -674,6 +837,11 @@ mod tests {
         assert_eq!(send(&mut s, WRITE, 3, 3, b"d", |_| {}), Ok(1));
         drop(s);
         let mut s = Store::open(&temp.0, 128, &mut ram).unwrap();
+        assert_eq!(list(&mut s, None), 1);
+        assert_eq!(s.files.len(), 2);
+        let parent = s.files.iter().find(|g| g.directory).unwrap().token;
+        let reply = query(&mut s, Some(parent), LIST, b"").unwrap();
+        assert!(reply.windows(8).any(|w| w == b"../alias"));
         let slot = |name: &[u8]| {
             s.files
                 .iter()
@@ -689,7 +857,6 @@ mod tests {
         assert_eq!(s.files[file].object, s.files[alias].object);
         assert_eq!(s.files[file].parent, dir);
         assert_eq!(send(&mut s, READ, file as u64, 0, b"", |_| {}), Ok(4));
-        assert_eq!(&ram[CONTENT..][..8], b"../alias");
         for id in [file, link, dir] {
             assert_eq!(send(&mut s, REMOVE, id as u64, 0, b"", |_| {}), Ok(0));
         }
@@ -763,12 +930,15 @@ mod tests {
         );
         drop(s);
         let mut s = Store::open(&temp.0, 16, &mut ram).unwrap();
+        list(&mut s, None);
         assert_eq!(s.files.len(), 2);
         let id = s.files.iter().position(|g| g.fd.is_none()).unwrap();
         assert_eq!(s.files[id].name.as_deref(), Some(b"sock".as_slice()));
         assert_eq!(send(&mut s, REMOVE, id as u64, 0, b"", |_| {}), Ok(0));
         drop(s);
-        assert_eq!(Store::open(&temp.0, 16, &mut ram).unwrap().files.len(), 1);
+        let mut s = Store::open(&temp.0, 16, &mut ram).unwrap();
+        list(&mut s, None);
+        assert_eq!(s.files.len(), 1);
     }
     #[test]
     fn grants_are_exclusive_and_reject_stale_or_invalid_transfers() {

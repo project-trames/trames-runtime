@@ -276,6 +276,14 @@ pub(super) struct Request {
     other: Option<Rc<Notify>>,
 }
 impl Request {
+    // A directory transport error on a later sendmmsg destination
+    // cannot undo messages already published to their recipients.
+    pub(super) fn query_error(&self, error: u32) -> ResultCode {
+        match &self.op {
+            Operation::Batch(batch) if batch.completed() != 0 => Ok(batch.completed()),
+            _ => Err(error),
+        }
+    }
     pub(super) fn input_file(&self) -> Option<&wait::Send> {
         if let Operation::Message(msg) = &self.op {
             msg.send.as_ref()
@@ -350,6 +358,9 @@ impl Request {
                 r
             }
         };
+        if files.root.query_needed() {
+            return None;
+        }
         if result == Err(11) && !nonblock && !expired && !interrupted {
             socket.notify.add(bit);
             if let Some(other) = &self.other {

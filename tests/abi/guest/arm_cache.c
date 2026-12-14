@@ -62,8 +62,9 @@ static int send_file(void) {
     return 0;
 }
 static int concurrent(void) {
-    long f=open("f",0);
-    check(f>=0);
+    long f=open("f",0),warm=open("alias",0);
+    check(f>=0 && warm>=0);
+    closefd(warm);
     long child=call(220,17,0,0);
     if(!child) {
         check(!later());
@@ -209,7 +210,9 @@ static int pair(void) {
 }
 static int changed(void) {
     long alias=open("other",2);
-    check(alias>=0);
+    long warm=open("bash",0);
+    check(alias>=0 && warm>=0);
+    closefd(warm);
     long child=call(220,17,0,0);
     if(!child) {
         // The first block is in flight. A same-size write through a

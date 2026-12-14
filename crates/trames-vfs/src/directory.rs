@@ -181,6 +181,15 @@ pub(super) fn children<'a, T>(
         visited: 0,
     }
 }
+impl<T> Children<'_, T> {
+    pub(super) fn after(mut self, name: &[u8]) -> Self {
+        let mut start = self.prefix.clone();
+        start.extend_from_slice(name);
+        start.push(0);
+        self.range = self.paths.range(start..);
+        self
+    }
+}
 impl<'a, T> Iterator for Children<'a, T> {
     type Item = (&'a [u8], &'a T);
     fn next(&mut self) -> Option<Self::Item> {

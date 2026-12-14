@@ -20,6 +20,7 @@ TREE = (
     'parent-move', 'detached', 'scoped', 'cycle', 'aliases', 'link-flags',
     'directory-errors', 'exchange-tree', 'enumerated', 'socket-alias',
     'prepare-tree', 'recover-tree', 'check-tree', 'cwd-fork', 'deep', 'empty-path',
+    'targeted', 'paged', 'hidden-alias', 'cold-symlink', 'cold-sendmmsg', 'cold-inode',
 )
 
 
@@ -28,8 +29,9 @@ def check(args, archive, image=None):
     lib = root / LIB
     paths = ['pqr' if k == 'p' else k for k in 'abcdefghijklmnop']
     paths += list('ABCDEFGHIJ') + ['KLM', 'N', 'O', 'P']
+    paths += ['sQRSV', 'TU']
     if image:
-        paths += ['s', 't', 'u', 'v']
+        paths += ['t', 'u', 'v']
     for group in paths:
         with tempfile.TemporaryDirectory() as d:
             folder = Path(d)
@@ -47,7 +49,9 @@ def check(args, archive, image=None):
                 store = (folder / 'disk', '8' if k == 't' else '8192')
                 print('running', name, flush=True)
                 mode = {'u': '--store-delay', 'v': '--store-early'}.get(k, '--store')
-                report = run(args.runner, folder / 'path.ram', ram, b'', 0x4d350000, store, mode)
+                directory = []
+                report = run(args.runner, folder / 'path.ram', ram, b'', 0x4d350000, store, mode,
+                             directory=directory)
                 requests, _, parked, completed, blocked, progress, idle, stale, early = report[4:]
                 if k in 'uv' and (requests, parked, completed) != (2, 2, 2):
                     raise ValueError(f'unbalanced bind: {report}')
@@ -57,7 +61,11 @@ def check(args, archive, image=None):
                     raise ValueError(f'no early completion: {report}')
                 if k == 'r' and report[4]:
                     raise ValueError('removed nodes returned after reboot')
-                print(name, *report, flush=True)
+                queries = {'s': [0, 0, 0], 'Q': [3, 0, 0], 'R': [2, 5, 0], 'S': [4, 0, 0],
+                           'T': [0, 0, 0], 'U': [3, 0, 0], 'V': [4, 0, 0]}
+                if k in queries and directory != queries[k]:
+                    raise ValueError(f'{name} unexpected directory requests {directory}')
+                print(name, *report, *directory, flush=True)
 
 
 if __name__ == '__main__':

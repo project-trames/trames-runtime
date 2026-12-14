@@ -47,6 +47,9 @@ impl Batch {
             current: None,
         })
     }
+    pub(super) fn completed(&self) -> u64 {
+        self.cursor.completed()
+    }
     pub(super) fn flags(&self) -> u32 {
         self.direction.flags(self.flags, self.cursor.completed())
     }
@@ -113,6 +116,7 @@ impl Batch {
     ) -> ResultCode {
         while self.cursor.completed() < self.count {
             match self.transfer(files, socket, immediate, wait) {
+                Err(_) if files.root.query_needed() => return Err(11),
                 Ok(None) => return Err(11),
                 Err(e) if self.cursor.completed() == 0 => return Err(e),
                 Err(e) => {

@@ -238,7 +238,7 @@ impl Root {
     fn child(&self, dir: usize, part: &[u8]) -> Result<usize, u32> {
         if let Some(v) = &self.1 {
             if dir == v.dir || dir >= v.base {
-                return v.lookup(dir, part).map(|i| i + v.base).ok_or(2);
+                return v.child(dir, part);
             }
         }
         let mut name = [0; 100];

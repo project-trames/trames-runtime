@@ -70,9 +70,17 @@ def check(args, archive, image=None):
                 print('running', label, flush=True)
                 ram = bundle(image, archive, ['/bin/probe', k], b'')
                 store = (folder / 'disk', '8192' if k == 'i' else '8388608')
-                result = run(args.runner, folder / 'image.ram', ram, b'', 0x4d350000, store, mode)
+                directory = []
+                result = run(args.runner, folder / 'image.ram', ram, b'', 0x4d350000, store, mode,
+                             directory=directory)
+                lookups = 0 if k in 'aijmo' or k == 'k' and i == 0 else (
+                    3 if k == 'v' else 2 if k in 'dfgpqsuw' else 1)
+                # Bash checks the link count of its working directory.
+                if directory != [lookups, 0, int(k in 'pquv')]:
+                    raise ValueError(f'{label} unexpected namespace requests {directory}')
+                expected += sum(directory)
                 count, _, parked, completed, blocked, progress, idle, stale, early = result[4:]
-                print(label, *result, flush=True)
+                print(label, *result, *directory, flush=True)
                 # The O_DSYNC quota case flushes its committed prefix while
                 # the writer remains parked for the failed second block.
                 waits = expected - int(k == 'i')
@@ -80,7 +88,7 @@ def check(args, archive, image=None):
                     raise ValueError(f'{label} expected {expected} transfers: {result}')
                 # While both execs need the grant they take turns. Either
                 # image can begin first, or finish before the other starts.
-                if k == 'v' and blocked > 2 * small + 1:
+                if k == 'v' and blocked > 2 * (small + 1) + 1:
                     raise ValueError(f'small exec starved: {result}')
                 contenders = 2 if k == 'w' else 1
                 if mode == '--store-delay' and (blocked != contenders or not min(progress, idle, stale)):

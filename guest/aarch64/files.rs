@@ -393,6 +393,7 @@ impl Files {
         }
         let mut done = 0usize;
         let mut pos = ofd.pos.borrow().value;
+        self.root.directory_page(dir, pos)?;
         while let Some((id, name, next)) = self.root.next(dir, pos) {
             let len = (20 + name.len()).next_multiple_of(8);
             if len > count as usize - done {
@@ -401,7 +402,7 @@ impl Files {
                 }
                 break;
             }
-            let mut record = [0u8; 128];
+            let mut record = [0u8; 280];
             record[..8].copy_from_slice(&self.root.number(id).to_le_bytes());
             record[8..16].copy_from_slice(&next.to_le_bytes());
             record[16..18].copy_from_slice(&(len as u16).to_le_bytes());
@@ -446,7 +447,7 @@ impl Files {
                 Object::Stream(channel) => stream_stat(*channel),
                 Object::Node(id) => stat(
                     self.root.number(*id),
-                    self.root.links(*id),
+                    self.root.links(*id)?,
                     self.root.node(*id),
                     self.root.length(*id) as u64,
                 ),
@@ -462,7 +463,7 @@ impl Files {
             output,
             &stat(
                 self.root.number(id),
-                self.root.links(id),
+                self.root.links(id)?,
                 self.root.node(id),
                 self.root.length(id) as u64,
             ),
@@ -808,37 +809,46 @@ impl Files {
 pub fn call(n: u32, args: [u64; 6]) -> Outcome {
     let mut owner = FILES.0.borrow_mut();
     let files = owner.as_mut().unwrap();
-    let busy = files.root.pending();
-    if busy && files.conflicts(n, args) {
-        return Outcome::Wait;
-    }
-    if let Some(call) = files.begin(n, args) {
-        return match call {
-            Ok(call) => files.drive(call),
-            Err(e) => Outcome::Ready(Err(e)),
-        };
-    }
-    let result = if n == 200 {
-        let Some(result) = files.bind(args).transpose() else {
+    files.dispatch(n, args)
+}
+
+impl Files {
+    fn dispatch(&mut self, n: u32, args: [u64; 6]) -> Outcome {
+        let busy = self.root.pending();
+        if busy && self.conflicts(n, args) {
             return Outcome::Wait;
-        };
-        result
-    } else {
-        files.call(n, args)
-    };
-    if busy && result.is_ok() {
-        super::schedule::io_record(3)
-    }
-    if !busy && files.root.pending() {
-        let value = result.unwrap();
-        files.resume.get_or_insert(if n == 81 {
-            Resume::Sync
+        }
+        if let Some(call) = self.begin(n, args) {
+            return match call {
+                Ok(call) => self.drive(call),
+                Err(e) => Outcome::Ready(Err(e)),
+            };
+        }
+        let result = if n == 200 {
+            let Some(result) = self.bind(args).transpose() else {
+                return Outcome::Wait;
+            };
+            result
         } else {
-            Resume::Return(value)
-        });
-        Outcome::Submit
-    } else {
-        Outcome::Ready(result)
+            self.call(n, args)
+        };
+        if self.root.query_needed() {
+            return self.query(wait::Call::Path(n, args));
+        }
+        if busy && result.is_ok() {
+            super::schedule::io_record(3)
+        }
+        if !busy && self.root.pending() {
+            let value = result.unwrap();
+            self.resume.get_or_insert(if n == 81 {
+                Resume::Sync
+            } else {
+                Resume::Return(value)
+            });
+            Outcome::Submit
+        } else {
+            Outcome::Ready(result)
+        }
     }
 }
 

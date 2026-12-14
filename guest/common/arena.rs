@@ -301,6 +301,20 @@ fn check_gate() {
     }
 }
 
+/// Remaining small-allocation budget on the boot CPU. The separate
+/// fixed-size 64 KiB pool cannot satisfy ordinary metadata allocations.
+#[cfg(all(target_arch = "aarch64", not(test)))]
+pub fn metadata_room() -> usize {
+    check_gate();
+    // SAFETY: the boot CPU is the sole heap owner. No allocation or
+    // scheduling occurs while reading this snapshot.
+    let state = unsafe { &*HEAP.state.get() };
+    let blocks = (state.blocks.all ^ state.blocks.free).count_ones() as usize;
+    let capacity = CAPACITY * (1 + state.pools.len() / STRIDE);
+    // Leave one buddy pool's worth for syscall and transfer state.
+    capacity.saturating_sub(state.used - blocks * BLOCK + CAPACITY)
+}
+
 #[cfg(not(test))]
 pub fn report() {
     // SAFETY: called after dropping the final boot objects. This CPU owns

@@ -2,6 +2,48 @@
 //! VFS directory ops; original resource and namespace boundaries.
 use super::*;
 impl Vfs {
+    /// Bounded component cursor for an exclusively owned v4 disk. No
+    /// process pseudo-files, symlink traversal or directory offset edits.
+    pub fn disk_child_names(&self, fd: u32, after: &[u8], limit: usize) -> Result<Vec<Vec<u8>>> {
+        let d = self.descriptor(fd)?;
+        let open = d.open.borrow();
+        let node = open.node.as_ref().ok_or(Errno(20))?;
+        if !node.directory || open.flags.get() & O_PATH != 0 {
+            return Err(Errno(9));
+        }
+        let at = self.location(node, &self.mount_for_path(open.mount.as_ref()))?;
+        let filesystem = at.filesystem(self);
+        let fs = filesystem.borrow();
+        if fs.disk.is_none() {
+            return Err(Errno(95));
+        }
+        Ok(directory::children(&fs.paths, &at.key)
+            .after(after)
+            .take(limit)
+            .map(|(name, _)| name.to_vec())
+            .collect())
+    }
+
+    /// Check a multi-linked disk inode before delegating it. The v4
+    /// adapter owns the whole disk and serializes namespace changes.
+    /// Keep one surviving alias for linkat on an unlinked description.
+    pub fn disk_link_in_tree(&self, prefix: &[u8], inode: u64) -> Result<Vec<u8>> {
+        let fs = self.fs.borrow();
+        if fs.disk.is_none() || !prefix.ends_with(b"/") {
+            return Err(Errno(22));
+        }
+        let mut alias = None;
+        for (path, node) in &*fs.paths {
+            if node.borrow().inode == inode {
+                if !path.starts_with(prefix) {
+                    return Err(Errno(18));
+                }
+                alias = Some(path.clone());
+            }
+        }
+        alias.ok_or(Errno(2))
+    }
+
     pub fn chdir_fd(&mut self, fd: u32) -> Result<()> {
         let open = self.descriptor(fd)?.open;
         self.chdir_resolved((

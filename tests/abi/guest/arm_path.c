@@ -226,17 +226,6 @@ static int absent(void){
     check(stat("a",&x)==-2 && stat("b",&x)==-2);
     return 0;
 }
-static int full(void){
-    char name[]="f0";
-    for(int i=0;i<64;i++){
-        name[1]='A'+i;
-        check(!node(name,0100600));
-    }
-    long s=create(1);
-    check(bind(s,a)==-28 && stat("a",&x)==-2);
-    check(!unlink("fH") && !bind(s,a) && !stat("a",&x));
-    return 0;
-}
 static int limits(void){
     long fd=open("a",fresh);
     check(fd>=0 && put(fd,"12345678",8)==8 && !unlink("a"));
@@ -448,6 +437,120 @@ static int empty_path(void){
     check(!unlink("alias") && !unlink("next") && six(37,f,"",cwd,"again",0x1000,0)==-2);
     return 0;
 }
+// A cold 141-entry directory and a single unrelated sibling. The
+// last open file survives unlink, then its slot can be reused above 127.
+static void numbered(char *name,int i){
+    name[0]='f'; name[1]='0'+i/100; name[2]='0'+i/10%10; name[3]='0'+i%10; name[4]=0;
+}
+static void longest(char *name){
+    for(int i=0;i<255;i++)name[i]='z';
+    name[255]=0;
+}
+static int full(void){
+    check(!mkdir("tree") && !mkdir("sibling") && !chdir("tree"));
+    char name[256];
+    for(int i=0;i<140;i++){
+        numbered(name,i);
+        check(!node(name,0100600));
+    }
+    long held=open("f139",2);
+    check(held>=0 && put(held,"old",3)==3 && !unlink("f139"));
+    long replacement=open("f139",fresh);
+    check(replacement>=0 && put(replacement,"new",3)==3 && !fstat(held,&x) && !x.links);
+    check(!fstat(replacement,&y) && x.ino!=y.ino);
+    check(pread(held,buf,3)==3 && buf[0]=='o');
+    closefd(held);
+    long s=create(1);
+    check(!bind(s,a) && !stat("a",&x) && !unlink("a"));
+    longest(name);
+    check(!node(name,0100600));
+    check(!link("f139","../sibling/other") && !symlink("tree/f139","../current"));
+    return 0;
+}
+static int targeted(void){
+    // A missing name is cached without touching any siblings.
+    check(stat("tree/none",&x)==-2 && stat("tree/none",&x)==-2);
+    long fd=open("tree/f139",0);
+    check(fd>=0 && pread(fd,buf,3)==3 && buf[0]=='n' && !fstat(fd,&x));
+    check(x.links==2 && !stat("tree/f139",&y) && x.ino==y.ino);
+    return 0;
+}
+static int paged(void){
+    char name[256],seen[140]={0};
+    longest(name);
+    check(!chdir("tree") && !stat("f139",&x));
+    long dir=directory(".");
+    check(dir>=0);
+    int dots=0,files=0,wide=0;
+    for(;;){
+        long n=call(61,dir,buf,280);
+        check(n>=0);
+        if(!n)break;
+        for(long off=0;off<n;){
+            char *p=buf+off,*leaf=p+19;
+            unsigned span=*(unsigned short *)(p+16);
+            check(span>=24 && off+span<=n);
+            if(*leaf=='.')dots++;
+            else if(*leaf=='z'){
+                check(span==280 && !leaf[255]);
+                for(int j=0;j<255;j++)check(leaf[j]==name[j]);
+                wide++;
+            } else {
+                check(*leaf=='f' && !leaf[4] && p[18]==8);
+                int j=100*(leaf[1]-'0')+10*(leaf[2]-'0')+leaf[3]-'0';
+                check(j>=0 && j<140 && !seen[j]);
+                if(j==139)check(*(word*)p==x.ino);
+                seen[j]=1;
+                files++;
+            }
+            off+=span;
+        }
+    }
+    check(dots==2 && files==140 && wide==1);
+    check(!call(62,dir,0,0) && call(61,dir,buf,32)>0);
+    check(!stat(name,&x) && stat("none",&x)==-2);
+    return 0;
+}
+static int hidden_alias(void){
+    long f=open("tree/f139",0);
+    check(f>=0 && !unlink("tree/f139") && !fstat(f,&x) && x.links==1);
+    // No Guest lookup of sibling/other has occurred in this VM.
+    check(!six(37,f,"",cwd,"again",0x1000,0));
+    check(!stat("sibling/other",&y) && x.ino==y.ino && y.links==2);
+    check(!stat("again",&x) && x.ino==y.ino && x.links==2);
+    return 0;
+}
+static int identity(void){
+    // This VM has never looked up the other name. Recycling the last
+    // known grant must not change the inode observed through that alias.
+    check(!stat("again",&x) && x.links==2 && !unlink("again"));
+    check(!mkdir("replacement"));
+    check(!stat("sibling/other",&y) && y.links==1 && x.ino==y.ino);
+    return 0;
+}
+static int cold_batch(void){
+    struct message {
+        const char *name; word len; struct vector *vec; word count;
+        void *control; word cap; unsigned flags;
+    };
+    struct multi { struct message msg; unsigned written; };
+    _Static_assert(sizeof(struct multi)==64,"AArch64 mmsghdr");
+    const char via[]="\1\0via",missing[]="\1\0missing";
+    long server=create(2),client=create(2);
+    check(!bind(server,a));
+    struct vector data[]={{"x",1},{"y",1},{"z",1}};
+    struct multi packets[]={
+        {{a,sizeof a,data,1,0,0,0},0},
+        {{via,sizeof via,data+1,1,0,0,0},0},
+        {{missing,sizeof missing,data+2,1,0,0,0},0},
+    };
+    check(four(269,client,packets,3,0)==2);
+    check(packets[0].written==1 && packets[1].written==1 && !packets[2].written);
+    check(receive(server,buf,1)==1 && buf[0]=='x');
+    check(receive(server,buf,1)==1 && buf[0]=='y');
+    check(receive(server,buf,1)==-11);
+    return 0;
+}
 int main(int argc,char **argv){
     if(argc!=2 || call(49,"tmp",0,0))return 254;
     switch(argv[1][0]){
@@ -470,6 +573,12 @@ int main(int argc,char **argv){
         case 'q': return recover();
         case 'r': return absent();
         case 's': return full();
+        case 'T': check(!symlink("a","via")); return 0;
+        case 'U': return cold_batch();
+        case 'V': return identity();
+        case 'Q': return targeted();
+        case 'R': return paged();
+        case 'S': return hidden_alias();
         case 't': return limits();
         case 'u': return concurrent(1);
         case 'v': return concurrent(0);

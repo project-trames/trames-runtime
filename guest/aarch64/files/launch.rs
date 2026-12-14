@@ -98,6 +98,11 @@ impl Pending {
                 )),
             )
             .map_err(|e| if e >= 0xe000 { 8 } else { e });
+        if files.root.query_needed() {
+            let wait = files.root.submit_query()?;
+            files.defer_exec(self, wait);
+            return Ok(None);
+        }
         if let Some((id, pos)) = self.stage.missing.take() {
             files.root.fetch(id, pos)?;
             files.defer_exec(self, false);

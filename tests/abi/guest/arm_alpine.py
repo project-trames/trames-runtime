@@ -120,7 +120,7 @@ def bundle(image, volume, argv, stdin, environ=ENV):
     return ram
 
 
-def run(runner, path, ram, expected, code, store=None, control='--store', process=False):
+def run(runner, path, ram, expected, code, store=None, control='--store', process=False, directory=None):
     path.write_bytes(ram)
     mode = ['--exec'] if store is None else [control, *store]
     result = subprocess.run([runner, path, *mode], capture_output=True, text=True, timeout=8)
@@ -135,6 +135,10 @@ def run(runner, path, ram, expected, code, store=None, control='--store', proces
         raise ValueError(f'unexpected result {result}')
     if store is not None:
         count, service = map(int, re.search(r'^STORE (.*)$', out, re.M)[1].split())
+        if directory is not None:
+            directory.extend(map(int, re.search(r'^DIRECTORY (.*)$', out, re.M)[1].split()))
+            if len(directory) != 3 or sum(directory) > count:
+                raise ValueError(f'invalid directory counts {result}')
         io = list(map(int, re.search(r'^IO (.*)$', out, re.M)[1].split()))
         if control == '--store' and (io[0] != io[1] or io[0] > count or (count and not io[0])):
             raise ValueError(f'lost or duplicated wake {result}')

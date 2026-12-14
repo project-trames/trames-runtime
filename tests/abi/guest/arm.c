@@ -55,7 +55,7 @@ extern void store_close(void *);
 static void *store;
 static _Atomic uint64_t *completion;
 static unsigned char *response;
-static uint64_t requests, service, delivered, early;
+static uint64_t requests, service, delivered, early, metadata[3];
 static bool delay_io, early_io;
 
 // Only the existing disk worker writes the response. The single vCPU
@@ -75,11 +75,15 @@ static void completed(uint64_t serial, int64_t result, uint64_t ns,
     pulse(35);
 }
 static void transfer(unsigned char *ram) {
-    if (!store_call(store, ram, completed, delay_io ? 60 : 0)) exit(2);
+    uint64_t op;
+    memcpy(&op, ram + 0x134000 + 24, sizeof(op));
+    bool query = op >= 13 && op <= 15;
+    if (query) ++metadata[op - 13];
+    if (!store_call(store, ram, completed, delay_io && !query ? 60 : 0)) exit(2);
     ++requests;
     // Timing control only. The normal path immediately reenters.
-    if (delay_io) pulse(35); // inject a stale interrupt before the real reply
-    if (early_io) {
+    if (delay_io && !query) pulse(35); // inject a stale interrupt before the real reply
+    if (early_io && !query) {
         usleep(20000);
         if (atomic_load_explicit(&completion[0], memory_order_acquire) == requests) ++early;
     }
@@ -498,6 +502,8 @@ int main(int argc, char **argv) {
                (unsigned long long)records[1], (unsigned long long)records[2],
                (unsigned long long)records[3], (unsigned long long)records[4],
                (unsigned long long)records[5], (unsigned long long)early);
+        printf("DIRECTORY %llu %llu %llu\n", (unsigned long long)metadata[0],
+               (unsigned long long)metadata[1], (unsigned long long)metadata[2]);
         printf("STORE %llu %llu\n", (unsigned long long)requests, (unsigned long long)service);
     }
 #endif

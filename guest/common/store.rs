@@ -8,7 +8,11 @@ use super::{Node, Root, DIR, FILE, LINK, SOCK};
 pub(super) use abi::PREFIX;
 pub use abi::SIZE as BLOCK_SIZE;
 use abi::*;
-use alloc::{rc::Rc, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeSet, rc::Rc, vec::Vec};
+use core::cell::RefCell;
+#[path = "store/directory.rs"]
+mod directory;
+use directory::{Cursor, Query};
 
 struct Request {
     op: u64,
@@ -18,7 +22,7 @@ struct Request {
 }
 
 struct Leaf {
-    name: Vec<u8>,
+    name: Rc<[u8]>,
     token: u64,
     parent: usize,
     object: usize,
@@ -28,6 +32,9 @@ struct Leaf {
 // inode address the same data page range and metadata, even after unlink.
 #[derive(Default)]
 struct Object {
+    links: u32,
+    cursor: Cursor,
+    refs: usize,
     revision: u64,
     link: Vec<u8>,
     token: u64,
@@ -42,8 +49,14 @@ pub(super) struct Volume {
     epoch: u64,
     serial: u64,
     pending: Option<Request>,
-    leaves: Vec<Leaf>,
-    objects: Vec<Object>,
+    leaves: Vec<Box<Leaf>>,
+    objects: Vec<Box<Object>>,
+    query: RefCell<Option<Query>>,
+    root: Cursor,
+    root_links: Option<u32>,
+    negative: Vec<(usize, Vec<u8>)>,
+    detached: BTreeSet<usize>,
+    free_objects: Vec<usize>,
     pins: Vec<Rc<()>>,
     blocks: Cache,
 }
@@ -114,11 +127,6 @@ impl Volume {
             time: object.time,
         }
     }
-    pub(super) fn lookup(&self, parent: usize, name: &[u8]) -> Option<usize> {
-        self.leaves
-            .iter()
-            .position(|leaf| leaf.parent == parent && leaf.name == name && !name.is_empty())
-    }
     pub(super) fn parent(&self, id: usize) -> usize {
         self.leaves[id - self.base].parent
     }
@@ -135,26 +143,53 @@ impl Volume {
                 Some((id, &leaf.name[..], id as u64 + 3))
             })
     }
-    fn retired(&self) -> u64 {
-        let mut bits = 0;
-        for (id, leaf) in self.leaves.iter().enumerate() {
-            if leaf.name.is_empty() && Rc::strong_count(&self.pins[id]) == 1 {
-                bits |= 1 << id;
+    // SAFETY: EL1 owns the bitmap until the doorbell. Only unlinked
+    // grants are retired. A detached cwd still needs its parent chain.
+    fn retirement(&self) -> (usize, usize) {
+        let Some(&last) = self.detached.last() else {
+            return (self.leaves.len(), 0);
+        };
+        let count = last / 64 + 1;
+        let words = unsafe { core::slice::from_raw_parts_mut(RETIRED as *mut u64, count) };
+        words.fill(0);
+        for &id in &self.detached {
+            // Keep one canonical token while an unvisited hardlink still
+            // names this inode. The next lookup installs its own grant,
+            // after which the tombstone can be recycled normally.
+            let object = &self.objects[self.leaves[id].object];
+            if (object.links == 0 || object.refs > 1) && Rc::strong_count(&self.pins[id]) == 1 {
+                words[id / 64] |= 1 << (id % 64);
             }
         }
-        // An unlinked cwd or directory fd can still navigate "..".
-        for (id, leaf) in self.leaves.iter().enumerate() {
-            if self.objects[leaf.object].mode & 0o170000 != DIR || bits & (1 << id) != 0 {
+        // Only detached directories can have a detached parent.
+        for &id in &self.detached {
+            let leaf = &self.leaves[id];
+            if self.objects[leaf.object].mode & 0o170000 != DIR
+                || words[id / 64] & (1 << (id % 64)) != 0
+            {
                 continue;
             }
             let mut parent = leaf.parent;
             while parent != self.dir {
                 let slot = parent - self.base;
-                bits &= !(1 << slot);
+                if !self.leaves[slot].name.is_empty() {
+                    break;
+                }
+                words[slot / 64] &= !(1 << (slot % 64));
                 parent = self.leaves[slot].parent;
             }
         }
-        bits
+        let first = words
+            .iter()
+            .enumerate()
+            .find(|(_, w)| **w != 0)
+            .map_or(self.leaves.len(), |(i, w)| {
+                i * 64 + w.trailing_zeros() as usize
+            });
+        (
+            first,
+            words.iter().rposition(|w| *w != 0).map_or(0, |n| n + 1),
+        )
     }
     fn location(&self, dir: usize, value: u32) -> Result<u64, u32> {
         let tag = if dir == self.dir {
@@ -178,14 +213,34 @@ impl Volume {
             value,
         )
     }
-    fn free_object(&self, slot: usize) -> usize {
-        let mut used = 0u64;
-        for (i, leaf) in self.leaves.iter().enumerate() {
-            if i != slot {
-                used |= 1 << leaf.object
-            }
+    fn reserve(&mut self, n: usize) -> Result<(), u32> {
+        if self.leaves.len() + n > MAX {
+            return Err(28);
         }
-        used.trailing_ones() as usize
+        self.leaves.try_reserve(n).map_err(|_| 12u32)?;
+        self.objects.try_reserve(n).map_err(|_| 12u32)?;
+        let needed = (self.leaves.len() + n).saturating_sub(self.pins.len());
+        self.pins.try_reserve(needed).map_err(|_| 12u32)?;
+        // Bound metadata growth before the provider can publish new grants.
+        // A page holds at most SIZE bytes of variable data. Allow for
+        // buddy rounding, the slot, the inode and directory index nodes.
+        if crate::arena::metadata_room() < 2 * SIZE + n * 1024 {
+            return Err(12);
+        }
+        while self.pins.len() < self.leaves.len() + n {
+            self.pins.push(Rc::new(()));
+        }
+        Ok(())
+    }
+    fn add_object(&mut self, obj: Object) -> usize {
+        if let Some(id) = self.free_objects.pop() {
+            *self.objects[id] = obj;
+            id
+        } else {
+            let id = self.objects.len();
+            self.objects.push(Box::new(obj));
+            id
+        }
     }
     fn token(&self, op: u64, id: usize) -> Option<u64> {
         if id == DIRECTORY_HANDLE {
@@ -213,7 +268,11 @@ impl Volume {
             arg,
             bytes.len() as u64,
             u64::MAX,
-            if op == READ { 0 } else { self.retired() },
+            if matches!(op, READ | LOOKUP | LIST | ROOT_STAT) {
+                0
+            } else {
+                self.retirement().1 as u64
+            },
         ];
         assert!(bytes.len() <= SIZE);
         // SAFETY: the sole producer prepares this fixed window before
@@ -242,11 +301,11 @@ impl Root {
     /// Once during boot, with exclusive ownership of the supervisor
     /// window. A zero version means the read-only profile.
     pub unsafe fn attach(&mut self) -> Option<()> {
-        let [version, epoch, count] = unsafe { (CONTROL as *const [u64; 3]).read() };
+        let [version, epoch, cold] = unsafe { (CONTROL as *const [u64; 3]).read() };
         if version == 0 {
             return Some(());
         }
-        if version != VERSION || epoch == 0 || count > MAX as u64 {
+        if version != VERSION || epoch == 0 || cold > 1 {
             return None;
         }
         let dir = self.find(&PREFIX[..PREFIX.len() - 1]).ok()?;
@@ -254,87 +313,27 @@ impl Root {
             return None;
         }
         // SAFETY: the loader grants these nonoverlapping private ranges.
-        let mut v = Volume {
+        let v = Volume {
             dir,
             base: self.0.len(),
             epoch,
             serial: 0,
             pending: None,
-            leaves: Vec::with_capacity(MAX),
-            objects: (0..MAX).map(|_| Object::default()).collect(),
-            pins: (0..MAX).map(|_| Rc::new(())).collect(),
+            leaves: Vec::new(),
+            objects: Vec::new(),
+            pins: Vec::new(),
+            query: RefCell::new(None),
+            root: Cursor::new(cold == 0),
+            root_links: (cold == 0).then_some(2),
+            negative: Vec::new(),
+            detached: BTreeSet::new(),
+            free_objects: Vec::new(),
             blocks: Cache {
                 tags: [None; BLOCKS],
                 next: 0,
                 bytes: unsafe { &mut *(CONTENT as *mut [[u8; SIZE]; BLOCKS]) },
             },
         };
-        let mut link_at = 0;
-        let names = unsafe { &*(INDEX as *const [[u8; RECORD]; MAX]) };
-        for (id, rec) in names.iter().enumerate().take(count as usize) {
-            let size = u64::from_le_bytes(rec[..8].try_into().ok()?) as usize;
-            let mode = u32::from_le_bytes(rec[8..12].try_into().ok()?);
-            let len = u32::from_le_bytes(rec[12..16].try_into().ok()?) as usize;
-            let time = u64::from_le_bytes(rec[16..24].try_into().ok()?);
-            let raw_parent = u32::from_le_bytes(rec[PARENT..PARENT + 4].try_into().ok()?) as usize;
-            let object = u32::from_le_bytes(rec[OWNER..OWNER + 4].try_into().ok()?) as usize;
-            let parent = if raw_parent == DIRECTORY_HANDLE {
-                dir
-            } else {
-                if raw_parent >= id || v.node(raw_parent).kind() != DIR {
-                    return None;
-                }
-                v.base + raw_parent
-            };
-            if size as u64 > LIMIT || len > NAME || object > id {
-                return None;
-            }
-            let name = &rec[24..24 + len];
-            if !component(name) || v.lookup(parent, name).is_some() {
-                return None;
-            }
-            match mode & !0o777 {
-                DIR if size == 0 && object == id => (),
-                SOCK if size == 0 => (),
-                LINK if size > 0 && size < 4096 => (),
-                FILE => (),
-                _ => return None,
-            }
-            if object == id {
-                // The boot index packs symlink targets into the otherwise
-                // unused cache region. Copy only these before reusing it.
-                let link = if mode & !0o777 == LINK {
-                    let end = link_at + size;
-                    let data = v.blocks.bytes.as_flattened().get(link_at..end)?;
-                    if data.contains(&0) {
-                        return None;
-                    }
-                    link_at = end;
-                    data.to_vec()
-                } else {
-                    Vec::new()
-                };
-                v.objects[id] = Object {
-                    revision: 0,
-                    link,
-                    token: id as u64,
-                    len: size,
-                    mode,
-                    time,
-                };
-            } else if v.leaves[object].object != object
-                || v.objects[object].mode != mode
-                || v.objects[object].len != size
-            {
-                return None;
-            }
-            v.leaves.push(Leaf {
-                name: name.to_vec(),
-                token: id as u64,
-                parent,
-                object,
-            });
-        }
         self.1 = Some(v);
         Some(())
     }
@@ -402,30 +401,15 @@ impl Root {
         }
         index as u64 + 1
     }
-    pub fn links(&self, index: usize) -> u32 {
-        let Some(v) = &self.1 else { return 1 };
-        if index == v.dir || index >= v.base && v.node(index - v.base).kind() == DIR {
-            if index != v.dir && self.node(index).name.is_empty() {
-                return 0;
-            }
-            return 2 + v
-                .leaves
-                .iter()
-                .filter(|l| {
-                    l.parent == index
-                        && !l.name.is_empty()
-                        && v.objects[l.object].mode & 0o170000 == DIR
-                })
-                .count() as u32;
+    pub fn links(&self, index: usize) -> Result<u32, u32> {
+        let Some(v) = &self.1 else { return Ok(1) };
+        if index == v.dir {
+            return v.root_links.ok_or_else(|| v.need(ROOT_STAT, index, &[]));
         }
         if index < v.base {
-            return 1;
+            return Ok(1);
         }
-        let object = v.leaves[index - v.base].object;
-        v.leaves
-            .iter()
-            .filter(|l| l.object == object && !l.name.is_empty())
-            .count() as u32
+        Ok(v.objects[v.leaves[index - v.base].object].links)
     }
     pub fn create(&mut self, dir: usize, part: &[u8], mode: u32, kind: u32) -> Result<usize, u32> {
         let op = match kind {
@@ -444,11 +428,14 @@ impl Root {
         // AT_EMPTY_PATH can reference a deleted dentry while a different
         // name still reaches this inode. Never resurrect the final unlink.
         let object = v.leaves[id].object;
+        if v.objects[object].links == 0 {
+            return Err(2);
+        }
         let source = v
             .leaves
             .iter()
             .find(|leaf| leaf.object == object && !leaf.name.is_empty())
-            .ok_or(2u32)?;
+            .unwrap_or(&v.leaves[id]);
         let token = source.token.to_le_bytes();
         self.insert(dir, part, 0, HARDLINK, &token).map(|_| ())
     }
@@ -468,7 +455,8 @@ impl Root {
         if v.lookup(dir, part).is_some() {
             return Err(17);
         }
-        let id = (v.retired().trailing_zeros() as usize).min(v.leaves.len());
+        let id = v.retirement().0;
+        v.reserve(usize::from(id == v.leaves.len()))?;
         if id == MAX {
             return Err(28);
         }
@@ -489,6 +477,12 @@ impl Root {
         }
         let (v, id) = self.grant(index)?;
         let arg = v.location(dir, flags)?;
+        // An existing destination must have a grant before replacement
+        // or exchange so both ends of the move are updated atomically.
+        match v.child(dir, part) {
+            Ok(_) | Err(2) => (),
+            Err(e) => return Err(e),
+        }
         v.request(RENAME, id, arg, part)
     }
     fn grant(&mut self, index: usize) -> Result<(&mut Volume, usize), u32> {
@@ -539,58 +533,95 @@ impl Root {
         // is published until all copies below have returned.
         let bytes = unsafe { core::slice::from_raw_parts((CONTROL + HEADER) as *const u8, len) };
         match op {
+            LOOKUP | LIST if n != 0 && n <= SIZE => {
+                // SAFETY: the matching serial publishes this bounded response.
+                let data = unsafe { core::slice::from_raw_parts(RESPONSE as *const u8, n) };
+                return Some(v.receive(op, arg, bytes, data));
+            }
+            ROOT_STAT if (2..=u32::MAX as usize).contains(&n) => v.root_links = Some(n as u32),
             CREATE | SOCKET | MKDIR | SYMLINK | HARDLINK if n == id => {
                 let (parent, perm) = v.destination(arg);
                 let (name, extra) = entry(op, bytes)?;
                 let token = v.token(op, id)?;
+                if let Some(old) = v.leaves.get(id) {
+                    v.detached.remove(&id);
+                    v.objects[old.object].refs -= 1;
+                    if v.objects[old.object].refs == 0 {
+                        v.free_objects.push(old.object);
+                    }
+                    v.negative.retain(|(dir, _)| *dir != v.base + id);
+                }
                 let object = if op == HARDLINK {
                     let source = u64::from_le_bytes(extra.try_into().ok()?);
-                    v.leaves[(source % GENERATION) as usize].object
+                    let index = v.leaves[(source % GENERATION) as usize].object;
+                    v.objects[index].links += 1;
+                    index
                 } else {
-                    let object = v.free_object(id);
                     let kind = match op {
                         CREATE => FILE,
                         SOCKET => SOCK,
                         MKDIR => DIR,
                         _ => LINK,
                     };
-                    v.objects[object] = Object {
+                    if kind == DIR {
+                        v.adjust(parent, true);
+                    }
+                    v.add_object(Object {
+                        refs: 0,
+                        links: if kind == DIR { 2 } else { 1 },
+                        cursor: Cursor::new(true),
                         revision: 0,
                         link: extra.to_vec(),
                         token,
                         len: extra.len(),
                         mode: kind | perm,
                         time,
-                    };
-                    object
+                    })
                 };
+                v.objects[object].refs += 1;
                 let leaf = Leaf {
-                    name: name.to_vec(),
+                    name: name.into(),
                     token,
                     parent,
                     object,
                 };
+                v.register(parent, leaf.name.clone(), id);
                 if id == v.leaves.len() {
-                    v.leaves.push(leaf)
+                    v.leaves.push(Box::new(leaf))
                 } else {
-                    v.leaves[id] = leaf
+                    *v.leaves[id] = leaf
                 }
             }
-            REMOVE if n == 0 => v.leaves[id].name.clear(),
+            REMOVE if n == 0 => v.detach(id),
             RENAME if n == 0 => {
                 let (parent, flags) = v.destination(arg);
                 let target = v.lookup(parent, bytes);
                 if target.is_none_or(|i| v.leaves[i].object != v.leaves[id].object) {
-                    let old_parent = core::mem::replace(&mut v.leaves[id].parent, parent);
-                    let old = core::mem::replace(&mut v.leaves[id].name, bytes.to_vec());
-                    if let Some(other) = target {
-                        v.leaves[other].name = if flags == 2 {
-                            v.leaves[other].parent = old_parent;
-                            old
-                        } else {
-                            Vec::new()
-                        };
+                    let old_dir = v.leaves[id].parent;
+                    if v.node(id).kind() == DIR {
+                        v.adjust(old_dir, false);
+                        v.adjust(parent, true);
                     }
+                    if let Some(other) = target {
+                        if flags == 2 {
+                            if v.node(other).kind() == DIR {
+                                v.adjust(parent, false);
+                                v.adjust(old_dir, true);
+                            }
+                        } else {
+                            v.detach(other);
+                        }
+                    }
+                    let old = v.forget(id);
+                    v.leaves[id].parent = parent;
+                    v.leaves[id].name = bytes.into();
+                    if let Some(other) = target.filter(|_| flags == 2) {
+                        v.forget(other);
+                        v.leaves[other].parent = old_dir;
+                        v.leaves[other].name = old.clone();
+                        v.register(old_dir, old, other);
+                    }
+                    v.register(parent, v.leaves[id].name.clone(), id);
                 }
             }
             RESIZE if n == 0 => {
