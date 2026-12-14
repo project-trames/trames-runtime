@@ -104,9 +104,15 @@ pub(super) struct Sources {
     signals: Vec<Rc<Notify>>,
     pipes: Vec<Rc<RefCell<Pipe>>>,
     tty: bool,
+    inbox: bool,
+    earliest: Option<u64>,
 }
 impl Sources {
     pub fn clear(&mut self, files: &Files, bit: u16) {
+        self.earliest = None;
+        if core::mem::take(&mut self.inbox) {
+            process::signalfd_wait(false)
+        }
         for signal in self.signals.drain(..) {
             signal.remove(bit)
         }
@@ -117,7 +123,24 @@ impl Sources {
             files.tty.as_ref().unwrap().unsubscribe(bit)
         }
     }
-    pub fn subscribe(&self, files: &Files, bit: u16) -> bool {
+    pub(super) fn timer(&mut self, at: Option<u64>) {
+        if let Some(at) = at {
+            self.earliest = Some(self.earliest.map_or(at, |old| old.min(at)))
+        }
+    }
+    pub(super) fn signals(&mut self) {
+        self.inbox = true
+    }
+    pub fn subscribe(&mut self, files: &Files, bit: u16, timeout: Option<u64>) {
+        // The scheduler owns one alarm per task. A timerfd wake triggers
+        // a fresh scan, never an early timeout of the enclosing wait.
+        self.timer(timeout);
+        if let Some(at) = self.earliest {
+            schedule::alarm(at, None)
+        }
+        if self.inbox {
+            process::signalfd_wait(true)
+        }
         if self.tty {
             files.tty.as_ref().unwrap().subscribe(bit)
         }
@@ -127,9 +150,8 @@ impl Sources {
         for pipe in &self.pipes {
             pipe.borrow_mut().subscribe(bit)
         }
-        self.tty || !self.pipes.is_empty() || !self.signals.is_empty()
     }
-    fn track(&mut self, s: &Rc<Notify>) {
+    pub(super) fn track(&mut self, s: &Rc<Notify>) {
         if !self.signals.iter().any(|old| Rc::ptr_eq(old, s)) {
             self.signals.push(s.clone())
         }
@@ -161,6 +183,7 @@ impl Sources {
                 self.track(&s.notify);
                 s.events(mask)
             }
+            Object::Watch(w) => w.events(self, mask),
             Object::Event(c) => {
                 self.track(&c.notify);
                 (normal(c.data.poll(request(mask)), mask), c.data.epoch())
@@ -431,10 +454,7 @@ impl Wait {
             if process::interruptible() {
                 result = Err(4)
             } else if self.deadline.is_none_or(|d| irq::ticks() < d) {
-                self.sources.subscribe(files, bit);
-                if let Some(at) = self.deadline {
-                    schedule::alarm(at, None)
-                }
+                self.sources.subscribe(files, bit, self.deadline);
                 return None;
             }
         }

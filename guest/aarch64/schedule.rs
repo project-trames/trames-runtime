@@ -806,6 +806,9 @@ fn select(
         if !run.finished
             && run.retiring == 0
             && run.io.owner.is_none()
+            // A process can deliberately park indefinitely in a file or
+            // signal wait. Stay in WFI so a later interrupt can resume it.
+            && run.file_waiters == 0
             && !(super::exec::enabled() && super::files::listening())
             && run.alarms.iter().all(Option::is_none)
             && !q

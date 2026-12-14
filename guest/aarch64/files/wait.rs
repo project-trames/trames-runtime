@@ -21,15 +21,20 @@ impl Files {
         {
             return Some(unix::Request::new(self, n, a).map(|r| Call::Unix(Box::new(r))));
         }
-        if n == 73 {
-            return Some(Poll::new(a).map(Call::Poll));
+        if matches!(n, 72 | 73) {
+            return Some(Poll::new(n, a).map(Call::Poll));
         }
         if !matches!(n, 63..=66 | 71) {
             return None;
         }
         let open = &self.table.get(&(a[0] as u32))?.open;
         let tty = self.is_tty(open);
-        if !tty && !matches!(open.object, Object::Pipe(_) | Object::Event(_)) {
+        if !tty
+            && !matches!(
+                open.object,
+                Object::Pipe(_) | Object::Event(_) | Object::Watch(_)
+            )
+        {
             return None;
         }
         let read = matches!(n, 63 | 65);
@@ -65,6 +70,7 @@ impl Files {
             }
             Call::Unix(req) => req.progress(self, bit),
             Call::Epoll(wait) => wait.progress(self, bit),
+            Call::Io(io) if matches!(io.open.object, Object::Watch(_)) => io.watch(bit),
             Call::Io(io) if matches!(io.open.object, Object::Event(_)) => io.counter(bit),
             Call::Io(io) => io.pipe_progress(&self.root, bit),
             Call::Poll(poll) => poll.progress(self, bit),

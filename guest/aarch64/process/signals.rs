@@ -19,6 +19,10 @@ type Table = Gate<Active, ActionTable>;
 pub(super) struct Signals {
     actions: Option<Sighand<Table>>,
     queue: PendingQueue<()>,
+    // Only the reading task owns the subscription. The shared descriptor
+    // supplies a mask, never a pointer to the task which created it.
+    watching: bool,
+    generation: u64,
     // Synchronous data/instruction aborts keep their own siginfo even
     // if an asynchronous instance of the same signal is already queued.
     fault: Option<(u32, Info)>,
@@ -82,6 +86,26 @@ impl Signals {
         }
         None
     }
+}
+
+pub fn signalfd_wait(on: bool) {
+    schedule::with_state(|task| task.signals.watching = on)
+}
+pub fn signalfd_events(mask: u64) -> (bool, u64) {
+    schedule::with_state(|task| {
+        let s = &task.signals;
+        (s.pending() & mask != 0, s.generation)
+    })
+}
+pub fn signalfd_read(mask: u64) -> Option<[u8; 128]> {
+    schedule::with_state(|task| {
+        let queue = &mut task.signals.queue;
+        let number = queue.next(mask)?;
+        Some(trames_kernel::signal::write_signalfd(
+            number,
+            *queue.remove(&number)?,
+        ))
+    })
 }
 
 pub fn fault(number: u32, code: i32, address: u64) {
@@ -154,31 +178,39 @@ impl State {
     pub fn enqueue(&mut self, number: u32, info: Info) -> Result<bool, u32> {
         let action = self.signals.table().get(number as usize);
         discard_opposing(number, |n| self.signals.queue.discard(n));
-        if disposition(number, action) != Disposition::Ignore
-            || self.blocked(number) && action.handler != 1
-        {
+        if disposition(number, action) != Disposition::Ignore || self.blocked(number) {
             // Bound realtime FIFO storage in the resident boot heap.
             if number >= 32 && self.signals.queue.values().take(16).count() == 16 {
                 return Err(11);
             }
-            self.signals.queue.push(number, info)?;
+            if self.signals.queue.push(number, info)? {
+                self.signals.generation = self.signals.generation.wrapping_add(1);
+                // A shared mask may have changed in another process.
+                // As with Linux's sighand wait queue, recheck the current
+                // mask on arrival, without unblocking normal delivery.
+                if self.signals.watching {
+                    return Ok(true);
+                }
+            }
         }
         Ok(self.ready())
     }
     pub fn notice(&mut self, sender: u32, uid: u32, status: u8, code: i32) -> (bool, bool) {
         let action = self.signals.table().get(17);
         if action.child_notice(code) && (action.handler > 1 || self.mask & CHLD != 0) {
-            self.enqueue(
-                17,
-                Info {
-                    sender,
-                    uid,
-                    status: status.into(),
-                    code,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+            let wake = self
+                .enqueue(
+                    17,
+                    Info {
+                        sender,
+                        uid,
+                        status: status.into(),
+                        code,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            return (action.auto_reap(), wake);
         }
         (action.auto_reap(), self.ready())
     }

@@ -26,12 +26,14 @@ mod tty;
 mod unix;
 mod vectors;
 mod wait;
+mod watch;
 pub use tty::{interactive, listening, receive};
 
 enum Object {
     Pipe(pipe::End),
     Socket(Rc<unix::Socket>),
     Event(event::Counter),
+    Watch(watch::Watch),
     Epoll(event::Epoll),
     Stream(u32),
     Node(usize),
@@ -216,6 +218,7 @@ impl Files {
                     Object::Stream(_)
                         | Object::Pipe(_)
                         | Object::Socket(_)
+                        | Object::Watch(_)
                         | Object::Event(_)
                         | Object::Epoll(_)
                 )
@@ -361,7 +364,7 @@ impl Files {
             3 => Ok(slot.open.flags.get().into()),
             4 if matches!(
                 slot.open.object,
-                Object::Socket(_) | Object::Event(_) | Object::Epoll(_)
+                Object::Socket(_) | Object::Event(_) | Object::Watch(_) | Object::Epoll(_)
             ) =>
             {
                 pipe::control(&slot.open, cmd, arg)
@@ -438,7 +441,7 @@ impl Files {
             let bytes = match &self.slot(fd)?.open.object {
                 Object::Pipe(end) => end.stat(),
                 Object::Socket(s) => s.stat(),
-                Object::Event(_) | Object::Epoll(_) => event::stat(),
+                Object::Event(_) | Object::Watch(_) | Object::Epoll(_) => event::stat(),
                 Object::Stream(channel) => stream_stat(*channel),
                 Object::Node(id) => {
                     stat(*id, self.root.node(*id), self.root.data(*id).len() as u64)
@@ -476,6 +479,7 @@ impl Files {
                 Ok(name.len() as u64 + 1)
             }
             19..=21 => self.event(n, a),
+            74 | 85..=87 => self.watch(n, a),
             198 | 199 => self.socket_create(n, a),
             23 => self
                 .table
@@ -502,6 +506,7 @@ impl Files {
                 self.tty.as_mut().unwrap().ioctl(a[1] as u32, a[2])
             }
             29 => match &self.slot(fd)?.open.object {
+                Object::Watch(w) => w.ioctl(a[1] as u32, a[2]),
                 Object::Socket(s) => s.ioctl(a[1] as u32, a[2]),
                 Object::Pipe(end) => end.ioctl(a[1] as u32, a[2]),
                 _ => Err(25),
@@ -617,7 +622,11 @@ impl Files {
                 }
                 match ofd.object {
                     Object::Pipe(_) | Object::Socket(_) => Err(29),
-                    Object::Epoll(_) | Object::Event(_) => Err(22),
+                    // timerfd and signalfd use noop_llseek but do not
+                    // advertise positional I/O.
+                    Object::Watch(_) if n == 62 => Ok(0),
+                    Object::Watch(_) if matches!(n, 67 | 68) => Err(29),
+                    Object::Epoll(_) | Object::Event(_) | Object::Watch(_) => Err(22),
                     Object::Stream(channel) => {
                         a[0] = channel.into();
                         match n {

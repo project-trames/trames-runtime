@@ -8,7 +8,8 @@ mod signals;
 pub use resources::{limits, nofile};
 use signals::Signals;
 pub use signals::{
-    boundary, broken_pipe, fault, interruptible, poll_mask, restart, restore_on_return, suspend,
+    boundary, broken_pipe, fault, interruptible, poll_mask, restart, restore_on_return,
+    signalfd_events, signalfd_read, signalfd_wait, suspend,
 };
 use trames_execution::Aarch64Abi;
 use trames_kernel::{
@@ -61,6 +62,14 @@ impl trames_kernel::files::permission::Subject for Subject<'_> {
     fn inode_cap(&self, cap: u32, uid: u32, gid: u32) -> bool {
         self.0.inode_cap(cap, uid, gid)
     }
+}
+
+pub fn wake_alarm() -> bool {
+    schedule::with_state(|task| {
+        task.ids
+            .get_or_insert_with(Default::default)
+            .has_cap(trames_kernel::credentials::capabilities::WAKE_ALARM)
+    })
 }
 
 pub fn root_owner() -> bool {

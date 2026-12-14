@@ -40,6 +40,24 @@ fn realtime(now: u64) -> Duration {
     Duration::from_nanos(wall.saturating_add(elapsed(now)))
 }
 
+// Return the clock and hardware counter from one sample. Absolute wall
+// timers track the boot wall epoch, including already elapsed periods.
+pub fn sample(clock: u32) -> (Duration, u64) {
+    let now = irq::ticks();
+    let value = match clock {
+        0 | 8 => realtime(now),
+        _ => Duration::from_nanos(elapsed(now)),
+    };
+    (value, now)
+}
+
+pub fn after(now: u64, delay: Duration) -> u64 {
+    let hz = HZ.load(Relaxed);
+    let fraction = (u64::from(delay.subsec_nanos()) * hz).div_ceil(SECOND);
+    now.saturating_add(delay.as_secs().saturating_mul(hz))
+        .saturating_add(fraction)
+}
+
 pub fn monotonic() -> Duration {
     Duration::from_nanos(elapsed(irq::ticks()))
 }

@@ -3,6 +3,16 @@
 //! resolved against the issuing task when the transfer can make progress.
 use super::{memory, Files, ResultCode};
 use alloc::vec::Vec;
+use trames_execution::{Aarch64Abi, GuestAbi};
+
+// Reject ranges outside the ABI before a device consumes an event.
+// Missing mappings inside the range are still resolved at copy time.
+fn range(base: u64, count: u64) -> Result<(), u32> {
+    if base > Aarch64Abi::ADDRESS_LIMIT || count > Aarch64Abi::ADDRESS_LIMIT - base {
+        return Err(14);
+    }
+    Ok(())
+}
 
 pub(super) const MAX: usize = 0x7ffff000;
 
@@ -19,6 +29,7 @@ impl Buffers {
             if count > i64::MAX as u64 {
                 return Err(22);
             }
+            range(at, count)?;
             let remaining = MAX.min(count as usize);
             return Ok(Self {
                 single: (at, remaining),
@@ -42,6 +53,7 @@ impl Buffers {
             if len > i64::MAX as u64 {
                 return Err(22);
             }
+            range(base, len)?;
             let len = (len as usize).min(MAX - remaining);
             if len != 0 {
                 parts.push((base, len));

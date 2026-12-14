@@ -139,6 +139,19 @@ impl Timer {
             [self.epoch, 0],
         )
     }
+    /// TFD_IOC_SET_TICKS restores the unread count without changing
+    /// the timer's phase or arming a disarmed timer.
+    pub fn set_ticks(&mut self, ticks: u64) -> Result<(), Errno> {
+        if ticks == 0 {
+            return Err(Errno(22));
+        }
+        if self.cancelled {
+            return Err(Errno(125));
+        }
+        self.pending = ticks;
+        self.epoch = self.epoch.wrapping_add(1);
+        Ok(())
+    }
     pub fn take_ticks(&mut self) -> Result<u64, Errno> {
         let pending = core::mem::take(&mut self.pending);
         if core::mem::take(&mut self.cancelled) {
@@ -153,6 +166,24 @@ impl Timer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restored_count_replaces_pending_without_rearming() {
+        let mut t = Timer::default();
+        assert_eq!(t.set_ticks(0), Err(Errno(22)));
+        t.replace(Duration::from_secs(1), None).unwrap();
+        t.expire(Duration::from_secs(2));
+        let epoch = t.epoch();
+        t.set_ticks(9).unwrap();
+        assert!(t.deferred());
+        assert_ne!(t.epoch(), epoch);
+        assert_eq!(t.take_ticks(), Ok(9));
+        assert_eq!(t.take_ticks(), Err(Errno(11)));
+        t.clock_changed();
+        assert_eq!(t.set_ticks(4), Err(Errno(125)));
+        assert_eq!(t.take_ticks(), Err(Errno(125)));
+    }
+
     #[test]
     fn periodic_expirations_keep_phase_accumulate_and_saturate() {
         let mut timer = Timer::default();

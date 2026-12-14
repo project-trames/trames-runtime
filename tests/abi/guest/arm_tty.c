@@ -120,9 +120,13 @@ static int terminal(int guest) {
     check(call(73,&p,1,0)==1 && (p.ready&1));
     int n=-1;
     check(ioctl(0x541b,&n)==0 && n==4);
+    // The ABI rejects an out-of-range iovec before the line discipline
+    // starts. A missing mapping within range faults during the actual copy.
+    check(call(63,0,-1,1)==-14 && ioctl(0x541b,&n)==0 && n==4);
+    struct vector fault[]={{in,1},{(void *)-1,1}};
+    check(call(65,0,fault,2)==-14 && ioctl(0x541b,&n)==0 && n==4);
     if (guest) {
-        check(call(63,0,-1,1)==-14 && ioctl(0x541b,&n)==0 && n==4);
-        struct vector fault[]={{in,1},{(void *)-1,1}};
+        fault[1].at=0;
         check(call(65,0,fault,2)==1 && in[0]=='a');
     } else check(call(63,0,in,1)==1 && in[0]=='a');
     struct vector r[]={{in,1},{in+1,5}};

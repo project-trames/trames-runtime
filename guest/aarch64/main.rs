@@ -235,8 +235,8 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         | 57
         | 59
         | 61..=68
-        | 73
-        | 71
+        | 71..=74
+        | 85..=87
         | 78..=83
         | 166
         | 223
@@ -308,7 +308,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
     );
     if exec::enabled()
         && (matches!(number, 135 | 293)
-            || (io || matches!(number, 22 | 441 | 73 | 129..=131 | 138 | 240))
+            || (io || matches!(number, 22 | 441 | 72 | 73 | 129..=131 | 138 | 240))
                 && process::interruptible())
     {
         Action::Deliver
