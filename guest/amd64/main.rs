@@ -15,7 +15,13 @@ use trames_kernel::sync::guest::{Preemption, SingleCpu, SpinLock};
 
 extern crate alloc;
 mod anonymous;
+#[path = "../common/arena.rs"]
 mod arena;
+fn boot_cpu() -> bool {
+    !smp::secondary()
+}
+#[path = "../common/image.rs"]
+mod boot;
 mod console;
 mod futex;
 mod image;
@@ -24,6 +30,8 @@ mod schedule;
 mod smp;
 mod time;
 mod user;
+#[path = "../common/window.rs"]
+mod window;
 use schedule::Action;
 
 global_asm!(

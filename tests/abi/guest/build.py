@@ -165,7 +165,7 @@ def main():
         directory.mkdir(exist_ok=True)
     kernel = directory / 'guest-kernel'
     src = Path('guest/amd64')
-    subprocess.run([*args, '-Cno-redzone=yes', f'-Clink-arg=-T{src}/kernel.ld',
+    subprocess.run([*args, '-Cno-redzone=yes', '-Clink-arg=-Tguest/common/kernel.ld',
                     src / 'main.rs', '-o', kernel], check=True)
     inspect_code(kernel, 'x86_64', guest=True, simd=simd, avx=options.avx)
     tools = Path(subprocess.check_output(['rustc', '--print', 'target-libdir'],

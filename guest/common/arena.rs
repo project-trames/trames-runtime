@@ -176,7 +176,7 @@ static HEAP: Arena = Arena::new();
 
 #[cfg(not(test))]
 fn check_gate() {
-    if super::smp::secondary() || super::PREEMPT.disabled() {
+    if !super::boot_cpu() || super::PREEMPT.disabled() {
         super::finish(0xbad9)
     }
 }
@@ -184,7 +184,7 @@ fn check_gate() {
 #[cfg(not(test))]
 pub fn report() {
     // SAFETY: called after dropping the final boot objects. This CPU owns
-    // the heap and the reserved supervisor-only result page until OUT.
+    // the heap and the reserved supervisor-only result page until the final exit.
     unsafe {
         let state = &*HEAP.state.get();
         if !state.empty() {

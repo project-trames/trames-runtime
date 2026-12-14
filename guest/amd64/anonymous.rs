@@ -13,16 +13,14 @@ use core::{
 use trames_execution::{
     elf::PAGE_SIZE,
     memory::{
-        mapping::{self, AnonymousEdit, MappingAbi, Request},
+        mapping::AnonymousEdit,
         residency::{Admission, Residency},
         Access, Permissions,
     },
     X86_64Abi,
 };
 
-const COUNT: usize = 512;
-const BASE: u64 = 2 << 20;
-const END: u64 = BASE + COUNT as u64 * PAGE_SIZE;
+use crate::window::{self, start, BASE, COUNT, END};
 const TABLE: u64 = 0x7000;
 const ZERO: u64 = 0x8000;
 const NX: u64 = 1 << 63;
@@ -209,13 +207,6 @@ fn flush(index: usize) {
     }
 }
 
-fn start(address: u64, len: u64) -> Option<usize> {
-    if address < BASE || address.checked_add(len)? > END {
-        return None;
-    }
-    Some(((address - BASE) / PAGE_SIZE) as usize)
-}
-
 impl Space {
     fn changed(&mut self, index: usize, old: u64, next: u64) {
         if old & 1 != 0 {
@@ -254,43 +245,9 @@ impl Space {
     }
 
     fn map(&mut self, args: [u64; 6]) -> Result<u64, u32> {
-        let req = Request::parse::<X86_64Abi>(args, END - BASE)?;
-        req.validate_fixed::<X86_64Abi>(args[0])?;
-        // No file owner, sharing across address spaces, MAP_32BIT window,
-        // locked memory or population policy in this boot profile yet.
-        if req.shared || req.flags & 0x20 == 0 || req.flags & (0x40 | 0x2000 | 0x8000) != 0 {
-            return Err(38);
-        }
-        if req.len > END - BASE {
-            return Err(12);
-        }
-        let count = (req.len / PAGE_SIZE) as usize;
-        let free = |i: usize| self.mapped[i..i + count].iter().all(|p| !p);
-        let first = if req.fixed {
-            let i = start(args[0], req.len).ok_or(12u32)?;
-            if req.flags & 0x100000 != 0 && !free(i) {
-                return Err(17);
-            }
-            i
-        } else if let Some(i) = X86_64Abi::hint_address(args[0], req.flags)
-            .and_then(|addr| start(addr, req.len))
-            .filter(|&i| free(i))
-        {
-            i
-        } else {
-            let mut run = 0;
-            let last = self
-                .mapped
-                .iter()
-                .position(|p| {
-                    run = if *p { 0 } else { run + 1 };
-                    run == count
-                })
-                .ok_or(12u32)?;
-            last + 1 - count
-        };
-        let rights = X86_64Abi::permissions(args[2]);
-        for i in first..first + count {
+        let (range, rights) = window::place::<X86_64Abi>(&self.mapped, args)?;
+        let first = range.start;
+        for i in range {
             // Replace in one atomic step, including MAP_FIXED.
             let next = encode(rights, 0);
             let old = leaf(i).swap(next, AcqRel);
@@ -301,16 +258,10 @@ impl Space {
     }
 
     fn edit(&mut self, number: u32, args: [u64; 6]) -> Result<u64, u32> {
-        let Some((addr, len, op)) = mapping::edit::<X86_64Abi>(number, args[0], args[1], args[2])?
-        else {
+        let Some((range, op)) = window::edit::<X86_64Abi>(&self.mapped, number, args)? else {
             return Ok(0);
         };
-        let first = start(addr, len).ok_or(12u32)?;
-        let end = first + (len / PAGE_SIZE) as usize;
-        if op != AnonymousEdit::Unmap && self.mapped[first..end].iter().any(|p| !p) {
-            return Err(12);
-        }
-        for i in first..end {
+        for i in range {
             self.replace(i, op);
             if op == AnonymousEdit::Unmap {
                 self.mapped[i] = false;

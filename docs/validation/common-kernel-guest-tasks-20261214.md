@@ -35,7 +35,7 @@ macOS 和 Linux 分别通过两项独立分配器测试，覆盖 8,192 个小块
 沿用[内存测试](common-kernel-guest-memory-20261214.md)的工具链和启动器。Windows 使用 whpx.exe 并去掉原生 Linux 参数。带 AVX 的构建追加 `--avx`，产物位于对应 release/avx 目录。
 
 ```sh
-rustc --edition=2021 --test -Dwarnings guest/amd64/arena.rs -o target/arena-test
+rustc --edition=2021 --test -Dwarnings guest/common/arena.rs -o target/arena-test
 target/arena-test
 for workload in memory threads; do
     python3 -B tests/abi/guest/build.py --"$workload"
