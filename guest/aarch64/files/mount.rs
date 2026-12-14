@@ -38,9 +38,21 @@ impl Files {
             path(a[2], &mut buf)?;
         }
         if flags & REMOUNT != 0 {
-            if a[4] != 0 && !path(a[4], &mut buf)?.is_empty() {
+            let data = if a[4] == 0 {
+                &[][..]
+            } else {
+                path(a[4], &mut buf)?
+            };
+            let pts = if data.is_empty() {
+                None
+            } else if self.root.pts(target).is_some() {
+                Some(
+                    trames_kernel::files::terminal::devpts::DevptsOptions::parse(data)
+                        .map_err(|e| e.0)?,
+                )
+            } else {
                 return Err(95);
-            }
+            };
             if flags & MS_RDONLY != 0 {
                 if let Some(m) = self
                     .root
@@ -56,6 +68,9 @@ impl Files {
                 }
             }
             self.root.remount(target, options)?;
+            if let Some(o) = pts {
+                self.root.pts_mut(target).unwrap().reconfigure(o);
+            }
         } else if flags & BIND != 0 {
             let id = self.lookup(CWD, a[0], true, false)?;
             if self.root.node(id).kind() != DIR {
@@ -73,12 +88,7 @@ impl Files {
             } else {
                 path(a[4], &mut buf)?
             };
-            let tree = Tree::new(
-                &kind,
-                data,
-                self.tty.is_some(),
-                process::permission::new_inode(0, true, None),
-            )?;
+            let tree = Tree::new(&kind, data, process::permission::new_inode(0, true, None))?;
             let flags = if !options.strict_atime && flags & MS_NOATIME == 0 {
                 flags | MS_RELATIME
             } else {

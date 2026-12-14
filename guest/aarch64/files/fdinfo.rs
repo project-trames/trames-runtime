@@ -120,6 +120,9 @@ impl Info {
             },
             word(8)
         );
+        if let Some(index) = open.pty.as_ref().and_then(pty::End::tty_index) {
+            writeln!(text, "tty-index:\t{index}").unwrap();
+        }
         match &open.object {
             Object::Pid(handle) => {
                 let p = &handle.0.identity;
@@ -239,7 +242,9 @@ impl Files {
         }
         let (id, name, next) = self.root.next(dir, pos)?;
         Some((
-            self.root.number(id),
+            self.root
+                .pts(id)
+                .map_or_else(|| self.root.number(id), |p| p.ino(id)),
             (self.root.node(id).kind() >> 12) as u8,
             Cow::Borrowed(name),
             next,

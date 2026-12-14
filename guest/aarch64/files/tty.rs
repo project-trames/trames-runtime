@@ -44,7 +44,7 @@ impl Files {
         })
     }
     pub(super) fn is_tty(&self, open: &Description) -> bool {
-        matches!(open.object,Object::Node(id) if self.terminal(id))
+        open.pty.is_some() || matches!(open.object,Object::Node(id) if self.terminal(id))
     }
 }
 
@@ -83,7 +83,7 @@ pub fn receive() {
         let (used, signals, _) = device.line.master_input(bytes).unwrap();
         assert_eq!(used, len);
         for number in signals {
-            family::terminal_signal(device.line.foreground, number);
+            family::terminal_signal(1, device.line.foreground, number);
         }
         device.flush();
         device.grant();
@@ -145,7 +145,7 @@ impl Device {
     }
     fn send(&mut self, data: &[u8]) -> ResultCode {
         if self.line.lflag() & 256 != 0 && !data.is_empty() {
-            family::background_signal(self.line.foreground, 22)?;
+            family::background_signal(1, self.line.foreground, 22)?;
         }
         if self.line.flow_stopped && !data.is_empty() {
             return Err(11);
@@ -165,7 +165,7 @@ impl Device {
         }
         let mut buf = [0; 4096];
         let n = if read {
-            if let Err(e) = family::background_signal(self.line.foreground, 21) {
+            if let Err(e) = family::background_signal(1, self.line.foreground, 21) {
                 return Progress::Ready(Err(e));
             }
             match self.line.peek_input(&mut buf[..left.min(4096)]) {
@@ -231,7 +231,7 @@ impl Device {
             return Err(25);
         }
         if terminal_job_request(cmd) {
-            family::background_signal(self.line.foreground, 22)?;
+            family::background_signal(1, self.line.foreground, 22)?;
         }
         let mut input = [0; 44];
         let len = input_len(cmd);
@@ -257,13 +257,13 @@ impl Device {
             }
             0x5410 => {
                 let group = u32::from_le_bytes(input[..4].try_into().unwrap());
-                family::foreground(group)?;
+                family::foreground(1, group)?;
                 self.line.foreground = group;
             }
             0x5414 => {
                 if self.line.window != input[..8] {
                     self.line.window.copy_from_slice(&input[..8]);
-                    family::terminal_signal(self.line.foreground, 28);
+                    family::terminal_signal(1, self.line.foreground, 28);
                 }
             }
             _ => return Err(25),

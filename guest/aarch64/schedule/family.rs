@@ -401,9 +401,9 @@ impl Family {
 pub fn ids() -> (u32, u32) {
     FAMILY.0.borrow().ids(current().tgid).unwrap()
 }
-pub fn background_signal(foreground: u32, number: u32) -> Result<(), u32> {
+pub fn background_signal(terminal: u32, foreground: u32, number: u32) -> Result<(), u32> {
     let (group, session) = ids();
-    if session != 1 || group == foreground {
+    if session != terminal || group == foreground {
         return Ok(());
     }
     if with_state(|s| s.job_ignored(number)) {
@@ -423,10 +423,10 @@ pub fn background_signal(foreground: u32, number: u32) -> Result<(), u32> {
     if !managed {
         return Err(5);
     }
-    terminal_signal(group, number);
+    terminal_signal(session, group, number);
     Err(4)
 }
-pub fn foreground(group: u32) -> Result<(), u32> {
+pub fn foreground(session: u32, group: u32) -> Result<(), u32> {
     if group > i32::MAX as u32 {
         return Err(22);
     }
@@ -434,7 +434,7 @@ pub fn foreground(group: u32) -> Result<(), u32> {
     if !f.exists(group, None) {
         return Err(3);
     }
-    if !f.exists(group, Some(1)) {
+    if !f.exists(group, Some(session)) {
         return Err(1);
     }
     Ok(())

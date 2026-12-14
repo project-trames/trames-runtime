@@ -6,6 +6,7 @@ use alloc::vec;
 use alloc::{collections::VecDeque, vec::Vec};
 
 pub mod control;
+pub mod devpts;
 mod output;
 pub use output::ConsoleOutput;
 
@@ -150,12 +151,7 @@ impl Terminal {
         if count == 0 {
             return Ok(());
         }
-        if self.flow_stopped {
-            return Err(Errno(11));
-        }
-        if self.output_queue.is_empty() {
-            return Err(Errno(if closed { 5 } else { 11 }));
-        }
+        self.master_ready(closed)?;
         self.drain_into(count - usize::from(packet), packet, bytes);
         Ok(())
     }

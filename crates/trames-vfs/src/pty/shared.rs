@@ -159,52 +159,17 @@ impl PtyIo {
             && self.slaves.load(Ordering::Relaxed) == 0;
         tty.master_data_into(count, packet, closed, bytes)
     }
-    fn poll_locked(&self, tty: &Terminal, master: bool, events: u16) -> u16 {
-        if master {
-            let status = self.packet.load(Ordering::Relaxed)
-                && self.packet_status.load(Ordering::Relaxed) != 0;
-            (if !tty.flow_stopped && !tty.output_queue.is_empty() || status {
-                events & (1 | 0x40)
-            } else {
-                0
-            }) | (if status { events & 2 } else { 0 })
-                | (if tty.input_capacity() != 0 {
-                    events & (4 | 0x100)
-                } else {
-                    0
-                })
-                | (if self.slave_opened.load(Ordering::Relaxed)
-                    && self.slaves.load(Ordering::Relaxed) == 0
-                {
-                    16
-                } else {
-                    0
-                })
-        } else {
-            let alive = self.master_alive.load(Ordering::Relaxed);
-            (if tty.readable() || !alive {
-                events & (1 | 0x40)
-            } else {
-                0
-            }) | (if tty.output_writable() && alive {
-                events & (4 | 0x100)
-            } else {
-                0
-            }) | (if !alive { 16 | 8 } else { 0 })
-        }
-    }
     pub fn poll(&self, master: bool, events: u16) -> u16 {
         self.poll_state(master, events).0
     }
     pub(crate) fn poll_state(&self, master: bool, events: u16) -> (u16, [u64; 2]) {
         let tty = self.terminal.borrow();
-        (
-            self.poll_locked(&tty, master, events),
-            if master {
-                [tty.output_epoch, tty.input_space_epoch]
-            } else {
-                [tty.input_epoch, tty.output_space_epoch]
-            },
+        tty.pty_poll(
+            master,
+            events,
+            self.master_alive.load(Ordering::Relaxed),
+            self.slave_opened.load(Ordering::Relaxed) && self.slaves.load(Ordering::Relaxed) == 0,
+            self.packet.load(Ordering::Relaxed) && self.packet_status.load(Ordering::Relaxed) != 0,
         )
     }
     pub(crate) fn poll_epoch(&self, master: bool) -> [u64; 2] {

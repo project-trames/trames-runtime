@@ -48,6 +48,7 @@ mod namespace;
 pub mod pidfd;
 mod pipe;
 mod poll;
+pub(crate) mod pty;
 mod stat;
 mod statfs;
 mod transfer;
@@ -75,6 +76,7 @@ pub(crate) struct Description {
     pos: RefCell<PositionState>,
     lease: Option<inotify::Lease>,
     _pin: Option<Rc<()>>,
+    pty: Option<pty::End>,
 }
 struct Slot {
     open: Rc<Description>,
@@ -89,6 +91,7 @@ impl Slot {
                 pos: RefCell::default(),
                 lease: None,
                 _pin: None,
+                pty: None,
             }),
             flag: (flags & O_CLOEXEC != 0).into(),
         }
@@ -128,6 +131,7 @@ struct Files {
     hub: inotify::Hub,
     streams: [metadata::Local; 3],
     tty: Option<tty::Device>,
+    controllers: alloc::collections::BTreeMap<u32, alloc::rc::Weak<pty::Pair>>,
     waiting: [Option<wait::Call>; crate::schedule::TASKS],
     next_pipe: u64,
     unix: unix::Namespace,
@@ -162,6 +166,7 @@ pub fn mount(root: Root, terminal: Option<usize>, inputs: [usize; 2]) {
         hub: Default::default(),
         streams: Default::default(),
         tty: terminal.map(tty::Device::new),
+        controllers: Default::default(),
         waiting: [const { None }; crate::schedule::TASKS],
         next_pipe: 1,
         unix: Default::default(),
@@ -375,8 +380,12 @@ impl Files {
                 }
                 Leaf::Node(id) => (id, false),
             };
+        // A persistent create reserves an index. Its node is not
+        // readable until the pending grant completes.
+        let mut device = false;
         if !created {
             let node = self.root.node(id);
+            device = node.kind() == NULL;
             if flags & O_DIRECTORY != 0 && node.kind() != DIR {
                 return Err(20);
             }
@@ -395,7 +404,10 @@ impl Files {
                 {
                     return Err(13);
                 }
-                if self.terminal(id) && crate::schedule::family::ids().1 != 1 {
+                if node.name != b"/dev/tty"
+                    && self.terminal(id)
+                    && crate::schedule::family::ids().1 != 1
+                {
                     return Err(6);
                 }
                 let writing = flags & (3 | O_TRUNC) != 0;
@@ -420,14 +432,18 @@ impl Files {
                 }
             }
         }
-        let delayed = created || flags & O_TRUNC != 0 && self.root.node(id).kind() != NULL;
+        let delayed = created || flags & O_TRUNC != 0 && !device;
         let flags = if flags & O_PATH == 0 {
             (flags | O_LARGEFILE) & !(O_CREAT | 0x80 | O_TRUNC)
         } else {
             flags
         };
-        let mut slot = Slot::new(Object::Node(id), flags);
-        Rc::get_mut(&mut slot.open).unwrap()._pin = self.root.pin(id);
+        let (id, end) = if device {
+            self.pty_open(id, flags)?
+        } else {
+            (id, None)
+        };
+        let mut slot = self.node_slot(id, flags, end);
         if delayed && self.root.ram(id).is_none() {
             // No scheduling point since available(). Reserve before
             // notifying so dup3 sees EBUSY until publication or rollback.
@@ -592,6 +608,10 @@ impl Files {
             29 if self.is_tty(&self.slot(fd)?.open) => {
                 if self.slot(fd)?.open.flags.path_only() {
                     return Err(9);
+                }
+                let open = self.slot(fd)?.open.clone();
+                if let Some(end) = &open.pty {
+                    return end.ioctl(self, a[1] as u32, a[2]);
                 }
                 self.tty.as_mut().unwrap().ioctl(a[1] as u32, a[2])
             }
@@ -1055,6 +1075,7 @@ pub(crate) fn ioctl_buffer(fd: u32, cmd: u32) -> Option<(usize, bool)> {
         Object::Watch(w) => w.ioctl_buffer(cmd),
         Object::Socket(_) if matches!(cmd, 0x5411 | 0x541b) => Some((4, true)),
         Object::Pipe(_) if cmd == 0x541b => Some((4, true)),
+        _ if open.pty.is_some() => open.pty.as_ref()?.ioctl_buffer(cmd),
         _ if files.is_tty(open) => files.tty.as_ref()?.ioctl_buffer(cmd),
         _ => None,
     }

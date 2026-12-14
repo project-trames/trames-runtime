@@ -296,6 +296,9 @@ fn retire(task: Key, status: u64, failure: bool) {
         release_robust();
     }
     if memory::bank() != 0 {
+        if super::exec::enabled() {
+            super::files::pty::retire(task.tid);
+        }
         family::exit(task, status, failure)
     } else if super::exec::enabled() {
         family::pidfd::retire(task)

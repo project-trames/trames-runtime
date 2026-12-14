@@ -191,6 +191,11 @@ impl Sources {
             Object::Stream(0) if eof => (16, none),
             Object::Stream(0) => (mask & 0x41, none),
             Object::Stream(_) => (mask & 0x104, none),
+            Object::Node(_) if open.pty.is_some() => {
+                let end = open.pty.as_ref().unwrap();
+                self.track(&end.pair.notify);
+                end.events(mask)
+            }
             Object::Node(_) if files.is_tty(open) => {
                 self.tty = true;
                 (files.tty.as_ref().unwrap().events(mask), none)

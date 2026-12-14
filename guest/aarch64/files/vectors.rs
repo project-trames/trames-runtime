@@ -114,6 +114,24 @@ impl Buffers {
         }
         None
     }
+    pub fn peek_prefix(&self, out: &mut [u8]) -> Result<usize, u32> {
+        let mut copied = 0;
+        for &(mut at, mut len) in self.spans() {
+            while len > 0 && copied < out.len() {
+                let n = len.min(out.len() - copied).min(4096 - (at as usize & 4095));
+                if let Err(e) = memory::read(at, &mut out[copied..copied + n]) {
+                    return if copied == 0 { Err(e) } else { Ok(copied) };
+                }
+                copied += n;
+                len -= n;
+                at += n as u64;
+            }
+            if copied == out.len() {
+                break;
+            }
+        }
+        Ok(copied)
+    }
     pub fn peek(&self, mut out: &mut [u8]) -> Result<(), u32> {
         if self.parts.is_empty() {
             return memory::read(self.single.0, out);

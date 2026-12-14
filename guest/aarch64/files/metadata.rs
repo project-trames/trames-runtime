@@ -79,6 +79,16 @@ impl Files {
         } else {
             self.lookup(fd, a[1], flags & 0x100 == 0, false)?
         };
+        if self.root.pts(id).is_some() {
+            if self.root.read_only(id) {
+                return Err(30);
+            }
+            let next = change.apply(self.root.node(id).inode())?;
+            self.root.pts_mut(id).unwrap().attributes(id, next);
+            self.hub
+                .edit(crate::root::Edit::Attributes(self.root.entry(id)));
+            return Ok(0);
+        }
         if !self.root.writable(id) && !self.root.writable_dir(id) {
             return Err(30);
         }

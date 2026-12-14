@@ -140,18 +140,21 @@ fn deliver(f: &mut Family, key: Key, sig: u32, info: Info) -> Result<(), u32> {
     Ok(())
 }
 
-pub fn terminal_signal(group: u32, number: u32) {
+pub fn terminal_signal(session: u32, group: u32, number: u32) {
+    if session == 0 || group == 0 {
+        return;
+    }
     let mut f = FAMILY.0.borrow_mut();
     let info = Info {
         code: 128,
         ..Default::default()
     };
-    if group == 1 {
+    if session == 1 && group == 1 {
         deliver(&mut f, Key::INITIAL, number, info).unwrap();
     }
     for i in 0..TASKS {
         let Some(c) = &f.children[i] else { continue };
-        if c.session == 1 && c.record.group == group && !c.record.exited {
+        if c.session == session && c.record.group == group && !c.record.exited {
             let key = c.task;
             deliver(&mut f, key, number, info).unwrap();
         }

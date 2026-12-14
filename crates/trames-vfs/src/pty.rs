@@ -359,50 +359,10 @@ pub(super) struct Devpts {
     options: SharedCell<DevptsOptions>,
     device: u64,
 }
-#[derive(Clone)]
-struct DevptsOptions {
-    uid: Option<u32>,
-    gid: Option<u32>,
-    mode: u32,
-    ptmxmode: u32,
-    max: u32,
-}
+use trames_kernel_files::terminal::devpts::DevptsOptions;
 impl Devpts {
     fn options(data: &[u8]) -> Result<DevptsOptions> {
-        let mut uid = None;
-        let mut gid = None;
-        let mut mode = 0o600;
-        let mut ptmxmode = 0;
-        let mut max = 4096;
-        for item in data.split(|b| *b == b',').filter(|s| !s.is_empty()) {
-            if item == b"newinstance" {
-                continue;
-            }
-            let at = item.iter().position(|b| *b == b'=').ok_or(Errno(22))?;
-            let key = &item[..at];
-            let text = std::str::from_utf8(&item[at + 1..]).map_err(|_| Errno(22))?;
-            let radix = if matches!(key, b"mode" | b"ptmxmode") {
-                8
-            } else {
-                10
-            };
-            let value = u32::from_str_radix(text, radix).map_err(|_| Errno(22))?;
-            match key {
-                b"uid" if value != u32::MAX => uid = Some(value),
-                b"gid" if value != u32::MAX => gid = Some(value),
-                b"mode" => mode = value & 0o777,
-                b"ptmxmode" => ptmxmode = value & 0o777,
-                b"max" => max = value.min(4096),
-                _ => return Err(Errno(22)),
-            }
-        }
-        Ok(DevptsOptions {
-            uid,
-            gid,
-            mode,
-            ptmxmode,
-            max,
-        })
+        DevptsOptions::parse(data).map_err(|e| Errno(e.0))
     }
     pub(super) fn validate(data: &[u8]) -> Result<()> {
         Self::options(data).map(|_| ())

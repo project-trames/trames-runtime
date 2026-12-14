@@ -262,6 +262,10 @@ impl Files {
                 }
             })),
             Call::Io(io) if matches!(io.open.object, Object::Stream(_)) => io.stream(&self.root),
+            Call::Io(io) if io.open.pty.is_some() => {
+                let open = io.open.clone();
+                open.pty.as_ref().unwrap().progress(io, &self.root, bit)
+            }
             Call::Io(io) if self.is_tty(&io.open) => {
                 self.tty.as_mut().unwrap().progress(io, &self.root, bit)
             }

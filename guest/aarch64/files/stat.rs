@@ -80,6 +80,9 @@ impl Files {
             self.root.node(id),
             self.root.length(id) as u64,
         );
+        if let Some(pts) = self.root.pts(id) {
+            pts.stat(id, &mut bytes);
+        }
         if let Some(r) = self.root.ram(id) {
             bytes[64..72].copy_from_slice(&((r.allocated(id) / 512) as u64).to_le_bytes());
         }
@@ -100,6 +103,7 @@ fn stat(device: u64, number: u64, links: u32, node: Node<'_>, size: u64) -> [u8;
         let dev: u64 = match node.name {
             b"/dev/tty" => 0x500,
             b"/dev/console" => 0x501,
+            b"/dev/ptmx" | b"/dev/pts/ptmx" => 0x502,
             _ => 0x103,
         };
         bytes[32..40].copy_from_slice(&dev.to_le_bytes())

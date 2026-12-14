@@ -2,12 +2,15 @@
 //! Boot namespace. An attachment owns a view of a fixed kernel tree.
 //! No pathname, device or mount request crosses the provider boundary.
 use super::{parent, ramfs::Ram, Node, Root, Vec, DIR, FILE, MAX, NULL};
+use crate::files::pty::Instance;
 use alloc::{borrow::Cow, collections::BTreeMap, rc::Rc};
-use trames_kernel::files::mount::*;
+use trames_kernel::files::{mount::*, terminal::devpts::DevptsOptions};
 
 const SLOTS: usize = 32;
 pub(super) const FIXED: usize = 32;
-pub(super) const WIDTH: usize = 4096;
+pub(super) const RAM_WIDTH: usize = 4096;
+// devpts has two fixed entries in addition to 4096 possible slaves.
+const WIDTH: usize = 4098;
 pub(super) const STORE_BASE: usize = MAX + SLOTS * WIDTH;
 
 const fn entry(name: &'static [u8], mode: u32, data: &'static [u8]) -> Node<'static> {
@@ -43,6 +46,11 @@ const DEV: &[Node] = &[
     entry(b"/dev/null", NULL | 0o666, b""),
     entry(b"/dev/console", NULL | 0o600, b""),
     entry(b"/dev/tty", NULL | 0o666, b""),
+    entry(b"/dev/ptmx", NULL | 0o666, b""),
+];
+const PTS: &[Node] = &[
+    entry(b"/dev/pts", DIR | 0o755, b""),
+    entry(b"/dev/pts/ptmx", NULL, b""),
 ];
 pub(super) const PROC: &[Node] = &[
     dir(b"/proc"),
@@ -50,7 +58,7 @@ pub(super) const PROC: &[Node] = &[
     entry(
         b"/proc/filesystems",
         FILE | 0o444,
-        b"nodev\tproc\nnodev\tsysfs\nnodev\tdevtmpfs\nnodev\ttmpfs\n",
+        b"nodev\tproc\nnodev\tsysfs\nnodev\tdevtmpfs\nnodev\ttmpfs\nnodev\tdevpts\n",
     ),
     dir(b"/proc/self"),
     dir(b"/proc/self/fd"),
@@ -63,6 +71,7 @@ const _: () = assert!(SYS.len() <= FIXED && DEV.len() <= FIXED && PROC.len() <= 
 pub struct Tree {
     pub magic: u64,
     pub device: u64,
+    pts: Option<DevptsOptions>,
     options: Option<trames_kernel::files::tmpfs::Options>,
     nodes: &'static [Node<'static>],
 }
@@ -70,14 +79,14 @@ impl Tree {
     pub fn new(
         kind: &[u8],
         data: &[u8],
-        tty: bool,
         owner: trames_kernel::files::permission::Inode,
     ) -> Result<Self, u32> {
         let (magic, device, nodes) = match kind {
             b"sysfs" => (0x62656572, 12, SYS),
             b"proc" => (0x9fa0, 11, PROC),
             b"tmpfs" => (0x01021994, 0, TMP),
-            b"devtmpfs" => (0x01021994, 13, if tty { DEV } else { &DEV[..3] }),
+            b"devtmpfs" => (0x01021994, 13, DEV),
+            b"devpts" => (0x1cd1, 0, PTS),
             _ => return Err(19),
         };
         let options = if matches!(kind, b"tmpfs" | b"devtmpfs") {
@@ -86,7 +95,7 @@ impl Tree {
                 data,
                 memory,
                 memory / 2,
-                WIDTH - FIXED + 1,
+                RAM_WIDTH - FIXED + 1,
                 if kind == b"tmpfs" { 0o1777 } else { 0o755 },
             )
             .map_err(|e| e.0)?;
@@ -94,12 +103,17 @@ impl Tree {
             o.gid.get_or_insert(owner.gid);
             Some(o)
         } else {
-            if !data.is_empty() {
+            if kind != b"devpts" && !data.is_empty() {
                 return Err(95);
             }
             None
         };
         Ok(Self {
+            pts: if kind == b"devpts" {
+                Some(DevptsOptions::parse(data).map_err(|e| e.0)?)
+            } else {
+                None
+            },
             magic,
             device,
             options,
@@ -110,6 +124,7 @@ impl Tree {
 
 pub struct Mount {
     pub tree: Tree,
+    pub pts: Option<alloc::boxed::Box<Instance>>,
     pub ram: Option<alloc::boxed::Box<Ram>>,
     pub flags: u64,
     pub serial: u64,
@@ -152,12 +167,18 @@ impl Mount {
         if let Some(r) = self.dynamic(id) {
             return r.node(id);
         }
+        if let Some(pts) = &self.pts {
+            return pts.node(id);
+        }
         self.tree.nodes[index(id)]
     }
     fn local(&self, id: usize, i: usize) -> usize {
         id - index(id) + i
     }
     pub(super) fn child(&self, dir: usize, part: &[u8]) -> Result<usize, u32> {
+        if let Some(pts) = &self.pts {
+            return pts.child(part).ok_or(2);
+        }
         if let Some(r) = self.dynamic(dir) {
             if let Some(id) = r.child(dir, part) {
                 return Ok(id);
@@ -195,6 +216,7 @@ impl Mount {
                     )
                 })
             })
+            .or_else(|| self.pts.as_ref()?.next(pos))
             .or_else(|| self.dynamic(dir)?.next(dir, pos))
     }
 }
@@ -250,6 +272,22 @@ impl Root {
     }
     pub fn mounted(&self, id: usize) -> Option<&Mount> {
         self.3.slots.get(slot(id)?)?.as_ref()
+    }
+    pub fn pts(&self, id: usize) -> Option<&Instance> {
+        self.mounted(id)?.pts.as_deref()
+    }
+    pub fn pts_mut(&mut self, id: usize) -> Option<&mut Instance> {
+        self.3
+            .slots
+            .get_mut(slot(id)?)?
+            .as_mut()?
+            .pts
+            .as_deref_mut()
+    }
+    pub fn dev_pts(&self, id: usize) -> Result<usize, u32> {
+        let m = self.mounted(id).ok_or(19u32)?;
+        let dir = self.cover(m.child(m.local(id, 0), b"pts").map_err(|_| 19u32)?);
+        self.pts(dir).and_then(|p| p.child(b"ptmx")).ok_or(19)
     }
     pub fn ram(&self, id: usize) -> Option<&Ram> {
         self.mounted(id)?.dynamic(id)
@@ -344,7 +382,7 @@ impl Root {
         if self.node(target).name.is_empty() {
             return Err(2);
         }
-        if source.is_some() && tree.options.is_some() {
+        if source.is_some() && (tree.options.is_some() || tree.pts.is_some()) {
             return Err(95);
         }
         if crate::arena::metadata_room() < 24576 {
@@ -374,6 +412,9 @@ impl Root {
             alloc::boxed::Box::new(Ram::new(base(i), self.3.serial, opts, tree.nodes[0].name))
         });
         let m = Mount {
+            pts: tree
+                .pts
+                .map(|o| alloc::boxed::Box::new(Instance::new(base(i), o))),
             ram,
             tree,
             flags,

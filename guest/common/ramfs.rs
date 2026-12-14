@@ -107,7 +107,7 @@ impl Ram {
             used: 0,
             limit: options
                 .nodes
-                .min(super::mounts::WIDTH - super::mounts::FIXED + 1),
+                .min(super::mounts::RAM_WIDTH - super::mounts::FIXED + 1),
         }
     }
     pub fn capacity(&self) -> Capacity {
@@ -293,7 +293,7 @@ impl Ram {
         while self.names.contains_key(&self.hint) {
             self.hint += 1;
         }
-        if self.hint >= self.root + super::mounts::WIDTH {
+        if self.hint >= self.root + super::mounts::RAM_WIDTH {
             return Err(28);
         }
         Ok(self.hint)
