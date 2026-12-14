@@ -38,6 +38,7 @@ struct Space {
     frame: [u64; COUNT],
 }
 mod address;
+pub(crate) use address::STREAMS;
 mod demand;
 pub(crate) use address::{
     archive_window, has_cold, has_shared_writer, usage, FileFrame, ADDRESS_BYTES,

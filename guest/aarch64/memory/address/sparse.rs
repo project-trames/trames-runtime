@@ -18,7 +18,9 @@ const L2: u64 = 2 << 20;
 // Per-bank permanent roots occupy the gap between sparse L2 and L3.
 const ROOT: u64 = 3 << 20;
 const L3: u64 = 16 << 20;
-pub(super) const ROOT_ROOM: u64 = L3 - ROOT;
+// Bank zero reserves two MiB for optional EL1 stream rings.
+pub(crate) const STREAMS: u64 = GRANT + (4 << 20);
+pub(super) const ROOT_ROOM: u64 = STREAMS - GRANT - ROOT;
 pub(super) fn root(id: usize) -> u64 {
     base(id) + ROOT
 }
@@ -41,7 +43,7 @@ const _: () = assert!(
     GRANT + STRIDE * BANKS as u64 == START
         && size_of::<Space>() <= L2 as usize
         && L2 + TABLE_COUNT as u64 * 8 <= ROOT
-        && ROOT < L3
+        && STREAMS + (2 << 20) <= GRANT + L3
         && L3 + TABLE_COUNT as u64 * PAGE_SIZE <= DATA
         && END <= 1 << 39
 );

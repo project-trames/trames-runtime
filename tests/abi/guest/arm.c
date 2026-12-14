@@ -118,7 +118,7 @@ static uint64_t requests, service, delivered, early, metadata[3];
 static bool delay_io, early_io, fail_reads, audit_reads;
 // Limited to the explicit cold-read probe. Each record is a generation-
 // tagged file handle and a byte offset, never a Guest memory address.
-static uint64_t audit[1024][2];
+static uint64_t read_log[1024][2];
 static size_t audited;
 
 // Only the existing disk worker writes the response. The single vCPU
@@ -150,8 +150,8 @@ static void transfer(unsigned char *ram) {
     uint64_t op;
     memcpy(&op, ram + 0x134000 + 24, sizeof(op));
     if (audit_reads && op == 12) {
-        if (audited == sizeof(audit)/sizeof(audit[0])) exit(2);
-        memcpy(audit[audited++], ram + 0x134000 + 32, sizeof(audit[0]));
+        if (audited == sizeof(read_log)/sizeof(read_log[0])) exit(2);
+        memcpy(read_log[audited++], ram + 0x134000 + 32, sizeof(read_log[0]));
     }
     bool query = op >= 13 && op <= 15;
     if (query) ++metadata[op - 13];
@@ -205,6 +205,7 @@ static void *interrupt(void *unused) {
 }
 
 #include "arm_tty.h"
+#include "arm_forward.h"
 
 // One read-only supervisor page per single-vCPU dynamic launch.
 // The provider only replaces it while that vCPU is stopped.
@@ -214,10 +215,20 @@ static bool launch_device(unsigned char *ram, uint64_t address) {
             if (getentropy(ram + 0x132000 + i, 256)) exit(2);
         return true;
     }
+    if (listener >= 0 && address == FORWARD_BELL) {
+        notify_host();
+        return true;
+    }
     return tty && terminal(ram, address);
 }
 
 static void begin_interrupts(unsigned char *ram) {
+    if (listener >= 0) {
+        if (pipe(grant)) exit(2);
+        nonblocking(grant[1]);
+        if (pthread_create(&timer_thread, NULL, network, NULL)) exit(2);
+        return;
+    }
     if (tty) {
         if (pipe(grant) || pthread_create(&timer_thread, NULL, receive, ram)) exit(2);
         return;
@@ -234,10 +245,14 @@ static void begin_interrupts(unsigned char *ram) {
 }
 
 static void end_interrupts(void) {
-    if (tty) {
+    if (tty || listener >= 0) {
         close(grant[1]);
         if (pthread_join(timer_thread, NULL)) exit(2);
         close(grant[0]);
+        if (listener >= 0) {
+            printf("FORWARD %llu %llu %llu %llu %llu %llu %llu\n",
+                   accepted, retired, inbound, outbound, bells, interrupts, blocked);
+        }
         return;
     }
     if (!inject) return;
@@ -514,6 +529,7 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
 int main(int argc, char **argv) {
     tty = argc == 3 && !strcmp(argv[2], "--tty");
 #ifdef GUEST_STORE
+    if (argc == 7 && !strcmp(argv[2], "--forward-store")) authorized(argv[5], argv[6]);
     bool tty_store = argc == 5 && !strcmp(argv[2], "--tty-store");
     tty |= tty_store;
 #endif
@@ -527,7 +543,7 @@ int main(int argc, char **argv) {
     early_io = argc == 5 && !strcmp(argv[2], "--store-early");
     fail_reads = argc == 5 && !strcmp(argv[2], "--store-fail-read");
     audit_reads = argc == 5 && !strcmp(argv[2], "--store-audit");
-    bool writable = tty_store || audit_reads || fail_reads || delay_io || early_io || (argc == 5 && !strcmp(argv[2], "--store"));
+    bool writable = listener >= 0 || tty_store || audit_reads || fail_reads || delay_io || early_io || (argc == 5 && !strcmp(argv[2], "--store"));
     launch |= writable;
     exec_scratch = writable;
 #endif
@@ -581,6 +597,7 @@ int main(int argc, char **argv) {
         *(uint64_t *)(ram + 0x11f0b0) = CHILD_BASE + CHILD_BYTES;
         *(uint64_t *)(ram + 0x11f0b8) = volume_bytes;
         *(uint64_t *)(ram + 0x11f0c0) = SPARSE_BASE;
+        stream_setup(ram);
         if (!tty && getenv("TRAMES_GUEST_TIMEOUT_REPORT")) {
             atomic_store_explicit(&diagnostic, ram, memory_order_relaxed);
             if (signal(SIGALRM, timed_out) == SIG_ERR) return 2;
@@ -622,7 +639,7 @@ int main(int argc, char **argv) {
         if (audit_reads) {
             printf("BLOCKS");
             for (size_t i = 0; i < audited; ++i)
-                printf(" %llu,%llu", (unsigned long long)audit[i][0], (unsigned long long)audit[i][1]);
+                printf(" %llu,%llu", (unsigned long long)read_log[i][0], (unsigned long long)read_log[i][1]);
             putchar('\n');
         }
         printf("DIRECTORY %llu %llu %llu\n", (unsigned long long)metadata[0],

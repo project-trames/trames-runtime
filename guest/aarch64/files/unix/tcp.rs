@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Connected IP streams within one isolated network namespace. Both
 //! endpoints are local, so the common channel carries bytes directly.
-//! No host fd, route to the host, or synthetic packet pump is involved.
+//! Only a granted listener may also have a byte-stream peer in forward.rs.
+pub(in crate::files) mod forward;
 use super::*;
 use core::net::SocketAddr;
 use net::inet::{self, Binding};
@@ -10,6 +11,7 @@ use net::inet::{self, Binding};
 pub(super) struct Ports {
     sockets: Vec<Weak<Socket>>,
     cursor: u16,
+    clients: [Option<Rc<Socket>>; forward::LANES],
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -24,6 +26,7 @@ enum State {
 pub(super) struct Endpoint {
     pub family: u32,
     owner: u32,
+    forward: Cell<Option<forward::Lane>>,
     local: Cell<Option<SocketAddr>>,
     state: Cell<State>,
     remote: Cell<Option<SocketAddr>>,
@@ -36,10 +39,14 @@ pub(super) struct Endpoint {
 }
 
 impl Endpoint {
+    pub(super) fn forward_attached(&self) -> bool {
+        self.forward.get().is_some()
+    }
     pub fn new(family: u32) -> Self {
         Self {
             family,
             owner: identity()[1],
+            forward: Cell::new(None),
             local: Cell::new(None),
             state: Cell::new(State::Idle),
             remote: Cell::new(None),
@@ -241,6 +248,7 @@ impl Socket {
         }
         self.listen(backlog)?;
         self.promote(files);
+        forward::listening(ep.binding().unwrap());
         Ok(0)
     }
     fn fail(&self, code: u32) {

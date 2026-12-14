@@ -19,7 +19,7 @@ mod batch;
 mod control;
 mod message;
 mod route;
-mod tcp;
+pub(super) mod tcp;
 pub(super) use address::Binding;
 use message::Message;
 
@@ -195,7 +195,8 @@ impl Socket {
     fn changed(&self) {
         self.notify.wake();
         if let Some(peer) = self.other() {
-            peer.notify.wake()
+            peer.notify.wake();
+            peer.forward_progress();
         }
     }
     fn full_for(&self, sender: &Socket) -> bool {
@@ -272,11 +273,13 @@ impl Drop for Socket {
         if let Some(ip) = &self.tcp {
             ip.cancel();
         }
-        self.changed();
         let reset = self.pending_accept.get()
-            || self.tcp.is_some() && self.options.linger.get() == Some(Duration::ZERO);
+            || self.tcp.as_ref().is_some_and(|ip| {
+                ip.forward_attached() || self.options.linger.get() == Some(Duration::ZERO)
+            });
         let queue = self.with_data(|d, s| d.close(s, reset));
         drop(queue);
+        self.changed();
     }
 }
 impl Description {

@@ -620,6 +620,7 @@ impl Destination<'_> {
             target.incoming.borrow_mut().push(Rc::downgrade(r));
         }
         target.notify.wake();
+        target.forward_progress();
         Ok(n as u64)
     }
 }

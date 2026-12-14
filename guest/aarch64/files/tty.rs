@@ -9,7 +9,6 @@ use super::{
 use crate::schedule::TaskMask;
 use crate::schedule::{self, family};
 use core::{
-    arch::asm,
     cell::Cell,
     sync::atomic::{AtomicU32, Ordering},
 };
@@ -56,12 +55,6 @@ pub fn listening() -> bool {
         .as_ref()
         .and_then(|f| f.tty.as_ref())
         .is_some_and(|d| d.granted && d.waiters.get() != 0)
-}
-
-fn bell(port: u64) {
-    // SAFETY: EL1 device stores from W0. No preemption pin, queue
-    // guard or user mapping is held across the external request.
-    unsafe { asm!("dsb ish","str w0, [x1]","dmb ish",in("w0")1u32,in("x1")port,options(nostack)) }
 }
 
 pub fn receive() {

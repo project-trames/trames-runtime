@@ -14,6 +14,14 @@ use trames_kernel::files::{
     CloseOnExec, FileSlot, PositionState, Reservation, Seek, SeekError, Table,
 };
 
+fn bell(port: u64) {
+    // SAFETY: EL1 device stores from W0. No preemption pin, queue
+    // guard or user mapping is held across the external request.
+    unsafe {
+        core::arch::asm!("dsb ish","str w0, [x1]","dmb ish",in("w0")1u32,in("x1")port,options(nostack))
+    }
+}
+
 pub const fn limit() -> u32 {
     65536
 }
@@ -57,6 +65,7 @@ mod statfs;
 mod transfer;
 mod tty;
 mod unix;
+pub(crate) use unix::tcp::forward::{enabled as forwarding, receive as network_event};
 mod vectors;
 mod wait;
 mod watch;

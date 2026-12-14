@@ -14,6 +14,7 @@ mod context;
 pub(super) use context::{invalidate, stack_entry};
 mod pages;
 mod sparse;
+pub(crate) use sparse::STREAMS;
 pub(crate) const ADDRESS_BYTES: u64 = SIZE + sparse::SIZE;
 pub(crate) use backing::{changed, Frame as FileFrame};
 pub(super) use pages::admit;

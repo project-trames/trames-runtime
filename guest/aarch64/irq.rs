@@ -11,6 +11,7 @@ pub(super) const REDIST: usize = 0x2a000000;
 const RECALL: u64 = 32;
 const STORE: u64 = 35;
 const TTY: u64 = 36;
+const NETWORK: u64 = 37;
 const TIMER: u64 = 27;
 const SGI: u64 = 1;
 
@@ -79,16 +80,23 @@ extern "C" fn init_irq() {
         // provider sends only after both CPUs have entered the guest.
         unsafe {
             if super::exec::enabled() {
-                // Edge-triggered SPI 35 (disk) and optional 36 (console).
+                // Edge-triggered SPI 35 (disk) and optional 36 (console), 37 (streams).
                 let tty = super::files::interactive();
-                let lines = if tty { 24 } else { 8 };
+                let net = super::files::forwarding();
+                let lines = 8 | (u32::from(tty) << 4) | (u32::from(net) << 5);
                 write(DIST + 0x84, lines);
-                if tty {
+                if tty || net {
                     write(DIST + 0x424, 0x80808080);
                     ((DIST + 0x6120) as *mut u64).write_volatile(0);
                 }
                 write(DIST + 0x420, 0x80808080);
-                write(DIST + 0xc08, if tty { 0x280 } else { 0x80 });
+                if net {
+                    ((DIST + 0x6128) as *mut u64).write_volatile(0);
+                }
+                write(
+                    DIST + 0xc08,
+                    0x80 | (u32::from(tty) << 9) | (u32::from(net) << 11),
+                );
                 ((DIST + 0x6118) as *mut u64).write_volatile(0);
                 write(DIST + 0x104, lines);
                 wait_clear(DIST, 1 << 31);
@@ -353,6 +361,7 @@ fn acknowledge(user: bool) -> Action {
             }
         }
         RECALL => Action::Return,
+        NETWORK if super::exec::enabled() && super::files::forwarding() => Action::Return,
         TTY if super::files::interactive() => Action::Return,
         STORE if super::exec::enabled() => Action::Return,
         33 | 34 if id == 33 + smp::cpu() as u64 => Action::Freeze,
@@ -375,8 +384,12 @@ fn acknowledge(user: bool) -> Action {
     unsafe { asm!("msr ICC_EOIR1_EL1, {}", "isb", in(reg) id, options(nostack)) }
     // No active GIC interrupt, preemption pin or scheduler guard may
     // span an external return. The memory owner rechecks under SPACE.
-    if id == TTY {
-        super::files::receive();
+    if id == TTY || id == NETWORK {
+        if id == TTY {
+            super::files::receive();
+        } else {
+            super::files::network_event();
+        }
         if user {
             return if super::process::interruptible() {
                 Action::Deliver

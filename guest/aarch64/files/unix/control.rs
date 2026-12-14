@@ -9,6 +9,7 @@ pub(super) struct Options {
     stamp: Cell<u32>,
     pub(super) linger: Cell<Option<Duration>>,
     toggles: Cell<u32>,
+    pub(super) send_configured: Cell<bool>,
 }
 
 impl Options {
@@ -107,6 +108,7 @@ impl Socket {
                 let amount = channel::buffer_bytes(key == 8, value).min(CAP);
                 self.with_data(|d, s| d.set_buffer(s, key == 8, amount));
                 if key == 7 {
+                    opt.send_configured.set(true);
                     self.budget.set_limit_unnotified(amount)
                 }
                 self.changed()

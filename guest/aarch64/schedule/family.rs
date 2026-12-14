@@ -497,4 +497,4 @@ pub fn job(number: u32, a: [u64; 6]) -> Result<u64, u32> {
 
 mod send;
 pub(super) use send::stop;
-pub use send::{pid_signal, send, terminal_signal};
+pub use send::{pid_signal, send, shutdown_init, terminal_signal};

@@ -130,6 +130,20 @@ fn deliver(f: &mut Family, key: Key, sig: u32, info: Info) -> Result<(), u32> {
     Ok(())
 }
 
+pub fn shutdown_init() {
+    if let Some(key) = recipient(1, 15) {
+        let _ = deliver(
+            &mut FAMILY.0.borrow_mut(),
+            key,
+            15,
+            Info {
+                code: 128,
+                ..Default::default()
+            },
+        );
+    }
+}
+
 pub fn terminal_signal(session: u32, group: u32, number: u32) {
     if session == 0 || group == 0 {
         return;
