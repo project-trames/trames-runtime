@@ -778,7 +778,7 @@ impl Files {
     }
 
     fn complete(&mut self) -> Outcome {
-        let Some(result) = self.root.complete(wall_seconds()) else {
+        let Some(result) = self.root.complete(wall_seconds(), memory::changed) else {
             return Outcome::Stale;
         };
         let resume = self.resume.take().unwrap();
@@ -852,26 +852,36 @@ impl Files {
     }
 }
 
-// The archive is immutable for the VM lifetime. Never retain a reference
-// to the mutable v4 cache, or an fd that can be reused after mmap.
-pub fn mapping(fd: u32, write_shared: bool) -> Result<&'static [u8], u32> {
-    let owner = FILES.0.borrow();
-    let files = owner.as_ref().unwrap();
-    let desc = &files.slot(fd)?.open;
-    if desc.flags.path_only() {
-        return Err(9);
+impl Files {
+    fn mapping(&self, a: [u64; 6]) -> Result<memory::Mapping, u32> {
+        memory::Mapping::new(a, |shared| {
+            let desc = &self.slot(a[4] as u32)?.open;
+            if desc.flags.path_only() {
+                return Err(9);
+            }
+            let access = desc.flags.get() & 3;
+            if access == 1 || shared && a[2] & 2 != 0 && access != 2 {
+                return Err(13);
+            }
+            let Object::Node(id) = desc.object else {
+                return Err(19);
+            };
+            let node = self.root.node(id);
+            if node.kind() != FILE {
+                return Err(19);
+            }
+            if let Some(pin) = self.root.pin(id) {
+                // No writable shared mappings without dirty writeback.
+                // A read-only descriptor cannot be upgraded via mprotect.
+                if shared && access == 2 {
+                    return Err(19);
+                }
+                Ok(memory::Source::Volume(id, pin))
+            } else {
+                Ok(memory::Source::Archive(node.data))
+            }
+        })
     }
-    if desc.flags.get() & 3 == 1 || write_shared && desc.flags.get() & 3 != 2 {
-        return Err(13);
-    }
-    let Object::Node(id) = desc.object else {
-        return Err(19);
-    };
-    let node = files.root.node(id);
-    if node.kind() != FILE || files.root.writable(id) {
-        return Err(19);
-    }
-    Ok(node.data)
 }
 
 pub fn complete() -> Outcome {

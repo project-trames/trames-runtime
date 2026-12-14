@@ -31,6 +31,8 @@ def check(args, archive, image=None):
     installed = sum((path.stat().st_size + 8191) // 8192 for path in (bash, ld))
     small = elf_blocks(root / 'usr/bin/true')
     loaded = elf_blocks(bash) + elf_blocks(ld)
+    libraries = [root / LIB / name for name in ('libc.so.6', 'libtinfo.so.6')]
+    lib_blocks = sum((path.stat().st_size + 8191) // 8192 for path in libraries)
     cases = {
         'a': ('populate', 23), 'b': ('metadata', 0), 'c': ('readv-evict', 22),
         'd': ('alias-hits', 3), 'e': ('sendfile', 2), 'f': ('fork', 2),
@@ -43,10 +45,18 @@ def check(args, archive, image=None):
         't': ('relocate-interp', 3), 'u': ('split-interp', loaded + 2),
         'w': ('modified-exec', 2),
         'v': ('fork-execs', loaded + small),
+        'x': ('install-libraries', lib_blocks + 2),
+        'y': ('mapped-libraries', loaded + lib_blocks),
+        'z': ('vfork-libraries', loaded + lib_blocks),
+        # 21 cold blocks, three writes, three resizes, two unlinks
+        # and one create/write pair after the descriptors are closed.
+        'A': ('file-mapping', 21 + 3 + 3 + 2 + 2),
+        'B': ('mapping-rollback', 4),
+        'C': ('mapping-write-race', 4),
     }
-    groups = ['abcdeffgh' if image else 'abcdefgh', 'j']
+    groups = ['abcdeffgh' if image else 'abcdefgh', 'j', 'aA']
     if image:
-        groups += ['i', 'kl', 'mn', 'okwpqvturs']
+        groups += ['i', 'B', 'aC', 'kl', 'mn', 'okwpqvturs', 'oxyz']
     for group in groups:
         with tempfile.TemporaryDirectory() as d:
             folder = Path(d)
@@ -62,21 +72,22 @@ def check(args, archive, image=None):
                     print('native', label, flush=True)
                     continue
                 mode = '--store'
-                if k == 'w':
+                if k in 'wC':
                     mode = '--store-delay'
                 if k == 'f':
                     mode = '--store-early' if group[i-1] == k else '--store-delay'
                     label += mode
                 print('running', label, flush=True)
                 ram = bundle(image, archive, ['/bin/probe', k], b'')
-                store = (folder / 'disk', '8192' if k == 'i' else '8388608')
+                limit = 8192 if k == 'i' else (12 if 'x' in group else 8) << 20
+                store = (folder / 'disk', str(limit))
                 directory = []
                 result = run(args.runner, folder / 'image.ram', ram, b'', 0x4d350000, store, mode,
                              directory=directory)
-                lookups = 0 if k in 'aijmo' or k == 'k' and i == 0 else (
-                    3 if k == 'v' else 2 if k in 'dfgpqsuw' else 1)
+                lookups = 0 if k in 'aijmoB' or k == 'k' and i == 0 else (
+                    4 if k in 'yz' else 3 if k in 'vA' else 2 if k in 'dfgpqsuwxC' else 1)
                 # Bash checks the link count of its working directory.
-                if directory != [lookups, 0, int(k in 'pquv')]:
+                if directory != [lookups, 0, int(k in 'pquvyz')]:
                     raise ValueError(f'{label} unexpected namespace requests {directory}')
                 expected += sum(directory)
                 count, _, parked, completed, blocked, progress, idle, stale, early = result[4:]
@@ -90,7 +101,7 @@ def check(args, archive, image=None):
                 # image can begin first, or finish before the other starts.
                 if k == 'v' and blocked > 2 * (small + 1) + 1:
                     raise ValueError(f'small exec starved: {result}')
-                contenders = 2 if k == 'w' else 1
+                contenders = 2 if k in 'wC' else 1
                 if mode == '--store-delay' and (blocked != contenders or not min(progress, idle, stale)):
                     raise ValueError(f'no concurrent progress: {result}')
                 if mode == '--store-early' and not early:

@@ -512,7 +512,11 @@ impl Root {
         self.1.as_ref().is_some_and(|v| v.pending.is_some())
     }
 
-    pub fn complete(&mut self, time: u64) -> Option<Result<usize, u32>> {
+    pub fn complete(
+        &mut self,
+        time: u64,
+        changed: impl FnOnce(u64, usize, usize, &[u8]),
+    ) -> Option<Result<usize, u32>> {
         use core::sync::atomic::{AtomicU64, Ordering};
         let v = self.1.as_mut()?;
         v.pending.as_ref()?;
@@ -632,6 +636,7 @@ impl Root {
                     v.blocks.truncate(v.objects[id].token, end)
                 }
                 v.objects[id].revision = v.serial;
+                changed(v.base as u64 + v.objects[id].token + 1, old, end, &[]);
                 v.objects[id].len = end;
                 v.objects[id].time = time;
             }
@@ -641,6 +646,12 @@ impl Root {
                 let old = v.objects[id].len;
                 v.blocks.patch(v.objects[id].token, old, at, &bytes[..n]);
                 v.objects[id].revision = v.serial;
+                changed(
+                    v.base as u64 + v.objects[id].token + 1,
+                    old,
+                    at,
+                    &bytes[..n],
+                );
                 v.objects[id].len = old.max(at + n);
                 v.objects[id].time = time;
             }

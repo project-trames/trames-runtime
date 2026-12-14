@@ -9,10 +9,13 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
+mod backing;
 mod pages;
+pub(crate) use backing::changed;
 pub(super) use pages::admit;
 pub(crate) use pages::fault_signal;
 pub use pages::{brk, install, mapping};
+pub(crate) use pages::{release_files, retire_files, Mapping, Source};
 
 pub const BANKS: usize = 4;
 const EXEC: u64 = 640 << 20;
@@ -73,6 +76,14 @@ pub(super) fn init() {
             .step_by(BLOCK as usize)
             .chain((FIRST..FIRST + windows).step_by(BLOCK as usize))
             .chain((EXEC..scratch_end).step_by(BLOCK as usize))
+            .chain(
+                (backing::BASE..if backing::enabled() {
+                    backing::END
+                } else {
+                    backing::BASE
+                })
+                    .step_by(BLOCK as usize),
+            )
         {
             directory(addr).write_volatile(addr | PXN | UXN | 0x701);
         }

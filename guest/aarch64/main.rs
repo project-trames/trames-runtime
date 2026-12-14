@@ -202,7 +202,8 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
             frame.x[0] = 0;
             return Action::Yield;
         }
-        222 | 215 | 226 | 233 => memory::mapping(number, args),
+        222 if !exec::enabled() || args[3] & 0x20 != 0 => memory::mapping(number, args),
+        215 | 226 | 233 => memory::mapping(number, args),
         214 => memory::brk(args[0]),
         17
         | 19..=22
@@ -229,6 +230,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         | 85..=87
         | 78..=83
         | 166
+        | 222
         | 223
         | 267
             if exec::enabled() =>
@@ -309,6 +311,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
 
 fn finish_group(status: u64) -> ! {
     if exec::enabled() {
+        memory::release_files();
         files::release()
     }
     schedule::release_group();

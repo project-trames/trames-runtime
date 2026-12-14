@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Dynamic address space. An immutable archive remains pinned for the
-//! entire boot. A file page survives fd reuse and can be faulted again
-//! after discard. Writable overlay files require a separate backing owner.
+//! Dynamic address space. Archive references live for the entire boot.
+//! Writable-volume mappings own their clean frames through close, fork
+//! and discard. No translation holds a pointer into the eviction cache.
 use super::*;
 use crate::{
-    files,
     memory::{publish, USER, ZERO},
+    root::Root,
     window,
 };
 use trames_execution::{
@@ -16,9 +16,14 @@ use trames_execution::{
     Aarch64Abi,
 };
 
-#[derive(Clone, Copy)]
+use alloc::{rc::Rc, vec::Vec};
+use backing::Frame;
+
+#[derive(Clone)]
 struct Page {
-    source: u32, // immutable archive address, zero for anonymous
+    file: Option<Frame>,
+    cow: bool,
+    source: u32, // immutable archive address, zero otherwise
     length: u16, // zero with a nonzero source denotes a full page beyond EOF
     rights: Permissions,
     resident: bool,
@@ -26,6 +31,8 @@ struct Page {
     shared: bool,
 }
 const EMPTY: Page = Page {
+    file: None,
+    cow: false,
     source: 0,
     length: 0,
     rights: Permissions::NONE,
@@ -35,6 +42,7 @@ const EMPTY: Page = Page {
 };
 
 pub(super) struct Map {
+    files: usize,
     heap: u64,
     current: u64,
     mapped: [bool; ENTRIES],
@@ -56,37 +64,55 @@ fn address(i: usize) -> u64 {
     BASE + i as u64 * PAGE_SIZE
 }
 impl Page {
-    fn frame(self, id: usize, i: usize) -> u64 {
+    fn frame(&self, id: usize, i: usize) -> u64 {
         if !self.resident {
             0
         } else if self.zero {
             ZERO
+        } else if let Some(file) = self.file.as_ref().filter(|_| !self.cow) {
+            file.address(self.rights.execute)
         } else {
             private(id, i)
         }
     }
-    fn translation(self, id: usize, i: usize) -> u64 {
+    fn translation(&self, id: usize, i: usize) -> u64 {
         let frame = self.frame(id, i);
-        if self.rights.execute && !self.rights.read {
+        let mut rights = self.rights;
+        if self.file.is_some() && !self.cow {
+            rights.write = false;
+        }
+        if rights.execute && !rights.read {
             // AP=10 denies EL0 data accesses. UXN stays clear for
             // instruction fetch and PXN prevents privileged execution.
             user_page(
                 frame,
                 Permissions {
                     read: true,
-                    ..self.rights
+                    ..rights
                 },
             ) & !USER
         } else {
-            user_page(frame, self.rights)
+            user_page(frame, rights)
         }
     }
-    fn beyond(self) -> bool {
-        self.source != 0 && self.length == 0
+    fn beyond(&self) -> bool {
+        self.source != 0 && self.length == 0 || self.file.as_ref().is_some_and(Frame::beyond)
     }
-    fn set(&mut self, i: usize, next: Self) {
+    fn update(&self, i: usize) {
+        publish(address(i), self.translation(owner_id(), i));
+    }
+    fn discard(&mut self) {
+        self.resident = false;
+        self.zero = false;
+        self.cow = false;
+    }
+}
+impl Map {
+    fn set(&mut self, i: usize, next: Page) {
+        self.files += usize::from(next.file.is_some());
+        self.files -= usize::from(self.pages[i].file.is_some());
         publish(address(i), next.translation(owner_id(), i));
-        *self = next;
+        self.pages[i] = next;
     }
 }
 pub(super) fn init_heap(heap: u64) {
@@ -95,10 +121,67 @@ pub(super) fn init_heap(heap: u64) {
         m.current = heap;
     })
 }
+pub(super) fn revoke_eof() {
+    for id in 0..BANKS {
+        // SAFETY: no map borrow during completion. Inactive tables are
+        // detached and their TLBs have already been invalidated.
+        let m = unsafe { &mut *metadata(id) };
+        if m.files == 0 {
+            continue;
+        }
+        for (i, p) in m.pages.iter_mut().enumerate() {
+            if p.resident && p.file.as_ref().is_some_and(Frame::beyond) {
+                p.discard();
+                if id == owner_id() {
+                    p.update(i);
+                } else {
+                    unsafe {
+                        table(id).add(i).write_volatile(0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn retire_files() {
+    // A vfork child may only retire its own translations after exec.
+    if owner_id() != bank() {
+        return;
+    }
+    with_map(|m| {
+        if m.files == 0 {
+            return;
+        }
+        for i in 0..ENTRIES {
+            if m.pages[i].file.is_some() {
+                m.set(i, EMPTY);
+                m.mapped[i] = false;
+            }
+        }
+    });
+}
+pub(crate) fn release_files() {
+    // SAFETY: terminal VM exit, no further translations or frame reuse.
+    for id in 0..BANKS {
+        let m = unsafe { &mut *metadata(id) };
+        if m.files != 0 {
+            for p in &mut m.pages {
+                p.file = None;
+            }
+            m.files = 0;
+        }
+    }
+}
+
 pub(super) fn reset(heap: u64) {
     // SAFETY: detached, no outstanding map borrow, all-zero is empty.
     unsafe {
-        metadata(owner_id()).write_bytes(0, 1);
+        let m = metadata(owner_id());
+        if (*m).files != 0 {
+            core::ptr::drop_in_place(m);
+        }
+        m.write_bytes(0, 1);
         table(owner_id()).write_bytes(0, ENTRIES);
     }
     init_heap(heap);
@@ -108,10 +191,16 @@ pub(super) fn fork(id: usize) {
     // SAFETY: active and inactive metadata and tables are disjoint.
     // Never read from user VA, which may be PROT_NONE.
     unsafe {
-        metadata(id).copy_from_nonoverlapping(metadata(parent), 1);
+        let src = &*metadata(parent);
         let child = &mut *metadata(id);
-        for (i, p) in child.pages.iter().enumerate() {
-            if p.resident && !p.zero {
+        assert_eq!(child.files, 0);
+        child.heap = src.heap;
+        child.current = src.current;
+        child.mapped.copy_from_slice(&src.mapped);
+        child.files = src.files;
+        for (i, p) in child.pages.iter_mut().enumerate() {
+            *p = src.pages[i].clone();
+            if p.resident && !p.zero && (p.file.is_none() || p.cow) {
                 (private(id, i) as *mut u8)
                     .copy_from_nonoverlapping(private(parent, i) as *const u8, PAGE_SIZE as usize);
                 if p.rights.execute {
@@ -174,7 +263,7 @@ pub(crate) fn fault_signal(va: u64, access: Access) -> (u32, i32) {
     }
     with_map(|m| {
         let i = index(va);
-        let page = m.pages[i];
+        let page = &m.pages[i];
         if !m.mapped[i] {
             (11, 1)
         } else if page.rights.allows(access) && page.beyond() {
@@ -190,6 +279,24 @@ pub(in crate::memory) fn admit(va: u64, access: Access) -> bool {
         let page = &mut m.pages[i];
         if !page.rights.allows(access) || page.beyond() {
             return false;
+        }
+        if let Some(file) = &page.file {
+            if access == Access::Write && !page.cow {
+                // SAFETY: distinct, pinned frames and no EL0 writer. Use
+                // the supervisor alias even for execute-only mappings.
+                unsafe {
+                    (private(owner_id(), i) as *mut u8).copy_from_nonoverlapping(
+                        file.address(false) as *const u8,
+                        PAGE_SIZE as usize,
+                    );
+                }
+                page.cow = true;
+            } else if page.resident {
+                return true;
+            }
+            page.resident = true;
+            page.update(i);
+            return true;
         }
         if page.resident && (!page.zero || access != Access::Write) {
             return true;
@@ -207,14 +314,9 @@ pub(in crate::memory) fn admit(va: u64, access: Access) -> bool {
             };
             fill(i, data);
         }
-        page.set(
-            i,
-            Page {
-                resident: true,
-                zero,
-                ..*page
-            },
-        );
+        page.resident = true;
+        page.zero = zero;
+        page.update(i);
         true
     })
 }
@@ -231,7 +333,7 @@ pub fn brk(addr: u64) -> Result<u64, u32> {
         }
         for i in old..new {
             m.mapped[i] = true;
-            m.pages[i].set(
+            m.set(
                 i,
                 Page {
                     rights: Permissions::RW,
@@ -241,25 +343,40 @@ pub fn brk(addr: u64) -> Result<u64, u32> {
         }
         for i in new..old {
             m.mapped[i] = false;
-            m.pages[i].set(i, EMPTY);
+            m.set(i, EMPTY);
         }
         m.current = addr;
         Ok(addr)
     })
 }
 
-pub fn mapping(number: u32, a: [u64; 6]) -> Result<u64, u32> {
-    if number == 222 {
+pub(crate) enum Source {
+    Anonymous,
+    Archive(&'static [u8]),
+    Volume(usize, Rc<()>),
+}
+pub(crate) struct Mapping {
+    args: [u64; 6],
+    req: Request,
+    source: Source,
+    frames: Vec<Frame>,
+}
+
+impl Mapping {
+    pub(crate) fn new(
+        a: [u64; 6],
+        resolve: impl FnOnce(bool) -> Result<Source, u32>,
+    ) -> Result<Self, u32> {
         let req = Request::parse::<Aarch64Abi>(a, SIZE)?;
         req.validate_fixed::<Aarch64Abi>(a[0])?;
         if req.flags & 0x2000 != 0 {
             return Err(95);
         }
-        let file = if req.flags & 0x20 != 0 {
+        let source = if req.flags & 0x20 != 0 {
             if req.shared {
                 return Err(95);
             }
-            None
+            Source::Anonymous
         } else {
             if a[5]
                 .checked_add(req.len)
@@ -267,28 +384,74 @@ pub fn mapping(number: u32, a: [u64; 6]) -> Result<u64, u32> {
             {
                 return Err(75);
             }
-            Some(files::mapping(a[4] as u32, req.shared && a[2] & 2 != 0)?)
+            resolve(req.shared)?
         };
-        return with_map(|m| {
+        let mut frames = Vec::new();
+        if matches!(source, Source::Volume(..)) {
+            with_map(|m| window::placement::<Aarch64Abi>(&m.mapped, BASE, a, req, true))?;
+            frames
+                .try_reserve_exact((req.len / PAGE_SIZE) as usize)
+                .map_err(|_| 12u32)?;
+        }
+        Ok(Self {
+            args: a,
+            req,
+            source,
+            frames,
+        })
+    }
+
+    // Reserve all sources before replacing even one MAP_FIXED page.
+    // A miss parks only the calling task. The mapping is placed again
+    // after resumption in case another thread edited the address space.
+    pub(crate) fn advance(&mut self, root: &Root) -> Result<Option<(usize, usize)>, u32> {
+        if let Source::Volume(id, _pin) = &self.source {
+            while self.frames.len() < (self.req.len / PAGE_SIZE) as usize {
+                let pos = self.args[5] as usize + self.frames.len() * PAGE_SIZE as usize;
+                let Some(frame) = Frame::get(root, *id, pos)? else {
+                    return Ok(Some((*id, pos)));
+                };
+                self.frames.push(frame);
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn commit(&mut self) -> Result<u64, u32> {
+        if matches!(self.source, Source::Volume(..)) {
+            assert_eq!(self.frames.len(), (self.req.len / PAGE_SIZE) as usize);
+        }
+        let a = self.args;
+        let req = self.req;
+        with_map(|m| {
             let (range, rights) = window::placement::<Aarch64Abi>(&m.mapped, BASE, a, req, true)?;
             let first = range.start;
+            let mut frames = self.frames.drain(..);
             for i in range {
                 let mut p = Page {
                     rights,
                     shared: req.shared,
+                    file: frames.next(),
                     ..EMPTY
                 };
-                if let Some(bytes) = file {
+                if let Source::Archive(bytes) = self.source {
                     let offset = a[5] as usize + (i - first) * PAGE_SIZE as usize;
                     let part = bytes.get(offset..).unwrap_or(&bytes[..0]);
                     p.source = part.as_ptr() as u32;
                     p.length = part.len().min(PAGE_SIZE as usize) as u16;
                 }
                 m.mapped[i] = true;
-                m.pages[i].set(i, p);
+                m.set(i, p);
             }
             Ok(address(first))
-        });
+        })
+    }
+}
+
+pub fn mapping(number: u32, a: [u64; 6]) -> Result<u64, u32> {
+    if number == 222 {
+        // Anonymous mappings never borrow the file owner or park.
+        return Mapping::new(a, |_| Err(9))?.commit();
     }
     if number == 233 && !matches!(a[2],0..=4|14..=15) {
         return Err(22);
@@ -313,20 +476,18 @@ pub fn mapping(number: u32, a: [u64; 6]) -> Result<u64, u32> {
             return Ok(0);
         }
         for i in range {
-            let p = &mut m.pages[i];
-            let next = match edit {
-                AnonymousEdit::Unmap => {
-                    m.mapped[i] = false;
-                    EMPTY
+            if edit == AnonymousEdit::Unmap {
+                m.mapped[i] = false;
+                m.set(i, EMPTY);
+            } else {
+                let p = &mut m.pages[i];
+                match edit {
+                    AnonymousEdit::Protect(rights) => p.rights = rights,
+                    AnonymousEdit::Discard => p.discard(),
+                    AnonymousEdit::Unmap => unreachable!(),
                 }
-                AnonymousEdit::Protect(rights) => Page { rights, ..*p },
-                AnonymousEdit::Discard => Page {
-                    resident: false,
-                    zero: false,
-                    ..*p
-                },
-            };
-            p.set(i, next);
+                p.update(i);
+            }
         }
         Ok(0)
     })

@@ -309,6 +309,9 @@ fn retire(task: Key, status: u64, failure: bool) {
     if address != 0 && memory::store_tid(address, 0) {
         wake(key(address, false).unwrap(), 1, u32::MAX);
     }
+    if memory::bank() != 0 {
+        memory::retire_files();
+    }
     record(4);
 }
 

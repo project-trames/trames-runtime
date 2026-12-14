@@ -11,6 +11,9 @@ use alloc::boxed::Box;
 use trames_kernel::files::status::{fd_can_read, fd_can_write};
 impl Files {
     pub(super) fn begin(&self, n: u32, a: [u64; 6]) -> Option<Result<Call, u32>> {
+        if n == 222 {
+            return Some(self.mapping(a).map(Call::Map));
+        }
         if matches!(n, 22 | 441) {
             return Some(event::Wait::new(self, n, a).map(Call::Epoll));
         }
@@ -101,6 +104,14 @@ impl Files {
         }
         let result = match &mut call {
             Call::Exec(_) => unreachable!(),
+            Call::Map(map) => {
+                let step = match map.advance(&self.root) {
+                    Ok(Some((id, pos))) => Step::Read(id, pos),
+                    Ok(None) => Step::Ready(map.commit()),
+                    Err(e) => Step::Ready(Err(e)),
+                };
+                return self.handoff(call, step);
+            }
             Call::Path(n, args) => {
                 // No user output or namespace change before a query.
                 // Resolve again against the now-active descriptor table.
@@ -250,6 +261,7 @@ impl Files {
 
 pub(super) enum Call {
     Exec(Box<launch::Pending>),
+    Map(memory::Mapping),
     Path(u32, [u64; 6]),
     Regular(Transfer),
     Sink(Send, bool),

@@ -37,7 +37,7 @@ struct Space {
     frame: [u64; COUNT],
 }
 mod address;
-pub(crate) use address::scratch;
+pub(crate) use address::{changed, release_files, retire_files, scratch, Mapping, Source};
 
 pub use address::{activate, bank, fork, install, owner_id, replace, BANKS, STACK_SIZE};
 fn owner() -> &'static SpinLock<Space> {
