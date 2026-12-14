@@ -33,6 +33,9 @@ static uint64_t now(void) {
     return t.tv_sec * UINT64_C(1000000000) + t.tv_nsec;
 }
 
+// Anonymous child frames and translation tables, outside the disk
+// archive. Do not read this region from the launch bundle.
+enum { CHILD_BASE = 20 << 20, CHILD_BYTES = 8 << 20 };
 static size_t ram_size = RAM;
 #ifndef __APPLE__
 static int provider;
@@ -168,7 +171,11 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     CHECK(hv_vm_create(NULL));
     create_gic();
     CHECK(hv_vm_map(ram, 0, RAM, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
-    if (ram_size > RAM) CHECK(hv_vm_map(ram + RAM, VOLUME, CAPACITY, HV_MEMORY_READ));
+    if (ram_size > RAM) {
+        CHECK(hv_vm_map(ram + RAM, VOLUME, CAPACITY, HV_MEMORY_READ));
+        CHECK(hv_vm_map(ram + RAM + CAPACITY, CHILD_BASE, CHILD_BYTES,
+                        HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+    }
     hv_vcpu_t cpu;
     hv_vcpu_exit_t *stop;
     CHECK(hv_vcpu_create(&cpu, &stop, NULL));
@@ -284,6 +291,11 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
             .memory_size = CAPACITY, .userspace_addr = (uintptr_t)(ram + RAM),
         };
         CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
+        region = (struct kvm_userspace_memory_region){
+            .slot = 2, .guest_phys_addr = CHILD_BASE, .memory_size = CHILD_BYTES,
+            .userspace_addr = (uintptr_t)(ram + RAM + CAPACITY),
+        };
+        CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
     }
     int cpu = CALL(vm, KVM_CREATE_VCPU, 0);
     struct kvm_vcpu_init init = {0};
@@ -344,7 +356,8 @@ int main(int argc, char **argv) {
     bool writable = delay_io || early_io || (argc == 5 && !strcmp(argv[2], "--store"));
     launch |= writable;
 #endif
-    if (launch) ram_size = RAM + CAPACITY;
+    if (launch) ram_size = RAM + CAPACITY + CHILD_BYTES;
+    size_t image_size = launch ? RAM + CAPACITY : RAM;
     bool save_idle = argc == 4 && !strcmp(argv[2], "--save-idle");
     if (save_idle || (argc == 4 && !strcmp(argv[2], "--save"))) save_path = argv[3];
     damage = argc == 3 && !strcmp(argv[2], "--damage");
@@ -364,7 +377,7 @@ int main(int argc, char **argv) {
     FILE *file = fopen(argv[1], "rb");
     unsigned char *ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE,
                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (!file || ram == MAP_FAILED || fread(ram, 1, ram_size, file) != ram_size ||
+    if (!file || ram == MAP_FAILED || fread(ram, 1, image_size, file) != image_size ||
         fgetc(file) != EOF || ferror(file)) return 2;
     fclose(file);
     if (!restoring) *(uint64_t *)(ram + 0x11f048) = launch;
@@ -378,6 +391,8 @@ int main(int argc, char **argv) {
         }
 #endif
         if (getentropy(ram + 0x11f080, 16)) return 2;
+        for (size_t i = 0; i < 4096; i += 256)
+            if (getentropy(ram + 0x13a000 + i, 256)) return 2;
     }
     if (elastic && !restoring) *(uint64_t *)(ram + 0x11f020) = 1;
     if (retain && !restoring) {
@@ -441,6 +456,11 @@ int main(int argc, char **argv) {
     putchar('\n');
     if (launch) {
         uint64_t *missing = (uint64_t *)(ram + 0xa800);
+        uint64_t tasks[5];
+        memcpy(tasks, ram + 0xaa00, sizeof(tasks));
+        printf("PROCESS %llu %llu %llu %llu %llu\n", (unsigned long long)tasks[0],
+               (unsigned long long)tasks[1], (unsigned long long)tasks[2],
+               (unsigned long long)tasks[3], (unsigned long long)tasks[4]);
         printf("ENOSYS");
         for (unsigned i = 0; i < 512; ++i) {
             if (missing[i / 64] & (UINT64_C(1) << (i % 64))) printf(" %u", i);

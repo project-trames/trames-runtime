@@ -17,6 +17,7 @@ use trames_kernel::{
     identity::TaskIds,
 };
 
+pub mod family;
 #[path = "../common/queue.rs"]
 mod queue;
 use queue::{Departure, Key, Queue, Saved, State, TASKS};
@@ -108,14 +109,18 @@ pub enum Action {
     Park,
     Exit,
     Freeze,
+    Exec,
+    Deliver,
+    Sigreturn,
+    Fault,
 }
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 pub struct Vectors {
-    lanes: [u64; 64],
-    fpcr: u64,
-    fpsr: u64,
+    pub(super) lanes: [u64; 64],
+    pub(super) fpcr: u64,
+    pub(super) fpsr: u64,
 }
 const _: () = assert!(size_of::<Vectors>() == 528);
 #[cfg(not(kernel_simd))]
@@ -125,6 +130,7 @@ unsafe extern "C" {
 }
 
 struct Slot {
+    bank: usize,
     state: Option<super::process::State>,
     addresses: Option<ThreadAddresses>,
     saved: Option<(u32, Frame, usize)>,
@@ -137,6 +143,7 @@ struct OwnedSlot(RefCell<Slot>);
 unsafe impl Sync for OwnedSlot {}
 static SLOTS: [OwnedSlot; TASKS] = [const {
     OwnedSlot(RefCell::new(Slot {
+        bank: 0,
         state: None,
         addresses: None,
         saved: None,
@@ -181,6 +188,7 @@ pub fn release_group() {
     // Only the single-CPU launch profile has heap-backed identities.
     // No slot is borrowed once the last syscall has unwound.
     if super::exec::enabled() {
+        family::release();
         for slot in &SLOTS {
             slot.0.borrow_mut().state = None;
         }
@@ -189,7 +197,7 @@ pub fn release_group() {
 
 pub fn current() -> TaskIds {
     TaskIds {
-        tgid: 1,
+        tgid: if memory::bank() == 0 { 1 } else { active().tid },
         tid: active().tid,
     }
 }
@@ -213,6 +221,9 @@ pub fn clone_thread(
     image: *const Vectors,
 ) -> Result<u64, u32> {
     let plan = queue::thread(entry)?;
+    if super::exec::enabled() && family::has_children() {
+        return Err(11);
+    }
     let task = smp::lock(&QUEUE)
         .get_or_insert_with(Run::default)
         .queue
@@ -254,8 +265,15 @@ pub fn set_tid_address(address: u64) -> u64 {
     u64::from(task.tid)
 }
 
-fn retire(task: Key, status: u64) {
-    SLOTS[task.slot].0.borrow_mut().state = None;
+fn retire(task: Key, status: u64, failure: bool) {
+    if memory::bank() != 0 {
+        family::exit(task, status, failure)
+    }
+    {
+        let mut slot = SLOTS[task.slot].0.borrow_mut();
+        slot.state = None;
+        slot.bank = 0;
+    }
     let address = SLOTS[task.slot]
         .0
         .borrow_mut()
@@ -282,7 +300,13 @@ fn retire(task: Key, status: u64) {
 
 fn key(address: u64, private: bool) -> Result<WordKey, u32> {
     // Anonymous mappings only. No shared file owner to substitute.
-    resolve_key(1, address, private, |_| Ok(None), || 14u32)
+    resolve_key(
+        current().tgid.into(),
+        address,
+        private,
+        |_| Ok(None),
+        || 14u32,
+    )
 }
 
 pub fn futex(args: [u64; 6]) -> Result<Option<u64>, u32> {
@@ -512,6 +536,18 @@ fn record(index: usize) {
 #[no_mangle]
 extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut Vectors) {
     assert!(!smp::pin().disabled());
+    if action == Action::Exec {
+        let clean = Vectors {
+            lanes: [0; 64],
+            fpcr: 0,
+            fpsr: 0,
+        };
+        clean.apply(_image);
+        return;
+    }
+    if matches!(action, Action::Deliver | Action::Sigreturn) {
+        return signals(frame, _image, action == Action::Sigreturn);
+    }
     let old = active();
     if matches!(action, Action::Yield | Action::Slice) {
         let mut owner = smp::lock(&QUEUE);
@@ -534,18 +570,69 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut Vector
     }
     irq::stop();
     let departure = match action {
-        Action::Return | Action::Freeze => unreachable!(),
-        Action::Exit => {
-            retire(old, frame.x[0]);
+        Action::Return | Action::Freeze | Action::Exec | Action::Deliver | Action::Sigreturn => {
+            unreachable!()
+        }
+        Action::Exit | Action::Fault => {
+            retire(old, frame.x[0], action == Action::Fault);
             None
         }
         Action::Yield | Action::Slice => Some(Departure::Yield(save(old, *frame, _image))),
         Action::Park => Some(Departure::Park(save(old, *frame, _image))),
     };
-    select(departure, action == Action::Exit, frame, _image);
+    select(
+        departure,
+        matches!(action, Action::Exit | Action::Fault),
+        frame,
+        _image,
+    );
     // A peer may have taken the last rival before handoff.
     if action == Action::Slice && active() != old {
         irq::rotation();
+    }
+    if super::exec::enabled() {
+        signals(frame, _image, false)
+    }
+}
+
+fn signals(frame: &mut Frame, image: *mut Vectors, mut restore: bool) {
+    while super::process::boundary(frame, image, restore).is_err() {
+        // Malformed user signal frames cannot supply EL1 state. The
+        // parent can still observe and reap this child as SIGSEGV.
+        if memory::bank() == 0 {
+            finish_group(139)
+        }
+        irq::stop();
+        retire(active(), 0, true);
+        select(None, true, frame, image);
+        restore = false;
+    }
+}
+
+impl Vectors {
+    pub(super) fn capture(_image: *mut Vectors) -> Self {
+        // SAFETY: assembly owns the entry image or live softfloat lanes.
+        unsafe {
+            #[cfg(kernel_simd)]
+            {
+                _image.read()
+            }
+            #[cfg(not(kernel_simd))]
+            {
+                let mut out = core::mem::MaybeUninit::uninit();
+                snapshot_fp(out.as_mut_ptr());
+                out.assume_init()
+            }
+        }
+    }
+    pub(super) fn apply(&self, _image: *mut Vectors) {
+        // SAFETY: the kernel never uses live FP registers in softfloat.
+        unsafe {
+            #[cfg(kernel_simd)]
+            _image.write(*self);
+            #[cfg(not(kernel_simd))]
+            resume_fp(self);
+        }
     }
 }
 
@@ -699,8 +786,11 @@ fn restore_task(
     }
     // SAFETY: this CPU owns the return frame. Peer entry hands us an
     // uninitialized buffer, so do not form a reference before this store.
-    unsafe { frame.write(next) }
     ACTIVE[smp::cpu()].0.set(task);
+    if super::exec::enabled() {
+        family::restore(task, slot.bank, &mut next)
+    }
+    unsafe { frame.write(next) }
     if source != usize::MAX && source != smp::cpu() {
         record(6);
     }
@@ -709,10 +799,5 @@ fn restore_task(
     }
     // SAFETY: selected task owns a complete image. Replace only the
     // return buffer in B. In A only integer code follows resume_fp.
-    unsafe {
-        #[cfg(kernel_simd)]
-        _image.write(slot.fp);
-        #[cfg(not(kernel_simd))]
-        resume_fp(&slot.fp);
-    }
+    slot.fp.apply(_image);
 }

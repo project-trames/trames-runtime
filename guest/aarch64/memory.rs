@@ -19,7 +19,7 @@ use trames_kernel::sync::guest::{Guard, SpinLock};
 const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
 const ZERO: u64 = 0x8000;
-const FRAME: u64 = 0x3ff000;
+const FRAME: u64 = 0x1fff000;
 const USER: u64 = 64;
 const RO: u64 = 128;
 const SLOTS: usize = COUNT / FRAMES;
@@ -37,7 +37,11 @@ struct Space {
     rights: [Permissions; COUNT],
     frame: [u64; COUNT],
 }
-static SPACE: SpinLock<Space> = SpinLock::new(Space {
+mod address;
+pub use address::{activate, bank, fork, replace, BANKS};
+use address::{fresh, owner, table};
+
+const EMPTY: Space = Space {
     loans: extent::Loans::EMPTY,
     heap: 0,
     current: 0,
@@ -45,10 +49,14 @@ static SPACE: SpinLock<Space> = SpinLock::new(Space {
     mapped: [false; COUNT],
     rights: [Permissions::NONE; COUNT],
     frame: [0; COUNT],
-});
+};
+static SPACE: SpinLock<Space> = SpinLock::new(EMPTY);
 
 pub fn init() {
     extent::init();
+    if super::exec::enabled() {
+        address::init()
+    }
 }
 
 pub fn user_page(frame: u64, p: Permissions) -> u64 {
@@ -65,12 +73,12 @@ pub fn user_page(frame: u64, p: Permissions) -> u64 {
 
 fn leaf(va: u64) -> *mut u64 {
     assert!(va < END);
-    let table = if va < BASE { 0x4000 } else { 0x7000 };
+    let table = if va < BASE { 0x4000 } else { table(bank()) };
     (table + ((va >> 12) & 511) * 8) as *mut u64
 }
 
 fn clean_code(frame: u64) {
-    let base = if frame >= BASE {
+    let base = if (BASE..END).contains(&frame) {
         END + frame - BASE
     } else {
         frame
@@ -88,7 +96,7 @@ fn clean_code(frame: u64) {
     }
 }
 
-fn sync_code() {
+pub fn sync_code() {
     // SAFETY: complete all cleans and invalidate instruction aliases
     // before any CPU can execute newly installed code.
     unsafe { asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)) }
@@ -125,7 +133,7 @@ impl Space {
         publish(BASE + i as u64 * PAGE_SIZE, user_page(frame, p));
         self.frame[i] = frame;
         self.rights[i] = p;
-        if old >= BASE && old != frame {
+        if (BASE..END).contains(&old) && old != frame {
             let index = ((old - BASE) / PAGE_SIZE) as usize;
             POOL.release(index);
             self.loans.released |= 1 << (index / FRAMES);
@@ -142,13 +150,12 @@ impl Space {
             return true;
         }
         let frame = if access == Access::Write {
-            let Some(index) = POOL.take() else {
+            let Some((frame, alias)) = fresh(i) else {
                 return false;
             };
-            let offset = index as u64 * PAGE_SIZE;
             // SAFETY: private, unpublished frame in the EL1-only direct map.
-            unsafe { ((END + offset) as *mut u8).write_bytes(0, PAGE_SIZE as usize) }
-            BASE + offset
+            unsafe { (alias as *mut u8).write_bytes(0, PAGE_SIZE as usize) }
+            frame
         } else {
             ZERO
         };
@@ -162,20 +169,19 @@ impl Space {
 pub fn install(va: u64, rights: Permissions, bytes: &[u8]) {
     assert!(va.is_multiple_of(PAGE_SIZE) && bytes.len() <= PAGE_SIZE as usize);
     let i = window::start(va, PAGE_SIZE).unwrap();
-    let offset = POOL.take().unwrap() as u64 * PAGE_SIZE;
+    let (frame, alias) = fresh(i).unwrap();
     // SAFETY: the reserved frame cannot alias the input or be accessed
     // by a task before init_program completes.
     unsafe {
-        let dst = (END + offset) as *mut u8;
+        let dst = alias as *mut u8;
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
         dst.add(bytes.len())
             .write_bytes(0, PAGE_SIZE as usize - bytes.len());
     }
-    let frame = BASE + offset;
     if rights.execute {
         clean_code(frame);
     }
-    let mut space = smp::lock(&SPACE);
+    let mut space = smp::lock(owner());
     assert!(!space.mapped[i]);
     space.mapped[i] = true;
     space.frame[i] = frame;
@@ -195,14 +201,14 @@ pub fn init_program(base: u64) {
     if size > 65536 {
         super::finish(0xe019);
     }
-    let mut space = smp::lock(&SPACE);
+    let mut space = smp::lock(owner());
     space.heap = base;
     space.current = base;
     space.input = 0..size;
 }
 
 pub fn brk(address: u64) -> Result<u64, u32> {
-    let mut space = smp::lock(&SPACE);
+    let mut space = smp::lock(owner());
     if space.heap == 0 {
         return Err(38);
     }
@@ -229,7 +235,7 @@ pub fn brk(address: u64) -> Result<u64, u32> {
 }
 
 pub fn mapping(number: u32, args: [u64; 6]) -> Result<u64, u32> {
-    let mut space = smp::lock(&SPACE);
+    let mut space = smp::lock(owner());
     if number == 222 {
         let (range, p) = window::place::<Aarch64Abi>(&space.mapped, args)?;
         let first = range.start;
@@ -272,7 +278,7 @@ pub fn fault(va: u64, esr: u64) -> bool {
         return false;
     }
     #[cfg(not(pause_probe))]
-    let space = smp::lock(&SPACE);
+    let space = smp::lock(owner());
     #[cfg(pause_probe)]
     let space = probe::acquire(i, access);
     // Another vCPU may have resolved the same fault (or replaced the
@@ -318,7 +324,7 @@ fn transfer(
     let mut done = 0;
     while done < len {
         let at = va.checked_add(done as u64).ok_or(14u32)?;
-        let _space = pin_page(smp::lock(&SPACE), at, access).ok_or(14u32)?;
+        let _space = pin_page(smp::lock(owner()), at, access).ok_or(14u32)?;
         let n = (len - done).min(4096 - (at as usize & 4095));
         part(at as usize, done, n);
         done += n;
@@ -361,13 +367,13 @@ fn accessible(va: u64, write: bool) -> bool {
 }
 
 pub fn with_word<T>(va: u64, f: impl FnOnce(*mut u32) -> Result<T, u32>) -> Result<T, u32> {
-    let mut space = smp::lock(&SPACE);
+    let mut space = smp::lock(owner());
     let p = word(&mut space, va, false).ok_or(14u32)?;
     f(p)
 }
 
 pub fn store_tid(va: u64, tid: u32) -> bool {
-    let mut space = smp::lock(&SPACE);
+    let mut space = smp::lock(owner());
     if va & 3 == 0 {
         if let Some(i) = window::start(va, 4) {
             let Some(ready) = extent::prepare(space, i, Access::Write) else {
@@ -416,7 +422,7 @@ mod probe {
         }
         let mut began = None;
         let guard = loop {
-            if let Some(g) = SPACE.try_lock(pin, 12) {
+            if let Some(g) = owner().try_lock(pin, 12) {
                 break g;
             }
             if began.is_none() && PHASE.load(Acquire) == 1 {

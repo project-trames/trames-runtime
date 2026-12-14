@@ -7,6 +7,7 @@ use trames_kernel::files::{
     permission::Inode,
 };
 
+pub const NULL: u32 = 0o020000;
 pub const DIR: u32 = 0o040000;
 pub const FILE: u32 = 0o100000;
 pub const LINK: u32 = 0o120000;
@@ -130,6 +131,18 @@ impl Root {
                 time: octal(&h[136..148])?,
             });
             bytes = bytes.get(512 + size.next_multiple_of(512)..)?;
+        }
+        // Reserve the null device in the Guest namespace. Archive
+        // entries must never redirect a shell's implicit background I/O.
+        if nodes.len() < MAX && nodes.iter().any(|n| n.name == b"/dev" && n.kind() == DIR) {
+            nodes.push(Node {
+                name: b"/dev/null",
+                data: &[],
+                mode: NULL | 0o666,
+                uid: 0,
+                gid: 0,
+                time: 0,
+            });
         }
         nodes.sort_unstable_by_key(|n| n.name);
         if nodes.first()?.name != b"/"

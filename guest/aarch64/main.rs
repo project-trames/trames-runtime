@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Shared-address-space EL1 boot with a Linux EL0 program.
+//! EL1 boot and dispatch for Linux EL0 programs.
 #![no_std]
 #![no_main]
 
@@ -115,6 +115,9 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
             count(1);
             return Action::Return;
         }
+        // A private child's unresolvable EL0 instruction or data
+        // abort terminates that child. Keep the parent runnable.
+        0x20 | 0x24 if memory::bank() != 0 => return Action::Fault,
         _ => {
             // SAFETY: preserve the faulting PC before the terminal MMIO.
             unsafe {
@@ -129,10 +132,50 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
     let args = entry.args;
     let result = match number {
         172 | 178 => Ok(u64::from(schedule::current().query(number).unwrap())),
-        173 => Ok(0), // The initial thread group has no visible parent.
+        173 => Ok(schedule::family::parent()),
         144 | 146 | 174..=177 => process::credential(number, args[0]),
+        133 if exec::enabled() => match process::suspend(args) {
+            Ok(ready) => {
+                frame.x[0] = (-4i64) as u64;
+                return if ready { Action::Deliver } else { Action::Park };
+            }
+            Err(e) => Err(e),
+        },
+        139 if exec::enabled() => return Action::Sigreturn,
+        136 if exec::enabled() => process::control(number, args, frame.sp),
         132 | 134 | 135 => process::control(number, args, frame.sp),
+        220 if exec::enabled() && args[0] == 17 => schedule::family::fork(entry, frame, image),
         220 => schedule::clone_thread(entry, frame, image),
+        221 if exec::enabled() => {
+            if !schedule::family::isolated() {
+                Err(11)
+            } else {
+                match files::execve(args) {
+                    Ok(Some(start)) => {
+                        schedule::family::exec();
+                        *frame = Frame {
+                            x: [0; 31],
+                            sp: start.sp,
+                            pc: start.entry,
+                            state: frame.state & 0x3c0,
+                            tls: 0,
+                            reserved: 0,
+                        };
+                        return Action::Exec;
+                    }
+                    Ok(None) => {
+                        frame.pc -= 4;
+                        schedule::park_io(true);
+                        return Action::Park;
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        95 | 260 if exec::enabled() => match schedule::family::wait(number, args) {
+            Some(result) => result,
+            None => return Action::Park,
+        },
         96 => Ok(schedule::set_tid_address(args[0])),
         113 => time::get(args[0] as u32, args[1]),
         98 | 101 | 115 => match if number == 98 {
@@ -201,6 +244,8 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
             Ok(Some(value)) => Ok(value),
             Err(code) => Err(code),
         },
+        93 | 94 if memory::bank() != 0 => return Action::Exit,
+        93 if exec::enabled() && schedule::family::has_children() => finish_group(args[0]),
         93 => return Action::Exit,
         94 => finish_group(args[0]),
         _ => Err(38),
@@ -218,7 +263,11 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         0,
         result.unwrap_or_else(|e| 0u64.wrapping_sub(u64::from(e))),
     );
-    Action::Return
+    if number == 135 && exec::enabled() {
+        Action::Deliver
+    } else {
+        Action::Return
+    }
 }
 
 fn finish_group(status: u64) -> ! {

@@ -10,7 +10,7 @@ pub fn input(args: [u64; 6]) -> Result<u64, u32> {
     }
     let mut done = 0;
     while done < args[2] {
-        let space = smp::lock(&SPACE);
+        let space = smp::lock(owner());
         if space.input.is_empty() {
             break;
         }
@@ -74,7 +74,7 @@ fn gather<const N: usize>(args: [u64; 6]) -> Result<u64, u32> {
 
 // sendfile from a pinned read-only archive region. No user buffer.
 pub fn send(data: &[u8]) -> Result<u64, u32> {
-    let _space = smp::lock(&SPACE);
+    let _space = smp::lock(owner());
     let console = 0x6000 as *mut u32;
     // SAFETY: SPACE owns the output page. The slice belongs to the
     // separate read-only archive and is bounded by its file extent.
@@ -94,7 +94,7 @@ fn output(fd: u64, parts: impl IntoIterator<Item = (u64, u64)>) -> Result<u64, u
     if !matches!(fd as u32, 1 | 2) {
         return Err(9);
     }
-    let mut space = smp::lock(&SPACE);
+    let mut space = smp::lock(owner());
     let console = 0x6000 as *mut u32;
     // SAFETY: SPACE serializes this EL1-only bounded output record.
     let used = unsafe { console.read() } as usize;
@@ -146,7 +146,7 @@ pub fn poll(args: [u64; 6]) -> Result<Option<u64>, u32> {
     if count > 1024 {
         return Err(22);
     }
-    let eof = smp::lock(&SPACE).input.is_empty();
+    let eof = smp::lock(owner()).input.is_empty();
     let mut events = [0u16; 1024];
     let mut ready = 0;
     for (i, revents) in events[..count].iter_mut().enumerate() {

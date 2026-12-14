@@ -3,7 +3,7 @@
 //! description and its offset live until the final reference is dropped.
 use super::{
     memory, process,
-    root::{Node, Root, DIR, FILE, LINK},
+    root::{Node, Root, DIR, FILE, LINK, NULL},
     time::wall_seconds,
 };
 use alloc::rc::Rc;
@@ -59,7 +59,7 @@ impl FileSlot for Slot {
 // Owned continuation. The descriptor may be closed or replaced while
 // a write is outstanding. Hold the description itself, never a borrow.
 enum Resume {
-    Open(Reservation<1>, Slot),
+    Open(usize, Reservation<1>, Slot),
     Write {
         open: Rc<Description>,
         pos: Option<u64>,
@@ -68,7 +68,14 @@ enum Resume {
     Sync,
 }
 
+struct Context {
+    cwd: usize,
+    mask: u32,
+    table: Table<Slot>,
+}
+
 struct Files {
+    inactive: [Option<Context>; memory::BANKS],
     resume: Option<Resume>,
     root: Root,
     cwd: usize,
@@ -87,6 +94,7 @@ pub fn mount(root: Root) {
         table.insert(fd, Slot::new(Object::Stream(fd), u32::from(fd != 0)));
     }
     *FILES.0.borrow_mut() = Some(Files {
+        inactive: [const { None }; memory::BANKS],
         resume: None,
         root,
         cwd: 0,
@@ -98,7 +106,33 @@ pub fn release() {
     FILES.0.borrow_mut().take();
 }
 
-fn path(at: u64, out: &mut [u8; MAX_PATH]) -> Result<&[u8], u32> {
+pub fn fork(id: usize) {
+    let mut owner = FILES.0.borrow_mut();
+    let files = owner.as_mut().unwrap();
+    files.inactive[id] = Some(Context {
+        cwd: files.cwd,
+        mask: files.mask,
+        table: files.table.fork(),
+    });
+}
+
+pub fn activate(id: usize) {
+    use core::mem::replace;
+    let mut owner = FILES.0.borrow_mut();
+    let files = owner.as_mut().unwrap();
+    let next = files.inactive[id].take().unwrap();
+    files.inactive[memory::bank()] = Some(Context {
+        cwd: replace(&mut files.cwd, next.cwd),
+        mask: replace(&mut files.mask, next.mask),
+        table: replace(&mut files.table, next.table),
+    });
+}
+
+pub fn close_all() {
+    FILES.0.borrow_mut().as_mut().unwrap().table = Table::default();
+}
+
+fn path(at: u64, out: &mut [u8]) -> Result<&[u8], u32> {
     let mut done = 0;
     while done < out.len() {
         let addr = at.checked_add(done as u64).ok_or(14u32)?;
@@ -111,6 +145,9 @@ fn path(at: u64, out: &mut [u8; MAX_PATH]) -> Result<&[u8], u32> {
     }
     Err(36)
 }
+
+mod launch;
+pub use launch::execve;
 
 impl Files {
     fn slot(&self, fd: u32) -> Result<&Slot, u32> {
@@ -194,7 +231,7 @@ impl Files {
                     if node.kind() == DIR {
                         return Err(21);
                     }
-                    if !self.root.writable(id) {
+                    if node.kind() != NULL && !self.root.writable(id) {
                         return Err(30);
                     }
                 }
@@ -203,12 +240,12 @@ impl Files {
                     want |= 2
                 }
                 process::access(node.inode(), want)?;
-                if flags & O_TRUNC != 0 {
+                if node.kind() != NULL && flags & O_TRUNC != 0 {
                     self.root.resize(id, 0)?
                 }
             }
         }
-        let delayed = created || flags & O_TRUNC != 0;
+        let delayed = created || flags & O_TRUNC != 0 && self.root.node(id).kind() != NULL;
         let flags = if flags & O_PATH == 0 {
             (flags | O_LARGEFILE) & !(O_CREAT | 0x80 | O_TRUNC)
         } else {
@@ -220,7 +257,7 @@ impl Files {
             // notifying so dup3 sees EBUSY until publication or rollback.
             let ticket = self.table.reserve::<1>(LIMIT).unwrap();
             assert_eq!(ticket.numbers(), [n]);
-            self.resume = Some(Resume::Open(ticket, slot));
+            self.resume = Some(Resume::Open(memory::bank(), ticket, slot));
         } else {
             self.table.insert(n, slot);
         }
@@ -340,6 +377,9 @@ impl Files {
                 if a[1] > i64::MAX as u64 {
                     return Err(22);
                 }
+                if self.root.node(id).kind() == NULL {
+                    return Err(22);
+                }
                 self.root.resize(id, a[1])?;
                 Ok(0)
             }
@@ -364,6 +404,9 @@ impl Files {
                     return Err(9);
                 }
                 let id = self.base(fd).map_err(|_| 22u32)?;
+                if self.root.node(id).kind() == NULL {
+                    return Err(22);
+                }
                 self.root.flush(id, n == 83)?;
                 Ok(0)
             }
@@ -375,8 +418,10 @@ impl Files {
             61 => self.directory(fd, a[1], a[2] as u32),
             71 => {
                 let input = &self.slot(a[1] as u32)?.open;
+                let output = &self.slot(fd)?.open;
+                let discard = matches!(output.object,Object::Node(id) if self.root.node(id).kind()==NULL && output.flags&3!=0);
                 if input.flags & (O_PATH | 1) != 0
-                    || !matches!(self.slot(fd)?.open.object, Object::Stream(1 | 2))
+                    || !discard && !matches!(output.object, Object::Stream(1 | 2))
                 {
                     return Err(9);
                 }
@@ -398,7 +443,12 @@ impl Files {
                     return Err(22);
                 }
                 let data = self.root.data(id).get(pos as usize..).unwrap_or_default();
-                let sent = memory::send(&data[..data.len().min(a[3] as usize)])?;
+                let bytes = &data[..data.len().min(a[3] as usize)];
+                let sent = if discard {
+                    bytes.len() as u64
+                } else {
+                    memory::send(bytes)?
+                };
                 if a[2] == 0 {
                     input.pos.borrow_mut().value = pos + sent;
                 } else {
@@ -458,6 +508,9 @@ impl Files {
                     }
                     Object::Node(id) => {
                         let node = self.root.node(id);
+                        if node.kind() == NULL {
+                            return null_io(ofd.flags, n, a);
+                        }
                         if n == 62 {
                             return ofd
                                 .pos
@@ -532,6 +585,42 @@ impl Files {
             _ => Err(38),
         }
     }
+}
+
+// The null sink consumes lengths only, never dereferencing payload
+// pointers. Vector headers still belong to the caller.
+fn null_io(flags: u32, n: u32, a: [u64; 6]) -> ResultCode {
+    if n == 62 {
+        return Ok(0);
+    }
+    let read = matches!(n, 63 | 67);
+    if (read && flags & 3 == 1) || (!read && flags & 3 == 0) {
+        return Err(9);
+    }
+    if matches!(n, 67 | 68) && a[3] > i64::MAX as u64 {
+        return Err(22);
+    }
+    if read {
+        return Ok(0);
+    }
+    const MAX_RW: u64 = 0x7ffff000;
+    if n != 66 {
+        return Ok(a[2].min(MAX_RW));
+    }
+    if a[2] > 1024 {
+        return Err(22);
+    }
+    let mut total = 0u64;
+    for i in 0..a[2] {
+        let mut bytes = [0; 16];
+        memory::read(a[1].wrapping_add(16 * i), &mut bytes)?;
+        let len = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+        if len > i64::MAX as u64 {
+            return Err(22);
+        }
+        total = (total + len).min(MAX_RW);
+    }
+    Ok(total)
 }
 
 // Snapshot user bytes before I/O. A short write remains visible only
@@ -617,13 +706,21 @@ impl Files {
         };
         let resume = self.resume.take().unwrap();
         Outcome::Ready(match resume {
-            Resume::Open(ticket, slot) => match result {
-                Ok(_) => Ok(self.table.publish(ticket, [slot])[0] as u64),
-                Err(e) => {
-                    self.table.cancel(ticket);
-                    Err(e)
+            Resume::Open(id, ticket, slot) => {
+                // Completion may interrupt a different address space.
+                let table = if id == memory::bank() {
+                    &mut self.table
+                } else {
+                    &mut self.inactive[id].as_mut().unwrap().table
+                };
+                match result {
+                    Ok(_) => Ok(table.publish(ticket, [slot])[0] as u64),
+                    Err(e) => {
+                        table.cancel(ticket);
+                        Err(e)
+                    }
                 }
-            },
+            }
             Resume::Write { open, pos } => {
                 let n = match result {
                     Ok(n) => n as u64,
@@ -706,6 +803,9 @@ fn stat(id: usize, node: Node, size: u64) -> [u8; 128] {
     bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
     bytes[24..28].copy_from_slice(&node.uid.to_le_bytes());
     bytes[28..32].copy_from_slice(&node.gid.to_le_bytes());
+    if node.kind() == NULL {
+        bytes[32..40].copy_from_slice(&0x103u64.to_le_bytes())
+    }
     bytes[48..56].copy_from_slice(&size.to_le_bytes());
     bytes[56..60].copy_from_slice(&4096u32.to_le_bytes());
     bytes[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes());

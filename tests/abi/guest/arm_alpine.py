@@ -99,6 +99,10 @@ def bundle(image, volume, argv, stdin):
     # launches still map their entire boot input read-only.
     for address in range(0x134000, 0x160000, 4096):
         struct.pack_into('<Q', ram, 0x4000 + address // 4096 * 8, address | (3 << 53) | 0x703)
+    # Read-only, executable EL0 rt_sigreturn fallback for handlers
+    # without SA_RESTORER. mov x8, #139 followed by svc #0.
+    struct.pack_into('<II', ram, 0x1d0000, 0xd2801168, 0xd4000001)
+    struct.pack_into('<Q', ram, 0x4000 + 0x1d0 * 8, (1 << 53) | 0x1d07c3)
     ram.extend(volume)
     ram.extend(bytes(14 * MIB - len(ram)))
     # A dedicated, read-only archive slot above the terminal MMIO.
@@ -116,7 +120,7 @@ def bundle(image, volume, argv, stdin):
     return ram
 
 
-def run(runner, path, ram, expected, code, store=None, control='--store'):
+def run(runner, path, ram, expected, code, store=None, control='--store', process=False):
     path.write_bytes(ram)
     mode = ['--exec'] if store is None else [control, *store]
     result = subprocess.run([runner, path, *mode], capture_output=True, text=True, timeout=8)
@@ -134,6 +138,8 @@ def run(runner, path, ram, expected, code, store=None, control='--store'):
         io = list(map(int, re.search(r'^IO (.*)$', out, re.M)[1].split()))
         if control == '--store' and (io[0] != io[1] or io[0] > count or (count and not io[0])):
             raise ValueError(f'lost or duplicated wake {result}')
+        if process:
+            return tuple(map(int, re.search(r'^PROCESS (.*)$', out, re.M)[1].split()))
         return calls, faults, stack, ns, count, service, *io
     return calls, faults, stack, ns, sorted(missing)
 

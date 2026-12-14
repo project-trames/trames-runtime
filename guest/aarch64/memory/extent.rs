@@ -108,7 +108,8 @@ pub(super) fn prepare(
 ) -> Option<Guard<'static, Space>> {
     // Always recheck the current mapping after dropping SPACE, even if
     // we initiated the grant. A peer may have retired or filled the page.
-    while access == Access::Write
+    while bank() == 0
+        && access == Access::Write
         && space.frame[i] < BASE
         && space.rights[i].write
         && space.rights[i].read

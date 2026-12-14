@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! One thread group, one initial user namespace. Only the signal
-//! dispositions are shared. Task state follows the saved thread slot.
+//! One initial user namespace. Each process owns its signal table.
+//! Threads share dispositions. Task state follows the saved thread slot.
 use super::{memory, schedule, smp};
 use core::convert::Infallible;
+mod signals;
+use signals::Signals;
+pub use signals::{boundary, suspend};
 use trames_execution::Aarch64Abi;
 use trames_kernel::{
     credentials::{
@@ -82,12 +85,13 @@ pub struct State {
     // The boot heap is single-CPU. Static SMP profiles keep this
     // absent until a per-CPU allocator can own credential lifetimes.
     ids: Option<Identity<Initial>>,
+    signals: Signals,
     mask: u64,
     alt: AltStack,
 }
 
 impl State {
-    pub fn child(&self) -> Self {
+    pub fn child(&mut self) -> Self {
         // CLONE_VM threads inherit the mask but not the alternate stack.
         Self {
             ids: self.ids.as_ref().map(|parent| {
@@ -95,6 +99,7 @@ impl State {
                 child.caps.no_new_privs = parent.caps.no_new_privs.fork();
                 child
             }),
+            signals: self.signals.thread(),
             mask: self.mask,
             alt: AltStack::default(),
         }
@@ -122,7 +127,32 @@ pub fn credential(number: u32, arg: u64) -> Result<u64, u32> {
     })
 }
 
+// Static SMP boots have no heap. Only their one thread group uses this table.
 static ACTIONS: SpinLock<Option<ActionTable>> = SpinLock::new(None);
+
+pub fn fork() -> State {
+    schedule::with_state(|task| {
+        let mut child = task.child();
+        child.alt = task.alt;
+        child.signals = task.signals.fork();
+        child
+    })
+}
+
+pub fn ids() -> [u32; 4] {
+    schedule::with_state(|task| {
+        let ids = task.ids.get_or_insert_with(Default::default);
+        [ids.uid, ids.euid, ids.gid, ids.egid]
+    })
+}
+
+pub fn exec() {
+    schedule::with_state(|task| {
+        task.alt = AltStack::default();
+        task.signals.exec();
+    });
+}
+
 struct Active;
 impl SingleCpu for Active {
     // The task can migrate between calls. Only its current owner can
@@ -134,6 +164,9 @@ impl SingleCpu for Active {
 impl Controls for Active {
     type Locks = Local<Active>;
     fn action(&self, signal: usize, next: Option<Action>) -> Action {
+        if super::exec::enabled() {
+            return schedule::with_state(|task| task.signals.action(signal, next));
+        }
         smp::lock(&ACTIONS)
             .get_or_insert_with(ActionTable::default)
             .exchange(signal, next, |_| {})
@@ -142,7 +175,8 @@ impl Controls for Active {
         schedule::with_state(|task| {
             let old = task.mask;
             if let Some(next) = input.apply(old) {
-                task.mask = next
+                task.mask = next;
+                task.signals.unblock(next);
             }
             old
         })
@@ -151,14 +185,14 @@ impl Controls for Active {
         schedule::with_state(|task| task.alt.update::<Aarch64Abi>(sp, next))
     }
     fn pending(&self) -> u64 {
-        unreachable!("pending query not admitted")
+        schedule::with_state(|task| task.signals.pending() & task.mask)
     }
     fn rseq(&self) -> &RseqFor<Self::Locks> {
         unreachable!("rseq not admitted")
     }
 }
 
-struct User;
+pub(super) struct User;
 impl UserMemory for User {
     type Fault = Infallible;
     fn load(&mut self, at: u64, bytes: &mut [u8]) -> Result<(), Failure<Self::Fault>> {
