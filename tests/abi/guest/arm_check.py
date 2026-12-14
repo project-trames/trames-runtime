@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Validate EL0/EL1 returns, protection faults and two vector policies."""
+"""Validate EL0/EL1 returns, protection faults, task transfers and vector policies."""
 import argparse
 from pathlib import Path
 import re
@@ -57,11 +57,54 @@ def run(runner, image, selector=0, negative=False):
     return ns, stack
 
 
+def threads(runner, image, path, negative=False):
+    token = b'M5thread' + struct.pack('<III', 8, 4, 0)
+    data = bytearray(image.with_name('threads.ram').read_bytes())
+    if len(data) != 4 << 20 or data.count(token) != 1:
+        raise ValueError('bad thread image')
+    offset = data.index(token) + 8
+    cases = [(1, 4, 1), (1, 4, 3)] if negative else [(1, 0, 1), (8, 4, 1), (1024, 2, 1),
+                                         (1, 1024, 1), (1, 0, 2)]
+    for waves, rounds, mode in cases:
+        struct.pack_into('<III', data, offset, waves, rounds, 1 if mode == 3 else mode)
+        struct.pack_into('<Q', data, 0x11f010, int(mode == 3))
+        path.write_bytes(data)
+        result = subprocess.run([runner, path], capture_output=True, text=True, timeout=8)
+        out = result.stdout
+        if result.returncode or 'FAULT 0 0 0\n' not in out or 'OUTPUT \n' not in out:
+            raise ValueError(f'threads: {out} {result.stderr}')
+        code, calls, faults, stack, ns = (int(v, 0) for v in re.search(r'^RESULT (.*)$', out, re.M)[1].split())
+        tasks = tuple(map(int, re.search(r'^TASKS (.*)$', out, re.M)[1].split()))
+        if not 0 < stack < 65536 or not ns:
+            raise ValueError(out)
+        if negative:
+            # Per-return damage reaches the first child on its first
+            # ERET. Delayed damage reaches the first resumed waiter.
+            # All 15 children have been woken but the parent remains
+            # parked on clear_tid until the last even child exits.
+            expected = (95, (15, 17, 16, 15, 0)) if mode == 3 else (25, (15, 1, 0, 0, 0))
+            if (code, faults) != (0x4d350063, 16) or (calls, tasks) != expected:
+                raise ValueError(f'undetected cross-thread Q31 damage: {out}')
+        elif mode == 2:
+            if (code, calls, faults, tasks) != (0xbad6, 8, 0, (0, 0, 1, 0, 0)):
+                raise ValueError(f'bad idle termination: {out}')
+        else:
+            expected = (15 * waves, (32 + 15 * rounds) * waves, 16 * waves, 16 * waves, 15 * waves + 1)
+            if ((code, calls, faults) != (0x4d350025, 9 + (117 + 30 * rounds) * waves, 16)
+                    or tasks != expected):
+                raise ValueError(f'bad task accounting: {out}')
+        print('threads', waves, rounds, hex(code), calls, stack, ns, *tasks, flush=True)
+
+
 def exercise(args, directory):
     if args.native:
         result = subprocess.run([args.native.resolve()], capture_output=True, timeout=8)
         if result.returncode != 37 or result.stdout != MESSAGE:
             raise ValueError(f'bad native execution: {result}')
+        native = args.native.resolve().with_name('guest-arm_threads')
+        result = subprocess.run([native], capture_output=True, timeout=8)
+        if result.returncode != 37 or result.stdout:
+            raise ValueError(f'bad native threads: {result}')
         print('native passed', flush=True)
     runner = args.runner.resolve()
     images = [args.integer, args.simd, args.clobber, args.negative]
@@ -69,6 +112,9 @@ def exercise(args, directory):
     if (any(len(b) != 4 << 20 or b.count(TOKEN) != 1 for b in data)
             or len({b[0x11f000:0x170000] for b in data}) != 1):
         raise ValueError('different boot inputs')
+    thread_inputs = [p.with_name('threads.ram').read_bytes()[0x11f000:0x170000] for p in images]
+    if len(set(thread_inputs)) != 1:
+        raise ValueError('different thread programs')
     path = directory / 'test.ram'
     for image, ram in zip(images[:3], data):
         ns, stack = run(runner, image)
@@ -78,7 +124,9 @@ def exercise(args, directory):
             path.write_bytes(scratch)
             run(runner, path, selector)
         print(image, 'passed', ns, stack, len(DENIED), flush=True)
+        threads(runner, image, path)
     run(runner, args.negative, negative=True)
+    threads(runner, args.negative, path, negative=True)
     print('lost Q31 upper half detected', flush=True)
     if not args.samples:
         return

@@ -5,14 +5,16 @@
 
 extern crate alloc;
 use core::arch::{asm, global_asm};
+use schedule::{Action, Vectors};
 use trames_execution::{Aarch64Abi, Registers, SyscallEntry};
-use trames_kernel::{identity::TaskIds, sync::guest::Preemption};
+use trames_kernel::sync::guest::Preemption;
 
 #[path = "../common/arena.rs"]
 mod arena;
 #[path = "../common/image.rs"]
 mod boot;
 mod memory;
+mod schedule;
 #[path = "../common/window.rs"]
 mod window;
 
@@ -33,6 +35,7 @@ global_asm!(
     sp_high = const boot::SP >> 16,
 );
 
+#[derive(Clone, Copy)]
 #[repr(C, align(16))]
 struct Frame {
     x: [u64; 31],
@@ -70,18 +73,18 @@ fn count(offset: usize) {
 }
 
 #[no_mangle]
-extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64) {
+extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vectors) -> Action {
     // SVC #1 is reserved for the entry-only timing image. Preserve the
     // complete user frame without decoding an ordinary Linux call.
     // SAFETY: pinned, immutable supervisor boot record.
     if esr >> 26 == 0x15 && esr & 65535 == 1 && unsafe { (0x11f008 as *const u64).read() } == 1 {
-        return;
+        return Action::Return;
     }
     match esr >> 26 {
         0x15 if esr & 65535 == 0 => {}
         0x20 | 0x24 if memory::fault(far, esr) => {
             count(1);
-            return;
+            return Action::Return;
         }
         _ => {
             // SAFETY: preserve the faulting PC before the terminal MMIO.
@@ -96,21 +99,37 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64) {
     let number = entry.dispatch_number();
     let args = entry.args;
     let result = match number {
-        172 | 178 => Ok(u64::from(
-            TaskIds { tid: 1, tgid: 1 }.query(number).unwrap(),
-        )),
+        172 | 178 => Ok(u64::from(schedule::current().query(number).unwrap())),
+        220 => schedule::clone_thread(entry, frame, image),
+        96 => Ok(schedule::set_tid_address(args[0])),
+        98 => match schedule::futex(args) {
+            Ok(None) => return Action::Park,
+            Ok(Some(value)) => Ok(value),
+            Err(code) => Err(code),
+        },
+        124 => {
+            frame.x[0] = 0;
+            return Action::Yield;
+        }
         222 | 215 | 226 | 233 => memory::mapping(number, args),
         64 => memory::write(args),
-        93 | 94 => {
-            arena::report();
-            finish(0x4d350000 | args[0] as u32 & 255)
+        93 => {
+            schedule::retire();
+            return Action::Exit;
         }
+        94 => finish_group(args[0]),
         _ => Err(38),
     };
     frame.set_x(
         0,
         result.unwrap_or_else(|e| 0u64.wrapping_sub(u64::from(e))),
     );
+    Action::Return
+}
+
+fn finish_group(status: u64) -> ! {
+    arena::report();
+    finish(0x4d350000 | status as u32 & 255)
 }
 
 fn finish(code: u32) -> ! {

@@ -210,3 +210,35 @@ pub fn write(args: [u64; 6]) -> Result<u64, u32> {
     }
     Ok(copied as u64)
 }
+
+// The single vCPU cannot revoke a mapping between this check and the
+// word access. Resolve zero-page promotion before taking a wait bucket.
+fn word(va: u64, write: bool) -> Option<*mut u32> {
+    if va & 3 != 0 || va >= END {
+        return None;
+    }
+    if let Some(i) = window::start(va, 4) {
+        let access = if write { Access::Write } else { Access::Read };
+        if !SPACE.0.borrow_mut().admit(i, access) {
+            return None;
+        }
+    }
+    // SAFETY: leaf is pinned and only EL1 mutates this translation.
+    let pte = unsafe { leaf(va).read_volatile() };
+    (pte & (USER | 1) == USER | 1 && (!write || pte & RO == 0)).then_some(va as *mut u32)
+}
+
+pub fn load_word(va: u64) -> Result<u32, u32> {
+    let p = word(va, false).ok_or(14u32)?;
+    // SAFETY: aligned readable user word, sole vCPU in EL1.
+    Ok(unsafe { p.read_volatile() })
+}
+
+pub fn store_tid(va: u64, tid: u32) -> bool {
+    let Some(p) = word(va, true) else {
+        return false;
+    };
+    // SAFETY: aligned writable user word, sole vCPU in EL1.
+    unsafe { p.write_volatile(tid) }
+    true
+}

@@ -124,6 +124,9 @@ int main(int argc, char **argv) {
            (unsigned long long)report[5], 0x100000 - low, (unsigned long long)ns);
     printf("FAULT %#llx %#llx %#llx\n", (unsigned long long)report[8],
            (unsigned long long)report[9], (unsigned long long)report[10]);
+    printf("TASKS %llu %llu %llu %llu %llu\n", (unsigned long long)report[12],
+           (unsigned long long)report[13], (unsigned long long)report[14],
+           (unsigned long long)report[15], (unsigned long long)report[16]);
     uint32_t n = *(uint32_t *)(ram + 0x6000);
     if (n > 4092 || report[0] != report[1]) return 2;
     printf("OUTPUT ");

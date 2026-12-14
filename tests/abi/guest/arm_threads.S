@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// One Linux thread group. All stacks and TID words live in anonymous
+// memory. No host services are needed between birth and the last exit.
+.global _start
+.text
+_start:
+    adr x9, config
+    ldp w23, w24, [x9]
+    ldr w25, [x9,#8]
+    mov x8, #172
+    svc #0
+    mov x22, x0
+    mov x26, x0
+    mov x8, #178
+    svc #0
+    cmp x0, x22
+    b.ne fail
+    mov x8, #124
+    svc #0
+    cbnz x0, fail
+    mov x0, #0
+    mov x1, #65536
+    mov x2, #3
+    mov x3, #0x22
+    mov x4, #-1
+    mov x5, #0
+    mov x8, #222
+    svc #0
+    cmp x0, #0
+    b.le fail
+    mov x28, x0
+    // Reject a supervisor-only address, an unaligned word and a
+    // mismatched expected value without installing a waiter.
+    mov x0, #0x10000
+    mov x1, #128
+    mov x2, #1
+    mov x3, #0
+    mov x8, #98
+    svc #0
+    cmn x0, #14
+    b.ne fail
+    add x0, x28, #1
+    svc #0
+    cmn x0, #22
+    b.ne fail
+    mov x0, x28
+    svc #0
+    cmn x0, #11
+    b.ne fail
+    cmp w25, #2
+    b.eq deadlock
+    mov x9, #82
+    msr tpidr_el0, x9
+    .irp r,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    dup v\r\().16b, w9
+    .endr
+wave:
+    adr x9, gate
+    stp wzr, wzr, [x9]
+    mov x19, #1
+    mov x20, x28
+spawn:
+    add x21, x20, #4096
+    mov w9, #-1
+    stp w9, w9, [x20]
+    str wzr, [x20,#8]
+    movz x0, #0x0f00
+    movk x0, #0x139, lsl #16
+    mov x1, x21
+    mov x2, x20
+    mov x3, x20
+    add x4, x20, #4
+    mov x8, #220
+    svc #0
+    cbz x0, child
+    cmp x19, #16
+    b.eq capacity
+    cmp x0, #0
+    b.le fail
+    ldr w9, [x20]
+    cmp x9, x0
+    b.ne fail
+    cbz w25, accepted
+    cmp x0, x26
+    b.ls fail
+    mov x26, x0
+accepted:
+    mov x20, x21
+    add x19, x19, #1
+    cmp x19, #16
+    b.lo spawn
+    cbz w25, start_children
+    b spawn
+capacity:
+    cmn x0, #11
+    b.ne fail
+    ldp w9, w10, [x20]
+    cmn w9, #1
+    b.ne fail
+    cmn w10, #1
+    b.ne fail
+start_children:
+    mov x8, #124
+    svc #0
+    cbnz x0, fail
+wait_ready:
+    adr x0, ready
+    ldar w2, [x0]
+    cmp w2, #15
+    b.eq broadcast
+    cbnz w25, fail
+    mov x1, #128
+    mov x3, #0
+    mov x8, #98
+    svc #0
+    cbz x0, wait_ready
+    cmn x0, #11
+    b.eq wait_ready
+    b fail
+broadcast:
+    adr x0, gate
+    mov w9, #1
+    stlr w9, [x0]
+    mov x1, #138
+    mov x2, #15
+    mov x5, #1
+    mov x8, #98
+    svc #0
+    cbz w25, second
+    cmp x0, #8
+    b.ne fail
+second:
+    adr x0, gate
+    mov x5, #2
+    svc #0
+    cbz w25, join_all
+    cmp x0, #7
+    b.ne fail
+    // The final even child is last in the cooperative FIFO.
+    add x20, x28, #13, lsl #12
+    bl join
+join_all:
+    mov x20, x28
+    mov x19, #15
+1:
+    bl join
+    ldr w9, [x20,#8]
+    cmp w9, w23
+    b.ne fail
+    add x20, x20, #4096
+    subs x19, x19, #1
+    b.ne 1b
+    mov x9, #82
+    bl check_vectors
+    mrs x10, tpidr_el0
+    cmp x10, #82
+    b.ne fail
+    subs w23, w23, #1
+    b.ne wave
+    mov x0, x28
+    mov x1, #65536
+    mov x8, #215
+    svc #0
+    cbnz x0, fail
+    mov x0, #37
+    mov x8, #93
+    svc #0
+    b fail
+join:
+    add x0, x20, #4
+    ldar w2, [x0]
+    cbz w2, joined
+    mov x1, #0
+    mov x3, #0
+    mov x8, #98
+    svc #0
+    cbz x0, join
+    cmn x0, #11
+    b.eq join
+    b fail
+joined:
+    ret
+
+child:
+    mov x9, #82
+    bl check_vectors
+    cmp sp, x21
+    b.ne fail
+    mov x8, #172
+    svc #0
+    cmp x0, x22
+    b.ne fail
+    mov x8, #178
+    svc #0
+    mov x26, x0
+    ldr w9, [x20,#4]
+    cmp x9, x26
+    b.ne fail
+    tbnz x19, #0, 1f
+    add x0, x20, #4
+    mov x8, #96
+    svc #0
+    cmp x0, x26
+    b.ne fail
+1:
+    mov x9, x19
+    .irp r,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    dup v\r\().16b, w9
+    .endr
+    and x27, x19, #3
+    lsl x27, x27, #22
+    msr fpcr, x27
+    msr fpsr, x19
+    adr x0, ready
+2:
+    ldaxr w9, [x0]
+    add w9, w9, #1
+    stlxr w10, w9, [x0]
+    cbnz w10, 2b
+    mov x1, #129
+    mov x2, #1
+    mov x8, #98
+    svc #0
+    adr x0, gate
+    mov x1, #137
+    mov x2, #0
+    mov x3, #0
+    and x5, x19, #1
+    eor x5, x5, #1
+    add x5, x5, #1
+    svc #0
+    cbz x0, verify
+    cbnz w25, fail
+    cmn x0, #11
+    b.ne fail
+verify:
+    mov x9, x19
+    bl check_vectors
+    mrs x9, fpcr
+    cmp x9, x27
+    b.ne fail
+    mrs x9, fpsr
+    cmp x9, x19
+    b.ne fail
+    mrs x9, tpidr_el0
+    cmp x9, x20
+    b.ne fail
+    cmp sp, x21
+    b.ne fail
+    mov x8, #178
+    svc #0
+    cmp x0, x26
+    b.ne fail
+    cbz w24, done
+    sub w24, w24, #1
+    mov x8, #124
+    svc #0
+    cbnz x0, fail
+    b verify
+done:
+    add x9, x20, #8
+    stlr w23, [x9]
+    mov x0, #0
+    mov x8, #93
+    svc #0
+    b fail
+
+check_vectors:
+    sub sp, sp, #512
+    .irp r,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    str q\r, [sp,#(\r*16)]
+    .endr
+    mov x10, sp
+    mov x11, #64
+    mov x12, #0x0101010101010101
+    mul x12, x12, x9
+1:
+    ldr x13, [x10], #8
+    cmp x12, x13
+    b.ne fail
+    subs x11, x11, #1
+    b.ne 1b
+    add sp, sp, #512
+    ret
+deadlock:
+    mov x0, x28
+    mov x2, #0
+    svc #0
+fail:
+    mov x0, #99
+    mov x8, #94
+    svc #0
+    brk #0
+.data
+.balign 8
+.ascii "M5thread"
+config: .word 8, 4, 0
+.balign 8
+gate: .word 0
+ready: .word 0

@@ -93,24 +93,45 @@ initial_fp:
     \op x28, x29, [sp, #224]
 .endm
 
-.macro qpairs op
-    \op q0, q1, [sp, #0]
-    \op q2, q3, [sp, #32]
-    \op q4, q5, [sp, #64]
-    \op q6, q7, [sp, #96]
-    \op q8, q9, [sp, #128]
-    \op q10, q11, [sp, #160]
-    \op q12, q13, [sp, #192]
-    \op q14, q15, [sp, #224]
-    \op q16, q17, [sp, #256]
-    \op q18, q19, [sp, #288]
-    \op q20, q21, [sp, #320]
-    \op q22, q23, [sp, #352]
-    \op q24, q25, [sp, #384]
-    \op q26, q27, [sp, #416]
-    \op q28, q29, [sp, #448]
-    \op q30, q31, [sp, #480]
+.macro qpairs op, base=sp
+    \op q0, q1, [\base, #0]
+    \op q2, q3, [\base, #32]
+    \op q4, q5, [\base, #64]
+    \op q6, q7, [\base, #96]
+    \op q8, q9, [\base, #128]
+    \op q10, q11, [\base, #160]
+    \op q12, q13, [\base, #192]
+    \op q14, q15, [\base, #224]
+    \op q16, q17, [\base, #256]
+    \op q18, q19, [\base, #288]
+    \op q20, q21, [\base, #320]
+    \op q22, q23, [\base, #352]
+    \op q24, q25, [\base, #384]
+    \op q26, q27, [\base, #416]
+    \op q28, q29, [\base, #448]
+    \op q30, q31, [\base, #480]
 .endm
+
+.if !kernel_simd
+// In the integer kernel the live lanes belong to the outgoing user.
+// Enter these helpers only when cloning or transferring a whole task.
+.global snapshot_fp
+snapshot_fp:
+    qpairs stp, x0
+    mrs x9, fpcr
+    mrs x10, fpsr
+    str x9, [x0,#512]
+    str x10, [x0,#520]
+    ret
+.global resume_fp
+resume_fp:
+    ldr x9, [x0,#512]
+    ldr x10, [x0,#520]
+    msr fpcr, x9
+    msr fpsr, x10
+    qpairs ldp, x0
+    ret
+.endif
 
 sync_entry:
     sub sp, sp, #288
@@ -139,14 +160,31 @@ sync_entry:
 .endif
     mrs x1, esr_el1
     mrs x2, far_el1
+    mov x3, sp
     bl dispatch
+    cbz w0, 1f
+    // No syscall borrow or stack-local state survives this boundary.
+    mov x2, sp
+.if kernel_simd
+    add x1, sp, #528
+.else
+    mov x1, sp
+.endif
+    bl switch_task
+1:
 .if kernel_simd
     ldr x9, [sp,#512]
     ldr x10, [sp,#520]
     msr fpcr, x9
     msr fpsr, x10
 .if lose_q31
+    // Optionally isolate corruption to parked-task restore in switch_task.
+    mov x9, #0xf000
+    movk x9, #0x11, lsl #16
+    ldr x9, [x9,#16]
+    cbnz x9, 2f
     str xzr, [sp,#504] // negative control: lose only Q31's upper half
+2:
 .endif
     qpairs ldp
     add sp, sp, #528

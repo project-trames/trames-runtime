@@ -4,10 +4,6 @@
 use super::{console, finish, futex, smp, FpImage, Frame, PREEMPT};
 use core::{arch::asm, cell::RefCell, mem::MaybeUninit};
 use trames_execution::{CloneRegisters, GuestAbi, SyscallEntry, ThreadAddresses, X86_64Abi};
-use trames_kernel::{
-    clone::{CloneFor, CLONE_SETTLS},
-    identity::Ids,
-};
 use trames_kernel::{identity::TaskIds, sync::guest::SpinLock};
 
 const FS_BASE: u32 = 0xc0000100;
@@ -48,140 +44,10 @@ struct Slot {
     fp: MaybeUninit<FpImage>,
 }
 
-pub const TASKS: usize = 16;
-
-// The monotonic TID distinguishes successive occupants of the same slot.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Key {
-    pub slot: usize,
-    pub tid: u32,
-}
-impl Key {
-    const INITIAL: Self = Self { slot: 0, tid: 1 };
-    const fn bits(self) -> u64 {
-        ((self.slot as u64) << 32) | self.tid as u64
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum State {
-    Empty,
-    Starting,
-    Remote,
-    Active,
-    Ready,
-    BootReady,
-    Sleeping,
-    RemoteSleeping,
-}
-
-struct Queue {
-    ids: Ids,
-    state: [(u32, State); TASKS],
-    // Only runnable slots are linked. Never poll the blocked operations.
-    ready: [Key; TASKS],
-    results: [Option<u64>; TASKS],
-    head: usize,
-    count: usize,
-    free: u64,
-    remote: Option<Key>,
-}
-impl Default for Queue {
-    fn default() -> Self {
-        let mut state = [(0, State::Empty); TASKS];
-        state[0] = (1, State::Active);
-        Self {
-            ids: Ids::default(),
-            state,
-            ready: [Key::INITIAL; TASKS],
-            results: [None; TASKS],
-            head: 0,
-            count: 0,
-            remote: None,
-            free: ((1 << TASKS) - 1) & !1,
-        }
-    }
-}
-impl Queue {
-    fn reserve(&mut self) -> Option<Key> {
-        if self.free == 0 {
-            return None;
-        }
-        let slot = self.free.trailing_zeros() as usize;
-        let tid = self.ids.allocate()?;
-        self.free &= !(1 << slot);
-        self.state[slot] = (tid, State::Starting);
-        Some(Key { slot, tid })
-    }
-
-    fn enqueue(&mut self, key: Key, from: State) {
-        self.push(key, from, State::Ready);
-    }
-
-    fn push(&mut self, key: Key, from: State, ready: State) {
-        assert!(self.state[key.slot] == (key.tid, from) && self.count < TASKS);
-        self.state[key.slot].1 = ready;
-        self.ready[(self.head + self.count) % TASKS] = key;
-        self.count += 1;
-    }
-
-    fn handoff(&mut self, departure: Departure) {
-        match departure {
-            Departure::Yield(Saved(old)) => self.enqueue(old, State::Active),
-            Departure::Park(Saved(old)) => {
-                assert!(self.state[old.slot] == (old.tid, State::Active));
-                self.state[old.slot].1 = State::Sleeping;
-            }
-            Departure::Exit(old) => {
-                assert!(self.state[old.slot] == (old.tid, State::Active));
-                self.state[old.slot] = (0, State::Empty);
-                self.free |= 1 << old.slot;
-            }
-        }
-    }
-
-    fn select(&mut self) -> Option<(Key, bool)> {
-        if self.count == 0 {
-            return None;
-        }
-        // The single boot CPU is eligible for every ready thread.
-        let next = self.ready[self.head];
-        self.head = (self.head + 1) % TASKS;
-        self.count -= 1;
-        let (tid, state) = self.state[next.slot];
-        assert!(tid == next.tid && matches!(state, State::Ready | State::BootReady));
-        self.state[next.slot].1 = State::Active;
-        Some((next, state == State::BootReady))
-    }
-
-    // A forwarded syscall, rejected fault or descriptor continuation must
-    // run on the boot CPU. Remove the first transferable frame, keeping
-    // every other FIFO position stable. Only the live queue is examined.
-    fn lend(&mut self) -> Option<(Key, Option<u64>)> {
-        let offset = (0..self.count).find(|i| {
-            let key = self.ready[(self.head + i) % TASKS];
-            self.state[key.slot] == (key.tid, State::Ready)
-        })?;
-        let next = self.ready[(self.head + offset) % TASKS];
-        for i in (1..=offset).rev() {
-            self.ready[(self.head + i) % TASKS] = self.ready[(self.head + i - 1) % TASKS];
-        }
-        self.head = (self.head + 1) % TASKS;
-        self.count -= 1;
-        self.state[next.slot].1 = State::Remote;
-        self.remote = Some(next);
-        Some((next, self.results[next.slot].take()))
-    }
-}
-
-// Only a completed save can be handed to the scheduler. The slot owns
-// the FP area throughout its lifetime, including during an idle interrupt.
-struct Saved(Key);
-enum Departure {
-    Yield(Saved),
-    Park(Saved),
-    Exit(Key),
-}
+#[path = "../common/queue.rs"]
+mod queue;
+use queue::{Departure, Queue, Saved, State};
+pub use queue::{Key, TASKS};
 
 struct LocalSlot(RefCell<Slot>);
 // SAFETY: the boot CPU owns each slot until publication under REQUEST.
@@ -380,24 +246,7 @@ pub fn clone_thread(
     frame: &Frame,
     _image: *const MaybeUninit<FpImage>,
 ) -> Result<u64, u32> {
-    let request = CloneFor::decode(entry, |_, _| Err(14)).ok_or(38u32)??;
-    let args = request.arguments;
-    let plan = request.admit(|| true, || current().tgid == 1, || false)?;
-    // This boot profile has one shared VM, filesystem and descriptor set.
-    // Only offer the forms whose side effects are implemented here.
-    use trames_kernel::credentials::namespace::transition::{
-        FILES, FS, SIGHAND, SYSVSEM, THREAD, VM,
-    };
-    const SHARED_THREAD: u64 = VM | FS | FILES | SIGHAND | THREAD;
-    const TID_FLAGS: u64 = 0x100000 | 0x200000 | 0x1000000;
-    // This profile has no semop and therefore no undo entries. Accept
-    // both empty and shared empty undo lists via common clone admission.
-    if !plan.threaded || args.flags & !(CLONE_SETTLS | TID_FLAGS | SYSVSEM) != SHARED_THREAD {
-        return Err(38);
-    }
-    if args.stack >= X86_64Abi::ADDRESS_LIMIT {
-        return Err(22);
-    }
+    let plan = queue::thread(entry)?;
     let mut owner = QUEUE.try_lock(&PREEMPT, 0).unwrap();
     let queue = owner.get_or_insert_with(Queue::default);
     let task = queue.reserve().ok_or(11u32)?;

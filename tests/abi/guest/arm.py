@@ -88,15 +88,16 @@ def build(simd, negative, clobber):
     inspect_code(kernel, 'aarch64', guest=True, simd=simd)
     tools = Path(subprocess.check_output(['rustc', '--print', 'target-libdir'],
                                          text=True).strip()).parent / 'bin'
-    user = directory / 'guest-arm'
-    obj = user.with_suffix('.o')
-    subprocess.run(['clang', '--target=aarch64-linux-gnu', '-c', HERE / 'arm.S', '-o', obj], check=True)
-    subprocess.run([tools / 'rust-lld', '-flavor', 'gnu', '-m', 'aarch64elf', '-z', 'max-page-size=4096',
-                    '-T', HERE / 'user.ld', obj, '-o', user], check=True)
-    inspect_elf(user, 'aarch64')
-    image = directory / 'arm.ram'
-    image.write_bytes(pack(kernel, user))
-    print(image)
+    for source, name in [('arm', 'arm'), ('arm_threads', 'threads')]:
+        user = directory / f'guest-{source}'
+        obj = user.with_suffix('.o')
+        subprocess.run(['clang', '--target=aarch64-linux-gnu', '-c', HERE / f'{source}.S', '-o', obj], check=True)
+        subprocess.run([tools / 'rust-lld', '-flavor', 'gnu', '-m', 'aarch64elf', '-z', 'max-page-size=4096',
+                        '-T', HERE / 'user.ld', obj, '-o', user], check=True)
+        inspect_elf(user, 'aarch64')
+        image = directory / f'{name}.ram'
+        image.write_bytes(pack(kernel, user))
+        print(image)
 
 
 if __name__ == '__main__':

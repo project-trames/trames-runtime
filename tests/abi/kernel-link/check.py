@@ -121,6 +121,9 @@ def inspect_code(image, arch, *, guest=False, simd=False, avx=False):
         if arm_guest and symbol == 'initial_fp' and forbidden.search(asm):
             initial.append(asm)
             continue
+        if arm_guest and not simd and symbol in ('snapshot_fp', 'resume_fp') and forbidden.search(asm):
+            switches.append((symbol, asm.split()[0]))
+            continue
         if guest and symbol == 'initial_fp' and asm.split()[0] == restore:
             initial.append(asm)
             continue
@@ -145,8 +148,11 @@ def inspect_code(image, arch, *, guest=False, simd=False, avx=False):
                                              for name, _ in extended):
             raise RuntimeError(f'unexpected ARM boot or exit instructions: {initial}, {exits}')
         expected = ['stp'] * 16 + ['mrs'] * 2 + ['msr'] * 4 + ['ldp'] * 16 if simd else []
-        if saved != expected:
-            raise RuntimeError(f'unexpected ARM exception FP handoff: {saved}')
+        transfer = [] if simd else (
+            [('snapshot_fp', 'stp')] * 16 + [('snapshot_fp', 'mrs')] * 2 +
+            [('resume_fp', 'msr')] * 2 + [('resume_fp', 'ldp')] * 16)
+        if saved != expected or switches != transfer:
+            raise RuntimeError(f'unexpected ARM FP handoff: {saved}, {switches}')
         print(f'{arch}: inspected {instructions} instructions, no hypercalls')
         return
     if guest and len(initial) != 1:
