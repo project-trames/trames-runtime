@@ -198,30 +198,80 @@ impl Root {
         self.0[id]
     }
     fn find(&self, name: &[u8]) -> Result<usize, u32> {
-        if let Some(v) = &self.1 {
-            if name.starts_with(store::PREFIX) {
-                return v.lookup(name).map(|i| v.base + i).ok_or(2);
-            }
-        }
         self.0
             .binary_search_by_key(&name, |n| n.name)
             .map_err(|_| 2)
     }
 
-    // Cookies index the sorted volume, independent of user buffer size.
-    pub fn next(&self, dir: usize, pos: u64) -> Option<(usize, &[u8], u64)> {
-        let path = self.node(dir).name;
-        match pos {
-            0 => return Some((dir, b".", 1)),
-            1 => return Some((self.find(parent(path)).ok()?, b"..", 2)),
-            _ => {}
-        }
-        let mut i = (pos as usize - 2).max(dir + 1);
+    fn parent_id(&self, dir: usize) -> Result<usize, u32> {
         if let Some(v) = &self.1 {
-            if dir == v.dir {
-                return v.next(i.max(v.base) - v.base);
+            if dir >= v.base {
+                return Ok(v.parent(dir));
             }
         }
+        self.find(parent(self.node(dir).name))
+    }
+    pub fn directory_path(&self, mut dir: usize) -> Result<alloc::borrow::Cow<'_, [u8]>, u32> {
+        use alloc::borrow::Cow;
+        if let Some(v) = &self.1 {
+            if dir >= v.base {
+                let mut names = Vec::new();
+                while dir != v.dir {
+                    let name = self.node(dir).name;
+                    if name.is_empty() {
+                        return Err(2);
+                    }
+                    names.push(name);
+                    dir = v.parent(dir)
+                }
+                let mut path = self.node(dir).name.to_vec();
+                for part in names.into_iter().rev() {
+                    path.push(b'/');
+                    path.extend_from_slice(part)
+                }
+                return Ok(Cow::Owned(path));
+            }
+        }
+        Ok(Cow::Borrowed(self.node(dir).name))
+    }
+    fn child(&self, dir: usize, part: &[u8]) -> Result<usize, u32> {
+        if let Some(v) = &self.1 {
+            if dir == v.dir || dir >= v.base {
+                return v.lookup(dir, part).map(|i| i + v.base).ok_or(2);
+            }
+        }
+        let mut name = [0; 100];
+        let base = if dir == 0 {
+            &[][..]
+        } else {
+            self.node(dir).name
+        };
+        let end = base.len() + 1 + part.len();
+        if end > name.len() {
+            return Err(2);
+        }
+        name[..base.len()].copy_from_slice(base);
+        name[base.len()] = b'/';
+        name[base.len() + 1..end].copy_from_slice(part);
+        self.find(&name[..end])
+    }
+    // Cookies index slots independently of the user buffer size.
+    pub fn next(&self, dir: usize, pos: u64) -> Option<(usize, &[u8], u64)> {
+        let path = self.node(dir).name;
+        if path.is_empty() {
+            return None;
+        }
+        match pos {
+            0 => return Some((dir, b".", 1)),
+            1 => return Some((self.parent_id(dir).ok()?, b"..", 2)),
+            _ => {}
+        }
+        if let Some(v) = &self.1 {
+            if dir == v.dir || dir >= v.base {
+                return v.next(dir, (pos as usize - 2).saturating_sub(v.base));
+            }
+        }
+        let mut i = (pos as usize - 2).max(dir + 1);
         while let Some(node) = self.0.get(i) {
             let suffix = node.name.strip_prefix(path)?;
             if let Some(name) = if dir == 0 {
@@ -247,6 +297,19 @@ impl Root {
         follow: bool,
         check: impl Fn(Inode, u32) -> Result<(), u32>,
     ) -> Result<usize, u32> {
+        self.walk(start, path, follow, check, None)
+    }
+
+    // Capture only a missing final component, after expanding symlinks.
+    // The caller may create it without a second walk of the original path.
+    pub fn walk(
+        &self,
+        start: usize,
+        path: &[u8],
+        follow: bool,
+        check: impl Fn(Inode, u32) -> Result<(), u32>,
+        mut missing: Option<&mut Option<(usize, Vec<u8>)>>,
+    ) -> Result<usize, u32> {
         validate_path(path).map_err(|_| if path.is_empty() { 2u32 } else { 36 })?;
         let mut current = if path[0] == b'/' { 0 } else { start };
         let mut pending = [0u8; MAX_PATH];
@@ -271,33 +334,33 @@ impl Root {
             match part {
                 b"" | b"." => continue,
                 b".." => {
-                    current = self.find(parent(dir.name))?;
+                    current = self.parent_id(current)?;
                     continue;
                 }
                 _ if part.len() > 255 => return Err(36),
                 _ => {}
             }
-            let mut name = [0u8; 100];
-            let prefix = if current == 0 { 0 } else { dir.name.len() };
-            let end = prefix + 1 + part.len();
-            if end > name.len() {
-                return Err(2);
-            }
-            name[..prefix].copy_from_slice(&dir.name[..prefix]);
-            name[prefix] = b'/';
-            name[prefix + 1..end].copy_from_slice(part);
-            let next = self.find(&name[..end])?;
+            let next = match self.child(current, part) {
+                Err(2) if pos == MAX_PATH => {
+                    if let Some(slot) = missing.take() {
+                        *slot = Some((current, part.to_vec()))
+                    }
+                    return Err(2);
+                }
+                result => result?,
+            };
             let node = self.node(next);
             if node.kind() == LINK && (pos < MAX_PATH || follow) {
                 policy.check_link(links, false).map_err(|_| 40u32)?;
                 links += 1;
-                if node.data.len() >= pos {
+                let target = self.data(next);
+                if target.len() >= pos {
                     return Err(36);
                 }
                 let end = pos;
-                pos -= node.data.len();
-                pending[pos..end].copy_from_slice(node.data);
-                if node.data[0] == b'/' {
+                pos -= target.len();
+                pending[pos..end].copy_from_slice(target);
+                if target[0] == b'/' {
                     current = 0
                 }
             } else {

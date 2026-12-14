@@ -3,7 +3,6 @@
 """Run one PIE against native temporary directories and private v4 volumes."""
 import argparse
 from pathlib import Path
-import string
 import subprocess
 import tempfile
 
@@ -17,10 +16,18 @@ NAMES = (
 )
 
 
+TREE = (
+    'parent-move', 'detached', 'scoped', 'cycle', 'aliases', 'link-flags',
+    'directory-errors', 'exchange-tree', 'enumerated', 'socket-alias',
+    'prepare-tree', 'recover-tree', 'check-tree', 'cwd-fork', 'deep', 'empty-path',
+)
+
+
 def check(args, archive, image=None):
     root, probe = args.root.resolve(), args.probe.resolve()
     lib = root / LIB
     paths = ['pqr' if k == 'p' else k for k in 'abcdefghijklmnop']
+    paths += list('ABCDEFGHIJ') + ['KLM', 'N', 'O', 'P']
     if image:
         paths += ['s', 't', 'u', 'v']
     for group in paths:
@@ -28,7 +35,7 @@ def check(args, archive, image=None):
             folder = Path(d)
             (folder / 'tmp').mkdir()
             for k in group:
-                name = NAMES[string.ascii_lowercase.index(k)]
+                name = TREE[ord(k) - ord('A')] if k.isupper() else NAMES[ord(k) - ord('a')]
                 if image is None:
                     command = [lib / LD, '--inhibit-cache', '--library-path', lib, probe, k]
                     result = subprocess.run(command, cwd=folder, env=ENV, capture_output=True, timeout=8)

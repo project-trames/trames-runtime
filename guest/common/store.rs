@@ -3,7 +3,7 @@
 //! successful completion changes visible data. Reads never notify the host.
 #[path = "store_abi.rs"]
 mod abi;
-use super::{Node, Root, DIR, FILE, SOCK};
+use super::{Node, Root, DIR, FILE, LINK, SOCK};
 pub(super) use abi::PREFIX;
 use abi::*;
 use alloc::{rc::Rc, vec::Vec};
@@ -18,6 +18,15 @@ struct Request {
 struct Leaf {
     name: Vec<u8>,
     token: u64,
+    parent: usize,
+    object: usize,
+}
+
+// Directory entries retain their own open grants. All aliases of one
+// inode address the same data page range and metadata, even after unlink.
+#[derive(Clone, Copy, Default)]
+struct Object {
+    token: u64,
     len: usize,
     mode: u32,
     time: u64,
@@ -30,6 +39,7 @@ pub(super) struct Volume {
     serial: u64,
     pending: Option<Request>,
     leaves: Vec<Leaf>,
+    objects: [Object; MAX],
     pins: [Rc<()>; MAX],
     cache: &'static mut [[u8; SIZE]; MAX],
 }
@@ -37,27 +47,35 @@ pub(super) struct Volume {
 impl Volume {
     pub(super) fn node(&self, id: usize) -> Node<'_> {
         let leaf = &self.leaves[id];
+        let object = self.objects[leaf.object];
         Node {
             name: &leaf.name,
             data: &[],
-            mode: leaf.mode,
+            mode: object.mode,
             uid: 0,
             gid: 0,
-            time: leaf.time,
+            time: object.time,
         }
     }
-    pub(super) fn lookup(&self, path: &[u8]) -> Option<usize> {
-        self.leaves.iter().position(|leaf| leaf.name == path)
+    pub(super) fn lookup(&self, parent: usize, name: &[u8]) -> Option<usize> {
+        self.leaves
+            .iter()
+            .position(|leaf| leaf.parent == parent && leaf.name == name && !name.is_empty())
     }
-    pub(super) fn next(&self, slot: usize) -> Option<(usize, &[u8], u64)> {
+    pub(super) fn parent(&self, id: usize) -> usize {
+        self.leaves[id - self.base].parent
+    }
+    pub(super) fn next(&self, dir: usize, slot: usize) -> Option<(usize, &[u8], u64)> {
         self.leaves
             .iter()
             .enumerate()
             .skip(slot)
             .find_map(|(i, leaf)| {
-                let name = leaf.name.strip_prefix(PREFIX)?;
+                if leaf.parent != dir || leaf.name.is_empty() {
+                    return None;
+                }
                 let id = self.base + i;
-                Some((id, name, id as u64 + 3))
+                Some((id, &leaf.name[..], id as u64 + 3))
             })
     }
     fn retired(&self) -> u64 {
@@ -67,13 +85,56 @@ impl Volume {
                 bits |= 1 << id;
             }
         }
+        // An unlinked cwd or directory fd can still navigate "..".
+        for (id, leaf) in self.leaves.iter().enumerate() {
+            if self.objects[leaf.object].mode & 0o170000 != DIR || bits & (1 << id) != 0 {
+                continue;
+            }
+            let mut parent = leaf.parent;
+            while parent != self.dir {
+                let slot = parent - self.base;
+                bits &= !(1 << slot);
+                parent = self.leaves[slot].parent;
+            }
+        }
         bits
+    }
+    fn location(&self, dir: usize, value: u32) -> Result<u64, u32> {
+        let tag = if dir == self.dir {
+            None
+        } else {
+            let id = dir.checked_sub(self.base).ok_or(30u32)?;
+            if self.node(id).kind() != DIR {
+                return Err(20);
+            }
+            if self.leaves[id].name.is_empty() {
+                return Err(2);
+            }
+            Some(self.leaves[id].token)
+        };
+        location(tag, value).ok_or(75)
+    }
+    fn destination(&self, arg: u64) -> (usize, u32) {
+        let (token, value) = split_location(arg);
+        (
+            token.map_or(self.dir, |t| self.base + (t % GENERATION) as usize),
+            value,
+        )
+    }
+    fn free_object(&self, slot: usize) -> usize {
+        let mut used = 0u32;
+        for (i, leaf) in self.leaves.iter().enumerate() {
+            if i != slot {
+                used |= 1 << leaf.object
+            }
+        }
+        used.trailing_ones() as usize
     }
     fn token(&self, op: u64, id: usize) -> Option<u64> {
         if id == DIRECTORY_HANDLE {
             return Some(id as u64);
         }
-        if matches!(op, CREATE | SOCKET) {
+        if matches!(op, CREATE | SOCKET | MKDIR | SYMLINK | HARDLINK) {
             return match self.leaves.get(id) {
                 Some(old) => old.token.checked_add(GENERATION),
                 None => Some(id as u64),
@@ -142,6 +203,7 @@ impl Root {
             serial: 0,
             pending: None,
             leaves: Vec::with_capacity(MAX),
+            objects: [Object::default(); MAX],
             pins: core::array::from_fn(|_| Rc::new(())),
             cache: unsafe { &mut *(CONTENT as *mut [[u8; SIZE]; MAX]) },
         };
@@ -151,24 +213,49 @@ impl Root {
             let mode = u32::from_le_bytes(rec[8..12].try_into().ok()?);
             let len = u32::from_le_bytes(rec[12..16].try_into().ok()?) as usize;
             let time = u64::from_le_bytes(rec[16..24].try_into().ok()?);
-            if size > SIZE
-                || !matches!(mode & !0o777, FILE | SOCK)
-                || mode & !0o777 == SOCK && size != 0
-                || len > NAME
-                || !component(&rec[24..24 + len])
+            let raw_parent = u32::from_le_bytes(rec[PARENT..PARENT + 4].try_into().ok()?) as usize;
+            let object = u32::from_le_bytes(rec[OWNER..OWNER + 4].try_into().ok()?) as usize;
+            let parent = if raw_parent == DIRECTORY_HANDLE {
+                dir
+            } else {
+                if raw_parent >= id || v.node(raw_parent).kind() != DIR {
+                    return None;
+                }
+                v.base + raw_parent
+            };
+            if size > SIZE || len > NAME || object > id {
+                return None;
+            }
+            let name = &rec[24..24 + len];
+            if !component(name) || v.lookup(parent, name).is_some() {
+                return None;
+            }
+            match mode & !0o777 {
+                DIR if size == 0 && object == id => (),
+                SOCK if size == 0 => (),
+                LINK if size > 0 && size < 4096 && !v.cache[id][..size].contains(&0) => (),
+                FILE => (),
+                _ => return None,
+            }
+            if object == id {
+                v.objects[id] = Object {
+                    token: id as u64,
+                    len: size,
+                    mode,
+                    time,
+                };
+            } else if v.leaves[object].object != object
+                || v.objects[object].mode != mode
+                || v.objects[object].len != size
+                || v.cache[id][..size] != v.cache[object][..size]
             {
                 return None;
             }
-            let name = [PREFIX, &rec[24..24 + len]].concat();
-            if v.lookup(&name).is_some() {
-                return None;
-            }
             v.leaves.push(Leaf {
-                name,
+                name: name.to_vec(),
                 token: id as u64,
-                len: size,
-                mode,
-                time,
+                parent,
+                object,
             });
         }
         self.1 = Some(v);
@@ -176,7 +263,9 @@ impl Root {
     }
     #[cfg(target_arch = "aarch64")]
     pub fn writable_dir(&self, id: usize) -> bool {
-        self.1.as_ref().is_some_and(|v| v.dir == id)
+        self.1
+            .as_ref()
+            .is_some_and(|v| v.dir == id || id >= v.base && v.node(id - v.base).kind() == DIR)
     }
     pub fn writable(&self, id: usize) -> bool {
         self.1.as_ref().is_some_and(|v| id >= v.base)
@@ -184,7 +273,8 @@ impl Root {
     pub fn data(&self, id: usize) -> &[u8] {
         if let Some(v) = &self.1 {
             if let Some(i) = id.checked_sub(v.base) {
-                return &v.cache[i][..v.leaves[i].len];
+                let o = v.leaves[i].object;
+                return &v.cache[o][..v.objects[o].len];
             }
         }
         self.0[id].data
@@ -198,38 +288,99 @@ impl Root {
     pub fn number(&self, index: usize) -> u64 {
         if let Some(v) = self.1.as_ref() {
             if let Some(i) = index.checked_sub(v.base) {
-                return v.base as u64 + v.leaves[i].token + 1;
+                return v.base as u64 + v.objects[v.leaves[i].object].token + 1;
             }
         }
         index as u64 + 1
     }
+    pub fn links(&self, index: usize) -> u32 {
+        let Some(v) = &self.1 else { return 1 };
+        if index == v.dir || index >= v.base && v.node(index - v.base).kind() == DIR {
+            if index != v.dir && self.node(index).name.is_empty() {
+                return 0;
+            }
+            return 2 + v
+                .leaves
+                .iter()
+                .filter(|l| {
+                    l.parent == index
+                        && !l.name.is_empty()
+                        && v.objects[l.object].mode & 0o170000 == DIR
+                })
+                .count() as u32;
+        }
+        if index < v.base {
+            return 1;
+        }
+        let object = v.leaves[index - v.base].object;
+        v.leaves
+            .iter()
+            .filter(|l| l.object == object && !l.name.is_empty())
+            .count() as u32
+    }
     pub fn create(&mut self, dir: usize, part: &[u8], mode: u32, kind: u32) -> Result<usize, u32> {
-        let v = self.1.as_mut().filter(|v| v.dir == dir).ok_or(30u32)?;
+        let op = match kind {
+            FILE => CREATE,
+            SOCK => SOCKET,
+            DIR => MKDIR,
+            _ => return Err(95),
+        };
+        self.insert(dir, part, mode, op, &[])
+    }
+    pub fn symlink(&mut self, dir: usize, part: &[u8], target: &[u8]) -> Result<(), u32> {
+        self.insert(dir, part, 0o777, SYMLINK, target).map(|_| ())
+    }
+    pub fn link(&mut self, index: usize, dir: usize, part: &[u8]) -> Result<(), u32> {
+        let (v, id) = self.grant(index)?;
+        // AT_EMPTY_PATH can reference a deleted dentry while a different
+        // name still reaches this inode. Never resurrect the final unlink.
+        let object = v.leaves[id].object;
+        let source = v
+            .leaves
+            .iter()
+            .find(|leaf| leaf.object == object && !leaf.name.is_empty())
+            .ok_or(2u32)?;
+        let token = source.token.to_le_bytes();
+        self.insert(dir, part, 0, HARDLINK, &token).map(|_| ())
+    }
+    fn insert(
+        &mut self,
+        dir: usize,
+        part: &[u8],
+        mode: u32,
+        op: u64,
+        extra: &[u8],
+    ) -> Result<usize, u32> {
+        let v = self.1.as_mut().ok_or(30u32)?;
+        let arg = v.location(dir, mode)?;
         if !component(part) {
             return Err(36);
+        }
+        if v.lookup(dir, part).is_some() {
+            return Err(17);
         }
         let id = (v.retired().trailing_zeros() as usize).min(v.leaves.len());
         if id == MAX {
             return Err(28);
         }
-        let op = match kind {
-            FILE => CREATE,
-            SOCK => SOCKET,
-            _ => return Err(95),
-        };
-        v.request(op, id, mode.into(), part)?;
+        if extra.is_empty() {
+            v.request(op, id, arg, part)?
+        } else {
+            v.request(op, id, arg, &[part, &[0], extra].concat())?
+        }
         Ok(v.base + id)
     }
     pub fn unlink(&mut self, index: usize) -> Result<(), u32> {
         let (v, id) = self.grant(index)?;
         v.request(REMOVE, id, 0, &[])
     }
-    pub fn rename(&mut self, index: usize, part: &[u8], flags: u32) -> Result<(), u32> {
+    pub fn rename(&mut self, index: usize, dir: usize, part: &[u8], flags: u32) -> Result<(), u32> {
         if !component(part) {
             return Err(36);
         }
         let (v, id) = self.grant(index)?;
-        v.request(RENAME, id, flags.into(), part)
+        let arg = v.location(dir, flags)?;
+        v.request(RENAME, id, arg, part)
     }
     fn grant(&mut self, index: usize) -> Result<(&mut Volume, usize), u32> {
         let v = self.1.as_mut().ok_or(30u32)?;
@@ -279,50 +430,79 @@ impl Root {
         // is published until all copies below have returned.
         let bytes = unsafe { core::slice::from_raw_parts((CONTROL + HEADER) as *const u8, len) };
         match op {
-            CREATE | SOCKET if n == id => {
-                let mode = if op == CREATE { FILE } else { SOCK } | arg as u32;
+            CREATE | SOCKET | MKDIR | SYMLINK | HARDLINK if n == id => {
+                let (parent, perm) = v.destination(arg);
+                let (name, extra) = entry(op, bytes)?;
+                let token = v.token(op, id)?;
+                let object = if op == HARDLINK {
+                    let source = u64::from_le_bytes(extra.try_into().ok()?);
+                    v.leaves[(source % GENERATION) as usize].object
+                } else {
+                    let object = v.free_object(id);
+                    let kind = match op {
+                        CREATE => FILE,
+                        SOCKET => SOCK,
+                        MKDIR => DIR,
+                        _ => LINK,
+                    };
+                    v.cache[object][..extra.len()].copy_from_slice(extra);
+                    v.objects[object] = Object {
+                        token,
+                        len: extra.len(),
+                        mode: kind | perm,
+                        time,
+                    };
+                    object
+                };
                 let leaf = Leaf {
-                    name: [PREFIX, bytes].concat(),
-                    token: v.token(op, id).unwrap(),
-                    len: 0,
-                    mode,
-                    time,
+                    name: name.to_vec(),
+                    token,
+                    parent,
+                    object,
                 };
                 if id == v.leaves.len() {
                     v.leaves.push(leaf)
                 } else {
-                    v.leaves[id] = leaf;
+                    v.leaves[id] = leaf
                 }
             }
             REMOVE if n == 0 => v.leaves[id].name.clear(),
             RENAME if n == 0 => {
-                let name = [PREFIX, bytes].concat();
-                let target = v.lookup(&name);
-                if target != Some(id) {
-                    let old = core::mem::replace(&mut v.leaves[id].name, name);
+                let (parent, flags) = v.destination(arg);
+                let target = v.lookup(parent, bytes);
+                if target.is_none_or(|i| v.leaves[i].object != v.leaves[id].object) {
+                    let old_parent = core::mem::replace(&mut v.leaves[id].parent, parent);
+                    let old = core::mem::replace(&mut v.leaves[id].name, bytes.to_vec());
                     if let Some(other) = target {
-                        v.leaves[other].name = if arg == 2 { old } else { Vec::new() };
+                        v.leaves[other].name = if flags == 2 {
+                            v.leaves[other].parent = old_parent;
+                            old
+                        } else {
+                            Vec::new()
+                        };
                     }
                 }
             }
             RESIZE if n == 0 => {
-                let old = v.leaves[id].len;
+                let id = v.leaves[id].object;
+                let old = v.objects[id].len;
                 let end = arg as usize;
                 if end > old {
                     v.cache[id][old..end].fill(0)
                 }
-                v.leaves[id].len = end;
-                v.leaves[id].time = time;
+                v.objects[id].len = end;
+                v.objects[id].time = time;
             }
             WRITE if n > 0 && n <= len => {
                 let at = arg as usize;
-                let old = v.leaves[id].len;
+                let id = v.leaves[id].object;
+                let old = v.objects[id].len;
                 if at > old {
                     v.cache[id][old..at].fill(0)
                 }
                 v.cache[id][at..at + n].copy_from_slice(&bytes[..n]);
-                v.leaves[id].len = old.max(at + n);
-                v.leaves[id].time = time;
+                v.objects[id].len = old.max(at + n);
+                v.objects[id].time = time;
             }
             FLUSH | SYNC_VOLUME if n == 0 => {}
             _ => return Some(Err(5)),

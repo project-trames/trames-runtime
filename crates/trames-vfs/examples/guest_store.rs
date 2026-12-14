@@ -26,6 +26,9 @@ const CREATE_EXCLUSIVE_RDWR: u32 = 0x40 | 0x80 | 2;
 // persists but only the running Guest can associate it with an endpoint.
 struct Grant {
     token: u64,
+    parent: usize,
+    object: u64,
+    directory: bool,
     name: Option<Vec<u8>>,
     fd: Option<u32>,
 }
@@ -55,61 +58,94 @@ impl Store {
         }
         let directory = fs.open_at(ROOT, dir, DIRECTORY | NOFOLLOW, 0)?;
         let mut files = Vec::with_capacity(MAX);
-        loop {
-            let entries = fs.getdents(directory, 4096)?;
-            if entries.is_empty() {
-                break;
-            }
-            let mut rest = entries.as_slice();
-            while !rest.is_empty() {
-                let len = u16::from_le_bytes(rest[16..18].try_into().unwrap()) as usize;
-                let (ent, tail) = rest.split_at(len);
-                rest = tail;
-                let name = ent[19..].split(|&b| b == 0).next().unwrap();
-                if matches!(name, b"." | b"..") {
-                    continue;
+        let mut dirs = vec![(DIRECTORY_HANDLE, directory)];
+        let mut identities = Vec::new();
+        while let Some((parent, fd)) = dirs.pop() {
+            loop {
+                let entries = fs.getdents(fd, 4096)?;
+                if entries.is_empty() {
+                    break;
                 }
-                if !matches!(ent[18], 8 | 12) || !component(name) || files.len() == MAX {
-                    return Err(Errno(22));
-                }
-                let socket = ent[18] == 12;
-                let stat = fs.stat_at(directory as i32, name)?;
-                let mode = u32::from_le_bytes(stat[16..20].try_into().unwrap());
-                if mode & !0o777 != if socket { 0o140000 } else { 0o100000 } {
-                    return Err(Errno(22));
-                }
-                let size = u64::from_le_bytes(stat[48..56].try_into().unwrap());
-                // Only root-owned, singly linked leaves under the directory grant.
-                let links = u32::from_le_bytes(stat[20..24].try_into().unwrap());
-                if size > SIZE as u64 || links != 1 || stat[24..32] != [0; 8] {
-                    return Err(Errno(22));
-                }
-                let (fd, data) = if socket {
-                    if size != 0 {
+                let mut rest = entries.as_slice();
+                while !rest.is_empty() {
+                    let len = u16::from_le_bytes(rest[16..18].try_into().unwrap()) as usize;
+                    let (ent, tail) = rest.split_at(len);
+                    rest = tail;
+                    let name = ent[19..].split(|&b| b == 0).next().unwrap();
+                    if matches!(name, b"." | b"..") {
+                        continue;
+                    }
+                    if !component(name) || files.len() == MAX || !matches!(ent[18], 4 | 8 | 10 | 12)
+                    {
                         return Err(Errno(22));
                     }
-                    (None, Vec::new())
-                } else {
-                    let fd = fs.open_at(directory as i32, name, NOFOLLOW | 2, 0)?;
-                    let data = fs.pread(fd, SIZE, 0)?;
-                    if data.len() != size as usize {
-                        return Err(Errno(5));
+                    let dir = fd as i32;
+                    let stat = fs.stat_at_flags(dir, name, true)?;
+                    let mode = u32::from_le_bytes(stat[16..20].try_into().unwrap());
+                    let size = u64::from_le_bytes(stat[48..56].try_into().unwrap());
+                    let links = u32::from_le_bytes(stat[20..24].try_into().unwrap());
+                    let identity = u64::from_le_bytes(stat[8..16].try_into().unwrap());
+                    if mode & !0o777 != (ent[18] as u32) << 12 || stat[24..32] != [0; 8] {
+                        return Err(Errno(22));
                     }
-                    (Some(fd), data)
-                };
-                let at = INDEX + files.len() * RECORD;
-                ram[at..at + 8].copy_from_slice(&size.to_le_bytes());
-                ram[at + 8..at + 12].copy_from_slice(&stat[16..20]);
-                ram[at + 12..at + 16].copy_from_slice(&(name.len() as u32).to_le_bytes());
-                ram[at + 16..at + 24].copy_from_slice(&stat[88..96]);
-                ram[at + 24..at + 24 + name.len()].copy_from_slice(name);
-                let pos = CONTENT + files.len() * SIZE;
-                ram[pos..pos + data.len()].copy_from_slice(&data);
-                files.push(Grant {
-                    token: files.len() as u64,
-                    name: Some(name.to_vec()),
-                    fd,
-                });
+                    let slot = files.len();
+                    let owner = identities
+                        .iter()
+                        .position(|&(ino, _)| ino == identity)
+                        .unwrap_or(slot);
+                    let (opened, data) = match ent[18] {
+                        4 if owner == slot => {
+                            let child = fs.open_at(dir, name, DIRECTORY | NOFOLLOW, 0)?;
+                            dirs.push((slot, child));
+                            (Some(child), Vec::new())
+                        }
+                        8 if size <= SIZE as u64 => {
+                            let child = fs.open_at(dir, name, NOFOLLOW | 2, 0)?;
+                            let bytes = fs.pread(child, SIZE, 0)?;
+                            if bytes.len() as u64 != size {
+                                return Err(Errno(5));
+                            }
+                            (Some(child), bytes)
+                        }
+                        10 if size > 0 && size < 4096 => {
+                            let bytes = fs.readlink_at(dir, name)?;
+                            if bytes.len() as u64 != size || bytes.contains(&0) {
+                                return Err(Errno(22));
+                            }
+                            (None, bytes)
+                        }
+                        12 if size == 0 => (None, Vec::new()),
+                        _ => return Err(Errno(22)),
+                    };
+                    identities.push((identity, links));
+                    let at = INDEX + slot * RECORD;
+                    let rec = &mut ram[at..at + RECORD];
+                    rec[..8].copy_from_slice(&(data.len() as u64).to_le_bytes());
+                    rec[8..12].copy_from_slice(&stat[16..20]);
+                    rec[12..16].copy_from_slice(&(name.len() as u32).to_le_bytes());
+                    rec[16..24].copy_from_slice(&stat[88..96]);
+                    rec[24..24 + name.len()].copy_from_slice(name);
+                    rec[PARENT..PARENT + 4].copy_from_slice(&(parent as u32).to_le_bytes());
+                    rec[OWNER..OWNER + 4].copy_from_slice(&(owner as u32).to_le_bytes());
+                    let pos = CONTENT + slot * SIZE;
+                    ram[pos..pos + data.len()].copy_from_slice(&data);
+                    files.push(Grant {
+                        token: slot as u64,
+                        parent,
+                        object: owner as u64,
+                        directory: ent[18] == 4,
+                        name: Some(name.to_vec()),
+                        fd: opened,
+                    });
+                }
+            }
+        }
+        // Reject aliases outside the granted tree.
+        for (id, &(ino, links)) in identities.iter().enumerate() {
+            if !files[id].directory
+                && identities.iter().filter(|(n, _)| *n == ino).count() != links as usize
+            {
+                return Err(Errno(22));
             }
         }
         let mut nonce = [0; 8];
@@ -126,6 +162,101 @@ impl Store {
             epoch,
             serial: 0,
         })
+    }
+    fn directory_fd(&self, id: usize) -> Result<i32> {
+        if id == DIRECTORY_HANDLE {
+            return Ok(self.directory as i32);
+        }
+        self.files
+            .get(id)
+            .filter(|g| g.directory && g.name.is_some())
+            .and_then(|g| g.fd)
+            .map(|fd| fd as i32)
+            .ok_or(Errno(9))
+    }
+    fn live(&self, token: u64) -> Result<usize> {
+        let id = (token % GENERATION) as usize;
+        self.files
+            .get(id)
+            .filter(|g| g.token == token && g.name.is_some())
+            .map(|_| id)
+            .ok_or(Errno(9))
+    }
+    fn destination(&self, arg: u64) -> Result<(usize, i32, u32)> {
+        let (token, value) = split_location(arg);
+        debug_assert_eq!(location(token, value), Some(arg));
+        let id = token
+            .map(|t| self.live(t))
+            .transpose()?
+            .unwrap_or(DIRECTORY_HANDLE);
+        Ok((id, self.directory_fd(id)?, value))
+    }
+    fn create(&mut self, id: usize, handle: u64, op: u64, arg: u64, bytes: &[u8]) -> Result<usize> {
+        let (parent, dir, mode) = self.destination(arg)?;
+        let (name, extra) = entry(op, bytes).ok_or(Errno(22))?;
+        if mode > 0o777 {
+            return Err(Errno(22));
+        }
+        let mut object = handle;
+        let fd = match op {
+            SOCKET => {
+                self.fs.mknod_at(dir, name, 0o140000 | mode, 0)?;
+                None
+            }
+            MKDIR => {
+                self.fs.mkdir_at(dir, name, mode)?;
+                match self.fs.open_at(dir, name, DIRECTORY | NOFOLLOW, 0) {
+                    Ok(fd) => Some(fd),
+                    Err(e) => {
+                        self.fs.unlink_at(dir, name, true)?;
+                        return Err(e);
+                    }
+                }
+            }
+            SYMLINK if mode == 0o777 => {
+                self.fs.symlink_at(extra, dir, name)?;
+                None
+            }
+            HARDLINK if mode == 0 => {
+                let source = self.live(u64::from_le_bytes(extra.try_into().unwrap()))?;
+                let alias = &self.files[source];
+                if alias.directory {
+                    return Err(Errno(1));
+                }
+                let from = self.directory_fd(alias.parent)?;
+                object = alias.object;
+                let copy = alias.fd.map(|fd| self.fs.dup(fd, 0, false)).transpose()?;
+                if let Err(e) = self
+                    .fs
+                    .link_at(from, alias.name.as_deref().unwrap(), dir, name)
+                {
+                    if let Some(fd) = copy {
+                        self.fs.close(fd)?
+                    }
+                    return Err(e);
+                }
+                copy
+            }
+            CREATE => Some(
+                self.fs
+                    .open_at(dir, name, NOFOLLOW | CREATE_EXCLUSIVE_RDWR, mode)?,
+            ),
+            _ => return Err(Errno(22)),
+        };
+        let grant = Grant {
+            token: handle,
+            parent,
+            object,
+            directory: op == MKDIR,
+            name: Some(name.to_vec()),
+            fd,
+        };
+        if id == self.files.len() {
+            self.files.push(grant)
+        } else {
+            self.files[id] = grant
+        }
+        Ok(id)
     }
     fn apply(&mut self, packet: &[u8; HEADER + SIZE]) -> Result<usize> {
         let [version, epoch, serial, op, handle, arg, length, pending] = std::array::from_fn(|i| {
@@ -172,35 +303,15 @@ impl Store {
             return Err(Errno(22));
         }
         let bytes = &packet[HEADER..HEADER + length as usize];
-        let dir = self.directory as i32;
-        if matches!(op, CREATE | SOCKET) {
+        if matches!(op, CREATE | SOCKET | MKDIR | SYMLINK | HARDLINK) {
             let fresh = id == self.files.len() && handle == id as u64;
             let reuse = self.files.get(id).is_some_and(|g| {
                 retired & (1 << id) != 0 && g.token.checked_add(GENERATION) == Some(handle)
             });
-            if !(fresh || reuse) || !component(bytes) || arg > 0o777 {
+            if !(fresh || reuse) {
                 return Err(Errno(22));
             }
-            let fd = if op == SOCKET {
-                self.fs.mknod_at(dir, bytes, 0o140000 | arg as u32, 0)?;
-                None
-            } else {
-                Some(
-                    self.fs
-                        .open_at(dir, bytes, NOFOLLOW | CREATE_EXCLUSIVE_RDWR, arg as u32)?,
-                )
-            };
-            let grant = Grant {
-                token: handle,
-                name: Some(bytes.to_vec()),
-                fd,
-            };
-            if fresh {
-                self.files.push(grant)
-            } else {
-                self.files[id] = grant
-            }
-            return Ok(id);
+            return self.create(id, handle, op, arg, bytes);
         }
         let grant = self
             .files
@@ -208,27 +319,36 @@ impl Store {
             .filter(|g| g.token == handle)
             .ok_or(Errno(9))?;
         if op == REMOVE && arg == 0 && bytes.is_empty() {
+            let name = grant.name.as_deref().ok_or(Errno(2))?;
             self.fs
-                .unlink_at(dir, grant.name.as_deref().ok_or(Errno(2))?, false)?;
+                .unlink_at(self.directory_fd(grant.parent)?, name, grant.directory)?;
             self.files[id].name = None;
             return Ok(0);
         }
-        if op == RENAME && component(bytes) && arg <= 2 {
+        if op == RENAME && component(bytes) {
+            let (parent, to, flags) = self.destination(arg)?;
             let old = grant.name.as_deref().ok_or(Errno(2))?;
             let dest = self
                 .files
                 .iter()
-                .position(|g| g.name.as_deref() == Some(bytes));
-            self.fs.rename_at(dir, old, dir, bytes, arg as u32)?;
-            if dest != Some(id) {
+                .position(|g| g.parent == parent && g.name.as_deref() == Some(bytes));
+            self.fs
+                .rename_at(self.directory_fd(grant.parent)?, old, to, bytes, flags)?;
+            if dest.is_none_or(|i| self.files[i].object != grant.object) {
+                let old_parent = std::mem::replace(&mut self.files[id].parent, parent);
                 let old = self.files[id].name.replace(bytes.to_vec());
                 if let Some(target) = dest {
-                    self.files[target].name = if arg == 2 { old } else { None };
+                    self.files[target].name = if flags == 2 {
+                        self.files[target].parent = old_parent;
+                        old
+                    } else {
+                        None
+                    };
                 }
             }
             return Ok(0);
         }
-        if matches!(op, REMOVE | RENAME) {
+        if matches!(op, REMOVE | RENAME) || grant.directory && op != FLUSH {
             return Err(Errno(22));
         }
         let fd = grant.fd.ok_or(Errno(9))?;
@@ -399,6 +519,95 @@ mod tests {
         }
         packet[HEADER..HEADER + data.len()].copy_from_slice(data);
         s.apply(&packet)
+    }
+
+    #[test]
+    fn tree_reopens_without_following_links_and_rejects_stale_directories() {
+        let temp = Temp::new();
+        let mut ram = vec![0; CONTENT + SIZE * MAX];
+        let mut s = Store::open(&temp.0, 128, &mut ram).unwrap();
+        let inside = |id, mode| location(Some(id), mode).unwrap();
+        assert_eq!(send(&mut s, MKDIR, 0, 0o755, b"dir", |_| {}), Ok(0));
+        assert_eq!(
+            send(&mut s, CREATE, 1, inside(0, 0o644), b"file", |_| {}),
+            Ok(1)
+        );
+        assert_eq!(send(&mut s, WRITE, 1, 0, b"abc", |_| {}), Ok(3));
+        assert_eq!(
+            send(
+                &mut s,
+                SYMLINK,
+                2,
+                inside(0, 0o777),
+                b"symlink\0../alias",
+                |_| {}
+            ),
+            Ok(2)
+        );
+        assert_eq!(
+            send(&mut s, CREATE, 3, inside(2, 0o600), b"escape", |_| {}),
+            Err(Errno(9))
+        );
+        let alias = [b"alias\0".as_slice(), &1u64.to_le_bytes()].concat();
+        assert_eq!(send(&mut s, HARDLINK, 3, 0, &alias, |_| {}), Ok(3));
+        assert_eq!(send(&mut s, REMOVE, 0, 0, b"", |_| {}), Err(Errno(39)));
+        assert_eq!(send(&mut s, RENAME, 0, 0, b"moved", |_| {}), Ok(0));
+        assert_eq!(send(&mut s, WRITE, 3, 3, b"d", |_| {}), Ok(1));
+        drop(s);
+        let mut s = Store::open(&temp.0, 128, &mut ram).unwrap();
+        let slot = |name: &[u8]| {
+            s.files
+                .iter()
+                .position(|g| g.name.as_deref() == Some(name))
+                .unwrap()
+        };
+        let (dir, file, link, alias) = (
+            slot(b"moved"),
+            slot(b"file"),
+            slot(b"symlink"),
+            slot(b"alias"),
+        );
+        assert_eq!(s.files[file].object, s.files[alias].object);
+        assert_eq!(s.files[file].parent, dir);
+        assert_eq!(&ram[CONTENT + file * SIZE..][..4], b"abcd");
+        assert_eq!(&ram[CONTENT + link * SIZE..][..8], b"../alias");
+        for id in [file, link, dir] {
+            assert_eq!(send(&mut s, REMOVE, id as u64, 0, b"", |_| {}), Ok(0));
+        }
+        let reuse = 1u64 << (RETIRE_SHIFT + dir as u32);
+        assert_eq!(
+            send(
+                &mut s,
+                MKDIR | reuse,
+                dir as u64 + GENERATION,
+                0o755,
+                b"new",
+                |_| {}
+            ),
+            Ok(dir)
+        );
+        assert_eq!(
+            send(
+                &mut s,
+                CREATE,
+                4,
+                inside(dir as u64, 0o644),
+                b"stale",
+                |_| {}
+            ),
+            Err(Errno(9))
+        );
+        assert_eq!(
+            send(
+                &mut s,
+                CREATE,
+                4,
+                inside(dir as u64 + GENERATION, 0o644),
+                b"ok",
+                |_| {}
+            ),
+            Ok(4)
+        );
     }
 
     #[test]

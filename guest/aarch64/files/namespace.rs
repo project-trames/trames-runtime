@@ -46,57 +46,122 @@ impl Files {
         }
         self.root.create(dir, part, mode & 0o777 & !self.mask, kind)
     }
+    fn start_at(&self, fd: u64, name: &[u8]) -> Result<usize, u32> {
+        match name.first() {
+            None => Err(2),
+            Some(b'/') => Ok(0),
+            _ => self.base(fd as u32),
+        }
+    }
+    fn add_link(&mut self, n: u32, a: [u64; 6]) -> ResultCode {
+        let mut original = [0; MAX_PATH];
+        let (source, target, fd, at) = if n == 36 {
+            let target = path(a[0], &mut original)?;
+            if target.is_empty() {
+                return Err(2);
+            }
+            (None, target, a[1], a[2])
+        } else {
+            let flags = a[4] as u32;
+            if flags & !0x1400 != 0 {
+                return Err(22);
+            }
+            let id = self.lookup(a[0] as u32, a[1], flags & 0x400 != 0, flags & 0x1000 != 0)?;
+            if self.root.node(id).kind() == DIR {
+                return Err(1);
+            }
+            if !self.root.writable(id) {
+                return Err(18);
+            }
+            (Some(id), &[][..], a[2], a[3])
+        };
+        let mut bytes = [0; MAX_PATH];
+        let name = path(at, &mut bytes)?;
+        let start = self.start_at(fd, name)?;
+        let (dir, part) = self.parent(start, name)?;
+        if matches!(part, b"." | b"..") {
+            return Err(17);
+        }
+        if !self.root.writable_dir(dir) {
+            return Err(if source.is_some() { 18 } else { 30 });
+        }
+        if !process::root_owner() {
+            return Err(95);
+        }
+        if let Some(id) = source {
+            self.root.link(id, dir, part)?
+        } else {
+            self.root.symlink(dir, part, target)?
+        }
+        Ok(0)
+    }
     pub(super) fn namespace(&mut self, n: u32, a: [u64; 6]) -> ResultCode {
+        if matches!(n, 36 | 37) {
+            return self.add_link(n, a);
+        }
         let flags = match n {
             35 => a[2] as u32,
             276 => a[4] as u32,
             _ => 0,
         };
-        if (n == 35 && flags & !0x200 != 0) || (n == 276 && !matches!(flags, 0..=2)) {
+        if n == 35 && flags & !0x200 != 0 || n == 276 && flags > 2 {
             return Err(22);
         }
         let mut bytes = [0; MAX_PATH];
-        let name = path(a[1], &mut bytes)?;
-        if name.is_empty() {
-            return Err(2);
-        }
-        let start = if name[0] == b'/' {
-            0
-        } else {
-            self.base(a[0] as u32)?
-        };
+        let raw = path(a[1], &mut bytes)?;
+        let start = self.start_at(a[0], raw)?;
+        let name = trim(raw);
+        // Never follow the final link for a namespace edit, even with
+        // a trailing slash. Otherwise unlinkat could remove its target.
         let found = self.root.resolve(start, name, false, process::access);
-        if n == 33 {
+        if matches!(n, 33 | 34) {
             match found {
                 Ok(_) => return Err(17),
                 Err(2) => {}
                 Err(e) => return Err(e),
             }
             let mode = a[2] as u32;
-            let kind = match mode & 0o170000 {
-                0 | FILE => FILE,
-                SOCK => SOCK,
-                DIR => return Err(1),
-                0o010000 | 0o020000 | 0o060000 => return Err(95),
-                _ => return Err(22),
+            let kind = if n == 34 {
+                DIR
+            } else {
+                if raw.len() != name.len() {
+                    return Err(2);
+                }
+                match mode & 0o170000 {
+                    0 | FILE => FILE,
+                    SOCK => SOCK,
+                    DIR => return Err(1),
+                    0o010000 | 0o020000 | 0o060000 => return Err(95),
+                    _ => return Err(22),
+                }
             };
             self.create_leaf(start, name, mode, kind)?;
             return Ok(0);
         }
         let id = found?;
-        let dir = self.root.node(id).kind() == DIR;
-        if n == 35 {
-            if flags == 0 && dir {
-                return Err(21);
-            }
-            if flags != 0 && !dir {
-                return Err(20);
-            }
+        let directory = self.root.node(id).kind() == DIR;
+        if !directory && raw.len() != name.len() {
+            return Err(20);
+        }
+        if n == 35 && flags == 0 && directory {
+            return Err(21);
+        }
+        if n == 35 && flags != 0 && !directory {
+            return Err(20);
+        }
+        if name == b"/" {
+            return Err(16);
+        }
+        let (_, part) = self.parent(start, name)?;
+        match part {
+            b"." if n == 35 => return Err(22),
+            b".." if n == 35 => return Err(39),
+            b"." | b".." => return Err(16),
+            _ => (),
         }
         if !self.root.writable(id) {
             return Err(30);
         }
-        self.parent(start, name)?;
         if !process::root_owner() {
             return Err(95);
         }
@@ -104,17 +169,14 @@ impl Files {
             self.root.unlink(id)?;
             return Ok(0);
         }
-        let to = path(a[3], &mut bytes)?;
-        if to.is_empty() {
-            return Err(2);
-        }
-        let start = if to[0] == b'/' {
-            0
-        } else {
-            self.base(a[2] as u32)?
-        };
-        if to.ends_with(b"/") {
+        let raw = path(a[3], &mut bytes)?;
+        let start = self.start_at(a[2], raw)?;
+        let to = trim(raw);
+        if raw.len() != to.len() && !directory {
             return Err(20);
+        }
+        if to == b"/" {
+            return Err(16);
         }
         let (dir, part) = self.parent(start, to)?;
         if matches!(part, b"." | b"..") {
@@ -123,7 +185,12 @@ impl Files {
         if !self.root.writable_dir(dir) {
             return Err(18);
         }
-        self.root.rename(id, part, flags)?;
+        self.root.rename(id, dir, part, flags)?;
         Ok(0)
     }
+}
+
+fn trim(path: &[u8]) -> &[u8] {
+    let end = path.iter().rposition(|&b| b != b'/').map_or(1, |i| i + 1);
+    &path[..end]
 }

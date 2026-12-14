@@ -3,7 +3,7 @@
 //! Handles include a slot and a generation. Only unlinked grants without
 //! live file descriptions may be retired and replaced. The high 16 bits
 //! of the operation carry the retirement bitmap for the previous state.
-pub const VERSION: u64 = u64::from_le_bytes(*b"TRMOBJ03");
+pub const VERSION: u64 = u64::from_le_bytes(*b"TRMOBJ04");
 pub const MAX: usize = 16;
 pub const SIZE: usize = 8192;
 pub const PREFIX: &[u8] = b"/tmp/";
@@ -15,6 +15,9 @@ pub const SYNC_VOLUME: u64 = 5;
 pub const SOCKET: u64 = 6;
 pub const REMOVE: u64 = 7;
 pub const RENAME: u64 = 8;
+pub const MKDIR: u64 = 9;
+pub const SYMLINK: u64 = 10;
+pub const HARDLINK: u64 = 11;
 pub const GENERATION: u64 = 1 << 16;
 pub const RETIRE_SHIFT: u32 = 48;
 const _: () = assert!(MAX <= 64 - RETIRE_SHIFT as usize);
@@ -27,7 +30,39 @@ pub const INDEX: usize = 0x138000;
 pub const CONTENT: usize = 0x140000;
 pub const HEADER: usize = 64;
 pub const RECORD: usize = 128;
-pub const NAME: usize = 100 - PREFIX.len();
+pub const NAME: usize = 95;
+pub const PARENT: usize = 120;
+pub const OWNER: usize = 124;
+const _: () = assert!(24 + NAME <= PARENT && OWNER + 4 <= RECORD);
+
+// Zero selects the top-level directory. A nested operation names its
+// parent by the live generation-tagged handle, never by a path string.
+pub fn location(parent: Option<u64>, value: u32) -> Option<u64> {
+    let tag = match parent {
+        None => 0,
+        Some(id) if id < (u64::MAX >> 16) => id + 1,
+        _ => return None,
+    };
+    Some((tag << 16) | u64::from(value))
+}
+pub fn split_location(arg: u64) -> (Option<u64>, u32) {
+    ((arg >> 16).checked_sub(1), arg as u16 as u32)
+}
+pub fn entry(op: u64, bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (name, extra) = if matches!(op, SYMLINK | HARDLINK) {
+        let split = bytes.iter().position(|&c| c == 0)?;
+        (&bytes[..split], &bytes[split + 1..])
+    } else {
+        (bytes, &[][..])
+    };
+    if !component(name)
+        || op == HARDLINK && extra.len() != 8
+        || op == SYMLINK && (extra.is_empty() || extra.len() >= 4096 || extra.contains(&0))
+    {
+        return None;
+    }
+    Some((name, extra))
+}
 
 pub fn component(name: &[u8]) -> bool {
     name.len() <= NAME

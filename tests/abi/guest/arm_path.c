@@ -19,6 +19,7 @@
 #define pread(fd,p,n) four(67,fd,p,n,0)
 #define fresh (2|64|128)
 #define pathonly 0x200000
+#define nofollow 0x8000
 struct meta {
     word dev, ino;
     unsigned mode,links,uid,gid;
@@ -261,6 +262,192 @@ static int concurrent(int delayed){
     check(!connect(c,a) && accept(s)>=0);
     return 0;
 }
+#define mkdir(p) call(34,cwd,p,0755)
+#define rmdir(p) call(35,cwd,p,0x200)
+#define symlink(target,p) call(36,target,cwd,p)
+#define link(old,p) six(37,cwd,old,cwd,p,0,0)
+#define lstat(p,m) four(79,cwd,p,m,0x100)
+#define readlink(p) four(78,cwd,p,buf,sizeof buf)
+#define chdir(p) call(49,p,0,0)
+#define getcwd() call(17,buf,sizeof buf,0)
+#define directory(p) open(p,0x4000)
+static int suffix(const char *end,int n){
+    int size=getcwd();
+    if(size<n)return 0;
+    for(int i=0;i<n;i++)if(buf[size-n+i]!=end[i])return 0;
+    return 1;
+}
+static int parent_move(void){
+    check(!mkdir("a/") && !mkdir("a/b") && !mkdir("c"));
+    long fd=directory("a/b");
+    check(fd>=0 && !call(50,fd,0,0) && !stat(".",&x) && x.links==2);
+    check(!stat("..",&y) && y.links==3);
+    check(!rename("../../a","../../c/m") && suffix("/tmp/c/m/b",11));
+    check(!stat("../../m/b",&y) && x.ino==y.ino);
+    check(!call(34,fd,"sub",0700) && !stat("sub",&y));
+    check(!four(38,fd,"sub",fd,"../peer") && !stat("../peer",&y));
+    check(!call(35,fd,"../peer",0x200));
+    return 0;
+}
+static int detached(void){
+    long base=directory(".");
+    check(base>=0 && !mkdir("a") && !mkdir("a/b") && !chdir("a/b"));
+    check(!stat(".",&x) && !stat("..",&y));
+    word parent=y.ino;
+    check(!call(35,base,"a/b",0x200) && !call(35,base,"a",0x200));
+    check(!call(34,base,"a",0700) && getcwd()==-2 && mkdir("bad")==-2);
+    check(!stat(".",&y) && y.links==0 && y.ino==x.ino);
+    check(!chdir("..") && !stat(".",&y) && y.ino==parent && getcwd()==-2);
+    check(!chdir("..") && suffix("/tmp",5) && !stat("a",&x) && x.ino!=parent);
+    return 0;
+}
+static int scoped(void){
+    check(!mkdir("a") && !mkdir("b"));
+    long left=directory("a"),right=directory("b");
+    check(left>=0 && right>=0 && !call(36,"../a/f",right,"pointer"));
+    long file=four(56,right,"pointer",66,0600);
+    check(file>=0 && put(file,"abc",3)==3 && !fstat(file,&x));
+    check(!four(79,left,"f",&y,0) && x.ino==y.ino);
+    check(four(78,right,"pointer",buf,4)==4 && buf[3]=='a');
+    check(!four(38,left,"f",right,"moved") && stat("b/pointer",&y)==-2);
+    check(!stat("b/moved",&y) && x.ino==y.ino && open("b/pointer",fresh)==-17);
+    return 0;
+}
+static int cycle(void){
+    check(!symlink("b","a") && !symlink("a","b"));
+    check(open("a",0)==-40 && stat("b",&x)==-40 && readlink("a")==1 && buf[0]=='b');
+    check(!unlink("a") && !symlink("missing","a") && open("b",0)==-2);
+    check(open("b",nofollow)==-40 && open("b",fresh)==-17);
+    long fd=open("b",pathonly|nofollow);
+    check(fd>=0 && !unlink("b") && four(78,fd,"",buf,8)==1 && buf[0]=='a');
+    check(!fstat(fd,&x) && x.links==0 && x.size==1);
+    return 0;
+}
+static int aliases(void){
+    long fd=open("f",fresh);
+    check(fd>=0 && put(fd,"abc",3)==3 && !mkdir("dir") && !link("f","dir/file"));
+    check(!fstat(fd,&x) && !stat("dir/file",&y) && y.links==2 && x.ino==y.ino);
+    check(!rename("f","dir/file") && !stat("f",&y) && y.links==2);
+    check(!unlink("f") && !fstat(fd,&y) && y.links==1);
+    check(put(fd,"d",1)==1);
+    closefd(fd);
+    long other=open("f",fresh),alias=open("dir/file",2);
+    check(other>=0 && alias>=0 && put(other,"x",1)==1);
+    check(pread(alias,buf,5)==4 && buf[3]=='d' && !fstat(alias,&y) && y.ino==x.ino);
+    check(!link("dir/file","alias") && !call(45,"alias",1,0));
+    check(!fstat(alias,&y) && y.size==1 && y.links==2);
+    check(pread(other,buf,1)==1 && buf[0]=='x');
+    return 0;
+}
+static int link_flags(void){
+    long fd=open("f",fresh);
+    check(fd>=0 && !symlink("f","sym") && !link("sym","raw"));
+    check(!lstat("raw",&x) && x.links==2 && (x.mode&0170000)==0120000);
+    check(!six(37,cwd,"sym",cwd,"follow",0x400,0));
+    check(!stat("follow",&x) && !fstat(fd,&y) && x.ino==y.ino && x.links==2);
+    check(six(37,cwd,"sym",cwd,"invalid",4,0)==-22 && link("f","raw")==-17);
+    check(!mkdir("dir") && link("dir","bad")==-1);
+    check(!unlink("sym") && readlink("raw")==1);
+    return 0;
+}
+static int directory_errors(void){
+    check(!mkdir("d") && !mkdir("d/sub") && !symlink("d","alias"));
+    check(rmdir("d")==-39 && unlink("d")==-21 && rmdir("alias/")==-20);
+    check(rename("d","d/self")==-22 && rename("d","d/sub/self")==-22);
+    check(!stat("d/sub",&x) && mkdir("d/sub")==-17);
+    check(!rmdir("d/sub/") && !rmdir("d") && stat("alias",&x)==-2);
+    check(!unlink("alias") && mkdir("missing/child")==-2);
+    return 0;
+}
+static int exchange_tree(void){
+    check(!mkdir("left") && !mkdir("right") && !mkdir("left/tree"));
+    long dir=directory("left/tree"),file=open("right/file",fresh);
+    check(dir>=0 && file>=0 && !move("left/tree","right/file",2));
+    check(!call(50,dir,0,0) && suffix("/tmp/right/file",16));
+    check(!fstat(file,&x) && !stat("../../left/tree",&y) && x.ino==y.ino);
+    check(!stat("..",&x) && x.links==3 && !stat("../../left",&x) && x.links==2);
+    return 0;
+}
+static int enumerated(void){
+    long f=open("f",fresh);
+    check(f>=0 && !mkdir("d") && !link("f","d/alias") && !symlink("alias","d/to"));
+    check(!mkdir("d/sub") && !fstat(f,&x));
+    long d=directory("d");
+    int seen=0;
+    for(;;){
+        long n=call(61,d,buf,32);
+        check(n>=0);
+        if(!n)break;
+        check(n==*(unsigned short*)(buf+16));
+        if(buf[19]=='a'){check(buf[18]==8 && *(word*)buf==x.ino);seen|=1;}
+        if(buf[19]=='t'){check(buf[18]==10);seen|=2;}
+        if(buf[19]=='s'){check(buf[18]==4);seen|=4;}
+    }
+    check(seen==7);
+    return 0;
+}
+static int socket_alias(void){
+    const char path[]="\1\0d/socket",alias[]="\1\0alias",via[]="\1\0via";
+    long s=create(2),c=create(2);
+    check(!mkdir("d") && !bind(s,path) && !link("d/socket","alias"));
+    check(!symlink("alias","via") && !unlink("d/socket") && !rmdir("d"));
+    check(sendto(c,"a",1,alias)==1 && sendto(c,"b",1,via)==1);
+    check(receive(s,buf,1)==1 && buf[0]=='a' && receive(s,buf,1)==1 && buf[0]=='b');
+    return 0;
+}
+static int prepare_tree(void){
+    check(!mkdir("top") && !mkdir("top/sub") && !mkdir("other"));
+    long f=open("top/sub/file",fresh);
+    check(f>=0 && put(f,"abcd",4)==4 && !link("top/sub/file","other/alias"));
+    check(!symlink("../other/alias","top/to") && !rename("top","moved"));
+    check(!call(81,0,0,0));
+    return 0;
+}
+static int recover_tree(void){
+    long f=open("moved/to",0);
+    check(f>=0 && pread(f,buf,5)==4 && buf[3]=='d');
+    check(!fstat(f,&x) && !stat("moved/sub/file",&y) && x.ino==y.ino && y.links==2);
+    check(!unlink("moved/sub/file") && !rmdir("moved/sub") && !unlink("moved/to"));
+    check(!rmdir("moved") && !rename("other/alias","survivor") && !rmdir("other"));
+    check(!call(81,0,0,0));
+    return 0;
+}
+static int check_tree(void){
+    check(stat("moved",&x)==-2 && stat("other",&x)==-2 && !stat("survivor",&x));
+    check(x.links==1 && x.size==4);
+    return 0;
+}
+static int cwd_fork(void){
+    int ends[2];
+    check(!call(59,ends,0,0) && !mkdir("d") && !chdir("d") && !stat(".",&x));
+    long child=call(220,17,0,0);
+    if(!child){
+        closefd(ends[1]);
+        check(call(63,ends[0],buf,1)==1);
+        check(getcwd()==-2 && !stat(".",&y) && x.ino==y.ino && y.links==0);
+        check(!chdir("..") && !stat("d",&y) && x.ino!=y.ino);
+        return 0;
+    }
+    closefd(ends[0]);
+    check(child>0 && !chdir("..") && !rmdir("d") && !mkdir("d"));
+    check(put(ends[1],"x",1)==1 && reap(child));
+    return 0;
+}
+static int deep(void){
+    const char segment[]="a-very-long-directory-segment-0123456789";
+    for(int i=0;i<5;i++)check(!mkdir(segment) && !chdir(segment));
+    check(getcwd()>200 && open("file",fresh)>=0 && !symlink("file","sym"));
+    check(!stat("sym",&x) && !stat("../a-very-long-directory-segment-0123456789/file",&y));
+    check(x.ino==y.ino);
+    return 0;
+}
+static int empty_path(void){
+    long f=open("f",fresh);
+    check(f>=0 && !link("f","alias") && !unlink("f"));
+    check(!six(37,f,"",cwd,"next",0x1000,0) && !stat("next",&x) && x.links==2);
+    check(!unlink("alias") && !unlink("next") && six(37,f,"",cwd,"again",0x1000,0)==-2);
+    return 0;
+}
 int main(int argc,char **argv){
     if(argc!=2 || call(49,"tmp",0,0))return 254;
     switch(argv[1][0]){
@@ -286,6 +473,22 @@ int main(int argc,char **argv){
         case 't': return limits();
         case 'u': return concurrent(1);
         case 'v': return concurrent(0);
+        case 'A': return parent_move();
+        case 'B': return detached();
+        case 'C': return scoped();
+        case 'D': return cycle();
+        case 'E': return aliases();
+        case 'F': return link_flags();
+        case 'G': return directory_errors();
+        case 'H': return exchange_tree();
+        case 'I': return enumerated();
+        case 'J': return socket_alias();
+        case 'K': return prepare_tree();
+        case 'L': return recover_tree();
+        case 'M': return check_tree();
+        case 'N': return cwd_fork();
+        case 'O': return deep();
+        case 'P': return empty_path();
         default:return 253;
     }
 }

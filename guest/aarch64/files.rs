@@ -89,6 +89,7 @@ enum Resume {
 
 struct Context {
     cwd: usize,
+    cwd_pin: Option<Rc<()>>,
     mask: u32,
     table: Table<Slot>,
 }
@@ -102,6 +103,7 @@ struct Files {
     resume: Option<Resume>,
     root: Root,
     cwd: usize,
+    cwd_pin: Option<Rc<()>>,
     mask: u32,
     table: Table<Slot>,
 }
@@ -132,6 +134,7 @@ pub fn mount(root: Root, terminal: Option<usize>) {
         resume: None,
         root,
         cwd: 0,
+        cwd_pin: None,
         mask: 0o022,
         table,
     });
@@ -145,6 +148,7 @@ pub fn fork(id: usize) {
     let files = owner.as_mut().unwrap();
     files.inactive[id] = Some(Context {
         cwd: files.cwd,
+        cwd_pin: files.cwd_pin.clone(),
         mask: files.mask,
         table: files.table.fork(),
     });
@@ -157,13 +161,18 @@ pub fn activate(id: usize) {
     let next = files.inactive[id].take().unwrap();
     files.inactive[memory::bank()] = Some(Context {
         cwd: replace(&mut files.cwd, next.cwd),
+        cwd_pin: replace(&mut files.cwd_pin, next.cwd_pin),
         mask: replace(&mut files.mask, next.mask),
         table: replace(&mut files.table, next.table),
     });
 }
 
 pub fn close_all() {
-    FILES.0.borrow_mut().as_mut().unwrap().table = Table::default();
+    let mut owner = FILES.0.borrow_mut();
+    let files = owner.as_mut().unwrap();
+    files.table = Table::default();
+    files.cwd_pin = None;
+    files.cwd = 0;
 }
 
 fn path(at: u64, out: &mut [u8]) -> Result<&[u8], u32> {
@@ -260,15 +269,20 @@ impl Files {
             return Err(2);
         }
         let base = if name[0] == b'/' { 0 } else { self.base(fd)? };
-        let (id, created) = match self
-            .root
-            .resolve(base, name, how.follow_final(), process::access)
-        {
+        let mut missing = None;
+        let (id, created) = match self.root.walk(
+            base,
+            name,
+            how.follow_final(),
+            process::access,
+            (flags & O_CREAT != 0).then_some(&mut missing),
+        ) {
             Err(2) if flags & O_CREAT != 0 => {
                 if name.ends_with(b"/") {
                     return Err(21);
                 }
-                (self.create_leaf(base, name, how.mode(), FILE)?, true)
+                let (dir, part) = missing.ok_or(2u32)?;
+                (self.create_leaf(dir, &part, how.mode(), FILE)?, true)
             }
             Ok(_) if flags & O_CREAT != 0 && flags & 0x80 != 0 => return Err(17),
             result => (result?, false),
@@ -335,6 +349,7 @@ impl Files {
         }
         process::access(node.inode(), 1)?;
         self.cwd = id;
+        self.cwd_pin = self.root.pin(id);
         Ok(0)
     }
     fn fcntl(&mut self, fd: u32, cmd: u32, arg: u32) -> ResultCode {
@@ -433,6 +448,7 @@ impl Files {
                 Object::Stream(channel) => stream_stat(*channel),
                 Object::Node(id) => stat(
                     self.root.number(*id),
+                    self.root.links(*id),
                     self.root.node(*id),
                     self.root.data(*id).len() as u64,
                 ),
@@ -448,6 +464,7 @@ impl Files {
             output,
             &stat(
                 self.root.number(id),
+                self.root.links(id),
                 self.root.node(id),
                 self.root.data(id).len() as u64,
             ),
@@ -464,18 +481,18 @@ impl Files {
                 if n == 439 { a[3] as u32 } else { 0 },
             ),
             17 => {
-                let name = self.root.node(self.cwd).name;
+                let name = self.root.directory_path(self.cwd)?;
                 if a[1] <= name.len() as u64 {
                     return Err(34);
                 }
-                memory::store(a[0], name)?;
+                memory::store(a[0], &name)?;
                 memory::store(a[0] + name.len() as u64, &[0])?;
                 Ok(name.len() as u64 + 1)
             }
             19..=21 => self.event(n, a),
             74 | 85..=87 => self.watch(n, a),
             198 | 199 => self.socket_create(n, a),
-            33 | 35 | 38 | 276 => self.namespace(n, a),
+            33..=38 | 276 => self.namespace(n, a),
             23 => self
                 .table
                 .duplicate(fd, 0, process::nofile(), false)
@@ -585,12 +602,14 @@ impl Files {
                 if a[3] as i32 <= 0 {
                     return Err(22);
                 }
-                let node = self.root.node(self.lookup(fd, a[1], false, true)?);
+                let id = self.lookup(fd, a[1], false, true)?;
+                let node = self.root.node(id);
                 if node.kind() != LINK {
                     return Err(22);
                 }
-                let len = node.data.len().min(a[3] as usize);
-                memory::store(a[2], &node.data[..len])?;
+                let data = self.root.data(id);
+                let len = data.len().min(a[3] as usize);
+                memory::store(a[2], &data[..len])?;
                 Ok(len as u64)
             }
             79 | 80 => self.stat_at(n, a),
@@ -810,7 +829,7 @@ impl Files {
     fn conflicts(&self, n: u32, a: [u64; 6]) -> bool {
         let fd = a[0] as u32;
         match n {
-            33 | 35 | 38 | 45 | 46 | 81..=83 | 267 | 276 => true,
+            33..=38 | 45 | 46 | 81..=83 | 267 | 276 => true,
             56 => a[2] as u32 & (O_CREAT | O_TRUNC) != 0,
             64 | 66 | 68 => self
                 .table
@@ -945,12 +964,12 @@ pub fn complete() -> Outcome {
 pub use wait::resume;
 
 // AArch64 Linux struct stat, with stable mount-local inode numbers.
-fn stat(number: u64, node: Node<'_>, size: u64) -> [u8; 128] {
+fn stat(number: u64, links: u32, node: Node<'_>, size: u64) -> [u8; 128] {
     let mut bytes = [0; 128];
     bytes[..8].copy_from_slice(&1u64.to_le_bytes());
     bytes[8..16].copy_from_slice(&number.to_le_bytes());
     bytes[16..20].copy_from_slice(&node.mode.to_le_bytes());
-    bytes[20..24].copy_from_slice(&u32::from(!node.name.is_empty()).to_le_bytes());
+    bytes[20..24].copy_from_slice(&links.to_le_bytes());
     bytes[24..28].copy_from_slice(&node.uid.to_le_bytes());
     bytes[28..32].copy_from_slice(&node.gid.to_le_bytes());
     if node.kind() == NULL {

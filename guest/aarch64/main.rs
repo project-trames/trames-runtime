@@ -225,9 +225,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         | 269
         | 23..=25
         | 29
-        | 33
-        | 35
-        | 38
+        | 33..=38
         | 276
         | 45
         | 46

@@ -76,6 +76,20 @@ def check(runner, image, volume, temp, native=None):
     boot('remove', ['rm', '/tmp/moved'], calls=1)
     boot('after-remove', ['ls', '-1', '/tmp'], b'private\nspan\n', calls=0)
 
+    boot('subdirs', ['mkdir', '-p', '/tmp/work/sub'], calls=2)
+    boot('populate', 'echo payload >/tmp/work/sub/file', calls=2)
+    boot('hard-link', ['ln', '/tmp/work/sub/file', '/tmp/copy'], calls=1)
+    boot('symlink', ['ln', '-s', 'sub/file', '/tmp/work/relative'], calls=1)
+    boot('move-tree', ['mv', '/tmp/work', '/tmp/moved'], calls=1)
+    boot('link-text', ['readlink', '/tmp/moved/relative'], b'sub/file\n', calls=0)
+    boot('link-write', 'echo via >>/tmp/moved/relative', calls=1)
+    boot('alias-data', ['cat', '/tmp/copy'], b'payload\nvia\n', calls=0)
+    boot('alias-count', ['stat', '-c', '%h', '/tmp/copy'], b'2\n', calls=0)
+    boot('recursive', ['rm', '-r', '/tmp/moved'], calls=4)
+    boot('survivor', ['stat', '-c', '%h:%s', '/tmp/copy'], b'1:12\n', calls=0)
+    boot('remove-alias', ['rm', '/tmp/copy'], calls=1)
+    boot('clean-tree', ['ls', '-1', '/tmp'], b'private\nspan\n', calls=0)
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
