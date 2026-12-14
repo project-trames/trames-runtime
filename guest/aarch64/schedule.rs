@@ -550,7 +550,7 @@ pub fn complete_io() -> bool {
             return false;
         }
         Outcome::Ready(value) => value.unwrap_or_else(|e| 0u64.wrapping_sub(e.into())),
-        Outcome::Wait | Outcome::Blocked => unreachable!(),
+        Outcome::Wait | Outcome::Blocked | Outcome::Restart => unreachable!(),
     };
     let mut guard = smp::lock(&QUEUE);
     let run = guard.as_mut().unwrap();

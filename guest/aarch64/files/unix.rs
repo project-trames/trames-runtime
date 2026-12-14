@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! AF_UNIX in the single-vCPU launch namespace. Pending connections own
+//! their server endpoint. Names, peers and readiness waits never own an OFD.
+use super::{event::Notify, *};
+use crate::{irq, schedule, time};
+use alloc::{collections::VecDeque, rc::Weak, sync::Arc, vec, vec::Vec};
+use core::{cell::Cell, time::Duration};
+use trames_kernel::{
+    files::status::O_NONBLOCK,
+    net::{
+        self,
+        channel::{self, Channel, DatagramBudget, DatagramCharge, SenderWake},
+    },
+};
+
+mod address;
+mod batch;
+mod control;
+mod message;
+use message::Message;
+
+const CAP: usize = 8192;
+const SOCKETS: usize = 32;
+// Bound the number of pending rights bundles independently of bytes.
+struct Bundle {
+    fds: Vec<Rc<Description>>,
+    _ticket: net::Reservation<128>,
+}
+type Rights = Rc<Bundle>;
+type Data = Channel<Rights, DatagramCharge<Wake>>;
+struct Wake(Rc<Notify>);
+impl SenderWake for Wake {
+    fn publish(&self) {
+        self.0.wake()
+    }
+}
+#[derive(Default)]
+pub(super) struct Namespace {
+    next: u64,
+    auto: u32,
+    quota: Arc<net::Quota<SOCKETS>>,
+    bundles: Arc<net::Quota<128>>,
+    names: Vec<Weak<Socket>>,
+}
+
+struct Listener {
+    pending: VecDeque<Rc<Socket>>,
+    backlog: usize,
+    identity: [u32; 3],
+}
+#[derive(Clone)]
+struct Peer {
+    socket: Weak<Socket>,
+    name: Rc<RefCell<Vec<u8>>>,
+    identity: [u32; 3],
+}
+impl Peer {
+    fn new(remote: &Rc<Socket>, identity: [u32; 3]) -> Self {
+        Self {
+            socket: Rc::downgrade(remote),
+            name: remote.name.clone(),
+            identity,
+        }
+    }
+}
+
+struct Link {
+    data: Rc<RefCell<Data>>,
+    side: usize,
+    peer: Option<Peer>,
+    addressed: bool,
+}
+pub(super) struct Socket {
+    _reservation: net::Reservation<SOCKETS>,
+    id: u64,
+    kind: u32,
+    creator: [u32; 3],
+    name: Rc<RefCell<Vec<u8>>>,
+    listener: RefCell<Option<Listener>>,
+    pending_accept: Cell<bool>,
+    link: RefCell<Link>,
+    pub(super) notify: Rc<Notify>,
+    budget: Arc<DatagramBudget<Wake>>,
+    options: control::Options,
+    // Mirror only weak edges for cycle checks on SCM_RIGHTS.
+    incoming: RefCell<Vec<Weak<Bundle>>>,
+}
+
+fn identity() -> [u32; 3] {
+    let [_, uid, _, gid] = process::ids();
+    [schedule::current().tgid, uid, gid]
+}
+fn flags(raw: u32) -> Result<u32, u32> {
+    if raw & !(O_CLOEXEC | O_NONBLOCK) != 0 {
+        return Err(22);
+    }
+    Ok(raw | 2)
+}
+impl Namespace {
+    fn allocate(&mut self, kind: u32) -> Result<Rc<Socket>, u32> {
+        let ticket = self.quota.reserve().map_err(|e| e.0)?;
+        self.next += 1;
+        let notify = Rc::new(Notify::default());
+        Ok(Rc::new(Socket {
+            _reservation: ticket,
+            id: self.next,
+            kind,
+            creator: identity(),
+            name: Rc::new(RefCell::new(vec![1, 0])),
+            listener: Default::default(),
+            pending_accept: Cell::new(false),
+            link: RefCell::new(Link {
+                data: Rc::new(RefCell::new(Data::new(kind, false, CAP))),
+                side: 0,
+                peer: None,
+                addressed: kind == 2,
+            }),
+            budget: Arc::new(DatagramBudget::new(CAP, Wake(notify.clone()))),
+            notify,
+            options: Default::default(),
+            incoming: Default::default(),
+        }))
+    }
+}
+impl Socket {
+    fn pair(a: &Rc<Self>, b: &Rc<Self>, server: [u32; 3]) {
+        let data = Rc::new(RefCell::new(Data::new(a.kind, true, CAP)));
+        for (side, (socket, remote, ids)) in
+            [(a, b, server), (b, a, identity())].into_iter().enumerate()
+        {
+            let options = socket.with_data(|d, s| d.options(s));
+            data.borrow_mut().inherit_options(side, options);
+            *socket.link.borrow_mut() = Link {
+                data: data.clone(),
+                side,
+                peer: Some(Peer::new(remote, ids)),
+                addressed: false,
+            };
+            socket.notify.wake();
+        }
+    }
+    fn with_data<T>(&self, f: impl FnOnce(&mut Data, usize) -> T) -> T {
+        let link = self.link.borrow();
+        let result = f(&mut link.data.borrow_mut(), link.side);
+        result
+    }
+    fn other(&self) -> Option<Rc<Socket>> {
+        self.link.borrow().peer.as_ref()?.socket.upgrade()
+    }
+    fn peer_name(&self) -> Result<Vec<u8>, u32> {
+        Ok(self
+            .link
+            .borrow()
+            .peer
+            .as_ref()
+            .ok_or(107u32)?
+            .name
+            .borrow()
+            .clone())
+    }
+    fn changed(&self) {
+        self.notify.wake();
+        if let Some(peer) = self.other() {
+            peer.notify.wake()
+        }
+    }
+    pub(super) fn events(&self, mask: u16) -> (u16, [u64; 2]) {
+        if let Some(l) = self.listener.borrow().as_ref() {
+            return (
+                if l.pending.is_empty() { 0 } else { mask & 0x41 },
+                [self.notify.epoch(), 0],
+            );
+        }
+        let link = self.link.borrow();
+        if link.peer.is_none() && self.kind != 2 {
+            return ((mask & 0x104) | 16, [0; 2]);
+        }
+        let budget = link.addressed.then(|| self.budget.snapshot());
+        let (bits, epoch) = link
+            .data
+            .borrow()
+            .poll(link.side, super::event::request(mask), budget);
+        (super::event::normal(bits, mask), epoch)
+    }
+    pub(super) fn stat(&self) -> [u8; 128] {
+        let mut out = stream_stat(0);
+        out[..8].copy_from_slice(&8u64.to_le_bytes());
+        out[8..16].copy_from_slice(&self.id.to_le_bytes());
+        out[16..20].copy_from_slice(&0o140777u32.to_le_bytes());
+        out[24..28].copy_from_slice(&self.creator[1].to_le_bytes());
+        out[28..32].copy_from_slice(&self.creator[2].to_le_bytes());
+        out
+    }
+    pub(super) fn ioctl(&self, cmd: u32, at: u64) -> ResultCode {
+        if self.listener.borrow().is_some() {
+            return Err(22);
+        }
+        let count = self.with_data(|data, s| match cmd {
+            0x541b => Ok(data.readable_bytes(s)),
+            0x5411 => Ok(data.outgoing_bytes(s)),
+            _ => Err(25u32),
+        })?;
+        memory::store(at, &(count as u32).to_le_bytes())?;
+        Ok(0)
+    }
+}
+impl Drop for Socket {
+    fn drop(&mut self) {
+        self.changed();
+        let queue = self.with_data(|d, s| d.close(s, self.pending_accept.get()));
+        drop(queue);
+    }
+}
+impl Description {
+    fn socket(&self) -> Result<&Rc<Socket>, u32> {
+        match &self.object {
+            Object::Socket(s) => Ok(s),
+            _ => Err(88),
+        }
+    }
+}
+
+impl Files {
+    pub(super) fn socket_create(&mut self, n: u32, a: [u64; 6]) -> ResultCode {
+        if a[0] as u32 != 1 {
+            return Err(97);
+        }
+        let raw = a[1] as u32;
+        let kind = raw & 15;
+        let status = flags(raw & !15)?;
+        if !matches!(kind, 1 | 2 | 5) {
+            return Err(94);
+        }
+        if a[2] as u32 > 1 {
+            return Err(93);
+        }
+        let first = self.unix.allocate(kind)?;
+        if n == 198 {
+            let fd = self.table.available(0, process::nofile()).ok_or(24u32)?;
+            self.table
+                .insert(fd, Slot::new(Object::Socket(first), status));
+            return Ok(fd.into());
+        }
+        let second = self.unix.allocate(kind)?;
+        let ticket = self.table.reserve::<2>(process::nofile())?;
+        let [r, w] = ticket.numbers();
+        if let Err(e) = memory::store(a[3], &(u64::from(r) | (u64::from(w) << 32)).to_le_bytes()) {
+            self.table.cancel(ticket);
+            return Err(e);
+        }
+        Socket::pair(&first, &second, identity());
+        self.table.publish(
+            ticket,
+            [first, second].map(|s| Slot::new(Object::Socket(s), status)),
+        );
+        Ok(0)
+    }
+}
+
+enum Operation {
+    Control(u32, [u64; 6]),
+    Connect(Vec<u8>),
+    Accept(u32, u64, u64),
+    Message(Message),
+    Batch(batch::Batch),
+}
+pub(super) struct Request {
+    open: Rc<Description>,
+    op: Operation,
+    deadline: Option<u64>,
+    other: Option<Rc<Notify>>,
+}
+impl Request {
+    pub(super) fn new(files: &Files, n: u32, a: [u64; 6]) -> Result<Self, u32> {
+        let open = files.slot(a[0] as u32)?.open.clone();
+        let socket = open.socket()?;
+        let receive = matches!(n, 63 | 65 | 202 | 207 | 212 | 242 | 243);
+        let op = match n {
+            243 | 269 => Operation::Batch(batch::Batch::new(socket, n, a)?),
+            202 | 242 => {
+                Operation::Accept(flags(if n == 242 { a[3] as u32 } else { 0 })?, a[1], a[2])
+            }
+            203 => Operation::Connect(address::input(a[1], a[2] as u32)?),
+            63..=66 | 71 | 206 | 207 | 211 | 212 => {
+                Operation::Message(Message::new(files, socket, n, a)?)
+            }
+            _ => Operation::Control(n, a),
+        };
+        let timeout = socket.options.timeouts[usize::from(receive)].get();
+        let deadline = timeout
+            .map(|d| time::deadline(trames_kernel::futex::Timeout::Relative(d)))
+            .transpose()?;
+        Ok(Self {
+            open,
+            op,
+            deadline,
+            other: None,
+        })
+    }
+    pub(super) fn restartable(&self) -> bool {
+        self.deadline.is_none()
+    }
+    pub(super) fn progress(&mut self, files: &mut Files, bit: u16) -> Option<ResultCode> {
+        let socket = self.open.socket().unwrap();
+        socket.notify.remove(bit);
+        if let Some(other) = self.other.take() {
+            other.remove(bit)
+        }
+        let mut nonblock = self.open.flags.get() & O_NONBLOCK != 0;
+        let mut done = 0;
+        let mut signal = false;
+        let expired = self.deadline.is_some_and(|at| irq::ticks() >= at);
+        let interrupted = process::interruptible();
+        let result = match &mut self.op {
+            Operation::Control(n, a) => return Some(socket.control(files, *n, *a)),
+            Operation::Accept(status, at, len) => socket.accept(files, *status, *at, *len),
+            Operation::Connect(addr) => socket.connect(files, addr, &mut self.other),
+            Operation::Batch(batch) => {
+                nonblock |= batch.flags() & net::MSG_DONTWAIT != 0;
+                batch.progress(
+                    files,
+                    socket,
+                    nonblock || expired || interrupted,
+                    &mut self.other,
+                    &mut self.deadline,
+                )
+            }
+            Operation::Message(msg) => {
+                nonblock |= msg.flags & net::MSG_DONTWAIT != 0;
+                signal = msg.flags & net::MSG_NOSIGNAL == 0 && socket.kind != 2;
+                let r = msg.progress(
+                    files,
+                    socket,
+                    nonblock || expired || interrupted,
+                    &mut self.other,
+                );
+                done = msg.done;
+                r
+            }
+        };
+        if result == Err(11) && !nonblock && !expired && !interrupted {
+            socket.notify.add(bit);
+            if let Some(other) = &self.other {
+                other.add(bit)
+            }
+            if let Some(at) = self.deadline {
+                schedule::alarm(at, None)
+            }
+            return None;
+        }
+        if result == Err(32) && signal && done == 0 {
+            process::broken_pipe()
+        }
+        Some(match result {
+            Err(_) if done != 0 => Ok(done as u64),
+            Err(11) if interrupted && !nonblock && !expired => Err(4),
+            r => r,
+        })
+    }
+}

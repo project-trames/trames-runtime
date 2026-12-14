@@ -40,6 +40,15 @@ fn realtime(now: u64) -> Duration {
     Duration::from_nanos(wall.saturating_add(elapsed(now)))
 }
 
+pub fn monotonic() -> Duration {
+    Duration::from_nanos(elapsed(irq::ticks()))
+}
+
+pub fn timestamp() -> [u64; 2] {
+    let t = realtime(irq::ticks());
+    [t.as_secs(), t.subsec_nanos().into()]
+}
+
 pub fn wall_seconds() -> u64 {
     realtime(irq::ticks()).as_secs()
 }

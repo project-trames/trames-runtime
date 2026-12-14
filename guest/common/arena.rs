@@ -54,7 +54,12 @@ impl Blocks {
     }
 }
 
+// Additional small-object pools live entirely inside the donated
+// supervisor region. Keep allocator metadata out of packet payloads.
+const STRIDE: usize = BLOCK + CAPACITY;
+const _: () = assert!(core::mem::size_of::<Buddy>() <= BLOCK);
 struct Buddy {
+    pools: core::ops::Range<usize>,
     blocks: Blocks,
     heads: [u16; TOP + 1],
     links: [Link; COUNT],
@@ -67,6 +72,7 @@ struct Buddy {
 impl Buddy {
     const fn new() -> Self {
         let mut heap = Self {
+            pools: 0..0,
             blocks: Blocks {
                 base: 0,
                 free: 0,
@@ -206,7 +212,19 @@ unsafe impl GlobalAlloc for Arena {
         match state.claim(layout) {
             // SAFETY: offset designates a newly reserved block in bytes.
             Some(offset) => unsafe { self.base().add(offset) },
-            None => null_mut(),
+            None => {
+                for base in state.pools.clone().step_by(STRIDE) {
+                    // SAFETY: resident disjoint pools initialized by donate.
+                    let pool = unsafe { &mut *(base as *mut Buddy) };
+                    if let Some(offset) = pool.claim(layout) {
+                        state.used += UNIT << Buddy::order(layout);
+                        state.peak = state.peak.max(state.used);
+                        state.requests += 1;
+                        return (base + BLOCK + offset) as *mut u8;
+                    }
+                }
+                null_mut()
+            }
         }
     }
 
@@ -217,6 +235,13 @@ unsafe impl GlobalAlloc for Arena {
         let state = unsafe { &mut *self.state.get() };
         if (ptr as usize).wrapping_sub(self.base() as usize) < CAPACITY {
             state.release(ptr as usize - self.base() as usize, layout)
+        } else if state.pools.contains(&(ptr as usize)) {
+            let base = state.pools.start + (ptr as usize - state.pools.start) / STRIDE * STRIDE;
+            // SAFETY: original layout and pool are identified by the live pointer.
+            let pool = unsafe { &mut *(base as *mut Buddy) };
+            pool.release(ptr as usize - base - BLOCK, layout);
+            state.used -= UNIT << Buddy::order(layout);
+            state.releases += 1;
         } else {
             state.blocks.release(ptr as usize);
             state.used -= BLOCK;
@@ -229,16 +254,39 @@ unsafe impl GlobalAlloc for Arena {
 #[global_allocator]
 static HEAP: Arena = Arena::new();
 
+/// SAFETY: range is fresh zeroed memory, exclusively donated to this
+/// arena. Zero is valid for all Buddy fields. Initialize in place to avoid
+/// placing the free list on a vCPU stack.
+#[cfg(any(target_arch = "aarch64", test))]
+unsafe fn donate(state: &mut Buddy, start: usize, end: usize) {
+    assert!(
+        start != 0
+            && start.is_multiple_of(BLOCK)
+            && end > start
+            && state.empty()
+            && state.pools.is_empty()
+    );
+    let end = start + (end - start) / STRIDE * STRIDE;
+    for base in (start..end).step_by(STRIDE) {
+        let pool = unsafe { &mut *(base as *mut Buddy) };
+        pool.heads.fill(END);
+        pool.links.fill(Link::INACTIVE);
+        pool.insert(0, TOP);
+    }
+    state.pools = start..end;
+}
+
 /// SAFETY: the boot CPU donates this exclusive, aligned supervisor
 /// range for the rest of the VM lifetime, before any allocation.
 #[cfg(all(target_arch = "aarch64", not(test)))]
-pub unsafe fn extend(base: usize, end: usize) {
+pub unsafe fn extend(base: usize, end: usize, pools: core::ops::Range<usize>) {
     assert!(base != 0 && base.is_multiple_of(BLOCK) && end > base && end.is_multiple_of(BLOCK));
     let n = (end - base) / BLOCK;
     assert!(n <= 32);
     let all = u32::MAX >> (32 - n);
     let state = unsafe { &mut *HEAP.state.get() };
     assert!(state.empty() && state.blocks.all == 0);
+    unsafe { donate(state, pools.start, pools.end) };
     state.blocks = Blocks {
         base,
         all,
@@ -273,6 +321,33 @@ pub fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn donated_pools_reuse_and_return_to_empty() {
+        let heap = Arena::new();
+        let area = Layout::from_size_align(2 * STRIDE, BLOCK).unwrap();
+        let layout = Layout::from_size_align(CAPACITY / 2, 4096).unwrap();
+        // SAFETY: isolated zero-filled pools outlive all allocations.
+        unsafe {
+            let start = std::alloc::alloc_zeroed(area) as usize;
+            donate(&mut *heap.state.get(), start, start + 2 * STRIDE);
+            let mut slots = [null_mut(); 6];
+            for (i, p) in slots.iter_mut().enumerate() {
+                *p = heap.alloc(layout);
+                assert!(!p.is_null());
+                p.write_bytes(i as u8, layout.size());
+            }
+            assert!(heap.alloc(layout).is_null());
+            for i in [3, 0, 2, 4, 1, 5] {
+                assert_eq!(slots[i].read(), i as u8);
+                heap.dealloc(slots[i], layout);
+            }
+            assert!((*heap.state.get()).empty());
+            for base in (start..start + 2 * STRIDE).step_by(STRIDE) {
+                assert!((*(base as *const Buddy)).empty())
+            }
+            std::alloc::dealloc(start as *mut u8, area);
+        }
+    }
     #[test]
     fn large_blocks_reuse_freed_slots() {
         let mut blocks = Blocks {

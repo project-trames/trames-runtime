@@ -812,19 +812,7 @@ impl Vfs {
         self.descriptor_factory().local_create(kind, protocol)
     }
     fn local_address(bytes: &[u8]) -> Result<(Vec<u8>, bool)> {
-        if !(3..=110).contains(&bytes.len()) || bytes[..2] != [1, 0] {
-            return Err(Errno(22));
-        }
-        if bytes[2] == 0 {
-            return Ok((bytes.to_vec(), true));
-        }
-        let end = bytes[2..]
-            .iter()
-            .position(|&c| c == 0)
-            .map_or(bytes.len(), |i| i + 2);
-        let mut name = bytes[..end].to_vec();
-        name.push(0);
-        Ok((name, false))
+        trames_net::local_channel::address(bytes).map_err(|e| Errno(e.0))
     }
     pub fn local_listen(&self, socket: &LocalSocket, backlog: u32) -> Result<()> {
         socket.listen_as(

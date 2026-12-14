@@ -54,6 +54,24 @@ pub struct Received<R> {
     pub options: [u32; 2],
 }
 
+/// Normalize Linux sockaddr_un. Abstract names retain every byte, including
+/// embedded and trailing zeros. Pathnames retain just one terminating NUL.
+pub fn address(bytes: &[u8]) -> Result<(Vec<u8>, bool)> {
+    if !(3..=110).contains(&bytes.len()) || bytes[..2] != [1, 0] {
+        return Err(NetError(22));
+    }
+    if bytes[2] == 0 {
+        return Ok((bytes.to_vec(), true));
+    }
+    let end = bytes[2..]
+        .iter()
+        .position(|&c| c == 0)
+        .map_or(bytes.len(), |i| i + 2);
+    let mut name = bytes[..end].to_vec();
+    name.push(0);
+    Ok((name, false))
+}
+
 pub fn buffer_bytes(receive: bool, requested: u32) -> usize {
     // Linux clamps before doubling, including negative force requests.
     // No backing allocation is reserved by this observable socket hint.
@@ -208,6 +226,12 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
             *counter = counter.wrapping_add(1);
         }
         core::mem::take(&mut self.queues[side])
+    }
+    /// A receive batch may complete a prefix before a later socket
+    /// error. Publish it to poll, SO_ERROR and the next receiver.
+    pub fn set_error(&mut self, side: usize, errno: u32) {
+        self.error[side] = errno;
+        self.epochs[side][0] = self.epochs[side][0].wrapping_add(1);
     }
     pub fn take_error(&mut self, side: usize) -> u32 {
         core::mem::take(&mut self.error[side])
@@ -576,6 +600,24 @@ mod tests {
             .0
             .unwrap()
             .unwrap()
+    }
+    #[test]
+    fn deferred_error_is_local_and_consumed_once() {
+        let mut q = Queue::new(2, true, 8192);
+        let before = q.poll(1, 0, None).1;
+        q.set_error(1, 14);
+        let (bits, after) = q.poll(1, 0, None);
+        assert_eq!(bits, 8);
+        assert_ne!(before, after);
+        assert_eq!(q.take_error(0), 0);
+        assert_eq!(q.take_error(1), 14);
+        assert_eq!(q.poll(1, 0, None).0, 0);
+        q.set_error(1, 14);
+        assert!(matches!(
+            q.receive::<false>(1, 1, 0, true, true).0,
+            Some(Err(NetError(14)))
+        ));
+        assert_eq!(q.take_error(1), 0);
     }
     #[test]
     fn short_reads_do_not_slide_payload_and_only_detach_rights_once() {

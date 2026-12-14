@@ -305,6 +305,10 @@ pub fn read(va: u64, bytes: &mut [u8]) -> Result<(), u32> {
     })
 }
 
+pub fn check_store(va: u64, len: usize) -> Result<(), u32> {
+    transfer(va, len, Access::Write, |_, _, _| {})
+}
+
 pub fn store(va: u64, bytes: &[u8]) -> Result<(), u32> {
     transfer(va, bytes.len(), Access::Write, |at, done, n| {
         // SAFETY: transfer pins the destination and bounds the source.

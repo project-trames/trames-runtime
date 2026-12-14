@@ -19,15 +19,20 @@ const CWD: u32 = (-100i32) as u32;
 type ResultCode = Result<u64, u32>;
 
 mod control;
+mod event;
 mod pipe;
 mod poll;
 mod tty;
+mod unix;
 mod vectors;
 mod wait;
 pub use tty::{interactive, listening, receive};
 
 enum Object {
     Pipe(pipe::End),
+    Socket(Rc<unix::Socket>),
+    Event(event::Counter),
+    Epoll(event::Epoll),
     Stream(u32),
     Node(usize),
 }
@@ -86,6 +91,7 @@ struct Files {
     tty: Option<tty::Device>,
     waiting: [Option<wait::Call>; crate::schedule::TASKS],
     next_pipe: u64,
+    unix: unix::Namespace,
     inactive: [Option<Context>; memory::BANKS],
     resume: Option<Resume>,
     root: Root,
@@ -115,6 +121,7 @@ pub fn mount(root: Root, terminal: Option<usize>) {
         tty: terminal.map(tty::Device::new),
         waiting: [const { None }; crate::schedule::TASKS],
         next_pipe: 1,
+        unix: Default::default(),
         inactive: [const { None }; memory::BANKS],
         resume: None,
         root,
@@ -180,7 +187,7 @@ impl Files {
         }
         match self.slot(fd)?.open.object {
             Object::Node(id) => Ok(id),
-            Object::Stream(_) | Object::Pipe(_) => Err(20),
+            _ => Err(20),
         }
     }
     fn lookup(&self, fd: u32, at: u64, follow: bool, empty: bool) -> Result<usize, u32> {
@@ -206,7 +213,11 @@ impl Files {
             if fd != CWD
                 && matches!(
                     self.slot(fd)?.open.object,
-                    Object::Stream(_) | Object::Pipe(_)
+                    Object::Stream(_)
+                        | Object::Pipe(_)
+                        | Object::Socket(_)
+                        | Object::Event(_)
+                        | Object::Epoll(_)
                 )
             {
                 return if mode & 1 != 0 { Err(13) } else { Ok(0) };
@@ -348,6 +359,13 @@ impl Files {
                 Ok(0)
             }
             3 => Ok(slot.open.flags.get().into()),
+            4 if matches!(
+                slot.open.object,
+                Object::Socket(_) | Object::Event(_) | Object::Epoll(_)
+            ) =>
+            {
+                pipe::control(&slot.open, cmd, arg)
+            }
             4 if self.is_tty(&slot.open) && !slot.open.flags.path_only() => {
                 pipe::control(&slot.open, cmd, arg)
             }
@@ -419,6 +437,8 @@ impl Files {
         let id = if by_fd && fd != CWD {
             let bytes = match &self.slot(fd)?.open.object {
                 Object::Pipe(end) => end.stat(),
+                Object::Socket(s) => s.stat(),
+                Object::Event(_) | Object::Epoll(_) => event::stat(),
                 Object::Stream(channel) => stream_stat(*channel),
                 Object::Node(id) => {
                     stat(*id, self.root.node(*id), self.root.data(*id).len() as u64)
@@ -455,6 +475,8 @@ impl Files {
                 memory::store(a[0] + name.len() as u64, &[0])?;
                 Ok(name.len() as u64 + 1)
             }
+            19..=21 => self.event(n, a),
+            198 | 199 => self.socket_create(n, a),
             23 => self
                 .table
                 .duplicate(fd, 0, process::nofile(), false)
@@ -480,6 +502,7 @@ impl Files {
                 self.tty.as_mut().unwrap().ioctl(a[1] as u32, a[2])
             }
             29 => match &self.slot(fd)?.open.object {
+                Object::Socket(s) => s.ioctl(a[1] as u32, a[2]),
                 Object::Pipe(end) => end.ioctl(a[1] as u32, a[2]),
                 _ => Err(25),
             },
@@ -593,7 +616,8 @@ impl Files {
                     return Err(9);
                 }
                 match ofd.object {
-                    Object::Pipe(_) => Err(29),
+                    Object::Pipe(_) | Object::Socket(_) => Err(29),
+                    Object::Epoll(_) | Object::Event(_) => Err(22),
                     Object::Stream(channel) => {
                         a[0] = channel.into();
                         match n {
@@ -771,6 +795,7 @@ fn write_file(root: &mut Root, id: usize, pos: u64, n: u32, args: [u64; 6]) -> R
 
 pub enum Outcome {
     Blocked,
+    Restart,
     Ready(ResultCode),
     Submit,
     Wait,

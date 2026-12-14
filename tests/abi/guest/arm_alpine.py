@@ -120,8 +120,7 @@ def bundle(image, volume, argv, stdin, environ=ENV):
     return ram
 
 
-def run(runner, path, ram, expected, code, store=None, control='--store', process=False,
-        expected_missing=frozenset()):
+def run(runner, path, ram, expected, code, store=None, control='--store', process=False):
     path.write_bytes(ram)
     mode = ['--exec'] if store is None else [control, *store]
     result = subprocess.run([runner, path, *mode], capture_output=True, text=True, timeout=8)
@@ -132,7 +131,7 @@ def run(runner, path, ram, expected, code, store=None, control='--store', proces
     output = bytes.fromhex(re.search(r'^OUTPUT (.*)$', out, re.M)[1])
     missing = set(map(int, re.search(r'^ENOSYS(.*)$', out, re.M)[1].split()))
     if ((status, output) != (code, expected) or not 0 < stack < 65536
-            or missing != expected_missing):
+            or missing):
         raise ValueError(f'unexpected result {result}')
     if store is not None:
         count, service = map(int, re.search(r'^STORE (.*)$', out, re.M)[1].split())

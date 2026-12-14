@@ -1,0 +1,450 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Object notifications in the single-CPU Guest. A waiter owns a bit
+//! until it next runs. Subscriptions never keep an open endpoint alive.
+use super::{
+    pipe::Pipe,
+    wait::{Io, Source},
+    *,
+};
+use crate::{irq, schedule, time};
+use alloc::{rc::Weak, vec::Vec};
+use core::{cell::Cell, time::Duration};
+use trames_kernel::{
+    files::{
+        epoll::{self, Scan, WatchState},
+        eventfd,
+        status::O_NONBLOCK,
+    },
+    futex::Timeout,
+};
+
+#[derive(Default)]
+pub(super) struct Notify {
+    bits: Cell<u16>,
+    generation: Cell<u64>,
+}
+impl Notify {
+    pub fn epoch(&self) -> u64 {
+        self.generation.get()
+    }
+    pub fn add(&self, bit: u16) {
+        self.bits.set(self.bits.get() | bit)
+    }
+    pub fn remove(&self, bit: u16) {
+        self.bits.set(self.bits.get() & !bit)
+    }
+    pub fn wake(&self) {
+        self.generation.set(self.epoch().wrapping_add(1));
+        schedule::wake_files(self.bits.get());
+    }
+}
+
+pub(super) fn request(mask: u16) -> u16 {
+    mask | if mask & 64 != 0 { 1 } else { 0 } | if mask & 256 != 0 { 4 } else { 0 }
+}
+pub(super) fn normal(bits: u16, mask: u16) -> u16 {
+    (bits | if bits & 1 != 0 { 64 } else { 0 } | if bits & 4 != 0 { 256 } else { 0 }) & (mask | 24)
+}
+
+pub(super) fn stat() -> [u8; 128] {
+    let mut out = stream_stat(0);
+    out[..8].copy_from_slice(&9u64.to_le_bytes());
+    out[16..20].copy_from_slice(&0o600u32.to_le_bytes());
+    out
+}
+pub(super) struct Counter {
+    data: eventfd::Counter,
+    notify: Rc<Notify>,
+}
+impl Drop for Counter {
+    fn drop(&mut self) {
+        self.notify.wake()
+    }
+}
+impl Io {
+    pub(super) fn counter(&mut self, bit: u16) -> Option<ResultCode> {
+        let Object::Event(c) = &self.open.object else {
+            unreachable!()
+        };
+        c.notify.remove(bit);
+        let Source::User(b) = &mut self.source else {
+            return Some(Err(22));
+        };
+        if b.remaining < 8 || !self.read && b.remaining != 8 {
+            return Some(Err(22));
+        }
+        let r = if self.read {
+            c.data.read().map_err(|e| e.0).and_then(|v| {
+                c.notify.wake();
+                b.copy(false, &mut v.to_le_bytes()).map(|_| 8)
+            })
+        } else {
+            let mut bytes = [0; 8];
+            if let Err(e) = b.peek(&mut bytes) {
+                return Some(Err(e));
+            }
+            c.data.write(&bytes).map_err(|e| e.0).map(|_| {
+                c.notify.wake();
+                8
+            })
+        };
+        if r == Err(11) && self.open.flags.get() & O_NONBLOCK == 0 {
+            if process::interruptible() {
+                return Some(Err(4));
+            }
+            c.notify.add(bit);
+            return None;
+        }
+        Some(r)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Sources {
+    signals: Vec<Rc<Notify>>,
+    pipes: Vec<Rc<RefCell<Pipe>>>,
+    tty: bool,
+}
+impl Sources {
+    pub fn clear(&mut self, files: &Files, bit: u16) {
+        for signal in self.signals.drain(..) {
+            signal.remove(bit)
+        }
+        for pipe in self.pipes.drain(..) {
+            pipe.borrow_mut().unsubscribe(bit)
+        }
+        if core::mem::take(&mut self.tty) {
+            files.tty.as_ref().unwrap().unsubscribe(bit)
+        }
+    }
+    pub fn subscribe(&self, files: &Files, bit: u16) -> bool {
+        if self.tty {
+            files.tty.as_ref().unwrap().subscribe(bit)
+        }
+        for signal in &self.signals {
+            signal.add(bit)
+        }
+        for pipe in &self.pipes {
+            pipe.borrow_mut().subscribe(bit)
+        }
+        self.tty || !self.pipes.is_empty() || !self.signals.is_empty()
+    }
+    fn track(&mut self, s: &Rc<Notify>) {
+        if !self.signals.iter().any(|old| Rc::ptr_eq(old, s)) {
+            self.signals.push(s.clone())
+        }
+    }
+    pub fn events(
+        &mut self,
+        files: &Files,
+        open: &Description,
+        mask: u16,
+        eof: bool,
+    ) -> (u16, [u64; 2]) {
+        let none = [0; 2];
+        match &open.object {
+            Object::Stream(0) if eof => (16, none),
+            Object::Stream(0) => (mask & 0x41, none),
+            Object::Stream(_) => (mask & 0x104, none),
+            Object::Node(_) if files.is_tty(open) => {
+                self.tty = true;
+                (files.tty.as_ref().unwrap().events(mask), none)
+            }
+            Object::Node(_) => (mask & 0x145, none),
+            Object::Pipe(end) => {
+                if !self.pipes.iter().any(|p| Rc::ptr_eq(p, &end.pipe)) {
+                    self.pipes.push(end.pipe.clone())
+                }
+                (end.events(mask), end.epochs())
+            }
+            Object::Socket(s) => {
+                self.track(&s.notify);
+                s.events(mask)
+            }
+            Object::Event(c) => {
+                self.track(&c.notify);
+                (normal(c.data.poll(request(mask)), mask), c.data.epoch())
+            }
+            Object::Epoll(ep) => {
+                self.track(&ep.notify);
+                let mut epoch = ep.notify.epoch();
+                let mut bits = 0;
+                for watch in ep.items.borrow_mut().iter_mut() {
+                    if let Some((ready, e)) = watch.sample(files, self, eof) {
+                        epoch = epoch.wrapping_add(e[0]).wrapping_add(e[1]);
+                        if watch.state.scan(Scan::Peek, ready, e).is_some() {
+                            bits = mask & 0x41
+                        }
+                    }
+                }
+                (bits, [epoch, 0])
+            }
+        }
+    }
+}
+
+struct Interest {
+    fd: u32,
+    open: Weak<Description>,
+    state: WatchState,
+}
+impl Interest {
+    fn sample(&self, files: &Files, sources: &mut Sources, eof: bool) -> Option<(u16, [u64; 2])> {
+        if !self.state.armed {
+            return None;
+        }
+        let open = self.open.upgrade()?;
+        Some(sources.events(files, &open, self.state.events as u16 | 24, eof))
+    }
+}
+#[derive(Default)]
+pub(super) struct Epoll {
+    items: RefCell<Vec<Interest>>,
+    parents: RefCell<Vec<Weak<Description>>>,
+    first: Cell<usize>,
+    notify: Rc<Notify>,
+}
+impl Drop for Epoll {
+    fn drop(&mut self) {
+        self.notify.wake()
+    }
+}
+impl Epoll {
+    // Check both directions: attaching a leaf below an existing chain
+    // must obey the same depth bound as adding a new root above it.
+    fn above(&self) -> u8 {
+        self.parents
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|parent| {
+                let Object::Epoll(ep) = &parent.object else {
+                    unreachable!()
+                };
+                ep.above() + 1
+            })
+            .max()
+            .unwrap_or(0)
+    }
+    fn check(&self, parent: &Self, depth: u8) -> Result<(), u32> {
+        if core::ptr::eq(self, parent) || depth > 4 {
+            return Err(40);
+        }
+        for item in self.items.borrow().iter() {
+            if let Some(o) = item.open.upgrade() {
+                if let Object::Epoll(child) = &o.object {
+                    child.check(parent, depth + 1)?
+                }
+            }
+        }
+        Ok(())
+    }
+    fn control(&self, files: &Files, a: [u64; 6]) -> ResultCode {
+        let op = a[1] as u32;
+        let fd = a[2] as u32;
+        let open = &files.slot(fd)?.open;
+        let mut bytes = [0; 16];
+        if op != 2 {
+            memory::read(a[3], &mut bytes)?
+        }
+        let events = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        let data = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+        let nested = matches!(open.object, Object::Epoll(_));
+        if let Object::Epoll(child) = &open.object {
+            if core::ptr::eq(child, self) {
+                return Err(22);
+            }
+            if op == 1 {
+                child.check(self, self.above() + 1)?
+            }
+        }
+        if matches!(open.object, Object::Node(_)) && !files.is_tty(open) {
+            return Err(1);
+        }
+        let mut items = self.items.borrow_mut();
+        items.retain(|it| it.open.strong_count() != 0);
+        let target = Rc::downgrade(open);
+        let index = items
+            .iter()
+            .position(|it| it.fd == fd && it.open.ptr_eq(&target));
+        epoll::validate(op, events, index.map(|i| items[i].state.events), nested)
+            .map_err(|e| e.0)?;
+        if op != 2 && events & epoll::EXCLUSIVE != 0 {
+            return Err(95);
+        }
+        let state = WatchState::new(events, data, false);
+        match (op, index) {
+            (1, None) => {
+                if items.len() >= LIMIT as usize {
+                    return Err(28);
+                }
+                if let Object::Epoll(child) = &open.object {
+                    let mut parents = child.parents.borrow_mut();
+                    parents.retain(|p| p.strong_count() != 0);
+                    parents.push(Rc::downgrade(&files.slot(a[0] as u32)?.open))
+                }
+                items.push(Interest {
+                    fd,
+                    open: target,
+                    state,
+                });
+            }
+            (1, Some(_)) => return Err(17),
+            (2, Some(i)) => {
+                if let Object::Epoll(child) = &open.object {
+                    let mut parents = child.parents.borrow_mut();
+                    let parent = Rc::downgrade(&files.slot(a[0] as u32)?.open);
+                    if let Some(pos) = parents.iter().position(|w| w.ptr_eq(&parent)) {
+                        parents.swap_remove(pos);
+                    }
+                }
+                items.remove(i);
+            }
+            (3, Some(i)) => items[i].state = state,
+            _ => return Err(2),
+        }
+        self.notify.wake();
+        Ok(0)
+    }
+}
+impl Files {
+    pub(super) fn event(&mut self, n: u32, a: [u64; 6]) -> ResultCode {
+        let (obj, status) = match n {
+            19 => {
+                let flags = a[1] as u32;
+                let sem = eventfd::semaphore(flags).map_err(|e| e.0)?;
+                (
+                    Object::Event(Counter {
+                        data: eventfd::Counter::new(a[0] as u32, sem),
+                        notify: Default::default(),
+                    }),
+                    2 | (flags & !1),
+                )
+            }
+            20 => {
+                if a[0] as u32 & !O_CLOEXEC != 0 {
+                    return Err(22);
+                }
+                (Object::Epoll(Default::default()), 2 | a[0] as u32)
+            }
+            21 => {
+                let Object::Epoll(ep) = &self.slot(a[0] as u32)?.open.object else {
+                    return Err(22);
+                };
+                return ep.control(self, a);
+            }
+            _ => unreachable!(),
+        };
+        let fd = self.table.available(0, process::nofile()).ok_or(24u32)?;
+        self.table.insert(fd, Slot::new(obj, status));
+        Ok(fd as u64)
+    }
+}
+
+pub(super) struct Wait {
+    open: Rc<Description>,
+    sources: Sources,
+    out: u64,
+    max: usize,
+    deadline: Option<u64>,
+    mask: Option<u64>,
+    saved: Option<u64>,
+}
+impl Wait {
+    pub fn new(files: &Files, n: u32, a: [u64; 6]) -> Result<Self, u32> {
+        let open = files.slot(a[0] as u32)?.open.clone();
+        if !matches!(open.object, Object::Epoll(_)) || !(1..=i32::MAX / 16).contains(&(a[2] as i32))
+        {
+            return Err(22);
+        }
+        let timeout = if n == 22 {
+            let ms = a[3] as i32;
+            (ms >= 0).then(|| Duration::from_millis(ms as u64))
+        } else if a[3] != 0 {
+            let mut raw = [0; 16];
+            memory::read(a[3], &mut raw)?;
+            Some(trames_kernel::clock::timespec_duration(raw)?)
+        } else {
+            None
+        };
+        let deadline = timeout
+            .map(|d| {
+                if d.is_zero() {
+                    Ok(0)
+                } else {
+                    time::deadline(Timeout::Relative(d))
+                }
+            })
+            .transpose()?;
+        let mask = super::poll::mask(a[4], a[5])?;
+        Ok(Self {
+            open,
+            sources: Default::default(),
+            out: a[1],
+            max: a[2] as u32 as usize,
+            deadline,
+            mask,
+            saved: None,
+        })
+    }
+    pub fn progress(&mut self, files: &Files, bit: u16) -> Option<ResultCode> {
+        if let Some(mask) = self.mask.take() {
+            self.saved = Some(process::poll_mask(mask))
+        }
+        self.sources.clear(files, bit);
+        let Object::Epoll(ep) = &self.open.object else {
+            unreachable!()
+        };
+        self.sources.track(&ep.notify);
+        let mut items = ep.items.borrow_mut();
+        items.retain(|it| it.open.strong_count() != 0);
+        let eof = memory::eof();
+        let mut result = Ok(0);
+        let mut count = 0;
+        for step in 0..items.len() {
+            let i = (ep.first.get() + step) % items.len();
+            let item = &mut items[i];
+            let Some((ready, epoch)) = item.sample(files, &mut self.sources, eof) else {
+                continue;
+            };
+            let Some((events, data)) = item.state.scan(Scan::Prepare, ready, epoch) else {
+                continue;
+            };
+            let mut out = [0; 16];
+            out[..4].copy_from_slice(&events.to_le_bytes());
+            out[8..].copy_from_slice(&data.to_le_bytes());
+            if memory::store(self.out.wrapping_add(16 * count as u64), &out).is_err() {
+                if count == 0 {
+                    result = Err(14)
+                }
+                break;
+            }
+            item.state.observe(ready, epoch);
+            count += 1;
+            result = Ok(count as u64);
+            if count == self.max {
+                ep.first.set(i + 1);
+                break;
+            }
+        }
+        if result == Ok(0) {
+            if process::interruptible() {
+                result = Err(4)
+            } else if self.deadline.is_none_or(|d| irq::ticks() < d) {
+                self.sources.subscribe(files, bit);
+                if let Some(at) = self.deadline {
+                    schedule::alarm(at, None)
+                }
+                return None;
+            }
+        }
+        if let Some(saved) = self.saved {
+            if result == Err(4) {
+                process::restore_on_return(saved)
+            } else {
+                process::poll_mask(saved);
+            }
+        }
+        Some(result)
+    }
+}

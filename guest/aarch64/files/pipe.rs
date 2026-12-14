@@ -55,6 +55,9 @@ impl End {
             flags,
         )
     }
+    pub fn epochs(&self) -> [u64; 2] {
+        self.pipe.borrow().data.io_epoch
+    }
     pub fn events(&self, requested: u16) -> u16 {
         self.pipe
             .borrow()

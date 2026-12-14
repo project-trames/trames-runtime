@@ -62,13 +62,13 @@ def volume(root, probe):
     return data.getvalue()
 
 
-def check(args, folder, archive, image=None):
+def check(args, folder, archive, cases, image=None):
     lib = args.root.resolve() / LIB
     loader = [str(lib / LD), '--inhibit-cache', '--library-path', str(lib)]
-    for name, args_in, stdin, expected, status in CASES:
+    for name, args_in, stdin, expected, status in cases:
         program, *argv = args_in
         env = ENV
-        if program == 'probe':
+        if name == 'abi':
             env = {**ENV, 'GLIBC_TUNABLES': 'glibc.pthread.rseq=0'}
         if image is None:
             binary = args.root.resolve() / 'usr/bin'
@@ -84,14 +84,11 @@ def check(args, folder, archive, image=None):
             print('native', name, flush=True)
         else:
             ram = bundle(image, archive, ['/bin/' + program, *argv], stdin, env)
-            # Bash probes the name service cache over AF_UNIX; no sockets
-            # in this profile yet. Keep that gap visible and confined here.
-            report = run(args.runner, folder / 'launch.ram', ram, expected, 0x4d350000 | status,
-                         expected_missing={198} if program == 'bash' else set())
+            report = run(args.runner, folder / 'launch.ram', ram, expected, 0x4d350000 | status)
             print(name, *report, flush=True)
 
 
-def main():
+def main(cases=CASES):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', action='store_true')
     parser.add_argument('runner', type=Path)
@@ -104,10 +101,10 @@ def main():
         folder = Path(directory)
         (folder / 'sample').write_bytes(SAMPLE)
         if args.native:
-            check(args, folder, archive)
+            check(args, folder, archive, cases)
         for image in args.images:
             print(image, flush=True)
-            check(args, folder, archive, image)
+            check(args, folder, archive, cases, image)
 
 
 if __name__ == '__main__':

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A ppoll keeps the original descriptor numbers and absolute deadline.
-//! A watch holds the pipe data only. It cannot postpone EOF or EPIPE.
-use super::{pipe::Pipe, *};
+//! A watch retains readiness sources without postponing EOF or EPIPE.
+use super::{event::Sources, *};
 use crate::{irq, schedule, time};
 use alloc::vec::Vec;
 
@@ -9,13 +9,9 @@ struct Item {
     fd: i32,
     events: u16,
     ready: u16,
-    watch: Option<Rc<RefCell<Pipe>>>,
 }
 impl Item {
-    fn refresh(&mut self, files: &Files, bit: u16, eof: bool) -> u16 {
-        if let Some(pipe) = self.watch.take() {
-            pipe.borrow_mut().unsubscribe(bit)
-        }
+    fn refresh(&self, files: &Files, sources: &mut Sources, eof: bool) -> u16 {
         if self.fd < 0 {
             return 0;
         }
@@ -25,24 +21,27 @@ impl Item {
         if slot.open.flags.path_only() {
             return 0x20;
         }
-        match &slot.open.object {
-            Object::Stream(0) if eof => 0x10,
-            Object::Stream(0) => self.events & 0x41,
-            Object::Stream(_) => self.events & 0x104,
-            Object::Node(_) if files.is_tty(&slot.open) => {
-                files.tty.as_ref().unwrap().events(self.events)
-            }
-            Object::Node(_) => self.events & 0x145,
-            Object::Pipe(end) => {
-                self.watch = Some(end.pipe.clone());
-                end.events(self.events)
-            }
-        }
+        sources.events(files, &slot.open, self.events, eof).0
     }
+}
+
+pub(super) fn mask(at: u64, len: u64) -> Result<Option<u64>, u32> {
+    if at == 0 {
+        return Ok(None);
+    }
+    if len != 8 {
+        return Err(22);
+    }
+    let mut bytes = [0; 8];
+    memory::read(at, &mut bytes)?;
+    Ok(Some(
+        u64::from_le_bytes(bytes) & !trames_kernel::signal::UNBLOCKABLE,
+    ))
 }
 
 pub(super) struct Poll {
     base: u64,
+    sources: Sources,
     items: Vec<Item>,
     deadline: Option<u64>,
     timeout: u64,
@@ -63,18 +62,9 @@ impl Poll {
                 time::deadline(trames_kernel::futex::Timeout::Relative(delay))?
             })
         };
-        let mask = if a[3] == 0 {
-            None
-        } else {
-            if a[4] != 8 {
-                return Err(22);
-            }
-            let mut bytes = [0; 8];
-            memory::read(a[3], &mut bytes)?;
-            Some(u64::from_le_bytes(bytes) & !trames_kernel::signal::UNBLOCKABLE)
-        };
+        let mask = mask(a[3], a[4])?;
         let count = a[1] as u32 as usize;
-        if count > 1024 {
+        if count > process::nofile() as usize {
             return Err(22);
         }
         let mut items = Vec::new();
@@ -86,11 +76,11 @@ impl Poll {
                 fd: i32::from_le_bytes(bytes[..4].try_into().unwrap()),
                 events: u16::from_le_bytes(bytes[4..6].try_into().unwrap()),
                 ready: 0,
-                watch: None,
             });
         }
         Ok(Self {
             base: a[0],
+            sources: Default::default(),
             items,
             deadline,
             timeout: a[2],
@@ -102,32 +92,16 @@ impl Poll {
         if let Some(mask) = self.mask.take() {
             self.saved = Some(process::poll_mask(mask))
         }
-        if let Some(tty) = &files.tty {
-            tty.unsubscribe(bit);
-        }
+        self.sources.clear(files, bit);
         let eof = memory::eof();
         let mut ready = 0;
         for item in &mut self.items {
-            item.ready = item.refresh(files, bit, eof);
+            item.ready = item.refresh(files, &mut self.sources, eof);
             ready += u64::from(item.ready != 0)
         }
         let interrupted = ready == 0 && process::interruptible();
         if ready == 0 && !interrupted && self.deadline.is_none_or(|at| irq::ticks() < at) {
-            let mut watched = false;
-            for item in &self.items {
-                if item.fd >= 0
-                    && files
-                        .slot(item.fd as u32)
-                        .is_ok_and(|slot| files.is_tty(&slot.open))
-                {
-                    files.tty.as_ref().unwrap().subscribe(bit);
-                    watched = true;
-                }
-                if let Some(pipe) = &item.watch {
-                    pipe.borrow_mut().subscribe(bit);
-                    watched = true;
-                }
-            }
+            let watched = self.sources.subscribe(files, bit);
             if let Some(at) = self.deadline {
                 schedule::alarm(at, None)
             } else if !watched && !schedule::family::has_children() {

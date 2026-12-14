@@ -56,6 +56,34 @@ impl Buffers {
         })
     }
 
+    pub fn peek(&self, mut out: &mut [u8]) -> Result<(), u32> {
+        if self.parts.is_empty() {
+            return memory::read(self.single.0, out);
+        }
+        for &(at, len) in &self.parts[self.current..] {
+            if out.is_empty() {
+                break;
+            }
+            let n = out.len().min(len);
+            memory::read(at, &mut out[..n])?;
+            out = &mut out[n..];
+        }
+        Ok(())
+    }
+    pub fn check_write(&self, mut count: usize) -> Result<(), u32> {
+        if self.parts.is_empty() {
+            return memory::check_store(self.single.0, count);
+        }
+        for &(at, len) in &self.parts[self.current..] {
+            if count == 0 {
+                break;
+            }
+            let n = count.min(len);
+            memory::check_store(at, n)?;
+            count -= n;
+        }
+        Ok(())
+    }
     // Copy exactly the requested prefix or leave the cursor at the
     // first fault. A caller must commit at most the successful prefix.
     pub fn copy(&mut self, write: bool, mut bytes: &mut [u8]) -> Result<(), u32> {

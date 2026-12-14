@@ -217,6 +217,12 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         222 | 215 | 226 | 233 => memory::mapping(number, args),
         214 => memory::brk(args[0]),
         17
+        | 19..=22
+        | 441
+        | 198..=212
+        | 242
+        | 243
+        | 269
         | 23..=25
         | 29
         | 45
@@ -239,6 +245,10 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         {
             match files::call(number, args) {
                 files::Outcome::Blocked => return Action::Park,
+                files::Outcome::Restart => {
+                    frame.pc -= 4;
+                    return Action::Deliver;
+                }
                 files::Outcome::Ready(result) => result,
                 files::Outcome::Submit => {
                     schedule::park_io(false);
@@ -284,11 +294,11 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
     }
     // A background terminal operation can itself raise SIGTTIN/TTOU
     // before parking. Leave the original arguments intact for retry.
-    if result == Err(4)
-        && matches!(number, 29 | 63..=66 | 71)
-        && exec::enabled()
-        && process::restart()
-    {
+    let io = matches!(
+        number,
+        29 | 63..=66 | 71 | 202 | 203 | 206 | 207 | 211 | 212 | 242 | 243 | 269
+    );
+    if result == Err(4) && number == 29 && exec::enabled() && process::restart() {
         frame.pc -= 4;
         return Action::Deliver;
     }
@@ -298,7 +308,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
     );
     if exec::enabled()
         && (matches!(number, 135 | 293)
-            || matches!(number,29 | 63..=66 | 71 | 73 | 129..=131 | 138 | 240)
+            || (io || matches!(number, 22 | 441 | 73 | 129..=131 | 138 | 240))
                 && process::interruptible())
     {
         Action::Deliver

@@ -20,12 +20,13 @@ const BLOCK: u64 = 2 << 20;
 const ENTRIES: usize = (SIZE / PAGE_SIZE) as usize;
 const TABLES: u64 = 20 << 20;
 const METADATA: u64 = 22 << 20;
+const POOLS: u64 = 24 << 20;
 const STACKS: u64 = 26 << 20;
 const STACK: u64 = 0x1d2000;
 pub const STACK_SIZE: usize = 0x1f0000 - STACK as usize;
 const _: () = assert!(
     TABLES + BANKS as u64 * ENTRIES as u64 * 8 <= METADATA
-        && METADATA + BANKS as u64 * size_of::<pages::Map>() as u64 <= STACKS
+        && METADATA + BANKS as u64 * size_of::<pages::Map>() as u64 <= POOLS
         && FIRST + BANKS as u64 * SIZE <= BASE
         && BASE + SIZE <= 1 << 30
 );
@@ -56,6 +57,7 @@ pub(super) fn init() {
         crate::arena::extend(
             (STACKS as usize + BANKS * STACK_SIZE).next_multiple_of(65536),
             28 << 20,
+            POOLS as usize..STACKS as usize,
         );
     }
 }
