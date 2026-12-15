@@ -22,6 +22,8 @@ SECTIONS {
     .arena arm_arena : { KEEP(*(.arena)) } :arena
     ASSERT(. <= arm_input, "guest allocator overlaps boot input")
     .bss arm_bss (NOLOAD) : { *(.bss .bss.*) } :zero
+    trames_boot_cpus = 2;
+    INCLUDE guest/common/locals.ld
     ASSERT(. <= arm_bss_end, "guest zero segment exceeds boot window")
     .text arm_text : { KEEP(*(.text.entry)) *(.text .text.*) } :text
     ASSERT(. <= arm_text_end, "guest text exceeds supervisor window")

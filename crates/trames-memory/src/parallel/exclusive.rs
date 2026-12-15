@@ -302,7 +302,7 @@ fn native_unwind_ends_private_borrows_and_keeps_dirty_and_monitor_effects() {
 
 #[test]
 fn raw_bulk_merges_real_mapping_runs_and_preserves_overlapping_moves() {
-    std::thread_local! { static LARGEST: core::cell::Cell<usize> = const { core::cell::Cell::new(0) }; }
+    trames_shared::thread_local! { static LARGEST: core::cell::Cell<usize> = const { core::cell::Cell::new(0) }; }
     unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) {
         LARGEST.with(|n| n.set(n.get().max(len)));
         // SAFETY: caller supplies live epoch-owned ranges and permits overlap.
@@ -670,7 +670,7 @@ fn lazy_anonymous_raw_runs_coalesce_without_a_native_code_requirement() {
         return;
     }
     use crate::NativeMemory;
-    std::thread_local! { static CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) }; }
+    trames_shared::thread_local! { static CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) }; }
     unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) {
         CALLS.with(|v| v.set(v.get() + 1));
         // SAFETY: validated disjoint private source/destination callback ranges.

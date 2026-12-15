@@ -42,8 +42,12 @@ methods against actual compiler output and final link inputs.
 
 Add mappings only for equivalent APIs. For runtime facilities, first supply the
 Hosted and freestanding implementations, then test both. Keep clocks in the
-shared time module. Locking, parking, TLS and resource ownership require a
-separate review. Use a clean checkout or inspect the current diff first.
+shared time module. The shared thread_local! macro preserves native TLS in
+Hosted builds. In a freestanding image each CPU owns one zeroed linker bank.
+An initializer can still allocate. Keep initializers used on secondary CPUs
+or in nonblocking sections allocation-free. Scopes must unwind before a task
+switch and be restored on the new slot. Review locking, parking and resource
+ownership separately. Use a clean checkout or inspect the current diff first.
 
 ```sh
 target/std-audit/debug/kernel-std --write >target/std-edits.txt

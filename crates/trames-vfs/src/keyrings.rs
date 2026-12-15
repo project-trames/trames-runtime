@@ -10,7 +10,7 @@ use trames_shared::prelude::*;
 // One mutation may unlink the last key while holding several graph
 // guards. Publish bytes immediately, but allow reentrant readiness callbacks
 // only after the outermost guard on this worker has been released.
-std::thread_local! {
+trames_shared::thread_local! {
     static DEPTH: core::cell::Cell<usize> = const {core::cell::Cell::new(0)};
     static PENDING: core::cell::RefCell<Vec<Arc<crate::Readiness>>> = const {core::cell::RefCell::new(Vec::new())};
 }

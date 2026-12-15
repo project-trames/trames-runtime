@@ -80,7 +80,7 @@ def build(target, features):
     args, directory = kernel_inputs(target, features)
     image = directory / 'trames-kernel-link'
     source = Path(__file__).parent / 'src' / 'main.rs'
-    subprocess.run([*args, source, '-o', image], check=True)
+    subprocess.run([*args, '-Clink-arg=-Ttests/abi/kernel-link/locals.ld', source, '-o', image], check=True)
     return image
 
 
@@ -103,6 +103,26 @@ def inspect_elf(image, arch):
         raise RuntimeError(f'entry point outside executable code in {image}')
 
 
+def inspect_locals(image, nm, cpus):
+    # Executable keys use linker-resident memory. Verify the exact NOBITS
+    # range including every replica, separately from any user ELF image.
+    output = subprocess.check_output([nm, str(image)], text=True)
+    symbols = {key: int(address, 16) for address, key in re.findall(
+        r'^([0-9a-fA-F]+) [Bb] __trames_local_(begin|next|end)$', output, re.M)}
+    start, second, end = (symbols[name] for name in ('begin', 'next', 'end'))
+    if start % 128 or second % 128 or second <= start or end - start != cpus * (second - start):
+        raise RuntimeError(f'invalid CPU-local alignment or stride in {image}')
+    data = image.read_bytes()
+    phoff = struct.unpack_from('<Q', data, 32)[0]
+    step, count = struct.unpack_from('<HH', data, 54)
+    for i in range(count):
+        kind, flags, _, base, _, file_bytes, size = struct.unpack_from(
+            '<IIQQQQQ', data, phoff + i * step)
+        if kind == 1 and flags == 6 and base + file_bytes <= start and end <= base + size:
+            return
+    raise RuntimeError(f'CPU-local storage must be zero-filled, writable and non-executable: {image}')
+
+
 def inspect_code(image, arch, *, guest=False, simd=False, avx=False):
     libdir = subprocess.check_output(['rustc', '--print', 'target-libdir'], text=True).strip()
     tools = Path(libdir).parent / 'bin'
@@ -111,6 +131,7 @@ def inspect_code(image, arch, *, guest=False, simd=False, avx=False):
     dump = tools / ('llvm-objdump' + suffix)
     if not nm.exists() or not dump.exists():
         raise RuntimeError('install rustup component llvm-tools-preview for instruction checks')
+    inspect_locals(image, nm, 2 if guest else 3)
     if subprocess.check_output([nm, '-u', image], text=True).strip():
         raise RuntimeError(f'unresolved symbols in {image}')
     listing = subprocess.check_output([dump, '-d', '--no-show-raw-insn', image], text=True)

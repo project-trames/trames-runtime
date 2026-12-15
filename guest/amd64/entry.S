@@ -543,7 +543,7 @@ default_mxcsr:
     .quad \irq, \emergency
     .zero 50
     .short 104 // no I/O bitmap within the TSS limit
-    .quad 1 // GS:[248] current task, initially slot zero / TID one
+    .balign 16 // keep the interrupt flags at GS:[256]
     .quad 0, 0 // reschedule pending, secondary fault code
     .balign 4096
 .Lidt\@:

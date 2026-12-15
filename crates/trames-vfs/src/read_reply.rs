@@ -8,7 +8,7 @@ use super::*;
 /// Owned-Vec consumers explicitly detach it and keep their original API cost.
 #[derive(Default)]
 pub struct ReadBuffer(Vec<u8>);
-std::thread_local! {
+trames_shared::thread_local! {
     static SCRATCH: core::cell::RefCell<Vec<u8>> = const { core::cell::RefCell::new(Vec::new()) };
 }
 fn reuse_buffers() -> bool {

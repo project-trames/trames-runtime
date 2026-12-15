@@ -14,6 +14,8 @@ SECTIONS {
     ASSERT(. < 0xbf000, "guest overlaps kernel stack guard")
     . = ALIGN(4096);
     .bss (NOLOAD) : { *(.bss .bss.*) } :zero
+    trames_boot_cpus = 2;
+    INCLUDE guest/common/locals.ld
     ASSERT(. <= 0xbf000, "guest zero segment exceeds boot window")
     /DISCARD/ : { *(.eh_frame*) *(.comment*) }
 }

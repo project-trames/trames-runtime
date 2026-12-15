@@ -113,14 +113,14 @@ fn report(cpu: usize, count: u64) {
 
 #[no_mangle]
 extern "C" fn start_cpu(cpu: usize) {
-    // Check the boundary between the TSS and the scheduler word before
+    // Check the TSS bitmap boundary and execution-local identity before
     // enabling interrupts or entering user mode on either processor.
     // SAFETY: kernel GS points to a resident CPU block.
-    let layout: u64;
+    let layout: u16;
     unsafe {
-        asm!("mov {}, gs:[246]", out(reg) layout, options(nostack, preserves_flags, readonly))
+        asm!("mov {:x}, gs:[246]", out(reg) layout, options(nostack, preserves_flags, readonly))
     }
-    assert!(layout == 104 | (1 << 16));
+    assert!(layout == 104 && schedule::key() == schedule::Key::INITIAL);
     let n = rounds();
     if n == 0 {
         assert!(cpu == 0);

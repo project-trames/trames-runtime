@@ -47,7 +47,7 @@ mod read_stats {
             );
         }
     }
-    std::thread_local! { static COUNTERS: Counters = Counters(core::array::from_fn(|_| Cell::new(0))); }
+    trames_shared::thread_local! { static COUNTERS: Counters = Counters(core::array::from_fn(|_| Cell::new(0))); }
     pub(super) fn note(slot: usize) {
         COUNTERS.with(|c| c.0[slot].set(c.0[slot].get() + 1));
     }

@@ -25,11 +25,19 @@ pub struct Key {
     pub tid: u32,
 }
 impl Key {
-    pub(super) const INITIAL: Self = Self { slot: 0, tid: 1 };
-    #[cfg(target_arch = "x86_64")]
-    pub(super) const fn bits(self) -> u64 {
-        ((self.slot as u64) << 32) | self.tid as u64
-    }
+    pub(crate) const INITIAL: Self = Self { slot: 0, tid: 1 };
+}
+
+// Installed only after claiming the task and restoring its register frame.
+// Each CPU keeps its own identity, even when a task moves to another CPU.
+trames_kernel::thread_local! {
+    static ACTIVE: core::cell::Cell<Key> = const { core::cell::Cell::new(Key::INITIAL) };
+}
+pub fn active() -> Key {
+    ACTIVE.get()
+}
+pub(super) fn activate(task: Key) {
+    ACTIVE.set(task);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

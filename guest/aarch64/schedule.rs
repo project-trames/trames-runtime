@@ -2,10 +2,7 @@
 //! Voluntary and timer-driven scheduling across two vCPUs. Returns to assembly separate dispatch
 //! from task transfer. No pointer into an EL1 frame survives that transfer.
 use super::{finish, finish_group, irq, memory, smp, Frame};
-use core::{
-    arch::asm,
-    cell::{Cell, RefCell},
-};
+use core::{arch::asm, cell::RefCell};
 use trames_execution::{Aarch64Abi, CloneRegisters, SyscallEntry, ThreadAddresses};
 use trames_kernel::sync::guest::SpinLock;
 use trames_kernel::{
@@ -24,17 +21,9 @@ pub use registration::{release_robust, robust, target};
 #[path = "../common/queue.rs"]
 mod queue;
 mod slots;
-use queue::{Departure, Key, Queue, Saved, State};
+use queue::{active, Departure, Key, Queue, Saved, State};
 use slots::BOOT;
 pub(crate) use slots::{Slots, TaskSet};
-
-struct Active(Cell<Key>);
-// SAFETY: indexed by immutable TPIDR_EL1. IRQs remain masked.
-unsafe impl Sync for Active {}
-static ACTIVE: [Active; 2] = [const { Active(Cell::new(Key::INITIAL)) }; 2];
-fn active() -> Key {
-    ACTIVE[smp::cpu()].0.get()
-}
 
 #[derive(Clone, Copy)]
 struct Alarm {
@@ -1094,7 +1083,7 @@ fn restore_task(
     }
     // SAFETY: this CPU owns the return frame. Peer entry hands us an
     // uninitialized buffer, so do not form a reference before this store.
-    ACTIVE[smp::cpu()].0.set(task);
+    queue::activate(task);
     if super::exec::enabled() {
         let bank = slot.bank;
         let remaining = slot.remaining.take();

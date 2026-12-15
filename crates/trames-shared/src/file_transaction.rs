@@ -19,7 +19,7 @@ enum Binding {
     Owner(Arc<FileTransaction>, u64),
     Writeback,
 }
-std::thread_local! { static CURRENT: RefCell<Option<Binding>> = const { RefCell::new(None) }; }
+crate::thread_local! { static CURRENT: RefCell<Option<Binding>> = const { RefCell::new(None) }; }
 pub struct FileTransactionLease {
     resource: Arc<FileTransaction>,
     owner: u64,

@@ -32,7 +32,7 @@ impl Binding {
         }
     }
 }
-std::thread_local! { static CURRENT: RefCell<Option<Binding>> = const { RefCell::new(None) }; }
+trames_shared::thread_local! { static CURRENT: RefCell<Option<Binding>> = const { RefCell::new(None) }; }
 
 #[derive(Clone, Default)]
 pub(crate) struct Context(Option<Arc<Group>>);

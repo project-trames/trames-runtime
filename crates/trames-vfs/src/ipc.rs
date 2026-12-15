@@ -20,7 +20,7 @@ pub use shared_rights::SharedRights;
 
 #[derive(Clone, Default)]
 pub struct LocalRights(pub(super) Vec<OpenHandle>);
-std::thread_local! {
+trames_shared::thread_local! {
     // Releasing a queued socket may release another queue. Drain ownership
     // iteratively so an acyclic FD chain cannot exhaust the host thread stack.
     static RIGHTS_DROP: RefCell<Option<Vec<OpenHandle>>> = const { RefCell::new(None) };

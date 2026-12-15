@@ -58,7 +58,7 @@ pub(crate) struct Link {
     receiver: NodeKey,
     id: u64,
 }
-std::thread_local! {
+trames_shared::thread_local! {
     static DROP: RefCell<Option<Vec<SharedRights>>> = const { RefCell::new(None) };
 }
 fn release(rights: SharedRights) {

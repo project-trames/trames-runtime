@@ -43,7 +43,7 @@ pub(super) struct Pending {
 struct Frame {
     pending: Option<Pending>,
 }
-std::thread_local! { static CURRENT: RefCell<Option<Frame>> = const { RefCell::new(None) }; }
+trames_shared::thread_local! { static CURRENT: RefCell<Option<Frame>> = const { RefCell::new(None) }; }
 pub(super) struct Scope {
     previous: Option<Frame>,
     _thread: PhantomData<Rc<()>>,

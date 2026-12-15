@@ -535,7 +535,7 @@ pub struct CgroupMemoryTarget {
     high_pages: AtomicUsize,
 }
 
-std::thread_local! {
+trames_shared::thread_local! {
     static SOURCE: RefCell<Option<Binding>> = const { RefCell::new(None) };
 }
 #[derive(Clone)]

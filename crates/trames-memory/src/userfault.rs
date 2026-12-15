@@ -8,7 +8,7 @@ use std::sync::Mutex;
 #[cfg(test)]
 mod tests;
 
-std::thread_local! {
+trames_shared::thread_local! {
     static USER: Cell<bool> = const { Cell::new(false) };
     static RESOLVING: Cell<bool> = const { Cell::new(false) };
 }

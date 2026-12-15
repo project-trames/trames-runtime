@@ -111,7 +111,9 @@ struct Scan<'a> {
 
 fn destination(kind: &'static str, shared: Option<&'static str>) -> &'static str {
     match kind {
-        "clock" | "io-error" | "io-stream" | "hash" | "diagnostic-line" => shared.unwrap_or("std"),
+        "clock" | "io-error" | "io-stream" | "hash" | "diagnostic-line" | "tls" => {
+            shared.unwrap_or("std")
+        }
         "core" | "alloc" => kind,
         _ => "std",
     }
@@ -340,6 +342,7 @@ fn main() {
         let source = fs::read_to_string(file).unwrap();
         let shared = if file.ends_with("trames-shared/src/time.rs")
             || file.ends_with("trames-shared/src/diagnostics.rs")
+            || file.ends_with("trames-shared/src/local.rs")
             || file.ends_with("trames-shared/src/io.rs")
             || file.ends_with("trames-shared/src/hash.rs")
             || file.ends_with("trames-shared/src/collections.rs")
@@ -496,6 +499,20 @@ fn f() -> std::io::Result<()> { eprintln!("test"); std::println!(); Ok(()) }"#;
             .map(|e| audit.test_ranges.iter().any(|r| r.contains(&e.0)))
             .collect();
         assert_eq!(flags, [true, false, true, false]);
+    }
+    #[test]
+    fn execution_local_declarations_keep_initializers_and_host_adapter() {
+        let input = "std::thread_local! { static USER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }";
+        let out = scan(input, Some("trames_shared")).rewritten();
+        assert_eq!(
+            out,
+            input
+                .replace("std::thread_local", "trames_shared::thread_local")
+                .replace("std::cell", "core::cell")
+        );
+        assert_eq!(scan(&out, Some("trames_shared")).rewritten(), out);
+        let adapter = "pub use std::thread_local;";
+        assert_eq!(scan(adapter, None).rewritten(), adapter);
     }
     #[test]
     fn local_clock_and_implicit_dependencies() {

@@ -11,7 +11,7 @@ struct Entry {
     key: Vec<u8>,
     node: Option<alloc::sync::Weak<Inode>>,
 }
-std::thread_local! {
+trames_shared::thread_local! {
     static CACHE: RefCell<Vec<Option<Entry>>> = RefCell::new((0..SLOTS).map(|_| None).collect());
 }
 pub(super) struct Index {

@@ -33,6 +33,11 @@ mod window;
 // EL1 device aliases live above the entire dynamic user window.
 const ENDPOINT: u64 = 512 << 20;
 static PREEMPT: Preemption = Preemption::new();
+// The same privileged CPU identity as scheduler and preemption state.
+#[unsafe(no_mangle)]
+pub fn trames_guest_cpu() -> usize {
+    smp::cpu()
+}
 fn boot_cpu() -> bool {
     smp::cpu() == 0
 }

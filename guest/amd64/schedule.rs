@@ -46,8 +46,8 @@ struct Slot {
 
 #[path = "../common/queue.rs"]
 mod queue;
+pub use queue::{active as key, Key, TASKS};
 use queue::{Departure, Queue, Saved, State};
-pub use queue::{Key, TASKS};
 
 struct LocalSlot(RefCell<Slot>);
 // SAFETY: the boot CPU owns each slot until publication under REQUEST.
@@ -78,16 +78,6 @@ fn save(task: Key, registers: Context, _image: *const MaybeUninit<FpImage>) -> S
     }
     slot.registers = Some(registers);
     Saved(task)
-}
-
-pub fn key() -> Key {
-    let bits: u64;
-    // SAFETY: this CPU owns the task word following its TSS.
-    unsafe { asm!("mov {}, gs:[248]", out(reg) bits, options(nostack, preserves_flags, readonly)) }
-    Key {
-        slot: (bits >> 32) as usize,
-        tid: bits as u32,
-    }
 }
 
 // Called after the original object has selected the exact operation ticket.
@@ -482,7 +472,6 @@ fn restore(
         }
     }
     *frame = next.frame;
-    // SAFETY: interrupts masked, the slot now belongs to this CPU.
-    unsafe { asm!("mov gs:[248], {}", in(reg) chosen.bits(), options(nostack, preserves_flags)) }
+    queue::activate(chosen);
     next.pending_call
 }

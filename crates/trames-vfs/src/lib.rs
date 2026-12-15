@@ -630,7 +630,7 @@ struct Node {
     xattrs: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 #[cfg(test)]
-std::thread_local! {static PATH_SEARCHES: Cell<usize> = const { Cell::new(0) };}
+trames_shared::thread_local! {static PATH_SEARCHES: Cell<usize> = const { Cell::new(0) };}
 impl Node {
     fn stat_device(&self, mount: Option<&OpenMount>) -> u64 {
         mount

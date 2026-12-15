@@ -13,7 +13,7 @@ type Parent = (alloc::sync::Weak<LiveEpoll>, (u32, u64));
 use trames_kernel_files::epoll::Scan;
 pub(super) use trames_kernel_files::epoll::{validate, EXCLUSIVE};
 
-std::thread_local! { static WALK: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) }; }
+trames_shared::thread_local! { static WALK: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) }; }
 /// Concurrent DEL/reverse-ADD may overlap a retired immutable snapshot. Bound
 /// that mixed-generation traversal without a global read lock or guest errno.
 pub(super) struct Traversal;

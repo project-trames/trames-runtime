@@ -17,6 +17,11 @@ extern crate alloc;
 mod anonymous;
 #[path = "../common/arena.rs"]
 mod arena;
+// The same privileged CPU identity as scheduler and preemption state.
+#[unsafe(no_mangle)]
+pub fn trames_guest_cpu() -> usize {
+    usize::from(smp::secondary())
+}
 fn boot_cpu() -> bool {
     !smp::secondary()
 }
