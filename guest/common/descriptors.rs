@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Descriptor ownership is independent of the address space. Each live
 //! task names one table. During a switch only the selected index changes.
-use super::{Files, Slot, Table};
+use super::{process, Files, Slot, Table};
 use crate::schedule::slot;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -99,6 +99,11 @@ impl Tables {
 }
 
 impl Files {
+    pub(super) fn install_slot(&mut self, slot: Slot) -> Result<u64, u32> {
+        let fd = self.table.available(0, process::nofile()).ok_or(24u32)?;
+        self.table.insert(fd, slot);
+        Ok(fd.into())
+    }
     pub(super) fn close(&mut self, fd: u32) -> Result<u64, u32> {
         let old = self.table.remove(&fd).ok_or(9u32)?;
         self.closed(old);

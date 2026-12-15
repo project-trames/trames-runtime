@@ -303,17 +303,9 @@ pub(crate) fn retained(
             }
             .map(scalar)
         }
-        45 => {
-            if s.op_flags() & !(trames_vfs::O_CLOEXEC | trames_vfs::O_NONBLOCK) != 0
-                || s.address() != 0
-                || s.offset() > u32::MAX as u64
-            {
-                Err(Errno(22))
-            } else {
-                vfs.socket(s.fd() as u32, s.offset() as u32 | s.op_flags(), s.length())
-                    .map(|fd| (fd as i32, true))
-            }
-        }
+        45 => vfs
+            .socket(s.fd() as u32, s.offset() as u32 | s.op_flags(), s.length())
+            .map(|fd| (fd as i32, true)),
         _ => Err(Errno(22)),
     }
 }

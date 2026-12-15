@@ -6,20 +6,28 @@ use alloc::vec::Vec;
 pub const MAX_IOV: u64 = 1024;
 pub const MAX_RW_COUNT: usize = 0x7ffff000;
 
-#[derive(Default)]
-pub struct Input16 {
-    bytes: [u8; 16],
+pub type Input16 = Input<16>;
+pub struct Input<const N: usize> {
+    bytes: [u8; N],
     done: usize,
 }
-impl Input16 {
+impl<const N: usize> Default for Input<N> {
+    fn default() -> Self {
+        Self {
+            bytes: [0; N],
+            done: 0,
+        }
+    }
+}
+impl<const N: usize> Input<N> {
     pub fn read<E: From<Errno>>(
         &mut self,
         base: u64,
         mut copy: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
-    ) -> Result<[u8; 16], E> {
-        while self.done < 16 {
+    ) -> Result<[u8; N], E> {
+        while self.done < N {
             let at = base.checked_add(self.done as u64).ok_or(Errno(14))?;
-            let end = (self.done + 4096 - (at as usize & 4095)).min(16);
+            let end = (self.done + 4096 - (at as usize & 4095)).min(N);
             copy(at, &mut self.bytes[self.done..end])?;
             self.done = end;
         }

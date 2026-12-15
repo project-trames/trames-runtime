@@ -582,7 +582,7 @@ pub(crate) fn import_request(
     let needs_base = request
         .how
         .map_or(!absolute, |how| how.resolve().needs_base(absolute));
-    if takes_file && s.flags() & 1 != 0 && s.opcode() != 14 && state.defer_file() {
+    if s.defer_fixed(state.defer_file()) {
         request.deferred_file = true;
     } else if takes_file || path_op && s.fd() != -100 && needs_base {
         let file = if s.flags() & 1 != 0 || s.opcode() == 14 && s.op_flags() & 8 != 0 {

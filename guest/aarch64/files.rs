@@ -50,6 +50,7 @@ type ResultCode = Result<u64, u32>;
 
 mod control;
 mod copy;
+#[path = "../common/descriptors.rs"]
 mod descriptors;
 mod fdinfo;
 pub(crate) mod sysctl;
@@ -69,6 +70,7 @@ mod mount;
 mod mount_fd;
 mod namespace;
 pub mod pidfd;
+#[path = "../common/pipe.rs"]
 mod pipe;
 pub(crate) use pipe::KeySink;
 mod poll;

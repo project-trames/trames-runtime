@@ -4,6 +4,7 @@
 use super::*;
 use alloc::{boxed::Box, sync::Arc};
 mod bytes;
+mod direct;
 mod execution;
 #[cfg(ring_probe)]
 mod fixture;

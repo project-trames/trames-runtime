@@ -422,7 +422,8 @@ impl Files {
                 .clone();
             put(meta, file.into());
             assert_eq!(self.fixture_register(fd, 2, meta, 1), Ok(0));
-            sq(2, 5 | (5 << 8), 0, 8, base + 1, 7, 0);
+            // Both independent fixed sources retain the accepted description.
+            sq(2, 5 | (1 << 8), 0, 8, base + 1, 7, 0);
             sq(3, 4 | (1 << 8), 0, 8, base, 7, 0);
             sq(4, 4, file, 0, base + 1, 8, 0);
             let mut entered = begin(self, 3, 0);
@@ -502,6 +503,18 @@ impl Files {
             cq(16, 117, 8, 0);
             cq(17, 116, 8, 0);
             assert_eq!(get(out), 17);
+            assert!(self.ring_work.is_empty());
+            // A linked source is looked up after its predecessor, even
+            // when unregister races the gap between submission and issue.
+            put(meta, file.into());
+            assert_eq!(self.fixture_register(fd, 2, meta, 1), Ok(0));
+            sq(18, 4 << 8, 0, 0, 0, 0, 0);
+            sq(19, 54 | (1 << 8), 0, 0, 0, 0, 0);
+            let mut entered = begin(self, 2, 0);
+            assert_eq!(self.fixture_register(fd, 3, 0, 0), Ok(0));
+            assert!(matches!(entered.run(self), Progress::Ready(Ok(2))));
+            cq(18, 118, 0, 0);
+            cq(19, 119, -9, 0);
             assert!(self.ring_work.is_empty());
             for n in [file, a, b, fd] {
                 self.close(n).unwrap();

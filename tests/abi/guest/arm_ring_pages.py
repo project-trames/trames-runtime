@@ -25,7 +25,7 @@ def main():
             if result[4]:
                 raise ValueError(f'nonlocal {result}')
             print(image, *result, flush=True)
-            for extra in (['write'], ['read', 'cold']):
+            for extra in (['write'], ['pairs', 'cold', 'copy'], ['read', 'cold']):
                 ram = bundle(image, archive, ['/bin/probe', *extra], b'')
                 result = run(args.runner, folder / 'image', ram, b'', 0x4d350000,
                              (folder / 'disk', '1048576'), '--store')

@@ -281,7 +281,7 @@ impl Files {
         Ok(Opened::Fd(n))
     }
 
-    pub(super) fn pipe(&mut self, at: u64, flags: u32) -> ResultCode {
+    pub(super) fn make_pipe(&mut self, flags: u32) -> Result<[Slot; 2], u32> {
         validate_flags(flags).map_err(|e| e.0)?;
         crate::files::sysctl::admit(2)?;
         let user = self.pipe_users.get(process::ids()[0]);
@@ -291,27 +291,48 @@ impl Files {
             data.enable_notifications();
         }
         let flags = flags & !watch::FLAG;
-        let ticket = self.table.reserve::<2>(process::nofile())?;
         let pipe = Pipe {
             data,
             attributes: metadata::Local::new(0o10600),
             ..Pipe::default()
         };
-        let [r, w] = ticket.numbers();
-        let pair = (r as u64) | ((w as u64) << 32);
-        let result = memory::store(at, &pair.to_le_bytes());
-        if let Err(e) = result {
-            self.table.cancel(ticket);
-            return Err(e);
-        }
         let pipe = Rc::new(RefCell::new(pipe));
         let id = self.next_pipe;
         self.next_pipe += 1;
-        let ends = [
+        Ok([
             End::slot(pipe.clone(), id, flags & !O_DIRECT),
             End::slot(pipe, id, flags | 1),
-        ];
-        self.table.publish(ticket, ends);
+        ])
+    }
+    pub(super) fn prepare_pipe(&mut self, flags: u32) -> Result<Pair, u32> {
+        let ends = self.make_pipe(flags)?;
+        let ticket = self.table.reserve::<2>(process::nofile())?;
+        Ok(Pair { ends, ticket })
+    }
+    pub(super) fn pipe(&mut self, at: u64, flags: u32) -> ResultCode {
+        self.prepare_pipe(flags)?.publish(self, at)
+    }
+}
+
+/// The issuing table owns the reservation. The ends remain private until
+/// both numbers have been copied out. A parked issuer may be torn down
+/// while another task's descriptor table is selected.
+pub(super) struct Pair {
+    ends: [Slot; 2],
+    ticket: Reservation<2>,
+}
+impl Pair {
+    pub(super) fn cancel(self, files: &mut Files, task: usize) {
+        files.table.issuing(task).cancel(self.ticket);
+    }
+    pub(super) fn publish(self, files: &mut Files, at: u64) -> ResultCode {
+        let [r, w] = self.ticket.numbers();
+        let pair = u64::from(r) | (u64::from(w) << 32);
+        if let Err(e) = memory::store(at, &pair.to_le_bytes()) {
+            files.table.cancel(self.ticket);
+            return Err(e);
+        }
+        files.table.publish(self.ticket, self.ends);
         Ok(0)
     }
 }

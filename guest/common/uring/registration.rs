@@ -124,11 +124,7 @@ impl Source for Original<'_> {
         Ok(bytes)
     }
     fn file(&mut self, fd: u32) -> Import<Self::File> {
-        let open = &self.files.slot(fd).map_err(Errno)?.open;
-        if matches!(open.object, Object::Ring(_)) || open.flags.path_only() {
-            return Err(Errno(9).into());
-        }
-        Ok(open.clone())
+        self.files.ring_file(fd).map_err(Into::into)
     }
     fn pin(&mut self, base: u64, len: u64) -> Import<Self::Buffer> {
         if self.pin.is_none() {

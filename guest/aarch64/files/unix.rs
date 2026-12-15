@@ -316,45 +316,62 @@ impl Description {
 }
 
 impl Files {
-    pub(super) fn socket_create(&mut self, n: u32, a: [u64; 6]) -> ResultCode {
-        let family = a[0] as u32;
+    fn prepare_socket(
+        &mut self,
+        family: u32,
+        raw: u32,
+        protocol: u32,
+        pair: bool,
+    ) -> Result<(Rc<Socket>, u32), u32> {
         if !matches!(family, 1 | 2 | 10 | 16) {
             return Err(97);
         }
-        let raw = a[1] as u32;
         let kind = raw & 15;
         let status = flags(raw & !15)?;
         if matches!(family, 2 | 10) {
-            if kind != 1 || !matches!(a[2] as u32, 0 | 6) {
+            if kind != 1 || !matches!(protocol, 0 | 6) {
                 return Err(93);
             }
-            if n == 199 {
+            if pair {
                 return Err(95);
             }
         } else if family == 16 {
             if !matches!(kind, 2 | 3) {
                 return Err(94);
             }
-            if !matches!(a[2] as u32, 0 | 15) {
+            if !matches!(protocol, 0 | 15) {
                 return Err(93);
             }
-            if n == 199 {
+            if pair {
                 return Err(95);
             }
         } else if !matches!(kind, 1 | 2 | 5) {
             return Err(94);
         }
-        if family == 1 && a[2] as u32 > 1 {
+        if family == 1 && protocol > 1 {
             return Err(93);
         }
-        crate::files::sysctl::admit(if n == 198 { 1 } else { 2 })?;
-        let first = self.unix.allocate(kind, family, a[2] as u32)?;
+        crate::files::sysctl::admit(if pair { 2 } else { 1 })?;
+        let first = self.unix.allocate(kind, family, protocol)?;
+        Ok((first, status))
+    }
+    pub(super) fn socket_slot(
+        &mut self,
+        family: u32,
+        raw: u32,
+        protocol: u32,
+    ) -> Result<Slot, u32> {
+        let (socket, status) = self.prepare_socket(family, raw, protocol, false)?;
+        Ok(Slot::new(Object::Socket(socket), status))
+    }
+    pub(super) fn socket_create(&mut self, n: u32, a: [u64; 6]) -> ResultCode {
+        let (family, raw, protocol) = (a[0] as u32, a[1] as u32, a[2] as u32);
         if n == 198 {
-            let fd = self.table.available(0, process::nofile()).ok_or(24u32)?;
-            self.table
-                .insert(fd, Slot::new(Object::Socket(first), status));
-            return Ok(fd.into());
+            let slot = self.socket_slot(family, raw, protocol)?;
+            return self.install_slot(slot);
         }
+        let (first, status) = self.prepare_socket(family, raw, protocol, true)?;
+        let kind = raw & 15;
         let second = self.unix.allocate(kind, 1, 0)?;
         let ticket = self.table.reserve::<2>(process::nofile())?;
         let [r, w] = ticket.numbers();

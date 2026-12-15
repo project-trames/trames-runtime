@@ -2,13 +2,19 @@
 //! Direct descriptors use zero-based slots. Only the SQE file_index field
 //! encodes explicit destinations as index + 1. An update offset never does.
 use super::{
-    resources::{Slot, Table, Tag},
+    resources::{Failure, Import, Slot, Table, Tag},
     Errno, Queue, Result, UringSqe,
 };
 use alloc::{sync::Arc, vec::Vec};
 use core::ops::Range;
 pub const ALLOC: u32 = u32::MAX;
 impl UringSqe {
+    pub fn defer_fixed(&self, defer: bool) -> bool {
+        defer && self.flags() & 1 != 0 && self.opcode() != 14 && self.takes_file()
+    }
+    pub fn descriptor_op(&self) -> bool {
+        matches!(self.opcode(), 19 | 20 | 45 | 54 | 62)
+    }
     pub fn changes_files(&self) -> bool {
         self.opcode() == 20
             || (self.file_index() != 0 && matches!(self.opcode(), 13 | 18 | 19 | 28 | 45 | 62))
@@ -38,7 +44,12 @@ impl UringSqe {
                 (dest != 0 && self.fd() != 0) || self.op_flags() & !1 != 0
             }
             20 => fixed || self.length() == 0 || self.op_flags() != 0,
-            45 if dest != 0 => (self.offset() as u32 | self.op_flags()) & 0x80000 != 0,
+            45 => {
+                self.address() != 0
+                    || self.offset() > u32::MAX as u64
+                    || self.op_flags() & !(0x80000 | 0x800) != 0
+                    || dest != 0 && (self.offset() as u32 | self.op_flags()) & 0x80000 != 0
+            }
             62 => {
                 self.fd() != 0
                     || self.offset() != 0
@@ -182,6 +193,10 @@ impl<T> Files<'_, T> {
         }
         Ok(index)
     }
+    pub fn create(&mut self, dest: u32, file: T) -> Result<i32> {
+        let index = self.install(dest, file, None)?;
+        Ok(if dest == ALLOC { index as i32 } else { 0 })
+    }
     pub fn close(&mut self, index: u32) -> Result<()> {
         let table = self.table.as_mut().ok_or(Errno(6))?;
         if index >= table.size {
@@ -206,5 +221,162 @@ impl<T> Files<'_, T> {
             self.install(index + 1, file, None)?;
         }
         Ok(())
+    }
+}
+
+/// Only transact may borrow ring state. In particular, importing a descriptor
+/// and faulting in either half of a split user word must run outside it.
+pub trait Access {
+    type File;
+    fn transact<R>(&mut self, f: impl FnOnce(&mut Files<'_, Self::File>) -> Result<R>)
+        -> Result<R>;
+    fn file(&mut self, fd: u32) -> Result<Self::File>;
+    fn pipe(&mut self, flags: u32) -> Result<[Self::File; 2]>;
+    fn read(&mut self, at: u64, bytes: &mut [u8]) -> Import<()>;
+    fn write(&mut self, at: u64, bytes: &[u8]) -> Import<()>;
+}
+
+// A single automatic update returns one index, PIPE returns two. Neither
+// operation owns the destination slot after the last byte is delivered.
+#[derive(Default)]
+struct Publication {
+    token: Delivery,
+    slots: [u32; 2],
+    count: usize,
+    copied: usize,
+}
+impl Publication {
+    fn rollback<T>(&self, files: &mut Files<'_, T>) {
+        if let Some(table) = files.table {
+            for &index in &self.slots[..self.count] {
+                files
+                    .retired
+                    .extend(table.rollback(index, &self.token, files.queue));
+            }
+        }
+    }
+    fn copy(&mut self, access: &mut impl Access, base: u64) -> Import<()> {
+        let mut bytes = [0; 8];
+        for (dst, index) in bytes.chunks_exact_mut(4).zip(self.slots) {
+            dst.copy_from_slice(&index.to_le_bytes());
+        }
+        while self.copied < self.count * 4 {
+            let at = base.checked_add(self.copied as u64).ok_or(Errno(14))?;
+            let end = (self.copied + 4096 - (at as usize & 4095)).min(self.count * 4);
+            access.write(at, &bytes[self.copied..end])?;
+            self.copied = end;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct Operation {
+    done: u32,
+    input: crate::iovec::Input<4>,
+    pending: Option<Publication>,
+}
+impl Operation {
+    pub fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub fn rollback<T>(&mut self, files: &mut Files<'_, T>) {
+        if let Some(output) = self.pending.take() {
+            output.rollback(files)
+        }
+    }
+    fn publish<A: Access, const N: usize>(
+        &mut self,
+        access: &mut A,
+        dest: u32,
+        values: [A::File; N],
+    ) -> Result<()> {
+        let mut output = Publication::default();
+        let mut values = values.into_iter();
+        access.transact(|files| {
+            for file in values.by_ref() {
+                let encoded = if dest == ALLOC {
+                    ALLOC
+                } else {
+                    dest + output.count as u32
+                };
+                match files.install(encoded, file, Some(&output.token)) {
+                    Ok(index) => {
+                        output.slots[output.count] = index;
+                        output.count += 1;
+                    }
+                    Err(e) => {
+                        output.rollback(files);
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        self.pending = Some(output);
+        Ok(())
+    }
+    fn progress(&mut self, access: &mut impl Access, s: &UringSqe) -> Import<i32> {
+        if s.opcode() == 62 {
+            if self.pending.is_none() {
+                let pair = access.pipe(s.op_flags())?;
+                self.publish(access, s.file_index(), pair)?;
+            }
+            self.pending.as_mut().unwrap().copy(access, s.address())?;
+            self.pending = None;
+            return Ok(0);
+        }
+        let offset = s.offset() as u32;
+        if self.done == 0 && self.pending.is_none() {
+            access.transact(|files| update_bounds(files.table, offset, s.length()))?;
+        }
+        while self.done < s.length() {
+            let at = s
+                .address()
+                .checked_add(4 * u64::from(self.done))
+                .ok_or(Errno(14))?;
+            if self.pending.is_none() {
+                let fd = u32::from_le_bytes(self.input.read(at, |p, b| access.read(p, b))?);
+                self.input = Default::default();
+                if offset == ALLOC {
+                    let file = access.file(fd)?;
+                    self.publish(access, ALLOC, [file])?;
+                } else if fd != u32::MAX - 1 {
+                    let file = (fd != u32::MAX).then(|| access.file(fd)).transpose();
+                    access.transact(|files| files.update(offset + self.done, file))?;
+                }
+            }
+            if let Some(output) = &mut self.pending {
+                output.copy(access, at)?;
+                self.pending = None;
+            }
+            self.done += 1;
+        }
+        Ok(self.done as i32)
+    }
+    /// Retry keeps the exact output and input cursors. A terminal fault
+    /// undoes only the undelivered indices and preserves the completed prefix.
+    pub fn drive(
+        &mut self,
+        access: &mut impl Access,
+        s: &UringSqe,
+        fault: Option<Errno>,
+    ) -> Import<i32> {
+        let result = match fault {
+            Some(e) => Err(Failure::Error(e)),
+            None => self.progress(access, s),
+        };
+        if let Err(Failure::Error(_)) = result {
+            if self.pending() {
+                access.transact(|files| {
+                    self.rollback(files);
+                    Ok(())
+                })?;
+            }
+            if self.done != 0 {
+                return Ok(self.done as i32);
+            }
+        }
+        result
     }
 }

@@ -489,3 +489,137 @@ fn file_control_preserves_width_and_separates_prep_from_issue() {
     }
     assert_eq!(sync_range(0, 1, 8), Err(Errno(22)));
 }
+
+mod direct_replay {
+    use super::{
+        direct::*,
+        resources::{Failure, Import, Table},
+        *,
+    };
+
+    struct Fixture {
+        table: Option<Table<u32>>,
+        queue: Queue,
+        bytes: [u8; 8],
+        read_wait: bool,
+        write_wait: bool,
+        pipes: usize,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            Self {
+                table: Some(Table {
+                    size: 2,
+                    allocation: Allocation::new(2),
+                    slots: Default::default(),
+                }),
+                queue: Queue::default(),
+                bytes: [0; 8],
+                read_wait: true,
+                write_wait: true,
+                pipes: 0,
+            }
+        }
+        fn sqe(op: u8, at: u64) -> UringSqe {
+            let mut s = UringSqe([0; 64]);
+            s.0[0] = op;
+            s.0[16..24].copy_from_slice(&at.to_le_bytes());
+            if op == 20 {
+                s.0[8..12].copy_from_slice(&ALLOC.to_le_bytes());
+                s.0[24] = 1;
+            } else {
+                s.0[44..48].copy_from_slice(&ALLOC.to_le_bytes());
+            }
+            s
+        }
+    }
+    impl Access for Fixture {
+        type File = u32;
+        fn transact<R>(&mut self, f: impl FnOnce(&mut Files<'_, u32>) -> Result<R>) -> Result<R> {
+            f(&mut Files {
+                table: &mut self.table,
+                queue: &mut self.queue,
+                retired: &mut Vec::new(),
+            })
+        }
+        fn file(&mut self, fd: u32) -> Result<u32> {
+            Ok(fd)
+        }
+        fn pipe(&mut self, _: u32) -> Result<[u32; 2]> {
+            self.pipes += 1;
+            Ok([7, 9])
+        }
+        fn read(&mut self, at: u64, out: &mut [u8]) -> Import<()> {
+            if at == 4096 && core::mem::take(&mut self.read_wait) {
+                return Err(Failure::Retry);
+            }
+            let start = at as usize - 4092;
+            out.copy_from_slice(&self.bytes[start..start + out.len()]);
+            Ok(())
+        }
+        fn write(&mut self, at: u64, input: &[u8]) -> Import<()> {
+            if at == 4096 && core::mem::take(&mut self.write_wait) {
+                return Err(Failure::Retry);
+            }
+            let start = at as usize - 4092;
+            self.bytes[start..start + input.len()].copy_from_slice(input);
+            Ok(())
+        }
+    }
+    #[test]
+    fn auto_update_resumes_unaligned_input_and_output_without_replay() {
+        let mut f = Fixture::new();
+        let mut op = Operation::default();
+        let s = Fixture::sqe(20, 4094);
+        f.bytes[2..6].copy_from_slice(&123456u32.to_le_bytes());
+        assert!(matches!(op.drive(&mut f, &s, None), Err(Failure::Retry)));
+        f.bytes[2..4].fill(255);
+        assert!(matches!(op.drive(&mut f, &s, None), Err(Failure::Retry)));
+        assert_eq!(&f.bytes[2..4], &[0, 0]);
+        f.bytes[2..4].fill(42);
+        assert!(matches!(op.drive(&mut f, &s, None), Ok(1)));
+        assert_eq!(&f.bytes[2..6], &[42, 42, 0, 0]);
+        assert_eq!(
+            f.table.unwrap().values().copied().collect::<Vec<_>>(),
+            [123456]
+        );
+    }
+    #[test]
+    fn failure_or_cancellation_preserves_an_identical_reinstallation() {
+        for cancel in [false, true] {
+            let mut f = Fixture::new();
+            let mut op = Operation::default();
+            let s = Fixture::sqe(62, 4092);
+            assert!(matches!(op.drive(&mut f, &s, None), Err(Failure::Retry)));
+            assert_eq!(f.transact(|t| t.create(1, 7)), Ok(0));
+            if cancel {
+                f.transact(|t| {
+                    op.rollback(t);
+                    Ok(())
+                })
+                .unwrap();
+            } else {
+                assert!(matches!(
+                    op.drive(&mut f, &s, Some(Errno(14))),
+                    Err(Failure::Error(Errno(14)))
+                ));
+            }
+            assert!(!op.pending());
+            let table = f.table.unwrap();
+            assert_eq!(table.get(0), Some(&7));
+            assert_eq!(table.get(1), None);
+            assert_eq!(f.pipes, 1);
+        }
+    }
+    #[test]
+    fn split_pipe_delivery_never_recreates_the_pair() {
+        let mut f = Fixture::new();
+        let mut op = Operation::default();
+        let s = Fixture::sqe(62, 4092);
+        assert!(matches!(op.drive(&mut f, &s, None), Err(Failure::Retry)));
+        f.bytes[..4].fill(1);
+        assert!(matches!(op.drive(&mut f, &s, None), Ok(0)));
+        assert_eq!(f.bytes, [1, 1, 1, 1, 1, 0, 0, 0]);
+        assert_eq!(f.pipes, 1);
+    }
+}

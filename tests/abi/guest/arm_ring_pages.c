@@ -5,6 +5,7 @@
 #include "arm_ring_abi.h"
 #include "arm_ring_transfer.h"
 #include "arm_ring_file.h"
+#include "arm_ring_direct.h"
 #define map(at,len,flags,fd,off) six(222,at,len,3,flags,fd,off)
 #define unmap(at,len) call(215,at,len,0)
 #define read32(at) __atomic_load_n((unsigned *)(at),__ATOMIC_ACQUIRE)
@@ -197,11 +198,46 @@ static int storage(int writing) {
     closefd(file);closefd(fd);
     return 0;
 }
+// A fresh boot faults both halves of each pipe output into a private
+// file mapping. Neither pair may be created twice across storage waits.
+static int cold_pairs(void){
+    int file=call(56,-100,"/tmp/ring",0);
+    struct direct_ring d={.p.flags=NO_ARRAY};
+    d.fd=call(425,8,&d.p,0);
+    check(file>=0 && d.fd>=0);
+    d.r=map(0,4096,1,d.fd,0);
+    d.s=map(0,4096,1,d.fd,0x10000000);
+    long base=map(0,16384,2,file,0);
+    check(d.r>0 && d.s>0 && base>0);
+    struct registration reg={.n=2,.flags=1};
+    check(!four(427,d.fd,13,&reg,32));
+    for(unsigned i=0;i<2;i++){
+        int *out=(int*)(base+4092+i*8192);
+        check(!issue(&d,(struct dsqe){.op=62,.addr=(word)out,.index=i?~0u:0}));
+        int a=out[0],b=out[1];
+        if(i){
+            check(a==0 && b==1);
+            a=issue(&d,(struct dsqe){.op=54|256,.fd=0});
+            b=issue(&d,(struct dsqe){.op=54|256,.fd=1});
+        }
+        check(a>=0 && b==a+1);
+        word x=42,y=0;
+        check(call(64,b,&x,8)==8 && call(63,a,&y,8)==8 && y==x);
+        closefd(a);closefd(b);
+    }
+    check(!four(427,d.fd,3,0,0));
+    check(!unmap(d.r,4096) && !unmap(d.s,4096) && !unmap(base,16384));
+    closefd(d.fd);closefd(file);
+    return 0;
+}
 int main(int argc,char **argv){
     (void)argv;
+    if(argc==4)return cold_pairs();
     if(argc>1)return storage(argc==2);
     int rc=pipe_wait();
     if(rc)return rc<0?0:rc;
+    rc=direct_files(0);
+    if(rc)return rc;
     rc=ring_file();
     if(rc)return rc;
     rc=ring_transfer();

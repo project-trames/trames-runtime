@@ -41,6 +41,8 @@ struct Issued {
     meta: Request<Duration>,
     file: Option<Open>,
     timer: TimerInput,
+    direct: Option<Box<direct::Operation>>,
+    deferred: bool,
     bytes: Option<Box<bytes::Bytes>>,
     control_reply: Option<ResultCode>,
 }
@@ -81,6 +83,8 @@ impl Issued {
             ),
             file: None,
             timer: TimerInput::default(),
+            direct: None,
+            deferred: false,
             bytes: None,
             control_reply: None,
         };
@@ -91,6 +95,7 @@ impl Issued {
         // The user entry remains closed until all file and socket issuers
         // have been attached. Only accept operations with an issuer.
         if !sqe.byte_io()
+            && !sqe.descriptor_op()
             && sqe.file_control().is_none()
             && !matches!(sqe.opcode(), 0 | 6 | 7 | 11 | 12 | 14 | 15 | 31 | 32)
         {
@@ -98,7 +103,9 @@ impl Issued {
             return this;
         }
         let fixed = sqe.flags() & 1 != 0;
-        if sqe.takes_file() {
+        if sqe.defer_fixed(item.defer_file) {
+            this.deferred = true;
+        } else if sqe.takes_file() {
             let fd = sqe.fd() as u32;
             this.file = if fixed || sqe.opcode() == 14 && sqe.op_flags() & 8 != 0 {
                 state
@@ -196,13 +203,20 @@ impl Ring {
             prepared.push(r);
         }
         for mut r in prepared {
-            if r.error.is_none() && r.file.is_some() {
+            if r.error.is_none() && (r.file.is_some() || r.deferred) {
                 let buffers = if matches!(r.sqe.opcode(), 4 | 5) {
                     state.buffers.as_ref()
                 } else {
                     None
                 };
-                r.meta.retain_tags(state.files.as_ref(), buffers);
+                r.meta.retain_tags(
+                    if r.deferred {
+                        None
+                    } else {
+                        state.files.as_ref()
+                    },
+                    buffers,
+                );
             }
             state.driver().insert(r);
         }
@@ -255,8 +269,44 @@ impl Ring {
                 }
                 continue;
             }
-            let open = r.file.as_ref().expect("accepted file");
-            let (result, flags) = if let Some(control) = r.sqe.file_control() {
+            if r.deferred {
+                // Earlier links can create or replace the fixed source.
+                // Refresh the running key before exposing any wait.
+                let mut state = self.state.borrow_mut();
+                let index = r.sqe.fd() as usize;
+                r.file = state
+                    .files
+                    .as_ref()
+                    .and_then(|table| table.acquire(index, &mut r.meta.file_tag))
+                    .cloned();
+                if r.file.is_none() {
+                    r.error = Some(Errno(9));
+                }
+                r.deferred = false;
+                state.requests.running.remove(&r.sequence);
+                state.requests.pending.push_front(r);
+                continue;
+            }
+            let (result, flags) = if r.sqe.descriptor_op() {
+                let step = direct::issue(
+                    self,
+                    files,
+                    &r.meta.sqe,
+                    r.file.as_ref(),
+                    &mut r.direct,
+                    r.control_reply.take(),
+                );
+                let transfer::Step::Ready(value) = step else {
+                    let id = r.sequence;
+                    *active = Some(r);
+                    return Some((id, step));
+                };
+                if value == Err(11) {
+                    r.error = Some(Errno(11));
+                }
+                (value.map(|n| (n as i32, true)).map_err(Errno), 0)
+            } else if let Some(control) = r.sqe.file_control() {
+                let open = r.file.as_ref().unwrap();
                 let result = if let Some(reply) = r.control_reply.take() {
                     reply
                 } else {
@@ -276,6 +326,7 @@ impl Ring {
                 }
                 (result.map(|_| (0, true)).map_err(Errno), 0)
             } else if let Some(io) = &mut r.bytes {
+                let open = r.file.as_ref().unwrap();
                 let meta = &mut r.meta;
                 let step = io.drive(
                     files,
@@ -300,6 +351,7 @@ impl Ring {
                     flags,
                 )
             } else {
+                let open = r.file.as_ref().unwrap();
                 let (events, epoch) =
                     event::Sources::default().events(files, open, r.events(), memory::eof());
                 (r.observe_poll(events, epoch).map(|n| (n, true)), 0)
@@ -374,6 +426,9 @@ impl Files {
             };
             enter.clear(self, slot);
             if let (Some(mut r), Object::Ring(ring)) = (enter.active.take(), &enter.open.object) {
+                if let Some(op) = r.direct.as_mut() {
+                    op.cancel(ring, self, slot);
+                }
                 let mut state = ring.state.borrow_mut();
                 if let Some(io) = r.bytes.as_mut() {
                     io.release(&mut state, &r.meta.sqe, None);
