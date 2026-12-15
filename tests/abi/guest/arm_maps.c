@@ -158,10 +158,110 @@ static int mount_maps(void){
     closefd(fd);
     return 0;
 }
+#define HIGH (5UL<<30)
+#define P 4096
+#define fixed(a,n,p,f,d,o) six(222,a,n,p,(f)|16,d,o)
+#define byte(a) (*(volatile unsigned char *)(a))
+static int wide_archive(void){
+    long f=open("/proc/self/exe"),m=open(MAPS);
+    const word size=512UL<<20;
+    long p=map(size,1,2,f,0);
+    check(f>=0 && p>0 && (word)p>=1UL<<32 && byte(p)==127);
+    struct vma v;
+    check(snapshot(m,117) && find(p,&v,"/")==1 && v.ino && v.end-v.start==size);
+    check(!call(226,p,P,3));
+    long alias=map(P,1,2,f,0);
+    check(alias>0 && byte(alias)==127);
+    byte(p)=55;
+    check(byte(alias)==127 && !call(233,p,P,4) && byte(p)==127);
+    check(!call(226,p,P,0) && !call(215,p,P,0));
+    check(fixed(p,P,3,0x22,-1,0)==p && !byte(p));
+    check(fixed(p+P,P,3,0x22,-1,0)==p+P);
+    byte(p+P)=76;
+    check(six(222,p+P,P,1,0x100002,f,0)==-17 && byte(p+P)==76);
+    check(fixed(p+P,P,1,2,f,0)==p+P && byte(p+P)==127);
+    check(snapshot(m,109) && find(p+2*P,&v,"/")==1 && v.offset==2*P);
+    closefd(f);
+    int status=-1;
+    long child=fork();
+    if(!child){(void)byte(p+size-P);return 201;}
+    check(child>0 && call(260,child,&status,0)==child && (status&127)==7);
+    check(!call(215,p,size,0) && !call(215,alias,P,0));
+    closefd(m);
+    return 0;
+}
+static int mixed(void){
+    long f=call(279,"mixed",2,0),m=open(MAPS);
+    check(f>=0 && !call(46,f,8*P,0));
+    check(six(222,HIGH,8*P,3,0x100022,-1,0)==HIGH);
+    check(fixed(HIGH+P,3*P,3,1,f,0)==HIGH+P);
+    check(fixed(HIGH+4*P,3*P,3,2,f,0)==HIGH+4*P);
+    byte(HIGH+P)=17;
+    check(byte(HIGH+4*P)==17 && !call(226,HIGH,8*P,1));
+    check(!call(226,HIGH,8*P,3));
+    byte(HIGH+4*P)=18;
+    check(byte(HIGH+P)==17 && !call(226,HIGH+4*P,P,0));
+    long child=fork();
+    if(!child){
+        check(!call(226,HIGH+4*P,P,3) && byte(HIGH+4*P)==18);
+        byte(HIGH+4*P)=37;
+        byte(HIGH+P)=41;
+        check(!call(215,HIGH+2*P,P,0) && !call(215,HIGH+5*P,P,0));
+        check(byte(HIGH+P)==41 && byte(HIGH+4*P)==37);
+        check(!call(46,f,P,0));
+        return 0;
+    }
+    check(reap(child) && byte(HIGH+P)==41 && !call(226,HIGH+4*P,P,3));
+    check(byte(HIGH+4*P)==18 && !call(233,HIGH+4*P,P,4) && byte(HIGH+4*P)==41);
+    check(!call(46,f,8*P,0) && !byte(HIGH+2*P) && !byte(HIGH+5*P));
+    check(!call(215,HIGH+2*P,P,0));
+    struct vma v;
+    check(snapshot(m,319) && !find(HIGH+2*P,&v,""));
+    check(find(HIGH+3*P,&v,"mixed")==1 && v.offset==2*P && !strcmp(v.mode,"rw-s"));
+    check(find(HIGH+4*P,&v,"mixed")==1 && !strcmp(v.mode,"rw-p"));
+    check(call(25,f,1033,8)==-16);
+    check(!call(215,HIGH,8*P,0) && !call(25,f,1033,8));
+    closefd(f);closefd(m);
+    return 0;
+}
+static int reclaim(void){
+    const word at=HIGH;
+    for(int i=0;i<120;i++){
+        check(six(222,at,P,3,0x100022,-1,0)==at && !byte(at));
+        byte(at)=13;
+        check(!call(226,at,P,0));
+        if(i%2)check(!call(233,at,P,4));
+        check(!call(215,at,P,0));
+    }
+    return 0;
+}
+__attribute__((noinline)) static int deep_stack(void){
+    volatile unsigned char data[2<<20];
+    for(word i=0;i<sizeof data;i+=P)data[i]=i/P;
+    long child=fork();
+    if(!child){
+        for(word i=0;i<sizeof data;i+=P){
+            check(data[i]==(unsigned char)(i/P));
+            data[i]=11;
+        }
+        return 0;
+    }
+    check(reap(child));
+    for(word i=0;i<sizeof data;i+=P)check(data[i]==(unsigned char)(i/P));
+    struct vma v;
+    long m=open(MAPS);
+    check(snapshot(m,911) && find((word)&data[0],&v,"[stack]")==1 && v.end-v.start>=sizeof data);
+    closefd(m);
+    return 0;
+}
 int main(int argc,char **argv){
     check(argc==2);
     switch(argv[1][0]){
         case 'a':return attributes();
+        case 'b':return wide_archive();
+        case 'c':return mixed();
+        case 'u':return reclaim();
+        case 'g':return deep_stack();
         case 'd':return edits(65536);
         case 's':return edits(96UL<<20);
         case 'f':return files(0);

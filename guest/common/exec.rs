@@ -17,12 +17,12 @@ use trames_execution::{
 };
 use trames_kernel::files::permission::Inode;
 
-// The provider supplies no stage-1 user mappings. The image, brk and
-// file/anonymous mmap occupy one contiguous user arena above the boot area.
+// The image and brk occupy the low user arena. File and anonymous
+// mappings may also use the sparse arena below the grow-down stack.
 // Keep the conventional AArch64 ET_EXEC link address available.
 pub const BASE: u64 = 4 << 20;
 pub const SIZE: u64 = 256 << 20;
-const STRINGS: u64 = 0x1ef000;
+const STRINGS: u64 = super::memory::STACK_TOP - PAGE_SIZE;
 pub const MAX_ITEMS: usize = 128;
 
 pub fn enabled() -> bool {
@@ -338,6 +338,7 @@ impl Image<'_> {
         if let Some(loader) = ld {
             loader.install::<A>(true, scratch, &page)
         }
+        super::memory::prepare_stack(sp);
         // SAFETY: checked strings fit one page and the bounded argc, envp
         // and auxiliary vector end below the private 16-byte entropy sample.
         unsafe {

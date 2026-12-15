@@ -44,7 +44,8 @@ def main():
     # actual proc maps. Verify the end of the usage text and a clean exit.
     usage = re.compile(rb'\*\*\* You are running in headless mode\.\nUsage: '
                        + re.escape(binary.encode()) + rb' \[ options .*--headless.*'
-                       rb'--dbus-service .*launcher .*for it\.\n', re.S)
+                       rb'--dbus-service .*launcher .*for it\.\n.*'
+                       rb'--remote-allow-system-access .*parent process\n', re.S)
     with tempfile.TemporaryDirectory() as temp:
         for image in args.images:
             ram = bundle(image, archive, [binary, '--version'], b'', env)
@@ -58,7 +59,7 @@ def main():
                 ram = bundle(image, archive, [binary, '--help'], b'', env)
                 report = run(args.runner, Path(temp) / 'firefox.ram', ram, usage,
                              0x4d350000, (Path(store) / 'disk', str(128 << 20)),
-                             expected_missing=(167, 213))
+                             expected_missing=(165, 167, 213))
                 print(image, 'help', *report, flush=True)
                 del ram
 

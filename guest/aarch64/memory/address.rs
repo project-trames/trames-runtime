@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Single-vCPU dynamic images. Each bank owns one leaf table per 2 MiB,
-//! sparse private frames and a stack. Only EL1 sees the direct aliases.
+//! sparse private frames and a grow-down stack. Only EL1 sees the direct aliases.
 //! Stage 2 supplies storage, never a user translation or file-fault handler.
 use super::{clean_code, irq, sync_code, Permissions, PAGE_SIZE, PXN, UXN};
 use crate::exec::{BASE, SIZE};
@@ -12,11 +12,11 @@ use core::{
 mod backing;
 mod context;
 mod frames;
-pub(super) use context::{invalidate, stack_entry};
+pub(super) use context::{invalidate, low_entry};
 mod pages;
 pub(crate) use pages::{bind_image, footprint, Maps};
 mod sparse;
-pub(crate) use sparse::STREAMS;
+pub(crate) use sparse::{prepare_stack, STACK_TOP, STREAMS};
 pub(crate) const ADDRESS_BYTES: u64 = SIZE + sparse::SIZE;
 pub(crate) use backing::{changed, Frame as FileFrame};
 pub(super) use pages::admit;
@@ -52,7 +52,6 @@ fn index_bytes(bytes: usize) -> usize {
 const ARCHIVE: usize = (sparse::GRANT + sparse::BYTES) as usize;
 const ARCHIVE_MAX: usize = (1usize << 36) - ARCHIVE;
 const TABLES: u64 = 400 << 20;
-const STACKS: u64 = 410 << 20;
 const SMALL_HEAP: usize = 412 << 20;
 const HEAP: usize = 414 << 20;
 const EXTENDED_END: u64 = 510 << 20;
@@ -95,13 +94,11 @@ pub(crate) fn archive_window() -> core::ops::Range<usize> {
     }
     ARCHIVE..ARCHIVE + bytes
 }
-const STACK: u64 = 0x1d2000;
-pub const STACK_SIZE: usize = 0x1f0000 - STACK as usize;
+pub const STACK_SIZE: usize = 8 << 20;
 const _: () = assert!(
     BASE + SIZE <= KERNEL_TEXT
         && KERNEL_TEXT + BLOCK <= TABLES
-        && TABLES + BANKS as u64 * ENTRIES as u64 * 8 <= STACKS
-        && STACKS as usize + BANKS * STACK_SIZE <= SMALL_HEAP
+        && TABLES + BANKS as u64 * ENTRIES as u64 * 8 <= SMALL_HEAP as u64
         && EXTENDED_END <= crate::ENDPOINT
         && crate::irq::REDIST as u64 + BLOCK <= backing::BASE
         && ARCHIVE.is_multiple_of(1 << 30)
@@ -190,13 +187,6 @@ pub(super) fn entry(va: u64) -> *mut u64 {
     }
     table(owner_id()).wrapping_add(((va - BASE) / PAGE_SIZE) as usize)
 }
-fn stack(id: usize) -> u64 {
-    if id == 0 {
-        STACK
-    } else {
-        STACKS + id as u64 * STACK_SIZE as u64
-    }
-}
 pub(super) fn init_heap(heap: u64) {
     pages::init_heap(heap);
 }
@@ -205,11 +195,6 @@ pub(super) fn init_heap(heap: u64) {
 pub fn fork(id: usize) {
     assert!(id != 0 && id < BANKS && id != owner_id() && crate::exec::enabled() && !irq::pair());
     context::recycle(id);
-    // SAFETY: child bank is inactive. Its previous translations have
-    // been retired and ownership has not been published.
-    unsafe {
-        core::ptr::copy_nonoverlapping(STACK as *const u8, stack(id) as *mut u8, STACK_SIZE);
-    }
     pages::fork(id);
     sparse::fork(id);
     // Only AP was tightened in the parent. Publish all RO changes and
@@ -236,6 +221,4 @@ pub fn replace(heap: u64) {
     pages::reset(heap, inherited);
     sparse::reset(id);
     context::select(id);
-    // SAFETY: the new image owns all stack pages.
-    unsafe { (STACK as *mut u8).write_bytes(0, STACK_SIZE) }
 }

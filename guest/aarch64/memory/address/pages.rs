@@ -28,7 +28,7 @@ use frames::Private;
 // Zero-filled map metadata represents private, empty pages.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-enum Sharing {
+pub(super) enum Sharing {
     Private = 0,
     ReadOnly,
     Writable,
@@ -215,8 +215,6 @@ impl Map {
 // Count on explicit proc reads, not in the page fault or fork paths.
 pub(crate) fn footprint(id: usize) -> (u64, usize) {
     let (mut bytes, mut resident) = sparse::footprint(id);
-    bytes += STACK_SIZE as u64;
-    resident += STACK_SIZE / PAGE_SIZE as usize;
     // SAFETY: immutable snapshot in EL1, outside any map edit or switch.
     let map = unsafe { &*metadata(id) };
     for i in map.touched.indices() {
@@ -241,17 +239,18 @@ pub(crate) fn has_shared_writer(includes: impl Fn(&Description) -> bool) -> bool
         // SAFETY: remount runs with IRQs masked on the sole dynamic
         // vCPU and holds no map borrow. No callback can schedule.
         let m = unsafe { &*metadata(id) };
-        m.volume != 0
-            && m.touched
-                .indices()
-                .map(|i| &m.pages[i])
-                .any(|p| p.sharing == Sharing::Writable && p.open.as_deref().is_some_and(&includes))
+        sparse::has_writer(id, &includes)
+            || m.volume != 0
+                && m.touched.indices().map(|i| &m.pages[i]).any(|p| {
+                    p.sharing == Sharing::Writable && p.open.as_deref().is_some_and(&includes)
+                })
     })
 }
 pub(super) fn revoke_eof() {
     for id in 0..BANKS {
         // SAFETY: no map borrow during completion. Inactive owners
         // can still have cached translations under their own ASIDs.
+        sparse::revoke_eof(id);
         let m = unsafe { &mut *metadata(id) };
         if m.volume == 0 {
             continue;
@@ -401,12 +400,15 @@ pub fn install(va: u64, rights: Permissions, page: ImagePage<'_>) {
 }
 
 pub(crate) fn has_cold() -> bool {
-    with_map(|m| m.volume != 0) && backing::cold()
+    backing::cold() && (with_map(|m| m.volume != 0) || sparse::has_volume(owner_id()))
 }
 
 // Inspect metadata only. Ordinary validation and COW promotion still
 // happen at the actual access, after any wait and bank switch.
 pub(crate) fn missing(at: u64, len: u64, access: Access) -> Option<(u64, Frame)> {
+    if len != 0 && sparse::contains(at) {
+        return sparse::missing(at, len, access);
+    }
     if len == 0 || !low(at) {
         return None;
     }
@@ -432,12 +434,10 @@ pub(crate) fn fault_signal(va: u64, access: Access) -> (u32, i32) {
         return sparse::fault_signal(va, access);
     }
     if !low(va) {
-        // Stack and signal trampoline are mapped outside the arena.
+        // The signal trampoline is mapped outside the arena.
         return (
             11,
-            if (STACK..STACK + STACK_SIZE as u64).contains(&va)
-                || (0x1d0000..0x1d1000).contains(&va)
-            {
+            if (0x1d0000..0x1d1000).contains(&va) {
                 2
             } else {
                 1
@@ -550,8 +550,52 @@ pub fn brk(addr: u64) -> Result<u64, u32> {
 
 pub(crate) enum Source {
     Anonymous,
-    Archive(&'static [u8], Rc<Description>),
+    Archive(&'static [u8], Rc<Description>, bool),
     Volume(usize, Rc<Description>, bool, bool),
+}
+impl Source {
+    pub(super) fn sharing(&self, shared: bool) -> Sharing {
+        if !shared {
+            Sharing::Private
+        } else if matches!(self, Self::Volume(_, _, true, _)) {
+            Sharing::Writable
+        } else {
+            Sharing::ReadOnly
+        }
+    }
+    pub(super) fn noexec(&self) -> bool {
+        matches!(
+            self,
+            Self::Volume(_, _, _, true) | Self::Archive(_, _, true)
+        )
+    }
+}
+
+enum Location {
+    Dense(core::ops::Range<usize>, Permissions),
+    Sparse(u64),
+}
+
+// Use the same placement policy before a provider import and after a
+// parked task resumes. Never redirect fixed mappings between windows.
+fn placement(a: [u64; 6], req: Request) -> Result<Location, u32> {
+    let high = || sparse::placement(a, req).map(Location::Sparse);
+    let dense = || {
+        with_map(|m| window::placement::<Aarch64Abi>(&m.mapped, BASE, a, req, true))
+            .map(|(range, p)| Location::Dense(range, p))
+    };
+    let prefer_high = sparse::contains(a[0]) || (!req.fixed && !low(a[0]) && req.len >= SIZE / 8);
+    let first = if prefer_high { high() } else { dense() };
+    match first {
+        Err(12) if !req.fixed => {
+            if prefer_high {
+                dense()
+            } else {
+                high()
+            }
+        }
+        result => result,
+    }
 }
 pub(crate) struct Mapping {
     args: [u64; 6],
@@ -565,7 +609,7 @@ impl Mapping {
         a: [u64; 6],
         resolve: impl FnOnce(bool) -> Result<Source, u32>,
     ) -> Result<Self, u32> {
-        let req = Request::parse::<Aarch64Abi>(a, SIZE)?;
+        let req = Request::parse::<Aarch64Abi>(a, sparse::SIZE)?;
         req.validate_fixed::<Aarch64Abi>(a[0])?;
         policy().check_mapping(Aarch64Abi::permissions(a[2]))?;
         if req.flags & 0x2000 != 0 {
@@ -587,7 +631,7 @@ impl Mapping {
         };
         let mut frames = Vec::new();
         if matches!(source, Source::Volume(..)) {
-            with_map(|m| window::placement::<Aarch64Abi>(&m.mapped, BASE, a, req, true))?;
+            placement(a, req)?;
             frames
                 .try_reserve_exact((req.len / PAGE_SIZE) as usize)
                 .map_err(|_| 12u32)?;
@@ -640,23 +684,16 @@ impl Mapping {
             policy().check_mapping(Aarch64Abi::permissions(a[2]))?;
         }
         let anonymous = matches!(self.source, Source::Anonymous);
-        // Keep ordinary library alignment reservations near the low
-        // file window. ld.so overlays them with fixed PT_LOAD mappings.
-        let alignment = req.reservation && req.flags & 0x800 != 0;
-        if anonymous
-            && (sparse::contains(a[0]) || (!req.fixed && !alignment && req.len >= SIZE / 8))
-        {
-            return sparse::map(a, req);
-        }
+        let (range, rights) = match placement(a, req)? {
+            Location::Sparse(start) => {
+                return sparse::map(start, a, req, &self.source, &mut self.frames)
+            }
+            Location::Dense(range, rights) => (range, rights),
+        };
         with_map(|m| {
-            let (range, rights) =
-                match window::placement::<Aarch64Abi>(&m.mapped, BASE, a, req, true) {
-                    Err(12) if anonymous && !req.fixed && !alignment => return sparse::map(a, req),
-                    other => other?,
-                };
             let first = range.start;
             let open = match &self.source {
-                Source::Volume(_, file, ..) | Source::Archive(_, file) => Some(file),
+                Source::Volume(_, file, ..) | Source::Archive(_, file, _) => Some(file),
                 Source::Anonymous => None,
             };
             let mut frames = self.frames.drain(..);
@@ -674,19 +711,13 @@ impl Mapping {
                     },
                     write_only: a[2] & 3 == 2,
                     rights,
-                    sharing: if !req.shared {
-                        Sharing::Private
-                    } else if matches!(self.source, Source::Volume(_, _, true, _)) {
-                        Sharing::Writable
-                    } else {
-                        Sharing::ReadOnly
-                    },
-                    noexec: matches!(self.source, Source::Volume(_, _, _, true)),
+                    sharing: self.source.sharing(req.shared),
+                    noexec: self.source.noexec(),
                     file: frames.next(),
                     open: open.cloned(),
                     ..EMPTY
                 };
-                if let Source::Archive(bytes, _) = self.source {
+                if let Source::Archive(bytes, _, _) = self.source {
                     let offset = p.offset as usize;
                     let part = bytes.get(offset..).unwrap_or(&bytes[..0]);
                     p.source = part.as_ptr() as usize;

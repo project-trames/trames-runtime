@@ -1327,7 +1327,11 @@ impl Files {
                     self.root.noexec(id),
                 ))
             } else {
-                Ok(memory::Source::Archive(node.data, desc.clone()))
+                Ok(memory::Source::Archive(
+                    node.data,
+                    desc.clone(),
+                    self.root.noexec(id),
+                ))
             }
         })
     }

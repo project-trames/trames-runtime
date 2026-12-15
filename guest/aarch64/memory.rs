@@ -41,8 +41,8 @@ mod address;
 pub(crate) use address::STREAMS;
 mod demand;
 pub(crate) use address::{
-    archive_window, bind_image, footprint, has_cold, has_shared_writer, usage, FileFrame, Maps,
-    ADDRESS_BYTES,
+    archive_window, bind_image, footprint, has_cold, has_shared_writer, prepare_stack, usage,
+    FileFrame, Maps, ADDRESS_BYTES, STACK_TOP,
 };
 pub(crate) fn cold_buffer(at: u64, len: usize, write: bool) -> Option<FileFrame> {
     let access = if write { Access::Write } else { Access::Read };
@@ -92,7 +92,7 @@ fn leaf(va: u64) -> *mut u64 {
     }
     assert!(va < END);
     if va < BASE && super::exec::enabled() {
-        return address::stack_entry(va);
+        return address::low_entry(va);
     }
     let table = if va < BASE { 0x4000 } else { 0x7000 };
     (table + ((va >> 12) & 511) * 8) as *mut u64
@@ -144,6 +144,11 @@ pub fn publish(va: u64, next: u64) {
                 asm!("dsb ishst", "tlbi vaae1is, {}", "dsb ish", "isb",
                     in(reg) va >> 12, options(nostack));
             }
+        }
+        // Invalid sparse PROT_NONE leaves can still own a physical
+        // frame. Unmapping them must clear the software state as well.
+        if next == 0 && old & 1 == 0 {
+            slot.write_volatile(0);
         }
         if next != 0 {
             slot.write_volatile(next);
@@ -251,9 +256,14 @@ fn fault_access(esr: u64) -> Access {
 pub fn fault_signal(va: u64, esr: u64) -> (u32, i32) {
     address::fault_signal(va, fault_access(esr))
 }
+// The first access to a sparse file can miss both L2 and the data
+// page. Keep translation admission and provider waits on the same ESR set.
+fn resolvable(esr: u64) -> bool {
+    matches!(esr & 63, 7 | 15) || (esr & 63 == 6 && crate::exec::enabled())
+}
 pub fn fault(va: u64, esr: u64) -> bool {
     let access = fault_access(esr);
-    if !matches!(esr & 63, 7 | 15) && !(esr & 63 == 6 && crate::exec::enabled()) {
+    if !resolvable(esr) {
         return false;
     }
     if crate::exec::enabled() {

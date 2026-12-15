@@ -13,7 +13,7 @@ const _: () = assert!(
     COUNT.is_multiple_of(64)
         && COUNT < u32::MAX as usize
         && size_of::<State>() <= BLOCK as usize
-        && REFS as usize + PER_BANK * size_of::<u32>() <= sparse::L3 as usize
+        && REFS as usize + PER_BANK * size_of::<FrameInfo>() <= sparse::L3 as usize
 );
 
 struct State {
@@ -60,11 +60,29 @@ fn index(pa: u64) -> usize {
     bank as usize * PER_BANK + (offset / PAGE_SIZE) as usize
 }
 
-fn refs(i: usize) -> *mut u32 {
+// A cached page can be referenced by dense metadata and sparse PTEs.
+// Its archive key belongs to the physical frame, not to a particular VMA.
+struct FrameInfo {
+    refs: u32,
+    sector: u32,
+}
+fn info(i: usize) -> *mut FrameInfo {
     assert!(i < COUNT);
     let bank = i / PER_BANK;
     let region = sparse::GRANT + bank as u64 * sparse::STRIDE + REFS;
-    (region as *mut u32).wrapping_add(i % PER_BANK)
+    (region as *mut FrameInfo).wrapping_add(i % PER_BANK)
+}
+
+fn refs(i: usize) -> *mut u32 {
+    // SAFETY: info bounds-checks the index into the supervisor grant.
+    unsafe { core::ptr::addr_of_mut!((*info(i)).refs) }
+}
+fn sector(i: usize) -> *mut u32 {
+    unsafe { core::ptr::addr_of_mut!((*info(i)).sector) }
+}
+
+pub(super) fn protected(pa: u64) -> bool {
+    shared(pa) || unsafe { sector(index(pa)).read() != 0 }
 }
 
 pub(super) fn shared(pa: u64) -> bool {
@@ -90,7 +108,9 @@ fn entry(sector: u32) -> *mut u32 {
     (INDEX as *mut u32).wrapping_add(sector as usize - 1)
 }
 
-fn forget(source: u32) {
+pub(super) fn forget(pa: u64) {
+    // SAFETY: release of the last pin, or promotion by the only owner.
+    let source = unsafe { sector(index(pa)).replace(0) };
     if source != 0 {
         with(|s| {
             // SAFETY: the last owner or writable promotion retires this entry.
@@ -101,10 +121,6 @@ fn forget(source: u32) {
 }
 
 pub(super) fn release(pa: u64) {
-    put(pa, 0)
-}
-
-fn put(pa: u64, source: u32) {
     let i = index(pa);
     let p = refs(i);
     // SAFETY: only the retiring mapping consumes this reference.
@@ -115,7 +131,7 @@ fn put(pa: u64, source: u32) {
             return;
         }
     }
-    forget(source);
+    forget(pa);
     with(|s| {
         s.used[i / 64] &= !(1 << (i % 64));
         s.next = s.next.min(i / 64);
@@ -156,7 +172,6 @@ pub(super) fn duplicate(pa: u64) -> u64 {
 
 pub(super) struct Private {
     pfn: NonZeroU32,
-    source: u32,
 }
 
 // The fixed dense map is initialized and reset with zero-filled pages.
@@ -170,15 +185,12 @@ const _: () = {
 impl Clone for Private {
     fn clone(&self) -> Self {
         retain(self.address());
-        Self {
-            pfn: self.pfn,
-            source: self.source,
-        }
+        Self { pfn: self.pfn }
     }
 }
 impl Drop for Private {
     fn drop(&mut self) {
-        put(self.address(), self.source)
+        release(self.address())
     }
 }
 
@@ -190,7 +202,6 @@ impl Private {
     pub(super) fn owned(pa: u64) -> Self {
         Self {
             pfn: NonZeroU32::new((pa / PAGE_SIZE) as u32).unwrap(),
-            source: 0,
         }
     }
 
@@ -202,24 +213,33 @@ impl Private {
         {
             return Self::new(data);
         }
-        let sector = ((source - ARCHIVE) / 512 + 1) as u32;
+        let sector_key = ((source - ARCHIVE) / 512 + 1) as u32;
         // SAFETY: only the dynamic vCPU accesses this index. The input
         // is a valid slice of the granted archive, not just a raw IPA.
-        let slot = entry(sector);
+        let slot = entry(sector_key);
         let pfn = unsafe { NonZeroU32::new(slot.read()) };
-        let mut frame = if let Some(pfn) = pfn {
+        if let Some(pfn) = pfn {
             retain(u64::from(pfn.get()) * PAGE_SIZE);
-            Self { pfn, source: 0 }
+            Self { pfn }
         } else {
             let frame = Self::new(data);
             with(|s| {
-                unsafe { slot.write(frame.pfn.get()) };
+                unsafe {
+                    sector(index(frame.address())).write(sector_key);
+                    slot.write(frame.pfn.get());
+                }
                 s.cached += 1;
             });
             frame
-        };
-        frame.source = sector;
-        frame
+        }
+    }
+
+    // Transfer the owning pin to a sparse leaf. Its retirement path
+    // calls release even for an inaccessible PROT_NONE entry.
+    pub(super) fn into_leaf(self) -> u64 {
+        let pa = self.address();
+        core::mem::forget(self);
+        pa
     }
 
     pub(super) fn address(&self) -> u64 {
@@ -227,15 +247,14 @@ impl Private {
     }
 
     pub(super) fn protected(&self) -> bool {
-        self.source != 0 || shared(self.address())
+        protected(self.address())
     }
 
     pub(super) fn promote(&mut self) {
         if shared(self.address()) {
             *self = Self::owned(duplicate(self.address()));
         } else {
-            forget(self.source);
-            self.source = 0;
+            forget(self.address());
         }
     }
 }

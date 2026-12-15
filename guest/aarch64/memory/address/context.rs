@@ -5,7 +5,7 @@
 use super::*;
 
 // TCR_EL1.A1=0, AS=0. Use only the low eight bits of TTBR0_EL1.ASID.
-// Each root copies L0, L1, low L2 and the mixed supervisor/stack L3.
+// Each root copies L0, L1, low L2 and the low supervisor L3.
 // Supervisor blocks and the read-only signal trampoline are identical
 // everywhere. Only bank-private mappings need nG.
 const BOOT: u64 = 0x1000;
@@ -18,7 +18,7 @@ fn asid(id: usize) -> u64 {
 fn low(root: u64, va: u64) -> *mut u64 {
     (root + 3 * PAGE_SIZE + (va / PAGE_SIZE) * 8) as *mut u64
 }
-pub(in crate::memory) fn stack_entry(va: u64) -> *mut u64 {
+pub(in crate::memory) fn low_entry(va: u64) -> *mut u64 {
     low(sparse::root(owner_id()), va)
 }
 
@@ -64,7 +64,7 @@ pub(super) fn init(archive: core::ops::Range<usize>) {
     // stack's global leaves before installing dynamic non-global aliases.
     // The EL1 stack and all supervisor mappings stay unchanged.
     unsafe {
-        for va in (STACK..STACK + STACK_SIZE as u64).step_by(PAGE_SIZE as usize) {
+        for va in (0x1e0000..0x1f0000).step_by(PAGE_SIZE as usize) {
             low(BOOT, va).write_volatile(0);
         }
         asm!(
@@ -87,9 +87,6 @@ pub(super) fn init(archive: core::ops::Range<usize>) {
             for offset in (0..SIZE).step_by(BLOCK as usize) {
                 let slot = (l2 + 8 * ((BASE + offset) / BLOCK)) as *mut u64;
                 slot.write((table(id) as u64 + offset / PAGE_SIZE * 8) | 3);
-            }
-            for off in (0..STACK_SIZE as u64).step_by(PAGE_SIZE as usize) {
-                low(root, STACK + off).write(user_page(stack(id) + off, Permissions::RW));
             }
         }
     }

@@ -1,0 +1,46 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Trames · Firefox rendering test</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; width:960px; height:540px; background:#102336; color:#f2f8fb;
+       font:18px "DejaVu Sans",sans-serif; overflow:hidden }
+header, footer { position:absolute; left:52px; right:52px; display:flex;
+                 align-items:center; justify-content:space-between }
+header { top:40px; font-size:22px; letter-spacing:1px }
+header b { display:flex; align-items:center; gap:13px }
+header i { display:inline-block; width:26px; height:26px; border-radius:8px;
+           transform:rotate(30deg); border:6px solid #62dacb }
+small { color:#98aec2; font-size:14px; letter-spacing:2px }
+main { position:absolute; top:172px; left:52px }
+h1 { font-size:56px; letter-spacing:-3px; margin:14px 0 12px }
+p { color:#b3c9dc; line-height:1.6; margin:0 }
+#tag { color:#62dacb }
+canvas { position:absolute; right:52px; top:119px; border-radius:24px }
+footer { bottom:40px; border-top:1px solid #395066; padding-top:24px; font-size:16px }
+#status { display:flex; align-items:center; gap:10px }
+#led { width:12px; height:12px; border-radius:6px; background:#e25760 }
+</style>
+<header><b><i></i>Trames</b><small>ARM64 &nbsp; / &nbsp; DEBIAN</small></header>
+<main><small id=tag>GUEST KERNEL</small><h1>Firefox ESR</h1>
+<p>Local rendering test<br>HTML, CSS, JavaScript and Canvas</p></main>
+<canvas width=370 height=290></canvas>
+<footer><span id=status><span id=led></span><span id=result>Waiting for script</span></span>
+<small>960 × 540</small></footer>
+<script>
+const g=document.querySelector('canvas').getContext('2d');
+g.fillStyle='#f7bb80';g.fillRect(0,0,370,290);
+g.fillStyle='#fff2cf';g.beginPath();g.arc(248,88,48,0,Math.PI*2);g.fill();
+function ridge(color,points){
+  g.fillStyle=color;g.beginPath();g.moveTo(0,290);
+  for(const [x,y] of points)g.lineTo(x,y);
+  g.lineTo(370,290);g.closePath();g.fill();
+}
+ridge('#ca7463',[[0,130],[66,85],[162,178],[223,134],[300,182],[370,120]]);
+ridge('#347d86',[[0,180],[118,112],[228,210],[328,155],[370,180]]);
+ridge('#164c5c',[[0,201],[54,164],[162,226],[227,191],[300,225],[370,197]]);
+g.fillStyle='#62dacb';g.fillRect(0,244,370,46);
+g.fillStyle='#ecfff8';g.fillRect(204,252,76,3);g.fillRect(219,263,46,3);
+document.querySelector('#led').style.background='#62dacb';
+document.querySelector('#result').textContent='Canvas drawn';
+</script>

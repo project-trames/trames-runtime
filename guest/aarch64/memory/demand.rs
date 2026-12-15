@@ -9,7 +9,7 @@ use crate::files;
 use trames_kernel::signal::aarch64::FRAME_SIZE;
 
 pub(crate) fn user_fault(va: u64, esr: u64, x0: u64) -> Option<Result<bool, u32>> {
-    if !matches!(esr & 63, 7 | 15) {
+    if !super::resolvable(esr) {
         return None;
     }
     let (_, source) = address::missing(va, 1, fault_access(esr))?;

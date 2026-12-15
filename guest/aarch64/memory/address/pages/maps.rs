@@ -67,13 +67,6 @@ impl Maps {
             },
             b"",
         )?;
-        anonymous(
-            STACK,
-            STACK + STACK_SIZE as u64,
-            Permissions::RW,
-            b"[stack]",
-        )?;
-
         let mut pages = map.touched.indices().filter(|&i| map.mapped[i]).peekable();
         while let Some(first) = pages.next() {
             let p = &map.pages[first];
@@ -121,8 +114,8 @@ impl Maps {
             }
             row.append(&mut out).map_err(|_| 12u32)?;
         }
-        sparse::visit(bank, |range, rights| {
-            Record {
+        sparse::visit(bank, |range, rights, backing, stack| {
+            let mut row = Record {
                 start: range.start,
                 end: range.end,
                 rights,
@@ -132,9 +125,21 @@ impl Maps {
                 inode: 0,
                 label: b"",
                 anon_name: None,
+            };
+            if stack {
+                row.label = b"[stack]";
             }
-            .append(&mut out)
-            .map_err(|_| 12u32)
+            let label;
+            if let Some((file, offset, shared)) = backing {
+                let id = file.image_path(root);
+                row.offset = offset;
+                row.shared = shared;
+                row.device = root.device(id);
+                row.inode = root.number(id);
+                label = root.file_label(id)?;
+                row.label = label.as_ref();
+            }
+            row.append(&mut out).map_err(|_| 12u32)
         })?;
         Ok(out)
     }

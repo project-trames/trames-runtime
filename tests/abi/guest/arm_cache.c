@@ -249,7 +249,19 @@ static int rollback(void) {
     check(data[0]==117 && read(fd,data,1)==1 && data[0]==127);
     return 0;
 }
+// Run the same provider recovery and cold user-copy matrix in both windows.
+#ifdef HIGH_MAPPINGS
+static word hint=5UL<<30;
+static long high_map(word a,word n,word p,word flags,long fd,word pos){
+    if(!a){a=hint;hint+=(n+4095)&~4095UL;}
+    long result=six(222,a,n,p,flags,fd,pos);
+    if(result>=0 && (word)result!=a)call(94,209,0,0);
+    return result;
+}
+#define map(a,n,p,flags,fd,pos) high_map((word)(a),n,p,flags,fd,pos)
+#else
 #define map(a,n,p,flags,fd,pos) six(222,a,n,p,flags,fd,pos)
+#endif
 static int mapping(void) {
     long f=open("f",0),a=open("alias",2);
     check(f>=0 && a>=0);
