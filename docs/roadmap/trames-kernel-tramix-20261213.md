@@ -472,6 +472,8 @@
 
 **第二百七十七批进度**见 [通用内核密钥环额度与跨环移动](../validation/common-kernel-keyring-quota-20261215.md)。M6 移除 Guest 256 对象限制，统一按 UID 统计对象、描述、载荷和链接，支持 KEYCTL_MOVE。Guest 4097 个、Hosted 65536 个同环成员测试通过。
 
+**第二百七十八批进度**见 [通用内核通知管道与密钥订阅](../validation/common-kernel-watch-queue-20261215.md)。M6 统一 Guest 和 Hosted 的密钥通知、过滤、溢出和按用户订阅计费。1 页队列持有 600 个订阅的测试在 HVF、KVM 和 Hosted 通过。Guest io_uring 整组入口仍待推进。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
