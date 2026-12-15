@@ -19,7 +19,7 @@ def main():
     volume = userspace(args.root, (), (LD, 'libc.so.6'), {'usr/bin/probe': args.probe.read_bytes()})
 
     cases = [(name, ['probe', name], b'', b'', 0) for name in
-             ('capacity', 'leader', 'ownership', 'waiters', 'stop', 'vfork')]
+             ('capacity', 'leader', 'ownership', 'waiters', 'stop', 'vfork', 'recipient')]
 
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)

@@ -7,7 +7,7 @@ use trames_execution::Aarch64State;
 use trames_kernel::{
     signal::{
         aarch64::Restore, discard_opposing, disposition, Disposition, Info, PendingQueue, Sighand,
-        SignalFrame, Wait,
+        SignalFrame, Wait, WaitOperation,
     },
     sync::guest::Gate,
 };
@@ -27,6 +27,7 @@ pub(super) struct Signals {
     // if an asynchronous instance of the same signal is already queued.
     fault: Option<(u32, Info)>,
     suspended: Option<u64>,
+    timed: Option<Wait<u64>>,
     depth: u32,
 }
 
@@ -183,6 +184,11 @@ impl State {
     pub fn blocked(&self, number: u32) -> bool {
         self.mask & (1 << (number - 1)) != 0
     }
+    // Synchronous waits accept selected blocked signals without changing
+    // the mask used for handlers, signalfd and /proc.
+    pub fn waiting_for(&self, number: u32) -> bool {
+        matches!(self.signals.timed, Some(Wait::Timed { mask, .. }) if mask & (1 << (number - 1)) != 0)
+    }
     pub fn enqueue(&mut self, number: u32, info: Info) -> Result<bool, u32> {
         let action = self.signals.table().get(number as usize);
         discard_opposing(number, |n| self.signals.queue.discard(n));
@@ -196,7 +202,7 @@ impl State {
                 // A shared mask may have changed in another process.
                 // As with Linux's sighand wait queue, recheck the current
                 // mask on arrival, without unblocking normal delivery.
-                if self.signals.watching {
+                if self.signals.watching || self.waiting_for(number) {
                     return Ok(true);
                 }
             }
@@ -227,25 +233,53 @@ impl State {
     }
 }
 
-pub fn suspend(args: [u64; 6]) -> Result<bool, u32> {
-    let Wait::Suspend { mask } = Wait::<()>::parse(
-        133,
-        args,
-        |at| {
-            let mut bytes = [0; 8];
-            memory::read(at, &mut bytes)?;
-            Ok(u64::from_le_bytes(bytes))
+// Only immutable accepted arguments survive a handoff. No task or queue
+// borrow spans user access, timer registration, or a switch of address space.
+fn advance(mut call: WaitOperation<u64>) -> Result<Option<u64>, u32> {
+    let result = call.progress(
+        &mut User,
+        |delay| Some(crate::time::after(crate::irq::ticks(), delay)),
+        |mask| {
+            schedule::with_state(|task| {
+                task.signals.suspended = Some(core::mem::replace(&mut task.mask, mask));
+            })
         },
-        |_| unreachable!(),
-        |_| unreachable!(),
-    )?
-    else {
-        unreachable!()
+        |mask| schedule::with_state(|task| task.signals.queue.dequeue(mask)),
+        |pid| pid,
+        |deadline| deadline <= crate::irq::ticks(),
+    );
+    match result {
+        Ok(Some(number)) => return Ok(Some(number)),
+        Err(Failure::Error(e)) => return Err(e),
+        Err(Failure::Page(never)) => match never {},
+        Ok(None) => {}
+    }
+    if interruptible() {
+        return Err(4);
+    }
+    if let Some(request @ Wait::Timed { deadline, .. }) = call.request() {
+        schedule::with_state(|task| task.signals.timed = Some(request));
+        if let Some(at) = deadline {
+            schedule::alarm(at, None);
+        }
+    }
+    Ok(None)
+}
+
+pub fn wait_signal(number: u32, args: [u64; 6]) -> Result<Option<u64>, u32> {
+    advance(WaitOperation::new(number, args))
+}
+
+pub fn resume_signal(frame: &mut Frame) -> bool {
+    let Some(request) = schedule::with_state(|task| task.signals.timed.take()) else {
+        return true;
     };
-    Ok(schedule::with_state(|task| {
-        task.signals.suspended = Some(core::mem::replace(&mut task.mask, mask));
-        task.ready()
-    }))
+    frame.x[0] = match advance(WaitOperation::accepted(request)) {
+        Ok(None) => return false,
+        Ok(Some(number)) => number,
+        Err(e) => 0u64.wrapping_sub(e.into()),
+    };
+    true
 }
 
 pub fn boundary(frame: &mut Frame, image: *mut Vectors, restore: bool) -> Result<(), u8> {

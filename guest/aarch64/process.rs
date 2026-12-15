@@ -14,7 +14,7 @@ pub use resources::{limits, nofile};
 use signals::Signals;
 pub use signals::{
     boundary, broken_pipe, fault, interruptible, poll_mask, restart, restore_on_return,
-    signalfd_count, signalfd_events, signalfd_read, signalfd_wait, suspend,
+    resume_signal, signalfd_count, signalfd_events, signalfd_read, signalfd_wait, wait_signal,
 };
 use trames_execution::Aarch64Abi;
 use trames_kernel::{

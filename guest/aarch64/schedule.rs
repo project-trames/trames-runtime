@@ -716,7 +716,11 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut Vector
 fn signals(frame: &mut Frame, image: *mut Vectors, mut restore: bool) {
     loop {
         use super::files::Resumed;
-        if family::hold() || !family::exiting() && !family::resume_wait(frame) {
+        if family::hold()
+            || !family::exiting()
+                && (!family::resume_wait(frame)
+                    || frame.x[8] == 137 && !super::process::resume_signal(frame))
+        {
             irq::stop();
             let parked = save(active(), *frame, image);
             select(Some(Departure::Park(parked)), false, frame, image);

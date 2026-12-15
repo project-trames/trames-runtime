@@ -11,7 +11,8 @@ NAMES = (
     'blocking-signal', 'epoll', 'ppoll', 'pselect', 'sigchld', 'reader',
     'retarget', 'signal-errors', 'select-bits', 'mask', 'mixed', 'libc',
     'ignored', 'vectors', 'empty-select', 'interrupt-timer', 'restart-timer', 'select-hup',
-    'descriptor',
+    'descriptor', 'timed-errors', 'timed-queue', 'timed-child', 'timed-infinite',
+    'timed-interrupt', 'timed-timeout', 'suspend-pending', 'timed-libc',
 )
 
 if __name__ == '__main__':

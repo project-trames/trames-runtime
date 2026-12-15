@@ -10,7 +10,7 @@
 static char stack[128][16384] __attribute__((aligned(16)));
 static int joined[128], gate, pipes[2], ready, events;
 static long parent, child, result;
-enum { FUTEX, PIPE, SURVIVE, WAIT, BIRTH, VFORK, FINISH, MANY };
+enum { FUTEX, PIPE, SURVIVE, WAIT, BIRTH, VFORK, FINISH, MANY, SIGWAIT };
 extern long spawn(word,void *,word,word,int *,word);
 asm(".global spawn\nspawn:\n mov x8,#220\n svc 0\n cbnz x0,1f\n mov x0,x5\n b peer\n1: ret\n");
 
@@ -33,6 +33,15 @@ static void die(int status) {
 __attribute__((used,noreturn)) static void peer(int mode) {
     if (tid()==pid() || call(131,pid(),tid(),0)) die(201);
     switch(mode) {
+    case SIGWAIT: {
+        word set=1UL<<11;
+        int info[32]={0};
+        struct duration limit={1,0};
+        if (call(64,pipes[1],"x",1)!=1) die(213);
+        result=four(137,&set,info,&limit,8);
+        if (result!=12 || info[0]!=12 || info[4]!=parent) die(214);
+        break;
+    }
     case MANY: {
         __atomic_fetch_add(&ready,1,__ATOMIC_RELEASE);
         if (call(63,pipes[0],&(char){0},1)!=1) die(210);
@@ -75,6 +84,17 @@ __attribute__((used,noreturn)) static void peer(int mode) {
     }
     call(93,mode==SURVIVE ? 42 : 0,0,0);
     __builtin_unreachable();
+}
+
+static int signal_recipient(void) {
+    word mask=1UL<<11,pending=0;
+    char byte;
+    check(!four(135,0,&mask,0,8) && !call(59,pipes,0,0));
+    check(start(0,SIGWAIT)>0 && call(63,pipes[0],&byte,1)==1);
+    // Both members block SIGUSR2. Only the nonleader is waiting for it.
+    check(!later() && !signal(parent,12) && join(0) && result==12);
+    check(!call(136,&pending,8,0) && !(pending&mask));
+    return 0;
 }
 
 static int capacity(void) {
@@ -179,6 +199,7 @@ int main(int argc,char **argv) {
     check(argc==2);
     parent=pid();
     switch(argv[1][0]) {
+    case 'r': return signal_recipient();
     case 'm': return many(argv[1][4]=='-');
     case 'c': return capacity();
     case 'l': return survivor();

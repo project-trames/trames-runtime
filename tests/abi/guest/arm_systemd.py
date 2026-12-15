@@ -209,7 +209,29 @@ def check_observer(output, system_bus):
             re.findall(r': Job (\d+) ([^/\s]+)/\w+ finished, result=([\w-]+)', output)}
 
 
-def check_manager(output, observer=False):
+def check_shutdown(output):
+    if ('Failed to sync filesystems' in output or 'Failed to wait for' in output
+            or not re.search(r'umount\.target: Job \d+ umount\.target/start finished, result=done', output)):
+        raise ValueError('incomplete shutdown transaction or failed sync')
+    # The umount target is independent of shutdown.target. systemd-shutdown
+    # still needs a mountinfo view to enumerate actual mounts.
+    print('mountinfo errors', output.count('Failed to parse /proc/self/mountinfo'), flush=True)
+    ordered(output, (r'Powering off: unit observer\.service succeeded',
+                     r'trames\.service: Job \d+ trames\.service/stop finished, result=done',
+                     r'dbus\.service: Got notification message from PID \d+: STOPPING=1',
+                     r'dbus\.service: Main process exited, code=exited, status=0/SUCCESS',
+                     r'dbus\.service: Job \d+ dbus\.service/stop finished, result=done',
+                     r'dbus\.socket: Job \d+ dbus\.socket/stop finished, result=done',
+                     r'shutdown\.target: Job \d+ shutdown\.target/start finished, result=done',
+                     r'final\.target: Job \d+ final\.target/start finished, result=done',
+                     r'systemd-poweroff\.service: Job \d+ systemd-poweroff\.service/start finished, result=done',
+                     r'poweroff\.target: Job \d+ poweroff\.target/start finished, result=done',
+                     r'Shutting down\.', r'Syncing filesystems and block devices\.',
+                     r'Sending SIGTERM to remaining processes', r'Sending SIGKILL to remaining processes',
+                     r'Unmounting file systems\.', r'Syncing filesystems and block devices\.', r'Powering off\.'))
+
+
+def check_manager(output, observer=False, shutdown=False):
     # A short-lived systemctl may close after receiving its reply and
     # before a later unit-change broadcast. Count these separately from
     # job failures and require every action and its persistent effect.
@@ -229,6 +251,7 @@ def check_manager(output, observer=False):
     if (len(sender) != 1 or f'Received barrier notification message from PID {sender[0]}.' not in output
             or f'fresh.service: Got notification message from PID {sender[0]}: READY=1, STATUS=available' not in output):
         raise ValueError('missing status or barrier from the notification process')
+    power = 'Powering off' if shutdown else 'Powering off immediately'
     ordered(output, (r'trames\.service: Job \d+ trames\.service/start finished, result=done',
                     r'client\.service: Changed dead -> running',
                     r'Startup finished in ',
@@ -243,7 +266,7 @@ def check_manager(output, observer=False):
                     r'fresh\.service: Job \d+ fresh\.service/start finished, result=done',
                     r'fresh\.service: Job \d+ fresh\.service/stop finished, result=done',
                     r'client\.service: Main process exited, code=exited, status=0/SUCCESS',
-                    rf'Powering off immediately: unit {"observer" if observer else "client"}\.service succeeded'))
+                    rf'{power}: unit {"observer" if observer else "client"}\.service succeeded'))
 
 
 CASES = (
@@ -260,8 +283,12 @@ CASES = (
 )
 
 
+SHUTDOWN_UNITS = ('poweroff.target', 'shutdown.target', 'umount.target', 'final.target',
+                  'systemd-poweroff.service')
+
+
 def volume(root, unit=SERVICE, keys=None, sysctl=None, propagation=None, tmpfile=None,
-           manager=False, observer=None, system_bus=False):
+           manager=False, observer=None, system_bus=False, shutdown=False):
     extra = {}
     directories = DIRECTORIES
     programs = PROGRAMS
@@ -300,6 +327,20 @@ def volume(root, unit=SERVICE, keys=None, sysctl=None, propagation=None, tmpfile
             'etc/systemd/system/observer.service': OBSERVER.replace(
                 b'trames.service', b'trames.service activate.service').replace(b'/bin/observer', b'/bin/observer system'),
         })
+    executables = (INIT, 'usr/lib/systemd/systemd-executor')
+    if shutdown:
+        executables += ('usr/lib/systemd/systemd-shutdown',)
+        for name in SHUTDOWN_UNITS:
+            path = 'usr/lib/systemd/system/' + name
+            extra[path] = (root / path).read_bytes()
+        extra['etc/systemd/system/observer.service'] = extra['etc/systemd/system/observer.service'].replace(
+            b'poweroff-immediate', b'poweroff')
+        conflict = b'Before=shutdown.target\nConflicts=shutdown.target\n'
+        for name in ('dbus.service', 'dbus.socket'):
+            path = 'etc/systemd/system/' + name
+            extra[path] = extra[path].replace(b'[Unit]\n', b'[Unit]\n' + conflict)
+        unit = unit.replace(b'[Unit]\n', b'[Unit]\n' + conflict + b'After=dbus.service\n')
+        unit += b'ExecStop=/bin/dash -ec "echo stopped >>/tmp/actions"\n'
     if keys:
         unit = unit.replace(b'[Service]', b'[Service]\nKeyringMode=shared')
     if propagation:
@@ -315,7 +356,7 @@ def volume(root, unit=SERVICE, keys=None, sysctl=None, propagation=None, tmpfile
         'etc/group': b'root:x:0:\n',
         'etc/machine-id': b'd40458e667e24553be822dbf27801e42\n',
         UNIT: unit, **extra,
-    }, directories=directories, executables=(INIT, 'usr/lib/systemd/systemd-executor'))
+    }, directories=directories, executables=executables)
 
 
 def check_output(output, expected, version):
@@ -386,7 +427,7 @@ def check_service(output):
 
 
 def launch(runner, folder, ram, pid1=False, console=False, service=False, poweroff=False,
-           manager=False, observer_jobs=None, system_bus=False):
+           manager=False, observer_jobs=None, system_bus=False, shutdown=False):
     path = folder / 'launch.ram'
     path.write_bytes(ram)
     # The tty runner streams the guest console to stdout and writes its
@@ -426,17 +467,22 @@ def launch(runner, folder, ram, pid1=False, console=False, service=False, powero
         raise ValueError(out)
     if poweroff:
         if manager and console:
-            check_manager(output, observer_jobs is not None)
+            check_manager(output, observer_jobs is not None, shutdown)
+            if shutdown:
+                check_shutdown(output)
             if observer_jobs is not None:
                 observer_jobs.update(check_observer(output, system_bus))
         elif console:
             check_service(output)
             if 'Powering off immediately: unit trames.service succeeded' not in output:
                 raise ValueError('missing systemd poweroff action')
-        if not re.search(r'^POWER 1 0 $', out, re.M) or data:
+        if not re.search(rf'^POWER 1 {int(shutdown)} $', out, re.M) or data:
             raise ValueError(out)
+    allowed = {167, 220, 280} if manager else {280} if poweroff else set()
+    if shutdown:
+        allowed.add(230)  # mlockall
     if (status != (0x4d350101 if poweroff else 0x4d350000) or 'FAULT 0 0 0\n' not in out or not 0 < stack < 65536
-            or missing - ({167, 220, 280} if manager else {280} if poweroff else set())):
+            or missing - allowed):
         raise ValueError((out, data))
     return data, (calls, faults, stack, ns)
 
@@ -452,6 +498,7 @@ def main():
     boot = parser.add_mutually_exclusive_group()
     boot.add_argument('--poweroff', action='store_true', help='verify successful unit shutdown and readback')
     boot.add_argument('--service', action='store_true', help='verify PID 1 launched the oneshot in its cgroup')
+    boot.add_argument('--shutdown', type=Path, help='run the Debian poweroff transaction after bus validation')
     boot.add_argument('--system-bus', type=Path, help='observe the manager through a socket-activated dbus-daemon')
     boot.add_argument('--observe', type=Path, help='observe the default target and manager jobs over sd-bus')
     boot.add_argument('--manager', action='store_true', help='manage services over the live PID 1 private bus')
@@ -461,6 +508,7 @@ def main():
     parser.add_argument('root', type=Path)
     parser.add_argument('images', nargs='+', type=Path)
     args = parser.parse_args()
+    args.system_bus = args.system_bus or args.shutdown
     observer = args.observe or args.system_bus
     manager = args.manager or bool(observer)
     if (args.propagation or args.tmpfile) and not (args.service or args.poweroff):
@@ -469,7 +517,7 @@ def main():
         parser.error('manager mode uses its own service set')
     archive = volume(args.root, POWER_OFF if args.poweroff else PLACEMENT if args.service else SERVICE,
                      args.keys, args.sysctl, args.propagation, args.tmpfile,
-                     manager, observer, bool(args.system_bus))
+                     manager, observer, bool(args.system_bus), bool(args.shutdown))
     if len(archive) <= 10 * MIB:
         raise ValueError('fixture did not exercise the large archive slot')
     version = native(args.root.resolve()) if args.native else None
@@ -487,7 +535,8 @@ def main():
                     jobs = {} if observer and console else None
                     result = launch(args.runner, folder, ram, pid1=True, console=console,
                                     service=args.service, poweroff=args.poweroff or manager, manager=manager,
-                                    observer_jobs=jobs, system_bus=bool(args.system_bus))
+                                    observer_jobs=jobs, system_bus=bool(args.system_bus),
+                                    shutdown=bool(args.shutdown))
                     if manager:
                         name = 'tty' if console else 'headless'
                         print(name + '-manager', *result[1], flush=True)
@@ -497,7 +546,7 @@ def main():
                             read = ['/bin/cat', '/tmp/events']
                             events, _ = launch(args.runner, folder, bundle(image, archive, read, b'', ENVIRONMENT))
                             check_events(events, jobs)
-                        if data != ACTIONS:
+                        if data != ACTIONS + (b'stopped\n' if args.shutdown else b''):
                             raise ValueError(data)
                         print(name + '-actions', *stats, flush=True)
                     elif args.poweroff:

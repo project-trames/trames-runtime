@@ -104,7 +104,7 @@ pub(super) fn recipient(pid: u32, sig: u32) -> Option<Key> {
                 .borrow()
                 .state
                 .as_ref()
-                .is_some_and(|s| s.blocked(sig));
+                .is_some_and(|s| s.blocked(sig) && !s.waiting_for(sig));
         (blocked, key.tid != pid)
     })
 }

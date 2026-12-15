@@ -33,6 +33,9 @@ pub(super) fn interrupt(key: Key) {
     let mut remaining = None;
     match number {
         95 | 133 | 260 => {}
+        137 => {
+            run.alarms[slot] = None;
+        }
         101 | 115 => {
             let Some(alarm) = run.alarms[slot].take() else {
                 return;

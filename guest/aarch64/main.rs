@@ -180,10 +180,15 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         }
         167 if exec::enabled() && matches!(args[0] as u32, 15 | 16) => process::task_name(args),
         129..=131 | 138 | 240 if exec::enabled() => schedule::family::send(number, args),
-        133 if exec::enabled() => match process::suspend(args) {
-            Ok(ready) => {
+        133 | 137 if exec::enabled() => match process::wait_signal(number, args) {
+            Ok(None) => {
                 frame.x[0] = (-4i64) as u64;
-                return if ready { Action::Deliver } else { Action::Park };
+                return Action::Park;
+            }
+            Ok(Some(signal)) => Ok(signal),
+            Err(4) => {
+                frame.x[0] = (-4i64) as u64;
+                return Action::Deliver;
             }
             Err(e) => Err(e),
         },

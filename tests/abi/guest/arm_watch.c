@@ -368,6 +368,93 @@ static int fd_ops(void){
     return 0;
 }
 
+#define sigtake(set,info,delay) four(137,set,info,delay,8)
+
+static int wait_errors(void){
+    word set=signo(10);
+    struct duration bad={-1,0};
+    check(four(137,1,1,1,7)==-22 && sigtake(1,0,0)==-14);
+    check(sigtake(&set,0,1)==-14 && sigtake(&set,0,&bad)==-22);
+    bad=(struct duration){0,1000000000};
+    check(sigtake(&set,0,&bad)==-22);
+    check(!block(&set) && !deliver(pid(),10));
+    check(sigtake(&set,1,&off.value)==-14);
+    check(sigtake(&set,0,&off.value)==-11);
+    return 0;
+}
+
+static int wait_queue(void){
+    word set=signo(10)|signo(40),old=0;
+    int raw[32]={40,0,-1,0,(int)pid(),(int)call(174,0,0,0),71,1};
+    int info[32]={0};
+    check(!block(&set));
+    check(!call(138,pid(),40,raw));
+    raw[6]++;
+    check(!call(138,pid(),40,raw));
+    check(!deliver(pid(),10) && !deliver(pid(),10));
+    check(sigtake(&set,0,&off.value)==10);
+    check(sigtake(&set,info,&off.value)==40);
+    check(info[0]==40 && info[2]==-1 && info[4]==pid() && info[6]==71 && info[7]==1);
+    check(sigtake(&set,info,0)==40 && info[6]==72);
+    check(sigtake(&set,0,&off.value)==-11);
+    check(!four(135,2,0,&old,8) && (old&set)==set);
+    return 0;
+}
+
+static int wait_child(int mode){
+    word set=signo(mode==0?17:12);
+    int info[32]={0};
+    word action[]={(word)handler,0x10000000,0,0};
+    if(mode==2)check(!four(134,10,action,0,8));
+    check(!block(&set));
+    long parent=pid(),child=childpid();
+    if(!child){
+        check(!later());
+        if(mode)check(!deliver(parent,mode==1?12:10));
+        return 0;
+    }
+    check(child>0);
+    long value=sigtake(&set,info,mode==1?0:&slow.value);
+    if(mode==2)check(value==-4 && caught==10);
+    else {
+        check(value==(mode?12:17) && info[0]==value && info[4]==child);
+        check(info[2]==(mode?0:1) && !info[6]);
+    }
+    check(reap(child));
+    // A second timer must not inherit the interrupted wait's alarm.
+    check(!later() && sigtake(&set,0,&quick.value)==-11);
+    return 0;
+}
+
+static int wait_timeout(void){
+    word set=signo(9)|signo(19);
+    struct duration begin,end;
+    check(!call(113,1,&begin,0) && sigtake(&set,0,&quick.value)==-11);
+    check(!call(113,1,&end,0));
+    check((end.sec-begin.sec)*1000000000+end.sub-begin.sub>=quick.value.sub);
+    return 0;
+}
+
+extern int sigwaitinfo(const void *,void *);
+extern int sigtimedwait(const void *,void *,const struct duration *);
+static int wait_libc(void){
+    word mask[16]={signo(12)};
+    int info[32]={0};
+    check(!block(mask) && !deliver(pid(),12));
+    check(sigwaitinfo(mask,info)==12 && info[0]==12 && info[4]==pid());
+    check(!deliver(pid(),12) && sigtimedwait(mask,0,&quick.value)==12);
+    return 0;
+}
+
+static int suspend_pending(void){
+    word mask=signo(10),empty=0,old=0;
+    word action[]={(word)handler,0,0,0};
+    check(!four(134,10,action,0,8) && !block(&mask) && !deliver(pid(),10));
+    check(!caught && call(133,&empty,8,0)==-4 && caught==10);
+    check(!four(135,2,0,&old,8) && (old&mask)==mask);
+    return 0;
+}
+
 int main(int argc,char **argv){
     if(argc!=2)return 125;
     switch(argv[1][0]){
@@ -402,6 +489,14 @@ int main(int argc,char **argv){
         case 'C':return interrupt_wait(2);
         case 'D':return select_hup();
         case 'E':return fd_ops();
+        case 'F':return wait_errors();
+        case 'G':return wait_queue();
+        case 'H':return wait_child(0);
+        case 'I':return wait_child(1);
+        case 'J':return wait_child(2);
+        case 'K':return wait_timeout();
+        case 'L':return suspend_pending();
+        case 'M':return wait_libc();
         default:return 127;
     }
 }
