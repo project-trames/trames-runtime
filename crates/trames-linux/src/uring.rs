@@ -144,9 +144,15 @@ impl Linux {
         memory: &mut impl trames_memory::CpuMemory,
     ) -> Result<u64> {
         let ring = self.vfs.uring(a[0] as u32)?;
-        register(&ring, a, self.vfs.descriptor_limit(), memory, |fd| {
-            Some(self.vfs.retain_uring_file(fd))
-        })
+        register(
+            &ring,
+            a,
+            self.vfs.descriptor_limit(),
+            self.vfs.memory_resource_limits().locked(),
+            None,
+            memory,
+            |fd| Some(self.vfs.retain_uring_file(fd)),
+        )
         .expect("owner has original Files and pin authority")
     }
 
@@ -293,7 +299,7 @@ impl Linux {
     }
     pub(crate) fn complete_request(
         state: &mut UringState,
-        request: &UringRequest,
+        request: &mut UringRequest,
         result: i32,
         success: bool,
     ) {
@@ -301,7 +307,7 @@ impl Linux {
     }
     fn post_uring_completion(
         state: &mut UringState,
-        request: &UringRequest,
+        request: &mut UringRequest,
         result: i32,
         flags: u32,
         terminal: Option<bool>,
@@ -459,214 +465,8 @@ pub(crate) fn setup_parameters(
     Ok((layout, output))
 }
 
-/// One registration algorithm over original OFDs and the original ring.
-/// Structural pinning can defer before any registration change is published.
-pub(crate) fn register(
-    ring: &Arc<Uring>,
-    mut a: [u64; 6],
-    nofile: u32,
-    memory: &mut impl trames_memory::CpuMemory,
-    mut accept: impl FnMut(u32) -> Option<Result<trames_vfs::UringFile>>,
-) -> Option<Result<u64>> {
-    // The Linux ABI declares both opcode and nr_args as unsigned int. Decode
-    // them once for direct controls and original-memory pinning alike, without
-    // changing the guest's preserved register values.
-    a[1] = u64::from(a[1] as u32);
-    a[3] = u64::from(a[3] as u32);
-    let deferred = std::cell::Cell::new(false);
-    let mut accepted_originals = Vec::new();
-    let mut retired_graph = Vec::new();
-    let mut capture = |fd| {
-        let file = accept(fd).unwrap_or_else(|| {
-            deferred.set(true);
-            Err(Errno(95))
-        })?;
-        let (bound, retired) = ring.bind_file_deferred(&file);
-        if !retired.is_empty() {
-            retired_graph.push(retired);
-        }
-        accepted_originals.push(file);
-        bound
-    };
-    let mut imports = Vec::new();
-    let mut updates = Vec::new();
-    let mut retired_updates = Vec::new();
-    let mut retired_files = None;
-    let mut retired_buffers = None;
-    let mut retired_event = None;
-    let mut state = ring.state.lock().unwrap();
-    let value = (|| match a[1] as u32 {
-        22 | 23 | 26 => buffers::register_ring(&mut state, a, memory, &deferred),
-        0 => {
-            if state.buffers.is_some() {
-                return Err(Errno(16));
-            }
-            if a[3] == 0 || a[3] > 1024 {
-                return Err(Errno(22));
-            }
-            Linux::check(memory, a[2], a[3] as usize * 16, Access::Read)?;
-            let mut total = 0u64;
-            let mut vectors = Vec::new();
-            for i in 0..a[3] {
-                let address = memory.read_u64(a[2] + i * 16).map_err(|_| Errno(14))?;
-                let length = memory.read_u64(a[2] + i * 16 + 8).map_err(|_| Errno(14))?;
-                total = total
-                    .checked_add(length)
-                    .filter(|n| *n <= 64 * 1024 * 1024)
-                    .ok_or(Errno(12))?;
-                if length == 0 {
-                    return Err(Errno(14));
-                }
-                vectors.push((address, length as usize));
-            }
-            let buffers = vectors
-                .into_iter()
-                .map(|(address, length)| {
-                    memory
-                        .pin_buffer_rw(address, length)
-                        .unwrap_or_else(|| {
-                            deferred.set(true);
-                            Err(trames_memory::MemoryError::BackingIo(95))
-                        })
-                        .map(std::sync::Arc::new)
-                        .map_err(|e| match e {
-                            trames_memory::MemoryError::BackingIo(95) => Errno(95),
-                            trames_memory::MemoryError::Limit => Errno(12),
-                            _ => Errno(14),
-                        })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            state.buffers = Some(buffers);
-            Ok(0)
-        }
-        1 => {
-            if a[2] != 0 || a[3] != 0 {
-                return Err(Errno(22));
-            }
-            retired_buffers = Some(state.buffers.take().ok_or(Errno(6))?);
-            Ok(0)
-        }
-        2 => {
-            if state.files.is_some() {
-                return Err(Errno(16));
-            }
-            uring::file_count(a[3] as u32, nofile)?;
-            Linux::check(memory, a[2], a[3] as usize * 4, Access::Read)?;
-            for i in 0..a[3] {
-                let accepted = (|| {
-                    let fd = memory
-                        .read_array::<4>(a[2] + i * 4)
-                        .map_err(|_| Errno(14))?;
-                    let fd = i32::from_le_bytes(fd);
-                    if fd == -1 {
-                        Ok(None)
-                    } else {
-                        capture(fd as u32).map(Some)
-                    }
-                })()?;
-                imports.push(accepted);
-            }
-            state.files = Some(std::mem::take(&mut imports));
-            Ok(0)
-        }
-        3 => {
-            if a[2] != 0 || a[3] != 0 {
-                return Err(Errno(22));
-            }
-            retired_files = Some(state.files.take().ok_or(Errno(6))?);
-            Ok(0)
-        }
-        4 => {
-            if a[3] != 1 {
-                return Err(Errno(22));
-            }
-            if state.eventfd.is_some() {
-                return Err(Errno(16));
-            }
-            let fd = u32::from_le_bytes(memory.read_array(a[2]).map_err(|_| Errno(14))?);
-            state.eventfd = Some({
-                let file = capture(fd)?;
-                if !file.is_eventfd() {
-                    return Err(Errno(22));
-                }
-                file
-            });
-            Ok(0)
-        }
-        5 => {
-            if a[2] != 0 || a[3] != 0 {
-                return Err(Errno(22));
-            }
-            retired_event = Some(state.eventfd.take().ok_or(Errno(6))?);
-            Ok(0)
-        }
-        6 => {
-            let input = memory.read_array::<16>(a[2]).map_err(|_| Errno(14))?;
-            if u32_at(&input, 4) != 0 || a[3] == 0 {
-                return Err(Errno(22));
-            }
-            let offset = u32_at(&input, 0) as usize;
-            let address = u64_at(&input, 8);
-            let files = state.files.as_mut().ok_or(Errno(6))?;
-            if offset
-                .checked_add(a[3] as usize)
-                .is_none_or(|end| end > files.len())
-            {
-                return Err(Errno(22));
-            }
-            Linux::check(memory, address, a[3] as usize * 4, Access::Read)?;
-            let mut changed = 0;
-            let mut first_error = None;
-            for i in 0..a[3] as usize {
-                let fd = i32::from_le_bytes(
-                    memory
-                        .read_array(address + i as u64 * 4)
-                        .map_err(|_| Errno(14))?,
-                );
-                let file = match fd {
-                    -2 => {
-                        changed += 1;
-                        continue;
-                    }
-                    -1 => Ok(None),
-                    _ => capture(fd as u32).map(Some),
-                };
-                match file {
-                    Ok(file) => {
-                        updates.push((offset + i, file));
-                        changed += 1;
-                    }
-                    Err(e) if changed == 0 => {
-                        first_error = Some(e);
-                        break;
-                    }
-                    Err(_) => break,
-                }
-            }
-            if deferred.get() {
-                return Err(Errno(95));
-            }
-            if let Some(error) = first_error {
-                return Err(error);
-            }
-            for (index, file) in updates.drain(..) {
-                if let Some(old) = std::mem::replace(&mut files[index], file) {
-                    retired_updates.push(old);
-                }
-            }
-            Ok(changed)
-        }
-        8 => probe(a, memory),
-        // Async-only eventfd needs an execution-context distinction.
-        _ => Err(Errno(22)),
-    })();
-    drop(state);
-    if deferred.get() {
-        None
-    } else {
-        Some(value)
-    }
-}
+pub(crate) mod resources;
+pub(crate) use resources::register;
 
 /// Native SQE open bits enter the same canonical VFS format as syscall open.
 /// The default ARM graph compiles to the original identity operation.
@@ -699,6 +499,8 @@ pub(crate) fn import_request(
         |address, flags| time::deadline(memory, address, flags, clock).map(|d| d.0);
 
     let mut request = UringRequest {
+        file_tag: Default::default(),
+        buffer_tag: Default::default(),
         owner: memory.instruction_identity().0,
         task,
         resources: trames_vfs::CgroupResourceContext::capture(),
@@ -775,7 +577,9 @@ pub(crate) fn import_request(
         .map_or(!absolute, |how| how.resolve().needs_base(absolute));
     if takes_file || path_op && s.fd() != -100 && needs_base {
         let file = if s.flags() & 1 != 0 || s.opcode() == 14 && s.op_flags() & 8 != 0 {
-            state.fixed_file(s.fd() as usize).ok_or(Errno(9))
+            state
+                .fixed_file(s.fd() as usize, &mut request.file_tag)
+                .ok_or(Errno(9))
         } else {
             accept(s.fd() as u32)?
         };
@@ -791,7 +595,7 @@ pub(crate) fn import_request(
     }
     if matches!(s.opcode(), 4 | 5) {
         let index = u16::from_le_bytes(s.0[40..42].try_into().unwrap()) as usize;
-        match state.buffer(index) {
+        match state.buffer(index, &mut request.buffer_tag) {
             Some(buffer)
                 if memory
                     .check_user_range(s.address(), s.length() as usize)
@@ -1781,3 +1585,6 @@ pub(crate) mod tests {
         assert!(l.uring_deadline().is_some());
     }
 }
+
+#[cfg(test)]
+mod resource_tests;

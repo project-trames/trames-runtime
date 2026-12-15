@@ -179,7 +179,7 @@ impl Layout {
         for (i, v) in [
             (0, entries),
             (4, cq_entries),
-            (20, 1 | 2 | (1 << 8) | (1 << 15)),
+            (20, 1 | 2 | (1 << 8) | (1 << 10) | (1 << 15)),
             (40, 0),
             (44, 4),
             (48, 8),
@@ -355,5 +355,6 @@ pub fn file_count(n: u32, nofile: u32) -> Result<()> {
 mod queue;
 pub use queue::{Cancel, Entry, Queue, UringRunning};
 
+pub mod resources;
 #[cfg(test)]
 mod tests;

@@ -491,7 +491,17 @@ fn signalfd_uring_read_vector_fixed_and_poll_keep_submitter_and_original_ofd() {
         };
         if op == 4 {
             register_buffers(&mut l, &mut m, fd, 0x3000, 128);
-            pin = Some(r.state.lock().unwrap().buffers.as_ref().unwrap()[0].clone());
+            pin = Some(
+                r.state
+                    .lock()
+                    .unwrap()
+                    .buffers
+                    .as_ref()
+                    .unwrap()
+                    .get(0)
+                    .unwrap()
+                    .clone(),
+            );
             entry[40..42].copy_from_slice(&0u16.to_le_bytes());
         }
         l.vfs.close(signal).unwrap();
@@ -724,7 +734,16 @@ fn fixed_request_keeps_pin_and_ofd_across_unmap_unregister_and_epoch_handoff() {
     let owner = m.instruction_identity().0;
     let [reader, writer] = l.vfs.pipe(0).unwrap();
     register_buffers(&mut l, &mut m, fd, 0x3ffe, 4);
-    let pin = r.state.lock().unwrap().buffers.as_ref().unwrap()[0].clone();
+    let pin = r
+        .state
+        .lock()
+        .unwrap()
+        .buffers
+        .as_ref()
+        .unwrap()
+        .get(0)
+        .unwrap()
+        .clone();
     register_files(&mut l, &mut m, fd, &[reader as i32]);
     l.vfs.close(reader).unwrap();
     let [replacement, _] = l.vfs.pipe(0).unwrap();
@@ -953,8 +972,14 @@ fn ring_fd_aliases_share_one_fixed_table_per_task_and_execute_same_queue() {
     assert!(Arc::ptr_eq(&a.rings[&fd], &a.rings[&alias]));
     assert!(Arc::ptr_eq(&a.rings[&alias], &a.rings[&second]));
     assert!(Arc::ptr_eq(&a.rings[&fd], &b.rings[&fd]));
-    assert!(r.state.lock().unwrap().files.as_ref().unwrap()[0]
+    assert!(r
+        .state
+        .lock()
+        .unwrap()
+        .files
         .as_ref()
+        .unwrap()
+        .get(0)
         .unwrap()
         .shared_file()
         .is_some());

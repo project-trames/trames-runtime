@@ -179,6 +179,14 @@ impl Execution {
             return Some(Err(Errno(11)));
         };
         parsed.resources = request.resources.clone();
+        // Replayed operands keep the original slot's tag, even if it was
+        // removed while this request waited for user pages.
+        if request.file.is_some() {
+            parsed.file_tag = std::mem::take(&mut request.file_tag);
+        }
+        if request.buffer.is_some() {
+            parsed.buffer_tag = std::mem::take(&mut request.buffer_tag);
+        }
         if let Some(original) = &request.file {
             parsed.file = Some(original.clone());
             parsed.resource = request.resource.take();
@@ -412,9 +420,9 @@ impl UringActor {
             let mut retired = Vec::new();
             let mut state = ring.state.lock().unwrap();
             let mut pending = std::mem::take(&mut state.pending);
-            while let Some(request) = pending.pop_front() {
+            while let Some(mut request) = pending.pop_front() {
                 if request.owner == owner && request.task == task {
-                    Linux::complete_request(&mut state, &request, -125, false);
+                    Linux::complete_request(&mut state, &mut request, -125, false);
                     retired.push(request);
                 } else {
                     state.pending.push_back(request);

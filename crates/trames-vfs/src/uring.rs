@@ -3,7 +3,10 @@
 //! in trames-linux; no guest FD or guest-selected path becomes a host FD/path.
 use super::*;
 use std::time::Instant;
-use trames_kernel_files::uring::RingMemory;
+use trames_kernel_files::uring::{
+    resources::{Account, Charge, Table, Tag},
+    RingMemory,
+};
 pub use trames_kernel_files::uring::{
     Layout as UringLayout, UringSqe, URING_MAX_ENTRIES, URING_OPS, URING_SQ_ARRAY,
 };
@@ -222,11 +225,13 @@ impl RetainedFd {
             .anonymous
             .as_ref()
             .is_some_and(|a| matches!(a, events::Anonymous::Uring(_)))
-            || matches!(
-                open.kind,
-                FdKind::Stdin | FdKind::Stdout | FdKind::Stderr | FdKind::Terminal
-            )
         {
+            return Err(Errno(9));
+        }
+        if matches!(
+            open.kind,
+            FdKind::Stdin | FdKind::Stdout | FdKind::Stderr | FdKind::Terminal
+        ) {
             return Err(Errno(95));
         }
         Ok(())
@@ -289,6 +294,8 @@ impl Vfs {
 }
 #[derive(Clone)]
 pub struct UringRequest {
+    pub file_tag: Tag,
+    pub buffer_tag: Tag,
     pub owner: u64,
     pub task: u32,
     /// Original acceptance origin also covers stateless fast requests which
@@ -300,7 +307,7 @@ pub struct UringRequest {
     pub execution: Option<Arc<dyn UringExecutionLease>>,
     pub source: Option<std::sync::Weak<dyn UringSource>>,
     pub file: Option<UringFile>,
-    pub buffer: Option<Arc<trames_memory::PinnedBuffer>>,
+    pub buffer: Option<Arc<UringPin>>,
     pub selection: Option<UringSelection>,
     pub selected_identity: Option<u64>,
     pub error: Option<Errno>,
@@ -392,8 +399,8 @@ pub struct UringState {
     pub pending: VecDeque<UringRequest>,
     pub provided: BTreeMap<u16, UringBufferGroup>,
     pub retired_groups: BTreeMap<u64, UringBufferGroup>,
-    pub files: Option<Vec<Option<UringFile>>>,
-    pub buffers: Option<Vec<Arc<trames_memory::PinnedBuffer>>>,
+    pub files: Option<Table<UringFile>>,
+    pub buffers: Option<Table<Arc<UringPin>>>,
     pub eventfd: Option<UringFile>,
 }
 /// Opaque traversal lifetimes, retired after the caller releases ring metadata.
@@ -405,6 +412,8 @@ impl UringRetirement {
 }
 /// Unpublished original ring and FD reservation retained through page admission.
 pub struct UringPreparation {
+    account: Option<Arc<Account>>,
+    limits: MemoryResourceLimits,
     layout: UringLayout,
     open: Option<OpenDescription>,
     reservation: Option<fd_table::ReservedFd>,
@@ -423,6 +432,8 @@ impl UringPreparation {
         }
         let pages = self.pages.bytes.clone();
         let ring = Arc::new(Uring {
+            account: self.account.clone(),
+            limits: self.limits.clone(),
             layout: self.layout,
             entries: self.layout.entries(),
             cq_entries: self.layout.cq_entries(),
@@ -453,7 +464,19 @@ impl UringPreparation {
         )))
     }
 }
+pub struct UringPin {
+    pin: trames_memory::PinnedBuffer,
+    _charge: Option<Charge>,
+}
+impl std::ops::Deref for UringPin {
+    type Target = trames_memory::PinnedBuffer;
+    fn deref(&self) -> &Self::Target {
+        &self.pin
+    }
+}
 pub struct Uring {
+    account: Option<Arc<Account>>,
+    limits: MemoryResourceLimits,
     pub layout: UringLayout,
     pub entries: u32,
     pub cq_entries: u32,
@@ -480,6 +503,26 @@ impl RingMemory for Uring {
     }
 }
 impl Uring {
+    pub fn pin_limit(&self) -> u64 {
+        self.limits.locked()
+    }
+    pub fn pin(
+        &self,
+        base: u64,
+        len: u64,
+        limit: u64,
+        acquire: impl FnOnce() -> Result<trames_memory::PinnedBuffer>,
+    ) -> Result<Arc<UringPin>> {
+        let charge = self
+            .account
+            .as_ref()
+            .map(|a| a.charge(base, len, limit))
+            .transpose()?;
+        Ok(Arc::new(UringPin {
+            pin: acquire()?,
+            _charge: charge,
+        }))
+    }
     pub fn bind_file(self: &Arc<Self>, file: &UringFile) -> Result<UringFile> {
         self.bind_file_deferred(file).0
     }
@@ -734,7 +777,28 @@ impl Vfs {
         file.set_len((ring_bytes + sqe_bytes) as usize)
             .map_err(storage::host_errno)?;
         let pages = mapped::uring_pages(open.node.as_ref().unwrap(), ring_bytes + sqe_bytes)?;
+        // Only ring creation consults the per-environment user index.
+        // Pin and final unpin use the original user's atomic page counter.
+        let account = if self.credentials.has_cap(capabilities::IPC_LOCK) {
+            None
+        } else {
+            let mut users = self.next_open.uring_users.lock().unwrap();
+            let uid = self.credentials.uid;
+            Some(
+                users
+                    .get(&uid)
+                    .and_then(std::sync::Weak::upgrade)
+                    .unwrap_or_else(|| {
+                        users.retain(|_, account| account.strong_count() != 0);
+                        let account = Arc::new(Account::default());
+                        users.insert(uid, Arc::downgrade(&account));
+                        account
+                    }),
+            )
+        };
         Ok(UringPreparation {
+            account,
+            limits: self.memory_resource_limits.clone(),
             layout,
             open: Some(open),
             resources: CgroupResourceContext::capture(),
@@ -987,7 +1051,8 @@ mod original_tests {
             assert!(accepted.shared_file().is_none());
             assert_eq!(accepted.file_target().is_some(), regular);
             let (ring_fd, ring) = v.uring_create(4, 8).unwrap();
-            ring.state.lock().unwrap().files = Some(vec![Some(ring.bind_file(&accepted).unwrap())]);
+            ring.state.lock().unwrap().files =
+                Some(Table::single(ring.bind_file(&accepted).unwrap()));
             drop(accepted);
             assert_eq!(files.close(fd, 1), Some(Ok(())));
             assert_eq!(v.eventfd(99, 0).unwrap(), fd);
@@ -1001,9 +1066,9 @@ mod original_tests {
                     .files
                     .take()
                     .unwrap()
-                    .pop()
+                    .get(0)
                     .unwrap()
-                    .unwrap();
+                    .clone();
                 let bytes = paths
                     .uring_query(|v| v.with_uring_fd(&accepted, |v, alias| v.read(alias, 8)))
                     .unwrap()

@@ -105,8 +105,8 @@ impl ControlStateOps for State {
                             .iter()
                             .position(|p| Some(p.sequence) == r.timeout_target)
                         {
-                            let target = self.pending.remove(i).unwrap();
-                            self.terminal(&target, Err(Errno(125)));
+                            let mut target = self.pending.remove(i).unwrap();
+                            self.terminal(&mut target, Err(Errno(125)));
                             retired.push(target);
                         }
                         if s.op_flags() & 32 != 0 {
@@ -187,8 +187,8 @@ impl ControlStateOps for State {
         let mut i = 0;
         while i < self.pending.len() {
             if cancel.matches(&self.pending[i].running()) && (all || cancelled == 0) {
-                let target = self.pending.remove(i).unwrap();
-                self.terminal(&target, Err(Errno(125)));
+                let mut target = self.pending.remove(i).unwrap();
+                self.terminal(&mut target, Err(Errno(125)));
                 retired.push(target);
                 cancelled += 1;
             } else {

@@ -90,10 +90,22 @@ impl Call {
     /// commands keep their normal direct path; a genuine admission miss can
     /// still use this same original-resource structural route afterwards.
     pub fn preflight(self) -> bool {
-        !matches!(self,Self::Memory(Memory::Register{operation}) if !matches!(operation,0|22))
+        match self {
+            Self::Memory(register @ Memory::Register { .. }) => register.pins_user_pages(),
+            _ => true,
+        }
     }
 }
 impl Memory {
+    /// Pinning must start and resume on the same original-mm route.
+    pub fn pins_user_pages(self) -> bool {
+        matches!(
+            self,
+            Self::Register {
+                operation: 0 | 15 | 16 | 22
+            }
+        )
+    }
     /// Original-mm edits with no task/image replacement or imported I/O work.
     /// Provider coupling is checked separately by the original domain index.
     pub fn shootdown(self) -> bool {

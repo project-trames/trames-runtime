@@ -649,7 +649,10 @@ fn ring_registration_and_queued_rights_observe_cycles_in_both_admission_orders()
             );
             assert!(matches!(ring.bind_file(&file), Err(Errno(95))));
         } else {
-            ring.state.lock().unwrap().files = Some(vec![Some(ring.bind_file(&file).unwrap())]);
+            ring.state.lock().unwrap().files =
+                Some(trames_kernel_files::uring::resources::Table::single(
+                    ring.bind_file(&file).unwrap(),
+                ));
             assert_eq!(
                 tx.send_local_message(b"r", 0, &rights, [1, 0, 0]),
                 Some(Err(Errno(95)))
@@ -782,7 +785,9 @@ fn opaque_ring_ownership_rejects_cycles_and_final_close_needs_no_owner_reap() {
     let [a, b] = v.socketpair(1, 1, 0).unwrap();
     let (fd, ring) = v.uring_create(4, 8).unwrap();
     let carried = v.retain_uring_file(a).unwrap();
-    ring.state.lock().unwrap().files = Some(vec![Some(ring.bind_file(&carried).unwrap())]);
+    ring.state.lock().unwrap().files = Some(trames_kernel_files::uring::resources::Table::single(
+        ring.bind_file(&carried).unwrap(),
+    ));
     let original = opaque(&mut v, fd);
     let factory = v.descriptor_factory();
     let rights = factory.send_local_rights(&[fd]).unwrap().unwrap();

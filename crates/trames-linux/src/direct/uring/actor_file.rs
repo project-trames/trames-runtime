@@ -9,7 +9,7 @@ pub(super) struct FileIo {
     pub(super) wait_revision: u64,
     dependency: Option<Box<FileDependency>>,
     parts: Vec<(u64, usize)>,
-    buffer: Option<Arc<trames_memory::PinnedBuffer>>,
+    buffer: Option<Arc<trames_vfs::UringPin>>,
     address: u64,
     copyout: Option<FileCopyout>,
 }

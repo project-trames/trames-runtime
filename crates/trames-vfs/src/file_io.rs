@@ -298,8 +298,7 @@ impl FileEpoch {
             let retained = state
                 .files
                 .iter()
-                .flatten()
-                .flatten()
+                .flat_map(|table| table.values())
                 .chain(state.pending.iter().filter_map(|r| r.file.as_ref()));
             for file in retained {
                 if let std::collections::btree_map::Entry::Vacant(slot) =

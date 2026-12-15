@@ -4,21 +4,23 @@
 //! numeric-FD replacement; the original source drives its page wait.
 use super::*;
 use crate::direct::file_input::{Bytes, Reader};
-use trames_memory::{CpuMemory, PageWait, PinnedBuffer};
+use trames_kernel::files::uring::resources::Tag;
+use trames_memory::{CpuMemory, PageWait};
 use trames_vfs::UringFile;
+use trames_vfs::UringPin as PinnedBuffer;
 
 // Reserve the largest iovec and pathname import while a request is incomplete,
 // so completing metadata cannot grow beyond the ring's accepted batch budget.
 pub(crate) const RESERVED_METADATA: usize = 512 + 1024 * 16 + 4096;
 pub(crate) trait Resources {
-    fn fixed_file(&self, index: usize) -> Option<UringFile>;
-    fn buffer(&self, index: usize) -> Option<Arc<PinnedBuffer>>;
+    fn fixed_file(&self, index: usize, _tag: &mut Tag) -> Option<UringFile>;
+    fn buffer(&self, index: usize, _tag: &mut Tag) -> Option<Arc<PinnedBuffer>>;
 }
 impl Resources for UringState {
-    fn fixed_file(&self, index: usize) -> Option<UringFile> {
-        self.files.as_ref()?.get(index)?.clone()
+    fn fixed_file(&self, index: usize, _tag: &mut Tag) -> Option<UringFile> {
+        self.files.as_ref()?.get(index).cloned()
     }
-    fn buffer(&self, index: usize) -> Option<Arc<PinnedBuffer>> {
+    fn buffer(&self, index: usize, _tag: &mut Tag) -> Option<Arc<PinnedBuffer>> {
         self.buffers.as_ref()?.get(index).cloned()
     }
 }
@@ -78,17 +80,29 @@ struct Original<'a> {
     ring: &'a Uring,
 }
 impl Resources for Original<'_> {
-    fn fixed_file(&self, index: usize) -> Option<UringFile> {
-        self.pending
-            .file
-            .clone()
-            .or_else(|| self.ring.state.lock().unwrap().fixed_file(index))
+    fn fixed_file(&self, index: usize, tag: &mut Tag) -> Option<UringFile> {
+        self.pending.file.clone().or_else(|| {
+            self.ring
+                .state
+                .lock()
+                .unwrap()
+                .files
+                .as_ref()?
+                .acquire(index, tag)
+                .cloned()
+        })
     }
-    fn buffer(&self, index: usize) -> Option<Arc<PinnedBuffer>> {
-        self.pending
-            .buffer
-            .clone()
-            .or_else(|| self.ring.state.lock().unwrap().buffer(index))
+    fn buffer(&self, index: usize, tag: &mut Tag) -> Option<Arc<PinnedBuffer>> {
+        self.pending.buffer.clone().or_else(|| {
+            self.ring
+                .state
+                .lock()
+                .unwrap()
+                .buffers
+                .as_ref()?
+                .acquire(index, tag)
+                .cloned()
+        })
     }
 }
 impl Pending {

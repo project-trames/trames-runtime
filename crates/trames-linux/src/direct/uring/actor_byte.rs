@@ -39,7 +39,7 @@ pub(super) fn signal(
             parts,
             memory,
             s.opcode() == 1,
-            request.buffer.as_deref(),
+            request.buffer.as_deref().map(|p| &**p),
         )
         .map(|n| (n as i32, n == request.requested)),
     )

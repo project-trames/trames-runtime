@@ -25,6 +25,7 @@ impl PreparedPair {
 
 #[derive(Clone)]
 pub struct DescriptorFactory {
+    pub memory_limits: MemoryResourceLimits,
     monotonic: trames_shared::monotonic::Monotonic,
     pub(super) fence_origin: std::time::Instant,
     pub(super) files: SharedFiles,
@@ -44,6 +45,9 @@ pub struct DescriptorFactory {
     pub(super) binder: Arc<binder::Contexts>,
 }
 pub(super) struct OpenIds {
+    pub(super) uring_users: std::sync::Mutex<
+        BTreeMap<u32, std::sync::Weak<trames_kernel_files::uring::resources::Account>>,
+    >,
     next: AtomicU64,
     pub(super) epolls: Arc<epoll_graph::Graph>,
 }
@@ -51,6 +55,7 @@ impl Default for OpenIds {
     fn default() -> Self {
         Self {
             next: AtomicU64::new(1),
+            uring_users: Default::default(),
             epolls: Arc::default(),
         }
     }
@@ -61,6 +66,7 @@ pub(super) fn next_id(ids: &OpenIds) -> u64 {
 impl Vfs {
     pub fn descriptor_factory(&self) -> DescriptorFactory {
         DescriptorFactory {
+            memory_limits: self.memory_resource_limits.clone(),
             monotonic: self.monotonic.clone(),
             fence_origin: self
                 .pseudo

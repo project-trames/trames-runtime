@@ -102,6 +102,20 @@ fn complete_structural_family_and_ring_controls_share_one_original_dispatch_cont
         root.memory.write_array(0x1b0c, 7u16.to_le_bytes()).unwrap();
         root.memory.write_array(0x1b40, 7u32.to_le_bytes()).unwrap();
         root.memory.write_array(0x1b8c, 7u16.to_le_bytes()).unwrap();
+        // Extended registrations and updates use byte-sized headers. The
+        // second work item must still run when there is just one worker.
+        for (address, words) in [
+            (0x1c00, [1u64, 0, 0x1700, 0]),
+            (0x1c20, [0, 0x1720, 0, 1]),
+            (0x1c40, [1, 0, 0x1600, 0]),
+            (0x1c60, [0, 0x1600, 0, 1]),
+        ] {
+            for (index, word) in words.into_iter().enumerate() {
+                root.memory
+                    .write_array(address + index as u64 * 8, word.to_le_bytes())
+                    .unwrap();
+            }
+        }
         if filter {
             filtered(&mut k, &mut root);
         }
@@ -133,6 +147,12 @@ fn complete_structural_family_and_ring_controls_share_one_original_dispatch_cont
             (5, 0, 0, -6),
             (8, 0x1800, 64, 0),
             (3, 0, 0, 0),
+            (13, 0x1c00, 32, 0),
+            (14, 0x1c20, 32, 1),
+            (3, 0, 0, 0),
+            (15, 0x1c40, 32, 0),
+            (16, 0x1c60, 32, 1),
+            (1, 0, 0, 0),
             (22, 0x1b00, 1, 0),
             (26, 0x1b40, 1, 0),
             (23, 0x1b80, 1, 0),

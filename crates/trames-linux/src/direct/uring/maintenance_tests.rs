@@ -180,7 +180,11 @@ fn registration_fault_keeps_each_accepted_slot_after_numeric_fd_reuse() {
     memory.write_array(0x3000, second.to_le_bytes()).unwrap();
     let attempt = direct.resume(wait, &mut memory);
     assert_eq!(ready(&direct, attempt, &mut memory), Ok(0));
-    let files = ring.state.lock().unwrap().files.clone().unwrap();
+    let files = {
+        let state = ring.state.lock().unwrap();
+        let f = state.files.as_ref().unwrap();
+        [f.get(0).cloned(), f.get(1).cloned()]
+    };
     assert_eq!(
         files[0]
             .as_ref()
@@ -233,7 +237,16 @@ fn buffer_registration_reuses_original_iovec_after_its_length_page_arrives() {
     memory.write_array(0x3000, 8u64.to_le_bytes()).unwrap();
     let attempt = direct.resume(wait, &mut memory);
     assert_eq!(ready(&direct, attempt, &mut memory), Ok(0));
-    let buffer = ring.state.lock().unwrap().buffers.as_ref().unwrap()[0].clone();
+    let buffer = ring
+        .state
+        .lock()
+        .unwrap()
+        .buffers
+        .as_ref()
+        .unwrap()
+        .get(0)
+        .unwrap()
+        .clone();
     assert!(buffer.range(0x4000, 8).is_ok());
     assert!(buffer.range(0x4100, 8).is_err());
 }
@@ -807,4 +820,65 @@ fn original_poll_keeps_native_backend_failure_but_ready_results_win_stale_intere
             );
         }
     }
+}
+
+#[test]
+fn buffer_update_parks_without_publishing_and_resumes_with_the_original_pin() {
+    use trames_memory::{Permissions, PAGE_SIZE};
+    let (mut linux, mut memory, fd, ring) = setup(8);
+    memory.unmap(0x3000, PAGE_SIZE).unwrap();
+    let page = crate::direct::file::copyout_tests::install(&mut memory, 0x3000);
+    memory.write_array(0x1000, [0u8; 32]).unwrap();
+    memory
+        .write_array(0x1000, ((1u64 << 32) | 2).to_le_bytes())
+        .unwrap();
+    assert_eq!(
+        linux.uring_register([fd as u64, 15, 0x1000, 32, 0, 0], &mut memory),
+        Ok(0)
+    );
+    for (i, word) in [0u64, 0x2ff0, 0, 2].into_iter().enumerate() {
+        memory
+            .write_array(0x1000 + 8 * i as u64, word.to_le_bytes())
+            .unwrap();
+    }
+    memory.write_array(0x2ff0, 0x4000u64.to_le_bytes()).unwrap();
+    memory.write_array(0x2ff8, 8u64.to_le_bytes()).unwrap();
+    memory.write_array(0x4000, *b"original").unwrap();
+    let direct = caller(&linux, &memory);
+    let target: Arc<dyn IoWake> = Arc::new(Target);
+    let wake = Arc::downgrade(&target);
+    let wait = blocked(
+        direct
+            .start(
+                427,
+                [fd as u64, 16, 0x1000, 32, 0, 0],
+                &mut memory,
+                7,
+                &wake,
+                None,
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        ring.state
+            .lock()
+            .unwrap()
+            .buffers
+            .as_ref()
+            .unwrap()
+            .values()
+            .count(),
+        0
+    );
+    memory.unmap(0x4000, PAGE_SIZE).unwrap();
+    memory.map(0x4000, PAGE_SIZE, Permissions::RW).unwrap();
+    memory.write_array(0x4000, *b"replaced").unwrap();
+    page.finish();
+    memory.write_array(0x3000, [0u8; 16]).unwrap();
+    let attempt = direct.resume(wait, &mut memory);
+    assert_eq!(ready(&direct, attempt, &mut memory), Ok(2));
+    let state = ring.state.lock().unwrap();
+    let buffers = state.buffers.as_ref().unwrap();
+    assert_eq!(buffers.get(0).unwrap().read(0, 8).unwrap(), b"original");
+    assert!(buffers.get(1).is_none());
 }

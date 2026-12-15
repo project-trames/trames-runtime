@@ -7,6 +7,7 @@ pub struct Registration {
     files: trames_vfs::SharedFiles,
     bytes: file_input::Bytes,
     accepted: Vec<(u32, Result<UringFile>)>,
+    pins: crate::uring::resources::Pins,
     output: crate::copy_replay::Replay,
     result: Option<Result<u64>>,
     resources: trames_vfs::CgroupResourceContext,
@@ -24,6 +25,7 @@ impl Registration {
             files,
             bytes: Default::default(),
             accepted: Vec::new(),
+            pins: Vec::new(),
             output: Default::default(),
             result: None,
             resources,
@@ -49,6 +51,11 @@ impl Registration {
                 &self.ring,
                 self.args,
                 self.files.descriptor_limit(),
+                source.resources.as_ref().map_or_else(
+                    || self.ring.pin_limit(),
+                    |factory| factory.memory_limits.locked(),
+                ),
+                Some(&mut self.pins),
                 &mut imported,
                 |fd| {
                     let result = if let Some((original, result)) = self.accepted.get(cursor) {

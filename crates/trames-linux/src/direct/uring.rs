@@ -212,7 +212,7 @@ impl RequestOps for Request {
                         parts,
                         memory,
                         s.opcode() == 1,
-                        self.buffer.as_deref(),
+                        self.buffer.as_deref().map(|p| &**p),
                     )
                     .map(|n| n as i32)
                 });
@@ -343,11 +343,24 @@ pub(crate) trait StateOps: Sized {
         result: Result<(i32, bool)>,
         flags: u32,
     ) -> (bool, Option<Request>);
-    fn terminal(&mut self, r: &Request, result: Result<i32>);
-    fn post(&mut self, r: &Request, result: Result<i32>, flags: u32, terminal: Option<bool>);
+    fn terminal(&mut self, r: &mut Request, result: Result<i32>);
+    fn post(&mut self, r: &mut Request, result: Result<i32>, flags: u32, terminal: Option<bool>);
 }
 impl StateOps for State {
-    fn insert(&mut self, r: Request) {
+    fn insert(&mut self, mut r: Request) {
+        // Only an accepted SQE may hold a retirement notification. An
+        // uncommitted batch can be discarded after releasing the ring lock.
+        let s = &r.sqe;
+        if r.file.is_some() && (s.flags() & 1 != 0 || s.opcode() == 14 && s.op_flags() & 8 != 0) {
+            if let Some(files) = &self.files {
+                files.acquire(s.fd() as usize, &mut r.file_tag);
+            }
+        }
+        if r.buffer.is_some() {
+            if let Some(buffers) = &self.buffers {
+                buffers.acquire(s.buffer_group() as usize, &mut r.buffer_tag);
+            }
+        }
         self.queue.insert(r.entry());
         self.pending.push_back(r);
     }
@@ -367,7 +380,7 @@ impl StateOps for State {
                 r.file.as_ref().is_some_and(|f| f.datagram())
             });
         self.post(
-            &r,
+            &mut r,
             Ok(value),
             flags | if more { 2 } else { 0 },
             (!more).then_some(success),
@@ -387,12 +400,16 @@ impl StateOps for State {
         }
     }
 
-    fn terminal(&mut self, r: &Request, result: Result<i32>) {
+    fn terminal(&mut self, r: &mut Request, result: Result<i32>) {
         let success = r.sqe.successful(result, r.requested);
         self.post(r, result, 0, Some(success));
     }
-    fn post(&mut self, r: &Request, result: Result<i32>, flags: u32, terminal: Option<bool>) {
+    fn post(&mut self, r: &mut Request, result: Result<i32>, flags: u32, terminal: Option<bool>) {
         self.queue.post(r.entry(), result, flags, terminal);
+        if terminal.is_some() {
+            r.file_tag.release(&mut self.queue);
+            r.buffer_tag.release(&mut self.queue);
+        }
     }
 }
 #[path = "uring/control.rs"]
@@ -507,7 +524,7 @@ impl RingOps for Ring {
             };
             let mut r = state.pending.remove(index).unwrap();
             if state.queue.cancelled_link(r.entry()) {
-                state.terminal(&r, Err(Errno(125)));
+                state.terminal(&mut r, Err(Errno(125)));
                 drop(state);
                 self.readiness.notify_locked();
                 attempted.clear();
@@ -907,12 +924,21 @@ impl UringSnapshot {
         }
         let nofile = match &self.membership {
             Some(files) => files.descriptor_limit(),
-            None if args[1] as u32 == 2 => return Some(IoAttempt::Checkpoint),
+            None if matches!(args[1] as u32, 2 | 13) => return Some(IoAttempt::Checkpoint),
             None => 0,
         };
-        let result = crate::uring::register(&ring, args, nofile, memory, |fd| {
-            Some(self.membership.as_ref()?.uring_file(fd))
-        });
+        let result = crate::uring::register(
+            &ring,
+            args,
+            nofile,
+            source.resources.as_ref().map_or_else(
+                || ring.pin_limit(),
+                |factory| factory.memory_limits.locked(),
+            ),
+            None,
+            memory,
+            |fd| Some(self.membership.as_ref()?.uring_file(fd)),
+        );
         ring.readiness.notify_locked();
         match result {
             None => Some(IoAttempt::Checkpoint),

@@ -193,10 +193,9 @@ impl<C: Cpu> Lifecycle<C> {
                 job.work.trace.begin(pid, number, args(&p.cpu));
                 if matches!(
                     call,
-                    crate::structural::Memory::AioSetup
-                        | crate::structural::Memory::AioDestroy
-                        | crate::structural::Memory::Register { operation: 0 | 22 }
-                ) {
+                    crate::structural::Memory::AioSetup | crate::structural::Memory::AioDestroy
+                ) || call.pins_user_pages()
+                {
                     let retained = job
                         .retry
                         .as_mut()
