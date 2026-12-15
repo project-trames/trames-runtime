@@ -440,6 +440,8 @@
 
 **第二百六十一批进度**见 [AArch64 Guest 动态任务容量与 Firefox 渲染对照](../validation/common-kernel-guest-arm-dynamic-tasks-20261215.md)。M6 单 vCPU 动态镜像解除 128 任务上限。HVF 和 KVM 各通过两轮 1,024 工作线程压力测试。原版 Firefox 本地渲染 36/36，像素和文件摘要一致。HVF 有一次 5.915 秒慢样本。尚无 WHPX、网站交互或帧率结论。
 
+**第二百六十二批进度**见 [AArch64 Guest 共享文件页授权与 Firefox 交互](../validation/common-kernel-guest-arm-interactive-20261215.md)。M6 共享文件页按虚拟机授权分配。HVF、KVM 六组 Firefox 可信键鼠、滚动和批量解码通过，实际窗口帧率仍缺测。同机 code-server 编辑保存和冷启动读回通过，集成终端超时。诊断镜像记录 16 个地址空间全部占用，下一步解耦进程与固定物理区。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
