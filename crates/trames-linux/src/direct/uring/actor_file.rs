@@ -90,7 +90,10 @@ impl FileIo {
         }
     }
     pub(super) fn pending_native(&self) -> bool {
-        self.copyout.is_some() || self.dependency.is_none() && !self.result.ready()
+        // The executor publishes the outcome before notifying subscribers.
+        // Keep the source live through that gap until it consumes the reply.
+        // Resource and layout waits have their own local subscriptions.
+        self.copyout.is_some() || self.dependency.is_none()
     }
     fn finish_copyout(
         &mut self,
@@ -152,7 +155,7 @@ impl FileIo {
         self.finish_copyout(request, memory)
     }
     fn take_outcome(&mut self, execution: &Execution) -> Option<FileOutcome> {
-        match self.dependency.as_deref_mut() {
+        let work = match self.dependency.as_deref_mut() {
             Some(FileDependency::Resource(work)) => {
                 if !work.ready() {
                     return None;
@@ -160,12 +163,7 @@ impl FileIo {
                 let FileDependency::Resource(work) = *self.dependency.take().unwrap() else {
                     unreachable!();
                 };
-                if let Some(executor) = execution.disk.as_ref().filter(|_| work.host_work()) {
-                    self.result.begin();
-                    executor.submit_file(work, self.result.clone());
-                    return self.result.take();
-                }
-                Some(work.run())
+                work
             }
             Some(FileDependency::Layout { ticket, .. }) => {
                 let exclusive = match ticket.take().expect("accepted layout").try_enter() {
@@ -175,19 +173,23 @@ impl FileIo {
                         return None;
                     }
                 };
-                self.wait_revision = self.wait_revision.wrapping_add(1);
                 let FileDependency::Layout { work, .. } = *self.dependency.take().unwrap() else {
                     unreachable!();
                 };
-                let work = work.enter_layout(exclusive);
-                if let Some(executor) = execution.disk.as_ref().filter(|_| work.host_work()) {
-                    self.result.begin();
-                    executor.submit_file(work, self.result.clone());
-                    return self.result.take();
-                }
-                Some(work.run())
+                work.enter_layout(exclusive)
             }
-            None => self.result.take(),
+            None => return self.result.take(),
+        };
+        // The current subscription still targets the previous dependency.
+        // Rebind to the result on either path, even if the executor replies
+        // before the source can subscribe.
+        self.wait_revision = self.wait_revision.wrapping_add(1);
+        if let Some(executor) = execution.disk.as_ref().filter(|_| work.host_work()) {
+            self.result.begin();
+            executor.submit_file(work, self.result.clone());
+            self.result.take()
+        } else {
+            Some(work.run())
         }
     }
     fn finish(
@@ -597,6 +599,8 @@ fn finish_open(
         if let Some(result) = open.finish() {
             return result.map(|fd| (fd as i32, complete));
         }
+        // The disk reply has been consumed. Only the FIFO peer can wake us.
+        call.file = None;
         call.fifo_open = Some(open);
         return Err(Errno(11));
     }

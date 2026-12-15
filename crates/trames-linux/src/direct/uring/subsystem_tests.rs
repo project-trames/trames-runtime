@@ -770,6 +770,54 @@ fn retained_enter_survives_cohort_stop_close_reuse_and_unmapped_queue() {
 }
 
 #[test]
+fn disk_reply_stays_external_between_publication_and_source_wake() {
+    struct Queue(std::sync::mpsc::Sender<(trames_vfs::FileWork, Arc<crate::FileResult>)>);
+    impl FileExecutor for Queue {
+        fn submit_file(&self, job: trames_vfs::FileWork, result: Arc<crate::FileResult>) {
+            assert!(self.0.send((job, result)).is_ok());
+        }
+    }
+    let (mut l, mut m, fd, ring) = setup(8);
+    let file = l.vfs.memfd_create(b"park", 0).unwrap();
+    let caps = trames_vfs::FileEpoch::default().capture(&l.vfs, true);
+    let (send, queued) = std::sync::mpsc::channel();
+    let d =
+        direct(&l, &m, &mut UringEpoch::default(), &caps).with_file_executor(Arc::new(Queue(send)));
+    let t = target();
+    let owner = m.instruction_identity().0;
+    for tag in 1..=2 {
+        let mut sync = sqe(3, file, tag);
+        sync[28] = (tag - 1) as u8;
+        add(&mut m, &ring, sync);
+        let IoAttempt::Blocked(wait) = enter(&d, fd, 1, 1, &mut m, &t) else {
+            panic!("the disk executor has not replied");
+        };
+        assert!(wait.external_wait());
+        let (job, result) = queued.try_recv().unwrap();
+        let signal = wait.signal.clone();
+        let actor = d.urings.actor().clone();
+        // FileResult calls these observers after publishing the reply and
+        // before causing the readiness signal. Sample the parking decision
+        // precisely in that window without depending on thread timing.
+        let (sample, received) = std::sync::mpsc::channel();
+        result.on_finished(Box::new(move || {
+            sample
+                .send((signal.ready(), actor.pending_disk(owner, 7)))
+                .unwrap();
+        }));
+        result.complete(job.run());
+        assert_eq!(received.try_recv().unwrap(), (false, true));
+        assert!(wait.signal.ready());
+        assert!(matches!(
+            d.urings.resume(wait, &mut m),
+            IoAttempt::Complete(Ok(1))
+        ));
+        assert_eq!(cq(&mut m, &ring), (tag, 0));
+        assert!(!d.urings.actor().pending_disk(owner, 7));
+    }
+}
+
+#[test]
 fn queued_disk_sync_keeps_the_actual_ofd_after_ring_close_until_host_work_finishes() {
     struct Queue(std::sync::mpsc::Sender<(trames_vfs::FileWork, Arc<crate::FileResult>)>);
     impl FileExecutor for Queue {
@@ -1430,6 +1478,7 @@ fn layout_completion_without_driver_waits_on_original_backing_and_cancels_cleanl
                 assert!(background.progress(&mut m).unwrap());
                 if queued {
                     let (work, result) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+                    assert!(background.external());
                     if cancel_native {
                         d.urings.actor().cancel_task(m.instruction_identity().0, 7);
                         assert_eq!(cq(&mut m, &ring), (991, -125));
@@ -1439,7 +1488,9 @@ fn layout_completion_without_driver_waits_on_original_backing_and_cancels_cleanl
                         );
                     }
                     result.complete(work.run());
+                    assert_eq!(background.external(), !cancel_native);
                     assert!(background.progress(&mut m).unwrap());
+                    assert!(!background.external());
                 }
                 if !cancel_native {
                     assert_eq!(cq(&mut m, &ring), (991, 0));
@@ -1519,6 +1570,7 @@ fn fifo_open_sqes_wait_for_original_peer_and_cancel_the_hidden_descriptor() {
                 enter(&d, fd, 1, 0, &mut m, &t),
                 IoAttempt::Complete(Ok(1))
             ));
+            assert!(!d.urings.actor().pending_disk(m.instruction_identity().0, 7));
             if cancel {
                 let mut cancel = sqe(14, 0, 912);
                 cancel[16..24].copy_from_slice(&911u64.to_le_bytes());
