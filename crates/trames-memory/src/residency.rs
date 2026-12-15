@@ -34,7 +34,7 @@ impl Budget {
             .map_err(|_| MemoryError::Limit)
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Reclaimers {
     report: Option<alloc::sync::Weak<dyn crate::CgroupReclaim>>,
     groups: Vec<alloc::sync::Weak<crate::MemoryCgroup>>,
@@ -57,7 +57,7 @@ pub(super) struct Account {
     cow_epoch: AtomicU64,
     cgroup_controlled: AtomicBool,
     userfault_controlled: AtomicBool,
-    reclaimer: parking_lot::Mutex<Reclaimers>,
+    reclaimer: trames_shared::state::Catalog<Reclaimers>,
     reclaim_identity: u64,
     reclaim_epoch: AtomicU64,
 }
@@ -79,13 +79,15 @@ impl Account {
     }
     pub(super) fn bind_reclaimer(&self, report: &Arc<crate::report::Report>) {
         let resource: Arc<dyn crate::CgroupReclaim> = report.clone();
-        let mut index = self.reclaimer.lock();
-        index.report = Some(Arc::downgrade(&resource));
+        let groups = self.reclaimer.edit(|index| {
+            index.report = Some(Arc::downgrade(&resource));
+            index.groups.retain(|group| group.strong_count() != 0);
+            index.groups.clone()
+        });
         if let Some(pressure) = self.total.as_ref().and_then(|total| total.pressure.get()) {
             pressure.register_report(&MemoryReport(report.clone()));
         }
-        index.groups.retain(|group| group.strong_count() != 0);
-        for group in index.groups.iter().filter_map(alloc::sync::Weak::upgrade) {
+        for group in groups.iter().filter_map(alloc::sync::Weak::upgrade) {
             group.register_reclaimer(&resource);
         }
     }
@@ -93,13 +95,15 @@ impl Account {
         let Some(group) = physical.owner() else {
             return;
         };
-        let mut index = self.reclaimer.lock();
-        index.groups.retain(|group| group.strong_count() != 0);
-        let weak = Arc::downgrade(&group);
-        if !index.groups.iter().any(|old| old.ptr_eq(&weak)) {
-            index.groups.push(weak);
-        }
-        if let Some(resource) = index.report.as_ref().and_then(alloc::sync::Weak::upgrade) {
+        let report = self.reclaimer.edit(|index| {
+            index.groups.retain(|group| group.strong_count() != 0);
+            let weak = Arc::downgrade(&group);
+            if !index.groups.iter().any(|old| old.ptr_eq(&weak)) {
+                index.groups.push(weak);
+            }
+            index.report.clone()
+        });
+        if let Some(resource) = report.as_ref().and_then(alloc::sync::Weak::upgrade) {
             physical.register_reclaimer(&resource);
         }
     }

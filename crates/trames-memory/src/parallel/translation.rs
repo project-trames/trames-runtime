@@ -128,14 +128,16 @@ impl Snapshot {
         let epoch = self.tlb_epoch.get_mut();
         *epoch = epoch.wrapping_add(1);
         if *epoch == 0 {
-            self.tlbs.get_mut().clear();
+            drop(self.tlbs.replace(Vec::new()));
         } else {
             // This Snapshot is uniquely joined. Spare rows cannot be read
             // before take_tlb sees the changed epoch and clears their tags.
             // Release their old exact owners now, before quota reclamation.
-            for spare in self.tlbs.get_mut() {
+            let mut tables = self.tlbs.replace(Vec::new());
+            for spare in &mut tables {
                 spare.table.owners.get_mut().fill(None);
             }
+            drop(self.tlbs.replace(tables));
         }
     }
     /// # Safety
@@ -147,12 +149,12 @@ impl Snapshot {
         // One cold load/store, not an ordinary-access counter/RMW or fence.
         self.tlb_epoch.store(epoch, Ordering::Relaxed);
         if epoch == 0 {
-            self.tlbs.lock().clear();
+            drop(self.tlbs.replace(Vec::new()));
         }
         epoch
     }
     pub(super) fn take_tlb(&self) -> Table {
-        if let Some(mut retired) = self.tlbs.lock().pop() {
+        if let Some(mut retired) = self.tlbs.with(Vec::pop) {
             if retired.epoch != self.tlb_epoch.load(Ordering::Relaxed) || retired.hardware {
                 retired.table.clear();
             }
@@ -210,13 +212,32 @@ impl View {
         if self.hardware_mode {
             table.clear();
         }
-        let mut spare = self.snapshot.tlbs.lock();
-        if spare.len() < 64 {
-            spare.push(Retired {
-                table,
-                epoch: self.cached_tlb_epoch,
-                hardware: self.hardware_mode,
-            });
+        // Cache retention only. Active views are never limited by this size.
+        // Grow outside the gate, swap an empty buffer on first use, and let
+        // overflow rows (including physical owners) drop after publication.
+        const CACHE: usize = 64;
+        let mut retired = Some(Retired {
+            table,
+            epoch: self.cached_tlb_epoch,
+            hardware: self.hardware_mode,
+        });
+        let mut prepared = Vec::new();
+        loop {
+            if self.snapshot.tlbs.with(|spare| {
+                if spare.capacity() == 0 {
+                    if prepared.capacity() == 0 {
+                        return false;
+                    }
+                    core::mem::swap(spare, &mut prepared);
+                }
+                if spare.len() < CACHE {
+                    spare.push(retired.take().unwrap());
+                }
+                true
+            }) {
+                return;
+            }
+            prepared = Vec::with_capacity(CACHE);
         }
     }
     pub(super) fn clear_cached_page(&self, base: u64) {

@@ -6,8 +6,8 @@ use core::{
     cell::RefCell, sync::atomic::AtomicBool, sync::atomic::AtomicUsize,
     sync::atomic::Ordering::Relaxed,
 };
-use parking_lot::RwLock;
 use trames_shared::prelude::*;
+use trames_shared::state::{Catalog, Slot};
 mod native;
 pub(super) mod reclaim;
 pub(super) use native::{NativeCharge, NativeUsage};
@@ -78,8 +78,8 @@ pub struct MemoryCgroup {
     events: Events,
     usage: Usage,
     native: NativeUsage,
-    reclaimers: parking_lot::Mutex<Vec<Weak<dyn CgroupReclaim>>>,
-    observers: parking_lot::Mutex<Vec<(bool, Weak<dyn CgroupMemoryEvents>)>>,
+    reclaimers: Catalog<Vec<Weak<dyn CgroupReclaim>>>,
+    observers: Catalog<Vec<(bool, Weak<dyn CgroupMemoryEvents>)>>,
     configuration: Arc<trames_shared::Readiness>,
 }
 
@@ -187,13 +187,22 @@ impl MemoryCgroup {
         let weak = Arc::downgrade(resource);
         let mut cursor = Some(self);
         while let Some(group) = cursor {
-            let mut resources = group.reclaimers.lock();
-            resources.retain(|entry| entry.strong_count() != 0);
-            if !resources.iter().any(|entry| entry.ptr_eq(&weak)) {
-                resources.push(weak.clone());
-            }
+            group.reclaimers.edit(|resources| {
+                resources.retain(|entry| entry.strong_count() != 0);
+                if !resources.iter().any(|entry| entry.ptr_eq(&weak)) {
+                    resources.push(weak.clone());
+                }
+            });
             cursor = group.parent.as_deref();
         }
+    }
+    fn registered_reclaimers(&self) -> Vec<Weak<dyn CgroupReclaim>> {
+        let resources = self.reclaimers.inspect(Clone::clone);
+        if resources.iter().any(|entry| entry.strong_count() == 0) {
+            self.reclaimers
+                .edit(|live| live.retain(|entry| entry.strong_count() != 0));
+        }
+        resources
     }
     /// One bounded pass over original resource owners. Dirty or pinned pages
     /// may prevent reclaim; callers must not infer success from a lower limit.
@@ -201,11 +210,7 @@ impl MemoryCgroup {
         if bytes == 0 {
             return 0;
         }
-        let resources = {
-            let mut resources = self.reclaimers.lock();
-            resources.retain(|resource| resource.strong_count() != 0);
-            resources.clone()
-        };
+        let resources = self.registered_reclaimers();
         let mut freed = 0usize;
         for resource in resources {
             if let Some(resource) = resource.upgrade() {
@@ -224,11 +229,7 @@ impl MemoryCgroup {
         if bytes == 0 {
             return None;
         }
-        let resources = {
-            let mut resources = self.reclaimers.lock();
-            resources.retain(|resource| resource.strong_count() != 0);
-            resources.clone()
-        };
+        let resources = self.registered_reclaimers();
         let waits: Vec<_> = resources
             .into_iter()
             .filter_map(|resource| resource.upgrade()?.writeback(self, bytes))
@@ -240,7 +241,7 @@ impl MemoryCgroup {
         }
     }
     pub fn release_mappings(self: &Arc<Self>, bytes: usize) -> Option<Arc<crate::PageWait>> {
-        let resources = self.reclaimers.lock().clone();
+        let resources = self.registered_reclaimers();
         let waits: Vec<_> = resources
             .into_iter()
             .filter_map(|resource| resource.upgrade()?.release_mappings(self, bytes))
@@ -294,15 +295,24 @@ impl MemoryCgroup {
         let mut cursor = Some(self);
         while let Some(group) = cursor {
             select(&group.events).fetch_add(1, Relaxed);
-            let observers: Vec<_> = {
-                let mut entries = group.observers.lock();
-                entries.retain(|(_, observer)| observer.strong_count() != 0);
-                entries
+            let (observers, stale) = group.observers.inspect(|entries| {
+                let observers: Vec<_> = entries
                     .iter()
                     .filter(|(local, _)| !*local || core::ptr::eq(group, self))
                     .filter_map(|(_, observer)| observer.upgrade())
-                    .collect()
-            };
+                    .collect();
+                (
+                    observers,
+                    entries
+                        .iter()
+                        .any(|(_, observer)| observer.strong_count() == 0),
+                )
+            });
+            if stale {
+                group
+                    .observers
+                    .edit(|entries| entries.retain(|(_, observer)| observer.strong_count() != 0));
+            }
             for observer in observers {
                 observer.changed();
             }
@@ -310,15 +320,16 @@ impl MemoryCgroup {
         }
     }
     pub fn observe_events(&self, local: bool, observer: &Arc<dyn CgroupMemoryEvents>) {
-        let mut observers = self.observers.lock();
-        observers.retain(|(_, observer)| observer.strong_count() != 0);
-        let weak = Arc::downgrade(observer);
-        if !observers
-            .iter()
-            .any(|(kind, entry)| *kind == local && entry.ptr_eq(&weak))
-        {
-            observers.push((local, weak));
-        }
+        self.observers.edit(|observers| {
+            observers.retain(|(_, observer)| observer.strong_count() != 0);
+            let weak = Arc::downgrade(observer);
+            if !observers
+                .iter()
+                .any(|(kind, entry)| *kind == local && entry.ptr_eq(&weak))
+            {
+                observers.push((local, weak));
+            }
+        });
     }
     pub fn record_oom(&self) {
         self.event(|ev| &ev.oom);
@@ -530,8 +541,8 @@ impl trames_shared::ResourceWait for QuotaWait {
 pub struct CgroupMemoryTarget {
     pressure: trames_shared::Published<Arc<PressureTask>>,
     pressure_delay: parking_lot::Mutex<Option<crate::pressure::PressureStall>>,
-    current: RwLock<Option<Arc<MemoryCgroup>>>,
-    oom: parking_lot::Mutex<Option<(Arc<MemoryCgroup>, Arc<MemoryCgroup>)>>,
+    current: Slot<Option<Arc<MemoryCgroup>>>,
+    oom: Slot<Option<(Arc<MemoryCgroup>, Arc<MemoryCgroup>)>>,
     high_pages: AtomicUsize,
 }
 
@@ -562,7 +573,7 @@ impl Binding {
     fn resolve(&self) -> Option<(Arc<CgroupMemoryTarget>, Option<Arc<MemoryCgroup>>)> {
         match self {
             Self::Root => None,
-            Self::Live(target) => Some((target.clone(), target.current.read().clone())),
+            Self::Live(target) => Some((target.clone(), target.current.load())),
             Self::Frozen { target, group } => Some((target.clone(), group.clone())),
         }
     }
@@ -687,18 +698,16 @@ impl CgroupMemoryTarget {
         capacity
     }
     pub fn set(&self, group: Option<Arc<MemoryCgroup>>) -> bool {
-        let mut current = self.current.write();
-        let changed = match (&*current, &group) {
-            (Some(old), Some(next)) => !Arc::ptr_eq(old, next),
+        let previous = self.current.replace(group.clone());
+        match (previous, group) {
+            (Some(old), Some(next)) => !Arc::ptr_eq(&old, &next),
             (None, None) => false,
             _ => true,
-        };
-        *current = group;
-        changed
+        }
     }
     pub fn controlled(&self) -> bool {
         self.current
-            .read()
+            .load()
             .as_ref()
             .is_some_and(|group| group.enforces_limit())
     }
@@ -709,7 +718,7 @@ impl CgroupMemoryTarget {
         }
     }
     pub fn take_oom(&self) -> Option<(Arc<MemoryCgroup>, Arc<MemoryCgroup>)> {
-        self.oom.lock().take()
+        self.oom.replace(None)
     }
     pub fn above_high(&self) -> bool {
         self.high_pages.load(Relaxed) != 0
@@ -754,7 +763,7 @@ impl CgroupMemoryTarget {
                 }
                 Err(AdmissionError::Pending(wait)) => Err(wait.fault(0)),
                 Err(AdmissionError::Oom(failed)) => {
-                    *target.oom.lock() = Some((group, failed));
+                    drop(target.oom.replace(Some((group, failed))));
                     Err(MemoryError::Limit)
                 }
             }

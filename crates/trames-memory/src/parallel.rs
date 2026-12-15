@@ -523,7 +523,7 @@ pub(super) struct Snapshot {
     users: Arc<Users>,
     tlb_epoch: AtomicU64,
     mapping: mapping::Publication,
-    tlbs: parking_lot::Mutex<Vec<translation::Retired>>,
+    tlbs: trames_shared::state::Slot<Vec<translation::Retired>>,
     fast_reads: bool,
     striped_tlb_epoch: AtomicU64,
     striped_anonymous_epoch: AtomicU64,
@@ -885,7 +885,7 @@ impl Memory {
             } else {
                 // A retained non-View snapshot may still own metadata. At this
                 // quiescent boundary no worker can return another stale table.
-                cache.snapshot.tlbs.lock().clear();
+                drop(cache.snapshot.tlbs.replace(Vec::new()));
             }
         }
         if self.mmu.cpu_aliases_enabled() {

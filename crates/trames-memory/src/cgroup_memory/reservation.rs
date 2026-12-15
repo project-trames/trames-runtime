@@ -2,27 +2,30 @@
 //! Named zero extents own allocated guest pages without eagerly allocating
 //! host buffers. Materialized byte pins inherit slices of that same resource.
 use super::*;
-use alloc::collections::BTreeMap;
+use trames_shared::intervals::Index;
 
+#[derive(Clone, Default)]
 struct Slice {
     objects: usize,
     cached: Weak<PhysicalCharge>,
 }
+#[derive(Clone, Default)]
 struct State {
     pages: usize,
-    slices: BTreeMap<usize, Slice>,
+    slices: Index<Slice>,
 }
 struct Reservation {
     group: Option<Arc<MemoryCgroup>>,
     kind: CgroupMemoryKind,
-    state: parking_lot::Mutex<State>,
+    state: Catalog<State>,
 }
 /// The inode's allocation owner. Dropping it retires the extent; retained
 /// physical slices keep only their own pages charged until their last pin.
 pub struct CgroupReservation(Arc<Reservation>);
 pub(super) struct ReservedSlice {
     reservation: Arc<Reservation>,
-    index: usize,
+    index: u64,
+    admitted: AtomicBool,
 }
 impl Reservation {
     fn release(&self, pages: usize) {
@@ -45,60 +48,71 @@ impl CgroupReservation {
         Ok(Self(Arc::new(Reservation {
             group,
             kind,
-            state: parking_lot::Mutex::new(State {
+            state: Catalog::new(State {
                 pages,
-                slices: BTreeMap::new(),
+                slices: Index::default(),
             }),
         })))
     }
     pub fn pages(&self) -> usize {
-        self.0.state.lock().pages
+        self.0.state.inspect(|s| s.pages)
     }
     pub fn controlled(&self) -> bool {
         self.0.group.is_some()
     }
     pub fn page(&self, index: usize) -> Result<CgroupPageCharge, MemoryError> {
-        let mut state = self.0.state.lock();
-        if index >= state.pages {
-            return Err(MemoryError::InvalidRange);
+        let key = index as u64;
+        let existing = self.0.state.inspect(|state| {
+            if index >= state.pages {
+                return Err(MemoryError::InvalidRange);
+            }
+            Ok(state.slices.get(&key).and_then(|s| s.cached.upgrade()))
+        })?;
+        if existing.is_some() || self.0.group.is_none() {
+            return Ok(CgroupPageCharge(existing));
         }
-        let Some(group) = &self.0.group else {
-            return Ok(CgroupPageCharge(None));
-        };
-        let slice = state.slices.entry(index).or_insert_with(|| Slice {
-            objects: 0,
-            cached: Weak::new(),
-        });
-        if let Some(existing) = slice.cached.upgrade() {
-            return Ok(CgroupPageCharge(Some(existing)));
-        }
-        // A former Arc's destructor may still be waiting for this object lock.
-        // Track live lease objects here rather than inferring them from Weak.
-        slice.objects += 1;
-        let physical = Arc::new(PhysicalCharge(
-            Some(group.clone()),
+        // A losing candidate owns no part of the reservation. Keep a local
+        // strong reference until the winner is armed, even if a concurrent
+        // truncate retires the inode immediately after publication.
+        let candidate = Arc::new(PhysicalCharge(
+            self.0.group.clone(),
             self.0.kind,
             Some(ReservedSlice {
                 reservation: self.0.clone(),
-                index,
+                index: key,
+                admitted: AtomicBool::new(false),
             }),
             AtomicBool::new(false),
         ));
-        slice.cached = Arc::downgrade(&physical);
-        Ok(CgroupPageCharge(Some(physical)))
+        let existing = self.0.state.edit(|state| {
+            if index >= state.pages {
+                return Err(MemoryError::InvalidRange);
+            }
+            let mut slice = state.slices.get(&key).cloned().unwrap_or_default();
+            if let Some(existing) = slice.cached.upgrade() {
+                return Ok(Some(existing));
+            }
+            // A former Arc's destructor may still be retiring that object.
+            slice.objects += 1;
+            slice.cached = Arc::downgrade(&candidate);
+            state.slices.insert(key, slice);
+            Ok(None)
+        })?;
+        if let Some(winner) = existing {
+            return Ok(CgroupPageCharge(Some(winner)));
+        }
+        candidate.2.as_ref().unwrap().admitted.store(true, Relaxed);
+        Ok(CgroupPageCharge(Some(candidate)))
     }
     pub fn truncate(&self, pages: usize) {
-        let mut state = self.0.state.lock();
-        let before = state.pages;
-        let pages = pages.min(before);
-        let pinned = state
-            .slices
-            .range(pages..before)
-            .filter(|(_, slice)| slice.objects != 0)
-            .count();
-        state.pages = pages;
-        drop(state);
-        self.0.release(before - pages - pinned);
+        let refund = self.0.state.edit(|state| {
+            let before = state.pages;
+            let pages = pages.min(before);
+            let pinned = state.slices.range(pages as u64..before as u64).count();
+            state.pages = pages;
+            before - pages - pinned
+        });
+        self.0.release(refund);
     }
 }
 impl Drop for CgroupReservation {
@@ -108,19 +122,23 @@ impl Drop for CgroupReservation {
 }
 impl ReservedSlice {
     pub(super) fn release(&self) {
-        let mut state = self.reservation.state.lock();
-        let retired = self.index >= state.pages;
-        let slice = state
-            .slices
-            .get_mut(&self.index)
-            .expect("original reservation slice");
-        slice.objects -= 1;
-        let last = slice.objects == 0;
-        if last {
-            state.slices.remove(&self.index);
+        if !self.admitted.load(Relaxed) {
+            return;
         }
-        drop(state);
-        if retired && last {
+        let refund = self.reservation.state.edit(|state| {
+            let mut slice = state
+                .slices
+                .remove(&self.index)
+                .expect("original reservation slice");
+            slice.objects -= 1;
+            if slice.objects != 0 {
+                state.slices.insert(self.index, slice);
+                false
+            } else {
+                self.index >= state.pages as u64
+            }
+        });
+        if refund {
             self.reservation.release(1);
         }
     }
@@ -129,6 +147,32 @@ impl ReservedSlice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn concurrent_initial_slices_share_one_lease_until_last_drop() {
+        let group = MemoryCgroup::new(None);
+        let target = Arc::new(CgroupMemoryTarget::default());
+        target.set(Some(group.clone()));
+        let _scope = target.scope();
+        let extent = CgroupReservation::new(17, CgroupMemoryKind::Shmem).unwrap();
+        let start = std::sync::Barrier::new(8);
+        let pins: Vec<_> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        extent.page(16).unwrap().0.unwrap()
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        assert!(pins.iter().all(|pin| Arc::ptr_eq(pin, &pins[0])));
+        extent.truncate(0);
+        assert!(matches!(extent.page(16), Err(MemoryError::InvalidRange)));
+        assert_eq!(group.current(), PAGE_SIZE as usize);
+        drop(pins);
+        assert_eq!(group.current(), 0);
+    }
     #[test]
     fn concurrent_last_slice_drop_and_extent_retirement_refund_once() {
         let group = MemoryCgroup::new(None);
@@ -187,7 +231,7 @@ mod tests {
         assert_eq!(parent.current(), 0);
         assert_eq!(child.current(), 0);
         let extent = CgroupReservation::new(3, CgroupMemoryKind::Shmem).unwrap();
-        assert_eq!(extent.0.state.lock().slices.len(), 0);
+        assert_eq!(extent.0.state.inspect(|state| state.slices.len()), 0);
         assert_eq!(child.current(), 3 * PAGE_SIZE as usize);
         assert!(child
             .format_stat()

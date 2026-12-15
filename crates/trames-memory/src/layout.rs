@@ -4,37 +4,37 @@
 //! Views have returned. Pending mutations exclude new publications; existing
 //! readers are asked to quiesce on their ordinary executor readiness.
 use crate::MemoryReport;
-use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::{sync::Arc, sync::Weak};
+use alloc::{collections::BTreeMap, sync::Arc};
 use core::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 use trames_shared::prelude::*;
+use trames_shared::{intervals::Index, state::Catalog};
 use trames_shared::{IoSignal, IoSubscription, Readiness};
 
 pub struct Layout {
     identity: u64,
-    state: Mutex<State>,
+    state: Catalog<State>,
     pending: AtomicBool,
     changed: Arc<Readiness>,
     stop: Arc<Readiness>,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct State {
     next: u64,
-    readers: BTreeMap<u64, Weak<Reader>>,
-    writers: BTreeSet<u64>,
-    active: Option<u64>,
+    // The last lease unregisters by id. The report holds a weak mm
+    // owner and does not retain the lease itself.
+    readers: Index<MemoryReport>,
+    writers: usize,
+    active: bool,
 }
 struct Reader {
     layout: Arc<Layout>,
     id: u64,
-    owner: MemoryReport,
 }
 #[derive(Clone)]
 pub struct LayoutRead(Arc<Reader>);
 pub struct LayoutWrite {
     layout: Arc<Layout>,
-    id: u64,
+    entered: bool,
 }
 /// The accepted mutation owns this token through native completion. Moving the
 /// operation to the disk pool does not release publication exclusion early.
@@ -63,7 +63,7 @@ impl Default for Layout {
     fn default() -> Self {
         Self {
             identity: crate::new_backing_identity(),
-            state: Mutex::default(),
+            state: Catalog::default(),
             pending: AtomicBool::new(false),
             changed: Arc::default(),
             stop: Arc::default(),
@@ -84,51 +84,39 @@ impl Layout {
         self.changed.subscribe(signal)
     }
     pub fn try_read(self: &Arc<Self>, owner: MemoryReport) -> Option<LayoutRead> {
-        let mut state = self.state.lock().unwrap();
-        if !state.writers.is_empty() {
-            return None;
-        }
-        let id = state.next;
-        state.next = state.next.wrapping_add(1);
-        let reader = Arc::new(Reader {
+        let id = self.state.edit(|state| {
+            if state.writers != 0 {
+                return None;
+            }
+            let id = state.next;
+            state.next = id.wrapping_add(1);
+            state.readers.insert(id, owner.clone());
+            Some(id)
+        })?;
+        Some(LayoutRead(Arc::new(Reader {
             layout: self.clone(),
             id,
-            owner,
-        });
-        state.readers.insert(id, Arc::downgrade(&reader));
-        Some(LayoutRead(reader))
+        })))
     }
     pub fn write(self: &Arc<Self>) -> LayoutWrite {
-        let mut state = self.state.lock().unwrap();
-        let id = state.next;
-        state.next = state.next.wrapping_add(1);
-        state.writers.insert(id);
-        self.pending.store(true, Ordering::Relaxed);
-        drop(state);
+        self.state.edit_and_publish(
+            |state| state.writers += 1,
+            |_| self.pending.store(true, Ordering::Relaxed),
+        );
         self.stop.notify_atomic();
         LayoutWrite {
             layout: self.clone(),
-            id,
+            entered: false,
         }
     }
     /// Stable original mm identities, including cold owners and retained old
     /// generations. No task table, PID lookup or byte operation runs here.
     pub fn readers(&self) -> Vec<MemoryReport> {
-        let readers: Vec<_> = self
-            .state
-            .lock()
-            .unwrap()
-            .readers
-            .values()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let readers = self.state.inspect(|s| s.readers.clone());
         let mut owners = Vec::<MemoryReport>::new();
-        for reader in readers {
-            if !owners
-                .iter()
-                .any(|owner| owner.same_resource(&reader.owner))
-            {
-                owners.push(reader.owner.clone());
+        for (_, reader) in &readers {
+            if !owners.iter().any(|owner| owner.same_resource(reader)) {
+                owners.push(reader.clone());
             }
         }
         owners
@@ -151,10 +139,14 @@ impl LayoutRead {
 }
 impl Drop for Reader {
     fn drop(&mut self) {
-        let mut state = self.layout.state.lock().unwrap();
-        assert!(state.readers.remove(&self.id).is_some());
-        let ready = state.readers.is_empty() && !state.writers.is_empty();
-        drop(state);
+        let (ready, owner) = self.layout.state.edit(|state| {
+            let owner = state
+                .readers
+                .remove(&self.id)
+                .expect("registered layout reader");
+            (state.readers.is_empty() && state.writers != 0, owner)
+        });
+        drop(owner);
         if ready {
             self.layout.changed.notify_atomic();
         }
@@ -165,18 +157,23 @@ impl LayoutWrite {
         &self.layout
     }
     pub fn ready(&self) -> bool {
-        let state = self.layout.state.lock().unwrap();
-        state.active.is_none() && state.readers.is_empty()
+        self.layout
+            .state
+            .inspect(|state| !state.active && state.readers.is_empty())
     }
-    pub fn try_enter(self) -> Result<LayoutExclusive, Self> {
-        let mut state = self.layout.state.lock().unwrap();
-        if state.active.is_some() || !state.readers.is_empty() {
-            drop(state);
-            return Err(self);
+    pub fn try_enter(mut self) -> Result<LayoutExclusive, Self> {
+        self.entered = self.layout.state.edit(|state| {
+            if state.active || !state.readers.is_empty() {
+                return false;
+            }
+            state.active = true;
+            true
+        });
+        if self.entered {
+            Ok(LayoutExclusive(self))
+        } else {
+            Err(self)
         }
-        state.active = Some(self.id);
-        drop(state);
-        Ok(LayoutExclusive(self))
     }
 }
 impl LayoutExclusive {
@@ -186,15 +183,21 @@ impl LayoutExclusive {
 }
 impl Drop for LayoutWrite {
     fn drop(&mut self) {
-        let mut state = self.layout.state.lock().unwrap();
-        assert!(state.writers.remove(&self.id));
-        self.layout
-            .pending
-            .store(!state.writers.is_empty(), Ordering::Relaxed);
-        if state.active == Some(self.id) {
-            state.active = None;
-        }
-        drop(state);
+        // A non-cloneable token owns exactly one pending mutation.
+        // Cancelling a waiter cannot release a different token's exclusion.
+        self.layout.state.edit_and_publish(
+            |state| {
+                state.writers -= 1;
+                if self.entered {
+                    state.active = false;
+                }
+            },
+            |state| {
+                self.layout
+                    .pending
+                    .store(state.writers != 0, Ordering::Relaxed)
+            },
+        );
         self.layout.changed.notify_atomic();
     }
 }

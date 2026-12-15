@@ -13,6 +13,8 @@ mod locals;
 #[path = "../../../../crates/trames-memory/src/region_layout.rs"]
 mod region_layout;
 mod stream;
+#[path = "../../../../crates/trames-memory/src/hardware_writes/writers.rs"]
+mod writers;
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     cell::RefCell,
@@ -90,6 +92,7 @@ impl Wake for WakeCount {
 }
 #[no_mangle]
 pub extern "C" fn kernel_probe() -> u32 {
+    arena::isolated(page_publication);
     arena::isolated(retained_layout);
     match transaction().and_then(|()| stream::probe()) {
         Ok(()) if arena::UNDER_GATE.load(Relaxed) => 181,
@@ -2549,6 +2552,53 @@ fn hash_tables() -> Result<(), u32> {
         return Err(248);
     }
     Ok(())
+}
+
+fn page_publication() {
+    use trames_execution::memory::dirty::DirtyPages;
+    use trames_shared::{memory::SparsePages, state::Catalog};
+    use writers::{Clock, PageWriters, Replay};
+    // A nested publisher wins the first attempt. Retrying must preserve it.
+    let versions = Catalog::<u64>::default();
+    versions.edit(|n| {
+        if *n == 0 {
+            versions.edit(|other| *other = 2);
+        }
+        *n += 1;
+    });
+    assert_eq!(versions.inspect(|n| *n), 3);
+    let pages = SparsePages::new(u64::MAX);
+    let page = pages.resolve(1 << 40, PageWriters::default).unwrap();
+    let alias = pages.get(1 << 40).unwrap();
+    let a = Arc::new(Clock::default());
+    let b = Arc::new(Clock::default());
+    let journal = Arc::new(DirtyPages::new(128));
+    page.bind(&a, 65);
+    alias.bind(&a, 7);
+    page.bind(&b, 18);
+    a.sequence.fetch_add(3, Relaxed);
+    b.sequence.fetch_add(2, Relaxed);
+    drop(a.replay.replace(Some(Arc::new(Replay {
+        stamp: 7,
+        schema: (8, 9),
+        journal: Arc::downgrade(&journal),
+        words: alloc::vec![(1, 2)].into_boxed_slice(),
+    }))));
+    let batch = a.replay.load().unwrap();
+    assert_eq!((batch.stamp, batch.schema), (7, (8, 9)));
+    for &(word, bits) in &batch.words {
+        journal.arm_word(word, bits);
+    }
+    assert!(!page.pending());
+    alias.unbind(&a, 7);
+    assert!(page.pending());
+    assert_eq!(alias.revision(), 5);
+    drop(journal);
+    assert!(!page.pending());
+    alias.unbind(&a, 65);
+    a.sequence.fetch_add(10, Relaxed);
+    page.unbind(&b, 18);
+    assert_eq!(page.revision(), 5);
 }
 
 fn retained_layout() {

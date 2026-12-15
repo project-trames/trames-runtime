@@ -111,12 +111,129 @@ impl<T: Clone> SingleWriter<T> {
     }
 }
 
+/// Multi-writer metadata. Edits and observations must be repeatable and
+/// independent of other locks. Never perform admission, I/O, wakeups or
+/// accounting in them. Hosted retains its in-place table. Guest prepares
+/// a private replacement and validates the pinned version before publication.
+/// Empty objects (including every untouched physical page) need no allocation.
+#[derive(Default)]
+pub struct Catalog<T>(
+    #[cfg(feature = "hosted")] parking_lot::RwLock<T>,
+    #[cfg(not(feature = "hosted"))] Slot<Option<alloc::sync::Arc<T>>>,
+);
+
+impl<T> Catalog<T> {
+    pub fn new(value: T) -> Self {
+        #[cfg(feature = "hosted")]
+        {
+            Self(parking_lot::RwLock::new(value))
+        }
+        #[cfg(not(feature = "hosted"))]
+        {
+            Self(Slot::new(Some(alloc::sync::Arc::new(value))))
+        }
+    }
+}
+impl<T: Default> Catalog<T> {
+    #[cfg(not(feature = "hosted"))]
+    fn same(a: &Option<alloc::sync::Arc<T>>, b: &Option<alloc::sync::Arc<T>>) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => alloc::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    /// Validate after reading as an observer may sample live atomic counters
+    /// whose contributions are folded into the next version on removal.
+    pub fn inspect<R>(&self, read: impl Fn(&T) -> R) -> R {
+        #[cfg(feature = "hosted")]
+        {
+            read(&self.0.read())
+        }
+        #[cfg(not(feature = "hosted"))]
+        loop {
+            let old = self.0.load();
+            let result = match &old {
+                Some(value) => read(value),
+                None => read(&T::default()),
+            };
+            if self.0.with(|current| Self::same(current, &old)) {
+                return result;
+            }
+        }
+    }
+}
+impl<T: Clone + Default> Catalog<T> {
+    pub fn edit<R>(&self, apply: impl Fn(&mut T) -> R) -> R {
+        self.edit_and_publish(apply, |_| {})
+    }
+
+    /// Only a scalar mirror of the committed value may be written by
+    /// `publish`. It runs exactly once, under the same short publication gate.
+    pub fn edit_and_publish<R>(&self, apply: impl Fn(&mut T) -> R, publish: impl FnOnce(&T)) -> R {
+        #[cfg(feature = "hosted")]
+        {
+            let mut value = self.0.write();
+            let result = apply(&mut value);
+            publish(&value);
+            result
+        }
+        #[cfg(not(feature = "hosted"))]
+        {
+            let mut publish = Some(publish);
+            loop {
+                let old = self.0.load();
+                let mut next = old.as_deref().cloned().unwrap_or_default();
+                let result = apply(&mut next);
+                let mut prepared = Some(alloc::sync::Arc::new(next));
+                if self.0.with(|current| {
+                    if !Self::same(current, &old) {
+                        return false;
+                    }
+                    core::mem::swap(current, &mut prepared);
+                    publish.take().unwrap()(current.as_deref().unwrap());
+                    true
+                }) {
+                    return result;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
     use crate::intervals::Regions;
     use alloc::sync::Arc;
+    #[test]
+    fn competing_edits_commit_once_and_publish_in_order() {
+        use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let commits = AtomicUsize::new(0);
+        let table = Catalog::<usize>::default();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..512 {
+                        let own = table.edit_and_publish(
+                            |n| {
+                                *n += 1;
+                                *n
+                            },
+                            |n| assert_eq!(commits.fetch_add(1, Relaxed) + 1, *n),
+                        );
+                        assert!(table.inspect(|n| *n) >= own);
+                    }
+                });
+            }
+        });
+        assert_eq!(commits.into_inner(), 4096);
+        assert_eq!(table.inspect(|n| *n), 4096);
+    }
     #[test]
     fn publication_never_tears_index_and_generation() {
         let view = Arc::new(SingleWriter::new((Regions::default(), 0_u64)));

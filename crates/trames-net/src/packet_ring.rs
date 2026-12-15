@@ -32,13 +32,13 @@ struct Storage {
 }
 enum Pages {
     Dense(Vec<OnceLock<Arc<SharedPage>>>),
-    Sparse(parking_lot::Mutex<trames_shared::memory::SparsePages<SharedPage>>),
+    Sparse(trames_shared::memory::SparsePages<SharedPage>),
 }
 impl Storage {
     fn lookup(&self, index: usize) -> Option<Arc<SharedPage>> {
         match &self.pages {
             Pages::Dense(slots) => slots[index].get().cloned(),
-            Pages::Sparse(pages) => pages.lock().get(index as u64),
+            Pages::Sparse(pages) => pages.get(index as u64),
         }
     }
     fn page(&self, index: usize) -> Arc<SharedPage> {
@@ -47,7 +47,6 @@ impl Storage {
                 .get_or_init(|| Arc::new(SharedPage::zero()))
                 .clone(),
             Pages::Sparse(pages) => pages
-                .lock()
                 .resolve(index as u64, SharedPage::zero)
                 .expect("checked ring offset"),
         }
@@ -106,8 +105,8 @@ impl Ring {
             None
         };
         let pages = if trames_shared::memory::sparse_backing(size as u64) {
-            Pages::Sparse(parking_lot::Mutex::new(
-                trames_shared::memory::SparsePages::new((size / PAGE) as u64),
+            Pages::Sparse(trames_shared::memory::SparsePages::new(
+                (size / PAGE) as u64,
             ))
         } else {
             Pages::Dense((0..size / PAGE).map(|_| OnceLock::new()).collect())

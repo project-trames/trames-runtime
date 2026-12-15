@@ -28,6 +28,27 @@ impl<T: ?Sized> RetainedIndex<T> {
     pub fn get(&self, key: u128) -> Option<Arc<T>> {
         self.0.guard().get(&key).cloned()
     }
+    /// Build outside membership custody. If another fault won meanwhile,
+    /// destroy the unused candidate and spare nodes only after unlocking.
+    pub fn get_or_insert_with(&self, key: u128, create: impl FnOnce() -> Arc<T>) -> Arc<T> {
+        if let Some(found) = self.get(key) {
+            return found;
+        }
+        let candidate = create();
+        #[cfg(not(feature = "hosted"))]
+        let mut spare = radix::prepare();
+        let mut store = self.0.guard();
+        if let Some(winner) = store.get(&key) {
+            return winner.clone();
+        }
+        #[cfg(feature = "hosted")]
+        let old = store.insert(key, candidate.clone());
+        #[cfg(not(feature = "hosted"))]
+        let old = store.put(key, candidate.clone(), &mut spare);
+        drop(store);
+        debug_assert!(old.is_none());
+        candidate
+    }
     pub fn insert(&self, key: u128, value: Arc<T>) -> Option<Arc<T>> {
         #[cfg(feature = "hosted")]
         {

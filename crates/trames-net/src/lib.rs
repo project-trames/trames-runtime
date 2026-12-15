@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Checked sockets with native and isolated userspace packet-stack backends.
 #![no_std]
+// Prove Send + Sync through the shared topology and mapped packet storage.
+#![recursion_limit = "256"]
 extern crate alloc;
 // Hosted adapters still depend on std explicitly. No implicit std prelude.
 extern crate std;

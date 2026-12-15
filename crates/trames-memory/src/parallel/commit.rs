@@ -626,7 +626,7 @@ impl Memory {
             va_limit: self.va_limit(),
             tlb_epoch: AtomicU64::new(0),
             mapping: Default::default(),
-            tlbs: parking_lot::Mutex::new(Vec::new()),
+            tlbs: Default::default(),
             fast_reads: crate::acceleration::fast_paths(),
             striped_tlb_epoch: AtomicU64::new(u64::MAX),
             striped_anonymous_epoch: AtomicU64::new(u64::MAX),

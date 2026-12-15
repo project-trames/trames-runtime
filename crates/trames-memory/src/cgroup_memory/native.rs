@@ -6,23 +6,33 @@ use super::*;
 
 #[derive(Default)]
 pub(crate) struct NativeUsage {
-    entries: parking_lot::Mutex<alloc::collections::BTreeMap<usize, (Weak<NativeCharge>, usize)>>,
+    entries: Catalog<Entries>,
     // A conservative ceiling, including transferred offsets and dead entries
     // until the next query. It never understates this index's native RSS.
     // Only admission, index pruning and clear change it, never guest accesses.
     capacity: AtomicUsize,
 }
 
+#[derive(Clone, Default)]
+struct Entries {
+    ranges: trames_shared::intervals::Index<(Weak<NativeCharge>, usize)>,
+    capacity: usize,
+}
+
 impl NativeUsage {
+    fn update<R>(&self, apply: impl Fn(&mut Entries) -> R) -> R {
+        self.entries.edit_and_publish(apply, |entries| {
+            self.capacity.store(entries.capacity, Relaxed)
+        })
+    }
     pub(crate) fn register(&self, charge: &Arc<NativeCharge>, bytes: usize) {
-        let mut entries = self.entries.lock();
-        self.capacity.fetch_add(bytes, Relaxed);
-        if let Some((_, old)) = entries.insert(
-            Arc::as_ptr(charge) as usize,
-            (Arc::downgrade(charge), bytes),
-        ) {
-            self.capacity.fetch_sub(old, Relaxed);
-        }
+        self.update(|entries| {
+            let key = Arc::as_ptr(charge) as usize as u64;
+            if let Some((_, old)) = entries.ranges.insert(key, (Arc::downgrade(charge), bytes)) {
+                entries.capacity -= old;
+            }
+            entries.capacity += bytes;
+        });
     }
     pub(crate) fn resident_bytes(&self) -> usize {
         self.query(None).unwrap()
@@ -36,39 +46,51 @@ impl NativeUsage {
         if threshold.is_some_and(|limit| self.capacity.load(Relaxed) <= limit) {
             return None;
         }
-        let charges: Vec<_> = {
-            let mut entries = self.entries.lock();
-            let mut retired = 0;
-            entries.retain(|_, (entry, bytes)| {
-                let live = entry.strong_count() != 0;
-                if !live {
-                    retired += *bytes;
+        let (charges, retired) = self.entries.inspect(|entries| {
+            let mut charges = Vec::new();
+            let mut retired = Vec::new();
+            for (key, (entry, _)) in &entries.ranges {
+                if let Some(charge) = entry.upgrade() {
+                    charges.push(charge);
+                } else {
+                    retired.push(*key);
                 }
-                live
+            }
+            (charges, retired)
+        });
+        if !retired.is_empty() {
+            let capacity = self.update(|entries| {
+                for key in &retired {
+                    // A clear and re-registration can recycle the address.
+                    if entries
+                        .ranges
+                        .get(key)
+                        .is_some_and(|(old, _)| old.strong_count() == 0)
+                    {
+                        let (_, bytes) = entries.ranges.remove(key).unwrap();
+                        entries.capacity -= bytes;
+                    }
+                }
+                entries.capacity
             });
-            let capacity = self.capacity.fetch_sub(retired, Relaxed) - retired;
             if threshold.is_some_and(|limit| capacity <= limit) {
                 return None;
             }
-            entries
-                .values()
-                .filter_map(|(entry, _)| entry.upgrade())
-                .collect()
-        };
+        }
         Some(charges.iter().fold(0usize, |sum, charge| {
             sum.saturating_add(charge.resident_bytes())
         }))
     }
     pub(crate) fn has_live(&self) -> bool {
-        self.entries
-            .lock()
-            .values()
-            .any(|(entry, _)| entry.strong_count() != 0)
+        self.entries.inspect(|entries| {
+            entries
+                .ranges
+                .iter()
+                .any(|(_, (entry, _))| entry.strong_count() != 0)
+        })
     }
     pub(crate) fn clear(&self) {
-        let mut entries = self.entries.lock();
-        entries.clear();
-        self.capacity.store(0, Relaxed);
+        drop(self.update(core::mem::take));
     }
 }
 

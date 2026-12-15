@@ -46,10 +46,10 @@ pub const fn sparse_backing(len: u64) -> bool {
 }
 
 /// Canonical pages of a fixed-size object, indexed independently of its
-/// virtual mappings. The caller owns synchronization during a cold lookup.
+/// virtual mappings. Cold lookups publish one canonical winner.
 pub struct SparsePages<T> {
     count: u64,
-    reached: alloc::collections::BTreeMap<u64, Arc<T>>,
+    reached: RetainedIndex<T>,
 }
 impl<T> SparsePages<T> {
     pub fn new(count: u64) -> Self {
@@ -59,14 +59,40 @@ impl<T> SparsePages<T> {
         }
     }
     pub fn get(&self, index: u64) -> Option<Arc<T>> {
-        self.reached.get(&index).cloned()
+        self.reached.get(index.into())
     }
-    pub fn resolve(&mut self, index: u64, create: impl FnOnce() -> T) -> Option<Arc<T>> {
+    pub fn resolve(&self, index: u64, create: impl FnOnce() -> T) -> Option<Arc<T>> {
         (index < self.count).then(|| {
             self.reached
-                .entry(index)
-                .or_insert_with(|| Arc::new(create()))
-                .clone()
+                .get_or_insert_with(index.into(), || Arc::new(create()))
         })
+    }
+}
+
+#[cfg(test)]
+mod sparse_tests {
+    extern crate std;
+    use super::*;
+    #[test]
+    fn simultaneous_faults_retain_one_page_and_reject_past_eof() {
+        let pages = SparsePages::new(u64::MAX);
+        let ready = std::sync::Barrier::new(8);
+        let key = u64::MAX - 1;
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let pages = &pages;
+                let ready = &ready;
+                let create = move || {
+                    ready.wait();
+                    i
+                };
+                scope.spawn(move || {
+                    let page = pages.resolve(key, create).unwrap();
+                    assert!(Arc::ptr_eq(&page, &pages.get(key).unwrap()));
+                });
+            }
+        });
+        assert!(pages.resolve(u64::MAX, || panic!()).is_none());
+        assert!(pages.resolve(key, || panic!()).is_some());
     }
 }

@@ -1,107 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{parallel::View, HardwareWriteFrame, MemoryError};
-use alloc::{collections::BTreeMap, sync::Arc, sync::Weak};
-use core::{ops::Range, sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed};
-use trames_execution::memory::dirty::DirtyPages;
+use alloc::{collections::BTreeMap, sync::Arc};
+use core::{ops::Range, sync::atomic::Ordering::Relaxed};
 use trames_shared::collections::HashMap;
 use trames_shared::prelude::*;
 use trames_shared::Published;
 
-/// One entry per writing address space, shared by all writable aliases of
-/// these bytes. Only version observers and binding edits visit this list.
-#[derive(Default, Debug)]
-pub(crate) struct PageWriters(parking_lot::RwLock<Writers>);
-#[derive(Default, Debug)]
-struct Writers {
-    retired: u64,
-    live: Vec<Writer>,
-}
-// Only conservative (non-PTE) backends build this cache. The original
-// backend lock excludes membership changes during publication. Concurrent
-// publishers may race to validate, but never replay a different schema.
-#[derive(Debug)]
-struct Replay {
-    stamp: u64,
-    schema: (u64, u64),
-    journal: Weak<DirtyPages>,
-    words: Box<[(usize, u64)]>,
-}
-#[derive(Default, Debug)]
-struct Clock {
-    sequence: AtomicU64,
-    replay: parking_lot::RwLock<Option<Replay>>,
-}
-
-#[derive(Debug)]
-struct Writer {
-    clock: Arc<Clock>,
-    // When only one alias remains, recover its root without a per-page set.
-    root_xor: usize,
-    start: u64,
-    aliases: usize,
-}
-impl Writer {
-    fn delta(&self) -> u64 {
-        self.clock.sequence.load(Relaxed).wrapping_sub(self.start)
-    }
-}
-impl PageWriters {
-    fn bind(&self, clock: &Arc<Clock>, root: usize) {
-        let mut writers = self.0.write();
-        if let Some(w) = writers
-            .live
-            .iter_mut()
-            .find(|w| Arc::ptr_eq(&w.clock, clock))
-        {
-            w.aliases += 1;
-            w.root_xor ^= root;
-        } else {
-            writers.live.push(Writer {
-                clock: clock.clone(),
-                start: clock.sequence.load(Relaxed),
-                root_xor: root,
-                aliases: 1,
-            });
-        }
-    }
-    fn unbind(&self, clock: &Arc<Clock>, root: usize) {
-        let mut writers = self.0.write();
-        let i = writers
-            .live
-            .iter()
-            .position(|w| Arc::ptr_eq(&w.clock, clock))
-            .expect("registered writer");
-        writers.live[i].aliases -= 1;
-        writers.live[i].root_xor ^= root;
-        if writers.live[i].aliases == 0 {
-            let w = writers.live.swap_remove(i);
-            writers.retired = writers.retired.wrapping_add(w.delta());
-        }
-    }
-    /// smaps can be queried through another mm sharing the same physical
-    /// page. A packed replay updates only the originating mm's journal.
-    pub(crate) fn pending(&self) -> bool {
-        self.0.read().live.iter().any(|writer| {
-            if writer.aliases != 1 {
-                return false;
-            }
-            let replay = writer.clock.replay.read();
-            replay
-                .as_ref()
-                .and_then(|r| r.journal.upgrade())
-                .is_some_and(|journal| {
-                    writer.root_xor / 64 < journal.word_count() && journal.armed(writer.root_xor)
-                })
-        })
-    }
-    pub(crate) fn revision(&self) -> u64 {
-        let writers = self.0.read();
-        writers
-            .live
-            .iter()
-            .fold(writers.retired, |v, w| v.wrapping_add(w.delta()))
-    }
-}
+mod writers;
+pub(crate) use writers::PageWriters;
+use writers::{Clock, Replay};
 
 /// Publication is serialized against edits by the backend's binding lock.
 /// Remember additions since the last published set so faulting in N pages
@@ -120,7 +27,7 @@ impl Batch {
         if let Some(stamp) = self.stamp.take() {
             // No old root may be observed through a replacement binding.
             // This lock is released before any physical writer is edited.
-            self.clock.replay.write().take();
+            drop(self.clock.replay.replace(None));
             self.previous = stamp;
             self.added.clear();
         }
@@ -317,7 +224,7 @@ impl HardwareWrites {
         #[cfg(test)]
         let pack = pack && !self.force_scalar;
         if pack {
-            let cached = self.batch.clock.replay.read();
+            let cached = self.batch.clock.replay.load();
             if let Some(previous) = cached.as_ref().filter(|r| {
                 r.stamp == stamp && r.schema == schema && r.journal.as_ptr() == Arc::as_ptr(journal)
             }) {
@@ -345,12 +252,12 @@ impl HardwareWrites {
             }
         }
         if pack {
-            *self.batch.clock.replay.write() = Some(Replay {
+            drop(self.batch.clock.replay.replace(Some(Arc::new(Replay {
                 stamp,
                 schema,
                 journal: Arc::downgrade(journal),
                 words: words.into_boxed_slice(),
-            });
+            }))));
         }
         Ok(())
     }

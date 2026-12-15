@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Page-sized virtual backing objects, with no host pointers exposed to guests.
 use super::*;
+use trames_shared::state::{Catalog, Slot};
 static BACKING_REVISION: AtomicU64 = AtomicU64::new(0);
 static PRIVATE_INVALIDATION_REVISION: AtomicU64 = AtomicU64::new(0);
 static EXTERNAL_REVISION: AtomicU64 = AtomicU64::new(0);
@@ -455,11 +456,8 @@ pub trait PageBacking: Send + Sync {
 /// A physical backing page may appear in several guest page tables. Execution
 /// pins and file-cache references do not constitute additional mappings.
 #[derive(Default)]
-pub struct MappedResidents(
-    parking_lot::Mutex<Members>,
-    Arc<crate::cgroup_memory::SharedCharge>,
-);
-#[derive(Default)]
+pub struct MappedResidents(Catalog<Members>, Arc<crate::cgroup_memory::SharedCharge>);
+#[derive(Clone, Default)]
 enum Members {
     #[default]
     Empty,
@@ -486,7 +484,7 @@ impl MappedResidents {
         let Some(charge) = Arc::get_mut(&mut self.1) else {
             return false;
         };
-        *self.0.get_mut() = Members::Empty;
+        self.0 = Catalog::default();
         charge.reset();
         true
     }
@@ -513,14 +511,14 @@ impl MappedResidents {
     /// The caller holds the original layout mutation admission. Detached COW
     /// pages keep their private leases; file aliases fault a new cache identity.
     pub fn invalidate_cache(&self) {
-        let members: Vec<_> = match &*self.0.lock() {
+        let members: Vec<_> = self.0.inspect(|members| match members {
             Members::Empty => Vec::new(),
             Members::One(member) => member.upgrade().into_iter().collect(),
             Members::Several(members) => members
                 .iter()
                 .filter_map(alloc::sync::Weak::upgrade)
                 .collect(),
-        };
+        });
         for member in members {
             member.invalidate_cache(&self.1);
         }
@@ -548,21 +546,21 @@ impl MappedResidents {
     }
     fn attach(&self, charge: &Arc<Charge>, private: bool) {
         charge.attach_cache(self.1.clone(), private);
-        let mut owners = self.0.lock();
-        let next = Arc::downgrade(charge);
-        match &mut *owners {
-            Members::Empty => *owners = Members::One(next),
-            Members::One(first) if first.strong_count() == 0 => *first = next,
-            Members::One(first) => *owners = Members::Several(vec![first.clone(), next]),
-            Members::Several(items) => {
-                items.retain(|w| w.strong_count() != 0);
-                items.push(next);
+        self.0.edit(|owners| {
+            let next = Arc::downgrade(charge);
+            match owners {
+                Members::Empty => *owners = Members::One(next),
+                Members::One(first) if first.strong_count() == 0 => *first = next,
+                Members::One(first) => *owners = Members::Several(vec![first.clone(), next]),
+                Members::Several(items) => {
+                    items.retain(|w| w.strong_count() != 0);
+                    items.push(next);
+                }
             }
-        }
+        });
     }
     fn detach(&self, charge: &Arc<Charge>) {
-        let mut owners = self.0.lock();
-        match &mut *owners {
+        self.0.edit(|owners| match owners {
             Members::One(w) if w.as_ptr() == Arc::as_ptr(charge) => *owners = Members::Empty,
             Members::Several(items) => {
                 items.retain(|w| w.as_ptr() != Arc::as_ptr(charge) && w.strong_count() != 0);
@@ -571,15 +569,15 @@ impl MappedResidents {
                 }
             }
             _ => {}
-        }
+        });
     }
     pub(super) fn resident_count(&self) -> usize {
         let resident = |w: &alloc::sync::Weak<Charge>| w.upgrade().is_some_and(|c| c.resident());
-        match &*self.0.lock() {
+        self.0.inspect(|members| match members {
             Members::Empty => 0,
             Members::One(w) => usize::from(resident(w)),
             Members::Several(items) => items.iter().filter(|w| resident(w)).count(),
-        }
+        })
     }
 }
 pub(super) struct Backed {
@@ -593,7 +591,7 @@ pub(super) struct Backed {
     // An immutable kernel-output preflight may reach a truncated private page
     // before the next joined snapshot. Retain that admission for the actual
     // write; never consume input against the old, already resident COW charge.
-    refault: parking_lot::Mutex<Option<(u64, Arc<Charge>)>>,
+    refault: Slot<Option<(u64, Arc<Charge>)>>,
 }
 impl Clone for Backed {
     fn clone(&self) -> Self {
@@ -639,7 +637,7 @@ impl Backed {
         }
     }
     pub(super) fn account_rebound(&mut self) {
-        self.refault.get_mut().take();
+        drop(self.refault.replace(None));
     }
     pub(super) fn private_current(&self) -> bool {
         self.private_copy && self.private_generation == self.object.invalidation_generation()
@@ -648,20 +646,41 @@ impl Backed {
         self.private_copy && !self.private_current()
     }
     fn refault_charge(&self, original: &Arc<Charge>) -> Arc<Charge> {
-        let generation = self.object.invalidation_generation();
-        let mut refault = self.refault.lock();
-        if let Some((previous, charge)) = &*refault {
-            if *previous == generation {
-                return charge.clone();
+        loop {
+            let observed = self.refault.with(|slot| slot.clone());
+            let generation = self.object.invalidation_generation();
+            if let Some((previous, charge)) = &observed {
+                if *previous == generation {
+                    return charge.clone();
+                }
+            }
+            // Retirement is idempotent. Prepare an absent ticket (no RSS
+            // or physical admission) outside publication. A late initializer
+            // must never overwrite a subsequent generation's winning ticket.
+            original.retire_mapping();
+            let charge = original.fresh();
+            let owners = self.object.mapped_residents();
+            if let Some(owners) = owners {
+                owners.attach(&charge, true);
+            }
+            let mut prepared = Some((generation, charge.clone()));
+            if self.refault.with(|slot| {
+                let unchanged = match (&*slot, &observed) {
+                    (None, None) => true,
+                    (Some((_, a)), Some((_, b))) => Arc::ptr_eq(a, b),
+                    _ => false,
+                };
+                if unchanged {
+                    core::mem::swap(slot, &mut prepared);
+                }
+                unchanged
+            }) {
+                return charge;
+            }
+            if let Some(owners) = owners {
+                owners.detach(&charge);
             }
         }
-        original.retire_mapping();
-        let charge = original.fresh();
-        if let Some(owners) = self.object.mapped_residents() {
-            owners.attach(&charge, true);
-        }
-        *refault = Some((generation, charge.clone()));
-        charge
     }
     pub(super) fn attach(&self, charge: &Arc<Charge>) {
         if !self.private_copy {
@@ -699,7 +718,7 @@ impl Page {
             return false;
         };
         let charge = backing.refault_charge(&self.charge);
-        backing.refault.get_mut().take();
+        backing.account_rebound();
         backing.private_copy = false;
         self.charge = charge;
         self.bytes = Arc::new(PageBytes::Zero);
@@ -1543,7 +1562,7 @@ impl AnonymousData {
 
 struct AnonymousExtent {
     inode: u64,
-    pages: parking_lot::Mutex<trames_shared::memory::SparsePages<AnonymousData>>,
+    pages: trames_shared::memory::SparsePages<AnonymousData>,
 }
 struct AnonymousPage {
     extent: Option<Arc<AnonymousExtent>>,
@@ -1572,14 +1591,14 @@ impl AnonymousPage {
         })
     }
     fn first(count: u64, may_write: bool) -> Arc<Self> {
-        let mut pages = trames_shared::memory::SparsePages::new(count);
+        let pages = trames_shared::memory::SparsePages::new(count);
         let data = pages
             .resolve(0, AnonymousData::zero)
             .expect("nonempty mapping");
         Arc::new(Self {
             extent: Some(Arc::new(AnonymousExtent {
                 inode: data.identity,
-                pages: parking_lot::Mutex::new(pages),
+                pages,
             })),
             data,
             index: 0,
@@ -1643,7 +1662,7 @@ impl PageBacking for BeyondAnonymousEnd {
 /// A named segment shares the ordinary anonymous page provider across independent
 /// attachments, and retains modified pages between detach and reattach.
 #[derive(Default)]
-pub struct SharedAnonymousPages(std::sync::Mutex<Vec<Arc<AnonymousPage>>>);
+pub struct SharedAnonymousPages(Slot<Arc<Vec<Arc<AnonymousPage>>>>);
 impl SharedAnonymousPages {
     /// Shared kernel queue storage has a fixed extent even after mremap.
     pub fn fixed_mapping(count: usize) -> Vec<Arc<dyn PageBacking>> {
@@ -1652,9 +1671,24 @@ impl SharedAnonymousPages {
             .collect()
     }
     pub fn mapping(&self, count: usize) -> Vec<Arc<dyn PageBacking>> {
-        let mut pages = self.0.lock().unwrap();
+        let mut pages = self.0.load();
+        // Named segments only grow. Prepare new objects once, then append
+        // just the missing suffix if another attachment extended the prefix.
         if pages.len() < count {
-            pages.resize_with(count, AnonymousPage::new);
+            let base = pages.len();
+            let added: Vec<_> = (base..count).map(|_| AnonymousPage::new()).collect();
+            while pages.len() < count {
+                let mut next = Vec::with_capacity(count);
+                next.extend_from_slice(&pages);
+                next.extend_from_slice(&added[pages.len() - base..]);
+                let mut prepared = Arc::new(next);
+                pages = self.0.with(|current| {
+                    if Arc::ptr_eq(current, &pages) {
+                        core::mem::swap(current, &mut prepared);
+                    }
+                    current.clone()
+                });
+            }
         }
         pages[..count]
             .iter()
@@ -1663,15 +1697,13 @@ impl SharedAnonymousPages {
     }
     pub fn page(&self, index: usize) -> Option<Arc<dyn PageBacking>> {
         self.0
-            .lock()
-            .unwrap()
+            .load()
             .get(index)
             .map(|p| p.clone() as Arc<dyn PageBacking>)
     }
     pub fn resident_pages(&self) -> u64 {
         self.0
-            .lock()
-            .unwrap()
+            .load()
             .iter()
             .filter(|p| !p.bytes.unmaterialized_zero())
             .count() as u64
@@ -1800,7 +1832,7 @@ impl PageBacking for AnonymousPage {
         let Some(data) = self
             .extent
             .as_ref()
-            .and_then(|e| e.pages.lock().resolve(index, AnonymousData::zero))
+            .and_then(|e| e.pages.resolve(index, AnonymousData::zero))
         else {
             return Ok(Arc::new(BeyondAnonymousEnd {
                 object: self.proc_shmem_inode().unwrap(),
@@ -1885,6 +1917,27 @@ pub(super) fn external_epoch() -> &'static AtomicU64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn concurrent_named_attachments_keep_the_same_prefix() {
+        let pages = SharedAnonymousPages::default();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for n in [1, 8, 4, 32, 17, 24, 16, 32] {
+                let start = &start;
+                let pages = &pages;
+                scope.spawn(move || {
+                    start.wait();
+                    let mapping = pages.mapping(n);
+                    assert_eq!(mapping.len(), n);
+                    for (i, page) in mapping.iter().enumerate() {
+                        assert!(Arc::ptr_eq(page, &pages.page(i).unwrap()));
+                    }
+                });
+            }
+        });
+        assert!(pages.page(32).is_none());
+        assert_eq!(pages.resident_pages(), 0);
+    }
     #[test]
     fn sparse_worker_demand_joins_once_and_rejects_replaced_mappings() {
         let mut mm = Memory::default();

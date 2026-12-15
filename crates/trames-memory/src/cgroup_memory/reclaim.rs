@@ -5,15 +5,16 @@ use alloc::{sync::Arc, sync::Weak};
 use core::{
     sync::atomic::AtomicBool, sync::atomic::Ordering::Acquire, sync::atomic::Ordering::Release,
 };
-use std::sync::Mutex;
+use trames_shared::state::Catalog;
 
 #[derive(Default)]
-pub(crate) struct Requests(Mutex<State>);
-#[derive(Default)]
+pub(crate) struct Requests(Catalog<State>);
+#[derive(Clone, Default)]
 struct State {
     pending: Vec<Weak<Request>>,
     completed: Vec<Completed>,
 }
+#[derive(Clone)]
 struct Completed {
     group: Weak<MemoryCgroup>,
     generation: (u64, u64),
@@ -53,51 +54,49 @@ impl crate::CgroupReclaim for crate::report::Report {
             return None;
         }
         let generation = report.reclaim_generation();
-        let request = {
-            let mut requests = self
-                .reclaims
-                .get_or_publish(Default::default)
-                .0
-                .lock()
-                .unwrap();
-            requests
-                .pending
-                .retain(|request| request.strong_count() != 0);
-            requests
-                .completed
-                .retain(|entry| entry.group.strong_count() != 0);
-            if requests.completed.iter().any(|entry| {
-                entry.group.as_ptr() == Arc::as_ptr(group)
-                    && entry.generation == generation
-                    && entry.bytes >= bytes
-            }) {
-                return None;
-            }
-            if let Some(request) =
+        let request = self
+            .reclaims
+            .get_or_publish(Default::default)
+            .0
+            .edit(|requests| {
                 requests
                     .pending
-                    .iter()
-                    .filter_map(Weak::upgrade)
-                    .find(|request| {
-                        !request.done.load(Acquire)
-                            && Arc::ptr_eq(&request.group, group)
-                            && request.generation == generation
-                            && request.bytes >= bytes
-                    })
-            {
-                request
-            } else {
-                let request = Arc::new(Request {
-                    group: group.clone(),
-                    bytes,
-                    generation,
-                    done: AtomicBool::new(false),
-                    changed: Arc::default(),
-                });
-                requests.pending.push(Arc::downgrade(&request));
-                request
-            }
-        };
+                    .retain(|request| request.strong_count() != 0);
+                requests
+                    .completed
+                    .retain(|entry| entry.group.strong_count() != 0);
+                if requests.completed.iter().any(|entry| {
+                    entry.group.as_ptr() == Arc::as_ptr(group)
+                        && entry.generation == generation
+                        && entry.bytes >= bytes
+                }) {
+                    return None;
+                }
+                if let Some(request) =
+                    requests
+                        .pending
+                        .iter()
+                        .filter_map(Weak::upgrade)
+                        .find(|request| {
+                            !request.done.load(Acquire)
+                                && Arc::ptr_eq(&request.group, group)
+                                && request.generation == generation
+                                && request.bytes >= bytes
+                        })
+                {
+                    Some(request)
+                } else {
+                    let request = Arc::new(Request {
+                        group: group.clone(),
+                        bytes,
+                        generation,
+                        done: AtomicBool::new(false),
+                        changed: Arc::default(),
+                    });
+                    requests.pending.push(Arc::downgrade(&request));
+                    Some(request)
+                }
+            })?;
         report.wake_reads();
         Some(PageWait::resource(request))
     }
@@ -105,51 +104,49 @@ impl crate::CgroupReclaim for crate::report::Report {
 impl MemoryReport {
     pub(crate) fn has_reclaims(&self) -> bool {
         self.0.reclaims.get().is_some_and(|requests| {
-            requests
-                .0
-                .lock()
-                .unwrap()
-                .pending
-                .iter()
-                .filter_map(Weak::upgrade)
-                .any(|request| !request.done.load(Acquire))
+            requests.0.inspect(|state| {
+                state
+                    .pending
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .any(|request| !request.done.load(Acquire))
+            })
         })
     }
     pub(crate) fn finish_reclaims(&self, mut memory: Option<&mut Memory>) {
         let requests: Vec<_> = self.0.reclaims.get().map_or_else(Vec::new, |requests| {
-            requests
-                .0
-                .lock()
-                .unwrap()
-                .pending
-                .iter()
-                .filter_map(Weak::upgrade)
-                .filter(|request| !request.done.load(Acquire))
-                .collect()
+            requests.0.inspect(|state| {
+                state
+                    .pending
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .filter(|request| !request.done.load(Acquire))
+                    .collect()
+            })
         });
         for request in requests {
             if let Some(memory) = memory.as_deref_mut() {
                 memory.reclaim_clean_mappings(&request.group, request.bytes);
             }
-            let mut state = self.0.reclaims.get().unwrap().0.lock().unwrap();
-            state.completed.retain(|entry| {
-                entry.group.strong_count() != 0
-                    && !(entry.group.as_ptr() == Arc::as_ptr(&request.group)
-                        && entry.generation != request.generation)
-            });
-            if let Some(entry) = state.completed.iter_mut().find(|entry| {
-                entry.group.as_ptr() == Arc::as_ptr(&request.group)
-                    && entry.generation == request.generation
-            }) {
-                entry.bytes = entry.bytes.max(request.bytes);
-            } else {
-                state.completed.push(Completed {
-                    group: Arc::downgrade(&request.group),
-                    generation: request.generation,
-                    bytes: request.bytes,
+            self.0.reclaims.get().unwrap().0.edit(|state| {
+                state.completed.retain(|entry| {
+                    entry.group.strong_count() != 0
+                        && !(entry.group.as_ptr() == Arc::as_ptr(&request.group)
+                            && entry.generation != request.generation)
                 });
-            }
-            drop(state);
+                if let Some(entry) = state.completed.iter_mut().find(|entry| {
+                    entry.group.as_ptr() == Arc::as_ptr(&request.group)
+                        && entry.generation == request.generation
+                }) {
+                    entry.bytes = entry.bytes.max(request.bytes);
+                } else {
+                    state.completed.push(Completed {
+                        group: Arc::downgrade(&request.group),
+                        generation: request.generation,
+                        bytes: request.bytes,
+                    });
+                }
+            });
             request.finish();
         }
     }
