@@ -87,9 +87,11 @@ impl Query {
             Object::Pipe(_) => (statfs::PIPE, 6),
             Object::Stream(_) => (statfs::PIPE, 3),
             Object::Socket(_) => (statfs::SOCKET, 8),
-            Object::Fs(_) | Object::Event(_) | Object::Watch(_) | Object::Epoll(_) => {
-                (statfs::ANON_INODE, 9)
-            }
+            Object::Fs(_)
+            | Object::Event(_)
+            | Object::Watch(_)
+            | Object::Epoll(_)
+            | Object::Ring(_) => (statfs::ANON_INODE, 9),
         };
         query.result = Some(Capacity::default().encode(magic, device, VALID));
         Ok(query)

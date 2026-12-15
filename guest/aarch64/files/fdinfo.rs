@@ -100,6 +100,7 @@ impl Info {
             Object::Fs(_) => "anon_inode:[fscontext]".into(),
             Object::Epoll(_) => "anon_inode:[eventpoll]".into(),
             Object::Event(_) => "anon_inode:[eventfd]".into(),
+            Object::Ring(_) => "anon_inode:[io_uring]".into(),
             _ => return Err(95),
         }
         .into_bytes())

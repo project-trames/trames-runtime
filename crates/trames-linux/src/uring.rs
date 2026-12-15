@@ -783,6 +783,66 @@ pub(crate) mod tests {
         }
         (l, m, fd, r)
     }
+    #[test]
+    fn ring_vma_bounds_private_writes_and_discard_are_per_mapping() {
+        use trames_memory::{CpuMemory, MemoryError};
+        let (l, mut m, fd, r) = setup(256);
+        let alias = 0x50000;
+        let private = 0x60000;
+        for (address, shared, offset) in [(alias, true, 0x08000000), (private, false, 4096)] {
+            let pages = l
+                .vfs
+                .mapping_pages(fd, offset, r.ring_bytes + PAGE_SIZE, shared, true)
+                .unwrap();
+            m.map_backed(address, pages, shared, Permissions::RW, false)
+                .unwrap();
+            assert!(matches!(
+                m.read_array::<4>(address + r.ring_bytes),
+                Err(MemoryError::Bus(_))
+            ));
+        }
+        m.write_array(QUEUE + 4, 1u32.to_le_bytes()).unwrap();
+        assert_eq!(m.read_array::<4>(private + 4).unwrap(), 1u32.to_le_bytes());
+        m.write_array(private + 4, 7u32.to_le_bytes()).unwrap();
+        let child = m.try_fork().unwrap();
+        {
+            let view = m.parallel_view(&mut Default::default()).unwrap();
+            assert_eq!(view.read_array::<4>(alias + 4).unwrap(), 1u32.to_le_bytes());
+        }
+        m.commit_parallel().unwrap();
+        m.discard(alias, PAGE_SIZE).unwrap();
+        m.discard(private, PAGE_SIZE).unwrap();
+        for at in [alias, private] {
+            assert!(matches!(m.read_array::<4>(at), Err(MemoryError::Bus(_))));
+            assert!(matches!(
+                m.write_array(at, [0; 4]),
+                Err(MemoryError::Bus(_))
+            ));
+        }
+        {
+            let mut view = m.parallel_view(&mut Default::default()).unwrap();
+            for at in [alias, private, alias + r.ring_bytes] {
+                assert!(matches!(view.read_array::<4>(at), Err(MemoryError::Bus(_))));
+                assert!(matches!(view.write(at, &[0; 4]), Err(MemoryError::Bus(_))));
+            }
+        }
+        m.commit_parallel().unwrap();
+        m.write_array(QUEUE + 4, 2u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            child.read_array::<4>(alias + 4).unwrap(),
+            2u32.to_le_bytes()
+        );
+        assert_eq!(
+            child.read_array::<4>(private + 4).unwrap(),
+            7u32.to_le_bytes()
+        );
+        assert_eq!(r.sq_tail(), 2);
+        assert!(matches!(
+            l.vfs.mapping_pages(fd, 0x10000000, 4096, true, true),
+            Err(Errno(14))
+        ));
+    }
+
     pub(crate) fn add(m: &mut Memory, r: &Uring, sqe: [u8; 64]) {
         let tail = u32::from_le_bytes(m.read_array(QUEUE + 4).unwrap());
         let slot = tail & (r.entries - 1);

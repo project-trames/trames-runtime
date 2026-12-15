@@ -411,7 +411,8 @@ impl UringPreparation {
             ring_bytes: self.layout.ring_bytes(),
             sqe_bytes: self.layout.sqe_bytes(),
             pages,
-            _file_pages: self.pages.pages.clone(),
+            file_pages: self.pages.pages.clone(),
+            regions: Default::default(),
             state: Default::default(),
             readiness: Arc::default(),
             ownership: self.ownership.clone(),
@@ -455,7 +456,8 @@ pub struct Uring {
     pub ring_bytes: u64,
     pub sqe_bytes: u64,
     pages: Vec<Arc<trames_memory::SharedPage>>,
-    _file_pages: Vec<Arc<mapped::FilePage>>,
+    file_pages: Vec<Arc<mapped::FilePage>>,
+    regions: [std::sync::OnceLock<Arc<provided::Region>>; 2],
     pub state: std::sync::Mutex<UringState>,
     pub readiness: Arc<Readiness>,
     pub(crate) ownership: std::sync::Weak<ipc::ownership::Ownership>,
@@ -571,8 +573,15 @@ impl Uring {
     pub fn sq_tail(&self) -> u32 {
         self.load_queue(4)
     }
-    pub fn cq_epoch(&self) -> [u64; 2] {
-        [self.state.lock().unwrap().queue.tail as u64, 0]
+    pub(super) fn poll_epoch(&self) -> [u64; 2] {
+        self.state.lock().unwrap().queue.epochs()
+    }
+    pub(super) fn ring_poll(&self, events: u16) -> (u16, [u64; 2]) {
+        self.state
+            .lock()
+            .unwrap()
+            .queue
+            .poll(self.layout, self, events)
     }
     pub fn eventfd_enabled(&self) -> bool {
         self.load_queue(84) & 1 == 0
@@ -966,12 +975,7 @@ impl DirectPoll for Uring {
         self as *const Self as usize
     }
     fn poll(&self, events: u16) -> (u16, [u64; 2]) {
-        let state = self.state.lock().unwrap();
-        let ready = self.layout.ready(self, state.queue.tail);
-        (
-            if ready != 0 { events & 1 } else { 0 },
-            [state.queue.tail as u64, 0],
-        )
+        self.ring_poll(events)
     }
     fn subscribe(&self, signal: &Arc<IoSignal>) -> IoSubscription {
         self.readiness.subscribe(signal)

@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Run on the --ring-probe image. EL1 creates nine inherited descriptions.
+#include "arm_probe.h"
+#include "arm_ring_map.h"
+#define map(at,len,flags,fd,off) six(222,at,len,3,flags,fd,off)
+#define unmap(at,len) call(215,at,len,0)
+#define read32(at) __atomic_load_n((unsigned *)(at),__ATOMIC_ACQUIRE)
+#define write32(at,v) __atomic_store_n((unsigned *)(at),v,__ATOMIC_RELEASE)
+#define page(n) (((n)+4095UL)&~4095UL)
+static int ready(int fd,int mask){
+    struct duration zero={0};
+    struct pollfd f={fd,0x145,0};
+    return call(73,&f,1,&zero)==!!mask && f.ready==mask;
+}
+static int inspect(int fd){
+    static char buf[16384];
+    static const char name[]="anon_inode:[io_uring]";
+    word stat[32];
+    check(!call(80,fd,stat,0) && (unsigned)stat[2]==0600);
+    check(!call(44,fd,stat,0) && stat[0]==0x09041934);
+    check(call(62,fd,0,0)==-29 && call(63,fd,stat,4)==-22 && call(64,fd,stat,4)==-22);
+    check(four(78,-100,"/proc/self/fd/3",buf,128)==sizeof(name)-1);
+    for(unsigned j=0;j<sizeof(name)-1;j++)check(buf[j]==name[j]);
+    int maps=call(56,-100,"/proc/self/maps",0);
+    check(maps>=0);
+    long n=call(63,maps,buf,sizeof buf);
+    check(n>0);
+    closefd(maps);
+    int hits=0;
+    for(long off=0;off+(long)sizeof(name)-1<=n;off++){
+        unsigned j=0;
+        while(j<sizeof(name)-1 && buf[off+j]==name[j])j++;
+        if(j==sizeof(name)-1)hits++;
+    }
+    check(hits==4);
+    return 0;
+}
+static int exercise(unsigned i) {
+    int fd=3+i;
+    unsigned n=i==8?32768:256, flags=i==8?3:i, cq=2*n;
+    word sqe=flags&1?128:64, cqe=flags&2?32:16;
+    word first=128+(flags&4?0:n*4);
+    word len=page(first+cqe*cq), data=n*sqe;
+    check(call(25,fd,1,0)==1 && call(25,fd,3,0)==2);
+    int maps=ring_mappings(fd,4);
+    if(maps)return maps;
+    // Long reservations exercise sparse placement. Only the inserted
+    // prefix is accessible and the excess must never alias the next region.
+    const word large=32UL<<20;
+    long a=map(0,len+4096,1,fd,0);
+    long b=map(0,large,1,fd,0x8000000);
+    long x=map(0,data+4096,1,fd,0x10000000);
+    long y=map(0,large,1,fd,0x10000000);
+    check(a>0 && x>0 && a<(1L<<32) && x<(1L<<32) && b>(1L<<32) && y>(1L<<32));
+    if(i==0){
+        int rc=inspect(fd);
+        if(rc)return rc;
+    }
+    check(call(226,a,4096,5)==-13 && call(226,b,4096,5)==-13);
+    long priv=map(0,large,2,fd,0);
+    check(priv>0);
+    write32(priv+4,101);
+    check(read32(a+4)==0 && read32(priv+4)==101);
+    check(!unmap(priv,large));
+    int p[2];
+    check(!call(59,p,0,0));
+    check(call(64,p[1],a+len,4)==-14 && call(64,p[1],b+len,4)==-14);
+    check(call(64,p[1],x+data,4)==-14 && call(64,p[1],y+data,4)==-14);
+    closefd(p[0]);closefd(p[1]);
+    check(read32(a+12)==n && read32(b+72)==cq-1 && read32(a+68)==cq+1);
+    word *end=(word *)(b+first+(cq-1)*cqe);
+    check(end[0]==0xace0+i && end[1]==42);
+    check(read32(a+first)==7 && (int)read32(a+first+8)==-9);
+    if(cqe==32)check(!end[2] && !end[3]);
+    check(read32(y+data-sqe+32)==0xace0+i);
+    check(ready(fd,0x145));
+    write32(b+64,cq+1);
+    check(read32(a+64)==cq+1 && ready(fd,0x104));
+    write32(a+4,n);
+    check(ready(fd,0));
+    int ep=call(20,0,0,0);
+    struct event e={.mask=4,.data=123};
+    check(ep>=0 && !ctl(ep,1,fd,&e) && !wait(ep,&e,1,0));
+    write32(b+4,0);
+    check(wait(ep,&e,1,0)==1 && e.mask==4 && e.data==123);
+    closefd(ep);
+    long duplicate=call(23,fd,0,0);
+    check(duplicate>=0);
+    closefd(fd);
+    check(ready(duplicate,0x104));
+    closefd(duplicate);
+    // Fork before touching the middle pages. Both missing and resident
+    // translations must still refer to the inherited physical pages.
+    long pid=call(220,17,0,0);
+    if(!pid){
+        write32(y+8192,0x9876);
+        write32(x+data-4,0x1234);
+        write32(a+4096,0x5678);
+        check(!unmap(y,data) && !unmap(a,len));
+        return -1;
+    }
+    check(reap(pid));
+    check(read32(x+8192)==0x9876 && read32(y+data-4)==0x1234 && read32(b+4096)==0x5678);
+    check(!call(233,b+4096,4096,4) && !call(233,x,4096,4));
+    check(read32(x+8192)==0x9876 && read32(a+4096)==0x5678);
+    check(!call(59,p,0,0));
+    check(call(64,p[1],b+4096,4)==-14 && call(64,p[1],x,4)==-14);
+    closefd(p[0]);closefd(p[1]);
+    if(i==8){
+        pid=call(220,17,0,0);
+        if(!pid)return read32(b+4096)?3:4;
+        int status=0;
+        check(pid>0 && call(260,pid,&status,0)==pid && (status&127)==7);
+    }
+    check(!call(226,b,4096,0) && !call(226,b,4096,3) && read32(b+12)==n);
+    check(!unmap(y+4096,4096));
+    check(map(x+4096,4096,0x32,-1,0)==x+4096);
+    write32(x+4096,1);
+    check(read32(y+8192)==0x9876 && read32(x+8192)==0x9876);
+    check(!unmap(a,len+4096) && !unmap(b,large) && !unmap(x,data+4096) && !unmap(y,large));
+    return 0;
+}
+int main(void){
+    for(unsigned i=0;i<9;i++){
+        int rc=exercise(i);
+        if(rc)return rc<0?0:rc;
+    }
+    return 0;
+}

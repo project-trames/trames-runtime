@@ -223,6 +223,11 @@ pub trait PageBacking: Send + Sync {
     fn inherit_on_fork(&self) -> bool {
         true
     }
+    /// Some device VMAs only install pages during mmap. DONTNEED
+    /// removes those PTEs permanently, even when another alias survives.
+    fn after_discard(&self) -> Option<Arc<dyn PageBacking>> {
+        None
+    }
     /// Cold VMA growth policy (Linux VM_DONTEXPAND). Byte access is unaffected.
     fn expandable(&self) -> bool {
         true
@@ -1052,8 +1057,17 @@ impl Memory {
         self.note_anonymous_change(address, end);
         for (&base, &frame) in self.pages.range(address..end) {
             let page = self.frames[frame].as_mut().expect("page");
-            if page.backing.as_ref().is_some_and(|b| b.shared) {
-                continue;
+            if let Some(backing) = &mut page.backing {
+                if let Some(hole) = backing.object.after_discard() {
+                    backing.detach(&page.charge);
+                    backing.object = hole;
+                    backing.private_copy = false;
+                    backing.account_rebound();
+                    page.charge.retire_mapping();
+                    page.charge = page.charge.fresh();
+                } else if backing.shared {
+                    continue;
+                }
             }
             if self.parallel_cache.is_some() {
                 self.parallel_mappings.insert(base);

@@ -158,13 +158,7 @@ impl Anonymous {
             Self::Perf(event) => event.poll(events).0,
             Self::Pid(pid) => pid.poll(events).0,
             Self::Sync(file) => file.poll(events).0,
-            Self::Uring(ring) => {
-                if ring.cq_ready() != 0 {
-                    events & 1
-                } else {
-                    0
-                }
-            }
+            Self::Uring(ring) => ring.ring_poll(events).0,
             Self::Landlock(_) | Self::DxgShared(_) => events & 0x145,
             Self::FsContext(_) | Self::Bpf(_) => 0,
             Self::Inotify(i) => {
@@ -431,7 +425,7 @@ impl Vfs {
             return bridge.peek(0).1;
         }
         if let Some(Anonymous::Uring(ring)) = &o.anonymous {
-            return ring.cq_epoch();
+            return ring.poll_epoch();
         }
         if let Some(epoch) = o.socket.as_ref().and_then(|s| s.poll_epoch()) {
             return epoch;

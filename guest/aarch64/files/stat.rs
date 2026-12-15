@@ -10,7 +10,11 @@ impl Files {
             Object::Pid(h) => h.0.stat(),
             Object::Pipe(end) => end.stat(),
             Object::Socket(s) => s.stat(),
-            Object::Fs(_) | Object::Event(_) | Object::Watch(_) | Object::Epoll(_) => event::stat(),
+            Object::Fs(_)
+            | Object::Event(_)
+            | Object::Watch(_)
+            | Object::Epoll(_)
+            | Object::Ring(_) => event::stat(),
             Object::Stream(channel) => {
                 let mut out = stream_stat(*channel);
                 self.streams[*channel as usize].fill(&mut out);

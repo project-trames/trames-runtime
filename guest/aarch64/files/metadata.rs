@@ -174,6 +174,7 @@ impl Files {
                     | Object::Fs(_)
                     | Object::Event(_)
                     | Object::Epoll(_)
+                    | Object::Ring(_)
                     | Object::Watch(_) => return Err(95),
                 }
             }

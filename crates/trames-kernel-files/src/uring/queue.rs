@@ -31,6 +31,28 @@ pub struct Queue {
 }
 
 impl Queue {
+    /// Readiness never drains overflow. A reader can issue GETEVENTS
+    /// to flush completions after making room through its CQ mapping.
+    pub fn poll(&self, layout: Layout, memory: &impl RingMemory, mask: u16) -> (u16, [u64; 2]) {
+        use crate::poll_mask::{READ_NORMAL, WRITE_NORMAL};
+        let mut ready = 0;
+        if mask & READ_NORMAL != 0
+            && (!self.overflow.is_empty() || layout.ready(memory, self.tail) != 0)
+        {
+            ready |= mask & READ_NORMAL;
+        }
+        if mask & WRITE_NORMAL != 0
+            && memory.load_word(4).wrapping_sub(self.head) < layout.entries()
+        {
+            ready |= mask & WRITE_NORMAL;
+        }
+        (ready, self.epochs())
+    }
+
+    pub fn epochs(&self) -> [u64; 2] {
+        [self.tail as u64, self.head as u64]
+    }
+
     /// A retry or subsequent shot must not add another predecessor pin.
     pub fn insert(&mut self, r: Entry<'_>) {
         if !self.active.insert(r.sequence) {

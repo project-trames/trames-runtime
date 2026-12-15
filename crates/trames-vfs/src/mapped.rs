@@ -21,7 +21,7 @@ pub(crate) use writers::MountWrite;
 use writers::WriteLease;
 pub(super) use writers::Writers;
 pub(super) struct FilePage {
-    owners: Arc<trames_memory::MappedResidents>,
+    pub(super) owners: Arc<trames_memory::MappedResidents>,
     identity: u64,
     bytes: RwLock<PageStorage>,
     writeback: std::sync::Mutex<std::sync::Weak<sync::Ticket>>,
@@ -1471,6 +1471,12 @@ pub(super) fn uring_pages(node: &Arc<Inode>, length: u64) -> Result<UringPages> 
 #[derive(Clone)]
 pub struct MappingFile(Descriptor, Option<perf::Policy>);
 impl MappingFile {
+    pub fn accepts_hint(&self) -> bool {
+        !matches!(
+            self.0.open.borrow().anonymous,
+            Some(events::Anonymous::Uring(_))
+        )
+    }
     /// /dev/zero becomes anonymous storage, but a shared mapping retains
     /// the open description's write ceiling even after close.
     pub fn zero_mapping_may_write(&self, shared: bool, writable: bool) -> Result<Option<bool>> {
@@ -1568,17 +1574,15 @@ impl MappingFile {
         if !fd_can_read(o.flags.get()) {
             return Err(Errno(13));
         }
-        let offset = if let Some(events::Anonymous::Uring(ring)) = &o.anonymous {
+        if let Some(events::Anonymous::Uring(ring)) = &o.anonymous {
+            let ring = ring.clone();
+            let open = o.shared.clone();
+            drop(o);
             if let Some(id) = trames_kernel_files::uring::buffers::mapping_id(offset)? {
-                let ring = ring.clone();
-                let open = o.shared.clone();
-                drop(o);
                 return ring.descriptor_pages(open, id, len);
             }
-            ring.mapping_offset(offset, len, shared)?
-        } else {
-            offset
-        };
+            return ring.map_queue(open, offset, len, shared);
+        }
         if let Some(events::SharedControl::Perf(event)) = &o.control {
             return event.pages(
                 o.shared.clone(),

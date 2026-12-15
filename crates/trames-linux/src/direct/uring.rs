@@ -1036,6 +1036,7 @@ impl UringSnapshot {
             Default::default()
         };
         let _resources = (args[1] != 0).then(|| accepted_resources.enter());
+        let mut freed_slots = false;
         let mut state = ring.state.lock().unwrap();
         let minimum = (args[2] as u32).min(ring.cq_entries);
         let head = match ring.cq_head(&state) {
@@ -1223,9 +1224,15 @@ impl UringSnapshot {
                 }
             }
             ring.publish_head(&state);
+            freed_slots = submitted != 0;
             state.waits.insert(pid, (submitted, deadline));
         }
         drop(state);
+        // Even an invalid SQ index or a parked request releases a slot.
+        // Notify outside the ring lock, without signaling the CQ eventfd.
+        if freed_slots {
+            ring.readiness.notify_locked();
+        }
         let deferred = self.progress(&ring, memory, pid);
         let mut state = ring.state.lock().unwrap();
         if state

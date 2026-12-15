@@ -406,7 +406,7 @@ pub(super) fn admit(va: u64, access: Access, major: bool) -> bool {
         let writable = file.is_some_and(|f| f.writable());
         let object = file.and_then(Region::object);
         let private = if object.is_some() {
-            false
+            write && !writable
         } else if clean.is_some() {
             write && !writable
         } else {
@@ -420,10 +420,14 @@ pub(super) fn admit(va: u64, access: Access, major: bool) -> bool {
             return false;
         };
         let frame = if let Some(object) = object {
-            let Some(pin) = object.pin(file.unwrap().offset(aligned)) else {
+            let Some(pin) = object.pin(file.unwrap().shared_offset(aligned)) else {
                 return false;
             };
-            pin.into_leaf()
+            if private {
+                frames::duplicate(pin.address())
+            } else {
+                pin.into_leaf()
+            }
         } else if let Some(clean) = clean {
             if private {
                 frames::duplicate(clean.address(false))
@@ -460,14 +464,14 @@ pub(super) fn admit(va: u64, access: Access, major: bool) -> bool {
 pub(super) fn shared_word(va: u64) -> Option<(u64, u64, u64)> {
     active(|s| {
         let r = s.files.get(va)?;
-        if r.sharing == pages::Sharing::Private {
+        if r.sharing == pages::Sharing::Private || r.beyond(va) {
             return None;
         }
         let offset = r.offset(va);
         if let Some(frame) = r.frame(va) {
             Some((1, frame.inode(), offset))
         } else if let Some(obj) = r.object() {
-            Some((3, obj.inode, offset))
+            Some((3, obj.inode, r.shared_offset(va)))
         } else if !r.beyond(va) {
             Some((4, r.archive_page(va).as_ptr() as u64 - offset, offset))
         } else {
@@ -507,9 +511,10 @@ pub(super) fn missing(at: u64, len: u64, access: Access) -> Option<(u64, Frame)>
                 return None;
             }
             if file.object().is_some() {
-                if !s
-                    .ranges
-                    .covers_with(base..stop, |p| effective(p).allows(access))
+                if file.beyond(stop - 1)
+                    || !s
+                        .ranges
+                        .covers_with(base..stop, |p| effective(p).allows(access))
                 {
                     return None;
                 }
@@ -648,7 +653,10 @@ pub(super) fn edit(
         }
         let mut change = None;
         let rights = match op {
-            AnonymousEdit::Discard => None,
+            AnonymousEdit::Discard => {
+                s.files.discard_rings(start..end)?;
+                None
+            }
             AnonymousEdit::Unmap => {
                 change = s.files.prepare(start..end, None)?;
                 pages::names::changing(start..end, || s.ranges.replace(start..end, None))?;

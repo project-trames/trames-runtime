@@ -14,10 +14,10 @@ enum Storage {
         _charge: Option<Charge>,
     },
 }
-struct Region {
+pub(super) struct Region {
     identity: u64,
     pages: Vec<Arc<SharedPage>>,
-    owners: Vec<trames_memory::MappedResidents>,
+    owners: Vec<Arc<trames_memory::MappedResidents>>,
 }
 struct Page {
     region: Arc<Region>,
@@ -25,6 +25,35 @@ struct Page {
     _open: Arc<SharedOpenDescription>,
 }
 impl Uring {
+    pub(crate) fn map_queue(
+        &self,
+        open: Arc<SharedOpenDescription>,
+        offset: u64,
+        len: u64,
+        shared: bool,
+    ) -> Result<Vec<Arc<dyn PageBacking>>> {
+        let base = self.mapping_offset(offset, len, shared)?;
+        // Give each region an independent bound and stable alias identity.
+        // Keep the exact pages and accounting from setup admission.
+        let split = (self.ring_bytes / PAGE_SIZE) as usize;
+        let range = if base == 0 {
+            0..split
+        } else {
+            split..self.pages.len()
+        };
+        let region = self.regions[usize::from(base != 0)].get_or_init(|| {
+            Arc::new(Region {
+                identity: trames_memory::new_backing_identity(),
+                pages: self.pages[range.clone()].to_vec(),
+                owners: self.file_pages[range]
+                    .iter()
+                    .map(|page| page.owners.clone())
+                    .collect(),
+            })
+        });
+        region.map(open, len)
+    }
+
     pub fn allocate_descriptors(&self, size: u64, limit: u64) -> Result<DescriptorRing> {
         if size == 0 || size > 32768 * 16 || !size.is_multiple_of(PAGE_SIZE) {
             return Err(Errno(22));
@@ -69,14 +98,34 @@ impl Uring {
         if n < region.pages.len() {
             return Err(Errno(14));
         }
+        region.map(open, len)
+    }
+}
+impl Region {
+    fn map(
+        self: &Arc<Self>,
+        open: Arc<SharedOpenDescription>,
+        len: u64,
+    ) -> Result<Vec<Arc<dyn PageBacking>>> {
+        let n = usize::try_from(len.div_ceil(PAGE_SIZE)).map_err(|_| Errno(12))?;
         let mut pages = Vec::<Arc<dyn PageBacking>>::new();
         pages.try_reserve_exact(n).map_err(|_| Errno(12))?;
-        for index in 0..n {
+        for index in 0..n.min(self.pages.len()) {
             pages.push(Arc::new(Page {
-                region: region.clone(),
+                region: self.clone(),
                 index,
                 _open: open.clone(),
             }));
+        }
+        if pages.len() < n {
+            pages.resize(
+                n,
+                Arc::new(Page {
+                    region: self.clone(),
+                    index: usize::MAX,
+                    _open: open,
+                }),
+            );
         }
         Ok(pages)
     }
@@ -138,7 +187,16 @@ impl Page {
 }
 impl PageBacking for Page {
     fn mapped_residents(&self) -> Option<&trames_memory::MappedResidents> {
-        self.region.owners.get(self.index)
+        self.region.owners.get(self.index).map(Arc::as_ref)
+    }
+    fn after_discard(&self) -> Option<Arc<dyn PageBacking>> {
+        (self.index != usize::MAX).then(|| {
+            Arc::new(Self {
+                region: self.region.clone(),
+                index: usize::MAX,
+                _open: self._open.clone(),
+            }) as Arc<dyn PageBacking>
+        })
     }
     fn expandable(&self) -> bool {
         false
@@ -150,6 +208,8 @@ impl PageBacking for Page {
         true
     }
     fn parallel_key(&self) -> Option<(u64, u64)> {
+        // The snapshot also needs a stable identity for an unpopulated
+        // PTE. Its sentinel can never select a real page in this region.
         Some((self.region.identity, self.index as u64))
     }
     fn page_source(&self) -> Option<Arc<dyn trames_memory::PageSource>> {

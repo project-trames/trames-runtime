@@ -6,8 +6,9 @@ use super::{frames, AtomicUsize, Relaxed, PAGE_SIZE};
 use alloc::rc::Rc;
 use core::cell::Cell;
 
-pub(super) struct Object {
+pub(crate) struct Object {
     pub inode: u64,
+    pub(super) len: u64,
     root: Cell<u64>,
     levels: u32,
 }
@@ -20,6 +21,7 @@ impl Object {
         let last = len / PAGE_SIZE - 1;
         Rc::new(Self {
             inode: inode as u64,
+            len,
             levels: (64 - last.leading_zeros()).div_ceil(9),
             root: Cell::new(0),
         })
@@ -27,7 +29,10 @@ impl Object {
 
     // Each supervisor-only index page holds 512 direct-map addresses.
     // For a one-page mapping the root points directly at the data page.
-    pub fn pin(&self, offset: u64) -> Option<frames::Private> {
+    pub(super) fn pin(&self, offset: u64) -> Option<frames::Private> {
+        if offset >= self.len {
+            return None;
+        }
         let mut link = &self.root;
         let mut depth = self.levels;
         loop {

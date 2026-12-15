@@ -2,6 +2,7 @@
 // Native Linux and Hosted use their own offsets. Never infer CQ layout from SQ size.
 #include "arm_probe.h"
 #include "arm_packet.h"
+#include "arm_ring_map.h"
 enum { CQSIZE=8, CLAMP=16, SQE128=1024, CQE32=2048, NO_ARRAY=65536 };
 struct offsets { unsigned head,tail,mask,count,flags_or_overflow,dropped_or_cqes,array_or_flags,pad; word addr; };
 struct params {
@@ -12,10 +13,17 @@ _Static_assert(sizeof(struct params)==120,"io_uring_params");
 #define ptr(at) ((unsigned *)(ring+(at)))
 #define get(at) __atomic_load_n(ptr(at),__ATOMIC_ACQUIRE)
 #define set(at,v) __atomic_store_n(ptr(at),v,__ATOMIC_RELEASE)
+static int readiness(int fd, int expected){
+    struct duration zero={0,0};
+    struct pollfd f={fd,0x145,0};
+    return call(73,&f,1,&zero)==!!expected && f.ready==expected;
+}
 static int exercise(unsigned flags,unsigned requested,unsigned n,unsigned cq){
     struct params p={.flags=flags,.cq=127,.cpu=7,.wq=9};
     long fd=call(425,requested,&p,0);
     check(fd>=0 && p.sq==n && p.cq==cq && p.cpu==7 && p.wq==9 && (p.features&1));
+    int maps=ring_mappings(fd,p.s.tail);
+    if(maps)return maps;
     unsigned array=p.s.array_or_flags, cqes=p.c.dropped_or_cqes;
     check((array==0)==!!(flags&NO_ARRAY));
     unsigned sqe=flags&SQE128?128:64, cqe=flags&CQE32?32:16;
@@ -24,6 +32,7 @@ static int exercise(unsigned flags,unsigned requested,unsigned n,unsigned cq){
     long ring=six(222,0,len,3,1,fd,0), sqes=six(222,0,n*sqe,3,1,fd,0x10000000);
     check(ring>0 && sqes>0);
     check(get(p.s.mask)==n-1 && get(p.c.mask)==cq-1);
+    check(readiness(fd,0x104));
     for(unsigned i=0;i<n;i++){
         unsigned slot=array?n-1-i:i;
         if(array)ptr(array)[i]=slot;
@@ -32,7 +41,9 @@ static int exercise(unsigned flags,unsigned requested,unsigned n,unsigned cq){
         if(cqe==32)*(word *)(ring+cqes+i*cqe+16)=0xcd;
     }
     set(p.s.tail,n);
+    check(readiness(fd,0));
     check(six(426,fd,n,n,1,0,0)==n);
+    check(readiness(fd,0x145));
     check(get(p.s.head)==n && get(p.c.tail)==n);
     for(unsigned i=0;i<n;i++){
         word *item=(word *)(ring+cqes+i*cqe);

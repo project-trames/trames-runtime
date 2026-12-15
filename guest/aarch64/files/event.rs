@@ -249,6 +249,10 @@ impl Sources {
                 h.0.identity.poll(mask)
             }
             Object::Watch(w) => w.events(self, mask),
+            Object::Ring(ring) => {
+                self.track(&ring.notify);
+                ring.poll(mask)
+            }
             Object::Event(c) => {
                 self.track(&c.notify);
                 (normal(c.data.poll(request(mask)), mask), c.data.epoch())

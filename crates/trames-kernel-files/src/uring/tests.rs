@@ -124,8 +124,8 @@ fn all_formats_preserve_wrapping_indices_and_flush_in_order() {
             );
             assert_eq!(l.mapping_offset(0x08000000, 4096, true), Ok(0));
             assert_eq!(l.mapping_offset(0x10000000, 4096, true), Ok(4096));
-            assert_eq!(l.mapping_offset(0, 4097, true), Err(Errno(22)));
-            assert_eq!(l.mapping_offset(0, 4096, false), Err(Errno(22)));
+            assert_eq!(l.mapping_offset(0, 4097, true), Ok(0));
+            assert_eq!(l.mapping_offset(0, 4096, false), Ok(0));
         }
     }
 }
@@ -188,4 +188,49 @@ fn probe_only_reports_supported_ops_and_requires_zeroed_input() {
             assert_eq!(op[2] == 1, URING_OPS.contains(&op[0]));
         }
     }
+}
+
+#[test]
+fn poll_tracks_both_wrapping_cursors_and_unflushed_overflow() {
+    let (layout, _) = setup(CQSIZE, 2, 2).unwrap();
+    let mem = Pages(RefCell::new(vec![0; 8192]));
+    let mut q = Queue::default();
+    layout.initialize(&mem);
+    assert_eq!(q.poll(layout, &mem, !0), (0x104, [0, 0]));
+    q.head = u32::MAX;
+    mem.store_word(4, 1);
+    assert_eq!(q.poll(layout, &mem, !0).0, 0);
+    q.head = 0;
+    q.tail = 9;
+    mem.store_word(64, 8);
+    assert_eq!(q.poll(layout, &mem, !0), (0x145, [9, 0]));
+    assert_eq!(q.poll(layout, &mem, 0x140).0, 0x140);
+    mem.store_word(64, 9);
+    q.overflow.push_back((7, 2, 0));
+    assert_eq!(q.poll(layout, &mem, 1).0, 1);
+    assert_eq!(q.overflow.len(), 1);
+    assert_eq!(mem.load_word(68), 0);
+    assert_eq!(q.flush(layout, &mem), Ok(1));
+    mem.store_word(64, 10);
+    assert_eq!(q.poll(layout, &mem, !0), (0x104, [10, 0]));
+}
+
+#[test]
+fn mapping_selector_preserves_region_boundaries() {
+    let (layout, _) = setup(SQE128, 0, 256).unwrap();
+    assert_eq!(layout.mapping_offset(4096, 4096, false), Ok(0));
+    assert_eq!(layout.mapping_offset(0x08001000, 65536, true), Ok(0));
+    assert_eq!(layout.mapping_offset(1, 4096, true), Err(Errno(22)));
+    assert_eq!(
+        layout.mapping_offset(0x20000000, 4096, true),
+        Err(Errno(12))
+    );
+    assert_eq!(
+        layout.mapping_offset(0x10000000, 28672, true),
+        Err(Errno(14))
+    );
+    assert_eq!(
+        layout.mapping_offset(0x10000000, 28673, true),
+        Ok(layout.ring_bytes())
+    );
 }

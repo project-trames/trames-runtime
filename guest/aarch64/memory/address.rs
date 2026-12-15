@@ -12,6 +12,8 @@ use core::{
 mod backing;
 mod context;
 mod frames;
+mod ring;
+pub(crate) use ring::RingPages;
 mod shmem;
 mod spaces;
 pub(crate) use frames::StagedPage;

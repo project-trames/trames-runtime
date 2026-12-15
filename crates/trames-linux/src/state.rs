@@ -1422,6 +1422,9 @@ impl Linux {
                 .filter(|n| *n <= i64::MAX as u64)
                 .ok_or(Errno(75))?;
             let file = self.vfs.mapping_file(a[4] as u32)?;
+            if a[0] != 0 && !file.accepts_hint() {
+                return Err(Errno(22));
+            }
             if permissions.execute && !file.executable() {
                 return Err(Errno(1));
             }

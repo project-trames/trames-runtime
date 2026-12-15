@@ -246,14 +246,18 @@ impl Layout {
     pub fn sqe_bytes(self) -> u64 {
         (self.entries as usize * self.sqe_size()).next_multiple_of(4096) as u64
     }
-    pub fn mapping_offset(self, offset: u64, len: u64, shared: bool) -> Result<u64> {
-        if !shared || len == 0 {
+    /// Linux decodes a region selector, not an offset into the region.
+    /// A queue prefix is valid. SQEs require enough space to insert all
+    /// their pages. Excess VMA pages are holes and must never reach SQEs.
+    pub fn mapping_offset(self, offset: u64, len: u64, _shared: bool) -> Result<u64> {
+        if len == 0 || !offset.is_multiple_of(4096) {
             return Err(Errno(22));
         }
-        match offset {
-            0 | 0x0800_0000 if len <= self.ring_bytes() => Ok(0),
-            0x1000_0000 if len <= self.sqe_bytes() => Ok(self.ring_bytes()),
-            _ => Err(Errno(22)),
+        match offset & 0xf800_0000 {
+            0 | 0x0800_0000 => Ok(0),
+            0x1000_0000 if len.div_ceil(4096) < self.sqe_bytes() / 4096 => Err(Errno(14)),
+            0x1000_0000 => Ok(self.ring_bytes()),
+            _ => Err(Errno(12)),
         }
     }
 
