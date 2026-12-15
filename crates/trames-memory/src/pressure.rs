@@ -9,13 +9,7 @@ use core::{sync::atomic::AtomicBool, sync::atomic::AtomicUsize};
 use std::sync::Mutex;
 use trames_shared::time::Instant;
 
-#[derive(Clone, Copy, Default)]
-pub struct PressureMemory {
-    pub total: usize,
-    pub free: usize,
-    pub available: usize,
-}
-pub type PressureSource = Arc<dyn Fn() -> PressureMemory + Send + Sync>;
+pub use trames_shared::memory::{MemoryInfo as PressureMemory, MemorySource as PressureSource};
 pub struct MemoryPressure {
     tracking: AtomicBool,
     monitors: AtomicUsize,

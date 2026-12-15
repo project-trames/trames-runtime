@@ -41,11 +41,7 @@ impl<C: Cpu> Kernel<C> {
     }
     pub(super) fn fixed_limits(&self) -> trames_kernel::limits::Fixed {
         trames_kernel::limits::Fixed {
-            address_space: if self.memory_limits.is_host_managed() {
-                u64::MAX
-            } else {
-                self.memory_limits.per_process as u64
-            },
+            address_space: self.memory_limits.address_space_limit(),
             stack: super::super::STACK_SIZE,
             tasks: self.task_capacity.limit() as u64,
         }

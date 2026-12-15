@@ -302,11 +302,7 @@ impl<C: Cpu> Process<C> {
             },
             mutable_limits: Some(self.limits.snapshot()),
             stack_limit: Some(crate::STACK_SIZE),
-            address_space_limit: Some(if limits.is_host_managed() {
-                u64::MAX
-            } else {
-                limits.per_process as u64
-            }),
+            address_space_limit: Some(limits.address_space_limit()),
             oom: Arc::downgrade(&self.oom),
             pending: self.signals.io.inbox.bits(),
             shared_pending: self.signals.io.process().bits(),
@@ -917,6 +913,9 @@ mod tests {
     #[test]
     fn shared_mm_layout_publication_and_residency_are_original_resources() {
         let mut kernel = super::super::tests::kernel();
+        // A bounded session reports guest resident pages independently of
+        // concurrent host activity, so a second charge would be observable.
+        kernel.memory_limits = crate::MemoryLimits::configured(None, Some(1 << 30)).unwrap();
         let mut first = super::super::tests::process();
         kernel.install_proc_source(&first, None);
         kernel.publish_task(1, &first);

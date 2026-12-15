@@ -136,7 +136,9 @@ pub const PAGE_SIZE: u64 = 4096;
 /// Coarse metadata versioning for hardware translation caches, not RAM allocation.
 pub const HARDWARE_MAPPING_CHUNK_SIZE: u64 = 512 * PAGE_SIZE;
 pub const ADDRESS_LIMIT: u64 = 1 << 48;
-pub const DEFAULT_MEMORY_LIMIT: usize = 512 * 1024 * 1024;
+/// No lower resident quota unless the embedding explicitly supplies one.
+/// The VA boundary is checked separately and this reserves no pages.
+pub const DEFAULT_MEMORY_LIMIT: usize = ADDRESS_LIMIT as usize;
 /// Bound for explicitly described pages (including file/shared backing).
 /// Large private anonymous VMAs use sparse ranges; their virtual size does not
 /// consume this bound or the guest resident quota.

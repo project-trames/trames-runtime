@@ -4073,7 +4073,10 @@ mod tests {
                 k.per_cpu = vec![Duration::ZERO; 4];
                 k.profile_syscalls = true;
                 let p = super::super::tests::process();
-                k.install_proc_source(&p, None);
+                let source = trames_linux::native_memory_source().unwrap();
+                let expected_total = source().total;
+                assert!(expected_total > 0);
+                k.install_proc_source(&p, Some(source));
                 let words = [
                     0xd2800000u32 | ((address as u32) << 5),
                     0xd2801668,
@@ -4130,10 +4133,7 @@ mod tests {
                     let count = task.seccomp.evaluations();
                     evaluations += count;
                     if count > 0 && decision == ALLOW && address != 0 {
-                        assert_eq!(
-                            task.memory.read_u64(0x1020).unwrap(),
-                            k.memory_limits.total as u64
-                        );
+                        assert_eq!(task.memory.read_u64(0x1020).unwrap(), expected_total as u64);
                     }
                 }
                 assert_eq!(evaluations, k.worker_syscalls);

@@ -22,7 +22,7 @@ fn task_proc_observations_use_original_mm_without_sampling_host_global_memory() 
         b"/proc/1/mountinfo",
     ];
     for limits in [
-        crate::MemoryLimits::default(),
+        crate::MemoryLimits::configured(None, Some(1 << 30)).unwrap(),
         crate::MemoryLimits::host_managed(),
     ] {
         let mut k = kernel();
@@ -98,6 +98,8 @@ fn task_proc_observations_use_original_mm_without_sampling_host_global_memory() 
 #[test]
 fn system_statistics_deduplicate_original_mm_and_follow_live_task_membership() {
     let mut k = kernel();
+    // A fixed pool makes every change in guest resident charge observable.
+    k.memory_limits = crate::MemoryLimits::configured(None, Some(1 << 30)).unwrap();
     let mut p = process();
     k.install_proc_source(&p, None);
     k.publish_task(1, &p);
@@ -318,7 +320,10 @@ fn sysinfo_and_live_cpu_statistics_keep_four_twelve_and_one_slot_cohorts() {
         k.profile_syscalls = true;
         let root = process();
         let namespace = root.linux.vfs.pid_namespace().clone();
-        k.install_proc_source(&root, None);
+        let source = trames_linux::native_memory_source().unwrap();
+        let expected_total = source().total;
+        assert!(expected_total > 0);
+        k.install_proc_source(&root, Some(source));
         let source = k.proc_source.as_ref().unwrap().clone();
         for id in 1..=cpus {
             let mut p = if id == 1 { root.fork() } else { process() };
@@ -391,10 +396,7 @@ fn sysinfo_and_live_cpu_statistics_keep_four_twelve_and_one_slot_cohorts() {
         // Terminal cancellation retires children; inspect the surviving root's
         // bytes, and each completed CPU's counter above.
         let root = k.processes.read(&1);
-        assert_eq!(
-            root.memory.read_u64(0x1020).unwrap(),
-            k.memory_limits.total as u64
-        );
+        assert_eq!(root.memory.read_u64(0x1020).unwrap(), expected_total as u64);
         assert_eq!(
             root.memory.read_array::<2>(0x1050).unwrap(),
             (cpus as u16).to_le_bytes()

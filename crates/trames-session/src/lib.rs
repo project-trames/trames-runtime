@@ -49,26 +49,60 @@ pub struct MemoryLimits {
 }
 impl Default for MemoryLimits {
     fn default() -> Self {
-        Self {
-            per_process: DEFAULT_MEMORY_LIMIT,
-            total: 1024 * 1024 * 1024,
-        }
+        Self::host_managed()
     }
 }
 impl MemoryLimits {
-    /// No product resident-byte quota: the shared memory accounting ceiling
-    /// marks native paging independently of the selected guest VA ceiling.
-    /// The host adapter supplies physical memory reports and pressure reclamation. This allocates/reserves no RAM, does
-    /// not raise independent descriptor limits, and changes no iPad defaults.
+    /// No extra resident quota. Physical capacity is reported by the
+    /// deployment and each ABI still enforces its own user address range.
     pub const fn host_managed() -> Self {
         Self {
-            per_process: trames_memory::ADDRESS_LIMIT as usize,
-            total: trames_memory::ADDRESS_LIMIT as usize,
+            per_process: DEFAULT_MEMORY_LIMIT,
+            total: DEFAULT_MEMORY_LIMIT,
         }
     }
-    pub fn is_host_managed(self) -> bool {
-        self == Self::host_managed()
+
+    /// The aggregate budget also caps a single process. Specifying only a
+    /// process budget must not introduce a second limit across processes.
+    pub fn configured(
+        per_process: Option<usize>,
+        total: Option<usize>,
+    ) -> Result<Self, RuntimeError> {
+        let total = total.unwrap_or(DEFAULT_MEMORY_LIMIT);
+        let limits = Self {
+            per_process: per_process.unwrap_or(total),
+            total,
+        };
+        limits.validate()?;
+        Ok(limits)
     }
+
+    pub fn is_host_managed(self) -> bool {
+        self.total == DEFAULT_MEMORY_LIMIT
+    }
+
+    fn address_space_limit(self) -> u64 {
+        if self.per_process == DEFAULT_MEMORY_LIMIT {
+            u64::MAX
+        } else {
+            self.per_process as u64
+        }
+    }
+    fn source(
+        self,
+        io: &impl trames_linux::execution_io::Output,
+    ) -> Result<Option<trames_memory::PressureSource>, RuntimeError> {
+        if !self.is_host_managed() {
+            return Ok(None);
+        }
+        io.host_memory_source()
+            .or_else(trames_linux::native_memory_source)
+            .map(Some)
+            .ok_or(RuntimeError::Configuration(
+                "host-managed memory requires a shared host memory source",
+            ))
+    }
+
     fn gpu_budget(self) -> trames_vulkan::Budget {
         if self.is_host_managed() {
             trames_vulkan::Budget::host_managed()
@@ -104,12 +138,11 @@ impl MemoryLimits {
     pub fn validate(self) -> Result<(), RuntimeError> {
         // This is the shared accounting sentinel, not permission to map past
         // the selected ABI's independent user VA ceiling (notably LP64 amd64).
-        if self.is_host_managed() {
-            return Ok(());
-        }
         if self.per_process == 0
             || self.total < self.per_process
-            || self.total as u64 > crate::profile::ADDRESS_LIMIT
+            || (self.per_process != DEFAULT_MEMORY_LIMIT
+                && self.per_process as u64 > crate::profile::ADDRESS_LIMIT)
+            || (!self.is_host_managed() && self.total as u64 > crate::profile::ADDRESS_LIMIT)
             || !self.per_process.is_multiple_of(PAGE_SIZE as usize)
             || !self.total.is_multiple_of(PAGE_SIZE as usize)
         {
@@ -867,8 +900,11 @@ mod tests {
         let host = MemoryLimits::host_managed().gpu_budget();
         assert_eq!(host.limit(), u64::MAX);
         assert_eq!(host.used(), 0);
-        let bounded = MemoryLimits::default().gpu_budget();
-        assert_eq!(bounded.limit(), MemoryLimits::default().total as u64);
+        assert_eq!(MemoryLimits::default().gpu_budget().limit(), host.limit());
+        let bounded = MemoryLimits::configured(None, Some(1 << 30))
+            .unwrap()
+            .gpu_budget();
+        assert_eq!(bounded.limit(), 1 << 30);
         assert_eq!(bounded.used(), 0);
     }
     #[test]
@@ -1299,21 +1335,16 @@ mod accelerator_tests {
     use super::*;
     type Runtime = crate::Runtime<trames_cpu::Cpu>;
     #[test]
-    fn missing_shared_host_accounting_fails_before_cpu_admission() {
+    fn default_memory_runs_with_plain_output_on_every_execution_width() {
         for cpus in [1, 4, 12] {
             let mut guest = runtime(8, Permissions::RW);
             guest.cpu_count = cpus;
-            guest.memory_limits = MemoryLimits::host_managed();
-            let pc = guest.cpu.pc;
-            assert!(matches!(
-                guest.run(&mut trames_linux::CapturedOutput::default(), 1000),
-                Err(RuntimeError::Configuration(
-                    "host-managed memory requires a shared host memory source"
-                ))
-            ));
-            assert_eq!(guest.cpu.pc, pc);
-            assert_eq!(guest.memory.read_array::<8>(0x2000).unwrap(), [0; 8]);
-            assert_eq!(guest.metrics.parallel_rounds, 0);
+            assert_eq!(guest.memory_limits, MemoryLimits::host_managed());
+            let exit = guest
+                .run(&mut trames_linux::CapturedOutput::default(), 1000)
+                .unwrap();
+            assert_eq!(exit.code, 0);
+            assert_eq!(guest.memory.read_array::<8>(0x2000).unwrap(), [0x91; 8]);
         }
     }
     fn runtime(len: u64, permissions: Permissions) -> Runtime {
@@ -1429,6 +1460,27 @@ mod host_memory_reporting_tests {
     use trames_linux::HostMemoryInfo;
 
     #[test]
+    fn defaults_and_partial_limits_never_supply_an_unrequested_quota() {
+        let auto = RuntimeOptions::default().memory_limits;
+        assert_eq!(auto, MemoryLimits::configured(None, None).unwrap());
+        assert_eq!(auto.address_space_limit(), u64::MAX);
+        assert_eq!(Memory::default().limit(), auto.per_process);
+        assert!(auto.is_host_managed());
+        let aggregate = MemoryLimits::configured(None, Some(128 << 20)).unwrap();
+        assert_eq!(aggregate.per_process, 128 << 20);
+        assert_eq!(aggregate.total, aggregate.per_process);
+        let process = MemoryLimits::configured(Some(2 << 30), None).unwrap();
+        assert_eq!(process.address_space_limit(), 2 << 30);
+        assert!(process.is_host_managed());
+        assert_eq!(process.total, auto.total);
+        for invalid in [0, 1, 4097, DEFAULT_MEMORY_LIMIT + 4096] {
+            assert!(MemoryLimits::configured(Some(invalid), None).is_err());
+            assert!(MemoryLimits::configured(None, Some(invalid)).is_err());
+        }
+        assert!(MemoryLimits::configured(Some(8192), Some(4096)).is_err());
+    }
+
+    #[test]
     fn host_management_uses_host_reports_without_a_fixed_resident_pool() {
         let limits = MemoryLimits::host_managed();
         limits.validate().unwrap();
@@ -1477,12 +1529,14 @@ mod shared_memory_policy_tests {
         let old_limit = 128 << 20;
         file.set_len(old_limit + 65536).unwrap();
         file.reserve_range(0, old_limit).unwrap();
-        MemoryLimits::default().configure_shared_memory(&vfs);
+        MemoryLimits::configured(None, Some(1 << 30))
+            .unwrap()
+            .configure_shared_memory(&vfs);
         assert_eq!(
             file.map(old_limit, 65536).err().unwrap().kind(),
             trames_shared::io::ErrorKind::StorageFull
         );
-        MemoryLimits::host_managed().configure_shared_memory(&vfs);
+        MemoryLimits::default().configure_shared_memory(&vfs);
         let mapping = file.map(old_limit, 65536).unwrap();
         assert_eq!(file.allocated(), old_limit + 65536);
         assert_eq!(mapping.len(), 65536);

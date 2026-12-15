@@ -115,12 +115,9 @@ pub enum TerminalEvent {
 
 /// Optional host memory snapshot for a host-managed session. Values are bytes;
 /// available may include reclaimable pages and is a hint, never a reservation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct HostMemoryInfo {
-    pub total: usize,
-    pub free: usize,
-    pub available: usize,
-}
+pub use trames_shared::memory::{
+    native_source as native_memory_source, MemoryInfo as HostMemoryInfo,
+};
 
 /// A host-authorized process launch over independent descriptors into the
 /// original shared byte resources. Image work can outlive its host transport.

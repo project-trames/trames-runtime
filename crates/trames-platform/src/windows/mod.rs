@@ -36,3 +36,26 @@ pub const PROT_WRITE: i32 = 2;
 pub const PROT_EXEC: i32 = 4;
 #[cfg(test)]
 mod tests;
+
+/// Physical memory capacity and current availability in bytes.
+pub fn physical_memory() -> std::io::Result<(usize, usize)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut info = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the SDK receives one initialized, correctly sized output record.
+    if unsafe { GlobalMemoryStatusEx(&mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let total = usize::try_from(info.ullTotalPhys).map_err(std::io::Error::other)?;
+    if total == 0 {
+        return Err(std::io::Error::other("zero physical memory size"));
+    }
+    Ok((
+        total,
+        usize::try_from(info.ullAvailPhys)
+            .unwrap_or(usize::MAX)
+            .min(total),
+    ))
+}

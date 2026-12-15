@@ -4155,10 +4155,11 @@ impl<C: Cpu> Kernel<C> {
         // Standalone embeddings join the same original statistics/resource
         // directory before admission. Keep any custom VFS provider intact.
         if self.proc_source.is_none() {
+            let source = self.memory_limits.source(io)?;
             self.proc_source = self
                 .processes
                 .get(&1)
-                .map(|root| self.make_proc_source(root.signals.io_directory.clone(), None));
+                .map(|root| self.make_proc_source(root.signals.io_directory.clone(), source));
         }
         let console = io.source_console();
         for p in self.processes.values() {
@@ -5179,36 +5180,15 @@ pub(super) fn run<C: Cpu>(
     workers: crate::workers::Pool<C>,
 ) -> Result<Exit, RuntimeError> {
     runtime.memory_limits.validate()?;
-    let host_memory_source = io.host_memory_source();
-    let host_memory = if runtime.memory_limits.is_host_managed() {
-        Some(host_memory_source.as_ref().ok_or(
-            RuntimeError::Configuration("host-managed memory requires a shared host memory source"),
-        )?())
-    } else {
-        None
-    };
+    let host_memory_source = runtime.memory_limits.source(io)?;
+    let host_memory = host_memory_source.as_ref().map(|sample| sample());
     runtime
         .memory
         .set_limit(runtime.memory_limits.per_process)?;
     runtime
         .memory
         .set_total_limit(runtime.memory_limits.total)?;
-    let pressure_host: Option<trames_memory::PressureSource> =
-        runtime.memory_limits.is_host_managed().then(|| {
-            let source = host_memory_source
-                .as_ref()
-                .expect("validated host memory source")
-                .clone();
-            Arc::new(move || {
-                let info = source();
-                trames_memory::PressureMemory {
-                    total: info.total,
-                    free: info.free,
-                    available: info.available,
-                }
-            }) as trames_memory::PressureSource
-        });
-    let pressure = runtime.memory.memory_pressure(pressure_host);
+    let pressure = runtime.memory.memory_pressure(host_memory_source.clone());
     runtime.linux.vfs.bind_memory_pressure(pressure.clone());
     io.bind_memory_pressure(pressure);
     let started = runtime.continuation.as_ref().map_or_else(

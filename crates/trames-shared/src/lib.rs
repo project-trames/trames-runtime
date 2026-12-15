@@ -25,6 +25,7 @@ pub mod flows;
 pub mod hash;
 pub mod io;
 mod lock;
+pub mod memory;
 mod syscall_dispatch;
 pub use lock::Lock;
 pub mod time;
