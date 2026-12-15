@@ -422,6 +422,8 @@
 
 **第二百五十二批进度**见 [AArch64 Guest 的随机设备、启动标识与 Debian 状态卷](../validation/common-kernel-guest-arm-random-20261215.md)。M6 接入随机设备、种子混合和六个内核随机参数，支持指定持久卷挂载目录。Debian 的 /var/lib 持久化组连续两次启停验证种子更新，剩余两个启动失败作业。
 
+**第二百五十三批进度**见 [AArch64 Guest 挂载树、换根和资源额度](../validation/common-kernel-guest-arm-mount-roots-20261215.md)。M6 `f9165c93` 按命名空间动态分配挂载，统一 Hosted 和 Guest 的挂载与 FD 默认额度。归档、持久卷、proc、目录及文件可绑定，支持 pivot_root 和 chroot。HVF、KVM 各覆盖 51 组。Debian 可写状态布局下 logind 已越过 226/NAMESPACE，当前因缺少 NETLINK_KOBJECT_UEVENT 而无法创建 udev 监听器。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
