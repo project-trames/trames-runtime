@@ -2,19 +2,21 @@
 //! Capture vector metadata once. Payload addresses remain user addresses,
 //! resolved against the issuing task when the transfer can make progress.
 use super::{memory, Files, ResultCode};
+use alloc::rc::Rc;
 use alloc::vec::Vec;
-use trames_execution::{Aarch64Abi, GuestAbi};
+use trames_execution::GuestAbi;
+use trames_kernel::files::{iovec, Errno};
 
 // Reject ranges outside the ABI before a device consumes an event.
 // Missing mappings inside the range are still resolved at copy time.
 pub(super) fn range(base: u64, count: u64) -> Result<(), u32> {
-    if base > Aarch64Abi::ADDRESS_LIMIT || count > Aarch64Abi::ADDRESS_LIMIT - base {
+    if base > super::FileAbi::ADDRESS_LIMIT || count > super::FileAbi::ADDRESS_LIMIT - base {
         return Err(14);
     }
     Ok(())
 }
 
-pub(super) const MAX: usize = 0x7ffff000;
+pub(super) use iovec::MAX_RW_COUNT as MAX;
 
 pub(super) fn pending_range(
     root: &crate::root::Root,
@@ -31,6 +33,9 @@ pub(super) fn pending_range(
 }
 
 pub(super) struct Buffers {
+    // Fixed spans carry offsets into retained frames. Never resolve their
+    // original virtual address, even when a task has reused the mapping.
+    pin: Option<Rc<memory::PinnedPages>>,
     single: (u64, usize),
     parts: Vec<(u64, usize)>,
     current: usize,
@@ -46,42 +51,51 @@ impl Buffers {
             range(at, count)?;
             let remaining = MAX.min(count as usize);
             return Ok(Self {
+                pin: None,
                 single: (at, remaining),
                 parts: Vec::new(),
                 current: 0,
                 remaining,
             });
         }
-        let n = count as usize;
-        if n > 1024 {
-            return Err(22);
-        }
-        let mut parts = Vec::new();
-        parts.try_reserve_exact(n).map_err(|_| 12u32)?;
-        let mut remaining = 0;
-        for i in 0..n {
-            let mut bytes = [0; 16];
-            memory::read(at.checked_add(i as u64 * 16).ok_or(14u32)?, &mut bytes)?;
-            let base = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-            let len = u64::from_le_bytes(bytes[8..].try_into().unwrap());
-            if len > i64::MAX as u64 {
-                return Err(22);
-            }
-            range(base, len)?;
-            let len = (len as usize).min(MAX - remaining);
-            if len != 0 {
-                parts.push((base, len));
-                remaining += len
-            }
-        }
-        Ok(Self {
+        let v = iovec::Import::default()
+            .read(
+                at,
+                count,
+                MAX,
+                |at, b| memory::read(at, b).map_err(Errno),
+                |base, len, take| range(base, len).map(|()| take).map_err(Errno),
+            )
+            .map_err(|e| e.0)?;
+        Ok(Self::vector(v))
+    }
+    pub fn vector(v: iovec::Vector) -> Self {
+        Self {
+            pin: None,
             single: (0, 0),
-            parts,
+            parts: v.parts,
+            current: 0,
+            remaining: v.total,
+        }
+    }
+    pub fn fixed(pin: Rc<memory::PinnedPages>, at: u64, count: usize) -> Result<Self, u32> {
+        range(at, count as u64)?;
+        let offset = pin.offset(at, count)?;
+        let remaining = count.min(MAX);
+        Ok(Self {
+            pin: Some(pin),
+            single: (offset as u64, remaining),
+            parts: Vec::new(),
             current: 0,
             remaining,
         })
     }
-
+    pub fn stream(&self, channel: u32) -> ResultCode {
+        if let Some(pin) = &self.pin {
+            return memory::pinned_stream(channel, pin, self.single.0 as usize, self.remaining);
+        }
+        memory::stream(channel, self.spans())
+    }
     pub fn spans(&self) -> &[(u64, usize)] {
         if self.parts.is_empty() {
             core::slice::from_ref(&self.single)
@@ -98,7 +112,7 @@ impl Buffers {
         count: usize,
         write: bool,
     ) -> Option<memory::FileFrame> {
-        if count == 0 || !memory::has_cold() {
+        if self.pin.is_some() || count == 0 || !memory::has_cold() {
             return None;
         }
         let mut left = count.min(self.remaining);
@@ -115,6 +129,11 @@ impl Buffers {
         None
     }
     pub fn peek_prefix(&self, out: &mut [u8]) -> Result<usize, u32> {
+        if let Some(pin) = &self.pin {
+            let n = out.len().min(self.remaining);
+            pin.read_into(self.single.0 as usize, &mut out[..n])?;
+            return Ok(n);
+        }
         let mut copied = 0;
         for &(mut at, mut len) in self.spans() {
             while len > 0 && copied < out.len() {
@@ -134,6 +153,9 @@ impl Buffers {
     }
     pub fn peek(&self, mut out: &mut [u8]) -> Result<(), u32> {
         if self.parts.is_empty() {
+            if let Some(pin) = &self.pin {
+                return pin.read_into(self.single.0 as usize, out);
+            }
             return memory::read(self.single.0, out);
         }
         for &(at, len) in &self.parts[self.current..] {
@@ -148,6 +170,13 @@ impl Buffers {
     }
     pub fn check_write(&self, mut count: usize) -> Result<(), u32> {
         if self.parts.is_empty() {
+            if self.pin.is_some() {
+                return if count <= self.remaining {
+                    Ok(())
+                } else {
+                    Err(14)
+                };
+            }
             return memory::check_store(self.single.0, count);
         }
         for &(at, len) in &self.parts[self.current..] {
@@ -163,30 +192,35 @@ impl Buffers {
     // Copy exactly the requested prefix or leave the cursor at the
     // first fault. A caller must commit at most the successful prefix.
     pub fn copy(&mut self, write: bool, mut bytes: &mut [u8]) -> Result<(), u32> {
-        self.consume(bytes.len(), |base, n| {
+        self.consume(bytes.len(), |pin, base, n| {
             let (part, tail) = core::mem::take(&mut bytes).split_at_mut(n);
             bytes = tail;
-            if write {
-                memory::read(base, part)
+            match (pin, write) {
+                (Some(pin), true) => pin.read_into(base as usize, part),
+                (Some(pin), false) => pin.write(base as usize, part),
+                (None, true) => memory::read(base, part),
+                (None, false) => memory::store(base, part),
+            }
+        })
+    }
+    pub fn advance(&mut self, count: usize) {
+        self.consume(count, |_, _, _| Ok(())).unwrap();
+    }
+    pub fn store(&mut self, mut data: &[u8]) -> Result<(), u32> {
+        self.consume(data.len(), |pin, base, n| {
+            let (part, tail) = data.split_at(n);
+            data = tail;
+            if let Some(pin) = pin {
+                pin.write(base as usize, part)
             } else {
                 memory::store(base, part)
             }
         })
     }
-    pub fn advance(&mut self, count: usize) {
-        self.consume(count, |_, _| Ok(())).unwrap();
-    }
-    pub fn store(&mut self, mut data: &[u8]) -> Result<(), u32> {
-        self.consume(data.len(), |base, n| {
-            let (part, tail) = data.split_at(n);
-            data = tail;
-            memory::store(base, part)
-        })
-    }
     fn consume(
         &mut self,
         mut count: usize,
-        mut copy: impl FnMut(u64, usize) -> Result<(), u32>,
+        mut copy: impl FnMut(Option<&memory::PinnedPages>, u64, usize) -> Result<(), u32>,
     ) -> Result<(), u32> {
         while count > 0 {
             let (base, len) = if self.parts.is_empty() {
@@ -195,7 +229,7 @@ impl Buffers {
                 &mut self.parts[self.current]
             };
             let n = count.min(*len).min(4096 - (*base as usize & 4095));
-            copy(*base, n)?;
+            copy(self.pin.as_deref(), *base, n)?;
             *base += n as u64;
             *len -= n;
             self.remaining -= n;

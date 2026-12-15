@@ -79,11 +79,13 @@ impl Drop for Counter {
     }
 }
 impl Io {
-    pub(super) fn counter(&mut self, root: &Root, waiter: usize) -> Progress {
+    pub(super) fn counter(&mut self, root: &Root, waiter: Option<usize>) -> Progress {
         let Object::Event(c) = &self.open.object else {
             unreachable!()
         };
-        c.notify.remove(waiter);
+        if let Some(waiter) = waiter {
+            c.notify.remove(waiter);
+        }
         let Source::User(b) = &mut self.source else {
             return Progress::Ready(Err(22));
         };
@@ -122,6 +124,9 @@ impl Io {
                 })
         };
         if r == Err(11) && self.open.flags.get() & O_NONBLOCK == 0 {
+            let Some(waiter) = waiter else {
+                return Progress::Ready(r);
+            };
             if process::interruptible() {
                 return Progress::Ready(Err(4));
             }

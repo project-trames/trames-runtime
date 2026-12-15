@@ -16,13 +16,13 @@ pub(super) fn signal(
     memory: &mut impl CpuMemory,
 ) -> Option<Result<(i32, bool)>> {
     let s = &request.sqe;
-    if s.op_flags() & !8 != 0 {
-        return Some(Err(Errno(95)));
+    if let Err(e) = s.byte_flags() {
+        return Some(Err(e));
     }
-    if !matches!(s.offset(), 0 | u64::MAX) {
-        return Some(Err(Errno(29)));
+    if let Err(e) = s.byte_position(true) {
+        return Some(Err(e));
     }
-    if matches!(s.opcode(), 2 | 5 | 23) {
+    if s.byte_write() {
         return Some(Err(Errno(22)));
     }
     let Object::Byte(fd) = &request.resource.as_ref()?.object else {
@@ -51,8 +51,8 @@ pub(super) fn execute(
     memory: &mut impl CpuMemory,
 ) -> Option<Result<(i32, bool)>> {
     let s = &request.sqe;
-    if !matches!(s.offset(), 0 | u64::MAX) {
-        return Some(Err(Errno(29)));
+    if let Err(e) = s.byte_position(true) {
+        return Some(Err(e));
     }
     let file = request.file.as_ref()?;
     let direct = DirectSyscalls::new(execution.descriptors.clone())

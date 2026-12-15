@@ -3,16 +3,7 @@
 #include "arm_probe.h"
 #include "arm_packet.h"
 #include "arm_ring_map.h"
-enum { CQSIZE=8, CLAMP=16, SQE128=1024, CQE32=2048, NO_ARRAY=65536 };
-struct offsets { unsigned head,tail,mask,count,flags_or_overflow,dropped_or_cqes,array_or_flags,pad; word addr; };
-struct params {
-    unsigned sq,cq,flags,cpu,idle,features,wq,reserved[3];
-    struct offsets s,c;
-};
-_Static_assert(sizeof(struct params)==120,"io_uring_params");
-#define ptr(at) ((unsigned *)(ring+(at)))
-#define get(at) __atomic_load_n(ptr(at),__ATOMIC_ACQUIRE)
-#define set(at,v) __atomic_store_n(ptr(at),v,__ATOMIC_RELEASE)
+#include "arm_ring_abi.h"
 static int readiness(int fd, int expected){
     struct duration zero={0,0};
     struct pollfd f={fd,0x145,0};
@@ -471,7 +462,10 @@ static int packet_splice(void) {
 #include "arm_ring_registration.h"
 #include "arm_ring_context.h"
 #include "arm_ring_execution.h"
+#include "arm_ring_transfer.h"
 int main(void){
+    int transfer=ring_transfer();
+    if(transfer)return transfer;
     int run=execution();
     if(run)return run;
     int context=ring_context();

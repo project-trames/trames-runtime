@@ -332,7 +332,11 @@ impl Io {
         };
         buffers.pending(root, count, self.read)
     }
-    pub(super) fn pipe_progress(&mut self, root: &Root, waiter: usize) -> Option<ResultCode> {
+    pub(super) fn pipe_progress(
+        &mut self,
+        root: &Root,
+        waiter: Option<usize>,
+    ) -> Option<ResultCode> {
         let end = self.open.pipe_end().unwrap();
         let mut pipe = end.pipe.borrow_mut();
         let data = &mut pipe.data;
@@ -363,8 +367,12 @@ impl Io {
         } else {
             &mut pipe.writers
         };
-        waiting.remove(waiter);
-        if result == Err(11) && self.open.flags.get() & O_NONBLOCK == 0 {
+        if let Some(waiter) = waiter {
+            waiting.remove(waiter);
+        }
+        if let Some(waiter) =
+            waiter.filter(|_| result == Err(11) && self.open.flags.get() & O_NONBLOCK == 0)
+        {
             if !process::interruptible() {
                 waiting.insert(waiter);
                 return None;

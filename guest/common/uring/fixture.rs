@@ -6,6 +6,35 @@ use trames_kernel::files::uring::buffers::DescriptorMemory;
 use trames_kernel::files::Errno;
 
 impl Files {
+    // Test images alone drive the three existing entry points from EL0.
+    // Limit the harness to resident parameters and unmasked basic enters.
+    pub(in crate::files) fn probe_ring(&mut self, n: u32, args: [u64; 6]) -> Outcome {
+        let call = match n {
+            425 => {
+                let mut params = [0; 120];
+                if let Err(e) = memory::read(args[1], &mut params) {
+                    return Outcome::Ready(Err(e));
+                }
+                return Outcome::Ready(
+                    self.create_ring(args[0] as u32, params, |out| memory::store(args[1], out)),
+                );
+            }
+            426 if args[4] == 0 && args[3] & !1 == 0 => self.ring_enter(
+                args,
+                trames_kernel::files::uring::enter::Wait {
+                    minimum: None,
+                    deadline: None,
+                    timeouts: 0,
+                },
+            ),
+            427 => self.begin_registration(args),
+            _ => Err(22),
+        };
+        match call {
+            Ok(c) => self.drive(c),
+            Err(e) => Outcome::Ready(Err(e)),
+        }
+    }
     fn fixture_register(&mut self, fd: u32, op: u64, arg: u64, n: u64) -> ResultCode {
         let call = self.begin_registration([fd.into(), op, arg, n, 0, 0])?;
         let Outcome::Ready(result) = self.drive(call) else {
@@ -130,7 +159,8 @@ impl Files {
             memory::mapping(215, [area, 8192, 0, 0, 0, 0]).unwrap();
         }
         let meta = map(0, 8192);
-        self.execution_fixtures(meta);
+        self.execution_fixtures(meta, false);
+        self.execution_fixtures(meta, true);
         let register = |this: &mut Files, op, n| {
             let arg = if n == 0 { 0 } else { meta };
             assert_eq!(this.fixture_register(fd, op, arg, n), Ok(0));
@@ -282,12 +312,14 @@ impl Files {
 }
 
 impl Files {
-    fn execution_fixtures(&mut self, meta: u64) {
+    fn execution_fixtures(&mut self, meta: u64, bytes: bool) {
         use trames_kernel::files::uring::{enter::Wait, RingMemory, NO_SQARRAY};
         use wait::Progress;
         let mut params = [0; 120];
         params[8..12].copy_from_slice(&NO_SQARRAY.to_le_bytes());
-        let fd = self.create_ring(16, params, |_| Ok(())).unwrap() as u32;
+        let fd = self
+            .create_ring(if bytes { 32 } else { 16 }, params, |_| Ok(()))
+            .unwrap() as u32;
         let open = self.slot(fd).unwrap().open.clone();
         let Object::Ring(ring) = &open.object else {
             unreachable!()
@@ -340,6 +372,143 @@ impl Files {
         let run = |this: &mut Files, count: u64| {
             assert!(matches!(begin(this,count,0).run(this),Progress::Ready(Ok(n)) if n==count));
         };
+        if bytes {
+            let put = |at: u64, n: u64| memory::store(at, &n.to_le_bytes()).unwrap();
+            let get = |at| {
+                let mut b = [0; 8];
+                memory::read(at, &mut b).unwrap();
+                u64::from_le_bytes(b)
+            };
+            let group =
+                |i: usize| pages.store_word(pages.layout.ring_bytes() as usize + i * 64 + 40, 7);
+            let src = meta + 128;
+            let out = meta + 160;
+            let value = 0x8070605040302010;
+            put(src, value);
+            memory::store(meta, b"ring-io\0").unwrap();
+            let file = self.memfd_create(meta, 0).unwrap() as u32;
+            for (i, n) in [src, 3, 0, 0, src + 3, 5, out, 7, out + 7, 1]
+                .into_iter()
+                .enumerate()
+            {
+                put(meta + i as u64 * 8, n);
+            }
+            sq(0, 2 | (4 << 8), file, u64::MAX, meta, 3, 0);
+            sq(1, 1, file, 0, meta + 48, 2, 0);
+            let mut entered = begin(self, 2, 0);
+            memory::store(meta, &[0; 80]).unwrap();
+            assert!(matches!(entered.run(self), Progress::Ready(Ok(2))));
+            cq(0, 100, 8, 0);
+            cq(1, 101, 8, 0);
+            assert_eq!(get(out), value);
+            assert_eq!(self.slot(file).unwrap().open.pos.borrow().value, 8);
+
+            // Pin an unaligned two-page span, then replace both mappings
+            // and the numerical file after submission, before first issue.
+            let area = memory::mapping(222, [0, 8192, 3, 0x22, u64::MAX, 0]).unwrap();
+            let base = area + 4092;
+            put(base, value);
+            put(meta, base);
+            put(meta + 8, 8);
+            assert_eq!(self.fixture_register(fd, 0, meta, 1), Ok(0));
+            let pin = ring
+                .state
+                .borrow()
+                .buffers
+                .as_ref()
+                .unwrap()
+                .get(0)
+                .unwrap()
+                .clone();
+            put(meta, file.into());
+            assert_eq!(self.fixture_register(fd, 2, meta, 1), Ok(0));
+            sq(2, 5 | (5 << 8), 0, 8, base + 1, 7, 0);
+            sq(3, 4 | (1 << 8), 0, 8, base, 7, 0);
+            sq(4, 4, file, 0, base + 1, 8, 0);
+            let mut entered = begin(self, 3, 0);
+            assert_eq!(self.fixture_register(fd, 1, 0, 0), Ok(0));
+            assert_eq!(self.fixture_register(fd, 3, 0, 0), Ok(0));
+            self.close(file).unwrap();
+            assert_eq!(self.event(19, [0, 0, 0, 0, 0, 0]), Ok(file.into()));
+            memory::mapping(215, [area, 8192, 0, 0, 0, 0]).unwrap();
+            assert_eq!(
+                memory::mapping(222, [area, 8192, 3, 0x100022, u64::MAX, 0]),
+                Ok(area)
+            );
+            put(base, 42);
+            assert!(matches!(entered.run(self), Progress::Ready(Ok(3))));
+            cq(2, 102, 7, 0);
+            cq(3, 103, 7, 0);
+            cq(4, 104, -14, 0);
+            let mut observed = [0; 8];
+            pin.read_into(0, &mut observed).unwrap();
+            assert_eq!(u64::from_le_bytes(observed), 0x8080706050403020);
+            assert_eq!(get(base), 42);
+            memory::mapping(215, [area, 8192, 0, 0, 0, 0]).unwrap();
+
+            self.pipe(meta, 0).unwrap();
+            let rd = get(meta) as u32;
+            let wr = (get(meta) >> 32) as u32;
+            put(out, 0);
+            sq(5, 23 | (4 << 8), wr, 0, src, 8, 0);
+            sq(6, 22 | (4 << 8), rd, 0, out, 12, 0);
+            sq(7, 0, 0, 0, 0, 0, 0);
+            run(self, 3);
+            cq(5, 105, 8, 0);
+            cq(6, 106, 8, 0);
+            cq(7, 107, -125, 0);
+            assert_eq!(get(out), value);
+            // The empty pipe releases its selection. The following write
+            // wakes the read in the same pass, consuming exactly one bid.
+            put(out, 0);
+            sq(8, 31 | (4 << 8), 1, 19, out, 8, 0);
+            group(8);
+            sq(9, 22 | (32 << 8), rd, 0, 0, 8, 0);
+            group(9);
+            run(self, 2);
+            cq(8, 108, 0, 0);
+            assert_eq!(pages.load_word(68), 9);
+            assert!(ring.state.borrow().provided.idle());
+            sq(10, 23, wr, 0, src, 8, 0);
+            run(self, 1);
+            cq(9, 110, 8, 0);
+            cq(10, 109, 8, 1 | (19 << 16));
+            assert_eq!(get(out), value);
+            sq(11, 22 | (32 << 8), rd, 0, 0, 8, 0);
+            group(11);
+            sq(12, 22, rd, 0, out, 8, 8);
+            sq(13, 22, rd, 0, out, 8, 0x80000000);
+            run(self, 3);
+            cq(11, 111, -105, 0);
+            cq(12, 112, -11, 0);
+            cq(13, 113, -95, 0);
+            self.close(rd).unwrap();
+            self.close(wr).unwrap();
+
+            put(src, 17);
+            sq(14, 22, file, 0, out, 8, 0);
+            sq(15, 23, file, 0, src, 8, 0);
+            run(self, 2);
+            cq(14, 115, 8, 0);
+            cq(15, 114, 8, 0);
+            assert_eq!(get(out), 17);
+            self.socket_create(199, [1, 1, 0, meta, 0, 0]).unwrap();
+            let a = get(meta) as u32;
+            let b = (get(meta) >> 32) as u32;
+            put(out, 0);
+            sq(16, 22, a, 0, out, 8, 0);
+            sq(17, 23, b, 0, src, 8, 0);
+            run(self, 2);
+            cq(16, 117, 8, 0);
+            cq(17, 116, 8, 0);
+            assert_eq!(get(out), 17);
+            assert!(self.ring_work.is_empty());
+            for n in [file, a, b, fd] {
+                self.close(n).unwrap();
+            }
+            memory::store(meta, &[0; 192]).unwrap();
+            return;
+        }
         let zero = meta + 4096 - 8;
         memory::store(zero, &[0; 16]).unwrap();
         sq(0, 11 | (4 << 8), 0, 0, zero, 1, 32);

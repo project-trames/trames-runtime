@@ -75,7 +75,22 @@ impl Transfer {
         if position.is_some_and(|pos| pos > i64::MAX as u64) {
             return Err(22);
         }
-        Ok(Self {
+        Ok(Self::from_buffers(
+            open,
+            id,
+            write,
+            position,
+            Buffers::import(matches!(n, 65 | 66), args[1], args[2])?,
+        ))
+    }
+    pub fn from_buffers(
+        open: &Rc<Description>,
+        id: usize,
+        write: bool,
+        position: Option<u64>,
+        buffers: Buffers,
+    ) -> Self {
+        Self {
             open: open.clone(),
             id,
             write,
@@ -84,8 +99,8 @@ impl Transfer {
             posted: 0,
             posted_at: 0,
             sysctl_reply: None,
-            buffers: Buffers::import(matches!(n, 65 | 66), args[1], args[2])?,
-        })
+            buffers,
+        }
     }
     pub fn writing(&self) -> bool {
         self.write

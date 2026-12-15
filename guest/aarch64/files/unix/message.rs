@@ -328,7 +328,12 @@ impl Message {
         }
         Ok(msg)
     }
-    fn from_buffers(socket: &Socket, n: u32, flags: u32, buffers: Buffers) -> Result<Self, u32> {
+    pub(super) fn from_buffers(
+        socket: &Socket,
+        n: u32,
+        flags: u32,
+        buffers: Buffers,
+    ) -> Result<Self, u32> {
         let read = matches!(n, 63 | 65 | 207 | 212);
         if read {
             channel::check_receive(socket.kind, buffers.remaining, flags, usize::MAX)

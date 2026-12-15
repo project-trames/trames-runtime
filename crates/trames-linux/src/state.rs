@@ -9,11 +9,7 @@ use trames_memory::{
 use trames_vfs::{Errno, FdKind, Vfs, MAX_PATH};
 
 type Result<T> = std::result::Result<T, Errno>;
-pub(crate) struct VectorImport {
-    pub parts: Vec<(u64, usize)>,
-    pub total: usize,
-    pub requested: u64,
-}
+use trames_kernel::files::iovec::{self, Vector as VectorImport};
 
 // Keep anonymous PROT_NONE cages/stacks away from the ordinary mmap cursor.
 // Otherwise a large virtual-only reservation scatters subsequent small heap
@@ -900,30 +896,29 @@ impl Linux {
         a: [u64; 6],
         write: bool,
     ) -> Result<VectorImport> {
-        if a[2] > 1024 {
+        if a[2] > iovec::MAX_IOV {
             return Err(Errno(22));
         }
         Self::check_io_buffer(memory, a[1], a[2] as usize * 16, Access::Read)?;
-        let mut parts = Vec::new();
-        let mut total = 0usize;
-        let mut requested = 0u64;
         let mut faulted = false;
         let access = if write { Access::Read } else { Access::Write };
-        for i in 0..a[2] {
-            let (pointer, length) = Self::iovec_at(memory, a[1] + i * 16)?;
-            requested = requested
-                .checked_add(length)
-                .filter(|n| *n <= i64::MAX as u64)
-                .ok_or(Errno(22))?;
-            let limit = if PARTIAL && write {
-                trames_vfs::MAX_FILE_WRITE
-            } else {
-                MAX_WRITE
-            };
-            let take = length.min((limit - total) as u64) as usize;
-            let take = if PARTIAL {
-                // Validate every vector descriptor, including those after a short
-                // transfer, without touching their backing pages.
+        let limit = if PARTIAL && write {
+            trames_vfs::MAX_FILE_WRITE
+        } else {
+            MAX_WRITE
+        };
+        let vector = iovec::Import::default().read(
+            a[1],
+            a[2],
+            limit,
+            |at, b| memory.read(at, b).map_err(|_| Errno(14)),
+            |pointer, length, take| {
+                if !PARTIAL {
+                    if take != 0 {
+                        Self::check_io_buffer(memory, pointer, take, access)?;
+                    }
+                    return Ok::<_, Errno>(take);
+                }
                 if pointer >= ADDRESS_LIMIT || length > ADDRESS_LIMIT - pointer {
                     return Err(Errno(14));
                 }
@@ -931,28 +926,17 @@ impl Linux {
                     .check_user_range(pointer, length as usize)
                     .map_err(|_| Errno(14))?;
                 if faulted || take == 0 {
-                    continue;
+                    return Ok(0);
                 }
                 let prefix = Self::file_buffer_prefix(memory, pointer, take, access)?;
                 faulted = prefix < take;
-                prefix
-            } else {
-                if take != 0 {
-                    Self::check_io_buffer(memory, pointer, take, access)?;
-                }
-                take
-            };
-            parts.push((pointer, take));
-            total += take;
-        }
-        if faulted && total == 0 {
+                Ok(prefix)
+            },
+        )?;
+        if faulted && vector.total == 0 {
             return Err(Errno(14));
         }
-        Ok(VectorImport {
-            parts,
-            total,
-            requested,
-        })
+        Ok(vector)
     }
     pub(crate) fn gather_parts(
         memory: &impl CpuMemory,

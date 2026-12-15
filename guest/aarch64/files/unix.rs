@@ -407,6 +407,25 @@ pub(super) struct Request {
     other: Option<Rc<Notify>>,
 }
 impl Request {
+    pub(super) fn bytes(
+        open: &Rc<Description>,
+        read: bool,
+        buffers: vectors::Buffers,
+    ) -> Result<Self, u32> {
+        let msg = Message::from_buffers(
+            open.socket()?,
+            if read { 63 } else { 64 },
+            net::MSG_DONTWAIT,
+            buffers,
+        )?;
+        Ok(Self {
+            open: open.clone(),
+            op: Operation::Message(msg),
+            pages: Pages::default(),
+            deadline: None,
+            other: None,
+        })
+    }
     pub(super) fn take_page(&mut self) -> Option<memory::FileFrame> {
         self.pages.0.take()
     }

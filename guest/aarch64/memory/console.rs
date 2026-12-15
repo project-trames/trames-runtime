@@ -155,6 +155,31 @@ pub(crate) fn stream_capacity(read: bool) -> usize {
     // SAFETY: the same guard protects the console count in output/send.
     4092 - unsafe { (0x6000 as *const u32).read() } as usize
 }
+pub(crate) fn pinned_stream(
+    channel: u32,
+    pin: &PinnedPages,
+    at: usize,
+    len: usize,
+) -> Result<u64, u32> {
+    if channel == 0 {
+        let mut space = smp::lock(owner());
+        let n = space.input.len().min(len);
+        // SAFETY: the console guard retains this immutable supervisor range
+        // and user frames cannot alias the supervisor input region.
+        let bytes =
+            unsafe { core::slice::from_raw_parts((0x122000 + space.input.start) as *const u8, n) };
+        pin.write(at, bytes)?;
+        space.input.start += n;
+        return Ok(n as u64);
+    }
+    let mut bytes = [0; 4092];
+    let n = len.min(bytes.len());
+    pin.read_into(at, &mut bytes[..n])?;
+    match send(&bytes[..n]) {
+        Err(28) => Ok(0),
+        other => other,
+    }
+}
 pub(crate) fn stream(channel: u32, parts: &[(u64, usize)]) -> Result<u64, u32> {
     if channel != 0 {
         return output(

@@ -8,10 +8,8 @@ pub(crate) fn resource_rw(
     memory: &mut impl trames_memory::CpuMemory,
 ) -> Result<(i32, bool)> {
     let s = &request.sqe;
-    let write = matches!(s.opcode(), 2 | 5 | 23);
-    if s.op_flags() & !8 != 0 {
-        return Err(Errno(95));
-    } // RWF_NOWAIT only
+    let write = s.byte_write();
+    s.byte_flags()?;
     let parts = if let Some(parts) = &request.parts {
         parts.clone()
     } else {
@@ -23,9 +21,7 @@ pub(crate) fn resource_rw(
             .direct_descriptors()
             .byte_file(file.shared_file().unwrap())
             .ok_or(Errno(95))?;
-        if !matches!(s.offset(), 0 | u64::MAX) {
-            return Err(Errno(29));
-        }
+        s.byte_position(true)?;
         if write {
             return Err(Errno(22));
         }
@@ -50,9 +46,7 @@ pub(crate) fn resource_rw(
     }
     let file = request.file.as_ref().ok_or(Errno(9))?;
     let stream = file.stream();
-    if stream && !matches!(s.offset(), 0 | u64::MAX) {
-        return Err(Errno(29));
-    }
+    let offset = s.byte_position(stream)?;
     let mut bytes = Vec::new();
     let result = if write {
         if let Some(buffer) = &request.buffer {
@@ -66,7 +60,7 @@ pub(crate) fn resource_rw(
             Linux::gather_parts(memory, &parts, count, &mut bytes)?;
         }
         vfs.with_uring_fd(file, |v, fd| {
-            if stream || s.offset() == u64::MAX {
+            if offset.is_none() {
                 v.write(fd, &bytes)
             } else {
                 v.pwrite(fd, &bytes, s.offset())
@@ -74,7 +68,7 @@ pub(crate) fn resource_rw(
         })?
     } else {
         bytes = vfs.with_uring_fd(file, |v, fd| {
-            if stream || s.offset() == u64::MAX {
+            if offset.is_none() {
                 v.read(fd, count)
             } else {
                 v.pread(fd, count, s.offset())

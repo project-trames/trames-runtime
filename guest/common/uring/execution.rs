@@ -41,6 +41,7 @@ struct Issued {
     meta: Request<Duration>,
     file: Option<Open>,
     timer: TimerInput,
+    bytes: Option<Box<bytes::Bytes>>,
 }
 impl Deref for Issued {
     type Target = Request<Duration>;
@@ -79,6 +80,7 @@ impl Issued {
             ),
             file: None,
             timer: TimerInput::default(),
+            bytes: None,
         };
         if this.error.is_some() {
             return this;
@@ -86,7 +88,7 @@ impl Issued {
         let sqe = &this.meta.sqe;
         // The user entry remains closed until all file and socket issuers
         // have been attached. Only accept operations with an issuer.
-        if !matches!(sqe.opcode(), 0 | 6 | 7 | 11 | 12 | 14 | 15 | 31 | 32) {
+        if !sqe.byte_io() && !matches!(sqe.opcode(), 0 | 6 | 7 | 11 | 12 | 14 | 15 | 31 | 32) {
             this.error = Some(Errno(95));
             return this;
         }
@@ -119,6 +121,12 @@ impl Issued {
         } else if fixed {
             this.error = Some(Errno(22));
         }
+        if this.error.is_none() && this.meta.sqe.byte_io() {
+            match bytes::Bytes::new(&this.meta.sqe, state) {
+                Ok(io) => this.bytes = Some(Box::new(io)),
+                Err(e) => this.error = Some(e),
+            }
+        }
         if this.error.is_none() {
             this.import(files);
         }
@@ -126,19 +134,20 @@ impl Issued {
     }
     fn import(&mut self, files: &Files) -> Option<memory::FileFrame> {
         let mut page = None;
-        let result = self.meta.import_timer(
-            &Counter,
-            |now| now,
-            |at| {
-                self.timer.read(at, |at, b| -> Import<()> {
-                    page = vectors::pending_range(&files.root, at, b.len(), false);
-                    if page.is_some() {
-                        return Err(Failure::Retry);
-                    }
-                    memory::read(at, b).map_err(|e| Errno(e).into())
-                })
-            },
-        );
+        let mut copy = |at, b: &mut [u8]| -> Import<()> {
+            page = vectors::pending_range(&files.root, at, b.len(), false);
+            if page.is_some() {
+                return Err(Failure::Retry);
+            }
+            memory::read(at, b).map_err(|e| Errno(e).into())
+        };
+        let result = if let Some(io) = &mut self.bytes {
+            io.import(&self.meta.sqe, &mut copy)
+                .map(|n| self.meta.requested = n)
+        } else {
+            self.meta
+                .import_timer(&Counter, |now| now, |at| self.timer.read(at, &mut copy))
+        };
         self.import_pending = matches!(result, Err(Failure::Retry));
         if let Err(Failure::Error(e)) = result {
             self.error = Some(e);
@@ -183,7 +192,12 @@ impl Ring {
         }
         for mut r in prepared {
             if r.error.is_none() && r.file.is_some() {
-                r.meta.retain_tags::<_, ()>(state.files.as_ref(), None);
+                let buffers = if matches!(r.sqe.opcode(), 4 | 5) {
+                    state.buffers.as_ref()
+                } else {
+                    None
+                };
+                r.meta.retain_tags(state.files.as_ref(), buffers);
             }
             state.driver().insert(r);
         }
@@ -195,7 +209,11 @@ impl Ring {
         Ok(submitted)
     }
 
-    fn progress(&self, files: &Files) -> Option<(u64, memory::FileFrame)> {
+    fn progress(
+        &self,
+        files: &mut Files,
+        active: &mut Option<Issued>,
+    ) -> Option<(u64, transfer::Step)> {
         let mut pass = Pass::new(
             &self.state.borrow().queue,
             memory::space_identity(),
@@ -204,13 +222,17 @@ impl Ring {
         let mut retired = Vec::new();
         let pages = &self.pages;
         loop {
-            let step = self.state.borrow_mut().driver().next(
-                &mut pass,
-                pages.layout,
-                pages,
-                &Counter,
-                &mut retired,
-            );
+            let step = if let Some(r) = active.take() {
+                Step::Issue(r)
+            } else {
+                self.state.borrow_mut().driver().next(
+                    &mut pass,
+                    pages.layout,
+                    pages,
+                    &Counter,
+                    &mut retired,
+                )
+            };
             retired.clear();
             let mut r = match step {
                 Step::Idle => return None,
@@ -224,14 +246,40 @@ impl Ring {
                 state.requests.running.remove(&id);
                 state.requests.pending.push_front(r);
                 if let Some(page) = page {
-                    return Some((id, page));
+                    return Some((id, transfer::Step::Page(page)));
                 }
                 continue;
             }
-            let open = r.file.as_ref().expect("poll description");
-            let (events, epoch) =
-                event::Sources::default().events(files, open, r.events(), memory::eof());
-            let result = r.observe_poll(events, epoch).map(|n| (n, true));
+            let open = r.file.as_ref().expect("accepted file");
+            let (result, flags) = if let Some(io) = &mut r.bytes {
+                let meta = &mut r.meta;
+                let step = io.drive(
+                    files,
+                    self,
+                    open,
+                    &meta.sqe,
+                    meta.owner,
+                    &mut meta.requested,
+                );
+                let transfer::Step::Ready(value) = step else {
+                    let id = r.sequence;
+                    *active = Some(r);
+                    return Some((id, step));
+                };
+                let result = value.map(|n| n as i32).map_err(Errno);
+                if result == Err(Errno(11)) && io.nonblocking(open) {
+                    meta.error = Some(Errno(11));
+                }
+                let flags = io.release(&mut self.state.borrow_mut(), &meta.sqe, Some(result));
+                (
+                    result.map(|n| (n, meta.sqe.successful(Ok(n), meta.requested))),
+                    flags,
+                )
+            } else {
+                let (events, epoch) =
+                    event::Sources::default().events(files, open, r.events(), memory::eof());
+                (r.observe_poll(events, epoch).map(|n| (n, true)), 0)
+            };
             r.started = true;
             let (_, finished) = self.state.borrow_mut().driver().resume(
                 &mut pass,
@@ -239,7 +287,7 @@ impl Ring {
                 &Counter,
                 r,
                 Some(result),
-                0,
+                flags,
             );
             drop(finished);
         }
@@ -254,6 +302,10 @@ pub(in crate::files) struct Enter {
     sources: event::Sources,
     subscribed: bool,
     fault: Option<u64>,
+    // Issued storage I/O remains in running until the issuer consumes the
+    // reply. Cancellation must never discard an already published write.
+    active: Option<Issued>,
+    pub(in crate::files) storage: Option<transfer::Step>,
 }
 impl Files {
     #[cfg_attr(not(ring_probe), allow(dead_code))]
@@ -287,6 +339,8 @@ impl Files {
             sources: Default::default(),
             subscribed: false,
             fault: None,
+            active: None,
+            storage: None,
         })))
     }
     pub(super) fn cancel_ring_work(&mut self, slot: usize) {
@@ -295,6 +349,15 @@ impl Files {
                 unreachable!()
             };
             enter.clear(self, slot);
+            if let (Some(mut r), Object::Ring(ring)) = (enter.active.take(), &enter.open.object) {
+                let mut state = ring.state.borrow_mut();
+                r.bytes
+                    .as_mut()
+                    .unwrap()
+                    .release(&mut state, &r.meta.sqe, None);
+                state.requests.running.remove(&r.sequence);
+                state.requests.pending.push_front(r);
+            }
         }
         self.ring_work.retain(|_, open| {
             let Object::Ring(ring) = &open.object else {
@@ -311,7 +374,7 @@ impl Files {
             {
                 state.driver().cancel_task(owner, slot as u32, &mut retired);
             }
-            let live = !state.requests.pending.is_empty();
+            let live = !state.queue.active.is_empty();
             drop(state);
             if !retired.is_empty() {
                 drop(retired);
@@ -322,6 +385,12 @@ impl Files {
     }
 }
 impl Enter {
+    pub(in crate::files) fn shares(&self, open: &Open) -> bool {
+        self.active
+            .as_ref()
+            .and_then(|r| r.bytes.as_deref())
+            .is_some_and(|io| io.shares(open))
+    }
     fn clear(&mut self, files: &Files, slot: usize) {
         if core::mem::take(&mut self.subscribed) {
             self.sources.clear(files, slot);
@@ -330,7 +399,14 @@ impl Enter {
     // A storage completion may run on a different task. Latch the
     // error on this accepted SQE, then let its issuer post it and drive
     // dependent requests with the original address space active.
-    pub(in crate::files) fn fail_page(&mut self) {
+    pub(in crate::files) fn complete(&mut self, result: Result<usize, u32>) {
+        if let Some(r) = &mut self.active {
+            r.bytes.as_mut().unwrap().complete(result);
+            return;
+        }
+        if result.is_ok() {
+            return;
+        }
         if let (Some(id), Object::Ring(ring)) = (self.fault.take(), &self.open.object) {
             let mut state = ring.state.borrow_mut();
             if let Some(r) = state.requests.pending.iter_mut().find(|r| r.sequence == id) {
@@ -354,16 +430,21 @@ impl Enter {
         let Object::Ring(ring) = &self.open.object else {
             unreachable!()
         };
-        let fault = ring.progress(files);
-        if ring.state.borrow().requests.pending.is_empty() {
+        let fault = ring.progress(files, &mut self.active);
+        if ring.state.borrow().queue.active.is_empty() {
             files.ring_work.remove(&(Rc::as_ptr(&self.open) as usize));
         }
-        if let Err(e) = ring.publish() {
-            return Progress::Ready(self.failure(e.0));
-        }
-        if let Some((id, page)) = fault {
+        let published = ring.publish();
+        if let Some((id, step)) = fault {
             self.fault = Some(id);
-            return Progress::Page(page);
+            if let transfer::Step::Page(page) = step {
+                return Progress::Page(page);
+            }
+            self.storage = Some(step);
+            return Progress::Wait;
+        }
+        if let Err(e) = published {
+            return Progress::Ready(self.failure(e.0));
         }
         let state = ring.state.borrow();
         let count = ring.pages.layout.ready(&ring.pages, state.queue.tail);

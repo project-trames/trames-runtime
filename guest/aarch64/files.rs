@@ -76,12 +76,15 @@ mod quota;
 pub(crate) mod random;
 mod stat;
 mod statfs;
+#[path = "../common/transfer.rs"]
 mod transfer;
 mod tty;
 mod unix;
 #[path = "../common/uring/mod.rs"]
 mod uring;
 pub(crate) use unix::tcp::forward::{enabled as forwarding, receive as network_event};
+type FileAbi = trames_execution::Aarch64Abi;
+#[path = "../common/vectors.rs"]
 mod vectors;
 mod wait;
 mod watch;
@@ -1130,6 +1133,7 @@ impl Files {
                             Some(wait::Call::Regular(io)) => {
                                 io.shared() && Rc::ptr_eq(&s.open, &io.open)
                             }
+                            Some(wait::Call::RingEnter(enter))=>enter.shares(&s.open),
                             Some(wait::Call::Copy(copy)) => copy.shares(&s.open),
                             _ => false,
                         })
@@ -1276,6 +1280,10 @@ impl Files {
                 Ok(query) => self.drive(wait::Call::Filesystem(query)),
                 Err(e) => Outcome::Ready(Err(e)),
             };
+        }
+        #[cfg(ring_probe)]
+        if matches!(n, 425..=427) {
+            return self.probe_ring(n, args);
         }
         if let Some(call) = self.begin(n, args) {
             return match call {

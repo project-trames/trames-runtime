@@ -233,6 +233,19 @@ impl Files {
             // Latch synchronous failures iteratively, without nesting drive.
             Call::RingEnter(enter) => loop {
                 let progress = enter.run(self);
+                if let Some(step) = enter.storage.take() {
+                    if let Step::Read(id, pos) = step {
+                        if !self.root.pending() {
+                            if let Err(e) = self.root.fetch(id, pos) {
+                                enter.complete(Err(e));
+                                continue;
+                            }
+                            self.park_transfer(call, false);
+                            return Outcome::Blocked;
+                        }
+                    }
+                    return self.handoff(call, step);
+                }
                 let Progress::Page(page) = progress else {
                     break progress;
                 };
@@ -241,7 +254,7 @@ impl Files {
                 }
                 let (id, pos) = page.source();
                 if self.root.fetch(id, pos).is_err() {
-                    enter.fail_page();
+                    enter.complete(Err(14));
                     continue;
                 }
                 self.park(call, Some(Resume::Buffer(slot, page)));
@@ -348,15 +361,7 @@ impl Files {
                     }
                 }))
             }
-            Call::Io(io) if matches!(io.open.object, Object::Stream(_)) => io.stream(&self.root),
-            Call::Io(io) if io.open.pty().is_some() => {
-                let open = io.open.clone();
-                open.pty().unwrap().progress(io, &self.root, waiter)
-            }
-            Call::Io(io) if self.is_tty(&io.open) => {
-                self.tty.as_mut().unwrap().progress(io, &self.root, waiter)
-            }
-            Call::Io(io) if self.console(&io.open) => io.stream(&self.root),
+            Call::Io(io) => io.attempt(self, Some(waiter)),
             Call::Unix(req) => {
                 let result = req.progress(self, waiter);
                 if let Some(page) = req.take_page() {
@@ -365,18 +370,6 @@ impl Files {
                 result.into()
             }
             Call::Epoll(wait) => wait.progress(self, waiter),
-            Call::Io(io) if matches!(io.open.object, Object::Watch(_)) => {
-                io.watch(&self.root, waiter)
-            }
-            Call::Io(io) if matches!(io.open.object, Object::Event(_)) => {
-                io.counter(&self.root, waiter)
-            }
-            Call::Io(io) => {
-                if let Some(page) = io.pipe_page(&self.root) {
-                    return self.handoff(call, Step::Page(page));
-                }
-                io.pipe_progress(&self.root, waiter).into()
-            }
             Call::Fifo(pending) => pending.progress(self, waiter),
             Call::Poll(poll) => poll.progress(self, waiter),
         };
@@ -406,7 +399,7 @@ impl Files {
         let wait = match step {
             Step::Ready(result) => {
                 if let Call::Regular(io) = call {
-                    let outcome = self.finish_file(io, result);
+                    let outcome = self.finish_file(&io, result);
                     if matches!(outcome, Outcome::Submit) {
                         schedule::park_io(false);
                         crate::store_notify();
@@ -497,8 +490,8 @@ impl Files {
         let done = match (waiting.as_mut(), result) {
             // A temporary signal mask belongs to the issuer, not the task
             // interrupted by completion. Restore it only on that task.
-            (Some(Call::RingEnter(enter)), Err(_)) => {
-                enter.fail_page();
+            (Some(Call::RingEnter(enter)), result) => {
+                enter.complete(result);
                 return Outcome::Ready(Ok(0));
             }
             (Some(Call::Epoll(wait)), Err(e)) => {
@@ -534,7 +527,7 @@ impl Files {
             let Some(Call::Regular(io)) = waiting.take() else {
                 unreachable!()
             };
-            return self.finish_file(io, result);
+            return self.finish_file(&io, result);
         }
         // drive() replaces the placeholder before returning to user mode.
         Outcome::Ready(Ok(0))
@@ -542,7 +535,17 @@ impl Files {
 
     // A later fault or quota error may have left a committed prefix.
     // Honor O_DSYNC/O_SYNC before reporting that prefix to the caller.
-    fn finish_file(&mut self, io: Transfer, result: ResultCode) -> Outcome {
+    fn finish_file(&mut self, io: &Transfer, result: ResultCode) -> Outcome {
+        match self.commit_file(io, result) {
+            Step::Write => {
+                self.resume = Some(Resume::Return(result.unwrap()));
+                Outcome::Submit
+            }
+            Step::Ready(result) => Outcome::Ready(result),
+            _ => unreachable!(),
+        }
+    }
+    pub(super) fn commit_file(&mut self, io: &Transfer, result: ResultCode) -> Step {
         let flags = io.open.flags.get();
         if let Ok(total) = result {
             if total != 0 {
@@ -557,16 +560,15 @@ impl Files {
                     unreachable!()
                 };
                 if self.root.ram(id).is_some() || io.open.random().is_some() {
-                    return Outcome::Ready(result);
+                    return Step::Ready(result);
                 }
                 if let Err(e) = self.root.flush(id, flags & 0x100000 == 0) {
-                    return Outcome::Ready(Err(e));
+                    return Step::Ready(Err(e));
                 }
-                self.resume = Some(Resume::Return(total));
-                return Outcome::Submit;
+                return Step::Write;
             }
         }
-        Outcome::Ready(result)
+        Step::Ready(result)
     }
 }
 
@@ -629,6 +631,31 @@ pub(super) struct Io {
     pub(super) read: bool,
 }
 impl Io {
+    // A ring owns a single subscription set for all of its requests.
+    // Individual endpoints only install waiters for blocking syscalls.
+    pub(super) fn attempt(&mut self, files: &mut Files, waiter: Option<usize>) -> Progress {
+        let root = &files.root;
+        let open = self.open.clone();
+        if let Some(pty) = open.pty() {
+            return pty.progress(self, root, waiter);
+        }
+        if files.is_tty(&open) {
+            return files.tty.as_mut().unwrap().progress(self, root, waiter);
+        }
+        match open.object {
+            Object::Stream(_) => self.stream(root),
+            Object::Node(_) if files.console(&open) => self.stream(root),
+            Object::Watch(_) => self.watch(root, waiter),
+            Object::Event(_) => self.counter(root, waiter),
+            _ => {
+                if let Some(page) = self.pipe_page(root) {
+                    Progress::Page(page)
+                } else {
+                    self.pipe_progress(root, waiter).into()
+                }
+            }
+        }
+    }
     fn stream(&self, root: &Root) -> Progress {
         let channel = match self.open.object {
             Object::Stream(channel) => channel,
@@ -644,7 +671,7 @@ impl Io {
                 return Progress::Page(page);
             }
         }
-        Progress::Ready(memory::stream(channel, b.spans()))
+        Progress::Ready(b.stream(channel))
     }
 }
 pub(super) enum Source {

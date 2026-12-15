@@ -2,6 +2,8 @@
 // Run on the --ring-probe image. EL1 creates nine inherited descriptions.
 #include "arm_probe.h"
 #include "arm_ring_map.h"
+#include "arm_ring_abi.h"
+#include "arm_ring_transfer.h"
 #define map(at,len,flags,fd,off) six(222,at,len,3,flags,fd,off)
 #define unmap(at,len) call(215,at,len,0)
 #define read32(at) __atomic_load_n((unsigned *)(at),__ATOMIC_ACQUIRE)
@@ -120,7 +122,62 @@ static int exercise(unsigned i) {
     check(!unmap(a,len+4096) && !unmap(b,large) && !unmap(x,data+4096) && !unmap(y,large));
     return 0;
 }
-int main(void){
+// One task parks in GETEVENTS. A different address space wakes it through
+// the pipe, without any second enter by the producer or an actor thread.
+static int pipe_wait(void){
+    int pair[2];
+    check(!call(59,pair,0,0));
+    long pid=call(220,17,0,0);
+    if(!pid){
+        word value=0x12345678;
+        check(!later() && call(64,pair[1],&value,8)==8);
+        return -1;
+    }
+    closefd(pair[1]);
+    struct params p={.flags=NO_ARRAY};
+    int fd=call(425,4,&p,0);
+    long ring=map(0,4096,1,fd,0);
+    struct ring_op *sq=(void *)map(0,4096,1,fd,0x10000000);
+    struct ring_result *cq=(void *)(ring+p.c.dropped_or_cqes);
+    check(pid>0 && fd>=0 && ring>0 && (long)sq>0);
+    word out=0;
+    sq[0]=(struct ring_op){.op=22,.fd=pair[0],.addr=(word)&out,.len=8,.data=51};
+    set(p.s.tail,1);
+    check(six(426,fd,1,1,1,0,0)==1 && get(p.s.head)==1 && get(p.c.tail)==1);
+    check(cq[0].data==51 && cq[0].res==8 && out==0x12345678 && reap(pid));
+    closefd(pair[0]);closefd(fd);
+    check(!unmap(ring,4096) && !unmap(sq,4096));
+    return 0;
+}
+// Two independent boots share a store. The second has no cached data.
+static int storage(int writing) {
+    static unsigned char data[12345];
+    struct params p={.flags=NO_ARRAY};
+    int fd=call(425,4,&p,0);
+    int file=four(56,-100,"/tmp/ring",writing?0x1042:0,0600);
+    long ring=map(0,4096,1,fd,0);
+    struct ring_op *sq=(void *)map(0,4096,1,fd,0x10000000);
+    struct ring_result *cq=(void *)(ring+p.c.dropped_or_cqes);
+    check(file>=0 && fd>=0 && ring>0 && (long)sq>0);
+    if(writing)for(unsigned i=0;i<sizeof(data);i++)data[i]=(unsigned char)(i*17+5);
+    struct vector parts[]={{data,4093},{data+4093,sizeof(data)-4093}};
+    sq[0]=(struct ring_op){.op=(writing?2:1)|(4<<8),.fd=file,.off=-1,.addr=(word)parts,.len=2,.data=1};
+    sq[1]=(struct ring_op){.data=2};
+    set(p.s.tail,2);
+    check(six(426,fd,2,2,1,0,0)==2 && get(p.c.tail)==2);
+    check(cq[0].data==1 && cq[0].res==sizeof(data) && cq[1].data==2 && !cq[1].res);
+    check(call(62,file,0,1)==sizeof(data));
+    for(unsigned i=0;i<sizeof(data);i++)check(data[i]==(unsigned char)(i*17+5));
+    closefd(file);closefd(fd);
+    return 0;
+}
+int main(int argc,char **argv){
+    (void)argv;
+    if(argc>1)return storage(argc==2);
+    int rc=pipe_wait();
+    if(rc)return rc<0?0:rc;
+    rc=ring_transfer();
+    if(rc)return rc;
     word signals=0;
     check(call(63,12,&signals,8)==8 && signals==1);
     closefd(12);

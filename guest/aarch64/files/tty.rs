@@ -191,13 +191,18 @@ impl Device {
             Progress::Ready(self.send(&buf[..copied]))
         }
     }
-    pub fn progress(&mut self, io: &mut Io, root: &Root, waiter: usize) -> Progress {
-        self.unsubscribe(waiter);
+    pub fn progress(&mut self, io: &mut Io, root: &Root, waiter: Option<usize>) -> Progress {
+        if let Some(waiter) = waiter {
+            self.unsubscribe(waiter);
+        }
         let result = match &mut io.source {
             Source::User(buffers) => self.transfer(buffers, io.read, root),
             Source::File(send) => Progress::Ready(send.progress(root, |bytes| self.send(bytes))),
         };
         if matches!(result, Progress::Ready(Err(11))) && io.open.flags.get() & O_NONBLOCK == 0 {
+            let Some(waiter) = waiter else {
+                return result;
+            };
             if process::interruptible() {
                 return Progress::Ready(Err(4));
             }

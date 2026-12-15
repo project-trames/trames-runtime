@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The same SQEs run on Linux and Hosted, with independent mappings.
+static int ring_transfer(void){
+    struct params p={.flags=NO_ARRAY};
+    int fd=call(425,16,&p,0), file=call(279,"ring-io",0,0);
+    long ring=six(222,0,4096,3,1,fd,0);
+    struct ring_op *sq=(void *)six(222,0,4096,3,1,fd,0x10000000);
+    struct ring_result *cq=(void *)(ring+p.c.dropped_or_cqes);
+    check(fd>=0 && file>=0 && ring>0 && (long)sq>0);
+    word src=0x8070605040302010UL, out=0;
+    struct vector input[]={{&src,3},{0,0},{(char*)&src+3,5}};
+    struct vector output[]={{&out,7},{(char*)&out+7,1}};
+    sq[0]=(struct ring_op){.op=2|(4<<8),.fd=file,.off=-1,.addr=(word)input,.len=3,.data=10};
+    sq[1]=(struct ring_op){.op=1,.fd=file,.addr=(word)output,.len=2,.data=11};
+    set(p.s.tail,2);
+    check(six(426,fd,2,2,1,0,0)==2);
+    check(cq[0].res==8 && cq[1].res==8 && out==src && call(62,file,0,1)==8);
+    set(p.c.head,2);
+    struct vector pin={&out,8};
+    check(!four(427,fd,0,&pin,1) && !four(427,fd,2,&file,1));
+    sq[2]=(struct ring_op){.op=5|(5<<8),.off=8,.addr=(word)&out+1,.len=7,.data=12};
+    sq[3]=(struct ring_op){.op=4|(1<<8),.off=8,.addr=(word)&out,.len=7,.data=13};
+    set(p.s.tail,4);
+    check(six(426,fd,2,2,1,0,0)==2 && cq[2].res==7 && cq[3].res==7);
+    check(out==0x8080706050403020UL && call(62,file,0,1)==8);
+    set(p.c.head,4);
+    sq[4]=(struct ring_op){.op=4,.fd=file,.addr=(word)&out+1,.len=8,.data=14};
+    set(p.s.tail,5);
+    check(six(426,fd,1,1,1,0,0)==1 && cq[4].res==-14);
+    check(!four(427,fd,1,0,0) && !four(427,fd,3,0,0));
+    set(p.c.head,5);
+    int ends[2];
+    check(!call(59,ends,0,0));
+    out=0;
+    sq[5]=(struct ring_op){.op=23|(4<<8),.fd=ends[1],.addr=(word)&src,.len=8,.data=15};
+    sq[6]=(struct ring_op){.op=22|(4<<8),.fd=ends[0],.addr=(word)&out,.len=12,.data=16};
+    sq[7]=(struct ring_op){.op=0,.data=17};
+    set(p.s.tail,8);
+    check(six(426,fd,3,3,1,0,0)==3);
+    check(cq[5].res==8 && cq[6].res==8 && cq[7].res==-125 && out==src);
+    set(p.c.head,8);
+    sq[8]=(struct ring_op){.op=31|(4<<8),.fd=1,.off=19,.addr=(word)&out,.len=8,.data=18,.pad={7}};
+    sq[9]=(struct ring_op){.op=22|(32<<8),.fd=file,.len=8,.data=19,.pad={7}};
+    out=0;
+    set(p.s.tail,10);
+    check(six(426,fd,2,2,1,0,0)==2 && !cq[8].res && cq[9].res==8);
+    check(out==src && cq[9].flags==(1|(19<<16)));
+    set(p.c.head,10);
+    sq[10]=(struct ring_op){.op=22|(32<<8),.fd=file,.len=8,.data=20,.pad={7}};
+    set(p.s.tail,11);
+    check(six(426,fd,1,1,1,0,0)==1 && cq[10].res==-105);
+    closefd(ends[0]);closefd(ends[1]);closefd(file);closefd(fd);
+    check(!call(215,ring,4096,0) && !call(215,sq,4096,0));
+    return 0;
+}

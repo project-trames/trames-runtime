@@ -247,6 +247,28 @@ impl<I> Request<I> {
     }
 }
 impl UringSqe {
+    pub fn byte_io(&self) -> bool {
+        matches!(self.opcode(), 1 | 2 | 4 | 5 | 22 | 23)
+    }
+    pub fn byte_write(&self) -> bool {
+        matches!(self.opcode(), 2 | 5 | 23)
+    }
+    pub fn byte_flags(&self) -> Result<()> {
+        if self.op_flags() & !8 != 0 {
+            Err(Errno(95))
+        } else {
+            Ok(())
+        }
+    }
+    pub fn byte_position(&self, stream: bool) -> Result<Option<u64>> {
+        match self.offset() {
+            u64::MAX => Ok(None),
+            0 if stream => Ok(None),
+            _ if stream => Err(Errno(29)),
+            n if n > i64::MAX as u64 => Err(Errno(22)),
+            n => Ok(Some(n)),
+        }
+    }
     pub fn takes_file(&self) -> bool {
         matches!(
             self.opcode(),
@@ -259,25 +281,4 @@ impl UringSqe {
     }
 }
 
-/// A split timespec can park after its first fragment. This cursor is
-/// private to a single accepted SQE, including when its VMA is replaced.
-#[derive(Default)]
-pub struct TimerInput {
-    bytes: [u8; 16],
-    done: usize,
-}
-impl TimerInput {
-    pub fn read<E: From<Errno>>(
-        &mut self,
-        base: u64,
-        mut copy: impl FnMut(u64, &mut [u8]) -> core::result::Result<(), E>,
-    ) -> core::result::Result<[u8; 16], E> {
-        while self.done < 16 {
-            let at = base.checked_add(self.done as u64).ok_or(Errno(14))?;
-            let end = (self.done + 4096 - (at as usize & 4095)).min(16);
-            copy(at, &mut self.bytes[self.done..end])?;
-            self.done = end;
-        }
-        Ok(self.bytes)
-    }
-}
+pub use crate::iovec::Input16 as TimerInput;

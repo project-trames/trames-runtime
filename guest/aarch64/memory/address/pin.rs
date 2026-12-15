@@ -140,6 +140,13 @@ impl PinnedPages {
         }
         Ok(())
     }
+    pub(crate) fn offset(&self, address: u64, count: usize) -> Result<usize, u32> {
+        let at = address.checked_sub(self.base).ok_or(14u32)? as usize;
+        if at > self.len || count > self.len - at {
+            return Err(14);
+        }
+        Ok(at)
+    }
     pub(crate) fn read_into(&self, at: usize, out: &mut [u8]) -> Result<(), u32> {
         self.transfer(at, out.len(), |src, done, n| {
             // SAFETY: each frame is retained and disjoint from the EL1 output.

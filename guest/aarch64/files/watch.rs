@@ -248,11 +248,13 @@ impl Files {
 }
 
 impl Io {
-    pub(super) fn watch(&mut self, root: &Root, waiter: usize) -> Progress {
+    pub(super) fn watch(&mut self, root: &Root, waiter: Option<usize>) -> Progress {
         let Object::Watch(w) = &self.open.object else {
             unreachable!()
         };
-        w.notify.remove(waiter);
+        if let Some(waiter) = waiter {
+            w.notify.remove(waiter);
+        }
         let Source::User(b) = &mut self.source else {
             return Progress::Ready(Err(22));
         };
@@ -317,6 +319,9 @@ impl Io {
                 }
             }
         }
+        let Some(waiter) = waiter else {
+            return Progress::Ready(Err(11));
+        };
         if self.open.flags.get() & O_NONBLOCK != 0 {
             return Progress::Ready(Err(11));
         }

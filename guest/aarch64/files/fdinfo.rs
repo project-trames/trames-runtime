@@ -280,11 +280,22 @@ impl Read {
         if n == 67 && (a[3] as i64) < 0 {
             return Err(22);
         }
-        Ok(Self {
+        Ok(Self::from_buffers(
+            open,
+            (n == 67).then_some(a[3]),
+            vectors::Buffers::import(n == 65, a[1], a[2])?,
+        ))
+    }
+    pub(super) fn from_buffers(
+        open: &Rc<Description>,
+        at: Option<u64>,
+        buffers: vectors::Buffers,
+    ) -> Self {
+        Self {
             open: open.clone(),
-            at: (n == 67).then_some(a[3]),
-            buffers: vectors::Buffers::import(n == 65, a[1], a[2])?,
-        })
+            at,
+            buffers,
+        }
     }
     pub(super) fn run(&mut self, files: &Files) -> wait::Progress {
         let Object::Info(info) = &self.open.object else {

@@ -360,10 +360,8 @@ pub(super) fn parameters(
         },
         55 => FileCommand::Truncate(s.offset()),
         _ => {
-            if s.op_flags() & !8 != 0 {
-                return Err(Errno(95));
-            }
-            let write = matches!(s.opcode(), 2 | 5 | 23);
+            s.byte_flags()?;
+            let write = s.byte_write();
             let parts = request.parts.clone().unwrap_or_else(|| {
                 vec![(s.address(), (s.length() as usize).min(crate::MAX_WRITE))]
             });
@@ -378,7 +376,7 @@ pub(super) fn parameters(
                     )?;
                 }
             }
-            let offset = (s.offset() != u64::MAX).then_some(s.offset());
+            let offset = s.byte_position(false)?;
             let command = if write {
                 let bytes = if let Some(buffer) = &request.buffer {
                     buffer

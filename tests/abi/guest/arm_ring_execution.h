@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Compare CQEs by identity. Native async cancellation can publish the
 // cancel CQE before the target, or after it.
-struct ring_op {
-    unsigned op; int fd; word off,addr; unsigned len,flags; word data,pad[3];
-};
-struct ring_result { word data; int res; unsigned flags; };
 static int execution(void){
     struct params p={.flags=NO_ARRAY};
     int fd=call(425,16,&p,0), ev=call(19,0,NB,0);

@@ -278,8 +278,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         5..=17
         | 463..=466
         | 19..=22
-        | 424
-        | 428..=433
+        | 424..=433
         | 442
         | 441
         | 198..=212
@@ -311,7 +310,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         | 267
         | 285
         | 291
-            if exec::enabled() =>
+            if exec::enabled() && (cfg!(ring_probe) || !matches!(number, 425..=427)) =>
         {
             match files::call(number, args) {
                 files::Outcome::Blocked => return Action::Park,

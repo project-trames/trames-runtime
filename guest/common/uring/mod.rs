@@ -3,6 +3,7 @@
 //! until submission, registration and task cancellation are wired together.
 use super::*;
 use alloc::{boxed::Box, sync::Arc};
+mod bytes;
 mod execution;
 #[cfg(ring_probe)]
 mod fixture;

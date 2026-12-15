@@ -158,13 +158,23 @@ impl End {
         p.notify.wake();
         Progress::Ready(Ok(copied as u64))
     }
-    pub(in crate::files) fn progress(&self, io: &mut Io, root: &Root, waiter: usize) -> Progress {
-        self.pair.notify.remove(waiter);
+    pub(in crate::files) fn progress(
+        &self,
+        io: &mut Io,
+        root: &Root,
+        waiter: Option<usize>,
+    ) -> Progress {
+        if let Some(waiter) = waiter {
+            self.pair.notify.remove(waiter);
+        }
         let result = match &mut io.source {
             Source::User(b) => self.transfer(b, io.read, root),
             Source::File(send) => Progress::Ready(send.progress(root, |bytes| self.send(bytes))),
         };
         if matches!(result, Progress::Ready(Err(11))) && io.open.flags.get() & O_NONBLOCK == 0 {
+            let Some(waiter) = waiter else {
+                return result;
+            };
             if process::interruptible() {
                 return Progress::Ready(Err(4));
             }
