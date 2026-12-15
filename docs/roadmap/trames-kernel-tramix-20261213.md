@@ -414,6 +414,8 @@
 
 **第二百四十八批进度**见 [AArch64 Guest 的 seccomp、内存执行权限与进程执行环境](../validation/common-kernel-guest-arm-seccomp-20261215.md)。M6 接入系统调用过滤、线程组策略同步、MDWE 与 personality。私有 /run 对照中的 journald 已越过 228/SECCOMP，随后在 fallocate 遇到 ENOSYS。默认目标仍有九项失败。
 
+**第二百四十九批进度**见 [AArch64 Guest 的文件预分配、UTS 变更与 journald 就绪](../validation/common-kernel-guest-arm-journal-20261215.md)。M6 接入 fallocate、UTS 读写与通知和 F_DUPFD_QUERY。私有 /run 下 journald 与 journal-flush 启动成功，失败单元由六个降至四个。默认组仍有九项失败。存储协议升级到 TRMOBJ11。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
