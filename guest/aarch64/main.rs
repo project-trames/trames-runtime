@@ -26,6 +26,8 @@ mod root;
 mod schedule;
 mod smp;
 mod system_info;
+#[path = "../common/counter.rs"]
+mod counter;
 mod time;
 #[path = "../common/window.rs"]
 mod window;

@@ -13,6 +13,24 @@ use core::{
     },
 };
 
+#[cfg(not(any(test, feature = "hosted")))]
+pub(crate) fn current() -> &'static Preemption {
+    unsafe extern "Rust" {
+        fn trames_guest_preemption() -> &'static Preemption;
+    }
+    // SAFETY: the entry layer returns the resident scheduling word for
+    // this kernel stack, which cannot migrate across an active call.
+    unsafe { trames_guest_preemption() }
+}
+
+#[cfg(all(test, not(feature = "hosted")))]
+pub(crate) fn current() -> &'static Preemption {
+    crate::thread_local! {
+        static CPU: &'static Preemption = alloc::boxed::Box::leak(alloc::boxed::Box::default());
+    }
+    CPU.with(|cpu| *cpu)
+}
+
 const REQUESTED: usize = 1;
 const LEVEL: usize = 2;
 
@@ -39,7 +57,7 @@ impl Preemption {
             .is_ok()
     }
 
-    fn pin(&self) -> Pin<'_> {
+    pub(crate) fn pin(&self) -> Pin<'_> {
         // Keep lock acquisition after disabling preemption, even when inlined.
         self.0
             .try_update(Acquire, Relaxed, |v| v.checked_add(LEVEL))
@@ -57,7 +75,7 @@ impl Default for Preemption {
 }
 
 // A guard cannot restore local state on a different vCPU.
-struct Pin<'a> {
+pub(crate) struct Pin<'a> {
     state: &'a AtomicUsize,
     _local: PhantomData<*mut ()>,
 }

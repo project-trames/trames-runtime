@@ -94,10 +94,10 @@ impl Metrics {
 
 pub(super) struct ConcurrentPage {
     identity: u64,
-    hardware_constant: std::sync::OnceLock<Arc<SharedPage>>,
+    hardware_constant: trames_shared::Published<Arc<SharedPage>>,
     constant: Option<Arc<PageBytes>>,
     bytes: Option<Arc<page::MutablePage>>,
-    loaded: std::sync::OnceLock<Arc<page::MutablePage>>,
+    loaded: trames_shared::Published<Arc<page::MutablePage>>,
     source: Option<Arc<dyn PageSource>>,
     source_generation: u64,
     private_source: bool,
@@ -343,7 +343,7 @@ pub(super) struct Frame {
     error: Option<MemoryError>,
     write_error: Option<MemoryError>,
     #[cfg(feature = "native-code")]
-    lazy_cpu: std::sync::OnceLock<Option<mmu::LazyPage>>,
+    lazy_cpu: trames_shared::Published<Option<mmu::LazyPage>>,
 }
 
 impl Frame {
@@ -378,7 +378,7 @@ impl Frame {
             error: self.error.clone(),
             write_error: self.write_error.clone(),
             #[cfg(feature = "native-code")]
-            lazy_cpu: std::sync::OnceLock::new(),
+            lazy_cpu: trames_shared::Published::new(),
         }
     }
     /// # Safety
@@ -589,7 +589,7 @@ impl ReadLease {
 #[derive(Default)]
 pub(super) struct Users {
     count: core::sync::atomic::AtomicUsize,
-    idle: std::sync::OnceLock<Arc<trames_shared::Readiness>>,
+    idle: trames_shared::Published<Arc<trames_shared::Readiness>>,
 }
 /// Send, with worker-local translations and read leases; never Sync.
 pub struct View {

@@ -528,7 +528,7 @@ impl trames_shared::ResourceWait for QuotaWait {
 
 #[derive(Default)]
 pub struct CgroupMemoryTarget {
-    pressure: std::sync::OnceLock<Arc<PressureTask>>,
+    pressure: trames_shared::Published<Arc<PressureTask>>,
     pressure_delay: parking_lot::Mutex<Option<crate::pressure::PressureStall>>,
     current: RwLock<Option<Arc<MemoryCgroup>>>,
     oom: parking_lot::Mutex<Option<(Arc<MemoryCgroup>, Arc<MemoryCgroup>)>>,
@@ -629,7 +629,14 @@ impl CgroupMemoryTarget {
         }
     }
     pub fn bind_pressure(&self, domain: &Arc<MemoryPressure>) -> Arc<PressureTask> {
-        self.pressure.get_or_init(|| domain.task()).clone()
+        if let Some(task) = self.pressure.get() {
+            return task.clone();
+        }
+        // Creating a task registers it in the domain and changes PSI totals.
+        // Serialize first binding with this target's delay state and recheck
+        // under it. No pressure stall can exist before binding completes.
+        let _binding = self.pressure_delay.lock();
+        self.pressure.get_or_publish(|| domain.task()).clone()
     }
     pub fn memory_pressure_task(&self) -> Option<Arc<PressureTask>> {
         self.pressure.get().cloned()

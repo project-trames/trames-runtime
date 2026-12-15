@@ -817,7 +817,7 @@ impl Memory {
             .expect("session aggregate memory budget");
         let pressure = total
             .pressure
-            .get_or_init(|| {
+            .get_or_publish(|| {
                 if let Some(host) = host {
                     return MemoryPressure::host(host);
                 }
@@ -877,6 +877,38 @@ mod tests {
             free: 64 << 20,
             available: 64 << 20,
         })
+    }
+    #[test]
+    fn concurrent_first_binding_registers_one_task_in_one_domain() {
+        let target = CgroupMemoryTarget::default();
+        let domains = [
+            MemoryPressure::host(constant()),
+            MemoryPressure::host(constant()),
+        ];
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for i in 0..8 {
+                let (domain, target, start) = (&domains[i % 2], &target, &start);
+                workers.push(scope.spawn(move || {
+                    start.wait();
+                    target.bind_pressure(domain)
+                }));
+            }
+            for worker in workers {
+                let task = worker.join().unwrap();
+                assert!(Arc::ptr_eq(&target.memory_pressure_task().unwrap(), &task));
+            }
+        });
+        let count = || {
+            domains
+                .iter()
+                .map(|d| d.state.lock().unwrap().tasks.len())
+                .sum::<usize>()
+        };
+        assert_eq!(count(), 1);
+        drop(target);
+        assert_eq!(count(), 0);
     }
     #[test]
     fn repeated_readiness_checks_cannot_postpone_the_original_psi_deadline() {

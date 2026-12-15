@@ -783,7 +783,7 @@ impl Anonymous {
                 .store(r.permissions.execute, Ordering::Relaxed);
             let frame = Arc::new(Frame {
                 #[cfg(feature = "native-code")]
-                lazy_cpu: std::sync::OnceLock::new(),
+                lazy_cpu: trames_shared::Published::new(),
                 write_error: None,
                 base,
                 root_frame: usize::MAX,

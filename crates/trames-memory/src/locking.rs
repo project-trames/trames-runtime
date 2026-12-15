@@ -2,7 +2,8 @@
 //! Guest residency policy belongs to an mm. Views only query it for MS_INVALIDATE.
 //! Ordinary guest accesses use the existing resident backing and fault path.
 use super::*;
-use std::sync::{OnceLock, RwLock};
+use std::sync::RwLock;
+use trames_shared::Published;
 use vma_policy::Ranges;
 
 #[derive(Default)]
@@ -17,7 +18,7 @@ impl LockedRanges {
     }
 }
 #[derive(Default, Clone)]
-pub(super) struct Locks(Arc<OnceLock<RwLock<LockedRanges>>>);
+pub(super) struct Locks(Arc<Published<RwLock<LockedRanges>>>);
 impl Locks {
     fn read<T: Default>(&self, f: impl FnOnce(&LockedRanges) -> T) -> T {
         self.0
@@ -112,7 +113,12 @@ impl Memory {
             return Ok(());
         };
         {
-            let mut ranges = self.locks.0.get_or_init(Default::default).write().unwrap();
+            let mut ranges = self
+                .locks
+                .0
+                .get_or_publish(Default::default)
+                .write()
+                .unwrap();
             ranges.all.insert(start, end);
             if on_fault {
                 ranges.on_fault.insert(start, end);

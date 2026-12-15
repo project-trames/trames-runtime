@@ -1053,9 +1053,11 @@ impl CpuMemory for View {
                 let guard = self.frame_guard(frame, 0, PAGE_SIZE as usize);
                 guard.prepare_native_zero();
             }
+            // Alias installation requires single initialization on Hosted.
+            // Bare RAM has no CPU alias and always declines the lazy mapping.
             frame
                 .lazy_cpu
-                .get_or_init(|| self.snapshot.anonymous.cpu_page(frame))
+                .get_or_publish(|| self.snapshot.anonymous.cpu_page(frame))
                 .as_ref()
                 .map_or(0, mmu::LazyPage::address)
         } else {

@@ -56,7 +56,7 @@ impl crate::CgroupReclaim for crate::report::Report {
         let request = {
             let mut requests = self
                 .reclaims
-                .get_or_init(Default::default)
+                .get_or_publish(Default::default)
                 .0
                 .lock()
                 .unwrap();

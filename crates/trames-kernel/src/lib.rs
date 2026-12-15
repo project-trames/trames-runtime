@@ -19,7 +19,7 @@ pub use trames_kernel_net as net;
 pub use trames_shared::memory::raw;
 pub use trames_shared::{
     allocation, collections, diagnostics, eprintln, fault_accounting, flows, hash, intervals, io,
-    local, thread_local, time, IoSignal, IoSubscription, IoWake, Listeners, Readiness,
+    local, thread_local, time, IoSignal, IoSubscription, IoWake, Listeners, Published, Readiness,
     ResourcePending, ResourceWait, WakeQueue,
 };
 pub mod futex;

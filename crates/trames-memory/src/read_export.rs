@@ -92,7 +92,12 @@ impl MemoryReport {
         }
         let base = (address & 0x00ffffffffffffff) & !(PAGE_SIZE - 1);
         let read = {
-            let mut reads = self.0.reads.get_or_init(Default::default).lock().unwrap();
+            let mut reads = self
+                .0
+                .reads
+                .get_or_publish(Default::default)
+                .lock()
+                .unwrap();
             if let Some(read) = reads.get(&base).and_then(Weak::upgrade) {
                 MemoryRead(read)
             } else {

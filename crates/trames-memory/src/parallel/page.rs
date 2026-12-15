@@ -5,8 +5,8 @@ use core::{
     cell::UnsafeCell, sync::atomic::AtomicBool, sync::atomic::AtomicU32, sync::atomic::AtomicU64,
     sync::atomic::Ordering,
 };
-use std::sync::OnceLock;
 use trames_shared::prelude::*;
+use trames_shared::Published;
 
 mod staged;
 mod stripes;
@@ -18,14 +18,14 @@ static ZERO: [u8; PAGE] = [0; PAGE];
 struct HeapPage {
     // Retire exact signal ownership before the allocation can be freed/reused.
     #[cfg(all(unix, feature = "native-code"))]
-    native: OnceLock<crate::mmu::NativeDataRange>,
+    native: Published<crate::mmu::NativeDataRange>,
     bytes: Box<[UnsafeCell<u8>; PAGE]>,
 }
 impl HeapPage {
     fn new(bytes: Box<[UnsafeCell<u8>; PAGE]>) -> Self {
         Self {
             #[cfg(all(unix, feature = "native-code"))]
-            native: OnceLock::new(),
+            native: Published::new(),
             bytes,
         }
     }
@@ -38,7 +38,7 @@ impl HeapPage {
             let Some(range) = crate::mmu::NativeDataRange::new(self.as_ptr() as usize, PAGE) else {
                 return false;
             };
-            self.native.get_or_init(|| range);
+            self.native.get_or_publish(|| range);
         }
         true
     }
@@ -47,7 +47,7 @@ impl HeapPage {
 /// Byte cells use a range guard, admitted epoch or pinned ordinary read. The Box
 /// stays at one allocation for every guard, byte loan and read descriptor.
 struct ZeroPage {
-    storage: OnceLock<ZeroBytes>,
+    storage: Published<ZeroBytes>,
     #[cfg(feature = "native-code")]
     slot: Option<alloc::sync::Arc<crate::mmu::Slot>>,
 }
@@ -91,9 +91,13 @@ impl Bytes {
         match self {
             Self::Zero(bytes) => bytes
                 .storage
-                .get_or_init(|| {
+                .get_or_publish(|| {
                     #[cfg(feature = "native-code")]
                     if let Some(slot) = &bytes.slot {
+                        // Hosted publication runs this initializer once. On
+                        // bare RAM the slot is cleared with exclusive custody
+                        // in new_zero, before competing candidates exist.
+                        #[cfg(not(target_os = "none"))]
                         slot.initialize_zero();
                         unmaterialized.store(false, Ordering::Relaxed);
                         return ZeroBytes::Mapped(slot.clone());
@@ -148,12 +152,13 @@ pub struct MutablePage {
     // Created only by the first ordinary reader of this physical allocation.
     // Cold registration/export take the original regions before this mutex.
     readers: parking_lot::Mutex<Option<alloc::sync::Arc<ReadDescriptor>>>,
-    resource: OnceLock<alloc::sync::Arc<crate::SharedMapping>>,
+    resource: Published<alloc::sync::Arc<crate::SharedMapping>>,
     external_revision: Option<alloc::sync::Arc<AtomicU64>>,
-    pub(super) hardware_writers: OnceLock<alloc::sync::Arc<crate::hardware_writes::PageWriters>>,
     bytes: UnsafeCell<Bytes>,
-    reservations: OnceLock<Box<ReservationRows>>,
-    reservation_base: AtomicU64,
+    // Keep cold hardware binding metadata between the scalar read path
+    // and the contended region mask without padding every page.
+    pub(super) hardware_writers: Published<alloc::sync::Arc<crate::hardware_writes::PageWriters>>,
+    reservations: Published<Box<ReservationRows>>,
     reservation_written: AtomicU64,
     pub(crate) version: AtomicU64,
     // Cached file bytes retain their original physical charge owner.
@@ -171,6 +176,9 @@ struct Observation {
 }
 
 struct ReservationRows {
+    // A losing constructor must never overwrite a live monitor's base.
+    // Publish it with the winning table, then reset under all regions.
+    base: AtomicU64,
     values: [UnsafeCell<[u64; 4]>; PAGE / REGION],
     overrides: [UnsafeCell<u8>; PAGE / REGION],
 }
@@ -181,7 +189,7 @@ unsafe impl Sync for ReservationRows {}
 // region mask, or unsafe admission proves exclusive/immutable private ownership.
 // Overlapping locked masks are mutually exclusive; disjoint slices cannot alias.
 // Immutable epochs have shared byte references and no byte/row invalidators;
-// first monitor initialization is published by OnceLock. Each reservation
+// the first monitor publishes a complete table. Each reservation
 // row/override byte otherwise uses the same exclusive byte ownership;
 // page-wide epochs/masks are atomic and resets hold every region. No whole-page
 // mutable reference escapes a guard. Private allocation geometry is exposed
@@ -259,8 +267,8 @@ macro_rules! page_publication_word {
 pub(crate) struct ReadDescriptor {
     pointer: Option<core::ptr::NonNull<u8>>,
     redirected: core::sync::atomic::AtomicPtr<ReadDescriptor>,
-    next: OnceLock<alloc::sync::Arc<ReadDescriptor>>,
-    retired: OnceLock<Box<Bytes>>,
+    next: Published<alloc::sync::Arc<ReadDescriptor>>,
+    retired: Published<Box<Bytes>>,
 }
 impl core::fmt::Debug for ReadDescriptor {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -500,8 +508,8 @@ impl MutablePage {
             let next = alloc::sync::Arc::new(ReadDescriptor {
                 pointer: None,
                 redirected: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
-                next: OnceLock::new(),
-                retired: OnceLock::new(),
+                next: Published::new(),
+                retired: Published::new(),
             });
             assert!(old.retired.set(Box::new(previous)).is_ok());
             assert!(old.next.set(next.clone()).is_ok());
@@ -705,8 +713,8 @@ impl MutablePage {
         let reader = alloc::sync::Arc::new(ReadDescriptor {
             pointer: core::ptr::NonNull::new(pointer.cast_mut()),
             redirected: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
-            next: OnceLock::new(),
-            retired: OnceLock::new(),
+            next: Published::new(),
+            retired: Published::new(),
         });
         *readers = Some(reader.clone());
         Some(reader)
@@ -841,7 +849,7 @@ impl MutablePage {
         self.supports_raw_read()
             && match self.storage() {
                 // The zero hint can change inside the initializer, before its
-                // OnceLock publishes storage. Never qualify the static ZERO
+                // Wait for storage publication. Never qualify the static ZERO
                 // fallback as writable raw bytes in that interval.
                 Bytes::Zero(zero) => zero.storage.get().map_or(PENDING_ZERO, |bytes| {
                     (bytes.pointer() as usize).is_multiple_of(16)
@@ -996,7 +1004,7 @@ impl MutablePage {
     /// A shared logical zero page stays unallocated until its first write.
     pub fn zero() -> Self {
         Self::with_storage(Bytes::Zero(ZeroPage {
-            storage: OnceLock::new(),
+            storage: Published::new(),
             #[cfg(feature = "native-code")]
             slot: None,
         }))
@@ -1009,9 +1017,9 @@ impl MutablePage {
     fn with_storage(bytes: Bytes) -> Self {
         let unmaterialized = matches!(&bytes, Bytes::Zero(zero) if zero.storage.get().is_none());
         Self {
-            resource: OnceLock::new(),
+            resource: Published::new(),
             external_revision: None,
-            hardware_writers: OnceLock::new(),
+            hardware_writers: Published::new(),
             unmaterialized: AtomicBool::new(unmaterialized),
             unmonitored: AtomicBool::new(true),
             bytes: UnsafeCell::new(bytes),
@@ -1029,10 +1037,9 @@ impl MutablePage {
             stripes: UnsafeCell::new(None),
             #[cfg(test)]
             acquisitions: AtomicU64::new(0),
-            reservations: OnceLock::new(),
+            reservations: Published::new(),
             cgroup: Default::default(),
             cgroup_ready: AtomicBool::new(false),
-            reservation_base: AtomicU64::new(0),
             reservation_written: AtomicU64::new(0),
             monitored_regions: AtomicU64::new(0),
         }
@@ -1048,10 +1055,15 @@ impl MutablePage {
     pub(super) fn new_zero(slot: Option<alloc::sync::Arc<crate::mmu::Slot>>) -> Self {
         #[cfg(feature = "native-code")]
         {
-            // Reserve geometry without faulting in unpaid zeros. The same
-            // OnceLock as heap zeros initializes it after write admission.
+            // Bare physical slots have no lazy software CPU alias. A fresh
+            // slot is already zero and a recycled one is still exclusively
+            // owned here. Hosted defers touching it until write admission.
+            #[cfg(target_os = "none")]
+            if let Some(slot) = &slot {
+                slot.initialize_zero();
+            }
             Self::with_storage(Bytes::Zero(ZeroPage {
-                storage: OnceLock::new(),
+                storage: Published::new(),
                 slot,
             }))
         }
@@ -1084,7 +1096,7 @@ impl MutablePage {
     /// # Safety
     /// The caller owns these private byte ranges and monitor metadata until the
     /// guard and derived slices end: either one exclusive actor, or read-only
-    /// actors with no byte/monitor writers (OnceLock initialization is allowed).
+    /// actors with no byte/monitor writers (initial publication is allowed).
     /// Read-only ownership never grants mutable access through this guard.
     pub(crate) unsafe fn unlocked(&self, offset: usize, len: usize, readonly: bool) -> Guard<'_> {
         Guard::new(self, mask(offset, len), if readonly { 2 } else { 1 })
@@ -1466,7 +1478,7 @@ impl<'a> Guard<'a> {
         assert_eq!(mask(offset, len) & !self.mask, 0, "unguarded byte range");
     }
     /// Initialize paid native zero geometry without changing guest bytes. The
-    /// existing OnceLock allows simultaneous immutable readers during setup.
+    /// publication cell permits simultaneous immutable readers during setup.
     #[cfg(feature = "native-code")]
     pub(crate) fn prepare_native_zero(&self) {
         if matches!(self.page().storage(), Bytes::Zero(zero) if zero.slot.is_some()) {
@@ -1553,7 +1565,7 @@ impl<'a> Guard<'a> {
         debug_assert!(!self.is_readonly(), "read-only guard cannot grant mutation");
         self.covers(offset, input.len());
         // SAFETY: original writable ownership and nonoverlapping caller input; first-zero
-        // materialization keeps its existing OnceLock and charge admission.
+        // materialization keeps the original cell and charge admission.
         unsafe {
             crate::raw::copy(
                 input.as_ptr(),
@@ -1638,16 +1650,13 @@ impl<'a> Guard<'a> {
                 native.use_software_exclusives();
             }
         }
-        let rows = self.page().reservations.get_or_init(|| {
+        let rows = self.page().reservations.get_or_publish(|| {
             // Same-region writers hold the same guard. They either finish
             // before this first reservation, or observe revocation after their
             // acquire. Disjoint initialization cannot monitor their bytes.
             self.page().unmonitored.store(false, Ordering::Relaxed);
-            self.page().reservation_base.store(
-                self.page().version.load(Ordering::Relaxed),
-                Ordering::Relaxed,
-            );
             Box::new(ReservationRows {
+                base: AtomicU64::new(self.page().version.load(Ordering::Relaxed)),
                 values: core::array::from_fn(|_| UnsafeCell::new([0; 4])),
                 overrides: core::array::from_fn(|_| UnsafeCell::new(0)),
             })
@@ -1660,14 +1669,10 @@ impl<'a> Guard<'a> {
                 .fetch_or(bit, Ordering::Relaxed);
         }
         if self.page().reservation_written.load(Ordering::Relaxed) & (1 << region) == 0 {
-            return self
-                .page()
-                .reservation_base
-                .load(Ordering::Relaxed)
-                .wrapping_add(external);
+            return rows.base.load(Ordering::Relaxed).wrapping_add(external);
         }
         // SAFETY: this region's ownership also protects its reservation row and
-        // override byte. Immutable epochs have no invalidators; OnceLock above
+        // override byte. Immutable epochs have no invalidators. The cell above
         // publishes initialization to all readers. No mutable reference survives
         // a locked/exclusive epoch boundary.
         let (values, overrides) =
@@ -1697,13 +1702,11 @@ impl<'a> Guard<'a> {
             return;
         };
         if offset == 0 && len == PAGE {
-            self.page()
-                .reservation_base
-                .store(version, Ordering::Relaxed);
+            rows.base.store(version, Ordering::Relaxed);
             self.page().reservation_written.store(0, Ordering::Relaxed);
         } else {
             let active = self.page().reservation_written.load(Ordering::Relaxed);
-            let base = self.page().reservation_base.load(Ordering::Relaxed);
+            let base = rows.base.load(Ordering::Relaxed);
             let mut added = 0;
             for region in offset / REGION..=(offset + len - 1) / REGION {
                 // SAFETY: covers() ensures exclusive ownership of every touched
@@ -1799,7 +1802,7 @@ mod tests {
                 let Bytes::Zero(zero) = initializing.storage() else {
                     panic!("zero fixture")
                 };
-                zero.storage.get_or_init(|| {
+                zero.storage.get_or_publish(|| {
                     initializing.unmaterialized.store(false, Ordering::Relaxed);
                     ready_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
@@ -1944,6 +1947,37 @@ mod tests {
         });
         assert!(matches!(page.storage(), Bytes::Zero(bytes) if bytes.storage.get().is_some()));
     }
+    #[test]
+    fn first_disjoint_writers_share_zero_storage_and_one_reservation_base() {
+        let page = MutablePage::zero();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let (page, start) = (&page, &start);
+                scope.spawn(move || {
+                    let at = i * REGION;
+                    let mut guard = page.lock(at, REGION);
+                    start.wait();
+                    let token = guard.reservation(at / 16);
+                    start.wait();
+                    guard.write(at, 1)[0] = (i + 1) as u8;
+                    guard.invalidate(at, 1, 23 + i as u64);
+                    assert_eq!(guard.reservation(at / 16 + 1), token);
+                    assert_ne!(guard.reservation(at / 16), token);
+                });
+            }
+        });
+        let mut guard = page.lock(0, PAGE);
+        for i in 0..8 {
+            assert_eq!(guard.read(i * REGION, 1), &[(i + 1) as u8]);
+            assert_eq!(guard.reservation(i * REGION / 16), 23 + i as u64);
+        }
+        guard.invalidate(0, PAGE, 71);
+        for slot in 0..PAGE / 16 {
+            assert_eq!(guard.reservation(slot), 71);
+        }
+    }
+
     #[test]
     fn ordinary_writes_need_no_exclusive_table_and_late_monitors_observe_aba() {
         let page = MutablePage::new([0; PAGE]);

@@ -100,6 +100,16 @@ pub extern "C" fn kernel_probe() -> u32 {
 
 fn transaction() -> Result<(), u32> {
     bytes::probe();
+    let mut value = trames_kernel::Published::new();
+    let chosen = value.get_or_publish(|| {
+        assert!(!PREEMPT.disabled());
+        // Another producer publishes before this candidate returns.
+        assert!(value.set(Arc::new(black_box(15u64))).is_ok());
+        Arc::new(black_box(23))
+    });
+    assert_eq!(**chosen, 15);
+    assert_eq!(*value.take().unwrap(), 15);
+    assert!(value.get().is_none() && !PREEMPT.disabled());
     diagnostics()?;
     interval_index()?;
     hash_tables()?;

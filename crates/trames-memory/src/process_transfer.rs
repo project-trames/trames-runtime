@@ -51,7 +51,7 @@ pub enum TransferError {
 pub(super) struct Transfers {
     queued: Mutex<Vec<Weak<TransferRequest>>>,
     // Only an actual target page wait needs a retirement subscription.
-    retired: std::sync::OnceLock<Arc<Readiness>>,
+    retired: trames_shared::Published<Arc<Readiness>>,
 }
 
 struct TargetPage {
@@ -71,7 +71,7 @@ impl trames_shared::ResourceWait for TargetPage {
                 .get()
                 .unwrap()
                 .retired
-                .get_or_init(Default::default)
+                .get_or_publish(Default::default)
                 .subscribe(signal),
         );
         subscriptions
@@ -297,7 +297,7 @@ impl TransferTarget {
                 .report
                 .0
                 .transfers
-                .get_or_init(Default::default)
+                .get_or_publish(Default::default)
                 .queued
                 .lock()
                 .unwrap();
@@ -462,7 +462,7 @@ impl TransferRequest {
                             // wait. The queue transaction pairs with retirement,
                             // even when the owner left while memory was accessed.
                             let transfers = report.0.transfers.get().unwrap();
-                            transfers.retired.get_or_init(Default::default);
+                            transfers.retired.get_or_publish(Default::default);
                             let live = {
                                 let _queue = transfers.queued.lock().unwrap();
                                 report.alive()
@@ -553,7 +553,7 @@ mod tests {
 
     #[test]
     fn rebind_during_transfer_completion_notifies_outside_the_request_lock() {
-        struct Receiver(std::sync::OnceLock<Weak<TransferRequest>>);
+        struct Receiver(trames_shared::Published<Weak<TransferRequest>>);
         impl IoWake for Receiver {
             fn wake_io(&self, _: &Arc<IoSignal>) {
                 let request = self.0.get().unwrap().upgrade().unwrap();

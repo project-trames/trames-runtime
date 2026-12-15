@@ -5,7 +5,7 @@
 use super::{Arc, AtomicU64, IoSignal, Lock, Ordering::Relaxed, Registry, Vec, Weak};
 use crate::{
     queue::{List, ShortLocks, Ticket},
-    spin::{Preemption, SpinLock},
+    spin::{current, SpinLock},
 };
 use core::ops::DerefMut;
 
@@ -19,24 +19,6 @@ impl<T> From<T> for Gate<T> {
     fn from(value: T) -> Self {
         Self(SpinLock::new(value))
     }
-}
-
-#[cfg(not(test))]
-fn current() -> &'static Preemption {
-    unsafe extern "Rust" {
-        fn trames_guest_preemption() -> &'static Preemption;
-    }
-    // SAFETY: the entry layer returns the resident scheduling word for
-    // this kernel stack, which cannot migrate across an active call.
-    unsafe { trames_guest_preemption() }
-}
-
-#[cfg(test)]
-fn current() -> &'static Preemption {
-    crate::thread_local! {
-        static CPU: &'static Preemption = alloc::boxed::Box::leak(alloc::boxed::Box::default());
-    }
-    CPU.with(|cpu| *cpu)
 }
 
 impl<T> Lock<T> for Gate<T> {
@@ -146,7 +128,6 @@ impl Interests {
 
 #[cfg(test)]
 mod tests {
-    extern crate std;
     use super::*;
     use crate::IoWake;
 

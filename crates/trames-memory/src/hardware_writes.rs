@@ -2,10 +2,10 @@
 use crate::{parallel::View, HardwareWriteFrame, MemoryError};
 use alloc::{collections::BTreeMap, sync::Arc, sync::Weak};
 use core::{ops::Range, sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed};
-use std::sync::OnceLock;
 use trames_execution::memory::dirty::DirtyPages;
 use trames_shared::collections::HashMap;
 use trames_shared::prelude::*;
+use trames_shared::Published;
 
 /// One entry per writing address space, shared by all writable aliases of
 /// these bytes. Only version observers and binding edits visit this list.
@@ -112,7 +112,7 @@ struct Batch {
     clock: Arc<Clock>,
     count: usize,
     previous: u64,
-    stamp: OnceLock<u64>,
+    stamp: Published<u64>,
     added: Vec<u64>,
 }
 impl Batch {
@@ -363,7 +363,7 @@ impl HardwareWrites {
             batch.clock.sequence.fetch_add(1, Relaxed);
         }
         if batch.count != 0 && self.tracked.is_none() {
-            let stamp = *batch.stamp.get_or_init(crate::new_backing_identity);
+            let stamp = *batch.stamp.get_or_publish(crate::new_backing_identity);
             let seen = memory.hardware_journal().stamp();
             if seen != stamp {
                 if seen != 0 && seen == batch.previous {

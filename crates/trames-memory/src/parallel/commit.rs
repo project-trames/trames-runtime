@@ -235,7 +235,7 @@ pub(super) fn prepare_frame(
         .flatten();
     Some(Frame {
         #[cfg(feature = "native-code")]
-        lazy_cpu: std::sync::OnceLock::new(),
+        lazy_cpu: trames_shared::Published::new(),
         base,
         root_frame,
         has_backing: page.backing.is_some(),
@@ -347,7 +347,7 @@ impl Memory {
         }
         self.parallel_users
             .idle
-            .get_or_init(Default::default)
+            .get_or_publish(Default::default)
             .subscribe(signal)
     }
     pub fn parallel_views_quiescent(&self) -> bool {

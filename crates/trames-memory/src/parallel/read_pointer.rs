@@ -155,7 +155,7 @@ impl View {
             // checked writer. Do not cache a negative result for that state.
             if frame.charge.resident() && !storage.unmaterialized_zero() {
                 // SAFETY: same private_access/epoch contract as interpreter_page;
-                // initialized Heap/Mapped/OnceLock bytes cannot relocate while
+                // initialized heap, mapped or published bytes cannot relocate while
                 // this View is live. Hardware transfers require quiescence.
                 if let Some(pointer) = unsafe { storage.private_raw_base(false) } {
                     entry.read_data = pointer as usize;

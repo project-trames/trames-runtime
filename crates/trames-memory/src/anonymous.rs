@@ -11,7 +11,7 @@ pub(super) type Demands = parking_lot::Mutex<BTreeMap<(u64, u64), alloc::sync::W
 impl MemoryReport {
     pub(super) fn demand(&self, address: u64, mapping: u64) -> MemoryError {
         let key = (address & !(PAGE_SIZE - 1), mapping);
-        let mut requests = self.0.demands.get_or_init(Default::default).lock();
+        let mut requests = self.0.demands.get_or_publish(Default::default).lock();
         if !self.alive() {
             return MemoryError::Unmapped(address);
         }

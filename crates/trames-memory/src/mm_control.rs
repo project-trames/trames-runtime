@@ -3,7 +3,8 @@
 //! The queue owns weak requests: cancellation cannot retain an mm or do work later.
 use crate::*;
 use alloc::{sync::Arc, sync::Weak};
-use std::{sync::Mutex, sync::OnceLock};
+use std::sync::Mutex;
+use trames_shared::Published;
 
 pub enum ControlError {
     Errno(u32),
@@ -20,7 +21,7 @@ pub struct MmControl {
     state: Mutex<State>,
     wait: Arc<PageWait>,
     release_on_retirement: bool,
-    deferred: OnceLock<Arc<PageWait>>,
+    deferred: Published<Arc<PageWait>>,
 }
 enum State {
     Queued(Action),
@@ -113,13 +114,13 @@ impl MemoryReport {
             state: Mutex::new(State::Queued(Box::new(action))),
             wait: Arc::default(),
             release_on_retirement,
-            deferred: OnceLock::new(),
+            deferred: Published::new(),
         });
         {
             let mut queue = self
                 .0
                 .controls
-                .get_or_init(Default::default)
+                .get_or_publish(Default::default)
                 .lock()
                 .unwrap();
             if !self.alive() {

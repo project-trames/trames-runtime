@@ -3,7 +3,8 @@
 //! a guest byte actor, a Memory Arc, a physical page, or an execution View.
 use super::*;
 use alloc::sync::Arc;
-use std::{sync::OnceLock, sync::RwLock};
+use std::sync::RwLock;
+use trames_shared::Published;
 
 /// Main ELF file ranges after applying its load bias.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -40,17 +41,17 @@ pub(super) struct Report {
     pub(super) process_reaped: core::sync::atomic::AtomicBool,
     image: RwLock<Option<ImageRanges>>,
     state: RwLock<Arc<Layout>>,
-    pub(super) smaps: OnceLock<smaps::Requests>,
-    pub(super) transfers: OnceLock<process_transfer::Transfers>,
-    pub(super) demands: OnceLock<crate::anonymous::Demands>,
-    pub(super) controls: OnceLock<mm_control::Controls>,
-    pub(super) userfaults: OnceLock<alloc::sync::Weak<userfault::Faults>>,
-    pub(super) reads: OnceLock<read_export::Reads>,
-    pub(super) reclaims: OnceLock<cgroup_memory::reclaim::Requests>,
+    pub(super) smaps: Published<smaps::Requests>,
+    pub(super) transfers: Published<process_transfer::Transfers>,
+    pub(super) demands: Published<crate::anonymous::Demands>,
+    pub(super) controls: Published<mm_control::Controls>,
+    pub(super) userfaults: Published<alloc::sync::Weak<userfault::Faults>>,
+    pub(super) reads: Published<read_export::Reads>,
+    pub(super) reclaims: Published<cgroup_memory::reclaim::Requests>,
     pub(super) read_waker: RwLock<Option<read_export::ReadWaker>>,
 }
 #[derive(Default)]
-pub(super) struct ReportOwner(pub(super) OnceLock<alloc::sync::Weak<Report>>);
+pub(super) struct ReportOwner(pub(super) Published<alloc::sync::Weak<Report>>);
 impl Drop for ReportOwner {
     fn drop(&mut self) {
         if let Some(report) = self.0.get().and_then(alloc::sync::Weak::upgrade) {
@@ -197,17 +198,17 @@ impl Memory {
                 process_reaped: core::sync::atomic::AtomicBool::new(false),
                 image: RwLock::new(self.image_ranges),
                 state: RwLock::new(layout),
-                smaps: OnceLock::new(),
-                transfers: OnceLock::new(),
-                demands: OnceLock::new(),
-                controls: OnceLock::new(),
-                userfaults: OnceLock::new(),
-                reads: OnceLock::new(),
-                reclaims: OnceLock::new(),
+                smaps: Published::new(),
+                transfers: Published::new(),
+                demands: Published::new(),
+                controls: Published::new(),
+                userfaults: Published::new(),
+                reads: Published::new(),
+                reclaims: Published::new(),
                 read_waker: RwLock::new(None),
             }))
         };
-        owner.0.get_or_init(|| Arc::downgrade(&report.0));
+        owner.0.get_or_publish(|| Arc::downgrade(&report.0));
         self.account.bind_reclaimer(&report.0);
         *cache = Some((self.layout_revision, report.clone(), owner));
         report

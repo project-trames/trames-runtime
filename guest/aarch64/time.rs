@@ -2,68 +2,37 @@
 //! One virtual counter epoch per VM. Checkpoint restore keeps both
 //! epochs and the absolute counter values used by CNTV_CVAL_EL0.
 use super::{irq, memory, schedule};
-use core::{
-    arch::asm,
-    convert::Infallible,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
-    time::Duration,
-};
+use core::{arch::asm, convert::Infallible, time::Duration};
 use trames_kernel::{
     clock::sleep::{Clock, Sleep},
     futex::Timeout,
     user_access::Failure,
 };
 
-const SECOND: u64 = 1_000_000_000;
-static START: AtomicU64 = AtomicU64::new(0);
-static HZ: AtomicU64 = AtomicU64::new(0);
+use super::counter::epoch;
+pub(super) use super::irq::ticks as counter;
 
 pub fn init() {
     let hz: u64;
     // SAFETY: the boot CPU initializes the epoch before publishing EL0 tasks.
     unsafe { asm!("mrs {}, cntfrq_el0", out(reg) hz, options(nostack)) }
     assert!((1..=u32::MAX as u64).contains(&hz));
-    HZ.store(hz, Relaxed);
-    START.store(irq::ticks(), Relaxed);
-}
-
-fn elapsed(now: u64) -> u64 {
-    counter_ns(now - START.load(Relaxed))
+    // SAFETY: immutable supervisor-only boot record.
+    let wall = unsafe { (0x11f040 as *const u64).read() };
+    super::counter::init(hz, counter(), wall);
 }
 
 pub(crate) fn counter_ns(delta: u64) -> u64 {
-    let hz = HZ.load(Relaxed);
-    delta / hz * SECOND + (delta % hz) * SECOND / hz
+    epoch().counter_ns(delta)
 }
 
-fn realtime(now: u64) -> Duration {
-    // SAFETY: immutable supervisor-only boot record. The initial wall
-    // sample remains unchanged when the runner restores the image.
-    let wall = unsafe { (0x11f040 as *const u64).read() };
-    Duration::from_nanos(wall.saturating_add(elapsed(now)))
-}
-
-// Return the clock and hardware counter from one sample. Absolute wall
-// timers track the boot wall epoch, including already elapsed periods.
 pub fn sample(clock: u32) -> (Duration, u64) {
-    let now = irq::ticks();
-    let value = match clock {
-        0 | 8 => realtime(now),
-        _ => Duration::from_nanos(elapsed(now)),
-    };
-    (value, now)
+    let now = counter();
+    (epoch().sample(now, matches!(clock, 0 | 8)), now)
 }
 
 pub fn after(now: u64, delay: Duration) -> u64 {
-    let hz = HZ.load(Relaxed);
-    let fraction = (u64::from(delay.subsec_nanos()) * hz).div_ceil(SECOND);
-    now.saturating_add(delay.as_secs().saturating_mul(hz))
-        .saturating_add(fraction)
-}
-
-#[unsafe(no_mangle)]
-pub fn trames_guest_clock(wall: bool) -> Duration {
-    sample(if wall { 0 } else { 1 }).0
+    epoch().checked_after(now, delay).unwrap_or(u64::MAX)
 }
 
 pub fn monotonic() -> Duration {
@@ -86,21 +55,13 @@ pub fn deadline(timeout: Timeout) -> Result<u64, u32> {
         return Err(38);
     }
     let now = irq::ticks();
-    let hz = HZ.load(Relaxed);
+    let clock = epoch();
     timeout.resolve(
-        || START.load(Relaxed),
+        || clock.origin(),
         || now,
-        || Ok(realtime(now)),
-        |origin, delay| {
-            // Round up. Zero is reserved for a disabled source.
-            let partial = (u64::from(delay.subsec_nanos()) * hz).div_ceil(SECOND);
-            Some(
-                origin
-                    .checked_add(delay.as_secs().checked_mul(hz)?)?
-                    .checked_add(partial)?
-                    .max(1),
-            )
-        },
+        || Ok(clock.sample(now, true)),
+        // Zero is reserved for a disabled source.
+        |origin, delay| clock.checked_after(origin, delay).map(|at| at.max(1)),
     )
 }
 
@@ -136,7 +97,7 @@ fn cpu_clock(id: u32, resolution: bool) -> Result<Duration, u32> {
 pub fn get(number: u32, clock: u32, address: u64) -> Result<u64, u32> {
     let value = if matches!(clock, 0 | 1 | 7) {
         if number == 114 {
-            Duration::from_nanos(SECOND.div_ceil(HZ.load(Relaxed)))
+            epoch().resolution()
         } else {
             sample(clock).0
         }
@@ -177,7 +138,7 @@ pub fn sleep(number: u32, args: [u64; 6]) -> Result<Option<u64>, u32> {
 
 pub fn timeofday(tv: u64, zone: u64) -> Result<u64, u32> {
     if tv != 0 {
-        let now = realtime(irq::ticks());
+        let now = epoch().sample(counter(), true);
         let mut out = [0; 16];
         out[..8].copy_from_slice(&now.as_secs().to_le_bytes());
         out[8..].copy_from_slice(&u64::from(now.subsec_micros()).to_le_bytes());

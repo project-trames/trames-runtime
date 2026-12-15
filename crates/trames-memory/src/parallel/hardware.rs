@@ -467,7 +467,7 @@ impl View {
                     .bytes
                     .mutable()
                     .filter(|p| !p.has_external_revision())
-                    .map(|p| p.hardware_writers.get_or_init(Default::default).clone())
+                    .map(|p| p.hardware_writers.get_or_publish(Default::default).clone())
             } else {
                 None
             },
@@ -821,7 +821,7 @@ impl View {
         let page = if let Some(page) = frame.bytes.mutable() {
             page
         } else {
-            frame.bytes.hardware_constant.get_or_init(|| {
+            frame.bytes.hardware_constant.get_or_publish(|| {
                 Arc::new(SharedPage::new(
                     frame.bytes.constant.as_ref().expect("constant frame")[..]
                         .try_into()

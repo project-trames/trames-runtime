@@ -2,6 +2,8 @@
 //! Timer policy over elapsed time supplied by the clock owner. CPU and wall
 //! clocks must not drift when several periods expire before delivery.
 use core::time::Duration;
+mod counter;
+pub use counter::CounterEpoch;
 pub mod deadline;
 pub mod sleep;
 

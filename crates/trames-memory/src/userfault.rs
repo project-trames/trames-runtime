@@ -61,7 +61,7 @@ struct Event {
     write: bool,
     id: u64,
     resolved: AtomicBool,
-    wait: std::sync::OnceLock<Weak<PageWait>>,
+    wait: trames_shared::Published<Weak<PageWait>>,
     changed: Arc<trames_shared::Readiness>,
     allocation: CgroupMemoryContext,
 }
@@ -583,7 +583,10 @@ impl Memory {
         let faults = self.userfaults.get_or_insert_with(Arc::default).clone();
         self.parallel_cache = None;
         let report = self.memory_report();
-        report.0.userfaults.get_or_init(|| Arc::downgrade(&faults));
+        report
+            .0
+            .userfaults
+            .get_or_publish(|| Arc::downgrade(&faults));
         Arc::new(UserfaultFile {
             id: new_backing_identity(),
             report,

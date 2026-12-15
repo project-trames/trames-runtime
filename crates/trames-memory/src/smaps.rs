@@ -3,8 +3,9 @@
 //! never an execution view, a guest page, or a second reference to a COW owner.
 use super::*;
 use alloc::sync::Weak;
-use std::{sync::Mutex, sync::OnceLock};
+use std::sync::Mutex;
 use trames_shared::io::Write;
+use trames_shared::Published;
 use trames_shared::{IoSignal, IoSubscription, Readiness};
 
 #[derive(Default)]
@@ -204,7 +205,7 @@ pub type SmapsResult = Result<Arc<[u8]>, MemoryError>;
 pub struct SmapsRead {
     rollup: bool,
     root: Option<MappingRoot>,
-    body: OnceLock<SmapsResult>,
+    body: Published<SmapsResult>,
     event: Arc<Readiness>,
 }
 impl SmapsRead {
@@ -227,7 +228,12 @@ impl MemoryReport {
             body: Default::default(),
             event: Default::default(),
         });
-        let mut requests = self.0.smaps.get_or_init(Default::default).lock().unwrap();
+        let mut requests = self
+            .0
+            .smaps
+            .get_or_publish(Default::default)
+            .lock()
+            .unwrap();
         if self.alive() {
             requests.retain(|w| w.strong_count() != 0);
             requests.push(Arc::downgrade(&r));
@@ -291,7 +297,7 @@ mod tests {
     fn smaps_wakeup_can_queue_rollup_without_a_vm_checkpoint() {
         // Deliver the next request exactly between publishing the sample
         // and deciding whether this mm needs its execution views returned.
-        struct Next(MemoryReport, OnceLock<Arc<SmapsRead>>);
+        struct Next(MemoryReport, Published<Arc<SmapsRead>>);
         impl trames_shared::IoWake for Next {
             fn wake_io(&self, _: &Arc<IoSignal>) {
                 assert!(self.1.set(self.0.request_smaps(true)).is_ok());
@@ -304,7 +310,7 @@ mod tests {
         report.bind_read_waker(Arc::new(move |_| tx.send(()).unwrap()));
         let first = report.request_smaps(false);
         rx.try_recv().unwrap();
-        let next = Arc::new(Next(report.clone(), OnceLock::new()));
+        let next = Arc::new(Next(report.clone(), Published::new()));
         let wake: Arc<dyn trames_shared::IoWake> = next.clone();
         let signal = IoSignal::new(1, Arc::downgrade(&wake));
         let _subscription = first.subscribe(&signal);

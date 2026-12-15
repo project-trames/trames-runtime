@@ -10,7 +10,7 @@ use trames_execution::memory::residency::{Admission, AtomicResidency, Residency}
 pub(super) struct Budget {
     pub(super) used: AtomicUsize,
     pub(super) limit: AtomicUsize,
-    pub(super) pressure: std::sync::OnceLock<Arc<MemoryPressure>>,
+    pub(super) pressure: trames_shared::Published<Arc<MemoryPressure>>,
 }
 
 impl Budget {
@@ -53,7 +53,7 @@ pub(super) struct Account {
     local: Arc<Budget>,
     peak: AtomicUsize,
     pub(super) total: Option<Arc<Budget>>,
-    native: std::sync::OnceLock<NativeRanges>,
+    native: trames_shared::Published<NativeRanges>,
     cow_epoch: AtomicU64,
     cgroup_controlled: AtomicBool,
     userfault_controlled: AtomicBool,
@@ -168,7 +168,7 @@ impl Account {
         range: &Arc<dyn crate::HardwareRange>,
     ) -> Arc<crate::cgroup_memory::NativeCharge> {
         let charge = crate::cgroup_memory::NativeCharge::new(range);
-        let native = self.native.get_or_init(Default::default);
+        let native = self.native.get_or_publish(Default::default);
         native.live_bytes.fetch_add(range.len(), Ordering::Relaxed);
         native
             .changed_bytes

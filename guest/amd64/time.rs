@@ -1,24 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One TSC epoch for this boot. Clock conversion and timeouts stay in Guest.
 use super::{schedule, user, Frame};
-use core::{
-    arch::asm,
-    cell::RefCell,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
-    time::Duration,
-};
+use core::{arch::asm, cell::RefCell};
 use trames_kernel::{
     clock::sleep::{Clock, Sleep},
     futex::Timeout,
     user_access::Failure,
 };
 
-const SECOND: u64 = 1_000_000_000;
-static START: AtomicU64 = AtomicU64::new(0);
-static HZ: AtomicU64 = AtomicU64::new(0);
-static WALL: AtomicU64 = AtomicU64::new(0);
+use super::counter::epoch;
 
-fn counter() -> u64 {
+pub(super) fn counter() -> u64 {
     let (lo, hi): (u32, u32);
     // SAFETY: both CPUs share an invariant TSC for this run. Order the
     // sample after preceding work, including timespec import.
@@ -37,32 +29,14 @@ pub fn init() {
             (0x11f040 as *const u64).read(),
         )
     };
-    if hz == 0 || hz > u64::MAX / SECOND || wall == 0 {
+    if wall == 0 {
         super::finish(0xbadc);
     }
-    HZ.store(hz, Relaxed);
-    WALL.store(wall, Relaxed);
-    START.store(counter(), Relaxed);
+    super::counter::init(hz, counter(), wall);
 }
 
 pub fn now() -> u64 {
-    let delta = counter().wrapping_sub(START.load(Relaxed));
-    let hz = HZ.load(Relaxed);
-    delta / hz * SECOND + (delta % hz) * SECOND / hz
-}
-
-fn realtime(elapsed: u64) -> Duration {
-    Duration::from_nanos(WALL.load(Relaxed).saturating_add(elapsed))
-}
-
-#[unsafe(no_mangle)]
-pub fn trames_guest_clock(wall: bool) -> Duration {
-    let elapsed = now();
-    if wall {
-        realtime(elapsed)
-    } else {
-        Duration::from_nanos(elapsed)
-    }
+    epoch().elapsed_ns(counter())
 }
 
 pub fn deadline(timeout: Timeout) -> Result<u64, u32> {
@@ -70,7 +44,7 @@ pub fn deadline(timeout: Timeout) -> Result<u64, u32> {
     timeout.resolve(
         || 0,
         || at,
-        || Ok(realtime(at)),
+        || Ok(epoch().realtime(at)),
         |origin, delay| origin.checked_add(delay.as_nanos().try_into().ok()?),
     )
 }

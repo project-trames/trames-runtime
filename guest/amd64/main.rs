@@ -37,6 +37,8 @@ mod image;
 mod quantum;
 mod schedule;
 mod smp;
+#[path = "../common/counter.rs"]
+mod counter;
 mod time;
 mod user;
 #[path = "../common/window.rs"]
