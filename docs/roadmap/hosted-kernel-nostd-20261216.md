@@ -89,6 +89,8 @@
 
 [第 319 批](../validation/common-kernel-hosted-network-state-20261216.md)统一网络对象发布、DNS 报文与分帧。完整网络库仍待迁移外部 I/O、通知和复杂锁。
 
+[第 320 批](../validation/common-kernel-hosted-task-copies-20261216.md)让内核两种部署直接依赖原内存库，共用任务参数、用户拷贝及缺页恢复。真实 Guest 地址空间与 VFS 仍待切换。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
