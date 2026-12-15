@@ -2,6 +2,8 @@
 
 2026-12-13 · 设计提案 · 实现基线 `adb2d8f3`
 
+**第 290 批后的实施顺序**按[现有 Hosted 内核 no_std 移植计划](hosted-kernel-nostd-20261216.md)执行。优先移植已验证的生产模块，暂停在 Guest 独立扩展 Linux 语义。第 4 节的单一状态所有权和第 9、10 节的验收要求继续适用。
+
 **首批进度**见 [M0 测量与 M1 内核抽取记录](../validation/common-kernel-20261213.md)。`9e7d5f2e` 的 Hosted 构建已复用任务身份、CPU 分配、定时器计算和 futex 完成状态。关闭默认特性可单独构建这部分 `no_std` 库。Guest 特权入口与内核 SIMD 对照仍在后续阶段。
 
 **第二批进度**见 [普通 futex 等待与硬件缺页](../validation/common-kernel-waits-pages-20261213.md)。`f10a857f` 统一了普通等待的参数、时间和比较规则。WHPX 与 KVM 的 4 KiB 缺页从同一个 Frame 取得存储和写记录，Windows Dev 已拆分共享页导入锁。页来源、页表更新和等待队列仍由 Hosted 路径持有。M0 的呈现时间线和 M2 的完整撤销验证尚未完成。
