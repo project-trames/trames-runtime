@@ -4,17 +4,29 @@ use super::*;
 use trames_kernel::files::uring::buffers::Allocation;
 use trames_kernel::files::uring::registration::{Authority, Registry};
 use trames_kernel::files::uring::resources::{Failure, Import, Source, Tables};
-use trames_memory::{CpuMemory, MemoryError};
+use trames_memory::{CpuMemory, MemoryError, PageFault};
 use trames_vfs::{DescriptorRing, UringFile, UringPin};
 
-pub(crate) type Pins = Vec<(u64, u64, Arc<UringPin>)>;
+#[derive(Default)]
+pub(crate) struct Pending {
+    journal: trames_kernel::files::uring::replay::Journal<UringFile, Arc<UringPin>>,
+    pub fault: Option<PageFault>,
+}
+impl Pending {
+    pub fn copy_out(&mut self, memory: &mut impl CpuMemory) -> Import<()> {
+        self.journal.copy_out(|at, bytes| {
+            memory
+                .write(at, bytes)
+                .map_err(|e| copy_error(&mut self.fault, e))
+        })
+    }
+}
 struct Original<'a, M, F> {
     memory: &'a mut M,
     ring: &'a Uring,
     capture: F,
     limit: u64,
-    pins: Option<&'a mut Pins>,
-    cursor: usize,
+    fault: &'a mut Option<PageFault>,
 }
 impl<M: CpuMemory, F: FnMut(u32) -> Option<Result<UringFile>>> Source for Original<'_, M, F> {
     type File = UringFile;
@@ -30,12 +42,6 @@ impl<M: CpuMemory, F: FnMut(u32) -> Option<Result<UringFile>>> Source for Origin
             .map_err(Into::into)
     }
     fn pin(&mut self, base: u64, len: u64) -> Import<Arc<UringPin>> {
-        let i = self.cursor;
-        self.cursor += 1;
-        if let Some((addr, size, pin)) = self.pins.as_ref().and_then(|p| p.get(i)) {
-            debug_assert_eq!((*addr, *size), (base, len));
-            return Ok(pin.clone());
-        }
         self.memory
             .check_user_range(base, len as usize)
             .map_err(|_| Errno(14))?;
@@ -43,7 +49,12 @@ impl<M: CpuMemory, F: FnMut(u32) -> Option<Result<UringFile>>> Source for Origin
         let pin = self.ring.pin(base, len, self.limit, || {
             match self.memory.pin_buffer_rw(base, len as usize) {
                 Some(Ok(pin)) => Ok(pin),
-                Some(Err(MemoryError::Pending(_))) | None => {
+                Some(Err(MemoryError::Pending(fault))) => {
+                    *self.fault = Some(fault);
+                    retry = true;
+                    Err(Errno(14))
+                }
+                None => {
                     retry = true;
                     Err(Errno(14))
                 }
@@ -55,27 +66,30 @@ impl<M: CpuMemory, F: FnMut(u32) -> Option<Result<UringFile>>> Source for Origin
         if retry {
             return Err(Failure::Retry);
         }
-        let pin = pin?;
-        if let Some(pins) = &mut self.pins {
-            pins.push((base, len, pin.clone()));
-        }
-        Ok(pin)
+        Ok(pin?)
     }
 }
 
-fn copy_error(e: MemoryError) -> Failure {
+pub(crate) fn copy_error(wait: &mut Option<PageFault>, e: MemoryError) -> Failure {
     match e {
-        MemoryError::Pending(_) => Failure::Retry,
+        MemoryError::Pending(fault) => {
+            *wait = Some(fault);
+            Failure::Retry
+        }
         _ => Failure::Error(Errno(14)),
     }
 }
 impl<M: CpuMemory, F: FnMut(u32) -> Option<Result<UringFile>>> Authority for Original<'_, M, F> {
     type Descriptors = DescriptorRing;
     fn read_bytes(&mut self, address: u64, bytes: &mut [u8]) -> Import<()> {
-        self.memory.read(address, bytes).map_err(copy_error)
+        self.memory
+            .read(address, bytes)
+            .map_err(|e| copy_error(self.fault, e))
     }
     fn write_bytes(&mut self, address: u64, bytes: &[u8]) -> Import<()> {
-        self.memory.write(address, bytes).map_err(copy_error)
+        self.memory
+            .write(address, bytes)
+            .map_err(|e| copy_error(self.fault, e))
     }
     fn is_event_file(&self, file: &UringFile) -> bool {
         file.is_eventfd()
@@ -98,7 +112,7 @@ pub(crate) fn register(
     a: [u64; 6],
     nofile: u32,
     locked: u64,
-    pins: Option<&mut Pins>,
+    pending: Option<&mut Pending>,
     memory: &mut impl CpuMemory,
     mut accept: impl FnMut(u32) -> Option<Result<UringFile>>,
 ) -> Option<Result<u64>> {
@@ -117,13 +131,17 @@ pub(crate) fn register(
         accepted_originals.push(file);
         Some(bound)
     };
+    let mut direct_fault = None;
+    let (journal, fault) = match pending {
+        Some(p) => (Some(&mut p.journal), &mut p.fault),
+        None => (None, &mut direct_fault),
+    };
     let mut source = Original {
         ring,
         memory,
         capture: &mut capture,
         limit: locked,
-        pins,
-        cursor: 0,
+        fault,
     };
     let mut state = ring.state.lock().unwrap();
     let before = state.queue.overflow.len();
@@ -135,7 +153,7 @@ pub(crate) fn register(
         eventfd,
         ..
     } = &mut *state;
-    let (value, retirement) = Registry {
+    let mut registry = Registry {
         tables: Tables {
             files,
             buffers,
@@ -143,8 +161,11 @@ pub(crate) fn register(
         },
         provided,
         eventfd,
-    }
-    .register(a, nofile, owner, &mut source);
+    };
+    let (value, retirement) = match journal {
+        Some(log) => log.register(registry, a, nofile, owner, &mut source),
+        None => registry.register(a, nofile, owner, &mut source),
+    };
     let tags = state.queue.overflow.len() != before;
     let event = if tags {
         let n = ring.flush(&mut state).unwrap_or(0);

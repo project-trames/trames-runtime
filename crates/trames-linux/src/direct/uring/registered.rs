@@ -3,26 +3,23 @@
 //! control retains that task's table, not a lookup by a reusable TID.
 use super::*;
 use std::sync::Mutex;
-use trames_kernel::files::uring::registered::{
-    operation, registered_target, CloneBuffers, RingFiles, Update, ENTER_REGISTERED,
+use trames_kernel::files::uring::registered::{indexed, CloneBuffers, RingFiles, TaskFiles};
+use trames_kernel::files::uring::{
+    control,
+    resources::{Failure, Import},
 };
-use trames_memory::{MemoryError, PageFault};
+use trames_memory::PageFault;
 use trames_vfs::{SharedFd, SharedFiles};
 
 type Slots = Arc<Mutex<RingFiles<SharedFd>>>;
 #[derive(Default)]
-pub(super) struct Tasks(Mutex<BTreeMap<u32, Slots>>);
+pub(super) struct Tasks(Mutex<TaskFiles<u32, Slots>>);
 impl Tasks {
     fn slots(&self, task: u32, create: bool) -> Option<Slots> {
-        let mut tasks = self.0.lock().unwrap();
-        if create {
-            Some(tasks.entry(task).or_default().clone())
-        } else {
-            tasks.get(&task).cloned()
-        }
+        self.0.lock().unwrap().slots(task, create)
     }
     pub(super) fn forget(&self, task: u32) {
-        let old = self.0.lock().unwrap().remove(&task);
+        let old = self.0.lock().unwrap().forget(task);
         drop(old);
     }
 }
@@ -55,12 +52,7 @@ impl UringSnapshot {
     }
     pub(super) fn resolve(&self, args: [u64; 6], register: bool) -> Result<Arc<Uring>> {
         let index = args[0] as u32;
-        let registered = if register {
-            registered_target(index, args[1])?
-        } else {
-            args[3] as u32 & ENTER_REGISTERED != 0
-        };
-        if registered {
+        if indexed(args, register)? {
             return self.actor().registered_ring(self.task, index);
         }
         if let Some(files) = &self.membership {
@@ -70,112 +62,68 @@ impl UringSnapshot {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct Control {
     slots: Option<Slots>,
-    done: u32,
-    pending: Option<(u32, SharedFd)>,
-    input: file_input::Bytes,
-    output: crate::copy_replay::Replay,
-}
-enum Stop {
-    Error(Errno),
-    Fault(PageFault),
-}
-impl From<Errno> for Stop {
-    fn from(e: Errno) -> Self {
-        Self::Error(e)
-    }
-}
-impl From<MemoryError> for Stop {
-    fn from(e: MemoryError) -> Self {
-        match e {
-            MemoryError::Pending(fault) => Self::Fault(fault),
-            _ => Self::Error(Errno(14)),
-        }
-    }
+    request: control::Control<SharedFd>,
 }
 impl Control {
     pub(crate) fn new(actor: &UringActor, task: u32, args: [u64; 6]) -> Option<Self> {
-        let op = operation(args[1]);
-        if !matches!(op, 20 | 21 | 30) {
-            return None;
-        }
-        let create = op == 20 && Update::count(args[3] as u32).is_ok();
+        let request = control::Control::new(args)?;
         Some(Self {
-            slots: actor.registered.slots(task, create),
-            ..Default::default()
+            slots: actor.registered.slots(task, request.creates_table()),
+            request,
         })
     }
     pub(crate) fn progress(
         &mut self,
         ring: &Arc<Uring>,
         files: &SharedFiles,
-        args: [u64; 6],
         memory: &mut impl CpuMemory,
     ) -> std::result::Result<Result<u64>, PageFault> {
-        match self.run(ring, files, args, memory) {
+        let mut access = Access {
+            ring,
+            files,
+            memory,
+            slots: self.slots.as_ref(),
+            fault: None,
+        };
+        match self.request.progress(&mut access) {
             Ok(n) => Ok(Ok(n)),
-            Err(Stop::Fault(fault)) => Err(fault),
-            Err(Stop::Error(e)) if self.done == 0 => Ok(Err(e)),
-            Err(Stop::Error(_)) => Ok(Ok(u64::from(self.done))),
+            Err(Failure::Error(e)) => Ok(Err(e)),
+            Err(Failure::Retry) => Err(access.fault.expect("ring control waits on user memory")),
         }
     }
-    fn run(
-        &mut self,
-        ring: &Arc<Uring>,
-        files: &SharedFiles,
-        args: [u64; 6],
-        memory: &mut impl CpuMemory,
-    ) -> std::result::Result<u64, Stop> {
-        let (op, arg, n) = (operation(args[1]), args[2], args[3] as u32);
-        if op == 30 {
-            if n != 1 || arg == 0 {
-                return Err(Errno(22).into());
-            }
-            let bytes = file_input::Reader::new(memory, &self.input).read_array::<32>(arg)?;
-            let spec = CloneBuffers::decode(&bytes, ring.state.lock().unwrap().buffers.is_some())?;
-            let src = if spec.registered {
-                lookup(self.slots.as_ref(), spec.source)?
-            } else {
-                files.ring_binding(spec.source)?.uring().ok_or(Errno(95))?
-            };
-            return Ok(ring.clone_buffers(&src, &spec)?);
-        }
-        let count = Update::count(n)?;
-        let Some(slots) = &self.slots else {
-            return Ok(0);
-        };
-        while self.done < count {
-            if self.pending.is_none() {
-                let at = arg
-                    .checked_add(16 * u64::from(self.done))
-                    .ok_or(Errno(14))?;
-                let mut bytes =
-                    file_input::Reader::new(memory, &self.input).read_array::<16>(at)?;
-                let update = Update::decode(&bytes, op == 21)?;
-                if op == 21 {
-                    let removed = slots.lock().unwrap().remove(update.index);
-                    drop(removed);
-                } else {
-                    let file = files.ring_binding(update.fd)?;
-                    let index = slots.lock().unwrap().vacancy(update.index)?;
-                    bytes[..4].copy_from_slice(&index.to_le_bytes());
-                    self.output.capture(at, &bytes);
-                    self.pending = Some((index, file));
-                }
-            }
-            // Only this task can execute a control on this table. Delay publication
-            // until copyout succeeds so a fault or cancellation rolls back one slot.
-            if self.pending.is_some() {
-                self.output.progress(memory)?;
-                let (index, file) = self.pending.take().unwrap();
-                slots.lock().unwrap().install(index, file);
-                self.output = Default::default();
-            }
-            self.input.clear();
-            self.done += 1;
-        }
-        Ok(u64::from(self.done))
+}
+struct Access<'a, M> {
+    ring: &'a Arc<Uring>,
+    files: &'a SharedFiles,
+    memory: &'a mut M,
+    slots: Option<&'a Slots>,
+    fault: Option<PageFault>,
+}
+impl<M: CpuMemory> control::Access for Access<'_, M> {
+    type File = SharedFd;
+    fn read(&mut self, at: u64, b: &mut [u8]) -> Import<()> {
+        self.memory
+            .read(at, b)
+            .map_err(|e| crate::uring::resources::copy_error(&mut self.fault, e))
+    }
+    fn write(&mut self, at: u64, b: &[u8]) -> Import<()> {
+        self.memory
+            .write(at, b)
+            .map_err(|e| crate::uring::resources::copy_error(&mut self.fault, e))
+    }
+    fn slots<R>(&self, f: impl FnOnce(&mut RingFiles<SharedFd>) -> R) -> Option<R> {
+        Some(f(&mut self.slots?.lock().unwrap()))
+    }
+    fn binding(&self, fd: u32) -> Result<SharedFd> {
+        self.files.ring_binding(fd)
+    }
+    fn occupied(&self) -> bool {
+        self.ring.state.lock().unwrap().buffers.is_some()
+    }
+    fn clone_buffers(&self, file: &SharedFd, spec: &CloneBuffers) -> Result<u64> {
+        self.ring
+            .clone_buffers(&file.uring().ok_or(Errno(95))?, spec)
     }
 }

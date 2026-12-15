@@ -58,7 +58,10 @@ pub(crate) struct PinnedPages {
     mapped: Option<Rc<shmem::Object>>,
     _charge: Option<Charge>,
 }
-impl PinnedPages {
+/// A partially imported vector is private to its issuing operation. A
+/// storage wait retains its charge and the physical prefix across remap.
+pub(crate) struct PinBuilder(PinnedPages);
+impl PinBuilder {
     pub(crate) fn new(base: u64, len: u64, charge: Option<Charge>) -> Result<Self, u32> {
         let start = base & !(PAGE_SIZE - 1);
         let end = base.checked_add(len).ok_or(75u32)?;
@@ -66,17 +69,29 @@ impl PinnedPages {
         pages
             .try_reserve_exact((end - start).div_ceil(PAGE_SIZE) as usize)
             .map_err(|_| 12u32)?;
-        for va in (start..end).step_by(PAGE_SIZE as usize) {
-            pages.push(Page::acquire(va)?);
-        }
-        Ok(Self {
+        Ok(Self(PinnedPages {
             base,
             len: len as usize,
             pages,
             mapped: None,
             _charge: charge,
-        })
+        }))
     }
+    pub(crate) fn next_page(&self) -> Option<u64> {
+        let p = &self.0;
+        let va = (p.base & !(PAGE_SIZE - 1)) + p.pages.len() as u64 * PAGE_SIZE;
+        (va < p.base + p.len as u64).then_some(va)
+    }
+    pub(crate) fn acquire(&mut self) -> Result<(), u32> {
+        self.0.pages.push(Page::acquire(self.next_page().unwrap())?);
+        Ok(())
+    }
+    pub(crate) fn finish(self) -> Rc<PinnedPages> {
+        assert!(self.next_page().is_none());
+        Rc::new(self.0)
+    }
+}
+impl PinnedPages {
     pub(crate) fn descriptors(len: u64, charge: Option<Charge>) -> Result<Self, u32> {
         let object = shmem::Object::new(len);
         let mut pages = Vec::new();

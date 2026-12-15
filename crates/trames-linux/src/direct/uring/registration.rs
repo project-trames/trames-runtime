@@ -6,10 +6,7 @@ pub struct Registration {
     ring: Arc<Uring>,
     args: [u64; 6],
     files: trames_vfs::SharedFiles,
-    bytes: file_input::Bytes,
-    accepted: Vec<(u32, Result<UringFile>)>,
-    pins: crate::uring::resources::Pins,
-    output: crate::copy_replay::Replay,
+    pending: crate::uring::resources::Pending,
     result: Option<Result<u64>>,
     resources: trames_vfs::CgroupResourceContext,
 }
@@ -26,10 +23,7 @@ impl Registration {
             ring,
             args,
             files,
-            bytes: Default::default(),
-            accepted: Vec::new(),
-            pins: Vec::new(),
-            output: Default::default(),
+            pending: Default::default(),
             result: None,
             resources,
         }
@@ -43,7 +37,7 @@ impl Registration {
     ) -> IoAttempt {
         let _resources = self.resources.enter();
         if let Some(control) = &mut self.control {
-            return match control.progress(&self.ring, &self.files, self.args, memory) {
+            return match control.progress(&self.ring, &self.files, memory) {
                 Ok(result) => {
                     source.urings.record_completed();
                     IoAttempt::Complete(result)
@@ -62,13 +56,6 @@ impl Registration {
             };
         }
         if self.result.is_none() {
-            let mut imported = file_input::RegistrationMemory {
-                memory,
-                bytes: &self.bytes,
-                outputs: &mut self.output,
-                fault: RefCell::default(),
-            };
-            let mut cursor = 0;
             let result = crate::uring::register(
                 &self.ring,
                 self.args,
@@ -77,22 +64,11 @@ impl Registration {
                     || self.ring.pin_limit(),
                     |factory| factory.memory_limits.locked(),
                 ),
-                Some(&mut self.pins),
-                &mut imported,
-                |fd| {
-                    let result = if let Some((original, result)) = self.accepted.get(cursor) {
-                        debug_assert_eq!(*original, fd, "successful imported FD fragment");
-                        result.clone()
-                    } else {
-                        let result = self.files.uring_file(fd);
-                        self.accepted.push((fd, result.clone()));
-                        result
-                    };
-                    cursor += 1;
-                    Some(result)
-                },
+                Some(&mut self.pending),
+                memory,
+                |fd| Some(self.files.uring_file(fd)),
             );
-            let fault = imported.fault.borrow_mut().take();
+            let fault = self.pending.fault.take();
             if let Some(fault) = fault {
                 let args = self.args;
                 return source.park_input(
@@ -114,9 +90,11 @@ impl Registration {
         }
         let mut result = self.result.unwrap();
         if result.is_ok() {
-            match self.output.progress(memory) {
+            use trames_kernel::files::uring::resources::Failure;
+            match self.pending.copy_out(memory) {
                 Ok(()) => {}
-                Err(trames_memory::MemoryError::Pending(fault)) => {
+                Err(Failure::Retry) => {
+                    let fault = self.pending.fault.take().expect("pending output page");
                     let args = self.args;
                     return source.park_input(
                         file_input::Accepted::Registration(self),
@@ -127,7 +105,7 @@ impl Registration {
                         target,
                     );
                 }
-                Err(_) => result = Err(Errno(14)),
+                Err(Failure::Error(e)) => result = Err(e),
             }
         }
         source.urings.record_completed();

@@ -3,12 +3,99 @@
 //! before handing the inherited ring, counter and descriptor pages to EL0.
 use super::*;
 use trames_kernel::files::uring::buffers::DescriptorMemory;
+use trames_kernel::files::Errno;
 
 impl Files {
+    fn fixture_register(&mut self, fd: u32, op: u64, arg: u64, n: u64) -> ResultCode {
+        let call = self.begin_registration([fd.into(), op, arg, n, 0, 0])?;
+        let Outcome::Ready(result) = self.drive(call) else {
+            panic!("resident fixture parked")
+        };
+        result
+    }
+    fn task_fixtures(&mut self, fd: u32, meta: u64, pins: &[Rc<memory::PinnedPages>]) {
+        use trames_kernel::files::uring::registered::USE_REGISTERED;
+        let indexed = u64::from(USE_REGISTERED);
+        let temp = self.create_ring(2, [0; 120], |_| Ok(())).unwrap() as u32;
+        let update = |at: u64, index: u32, fd: u32| {
+            memory::store(at, &u64::from(index).to_le_bytes()).unwrap();
+            memory::store(at + 8, &u64::from(fd).to_le_bytes()).unwrap();
+        };
+        // The second update can be read in full but cannot be written back.
+        let boundary = meta + 4096;
+        for i in 0..2 {
+            update(boundary - 24 + 16 * i, u32::MAX, fd);
+        }
+        memory::mapping(226, [boundary, 4096, 1, 0, 0, 0]).unwrap();
+        assert_eq!(self.fixture_register(fd, 20, boundary - 24, 2), Ok(1));
+        assert!(matches!(
+            self.ring_target([1, 0, 0, 16, 0, 0], false),
+            Err(Errno(9))
+        ));
+        memory::mapping(226, [boundary, 4096, 3, 0, 0, 0]).unwrap();
+        for i in 1..16 {
+            update(meta + 16 * (i - 1), u32::MAX, temp);
+        }
+        assert_eq!(self.fixture_register(fd, 20, meta, 15), Ok(15));
+        update(meta, u32::MAX, temp);
+        assert_eq!(self.fixture_register(fd, 20, meta, 1), Err(16));
+        self.close(temp).unwrap();
+        assert_eq!(self.event(19, [0, 0x800, 0, 0, 0, 0]), Ok(temp.into()));
+        assert_eq!(self.fixture_register(temp, 30, meta, 1), Err(95));
+
+        // Clone from index zero into the closed ring. Replacing an
+        // overlapping range must snapshot both pins before publication.
+        let spec = |fields: [u32; 5]| {
+            memory::store(meta, &[0; 32]).unwrap();
+            for (i, n) in fields.into_iter().enumerate() {
+                memory::store(meta + 4 * i as u64, &n.to_le_bytes()).unwrap();
+            }
+        };
+        spec([0, 1, 0, 0, 0]);
+        assert_eq!(self.fixture_register(15, indexed | 30, meta, 1), Ok(0));
+        assert_eq!(self.fixture_register(15, indexed | 30, meta, 1), Err(16));
+        spec([1, 3, 0, 1, 2]);
+        assert_eq!(self.fixture_register(15, indexed | 30, meta, 1), Ok(0));
+        let target = self.ring_target([1, 0, 0, 16, 0, 0], false).unwrap();
+        let Object::Ring(ring) = &target.object else {
+            unreachable!()
+        };
+        {
+            let state = ring.state.borrow();
+            let table = state.buffers.as_ref().unwrap();
+            for (i, src) in [0, 0, 1].into_iter().enumerate() {
+                assert!(Rc::ptr_eq(table.get(i).unwrap(), &pins[src]));
+            }
+        }
+        for i in 0..16 {
+            update(meta + 16 * i, i as u32, 0);
+        }
+        assert_eq!(self.fixture_register(15, indexed | 21, meta, 16), Ok(16));
+        assert_eq!(self.fixture_register(15, indexed | 1, 0, 0), Err(9));
+        self.close(temp).unwrap();
+
+        // Model detachment while an accepted control still owns the
+        // indexed target. Neither the operation nor its table may survive.
+        let task = crate::schedule::slot();
+        update(meta, 0, fd);
+        let open = self.slot(fd).unwrap().open.clone();
+        let refs = Rc::strong_count(&open);
+        assert_eq!(self.fixture_register(fd, 20, meta, 1), Ok(1));
+        let pending = self
+            .begin_registration([0, indexed | 21, meta, 1, 0, 0])
+            .unwrap();
+        assert!(self.waiting[task].replace(pending).is_none());
+        self.forget_rings(task);
+        assert!(self.waiting[task].is_none());
+        assert_eq!(Rc::strong_count(&open), refs);
+        assert_eq!(self.fixture_register(0, indexed | 21, meta, 1), Err(22));
+        assert_eq!(self.fixture_register(fd, 21, 1, 1), Ok(0));
+    }
     pub(super) fn resource_fixtures(&mut self, fd: u32) {
         let event = self.event(19, [0, 0x800, 0, 0, 0, 0]).unwrap() as u32;
         assert_eq!(event, 12);
-        let Object::Ring(ring) = &self.slot(fd).unwrap().open.object else {
+        let open = self.slot(fd).unwrap().open.clone();
+        let Object::Ring(ring) = &open.object else {
             unreachable!()
         };
         let map = |at, len| {
@@ -25,21 +112,35 @@ impl Files {
             )
             .unwrap()
         };
-        let meta = map(0, 4096);
-        let register = |op, n| {
+        // Remap the first page between two acquisition steps. The lease
+        // must still read the old prefix and the newly admitted suffix.
+        {
+            let area = map(0, 8192);
+            memory::store(area + 4092, &[5; 8]).unwrap();
+            let mut pending = memory::PinBuilder::new(area + 4092, 8, None).unwrap();
+            pending.acquire().unwrap();
+            assert_eq!(pending.next_page(), Some(area + 4096));
+            memory::mapping(215, [area, 4096, 0, 0, 0, 0]).unwrap();
+            assert_eq!(map(area, 4096), area);
+            memory::store(area + 4092, &[9; 8]).unwrap();
+            pending.acquire().unwrap();
+            let mut observed = [0; 8];
+            pending.finish().read_into(0, &mut observed).unwrap();
+            assert_eq!(observed, [5, 5, 5, 5, 9, 9, 9, 9]);
+            memory::mapping(215, [area, 8192, 0, 0, 0, 0]).unwrap();
+        }
+        let meta = map(0, 8192);
+        let register = |this: &mut Files, op, n| {
             let arg = if n == 0 { 0 } else { meta };
-            assert!(matches!(
-                ring.register(self, [fd as u64, op, arg, n, 0, 0], 64 << 20),
-                Ok(0)
-            ));
+            assert_eq!(this.fixture_register(fd, op, arg, n), Ok(0));
         };
-        register(8, 256);
+        register(self, 8, 256);
         let mut probe = [0; 2];
         memory::read(meta, &mut probe).unwrap();
         assert_eq!(probe, [62, 63]);
         memory::store(meta, &event.to_le_bytes()).unwrap();
-        register(4, 1);
-        register(2, 1);
+        register(self, 4, 1);
+        register(self, 2, 1);
         let original = ring
             .state
             .borrow()
@@ -49,7 +150,7 @@ impl Files {
             .get(0)
             .unwrap()
             .clone();
-        register(3, 0);
+        register(self, 3, 0);
         assert!(Rc::ptr_eq(&original, &self.slot(event).unwrap().open));
 
         // One private range in each table format, plus a shared alias.
@@ -67,16 +168,11 @@ impl Files {
         let hole = map(0, 8192);
         memory::mapping(215, [hole + 4096, 4096, 0, 0, 0, 0]).unwrap();
         memory::store(meta + 32, &(hole + 4092).to_le_bytes()).unwrap();
-        assert!(matches!(
-            ring.register(self, [fd as u64, 0, meta, 3, 0, 0], 64 << 20),
-            Err(trames_kernel::files::uring::resources::Failure::Error(
-                trames_kernel::files::Errno(14)
-            ))
-        ));
+        assert_eq!(self.fixture_register(fd, 0, meta, 3), Err(14));
         assert!(ring.state.borrow().buffers.is_none());
         memory::mapping(215, [hole, 4096, 0, 0, 0, 0]).unwrap();
         memory::store(meta + 32, &shared.to_le_bytes()).unwrap();
-        register(0, 3);
+        register(self, 0, 3);
         let pins = ring
             .state
             .borrow()
@@ -86,7 +182,7 @@ impl Files {
             .values()
             .cloned()
             .collect::<alloc::vec::Vec<_>>();
-        register(1, 0);
+        self.task_fixtures(fd, meta, &pins);
         assert_eq!(pins.len(), 3);
         // A write lease must not break under a protect/restore or fork.
         for at in [low, high] {
@@ -94,6 +190,14 @@ impl Files {
         }
         memory::reserve_space(1, false).unwrap().commit();
         memory::fork(1);
+        memory::activate(1, 1);
+        let child = self.create_ring(2, [0; 120], |_| Ok(())).unwrap() as u32;
+        memory::store(meta, &[0; 32]).unwrap();
+        memory::store(meta, &fd.to_le_bytes()).unwrap();
+        assert_eq!(self.fixture_register(child, 30, meta, 1), Err(22));
+        self.close(child).unwrap();
+        memory::activate(0, 0);
+        register(self, 1, 0);
         for pin in &pins {
             pin.write(0, &[2; 8]).unwrap();
         }
@@ -133,20 +237,25 @@ impl Files {
         reg[12..14].copy_from_slice(&11u16.to_le_bytes());
         reg[14..16].copy_from_slice(&2u16.to_le_bytes());
         memory::store(meta, &reg).unwrap();
-        register(22, 1);
+        register(self, 22, 1);
         memory::mapping(215, [list, 4096, 0, 0, 0, 0]).unwrap();
-        let (old, buffer) = ring.state.borrow_mut().provided.select(11, 0).unwrap();
+        let (old, buffer) = ring
+            .state
+            .borrow_mut()
+            .provided
+            .select(11, memory::space_identity())
+            .unwrap();
         assert_eq!((buffer.address, buffer.length, buffer.id), (0x4321, 24, 3));
         reg.fill(0);
         reg[12..14].copy_from_slice(&11u16.to_le_bytes());
         memory::store(meta, &reg).unwrap();
-        register(23, 1);
+        register(self, 23, 1);
         assert!(ring.state.borrow().provided.retired(old));
         reg[8..12].copy_from_slice(&32768u32.to_le_bytes());
         reg[12..14].copy_from_slice(&11u16.to_le_bytes());
         reg[14..16].copy_from_slice(&3u16.to_le_bytes());
         memory::store(meta, &reg).unwrap();
-        register(22, 1);
+        register(self, 22, 1);
         {
             let mut state = ring.state.borrow_mut();
             let pool = &mut state.provided;
@@ -159,14 +268,14 @@ impl Files {
             descriptors.store(0, &0x1230u64.to_le_bytes());
             descriptors.store(8, &64u32.to_le_bytes());
             descriptors.store(12, &0x10007u32.to_le_bytes());
-            let (key, b) = pool.select(11, 0).unwrap();
+            let (key, b) = pool.select(11, memory::space_identity()).unwrap();
             assert_eq!(pool.commit(11, key, b, Ok(8)), (7 << 16) | 17);
             pool.release(key);
         }
         let mut status = [0u8; 40];
         status[..4].copy_from_slice(&11u32.to_le_bytes());
         memory::store(meta, &status).unwrap();
-        register(26, 1);
-        memory::mapping(215, [meta, 4096, 0, 0, 0, 0]).unwrap();
+        register(self, 26, 1);
+        memory::mapping(215, [meta, 8192, 0, 0, 0, 0]).unwrap();
     }
 }

@@ -174,7 +174,7 @@ impl Linux {
         };
         if let Some(mut call) = crate::direct::uring::registered::Control::new(actor, task, a) {
             return call
-                .progress(&ring, &self.vfs.shared_files(), a, memory)
+                .progress(&ring, &self.vfs.shared_files(), memory)
                 .unwrap_or(Err(Errno(14)));
         }
         register(

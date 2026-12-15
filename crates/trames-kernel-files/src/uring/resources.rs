@@ -30,6 +30,15 @@ pub struct Charge {
     pages: u64,
 }
 impl Account {
+    pub fn compatible(left: (u64, &Option<Arc<Self>>), right: (u64, &Option<Arc<Self>>)) -> bool {
+        left.0 == right.0
+            && match (left.1, right.1) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+
     pub fn charge(self: &Arc<Self>, base: u64, len: u64, limit: u64) -> Result<Charge> {
         let pages = (base & 4095)
             .checked_add(len)

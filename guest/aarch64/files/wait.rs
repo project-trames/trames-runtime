@@ -228,6 +228,7 @@ impl Files {
         }
         let progress = match &mut call {
             Call::Exec(_) | Call::Vectors { .. } | Call::Page { .. } => unreachable!(),
+            Call::Registration(reg) => reg.run(self),
             Call::Lock(request) => request.run(self, waiter),
             Call::FdInfo(read) => read.run(self),
             Call::PidSignal(send) => send.run(&self.root),
@@ -554,6 +555,7 @@ pub(super) enum Sink {
 }
 
 pub(super) enum Call {
+    Registration(Box<uring::Registration>),
     Fifo(pipe::Opening),
     Lock(locks::Request),
     Exec(Box<launch::Pending>),
@@ -589,6 +591,7 @@ pub(super) enum Call {
 impl Call {
     fn query_error(&self, error: u32) -> ResultCode {
         match self {
+            Call::Registration(reg) => reg.failure(error),
             Call::Unix(req) => req.query_error(error),
             _ => Err(error),
         }

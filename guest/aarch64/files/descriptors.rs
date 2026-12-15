@@ -125,6 +125,7 @@ impl Files {
         }
     }
     pub(super) fn close_exec(&mut self) {
+        self.forget_rings(slot());
         self.close_matching(0, u32::MAX, true);
     }
     pub(super) fn close_range(&mut self, first: u32, last: u32, flags: u32) -> Result<u64, u32> {
@@ -169,6 +170,7 @@ pub fn inherit(task: usize, tid: u32, group: usize) {
 pub fn leave(task: usize) {
     let mut owner = super::FILES.0.borrow_mut();
     let files = owner.as_mut().unwrap();
+    files.forget_rings(task);
     files.root.group_leave(task);
     let table = files.table.owner[task];
     if files.table.members[table] == 1 {

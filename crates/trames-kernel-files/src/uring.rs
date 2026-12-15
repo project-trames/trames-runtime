@@ -357,9 +357,13 @@ mod queue;
 pub use queue::{Cancel, Entry, Queue, UringRunning};
 
 pub mod buffers;
+pub mod control;
 pub mod direct;
 pub mod registered;
 pub mod registration;
+#[cfg(test)]
+mod registration_tests;
+pub mod replay;
 pub mod resources;
 #[cfg(test)]
 mod tests;

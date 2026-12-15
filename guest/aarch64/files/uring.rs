@@ -6,12 +6,14 @@ use alloc::{boxed::Box, sync::Arc};
 #[cfg(ring_probe)]
 mod fixture;
 mod registration;
+pub(super) use registration::{Registration, Tasks};
 use trames_kernel::files::uring::{Layout, Queue};
 
 pub(super) struct Ring {
     pub(super) pages: memory::RingPages,
     pub(super) notify: Rc<event::Notify>,
     state: RefCell<registration::State>,
+    space: u64,
     account: Option<Arc<trames_kernel::files::uring::resources::Account>>,
 }
 
@@ -44,6 +46,7 @@ impl Files {
                     pages,
                     notify: Default::default(),
                     state: Default::default(),
+                    space: memory::space_identity(),
                     account: (!process::has_cap(
                         trames_kernel::credentials::capabilities::IPC_LOCK,
                     ))
@@ -57,6 +60,7 @@ impl Files {
         match result {
             Ok(slot) => {
                 self.table.publish(ticket, [slot]);
+                self.ring_tasks.slots(crate::schedule::slot(), true);
                 Ok(fd as u64)
             }
             Err(error) => {

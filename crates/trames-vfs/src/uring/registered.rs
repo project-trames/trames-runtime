@@ -24,12 +24,10 @@ impl SharedFiles {
 }
 impl Uring {
     pub fn clone_buffers(self: &Arc<Self>, source: &Arc<Self>, spec: &CloneBuffers) -> Result<u64> {
-        let same_account = self.address_space == source.address_space
-            && match (&self.account, &source.account) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                _ => false,
-            };
+        let same_account = Account::compatible(
+            (self.address_space, &self.account),
+            (source.address_space, &source.account),
+        );
         // Paired transactions always lock in allocation order. No task slots,
         // user copies, FD membership or release callbacks under either lock.
         let (mut dst, src) = if Arc::ptr_eq(self, source) {
@@ -43,12 +41,13 @@ impl Uring {
             let src = source.state.lock().unwrap();
             (self.state.lock().unwrap(), Some(src))
         };
-        let input = src.as_ref().map_or(&dst.buffers, |s| &s.buffers);
-        let transfer = spec.prepare(input, &dst.buffers, same_account)?;
         let UringState { buffers, queue, .. } = &mut *dst;
-        let before = queue.overflow.len();
-        let retired = transfer.publish(buffers, queue);
-        let tags = queue.overflow.len() != before;
+        let (retired, tags) = spec.apply(
+            src.as_ref().map(|s| &s.buffers),
+            buffers,
+            queue,
+            same_account,
+        )?;
         drop(src);
         let event = if tags {
             let n = self.flush(&mut dst).unwrap_or(0);

@@ -160,6 +160,11 @@ pub(super) struct Map {
     pages: [Page; ENTRIES],
 }
 use super::sparse::metadata;
+/// Stable across task switches, renewed when a bank acquires another mm.
+pub(crate) fn space_identity() -> u64 {
+    with_map(|m| m.generation)
+}
+
 fn with_map<T>(f: impl FnOnce(&mut Map) -> T) -> T {
     // SAFETY: the dynamic profile is single-CPU with IRQ masked for the
     // entire operation. No callback can schedule, reenter or retain a

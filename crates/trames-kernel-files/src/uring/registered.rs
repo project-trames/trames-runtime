@@ -24,6 +24,31 @@ pub fn registered_target(fd: u32, raw: u64) -> Result<bool> {
     Ok(raw as u32 & USE_REGISTERED != 0)
 }
 
+pub fn indexed(args: [u64; 6], register: bool) -> Result<bool> {
+    if register {
+        registered_target(args[0] as u32, args[1])
+    } else {
+        Ok(args[3] as u32 & ENTER_REGISTERED != 0)
+    }
+}
+
+/// Task contexts are independent of the fd table. A parked operation keeps
+/// the original handle even if exec or exit detaches that task's context.
+#[derive(Default)]
+pub struct TaskFiles<K, S>(BTreeMap<K, S>);
+impl<K: Ord, S: Default + Clone> TaskFiles<K, S> {
+    pub fn slots(&mut self, key: K, create: bool) -> Option<S> {
+        if create {
+            Some(self.0.entry(key).or_default().clone())
+        } else {
+            self.0.get(&key).cloned()
+        }
+    }
+    pub fn forget(&mut self, key: K) -> Option<S> {
+        self.0.remove(&key)
+    }
+}
+
 /// io_uring_task::registered_rings, distinct from the shared files_struct.
 /// Even the same OFD can independently occupy multiple entries.
 pub struct RingFiles<T>([Option<T>; RING_FILES as usize]);
@@ -130,6 +155,21 @@ impl CloneBuffers {
             count: word(b, 16),
         })
     }
+    /// The caller holds both rings, or just the destination for a self
+    /// clone. Capture all references before publishing an overlapping range.
+    pub fn apply<T: Clone>(
+        &self,
+        src: Option<&Option<Table<T>>>,
+        dst: &mut Option<Table<T>>,
+        queue: &mut Queue,
+        same_account: bool,
+    ) -> Result<(Vec<T>, bool)> {
+        let transfer = self.prepare(src.unwrap_or(dst), dst, same_account)?;
+        let before = queue.overflow.len();
+        let retired = transfer.publish(dst, queue);
+        Ok((retired, queue.overflow.len() != before))
+    }
+
     /// Both rings are now held in stable order, or once for self-clone.
     /// Freeze the input before touching the destination, including holes and
     /// overlapping ranges. Only the pinned byte owner is shared, never tags.

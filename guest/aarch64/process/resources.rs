@@ -52,6 +52,9 @@ impl State {
 pub(super) fn copy(parent: &Limits) -> Limits {
     Rc::new(Policy::new(parent.snapshot()))
 }
+pub fn locked() -> u64 {
+    schedule::with_state(|s| s.limits.as_ref().map_or(0, |p| p.get(8).0))
+}
 pub fn nofile() -> u32 {
     schedule::with_state(|s| s.limits.as_ref().map_or_else(soft, |p| p.get(7).0) as u32)
 }
