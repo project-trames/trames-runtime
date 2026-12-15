@@ -117,6 +117,7 @@ impl Transfer {
         &mut self,
         root: &mut Root,
         keys: &process::keys::Registry,
+        pipes: &trames_kernel::files::pipe::quota::Limits,
         unix: &mut unix::Namespace,
     ) -> Step {
         let open = self.open.clone();
@@ -174,7 +175,7 @@ impl Transfer {
                 }
                 unix.emit_cpu(&buf[..n]).map(|_| n)
             } else if let Some(setting) = setting {
-                setting.write(keys, &buf[..n], pos)
+                setting.write(keys, pipes, &buf[..n], pos)
             } else if let Some(pid) = oom {
                 root.oom_write(pid, &buf[..n])
             } else {
@@ -196,7 +197,8 @@ impl Transfer {
             {
                 return Step::Ready(Ok(0));
             }
-            self.sysctl_reply.get_or_insert_with(|| setting.read(keys));
+            self.sysctl_reply
+                .get_or_insert_with(|| setting.read(keys, pipes));
         } else if let Some(device) = event {
             if pos == 0 || control.image.borrow().is_empty() {
                 *control.image.borrow_mut() = if device {
@@ -276,6 +278,7 @@ impl Transfer {
         &mut self,
         root: &mut Root,
         keys: &process::keys::Registry,
+        pipes: &trames_kernel::files::pipe::quota::Limits,
         unix: &mut unix::Namespace,
     ) -> Step {
         if self.buffers.remaining == 0 {
@@ -285,7 +288,7 @@ impl Transfer {
             return self.random(root);
         }
         if self.open.control.is_some() {
-            return self.control(root, keys, unix);
+            return self.control(root, keys, pipes, unix);
         }
         if self.write {
             if root.pending() && root.ram(self.id).is_none() {

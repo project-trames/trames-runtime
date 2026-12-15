@@ -150,7 +150,7 @@ impl DescriptorControl {
                 let pipe = open.shared.pipe.as_ref().ok_or(Errno(9))?;
                 let mut data = pipe.pipe.data.lock().unwrap();
                 if command == 1031 {
-                    data.resize(argument, || credentials.has_cap(capabilities::SYS_RESOURCE))?;
+                    data.resize(argument, pipe::privileges(credentials))?;
                 }
                 Ok(data.capacity() as u64)
             }

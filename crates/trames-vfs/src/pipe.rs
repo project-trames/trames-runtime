@@ -2,6 +2,11 @@
 //! Separate owner inode projection from the actual shared pipe endpoint.
 use super::*;
 use std::sync::atomic::AtomicBool;
+use trames_kernel_files::pipe::{quota::Privileges, PipeData};
+
+pub(super) fn privileges(caller: &Credentials) -> Privileges {
+    Privileges::from_caps(|cap| caller.has_cap(cap))
+}
 
 /// Stable pipe identity shared by inode aliases, including overlay copies.
 /// It owns no endpoint and contains no inode/namespace control references.
@@ -11,6 +16,19 @@ pub(super) struct Pipe {
     pub(super) data: Arc<PipeResource>,
 }
 impl Pipe {
+    pub(super) fn charged(
+        inode: u64,
+        ids: &descriptor_factory::OpenIds,
+        uid: u32,
+        caps: Privileges,
+    ) -> Result<Self> {
+        let user = ids.pipe_users.lock().unwrap().get(uid);
+        let data = PipeData::charged(user, caps)?;
+        Ok(Self {
+            inode,
+            data: Arc::new(PipeResource::with_data(data)),
+        })
+    }
     pub(super) fn new(inode: u64) -> Self {
         Self {
             inode,
@@ -34,20 +52,26 @@ pub struct PipeEndpoint {
 impl PipeEndpoint {
     fn open(data: Arc<PipeResource>, flags: u32, fifo: bool) -> Result<Arc<Self>> {
         let admission = data.lock().unwrap().open(flags, fifo)?;
+        Ok(Self::admitted(data, admission))
+    }
+    fn admitted(
+        data: Arc<PipeResource>,
+        admission: trames_kernel_files::pipe::Admission,
+    ) -> Arc<Self> {
         let trames_kernel_files::pipe::Admission {
             read,
             write,
             initial_write_epoch,
             waiting,
         } = admission;
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             data,
             read,
             write,
             initial_write_epoch,
             wait_epoch: waiting.unwrap_or(0),
             waiting: AtomicBool::new(waiting.is_some()),
-        }))
+        })
     }
     pub(super) fn anonymous(data: Arc<PipeResource>, read: bool, write: bool) -> Arc<Self> {
         let access = if read && write {
@@ -97,12 +121,22 @@ pub(super) struct PipeEnd {
     pub(super) metadata: Option<NodeRef>,
 }
 impl PipeEnd {
-    pub(super) fn open(pipe: &Pipe, flags: u32) -> Result<Option<Arc<Self>>> {
+    pub(super) fn open(pipe: &Pipe, flags: u32, vfs: &Vfs) -> Result<Option<Arc<Self>>> {
         if flags & O_PATH != 0 {
             return Ok(None);
         }
         let data = pipe.data.clone();
-        let endpoint = PipeEndpoint::open(data, flags, true)?;
+        let user = vfs
+            .next_open
+            .pipe_users
+            .lock()
+            .unwrap()
+            .get(vfs.credentials.uid);
+        let admission =
+            data.lock()
+                .unwrap()
+                .open_fifo(flags, user, privileges(&vfs.credentials))?;
+        let endpoint = PipeEndpoint::admitted(data, admission);
         // open checks direct I/O support after FIFO peer admission. A
         // blocking handshake completes this check in FifoOpen::finish.
         if flags & O_DIRECT != 0 && !endpoint.has_waiter() {
@@ -135,6 +169,142 @@ impl std::ops::Deref for PipeEnd {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn pipe_budget_survives_fork_alias_and_fixed_file_transfer() {
+        let mut root = Vfs::default();
+        root.set_runtime_info(1, RuntimeInfo::default());
+        let hard = root
+            .open_at(AT_FDCWD, b"/proc/sys/fs/pipe-user-pages-hard", 2, 0)
+            .unwrap();
+        let soft = root
+            .open_at(AT_FDCWD, b"/proc/sys/fs/pipe-user-pages-soft", 2, 0)
+            .unwrap();
+        let max = root
+            .open_at(AT_FDCWD, b"/proc/sys/fs/pipe-max-size", 2, 0)
+            .unwrap();
+        assert_eq!(root.pread(hard, 40, 0).unwrap(), b"0\n");
+        assert_eq!(root.pread(soft, 40, 0).unwrap(), b"16384\n");
+        assert_eq!(root.pwrite(max, b"32769", 0), Ok(5));
+        assert_eq!(root.pread(max, 40, 0).unwrap(), b"65536\n");
+        assert_eq!(root.pwrite(hard, b"16", 0), Ok(2));
+        let mut v = root.clone();
+        v.credentials = Credentials::user(1000, 1000);
+        assert_eq!(v.pwrite(soft, b"1", 0), Err(Errno(13)));
+        let [r, w] = v.pipe(0).unwrap();
+        let alias = v.dup(w, 0, false).unwrap();
+        let mut child = v.clone();
+        for fd in [r, w, alias] {
+            v.close(fd).unwrap();
+        }
+        assert_eq!(v.pipe(0), Err(Errno(23)));
+        child.credentials = Credentials::user(2000, 2000);
+        let [a, b] = child.pipe(0).unwrap();
+        let control = child.descriptor_control(alias).unwrap();
+        // The new caller already uses all of its own allowance.
+        assert_eq!(
+            control.short(alias, 1031, 4096, &child.credentials),
+            Ok(4096)
+        );
+        assert_eq!(
+            control.short(alias, 1031, 65536, &child.credentials),
+            Ok(65536)
+        );
+        drop(control);
+        for fd in [r, w, alias, a, b] {
+            child.close(fd).unwrap();
+        }
+        let factory = v.descriptor_factory();
+        let staged = factory.uring_output();
+        let [r, w] = staged.pipe(O_DIRECT).unwrap();
+        let fixed = staged.files().uring_file(w).unwrap();
+        drop(staged);
+        assert_ne!(r, w);
+        assert_eq!(v.pipe(0), Err(Errno(23)));
+        let installed = factory.files().install_uring_file(&fixed, false).unwrap();
+        drop(fixed);
+        assert_eq!(v.pipe(0), Err(Errno(23)));
+        v.close(installed).unwrap();
+        let pair = v.pipe(0).unwrap();
+        assert_eq!(v.pipe(0), Err(Errno(23)));
+        for fd in pair {
+            v.close(fd).unwrap();
+        }
+        // A separate instance with the same numeric UID has its own policy.
+        let mut other = Vfs::default();
+        other.credentials = v.credentials.clone();
+        other.pipe(0).unwrap();
+        other.pipe(0).unwrap();
+    }
+
+    #[test]
+    fn pipe_quota_rolls_back_failed_publication_and_concurrent_growth() {
+        use trames_kernel_files::pipe::quota::Setting;
+        let mut v = Vfs::default();
+        v.credentials = Credentials::user(1001, 1001);
+        let policy = v.next_open.pipe_users.lock().unwrap().limits.clone();
+        policy.write(Setting::Hard, b"16", 0).unwrap();
+        v.set_descriptor_limit(4);
+        assert_eq!(v.pipe(0), Err(Errno(24)));
+        v.set_descriptor_limit(1024);
+        let factory = v.descriptor_factory();
+        assert_eq!(
+            factory.pipe_with_output(0, |_| Err(Errno(14))),
+            Err(Errno(14))
+        );
+        let pending = factory.prepare_pipe(0).unwrap();
+        assert_eq!(v.pipe(0), Err(Errno(23)));
+        drop(pending);
+        policy.write(Setting::Hard, b"128", 0).unwrap();
+        let mut pairs = std::thread::scope(|s| {
+            (0..24)
+                .map(|_| s.spawn(|| factory.pipe(0)))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .filter_map(|j| match j.join().unwrap() {
+                    Ok(pair) => Some(pair),
+                    Err(e) => {
+                        assert_eq!(e, Errno(23));
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(pairs.len(), 8);
+        policy.write(Setting::Hard, b"160", 0).unwrap();
+        let successes = std::thread::scope(|s| {
+            pairs
+                .iter()
+                .map(|&[r, _]| {
+                    let factory = &factory;
+                    s.spawn(move || {
+                        factory.descriptor_control(r).unwrap().short(
+                            r,
+                            1031,
+                            131072,
+                            &factory.credentials,
+                        )
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|j| match j.join().unwrap() {
+                    Ok(131072) => 1,
+                    Err(Errno(1)) => 0,
+                    value => panic!("{value:?}"),
+                })
+                .sum::<usize>()
+        });
+        assert_eq!(successes, 2);
+        assert_eq!(v.pipe(0), Err(Errno(23)));
+        for pair in pairs.drain(..) {
+            for fd in pair {
+                v.close(fd).unwrap();
+            }
+        }
+        policy.write(Setting::Hard, b"16", 0).unwrap();
+        assert!(v.pipe(0).is_ok());
+    }
 
     #[test]
     fn shared_named_fifo_poll_uses_pipe_data_and_hangup_instead_of_regular_file_readiness() {

@@ -5,6 +5,7 @@ use super::{process, Root};
 use alloc::{format, vec::Vec};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use process::uts::Field;
+use trames_kernel::files::pipe::quota;
 use trames_kernel::{
     credentials::capabilities,
     files::{sysctl::unsigned, MAX_FDS, MIN_NR_OPEN},
@@ -65,6 +66,7 @@ pub(crate) enum Setting {
     Threshold,
     MinReseed,
     MountMax,
+    Pipe(quota::Setting),
     NrOpen,
     FileMax,
     FileNr,
@@ -88,12 +90,13 @@ impl Setting {
             Ok(())
         }
     }
-    pub(super) fn read(self, keys: &process::keys::Registry) -> Vec<u8> {
+    pub(super) fn read(self, keys: &process::keys::Registry, pipes: &quota::Limits) -> Vec<u8> {
         let value = match self {
             Self::Uts(field) => return field.line(),
             Self::Identifier { boot } => return super::memory::entropy::identifier(boot).to_vec(),
             Self::Entropy | Self::Threshold => trames_kernel::entropy::BITS,
             Self::MinReseed => 60,
+            Self::Pipe(setting) => return format!("{}\n", pipes.read(setting)).into_bytes(),
             Self::MountMax => MOUNT_MAX.load(Relaxed),
             Self::NrOpen => nr_open(),
             Self::FileMax => return format!("{}\n", FILE_MAX.load(Relaxed)).into_bytes(),
@@ -112,6 +115,7 @@ impl Setting {
     pub(super) fn write(
         self,
         keys: &process::keys::Registry,
+        pipes: &quota::Limits,
         bytes: &[u8],
         pos: u64,
     ) -> Result<usize, u32> {
@@ -119,6 +123,7 @@ impl Setting {
             // Legacy tunables accept writes but do not reconfigure a seeded pool.
             Self::Threshold | Self::MinReseed => return Ok(bytes.len()),
             Self::Identifier { .. } | Self::Entropy => return Err(13),
+            Self::Pipe(setting) => return pipes.write(setting, bytes, pos).map_err(|e| e.0),
             Self::MountMax => (1, u32::MAX as u64),
             Self::NrOpen => (MIN_NR_OPEN as u64, MAX_FDS as u64),
             Self::FileMax => (0, i64::MAX as u64),
@@ -138,7 +143,8 @@ impl Setting {
                 Self::PidMax => PID_MAX.store(value as u32, Relaxed),
                 Self::Keys(root) => keys.set_limit(root, value as u32),
                 Self::Datagram => DGRAM.store(value as u32, Relaxed),
-                Self::FileNr
+                Self::Pipe(_)
+                | Self::FileNr
                 | Self::LastCap
                 | Self::Uts(_)
                 | Self::Threshold
@@ -176,7 +182,7 @@ impl Root {
             b"/proc/sys/kernel/keys/maxkeys" => Setting::Keys(false),
             b"/proc/sys/kernel/keys/root_maxkeys" => Setting::Keys(true),
             b"/proc/sys/net/unix/max_dgram_qlen" => Setting::Datagram,
-            _ => return None,
+            _ => Setting::Pipe(quota::Setting::at(name)?),
         })
     }
 }

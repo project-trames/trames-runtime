@@ -150,8 +150,11 @@ impl PipeResource {
         self.data.try_lock().is_ok()
     }
     pub fn new() -> Self {
+        Self::with_data(PipeData::new())
+    }
+    pub(super) fn with_data(data: PipeData) -> Self {
         Self {
-            data: Mutex::new(PipeData::new()),
+            data: Mutex::new(data),
             readiness: Arc::default(),
         }
     }

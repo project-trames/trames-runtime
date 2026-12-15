@@ -267,9 +267,90 @@ static int names(void){
     check(!call(146,1000,0,0) && open(host,2)==-13 && put(view,"no")==-13);
     return 0;
 }
+#define pipe_max "/proc/sys/fs/pipe-max-size"
+#define pipe_soft "/proc/sys/fs/pipe-user-pages-soft"
+#define pipe_hard "/proc/sys/fs/pipe-user-pages-hard"
+#define size_of_pipe(fd) call(25,fd,1032,0)
+#define resize_pipe(fd,n) call(25,fd,1031,n)
+
+// Run separately from the native metadata checks. Requires the default
+// 4 KiB page profile and an unprivileged UID with spare pipe capacity.
+// Only empty pipe rings are allocated. No native sysctl is changed.
+static int pipe_pressure(void){
+    if(call(174,0,0,0)==0)check(!call(146,1000,0,0));
+    int a=open(pipe_max,0),b=open(pipe_soft,0),c=open(pipe_hard,0);
+    check(a>=0 && b>=0 && c>=0);
+    check(number(a)==1048576 && number(b)==16384 && number(c)==0);
+    closefd(a);closefd(b);closefd(c);
+    int pipes[96][2],n=0,reduced=0;
+    while(n<96 && reduced<9){
+        int *p=pipes[n++];
+        check(!call(59,p,0,0));
+        long bytes=size_of_pipe(p[0]);
+        if(bytes==8192){reduced++;continue;}
+        check(bytes==65536 && !reduced);
+        long grown=resize_pipe(p[1],1048576);
+        check(grown==1048576 || grown==-1);
+    }
+    check(reduced==9 && resize_pipe(pipes[n-1][1],16384)==-1);
+    check(resize_pipe(pipes[0][1],4096)==4096);
+    check(resize_pipe(pipes[n-1][0],65536)==65536);
+    for(int i=0;i<n;i++){closefd(pipes[i][0]);closefd(pipes[i][1]);}
+    int pair[2];
+    check(!call(59,pair,0,0) && size_of_pipe(pair[0])==65536);
+    return 0;
+}
+
+// Guest only. Each test boots with a private policy and UID directory.
+static int pipe_policy(void){
+    int h=open(pipe_hard,2),s=open(pipe_soft,2),m=open(pipe_max,2);
+    check(h>=0 && s>=0 && m>=0);
+    check(put(s,"4294967296")==10 && number(s)==4294967296L);
+    check(put(m,"4097")==4 && number(m)==8192);
+    check(put(m,"32769")==5 && number(m)==65536);
+    check(put(h,"18")==2 && put(s,"16")==2);
+    call(166,0,0,0);
+    check(!six(40,"tmpfs","/a","tmpfs",0,0,0));
+    check(!four(33,-100,"a/q",0010666,0));
+    int p[2],q[2],extra[2];
+    check(!call(59,extra,0,0) && resize_pipe(extra[1],131072)==131072);
+    check(!call(146,1000,0,0));
+    check(put(h,"0")==-13 && open(pipe_soft,2)==-13);
+    check(call(59,-1,0,0)==-14);
+    check(!call(59,p,0x10000|NB,0) && size_of_pipe(p[0])==65536);
+    check(!call(59,q,0,0) && size_of_pipe(q[1])==8192);
+    check(call(59,extra,0,0)==-23 && open("a/q",2|NB)==-12);
+    check(resize_pipe(q[0],16384)==-1 && size_of_pipe(q[0])==8192);
+    check(call(64,p[1],"x",1)==1 && call(64,p[1],"y",1)==1);
+    check(resize_pipe(p[1],4096)==-16 && call(59,extra,0,0)==-23);
+    int alias=call(23,p[0],0,0);
+    check(alias>=0);
+    closefd(p[0]);closefd(p[1]);
+    check(call(59,extra,0,0)==-23);
+    closefd(alias);
+    check(resize_pipe(q[0],65536)==65536);
+    int f=open("a/q",2|NB),g=open("a/q",2|NB);
+    check(f>=0 && g>=0 && size_of_pipe(f)==8192);
+    closefd(f);
+    check(call(59,extra,0,0)==-23);
+    closefd(g);
+    check(!call(59,p,0,0) && size_of_pipe(p[0])==8192);
+    long pid=call(220,17,0,0);
+    if(!pid){
+        closefd(p[0]);closefd(p[1]);
+        check(call(59,extra,0,0)==-23);
+        return 0;
+    }
+    check(reap(pid));
+    closefd(p[0]);closefd(p[1]);
+    check(!call(59,p,0,0));
+    return 0;
+}
 int main(int argc,char **argv){
     check(argc==2);
     switch(argv[1][0]){
+        case 'g':return pipe_pressure();
+        case 'h':return pipe_policy();
         case 'u':return names();
         case 'a':return basics();
         case 'r':return readonly();

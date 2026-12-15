@@ -2202,6 +2202,16 @@ impl Vfs {
                 return Ok(regular(value.into_bytes()));
             }
         }
+        if let Some(setting) = trames_kernel_files::pipe::quota::Setting::at(path) {
+            let value = self
+                .next_open
+                .pipe_users
+                .lock()
+                .unwrap()
+                .limits
+                .read(setting);
+            return Ok(Some((file(format!("{value}\n").into_bytes()), 0o100644)));
+        }
         match path {
             b"/dev/dri" | b"/sys/dev/char" | b"/sys/class/drm" |
             b"/sys/devices/platform" | b"/sys/devices/platform/trames" |
@@ -3181,6 +3191,9 @@ impl Vfs {
                 b"protected_fifos".to_vec(),
                 b"protected_regular".to_vec(),
                 b"mount-max".to_vec(),
+                b"pipe-max-size".to_vec(),
+                b"pipe-user-pages-soft".to_vec(),
+                b"pipe-user-pages-hard".to_vec(),
                 b"nr_open".to_vec(),
                 b"file-max".to_vec(),
                 b"file-nr".to_vec(),

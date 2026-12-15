@@ -741,7 +741,14 @@ impl Connection {
                                 if !host.writable().map_err(io_errno)? {
                                     return Err(Errno(95));
                                 }
-                                let pipe = Pipe::new(importer.open_id());
+                                // The native peer has no guest task capabilities. Charge the
+                                // imported queue to the connecting Linux peer.
+                                let pipe = Pipe::charged(
+                                    importer.open_id(),
+                                    &importer.ids,
+                                    self.owner.0,
+                                    Default::default(),
+                                )?;
                                 let open = SharedOpenDescription::pipe_description(
                                     importer.open_id(),
                                     self.owner,

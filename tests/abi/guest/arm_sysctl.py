@@ -8,7 +8,7 @@ import tempfile
 
 from arm_debian import LD, LIB, bundle, run, userspace
 
-CASES = dict(u='uts-names', a='metadata', r='readonly', n='numeric', l='rlimit', f='file-count',
+CASES = dict(g='pipe-pressure', h='pipe-policy', u='uts-names', a='metadata', r='readonly', n='numeric', l='rlimit', f='file-count',
              p='permissions', t='birth', k='quota', m='mount', z='archive', q='datagram', b='backlog',
              w='save', i='cold-input', o='cold-output', d='denied-cold')
 NATIVE = 'ar'
@@ -17,6 +17,8 @@ NATIVE = 'ar'
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', action='store_true', help='Linux arm64 read-only comparison')
+    parser.add_argument('--pipe-pressure', action='store_true',
+                        help='also test native empty pipe growth under the default 4 KiB profile')
     parser.add_argument('runner', type=Path)
     parser.add_argument('root', type=Path)
     parser.add_argument('probe', type=Path)
@@ -24,7 +26,7 @@ def main():
     args = parser.parse_args()
     if args.native:
         lib = args.root.resolve() / LIB
-        for k in NATIVE:
+        for k in NATIVE + ('g' if args.pipe_pressure else ''):
             with tempfile.TemporaryDirectory(dir='/dev/shm') as tmp:
                 command = [lib / LD, '--inhibit-cache', '--library-path', lib, args.probe.resolve(), k]
                 p = subprocess.run(command, cwd=tmp, capture_output=True, timeout=8)
@@ -40,7 +42,7 @@ def main():
                        directories=('a', 'proc', 'proc/sys', 'proc/sys/fs'))
     for image in args.images:
         print(image, flush=True)
-        for scenario in (*NATIVE, *'unlfptkmqbz', 'wiod'):
+        for scenario in (*NATIVE, *'ghunlfptkmqbz', 'wiod'):
             with tempfile.TemporaryDirectory() as tmp:
                 folder = Path(tmp)
                 for k in scenario:

@@ -8,6 +8,10 @@ use crate::{
 };
 use alloc::{collections::VecDeque, vec::Vec};
 
+pub mod quota;
+use alloc::sync::Arc;
+use quota::{Charge, Privileges, User};
+
 type Result<T> = core::result::Result<T, Errno>;
 pub const PIPE_CAPACITY: usize = 65536;
 pub const PAGE_BYTES: usize = 4096;
@@ -65,6 +69,7 @@ pub struct PipeData {
     pages: VecDeque<Segment>,
     reserved_pages: usize,
     capacity: usize,
+    charge: Option<Charge>,
     pub readers: u32,
     pub writers: u32,
     read_epoch: u64,
@@ -80,6 +85,7 @@ impl PipeData {
             pages: VecDeque::new(),
             reserved_pages: 0,
             capacity: PIPE_CAPACITY,
+            charge: None,
             readers: 0,
             writers: 0,
             read_epoch: 0,
@@ -88,6 +94,33 @@ impl PipeData {
             read_reserved: false,
             write_reserved: 0,
         }
+    }
+    /// Charge anonymous pipes before reserving descriptors. Any later
+    /// error drops the unpublished object and restores its page quota.
+    pub fn charged(user: Arc<User>, caps: Privileges) -> Result<Self> {
+        let charge = Charge::new(user, caps, false)?;
+        Ok(Self {
+            capacity: charge.capacity(),
+            charge: Some(charge),
+            ..Self::new()
+        })
+    }
+    /// The first FIFO opener owns the charge, including a waiting peer.
+    /// An unsuccessful nonblocking open never pins an inactive FIFO.
+    pub fn open_fifo(
+        &mut self,
+        flags: u32,
+        user: Arc<User>,
+        caps: Privileges,
+    ) -> Result<Admission> {
+        if self.charge.is_some() {
+            return self.open(flags, true);
+        }
+        let charge = Charge::new(user, caps, true)?;
+        let admission = self.open(flags, true)?;
+        self.capacity = charge.capacity();
+        self.charge = Some(charge);
+        Ok(admission)
     }
     /// A fixed-memory embedding can provision the entire queue before
     /// publishing either descriptor. Hosted pipes may still grow lazily.
@@ -332,24 +365,18 @@ impl PipeData {
             self.bytes = VecDeque::new();
             self.pages = VecDeque::new();
             self.capacity = PIPE_CAPACITY;
+            self.charge = None;
         }
     }
-    pub fn resize(&mut self, argument: u64, can_raise: impl FnOnce() -> bool) -> Result<()> {
-        let requested = argument as u32;
-        if requested > i32::MAX as u32 {
-            return Err(Errno(22));
-        }
-        let size = requested
-            .max(4096)
-            .checked_next_power_of_two()
-            .ok_or(Errno(22))? as usize;
-        if size > self.capacity && size > 1024 * 1024 && !can_raise() {
-            return Err(Errno(1));
-        }
+    pub fn resize(&mut self, argument: u64, caps: Privileges) -> Result<()> {
+        let size = quota::rounded(argument as u32)? as usize;
         if size < (self.pages.len() + self.reserved_pages) * PAGE_BYTES {
             return Err(Errno(16));
         }
         if size != self.capacity {
+            if let Some(charge) = &mut self.charge {
+                charge.resize(size, caps)?;
+            }
             self.capacity = size;
             self.io_epoch[1] = self.io_epoch[1].wrapping_add(1);
         }
@@ -482,7 +509,7 @@ mod tests {
     #[test]
     fn provisioned_queue_peeks_across_wrap_without_consuming() {
         let mut p = PipeData::default();
-        p.resize(8192, || false).unwrap();
+        p.resize(8192, Privileges::default()).unwrap();
         p.provision().unwrap();
         p.open(2, false).unwrap();
         p.write(&[1; 8192]).unwrap();
@@ -498,7 +525,7 @@ mod tests {
     fn fifo_last_close_releases_packet_storage_and_capacity() {
         let mut p = PipeData::default();
         p.open(2, true).unwrap();
-        p.resize(4096, || false).unwrap();
+        p.resize(4096, Privileges::default()).unwrap();
         p.write_mode(b"packet", true).unwrap();
         assert_eq!(p.write(b"x"), Err(Errno(11)));
         p.close(true, true);
@@ -534,14 +561,14 @@ mod tests {
         assert_eq!(b, PIPE_CAPACITY - 8192);
         assert_eq!(p.write_room(), 0);
         assert_eq!(p.write(&[0; 4096]), Err(Errno(11)));
-        assert_eq!(p.resize(4096, || unreachable!()), Err(Errno(16)));
+        assert_eq!(p.resize(4096, Privileges::default()), Err(Errno(16)));
         assert_eq!(p.commit_write(&mut a, &vec![0; 4098]), Err(Errno(5)));
         assert_eq!(a, 4097);
         p.release_write(b);
         assert_eq!(p.commit_write(&mut a, b"abc"), Ok(3));
         assert_eq!(a, 0);
         assert_eq!(p.reserved(), 0);
-        p.resize(1, || unreachable!()).unwrap();
+        p.resize(1, Privileges::default()).unwrap();
         assert_eq!(p.capacity(), 4096);
         assert_eq!(p.reserve_read(2).unwrap(), b"ab");
         assert_eq!(p.read(1), Err(Errno(11)));
@@ -555,7 +582,7 @@ mod tests {
         let mut p = PipeData::default();
         p.open(0, false).unwrap();
         p.open(1, false).unwrap();
-        p.resize(1, || unreachable!()).unwrap();
+        p.resize(1, Privileges::default()).unwrap();
         p.write(b"!").unwrap();
         assert_eq!(p.write(&[55; 4096]), Err(Errno(11)));
         assert_eq!(p.write(&[55; 4097]), Ok(1));

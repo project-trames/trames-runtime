@@ -716,7 +716,7 @@ impl Vfs {
             }
         };
         let pipe = if let Content::Fifo(pipe) = &node.borrow().content {
-            PipeEnd::open(pipe, flags)?
+            PipeEnd::open(pipe, flags, self)?
         } else {
             None
         };

@@ -9,7 +9,7 @@ use super::{
 use crate::schedule;
 use crate::schedule::TaskSet;
 use trames_kernel::files::{
-    pipe::{validate_flags, PipeData, PAGE_BYTES},
+    pipe::{quota::Privileges, validate_flags, PipeData, PAGE_BYTES},
     status::{O_ASYNC, O_DIRECT, O_NONBLOCK},
 };
 
@@ -126,9 +126,7 @@ pub(super) fn control(open: &Description, cmd: u32, arg: u32) -> ResultCode {
             let mut pipe = open.pipe_end().unwrap().pipe.borrow_mut();
             if cmd == 1031 {
                 pipe.data
-                    .resize(arg.into(), || {
-                        process::has_cap(trames_kernel::credentials::capabilities::SYS_RESOURCE)
-                    })
+                    .resize(arg.into(), Privileges::from_caps(process::has_cap))
                     .map_err(|e| e.0)?;
                 pipe.wake(false);
             }
@@ -194,7 +192,11 @@ impl Files {
         let ticket = self.table.reserve::<1>(process::nofile())?;
         let admission = {
             let mut p = pipe.borrow_mut();
-            let a = match p.data.open(flags, true) {
+            let user = self.pipe_users.get(process::ids()[0]);
+            let a = match p
+                .data
+                .open_fifo(flags, user, Privileges::from_caps(process::has_cap))
+            {
                 Ok(a) => a,
                 Err(e) => {
                     self.table.cancel(ticket);
@@ -235,8 +237,12 @@ impl Files {
     pub(super) fn pipe(&mut self, at: u64, flags: u32) -> ResultCode {
         validate_flags(flags).map_err(|e| e.0)?;
         crate::files::sysctl::admit(2)?;
+        let user = self.pipe_users.get(process::ids()[0]);
+        let data =
+            PipeData::charged(user, Privileges::from_caps(process::has_cap)).map_err(|e| e.0)?;
         let ticket = self.table.reserve::<2>(process::nofile())?;
         let pipe = Pipe {
+            data,
             attributes: metadata::Local::new(0o10600),
             ..Pipe::default()
         };

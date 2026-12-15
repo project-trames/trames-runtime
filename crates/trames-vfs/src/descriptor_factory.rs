@@ -45,6 +45,7 @@ pub struct DescriptorFactory {
     pub(super) binder: Arc<binder::Contexts>,
 }
 pub(super) struct OpenIds {
+    pub(super) pipe_users: std::sync::Mutex<trames_kernel_files::pipe::quota::Users>,
     pub(super) uring_users: std::sync::Mutex<
         BTreeMap<u32, std::sync::Weak<trames_kernel_files::uring::resources::Account>>,
     >,
@@ -56,6 +57,7 @@ impl Default for OpenIds {
         Self {
             next: AtomicU64::new(1),
             uring_users: Default::default(),
+            pipe_users: Default::default(),
             epolls: Arc::default(),
         }
     }
@@ -516,8 +518,13 @@ impl DescriptorFactory {
     }
     pub fn prepare_pipe(&self, flags: u32) -> Result<PreparedPair> {
         trames_kernel_files::pipe::validate_flags(flags)?;
+        let p = Pipe::charged(
+            self.open_id(),
+            &self.ids,
+            self.credentials.uid,
+            pipe::privileges(&self.credentials),
+        )?;
         let reservation = self.files.reserve_pair()?;
-        let p = Pipe::new(self.open_id());
         let inode = p.inode;
         let metadata = Arc::new(Inode::new(Node {
             identity: 0,

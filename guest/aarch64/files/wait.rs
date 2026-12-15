@@ -291,7 +291,12 @@ impl Files {
                 return self.handoff(call, step);
             }
             Call::Regular(io) => {
-                let step = io.drive(&mut self.root, &self.keys, &mut self.unix);
+                let step = io.drive(
+                    &mut self.root,
+                    &self.keys,
+                    &self.pipe_users.limits,
+                    &mut self.unix,
+                );
                 return self.handoff(call, step);
             }
             Call::Sink(file, sink) => {
