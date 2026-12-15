@@ -884,6 +884,15 @@ impl Root {
         let bytes = &bytes[..bytes.len().min((LIMIT - pos) as usize)];
         v.submit(WRITE, id, pos, bytes, drop_bits(clear, v.node(id).gid))
     }
+    /// Direction of the submitted data transfer. Metadata traffic and
+    /// cache hits do not contribute to a task's block I/O counters.
+    pub fn pending_write(&self) -> Option<bool> {
+        match self.1.as_ref()?.pending.as_ref()?.op {
+            READ => Some(false),
+            WRITE => Some(true),
+            _ => None,
+        }
+    }
     pub fn pending(&self) -> bool {
         self.1.as_ref().is_some_and(|v| v.pending.is_some())
     }

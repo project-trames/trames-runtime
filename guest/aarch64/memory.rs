@@ -41,7 +41,7 @@ mod address;
 pub(crate) use address::STREAMS;
 mod demand;
 pub(crate) use address::{
-    archive_window, bind_image, footprint, has_cold, has_shared_writer, page_table_kb,
+    archive_window, bind_image, footprint, has_cold, has_shared_writer, page_table_kb, peak,
     prepare_stack, usage, FileFrame, Maps, ADDRESS_BYTES, DEFAULT_THREADS, STACK_TOP,
 };
 pub(crate) fn cold_buffer(at: u64, len: usize, write: bool) -> Option<FileFrame> {
@@ -267,13 +267,13 @@ pub fn fault_signal(va: u64, esr: u64) -> (u32, i32) {
 fn resolvable(esr: u64) -> bool {
     matches!(esr & 63, 7 | 15) || (matches!(esr & 63, 4..=6) && crate::exec::enabled())
 }
-pub fn fault(va: u64, esr: u64) -> bool {
+pub fn fault(va: u64, esr: u64, major: bool) -> bool {
     let access = fault_access(esr);
     if !resolvable(esr) {
         return false;
     }
     if crate::exec::enabled() {
-        return address::contains(va) && address::admit(va, access);
+        return address::contains(va) && address::resolve(va, access, major);
     }
     let Some(i) = window::start(va, 1) else {
         return false;

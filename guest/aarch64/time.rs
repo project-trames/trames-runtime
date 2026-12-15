@@ -28,7 +28,10 @@ pub fn init() {
 }
 
 fn elapsed(now: u64) -> u64 {
-    let delta = now - START.load(Relaxed);
+    counter_ns(now - START.load(Relaxed))
+}
+
+pub(crate) fn counter_ns(delta: u64) -> u64 {
     let hz = HZ.load(Relaxed);
     delta / hz * SECOND + (delta % hz) * SECOND / hz
 }
@@ -94,18 +97,50 @@ pub fn deadline(timeout: Timeout) -> Result<u64, u32> {
     )
 }
 
-pub fn get(number: u32, clock: u32, address: u64) -> Result<u64, u32> {
-    if !matches!(clock, 0 | 1 | 7) {
-        return Err(22);
-    }
-    let value = if number == 114 {
-        if address == 0 {
-            return Ok(0);
-        }
-        Duration::from_nanos(SECOND.div_ceil(HZ.load(Relaxed)))
-    } else {
-        sample(clock).0
+// Linux encoded CPU clocks use the complemented PID in bits 3..31.
+// Selector 0 includes kernel time, 1 is virtual user time and 2 is
+// scheduled time. Thread clocks are restricted to the current group.
+fn cpu_clock(id: u32, resolution: bool) -> Result<Duration, u32> {
+    let (target, thread, which) = match id {
+        2 | 3 => (0, id == 3, 2),
+        _ if (id as i32) < 0 && id & 3 != 3 => ((!id) >> 3, id & 4 != 0, id & 3),
+        _ => return Err(22),
     };
+    let usage = if thread {
+        let slot = schedule::live(target).map_err(|_| 22u32)?;
+        if !schedule::family::member(slot) {
+            return Err(22);
+        }
+        super::interval::thread(slot)
+    } else if target == 0 || (!resolution && target == schedule::current().tid) {
+        super::interval::process(memory::bank()).own
+    } else {
+        schedule::family::cpu_usage(target).ok_or(22u32)?
+    };
+    Ok(if resolution {
+        Duration::from_nanos(if which == 2 { 1 } else { 1_000_000 })
+    } else if which == 1 {
+        usage.user()
+    } else {
+        usage.cpu
+    })
+}
+
+pub fn get(number: u32, clock: u32, address: u64) -> Result<u64, u32> {
+    let value = if matches!(clock, 0 | 1 | 7) {
+        if number == 114 {
+            Duration::from_nanos(SECOND.div_ceil(HZ.load(Relaxed)))
+        } else {
+            sample(clock).0
+        }
+    } else if super::exec::enabled() {
+        cpu_clock(clock, number == 114)?
+    } else {
+        return Err(22);
+    };
+    if number == 114 && address == 0 {
+        return Ok(0);
+    }
     let mut bytes = [0; 16];
     bytes[..8].copy_from_slice(&value.as_secs().to_le_bytes());
     bytes[8..].copy_from_slice(&u64::from(value.subsec_nanos()).to_le_bytes());

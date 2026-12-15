@@ -57,6 +57,12 @@ pub(crate) fn task_pid(slot: usize) -> u32 {
     pid(owned(slot).0.borrow().bank)
 }
 
+pub(super) fn bank_of(pid: u32) -> Option<usize> {
+    groups().iter().position(|cell| {
+        let g = cell.borrow();
+        g.pid == pid && !g.members.is_empty()
+    })
+}
 pub(super) fn inspect(pid: u32) -> Option<(TaskSet, bool)> {
     groups()
         .iter()

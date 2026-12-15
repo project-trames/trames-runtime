@@ -101,6 +101,7 @@ extern "C" fn load_user() -> exec::Start {
         files::mount(volume, tty, inputs);
         process::initial_name(name);
         memory::init_program(heap);
+        interval::init();
         return start;
     }
     exec::Start {
@@ -119,7 +120,6 @@ fn count(offset: usize) {
 
 #[no_mangle]
 extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vectors) -> Action {
-    interval::enter();
     // SVC #1 is reserved for the entry-only timing image. Preserve the
     // complete user frame without decoding an ordinary Linux call.
     // SAFETY: pinned, immutable supervisor boot record.
@@ -128,7 +128,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
     }
     match esr >> 26 {
         0x15 if esr & 65535 == 0 => {}
-        0x20 | 0x24 if memory::fault(far, esr) => {
+        0x20 | 0x24 if memory::fault(far, esr, false) => {
             count(1);
             return Action::Return;
         }
@@ -249,6 +249,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         278 if exec::enabled() => memory::entropy::get(args),
         283 if exec::enabled() => memory::membarrier(args),
         293 if exec::enabled() => process::register(args),
+        153 | 165 if exec::enabled() => interval::query(number, args),
         102 | 103 if exec::enabled() => interval::call(number, args),
         113 | 114 => time::get(number, args[0] as u32, args[1]),
         98 | 101 | 115 => match if number == 98 {

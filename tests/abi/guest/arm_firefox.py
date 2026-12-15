@@ -59,7 +59,7 @@ def main():
                 ram = bundle(image, archive, [binary, '--help'], b'', env)
                 report = run(args.runner, Path(temp) / 'firefox.ram', ram, usage,
                              0x4d350000, (Path(store) / 'disk', str(128 << 20)),
-                             expected_missing=(165, 167))
+                             expected_missing=(167,))
                 print(image, 'help', *report, flush=True)
                 del ram
 

@@ -28,8 +28,7 @@ enum Output {
     },
     Usage {
         address: u64,
-        cpu: Duration,
-        peak_bytes: usize,
+        value: Usage,
     },
     Done(Result<u64, u32>),
 }
@@ -49,23 +48,36 @@ impl Snapshot {
         times: impl FnOnce() -> (Duration, Duration),
         usage: impl FnOnce(Scope) -> Usage,
     ) -> Result<Self, u32> {
+        Self::accounted(
+            number,
+            args,
+            head,
+            || {
+                let (own, children) = times();
+                usage::times_bytes(own, children)
+            },
+            usage,
+        )
+    }
+
+    pub fn accounted(
+        number: u32,
+        args: [u64; 6],
+        head: impl FnOnce(u32) -> Result<u64, u32>,
+        times: impl FnOnce() -> [u8; 32],
+        usage: impl FnOnce(Scope) -> Usage,
+    ) -> Result<Self, u32> {
         let output = match number {
             100 => return Ok(Self::robust(args[1], args[2], head(args[0] as u32)?)),
             153 => Output::Times {
                 address: args[0],
-                bytes: if args[0] != 0 {
-                    let (own, children) = times();
-                    usage::times_bytes(own, children)
-                } else {
-                    [0; 32]
-                },
+                bytes: if args[0] != 0 { times() } else { [0; 32] },
             },
             165 => {
                 let value = usage(Scope::parse(args[0] as i32)?);
                 Output::Usage {
                     address: args[1],
-                    cpu: value.cpu,
-                    peak_bytes: value.peak_bytes,
+                    value,
                 }
             }
             _ => return Err(38),
@@ -128,13 +140,9 @@ impl Snapshot {
                 }
                 return Ok(usage::ticks(elapsed()));
             }
-            Output::Usage {
-                address,
-                cpu,
-                peak_bytes,
-            } => self
-                .cursor
-                .store(memory, *address, &usage::rusage_bytes(*cpu, *peak_bytes))?,
+            Output::Usage { address, value } => {
+                self.cursor.store(memory, *address, &value.encode())?
+            }
             Output::Done(result) => return result.map_err(Failure::Error),
         }
         Ok(0)

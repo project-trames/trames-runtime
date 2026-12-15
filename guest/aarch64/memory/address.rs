@@ -26,15 +26,15 @@ pub(super) use context::{invalidate, low_entry};
 mod pages;
 pub(crate) use pages::{bind_image, footprint, membarrier, Maps};
 mod sparse;
-pub(crate) use sparse::{page_table_kb, prepare_stack, STACK_TOP, STREAMS};
+pub(crate) use sparse::{page_table_kb, peak, prepare_stack, STACK_TOP, STREAMS};
 // Initial threads-max policy budgets one eighth of the frame grants
 // at a nominal 16 KiB per task. Actual allocation stays demand-driven.
 pub(crate) const DEFAULT_THREADS: u32 =
     (SEGMENTS * (SIZE as usize + sparse::CAPACITY) / (8 * 16384)) as u32;
 pub(crate) const ADDRESS_BYTES: u64 = SIZE + sparse::SIZE;
 pub(crate) use backing::{changed, Frame as FileFrame};
-pub(super) use pages::admit;
 pub(crate) use pages::fault_signal;
+pub(super) use pages::{admit, resolve};
 pub use pages::{brk, install, mapping, mdwe};
 pub(crate) use pages::{has_cold, has_shared_writer, missing};
 pub(crate) use pages::{release_files, retire_files, Mapping, Source};
@@ -207,6 +207,7 @@ pub fn activate(id: usize, owner: usize) {
     OWNER.store(owner, Relaxed);
 }
 pub fn replace(heap: u64) {
+    crate::interval::exec_peak();
     let id = bank();
     let inherited = pages::policy().inherited();
     // Do not invalidate a vfork parent's borrowed address space.

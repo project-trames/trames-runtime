@@ -141,38 +141,75 @@ impl TaskIo {
 #[derive(Clone, Copy, Default)]
 pub struct Usage {
     pub io: IoUsage,
+    /// Total execution time. Backends with separate EL1 samples also
+    /// supply the system component. It is already included in cpu.
     pub cpu: Duration,
+    pub system: Duration,
+    pub minor: u64,
+    pub major: u64,
+    pub read_bytes: u64,
+    pub written_bytes: u64,
+    pub voluntary: u64,
+    pub involuntary: u64,
     pub peak_bytes: usize,
 }
 impl Usage {
     pub fn include(&mut self, other: Self) {
         self.include_thread(other.cpu, other.io);
+        self.system = self.system.saturating_add(other.system);
+        self.minor = self.minor.saturating_add(other.minor);
+        self.major = self.major.saturating_add(other.major);
+        self.read_bytes = self.read_bytes.saturating_add(other.read_bytes);
+        self.written_bytes = self.written_bytes.saturating_add(other.written_bytes);
+        self.voluntary = self.voluntary.saturating_add(other.voluntary);
+        self.involuntary = self.involuntary.saturating_add(other.involuntary);
         self.peak_bytes = self.peak_bytes.max(other.peak_bytes);
     }
     pub(crate) fn include_thread(&mut self, cpu: Duration, io: IoUsage) {
         self.io.include(io);
         self.cpu = self.cpu.saturating_add(cpu);
     }
-    pub fn encode(self) -> [u8; 144] {
-        rusage_bytes(self.cpu, self.peak_bytes)
+    pub fn user(&self) -> Duration {
+        self.cpu.saturating_sub(self.system)
     }
-}
-pub(crate) fn rusage_bytes(cpu: Duration, peak_bytes: usize) -> [u8; 144] {
-    // timeval utime/stime, followed by fourteen signed long counters.
-    // The virtual execution clock currently attributes CPU time to utime.
-    let mut bytes = [0; 144];
-    bytes[..8].copy_from_slice(&cpu.as_secs().to_le_bytes());
-    bytes[8..16].copy_from_slice(&u64::from(cpu.subsec_micros()).to_le_bytes());
-    bytes[32..40].copy_from_slice(&((peak_bytes / 1024) as u64).to_le_bytes());
-    bytes
+    pub fn encode(self) -> [u8; 144] {
+        // Linux LP64 timeval fields, then fourteen long counters. The
+        // obsolete integral memory, swap, IPC and signal fields stay zero.
+        let mut bytes = [0; 144];
+        let user = self.user();
+        for (index, value) in [
+            (0, user.as_secs()),
+            (1, u64::from(user.subsec_micros())),
+            (2, self.system.as_secs()),
+            (3, u64::from(self.system.subsec_micros())),
+            (4, (self.peak_bytes / 1024) as u64),
+            (8, self.minor),
+            (9, self.major),
+            (11, self.read_bytes >> 9),
+            (12, self.written_bytes >> 9),
+            (16, self.voluntary),
+            (17, self.involuntary),
+        ] {
+            bytes[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+    pub fn times(&self, children: &Self) -> [u8; 32] {
+        encode_times([self.user(), self.system, children.user(), children.system])
+    }
 }
 pub fn ticks(time: Duration) -> u64 {
     (time.as_millis() / 10) as u64
 }
 pub fn times_bytes(own: Duration, children: Duration) -> [u8; 32] {
+    encode_times([own, Duration::ZERO, children, Duration::ZERO])
+}
+
+fn encode_times(values: [Duration; 4]) -> [u8; 32] {
     let mut bytes = [0; 32];
-    bytes[..8].copy_from_slice(&ticks(own).to_le_bytes());
-    bytes[16..24].copy_from_slice(&ticks(children).to_le_bytes());
+    for (chunk, value) in bytes.chunks_exact_mut(8).zip(values) {
+        chunk.copy_from_slice(&ticks(value).to_le_bytes());
+    }
     bytes
 }
 
@@ -195,6 +232,41 @@ impl Scope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn accumulate_cpu_blocks_and_peak_across_generations() {
+        let mut own = Usage {
+            cpu: Duration::from_millis(120),
+            system: Duration::from_millis(20),
+            peak_bytes: 8192,
+            minor: 1,
+            read_bytes: 511,
+            ..Default::default()
+        };
+        let child = Usage {
+            cpu: Duration::from_millis(60),
+            system: Duration::from_millis(30),
+            peak_bytes: 4096,
+            minor: 2,
+            major: 4,
+            read_bytes: 513,
+            written_bytes: 1023,
+            voluntary: 7,
+            involuntary: 8,
+            ..Default::default()
+        };
+        let words = |bytes: &[u8]| {
+            bytes
+                .chunks_exact(8)
+                .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(words(&own.times(&child)), [10, 2, 3, 3]);
+        own.include(child);
+        assert_eq!(
+            words(&own.encode()),
+            [0, 130000, 0, 50000, 8, 0, 0, 0, 3, 4, 0, 2, 1, 0, 0, 0, 7, 8]
+        );
+    }
     #[test]
     fn result_register_and_retained_calls_have_the_same_terminal_counts() {
         for (raw, expected) in [

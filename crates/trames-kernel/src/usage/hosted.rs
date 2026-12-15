@@ -32,13 +32,13 @@ pub(crate) fn observe(task: &IoTask, children: &Children, who: Scope) -> Usage {
                 group.cpu_time()
             };
             Usage {
-                io: Default::default(),
                 cpu,
                 peak_bytes: group.image_peak().max(
                     task.proc_view
                         .memory_report()
                         .map_or(0, |mm| mm.peak_resident_bytes()),
                 ),
+                ..Default::default()
             }
         }
     }

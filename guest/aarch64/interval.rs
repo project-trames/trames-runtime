@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Dynamic EL1 process timers. Absolute counter deadlines share CNTV with
 //! preemption, memory recalls and blocking waits. No host clock or worker.
-use crate::schedule::Slots;
+use crate::schedule::{self, Slots};
+use trames_kernel::usage::{Scope, Usage};
+
+mod accounting;
 use crate::{irq, memory, schedule::family, time};
+pub(crate) use accounting::*;
 use core::{
     cell::RefCell,
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
     time::Duration,
 };
 use trames_kernel::timers::{Arm, Input, State};
@@ -39,10 +43,12 @@ impl Timers {
 }
 struct Table {
     banks: Slots<Option<Timers>>,
+    tasks: Slots<Usage, 0>,
+    groups: Slots<Accounts, 0>,
     real: Option<u64>,
     // Some only while a task runs. An EL1 sample stops at handoff, never
     // at the end of a blocking wait or a later task's return to EL0.
-    running: Option<(usize, Duration)>,
+    running: Option<(usize, u64)>,
 }
 struct Local(RefCell<Table>);
 // SAFETY: dynamic images run on vCPU 0 with EL1 IRQs masked. No borrow
@@ -50,11 +56,28 @@ struct Local(RefCell<Table>);
 unsafe impl Sync for Local {}
 static TABLE: Local = Local(RefCell::new(Table {
     banks: Slots::new([const { None }; 16]),
+    tasks: Slots::new([]),
+    groups: Slots::new([]),
     real: None,
     running: None,
 }));
+// Shared only with the masked exception entry/return assembly on the
+// dynamic CPU. Static SMP only reads mode (zero). No atomic RMW needed.
+#[repr(C, align(32))]
+struct Window {
+    mode: AtomicU64, // 1 for accounting, 2 when a CPU timer also needs rearming
+    returned: AtomicU64,
+    user_ticks: AtomicU64,
+}
+const _: () = assert!(
+    core::mem::offset_of!(Window, returned) == 8 && core::mem::offset_of!(Window, user_ticks) == 16
+);
 #[no_mangle]
-static CPU_INTERVALS: AtomicBool = AtomicBool::new(false);
+static CPU_WINDOW: Window = Window {
+    mode: AtomicU64::new(0),
+    returned: AtomicU64::new(0),
+    user_ticks: AtomicU64::new(0),
+};
 
 impl Table {
     fn refresh(&mut self, now: Duration, ticks: u64) {
@@ -70,47 +93,49 @@ impl Table {
             .iter()
             .flatten()
             .any(|b| b.timers[1..].iter().any(|s| s.deadline().is_some()));
-        if !cpu {
-            self.running = None;
-        }
-        CPU_INTERVALS.store(cpu, Relaxed);
+        CPU_WINDOW.mode.store(1 + u64::from(cpu), Relaxed);
         irq::interval_deadline(self.real.unwrap_or(0));
     }
-    fn charge(&mut self, now: Duration, user: bool) {
+    // All samples since the last flush belong to one task. Account user
+    // time from EL0 boundaries and the remainder as kernel time. Keep the
+    // two divisions and all task lookup off the ordinary syscall path.
+    fn charge(&mut self, ticks: u64) {
         if let Some((bank, at)) = self.running {
-            let delta = now.saturating_sub(at);
+            let total = ticks.saturating_sub(at);
+            let raw = CPU_WINDOW.user_ticks.load(Relaxed).min(total);
+            CPU_WINDOW.user_ticks.store(0, Relaxed);
+            let delta = Duration::from_nanos(time::counter_ns(total));
+            let user = Duration::from_nanos(time::counter_ns(raw));
+            self.update(schedule::slot(), bank, |u| {
+                u.cpu += delta;
+                u.system += delta - user;
+            });
             if let Some(b) = &mut self.banks[bank] {
-                if user {
-                    b.user += delta;
-                }
+                b.user += user;
                 b.prof += delta;
             }
-            self.running = Some((bank, now));
+            self.running = Some((bank, ticks));
         }
     }
 }
 
-pub fn enter() {
-    if CPU_INTERVALS.load(Relaxed) {
-        TABLE.0.borrow_mut().charge(time::monotonic(), true);
-    }
-}
 pub fn suspend() {
-    if CPU_INTERVALS.load(Relaxed) {
+    if CPU_WINDOW.mode.load(Relaxed) != 0 {
         let mut table = TABLE.0.borrow_mut();
-        table.charge(time::monotonic(), false);
+        table.charge(irq::ticks());
         table.running = None;
         irq::interval_deadline(table.real.unwrap_or(0));
     }
 }
+pub fn resume_kernel() {
+    TABLE.0.borrow_mut().running = Some((memory::bank(), irq::ticks()));
+}
 #[no_mangle]
 extern "C" fn resume_intervals() {
-    let (now, ticks) = time::sample(1);
+    let ticks = irq::ticks();
     let mut table = TABLE.0.borrow_mut();
-    table.charge(now, false);
-    let bank = memory::bank();
-    table.running = Some((bank, now));
-    let cpu = table.banks[bank]
+    table.charge(ticks);
+    let cpu = table.banks[memory::bank()]
         .as_ref()
         .and_then(|b| b.cpu_deadline(ticks));
     irq::interval_deadline(cpu.into_iter().chain(table.real).min().unwrap_or(0));
@@ -120,24 +145,33 @@ pub fn real_pending() -> bool {
     TABLE.0.borrow().real.is_some()
 }
 pub(crate) fn prepare(id: usize) -> Result<(), u32> {
-    TABLE.0.borrow_mut().banks.ensure(id, || None)
+    let mut t = TABLE.0.borrow_mut();
+    t.groups.ensure(id, Accounts::default)?;
+    t.banks.ensure(id, || None)
 }
 pub(crate) fn shutdown() {
-    TABLE.0.borrow_mut().banks = Slots::new([const { None }; 16]);
+    CPU_WINDOW.mode.store(0, Relaxed);
+    let mut t = TABLE.0.borrow_mut();
+    t.tasks = Slots::new([]);
+    t.groups = Slots::new([]);
+    t.banks = Slots::new([const { None }; 16]);
 }
-pub fn release() {
+pub fn release() -> Accounts {
     let mut table = TABLE.0.borrow_mut();
     if table.banks[memory::bank()].take().is_some() {
         let (now, ticks) = time::sample(1);
         table.refresh(now, ticks);
     }
+    let mut stats = core::mem::take(&mut table.groups[memory::bank()]);
+    stats.own.peak_bytes = stats.own.peak_bytes.max(memory::peak(memory::owner_id()));
+    stats
 }
 
 pub fn expire() {
     let count = {
         let mut table = TABLE.0.borrow_mut();
         let (now, ticks) = time::sample(1);
-        table.charge(now, false);
+        table.charge(ticks);
         for i in 0..table.banks.len() {
             let Some(b) = &mut table.banks[i] else {
                 continue;
@@ -191,7 +225,7 @@ pub fn call(number: u32, args: [u64; 6]) -> Result<u64, u32> {
     let prior = {
         let (now, ticks) = time::sample(1);
         let mut table = TABLE.0.borrow_mut();
-        table.charge(now, false);
+        table.charge(ticks);
         let entry = &mut table.banks[memory::bank()];
         let prior = entry
             .as_ref()

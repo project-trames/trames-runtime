@@ -14,7 +14,7 @@ pub(crate) fn user_fault(va: u64, esr: u64, x0: u64) -> Option<Result<bool, u32>
     }
     let (_, source) = address::missing(va, 1, fault_access(esr))?;
     let result = files::demand(source, x0, Some((va, esr)));
-    if result == Ok(false) && super::fault(va, esr) {
+    if result == Ok(false) && super::fault(va, esr, true) {
         crate::count(1);
     }
     Some(result)
@@ -24,7 +24,7 @@ pub(crate) fn user_fault(va: u64, esr: u64, x0: u64) -> Option<Result<bool, u32>
 // discarded, protected or replaced it. Retry with the current PTE and
 // never deliver a stale I/O error to a new mapping.
 pub(crate) fn finish_fault(va: u64, esr: u64, source: &super::FileFrame, ready: bool) {
-    if super::fault(va, esr) {
+    if super::fault(va, esr, true) {
         crate::count(1);
     } else if !ready
         && address::missing(va, 1, fault_access(esr)).is_some_and(|(_, file)| file == *source)
@@ -328,6 +328,8 @@ impl Probe {
                 }
             }
             113 | 114 => self.output(b, 16)?,
+            153 if a != 0 => self.output(a, 32)?,
+            165 if trames_kernel::usage::Scope::parse(a as i32).is_ok() => self.output(b, 144)?,
             115 => {
                 self.input(c, 16)?;
                 self.output(d, 16)?;

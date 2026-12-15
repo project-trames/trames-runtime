@@ -170,6 +170,9 @@ impl Page {
     fn update(&self, i: usize) {
         publish(address(i), self.translation());
     }
+    fn charged(&self) -> bool {
+        self.resident && !self.zero
+    }
     fn discard(&mut self) -> Option<Private> {
         self.resident = false;
         self.zero = false;
@@ -210,6 +213,7 @@ impl Map {
         self.volume = 0;
     }
     fn set(&mut self, i: usize, next: Page) {
+        sparse::dense_change(owner_id(), self.pages[i].charged(), next.charged());
         self.files += usize::from(next.open.is_some());
         self.files -= usize::from(self.pages[i].open.is_some());
         self.volume += usize::from(next.file.is_some());
@@ -219,15 +223,14 @@ impl Map {
     }
 }
 // Charged once per mapping here, unlike sysinfo's physical frame count.
-// Count on explicit proc reads, not in the page fault or fork paths.
+// Only procfs needs the virtual size scan. Peak RSS queries are O(1).
 pub(crate) fn footprint(id: usize) -> (u64, usize) {
-    let (mut bytes, mut resident) = sparse::footprint(id);
+    let (mut bytes, resident) = sparse::footprint(id);
     // SAFETY: immutable snapshot in EL1, outside any map edit or switch.
     let map = unsafe { &*metadata(id) };
     for i in map.touched.indices() {
         if map.mapped[i] {
             bytes += PAGE_SIZE;
-            resident += usize::from(map.pages[i].resident && !map.pages[i].zero);
         }
     }
     (bytes, resident)
@@ -265,6 +268,7 @@ pub(super) fn revoke_eof() {
         for i in m.touched.indices() {
             let p = &mut m.pages[i];
             if p.resident && p.file.as_ref().is_some_and(Frame::beyond) {
+                sparse::dense_change(id, p.charged(), false);
                 let _old = p.discard();
                 if id == owner_id() {
                     p.update(i);
@@ -405,6 +409,7 @@ pub fn install(va: u64, rights: Permissions, page: ImagePage) {
         if rights.execute {
             clean_code(frame);
         }
+        sparse::dense_change(owner_id(), false, true);
         m.pages[i] = Page {
             origin,
             offset,
@@ -479,8 +484,14 @@ pub(crate) fn fault_signal(va: u64, access: Access) -> (u32, i32) {
     })
 }
 pub(in crate::memory) fn admit(va: u64, access: Access) -> bool {
+    resolve(va, access, false)
+}
+
+// Charge only the successful transition, whether the first access came
+// from an EL0 exception or an EL1 user copy. A repeated pin is a hit.
+pub(in crate::memory) fn resolve(va: u64, access: Access, major: bool) -> bool {
     if sparse::contains(va) {
-        return sparse::admit(va, access);
+        return sparse::admit(va, access, major);
     }
     let i = index(va);
     with_map(|m| {
@@ -498,6 +509,7 @@ pub(in crate::memory) fn admit(va: u64, access: Access) -> bool {
                     return false;
                 }
                 private.promote();
+                crate::interval::fault(major);
                 page.update(i);
             }
             return true;
@@ -514,6 +526,8 @@ pub(in crate::memory) fn admit(va: u64, access: Access) -> bool {
             } else if page.resident {
                 return true;
             }
+            crate::interval::fault(major);
+            sparse::dense_change(owner_id(), page.charged(), true);
             page.resident = true;
             page.update(i);
             return true;
@@ -542,6 +556,8 @@ pub(in crate::memory) fn admit(va: u64, access: Access) -> bool {
                 },
             );
         }
+        crate::interval::fault(major);
+        sparse::dense_change(owner_id(), page.charged(), !zero);
         page.resident = true;
         page.zero = zero;
         page.update(i);
@@ -808,7 +824,10 @@ pub fn mapping(number: u32, a: [u64; 6]) -> Result<u64, u32> {
                         p.rights = rights;
                         None
                     }
-                    AnonymousEdit::Discard => p.discard(),
+                    AnonymousEdit::Discard => {
+                        sparse::dense_change(owner_id(), p.charged(), false);
+                        p.discard()
+                    }
                     AnonymousEdit::Unmap => unreachable!(),
                 };
                 p.update(i);

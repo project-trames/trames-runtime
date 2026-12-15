@@ -221,6 +221,7 @@ fn reserve() -> Result<Key, u32> {
     if index >= BOOT {
         EXTRA.0.borrow_mut().ensure(index - BOOT, blank)?;
     }
+    super::interval::prepare_task(index)?;
     family::prepare(index)?;
     super::files::prepare_slot(index)?;
     smp::lock(&QUEUE).as_mut().unwrap().queue.claim(index)
@@ -389,6 +390,7 @@ pub fn set_tid_address(address: u64) -> u64 {
 fn retire(task: Key, status: u64) {
     if super::exec::enabled() {
         release_robust();
+        super::interval::suspend();
     }
     let mut last = false;
     if super::exec::enabled() {
@@ -396,11 +398,11 @@ fn retire(task: Key, status: u64) {
         family::pidfd::retire(task);
         if let Some((code, fatal)) = family::leave(task, status) {
             super::files::release_image(current().tgid);
-            super::interval::release();
+            let usage = super::interval::release();
             if memory::bank() != 0 {
                 let pid = current().tgid;
                 super::files::pty::retire(pid);
-                family::exit(pid, code, fatal);
+                family::exit(pid, code, fatal, usage);
                 last = true;
             }
         }
@@ -682,6 +684,11 @@ pub fn park_io(wait: bool) {
     }
 }
 
+pub(crate) fn block_io(slot: usize, write: bool, n: usize) {
+    let bank = owned(slot).0.borrow().bank;
+    super::interval::block_io(slot, bank, write, n);
+}
+
 pub fn complete_io() -> bool {
     use super::files::Outcome;
     let value = match super::files::complete() {
@@ -762,7 +769,6 @@ fn clear_vectors(_image: *mut Vectors) {
 #[no_mangle]
 extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut Vectors) {
     assert!(!smp::pin().disabled());
-    super::interval::suspend();
     if action == Action::Exec {
         clear_vectors(_image);
         return;
@@ -782,6 +788,7 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut Vector
         }
     }
     if action == Action::Freeze {
+        super::interval::suspend();
         // The slot stays Active. No other CPU can select its saved
         // frame, and the running thread is not counted as a transfer.
         save(old, *frame, _image);
@@ -970,6 +977,12 @@ fn select(
     frame: *mut Frame,
     _image: *mut Vectors,
 ) {
+    // A blocked task also switches out when the next owner is idle.
+    // A yield or expired slice counts only on actual transfer.
+    let mut switching = None;
+    if super::exec::enabled() && departure.is_some() {
+        super::interval::suspend();
+    }
     let (task, result, compete) = loop {
         let mut owner = smp::lock(&QUEUE);
         let run = owner.get_or_insert_with(Run::default);
@@ -986,6 +999,7 @@ fn select(
                 }
                 other => other,
             };
+            switching = Some(matches!(out, Departure::Park(_)));
             q.handoff(out);
         }
         if let Some((task, _)) = q.select() {
@@ -1038,6 +1052,13 @@ fn select(
             smp::sleep();
         }
     };
+    if super::exec::enabled() {
+        if let Some(voluntary) = switching {
+            if voluntary || task != active() {
+                super::interval::switched(voluntary);
+            }
+        }
+    }
     restore_task(task, result, frame, _image, true, compete);
 }
 
@@ -1071,6 +1092,7 @@ fn restore_task(
         let remaining = slot.remaining.take();
         drop(slot);
         family::restore(task, bank);
+        super::interval::resume_kernel();
         if let Some(ticks) = remaining {
             let addr = match next.x[8] as u32 {
                 101 => next.x[1],

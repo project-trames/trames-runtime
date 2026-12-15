@@ -333,7 +333,6 @@ pub fn rotations() -> u64 {
 
 #[no_mangle]
 extern "C" fn dispatch_irq() -> Action {
-    super::interval::enter();
     acknowledge(true, false)
 }
 

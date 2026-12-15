@@ -61,6 +61,10 @@ pub(super) struct Space {
     files: Files,
     // Shared volume translations retain their clean frame in the file interval.
     count: usize,
+    // Dense and sparse mappings share one high-water mark. Shadow zero
+    // translations are not resident, private and file mappings both count.
+    dense: usize,
+    high: usize,
     tables: usize,
     volume: usize,
     stack: u64,
@@ -128,10 +132,28 @@ pub(super) fn visit(
     Ok(())
 }
 
+pub(crate) fn peak(id: usize) -> usize {
+    // SAFETY: sampled outside the owner’s page edits on the dynamic CPU.
+    unsafe { (*state(id)).high * PAGE_SIZE as usize }
+}
+
+// Dense metadata and Space are disjoint, and only the dynamic CPU
+// edits either. Never called during a sparse map transaction.
+pub(super) fn dense_change(id: usize, was: bool, now: bool) {
+    if was != now {
+        let space = unsafe { &mut *state(id) };
+        space.dense = space.dense + usize::from(now) - usize::from(was);
+        space.observe();
+    }
+}
+
 pub(super) fn footprint(id: usize) -> (u64, usize) {
     // SAFETY: single dynamic CPU, outside a mapping operation.
     let space = unsafe { &*state(id) };
-    (space.ranges.mapped_bytes(), space.count + space.volume)
+    (
+        space.ranges.mapped_bytes(),
+        space.count + space.volume + space.dense,
+    )
 }
 
 pub(super) fn contains(va: u64) -> bool {
@@ -178,6 +200,8 @@ pub(super) fn entry(va: u64) -> *mut u64 {
 pub(super) fn reset(id: usize) {
     // SAFETY: the owner is detached and its ASID has been invalidated.
     let s = unsafe { &mut *state(id) };
+    s.dense = 0;
+    s.high = 0;
     s.ranges.clear();
     s.stack = 0;
     if s.tables != 0 {
@@ -209,6 +233,10 @@ pub(super) fn fork(child: usize) {
         dst.files = src.files.clone();
         dst.count = src.count;
         dst.volume = src.volume;
+        dst.dense = src.dense;
+        // A fork starts with the inherited resident set, never the
+        // parent's historical maximum.
+        dst.high = dst.count + dst.volume + dst.dense;
         for window in WINDOWS {
             tables::walk(parent, window, false, |va, ptr, mut pte| {
                 let frame = pte & FRAME;
@@ -260,6 +288,9 @@ fn translation(frame: u64, mut rights: Permissions, shared_write: bool) -> u64 {
 }
 
 impl Space {
+    fn observe(&mut self) {
+        self.high = self.high.max(self.count + self.volume + self.dense);
+    }
     fn retire(&mut self, pa: u64) {
         if volume(pa) {
             self.volume -= 1;
@@ -307,7 +338,7 @@ pub(crate) fn prepare_stack(sp: u64) {
             .unwrap();
     });
     for va in (sp & !(PAGE_SIZE - 1)..STACK_TOP).step_by(PAGE_SIZE as usize) {
-        assert!(admit(va, Access::Write));
+        assert!(admit(va, Access::Write, false));
     }
 }
 impl Space {
@@ -331,7 +362,7 @@ impl Space {
     }
 }
 
-pub(super) fn admit(va: u64, access: Access) -> bool {
+pub(super) fn admit(va: u64, access: Access, major: bool) -> bool {
     active(|s| {
         let Some(rights) = s
             .ranges
@@ -363,6 +394,7 @@ pub(super) fn admit(va: u64, access: Access) -> bool {
                 frames::forget(old);
                 publish(aligned, translation(old, rights, false));
             }
+            crate::interval::fault(major);
             return true;
         }
         let file = s.files.get(aligned);
@@ -412,6 +444,8 @@ pub(super) fn admit(va: u64, access: Access) -> bool {
         } else if frame != ZERO {
             s.count += 1;
         }
+        s.observe();
+        crate::interval::fault(major);
         crate::memory::publish_at(aligned, translation(frame, rights, writable), ptr);
         true
     })

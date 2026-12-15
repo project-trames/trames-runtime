@@ -193,6 +193,18 @@ sync_entry:
     xpairs stp
     mov x19, #0
 .Lsaved:
+    // Exception entry synchronizes the virtual counter read. Only the
+    // single dynamic CPU writes this window. All scratch GPRs are saved.
+    adrp x9, CPU_WINDOW
+    add x9, x9, :lo12:CPU_WINDOW
+    ldr x10, [x9]
+    cbz x10, .Laccounted
+    mrs x10, cntvct_el0
+    ldp x11, x12, [x9,#8]
+    sub x10, x10, x11
+    add x12, x12, x10
+    str x12, [x9,#16]
+.Laccounted:
     mrs x9, sp_el0
     stp x30, x9, [sp,#240]
     mrs x9, elr_el1
@@ -234,11 +246,19 @@ sync_entry:
 .endif
     bl switch_task
 .Lreturn_user:
-    // No accounting call on the unarmed path, including static SMP.
-    adrp x9, CPU_INTERVALS
-    ldrb w9, [x9, :lo12:CPU_INTERVALS]
-    cbz w9, 4f
+    // Static SMP bypasses dynamic task accounting.
+    adrp x9, CPU_WINDOW
+    add x9, x9, :lo12:CPU_WINDOW
+    ldr x10, [x9]
+    cbz x10, 4f
+    tbz x10, #1, .Lsample
     bl resume_intervals
+    adrp x9, CPU_WINDOW
+    add x9, x9, :lo12:CPU_WINDOW
+.Lsample:
+    isb
+    mrs x10, cntvct_el0
+    str x10, [x9,#8]
 4:
 .if kernel_simd
     ldr x9, [sp,#512]

@@ -19,9 +19,15 @@ use trames_kernel::{
     user_access::Failure,
 };
 
+use crate::interval::{self, Accounts};
+struct Zombie {
+    status: process::Status,
+    usage: Accounts,
+    switches: (u64, u64),
+}
 struct Child {
     start: u64,
-    zombie: Option<alloc::boxed::Box<process::Status>>,
+    zombie: Option<alloc::boxed::Box<Zombie>>,
     pidfd: Option<Rc<files::pidfd::Target>>,
     session: u32,
     execed: bool,
@@ -75,6 +81,12 @@ pub(crate) struct ProcessView {
     pub threads: u32,
     pub state: u8,
     pub task: process::Status,
+    pub usage: Accounts,
+    pub switches: (u64, u64),
+}
+fn switches(slot: usize) -> (u64, u64) {
+    let thread = interval::thread(slot);
+    (thread.voluntary, thread.involuntary)
 }
 pub(crate) fn view(pid: u32) -> Result<ProcessView, u32> {
     let family = FAMILY.0.borrow();
@@ -96,7 +108,9 @@ pub(crate) fn view(pid: u32) -> Result<ProcessView, u32> {
             space: None,
             threads: 1,
             state: b'Z',
-            task: c.zombie.as_deref().unwrap().clone(),
+            task: c.zombie.as_deref().unwrap().status.clone(),
+            usage: c.zombie.as_deref().unwrap().usage,
+            switches: c.zombie.as_deref().unwrap().switches,
         });
     }
     let (members, stopped) = groups::inspect(pid).ok_or(3u32)?;
@@ -142,6 +156,8 @@ pub(crate) fn view(pid: u32) -> Result<ProcessView, u32> {
         exit: 0,
         space,
         threads: members.len(),
+        usage: interval::process(source.bank),
+        switches: switches(slot),
         state,
         task,
     })
@@ -296,7 +312,7 @@ pub fn create(
     Ok((task.tid.into(), plan.vfork))
 }
 
-pub(super) fn exit(pid: u32, status: u64, failure: bool) {
+pub(super) fn exit(pid: u32, status: u64, failure: bool, usage: Accounts) {
     // PID 1 may translate a worker's fatal signal into a clean exit.
     // Record the first abnormal termination even when the bank is reused.
     if failure && matches!(status, 4 | 6 | 7 | 8 | 11) {
@@ -341,7 +357,11 @@ pub(super) fn exit(pid: u32, status: u64, failure: bool) {
                 files::proc_reap(pid);
                 *item = None
             } else {
-                child.zombie = Some(alloc::boxed::Box::new(with_state(process::State::status)));
+                child.zombie = Some(alloc::boxed::Box::new(Zombie {
+                    status: with_state(process::State::status),
+                    switches: switches(active().slot),
+                    usage,
+                }));
             }
         } else if child.parent == pid {
             if let Some(owner) = &child.record.owner {
@@ -390,6 +410,33 @@ fn wake_parent(parent: Key) {
     }
 }
 
+// A stopped child may still run later. Only its final exit freezes
+// the counters. A zombie no longer has a live scheduler or memory slot.
+fn child_usage(child: &Child) -> Accounts {
+    if let Some(zombie) = &child.zombie {
+        return zombie.usage;
+    }
+    let bank = groups::bank_of(child.record.id).unwrap();
+    let space = child.borrowed.map_or(bank, |(owner, _)| owner);
+    let mut group = interval::process(bank);
+    group.own.peak_bytes = group.own.peak_bytes.max(memory::peak(space));
+    group
+}
+
+pub(crate) fn cpu_usage(pid: u32) -> Option<trames_kernel::usage::Usage> {
+    if pid == 1 {
+        return Some(interval::process(0).own);
+    }
+    FAMILY
+        .0
+        .borrow()
+        .children
+        .iter()
+        .flatten()
+        .find(|c| c.record.id == pid)
+        .map(|child| child_usage(child).own)
+}
+
 fn selected(parent: &Key, request: Wait) -> Option<Output> {
     let mut family = FAMILY.0.borrow_mut();
     let pid = task_pid(parent.slot);
@@ -402,14 +449,12 @@ fn selected(parent: &Key, request: Wait) -> Option<Output> {
         }
         found = true;
         if let Some(event) = request.select(&mut child.record) {
-            let output = Output::selected(
-                request,
-                event,
-                child.record.id,
-                child.uid,
-                Default::default(),
-            );
+            let usage = child_usage(child).total();
+            let output = Output::selected(request, event, child.record.id, child.uid, usage);
             if child.record.reaped {
+                // Linux consumes before copyout. Neither WNOWAIT nor a
+                // resumed output cursor charges a second time.
+                interval::reap(usage);
                 child.publish();
                 files::proc_reap(child.record.id);
                 *item = None;

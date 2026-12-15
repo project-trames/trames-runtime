@@ -1117,6 +1117,7 @@ impl Files {
 
     fn complete(&mut self) -> Outcome {
         let mut truncated = false;
+        let direction = self.root.pending_write();
         let Some(result) = self.root.complete(
             memory::changed,
             |data| {
@@ -1141,6 +1142,11 @@ impl Files {
             return Outcome::Stale;
         };
         let resume = self.resume.take().unwrap();
+        if let (Some(write), Ok(n), Resume::Transfer(slot) | Resume::Buffer(slot, _)) =
+            (direction, result, &resume)
+        {
+            crate::schedule::block_io(*slot, write, n);
+        }
         Outcome::Ready(match resume {
             Resume::Bind(binding) => binding.complete(self, result),
             Resume::Open(task, ticket, mut slot) => {

@@ -183,7 +183,7 @@ def check_service(fields, reconnect, *, guest_firefox=False):
     queued, observed = map(int, fields['IO'].split()[:2])
     # Native code-server 4.141.0 also reports one forced cleanup on
     # normal exit and two after a reconnect. Check relay drain separately.
-    expected_missing = {'165', '425'}
+    expected_missing = {'425'}
     if guest_firefox:
         expected_missing.update({'60', '167'})
     warnings = log.count('a socket was left hanging')

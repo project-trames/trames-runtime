@@ -143,13 +143,23 @@ pub fn process_file(pid: u32, leaf: &[u8]) -> Result<Vec<u8>, u32> {
             out.extend_from_slice(name);
             out.extend_from_slice(&[b')', b' ', view.state]);
             // Linux fields 4..52. No register addresses are exposed.
-            // Per-task CPU times and fault counters are not yet collected.
+            use trames_kernel::usage::ticks;
             let (bytes, rss) = view.space.map(memory::footprint).unwrap_or_default();
             let mut fields = [0i64; 49];
             fields[0] = view.parent.into();
             fields[1] = view.group.into();
             fields[2] = view.session.into();
             fields[8 - 4] = -1;
+            let own = view.usage.own;
+            let kids = view.usage.children;
+            fields[10 - 4] = own.minor as i64;
+            fields[11 - 4] = kids.minor as i64;
+            fields[12 - 4] = own.major as i64;
+            fields[13 - 4] = kids.major as i64;
+            fields[14 - 4] = ticks(own.user()) as i64;
+            fields[15 - 4] = ticks(own.system) as i64;
+            fields[16 - 4] = ticks(kids.user()) as i64;
+            fields[17 - 4] = ticks(kids.system) as i64;
             fields[18 - 4] = (20 + task.nice).into();
             fields[19 - 4] = task.nice.into();
             fields[20 - 4] = view.threads.into();
@@ -201,6 +211,7 @@ pub fn process_file(pid: u32, leaf: &[u8]) -> Result<Vec<u8>, u32> {
             if let Some(id) = view.space {
                 let (bytes, rss) = memory::footprint(id);
                 writeln!(text, "VmSize:\t{} kB\nVmRSS:\t{} kB", bytes / 1024, rss * 4).unwrap();
+                writeln!(text, "VmHWM:\t{} kB", memory::peak(id) / 1024).unwrap();
                 writeln!(text, "VmPTE:\t{} kB", memory::page_table_kb(id)).unwrap();
             }
             writeln!(
@@ -219,6 +230,12 @@ pub fn process_file(pid: u32, leaf: &[u8]) -> Result<Vec<u8>, u32> {
                 text,
                 "NoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\nCpus_allowed:\t1\nCpus_allowed_list:\t0",
                 u8::from(task.nnp), task.seccomp.0, task.seccomp.1
+            )
+            .unwrap();
+            writeln!(
+                text,
+                "voluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}",
+                view.switches.0, view.switches.1
             )
             .unwrap();
             out.extend_from_slice(text.as_bytes());
