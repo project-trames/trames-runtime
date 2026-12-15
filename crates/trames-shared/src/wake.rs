@@ -123,51 +123,95 @@ pub(crate) fn notify(signals: &[Arc<IoSignal>]) -> BTreeSet<u64> {
 
 pub type Listeners = BTreeMap<u64, Weak<IoSignal>>;
 
-/// One resource's registrations. Map insertion and snapshotting may allocate.
-/// Use a lock that permits allocation, never a preemption-disabled spin gate.
-pub struct WakeQueue<L: Lock<Listeners>> {
-    armed: AtomicUsize,
+/// Listener storage only. Queue owns the register/retry handshake and
+/// selection policy. Publish and disarm while holding the registry guard.
+pub trait Registry {
+    type Key;
+    fn insert(&self, signal: &Arc<IoSignal>, publish: impl FnOnce()) -> Self::Key;
+    fn remove(&self, key: &Self::Key, disarm: impl FnOnce());
+    fn snapshot(&self) -> Vec<Arc<IoSignal>>;
+    #[cfg(test)]
+    fn is_empty(&self) -> bool;
+}
+
+pub struct Map<L> {
     next: AtomicU64,
     listeners: L,
 }
-impl<L: Lock<Listeners>> Default for WakeQueue<L> {
+impl<L: Lock<Listeners>> Default for Map<L> {
     fn default() -> Self {
         Self {
-            armed: AtomicUsize::new(0),
             next: AtomicU64::new(0),
             listeners: L::from(Listeners::new()),
         }
     }
 }
-impl<L: Lock<Listeners>> WakeQueue<L> {
-    #[must_use = "keep the registration until retry, cancellation or completion"]
-    pub fn subscribe(&self, signal: &Arc<IoSignal>) -> u64 {
+impl<L: Lock<Listeners>> Registry for Map<L> {
+    type Key = u64;
+    fn insert(&self, signal: &Arc<IoSignal>, publish: impl FnOnce()) -> u64 {
         let mut listeners = self.listeners.guard();
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         listeners.insert(id, Arc::downgrade(signal));
-        // Subscribe, then retry the resource before parking. Atomic resources
-        // pair this RMW with notify_atomic: either the retry sees the change,
-        // or the changer sees this subscription. Separate flag/counter loads
-        // would allow store buffering and a lost wake on ARM.
-        self.armed.fetch_or(1, Ordering::AcqRel);
-        drop(listeners);
+        publish();
         id
     }
-    pub fn unsubscribe(&self, id: u64) {
+    fn remove(&self, id: &u64, disarm: impl FnOnce()) {
         let mut listeners = self.listeners.guard();
-        listeners.remove(&id);
+        let retired = listeners.remove(id);
         if listeners.is_empty() {
-            self.armed.fetch_and(!1, Ordering::Relaxed);
+            disarm();
         }
+        drop(listeners);
+        drop(retired);
+    }
+    fn snapshot(&self) -> Vec<Arc<IoSignal>> {
+        self.listeners
+            .guard()
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.listeners.guard().is_empty()
+    }
+}
+
+/// Map insertion and snapshotting require a gate that permits allocation.
+pub type WakeQueue<L> = Queue<Map<L>>;
+
+#[cfg(not(feature = "hosted"))]
+pub(crate) mod resident;
+
+#[derive(Default)]
+pub struct Queue<R> {
+    armed: AtomicUsize,
+    listeners: R,
+}
+impl<R: Registry> Queue<R> {
+    #[must_use = "keep the registration until retry, cancellation or completion"]
+    pub fn subscribe(&self, signal: &Arc<IoSignal>) -> R::Key {
+        self.listeners.insert(signal, || {
+            // Subscribe, then retry the resource before parking. Atomic resources
+            // pair this RMW with notify_atomic: either the retry sees the change,
+            // or the changer sees this subscription. Separate flag/counter loads
+            // would allow store buffering and a lost wake on ARM.
+            self.armed.fetch_or(1, Ordering::AcqRel);
+        })
+    }
+    pub fn unsubscribe(&self, id: R::Key) {
+        self.unsubscribe_ref(&id)
+    }
+    pub(crate) fn unsubscribe_ref(&self, id: &R::Key) {
+        self.listeners.remove(id, || {
+            self.armed.fetch_and(!1, Ordering::Relaxed);
+        });
     }
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        let listeners = self.listeners.guard();
-        assert_eq!(
-            listeners.is_empty(),
-            self.armed.load(Ordering::Relaxed) == 0
-        );
-        listeners.is_empty()
+        let empty = self.listeners.is_empty();
+        assert_eq!(empty, self.armed.load(Ordering::Relaxed) == 0);
+        empty
     }
     /// Subscribe then retry an actual mutex before parking. The AArch64 full
     /// fence is paid only by wait registration and orders publication before
@@ -219,13 +263,8 @@ impl<L: Lock<Listeners>> WakeQueue<L> {
         if self.armed.fetch_or(0, Ordering::Release) == 0 {
             return;
         }
-        let signals: Vec<_> = self
-            .listeners
-            .guard()
-            .values()
-            .filter_map(Weak::upgrade)
-            .filter(|s| !Arc::ptr_eq(s, excluded))
-            .collect();
+        let mut signals = self.listeners.snapshot();
+        signals.retain(|s| !Arc::ptr_eq(s, excluded));
         notify(&signals);
     }
     pub fn notify_locked(&self) {
@@ -235,12 +274,7 @@ impl<L: Lock<Listeners>> WakeQueue<L> {
         }
     }
     fn notify(&self) {
-        let signals: Vec<_> = self
-            .listeners
-            .guard()
-            .values()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let signals = self.listeners.snapshot();
         // Never enter the scheduler holding a resource or subscription lock.
         notify(&signals);
     }

@@ -22,6 +22,10 @@ mod arena;
 pub fn trames_guest_cpu() -> usize {
     usize::from(smp::secondary())
 }
+#[unsafe(no_mangle)]
+pub fn trames_guest_preemption() -> &'static Preemption {
+    smp::pin()
+}
 fn boot_cpu() -> bool {
     !smp::secondary()
 }

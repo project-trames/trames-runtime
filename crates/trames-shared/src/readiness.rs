@@ -2,10 +2,10 @@
 //! Resource notifications, independent of the scheduler and descriptor tables.
 use crate::prelude::*;
 use crate::time::Instant;
+use crate::wake::{Queue, Registry};
 use crate::IoSignal;
 #[cfg(test)]
 use crate::IoWake;
-use crate::{Listeners, Lock, WakeQueue};
 use alloc::sync::Arc;
 #[cfg(feature = "hosted")]
 use alloc::sync::Weak;
@@ -68,41 +68,18 @@ impl core::fmt::Display for ResourcePending {
 }
 impl core::error::Error for ResourcePending {}
 
-/// Only the listener lock depends on local scheduling. It must permit
-/// allocation and the wake callback runs after its guard has been dropped.
-pub struct QueueReadiness<L: Lock<Listeners>> {
-    queue: WakeQueue<L>,
+#[cfg(feature = "hosted")]
+type Interests = crate::wake::Map<Mutex<crate::Listeners>>;
+#[cfg(not(feature = "hosted"))]
+type Interests = crate::wake::resident::Interests;
+
+/// One original resource and one queue in either deployment. Retain the
+/// exact owner until cancellation so a key cannot reach a different FIFO.
+#[derive(Default)]
+pub struct Readiness {
+    queue: Queue<Interests>,
     #[cfg(feature = "hosted")]
     driver: OnceLock<Weak<dyn ReadinessDriver>>,
-}
-impl<L: Lock<Listeners>> Default for QueueReadiness<L> {
-    fn default() -> Self {
-        Self {
-            queue: Default::default(),
-            #[cfg(feature = "hosted")]
-            driver: Default::default(),
-        }
-    }
-}
-
-#[cfg(feature = "hosted")]
-pub type Readiness = QueueReadiness<Mutex<Listeners>>;
-#[cfg(not(feature = "hosted"))]
-pub use QueueReadiness as Readiness;
-
-// Keep a thin, concrete Arc on the existing Hosted hot path. A Guest
-// operation may subscribe to queues with different lock implementations.
-#[cfg(feature = "hosted")]
-type Owner = Readiness;
-#[cfg(not(feature = "hosted"))]
-type Owner = dyn Unsubscribe + Send + Sync;
-trait Unsubscribe {
-    fn remove(&self, id: u64);
-}
-impl<L: Lock<Listeners>> Unsubscribe for QueueReadiness<L> {
-    fn remove(&self, id: u64) {
-        self.queue.unsubscribe(id);
-    }
 }
 
 #[cfg(feature = "hosted")]
@@ -206,8 +183,8 @@ impl DynamicHost {
     }
 }
 pub struct IoSubscription {
-    source: Option<Arc<Owner>>,
-    id: u64,
+    source: Option<Arc<Readiness>>,
+    id: <Interests as Registry>::Key,
     #[cfg(feature = "hosted")]
     host: Option<HostBinding>,
     #[cfg(feature = "hosted")]
@@ -232,52 +209,39 @@ impl Readiness {
         }
     }
 }
-macro_rules! subscriptions {
-    () => {
-        pub fn subscribe(self: &Arc<Self>, signal: &Arc<IoSignal>) -> IoSubscription {
-            let id = self.queue.subscribe(signal);
-            #[cfg(feature = "hosted")]
-            let driver = self.driver.get().and_then(Weak::upgrade);
-            #[cfg(feature = "hosted")]
-            let host_error = driver
-                .as_ref()
-                .filter(|d| d.external())
-                .and_then(|driver| match signal.host_events() {
-                    Ok(Some(events)) => driver.attach(events).err(),
-                    Ok(None) => None,
-                    Err(error) => Some(error),
-                })
-                .map(Arc::new);
-            IoSubscription {
-                source: Some(self.clone()),
-                id,
-                #[cfg(feature = "hosted")]
-                host: None,
-                #[cfg(feature = "hosted")]
-                host_error,
-                #[cfg(feature = "hosted")]
-                external: false,
-                dynamic: None,
-                retained_signal: None,
-            }
-        }
-        pub fn subscribe_mutex(self: &Arc<Self>, signal: &Arc<IoSignal>) -> IoSubscription {
-            let subscription = self.subscribe(signal);
-            self.queue.before_mutex_retry();
-            subscription
-        }
-    };
-}
-#[cfg(feature = "hosted")]
 impl Readiness {
-    subscriptions!();
-}
-#[cfg(not(feature = "hosted"))]
-impl<L: Lock<Listeners> + Send + Sync + 'static> Readiness<L> {
-    subscriptions!();
-}
-
-impl<L: Lock<Listeners>> QueueReadiness<L> {
+    pub fn subscribe(self: &Arc<Self>, signal: &Arc<IoSignal>) -> IoSubscription {
+        let id = self.queue.subscribe(signal);
+        #[cfg(feature = "hosted")]
+        let driver = self.driver.get().and_then(Weak::upgrade);
+        #[cfg(feature = "hosted")]
+        let host_error = driver
+            .as_ref()
+            .filter(|d| d.external())
+            .and_then(|driver| match signal.host_events() {
+                Ok(Some(events)) => driver.attach(events).err(),
+                Ok(None) => None,
+                Err(error) => Some(error),
+            })
+            .map(Arc::new);
+        IoSubscription {
+            source: Some(self.clone()),
+            id,
+            #[cfg(feature = "hosted")]
+            host: None,
+            #[cfg(feature = "hosted")]
+            host_error,
+            #[cfg(feature = "hosted")]
+            external: false,
+            dynamic: None,
+            retained_signal: None,
+        }
+    }
+    pub fn subscribe_mutex(self: &Arc<Self>, signal: &Arc<IoSignal>) -> IoSubscription {
+        let subscription = self.subscribe(signal);
+        self.queue.before_mutex_retry();
+        subscription
+    }
     pub fn notify_mutex_unlock(&self) {
         self.queue.notify_mutex_unlock()
     }
@@ -438,7 +402,7 @@ impl IoSubscription {
 impl Drop for IoSubscription {
     fn drop(&mut self) {
         let Some(source) = &self.source else { return };
-        source.remove(self.id);
+        source.queue.unsubscribe_ref(&self.id);
     }
 }
 
@@ -626,9 +590,7 @@ mod resource_tests {
         time::Duration,
     };
 
-    // Run the same ownership protocol against both representations, with
-    // the unit test lock supplied independently of any native event driver.
-    type Queue = QueueReadiness<std::sync::Mutex<Listeners>>;
+    type Queue = Readiness;
     struct Resource {
         queue: Arc<Queue>,
         deadline: Instant,
@@ -695,5 +657,90 @@ mod resource_tests {
         let raw = ResourcePending::add_progress(raw, 17);
         assert_eq!(raw.raw_os_error(), Some(11));
         assert!(ResourcePending::detail(&raw).is_none());
+    }
+
+    #[test]
+    fn original_queue_preserves_exclusive_order_across_cancellation_and_reentry() {
+        let queue = Arc::new(Readiness::default());
+        let target: Arc<dyn IoWake> = Arc::new(Task(AtomicUsize::new(0)));
+        let [a, b, ordinary] = [1, 2, 3].map(|pid| IoSignal::new(pid, Arc::downgrade(&target)));
+        let owner = queue.clone();
+        let child = ordinary.clone();
+        let first = IoSignal::exclusive(&a, 101, move || {
+            drop(owner.subscribe(&child));
+            true
+        });
+        let second = IoSignal::exclusive(&b, 101, || true);
+        let old = queue.subscribe_mutex(&first);
+        let next = queue.subscribe(&second);
+        let both = queue.subscribe(&ordinary);
+        queue.notify_mutex_unlock();
+        assert!(a.ready() && !b.ready() && ordinary.ready());
+        ordinary.reset();
+        queue.notify_atomic_except(&ordinary);
+        assert!(b.ready() && !ordinary.ready());
+        drop(old);
+        a.reset();
+        b.reset();
+        queue.notify_locked();
+        assert!(!a.ready() && b.ready() && ordinary.ready());
+        drop((next, both));
+        assert!(queue.queue.is_empty());
+    }
+
+    #[test]
+    fn concurrent_subscription_churn_never_loses_a_stable_listener() {
+        let queue = Arc::new(Readiness::default());
+        let target: Arc<dyn IoWake> = Arc::new(Task(AtomicUsize::new(0)));
+        let transient = IoSignal::new(1, Arc::downgrade(&target));
+        let stable = IoSignal::new(2, Arc::downgrade(&target));
+        let start = std::sync::Barrier::new(5);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut current = queue.subscribe(&transient);
+                    start.wait();
+                    for _ in 0..2048 {
+                        let next = queue.subscribe(&transient);
+                        drop(current);
+                        current = next;
+                    }
+                });
+            }
+            start.wait();
+            let _keep = queue.subscribe(&stable);
+            for _ in 0..2048 {
+                stable.reset();
+                queue.notify_atomic();
+                assert!(stable.ready());
+            }
+        });
+        assert!(queue.queue.is_empty());
+        stable.reset();
+        queue.notify_atomic();
+        assert!(!stable.ready());
+    }
+
+    #[test]
+    fn large_registration_set_unlinks_out_of_order_and_releases_dead_signals() {
+        let queue = Arc::new(Readiness::default());
+        let target: Arc<dyn IoWake> = Arc::new(Task(AtomicUsize::new(0)));
+        let signal = IoSignal::new(1, Arc::downgrade(&target));
+        let registrations = (0..8193)
+            .map(|_| queue.subscribe(&signal))
+            .collect::<Vec<_>>();
+        assert_eq!(Arc::weak_count(&signal), registrations.len());
+        let (odd, even): (Vec<_>, Vec<_>) = registrations
+            .into_iter()
+            .enumerate()
+            .partition(|(i, _)| i % 2 != 0);
+        drop(odd);
+        assert_eq!(Arc::weak_count(&signal), even.len());
+        queue.notify_atomic();
+        assert!(signal.ready());
+        drop(signal);
+        queue.notify_atomic();
+        drop(even);
+        assert!(queue.queue.is_empty());
     }
 }

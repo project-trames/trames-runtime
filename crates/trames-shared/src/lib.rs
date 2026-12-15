@@ -35,6 +35,8 @@ pub mod local;
 pub use local::thread_local;
 mod lock;
 pub mod memory;
+pub mod queue;
+pub mod spin;
 mod syscall_dispatch;
 pub use lock::Lock;
 pub mod time;

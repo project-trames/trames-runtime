@@ -69,6 +69,10 @@ type Gate<T> = RefCell<T>;
 // This probe has one execution slot and no asynchronous interrupt handler.
 struct BootCpu;
 static PREEMPT: Preemption = Preemption::new();
+#[unsafe(no_mangle)]
+pub fn trames_guest_preemption() -> &'static Preemption {
+    &PREEMPT
+}
 impl SingleCpu for BootCpu {
     fn preemption() -> &'static Preemption {
         &PREEMPT
@@ -709,16 +713,31 @@ fn periodic_event() -> Result<(), u32> {
     if watch.observe(ready, epoch).is_some() || !timer.rearm() {
         return Err(22);
     }
-    use trames_kernel::{IoSignal, IoWake, Listeners, WakeQueue};
+    use trames_kernel::{IoSignal, IoWake, Readiness};
     struct Task;
     impl IoWake for Task {
-        fn wake_io(&self, _: &Arc<IoSignal>) {}
+        fn wake_io(&self, _: &Arc<IoSignal>) {
+            assert!(!PREEMPT.disabled());
+        }
     }
     let task: Arc<dyn IoWake> = Arc::new(Task);
     let signal = IoSignal::new(1, Arc::downgrade(&task));
-    let listener = IoSignal::exclusive(&signal, 12, || true);
-    let queue = WakeQueue::<Gate<Listeners>>::default();
-    let id = queue.subscribe(&listener);
+    let queue = Arc::new(Readiness::default());
+    let peer = queue.clone();
+    let listener = IoSignal::exclusive(&signal, 12, move || {
+        assert!(!PREEMPT.disabled());
+        let temp = IoSignal::new(9, Arc::downgrade(&task));
+        let registration = peer.subscribe(&temp);
+        drop(temp);
+        drop(registration);
+        true
+    });
+    let interest = queue.subscribe_mutex(&listener);
+    let extra = queue.subscribe(&signal);
+    queue.notify_atomic_except(&listener);
+    assert!(signal.ready());
+    signal.reset();
+    drop(extra);
     let event = Counter::new(0, false);
     event
         .write(&timer.take_ticks().map_err(|e| e.0)?.to_le_bytes())
@@ -727,9 +746,12 @@ fn periodic_event() -> Result<(), u32> {
     if !signal.ready() {
         return Err(23);
     }
-    queue.unsubscribe(id);
     signal.reset();
-    queue.notify_atomic();
+    queue.notify_mutex_unlock();
+    assert!(signal.ready());
+    drop(interest);
+    signal.reset();
+    queue.notify_locked();
     if signal.ready() || event.poll(5) != 5 || event.read() != Ok(5) || event.poll(5) != 4 {
         return Err(23);
     }

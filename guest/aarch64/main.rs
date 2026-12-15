@@ -38,6 +38,10 @@ static PREEMPT: Preemption = Preemption::new();
 pub fn trames_guest_cpu() -> usize {
     smp::cpu()
 }
+#[unsafe(no_mangle)]
+pub fn trames_guest_preemption() -> &'static Preemption {
+    smp::pin()
+}
 fn boot_cpu() -> bool {
     smp::cpu() == 0
 }

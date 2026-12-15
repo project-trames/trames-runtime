@@ -124,14 +124,7 @@ impl<P: ShortLocks, W: Wake> Mutex<P, W> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[must_use]
-pub enum Park {
-    /// The scheduler may release the slot. A later offer sends a wake.
-    Sleep,
-    /// Release won before publication. Schedule the continuation immediately.
-    Ready,
-}
+pub use trames_shared::queue::Park;
 
 impl<P: ShortLocks, W: Wake> Waiting<P, W> {
     /// Commit only after saving progress and unwinding the operation stack,

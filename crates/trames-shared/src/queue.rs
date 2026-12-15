@@ -2,14 +2,29 @@
 //! Object-local FIFO shared by exclusive handoff and broadcast completion.
 //! Hold the enclosing gate, then at most one link gate. Allocate before
 //! entering, retain removed tickets until after leaving, wake outside both.
-use super::{mutex::Park, Lock, ShortLocks};
+use crate::Lock;
 use alloc::sync::{Arc, Weak};
 
-pub(crate) struct List<P: ShortLocks, W> {
+/// Only queue links and handoff state use these nested, non-sleeping gates.
+/// A Guest implementation disables local preemption through the last drop.
+pub trait ShortLocks: 'static {
+    type Gate<T>: Lock<T>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Park {
+    /// The scheduler may release the slot. A later offer sends a wake.
+    Sleep,
+    /// Release won before publication. Schedule the continuation immediately.
+    Ready,
+}
+
+pub struct List<P: ShortLocks, W> {
     front: Option<Arc<Ticket<P, W>>>,
     back: Weak<Ticket<P, W>>,
 }
-pub(crate) struct Ticket<P: ShortLocks, W> {
+pub struct Ticket<P: ShortLocks, W> {
     pub target: W,
     // Taken on selection or cancellation, including a one-element queue.
     links: P::Gate<Option<Links<P, W>>>,
@@ -20,6 +35,13 @@ struct Links<P: ShortLocks, W> {
     parked: bool,
 }
 impl<P: ShortLocks, W> Ticket<P, W> {
+    /// A missing outer option means the cursor itself was cancelled.
+    /// Keep the ticket alive through guard drop, even on the last link.
+    #[cfg(not(feature = "hosted"))]
+    pub(crate) fn successor(&self) -> Option<Option<Arc<Self>>> {
+        self.links.guard().as_ref().map(|links| links.next.clone())
+    }
+
     pub fn new(target: W) -> Arc<Self> {
         Arc::new(Self {
             target,
@@ -40,6 +62,11 @@ impl<P: ShortLocks, W> Default for List<P, W> {
     }
 }
 impl<P: ShortLocks, W> List<P, W> {
+    #[cfg(not(feature = "hosted"))]
+    pub(crate) fn front(&self) -> Option<Arc<Ticket<P, W>>> {
+        self.front.clone()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.front.is_none()
     }

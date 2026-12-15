@@ -6,16 +6,12 @@ pub mod binding;
 pub mod guest;
 pub mod mutex;
 pub mod operation;
-pub(crate) mod queue;
+pub(crate) use trames_shared::queue;
 pub mod receipt;
 
 pub use trames_shared::Lock;
 
-/// Only queue links and handoff state use these nested, non-sleeping gates.
-/// A Guest implementation disables local preemption through the last drop.
-pub trait ShortLocks: 'static {
-    type Gate<T>: Lock<T>;
-}
+pub use trames_shared::queue::ShortLocks;
 
 #[cfg(any(feature = "hosted", test))]
 mod hosted {
