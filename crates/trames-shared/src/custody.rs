@@ -8,7 +8,28 @@ use crate::{IoSignal, IoSubscription, Readiness};
 use alloc::sync::Arc;
 use core::cell::{Ref, RefCell, RefMut};
 use core::ops::{Deref, DerefMut};
+#[cfg(not(feature = "hosted"))]
+mod guest;
+#[cfg(not(feature = "hosted"))]
+use guest::{ReentrantMutex, ReentrantMutexGuard};
+#[cfg(feature = "hosted")]
 use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
+
+/// Readiness-based admission: register after the first miss, then close
+/// the release-before-registration race. The subscription must latch any
+/// notification until the scheduler has published the blocked operation.
+/// A successful retry drops the temporary subscription before returning.
+#[inline]
+pub fn try_or_wait<G, W>(
+    mut acquire: impl FnMut() -> Option<G>,
+    register: impl FnOnce() -> W,
+) -> Result<G, W> {
+    if let Some(guard) = acquire() {
+        return Ok(guard);
+    }
+    let wait = register();
+    acquire().ok_or(wait)
+}
 
 struct State<T> {
     value: ReentrantMutex<RefCell<T>>,
@@ -97,6 +118,11 @@ impl<T: 'static> Custody<T> {
             owner: Some(self.clone()),
         }))
     }
+    /// On contention retain the subscription only. The caller gives up
+    /// any other permits before parking and retries on the original owner.
+    pub fn admit_on(&self, signal: &Arc<IoSignal>) -> Result<Admission<T>, IoSubscription> {
+        try_or_wait(|| self.try_admit(), || self.subscribe(signal))
+    }
     pub fn read_owned(&self) -> OwnedRead<T> {
         let unlock = self.lock();
         // SAFETY: unlock owns the stable allocation and the lock. Ref remains
@@ -112,17 +138,24 @@ impl<T: 'static> Custody<T> {
     }
 }
 
+fn release<T>(guard: ReentrantMutexGuard<'_, RefCell<T>>, ready: &Readiness) {
+    let lock = ReentrantMutexGuard::remutex(&guard);
+    drop(guard);
+    // A recursive unlock leaves the outer admission live. Waking here
+    // would run scheduler callbacks inside the very operation they wait on.
+    // Another executor acquiring immediately must still receive *its* wake
+    // from the release below. Only our own outer guard can defer it.
+    if !lock.is_owned_by_current_thread() {
+        ready.notify_atomic();
+    }
+}
 struct BorrowedUnlock<'a, T> {
     guard: Option<ReentrantMutexGuard<'a, RefCell<T>>>,
     ready: &'a Readiness,
 }
 impl<T> Drop for BorrowedUnlock<'_, T> {
     fn drop(&mut self) {
-        drop(self.guard.take());
-        // This release RMW pairs with subscription before its admission retry.
-        // A relaxed listener check could lose unlock-vs-subscribe on ARM.
-        // Callbacks run only AFTER object custody has been released.
-        self.ready.notify_atomic();
+        release(self.guard.take().unwrap(), self.ready);
     }
 }
 struct OwnedUnlock<T: 'static> {
@@ -131,17 +164,15 @@ struct OwnedUnlock<T: 'static> {
 }
 impl<T> OwnedUnlock<T> {
     fn into_custody(mut self) -> Custody<T> {
-        drop(self.guard.take());
         let owner = self.owner.take().expect("retained custody");
-        owner.0.ready.notify_atomic();
+        release(self.guard.take().unwrap(), &owner.0.ready);
         owner
     }
 }
 impl<T> Drop for OwnedUnlock<T> {
     fn drop(&mut self) {
-        drop(self.guard.take());
         if let Some(owner) = &self.owner {
-            owner.0.ready.notify_atomic();
+            release(self.guard.take().unwrap(), &owner.0.ready);
         }
     }
 }
@@ -231,6 +262,7 @@ impl<T> Admission<T> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     use crate::IoWake;
     use core::time::Duration;
@@ -343,6 +375,32 @@ mod tests {
         }
         assert_eq!(*object.borrow(), 256);
     }
+    #[test]
+    fn only_final_release_notifies_another_executor_and_fast_admission_does_not_subscribe() {
+        let object = Custody::new(3);
+        let (_wake, signal, event) = signal();
+        let outer = object.admit_on(&signal).ok().unwrap();
+        let remote = object.clone();
+        let peer = signal.clone();
+        let subscription = std::thread::spawn(move || {
+            remote
+                .admit_on(&peer)
+                .err()
+                .expect("contended admission returns only the subscription")
+        })
+        .join()
+        .unwrap();
+        *object.borrow_mut() += 1;
+        assert_eq!(*object.read_owned(), 4);
+        assert!(!signal.ready() && event.try_recv().is_err());
+        drop(outer);
+        event.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(subscription);
+        signal.reset();
+        drop(object.admit_on(&signal).ok().unwrap());
+        assert!(!signal.ready() && event.try_recv().is_err());
+    }
+
     #[test]
     fn canceled_wait_does_not_notify_a_reused_signal() {
         let object = Custody::new(0);

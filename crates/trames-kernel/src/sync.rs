@@ -25,21 +25,7 @@ mod hosted {
 #[cfg(any(feature = "hosted", test))]
 pub use hosted::Hosted;
 
-/// Readiness-based admission: register after the first miss, then close
-/// the release-before-registration race. The subscription must latch any
-/// notification until the scheduler has published the blocked operation.
-/// A successful retry drops the temporary subscription before returning.
-#[inline]
-pub fn try_or_wait<G, W>(
-    mut acquire: impl FnMut() -> Option<G>,
-    register: impl FnOnce() -> W,
-) -> Result<G, W> {
-    if let Some(guard) = acquire() {
-        return Ok(guard);
-    }
-    let wait = register();
-    acquire().ok_or(wait)
-}
+pub use trames_shared::{try_or_wait, Custody};
 
 #[cfg(test)]
 mod tests;

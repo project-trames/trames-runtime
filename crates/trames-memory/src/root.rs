@@ -17,6 +17,19 @@ impl crate::Memory {
             },
         })
     }
+    /// A private mm is already exclusively owned by the caller's task.
+    pub fn admit_on(
+        &self,
+        signal: &alloc::sync::Arc<trames_shared::IoSignal>,
+    ) -> Result<MemoryAdmission, trames_shared::IoSubscription> {
+        Ok(MemoryAdmission {
+            _permit: self
+                .shared
+                .as_ref()
+                .map(|root| root.admit_on(signal))
+                .transpose()?,
+        })
+    }
     /// Register before retrying try_admit; a private mm has no separate
     /// structural owner, so its already-owned task body supplies custody.
     pub fn subscribe_custody(

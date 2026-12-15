@@ -133,7 +133,25 @@ fn hardware_tlb() {
     assert!(walkers.unregister(&sleeping) && walkers.unregister(&new));
 }
 
+fn structural_admission() {
+    use trames_kernel::sync::Custody;
+
+    let root = Custody::new(41_u64);
+    let permit = root.try_admit().unwrap();
+    let reader = root.read_owned();
+    assert!(!root.available() && root.try_admit().is_none());
+    assert_eq!(*reader, 41);
+    drop(reader);
+    let mut writer = permit.write();
+    *writer += 1;
+    let permit = writer.into_admission();
+    assert_eq!(*root.borrow(), 42);
+    let original = permit.write().into_custody();
+    assert!(original.same(&root) && original.available());
+}
+
 fn transaction() -> Result<(), u32> {
+    structural_admission();
     hardware_tlb();
     bytes::probe();
     let mut value = trames_kernel::Published::new();

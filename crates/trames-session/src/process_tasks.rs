@@ -166,16 +166,19 @@ pub(crate) fn admit_on<C: Cpu>(
     Option<(trames_memory::MemoryAdmission, Admission<C>)>,
     Vec<trames_shared::IoSubscription>,
 > {
-    let permit = try_or_wait(|| task.try_admit(), || task.subscribe(signal))
-        .map_err(|subscription| vec![subscription])?;
+    let permit = Admission {
+        _permit: task
+            .0
+            .admit_on(signal)
+            .map_err(|subscription| vec![subscription])?,
+    };
     let Some(task) = task.try_read_body() else {
         return Ok(None);
     };
-    let memory = try_or_wait(
-        || task.memory.try_admit(),
-        || task.memory.subscribe_custody(signal),
-    )
-    .map_err(|subscription| subscription.into_iter().collect::<Vec<_>>())?;
+    let memory = task
+        .memory
+        .admit_on(signal)
+        .map_err(|subscription| vec![subscription])?;
     Ok(Some((memory, permit)))
 }
 pub(crate) struct Read<C: Cpu> {

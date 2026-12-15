@@ -53,12 +53,12 @@ pub use allocation::{
 mod storage;
 #[cfg(feature = "hosted")]
 pub use storage::*;
-#[cfg(feature = "hosted")]
 mod custody;
 #[cfg(feature = "hosted")]
 mod logical_size;
-#[cfg(feature = "hosted")]
-pub use custody::{Admission, Custody, CustodyRead, CustodyWrite, OwnedRead, OwnedWrite};
+pub use custody::{
+    try_or_wait, Admission, Custody, CustodyRead, CustodyWrite, OwnedRead, OwnedWrite,
+};
 #[cfg(feature = "hosted")]
 pub use logical_size::{LogicalSize, SizeCycle};
 #[cfg(feature = "hosted")]
