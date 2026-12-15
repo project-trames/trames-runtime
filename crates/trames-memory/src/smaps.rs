@@ -2,9 +2,8 @@
 //! On-demand physical accounting. A proc descriptor retains formatted bytes,
 //! never an execution view, a guest page, or a second reference to a COW owner.
 use super::*;
-use alloc::sync::Weak;
-use std::sync::Mutex;
 use trames_shared::io::Write;
+use trames_shared::queue::{self, Prepared, Registration};
 use trames_shared::Published;
 use trames_shared::{IoSignal, IoSubscription, Readiness};
 
@@ -203,6 +202,7 @@ impl Memory {
 
 pub type SmapsResult = Result<Arc<[u8]>, MemoryError>;
 pub struct SmapsRead {
+    registration: Published<Registration<Self>>,
     rollup: bool,
     root: Option<MappingRoot>,
     body: Published<SmapsResult>,
@@ -216,28 +216,22 @@ impl SmapsRead {
         self.event.subscribe(signal)
     }
 }
-pub(super) type Requests = Mutex<Vec<Weak<SmapsRead>>>;
+pub(super) type Requests = queue::Requests<SmapsRead>;
 impl MemoryReport {
     pub fn request_smaps(&self, rollup: bool) -> Arc<SmapsRead> {
         self.request_smaps_at_root(rollup, None)
     }
     pub fn request_smaps_at_root(&self, rollup: bool, root: Option<MappingRoot>) -> Arc<SmapsRead> {
         let r = Arc::new(SmapsRead {
+            registration: Published::new(),
             root,
             rollup,
             body: Default::default(),
             event: Default::default(),
         });
-        let mut requests = self
-            .0
-            .smaps
-            .get_or_publish(Default::default)
-            .lock()
-            .unwrap();
-        if self.alive() {
-            requests.retain(|w| w.strong_count() != 0);
-            requests.push(Arc::downgrade(&r));
-            drop(requests);
+        let requests = self.0.smaps.get_or_publish(Default::default);
+        if let Some(registration) = requests.submit_if(&mut Prepared::new(&r), || self.alive()) {
+            assert!(r.registration.set(registration).is_ok());
             self.wake_reads();
         } else {
             let _ = r.body.set(Ok(Arc::from([])));
@@ -245,18 +239,15 @@ impl MemoryReport {
         r
     }
     pub(super) fn requested_smaps(&self) -> bool {
-        self.0
-            .smaps
-            .get()
-            .is_some_and(|q| !q.lock().unwrap().is_empty())
+        self.0.smaps.get().is_some_and(|q| !q.is_empty())
     }
     pub(super) fn finish_smaps(&self, mm: Option<&Memory>) {
         let Some(q) = self.0.smaps.get() else {
             return;
         };
-        let requests = core::mem::take(&mut *q.lock().unwrap());
+        let requests = q.drain();
         let mut texts = [None, None];
-        for r in requests.into_iter().filter_map(|w| w.upgrade()) {
+        for r in requests {
             let render = || {
                 mm.map_or_else(
                     || Ok(Arc::from([])),
@@ -293,6 +284,16 @@ mod tests {
         }
         fields
     }
+    #[test]
+    fn canceled_smaps_read_is_unlinked_before_the_next_checkpoint() {
+        let mm = Memory::default();
+        let report = mm.memory_report();
+        let read = report.request_smaps(false);
+        assert!(report.requested_smaps());
+        drop(read);
+        assert!(!report.requested_smaps());
+    }
+
     #[test]
     fn smaps_wakeup_can_queue_rollup_without_a_vm_checkpoint() {
         // Deliver the next request exactly between publishing the sample

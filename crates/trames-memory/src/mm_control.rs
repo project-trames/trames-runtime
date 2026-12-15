@@ -2,9 +2,12 @@
 //! Accepted mutations of an original mm, run by its existing checkpoint executor.
 //! The queue owns weak requests: cancellation cannot retain an mm or do work later.
 use crate::*;
-use alloc::{sync::Arc, sync::Weak};
-use std::sync::Mutex;
+use alloc::sync::Arc;
 use trames_shared::Published;
+use trames_shared::{
+    queue::{Gate, Prepared, Registration, Requests},
+    Lock,
+};
 
 pub enum ControlError {
     Errno(u32),
@@ -16,24 +19,18 @@ impl From<u32> for ControlError {
     }
 }
 type Action = Box<dyn FnOnce(&mut Memory) -> Result<Vec<u8>, ControlError> + Send + Sync>;
-pub(super) type Controls = Mutex<Vec<Weak<MmControl>>>;
+pub(super) type Controls = Requests<MmControl>;
 pub struct MmControl {
-    state: Mutex<State>,
+    registration: Published<Registration<Self>>,
+    action: Gate<Option<Action>>,
+    result: Published<Result<Vec<u8>, u32>>,
     wait: Arc<PageWait>,
     release_on_retirement: bool,
     deferred: Published<Arc<PageWait>>,
 }
-enum State {
-    Queued(Action),
-    Running,
-    Complete(Result<Vec<u8>, u32>),
-}
 impl MmControl {
     pub fn result(&self) -> Option<Result<Vec<u8>, u32>> {
-        match &*self.state.lock().unwrap() {
-            State::Complete(value) => Some(value.clone()),
-            _ => None,
-        }
+        self.result.get().cloned()
     }
     pub fn fault(&self, address: u64) -> MemoryError {
         self.wait.fault(address)
@@ -50,15 +47,8 @@ impl MmControl {
         self.wait.subscribe(signal)
     }
     fn finish(&self, memory: Option<&mut Memory>) {
-        let action = {
-            let mut state = self.state.lock().unwrap();
-            if !matches!(*state, State::Queued(_)) {
-                return;
-            }
-            let State::Queued(action) = core::mem::replace(&mut *state, State::Running) else {
-                unreachable!()
-            };
-            action
+        let Some(action) = self.action.guard().take() else {
+            return;
         };
         let result = memory.map_or_else(
             || {
@@ -77,7 +67,7 @@ impl MmControl {
                 11
             }
         });
-        *self.state.lock().unwrap() = State::Complete(result);
+        assert!(self.result.set(result).is_ok());
         self.wait.finish();
     }
 }
@@ -111,37 +101,27 @@ impl MemoryReport {
             return Err(95);
         }
         let request = Arc::new(MmControl {
-            state: Mutex::new(State::Queued(Box::new(action))),
+            registration: Published::new(),
+            action: Gate::from(Some(Box::new(action) as Action)),
+            result: Published::new(),
             wait: Arc::default(),
             release_on_retirement,
             deferred: Published::new(),
         });
-        {
-            let mut queue = self
-                .0
-                .controls
-                .get_or_publish(Default::default)
-                .lock()
-                .unwrap();
-            if !self.alive() {
-                return Err(3);
-            }
-            queue.retain(|request| request.strong_count() != 0);
-            queue.push(Arc::downgrade(&request));
-        }
+        let queue = self.0.controls.get_or_publish(Default::default);
+        let registration = queue
+            .submit_if(&mut Prepared::new(&request), || self.alive())
+            .ok_or(3u32)?;
+        assert!(request.registration.set(registration).is_ok());
         self.wake_reads();
         Ok(request)
     }
     pub(super) fn has_controls(&self) -> bool {
-        self.0
-            .controls
-            .get()
-            .is_some_and(|queue| queue.lock().unwrap().iter().any(|r| r.strong_count() != 0))
+        self.0.controls.get().is_some_and(|queue| !queue.is_empty())
     }
     pub(super) fn finish_controls(&self, mut memory: Option<&mut Memory>) {
         if let Some(queue) = self.0.controls.get() {
-            let batch = core::mem::take(&mut *queue.lock().unwrap());
-            for request in batch.into_iter().filter_map(|r| r.upgrade()) {
+            for request in queue.drain() {
                 request.finish(memory.as_deref_mut());
             }
         }

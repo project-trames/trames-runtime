@@ -150,7 +150,34 @@ fn structural_admission() {
     assert!(original.same(&root) && original.available());
 }
 
+fn checkpoint_requests() {
+    use trames_shared::queue::{Prepared, Requests};
+    let queue = Requests::default();
+    let values = [0, 1, 2].map(Arc::new);
+    let add = |i: usize| {
+        queue
+            .submit_if(&mut Prepared::new(&values[i]), || {
+                assert!(PREEMPT.disabled());
+                true
+            })
+            .unwrap()
+    };
+    let first = add(0);
+    let second = add(1);
+    let last = add(2);
+    drop(second);
+    let mut old = queue.drain();
+    let next = add(1);
+    drop((first, last));
+    assert_eq!(*old.next().unwrap(), 0);
+    assert_eq!(*old.next().unwrap(), 2);
+    assert!(old.next().is_none());
+    drop(next);
+    assert!(queue.is_empty() && !PREEMPT.disabled());
+}
+
 fn transaction() -> Result<(), u32> {
+    checkpoint_requests();
     structural_admission();
     hardware_tlb();
     bytes::probe();

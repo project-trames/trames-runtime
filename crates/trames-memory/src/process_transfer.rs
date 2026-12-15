@@ -2,8 +2,13 @@
 //! Bounded cross-mm copies serviced by the original address-space owner.
 //! Only Memory can publish a target. A read-only proc report cannot create one.
 use super::*;
-use alloc::{sync::Arc, sync::Weak};
-use std::sync::Mutex;
+use alloc::sync::Arc;
+#[cfg(test)]
+use alloc::sync::Weak;
+use trames_shared::{
+    queue::{Gate, Prepared, Registration, Requests},
+    Lock,
+};
 use trames_shared::{IoSignal, IoSubscription, Readiness};
 
 #[derive(Clone)]
@@ -16,7 +21,7 @@ pub struct TransferRequest {
     address: u64,
     write: bool,
     mode: TransferMode,
-    slot: Mutex<TransferSlot>,
+    slot: Gate<TransferSlot>,
     ready: Arc<Readiness>,
     completion: Option<Box<dyn Fn(Option<usize>) + Send + Sync>>,
 }
@@ -27,6 +32,7 @@ enum TransferMode {
     Forced,
 }
 struct TransferSlot {
+    registration: Option<Registration<TransferRequest>>,
     state: TransferState,
     signal: Option<Arc<IoSignal>>,
 }
@@ -49,7 +55,7 @@ pub enum TransferError {
 }
 #[derive(Default)]
 pub(super) struct Transfers {
-    queued: Mutex<Vec<Weak<TransferRequest>>>,
+    queued: Requests<TransferRequest>,
     // Only an actual target page wait needs a retirement subscription.
     retired: trames_shared::Published<Arc<Readiness>>,
 }
@@ -285,26 +291,30 @@ impl TransferTarget {
             address,
             write,
             mode,
-            slot: Mutex::new(TransferSlot {
+            slot: Gate::from(TransferSlot {
+                registration: None,
                 state: TransferState::Queued(data, 0),
                 signal,
             }),
             ready: Arc::default(),
             completion,
         });
+        let queue = &self
+            .report
+            .0
+            .transfers
+            .get_or_publish(Default::default)
+            .queued;
+        let mut prepared = Prepared::new(&request);
         {
-            let mut queue = self
-                .report
-                .0
-                .transfers
-                .get_or_publish(Default::default)
-                .queued
-                .lock()
-                .unwrap();
-            if !self.report.alive() {
-                return Err(TransferError::Retired);
-            }
-            queue.push(Arc::downgrade(&request));
+            // Always slot -> FIFO. A drain releases the FIFO before it
+            // visits requests. Neither guard crosses a wake or a page fault.
+            let mut slot = request.slot.guard();
+            slot.registration = Some(
+                queue
+                    .submit_if(&mut prepared, || self.report.alive())
+                    .ok_or(TransferError::Retired)?,
+            );
         }
         self.report.wake_reads();
         Ok(request)
@@ -312,9 +322,15 @@ impl TransferTarget {
 }
 impl Drop for TransferRequest {
     fn drop(&mut self) {
-        if let (TransferState::Queued(..), Some(finish)) =
-            (&self.slot.get_mut().unwrap().state, &self.completion)
-        {
+        let (queued, registration) = {
+            let mut slot = self.slot.guard();
+            (
+                matches!(slot.state, TransferState::Queued(..)),
+                slot.registration.take(),
+            )
+        };
+        drop(registration);
+        if let (true, Some(finish)) = (queued, &self.completion) {
             finish(None);
         }
     }
@@ -324,17 +340,20 @@ impl TransferRequest {
     /// waiting page must be observed even if its notification went to the
     /// old executor while the task was in transit.
     pub fn rebind(&self, signal: &Arc<IoSignal>) -> bool {
-        let mut slot = self.slot.lock().unwrap();
-        slot.signal = Some(signal.clone());
-        matches!(
+        let mut slot = self.slot.guard();
+        let old = slot.signal.replace(signal.clone());
+        let ready = matches!(
             slot.state,
             TransferState::Waiting { .. } | TransferState::Completed(_)
-        )
+        );
+        drop(slot);
+        drop(old);
+        ready
     }
 
     fn publish(&self, state: TransferState) {
         let signal = {
-            let mut slot = self.slot.lock().unwrap();
+            let mut slot = self.slot.guard();
             slot.state = state;
             if matches!(slot.state, TransferState::Completed(_)) {
                 slot.signal.take()
@@ -348,14 +367,14 @@ impl TransferRequest {
     }
 
     pub fn ready(&self) -> bool {
-        matches!(self.slot.lock().unwrap().state, TransferState::Completed(_))
+        matches!(self.slot.guard().state, TransferState::Completed(_))
     }
     pub fn subscribe(&self, signal: &Arc<IoSignal>) -> IoSubscription {
         self.ready.subscribe(signal)
     }
 
     pub fn take(&self) -> Option<Result<Vec<u8>, TransferError>> {
-        let mut slot = self.slot.lock().unwrap();
+        let mut slot = self.slot.guard();
         if matches!(slot.state, TransferState::Completed(_)) {
             let TransferState::Completed(result) =
                 core::mem::replace(&mut slot.state, TransferState::Consumed)
@@ -371,7 +390,7 @@ impl TransferRequest {
     /// Recheck under its queue transaction before handing the suffix back.
     pub fn progress(self: &Arc<Self>) -> TransferProgress {
         let (report, wait) = {
-            let mut slot = self.slot.lock().unwrap();
+            let mut slot = self.slot.guard();
             match &slot.state {
                 TransferState::Waiting { report, wait, .. } => (report.clone(), wait.clone()),
                 TransferState::Completed(_) => {
@@ -389,26 +408,30 @@ impl TransferRequest {
         if !wait.ready() {
             return TransferProgress::Page(wait);
         }
-        let mut queue = report.0.transfers.get().unwrap().queued.lock().unwrap();
-        let mut slot = self.slot.lock().unwrap();
+        let queue = &report.0.transfers.get().unwrap().queued;
+        let mut prepared = Prepared::new(self);
+        let mut slot = self.slot.guard();
         if !matches!(&slot.state,TransferState::Waiting{wait:current,..} if Arc::ptr_eq(current,&wait))
         {
             return TransferProgress::Pending;
         }
-        let TransferState::Waiting { data, done, .. } =
-            core::mem::replace(&mut slot.state, TransferState::Consumed)
+        let TransferState::Waiting {
+            data,
+            done,
+            report: retained,
+            wait: page,
+        } = core::mem::replace(&mut slot.state, TransferState::Consumed)
         else {
             unreachable!()
         };
-        if !report.alive() {
+        let Some(registration) = queue.submit_if(&mut prepared, || report.alive()) else {
             drop(slot);
-            drop(queue);
             return TransferProgress::Complete(prefix(data, done, TransferError::Retired));
-        }
+        };
         slot.state = TransferState::Queued(data, done);
-        queue.push(Arc::downgrade(self));
+        slot.registration = Some(registration);
         drop(slot);
-        drop(queue);
+        drop((retained, page));
         report.wake_reads();
         TransferProgress::Pending
     }
@@ -416,10 +439,12 @@ impl TransferRequest {
     fn finish(&self, report: &MemoryReport, memory: Option<&mut Memory>) {
         // A spurious caller wake can check completion while this owner's
         // guest file or memory access runs. Keep the result lock out of I/O.
-        let queued = core::mem::replace(
-            &mut self.slot.lock().unwrap().state,
-            TransferState::Consumed,
-        );
+        let (queued, registration) = {
+            let mut slot = self.slot.guard();
+            let state = core::mem::replace(&mut slot.state, TransferState::Consumed);
+            (state, slot.registration.take())
+        };
+        drop(registration);
         let TransferState::Queued(mut data, mut done) = queued else {
             unreachable!()
         };
@@ -463,10 +488,7 @@ impl TransferRequest {
                             // even when the owner left while memory was accessed.
                             let transfers = report.0.transfers.get().unwrap();
                             transfers.retired.get_or_publish(Default::default);
-                            let live = {
-                                let _queue = transfers.queued.lock().unwrap();
-                                report.alive()
-                            };
+                            let live = transfers.queued.check_live(|| report.alive());
                             if !live {
                                 failure = TransferError::Retired;
                                 break;
@@ -503,17 +525,17 @@ impl MemoryReport {
         self.0
             .transfers
             .get()
-            .is_some_and(|queue| !queue.queued.lock().unwrap().is_empty())
+            .is_some_and(|queue| !queue.queued.is_empty())
     }
     pub(super) fn finish_transfers(&self, mut memory: Option<&mut Memory>) {
         if let Some(queue) = self.0.transfers.get() {
-            let batch = core::mem::take(&mut *queue.queued.lock().unwrap());
+            let batch = queue.queued.drain();
             if memory.is_none() {
                 if let Some(retired) = queue.retired.get() {
                     retired.notify_atomic();
                 }
             }
-            for request in batch.into_iter().filter_map(|r| r.upgrade()) {
+            for request in batch {
                 request.finish(self, memory.as_deref_mut());
             }
         }
@@ -692,12 +714,60 @@ mod tests {
     }
 
     #[test]
+    fn resumed_transfer_requeues_only_once_and_never_replays_the_completed_prefix() {
+        let mut mm = Memory::default();
+        mm.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        mm.write_array(0x1000, [9, 0]).unwrap();
+        let report = mm.memory_report();
+        report.bind_read_waker(Arc::new(|_| {}));
+        let request = mm
+            .transfer_target()
+            .submit(0x1000, true, vec![1, 2], signal())
+            .unwrap();
+        // Model a provider pause after byte one. The target changed that
+        // byte to 9 while asleep. Only the saved suffix may be replayed.
+        let old = report.0.transfers.get().unwrap().queued.drain();
+        let wait = Arc::new(PageWait::default());
+        {
+            let mut slot = request.slot.guard();
+            let registration = slot.registration.take();
+            let TransferState::Queued(data, _) =
+                core::mem::replace(&mut slot.state, TransferState::Consumed)
+            else {
+                unreachable!()
+            };
+            slot.state = TransferState::Waiting {
+                data,
+                done: 1,
+                report: report.clone(),
+                wait: wait.clone(),
+            };
+            drop(slot);
+            drop(registration);
+        }
+        drop(old);
+        assert!(matches!(request.progress(), TransferProgress::Page(_)));
+        wait.finish();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| assert!(matches!(request.progress(), TransferProgress::Pending)));
+            }
+        });
+        assert!(report.has_transfers());
+        mm.activate_proc_reads();
+        assert!(!report.has_transfers());
+        assert_eq!(request.take(), Some(Ok(vec![1, 2])));
+        assert_eq!(mm.read_array::<2>(0x1000).unwrap(), [9, 2]);
+    }
+
+    #[test]
     fn cancelled_or_retired_requests_cannot_write_into_the_next_image() {
         let mut mm = Memory::default();
         mm.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
         mm.memory_report().bind_read_waker(Arc::new(|_| {}));
         let old = mm.transfer_target();
         drop(old.submit(0x1000, true, vec![9], signal()).unwrap());
+        assert!(!mm.memory_report().has_transfers());
         assert!(mm.activate_proc_reads());
         assert_eq!(mm.read_array::<1>(0x1000).unwrap(), [0]);
         let done = signal();

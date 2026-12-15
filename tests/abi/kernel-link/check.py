@@ -62,7 +62,7 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3):
             args.extend(['-L', f'dependency={path.parent}'])
             if rebuild_core and name in ('core', 'alloc', 'compiler_builtins'):
                 args.extend(['--extern', f'noprelude:{name}={path}'])
-            if name in ('trames_kernel', 'trames_execution'):
+            if name in ('trames_kernel', 'trames_execution', 'trames_shared'):
                 args.extend(['--extern', f'{name}={path}'])
     expected = {'hashbrown', 'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net', 'trames_shared'}
     if 'guest-entropy' in features:

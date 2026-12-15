@@ -5,6 +5,22 @@
 use crate::Lock;
 use alloc::sync::{Arc, Weak};
 
+mod requests;
+pub use requests::{Batch, Prepared, Registration, Requests};
+
+#[cfg(feature = "hosted")]
+pub use std::sync::Mutex as Gate;
+
+#[cfg(not(feature = "hosted"))]
+mod resident;
+#[cfg(not(feature = "hosted"))]
+pub use resident::Gate;
+
+pub(crate) struct Resident;
+impl ShortLocks for Resident {
+    type Gate<T> = Gate<T>;
+}
+
 /// Only queue links and handoff state use these nested, non-sleeping gates.
 /// A Guest implementation disables local preemption through the last drop.
 pub trait ShortLocks: 'static {

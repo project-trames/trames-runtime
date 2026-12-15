@@ -3,37 +3,9 @@
 //! same FIFO as mutex admission and operation completion. No callback,
 //! allocator action or scheduler entry may occur inside a link guard.
 use super::{Arc, AtomicU64, IoSignal, Lock, Ordering::Relaxed, Registry, Vec, Weak};
-use crate::{
-    queue::{List, ShortLocks, Ticket},
-    spin::{current, SpinLock},
-};
-use core::ops::DerefMut;
-
-struct Links;
-impl ShortLocks for Links {
-    type Gate<T> = Gate<T>;
-}
-
-struct Gate<T>(SpinLock<T>);
-impl<T> From<T> for Gate<T> {
-    fn from(value: T) -> Self {
-        Self(SpinLock::new(value))
-    }
-}
-
-impl<T> Lock<T> for Gate<T> {
-    fn guard(&self) -> impl DerefMut<Target = T> {
-        let cpu = current();
-        loop {
-            if let Some(guard) = self.0.try_lock(cpu, 12) {
-                return guard;
-            }
-            // The only nested acquisition is FIFO -> individual link.
-            // A snapshot takes one link alone and never reverses that order.
-            core::hint::spin_loop();
-        }
-    }
-}
+use crate::queue::{Gate, List, Resident as Links, Ticket};
+#[cfg(test)]
+use crate::spin::current;
 
 pub(crate) struct Listener {
     position: AtomicU64,
