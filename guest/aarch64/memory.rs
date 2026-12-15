@@ -51,7 +51,7 @@ pub(crate) fn cold_buffer(at: u64, len: usize, write: bool) -> Option<FileFrame>
 }
 pub(crate) use address::{
     audit_frames, changed, membarrier, release_files, reserve_space, retire_files, stack_room,
-    Mapping, RingPages, Source, StagedPage,
+    DescriptorPages, Mapping, PinnedPages, RingPages, Source, StagedPage,
 };
 pub(crate) use demand::{finish_fault, prepare, prepare_input, user_fault};
 

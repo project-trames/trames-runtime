@@ -2,6 +2,7 @@
 //! Hosted authority for the freestanding fixed-resource registration protocol.
 use super::*;
 use trames_kernel::files::uring::buffers::Allocation;
+use trames_kernel::files::uring::registration::{Authority, Registry};
 use trames_kernel::files::uring::resources::{Failure, Import, Source, Tables};
 use trames_memory::{CpuMemory, MemoryError};
 use trames_vfs::{DescriptorRing, UringFile, UringPin};
@@ -19,10 +20,9 @@ impl<M: CpuMemory, F: FnMut(u32) -> Option<Result<UringFile>>> Source for Origin
     type File = UringFile;
     type Buffer = Arc<UringPin>;
     fn read<const N: usize>(&mut self, address: u64) -> Import<[u8; N]> {
-        self.memory.read_array(address).map_err(|e| match e {
-            MemoryError::Pending(_) => Failure::Retry,
-            _ => Errno(14).into(),
-        })
+        let mut bytes = [0; N];
+        self.read_bytes(address, &mut bytes)?;
+        Ok(bytes)
     }
     fn file(&mut self, fd: u32) -> Import<UringFile> {
         (self.capture)(fd)
@@ -63,18 +63,46 @@ impl<M: CpuMemory, F: FnMut(u32) -> Option<Result<UringFile>>> Source for Origin
     }
 }
 
+fn copy_error(e: MemoryError) -> Failure {
+    match e {
+        MemoryError::Pending(_) => Failure::Retry,
+        _ => Failure::Error(Errno(14)),
+    }
+}
+impl<M: CpuMemory, F: FnMut(u32) -> Option<Result<UringFile>>> Authority for Original<'_, M, F> {
+    type Descriptors = DescriptorRing;
+    fn read_bytes(&mut self, address: u64, bytes: &mut [u8]) -> Import<()> {
+        self.memory.read(address, bytes).map_err(copy_error)
+    }
+    fn write_bytes(&mut self, address: u64, bytes: &[u8]) -> Import<()> {
+        self.memory.write(address, bytes).map_err(copy_error)
+    }
+    fn is_event_file(&self, file: &UringFile) -> bool {
+        file.is_eventfd()
+    }
+    fn descriptors(&mut self, allocation: Allocation) -> Import<DescriptorRing> {
+        match allocation {
+            Allocation::Map { size } => self
+                .ring
+                .allocate_descriptors(size, self.limit)
+                .map_err(Into::into),
+            Allocation::Pin { address, size } => {
+                self.pin(address, size).map(DescriptorRing::pinned)
+            }
+        }
+    }
+}
+
 pub(crate) fn register(
     ring: &Arc<Uring>,
-    mut a: [u64; 6],
+    a: [u64; 6],
     nofile: u32,
     locked: u64,
     pins: Option<&mut Pins>,
     memory: &mut impl CpuMemory,
     mut accept: impl FnMut(u32) -> Option<Result<UringFile>>,
 ) -> Option<Result<u64>> {
-    a[1] = u64::from(trames_kernel::files::uring::registered::operation(a[1]));
-    a[3] = u64::from(a[3] as u32);
-    let mut retired_group = None;
+    let owner = memory.instruction_identity().0;
     let mut accepted_originals = Vec::new();
     let mut retired_graph = Vec::new();
     let mut capture = |fd| {
@@ -89,113 +117,34 @@ pub(crate) fn register(
         accepted_originals.push(file);
         Some(bound)
     };
-    let mut retirement = None;
-    let mut retired_event = None;
+    let mut source = Original {
+        ring,
+        memory,
+        capture: &mut capture,
+        limit: locked,
+        pins,
+        cursor: 0,
+    };
     let mut state = ring.state.lock().unwrap();
     let before = state.queue.overflow.len();
-    let value: Import<u64> =
-        (|| match a[1] as u32 {
-            0..=3 | 6 | 13..=16 => {
-                let mut source = Original {
-                    ring,
-                    memory,
-                    capture: &mut capture,
-                    limit: locked,
-                    pins,
-                    cursor: 0,
-                };
-                let UringState {
-                    files,
-                    buffers,
-                    queue,
-                    ..
-                } = &mut *state;
-                let (result, retired) = Tables {
-                    files,
-                    buffers,
-                    queue,
-                }
-                .register(a, nofile, &mut source);
-                retirement = Some(retired);
-                result
-            }
-            25 => {
-                if a[2] == 0 || a[3] != 0 {
-                    return Err(Errno(22).into());
-                }
-                let bytes = memory.read_array(a[2]).map_err(|e| match e {
-                    MemoryError::Pending(_) => Failure::Retry,
-                    _ => Failure::Error(Errno(14)),
-                })?;
-                uring::direct::set_range(&mut state.files, bytes).map_err(Into::into)
-            }
-            22 | 23 | 26 => {
-                if a[3] != 1 {
-                    return Err(Errno(22).into());
-                }
-                let mut source = Original {
-                    ring,
-                    memory,
-                    capture: &mut capture,
-                    limit: locked,
-                    pins,
-                    cursor: 0,
-                };
-                let mut bytes = source.read::<40>(a[2])?;
-                match a[1] {
-                    22 => {
-                        let owner = source.memory.instruction_identity().0;
-                        state
-                            .provided
-                            .register::<Failure>(&bytes, owner, |allocation| match allocation {
-                                Allocation::Map { size } => {
-                                    ring.allocate_descriptors(size, locked).map_err(Into::into)
-                                }
-                                Allocation::Pin { address, size } => {
-                                    source.pin(address, size).map(DescriptorRing::pinned)
-                                }
-                            })?;
-                    }
-                    23 => retired_group = state.provided.unregister(&bytes)?,
-                    _ => {
-                        state.provided.status(&mut bytes)?;
-                        source
-                            .memory
-                            .write_array(a[2], bytes)
-                            .map_err(|e| match e {
-                                MemoryError::Pending(_) => Failure::Retry,
-                                _ => Errno(14).into(),
-                            })?;
-                    }
-                }
-                Ok(0)
-            }
-            4 => {
-                if a[3] != 1 {
-                    return Err(Errno(22).into());
-                }
-                if state.eventfd.is_some() {
-                    return Err(Errno(16).into());
-                }
-                let fd = u32::from_le_bytes(memory.read_array(a[2]).map_err(|_| Errno(14))?);
-                let file = capture(fd).ok_or(Failure::Retry)??;
-                if !file.is_eventfd() {
-                    retired_event = Some(file);
-                    return Err(Errno(22).into());
-                }
-                state.eventfd = Some(file);
-                Ok(0)
-            }
-            5 => {
-                if a[2] != 0 || a[3] != 0 {
-                    return Err(Errno(22).into());
-                }
-                retired_event = Some(state.eventfd.take().ok_or(Errno(6))?);
-                Ok(0)
-            }
-            8 => probe(a, memory).map_err(Into::into),
-            _ => Err(Errno(22).into()),
-        })();
+    let UringState {
+        files,
+        buffers,
+        queue,
+        provided,
+        eventfd,
+        ..
+    } = &mut *state;
+    let (value, retirement) = Registry {
+        tables: Tables {
+            files,
+            buffers,
+            queue,
+        },
+        provided,
+        eventfd,
+    }
+    .register(a, nofile, owner, &mut source);
     let tags = state.queue.overflow.len() != before;
     let event = if tags {
         let n = ring.flush(&mut state).unwrap_or(0);
@@ -204,13 +153,7 @@ pub(crate) fn register(
         None
     };
     drop(state);
-    drop((
-        retired_group,
-        retirement,
-        retired_event,
-        retired_graph,
-        accepted_originals,
-    ));
+    drop((retirement, retired_graph, accepted_originals));
     if tags {
         ring.notify_completion(event);
     }

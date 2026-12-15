@@ -359,6 +359,7 @@ pub use queue::{Cancel, Entry, Queue, UringRunning};
 pub mod buffers;
 pub mod direct;
 pub mod registered;
+pub mod registration;
 pub mod resources;
 #[cfg(test)]
 mod tests;

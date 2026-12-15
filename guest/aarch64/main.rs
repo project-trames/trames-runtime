@@ -101,6 +101,8 @@ extern "C" fn load_user() -> exec::Start {
         files::mount(volume, tty, inputs);
         process::initial_name(name);
         memory::init_program(heap);
+        #[cfg(ring_probe)]
+        files::ring_fixtures();
         interval::init();
         return start;
     }

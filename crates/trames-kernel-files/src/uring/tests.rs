@@ -328,3 +328,112 @@ fn more_requires_room_after_staged_completions() {
     m.store_word(64, u32::MAX);
     assert!(q.shot_fits(l, &m));
 }
+
+#[test]
+fn registration_validates_before_copy_and_tracks_async_publications_across_overflow() {
+    use registration::{Authority, Registry};
+    use resources::{Failure, Import, Source, Tables};
+    struct Input(Vec<u8>);
+    impl Source for Input {
+        type File = u32;
+        type Buffer = ();
+        fn read<const N: usize>(&mut self, at: u64) -> Import<[u8; N]> {
+            let mut b = [0; N];
+            self.read_bytes(at, &mut b)?;
+            Ok(b)
+        }
+        fn file(&mut self, fd: u32) -> Import<u32> {
+            Ok(fd)
+        }
+        fn pin(&mut self, _: u64, _: u64) -> Import<()> {
+            unreachable!()
+        }
+    }
+    impl Authority for Input {
+        type Descriptors = ();
+        fn read_bytes(&mut self, at: u64, b: &mut [u8]) -> Import<()> {
+            if at == 0 {
+                return Err(Failure::Retry);
+            }
+            b.copy_from_slice(&self.0[..b.len()]);
+            Ok(())
+        }
+        fn write_bytes(&mut self, _: u64, b: &[u8]) -> Import<()> {
+            self.0[..b.len()].copy_from_slice(b);
+            Ok(())
+        }
+        fn is_event_file(&self, f: &u32) -> bool {
+            *f == 7
+        }
+        fn descriptors(&mut self, _: buffers::Allocation) -> Import<()> {
+            unreachable!()
+        }
+    }
+    let (l, _) = setup(0, 0, 1).unwrap();
+    let m = Pages(RefCell::new(vec![0; 8192]));
+    let mut q = Queue::default();
+    let mut event = None;
+    let mut input = Input(vec![0; probe_size(256)]);
+    {
+        let mut registry = Registry {
+            tables: Tables {
+                files: &mut None,
+                buffers: &mut None,
+                queue: &mut q,
+            },
+            provided: &mut buffers::Pools::default(),
+            eventfd: &mut event,
+        };
+        let mut call = |op, arg, n| registry.register([0, op, arg, n, 0, 0], 8, 1, &mut input).0;
+        for op in [8, 22, 23, 26] {
+            assert!(matches!(call(op, 0, 1), Err(Failure::Error(Errno(22)))));
+        }
+        assert!(matches!(call(4, 0, 1), Err(Failure::Retry)));
+        assert!(matches!(call(4, 1, 1), Err(Failure::Error(Errno(22)))));
+        assert!(matches!(call(8, 1, 257), Err(Failure::Error(Errno(22)))));
+        assert!(matches!(call(8, 1, 256), Ok(0)));
+        assert_eq!(input.0[18], 1);
+        input.0[..4].copy_from_slice(&7u32.to_le_bytes());
+        assert!(matches!(
+            registry
+                .register([0, (1 << 31) | 7, 1, (1 << 32) | 1, 0, 0], 8, 1, &mut input)
+                .0,
+            Ok(0)
+        ));
+        assert!(matches!(
+            registry.register([0, 4, 0, 1, 0, 0], 8, 1, &mut input).0,
+            Err(Failure::Error(Errno(16)))
+        ));
+    }
+    let ev = event.as_mut().unwrap();
+    let mut s = UringSqe([0; 64]);
+    for flags in [0, 0, 16, 0, 16, 0, 0] {
+        s.0[1] = flags;
+        ev.issued(&q, &s);
+        q.overflow.push_back((0, 0, 0));
+    }
+    q.tail = u32::MAX;
+    for (i, want) in [None, Some(&7), None, None].into_iter().enumerate() {
+        m.store_word(64, q.tail);
+        m.store_word(84, u32::from(i == 2));
+        assert_eq!(
+            q.publish_completions(l, &m, Some(ev)),
+            Ok(if i == 3 { 1 } else { 2 })
+        );
+        assert_eq!(ev.notification(&m), want);
+    }
+}
+
+#[test]
+fn locked_pages_are_charged_to_the_creator_until_the_last_pin_drops() {
+    let mut users = resources::Users::default();
+    let first = users.get(1000);
+    let lease = first.charge(4095, 2, 8192).unwrap();
+    drop(first);
+    let second = users.get(1000);
+    assert!(matches!(second.charge(0, 1, 8192), Err(Errno(12))));
+    let other = users.get(1001).charge(0, 8192, 8192).unwrap();
+    drop(lease);
+    assert!(second.charge(0, 8192, 8192).is_ok());
+    drop(other);
+}

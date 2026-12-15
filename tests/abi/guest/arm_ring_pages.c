@@ -32,7 +32,7 @@ static int inspect(int fd){
         while(j<sizeof(name)-1 && buf[off+j]==name[j])j++;
         if(j==sizeof(name)-1)hits++;
     }
-    check(hits==4);
+    check(hits==6); // four queue views plus two descriptor aliases
     return 0;
 }
 static int exercise(unsigned i) {
@@ -121,9 +121,23 @@ static int exercise(unsigned i) {
     return 0;
 }
 int main(void){
+    word signals=0;
+    check(call(63,12,&signals,8)==8 && signals==1);
+    closefd(12);
+    // The registered mmap group has 32768 entries. Its two aliases and
+    // the descriptor contents remain live after closing the original fd.
+    long group=map(0,524288,1,11,0x800b0000);
+    long alias=map(0,524288,1,11,0x800b0000);
+    check(group>0 && alias>0 && map(0,4096,1,11,0x800b0000)==-14);
+    check(read32(group)==0x1238 && read32(group+8)==56);
+    check(read32(alias+12)==0x10007);
+    write32(group+524288-8,0x67);
+    check(read32(alias+524288-8)==0x67);
     for(unsigned i=0;i<9;i++){
         int rc=exercise(i);
         if(rc)return rc<0?0:rc;
     }
+    check(read32(alias+524288-8)==0x67);
+    check(!unmap(group,524288) && !unmap(alias,524288));
     return 0;
 }

@@ -211,6 +211,23 @@ pub(super) fn reset(id: usize) {
     s.files = Files::default();
 }
 
+pub(super) fn file_pin(va: u64) -> Option<Frame> {
+    active(|s| s.files.get(va)?.frame(va).cloned())
+}
+fn fork_copy(pte: u64) -> bool {
+    let frame = pte & FRAME;
+    pte & SHMEM == 0 && frame != ZERO && !volume(frame) && frames::pinned(frame)
+}
+pub(super) fn fork_copies() -> usize {
+    let mut count = 0;
+    for window in WINDOWS {
+        tables::walk(owner_id(), window, false, |_, _, pte| {
+            count += usize::from(fork_copy(pte))
+        });
+    }
+    count
+}
+
 pub(super) fn fork(child: usize) {
     let parent = owner_id();
     // SAFETY: the inactive child has a separate root and no live
@@ -231,7 +248,10 @@ pub(super) fn fork(child: usize) {
         for window in WINDOWS {
             tables::walk(parent, window, false, |va, ptr, mut pte| {
                 let frame = pte & FRAME;
-                if frame != ZERO && !volume(frame) {
+                if fork_copy(pte) {
+                    // Preserve software flags and protection on hidden leaves.
+                    pte = (pte & !FRAME) | frames::duplicate(frame);
+                } else if frame != ZERO && !volume(frame) {
                     frames::retain(frame);
                     if pte & 1 != 0 && pte & crate::memory::RO == 0 && pte & SHMEM == 0 {
                         pte |= crate::memory::RO;

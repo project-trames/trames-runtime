@@ -496,17 +496,6 @@ impl Linux {
     }
 }
 
-pub(crate) fn probe(a: [u64; 6], memory: &mut impl trames_memory::CpuMemory) -> Result<u64> {
-    let size = uring::probe_size(a[3] as u32);
-    // io_probe imports and validates the whole zeroed header/ops array before
-    // its first output store. A lazy input page cannot publish half a probe.
-    let mut output = vec![0; size];
-    memory.read(a[2], &mut output).map_err(|_| Errno(14))?;
-    uring::probe(a[3] as u32, &mut output)?;
-    memory.write(a[2], &output).map_err(|_| Errno(14))?;
-    Ok(0)
-}
-
 pub(crate) fn setup_parameters(
     a: [u64; 6],
     memory: &impl trames_memory::CpuMemory,
@@ -1607,7 +1596,7 @@ pub(crate) mod tests {
         enter(&mut l, &mut m, fd, 1);
         assert_eq!(cq_flags(&mut m, &r), (1, -125, 0));
         assert_eq!(cq_flags(&mut m, &r), (2, 0, 0));
-        assert_eq!(l.vfs.read(notify, 8).unwrap(), 2u64.to_le_bytes());
+        assert_eq!(l.vfs.read(notify, 8).unwrap(), 1u64.to_le_bytes());
     }
     #[test]
     fn repeating_timeout_update_copies_the_new_interval_and_absolute_multishot_is_rejected() {

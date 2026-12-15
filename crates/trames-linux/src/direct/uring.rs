@@ -370,6 +370,11 @@ impl StateOps for State {
                 r.file.as_ref().is_some_and(|f| f.datagram())
             })
             && self.queue.shot_fits(ring.layout, ring);
+        if r.error.is_none() {
+            if let Some(event) = &mut self.eventfd {
+                event.issued(&self.queue, &r.sqe);
+            }
+        }
         self.post(
             &mut r,
             Ok(value),
@@ -1928,7 +1933,7 @@ mod tests {
         assert_eq!(cq(&mut m, &r), (30, 3));
         assert_eq!(cq(&mut m, &r), (31, 1));
         assert_eq!(m.read_array::<1>(0x2000).unwrap(), *b"a");
-        assert_eq!(l.vfs.read(event, 8).unwrap(), 2u64.to_le_bytes());
+        assert_eq!(l.vfs.read(event, 8).unwrap(), 1u64.to_le_bytes());
         let mut bad = read(reader, 32);
         bad[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
         add(&mut m, &r, bad);

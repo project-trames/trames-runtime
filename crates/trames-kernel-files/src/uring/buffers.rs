@@ -33,6 +33,39 @@ pub trait Descriptors {
     fn update(&self, index: usize, address: Option<u64>, length: u32);
 }
 
+/// Physical storage only. The 14-byte descriptor and the writeback
+/// fields end before the producer's overlaid tail, including at slot zero.
+pub trait DescriptorMemory {
+    fn acquire_tail(&self) -> u16;
+    fn load(&self, offset: usize, bytes: &mut [u8]);
+    fn store(&self, offset: usize, bytes: &[u8]);
+}
+impl<M: DescriptorMemory> Descriptors for M {
+    fn tail_acquire(&self) -> u16 {
+        self.acquire_tail()
+    }
+    fn read(&self, index: usize) -> Buffer {
+        let mut b = [0; 14];
+        self.load(index * 16, &mut b);
+        Buffer {
+            address: u64::from_le_bytes(b[..8].try_into().unwrap()),
+            length: u32::from_le_bytes(b[8..12].try_into().unwrap()),
+            id: u16::from_le_bytes(b[12..14].try_into().unwrap()),
+        }
+    }
+    fn update(&self, index: usize, address: Option<u64>, length: u32) {
+        let mut b = [0; 12];
+        let start = if let Some(a) = address {
+            b[..8].copy_from_slice(&a.to_le_bytes());
+            0
+        } else {
+            8
+        };
+        b[8..].copy_from_slice(&length.to_le_bytes());
+        self.store(index * 16 + start, &b[start..]);
+    }
+}
+
 struct Run {
     first: Buffer,
     stride: u32,

@@ -2,19 +2,24 @@
 //! Guest ring file and mapping ownership. Keep the syscall family closed
 //! until submission, registration and task cancellation are wired together.
 use super::*;
-use alloc::boxed::Box;
+use alloc::{boxed::Box, sync::Arc};
+#[cfg(ring_probe)]
+mod fixture;
+mod registration;
 use trames_kernel::files::uring::{Layout, Queue};
 
 pub(super) struct Ring {
     pub(super) pages: memory::RingPages,
     pub(super) notify: Rc<event::Notify>,
-    queue: RefCell<Queue>,
+    state: RefCell<registration::State>,
+    account: Option<Arc<trames_kernel::files::uring::resources::Account>>,
 }
 
 impl Ring {
     pub(super) fn poll(&self, mask: u16) -> (u16, [u64; 2]) {
-        self.queue
+        self.state
             .borrow()
+            .queue
             .poll(self.pages.layout, &self.pages, mask)
     }
 }
@@ -38,7 +43,11 @@ impl Files {
                 Object::Ring(Box::new(Ring {
                     pages,
                     notify: Default::default(),
-                    queue: Default::default(),
+                    state: Default::default(),
+                    account: (!process::has_cap(
+                        trames_kernel::credentials::capabilities::IPC_LOCK,
+                    ))
+                    .then(|| self.ring_users.get(process::ids()[0])),
                 })),
                 2 | O_CLOEXEC,
             );
@@ -79,12 +88,16 @@ impl Files {
                 }),
                 Ok(expected)
             );
+            if index == 8 {
+                self.resource_fixtures(expected as u32);
+            }
             let Object::Ring(ring) = &self.slot(expected as u32).unwrap().open.object else {
                 unreachable!()
             };
             let pages = &ring.pages;
             let layout = pages.layout;
-            let mut q = ring.queue.borrow_mut();
+            let mut state = ring.state.borrow_mut();
+            let q = &mut state.queue;
             // Exercise the two ends of the physical page list, the
             // array-less format and a wrap on the final CQ entry.
             let last = entries - 1;
@@ -99,14 +112,15 @@ impl Files {
             let item = batch.take().unwrap();
             assert_eq!(item.sqe.user_data(), 0xace0 + index as u64);
             q.insert(item.entry());
-            assert_eq!(batch.commit(&mut q), (1, true));
+            assert_eq!(batch.commit(q), (1, true));
             assert_eq!(q.head, 0);
             q.tail = layout.cq_entries() - 1;
             pages.store_word(64, q.tail);
             q.post(item.entry(), Ok(42), 0, Some(true));
             assert!(q.active.is_empty());
             q.overflow.push_back((7, -9, 0));
-            assert_eq!(q.flush(layout, pages), Ok(2));
+            drop(state);
+            assert_eq!(ring.publish(), Ok(2));
             if flags & CQE32 != 0 {
                 assert_eq!(pages.load_word(layout.cqes() + 16), 0);
             }

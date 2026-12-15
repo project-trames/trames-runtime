@@ -408,6 +408,25 @@ pub(super) fn reset(heap: u64, inherited: (Mdwe, u8)) {
     });
     init_heap(heap);
 }
+pub(super) fn file_pin(va: u64) -> Option<Frame> {
+    with_map(|m| m.pages[index(va)].file.clone())
+}
+fn fork_copy(page: &Page) -> bool {
+    page.sharing != Sharing::Writable
+        && page
+            .private
+            .as_ref()
+            .is_some_and(|p| frames::pinned(p.address()))
+}
+pub(super) fn fork_copies() -> usize {
+    with_map(|m| {
+        m.touched
+            .indices()
+            .filter(|&i| fork_copy(&m.pages[i]))
+            .count()
+    })
+}
+
 pub(super) fn fork(id: usize) {
     let parent = owner_id();
     // SAFETY: active and inactive metadata and tables are disjoint.
@@ -438,7 +457,13 @@ pub(super) fn fork(id: usize) {
             *p = src.pages[i].clone();
             let slot = table(parent).add(i);
             let mut pte = slot.read_volatile();
-            if p.private.is_some()
+            if fork_copy(p) {
+                // Long-term writers retain the parent's physical page.
+                // Install a snapshot in the child even under PROT_NONE.
+                let old = p.private.as_ref().unwrap().address();
+                p.private = Some(Private::owned(frames::duplicate(old)));
+                pte = p.translation();
+            } else if p.private.is_some()
                 && p.sharing != Sharing::Writable
                 && pte & 1 != 0
                 && pte & crate::memory::RO == 0

@@ -12,6 +12,8 @@ use core::{
 mod backing;
 mod context;
 mod frames;
+mod pin;
+pub(crate) use pin::{DescriptorPages, PinnedPages};
 mod ring;
 pub(crate) use ring::RingPages;
 mod shmem;

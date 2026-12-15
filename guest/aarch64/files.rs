@@ -222,6 +222,7 @@ struct Files {
     next_pipe: u64,
     fifos: pipe::Fifos,
     pipe_users: trames_kernel::files::pipe::quota::Users,
+    ring_users: trames_kernel::files::uring::resources::Users,
     unix: unix::Namespace,
     fs: context::Contexts,
     resume: Option<Resume>,
@@ -267,6 +268,7 @@ pub fn mount(root: Root, terminal: Option<usize>, inputs: (usize, Option<usize>)
         next_pipe: 1,
         fifos: Default::default(),
         pipe_users: Default::default(),
+        ring_users: Default::default(),
         unix: Default::default(),
         fs: context::Contexts::new(),
         resume: None,
@@ -278,9 +280,12 @@ pub fn mount(root: Root, terminal: Option<usize>, inputs: (usize, Option<usize>)
     };
     files.root.proc_birth(1, None);
     files.install_image(1, inputs);
-    #[cfg(ring_probe)]
-    files.ring_fixtures();
+
     *FILES.0.borrow_mut() = Some(files);
+}
+#[cfg(ring_probe)]
+pub(crate) fn ring_fixtures() {
+    FILES.0.borrow_mut().as_mut().unwrap().ring_fixtures();
 }
 pub fn release_image(pid: u32) {
     FILES
@@ -1332,7 +1337,7 @@ impl Files {
                 if a[2] & 4 != 0 {
                     return Err(1);
                 }
-                return ring.pages.source(desc.clone(), a[5], a[1], shared);
+                return ring.mapping(desc.clone(), a[5], a[1], shared);
             }
             let Object::Node(id) = desc.object else {
                 return Err(19);

@@ -2,7 +2,7 @@
 //! Physical storage for provided-buffer descriptors. An existing mapping keeps
 //! its own region after unregistration, independently of the numeric group ID.
 use super::*;
-use trames_kernel_files::uring::buffers::{Buffer, Descriptors};
+use trames_kernel_files::uring::buffers::DescriptorMemory;
 use trames_memory::{MemoryError, PageBacking, SharedPage};
 
 const PAGE: usize = PAGE_SIZE as usize;
@@ -135,8 +135,8 @@ impl DescriptorRing {
         Self(Storage::Pinned(pin))
     }
 }
-impl Descriptors for DescriptorRing {
-    fn tail_acquire(&self) -> u16 {
+impl DescriptorMemory for DescriptorRing {
+    fn acquire_tail(&self) -> u16 {
         match &self.0 {
             Storage::Pinned(pin) => pin
                 .load_acquire_u16(14)
@@ -145,34 +145,16 @@ impl Descriptors for DescriptorRing {
             Storage::Mapped { region: r, .. } => unsafe { r.pages[0].load_acquire_u16(14) },
         }
     }
-    fn read(&self, index: usize) -> Buffer {
-        let at = index * 16;
-        let mut b = [0; 14];
+    fn load(&self, at: usize, b: &mut [u8]) {
         match &self.0 {
-            Storage::Pinned(pin) => pin.read_into(at, &mut b).expect("bounded descriptor"),
-            Storage::Mapped { region: r, .. } => r.pages[at / PAGE].copy_read(at % PAGE, &mut b),
-        }
-        Buffer {
-            address: u64::from_le_bytes(b[..8].try_into().unwrap()),
-            length: u32::from_le_bytes(b[8..12].try_into().unwrap()),
-            id: u16::from_le_bytes(b[12..14].try_into().unwrap()),
+            Storage::Pinned(pin) => pin.read_into(at, b).expect("bounded descriptor"),
+            Storage::Mapped { region: r, .. } => r.pages[at / PAGE].copy_read(at % PAGE, b),
         }
     }
-    fn update(&self, index: usize, address: Option<u64>, length: u32) {
-        let mut b = [0; 12];
-        let start = if let Some(a) = address {
-            b[..8].copy_from_slice(&a.to_le_bytes());
-            0
-        } else {
-            8
-        };
-        b[8..].copy_from_slice(&length.to_le_bytes());
-        let at = index * 16 + start;
+    fn store(&self, at: usize, b: &[u8]) {
         match &self.0 {
-            Storage::Pinned(pin) => pin.write(at, &b[start..]).expect("bounded descriptor"),
-            Storage::Mapped { region: r, .. } => {
-                r.pages[at / PAGE].copy_write(at % PAGE, &b[start..])
-            }
+            Storage::Pinned(pin) => pin.write(at, b).expect("bounded descriptor"),
+            Storage::Mapped { region: r, .. } => r.pages[at / PAGE].copy_write(at % PAGE, b),
         }
     }
 }

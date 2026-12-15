@@ -46,9 +46,7 @@ pub struct DescriptorFactory {
 }
 pub(super) struct OpenIds {
     pub(super) pipe_users: std::sync::Mutex<trames_kernel_files::pipe::quota::Users>,
-    pub(super) uring_users: std::sync::Mutex<
-        BTreeMap<u32, std::sync::Weak<trames_kernel_files::uring::resources::Account>>,
-    >,
+    pub(super) uring_users: std::sync::Mutex<trames_kernel_files::uring::resources::Users>,
     next: AtomicU64,
     pub(super) epolls: Arc<epoll_graph::Graph>,
 }

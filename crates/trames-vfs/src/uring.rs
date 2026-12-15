@@ -4,6 +4,7 @@
 use super::*;
 use std::time::Instant;
 use trames_kernel_files::uring::{
+    registration::Event,
     resources::{Account, Charge, Table, Tag},
     RingMemory,
 };
@@ -368,7 +369,7 @@ pub struct UringState {
     pub provided: trames_kernel_files::uring::buffers::Pools<DescriptorRing>,
     pub files: Option<Table<UringFile>>,
     pub buffers: Option<Table<Arc<UringPin>>>,
-    pub eventfd: Option<UringFile>,
+    pub eventfd: Option<Event<UringFile>>,
 }
 /// Opaque traversal lifetimes, retired after the caller releases ring metadata.
 pub struct UringRetirement(ipc::ownership::Retirement);
@@ -550,10 +551,15 @@ impl Uring {
         }
     }
     pub fn completion_event(&self, state: &UringState, count: u64) -> Option<(UringFile, u64)> {
-        if count == 0 || !self.eventfd_enabled() {
+        if count == 0 {
             return None;
         }
-        state.eventfd.clone().map(|file| (file, count))
+        state
+            .eventfd
+            .as_ref()?
+            .notification(self)
+            .cloned()
+            .map(|file| (file, 1))
     }
     pub fn notify_completion(&self, event: Option<(UringFile, u64)>) {
         if let Some((file, count)) = event {
@@ -576,9 +582,6 @@ impl Uring {
             .queue
             .poll(self.layout, self, events)
     }
-    pub fn eventfd_enabled(&self) -> bool {
-        self.load_queue(84) & 1 == 0
-    }
     pub fn cq_ready(&self) -> u32 {
         self.layout
             .ready(self, self.state.lock().unwrap().queue.tail)
@@ -591,7 +594,9 @@ impl Uring {
             .publish(self, state.queue.head, state.queue.dropped);
     }
     pub fn flush(&self, state: &mut UringState) -> Result<u64> {
-        state.queue.flush(self.layout, self)
+        state
+            .queue
+            .publish_completions(self.layout, self, state.eventfd.as_mut())
     }
     pub fn mapping_offset(&self, offset: u64, len: u64, shared: bool) -> Result<u64> {
         self.layout.mapping_offset(offset, len, shared)
@@ -747,18 +752,7 @@ impl Vfs {
             None
         } else {
             let mut users = self.next_open.uring_users.lock().unwrap();
-            let uid = self.credentials.uid;
-            Some(
-                users
-                    .get(&uid)
-                    .and_then(std::sync::Weak::upgrade)
-                    .unwrap_or_else(|| {
-                        users.retain(|_, account| account.strong_count() != 0);
-                        let account = Arc::new(Account::default());
-                        users.insert(uid, Arc::downgrade(&account));
-                        account
-                    }),
-            )
+            Some(users.get(self.credentials.uid))
         };
         Ok(UringPreparation {
             address_space: 0,

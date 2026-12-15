@@ -7,11 +7,13 @@ use core::num::NonZeroU32;
 const PER_BANK: usize = ENTRIES + sparse::CAPACITY / PAGE_SIZE as usize;
 const COUNT: usize = SEGMENTS * PER_BANK;
 const STATE: u64 = sparse::GRANT + sparse::CONTROL;
-const REFS: u64 = sparse::CONTROL + BLOCK;
+// The first MiB is the allocator bitmap. The remaining three hold
+// references, archive keys and long-term writable pin counts.
+const REFS: u64 = sparse::CONTROL + (1 << 20);
 const _: () = assert!(
     COUNT.is_multiple_of(64)
         && COUNT < u32::MAX as usize
-        && size_of::<State>() <= BLOCK as usize
+        && size_of::<State>() <= (REFS - sparse::CONTROL) as usize
         && REFS as usize + PER_BANK * size_of::<FrameInfo>() <= sparse::DATA as usize
 );
 
@@ -24,6 +26,7 @@ struct State {
     reserved: usize,
     high: usize,
     used: [u64; COUNT / 64],
+    pins: usize,
 }
 
 fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
@@ -84,6 +87,7 @@ fn index(pa: u64) -> usize {
 struct FrameInfo {
     refs: u32,
     sector: u32,
+    pins: u32,
 }
 fn info(i: usize) -> *mut FrameInfo {
     assert!(i < COUNT);
@@ -106,16 +110,53 @@ pub(super) fn protected(pa: u64) -> bool {
 
 pub(super) fn shared(pa: u64) -> bool {
     // SAFETY: this EL1 counter is disjoint from user frames and State.
-    unsafe { refs(index(pa)).read() > 1 }
+    let i = index(pa);
+    // A device/kernel pin shares the owner's writable bytes. It is not
+    // an independent private mapping and must not cause a COW break.
+    unsafe { refs(i).read() - (*info(i)).pins > 1 }
+}
+
+pub(super) fn have_pins() -> bool {
+    with(|s| s.pins != 0)
+}
+pub(super) fn pinned(pa: u64) -> bool {
+    // SAFETY: the caller owns an allocator frame, never a volume or zero leaf.
+    unsafe { (*info(index(pa))).pins != 0 }
+}
+pub(super) struct Pin(Private);
+impl Pin {
+    pub(super) fn new(pa: u64) -> Result<Self, u32> {
+        let i = index(pa);
+        // SAFETY: a writable leaf holds the original reference throughout
+        // acquisition. The dynamic CPU serializes pinning and PTE edits.
+        unsafe {
+            let next = refs(i).read().checked_add(1).ok_or(12u32)?;
+            refs(i).write(next);
+            (*info(i)).pins += 1;
+        }
+        with(|s| s.pins += 1);
+        Ok(Self(Private::owned(pa)))
+    }
+    pub(super) fn address(&self) -> u64 {
+        self.0.address()
+    }
+}
+impl Drop for Pin {
+    fn drop(&mut self) {
+        // SAFETY: the owning Private drops its frame reference after this.
+        unsafe {
+            (*info(index(self.address()))).pins -= 1;
+        }
+        with(|s| s.pins -= 1);
+    }
 }
 
 pub(super) fn retain(pa: u64) {
     let p = refs(index(pa));
-    // SAFETY: a live leaf pins the frame. Even at maximum aliasing there
-    // cannot be more references than the total number of user leaves.
+    // SAFETY: a live leaf pins the frame. All updates run on the dynamic CPU.
     unsafe {
         debug_assert!(p.read() != 0);
-        p.write(p.read() + 1);
+        p.write(p.read().checked_add(1).expect("frame references"));
     }
 }
 

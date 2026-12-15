@@ -66,6 +66,13 @@ pub(super) struct Counter {
     data: eventfd::Counter,
     notify: Rc<Notify>,
 }
+impl Counter {
+    pub(super) fn completion(&self) {
+        if self.data.write(&1u64.to_le_bytes()).is_ok() {
+            self.notify.wake();
+        }
+    }
+}
 impl Drop for Counter {
     fn drop(&mut self) {
         self.notify.wake()

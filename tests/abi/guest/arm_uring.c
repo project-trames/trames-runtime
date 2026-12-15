@@ -468,7 +468,10 @@ static int packet_splice(void) {
     return 0;
 }
 #include "arm_ring_pressure.h"
+#include "arm_ring_registration.h"
 int main(void){
+    int registration=registrations();
+    if(registration)return registration;
     for(unsigned flags=0;flags<=128;flags+=128){
         int result=pressure(flags);
         if(result)return result;

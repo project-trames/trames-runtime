@@ -171,7 +171,7 @@ fn tag_notifications_share_cq_overflow_and_eventfd_without_partial_registration(
             enter(&mut l, &mut m, fd, 0);
         }
         assert_eq!(r.cq_ready(), 2);
-        assert_eq!(l.vfs.read(event, 8).unwrap(), 2u64.to_le_bytes());
+        assert_eq!(l.vfs.read(event, 8).unwrap(), 1u64.to_le_bytes());
         assert_eq!(cq(&mut m, &r), (53 - 2 * i, 0));
         assert_eq!(cq(&mut m, &r), (52 - 2 * i, 0));
     }

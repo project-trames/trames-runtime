@@ -5,6 +5,22 @@ use super::*;
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+/// Only ring creation consults the uid index. A surviving pin keeps its
+/// original account alive even after the last ring for that user closes.
+#[derive(Default)]
+pub struct Users(BTreeMap<u32, alloc::sync::Weak<Account>>);
+impl Users {
+    pub fn get(&mut self, uid: u32) -> Arc<Account> {
+        if let Some(account) = self.0.get(&uid).and_then(alloc::sync::Weak::upgrade) {
+            return account;
+        }
+        self.0.retain(|_, user| user.strong_count() != 0);
+        let account = Arc::new(Account::default());
+        self.0.insert(uid, Arc::downgrade(&account));
+        account
+    }
+}
+
 /// Charge full pages against a user shared by all its rings. A pin and its
 /// charge survive slot replacement for as long as an accepted operation needs it.
 #[derive(Default)]
