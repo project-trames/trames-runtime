@@ -49,6 +49,8 @@
 
 [第 299 批](../validation/common-kernel-hosted-dependencies-20261216.md)改为逐目标解析 Session 的实际依赖，将 engine、bridge、graphics 纳入统一迁移。14 个通用库和 8 个适配库单列，原 11 库的引用数只作为历史基线。裸目标依然会引入宿主特性，需要沿实际依赖边解除。
 
+[第 300 批](../validation/common-kernel-hosted-locals-20261216.md)已统一执行槽局部状态，原冷缺页计数可在裸目标复用。两种 Guest 均从共享队列取得当前任务身份，删除了各自的存储。完整 Memory 和 Session 裸编译仍受宿主平台、同步和外部设备依赖阻塞。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
