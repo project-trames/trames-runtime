@@ -18,7 +18,7 @@ def main():
     archive = userspace(args.root, (), (LD, 'libc.so.6'),
                         {'usr/bin/probe': args.probe.read_bytes(), 'sys/old': b'old'},
                         directories=('sys', 'mnt'))
-    names = ('views', 'device', 'bind', 'nested', 'stack', 'proc', 'errors', 'limits', 'fork', 'uts')
+    names = ('views', 'device', 'bind', 'nested', 'stack', 'proc', 'errors', 'limits', 'fork', 'uts', 'report', 'aliases')
     cases = [(name, ['probe', name], b'', b'', 0) for name in names]
     cases.append(('console', ['probe', 'console'], b'', b'boot', 0))
     with tempfile.TemporaryDirectory() as directory:
@@ -26,11 +26,15 @@ def main():
         for image in args.images:
             print(image, flush=True)
             check(args, folder, archive, cases, image)
-            with tempfile.TemporaryDirectory() as disk:
-                ram = bundle(image, archive, ['/bin/probe', 'writable'], b'')
-                report = run(args.runner, folder / 'launch.ram', ram, b'', 0x4d350000,
-                             (Path(disk) / 'disk', '32768'))
-                print('writable', *report, flush=True)
+            for name in ('writable', 'grant', 'hold-writer', 'in-flight-unmount'):
+                with tempfile.TemporaryDirectory() as disk:
+                    ram = bundle(image, archive, ['/bin/probe', name], b'')
+                    delayed = name in ('hold-writer', 'in-flight-unmount')
+                    report = run(args.runner, folder / 'launch.ram', ram, b'', 0x4d350000,
+                                 (Path(disk) / 'disk', '32768'), '--store-delay' if delayed else '--store')
+                    if delayed and (report[4] < (5 if name == 'hold-writer' else 4) or not report[-2]):
+                        raise ValueError(f'absent delayed completion for {name}: {report}')
+                    print(name, *report, flush=True)
 
 
 if __name__ == '__main__':

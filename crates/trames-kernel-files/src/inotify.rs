@@ -19,6 +19,7 @@ pub const CREATE: u32 = 256;
 pub const DELETE: u32 = 512;
 pub const DELETE_SELF: u32 = 1024;
 pub const MOVE_SELF: u32 = 2048;
+pub const UNMOUNT: u32 = 0x2000;
 pub const IGNORED: u32 = 0x8000;
 pub const ISDIR: u32 = 0x40000000;
 pub const ALL: u32 = 0xfff;
@@ -35,7 +36,7 @@ pub const MAX_WATCHES: usize = 8192;
 
 pub fn validate(mask: u32) -> Result<u32, Errno> {
     // libmount passes the output annotation ISDIR along with CREATE.
-    let annotations = ISDIR | IGNORED | OVERFLOW | 0x2000; // IN_UNMOUNT
+    let annotations = ISDIR | IGNORED | OVERFLOW | UNMOUNT;
     let valid =
         ALL | annotations | ONLYDIR | DONT_FOLLOW | EXCL_UNLINK | MASK_CREATE | MASK_ADD | ONESHOT;
     if mask == 0 || mask & !valid != 0 || mask & MASK_CREATE != 0 && mask & MASK_ADD != 0 {
@@ -108,6 +109,13 @@ impl Queue {
             return false;
         }
         true
+    }
+    /// The kernel reports unmount regardless of the requested event mask.
+    pub fn unmount(&mut self, wd: i32) {
+        if self.watches.contains_key(&wd) {
+            self.push(wd, UNMOUNT, 0, &[]);
+            self.remove(wd);
+        }
     }
     pub fn remove(&mut self, wd: i32) -> bool {
         if self.watches.remove(&wd).is_none() {

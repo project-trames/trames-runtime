@@ -37,6 +37,7 @@ pub struct Entry<'a> {
     pub last: bool,
 }
 pub enum Edit<'a> {
+    Unmount(u64),
     Create(Entry<'a>, bool),
     Attributes(Entry<'a>),
     Resize(Entry<'a>),
@@ -82,7 +83,17 @@ struct Object {
     times: Times,
 }
 
+enum MountUpdate {
+    Remount(u64),
+    Unmount,
+}
+
 pub(super) struct Volume {
+    original: (u32, u32, u32),
+    pub(super) flags: u64,
+    anchor: Rc<()>,
+    writers: Rc<()>,
+    update: Option<MountUpdate>,
     pub(super) dir: usize,
     root_times: Times,
     pub(super) base: usize,
@@ -155,6 +166,24 @@ impl Cache {
     }
 }
 impl Volume {
+    fn check_update(&self, update: &MountUpdate) -> Result<(), u32> {
+        use trames_kernel::files::mount::MS_RDONLY;
+        let busy = match update {
+            MountUpdate::Remount(flags) => {
+                *flags & MS_RDONLY != 0 && Rc::strong_count(&self.writers) > 1
+            }
+            MountUpdate::Unmount => {
+                Rc::strong_count(&self.anchor) > 1
+                    || self.pins.iter().any(|pin| Rc::strong_count(pin) > 1)
+            }
+        };
+        if busy {
+            Err(16)
+        } else {
+            Ok(())
+        }
+    }
+
     fn number(&self, index: usize) -> u64 {
         if index == self.dir {
             return index as u64 + 1;
@@ -337,6 +366,14 @@ impl Volume {
         attributes: u64,
     ) -> Result<(), u32> {
         assert!(self.pending.is_none());
+        if self.flags & trames_kernel::files::mount::MS_RDONLY != 0
+            && !matches!(
+                op,
+                FLUSH | SYNC_VOLUME | READ | LOOKUP | LIST | ROOT_STAT | CAPACITY | XGET | XLIST
+            )
+        {
+            return Err(30);
+        }
         let handle = self.token(op, id).ok_or(5u32)?;
         self.serial = self.serial.checked_add(1).ok_or(5u32)?;
         let header = [
@@ -403,11 +440,17 @@ impl Root {
         if self.node(dir).kind() != DIR || self.0.iter().any(|n| n.name.starts_with(PREFIX)) {
             return None;
         }
+        let original = (self.0[dir].mode, self.0[dir].uid, self.0[dir].gid);
         self.0[dir].mode = mode as u32;
         (self.0[dir].uid, self.0[dir].gid) = unpack(owner);
         // SAFETY: the loader grants these nonoverlapping private ranges.
         let v = Volume {
             dir,
+            original,
+            flags: trames_kernel::files::mount::MS_NOSUID,
+            anchor: Rc::new(()),
+            writers: Rc::new(()),
+            update: None,
             // SAFETY: the provider supplied the root stat before boot.
             root_times: Times::decode(unsafe { &*((CONTROL + 40) as *const [u8; 48]) }).ok()?,
             base: super::mounts::STORE_BASE,
@@ -507,6 +550,9 @@ impl Root {
             return Some(m.pin.clone());
         }
         let v = self.1.as_ref()?;
+        if index == v.dir {
+            return Some(v.anchor.clone());
+        }
         Some(v.pins[index.checked_sub(v.base)?].clone())
     }
     pub fn revision(&self, index: usize) -> u64 {
@@ -754,7 +800,7 @@ impl Root {
         &mut self,
         changed: impl FnOnce(u64, usize, usize, &[u8]),
         capacity: impl FnOnce([u64; 4]),
-        edit: impl FnOnce(Edit<'_>),
+        mut edit: impl FnMut(Edit<'_>),
     ) -> Option<Result<usize, u32>> {
         use core::sync::atomic::{AtomicU64, Ordering};
         let v = self.1.as_mut()?;
@@ -774,6 +820,7 @@ impl Root {
             len,
             attributes,
         } = v.pending.take().unwrap();
+        let update = v.update.take();
         if status < 0 {
             return Some(Err(if status >= -4095 { (-status) as u32 } else { 5 }));
         }
@@ -959,7 +1006,31 @@ impl Root {
                 let data = unsafe { core::slice::from_raw_parts(RESPONSE as *const u8, n) };
                 v.blocks.install(o.token, base, data);
             }
-            FLUSH | SYNC_VOLUME if n == 0 => {}
+            SYNC_VOLUME if n == 0 => {
+                if let Some(update) = update {
+                    // Cached opens and chdir can race the provider round trip.
+                    // Publish only after both sync and the second check succeed.
+                    if let Err(e) = v.check_update(&update) {
+                        return Some(Err(e));
+                    }
+                    match update {
+                        MountUpdate::Remount(flags) => v.flags = flags,
+                        MountUpdate::Unmount => {
+                            edit(Edit::Unmount(v.number(v.dir)));
+                            for obj in &v.objects {
+                                if obj.refs != 0 {
+                                    edit(Edit::Unmount(v.base as u64 + obj.token + 1));
+                                }
+                            }
+                            let node = &mut self.0[v.dir];
+                            (node.mode, node.uid, node.gid) = v.original;
+                            self.1 = None;
+                            return Some(Ok(0));
+                        }
+                    }
+                }
+            }
+            FLUSH if n == 0 => {}
             _ => return Some(Err(5)),
         }
         if returns_times(op) {
@@ -985,6 +1056,31 @@ impl Root {
             .as_mut()
             .ok_or(5u32)?
             .request(CAPACITY, DIRECTORY_HANDLE, 0, &[])
+    }
+    pub fn volume_root(&self, id: usize) -> bool {
+        self.1.as_ref().is_some_and(|v| id == v.dir)
+    }
+    pub fn volume_flags(&self, id: usize) -> Option<u64> {
+        self.1
+            .as_ref()
+            .filter(|v| id == v.dir || id >= v.base)
+            .map(|v| v.flags)
+    }
+    pub fn volume_writer(&self, id: usize) -> Option<Rc<()>> {
+        self.1
+            .as_ref()
+            .filter(|v| id >= v.base)
+            .map(|v| v.writers.clone())
+    }
+    // This launch has one fixed provider grant. Its archive directory
+    // can be uncovered only after the last path or description is gone.
+    pub fn update_volume(&mut self, flags: Option<u64>) -> Result<(), u32> {
+        let v = self.1.as_mut().ok_or(22u32)?;
+        let update = flags.map_or(MountUpdate::Unmount, MountUpdate::Remount);
+        v.check_update(&update)?;
+        v.request(SYNC_VOLUME, DIRECTORY_HANDLE, 0, &[])?;
+        v.update = Some(update);
+        Ok(())
     }
     pub fn sync_volume(&mut self) -> Result<(), u32> {
         if let Some(v) = &mut self.1 {

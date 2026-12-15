@@ -25,7 +25,11 @@ impl Files {
                 return Err(22);
             }
             let target = self.lookup(CWD, a[0], flags & NOFOLLOW == 0, false)?;
-            self.root.detach_tree(target, flags & DETACH != 0)?;
+            if self.root.volume_root(target) {
+                self.root.update_volume(None)?;
+            } else {
+                self.root.detach_tree(target, flags & DETACH != 0)?;
+            }
             return Ok(0);
         }
         let options = normalize(a[3]);
@@ -74,6 +78,19 @@ impl Files {
             } else {
                 path(a[4], &mut buf)?
             };
+            if self.root.volume_root(target) {
+                if !data.is_empty() || flags & (BIND | MS_NOSYMFOLLOW) != 0 {
+                    return Err(95);
+                }
+                let keep = if options.preserve_atime {
+                    self.root.volume_flags(target).unwrap() & ATIME_FLAGS
+                } else {
+                    0
+                };
+                self.root
+                    .update_volume(Some((flags & ATTRS) | MS_NOSUID | keep))?;
+                return Ok(0);
+            }
             if flags & MS_RDONLY != 0 {
                 if let Some(m) = self
                     .root

@@ -7,13 +7,23 @@ use super::{
     *,
 };
 use alloc::{boxed::Box, format, rc::Rc};
-const NAMES: [&[u8]; 5] = [b"", b"comm", b"stat", b"status", b"cgroup"];
-const LIMIT: usize = (WIDTH - FIXED) / NAMES.len();
+const NAMES: [&[u8]; 7] = [
+    b"",
+    b"comm",
+    b"stat",
+    b"status",
+    b"cgroup",
+    b"mountinfo",
+    b"mounts",
+];
+const LIMIT: usize = 813;
+const _: () = assert!(NAMES.len() * LIMIT <= WIDTH - FIXED);
+const PATH_BYTES: usize = (b"/proc/4294967295/".len() + b"mountinfo".len()) * NAMES.len();
 const COOKIE: usize = MAX + 2;
 
 struct Row {
     pid: u32,
-    paths: [u8; 128],
+    paths: [u8; PATH_BYTES],
     offsets: [u8; NAMES.len() + 1],
     live: bool,
     pin: Rc<()>,
@@ -22,7 +32,7 @@ impl Row {
     fn new(pid: u32) -> Self {
         let base = format!("/proc/{pid}").into_bytes();
         // All paths, even with a ten-digit PID, fit in one row.
-        let mut paths = [0; 128];
+        let mut paths = [0; PATH_BYTES];
         let mut offsets = [0; NAMES.len() + 1];
         let mut end = 0;
         for (i, name) in NAMES.iter().enumerate() {

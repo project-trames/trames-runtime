@@ -213,9 +213,12 @@ def check_shutdown(output):
     if ('Failed to sync filesystems' in output or 'Failed to wait for' in output
             or not re.search(r'umount\.target: Job \d+ umount\.target/start finished, result=done', output)):
         raise ValueError('incomplete shutdown transaction or failed sync')
-    # The umount target is independent of shutdown.target. systemd-shutdown
-    # still needs a mountinfo view to enumerate actual mounts.
-    print('mountinfo errors', output.count('Failed to parse /proc/self/mountinfo'), flush=True)
+    # Reaching umount.target alone does not imply successful teardown.
+    for failure in ('Failed to parse /proc/self/mountinfo', 'Not all file systems unmounted',
+                    'Unable to unmount file systems', 'Failed to remount', 'Failed to unmount',
+                    'Cannot finalize remaining file systems'):
+        if failure in output:
+            raise ValueError(failure)
     ordered(output, (r'Powering off: unit observer\.service succeeded',
                      r'trames\.service: Job \d+ trames\.service/stop finished, result=done',
                      r'dbus\.service: Got notification message from PID \d+: STOPPING=1',
@@ -228,7 +231,8 @@ def check_shutdown(output):
                      r'poweroff\.target: Job \d+ poweroff\.target/start finished, result=done',
                      r'Shutting down\.', r'Syncing filesystems and block devices\.',
                      r'Sending SIGTERM to remaining processes', r'Sending SIGKILL to remaining processes',
-                     r'Unmounting file systems\.', r'Syncing filesystems and block devices\.', r'Powering off\.'))
+                     r'Unmounting file systems\.', r"Remounting '/tmp' read-only", r"Unmounting '/tmp'\.",
+                     r'All filesystems unmounted\.', r'Syncing filesystems and block devices\.', r'Powering off\.'))
 
 
 def check_manager(output, observer=False, shutdown=False):

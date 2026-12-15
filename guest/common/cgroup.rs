@@ -540,6 +540,9 @@ impl Root {
         let d = &self.3.domains;
         // An inherited /proc/self/cgroup fd still refers to the opener.
         let (pid, leaf) = self.proc_target(id, owner).ok_or(3u32)?;
+        if matches!(leaf, b"mounts" | b"mountinfo") {
+            return self.mount_list(leaf == b"mountinfo");
+        }
         if leaf != b"cgroup" {
             return crate::system_info::process_file(pid, leaf);
         }

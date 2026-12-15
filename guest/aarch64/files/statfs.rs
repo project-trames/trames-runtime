@@ -33,6 +33,9 @@ impl Files {
                     | b"/proc/self/status"
                     | b"/proc/self/comm"
                     | b"/proc/self/cgroup"
+                    | b"/proc/mounts"
+                    | b"/proc/self/mounts"
+                    | b"/proc/self/mountinfo"
                     | b"/proc/self/fdinfo"
             )
         {
@@ -45,6 +48,7 @@ impl Files {
 
 pub(super) struct Query {
     at: u64,
+    flags: u64,
     result: Option<[u8; statfs::SIZE]>,
     pin: Option<Rc<()>>,
 }
@@ -52,6 +56,7 @@ impl Query {
     pub(super) fn new(files: &Files, n: u32, args: [u64; 6]) -> Result<Self, u32> {
         let mut query = Self {
             at: args[1],
+            flags: 0,
             result: None,
             pin: None,
         };
@@ -103,6 +108,8 @@ impl Query {
         }
         if files.device(id) == VOLUME {
             self.pin = files.root.pin(id);
+            self.flags =
+                trames_kernel::files::mount::statfs_flags(files.root.volume_flags(id).unwrap());
         } else {
             let (size, nodes) = files.root.archive_size();
             let capacity = Capacity {
@@ -125,7 +132,7 @@ impl Query {
             nodes,
             free_nodes,
         };
-        self.result = Some(capacity.encode(statfs::TRAMES, VOLUME, VALID | NOSUID));
+        self.result = Some(capacity.encode(statfs::TRAMES, VOLUME, self.flags));
     }
     pub(super) fn copy(&self, root: &Root) -> Progress {
         let data = self.result.as_ref().unwrap();

@@ -434,6 +434,8 @@ impl Files {
             && self.root.node(id).kind() == FILE
         {
             open._writer = Some(self.root.mounted(id).unwrap().writers.clone());
+        } else if flags & 3 != 0 && flags & O_PATH == 0 {
+            open._writer = self.root.volume_writer(id);
         }
         open.pty = end;
         slot

@@ -102,7 +102,10 @@ impl Instance {
         let mut s = self.state.borrow_mut();
         let before = s.queue.epoch();
         let mut alive = true;
-        if s.queue.interested(wd, mask, unlinked) {
+        if mask == fs::UNMOUNT {
+            s.queue.unmount(wd);
+            alive = false;
+        } else if s.queue.interested(wd, mask, unlinked) {
             if crate::arena::metadata_room() < 8192 {
                 // Bound growth before the reserved continuation pool.
                 s.queue.overflow();
@@ -348,6 +351,7 @@ impl Hub {
     pub(super) fn edit(&self, edit: Edit<'_>) {
         let mut ix = self.0.borrow_mut();
         match edit {
+            Edit::Unmount(inode) => ix.direct(inode, fs::UNMOUNT),
             Edit::Create(e, alias) => {
                 if alias {
                     // A hard link with nlink == 1 published an anonymous

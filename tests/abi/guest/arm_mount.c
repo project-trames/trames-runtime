@@ -144,6 +144,114 @@ static int writable(void){
     check(!call(35,cwd,"/tmp/m",0x200));
     return 0;
 }
+extern char *strstr(const char *,const char *);
+extern int strcmp(const char *,const char *);
+extern int snprintf(char *,word,const char *,...);
+static char table[8192],other[8192];
+static int snapshot(int fd,char *out,int start){
+    while(start<8191){
+        long n=call(63,fd,out+start,37);
+        if(n<0)return 0;
+        if(!n){
+            out[start]=0;
+            return start;
+        }
+        start+=n;
+    }
+    return 0;
+}
+static int listing(const char *path,char *out){
+    int fd=open(path,0);
+    if(fd<0)return 0;
+    int n=snapshot(fd,out,0);
+    return !call(57,fd,0,0) && n;
+}
+static int report(void){
+    int fd=open("/proc/self/mountinfo",0);
+    check(fd>=0 && call(63,fd,table,11)==11);
+    check(!sys("/sys") && !dev("/sys/class"));
+    check(snapshot(fd,table,11) && !strstr(table," /sys "));
+    check(!call(62,fd,0,0) && snapshot(fd,table,0));
+    check(!sx(cwd,"/sys",a) && !sx(cwd,"/sys/class",b));
+    snprintf(buf,sizeof(buf),"%lu %lu 0:13 / /sys/class rw,nosuid - devtmpfs",b[18],a[18]);
+    check(strstr(table,buf) && strstr(table," /sys rw,nosuid,nodev,noexec,relatime - sysfs"));
+    check(listing("/proc/1/mountinfo",other) && !strcmp(table,other));
+    check(!mount(cpu,"/mnt",0,4096,0) && !mount(0,"/mnt",0,32|4096|1,0));
+    check(!mount(0,"/mnt",0,1<<20,0));
+    check(listing("/proc/self/mountinfo",table));
+    check(strstr(table," /devices/system/cpu /mnt ro,relatime shared:"));
+    check(listing("/proc/mounts",table) && listing("/proc/1/mounts",other) && !strcmp(table,other));
+    check(strstr(table,"sysfs /mnt sysfs ro,relatime 0 0\n"));
+    int pinned=open("/sys/class",pathonly);
+    check(pinned>=0 && unmount("/sys",1)==-16 && !unmount("/sys",2));
+    check(listing("/proc/self/mountinfo",table) && !strstr(table," /sys") && strstr(table," /mnt "));
+    check(!unmount("/mnt",1) && !mount("proc","/mnt","proc",14,0));
+    check(listing("/mnt/self/mountinfo",table) && listing("/mnt/1/mountinfo",other) && !strcmp(table,other));
+    check(strstr(table," /mnt rw,nosuid,nodev,noexec,relatime - proc "));
+    check(listing("/mnt/mounts",table) && strstr(table,"proc /mnt proc "));
+    return 0;
+}
+static int escaping(void){
+    const char *dir="/mnt/path a\tb\nc\\d";
+    check(!mount("tmpfs","/mnt","tmpfs",0,0) && !call(34,cwd,dir,0755));
+    check(!mount(dir,"/sys",0,4096,0) && !sys(dir));
+    check(listing("/proc/self/mountinfo",table));
+    check(strstr(table," /path\\040a\\011b\\012c\\134d /sys "));
+    check(strstr(table," / /mnt/path\\040a\\011b\\012c\\134d "));
+    check(!unmount(dir,0) && !unmount("/sys",0) && !unmount("/mnt",0));
+    return 0;
+}
+static int disk(void){
+    const char *file="/tmp/stored";
+    int fd=four(56,cwd,file,0x42,0600);
+    check(fd>=0 && call(64,fd,"ok",2)==2 && mount(0,"/tmp",0,33,0)==-16);
+    check(unmount("/tmp",1)==-16);
+    closefd(fd);
+    fd=open(file,0);
+    check(fd>=0 && !mount(0,"/tmp",0,33,0));
+    check(!call(44,fd,fs,0) && fs[10]==35 && call(63,fd,buf,2)==2);
+    check(open(file,2)==-30 && call(45,file,0,0)==-30 && call(35,cwd,file,0)==-30);
+    check(call(34,cwd,"/tmp/no",0755)==-30 && unmount("/tmp",0)==-16);
+    check(listing("/proc/self/mountinfo",table) && strstr(table,"2 1 0:2 / /tmp ro,nosuid - trames trames ro\n"));
+    closefd(fd);
+    check(!mount(0,"/tmp",0,32,0) && !call(34,cwd,"/tmp/m",0755));
+    check(!sys("/tmp/m") && unmount("/tmp",0)==-16 && !unmount("/tmp/m",0));
+    check(!call(49,"/tmp",0,0) && unmount("/tmp",0)==-16 && !call(49,"/",0,0));
+    int watch=call(26,NB,0,0);
+    int wd=call(27,watch,file,2);
+    check(wd>0 && !unmount("/tmp",1));
+    unsigned events[8];
+    check(call(63,watch,events,sizeof(events))==32);
+    check(events[0]==(unsigned)wd && events[1]==0x2000 && events[4]==events[0] && events[5]==0x8000);
+    check(open(file,0)==-2 && !sx(cwd,"/tmp",a) && a[18]==1 && unmount("/tmp",0)==-22);
+    check(listing("/proc/self/mountinfo",table) && !strstr(table," /tmp "));
+    return 0;
+}
+
+// The delayed store completes SYNC_VOLUME after the child has opened
+// the cached path. Publishing the update from the initial checks alone
+// would strand a writer or invalidate the child's live description.
+static int racing(int detach){
+    int p[2];
+    int fd=four(56,cwd,"/tmp/cached",0x42,0600);
+    check(fd>=0 && !call(59,p,0,0));
+    closefd(fd);
+    long child=call(220,17,0,0);
+    if(!child){
+        check(!later());
+        fd=open("/tmp/cached",detach?0:2);
+        check(fd>=0 && call(63,p[0],buf,1)==1 && !sx(fd,"",a) && a[18]==2);
+        if(!detach)check(call(64,fd,"X",1)==1);
+        return 0;
+    }
+    check(child>0);
+    long result=detach?unmount("/tmp",1):mount(0,"/tmp",0,33,0);
+    check(result==-16 && call(64,p[1],"y",1)==1 && reap(child));
+    check(!call(43,"/tmp",fs,0) && fs[10]==34);
+    check(!unmount("/tmp",1));
+    return 0;
+}
+
 static int uts(void){
     check(!call(160,buf,0,0) && buf[65]=='t' && buf[325]=='(');
     check(call(170,-1,65,0)==-22 && call(171,-1,-1,0)==-22);
@@ -166,6 +274,11 @@ static int uts(void){
 int main(int argc,char **argv){
     check(argc==2);
     switch(argv[1][0]){
+        case 'r':return report();
+        case 'a':return escaping();
+        case 'g':return disk();
+        case 'h':return racing(0);
+        case 'i':return racing(1);
         case 'c':return console();
         case 'u':return uts();
         case 'v':return views();

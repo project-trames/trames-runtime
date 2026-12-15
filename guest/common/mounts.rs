@@ -8,6 +8,8 @@ use trames_kernel::files::{mount::*, terminal::devpts::DevptsOptions};
 
 #[path = "mount_propagation.rs"]
 mod events;
+#[path = "mount_list.rs"]
+mod list;
 use events::State;
 use propagation::Change;
 
@@ -17,8 +19,9 @@ const SLOTS: usize = 32;
 const SHMEM: usize = SLOTS;
 pub(super) const FIXED: usize = 32;
 pub(super) const RAM_WIDTH: usize = 4096;
-// devpts has two fixed entries in addition to 4096 possible slaves.
-pub(super) const WIDTH: usize = 4098;
+// ID stride, not an allocation. Leave room for devpts and numeric proc
+// leaves without shrinking the number of pinned process records.
+pub(super) const WIDTH: usize = 8192;
 pub(super) const BUILTIN: usize = MAX + (SLOTS + 1) * WIDTH;
 pub(super) const STORE_BASE: usize = BUILTIN + WIDTH;
 
@@ -79,6 +82,9 @@ pub(super) const PROC: &[Node] = &[
     dir(b"/proc/self/fd"),
     dir(b"/proc/self/fdinfo"),
     entry(b"/proc/self/cgroup", FILE | 0o444, b""),
+    entry(b"/proc/self/mountinfo", FILE | 0o444, b""),
+    entry(b"/proc/self/mounts", FILE | 0o444, b""),
+    entry(b"/proc/mounts", super::LINK | 0o777, b"self/mounts"),
     dir(b"/proc/sys"),
     dir(b"/proc/sys/fs"),
     entry(b"/proc/sys/fs/file-max", FILE | 0o644, b""),
@@ -422,11 +428,15 @@ impl Root {
         (!(1..FIXED).contains(&index(id))).then_some(r)
     }
     pub fn read_only(&self, id: usize) -> bool {
-        self.mounted(id).is_some_and(|m| m.flags & MS_RDONLY != 0)
+        self.volume_flags(id)
+            .is_some_and(|flags| flags & MS_RDONLY != 0)
+            || self.mounted(id).is_some_and(|m| m.flags & MS_RDONLY != 0)
             || self.ram_root(id).is_some_and(|r| r.readonly)
     }
     pub fn noexec(&self, id: usize) -> bool {
-        self.mounted(id).is_some_and(|m| m.flags & MS_NOEXEC != 0)
+        self.volume_flags(id)
+            .is_some_and(|flags| flags & MS_NOEXEC != 0)
+            || self.mounted(id).is_some_and(|m| m.flags & MS_NOEXEC != 0)
     }
     pub fn ram_mut(&mut self, id: usize) -> Result<&mut Ram, u32> {
         if self.read_only(id) {

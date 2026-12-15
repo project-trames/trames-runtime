@@ -15,6 +15,7 @@ pub const MS_RELATIME: u64 = 1 << 21;
 pub const ATTRS: u64 = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOSYMFOLLOW | ATIME_FLAGS;
 pub const REMOUNT: u64 = 32;
 pub const BIND: u64 = 4096;
+pub const FORCE: u64 = 1;
 pub const DETACH: u64 = 2;
 pub const NOFOLLOW: u64 = 8;
 
@@ -40,7 +41,9 @@ pub fn normalize(mut flags: u64) -> Options {
     }
 }
 pub fn valid_umount(flags: u64) -> bool {
-    flags & !(DETACH | NOFOLLOW) == 0
+    // Local filesystems have no transport to abort. FORCE does not
+    // override their busy checks and is independent of lazy detachment.
+    flags & !(FORCE | DETACH | NOFOLLOW) == 0
 }
 pub fn statfs_flags(flags: u64) -> u64 {
     32 | (flags & (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME | MS_NODIRATIME))
@@ -166,7 +169,7 @@ mod tests {
             32 | 4 | 4096 | 8192
         );
         for flags in 0..16 {
-            assert_eq!(valid_umount(flags), matches!(flags, 0 | 2 | 8 | 10));
+            assert_eq!(valid_umount(flags), matches!(flags, 0..=3 | 8..=11));
         }
     }
 }
