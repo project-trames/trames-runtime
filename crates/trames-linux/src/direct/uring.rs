@@ -891,23 +891,10 @@ impl UringSnapshot {
                             || r.resource.is_none()
                             || memory.async_faults_possible() && r.buffer.is_none())
                         && r.file.is_some()
+                    || r.sqe.file_control().is_some()
                     || matches!(
                         r.sqe.opcode(),
-                        3 | 13
-                            | 16
-                            | 17
-                            | 18
-                            | 19
-                            | 20
-                            | 21
-                            | 28
-                            | 34
-                            | 45
-                            | 54
-                            | 55
-                            | 56
-                            | 57
-                            | 62
+                        13 | 16 | 18 | 19 | 20 | 21 | 28 | 34 | 45 | 54 | 56 | 57 | 62
                     )
                     || r.sqe.opcode() == 6
                         && !matches!(

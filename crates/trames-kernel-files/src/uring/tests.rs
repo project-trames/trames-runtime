@@ -437,3 +437,55 @@ fn locked_pages_are_charged_to_the_creator_until_the_last_pin_drops() {
     assert!(second.charge(0, 8192, 8192).is_ok());
     drop(other);
 }
+
+#[test]
+fn file_control_preserves_width_and_separates_prep_from_issue() {
+    use crate::io::{sync_range, FileControl};
+    for (op, number, off, addr, len, flags, args) in [
+        (3, 82, 2u64, 0u64, 15u32, 0u32, [0; 6]),
+        (3, 83, 0, 0, 0, 1, [0; 6]),
+        (
+            8,
+            84,
+            1 << 35,
+            0,
+            u32::MAX,
+            7,
+            [0, 1 << 35, u32::MAX as u64, 7, 0, 0],
+        ),
+        (
+            17,
+            47,
+            1 << 36,
+            1 << 40,
+            1,
+            0,
+            [0, (1 << 32) | 1, 1 << 36, 1 << 40, 0, 0],
+        ),
+        (55, 46, 1 << 36, 0, 0, 0, [0, 1 << 36, 0, 0, 0, 0]),
+    ] {
+        let mut s = UringSqe([0; 64]);
+        s.0[0] = op;
+        s.0[8..16].copy_from_slice(&off.to_le_bytes());
+        s.0[16..24].copy_from_slice(&addr.to_le_bytes());
+        s.0[24..28].copy_from_slice(&len.to_le_bytes());
+        s.0[28..32].copy_from_slice(&flags.to_le_bytes());
+        assert_eq!(s.validate(), Ok(()));
+        assert!(s.takes_file());
+        assert_eq!(s.file_control(), FileControl::syscall(number, args));
+        s.0[28] = 8;
+        if op == 8 {
+            assert_eq!(s.validate(), Ok(()));
+        } else {
+            assert_eq!(s.validate(), Err(Errno(22)));
+        }
+        s.0[28] = 0;
+        s.0[44] = 1;
+        assert_eq!(s.validate(), Err(Errno(22)));
+    }
+    for flags in 0..8 {
+        assert_eq!(sync_range(i64::MAX as u64, 0, flags), Ok(()));
+        assert_eq!(sync_range(i64::MAX as u64, 1, flags), Err(Errno(22)));
+    }
+    assert_eq!(sync_range(0, 1, 8), Err(Errno(22)));
+}

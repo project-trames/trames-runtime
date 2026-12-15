@@ -4,6 +4,7 @@
 #include "arm_ring_map.h"
 #include "arm_ring_abi.h"
 #include "arm_ring_transfer.h"
+#include "arm_ring_file.h"
 #define map(at,len,flags,fd,off) six(222,at,len,3,flags,fd,off)
 #define unmap(at,len) call(215,at,len,0)
 #define read32(at) __atomic_load_n((unsigned *)(at),__ATOMIC_ACQUIRE)
@@ -153,7 +154,7 @@ static int pipe_wait(void){
 static int storage(int writing) {
     static unsigned char data[12345];
     struct params p={.flags=NO_ARRAY};
-    int fd=call(425,4,&p,0);
+    int fd=call(425,8,&p,0);
     int file=four(56,-100,"/tmp/ring",writing?0x1042:0,0600);
     long ring=map(0,4096,1,fd,0);
     struct ring_op *sq=(void *)map(0,4096,1,fd,0x10000000);
@@ -162,11 +163,36 @@ static int storage(int writing) {
     if(writing)for(unsigned i=0;i<sizeof(data);i++)data[i]=(unsigned char)(i*17+5);
     struct vector parts[]={{data,4093},{data+4093,sizeof(data)-4093}};
     sq[0]=(struct ring_op){.op=(writing?2:1)|(4<<8),.fd=file,.off=-1,.addr=(word)parts,.len=2,.data=1};
-    sq[1]=(struct ring_op){.data=2};
-    set(p.s.tail,2);
-    check(six(426,fd,2,2,1,0,0)==2 && get(p.c.tail)==2);
-    check(cq[0].data==1 && cq[0].res==sizeof(data) && cq[1].data==2 && !cq[1].res);
-    check(call(62,file,0,1)==sizeof(data));
+    // Each successful storage grant must resume at the next operation.
+    // A repeat of the allocation, resize or flush changes the grant count.
+    unsigned count=1;
+    if(writing){
+        check(!four(427,fd,2,&file,1));
+        sq[count++]=(struct ring_op){.op=17|(5<<8),.off=16384,.addr=4096,.len=1,.data=2};
+        sq[count++]=(struct ring_op){.op=17|(5<<8),.off=16384,.addr=4096,.data=3};
+        sq[count++]=(struct ring_op){.op=55|(5<<8),.off=sizeof(data),.data=4};
+        sq[count++]=(struct ring_op){.op=8|(5<<8),.flags=7,.len=sizeof(data),.data=5};
+        sq[count++]=(struct ring_op){.op=3|(5<<8),.flags=1,.data=6};
+    }
+    sq[count]=(struct ring_op){.data=count+1};
+    ++count;
+    set(p.s.tail,count);
+    check(six(426,fd,count,count,1,0,0)==count && get(p.c.tail)==count);
+    check(cq[0].data==1 && cq[0].res==sizeof(data));
+    for(unsigned i=1;i<count;i++)check(cq[i].data==i+1 && !cq[i].res);
+    check(call(62,file,0,1)==sizeof(data) && call(62,file,0,2)==sizeof(data));
+    if(writing){
+        // The second batch wraps the SQ. A failed provider reservation
+        // must not let its linked truncate discard the previous payload.
+        set(p.c.head,count);
+        sq[7]=(struct ring_op){.op=17|(5<<8),.off=1048576,.addr=1,.data=8};
+        sq[0]=(struct ring_op){.op=55|(1<<8),.off=0,.data=9};
+        set(p.s.tail,9);
+        check(six(426,fd,2,2,1,0,0)==2 && get(p.c.tail)==9);
+        check(cq[7].data==8 && cq[7].res==-28 && cq[8].data==9 && cq[8].res==-125);
+        check(call(62,file,0,2)==sizeof(data));
+        check(!four(427,fd,3,0,0));
+    }
     for(unsigned i=0;i<sizeof(data);i++)check(data[i]==(unsigned char)(i*17+5));
     closefd(file);closefd(fd);
     return 0;
@@ -176,6 +202,8 @@ int main(int argc,char **argv){
     if(argc>1)return storage(argc==2);
     int rc=pipe_wait();
     if(rc)return rc<0?0:rc;
+    rc=ring_file();
+    if(rc)return rc;
     rc=ring_transfer();
     if(rc)return rc;
     word signals=0;

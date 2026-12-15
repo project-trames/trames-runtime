@@ -6,6 +6,7 @@ use super::*;
 use core::cell::Cell;
 use process::permission::Change;
 use trames_kernel::files::{
+    io::{sync_range, FileControl},
     permission::Inode,
     times::{Times, Update},
 };
@@ -212,25 +213,137 @@ impl Files {
         Ok(0)
     }
 
-    pub(super) fn allocate(&mut self, a: [u64; 6]) -> ResultCode {
+    // Both submission paths retain the original description once a grant
+    // has been sent. Only a syscall that has not been admitted may retry
+    // its numeric descriptor after an unrelated transfer.
+    pub(super) fn control_call(&mut self, fd: u32, command: FileControl) -> Outcome {
+        let open = match self.slot(fd) {
+            Ok(s) => s.open.clone(),
+            Err(e) => {
+                // The signed fallocate range takes precedence over EBADF.
+                if let FileControl::Allocate { offset, length, .. } = command {
+                    if let Err(range) = trames_kernel::files::memfd::allocation_end(offset, length)
+                    {
+                        return Outcome::Ready(Err(range.0));
+                    }
+                }
+                return Outcome::Ready(Err(e));
+            }
+        };
+        match self.control_step(&open, command) {
+            transfer::Step::Ready(result) => Outcome::Ready(result),
+            transfer::Step::Wait => Outcome::Wait,
+            transfer::Step::Write => {
+                self.resume = Some(Resume::Return(0));
+                Outcome::Submit
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    pub(super) fn control_step(
+        &mut self,
+        open: &Description,
+        command: FileControl,
+    ) -> transfer::Step {
+        use transfer::Step;
+        let busy = self.root.pending();
+        let id = match open.object {
+            Object::Node(id) => Some(self.root.pinned_path(id, open._mount.as_ref())),
+            _ => None,
+        };
+        let wait = match command {
+            FileControl::SyncRange { flags, .. } => flags & 5 != 0,
+            _ => true,
+        };
+        if busy
+            && wait
+            && id.is_some_and(|id| {
+                self.root.ram(id).is_none()
+                    && (self.root.writable(id) || self.root.writable_dir(id))
+            })
+        {
+            return Step::Wait;
+        }
+        let result = self.apply_control(open, id, command);
+        if !busy && self.root.pending() {
+            debug_assert!(result.is_ok());
+            Step::Write
+        } else {
+            Step::Ready(result)
+        }
+    }
+
+    fn apply_control(
+        &mut self,
+        open: &Description,
+        id: Option<usize>,
+        command: FileControl,
+    ) -> ResultCode {
         use trames_kernel::files::{memfd, status::fd_can_write};
-        let end = memfd::allocation_end(a[2], a[3]).map_err(|e| e.0)?;
-        let open = &self.slot(a[0] as u32)?.open;
-        if !fd_can_write(open.flags.get()) {
+        if open.flags.path_only() {
             return Err(9);
         }
-        let id = match open.object {
-            _ if open.pipe_end().is_some() => return Err(29),
-            Object::Node(id) if self.root.node(id).kind() == FILE && self.root.writable(id) => id,
-            _ => return Err(19),
-        };
-        // As in Hosted, only ordinary allocation and KEEP_SIZE are
-        // supported. Never turn a hole punch into an extending write.
-        let keep = match a[1] as u32 {
-            0 => false,
-            1 => true,
-            _ => return Err(95),
-        };
+        match command {
+            FileControl::Sync { data_only } => {
+                let id = id.ok_or(22u32)?;
+                if matches!(self.root.node(id).kind(), NULL | FIFO | SOCK) {
+                    return Err(22);
+                }
+                self.root.flush(id, data_only)?;
+            }
+            FileControl::SyncRange {
+                offset,
+                length,
+                flags,
+            } => {
+                sync_range(offset, length, flags).map_err(|e| e.0)?;
+                let id = id.ok_or(29u32)?;
+                if !matches!(self.root.node(id).kind(), FILE | DIR | LINK) {
+                    return Err(29);
+                }
+                // RAM mappings already share the resident data. The storage
+                // provider is write-through and has no guest dirty mappings.
+                // WAIT bits join an outstanding grant above. No fsync or
+                // metadata write is implied by SYNC_FILE_RANGE_WRITE.
+            }
+            FileControl::Truncate(length) => {
+                if !fd_can_write(open.flags.get()) {
+                    return Err(22);
+                }
+                let id = id.ok_or(22u32)?;
+                if self.root.node(id).kind() != FILE || length > i64::MAX as u64 {
+                    return Err(22);
+                }
+                self.resize(id, length, false)?;
+            }
+            FileControl::Allocate {
+                mode,
+                offset,
+                length,
+            } => {
+                let end = memfd::allocation_end(offset, length).map_err(|e| e.0)?;
+                if !fd_can_write(open.flags.get()) {
+                    return Err(9);
+                }
+                if open.pipe_end().is_some() {
+                    return Err(29);
+                }
+                let id = id.ok_or(19u32)?;
+                if self.root.node(id).kind() != FILE || !self.root.writable(id) {
+                    return Err(19);
+                }
+                let keep = match mode {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(95),
+                };
+                self.allocate_extent(id, offset, end, keep)?;
+            }
+        }
+        Ok(0)
+    }
+    fn allocate_extent(&mut self, id: usize, offset: u64, end: u64, keep: bool) -> Result<(), u32> {
         if self.root.read_only(id) {
             return Err(30);
         }
@@ -239,7 +352,7 @@ impl Files {
             let old = self.root.length(id);
             self.root.ram_mut(id)?.allocate(
                 id,
-                a[2] as usize,
+                offset as usize,
                 end as usize,
                 keep,
                 clear,
@@ -251,9 +364,9 @@ impl Files {
             self.hub
                 .edit(crate::root::Edit::Resize(self.root.entry(id)));
         } else {
-            self.root.allocate(id, a[2], end, keep, clear)?;
+            self.root.allocate(id, offset, end, keep, clear)?;
         }
-        Ok(0)
+        Ok(())
     }
     pub(super) fn resize(&mut self, id: usize, len: u64, opening: bool) -> Result<(), u32> {
         let clear = process::permission::write_mask(self.root.node(id).inode());

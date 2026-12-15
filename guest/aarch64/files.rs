@@ -63,6 +63,7 @@ pub(crate) use handle::can_import;
 mod inotify;
 mod locks;
 mod memfd;
+#[path = "../common/metadata.rs"]
 mod metadata;
 mod mount;
 mod mount_fd;
@@ -883,25 +884,12 @@ impl Files {
                     _ => open.pipe_end().ok_or(25u32)?.ioctl(cmd, a[2]),
                 }
             }
-            47 => self.allocate(a),
-            45 | 46 => {
-                let id = if n == 45 {
-                    let id = self.lookup(CWD, a[0], true, false)?;
-                    if self.root.node(id).kind() == DIR {
-                        return Err(21);
-                    }
-                    process::access(self.root.node(id).inode(), 2)?;
-                    id
-                } else {
-                    let slot = self.slot(fd)?;
-                    if slot.open.flags.get() & O_PATH != 0 {
-                        return Err(9);
-                    }
-                    if !matches!(slot.open.flags.get() & 3, 1 | 2) {
-                        return Err(22);
-                    }
-                    self.base(fd).map_err(|_| 22u32)?
-                };
+            45 => {
+                let id = self.lookup(CWD, a[0], true, false)?;
+                if self.root.node(id).kind() == DIR {
+                    return Err(21);
+                }
+                process::access(self.root.node(id).inode(), 2)?;
                 if a[1] > i64::MAX as u64 {
                     return Err(22);
                 }
@@ -928,17 +916,6 @@ impl Files {
                     Object::Node(_) => self.root.sync_volume().map(|_| 0),
                     _ => Err(22),
                 }
-            }
-            82 | 83 => {
-                if self.slot(fd)?.open.flags.get() & O_PATH != 0 {
-                    return Err(9);
-                }
-                let id = self.base(fd).map_err(|_| 22u32)?;
-                if matches!(self.root.node(id).kind(), NULL | FIFO) {
-                    return Err(22);
-                }
-                self.root.flush(id, n == 83)?;
-                Ok(0)
             }
             49 => self.change(self.lookup(CWD, a[0], true, false)?),
             50 if fd == CWD => Err(9),
@@ -1105,14 +1082,11 @@ impl Files {
     fn conflicts(&self, n: u32, a: [u64; 6]) -> bool {
         let fd = a[0] as u32;
         match n {
-            33..=41 | 428..=433 | 442 | 45 | 46 | 51..=55 | 452 | 81..=83 | 267 | 276 => true,
+            33..=41 | 428..=433 | 442 | 45 | 51..=55 | 452 | 81 | 267 | 276 => true,
             56 => a[2] as u32 & (O_CREAT | O_TRUNC) != 0,
-            47 => self.table.get(&fd).is_some_and(|s|
-                matches!(s.open.object,Object::Node(id) if self.root.writable(id) && self.root.ram(id).is_none())),
-            64 | 66 | 68 => self
-                .table
-                .get(&fd)
-                .is_some_and(|s| s.open.fifo().is_none() && matches!(s.open.object, Object::Node(_))),
+            64 | 66 | 68 => self.table.get(&fd).is_some_and(|s| {
+                s.open.fifo().is_none() && matches!(s.open.object, Object::Node(_))
+            }),
             285 | 71 if n == 285 || self.regular_target(fd) => {
                 // A tmpfs-to-tmpfs copy has no interaction with the store.
                 let args = trames_kernel::files::io::CopyArgs::decode(n, a);
@@ -1133,7 +1107,7 @@ impl Files {
                             Some(wait::Call::Regular(io)) => {
                                 io.shared() && Rc::ptr_eq(&s.open, &io.open)
                             }
-                            Some(wait::Call::RingEnter(enter))=>enter.shares(&s.open),
+                            Some(wait::Call::RingEnter(enter)) => enter.shares(&s.open),
                             Some(wait::Call::Copy(copy)) => copy.shares(&s.open),
                             _ => false,
                         })
@@ -1244,6 +1218,9 @@ impl Files {
             && crate::arena::metadata_room() < 8192
         {
             return Outcome::Ready(Err(12));
+        }
+        if let Some(control) = trames_kernel::files::io::FileControl::syscall(n, args) {
+            return self.control_call(args[0] as u32, control);
         }
         if busy && self.conflicts(n, args) {
             return Outcome::Wait;

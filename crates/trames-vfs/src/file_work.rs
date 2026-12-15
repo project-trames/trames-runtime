@@ -441,6 +441,33 @@ pub enum FileCommand {
         transfer: Arc<std::sync::Mutex<FileCopy>>,
     },
 }
+impl From<file_io_policy::FileControl> for FileCommand {
+    fn from(value: file_io_policy::FileControl) -> Self {
+        use file_io_policy::FileControl;
+        match value {
+            FileControl::Sync { data_only } => Self::Sync { data_only },
+            FileControl::SyncRange {
+                offset,
+                length,
+                flags,
+            } => Self::SyncRange {
+                offset,
+                length,
+                flags,
+            },
+            FileControl::Allocate {
+                mode,
+                offset,
+                length,
+            } => Self::Allocate {
+                mode: mode.into(),
+                offset,
+                length,
+            },
+            FileControl::Truncate(len) => Self::Truncate(len),
+        }
+    }
+}
 pub enum FileValue {
     LocalConnection(LocalConnection),
     LocalDatagram(LocalDatagram),

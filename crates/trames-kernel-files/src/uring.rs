@@ -17,8 +17,8 @@ pub const CQE32: u32 = 1 << 11;
 pub const NO_SQARRAY: u32 = 1 << 16;
 
 pub const URING_OPS: &[u8] = &[
-    0, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 26, 27, 28, 31, 32,
-    34, 45, 54, 55, 56, 57, 62,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 26, 27, 28, 31,
+    32, 34, 45, 54, 55, 56, 57, 62,
 ];
 #[derive(Clone)]
 pub struct UringSqe(pub [u8; 64]);
@@ -94,6 +94,18 @@ impl UringSqe {
                     || s.op_flags() & (2 | 0x40 | 0x100) != 0)
             || matches!(s.opcode(), 26 | 27) && s.offset() != 0
         {
+            return Err(Errno(22));
+        }
+        // Preparation checks precede file lookup. Range flags and allocation
+        // mode are instead checked by the file operation at issue time.
+        let invalid = match s.opcode() {
+            3 => s.address() != 0 || s.op_flags() & !1 != 0 || s.offset() > i64::MAX as u64,
+            8 => s.address() != 0,
+            17 => s.op_flags() != 0,
+            55 => s.address() != 0 || s.length() != 0 || s.op_flags() != 0,
+            _ => false,
+        };
+        if invalid {
             return Err(Errno(22));
         }
         s.validate_direct()?;

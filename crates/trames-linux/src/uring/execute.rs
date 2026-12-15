@@ -226,17 +226,27 @@ pub(crate) fn retained(
     };
     let s = &request.sqe;
     let scalar = |n: u64| (n as i32, true);
+    if let Some(control) = s.file_control() {
+        use trames_kernel::files::io::FileControl;
+        return vfs
+            .with_uring_fd(request.file.as_ref().unwrap(), |v, fd| match control {
+                FileControl::Sync { data_only } => v.sync_fd(fd, data_only),
+                FileControl::SyncRange {
+                    offset,
+                    length,
+                    flags,
+                } => v.sync_file_range(fd, offset, length, flags),
+                FileControl::Allocate {
+                    mode,
+                    offset,
+                    length,
+                } => v.allocate_fd(fd, mode.into(), offset, length),
+                FileControl::Truncate(length) => v.truncate_fd(fd, length),
+            })
+            .map(|()| (0, true));
+    }
     match s.opcode() {
         1 | 2 | 4 | 5 | 22 | 23 => resource_rw(vfs, request, memory),
-        3 => {
-            if s.op_flags() & !1 != 0 {
-                return Err(Errno(22));
-            }
-            vfs.with_uring_fd(request.file.as_ref().unwrap(), |v, fd| {
-                v.sync_fd(fd, s.op_flags() & 1 != 0)
-            })
-            .map(|()| (0, true))
-        }
         6 => {
             let file = request.file.as_ref().unwrap();
             let (events, epoch) = if file.is_signalfd() {
@@ -250,11 +260,6 @@ pub(crate) fn retained(
             request.meta.observe_poll(events, epoch).map(|n| (n, true))
         }
         13 | 16 | 26 | 27 | 34 | 56 | 57 => resource_network(vfs, None, request, memory),
-        17 => vfs
-            .with_uring_fd(request.file.as_ref().unwrap(), |v, fd| {
-                v.allocate_fd(fd, s.length() as u64, s.offset(), s.address())
-            })
-            .map(|()| (0, true)),
         18 | 28 => {
             let path = request.path.as_deref().unwrap();
             let how = request.how.ok_or(Errno(22))?;
@@ -309,11 +314,6 @@ pub(crate) fn retained(
                     .map(|fd| (fd as i32, true))
             }
         }
-        55 => vfs
-            .with_uring_fd(request.file.as_ref().unwrap(), |v, fd| {
-                v.truncate_fd(fd, s.offset())
-            })
-            .map(|()| (0, true)),
         _ => Err(Errno(22)),
     }
 }

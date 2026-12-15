@@ -29,8 +29,9 @@ def main():
                 ram = bundle(image, archive, ['/bin/probe', *extra], b'')
                 result = run(args.runner, folder / 'image', ram, b'', 0x4d350000,
                              (folder / 'disk', '1048576'), '--store')
-                # Two data blocks plus creation/lookup and the write flush.
-                expected = 4 if extra[0] == 'write' else 3
+                # Two blocks plus creation/lookup. The write boot also has
+                # O_DSYNC, three allocations (one failed), truncate and datasync.
+                expected = 9 if extra[0] == 'write' else 3
                 if result[4] != expected or result[6:8] != (expected, expected):
                     raise ValueError(f'missing storage handoff {result}')
                 print(image, extra[0], *result, flush=True)

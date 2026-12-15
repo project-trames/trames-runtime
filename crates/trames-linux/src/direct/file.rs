@@ -2042,30 +2042,13 @@ pub(super) fn import(
                 FileOutput::Write,
             ))
         }
-        46 => Ok((Command::Truncate(a[1]), FileOutput::None)),
-        47 => Ok((
-            Command::Allocate {
-                mode: a[1],
-                offset: a[2],
-                length: a[3],
-            },
+        46 | 47 | 82..=84 => Ok((
+            trames_kernel::files::io::FileControl::syscall(number, a)
+                .unwrap()
+                .into(),
             FileOutput::None,
         )),
         80 => Ok((Command::Stat, FileOutput::Stat(a[1]))),
-        82 | 83 => Ok((
-            Command::Sync {
-                data_only: number == 83,
-            },
-            FileOutput::None,
-        )),
-        84 => Ok((
-            Command::SyncRange {
-                offset: a[1],
-                length: a[2],
-                flags: a[3] as u32,
-            },
-            FileOutput::None,
-        )),
         267 => Ok((Command::SyncFilesystem, FileOutput::None)),
         _ => unreachable!("file ABI classified before import"),
     }

@@ -787,14 +787,7 @@ impl File {
             if !self.attr.kind_is_regular() {
                 return Err(Errno(29));
             }
-            if flags & !7 != 0
-                || *offset > i64::MAX as u64
-                || length
-                    .checked_add(*offset)
-                    .is_none_or(|end| end > i64::MAX as u64)
-            {
-                return Err(Errno(22));
-            }
+            trames_kernel_files::io::sync_range(*offset, *length, *flags)?;
             let pending = if *flags != 0 && self.attr.cache.dirty() {
                 self.attr.cache.writer().ok_or(Errno(5))?.range(
                     self.reference.fs.caller(v),

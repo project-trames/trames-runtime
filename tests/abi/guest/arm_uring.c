@@ -463,7 +463,10 @@ static int packet_splice(void) {
 #include "arm_ring_context.h"
 #include "arm_ring_execution.h"
 #include "arm_ring_transfer.h"
+#include "arm_ring_file.h"
 int main(void){
+    int control=ring_file();
+    if(control)return control;
     int transfer=ring_transfer();
     if(transfer)return transfer;
     int run=execution();

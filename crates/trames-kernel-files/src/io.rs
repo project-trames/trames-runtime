@@ -5,6 +5,54 @@ use crate::status::{fd_can_read, fd_can_write, O_APPEND};
 
 const MAX_OFFSET: u64 = i64::MAX as u64;
 
+/// Descriptor operations with no user payload. The offset and length
+/// widths differ between the syscall and SQE layouts. Normalize once.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileControl {
+    Sync {
+        data_only: bool,
+    },
+    SyncRange {
+        offset: u64,
+        length: u64,
+        flags: u32,
+    },
+    Allocate {
+        mode: u32,
+        offset: u64,
+        length: u64,
+    },
+    Truncate(u64),
+}
+impl FileControl {
+    pub fn syscall(number: u32, a: [u64; 6]) -> Option<Self> {
+        Some(match number {
+            46 => Self::Truncate(a[1]),
+            47 => Self::Allocate {
+                mode: a[1] as u32,
+                offset: a[2],
+                length: a[3],
+            },
+            82 | 83 => Self::Sync {
+                data_only: number == 83,
+            },
+            84 => Self::SyncRange {
+                offset: a[1],
+                length: a[2],
+                flags: a[3] as u32,
+            },
+            _ => return None,
+        })
+    }
+}
+
+pub fn sync_range(offset: u64, length: u64, flags: u32) -> Result<(), crate::Errno> {
+    if flags & !7 != 0 || offset > MAX_OFFSET || length > MAX_OFFSET - offset {
+        return Err(crate::Errno(22));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error {
     BadAccess,

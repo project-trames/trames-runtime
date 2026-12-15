@@ -2020,9 +2020,7 @@ impl Vfs {
         if open.flags.get() & O_PATH != 0 {
             return Err(Errno(9));
         }
-        if flags & !7 != 0 || offset > i64::MAX as u64 || length > i64::MAX as u64 - offset {
-            return Err(Errno(22));
-        }
+        trames_kernel_files::io::sync_range(offset, length, flags)?;
         if !matches!(
             self.cache_file_type(&open, false)?,
             0o100000 | 0o040000 | 0o120000 | 0o060000

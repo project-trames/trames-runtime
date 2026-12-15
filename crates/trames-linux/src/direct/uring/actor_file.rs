@@ -344,60 +344,45 @@ pub(super) fn parameters(
     memory: &impl CpuMemory,
 ) -> Result<(FileCommand, Vec<(u64, usize)>)> {
     let s = &request.sqe;
-    let command = match s.opcode() {
-        3 => {
-            if s.op_flags() & !1 != 0 {
-                return Err(Errno(22));
-            }
-            FileCommand::Sync {
-                data_only: s.op_flags() & 1 != 0,
-            }
+    if let Some(control) = s.file_control() {
+        return Ok((control.into(), Vec::new()));
+    }
+    s.byte_flags()?;
+    let write = s.byte_write();
+    let parts = request
+        .parts
+        .clone()
+        .unwrap_or_else(|| vec![(s.address(), (s.length() as usize).min(crate::MAX_WRITE))]);
+    let count = parts.iter().map(|p| p.1).sum();
+    for &(address, len) in &parts {
+        if len != 0 && request.buffer.is_none() {
+            Linux::check_io_buffer(
+                memory,
+                address,
+                len,
+                if write { Access::Read } else { Access::Write },
+            )?;
         }
-        17 => FileCommand::Allocate {
-            mode: s.length() as u64,
-            offset: s.offset(),
-            length: s.address(),
-        },
-        55 => FileCommand::Truncate(s.offset()),
-        _ => {
-            s.byte_flags()?;
-            let write = s.byte_write();
-            let parts = request.parts.clone().unwrap_or_else(|| {
-                vec![(s.address(), (s.length() as usize).min(crate::MAX_WRITE))]
-            });
-            let count = parts.iter().map(|p| p.1).sum();
-            for &(address, len) in &parts {
-                if len != 0 && request.buffer.is_none() {
-                    Linux::check_io_buffer(
-                        memory,
-                        address,
-                        len,
-                        if write { Access::Read } else { Access::Write },
-                    )?;
-                }
-            }
-            let offset = s.byte_position(false)?;
-            let command = if write {
-                let bytes = if let Some(buffer) = &request.buffer {
-                    buffer
-                        .read(
-                            buffer.range(s.address(), count).map_err(|_| Errno(14))?,
-                            count,
-                        )
-                        .map_err(|_| Errno(14))?
-                } else {
-                    let mut bytes = Vec::new();
-                    Linux::gather_parts(memory, &parts, count, &mut bytes)?;
-                    bytes
-                };
-                FileCommand::Write { bytes, offset }
-            } else {
-                FileCommand::Read { count, offset }
-            };
-            return Ok((command, parts));
-        }
+    }
+    let offset = s.byte_position(false)?;
+    let command = if write {
+        let bytes = if let Some(buffer) = &request.buffer {
+            buffer
+                .read(
+                    buffer.range(s.address(), count).map_err(|_| Errno(14))?,
+                    count,
+                )
+                .map_err(|_| Errno(14))?
+        } else {
+            let mut bytes = Vec::new();
+            Linux::gather_parts(memory, &parts, count, &mut bytes)?;
+            bytes
+        };
+        FileCommand::Write { bytes, offset }
+    } else {
+        FileCommand::Read { count, offset }
     };
-    Ok((command, Vec::new()))
+    Ok((command, parts))
 }
 pub(super) fn execute(
     execution: &Execution,

@@ -247,6 +247,28 @@ impl<I> Request<I> {
     }
 }
 impl UringSqe {
+    /// Decode after structural validation. FSYNC requests may name a
+    /// subrange. Both storage adapters can satisfy it with a full sync.
+    pub fn file_control(&self) -> Option<crate::io::FileControl> {
+        use crate::io::FileControl::*;
+        Some(match self.opcode() {
+            3 => Sync {
+                data_only: self.op_flags() & 1 != 0,
+            },
+            8 => SyncRange {
+                offset: self.offset(),
+                length: self.length().into(),
+                flags: self.op_flags(),
+            },
+            17 => Allocate {
+                offset: self.offset(),
+                length: self.address(),
+                mode: self.length(),
+            },
+            55 => Truncate(self.offset()),
+            _ => return None,
+        })
+    }
     pub fn byte_io(&self) -> bool {
         matches!(self.opcode(), 1 | 2 | 4 | 5 | 22 | 23)
     }
@@ -272,8 +294,9 @@ impl UringSqe {
     pub fn takes_file(&self) -> bool {
         matches!(
             self.opcode(),
-            1 | 2 | 3 | 4 | 5 | 6 | 13 | 16 | 17 | 22 | 23 | 26 | 27 | 34 | 54 | 55 | 56 | 57
-        ) || self.opcode() == 14 && self.op_flags() & 2 != 0
+            1 | 2 | 4 | 5 | 6 | 13 | 16 | 22 | 23 | 26 | 27 | 34 | 54 | 56 | 57
+        ) || self.file_control().is_some()
+            || self.opcode() == 14 && self.op_flags() & 2 != 0
     }
     // io_timeout.off is a u32 even on the 64-bit SQE ABI.
     pub(super) fn timeout_offset(&self) -> u32 {

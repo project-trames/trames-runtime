@@ -247,12 +247,7 @@ impl FileWork {
                 offset,
                 length,
                 flags,
-            } => {
-                flags != 0
-                    && flags & !7 == 0
-                    && offset <= i64::MAX as u64
-                    && length <= i64::MAX as u64 - offset
-            }
+            } => flags != 0 && trames_kernel_files::io::sync_range(offset, length, flags).is_ok(),
             _ => false,
         };
         valid

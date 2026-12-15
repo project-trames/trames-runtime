@@ -42,6 +42,7 @@ struct Issued {
     file: Option<Open>,
     timer: TimerInput,
     bytes: Option<Box<bytes::Bytes>>,
+    control_reply: Option<ResultCode>,
 }
 impl Deref for Issued {
     type Target = Request<Duration>;
@@ -81,6 +82,7 @@ impl Issued {
             file: None,
             timer: TimerInput::default(),
             bytes: None,
+            control_reply: None,
         };
         if this.error.is_some() {
             return this;
@@ -88,7 +90,10 @@ impl Issued {
         let sqe = &this.meta.sqe;
         // The user entry remains closed until all file and socket issuers
         // have been attached. Only accept operations with an issuer.
-        if !sqe.byte_io() && !matches!(sqe.opcode(), 0 | 6 | 7 | 11 | 12 | 14 | 15 | 31 | 32) {
+        if !sqe.byte_io()
+            && sqe.file_control().is_none()
+            && !matches!(sqe.opcode(), 0 | 6 | 7 | 11 | 12 | 14 | 15 | 31 | 32)
+        {
             this.error = Some(Errno(95));
             return this;
         }
@@ -251,7 +256,26 @@ impl Ring {
                 continue;
             }
             let open = r.file.as_ref().expect("accepted file");
-            let (result, flags) = if let Some(io) = &mut r.bytes {
+            let (result, flags) = if let Some(control) = r.sqe.file_control() {
+                let result = if let Some(reply) = r.control_reply.take() {
+                    reply
+                } else {
+                    match files.control_step(open, control) {
+                        transfer::Step::Ready(value) => value,
+                        step => {
+                            let id = r.sequence;
+                            *active = Some(r);
+                            return Some((id, step));
+                        }
+                    }
+                };
+                // A provider error, including EAGAIN, is terminal. Reissuing
+                // a completed truncate could destroy a later writer's data.
+                if result == Err(11) {
+                    r.error = Some(Errno(11));
+                }
+                (result.map(|_| (0, true)).map_err(Errno), 0)
+            } else if let Some(io) = &mut r.bytes {
                 let meta = &mut r.meta;
                 let step = io.drive(
                     files,
@@ -351,10 +375,9 @@ impl Files {
             enter.clear(self, slot);
             if let (Some(mut r), Object::Ring(ring)) = (enter.active.take(), &enter.open.object) {
                 let mut state = ring.state.borrow_mut();
-                r.bytes
-                    .as_mut()
-                    .unwrap()
-                    .release(&mut state, &r.meta.sqe, None);
+                if let Some(io) = r.bytes.as_mut() {
+                    io.release(&mut state, &r.meta.sqe, None);
+                }
                 state.requests.running.remove(&r.sequence);
                 state.requests.pending.push_front(r);
             }
@@ -401,7 +424,11 @@ impl Enter {
     // dependent requests with the original address space active.
     pub(in crate::files) fn complete(&mut self, result: Result<usize, u32>) {
         if let Some(r) = &mut self.active {
-            r.bytes.as_mut().unwrap().complete(result);
+            if let Some(io) = r.bytes.as_mut() {
+                io.complete(result);
+            } else {
+                r.control_reply = Some(result.map(|_| 0));
+            }
             return;
         }
         if result.is_ok() {

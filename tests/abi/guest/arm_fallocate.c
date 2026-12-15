@@ -62,6 +62,16 @@ static int errors(void){
     check(alloc(f,0,-1,1)==-22 && alloc(f,0,0,0)==-22 && alloc(f,0,1,-1)==-22);
     check(alloc(f,0,0x7fffffffffffffffUL,1)==-27);
     check(!alloc(f,1UL<<32,0,4096) && blocks(f,4096,8));
+    for(int i=0;i<8;i++){
+        check(!four(84,f,0,0,i) && !four(84,f,4095,8,i));
+    }
+    check(pos(f)==0 && blocks(f,4096,8));
+    check(four(84,-1,0,0,0)==-9 && four(84,pair[0],0,8,2)==-29);
+    check(four(84,f,-1,1,7)==-22 && four(84,f,1,-1,0)==-22);
+    check(four(84,f,0x7fffffffffffffffUL,1,2)==-22);
+    check(four(84,f,0,0,8)==-22 && !four(84,f,0,0,(1UL<<32)|2));
+    check(!call(82,f,0,0) && !call(83,f,0,0));
+    check(call(82,pair[1],0,0)==-22 && call(83,pair[0],0,0)==-22);
     return 0;
 }
 static int sealed(void){

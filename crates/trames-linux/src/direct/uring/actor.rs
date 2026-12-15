@@ -18,7 +18,7 @@ pub(crate) use scope::Scope;
 type Key = (usize, u64);
 fn retained(request: &Request) -> bool {
     request.file.as_ref().is_some_and(|file| {
-        if matches!(request.sqe.opcode(), 1 | 2 | 3 | 4 | 5 | 17 | 22 | 23 | 55) {
+        if request.sqe.byte_io() || request.sqe.file_control().is_some() {
             file.file_target().is_none()
         } else {
             file.shared_file().is_none()
@@ -253,10 +253,10 @@ impl Execution {
     ) -> Option<Result<(i32, bool)>> {
         let s = &request.meta.sqe;
         Some(match s.opcode() {
-            1 | 2 | 3 | 4 | 5 | 17 | 22 | 23 | 55 => {
+            _ if s.byte_io() || s.file_control().is_some() => {
                 if memory.async_faults_possible()
                     && request.buffer.is_none()
-                    && matches!(s.opcode(), 1 | 2 | 4 | 5 | 22 | 23)
+                    && s.byte_io()
                     && request.file.as_ref()?.file_target().is_none()
                 {
                     return byte::execute(self, call, request, memory);
