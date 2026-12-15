@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Ordered weak leaves for Guest. Split on the highest differing bit of
+//! Ordered leaves for Guest. Split on the highest differing bit of
 //! two keys. There is one branch per additional leaf, prepared before
 //! admission. Paths strictly decrease in bit rank, even for sparse keys.
 //! Traversal, removal and teardown never recurse on the kernel stack.
-use super::Weak;
 use alloc::boxed::Box;
 use core::mem::{replace, take};
 
 enum Node<T> {
     Empty,
-    Leaf(u128, Weak<T>),
+    Leaf(u128, T),
     Fork(Box<Fork<T>>),
 }
 impl<T> Default for Node<T> {
@@ -56,7 +55,7 @@ impl<T> Store<T> {
     pub(super) fn len(&self) -> usize {
         self.len
     }
-    pub(super) fn get(&self, key: &u128) -> Option<&Weak<T>> {
+    pub(super) fn get(&self, key: &u128) -> Option<&T> {
         let mut node = &self.root;
         while let Node::Fork(fork) = node {
             node = &fork.children[fork.side(*key)];
@@ -66,7 +65,7 @@ impl<T> Store<T> {
             _ => None,
         }
     }
-    pub(super) fn lower(&self, key: u128) -> Option<(u128, &Weak<T>)> {
+    pub(super) fn lower(&self, key: u128) -> Option<(u128, &T)> {
         let mut node = &self.root;
         let mut next = None;
         while let Node::Fork(fork) = node {
@@ -92,12 +91,7 @@ impl<T> Store<T> {
     }
     // The old leaf and unused branch are returned for destruction outside
     // membership. The caller already owns one prepared branch.
-    pub(super) fn put(
-        &mut self,
-        key: u128,
-        value: Weak<T>,
-        spare: &mut Spare<T>,
-    ) -> Option<Weak<T>> {
+    pub(super) fn put(&mut self, key: u128, value: T, spare: &mut Spare<T>) -> Option<T> {
         let mut node = &mut self.root;
         loop {
             let other = match &*node {
@@ -140,9 +134,9 @@ impl<T> Store<T> {
         }
     }
     // Only called for a key found under the same guard. Collapse its
-    // parent into the surviving sibling. Do not drop either box or weak
-    // reference until after releasing the guard.
-    pub(super) fn remove(&mut self, key: u128) -> (Weak<T>, Spare<T>) {
+    // parent into the surviving sibling. Do not drop either box or stored
+    // value until after releasing the guard.
+    pub(super) fn remove(&mut self, key: u128) -> (T, Spare<T>) {
         let mut node = &mut self.root;
         while let Node::Fork(fork) = &*node {
             let side = fork.side(key);

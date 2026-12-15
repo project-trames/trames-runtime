@@ -7,6 +7,25 @@ use trames_kernel::raw;
 // rest of trames-memory can link without its Hosted lock implementations.
 #[path = "../../../../crates/trames-memory/src/mmu/checked.rs"]
 mod checked;
+use checked as host;
+use checked::WINDOW;
+const P: usize = 4096;
+#[path = "../../../../crates/trames-memory/src/mmu/physical.rs"]
+mod physical;
+fn physical_slots() {
+    let pool = physical::Pool::default();
+    let first = pool.slot(7, 0x1000).unwrap();
+    first.initialize(&[21; P]);
+    pool.prune();
+    let next = pool.slot(7, 0x1000).unwrap();
+    next.initialize_zero();
+    assert_ne!(first.pointer(), next.pointer());
+    // SAFETY: the two full frames are initialized and independently retained.
+    unsafe {
+        assert_eq!(raw::read_array::<8>(first.pointer()), [21; 8]);
+        assert_eq!(raw::read_array::<8>(next.pointer()), [0; 8]);
+    }
+}
 
 fn physical_frames() {
     use checked::{CpuMapping, Mapping, WINDOW};
@@ -84,4 +103,5 @@ pub fn probe() {
     }
     assert_eq!(before, super::arena::remaining());
     physical_frames();
+    physical_slots();
 }

@@ -2,17 +2,17 @@
 //! Owned fragments of one faultable user copy. This adds no memory policy:
 //! every new fragment uses the caller's ordinary CpuMemory read/write model.
 use crate::{CpuMemory, MemoryError, PAGE_SIZE};
-use alloc::{collections::BTreeMap, collections::VecDeque};
-use std::sync::Mutex;
+use alloc::{collections::VecDeque, sync::Arc};
+use trames_shared::memory::RetainedIndex;
 use trames_shared::prelude::*;
 
 #[derive(Default)]
 pub struct CopiedInput {
-    fragments: Mutex<BTreeMap<(u64, usize), Vec<u8>>>,
+    fragments: RetainedIndex<[u8]>,
 }
 impl CopiedInput {
     pub fn clear(&self) {
-        self.fragments.lock().unwrap().clear();
+        self.fragments.clear();
     }
     pub fn read(
         &self,
@@ -29,16 +29,14 @@ impl CopiedInput {
                 .checked_add(copied as u64)
                 .ok_or(MemoryError::InvalidRange)?;
             let count = (output.len() - copied).min((PAGE_SIZE - at % PAGE_SIZE) as usize);
-            let key = (at, count);
-            let cached = self.fragments.lock().unwrap().get(&key).cloned();
+            let key = (u128::from(at) << 64) | count as u128;
+            let cached = self.fragments.get(key);
             if let Some(bytes) = cached {
                 output[copied..copied + count].copy_from_slice(&bytes);
             } else {
                 memory.read(at, &mut output[copied..copied + count])?;
                 self.fragments
-                    .lock()
-                    .unwrap()
-                    .insert(key, output[copied..copied + count].to_vec());
+                    .insert(key, Arc::from(&output[copied..copied + count]));
             }
             copied += count;
         }
@@ -150,5 +148,31 @@ impl CopiedOutput {
             self.first = self.rest.pop_front();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Memory, Permissions};
+    #[test]
+    fn retry_preserves_only_completed_fragments_until_clear() {
+        let mut mm = Memory::default();
+        mm.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        mm.has_async_sources = true;
+        mm.write(0x1ffd, b"one").unwrap();
+        let input = CopiedInput::default();
+        let mut bytes = [0; 6];
+        assert!(input.read(&mm, 0x1ffd, &mut bytes).is_err());
+        mm.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
+        mm.write(0x1ffd, b"twonew").unwrap();
+        input.read(&mm, 0x1ffd, &mut bytes).unwrap();
+        assert_eq!(bytes, *b"onenew");
+        let mut short = [0; 2];
+        input.read(&mm, 0x1ffd, &mut short).unwrap();
+        assert_eq!(short, *b"tw");
+        input.clear();
+        input.read(&mm, 0x1ffd, &mut bytes).unwrap();
+        assert_eq!(bytes, *b"twonew");
     }
 }

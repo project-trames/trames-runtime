@@ -2,7 +2,7 @@
 //! Live memory observations. Capacity is metadata, never an admission quota.
 use alloc::sync::Arc;
 mod index;
-pub use index::{next_weak_sweep, WeakIndex};
+pub use index::{next_weak_sweep, RetainedIndex, WeakIndex};
 pub mod raw;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

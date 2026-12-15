@@ -7,35 +7,39 @@ use std::sync::Mutex;
 // A worker cannot borrow coordinator-owned VFS objects. Retain only the
 // generation and virtual address until the existing mm checkpoint. Requests
 // coalesce by page and never keep a cancelled waiter or a mapping alive.
-pub(super) type Demands = parking_lot::Mutex<BTreeMap<(u64, u64), alloc::sync::Weak<PageWait>>>;
+pub(super) type Demands = trames_shared::memory::WeakIndex<PageWait>;
 impl MemoryReport {
     pub(super) fn demand(&self, address: u64, mapping: u64) -> MemoryError {
-        let key = (address & !(PAGE_SIZE - 1), mapping);
-        let mut requests = self.0.demands.get_or_publish(Default::default).lock();
+        let requests = self.0.demands.get_or_publish(Default::default);
         if !self.alive() {
             return MemoryError::Unmapped(address);
         }
-        if let Some(wait) = requests.get(&key).and_then(alloc::sync::Weak::upgrade) {
-            return wait.fault(address);
+        let key = (u128::from(address & !(PAGE_SIZE - 1)) << 64) | u128::from(mapping);
+        let (wait, created) = requests.intern(key, |_| true, Arc::default);
+        // Retirement may have detached its batch just before installation.
+        // A second actor can already hold the same wait.
+        if !self.alive() {
+            wait.finish();
+            return MemoryError::Unmapped(address);
         }
-        let wait = Arc::new(PageWait::default());
-        requests.insert(key, Arc::downgrade(&wait));
-        drop(requests);
-        self.wake_reads();
+        if created {
+            self.wake_reads();
+        }
         wait.fault(address)
     }
     pub(super) fn has_demands(&self) -> bool {
-        self.0.demands.get().is_some_and(|q| !q.lock().is_empty())
+        self.0.demands.get().is_some_and(|q| q.slots() != 0)
     }
     pub(super) fn finish_demands(&self, mut memory: Option<&mut Memory>) {
         let Some(requests) = self.0.demands.get() else {
             return;
         };
-        let batch = core::mem::take(&mut *requests.lock());
-        for ((base, mapping), weak) in batch {
-            let Some(wait) = weak.upgrade() else { continue };
+        for (key, weak) in requests.drain() {
+            let Some(wait) = weak.upgrade() else {
+                continue;
+            };
             if let Some(mm) = memory.as_deref_mut() {
-                mm.activate_provider(base, mapping);
+                mm.activate_provider((key >> 64) as u64, key as u64);
             }
             wait.finish();
         }

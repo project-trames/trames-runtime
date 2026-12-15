@@ -14,6 +14,7 @@ pub(crate) use fault::NativeDataRange;
 pub(super) use host::access;
 #[cfg_attr(not(unix), path = "checked.rs")]
 pub(crate) mod host;
+mod physical;
 mod worker;
 use super::*;
 use host::WINDOW;
@@ -23,7 +24,8 @@ pub(super) fn host_mapping_granule() -> usize {
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
 use core::{ops::Deref, ops::DerefMut, ptr::NonNull};
-pub(crate) use worker::{Frozen, Pool, Slot};
+pub(crate) use physical::{Pool, Slot};
+pub(crate) use worker::Frozen;
 #[cfg(feature = "native-code")]
 pub(crate) use worker::{Lazy, LazyPage};
 // Unix signal/CPU-alias probes apply only to the protected software arena.

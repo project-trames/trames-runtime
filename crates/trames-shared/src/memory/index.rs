@@ -14,10 +14,40 @@ mod radix;
 #[cfg(not(feature = "hosted"))]
 use radix::Store;
 #[cfg(feature = "hosted")]
-type Store<T> = alloc::collections::BTreeMap<u128, Weak<T>>;
+type Store<T> = alloc::collections::BTreeMap<u128, T>;
+
+/// A sparse collection of retained results, such as user-copy fragments.
+/// Acquire a handle under membership and inspect bytes only after unlocking.
+pub struct RetainedIndex<T: ?Sized>(Gate<Store<Arc<T>>>);
+impl<T: ?Sized> Default for RetainedIndex<T> {
+    fn default() -> Self {
+        Self(Gate::from(Store::default()))
+    }
+}
+impl<T: ?Sized> RetainedIndex<T> {
+    pub fn get(&self, key: u128) -> Option<Arc<T>> {
+        self.0.guard().get(&key).cloned()
+    }
+    pub fn insert(&self, key: u128, value: Arc<T>) -> Option<Arc<T>> {
+        #[cfg(feature = "hosted")]
+        {
+            self.0.guard().insert(key, value)
+        }
+        #[cfg(not(feature = "hosted"))]
+        {
+            let mut spare = radix::prepare();
+            let old = self.0.guard().put(key, value, &mut spare);
+            old
+        }
+    }
+    pub fn clear(&self) {
+        let retired = core::mem::take(&mut *self.0.guard());
+        drop(retired);
+    }
+}
 
 struct Members<T> {
-    store: Store<T>,
+    store: Store<Weak<T>>,
     next_sweep: usize,
 }
 pub struct WeakIndex<T>(Gate<Members<T>>);
@@ -38,6 +68,28 @@ impl<T> WeakIndex<T> {
     /// Count includes dead weak references until pruning.
     pub fn slots(&self) -> usize {
         self.0.guard().store.len()
+    }
+
+    /// Separate a complete generation in O(1). New registrations immediately
+    /// use a fresh index. Even an abandoned batch releases outside the gate.
+    pub fn drain(&self) -> impl Iterator<Item = (u128, Weak<T>)> + use<T> {
+        let detached = {
+            let mut members = self.0.guard();
+            members.next_sweep = next_weak_sweep(0);
+            core::mem::take(&mut members.store)
+        };
+        #[cfg(feature = "hosted")]
+        {
+            detached.into_iter()
+        }
+        #[cfg(not(feature = "hosted"))]
+        {
+            let mut detached = detached;
+            core::iter::from_fn(move || {
+                let (key, _) = detached.lower(0)?;
+                Some((key, detached.remove(key).0))
+            })
+        }
     }
 
     fn get(&self, key: u128) -> Option<Arc<T>> {
@@ -189,6 +241,30 @@ mod tests {
     use alloc::collections::BTreeMap;
     use std::sync::Barrier;
 
+    #[test]
+    fn draining_separates_same_key_and_discarded_owners() {
+        let ids = WeakIndex::default();
+        let owner = Arc::new(1);
+        ids.replace(1, &owner);
+        ids.replace(2, &Arc::new(2));
+        ids.replace(u128::MAX, &owner);
+        let mut batch = ids.drain();
+        let fresh = Arc::new(3);
+        ids.replace(1, &fresh);
+        assert_eq!(batch.next().unwrap().1.upgrade().unwrap(), owner);
+        assert!(batch.next().unwrap().1.upgrade().is_none());
+        assert_eq!(batch.next().unwrap().0, u128::MAX);
+        assert!(batch.next().is_none());
+        assert!(Arc::ptr_eq(&ids.get(1).unwrap(), &fresh));
+        let fragments = RetainedIndex::<[u8]>::default();
+        fragments.insert(1, Arc::from(&b"old"[..]));
+        let old = fragments.get(1).unwrap();
+        fragments.insert(1, Arc::from(&b"new"[..]));
+        assert_eq!(&*fragments.get(1).unwrap(), b"new");
+        fragments.clear();
+        assert!(fragments.get(1).is_none());
+        assert_eq!(&*old, b"old");
+    }
     #[test]
     fn sparse_ranges_and_replacement_follow_the_ordered_map() {
         let index = WeakIndex::default();

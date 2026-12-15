@@ -3,20 +3,35 @@
 use super::MemoryCgroup;
 use crate::{MemoryError, PageWait, SyncCompletion, SyncExecutor, SyncResource};
 use alloc::{sync::Arc, sync::Weak};
+#[cfg(test)]
 use std::sync::Mutex;
 use trames_shared::prelude::*;
+use trames_shared::state::Slot;
 use trames_shared::{IoSignal, IoSubscription, ResourceWait};
 
 /// Per-resource coalescing and bounded failure. An unchanged dirty generation
 /// is attempted once, including failure; a new store can submit a new wave.
 #[derive(Default)]
 pub struct CgroupWriteback {
-    state: Mutex<State>,
+    state: Slot<Option<Arc<State>>>,
 }
-#[derive(Default)]
 struct State {
     generation: Vec<(u64, u64)>,
     pending: Weak<PageWait>,
+}
+impl State {
+    // The unbounded comparison and the completion check both run outside
+    // membership. Unchanged generations are never resubmitted, even on error.
+    fn check(&self, generation: &[(u64, u64)]) -> core::ops::ControlFlow<Option<Arc<PageWait>>> {
+        use core::ops::ControlFlow::*;
+        if let Some(wait) = self.pending.upgrade().filter(|w| !w.ready()) {
+            Break(Some(wait))
+        } else if self.generation == generation {
+            Break(None)
+        } else {
+            Continue(())
+        }
+    }
 }
 impl CgroupWriteback {
     pub fn submit(
@@ -30,21 +45,38 @@ impl CgroupWriteback {
         if generation.is_empty() {
             return None;
         }
-        let wait = {
-            // This mutex holds only the coalescing scalars, never quota,
-            // provider, byte or layout callbacks. Submission is outside it.
-            let mut state = self.state.lock().unwrap();
-            if let Some(wait) = state.pending.upgrade().filter(|wait| !wait.ready()) {
-                return Some(wait);
+        let mut observed = self.state.load();
+        if let Some(current) = &observed {
+            if let core::ops::ControlFlow::Break(result) = current.check(&generation) {
+                return result;
             }
-            if state.generation == generation {
-                return None;
+        }
+        let wait = Arc::new(PageWait::default());
+        let candidate = Arc::new(State {
+            generation,
+            pending: Arc::downgrade(&wait),
+        });
+        loop {
+            let result = self.state.with(|current| {
+                match (&*current, &observed) {
+                    (None, None) => {}
+                    (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
+                    _ => return Err(current.clone()),
+                }
+                Ok(current.replace(candidate.clone()))
+            });
+            match result {
+                Ok(_) => break,
+                Err(next) => observed = next,
             }
-            let wait = Arc::new(PageWait::default());
-            state.generation = generation;
-            state.pending = Arc::downgrade(&wait);
-            wait
-        };
+            if let Some(current) = &observed {
+                if let core::ops::ControlFlow::Break(result) = current.check(&candidate.generation)
+                {
+                    return result;
+                }
+            }
+        }
+        drop(observed);
         executor.submit(
             resource,
             Box::new(Done {
@@ -137,6 +169,42 @@ mod tests {
             self.dirty.store(false, Relaxed);
             Ok(())
         }
+    }
+    #[test]
+    fn racing_dirty_generation_submits_one_owned_completion() {
+        let writeback = CgroupWriteback::default();
+        let group = MemoryCgroup::new(None);
+        let cache = Arc::new(Cache {
+            dirty: AtomicBool::new(true),
+            charge: Mutex::new(None),
+        });
+        let executor = Arc::new(Executor::default());
+        let barrier = std::sync::Barrier::new(8);
+        let waits = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        writeback
+                            .submit(
+                                vec![(1, 2); 4097],
+                                group.clone(),
+                                PAGE_SIZE as usize,
+                                cache.clone(),
+                                executor.clone(),
+                            )
+                            .unwrap()
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|j| j.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(waits.iter().all(|w| Arc::ptr_eq(w, &waits[0])));
+        assert_eq!(executor.0.lock().unwrap().len(), 1);
+        executor.complete(false);
+        assert!(waits.iter().all(|w| w.ready()));
     }
     #[test]
     fn dirty_generations_coalesce_cancel_and_fail_without_faking_released_bytes() {

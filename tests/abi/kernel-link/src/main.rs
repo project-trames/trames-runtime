@@ -166,6 +166,15 @@ fn page_index() {
         assert!(created && Arc::ptr_eq(&page, value));
     }
     assert_eq!(index.range(1..u128::MAX), values[1..3]);
+    let fragments = trames_shared::memory::RetainedIndex::default();
+    for (i, value) in values.iter().enumerate() {
+        fragments.insert(i as u128, value.clone());
+    }
+    assert!(Arc::ptr_eq(&fragments.get(3).unwrap(), &values[3]));
+    fragments.clear();
+    let batch = index.drain();
+    assert_eq!(index.slots(), 0);
+    assert_eq!(batch.count(), 4);
     let slot = Slot::new(Some(values[0].clone()));
     slot.with(|_| assert!(PREEMPT.disabled()));
     assert!(Arc::ptr_eq(&slot.load().unwrap(), &values[0]));

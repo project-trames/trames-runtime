@@ -3,9 +3,10 @@
 //! Drop never edits a live mapping or creates an executor. Existing original
 //! mm admission drains these records after its execution Views have returned.
 use super::*;
+use alloc::collections::LinkedList;
 use alloc::sync::Weak;
 use core::sync::atomic::AtomicBool;
-use std::sync::Mutex;
+use trames_shared::state::Slot;
 
 /// Original resource cleanup under admitted, quiescent structural mm custody.
 /// Providers define the kernel ABI's range/identity rule; ordinary byte access
@@ -36,7 +37,7 @@ impl Target {
 #[derive(Default)]
 pub(super) struct Cleanup {
     pending: AtomicBool,
-    objects: Mutex<Vec<Target>>,
+    objects: Slot<LinkedList<Target>>,
 }
 pub struct MappingLease {
     identity: u64,
@@ -68,9 +69,12 @@ impl Drop for MappingLease {
     fn drop(&mut self) {
         if let Some(objects) = self.objects.take() {
             if let Some(cleanup) = self.cleanup.upgrade() {
-                let mut pending = cleanup.objects.lock().unwrap();
-                pending.push(objects);
-                cleanup.pending.store(true, Ordering::Relaxed);
+                let mut prepared = LinkedList::new();
+                prepared.push_back(objects);
+                cleanup.objects.with(|pending| {
+                    pending.append(&mut prepared);
+                    cleanup.pending.store(true, Ordering::Relaxed);
+                });
             }
         }
     }
@@ -121,19 +125,21 @@ impl Memory {
         self.commit_parallel()?;
         let cleanup = self.mapping_cleanup.as_ref().unwrap().clone();
         loop {
-            let mut pending = {
-                let mut objects = cleanup.objects.lock().unwrap();
+            let mut pending = cleanup.objects.with(|objects| {
                 cleanup.pending.store(false, Ordering::Relaxed);
-                core::mem::take(&mut *objects)
-            };
-            while let Some(objects) = pending.pop() {
+                core::mem::take(objects)
+            });
+            // Keep the failed node and splice the entire suffix back in
+            // one operation, ahead of new cancellations in LIFO order.
+            while let Some(objects) = pending.back() {
                 if let Err(error) = objects.cleanup(self) {
-                    pending.push(objects);
-                    let mut objects = cleanup.objects.lock().unwrap();
-                    objects.extend(pending);
-                    cleanup.pending.store(true, Ordering::Relaxed);
+                    cleanup.objects.with(|objects| {
+                        objects.append(&mut pending);
+                        cleanup.pending.store(true, Ordering::Relaxed);
+                    });
                     return Err(error);
                 }
+                pending.pop_back();
             }
             // Each pass consumes actual cancellation records. A provider dropped
             // by this pass may have queued another original allocation meanwhile.
@@ -174,5 +180,47 @@ impl Memory {
             self.unmap(start, end - start)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    struct Recorder {
+        id: u8,
+        seen: Arc<Mutex<Vec<u8>>>,
+        fail: AtomicBool,
+    }
+    impl MappingCleanup for Recorder {
+        fn cleanup(&self, mm: &mut Memory) -> Result<(), MemoryError> {
+            self.seen.lock().unwrap().push(self.id);
+            if self.fail.swap(false, Ordering::Relaxed) {
+                drop(mm.mapping_cleanup_lease(Arc::new(Self {
+                    id: 4,
+                    seen: self.seen.clone(),
+                    fail: AtomicBool::new(false),
+                })));
+                return Err(MemoryError::InvalidRange);
+            }
+            Ok(())
+        }
+    }
+    #[test]
+    fn failed_cleanup_precedes_new_records_without_replaying_finished_work() {
+        let mut mm = Memory::default();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        for id in 1..=3 {
+            drop(mm.mapping_cleanup_lease(Arc::new(Recorder {
+                id,
+                seen: seen.clone(),
+                fail: AtomicBool::new(id == 2),
+            })));
+        }
+        assert_eq!(mm.reap_mapping_cleanup(), Err(MemoryError::InvalidRange));
+        assert!(mm.mapping_cleanup_pending());
+        assert_eq!(mm.reap_mapping_cleanup(), Ok(true));
+        assert!(!mm.mapping_cleanup_pending());
+        assert_eq!(*seen.lock().unwrap(), [3, 2, 2, 1, 4]);
     }
 }
