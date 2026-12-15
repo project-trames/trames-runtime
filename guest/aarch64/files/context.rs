@@ -12,7 +12,7 @@ struct Context {
     boundary: Option<crate::root::TaskRoot>,
     cwd: usize,
     cwd_pin: Option<Rc<Description>>,
-    image: Option<[Rc<Description>; 2]>,
+    image: Option<ExecFiles>,
     mask: u32,
 }
 pub(super) struct Contexts {

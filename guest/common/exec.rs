@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Preflight a dynamic executable and its interpreter before replacing any user mapping.
+//! Preflight an executable and its optional ELF interpreter before replacing any user mapping.
 //! The provider supplies file bytes, paths and arguments, never user PTEs.
 use super::{
     finish,
@@ -47,7 +47,7 @@ struct Plan {
     length: usize,
     archive: Option<&'static [u8]>,
     interpreter: Option<Vec<u8>>,
-    segments: [Option<Segment>; 16],
+    segments: Vec<Segment>,
     layout: Layout,
 }
 
@@ -59,48 +59,49 @@ impl Plan {
         archive: Option<&'static [u8]>,
     ) -> Result<Self, u32> {
         let interpreter = header.interpreter.map(<[u8]>::to_vec);
-        let mut segments: [Option<Segment>; 16] = [None; 16];
-        let mut used = 0;
+        let mut segments: Vec<Segment> = Vec::new();
 
         let mut error = None;
-        let layout =
-            header
-                .plan(|s| {
-                    if error.is_some() {
-                        return;
-                    }
-                    if used == segments.len()
-                        || s.base < bias
-                        || s.base
-                            .checked_add(s.size)
-                            .is_none_or(|end| end > BASE + SIZE)
-                    {
-                        error = Some(0xe014);
-                        return;
-                    }
-                    let (start, end, file_pages) = s.file_range(length);
-                    if start > end || end - start > s.size as usize {
-                        error = Some(0xe014);
-                        return;
-                    }
-                    let (file, anon) = s.protections::<A>();
-                    if segments[..used].iter().flatten().any(|other| {
-                        s.base < other.base + other.size && other.base < s.base + s.size
-                    }) {
+        let layout = header
+            .plan(|s| {
+                if error.is_some() {
+                    return;
+                }
+                if s.base < bias
+                    || s.base
+                        .checked_add(s.size)
+                        .is_none_or(|end| end > BASE + SIZE)
+                {
+                    error = Some(0xe014);
+                    return;
+                }
+                let (start, end, file_pages) = s.file_range(length);
+                if start > end || end - start > s.size as usize {
+                    error = Some(0xe014);
+                    return;
+                }
+                let (file, anon) = s.protections::<A>();
+                if segments
+                    .iter()
+                    .any(|other| s.base < other.base + other.size && other.base < s.base + s.size)
+                {
+                    error = Some(0xe015);
+                    return;
+                }
+                for offset in (0..s.size).step_by(PAGE_SIZE as usize) {
+                    let p = if offset < file_pages { file } else { anon };
+                    if !p.read || p.write && p.execute {
                         error = Some(0xe015);
                         return;
                     }
-                    for offset in (0..s.size).step_by(PAGE_SIZE as usize) {
-                        let p = if offset < file_pages { file } else { anon };
-                        if !p.read || p.write && p.execute {
-                            error = Some(0xe015);
-                            return;
-                        }
-                    }
-                    segments[used] = Some(s);
-                    used += 1;
-                })
-                .map_err(|_| 0xe016u32)?;
+                }
+                if segments.try_reserve(1).is_err() {
+                    error = Some(12);
+                    return;
+                }
+                segments.push(s);
+            })
+            .map_err(|_| 0xe016u32)?;
         if let Some(e) = error {
             return Err(e);
         }
@@ -120,7 +121,7 @@ impl Plan {
     }
 
     fn phdr(&self) -> Result<u64, u32> {
-        for s in self.segments.iter().flatten() {
+        for s in &self.segments {
             let (start, end, _) = s.file_range(self.length);
             if start <= self.layout.phoff && self.layout.phend <= end {
                 return Ok(s.base + (self.layout.phoff - start) as u64);
@@ -130,7 +131,7 @@ impl Plan {
     }
 
     fn install<A: GuestAbi>(&self, scratch: &[u8], page: &impl Fn(u64, Permissions, PageData<'_>)) {
-        for s in self.segments.iter().flatten() {
+        for s in &self.segments {
             let (start, end, file_pages) = s.file_range(self.length);
             let (file, anon) = s.protections::<A>();
             for offset in (0..s.size).step_by(PAGE_SIZE as usize) {
@@ -156,7 +157,7 @@ pub fn load<A: GuestAbi>(
     Start,
     u64,
     Root,
-    [usize; 2],
+    (usize, Option<usize>),
     trames_kernel::task::name::Name,
 ) {
     // SAFETY: boot owns the launch record and the fixed input windows.
@@ -278,7 +279,7 @@ impl Image<'_> {
             6,
             PAGE_SIZE,
             7,
-            ld.layout.bias,
+            ld.map_or(0, |loader| loader.layout.bias),
             9,
             app.layout.entry,
             11,
@@ -313,7 +314,9 @@ impl Image<'_> {
             unsafe { (0x11f080 as *const [u8; 16]).read() }
         };
         app.install::<A>(scratch, &page);
-        ld.install::<A>(scratch, &page);
+        if let Some(loader) = ld {
+            loader.install::<A>(scratch, &page)
+        }
         // SAFETY: checked strings fit one page and the bounded argc, envp
         // and auxiliary vector end below the private 16-byte entropy sample.
         unsafe {
@@ -325,7 +328,7 @@ impl Image<'_> {
         }
         Ok((
             Start {
-                entry: ld.layout.entry,
+                entry: ld.unwrap_or(app).layout.entry,
                 sp,
             },
             app.layout.end,

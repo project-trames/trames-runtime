@@ -92,9 +92,9 @@ extern "C" fn load_user() -> exec::Start {
         // SAFETY: sole boot owner, once, before entering the first task.
         unsafe { volume.attach() }.unwrap_or_else(|| finish(0xe01c));
         // The terminal is inserted into the sorted archive after the
-        // loader resolved both executable inputs.
+        // loader resolved the program and optional interpreter.
         if let Some(at) = tty {
-            for id in &mut inputs {
+            for id in core::iter::once(&mut inputs.0).chain(inputs.1.iter_mut()) {
                 *id += usize::from(*id >= at);
             }
         }

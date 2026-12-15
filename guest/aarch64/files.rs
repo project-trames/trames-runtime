@@ -208,7 +208,7 @@ struct Files {
     root: Root,
     cwd: usize,
     cwd_pin: Option<Rc<Description>>,
-    image: Option<[Rc<Description>; 2]>,
+    image: Option<ExecFiles>,
     mask: u32,
     table: descriptors::Tables,
 }
@@ -218,7 +218,8 @@ struct Single(RefCell<Option<Files>>);
 unsafe impl Sync for Single {}
 static FILES: Single = Single(RefCell::new(None));
 
-pub fn mount(root: Root, terminal: Option<usize>, inputs: [usize; 2]) {
+type ExecFiles = (Rc<Description>, Option<Rc<Description>>);
+pub fn mount(root: Root, terminal: Option<usize>, inputs: (usize, Option<usize>)) {
     let mut table = Table::default();
     if let Some(id) = terminal {
         let slot = Slot::new(Object::Node(id), 2 | O_LARGEFILE);
@@ -640,13 +641,14 @@ impl Files {
     }
     // Program and interpreter have independent opens. Keep each alive
     // through fork until the last process replaces or exits the image.
-    fn install_image(&mut self, inputs: [usize; 2]) {
-        self.image = Some(inputs.map(|id| {
+    fn install_image(&mut self, (program, loader): (usize, Option<usize>)) {
+        let open = |id| {
             let mut file = self.node_slot(id, O_LARGEFILE, None);
             self.hub.open(&self.root, &mut file);
             file.open.accessed();
             file.open
-        }));
+        };
+        self.image = Some((open(program), loader.map(open)));
     }
     fn change(&mut self, id: usize) -> ResultCode {
         let node = self.root.node(id);

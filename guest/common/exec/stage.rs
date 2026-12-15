@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Stage both inputs before replacing the active user mappings. Only owned
+//! Stage the program and any interpreter before replacing the active user mappings. Only owned
 //! metadata and offsets survive an I/O wait. The cache may evict every block
 //! already consumed, including block zero.
 use super::{Header, Plan, Root, BASE, SIZE};
@@ -13,7 +13,7 @@ pub struct Stage {
     ld: Input,
     // Valid after successful prepare. IDs from the last resolution
     // refer to the paths actually installed, including hardlink aliases.
-    pub inputs: [usize; 2],
+    pub inputs: (usize, Option<usize>),
     pub missing: Option<(usize, usize)>,
 }
 
@@ -105,7 +105,7 @@ impl Input {
                 break Plan::parse(result.map_err(|_| 0xe012u32)?, bias, length, None)?;
             }
         };
-        if plan.interpreter.is_some() != (bias == BASE) {
+        if bias != BASE && plan.interpreter.is_some() {
             return Err(0xe013);
         }
         self.metadata.clear();
@@ -126,7 +126,7 @@ impl Input {
         }
         // Plan::parse checks the full virtual span and forbids overlapping
         // segments. The interpreter's bias is above the application's end.
-        for segment in plan.segments[self.segment..].iter().flatten() {
+        for segment in &plan.segments[self.segment..] {
             let (start, end, _) = segment.file_range(plan.length);
             let at = (segment.base - BASE) as usize;
             let dest = scratch.get_mut(at..at + (end - start)).ok_or(12u32)?;
@@ -145,7 +145,7 @@ impl Stage {
         name: &[u8],
         resolve: impl Fn(&[u8]) -> Result<usize, u32>,
         scratch: &mut [u8],
-    ) -> Result<(&Plan, &Plan), u32> {
+    ) -> Result<(&Plan, Option<&Plan>), u32> {
         self.missing = None;
         let mut reader = Reader {
             root,
@@ -154,11 +154,15 @@ impl Stage {
         let program = resolve(name)?;
         self.app.inspect::<A>(&mut reader, program, BASE)?;
         let app = self.app.stage(&mut reader, program, scratch)?;
-        let loader = resolve(app.interpreter.as_deref().ok_or(0xe013u32)?)?;
+        let Some(path) = app.interpreter.as_deref() else {
+            self.inputs = (program, None);
+            return Ok((app, None));
+        };
+        let loader = resolve(path)?;
         let bias = app.layout.end.next_multiple_of(65536).max(BASE + SIZE / 2);
         self.ld.inspect::<A>(&mut reader, loader, bias)?;
         let ld = self.ld.stage(&mut reader, loader, scratch)?;
-        self.inputs = [program, loader];
-        Ok((app, ld))
+        self.inputs = (program, Some(loader));
+        Ok((app, Some(ld)))
     }
 }

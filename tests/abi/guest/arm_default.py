@@ -59,13 +59,28 @@ TMPFILES = ('systemd-tmpfiles-setup-dev-early.service', 'systemd-tmpfiles-setup-
 JOURNAL = ('systemd-journald.service', 'systemd-journal-flush.service')
 
 
-def configuration(private_run, state=False):
+def configuration(private_run, state=False, cache=False):
     config = dict(CONFIG)
     units = REQUIRED + TMPFILES + JOURNAL + (('run-private.service',) if private_run else ())
+    if state:
+        units += ('systemd-logind.service',)
+    if cache:
+        units += ('ldconfig.service',)
     config['etc/accept'] = b''.join(b'systemctl is-active --quiet ' + unit.encode() + b'\n'
                                     for unit in units) + b'test -p /run/initctl\necho active >/tmp/accepted\n'
     if state:
         config['etc/accept'] = config['etc/accept'].replace(b'/tmp/accepted', b'/var/lib/accepted')
+    if cache:
+        config['etc/accept'] = b"""test -d /var/cache/private
+test -d /var/log/private
+test -L /var/log/README
+test -s /etc/ld.so.cache
+cache=$(/sbin/ldconfig -p)
+case "$cache" in
+    *libc.so.6*' => '*libc.so.6*) ;;
+    *) exit 1 ;;
+esac
+""" + config['etc/accept']
     if not private_run:
         return config
     # Diagnostic control only. The normal boot retains the vendor propagation
@@ -84,7 +99,7 @@ ExecStart=/usr/bin/mount -n --make-private /run
     return config
 
 
-def userspace(roots, private_run=False, state=False):
+def userspace(roots, private_run=False, state=False, ldconfig=None):
     files = {}
     directory = (tarfile.DIRTYPE, '', 0o755)
 
@@ -117,7 +132,10 @@ def userspace(roots, private_run=False, state=False):
     if state:
         files['etc/systemd/system/local-fs.target.wants/tmp.mount'] = (
             tarfile.SYMTYPE, '/usr/lib/systemd/system/tmp.mount', 0o777)
-    for name, data in configuration(private_run, state).items():
+    if ldconfig:
+        files['var/spool'] = directory
+        files['usr/sbin/ldconfig'] = (tarfile.REGTYPE, ldconfig.read_bytes(), 0o755)
+    for name, data in configuration(private_run, state, bool(ldconfig)).items():
         files[name] = (tarfile.REGTYPE, data, 0o644)
     for name in list(files):
         for parent in Path(name).parents:
@@ -136,7 +154,7 @@ def userspace(roots, private_run=False, state=False):
     return stream.getvalue()
 
 
-def check_default(output, private_run=False, state=False):
+def check_default(output, private_run=False, state=False, cache=False):
     check_teardown(output)
     for failure in ('226/NAMESPACE', '206/OOM_ADJUST', 'Failed to drain libmount events', 'Mount process finished, but there is no mount'):
         if failure in output:
@@ -185,6 +203,18 @@ def check_default(output, private_run=False, state=False):
         r'Job \d+ systemd-journald\.service/start finished, result=done',
         r'systemd-journal-flush\.service: Main process exited, code=exited, status=0/SUCCESS',
         r'Job \d+ systemd-journal-flush\.service/start finished, result=done'))
+    if cache:
+        if failed:
+            raise ValueError(failed)
+        for unit in TMPFILES:
+            ordered(output, (re.escape(unit) + r': Main process exited, code=exited, status=0/SUCCESS',
+                             rf'Job \d+ {re.escape(unit)}/start finished, result=done'))
+        for mount in ('var-log', 'var-cache', 'var-spool', 'var-tmp', 'root'):
+            ordered(output, (rf'Job \d+ {mount}\.mount/stop finished, result=done',))
+        ordered(output, (r'ldconfig\.service: About to execute: /sbin/ldconfig -X',
+                         r'ldconfig\.service: Main process exited, code=exited, status=0/SUCCESS',
+                         r'Job \d+ ldconfig\.service/start finished, result=done',
+                         r'Job \d+ sysinit\.target/start finished, result=done'))
     if failed - KNOWN_FAILURES:
         raise ValueError(failed - KNOWN_FAILURES)
     initial = r'var-lib\.mount' if state else r'tmp\.mount'
@@ -216,22 +246,39 @@ def main():
                         help='compare credential setup under a private /run inside the Guest')
     parser.add_argument('--state', action='store_true',
                         help='persist /var/lib across two boots and mount tmpfs on /tmp')
+    parser.add_argument('--ldconfig', type=Path,
+                        help='add Debian libc-bin ldconfig and writable configuration and state mounts')
     parser.add_argument('runner', type=Path)
     parser.add_argument('root', type=Path)
     parser.add_argument('overlay', type=Path)
     parser.add_argument('images', nargs='+', type=Path)
     args = parser.parse_args()
-    archive = userspace((args.root, args.overlay), args.private_run, args.state)
+    if args.ldconfig and not args.state:
+        parser.error('--ldconfig requires --state for writable system state')
+    archive = userspace((args.root, args.overlay), args.private_run, args.state, args.ldconfig)
+    argv = ['/' + INIT, '--system', '--log-level=debug']
+    if args.ldconfig:
+        # Keep the archive read-only. Prepare a new writable configuration
+        # tree using ordinary userspace mounts, just as an initramfs can.
+        argv = ['/bin/dash', '-ec', """/bin/mount -n -t tmpfs tmpfs /mnt
+/bin/cp -R -P /etc/. /mnt/
+/bin/mount -n --move /mnt /etc
+/bin/mount -n -t tmpfs -o mode=0700 tmpfs /root
+for dir in /var/log /var/cache /var/spool /var/tmp; do
+    /bin/mount -n -t tmpfs -o mode=0755 tmpfs "$dir"
+done
+exec "$@"
+""", 'init', *argv]
     mount = '/var/lib' if args.state else None
     for image in args.images:
-        ram = bundle(image, archive, ['/' + INIT, '--system', '--log-level=debug'], b'', ENVIRONMENT,
+        ram = bundle(image, archive, argv, b'', ENVIRONMENT,
                      store_mount=mount)
         for console in (True, False):
             with tempfile.TemporaryDirectory() as folder:
                 for cycle in range(2 if args.state else 1):
                     _, stats = launch(args.runner, Path(folder), ram, pid1=True, console=console,
                                       poweroff=True, manager=True, shutdown=True,
-                                      console_check=lambda out: check_default(out, args.private_run, args.state))
+                                      console_check=lambda out: check_default(out, args.private_run, args.state, bool(args.ldconfig)))
                     script = 'read x </tmp/accepted; test "$x" = active'
                     if args.state:
                         # Verify after cold reopen. Never emit seed bytes or digests.
