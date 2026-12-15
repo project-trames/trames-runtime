@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use trames_memory::PAGE_SIZE;
-use trames_vfs::URING_CQES;
 
 #[test]
 fn invalid_selected_data_waits_for_readiness_without_consuming_pool_or_bytes() {
@@ -18,7 +17,7 @@ fn invalid_selected_data_waits_for_readiness_without_consuming_pool_or_bytes() {
         let state = s.rings[&fd].state.lock().unwrap();
         assert_eq!(state.provided[&7].slots(), 1);
         assert_eq!(state.pending.len(), 1);
-        assert_eq!(state.tail, s.rings[&fd].load_queue(64));
+        assert_eq!(state.queue.tail, s.rings[&fd].load_queue(64));
     }
     l.vfs.write(writer, b"x").unwrap();
     complete(start(&s, fd, 0, 1, &mut m), 0);
@@ -30,7 +29,9 @@ fn invalid_selected_data_waits_for_readiness_without_consuming_pool_or_bytes() {
 fn flags(m: &mut impl CpuMemory, r: &Uring) -> (u64, i32, u32) {
     let head = u32::from_le_bytes(m.read_array(0x10040).unwrap());
     let b = m
-        .read_array::<16>(0x10000 + URING_CQES as u64 + (head & (r.cq_entries - 1)) as u64 * 16)
+        .read_array::<16>(
+            0x10000 + r.layout.cqes() as u64 + (head & (r.cq_entries - 1)) as u64 * 16,
+        )
         .unwrap();
     m.write_array(0x10040, head.wrapping_add(1).to_le_bytes())
         .unwrap();
@@ -114,14 +115,18 @@ fn multishot_recv_keeps_link_until_terminal_and_cancels_without_stale_flags() {
     complete(start(&s, fd, 0, 2, &mut m), 0);
     assert_eq!(flags(&mut m, &r), (2, 1, 3 | 50 << 16));
     assert_eq!(flags(&mut m, &r), (2, 1, 3 | 51 << 16));
-    assert_eq!(s.rings[&fd].state.lock().unwrap().active.len(), 2);
+    assert_eq!(s.rings[&fd].state.lock().unwrap().queue.active.len(), 2);
     add(&mut m, &r, data(14, u32::MAX, 2, 0, 4, 0));
     complete(start(&s, fd, 1, 3, &mut m), 1);
     assert_eq!(flags(&mut m, &r), (2, -125, 0));
     assert_eq!(flags(&mut m, &r), (4, 0, 0));
     assert_eq!(flags(&mut m, &r), (3, -125, 0));
     let state = s.rings[&fd].state.lock().unwrap();
-    assert!(state.active.is_empty() && state.completed.is_empty() && state.dependencies.is_empty());
+    assert!(
+        state.queue.active.is_empty()
+            && state.queue.completed.is_empty()
+            && state.queue.dependencies.is_empty()
+    );
     drop(state);
     drop(s);
     assert!(epoch.finish().is_empty());
@@ -170,7 +175,7 @@ fn timeout_relative_issue_count_multishot_and_updates_use_imported_values() {
     complete(start(&s, fd, 1, 2, &mut m), 1);
     assert_eq!(flags(&mut m, &r), (1, -62, 2));
     assert_eq!(flags(&mut m, &r), (1, -62, 0));
-    assert_eq!(s.rings[&fd].state.lock().unwrap().completion_count, 0);
+    assert_eq!(s.rings[&fd].state.lock().unwrap().queue.completion_count, 0);
     timeout(&mut m, &r, 2, 1, 999999999, (11, 0, 0));
     add(&mut m, &r, sqe(0, 0, 3));
     complete(start(&s, fd, 2, 2, &mut m), 2);
@@ -439,7 +444,7 @@ fn multishot_backpressure_reserves_terminal_space_and_rotates_past_budget() {
         let state = s.rings[&fd].state.lock().unwrap();
         assert_eq!(s.rings[&fd].outstanding(&state), 16);
         assert!(s.rings[&fd].backpressured(&state, &state.pending[0]));
-        assert_eq!(state.active.len(), 1);
+        assert_eq!(state.queue.active.len(), 1);
     }
     for _ in 0..4 {
         assert_eq!(flags(&mut m, &r), (1, -62, 2));
@@ -448,7 +453,7 @@ fn multishot_backpressure_reserves_terminal_space_and_rotates_past_budget() {
     complete(start(&s, fd, 1, 0, &mut m), 1);
     {
         let state = s.rings[&fd].state.lock().unwrap();
-        assert!(state.active.is_empty());
+        assert!(state.queue.active.is_empty());
         assert!(s.rings[&fd].outstanding(&state) <= 16);
     }
     drop(s);

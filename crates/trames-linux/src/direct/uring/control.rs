@@ -59,11 +59,14 @@ impl ControlStateOps for State {
                             .and_then(|d| Instant::now().checked_add(d));
                     }
                     if !s.multishot() && s.offset() != 0 {
-                        r.timeout_count = Some(self.completion_count.saturating_add(s.offset()));
+                        r.timeout_count =
+                            Some(self.queue.completion_count.saturating_add(s.offset()));
                     }
                     r.started = true;
                 }
-                if r.timeout_count.is_some_and(|n| self.completion_count >= n) {
+                if r.timeout_count
+                    .is_some_and(|n| self.queue.completion_count >= n)
+                {
                     Ok((0, true))
                 } else if r.deadline.is_some_and(|d| Instant::now() >= d) {
                     if s.op_flags() & 32 != 0 {
@@ -78,7 +81,7 @@ impl ControlStateOps for State {
             15 => {
                 if let Some(success) = r
                     .timeout_target
-                    .and_then(|t| self.completed.get(&t))
+                    .and_then(|t| self.queue.completed.get(&t))
                     .copied()
                 {
                     Ok((-125, success))
@@ -174,33 +177,16 @@ impl ControlStateOps for State {
             }
             return Ok((0, true));
         }
-        if s.opcode() != 14 && flags != 0
-            || s.opcode() == 14
-                && (flags & !15 != 0 || flags & 8 != 0 && flags & 2 == 0 || flags & 6 == 6)
-        {
-            return Err(Errno(22));
-        }
-        let all = s.opcode() == 14 && flags & 5 != 0;
-        let matches = |target: &Running| {
-            target.owner == r.owner
-                && (if flags & 4 != 0 {
-                    true
-                } else if flags & 2 != 0 {
-                    target
-                        .key
-                        .zip(r.file.as_ref().map(|f| f.identity()))
-                        .is_some_and(|(a, b)| a == b)
-                } else {
-                    target.data == s.address()
-                })
-                && (s.opcode() == 14
-                    || s.opcode() == 7 && target.opcode == 6
-                    || s.opcode() == 12 && target.opcode == 11)
-        };
+        let cancel = trames_kernel::files::uring::Cancel::decode(
+            s,
+            r.owner,
+            r.file.as_ref().map(|f| f.identity()),
+        )?;
+        let all = cancel.all();
         let mut cancelled = 0;
         let mut i = 0;
         while i < self.pending.len() {
-            if matches(&self.pending[i].running()) && (all || cancelled == 0) {
+            if cancel.matches(&self.pending[i].running()) && (all || cancelled == 0) {
                 let target = self.pending.remove(i).unwrap();
                 self.terminal(&target, Err(Errno(125)));
                 retired.push(target);
@@ -211,7 +197,7 @@ impl ControlStateOps for State {
         }
         if cancelled != 0 {
             Ok((if all { cancelled } else { 0 }, true))
-        } else if self.running.values().any(matches) {
+        } else if self.running.values().any(|r| cancel.matches(r)) {
             Err(Errno(114))
         } else {
             Err(Errno(2))

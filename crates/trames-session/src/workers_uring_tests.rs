@@ -203,7 +203,7 @@ fn uring_background_does_not_retire_sleep_futex_or_lifecycle_waits_on_one_cpu_sl
         assert_eq!(memory.read_array::<1>(0x1000).unwrap(), *b"q");
         assert_eq!(ring.cq_ready(), 1);
         assert_eq!(
-            ring.read_queue::<8>(trames_vfs::URING_CQES),
+            ring.read_queue::<8>(ring.layout.cqes()),
             17u64.to_le_bytes()
         );
         assert!(uring_epoch.finish().is_empty());

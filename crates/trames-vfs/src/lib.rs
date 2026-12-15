@@ -119,9 +119,9 @@ pub mod sync_file;
 mod uring;
 pub use uring::{
     RetainedFd, Uring, UringBufferGroup, UringBufferSource, UringExecutionLease, UringFile,
-    UringFileView, UringObject, UringPreparation, UringProvidedBuffer, UringRequest, UringResource,
-    UringRetirement, UringRunning, UringSelection, UringSource, UringSqe, UringState, URING_CQES,
-    URING_MAX_ENTRIES, URING_OPS, URING_SQ_ARRAY,
+    UringFileView, UringLayout, UringObject, UringPreparation, UringProvidedBuffer, UringRequest,
+    UringResource, UringRetirement, UringRunning, UringSelection, UringSource, UringSqe,
+    UringState, URING_MAX_ENTRIES, URING_OPS, URING_SQ_ARRAY,
 };
 mod executable;
 pub use executable::{script_interpreter, ScriptInterpreter};

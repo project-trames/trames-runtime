@@ -40,6 +40,7 @@ pub mod terminal;
 pub mod timerfd;
 pub mod times;
 pub mod tmpfs;
+pub mod uring;
 pub mod xattr;
 use alloc::{
     collections::{BTreeMap, BTreeSet},

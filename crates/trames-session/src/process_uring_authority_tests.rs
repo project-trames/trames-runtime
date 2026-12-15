@@ -128,11 +128,11 @@ fn solo_signal_request_keeps_original_task_authority_while_guest_waits_in_a_live
         assert_eq!(k.processes.read(&2).cpu.x(19), 0);
         assert_eq!(ring.cq_ready(), 1);
         assert_eq!(
-            ring.read_queue::<8>(trames_vfs::URING_CQES),
+            ring.read_queue::<8>(ring.layout.cqes()),
             131u64.to_le_bytes()
         );
         assert_eq!(
-            ring.read_queue::<4>(trames_vfs::URING_CQES + 8),
+            ring.read_queue::<4>(ring.layout.cqes() + 8),
             128u32.to_le_bytes()
         );
         let mut root = k.processes.get_mut(&1).unwrap();

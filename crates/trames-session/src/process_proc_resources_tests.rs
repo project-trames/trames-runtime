@@ -293,10 +293,10 @@ fn complete_task_proc_memory_family_and_uring_use_original_resources_without_hos
             }
             assert_eq!(root.memory.read_u64(row + 56).unwrap(), 1);
             assert_eq!(
-                ring.read_queue::<8>(trames_vfs::URING_CQES + i * 16),
+                ring.read_queue::<8>(ring.layout.cqes() + i * 16),
                 (300 + i as u64).to_le_bytes()
             );
-            let n = i32::from_le_bytes(ring.read_queue::<4>(trames_vfs::URING_CQES + i * 16 + 8));
+            let n = i32::from_le_bytes(ring.read_queue::<4>(ring.layout.cqes() + i * 16 + 8));
             assert!((1..=1024).contains(&n), "{path:?} uring result {n}");
         }
         assert_eq!(k.parallel_rounds, 1);

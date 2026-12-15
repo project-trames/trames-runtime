@@ -550,17 +550,16 @@ impl PathQueries {
     /// Files domain, with no pathname lookup or owner control projection.
     pub fn uring_create_with_output(
         &self,
-        entries: u32,
-        cq_entries: u32,
+        layout: UringLayout,
         output: impl FnOnce() -> Result<()>,
     ) -> Result<u32> {
         self.view
             .borrow_mut()
-            .uring_create_with_output(entries, cq_entries, output)
+            .uring_create_with_output(layout, output)
             .map(|(fd, _)| fd)
     }
-    pub fn begin_uring(&self, entries: u32, cq_entries: u32) -> Result<UringPreparation> {
-        self.view.borrow_mut().begin_uring(entries, cq_entries)
+    pub fn begin_uring(&self, layout: UringLayout) -> Result<UringPreparation> {
+        self.view.borrow_mut().begin_uring_layout(layout)
     }
     pub fn prepare_uring(&self, entries: u32, cq_entries: u32) -> Result<PreparedDescriptor> {
         self.view

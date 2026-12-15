@@ -7,11 +7,11 @@ use std::{
     sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
+use trames_kernel::files::uring;
 use trames_memory::{Access, Memory};
-use trames_vfs::{
-    Errno, Uring, UringFileView, UringRequest, UringSqe, UringState, URING_CQES, URING_MAX_ENTRIES,
-    URING_OPS, URING_SQ_ARRAY,
-};
+#[cfg(test)]
+use trames_vfs::URING_SQ_ARRAY;
+use trames_vfs::{Errno, Uring, UringFileView, UringLayout, UringRequest, UringSqe, UringState};
 #[cfg(all(test, feature = "guest-amd64"))]
 mod amd64_tests;
 pub(crate) mod buffers;
@@ -26,6 +26,7 @@ pub(crate) fn u32_at(bytes: &[u8], i: usize) -> u32 {
 pub(crate) fn u64_at(bytes: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap())
 }
+#[cfg(test)]
 fn put(bytes: &mut [u8], i: usize, v: u32) {
     bytes[i..i + 4].copy_from_slice(&v.to_le_bytes());
 }
@@ -130,9 +131,9 @@ impl Linux {
         a: [u64; 6],
         memory: &mut impl trames_memory::CpuMemory,
     ) -> Result<u64> {
-        let (entries, cq_entries, output) = setup_parameters(a, memory)?;
+        let (layout, output) = setup_parameters(a, memory)?;
         self.vfs
-            .uring_create_with_output(entries, cq_entries, || {
+            .uring_create_with_output(layout, || {
                 memory.write(a[1], &output).map_err(|_| Errno(14))
             })
             .map(|(fd, _)| fd as u64)
@@ -143,8 +144,10 @@ impl Linux {
         memory: &mut impl trames_memory::CpuMemory,
     ) -> Result<u64> {
         let ring = self.vfs.uring(a[0] as u32)?;
-        register(&ring, a, memory, |fd| Some(self.vfs.retain_uring_file(fd)))
-            .expect("owner has original Files and pin authority")
+        register(&ring, a, self.vfs.descriptor_limit(), memory, |fd| {
+            Some(self.vfs.retain_uring_file(fd))
+        })
+        .expect("owner has original Files and pin authority")
     }
 
     pub fn uring_enter_deadline(
@@ -315,7 +318,7 @@ impl Linux {
         use crate::direct::uring::RingOps;
         let before = {
             let state = ring.state.lock().unwrap();
-            (state.tail, state.overflow.len())
+            (state.queue.tail, state.queue.overflow.len())
         };
         let actor = self.uring_actor.get();
         ring.progress_with(
@@ -331,7 +334,7 @@ impl Linux {
             },
         );
         let mut state = ring.state.lock().unwrap();
-        let changed = before != (state.tail, state.overflow.len());
+        let changed = before != (state.queue.tail, state.queue.overflow.len());
         let count = ring.flush(&mut state).unwrap_or(0);
         let event = ring.completion_event(&state, count);
         drop(state);
@@ -436,23 +439,12 @@ impl Linux {
 }
 
 pub(crate) fn probe(a: [u64; 6], memory: &mut impl trames_memory::CpuMemory) -> Result<u64> {
-    let count = (a[3] as u32).min(*URING_OPS.last().unwrap() as u32 + 1) as usize;
-    let size = 16 + count * 8;
+    let size = uring::probe_size(a[3] as u32);
     // io_probe imports and validates the whole zeroed header/ops array before
     // its first output store. A lazy input page cannot publish half a probe.
     let mut output = vec![0; size];
     memory.read(a[2], &mut output).map_err(|_| Errno(14))?;
-    if output.iter().any(|&byte| byte != 0) {
-        return Err(Errno(22));
-    }
-    output[0] = *URING_OPS.last().unwrap();
-    output[1] = count as u8;
-    for i in 0..output[1] as usize {
-        output[16 + i * 8] = i as u8;
-        if URING_OPS.contains(&(i as u8)) {
-            output[18 + i * 8] = 1;
-        }
-    }
+    uring::probe(a[3] as u32, &mut output)?;
     memory.write(a[2], &output).map_err(|_| Errno(14))?;
     Ok(0)
 }
@@ -460,54 +452,11 @@ pub(crate) fn probe(a: [u64; 6], memory: &mut impl trames_memory::CpuMemory) -> 
 pub(crate) fn setup_parameters(
     a: [u64; 6],
     memory: &impl trames_memory::CpuMemory,
-) -> Result<(u32, u32, [u8; 120])> {
+) -> Result<(UringLayout, [u8; 120])> {
     Linux::check(memory, a[1], 120, Access::Write)?;
-    let input = memory.read_array::<120>(a[1]).map_err(|_| Errno(14))?;
-    let flags = u32_at(&input, 8);
-    if flags & !(8 | 16) != 0 {
-        return Err(Errno(22));
-    }
-    if input[12..40].iter().any(|b| *b != 0) {
-        return Err(Errno(22));
-    }
-    let requested = a[0] as u32;
-    if requested == 0 || requested > URING_MAX_ENTRIES && flags & 16 == 0 {
-        return Err(Errno(22));
-    }
-    let entries = requested.min(URING_MAX_ENTRIES).next_power_of_two();
-    let cq_entries = if flags & 8 != 0 {
-        let requested = u32_at(&input, 4);
-        if requested < entries || requested > URING_MAX_ENTRIES * 2 && flags & 16 == 0 {
-            return Err(Errno(22));
-        }
-        requested.min(URING_MAX_ENTRIES * 2).next_power_of_two()
-    } else {
-        entries * 2
-    };
-    let mut output = [0; 120];
-    for (i, v) in [
-        (0, entries),
-        (4, cq_entries),
-        (8, flags),
-        (20, 1 | 2 | (1 << 8) | (1 << 15)),
-        (40, 0),
-        (44, 4),
-        (48, 8),
-        (52, 12),
-        (56, 16),
-        (60, 20),
-        (64, URING_SQ_ARRAY as u32),
-        (80, 64),
-        (84, 68),
-        (88, 72),
-        (92, 76),
-        (96, 80),
-        (100, URING_CQES as u32),
-        (104, 84),
-    ] {
-        put(&mut output, i, v);
-    }
-    Ok((entries, cq_entries, output))
+    let mut output = memory.read_array::<120>(a[1]).map_err(|_| Errno(14))?;
+    let layout = UringLayout::setup(a[0] as u32, &mut output)?;
+    Ok((layout, output))
 }
 
 /// One registration algorithm over original OFDs and the original ring.
@@ -515,6 +464,7 @@ pub(crate) fn setup_parameters(
 pub(crate) fn register(
     ring: &Arc<Uring>,
     mut a: [u64; 6],
+    nofile: u32,
     memory: &mut impl trames_memory::CpuMemory,
     mut accept: impl FnMut(u32) -> Option<Result<trames_vfs::UringFile>>,
 ) -> Option<Result<u64>> {
@@ -600,9 +550,7 @@ pub(crate) fn register(
             if state.files.is_some() {
                 return Err(Errno(16));
             }
-            if a[3] == 0 || a[3] > URING_MAX_ENTRIES as u64 {
-                return Err(Errno(22));
-            }
+            uring::file_count(a[3] as u32, nofile)?;
             Linux::check(memory, a[2], a[3] as usize * 4, Access::Read)?;
             for i in 0..a[3] {
                 let accepted = (|| {
@@ -654,7 +602,7 @@ pub(crate) fn register(
         }
         6 => {
             let input = memory.read_array::<16>(a[2]).map_err(|_| Errno(14))?;
-            if u32_at(&input, 4) != 0 || a[3] == 0 || a[3] > URING_MAX_ENTRIES as u64 {
+            if u32_at(&input, 4) != 0 || a[3] == 0 {
                 return Err(Errno(22));
             }
             let offset = u32_at(&input, 0) as usize;
@@ -782,29 +730,7 @@ pub(crate) fn import_request(
     };
     let s = &request.sqe;
     request.requested = s.length() as u64;
-    let ioprio_mask = match s.opcode() {
-        13 => 1,
-        27 => 3,
-        _ => 0,
-    };
-    let group_field = matches!(s.opcode(), 4 | 5 | 31 | 32) || s.flags() & 32 != 0;
-    if s.flags() & !63 != 0
-        || s.ioprio() & !ioprio_mask != 0
-        || s.flags() & 32 != 0 && !matches!(s.opcode(), 22 | 27)
-        || s.0[40..64]
-            .iter()
-            .enumerate()
-            .any(|(i, b)| *b != 0 && !(group_field && i < 2))
-        || s.opcode() == 27
-            && s.multishot()
-            && (s.flags() & 32 == 0 || s.length() != 0 || s.op_flags() & (2 | 0x40 | 0x100) != 0)
-        || matches!(s.opcode(), 26 | 27) && s.offset() != 0
-    {
-        request.error = Some(Errno(22));
-    }
-    if !URING_OPS.contains(&s.opcode()) {
-        request.error = Some(Errno(22));
-    }
+    request.error = s.validate().err();
     if request.error.is_some() {
         return Some(request);
     }
@@ -1014,17 +940,130 @@ pub(crate) mod tests {
     pub(crate) fn cq(m: &mut Memory, r: &Uring) -> (u64, i32) {
         let head = u32::from_le_bytes(m.read_array(QUEUE + 64).unwrap());
         let bytes = m
-            .read_array::<16>(QUEUE + URING_CQES as u64 + (head & (r.cq_entries - 1)) as u64 * 16)
+            .read_array::<16>(
+                QUEUE + r.layout.cqes() as u64 + (head & (r.cq_entries - 1)) as u64 * 16,
+            )
             .unwrap();
         m.write_array(QUEUE + 64, head.wrapping_add(1).to_le_bytes())
             .unwrap();
         (u64_at(&bytes, 0), u32_at(&bytes, 8) as i32)
     }
     #[test]
+    fn extended_layouts_use_reported_offsets_across_pages_and_overflow() {
+        for mode in [0, uring::SQE128, uring::CQE32, uring::SQE128 | uring::CQE32] {
+            for flags in [mode, mode | uring::NO_SQARRAY] {
+                let mut l = Linux::new(0x100000);
+                let mut m = memory();
+                m.write_array(0x1004, 127u32.to_le_bytes()).unwrap();
+                m.write_array(0x1008, (flags | uring::CQSIZE).to_le_bytes())
+                    .unwrap();
+                let fd = l.uring_setup([128, 0x1000, 0, 0, 0, 0], &mut m).unwrap() as u32;
+                let p = m.read_array::<120>(0x1000).unwrap();
+                let ring = l.vfs.uring(fd).unwrap();
+                let array = u32_at(&p, 64) as u64;
+                let cqes = u32_at(&p, 100) as u64;
+                let sqe_stride = if flags & uring::SQE128 != 0 { 128 } else { 64 };
+                let cqe = if flags & uring::CQE32 != 0 { 32 } else { 16 };
+                assert_eq!(array == 0, flags & uring::NO_SQARRAY != 0);
+                assert_eq!(u32_at(&p, 4), 128);
+                for (addr, off, len) in [
+                    (QUEUE, 0, ring.ring_bytes),
+                    (SQES, 0x10000000, ring.sqe_bytes),
+                ] {
+                    let pages = l.vfs.mapping_pages(fd, off, len, true, true).unwrap();
+                    m.map_backed(addr, pages, true, Permissions::RW, false)
+                        .unwrap();
+                }
+                for i in 0..128u64 {
+                    let slot = if array == 0 { i } else { 127 - i };
+                    if array != 0 {
+                        m.write_array(QUEUE + array + 4 * i, (slot as u32).to_le_bytes())
+                            .unwrap();
+                    }
+                    m.write_array(SQES + slot * sqe_stride, sqe(0, 0, i + 1))
+                        .unwrap();
+                    if sqe_stride == 128 {
+                        m.write_array(SQES + slot * sqe_stride + 64, [0x5a; 64])
+                            .unwrap();
+                    }
+                    if cqe == 32 {
+                        m.write_array(QUEUE + cqes + i * cqe + 16, [0xcd; 16])
+                            .unwrap();
+                    }
+                }
+                m.write_array(QUEUE + 4, 128u32.to_le_bytes()).unwrap();
+                enter(&mut l, &mut m, fd, 128);
+                m.write_array(QUEUE + 4, 129u32.to_le_bytes()).unwrap();
+                enter(&mut l, &mut m, fd, 1);
+                assert_eq!(ring.load_queue(16), 2);
+                for i in 0..128u64 {
+                    let b = m.read_array::<16>(QUEUE + cqes + i * cqe).unwrap();
+                    assert_eq!((u64_at(&b, 0), u64_at(&b, 8)), (i + 1, 0));
+                    if cqe == 32 {
+                        assert_eq!(
+                            m.read_array::<16>(QUEUE + cqes + i * cqe + 16).unwrap(),
+                            [0; 16]
+                        );
+                    }
+                }
+                m.write_array(QUEUE + 64, 128u32.to_le_bytes()).unwrap();
+                enter(&mut l, &mut m, fd, 0);
+                assert_eq!((ring.load_queue(16), ring.load_queue(68)), (0, 129));
+                assert_eq!(m.read_array::<8>(QUEUE + cqes).unwrap(), 1u64.to_le_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn full_linux_sq_can_submit_a_single_batch_and_report_every_cqe() {
+        let mut l = Linux::new(0x100000);
+        let mut m = memory();
+        let n = uring::URING_MAX_ENTRIES;
+        m.write_array(0x1008, (uring::CLAMP | uring::NO_SQARRAY).to_le_bytes())
+            .unwrap();
+        let fd = l
+            .uring_setup([n as u64 + 1, 0x1000, 0, 0, 0, 0], &mut m)
+            .unwrap() as u32;
+        let r = l.vfs.uring(fd).unwrap();
+        assert_eq!((r.entries, r.cq_entries), (n, 2 * n));
+        for i in 0..n {
+            r.write_queue(
+                r.ring_bytes as usize + i as usize * 64,
+                &sqe(0, 0, u64::from(i) + 1),
+            );
+        }
+        r.store_queue(4, n);
+        enter(&mut l, &mut m, fd, n);
+        assert_eq!((r.load_queue(0), r.load_queue(68)), (n, n));
+        for i in 0..n {
+            let b = r.read_queue::<16>(r.layout.cqes() + i as usize * 16);
+            assert_eq!((u64_at(&b, 0), u64_at(&b, 8)), (u64::from(i) + 1, 0));
+        }
+    }
+
+    #[test]
+    fn fixed_file_capacity_obeys_nofile_independently_of_queue_size() {
+        let (mut l, mut m, fd, _) = setup(1);
+        l.vfs.set_descriptor_limit(4097);
+        m.map(0x40000, 5 * PAGE_SIZE, Permissions::RW).unwrap();
+        m.write(0x40000, &vec![255; 4097 * 4]).unwrap();
+        assert_eq!(
+            l.uring_register([fd as u64, 2, 1, 4098, 0, 0], &mut m),
+            Err(Errno(24))
+        );
+        assert_eq!(
+            l.uring_register([fd as u64, 2, 0x40000, 4097, 0, 0], &mut m),
+            Ok(0)
+        );
+        l.vfs.set_descriptor_limit(8);
+        assert_eq!(l.uring_register([fd as u64, 3, 0, 0, 0, 0], &mut m), Ok(0));
+    }
+
+    #[test]
     fn setup_validates_before_allocating_and_rejects_unimplemented_modes() {
         let mut l = Linux::new(0x100000);
         let mut m = memory();
-        for entries in [0, 4097, u32::MAX] {
+        for entries in [0, uring::URING_MAX_ENTRIES + 1, u32::MAX] {
             assert_eq!(
                 l.uring_setup([entries as u64, 0x1000, 0, 0, 0, 0], &mut m),
                 Err(Errno(22))
@@ -1051,12 +1090,12 @@ pub(crate) mod tests {
             l.uring_enter([fd as u64, 3, 0, 0, 0, 0], &mut m, None, 7),
             Err(Errno(22))
         );
-        assert_eq!(r.state.lock().unwrap().head, 0);
+        assert_eq!(r.state.lock().unwrap().queue.head, 0);
         m.write_array(QUEUE + 4, 1u32.to_le_bytes()).unwrap();
         m.write_array(QUEUE + URING_SQ_ARRAY as u64, 99u32.to_le_bytes())
             .unwrap();
         enter(&mut l, &mut m, fd, 1);
-        assert_eq!(r.state.lock().unwrap().dropped, 1);
+        assert_eq!(r.state.lock().unwrap().queue.dropped, 1);
         assert_eq!(r.cq_ready(), 0);
         m.write_array(QUEUE + 64, (r.cq_entries + 1).to_le_bytes())
             .unwrap();
@@ -1070,8 +1109,8 @@ pub(crate) mod tests {
         let (mut l, mut m, fd, r) = setup(2);
         {
             let mut s = r.state.lock().unwrap();
-            s.head = u32::MAX;
-            s.tail = u32::MAX;
+            s.queue.head = u32::MAX;
+            s.queue.tail = u32::MAX;
             r.publish_head(&s);
         }
         m.write_array(QUEUE + 4, u32::MAX.to_le_bytes()).unwrap();
@@ -1097,7 +1136,7 @@ pub(crate) mod tests {
             l.uring_enter([fd as u64, 1, 0, 0, 0, 0], &mut m, None, 7),
             Err(Errno(16))
         );
-        assert_eq!(r.state.lock().unwrap().head, 16);
+        assert_eq!(r.state.lock().unwrap().queue.head, 16);
         for i in 0..16 {
             if r.cq_ready() == 0 {
                 assert!(l.progress_uring(&mut m, 7));
@@ -1139,7 +1178,7 @@ pub(crate) mod tests {
             l.uring_enter([fd as u64, 1, 1, 1, 0, 0], &mut m, Some(1), 7),
             Ok((1, false))
         );
-        assert_eq!(r.state.lock().unwrap().head, 1);
+        assert_eq!(r.state.lock().unwrap().queue.head, 1);
         l.cancel_uring(&mut m, 7);
         assert_eq!(cq(&mut m, &r), (1, -125));
         enter(&mut l, &mut m, fd, 1);
@@ -1277,7 +1316,7 @@ pub(crate) mod tests {
             l.uring_enter([fd as u64, 1, 0, 64, 0, 0], &mut m, None, 7),
             Err(Errno(22))
         );
-        assert_eq!(r.state.lock().unwrap().head, 0);
+        assert_eq!(r.state.lock().unwrap().queue.head, 0);
         enter(&mut l, &mut m, fd, 1);
         assert_eq!(cq(&mut m, &r), (1, 0));
         let [read, _write] = l.vfs.pipe(0).unwrap();
@@ -1469,7 +1508,9 @@ pub(crate) mod tests {
     fn cq_flags(m: &mut Memory, r: &Uring) -> (u64, i32, u32) {
         let head = u32::from_le_bytes(m.read_array(QUEUE + 64).unwrap());
         let bytes = m
-            .read_array::<16>(QUEUE + URING_CQES as u64 + (head & (r.cq_entries - 1)) as u64 * 16)
+            .read_array::<16>(
+                QUEUE + r.layout.cqes() as u64 + (head & (r.cq_entries - 1)) as u64 * 16,
+            )
             .unwrap();
         m.write_array(QUEUE + 64, head.wrapping_add(1).to_le_bytes())
             .unwrap();
@@ -1496,13 +1537,13 @@ pub(crate) mod tests {
             let s = r.state.lock().unwrap();
             assert_eq!(s.pending.len(), 1);
             assert_eq!(
-                s.pending.len() + s.overflow.len() + ready as usize,
+                s.pending.len() + s.queue.overflow.len() + ready as usize,
                 r.outstanding_limit()
             );
         }
-        let before = r.state.lock().unwrap().completion_count;
+        let before = r.state.lock().unwrap().queue.completion_count;
         l.progress_uring(&mut m, 7);
-        assert_eq!(r.state.lock().unwrap().completion_count, before);
+        assert_eq!(r.state.lock().unwrap().queue.completion_count, before);
         for _ in 0..4 {
             assert_eq!(cq_flags(&mut m, &r), (1, 1, 2));
         }

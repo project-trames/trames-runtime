@@ -35,12 +35,12 @@ impl PollRingOps for Ring {
             return false;
         }
         let mut state = self.state.lock().unwrap();
-        let tail = state.tail;
+        let tail = state.queue.tail;
         // A corrupt guest CQ head prevents publication, not source execution.
         // Enter reports EINVAL; observers retain overflow until the head is fixed.
         let count = self.flush(&mut state).unwrap_or(0);
         let event = self.completion_event(&state, count);
-        let changed = tail != state.tail;
+        let changed = tail != state.queue.tail;
         drop(state);
         if changed {
             self.notify_completion(event);

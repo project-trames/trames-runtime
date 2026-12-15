@@ -193,11 +193,11 @@ fn native_backend_failure_drains_source_read_poll_and_uring_without_owner_replay
                 assert!(ring.state.lock().unwrap().pending.is_empty());
                 assert_eq!(ring.cq_ready(), 1);
                 assert_eq!(
-                    ring.read_queue::<8>(trames_vfs::URING_CQES),
+                    ring.read_queue::<8>(ring.layout.cqes()),
                     77u64.to_le_bytes()
                 );
                 assert_eq!(
-                    ring.read_queue::<4>(trames_vfs::URING_CQES + 8),
+                    ring.read_queue::<4>(ring.layout.cqes() + 8),
                     (-125i32).to_le_bytes()
                 );
             }

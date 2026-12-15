@@ -763,7 +763,7 @@ fn retained_enter_survives_cohort_stop_close_reuse_and_unmapped_queue() {
     assert_eq!(old_ring.cq_ready(), 1);
     assert_eq!(new_ring.cq_ready(), 0);
     assert_eq!(
-        old_ring.read_queue::<8>(trames_vfs::URING_CQES),
+        old_ring.read_queue::<8>(old_ring.layout.cqes()),
         88u64.to_le_bytes()
     );
     assert!(next.finish().is_empty());
@@ -1073,7 +1073,7 @@ fn queued_file_read_reserves_its_selected_buffer_and_copies_out_on_the_source() 
         IoAttempt::Complete(Ok(0))
     ));
     assert_eq!(
-        r.state.lock().unwrap().tail,
+        r.state.lock().unwrap().queue.tail,
         r.load_queue(64),
         "no CQ before output is ready"
     );

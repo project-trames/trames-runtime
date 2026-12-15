@@ -336,8 +336,8 @@ impl EnterInput {
             source.urings.progress(&self.ring, memory, pid);
             let mut state = self.ring.state.lock().unwrap();
             let flushed = self.ring.flush(&mut state);
-            let count = state.tail.wrapping_sub(self.ring.load_queue(64));
-            self.timeouts = state.timeout_completions;
+            let count = state.queue.tail.wrapping_sub(self.ring.load_queue(64));
+            self.timeouts = state.queue.timeout_completions;
             let event = self
                 .ring
                 .completion_event(&state, flushed.as_ref().copied().unwrap_or(0));

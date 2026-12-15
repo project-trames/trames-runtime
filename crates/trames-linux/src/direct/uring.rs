@@ -348,32 +348,12 @@ pub(crate) trait StateOps: Sized {
 }
 impl StateOps for State {
     fn insert(&mut self, r: Request) {
-        let fresh = self.active.insert(r.sequence);
-        if fresh && r.sqe.flags() & 2 != 0 {
-            self.drains.insert(r.sequence);
-        }
-        if let Some((parent, _)) = r.dependency.filter(|_| fresh) {
-            *self.dependencies.entry(parent).or_default() += 1;
-        }
+        self.queue.insert(r.entry());
         self.pending.push_back(r);
     }
     fn eligible(&self, r: &Request) -> bool {
-        let linked = r.sqe.opcode() == 15;
-        // Only a linked timer can bypass its own predecessor. At most one
-        // sequence is excluded, so either lookup visits at most two entries.
-        let earlier = |set: &BTreeSet<u64>| {
-            set.iter()
-                .copied()
-                .find(|&id| !linked || r.timeout_target != Some(id))
-                .is_some_and(|id| id < r.sequence)
-        };
-        !earlier(&self.drains)
-            && !(r.sqe.flags() & 2 != 0 && earlier(&self.active))
-            && (linked
-                || r.dependency
-                    .is_none_or(|(id, _)| self.completed.contains_key(&id)))
+        self.queue.eligible(r.entry())
     }
-
     fn finish_request(
         &mut self,
         mut r: Request,
@@ -382,18 +362,10 @@ impl StateOps for State {
     ) -> (bool, Option<Request>) {
         let (value, success) = result.unwrap_or_else(|e| (-(e.0 as i32), false));
         r.shots = r.shots.saturating_add(1);
-        let repeating = r.sqe.opcode() == 11
-            && r.sqe.multishot()
-            && matches!(value, 0 | -62)
-            && r.error.is_none();
-        let more = r.sqe.multishot()
-            && r.error.is_none()
-            && match r.sqe.opcode() {
-                6 | 13 => value >= 0,
-                27 => value > 0 || value == 0 && r.file.as_ref().is_some_and(|f| f.datagram()),
-                11 => repeating && (r.sqe.offset() == 0 || r.shots < r.sqe.offset()),
-                _ => false,
-            };
+        let more = r.error.is_none()
+            && r.sqe.more(value, r.shots, || {
+                r.file.as_ref().is_some_and(|f| f.datagram())
+            });
         self.post(
             &r,
             Ok(value),
@@ -401,8 +373,8 @@ impl StateOps for State {
             (!more).then_some(success),
         );
         if more {
-            self.multishot_cursor = r.sequence;
-            if repeating {
+            self.queue.multishot_cursor = r.sequence;
+            if r.sqe.opcode() == 11 {
                 r.deadline = r
                     .timeout_duration
                     .and_then(|d| Instant::now().checked_add(d));
@@ -416,39 +388,11 @@ impl StateOps for State {
     }
 
     fn terminal(&mut self, r: &Request, result: Result<i32>) {
-        let success = result.as_ref().is_ok_and(|&n| {
-            !matches!(r.sqe.opcode(), 1 | 2 | 4 | 5 | 22 | 23 | 26 | 27) || n as u64 == r.requested
-        });
+        let success = r.sqe.successful(result, r.requested);
         self.post(r, result, 0, Some(success));
     }
     fn post(&mut self, r: &Request, result: Result<i32>, flags: u32, terminal: Option<bool>) {
-        if let Some(success) = terminal {
-            self.active.remove(&r.sequence);
-            self.drains.remove(&r.sequence);
-            if self.dependencies.contains_key(&r.sequence) {
-                self.completed.insert(r.sequence, success);
-            }
-            if let Some((parent, _)) = r.dependency {
-                if let Some(count) = self.dependencies.get_mut(&parent) {
-                    *count -= 1;
-                    if *count == 0 {
-                        self.dependencies.remove(&parent);
-                        self.completed.remove(&parent);
-                    }
-                }
-            }
-        }
-        if !matches!(r.sqe.opcode(), 11 | 15) {
-            self.completion_count = self.completion_count.saturating_add(1);
-        }
-        if r.sqe.opcode() == 11 && r.started {
-            self.timeout_completions = self.timeout_completions.wrapping_add(1);
-        }
-        self.overflow.push_back((
-            r.sqe.user_data(),
-            result.unwrap_or_else(|e| -(e.0 as i32)),
-            flags,
-        ));
+        self.queue.post(r.entry(), result, flags, terminal);
     }
 }
 #[path = "uring/control.rs"]
@@ -482,20 +426,17 @@ pub(crate) trait RingOps {
 }
 impl RingOps for Ring {
     fn outstanding(&self, state: &State) -> usize {
-        let unread = state
-            .tail
-            .wrapping_sub(self.load_queue(64))
-            .min(self.cq_entries) as usize;
+        let unread = self.layout.ready(self, state.queue.tail) as usize;
         state.pending.len()
             + state.inflight
-            + state.overflow.len()
+            + state.queue.overflow.len()
             + unread
-            + state.shot_reservations
+            + state.queue.shot_reservations
     }
     fn backpressured(&self, state: &State, r: &Request) -> bool {
         r.sqe.multishot()
             && r.error.is_none()
-            && self.outstanding(state) >= (self.entries as usize * 8).min(8192)
+            && self.outstanding(state) >= self.outstanding_limit()
     }
     fn progress_with<M: CpuMemory>(
         &self,
@@ -513,7 +454,7 @@ impl RingOps for Ring {
             (
                 std::mem::take(&mut state.scratch),
                 std::mem::take(&mut state.cache),
-                state.multishot_cursor,
+                state.queue.multishot_cursor,
             )
         };
         let mut deferred = false;
@@ -557,7 +498,7 @@ impl RingOps for Ring {
             let Some(index) = candidate else {
                 if cutoff != 0 && budget != 0 {
                     cutoff = 0;
-                    state.multishot_cursor = 0;
+                    state.queue.multishot_cursor = 0;
                     continue;
                 }
                 std::mem::swap(&mut state.scratch, &mut scratch);
@@ -565,11 +506,7 @@ impl RingOps for Ring {
                 break;
             };
             let mut r = state.pending.remove(index).unwrap();
-            if r.sqe.opcode() != 15
-                && r.dependency.is_some_and(|(parent, hard)| {
-                    !hard && state.completed.get(&parent) == Some(&false)
-                })
-            {
+            if state.queue.cancelled_link(r.entry()) {
                 state.terminal(&r, Err(Errno(125)));
                 drop(state);
                 self.readiness.notify_locked();
@@ -612,7 +549,7 @@ impl RingOps for Ring {
                 }
             }
             let reserved = r.sqe.multishot() && r.error.is_none();
-            state.shot_reservations += usize::from(reserved);
+            state.queue.shot_reservations += usize::from(reserved);
             state.inflight += 1;
             let inflight_metadata = r.metadata();
             state.inflight_metadata += inflight_metadata;
@@ -656,7 +593,7 @@ impl RingOps for Ring {
             state.running.remove(&r.sequence);
             state.inflight -= 1;
             state.inflight_metadata -= inflight_metadata;
-            state.shot_reservations -= usize::from(reserved);
+            state.queue.shot_reservations -= usize::from(reserved);
             let mut notify = false;
             let consumed =
                 selected.filter(|_| result.is_some() && !matches!(result, Some(Err(Errno(11)))));
@@ -968,7 +905,12 @@ impl UringSnapshot {
                     .resume(source, memory, pid, target),
             );
         }
-        let result = crate::uring::register(&ring, args, memory, |fd| {
+        let nofile = match &self.membership {
+            Some(files) => files.descriptor_limit(),
+            None if args[1] as u32 == 2 => return Some(IoAttempt::Checkpoint),
+            None => 0,
+        };
+        let result = crate::uring::register(&ring, args, nofile, memory, |fd| {
             Some(self.membership.as_ref()?.uring_file(fd))
         });
         ring.readiness.notify_locked();
@@ -1100,16 +1042,19 @@ impl UringSnapshot {
                 Ok(deadline) => deadline,
                 Err(e) => return Some(IoAttempt::Complete(Err(e))),
             };
-            let available = ring.load_queue(4).wrapping_sub(state.head);
-            if available > ring.entries {
-                return Some(IoAttempt::Complete(Err(Errno(22))));
-            }
-            let count = available.min(args[1] as u32);
-            let limit = (ring.entries as usize * 8).min(8192);
+            let count =
+                match ring
+                    .layout
+                    .submissions(ring.as_ref(), state.queue.head, args[1] as u32)
+                {
+                    Ok(n) => n,
+                    Err(e) => return Some(IoAttempt::Complete(Err(e))),
+                };
+            let limit = ring.outstanding_limit();
             if state.pending.len()
                 + state.inflight
-                + state.overflow.len()
-                + state.tail.wrapping_sub(head) as usize
+                + state.queue.overflow.len()
+                + state.queue.tail.wrapping_sub(head) as usize
                 + count as usize
                 > limit
             {
@@ -1120,9 +1065,9 @@ impl UringSnapshot {
             let mut metadata = state.inflight_metadata
                 + state.pending.iter().map(Request::metadata).sum::<usize>();
             let mut previous = None;
-            let mut sequence = state.next;
+            let mut sequence = state.queue.next;
             for i in 0..count {
-                let Some(s) = ring.sqe(state.head.wrapping_add(i)) else {
+                let Some(s) = ring.sqe(state.queue.head.wrapping_add(i)) else {
                     prepared.push(None);
                     previous = None;
                     continue;
@@ -1165,7 +1110,9 @@ impl UringSnapshot {
                 }
                 r.resources = accepted_resources.clone();
                 metadata += r.metadata();
-                if metadata > 1024 * 1024 {
+                // Reserve room for at least one full SQ of ordinary
+                // requests even on queues larger than the old 4096 limit.
+                if metadata > (1024 * 1024).max(ring.entries as usize * 1024) {
                     rejected_requests.push(r);
                     break;
                 }
@@ -1223,20 +1170,19 @@ impl UringSnapshot {
             }
             let submitted = prepared.len() as u32;
             for request in prepared {
-                state.head = state.head.wrapping_add(1);
+                state.queue.head = state.queue.head.wrapping_add(1);
                 if let Some(r) = request {
-                    state.next = r.sequence;
+                    state.queue.next = r.sequence;
                     let mut r = r;
                     if r.source.is_none() {
                         self.actor().bind_source(&mut r);
                     }
                     state.insert(r);
                 } else {
-                    state.dropped = state.dropped.wrapping_add(1);
+                    state.queue.dropped = state.queue.dropped.wrapping_add(1);
                 }
             }
-            ring.store_queue(0, state.head);
-            ring.store_queue(20, state.dropped);
+            ring.publish_head(&state);
             state.waits.insert(pid, (submitted, deadline));
         }
         drop(state);
@@ -1249,7 +1195,7 @@ impl UringSnapshot {
         {
             self.actor().track(&ring, self.owner, pid);
         }
-        let tail = state.tail;
+        let tail = state.queue.tail;
         let count = match ring.flush(&mut state) {
             Ok(count) => count,
             Err(error) => {
@@ -1259,9 +1205,9 @@ impl UringSnapshot {
         };
         let completion_event = ring.completion_event(&state, count);
         let (submitted, mut deadline) = state.waits.get(&pid).copied().unwrap_or((0, None));
-        let count = state.tail.wrapping_sub(ring.load_queue(64));
+        let count = state.queue.tail.wrapping_sub(ring.load_queue(64));
         let completed = if let Some(control) = &control {
-            match control.poll(count, minimum, state.timeout_completions) {
+            match control.poll(count, minimum, state.queue.timeout_completions) {
                 enter::Decision::Ready(result) => Some(result.map(|()| submitted as u64)),
                 enter::Decision::Pending(next) => {
                     deadline = next;
@@ -1283,7 +1229,7 @@ impl UringSnapshot {
         if completed.is_some() {
             state.waits.remove(&pid);
         }
-        let changed = tail != state.tail;
+        let changed = tail != state.queue.tail;
         drop(state);
         if changed {
             ring.notify_completion(completion_event);
@@ -1366,7 +1312,7 @@ impl UringSnapshot {
         }
         let deferred = self.progress(&wait.ring, memory, wait.task);
         let mut state = wait.ring.state.lock().unwrap();
-        let tail = state.tail;
+        let tail = state.queue.tail;
         let count = match wait.ring.flush(&mut state) {
             Ok(count) => count,
             Err(error) => {
@@ -1375,16 +1321,16 @@ impl UringSnapshot {
             }
         };
         let completion_event = wait.ring.completion_event(&state, count);
-        let changed = tail != state.tail;
+        let changed = tail != state.queue.tail;
         let (submitted, mut deadline) = state
             .waits
             .get(&wait.task)
             .copied()
             .unwrap_or((0, pending.deadline));
         let minimum = (pending.args[2] as u32).min(wait.ring.cq_entries);
-        let count = state.tail.wrapping_sub(wait.ring.load_queue(64));
+        let count = state.queue.tail.wrapping_sub(wait.ring.load_queue(64));
         let completed = if let Some(control) = wait.control.get() {
-            match control.poll(count, minimum, state.timeout_completions) {
+            match control.poll(count, minimum, state.queue.timeout_completions) {
                 enter::Decision::Ready(result) => Some(result.map(|()| submitted as u64)),
                 enter::Decision::Pending(next) => {
                     deadline = next;
@@ -1444,7 +1390,7 @@ impl UringEnter {
         submitted: u32,
         deadline: Option<Instant>,
     ) -> Self {
-        let timeouts = ring.state.lock().unwrap().timeout_completions;
+        let timeouts = ring.state.lock().unwrap().queue.timeout_completions;
         Self {
             original: EnterControl::retained(ring, task, args, submitted, deadline, timeouts),
         }
@@ -1489,7 +1435,7 @@ impl PendingIo {
                     self.args,
                     submitted,
                     deadline,
-                    state.timeout_completions,
+                    state.queue.timeout_completions,
                 )
             })
             .clone();
@@ -1796,8 +1742,8 @@ mod tests {
         let (l, mut m, fd, r) = setup(2);
         let t = target();
         let mut epoch = UringEpoch::default();
-        r.state.lock().unwrap().head = u32::MAX - 1;
-        r.state.lock().unwrap().tail = u32::MAX - 1;
+        r.state.lock().unwrap().queue.head = u32::MAX - 1;
+        r.state.lock().unwrap().queue.tail = u32::MAX - 1;
         m.write_array(0x10000, (u32::MAX - 1).to_le_bytes())
             .unwrap();
         m.write_array(0x10004, (u32::MAX - 1).to_le_bytes())
@@ -1825,8 +1771,8 @@ mod tests {
         ));
         assert_eq!(s.completed(), 4);
         assert!(epoch.finish().is_empty());
-        assert_eq!(r.state.lock().unwrap().head, 4);
-        assert_eq!(r.state.lock().unwrap().tail, 4);
+        assert_eq!(r.state.lock().unwrap().queue.head, 4);
+        assert_eq!(r.state.lock().unwrap().queue.tail, 4);
     }
     #[test]
     fn local_uring_mixed_batch_reports_unknown_opcode_without_owner_dispatch() {
@@ -1987,7 +1933,7 @@ mod tests {
         let mut data = (0..8).map(|_| cq(&mut m, &r).0).collect::<Vec<_>>();
         data.sort_unstable();
         assert_eq!(data, (0..8).collect::<Vec<_>>());
-        assert_eq!(r.state.lock().unwrap().head, 8);
+        assert_eq!(r.state.lock().unwrap().queue.head, 8);
     }
     #[test]
     fn local_uring_vectors_faults_and_eventfd_count_actual_cq_publication() {

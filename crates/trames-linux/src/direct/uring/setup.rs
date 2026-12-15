@@ -33,11 +33,11 @@ impl Setup {
             if let Some(fault) = reader.fault() {
                 return Err(fault);
             }
-            let (entries, cq_entries, bytes) = match parameters {
+            let (layout, bytes) = match parameters {
                 Ok(value) => value,
                 Err(error) => return Ok(Err(error)),
             };
-            self.ring = Some(match self.paths.begin_uring(entries, cq_entries) {
+            self.ring = Some(match self.paths.begin_uring(layout) {
                 Ok(value) => value,
                 Err(error) => return Ok(Err(error)),
             });

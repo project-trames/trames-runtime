@@ -3,14 +3,11 @@
 //! in trames-linux; no guest FD or guest-selected path becomes a host FD/path.
 use super::*;
 use std::time::Instant;
+use trames_kernel_files::uring::RingMemory;
+pub use trames_kernel_files::uring::{
+    Layout as UringLayout, UringSqe, URING_MAX_ENTRIES, URING_OPS, URING_SQ_ARRAY,
+};
 use trames_memory::PAGE_SIZE;
-pub const URING_MAX_ENTRIES: u32 = 4096;
-pub const URING_SQ_ARRAY: usize = 128;
-pub const URING_CQES: usize = 128 + URING_MAX_ENTRIES as usize * 4;
-pub const URING_OPS: &[u8] = &[
-    0, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 26, 27, 28, 31, 32, 34,
-    45, 55, 56, 57,
-];
 #[derive(Clone)]
 pub struct RetainedFd(pub(super) Descriptor);
 impl RetainedFd {
@@ -264,55 +261,6 @@ impl UringFileView for UringFile {
     }
 }
 #[derive(Clone)]
-pub struct UringSqe(pub [u8; 64]);
-impl UringSqe {
-    pub fn opcode(&self) -> u8 {
-        self.0[0]
-    }
-    pub fn flags(&self) -> u8 {
-        self.0[1]
-    }
-    pub fn ioprio(&self) -> u16 {
-        u16::from_le_bytes(self.0[2..4].try_into().unwrap())
-    }
-    pub fn buffer_group(&self) -> u16 {
-        u16::from_le_bytes(self.0[40..42].try_into().unwrap())
-    }
-    pub fn multishot(&self) -> bool {
-        match self.opcode() {
-            6 => self.length() & 1 != 0,
-            11 => self.op_flags() & 64 != 0,
-            13 => self.ioprio() & 1 != 0,
-            27 => self.ioprio() & 2 != 0,
-            _ => false,
-        }
-    }
-    pub fn fd(&self) -> i32 {
-        self.u32(4) as i32
-    }
-    pub fn offset(&self) -> u64 {
-        self.u64(8)
-    }
-    pub fn address(&self) -> u64 {
-        self.u64(16)
-    }
-    pub fn length(&self) -> u32 {
-        self.u32(24)
-    }
-    pub fn op_flags(&self) -> u32 {
-        self.u32(28)
-    }
-    pub fn user_data(&self) -> u64 {
-        self.u64(32)
-    }
-    pub fn u32(&self, offset: usize) -> u32 {
-        u32::from_le_bytes(self.0[offset..offset + 4].try_into().unwrap())
-    }
-    pub fn u64(&self, offset: usize) -> u64 {
-        u64::from_le_bytes(self.0[offset..offset + 8].try_into().unwrap())
-    }
-}
-#[derive(Clone)]
 pub enum UringObject {
     Byte(DirectFd),
     Tcp(DirectTcpFd),
@@ -418,17 +366,21 @@ impl UringBufferGroup {
         }
     }
 }
-pub struct UringRunning {
-    pub owner: u64,
-    pub key: Option<usize>,
-    pub data: u64,
-    pub opcode: u8,
+pub use trames_kernel_files::uring::UringRunning;
+impl UringRequest {
+    pub fn entry(&self) -> trames_kernel_files::uring::Entry<'_> {
+        trames_kernel_files::uring::Entry {
+            sqe: &self.sqe,
+            sequence: self.sequence,
+            dependency: self.dependency,
+            timeout_target: self.timeout_target,
+            started: self.started,
+        }
+    }
 }
 #[derive(Default)]
 pub struct UringState {
-    pub active: std::collections::BTreeSet<u64>,
-    pub drains: std::collections::BTreeSet<u64>,
-    pub dependencies: BTreeMap<u64, usize>,
+    pub queue: trames_kernel_files::uring::Queue,
     pub inflight: usize,
     pub inflight_metadata: usize,
     pub waits: BTreeMap<u32, (u32, Option<Instant>)>,
@@ -437,19 +389,9 @@ pub struct UringState {
     pub busy_groups: std::collections::BTreeSet<u64>,
     pub contended_groups: std::collections::BTreeSet<u64>,
     pub running: BTreeMap<u64, UringRunning>,
-    pub shot_reservations: usize,
-    pub head: u32,
-    pub tail: u32,
-    pub dropped: u32,
-    pub next: u64,
-    pub completion_count: u64,
-    pub timeout_completions: u32,
     pub pending: VecDeque<UringRequest>,
-    pub completed: BTreeMap<u64, bool>,
-    pub overflow: VecDeque<(u64, i32, u32)>,
     pub provided: BTreeMap<u16, UringBufferGroup>,
     pub retired_groups: BTreeMap<u64, UringBufferGroup>,
-    pub multishot_cursor: u64,
     pub files: Option<Vec<Option<UringFile>>>,
     pub buffers: Option<Vec<Arc<trames_memory::PinnedBuffer>>>,
     pub eventfd: Option<UringFile>,
@@ -463,10 +405,7 @@ impl UringRetirement {
 }
 /// Unpublished original ring and FD reservation retained through page admission.
 pub struct UringPreparation {
-    entries: u32,
-    cq_entries: u32,
-    ring_bytes: u64,
-    sqe_bytes: u64,
+    layout: UringLayout,
     open: Option<OpenDescription>,
     reservation: Option<fd_table::ReservedFd>,
     pages: mapped::UringPages,
@@ -484,24 +423,18 @@ impl UringPreparation {
         }
         let pages = self.pages.bytes.clone();
         let ring = Arc::new(Uring {
-            entries: self.entries,
-            cq_entries: self.cq_entries,
-            ring_bytes: self.ring_bytes,
-            sqe_bytes: self.sqe_bytes,
+            layout: self.layout,
+            entries: self.layout.entries(),
+            cq_entries: self.layout.cq_entries(),
+            ring_bytes: self.layout.ring_bytes(),
+            sqe_bytes: self.layout.sqe_bytes(),
             pages,
             _file_pages: self.pages.pages.clone(),
             state: Default::default(),
             readiness: Arc::default(),
             ownership: self.ownership.clone(),
         });
-        for (offset, value) in [
-            (8, self.entries - 1),
-            (12, self.entries),
-            (72, self.cq_entries - 1),
-            (76, self.cq_entries),
-        ] {
-            ring.store_queue(offset, value);
-        }
+        self.layout.initialize(ring.as_ref());
         let mut open = self.open.take().expect("unpublished ring");
         let shared = Arc::get_mut(&mut open.shared).unwrap();
         shared.kind = FdKind::Anonymous;
@@ -521,6 +454,7 @@ impl UringPreparation {
     }
 }
 pub struct Uring {
+    pub layout: UringLayout,
     pub entries: u32,
     pub cq_entries: u32,
     pub ring_bytes: u64,
@@ -530,6 +464,20 @@ pub struct Uring {
     pub state: std::sync::Mutex<UringState>,
     pub readiness: Arc<Readiness>,
     pub(crate) ownership: std::sync::Weak<ipc::ownership::Ownership>,
+}
+impl RingMemory for Uring {
+    fn load_word(&self, offset: usize) -> u32 {
+        self.load_queue(offset)
+    }
+    fn store_word(&self, offset: usize, value: u32) {
+        self.store_queue(offset, value);
+    }
+    fn read_submission(&self, offset: usize) -> [u8; 64] {
+        self.read_queue(offset)
+    }
+    fn write_completion(&self, offset: usize, bytes: &[u8]) {
+        self.write_queue(offset, bytes);
+    }
 }
 impl Uring {
     pub fn bind_file(self: &Arc<Self>, file: &UringFile) -> Result<UringFile> {
@@ -601,78 +549,44 @@ impl Uring {
         self.readiness.notify_locked();
     }
     pub fn outstanding_limit(&self) -> usize {
-        (self.entries as usize * 8).min(8192)
+        // Keep room for a full CQ and at least one complete new SQ,
+        // even when CQSIZE exceeds the default completion ratio.
+        (self.entries as usize * 8).max(self.cq_entries as usize + self.entries as usize)
     }
     pub fn sq_tail(&self) -> u32 {
         self.load_queue(4)
     }
     pub fn cq_epoch(&self) -> [u64; 2] {
-        [self.state.lock().unwrap().tail as u64, 0]
+        [self.state.lock().unwrap().queue.tail as u64, 0]
     }
     pub fn eventfd_enabled(&self) -> bool {
         self.load_queue(84) & 1 == 0
     }
     pub fn cq_ready(&self) -> u32 {
-        self.state
-            .lock()
-            .unwrap()
-            .tail
-            .wrapping_sub(self.load_queue(64))
-            .min(self.cq_entries)
+        self.layout
+            .ready(self, self.state.lock().unwrap().queue.tail)
     }
     pub fn cq_head(&self, state: &UringState) -> Result<u32> {
-        let head = self.load_queue(64);
-        if state.tail.wrapping_sub(head) > self.cq_entries {
-            return Err(Errno(22));
-        }
-        Ok(head)
+        self.layout.cq_head(self, state.queue.tail)
     }
     pub fn sqe(&self, head: u32) -> Option<UringSqe> {
-        let index = self.load_queue(URING_SQ_ARRAY + (head & (self.entries - 1)) as usize * 4);
-        if index >= self.entries {
-            return None;
-        }
-        Some(UringSqe(
-            self.read_queue(self.ring_bytes as usize + index as usize * 64),
-        ))
+        self.layout.sqe(self, head)
     }
     pub fn publish_head(&self, state: &UringState) {
-        self.store_queue(0, state.head);
-        self.store_queue(20, state.dropped);
+        self.layout
+            .publish(self, state.queue.head, state.queue.dropped);
     }
     pub fn flush(&self, state: &mut UringState) -> Result<u64> {
-        let head = self.cq_head(state)?;
-        let mut count = 0;
-        while state.tail.wrapping_sub(head) < self.cq_entries {
-            let Some((data, result, flags)) = state.overflow.pop_front() else {
-                break;
-            };
-            let offset = URING_CQES + (state.tail & (self.cq_entries - 1)) as usize * 16;
-            let mut bytes = [0; 16];
-            bytes[..8].copy_from_slice(&data.to_le_bytes());
-            bytes[8..12].copy_from_slice(&result.to_le_bytes());
-            bytes[12..16].copy_from_slice(&flags.to_le_bytes());
-            self.write_queue(offset, &bytes);
-            state.tail = state.tail.wrapping_add(1);
-            count += 1;
-        }
-        self.store_queue(68, state.tail);
-        self.store_queue(16, if state.overflow.is_empty() { 0 } else { 2 });
-        Ok(count)
+        state.queue.flush(self.layout, self)
     }
     pub fn mapping_offset(&self, offset: u64, len: u64, shared: bool) -> Result<u64> {
-        if !shared {
-            return Err(Errno(22));
-        }
-        match offset {
-            0 | 0x0800_0000 if len <= self.ring_bytes => Ok(0),
-            0x1000_0000 if len <= self.sqe_bytes => Ok(self.ring_bytes),
-            _ => Err(Errno(22)),
-        }
+        self.layout.mapping_offset(offset, len, shared)
     }
     fn backpressured(&self, state: &UringState) -> bool {
         self.cq_head(state).map_or(true, |head| {
-            state.pending.len() + state.overflow.len() + state.tail.wrapping_sub(head) as usize
+            state.pending.len()
+                + state.queue.overflow.len()
+                + state.queue.tail.wrapping_sub(head) as usize
                 >= self.outstanding_limit()
         })
     }
@@ -785,15 +699,14 @@ impl Vfs {
             .collect()
     }
     pub fn uring_create(&mut self, entries: u32, cq_entries: u32) -> Result<(u32, Arc<Uring>)> {
-        self.uring_create_with_output(entries, cq_entries, || Ok(()))
+        self.uring_create_with_output(UringLayout::new(entries, cq_entries)?, || Ok(()))
     }
     pub fn uring_create_with_output(
         &mut self,
-        entries: u32,
-        cq_entries: u32,
+        layout: UringLayout,
         output: impl FnOnce() -> Result<()>,
     ) -> Result<(u32, Arc<Uring>)> {
-        let (prepared, ring) = self.prepare_uring(entries, cq_entries)?;
+        let (prepared, ring) = self.prepare_uring_layout(layout)?;
         output()?;
         let PreparedDescriptor {
             reservation,
@@ -803,18 +716,11 @@ impl Vfs {
         Ok((fd, ring))
     }
     pub fn begin_uring(&mut self, entries: u32, cq_entries: u32) -> Result<UringPreparation> {
-        if entries == 0
-            || entries > URING_MAX_ENTRIES
-            || !entries.is_power_of_two()
-            || cq_entries < entries
-            || cq_entries > URING_MAX_ENTRIES * 2
-            || !cq_entries.is_power_of_two()
-        {
-            return Err(Errno(22));
-        }
-        let page = PAGE_SIZE;
-        let ring_bytes = (URING_CQES as u64 + cq_entries as u64 * 16).div_ceil(page) * page;
-        let sqe_bytes = (entries as u64 * 64).div_ceil(page) * page;
+        self.begin_uring_layout(UringLayout::new(entries, cq_entries)?)
+    }
+    pub fn begin_uring_layout(&mut self, layout: UringLayout) -> Result<UringPreparation> {
+        let ring_bytes = layout.ring_bytes();
+        let sqe_bytes = layout.sqe_bytes();
         let files = self
             .query
             .as_ref()
@@ -829,10 +735,7 @@ impl Vfs {
             .map_err(storage::host_errno)?;
         let pages = mapped::uring_pages(open.node.as_ref().unwrap(), ring_bytes + sqe_bytes)?;
         Ok(UringPreparation {
-            entries,
-            cq_entries,
-            ring_bytes,
-            sqe_bytes,
+            layout,
             open: Some(open),
             resources: CgroupResourceContext::capture(),
             reservation: Some(reservation),
@@ -845,7 +748,13 @@ impl Vfs {
         entries: u32,
         cq_entries: u32,
     ) -> Result<(PreparedDescriptor, Arc<Uring>)> {
-        let mut work = self.begin_uring(entries, cq_entries)?;
+        self.prepare_uring_layout(UringLayout::new(entries, cq_entries)?)
+    }
+    fn prepare_uring_layout(
+        &mut self,
+        layout: UringLayout,
+    ) -> Result<(PreparedDescriptor, Arc<Uring>)> {
+        let mut work = self.begin_uring_layout(layout)?;
         // Synchronous embedding callers wait outside VFS/node/layout custody.
         let mut wait = host_sync::Wait::default();
         loop {
@@ -1003,13 +912,10 @@ impl DirectPoll for Uring {
     }
     fn poll(&self, events: u16) -> (u16, [u64; 2]) {
         let state = self.state.lock().unwrap();
-        let ready = state
-            .tail
-            .wrapping_sub(self.load_queue(64))
-            .min(self.cq_entries);
+        let ready = self.layout.ready(self, state.queue.tail);
         (
             if ready != 0 { events & 1 } else { 0 },
-            [state.tail as u64, 0],
+            [state.queue.tail as u64, 0],
         )
     }
     fn subscribe(&self, signal: &Arc<IoSignal>) -> IoSubscription {
@@ -1155,7 +1061,9 @@ mod preparation_resource_tests {
             let resource: Arc<dyn CgroupReclaim> = held.clone();
             let allocation = CgroupPageCharge::new(CgroupMemoryKind::Anonymous).unwrap();
             allocation.register_reclaimer(&resource);
-            let mut work = v.begin_uring(4, 8).unwrap();
+            // The compact 4-entry ring now fits in two pages total. A
+            // 128-entry ring requires two CQ pages and two SQE pages.
+            let mut work = v.begin_uring(128, 256).unwrap();
             let slot = work.reservation.as_ref().unwrap().number();
             assert!(work.progress().unwrap().is_none());
             assert_eq!(work.pages.bytes.len(), 2);
@@ -1176,7 +1084,7 @@ mod preparation_resource_tests {
                 assert!(Arc::ptr_eq(&original, &ring.pages[0]));
                 assert_eq!(prepared.publish().unwrap(), slot);
                 assert_eq!(other.current(), 0);
-                assert_eq!(ring.entries, 4);
+                assert_eq!(ring.entries, 128);
                 v.close(slot).unwrap();
                 drop((work, ring, original));
             }

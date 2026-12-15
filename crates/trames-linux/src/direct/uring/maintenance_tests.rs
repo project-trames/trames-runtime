@@ -73,7 +73,7 @@ fn enter_header_fault_keeps_its_original_ring_and_accepted_parameter_prefix() {
     else {
         panic!("GETEVENTS descriptor waits after accepting the original SQE")
     };
-    assert_eq!(ring.state.lock().unwrap().head, 1);
+    assert_eq!(ring.state.lock().unwrap().queue.head, 1);
     linux.vfs.close(ring_fd).unwrap();
     assert_eq!(linux.vfs.eventfd(7, 0).unwrap(), ring_fd);
     memory.write_array(0x2ff0, 123u64.to_le_bytes()).unwrap();
@@ -83,7 +83,7 @@ fn enter_header_fault_keeps_its_original_ring_and_accepted_parameter_prefix() {
     assert_eq!(ready(&direct, attempt, &mut memory), Ok(1));
     assert_eq!(cq(&mut memory, &ring), (101, 0));
     assert_eq!(
-        ring.state.lock().unwrap().head,
+        ring.state.lock().unwrap().queue.head,
         1,
         "resuming the descriptor must not submit the later SQE"
     );

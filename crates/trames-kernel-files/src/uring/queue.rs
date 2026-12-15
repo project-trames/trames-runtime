@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Per-ring request ordering. The embedding owns pending, executing and
+//! retired resources. Only logical request identities enter these sets.
+use super::*;
+use alloc::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy)]
+pub struct Entry<'a> {
+    pub sqe: &'a UringSqe,
+    pub sequence: u64,
+    pub dependency: Option<(u64, bool)>,
+    pub timeout_target: Option<u64>,
+    pub started: bool,
+}
+
+#[derive(Default)]
+pub struct Queue {
+    pub head: u32,
+    pub tail: u32,
+    pub dropped: u32,
+    pub next: u64,
+    pub active: BTreeSet<u64>,
+    drains: BTreeSet<u64>,
+    pub dependencies: BTreeMap<u64, usize>,
+    pub completed: BTreeMap<u64, bool>,
+    pub shot_reservations: usize,
+    pub multishot_cursor: u64,
+    pub completion_count: u64,
+    pub timeout_completions: u32,
+    pub overflow: VecDeque<(u64, i32, u32)>,
+}
+
+impl Queue {
+    /// A retry or subsequent shot must not add another predecessor pin.
+    pub fn insert(&mut self, r: Entry<'_>) {
+        if !self.active.insert(r.sequence) {
+            return;
+        }
+        if r.sqe.flags() & 2 != 0 {
+            self.drains.insert(r.sequence);
+        }
+        if let Some((parent, _)) = r.dependency {
+            *self.dependencies.entry(parent).or_default() += 1;
+        }
+    }
+
+    pub fn eligible(&self, r: Entry<'_>) -> bool {
+        let linked = r.sqe.opcode() == 15;
+        // A link timeout alone may bypass its own predecessor. Only
+        // the first two keys can influence either test.
+        let earlier = |set: &BTreeSet<u64>| {
+            set.iter()
+                .copied()
+                .find(|&id| !linked || r.timeout_target != Some(id))
+                .is_some_and(|id| id < r.sequence)
+        };
+        !earlier(&self.drains)
+            && !(r.sqe.flags() & 2 != 0 && earlier(&self.active))
+            && (linked
+                || r.dependency
+                    .is_none_or(|(id, _)| self.completed.contains_key(&id)))
+    }
+
+    pub fn cancelled_link(&self, r: Entry<'_>) -> bool {
+        r.sqe.opcode() != 15
+            && r.dependency
+                .is_some_and(|(id, hard)| !hard && self.completed.get(&id) == Some(&false))
+    }
+
+    /// Terminal completion retires one sequence. Intermediate completions
+    /// advance the CQ and timeout observers but retain all dependencies.
+    pub fn post(&mut self, r: Entry<'_>, result: Result<i32>, flags: u32, terminal: Option<bool>) {
+        if let Some(success) = terminal {
+            self.active.remove(&r.sequence);
+            self.drains.remove(&r.sequence);
+            if self.dependencies.contains_key(&r.sequence) {
+                self.completed.insert(r.sequence, success);
+            }
+            if let Some((parent, _)) = r.dependency {
+                if let Some(count) = self.dependencies.get_mut(&parent) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.dependencies.remove(&parent);
+                        self.completed.remove(&parent);
+                    }
+                }
+            }
+        }
+        if !matches!(r.sqe.opcode(), 11 | 15) {
+            self.completion_count = self.completion_count.saturating_add(1);
+        }
+        if r.sqe.opcode() == 11 && r.started {
+            self.timeout_completions = self.timeout_completions.wrapping_add(1);
+        }
+        self.overflow.push_back((
+            r.sqe.user_data(),
+            result.unwrap_or_else(|e| -(e.0 as i32)),
+            flags,
+        ));
+    }
+
+    pub fn flush(&mut self, layout: Layout, memory: &impl RingMemory) -> Result<u64> {
+        layout.flush(memory, &mut self.tail, &mut self.overflow)
+    }
+}
+
+impl UringSqe {
+    pub fn successful(&self, result: Result<i32>, requested: u64) -> bool {
+        result.is_ok_and(|n| {
+            !matches!(self.opcode(), 1 | 2 | 4 | 5 | 22 | 23 | 26 | 27) || n as u64 == requested
+        })
+    }
+
+    pub fn more(&self, value: i32, shots: u64, datagram: impl FnOnce() -> bool) -> bool {
+        self.multishot()
+            && match self.opcode() {
+                6 | 13 => value >= 0,
+                27 => value > 0 || value == 0 && datagram(),
+                11 => matches!(value, 0 | -62) && (self.offset() == 0 || shots < self.offset()),
+                _ => false,
+            }
+    }
+}
+
+pub struct UringRunning {
+    pub owner: u64,
+    pub key: Option<usize>,
+    pub data: u64,
+    pub opcode: u8,
+}
+
+/// A cancellation uses the retained description identity, never the
+/// file now occupying a reused descriptor. Match executing requests with
+/// the same predicate as pending requests to distinguish EALREADY/ENOENT.
+pub struct Cancel {
+    source: UringRunning,
+    flags: u32,
+}
+impl Cancel {
+    pub fn decode(s: &UringSqe, owner: u64, key: Option<usize>) -> Result<Self> {
+        let flags = s.op_flags();
+        match s.opcode() {
+            7 | 12 if flags == 0 => (),
+            14 if flags & !15 == 0 && (flags & 8 == 0 || flags & 2 != 0) && flags & 6 != 6 => (),
+            _ => return Err(Errno(22)),
+        }
+        Ok(Self {
+            source: UringRunning {
+                owner,
+                key,
+                data: s.address(),
+                opcode: s.opcode(),
+            },
+            flags,
+        })
+    }
+    pub fn all(&self) -> bool {
+        self.flags & 5 != 0
+    }
+    pub fn matches(&self, target: &UringRunning) -> bool {
+        let s = &self.source;
+        target.owner == s.owner
+            && (if self.flags & 4 != 0 {
+                true
+            } else if self.flags & 2 != 0 {
+                target.key.is_some() && target.key == s.key
+            } else {
+                target.data == s.data
+            })
+            && matches!((s.opcode, target.opcode), (14, _) | (7, 6) | (12, 11))
+    }
+}

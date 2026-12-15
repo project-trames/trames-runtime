@@ -95,7 +95,7 @@ fn failed_native_backend_keeps_accepted_request_until_source_completion_or_cance
         assert!(!background.active());
         assert!(background.progress(&mut m).unwrap());
         assert!(ring.state.lock().unwrap().pending.is_empty());
-        assert_eq!(ring.state.lock().unwrap().tail, 1);
+        assert_eq!(ring.state.lock().unwrap().queue.tail, 1);
     }
 }
 fn mark_unused(sources: &mut WaitSources) {
@@ -370,13 +370,19 @@ fn cq_aliases_do_not_multiply_a_rings_progress_budget() {
         Some(IoAttempt::Complete(Ok(1)))
     ));
     let direct = &s.rings[&fd];
-    let before_tail = direct.state.lock().unwrap().tail;
+    let before_tail = direct.state.lock().unwrap().queue.tail;
     assert!(s.poll_pump(
         &vec![direct.clone() as Arc<dyn trames_vfs::DirectPoll>; 4],
         &mut m
     ));
     assert_eq!(
-        direct.state.lock().unwrap().tail.wrapping_sub(before_tail),
+        direct
+            .state
+            .lock()
+            .unwrap()
+            .queue
+            .tail
+            .wrapping_sub(before_tail),
         64
     );
 }

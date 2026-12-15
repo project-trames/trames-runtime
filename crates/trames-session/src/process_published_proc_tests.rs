@@ -125,11 +125,11 @@ fn published_global_metadata_and_registered_uring_complete_in_the_original_cohor
         assert_eq!(root.memory.read_array::<8>(0x1200).unwrap(), *b"Linux ve");
         assert_eq!(ring.cq_ready(), 1);
         assert_eq!(
-            ring.read_queue::<8>(trames_vfs::URING_CQES),
+            ring.read_queue::<8>(ring.layout.cqes()),
             77u64.to_le_bytes()
         );
         assert_eq!(
-            ring.read_queue::<4>(trames_vfs::URING_CQES + 8),
+            ring.read_queue::<4>(ring.layout.cqes() + 8),
             8u32.to_le_bytes()
         );
         assert_eq!(root.linux.vfs.read(file, 8).unwrap(), 99u64.to_le_bytes());

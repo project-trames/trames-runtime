@@ -45,18 +45,24 @@ impl Registration {
                 fault: RefCell::default(),
             };
             let mut cursor = 0;
-            let result = crate::uring::register(&self.ring, self.args, &mut imported, |fd| {
-                let result = if let Some((original, result)) = self.accepted.get(cursor) {
-                    debug_assert_eq!(*original, fd, "successful imported FD fragment");
-                    result.clone()
-                } else {
-                    let result = self.files.uring_file(fd);
-                    self.accepted.push((fd, result.clone()));
-                    result
-                };
-                cursor += 1;
-                Some(result)
-            });
+            let result = crate::uring::register(
+                &self.ring,
+                self.args,
+                self.files.descriptor_limit(),
+                &mut imported,
+                |fd| {
+                    let result = if let Some((original, result)) = self.accepted.get(cursor) {
+                        debug_assert_eq!(*original, fd, "successful imported FD fragment");
+                        result.clone()
+                    } else {
+                        let result = self.files.uring_file(fd);
+                        self.accepted.push((fd, result.clone()));
+                        result
+                    };
+                    cursor += 1;
+                    Some(result)
+                },
+            );
             let fault = imported.fault.borrow_mut().take();
             if let Some(fault) = fault {
                 let args = self.args;

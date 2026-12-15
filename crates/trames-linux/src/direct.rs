@@ -735,9 +735,9 @@ impl DirectSyscalls {
             }
             let paths = self.paths.as_ref()?;
             let result = (|| {
-                let (entries, cq_entries, output) = crate::uring::setup_parameters(a, memory)?;
+                let (layout, output) = crate::uring::setup_parameters(a, memory)?;
                 paths
-                    .uring_create_with_output(entries, cq_entries, || {
+                    .uring_create_with_output(layout, || {
                         memory.write(a[1], &output).map_err(|_| Errno(14))
                     })
                     .map(u64::from)

@@ -660,7 +660,7 @@ mod tests {
         assert_eq!(resumed.poll_identities(), [key]);
         {
             let mut state = ring.state.lock().unwrap();
-            state.overflow.push_back((1, 0, 0));
+            state.queue.overflow.push_back((1, 0, 0));
             ring.flush(&mut state).unwrap();
         }
         assert_eq!(poll.check(&mut m, None), Ok(1));

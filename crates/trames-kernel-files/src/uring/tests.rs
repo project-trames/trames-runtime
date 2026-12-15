@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::*;
+use alloc::{vec, vec::Vec};
+use core::cell::RefCell;
+
+fn setup(flags: u32, cq: u32, sq: u32) -> Result<(Layout, [u8; 120])> {
+    let mut p = [0; 120];
+    p[4..8].copy_from_slice(&cq.to_le_bytes());
+    p[8..12].copy_from_slice(&flags.to_le_bytes());
+    p[12..20].fill(7);
+    p[24..28].fill(9);
+    p[40..].fill(0xff);
+    let layout = Layout::setup(sq, &mut p)?;
+    Ok((layout, p))
+}
+
+#[test]
+fn linux_capacity_rounding_and_reserved_fields() {
+    for (sq, cq, flags, want) in [
+        (0, 0, CLAMP, None),
+        (1, 0, 0, Some((1, 2))),
+        (4097, 0, 0, Some((8192, 16384))),
+        (32768, 0, 0, Some((32768, 65536))),
+        (32769, 0, 0, None),
+        (u32::MAX, 0, CLAMP, Some((32768, 65536))),
+        (3, 3, CQSIZE, Some((4, 4))),
+        (4, 3, CQSIZE, Some((4, 4))),
+        (4, 2, CQSIZE, None),
+        (1, 0, CQSIZE | CLAMP, None),
+        (1, 65537, CQSIZE, None),
+        (1, u32::MAX, CQSIZE | CLAMP, Some((1, 65536))),
+        (1, 0, 1 << 31, None),
+    ] {
+        let got = setup(flags, cq, sq);
+        if let Some((entries, cq_entries)) = want {
+            let (l, p) = got.unwrap();
+            assert_eq!((l.entries(), l.cq_entries()), (entries, cq_entries));
+            assert_eq!(&p[12..20], &[7; 8]);
+            assert_eq!(&p[24..28], &[9; 4]);
+            assert_eq!(&p[68..80], &[0; 12]);
+            assert_eq!(&p[108..120], &[0; 12]);
+        } else {
+            assert_eq!(got, Err(Errno(22)));
+        }
+    }
+    for i in 28..40 {
+        let mut p = [0; 120];
+        p[i] = 1;
+        let original = p;
+        assert_eq!(Layout::setup(1, &mut p), Err(Errno(22)));
+        assert_eq!(p, original);
+    }
+    assert_eq!(file_count(0, 1024), Err(Errno(22)));
+    assert_eq!(file_count(1025, 1024), Err(Errno(24)));
+    assert_eq!(file_count(1 << 20, 1 << 20), Ok(()));
+    assert_eq!(file_count((1 << 20) + 1, u32::MAX), Err(Errno(24)));
+}
+
+struct Pages(RefCell<Vec<u8>>);
+impl RingMemory for Pages {
+    fn load_word(&self, i: usize) -> u32 {
+        u32::from_le_bytes(self.0.borrow()[i..i + 4].try_into().unwrap())
+    }
+    fn store_word(&self, i: usize, v: u32) {
+        self.0.borrow_mut()[i..i + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn read_submission(&self, i: usize) -> [u8; 64] {
+        assert!(i.is_multiple_of(64));
+        self.0.borrow()[i..i + 64].try_into().unwrap()
+    }
+    fn write_completion(&self, i: usize, b: &[u8]) {
+        assert!(i.is_multiple_of(b.len()));
+        self.0.borrow_mut()[i..i + b.len()].copy_from_slice(b);
+    }
+}
+#[test]
+fn all_formats_preserve_wrapping_indices_and_flush_in_order() {
+    for flags in [0, SQE128, CQE32, SQE128 | CQE32] {
+        for flags in [flags, flags | NO_SQARRAY] {
+            let (l, p) = setup(flags | CQSIZE, 2, 2).unwrap();
+            let size = l.ring_bytes() + l.sqe_bytes();
+            assert_eq!(size, 8192);
+            let mem = Pages(RefCell::new(vec![0; size as usize]));
+            l.initialize(&mem);
+            assert_eq!(mem.load_word(8), 1);
+            assert_eq!(mem.load_word(76), 2);
+            mem.store_word(4, 1);
+            assert_eq!(l.submissions(&mem, u32::MAX, 3), Ok(2));
+            assert_eq!(l.submissions(&mem, u32::MAX - 1, 3), Err(Errno(22)));
+            let array = u32::from_le_bytes(p[64..68].try_into().unwrap());
+            assert_eq!(array == 0, flags & NO_SQARRAY != 0);
+            if array != 0 {
+                mem.store_word(array as usize + 4, 2);
+                assert!(l.sqe(&mem, u32::MAX).is_none());
+                mem.store_word(array as usize + 4, 1);
+            }
+            mem.store_word(4096 + l.sqe_size() + 32, 42);
+            assert_eq!(l.sqe(&mem, u32::MAX).unwrap().user_data(), 42);
+            l.publish(&mem, 1, 3);
+            assert_eq!((mem.load_word(0), mem.load_word(20)), (1, 3));
+            let mut q = Queue::default();
+            q.tail = u32::MAX;
+            q.overflow.extend([(1, -9, 2), (2, 6, 0), (3, 4, 0)]);
+            mem.store_word(64, u32::MAX);
+            let first = l.cqes() + l.cqe_size();
+            mem.0.borrow_mut()[first..first + l.cqe_size()].fill(0xff);
+            assert_eq!(q.flush(l, &mem), Ok(2));
+            assert_eq!((mem.load_word(16), mem.load_word(68)), (2, 1));
+            assert_eq!(
+                (mem.load_word(first), mem.load_word(first + 8) as i32),
+                (1, -9)
+            );
+            assert!(mem.0.borrow()[first + 16..first + l.cqe_size()]
+                .iter()
+                .all(|&b| b == 0));
+            mem.store_word(64, 2);
+            assert_eq!(q.flush(l, &mem), Err(Errno(22)));
+            assert_eq!(q.overflow.len(), 1);
+            mem.store_word(64, 0);
+            assert_eq!(q.flush(l, &mem), Ok(1));
+            assert_eq!(
+                (mem.load_word(16), mem.load_word(68), mem.load_word(first)),
+                (0, 2, 3)
+            );
+            assert_eq!(l.mapping_offset(0x08000000, 4096, true), Ok(0));
+            assert_eq!(l.mapping_offset(0x10000000, 4096, true), Ok(4096));
+            assert_eq!(l.mapping_offset(0, 4097, true), Err(Errno(22)));
+            assert_eq!(l.mapping_offset(0, 4096, false), Err(Errno(22)));
+        }
+    }
+}
+
+#[test]
+fn drain_dependencies_cancel_once_and_keep_multishot_parent_live() {
+    let mut q = Queue::default();
+    let mut poll = UringSqe([0; 64]);
+    poll.0[0] = 6;
+    poll.0[24] = 1;
+    let mut drain = UringSqe([0; 64]);
+    drain.0[1] = 2;
+    let first = Entry {
+        sequence: 1,
+        sqe: &poll,
+        dependency: None,
+        timeout_target: None,
+        started: true,
+    };
+    let second = Entry {
+        sequence: 2,
+        sqe: &drain,
+        dependency: Some((1, false)),
+        ..first
+    };
+    let third = Entry {
+        sequence: 3,
+        ..first
+    };
+    for request in [first, second, second, third] {
+        q.insert(request);
+    }
+    assert_eq!(q.dependencies[&1], 1);
+    q.post(first, Ok(1), 2, None);
+    assert!(!q.eligible(second) && !q.eligible(third));
+    q.post(first, Err(Errno(125)), 0, Some(false));
+    assert!(q.eligible(second) && q.cancelled_link(second));
+    assert!(!q.cancelled_link(Entry {
+        dependency: Some((1, true)),
+        ..second
+    }));
+    q.post(second, Err(Errno(125)), 0, Some(false));
+    assert!(q.eligible(third) && q.dependencies.is_empty() && q.completed.is_empty());
+    q.post(third, Ok(1), 0, Some(true));
+    assert_eq!(q.completion_count, 4);
+    assert!(q.active.is_empty());
+}
+
+#[test]
+fn probe_only_reports_supported_ops_and_requires_zeroed_input() {
+    for count in [0, 1, 32, 58, 256, u32::MAX] {
+        let mut p = vec![0; probe_size(count)];
+        p[10] = 1;
+        assert_eq!(probe(count, &mut p), Err(Errno(22)));
+        p[10] = 0;
+        probe(count, &mut p).unwrap();
+        assert_eq!(p[1] as u32, count.min(p[0] as u32 + 1));
+        for (i, op) in p[16..].chunks_exact(8).enumerate() {
+            assert_eq!(op[0], i as u8);
+            assert_eq!(op[2] == 1, URING_OPS.contains(&op[0]));
+        }
+    }
+}

@@ -143,7 +143,10 @@ fn partial_submission_skips_getevents_parameters_and_positive_count_wins_over_la
             ),
             expected
         );
-        assert_eq!(ring.state.lock().unwrap().head, u32::from(requested != 0));
+        assert_eq!(
+            ring.state.lock().unwrap().queue.head,
+            u32::from(requested != 0)
+        );
         assert_eq!(source.uring_completed(), 1);
     }
 }
@@ -453,7 +456,7 @@ fn bare_dispatch_defers_with_original_registers_and_exports_the_original_page_wa
         crate::SyscallOutcome::Deferred
     );
     assert_eq!(cpu, original);
-    assert_eq!(ring.state.lock().unwrap().head, 1);
+    assert_eq!(ring.state.lock().unwrap().queue.head, 1);
     let wait = linux
         .take_uring_wait(7)
         .expect("accepted page wait can be handed off without replay");
@@ -545,7 +548,7 @@ fn canceled_parameter_copy_invalidates_old_page_wait_without_submitting_later_sq
     add(&mut memory, &ring, sqe(0, 0, 102));
     page.finish();
     assert_eq!(result(source.resume(wait, &mut memory)), Err(Errno(4)));
-    assert_eq!(ring.state.lock().unwrap().head, 1);
+    assert_eq!(ring.state.lock().unwrap().queue.head, 1);
     assert_eq!(cq(&mut memory, &ring), (101, 0));
 }
 #[test]
@@ -596,5 +599,5 @@ fn a_new_sq_timeout_completion_releases_a_larger_cq_wait() {
     assert_eq!(result(source.resume(wait, &mut memory)), Ok(1));
     assert_eq!(cq(&mut memory, &ring), (5, 0));
     assert_eq!(cq(&mut memory, &ring), (4, -62));
-    assert_eq!(ring.state.lock().unwrap().timeout_completions, 1);
+    assert_eq!(ring.state.lock().unwrap().queue.timeout_completions, 1);
 }

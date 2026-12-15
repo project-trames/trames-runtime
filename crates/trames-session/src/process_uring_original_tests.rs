@@ -143,11 +143,11 @@ fn nested_uring_interest_mutation_and_completion_stay_in_one_live_execution_coho
             );
             assert_eq!(ring.cq_ready(), 1);
             assert_eq!(
-                ring.read_queue::<8>(trames_vfs::URING_CQES),
+                ring.read_queue::<8>(ring.layout.cqes()),
                 203u64.to_le_bytes()
             );
             assert_eq!(
-                ring.read_queue::<4>(trames_vfs::URING_CQES + 8),
+                ring.read_queue::<4>(ring.layout.cqes() + 8),
                 1u32.to_le_bytes()
             );
             assert_eq!(k.parallel_rounds, 1);
@@ -289,11 +289,11 @@ fn original_uring_body_keeps_accepted_resources_without_a_join_in_blocking_and_a
             assert_eq!(root.memory.read_array::<8>(0x1200).unwrap(), *b"Linux ve");
             assert_eq!(ring.cq_ready(), 1);
             assert_eq!(
-                ring.read_queue::<8>(trames_vfs::URING_CQES),
+                ring.read_queue::<8>(ring.layout.cqes()),
                 77u64.to_le_bytes()
             );
             assert_eq!(
-                ring.read_queue::<4>(trames_vfs::URING_CQES + 8),
+                ring.read_queue::<4>(ring.layout.cqes() + 8),
                 8u32.to_le_bytes()
             );
             assert_eq!(root.linux.vfs.read(file, 8).unwrap(), 99u64.to_le_bytes());

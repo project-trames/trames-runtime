@@ -2,7 +2,7 @@
 use super::*;
 use crate::uring::tests::{add, cq, setup, sqe};
 use trames_memory::{Memory, MemoryError, Permissions, PAGE_SIZE};
-use trames_vfs::{URING_CQES, URING_SQ_ARRAY};
+use trames_vfs::URING_SQ_ARRAY;
 struct Target;
 impl IoWake for Target {
     fn wake_io(&self, _: &Arc<IoSignal>) {}
@@ -244,10 +244,10 @@ fn foreign_capture_leaves_legacy_requests_unbound_until_the_original_submitter_a
     let entry = data(22, signal, 0x3000, 128, 123, 0);
     {
         let mut state = ring.state.lock().unwrap();
-        state.next += 1;
+        state.queue.next += 1;
         let request = crate::uring::import_request(
             UringSqe(entry),
-            state.next,
+            state.queue.next,
             &*state,
             &m,
             7,
@@ -1045,7 +1045,9 @@ fn add_view(m: &mut impl CpuMemory, r: &Uring, s: [u8; 64]) {
 fn cq_view(m: &mut impl CpuMemory, r: &Uring) -> (u64, i32) {
     let head = u32::from_le_bytes(m.read_array(0x10040).unwrap());
     let b = m
-        .read_array::<16>(0x10000 + URING_CQES as u64 + (head & (r.cq_entries - 1)) as u64 * 16)
+        .read_array::<16>(
+            0x10000 + r.layout.cqes() as u64 + (head & (r.cq_entries - 1)) as u64 * 16,
+        )
         .unwrap();
     m.write_array(0x10040, head.wrapping_add(1).to_le_bytes())
         .unwrap();
