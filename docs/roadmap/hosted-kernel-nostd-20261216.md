@@ -53,6 +53,8 @@
 
 [第 301 批](../validation/common-kernel-hosted-load-20261216.md)统一系统负载、运行时间和压力统计的整数计算。Guest 删除重复格式化，原 Session 和 VFS 按拓扑配置统计槽。调度器、CPU 亲和性以及原 Memory 对宿主同步和映射的依赖仍需处理。
 
+[第 302 批](../validation/common-kernel-hosted-memory-access-20261216.md)将原 Memory 的原始字节操作接入两个 Guest，删除各自的用户复制实现。ELF 和 Memory 裸目标不再拉入宿主库。原 Memory 的同步、就绪通知、对象访问与剩余类型问题仍需解决。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
