@@ -24,7 +24,7 @@ pub(crate) fn audit_frames() {
 }
 pub(super) use context::{invalidate, low_entry};
 mod pages;
-pub(crate) use pages::{bind_image, footprint, Maps};
+pub(crate) use pages::{bind_image, footprint, membarrier, Maps};
 mod sparse;
 pub(crate) use sparse::{page_table_kb, prepare_stack, STACK_TOP, STREAMS};
 // Initial threads-max policy budgets one eighth of the frame grants

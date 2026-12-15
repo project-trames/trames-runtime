@@ -47,6 +47,62 @@ fn linux_registration_and_domain_selection() {
 }
 
 #[test]
+fn single_cpu_registration_matrix_and_fork_snapshot() {
+    for mask in 0..16 {
+        let mm = SingleCpu::default();
+        let calls = core::cell::Cell::new(0);
+        let call =
+            |cmd, flags, cpu| mm.call([cmd, flags, cpu, 0, 0, 0], || calls.set(calls.get() + 1));
+        assert_eq!(call(0, 0, 0), Ok(1023));
+        let mut reported = 0;
+        for (bit, reg) in [4, 16, 64, 256].into_iter().enumerate() {
+            if mask & (1 << bit) != 0 {
+                assert_eq!(call(reg, 0, 0), Ok(0));
+                assert_eq!(call(reg, 0, 0), Ok(0));
+                reported |= reg;
+            }
+        }
+        if mask & 12 != 0 {
+            reported |= 16
+        }
+        assert_eq!(call(512, 0, 0), Ok(reported));
+        for (cmd, bit) in [(8, 2), (32, 4), (128, 8)] {
+            let expected = if mask & bit == 0 { Err(1) } else { Ok(0) };
+            assert_eq!(call(cmd, 0, u64::MAX), expected);
+            assert_eq!(call(cmd, 1, 0), if cmd == 128 { expected } else { Err(22) });
+        }
+        assert_eq!(calls.get(), usize::from(mask & 4 != 0));
+        let child = mm.fork();
+        for reg in [4, 16, 64, 256] {
+            assert_eq!(child.call([reg, 0, 0, 0, 0, 0], || panic!()), Ok(0));
+        }
+        assert_eq!(call(512, 0, 0), Ok(reported));
+        assert_eq!(child.call([512, 0, 0, 0, 0, 0], || panic!()), Ok(340));
+    }
+}
+
+#[test]
+fn single_cpu_command_and_cpu_arguments_are_linux_ints() {
+    let mm = SingleCpu::default();
+    let call = |cmd, flags, cpu| mm.call([cmd, flags, cpu, 0, 0, 0], || panic!());
+    for cmd in [0, 1, 2, 3, 4, 8, 16, 32, 64, 128, 256, 512, 1024, u64::MAX] {
+        assert_eq!(call(cmd, 2, 0), Err(22));
+    }
+    for cmd in [3, 5, 96, 384, 1024, u64::MAX] {
+        assert_eq!(call(cmd, 0, 0), Err(22));
+    }
+    assert_eq!(call(512, 0, 0), Ok(0));
+    assert_eq!(call(128, 1, 77), Err(1));
+    assert_eq!(call(256 + (1 << 32), 1 << 32, 5), Ok(0));
+    for cpu in [0, 1, 17, 0x7fffffff, 0x80000000, u64::MAX] {
+        assert_eq!(call(128, 1, cpu), Ok(0));
+        assert_eq!(call(128, 0, cpu), Ok(0));
+    }
+    assert_eq!(call(512, 0, 0), Ok(272));
+    assert_eq!(call(8, 0, 0), Err(1));
+}
+
+#[test]
 fn seed_survives_early_departure_and_caller_is_excluded() {
     let request = Dispatch::<Queue>::begin();
     let pending = AtomicBool::new(false);

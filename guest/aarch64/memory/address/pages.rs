@@ -103,6 +103,7 @@ impl Touched {
 
 pub(super) struct Map {
     generation: u64,
+    barriers: trames_kernel::barrier::SingleCpu,
     image: Option<crate::files::ExecFiles>,
     mdwe: Mdwe,
     touched: Touched,
@@ -191,6 +192,7 @@ impl Map {
         SERIAL.store(generation.wrapping_add(1), Relaxed);
         self.generation = generation as u64;
         self.image = None;
+        self.barriers = Default::default();
         for range in self.touched.ranges() {
             self.mapped[range.clone()].fill(false);
             let pages = &mut self.pages[range.clone()];
@@ -306,6 +308,18 @@ pub(crate) fn release_files() {
     spaces::shutdown();
 }
 
+pub(crate) fn membarrier(args: [u64; 6]) -> Result<u64, u32> {
+    // with_map follows the translation owner, including a vfork borrower.
+    with_map(|m| {
+        m.barriers.call(args, || {
+            // SAFETY: the only executing CPU is here in EL1. Complete prior
+            // accesses and synchronize the local instruction stream before
+            // returning to EL0. The writer owns any required cache maintenance.
+            unsafe { asm!("dsb ish", "isb", options(nostack)) }
+        })
+    })
+}
+
 pub fn mdwe(a: [u64; 6]) -> Result<u64, u32> {
     with_map(|m| m.mdwe.control(a))
 }
@@ -331,6 +345,7 @@ pub(super) fn fork(id: usize) {
         assert_eq!(child.files, 0);
         child.clear(id);
         child.image = src.image.clone();
+        child.barriers = src.barriers.fork();
         child.mdwe = src.mdwe.inherited();
         child.touched = src.touched;
         child.heap = src.heap;

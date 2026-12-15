@@ -14,25 +14,106 @@ pub enum Action {
     Complete(u64),
     Fence(Scope),
 }
+const QUERY: u32 = 0;
+const GLOBAL: u32 = 1;
+const GLOBAL_EXPEDITED: u32 = 2;
 pub const REGISTER_GLOBAL: u32 = 4;
+const PRIVATE: u32 = 8;
 pub const REGISTER_PRIVATE: u32 = 16;
+const SYNC_CORE: u32 = 32;
+const REGISTER_SYNC_CORE: u32 = 64;
+const RSEQ: u32 = 128;
+const REGISTER_RSEQ: u32 = 256;
+const GET_REGISTRATIONS: u32 = 512;
+const FLAG_CPU: u32 = 1;
+const BASE: u32 =
+    GLOBAL | GLOBAL_EXPEDITED | REGISTER_GLOBAL | PRIVATE | REGISTER_PRIVATE | GET_REGISTRATIONS;
+const EXTENDED: u32 = SYNC_CORE | REGISTER_SYNC_CORE | RSEQ | REGISTER_RSEQ;
 
 pub fn prepare(registered: &AtomicU32, command: u64, flags: u64) -> Result<Action, u32> {
     if flags as u32 != 0 {
         return Err(22);
     }
     match command as u32 {
-        0 => Ok(Action::Complete(1 | 2 | 4 | 8 | 16 | 512)),
+        QUERY => Ok(Action::Complete(BASE.into())),
         command @ (REGISTER_GLOBAL | REGISTER_PRIVATE) => {
             registered.fetch_or(command, Ordering::Relaxed);
             Ok(Action::Complete(0))
         }
-        512 => Ok(Action::Complete(registered.load(Ordering::Relaxed).into())),
-        8 if registered.load(Ordering::Relaxed) & REGISTER_PRIVATE == 0 => Err(1),
-        8 => Ok(Action::Fence(Scope::Private)),
-        2 => Ok(Action::Fence(Scope::RegisteredGlobal)),
-        1 => Ok(Action::Fence(Scope::Global)),
+        GET_REGISTRATIONS => {
+            let mut bits = registered.load(Ordering::Relaxed);
+            // Linux reports the shared private state as well as its special
+            // registrations. That bit alone does not grant PRIVATE access.
+            if bits & (REGISTER_SYNC_CORE | REGISTER_RSEQ) != 0 {
+                bits |= REGISTER_PRIVATE;
+            }
+            Ok(Action::Complete(bits.into()))
+        }
+        PRIVATE if registered.load(Ordering::Relaxed) & REGISTER_PRIVATE == 0 => Err(1),
+        PRIVATE => Ok(Action::Fence(Scope::Private)),
+        GLOBAL_EXPEDITED => Ok(Action::Fence(Scope::RegisteredGlobal)),
+        GLOBAL => Ok(Action::Fence(Scope::Global)),
         _ => Err(22),
+    }
+}
+
+/// Registrations belong to the mm. Only for an executor with a single
+/// online CPU (CPU 0), rseq preemption on every handoff and a real
+/// architecture-specific local core synchronization operation.
+#[derive(Default)]
+pub struct SingleCpu {
+    registered: AtomicU32,
+}
+
+impl SingleCpu {
+    /// A private fork snapshots the ready flags. CLONE_VM keeps the same
+    /// object and a successful exec starts with the default empty state.
+    pub fn fork(&self) -> Self {
+        Self {
+            registered: AtomicU32::new(self.registered.load(Ordering::Relaxed)),
+        }
+    }
+
+    pub fn call(&self, args: [u64; 6], sync_core: impl FnOnce()) -> Result<u64, u32> {
+        let (command, flags, cpu) = (args[0] as u32, args[1] as u32, args[2] as i32);
+        if flags != 0 && !(command == RSEQ && flags == FLAG_CPU) {
+            return Err(22);
+        }
+        match command {
+            QUERY => Ok((BASE | EXTENDED).into()),
+            REGISTER_SYNC_CORE | REGISTER_RSEQ => {
+                self.registered.fetch_or(command, Ordering::Relaxed);
+                Ok(0)
+            }
+            SYNC_CORE | RSEQ => {
+                let required = if command == SYNC_CORE {
+                    REGISTER_SYNC_CORE
+                } else {
+                    REGISTER_RSEQ
+                };
+                if self.registered.load(Ordering::Relaxed) & required == 0 {
+                    return Err(1);
+                }
+                if command == SYNC_CORE {
+                    // Even the calling CPU participates in SYNC_CORE.
+                    sync_core();
+                } else if flags == 0 || cpu <= 0 {
+                    // Negative IDs target all CPUs. No peer can be executing
+                    // a critical section here. A switched-out peer already
+                    // has a pending rseq resume check. Do not abort the caller.
+                    joined();
+                }
+                // A targeted offline/nonexistent CPU is a successful no-op.
+                Ok(0)
+            }
+            _ => match prepare(&self.registered, args[0], args[1])? {
+                Action::Complete(value) => Ok(value),
+                Action::Fence(_) => {
+                    joined();
+                    Ok(0)
+                }
+            },
+        }
     }
 }
 

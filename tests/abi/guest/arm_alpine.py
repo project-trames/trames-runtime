@@ -98,7 +98,8 @@ def native(temp, binaries):
         print('native', name, code, result.stdout, flush=True)
 
 
-def bundle(image, volume, argv, stdin, environ=ENV, *, store_mount=None):
+def boot_header(image, length, argv, stdin, environ=ENV, *, store_mount=None):
+    """Build just the mutable launch prefix of an immutable archive."""
     ram = bytearray(image.read_bytes())
     if len(ram) != RAM:
         raise ValueError('expected ARM boot template')
@@ -113,18 +114,14 @@ def bundle(image, volume, argv, stdin, environ=ENV, *, store_mount=None):
     # without SA_RESTORER. mov x8, #139 followed by svc #0.
     struct.pack_into('<II', ram, 0x1d0000, 0xd2801168, 0xd4000001)
     struct.pack_into('<Q', ram, 0x4000 + 0x1d0 * 8, (1 << 53) | 0x1d07c3)
-    if len(volume) > MAX_VOLUME:
+    if not 0 <= length <= MAX_VOLUME:
         raise ValueError('archive exceeds the EL1 window')
-    block = 2 * MIB
-    capacity = max(10 * MIB, (len(volume) + block - 1) // block * block)
-    ram.extend(volume)
-    ram.extend(bytes(capacity - len(volume)))
     env = [f'{k}={v}' for k, v in environ.items()]
     strings = b''.join(s.encode() + b'\0' for s in argv + env)
     if len(strings) > 4096 or len(stdin) > 65536:
         raise ValueError('launch data too large')
     name = argv[0].encode()
-    struct.pack_into('<5Q', ram, 0x11f050, len(volume), len(argv), len(env), len(strings), len(name))
+    struct.pack_into('<5Q', ram, 0x11f050, length, len(argv), len(env), len(strings), len(name))
     struct.pack_into('<Q', ram, 0x11f090, len(stdin))
     if store_mount is not None:
         target = store_mount.encode()
@@ -134,6 +131,18 @@ def bundle(image, volume, argv, stdin, environ=ENV, *, store_mount=None):
         ram[0x11f100:0x11f100+len(target)] = target
     for start, data in [(0x120000, strings), (0x121000, name), (0x122000, stdin)]:
         ram[start:start+len(data)] = data
+    return ram
+
+
+def archive_capacity(length):
+    block = 2 * MIB
+    return max(10 * MIB, (length + block - 1) // block * block)
+
+
+def bundle(image, volume, argv, stdin, environ=ENV, *, store_mount=None):
+    ram = boot_header(image, len(volume), argv, stdin, environ, store_mount=store_mount)
+    ram.extend(volume)
+    ram.extend(bytes(archive_capacity(len(volume)) - len(volume)))
     return ram
 
 

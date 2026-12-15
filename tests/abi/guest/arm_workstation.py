@@ -10,11 +10,11 @@ import tarfile
 import tempfile
 import time
 
-from arm_alpine import run
+from arm_alpine import RAM, archive_capacity, boot_header, run
 from arm_browser import Marionette, archive, exercise, check_service
 from arm_code_acceptance import verify
 from arm_code_server import ENV, PREFIX
-from arm_code_service import arguments, bundle
+from arm_code_service import arguments
 from arm_firefox import volume
 from arm_forward import ENVIRONMENT, launch
 
@@ -29,17 +29,24 @@ SETUP = """const fs = require('node:fs');
            fs.writeFileSync('/tmp/work/note.txt', 'seed');"""
 
 
-def combined(args):
-    # Firefox's Debian tree already includes Node's glibc dependencies.
-    data = io.BytesIO(volume(args.firefox))
-    with tarfile.open(fileobj=data, mode='a', format=tarfile.USTAR_FORMAT) as dest:
-        dest.add(args.fonts / 'etc/fonts', './etc/fonts')
-        dest.add(args.firefox / 'usr/share/fontconfig', './usr/share/fontconfig')
-        with tarfile.open(fileobj=io.BytesIO(archive(args))) as src:
-            for entry in src:
-                if entry.name.startswith('./usr/bin/') or entry.name == './etc/config.yaml':
-                    dest.addfile(entry, src.extractfile(entry) if entry.isfile() else None)
-    return data.getvalue()
+def stage_archive(args, ram):
+    # Firefox's Debian tree includes Node's glibc dependencies. Keep the
+    # tar streams scoped here, even when TarInfo objects retain the archive.
+    with io.BytesIO(volume(args.firefox)) as data, io.BytesIO(archive(args)) as extra:
+        with tarfile.open(fileobj=data, mode='a', format=tarfile.USTAR_FORMAT) as dest:
+            dest.add(args.fonts / 'etc/fonts', './etc/fonts')
+            dest.add(args.firefox / 'usr/share/fontconfig', './usr/share/fontconfig')
+            with tarfile.open(fileobj=extra) as src:
+                for entry in src:
+                    if entry.name.startswith('./usr/bin/') or entry.name == './etc/config.yaml':
+                        dest.addfile(entry, src.extractfile(entry) if entry.isfile() else None)
+        # Write the immutable volume once. The three boots and all images
+        # only replace the launch prefix. Leave trailing padding sparse.
+        with ram.open('xb') as stream, data.getbuffer() as buffer:
+            stream.seek(RAM)
+            stream.write(buffer)
+            stream.truncate(RAM + archive_capacity(len(buffer)))
+            return len(buffer)
 
 
 class DiagnosticClient(Marionette):
@@ -57,18 +64,24 @@ class DiagnosticClient(Marionette):
                   round(time.monotonic() - start, 3), flush=True)
 
 
-def check(args, image, data, folder):
-    ram, disk = folder / 'boot.ram', folder / 'disk'
+def check(args, image, ram, length, folder):
+    disk = folder / 'disk'
+
+    def boot(argv, environ):
+        # The previous runner has exited and no mapping survives. Rewrite
+        # the full boot prefix, including the credential and stdin slots.
+        with ram.open('r+b') as stream:
+            stream.write(boot_header(image, length, argv, b'', environ))
+
     env = dict(ENV, HOME='/tmp', TMPDIR='/tmp', SHELL='/bin/dash')
     password = secrets.token_hex(18)
     argv = arguments('/' + PREFIX, '/tmp/editor.sock', '/etc/config.yaml')
     argv[argv.index('--auth') + 1] = 'password'
     argv[2:4] = ['--bind-addr', '127.0.0.1:8080']
     node = argv[0]
-    run(args.runner, ram, bundle(image, data, [node, '-e', SETUP], b'', env),
-        b'', 0x4d350000, (disk, str(CAPACITY)), expected_missing=(425,))
-    ram.write_bytes(bundle(image, data, ['/usr/bin/init', '/bin/dash', '-c', START, 'init', *argv],
-                           b'', dict(env, PASSWORD=password)))
+    boot([node, '-e', SETUP], env)
+    run(args.runner, ram, None, b'', 0x4d350000, (disk, str(CAPACITY)), expected_missing=(425,))
+    boot(['/usr/bin/init', '/bin/dash', '-c', START, 'init', *argv], dict(env, PASSWORD=password))
     start = time.monotonic()
 
     def visit(address):
@@ -106,7 +119,7 @@ def check(args, image, data, folder):
     """
     if failure is None:
         script += r"""assert.equal(read('result.txt'), '42\n');"""
-    ram.write_bytes(bundle(image, data, [node, '--no-warnings', '-e', script], b'', dict(env, CHECK_SESSION='1')))
+    boot([node, '--no-warnings', '-e', script], dict(env, CHECK_SESSION='1'))
     result = subprocess.run([args.runner, ram, '--store', disk, str(CAPACITY)], capture_output=True,
                             env=ENVIRONMENT, timeout=35, check=True)
     if b'CHILD_FAULT' in result.stdout or verify(result.stdout.decode(), 'check-persistence') != 95:
@@ -128,11 +141,13 @@ def main():
     args = parser.parse_args()
     if args.diagnostic:
         print('diagnostic only, 280 s browser deadline', flush=True)
-    data = combined(args)
-    for image in args.images:
-        print(image, 'archive', len(data), flush=True)
-        with tempfile.TemporaryDirectory() as tmp:
-            check(args, image, data, Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        ram = Path(tmp) / 'boot.ram'
+        length = stage_archive(args, ram)
+        for image in args.images:
+            print(image, 'archive', length, flush=True)
+            with tempfile.TemporaryDirectory(dir=tmp) as folder:
+                check(args, image, ram, length, Path(folder))
 
 
 if __name__ == '__main__':

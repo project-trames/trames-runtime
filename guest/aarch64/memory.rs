@@ -49,8 +49,8 @@ pub(crate) fn cold_buffer(at: u64, len: usize, write: bool) -> Option<FileFrame>
     address::missing(at, len as u64, access).map(|(_, source)| source)
 }
 pub(crate) use address::{
-    audit_frames, changed, release_files, reserve_space, retire_files, stack_room, Mapping, Source,
-    StagedPage,
+    audit_frames, changed, membarrier, release_files, reserve_space, retire_files, stack_room,
+    Mapping, Source, StagedPage,
 };
 pub(crate) use demand::{finish_fault, prepare, prepare_input, user_fault};
 

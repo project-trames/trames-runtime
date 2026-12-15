@@ -247,6 +247,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         96 => Ok(schedule::set_tid_address(args[0])),
         169 if exec::enabled() => time::timeofday(args[0], args[1]),
         278 if exec::enabled() => memory::entropy::get(args),
+        283 if exec::enabled() => memory::membarrier(args),
         293 if exec::enabled() => process::register(args),
         102 | 103 if exec::enabled() => interval::call(number, args),
         113 | 114 => time::get(number, args[0] as u32, args[1]),
