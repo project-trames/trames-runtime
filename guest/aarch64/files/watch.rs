@@ -6,7 +6,6 @@ use super::{
     wait::{Io, Progress, Source},
     *,
 };
-use crate::schedule::TaskMask;
 use crate::{schedule, time};
 use core::{cell::Cell, time::Duration};
 use trames_kernel::{
@@ -249,11 +248,11 @@ impl Files {
 }
 
 impl Io {
-    pub(super) fn watch(&mut self, root: &Root, bit: TaskMask) -> Progress {
+    pub(super) fn watch(&mut self, root: &Root, waiter: usize) -> Progress {
         let Object::Watch(w) = &self.open.object else {
             unreachable!()
         };
-        w.notify.remove(bit);
+        w.notify.remove(waiter);
         let Source::User(b) = &mut self.source else {
             return Progress::Ready(Err(22));
         };
@@ -327,7 +326,7 @@ impl Io {
         if matches!(w.kind, Kind::Signal(_)) {
             process::signalfd_wait(true)
         }
-        w.notify.add(bit);
+        w.notify.add(waiter);
         if let Some(at) = deadline {
             schedule::alarm(at, None)
         }

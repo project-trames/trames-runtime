@@ -17,7 +17,7 @@ pub(crate) fn mount_max() -> usize {
 }
 static FILE_MAX: AtomicU64 = AtomicU64::new(i64::MAX as u64);
 static FILES: AtomicU64 = AtomicU64::new(0);
-static THREADS: AtomicU32 = AtomicU32::new(crate::schedule::TASKS as u32);
+static THREADS: AtomicU32 = AtomicU32::new(crate::memory::DEFAULT_THREADS);
 static PID_MAX: AtomicU32 = AtomicU32::new(4194304);
 static DGRAM: AtomicU32 = AtomicU32::new(10);
 
@@ -26,6 +26,9 @@ pub(crate) fn nr_open() -> u32 {
 }
 pub(super) fn datagram_backlog() -> u32 {
     DGRAM.load(Relaxed)
+}
+pub(crate) fn threads_max() -> u64 {
+    u64::from(THREADS.load(Relaxed))
 }
 pub(crate) fn task_allowed(live: usize, last: u32) -> bool {
     live < THREADS.load(Relaxed) as usize && last + 1 < PID_MAX.load(Relaxed)
@@ -119,7 +122,7 @@ impl Setting {
             Self::MountMax => (1, u32::MAX as u64),
             Self::NrOpen => (MIN_NR_OPEN as u64, MAX_FDS as u64),
             Self::FileMax => (0, i64::MAX as u64),
-            Self::Threads => (1, crate::schedule::TASKS as u64),
+            Self::Threads => (1, (1 << 30) - 1),
             Self::PidMax => (301, 4194304),
             Self::Keys(_) => (1, i32::MAX as u64),
             Self::Datagram => (0, 1023),

@@ -30,6 +30,15 @@ pub(crate) fn select_bytes(count: u32) -> u64 {
     u64::from(count.min(cap).div_ceil(64)) * 8
 }
 
+pub(crate) fn prepare_slot(index: usize) -> Result<(), u32> {
+    let mut owner = FILES.0.borrow_mut();
+    let f = owner.as_mut().unwrap();
+    f.waiting.ensure(index, || None)?;
+    f.table.prepare(index)?;
+    f.fs.prepare(index)?;
+    f.locks.prepare(index)
+}
+
 pub fn check_fork() -> Result<(), u32> {
     let mut owner = FILES.0.borrow_mut();
     let files = owner.as_mut().unwrap();
@@ -205,7 +214,7 @@ struct Files {
     tty: Option<tty::Device>,
     controllers: alloc::collections::BTreeMap<u32, alloc::rc::Weak<pty::Pair>>,
     // Allocate the operation slots once, off the per-vCPU kernel stack.
-    waiting: alloc::boxed::Box<[Option<wait::Call>]>,
+    waiting: crate::schedule::Slots<Option<wait::Call>, 0>,
     next_pipe: u64,
     fifos: pipe::Fifos,
     unix: unix::Namespace,
@@ -245,7 +254,11 @@ pub fn mount(root: Root, terminal: Option<usize>, inputs: (usize, Option<usize>)
         streams: Default::default(),
         tty: terminal.map(tty::Device::new),
         controllers: Default::default(),
-        waiting: (0..crate::schedule::TASKS).map(|_| None).collect(),
+        waiting: {
+            let mut slots = crate::schedule::Slots::new([]);
+            slots.ensure(0, || None).unwrap();
+            slots
+        },
         next_pipe: 1,
         fifos: Default::default(),
         unix: Default::default(),

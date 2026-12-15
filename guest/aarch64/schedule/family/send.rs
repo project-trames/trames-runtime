@@ -11,7 +11,7 @@ use trames_kernel::signal::{
 // For all interruptible waits, remove the original registration first.
 pub(super) fn interrupt(key: Key) {
     let slot = key.slot;
-    let Some(number) = SLOTS[slot]
+    let Some(number) = owned(slot)
         .0
         .borrow()
         .saved
@@ -25,9 +25,9 @@ pub(super) fn interrupt(key: Key) {
     if run.queue.state[slot] != (key.tid, State::Sleeping) {
         return;
     }
-    if run.file_waiters & (1 << slot) != 0 {
+    if run.file_waiters[slot] {
         drop(owner);
-        wake_files(1 << slot);
+        wake_files([slot]);
         return;
     }
     let mut remaining = None;
@@ -61,7 +61,7 @@ pub(super) fn interrupt(key: Key) {
     run.kick();
     let due = run.next_alarm(0).map_or(0, |a| a.at);
     drop(owner);
-    SLOTS[slot].0.borrow_mut().remaining = remaining;
+    owned(slot).0.borrow_mut().remaining = remaining;
     irq::task_deadline(due);
     irq::competing();
 }
@@ -76,7 +76,7 @@ fn publish(f: &mut Family, key: Key, signal: Option<u8>) {
     if !child.record.publish(Some(status), false) {
         return;
     }
-    let uid = SLOTS[key.slot]
+    let uid = owned(key.slot)
         .0
         .borrow_mut()
         .state
@@ -85,7 +85,7 @@ fn publish(f: &mut Family, key: Key, signal: Option<u8>) {
         .sender()
         .0;
     child.uid = uid;
-    let (_, ready) = SLOTS[parent.slot]
+    let (_, ready) = owned(parent.slot)
         .0
         .borrow_mut()
         .state
@@ -119,9 +119,9 @@ fn deliver(f: &mut Family, key: Key, sig: u32, info: Info) -> Result<(), u32> {
         if sig == 18 {
             publish(f, key, None);
         }
-        groups::resume(SLOTS[key.slot].0.borrow().bank);
+        groups::resume(owned(key.slot).0.borrow().bank);
     }
-    let ready = SLOTS[key.slot]
+    let ready = owned(key.slot)
         .0
         .borrow_mut()
         .state
@@ -184,7 +184,7 @@ pub fn terminal_signal(session: u32, group: u32, number: u32) {
     if session == 1 && group == 1 {
         deliver(&mut f, recipient(1, number).unwrap(), number, info).unwrap();
     }
-    for i in 0..TASKS {
+    for i in 0..f.children.len() {
         let Some(c) = &f.children[i] else { continue };
         if c.session == session && c.record.group == group && !c.record.exited {
             if let Some(key) = recipient(c.record.id, number) {
@@ -270,10 +270,6 @@ fn route(scope: Scope, target: i32, sig: u32, user: Option<[u8; 48]>) -> Result<
     };
     let mut f = FAMILY.0.borrow_mut();
     let (group, session) = f.ids(caller.tgid).unwrap();
-    let live = smp::lock(&QUEUE)
-        .get_or_insert_with(Run::default)
-        .queue
-        .state;
     let mut result = Err(3);
     // Zombie records retain numeric identity and credentials, never a
     // live task slot. A successful existence test cannot signal a new owner.
@@ -301,11 +297,11 @@ fn route(scope: Scope, target: i32, sig: u32, user: Option<[u8; 48]>) -> Result<
     }
     // Select one recipient per process even if many workers share it.
     let mut visited = 0u32;
-    for (slot, (tid, state)) in live.into_iter().enumerate() {
+    for (slot, (tid, state)) in task_states() {
         if state == State::Empty {
             continue;
         }
-        let bank = SLOTS[slot].0.borrow().bank;
+        let bank = owned(slot).0.borrow().bank;
         let pid = pid(bank);
         let (pgid, sid) = f.ids(pid).unwrap();
         let key = if let Scope::Thread(owner) = scope {
@@ -338,7 +334,7 @@ fn route(scope: Scope, target: i32, sig: u32, user: Option<[u8; 48]>) -> Result<
         };
         if !cap
             && !(sig == 18 && session == sid)
-            && !SLOTS[key.slot]
+            && !owned(key.slot)
                 .0
                 .borrow_mut()
                 .state

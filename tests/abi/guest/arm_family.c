@@ -7,10 +7,14 @@
 #define signal(p,s) call(129,p,s,0)
 #define waitfor(p,st,opt) four(260,p,st,opt,0)
 #define NOTHREAD 0x20000000
-static char stack[128][16384] __attribute__((aligned(16)));
-static int joined[128], gate, pipes[2], ready, events;
+#ifndef WORKERS
+#define WORKERS 288
+#endif
+_Static_assert(WORKERS>=192,"context wave needs 192 worker stacks");
+static char stack[WORKERS+2][16384] __attribute__((aligned(16)));
+static int joined[WORKERS+2], gate, pipes[2], ready, registered, events;
 static long parent, child, result;
-enum { FUTEX, PIPE, SURVIVE, WAIT, BIRTH, VFORK, FINISH, MANY, SIGWAIT };
+enum { FUTEX, PIPE, SURVIVE, WAIT, BIRTH, VFORK, FINISH, MANY, SIGWAIT, PRIVATE };
 extern long spawn(word,void *,word,word,int *,word);
 asm(".global spawn\nspawn:\n mov x8,#220\n svc 0\n cbnz x0,1f\n mov x0,x5\n b peer\n1: ret\n");
 
@@ -33,6 +37,18 @@ static void die(int status) {
 __attribute__((used,noreturn)) static void peer(int mode) {
     if (tid()==pid() || call(131,pid(),tid(),0)) die(201);
     switch(mode) {
+    case PRIVATE: {
+        // This task gets private files_struct and fs_struct objects.
+        // The parent's last writer remains the only source of POLLHUP.
+        if(call(97,0x600,0,0) || call(57,pipes[1],0,0) ||
+           call(166,077,0,0)!=022)die(215);
+        struct pollfd p={pipes[0],1,0};
+        struct duration limit={3,0};
+        __atomic_fetch_add(&ready,1,__ATOMIC_RELEASE);
+        if(six(73,&p,1,&limit,0,8,0)!=1 || !(p.ready&16))die(216);
+        if(call(166,022,0,0)!=077 || call(25,pipes[1],1,0)!=-9)die(217);
+        break;
+    }
     case SIGWAIT: {
         word set=1UL<<11;
         int info[32]={0};
@@ -47,6 +63,7 @@ __attribute__((used,noreturn)) static void peer(int mode) {
         if (call(63,pipes[0],&(char){0},1)!=1) die(210);
         word count=0;
         if (call(63,events,&count,8)!=8 || count!=1) die(211);
+        __atomic_fetch_add(&registered,1,__ATOMIC_RELEASE);
         while (!__atomic_load_n(&gate,__ATOMIC_ACQUIRE)) {
             long rv=call(98,&gate,128,0);
             if (rv && rv!=-11) die(212);
@@ -173,32 +190,110 @@ static int stop(void) {
     closefd(fd);
     return 0;
 }
-// Keep slots 1..127 live across the pipe and eventfd wakeups. An
-// additional task is refused only in the fixed-size Guest profile.
+// Force several independent bitmap words, a wrapped runnable queue,
+// multiple futex wake batches and reuse of the entire high range.
+static int set_threads(long policy,unsigned n){
+    char digits[16];
+    int first=sizeof digits;
+    do{digits[--first]='0'+n%10;n/=10;}while(n);
+    long len=sizeof digits-first;
+    return four(68,policy,digits+first,len,0)==len;
+}
 static int many(int guest){
-    char bytes[127]={0};
+    char bytes[WORKERS]={0};
     check(!call(59,pipes,0,0));
     events=call(19,0,1,0);
     check(events>=0);
+    long policy=-1;
+    if(guest){
+        policy=call(56,-100,"/proc/sys/kernel/threads-max",2);
+        check(policy>=0 && set_threads(policy,WORKERS+1));
+    }
     for(int wave=0;wave<2;wave++){
-        ready=0;
-        gate=0;
-        for(int i=0;i<127;i++)check(start(i,MANY)>0);
-        if(guest)check(start(127,FINISH)==-11);
-        while(__atomic_load_n(&ready,__ATOMIC_ACQUIRE)!=127)check(!later());
-        check(!later() && call(64,pipes[1],bytes,127)==127);
-        check(!later() && call(64,events,&(word){127},8)==8);
+        ready=registered=gate=0;
+        for(int i=0;i<WORKERS;i++)check(start(i,MANY)>0);
+        while(__atomic_load_n(&ready,__ATOMIC_ACQUIRE)!=WORKERS)check(!later());
+        if(guest){
+            check(start(WORKERS,FINISH)==-11);
+            check(set_threads(policy,WORKERS+3));
+        }
+        check(start(WORKERS,BIRTH)>0 && join(WORKERS) && reap(child));
+        if(guest)check(set_threads(policy,WORKERS+1));
+        check(call(64,pipes[1],bytes,WORKERS)==WORKERS);
+        check(!later() && call(64,events,&(word){WORKERS},8)==8);
+        while(__atomic_load_n(&registered,__ATOMIC_ACQUIRE)!=WORKERS)check(!later());
         check(!later());
         __atomic_store_n(&gate,1,__ATOMIC_RELEASE);
-        check(call(98,&gate,129,127)>=0);
-        for(int i=0;i<127;i++)check(join(i));
+        long n=call(98,&gate,129,WORKERS);
+        check(n>=0 && (!guest || n==WORKERS));
+        for(int i=0;i<WORKERS;i++)check(join(i));
     }
+    return 0;
+}
+static int contexts(void){
+    call(166,022,0,0);
+    for(int wave=0;wave<2;wave++){
+        ready=0;
+        check(!call(59,pipes,0,0));
+        for(int i=0;i<192;i++)check(start(i,PRIVATE)>0);
+        while(__atomic_load_n(&ready,__ATOMIC_ACQUIRE)!=192)check(!later());
+        check(call(166,022,0,0)==022 && !call(57,pipes[1],0,0));
+        for(int i=0;i<192;i++)check(join(i));
+        closefd(pipes[0]);
+    }
+    return 0;
+}
+static int terminate_many(void){
+    check(!call(59,pipes,0,0));
+    long p=fork();
+    check(p>=0);
+    if(!p){
+        events=call(19,0,1,0);
+        check(events>=0);
+        for(int i=0;i<192;i++)check(start(i,MANY)>0);
+        while(__atomic_load_n(&ready,__ATOMIC_ACQUIRE)!=192)check(!later());
+        // Leave all 192 peers in interruptible waits at group exit.
+        check(!later());
+        die(47);
+    }
+    int status;
+    check(waitfor(p,&status,0)==p && status==(47<<8));
+    closefd(pipes[0]);
+    closefd(pipes[1]);
+    return contexts();
+}
+static int nproc(void){
+    word values[2]={2,2};
+    check(!call(164,6,values,0) && !call(146,1000,0,0));
+    check(!call(59,pipes,0,0) && start(0,PIPE)>0);
+    check(start(1,FINISH)==-11 && fork()==-11);
+    check(call(64,pipes[1],"x",1)==1 && join(0));
+    long p=fork();
+    if(!p)die(fork()!=-11);
+    check(reap(p) && start(1,FINISH)>0 && join(1));
+    return 0;
+}
+static int zombies(void){
+    long ids[160];
+    for(int i=0;i<160;i++){
+        long p=fork();
+        if(!p)die(0);
+        check(p>0);
+        ids[i]=p;
+        // Observe the exit but keep its wait record and numeric identity.
+        int info[32]={0};
+        check(!six(95,1,p,info,4|0x1000000,0,0) && info[4]==p);
+    }
+    for(int i=159;i>=0;i--)check(reap(ids[i]));
     return 0;
 }
 int main(int argc,char **argv) {
     check(argc==2);
     parent=pid();
     switch(argv[1][0]) {
+    case 'z':return zombies();
+    case 'g':return terminate_many();
+    case 'n':return nproc();
     case 'r': return signal_recipient();
     case 'm': return many(argv[1][4]=='-');
     case 'c': return capacity();

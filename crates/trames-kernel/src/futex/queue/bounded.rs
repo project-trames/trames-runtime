@@ -75,11 +75,107 @@ impl<T: Copy + Eq, const N: usize> Bucket<T, N> {
     }
 }
 
+/// Keep the static SMP FIFO allocation-free. In a single-CPU guest a
+/// shard can acquire additional resident storage *before* pinning the
+/// futex word. Overflow always follows the inline prefix, including
+/// when cancellation creates a hole in the prefix.
+pub struct Resident<T, const N: usize> {
+    prefix: Bucket<T, N>,
+    tail: alloc::vec::Vec<Entry<T>>,
+}
+impl<T: Copy + Eq, const N: usize> Resident<T, N> {
+    pub const EMPTY: Self = Self {
+        prefix: Bucket::EMPTY,
+        tail: alloc::vec::Vec::new(),
+    };
+    pub fn needs_room(&self) -> bool {
+        (self.prefix.len == N || !self.tail.is_empty()) && self.tail.len() == self.tail.capacity()
+    }
+    pub fn prepare(&mut self) -> Result<(), u32> {
+        if self.needs_room() {
+            self.tail.try_reserve(1).map_err(|_| 12u32)?;
+        }
+        Ok(())
+    }
+    pub fn register(
+        &mut self,
+        key: Key,
+        request: &WaitRequest,
+        owner: T,
+        read: impl FnOnce() -> Result<u32, u32>,
+    ) -> Result<(), u32> {
+        if self.tail.is_empty() && self.prefix.len < N {
+            return self.prefix.register(key, request, owner, read);
+        }
+        request.compare(read()?.to_le_bytes())?;
+        assert!(self.tail.len() < self.tail.capacity());
+        self.tail.push(Entry {
+            key,
+            bits: request.bits,
+            owner,
+        });
+        Ok(())
+    }
+    pub fn cancel(&mut self, owner: T) -> bool {
+        if self.prefix.cancel(owner) {
+            return true;
+        }
+        let Some(i) = self.tail.iter().position(|e| e.owner == owner) else {
+            return false;
+        };
+        self.tail.remove(i);
+        true
+    }
+    /// Return at most one stack-sized batch. A dynamic single-CPU caller
+    /// may repeat without allowing a handoff in between.
+    pub fn wake(&mut self, key: Key, limit: u32, bits: u32, out: &mut [T; N]) -> usize {
+        let max = (limit as usize).min(N);
+        let mut n = self.prefix.wake(key, max as u32, bits, out);
+        if n < max {
+            self.tail.retain(|e| {
+                if n < max && e.key == key && e.bits & bits != 0 {
+                    out[n] = e.owner;
+                    n += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        n
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::futex::entry::legacy::wake_parameters;
 
+    #[test]
+    fn spill_preserves_fifo_masks_and_cancellation() {
+        let mut b = Resident::<usize, 4>::EMPTY;
+        let key = (1, 2, 3);
+        let mut out = [0; 4];
+        for i in 0..13 {
+            b.prepare().unwrap();
+            let req = WaitRequest::parse([0, 9, 3, 0, 0, 1 + (i % 2) as u64], |_| unreachable!())
+                .unwrap();
+            b.register(key, &req, i, || Ok(3)).unwrap();
+            if i == 7 {
+                assert!(b.cancel(0));
+                assert!(b.cancel(6));
+            }
+        }
+        assert_eq!(b.wake(key, 9, 1, &mut out), 4);
+        assert_eq!(out, [2, 4, 8, 10]);
+        assert_eq!(b.wake(key, 9, 1, &mut out), 1);
+        assert_eq!(out[0], 12);
+        assert_eq!(b.wake(key, 2, 3, &mut out), 2);
+        assert_eq!(&out[..2], &[1, 3]);
+        assert_eq!(b.wake(key, 9, 3, &mut out), 4);
+        assert_eq!(out, [5, 7, 9, 11]);
+        assert_eq!(b.wake(key, 9, 3, &mut out), 0);
+    }
     #[test]
     fn collision_mask_fifo_and_recycled_slot() {
         let mut bucket = Bucket::<(u32, u32), 4>::EMPTY;

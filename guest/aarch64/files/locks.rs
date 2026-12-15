@@ -3,7 +3,6 @@
 //! ranges. The final description reference releases OFD ranges and flock.
 //! No borrowed state survives a park, including a cold struct flock page.
 use super::{vectors, wait::Progress, Description, Files, Object, Slot};
-use crate::schedule::TaskMask;
 use crate::{memory, process, schedule};
 use alloc::{
     collections::BTreeMap,
@@ -61,7 +60,7 @@ impl Inode {
 pub(super) struct Registry {
     index: Index,
     // Index by files_struct, even after CLOSE_RANGE_UNSHARE within a TGID.
-    held: [BTreeMap<Key, (u32, Rc<Inode>)>; schedule::TASKS],
+    held: alloc::vec::Vec<BTreeMap<Key, (u32, Rc<Inode>)>>,
     graph: WaitGraph<Key>,
 }
 
@@ -69,7 +68,7 @@ impl Default for Registry {
     fn default() -> Self {
         Self {
             index: Default::default(),
-            held: [const { BTreeMap::new() }; schedule::TASKS],
+            held: alloc::vec![BTreeMap::new()],
             graph: Default::default(),
         }
     }
@@ -92,6 +91,15 @@ impl Registry {
             self.index.borrow_mut().insert(key, Rc::downgrade(&inode));
             inode
         })
+    }
+    pub(super) fn prepare(&mut self, index: usize) -> Result<(), u32> {
+        if index >= self.held.len() {
+            self.held
+                .try_reserve(index + 1 - self.held.len())
+                .map_err(|_| 12u32)?;
+            self.held.resize_with(index + 1, BTreeMap::new);
+        }
+        Ok(())
     }
     pub(super) fn leave(&mut self, owner: u32) {
         for (_, inode) in core::mem::take(&mut self.held[owner as usize]).into_values() {
@@ -203,7 +211,7 @@ impl Request {
         Ok(request)
     }
 
-    pub(super) fn run(&mut self, files: &mut Files, bit: TaskMask) -> Progress {
+    pub(super) fn run(&mut self, files: &mut Files, waiter: usize) -> Progress {
         if let Operation::Import(at) = self.operation {
             if let Some(page) = vectors::pending_range(&files.root, at, 32, false) {
                 return Progress::Page(page);
@@ -232,14 +240,14 @@ impl Request {
             }
             self.operation = Operation::Record(request);
         }
-        match self.attempt(files, bit) {
+        match self.attempt(files, waiter) {
             Ok(true) => Progress::Ready(Ok(0)),
             Ok(false) => Progress::Wait,
             Err(e) => Progress::Ready(Err(e)),
         }
     }
 
-    fn attempt(&mut self, files: &mut Files, bit: TaskMask) -> Result<bool, u32> {
+    fn attempt(&mut self, files: &mut Files, waiter: usize) -> Result<bool, u32> {
         let key = self
             .blocked
             .as_ref()
@@ -249,8 +257,8 @@ impl Request {
             if let Some(edge) = self.edge.take() {
                 registry.graph.remove(&edge);
             }
-            inode.records.remove(bit);
-            inode.flocks.remove(bit);
+            inode.records.remove(waiter);
+            inode.flocks.remove(waiter);
             if process::interruptible() {
                 return Err(4);
             }
@@ -291,7 +299,7 @@ impl Request {
                 if process::interruptible() {
                     return Err(4);
                 }
-                inode.flocks.add(bit);
+                inode.flocks.add(waiter);
             }
             Operation::Record(lock) => {
                 let posix = lock.owner & OFD_LOCK_OWNER == 0;
@@ -350,7 +358,7 @@ impl Request {
                         .map_err(errno)?;
                     self.edge = Some(edge);
                 }
-                inode.records.add(bit);
+                inode.records.add(waiter);
             }
         }
         self.blocked = Some(inode);

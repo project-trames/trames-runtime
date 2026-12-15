@@ -6,10 +6,10 @@ use super::{
     wait::{Io, Progress, Source},
     *,
 };
-use crate::schedule::TaskMask;
+use crate::schedule::TaskSet;
 use crate::schedule::{self, family};
 use core::{
-    cell::Cell,
+    cell::RefCell,
     sync::atomic::{AtomicU32, Ordering},
 };
 use trames_kernel::files::{
@@ -28,7 +28,7 @@ pub fn interactive() -> bool {
 pub(super) struct Device {
     pub id: usize,
     line: Terminal,
-    waiters: Cell<TaskMask>,
+    waiters: RefCell<TaskSet>,
     granted: bool,
 }
 
@@ -54,7 +54,7 @@ pub fn listening() -> bool {
         .borrow()
         .as_ref()
         .and_then(|f| f.tty.as_ref())
-        .is_some_and(|d| d.granted && d.waiters.get() != 0)
+        .is_some_and(|d| d.granted && !d.waiters.borrow().is_empty())
 }
 
 pub fn receive() {
@@ -82,7 +82,7 @@ pub fn receive() {
         device.flush();
         device.grant();
     }
-    schedule::wake_files(device.waiters.get());
+    schedule::wake_files(device.waiters.borrow().iter());
 }
 
 impl Device {
@@ -90,7 +90,7 @@ impl Device {
         let mut device = Self {
             id,
             line: Terminal::default(),
-            waiters: Cell::new(0),
+            waiters: RefCell::default(),
             granted: false,
         };
         device.grant();
@@ -104,11 +104,11 @@ impl Device {
             bell(crate::ENDPOINT + 0x28);
         }
     }
-    pub fn subscribe(&self, bit: TaskMask) {
-        self.waiters.set(self.waiters.get() | bit);
+    pub fn subscribe(&self, waiter: usize) {
+        self.waiters.borrow_mut().insert(waiter);
     }
-    pub fn unsubscribe(&self, bit: TaskMask) {
-        self.waiters.set(self.waiters.get() & !bit);
+    pub fn unsubscribe(&self, waiter: usize) {
+        self.waiters.borrow_mut().remove(waiter);
     }
     pub fn events(&self, requested: u16) -> u16 {
         let mut mask = 0;
@@ -191,8 +191,8 @@ impl Device {
             Progress::Ready(self.send(&buf[..copied]))
         }
     }
-    pub fn progress(&mut self, io: &mut Io, root: &Root, bit: TaskMask) -> Progress {
-        self.unsubscribe(bit);
+    pub fn progress(&mut self, io: &mut Io, root: &Root, waiter: usize) -> Progress {
+        self.unsubscribe(waiter);
         let result = match &mut io.source {
             Source::User(buffers) => self.transfer(buffers, io.read, root),
             Source::File(send) => Progress::Ready(send.progress(root, |bytes| self.send(bytes))),
@@ -201,7 +201,7 @@ impl Device {
             if process::interruptible() {
                 return Progress::Ready(Err(4));
             }
-            self.subscribe(bit);
+            self.subscribe(waiter);
             return Progress::Wait;
         }
         result
@@ -263,7 +263,7 @@ impl Device {
             _ => return Err(25),
         }
         self.grant();
-        schedule::wake_files(self.waiters.get());
+        schedule::wake_files(self.waiters.borrow().iter());
         Ok(0)
     }
 }

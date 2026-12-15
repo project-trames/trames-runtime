@@ -7,7 +7,7 @@ use super::{
     *,
 };
 use crate::schedule;
-use crate::schedule::TaskMask;
+use crate::schedule::TaskSet;
 use trames_kernel::files::{
     pipe::{PipeData, PAGE_BYTES, PIPE_CAPACITY},
     status::{O_ASYNC, O_DIRECT, O_NONBLOCK},
@@ -17,20 +17,25 @@ use trames_kernel::files::{
 pub(super) struct Pipe {
     pub(super) attributes: metadata::Local,
     data: PipeData,
-    readers: TaskMask,
-    writers: TaskMask,
-    poll: TaskMask,
-    opening: TaskMask,
+    readers: TaskSet,
+    writers: TaskSet,
+    poll: TaskSet,
+    opening: TaskSet,
 }
 impl Pipe {
-    pub fn subscribe(&mut self, bit: TaskMask) {
-        self.poll |= bit
+    pub fn subscribe(&mut self, waiter: usize) {
+        self.poll.insert(waiter)
     }
-    pub fn unsubscribe(&mut self, bit: TaskMask) {
-        self.poll &= !bit
+    pub fn unsubscribe(&mut self, waiter: usize) {
+        self.poll.remove(waiter)
     }
     fn wake(&self, readers: bool) {
-        schedule::wake_files(self.poll | if readers { self.readers } else { self.writers });
+        let side = if readers {
+            &self.readers
+        } else {
+            &self.writers
+        };
+        schedule::wake_files(self.poll.iter().chain(side.iter()));
     }
 }
 
@@ -148,14 +153,14 @@ pub(super) struct Opening {
     epoch: u64,
 }
 impl Opening {
-    pub(super) fn progress(&mut self, files: &mut Files, bit: TaskMask) -> wait::Progress {
+    pub(super) fn progress(&mut self, files: &mut Files, waiter: usize) -> wait::Progress {
         let (_, slot) = self.pending.as_ref().unwrap();
         let end = slot.open.fifo().unwrap();
         let mut pipe = end.pipe.borrow_mut();
-        pipe.opening &= !bit;
+        pipe.opening.remove(waiter);
         let ready = pipe.data.open_ready(end.reader, self.epoch);
         if !ready && !process::interruptible() {
-            pipe.opening |= bit;
+            pipe.opening.insert(waiter);
             return wait::Progress::Wait;
         }
         drop(pipe);
@@ -205,7 +210,7 @@ impl Files {
             };
             // Wake after incrementing epochs. A short-lived peer still
             // completes an opener even if it closes before rescheduling.
-            schedule::wake_files(p.opening | p.poll);
+            schedule::wake_files(p.opening.iter().chain(p.poll.iter()));
             a
         };
         let mut slot = self.node_slot(id, flags, None);
@@ -279,7 +284,7 @@ impl Io {
         };
         buffers.pending(root, count, self.read)
     }
-    pub(super) fn pipe_progress(&mut self, root: &Root, bit: TaskMask) -> Option<ResultCode> {
+    pub(super) fn pipe_progress(&mut self, root: &Root, waiter: usize) -> Option<ResultCode> {
         let end = self.open.pipe_end().unwrap();
         let mut pipe = end.pipe.borrow_mut();
         let data = &mut pipe.data;
@@ -298,10 +303,10 @@ impl Io {
         } else {
             &mut pipe.writers
         };
-        *waiting &= !bit;
+        waiting.remove(waiter);
         if result == Err(11) && self.open.flags.get() & O_NONBLOCK == 0 {
             if !process::interruptible() {
-                *waiting |= bit;
+                waiting.insert(waiter);
                 return None;
             }
             result = Err(4);

@@ -11,7 +11,7 @@ use trames_kernel::sync::guest::SpinLock;
 use trames_kernel::{
     futex::{
         entry::legacy::wake_parameters,
-        queue::{bounded::Bucket, shard, Key as WordKey, SHARDS},
+        queue::{bounded::Resident, shard, Key as WordKey, SHARDS},
         resolve_key, WaitRequest,
     },
     identity::TaskIds,
@@ -23,11 +23,10 @@ pub(crate) use registration::{live, visit};
 pub use registration::{release_robust, robust, target};
 #[path = "../common/queue.rs"]
 mod queue;
-pub use queue::TASKS;
-// Local slot membership, distinct from a TID, signal set or futex bitset.
-pub(crate) use queue::TaskMask;
-const _: () = assert!(TASKS <= TaskMask::BITS as usize);
+mod slots;
 use queue::{Departure, Key, Queue, Saved, State};
+use slots::BOOT;
+pub(crate) use slots::{Slots, TaskSet};
 
 struct Active(Cell<Key>);
 // SAFETY: indexed by immutable TPIDR_EL1. IRQs remain masked.
@@ -49,13 +48,13 @@ struct Alarm {
 // receive its result. Other callers may already have a transfer cursor.
 struct Io {
     owner: Option<Key>,
-    waiting: [Option<Key>; TASKS],
+    waiting: Slots<Option<Key>>,
 }
 
 struct Run {
     io: Io,
-    file_waiters: TaskMask,
-    alarms: [Option<Alarm>; TASKS],
+    file_waiters: Slots<bool>,
+    alarms: Slots<Option<Alarm>>,
     queue: Queue,
     sleeping: [bool; 2],
     // If selected without competition, a CPU may run indefinitely
@@ -70,10 +69,10 @@ impl Default for Run {
         Self {
             io: Io {
                 owner: None,
-                waiting: [None; TASKS],
+                waiting: Slots::new([None; BOOT]),
             },
-            file_waiters: 0,
-            alarms: [None; TASKS],
+            file_waiters: Slots::new([false; BOOT]),
+            alarms: Slots::new([None; BOOT]),
             queue: Queue::default(),
             sleeping: [false; 2],
             untimed: [true, false],
@@ -108,10 +107,8 @@ impl Run {
     }
 }
 static QUEUE: SpinLock<Option<Run>> = SpinLock::new(None);
-type Waiters = Bucket<Key, TASKS>;
-// Each shard must accommodate every task waiting on the same word.
-// Place the fixed table in the existing EL1 RW data window. The boot
-// zero segment is too small for 64 full shards and the saved frames.
+type Waiters = Resident<Key, BOOT>;
+// Inline storage covers all static tasks even on a single shard.
 #[link_section = ".data.futex"]
 static WAITERS: [SpinLock<Waiters>; SHARDS] = [const { SpinLock::new(Waiters::EMPTY) }; SHARDS];
 
@@ -156,7 +153,7 @@ struct OwnedSlot(RefCell<Slot>);
 // save drops all borrows before publishing through QUEUE. Selection
 // acquires that publication, including the saved FP image and TID word.
 unsafe impl Sync for OwnedSlot {}
-static SLOTS: [OwnedSlot; TASKS] = [const {
+const fn blank() -> OwnedSlot {
     OwnedSlot(RefCell::new(Slot {
         remaining: None,
         bank: 0,
@@ -169,10 +166,83 @@ static SLOTS: [OwnedSlot; TASKS] = [const {
             fpsr: 0,
         },
     }))
-}; TASKS];
+}
+static SLOTS: [OwnedSlot; BOOT] = [const { blank() }; BOOT];
+struct Extra(RefCell<Slots<OwnedSlot, 0>>);
+// SAFETY: the extended store is accessed only by the single dynamic CPU.
+// Borrowing an entry also pins the outer storage until the reference drops.
+unsafe impl Sync for Extra {}
+static EXTRA: Extra = Extra(RefCell::new(Slots::new([])));
+enum Handle {
+    Boot(&'static OwnedSlot),
+    Extended(core::cell::Ref<'static, OwnedSlot>),
+}
+impl core::ops::Deref for Handle {
+    type Target = OwnedSlot;
+    fn deref(&self) -> &OwnedSlot {
+        match self {
+            Self::Boot(s) => s,
+            Self::Extended(s) => s,
+        }
+    }
+}
+fn owned(i: usize) -> Handle {
+    if i < BOOT {
+        Handle::Boot(&SLOTS[i])
+    } else {
+        Handle::Extended(core::cell::Ref::map(EXTRA.0.borrow(), |s| &s[i - BOOT]))
+    }
+}
+
+// No allocation, page fault, or dropping a heap allocation under QUEUE.
+// Static SMP guests always stay in the inline columns. Only the single
+// dynamic CPU, with IRQs masked, can temporarily detach the run state.
+fn reserve() -> Result<Key, u32> {
+    let mut owner = smp::lock(&QUEUE);
+    let run = owner.get_or_insert_with(Run::default);
+    let index = run.queue.candidate()?;
+    if !super::exec::enabled() {
+        return run.queue.claim(index);
+    }
+    if index >= run.queue.state.len() || index >= run.queue.ready_capacity() {
+        let mut run = owner.take().unwrap();
+        drop(owner);
+        let result = (|| {
+            run.io.waiting.ensure(index, || None)?;
+            run.file_waiters.ensure(index, || false)?;
+            run.alarms.ensure(index, || None)?;
+            run.queue.prepare(index)
+        })();
+        owner = smp::lock(&QUEUE);
+        *owner = Some(run);
+        result?;
+    }
+    drop(owner);
+    if index >= BOOT {
+        EXTRA.0.borrow_mut().ensure(index - BOOT, blank)?;
+    }
+    family::prepare(index)?;
+    super::files::prepare_slot(index)?;
+    smp::lock(&QUEUE).as_mut().unwrap().queue.claim(index)
+}
+
+// Dynamic profile only. No task transfer can interleave a visit. Drop the
+// guard before handing a task to code which may acquire another lock.
+fn task_states() -> impl Iterator<Item = (usize, (u32, State))> {
+    let len = smp::lock(&QUEUE)
+        .as_ref()
+        .map_or(1, |r| r.queue.state.len());
+    (0..len).map(|i| {
+        let pair = smp::lock(&QUEUE)
+            .as_ref()
+            .map_or((1, State::Active), |r| r.queue.state[i]);
+        (i, pair)
+    })
+}
 
 fn save(task: Key, frame: Frame, _image: *const Vectors) -> Saved {
-    let mut slot = SLOTS[task.slot].0.borrow_mut();
+    let handle = owned(task.slot);
+    let mut slot = handle.0.borrow_mut();
     assert!(slot.saved.is_none());
     // SAFETY: B passes the fully initialized entry image. In A the
     // softfloat kernel leaves the live user lanes untouched.
@@ -201,7 +271,8 @@ fn save(task: Key, frame: Frame, _image: *const Vectors) -> Saved {
 }
 
 pub fn with_state<T>(f: impl FnOnce(&mut super::process::State) -> T) -> T {
-    let mut slot = SLOTS[active().slot].0.borrow_mut();
+    let handle = owned(active().slot);
+    let mut slot = handle.0.borrow_mut();
     f(slot.state.get_or_insert_with(Default::default))
 }
 
@@ -210,6 +281,13 @@ pub fn release_group() {
     // No slot is borrowed once the last syscall has unwound.
     if super::exec::enabled() {
         family::release();
+        *EXTRA.0.borrow_mut() = Slots::new([]);
+        let retired = smp::lock(&QUEUE).take();
+        drop(retired);
+        for bucket in &WAITERS {
+            let old = core::mem::replace(&mut *smp::lock(bucket), Waiters::EMPTY);
+            drop(old);
+        }
         for slot in &SLOTS {
             slot.0.borrow_mut().state = None;
         }
@@ -262,11 +340,7 @@ fn spawn_thread(
     } else {
         0
     };
-    let task = smp::lock(&QUEUE)
-        .get_or_insert_with(Run::default)
-        .queue
-        .reserve()
-        .ok_or(11u32)?;
+    let task = reserve()?;
     for address in [plan.parent_tid, plan.child_tid].into_iter().flatten() {
         memory::store_tid(address, task.tid);
     }
@@ -280,7 +354,8 @@ fn spawn_thread(
     let mut child = *frame;
     plan.start.apply(&mut child);
     {
-        let mut slot = SLOTS[task.slot].0.borrow_mut();
+        let handle = owned(task.slot);
+        let mut slot = handle.0.borrow_mut();
         slot.bank = memory::bank();
         slot.addresses = Some(ThreadAddresses::new(plan.clear_tid));
         slot.state = Some(with_state(|parent| parent.child(true, task.tid)));
@@ -302,7 +377,7 @@ fn spawn_thread(
 
 pub fn set_tid_address(address: u64) -> u64 {
     let task = active();
-    SLOTS[task.slot]
+    owned(task.slot)
         .0
         .borrow_mut()
         .addresses
@@ -332,11 +407,12 @@ fn retire(task: Key, status: u64) {
         super::files::leave(task.slot);
     }
     {
-        let mut slot = SLOTS[task.slot].0.borrow_mut();
+        let handle = owned(task.slot);
+        let mut slot = handle.0.borrow_mut();
         slot.state = None;
         slot.bank = 0;
     }
-    let address = SLOTS[task.slot]
+    let address = owned(task.slot)
         .0
         .borrow_mut()
         .addresses
@@ -388,6 +464,14 @@ pub fn futex(args: [u64; 6]) -> Result<Option<u64>, u32> {
             })?;
             let deadline = request.timeout.map(super::time::deadline).transpose()?;
             let bucket = &WAITERS[shard(key)];
+            if super::exec::enabled() && smp::lock(bucket).needs_room() {
+                // Only one CPU can enter this profile. Leave the shard
+                // fully installed even when the allocation fails.
+                let mut waiting = core::mem::replace(&mut *smp::lock(bucket), Waiters::EMPTY);
+                let result = waiting.prepare();
+                *smp::lock(bucket) = waiting;
+                result?;
+            }
             loop {
                 // Resolve a possible zero page first. Never wait for the
                 // bucket while holding the translation guard. Recheck the
@@ -426,7 +510,17 @@ pub fn futex(args: [u64; 6]) -> Result<Option<u64>, u32> {
 }
 
 fn wake(key: WordKey, limit: u32, bits: u32) -> u64 {
-    let mut out = [Key::INITIAL; TASKS];
+    let mut total = 0;
+    loop {
+        let n = wake_batch(key, limit - total, bits);
+        total += n as u32;
+        if n < BOOT || total == limit || !super::exec::enabled() {
+            return total as u64;
+        }
+    }
+}
+fn wake_batch(key: WordKey, limit: u32, bits: u32) -> usize {
+    let mut out = [Key::INITIAL; BOOT];
     let n = smp::lock(&WAITERS[shard(key)]).wake(key, limit, bits, &mut out);
     if n != 0 {
         let mut owner = smp::lock(&QUEUE);
@@ -455,7 +549,7 @@ fn wake(key: WordKey, limit: u32, bits: u32) -> u64 {
         }
         irq::competing();
     }
-    n as u64
+    n
 }
 
 // Only this CPU can install an alarm on its clock. IRQs remain masked
@@ -516,7 +610,7 @@ pub fn expire() -> bool {
             0
         };
         run.alarms[task.slot] = None;
-        run.file_waiters &= !(1 << task.slot);
+        run.file_waiters[task.slot] = false;
         run.queue.enqueue(task, State::Sleeping);
         run.queue.results[task.slot] = Some(result);
         ready = true;
@@ -539,32 +633,33 @@ pub fn slot() -> usize {
     active().slot
 }
 pub fn park_files() {
-    let bit = (1 as TaskMask) << slot();
+    let slot = slot();
     let mut owner = smp::lock(&QUEUE);
     let run = owner.get_or_insert_with(Run::default);
-    assert_eq!(run.file_waiters & bit, 0);
-    run.file_waiters |= bit;
+    assert!(!core::mem::replace(&mut run.file_waiters[slot], true));
 }
 
 // Single CPU, no IRQ or handoff between subscribing and parking.
 // A timeout and multiple endpoints may all try to wake the same slot.
-pub fn wake_files(mask: TaskMask) {
-    if mask == 0 {
+pub fn wake_files(slots: impl IntoIterator<Item = usize>) {
+    let mut iter = slots.into_iter().peekable();
+    if iter.peek().is_none() {
         return;
     }
     let mut owner = smp::lock(&QUEUE);
     let Some(run) = owner.as_mut() else { return };
-    let mut ready = mask & run.file_waiters;
-    if ready == 0 {
-        return;
-    }
-    run.file_waiters &= !ready;
-    while ready != 0 {
-        let slot = ready.trailing_zeros() as usize;
-        ready &= ready - 1;
+    let mut any = false;
+    for slot in iter {
+        if !core::mem::take(&mut run.file_waiters[slot]) {
+            continue;
+        }
+        any = true;
         let tid = run.queue.state[slot].0;
         run.alarms[slot] = None;
         run.queue.enqueue(Key { slot, tid }, State::Sleeping);
+    }
+    if !any {
+        return;
     }
     run.kick();
     let due = run.next_alarm(0).map_or(0, |a| a.at);
@@ -612,8 +707,9 @@ pub fn complete_io() -> bool {
     // immediately resubmit. Rotate after the last owner so a pair of
     // low-numbered slots cannot starve the rest. Only the owner receives
     // a result. Each contender rechecks the grant and its own condition.
-    for step in 1..TASKS {
-        let slot = (key.slot + step) % TASKS;
+    let n = run.io.waiting.len();
+    for step in 1..n {
+        let slot = (key.slot + step) % n;
         if let Some(waiter) = run.io.waiting[slot].take() {
             assert!(q.results[slot].is_none());
             q.enqueue(waiter, State::Sleeping);
@@ -689,7 +785,8 @@ extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut Vector
         // The slot stays Active. No other CPU can select its saved
         // frame, and the running thread is not counted as a transfer.
         save(old, *frame, _image);
-        let slot = SLOTS[old.slot].0.borrow();
+        let handle = owned(old.slot);
+        let slot = handle.0.borrow();
         let lane = core::ptr::addr_of!(slot.fp.lanes[63]) as u64;
         drop(slot);
         freeze(old.tid, lane);
@@ -910,7 +1007,7 @@ fn select(
             && run.io.owner.is_none()
             // A process can deliberately park indefinitely in a file or
             // signal wait. Stay in WFI so a later interrupt can resume it.
-            && run.file_waiters == 0
+            && !run.file_waiters.iter().any(|v|*v)
             && !(super::exec::enabled() && super::files::listening())
             && run.alarms.iter().all(Option::is_none)
             && !(super::exec::enabled() && super::interval::real_pending())
@@ -919,7 +1016,7 @@ fn select(
                 .iter()
                 .any(|&(_, s)| matches!(s, State::Active | State::Starting))
         {
-            let ended = q.free == queue::ALL;
+            let ended = q.empty();
             let status = run.status.unwrap_or(0);
             run.finished = true;
             drop(owner);
@@ -952,7 +1049,8 @@ fn restore_task(
     transfer: bool,
     compete: bool,
 ) {
-    let mut slot = SLOTS[task.slot].0.borrow_mut();
+    let handle = owned(task.slot);
+    let mut slot = handle.0.borrow_mut();
     let (tid, mut next, source) = slot.saved.take().unwrap();
     assert!(task.tid == tid && next.state & 31 == 0);
     if let Some(value) = result {
@@ -989,7 +1087,7 @@ fn restore_task(
                 }
             }
         }
-        slot = SLOTS[task.slot].0.borrow_mut();
+        slot = handle.0.borrow_mut();
         // Replacing the active user mappings can itself take longer
         // than a slice on nested KVM. Start charging the incoming task
         // only once it can actually use its address space.

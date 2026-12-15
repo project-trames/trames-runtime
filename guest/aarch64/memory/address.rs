@@ -17,6 +17,10 @@ mod pages;
 pub(crate) use pages::{bind_image, footprint, Maps};
 mod sparse;
 pub(crate) use sparse::{page_table_kb, prepare_stack, STACK_TOP, STREAMS};
+// Initial threads-max policy budgets one eighth of the frame grants
+// at a nominal 16 KiB per task. Actual allocation stays demand-driven.
+pub(crate) const DEFAULT_THREADS: u32 =
+    (BANKS * (SIZE as usize + sparse::CAPACITY) / (8 * 16384)) as u32;
 pub(crate) const ADDRESS_BYTES: u64 = SIZE + sparse::SIZE;
 pub(crate) use backing::{changed, Frame as FileFrame};
 pub(super) use pages::admit;

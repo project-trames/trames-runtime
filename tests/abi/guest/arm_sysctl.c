@@ -121,8 +121,9 @@ static int inherit(void){
 }
 static int tasks(void){
     long fd=open(threads,2),p=open(pids,2);
-    check(fd>=0 && p>=0 && number(fd)==128 && number(p)==4194304);
-    check(put(fd,"0")==-22 && put(fd,"129")==-22 && put(fd,"1")==1);
+    check(fd>=0 && p>=0 && number(fd)>289 && number(p)==4194304);
+    check(put(fd,"0")==-22 && put(fd,"1073741824")==-22 && put(fd,"1073741823")==10
+          && number(fd)==1073741823 && put(fd,"1")==1);
     check(call(220,17,0,0)==-11 && put(fd,"2")==1);
     long pid=call(220,17,0,0);
     if(!pid){ check(call(220,17,0,0)==-11);return 0; }

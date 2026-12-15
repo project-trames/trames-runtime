@@ -2,7 +2,6 @@
 //! ppoll and pselect6 keep the original descriptor numbers and absolute deadline.
 //! A watch retains readiness sources without postponing EOF or EPIPE.
 use super::{event::Sources, wait::Progress, *};
-use crate::schedule::TaskMask;
 use crate::{irq, time};
 use alloc::vec::Vec;
 
@@ -196,8 +195,8 @@ impl Poll {
             mask: WaitMask::new(mask),
         })
     }
-    pub fn progress(&mut self, files: &Files, bit: TaskMask) -> Progress {
-        self.sources.clear(files, bit);
+    pub fn progress(&mut self, files: &Files, waiter: usize) -> Progress {
+        self.sources.clear(files, waiter);
         if let Err(e) = self.mask.begin() {
             return Progress::Ready(self.mask.finish(Err(e)));
         }
@@ -228,7 +227,7 @@ impl Poll {
             if self.sources.exhausted {
                 return Progress::Ready(self.mask.finish(Err(12)));
             }
-            self.sources.subscribe(files, bit, self.deadline);
+            self.sources.subscribe(files, waiter, self.deadline);
             return Progress::Wait;
         }
         // Input was imported at entry. A peer may have replaced the

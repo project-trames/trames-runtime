@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Object notifications in the single-CPU Guest. A waiter owns a bit
+//! Object notifications in the single-CPU Guest. A waiter owns a slot
 //! until it next runs. Subscriptions never keep an open endpoint alive.
 use super::{
     pipe::Pipe,
     wait::{Io, Progress, Source},
     *,
 };
-use crate::schedule::TaskMask;
+use crate::schedule::TaskSet;
 use crate::{irq, schedule, time};
 use alloc::{collections::BTreeMap, rc::Weak, vec::Vec};
 use core::{cell::Cell, time::Duration};
@@ -21,7 +21,7 @@ use trames_kernel::{
 
 #[derive(Default)]
 pub(crate) struct Notify {
-    bits: Cell<TaskMask>,
+    waiters: core::cell::RefCell<TaskSet>,
     generation: Cell<u64>,
 }
 impl Notify {
@@ -30,17 +30,22 @@ impl Notify {
     }
     pub fn wake_group(&self) {
         self.generation.set(self.epoch().wrapping_add(1));
-        schedule::wake_files(self.bits.get() & schedule::family::members());
+        schedule::wake_files(
+            self.waiters
+                .borrow()
+                .iter()
+                .filter(|&id| schedule::family::member(id)),
+        );
     }
-    pub fn add(&self, bit: TaskMask) {
-        self.bits.set(self.bits.get() | bit)
+    pub fn add(&self, waiter: usize) {
+        self.waiters.borrow_mut().insert(waiter)
     }
-    pub fn remove(&self, bit: TaskMask) {
-        self.bits.set(self.bits.get() & !bit)
+    pub fn remove(&self, waiter: usize) {
+        self.waiters.borrow_mut().remove(waiter)
     }
     pub fn wake(&self) {
         self.generation.set(self.epoch().wrapping_add(1));
-        schedule::wake_files(self.bits.get());
+        schedule::wake_files(self.waiters.borrow().iter());
     }
 }
 
@@ -67,11 +72,11 @@ impl Drop for Counter {
     }
 }
 impl Io {
-    pub(super) fn counter(&mut self, root: &Root, bit: TaskMask) -> Progress {
+    pub(super) fn counter(&mut self, root: &Root, waiter: usize) -> Progress {
         let Object::Event(c) = &self.open.object else {
             unreachable!()
         };
-        c.notify.remove(bit);
+        c.notify.remove(waiter);
         let Source::User(b) = &mut self.source else {
             return Progress::Ready(Err(22));
         };
@@ -113,7 +118,7 @@ impl Io {
             if process::interruptible() {
                 return Progress::Ready(Err(4));
             }
-            c.notify.add(bit);
+            c.notify.add(waiter);
             return Progress::Wait;
         }
         Progress::Ready(r)
@@ -137,20 +142,20 @@ impl Description {
 }
 
 impl Sources {
-    pub fn clear(&mut self, files: &Files, bit: TaskMask) {
+    pub fn clear(&mut self, files: &Files, waiter: usize) {
         self.exhausted = false;
         self.earliest = None;
         if core::mem::take(&mut self.inbox) {
             process::signalfd_wait(false)
         }
         for signal in core::mem::take(&mut self.signals).into_values() {
-            signal.remove(bit)
+            signal.remove(waiter)
         }
         for pipe in core::mem::take(&mut self.pipes).into_values() {
-            pipe.borrow_mut().unsubscribe(bit)
+            pipe.borrow_mut().unsubscribe(waiter)
         }
         if core::mem::take(&mut self.tty) {
-            files.tty.as_ref().unwrap().unsubscribe(bit)
+            files.tty.as_ref().unwrap().unsubscribe(waiter)
         }
     }
     pub(super) fn timer(&mut self, at: Option<u64>) {
@@ -161,7 +166,7 @@ impl Sources {
     pub(super) fn signals(&mut self) {
         self.inbox = true
     }
-    pub fn subscribe(&mut self, files: &Files, bit: TaskMask, timeout: Option<u64>) {
+    pub fn subscribe(&mut self, files: &Files, waiter: usize, timeout: Option<u64>) {
         // The scheduler owns one alarm per task. A timerfd wake triggers
         // a fresh scan, never an early timeout of the enclosing wait.
         self.timer(timeout);
@@ -172,13 +177,13 @@ impl Sources {
             process::signalfd_wait(true)
         }
         if self.tty {
-            files.tty.as_ref().unwrap().subscribe(bit)
+            files.tty.as_ref().unwrap().subscribe(waiter)
         }
         for signal in self.signals.values() {
-            signal.add(bit)
+            signal.add(waiter)
         }
         for pipe in self.pipes.values() {
-            pipe.borrow_mut().subscribe(bit)
+            pipe.borrow_mut().subscribe(waiter)
         }
     }
     pub(super) fn track(&mut self, s: &Rc<Notify>) {
@@ -518,8 +523,8 @@ impl Wait {
             mask: super::poll::WaitMask::new(mask),
         })
     }
-    pub fn progress(&mut self, files: &Files, bit: TaskMask) -> Progress {
-        self.sources.clear(files, bit);
+    pub fn progress(&mut self, files: &Files, waiter: usize) -> Progress {
+        self.sources.clear(files, waiter);
         if let Err(e) = self.mask.begin() {
             return Progress::Ready(self.mask.finish(Err(e)));
         }
@@ -593,7 +598,7 @@ impl Wait {
             if self.sources.exhausted {
                 return Progress::Ready(self.mask.finish(Err(12)));
             }
-            self.sources.subscribe(files, bit, self.deadline);
+            self.sources.subscribe(files, waiter, self.deadline);
             return Progress::Wait;
         } else {
             Ok(0)

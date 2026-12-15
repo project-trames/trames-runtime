@@ -2,7 +2,9 @@
 //! fs_struct membership is independent of both the memory bank and the
 //! descriptor table. The active context lives inline in Files.
 use super::*;
-use crate::schedule::{self, TASKS};
+use crate::schedule;
+use alloc::vec::Vec;
+const NONE: usize = usize::MAX;
 use trames_kernel::credentials::namespace::transition::{
     Sharing, CLONE_NEWNS, FILES as COPY_FILES, FS, SYSVSEM,
 };
@@ -15,19 +17,27 @@ struct Context {
     mask: u32,
 }
 pub(super) struct Contexts {
-    pub(super) owner: [usize; TASKS],
+    pub(super) owner: Vec<usize>,
     active: usize,
-    inactive: alloc::boxed::Box<[Option<Context>]>,
+    inactive: Vec<Option<Context>>,
 }
 impl Contexts {
     pub(super) fn new() -> Self {
-        let mut owner = [TASKS; TASKS];
-        owner[0] = 0;
         Self {
-            owner,
+            owner: alloc::vec![0],
             active: 0,
-            inactive: (0..TASKS).map(|_| None).collect(),
+            inactive: alloc::vec![None],
         }
+    }
+    pub(super) fn prepare(&mut self, index: usize) -> Result<(), u32> {
+        if index >= self.owner.len() {
+            let n = index + 1 - self.owner.len();
+            self.owner.try_reserve(n).map_err(|_| 12u32)?;
+            self.inactive.try_reserve(n).map_err(|_| 12u32)?;
+            self.owner.resize(index + 1, NONE);
+            self.inactive.resize_with(index + 1, || None);
+        }
+        Ok(())
     }
     fn free(&self) -> usize {
         self.inactive
@@ -80,8 +90,8 @@ impl Files {
         }
         // Each fs_struct has its own cwd. Leave a cwd inside a moved
         // subtree in place and switch only exact references to old /.
-        for i in 0..=TASKS {
-            let (cwd, pin) = if i == TASKS {
+        for i in 0..=self.fs.inactive.len() {
+            let (cwd, pin) = if i == self.fs.inactive.len() {
                 (self.cwd, &self.cwd_pin)
             } else if let Some(ctx) = self.fs.inactive[i]
                 .as_ref()
@@ -101,7 +111,7 @@ impl Files {
                 continue;
             }
             let pin = self.pin_cwd(next);
-            if i == TASKS {
+            if i == self.fs.inactive.len() {
                 self.cwd = next;
                 self.cwd_pin = pin;
             } else {
@@ -134,11 +144,11 @@ impl Files {
         })
     }
     pub(super) fn leave_context(&mut self, task: usize) {
-        let old = core::mem::replace(&mut self.fs.owner[task], TASKS);
+        let old = core::mem::replace(&mut self.fs.owner[task], NONE);
         if self.fs.owner.contains(&old) {
             return;
         }
-        self.fs.active = TASKS;
+        self.fs.active = NONE;
         self.cwd_pin = None;
         self.cwd = 0;
         self.root.switch_boundary(None);
@@ -158,7 +168,7 @@ impl Files {
             cwd_pin: replace(&mut self.cwd_pin, next.cwd_pin),
             mask: replace(&mut self.mask, next.mask),
         };
-        if self.fs.active != TASKS {
+        if self.fs.active != NONE {
             self.fs.inactive[self.fs.active] = Some(previous);
         }
         self.fs.active = id;

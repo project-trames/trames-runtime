@@ -9,6 +9,7 @@ mod credentials;
 pub(crate) mod keys;
 pub use credentials::{credential, group_count, inspect, inspect_proc, ExecIdentity, MAX_GROUPS};
 mod resources;
+pub(crate) use resources::check_birth;
 pub mod seccomp;
 mod signals;
 pub use resources::{limits, nofile};

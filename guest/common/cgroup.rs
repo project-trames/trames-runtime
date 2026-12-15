@@ -587,6 +587,7 @@ impl Root {
             return Err(16);
         }
         d.check_birth(g)?;
+        d.tasks.try_reserve(1).map_err(|_| 12u32)?;
         Ok(g)
     }
     pub fn group_birth(&mut self, g: usize, slot: usize, tid: u32, pid: u32) {

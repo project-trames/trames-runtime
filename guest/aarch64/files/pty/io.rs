@@ -4,7 +4,6 @@ use crate::files::{
     vectors::Buffers,
     wait::{Io, Progress, Source},
 };
-use crate::schedule::TaskMask;
 use trames_kernel::files::status::O_NONBLOCK;
 
 // Each completed line, including an empty VEOF, owns a queue entry.
@@ -159,8 +158,8 @@ impl End {
         p.notify.wake();
         Progress::Ready(Ok(copied as u64))
     }
-    pub(in crate::files) fn progress(&self, io: &mut Io, root: &Root, bit: TaskMask) -> Progress {
-        self.pair.notify.remove(bit);
+    pub(in crate::files) fn progress(&self, io: &mut Io, root: &Root, waiter: usize) -> Progress {
+        self.pair.notify.remove(waiter);
         let result = match &mut io.source {
             Source::User(b) => self.transfer(b, io.read, root),
             Source::File(send) => Progress::Ready(send.progress(root, |bytes| self.send(bytes))),
@@ -169,7 +168,7 @@ impl End {
             if process::interruptible() {
                 return Progress::Ready(Err(4));
             }
-            self.pair.notify.add(bit);
+            self.pair.notify.add(waiter);
             return Progress::Wait;
         }
         result

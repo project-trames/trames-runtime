@@ -19,7 +19,7 @@ def main():
     volume = userspace(args.root, (), (LD, 'libc.so.6'), {'usr/bin/probe': args.probe.read_bytes()})
 
     cases = [(name, ['probe', name], b'', b'', 0) for name in
-             ('capacity', 'leader', 'ownership', 'waiters', 'stop', 'vfork', 'recipient')]
+             ('capacity', 'leader', 'ownership', 'waiters', 'stop', 'vfork', 'recipient', 'zombies', 'group-exit')]
 
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
@@ -27,7 +27,8 @@ def main():
             check(args, folder, volume, cases + [('many', ['probe', 'many'], b'', b'', 0)])
         for image in args.images:
             print(image, flush=True)
-            check(args, folder, volume, cases + [('many', ['probe', 'many-limit'], b'', b'', 0)], image)
+            check(args, folder, volume, cases + [('many', ['probe', 'many-limit'], b'', b'', 0),
+                                                   ('nproc', ['probe', 'nproc'], b'', b'', 0)], image)
 
 
 if __name__ == '__main__':

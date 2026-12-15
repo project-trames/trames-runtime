@@ -7,7 +7,6 @@ use super::{
     *,
 };
 use crate::schedule;
-use crate::schedule::TaskMask;
 use alloc::boxed::Box;
 use trames_kernel::files::status::{fd_can_read, fd_can_write};
 // A demand read takes the same storage grant as an ordinary read.
@@ -183,7 +182,7 @@ impl Files {
 
     pub(super) fn drive(&mut self, mut call: Call) -> Outcome {
         let slot = schedule::slot();
-        let bit = (1 as TaskMask) << slot;
+        let waiter = slot;
         if let Call::Vectors {
             ref open,
             read,
@@ -224,7 +223,7 @@ impl Files {
         }
         let progress = match &mut call {
             Call::Exec(_) | Call::Vectors { .. } | Call::Page { .. } => unreachable!(),
-            Call::Lock(request) => request.run(self, bit),
+            Call::Lock(request) => request.run(self, waiter),
             Call::FdInfo(read) => read.run(self),
             Call::PidSignal(send) => send.run(&self.root),
             Call::AddWatch(add) => Progress::Ready(add.run(self)),
@@ -309,32 +308,34 @@ impl Files {
             Call::Io(io) if matches!(io.open.object, Object::Stream(_)) => io.stream(&self.root),
             Call::Io(io) if io.open.pty().is_some() => {
                 let open = io.open.clone();
-                open.pty().unwrap().progress(io, &self.root, bit)
+                open.pty().unwrap().progress(io, &self.root, waiter)
             }
             Call::Io(io) if self.is_tty(&io.open) => {
-                self.tty.as_mut().unwrap().progress(io, &self.root, bit)
+                self.tty.as_mut().unwrap().progress(io, &self.root, waiter)
             }
             Call::Io(io) if self.console(&io.open) => io.stream(&self.root),
             Call::Unix(req) => {
-                let result = req.progress(self, bit);
+                let result = req.progress(self, waiter);
                 if let Some(page) = req.take_page() {
                     return self.handoff(call, Step::Page(page));
                 }
                 result.into()
             }
-            Call::Epoll(wait) => wait.progress(self, bit),
-            Call::Io(io) if matches!(io.open.object, Object::Watch(_)) => io.watch(&self.root, bit),
+            Call::Epoll(wait) => wait.progress(self, waiter),
+            Call::Io(io) if matches!(io.open.object, Object::Watch(_)) => {
+                io.watch(&self.root, waiter)
+            }
             Call::Io(io) if matches!(io.open.object, Object::Event(_)) => {
-                io.counter(&self.root, bit)
+                io.counter(&self.root, waiter)
             }
             Call::Io(io) => {
                 if let Some(page) = io.pipe_page(&self.root) {
                     return self.handoff(call, Step::Page(page));
                 }
-                io.pipe_progress(&self.root, bit).into()
+                io.pipe_progress(&self.root, waiter).into()
             }
-            Call::Fifo(pending) => pending.progress(self, bit),
-            Call::Poll(poll) => poll.progress(self, bit),
+            Call::Fifo(pending) => pending.progress(self, waiter),
+            Call::Poll(poll) => poll.progress(self, waiter),
         };
         if self.root.query_needed() {
             return self.query(call);

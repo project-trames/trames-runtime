@@ -3,9 +3,11 @@
 """Render a local page with unmodified Firefox and reopen the PNG in a fresh VM."""
 import argparse
 import base64
+import hashlib
 import io
 import os
 from pathlib import Path
+from statistics import median
 import struct
 import zlib
 import subprocess
@@ -31,6 +33,7 @@ def report(result, reader=False):
             or fields[b'FAULT'] != b'0 0 0'):
         message = result.stdout if reader else bytes.fromhex(fields[b'OUTPUT'].decode())
         raise ValueError(f'Guest failure {message[:1024]!r}')
+    return int(status[4]), tuple(map(int, fields[b'TASKS'].split()))
 
 
 def verify(png):
@@ -103,7 +106,14 @@ def render(args):
     argv = ['/' + APP + '/firefox-esr', '--headless', '--window-size', '960,540',
             '--screenshot', output, 'file:///render.html']
     args.output.mkdir(parents=True, exist_ok=True)
-    for i, image in enumerate(args.images):
+    # One archive and command line for the entire comparison. Alternate
+    # AB and BA. Each boot and each readback still has its own fresh VM.
+    order = (list(range(len(args.images))) if not args.pairs else
+             [k for n in range(args.pairs) for k in (n % 2, 1 - n % 2)])
+    elapsed = [[], []]
+    baseline = None
+    for i, k in enumerate(order):
+        image = args.images[k]
         print(image, flush=True)
         with tempfile.TemporaryDirectory() as tmp:
             ram = Path(tmp) / 'image.ram'
@@ -112,7 +122,7 @@ def render(args):
             child = subprocess.run([args.runner, ram, '--store', *store], capture_output=True,
                                    env={**os.environ, 'TRAMES_GUEST_SERVICE_TEST': '1',
                                         'TRAMES_GUEST_TIMEOUT_REPORT': '1'}, timeout=36)
-            report(child)
+            ns, tasks = report(child)
             ram.write_bytes(bundle(image, reader, ['/bin/base64', '-w0', output], b''))
             read = subprocess.run([args.runner, ram, '--tty-store', *store],
                                   input=b'\x04', capture_output=True, timeout=8)
@@ -121,6 +131,17 @@ def render(args):
             verify(png)
             print('verified PNG', len(png), flush=True)
             (args.output / f'firefox-{i}.png').write_bytes(png)
+            if args.pairs:
+                digest = hashlib.sha256(png).hexdigest()
+                if baseline is None:
+                    baseline = digest
+                if digest != baseline:
+                    raise ValueError(f'inconsistent render at boot {i}: {digest}')
+                elapsed[k].append(ns)
+                print('sample', i, 'AB'[k], ns, 'tasks', *tasks, digest, flush=True)
+    if args.pairs:
+        for label, rows in zip('AB', elapsed):
+            print(label, 'render ns', rows, 'median', median(rows), 'max', max(rows))
 
 
 if __name__ == '__main__':
@@ -128,4 +149,9 @@ if __name__ == '__main__':
     for key in ('runner', 'root', 'fonts', 'tools', 'output'):
         parser.add_argument(key, type=Path)
     parser.add_argument('images', type=Path, nargs='+')
-    render(parser.parse_args())
+    parser.add_argument('--pairs', type=int, default=0,
+                        help='compare two images in alternating launch order')
+    args = parser.parse_args()
+    if args.pairs < 0 or (args.pairs and len(args.images) != 2):
+        parser.error('--pairs needs a positive count and exactly two images')
+    render(args)

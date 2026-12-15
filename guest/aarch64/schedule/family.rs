@@ -7,7 +7,7 @@ use alloc::{rc::Rc, sync::Arc};
 mod groups;
 use groups::recipient;
 pub(super) use groups::{exit_status, hold, join, leave, pid, task_pid};
-pub use groups::{members, terminate, visit_siblings};
+pub use groups::{member, terminate, visit_siblings};
 pub(super) mod pidfd;
 pub use pidfd::{getfd as pidfd_getfd, open as pidfd_open};
 use trames_kernel::{
@@ -32,19 +32,25 @@ struct Child {
     uid: u32,
 }
 struct Family {
-    threads: [Option<Rc<files::pidfd::Target>>; TASKS],
-    children: [Option<Child>; TASKS],
-    waiting: [Option<Call<Key>>; TASKS],
+    threads: Slots<Option<Rc<files::pidfd::Target>>>,
+    children: alloc::vec::Vec<Option<Child>>,
+    waiting: Slots<Option<Call<Key>>>,
 }
 struct Single(RefCell<Family>);
 // SAFETY: used only on CPU 0 in the single-CPU dynamic profile. All
 // borrows end before returning to assembly, including when parking.
 unsafe impl Sync for Single {}
-static FAMILY: Single = Single(RefCell::new(Family {
-    threads: [const { None }; TASKS],
-    children: [const { None }; TASKS],
-    waiting: [const { None }; TASKS],
-}));
+const EMPTY: Family = Family {
+    threads: Slots::new([const { None }; BOOT]),
+    children: alloc::vec::Vec::new(),
+    waiting: Slots::new([const { None }; BOOT]),
+};
+static FAMILY: Single = Single(RefCell::new(EMPTY));
+pub(super) fn prepare(index: usize) -> Result<(), u32> {
+    let mut family = FAMILY.0.borrow_mut();
+    family.threads.ensure(index, || None)?;
+    family.waiting.ensure(index, || None)
+}
 
 fn count(index: usize) {
     // SAFETY: single writer to the private process report.
@@ -55,10 +61,8 @@ fn count(index: usize) {
 }
 
 pub(super) fn release() {
-    let mut family = FAMILY.0.borrow_mut();
-    family.threads.fill_with(|| None);
-    family.children.fill_with(|| None);
-    family.waiting.fill_with(|| None);
+    *FAMILY.0.borrow_mut() = EMPTY;
+    groups::release();
 }
 
 pub(crate) struct ProcessView {
@@ -100,7 +104,7 @@ pub(crate) fn view(pid: u32) -> Result<ProcessView, u32> {
     // that case query a surviving member, never the new slot occupant.
     let (slot, sleeping) = {
         let queue = smp::lock(&QUEUE);
-        let mut slot = members.trailing_zeros() as usize;
+        let mut slot = members.iter().next().unwrap();
         let mut sleeping = false;
         if let Some(run) = queue.as_ref() {
             if let Some(i) = run
@@ -115,7 +119,8 @@ pub(crate) fn view(pid: u32) -> Result<ProcessView, u32> {
         }
         (slot, sleeping)
     };
-    let mut source = SLOTS[slot].0.borrow_mut();
+    let handle = owned(slot);
+    let mut source = handle.0.borrow_mut();
     let space = Some(
         child
             .and_then(|c| c.borrowed)
@@ -136,7 +141,7 @@ pub(crate) fn view(pid: u32) -> Result<ProcessView, u32> {
         start,
         exit: 0,
         space,
-        threads: members.count_ones(),
+        threads: members.len(),
         state,
         task,
     })
@@ -175,7 +180,7 @@ pub fn exiting() -> bool {
 }
 
 pub fn isolated() -> bool {
-    members().is_power_of_two()
+    groups::isolated()
 }
 
 pub fn create(
@@ -192,6 +197,7 @@ pub fn create(
         || true,
         || args.flags & CLONE_NEWNS != 0 && process::sys_admin(),
     )?;
+    process::check_birth()?;
     if plan.threaded {
         if request.cgroup.is_some() {
             return Err(95);
@@ -209,24 +215,28 @@ pub fn create(
     files::check_fork()?;
     let domain = files::group_admit(request.cgroup)?;
     let (group, session) = ids();
-    let mut family = FAMILY.0.borrow_mut();
-    let child = family
-        .children
-        .iter_mut()
-        .find(|v| v.is_none())
-        .ok_or(11u32)?;
-    let task = {
-        let mut owner = smp::lock(&QUEUE);
-        let q = &mut owner.get_or_insert_with(Run::default).queue;
-        q.reserve().ok_or(11u32)?
+    // A waitable zombie retains its own record, independent of reusable
+    // execution slots. Reserve its storage before issuing a PID.
+    let index = {
+        let mut f = FAMILY.0.borrow_mut();
+        match f.children.iter().position(Option::is_none) {
+            Some(i) => i,
+            None => {
+                f.children.try_reserve(1).map_err(|_| 12u32)?;
+                f.children.push(None);
+                f.children.len() - 1
+            }
+        }
     };
+    let task = reserve()?;
+    let mut family = FAMILY.0.borrow_mut();
+    let child = &mut family.children[index];
     // The task has not been published. Namespace copying can fail,
     // and must happen without the queue spinlock or any parent effects.
     if let Err(e) = files::prepare_context(task.slot, plan.new_mounts) {
         let mut owner = smp::lock(&QUEUE);
         let q = &mut owner.as_mut().unwrap().queue;
-        q.state[task.slot] = (0, State::Empty);
-        q.free |= 1 << task.slot;
+        q.release(task);
         return Err(e);
     }
     groups::begin(bank, task);
@@ -240,7 +250,8 @@ pub fn create(
     files::fork(task.slot, task.tid, domain);
     let state = process::fork(plan.share_vm, plan.clear_sighand, task.tid);
     {
-        let mut slot = SLOTS[task.slot].0.borrow_mut();
+        let handle = owned(task.slot);
+        let mut slot = handle.0.borrow_mut();
         slot.bank = bank;
         slot.addresses = Some(ThreadAddresses::new(plan.clear_tid));
         slot.state = Some(state);
@@ -305,7 +316,7 @@ pub(super) fn exit(pid: u32, status: u64, failure: bool) {
                 wake_parent(caller);
             }
             child.uid = process::ids()[0];
-            let (auto, wake) = SLOTS[parent.slot]
+            let (auto, wake) = owned(parent.slot)
                 .0
                 .borrow_mut()
                 .state
@@ -509,7 +520,7 @@ pub fn exec() {
         child.execed = true;
         child.record.exec();
     }
-    SLOTS[active().slot].0.borrow_mut().addresses = None;
+    owned(active().slot).0.borrow_mut().addresses = None;
     count(1);
 }
 

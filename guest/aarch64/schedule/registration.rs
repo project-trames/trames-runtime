@@ -26,16 +26,12 @@ pub(crate) fn live(tid: u32) -> Result<usize, u32> {
 // Only the dynamic single-CPU profile calls this. Snapshot identities
 // before borrowing any task policy or process-group metadata.
 pub(crate) fn visit(mut f: impl FnMut(u32, u32, &mut process::State)) {
-    let states = smp::lock(&QUEUE).as_ref().map(|run| run.queue.state);
-    let Some(states) = states else {
-        with_state(|s| f(active().tid, family::ids().0, s));
-        return;
-    };
-    for (id, (tid, status)) in states.into_iter().enumerate() {
+    for (id, (tid, status)) in task_states() {
         if status == State::Empty {
             continue;
         }
-        let mut slot = SLOTS[id].0.borrow_mut();
+        let handle = owned(id);
+        let mut slot = handle.0.borrow_mut();
         let tgid = family::pid(slot.bank);
         if let Some(group) = family::group_of(tgid) {
             f(tid, group, slot.state.get_or_insert_with(Default::default));
@@ -44,7 +40,8 @@ pub(crate) fn visit(mut f: impl FnMut(u32, u32, &mut process::State)) {
 }
 pub fn target<T>(tid: u32, f: impl FnOnce(&mut process::State) -> T) -> Result<T, u32> {
     let id = live(tid)?;
-    let mut slot = SLOTS[id].0.borrow_mut();
+    let handle = owned(id);
+    let mut slot = handle.0.borrow_mut();
     Ok(f(slot.state.get_or_insert_with(Default::default)))
 }
 
@@ -53,7 +50,7 @@ pub fn robust(number: u32, a: [u64; 6]) -> Result<u64, u32> {
         if a[1] != 24 {
             return Err(22);
         }
-        SLOTS[active().slot]
+        owned(active().slot)
             .0
             .borrow_mut()
             .addresses
@@ -66,7 +63,8 @@ pub fn robust(number: u32, a: [u64; 6]) -> Result<u64, u32> {
         a,
         |tid| {
             let id = live(tid)?;
-            let mut slot = SLOTS[id].0.borrow_mut();
+            let handle = owned(id);
+            let mut slot = handle.0.borrow_mut();
             if slot.bank != memory::bank() {
                 process::inspect(slot.state.get_or_insert_with(Default::default))?;
             }
@@ -102,7 +100,7 @@ impl Words for User {
 // Called before the old address space is detached. The Guest admits no
 // PI waits, so a tagged word cannot have a pending ownership transfer.
 pub fn release_robust() {
-    let head = SLOTS[active().slot]
+    let head = owned(active().slot)
         .0
         .borrow()
         .addresses

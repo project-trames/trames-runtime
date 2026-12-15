@@ -2,7 +2,6 @@
 //! AF_UNIX, loopback TCP and Netlink in the single-vCPU launch namespace. Pending connections own
 //! their server endpoint. Names, peers and readiness waits never own an OFD.
 use super::{event::Notify, *};
-use crate::schedule::TaskMask;
 use crate::{irq, schedule, time};
 use alloc::{collections::VecDeque, rc::Weak, sync::Arc, vec, vec::Vec};
 use core::{cell::Cell, time::Duration};
@@ -464,11 +463,11 @@ impl Request {
     pub(super) fn restartable(&self) -> bool {
         self.deadline.is_none()
     }
-    pub(super) fn progress(&mut self, files: &mut Files, bit: TaskMask) -> Option<ResultCode> {
+    pub(super) fn progress(&mut self, files: &mut Files, waiter: usize) -> Option<ResultCode> {
         let socket = self.open.socket().unwrap();
-        socket.notify.remove(bit);
+        socket.notify.remove(waiter);
         if let Some(other) = self.other.take() {
-            other.remove(bit)
+            other.remove(waiter)
         }
         if let Operation::Import(import, n, a) = &mut self.op {
             match import.operation(files, socket, *n, *a, &mut self.pages) {
@@ -522,9 +521,9 @@ impl Request {
             return None;
         }
         if result == Err(11) && !nonblock && !expired && !interrupted {
-            socket.notify.add(bit);
+            socket.notify.add(waiter);
             if let Some(other) = &self.other {
-                other.add(bit)
+                other.add(waiter)
             }
             if let Some(at) = self.deadline {
                 schedule::alarm(at, None)
