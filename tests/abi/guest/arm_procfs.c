@@ -298,8 +298,37 @@ static int zombie_score(void){
     check(call(63,fd,buf,1)==-3 && call(64,fd,"10",2)==-3);
     return 0;
 }
+static int pinned(void){
+    enum { N = 900 };
+    int held[N],info[32];
+    char path[32]="/proc/";
+    for(int i=0;i<N;i++){
+        long child=fork();
+        if(!child)return 0;
+        check(child>0);
+        check(!six(95,1,child,info,4|0x1000000,0,0));
+        decimal(path+6,child);
+        held[i]=open(path);
+        check(held[i]>=0 && reap(child));
+    }
+    for(int i=0;i<N;i+=2){closefd(held[i]);}
+    long child=fork();
+    if(!child)return 0;
+    check(child>0 && !six(95,1,child,info,4|0x1000000,0,0));
+    decimal(path+6,child);
+    int dir=open(path);
+    check(dir>=0 && view(dir,"stat") && num(buf)==child);
+    for(int i=1;i<N;i+=2){
+        check(at(held[i],"stat")==-3);
+        closefd(held[i]);
+    }
+    check(view(dir,"stat") && num(buf)==child && reap(child));
+    closefd(dir);
+    return 0;
+}
 int main(int argc,char **argv){
     check(argc==2);
+    if(eq(argv[1],"pinned"))return pinned();
     if(eq(argv[1],"executable"))return executable();
     if(eq(argv[1],"replace"))return replace_image();
     if(eq(argv[1],"after-replace")){check(link_is(-100,EXE,"/usr/bin/probe"));return 0;}

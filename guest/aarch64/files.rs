@@ -31,11 +31,9 @@ pub(crate) fn select_bytes(count: u32) -> u64 {
 }
 
 pub fn check_fork() -> Result<(), u32> {
-    let owner = FILES.0.borrow();
-    let files = owner.as_ref().unwrap();
-    if !files.root.proc_room() {
-        return Err(11);
-    }
+    let mut owner = FILES.0.borrow_mut();
+    let files = owner.as_mut().unwrap();
+    files.root.reserve_proc()?;
     files.table.check_copy()
 }
 const CWD: u32 = (-100i32) as u32;

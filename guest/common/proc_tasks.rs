@@ -23,8 +23,9 @@ const NAMES: [&[u8]; 11] = [
     b"exe",
     b"maps",
 ];
-const LIMIT: usize = 813;
-const _: () = assert!(NAMES.len() * LIMIT <= WIDTH - FIXED);
+// A mounted tree and the built-in proc tree each own WIDTH inode IDs.
+// Directory cookies and pinned descriptions refer to stable row indices.
+const ROWS: usize = (WIDTH - FIXED) / NAMES.len();
 const PATH_BYTES: usize = {
     let mut total = 0;
     let mut i = 0;
@@ -84,7 +85,26 @@ impl Row {
     }
 }
 #[derive(Default)]
-pub(super) struct Processes(Vec<Box<Row>>);
+pub(super) struct Processes(Vec<Option<Box<Row>>>);
+
+impl Processes {
+    fn live(&self, pid: u32) -> Option<(usize, &Row)> {
+        self.0.iter().enumerate().find_map(|(i, slot)| {
+            let row = slot.as_deref()?;
+            (row.live && row.pid == pid).then_some((i, row))
+        })
+    }
+
+    fn row(&self, i: usize) -> &Row {
+        self.0[i].as_deref().unwrap()
+    }
+
+    fn trim(&mut self) {
+        while self.0.last().is_some_and(Option::is_none) {
+            self.0.pop();
+        }
+    }
+}
 
 fn parts(id: usize) -> (usize, usize) {
     let n = index(id) - FIXED;
@@ -102,18 +122,27 @@ fn number(row: usize, leaf: usize) -> usize {
 }
 
 impl Root {
-    pub fn proc_room(&self) -> bool {
-        let rows = &self.3.processes.0;
-        rows.len() < LIMIT || rows.iter().any(|r| r.reusable())
+    pub fn reserve_proc(&mut self) -> Result<(), u32> {
+        // Last close can occur outside the descriptor table (SCM_RIGHTS,
+        // detached mounts). Collect released rows before fork admission.
+        // Never move a surviving row to fill a hole.
+        let table = &mut self.3.processes;
+        for slot in &mut table.0 {
+            if slot.as_deref().is_some_and(Row::reusable) {
+                *slot = None;
+            }
+        }
+        table.trim();
+        if table.0.iter().any(Option::is_none) {
+            return Ok(());
+        }
+        if table.0.len() == ROWS {
+            return Err(12);
+        }
+        table.0.try_reserve(1).map_err(|_| 12)
     }
     fn adjustment(&self, pid: u32) -> Result<&Adjustment, u32> {
-        self.3
-            .processes
-            .0
-            .iter()
-            .find(|r| r.live && r.pid == pid)
-            .map(|r| &r.oom)
-            .ok_or(3)
+        self.3.processes.live(pid).map(|(_, r)| &r.oom).ok_or(3)
     }
     // Threads select their group row via tgid. Exec keeps the row, fork
     // copies the score and its privileged floor as one snapshot.
@@ -121,21 +150,14 @@ impl Root {
         let oom = parent
             .map(|p| self.adjustment(p).unwrap().fork())
             .unwrap_or_default();
-        let image = parent.and_then(|p| {
-            self.3
-                .processes
-                .0
-                .iter()
-                .find(|r| r.live && r.pid == p)?
-                .image
-                .clone()
-        });
+        let image = parent.and_then(|p| self.3.processes.live(p)?.1.image.clone());
         let rows = &mut self.3.processes.0;
-        if let Some(row) = rows.iter_mut().find(|row| row.reusable()) {
-            **row = Row::new(pid, oom, image);
+        let row = Some(Box::new(Row::new(pid, oom, image)));
+        if let Some(slot) = rows.iter_mut().find(|s| s.is_none()) {
+            *slot = row;
         } else {
-            assert!(rows.len() < LIMIT);
-            rows.push(Box::new(Row::new(pid, oom, image)));
+            debug_assert!(rows.len() < ROWS);
+            rows.push(row);
         }
     }
     pub fn set_image(&mut self, pid: u32, image: Option<crate::files::ExecFiles>) {
@@ -143,6 +165,7 @@ impl Root {
             .processes
             .0
             .iter_mut()
+            .flatten()
             .find(|r| r.live && r.pid == pid)
             .unwrap()
             .image = image;
@@ -164,10 +187,8 @@ impl Root {
         let image = self
             .3
             .processes
-            .0
-            .iter()
-            .find(|r| r.live && r.pid == pid)
-            .and_then(|r| r.image.as_ref())
+            .live(pid)
+            .and_then(|(_, r)| r.image.as_ref())
             .ok_or(2u32)?;
         crate::schedule::family::inspect_proc(pid).map_err(|e| if e == 3 { 2 } else { e })?;
         Ok(image.0.image_path(self))
@@ -180,14 +201,7 @@ impl Root {
         if writing {
             return Err(13);
         }
-        let (index, row) = self
-            .3
-            .processes
-            .0
-            .iter()
-            .enumerate()
-            .find(|(_, r)| r.live && r.pid == pid)
-            .ok_or(3u32)?;
+        let (index, row) = self.3.processes.live(pid).ok_or(3u32)?;
         let space = if pid == crate::schedule::current().tgid {
             Some(crate::memory::owner_id())
         } else {
@@ -205,18 +219,23 @@ impl Root {
     }
 
     pub(crate) fn maps_alive(&self, index: usize, pin: &alloc::rc::Weak<()>) -> bool {
-        let row = &self.3.processes.0[index];
-        row.live && core::ptr::eq(Rc::as_ptr(&row.pin), pin.as_ptr())
-    }
-
-    pub fn proc_reap(&mut self, pid: u32) {
         self.3
             .processes
             .0
-            .iter_mut()
-            .find(|r| r.pid == pid && r.live)
-            .unwrap()
-            .live = false;
+            .get(index)
+            .and_then(Option::as_deref)
+            .is_some_and(|row| row.live && core::ptr::eq(Rc::as_ptr(&row.pin), pin.as_ptr()))
+    }
+
+    pub fn proc_reap(&mut self, pid: u32) {
+        let table = &mut self.3.processes;
+        let i = table.live(pid).unwrap().0;
+        let row = table.0[i].as_deref_mut().unwrap();
+        row.live = false;
+        if row.reusable() {
+            table.0[i] = None;
+            table.trim();
+        }
     }
     pub fn proc_numeric(&self, id: usize) -> bool {
         id >= MAX
@@ -235,14 +254,14 @@ impl Root {
     }
     pub(super) fn proc_number(&self, id: usize) -> u64 {
         let (i, k) = parts(id);
-        (11 << 48) | (1 << 40) | ((self.3.processes.0[i].pid as u64) << 4) | k as u64
+        (11 << 48) | (1 << 40) | ((self.3.processes.row(i).pid as u64) << 4) | k as u64
     }
     pub(super) fn proc_pin(&self, id: usize) -> Rc<()> {
-        self.3.processes.0[parts(id).0].pin.clone()
+        self.3.processes.row(parts(id).0).pin.clone()
     }
     pub(super) fn proc_node(&self, id: usize) -> Node<'_> {
         let (i, k) = parts(id);
-        let row = &self.3.processes.0[i];
+        let row = self.3.processes.row(i);
         Node {
             name: row.path(k),
             mode: match NAMES[k] {
@@ -268,10 +287,9 @@ impl Root {
         }
     }
     pub(super) fn proc_child(&self, dir: usize, part: &[u8]) -> Option<Result<usize, u32>> {
-        let rows = &self.3.processes.0;
         if self.proc_numeric(dir) {
             let (i, k) = parts(dir);
-            if !rows[i].live {
+            if !self.3.processes.row(i).live {
                 return Some(Err(3));
             }
             if k != 0 {
@@ -289,8 +307,14 @@ impl Root {
             return None;
         }
         Some(
-            rows.iter()
-                .position(|r| r.live && &r.path(0)[b"/proc/".len()..] == part)
+            self.3
+                .processes
+                .0
+                .iter()
+                .position(|r| {
+                    r.as_deref()
+                        .is_some_and(|r| r.live && &r.path(0)[b"/proc/".len()..] == part)
+                })
                 .map(|i| base(dir) + number(i, 0))
                 .ok_or(2),
         )
@@ -299,7 +323,7 @@ impl Root {
         let rows = &self.3.processes.0;
         if self.proc_numeric(dir) {
             let (i, k) = parts(dir);
-            if !rows[i].live || k != 0 {
+            if !self.3.processes.row(i).live || k != 0 {
                 return None;
             }
             let leaf = pos as usize - 1;
@@ -311,6 +335,7 @@ impl Root {
         rows.iter()
             .enumerate()
             .skip((pos as usize).saturating_sub(COOKIE))
+            .filter_map(|(i, slot)| Some((i, slot.as_deref()?)))
             .find(|(_, r)| r.live)
             .map(|(i, r)| {
                 (
@@ -380,7 +405,7 @@ impl Root {
     pub(super) fn proc_target(&self, id: usize, owner: u32) -> Option<(u32, &[u8])> {
         if self.proc_numeric(id) {
             let (i, k) = parts(id);
-            return Some((self.3.processes.0[i].pid, NAMES[k]));
+            return Some((self.3.processes.row(i).pid, NAMES[k]));
         }
         if (id < MAX && self.3.builtin_proc)
             || self.mounted(id).is_some_and(|m| m.tree.magic == 0x9fa0)
