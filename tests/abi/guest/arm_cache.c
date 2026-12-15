@@ -251,7 +251,7 @@ static int rollback(void) {
 }
 // Run the same provider recovery and cold user-copy matrix in both windows.
 #ifdef HIGH_MAPPINGS
-static word hint=5UL<<30;
+static word hint=1UL<<40;
 static long high_map(word a,word n,word p,word flags,long fd,word pos){
     if(!a){a=hint;hint+=(n+4095)&~4095UL;}
     long result=six(222,a,n,p,flags,fd,pos);

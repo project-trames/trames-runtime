@@ -43,15 +43,15 @@ fn tasks() -> (Snapshot, usize, u32) {
     )
 }
 
-fn ram(root: &mut Root, info: &mut Snapshot) -> (usize, usize) {
+fn ram(root: &mut Root, info: &mut Snapshot) -> (usize, usize, usize) {
     // As in statfs, drop unlinked inodes after the last FD or mapping
     // has gone away before sampling either heap or shmem charges.
     root.reap_ram();
-    let (total, free, private, cached) = memory::usage();
+    let (total, free, private, cached, tables) = memory::usage();
     info.total = total as u64;
     info.free = free as u64 & !4095;
     info.shared = root.shared_bytes();
-    (private, cached)
+    (private, cached, tables)
 }
 
 pub fn sysinfo(root: &mut Root, at: u64) -> Result<u64, u32> {
@@ -93,7 +93,7 @@ pub fn proc_file(root: &mut Root, id: usize) -> Option<Vec<u8>> {
         }
         b"/proc/meminfo" => {
             let mut info = Snapshot::default();
-            let (anon, cached) = ram(root, &mut info);
+            let (anon, cached, tables) = ram(root, &mut info);
             let free = info.free / 1024;
             // No swap or reclaimable LRU in this profile. Pinned shmem
             // already belongs to the occupied file or allocator pools.
@@ -107,7 +107,8 @@ pub fn proc_file(root: &mut Root, id: usize) -> Option<Vec<u8>> {
                  SwapTotal: {:>13} kB\n\
                  SwapFree: {:>14} kB\n\
                  AnonPages: {:>13} kB\n\
-                 Shmem: {:>17} kB\n",
+                 Shmem: {:>17} kB\n\
+                 PageTables: {:>12} kB\n",
                 info.total / 1024,
                 free,
                 free,
@@ -117,7 +118,8 @@ pub fn proc_file(root: &mut Root, id: usize) -> Option<Vec<u8>> {
                 0,
                 0,
                 anon / 1024,
-                info.shared / 1024
+                info.shared / 1024,
+                tables / 1024
             )
         }
         _ => return None,
@@ -199,6 +201,7 @@ pub fn process_file(pid: u32, leaf: &[u8]) -> Result<Vec<u8>, u32> {
             if let Some(id) = view.space {
                 let (bytes, rss) = memory::footprint(id);
                 writeln!(text, "VmSize:\t{} kB\nVmRSS:\t{} kB", bytes / 1024, rss * 4).unwrap();
+                writeln!(text, "VmPTE:\t{} kB", memory::page_table_kb(id)).unwrap();
             }
             writeln!(
                 text,

@@ -16,7 +16,7 @@ pub(super) use context::{invalidate, low_entry};
 mod pages;
 pub(crate) use pages::{bind_image, footprint, Maps};
 mod sparse;
-pub(crate) use sparse::{prepare_stack, STACK_TOP, STREAMS};
+pub(crate) use sparse::{page_table_kb, prepare_stack, STACK_TOP, STREAMS};
 pub(crate) const ADDRESS_BYTES: u64 = SIZE + sparse::SIZE;
 pub(crate) use backing::{changed, Frame as FileFrame};
 pub(super) use pages::admit;
@@ -55,18 +55,20 @@ const TABLES: u64 = 400 << 20;
 const SMALL_HEAP: usize = 412 << 20;
 const HEAP: usize = 414 << 20;
 const EXTENDED_END: u64 = 510 << 20;
-pub(crate) fn usage() -> (usize, usize, usize, usize) {
+pub(crate) fn usage() -> (usize, usize, usize, usize, usize) {
     let (files, held) = backing::usage();
     let (heap, used) = crate::arena::usage();
     let (resident, cached) = frames::bytes();
-    // Only reusable frame and heap grants. Exclude archive, tables,
+    let dynamic = (0..BANKS).map(sparse::table_pages).sum::<usize>() * PAGE_SIZE as usize;
+    // Only reusable frame and heap grants. Exclude archive, permanent tables,
     // reserved stacks and exec staging, none of which can satisfy faults.
     let total = BANKS * (SIZE as usize + sparse::CAPACITY) + files + heap;
     (
         total,
         total - resident - held - used,
-        resident - cached,
+        resident - cached - dynamic,
         cached,
+        dynamic + BANKS * sparse::PERMANENT * PAGE_SIZE as usize,
     )
 }
 fn extended_heap() -> bool {

@@ -83,7 +83,6 @@ pub(super) fn init(archive: core::ops::Range<usize>) {
             (root as *mut u64).write(l1 | 3);
             (l1 as *mut u64).write(l2 | 3);
             (l2 as *mut u64).write((l2 + PAGE_SIZE) | 3);
-            sparse::install(id, l1);
             for offset in (0..SIZE).step_by(BLOCK as usize) {
                 let slot = (l2 + 8 * ((BASE + offset) / BLOCK)) as *mut u64;
                 slot.write((table(id) as u64 + offset / PAGE_SIZE * 8) | 3);

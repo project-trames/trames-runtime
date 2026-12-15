@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Private frames are independent of the process slot. Dense leaves and
-//! sparse leaves together can name at most COUNT pages even after every
+//! sparse leaves and their page tables together can name at most COUNT pages even after every
 //! fork has split. Only EL1 on the dynamic boot CPU changes references.
 use super::*;
 use core::num::NonZeroU32;
@@ -13,7 +13,7 @@ const _: () = assert!(
     COUNT.is_multiple_of(64)
         && COUNT < u32::MAX as usize
         && size_of::<State>() <= BLOCK as usize
-        && REFS as usize + PER_BANK * size_of::<FrameInfo>() <= sparse::L3 as usize
+        && REFS as usize + PER_BANK * size_of::<FrameInfo>() <= sparse::DATA as usize
 );
 
 struct State {
@@ -140,7 +140,8 @@ pub(super) fn release(pa: u64) {
 }
 
 // No separate overcommit policy. Dense slots are bounded by their VA
-// window and sparse slots by Space::count, including inherited pages.
+// window and sparse slots by Space::count + Space::tables,
+// including inherited pages.
 pub(super) fn allocate(data: &[u8]) -> u64 {
     let pa = with(|s| {
         while s.used[s.next] == u64::MAX {

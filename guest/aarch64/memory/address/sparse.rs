@@ -4,6 +4,7 @@
 //! private frame while PROT_NONE hides it. Page-table accesses are volatile.
 use super::*;
 mod files;
+mod tables;
 use crate::files::Description;
 use crate::memory::{publish, FRAME, USER, ZERO};
 use alloc::vec::Vec;
@@ -21,10 +22,8 @@ use trames_execution::{
 pub(super) const GRANT: u64 = 20 << 30;
 pub(super) const STRIDE: u64 = 512 << 20;
 pub(super) const BYTES: u64 = STRIDE * BANKS as u64;
-const L2: u64 = 2 << 20;
-// Per-bank permanent roots occupy the gap between sparse L2 and L3.
+// Permanent supervisor roots. All sparse descendants use the frame pool.
 const ROOT: u64 = 3 << 20;
-pub(super) const L3: u64 = 16 << 20;
 // Bank zero reserves two MiB for optional EL1 stream rings.
 pub(crate) const STREAMS: u64 = GRANT + (4 << 20);
 // The dense map fits in each bank's supervisor gap, beyond all stream rings.
@@ -36,16 +35,20 @@ pub(super) const ROOT_ROOM: u64 = STREAMS - GRANT - ROOT;
 pub(super) fn root(id: usize) -> u64 {
     base(id) + ROOT
 }
-pub(super) const DATA: u64 = 32 << 20;
+pub(super) const DATA: u64 = 16 << 20;
 pub(super) const CAPACITY: usize = (STRIDE - DATA) as usize;
 pub(super) const CONTROL: u64 = 12 << 20;
 const START: u64 = 4 << 30;
-pub(crate) const SIZE: u64 = 8 << 30;
-const END: u64 = START + SIZE;
+// Keep explicit low mappings compatible. Skip every direct alias and
+// the largest possible archive window, regardless of the current grant.
+const HIGH: u64 = 1 << 36;
+const END: u64 = 1 << 48;
+const WINDOWS: [core::ops::Range<u64>; 2] = [START..FIRST, HIGH..END];
+pub(crate) const SIZE: u64 = FIRST - START + END - HIGH;
 pub(crate) const STACK_TOP: u64 = END;
 const STACK_LOW: u64 = STACK_TOP - STACK_SIZE as u64;
 const GUARD: u64 = 256 * PAGE_SIZE;
-const TABLE_COUNT: usize = (SIZE / BLOCK) as usize;
+const PAGES: usize = CAPACITY / PAGE_SIZE as usize;
 
 struct Space {
     ranges: Ranges<65536>,
@@ -53,20 +56,19 @@ struct Space {
     // Private frames consume this bank's COW allowance. Shared volume
     // translations retain their clean frame in the file interval instead.
     count: usize,
+    tables: usize,
     volume: usize,
     stack: u64,
 }
 
 const _: () = assert!(
-    END <= FIRST
+    START < FIRST
+        && HIGH >= (ARCHIVE + ARCHIVE_MAX) as u64
         && BYTES.is_multiple_of(1 << 30)
         && GRANT + BYTES <= 1 << 36
-        && size_of::<Space>() <= L2 as usize
-        && L2 + TABLE_COUNT as u64 * 8 <= ROOT
+        && size_of::<Space>() <= ROOT as usize
         && STREAMS + (2 << 20) <= GRANT + METADATA
         && METADATA + size_of::<pages::Map>() as u64 <= CONTROL
-        && L3 + TABLE_COUNT as u64 * PAGE_SIZE <= DATA
-        && END <= 1 << 39
 );
 
 // Store the requested VMA permissions, including PROT_WRITE without
@@ -128,7 +130,26 @@ pub(super) fn footprint(id: usize) -> (u64, usize) {
 }
 
 pub(super) fn contains(va: u64) -> bool {
-    (START..END).contains(&va)
+    (START..FIRST).contains(&va) || (HIGH..END).contains(&va)
+}
+
+fn window_end(va: u64) -> u64 {
+    if va < FIRST {
+        FIRST
+    } else {
+        END
+    }
+}
+
+// Four permanent translation tables plus one L3 per dense block.
+pub(super) const PERMANENT: usize = 4 + ENTRIES / 512;
+pub(super) fn table_pages(id: usize) -> usize {
+    // SAFETY: procfs runs outside any map edit on the only dynamic CPU.
+    unsafe { (*state(id)).tables }
+}
+
+pub(crate) fn page_table_kb(id: usize) -> usize {
+    (PERMANENT + table_pages(id)) * (PAGE_SIZE as usize / 1024)
 }
 
 fn base(id: usize) -> u64 {
@@ -145,50 +166,29 @@ fn active<T>(f: impl FnOnce(&mut Space) -> T) -> T {
     unsafe { f(&mut *state(owner_id())) }
 }
 
-fn directory(id: usize, block: usize) -> *mut u64 {
-    ((base(id) + L2) as *mut u64).wrapping_add(block)
-}
-
-fn table(id: usize, block: usize) -> *mut u64 {
-    (base(id) + L3 + block as u64 * PAGE_SIZE) as *mut u64
-}
-
 pub(super) fn entry(va: u64) -> *mut u64 {
-    ((base(owner_id()) + L3) as *mut u64).wrapping_add(((va - START) / PAGE_SIZE) as usize)
-}
-
-pub(super) fn install(id: usize, l1: u64) {
-    for n in 0..SIZE >> 30 {
-        let slot = (l1 + ((START >> 30) + n) * 8) as *mut u64;
-        // SAFETY: the bank's root is unpublished during construction.
-        unsafe { slot.write((base(id) + L2 + n * PAGE_SIZE) | 3) }
-    }
+    tables::find(owner_id(), va).expect("unadmitted sparse page")
 }
 
 pub(super) fn reset(id: usize) {
     // SAFETY: the owner is detached and its ASID has been invalidated.
-    // PROT_NONE entries also hold references, even though invalid.
-    unsafe {
-        let s = &mut *state(id);
-        s.ranges.clear();
-        s.stack = 0;
-        if s.count != 0 || s.volume != 0 {
-            for b in 0..TABLE_COUNT {
-                if directory(id, b).read_volatile() == 0 {
-                    continue;
+    let s = unsafe { &mut *state(id) };
+    s.ranges.clear();
+    s.stack = 0;
+    if s.tables != 0 {
+        for window in WINDOWS {
+            let released = tables::walk(id, window, true, |_, ptr, pte| {
+                let pa = pte & FRAME;
+                unsafe { ptr.write_volatile(0) };
+                if pa != ZERO {
+                    s.retire(pa);
                 }
-                for i in 0..512 {
-                    let pa = table(id, b).add(i).read_volatile() & FRAME;
-                    if pa != 0 && pa != ZERO {
-                        s.retire(pa);
-                    }
-                }
-            }
-            assert_eq!((s.count, s.volume), (0, 0));
+            });
+            s.tables -= released;
         }
-        s.files = Files::default();
-        directory(id, 0).write_bytes(0, TABLE_COUNT);
     }
+    assert_eq!((s.count, s.volume, s.tables), (0, 0, 0));
+    s.files = Files::default();
 }
 
 pub(super) fn fork(child: usize) {
@@ -200,30 +200,26 @@ pub(super) fn fork(child: usize) {
         let dst = &mut *state(child);
         dst.ranges.copy_from(&src.ranges);
         dst.stack = src.stack;
-        assert_eq!((dst.count, dst.volume), (0, 0));
+        assert_eq!((dst.count, dst.volume, dst.tables), (0, 0, 0));
         dst.files = src.files.clone();
         dst.count = src.count;
         dst.volume = src.volume;
-        for b in 0..TABLE_COUNT {
-            let dest = directory(child, b);
-            if directory(parent, b).read_volatile() == 0 {
-                dest.write_volatile(0);
-                continue;
-            }
-            let target = table(child, b);
-            for i in 0..512 {
-                let mut pte = table(parent, b).add(i).read_volatile();
+        for window in WINDOWS {
+            tables::walk(parent, window, false, |va, ptr, mut pte| {
                 let frame = pte & FRAME;
-                if frame != 0 && frame != ZERO && !volume(frame) {
+                if frame != ZERO && !volume(frame) {
                     frames::retain(frame);
                     if pte & 1 != 0 && pte & crate::memory::RO == 0 {
                         pte |= crate::memory::RO;
-                        table(parent, b).add(i).write_volatile(pte);
+                        ptr.write_volatile(pte);
                     }
                 }
-                target.add(i).write_volatile(pte);
-            }
-            dest.write_volatile(target as u64 | 3);
+                // Same path as the parent, charged against the child's
+                // independent allowance. No allocation for vacant spans.
+                tables::ensure(child, va, &mut dst.tables, src.tables)
+                    .unwrap()
+                    .write_volatile(pte);
+            });
         }
     }
 }
@@ -269,38 +265,27 @@ impl Space {
     }
 
     fn update(&mut self, start: u64, end: u64, rights: Option<Permissions>) {
-        let mut at = start;
-        while at < end {
-            let block = ((at - START) / BLOCK) as usize;
-            let stop = end.min((at + 1).next_multiple_of(BLOCK));
-            // SAFETY: only a populated block has initialized leaf entries.
-            if unsafe { directory(owner_id(), block).read_volatile() } != 0 {
-                for va in (at..stop).step_by(PAGE_SIZE as usize) {
-                    let frame = unsafe { entry(va).read_volatile() } & FRAME;
-                    if frame == 0 {
-                        continue;
+        let released = tables::walk(owner_id(), start..end, rights.is_none(), |va, ptr, pte| {
+            let frame = pte & FRAME;
+            if let Some(p) = rights {
+                let writable = if volume(frame) {
+                    let r = self.files.get(va).unwrap();
+                    if p.execute {
+                        r.frame(va).unwrap().address(true);
                     }
-                    if let Some(p) = rights {
-                        let writable = if volume(frame) {
-                            let r = self.files.get(va).unwrap();
-                            if p.execute {
-                                r.frame(va).unwrap().address(true);
-                            }
-                            r.writable()
-                        } else {
-                            false
-                        };
-                        publish(va, translation(frame, p, writable));
-                    } else {
-                        publish(va, 0);
-                        if frame != ZERO {
-                            self.retire(frame);
-                        }
-                    }
+                    r.writable()
+                } else {
+                    false
+                };
+                crate::memory::publish_at(va, translation(frame, p, writable), ptr);
+            } else {
+                crate::memory::publish_at(va, 0, ptr);
+                if frame != ZERO {
+                    self.retire(frame);
                 }
             }
-            at = stop;
-        }
+        });
+        self.tables -= released;
     }
 }
 
@@ -352,20 +337,9 @@ pub(super) fn admit(va: u64, access: Access) -> bool {
         else {
             return false;
         };
-        let block = ((va - START) / BLOCK) as usize;
         let id = owner_id();
-        // SAFETY: descriptor is initially invalid. Publish only initialized
-        // tables. Intermediate translation faults are retried inside EL1.
-        let pte = unsafe {
-            let dir = directory(id, block);
-            if dir.read_volatile() == 0 {
-                let leaf = table(id, block);
-                leaf.write_bytes(0, 512);
-                asm!("dsb ishst", options(nostack));
-                dir.write_volatile(leaf as u64 | 3);
-            }
-            entry(va).read_volatile()
-        };
+        // SAFETY: no map edit or task switch can race this admission.
+        let pte = tables::find(id, va).map_or(0, |ptr| unsafe { ptr.read_volatile() });
         let old = pte & FRAME;
         let aligned = va & !(PAGE_SIZE - 1);
         let write = access == Access::Write;
@@ -383,40 +357,43 @@ pub(super) fn admit(va: u64, access: Access) -> bool {
             }
             return true;
         }
-        let full = s.count == CAPACITY / PAGE_SIZE as usize;
-        let mut writable = false;
-        let frame = if let Some(file) = s.files.get(aligned) {
-            if file.beyond(aligned) {
-                return false;
-            }
-            if let Some(clean) = file.frame(aligned) {
-                if clean.cold() {
-                    return false;
-                }
-                writable = file.writable();
-                if write && !writable {
-                    if full {
-                        return false;
-                    }
-                    frames::duplicate(clean.address(false))
-                } else {
-                    clean.address(rights.execute)
-                }
+        let file = s.files.get(aligned);
+        if file.is_some_and(|f| f.beyond(aligned)) {
+            return false;
+        }
+        let clean = file.and_then(|f| f.frame(aligned));
+        if clean.is_some_and(|f| f.cold()) {
+            return false;
+        }
+        let writable = file.is_some_and(|f| f.writable());
+        let private = if clean.is_some() {
+            write && !writable
+        } else {
+            file.is_some() || write
+        };
+        let Some(limit) = PAGES.checked_sub(s.count + usize::from(private)) else {
+            return false;
+        };
+        if s.tables > limit {
+            return false;
+        }
+        let Some(ptr) = tables::ensure(id, va, &mut s.tables, limit) else {
+            return false;
+        };
+        let frame = if let Some(clean) = clean {
+            if private {
+                frames::duplicate(clean.address(false))
             } else {
-                if full {
-                    return false;
-                }
-                let bytes = file.archive_page(aligned);
-                if write {
-                    frames::allocate(bytes)
-                } else {
-                    frames::Private::archive(bytes).into_leaf()
-                }
+                clean.address(rights.execute)
+            }
+        } else if let Some(file) = file {
+            let bytes = file.archive_page(aligned);
+            if write {
+                frames::allocate(bytes)
+            } else {
+                frames::Private::archive(bytes).into_leaf()
             }
         } else if write {
-            if full {
-                return false;
-            }
             frames::allocate(&[])
         } else {
             ZERO
@@ -429,7 +406,7 @@ pub(super) fn admit(va: u64, access: Access) -> bool {
         } else if frame != ZERO {
             s.count += 1;
         }
-        publish(aligned, translation(frame, rights, writable));
+        crate::memory::publish_at(aligned, translation(frame, rights, writable), ptr);
         true
     })
 }
@@ -452,7 +429,7 @@ pub(super) fn has_writer(id: usize, includes: &impl Fn(&Description) -> bool) ->
 
 pub(super) fn missing(at: u64, len: u64, access: Access) -> Option<(u64, Frame)> {
     active(|s| {
-        let end = at.saturating_add(len).min(END);
+        let end = at.saturating_add(len).min(window_end(at));
         let mut from = at;
         for file in s.files.overlaps(at..end) {
             let base = from.max(file.range.start);
@@ -495,31 +472,21 @@ pub(super) fn revoke_eof(id: usize) {
         if file.frame(file.range.start).is_none() {
             continue;
         }
-        for va in file.range.clone().step_by(PAGE_SIZE as usize) {
-            let b = ((va - START) / BLOCK) as usize;
-            if unsafe { directory(id, b).read_volatile() } == 0 || !file.beyond(va) {
-                continue;
+        let released = tables::walk(id, file.range.clone(), true, |va, slot, pte| {
+            if !file.beyond(va) {
+                return;
             }
-            let slot = table(id, b).wrapping_add(((va % BLOCK) / PAGE_SIZE) as usize);
-            let pa = unsafe { slot.read_volatile() } & FRAME;
-            if pa == 0 {
-                continue;
-            }
-            if id == owner_id() {
-                publish(va, 0);
-            } else {
-                unsafe {
-                    slot.write_volatile(0);
-                }
-                invalidate(id, va);
-            }
+            let pa = pte & FRAME;
+            unsafe { slot.write_volatile(0) };
+            invalidate(id, va);
             if volume(pa) {
                 s.volume -= 1;
             } else {
                 frames::release(pa);
                 s.count -= 1;
             }
-        }
+        });
+        s.tables -= released;
     }
 }
 
@@ -537,7 +504,7 @@ pub(super) fn placement(args: [u64; 6], req: Request) -> Result<u64, u32> {
     }
     active(|s| {
         let hint = args[0] & !(PAGE_SIZE - 1);
-        let fits = contains(hint) && req.len <= END - hint;
+        let fits = contains(hint) && req.len <= window_end(hint) - hint;
         let start = if req.fixed {
             if !fits {
                 return Err(12);
@@ -550,7 +517,10 @@ pub(super) fn placement(args: [u64; 6], req: Request) -> Result<u64, u32> {
             hint
         } else {
             let ceiling = if s.stack == 0 { END } else { STACK_LOW - GUARD };
-            s.ranges.top_down(START..ceiling, req.len).ok_or(12u32)?
+            s.ranges
+                .top_down(HIGH..ceiling, req.len)
+                .or_else(|| s.ranges.top_down(START..FIRST, req.len))
+                .ok_or(12u32)?
         };
         Ok(start)
     })
@@ -588,7 +558,7 @@ pub(super) fn edit(
     prot: u64,
     advice: bool,
 ) -> Result<u64, u32> {
-    if len > END - start {
+    if len > window_end(start) - start {
         return Err(12);
     }
     active(|s| {

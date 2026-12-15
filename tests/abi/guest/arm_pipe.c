@@ -220,14 +220,18 @@ static int send_file(void) {
 }
 
 static int limits(void) {
-    // Up to 32 queue blocks can be free. Require a real ENOMEM on the next pair.
-    int p[33][2], n=0;
-    for (;n<33;n++) {
+    // Exhaust both the fast block pool and the donated buddy pools.
+    // Keep the descriptor limit above the entire guest heap's capacity.
+    word allowed[2]={4096,4096};
+    check(call(164,7,allowed,0)==0);
+    static int p[2048][2];
+    int n=0;
+    for (;n<2048;n++) {
         long created=call(59,p[n],0,0);
         if (created==-12) break;
         check(created==0);
     }
-    check(n>1 && n<=32);
+    check(n>32 && n<2048);
     closefd(p[0][0]);
     closefd(p[0][1]);
     check(call(59,p[0],0,0)==0 && p[0][0]==3 && p[0][1]==4);

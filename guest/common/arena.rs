@@ -271,8 +271,10 @@ unsafe impl GlobalAlloc for Arena {
                 state.used += BLOCK;
                 state.peak = state.peak.max(state.used);
                 state.requests += 1;
+                return p;
             }
-            return p;
+            // Exhaustion of the large-block cache is not exhaustion of
+            // the heap. dealloc identifies the owning pool by address.
         }
         if layout.align() > 4096 {
             return null_mut();
@@ -460,6 +462,35 @@ pub fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn full_block_cache_falls_back_to_aligned_buddies() {
+        let heap = Arena::new();
+        let layout = Layout::from_size_align(BLOCK, 4096).unwrap();
+        let aligned = Layout::from_size_align(BLOCK, BLOCK).unwrap();
+        // SAFETY: the single block outlives every allocation here.
+        unsafe {
+            let first = std::alloc::alloc_zeroed(aligned);
+            assert!(!first.is_null());
+            (*heap.state.get()).blocks = Blocks {
+                base: first as usize,
+                all: 1,
+                free: 1,
+            };
+            assert_eq!(heap.alloc(aligned), first);
+            assert!(heap.alloc(aligned).is_null());
+            let a = heap.alloc(layout);
+            let b = heap.alloc(layout);
+            assert!(!a.is_null() && !b.is_null() && a != b);
+            assert!(heap.alloc(layout).is_null());
+            heap.dealloc(b, layout);
+            heap.dealloc(first, aligned);
+            assert_eq!(heap.alloc(layout), first);
+            heap.dealloc(first, layout);
+            heap.dealloc(a, layout);
+            assert!((*heap.state.get()).empty());
+            std::alloc::dealloc(first, aligned);
+        }
+    }
     #[test]
     fn donated_pools_reuse_and_return_to_empty() {
         let heap = Arena::new();

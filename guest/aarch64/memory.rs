@@ -41,8 +41,8 @@ mod address;
 pub(crate) use address::STREAMS;
 mod demand;
 pub(crate) use address::{
-    archive_window, bind_image, footprint, has_cold, has_shared_writer, prepare_stack, usage,
-    FileFrame, Maps, ADDRESS_BYTES, STACK_TOP,
+    archive_window, bind_image, footprint, has_cold, has_shared_writer, page_table_kb,
+    prepare_stack, usage, FileFrame, Maps, ADDRESS_BYTES, STACK_TOP,
 };
 pub(crate) fn cold_buffer(at: u64, len: usize, write: bool) -> Option<FileFrame> {
     let access = if write { Access::Write } else { Access::Read };
@@ -124,7 +124,10 @@ pub fn sync_code() {
 }
 
 pub fn publish(va: u64, next: u64) {
-    let slot = leaf(va);
+    publish_at(va, next, leaf(va));
+}
+
+fn publish_at(va: u64, next: u64, slot: *mut u64) {
     // SAFETY: EL1 owns the pinned leaf table. Break before make, and
     // complete the invalidation before the old frame can be reused.
     unsafe {
@@ -256,10 +259,10 @@ fn fault_access(esr: u64) -> Access {
 pub fn fault_signal(va: u64, esr: u64) -> (u32, i32) {
     address::fault_signal(va, fault_access(esr))
 }
-// The first access to a sparse file can miss both L2 and the data
+// The first access to a sparse file can miss any table level and the data
 // page. Keep translation admission and provider waits on the same ESR set.
 fn resolvable(esr: u64) -> bool {
-    matches!(esr & 63, 7 | 15) || (esr & 63 == 6 && crate::exec::enabled())
+    matches!(esr & 63, 7 | 15) || (matches!(esr & 63, 4..=6) && crate::exec::enabled())
 }
 pub fn fault(va: u64, esr: u64) -> bool {
     let access = fault_access(esr);

@@ -64,7 +64,7 @@ enum { CHILD_BASE = 400 << 20, CHILD_BYTES = 110 << 20,
        // Anonymous sparse mappings. EL1 owns the ranges, translation
        // tables and resident frame allocation within this grant.
        SPARSE_BASE = EXEC_BASE + EXEC_BYTES, SPARSE_STRIDE = 512 << 20,
-       SPARSE_DATA = 32 << 20, SPARSE_BYTES = UINT64_C(16) * SPARSE_STRIDE,
+       SPARSE_DATA = 16 << 20, SPARSE_BYTES = UINT64_C(16) * SPARSE_STRIDE,
        // Sparse data for Guest-owned clean file pages. The first 2 MiB
        // holds EL1 metadata and is never exposed through an EL0 PTE.
        FILE_BASE = 896 << 20, FILE_BYTES = 128 << 20,

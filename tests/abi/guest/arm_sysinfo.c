@@ -111,7 +111,8 @@ static ISOLATE int tasks(void){
     check(view("/proc/meminfo"));
     check(view("/proc/meminfo"));
     long before=field("AnonPages:");
-    check(before>0);
+    long tables=field("PageTables:");
+    check(before>0 && tables>0);
     long child=six(220,17,0,0,0,0,0);
     check(child>=0);
     if(!child){
@@ -127,7 +128,7 @@ static ISOLATE int tasks(void){
     check(number(&q)==1&&*q++=='/'&&number(&q)==2&&number(&q)==child);
     check(view("/proc/meminfo"));
     long shared=field("AnonPages:");
-    check(shared>=before&&shared<=before+16);
+    check(shared>=before&&shared<=before+16 && field("PageTables:")>tables);
     for(int i=0;i<1024*1024;i+=8192){
         *(volatile char*)(low+i)=21;
         *(volatile char*)(high+i)=23;
@@ -135,6 +136,7 @@ static ISOLATE int tasks(void){
     check(view("/proc/meminfo")&&field("AnonPages:")==shared+1024);
     check(call(64,fds[1],buf,1)==1&&reap(child));
     check(!sys(&s)&&s.tasks==1&&view("/proc/meminfo")&&field("AnonPages:")==before);
+    check(field("PageTables:")==tables);
     closefd(fds[0]);closefd(fds[1]);
     return 0;
 }

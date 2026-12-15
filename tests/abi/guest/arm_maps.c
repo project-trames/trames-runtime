@@ -254,9 +254,81 @@ __attribute__((noinline)) static int deep_stack(void){
     closefd(m);
     return 0;
 }
+static long table_kb(void){
+    long fd=open("/proc/self/status"),kb=-1;
+    if(fd<0 || !snapshot(fd,503) || call(57,fd,0,0))return -1;
+    char *p=strstr(text,"VmPTE:");
+    return p && sscanf(p,"VmPTE: %ld kB",&kb)==1 ? kb : -1;
+}
+static int terabytes(int accounting){
+    const word base=1UL<<40,size=2UL<<40;
+    const word offsets[]={0,(2UL<<20)-P,2UL<<20,(1UL<<30)-P,1UL<<30,
+                          (1UL<<39)-P,1UL<<39,size-P};
+    long initial=table_kb();
+    check(initial>0);
+    check(six(222,base,size,0,0x104022,-1,0)==base);
+    check(!call(226,base,size,3));
+    check(!accounting || table_kb()==initial);
+    for(word i=0;i<8;i++){
+        check(!byte(base+offsets[i]));
+        if(i!=2)byte(base+offsets[i])=i+1;
+    }
+    // Three new L1, five L2 and seven L3 pages, including a zero-only leaf.
+    check(!accounting || table_kb()==initial+15*4);
+    // Retire more than one batch of empty tables. Keep an adjacent
+    // subtree intact and reuse the detached frames in the next round.
+    const word gap=base+(2UL<<30),stride=1UL<<30;
+    for(word pass=1;pass<=2;pass++){
+        for(word i=0;i<65;i++){
+            check(!byte(gap+i*stride));
+            byte(gap+i*stride)=pass;
+        }
+        check(!accounting || table_kb()==initial+(15+2*65)*4);
+        check(!call(233,gap,65*stride,4));
+        check(!accounting || table_kb()==initial+15*4);
+    }
+    check(!call(226,base,size,0));
+    long child=fork();
+    if(!child){
+        check(!call(226,base,size,3));
+        for(word i=0;i<8;i++){
+            check(byte(base+offsets[i])==(i==2?0:i+1));
+            byte(base+offsets[i])=111;
+        }
+        check(!call(215,base,size,0));
+        return 0;
+    }
+    check(reap(child) && !call(226,base,size,3));
+    for(word i=0;i<8;i++)check(byte(base+offsets[i])==(i==2?0:i+1));
+    check(!call(226,base,size,0) && !call(233,base,size,4));
+    check(!accounting || table_kb()==initial);
+    check(!call(226,base,size,3));
+    for(word i=0;i<8;i++)check(!byte(base+offsets[i]));
+    check(!call(215,base,size,0));
+    check(!accounting || table_kb()==initial);
+    return 0;
+}
+static int windows(void){
+    const word edge=12UL<<30,upper=64UL<<30;
+    check(fixed(edge-P,P,3,0x22,-1,0)==edge-P);
+    check(fixed(upper,P,3,0x22,-1,0)==upper);
+    byte(edge-P)=12;
+    byte(upper)=64;
+    check(fixed(edge-P,2*P,3,0x22,-1,0)<0 && fixed(upper-P,2*P,3,0x22,-1,0)<0);
+    check(call(215,edge-P,upper-edge+2*P,0)<0 && call(226,edge-P,2*P,0)<0);
+    check(fixed((1UL<<48)-P,2*P,3,0x22,-1,0)<0);
+    check(byte(edge-P)==12 && byte(upper)==64);
+    check(!call(215,edge-P,P,0) && !call(215,upper,P,0));
+    long p=map(16UL<<30,0,0x22,-1,0);
+    check(p>0 && (word)p>=upper && !call(215,p,16UL<<30,0));
+    return 0;
+}
 int main(int argc,char **argv){
     check(argc==2);
     switch(argv[1][0]){
+        case 'z':return terabytes(0);
+        case 'j':return terabytes(1);
+        case 'v':return windows();
         case 'a':return attributes();
         case 'b':return wide_archive();
         case 'c':return mixed();
