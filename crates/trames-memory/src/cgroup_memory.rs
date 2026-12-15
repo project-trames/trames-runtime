@@ -540,7 +540,7 @@ impl trames_shared::ResourceWait for QuotaWait {
 #[derive(Default)]
 pub struct CgroupMemoryTarget {
     pressure: trames_shared::Published<Arc<PressureTask>>,
-    pressure_delay: parking_lot::Mutex<Option<crate::pressure::PressureStall>>,
+    pressure_delay: Slot<Option<crate::pressure::PressureStall>>,
     current: Slot<Option<Arc<MemoryCgroup>>>,
     oom: Slot<Option<(Arc<MemoryCgroup>, Arc<MemoryCgroup>)>>,
     high_pages: AtomicUsize,
@@ -635,32 +635,32 @@ impl Drop for CgroupMemoryScope {
 
 impl CgroupMemoryTarget {
     pub fn finish_pressure_execution(&self) {
-        if let Some(pressure) = self.pressure.get() {
+        if let Some(pressure) = self.bound_pressure() {
             pressure.execution_finished();
         }
     }
     pub fn bind_pressure(&self, domain: &Arc<MemoryPressure>) -> Arc<PressureTask> {
-        if let Some(task) = self.pressure.get() {
-            return task.clone();
-        }
-        // Creating a task registers it in the domain and changes PSI totals.
-        // Serialize first binding with this target's delay state and recheck
-        // under it. No pressure stall can exist before binding completes.
-        let _binding = self.pressure_delay.lock();
-        self.pressure.get_or_publish(|| domain.task()).clone()
+        self.pressure
+            .get_or_publish(|| domain.prepare_task())
+            .registered()
+            .clone()
+    }
+    fn bound_pressure(&self) -> Option<&Arc<PressureTask>> {
+        self.pressure.get().map(PressureTask::registered)
     }
     pub fn memory_pressure_task(&self) -> Option<Arc<PressureTask>> {
-        self.pressure.get().cloned()
+        self.bound_pressure().cloned()
     }
     pub fn pressure_delay_until(&self, deadline: trames_shared::time::Instant) {
-        if let Some(task) = self.pressure.get() {
-            *self.pressure_delay.lock() = Some(task.stall_until(Some(deadline)));
+        if let Some(task) = self.bound_pressure() {
+            let stall = task.stall_until(Some(deadline));
+            drop(self.pressure_delay.replace(Some(stall)));
         }
     }
     pub(crate) fn pressure_task() -> Option<Arc<PressureTask>> {
         SOURCE.with(|source| match source.borrow().as_ref() {
             Some(Binding::Live(target) | Binding::Frozen { target, .. }) => {
-                target.pressure.get().cloned()
+                target.memory_pressure_task()
             }
             _ => None,
         })
@@ -670,7 +670,7 @@ impl CgroupMemoryTarget {
             if let Some(Binding::Live(target) | Binding::Frozen { target, .. }) =
                 source.borrow().as_ref()
             {
-                if let Some(task) = target.pressure.get() {
+                if let Some(task) = target.bound_pressure() {
                     task.admitted();
                 }
             }

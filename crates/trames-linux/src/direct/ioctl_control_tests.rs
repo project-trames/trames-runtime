@@ -99,7 +99,7 @@ fn userfault_control_retains_original_mm_from_a_foreign_caller_without_async_pag
 fn userfault_copy_keeps_imported_bytes_across_original_budget_pressure_and_fd_reuse() {
     let mut vfs = Vfs::default();
     let mut original = Memory::new(1 << 20);
-    original.set_total_limit(1 << 20).unwrap();
+    original.set_total_limit(240 * PAGE_SIZE as usize).unwrap();
     original.map(0x10000, 1 << 20, Permissions::RW).unwrap();
     original.memory_report().bind_read_waker(Arc::new(|_| {}));
     let pressure = original.memory_pressure(None);

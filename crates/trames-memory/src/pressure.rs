@@ -6,8 +6,8 @@ use alloc::collections::VecDeque;
 use alloc::sync::Weak;
 use core::time::Duration;
 use core::{sync::atomic::AtomicBool, sync::atomic::AtomicUsize};
-use std::sync::Mutex;
 use trames_shared::load::{Activity, Pressure};
+use trames_shared::state::{Catalog, Slot};
 use trames_shared::time::Instant;
 
 pub use trames_shared::memory::{MemoryInfo as PressureMemory, MemorySource as PressureSource};
@@ -15,11 +15,11 @@ pub struct MemoryPressure {
     tracking: AtomicBool,
     monitors: AtomicUsize,
     bounded: bool,
-    active_stalls: Arc<AtomicBool>,
+    active_stalls: AtomicBool,
     changed: Arc<trames_shared::Readiness>,
-    state: Mutex<State>,
+    state: Catalog<State>,
     source: PressureSource,
-    reports: Mutex<Vec<Weak<report::Report>>>,
+    reports: Catalog<Vec<Weak<report::Report>>>,
     scans: AtomicU64,
     evicted: AtomicU64,
     refaults: AtomicU64,
@@ -30,15 +30,25 @@ struct CpuState {
     stalled: usize,
     productive: usize,
 }
+#[derive(Clone, Copy)]
+struct Admission {
+    since: Instant,
+    generation: u64,
+    retried: bool,
+    waiters: usize,
+}
+#[derive(Clone)]
 struct TaskState {
     schedule: Arc<Schedule>,
     running: bool,
     depth: usize,
-    admission: bool,
+    admission: Option<Admission>,
     cpu: usize,
 }
+#[derive(Clone)]
 struct State {
-    active_stalls: Arc<AtomicBool>,
+    tracking: bool,
+    monitors: BTreeMap<u64, Monitor>,
     last: Instant,
     tasks: BTreeMap<u64, TaskState>,
     cpus: BTreeMap<usize, CpuState>,
@@ -53,10 +63,9 @@ pub struct PressureTask {
     domain: Arc<MemoryPressure>,
     id: u64,
     schedule: Arc<Schedule>,
-    admission: Mutex<Option<(Instant, u64, bool)>>,
+    registered: AtomicBool,
     admitting: AtomicBool,
-    waiters: AtomicUsize,
-    protected: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
+    protected: Slot<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
 }
 struct Schedule {
     runnable: AtomicBool,
@@ -68,8 +77,9 @@ pub struct PressureStall {
 }
 pub struct PressureMonitor {
     domain: Arc<MemoryPressure>,
-    state: Mutex<Monitor>,
+    id: u64,
 }
+#[derive(Clone, Copy)]
 struct Monitor {
     kind: usize,
     threshold: Duration,
@@ -80,7 +90,31 @@ struct Monitor {
     pending: bool,
     next_poll: Option<Instant>,
 }
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            tracking: false,
+            last: Instant::now(),
+            monitors: BTreeMap::new(),
+            tasks: BTreeMap::new(),
+            cpus: BTreeMap::new(),
+            stalled: 0,
+            total: [0; 2],
+            average: Pressure::default(),
+            history: VecDeque::new(),
+            guards: BTreeMap::new(),
+            deadlines: BTreeMap::new(),
+        }
+    }
+}
 impl State {
+    fn track(&mut self) {
+        if !self.tracking {
+            self.tracking = true;
+            self.last = Instant::now();
+            self.refresh_schedules();
+        }
+    }
     fn active(&self) -> Activity {
         let mut rate = Activity::default();
         if self.stalled != 0 {
@@ -120,7 +154,7 @@ impl State {
         for task in self.tasks.values_mut() {
             task.running = task.schedule.runnable.load(Ordering::Relaxed);
             task.cpu = task.schedule.cpu.load(Ordering::Relaxed);
-            let stalled = task.depth != 0 || task.admission;
+            let stalled = task.depth != 0 || task.admission.is_some();
             if !task.running && !stalled {
                 continue;
             }
@@ -167,12 +201,12 @@ impl State {
         runnable: Option<bool>,
         stall: i32,
         cpu: Option<usize>,
-        admission: Option<bool>,
+        admission: Option<Option<Admission>>,
     ) {
         let Some(task) = self.tasks.get_mut(&id) else {
             return;
         };
-        let stalled = task.depth != 0 || task.admission;
+        let stalled = task.depth != 0 || task.admission.is_some();
         self.stalled -= usize::from(stalled);
         let previous = task.cpu;
         if task.running || stalled {
@@ -191,7 +225,7 @@ impl State {
         if let Some(admission) = admission {
             task.admission = admission;
         }
-        let stalled = task.depth != 0 || task.admission;
+        let stalled = task.depth != 0 || task.admission.is_some();
         self.stalled += usize::from(stalled);
         if task.running || stalled {
             let new = self.cpus.entry(task.cpu).or_default();
@@ -206,8 +240,6 @@ impl State {
         {
             self.cpus.remove(&previous);
         }
-        self.active_stalls
-            .store(self.stalled != 0, Ordering::Relaxed);
     }
     fn in_window(&self, kind: usize, now: Instant, window: Duration) -> Duration {
         let start = now.checked_sub(window).unwrap_or(now);
@@ -231,32 +263,31 @@ impl MemoryPressure {
         Self::with_source(source, false)
     }
     fn with_source(source: PressureSource, bounded: bool) -> Arc<Self> {
-        let now = Instant::now();
-        let active_stalls = Arc::new(AtomicBool::new(false));
         Arc::new(Self {
             tracking: AtomicBool::new(false),
             monitors: AtomicUsize::new(0),
             bounded,
-            active_stalls: active_stalls.clone(),
+            active_stalls: AtomicBool::new(false),
             changed: Arc::default(),
             source,
             reports: Default::default(),
             scans: AtomicU64::new(0),
             evicted: AtomicU64::new(0),
             refaults: AtomicU64::new(0),
-            state: Mutex::new(State {
-                active_stalls,
-                last: now,
-                tasks: BTreeMap::new(),
-                cpus: BTreeMap::new(),
-                stalled: 0,
-                total: [0; 2],
-                average: Pressure::default(),
-                history: VecDeque::new(),
-                guards: BTreeMap::new(),
-                deadlines: BTreeMap::new(),
-            }),
+            state: Catalog::new(State::default()),
         })
+    }
+    // Guest edits can replay. Only the winning state publishes scheduling
+    // hints, after the clock, deadline queue and task transitions agree.
+    fn edit<R>(&self, apply: impl Fn(&mut State) -> R) -> R {
+        self.state
+            .edit_and_publish(apply, |state| self.publish(state))
+    }
+    fn publish(&self, state: &State) {
+        self.active_stalls
+            .store(state.stalled != 0, Ordering::Relaxed);
+        self.tracking.store(state.tracking, Ordering::Relaxed);
+        self.monitors.store(state.monitors.len(), Ordering::Relaxed);
     }
     pub fn tracking(&self) -> bool {
         self.tracking.load(Ordering::Relaxed)
@@ -278,42 +309,22 @@ impl MemoryPressure {
         [high / 4, high / 2, high]
     }
     pub fn task(self: &Arc<Self>) -> Arc<PressureTask> {
-        let task = Arc::new(PressureTask {
+        self.prepare_task().registered().clone()
+    }
+    // Competing initializers may discard a candidate. Only the published
+    // candidate can register a task or change the domain's PSI clock.
+    pub(super) fn prepare_task(self: &Arc<Self>) -> Arc<PressureTask> {
+        Arc::new(PressureTask {
             domain: self.clone(),
             id: new_backing_identity(),
             schedule: Arc::new(Schedule {
                 runnable: AtomicBool::new(true),
                 cpu: AtomicUsize::new(0),
             }),
-            admission: Default::default(),
+            registered: AtomicBool::new(false),
             admitting: AtomicBool::new(false),
-            waiters: AtomicUsize::new(0),
             protected: Default::default(),
-        });
-        let mut state = self.state.lock().unwrap();
-        state.advance(Instant::now());
-        state.tasks.insert(
-            task.id,
-            TaskState {
-                schedule: task.schedule.clone(),
-                running: true,
-                depth: 0,
-                admission: false,
-                cpu: 0,
-            },
-        );
-        let cpu = state.cpus.entry(0).or_default();
-        cpu.running += 1;
-        cpu.productive += 1;
-        task
-    }
-    fn track(&self) {
-        let mut state = self.state.lock().unwrap();
-        if self.tracking.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        state.last = Instant::now();
-        state.refresh_schedules();
+        })
     }
     pub fn subscribe(
         &self,
@@ -322,13 +333,14 @@ impl MemoryPressure {
         self.changed.subscribe(signal)
     }
     pub fn format(&self) -> Vec<u8> {
-        self.track();
-        let mut state = self.state.lock().unwrap();
-        let now = Instant::now();
-        state.advance(now);
-        let totals = state.total;
-        let averages = [state.average.hundredths(0), state.average.hundredths(1)];
-        drop(state);
+        let (totals, averages) = self.edit(|state| {
+            state.track();
+            state.advance(Instant::now());
+            (
+                state.total,
+                [state.average.hundredths(0), state.average.hundredths(1)],
+            )
+        });
         let mut text = String::new();
         for (kind, name) in ["some", "full"].iter().enumerate() {
             let [a, b, c] = averages[kind];
@@ -363,22 +375,22 @@ impl MemoryPressure {
         self.changed.notify_atomic();
     }
     pub(super) fn register_report(&self, report: &MemoryReport) {
-        let mut reports = self.reports.lock().unwrap();
-        reports.retain(|r| r.strong_count() != 0);
-        let weak = Arc::downgrade(&report.0);
-        if !reports.iter().any(|r| r.ptr_eq(&weak)) {
-            reports.push(weak);
-        }
+        self.reports.edit(|reports| {
+            reports.retain(|r| r.strong_count() != 0);
+            let weak = Arc::downgrade(&report.0);
+            if !reports.iter().any(|r| r.ptr_eq(&weak)) {
+                reports.push(weak);
+            }
+        });
     }
     fn scans(&self) -> Vec<Arc<MmControl>> {
-        let reports: Vec<_> = self
-            .reports
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .map(MemoryReport)
-            .collect();
+        let reports: Vec<_> = self.reports.inspect(|reports| {
+            reports
+                .iter()
+                .filter_map(Weak::upgrade)
+                .map(MemoryReport)
+                .collect()
+        });
         reports
             .into_iter()
             .filter_map(|report| {
@@ -412,21 +424,27 @@ impl MemoryPressure {
         {
             return Err(22);
         }
-        self.track();
-        self.monitors.fetch_add(1, Ordering::Relaxed);
+        let id = new_backing_identity();
+        self.edit(|state| {
+            state.track();
+            state.monitors.insert(
+                id,
+                Monitor {
+                    kind,
+                    threshold: Duration::from_micros(threshold),
+                    window: Duration::from_micros(window),
+                    since: Instant::now(),
+                    last_event: None,
+                    epoch: 0,
+                    pending: false,
+                    next_poll: None,
+                },
+            );
+        });
         self.changed.notify_atomic();
         Ok(Arc::new(PressureMonitor {
             domain: self.clone(),
-            state: Mutex::new(Monitor {
-                kind,
-                threshold: Duration::from_micros(threshold),
-                window: Duration::from_micros(window),
-                since: Instant::now(),
-                last_event: None,
-                epoch: 0,
-                pending: false,
-                next_poll: None,
-            }),
+            id,
         }))
     }
     pub(super) fn allocation(self: &Arc<Self>, bytes: usize) -> Result<(), MemoryError> {
@@ -437,20 +455,17 @@ impl MemoryPressure {
             return Ok(());
         }
         let memory = self.memory();
-        if memory.available.saturating_sub(bytes) >= Self::watermarks_for(memory.total)[2] {
+        // PSI watermarks describe the reported zone, not an extra reserve
+        // against a session's budget. Even the last page can be charged.
+        // Impossible requests go straight to the authoritative budget check.
+        if memory.available >= bytes || bytes > memory.total {
             CgroupMemoryTarget::pressure_admitted();
             return Ok(());
         }
         let Some(task) = CgroupMemoryTarget::pressure_task() else {
             return Ok(());
         };
-        if task
-            .protected
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|check| check())
-        {
+        if task.protected.load().is_some_and(|check| check()) {
             task.admitted();
             return Ok(());
         }
@@ -464,7 +479,6 @@ impl MemoryPressure {
             scans,
             actor: task,
             generation,
-            retrying: AtomicBool::new(false),
         }))
         .fault(0))
     }
@@ -477,8 +491,59 @@ impl MemoryPressure {
     }
 }
 impl PressureTask {
+    pub(super) fn registered(self: &Arc<Self>) -> &Arc<Self> {
+        if !self.registered.load(Ordering::Acquire) {
+            self.domain.state.edit_and_publish(
+                |state| {
+                    if self.registered.load(Ordering::Acquire) {
+                        return;
+                    }
+                    state.advance(Instant::now());
+                    state.tasks.insert(
+                        self.id,
+                        TaskState {
+                            schedule: self.schedule.clone(),
+                            running: true,
+                            depth: 0,
+                            admission: None,
+                            cpu: 0,
+                        },
+                    );
+                    let cpu = state.cpus.entry(0).or_default();
+                    cpu.running += 1;
+                    cpu.productive += 1;
+                },
+                |state| {
+                    self.domain.publish(state);
+                    self.registered.store(true, Ordering::Release);
+                },
+            );
+        }
+        self
+    }
+    // Keep the generation, waiter count and stall transition in one
+    // transaction. A late drop from an earlier fault cannot cancel a peer.
+    fn edit_admission<R>(&self, apply: impl Fn(&mut State) -> R) -> R {
+        let active = core::cell::Cell::new(false);
+        self.domain.state.edit_and_publish(
+            |state| {
+                let result = apply(state);
+                active.set(
+                    state
+                        .tasks
+                        .get(&self.id)
+                        .is_some_and(|t| t.admission.is_some()),
+                );
+                result
+            },
+            |state| {
+                self.domain.publish(state);
+                self.admitting.store(active.get(), Ordering::Relaxed);
+            },
+        )
+    }
     pub fn set_protected(&self, check: Arc<dyn Fn() -> bool + Send + Sync>) {
-        *self.protected.lock().unwrap() = Some(check);
+        drop(self.protected.replace(Some(check)));
     }
     pub(crate) fn admitted(&self) {
         self.clear_admission(None, false);
@@ -490,59 +555,72 @@ impl PressureTask {
         if !self.admitting.load(Ordering::Relaxed) {
             return;
         }
-        let mut admission = self.admission.lock().unwrap();
-        if generation.is_some_and(|id| {
-            admission
-                .as_ref()
-                .is_none_or(|(_, current, _)| *current != id)
-        }) || only_idle && self.waiters.load(Ordering::Relaxed) != 0
-        {
-            return;
-        }
-        self.finish_admission(&mut admission);
+        self.edit_admission(|state| {
+            let Some(a) = state.tasks.get(&self.id).and_then(|t| t.admission) else {
+                return;
+            };
+            if generation.is_some_and(|id| a.generation != id) || only_idle && a.waiters != 0 {
+                return;
+            }
+            state.advance(Instant::now());
+            state.transition(self.id, None, 0, None, Some(None));
+        });
     }
     fn retry_admission(&self, generation: u64) {
-        if let Some((_, current, retried)) = self.admission.lock().unwrap().as_mut() {
-            if *current == generation {
-                *retried = true;
+        self.domain.edit(|state| {
+            if let Some(a) = state
+                .tasks
+                .get_mut(&self.id)
+                .and_then(|t| t.admission.as_mut())
+                .filter(|a| a.generation == generation)
+            {
+                a.retried = true;
             }
-        }
+        });
     }
-    fn cancel_admission(&self, generation: u64) {
-        let mut admission = self.admission.lock().unwrap();
-        if self.waiters.load(Ordering::Relaxed) == 0
-            && admission
-                .as_ref()
-                .is_some_and(|(_, current, retried)| *current == generation && !retried)
-        {
-            self.finish_admission(&mut admission);
-        }
-    }
-    fn finish_admission(&self, admission: &mut Option<(Instant, u64, bool)>) {
-        *admission = None;
-        self.admitting.store(false, Ordering::Relaxed);
-        let mut state = self.domain.state.lock().unwrap();
-        state.advance(Instant::now());
-        state.transition(self.id, None, 0, None, Some(false));
+    fn release_admission(&self, generation: u64) {
+        self.edit_admission(|state| {
+            let Some(a) = state
+                .tasks
+                .get_mut(&self.id)
+                .and_then(|t| t.admission.as_mut())
+                .filter(|a| a.generation == generation)
+            else {
+                return;
+            };
+            a.waiters -= 1;
+            if a.waiters == 0 && !a.retried {
+                state.advance(Instant::now());
+                state.transition(self.id, None, 0, None, Some(None));
+            }
+        });
     }
     fn begin_admission(&self, now: Instant) -> Result<(Instant, u64), MemoryError> {
-        let mut admission = self.admission.lock().unwrap();
-        let fresh = admission.is_none();
-        let (since, generation, _) =
-            *admission.get_or_insert_with(|| (now, new_backing_identity(), false));
-        let deadline = since + Duration::from_secs(2);
-        if now >= deadline {
-            self.finish_admission(&mut admission);
-            return Err(MemoryError::Limit);
-        }
-        self.waiters.fetch_add(1, Ordering::Relaxed);
-        if fresh {
-            self.admitting.store(true, Ordering::Relaxed);
-            let mut state = self.domain.state.lock().unwrap();
-            state.advance(now);
-            state.transition(self.id, None, 0, None, Some(true));
-        }
-        drop(admission);
+        let id = new_backing_identity();
+        let (deadline, generation, fresh) = self.edit_admission(|state| {
+            let task = state.tasks.get_mut(&self.id).ok_or(MemoryError::Limit)?;
+            let fresh = task.admission.is_none();
+            let mut a = task.admission.unwrap_or(Admission {
+                since: now,
+                generation: id,
+                retried: false,
+                waiters: 0,
+            });
+            let deadline = a.since + Duration::from_secs(2);
+            if now >= deadline {
+                state.advance(Instant::now());
+                state.transition(self.id, None, 0, None, Some(None));
+                return Err(MemoryError::Limit);
+            }
+            a.waiters += 1;
+            if fresh {
+                state.advance(now);
+                state.transition(self.id, None, 0, None, Some(Some(a)));
+            } else {
+                task.admission = Some(a);
+            }
+            Ok((deadline, a.generation, fresh))
+        })?;
         if fresh {
             self.domain.changed.notify_atomic();
         }
@@ -553,8 +631,7 @@ impl PressureTask {
             return;
         }
         if self.domain.active_stalls.load(Ordering::Relaxed) {
-            let mut state = self.domain.state.lock().unwrap();
-            state.advance(Instant::now());
+            self.domain.edit(|state| state.advance(Instant::now()));
         }
     }
     pub fn dispatched(&self, cpu: usize) {
@@ -562,24 +639,23 @@ impl PressureTask {
             return;
         }
         if self.domain.active_stalls.load(Ordering::Relaxed) {
-            let mut state = self.domain.state.lock().unwrap();
-            state.advance(Instant::now());
+            self.domain.edit(|state| state.advance(Instant::now()));
         }
     }
     pub fn stall(self: &Arc<Self>) -> PressureStall {
         self.stall_until(None)
     }
     pub fn stall_until(self: &Arc<Self>, deadline: Option<Instant>) -> PressureStall {
-        self.domain.track();
-        let mut state = self.domain.state.lock().unwrap();
-        state.advance(Instant::now());
         let id = new_backing_identity();
-        state.transition(self.id, None, 1, None, None);
-        state.guards.insert(id, (self.id, deadline));
-        if let Some(at) = deadline {
-            state.deadlines.insert((at, id), self.id);
-        }
-        drop(state);
+        self.domain.edit(|state| {
+            state.track();
+            state.advance(Instant::now());
+            state.transition(self.id, None, 1, None, None);
+            state.guards.insert(id, (self.id, deadline));
+            if let Some(at) = deadline {
+                state.deadlines.insert((at, id), self.id);
+            }
+        });
         self.domain.changed.notify_atomic();
         PressureStall {
             task: self.clone(),
@@ -616,12 +692,14 @@ impl PressureTask {
         resource.retaining(self.stall())
     }
     pub fn retire(&self) {
-        self.admitted();
-        let mut state = self.domain.state.lock().unwrap();
-        state.advance(Instant::now());
-        state.transition(self.id, Some(false), i32::MIN, None, Some(false));
-        state.tasks.remove(&self.id);
-        drop(state);
+        if !self.registered.load(Ordering::Acquire) {
+            return;
+        }
+        self.edit_admission(|state| {
+            state.advance(Instant::now());
+            state.transition(self.id, Some(false), i32::MIN, None, Some(None));
+            state.tasks.remove(&self.id);
+        });
     }
 }
 impl Drop for PressureTask {
@@ -631,14 +709,15 @@ impl Drop for PressureTask {
 }
 impl PressureStall {
     pub fn finish(&self) {
-        let mut state = self.task.domain.state.lock().unwrap();
-        state.advance(Instant::now());
-        if let Some((task, deadline)) = state.guards.remove(&self.id) {
-            if let Some(at) = deadline {
-                state.deadlines.remove(&(at, self.id));
+        self.task.domain.edit(|state| {
+            state.advance(Instant::now());
+            if let Some((task, deadline)) = state.guards.remove(&self.id) {
+                if let Some(at) = deadline {
+                    state.deadlines.remove(&(at, self.id));
+                }
+                state.transition(task, None, -1, None, None);
             }
-            state.transition(task, None, -1, None, None);
-        }
+        });
     }
 }
 impl Drop for PressureStall {
@@ -648,7 +727,9 @@ impl Drop for PressureStall {
 }
 impl PressureMonitor {
     pub fn epoch(&self) -> [u64; 2] {
-        [self.state.lock().unwrap().epoch, 0]
+        self.domain
+            .state
+            .inspect(|s| [s.monitors[&self.id].epoch, 0])
     }
     pub fn poll(&self, events: u16) -> (u16, [u64; 2]) {
         self.observe(events, true)
@@ -657,75 +738,85 @@ impl PressureMonitor {
         self.observe(events, false)
     }
     pub fn acknowledge(&self, epoch: [u64; 2]) {
-        let mut monitor = self.state.lock().unwrap();
-        if monitor.epoch == epoch[0] {
-            monitor.pending = false;
-        }
-    }
-    fn observe(&self, events: u16, consume: bool) -> (u16, [u64; 2]) {
-        let now = Instant::now();
-        let mut state = self.domain.state.lock().unwrap();
-        state.advance(now);
-        let mut monitor = self.state.lock().unwrap();
-        if monitor.next_poll.is_some_and(|at| at <= now) {
-            monitor.next_poll = None;
-        }
-        let window = monitor
-            .window
-            .min(now.saturating_duration_since(monitor.since));
-        let fire = monitor
-            .last_event
-            .is_none_or(|last| now.saturating_duration_since(last) >= monitor.window)
-            && state.in_window(monitor.kind, now, window) >= monitor.threshold;
-        let mut ready = events & 0x145;
-        if fire {
-            monitor.next_poll = None;
-            monitor.last_event = Some(now);
-            monitor.epoch = monitor.epoch.wrapping_add(1);
-            monitor.pending = true;
-        }
-        if monitor.pending {
-            ready |= events & 2;
-            if consume {
+        self.domain.edit(|s| {
+            let monitor = s.monitors.get_mut(&self.id).unwrap();
+            if monitor.epoch == epoch[0] {
                 monitor.pending = false;
             }
-        }
-        (ready, [monitor.epoch, 0])
+        });
+    }
+    fn sample<R>(&self, apply: impl Fn(&State, &mut Monitor, Instant) -> R) -> R {
+        self.domain.edit(|state| {
+            let now = Instant::now();
+            state.advance(now);
+            let mut monitor = state.monitors[&self.id];
+            let result = apply(state, &mut monitor, now);
+            *state.monitors.get_mut(&self.id).unwrap() = monitor;
+            result
+        })
+    }
+    fn observe(&self, events: u16, consume: bool) -> (u16, [u64; 2]) {
+        self.sample(|state, monitor, now| {
+            if monitor.next_poll.is_some_and(|at| at <= now) {
+                monitor.next_poll = None;
+            }
+            let window = monitor
+                .window
+                .min(now.saturating_duration_since(monitor.since));
+            let fire = monitor
+                .last_event
+                .is_none_or(|last| now.saturating_duration_since(last) >= monitor.window)
+                && state.in_window(monitor.kind, now, window) >= monitor.threshold;
+            let mut ready = events & 0x145;
+            if fire {
+                monitor.next_poll = None;
+                monitor.last_event = Some(now);
+                monitor.epoch = monitor.epoch.wrapping_add(1);
+                monitor.pending = true;
+            }
+            if monitor.pending {
+                ready |= events & 2;
+                if consume {
+                    monitor.pending = false;
+                }
+            }
+            (ready, [monitor.epoch, 0])
+        })
     }
     pub fn deadline(&self) -> Option<Instant> {
-        let now = Instant::now();
-        let mut state = self.domain.state.lock().unwrap();
-        state.advance(now);
-        let mut monitor = self.state.lock().unwrap();
-        let window = monitor
-            .window
-            .min(now.saturating_duration_since(monitor.since));
-        let accumulated = state.in_window(monitor.kind, now, window);
-        if state.stalled == 0 && accumulated < monitor.threshold {
-            monitor.next_poll = None;
-            return None;
-        }
-        // Scheduling transitions and ready() may run under the original run
-        // queue lock; they update clocks without invoking scheduler callbacks.
-        // Use the earliest possible crossing at PSI's window/10 resolution so
-        // CPU state changes cannot strand a monitor with a stale zero ratio.
-        let missing = monitor
-            .threshold
-            .saturating_sub(accumulated)
-            .max((monitor.window / 10).max(Duration::from_millis(1)));
-        let at = monitor.last_event.map_or(now + missing, |last| {
-            (last + monitor.window).max(now + missing)
-        });
-        // Re-evaluating other readiness sources must never slide this timer
-        // into the future and starve an already accepted PSI observation.
-        let at = monitor.next_poll.map_or(at, |old| old.min(at));
-        monitor.next_poll = Some(at);
-        Some(at)
+        self.sample(|state, monitor, now| {
+            let window = monitor
+                .window
+                .min(now.saturating_duration_since(monitor.since));
+            let accumulated = state.in_window(monitor.kind, now, window);
+            if state.stalled == 0 && accumulated < monitor.threshold {
+                monitor.next_poll = None;
+                return None;
+            }
+            // Scheduling transitions and ready() may run under the original run
+            // queue lock; they update clocks without invoking scheduler callbacks.
+            // Use the earliest possible crossing at PSI's window/10 resolution so
+            // CPU state changes cannot strand a monitor with a stale zero ratio.
+            let missing = monitor
+                .threshold
+                .saturating_sub(accumulated)
+                .max((monitor.window / 10).max(Duration::from_millis(1)));
+            let at = monitor.last_event.map_or(now + missing, |last| {
+                (last + monitor.window).max(now + missing)
+            });
+            // Re-evaluating other readiness sources must never slide this timer
+            // into the future and starve an already accepted PSI observation.
+            let at = monitor.next_poll.map_or(at, |old| old.min(at));
+            monitor.next_poll = Some(at);
+            Some(at)
+        })
     }
 }
 impl Drop for PressureMonitor {
     fn drop(&mut self) {
-        self.domain.monitors.fetch_sub(1, Ordering::Relaxed);
+        self.domain.edit(|s| {
+            s.monitors.remove(&self.id);
+        });
         self.domain.changed.notify_atomic();
     }
 }
@@ -736,14 +827,14 @@ struct AllocationWait {
     scans: Vec<Arc<MmControl>>,
     actor: Arc<PressureTask>,
     generation: u64,
-    retrying: AtomicBool,
 }
 impl trames_shared::ResourceWait for AllocationWait {
     fn ready(&self) -> bool {
         let m = self.domain.memory();
         let admitted = m.total == 0
             || !self.domain.monitored()
-            || m.available.saturating_sub(self.bytes) >= MemoryPressure::watermarks_for(m.total)[2];
+            || self.bytes > m.total
+            || m.available >= self.bytes;
         if admitted {
             self.actor.clear_admission(Some(self.generation), false);
         }
@@ -756,7 +847,6 @@ impl trames_shared::ResourceWait for AllocationWait {
                 });
         if retry {
             self.actor.retry_admission(self.generation);
-            self.retrying.store(true, Ordering::Relaxed);
         }
         admitted || retry
     }
@@ -776,11 +866,7 @@ impl trames_shared::ResourceWait for AllocationWait {
 }
 impl Drop for AllocationWait {
     fn drop(&mut self) {
-        if self.actor.waiters.fetch_sub(1, Ordering::Relaxed) == 1
-            && !self.retrying.load(Ordering::Relaxed)
-        {
-            self.actor.cancel_admission(self.generation);
-        }
+        self.actor.release_admission(self.generation);
     }
 }
 struct MemoryWait {
@@ -879,6 +965,81 @@ mod tests {
         })
     }
     #[test]
+    fn monitoring_cannot_reserve_the_last_page_or_stall_an_impossible_charge() {
+        let mut memory = Memory::new(4 * PAGE_SIZE as usize);
+        memory.set_total_limit(PAGE_SIZE as usize).unwrap();
+        memory.map(0x10000, 4 * PAGE_SIZE, Permissions::RW).unwrap();
+        let domain = memory.memory_pressure(None);
+        let _monitor = domain.monitor(b"some 1 1000000", true).unwrap();
+        let actor = Arc::new(CgroupMemoryTarget::default());
+        actor.bind_pressure(&domain);
+        let _scope = actor.scope();
+
+        memory.write(0x10000, &[1]).unwrap();
+        assert_eq!(domain.memory().available, 0);
+        let MemoryError::Pending(fault) = memory.write(0x10000 + PAGE_SIZE, &[2]).unwrap_err()
+        else {
+            panic!("quota exhausted")
+        };
+        assert!(!fault.wait.ready());
+        memory.unmap(0x10000, PAGE_SIZE).unwrap();
+        assert!(fault.wait.ready());
+        assert_eq!(domain.memory().available, PAGE_SIZE as usize);
+        // The PSI layer must decline to wait. The budget still enforces
+        // its exact byte cap when the caller attempts the reservation.
+        domain.allocation(2 * PAGE_SIZE as usize).unwrap();
+        assert_eq!(domain.state.inspect(|s| s.stalled), 0);
+        memory.write(0x10000 + PAGE_SIZE, &[2]).unwrap();
+        assert_eq!(domain.memory().available, 0);
+    }
+
+    #[test]
+    fn stale_waiters_do_not_keep_a_new_generation_stalled() {
+        let domain = MemoryPressure::new(constant());
+        let task = domain.task();
+        let now = Instant::now();
+        let (_, old) = task.begin_admission(now).unwrap();
+        task.admitted();
+        let (_, new) = task.begin_admission(now).unwrap();
+        assert_ne!(old, new);
+        let (_, peer) = task.begin_admission(now).unwrap();
+        assert_eq!(new, peer);
+        task.release_admission(new);
+        assert_eq!(domain.state.inspect(|s| s.stalled), 1);
+        task.release_admission(peer);
+        assert_eq!(domain.state.inspect(|s| s.stalled), 0);
+        let (_, third) = task.begin_admission(now).unwrap();
+        task.retry_admission(old);
+        task.clear_admission(Some(old), false);
+        task.release_admission(old);
+        assert_eq!(domain.state.inspect(|s| s.stalled), 1);
+        task.release_admission(third);
+        assert_eq!(domain.state.inspect(|s| s.stalled), 0);
+    }
+
+    #[test]
+    fn discarded_binding_and_replaced_delay_leave_no_phantom_tasks_or_guards() {
+        let domain = MemoryPressure::host(constant());
+        drop(domain.prepare_task());
+        assert!(domain.state.inspect(|s| s.tasks.is_empty()));
+        let target = CgroupMemoryTarget::default();
+        target.bind_pressure(&domain);
+        let end = Instant::now() + Duration::from_secs(30);
+        target.pressure_delay_until(end);
+        target.pressure_delay_until(end);
+        assert_eq!(
+            domain
+                .state
+                .inspect(|s| (s.guards.len(), s.deadlines.len(), s.stalled)),
+            (1, 1, 1)
+        );
+        drop(target);
+        assert!(domain.state.inspect(|s| s.tasks.is_empty()
+            && s.guards.is_empty()
+            && s.deadlines.is_empty()
+            && s.stalled == 0));
+    }
+    #[test]
     fn concurrent_first_binding_registers_one_task_in_one_domain() {
         let target = CgroupMemoryTarget::default();
         let domains = [
@@ -903,7 +1064,7 @@ mod tests {
         let count = || {
             domains
                 .iter()
-                .map(|d| d.state.lock().unwrap().tasks.len())
+                .map(|d| d.state.inspect(|s| s.tasks.len()))
                 .sum::<usize>()
         };
         assert_eq!(count(), 1);
@@ -922,7 +1083,10 @@ mod tests {
             assert_eq!(monitor.peek(2).0, 0);
             assert_eq!(monitor.deadline(), Some(first));
         }
-        monitor.state.lock().unwrap().next_poll = Some(Instant::now() - Duration::from_millis(1));
+        domain.edit(|s| {
+            s.monitors.get_mut(&monitor.id).unwrap().next_poll =
+                Some(Instant::now() - Duration::from_millis(1))
+        });
         assert_eq!(monitor.peek(2).0, 0);
         assert!(monitor.deadline().unwrap() > Instant::now());
         drop(stall);
@@ -960,14 +1124,13 @@ mod tests {
         let monitor = domain.monitor(b"full 1 2000000", true).unwrap();
         let a = domain.task();
         let b = domain.task();
-        {
-            let _state = domain.state.lock().unwrap();
+        domain.edit(|_| {
             a.dispatched(1);
             b.runnable(false);
-        }
+        });
         let stall = a.stall();
         assert_eq!(
-            domain.state.lock().unwrap().active(),
+            domain.state.inspect(|s| s.active()),
             Activity {
                 busy: 1,
                 stalled: [1, 1]
@@ -976,7 +1139,7 @@ mod tests {
         assert!(monitor.deadline().is_some());
         b.runnable(true);
         assert_eq!(
-            domain.state.lock().unwrap().active(),
+            domain.state.inspect(|s| s.active()),
             Activity {
                 busy: 2,
                 stalled: [1, 1]
@@ -984,9 +1147,10 @@ mod tests {
         );
         drop(stall);
         assert!(!domain.active_stalls.load(Ordering::Relaxed));
-        let _state = domain.state.lock().unwrap();
-        a.runnable(false);
-        b.dispatched(1);
+        domain.edit(|_| {
+            a.runnable(false);
+            b.dispatched(1);
+        });
     }
     #[test]
     fn sparse_cpu_ids_preserve_some_full_windows_and_retire() {
@@ -996,8 +1160,7 @@ mod tests {
         a.dispatched(31);
         b.dispatched(usize::MAX);
         let stall = a.stall();
-        {
-            let mut state = domain.state.lock().unwrap();
+        domain.edit(|state| {
             assert_eq!(
                 state.active(),
                 Activity {
@@ -1026,10 +1189,10 @@ mod tests {
                 state.in_window(1, end, Duration::from_millis(1500)),
                 Duration::from_millis(250)
             );
-        }
+        });
         drop(stall);
         drop((a, b));
-        assert!(domain.state.lock().unwrap().cpus.is_empty());
+        assert!(domain.state.inspect(|s| s.cpus.is_empty()));
     }
     #[test]
     fn host_monitor_keeps_ordinary_imports_direct_but_still_observes_native_stalls() {
@@ -1046,10 +1209,10 @@ mod tests {
             let task = domain.task();
             let original = Arc::new(PageWait::default());
             let wait = task.memory_wait(original.clone());
-            assert_eq!(domain.state.lock().unwrap().stalled, 1);
+            assert_eq!(domain.state.inspect(|s| s.stalled), 1);
             original.finish();
             assert!(wait.ready());
-            assert_eq!(domain.state.lock().unwrap().stalled, 0);
+            assert_eq!(domain.state.inspect(|s| s.stalled), 0);
             drop(monitor);
             assert!(!memory.async_faults_possible());
         }
@@ -1057,7 +1220,7 @@ mod tests {
     #[test]
     fn scan_retry_preserves_the_stall_and_cancellation_clears_it_at_the_original_actor() {
         let mut memory = Memory::new(1 << 20);
-        memory.set_total_limit(1 << 20).unwrap();
+        memory.set_total_limit(240 * PAGE_SIZE as usize).unwrap();
         memory.map(0x10000, 1 << 20, Permissions::RW).unwrap();
         memory.memory_report().bind_read_waker(Arc::new(|_| {}));
         let domain = memory.memory_pressure(None);
@@ -1072,35 +1235,42 @@ mod tests {
         let MemoryError::Pending(fault) = memory.write(address, &[1]).unwrap_err() else {
             panic!("pressure wait")
         };
-        let generation = task.admission.lock().unwrap().unwrap().1;
+        let generation = domain
+            .state
+            .inspect(|s| s.tasks[&task.id].admission.unwrap().generation);
         assert!(memory.activate_proc_reads());
         assert!(fault.wait.ready());
         drop(fault);
-        assert_eq!(domain.state.lock().unwrap().stalled, 1);
+        assert_eq!(domain.state.inspect(|s| s.stalled), 1);
         drop(actor.scope()); // Nested same-actor metadata work cannot end the fault.
-        assert_eq!(domain.state.lock().unwrap().stalled, 1);
+        assert_eq!(domain.state.inspect(|s| s.stalled), 1);
         let MemoryError::Pending(probe) = memory.write(address, &[1]).unwrap_err() else {
             panic!("retry preflight")
         };
         drop(probe); // A preflight rejection cannot restart an existing fault.
-        assert_eq!(domain.state.lock().unwrap().stalled, 1);
+        assert_eq!(domain.state.inspect(|s| s.stalled), 1);
         let MemoryError::Pending(retry) = memory.write(address, &[1]).unwrap_err() else {
             panic!("retry")
         };
-        assert_eq!(task.admission.lock().unwrap().unwrap().1, generation);
+        assert_eq!(
+            domain
+                .state
+                .inspect(|s| s.tasks[&task.id].admission.unwrap().generation),
+            generation
+        );
         assert!(memory.activate_proc_reads());
         assert!(retry.wait.ready());
         drop(retry);
-        assert_eq!(domain.state.lock().unwrap().stalled, 1);
+        assert_eq!(domain.state.inspect(|s| s.stalled), 1);
         task.execution_finished(); // The interrupted turn made real guest progress.
         drop(scope);
-        assert_eq!(domain.state.lock().unwrap().stalled, 0);
+        assert_eq!(domain.state.inspect(|s| s.stalled), 0);
         let scope = actor.scope();
         let MemoryError::Pending(cancelled) = memory.write(address, &[1]).unwrap_err() else {
             panic!("cancelled wait")
         };
         drop(cancelled);
-        assert_eq!(domain.state.lock().unwrap().stalled, 0);
+        assert_eq!(domain.state.inspect(|s| s.stalled), 0);
         drop(scope);
     }
     #[test]
@@ -1118,7 +1288,6 @@ mod tests {
             generation,
             actor: task.clone(),
             scans: Vec::new(),
-            retrying: AtomicBool::new(false),
         };
         assert!(trames_shared::ResourceWait::ready(&wait));
         assert!(task.admitting.load(Ordering::Relaxed));
@@ -1126,7 +1295,7 @@ mod tests {
             task.begin_admission(Instant::now()),
             Err(MemoryError::Limit)
         ));
-        assert_eq!(domain.state.lock().unwrap().stalled, 0);
+        assert_eq!(domain.state.inspect(|s| s.stalled), 0);
     }
     #[test]
     fn an_empty_original_mm_scan_does_not_create_a_ready_retry_loop() {
@@ -1155,7 +1324,7 @@ mod tests {
     #[test]
     fn original_budget_stalls_without_charging_then_resumes_after_real_release() {
         let mut memory = Memory::new(1 << 20);
-        memory.set_total_limit(1 << 20).unwrap();
+        memory.set_total_limit(240 * PAGE_SIZE as usize).unwrap();
         memory.map(0x10000, 1 << 20, Permissions::RW).unwrap();
         let domain = memory.memory_pressure(None);
         memory.memory_report().bind_read_waker(Arc::new(|_| {}));
@@ -1189,13 +1358,15 @@ mod tests {
         }
         memory.map(0x10000, PAGE_SIZE, Permissions::RW).unwrap();
         let MemoryError::Pending(second) = memory.write(0x10000, &[1]).unwrap_err() else {
-            panic!("reserve must stall a second allocation")
+            panic!("the budget is exhausted again")
         };
-        drop(monitor);
+        assert!(!second.wait.ready());
+        memory.unmap(0x10000 + 16 * PAGE_SIZE, PAGE_SIZE).unwrap();
         assert!(second.wait.ready());
+        drop(monitor);
         memory.write(0x10000, &[1]).unwrap();
         task.retire();
-        assert_eq!(domain.state.lock().unwrap().stalled, 0);
+        assert_eq!(domain.state.inspect(|s| s.stalled), 0);
     }
     #[test]
     fn native_waits_keep_per_cpu_some_full_time_and_cancel_without_retaining_tasks() {
@@ -1207,7 +1378,7 @@ mod tests {
         let original = Arc::new(PageWait::default());
         let wait = a.memory_wait(original.clone());
         assert_eq!(
-            domain.state.lock().unwrap().active(),
+            domain.state.inspect(|s| s.active()),
             Activity {
                 busy: 2,
                 stalled: [1, 1]
@@ -1215,7 +1386,7 @@ mod tests {
         );
         b.dispatched(0);
         assert_eq!(
-            domain.state.lock().unwrap().active(),
+            domain.state.inspect(|s| s.active()),
             Activity {
                 busy: 1,
                 stalled: [1, 0]
@@ -1223,7 +1394,7 @@ mod tests {
         );
         b.runnable(false);
         assert_eq!(
-            domain.state.lock().unwrap().active(),
+            domain.state.inspect(|s| s.active()),
             Activity {
                 busy: 1,
                 stalled: [1, 1]
@@ -1233,7 +1404,7 @@ mod tests {
         let _text = domain.format();
         original.finish();
         assert!(wait.ready());
-        assert_eq!(domain.state.lock().unwrap().active(), Activity::default());
+        assert_eq!(domain.state.inspect(|s| s.active()), Activity::default());
         assert_eq!(domain.anonymous_refaults(), 1);
         let weak = Arc::downgrade(&a);
         drop(a);
@@ -1287,20 +1458,20 @@ mod tests {
         let task = domain.task();
         let original = Arc::new(HardwareWait::default());
         let wrapper = task.hardware_wait(original.clone());
-        assert_eq!(domain.state.lock().unwrap().stalled, 1);
+        assert_eq!(domain.state.inspect(|s| s.stalled), 1);
         original.fire();
         assert!(wrapper.ready());
-        assert_eq!(domain.state.lock().unwrap().stalled, 0);
+        assert_eq!(domain.state.inspect(|s| s.stalled), 0);
         let pending = Arc::new(HardwareWait::default());
         let cancelled = task.hardware_wait(pending.clone());
-        assert_eq!(domain.state.lock().unwrap().stalled, 1);
+        assert_eq!(domain.state.inspect(|s| s.stalled), 1);
         drop(cancelled);
-        assert_eq!(domain.state.lock().unwrap().stalled, 0);
+        assert_eq!(domain.state.inspect(|s| s.stalled), 0);
         let retried = task.hardware_wait(pending.clone());
-        assert_eq!(domain.state.lock().unwrap().stalled, 1);
+        assert_eq!(domain.state.inspect(|s| s.stalled), 1);
         pending.fire();
         assert!(retried.ready());
-        assert_eq!(domain.state.lock().unwrap().stalled, 0);
+        assert_eq!(domain.state.inspect(|s| s.stalled), 0);
     }
     #[test]
     fn host_availability_is_not_a_quota() {
@@ -1335,12 +1506,12 @@ mod tests {
         let guard = task.stall_until(Some(Instant::now() + Duration::from_millis(2)));
         std::thread::sleep(Duration::from_millis(4));
         let _stats = domain.format();
-        assert_eq!(domain.state.lock().unwrap().stalled, 0);
+        assert_eq!(domain.state.inspect(|s| s.stalled), 0);
         assert_eq!(monitor.poll(2).0, 2);
         let epoch = monitor.epoch();
         assert_eq!(monitor.poll(2).0, 0);
         assert_eq!(monitor.epoch(), epoch);
         drop(guard);
-        assert_eq!(domain.state.lock().unwrap().stalled, 0);
+        assert_eq!(domain.state.inspect(|s| s.stalled), 0);
     }
 }

@@ -110,7 +110,7 @@ impl Activity {
 
 /// Fold constant-rate intervals into two-second PSI buckets without waking
 /// idle CPUs. Sub-period changes only update the in-progress sample.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Pressure {
     elapsed: u64,
     partial: [u64; 2],
