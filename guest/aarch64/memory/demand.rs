@@ -449,7 +449,18 @@ pub(crate) fn prepare(number: u32, args: [u64; 6], sp: u64) -> Result<bool, u32>
     if !address::has_cold() {
         return Ok(false);
     }
-    match Probe(args[0]).arguments(number, args, sp) {
+    prepared(Probe(args[0]).arguments(number, args, sp))
+}
+
+pub(crate) fn prepare_input(x0: u64, at: u64, len: usize) -> Result<bool, u32> {
+    if !address::has_cold() {
+        return Ok(false);
+    }
+    prepared(Probe(x0).input(at, len as u64))
+}
+
+fn prepared(result: Check) -> Result<bool, u32> {
+    match result {
         Ok(()) | Err(Stop::Invalid) => Ok(false),
         Err(Stop::Park) => Ok(true),
         Err(Stop::Error(e)) => Err(e),

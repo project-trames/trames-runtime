@@ -9,6 +9,7 @@ mod credentials;
 pub(crate) mod keys;
 pub use credentials::{credential, group_count, inspect, ExecIdentity, MAX_GROUPS};
 mod resources;
+pub mod seccomp;
 mod signals;
 pub use resources::{limits, nofile};
 use signals::Signals;
@@ -124,6 +125,7 @@ pub struct State {
     // The boot heap is single-CPU. Static SMP profiles keep this
     // absent until a per-CPU allocator can own credential lifetimes.
     name: Name,
+    personality: trames_kernel::task::personality::Personality,
     scheduling: trames_kernel::scheduling::Policy,
     ids: Option<Identity<Initial>>,
     keys: Option<keys::Selection>,
@@ -131,6 +133,7 @@ pub struct State {
     limits: Option<resources::Limits>,
     rseq: RseqFor<Local<Active>>,
     signals: Signals,
+    filters: seccomp::Filters,
     mask: u64,
     alt: AltStack,
 }
@@ -139,13 +142,14 @@ impl State {
     pub fn preempt(&self) {
         self.rseq.preempt()
     }
-    pub fn child(&mut self, share_vm: bool) -> Self {
+    pub fn child(&mut self, share_vm: bool, tid: u32) -> Self {
         // CLONE_VM threads inherit the mask but not the alternate stack.
         let scheduling = trames_kernel::scheduling::Policy::default();
         scheduling.inherit(&self.scheduling);
         Self {
             scheduling,
             name: self.name,
+            personality: self.personality.fork(),
             keys: self.keys.as_ref().map(|k| k.fork()),
             ids: self.ids.as_ref().map(|parent| {
                 let mut child = parent.clone();
@@ -156,6 +160,7 @@ impl State {
             limits: super::exec::enabled().then(|| self.policy().clone()),
             rseq: Default::default(),
             signals: self.signals.thread(),
+            filters: self.filters.child(tid),
             mask: self.mask,
             alt: AltStack::default(),
         }
@@ -165,9 +170,9 @@ impl State {
 // Static SMP boots have no heap. Only their one thread group uses this table.
 static ACTIONS: SpinLock<Option<ActionTable>> = SpinLock::new(None);
 
-pub fn fork(shared: bool, clear_sighand: bool) -> State {
+pub fn fork(shared: bool, clear_sighand: bool, tid: u32) -> State {
     schedule::with_state(|task| {
-        let mut child = task.child(shared);
+        let mut child = task.child(shared, tid);
         child.limits = Some(resources::copy(task.policy()));
         if !shared {
             child.rseq.inherit(&task.rseq);
@@ -193,6 +198,7 @@ pub(crate) struct Status {
     pub groups: alloc::vec::Vec<u32>,
     pub caps: [u64; 5],
     pub nnp: bool,
+    pub seccomp: (u32, usize),
     pub dumpable: bool,
     pub mask: u64,
     pub policy: u32,
@@ -214,12 +220,17 @@ impl State {
                 c.caps.ambient,
             ],
             nnp: c.caps.no_new_privs.get(),
+            seccomp: self.filters.status(),
             dumpable: self.dump.get(),
             mask: self.mask,
             policy: self.scheduling.policy(),
             nice: self.scheduling.nice(),
         }
     }
+}
+
+pub fn personality(word: u64) -> Result<u64, u32> {
+    schedule::with_state(|s| s.personality.call(word).map_err(|e| e.0))
 }
 
 pub fn initial_name(value: Name) {

@@ -7,7 +7,7 @@ use alloc::{rc::Rc, sync::Arc};
 mod groups;
 use groups::recipient;
 pub(super) use groups::{exit_status, hold, join, leave, pid, task_pid};
-pub use groups::{members, terminate};
+pub use groups::{members, terminate, visit_siblings};
 pub(super) mod pidfd;
 pub use pidfd::{getfd as pidfd_getfd, open as pidfd_open};
 use trames_kernel::{
@@ -209,7 +209,7 @@ pub fn create(
         memory::store_tid(address, task.tid);
     }
     files::fork(bank, task.slot, task.tid, domain);
-    let state = process::fork(plan.share_vm, plan.clear_sighand);
+    let state = process::fork(plan.share_vm, plan.clear_sighand, task.tid);
     {
         let mut slot = SLOTS[task.slot].0.borrow_mut();
         slot.bank = bank;

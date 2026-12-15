@@ -12,7 +12,7 @@ pub fn uts(number: u32, args: [u64; 6]) -> Result<u64, u32> {
             b"aarch64",
             names[0].as_ref().map(|n| n.as_slice()).unwrap_or(b"trames"),
             names[1].as_ref().map(|n| n.as_slice()).unwrap_or(b"(none)"),
-            false,
+            crate::schedule::with_state(|s| s.personality.uname26()),
         );
         memory::store(args[0], &bytes)?;
     } else {

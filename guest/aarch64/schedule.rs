@@ -283,7 +283,7 @@ fn spawn_thread(
         let mut slot = SLOTS[task.slot].0.borrow_mut();
         slot.bank = memory::bank();
         slot.addresses = Some(ThreadAddresses::new(plan.clear_tid));
-        slot.state = Some(with_state(|parent| parent.child(true)));
+        slot.state = Some(with_state(|parent| parent.child(true, task.tid)));
     }
     let Saved(task) = save(task, child, image);
     let kick = {

@@ -93,6 +93,15 @@ fn keys(mut mask: TaskMask) -> impl Iterator<Item = Key> {
     })
 }
 
+// EL1 owns the dynamic profile until the next scheduling point. keys()
+// releases the queue lock before invoking any per-task visitors.
+pub fn visit_siblings(mut visit: impl FnMut(u32, &mut process::State)) {
+    for key in keys(members() & !(1 << active().slot)) {
+        let mut slot = SLOTS[key.slot].0.borrow_mut();
+        visit(key.tid, slot.state.as_mut().unwrap());
+    }
+}
+
 pub(super) fn recipient(pid: u32, sig: u32) -> Option<Key> {
     let group = GROUPS.iter().map(|g| g.0.get()).find(|g| g.pid == pid)?;
     // Prefer an unmasked member, retaining one pending signal if all

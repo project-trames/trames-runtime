@@ -2,7 +2,9 @@
 //! Guest syscall entry policy. The embedding owns immutable policy publication
 //! and memory access. Only the selected guest ABI supplies the audit identity.
 use crate::files::Errno;
-use alloc::{vec, vec::Vec};
+#[cfg(test)]
+use alloc::vec;
+use alloc::vec::Vec;
 pub mod control;
 pub mod entry;
 mod policy;
@@ -135,17 +137,19 @@ impl Filter {
             return Err(Errno(22));
         }
         let pointer = u64::from_le_bytes(header[8..16].try_into().unwrap());
-        let mut bytes = vec![0; n * 8];
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(n * 8).map_err(|_| Errno(12))?;
+        bytes.resize(n * 8, 0);
         read(pointer, &mut bytes)?;
-        let code: Vec<_> = bytes
-            .chunks_exact(8)
-            .map(|i| Instruction {
-                code: u16::from_le_bytes(i[..2].try_into().unwrap()),
-                yes: i[2],
-                no: i[3],
-                value: u32::from_le_bytes(i[4..8].try_into().unwrap()),
-            })
-            .collect();
+        let mut code = Vec::new();
+        code.try_reserve_exact(n).map_err(|_| Errno(12))?;
+        code.extend(bytes.chunks_exact(8).map(|i| Instruction {
+            code: u16::from_le_bytes(i[..2].try_into().unwrap()),
+            yes: i[2],
+            no: i[3],
+            value: u32::from_le_bytes(i[4..8].try_into().unwrap()),
+        }));
+        drop(bytes);
         Self::validate(code)
     }
     pub fn validate(code: Vec<Instruction>) -> Result<Self, Errno> {
@@ -155,7 +159,11 @@ impl Filter {
         {
             return Err(Errno(22));
         }
-        let mut initialized = vec![None; code.len()];
+        let mut initialized = Vec::new();
+        initialized
+            .try_reserve_exact(code.len())
+            .map_err(|_| Errno(12))?;
+        initialized.resize(code.len(), None);
         initialized[0] = Some(0u16);
         for (pc, i) in code.iter().enumerate() {
             let mut mask = initialized[pc];

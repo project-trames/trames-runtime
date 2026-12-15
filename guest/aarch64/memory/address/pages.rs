@@ -12,7 +12,7 @@ use crate::{
 };
 use trames_execution::{
     memory::{
-        mapping::{self, AnonymousEdit, Request},
+        mapping::{self, mdwe::Mdwe, AnonymousEdit, MappingAbi, Request},
         Access,
     },
     Aarch64Abi,
@@ -83,6 +83,7 @@ impl Touched {
 }
 
 pub(super) struct Map {
+    mdwe: Mdwe,
     touched: Touched,
     files: usize,
     volume: usize,
@@ -277,8 +278,19 @@ pub(crate) fn release_files() {
     }
 }
 
-pub(super) fn reset(heap: u64) {
-    with_map(|m| m.clear(owner_id()));
+pub fn mdwe(a: [u64; 6]) -> Result<u64, u32> {
+    with_map(|m| m.mdwe.control(a))
+}
+
+pub(super) fn policy() -> Mdwe {
+    with_map(|m| m.mdwe)
+}
+
+pub(super) fn reset(heap: u64, inherited: Mdwe) {
+    with_map(|m| {
+        m.clear(owner_id());
+        m.mdwe = inherited;
+    });
     init_heap(heap);
 }
 pub(super) fn fork(id: usize) {
@@ -290,6 +302,7 @@ pub(super) fn fork(id: usize) {
         let child = &mut *metadata(id);
         assert_eq!(child.files, 0);
         child.clear(id);
+        child.mdwe = src.mdwe.inherited();
         child.touched = src.touched;
         child.heap = src.heap;
         child.current = src.current;
@@ -523,6 +536,7 @@ impl Mapping {
     ) -> Result<Self, u32> {
         let req = Request::parse::<Aarch64Abi>(a, SIZE)?;
         req.validate_fixed::<Aarch64Abi>(a[0])?;
+        policy().check_mapping(Aarch64Abi::permissions(a[2]))?;
         if req.flags & 0x2000 != 0 {
             return Err(95);
         }
@@ -589,6 +603,11 @@ impl Mapping {
         }
         let a = self.args;
         let req = self.req;
+        // File mappings can park during import. A sibling sharing this
+        // address space may have tightened the policy before publication.
+        if matches!(self.source, Source::Volume(..)) {
+            policy().check_mapping(Aarch64Abi::permissions(a[2]))?;
+        }
         let anonymous = matches!(self.source, Source::Anonymous);
         // Keep ordinary library alignment reservations near the low
         // file window. ld.so overlays them with fixed PT_LOAD mappings.
@@ -663,7 +682,9 @@ pub fn mapping(number: u32, a: [u64; 6]) -> Result<u64, u32> {
         }
         if let AnonymousEdit::Protect(p) = edit {
             if m.pages[range.clone()].iter().any(|page| {
-                p.write && page.sharing == Sharing::ReadOnly || p.execute && page.noexec
+                p.write && page.sharing == Sharing::ReadOnly
+                    || p.execute && page.noexec
+                    || !m.mdwe.allows_change(page.rights, p)
             }) {
                 return Err(13);
             }

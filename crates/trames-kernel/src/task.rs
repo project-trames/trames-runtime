@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! PID visibility is independent of the executor that later drops its projection.
 pub mod name;
+pub mod personality;
 pub use crate::files::pid::TaskLimit;
 pub use crate::identity::Ids;
 use alloc::sync::Arc;

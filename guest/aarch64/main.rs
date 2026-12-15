@@ -158,6 +158,9 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
     let number = entry.dispatch_number();
     let args = entry.args;
     if exec::enabled() {
+        if let Some(action) = process::seccomp::enter(frame, number, args) {
+            return action;
+        }
         match memory::prepare(number, args, frame.sp) {
             Ok(true) => {
                 frame.pc -= 4;
@@ -171,13 +174,25 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         }
     }
     let result = match number {
+        n if exec::enabled() && process::seccomp::local_entry(n, args) => {
+            match process::seccomp::control(n, args) {
+                Ok(None) => {
+                    frame.pc -= 4;
+                    return Action::Park;
+                }
+                Ok(Some(value)) => Ok(value),
+                Err(error) => Err(error),
+            }
+        }
         172 | 178 => Ok(u64::from(schedule::current().query(number).unwrap())),
+        92 if exec::enabled() => process::personality(args[0]),
         142 if exec::enabled() => power::reboot(args),
         154..=157 if exec::enabled() => schedule::family::job(number, args),
         173 => Ok(schedule::family::parent()),
         n if trames_kernel::credentials::credential_entry(n, args) && exec::enabled() => {
             process::credential(number, args)
         }
+        167 if exec::enabled() && matches!(args[0] as u32, 65 | 66) => memory::mdwe(args),
         167 if exec::enabled() && matches!(args[0] as u32, 15 | 16) => process::task_name(args),
         129..=131 | 138 | 240 if exec::enabled() => schedule::family::send(number, args),
         133 | 137 if exec::enabled() => match process::wait_signal(number, args) {

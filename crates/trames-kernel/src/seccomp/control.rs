@@ -86,6 +86,10 @@ pub trait Member {
     fn refresh(self: &Arc<Self>, task: &Self::Task);
 }
 impl Change {
+    pub fn synchronizes(&self) -> bool {
+        matches!(self.0, Mode::Filter { sync: true, .. })
+    }
+
     /// Reject the first incompatible live task before changing any policy.
     /// The caller maps that original task to its PID in the caller's namespace.
     pub fn commit<M: Member>(

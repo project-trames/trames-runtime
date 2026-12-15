@@ -130,7 +130,11 @@ def userspace(roots, private_run=False):
     return stream.getvalue()
 
 
-def check_default(output, private_run=False):
+def check_default(output, missing, private_run=False):
+    # Only the private /run control reaches journald's file allocation.
+    if output is None:
+        return {47} if private_run else set()
+    extra = set()
     check_teardown(output)
     for failure in ('206/OOM_ADJUST', 'Failed to drain libmount events', 'Mount process finished, but there is no mount'):
         if failure in output:
@@ -143,9 +147,18 @@ def check_default(output, private_run=False):
         for unit in TMPFILES:
             ordered(output, (r'Job \d+ run-private\.service/start finished, result=done',
                              rf'Job \d+ {re.escape(unit)}/start finished, result=done'))
-        if not re.search(r'systemd-journald\.service: (Main process exited, .*status=228/SECCOMP'
-                         r'|Got notification message .*READY=1)', output):
-            raise ValueError('expected journald readiness or known seccomp failure')
+        if '228/SECCOMP' in output:
+            raise ValueError('journald failed to install syscall filters')
+        journal = r'systemd-journald\.service: '
+        notify = journal + r'Got notification message from PID '
+        if not re.search(notify + r'\d+: READY=1', output):
+            error = re.search(notify + r'(\d+): ERRNO=38\b', output)
+            if not error or 47 not in missing:
+                raise ValueError('expected journald readiness or the fallocate failure')
+            ordered(output[error.start():], (
+                notify + error[1] + r': EXIT_STATUS=1\b',
+                journal + r'Main process exited, code=exited, status=1/FAILURE'))
+            extra.add(47)
     if failed - KNOWN_FAILURES:
         raise ValueError(failed - KNOWN_FAILURES)
     ordered(output, (r'tmp\.mount: Changed dead -> mounted',
@@ -168,6 +181,7 @@ def check_default(output, private_run=False):
     for mount in ('tmp', 'run-lock'):
         ordered(output, (rf'{mount}\.mount: Executing: /usr/bin/umount ',
                          rf'Job \d+ {mount}\.mount/stop finished, result=done'))
+    return extra
 
 
 def main():
@@ -188,7 +202,7 @@ def main():
             with tempfile.TemporaryDirectory() as folder:
                 _, stats = launch(args.runner, Path(folder), ram, pid1=True, console=console,
                                   poweroff=True, manager=True, shutdown=True,
-                                  console_check=lambda out: check_default(out, args.private_run))
+                                  boot_check=lambda out, missing: check_default(out, missing, args.private_run))
                 launch(args.runner, Path(folder), verify)
                 print('private-run verified' if args.private_run else 'default verified', image, console, *stats, flush=True)
 

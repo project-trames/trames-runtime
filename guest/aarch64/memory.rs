@@ -48,9 +48,9 @@ pub(crate) fn cold_buffer(at: u64, len: usize, write: bool) -> Option<FileFrame>
     address::missing(at, len as u64, access).map(|(_, source)| source)
 }
 pub(crate) use address::{changed, release_files, retire_files, scratch, Mapping, Source};
-pub(crate) use demand::{finish_fault, prepare, user_fault};
+pub(crate) use demand::{finish_fault, prepare, prepare_input, user_fault};
 
-pub use address::{activate, bank, fork, install, owner_id, replace, BANKS, STACK_SIZE};
+pub use address::{activate, bank, fork, install, mdwe, owner_id, replace, BANKS, STACK_SIZE};
 fn owner() -> &'static SpinLock<Space> {
     &SPACE
 }

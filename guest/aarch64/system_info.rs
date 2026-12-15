@@ -214,8 +214,8 @@ pub fn process_file(pid: u32, leaf: &[u8]) -> Result<Vec<u8>, u32> {
             }
             writeln!(
                 text,
-                "NoNewPrivs:\t{}\nCpus_allowed:\t1\nCpus_allowed_list:\t0",
-                u8::from(task.nnp)
+                "NoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\nCpus_allowed:\t1\nCpus_allowed_list:\t0",
+                u8::from(task.nnp), task.seccomp.0, task.seccomp.1
             )
             .unwrap();
             out.extend_from_slice(text.as_bytes());

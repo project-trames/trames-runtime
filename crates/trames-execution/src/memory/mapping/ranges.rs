@@ -63,11 +63,15 @@ impl<const N: usize> Ranges<N> {
     }
 
     pub fn covers(&self, r: Range<u64>) -> bool {
+        self.covers_with(r, |_| true)
+    }
+
+    pub fn covers_with(&self, r: Range<u64>, accept: impl Fn(Permissions) -> bool) -> bool {
         let areas = self.live();
         let i = areas.partition_point(|a| a.end <= r.start);
         let mut at = r.start;
         for a in &areas[i..] {
-            if a.start > at {
+            if a.start > at || !accept(a.rights) {
                 return false;
             }
             if a.end >= r.end {

@@ -21,7 +21,7 @@ pub(crate) const ADDRESS_BYTES: u64 = SIZE + sparse::SIZE;
 pub(crate) use backing::{changed, Frame as FileFrame};
 pub(super) use pages::admit;
 pub(crate) use pages::fault_signal;
-pub use pages::{brk, install, mapping};
+pub use pages::{brk, install, mapping, mdwe};
 pub(crate) use pages::{has_cold, has_shared_writer, missing};
 pub(crate) use pages::{release_files, retire_files, Mapping, Source};
 
@@ -219,11 +219,12 @@ pub fn activate(id: usize, owner: usize) {
 }
 pub fn replace(heap: u64) {
     let id = bank();
+    let inherited = pages::policy().inherited();
     // Do not invalidate a vfork parent's borrowed address space.
     context::detach();
     context::recycle(id);
     OWNER.store(id, Relaxed);
-    pages::reset(heap);
+    pages::reset(heap, inherited);
     sparse::reset(id);
     context::select(id);
     // SAFETY: the new image owns all stack pages.

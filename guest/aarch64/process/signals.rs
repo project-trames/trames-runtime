@@ -118,16 +118,18 @@ pub fn signalfd_read(mask: u64) -> Option<[u8; 128]> {
 }
 
 pub fn fault(number: u32, code: i32, address: u64) {
-    schedule::with_state(|t| {
-        t.signals.fault = Some((
-            number,
-            Info {
-                code,
-                fault: Some(address),
-                ..Default::default()
-            },
-        ));
-    });
+    synchronous(
+        number,
+        Info {
+            code,
+            fault: Some(address),
+            ..Default::default()
+        },
+    );
+}
+
+pub(super) fn synchronous(number: u32, info: Info) {
+    schedule::with_state(|t| t.signals.fault = Some((number, info)));
 }
 
 pub fn broken_pipe() {

@@ -309,6 +309,15 @@ pub(super) fn edit(start: u64, len: u64, op: AnonymousEdit, advice: bool) -> Res
                 None
             }
             AnonymousEdit::Protect(p) => {
+                let gate = pages::policy();
+                if gate.restricted()
+                    && p.execute
+                    && !s
+                        .ranges
+                        .covers_with(start..end, |old| gate.allows_change(old, p))
+                {
+                    return Err(13);
+                }
                 s.ranges.replace(start..end, Some(p))?;
                 Some(p)
             }
