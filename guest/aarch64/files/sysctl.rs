@@ -4,6 +4,7 @@
 use super::{process, Root};
 use alloc::{format, vec::Vec};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use process::uts::Field;
 use trames_kernel::{
     credentials::capabilities,
     files::{sysctl::unsigned, MAX_FDS},
@@ -51,6 +52,7 @@ impl Drop for Charge {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Setting {
+    Uts(Field),
     NrOpen,
     FileMax,
     FileNr,
@@ -62,7 +64,10 @@ pub(crate) enum Setting {
 }
 impl Setting {
     pub(super) fn check_write(self, uid: u32) -> Result<(), u32> {
-        if uid != 0 || matches!(self, Self::LastCap | Self::FileNr) {
+        if uid != 0
+            || matches!(self,Self::Uts(field) if field.mutable().is_none())
+            || matches!(self, Self::LastCap | Self::FileNr)
+        {
             Err(13)
         } else {
             Ok(())
@@ -70,6 +75,7 @@ impl Setting {
     }
     pub(super) fn read(self, keys: &process::keys::Registry) -> Vec<u8> {
         let value = match self {
+            Self::Uts(field) => return field.line(),
             Self::NrOpen => nr_open(),
             Self::FileMax => return format!("{}\n", FILE_MAX.load(Relaxed)).into_bytes(),
             Self::FileNr => {
@@ -97,7 +103,7 @@ impl Setting {
             Self::PidMax => (301, 4194304),
             Self::Keys(_) => (1, i32::MAX as u64),
             Self::Datagram => (0, 1023),
-            Self::FileNr | Self::LastCap => return Err(13),
+            Self::FileNr | Self::LastCap | Self::Uts(_) => return Err(13),
         };
         let (value, n) = unsigned(bytes, pos, min, max).map_err(|e| e.0)?;
         if let Some(value) = value {
@@ -108,7 +114,7 @@ impl Setting {
                 Self::PidMax => PID_MAX.store(value as u32, Relaxed),
                 Self::Keys(root) => keys.set_limit(root, value as u32),
                 Self::Datagram => DGRAM.store(value as u32, Relaxed),
-                Self::FileNr | Self::LastCap => unreachable!(),
+                Self::FileNr | Self::LastCap | Self::Uts(_) => unreachable!(),
             }
         }
         Ok(n)
@@ -121,6 +127,11 @@ impl Root {
             b"/proc/sys/fs/nr_open" => Setting::NrOpen,
             b"/proc/sys/fs/file-max" => Setting::FileMax,
             b"/proc/sys/fs/file-nr" => Setting::FileNr,
+            b"/proc/sys/kernel/hostname" => Setting::Uts(Field::Host),
+            b"/proc/sys/kernel/domainname" => Setting::Uts(Field::Domain),
+            b"/proc/sys/kernel/ostype" => Setting::Uts(Field::Type),
+            b"/proc/sys/kernel/osrelease" => Setting::Uts(Field::Release),
+            b"/proc/sys/kernel/version" => Setting::Uts(Field::Version),
             b"/proc/sys/kernel/threads-max" => Setting::Threads,
             b"/proc/sys/kernel/pid_max" => Setting::PidMax,
             b"/proc/sys/kernel/cap_last_cap" => Setting::LastCap,

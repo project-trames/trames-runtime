@@ -144,8 +144,42 @@ impl Sparse {
             .map_or(ZERO.as_slice(), Vec::as_slice);
         &page[offset..PAGE.min(offset + (self.end - at))]
     }
+    /// Reserve whole backing pages without changing EOF or touching data.
+    /// Shared frames already charged by the caller do not need a second copy.
+    /// On failure only newly owned pages are rolled back.
+    pub fn reserve(
+        &mut self,
+        range: core::ops::Range<usize>,
+        available: u64,
+        shared: impl Fn(usize) -> bool,
+        mut room: impl FnMut() -> bool,
+    ) -> Result<()> {
+        let mut added = Vec::new();
+        for index in range.start / PAGE..range.end.div_ceil(PAGE) {
+            if self.pages.contains_key(&index) || shared(index) {
+                continue;
+            }
+            let full = added.len() as u64 >= available / PAGE as u64;
+            let mut page = Vec::new();
+            if full
+                || !room()
+                || added.try_reserve(1).is_err()
+                || page.try_reserve_exact(PAGE).is_err()
+            {
+                for i in added {
+                    self.pages.remove(&i);
+                }
+                return Err(Errno(if full { 28 } else { 12 }));
+            }
+            page.resize(PAGE, 0);
+            self.pages.insert(index, page);
+            added.push(index);
+        }
+        Ok(())
+    }
+
     pub fn resize(&mut self, end: usize) {
-        if end < self.end {
+        if end <= self.end {
             let first = end.div_ceil(PAGE);
             while self
                 .pages
@@ -207,6 +241,39 @@ impl Sparse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preallocation_is_atomic_and_preserves_holes_outside_its_range() {
+        let mut f = Sparse::default();
+        let page = PAGE as u64;
+        f.write(PAGE, b"x", page, || true).unwrap();
+        let extent = 1..3 * PAGE + 1;
+        assert_eq!(
+            f.reserve(extent.clone(), page, |i| i == 2, || true),
+            Err(Errno(28))
+        );
+        let mut calls = 0;
+        assert_eq!(
+            f.reserve(
+                extent.clone(),
+                3 * page,
+                |_| false,
+                || {
+                    calls += 1;
+                    calls < 3
+                }
+            ),
+            Err(Errno(12))
+        );
+        assert_eq!(f.allocated(), PAGE);
+        f.reserve(extent, 2 * page, |i| i == 2, || true).unwrap();
+        assert_eq!(f.size(), PAGE + 1);
+        assert_eq!(f.range(PAGE), b"x");
+        assert_eq!(f.allocated(), 3 * PAGE);
+        assert!(!f.contains_page(2));
+        f.resize(f.size());
+        assert_eq!(f.allocated(), 2 * PAGE);
+    }
+
     #[test]
     fn boot_options_and_limits() {
         let parse = |s: &[u8]| Options::parse(s, 1 << 20, 0, 0, 0o1777);

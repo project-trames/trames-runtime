@@ -172,6 +172,7 @@ struct Files {
     handle_generation: u32,
     hub: inotify::Hub,
     mount_events: Rc<event::Notify>,
+    name_events: [Rc<event::Notify>; 2],
     streams: [metadata::Local; 3],
     tty: Option<tty::Device>,
     controllers: alloc::collections::BTreeMap<u32, alloc::rc::Weak<pty::Pair>>,
@@ -212,6 +213,7 @@ pub fn mount(root: Root, terminal: Option<usize>, inputs: [usize; 2]) {
         handle_generation: u32::from_le_bytes(memory::entropy::sample()[..4].try_into().unwrap()),
         hub: Default::default(),
         mount_events: Default::default(),
+        name_events: Default::default(),
         streams: Default::default(),
         tty: terminal.map(tty::Device::new),
         controllers: Default::default(),
@@ -426,7 +428,18 @@ impl Files {
         if self.root.control(id) {
             open.control = Some(alloc::boxed::Box::new(transfer::Control::new(
                 self.root.number(id),
-                self.root.mount_table(id).then(|| self.mount_events.epoch()),
+                if self.root.mount_table(id) {
+                    Some((
+                        self.mount_events.clone(),
+                        trames_kernel::files::poll_mask::READ_NORMAL,
+                    ))
+                } else if let Some(sysctl::Setting::Uts(field)) = self.root.sysctl(id) {
+                    field
+                        .mutable()
+                        .map(|i| (self.name_events[i].clone(), 0x145))
+                } else {
+                    None
+                },
             )))
         }
         let mounted_control = self.root.domain(id)
@@ -623,6 +636,9 @@ impl Files {
     fn fcntl(&mut self, fd: u32, cmd: u32, arg: u32) -> ResultCode {
         let slot = self.slot(fd)?;
         match cmd {
+            // F_DUPFD_QUERY compares the live open descriptions, including
+            // received rights. Two opens of the same inode are distinct.
+            1027 => Ok(Rc::ptr_eq(&slot.open, &self.slot(arg)?.open).into()),
             0 | 1030 if arg >= process::nofile() => Err(22),
             0 | 1030 => self
                 .table
@@ -760,6 +776,7 @@ impl Files {
                 Object::Pipe(end) => end.ioctl(a[1] as u32, a[2]),
                 _ => Err(25),
             },
+            47 => self.allocate(a),
             45 | 46 => {
                 let id = if n == 45 {
                     let id = self.lookup(CWD, a[0], true, false)?;
@@ -981,6 +998,8 @@ impl Files {
         match n {
             33..=40 | 428..=433 | 442 | 45 | 46 | 52..=55 | 452 | 81..=83 | 267 | 276 => true,
             56 => a[2] as u32 & (O_CREAT | O_TRUNC) != 0,
+            47 => self.table.get(&fd).is_some_and(|s|
+                matches!(s.open.object,Object::Node(id) if self.root.writable(id) && self.root.ram(id).is_none())),
             64 | 66 | 68 => self
                 .table
                 .get(&fd)
@@ -1075,6 +1094,10 @@ impl Files {
             Resume::Return(value) => result.map(|_| value),
         })
     }
+}
+
+pub(crate) fn name_changed(index: usize) {
+    FILES.0.borrow().as_ref().unwrap().name_events[index].wake();
 }
 
 pub fn call(n: u32, args: [u64; 6]) -> Outcome {

@@ -774,6 +774,24 @@ impl Root {
             v.request(CHMOD, id, u64::from(next.mode & 0o7777), &[])
         }
     }
+    pub fn allocate(
+        &mut self,
+        index: usize,
+        start: u64,
+        end: u64,
+        keep: bool,
+        clear: u32,
+    ) -> Result<(), u32> {
+        let (v, id) = self.grant(index)?;
+        let op = if keep { KEEP_SIZE } else { ALLOCATE };
+        v.submit(
+            op,
+            id,
+            end,
+            &start.to_le_bytes(),
+            drop_bits(clear, v.node(id).gid),
+        )
+    }
     pub fn resize(&mut self, index: usize, len: u64, clear: u32) -> Result<(), u32> {
         let (v, id) = self.grant(index)?;
         if len > LIMIT {
@@ -967,17 +985,23 @@ impl Root {
                     v.register(parent, v.leaves[id].name.clone(), id);
                 }
             }
-            RESIZE if n == 0 => {
+            RESIZE | ALLOCATE | KEEP_SIZE if n == 0 => {
                 edit(Edit::Resize(v.entry(id)));
                 let id = v.leaves[id].object;
                 let old = v.objects[id].len;
-                let end = arg as usize;
+                let end = match op {
+                    KEEP_SIZE => old,
+                    ALLOCATE => old.max(arg as usize),
+                    _ => arg as usize,
+                };
                 if end < old {
                     v.blocks.truncate(v.objects[id].token, end)
                 }
                 v.objects[id].mode &= !(attributes as u32);
                 v.objects[id].revision = v.serial;
-                changed(v.base as u64 + v.objects[id].token + 1, old, end, &[]);
+                if end != old || op == RESIZE {
+                    changed(v.base as u64 + v.objects[id].token + 1, old, end, &[]);
+                }
                 v.objects[id].len = end;
             }
             WRITE if n > 0 && n <= len => {

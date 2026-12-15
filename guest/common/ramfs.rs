@@ -60,6 +60,28 @@ impl Object {
             .count()
             * PAGE
     }
+    // A KEEP_SIZE page beyond EOF stays owned by Sparse even if an
+    // inactive mapping already pins a frame there. Transfer its charge
+    // exactly once when the frame becomes accessible.
+    fn growth(&self, start: usize, end: usize) -> usize {
+        if start >= end || self.shared.is_empty() {
+            return 0;
+        }
+        self.shared
+            .range(start.div_ceil(PAGE)..end.div_ceil(PAGE))
+            .filter(|(i, _)| !self.file.contains_page(**i))
+            .count()
+            * PAGE
+    }
+    fn promote(&mut self, start: usize, end: usize) {
+        if start >= end || self.shared.is_empty() {
+            return;
+        }
+        for (&i, _) in self.shared.range(start.div_ceil(PAGE)..end.div_ceil(PAGE)) {
+            self.file.release_page(i);
+            self.shared_bytes += PAGE;
+        }
+    }
     fn trim(&mut self) {
         let eof = self.file.size().div_ceil(PAGE);
         self.shared
@@ -686,14 +708,50 @@ impl Ram {
         }
         for (i, f) in (first..).zip(frames) {
             if let alloc::collections::btree_map::Entry::Vacant(slot) = o.shared.entry(i) {
-                o.file.release_page(i);
                 slot.insert(f.clone());
                 if i < end {
+                    o.file.release_page(i);
                     o.shared_bytes += PAGE;
                 }
             }
         }
         self.used += (holes * PAGE) as u64;
+        Ok(())
+    }
+    pub fn allocate(
+        &mut self,
+        id: usize,
+        start: usize,
+        end: usize,
+        keep: bool,
+        clear: u32,
+        time: Stamp,
+    ) -> Result<(), u32> {
+        self.reap();
+        let free = self.bytes - self.used;
+        let o = self.object_mut(id);
+        let old = o.file.size();
+        memfd::check_allocation(o.seals.unwrap_or(0), old as u64, end as u64).map_err(|e| e.0)?;
+        let size = if keep { old } else { old.max(end) };
+        o.trim();
+        let available = free.checked_sub(o.growth(old, size) as u64).ok_or(28u32)?;
+        let before = o.allocated();
+        o.file
+            .reserve(
+                start..end,
+                available,
+                |i| i < size.div_ceil(PAGE) && o.shared.contains_key(&i),
+                || crate::arena::metadata_room() >= 32768,
+            )
+            .map_err(|e| e.0)?;
+        if size > old {
+            o.promote(old, size);
+            o.file.resize(size);
+        }
+        o.mode &= !clear;
+        o.times.modified(time);
+        o.revision += 1;
+        self.used += (o.allocated() - before) as u64;
         Ok(())
     }
     pub fn resize(&mut self, id: usize, end: u64, clear: u32, time: Stamp) -> Result<(), u32> {
@@ -711,11 +769,11 @@ impl Ram {
         let end = end as usize;
         if end > old {
             o.trim();
-            let growth = o.span(old, end);
+            let growth = o.growth(old, end);
             if growth as u64 > free {
                 return Err(28);
             }
-            o.shared_bytes += growth;
+            o.promote(old, end);
         } else {
             o.shared_bytes -= o.span(end, old);
         }
@@ -758,17 +816,20 @@ impl Ram {
         while n < bytes.len() {
             let pos = at as usize + n;
             let count = (PAGE - pos % PAGE).min(bytes.len() - n);
-            let growth = o.span(o.file.size(), pos + count);
+            let previous = o.file.size();
+            let growth = o.growth(previous, pos + count);
             if growth as u64 > available {
                 if n == 0 {
                     return Err(28);
                 }
                 break;
             }
-            let old = o.file.allocated();
+            let old = o.allocated();
             if o.shared.contains_key(&(pos / PAGE)) {
                 // memory::changed patches these frames once the prefix is known.
-                o.file.resize(o.file.size().max(pos + count));
+                if pos + count > previous {
+                    o.file.resize(pos + count);
+                }
             } else if let Err(e) =
                 o.file
                     .write(pos, &bytes[n..n + count], available - growth as u64, || {
@@ -780,8 +841,8 @@ impl Ram {
                 }
                 break;
             }
-            o.shared_bytes += growth;
-            available -= (growth + o.file.allocated() - old) as u64;
+            o.promote(previous, pos + count);
+            available -= (o.allocated() - old) as u64;
             n += count;
         }
         o.mode &= !clear;

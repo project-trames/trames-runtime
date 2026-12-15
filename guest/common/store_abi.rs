@@ -4,7 +4,7 @@
 //! live file descriptions may be retired and replaced. Word 8 bounds the retirement bitmap.
 //! Word 9 carries creation ownership or the set-ID bits to drop and
 //! group membership for an already authorized write or ownership edit.
-pub const VERSION: u64 = u64::from_le_bytes(*b"TRMOBJ10");
+pub const VERSION: u64 = u64::from_le_bytes(*b"TRMOBJ11");
 pub const MAX: usize = GENERATION as usize - 1;
 pub const SIZE: usize = 8192;
 pub const PREFIX: &[u8] = b"/tmp/";
@@ -33,6 +33,10 @@ pub const XGET: u64 = 20;
 pub const XLIST: u64 = 21;
 pub const XREMOVE: u64 = 22;
 pub const UTIMENS: u64 = 23;
+// arg is the exclusive end. The payload is a single little-endian
+// starting offset. No guest address is retained by the provider.
+pub const ALLOCATE: u64 = 24;
+pub const KEEP_SIZE: u64 = 25;
 /// These operations have no ordinary reply bytes. Publish the resulting
 /// inode times with the status in the same completion.
 pub fn returns_times(op: u64) -> bool {
@@ -47,6 +51,8 @@ pub fn returns_times(op: u64) -> bool {
             | CHOWN
             | WRITE
             | RESIZE
+            | ALLOCATE
+            | KEEP_SIZE
             | XSET
             | XREMOVE
             | UTIMENS

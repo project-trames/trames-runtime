@@ -83,7 +83,7 @@ pub fn wake_alarm() -> bool {
     has_cap(trames_kernel::credentials::capabilities::WAKE_ALARM)
 }
 
-mod uts;
+pub(crate) mod uts;
 pub use uts::uts;
 
 pub mod permission;

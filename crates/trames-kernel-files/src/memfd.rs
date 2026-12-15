@@ -62,6 +62,26 @@ pub fn check_mode(seals: u32, old: u32, new: u32) -> Result<(), Errno> {
     Ok(())
 }
 
+/// Validate the signed LP64 range before looking up the description.
+pub fn allocation_end(offset: u64, length: u64) -> Result<u64, Errno> {
+    if length == 0 || offset > i64::MAX as u64 || length > i64::MAX as u64 {
+        return Err(Errno(22));
+    }
+    offset
+        .checked_add(length)
+        .filter(|n| *n <= i64::MAX as u64)
+        .ok_or(Errno(27))
+}
+
+/// Preallocation preserves existing bytes, even under WRITE. GROW
+/// constrains the requested extent, including KEEP_SIZE beyond EOF.
+pub fn check_allocation(seals: u32, old: u64, end: u64) -> Result<(), Errno> {
+    if seals & GROW != 0 && end > old {
+        return Err(Errno(1));
+    }
+    Ok(())
+}
+
 pub fn check_size(seals: u32, old: u64, new: u64) -> Result<(), Errno> {
     if seals & SHRINK != 0 && new < old || seals & GROW != 0 && new > old {
         return Err(Errno(1));

@@ -58,9 +58,12 @@ TMPFILES = ('systemd-tmpfiles-setup-dev-early.service', 'systemd-tmpfiles-setup-
             'systemd-tmpfiles-setup.service')
 
 
+JOURNAL = ('systemd-journald.service', 'systemd-journal-flush.service')
+
+
 def configuration(private_run):
     config = dict(CONFIG)
-    units = REQUIRED + (('run-private.service', *TMPFILES) if private_run else ())
+    units = REQUIRED + (('run-private.service', *TMPFILES, *JOURNAL) if private_run else ())
     config['etc/accept'] = b''.join(b'systemctl is-active --quiet ' + unit.encode() + b'\n'
                                     for unit in units) + b'echo active >/tmp/accepted\n'
     if not private_run:
@@ -130,11 +133,7 @@ def userspace(roots, private_run=False):
     return stream.getvalue()
 
 
-def check_default(output, missing, private_run=False):
-    # Only the private /run control reaches journald's file allocation.
-    if output is None:
-        return {47} if private_run else set()
-    extra = set()
+def check_default(output, private_run=False):
     check_teardown(output)
     for failure in ('206/OOM_ADJUST', 'Failed to drain libmount events', 'Mount process finished, but there is no mount'):
         if failure in output:
@@ -149,16 +148,15 @@ def check_default(output, missing, private_run=False):
                              rf'Job \d+ {re.escape(unit)}/start finished, result=done'))
         if '228/SECCOMP' in output:
             raise ValueError('journald failed to install syscall filters')
+        if failed.intersection((*TMPFILES, *JOURNAL)):
+            raise ValueError('private /run service failed before or after readiness')
         journal = r'systemd-journald\.service: '
-        notify = journal + r'Got notification message from PID '
-        if not re.search(notify + r'\d+: READY=1', output):
-            error = re.search(notify + r'(\d+): ERRNO=38\b', output)
-            if not error or 47 not in missing:
-                raise ValueError('expected journald readiness or the fallocate failure')
-            ordered(output[error.start():], (
-                notify + error[1] + r': EXIT_STATUS=1\b',
-                journal + r'Main process exited, code=exited, status=1/FAILURE'))
-            extra.add(47)
+        ordered(output, (
+            journal + r'Got notification message from PID \d+: READY=1\b',
+            journal + r'Changed start -> running',
+            r'Job \d+ systemd-journald\.service/start finished, result=done',
+            r'systemd-journal-flush\.service: Main process exited, code=exited, status=0/SUCCESS',
+            r'Job \d+ systemd-journal-flush\.service/start finished, result=done'))
     if failed - KNOWN_FAILURES:
         raise ValueError(failed - KNOWN_FAILURES)
     ordered(output, (r'tmp\.mount: Changed dead -> mounted',
@@ -181,7 +179,6 @@ def check_default(output, missing, private_run=False):
     for mount in ('tmp', 'run-lock'):
         ordered(output, (rf'{mount}\.mount: Executing: /usr/bin/umount ',
                          rf'Job \d+ {mount}\.mount/stop finished, result=done'))
-    return extra
 
 
 def main():
@@ -202,7 +199,7 @@ def main():
             with tempfile.TemporaryDirectory() as folder:
                 _, stats = launch(args.runner, Path(folder), ram, pid1=True, console=console,
                                   poweroff=True, manager=True, shutdown=True,
-                                  boot_check=lambda out, missing: check_default(out, missing, args.private_run))
+                                  console_check=lambda out: check_default(out, args.private_run))
                 launch(args.runner, Path(folder), verify)
                 print('private-run verified' if args.private_run else 'default verified', image, console, *stats, flush=True)
 

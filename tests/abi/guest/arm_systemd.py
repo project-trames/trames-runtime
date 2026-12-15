@@ -435,7 +435,7 @@ def check_service(output):
 
 
 def launch(runner, folder, ram, pid1=False, console=False, service=False, poweroff=False,
-           manager=False, observer_jobs=None, system_bus=False, shutdown=False, boot_check=None):
+           manager=False, observer_jobs=None, system_bus=False, shutdown=False, console_check=None):
     path = folder / 'launch.ram'
     path.write_bytes(ram)
     # The tty runner streams the guest console to stdout and writes its
@@ -473,10 +473,9 @@ def launch(runner, folder, ram, pid1=False, console=False, service=False, powero
     missing = set(map(int, re.search(r'^ENOSYS(.*)$', out, re.M)[1].split()))
     if 'CHILD_FAULT ' in out:
         raise ValueError(out)
-    extra = set()
     if poweroff:
-        if boot_check is not None:
-            extra = boot_check(output if console else None, missing)
+        if console and console_check is not None:
+            console_check(output)
         elif manager and console:
             check_manager(output, observer_jobs is not None, shutdown)
             if shutdown:
@@ -493,7 +492,7 @@ def launch(runner, folder, ram, pid1=False, console=False, service=False, powero
     if shutdown:
         allowed.add(230)  # mlockall
     if (status != (0x4d350101 if poweroff else 0x4d350000) or 'FAULT 0 0 0\n' not in out or not 0 < stack < 65536
-            or missing - allowed - extra):
+            or missing - allowed):
         raise ValueError((out, data))
     return data, (calls, faults, stack, ns)
 

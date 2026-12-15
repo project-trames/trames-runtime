@@ -211,6 +211,49 @@ impl Files {
         Ok(0)
     }
 
+    pub(super) fn allocate(&mut self, a: [u64; 6]) -> ResultCode {
+        use trames_kernel::files::{memfd, status::fd_can_write};
+        let end = memfd::allocation_end(a[2], a[3]).map_err(|e| e.0)?;
+        let open = &self.slot(a[0] as u32)?.open;
+        if !fd_can_write(open.flags.get()) {
+            return Err(9);
+        }
+        let id = match open.object {
+            Object::Pipe(_) => return Err(29),
+            Object::Node(id) if self.root.node(id).kind() == FILE && self.root.writable(id) => id,
+            _ => return Err(19),
+        };
+        // As in Hosted, only ordinary allocation and KEEP_SIZE are
+        // supported. Never turn a hole punch into an extending write.
+        let keep = match a[1] as u32 {
+            0 => false,
+            1 => true,
+            _ => return Err(95),
+        };
+        if self.root.read_only(id) {
+            return Err(30);
+        }
+        let clear = process::permission::write_mask(self.root.node(id).inode());
+        if self.root.ram(id).is_some() {
+            let old = self.root.length(id);
+            self.root.ram_mut(id)?.allocate(
+                id,
+                a[2] as usize,
+                end as usize,
+                keep,
+                clear,
+                file_now(),
+            )?;
+            if !keep && end as usize > old {
+                memory::changed(self.root.number(id), old, end as usize, &[]);
+            }
+            self.hub
+                .edit(crate::root::Edit::Resize(self.root.entry(id)));
+        } else {
+            self.root.allocate(id, a[2], end, keep, clear)?;
+        }
+        Ok(0)
+    }
     pub(super) fn resize(&mut self, id: usize, len: u64, opening: bool) -> Result<(), u32> {
         let clear = process::permission::write_mask(self.root.node(id).inode());
         if self.root.ram(id).is_some() {

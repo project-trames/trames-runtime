@@ -8,6 +8,18 @@
 #define CLOEXEC 4
 #define END 0xffffffffu
 
+static int query(void){
+    long a=call(56,-100,"sample",0),b=call(56,-100,"sample",0),alias=dup(a);
+    check(a>=0 && b>=0 && alias>=0);
+    check(call(25,a,1027,a)==1 && call(25,alias,1027,a)==1 && !call(25,a,1027,b));
+    check(call(25,a,1027,-1)==-9 && call(25,-1,1027,a)==-9);
+    check(assign(b,alias)==alias && !call(25,a,1027,alias) && call(25,b,1027,alias)==1);
+    closefd(alias);
+    check(call(25,b,1027,alias)==-9);
+    long path=call(56,-100,"sample",0x200000);
+    check(path>=0 && call(25,path,1027,dup(path))==1);
+    return 0;
+}
 static int bounds(void) {
     check(dup(0)==3 && assign(0,7)==7 && assign(0,9)==9);
     check(range(5,4,UNSHARE)==-22 && range(3,END,7)==-22);
@@ -141,6 +153,7 @@ static int threads(char key) {
 int main(int argc,char **argv,char **env) {
     check(argc==2);
     switch(argv[1][0]) {
+        case 'q': return query();
         case 'b': return bounds();
         case 'e': return process(1,env);
         case 'v': check(!flag(3) && flag(4)==-9 && !flag(5)); return 0;

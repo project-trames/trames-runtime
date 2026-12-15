@@ -131,8 +131,8 @@ pub(super) struct Sources {
     earliest: Option<u64>,
 }
 impl Description {
-    pub(super) fn mount_seen(&self) -> Option<&Cell<u64>> {
-        self.control.as_ref()?.mount_seen.as_ref()
+    pub(super) fn proc_watch(&self) -> Option<&transfer::ProcWatch> {
+        self.control.as_ref()?.watch.as_ref()
     }
 }
 
@@ -211,13 +211,14 @@ impl Sources {
                 self.tty = true;
                 (files.tty.as_ref().unwrap().events(mask), none)
             }
-            Object::Node(_) if open.mount_seen().is_some() => {
+            Object::Node(_) if open.proc_watch().is_some() => {
                 use trames_kernel::files::poll_mask;
-                self.track(&files.mount_events);
-                let epoch = files.mount_events.epoch();
-                let changed = open.mount_seen().unwrap().get() != epoch;
+                let watch = open.proc_watch().unwrap();
+                self.track(&watch.source);
+                let epoch = watch.source.epoch();
+                let changed = watch.seen.get() != epoch;
                 (
-                    poll_mask::proc_ready(mask, poll_mask::READ_NORMAL, changed),
+                    poll_mask::proc_ready(mask, watch.normal, changed),
                     [epoch, 0],
                 )
             }
@@ -275,8 +276,8 @@ impl Interest {
         self.state.observe(ready, epoch);
         if ready & 8 != 0 {
             if let Some(open) = self.open.upgrade() {
-                if let Some(seen) = open.mount_seen() {
-                    seen.set(epoch[0]);
+                if let Some(watch) = open.proc_watch() {
+                    watch.seen.set(epoch[0]);
                 }
             }
         }
@@ -373,7 +374,7 @@ impl Epoll {
         }
         if matches!(open.object, Object::Node(_) | Object::Info(_))
             && !files.is_tty(open)
-            && (open.mount_seen().is_none() || open.flags.path_only())
+            && (open.proc_watch().is_none() || open.flags.path_only())
         {
             return Err(1);
         }
@@ -395,7 +396,7 @@ impl Epoll {
         if op != 2 && events & epoll::EXCLUSIVE != 0 {
             return Err(95);
         }
-        let state = WatchState::new(events, data, open.mount_seen().is_some());
+        let state = WatchState::new(events, data, open.proc_watch().is_some());
         match (op, index) {
             (1, None) => {
                 if items.len() >= limit() as usize {

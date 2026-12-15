@@ -791,6 +791,9 @@ impl PlainFile {
         };
         file.allocate(offset, end)
     }
+    pub(super) fn preallocated(&self) -> u64 {
+        self.charge.get().map_or(0, |c| c.preallocated())
+    }
     pub fn reserve_keep_size(&self, offset: u64, end: u64) -> Result<()> {
         let mut data = self.bytes.write().unwrap();
         self.check_transaction()?;
@@ -840,7 +843,8 @@ impl PlainFile {
     pub fn truncate(&self, length: u64) -> Result<()> {
         let mut data = self.bytes.write().unwrap();
         self.check_transaction()?;
-        let shrinks = length <= data.len();
+        let before = data.len();
+        let shrinks = length <= before;
         let growth = self
             .charge
             .get()
@@ -873,7 +877,13 @@ impl PlainFile {
         }
         self.publish_length(length);
         if let Some(cache) = &self.cache {
-            cache.truncated(length);
+            if shrinks {
+                cache.truncated(length);
+            } else {
+                // The old partial page can be strictly before the page
+                // containing the new EOF. Make the zero tail readable.
+                cache.extended(before, length);
+            }
         }
         Ok(())
     }

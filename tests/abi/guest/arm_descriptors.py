@@ -17,7 +17,7 @@ def main():
     parser.add_argument('images', nargs='+', type=Path)
     args = parser.parse_args()
     archive = volume(args.root, args.probe)
-    cases = [(key, ['probe', key], b'', b'', 0) for key in ('bounds', 'fork', 'shared', 'reuse', 'last-writer')]
+    cases = [(key, ['probe', key], b'', b'', 0) for key in ('bounds', 'query', 'fork', 'shared', 'reuse', 'last-writer')]
     with tempfile.TemporaryDirectory() as directory:
         folder = Path(directory)
         (folder / 'sample').write_bytes(SAMPLE)

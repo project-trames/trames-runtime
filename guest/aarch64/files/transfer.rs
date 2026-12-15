@@ -7,17 +7,26 @@ use trames_kernel::files::status::{fd_can_read, fd_can_write};
 
 // Generated files snapshot at offset zero. The inode generation prevents
 // an fd surviving controller removal from modifying a replacement.
+pub(super) struct ProcWatch {
+    pub(super) source: Rc<event::Notify>,
+    pub(super) normal: u16,
+    pub(super) seen: core::cell::Cell<u64>,
+}
 pub(super) struct Control {
     pub(super) inode: u64,
     pub(super) owner: u32,
-    pub(super) mount_seen: Option<core::cell::Cell<u64>>,
+    pub(super) watch: Option<ProcWatch>,
     image: RefCell<alloc::vec::Vec<u8>>,
 }
 impl Control {
-    pub(super) fn new(inode: u64, mount_seen: Option<u64>) -> Self {
+    pub(super) fn new(inode: u64, watch: Option<(Rc<event::Notify>, u16)>) -> Self {
         Self {
             inode,
-            mount_seen: mount_seen.map(core::cell::Cell::new),
+            watch: watch.map(|(source, normal)| ProcWatch {
+                seen: core::cell::Cell::new(source.epoch()),
+                source,
+                normal,
+            }),
             owner: crate::schedule::current().tgid,
             image: RefCell::default(),
         }
@@ -132,6 +141,16 @@ impl Transfer {
             if let Err(e) = self.buffers.peek(&mut buf[..n]) {
                 return Step::Ready(Err(e));
             }
+            if let Some(sysctl::Setting::Uts(field)) = setting {
+                match field.write(pos, &buf[..n]) {
+                    Err(e) => return Step::Ready(Err(e)),
+                    Ok(advanced) => {
+                        self.advance(if advanced { pos + n as u64 } else { pos }, n);
+                        control.watch.as_ref().unwrap().source.wake();
+                        return Step::Ready(Ok(n as u64));
+                    }
+                }
+            }
             let result = if let Some(setting) = setting {
                 setting.write(keys, &buf[..n], pos)
             } else if let Some(pid) = oom {
@@ -147,7 +166,7 @@ impl Transfer {
             return Step::Ready(Ok(n as u64));
         }
         if let Some(setting) = setting {
-            if pos != 0 {
+            if pos != 0 && !matches!(setting, sysctl::Setting::Uts(_)) {
                 return Step::Ready(Ok(0));
             }
             self.sysctl_reply.get_or_insert_with(|| setting.read(keys));

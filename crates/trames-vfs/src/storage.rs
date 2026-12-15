@@ -623,7 +623,13 @@ impl FileData {
         if self.shared_file().is_some() || self.tmpfs_file().is_some() {
             0
         } else {
-            length.saturating_sub(self.len())
+            // KEEP_SIZE already consumes quota even beyond logical EOF.
+            let prepaid = match self {
+                Self::Plain(file) => file.preallocated(),
+                Self::Mapped(data) => data.plain_file().map_or(0, |file| file.preallocated()),
+                _ => 0,
+            };
+            length.saturating_sub(self.len().max(prepaid))
         }
     }
     pub fn read_at(&self, offset: u64, count: usize) -> Result<Vec<u8>> {

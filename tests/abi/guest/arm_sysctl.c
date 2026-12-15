@@ -221,9 +221,50 @@ static int cold(char k){
     if(k=='d')check(!call(146,1000,0,0) && call(64,c,dst,7)==-13);
     return 0;
 }
+static int names(void){
+    const char *host="/proc/sys/kernel/hostname";
+    long fd=open(host,2),alias=call(23,fd,0,0),other=open(host,0);
+    long domain=open("/proc/sys/kernel/domainname",2);
+    char uts[390];
+    check(fd>=0 && alias>=0 && other>=0 && domain>=0);
+    check(get(fd,buf,sizeof buf)==7 && buf[0]=='t' && buf[6]=='\n');
+    check(open("/proc/sys/kernel/ostype",2)==-13);
+    check(get(open("/proc/sys/kernel/ostype",0),buf,sizeof buf)==6 && buf[0]=='L');
+    check(get(open("/proc/sys/kernel/osrelease",0),buf,sizeof buf)>1 && buf[0]=='6');
+    check(get(open("/proc/sys/kernel/version",0),buf,sizeof buf)>1 && buf[0]=='#');
+    check(call(64,fd,"co",2)==2 && call(64,alias,"dex\nignored",11)==11);
+    check(call(64,alias,"extra",5)==5 && call(62,fd,0,1)==13);
+    check(four(67,fd,buf,2,4)==2 && buf[0]=='x' && buf[1]=='\n');
+    check(!call(160,uts,0,0) && uts[65]=='c' && uts[69]=='x' && !uts[70]);
+    struct duration zero={0,0};
+    struct pollfd item[3]={{(int)alias,2,0},{(int)other,0,0},{(int)domain,2,0}};
+    check(six(73,item,3,&zero,0,8,0)==2 && item[0].ready==10 && item[1].ready==8);
+    item[0].fd=fd;
+    check(!six(73,item,3,&zero,0,8,0));
+    long ep=call(20,0,0,0);
+    struct event e={0x80000002,42},result;
+    check(ep>=0 && !ctl(ep,1,domain,&e) && !wait(ep,&result,1,0));
+    for(int i=0;i<2;i++){
+        check(!call(171,"home",4,0));
+        check(wait(ep,&result,1,0)==1 && result.mask==10 && result.data==42);
+        check(!wait(ep,&result,1,0));
+    }
+    check(get(domain,buf,128)==5 && buf[0]=='h');
+    check(put(domain,"mydomain")==8 && !call(160,uts,0,0) && uts[325]=='m');
+    check(wait(ep,&result,1,0)==1 && result.mask==10);
+    check(!six(40,"proc","/a","proc",0,0,0));
+    long view=open("/a/sys/kernel/hostname",2);
+    check(view>=0 && four(68,view,"X\0Y",3,2)==3 && get(fd,buf,128)==4 && buf[2]=='X');
+    for(int i=0;i<70;i++)buf[i]='z';
+    check(four(68,view,buf,70,0)==70 && get(fd,buf,128)==65 && buf[64]=='\n');
+    check(!call(170,"node",4,0) && get(view,buf,128)==5 && buf[3]=='e');
+    check(!call(146,1000,0,0) && open(host,2)==-13 && put(view,"no")==-13);
+    return 0;
+}
 int main(int argc,char **argv){
     check(argc==2);
     switch(argv[1][0]){
+        case 'u':return names();
         case 'a':return basics();
         case 'r':return readonly();
         case 'n':return numeric();

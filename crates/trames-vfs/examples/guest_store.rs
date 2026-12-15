@@ -459,7 +459,7 @@ impl Store {
                 ids.fsuid = lo;
                 ids.fsgid = hi;
             }
-            WRITE | RESIZE | CHOWN if lo != 0 && lo & !0o6000 == 0 => {
+            WRITE | RESIZE | ALLOCATE | KEEP_SIZE | CHOWN if lo != 0 && lo & !0o6000 == 0 => {
                 ids.caps.effective &= !(1 << 4); // CAP_FSETID
                 ids.fsgid = hi;
             }
@@ -650,6 +650,13 @@ impl Store {
             }
             WRITE if length > 0 && arg <= LIMIT - length => self.fs.pwrite(fd, bytes, arg),
             RESIZE if length == 0 && arg <= LIMIT => self.fs.truncate_fd(fd, arg).map(|_| 0),
+            ALLOCATE | KEEP_SIZE if length == 8 && arg <= LIMIT => {
+                let start = u64::from_le_bytes(bytes.try_into().unwrap());
+                let len = arg.checked_sub(start).ok_or(Errno(22))?;
+                self.fs
+                    .allocate_fd(fd, u64::from(op == KEEP_SIZE), start, len)
+                    .map(|_| 0)
+            }
             FLUSH if length == 0 && arg <= 1 => self.fs.sync_fd(fd, arg == 1).map(|_| 0),
             _ => Err(Errno(22)),
         }
@@ -1143,6 +1150,37 @@ mod tests {
             ),
             Ok(4)
         );
+    }
+
+    #[test]
+    fn extent_requests_validate_ranges_generations_and_quota() {
+        let temp = Temp::new();
+        let mut ram = vec![0; CONTENT + SIZE * BLOCKS];
+        let mut s = Store::open(&temp.0, 4096, &mut ram).unwrap();
+        send(&mut s, CREATE, 0, 0o600, b"f", |_| {}).unwrap();
+        send(&mut s, WRITE, 0, 0, b"abc", |_| {}).unwrap();
+        let start = 1u64.to_le_bytes();
+        for op in [ALLOCATE, KEEP_SIZE] {
+            assert_eq!(
+                send(&mut s, op, GENERATION, 4, &start, |_| {}),
+                Err(Errno(9))
+            );
+            for (end, data) in [
+                (0, &start[..]),
+                (1, &start[..]),
+                (4, &start[..7]),
+                (LIMIT + 1, &start[..]),
+            ] {
+                assert_eq!(send(&mut s, op, 0, end, data, |_| {}), Err(Errno(22)));
+            }
+            assert_eq!(send(&mut s, op, 0, 16384, &start, |_| {}), Err(Errno(28)));
+        }
+        send(&mut s, KEEP_SIZE, 0, 4096, &start, |_| {}).unwrap();
+        assert_eq!(send(&mut s, READ, 0, 0, b"", |_| {}), Ok(3));
+        send(&mut s, ALLOCATE, 0, 4096, &start, |_| {}).unwrap();
+        send(&mut s, ALLOCATE, 0, 2, &start, |_| {}).unwrap();
+        assert_eq!(send(&mut s, READ, 0, 0, b"", |_| {}), Ok(4096));
+        assert_eq!(s.fs.pread(s.files[0].fd.unwrap(), 4, 0).unwrap(), b"abc\0");
     }
 
     #[test]

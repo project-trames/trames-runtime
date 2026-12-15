@@ -76,13 +76,7 @@ impl SealState {
 impl Vfs {
     /// Canonical fallocate range prelude, before descriptor/type admission.
     pub fn allocation_end(offset: u64, length: u64) -> Result<u64> {
-        if length == 0 || offset > i64::MAX as u64 || length > i64::MAX as u64 {
-            return Err(Errno(22));
-        }
-        offset
-            .checked_add(length)
-            .filter(|n| *n <= i64::MAX as u64)
-            .ok_or(Errno(27))
+        policy::allocation_end(offset, length)
     }
     /// Apply the host-managed session policy to the existing resource budget,
     /// including files already retained by FD transfers or native mappings.
@@ -235,10 +229,7 @@ impl Vfs {
                 FileResize::Truncate(length) => length,
                 FileResize::Allocate { mode, end, .. } => {
                     if data.shared_file().is_some() || data.tmpfs_file().is_some() {
-                        if seals.is_some_and(|s| s & 8 != 0 || mode == 0 && s & 4 != 0 && end > old)
-                        {
-                            return Err(Errno(1));
-                        }
+                        policy::check_allocation(seals.unwrap_or_default(), old, end)?;
                         // shmem validates the requested extent even for
                         // KEEP_SIZE. A range within EOF needs no growth.
                         if mode == 1 && end > old && end > self.file_size_limit.get() {

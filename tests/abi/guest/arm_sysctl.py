@@ -8,7 +8,7 @@ import tempfile
 
 from arm_debian import LD, LIB, bundle, run, userspace
 
-CASES = dict(a='metadata', r='readonly', n='numeric', l='rlimit', f='file-count',
+CASES = dict(u='uts-names', a='metadata', r='readonly', n='numeric', l='rlimit', f='file-count',
              p='permissions', t='birth', k='quota', m='mount', z='archive', q='datagram', b='backlog',
              w='save', i='cold-input', o='cold-output', d='denied-cold')
 NATIVE = 'ar'
@@ -40,7 +40,7 @@ def main():
                        directories=('a', 'proc', 'proc/sys', 'proc/sys/fs'))
     for image in args.images:
         print(image, flush=True)
-        for scenario in (*NATIVE, *'nlfptkmqbz', 'wiod'):
+        for scenario in (*NATIVE, *'unlfptkmqbz', 'wiod'):
             with tempfile.TemporaryDirectory() as tmp:
                 folder = Path(tmp)
                 for k in scenario:
