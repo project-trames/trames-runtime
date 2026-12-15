@@ -3022,7 +3022,7 @@ fn inline_native_control_poll_keeps_finite_credit_across_many_calls() {
 #[test]
 #[ignore = "manual native slice timing; run without other builders"]
 fn phase5_native_slice_costs_manual() {
-    println!(
+    std::println!(
         "PHASE5_LAYOUT cpu={} execution_options={}",
         core::mem::size_of::<Cpu>(),
         core::mem::size_of::<trames_engine::ExecutionOptions>()
@@ -3041,7 +3041,7 @@ fn phase5_native_slice_costs_manual() {
             assert_eq!(done.native.worker_calls, calls);
             assert_eq!(done.cpu.pc, 0x1000);
             memory.commit_parallel().unwrap();
-            println!(
+            std::println!(
                 "PHASE5_NATIVE fusion={enabled} cycle={cycle} calls={calls} ns_per_call={:.3}",
                 elapsed.as_nanos() as f64 / calls as f64
             );
@@ -3433,7 +3433,7 @@ fn phase5_gpu_slice_costs_manual() {
             assert_eq!(done.gpu.calls, calls);
             assert_eq!(done.cpu.pc, 0x1020);
             memory.commit_parallel().unwrap();
-            println!(
+            std::println!(
                 "PHASE5_GPU fusion={enabled} cycle={cycle} calls={calls} ns_per_call={:.3}",
                 elapsed.as_nanos() as f64 / calls as f64
             );

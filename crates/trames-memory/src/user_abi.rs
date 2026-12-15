@@ -3,6 +3,7 @@
 //! permission policy, memory-loan admission, fence, or allocation is added.
 use crate::{Access, CpuMemory, Memory, MemoryError};
 use trames_execution::{Aarch64Abi, GuestAbi, X86_64Abi};
+use trames_shared::prelude::*;
 
 /// Structural authority belongs to the same address space as CpuMemory.
 /// It is explicit, so byte handlers cannot silently

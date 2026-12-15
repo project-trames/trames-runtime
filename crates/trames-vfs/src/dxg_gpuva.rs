@@ -36,7 +36,7 @@ impl Completion for Job {
     fn ready(&self) -> trames_platform::dxg::Result<bool> {
         Ok(self.done.load(Ordering::Acquire))
     }
-    fn descriptor(&self) -> std::io::Result<trames_platform::fd::OwnedFd> {
+    fn descriptor(&self) -> trames_shared::io::Result<trames_platform::fd::OwnedFd> {
         self.receiver.as_fd().try_clone_to_owned()
     }
 }

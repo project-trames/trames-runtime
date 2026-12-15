@@ -2,6 +2,8 @@
 //! Alignment transport at the existing exclusive byte boundary. Ordinary
 //! aligned canonical operands gain no fence or software atomic algorithm.
 use core::sync::atomic::{fence, Ordering};
+#[cfg(test)]
+use trames_shared::prelude::*;
 #[repr(align(16))]
 pub(crate) struct Operand(pub [u8; 16]);
 pub(crate) fn read<T>(

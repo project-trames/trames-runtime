@@ -7,7 +7,7 @@ use std::{io::Read, io::Write, net::TcpListener, os::fd::AsFd, os::unix::net::Un
 struct Target(Arc<trames_vfs::HostEvents>);
 impl IoWake for Target {
     fn wake_io(&self, _: &Arc<IoSignal>) {}
-    fn host_events(&self) -> std::io::Result<Option<Arc<trames_vfs::HostEvents>>> {
+    fn host_events(&self) -> trames_shared::io::Result<Option<Arc<trames_vfs::HostEvents>>> {
         Ok(Some(self.0.clone()))
     }
 }
@@ -20,9 +20,9 @@ fn failed_native_backend_keeps_accepted_request_until_source_completion_or_cance
     struct Failed;
     impl IoWake for Failed {
         fn wake_io(&self, _: &Arc<IoSignal>) {}
-        fn host_events(&self) -> std::io::Result<Option<Arc<trames_vfs::HostEvents>>> {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
+        fn host_events(&self) -> trames_shared::io::Result<Option<Arc<trames_vfs::HostEvents>>> {
+            Err(trames_shared::io::Error::new(
+                trames_shared::io::ErrorKind::PermissionDenied,
                 "original native backend failure",
             ))
         }
@@ -64,7 +64,7 @@ fn failed_native_backend_keeps_accepted_request_until_source_completion_or_cance
         ));
         let mut background = d.uring_background(7, &Arc::downgrade(&t)).unwrap();
         let error = background.progress(&mut m).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(error.kind(), trames_shared::io::ErrorKind::PermissionDenied);
         assert!(error
             .to_string()
             .contains("original native backend failure"));
@@ -422,7 +422,7 @@ fn subscription_lifetime_cost() {
             let retained = retain();
             (rebuild(), retained)
         };
-        println!("subscription lifetime: sample={sample} retries={N} rebuilt_ns={} retained_ns={} ratio={:.2}", rebuilt.as_nanos()/N as u128, retained.as_nanos()/N as u128, rebuilt.as_secs_f64()/retained.as_secs_f64());
+        std::println!("subscription lifetime: sample={sample} retries={N} rebuilt_ns={} retained_ns={} ratio={:.2}", rebuilt.as_nanos()/N as u128, retained.as_nanos()/N as u128, rebuilt.as_secs_f64()/retained.as_secs_f64());
     }
 }
 

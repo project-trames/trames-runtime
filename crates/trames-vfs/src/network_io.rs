@@ -712,7 +712,7 @@ mod tests {
         peer.set_nonblocking(true).unwrap();
         assert_eq!(
             peer.read(&mut [0; 1]).unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
+            trames_shared::io::ErrorKind::WouldBlock
         );
         std::thread::spawn(move || drop(lease)).join().unwrap();
         peer.set_nonblocking(false).unwrap();

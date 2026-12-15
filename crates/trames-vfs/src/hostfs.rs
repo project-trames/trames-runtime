@@ -27,7 +27,7 @@ pub(super) use path::Position;
 pub(super) use private_map::pages as private_pages;
 pub(super) use xattr::XattrTarget;
 
-fn errno(error: std::io::Error) -> Errno {
+fn errno(error: trames_shared::io::Error) -> Errno {
     let code = match error.raw_os_error() {
         Some(libc::ENOTDIR) => 20,
         Some(libc::EISDIR) => 21,
@@ -45,7 +45,7 @@ fn errno(error: std::io::Error) -> Errno {
 }
 fn status(result: libc::c_int) -> Result<()> {
     if result < 0 {
-        Err(errno(std::io::Error::last_os_error()))
+        Err(errno(trames_shared::io::Error::last_os_error()))
     } else {
         Ok(())
     }
@@ -106,7 +106,7 @@ fn open_at(parent: &File, name: &CStr, flags: i32, mode: u32) -> Result<File> {
         )
     };
     if fd < 0 {
-        return Err(errno(std::io::Error::last_os_error()));
+        return Err(errno(trames_shared::io::Error::last_os_error()));
     }
     // SAFETY: openat returned a fresh owned descriptor.
     Ok(unsafe { File::from_raw_fd(fd) })
@@ -549,7 +549,7 @@ impl HostFile {
         status(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_APPEND) })?;
         // SAFETY: input lives through the call; the descriptor is retained.
         let count = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
-        let error = std::io::Error::last_os_error();
+        let error = trames_shared::io::Error::last_os_error();
         let end = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) };
         let restored = unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
         status(restored)?;
@@ -613,7 +613,7 @@ impl HostFile {
             let fd =
                 unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC | libc::O_NONBLOCK) };
             if fd < 0 {
-                return Err(errno(std::io::Error::last_os_error()));
+                return Err(errno(trames_shared::io::Error::last_os_error()));
             }
             // SAFETY: open returned a fresh owned descriptor.
             return self.retain(unsafe { File::from_raw_fd(fd) }, access);
@@ -860,7 +860,7 @@ impl HostFs {
                             )
                         };
                         if count < 0 {
-                            return Err(errno(std::io::Error::last_os_error()));
+                            return Err(errno(trames_shared::io::Error::last_os_error()));
                         }
                         if count as usize == target.len() {
                             return Err(Errno(36));
@@ -1254,7 +1254,7 @@ impl HostFs {
         // SAFETY: transfers ownership of this fresh fd on success.
         let stream = unsafe { libc::fdopendir(fd) };
         if stream.is_null() {
-            let error = errno(std::io::Error::last_os_error());
+            let error = errno(trames_shared::io::Error::last_os_error());
             // SAFETY: fdopendir did not take ownership on failure.
             unsafe {
                 libc::close(fd);
@@ -1284,7 +1284,7 @@ impl HostFs {
             }
             let entry = unsafe { libc::readdir(stream.0) };
             if entry.is_null() {
-                let error = std::io::Error::last_os_error();
+                let error = trames_shared::io::Error::last_os_error();
                 if error.raw_os_error() != Some(0) {
                     return Err(errno(error));
                 }

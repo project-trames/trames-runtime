@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared virtual namespace; host IO is confined to an explicitly selected store.
 #![recursion_limit = "512"]
+#![no_std]
 extern crate alloc;
+// Hosted adapters still depend on std explicitly. No implicit std prelude.
+extern crate std;
+use trames_shared::prelude::*;
 pub mod binder;
 mod bpf;
 pub mod dxg;
@@ -626,7 +630,7 @@ struct Node {
     xattrs: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 #[cfg(test)]
-thread_local! {static PATH_SEARCHES: Cell<usize> = const { Cell::new(0) };}
+std::thread_local! {static PATH_SEARCHES: Cell<usize> = const { Cell::new(0) };}
 impl Node {
     fn stat_device(&self, mount: Option<&OpenMount>) -> u64 {
         mount

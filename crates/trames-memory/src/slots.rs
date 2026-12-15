@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Indexed metadata in small allocations, independent of host VA contiguity.
 use core::ops::{Index, IndexMut};
+use trames_shared::prelude::*;
 
 const CHUNK: usize = 256;
 

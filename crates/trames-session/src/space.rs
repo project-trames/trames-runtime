@@ -4,6 +4,8 @@
 use alloc::sync::Arc;
 use core::{sync::atomic::AtomicBool, sync::atomic::AtomicUsize, sync::atomic::Ordering};
 use std::{sync::Mutex, sync::OnceLock};
+#[cfg(all(test, trames_interpreter_conformance))]
+use trames_shared::prelude::*;
 use trames_vfs::task_credentials::namespace::transition::Sharing;
 
 #[derive(Default)]

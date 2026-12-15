@@ -4,7 +4,7 @@ use crate::CredentialState;
 use alloc::{rc::Rc, sync::Arc};
 use core::{cell::RefCell, marker::PhantomData};
 
-thread_local! {
+std::thread_local! {
     static CURRENT: RefCell<Option<(Arc<CredentialState>, u32)>> = const { RefCell::new(None) };
     static SYNC: RefCell<Option<Arc<dyn trames_memory::SyncExecutor>>> = const { RefCell::new(None) };
 }

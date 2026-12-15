@@ -6,6 +6,7 @@ use crate::{HardwareStorage, MemoryError, SharedMapping};
 use alloc::{sync::Arc, sync::Weak};
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use trames_shared::prelude::*;
 struct Allocation {
     pointer: usize,
     len: usize,
@@ -409,7 +410,7 @@ impl Alias {
             p as usize,
             target,
             "fastmem binding retirement failed: {}",
-            std::io::Error::last_os_error()
+            trames_shared::io::Error::last_os_error()
         );
     }
 }
@@ -706,7 +707,7 @@ mod tests {
             })
             .collect();
         let growth = map_count().saturating_sub(before);
-        eprintln!("fastmem 256 MiB: {count} random-order canonical granules + aliases, VMA growth {growth}");
+        std::eprintln!("fastmem 256 MiB: {count} random-order canonical granules + aliases, VMA growth {growth}");
         assert!(growth < 1024, "per-page VMA growth: {growth}");
         drop(bindings);
         drop(owners);

@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 fn phase1_gateway_wan_benchmark() {
     const WARM: usize = 512 * 1024;
     const BYTES: usize = 4 * 1024 * 1024;
-    println!("wan,buffer_bytes,sample,handshake_ms,bytes,seconds,mbps,status");
+    std::println!("wan,buffer_bytes,sample,handshake_ms,bytes,seconds,mbps,status");
     for sample in 0..3 {
         for window in [65536, 262144] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -96,7 +96,7 @@ fn phase1_gateway_wan_benchmark() {
             let start = Instant::now();
             transfer(BYTES);
             let seconds = start.elapsed().as_secs_f64();
-            println!(
+            std::println!(
                 "wan,{window},{sample},{handshake_ms:.3},{BYTES},{seconds:.6},{:.6},ok",
                 BYTES as f64 * 8. / seconds / 1e6
             );

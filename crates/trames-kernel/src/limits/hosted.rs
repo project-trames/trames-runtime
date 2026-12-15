@@ -3,6 +3,8 @@
 use alloc::{collections::BTreeMap, sync::Arc, sync::Weak};
 use std::sync::RwLock;
 use trames_memory::CpuMemory;
+#[cfg(test)]
+use trames_shared::prelude::*;
 mod call;
 use super::{MutableLimits, Pair, Policy, Transfer};
 pub use call::Call;

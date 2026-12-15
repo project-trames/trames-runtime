@@ -148,7 +148,7 @@ impl XattrTarget {
 }
 
 fn xattr_error() -> Errno {
-    let error = std::io::Error::last_os_error();
+    let error = trames_shared::io::Error::last_os_error();
     let code = match error.raw_os_error() {
         #[cfg(target_vendor = "apple")]
         Some(libc::ENOATTR) => 61,

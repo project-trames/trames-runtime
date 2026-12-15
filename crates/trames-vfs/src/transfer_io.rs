@@ -103,7 +103,10 @@ impl Io {
             Blocked::Position(position) => !position.lock().unwrap().pending(),
         })
     }
-    pub(super) fn wait_sources(&self, signal: &Arc<IoSignal>) -> std::io::Result<TransferWait> {
+    pub(super) fn wait_sources(
+        &self,
+        signal: &Arc<IoSignal>,
+    ) -> trames_shared::io::Result<TransferWait> {
         if let Some(child) = &self.child {
             return match &child.outcome {
                 FileOutcome::Waiting(work) => work.wait_sources(signal),

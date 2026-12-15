@@ -31,11 +31,11 @@ fn read(v: &mut Vfs, path: &[u8]) -> Vec<u8> {
 }
 struct Sink(Arc<Mutex<Vec<u8>>>);
 impl Write for Sink {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> trames_shared::io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(bytes);
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> trames_shared::io::Result<()> {
         Ok(())
     }
 }
@@ -107,7 +107,7 @@ fn partial_writer_and_flush_waits_keep_the_original_buffer_and_deliver_each_byte
         flush_wait: Arc<trames_memory::PageWait>,
     }
     impl Write for Pausing {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        fn write(&mut self, bytes: &[u8]) -> trames_shared::io::Result<usize> {
             self.calls += 1;
             if self.calls == 1 {
                 self.bytes.extend_from_slice(&bytes[..7]);
@@ -119,7 +119,7 @@ fn partial_writer_and_flush_waits_keep_the_original_buffer_and_deliver_each_byte
             self.bytes.extend_from_slice(bytes);
             Ok(bytes.len())
         }
-        fn flush(&mut self) -> std::io::Result<()> {
+        fn flush(&mut self) -> trames_shared::io::Result<()> {
             self.flushes += 1;
             if self.flushes == 1 {
                 Err(trames_shared::ResourcePending::io_error(

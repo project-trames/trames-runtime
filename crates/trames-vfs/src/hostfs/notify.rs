@@ -85,7 +85,7 @@ mod backend {
             // SAFETY: kqueue returns one fresh owned descriptor.
             let fd = unsafe { libc::kqueue() };
             if fd < 0 {
-                return Err(errno(std::io::Error::last_os_error()));
+                return Err(errno(trames_shared::io::Error::last_os_error()));
             }
             Ok(Self {
                 queue: Some(unsafe { OwnedFd::from_raw_fd(fd) }),
@@ -216,7 +216,7 @@ mod backend {
             let stream = unsafe { libc::fdopendir(fd) };
             if stream.is_null() {
                 unsafe { libc::close(fd) };
-                return Err(errno(std::io::Error::last_os_error()));
+                return Err(errno(trames_shared::io::Error::last_os_error()));
             }
             struct Dir(*mut libc::DIR);
             impl Drop for Dir {
@@ -235,7 +235,7 @@ mod backend {
                 }
                 let entry = unsafe { libc::readdir(stream.0) };
                 if entry.is_null() {
-                    let error = std::io::Error::last_os_error();
+                    let error = trames_shared::io::Error::last_os_error();
                     if error.raw_os_error() != Some(0) {
                         return Err(errno(error));
                     }
@@ -394,7 +394,7 @@ mod backend {
                     )
                 };
                 if count < 0 {
-                    return Err(errno(std::io::Error::last_os_error()));
+                    return Err(errno(trames_shared::io::Error::last_os_error()));
                 }
                 if count == 0 {
                     break;
@@ -483,7 +483,7 @@ mod backend {
         pub fn new() -> Result<Self> {
             let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
             if fd < 0 {
-                return Err(errno(std::io::Error::last_os_error()));
+                return Err(errno(trames_shared::io::Error::last_os_error()));
             }
             Ok(Self {
                 fd: Some(unsafe { OwnedFd::from_raw_fd(fd) }),
@@ -519,7 +519,7 @@ mod backend {
             let fd = self.fd.as_ref().ok_or(Errno(9))?.as_raw_fd();
             let native = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), NATIVE_MASK) };
             if native < 0 {
-                return Err(errno(std::io::Error::last_os_error()));
+                return Err(errno(trames_shared::io::Error::last_os_error()));
             }
             self.watches.insert(
                 wd,
@@ -561,8 +561,8 @@ mod backend {
                 let count =
                     unsafe { libc::read(fd.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len()) };
                 if count < 0 {
-                    let error = std::io::Error::last_os_error();
-                    if error.kind() == std::io::ErrorKind::WouldBlock {
+                    let error = trames_shared::io::Error::last_os_error();
+                    if error.kind() == trames_shared::io::ErrorKind::WouldBlock {
                         break;
                     }
                     return Err(errno(error));

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original session log and calling task identity for source ENOSYS completion.
 use crate::Linux;
+use trames_shared::prelude::*;
 
 pub struct SyscallDiagnostics {
     log: trames_vfs::KernelLogAccess,
@@ -21,7 +22,7 @@ impl Linux {
 impl SyscallDiagnostics {
     pub fn fault(&self, tgid: u32, fault: &impl core::fmt::Display) {
         if self.trace {
-            eprintln!("trames pid {}: {fault}", self.pid);
+            std::eprintln!("trames pid {}: {fault}", self.pid);
         }
         let name = self.name.bytes();
         let length = name.iter().position(|b| *b == 0).unwrap_or(15);

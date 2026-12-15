@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Execution-independent Linux task state and scheduling policy.
 //! Backend transports, decoders and product integration belong to their callers.
-#![cfg_attr(not(feature = "hosted"), no_std)]
 #![recursion_limit = "512"]
+#![no_std]
 extern crate alloc;
+#[cfg(feature = "hosted")]
+extern crate std;
 pub mod barrier;
 pub mod clock;
 pub mod clone;
@@ -14,7 +16,10 @@ pub mod execution;
 pub use trames_kernel_files as files;
 pub use trames_kernel_files::credentials;
 pub use trames_kernel_net as net;
-pub use trames_shared::{time, IoSignal, IoWake, Listeners, WakeQueue};
+pub use trames_shared::{
+    io, time, IoSignal, IoSubscription, IoWake, Listeners, Readiness, ResourcePending,
+    ResourceWait, WakeQueue,
+};
 pub mod futex;
 pub mod identity;
 pub mod lifecycle;

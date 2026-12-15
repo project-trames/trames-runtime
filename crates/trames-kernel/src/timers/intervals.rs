@@ -75,6 +75,8 @@ impl<L: Lock<[State; 2]>> CpuIntervals<L> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "hosted")]
+    use alloc::vec::Vec;
     use core::cell::RefCell;
     fn us(n: u64) -> Duration {
         Duration::from_micros(n)

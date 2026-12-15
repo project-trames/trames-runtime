@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared POSIX/interval timers. Existing executors drive the original deadline
 //! index; no timer thread, guest pointer retention or syscall RPC is required.
+#[cfg(test)]
+use trames_shared::prelude::*;
 mod call;
 mod cpu;
 use super::{Arm, DeadlineQueue, Event, Input, State, Times};

@@ -707,27 +707,27 @@ impl trames_linux::execution_io::Output for Console {
             .expect("bound original console")
             .clone()
     }
-    fn write(&mut self, fd: OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
+    fn write(&mut self, fd: OutputFd, bytes: &[u8]) -> trames_shared::io::Result<usize> {
         let (index, stream) = match fd {
             OutputFd::Stdout => (1, trames_vfs::ConsoleStream::Output),
             OutputFd::Stderr => (2, trames_vfs::ConsoleStream::Error),
         };
         self.0[index]
             .as_ref()
-            .ok_or_else(|| std::io::Error::from_raw_os_error(9))?
+            .ok_or_else(|| trames_shared::io::Error::from_raw_os_error(9))?
             .write(stream, bytes)
-            .map_err(|e| std::io::Error::from_raw_os_error(e.0 as i32))
+            .map_err(|e| trames_shared::io::Error::from_raw_os_error(e.0 as i32))
     }
-    fn poll_stdin(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+    fn poll_stdin(&mut self, bytes: &mut [u8]) -> trames_shared::io::Result<usize> {
         let input = self.0[0]
             .as_ref()
-            .ok_or_else(|| std::io::Error::from_raw_os_error(9))?
+            .ok_or_else(|| trames_shared::io::Error::from_raw_os_error(9))?
             .read(bytes.len())
-            .map_err(|e| std::io::Error::from_raw_os_error(e.0 as i32))?;
+            .map_err(|e| trames_shared::io::Error::from_raw_os_error(e.0 as i32))?;
         bytes[..input.len()].copy_from_slice(&input);
         Ok(input.len())
     }
-    fn stdin_ready(&mut self) -> std::io::Result<bool> {
+    fn stdin_ready(&mut self) -> trames_shared::io::Result<bool> {
         Ok(self.0[0]
             .as_ref()
             .is_some_and(|io| io.poll(trames_vfs::ConsoleStream::Input, 1).0 != 0))

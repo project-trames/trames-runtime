@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Extend one file's existing data transaction across resource suspension.
+use crate::io;
+use crate::prelude::*;
 use crate::{IoSignal, IoSubscription, Readiness, ResourcePending, ResourceWait};
 use alloc::{rc::Rc, sync::Arc};
 use core::{
     cell::RefCell, marker::PhantomData, sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed,
 };
-use std::io;
 
 #[derive(Default)]
 pub struct FileTransaction {
@@ -18,7 +19,7 @@ enum Binding {
     Owner(Arc<FileTransaction>, u64),
     Writeback,
 }
-thread_local! { static CURRENT: RefCell<Option<Binding>> = const { RefCell::new(None) }; }
+std::thread_local! { static CURRENT: RefCell<Option<Binding>> = const { RefCell::new(None) }; }
 pub struct FileTransactionLease {
     resource: Arc<FileTransaction>,
     owner: u64,

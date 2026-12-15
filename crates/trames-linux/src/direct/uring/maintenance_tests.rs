@@ -764,9 +764,9 @@ fn original_poll_keeps_native_backend_failure_but_ready_results_win_stale_intere
     struct Failed;
     impl IoWake for Failed {
         fn wake_io(&self, _: &Arc<IoSignal>) {}
-        fn host_events(&self) -> std::io::Result<Option<Arc<trames_vfs::HostEvents>>> {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
+        fn host_events(&self) -> trames_shared::io::Result<Option<Arc<trames_vfs::HostEvents>>> {
+            Err(trames_shared::io::Error::new(
+                trames_shared::io::ErrorKind::PermissionDenied,
                 "original poll backend failure",
             ))
         }
@@ -781,8 +781,8 @@ fn original_poll_keeps_native_backend_failure_but_ready_results_win_stale_intere
         }
         fn subscribe(&self, signal: &Arc<IoSignal>) -> Vec<trames_vfs::IoSubscription> {
             vec![trames_vfs::IoSubscription::native_direction(
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
+                Err(trames_shared::io::Error::new(
+                    trames_shared::io::ErrorKind::PermissionDenied,
                     "original native interest failure",
                 )),
                 false,
@@ -816,7 +816,7 @@ fn original_poll_keeps_native_backend_failure_but_ready_results_win_stale_intere
             complete(result, 1);
         } else {
             assert!(
-                matches!(result,IoAttempt::HostError(error) if error.kind()==std::io::ErrorKind::PermissionDenied)
+                matches!(result,IoAttempt::HostError(error) if error.kind()==trames_shared::io::ErrorKind::PermissionDenied)
             );
         }
     }

@@ -1165,10 +1165,10 @@ mod tests {
             fn poll_host(
                 &mut self,
                 _: &trames_vfs::Vfs,
-            ) -> std::io::Result<trames_linux::HostState> {
+            ) -> trames_shared::io::Result<trames_linux::HostState> {
                 Ok(trames_linux::HostState::Running)
             }
-            fn write(&mut self, _: OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
+            fn write(&mut self, _: OutputFd, bytes: &[u8]) -> trames_shared::io::Result<usize> {
                 Ok(bytes.len())
             }
         }

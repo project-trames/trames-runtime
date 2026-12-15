@@ -3,8 +3,9 @@
 //! existing network layer; native SOCKET/HANDLE values never become Unix ints.
 use super::NetError;
 use core::time::Duration;
-use std::io;
 use trames_platform::fd::{AsRawFd, BorrowedFd};
+use trames_shared::io;
+use trames_shared::prelude::*;
 use windows_sys::Win32::Networking::WinSock as wsa;
 fn socket_error() -> io::Error {
     io::Error::from_raw_os_error(unsafe { wsa::WSAGetLastError() })

@@ -6,6 +6,7 @@ use crate::run_queue::{Epoch, Job, WaitState};
 use alloc::sync::Arc;
 use core::time::Duration;
 use trames_memory::CpuMemory;
+use trames_shared::prelude::*;
 use trames_shared::time::Instant;
 
 pub(crate) struct Step {

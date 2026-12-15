@@ -9,6 +9,7 @@ use trames_kernel::{
     sync::receipt::{Receipt, Source},
 };
 use trames_memory::PageFault;
+use trames_shared::prelude::*;
 use trames_shared::time::Instant;
 use trames_vfs::{Errno, IoSignal, IoSubscription, PidNamespace};
 

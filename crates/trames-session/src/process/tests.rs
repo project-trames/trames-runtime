@@ -165,10 +165,13 @@ fn host_root_signal_uses_guest_pending_delivery_without_signalling_other_jobs() 
         fn root_signal(&mut self) -> Option<u32> {
             self.0.take()
         }
-        fn poll_host(&mut self, _: &trames_vfs::Vfs) -> std::io::Result<trames_linux::HostState> {
+        fn poll_host(
+            &mut self,
+            _: &trames_vfs::Vfs,
+        ) -> trames_shared::io::Result<trames_linux::HostState> {
             Ok(trames_linux::HostState::Running)
         }
-        fn write(&mut self, _: OutputFd, b: &[u8]) -> std::io::Result<usize> {
+        fn write(&mut self, _: OutputFd, b: &[u8]) -> trames_shared::io::Result<usize> {
             Ok(b.len())
         }
     }
@@ -285,7 +288,7 @@ fn host_command_signal_is_scoped_to_its_process_group() {
         fn host_signal(&mut self) -> Option<(u32, u32)> {
             None
         }
-        fn write(&mut self, _: OutputFd, b: &[u8]) -> std::io::Result<usize> {
+        fn write(&mut self, _: OutputFd, b: &[u8]) -> trames_shared::io::Result<usize> {
             Ok(b.len())
         }
     }
@@ -302,7 +305,7 @@ fn host_command_signal_is_scoped_to_its_process_group() {
                 None
             }
         }
-        fn write(&mut self, _: OutputFd, b: &[u8]) -> std::io::Result<usize> {
+        fn write(&mut self, _: OutputFd, b: &[u8]) -> trames_shared::io::Result<usize> {
             Ok(b.len())
         }
     }
@@ -1634,7 +1637,7 @@ fn cohort_preparation_profile() {
         .filter(|(id, _)| *id != 1)
         .all(|(_, p)| matches!(p.state, State::Futex { ref wait, .. } if !wait.woken())));
     assert_eq!(k.processes.read(&1).memory.read_u64(0x1000).unwrap(), 0);
-    println!(
+    std::println!(
         "cohort_preparation tasks={TASKS} rounds={ROUNDS} instructions={} seconds={seconds:.6}",
         k.instructions - before.0
     );
@@ -1667,7 +1670,7 @@ fn process_table_churn_profile() {
     }
     let pointer_seconds = began.elapsed().as_secs_f64();
     assert_eq!(core::hint::black_box(&pointers).len(), TASKS as usize);
-    println!(
+    std::println!(
             "process_table tasks={TASKS} rounds={ROUNDS} state_bytes={} value_seconds={value_seconds:.6} pointer_seconds={pointer_seconds:.6}",
             core::mem::size_of::<Process>()
         );
@@ -2859,7 +2862,7 @@ fn lifecycle_custody_parks_original_checkpoint_and_leaves_other_jobs_dispatchabl
 fn pure_queries_run_on_source_with_blocked_peers() {
     struct Polls(usize);
     impl GuestOutput for Polls {
-        fn poll_host(&mut self, _: &trames_vfs::Vfs) -> std::io::Result<HostState> {
+        fn poll_host(&mut self, _: &trames_vfs::Vfs) -> trames_shared::io::Result<HostState> {
             self.0 += 1;
             Ok(HostState::Running)
         }
@@ -2867,7 +2870,7 @@ fn pure_queries_run_on_source_with_blocked_peers() {
             alloc::sync::Arc::new(trames_vfs::CapturedConsole::default())
         }
 
-        fn write(&mut self, _: OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
+        fn write(&mut self, _: OutputFd, bytes: &[u8]) -> trames_shared::io::Result<usize> {
             Ok(bytes.len())
         }
     }
@@ -3008,7 +3011,10 @@ fn futex_requeue_retains_stopped_registration_and_deadline_until_continue() {
 fn continuous_peers_cancel_at_control_checkpoints_and_commit_the_exact_budget() {
     struct CancelAfterProgress(Option<Arc<trames_memory::SharedPage>>, Instant);
     impl GuestOutput for CancelAfterProgress {
-        fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> std::io::Result<()> {
+        fn host_interest(
+            &mut self,
+            wait: &mut trames_linux::HostWait,
+        ) -> trames_shared::io::Result<()> {
             wait.until(if self.0.is_some() {
                 Instant::now() + Duration::from_millis(1)
             } else {
@@ -3016,7 +3022,7 @@ fn continuous_peers_cancel_at_control_checkpoints_and_commit_the_exact_budget() 
             });
             Ok(())
         }
-        fn poll_host(&mut self, _: &trames_vfs::Vfs) -> std::io::Result<HostState> {
+        fn poll_host(&mut self, _: &trames_vfs::Vfs) -> trames_shared::io::Result<HostState> {
             let progressed = self.0.as_ref().is_some_and(|page| {
                 page.with_read(0, 8, |bytes| {
                     u64::from_le_bytes(bytes.try_into().unwrap()) != 0
@@ -3030,7 +3036,7 @@ fn continuous_peers_cancel_at_control_checkpoints_and_commit_the_exact_budget() 
             alloc::sync::Arc::new(trames_vfs::CapturedConsole::default())
         }
 
-        fn write(&mut self, _: OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
+        fn write(&mut self, _: OutputFd, bytes: &[u8]) -> trames_shared::io::Result<usize> {
             Ok(bytes.len())
         }
     }
@@ -3067,7 +3073,7 @@ fn continuous_peers_cancel_at_control_checkpoints_and_commit_the_exact_budget() 
     assert!(k.instructions > 0);
     assert!(k.worker_chunks > 0);
     for limit in [1, 17, 65_539] {
-        eprintln!("checking continuous source budget {limit}");
+        std::eprintln!("checking continuous source budget {limit}");
         let mut k = spinning_peers();
         let began = Instant::now();
         let watchdog = began + Duration::from_secs(5);
@@ -3524,10 +3530,13 @@ fn vfork_parent_resumes_from_source_retirement_while_peer_cpu_keeps_running() {
             )
         }
 
-        fn poll_host(&mut self, _: &trames_vfs::Vfs) -> std::io::Result<trames_linux::HostState> {
+        fn poll_host(
+            &mut self,
+            _: &trames_vfs::Vfs,
+        ) -> trames_shared::io::Result<trames_linux::HostState> {
             Ok(trames_linux::HostState::Running)
         }
-        fn write(&mut self, _: OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
+        fn write(&mut self, _: OutputFd, bytes: &[u8]) -> trames_shared::io::Result<usize> {
             if let Some(entered) = self.entered.lock().unwrap().take() {
                 entered.send(()).unwrap();
                 self.resume
@@ -3911,10 +3920,10 @@ fn indefinite_poll_waits_keep_host_stdin_as_an_external_source() {
             ))
         }
 
-        fn write(&mut self, _: OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
+        fn write(&mut self, _: OutputFd, bytes: &[u8]) -> trames_shared::io::Result<usize> {
             Ok(bytes.len())
         }
-        fn stdin_ready(&mut self) -> std::io::Result<bool> {
+        fn stdin_ready(&mut self) -> trames_shared::io::Result<bool> {
             Ok(self.0.load(core::sync::atomic::Ordering::Relaxed))
         }
     }
@@ -3985,11 +3994,11 @@ fn stdio_eagain_blocks_only_without_nonblocking_flag() {
             )
         }
 
-        fn write(&mut self, _: OutputFd, _: &[u8]) -> std::io::Result<usize> {
-            Err(std::io::ErrorKind::WouldBlock.into())
+        fn write(&mut self, _: OutputFd, _: &[u8]) -> trames_shared::io::Result<usize> {
+            Err(trames_shared::io::ErrorKind::WouldBlock.into())
         }
-        fn poll_stdin(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-            Err(std::io::ErrorKind::WouldBlock.into())
+        fn poll_stdin(&mut self, _: &mut [u8]) -> trames_shared::io::Result<usize> {
+            Err(trames_shared::io::ErrorKind::WouldBlock.into())
         }
     }
     let mut k = kernel();

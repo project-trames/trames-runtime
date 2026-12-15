@@ -2,6 +2,8 @@
 //! Existing socket bounds, reserved before effects and released by actual leases.
 use crate::MAX_SOCKETS;
 pub use trames_kernel_net::GUEST_SOCKET_LIMIT;
+#[cfg(test)]
+use trames_shared::prelude::*;
 pub(crate) type Quota<const LIMIT: usize = MAX_SOCKETS> = trames_kernel_net::Quota<LIMIT>;
 pub(crate) type Reservation<const LIMIT: usize = MAX_SOCKETS> =
     trames_kernel_net::Reservation<LIMIT>;

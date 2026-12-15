@@ -2,11 +2,13 @@
 // Adapted from wayland-backend 0.3.17 src/rs/socket.rs (MIT).
 // Original copyright and license: vendor/wayland-backend/LICENSE.txt.
 // Changes: Apple target coverage; safe FD borrowing; checked ancillary truncation.
+use crate::prelude::*;
+use crate::{io::ErrorKind, io::Result as IoResult};
 use alloc::collections::VecDeque;
 use core::mem::MaybeUninit;
-use std::io::{ErrorKind, IoSlice, IoSliceMut, Result as IoResult};
 use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::{io::IoSlice, io::IoSliceMut};
 
 use rustix::io::retry_on_intr;
 use rustix::net::{
@@ -44,7 +46,7 @@ impl NativeSocket {
         let flags = SendFlags::DONTWAIT;
 
         if fds.len() > MAX_FDS_OUT || bytes.is_empty() && !fds.is_empty() {
-            return Err(std::io::Error::from(ErrorKind::InvalidInput));
+            return Err(crate::io::Error::from(ErrorKind::InvalidInput));
         }
         if !fds.is_empty() {
             let iov = [IoSlice::new(bytes)];
@@ -84,7 +86,7 @@ impl NativeSocket {
         let msg = retry_on_intr(|| recvmsg(&self.stream, &mut iov[..], &mut cmsg_buffer, flags))?;
 
         if (msg.flags.bits() as i32) & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0 {
-            return Err(std::io::Error::new(
+            return Err(crate::io::Error::new(
                 ErrorKind::InvalidData,
                 "truncated native ancillary message",
             ));

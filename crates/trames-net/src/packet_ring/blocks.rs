@@ -6,6 +6,8 @@ use core::hash::BuildHasher;
 use core::time::Duration;
 use std::hash::RandomState;
 use std::sync::OnceLock;
+#[cfg(test)]
+use trames_shared::prelude::*;
 use trames_shared::{time::Instant, time::SystemTime, time::UNIX_EPOCH};
 
 const BLOCK_HEADER: usize = 48;

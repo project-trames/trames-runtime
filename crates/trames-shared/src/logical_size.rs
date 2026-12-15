@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Live scalar dependencies for retained inode/backing identities. Byte access
 //! never takes these binding/observer locks; only real size or source changes do.
+use crate::prelude::*;
 use alloc::{sync::Arc, sync::Weak};
 use core::{sync::atomic::AtomicU64, sync::atomic::Ordering};
 use std::{sync::Mutex, sync::OnceLock};

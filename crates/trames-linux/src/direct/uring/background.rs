@@ -16,7 +16,9 @@ pub struct UringBackground {
 }
 impl UringBackground {
     /// Direct native sources when the caller supplies its own wait loop.
-    pub fn native_wait_interests(&self) -> std::io::Result<Vec<(trames_vfs::HostFd, bool)>> {
+    pub fn native_wait_interests(
+        &self,
+    ) -> trames_shared::io::Result<Vec<(trames_vfs::HostFd, bool)>> {
         self.sources.direct_wait_interests()
     }
     pub fn deadline(&self) -> Option<Instant> {
@@ -31,7 +33,7 @@ impl UringBackground {
             || self.revision != self.scope.revision()
             || self.deadline.is_some_and(|d| d <= Instant::now())
     }
-    pub fn progress(&mut self, memory: &mut impl CpuMemory) -> std::io::Result<bool> {
+    pub fn progress(&mut self, memory: &mut impl CpuMemory) -> trames_shared::io::Result<bool> {
         if !self.needs_progress() {
             return Ok(true);
         }
@@ -100,7 +102,7 @@ impl UringBackground {
         &mut self,
         linux: &mut Linux,
         memory: &mut impl CpuMemory,
-    ) -> std::io::Result<()> {
+    ) -> trames_shared::io::Result<()> {
         self.original = true;
         self.signal.reset();
         self.armed = true;
@@ -120,7 +122,7 @@ impl UringBackground {
             &self.actor,
             memory,
         )? {
-            return Err(std::io::Error::other(
+            return Err(trames_shared::io::Error::other(
                 "original io_uring wait graph is incomplete",
             ));
         }

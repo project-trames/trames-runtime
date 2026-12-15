@@ -61,6 +61,10 @@ fn category(parts: &[String]) -> &'static str {
         ("sync", _) => "sync",
         ("time", "Instant" | "SystemTime" | "UNIX_EPOCH" | "SystemTimeError") => "clock",
         ("thread", _) => "execution",
+        ("thread_local", _) => "tls",
+        ("print" | "println" | "eprint" | "eprintln" | "dbg", _) => "diagnostic",
+        ("panic", "catch_unwind") => "unwind",
+        ("io", "" | "Error" | "ErrorKind" | "Result") => "io-error",
         ("io", _) => "io",
         ("os" | "fs" | "net" | "env" | "process" | "path" | "ffi", _) => "platform",
         ("hash" | "collections", _) => "hash",
@@ -98,23 +102,67 @@ fn leaves(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<(Vec<String>, 
 
 #[derive(Default)]
 struct Scan<'a> {
+    no_std: bool,
     source: &'a str,
-    clock: Option<&'static str>,
+    shared: Option<&'static str>,
     imports: Vec<Range<usize>>,
+    test_ranges: Vec<Range<usize>>,
     indirect: Vec<(usize, &'static str, String)>,
     entries: Vec<(usize, &'static str, String)>,
     changes: Vec<(Range<usize>, String)>,
 }
 
-fn destination(kind: &'static str, clock: Option<&'static str>) -> &'static str {
+fn destination(kind: &'static str, shared: Option<&'static str>) -> &'static str {
     match kind {
-        "clock" => clock.unwrap_or("std"),
+        "clock" | "io-error" => shared.unwrap_or("std"),
         "core" | "alloc" => kind,
         _ => "std",
     }
 }
 
+// Only mark items that require cfg(test). Mixed conditions such as
+// any(test, feature = "hosted") can include production code.
+fn requires_test(meta: &syn::Meta) -> bool {
+    if meta.path().is_ident("test") {
+        return true;
+    }
+    let syn::Meta::List(list) = meta else {
+        return false;
+    };
+    let Ok(items) = list.parse_args_with(
+        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+    ) else {
+        return false;
+    };
+    (list.path.is_ident("all") && items.iter().any(requires_test))
+        || (list.path.is_ident("any") && !items.is_empty() && items.iter().all(requires_test))
+}
+
 impl<'ast> Visit<'ast> for Scan<'_> {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        use syn::{spanned::Spanned, Item};
+        let attrs = match item {
+            Item::Mod(m) => &m.attrs,
+            Item::Fn(f) => &f.attrs,
+            Item::Impl(i) => &i.attrs,
+            Item::Use(u) => &u.attrs,
+            Item::Struct(s) => &s.attrs,
+            Item::Type(t) => &t.attrs,
+            Item::Macro(m) => &m.attrs,
+            Item::Static(s) => &s.attrs,
+            Item::Const(c) => &c.attrs,
+            _ => return syn::visit::visit_item(self, item),
+        };
+        if attrs.iter().any(|a| {
+            a.path().is_ident("test")
+                || (a.path().is_ident("cfg")
+                    && a.parse_args::<syn::Meta>().is_ok_and(|m| requires_test(&m)))
+        }) {
+            self.test_ranges.push(item.span().byte_range());
+        }
+        syn::visit::visit_item(self, item);
+    }
+
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
         let UseTree::Path(path) = &item.tree else {
             return;
@@ -130,7 +178,7 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         let mut groups = BTreeMap::new();
         for (parts, rename) in paths {
             let class = category(&parts);
-            let root = destination(class, self.clock);
+            let root = destination(class, self.shared);
             let name = parts.join("::");
             self.entries.push((first.start, class, name.clone()));
             groups
@@ -184,6 +232,7 @@ impl Scan<'_> {
                 let kind = match name.as_str() {
                     "Vec" | "String" | "Box" | "ToOwned" | "ToString" | "to_owned"
                     | "to_string" => "prelude",
+                    "last_os_error" => "ambient-errno",
                     "libc" | "trames_platform" | "parking_lot" | "rustix" => "adapter",
                     "format" | "vec" | "thread_local" | "eprintln" | "println" | "eprint"
                     | "print" | "dbg"
@@ -193,6 +242,15 @@ impl Scan<'_> {
                     }
                     _ => continue,
                 };
+                // In no_std crates these host services must be named even
+                // in tests and target-specific branches.
+                if kind == "macro"
+                    && !matches!(name.as_str(), "vec" | "format")
+                    && !matches!(tokens.get(i.wrapping_sub(1)),Some(TokenTree::Punct(p)) if matches!(p.as_char(),':'|'$'))
+                {
+                    self.changes.push((at..at, "std::".to_owned()));
+                    self.entries.push((at, "host-macro", name.clone()));
+                }
                 self.indirect.push((at, kind, name));
                 continue;
             }
@@ -216,7 +274,7 @@ impl Scan<'_> {
             }
             let class = category(&parts);
             self.entries.push((span.start, class, parts.join("::")));
-            let root = destination(class, self.clock);
+            let root = destination(class, self.shared);
             if root != "std" {
                 self.changes.push((span, root.into()));
             }
@@ -232,14 +290,19 @@ impl Scan<'_> {
     }
 }
 
-fn scan<'a>(source: &'a str, clock: Option<&'static str>) -> Scan<'a> {
+fn scan<'a>(source: &'a str, shared: Option<&'static str>) -> Scan<'a> {
     let mut result = Scan {
         source,
-        clock,
+        shared,
         ..Default::default()
     };
     let tokens: TokenStream = source.parse().unwrap();
-    result.visit_file(&syn::parse2(tokens.clone()).unwrap());
+    let file: syn::File = syn::parse2(tokens.clone()).unwrap();
+    result.no_std = file
+        .attrs
+        .iter()
+        .any(|a| a.path().is_ident("no_std") && matches!(a.meta, syn::Meta::Path(_)));
+    result.visit_file(&file);
     result.tokens(tokens);
     result
 }
@@ -259,7 +322,7 @@ fn main() {
     let mode = env::args().nth(1).unwrap_or_default();
     assert!(matches!(
         mode.as_str(),
-        "" | "--write" | "--check" | "--indirect"
+        "" | "--write" | "--check" | "--indirect" | "--scope"
     ));
     let mut files = vec![];
     for name in CRATES {
@@ -269,7 +332,8 @@ fn main() {
     let mut remaining = 0;
     for file in &files {
         let source = fs::read_to_string(file).unwrap();
-        let clock = if file.ends_with("trames-shared/src/time.rs")
+        let shared = if file.ends_with("trames-shared/src/time.rs")
+            || file.ends_with("trames-shared/src/io.rs")
             || file.starts_with("crates/trames-execution")
             || file.starts_with("crates/trames-kernel-files")
             || file.starts_with("crates/trames-kernel-net")
@@ -280,7 +344,14 @@ fn main() {
         } else {
             Some("trames_shared")
         };
-        let mut result = scan(&source, clock);
+        let mut result = scan(&source, shared);
+        if mode == "--check" && file.ends_with("src/lib.rs") && !result.no_std {
+            eprintln!(
+                "{} needs unconditional #![no_std] to audit implicit imports",
+                file.display()
+            );
+            remaining += 1;
+        }
         if mode == "--indirect" {
             for (start, kind, name) in result.indirect {
                 let line = source[..start].bytes().filter(|&b| b == b'\n').count() + 1;
@@ -293,7 +364,7 @@ fn main() {
             println!("{}", file.display());
         } else if mode != "--write" {
             for (start, class, path) in result.entries {
-                if destination(class, clock) != "std" {
+                if destination(class, shared) != "std" || class == "host-macro" {
                     remaining += 1;
                 } else if mode == "--check" {
                     continue;
@@ -303,6 +374,14 @@ fn main() {
                     .filter(|&&b| b == b'\n')
                     .count()
                     + 1;
+                if mode == "--scope" {
+                    let scope = if result.test_ranges.iter().any(|r| r.contains(&start)) {
+                        "test"
+                    } else {
+                        "candidate"
+                    };
+                    print!("{scope}\t");
+                }
                 println!("{class}\t{}:{line}\tstd::{path}", file.display());
             }
         }
@@ -349,6 +428,39 @@ fn f(){assert_eq!(std::mem::size_of::<u32>(),4,"std::time::Instant");}"#;
         let mut audit = scan(guarded, None);
         assert_eq!(audit.rewritten(), guarded);
         assert!(audit.entries.iter().any(|(_, cat, _)| *cat == "core"));
+    }
+    #[test]
+    fn resource_errors_are_portable_and_host_calls_stay_visible() {
+        let input = r#"#![no_std]
+use std::io::{Error as Failure, Read};
+fn f() -> std::io::Result<()> { eprintln!("test"); std::println!(); Ok(()) }"#;
+        let mut audit = scan(input, Some("trames_shared"));
+        assert!(audit.no_std);
+        let out = audit.rewritten();
+        assert!(out.contains("use trames_shared::io::Error as Failure;"));
+        assert!(out.contains("use std::io::Read;"));
+        assert!(out.contains("trames_shared::io::Result<()>"));
+        assert!(out.contains("std::eprintln!"));
+        assert!(!out.contains("std::std"));
+        assert_eq!(scan(&out, Some("trames_shared")).rewritten(), out);
+        assert!(!scan("#![cfg_attr(not(test),no_std)]", None).no_std);
+        let errno = scan("fn f() { io::Error::last_os_error(); }", None);
+        assert_eq!(errno.indirect[0].1, "ambient-errno");
+    }
+    #[test]
+    fn test_scopes_preserve_mixed_production_conditions() {
+        let input = r#"#[cfg(all(unix,test))] mod tests { use std::thread; }
+#[cfg(any(test,feature="hosted"))] fn host(){ std::thread::yield_now(); }
+#[test] fn probe(){ std::thread::yield_now(); }
+#[cfg(not(test))] fn normal(){ std::thread::yield_now(); }"#;
+        let audit = scan(input, None);
+        let mut entries = audit.entries;
+        entries.sort_by_key(|e| e.0);
+        let flags: Vec<_> = entries
+            .iter()
+            .map(|e| audit.test_ranges.iter().any(|r| r.contains(&e.0)))
+            .collect();
+        assert_eq!(flags, [true, false, true, false]);
     }
     #[test]
     fn local_clock_and_implicit_dependencies() {

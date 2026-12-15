@@ -2,12 +2,16 @@
 //! ELF, initial Linux stack, CPU slices, and syscall dispatch composition.
 // Retained OFDs expand the worker graph checked by Rust's auto-trait solver.
 #![recursion_limit = "512"]
+#![no_std]
 extern crate alloc;
+// Hosted adapters still depend on std explicitly. No implicit std prelude.
+extern crate std;
 use crate::profile::LoadedElf;
 use crate::profile::{Cpu, CpuFault};
 use core::fmt;
 use trames_elf::ElfError;
 use trames_linux::{GuestOutput, Linux};
+use trames_shared::prelude::*;
 mod barrier;
 mod clock;
 mod clock_sleep;
@@ -146,7 +150,7 @@ pub enum RuntimeError {
     Configuration(&'static str),
     Cpu(CpuFault),
     Backend(String),
-    HostIo(alloc::sync::Arc<std::io::Error>),
+    HostIo(alloc::sync::Arc<trames_shared::io::Error>),
     BudgetExceeded(u64),
     Deadlock,
     Cancelled,
@@ -1207,11 +1211,11 @@ mod tests {
             fail: bool,
         }
         impl GuestOutput for Host {
-            fn initialize(&mut self, vfs: &mut trames_vfs::Vfs) -> std::io::Result<()> {
+            fn initialize(&mut self, vfs: &mut trames_vfs::Vfs) -> trames_shared::io::Result<()> {
                 self.setups += 1;
                 vfs.set_umask(0o077);
                 if self.fail {
-                    Err(std::io::Error::other("bootstrap failed"))
+                    Err(trames_shared::io::Error::other("bootstrap failed"))
                 } else {
                     Ok(())
                 }
@@ -1222,12 +1226,16 @@ mod tests {
             fn poll_host(
                 &mut self,
                 vfs: &trames_vfs::Vfs,
-            ) -> std::io::Result<trames_linux::HostState> {
+            ) -> trames_shared::io::Result<trames_linux::HostState> {
                 assert_eq!(self.setups, 1);
                 assert_eq!(vfs.umask(), 0o077);
                 Ok(trames_linux::HostState::Running)
             }
-            fn write(&mut self, _: trames_linux::OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
+            fn write(
+                &mut self,
+                _: trames_linux::OutputFd,
+                bytes: &[u8],
+            ) -> trames_shared::io::Result<usize> {
                 Ok(bytes.len())
             }
         }
@@ -1472,7 +1480,7 @@ mod shared_memory_policy_tests {
         MemoryLimits::default().configure_shared_memory(&vfs);
         assert_eq!(
             file.map(old_limit, 65536).err().unwrap().kind(),
-            std::io::ErrorKind::StorageFull
+            trames_shared::io::ErrorKind::StorageFull
         );
         MemoryLimits::host_managed().configure_shared_memory(&vfs);
         let mapping = file.map(old_limit, 65536).unwrap();

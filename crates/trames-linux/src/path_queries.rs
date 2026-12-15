@@ -3,6 +3,7 @@
 //! any guest output; errno values are ordinary Linux operation results.
 use crate::Linux;
 use trames_memory::{Access, CpuMemory};
+use trames_shared::prelude::*;
 use trames_vfs::{Errno, PathQueries, AT_FDCWD};
 type Result<T> = core::result::Result<T, Errno>;
 pub(super) fn readlink_capacity(raw: u64) -> Result<usize> {

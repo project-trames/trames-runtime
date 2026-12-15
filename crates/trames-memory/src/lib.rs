@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Sparse, bounded guest address spaces. Guest addresses are never host pointers.
 #![recursion_limit = "512"]
+#![no_std]
 extern crate alloc;
+// Hosted adapters still depend on std explicitly. No implicit std prelude.
+extern crate std;
+use trames_shared::prelude::*;
 mod acceleration;
 mod anonymous;
 mod attachments;

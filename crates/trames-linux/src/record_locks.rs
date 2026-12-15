@@ -3,6 +3,8 @@
 use crate::Linux;
 use trames_kernel::files::locks::abi;
 use trames_memory::{Access, CpuMemory};
+#[cfg(test)]
+use trames_shared::prelude::*;
 use trames_vfs::{Errno, RecordLock};
 type Result<T> = core::result::Result<T, Errno>;
 

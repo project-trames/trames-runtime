@@ -6,6 +6,7 @@ use trames_net::{
     xtables_abi::{ENTRIES_HEADER, INFO_SIZE, MAX_IMAGE, REPLACE_HEADER},
     NetError,
 };
+use trames_shared::prelude::*;
 use trames_vfs::{DescriptorFactory, SocketOperation};
 
 pub(super) fn handles(number: u32, args: [u64; 6]) -> bool {

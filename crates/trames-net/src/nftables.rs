@@ -2,6 +2,7 @@
 //! Bounded guest nf_tables ABI and packet filter. Wire identifiers follow Linux
 //! UAPI nf_tables.h/nfnetlink.h (GPL-2.0 WITH Linux-syscall-note).
 //! No host firewall calls; unsupported hooks/expressions fail before publication.
+use trames_shared::prelude::*;
 #[path = "nft_payload.rs"]
 mod payload;
 #[path = "nft_sets.rs"]

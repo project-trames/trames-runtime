@@ -2,6 +2,7 @@
 //! Variable-sized protected operands use the original VA budget and fault table.
 use super::{Budget, Reservation, BUDGET, WINDOW};
 use core::ptr::NonNull;
+use trames_shared::prelude::*;
 
 pub(crate) struct NativeRange {
     pointer: NonNull<u8>,

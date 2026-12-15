@@ -3,7 +3,8 @@
 use super::SharedMapping;
 use alloc::sync::Arc;
 use core::ptr;
-use std::{io, os::fd::AsRawFd, os::fd::FromRawFd, os::fd::OwnedFd};
+use std::{os::fd::AsRawFd, os::fd::FromRawFd, os::fd::OwnedFd};
+use trames_shared::io;
 struct Allocation {
     pointer: usize,
     length: usize,

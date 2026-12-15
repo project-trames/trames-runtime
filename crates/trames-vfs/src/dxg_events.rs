@@ -14,14 +14,14 @@ pub(super) struct Notification {
     attached: Mutex<Vec<(Arc<HostEvents>, HostSubscription)>>,
 }
 impl ReadinessDriver for Notification {
-    fn refresh(&self) -> std::io::Result<()> {
+    fn refresh(&self) -> trames_shared::io::Result<()> {
         if self.delivered.load(Ordering::Relaxed) {
             return Ok(());
         }
         if self
             .completion
             .ready()
-            .map_err(|e| std::io::Error::from_raw_os_error(e as i32))?
+            .map_err(|e| trames_shared::io::Error::from_raw_os_error(e as i32))?
             && !self.delivered.swap(true, Ordering::AcqRel)
         {
             self.event.notify();
@@ -33,7 +33,7 @@ impl ReadinessDriver for Notification {
         }
         Ok(())
     }
-    fn attach(&self, events: Arc<HostEvents>) -> std::io::Result<()> {
+    fn attach(&self, events: Arc<HostEvents>) -> trames_shared::io::Result<()> {
         self.refresh()?;
         if self.delivered.load(Ordering::Relaxed) {
             return Ok(());

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Host-owned shared storage. Mappings retain physical storage while logical
 //! truncate/EOF remains a guest file property. No host pathname reaches guests.
+use crate::prelude::*;
 #[cfg(windows)]
 extern crate trames_platform as libc;
+use crate::io;
 use alloc::{collections::BTreeMap, collections::VecDeque, sync::Arc, sync::Weak};
 use core::{
     ptr::NonNull, sync::atomic::AtomicBool, sync::atomic::AtomicU64, sync::atomic::AtomicUsize,
@@ -10,7 +12,7 @@ use core::{
 };
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-use std::{fs::File, fs::OpenOptions, io, sync::Mutex, sync::OnceLock};
+use std::{fs::File, fs::OpenOptions, sync::Mutex, sync::OnceLock};
 #[cfg(unix)]
 use trames_platform::fd::AsRawFd;
 use trames_platform::{

@@ -3,10 +3,14 @@
 //! No host syscall is forwarded blindly.
 // Nested io_uring/resource subscriptions retain native readiness capabilities.
 #![recursion_limit = "512"]
+#![no_std]
 extern crate alloc;
-use std::io;
+// Hosted adapters still depend on std explicitly. No implicit std prelude.
+extern crate std;
 use trames_execution::Registers;
 pub use trames_execution::{Aarch64Abi, SyscallAbi, SyscallEntry, X86_64Abi};
+use trames_shared::io;
+use trames_shared::prelude::*;
 mod abi;
 mod epoll_abi;
 mod stat_abi;

@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use trames_memory::{
     Access, CpuMemory, Memory, MemoryError, UserMemoryAccess, ADDRESS_LIMIT, PAGE_SIZE,
 };
+use trames_shared::prelude::*;
 use trames_vfs::Errno;
 
 const DEFAULT: u32 = 0;

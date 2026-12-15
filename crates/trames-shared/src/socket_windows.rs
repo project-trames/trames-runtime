@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Windows same-process Wayland transport with retained native capabilities.
+use crate::io;
+use crate::prelude::*;
 use alloc::collections::VecDeque;
-use std::io;
 use trames_platform::{
     fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd},
     unix_net::UnixStream,

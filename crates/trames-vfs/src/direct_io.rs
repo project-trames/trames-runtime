@@ -66,7 +66,7 @@ impl trames_shared::ReadinessDriver for EventCounter {
                 .all(|s| s.strong_count() == 0)
         })
     }
-    fn attach(&self, events: Arc<HostEvents>) -> std::io::Result<()> {
+    fn attach(&self, events: Arc<HostEvents>) -> trames_shared::io::Result<()> {
         if let Some(sources) = self.native_sources.get() {
             let producers: Vec<_> = sources
                 .lock()
@@ -82,7 +82,7 @@ impl trames_shared::ReadinessDriver for EventCounter {
     }
 }
 impl EventCounter {
-    fn refresh_native(&self) -> std::io::Result<()> {
+    fn refresh_native(&self) -> trames_shared::io::Result<()> {
         let Some(sources) = self.native_sources.get() else {
             return Ok(());
         };

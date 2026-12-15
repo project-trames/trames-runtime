@@ -5,6 +5,7 @@ use crate::shared_state::FabricState;
 use crate::shared_state::{Cell, State as SharedState};
 use crate::socket_quota::{Quota, Reservation};
 use core::ops::Deref;
+use trames_shared::prelude::*;
 mod discovery;
 mod ethernet;
 mod multicast;

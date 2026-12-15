@@ -3,6 +3,7 @@
 //! supplies pending queues. No creator-task authority is stored in shared FDs.
 use crate::{IoSignal, IoSubscription};
 use alloc::sync::Arc;
+use trames_shared::prelude::*;
 pub trait SignalReader: Send + Sync {
     /// Original task identity for per-thread file readiness (not a PID lookup).
     fn global_tid(&self) -> Option<u32> {

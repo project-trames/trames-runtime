@@ -3,6 +3,7 @@
 use alloc::sync::Arc;
 use core::net::IpAddr;
 use std::{sync::mpsc, sync::Mutex};
+use trames_shared::prelude::*;
 #[derive(Clone)]
 pub(crate) struct Question {
     pub packet: Vec<u8>,

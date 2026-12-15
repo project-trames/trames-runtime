@@ -2,6 +2,8 @@
 //! Original object custody with nonblocking admission and resource wakeups.
 //! Execution bytes do not use this lock. A parked operation subscribes, retries
 //! admission, then releases its executor slot until the resource notifies it.
+#[cfg(test)]
+use crate::prelude::*;
 use crate::{IoSignal, IoSubscription, Readiness};
 use alloc::sync::Arc;
 use core::cell::{Ref, RefCell, RefMut};

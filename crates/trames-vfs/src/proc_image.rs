@@ -3,6 +3,7 @@
 //! A reader supplies checked anonymous page fragments; None defers before any
 //! guest output or OFD offset change. No loaded argv/envp vector is consulted.
 use trames_memory::{CpuMemory, ImageRanges, PAGE_SIZE};
+use trames_shared::prelude::*;
 
 pub struct ProcImage(pub ImageRanges);
 impl ProcImage {

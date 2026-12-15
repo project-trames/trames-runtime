@@ -43,11 +43,11 @@ impl trames_shared::HostProtocol for Publication {
     fn changed(&self) -> Arc<trames_shared::Readiness> {
         self.changed.clone()
     }
-    fn progress(&self, _: &Arc<trames_vfs::IoSignal>) -> std::io::Result<()> {
+    fn progress(&self, _: &Arc<trames_vfs::IoSignal>) -> trames_shared::io::Result<()> {
         self.check();
         Ok(())
     }
-    fn interests(&self) -> std::io::Result<trames_shared::ProtocolInterests> {
+    fn interests(&self) -> trames_shared::io::Result<trames_shared::ProtocolInterests> {
         Ok((Vec::new(), None))
     }
 }

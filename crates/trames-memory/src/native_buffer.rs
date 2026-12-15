@@ -154,11 +154,11 @@ impl Memory {
         })
     }
 }
-fn native_error(error: std::io::Error) -> MemoryError {
+fn native_error(error: trames_shared::io::Error) -> MemoryError {
     // Windows native error numbers are not Linux errno values.
     match error.kind() {
-        std::io::ErrorKind::OutOfMemory => MemoryError::BackingIo(12),
-        std::io::ErrorKind::Unsupported => MemoryError::BackingIo(95),
+        trames_shared::io::ErrorKind::OutOfMemory => MemoryError::BackingIo(12),
+        trames_shared::io::ErrorKind::Unsupported => MemoryError::BackingIo(95),
         _ => MemoryError::BackingIo(5),
     }
 }

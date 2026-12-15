@@ -62,7 +62,7 @@ pub(super) fn open_beneath(parent: &File, name: &CStr, flags: i32) -> Option<Res
         )
     };
     if fd < 0 {
-        let error = std::io::Error::last_os_error();
+        let error = trames_shared::io::Error::last_os_error();
         if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL))
             || support == 0 && error.raw_os_error() == Some(libc::EPERM)
         {

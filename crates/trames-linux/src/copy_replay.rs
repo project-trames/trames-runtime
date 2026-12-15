@@ -2,6 +2,7 @@
 //! A cold output cursor for already accepted messages. Providers retain the
 //! original received packet/rights; this only resumes its ordered user copies.
 use trames_memory::{Access, CpuMemory, MemoryError, PageFault, PAGE_SIZE};
+use trames_shared::prelude::*;
 #[derive(Default)]
 pub(crate) struct Replay {
     writes: Vec<Write>,

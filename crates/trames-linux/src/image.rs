@@ -5,6 +5,7 @@ use trames_elf::{LoadedElf, LoadedElfFor};
 use trames_execution::Features;
 use trames_execution::{Aarch64Abi, ExecutionArchitecture, X86_64Abi};
 use trames_memory::{Memory, MemoryError, Permissions, PAGE_SIZE};
+use trames_shared::prelude::*;
 #[cfg(test)]
 #[path = "image_resource_tests.rs"]
 mod resource_tests;

@@ -266,13 +266,12 @@ impl trames_shared::HostSource for Queue {
     fn revision(&self) -> u64 {
         self.native_revision.load(Ordering::Relaxed)
     }
-    fn fd(&self) -> std::io::Result<Option<crate::HostFd>> {
+    fn fd(&self) -> trames_shared::io::Result<Option<crate::HostFd>> {
         match self.native.get().filter(|n| n.active()) {
             None => Ok(None),
-            Some(native) => native
-                .fd()
-                .map(|fd| Some(fd.into()))
-                .ok_or_else(|| std::io::Error::other("inotify native descriptor unavailable")),
+            Some(native) => native.fd().map(|fd| Some(fd.into())).ok_or_else(|| {
+                trames_shared::io::Error::other("inotify native descriptor unavailable")
+            }),
         }
     }
 }

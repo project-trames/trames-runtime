@@ -47,8 +47,8 @@ impl WaitSources {
         key: (usize, bool),
         slot: usize,
         signal: &Arc<IoSignal>,
-        fd: impl FnOnce() -> std::io::Result<trames_vfs::HostFd>,
-    ) -> std::io::Result<bool> {
+        fd: impl FnOnce() -> trames_shared::io::Result<trames_vfs::HostFd>,
+    ) -> trames_shared::io::Result<bool> {
         use alloc::collections::btree_map::Entry;
         match self.hosts.entry((key.0, key.1, slot)) {
             Entry::Occupied(mut entry) => {
@@ -66,7 +66,9 @@ impl WaitSources {
         }
         Ok(true)
     }
-    pub(super) fn direct_wait_interests(&self) -> std::io::Result<Vec<(trames_vfs::HostFd, bool)>> {
+    pub(super) fn direct_wait_interests(
+        &self,
+    ) -> trames_shared::io::Result<Vec<(trames_vfs::HostFd, bool)>> {
         let mut fds = Vec::new();
         for subscription in self
             .hosts
@@ -115,7 +117,7 @@ impl WaitSources {
         identity: usize,
         socket: &trames_net::Socket,
         signal: &Arc<IoSignal>,
-    ) -> std::io::Result<bool> {
+    ) -> trames_shared::io::Result<bool> {
         self.local(LocalSource::Socket(identity), || {
             vec![socket
                 .subscribe(signal)
@@ -166,7 +168,7 @@ impl WaitSources {
         signal: &Arc<IoSignal>,
         actor: &UringActor,
         memory: &mut impl CpuMemory,
-    ) -> std::io::Result<bool> {
+    ) -> trames_shared::io::Result<bool> {
         let first = self.refresh(rings, owner, task, signal, actor);
         if matches!(first, Ok(true)) {
             return first;
@@ -188,7 +190,7 @@ impl WaitSources {
         task: u32,
         signal: &Arc<IoSignal>,
         actor: &UringActor,
-    ) -> std::io::Result<bool> {
+    ) -> trames_shared::io::Result<bool> {
         self.deadline = None;
         for subscription in self.local.values_mut() {
             subscription.used = false;
@@ -223,7 +225,7 @@ pub(super) trait RingWaitOps {
         signal: &Arc<IoSignal>,
         sources: &mut WaitSources,
         actor: &UringActor,
-    ) -> std::io::Result<bool>;
+    ) -> trames_shared::io::Result<bool>;
     fn request_deadline(&self, owner: u64, task: u32) -> Option<Instant>;
 }
 impl RingWaitOps for Ring {
@@ -237,7 +239,7 @@ impl RingWaitOps for Ring {
         signal: &Arc<IoSignal>,
         sources: &mut WaitSources,
         actor: &UringActor,
-    ) -> std::io::Result<bool> {
+    ) -> trames_shared::io::Result<bool> {
         sources.local(LocalSource::Ring(self as *const Self as usize), || {
             vec![self.readiness.subscribe(signal)]
         });

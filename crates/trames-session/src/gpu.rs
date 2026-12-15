@@ -3,6 +3,7 @@
 use alloc::{sync::Arc, sync::Weak};
 use trames_accel::native::{Error, Return};
 use trames_memory::CpuMemory;
+use trames_shared::prelude::*;
 use trames_shared::time::Instant;
 use trames_vfs::{IoSignal, IoSubscription, IoWake, WaylandAuth};
 use trames_vulkan::{Context, Invocation};

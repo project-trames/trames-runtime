@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One guest package and cluster, one hardware thread per virtual core.
 
+use trames_shared::prelude::*;
 pub(super) const FILES: &[&str] = &[
     "core_id",
     "die_id",

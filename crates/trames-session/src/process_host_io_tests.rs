@@ -136,8 +136,8 @@ fn native_backend_failure_drains_source_read_poll_and_uring_without_owner_replay
             let control = Arc::new(crate::workers::Control::new(1_000_000_000));
             let epoch =
                 crate::run_queue::Epoch::with_events(control.clone(), k.workers.events(), true);
-            epoch.reject_host_events(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
+            epoch.reject_host_events(trames_shared::io::Error::new(
+                trames_shared::io::ErrorKind::PermissionDenied,
                 "injected original native event failure",
             ));
             epoch.bind_lifecycle(lifecycle::Lifecycle::capture(&k));
@@ -179,7 +179,7 @@ fn native_backend_failure_drains_source_read_poll_and_uring_without_owner_replay
             k.workers.finish_closed(epoch.clone()).unwrap();
             let error = epoch.collect_closed(&mut k).unwrap();
             assert!(
-                matches!(&error, RuntimeError::HostIo(error) if error.kind()==std::io::ErrorKind::PermissionDenied && error.to_string().contains("original native event failure"))
+                matches!(&error, RuntimeError::HostIo(error) if error.kind()==trames_shared::io::ErrorKind::PermissionDenied && error.to_string().contains("original native event failure"))
             );
             file_epoch.finish();
             let _ = uring_epoch.finish();

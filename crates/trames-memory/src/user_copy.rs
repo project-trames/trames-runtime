@@ -4,6 +4,7 @@
 use crate::{CpuMemory, MemoryError, PAGE_SIZE};
 use alloc::{collections::BTreeMap, collections::VecDeque};
 use std::sync::Mutex;
+use trames_shared::prelude::*;
 
 #[derive(Default)]
 pub struct CopiedInput {

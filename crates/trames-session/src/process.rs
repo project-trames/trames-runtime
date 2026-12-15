@@ -8,6 +8,7 @@ use core::{cell::RefCell, time::Duration};
 use trames_engine::Cpu as CpuBackend;
 #[cfg(all(test, trames_interpreter_conformance))]
 use trames_linux::{OutputFd, TerminalEvent};
+use trames_shared::prelude::*;
 use trames_shared::time::Instant;
 #[path = "process_host.rs"]
 mod host;
@@ -1920,7 +1921,7 @@ impl<C: Cpu> Kernel<C> {
         }
         if !traced && !p.signals.force_fault(fault_info) {
             if pid == 1 {
-                eprintln!("trames: {fault}");
+                std::eprintln!("trames: {fault}");
             }
             self.exit(pid, p, fault_info.signal as i32);
             return;
@@ -3813,7 +3814,7 @@ impl<C: Cpu> Kernel<C> {
         match outcome {
             SliceOutcome::Fault(e) => {
                 if p.linux.trace {
-                    eprintln!("trames pid {id}: {e}");
+                    std::eprintln!("trames pid {id}: {e}");
                 }
                 if account {
                     self.instructions += p.cpu.fault_retired();
@@ -4890,10 +4891,10 @@ impl<C: Cpu> Kernel<C> {
                 ),
             );
             if p.linux.trace {
-                eprintln!("trames pid {}: {fault}", done.pid);
+                std::eprintln!("trames pid {}: {fault}", done.pid);
             }
             if done.pid == 1 {
-                eprintln!("trames: {fault}");
+                std::eprintln!("trames: {fault}");
             }
         }
         if let Some((pc, module, function)) = done.rejected_native {
@@ -6072,11 +6073,11 @@ mod boundary_tests {
                 )
             }
 
-            fn write(&mut self, _: OutputFd, b: &[u8]) -> std::io::Result<usize> {
+            fn write(&mut self, _: OutputFd, b: &[u8]) -> trames_shared::io::Result<usize> {
                 Ok(b.len())
             }
-            fn poll_stdin(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-                Err(std::io::ErrorKind::WouldBlock.into())
+            fn poll_stdin(&mut self, _: &mut [u8]) -> trames_shared::io::Result<usize> {
+                Err(trames_shared::io::ErrorKind::WouldBlock.into())
             }
             fn terminal_event(&mut self) -> Option<TerminalEvent> {
                 self.0.take()

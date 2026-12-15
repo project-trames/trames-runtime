@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The embedding waits on actual transports and resource notifications. This
 //! waiter has no guest tasks, scheduler deadlines or dispatch authority.
+use crate::io;
+use crate::prelude::*;
 use crate::time::Instant;
 use crate::{HostEvents, HostFd, HostSubscription, IoSignal, IoSubscription, IoWake};
 use alloc::sync::Arc;
 use core::{sync::atomic::AtomicBool, sync::atomic::Ordering};
-use std::io;
 use trames_platform::fd::AsFd;
 
 pub struct HostWake {

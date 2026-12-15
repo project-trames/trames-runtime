@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Guest-owned AF_PACKET receive rings. Frame ownership is published through
 //! the same physical pages that the interpreter and hardware executor map.
+use trames_shared::prelude::*;
 mod blocks;
 use super::{NetError, Result};
 use alloc::sync::Arc;

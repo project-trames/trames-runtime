@@ -175,11 +175,11 @@ impl PlainFile {
             offset: u64,
         }
         impl std::io::Read for Reader<'_> {
-            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            fn read(&mut self, out: &mut [u8]) -> trames_shared::io::Result<usize> {
                 let data = self
                     .bytes
                     .read_at(self.offset, out.len(), None)
-                    .map_err(|e| std::io::Error::from_raw_os_error(e.0 as i32))?;
+                    .map_err(|e| trames_shared::io::Error::from_raw_os_error(e.0 as i32))?;
                 out[..data.len()].copy_from_slice(&data);
                 self.offset += data.len() as u64;
                 Ok(data.len())

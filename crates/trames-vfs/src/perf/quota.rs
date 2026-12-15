@@ -18,7 +18,7 @@ impl Default for Quota {
         }))
     }
 }
-thread_local! {static CURRENT:RefCell<Option<Arc<Quota>>>=const {RefCell::new(None)};}
+std::thread_local! {static CURRENT:RefCell<Option<Arc<Quota>>>=const {RefCell::new(None)};}
 pub(super) struct Guard(Option<Arc<Quota>>, core::marker::PhantomData<*mut ()>);
 impl Guard {
     pub(super) fn enter(quota: Arc<Quota>) -> Self {

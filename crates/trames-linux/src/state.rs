@@ -6,6 +6,7 @@ use trames_execution::{Aarch64Abi, Registers};
 use trames_memory::{
     Access, CpuMemory, Memory, MemoryError, Permissions, UserMemoryAccess, ADDRESS_LIMIT, PAGE_SIZE,
 };
+use trames_shared::prelude::*;
 use trames_vfs::{Errno, FdKind, Vfs, MAX_PATH};
 
 type Result<T> = core::result::Result<T, Errno>;
@@ -1778,7 +1779,7 @@ impl Linux {
             }
             self.exit_tid(memory);
             if trace {
-                eprintln!(
+                std::eprintln!(
                     "trames {} syscall {}: exit {}",
                     A::NAME,
                     entry.number,
@@ -1860,7 +1861,7 @@ impl Linux {
             A::unsupported(self, entry, raw.wrapping_neg() as u32);
         }
         if trace {
-            eprintln!(
+            std::eprintln!(
                 "trames {} syscall {}({:x?}) = {}",
                 A::NAME,
                 entry.number,
@@ -3002,7 +3003,7 @@ mod tests {
                     |_, events| (events, [0; 2]),
                 ))
             }
-            fn write(&mut self, _: OutputFd, _: &[u8]) -> std::io::Result<usize> {
+            fn write(&mut self, _: OutputFd, _: &[u8]) -> trames_shared::io::Result<usize> {
                 self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 Ok(1)
             }

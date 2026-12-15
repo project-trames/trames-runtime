@@ -19,6 +19,8 @@ macro token trees. It excludes strings and comments. Counts measure references,
 not runtime calls or the percentage of the kernel ported.
 
 The indirect list includes prelude candidates, macros and platform libraries.
+It also lists `last_os_error` as `ambient-errno` even behind module aliases.
+Only native adapters can obtain errors from a host thread this way.
 It includes explicit imports and already portable uses of the same names.
 The tool does not resolve names or expand macros. Review aliases, reexports,
 generated sources, build scripts, FFI, feature unification and implicit trait
@@ -45,3 +47,34 @@ that include source files directly, and the freestanding targets separately.
 The check rejects known portable paths left behind, including mixed imports
 with internal comments which the writer deliberately leaves for manual review.
 Remaining categories stay visible for the next horizontal pass.
+
+The eleven crate roots must use unconditional `#![no_std]`. Modules explicitly
+import allocation types from `trames_shared::prelude` or `alloc`. A crate that
+still needs host services declares `extern crate std` explicitly. The writer
+qualifies host macros and routes resource errors to `trames_shared::io`.
+Review module imports such as `use std::io` for host traits and ambient errno
+before applying a rewrite. Native readers and writers still use `std::io`.
+Only the freestanding link check establishes which code runs without a host.
+
+## Separate library inputs from tests
+
+Run the following in Bash from the Runtime root, using a single target and
+feature selection per Cargo output file. Keep the build directory available.
+
+```sh
+cargo check --locked --lib --tests --message-format=json-render-diagnostics \
+    -ptrames-{execution,shared,kernel,kernel-files,kernel-net,memory,elf,net,vfs,linux,session} \
+    >target/kernel-inputs.jsonl
+target/std-audit/debug/kernel-std --scope >target/kernel-scope.tsv
+python3 tests/abi/kernel-std/scope.py target/kernel-inputs.jsonl \
+    <target/kernel-scope.tsv >target/kernel-groups.tsv
+cut -f1,2 target/kernel-groups.tsv | sort | uniq -c
+```
+
+The scanner marks direct test functions and items that explicitly require
+`cfg(test)` as `inline-test`. The join uses rustc dep-info from Cargo library
+artifacts. A `test-file` appears only in a library test build. A `library-file`
+appears in a regular library build and may still contain inactive branches,
+test helpers, and macros. Files absent from both sets are `outside-build`.
+This gives a review list for that configuration. It cannot prove that an
+individual path is live or that all test-only code has been identified.

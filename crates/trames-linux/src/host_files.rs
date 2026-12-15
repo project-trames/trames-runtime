@@ -4,6 +4,7 @@
 use alloc::sync::Arc;
 pub use trames_memory::layout::{Layout as HostFileLayout, LayoutExclusive as HostFileAdmission};
 pub use trames_memory::PageWait as HostFileWait;
+use trames_shared::prelude::*;
 
 pub trait HostFileTask: Send {
     /// Only an operation consuming mapped bytes requests backing admission.

@@ -11,6 +11,7 @@ use trames_net::encode_address;
 use trames_net::{
     address_bytes, parse_timeout, socket_timestamp, timeout_bytes, NetError, MSG_TRUNC,
 };
+use trames_shared::prelude::*;
 use trames_vfs::Errno;
 type Result<T> = core::result::Result<T, Errno>;
 pub(crate) mod data;
@@ -1134,7 +1135,7 @@ mod tests {
         let n = loop {
             match peer.recv(&mut bytes) {
                 Ok(n) => break n,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(e) if e.kind() == trames_shared::io::ErrorKind::WouldBlock => {
                     assert!(trames_shared::time::Instant::now() < deadline);
                     std::thread::yield_now();
                 }
@@ -1150,7 +1151,7 @@ mod tests {
         );
         assert_eq!(
             peer.recv(&mut bytes).unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
+            trames_shared::io::ErrorKind::WouldBlock
         );
     }
     #[test]

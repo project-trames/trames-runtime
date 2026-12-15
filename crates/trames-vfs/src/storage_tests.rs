@@ -93,8 +93,8 @@ fn repeated_host_import_is_atomic_preserves_open_inode_and_survives_cancel() {
     let old = v.open_at(AT_FDCWD, b"/upload", 0, 0).unwrap();
     struct Cancel;
     impl std::io::Read for Cancel {
-        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-            Err(std::io::ErrorKind::Interrupted.into())
+        fn read(&mut self, _: &mut [u8]) -> trames_shared::io::Result<usize> {
+            Err(trames_shared::io::ErrorKind::Interrupted.into())
         }
     }
     assert_eq!(
@@ -1293,7 +1293,7 @@ fn stream_import_export_uses_bounded_chunks_and_rejects_over_budget() {
         left: usize,
     }
     impl std::io::Read for Source {
-        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        fn read(&mut self, buffer: &mut [u8]) -> trames_shared::io::Result<usize> {
             assert!(buffer.len() <= 65536);
             let n = buffer.len().min(self.left);
             buffer[..n].fill(0x5a);
@@ -1305,13 +1305,13 @@ fn stream_import_export_uses_bounded_chunks_and_rejects_over_budget() {
         bytes: u64,
     }
     impl std::io::Write for Sink {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        fn write(&mut self, bytes: &[u8]) -> trames_shared::io::Result<usize> {
             assert!(bytes.len() <= 65536);
             assert!(bytes.iter().all(|&b| b == 0x5a));
             self.bytes += bytes.len() as u64;
             Ok(bytes.len())
         }
-        fn flush(&mut self) -> std::io::Result<()> {
+        fn flush(&mut self) -> trames_shared::io::Result<()> {
             Ok(())
         }
     }

@@ -63,9 +63,10 @@ fn check(k: &mut Kernel<trames_cpu::Cpu>, cpus: usize, slots: usize, filtered: b
             true
         )
         .unwrap());
-    eprintln!(
+    std::eprintln!(
         "file-lock CPUs={cpus} slots={slots} filter={filtered} cohorts={} returned={:?}",
-        k.parallel_rounds, k.cohort_return_syscalls
+        k.parallel_rounds,
+        k.cohort_return_syscalls
     );
     for pid in [1, 2] {
         assert_eq!(

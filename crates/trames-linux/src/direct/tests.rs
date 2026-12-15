@@ -1318,7 +1318,7 @@ fn blocking_flock_notification_and_retry_keep_original_lease_after_fd_reuse() {
 struct TcpTarget(Arc<trames_vfs::HostEvents>);
 impl IoWake for TcpTarget {
     fn wake_io(&self, _: &Arc<IoSignal>) {}
-    fn host_events(&self) -> std::io::Result<Option<Arc<trames_vfs::HostEvents>>> {
+    fn host_events(&self) -> trames_shared::io::Result<Option<Arc<trames_vfs::HostEvents>>> {
         Ok(Some(self.0.clone()))
     }
 }

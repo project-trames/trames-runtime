@@ -6,6 +6,7 @@ use alloc::{sync::Arc, sync::Weak};
 use core::cell::{Cell, RefCell};
 use core::time::Duration;
 use trames_memory::{Access, CpuMemory};
+use trames_shared::prelude::*;
 use trames_shared::time::Instant;
 use trames_vfs::{DirectFds, Errno};
 use trames_vfs::{IoSignal, IoSubscription, IoWake};
@@ -59,7 +60,7 @@ pub(crate) mod uring;
 pub use socket_wait::RetainedSocket;
 pub use uring::{EnterControl, UringActor, UringBackground, UringEnter, UringEpoch, UringSnapshot};
 
-fn tcp_wait_fd(tcp: &trames_net::DirectTcp) -> std::io::Result<trames_vfs::HostFd> {
+fn tcp_wait_fd(tcp: &trames_net::DirectTcp) -> trames_shared::io::Result<trames_vfs::HostFd> {
     let (fd, lease) = tcp.readiness_fd()?;
     Ok(trames_vfs::HostFd::retained(fd, lease.into_keepalive()))
 }
@@ -291,7 +292,9 @@ impl PendingIo {
     }
     /// Original interests for caller-driven native waiting, including direction.
     /// Hub-backed subscriptions need no duplicate. Descriptor errors propagate.
-    pub fn native_wait_interests(&self) -> std::io::Result<Vec<(trames_vfs::HostFd, bool)>> {
+    pub fn native_wait_interests(
+        &self,
+    ) -> trames_shared::io::Result<Vec<(trames_vfs::HostFd, bool)>> {
         let mut interests: Vec<_> = self
             .native_wait_fds()
             .into_iter()
@@ -408,7 +411,7 @@ impl PendingIo {
 pub enum IoAttempt {
     /// Native event infrastructure failed; this is neither a guest errno nor
     /// a request to replay the syscall on an owner.
-    HostError(std::io::Error),
+    HostError(trames_shared::io::Error),
     WaitCheckpoint(Arc<crate::RetainedWait>),
     Complete(Result<u64, Errno>),
     Blocked(PendingIo),
@@ -663,7 +666,7 @@ impl DirectSyscalls {
             completed: Cell::new(0),
         }
     }
-    pub fn bind_host_protocol(&self, target: &Weak<dyn IoWake>) -> std::io::Result<()> {
+    pub fn bind_host_protocol(&self, target: &Weak<dyn IoWake>) -> trames_shared::io::Result<()> {
         if self.protocol_bound.get() {
             return Ok(());
         }

@@ -28,8 +28,8 @@ impl Completion for Done {
     fn ready(&self) -> trames_platform::dxg::Result<bool> {
         Ok(false)
     }
-    fn descriptor(&self) -> std::io::Result<trames_platform::fd::OwnedFd> {
-        Err(std::io::ErrorKind::Unsupported.into())
+    fn descriptor(&self) -> trames_shared::io::Result<trames_platform::fd::OwnedFd> {
+        Err(trames_shared::io::ErrorKind::Unsupported.into())
     }
 }
 struct Driver {
@@ -272,7 +272,7 @@ fn native_sync_file_event_import_and_gpu_wait_use_the_original_fence() {
     struct Target(Arc<HostEvents>);
     impl IoWake for Target {
         fn wake_io(&self, _: &Arc<IoSignal>) {}
-        fn host_events(&self) -> std::io::Result<Option<Arc<HostEvents>>> {
+        fn host_events(&self) -> trames_shared::io::Result<Option<Arc<HostEvents>>> {
             Ok(Some(self.0.clone()))
         }
     }

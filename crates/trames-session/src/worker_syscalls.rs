@@ -6,6 +6,7 @@
 use crate::profile::Cpu;
 use alloc::sync::Arc;
 use trames_memory::CpuMemory;
+use trames_shared::prelude::*;
 use trames_shared::{time::Instant, time::SystemTime, time::UNIX_EPOCH};
 use trames_vfs::Errno;
 

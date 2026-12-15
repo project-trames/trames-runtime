@@ -734,7 +734,10 @@ mod tests {
     struct Stop(Arc<AtomicBool>);
     impl GuestOutput for Stop {
         // Explicit observation clock for this white-box fixture only.
-        fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> std::io::Result<()> {
+        fn host_interest(
+            &mut self,
+            wait: &mut trames_linux::HostWait,
+        ) -> trames_shared::io::Result<()> {
             wait.until(Instant::now() + Duration::from_millis(1));
             Ok(())
         }
@@ -743,13 +746,16 @@ mod tests {
             alloc::sync::Arc::new(trames_vfs::CapturedConsole::default())
         }
 
-        fn poll_host(&mut self, _: &trames_vfs::Vfs) -> std::io::Result<trames_linux::HostState> {
+        fn poll_host(
+            &mut self,
+            _: &trames_vfs::Vfs,
+        ) -> trames_shared::io::Result<trames_linux::HostState> {
             Ok(trames_linux::HostState::from_cancelled(
                 self.0.load(Ordering::Relaxed),
             ))
         }
 
-        fn write(&mut self, _: OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
+        fn write(&mut self, _: OutputFd, bytes: &[u8]) -> trames_shared::io::Result<usize> {
             Ok(bytes.len())
         }
     }
@@ -762,7 +768,10 @@ mod tests {
         }
         impl GuestOutput for Completed {
             // Explicit observation clock for this white-box fixture only.
-            fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> std::io::Result<()> {
+            fn host_interest(
+                &mut self,
+                wait: &mut trames_linux::HostWait,
+            ) -> trames_shared::io::Result<()> {
                 wait.until(Instant::now() + Duration::from_millis(1));
                 Ok(())
             }
@@ -774,13 +783,13 @@ mod tests {
             fn poll_host(
                 &mut self,
                 _: &trames_vfs::Vfs,
-            ) -> std::io::Result<trames_linux::HostState> {
+            ) -> trames_shared::io::Result<trames_linux::HostState> {
                 Ok(trames_linux::HostState::from_cancelled(
                     self.bytes.with_read(8, 8, |b| b == 17u64.to_le_bytes())
                         || Instant::now() >= self.deadline,
                 ))
             }
-            fn write(&mut self, _: OutputFd, b: &[u8]) -> std::io::Result<usize> {
+            fn write(&mut self, _: OutputFd, b: &[u8]) -> trames_shared::io::Result<usize> {
                 Ok(b.len())
             }
         }
@@ -1105,7 +1114,10 @@ mod tests {
         struct Polls(u64);
         impl GuestOutput for Polls {
             // Explicit observation clock for this white-box fixture only.
-            fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> std::io::Result<()> {
+            fn host_interest(
+                &mut self,
+                wait: &mut trames_linux::HostWait,
+            ) -> trames_shared::io::Result<()> {
                 wait.until(Instant::now() + Duration::from_millis(1));
                 Ok(())
             }
@@ -1117,12 +1129,12 @@ mod tests {
             fn poll_host(
                 &mut self,
                 _: &trames_vfs::Vfs,
-            ) -> std::io::Result<trames_linux::HostState> {
+            ) -> trames_shared::io::Result<trames_linux::HostState> {
                 self.0 += 1;
                 Ok(trames_linux::HostState::from_cancelled(self.0 == 5))
             }
 
-            fn write(&mut self, _: OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
+            fn write(&mut self, _: OutputFd, bytes: &[u8]) -> trames_shared::io::Result<usize> {
                 Ok(bytes.len())
             }
         }
@@ -1179,14 +1191,17 @@ mod tests {
             fn paused(&self) -> bool {
                 self.paused
             }
-            fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> std::io::Result<()> {
+            fn host_interest(
+                &mut self,
+                wait: &mut trames_linux::HostWait,
+            ) -> trames_shared::io::Result<()> {
                 wait.until(trames_shared::time::Instant::now() + Duration::from_millis(1));
                 Ok(())
             }
             fn poll_host(
                 &mut self,
                 _: &trames_vfs::Vfs,
-            ) -> std::io::Result<trames_linux::HostState> {
+            ) -> trames_shared::io::Result<trames_linux::HostState> {
                 assert!(
                     Instant::now() < self.deadline,
                     "pause/resume failed to progress"
@@ -1236,7 +1251,7 @@ mod tests {
                 Ok(trames_linux::HostState::Running)
             }
 
-            fn write(&mut self, _: OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
+            fn write(&mut self, _: OutputFd, bytes: &[u8]) -> trames_shared::io::Result<usize> {
                 Ok(bytes.len())
             }
         }
@@ -1349,7 +1364,7 @@ mod tests {
             fn poll_host(
                 &mut self,
                 _: &trames_vfs::Vfs,
-            ) -> std::io::Result<trames_linux::HostState> {
+            ) -> trames_shared::io::Result<trames_linux::HostState> {
                 self.checks += 1;
                 if self.checks >= 3 && !self.sent {
                     if let Some(bytes) = self.broker.poll(32768).unwrap() {
@@ -1364,11 +1379,14 @@ mod tests {
                 ))
             }
 
-            fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> std::io::Result<()> {
+            fn host_interest(
+                &mut self,
+                wait: &mut trames_linux::HostWait,
+            ) -> trames_shared::io::Result<()> {
                 wait.until(trames_shared::time::Instant::now() + Duration::from_millis(1));
                 Ok(())
             }
-            fn write(&mut self, _: OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
+            fn write(&mut self, _: OutputFd, bytes: &[u8]) -> trames_shared::io::Result<usize> {
                 Ok(bytes.len())
             }
         }
@@ -1451,7 +1469,10 @@ mod tests {
         }
         impl GuestOutput for Roundtrip {
             // Explicit observation clock for this white-box fixture only.
-            fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> std::io::Result<()> {
+            fn host_interest(
+                &mut self,
+                wait: &mut trames_linux::HostWait,
+            ) -> trames_shared::io::Result<()> {
                 wait.until(Instant::now() + Duration::from_millis(1));
                 Ok(())
             }
@@ -1463,7 +1484,7 @@ mod tests {
             fn poll_host(
                 &mut self,
                 _: &trames_vfs::Vfs,
-            ) -> std::io::Result<trames_linux::HostState> {
+            ) -> trames_shared::io::Result<trames_linux::HostState> {
                 self.checks += 1;
                 if self.checks == 3 {
                     // wl_display.sync(new_id=2), sent after workers have parked.
@@ -1478,7 +1499,7 @@ mod tests {
                 Ok(trames_linux::HostState::from_cancelled(self.finished))
             }
 
-            fn write(&mut self, _: OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
+            fn write(&mut self, _: OutputFd, bytes: &[u8]) -> trames_shared::io::Result<usize> {
                 Ok(bytes.len())
             }
         }
@@ -1583,7 +1604,10 @@ mod tests {
             fn paused(&self) -> bool {
                 self.paused
             }
-            fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> std::io::Result<()> {
+            fn host_interest(
+                &mut self,
+                wait: &mut trames_linux::HostWait,
+            ) -> trames_shared::io::Result<()> {
                 wait.until(trames_shared::time::Instant::now() + Duration::from_millis(1));
                 Ok(())
             }
@@ -1614,7 +1638,7 @@ mod tests {
             fn poll_host(
                 &mut self,
                 _: &trames_vfs::Vfs,
-            ) -> std::io::Result<trames_linux::HostState> {
+            ) -> trames_shared::io::Result<trames_linux::HostState> {
                 self.checks += 1;
                 if self.pause && self.checks == 2 {
                     self.paused = true;
@@ -1639,11 +1663,11 @@ mod tests {
                     self.checks >= 12 && completed || Instant::now() >= self.deadline,
                 ))
             }
-            fn stdin_ready(&mut self) -> std::io::Result<bool> {
+            fn stdin_ready(&mut self) -> trames_shared::io::Result<bool> {
                 Ok(false)
             }
 
-            fn write(&mut self, _: OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
+            fn write(&mut self, _: OutputFd, bytes: &[u8]) -> trames_shared::io::Result<usize> {
                 Ok(bytes.len())
             }
         }

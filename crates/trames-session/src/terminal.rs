@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Host transport for the original embedding PTY. No guest syscall executes here.
 use alloc::sync::Arc;
-use std::io;
 use trames_linux::{GuestOutput, HostMemoryInfo, HostSpawn, OutputFd, TerminalEvent};
+use trames_shared::io;
+use trames_shared::prelude::*;
 pub use trames_vfs::terminal::Terminal;
 use trames_vfs::{terminal::ConsoleOutput, Errno, Pty, Vfs};
 

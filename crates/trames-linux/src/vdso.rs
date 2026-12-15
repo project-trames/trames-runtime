@@ -4,6 +4,7 @@
 use core::marker::PhantomData;
 use trames_execution::{Aarch64Abi, GuestAbi, X86_64Abi};
 use trames_memory::{Memory, MemoryError, Permissions, PAGE_SIZE};
+use trames_shared::prelude::*;
 #[path = "vdso/code.rs"]
 mod code;
 mod live;

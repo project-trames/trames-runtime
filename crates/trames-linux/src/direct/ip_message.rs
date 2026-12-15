@@ -636,7 +636,9 @@ mod tests {
         struct HostTarget(Arc<trames_vfs::HostEvents>);
         impl IoWake for HostTarget {
             fn wake_io(&self, _: &Arc<IoSignal>) {}
-            fn host_events(&self) -> std::io::Result<Option<Arc<trames_vfs::HostEvents>>> {
+            fn host_events(
+                &self,
+            ) -> trames_shared::io::Result<Option<Arc<trames_vfs::HostEvents>>> {
                 Ok(Some(self.0.clone()))
             }
         }
@@ -910,7 +912,7 @@ mod tests {
         peer.set_nonblocking(true).unwrap();
         assert_eq!(
             peer.recv(&mut bytes).unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
+            trames_shared::io::ErrorKind::WouldBlock
         );
     }
     #[test]

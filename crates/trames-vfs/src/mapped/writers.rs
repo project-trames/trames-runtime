@@ -3,6 +3,8 @@
 use super::super::{mounts::MountIdentity, NodeRef, SharedOpenDescription};
 use alloc::sync::Arc;
 use core::{sync::atomic::AtomicUsize, sync::atomic::Ordering};
+#[cfg(test)]
+use trames_shared::prelude::*;
 
 #[derive(Default)]
 pub(crate) struct Writers(AtomicUsize);

@@ -545,7 +545,7 @@ mod tests {
             offset: usize,
             _: usize,
             _: SharedFileAccess,
-        ) -> std::io::Result<Box<dyn SharedFileCharge>> {
+        ) -> trames_shared::io::Result<Box<dyn SharedFileCharge>> {
             if offset >= PAGE_SIZE as usize + 2 && !self.wait.ready() {
                 return Err(trames_shared::ResourcePending::io_error(self.wait.clone()));
             }

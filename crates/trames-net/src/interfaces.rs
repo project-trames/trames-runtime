@@ -6,6 +6,8 @@ use crate::NetworkInfo;
 use core::net::{Ipv4Addr, Ipv6Addr};
 #[cfg(unix)]
 use nix::libc;
+#[cfg(unix)]
+use trames_shared::prelude::*;
 
 #[cfg(unix)]
 use core::ffi::CStr;

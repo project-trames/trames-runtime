@@ -253,7 +253,7 @@ fn resource_faults_keep_all_ancestor_notifications_and_a_live_deadline() {
         &ResourcePending::from_io(&error).unwrap(),
         &original
     ));
-    assert!(ResourcePending::from_io(&std::io::Error::from_raw_os_error(11)).is_none());
+    assert!(ResourcePending::from_io(&trames_shared::io::Error::from_raw_os_error(11)).is_none());
 }
 
 #[test]

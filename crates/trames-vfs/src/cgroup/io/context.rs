@@ -4,7 +4,7 @@ use super::{Group, Permit};
 use crate::SharedCell;
 use alloc::{rc::Rc, sync::Arc};
 use core::{cell::RefCell, marker::PhantomData};
-use std::io;
+use trames_shared::io;
 use trames_shared::time::Instant;
 
 #[derive(Default)]
@@ -32,7 +32,7 @@ impl Binding {
         }
     }
 }
-thread_local! { static CURRENT: RefCell<Option<Binding>> = const { RefCell::new(None) }; }
+std::thread_local! { static CURRENT: RefCell<Option<Binding>> = const { RefCell::new(None) }; }
 
 #[derive(Clone, Default)]
 pub(crate) struct Context(Option<Arc<Group>>);

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Identical comm ABI for source/solo; commit only after the input is imported.
 use trames_memory::{CopiedOutput, CpuMemory};
+#[cfg(test)]
+use trames_shared::prelude::*;
 use trames_vfs::{Errno, TaskName};
 
 pub fn task_name_call(

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Entry-scoped hardware operands and signal-safe native-code fixups.
+use trames_shared::prelude::*;
 /// Entry-scoped protected VA for variable-length native instructions. Allocation
 /// uses the MMU's existing bounded VA budget, with no executable permissions.
 /// This owner is thread-local and cannot retain guest aliases across CPU entries.
@@ -8,10 +9,10 @@ pub struct NativeOperand {
     _thread: PhantomData<Rc<()>>,
 }
 impl NativeOperand {
-    pub fn new(length: usize) -> std::io::Result<Self> {
+    pub fn new(length: usize) -> trames_shared::io::Result<Self> {
         Ok(Self {
             mapping: crate::mmu::host::NativeRange::new(length)
-                .ok_or_else(|| std::io::Error::other("native operand VA capacity"))?,
+                .ok_or_else(|| trames_shared::io::Error::other("native operand VA capacity"))?,
             _thread: PhantomData,
         })
     }
@@ -185,7 +186,7 @@ impl NativeCodeFixups {
     /// must preserve Rust stack/destructor boundaries and precise guest state.
     /// No thread may execute those instructions after this token is dropped;
     /// retain this token until all native entries return, then drop before munmap.
-    pub unsafe fn register(pairs: &[(usize, usize)]) -> std::io::Result<Self> {
+    pub unsafe fn register(pairs: &[(usize, usize)]) -> trames_shared::io::Result<Self> {
         unsafe { Self::register_impl(pairs, 0) }
     }
     /// Preserve the data-abort address in a declared AArch64 caller-saved
@@ -197,9 +198,9 @@ impl NativeCodeFixups {
     pub unsafe fn register_with_address(
         pairs: &[(usize, usize)],
         register: u8,
-    ) -> std::io::Result<Self> {
+    ) -> trames_shared::io::Result<Self> {
         if !cfg!(target_arch = "aarch64") || register > 17 {
-            return Err(std::io::Error::other(
+            return Err(trames_shared::io::Error::other(
                 "invalid native fault-address register",
             ));
         }
@@ -215,9 +216,9 @@ impl NativeCodeFixups {
         pairs: &[(usize, usize)],
         address: u8,
         access: u8,
-    ) -> std::io::Result<Self> {
+    ) -> trames_shared::io::Result<Self> {
         if !cfg!(target_arch = "aarch64") || address > 17 || access > 17 || address == access {
-            return Err(std::io::Error::other(
+            return Err(trames_shared::io::Error::other(
                 "invalid native memory-fault registers",
             ));
         }
@@ -228,17 +229,20 @@ impl NativeCodeFixups {
             )
         }
     }
-    unsafe fn register_impl(pairs: &[(usize, usize)], registers: usize) -> std::io::Result<Self> {
+    unsafe fn register_impl(
+        pairs: &[(usize, usize)],
+        registers: usize,
+    ) -> trames_shared::io::Result<Self> {
         let mut token = Self {
             slots: Vec::with_capacity(pairs.len()),
             _thread: PhantomData,
         };
         for &(pc, recovery) in pairs {
             if pc <= 1 || recovery == 0 {
-                return Err(std::io::Error::other("invalid native fault site"));
+                return Err(trames_shared::io::Error::other("invalid native fault site"));
             }
             let Some(slot) = claim(&SITES, &MAX_PROBE, pc) else {
-                return Err(std::io::Error::other("native fault table full"));
+                return Err(trames_shared::io::Error::other("native fault table full"));
             };
             SITES[slot].recovery.store(recovery, Ordering::Relaxed);
             SITES[slot]

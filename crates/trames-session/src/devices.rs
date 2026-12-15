@@ -31,7 +31,7 @@ impl trames_audio::Notification for AudioNotification {
     fn register(
         &self,
         source: alloc::sync::Weak<dyn trames_shared::ReadinessDriver>,
-    ) -> std::io::Result<()> {
+    ) -> trames_shared::io::Result<()> {
         self.0.attach_source(source);
         Ok(())
     }

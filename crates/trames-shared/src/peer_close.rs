@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Close-only monitoring without consuming a suspended protocol's bytes/FDs.
+use crate::io;
 #[cfg(target_vendor = "apple")]
 use core::{sync::atomic::AtomicBool, sync::atomic::Ordering};
-use std::{io, os::fd::AsRawFd, os::unix::net::UnixStream};
+use std::{os::fd::AsRawFd, os::unix::net::UnixStream};
 #[cfg(target_vendor = "apple")]
 use std::{os::fd::FromRawFd, os::fd::OwnedFd, sync::OnceLock};
 

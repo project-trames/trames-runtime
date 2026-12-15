@@ -106,7 +106,7 @@ pub(super) fn host_read(socket: &TcpStream, data: &mut [u8], flags: u32) -> Resu
             )
         };
         return if n < 0 {
-            Err(from_io(std::io::Error::last_os_error()))
+            Err(from_io(trames_shared::io::Error::last_os_error()))
         } else {
             Ok(n as usize)
         };

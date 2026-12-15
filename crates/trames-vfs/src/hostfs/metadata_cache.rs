@@ -2,7 +2,7 @@
 //! At most sixteen original metadata descriptors per existing worker. Weak
 //! identities retain no guest node. Hits lend the FD locally without Arc RMWs.
 use super::*;
-thread_local! {
+std::thread_local! {
     static CACHE:RefCell<Vec<(alloc::sync::Weak<HostFile>,Arc<OpenFile>)>>=const{RefCell::new(Vec::new())};
 }
 pub(super) fn with<T>(

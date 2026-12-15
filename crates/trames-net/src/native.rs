@@ -5,6 +5,7 @@ use crate::direct_dns;
 use crate::shared_state::{Cell, State as SharedState};
 #[cfg(unix)]
 use nix::libc;
+use trames_shared::prelude::*;
 #[cfg(windows)]
 mod host_windows;
 #[cfg(windows)]
@@ -56,7 +57,8 @@ use nix::{
     poll::{poll, PollFd, PollFlags, PollTimeout},
 };
 use socket2::{Domain, Protocol, SockAddr, SockRef, Socket as RawNativeSocket, TcpKeepalive, Type};
-use std::{io, net::Shutdown, net::TcpStream, net::UdpSocket};
+use std::{net::Shutdown, net::TcpStream, net::UdpSocket};
+use trames_shared::io;
 use trames_shared::time::Instant;
 
 pub const MAX_SOCKETS: usize = 64;
@@ -516,7 +518,7 @@ pub struct Received {
     pub truncated: bool,
 }
 impl Socket {
-    pub(crate) fn wait_event_fd(&self) -> std::io::Result<trames_platform::fd::OwnedFd> {
+    pub(crate) fn wait_event_fd(&self) -> trames_shared::io::Result<trames_platform::fd::OwnedFd> {
         self.native.poll_event_fd()
     }
     pub fn poll_epoch(&self) -> Option<[u64; 2]> {
@@ -754,7 +756,7 @@ impl Socket {
             #[cfg(not(target_vendor = "apple"))]
             let result = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut bytes) };
             if result == -1 {
-                return Err(from_io(std::io::Error::last_os_error()));
+                return Err(from_io(trames_shared::io::Error::last_os_error()));
             }
             Ok(bytes.max(0) as usize)
         }
@@ -780,7 +782,7 @@ impl Socket {
         // The kernel writes one integer while this endpoint owns the host FD.
         if unsafe { libc::ioctl(self.native.as_fd().as_raw_fd(), libc::FIONREAD, &mut bytes) } == -1
         {
-            return Err(from_io(std::io::Error::last_os_error()));
+            return Err(from_io(trames_shared::io::Error::last_os_error()));
         }
         Ok(bytes.max(0) as usize)
     }

@@ -2,6 +2,7 @@
 //! Guest entropy uses the host CSPRNG on the calling executor. No guest entropy
 //! pool, task state, coordinator transaction or additional memory fence exists.
 use trames_memory::{Access, CpuMemory};
+use trames_shared::prelude::*;
 use trames_vfs::Errno;
 
 pub fn getrandom(a: [u64; 6], memory: &mut impl CpuMemory) -> Result<u64, Errno> {

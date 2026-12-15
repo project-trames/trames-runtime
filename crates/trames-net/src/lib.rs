@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Checked sockets with native and isolated userspace packet-stack backends.
+#![no_std]
 extern crate alloc;
+// Hosted adapters still depend on std explicitly. No implicit std prelude.
+extern crate std;
+use trames_shared::prelude::*;
 mod conntrack;
 mod direct_dns;
 mod dns;
@@ -33,7 +37,7 @@ mod test_wait {
         assert!(
             result >= 0,
             "native wait failed: {}",
-            std::io::Error::last_os_error()
+            trames_shared::io::Error::last_os_error()
         );
         result
     }
@@ -613,7 +617,7 @@ impl WaitSource {
             Self::Link(_) => (),
         }
     }
-    fn fd(&self) -> std::io::Result<trames_platform::fd::OwnedFd> {
+    fn fd(&self) -> trames_shared::io::Result<trames_platform::fd::OwnedFd> {
         match self {
             Self::Native(s) => s.wait_event_fd(),
             Self::Link(s) => {
@@ -631,7 +635,7 @@ impl WaitSource {
             }
         }
     }
-    pub fn open(&self) -> std::io::Result<trames_shared::HostFd> {
+    pub fn open(&self) -> trames_shared::io::Result<trames_shared::HostFd> {
         let keep: Arc<dyn core::any::Any + Send + Sync> = match self {
             Self::Native(s) => Arc::new(Arc::downgrade(s)),
             Self::Link(s) => s.clone(),
@@ -911,7 +915,7 @@ impl Socket {
     }
     pub fn wait_sources(
         &self,
-    ) -> std::io::Result<(Vec<trames_platform::fd::OwnedFd>, Option<Duration>)> {
+    ) -> trames_shared::io::Result<(Vec<trames_platform::fd::OwnedFd>, Option<Duration>)> {
         let (sources, delay) = self.wait_interests();
         let fds = sources
             .into_iter()
@@ -919,7 +923,7 @@ impl Socket {
                 source.drain();
                 source.fd()
             })
-            .collect::<std::io::Result<Vec<_>>>()?;
+            .collect::<trames_shared::io::Result<Vec<_>>>()?;
         Ok((fds, delay))
     }
     /// Timer of the original packet stack without duplicating native FDs.
@@ -1574,7 +1578,7 @@ pub fn wait_with_fds(
         .iter()
         .flat_map(|link| link.sources())
         .map(|source| WaitSource::Wire(source).fd())
-        .collect::<std::io::Result<Vec<_>>>()
+        .collect::<trames_shared::io::Result<Vec<_>>>()
         .map_err(|_| NetError(5))?;
     #[cfg(windows)]
     fds.extend(link_fds.iter().map(AsFd::as_fd));

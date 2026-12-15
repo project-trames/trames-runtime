@@ -91,7 +91,9 @@ impl UringSnapshot {
     }
 }
 impl PollWait {
-    pub(crate) fn direct_wait_interests(&self) -> std::io::Result<Vec<(trames_vfs::HostFd, bool)>> {
+    pub(crate) fn direct_wait_interests(
+        &self,
+    ) -> trames_shared::io::Result<Vec<(trames_vfs::HostFd, bool)>> {
         self.sources.direct_wait_interests()
     }
     pub(crate) fn external(&self) -> bool {
@@ -101,7 +103,7 @@ impl PollWait {
         &mut self,
         signal: &Arc<IoSignal>,
         memory: &mut impl CpuMemory,
-    ) -> std::io::Result<bool> {
+    ) -> trames_shared::io::Result<bool> {
         self.deadline = None;
         // Retain a deadline that becomes due during the original body pump.
         let before = self

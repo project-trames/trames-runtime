@@ -1346,7 +1346,7 @@ fn dxg_cpu_wait_parks_on_original_native_event_without_repeating_effect_after_fd
         fn ready(&self) -> Result<bool, u32> {
             Ok(self.0.ready.load(Relaxed))
         }
-        fn descriptor(&self) -> std::io::Result<trames_platform::fd::OwnedFd> {
+        fn descriptor(&self) -> trames_shared::io::Result<trames_platform::fd::OwnedFd> {
             self.0.event.as_fd().try_clone_to_owned()
         }
     }

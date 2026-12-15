@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One admitted native metadata write, including short writes and true errors.
 use crate::cgroup::IoPermit;
-use std::io::{self, Write};
+use std::io::Write;
+use trames_shared::io;
+#[cfg(test)]
+use trames_shared::prelude::*;
 
 /// The original full metadata record is one virtual-device request. Native
 /// short writes continue within its admitted bytes, without another resource

@@ -4,6 +4,7 @@ use crate::{NetError, Result};
 use alloc::{collections::BTreeMap, sync::Arc};
 use core::{sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed, time::Duration};
 use parking_lot::RwLock;
+use trames_shared::prelude::*;
 use trames_shared::time::Instant;
 /// Linux ingress packet classes used by both AF_PACKET and Netfilter.
 #[derive(Clone, Copy, Default)]

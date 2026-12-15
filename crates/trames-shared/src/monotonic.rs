@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Linux monotonic time stops while the embedding suspends the whole guest.
+use crate::prelude::*;
 use crate::time::Instant;
 use crate::{IoSignal, IoSubscription, Readiness};
 use alloc::{sync::Arc, sync::Weak};

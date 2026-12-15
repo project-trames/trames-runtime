@@ -2,6 +2,7 @@
 //! Optional diagnostics travel with the original accepted syscall. Recording a
 //! completion never writes host output; queue/resource locks can only record.
 use crate::profile::Cpu;
+use trames_shared::prelude::*;
 
 #[derive(Default)]
 pub(crate) struct Trace(Option<Box<State>>);

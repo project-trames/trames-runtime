@@ -2,6 +2,7 @@
 //! Bind the common blocked queue to the original job and host clock.
 use super::{Cpu, Job};
 use trames_kernel::parked::{Interest, Wait};
+use trames_shared::prelude::*;
 
 pub(super) type Parked<C> = trames_kernel::parked::Parked<Box<Job<C>>>;
 

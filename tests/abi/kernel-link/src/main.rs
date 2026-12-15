@@ -195,6 +195,7 @@ fn transaction() -> Result<(), u32> {
     late_registration()?;
     restart_wait()?;
     perf_import()?;
+    resource_wait()?;
     periodic_event()?;
     signals()?;
     signal_wait_copy()?;
@@ -633,6 +634,41 @@ fn signals() -> Result<(), u32> {
 #[unsafe(no_mangle)]
 pub fn trames_guest_clock(wall: bool) -> core::time::Duration {
     core::time::Duration::from_nanos(black_box(if wall { 137 } else { 31 }))
+}
+
+fn resource_wait() -> Result<(), u32> {
+    use trames_kernel::{
+        io, time::Instant, IoSignal, IoSubscription, ResourcePending, ResourceWait,
+    };
+    struct Deadline(Instant);
+    impl ResourceWait for Deadline {
+        fn ready(&self) -> bool {
+            Instant::now() >= self.0
+        }
+        fn subscribe(&self, _: &Arc<IoSignal>) -> Vec<IoSubscription> {
+            Vec::new()
+        }
+        fn deadline(&self) -> Option<Instant> {
+            Some(self.0)
+        }
+    }
+    let raw = ResourcePending::add_progress(io::Error::from_raw_os_error(black_box(11)), 8);
+    if raw.kind() != io::ErrorKind::WouldBlock || ResourcePending::detail(&raw).is_some() {
+        return Err(21);
+    }
+    let deadline = Instant::now() + core::time::Duration::from_nanos(7);
+    let wait: Arc<dyn ResourceWait> = Arc::new(Deadline(deadline));
+    let pending = ResourcePending::add_progress(ResourcePending::io_error(wait.clone()), 8);
+    let pending = ResourcePending::add_progress(pending, black_box(usize::MAX));
+    let detail = ResourcePending::detail(&pending).ok_or(22u32)?;
+    if !Arc::ptr_eq(&detail.wait, &wait)
+        || detail.wait.ready()
+        || detail.wait.deadline() != Some(deadline)
+        || detail.progress != usize::MAX
+    {
+        return Err(23);
+    }
+    Ok(())
 }
 
 fn periodic_event() -> Result<(), u32> {

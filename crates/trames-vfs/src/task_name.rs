@@ -2,6 +2,7 @@
 //! Original per-thread comm bytes. Only actual updates/observers synchronize.
 use alloc::sync::Arc;
 use std::sync::Mutex;
+use trames_shared::prelude::*;
 
 #[derive(Clone, Debug, Default)]
 pub struct TaskName(Arc<Mutex<[u8; 16]>>);

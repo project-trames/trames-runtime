@@ -528,7 +528,7 @@ mod tests {
             fn poll_host(
                 &mut self,
                 _: &trames_vfs::Vfs,
-            ) -> std::io::Result<trames_linux::HostState> {
+            ) -> trames_shared::io::Result<trames_linux::HostState> {
                 if self.work.is_some() {
                     match self.ready.read(1) {
                         Err(trames_vfs::Errno(11)) => {
@@ -552,11 +552,14 @@ mod tests {
                 ))
             }
 
-            fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> std::io::Result<()> {
+            fn host_interest(
+                &mut self,
+                wait: &mut trames_linux::HostWait,
+            ) -> trames_shared::io::Result<()> {
                 wait.until(trames_shared::time::Instant::now() + Duration::from_millis(1));
                 Ok(())
             }
-            fn write(&mut self, _: OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
+            fn write(&mut self, _: OutputFd, bytes: &[u8]) -> trames_shared::io::Result<usize> {
                 Ok(bytes.len())
             }
         }

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Statically selected ELF64 loading; the guest interpreter performs dynamic relocation.
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 extern crate alloc;
 use alloc::vec::Vec;
+#[cfg(test)]
+use alloc::{string::String, vec};
 use core::fmt;
 mod load;
 use core::marker::PhantomData;

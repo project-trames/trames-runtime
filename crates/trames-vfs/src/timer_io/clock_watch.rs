@@ -3,6 +3,8 @@
 use crate::{Errno, Result};
 #[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+#[cfg(all(test, target_vendor = "apple"))]
+use trames_shared::prelude::*;
 pub(super) struct ClockWatch {
     #[cfg(unix)]
     fd: OwnedFd,
@@ -133,8 +135,8 @@ impl ClockWatch {
                 if n == 0 {
                     break;
                 }
-                let e = std::io::Error::last_os_error();
-                if e.kind() == std::io::ErrorKind::Interrupted {
+                let e = trames_shared::io::Error::last_os_error();
+                if e.kind() == trames_shared::io::ErrorKind::Interrupted {
                     continue;
                 }
                 #[cfg(any(target_os = "linux", target_os = "android"))]

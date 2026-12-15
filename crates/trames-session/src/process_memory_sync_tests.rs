@@ -128,9 +128,11 @@ fn guest_msync_shared_aliases_private_and_unrelated_mms_complete_on_source() {
                 true
             )
             .unwrap());
-        eprintln!(
+        std::eprintln!(
             "msync CPUs={cpus} slots={slots} filter={filtered} cohorts={} returned={:?} scopes={}",
-            k.parallel_rounds, k.cohort_return_syscalls, k.vm_checkpoint_groups
+            k.parallel_rounds,
+            k.cohort_return_syscalls,
+            k.vm_checkpoint_groups
         );
         for pid in [1, 2, 3] {
             let p = k.processes.get_mut(&pid).unwrap();

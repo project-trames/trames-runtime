@@ -2,6 +2,7 @@
 //! Shared UTS ABI, used by owner syscalls and executing workers alike.
 use crate::Linux;
 use trames_memory::{Access, CpuMemory};
+use trames_shared::prelude::*;
 use trames_vfs::{Errno, UtsAccess};
 
 pub fn uts_call(

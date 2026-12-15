@@ -419,11 +419,11 @@ mod tests {
     }
     #[test]
     fn layout_receipt() {
-        println!(
+        std::println!(
             "memory_p4_page_header bytes={} lazy_versions=true",
             core::mem::size_of::<page::MutablePage>()
         );
-        println!(
+        std::println!(
             "frame_offsets bytes={} charge={} base={} root={} permissions={} private={} error={} write_error={}",
             core::mem::offset_of!(Frame, bytes),
             core::mem::offset_of!(Frame, charge),
@@ -434,8 +434,8 @@ mod tests {
             core::mem::offset_of!(Frame, error),
             core::mem::offset_of!(Frame, write_error)
         );
-        println!("memory_p3_flags slots=2048 reuse=true exports=true");
-        println!(
+        std::println!("memory_p3_flags slots=2048 reuse=true exports=true");
+        std::println!(
             "memory_p3_layout View={} Frame={} Table={} Snapshot={} Anonymous={} Store={}",
             core::mem::size_of::<View>(),
             core::mem::size_of::<Frame>(),

@@ -2,6 +2,8 @@
 //! VM observations, thread placement and non-discard advice share the source/solo ABI.
 use crate::{Linux, TaskMemoryPolicy};
 use trames_memory::{Access, CpuMemory, PAGE_SIZE};
+#[cfg(test)]
+use trames_shared::prelude::*;
 use trames_vfs::Errno;
 
 /// AArch64 accepts a top-byte tag when a syscall operates on an existing

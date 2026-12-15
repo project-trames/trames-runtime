@@ -253,11 +253,11 @@ impl HostEdit {
                 offset: u64,
             }
             impl Read for Reader<'_> {
-                fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                fn read(&mut self, out: &mut [u8]) -> trames_shared::io::Result<usize> {
                     let bytes = self
                         .data
                         .read_at(self.offset, out.len())
-                        .map_err(|e| std::io::Error::from_raw_os_error(e.0 as i32))?;
+                        .map_err(|e| trames_shared::io::Error::from_raw_os_error(e.0 as i32))?;
                     out[..bytes.len()].copy_from_slice(&bytes);
                     self.offset += bytes.len() as u64;
                     Ok(bytes.len())
@@ -547,8 +547,8 @@ mod tests {
         drop(admission);
         struct Cancel;
         impl Read for Cancel {
-            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-                Err(std::io::ErrorKind::Interrupted.into())
+            fn read(&mut self, _: &mut [u8]) -> trames_shared::io::Result<usize> {
+                Err(trames_shared::io::ErrorKind::Interrupted.into())
             }
         }
         let edit = v.host_edit(b"/file").unwrap();

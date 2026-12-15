@@ -48,14 +48,21 @@ fn residual_prctl_family_runs_without_join_and_proc_observes_name_before_drain()
         seen: bool,
     }
     impl GuestOutput for Observe {
-        fn write(&mut self, _: trames_linux::OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
+        fn write(
+            &mut self,
+            _: trames_linux::OutputFd,
+            bytes: &[u8],
+        ) -> trames_shared::io::Result<usize> {
             Ok(bytes.len())
         }
 
         fn source_console(&mut self) -> Arc<dyn trames_vfs::ConsoleIo> {
             Arc::new(trames_vfs::CapturedConsole::default())
         }
-        fn poll_host(&mut self, _: &trames_vfs::Vfs) -> std::io::Result<trames_linux::HostState> {
+        fn poll_host(
+            &mut self,
+            _: &trames_vfs::Vfs,
+        ) -> trames_shared::io::Result<trames_linux::HostState> {
             self.seen |= self
                 .task
                 .observe(trames_vfs::ProcRefresh::Metadata, None)
@@ -134,7 +141,7 @@ fn residual_prctl_family_runs_without_join_and_proc_observes_name_before_drain()
         k.processes.insert(2, peer);
         assert!(k.parallel_epoch(&mut output, 1_000_000, true).unwrap());
         let root = k.processes.read(&1);
-        eprintln!(
+        std::eprintln!(
             "prctl CPUs={cpus} slots={slots} filtered={filtered} marker={:?} cohorts={} returned={:?} live_name={}",
             root.memory.read_array::<4>(0x2800).unwrap(),
             k.parallel_rounds,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Enumerate immediate children without walking every descendant in a flat map.
 use alloc::collections::{btree_map::Range, BTreeMap};
+use trames_shared::prelude::*;
 
 /// Serialize parent mtime/ctime with explicit metadata changes. Acquire before
 /// taking the filesystem write guard, and never hold an inode data borrow

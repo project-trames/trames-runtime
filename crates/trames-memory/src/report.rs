@@ -524,7 +524,7 @@ mod tests {
             memory.memory_report();
         }
         let elapsed = start.elapsed();
-        eprintln!("20k fragmented munmap + report: {elapsed:?}");
+        std::eprintln!("20k fragmented munmap + report: {elapsed:?}");
         assert_eq!(report.virtual_bytes(), 0);
         assert!(memory.regions().is_empty());
         assert!(
@@ -553,7 +553,7 @@ mod tests {
             memory.unmap(0x20000000, PAGE_SIZE).unwrap();
             memory.memory_report();
         }
-        println!(
+        std::println!(
             "layout publication: 400 edits, {pages} page descriptors, {} us",
             began.elapsed().as_micros()
         );

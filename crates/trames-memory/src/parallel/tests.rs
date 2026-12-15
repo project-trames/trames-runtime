@@ -136,7 +136,7 @@ fn hardware_metadata_contention_probe() {
     let sum: u64 = workers.into_iter().map(|w| w.join().unwrap()).sum();
     assert_eq!(sum, cpus as u64 * rounds * 2);
     assert_eq!(memory.resident_bytes(), 0);
-    println!(
+    std::println!(
         "metadata_probe cpus={cpus} rounds={rounds} elapsed_us={} checksum={sum}",
         began.elapsed().as_micros()
     );

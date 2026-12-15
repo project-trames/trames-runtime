@@ -11,12 +11,12 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 pub trait IoWake: Send + Sync {
     #[cfg(feature = "hosted")]
-    fn register_protocol(&self, _protocol: Arc<dyn crate::HostProtocol>) -> std::io::Result<()> {
+    fn register_protocol(&self, _protocol: Arc<dyn crate::HostProtocol>) -> crate::io::Result<()> {
         Ok(())
     }
     fn wake_io(&self, signal: &Arc<IoSignal>);
     #[cfg(feature = "hosted")]
-    fn host_events(&self) -> std::io::Result<Option<Arc<crate::HostEvents>>> {
+    fn host_events(&self) -> crate::io::Result<Option<Arc<crate::HostEvents>>> {
         Ok(None)
     }
 }
@@ -34,7 +34,7 @@ struct ExclusiveWake {
 impl IoSignal {
     /// A missing embedding capability differs from a failed native backend.
     #[cfg(feature = "hosted")]
-    pub fn host_events(&self) -> std::io::Result<Option<Arc<crate::HostEvents>>> {
+    pub fn host_events(&self) -> crate::io::Result<Option<Arc<crate::HostEvents>>> {
         self.target
             .upgrade()
             .map_or(Ok(None), |target| target.host_events())
@@ -42,9 +42,9 @@ impl IoSignal {
     #[cfg(feature = "hosted")]
     pub fn subscribe_host(
         self: &Arc<Self>,
-        fd: impl FnOnce() -> std::io::Result<crate::HostFd>,
+        fd: impl FnOnce() -> crate::io::Result<crate::HostFd>,
         write: bool,
-    ) -> std::io::Result<Option<crate::HostSubscription>> {
+    ) -> crate::io::Result<Option<crate::HostSubscription>> {
         self.host_events()?
             .map(|events| events.subscribe(fd()?, write, self))
             .transpose()

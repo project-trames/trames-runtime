@@ -15,7 +15,7 @@ impl Unlock {
     pub fn new(file: Arc<OpenFile>) -> Result<Self> {
         let queue = unsafe { libc::kqueue() };
         if queue < 0 {
-            return Err(errno(std::io::Error::last_os_error()));
+            return Err(errno(trames_shared::io::Error::last_os_error()));
         }
         let queue = unsafe { OwnedFd::from_raw_fd(queue) };
         let event = libc::kevent {
@@ -103,7 +103,8 @@ impl Flock {
         if result != 0
             && requested & 4 == 0
             && kind != 8
-            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
+            && trames_shared::io::Error::last_os_error().kind()
+                == trames_shared::io::ErrorKind::WouldBlock
         {
             if self.wait.get().is_none() {
                 let wait = Unlock::new(self.file.clone())?;
@@ -112,7 +113,10 @@ impl Flock {
             // Register native unlock interest before the deciding retry.
             result = unsafe { libc::flock(self.file.file.as_raw_fd(), operation | libc::LOCK_NB) };
         }
-        if result != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock {
+        if result != 0
+            && trames_shared::io::Error::last_os_error().kind()
+                == trames_shared::io::ErrorKind::WouldBlock
+        {
             return Err(Errno(11));
         }
         status(result)

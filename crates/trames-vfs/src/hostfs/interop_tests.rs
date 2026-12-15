@@ -2,6 +2,7 @@
 use super::{tests::Fixture, *};
 use core::time::Duration;
 use std::os::fd::AsFd;
+use trames_shared::prelude::*;
 use trames_shared::time::Instant;
 
 fn events(v: &mut Vfs, fd: u32) -> Vec<(i32, u32, u32, Vec<u8>)> {
@@ -116,7 +117,7 @@ fn native_watch_rearms_on_worker_poller_and_mask_updates_release_interests() {
     struct Wake(Arc<HostEvents>);
     impl IoWake for Wake {
         fn wake_io(&self, _: &Arc<IoSignal>) {}
-        fn host_events(&self) -> std::io::Result<Option<Arc<HostEvents>>> {
+        fn host_events(&self) -> trames_shared::io::Result<Option<Arc<HostEvents>>> {
             Ok(Some(self.0.clone()))
         }
     }
@@ -160,7 +161,7 @@ fn first_native_watch_updates_already_subscribed_reads_and_epoll() {
     struct Wake(Arc<HostEvents>);
     impl IoWake for Wake {
         fn wake_io(&self, _: &Arc<IoSignal>) {}
-        fn host_events(&self) -> std::io::Result<Option<Arc<HostEvents>>> {
+        fn host_events(&self) -> trames_shared::io::Result<Option<Arc<HostEvents>>> {
             Ok(Some(self.0.clone()))
         }
     }

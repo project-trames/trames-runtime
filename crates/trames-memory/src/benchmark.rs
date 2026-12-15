@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Optional manual diagnostics, excluded from production feature defaults.
+use trames_shared::prelude::*;
 #[cfg(target_arch = "aarch64")]
 mod signals {
     use crate::{mmu::benchmark::Windows, NativeCodeFixups};
@@ -88,7 +89,7 @@ mod signals {
             },
             128,
         );
-        println!(
+        std::println!(
             "B5 windows=1024 fixups=4096 site_hit_ns={site_hit:.3} site_miss_ns={site_miss:.3} window_hit_ns={window_hit:.3} window_miss_ns={window_miss:.3} actual_signal_fault_ns={fault:.3}"
         );
         drop(fixups);
@@ -101,5 +102,5 @@ pub fn signal_costs() {
     #[cfg(target_arch = "aarch64")]
     signals::run();
     #[cfg(not(target_arch = "aarch64"))]
-    println!("B5 actual_signal_fault=unsupported_arch");
+    std::println!("B5 actual_signal_fault=unsupported_arch");
 }

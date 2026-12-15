@@ -16,6 +16,7 @@ use alloc::{sync::Arc, sync::Weak};
 use core::{sync::atomic::AtomicBool, sync::atomic::Ordering};
 use std::sync::Mutex;
 use trames_memory::CpuMemory;
+use trames_shared::prelude::*;
 use trames_shared::Readiness;
 use trames_vfs::{Errno, IoSignal, IoSubscription, PidNamespace};
 mod call;
@@ -1123,7 +1124,7 @@ mod tests {
         let samples = samples.lock().unwrap();
         assert_eq!(samples.len(), 256);
         let span = samples.iter().max().unwrap() - samples.iter().min().unwrap();
-        eprintln!("256 retirement callback stack marker span: {span} bytes");
+        std::eprintln!("256 retirement callback stack marker span: {span} bytes");
         assert!(span < 4096, "callback stack grew by {span} bytes");
     }
     #[test]

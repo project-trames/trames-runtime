@@ -194,7 +194,11 @@ fn shared_host_statistics_and_an_accepted_peer_stay_on_their_original_executors(
                 }
             }))
         }
-        fn write(&mut self, _: trames_linux::OutputFd, _: &[u8]) -> std::io::Result<usize> {
+        fn write(
+            &mut self,
+            _: trames_linux::OutputFd,
+            _: &[u8],
+        ) -> trames_shared::io::Result<usize> {
             panic!("console bytes must use their original source provider")
         }
     }
@@ -329,7 +333,7 @@ fn initial_busy_memory_is_admitted_without_host_cpu_execution() {
         fn source_console(&mut self) -> Arc<dyn trames_vfs::ConsoleIo> {
             Arc::new(trames_vfs::CapturedConsole::default())
         }
-        fn poll_host(&mut self, _: &trames_vfs::Vfs) -> std::io::Result<HostState> {
+        fn poll_host(&mut self, _: &trames_vfs::Vfs) -> trames_shared::io::Result<HostState> {
             self.polls += 1;
             if self.polls == 2 {
                 drop(self.release.take().unwrap());
@@ -340,11 +344,18 @@ fn initial_busy_memory_is_admitted_without_host_cpu_execution() {
             );
             Ok(HostState::Running)
         }
-        fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> std::io::Result<()> {
+        fn host_interest(
+            &mut self,
+            wait: &mut trames_linux::HostWait,
+        ) -> trames_shared::io::Result<()> {
             wait.until(trames_shared::time::Instant::now() + Duration::from_millis(1));
             Ok(())
         }
-        fn write(&mut self, _: trames_linux::OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
+        fn write(
+            &mut self,
+            _: trames_linux::OutputFd,
+            bytes: &[u8],
+        ) -> trames_shared::io::Result<usize> {
             Ok(bytes.len())
         }
     }
@@ -392,14 +403,24 @@ fn explicit_host_cancel_finishes_on_source_without_a_stopped_host_hook() {
         fn source_console(&mut self) -> Arc<dyn trames_vfs::ConsoleIo> {
             trames_linux::CapturedOutput::default().source_console()
         }
-        fn write(&mut self, _: trames_linux::OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
+        fn write(
+            &mut self,
+            _: trames_linux::OutputFd,
+            bytes: &[u8],
+        ) -> trames_shared::io::Result<usize> {
             Ok(bytes.len())
         }
-        fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> std::io::Result<()> {
+        fn host_interest(
+            &mut self,
+            wait: &mut trames_linux::HostWait,
+        ) -> trames_shared::io::Result<()> {
             wait.until(trames_shared::time::Instant::now() + Duration::from_millis(1));
             Ok(())
         }
-        fn poll_host(&mut self, _: &trames_vfs::Vfs) -> std::io::Result<trames_linux::HostState> {
+        fn poll_host(
+            &mut self,
+            _: &trames_vfs::Vfs,
+        ) -> trames_shared::io::Result<trames_linux::HostState> {
             self.polls += 1;
             self.cancel = self.polls > 1
                 && self
@@ -646,15 +667,22 @@ fn a_live_source_waits_for_its_host_event_without_periodic_task_scans() {
         fn source_console(&mut self) -> Arc<dyn trames_vfs::ConsoleIo> {
             Arc::new(trames_vfs::CapturedConsole::default())
         }
-        fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> std::io::Result<()> {
+        fn host_interest(
+            &mut self,
+            wait: &mut trames_linux::HostWait,
+        ) -> trames_shared::io::Result<()> {
             wait.until(self.deadline);
             Ok(())
         }
-        fn poll_host(&mut self, _: &trames_vfs::Vfs) -> std::io::Result<HostState> {
+        fn poll_host(&mut self, _: &trames_vfs::Vfs) -> trames_shared::io::Result<HostState> {
             self.polls += 1;
             Ok(HostState::from_cancelled(Instant::now() >= self.deadline))
         }
-        fn write(&mut self, _: trames_linux::OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
+        fn write(
+            &mut self,
+            _: trames_linux::OutputFd,
+            bytes: &[u8],
+        ) -> trames_shared::io::Result<usize> {
             Ok(bytes.len())
         }
     }
@@ -709,14 +737,21 @@ fn an_initially_paused_source_resumes_from_the_original_host_notification() {
             }
             paused
         }
-        fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> std::io::Result<()> {
+        fn host_interest(
+            &mut self,
+            wait: &mut trames_linux::HostWait,
+        ) -> trames_shared::io::Result<()> {
             wait.until(self.deadline);
             Ok(())
         }
-        fn poll_host(&mut self, _: &trames_vfs::Vfs) -> std::io::Result<HostState> {
+        fn poll_host(&mut self, _: &trames_vfs::Vfs) -> trames_shared::io::Result<HostState> {
             Ok(HostState::from_cancelled(Instant::now() >= self.deadline))
         }
-        fn write(&mut self, _: trames_linux::OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
+        fn write(
+            &mut self,
+            _: trames_linux::OutputFd,
+            bytes: &[u8],
+        ) -> trames_shared::io::Result<usize> {
             Ok(bytes.len())
         }
     }

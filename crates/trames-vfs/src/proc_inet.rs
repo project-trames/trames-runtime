@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Namespace-owned Internet socket tables for procfs.
 use super::Credentials;
+use trames_shared::prelude::*;
 
 pub(super) fn transport_statistics(
     network: Option<&trames_net::Network>,

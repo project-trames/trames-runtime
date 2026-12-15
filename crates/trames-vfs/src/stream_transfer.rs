@@ -2,7 +2,7 @@
 //! Accepted cross-resource transfers. Pipe reservations protect the original
 //! prefix/capacity without holding a pipe mutex over disk I/O or a parked task.
 use super::*;
-use std::io;
+use trames_shared::io;
 use trames_shared::time::Instant;
 
 pub(super) struct ReadLease {

@@ -114,7 +114,7 @@ fn published_global_metadata_and_registered_uring_complete_in_the_original_cohor
             )
             .unwrap());
         let mut root = k.processes.get_mut(&1).unwrap();
-        eprintln!("published CPUs={cpus} slots={slots} filtered={filtered} marker={:?} cohorts={} returned={:?}", root.memory.read_array::<4>(0x2800).unwrap(), k.parallel_rounds, k.cohort_return_syscalls);
+        std::eprintln!("published CPUs={cpus} slots={slots} filtered={filtered} marker={:?} cohorts={} returned={:?}", root.memory.read_array::<4>(0x2800).unwrap(), k.parallel_rounds, k.cohort_return_syscalls);
         assert_eq!(
             root.memory.read_array::<4>(0x2800).unwrap(),
             1u32.to_le_bytes()

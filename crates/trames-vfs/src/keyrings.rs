@@ -5,11 +5,12 @@ use alloc::sync::Arc;
 pub use keyrings::{KeyOperation, KeyResult};
 use std::{sync::Mutex, sync::MutexGuard};
 use trames_kernel_files::keyrings::{self, Cell, Domain};
+use trames_shared::prelude::*;
 
 // One mutation may unlink the last key while holding several graph
 // guards. Publish bytes immediately, but allow reentrant readiness callbacks
 // only after the outermost guard on this worker has been released.
-thread_local! {
+std::thread_local! {
     static DEPTH: core::cell::Cell<usize> = const {core::cell::Cell::new(0)};
     static PENDING: core::cell::RefCell<Vec<Arc<crate::Readiness>>> = const {core::cell::RefCell::new(Vec::new())};
 }

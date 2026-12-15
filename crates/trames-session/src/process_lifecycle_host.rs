@@ -235,11 +235,14 @@ mod tests {
         fn source_console(&mut self) -> Arc<dyn trames_vfs::ConsoleIo> {
             Arc::new(trames_vfs::CapturedConsole::default())
         }
-        fn write(&mut self, _: OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
+        fn write(&mut self, _: OutputFd, bytes: &[u8]) -> trames_shared::io::Result<usize> {
             Ok(bytes.len())
         }
 
-        fn poll_host(&mut self, _: &trames_vfs::Vfs) -> std::io::Result<trames_linux::HostState> {
+        fn poll_host(
+            &mut self,
+            _: &trames_vfs::Vfs,
+        ) -> trames_shared::io::Result<trames_linux::HostState> {
             Ok(trames_linux::HostState::Running)
         }
 
@@ -331,10 +334,10 @@ mod tests {
             fn source_console(&mut self) -> Arc<dyn trames_vfs::ConsoleIo> {
                 Arc::new(trames_vfs::CapturedConsole::default())
             }
-            fn write(&mut self, _: OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
+            fn write(&mut self, _: OutputFd, bytes: &[u8]) -> trames_shared::io::Result<usize> {
                 Ok(bytes.len())
             }
-            fn poll_host(&mut self, _: &trames_vfs::Vfs) -> std::io::Result<HostState> {
+            fn poll_host(&mut self, _: &trames_vfs::Vfs) -> trames_shared::io::Result<HostState> {
                 assert!(
                     self.task.try_admit().is_some(),
                     "host callbacks must not exclude guest mmap admission"
@@ -363,17 +366,20 @@ mod tests {
             fn source_console(&mut self) -> Arc<dyn trames_vfs::ConsoleIo> {
                 self.output.source_console()
             }
-            fn write(&mut self, fd: OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
+            fn write(&mut self, fd: OutputFd, bytes: &[u8]) -> trames_shared::io::Result<usize> {
                 self.output.write(fd, bytes)
             }
             fn host_spawn(&mut self) -> Option<trames_linux::HostSpawn> {
                 self.output.host_spawn()
             }
-            fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> std::io::Result<()> {
+            fn host_interest(
+                &mut self,
+                wait: &mut trames_linux::HostWait,
+            ) -> trames_shared::io::Result<()> {
                 wait.until(trames_shared::time::Instant::now() + Duration::from_millis(1));
                 Ok(())
             }
-            fn poll_host(&mut self, _: &trames_vfs::Vfs) -> std::io::Result<HostState> {
+            fn poll_host(&mut self, _: &trames_vfs::Vfs) -> trames_shared::io::Result<HostState> {
                 assert!(
                     Instant::now() < self.deadline,
                     "cold source host launch did not complete"

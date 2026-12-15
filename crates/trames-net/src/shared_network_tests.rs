@@ -251,20 +251,20 @@ fn separate_fabrics_transfer_8mib_tcp_and_64_fragmented_udp_records_over_real_wi
         let rx = &rx;
         scope.spawn(move || {
             let accepted = until(listener, || listener.accept()).0;
-            eprintln!("wire server accepted");
+            std::eprintln!("wire server accepted");
             let mut got = Vec::new();
             while got.len() < bytes.len() {
                 got.extend(until(&accepted, || accepted.recv(65536, 0)).data);
             }
             assert_eq!(&got, bytes);
-            eprintln!("wire server received {}", got.len());
+            std::eprintln!("wire server received {}", got.len());
             let mut sent = 0;
             while sent < got.len() {
                 sent += until(&accepted, || {
                     accepted.send(&got[sent..(sent + 65536).min(got.len())], 0, None)
                 });
             }
-            eprintln!("wire server sent {}", sent);
+            std::eprintln!("wire server sent {}", sent);
             for i in 0..64 {
                 let r = until(rx, || rx.recv(60000, 0));
                 assert_eq!(r.data.len(), 60000);
@@ -291,20 +291,20 @@ fn separate_fabrics_transfer_8mib_tcp_and_64_fragmented_udp_records_over_real_wi
                 Err(NetError(11))
             }
         });
-        eprintln!("wire client connected");
+        std::eprintln!("wire client connected");
         let mut sent = 0;
         while sent < payload.len() {
             sent += until(&client, || {
                 client.send(&payload[sent..(sent + 65536).min(payload.len())], 0, None)
             });
         }
-        eprintln!("wire client sent {}", sent);
+        std::eprintln!("wire client sent {}", sent);
         let mut got = Vec::new();
         while got.len() < payload.len() {
             got.extend(until(&client, || client.recv(65536, 0)).data);
         }
         assert_eq!(got, payload);
-        eprintln!("wire client received {}", got.len());
+        std::eprintln!("wire client received {}", got.len());
         let tx = na.socket(2, 2, 0).unwrap();
         for i in 0..64 {
             let bytes = vec![i; 60000];

@@ -1003,7 +1003,7 @@ impl Drop for Filesystem {
             disk.flush_namespace()
         })();
         if let Err(error) = result {
-            eprintln!("trames: private store close failed: {}", error.0);
+            std::eprintln!("trames: private store close failed: {}", error.0);
         }
     }
 }
@@ -1016,7 +1016,7 @@ impl Drop for DiskStore {
             && self.checkpoint.get_mut().unwrap().is_some()
         {
             if let Err(error) = self.flush_namespace() {
-                eprintln!("trames: final store close failed: {}", error.0);
+                std::eprintln!("trames: final store close failed: {}", error.0);
             }
         }
     }

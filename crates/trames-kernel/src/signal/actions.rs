@@ -90,6 +90,7 @@ mod tests {
     use super::*;
     use crate::signal::UNBLOCKABLE;
     use trames_memory::{Memory, Permissions, PAGE_SIZE};
+    use trames_shared::prelude::*;
     fn memory() -> Memory {
         let mut memory = Memory::default();
         memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();

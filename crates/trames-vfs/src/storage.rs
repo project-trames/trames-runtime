@@ -3,7 +3,8 @@
 use super::*;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::{fs, fs::File, fs::OpenOptions, io, io::Read, io::Write, path::Path, path::PathBuf};
+use std::{fs, fs::File, fs::OpenOptions, io::Read, io::Write, path::Path, path::PathBuf};
+use trames_shared::io;
 use trames_shared::{time::SystemTime, time::UNIX_EPOCH};
 mod cap_record;
 mod io_write;
@@ -796,7 +797,7 @@ pub(super) fn sync_backing_range(
         let result =
             unsafe { libc::sync_file_range(file.as_raw_fd(), offset as i64, length as i64, flags) };
         if result < 0 {
-            return Err(host_errno(std::io::Error::last_os_error()));
+            return Err(host_errno(trames_shared::io::Error::last_os_error()));
         }
         Ok(())
     }

@@ -12,6 +12,7 @@ use core::{
 use std::{sync::mpsc, sync::Mutex, thread};
 use trames_engine::DecodeStats;
 use trames_memory::parallel::View;
+use trames_shared::prelude::*;
 use trames_shared::time::Instant;
 
 struct NativeContinuation<F>(F);
@@ -402,7 +403,7 @@ impl<C: Cpu> Pool<C> {
             closed: self.closed.clone(),
         }
     }
-    pub fn ensure(&mut self, index: usize) -> std::io::Result<()> {
+    pub fn ensure(&mut self, index: usize) -> trames_shared::io::Result<()> {
         self.starter().ensure(index)
     }
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -508,15 +509,20 @@ impl<C: Cpu> Pool<C> {
 /// keeps the slot locked so shutdown cannot detach a newly assigned worker.
 pub(super) struct Prepared<'a, C: Cpu>(std::sync::MutexGuard<'a, Option<Worker<C>>>);
 impl<C: Cpu> Prepared<'_, C> {
-    pub fn start(mut self, epoch: Arc<crate::run_queue::Epoch<C>>) -> std::io::Result<()> {
+    pub fn start(
+        mut self,
+        epoch: Arc<crate::run_queue::Epoch<C>>,
+    ) -> trames_shared::io::Result<()> {
         let worker = self.0.as_mut().expect("prepared CPU");
         if worker.control.is_some() {
-            return Err(std::io::Error::other("CPU slot already executing"));
+            return Err(trames_shared::io::Error::other(
+                "CPU slot already executing",
+            ));
         }
         worker
             .send
             .send(Command::Epoch(epoch.clone()))
-            .map_err(|_| std::io::Error::other("CPU worker disconnected"))?;
+            .map_err(|_| trames_shared::io::Error::other("CPU worker disconnected"))?;
         worker.control = Some(epoch.control.clone());
         worker.epoch = Some(epoch);
         Ok(())
@@ -527,13 +533,13 @@ impl<C: Cpu> Starter<C> {
     pub fn capacity(&self) -> usize {
         self.workers.len()
     }
-    pub fn ensure(&self, index: usize) -> std::io::Result<()> {
+    pub fn ensure(&self, index: usize) -> trames_shared::io::Result<()> {
         self.prepare(index).map(drop)
     }
     #[rustfmt::skip]
-    pub fn prepare(&self, index: usize) -> std::io::Result<Prepared<'_, C>> {
+    pub fn prepare(&self, index: usize) -> trames_shared::io::Result<Prepared<'_, C>> {
         let mut slot = self.workers[index].lock().unwrap();
-        if self.closed.load(Ordering::Relaxed) { return Err(std::io::Error::other("CPU pool closed")); }
+        if self.closed.load(Ordering::Relaxed) { return Err(trames_shared::io::Error::other("CPU pool closed")); }
         if slot.is_some() {
             return Ok(Prepared(slot));
         }

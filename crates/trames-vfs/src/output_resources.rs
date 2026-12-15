@@ -8,7 +8,7 @@ use core::marker::PhantomData;
 mod tests;
 
 type Leases = Vec<Box<dyn Send>>;
-thread_local! {
+std::thread_local! {
     static OUTPUT: RefCell<Option<Leases>> = const { RefCell::new(None) };
 }
 /// The existing caller collects only the resources it actually resolves. The

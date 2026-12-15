@@ -793,7 +793,7 @@ impl Memory {
 }
 
 #[cfg(test)]
-thread_local! {
+std::thread_local! {
     static PRUNE_VISITS: Cell<usize> = const { Cell::new(0) };
     static INDEX_VISITS: Cell<usize> = const { Cell::new(0) };
     static PRUNE_SCOPES: Cell<usize> = const { Cell::new(0) };

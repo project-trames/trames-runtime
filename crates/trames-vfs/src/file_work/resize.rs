@@ -119,7 +119,7 @@ mod tests {
             _: usize,
             _: usize,
             _: SharedFileAccess,
-        ) -> std::io::Result<Box<dyn SharedFileCharge>> {
+        ) -> trames_shared::io::Result<Box<dyn SharedFileCharge>> {
             if !self.wait.ready() {
                 return Err(trames_shared::ResourcePending::io_error(self.wait.clone()));
             }

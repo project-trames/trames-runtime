@@ -6,6 +6,7 @@ use crate::{
     NetError, Network,
 };
 use core::net::{IpAddr, Ipv4Addr};
+use trames_shared::prelude::*;
 #[path = "rtnetlink_ethernet.rs"]
 mod ethernet;
 type Result<T> = core::result::Result<T, NetError>;

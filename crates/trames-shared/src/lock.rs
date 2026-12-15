@@ -14,7 +14,7 @@ impl<T> Lock<T> for RefCell<T> {
     }
 }
 
-#[cfg(feature = "std-locks")]
+#[cfg(any(test, feature = "std-locks"))]
 mod hosted {
     extern crate std;
     use super::*;

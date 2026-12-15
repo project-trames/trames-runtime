@@ -2,6 +2,7 @@
 //! An accepted asynchronous page resource, independent of its virtual aliases.
 use alloc::sync::Arc;
 use core::{fmt, sync::atomic::AtomicBool, sync::atomic::Ordering};
+use trames_shared::prelude::*;
 use trames_shared::{IoSignal, IoSubscription, Readiness};
 
 /// Completion belongs to the original page request. All faulting actors may

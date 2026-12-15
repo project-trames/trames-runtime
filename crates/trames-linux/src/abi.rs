@@ -3,6 +3,7 @@
 //! are internal legacy ARM IDs, never guest-visible syscall identities.
 use crate::{Aarch64Abi, Linux, SyscallAbi, SyscallEntry, SyscallReturn, X86_64Abi};
 use trames_memory::{Access, CpuMemory, Memory, UserAbi, UserMemoryAccess};
+use trames_shared::prelude::*;
 use trames_vfs::{Errno, AT_FDCWD};
 mod session;
 pub use session::{SessionCall, SessionSyscallAbi};

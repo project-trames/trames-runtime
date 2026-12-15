@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! nftables network and transport header expressions for guest IP hooks.
 use super::{fields, get, num, reg, u32v, Context, Expr, NetError, Result};
+#[cfg(test)]
+use trames_shared::prelude::*;
 
 #[derive(Clone)]
 pub(super) struct Write {

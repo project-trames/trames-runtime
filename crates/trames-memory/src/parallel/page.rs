@@ -6,6 +6,7 @@ use core::{
     sync::atomic::Ordering,
 };
 use std::sync::OnceLock;
+use trames_shared::prelude::*;
 
 mod staged;
 mod stripes;
@@ -2039,7 +2040,7 @@ mod scalar_layout_tests {
         assert!(held - monitors >= 128);
         assert!(held - gate >= 128);
         assert!(held - storage_end >= 63);
-        println!(
+        std::println!(
             "page_read_layout held={held} monitors={monitors} gate={gate} storage_end={storage_end} test_header={}",
             core::mem::size_of::<MutablePage>()
         );

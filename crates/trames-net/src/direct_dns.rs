@@ -7,6 +7,7 @@ use core::{
     time::Duration,
 };
 use std::sync::Mutex;
+use trames_shared::prelude::*;
 use trames_shared::time::Instant;
 
 pub(crate) const ADDRESS: SocketAddr =
@@ -174,7 +175,7 @@ impl Drop for Admission<'_> {
     }
 }
 impl Endpoint {
-    pub fn new(service: Arc<Service>, stream: bool) -> std::io::Result<Arc<Self>> {
+    pub fn new(service: Arc<Service>, stream: bool) -> trames_shared::io::Result<Arc<Self>> {
         let (ready, notify) = trames_platform::notification()?;
         Ok(Arc::new(Self {
             service,

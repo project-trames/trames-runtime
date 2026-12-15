@@ -96,7 +96,7 @@ fn managed_policy_controls_real_udp_and_route_probe_without_host_changes() {
     let (len, peer) = loop {
         match host.recv_from(&mut data) {
             Ok(v) => break v,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(e) if e.kind() == trames_shared::io::ErrorKind::WouldBlock => {
                 assert!(
                     Instant::now() < deadline,
                     "managed uplink did not deliver payload"
@@ -124,7 +124,9 @@ fn managed_policy_controls_real_udp_and_route_probe_without_host_changes() {
     s.set_option(1, 36, 0x10064).unwrap();
     rule(&n, 9000, 8, 0, 0, 0, Some([10001, 10001]));
     assert_eq!(s.send(b"uid-prohibited", 0, None), Err(NetError(13)));
-    assert!(matches!(host.recv_from(&mut data),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+    assert!(
+        matches!(host.recv_from(&mut data),Err(e) if e.kind()==trames_shared::io::ErrorKind::WouldBlock)
+    );
     let native = Network::new(NetworkMode::Outbound);
     assert!(native.devices().iter().any(|d| d.index == 2));
     assert_eq!(
@@ -448,7 +450,7 @@ fn managed_marked_tcp_delivers_original_stream_and_live_prohibit_blocks_writes()
         wait(&[(s.clone(), 5)], Duration::from_millis(1)).unwrap();
         match host.accept() {
             Ok((p, _)) => break p,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(e) if e.kind() == trames_shared::io::ErrorKind::WouldBlock => {
                 assert!(Instant::now() < deadline)
             }
             Err(e) => panic!("{e}"),
@@ -465,7 +467,7 @@ fn managed_marked_tcp_delivers_original_stream_and_live_prohibit_blocks_writes()
         wait(&[(s.clone(), 5)], Duration::from_millis(1)).unwrap();
         match peer.read(&mut bytes) {
             Ok(n) => break n,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(e) if e.kind() == trames_shared::io::ErrorKind::WouldBlock => {
                 assert!(Instant::now() < deadline)
             }
             Err(e) => panic!("{e}"),

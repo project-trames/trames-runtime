@@ -2,6 +2,7 @@
 //! The interpreter's checked memory contract. Both views use the same CPU engine.
 use crate::{Access, Memory, MemoryError, PAGE_SIZE};
 use core::sync::atomic::Ordering;
+use trames_shared::prelude::*;
 
 /// Cold write capability, retained only while the owning Memory/View is pinned.
 /// CPU caches call begin/end exactly once per installed writable row. Ordinary

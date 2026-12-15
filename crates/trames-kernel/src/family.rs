@@ -10,6 +10,7 @@ use crate::{
 use alloc::{sync::Arc, sync::Weak};
 use core::{sync::atomic::AtomicU64, sync::atomic::AtomicUsize, sync::atomic::Ordering};
 use std::sync::Mutex;
+use trames_shared::prelude::*;
 use trames_vfs::PidNamespace;
 
 use crate::lifecycle::family::{Displaced, Identity, Process};

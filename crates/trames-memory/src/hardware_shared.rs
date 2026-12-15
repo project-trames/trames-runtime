@@ -4,6 +4,7 @@
 use alloc::{sync::Arc, sync::Weak};
 use core::{sync::atomic::AtomicBool, sync::atomic::Ordering};
 use std::sync::Mutex;
+use trames_shared::prelude::*;
 
 /// Retained host resource mapping. Geometry is explicit: an executor may
 /// import complete host granules without moving bytes observed by a presenter.
@@ -184,7 +185,7 @@ impl SharedMapping {
         mut self,
         descriptor: alloc::sync::Arc<trames_platform::fd::OwnedFd>,
         offset: u64,
-    ) -> std::io::Result<Self> {
+    ) -> trames_shared::io::Result<Self> {
         #[cfg(unix)]
         use trames_platform::fd::AsRawFd;
         if self
@@ -194,22 +195,22 @@ impl SharedMapping {
             .values()
             .any(|page| page.strong_count() != 0)
         {
-            return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
+            return Err(trames_shared::io::Error::from_raw_os_error(libc::EBUSY));
         }
         let granule = crate::host_mapping_granule();
         if !self.base.is_multiple_of(granule)
             || !self.length.is_multiple_of(granule)
             || !offset.is_multiple_of(granule as u64)
         {
-            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            return Err(trames_shared::io::Error::from_raw_os_error(libc::EINVAL));
         }
         #[cfg(unix)]
         let length = {
             let mut stat: libc::stat = unsafe { core::mem::zeroed() };
             if unsafe { libc::fstat(descriptor.as_raw_fd(), &mut stat) } != 0 {
-                return Err(std::io::Error::last_os_error());
+                return Err(trames_shared::io::Error::last_os_error());
             }
-            u64::try_from(stat.st_size).map_err(|_| std::io::ErrorKind::InvalidInput)?
+            u64::try_from(stat.st_size).map_err(|_| trames_shared::io::ErrorKind::InvalidInput)?
         };
         #[cfg(windows)]
         let length = trames_platform::file_length(trames_platform::fd::AsFd::as_fd(&descriptor))?;
@@ -217,7 +218,7 @@ impl SharedMapping {
             .checked_add(self.length as u64)
             .is_none_or(|end| end > length)
         {
-            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            return Err(trames_shared::io::Error::from_raw_os_error(libc::EINVAL));
         }
         self.file_alias = Some(FileAlias {
             descriptor: FileDescriptor::Owned(descriptor),
@@ -648,7 +649,7 @@ mod tests {
                 rows.sort_unstable();
                 let publish = rows[32].0;
                 rows.sort_unstable_by_key(|row| row.1);
-                eprintln!(
+                std::eprintln!(
                     "writers={count} packed={mode} publish_ns={publish} publish_and_commit_ns={}",
                     rows[32].1
                 );
@@ -1007,7 +1008,7 @@ mod tests {
                 drop(view);
                 memory.commit_parallel().unwrap();
             }
-            println!(
+            std::println!(
                 "hardware publication legacy={legacy}: 12 CPUs, 512 pages, 128 joins, {} us",
                 began.elapsed().as_micros()
             );

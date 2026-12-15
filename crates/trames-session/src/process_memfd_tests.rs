@@ -110,9 +110,11 @@ fn guest_memfd_creation_sparse_mapping_seals_aliases_and_reuse_stay_on_source() 
                 true
             )
             .unwrap());
-        eprintln!(
+        std::eprintln!(
             "memfd CPUs={cpus} slots={slots} filter={filtered} cohorts={} returned={:?} scopes={}",
-            k.parallel_rounds, k.cohort_return_syscalls, k.vm_checkpoint_groups
+            k.parallel_rounds,
+            k.cohort_return_syscalls,
+            k.vm_checkpoint_groups
         );
         for pid in [1, 2] {
             assert_eq!(

@@ -469,13 +469,13 @@ mod tests {
             offset: usize,
             _: usize,
             _: SharedFileAccess,
-        ) -> std::io::Result<Box<dyn SharedFileCharge>> {
+        ) -> trames_shared::io::Result<Box<dyn SharedFileCharge>> {
             if offset >= self.boundary {
                 if !self.wait.ready() {
                     return Err(trames_shared::ResourcePending::io_error(self.wait.clone()));
                 }
                 if self.fail.load(Ordering::Relaxed) {
-                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                    return Err(trames_shared::io::ErrorKind::PermissionDenied.into());
                 }
             }
             Ok(Box::new(Loan))

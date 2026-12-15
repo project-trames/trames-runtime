@@ -2,11 +2,13 @@
 //! Private framed streams. Real backpressure and stable event readiness, no pump thread.
 use crate::ethernet::Frame;
 use alloc::{collections::BTreeMap, collections::VecDeque, sync::Arc};
-use std::{io, io::IoSlice, io::Read, path::Path, path::PathBuf};
+use std::{io::IoSlice, io::Read, path::Path, path::PathBuf};
 use trames_platform::fd::AsFd;
 #[cfg(unix)]
 use trames_platform::fd::BorrowedFd;
 use trames_platform::local_net::{UnixListener, UnixStream};
+use trames_shared::io;
+use trames_shared::prelude::*;
 #[cfg(any(unix, test))]
 use trames_shared::time::Instant;
 #[cfg(unix)]

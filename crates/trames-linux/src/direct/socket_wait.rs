@@ -845,7 +845,7 @@ impl DirectSyscalls {
         }
         self.retry_socket(pending, memory)
     }
-    fn arm_socket(&self, pending: &mut PendingIo) -> std::io::Result<bool> {
+    fn arm_socket(&self, pending: &mut PendingIo) -> trames_shared::io::Result<bool> {
         let call = pending.retained_socket.as_ref().unwrap();
         if let Control::Unix {
             socket, connection, ..
@@ -1052,7 +1052,7 @@ mod tests {
     struct Target(Arc<trames_vfs::HostEvents>);
     impl IoWake for Target {
         fn wake_io(&self, _: &Arc<IoSignal>) {}
-        fn host_events(&self) -> std::io::Result<Option<Arc<trames_vfs::HostEvents>>> {
+        fn host_events(&self) -> trames_shared::io::Result<Option<Arc<trames_vfs::HostEvents>>> {
             Ok(Some(self.0.clone()))
         }
     }

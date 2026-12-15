@@ -2,6 +2,7 @@
 //! Inlined native operands and a signed-in linker fixup table. Faults resume
 //! inside the SAME asm block; no Rust stack frame, guard or destructor is skipped.
 use core::arch::asm;
+use trames_shared::prelude::*;
 
 #[cfg(target_vendor = "apple")]
 macro_rules! table { () => { ".pushsection __DATA,__trames_mmu,regular,no_dead_strip\n.p2align 3\n.quad 2b, 3b\n.popsection" }; }

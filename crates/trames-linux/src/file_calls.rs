@@ -4,6 +4,7 @@ use crate::MAX_WRITE;
 #[cfg(test)]
 use trames_memory::Memory;
 use trames_memory::{Access, CpuMemory};
+use trames_shared::prelude::*;
 use trames_vfs::{Errno, OpenHow, Vfs};
 type Result<T> = core::result::Result<T, Errno>;
 /// Shared transfer prelude. It accepts the caller's actual VFS bindings and

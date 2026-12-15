@@ -32,7 +32,7 @@ impl NativePoint {
     }
 }
 impl ReadinessDriver for NativePoint {
-    fn attach(&self, events: Arc<HostEvents>) -> std::io::Result<()> {
+    fn attach(&self, events: Arc<HostEvents>) -> trames_shared::io::Result<()> {
         self.refresh_status();
         if self
             .point
@@ -62,11 +62,11 @@ impl ReadinessDriver for File {
     fn external(&self) -> bool {
         matches!(&self.kind, Kind::Fence(points) if points.iter().any(|point| point.native.is_some()))
     }
-    fn refresh(&self) -> std::io::Result<()> {
+    fn refresh(&self) -> trames_shared::io::Result<()> {
         self.status();
         Ok(())
     }
-    fn attach(&self, events: Arc<HostEvents>) -> std::io::Result<()> {
+    fn attach(&self, events: Arc<HostEvents>) -> trames_shared::io::Result<()> {
         if let Kind::Fence(points) = &self.kind {
             for point in points {
                 if let Some(native) = &point.native {

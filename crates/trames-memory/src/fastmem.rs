@@ -5,6 +5,7 @@ use core::{
     ptr::NonNull,
     sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
 };
+use trames_shared::prelude::*;
 
 #[path = "fastmem_storage.rs"]
 mod storage;
@@ -27,9 +28,11 @@ unsafe impl Send for FastmemReservation {}
 impl FastmemReservation {
     /// Reserve inaccessible VA only. Standard Android starts at 16GiB; callers
     /// may request 8GiB or 32GiB. The shared budget includes both guard regions.
-    pub fn new(bits: u8) -> std::io::Result<Self> {
+    pub fn new(bits: u8) -> trames_shared::io::Result<Self> {
         if !(33..=35).contains(&bits) {
-            return Err(std::io::Error::other("unsupported fastmem geometry"));
+            return Err(trames_shared::io::Error::other(
+                "unsupported fastmem geometry",
+            ));
         }
         let size = 1usize << bits;
         let length = size + 2 * GUARD;
@@ -37,7 +40,7 @@ impl FastmemReservation {
         USED.try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
             used.checked_add(reserved).filter(|&n| n <= BUDGET)
         })
-        .map_err(|_| std::io::Error::other("fastmem VA budget"))?;
+        .map_err(|_| trames_shared::io::Error::other("fastmem VA budget"))?;
         let raw = unsafe {
             libc::mmap(
                 core::ptr::null_mut(),
@@ -50,7 +53,7 @@ impl FastmemReservation {
         };
         if raw == libc::MAP_FAILED {
             USED.fetch_sub(reserved, Ordering::Relaxed);
-            return Err(std::io::Error::last_os_error());
+            return Err(trames_shared::io::Error::last_os_error());
         }
         // Align membase to its full power-of-two extent. The low address bits
         // can then be inserted into a known arena pointer with one BFXIL; upper
@@ -74,7 +77,9 @@ impl FastmemReservation {
                 libc::munmap(raw, length);
             }
             USED.fetch_sub(length, Ordering::Relaxed);
-            return Err(std::io::Error::other("fastmem signal registration"));
+            return Err(trames_shared::io::Error::other(
+                "fastmem signal registration",
+            ));
         };
         Ok(Self {
             pointer: NonNull::new(raw.cast()).expect("non-null mmap"),
@@ -228,7 +233,7 @@ impl FastmemCode {
         start: usize,
         length: usize,
         sites: &[FastmemFault],
-    ) -> std::io::Result<Self> {
+    ) -> trames_shared::io::Result<Self> {
         let granule = crate::host_mapping_granule();
         if start < granule
             || !start.is_multiple_of(granule)
@@ -246,7 +251,9 @@ impl FastmemCode {
                 .windows(2)
                 .any(|s| s[0].instruction >= s[1].instruction)
         {
-            return Err(std::io::Error::other("invalid fastmem recovery table"));
+            return Err(trames_shared::io::Error::other(
+                "invalid fastmem recovery table",
+            ));
         }
         let mut result = Self {
             slots: Vec::new(),
@@ -267,15 +274,16 @@ impl FastmemCode {
                 continue;
             }
             previous = Some(page);
-            let slot = page_slot::<true>(page)
-                .ok_or_else(|| std::io::Error::other("unsupported fastmem code address"))?;
+            let slot = page_slot::<true>(page).ok_or_else(|| {
+                trames_shared::io::Error::other("unsupported fastmem code address")
+            })?;
             slot.compare_exchange(
                 core::ptr::null_mut(),
                 table.cast(),
                 Ordering::Release,
                 Ordering::Relaxed,
             )
-            .map_err(|_| std::io::Error::other("overlapping fastmem recovery table"))?;
+            .map_err(|_| trames_shared::io::Error::other("overlapping fastmem recovery table"))?;
             result.slots.push(slot as *const AtomicPtr<()> as usize);
         }
         Ok(result)

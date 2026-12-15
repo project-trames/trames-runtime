@@ -12,8 +12,8 @@ fn asynchronous_native_completions_count_once_and_keep_the_original_eventfd_afte
         fn ready(&self) -> trames_platform::dxg::Result<bool> {
             Ok(self.0.load(Relaxed))
         }
-        fn descriptor(&self) -> std::io::Result<trames_platform::fd::OwnedFd> {
-            Err(std::io::ErrorKind::Unsupported.into())
+        fn descriptor(&self) -> trames_shared::io::Result<trames_platform::fd::OwnedFd> {
+            Err(trames_shared::io::ErrorKind::Unsupported.into())
         }
     }
     let (mut vfs, dxg, _, _) = setup();
@@ -563,8 +563,8 @@ impl Backend for MockBackend {
             fn ready(&self) -> trames_platform::dxg::Result<bool> {
                 Ok(true)
             }
-            fn descriptor(&self) -> std::io::Result<trames_platform::fd::OwnedFd> {
-                Err(std::io::ErrorKind::Unsupported.into())
+            fn descriptor(&self) -> trames_shared::io::Result<trames_platform::fd::OwnedFd> {
+                Err(trames_shared::io::ErrorKind::Unsupported.into())
             }
         }
         assert_eq!(call.operation, Operation::SignalSynchronizationObject2);

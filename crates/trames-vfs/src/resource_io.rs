@@ -4,6 +4,7 @@ use crate::Errno;
 use alloc::{rc::Rc, sync::Arc};
 use core::{cell::RefCell, marker::PhantomData};
 use trames_memory::{MemoryError, PageWait};
+use trames_shared::prelude::*;
 
 /// The accepted caller's wait owns cold resource progress. The resource keeps
 /// only a Weak lookup; cancellation drops unpublished bytes with the last wait.
@@ -42,7 +43,7 @@ pub(super) struct Pending {
 struct Frame {
     pending: Option<Pending>,
 }
-thread_local! { static CURRENT: RefCell<Option<Frame>> = const { RefCell::new(None) }; }
+std::thread_local! { static CURRENT: RefCell<Option<Frame>> = const { RefCell::new(None) }; }
 pub(super) struct Scope {
     previous: Option<Frame>,
     _thread: PhantomData<Rc<()>>,
@@ -86,7 +87,7 @@ fn remember(pending: Pending) -> Errno {
     drop(pending);
     Errno(11)
 }
-pub(super) fn host_error(error: &std::io::Error) -> Option<Errno> {
+pub(super) fn host_error(error: &trames_shared::io::Error) -> Option<Errno> {
     let pending = trames_shared::ResourcePending::detail(error)?;
     Some(remember(Pending {
         wait: PageWait::resource(pending.wait.clone()),
@@ -106,7 +107,7 @@ pub(super) fn memory_error(error: MemoryError) -> Errno {
 /// Publish a backend's committed prefix through the original metadata and
 /// position code. The enclosing request still owns the typed continuation;
 /// this count does not mean the accepted syscall has finished.
-pub(super) fn write_result(result: std::io::Result<usize>) -> crate::Result<usize> {
+pub(super) fn write_result(result: trames_shared::io::Result<usize>) -> crate::Result<usize> {
     result.map_or_else(
         |error| {
             let progress = trames_shared::ResourcePending::detail(&error)
@@ -183,7 +184,7 @@ mod tests {
         assert_eq!(scope.finish().unwrap().progress, 7);
         let scope = Scope::enter();
         assert_eq!(
-            crate::storage::host_errno(std::io::Error::from_raw_os_error(11)),
+            crate::storage::host_errno(trames_shared::io::Error::from_raw_os_error(11)),
             Errno(5)
         );
         assert!(

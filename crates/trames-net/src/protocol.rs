@@ -45,13 +45,13 @@ impl trames_shared::HostProtocol for Driver {
     fn changed(&self) -> Arc<trames_shared::Readiness> {
         self.changed.clone()
     }
-    fn progress(&self, _signal: &Arc<trames_shared::IoSignal>) -> std::io::Result<()> {
+    fn progress(&self, _signal: &Arc<trames_shared::IoSignal>) -> trames_shared::io::Result<()> {
         if let Some(f) = self.fabric() {
             f.protocol_tick();
         }
         Ok(())
     }
-    fn interests(&self) -> std::io::Result<trames_shared::ProtocolInterests> {
+    fn interests(&self) -> trames_shared::io::Result<trames_shared::ProtocolInterests> {
         let Some(fabric) = self.fabric() else {
             return Ok((vec![], None));
         };

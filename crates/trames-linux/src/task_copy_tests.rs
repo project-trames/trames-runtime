@@ -2,6 +2,7 @@
 use super::*;
 use crate::direct::file::copyout_tests::{install, Deferred};
 use trames_memory::{Memory, Permissions, PAGE_SIZE};
+use trames_shared::prelude::*;
 use trames_vfs::{KeyOperation, KeyResult};
 fn memory() -> (Memory, Arc<Deferred>) {
     let mut memory = Memory::default();

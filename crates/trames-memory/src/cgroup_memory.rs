@@ -7,6 +7,7 @@ use core::{
     sync::atomic::Ordering::Relaxed,
 };
 use parking_lot::RwLock;
+use trames_shared::prelude::*;
 mod native;
 pub(super) mod reclaim;
 pub(super) use native::{NativeCharge, NativeUsage};
@@ -534,7 +535,7 @@ pub struct CgroupMemoryTarget {
     high_pages: AtomicUsize,
 }
 
-thread_local! {
+std::thread_local! {
     static SOURCE: RefCell<Option<Binding>> = const { RefCell::new(None) };
 }
 #[derive(Clone)]

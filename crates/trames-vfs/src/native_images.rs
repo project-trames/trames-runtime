@@ -2,8 +2,8 @@
 //! Native image FD ownership through the same files_struct used by SCM_RIGHTS.
 use super::*;
 use crate::fd_table::{Slot, SlotOpen};
-use std::io;
 use trames_graphics::{Image, ImageFds};
+use trames_shared::io;
 static NEXT_IMAGE_OFD: AtomicU64 = AtomicU64::new(1u64 << 60);
 pub(super) struct ImageFile {
     image: Arc<dyn Image>,

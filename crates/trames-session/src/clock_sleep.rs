@@ -85,7 +85,7 @@ impl ClockSleep {
             Source::Process(_) => None,
         }
     }
-    pub fn bind(&self, signal: &Arc<IoSignal>) -> std::io::Result<()> {
+    pub fn bind(&self, signal: &Arc<IoSignal>) -> trames_shared::io::Result<()> {
         match &self.source {
             Source::Monotonic {
                 clock,
@@ -104,7 +104,7 @@ impl ClockSleep {
                     signal.subscribe_host(
                         || {
                             timer.fd().ok_or_else(|| {
-                                std::io::Error::other("cannot duplicate boottime timer")
+                                trames_shared::io::Error::other("cannot duplicate boottime timer")
                             })
                         },
                         false,

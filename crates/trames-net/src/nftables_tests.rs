@@ -765,7 +765,7 @@ fn native_root_input_and_output_policy_enforces_real_socket_io() {
     );
     assert_eq!(
         peer.recv(&mut [0; 10]).unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
+        trames_shared::io::ErrorKind::WouldBlock
     );
     assert_eq!(
         errno(&batch(

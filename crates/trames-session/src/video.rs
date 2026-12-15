@@ -2,6 +2,7 @@
 //! Frame exports publish ordinary shared FD objects on the calling CPU worker.
 use trames_graphics::{Format, ImageFds};
 use trames_memory::{Access, CpuMemory, MemoryError};
+use trames_shared::prelude::*;
 pub(super) fn image_call(
     context: &trames_video::Context,
     files: &dyn ImageFds,

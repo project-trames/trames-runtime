@@ -23,7 +23,7 @@ struct Stream {
     reads: Arc<AtomicUsize>,
 }
 impl Read for Stream {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+    fn read(&mut self, out: &mut [u8]) -> trames_shared::io::Result<usize> {
         self.reads.fetch_add(1, Relaxed);
         self.data.read(out)
     }
@@ -210,7 +210,7 @@ fn a_pending_stream_read_keeps_its_delivered_prefix_before_private_disk_writes()
         wait: Arc<trames_memory::PageWait>,
     }
     impl Read for Source {
-        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        fn read(&mut self, out: &mut [u8]) -> trames_shared::io::Result<usize> {
             self.phase += 1;
             match self.phase {
                 1 => {

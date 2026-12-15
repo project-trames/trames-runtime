@@ -2,6 +2,8 @@
 //! Linux task signal ownership and ABI. Execution engines supply architectural
 //! state only at delivery/return boundaries; ordinary execution is untouched.
 pub use trames_execution::signal_trampoline_address as trampoline_address;
+#[cfg(feature = "hosted")]
+use trames_shared::prelude::*;
 pub mod aarch64;
 mod alt_stack;
 mod boundary;

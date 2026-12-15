@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Linux v6.12 include/uapi/linux/android/binder.h, 64-bit little-endian ABI.
 //! Guest words are decoded explicitly; no host C layout or guest references.
+use trames_shared::prelude::*;
 pub const fn io(direction: u32, group: u8, number: u32, size: u32) -> u32 {
     direction << 30 | size << 16 | (group as u32) << 8 | number
 }

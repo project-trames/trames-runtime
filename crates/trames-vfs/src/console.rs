@@ -236,7 +236,7 @@ impl NativeConsole {
                 // File owns only this new descriptor and never changes host flags.
                 let fd = unsafe { libc::fcntl(index as i32, libc::F_DUPFD_CLOEXEC, 3) };
                 if fd < 0 {
-                    Err(storage::host_errno(std::io::Error::last_os_error()).0)
+                    Err(storage::host_errno(trames_shared::io::Error::last_os_error()).0)
                 } else {
                     Ok(Arc::new(unsafe { std::fs::File::from_raw_fd(fd) }))
                 }
@@ -387,7 +387,7 @@ mod native_poll_tests {
     struct Wake(Option<Arc<HostEvents>>);
     impl IoWake for Wake {
         fn wake_io(&self, _: &Arc<IoSignal>) {}
-        fn host_events(&self) -> std::io::Result<Option<Arc<HostEvents>>> {
+        fn host_events(&self) -> trames_shared::io::Result<Option<Arc<HostEvents>>> {
             Ok(self.0.clone())
         }
     }

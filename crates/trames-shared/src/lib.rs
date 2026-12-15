@@ -1,8 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared execution primitives and optional host resource adapters.
-#![cfg_attr(not(feature = "hosted"), no_std)]
+#![no_std]
 extern crate alloc;
+#[cfg(feature = "hosted")]
+extern crate std;
 
+/// The allocation-dependent part of the Rust prelude used by kernel
+/// modules. Host handles, locks and thread-local state stay explicit.
+pub mod prelude {
+    pub use alloc::{
+        borrow::ToOwned,
+        boxed::Box,
+        format,
+        string::{String, ToString},
+        vec,
+        vec::Vec,
+    };
+}
+pub mod io;
 mod lock;
 mod syscall_dispatch;
 pub use lock::Lock;
@@ -23,14 +38,12 @@ pub use custody::{Admission, Custody, CustodyRead, CustodyWrite, OwnedRead, Owne
 pub use logical_size::{LogicalSize, SizeCycle};
 #[cfg(feature = "hosted")]
 mod file_transaction;
-#[cfg(feature = "hosted")]
 mod readiness;
 #[cfg(feature = "hosted")]
 pub use file_transaction::{FileTransaction, FileTransactionLease, FileTransactionScope};
 #[cfg(feature = "hosted")]
-pub use readiness::{
-    HostSource, IoSubscription, Readiness, ReadinessDriver, ResourcePending, ResourceWait,
-};
+pub use readiness::{HostSource, ReadinessDriver};
+pub use readiness::{IoSubscription, Readiness, ResourcePending, ResourceWait};
 #[cfg(feature = "hosted")]
 mod host_wait;
 #[cfg(feature = "hosted")]

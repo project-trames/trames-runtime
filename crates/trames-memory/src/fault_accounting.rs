@@ -17,7 +17,7 @@ impl FaultCounts {
         core::array::from_fn(|i| self.counts[i].swap(0, Ordering::Relaxed))
     }
 }
-thread_local! {static CURRENT:RefCell<Option<Arc<FaultCounts>>>=const {RefCell::new(None)};}
+std::thread_local! {static CURRENT:RefCell<Option<Arc<FaultCounts>>>=const {RefCell::new(None)};}
 pub struct FaultScope(Option<Arc<FaultCounts>>, core::marker::PhantomData<*mut ()>);
 impl FaultScope {
     pub fn enter(counts: Option<Arc<FaultCounts>>) -> Self {

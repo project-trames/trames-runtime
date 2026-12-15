@@ -12,6 +12,7 @@ use trames_kernel::futex::queue::{self, Hosted, Selection, Table};
 use trames_kernel::futex::ready::{Driver, Inbox};
 #[cfg(test)]
 use trames_kernel::futex::State;
+use trames_shared::prelude::*;
 #[cfg(all(test, trames_interpreter_conformance))]
 use trames_vfs::Errno;
 

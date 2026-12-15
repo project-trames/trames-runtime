@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Native oracle traces only this test's stopped child; no guest VM or host service.
-use std::io;
+use trames_shared::io;
 
 struct Child(libc::pid_t);
 impl Drop for Child {
@@ -165,7 +165,7 @@ fn native_linux_regset_wire_and_partial_effects_match_task_contract() {
     regset(&child, true, 2, &mut fp, 512).unwrap();
     regset(&child, false, 2, &mut fp, 512).unwrap();
     assert_eq!(&fp[400..416], &[0x5a; 16]);
-    println!("native Linux ptrace oracle: LP64 layout, prefix length, raw orig_rax, later EIO prefix, complete FP image, invalid MXCSR, XMM15 passed");
+    std::println!("native Linux ptrace oracle: LP64 layout, prefix length, raw orig_rax, later EIO prefix, complete FP image, invalid MXCSR, XMM15 passed");
 }
 
 #[test]
@@ -200,5 +200,5 @@ fn native_linux_bad_sigreturn_uses_zero_result_and_si_kernel() {
         assert_eq!(info.si_code, 128);
         assert!(unsafe { info.si_addr() }.is_null());
     }
-    println!("native Linux bad sigreturn oracle: zero RAX, SI_KERNEL, scalar prefix and orig_rax stage passed");
+    std::println!("native Linux bad sigreturn oracle: zero RAX, SI_KERNEL, scalar prefix and orig_rax stage passed");
 }

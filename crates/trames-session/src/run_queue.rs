@@ -19,6 +19,7 @@ use trames_kernel::placement::{Claim, Reservations};
 use trames_kernel::sync::binding::Binding;
 use trames_kernel::wake::idle::{Decision, Idle, Service};
 use trames_kernel::{clock::deadline::Deadline, sync::batch::Batch};
+use trames_shared::prelude::*;
 use trames_shared::time::Instant;
 mod accepted;
 pub(super) use accepted::{ChildWait, SignalWait};
@@ -1037,8 +1038,8 @@ pub(super) struct Epoch<C: Cpu> {
     host_waits: AtomicU64,
     #[cfg(all(test, trames_interpreter_conformance))]
     idle_wakes: AtomicU64,
-    host_events: OnceLock<Result<Arc<trames_vfs::HostEvents>, Arc<std::io::Error>>>,
-    host_error: OnceLock<Arc<std::io::Error>>,
+    host_events: OnceLock<Result<Arc<trames_vfs::HostEvents>, Arc<trames_shared::io::Error>>>,
+    host_error: OnceLock<Arc<trames_shared::io::Error>>,
     protocols: trames_shared::HostProtocols,
     pub io_target: Weak<dyn trames_vfs::IoWake>,
     me: Weak<Self>,
@@ -1246,10 +1247,10 @@ impl<C: Cpu> Epoch<C> {
     pub fn activation_failed(&self) -> bool {
         self.activation_failed.load(Ordering::Relaxed)
     }
-    pub fn activate(&self, slot: usize) -> std::io::Result<()> {
+    pub fn activate(&self, slot: usize) -> trames_shared::io::Result<()> {
         self.start_slot(slot, None)
     }
-    fn start_slot(&self, slot: usize, demand: Option<u64>) -> std::io::Result<()> {
+    fn start_slot(&self, slot: usize, demand: Option<u64>) -> trames_shared::io::Result<()> {
         let bit = 1u64 << slot;
         let skip = || {
             self.control.stopped()
@@ -1818,12 +1819,12 @@ impl<C: Cpu> Epoch<C> {
             .host_error(error);
         self.fail();
     }
-    pub fn fail_host_io(&self, error: std::io::Error) {
+    pub fn fail_host_io(&self, error: trames_shared::io::Error) {
         let _ = self.host_error.set(Arc::new(error));
         self.fail();
     }
     #[cfg(all(test, trames_interpreter_conformance))]
-    pub(crate) fn reject_host_events(&self, error: std::io::Error) {
+    pub(crate) fn reject_host_events(&self, error: trames_shared::io::Error) {
         assert!(self.host_events.set(Err(Arc::new(error))).is_ok());
     }
     pub fn assign(&self, chosen: &[(u32, usize)]) {
@@ -2358,7 +2359,7 @@ impl<C: Cpu> Epoch<C> {
                 drop(q);
                 let result = self.protocols.progress(&|| {
                     trames_vfs::IoWake::host_events(self)?
-                        .ok_or_else(|| std::io::Error::other("missing host events"))
+                        .ok_or_else(|| trames_shared::io::Error::other("missing host events"))
                 });
                 q = self.queues.lock();
                 q.completing -= 1;
@@ -3043,7 +3044,7 @@ impl<C: Cpu> trames_vfs::IoWake for Epoch<C> {
     fn register_protocol(
         &self,
         protocol: Arc<dyn trames_shared::HostProtocol>,
-    ) -> std::io::Result<()> {
+    ) -> trames_shared::io::Result<()> {
         self.protocols.register(protocol, self.io_target.clone());
         self.next_deadline.store(0, Ordering::Relaxed);
         let mut q = self.queues.lock();
@@ -3051,15 +3052,15 @@ impl<C: Cpu> trames_vfs::IoWake for Epoch<C> {
         self.notify(&mut q);
         Ok(())
     }
-    fn host_events(&self) -> std::io::Result<Option<Arc<trames_vfs::HostEvents>>> {
+    fn host_events(&self) -> trames_shared::io::Result<Option<Arc<trames_vfs::HostEvents>>> {
         match self
             .host_events
             .get_or_init(|| trames_vfs::HostEvents::new().map_err(Arc::new))
         {
             Ok(events) => Ok(Some(events.clone())),
             Err(error) => Err(error.raw_os_error().map_or_else(
-                || std::io::Error::new(error.kind(), error.clone()),
-                std::io::Error::from_raw_os_error,
+                || trames_shared::io::Error::new(error.kind(), error.clone()),
+                trames_shared::io::Error::from_raw_os_error,
             )),
         }
     }
@@ -3827,7 +3828,7 @@ mod tests {
                 assert_eq!(core::hint::black_box(expired), 0);
                 assert_eq!(next, Some(now + Duration::from_secs(60)));
             }
-            println!(
+            std::println!(
                 "parked scheduling legacy={legacy}: 512 sleepers, 10000 dispatches, {} us",
                 began.elapsed().as_micros()
             );
@@ -3980,8 +3981,8 @@ mod tests {
         let fd = v.eventfd(0, 0).unwrap();
         let direct = trames_linux::DirectSyscalls::new(v.direct_descriptors());
         let epoch = Epoch::new(Arc::new(Control::new(1000)));
-        epoch.reject_host_events(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
+        epoch.reject_host_events(trames_shared::io::Error::new(
+            trames_shared::io::ErrorKind::PermissionDenied,
             "original idle backend failure",
         ));
         epoch.add(job(1, &epoch));
@@ -4015,7 +4016,7 @@ mod tests {
         }
         assert!(epoch.control.stopped());
         let error = epoch.host_error.get().unwrap();
-        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(error.kind(), trames_shared::io::ErrorKind::PermissionDenied);
         assert!(error.to_string().contains("original idle backend failure"));
         let done = epoch.drain();
         assert_eq!(done.len(), 1);

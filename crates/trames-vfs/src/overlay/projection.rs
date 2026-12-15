@@ -18,7 +18,7 @@ struct Plan {
     changes: BTreeMap<usize, Change>,
     published: bool,
 }
-thread_local! {
+std::thread_local! {
     static CURRENT: RefCell<Option<Rc<RefCell<Plan>>>> = const { RefCell::new(None) };
 }
 struct Binding;

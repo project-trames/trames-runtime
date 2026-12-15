@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Resource notifications, independent of the scheduler and descriptor tables.
+use crate::prelude::*;
 use crate::time::Instant;
 use crate::IoSignal;
 #[cfg(test)]
 use crate::IoWake;
-use crate::{Listeners, WakeQueue};
-use alloc::{sync::Arc, sync::Weak};
+use crate::{Listeners, Lock, WakeQueue};
+use alloc::sync::Arc;
+#[cfg(feature = "hosted")]
+use alloc::sync::Weak;
+#[cfg(feature = "hosted")]
 use std::{sync::Mutex, sync::OnceLock};
 
 /// One original resource continuation. Subscription precedes the ready check;
@@ -23,7 +27,7 @@ impl core::fmt::Debug for dyn ResourceWait + '_ {
     }
 }
 
-/// A backend can preserve an internal resource wait through std::io without
+/// A backend can preserve an internal resource wait through the resource I/O boundary without
 /// encoding a guest errno. The accepted operation owns retry and byte progress.
 #[derive(Clone)]
 pub struct ResourcePending {
@@ -31,22 +35,22 @@ pub struct ResourcePending {
     pub progress: usize,
 }
 impl ResourcePending {
-    pub fn io_error(wait: Arc<dyn ResourceWait>) -> std::io::Error {
-        std::io::Error::other(Self { wait, progress: 0 })
+    pub fn io_error(wait: Arc<dyn ResourceWait>) -> crate::io::Error {
+        crate::io::Error::other(Self { wait, progress: 0 })
     }
-    pub fn from_io(error: &std::io::Error) -> Option<Arc<dyn ResourceWait>> {
+    pub fn from_io(error: &crate::io::Error) -> Option<Arc<dyn ResourceWait>> {
         Self::detail(error).map(|pending| pending.wait.clone())
     }
-    pub fn detail(error: &std::io::Error) -> Option<&Self> {
+    pub fn detail(error: &crate::io::Error) -> Option<&Self> {
         error.get_ref()?.downcast_ref::<Self>()
     }
-    pub fn add_progress(error: std::io::Error, bytes: usize) -> std::io::Error {
+    pub fn add_progress(error: crate::io::Error, bytes: usize) -> crate::io::Error {
         let Some(pending) = Self::detail(&error) else {
             return error;
         };
         let mut pending = pending.clone();
         pending.progress = pending.progress.saturating_add(bytes);
-        std::io::Error::other(pending)
+        crate::io::Error::other(pending)
     }
 }
 impl core::fmt::Debug for ResourcePending {
@@ -64,18 +68,51 @@ impl core::fmt::Display for ResourcePending {
 }
 impl core::error::Error for ResourcePending {}
 
-#[derive(Default)]
-pub struct Readiness {
-    queue: WakeQueue<Mutex<Listeners>>,
+/// Only the listener lock depends on local scheduling. It must permit
+/// allocation and the wake callback runs after its guard has been dropped.
+pub struct QueueReadiness<L: Lock<Listeners>> {
+    queue: WakeQueue<L>,
+    #[cfg(feature = "hosted")]
     driver: OnceLock<Weak<dyn ReadinessDriver>>,
 }
+impl<L: Lock<Listeners>> Default for QueueReadiness<L> {
+    fn default() -> Self {
+        Self {
+            queue: Default::default(),
+            #[cfg(feature = "hosted")]
+            driver: Default::default(),
+        }
+    }
+}
+
+#[cfg(feature = "hosted")]
+pub type Readiness = QueueReadiness<Mutex<Listeners>>;
+#[cfg(not(feature = "hosted"))]
+pub use QueueReadiness as Readiness;
+
+// Keep a thin, concrete Arc on the existing Hosted hot path. A Guest
+// operation may subscribe to queues with different lock implementations.
+#[cfg(feature = "hosted")]
+type Owner = Readiness;
+#[cfg(not(feature = "hosted"))]
+type Owner = dyn Unsubscribe + Send + Sync;
+trait Unsubscribe {
+    fn remove(&self, id: u64);
+}
+impl<L: Lock<Listeners>> Unsubscribe for QueueReadiness<L> {
+    fn remove(&self, id: u64) {
+        self.queue.unsubscribe(id);
+    }
+}
+
+#[cfg(feature = "hosted")]
 /// A shared native adapter attaches its existing event queue to the caller's
 /// idle executor. The resource keeps only a weak reference, never a service
 /// thread or a cycle through the adapter's owned guest endpoint.
 pub trait ReadinessDriver: Send + Sync {
     /// Refresh an actual external source during its consumer's read/poll.
     /// This is never a background timer or a periodic executor scan.
-    fn refresh(&self) -> std::io::Result<()> {
+    fn refresh(&self) -> crate::io::Result<()> {
         Ok(())
     }
     fn external(&self) -> bool {
@@ -84,49 +121,56 @@ pub trait ReadinessDriver: Send + Sync {
     fn notification_only(&self) -> bool {
         false
     }
-    fn attach(&self, events: Arc<crate::HostEvents>) -> std::io::Result<()>;
+    fn attach(&self, events: Arc<crate::HostEvents>) -> crate::io::Result<()>;
 }
+#[cfg(feature = "hosted")]
 /// A resource can acquire a native event source after a task already parked.
 /// Publish changes through its Readiness; the existing executor rearms it.
 pub trait HostSource: Send + Sync {
     fn revision(&self) -> u64;
-    fn fd(&self) -> std::io::Result<Option<crate::HostFd>>;
+    fn fd(&self) -> crate::io::Result<Option<crate::HostFd>>;
 }
+#[cfg(feature = "hosted")]
 enum HostBinding {
     Registered(crate::HostSubscription),
     Direct(crate::HostFd, bool),
 }
+#[cfg(feature = "hosted")]
 impl HostBinding {
-    fn rearm(&self) -> std::io::Result<()> {
+    fn rearm(&self) -> crate::io::Result<()> {
         match self {
             Self::Registered(subscription) => subscription.rearm(),
             Self::Direct(..) => Ok(()),
         }
     }
-    fn direct_interest(&self) -> std::io::Result<Option<(crate::HostFd, bool)>> {
+    fn direct_interest(&self) -> crate::io::Result<Option<(crate::HostFd, bool)>> {
         match self {
             Self::Registered(_) => Ok(None),
             Self::Direct(fd, write) => fd.try_clone().map(|fd| Some((fd, *write))),
         }
     }
 }
+#[cfg(feature = "hosted")]
 struct DynamicHost {
     source: Weak<dyn HostSource>,
     signal: Weak<IoSignal>,
     state: Mutex<DynamicState>,
 }
 enum DynamicSource {
+    #[cfg(feature = "hosted")]
     Host(DynamicHost),
     Resource(Arc<dyn ResourceWait>),
 }
+#[cfg(feature = "hosted")]
 #[derive(Default)]
 struct DynamicState {
     revision: Option<u64>,
     host: Option<HostBinding>,
     external: bool,
 }
+#[cfg(feature = "hosted")]
 impl DynamicHost {
-    fn rearm(&self) -> std::io::Result<()> {
+    fn rearm(&self) -> crate::io::Result<()> {
         let mut state = self.state.lock().unwrap();
         let Some(source) = self.source.upgrade() else {
             let previous = state.host.take();
@@ -162,14 +206,18 @@ impl DynamicHost {
     }
 }
 pub struct IoSubscription {
-    source: Option<Arc<Readiness>>,
+    source: Option<Arc<Owner>>,
     id: u64,
+    #[cfg(feature = "hosted")]
     host: Option<HostBinding>,
-    host_error: Option<Arc<std::io::Error>>,
+    #[cfg(feature = "hosted")]
+    host_error: Option<Arc<crate::io::Error>>,
+    #[cfg(feature = "hosted")]
     external: bool,
     dynamic: Option<Box<DynamicSource>>,
     retained_signal: Option<Arc<IoSignal>>,
 }
+#[cfg(feature = "hosted")]
 impl Readiness {
     pub fn set_driver(&self, driver: Weak<dyn ReadinessDriver>) {
         if let Some(current) = self.driver.get() {
@@ -183,33 +231,53 @@ impl Readiness {
             );
         }
     }
-    pub fn subscribe(self: &Arc<Self>, signal: &Arc<IoSignal>) -> IoSubscription {
-        let id = self.queue.subscribe(signal);
-        let driver = self.driver.get().and_then(Weak::upgrade);
-        let host_error = driver
-            .as_ref()
-            .filter(|d| d.external())
-            .and_then(|driver| match signal.host_events() {
-                Ok(Some(events)) => driver.attach(events).err(),
-                Ok(None) => None,
-                Err(error) => Some(error),
-            })
-            .map(Arc::new);
-        IoSubscription {
-            source: Some(self.clone()),
-            id,
-            host: None,
-            host_error,
-            external: false,
-            dynamic: None,
-            retained_signal: None,
+}
+macro_rules! subscriptions {
+    () => {
+        pub fn subscribe(self: &Arc<Self>, signal: &Arc<IoSignal>) -> IoSubscription {
+            let id = self.queue.subscribe(signal);
+            #[cfg(feature = "hosted")]
+            let driver = self.driver.get().and_then(Weak::upgrade);
+            #[cfg(feature = "hosted")]
+            let host_error = driver
+                .as_ref()
+                .filter(|d| d.external())
+                .and_then(|driver| match signal.host_events() {
+                    Ok(Some(events)) => driver.attach(events).err(),
+                    Ok(None) => None,
+                    Err(error) => Some(error),
+                })
+                .map(Arc::new);
+            IoSubscription {
+                source: Some(self.clone()),
+                id,
+                #[cfg(feature = "hosted")]
+                host: None,
+                #[cfg(feature = "hosted")]
+                host_error,
+                #[cfg(feature = "hosted")]
+                external: false,
+                dynamic: None,
+                retained_signal: None,
+            }
         }
-    }
-    pub fn subscribe_mutex(self: &Arc<Self>, signal: &Arc<IoSignal>) -> IoSubscription {
-        let subscription = self.subscribe(signal);
-        self.queue.before_mutex_retry();
-        subscription
-    }
+        pub fn subscribe_mutex(self: &Arc<Self>, signal: &Arc<IoSignal>) -> IoSubscription {
+            let subscription = self.subscribe(signal);
+            self.queue.before_mutex_retry();
+            subscription
+        }
+    };
+}
+#[cfg(feature = "hosted")]
+impl Readiness {
+    subscriptions!();
+}
+#[cfg(not(feature = "hosted"))]
+impl<L: Lock<Listeners> + Send + Sync + 'static> Readiness<L> {
+    subscriptions!();
+}
+
+impl<L: Lock<Listeners>> QueueReadiness<L> {
     pub fn notify_mutex_unlock(&self) {
         self.queue.notify_mutex_unlock()
     }
@@ -227,7 +295,9 @@ impl IoSubscription {
     /// Cold resource waits keep their current deadline on the existing interest.
     /// Ordinary readiness subscriptions keep the same inline representation.
     pub fn with_resource_wait(mut self, wait: Arc<dyn ResourceWait>) -> Self {
-        assert!(self.dynamic.is_none() && self.host.is_none());
+        #[cfg(feature = "hosted")]
+        assert!(self.host.is_none());
+        assert!(self.dynamic.is_none());
         self.dynamic = Some(Box::new(DynamicSource::Resource(wait)));
         self
     }
@@ -244,15 +314,18 @@ impl IoSubscription {
         self.retained_signal = Some(signal);
         self
     }
+}
+#[cfg(feature = "hosted")]
+impl IoSubscription {
     /// Register a native event queue directly, without inventing a guest
     /// readiness resource or a shared listener lock. The queue owns no watched
     /// socket; closing the guest socket is independent of this subscription.
     /// Registration failures retain their original host cause for the executor.
-    pub fn native(fd: std::io::Result<crate::HostFd>, signal: &Arc<IoSignal>) -> Self {
+    pub fn native(fd: crate::io::Result<crate::HostFd>, signal: &Arc<IoSignal>) -> Self {
         Self::native_direction(fd, false, signal)
     }
     pub fn native_direction(
-        fd: std::io::Result<crate::HostFd>,
+        fd: crate::io::Result<crate::HostFd>,
         write: bool,
         signal: &Arc<IoSignal>,
     ) -> Self {
@@ -297,7 +370,7 @@ impl IoSubscription {
     }
     /// Original descriptors for an embedding's existing direct wait loop.
     /// Hub-backed registrations need no duplicate or second native poller.
-    pub fn direct_wait_interest(&self) -> std::io::Result<Option<(crate::HostFd, bool)>> {
+    pub fn direct_wait_interest(&self) -> crate::io::Result<Option<(crate::HostFd, bool)>> {
         if let Some(DynamicSource::Host(dynamic)) = self.dynamic.as_deref() {
             return dynamic
                 .state
@@ -349,11 +422,11 @@ impl IoSubscription {
             _ => self.external,
         }
     }
-    pub fn rearm_host(&self) -> std::io::Result<()> {
+    pub fn rearm_host(&self) -> crate::io::Result<()> {
         if let Some(error) = &self.host_error {
             return Err(error.raw_os_error().map_or_else(
-                || std::io::Error::new(error.kind(), error.clone()),
-                std::io::Error::from_raw_os_error,
+                || crate::io::Error::new(error.kind(), error.clone()),
+                crate::io::Error::from_raw_os_error,
             ));
         }
         if let Some(DynamicSource::Host(dynamic)) = self.dynamic.as_deref() {
@@ -365,11 +438,11 @@ impl IoSubscription {
 impl Drop for IoSubscription {
     fn drop(&mut self) {
         let Some(source) = &self.source else { return };
-        source.queue.unsubscribe(self.id);
+        source.remove(self.id);
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "hosted"))]
 mod tests {
     use super::*;
     #[test]
@@ -427,9 +500,9 @@ mod tests {
     struct Failed;
     impl IoWake for Failed {
         fn wake_io(&self, _: &Arc<IoSignal>) {}
-        fn host_events(&self) -> std::io::Result<Option<Arc<crate::HostEvents>>> {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
+        fn host_events(&self) -> crate::io::Result<Option<Arc<crate::HostEvents>>> {
+            Err(crate::io::Error::new(
+                crate::io::ErrorKind::PermissionDenied,
                 "original backend creation failure",
             ))
         }
@@ -437,7 +510,7 @@ mod tests {
     struct Events(Arc<crate::HostEvents>);
     impl IoWake for Events {
         fn wake_io(&self, _: &Arc<IoSignal>) {}
-        fn host_events(&self) -> std::io::Result<Option<Arc<crate::HostEvents>>> {
+        fn host_events(&self) -> crate::io::Result<Option<Arc<crate::HostEvents>>> {
             Ok(Some(self.0.clone()))
         }
     }
@@ -453,7 +526,7 @@ mod tests {
             );
             if failure {
                 let error = result.err().unwrap();
-                assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+                assert_eq!(error.kind(), crate::io::ErrorKind::PermissionDenied);
                 assert!(error
                     .to_string()
                     .contains("original backend creation failure"));
@@ -464,7 +537,7 @@ mod tests {
                     &signal,
                 );
                 let error = subscription.rearm_host().unwrap_err();
-                assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+                assert_eq!(error.kind(), crate::io::ErrorKind::PermissionDenied);
                 assert!(error
                     .to_string()
                     .contains("original backend creation failure"));
@@ -477,8 +550,8 @@ mod tests {
         let error = signal
             .subscribe_host(
                 || {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::OutOfMemory,
+                    Err(crate::io::Error::new(
+                        crate::io::ErrorKind::OutOfMemory,
                         "original duplicate failure",
                     ))
                 },
@@ -486,10 +559,10 @@ mod tests {
             )
             .err()
             .unwrap();
-        assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory);
+        assert_eq!(error.kind(), crate::io::ErrorKind::OutOfMemory);
         assert!(error.to_string().contains("original duplicate failure"));
         let subscription =
-            IoSubscription::native(Err(std::io::Error::from_raw_os_error(24)), &signal);
+            IoSubscription::native(Err(crate::io::Error::from_raw_os_error(24)), &signal);
         for _ in 0..2 {
             assert_eq!(
                 subscription.rearm_host().unwrap_err().raw_os_error(),
@@ -501,9 +574,9 @@ mod tests {
     fn driver_attach_and_dynamic_source_failures_keep_their_original_error() {
         struct Driver;
         impl ReadinessDriver for Driver {
-            fn attach(&self, _: Arc<crate::HostEvents>) -> std::io::Result<()> {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
+            fn attach(&self, _: Arc<crate::HostEvents>) -> crate::io::Result<()> {
+                Err(crate::io::Error::new(
+                    crate::io::ErrorKind::BrokenPipe,
                     "original attach failure",
                 ))
             }
@@ -513,9 +586,9 @@ mod tests {
             fn revision(&self) -> u64 {
                 1
             }
-            fn fd(&self) -> std::io::Result<Option<crate::HostFd>> {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionAborted,
+            fn fd(&self) -> crate::io::Result<Option<crate::HostFd>> {
+                Err(crate::io::Error::new(
+                    crate::io::ErrorKind::ConnectionAborted,
                     "original dynamic source failure",
                 ))
             }
@@ -527,7 +600,7 @@ mod tests {
         source.set_driver(Arc::downgrade(&driver));
         let subscription = source.subscribe(&signal);
         let error = subscription.rearm_host().unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(error.kind(), crate::io::ErrorKind::BrokenPipe);
         assert!(error.to_string().contains("original attach failure"));
         drop(subscription);
         assert!(source.queue.is_empty());
@@ -537,9 +610,90 @@ mod tests {
             .subscribe(&signal)
             .with_host_source(Arc::downgrade(&dynamic), &signal);
         let error = subscription.rearm_host().unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
+        assert_eq!(error.kind(), crate::io::ErrorKind::ConnectionAborted);
         assert!(error
             .to_string()
             .contains("original dynamic source failure"));
+    }
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+    extern crate std;
+    use core::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    // Run the same ownership protocol against both representations, with
+    // the unit test lock supplied independently of any native event driver.
+    type Queue = QueueReadiness<std::sync::Mutex<Listeners>>;
+    struct Resource {
+        queue: Arc<Queue>,
+        deadline: Instant,
+    }
+    impl ResourceWait for Resource {
+        fn ready(&self) -> bool {
+            false
+        }
+        fn subscribe(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
+            vec![self.queue.subscribe(signal)]
+        }
+        fn deadline(&self) -> Option<Instant> {
+            Some(self.deadline)
+        }
+    }
+    #[cfg(not(feature = "hosted"))]
+    #[unsafe(no_mangle)]
+    fn trames_guest_clock(_wall: bool) -> Duration {
+        Duration::from_secs(17)
+    }
+
+    struct Task(AtomicUsize);
+    impl IoWake for Task {
+        fn wake_io(&self, _: &Arc<IoSignal>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn progress_deadline_and_cancellation_follow_the_original_resource() {
+        let queue = Arc::<Queue>::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let original: Arc<dyn ResourceWait> = Arc::new(Resource {
+            queue: queue.clone(),
+            deadline,
+        });
+        let error = ResourcePending::io_error(original.clone());
+        let error = ResourcePending::add_progress(error, 32);
+        let error = ResourcePending::add_progress(error, 64);
+        let detail = ResourcePending::detail(&error).unwrap();
+        assert_eq!(detail.progress, 96);
+        let wait = ResourcePending::from_io(&error).unwrap();
+        assert!(Arc::ptr_eq(&wait, &original));
+        let task = Arc::new(Task(AtomicUsize::new(0)));
+        let target: Arc<dyn IoWake> = task.clone();
+        let signal = IoSignal::new(2, Arc::downgrade(&target));
+        let interest = wait
+            .subscribe(&signal)
+            .pop()
+            .unwrap()
+            .with_resource_wait(wait)
+            .retain_signal(signal.clone());
+        drop(original);
+        drop(error);
+        assert_eq!(interest.deadline(), Some(deadline));
+        queue.notify_atomic();
+        assert_eq!(task.0.load(Ordering::Relaxed), 1);
+        signal.reset();
+        drop(interest);
+        assert!(queue.queue.is_empty());
+        queue.notify_atomic();
+        assert!(!signal.ready());
+        let raw = crate::io::Error::from_raw_os_error(11);
+        let raw = ResourcePending::add_progress(raw, 17);
+        assert_eq!(raw.raw_os_error(), Some(11));
+        assert!(ResourcePending::detail(&raw).is_none());
     }
 }

@@ -280,7 +280,7 @@ fn original_uring_body_keeps_accepted_resources_without_a_join_in_blocking_and_a
                 )
                 .unwrap());
             let mut root = k.processes.get_mut(&1).unwrap();
-            eprintln!("original-uring CPUs={cpus} slots={slots} filtered={filtered} flags={flags} marker={:?} cohorts={} returned={:?}", root.memory.read_array::<4>(0x2800).unwrap(), k.parallel_rounds, k.cohort_return_syscalls);
+            std::eprintln!("original-uring CPUs={cpus} slots={slots} filtered={filtered} flags={flags} marker={:?} cohorts={} returned={:?}", root.memory.read_array::<4>(0x2800).unwrap(), k.parallel_rounds, k.cohort_return_syscalls);
             assert_eq!(
                 root.memory.read_array::<4>(0x2800).unwrap(),
                 1u32.to_le_bytes()

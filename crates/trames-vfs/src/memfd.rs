@@ -363,7 +363,9 @@ impl Vfs {
         &mut self,
         name: &[u8],
         flags: u32,
-        backing: impl FnOnce(trames_shared::SharedBudget) -> std::io::Result<trames_shared::SharedFile>,
+        backing: impl FnOnce(
+            trames_shared::SharedBudget,
+        ) -> trames_shared::io::Result<trames_shared::SharedFile>,
     ) -> Result<u32> {
         let reservation = self.shared_files().reserve()?;
         let open = self.memfd_open_with(name, flags, backing)?;
@@ -383,7 +385,9 @@ impl Vfs {
         &mut self,
         name: &[u8],
         flags: u32,
-        backing: impl FnOnce(trames_shared::SharedBudget) -> std::io::Result<trames_shared::SharedFile>,
+        backing: impl FnOnce(
+            trames_shared::SharedBudget,
+        ) -> trames_shared::io::Result<trames_shared::SharedFile>,
     ) -> Result<OpenDescription> {
         let mut fs = self.fs.borrow_mut();
         fs.admit_inode()?;

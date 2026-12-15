@@ -912,7 +912,7 @@ impl FileWork {
             _ => self.proc_wait.iter().all(|page| page.ready()),
         }
     }
-    pub fn wait_sources(&self, signal: &Arc<IoSignal>) -> std::io::Result<TransferWait> {
+    pub fn wait_sources(&self, signal: &Arc<IoSignal>) -> trames_shared::io::Result<TransferWait> {
         // Observe changes before checking readiness; another contender can
         // acquire/release this original transaction during those checks.
         let resource_changes = self
@@ -941,7 +941,10 @@ impl FileWork {
         }
         Ok(wait)
     }
-    fn resource_wait_sources(&self, signal: &Arc<IoSignal>) -> std::io::Result<TransferWait> {
+    fn resource_wait_sources(
+        &self,
+        signal: &Arc<IoSignal>,
+    ) -> trames_shared::io::Result<TransferWait> {
         if let Some(wait) = self.resource_wait.as_ref().filter(|wait| !wait.ready()) {
             return Ok(TransferWait {
                 subscriptions: wait.subscribe(signal),
@@ -996,7 +999,7 @@ impl FileWork {
                 .map(|fd| (fd, writing))
                 .collect();
             if subscriptions.is_empty() && native.is_empty() {
-                return Err(std::io::Error::last_os_error());
+                return Err(trames_shared::io::Error::last_os_error());
             }
             return Ok(TransferWait {
                 subscriptions,

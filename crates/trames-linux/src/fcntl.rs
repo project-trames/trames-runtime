@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Short controls share the same original OFD/credential ABI on every executor.
+#[cfg(test)]
+use trames_shared::prelude::*;
 use trames_vfs::{DescriptorFactory, Errno};
 pub(crate) fn short(factory: &DescriptorFactory, args: [u64; 6]) -> Option<Result<u64, Errno>> {
     // These families already retain their own creation/lock/async/FileWork state.

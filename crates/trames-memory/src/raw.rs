@@ -329,6 +329,7 @@ publication_word!(
 );
 #[cfg(test)]
 mod tests {
+    use alloc::{vec, vec::Vec};
     #[cfg(any(unix, windows))]
     struct Guarded {
         base: *mut u8,
@@ -456,6 +457,7 @@ mod tests {
 
 #[cfg(test)]
 mod scalar_tests {
+    use alloc::vec::Vec;
     #[test]
     fn ordinary_exact_width_reads_preserve_unaligned_and_tail_bytes() {
         let bytes: Vec<u8> = (0..65).map(|i| (i * 19) as u8).collect();

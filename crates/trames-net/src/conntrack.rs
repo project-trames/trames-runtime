@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Namespace-local connection tracking and reversible packet NAT.
+use trames_shared::prelude::*;
 #[path = "conntrack_icmp.rs"]
 mod icmp;
 use crate::virtualnet::packet::{self, Tuple};

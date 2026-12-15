@@ -12,6 +12,7 @@ use std::{sync::Mutex, sync::RwLock};
 use trames_memory::{
     CgroupMemoryKind, CgroupReclaim, MappedResidents, MemoryCgroup, SharedPage, PAGE_SIZE,
 };
+use trames_shared::prelude::*;
 
 const MAX_PAGES: usize = 256;
 const MISS_SCAN: usize = 32;

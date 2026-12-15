@@ -138,7 +138,7 @@ fn final_dispatch_family_and_canonical_errors_complete_on_source() {
                 true
             )
             .unwrap());
-        eprintln!("final-dispatch CPUs={cpus} slots={slots} filter={filtered} cohorts={} returned={:?} scopes={}", k.parallel_rounds, k.cohort_return_syscalls, k.vm_checkpoint_groups);
+        std::eprintln!("final-dispatch CPUs={cpus} slots={slots} filter={filtered} cohorts={} returned={:?} scopes={}", k.parallel_rounds, k.cohort_return_syscalls, k.vm_checkpoint_groups);
         for pid in [1, 2] {
             let mut p = k.processes.get_mut(&pid).unwrap();
             assert_eq!(

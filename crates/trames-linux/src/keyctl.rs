@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use trames_memory::{CopiedOutput, CpuMemory, MemoryError};
+use trames_shared::prelude::*;
 use trames_vfs::{Credentials, Errno, KeyRegistry, SessionKeys};
 
 pub fn keyctl(

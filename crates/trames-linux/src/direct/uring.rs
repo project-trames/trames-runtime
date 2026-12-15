@@ -283,7 +283,9 @@ pub(super) use poll::PollWait;
 use wait::RingWaitOps;
 
 impl Wait {
-    pub(super) fn direct_wait_interests(&self) -> std::io::Result<Vec<(trames_vfs::HostFd, bool)>> {
+    pub(super) fn direct_wait_interests(
+        &self,
+    ) -> trames_shared::io::Result<Vec<(trames_vfs::HostFd, bool)>> {
         self.sources.direct_wait_interests()
     }
 }

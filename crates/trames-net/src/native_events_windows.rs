@@ -13,10 +13,10 @@ impl Events {
             .ok()
             .map(Self)
     }
-    pub fn duplicate(&self) -> std::io::Result<OwnedFd> {
+    pub fn duplicate(&self) -> trames_shared::io::Result<OwnedFd> {
         self.0.duplicate()
     }
-    pub fn sample(&mut self) -> std::io::Result<[u64; 2]> {
+    pub fn sample(&mut self) -> trames_shared::io::Result<[u64; 2]> {
         self.0.sample()
     }
 }

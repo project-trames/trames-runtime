@@ -4,6 +4,7 @@
 use alloc::sync::Arc;
 use core::{sync::atomic::AtomicUsize, sync::atomic::Ordering::Relaxed};
 use std::{sync::mpsc, sync::Mutex, thread};
+use trames_shared::prelude::*;
 pub(crate) trait Work: Send + 'static {
     fn run(self);
     fn fail(self);

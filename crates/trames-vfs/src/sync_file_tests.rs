@@ -18,14 +18,14 @@ fn native_points_wake_from_actual_host_events_and_merge_with_software_points() {
         fn ready(&self) -> trames_platform::dxg::Result<bool> {
             Ok(self.0.load(Ordering::Acquire))
         }
-        fn descriptor(&self) -> std::io::Result<trames_platform::fd::OwnedFd> {
+        fn descriptor(&self) -> trames_shared::io::Result<trames_platform::fd::OwnedFd> {
             self.1.as_fd().try_clone_to_owned()
         }
     }
     struct Target(Arc<HostEvents>);
     impl IoWake for Target {
         fn wake_io(&self, _: &Arc<IoSignal>) {}
-        fn host_events(&self) -> std::io::Result<Option<Arc<HostEvents>>> {
+        fn host_events(&self) -> trames_shared::io::Result<Option<Arc<HostEvents>>> {
             Ok(Some(self.0.clone()))
         }
     }

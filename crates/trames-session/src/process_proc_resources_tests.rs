@@ -264,7 +264,7 @@ fn complete_task_proc_memory_family_and_uring_use_original_resources_without_hos
             )
             .unwrap());
         let root = k.processes.get_mut(&1).unwrap();
-        eprintln!(
+        std::eprintln!(
             "original task-proc CPUs={cpus} slots={slots} cohorts={} returned={:?} marker={:?}",
             k.parallel_rounds,
             k.cohort_return_syscalls,

@@ -117,7 +117,7 @@ fn guest_file_cache_advice_and_live_fd_replacement_complete_on_source() {
                 true
             )
             .unwrap());
-        eprintln!("file-advice CPUs={cpus} slots={slots} filter={filtered} cohorts={} returned={:?} scopes={}", k.parallel_rounds, k.cohort_return_syscalls, k.vm_checkpoint_groups);
+        std::eprintln!("file-advice CPUs={cpus} slots={slots} filter={filtered} cohorts={} returned={:?} scopes={}", k.parallel_rounds, k.cohort_return_syscalls, k.vm_checkpoint_groups);
         for pid in [1, 2] {
             let mut p = k.processes.get_mut(&pid).unwrap();
             assert_eq!(

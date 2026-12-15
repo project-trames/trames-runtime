@@ -133,7 +133,7 @@ fn nested_wait_cancellation_drops_child_subscriptions_and_oneshot_is_shared() {
 struct NativeWake(Arc<trames_vfs::HostEvents>);
 impl IoWake for NativeWake {
     fn wake_io(&self, _: &Arc<IoSignal>) {}
-    fn host_events(&self) -> std::io::Result<Option<Arc<trames_vfs::HostEvents>>> {
+    fn host_events(&self) -> trames_shared::io::Result<Option<Arc<trames_vfs::HostEvents>>> {
         Ok(Some(self.0.clone()))
     }
 }
@@ -199,8 +199,10 @@ fn generic_socket_host_registration_failure_is_not_a_guest_errno_or_checkpoint()
     struct Broken;
     impl IoWake for Broken {
         fn wake_io(&self, _: &Arc<IoSignal>) {}
-        fn host_events(&self) -> std::io::Result<Option<Arc<trames_vfs::HostEvents>>> {
-            Err(std::io::Error::other("original native observer failure"))
+        fn host_events(&self) -> trames_shared::io::Result<Option<Arc<trames_vfs::HostEvents>>> {
+            Err(trames_shared::io::Error::other(
+                "original native observer failure",
+            ))
         }
     }
     let mut v = Vfs::default();
@@ -485,7 +487,7 @@ fn v2_socket_sync_checkpoint_keeps_terminal_byte_effect_and_original_ofd() {
     peer.set_nonblocking(true).unwrap();
     assert_eq!(
         peer.recv(&mut bytes).unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
+        trames_shared::io::ErrorKind::WouldBlock
     );
 }
 #[test]

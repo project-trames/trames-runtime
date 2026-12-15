@@ -4,6 +4,7 @@ use super::MemoryCgroup;
 use crate::{MemoryError, PageWait, SyncCompletion, SyncExecutor, SyncResource};
 use alloc::{sync::Arc, sync::Weak};
 use std::sync::Mutex;
+use trames_shared::prelude::*;
 use trames_shared::{IoSignal, IoSubscription, ResourceWait};
 
 /// Per-resource coalescing and bounded failure. An unchanged dirty generation

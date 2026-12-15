@@ -49,7 +49,7 @@ struct Stream {
     calls: Arc<AtomicUsize>,
 }
 impl Read for Stream {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+    fn read(&mut self, out: &mut [u8]) -> trames_shared::io::Result<usize> {
         self.calls.fetch_add(1, Relaxed);
         self.data.read(out)
     }

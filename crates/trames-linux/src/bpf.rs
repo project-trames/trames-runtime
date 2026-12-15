@@ -4,6 +4,7 @@
 use super::Memory;
 use super::{Access, Linux};
 use trames_memory::CpuMemory;
+use trames_shared::prelude::*;
 use trames_vfs::Errno;
 
 impl Linux {

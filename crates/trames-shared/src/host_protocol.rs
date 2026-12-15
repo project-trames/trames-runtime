@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original protocol resources run on existing executors, independently of guest waits.
+use crate::io;
+use crate::prelude::*;
 use crate::time::Instant;
 use crate::{HostEvents, HostFd, HostSubscription, IoSignal, IoSubscription, IoWake, Readiness};
 use alloc::{collections::BTreeMap, collections::BTreeSet, sync::Arc, sync::Weak};
 use core::{sync::atomic::AtomicBool, sync::atomic::Ordering::Relaxed};
-use std::{io, sync::Mutex};
+use std::sync::Mutex;
 pub type ProtocolInterests = (Vec<(usize, HostFd)>, Option<Instant>);
 
 /// Owns transport state only. Never add task, CPU, memory or syscall authority.

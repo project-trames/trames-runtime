@@ -7,17 +7,17 @@ use trames_platform::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 #[cfg(target_vendor = "apple")]
 pub(super) fn urgent_queue(
     socket: trames_platform::fd::BorrowedFd<'_>,
-) -> std::io::Result<OwnedFd> {
+) -> trames_shared::io::Result<OwnedFd> {
     use nix::libc;
     let raw = unsafe { libc::kqueue() };
     if raw < 0 {
-        return Err(std::io::Error::last_os_error());
+        return Err(trames_shared::io::Error::last_os_error());
     }
     // SAFETY: kqueue returned a new descriptor; the watched socket is live.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
     // SAFETY: F_SETFD sets descriptor flags on our owned queue.
     if unsafe { libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-        return Err(std::io::Error::last_os_error());
+        return Err(trames_shared::io::Error::last_os_error());
     }
     let event = libc::kevent {
         ident: socket.as_raw_fd() as usize,
@@ -29,7 +29,7 @@ pub(super) fn urgent_queue(
     };
     // SAFETY: one change record and no output records.
     if unsafe { libc::kevent(raw, &event, 1, core::ptr::null_mut(), 0, core::ptr::null()) } < 0 {
-        return Err(std::io::Error::last_os_error());
+        return Err(trames_shared::io::Error::last_os_error());
     }
     Ok(fd)
 }
@@ -38,7 +38,7 @@ pub(super) struct Events {
     epoch: [u64; 2],
 }
 impl Events {
-    pub fn duplicate(&self) -> std::io::Result<OwnedFd> {
+    pub fn duplicate(&self) -> trames_shared::io::Result<OwnedFd> {
         use trames_platform::fd::AsFd;
         self.fd.as_fd().try_clone_to_owned()
     }

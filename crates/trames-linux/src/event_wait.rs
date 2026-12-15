@@ -9,6 +9,7 @@ use alloc::sync::Arc;
 use core::time::Duration;
 use std::sync::Mutex;
 use trames_memory::CpuMemory;
+use trames_shared::prelude::*;
 use trames_shared::time::Instant;
 use trames_vfs::{
     DirectFd, DirectFds, DirectPoll, Errno, IoSignal, IoSubscription, OfdIdentity, Vfs,

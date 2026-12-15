@@ -2,11 +2,13 @@
 //! An existing idle executor drives host readiness. No reactor/service thread.
 //! Each pending call owns a distinct duplicate FD and one-shot registration;
 //! several readers/writers on one open description cannot overwrite each other.
+use crate::io;
+use crate::prelude::*;
 use crate::time::Instant;
 use crate::IoSignal;
 use alloc::{collections::BTreeMap, sync::Arc, sync::Weak};
 use core::{sync::atomic::AtomicBool, sync::atomic::Ordering};
-use std::{io, io::Read, io::Write, sync::Mutex};
+use std::{io::Read, io::Write, sync::Mutex};
 use trames_platform::{
     fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
     unix_net::UnixStream,
