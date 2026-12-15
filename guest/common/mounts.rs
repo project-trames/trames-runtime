@@ -3,9 +3,16 @@
 //! No pathname, device or mount request crosses the provider boundary.
 use super::{cgroup, parent, ramfs::Ram, Node, Root, Vec, DIR, FILE, MAX, NULL};
 use crate::files::pty::Instance;
-use alloc::{borrow::Cow, collections::BTreeMap, rc::Rc};
+use alloc::{borrow::Cow, boxed::Box, collections::BTreeMap, rc::Rc};
 use trames_kernel::files::{mount::*, terminal::devpts::DevptsOptions};
 
+#[path = "mount_backing.rs"]
+mod backing;
+#[path = "mount_pivot.rs"]
+mod pivot;
+pub(crate) use pivot::TaskRoot;
+const TOP: usize = usize::MAX;
+use backing::{lane, ARCHIVE, STORE};
 #[path = "mount_propagation.rs"]
 mod events;
 #[path = "mount_namespace.rs"]
@@ -16,16 +23,16 @@ mod list;
 use events::State;
 use propagation::Change;
 
-const SLOTS: usize = 32;
-// A private shmem superblock has no namespace edge. It must remain
-// available even when all public mount slots have been occupied.
-const SHMEM: usize = SLOTS;
+// Reserve the first slot for anonymous shmem. Public slots grow on
+// demand. No slot index or traversal bitmap defines namespace policy.
+const SHMEM: usize = 0;
 pub(super) const FIXED: usize = 32;
 pub(super) const RAM_WIDTH: usize = 4096;
 // ID stride, not an allocation. Leave room for devpts and numeric proc
 // leaves without shrinking the number of pinned process records.
-pub(super) const WIDTH: usize = 8192;
-pub(super) const BUILTIN: usize = MAX + (SLOTS + 1) * WIDTH;
+pub(super) const WIDTH: usize = 1 << 16;
+const _: () = assert!(WIDTH >= MAX);
+pub(super) const BUILTIN: usize = MAX + (1usize << 32) * WIDTH;
 pub(super) const STORE_BASE: usize = BUILTIN + WIDTH;
 
 const fn entry(name: &'static [u8], mode: u32, data: &'static [u8]) -> Node<'static> {
@@ -96,6 +103,7 @@ pub(super) const PROC: &[Node] = &[
     dir(b"/proc/sys/fs"),
     entry(b"/proc/sys/fs/file-max", FILE | 0o644, b""),
     entry(b"/proc/sys/fs/file-nr", FILE | 0o444, b""),
+    entry(b"/proc/sys/fs/mount-max", FILE | 0o644, b""),
     entry(b"/proc/sys/fs/nr_open", FILE | 0o644, b""),
     dir(b"/proc/sys/kernel"),
     entry(b"/proc/sys/kernel/cap_last_cap", FILE | 0o444, b""),
@@ -135,6 +143,7 @@ pub struct Tree {
 impl Tree {
     pub fn kind(&self) -> &'static [u8] {
         match self.nodes[0].name {
+            b"/" => b"trames",
             b"/cgroup2" => b"cgroup2",
             b"/sys" => b"sysfs",
             b"/dev" => b"devtmpfs",
@@ -231,6 +240,12 @@ impl Mount {
     }
     // Kernel tree aliases share inode identity independent of attachment.
     pub(super) fn number(&self, owner: &Root, id: usize) -> u64 {
+        if self.tree.device == ARCHIVE {
+            return (index(id) + 1) as u64;
+        }
+        if self.tree.device == STORE {
+            return owner.number(owner.grant_id(id));
+        }
         if self.tree.magic == cgroup::MAGIC {
             return owner.3.domains.number(id);
         }
@@ -243,6 +258,12 @@ impl Mount {
         index(id) == self.first
     }
     pub(super) fn node<'a>(&'a self, owner: &'a Root, id: usize) -> Node<'a> {
+        if self.tree.device == ARCHIVE {
+            return owner.archive_node(index(id));
+        }
+        if self.tree.device == STORE {
+            return owner.node(owner.grant_id(id));
+        }
         if let Some(r) = owner.ram(id) {
             return r.node(id);
         }
@@ -258,6 +279,21 @@ impl Mount {
         id - index(id) + i
     }
     pub(super) fn child(&self, owner: &Root, dir: usize, part: &[u8]) -> Result<usize, u32> {
+        if self.tree.device == ARCHIVE {
+            let real = index(dir);
+            if owner.3.builtin_proc && owner.node(real).name == b"/proc" {
+                return Err(2);
+            }
+            return owner.archive_child(real, part).map(|i| self.local(dir, i));
+        }
+        if self.tree.device == STORE {
+            return owner
+                .1
+                .as_ref()
+                .unwrap()
+                .child(owner.grant_id(dir), part)
+                .map(|id| owner.in_view(dir, id));
+        }
         if let Some(pts) = owner.pts(dir) {
             return pts.child(dir, part).ok_or(2);
         }
@@ -291,6 +327,24 @@ impl Mount {
         if self.tree.magic == cgroup::MAGIC {
             return owner.3.domains.next(dir, pos);
         }
+        if self.tree.device == ARCHIVE {
+            let real = index(dir);
+            if owner.3.builtin_proc && owner.node(real).name == b"/proc" {
+                return None;
+            }
+            return owner
+                .archive_next(real, pos)
+                .map(|(i, name, next)| (self.local(dir, i), name, next));
+        }
+        if self.tree.device == STORE {
+            let v = owner.1.as_ref().unwrap();
+            return v
+                .next(
+                    owner.grant_id(dir),
+                    (pos as usize - 2).saturating_sub(v.base),
+                )
+                .map(|(id, name, next)| (owner.in_view(dir, id), name, next));
+        }
         if (!self.is_root(dir) || self.first != 0) && self.ram.is_some() {
             return owner.ram(dir)?.next(dir, pos);
         }
@@ -318,13 +372,15 @@ pub(super) struct Mounts {
     pub(super) builtin_proc: bool,
     pub(super) processes: super::proc_tasks::Processes,
     pub(super) domains: cgroup::Domains,
-    slots: Vec<Option<Mount>>,
+    slots: Vec<Option<Box<Mount>>>,
+    next_free: usize,
     // A bind or cloned tree has its own flags and namespace edges. Its
     // filesystem stays in this single-owner table until the last view dies.
     rams: BTreeMap<u64, alloc::boxed::Box<Ram>>,
     terminals: BTreeMap<u64, alloc::boxed::Box<Instance>>,
     edges: BTreeMap<(u64, usize), usize>,
     current: u64,
+    boundary: Option<TaskRoot>,
     views: BTreeMap<u64, View>,
     serial: u64,
     next_group: u64,
@@ -333,6 +389,8 @@ impl Mounts {
     pub(super) fn new(builtin_proc: bool) -> Self {
         Self {
             builtin_proc,
+            slots: Vec::from([None]),
+            next_free: 1,
             views: BTreeMap::from([(0, View::initial())]),
             ..Self::default()
         }
@@ -345,6 +403,11 @@ impl Mounts {
     }
     // Preserve detached subtrees as a unit, including their internal edges,
     // while any open description or cwd can still traverse them.
+    fn children(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+        self.edges
+            .range((0, base(i))..(0, base(i + 1)))
+            .map(|(_, &child)| slot(child).unwrap())
+    }
     fn group(&self, mut i: usize) -> Option<usize> {
         loop {
             let m = self.slots[i].as_ref().unwrap();
@@ -367,21 +430,34 @@ impl Mounts {
     }
     fn collect(&mut self) {
         self.collect_views();
-        let mut keep = 1u64 << SHMEM;
-        let mut groups = [None; SLOTS + 1];
+        if !self
+            .slots
+            .iter()
+            .skip(1)
+            .flatten()
+            .any(|m| m.covered.is_none())
+        {
+            return;
+        }
+        let mut keep = alloc::vec![false;self.slots.len()];
+        keep[SHMEM] = true;
+        let groups = self.roots();
         for (i, item) in self.slots.iter().enumerate() {
             if let Some(m) = item {
-                groups[i] = self.group(i);
-                if let Some(g) = groups[i] {
-                    if m.busy() || Rc::strong_count(&m.context) > 1 {
-                        keep |= 1 << g;
-                    }
+                if m.busy() || Rc::strong_count(&m.context) > 1 {
+                    keep[groups[i]] = true;
                 }
+            }
+        }
+        for (i, m) in self.slots.iter().enumerate() {
+            if m.as_ref().is_some_and(|m| m.covered.is_some()) && groups[i] == i {
+                keep[i] = true;
             }
         }
         let mut lost_group = false;
         for (i, item) in self.slots.iter_mut().enumerate() {
-            if groups[i].is_some_and(|g| keep & (1 << g) == 0) {
+            if item.is_some() && !keep[groups[i]] {
+                self.next_free = self.next_free.min(i);
                 let removed = item.take().unwrap();
                 lost_group |= removed.state.shared.is_some();
                 if let Some(id) = removed.covered {
@@ -416,7 +492,7 @@ impl Root {
         self.3.cross(id)
     }
     pub fn mounted(&self, id: usize) -> Option<&Mount> {
-        self.3.slots.get(slot(id)?)?.as_ref()
+        self.3.slots.get(slot(id)?)?.as_deref()
     }
     pub fn pts(&self, id: usize) -> Option<&Instance> {
         self.3.terminals.get(&self.mounted(id)?.pts?).map(|p| &**p)
@@ -449,10 +525,18 @@ impl Root {
         let r = self.ram_root(id)?;
         (!(1..FIXED).contains(&index(id))).then_some(r)
     }
+    pub(super) fn grant_busy(&self, flags: Option<u64>) -> bool {
+        self.3.slots.iter().flatten().any(|m| {
+            m.tree.device == STORE
+                && flags.is_none_or(|flags| flags & MS_RDONLY != 0 && m.writers_active())
+        })
+    }
     pub fn read_only(&self, id: usize) -> bool {
         self.volume_flags(id)
             .is_some_and(|flags| flags & MS_RDONLY != 0)
-            || self.mounted(id).is_some_and(|m| m.flags & MS_RDONLY != 0)
+            || self
+                .mounted(id)
+                .is_some_and(|m| m.tree.device == ARCHIVE || m.flags & MS_RDONLY != 0)
             || self.ram_root(id).is_some_and(|r| r.readonly)
     }
     pub fn noexec(&self, id: usize) -> bool {
@@ -517,6 +601,12 @@ impl Root {
     pub(super) fn view_parent(&self, mut id: usize) -> Result<usize, u32> {
         while let Some(m) = self.mounted(id) {
             if !m.is_root(id) {
+                if m.tree.device == ARCHIVE {
+                    return Ok(m.local(id, self.find(parent(self.node(id).name))?));
+                }
+                if m.tree.device == STORE {
+                    return Ok(self.in_view(id, self.1.as_ref().unwrap().parent(self.grant_id(id))));
+                }
                 if m.tree.magic == cgroup::MAGIC {
                     return Ok(self.3.domains.parent(id));
                 }
@@ -535,7 +625,7 @@ impl Root {
                     .ok_or(2u32)?;
                 return Ok(m.local(id, i));
             }
-            let Some(target) = m.covered else {
+            let Some(target) = m.covered.filter(|&id| id != TOP) else {
                 return Ok(id);
             };
             id = target;
@@ -545,7 +635,13 @@ impl Root {
     pub(super) fn view_path(&self, mut dir: usize) -> Result<Cow<'_, [u8]>, u32> {
         let mut parts = Vec::new();
         while let Some(m) = self.mounted(dir) {
-            if m.tree.magic == cgroup::MAGIC {
+            if m.tree.device == STORE {
+                parts.push(self.store_relative(dir, m.first)?);
+            } else if m.tree.device == ARCHIVE && m.first == 0 {
+                if index(dir) != 0 {
+                    parts.push(self.node(dir).name.to_vec());
+                }
+            } else if m.tree.magic == cgroup::MAGIC {
                 parts.push(self.3.domains.relative(dir, m.first)?)
             } else if let Some(r) = self.ram(dir) {
                 parts.push(r.relative(dir, m.first)?);
@@ -555,27 +651,30 @@ impl Root {
             }
             dir = m.covered.ok_or(2u32)?;
         }
-        let mut path = self.directory_path(dir)?.into_owned();
+        let mut path = if dir == TOP {
+            Vec::new()
+        } else {
+            self.directory_path(dir)?.into_owned()
+        };
         for part in parts.into_iter().rev() {
             path.extend_from_slice(&part);
+        }
+        if path.is_empty() {
+            path.push(b'/');
         }
         Ok(Cow::Owned(path))
     }
     fn target_pin(&self, target: usize) -> Result<Option<Rc<()>>, u32> {
+        self.target_pin_in(self.3.current, target)
+    }
+    fn target_pin_in(&self, space: u64, target: usize) -> Result<Option<Rc<()>>, u32> {
         if target == 0 {
             return Err(16);
-        }
-        if self.node(target).kind() != DIR {
-            return Err(20);
         }
         if self.node(target).name.is_empty() {
             return Err(2);
         }
-        if self
-            .3
-            .edges
-            .contains_key(&Mounts::key(self.3.current, target))
-        {
+        if self.3.edges.contains_key(&Mounts::key(space, target)) {
             return Err(16);
         }
         Ok(
@@ -587,6 +686,9 @@ impl Root {
         )
     }
     pub fn attach_tree(&mut self, target: usize, tree: Tree, flags: u64) -> Result<(), u32> {
+        if self.node(target).kind() != DIR {
+            return Err(20);
+        }
         let guard = self.target_pin(target)?;
         if slot(target).is_some_and(|i| !self.3.local(i)) {
             return Err(22);
@@ -639,10 +741,12 @@ impl Root {
                 .3
                 .slots
                 .iter()
-                .position(Option::is_none)
-                .unwrap_or(self.3.slots.len());
-            if i >= SLOTS {
-                return Err(28);
+                .enumerate()
+                .skip(self.3.next_free)
+                .find(|(_, m)| m.is_none())
+                .map_or(self.3.slots.len(), |(i, _)| i);
+            if i == self.3.slots.len() {
+                self.3.slots.try_reserve(1).map_err(|_| 12u32)?;
             }
             i
         };
@@ -664,7 +768,9 @@ impl Root {
             })
         };
         let source_pin = source.and_then(|id| {
-            if self.domain(id) || self.proc_numeric(id) {
+            if self.store_view(id) {
+                self.pin(self.grant_id(id))
+            } else if self.domain(id) || self.proc_numeric(id) {
                 self.pin(id)
             } else {
                 self.ram(id).map(|r| r.pin(id))
@@ -703,7 +809,10 @@ impl Root {
         if i >= self.3.slots.len() {
             self.3.slots.resize_with(i + 1, || None);
         }
-        self.3.slots[i] = Some(m);
+        self.3.slots[i] = Some(Box::new(m));
+        if !shmem {
+            self.3.next_free = i + 1;
+        }
         Ok(base(i) + first)
     }
     fn link_tree(&mut self, id: usize, target: usize, guard: Option<Rc<()>>) {
@@ -719,9 +828,12 @@ impl Root {
         self.3.edges.insert(Mounts::key(space, target), id);
     }
     pub fn move_tree(&mut self, id: usize, target: usize) -> Result<(), u32> {
+        if (self.node(id).kind() == DIR) != (self.node(target).kind() == DIR) {
+            return Err(20);
+        }
         let source = slot(id).ok_or(22u32)?;
         let m = self.mounted(id).ok_or(22u32)?;
-        if !m.is_root(id) || !m.movable {
+        if !m.is_root(id) || m.covered == Some(TOP) || !m.movable {
             return Err(22);
         }
         if self.3.owner(source).is_some_and(|s| s != self.3.current)
@@ -753,18 +865,21 @@ impl Root {
         self.publish_tree(id, target, guard)
     }
     fn clone_one(&mut self, id: usize) -> Result<usize, u32> {
+        if slot(id).is_none() {
+            return self.copy_launch(id, false);
+        }
         let m = self.mounted(id).ok_or(22u32)?;
         if m.state.unbindable {
             return Err(22);
         }
-        if self.node(id).kind() != DIR {
-            return Err(95);
-        }
         self.detached_tree(m.tree, Some(id), m.flags)
     }
     fn within(&self, mut target: usize, ancestor: usize) -> bool {
-        if slot(target) != slot(ancestor) {
+        if target == TOP || slot(target) != slot(ancestor) {
             return false;
+        }
+        if slot(target).is_none() {
+            return self.launch_contains(target, ancestor);
         }
         while target != ancestor {
             if self.mount_root(target) {
@@ -796,19 +911,10 @@ impl Root {
         let mut next = 0;
         while let Some(&(source, clone)) = views.get(next) {
             next += 1;
-            let children: Vec<_> = self
-                .3
-                .edges
-                .iter()
-                .filter_map(|(&(_, target), &child)| {
-                    self.within(target, source).then_some((target, child))
-                })
-                .collect();
-            for (target, child) in children {
-                if self.mounted(child).unwrap().state.unbindable {
+            for (dst, child) in self.copy_children(source, clone) {
+                if self.parent_state(child).unbindable {
                     continue;
                 }
-                let dst = clone - index(clone) + index(target);
                 let pin = self.target_pin(dst)?;
                 let member = self.clone_one(child)?;
                 self.link_tree(member, dst, pin);
@@ -837,16 +943,16 @@ impl Root {
         } else {
             Some(Change::decode(a.propagation).map_err(|e| e.0)?)
         };
-        if id == 0 && (a.set | a.clear) != 0 {
+        if slot(id).is_none() && (a.set | a.clear) != 0 {
             return Err(95);
         }
         let selected = self.selected(id, recursive)?;
         for (i, m) in self.3.slots.iter().enumerate() {
             let Some(m) = m else { continue };
-            if selected & (1 << i) == 0 {
+            if !selected[i] {
                 continue;
             }
-            if a.set & !m.flags & MS_RDONLY != 0 && m.ram.is_some() {
+            if a.set & !m.flags & MS_RDONLY != 0 && (m.ram.is_some() || m.tree.device == STORE) {
                 if m.writers_active() {
                     return Err(16);
                 }
@@ -854,10 +960,10 @@ impl Root {
             }
         }
         if let Some(change) = change {
-            self.apply_change(id, selected, change)?;
+            self.apply_change(id, recursive, &selected, change)?;
         }
         for (i, m) in self.3.slots.iter_mut().enumerate() {
-            if selected & (1 << i) != 0 {
+            if selected[i] {
                 let m = m.as_mut().unwrap();
                 m.flags = (m.flags & !a.clear) | a.set;
             }
@@ -908,7 +1014,7 @@ impl Root {
         Ok(())
     }
     pub fn visible_mount(&self, id: usize) -> bool {
-        id == 0 || self.attached(id).is_ok()
+        self.launch_root(id) || self.attached(id).is_ok()
     }
     fn attached(&self, id: usize) -> Result<usize, u32> {
         let i = slot(id).ok_or(22u32)?;

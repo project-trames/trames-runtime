@@ -89,7 +89,7 @@ enum MountUpdate {
 }
 
 pub(super) struct Volume {
-    original: (u32, u32, u32),
+    pub(super) original: (u32, u32, u32),
     pub(super) flags: u64,
     anchor: Rc<()>,
     writers: Rc<()>,
@@ -500,6 +500,7 @@ impl Root {
     }
     #[cfg(target_arch = "aarch64")]
     pub fn writable_dir(&self, id: usize) -> bool {
+        let id = self.grant_id(id);
         if self.ram(id).is_some() {
             return self.node(id).kind() == DIR;
         }
@@ -508,12 +509,14 @@ impl Root {
             .is_some_and(|v| v.dir == id || id >= v.base && v.node(id - v.base).kind() == DIR)
     }
     pub fn writable(&self, id: usize) -> bool {
+        let id = self.grant_id(id);
         if self.ram(id).is_some() {
-            return !self.mount_root(id);
+            return !self.mount_root(id) || self.node(id).kind() != DIR;
         }
         self.1.as_ref().is_some_and(|v| id >= v.base)
     }
     pub fn length(&self, id: usize) -> usize {
+        let id = self.grant_id(id);
         if let Some(r) = self.ram(id) {
             return r.length(id);
         }
@@ -525,6 +528,7 @@ impl Root {
         self.node(id).data.len()
     }
     pub fn link_data(&self, id: usize) -> &[u8] {
+        let id = self.grant_id(id);
         if let Some(r) = self.ram(id) {
             return r.target(id);
         }
@@ -537,6 +541,7 @@ impl Root {
     }
     // Some(empty) is EOF, None is a miss. Static data remains contiguous.
     pub fn range(&self, id: usize, pos: usize) -> Option<&[u8]> {
+        let id = self.grant_id(id);
         if let Some(r) = self.ram(id) {
             return Some(r.range(id, pos));
         }
@@ -560,6 +565,7 @@ impl Root {
     // One pin per open description. dup, fork, parked calls and SCM_RIGHTS
     // all keep that description alive without a descriptor-table scan.
     pub fn pin(&self, index: usize) -> Option<Rc<()>> {
+        let index = self.grant_id(index);
         if self.proc_numeric(index) {
             return Some(self.proc_pin(index));
         }
@@ -579,6 +585,7 @@ impl Root {
         Some(v.pins[index.checked_sub(v.base)?].clone())
     }
     pub fn revision(&self, index: usize) -> u64 {
+        let index = self.grant_id(index);
         if let Some(r) = self.ram(index) {
             return r.revision(index);
         }
@@ -588,6 +595,7 @@ impl Root {
             .map_or(0, |i| v.objects[v.leaves[i].object].revision)
     }
     pub fn entry(&self, index: usize) -> Entry<'_> {
+        let index = self.grant_id(index);
         if let Some(r) = self.ram(index).filter(|_| !self.mount_root(index)) {
             return r.entry(index);
         }
@@ -622,9 +630,10 @@ impl Root {
         if let Some(m) = self.mounted(index) {
             return m.number(self, index);
         }
-        index as u64 + 1
+        self.builtin_inode(index).unwrap_or(index as u64 + 1)
     }
     pub fn links(&self, index: usize) -> Result<u32, u32> {
+        let index = self.grant_id(index);
         if let Some(r) = self.ram(index) {
             return Ok(r.links(index));
         }
@@ -687,6 +696,11 @@ impl Root {
         op: u64,
         extra: &[u8],
     ) -> Result<usize, u32> {
+        if self.store_view(dir) && self.read_only(dir) {
+            return Err(30);
+        }
+        let view = dir;
+        let dir = self.grant_id(dir);
         let v = self.1.as_mut().ok_or(30u32)?;
         let (mode, owner) = inode.map_or((0, 0), |i| (i.mode & 0o7777, pack(i.uid, i.gid)));
         let arg = v.location(dir, mode)?;
@@ -706,13 +720,21 @@ impl Root {
         } else {
             v.submit(op, id, arg, &[part, &[0], extra].concat(), owner)?
         }
-        Ok(v.base + id)
+        let real = v.base + id;
+        Ok(self.in_view(view, real))
     }
     pub fn unlink(&mut self, index: usize) -> Result<(), u32> {
+        if self.store_view(index) && self.read_only(index) {
+            return Err(30);
+        }
         let (v, id) = self.grant(index)?;
         v.request(REMOVE, id, 0, &[])
     }
     pub fn rename(&mut self, index: usize, dir: usize, part: &[u8], flags: u32) -> Result<(), u32> {
+        if self.store_view(index) && self.read_only(index) {
+            return Err(30);
+        }
+        let dir = self.grant_id(dir);
         if !component(part) {
             return Err(36);
         }
@@ -721,11 +743,13 @@ impl Root {
         v.request(RENAME, id, arg, part)
     }
     fn grant(&mut self, index: usize) -> Result<(&mut Volume, usize), u32> {
+        let index = self.grant_id(index);
         let v = self.1.as_mut().ok_or(30u32)?;
         let id = index.checked_sub(v.base).ok_or(30u32)?;
         Ok((v, id))
     }
     pub fn stat_times(&self, index: usize, stat: &mut [u8; 128]) {
+        let index = self.grant_id(index);
         if let Some(r) = self.ram(index) {
             r.times(index).fill(stat);
         } else if let Some(v) = &self.1 {
@@ -737,6 +761,10 @@ impl Root {
         }
     }
     pub fn set_times(&mut self, index: usize, update: Update) -> Result<(), u32> {
+        if self.store_view(index) && self.read_only(index) {
+            return Err(30);
+        }
+        let index = self.grant_id(index);
         let v = self.1.as_mut().ok_or(30u32)?;
         let id = if index == v.dir {
             DIRECTORY_HANDLE
@@ -753,6 +781,7 @@ impl Root {
         value: &[u8],
         flags: u32,
     ) -> Result<(), u32> {
+        let index = self.grant_id(index);
         let v = self.1.as_mut().ok_or(30u32)?;
         let id = if index == v.dir {
             DIRECTORY_HANDLE
@@ -779,6 +808,10 @@ impl Root {
         v.request(op, id, pack(value.len() as u32, flags), name)
     }
     pub fn attributes(&mut self, index: usize, next: Inode, owner: bool) -> Result<(), u32> {
+        if self.store_view(index) && self.read_only(index) {
+            return Err(30);
+        }
+        let index = self.grant_id(index);
         let old = self.node(index).inode();
         let v = self.1.as_mut().ok_or(30u32)?;
         let id = if index == v.dir {
@@ -806,6 +839,9 @@ impl Root {
         keep: bool,
         clear: u32,
     ) -> Result<(), u32> {
+        if self.store_view(index) && self.read_only(index) {
+            return Err(30);
+        }
         let (v, id) = self.grant(index)?;
         let op = if keep { KEEP_SIZE } else { ALLOCATE };
         v.submit(
@@ -817,6 +853,9 @@ impl Root {
         )
     }
     pub fn resize(&mut self, index: usize, len: u64, clear: u32) -> Result<(), u32> {
+        if self.store_view(index) && self.read_only(index) {
+            return Err(30);
+        }
         let (v, id) = self.grant(index)?;
         if len > LIMIT {
             return Err(27);
@@ -824,6 +863,9 @@ impl Root {
         v.submit(RESIZE, id, len, &[], drop_bits(clear, v.node(id).gid))
     }
     pub fn write(&mut self, index: usize, pos: u64, bytes: &[u8], clear: u32) -> Result<(), u32> {
+        if self.store_view(index) && self.read_only(index) {
+            return Err(30);
+        }
         let (v, id) = self.grant(index)?;
         if bytes.is_empty() {
             return Ok(());
@@ -1110,12 +1152,17 @@ impl Root {
         self.1.as_ref().is_some_and(|v| id == v.dir)
     }
     pub fn volume_flags(&self, id: usize) -> Option<u64> {
+        if self.store_view(id) {
+            let ro = self.1.as_ref()?.flags & trames_kernel::files::mount::MS_RDONLY;
+            return Some(self.mounted(id)?.flags | ro);
+        }
         self.1
             .as_ref()
             .filter(|v| id == v.dir || id >= v.base)
             .map(|v| v.flags)
     }
     pub fn volume_writer(&self, id: usize) -> Option<Rc<()>> {
+        let id = self.grant_id(id);
         self.1
             .as_ref()
             .filter(|v| id >= v.base)
@@ -1129,7 +1176,7 @@ impl Root {
     pub fn update_volume(&mut self, flags: Option<u64>) -> Result<(), u32> {
         // The external grant has a single flag set and completion owner.
         // Never unmount it or change its policy behind another namespace.
-        if self.multiple_mount_spaces() {
+        if self.multiple_mount_spaces() || self.grant_busy(flags) {
             return Err(16);
         }
         let v = self.1.as_mut().ok_or(22u32)?;
@@ -1147,6 +1194,7 @@ impl Root {
     }
 
     pub fn flush(&mut self, index: usize, data_only: bool) -> Result<(), u32> {
+        let index = self.grant_id(index);
         if self.ram(index).is_some() {
             return Ok(());
         }

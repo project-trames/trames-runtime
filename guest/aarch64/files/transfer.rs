@@ -16,12 +16,18 @@ pub(super) struct Control {
     pub(super) inode: u64,
     pub(super) owner: u32,
     pub(super) watch: Option<ProcWatch>,
+    boundary: Option<crate::root::TaskRoot>,
     image: RefCell<alloc::vec::Vec<u8>>,
 }
 impl Control {
-    pub(super) fn new(inode: u64, watch: Option<(Rc<event::Notify>, u16)>) -> Self {
+    pub(super) fn new(
+        inode: u64,
+        boundary: Option<crate::root::TaskRoot>,
+        watch: Option<(Rc<event::Notify>, u16)>,
+    ) -> Self {
         Self {
             inode,
+            boundary,
             watch: watch.map(|(source, normal)| ProcWatch {
                 seen: core::cell::Cell::new(source.epoch()),
                 source,
@@ -180,6 +186,7 @@ impl Transfer {
                 self.id,
                 control.owner,
                 control.watch.as_ref().map(|w| &w.source),
+                control.boundary.as_ref(),
             ) {
                 Ok(data) => *control.image.borrow_mut() = data,
                 Err(e) => return Step::Ready(Err(e)),

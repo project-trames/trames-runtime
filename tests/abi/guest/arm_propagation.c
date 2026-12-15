@@ -191,7 +191,10 @@ static int root(void){
 static int capacity(void){
     check(!tmp("a") && !mk("a/x") && !mk("a/x/original") && !change("a",shared));
     check(!alias("a","b") && !alias("a","c"));
-    for(int i=0;i<27;i++)check(!tmp("d"));
+    int limit=call(56,cwd,"/proc/sys/fs/mount-max",1);
+    // Three implicit mounts, three peers, 128 overmounts, two free.
+    check(limit>=0 && call(64,limit,"136",3)==3);
+    for(int i=0;i<128;i++)check(!tmp("d"));
     for(int i=0;i<50;i++)check(tmp("a/x")==-28 && exists("a/x/original") && exists("b/x/original") && exists("c/x/original"));
     check(!um("d",0) && !tmp("b/x") && !mk("b/x/ok") && exists("a/x/ok") && exists("c/x/ok"));
     return 0;
@@ -270,16 +273,18 @@ static int disposal(void){
         }
         check(reap(child) && !exists("a/x/gone"));
     }
-    // Force reservation failure before child publication or parent_tid store.
-    for(int i=0;i<16;i++)check(!tmp("d"));
+    // A large namespace copy does not consume the parent's quota.
+    for(int i=0;i<96;i++)check(!tmp("d"));
+    int limit=call(56,cwd,"/proc/sys/fs/mount-max",1);
+    check(limit>=0 && call(64,limit,"101",3)==3);
     int tid=-1;
-    for(int i=0;i<40;i++)check(six(220,newns|0x100011,0,&tid,0,0,0)==-28 && tid==-1);
-    long child=spawn(0);
-    if(!child)return 0;
-    check(reap(child) && !um("d",0));
-    child=spawn(newns);
-    if(!child)return 0;
-    check(reap(child));
+    long child=six(220,newns|0x100011,0,&tid,0,0,0);
+    if(!child){
+        check(!tmp("b") && tmp("c")==-28 && !um("d",0) && !tmp("c"));
+        return 0;
+    }
+    check(child>0 && tid==child && reap(child));
+    check(!tmp("b") && tmp("c")==-28 && !um("b",0));
     return 0;
 }
 static int rootspace(void){

@@ -385,11 +385,7 @@ impl Epoll {
         }
         let mut items = self.items.borrow_mut();
         // Avoid rescanning every existing registration at each ADD.
-        if op == 1
-            && (items.len() >= limit() as usize
-                || items.len() == items.capacity()
-                || crate::arena::metadata_room() < 8192)
-        {
+        if op == 1 && (items.len() == items.capacity() || crate::arena::metadata_room() < 8192) {
             self.prune(&mut items);
         }
         let target = Rc::downgrade(open);
@@ -404,9 +400,6 @@ impl Epoll {
         let state = WatchState::new(events, data, open.proc_watch().is_some());
         match (op, index) {
             (1, None) => {
-                if items.len() >= limit() as usize {
-                    return Err(28);
-                }
                 if crate::arena::metadata_room() < 8192 {
                     return Err(12);
                 }

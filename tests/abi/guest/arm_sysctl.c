@@ -52,32 +52,37 @@ static int readonly(void){
 }
 static int numeric(void){
     long fd=open(nr,2|512);
-    check(fd>=0 && number(fd)==65536);
+    check(fd>=0 && number(fd)==1048576);
     check(put(fd,"0x80000\n")==8 && number(fd)==524288);
     check(call(64,fd,"0100 \txyz",9)==6 && number(fd)==64);
     check(call(64,fd,"bad",3)==3 && number(fd)==64);
     check(call(62,fd,0,1)==9);
-    check(put(fd,"+100")==-22 && put(fd,"63")==-22 && put(fd,"2147483641")==-22);
+    check(put(fd,"+100")==-22 && put(fd,"63")==-22 && put(fd,"2147483585")==-22);
     check(four(68,fd,1,4,0)==-14 && number(fd)==64);
     struct vector v[]={{"102",3},{"4\n",2}};
     check(call(62,fd,0,0)==0 && call(66,fd,v,2)==5 && number(fd)==1024);
     check(call(62,fd,0,0)==0 && call(65,fd,v,0)==0);
-    check(put(fd,"2147483640")==10 && number(fd)==2147483640);
+    check(put(fd,"2147483584")==10 && number(fd)==2147483584);
+    word top[]={2147483584,2147483584};
+    check(!call(164,7,top,0));
+    check(call(25,fd,0,2147483583)==2147483583);
+    check(call(25,fd,0,2147483584)==-22 && call(24,fd,2147483584,0)==-9);
+    closefd(2147483583);
     long m=open(maximum,2);
     check(m>=0 && put(m,"9223372036854775807")==19 && put(m,"9223372036854775808")==-22);
     return 0;
 }
 static int limits(void){
     long fd=open(nr,2);
-    word pair[]={100000,100000},old[2];
+    word pair[]={2000000,2000000},old[2];
     check(fd>=0 && four(261,0,7,pair,0)==-1);
-    check(put(fd,"100000")==6 && !four(261,0,7,pair,old));
-    check(old[0]==1024 && old[1]==65536);
-    check(call(24,0,99999,0)==99999 && call(24,0,100000,0)==-9);
+    check(put(fd,"2000000")==7 && !four(261,0,7,pair,old));
+    check(old[0]==1024 && old[1]==1048576);
+    check(call(24,0,1999999,0)==1999999 && call(24,0,2000000,0)==-9);
     check(put(fd,"512")==3 && four(261,0,7,pair,0)==-1);
-    check(!four(261,0,7,0,old) && old[0]==100000 && old[1]==100000);
+    check(!four(261,0,7,0,old) && old[0]==2000000 && old[1]==2000000);
     pair[0]=pair[1]=512;
-    check(!four(261,0,7,pair,0) && call(25,99999,1,0)==0);
+    check(!four(261,0,7,pair,0) && call(25,1999999,1,0)==0);
     check(call(24,0,512,0)==-9);
     return 0;
 }
@@ -150,7 +155,7 @@ static int shadow(void){
     check(old>=0 && number(old)==987 && open(nr,2)==-30);
     check(!six(40,"proc","/proc","proc",0,0,0));
     long live=open(nr,2);
-    check(live>=0 && number(live)==65536 && put(live,"12345")==5);
+    check(live>=0 && number(live)==1048576 && put(live,"12345")==5);
     check(number(old)==987 && number(live)==12345);
     closefd(live);
     check(!call(39,"/proc",0,0) && number(open(nr,0))==987);
@@ -217,7 +222,7 @@ static int cold(char k){
     long c=open(nr,2);
     check(c>=0);
     if(k=='i')check(call(64,c,dst,7)==7 && number(c)==123456);
-    if(k=='o')check(get(c,dst,16)==6 && dst[4]=='6' && dst[5]=='\n');
+    if(k=='o')check(get(c,dst,16)==8 && dst[6]=='6' && dst[7]=='\n');
     if(k=='d')check(!call(146,1000,0,0) && call(64,c,dst,7)==-13);
     return 0;
 }
@@ -280,7 +285,7 @@ int main(int argc,char **argv){
         case 'w':case 'i':case 'o':case 'd':return cold(argv[1][0]);
         case 's':{
             long f=open(nr,0),g=open(dgrams,0);
-            check(f>=0 && g>=0 && number(f)==2147483640 && number(g)==512);
+            check(f>=0 && g>=0 && number(f)==2147483584 && number(g)==512);
             return 0;
         }
         default:return 2;

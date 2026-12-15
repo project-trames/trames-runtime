@@ -68,7 +68,8 @@ impl Files {
                 if self.root.mounted(id).is_some() {
                     // Generated proc leaves borrow their parent for mount selection.
                     return self.root.mount_root(id)
-                        && u32::from_le_bytes(bytes[16..20].try_into().unwrap()) & 0o170000 == DIR;
+                        && self.root.node(id).kind()
+                            == (u32::from_le_bytes(bytes[16..20].try_into().unwrap()) & 0o170000);
                 }
                 id == 0
                     || self.root.node(id).name == b"/proc"

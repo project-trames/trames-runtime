@@ -210,12 +210,17 @@ static int copy_seals(void){
 }
 static int mounts(void){
     check(mem("huge",4)==-22);
-    for(int i=0;i<32;i++)check(!six(40,"sysfs","a","sysfs",14,0,0));
+    // Charge root, proc and the persistent volume. Internal shmem is
+    // independent of the namespace even when it has no free quota.
+    long quota=open("/proc/sys/fs/mount-max",1);
+    check(quota>=0&&call(64,quota,"131",3)==3);
+    closefd(quota);
+    for(int i=0;i<128;i++)check(!six(40,"sysfs","a","sysfs",14,0,0));
     check(six(40,"sysfs","a","sysfs",14,0,0)==-28);
     long f=mem("internal",2);
     check(f==3&&call(64,f,"v",1)==1);
-    for(int i=0;i<32;i++)check(!call(39,"a",0,0));
-    for(int i=0;i<32;i++)check(!six(40,"sysfs","a","sysfs",14,0,0));
+    for(int i=0;i<128;i++)check(!call(39,"a",0,0));
+    for(int i=0;i<128;i++)check(!six(40,"sysfs","a","sysfs",14,0,0));
     check(six(40,"sysfs","a","sysfs",14,0,0)==-28);
     check(!add(f,8)&&readat(f,buf,1,0)==1&&buf[0]=='v');
     closefd(f);

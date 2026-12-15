@@ -252,7 +252,7 @@ pub const MAX_NODES: usize = 1024;
 /// raise it to their hard limit without changing the system-wide ceiling.
 pub const DEFAULT_NOFILE_SOFT: u32 = 1024;
 /// Linux's default nr_open ceiling. Tables allocate only occupied slots.
-pub const DEFAULT_MAX_FDS: u32 = 1 << 20;
+pub const DEFAULT_MAX_FDS: u32 = trames_kernel_files::DEFAULT_NR_OPEN;
 /// Linux nr_open_max, rounded for a 64-bit fd bitmap. Tables remain sparse.
 pub use trames_kernel_files::MAX_FDS;
 /// Cold descriptor classification, shared by epochs and sized to live numbers.

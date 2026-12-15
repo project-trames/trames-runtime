@@ -86,7 +86,8 @@ impl Info {
             if let Some(name) = files.root.ram(id).and_then(|r| r.memfd_target(id)) {
                 return Ok(name.to_vec());
             }
-            let mut target = files.root.directory_path(id).map(Cow::into_owned)?;
+            let id = files.root.pinned_path(id, slot.open._mount.as_ref());
+            let mut target = files.root.task_path(id, false).map(Cow::into_owned)?;
             if files.root.ram(id).and_then(|r| r.tmp_label(id)).is_some() {
                 target.extend_from_slice(b" (deleted)");
             }
@@ -98,7 +99,7 @@ impl Info {
             Object::Pipe(_) | Object::Stream(_) => format!("pipe:[{ino}]"),
             Object::Socket(_) => format!("socket:[{ino}]"),
             Object::Info(info) => {
-                let mut path = files.root.directory_path(info.dir)?.into_owned();
+                let mut path = files.root.task_path(info.dir, false)?.into_owned();
                 path.extend_from_slice(format!("/{}", info.fd).as_bytes());
                 return Ok(path);
             }
@@ -198,7 +199,7 @@ impl Files {
                 if let Some(c) = &open.control {
                     self.root.group_check(id, c.inode)?
                 }
-                Ok(id)
+                Ok(self.root.pinned_path(id, open._mount.as_ref()))
             }
             _ => Err(6),
         }

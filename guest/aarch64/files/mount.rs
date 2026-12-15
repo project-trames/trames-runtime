@@ -31,12 +31,20 @@ impl Files {
         if !process::sys_admin() {
             return Err(1);
         }
+        if n == 41 {
+            let new = self.lookup(CWD, a[0], true, false)?;
+            let put = self.root.cover(self.lookup(CWD, a[1], true, false)?);
+            self.pivot(new, put)?;
+            return Ok(true);
+        }
         if n == 39 {
             let flags = a[1] as u32 as u64;
             if !valid_umount(flags) {
                 return Err(22);
             }
-            let target = self.lookup(CWD, a[0], flags & NOFOLLOW == 0, false)?;
+            let target = self
+                .root
+                .cover(self.lookup(CWD, a[0], flags & NOFOLLOW == 0, false)?);
             if self.root.volume_root(target) {
                 self.root.update_volume(None)?;
             } else {
@@ -104,11 +112,9 @@ impl Files {
                 return Ok(true);
             }
             if flags & MS_RDONLY != 0 {
-                if let Some(m) = self
-                    .root
-                    .mounted(target)
-                    .filter(|m| m.is_root(target) && m.ram.is_some())
-                {
+                if let Some(m) = self.root.mounted(target).filter(|m| {
+                    m.is_root(target) && (m.ram.is_some() || self.root.store_view(target))
+                }) {
                     if memory::has_shared_writer(|d| {
                         matches!(d.object, Object::Node(id)
                             if self.root.mounted(id).is_some_and(|p| p.serial == m.serial))
@@ -120,10 +126,9 @@ impl Files {
             self.root.remount(target, options, data)?;
         } else if flags & BIND != 0 {
             let id = self.lookup(CWD, a[0], true, false)?;
-            if self.root.node(id).kind() != DIR {
+            if (self.root.node(id).kind() == DIR) != (self.root.node(target).kind() == DIR) {
                 return Err(20);
             }
-            self.root.mounted(id).ok_or(95u32)?;
             let copy = self.root.clone_tree(id, flags & REC != 0)?;
             self.root.move_tree(copy, target)?;
             return Ok(self.root.visible_mount(copy));

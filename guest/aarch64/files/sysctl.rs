@@ -7,10 +7,14 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use process::uts::Field;
 use trames_kernel::{
     credentials::capabilities,
-    files::{sysctl::unsigned, MAX_FDS},
+    files::{sysctl::unsigned, MAX_FDS, MIN_NR_OPEN},
 };
 
-static NR_OPEN: AtomicU32 = AtomicU32::new(65536);
+static NR_OPEN: AtomicU32 = AtomicU32::new(super::DEFAULT_NR_OPEN);
+static MOUNT_MAX: AtomicU32 = AtomicU32::new(trames_kernel::files::mount::DEFAULT_MOUNT_MAX);
+pub(crate) fn mount_max() -> usize {
+    MOUNT_MAX.load(Relaxed) as usize
+}
 static FILE_MAX: AtomicU64 = AtomicU64::new(i64::MAX as u64);
 static FILES: AtomicU64 = AtomicU64::new(0);
 static THREADS: AtomicU32 = AtomicU32::new(crate::schedule::TASKS as u32);
@@ -57,6 +61,7 @@ pub(crate) enum Setting {
     Entropy,
     Threshold,
     MinReseed,
+    MountMax,
     NrOpen,
     FileMax,
     FileNr,
@@ -86,6 +91,7 @@ impl Setting {
             Self::Identifier { boot } => return super::memory::entropy::identifier(boot).to_vec(),
             Self::Entropy | Self::Threshold => trames_kernel::entropy::BITS,
             Self::MinReseed => 60,
+            Self::MountMax => MOUNT_MAX.load(Relaxed),
             Self::NrOpen => nr_open(),
             Self::FileMax => return format!("{}\n", FILE_MAX.load(Relaxed)).into_bytes(),
             Self::FileNr => {
@@ -110,7 +116,8 @@ impl Setting {
             // Legacy tunables accept writes but do not reconfigure a seeded pool.
             Self::Threshold | Self::MinReseed => return Ok(bytes.len()),
             Self::Identifier { .. } | Self::Entropy => return Err(13),
-            Self::NrOpen => (64, MAX_FDS as u64),
+            Self::MountMax => (1, u32::MAX as u64),
+            Self::NrOpen => (MIN_NR_OPEN as u64, MAX_FDS as u64),
             Self::FileMax => (0, i64::MAX as u64),
             Self::Threads => (1, crate::schedule::TASKS as u64),
             Self::PidMax => (301, 4194304),
@@ -121,6 +128,7 @@ impl Setting {
         let (value, n) = unsigned(bytes, pos, min, max).map_err(|e| e.0)?;
         if let Some(value) = value {
             match self {
+                Self::MountMax => MOUNT_MAX.store(value as u32, Relaxed),
                 Self::NrOpen => NR_OPEN.store(value as u32, Relaxed),
                 Self::FileMax => FILE_MAX.store(value, Relaxed),
                 Self::Threads => THREADS.store(value as u32, Relaxed),
@@ -143,6 +151,7 @@ impl Root {
     pub(crate) fn sysctl(&self, id: usize) -> Option<Setting> {
         let name = self.proc_sys_path(id)?;
         Some(match name {
+            b"/proc/sys/fs/mount-max" => Setting::MountMax,
             b"/proc/sys/fs/nr_open" => Setting::NrOpen,
             b"/proc/sys/fs/file-max" => Setting::FileMax,
             b"/proc/sys/fs/file-nr" => Setting::FileNr,

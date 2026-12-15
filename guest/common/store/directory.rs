@@ -217,6 +217,7 @@ impl Volume {
 impl Root {
     pub fn directory_page(&self, dir: usize, pos: u64) -> Result<(), u32> {
         let Some(v) = &self.1 else { return Ok(()) };
+        let dir = self.grant_id(dir);
         if self.mounted(dir).is_some() || !self.writable_dir(dir) || self.node(dir).name.is_empty()
         {
             return Ok(());

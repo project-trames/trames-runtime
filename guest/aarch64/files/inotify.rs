@@ -316,6 +316,7 @@ impl Hub {
             unreachable!()
         };
         let e = root.entry(id);
+        let id = e.id;
         let mut ix = self.0.borrow_mut();
         let label = root.ram(id).and_then(|r| r.tmp_label(id));
         let link = ix.paths.entry(id).or_insert_with(|| Live {

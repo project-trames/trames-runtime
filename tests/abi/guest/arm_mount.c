@@ -163,12 +163,23 @@ static int errors(void){
 }
 static int limits(void){
     word last=0;
-    for(int i=0;i<32;i++){
+    int quota=open("/proc/sys/fs/mount-max",2);
+    check(quota>=0 && call(63,quota,buf,10)==7 && buf[0]=='1' && buf[5]=='0');
+    check(call(62,quota,0,0)==0 && call(64,quota,"0",1)==-22);
+    // The implicit root and proc consume two attachments.
+    check(call(64,quota,"1026",4)==4);
+    for(int i=0;i<1024;i++){
         check(!sys("/sys") && !sx(cwd,"/sys",a) && a[18]>last);
         last=a[18];
     }
     check(sys("/sys")==-28);
-    for(int i=0;i<32;i++)check(!unmount("/sys",0));
+    int detached=call(428,cwd,"/sys",1);
+    check(detached>=0 && six(429,detached,"",cwd,"/mnt",4,0)==-28);
+    check(call(62,quota,0,0)==0 && call(64,quota,"1027",4)==4);
+    check(!six(429,detached,"",cwd,"/mnt",4,0));
+    closefd(detached);
+    check(!unmount("/mnt",0));
+    for(int i=0;i<1024;i++)check(!unmount("/sys",0));
     for(int i=0;i<40;i++){
         check(!sys("/sys") && !sx(cwd,"/sys",a) && a[18]>last);
         last=a[18];

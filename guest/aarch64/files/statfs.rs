@@ -87,7 +87,7 @@ impl Query {
         self
     }
     fn node(mut self, files: &Files, id: usize) -> Self {
-        if let Some(m) = files.root.mounted(id) {
+        if let Some(m) = files.root.mounted(id).filter(|m| !m.tree.launch()) {
             self.result = Some(
                 files
                     .root
@@ -117,7 +117,10 @@ impl Query {
                 nodes,
                 ..Default::default()
             };
-            self.result = Some(capacity.encode(statfs::TRAMES, ARCHIVE, VALID | NOSUID | RDONLY));
+            let flags = files.root.mounted(id).map_or(VALID | NOSUID, |m| {
+                trames_kernel::files::mount::statfs_flags(m.flags)
+            });
+            self.result = Some(capacity.encode(statfs::TRAMES, ARCHIVE, flags | RDONLY));
         }
         self
     }

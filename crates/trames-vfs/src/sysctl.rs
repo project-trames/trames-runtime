@@ -261,7 +261,11 @@ impl Control {
                         keys.set_limit(*root, value)
                     }
                     Self::MountMax(policy) if value > 0 => policy.set(value),
-                    Self::NrOpen(limit) if (1..=MAX_FDS).contains(&value) => limit.set(value),
+                    Self::NrOpen(limit)
+                        if (trames_kernel_files::MIN_NR_OPEN..=MAX_FDS).contains(&value) =>
+                    {
+                        limit.set(value)
+                    }
                     Self::UserNamespaces(_, limit) if value <= i32::MAX as u32 => limit.set(value),
                     _ => return Err(Errno(22)),
                 }

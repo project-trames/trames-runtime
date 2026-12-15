@@ -7,7 +7,9 @@ use crate::files::MountEvents;
 
 #[derive(Default)]
 pub(super) struct View {
-    pub(super) archive: State,
+    pub(super) launch: [State; 3],
+    pub(super) launch_pins: [Rc<()>; 3],
+    pub(super) attached: usize,
     users: usize,
     pub(super) events: Rc<MountEvents>,
 }
@@ -25,6 +27,30 @@ impl Mounts {
         (if slot(target).is_some() { 0 } else { space }, target)
     }
 
+    // Collapse each ancestry chain once. A deep mount stack must not
+    // require recursive walks or a fixed-size per-vCPU scratch buffer.
+    pub(super) fn roots(&self) -> Vec<usize> {
+        let mut roots = alloc::vec![usize::MAX; self.slots.len()];
+        let mut chain = Vec::new();
+        for (i, m) in self.slots.iter().enumerate() {
+            if m.is_none() {
+                continue;
+            }
+            let mut j = i;
+            while roots[j] == usize::MAX {
+                chain.push(j);
+                let Some(parent) = self.slots[j].as_ref().unwrap().covered.and_then(slot) else {
+                    roots[j] = j;
+                    break;
+                };
+                j = parent;
+            }
+            for k in chain.drain(..) {
+                roots[k] = roots[j];
+            }
+        }
+        roots
+    }
     pub(super) fn owner(&self, mut i: usize) -> Option<u64> {
         loop {
             let m = self.slots.get(i)?.as_ref()?;
@@ -45,36 +71,38 @@ impl Mounts {
 
     // Reserve all slots before copying. No queue, allocator or provider
     // handoff occurs between admission and publishing the last copied edge.
-    fn duplicate(&mut self, cwd: usize) -> Result<(u64, usize), u32> {
+    fn duplicate(&mut self, cwd: usize) -> Result<(u64, usize, Option<usize>), u32> {
         self.collect();
-        let mut sources = 0u64;
-        let mut free = (1u64 << SLOTS) - 1;
-        for (i, m) in self.slots.iter().enumerate().take(SLOTS) {
-            if m.is_some() {
-                free &= !(1 << i);
-                if self.local(i) {
-                    sources |= 1 << i;
-                }
+        let roots = self.roots();
+        let mut copies = alloc::vec![None;self.slots.len()];
+        let mut free = self
+            .slots
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(i, m)| m.is_none().then_some(i))
+            .chain(self.slots.len()..);
+        let mut count = 0;
+        let mut len = self.slots.len();
+        for (i, m) in self.slots.iter().enumerate() {
+            if m.is_some() && self.owner(roots[i]) == Some(self.current) {
+                let j = free.next().unwrap();
+                copies[i] = Some(j);
+                len = len.max(j + 1);
+                count += 1;
             }
-        }
-        let count = sources.count_ones() as usize;
-        if count > free.count_ones() as usize {
-            return Err(28);
         }
         if crate::arena::metadata_room() < 65536 + count * 2048 {
             return Err(12);
         }
-        let mut copies = [None; SLOTS];
-        while sources != 0 {
-            let i = sources.trailing_zeros() as usize;
-            sources &= sources - 1;
-            copies[i] = Some(free.trailing_zeros() as usize);
-            free &= free - 1;
-        }
+        self.slots
+            .try_reserve(len - self.slots.len())
+            .map_err(|_| 12u32)?;
         self.serial += 1;
         let space = self.serial;
         let view = View {
-            archive: self.views[&self.current].archive.clone(),
+            launch: self.views[&self.current].launch.clone(),
+            attached: count,
             users: 1,
             ..Default::default()
         };
@@ -111,9 +139,13 @@ impl Mounts {
             }
             self.edges
                 .insert(Self::key(space, at), base(j) + copy.first);
-            self.slots[j] = Some(copy);
+            self.slots[j] = Some(Box::new(copy));
         }
-        Ok((space, rebase(cwd)))
+        Ok((
+            space,
+            rebase(cwd),
+            self.boundary.as_ref().map(|b| rebase(b.id)),
+        ))
     }
 }
 
@@ -125,7 +157,7 @@ impl Root {
         &mut self,
         private: bool,
         cwd: usize,
-    ) -> Result<(u64, usize), u32> {
+    ) -> Result<(u64, usize, Option<usize>), u32> {
         if private {
             if self.volume_changing() {
                 return Err(16);
@@ -134,7 +166,7 @@ impl Root {
         }
         let current = self.3.current;
         self.3.views.get_mut(&current).unwrap().users += 1;
-        Ok((current, cwd))
+        Ok((current, cwd, self.3.boundary.as_ref().map(|b| b.id)))
     }
     pub(crate) fn switch_mounts(&mut self, space: u64) -> u64 {
         core::mem::replace(&mut self.3.current, space)
@@ -164,6 +196,7 @@ impl Root {
         &mut self,
         info: bool,
         source: &Rc<MountEvents>,
+        boundary: Option<&TaskRoot>,
     ) -> Result<Vec<u8>, u32> {
         let space = self
             .3
@@ -173,7 +206,10 @@ impl Root {
             .map(|(&space, _)| space)
             .ok_or(3u32)?;
         let previous = self.switch_mounts(space);
-        let result = self.mount_list(info);
+        let result = self.mount_list(
+            info,
+            boundary.map_or_else(|| self.namespace_root(), |b| self.root_id(b)),
+        );
         self.switch_mounts(previous);
         result
     }
@@ -192,17 +228,16 @@ impl Mounts {
         }
     }
     fn discard(&mut self, space: u64) {
-        let mut owned = 0u64;
-        for i in 0..self.slots.len() {
-            if self.owner(i) == Some(space) {
-                owned |= 1 << i;
-            }
-        }
+        let roots = self.roots();
+        let owned: Vec<_> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| (m.is_some() && self.owner(roots[i]) == Some(space)).then_some(i))
+            .collect();
         // Disposal is local, never a propagated umount. Preserve internal
         // edges under a pinned detached root until the last path is gone.
-        while owned != 0 {
-            let i = owned.trailing_zeros() as usize;
-            owned &= owned - 1;
+        for i in owned {
             let m = self.slots[i].as_mut().unwrap();
             m.state = State::default();
             m.movable = false;

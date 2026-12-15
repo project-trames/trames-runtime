@@ -138,7 +138,7 @@ def userspace(roots, private_run=False, state=False):
 
 def check_default(output, private_run=False, state=False):
     check_teardown(output)
-    for failure in ('206/OOM_ADJUST', 'Failed to drain libmount events', 'Mount process finished, but there is no mount'):
+    for failure in ('226/NAMESPACE', '206/OOM_ADJUST', 'Failed to drain libmount events', 'Mount process finished, but there is no mount'):
         if failure in output:
             raise ValueError(failure)
     failed = set(re.findall(r'Job \d+ (\S+)/start finished, result=(?!done\b)', output))

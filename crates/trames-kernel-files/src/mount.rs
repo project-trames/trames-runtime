@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Linux mount ABI shared by Hosted and the in-Guest namespace.
 pub mod propagation;
+/// Initial fs.mount-max, charged per mount namespace.
+pub const DEFAULT_MOUNT_MAX: u32 = 100_000;
 pub const MS_RDONLY: u64 = 1;
 pub const MS_NOSUID: u64 = 2;
 pub const MS_NODEV: u64 = 4;

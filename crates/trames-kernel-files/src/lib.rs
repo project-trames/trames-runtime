@@ -51,9 +51,12 @@ use core::{
 use numbers::FreeFds;
 pub use position::{PositionState, Seek, SeekError};
 
-/// Linux nr_open_max rounded for a 64-bit fd bitmap. Higher numbers are
-/// private aliases, never candidates for guest allocation.
-pub const MAX_FDS: u32 = (i32::MAX as u32) & !7;
+/// Initial fs.nr_open and RLIMIT_NOFILE hard limit for the LP64 ABI.
+pub const DEFAULT_NR_OPEN: u32 = 1 << 20;
+pub const MIN_NR_OPEN: u32 = u64::BITS;
+/// Round the number of descriptors down to a whole bitmap word.
+/// Higher numbers are private aliases, never guest allocation candidates.
+pub const MAX_FDS: u32 = (i32::MAX as u32) & !(u64::BITS - 1);
 
 /// Descriptor identity is independent of its open file description. A
 /// duplicate referring to the same OFD must receive a fresh flag cell.

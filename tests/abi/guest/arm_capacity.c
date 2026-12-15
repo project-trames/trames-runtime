@@ -191,7 +191,11 @@ int main(int argc,char **argv,char **env) {
     check(argc==2 && !call(163,7,limits,0));
     char mode=argv[1][0];
     if(mode=='g'){
-        check(limits[0]==1024 && limits[1]==N);
+        check(limits[0]==1024 && limits[1]==1048576);
+        limits[0]=limits[1];
+        check(!call(164,7,limits,0));
+        check(duplicate(1,1048575)==1048575 && duplicate(1,1048576)==-9);
+        check(!range(1048575,1048575,0) && flag(1048575)==-9);
         limits[1]++;
         check(call(164,7,limits,0)==-1);
         return 0;

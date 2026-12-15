@@ -68,6 +68,7 @@ mod proc_tasks;
 #[path = "ramfs.rs"]
 mod ramfs;
 pub(crate) use mounts::index as mount_index;
+pub(crate) use mounts::TaskRoot;
 pub use mounts::Tree;
 pub(crate) use ramfs::Retired;
 #[path = "store.rs"]
@@ -289,6 +290,13 @@ impl Root {
         }
         self.0[id].with_name(&self.0[id].name)
     }
+    fn archive_node(&self, id: usize) -> Node<'_> {
+        let mut node = self.0[id].with_name(self.0[id].name.as_ref());
+        if let Some(v) = self.1.as_ref().filter(|v| v.dir == id) {
+            (node.mode, node.uid, node.gid) = v.original;
+        }
+        node
+    }
     fn find(&self, name: &[u8]) -> Result<usize, u32> {
         self.0
             .binary_search_by(|n| n.name.as_ref().cmp(name))
@@ -349,6 +357,9 @@ impl Root {
                 return v.child(dir, part);
             }
         }
+        self.archive_child(dir, part)
+    }
+    fn archive_child(&self, dir: usize, part: &[u8]) -> Result<usize, u32> {
         let mut name = [0; USTAR_PATH];
         let base = if dir == 0 {
             &[][..]
@@ -390,6 +401,10 @@ impl Root {
         if let Some(m) = self.mounted(dir) {
             return m.next(self, dir, pos);
         }
+        self.archive_next(dir, pos)
+    }
+    fn archive_next(&self, dir: usize, pos: u64) -> Option<(usize, &[u8], u64)> {
+        let path = self.node(dir).name;
         let mut i = (pos as usize - 2).max(dir + 1);
         while let Some(node) = self.0.get(i) {
             let suffix = node.name.strip_prefix(path)?;
@@ -421,7 +436,11 @@ impl Root {
         descriptor: impl Fn(&[u8]) -> Result<usize, u32>,
     ) -> Result<usize, u32> {
         validate_path(path).map_err(|_| if path.is_empty() { 2u32 } else { 36 })?;
-        let mut current = if path[0] == b'/' { 0 } else { start };
+        let mut current = if path[0] == b'/' {
+            self.absolute_root()
+        } else {
+            start
+        };
         let mut pending = [0u8; MAX_PATH];
         let mut pos = MAX_PATH - path.len();
         pending[pos..].copy_from_slice(path);
@@ -444,7 +463,9 @@ impl Root {
             match part {
                 b"" | b"." => continue,
                 b".." => {
-                    current = self.parent_id(current)?;
+                    if current != self.absolute_root() {
+                        current = self.parent_id(current)?;
+                    }
                     continue;
                 }
                 _ if part.len() > 255 => return Err(36),
@@ -500,7 +521,7 @@ impl Root {
                 pos -= target.len();
                 pending[pos..end].copy_from_slice(target);
                 if target[0] == b'/' {
-                    current = 0
+                    current = self.absolute_root()
                 }
             } else {
                 current = next

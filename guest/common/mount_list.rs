@@ -87,6 +87,10 @@ impl Root {
     fn source_path(&self, m: &Mount, id: usize) -> Result<Vec<u8>, u32> {
         if m.first == 0 {
             Ok(b"/".to_vec())
+        } else if m.tree.device == ARCHIVE {
+            Ok(self.node(id).name.to_vec())
+        } else if m.tree.device == STORE {
+            self.store_relative(id, 0)
         } else if let Some(ram) = self.ram(id) {
             ram.relative(id, 0)
         } else if m.tree.magic == cgroup::MAGIC {
@@ -114,48 +118,56 @@ impl Root {
         }
     }
 
-    pub(crate) fn mount_list(&self, info: bool) -> Result<Vec<u8>, u32> {
+    pub(crate) fn mount_list(&self, info: bool, root: usize) -> Result<Vec<u8>, u32> {
         let mut out = Vec::new();
-        let private = State::default();
-        Entry {
-            id: 1,
-            parent: 1,
-            device: 1,
-            root: b"/",
-            path: b"/",
-            kind: b"trames",
-            flags: MS_NOSUID,
-            readonly: true,
-            state: &self.3.views[&self.3.current].archive,
-        }
-        .emit(&mut out, info);
-        if let Some(volume) = &self.1 {
-            Entry {
-                id: 2,
-                parent: 1,
-                device: 2,
-                root: b"/",
-                path: self.node(volume.dir).name,
-                kind: b"trames",
-                flags: volume.flags,
-                readonly: volume.flags & MS_RDONLY != 0,
-                state: &private,
+        if self.namespace_root() == 0 {
+            let launch = &self.3.views[&self.3.current].launch;
+            if root == 0 {
+                Entry {
+                    id: 1,
+                    parent: 1,
+                    device: 1,
+                    root: b"/",
+                    path: b"/",
+                    kind: b"trames",
+                    flags: MS_NOSUID,
+                    readonly: true,
+                    state: &launch[0],
+                }
+                .emit(&mut out, info);
             }
-            .emit(&mut out, info);
-        }
-        if self.3.builtin_proc {
-            Entry {
-                id: 11,
-                parent: 1,
-                device: 11,
-                root: b"/",
-                path: b"/proc",
-                kind: b"proc",
-                flags: MS_NOSUID | MS_NODEV | MS_NOEXEC,
-                readonly: false,
-                state: &private,
+            if let Some(volume) = &self.1 {
+                if let Some(path) = self.relative_path(volume.dir, root)? {
+                    Entry {
+                        id: 2,
+                        parent: 1,
+                        device: 2,
+                        root: b"/",
+                        path: &path,
+                        kind: b"trames",
+                        flags: volume.flags,
+                        readonly: volume.flags & MS_RDONLY != 0,
+                        state: &launch[1],
+                    }
+                    .emit(&mut out, info);
+                }
             }
-            .emit(&mut out, info);
+            if self.3.builtin_proc {
+                if let Some(path) = self.relative_path(self.find(b"/proc")?, root)? {
+                    Entry {
+                        id: 11,
+                        parent: 1,
+                        device: 11,
+                        root: b"/",
+                        path: &path,
+                        kind: b"proc",
+                        flags: MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                        readonly: false,
+                        state: &launch[2],
+                    }
+                    .emit(&mut out, info);
+                }
+            }
         }
         // A detached subtree retains internal edges while an open file
         // pins it. None of those edges are visible to the namespace.
@@ -166,15 +178,22 @@ impl Root {
             }
             let covered = m.covered.ok_or(2u32)?;
             let id = base(i) + m.first;
+            let Some(path) = self.relative_path(id, root)? else {
+                continue;
+            };
             Entry {
                 id: m.serial,
-                parent: self.parent_mount(covered),
+                parent: if covered == TOP {
+                    m.serial
+                } else {
+                    self.parent_mount(covered)
+                },
                 device: m.tree.device,
                 root: &self.source_path(m, id)?,
-                path: &self.directory_path(covered)?,
+                path: &path,
                 kind: m.tree.kind(),
                 flags: m.flags,
-                readonly: self.ram_root(id).is_some_and(|r| r.readonly),
+                readonly: m.tree.device == ARCHIVE || self.ram_root(id).is_some_and(|r| r.readonly),
                 state: &m.state,
             }
             .emit(&mut out, info);

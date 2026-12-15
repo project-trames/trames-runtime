@@ -48,7 +48,7 @@ pub(super) struct MountPolicy {
 impl Default for MountPolicy {
     fn default() -> Self {
         Self {
-            limit: std::sync::atomic::AtomicU32::new(128),
+            limit: std::sync::atomic::AtomicU32::new(policy::DEFAULT_MOUNT_MAX),
             groups: Default::default(),
             path_changes: AtomicU64::new(0),
             namespaces: Default::default(),
@@ -3395,6 +3395,7 @@ mod boundary_tests {
     #[test]
     fn sibling_namespaces_do_not_share_the_mount_table_quota() {
         let mut parent = vfs();
+        parent.pseudo.borrow().mount_policy.set(128);
         parent.mount(None, b"/a", Some(b"tmpfs"), 0, None).unwrap();
         let initial = parent
             .mount_resources
@@ -3446,6 +3447,8 @@ mod boundary_tests {
     #[test]
     fn per_namespace_mount_limit_failure_is_atomic_and_recoverable() {
         let mut v = vfs();
+        assert_eq!(v.mount_limit(), 100_000);
+        v.pseudo.borrow().mount_policy.set(128);
         while v.mounts.as_ref().unwrap().0.borrow().mounts.len() < v.mount_limit() {
             v.mount(None, b"/a", Some(b"tmpfs"), 0, None).unwrap();
         }

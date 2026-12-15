@@ -476,7 +476,7 @@ impl Root {
     pub fn control(&self, id: usize) -> bool {
         // A newly reserved provider slot has no node until its create
         // completion. Only the boot archive and proc mounts supply procfs.
-        if id >= super::mounts::STORE_BASE {
+        if id >= super::mounts::STORE_BASE || self.store_view(id) {
             return false;
         }
         if self.domain(id) {
@@ -535,6 +535,7 @@ impl Root {
         id: usize,
         owner: u32,
         source: Option<&alloc::rc::Rc<crate::files::MountEvents>>,
+        boundary: Option<&super::TaskRoot>,
     ) -> Result<Vec<u8>, u32> {
         if self.domain(id) {
             return self.3.domains.read(id);
@@ -546,7 +547,7 @@ impl Root {
         // An inherited /proc/self/cgroup fd still refers to the opener.
         let (pid, leaf) = self.proc_target(id, owner).ok_or(3u32)?;
         if matches!(leaf, b"mounts" | b"mountinfo") {
-            return self.read_mount_table(leaf == b"mountinfo", source.ok_or(3u32)?);
+            return self.read_mount_table(leaf == b"mountinfo", source.ok_or(3u32)?, boundary);
         }
         if matches!(leaf, b"oom_score_adj" | b"oom_score") {
             return self.oom_read(pid, leaf);

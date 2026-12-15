@@ -15,7 +15,7 @@ fn ceiling() -> u64 {
     crate::files::sysctl::nr_open().into()
 }
 fn soft() -> u64 {
-    u64::from(crate::files::limit()).min(1024)
+    u64::from(crate::files::DEFAULT_NR_OPEN).min(1024)
 }
 const FIXED: FixedLimits = FixedLimits {
     stack: memory::STACK_SIZE as u64,
@@ -30,7 +30,7 @@ impl State {
             for resource in 0..=15 {
                 if let Some(idx) = MutableLimits::index(resource) {
                     let max = match resource {
-                        7 => crate::files::limit().into(),
+                        7 => crate::files::DEFAULT_NR_OPEN.into(),
                         8 | 12 | 13 => 0,
                         _ => FIXED.value(resource).unwrap(),
                     };

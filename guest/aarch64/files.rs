@@ -22,9 +22,7 @@ pub(crate) fn bell(port: u64) {
     }
 }
 
-pub const fn limit() -> u32 {
-    65536
-}
+pub use trames_kernel::files::DEFAULT_NR_OPEN;
 
 pub(crate) fn select_bytes(count: u32) -> u64 {
     let owner = FILES.0.borrow();
@@ -328,7 +326,9 @@ impl Files {
             return Ok(self.cwd);
         }
         match self.slot(fd)?.open.object {
-            Object::Node(id) => Ok(id),
+            Object::Node(id) => Ok(self
+                .root
+                .pinned_path(id, self.slot(fd)?.open._mount.as_ref())),
             _ => Err(20),
         }
     }
@@ -420,9 +420,11 @@ impl Files {
         open._pin = self.root.pin(id);
         open.retired = self.root.ram(id).and_then(|r| r.retirement(id)).cloned();
         if self.root.control(id) {
+            let source = self.mount_source(id);
             open.control = Some(alloc::boxed::Box::new(transfer::Control::new(
                 self.root.number(id),
-                if let Some(source) = self.mount_source(id) {
+                source.as_ref().and_then(|(_, b)| b.clone()),
+                if let Some((source, _)) = source {
                     Some((source, trames_kernel::files::poll_mask::READ_NORMAL))
                 } else if let Some(sysctl::Setting::Uts(field)) = self.root.sysctl(id) {
                     field
@@ -433,17 +435,20 @@ impl Files {
                 },
             )))
         }
-        let mounted_control = self.root.domain(id)
+        let mounted_control = self.root.store_view(id)
+            || self.root.domain(id)
             || self.root.proc_numeric(id) && self.root.mounted(id).is_some()
             || self.root.mounted(id).is_some()
                 && (self.root.sysctl(id).is_some() || self.root.oom_file(id));
         if self.root.ram(id).is_some() || mounted_control {
             open._mount = Some(self.root.mounted(id).unwrap().pin.clone());
+        } else {
+            open._mount = self.root.launch_pin(id);
         }
         if flags & 3 != 0
             && flags & O_PATH == 0
             && (self.root.ram(id).is_some() || mounted_control)
-            && self.root.node(id).kind() == FILE
+            && (self.root.store_view(id) || self.root.node(id).kind() == FILE)
         {
             open._writer = Some(self.root.mounted(id).unwrap().writers.clone());
         } else if flags & 3 != 0 && flags & O_PATH == 0 {
@@ -649,11 +654,14 @@ impl Files {
         Ok(0)
     }
     fn pin_cwd(&mut self, id: usize) -> Option<Rc<Description>> {
-        self.root.pin(id).map(|_| {
-            let mut path = self.node_slot(id, O_PATH, None);
-            self.hub.open(&self.root, &mut path);
-            path.open
-        })
+        self.root
+            .pin(id)
+            .or_else(|| self.root.launch_pin(id))
+            .map(|_| {
+                let mut path = self.node_slot(id, O_PATH, None);
+                self.hub.open(&self.root, &mut path);
+                path.open
+            })
     }
     fn fcntl(&mut self, fd: u32, cmd: u32, arg: u32) -> ResultCode {
         let slot = self.slot(fd)?;
@@ -746,7 +754,7 @@ impl Files {
                 if n == 439 { a[3] as u32 } else { 0 },
             ),
             17 => {
-                let name = self.root.directory_path(self.cwd)?;
+                let name = self.root.task_path(self.cwd, true)?;
                 if a[1] <= name.len() as u64 {
                     return Err(34);
                 }
@@ -758,7 +766,7 @@ impl Files {
             26 | 28 | 74 | 85..=87 => self.watch(n, a),
             198 | 199 => self.socket_create(n, a),
             33..=38 | 276 => self.namespace(n, a),
-            39 | 40 => self.mount_call(n, a),
+            39..=41 => self.mount_call(n, a),
             428..=433 | 442 => self.mount_fd(n, a),
             23 => self
                 .table
@@ -865,6 +873,7 @@ impl Files {
             49 => self.change(self.lookup(CWD, a[0], true, false)?),
             50 if fd == CWD => Err(9),
             50 => self.change(self.base(fd)?),
+            51 => self.chroot(a[0]),
             59 => self.pipe(a[0], a[1] as u32),
             57 => self.close(fd),
             436 => self.close_range(fd, a[1] as u32, a[2] as u32),
@@ -1026,7 +1035,7 @@ impl Files {
     fn conflicts(&self, n: u32, a: [u64; 6]) -> bool {
         let fd = a[0] as u32;
         match n {
-            33..=40 | 428..=433 | 442 | 45 | 46 | 52..=55 | 452 | 81..=83 | 267 | 276 => true,
+            33..=41 | 428..=433 | 442 | 45 | 46 | 51..=55 | 452 | 81..=83 | 267 | 276 => true,
             56 => a[2] as u32 & (O_CREAT | O_TRUNC) != 0,
             47 => self.table.get(&fd).is_some_and(|s|
                 matches!(s.open.object,Object::Node(id) if self.root.writable(id) && self.root.ram(id).is_none())),
@@ -1152,7 +1161,7 @@ impl Files {
         // tasks keep private tables. Close and shrink must stay available.
         if (matches!(
             n,
-            19 | 20 | 23 | 24 | 26 | 40 | 428
+            19 | 20 | 23 | 24 | 26 | 40 | 41 | 428
                 ..=433 | 442 | 56 | 59 | 74 | 85 | 198 | 199 | 202 | 242 | 265 | 279 | 437
         ) || n == 25 && matches!(args[1] as u32, 0 | 1030))
             && crate::arena::metadata_room() < 8192
@@ -1253,7 +1262,9 @@ impl Files {
             if a[2] & 4 != 0 && self.root.noexec(id) {
                 return Err(1);
             }
-            if node.kind() != FILE || self.root.mounted(id).is_some() && self.root.ram(id).is_none()
+            if node.kind() != FILE
+                || self.root.mounted(id).is_some_and(|m| !m.tree.launch())
+                    && self.root.ram(id).is_none()
             {
                 return Err(19);
             }

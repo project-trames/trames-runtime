@@ -9,6 +9,7 @@ use trames_kernel::credentials::namespace::transition::{
 
 struct Context {
     mounts: u64,
+    boundary: Option<crate::root::TaskRoot>,
     cwd: usize,
     cwd_pin: Option<Rc<Description>>,
     image: Option<[Rc<Description>; 2]>,
@@ -41,15 +42,93 @@ impl Contexts {
     }
 }
 impl Files {
+    pub(super) fn chroot(&mut self, at: u64) -> ResultCode {
+        let id = self.lookup(CWD, at, true, false)?;
+        let node = self.root.node(id);
+        if node.kind() != DIR {
+            return Err(20);
+        }
+        process::access(node.inode(), 1)?;
+        if !process::has_cap(trames_kernel::credentials::capabilities::SYS_CHROOT) {
+            return Err(1);
+        }
+        self.root.switch_boundary(Some(self.root.pin_root(id)));
+        Ok(0)
+    }
+    pub(super) fn pivot(&mut self, new: usize, put: usize) -> Result<(), u32> {
+        let old = self.root.absolute_root();
+        let space = self.root.pivot_root(new, put)?;
+        if self.root.boundary().is_some() {
+            self.root.switch_boundary(Some(self.root.pin_root(new)));
+        }
+        for ctx in self
+            .fs
+            .inactive
+            .iter_mut()
+            .flatten()
+            .filter(|c| c.mounts == space)
+        {
+            if let Some(b) = &ctx.boundary {
+                let next = if b.id == old {
+                    new
+                } else {
+                    self.root.root_id(b)
+                };
+                if next != b.id {
+                    ctx.boundary = Some(self.root.pin_root(next));
+                }
+            }
+        }
+        // Each fs_struct has its own cwd. Leave a cwd inside a moved
+        // subtree in place and switch only exact references to old /.
+        for i in 0..=TASKS {
+            let (cwd, pin) = if i == TASKS {
+                (self.cwd, &self.cwd_pin)
+            } else if let Some(ctx) = self.fs.inactive[i]
+                .as_ref()
+                .filter(|ctx| ctx.mounts == space)
+            {
+                (ctx.cwd, &ctx.cwd_pin)
+            } else {
+                continue;
+            };
+            let next = if cwd == old {
+                new
+            } else {
+                self.root
+                    .pinned_path(cwd, pin.as_ref().and_then(|d| d._mount.as_ref()))
+            };
+            if next == cwd {
+                continue;
+            }
+            let pin = self.pin_cwd(next);
+            if i == TASKS {
+                self.cwd = next;
+                self.cwd_pin = pin;
+            } else {
+                let ctx = self.fs.inactive[i].as_mut().unwrap();
+                ctx.cwd = next;
+                ctx.cwd_pin = pin;
+            }
+        }
+        Ok(())
+    }
     fn copy_context(&mut self, private: bool) -> Result<Context, u32> {
-        let (mounts, cwd) = self.root.inherit_mounts(private, self.cwd)?;
-        let cwd_pin = if cwd == self.cwd {
-            self.cwd_pin.clone()
+        let (mounts, cwd, root) = self.root.inherit_mounts(private, self.cwd)?;
+        // Implicit launch mounts reuse archive indices across namespaces.
+        // Reacquire both pins in the destination even if the numbers match.
+        let (boundary, cwd_pin) = if private {
+            let previous = self.root.switch_mounts(mounts);
+            let boundary = root.map(|id| self.root.pin_root(id));
+            let pin = self.pin_cwd(cwd);
+            self.root.switch_mounts(previous);
+            (boundary, pin)
         } else {
-            self.pin_cwd(cwd)
+            (self.root.boundary(), self.cwd_pin.clone())
         };
         Ok(Context {
             mounts,
+            boundary,
             cwd,
             cwd_pin,
             image: self.image.clone(),
@@ -65,6 +144,7 @@ impl Files {
         self.cwd_pin = None;
         self.image = None;
         self.cwd = 0;
+        self.root.switch_boundary(None);
         self.root.leave_mounts();
     }
     fn select_context(&mut self, task: usize) {
@@ -76,6 +156,7 @@ impl Files {
         let next = self.fs.inactive[id].take().unwrap();
         let previous = Context {
             mounts: self.root.switch_mounts(next.mounts),
+            boundary: self.root.switch_boundary(next.boundary),
             cwd: replace(&mut self.cwd, next.cwd),
             cwd_pin: replace(&mut self.cwd_pin, next.cwd_pin),
             image: replace(&mut self.image, next.image),
@@ -86,7 +167,10 @@ impl Files {
         }
         self.fs.active = id;
     }
-    pub(super) fn mount_source(&self, id: usize) -> Option<Rc<MountEvents>> {
+    pub(super) fn mount_source(
+        &self,
+        id: usize,
+    ) -> Option<(Rc<MountEvents>, Option<crate::root::TaskRoot>)> {
         let pid = self.root.mount_table_pid(id)?;
         let task = if pid == 0 {
             schedule::slot()
@@ -95,10 +179,10 @@ impl Files {
         };
         let owner = self.fs.owner[task];
         if owner == self.fs.active {
-            Some(self.root.mount_events().clone())
+            Some((self.root.mount_events().clone(), self.root.boundary()))
         } else {
-            self.root
-                .mount_source(self.fs.inactive.get(owner)?.as_ref()?.mounts)
+            let ctx = self.fs.inactive.get(owner)?.as_ref()?;
+            Some((self.root.mount_source(ctx.mounts)?, ctx.boundary.clone()))
         }
     }
 }
@@ -155,6 +239,7 @@ pub fn unshare(flags: u64) -> ResultCode {
         } else {
             files.root.leave_mounts();
             files.root.switch_mounts(next.mounts);
+            files.root.switch_boundary(next.boundary);
             files.cwd = next.cwd;
             files.cwd_pin = next.cwd_pin;
         }

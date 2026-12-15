@@ -25,11 +25,16 @@ impl Mounts {
             .iter()
             .flatten()
             .filter_map(|m| m.state.shared)
-            .chain(self.views.values().filter_map(|v| v.archive.shared))
+            .chain(
+                self.views
+                    .values()
+                    .flat_map(|v| &v.launch)
+                    .filter_map(|s| s.shared),
+            )
             .collect();
-        for view in self.views.values_mut() {
-            if view.archive.master.is_some() {
-                view.archive = core::mem::take(&mut view.archive).resolved(|g| alive.contains(g));
+        for state in self.views.values_mut().flat_map(|view| &mut view.launch) {
+            if state.master.is_some() {
+                *state = core::mem::take(state).resolved(|g| alive.contains(g));
             }
         }
         for m in self.slots.iter_mut().flatten() {
@@ -45,44 +50,58 @@ impl Root {
         self.parent_in(self.3.current, at)
     }
     fn parent_in(&self, space: u64, at: usize) -> &State {
-        self.mounted(at)
-            .map_or_else(|| &self.3.views[&space].archive, |m| &m.state)
+        self.mounted(at).map_or_else(
+            || &self.3.views[&space].launch[lane(self.launch_index(at).0)],
+            |m| &m.state,
+        )
     }
 
-    pub(super) fn selected(&self, id: usize, recursive: bool) -> Result<u64, u32> {
-        if id != 0 && !self.mount_root(id) {
+    pub(super) fn selected(&self, id: usize, recursive: bool) -> Result<Vec<bool>, u32> {
+        if !self.launch_root(id) && !self.mount_root(id) {
             return Err(22);
         }
-        let mut mask = 0;
-        for (i, m) in self.3.slots.iter().enumerate() {
-            if m.is_none() || i == SHMEM {
-                continue;
+        let mut mask = alloc::vec![false;self.3.slots.len()];
+        if let Some(src) = slot(id) {
+            let mut pending = Vec::from([src]);
+            while let Some(i) = pending.pop() {
+                mask[i] = true;
+                if recursive {
+                    pending.extend(self.3.children(i));
+                }
             }
-            let take = match slot(id) {
-                Some(root) => i == root || recursive && self.3.inside(i, root),
-                None => recursive && self.3.local(i),
-            };
-            if take {
-                mask |= 1 << i;
+        } else if recursive {
+            for (i, root) in self.3.roots().into_iter().enumerate() {
+                mask[i] = self.3.owner(root) == Some(self.3.current)
+                    && (id == 0
+                        || self
+                            .launch_index(self.3.slots[root].as_ref().unwrap().covered.unwrap())
+                            .0
+                            == self.launch_index(id).0);
             }
         }
         Ok(mask)
     }
 
     pub fn propagation(&mut self, id: usize, recursive: bool, change: Change) -> Result<(), u32> {
-        if id != 0 {
+        if !self.launch_root(id) {
             self.attached(id)?;
         }
         let selected = self.selected(id, recursive)?;
-        self.apply_change(id, selected, change)
+        self.apply_change(id, recursive, &selected, change)
     }
 
-    pub(super) fn apply_change(&mut self, id: usize, mask: u64, change: Change) -> Result<(), u32> {
+    pub(super) fn apply_change(
+        &mut self,
+        id: usize,
+        recursive: bool,
+        mask: &[bool],
+        change: Change,
+    ) -> Result<(), u32> {
         self.3.collect();
         let mut updates = Vec::new();
         let mut last = self.3.next_group;
         for (i, m) in self.3.slots.iter().enumerate() {
-            if mask & (1 << i) == 0 {
+            if !mask[i] {
                 continue;
             }
             let state = m.as_ref().unwrap().state.clone().changed(
@@ -90,25 +109,45 @@ impl Root {
                 |g| {
                     self.3.slots.iter().enumerate().any(|(j, other)| {
                         j != i && other.as_ref().is_some_and(|p| p.state.shared == Some(*g))
-                    })
+                    }) || self
+                        .3
+                        .views
+                        .values()
+                        .flat_map(|v| &v.launch)
+                        .any(|s| s.shared == Some(*g))
                 },
                 || allocate(&mut last),
             )?;
             updates.push((i, state));
         }
-        if id == 0 {
+        if self.launch_root(id) {
             let space = self.3.current;
-            let state = self.3.views[&space].archive.clone().changed(
-                change,
-                |g| {
-                    self.3
-                        .views
-                        .iter()
-                        .any(|(&other, v)| other != space && v.archive.shared == Some(*g))
-                },
-                || allocate(&mut last),
-            )?;
-            self.3.views.get_mut(&space).unwrap().archive = state;
+            let mut launch = self.3.views[&space].launch.clone();
+            for (i, state) in launch.iter_mut().enumerate() {
+                if i != lane(self.launch_index(id).0) && !(id == 0 && recursive) {
+                    continue;
+                }
+                if (i == 1 && self.1.is_none()) || (i == 2 && !self.3.builtin_proc) {
+                    continue;
+                }
+                *state = core::mem::take(state).changed(
+                    change,
+                    |g| {
+                        self.3
+                            .views
+                            .iter()
+                            .any(|(&other, v)| other != space && v.launch[i].shared == Some(*g))
+                            || self
+                                .3
+                                .slots
+                                .iter()
+                                .flatten()
+                                .any(|p| p.state.shared == Some(*g))
+                    },
+                    || allocate(&mut last),
+                )?;
+            }
+            self.3.views.get_mut(&space).unwrap().launch = launch;
         }
         self.3.next_group = last;
         for (i, state) in updates {
@@ -126,24 +165,21 @@ impl Root {
         let Some(origin) = self.parent_state(at).shared else {
             return routes;
         };
-        if slot(at).is_none() {
+        let raw = slot(at).is_none();
+        let (device, offset) = if raw {
+            self.launch_index(at)
+        } else {
+            (self.mounted(at).unwrap().tree.device, index(at))
+        };
+        if let Some(dst) = self.launch_target(device, offset) {
             for (&space, v) in &self.3.views {
-                if space != self.3.current
-                    && (v.archive.shared == Some(origin)
-                        || v.archive.masters().any(|&g| g == origin))
+                let state = &v.launch[lane(device)];
+                if (!raw || space != self.3.current)
+                    && (state.shared == Some(origin) || state.masters().any(|&g| g == origin))
                 {
-                    routes.push((space, at));
+                    routes.push((space, dst));
                 }
             }
-            routes.sort_unstable_by_key(|&(space, _)| {
-                let state = &self.3.views[&space].archive;
-                if state.shared == Some(origin) {
-                    0
-                } else {
-                    1 + state.lineage.len()
-                }
-            });
-            return routes;
         }
         for (i, item) in self.3.slots.iter().enumerate() {
             let Some(m) = item else {
@@ -155,13 +191,16 @@ impl Root {
             if m.state.shared != Some(origin) && !m.state.masters().any(|&g| g == origin) {
                 continue;
             }
-            let dst = base(i) + index(at);
+            if m.tree.device != device {
+                continue;
+            }
+            let dst = base(i) + offset;
             if self.within(dst, base(i) + m.first) {
                 routes.push((self.3.owner(i).unwrap(), dst));
             }
         }
-        routes.sort_unstable_by_key(|&(_, dst)| {
-            let state = self.parent_state(dst);
+        routes.sort_unstable_by_key(|&(space, dst)| {
+            let state = self.parent_in(space, dst);
             if state.shared == Some(origin) {
                 0
             } else {
@@ -171,6 +210,56 @@ impl Root {
         routes
     }
 
+    // Only visible attachments consume fs.mount-max. Detached clones,
+    // moves inside a namespace and the internal shmem tree do not.
+    // Admit every recipient before publishing the first propagation edge.
+    fn plan_charges(
+        &self,
+        id: usize,
+        target: usize,
+        routes: &[(u64, usize)],
+    ) -> Result<BTreeMap<u64, usize>, u32> {
+        let mut additions = BTreeMap::new();
+        let source = slot(id).unwrap();
+        if self.3.group(source).is_some()
+            && !slot(target).is_some_and(|i| self.3.group(i).is_some())
+        {
+            additions.insert(self.3.current, 1usize);
+        }
+        for &(peer, _) in routes {
+            *additions.entry(peer).or_default() += 1;
+        }
+        if additions.is_empty() {
+            return Ok(additions);
+        }
+        let limit = crate::files::sysctl::mount_max();
+        // Walk just the incoming tree, not every other namespace or
+        // detached descriptor in the VM. Edges are ordered by parent slot.
+        let mut pending = Vec::from([source]);
+        let mut size = 0;
+        while let Some(i) = pending.pop() {
+            size += 1;
+            pending.extend(self.3.children(i));
+        }
+        for (&peer, extra) in &mut additions {
+            *extra = extra.checked_mul(size).ok_or(28u32)?;
+            let implicit = if self.3.edges.contains_key(&(peer, TOP)) {
+                0
+            } else {
+                1 + usize::from(self.3.builtin_proc) + usize::from(self.1.is_some())
+            };
+            if self.3.views[&peer].attached + implicit + *extra > limit {
+                return Err(28);
+            }
+        }
+        Ok(additions)
+    }
+    fn charge(&mut self, changes: BTreeMap<u64, usize>) {
+        for (space, extra) in changes {
+            self.3.views.get_mut(&space).unwrap().attached += extra;
+        }
+    }
+
     pub(super) fn publish_tree(
         &mut self,
         id: usize,
@@ -178,6 +267,8 @@ impl Root {
         guard: Option<Rc<()>>,
     ) -> Result<(), u32> {
         let Some(group) = self.parent_state(target).shared else {
+            let charges = self.plan_charges(id, target, &[])?;
+            self.charge(charges);
             self.link_tree(id, target, guard);
             return Ok(());
         };
@@ -186,11 +277,11 @@ impl Root {
         self.3.collect();
         let mask = self.selected(id, true)?;
         let mut last = self.3.next_group;
-        // At most SLOTS views. Index planned child states by the receiving
+        // Index planned child states by the receiving
         // parent group and original slot. There is no separate group registry.
         let mut updates = Vec::new();
         for (i, item) in self.3.slots.iter().enumerate() {
-            if mask & (1 << i) == 0 {
+            if !mask[i] {
                 continue;
             }
             let m = item.as_ref().unwrap();
@@ -204,10 +295,7 @@ impl Root {
             updates.push((i, Some(group), i, state));
         }
         let routes = self.recipients(target);
-        let free = SLOTS - self.3.slots.iter().take(SLOTS).flatten().count();
-        if routes.len() * mask.count_ones() as usize > free {
-            return Err(28);
-        }
+        let charges = self.plan_charges(id, target, &routes)?;
         let mut plans = Vec::new();
         for (space, dst) in routes {
             if slot(dst).is_some_and(|i| self.3.inside(i, source)) {
@@ -220,7 +308,7 @@ impl Root {
                 }
                 self.mounted(old).unwrap()._target.clone()
             } else {
-                self.target_pin(dst)?
+                self.target_pin_in(space, dst)?
             };
             let views = self.copy_views(id, true)?;
             let root = views[0].1;
@@ -258,6 +346,7 @@ impl Root {
                 updates.push((slot(to).unwrap(), parent.shared, original, state));
             }
         }
+        self.charge(charges);
         self.3.next_group = last;
         for (i, _, _, state) in updates {
             self.3.slots[i].as_mut().unwrap().state = state;
@@ -276,39 +365,41 @@ impl Root {
 
     pub fn detach_tree(&mut self, id: usize, lazy: bool) -> Result<(), u32> {
         self.attached(id)?;
-        let mut removed = self.selected(id, true)?;
-        if !lazy && removed.count_ones() != 1 {
+        if id == self.namespace_root() {
             return Err(16);
         }
-        let mut candidates = 0u64;
+        let mut removed = self.selected(id, true)?;
+        if !lazy && removed.iter().filter(|&&v| v).count() != 1 {
+            return Err(16);
+        }
+        let mut candidates = alloc::vec![false;removed.len()];
         for (i, item) in self.3.slots.iter().enumerate() {
-            if removed & (1 << i) == 0 {
+            if !removed[i] {
                 continue;
             }
             let at = item.as_ref().unwrap().covered.unwrap();
             for (space, dst) in self.recipients(at) {
                 if let Some(&child) = self.3.edges.get(&Mounts::key(space, dst)) {
-                    candidates |= 1 << slot(child).unwrap();
+                    candidates[slot(child).unwrap()] = true;
                 }
             }
         }
         // Drop peers bottom up. Independent children keep their parent,
         // except for an overmount at its root which can slide back down.
         loop {
-            let before = removed;
-            for i in 0..SLOTS {
-                if candidates & !removed & (1 << i) == 0 {
+            let mut changed = false;
+            for i in 0..removed.len() {
+                if !candidates[i] || removed[i] {
                     continue;
                 }
                 if !self.3.edges.iter().any(|(&(_, key), &child)| {
-                    slot(key) == Some(i)
-                        && !self.mount_root(key)
-                        && removed & (1 << slot(child).unwrap()) == 0
+                    slot(key) == Some(i) && !self.mount_root(key) && !removed[slot(child).unwrap()]
                 }) {
-                    removed |= 1 << i;
+                    removed[i] = true;
+                    changed = true;
                 }
             }
-            if before == removed {
+            if !changed {
                 break;
             }
         }
@@ -317,7 +408,7 @@ impl Root {
             let Some(m) = item else {
                 continue;
             };
-            if removed & (1 << i) != 0 {
+            if removed[i] {
                 if !lazy && m.busy() {
                     return Err(16);
                 }
@@ -327,7 +418,7 @@ impl Root {
                 continue;
             };
             let mut pin = None;
-            while let Some(parent) = slot(at).filter(|&j| removed & (1 << j) != 0) {
+            while let Some(parent) = slot(at).filter(|&j| removed[j]) {
                 let old = self.3.slots[parent].as_ref().unwrap();
                 pin = old._target.clone();
                 at = old.covered.unwrap();
@@ -336,26 +427,23 @@ impl Root {
                 restore.push((self.3.owner(i).unwrap(), base(i) + m.first, at, pin));
             }
         }
-        let mut pending = removed;
-        while pending != 0 {
-            let i = pending.trailing_zeros() as usize;
-            pending &= pending - 1;
+        for (i, &drop) in removed.iter().enumerate() {
+            if !drop {
+                continue;
+            }
             if let Some(space) = self.3.owner(i) {
+                self.3.views.get_mut(&space).unwrap().attached -= 1;
                 self.3.notify_peer(space);
             }
         }
         for (i, item) in self.3.slots.iter_mut().enumerate() {
-            if removed & (1 << i) == 0 {
+            if !removed[i] {
                 continue;
             }
             let m = item.as_mut().unwrap();
             m.state = State::default();
             m.movable = false;
-            if !m
-                .covered
-                .and_then(slot)
-                .is_some_and(|j| removed & (1 << j) != 0)
-            {
+            if !m.covered.and_then(slot).is_some_and(|j| removed[j]) {
                 self.3
                     .edges
                     .remove(&Mounts::key(m.space, m.covered.take().unwrap()));
