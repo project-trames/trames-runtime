@@ -444,6 +444,8 @@
 
 **第二百六十三批进度**见 [AArch64 Guest 动态地址空间与同机终端](../validation/common-kernel-guest-arm-address-spaces-20261215.md)。M6 动态镜像按页池分配进程地址空间，HVF 三种镜像共 144 轮耗尽和回收，每轮 2,265 个子进程。同机 Firefox 和 code-server 的终端、监听和持久化在 HVF 逐版复测通过。嵌套 KVM 工作台仍超时，另有偶发的 membarrier 未实现调用需要处理。
 
+**第二百六十四批进度**见 [AArch64 Guest 内存屏障与工作台内存占用](../validation/common-kernel-guest-arm-membarrier-20261215.md)。M6 单 vCPU 动态 Guest 接入 membarrier，原生 Linux 与六组 Guest 探针通过。工作台验收释放重复归档后，HVF 和嵌套 KVM 各三版在默认期限内完成同机编辑、终端、监听和冷启动校验。尚有套接字清理告警与五个 ENOSYS 调用号。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
