@@ -75,7 +75,10 @@ static int basic(void){
     check(number(&q)>=1&&*q++=='/'&&number(&q)>=1&&number(&q)>=0);
     return 0;
 }
-static int anon(void){
+// Keep measurement loops within an already faulted text page. Growing
+// the other cases must not introduce instruction faults inside a sample.
+#define ISOLATE __attribute__((noinline, aligned(4096)))
+static ISOLATE int anon(void){
     long addr=map(32768);
     volatile char *p=(void*)addr;
     check(addr>0&&!sys(&s));
@@ -91,31 +94,78 @@ static int anon(void){
     check(!call(215,p,32768,0)&&!sys(&s)&&s.free==before);
     return 0;
 }
-static int tasks(void){
+static ISOLATE int tasks(void){
     int fds[2];
     check(!sys(&s)&&s.tasks==1&&s.unit==1&&!s.buffers&&!s.swap&&!s.swapfree);
     check(!s.totalhigh&&!s.freehigh&&!s.reserved&&!call(59,fds,0,0));
     // The snapshot precedes copyout. Fault in the destination BSS
     // before measuring the exact parent charge across fork and exit.
+    // Keep a known set of dense and sparse leaves live across fork. The
+    // physical charge must only increase for actual copyout or user stores.
+    long low=map(1024*1024),high=map(64*1024*1024);
+    check(low>0&&high>0);
+    for(int i=0;i<1024*1024;i+=4096){
+        *(volatile char*)(low+i)=17;
+        *(volatile char*)(high+i)=19;
+    }
     check(view("/proc/meminfo"));
     check(view("/proc/meminfo"));
     long before=field("AnonPages:");
     check(before>0);
     long child=six(220,17,0,0,0,0,0);
     check(child>=0);
-    if(!child)return call(63,fds[0],buf,1)!=1;
+    if(!child){
+        check(call(63,fds[0],buf,1)==1);
+        for(int i=0;i<1024*1024;i+=4096)
+            check(*(volatile char*)(low+i)==17&&*(volatile char*)(high+i)==19);
+        return 0;
+    }
     check(!later()&&!sys(&s)&&s.tasks==2);
     check(view("/proc/loadavg"));
     char *q=buf;
     for(int i=0;i<3;i++)check(hundredths(&q)==(long)((s.load[i]*100+32768)/65536));
     check(number(&q)==1&&*q++=='/'&&number(&q)==2&&number(&q)==child);
-    check(view("/proc/meminfo")&&field("AnonPages:")>=before*2);
+    check(view("/proc/meminfo"));
+    long shared=field("AnonPages:");
+    check(shared>=before&&shared<=before+16);
+    for(int i=0;i<1024*1024;i+=8192){
+        *(volatile char*)(low+i)=21;
+        *(volatile char*)(high+i)=23;
+    }
+    check(view("/proc/meminfo")&&field("AnonPages:")==shared+1024);
     check(call(64,fds[1],buf,1)==1&&reap(child));
     check(!sys(&s)&&s.tasks==1&&view("/proc/meminfo")&&field("AnonPages:")==before);
     closefd(fds[0]);closefd(fds[1]);
     return 0;
 }
-static int shared(void){
+static ISOLATE int archive(void){
+    long fd=open("/etc/cache-test");
+    check(fd>=0&&view("/proc/meminfo")&&view("/proc/meminfo"));
+    long cached=field("Cached:"),anon=field("AnonPages:");
+    check(cached>=0&&anon>0);
+    for(int pass=0;pass<3;pass++){
+        long a=six(222,0,8192,1,2,fd,0),b=six(222,0,4096,1,2,fd,0);
+        volatile unsigned char *p=(void*)a,*q=(void*)b;
+        check(a>0&&b>0&&p[0]==42&&q[4095]==42&&p[4096]==91&&p[4097]==0);
+        // One shared cache frame and one private, zero-padded tail.
+        check(view("/proc/meminfo")&&field("Cached:")==cached+4&&field("AnonPages:")==anon+4);
+        check(!call(226,a,4096,3));
+        p[0]=99;
+        check(q[0]==42&&view("/proc/meminfo")&&field("AnonPages:")==anon+8);
+        check(!call(233,a,4096,4)&&p[0]==42);
+        check(!call(215,a,8192,0)&&!call(226,b,4096,3));
+        q[0]=33;
+        // Sole-owner promotion must evict the weak entry before reuse.
+        check(view("/proc/meminfo")&&field("Cached:")==cached&&field("AnonPages:")==anon+4);
+        a=six(222,0,4096,1,2,fd,0);
+        check(a>0&&*(volatile char*)a==42&&q[0]==33);
+        check(!call(215,a,4096,0)&&!call(215,b,4096,0));
+        check(view("/proc/meminfo")&&field("Cached:")==cached&&field("AnonPages:")==anon);
+    }
+    closefd(fd);
+    return 0;
+}
+static ISOLATE int shared(void){
     check(!six(40,"tmpfs","a","tmpfs",0,0,0));
     long fd=create("a/x"),proc=open("/proc/meminfo");
     check(fd>=0&&proc>=0&&!sys(&s));
@@ -146,6 +196,34 @@ static int shared(void){
     check(!sys(&s)&&s.shared==base);
     return 0;
 }
+// A private page already detached from the file before fork must
+// split again. Shared writes must remain visible across processes.
+static ISOLATE int filefork(void){
+    long fd=call(279,"inherit",0,0);
+    check(fd>=0&&!call(46,fd,4096,0));
+    long a=six(222,0,4096,3,2,fd,0),b=six(222,0,4096,3,1,fd,0);
+    volatile char *p=(void*)a,*q=(void*)b;
+    check(a>0&&b>0);
+    q[0]=15;
+    check(p[0]==15);
+    p[0]=31;
+    check(q[0]==15&&!call(226,a,4096,0));
+    long child=call(220,17,0,0);
+    check(child>=0);
+    check(!call(226,a,4096,3));
+    if(!child){
+        check(p[0]==31&&q[0]==15);
+        p[0]=42;
+        q[0]=47;
+        check(p[0]==42&&!call(233,a,4096,4)&&p[0]==47);
+        return 0;
+    }
+    check(reap(child)&&p[0]==31&&q[0]==47);
+    check(!call(233,a,4096,4)&&p[0]==47);
+    check(!call(215,a,4096,0)&&!call(215,b,4096,0));
+    closefd(fd);
+    return 0;
+}
 int main(int argc,char **argv){
     check(argc==2);
     switch(argv[1][0]){
@@ -153,6 +231,8 @@ int main(int argc,char **argv){
         case 'a':return anon();
         case 't':return tasks();
         case 's':return shared();
+        case 'c':return archive();
+        case 'f':return filefork();
         case 'w':{
             long fd=create("tmp/cold");
             check(fd>=0&&four(68,fd,buf,128,8176)==128);

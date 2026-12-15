@@ -71,8 +71,8 @@ pub(super) fn detach() {
     switch(BOOT)
 }
 
-// Caller has selected another root. Retire cached table walks as well
-// as leaves before overwriting the bank on fork or successful exec.
+// Invalidate a detached root before reusing its tables, or the active
+// parent after fork has tightened its permissions, before returning to EL0.
 pub(super) fn recycle(id: usize) {
     // SAFETY: the single dynamic vCPU is the only possible observer.
     unsafe {

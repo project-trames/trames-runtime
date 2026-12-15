@@ -20,6 +20,7 @@ use trames_execution::{
 
 use alloc::{rc::Rc, vec::Vec};
 use backing::Frame;
+use frames::Private;
 
 // Zero-filled map metadata represents private, empty pages.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,7 +36,7 @@ struct Page {
     // the clean frame shared by different opens of the same inode.
     open: Option<Rc<Description>>,
     file: Option<Frame>,
-    cow: bool,
+    private: Option<Private>,
     source: u32, // immutable archive address, zero otherwise
     length: u16, // zero with a nonzero source denotes a full page beyond EOF
     rights: Permissions,
@@ -47,7 +48,7 @@ struct Page {
 const EMPTY: Page = Page {
     open: None,
     file: None,
-    cow: false,
+    private: None,
     source: 0,
     length: 0,
     rights: Permissions::NONE,
@@ -83,9 +84,6 @@ impl Touched {
 
 pub(super) struct Map {
     touched: Touched,
-    // Private resident frames only. A fork copies them, vfork borrows
-    // the parent's map. Shared file frames are charged once by the pool.
-    private_pages: usize,
     files: usize,
     volume: usize,
     heap: u64,
@@ -107,21 +105,26 @@ fn address(i: usize) -> u64 {
     BASE + i as u64 * PAGE_SIZE
 }
 impl Page {
-    fn frame(&self, id: usize, i: usize) -> u64 {
+    fn frame(&self) -> u64 {
         if !self.resident {
             0
         } else if self.zero {
             ZERO
-        } else if let Some(file) = self.file.as_ref().filter(|_| !self.cow) {
-            file.address(self.rights.execute)
+        } else if let Some(private) = &self.private {
+            private.address()
         } else {
-            private(id, i)
+            self.file.as_ref().unwrap().address(self.rights.execute)
         }
     }
-    fn translation(&self, id: usize, i: usize) -> u64 {
-        let frame = self.frame(id, i);
+    fn translation(&self) -> u64 {
+        let frame = self.frame();
         let mut rights = self.rights;
-        if self.file.is_some() && !self.cow && self.sharing != Sharing::Writable {
+        if rights.write
+            && self.private.as_ref().map_or(
+                self.file.is_some() && self.sharing != Sharing::Writable,
+                Private::protected,
+            )
+        {
             rights.write = false;
         }
         if rights.execute && !rights.read {
@@ -142,16 +145,12 @@ impl Page {
         self.source != 0 && self.length == 0 || self.file.as_ref().is_some_and(Frame::beyond)
     }
     fn update(&self, i: usize) {
-        publish(address(i), self.translation(owner_id(), i));
+        publish(address(i), self.translation());
     }
-    fn private_frame(&self) -> bool {
-        self.resident && !self.zero && (self.file.is_none() || self.cow)
-    }
-    fn discard(&mut self, private_pages: &mut usize) {
-        *private_pages -= usize::from(self.private_frame());
+    fn discard(&mut self) -> Option<Private> {
         self.resident = false;
         self.zero = false;
-        self.cow = false;
+        self.private.take()
     }
 }
 impl Map {
@@ -166,13 +165,11 @@ impl Map {
         for range in self.touched.ranges() {
             self.mapped[range.clone()].fill(false);
             let pages = &mut self.pages[range.clone()];
-            // SAFETY: table and metadata belong exclusively to this
-            // inactive bank. No other fields in Page own resources.
+            // SAFETY: detached bank. Release frame references and file
+            // descriptions before restoring the all-zero page metadata.
             unsafe {
                 let ptr = pages.as_mut_ptr();
-                if self.files != 0 {
-                    core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(ptr, LEAVES));
-                }
+                core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(ptr, LEAVES));
                 ptr.write_bytes(0, LEAVES);
                 table(id).add(range.start).write_bytes(0, LEAVES);
             }
@@ -180,29 +177,16 @@ impl Map {
         self.touched = Touched::default();
         self.files = 0;
         self.volume = 0;
-        self.private_pages = 0;
     }
     fn set(&mut self, i: usize, next: Page) {
-        self.private_pages -= usize::from(self.pages[i].private_frame());
-        self.private_pages += usize::from(next.private_frame());
         self.files += usize::from(next.open.is_some());
         self.files -= usize::from(self.pages[i].open.is_some());
         self.volume += usize::from(next.file.is_some());
         self.volume -= usize::from(self.pages[i].file.is_some());
-        publish(address(i), next.translation(owner_id(), i));
+        publish(address(i), next.translation());
         self.pages[i] = next;
     }
 }
-pub(super) fn private_bytes() -> usize {
-    (0..BANKS)
-        .map(|id| {
-            // SAFETY: dynamic launches have one vCPU. This runs outside
-            // map edits and only reads one scalar per address space.
-            (unsafe { (*metadata(id)).private_pages }) * PAGE_SIZE as usize
-        })
-        .sum()
-}
-
 pub(super) fn init_heap(heap: u64) {
     with_map(|m| {
         m.heap = heap;
@@ -234,7 +218,7 @@ pub(super) fn revoke_eof() {
         for i in m.touched.indices() {
             let p = &mut m.pages[i];
             if p.resident && p.file.as_ref().is_some_and(Frame::beyond) {
-                p.discard(&mut m.private_pages);
+                let _old = p.discard();
                 if id == owner_id() {
                     p.update(i);
                 } else {
@@ -253,20 +237,12 @@ pub(crate) fn retire_files() {
     if owner_id() != bank() {
         return;
     }
-    sparse::retire();
-    with_map(|m| {
-        if m.files == 0 {
-            m.private_pages = 0;
-            return;
-        }
-        for i in m.touched.indices() {
-            if m.pages[i].open.is_some() {
-                m.set(i, EMPTY);
-                m.mapped[i] = false;
-            }
-        }
-        m.private_pages = 0;
-    });
+    let id = owner_id();
+    context::detach();
+    context::recycle(id);
+    with_map(|m| m.clear(id));
+    sparse::reset(id);
+    context::select(id);
 }
 pub(crate) fn release_files() {
     // SAFETY: terminal VM exit, no further translations or frame reuse.
@@ -300,7 +276,6 @@ pub(super) fn fork(id: usize) {
         child.touched = src.touched;
         child.heap = src.heap;
         child.current = src.current;
-        child.private_pages = src.private_pages;
         for range in src.touched.ranges() {
             child.mapped[range.clone()].copy_from_slice(&src.mapped[range]);
         }
@@ -309,26 +284,14 @@ pub(super) fn fork(id: usize) {
         for i in src.touched.indices() {
             let p = &mut child.pages[i];
             *p = src.pages[i].clone();
-            if p.private_frame() {
-                (private(id, i) as *mut u8)
-                    .copy_from_nonoverlapping(private(parent, i) as *const u8, PAGE_SIZE as usize);
-                if p.rights.execute {
-                    clean_code(private(id, i));
-                }
+            let slot = table(parent).add(i);
+            let mut pte = slot.read_volatile();
+            if p.private.is_some() && pte & 1 != 0 && pte & crate::memory::RO == 0 {
+                pte |= crate::memory::RO;
+                slot.write_volatile(pte);
             }
-            table(id).add(i).write_volatile(p.translation(id, i));
+            table(id).add(i).write_volatile(pte);
         }
-    }
-}
-
-fn fill(i: usize, data: &[u8]) {
-    let dst = private(owner_id(), i) as *mut u8;
-    // SAFETY: the private frame is unpublished. Source is pinned file
-    // data in a separate region, and at most one page can be copied.
-    unsafe {
-        dst.copy_from_nonoverlapping(data.as_ptr(), data.len());
-        dst.add(data.len())
-            .write_bytes(0, PAGE_SIZE as usize - data.len());
     }
 }
 
@@ -358,13 +321,13 @@ pub fn install(va: u64, rights: Permissions, data: PageData<'_>) {
             PageData::Staged(bytes) => bytes,
         };
         assert!(bytes.len() <= PAGE_SIZE as usize);
-        fill(i, bytes);
-        let frame = private(owner_id(), i);
+        let private = Private::new(bytes);
+        let frame = private.address();
         if rights.execute {
             clean_code(frame);
         }
-        m.private_pages += 1;
         m.pages[i] = Page {
+            private: Some(private),
             rights,
             resident: true,
             ..EMPTY
@@ -443,21 +406,23 @@ pub(in crate::memory) fn admit(va: u64, access: Access) -> bool {
         if !page.rights.allows(access) || page.beyond() {
             return false;
         }
+        if let Some(private) = &mut page.private {
+            // This path is shared by EL0 faults and EL1 copyout, futex
+            // and clear_tid stores. A former sharer may now own it alone.
+            if access == Access::Write
+                && unsafe { entry(va).read_volatile() } & crate::memory::RO != 0
+            {
+                private.promote();
+                page.update(i);
+            }
+            return true;
+        }
         if let Some(file) = &page.file {
             if file.cold() {
                 return false;
             }
-            if access == Access::Write && !page.cow && page.sharing != Sharing::Writable {
-                // SAFETY: distinct, pinned frames and no EL0 writer. Use
-                // the supervisor alias even for execute-only mappings.
-                unsafe {
-                    (private(owner_id(), i) as *mut u8).copy_from_nonoverlapping(
-                        file.address(false) as *const u8,
-                        PAGE_SIZE as usize,
-                    );
-                }
-                page.cow = true;
-                m.private_pages += 1;
+            if access == Access::Write && page.sharing != Sharing::Writable {
+                page.private = Some(Private::owned(frames::duplicate(file.address(false))));
             } else if page.resident {
                 return true;
             }
@@ -465,7 +430,7 @@ pub(in crate::memory) fn admit(va: u64, access: Access) -> bool {
             page.update(i);
             return true;
         }
-        if page.resident && (!page.zero || access != Access::Write) {
+        if page.resident && access != Access::Write {
             return true;
         }
         let zero = page.source == 0 && access != Access::Write;
@@ -473,14 +438,18 @@ pub(in crate::memory) fn admit(va: u64, access: Access) -> bool {
             let data = if page.source == 0 {
                 &[][..]
             } else {
-                // SAFETY: only immutable root files can set source. The
-                // entire archive stays mapped and immutable across exec.
+                // SAFETY: source names immutable bytes inside the boot archive.
                 unsafe {
                     core::slice::from_raw_parts(page.source as *const u8, page.length as usize)
                 }
             };
-            fill(i, data);
-            m.private_pages += 1;
+            page.private = Some(
+                if page.source != 0 && access != Access::Write && !page.rights.write {
+                    Private::archive(data)
+                } else {
+                    Private::new(data)
+                },
+            );
         }
         page.resident = true;
         page.zero = zero;
@@ -691,11 +660,14 @@ pub fn mapping(number: u32, a: [u64; 6]) -> Result<u64, u32> {
                 m.set(i, EMPTY);
             } else {
                 let p = &mut m.pages[i];
-                match edit {
-                    AnonymousEdit::Protect(rights) => p.rights = rights,
-                    AnonymousEdit::Discard => p.discard(&mut m.private_pages),
+                let _old = match edit {
+                    AnonymousEdit::Protect(rights) => {
+                        p.rights = rights;
+                        None
+                    }
+                    AnonymousEdit::Discard => p.discard(),
                     AnonymousEdit::Unmap => unreachable!(),
-                }
+                };
                 p.update(i);
             }
         }

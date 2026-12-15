@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Private frames are independent of the process slot. Dense leaves and
+//! sparse leaves together can name at most COUNT pages even after every
+//! fork has split. Only EL1 on the dynamic boot CPU changes references.
+use super::*;
+use core::num::NonZeroU32;
+
+const PER_BANK: usize = ENTRIES + sparse::CAPACITY / PAGE_SIZE as usize;
+const COUNT: usize = BANKS * PER_BANK;
+const STATE: u64 = sparse::GRANT + sparse::CONTROL;
+const REFS: u64 = sparse::CONTROL + BLOCK;
+const _: () = assert!(
+    COUNT.is_multiple_of(64)
+        && COUNT < u32::MAX as usize
+        && size_of::<State>() <= BLOCK as usize
+        && REFS as usize + PER_BANK * size_of::<u32>() <= sparse::L3 as usize
+);
+
+struct State {
+    live: usize,
+    cached: usize,
+    next: usize,
+    used: [u64; COUNT / 64],
+    // Weak index by exact 512-byte tar offset. The last mapping removes
+    // its entry before the frame can be reused. Partial ELF tails stay private.
+    archive: [u32; ARCHIVE_MAX / 512],
+}
+
+fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
+    // SAFETY: the fresh grant is zeroed. No borrow crosses a callback
+    // into the scheduler, mapping code or another allocator operation.
+    unsafe { f(&mut *(STATE as *mut State)) }
+}
+
+pub(super) fn bytes() -> (usize, usize) {
+    with(|s| (s.live * PAGE_SIZE as usize, s.cached * PAGE_SIZE as usize))
+}
+
+// Fill both data grants in a bank before touching the next. A frame's
+// physical bank is independent of the ASID(s) referencing it.
+fn address(i: usize) -> u64 {
+    let bank = (i / PER_BANK) as u64;
+    let offset = (i % PER_BANK) as u64 * PAGE_SIZE;
+    if offset < SIZE {
+        FIRST + bank * SIZE + offset
+    } else {
+        sparse::GRANT + bank * sparse::STRIDE + sparse::DATA + (offset - SIZE)
+    }
+}
+
+fn index(pa: u64) -> usize {
+    debug_assert!(pa.is_multiple_of(PAGE_SIZE));
+    let (bank, offset) = if pa < EXEC {
+        let delta = pa - FIRST;
+        (delta / SIZE, delta % SIZE)
+    } else {
+        let delta = pa - sparse::GRANT;
+        (
+            delta / sparse::STRIDE,
+            SIZE + (delta % sparse::STRIDE - sparse::DATA),
+        )
+    };
+    bank as usize * PER_BANK + (offset / PAGE_SIZE) as usize
+}
+
+fn refs(i: usize) -> *mut u32 {
+    assert!(i < COUNT);
+    let bank = i / PER_BANK;
+    let region = sparse::GRANT + bank as u64 * sparse::STRIDE + REFS;
+    (region as *mut u32).wrapping_add(i % PER_BANK)
+}
+
+pub(super) fn shared(pa: u64) -> bool {
+    // SAFETY: this EL1 counter is disjoint from user frames and State.
+    unsafe { refs(index(pa)).read() > 1 }
+}
+
+pub(super) fn retain(pa: u64) {
+    let p = refs(index(pa));
+    // SAFETY: a live leaf pins the frame. Even at maximum aliasing there
+    // cannot be more references than the total number of user leaves.
+    unsafe {
+        debug_assert!(p.read() != 0);
+        p.write(p.read() + 1);
+    }
+}
+
+fn forget(source: u32) {
+    if source != 0 {
+        with(|s| {
+            s.archive[(source as usize - ARCHIVE) / 512] = 0;
+            s.cached -= 1;
+        });
+    }
+}
+
+pub(super) fn release(pa: u64) {
+    put(pa, 0)
+}
+
+fn put(pa: u64, source: u32) {
+    let i = index(pa);
+    let p = refs(i);
+    // SAFETY: only the retiring mapping consumes this reference.
+    unsafe {
+        let n = p.read() - 1;
+        p.write(n);
+        if n != 0 {
+            return;
+        }
+    }
+    forget(source);
+    with(|s| {
+        s.used[i / 64] &= !(1 << (i % 64));
+        s.next = s.next.min(i / 64);
+        s.live -= 1;
+    });
+}
+
+// No separate overcommit policy. Dense slots are bounded by their VA
+// window and sparse slots by Space::count, including inherited pages.
+pub(super) fn allocate(data: &[u8]) -> u64 {
+    let pa = with(|s| {
+        while s.used[s.next] == u64::MAX {
+            s.next += 1;
+        }
+        let bit = s.used[s.next].trailing_ones() as usize;
+        s.used[s.next] |= 1 << bit;
+        let i = s.next * 64 + bit;
+        s.live += 1;
+        // SAFETY: the free bit grants exclusive use of the frame.
+        unsafe { refs(i).write(1) };
+        address(i)
+    });
+    assert!(data.len() <= PAGE_SIZE as usize);
+    // SAFETY: unpublished. The input is immutable archive or exec data.
+    unsafe {
+        let dst = pa as *mut u8;
+        dst.copy_from_nonoverlapping(data.as_ptr(), data.len());
+        dst.add(data.len())
+            .write_bytes(0, PAGE_SIZE as usize - data.len());
+    }
+    pa
+}
+
+pub(super) fn duplicate(pa: u64) -> u64 {
+    // SAFETY: only for a pinned read-only source with a supervisor alias.
+    allocate(unsafe { core::slice::from_raw_parts(pa as *const u8, PAGE_SIZE as usize) })
+}
+
+pub(super) struct Private {
+    pfn: NonZeroU32,
+    source: u32,
+}
+
+// The fixed dense map is initialized and reset with zero-filled pages.
+// Check the compiler's representation of its optional owning field.
+const _: () = {
+    let empty = unsafe { core::mem::zeroed::<Option<Private>>() };
+    assert!(empty.is_none());
+    core::mem::forget(empty);
+};
+
+impl Clone for Private {
+    fn clone(&self) -> Self {
+        retain(self.address());
+        Self {
+            pfn: self.pfn,
+            source: self.source,
+        }
+    }
+}
+impl Drop for Private {
+    fn drop(&mut self) {
+        put(self.address(), self.source)
+    }
+}
+
+impl Private {
+    pub(super) fn new(data: &[u8]) -> Self {
+        Self::owned(allocate(data))
+    }
+
+    pub(super) fn owned(pa: u64) -> Self {
+        Self {
+            pfn: NonZeroU32::new((pa / PAGE_SIZE) as u32).unwrap(),
+            source: 0,
+        }
+    }
+
+    pub(super) fn archive(data: &[u8]) -> Self {
+        let source = data.as_ptr() as usize;
+        if data.len() != PAGE_SIZE as usize
+            || !source.is_multiple_of(512)
+            || !(ARCHIVE..ARCHIVE + ARCHIVE_MAX).contains(&source)
+        {
+            return Self::new(data);
+        }
+        let key = (source - ARCHIVE) / 512;
+        let pfn = with(|s| NonZeroU32::new(s.archive[key]));
+        let mut frame = if let Some(pfn) = pfn {
+            retain(u64::from(pfn.get()) * PAGE_SIZE);
+            Self { pfn, source: 0 }
+        } else {
+            let frame = Self::new(data);
+            with(|s| {
+                s.archive[key] = frame.pfn.get();
+                s.cached += 1;
+            });
+            frame
+        };
+        frame.source = source as u32;
+        frame
+    }
+
+    pub(super) fn address(&self) -> u64 {
+        u64::from(self.pfn.get()) * PAGE_SIZE
+    }
+
+    pub(super) fn protected(&self) -> bool {
+        self.source != 0 || shared(self.address())
+    }
+
+    pub(super) fn promote(&mut self) {
+        if shared(self.address()) {
+            *self = Self::owned(duplicate(self.address()));
+        } else {
+            forget(self.source);
+            self.source = 0;
+        }
+    }
+}

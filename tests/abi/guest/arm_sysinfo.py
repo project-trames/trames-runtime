@@ -8,7 +8,7 @@ import tempfile
 
 from arm_debian import LD, LIB, bundle, run, userspace
 
-CASES = {'b': 'abi', 'a': 'private', 't': 'tasks', 's': 'shared',
+CASES = {'b': 'abi', 'a': 'private', 't': 'tasks', 's': 'shared', 'c': 'archive', 'f': 'file-fork',
          'w': 'save', 'r': 'cold-output'}
 
 
@@ -33,12 +33,13 @@ def main():
     parser.add_argument('images', nargs='+', type=Path)
     args = parser.parse_args()
     archive = userspace(args.root, (), (LD, 'libc.so.6'),
-                        {'usr/bin/probe': args.probe.read_bytes()}, directories=('a', 'b'))
+                        {'usr/bin/probe': args.probe.read_bytes(), 'etc/cache-test': b'*' * 4096 + b'['}, directories=('a', 'b'))
     if args.native:
         native(args, 'b')
+        native(args, 'f')
     for image in args.images:
         print(image, flush=True)
-        for scenario in (*'bats', 'wr'):
+        for scenario in (*'batscf', 'wr'):
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp)
                 for k in scenario:

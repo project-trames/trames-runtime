@@ -43,15 +43,15 @@ fn tasks() -> (Snapshot, usize, u32) {
     )
 }
 
-fn ram(root: &mut Root, info: &mut Snapshot) -> usize {
+fn ram(root: &mut Root, info: &mut Snapshot) -> (usize, usize) {
     // As in statfs, drop unlinked inodes after the last FD or mapping
     // has gone away before sampling either heap or shmem charges.
     root.reap_ram();
-    let (total, free, private) = memory::usage();
+    let (total, free, private, cached) = memory::usage();
     info.total = total as u64;
     info.free = free as u64 & !4095;
     info.shared = root.shared_bytes();
-    private
+    (private, cached)
 }
 
 pub fn sysinfo(root: &mut Root, at: u64) -> Result<u64, u32> {
@@ -93,7 +93,7 @@ pub fn proc_file(root: &mut Root, id: usize) -> Option<Vec<u8>> {
         }
         b"/proc/meminfo" => {
             let mut info = Snapshot::default();
-            let anon = ram(root, &mut info) / 1024;
+            let (anon, cached) = ram(root, &mut info);
             let free = info.free / 1024;
             // No swap or reclaimable LRU in this profile. Pinned shmem
             // already belongs to the occupied file or allocator pools.
@@ -112,11 +112,11 @@ pub fn proc_file(root: &mut Root, id: usize) -> Option<Vec<u8>> {
                 free,
                 free,
                 0,
-                info.shared / 1024,
+                (info.shared + cached as u64) / 1024,
                 0,
                 0,
                 0,
-                anon,
+                anon / 1024,
                 info.shared / 1024
             )
         }

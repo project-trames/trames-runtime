@@ -34,7 +34,8 @@ struct stream {
     bool eof, shutdown, failed;
 };
 static struct stream streams[LANES];
-static unsigned long long retired_before_stop;
+static unsigned long long retired_before_stop, disconnected;
+static bool browser_control;
 
 static void nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL);
@@ -222,6 +223,7 @@ static short advance(int i, short revents) {
 static void *network(void *unused) {
     (void)unused;
     bool ready = false, stopping = false;
+    unsigned long long resume_at = 0;
     struct pollfd p[LANES+3] = {{grant[0], POLLIN, 0}, {-1, POLLIN, 0}, {-1, POLLIN, 0}};
     for (;;) {
         int vacant = -1;
@@ -246,11 +248,33 @@ static void *network(void *unused) {
             ready |= (bits & OPEN) != 0;
         }
         if (p[2].revents) {
-            retired_before_stop = retired;
-            stopping = true;
-            notify_guest(STOP);
+            // Browser fixture only. Drop existing transports through
+            // normal reset handling, keeping the grant and VM alive.
+            char command;
+            ssize_t n = browser_control ? read(STDIN_FILENO, &command, 1) : 0;
+            if (n < 0 && errno == EINTR) continue;
+            if (n == 1 && command == 'D') {
+                resume_at = accepted + 2;
+                for (int i = 0; i < LANES; ++i) {
+                    if (streams[i].fd >= 0 && !streams[i].failed) {
+                        failed(i);
+                        ++disconnected;
+                    }
+                }
+            } else {
+                retired_before_stop = retired;
+                stopping = true;
+                notify_guest(STOP);
+            }
         }
         if (!stopping && (p[1].revents & POLLIN)) incoming(vacant);
+        // Wait for two replacement transports, not a fixed sleep. The
+        // client also checks both application-level connection identities.
+        if (resume_at && accepted >= resume_at) {
+            static const char signal[] = "RESUMING\n";
+            if (write(STDOUT_FILENO, signal, sizeof(signal)-1) != sizeof(signal)-1) exit(2);
+            resume_at = 0;
+        }
     }
     for (int i=0; i<LANES; ++i) if (streams[i].fd>=0) close(streams[i].fd);
     close(listener);

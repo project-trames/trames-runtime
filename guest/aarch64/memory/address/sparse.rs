@@ -13,12 +13,12 @@ use trames_execution::{
 };
 
 pub(super) const GRANT: u64 = 20 << 30;
-const STRIDE: u64 = 512 << 20;
+pub(super) const STRIDE: u64 = 512 << 20;
 pub(super) const BYTES: u64 = STRIDE * BANKS as u64;
 const L2: u64 = 2 << 20;
 // Per-bank permanent roots occupy the gap between sparse L2 and L3.
 const ROOT: u64 = 3 << 20;
-const L3: u64 = 16 << 20;
+pub(super) const L3: u64 = 16 << 20;
 // Bank zero reserves two MiB for optional EL1 stream rings.
 pub(crate) const STREAMS: u64 = GRANT + (4 << 20);
 // The dense map fits in each bank's supervisor gap, beyond all stream rings.
@@ -30,9 +30,9 @@ pub(super) const ROOT_ROOM: u64 = STREAMS - GRANT - ROOT;
 pub(super) fn root(id: usize) -> u64 {
     base(id) + ROOT
 }
-const DATA: u64 = 32 << 20;
+pub(super) const DATA: u64 = 32 << 20;
 pub(super) const CAPACITY: usize = (STRIDE - DATA) as usize;
-const WORDS: usize = CAPACITY / PAGE_SIZE as usize / 64;
+pub(super) const CONTROL: u64 = 12 << 20;
 const START: u64 = 4 << 30;
 pub(crate) const SIZE: u64 = 8 << 30;
 const END: u64 = START + SIZE;
@@ -40,8 +40,6 @@ const TABLE_COUNT: usize = (SIZE / BLOCK) as usize;
 
 struct Space {
     ranges: Ranges<65536>,
-    used: [u64; WORDS],
-    next: usize,
     count: usize,
 }
 
@@ -52,7 +50,7 @@ const _: () = assert!(
         && size_of::<Space>() <= L2 as usize
         && L2 + TABLE_COUNT as u64 * 8 <= ROOT
         && STREAMS + (2 << 20) <= GRANT + METADATA
-        && METADATA + size_of::<pages::Map>() as u64 <= L3
+        && METADATA + size_of::<pages::Map>() as u64 <= CONTROL
         && L3 + TABLE_COUNT as u64 * PAGE_SIZE <= DATA
         && END <= 1 << 39
 );
@@ -95,42 +93,40 @@ pub(super) fn install(id: usize, l1: u64) {
     }
 }
 
-pub(super) fn private_bytes() -> usize {
-    // SAFETY: no live map borrow while collecting statistics.
-    (0..BANKS)
-        .map(|id| unsafe { (*state(id)).count } * PAGE_SIZE as usize)
-        .sum()
-}
-
-pub(super) fn retire() {
-    // No further user execution. Leave hardware tables alone until detach.
-    active(|s| s.count = 0);
-}
-
 pub(super) fn reset(id: usize) {
-    // SAFETY: detached. Old leaves are unreachable and will be zeroed
-    // before reuse. No resource ownership outside the per-bank grant.
+    // SAFETY: the owner is detached and its ASID has been invalidated.
+    // PROT_NONE entries also hold references, even though invalid.
     unsafe {
         let s = &mut *state(id);
         s.ranges.clear();
-        s.used.fill(0);
-        s.count = 0;
-        s.next = 0;
+        if s.count != 0 {
+            for b in 0..TABLE_COUNT {
+                if directory(id, b).read_volatile() == 0 {
+                    continue;
+                }
+                for i in 0..512 {
+                    let pa = table(id, b).add(i).read_volatile() & FRAME;
+                    if pa != 0 && pa != ZERO {
+                        frames::release(pa);
+                        s.count -= 1;
+                    }
+                }
+            }
+            assert_eq!(s.count, 0);
+        }
         directory(id, 0).write_bytes(0, TABLE_COUNT);
     }
 }
 
 pub(super) fn fork(child: usize) {
     let parent = owner_id();
-    // SAFETY: child is inactive, never aliases the parent grant. Reuse
-    // frame indices, copying only private resident pages, including
-    // frames hidden behind PROT_NONE. Caller synchronizes code before EL0.
+    // SAFETY: the inactive child has a separate root and no live
+    // references. Only the boot CPU can modify its parent's translations.
     unsafe {
         let src = &*state(parent);
         let dst = &mut *state(child);
         dst.ranges.copy_from(&src.ranges);
-        dst.used.copy_from_slice(&src.used);
-        dst.next = src.next;
+        assert_eq!(dst.count, 0);
         dst.count = src.count;
         for b in 0..TABLE_COUNT {
             let dest = directory(child, b);
@@ -143,13 +139,11 @@ pub(super) fn fork(child: usize) {
                 let mut pte = table(parent, b).add(i).read_volatile();
                 let frame = pte & FRAME;
                 if frame != 0 && frame != ZERO {
-                    let copy = base(child) + (frame - base(parent));
-                    (copy as *mut u8)
-                        .copy_from_nonoverlapping(frame as *const u8, PAGE_SIZE as usize);
-                    if pte & UXN == 0 {
-                        clean_code(copy);
+                    frames::retain(frame);
+                    if pte & 1 != 0 && pte & crate::memory::RO == 0 {
+                        pte |= crate::memory::RO;
+                        table(parent, b).add(i).write_volatile(pte);
                     }
-                    pte = (pte & !FRAME) | copy;
                 }
                 target.add(i).write_volatile(pte);
             }
@@ -158,7 +152,10 @@ pub(super) fn fork(child: usize) {
     }
 }
 
-fn translation(frame: u64, rights: Permissions) -> u64 {
+fn translation(frame: u64, mut rights: Permissions) -> u64 {
+    if rights.write && frame != ZERO && frames::shared(frame) {
+        rights.write = false;
+    }
     if rights.execute && !rights.read {
         user_page(
             frame,
@@ -176,29 +173,6 @@ fn translation(frame: u64, rights: Permissions) -> u64 {
 }
 
 impl Space {
-    fn allocate(&mut self) -> Option<u64> {
-        if self.count == WORDS * 64 {
-            return None;
-        }
-        while self.used[self.next] == u64::MAX {
-            self.next = (self.next + 1) % WORDS;
-        }
-        let bit = self.used[self.next].trailing_ones();
-        self.used[self.next] |= 1 << bit;
-        self.count += 1;
-        let frame = base(owner_id()) + DATA + (self.next as u64 * 64 + bit as u64) * PAGE_SIZE;
-        // SAFETY: unpublished and exclusively owned by this mapping.
-        unsafe { (frame as *mut u8).write_bytes(0, PAGE_SIZE as usize) }
-        Some(frame)
-    }
-
-    fn release(&mut self, frame: u64) {
-        let i = ((frame - base(owner_id()) - DATA) / PAGE_SIZE) as usize;
-        self.next = i / 64;
-        self.used[self.next] &= !(1 << (i % 64));
-        self.count -= 1;
-    }
-
     fn update(&mut self, start: u64, end: u64, rights: Option<Permissions>) {
         let mut at = start;
         while at < end {
@@ -216,7 +190,8 @@ impl Space {
                     } else {
                         publish(va, 0);
                         if frame != ZERO {
-                            self.release(frame);
+                            frames::release(frame);
+                            self.count -= 1;
                         }
                     }
                 }
@@ -235,7 +210,7 @@ pub(super) fn admit(va: u64, access: Access) -> bool {
         let id = owner_id();
         // SAFETY: descriptor is initially invalid. Publish only initialized
         // tables. Intermediate translation faults are retried inside EL1.
-        let mut frame = unsafe {
+        let pte = unsafe {
             let dir = directory(id, block);
             if dir.read_volatile() == 0 {
                 let leaf = table(id, block);
@@ -243,18 +218,29 @@ pub(super) fn admit(va: u64, access: Access) -> bool {
                 asm!("dsb ishst", options(nostack));
                 dir.write_volatile(leaf as u64 | 3);
             }
-            entry(va).read_volatile() & FRAME
+            entry(va).read_volatile()
         };
-        if frame == 0 || frame == ZERO {
-            frame = if access == Access::Write {
-                let Some(pa) = s.allocate() else {
+        let old = pte & FRAME;
+        let aligned = va & !(PAGE_SIZE - 1);
+        if old == 0 || old == ZERO {
+            let frame = if access == Access::Write {
+                if s.count == CAPACITY / PAGE_SIZE as usize {
                     return false;
-                };
-                pa
+                }
+                s.count += 1;
+                frames::allocate(&[])
             } else {
                 ZERO
             };
-            publish(va & !(PAGE_SIZE - 1), translation(frame, rights));
+            publish(aligned, translation(frame, rights));
+        } else if access == Access::Write && pte & crate::memory::RO != 0 {
+            if frames::shared(old) {
+                let copy = frames::duplicate(old);
+                publish(aligned, translation(copy, rights));
+                frames::release(old);
+            } else {
+                publish(aligned, translation(old, rights));
+            }
         }
         true
     })

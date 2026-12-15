@@ -268,6 +268,7 @@ static void end_interrupts(void) {
         if (pthread_join(timer_thread, NULL)) exit(2);
         close(grant[0]);
         if (listener >= 0) {
+            if (browser_control) printf("DISCONNECTED %llu\n", disconnected);
             printf("DRAINED %llu\n", retired_before_stop);
             printf("FORWARD %llu %llu %llu %llu %llu %llu %llu\n",
                    accepted, retired, inbound, outbound, bells, interrupts, blocked);
@@ -588,7 +589,8 @@ int main(int argc, char **argv) {
     const char *service_test = getenv("TRAMES_GUEST_SERVICE_TEST");
     if (writable && !tty && service_test && !strcmp(service_test, "1")) watchdog = 30;
     // A browser starts extension, agent and terminal hosts in the same VM.
-    if (listener >= 0 && service_test && !strcmp(service_test, "browser")) watchdog = 90;
+    browser_control = listener >= 0 && service_test && !strcmp(service_test, "browser");
+    if (browser_control) watchdog = 90;
 #endif
     alarm(tty && isatty(STDIN_FILENO) && isatty(output) ? 300 : watchdog);
     FILE *file = fopen(argv[1], "rb");

@@ -60,6 +60,56 @@ static int inherit(void){
     return 0;
 }
 
+// Protect and restore inherited frames, including a hidden one. EL1
+// copyout and EL0 stores must both split even after a second generation.
+static int split(void){
+    int fds[2];
+    check(!call(59,fds,0,0));
+    long low=map(0,4*P,3,0),high=map(0,128*M,3,0);
+    check(low>0&&high>0);
+    long bases[2]={low,high};
+    for(int k=0;k<2;k++){
+        long at=bases[k];
+        for(int j=0;j<4;j++)byte(at+j*P)=17+j;
+        check(!protect(at,2*P,0));
+    }
+    long child=fork();
+    check(child>=0);
+    if(!child){
+        for(int k=0;k<2;k++){
+            long at=bases[k];
+            check(!protect(at,4*P,3)&&byte(at)==17);
+            byte(at)=52;
+            check(call(64,fds[1],"a",1)==1&&call(63,fds[0],at+P,1)==1);
+            check(byte(at+P)=='a'&&!discard(at+2*P,P)&&!byte(at+2*P));
+        }
+        long next=fork();
+        check(next>=0);
+        for(int k=0;k<2;k++){
+            long at=bases[k];
+            if(!next){
+                check(byte(at)==52&&byte(at+P)=='a'&&byte(at+3*P)==20);
+                byte(at)=63; byte(at+3*P)=79;
+                check(map(at+P,P,3,0x10)==(long)(at+P)&&!byte(at+P));
+            }
+        }
+        if(!next)return 0;
+        check(reap(next));
+        for(int k=0;k<2;k++){
+            long at=bases[k];
+            check(byte(at)==52&&byte(at+P)=='a'&&!byte(at+2*P)&&byte(at+3*P)==20);
+        }
+        return 0;
+    }
+    check(reap(child));
+    for(int k=0;k<2;k++){
+        long at=bases[k];
+        check(!protect(at,4*P,3));
+        for(int j=0;j<4;j++)check(byte(at+j*P)==17+j);
+        byte(at+3*P)=25;
+    }
+    return 0;
+}
 static int cycle(void){
     long p=map(0,2*G,3,0);
     check(p>0);
@@ -114,6 +164,7 @@ int main(int argc,char **argv,char **env){
     switch(argv[1][0]){
         case 'r':return range();
         case 'i':return inherit();
+        case 's':return split();
         case 'c':return cycle();
         case 'u':return usage();
         case 'b':return resident();

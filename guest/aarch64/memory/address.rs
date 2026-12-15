@@ -11,6 +11,7 @@ use core::{
 
 mod backing;
 mod context;
+mod frames;
 pub(super) use context::{invalidate, stack_entry};
 mod pages;
 mod sparse;
@@ -50,14 +51,19 @@ const STACKS: u64 = 410 << 20;
 const SMALL_HEAP: usize = 412 << 20;
 const HEAP: usize = 414 << 20;
 const EXTENDED_END: u64 = 510 << 20;
-pub(crate) fn usage() -> (usize, usize, usize) {
+pub(crate) fn usage() -> (usize, usize, usize, usize) {
     let (files, held) = backing::usage();
     let (heap, used) = crate::arena::usage();
-    let private = pages::private_bytes() + sparse::private_bytes();
+    let (resident, cached) = frames::bytes();
     // Only reusable frame and heap grants. Exclude archive, tables,
     // reserved stacks and exec staging, none of which can satisfy faults.
     let total = BANKS * (SIZE as usize + sparse::CAPACITY) + files + heap;
-    (total, total - private - held - used, private)
+    (
+        total,
+        total - resident - held - used,
+        resident - cached,
+        cached,
+    )
 }
 fn extended_heap() -> bool {
     // SAFETY: immutable supervisor launch record.
@@ -181,9 +187,6 @@ fn stack(id: usize) -> u64 {
         STACKS + id as u64 * STACK_SIZE as u64
     }
 }
-fn private(id: usize, i: usize) -> u64 {
-    FIRST + id as u64 * SIZE + i as u64 * PAGE_SIZE
-}
 pub(super) fn init_heap(heap: u64) {
     pages::init_heap(heap);
 }
@@ -199,7 +202,9 @@ pub fn fork(id: usize) {
     }
     pages::fork(id);
     sparse::fork(id);
-    sync_code();
+    // Only AP was tightened in the parent. Publish all RO changes and
+    // invalidate its cached permissions once, before either process runs.
+    context::recycle(owner_id());
 }
 
 pub fn activate(id: usize, owner: usize) {

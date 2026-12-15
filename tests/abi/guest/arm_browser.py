@@ -88,7 +88,7 @@ def firefox(executable, folder):
             browser.wait(timeout=5)
 
 
-def exercise(client, address, password):
+def exercise(client, address, password, disconnect=None):
     start = time.monotonic()
 
     def js(script, *args):
@@ -116,7 +116,9 @@ def exercise(client, address, password):
         keys(name)
         rows = 'Array.from(document.querySelectorAll(".quick-input-list .monaco-list-row"),r=>r.innerText.split("\\n")[0])'
         wait(name, rows + '.includes(' + json.dumps(name) + ')')
-        keys('\ue015' * js('return ' + rows).index(name))
+        index = js('return ' + rows).index(name)
+        if index:
+            keys('\ue015' * index)
         keys('\ue007')
         wait('dismissed', '!document.activeElement.closest(".quick-input-widget")')
 
@@ -150,22 +152,40 @@ def exercise(client, address, password):
               || !btn) throw Error("unknown workspace");
           btn.click();""", 'http://%s:%d' % address)
     wait('terminal', 'document.activeElement.closest(".xterm") && document.body.innerText.includes("dash")')
-    keys('echo $((40+2)) > /tmp/work/result.txt\ue007')
+    if disconnect:
+        keys('value=40; echo $$ > /tmp/work/first.pid\ue007')
+        wait('first shell', 'document.querySelector("[aria-label=\\"first.pid\\"],[data-resource-name=\\"first.pid\\"]")')
+        disconnect()
+        wait('terminal focus', 'document.activeElement.closest(".xterm")')
+        keys('echo $$ > /tmp/work/second.pid; echo $((value+2)) > /tmp/work/result.txt\ue007')
+    else:
+        keys('echo $((40+2)) > /tmp/work/result.txt\ue007')
     wait('watch', 'document.querySelector("[data-resource-name=\\"result.txt\\"],[aria-label=\\"result.txt\\"]")')
     keys('exit\ue007')
     wait('shell exit', '!document.activeElement.closest(".xterm")')
     client.command('WebDriver:Navigate', {'url': 'about:blank'})
+    # The unload message is asynchronous. Give the server a grace period
+    # to reap its extension host before stopping PID 1. The actual exit
+    # status and connection drain below remain mandatory.
+    time.sleep(2)
 
 
-def check_service(fields):
+def check_service(fields, reconnect):
     log = bytes.fromhex(fields['OUTPUT']).decode(errors='replace')
     events = re.findall(r'\[ExtensionHostConnection\] <([1-9]\d*)> (.*)', log)
+    if reconnect:
+        if int(fields['DISCONNECTED']) < 2:
+            raise ValueError('no active transports to disconnect')
+        for channel in ('ManagementConnection', 'ExtensionHostConnection'):
+            messages = re.findall(r'\[([a-f0-9]{8})\]\[' + channel + r'\] (.*)', log)
+            if len({token for token, _ in messages}) != 1 or not any('has reconnected' in m for _, m in messages):
+                raise ValueError((channel, messages))
     queued, observed = map(int, fields['IO'].split()[:2])
-    # The upstream disposer can warn about a remaining socket even after
-    # the relay has retired every external stream. Report this separately.
+    # Native code-server 4.141.0 also reports one forced cleanup on
+    # normal exit and two after a reconnect. Check relay drain separately.
     warnings = log.count('a socket was left hanging')
     print('forced socket cleanup warnings', warnings, flush=True)
-    if (int(fields['DRAINED']) != int(fields['FORWARD'].split()[0]) or warnings > 1
+    if (int(fields['DRAINED']) != int(fields['FORWARD'].split()[0]) or warnings > 1 + int(reconnect)
             or not queued or queued - observed not in (0, 1)
             or set(fields['ENOSYS'].split()) - {'165', '425'}
             or '[ManagementConnection] New connection established.' not in log
@@ -180,6 +200,7 @@ def check_service(fields):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--reconnect', action='store_true', help='reset the browser streams while the shell is live')
     for name in ('package', 'manifest', 'root', 'debian', 'runner', 'init', 'firefox'):
         parser.add_argument(name, type=Path)
     parser.add_argument('images', type=Path, nargs='+')
@@ -198,6 +219,11 @@ def main():
         assert.equal(read('note.txt'), 'seeddraft');
         assert.equal(read('result.txt'), '42\\n');
     """
+    if args.reconnect:
+        check += """
+            assert.match(read('first.pid'), /^[1-9][0-9]*\\n$/);
+            assert.equal(read('first.pid'), read('second.pid'));
+        """
     for image in args.images:
         print(image, flush=True)
         with tempfile.TemporaryDirectory() as tmp:
@@ -209,18 +235,20 @@ def main():
             run(args.runner, ram, seed, b'', 0x4d350000, (disk, str(8 << 20)), expected_missing=(425,))
             ram.write_bytes(bundle(image, data, ['/usr/bin/init', *argv], b'', dict(env, PASSWORD=password)))
 
-            def visit(address):
+            def visit(address, disconnect=None):
                 with firefox(args.firefox, folder) as client:
-                    exercise(client, address, password)
+                    exercise(client, address, password, disconnect)
 
             _, fields = launch(args.runner, ram, disk, visit,
-                               environment=dict(ENVIRONMENT, TRAMES_GUEST_SERVICE_TEST='browser'))
-            check_service(fields)
+                               reconnect=args.reconnect, environment=dict(ENVIRONMENT, TRAMES_GUEST_SERVICE_TEST='browser'))
+            check_service(fields, args.reconnect)
             ram.write_bytes(bundle(image, data, [node, '--no-warnings', '-e', check], b'',
                                    dict(env, CHECK_SESSION='1')))
             result = subprocess.run([args.runner, ram, '--store', disk, str(8 << 20)],
                                     capture_output=True, env=ENVIRONMENT, timeout=35, check=True)
             verify(result.stdout.decode(), 'check-persistence')
+            if args.reconnect:
+                print('verified management, extension host and original shell after reset', flush=True)
             print('verified editor, terminal, watcher and cold boot', flush=True)
 
 

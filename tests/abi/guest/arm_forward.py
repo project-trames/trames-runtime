@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import socket
 import struct
 import subprocess
@@ -154,7 +155,7 @@ def reject(runner, ram, disk):
                 raise ValueError('accepted invalid grant')
 
 
-def launch(runner, ram, disk, test, service=True, *, environment=ENVIRONMENT):
+def launch(runner, ram, disk, test, service=True, *, environment=ENVIRONMENT, reconnect=False):
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
         listener.listen()
@@ -165,7 +166,13 @@ def launch(runner, ram, disk, test, service=True, *, environment=ENVIRONMENT):
                                 pass_fds=(fd,), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, env=environment)
     try:
-        count = test(address)
+        def disconnect():
+            proc.stdin.write(b'D')
+            proc.stdin.flush()
+            if not select.select([proc.stdout], [], [], 15)[0] or proc.stdout.readline() != b'RESUMING\n':
+                raise TimeoutError('browser did not replace its transports')
+
+        count = test(address, disconnect) if reconnect else test(address)
         if service and proc.poll() is not None:
             raise ValueError('service stopped before shutdown request')
         if not service:
@@ -182,7 +189,7 @@ def launch(runner, ram, disk, test, service=True, *, environment=ENVIRONMENT):
             if line.startswith('OUTPUT '):
                 if service:
                     print(bytes.fromhex(line[7:]).decode(errors='replace')[-1600:])
-            elif line.split(' ')[0] in ('RESULT', 'LOG', 'DRAINED', 'CHILD_FAULT', 'FORWARD', 'PROCESS', 'FAULT', 'ENOSYS', 'IO', 'STORE'):
+            elif line.split(' ')[0] in ('RESULT', 'LOG', 'DISCONNECTED', 'DRAINED', 'CHILD_FAULT', 'FORWARD', 'PROCESS', 'FAULT', 'ENOSYS', 'IO', 'STORE'):
                 print(line, flush=True)
     if proc.returncode:
         raise ValueError(proc.returncode)
