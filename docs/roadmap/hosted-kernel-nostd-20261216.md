@@ -59,6 +59,12 @@
 
 [第 304 批](../validation/common-kernel-hosted-publication-20261216.md)迁移 Memory 的一次发布，区分可并发准备的元数据和需要独占的副作用。两个 Guest 共用启动时钟和计数换算。双架构裸目标仍有对象准入、宿主锁、线程让出等 69 条诊断。
 
+[第 305 批](../validation/common-kernel-hosted-tlb-20261216.md)将硬件页表使用者登记、跨 CPU 失效选择和确认移入 no_std，去掉登记表的 64 槽限制。HVF、KVM 和 WHPX 的 Hosted 入口保留。完整 Memory 还有 67 条裸目标诊断，主要来自对象准入、锁与让出执行槽。
+
+[第 306 批](../validation/common-kernel-hosted-custody-20261216.md)让原任务和地址空间准入、重入借用与唤醒同时服务两种部署。Guest 竞争返回原对象的订阅。完整 Memory 裸目标还有 64 条诊断，仍需分类处理对象锁和等待。
+
+[第 307 批](../validation/common-kernel-hosted-requests-20261216.md)把 smaps、跨进程复制和 mm 控制的提交、撤销、批量摘取迁到同一 FIFO。Guest 只在短临界区移动状态和队列链接。完整 Memory 尚有 60 条裸目标诊断。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
