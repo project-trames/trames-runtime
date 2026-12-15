@@ -63,27 +63,49 @@ impl Namespace {
         }
     }
 }
+pub(in crate::files) enum Bind {
+    Busy,
+    Ready,
+    Store(Binding),
+}
+
 impl Files {
     pub(in crate::files) fn bind(&mut self, a: [u64; 6]) -> Result<Option<u64>, u32> {
         let s = self.slot(a[0] as u32)?.open.socket()?.clone();
         let name = input(a[1], a[2] as u32)?;
+        match self.bind_name(&s, &name, self.cwd)? {
+            Bind::Busy => return Ok(None),
+            Bind::Ready => (),
+            Bind::Store(binding) => self.resume = Some(Resume::Bind(binding)),
+        }
+        Ok(Some(0))
+    }
+    pub(in crate::files) fn bind_name(
+        &mut self,
+        s: &Rc<Socket>,
+        name: &[u8],
+        cwd: usize,
+    ) -> Result<Bind, u32> {
         if s.tcp.is_some() {
-            return s.bind_tcp(self, &name).map(Some);
+            return s.bind_tcp(self, name).map(|_| Bind::Ready);
         }
         if s.route.is_some() {
-            return s.bind_route(self, &name).map(Some);
+            return s.bind_route(self, name).map(|_| Bind::Ready);
         }
         // Only pathname binds need the volume. Classify the same snapshot
         // that bind consumes, so user memory cannot change the decision.
         if self.root.pending() && name.get(2).is_some_and(|&b| b != 0) {
-            return Ok(None);
+            return Ok(Bind::Busy);
         }
-        s.bind(self, &name).map(Some)
+        s.bind_at(self, name, cwd)
     }
     pub(super) fn destination(&self, kind: u32, bytes: &[u8]) -> Result<Rc<Socket>, u32> {
+        self.destination_at(kind, bytes, self.cwd)
+    }
+    fn destination_at(&self, kind: u32, bytes: &[u8], cwd: usize) -> Result<Rc<Socket>, u32> {
         let (name, abstract_name) = channel::address(bytes).map_err(|e| e.0)?;
         if !abstract_name {
-            let id = self.resolve(self.cwd, &name[2..name.len() - 1], true)?;
+            let id = self.resolve(cwd, &name[2..name.len() - 1], true)?;
             process::access(self.root.node(id).inode(), 2)?;
             let number = self.root.number(id);
             let socket = self
@@ -104,6 +126,11 @@ impl Files {
 }
 impl Socket {
     pub(super) fn bind(self: &Rc<Self>, files: &mut Files, bytes: &[u8]) -> ResultCode {
+        // Only automatic (unnamed) binds originate from send/connect.
+        debug_assert_eq!(bytes, &[1, 0]);
+        self.bind_at(files, bytes, files.cwd).map(|_| 0)
+    }
+    fn bind_at(self: &Rc<Self>, files: &mut Files, bytes: &[u8], cwd: usize) -> Result<Bind, u32> {
         if self.binding.get() || self.name.borrow().len() != 2 {
             return Err(22);
         }
@@ -114,24 +141,23 @@ impl Socket {
             let (name, abstract_name) = channel::address(bytes).map_err(|e| e.0)?;
             if !abstract_name {
                 let path = &name[2..name.len() - 1];
-                match files.resolve(files.cwd, path, false) {
+                match files.resolve(cwd, path, false) {
                     Ok(_) => return Err(98),
                     Err(2) => (),
                     Err(e) => return Err(e),
                 }
-                let id = files.create_leaf(files.cwd, path, 0o777, SOCK)?;
+                let id = files.create_leaf(cwd, path, 0o777, SOCK)?;
                 if files.root.ram(id).is_some() {
                     self.inode.set(Some(files.root.number(id)));
                     self.publish(files, name);
-                    return Ok(0);
+                    return Ok(Bind::Ready);
                 }
                 self.binding.set(true);
-                files.resume = Some(Resume::Bind(Binding {
+                return Ok(Bind::Store(Binding {
                     socket: self.clone(),
                     name,
                     id,
                 }));
-                return Ok(0);
             }
             if files.unix.lookup(self.kind, &name).is_some() {
                 return Err(98);
@@ -139,7 +165,7 @@ impl Socket {
             name
         };
         self.publish(files, name);
-        Ok(0)
+        Ok(Bind::Ready)
     }
     fn publish(self: &Rc<Self>, files: &mut Files, name: Vec<u8>) {
         *self.name.borrow_mut() = name;
@@ -168,6 +194,15 @@ impl Socket {
         bytes: &[u8],
         wait: &mut Option<Rc<Notify>>,
     ) -> ResultCode {
+        self.connect_at(files, bytes, wait, files.cwd)
+    }
+    pub(in crate::files) fn connect_at(
+        self: &Rc<Self>,
+        files: &mut Files,
+        bytes: &[u8],
+        wait: &mut Option<Rc<Notify>>,
+        cwd: usize,
+    ) -> ResultCode {
         if self.route.is_some() {
             return self.connect_route(files, bytes);
         }
@@ -181,7 +216,7 @@ impl Socket {
         if self.kind != 2 && self.link.borrow().peer.is_some() {
             return Err(106);
         }
-        let remote = files.destination(self.kind, bytes)?;
+        let remote = files.destination_at(self.kind, bytes, cwd)?;
         if self.options.passcred.get() && self.name.borrow().len() == 2 {
             self.bind(files, &[1, 0])?;
         }
@@ -220,19 +255,27 @@ impl Socket {
         }
         crate::files::sysctl::admit(1)?;
         let fd = files.table.available(0, process::nofile()).ok_or(24u32)?;
+        let next = self.dequeue(files)?;
+        if at != 0 {
+            output(at, len, &next.peer_name()?)?;
+        }
+        files.table.insert(fd, next.accepted(status));
+        Ok(fd.into())
+    }
+    pub(in crate::files) fn dequeue(self: &Rc<Self>, files: &mut Files) -> Result<Rc<Socket>, u32> {
+        if self.kind == 2 || self.route.is_some() {
+            return Err(95);
+        }
         let mut owner = self.listener.borrow_mut();
         let l = owner.as_mut().ok_or(22u32)?;
         let next = l.pending.pop_front().ok_or(11u32)?;
         drop(owner);
         self.promote(files);
         self.notify.wake();
-        if at != 0 {
-            output(at, len, &next.peer_name()?)?;
-        }
-        next.pending_accept.set(false);
-        files
-            .table
-            .insert(fd, Slot::new(Object::Socket(next), status));
-        Ok(fd.into())
+        Ok(next)
+    }
+    pub(in crate::files) fn accepted(self: Rc<Self>, status: u32) -> Slot {
+        self.pending_accept.set(false);
+        Slot::new(Object::Socket(self), status)
     }
 }

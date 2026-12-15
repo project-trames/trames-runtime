@@ -389,7 +389,7 @@ impl RingOps for Ring {
             let mut notify = false;
             let flags = match (selected, group_lease, result) {
                 (Some(buffer), Some((id, key)), Some(outcome))
-                    if !matches!(outcome, Err(Errno(11))) =>
+                    if r.sqe.consumes_buffer(outcome.map(|(n, _)| n)) =>
                 {
                     state
                         .provided
@@ -1866,11 +1866,12 @@ mod tests {
             original.connect(listener.local_addr().unwrap()),
             Ok(()) | Err(trames_net::NetError(115))
         ));
-        let _peer = listener.accept().unwrap().0;
+        use std::io::Write;
+        let mut peer = listener.accept().unwrap().0;
         assert_eq!(original.connect_complete(), Ok(true));
         let mut request = read(socket, 62);
         request[0] = 27;
-        request[28..32].copy_from_slice(&256u32.to_le_bytes());
+        request[28..32].copy_from_slice(&0x2000u32.to_le_bytes());
         add(&mut m, &r, request);
         let mut epoch = UringEpoch::default();
         let s = epoch.capture(&l.vfs, m.instruction_identity().0, 7);
@@ -1879,6 +1880,30 @@ mod tests {
         assert_eq!(m.read_array::<4>(0x10000).unwrap(), 1u32.to_le_bytes());
         assert_eq!(cq(&mut m, &r), (62, -95));
         assert_eq!(m.read_array::<1>(0x2000).unwrap(), [0]);
+
+        let mut request = read(socket, 63);
+        request[0] = 27;
+        request[24..28].copy_from_slice(&2u32.to_le_bytes());
+        request[28..32].copy_from_slice(&0x100u32.to_le_bytes());
+        add(&mut m, &r, request);
+        let send = |peer: &mut std::net::TcpStream, byte| {
+            peer.write_all(&[byte]).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while original.poll(1).unwrap() & 1 == 0 {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        send(&mut peer, b'a');
+        let IoAttempt::Blocked(wait) = start(&s, fd, 1, 1, &mut m, &t) else {
+            panic!("WAITALL must retain the first byte");
+        };
+        assert_eq!(m.read_array::<2>(0x2000).unwrap(), [b'a', 0]);
+        assert_eq!(r.cq_ready(), 0);
+        send(&mut peer, b'b');
+        complete(s.resume(wait, &mut m), 1);
+        assert_eq!(cq(&mut m, &r), (63, 2));
+        assert_eq!(m.read_array::<2>(0x2000).unwrap(), *b"ab");
         assert!(epoch.finish().is_empty());
         assert_eq!(r.cq_ready(), 0);
     }

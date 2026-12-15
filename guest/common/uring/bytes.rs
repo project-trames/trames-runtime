@@ -72,17 +72,31 @@ impl Bytes {
             Ok(s.length().into())
         }
     }
+    pub fn other(&self) -> Option<&Rc<event::Notify>> {
+        match &self.cursor {
+            Some(Cursor::Socket(socket)) => socket.ring_other(),
+            _ => None,
+        }
+    }
+    pub fn selected(&self) -> bool {
+        self.selection.is_some()
+    }
     pub fn release(
         &mut self,
         state: &mut State,
         s: &UringSqe,
         result: Option<Result<i32, Errno>>,
     ) -> u32 {
+        if result == Some(Err(Errno(11)))
+            && matches!(&self.cursor,Some(Cursor::Socket(socket)) if socket.ring_partial())
+        {
+            return 0;
+        }
         let Some((key, buffer)) = self.selection.take() else {
             return 0;
         };
         let flags = match result {
-            Some(r) if r != Err(Errno(11)) => {
+            Some(r) if s.consumes_buffer(r) => {
                 state.provided.commit(s.buffer_group(), key, buffer, r)
             }
             _ => 0,
@@ -102,8 +116,15 @@ impl Bytes {
         owner: u64,
         requested: &mut u64,
     ) -> Result<Cursor, u32> {
-        s.byte_flags().map_err(|e| e.0)?;
-        let write = s.byte_write();
+        let message = if matches!(s.opcode(), 26 | 27) {
+            let (n, args) = s.socket_call().map_err(|e| e.0)?;
+            open.socket()?;
+            Some((n, args[3] as u32))
+        } else {
+            s.byte_flags().map_err(|e| e.0)?;
+            None
+        };
+        let write = s.byte_write() || s.opcode() == 26;
         let flags = open.flags.get();
         if !(if write {
             fd_can_write(flags)
@@ -119,9 +140,12 @@ impl Bytes {
             || open.pty().is_some()
             || files.is_tty(open)
             || files.console(open);
-        let pos = s
-            .byte_position(device || matches!(open.object, Object::Socket(_)))
-            .map_err(|e| e.0)?;
+        let pos = if message.is_none() {
+            s.byte_position(device || matches!(open.object, Object::Socket(_)))
+                .map_err(|e| e.0)?
+        } else {
+            None
+        };
         let buffers = if let Some(b) = self.buffers.take() {
             b
         } else {
@@ -135,6 +159,11 @@ impl Bytes {
             *requested = u64::from(b.selected_len(s.length()));
             Buffers::import(false, b.address, *requested)?
         };
+        if let Some((n, flags)) = message {
+            return Ok(Cursor::Socket(Box::new(unix::Request::ring_message(
+                open, n, flags, buffers,
+            )?)));
+        }
         if device {
             return Ok(Cursor::Device(wait::Io {
                 open: open.clone(),
@@ -240,11 +269,11 @@ impl Bytes {
             Cursor::Device(io) => io.attempt(files, None),
             Cursor::Info(info) => info.run(files),
             Cursor::Socket(socket) => {
-                let result = socket.progress(files, crate::schedule::slot());
+                let result = socket.ring_attempt(files);
                 if let Some(page) = socket.take_page() {
                     return Step::Page(page);
                 }
-                result.into()
+                wait::Progress::Ready(result)
             }
         };
         match progress {

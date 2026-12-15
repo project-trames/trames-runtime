@@ -148,9 +148,8 @@ impl<R: Operation, F, D> Execution<'_, R, F, D> {
     ) -> Option<R> {
         let (value, success) = result.unwrap_or_else(|e| (-(e.0 as i32), false));
         r.shots = r.shots.saturating_add(1);
-        let more = r.error.is_none()
-            && r.sqe.more(value, r.shots, || r.datagram())
-            && self.queue.shot_fits(layout, memory);
+        let more =
+            r.error.is_none() && r.sqe.more(value, r.shots) && self.queue.shot_fits(layout, memory);
         if r.error.is_none() {
             if let Some(event) = self.eventfd {
                 event.issued(self.queue, &r.sqe);

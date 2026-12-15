@@ -19,7 +19,7 @@ mod control;
 mod message;
 mod route;
 pub(super) mod tcp;
-pub(super) use address::Binding;
+pub(super) use address::{Bind, Binding};
 use message::Message;
 
 // Linux socket buffer defaults are byte budgets, with lazy allocation.
@@ -119,7 +119,7 @@ fn identity() -> [u32; 3] {
     let [_, uid, _, gid] = process::ids();
     [schedule::current().tgid, uid, gid]
 }
-fn flags(raw: u32) -> Result<u32, u32> {
+pub(super) fn flags(raw: u32) -> Result<u32, u32> {
     if raw & !(O_CLOEXEC | O_NONBLOCK) != 0 {
         return Err(22);
     }
@@ -194,6 +194,20 @@ impl Socket {
             socket.notify.wake();
         }
     }
+    pub(super) fn connect_ring(
+        self: &Rc<Self>,
+        files: &mut Files,
+        bytes: &[u8],
+        cwd: usize,
+        resuming: &mut bool,
+        wait: &mut Option<Rc<Notify>>,
+    ) -> ResultCode {
+        if self.tcp.is_some() {
+            self.connect_tcp(files, bytes, false, resuming)
+        } else {
+            self.connect_at(files, bytes, wait, cwd)
+        }
+    }
     fn with_data<T>(&self, f: impl FnOnce(&mut Data, usize) -> T) -> T {
         let link = self.link.borrow();
         let result = f(&mut link.data.borrow_mut(), link.side);
@@ -202,7 +216,7 @@ impl Socket {
     fn other(&self) -> Option<Rc<Socket>> {
         self.link.borrow().peer.as_ref()?.socket.upgrade()
     }
-    fn peer_name(&self) -> Result<Vec<u8>, u32> {
+    pub(super) fn peer_name(&self) -> Result<Vec<u8>, u32> {
         if let Some(ep) = &self.route {
             return Ok(ep.peer_address());
         }
@@ -307,7 +321,7 @@ impl Drop for Socket {
     }
 }
 impl Description {
-    fn socket(&self) -> Result<&Rc<Socket>, u32> {
+    pub(super) fn socket(&self) -> Result<&Rc<Socket>, u32> {
         match &self.object {
             Object::Socket(s) => Ok(s),
             _ => Err(88),
@@ -429,12 +443,15 @@ impl Request {
         read: bool,
         buffers: vectors::Buffers,
     ) -> Result<Self, u32> {
-        let msg = Message::from_buffers(
-            open.socket()?,
-            if read { 63 } else { 64 },
-            net::MSG_DONTWAIT,
-            buffers,
-        )?;
+        Self::ring_message(open, if read { 63 } else { 64 }, net::MSG_DONTWAIT, buffers)
+    }
+    pub(super) fn ring_message(
+        open: &Rc<Description>,
+        n: u32,
+        flags: u32,
+        buffers: vectors::Buffers,
+    ) -> Result<Self, u32> {
+        let msg = Message::from_buffers(open.socket()?, n, flags, buffers)?;
         Ok(Self {
             open: open.clone(),
             op: Operation::Message(msg),
@@ -442,6 +459,35 @@ impl Request {
             deadline: None,
             other: None,
         })
+    }
+    pub(super) fn ring_other(&self) -> Option<&Rc<Notify>> {
+        self.other.as_ref()
+    }
+    pub(super) fn ring_partial(&self) -> bool {
+        matches!(&self.op,Operation::Message(msg) if msg.done != 0)
+    }
+    // The ring owns interruption, cancellation and subscription. Never add
+    // or remove an ordinary syscall waiter from a ring request.
+    pub(super) fn ring_attempt(&mut self, files: &mut Files) -> ResultCode {
+        let socket = self.open.socket()?;
+        let Operation::Message(msg) = &mut self.op else {
+            unreachable!()
+        };
+        self.other = None;
+        let immediate = msg.flags & (net::MSG_WAITALL | net::MSG_DONTWAIT) != net::MSG_WAITALL;
+        let result = msg.progress(files, socket, immediate, &mut self.other, &mut self.pages);
+        if result == Err(32)
+            && msg.done == 0
+            && msg.flags & net::MSG_NOSIGNAL == 0
+            && socket.kind != 2
+        {
+            process::broken_pipe();
+        }
+        match result {
+            Err(11) if self.pages.0.is_some() || !immediate => Err(11),
+            Err(_) if msg.done != 0 => Ok(msg.done as u64),
+            r => r,
+        }
     }
     pub(super) fn take_page(&mut self) -> Option<memory::FileFrame> {
         self.pages.0.take()

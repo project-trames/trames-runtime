@@ -94,21 +94,9 @@ impl RetainedSocket {
         memory: &impl CpuMemory,
     ) -> Option<Result<Self, Errno>> {
         let s = &request.sqe;
-        let (number, args) = match s.opcode() {
-            13 if s.length() == 0 => (242, [0, s.address(), s.offset(), s.op_flags() as u64, 0, 0]),
-            16 | 56 if s.op_flags() == 0 && s.length() == 0 => (
-                if s.opcode() == 16 { 203 } else { 200 },
-                [0, s.address(), s.offset(), 0, 0, 0],
-            ),
-            26 | 27 if s.offset() == 0 => (
-                if s.opcode() == 26 { 206 } else { 207 },
-                [0, s.address(), s.length() as u64, s.op_flags() as u64, 0, 0],
-            ),
-            34 | 57 if s.op_flags() == 0 => (
-                if s.opcode() == 34 { 210 } else { 201 },
-                [0, s.length() as u64, 0, 0, 0, 0],
-            ),
-            _ => return Some(Err(Errno(22))),
+        let (number, args) = match s.socket_call() {
+            Ok(call) => call,
+            Err(e) => return Some(Err(e)),
         };
         let accepted = request.file.as_ref()?.socket_control()?;
         Some((|| {

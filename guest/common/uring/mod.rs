@@ -10,6 +10,7 @@ mod execution;
 mod fixture;
 mod paths;
 mod registration;
+mod socket;
 pub(super) use execution::{Enter, Work};
 pub(super) use registration::{Registration, Tasks};
 use trames_kernel::files::uring::{Layout, Queue};

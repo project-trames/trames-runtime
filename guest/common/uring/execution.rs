@@ -43,6 +43,7 @@ struct Issued {
     timer: TimerInput,
     direct: Option<Box<direct::Operation>>,
     deferred: bool,
+    socket: Option<Box<socket::Control>>,
     path: Option<Box<paths::Path>>,
     bytes: Option<Box<bytes::Bytes>>,
     control_reply: Option<ResultCode>,
@@ -63,14 +64,18 @@ impl Operation for Issued {
     fn key(&self) -> Option<usize> {
         self.file.as_ref().map(|f| Rc::as_ptr(f) as usize)
     }
-    fn datagram(&self) -> bool {
-        false
-    }
     fn has_selection(&self) -> bool {
-        false
+        self.bytes.as_deref().is_some_and(bytes::Bytes::selected)
     }
 }
 impl Issued {
+    fn release(&mut self, ring: &Ring) {
+        if let Some(io) = &mut self.bytes {
+            if io.selected() {
+                io.release(&mut ring.state.borrow_mut(), &self.meta.sqe, None);
+            }
+        }
+    }
     fn capture(item: Submission, files: &Files, state: &State) -> Self {
         let task = schedule::slot() as u32;
         let mut this = Self {
@@ -86,6 +91,7 @@ impl Issued {
             timer: TimerInput::default(),
             direct: None,
             deferred: false,
+            socket: None,
             path: None,
             bytes: None,
             control_reply: None,
@@ -97,6 +103,7 @@ impl Issued {
         // The user entry remains closed until all file and socket issuers
         // have been attached. Only accept operations with an issuer.
         if !sqe.byte_io()
+            && !sqe.socket_op()
             && !sqe.path_op()
             && !sqe.descriptor_op()
             && sqe.file_control().is_none()
@@ -139,7 +146,15 @@ impl Issued {
         if this.error.is_none() && this.meta.sqe.path_op() {
             this.path = Some(Box::new(paths::Path::new(files, &this.meta.sqe)));
         }
-        if this.error.is_none() && this.meta.sqe.byte_io() {
+        if this.error.is_none()
+            && this.meta.sqe.socket_op()
+            && !matches!(this.meta.sqe.opcode(), 26 | 27)
+        {
+            this.socket = Some(Box::new(socket::Control::new(files)));
+        }
+        if this.error.is_none()
+            && (this.meta.sqe.byte_io() || matches!(this.meta.sqe.opcode(), 26 | 27))
+        {
             match bytes::Bytes::new(&this.meta.sqe, state) {
                 Ok(io) => this.bytes = Some(Box::new(io)),
                 Err(e) => this.error = Some(e),
@@ -161,6 +176,8 @@ impl Issued {
         };
         let result = if let Some(path) = &mut self.path {
             path.import(&self.meta.sqe, &mut copy)
+        } else if let Some(socket) = &mut self.socket {
+            socket.import(&self.meta.sqe, &mut copy)
         } else if let Some(io) = &mut self.bytes {
             io.import(&self.meta.sqe, &mut copy)
                 .map(|n| self.meta.requested = n)
@@ -260,10 +277,17 @@ impl Ring {
                     &mut retired,
                 )
             };
-            retired.clear();
+            for mut request in retired.drain(..) {
+                request.release(self);
+            }
             let mut r = match step {
                 Step::Idle => return None,
-                Step::Posted(_) => continue,
+                Step::Posted(mut request) => {
+                    if let Some(request) = &mut request {
+                        request.release(self);
+                    }
+                    continue;
+                }
                 Step::Issue(r) => r,
             };
             if r.import_pending {
@@ -295,7 +319,24 @@ impl Ring {
                 state.requests.pending.push_front(r);
                 continue;
             }
-            let (result, flags) = if r.sqe.descriptor_op() || r.path.is_some() {
+            let (result, flags) = if let Some(socket) = &mut r.socket {
+                let step = socket.issue(
+                    files,
+                    self,
+                    r.file.as_ref().unwrap(),
+                    &r.meta.sqe,
+                    r.control_reply.take(),
+                );
+                let transfer::Step::Ready(value) = step else {
+                    let id = r.sequence;
+                    *active = Some(r);
+                    return Some((id, step));
+                };
+                if value == Err(11) && !matches!(r.sqe.opcode(), 13 | 16) {
+                    r.error = Some(Errno(11));
+                }
+                (value.map(|n| (n as i32, true)).map_err(Errno), 0)
+            } else if r.sqe.descriptor_op() || r.path.is_some() {
                 let step = if let Some(path) = &mut r.path {
                     path.issue(files, self, &r.meta.sqe, r.control_reply.take())
                 } else {
@@ -354,7 +395,7 @@ impl Ring {
                     return Some((id, step));
                 };
                 let result = value.map(|n| n as i32).map_err(Errno);
-                if result == Err(Errno(11)) && io.nonblocking(open) {
+                if result == Err(Errno(11)) && meta.sqe.byte_io() && io.nonblocking(open) {
                     meta.error = Some(Errno(11));
                 }
                 let flags = io.release(&mut self.state.borrow_mut(), &meta.sqe, Some(result));
@@ -438,6 +479,9 @@ impl Files {
             };
             enter.clear(self, slot);
             if let (Some(mut r), Object::Ring(ring)) = (enter.active.take(), &enter.open.object) {
+                if let Some(socket) = r.socket.as_mut() {
+                    socket.cancel(self, slot);
+                }
                 if let Some(path) = r.path.as_mut() {
                     path.cancel(self, slot);
                 }
@@ -470,7 +514,9 @@ impl Files {
             let live = !state.queue.active.is_empty();
             drop(state);
             if !retired.is_empty() {
-                drop(retired);
+                for mut request in retired {
+                    request.release(ring);
+                }
                 let _ = ring.publish();
             }
             live
@@ -478,6 +524,9 @@ impl Files {
     }
 }
 impl Enter {
+    pub(in crate::files) fn take_binding(&mut self) -> Option<unix::Binding> {
+        self.active.as_mut()?.socket.as_mut()?.binding.take()
+    }
     pub(in crate::files) fn opening(&self) -> bool {
         self.active.as_ref().is_some_and(|r| r.path.is_some())
     }
@@ -581,6 +630,12 @@ impl Enter {
             }
             if let Some(at) = r.deadline {
                 deadline = Some(deadline.map_or(at, |old| old.min(at)));
+            }
+            if let Some(other) = r.bytes.as_deref().and_then(bytes::Bytes::other) {
+                self.sources.track(other);
+            }
+            if let Some(other) = r.socket.as_ref().and_then(|s| s.other.as_ref()) {
+                self.sources.track(other);
             }
             if let Some(open) = r
                 .file

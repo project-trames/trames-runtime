@@ -132,11 +132,17 @@ impl UringSqe {
         })
     }
 
-    pub fn more(&self, value: i32, shots: u64, datagram: impl FnOnce() -> bool) -> bool {
+    // RECV recycles an unused selection even if a zero-length datagram
+    // left the socket queue. Neither EOF nor an empty packet publishes a bid.
+    pub fn consumes_buffer(&self, result: Result<i32>) -> bool {
+        result != Err(Errno(11)) && (self.opcode() != 27 || matches!(result,Ok(n) if n>0))
+    }
+
+    pub fn more(&self, value: i32, shots: u64) -> bool {
         self.multishot()
             && match self.opcode() {
                 6 | 13 => value >= 0,
-                27 => value > 0 || value == 0 && datagram(),
+                27 => value > 0,
                 11 => {
                     matches!(value, 0 | -62)
                         && (self.timeout_offset() == 0 || shots < u64::from(self.timeout_offset()))

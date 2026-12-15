@@ -621,18 +621,12 @@ pub(crate) fn import_request(
         }
     }
     if matches!(s.opcode(), 16 | 56) {
-        let address = (|| {
-            if !(2..=128).contains(&s.offset()) {
-                return Err(Errno(22));
-            }
-            let mut bytes = vec![0; s.offset() as usize];
-            memory
-                .read(s.address(), &mut bytes)
-                .map_err(|_| Errno(14))?;
-            Ok(bytes)
-        })();
+        let mut bytes = Vec::new();
+        let address = s.import_address(&mut bytes, |at, out| {
+            memory.read(at, out).map_err(|_| Errno(14))
+        });
         match address {
-            Ok(bytes) => request.path = Some(bytes),
+            Ok(()) => request.path = Some(bytes),
             Err(e) => request.meta.error = Some(e),
         }
     }

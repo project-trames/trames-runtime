@@ -6,6 +6,7 @@
 #include "arm_ring_transfer.h"
 #include "arm_ring_file.h"
 #include "arm_ring_direct.h"
+#include "arm_ring_socket.h"
 #define map(at,len,flags,fd,off) six(222,at,len,3,flags,fd,off)
 #define unmap(at,len) call(215,at,len,0)
 #define read32(at) __atomic_load_n((unsigned *)(at),__ATOMIC_ACQUIRE)
@@ -122,6 +123,47 @@ static int exercise(unsigned i) {
     write32(x+4096,1);
     check(read32(y+8192)==0x9876 && read32(x+8192)==0x9876);
     check(!unmap(a,len+4096) && !unmap(b,large) && !unmap(x,data+4096) && !unmap(y,large));
+    return 0;
+}
+// A full backlog parks connect on the listener, not on the client.
+// Subsequent WAITALL receives span two sends on different scheduler turns.
+static int socket_wait(void){
+    const char name[]="\1\0\0ring-backlog";
+    int listener=call(198,1,1,0),first=call(198,1,1,0),second=call(198,1,1,0);
+    check(listener>=0 && first>=0 && second>=0);
+    check(!call(200,listener,name,sizeof name) && !call(201,listener,0,0));
+    check(!call(203,first,name,sizeof name));
+    long pid=call(220,17,0,0);
+    if(!pid){
+        closefd(second);
+        check(!later());
+        int a=call(202,listener,0,0);
+        check(a>=0);
+        closefd(a);
+        int b=call(202,listener,0,0);
+        check(b>=0 && call(64,b,"ab",2)==2);
+        check(!later() && call(64,b,"cd",2)==2);
+        closefd(b);
+        int third=call(198,1,1,0);
+        check(third>=0 && !later() && !call(203,third,name,sizeof name));
+        check(call(64,third,"ok",2)==2);
+        return -1;
+    }
+    check(pid>0);
+    struct direct_ring d={.p.flags=NO_ARRAY};
+    d.fd=call(425,8,&d.p,0);
+    d.r=map(0,4096,1,d.fd,0);
+    d.s=map(0,4096,1,d.fd,0x10000000);
+    check(d.fd>=0 && d.r>0 && d.s>0);
+    check(!issue(&d,(struct dsqe){.op=16,.fd=second,.addr=(word)name,.off=sizeof name}));
+    word out=0;
+    check(issue(&d,(struct dsqe){.op=27,.fd=second,.len=4,.addr=(word)&out,.flags=256})==4);
+    check(out==0x64636261);
+    int third=issue(&d,(struct dsqe){.op=13,.fd=listener});
+    check(third>=0 && call(63,third,&out,2)==2 && (out&65535)==0x6b6f && reap(pid));
+    closefd(first);closefd(second);closefd(third);closefd(listener);
+    check(!unmap(d.r,4096) && !unmap(d.s,4096));
+    closefd(d.fd);
     return 0;
 }
 // One task parks in GETEVENTS. A different address space wakes it through
@@ -295,9 +337,61 @@ static int paths(int writing){
     closefd(dir);closefd(d.fd);
     return 0;
 }
+// Cold sockaddr input, socklen_t and output occupy independent page pairs.
+// Only one peer is queued, so replaying dequeue cannot satisfy this accept.
+static int cold_socket(char phase){
+    const char path[]="\1\0/tmp/ring-socket";
+    const char peer[]="\1\0\0ring-client";
+    static unsigned char bytes[24576];
+    if(phase=='n'){
+        int file=four(56,-100,"/tmp/ring-address",0xc2,0600);
+        check(file>=0);
+        for(unsigned i=0;i<sizeof(path);i++)bytes[4094+i]=path[i];
+        bytes[12286]=64;
+        check(call(64,file,bytes,sizeof bytes)==sizeof bytes);
+        closefd(file);
+        return 0;
+    }
+    struct direct_ring d={.p.flags=NO_ARRAY};
+    d.fd=call(425,8,&d.p,0);
+    check(d.fd>=0);
+    d.r=map(0,4096,1,d.fd,0);
+    d.s=map(0,4096,1,d.fd,0x10000000);
+    int file=call(56,-100,"/tmp/ring-address",0);
+    check(file>=0);
+    long area=map(0,sizeof bytes,2,file,0);
+    check(d.r>0 && d.s>0 && area>0);
+    int listener=call(198,1,1,0),client=call(198,1,1,0);
+    check(listener>=0 && client>=0);
+    struct dsqe bind={.op=56,.fd=listener,.addr=area+4094,.off=sizeof path};
+    struct dsqe connect={.op=16,.fd=client,.addr=(word)path,.off=sizeof path};
+    unsigned char *size=(void*)(area+12286),*out=(void*)(area+20478);
+    if(phase=='s'){
+        check(!issue(&d,bind));
+        check(!issue(&d,(struct dsqe){.op=57,.fd=listener,.len=1}));
+        check(!issue(&d,(struct dsqe){.op=56,.fd=client,.addr=(word)peer,.off=sizeof peer}));
+        check(!issue(&d,connect));
+        int child=issue(&d,(struct dsqe){.op=13,.fd=listener,.addr=(word)out,.off=(word)size});
+        check(child>=0 && size[0]==sizeof peer && !size[1] && !size[2] && !size[3]);
+        for(unsigned i=0;i<sizeof(peer);i++)check(out[i]==(unsigned char)peer[i]);
+        check(issue(&d,(struct dsqe){.op=26,.fd=child,.addr=(word)"sent",.len=4})==4);
+        check(issue(&d,(struct dsqe){.op=27,.fd=client,.addr=(word)out,.len=4})==4);
+        check(out[0]=='s' && out[3]=='t');
+        closefd(child);
+    }else{
+        check(issue(&d,connect)==-111);
+        check(issue(&d,bind)==-98);
+        check(size[0]==64 && !out[0] && !out[3]);
+    }
+    closefd(listener);closefd(client);
+    check(!unmap(area,sizeof bytes) && !unmap(d.r,4096) && !unmap(d.s,4096));
+    closefd(file);closefd(d.fd);
+    return 0;
+}
 int main(int argc,char **argv){
     if(argc>1){
         switch(argv[1][0]){
+            case 'n': case 's': case 'v': return cold_socket(argv[1][0]);
             case 'w': return storage(1);
             case 'r': return storage(0);
             case 'p': return cold_pairs();
@@ -308,7 +402,11 @@ int main(int argc,char **argv){
     }
     int rc=pipe_wait();
     if(rc)return rc<0?0:rc;
-    rc=direct_files(0);
+    rc=socket_wait();
+    if(rc)return rc<0?0:rc;
+    rc=direct_files();
+    if(rc)return rc;
+    rc=socket_shots();
     if(rc)return rc;
     rc=ring_file();
     if(rc)return rc;

@@ -98,10 +98,8 @@ pub(crate) fn resource_network(
 ) -> Result<(i32, bool)> {
     let s = &request.sqe;
     let file = request.file.as_ref().ok_or(Errno(9))?;
+    let (number, mut args) = s.socket_call()?;
     if matches!(s.opcode(), 16 | 56) {
-        if s.op_flags() != 0 || s.length() != 0 {
-            return Err(Errno(22));
-        }
         return vfs.with_uring_fd(file, |v, fd| {
             v.with_socket_control(fd, |v| {
                 if let Some(socket) = v.local_socket(fd)? {
@@ -158,41 +156,16 @@ pub(crate) fn resource_network(
         });
     }
     if s.opcode() == 13 {
-        if s.length() != 0 {
-            return Err(Errno(22));
-        }
         return vfs
             .with_uring_install_into(file, output, |v, fd| {
-                Linux::network_vfs(
-                    v,
-                    242,
-                    [
-                        fd as u64,
-                        s.address(),
-                        s.offset(),
-                        s.op_flags() as u64,
-                        0,
-                        0,
-                    ],
-                    memory,
-                )
-                .map(|fd| fd as u32)
+                args[0] = fd as u64;
+                Linux::network_vfs(v, number.into(), args, memory).map(|fd| fd as u32)
             })
             .map(|fd| (fd as i32, true));
     }
-    let (number, args) = match s.opcode() {
-        26 | 27 if s.offset() == 0 => (
-            if s.opcode() == 26 { 206 } else { 207 },
-            [0, s.address(), s.length() as u64, s.op_flags() as u64, 0, 0],
-        ),
-        34 if s.op_flags() == 0 => (210, [0, s.length() as u64, 0, 0, 0, 0]),
-        57 if s.op_flags() == 0 => (201, [0, s.length() as u64, 0, 0, 0, 0]),
-        _ => return Err(Errno(22)),
-    };
     vfs.with_uring_fd(file, |v, fd| {
-        let mut args = args;
         args[0] = fd as u64;
-        Linux::network_vfs(v, number, args, memory).map(|n| {
+        Linux::network_vfs(v, number.into(), args, memory).map(|n| {
             (
                 n as i32,
                 !matches!(s.opcode(), 26 | 27) || n == request.requested,

@@ -28,7 +28,8 @@ def main():
             # Keep the same disk across boots. Reject any duplicate grant,
             # including a second truncate after resuming the path operation.
             for mode, expected in (('write', 9), ('pairs', 3), ('read', 3),
-                                   ('create', 9), ('open', 5)):
+                                   ('create', 9), ('open', 5),
+                                   ('names', 5), ('socket', 6), ('verify', 5)):
                 ram = bundle(image, archive, ['/bin/probe', mode], b'')
                 result = run(args.runner, folder / 'image', ram, b'', 0x4d350000,
                              (folder / 'disk', '1048576'), '--store')

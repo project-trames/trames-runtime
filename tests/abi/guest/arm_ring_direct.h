@@ -19,7 +19,7 @@ static int issue(struct direct_ring *d,struct dsqe item){
 #define submit(...) issue(&d,(struct dsqe){__VA_ARGS__})
 #define exportfd(n,flags_) submit(.op=54|256,.fd=n,.flags=flags_)
 #define release(n) submit(.op=19,.index=(n)+1)
-static int direct_files(int network){
+static int direct_files(void){
     struct direct_ring d={.p.flags=NO_ARRAY};
     long fd=call(425,8,&d.p,0);
     check(fd>=0);
@@ -166,19 +166,61 @@ static int direct_files(int network){
     b=submit(.op=28,.fd=a,.addr=(word)"/..",.off=(word)ext,.len=32);
     check(b>=0);
     closefd(a);closefd(b);
-    if(network){
+    {
         const char name[]="\1\0\0trames-direct-uring";
         int listener=call(198,1,1,0),client=call(198,1,1,0);
         check(listener>=0 && client>=0);
-        check(!call(200,listener,name,sizeof(name)) && !call(201,listener,4,0));
-        check(!call(203,client,name,sizeof(name)));
+        check(submit(.op=56,.fd=listener,.addr=1,.off=sizeof(name))==-14);
+        check(!submit(.op=56,.fd=listener,.addr=(word)name,.off=sizeof(name)));
+        check(!submit(.op=57,.fd=listener,.len=4));
+        check(!submit(.op=16,.fd=client,.addr=(word)name,.off=sizeof(name)));
         check(submit(.op=13,.fd=listener,.index=8,.flags=CE)==-22);
         check(submit(.op=13|(1<<16),.fd=listener,.index=8)==-22);
+        check(!four(261,0,7,limit,0));
+        check(submit(.op=13,.fd=listener)==-24);
         check(!submit(.op=13,.fd=listener,.index=8));
-        check(call(64,client,"A",1)==1);
+        check(!four(261,0,7,old,0));
+        check(submit(.op=27|256,.fd=7,.addr=(word)&data,.len=1,.flags=64)==-11);
+        check(submit(.op=26,.fd=client,.addr=(word)"A",.len=1)==1);
         check(submit(.op=27|256,.fd=7,.addr=(word)&data,.len=1)==1 && (char)data=='A');
+        check(!submit(.op=34|256,.fd=7,.len=1));
+        check(!submit(.op=27,.fd=client,.addr=(word)&data,.len=1));
         check(!release(7));
-        closefd(listener);closefd(client);
+        closefd(client);
+        const char local[]="\1\0\0trames-ring-peer";
+        check(!submit(.op=45,.fd=1,.off=1,.index=7));
+        check(!submit(.op=56|256,.fd=6,.addr=(word)local,.off=sizeof(local)));
+        check(!submit(.op=16|256,.fd=6,.addr=(word)name,.off=sizeof(name)));
+        unsigned size=4;
+        unsigned char addr[5]={0,0,0,0,99};
+        int accepted=submit(.op=13,.fd=listener,.flags=NB|CE,.addr=(word)addr,.off=(word)&size);
+        check(accepted>=0 && size==sizeof(local) && addr[0]==1 && addr[3]=='t' && addr[4]==99);
+        check(call(25,accepted,1,0)==1 && (call(25,accepted,3,0)&NB));
+        check(submit(.op=26|256,.fd=6,.addr=(word)"bc",.len=2)==2);
+        check(submit(.op=27,.fd=accepted,.addr=(word)&data,.len=2,.flags=2)==2);
+        check(call(63,accepted,&data,2)==2 && (data&65535)==0x6362);
+        check(!release(6));
+        closefd(accepted);closefd(listener);
+    }
+    {
+        // Bind loopback port zero. Connect must finish on the original
+        // socket even when its open-file status includes O_NONBLOCK.
+        unsigned char ip[16]={2,0,0,0,127,0,0,1};
+        unsigned size=sizeof(ip);
+        int listener=call(198,2,1,0),client=call(198,2,1|NB,0);
+        check(listener>=0 && client>=0);
+        check(!submit(.op=56,.fd=listener,.addr=(word)ip,.off=sizeof(ip)));
+        check(!submit(.op=57,.fd=listener,.len=4));
+        check(!call(204,listener,ip,&size) && size==16 && (ip[2]|ip[3]));
+        check(!submit(.op=16,.fd=client,.addr=(word)ip,.off=sizeof(ip)));
+        int server=submit(.op=13,.fd=listener,.addr=(word)ip,.off=(word)&size);
+        check(server>=0 && size==16 && ip[4]==127 && ip[7]==1);
+        check(submit(.op=26,.fd=client,.addr=(word)"tcp",.len=3,.flags=0x4000)==3);
+        check(submit(.op=27,.fd=server,.addr=(word)&data,.len=3,.flags=256)==3);
+        check((data&0xffffff)==0x706374);
+        check(!submit(.op=34,.fd=client,.len=1));
+        check(!submit(.op=27,.fd=server,.addr=(word)&data,.len=1));
+        closefd(server);closefd(client);closefd(listener);
     }
     // An earlier SQE in this chain creates the OFD. A later one imports
     // it and close must not invalidate the installed ordinary descriptor.

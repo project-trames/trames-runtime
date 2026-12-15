@@ -86,7 +86,16 @@ mod statfs;
 #[path = "../common/transfer.rs"]
 mod transfer;
 mod tty;
+#[path = "../common/unix/mod.rs"]
 mod unix;
+
+fn stream_grant() -> u64 {
+    // SAFETY: immutable supervisor launch record. Zero without a grant.
+    unsafe { (0x11f0c8 as *const u64).read() }
+}
+fn notify_streams() {
+    bell(crate::ENDPOINT + 56);
+}
 #[path = "../common/uring/mod.rs"]
 mod uring;
 pub(crate) use unix::tcp::forward::{enabled as forwarding, receive as network_event};
@@ -952,7 +961,19 @@ impl Files {
                     }
                 }
             }
-            Resume::Transfer(slot) => return self.complete_transfer(slot, result),
+            Resume::Transfer(slot) => {
+                // Publish the namespace entry before another task can observe
+                // the new inode, even if the issuer has not run again yet.
+                let binding = match &mut self.waiting[slot] {
+                    Some(wait::Call::RingEnter(enter)) => enter.take_binding(),
+                    _ => None,
+                };
+                let result = match binding {
+                    Some(binding) => binding.complete(self, result).map(|_| 0),
+                    None => result,
+                };
+                return self.complete_transfer(slot, result);
+            }
             Resume::Buffer(slot, page) => {
                 if result.is_ok() && page.supply(&self.root) {
                     // This is neither a completed write nor an endpoint

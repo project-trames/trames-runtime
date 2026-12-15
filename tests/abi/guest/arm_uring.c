@@ -86,6 +86,7 @@ static int files(void){
     return 0;
 }
 #include "arm_ring_direct.h"
+#include "arm_ring_socket.h"
 struct update {unsigned offset,pad;word data,tags;unsigned n,reserved;};
 _Static_assert(sizeof(struct update)==32 && sizeof(struct registration)==32,"resource ABI");
 static int resources(void){
@@ -370,5 +371,6 @@ int main(void){
     rc=pools();
     if(rc)return rc;
     rc=clones();
-    return rc?rc:direct_files(1);
+    if(!rc)rc=direct_files();
+    return rc?rc:socket_shots();
 }

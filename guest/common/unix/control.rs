@@ -29,7 +29,12 @@ impl Socket {
         self.options.linger.set(listener.options.linger.get());
         self.options.toggles.set(listener.options.toggles.get());
     }
-    pub(super) fn control(self: &Rc<Self>, files: &mut Files, n: u32, a: [u64; 6]) -> ResultCode {
+    pub(in crate::files) fn control(
+        self: &Rc<Self>,
+        files: &mut Files,
+        n: u32,
+        a: [u64; 6],
+    ) -> ResultCode {
         match n {
             201 if self.tcp.is_some() => self.listen_tcp(files, a[1] as u32),
             201 => self.listen(a[1] as u32),

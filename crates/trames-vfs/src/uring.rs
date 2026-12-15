@@ -343,9 +343,6 @@ impl Operation for UringRequest {
     fn key(&self) -> Option<usize> {
         self.file.as_ref().map(UringFile::identity)
     }
-    fn datagram(&self) -> bool {
-        self.file.as_ref().is_some_and(UringFile::datagram)
-    }
     fn has_selection(&self) -> bool {
         self.selection.is_some()
     }

@@ -42,9 +42,6 @@ impl Operation for Job {
     fn key(&self) -> Option<usize> {
         self.1
     }
-    fn datagram(&self) -> bool {
-        false
-    }
     fn has_selection(&self) -> bool {
         false
     }

@@ -1203,7 +1203,9 @@ impl Socket {
         result
     }
     pub fn recv(&self, count: usize, flags: u32) -> Result<Received> {
-        let flags = flags & !MSG_NOSIGNAL;
+        // Host descriptors must stay nonblocking. MessageProgress retains
+        // WAITALL across reads, whereas one datagram is always one result.
+        let flags = flags & !(MSG_NOSIGNAL | trames_kernel_net::MSG_WAITALL);
         let mut received = self.recv_inner(count, flags)?;
         let mut allowed = false;
         for attempt in 0..16 {
@@ -1410,7 +1412,11 @@ impl Socket {
         };
         data.truncate(length.min(count));
         Ok(Received {
-            stream_minimum: 0,
+            // One byte satisfies an ordinary stream read. A short peek
+            // leaves the same bytes readable and must not rearm on them.
+            stream_minimum: usize::from(
+                self.kind == 1 && length != 0 && flags & (MSG_PEEK | MSG_OOB) == 0,
+            ),
             packet_address: None,
             netlink_address: None,
             credentials: None,
@@ -1811,6 +1817,16 @@ mod tests {
         }
         assert_eq!(client.poll(1).unwrap() & 0x2000, 0);
         assert_eq!(client.poll(0x2001).unwrap() & 0x2001, 0x2001);
+        let all = trames_kernel_net::MSG_WAITALL;
+        let peek = client.recv(8, all | MSG_PEEK).unwrap();
+        assert_eq!(peek.data, b"tail");
+        assert_eq!(peek.stream_minimum, 0);
+        let part = client.recv(8, all).unwrap();
+        assert_eq!(part.data, b"tail");
+        assert_eq!(part.stream_minimum, 1);
+        let eof = client.recv(4, all).unwrap();
+        assert!(eof.data.is_empty());
+        assert_eq!(eof.stream_minimum, 0);
     }
 
     #[test]

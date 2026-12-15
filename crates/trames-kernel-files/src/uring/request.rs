@@ -42,7 +42,6 @@ pub struct Request<I> {
 pub trait Operation: DerefMut<Target = Request<Self::Instant>> {
     type Instant: Copy + Ord;
     fn key(&self) -> Option<usize>;
-    fn datagram(&self) -> bool;
     fn has_selection(&self) -> bool;
     fn running(&self) -> UringRunning {
         UringRunning {

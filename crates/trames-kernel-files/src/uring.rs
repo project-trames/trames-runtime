@@ -382,5 +382,6 @@ pub mod registration;
 mod registration_tests;
 pub mod replay;
 pub mod resources;
+pub mod socket;
 #[cfg(test)]
 mod tests;

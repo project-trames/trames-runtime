@@ -28,8 +28,7 @@ const WANT_TX: usize = 8;
 const _: () = assert!(4096 + LANES * 3 * RING as usize <= 2 << 20);
 
 fn destination() -> Option<SocketAddr> {
-    // SAFETY: immutable supervisor launch record. Zero without a grant.
-    let cap = unsafe { (0x11f0c8 as *const u64).read() };
+    let cap = crate::files::stream_grant();
     let port = cap as u16;
     (cap >> 16 == 0x54524d530001 && port != 0).then(|| loopback(port))
 }
@@ -42,13 +41,13 @@ fn loopback(port: u16) -> SocketAddr {
 }
 
 fn word(address: usize) -> &'static AtomicU32 {
-    // SAFETY: fixed aligned control fields in the permanent EL1 grant.
+    // SAFETY: fixed aligned control fields in the permanent stream grant.
     unsafe { &*(address as *const AtomicU32) }
 }
 
 fn kick(bits: u32) {
     if word(BASE + 4).fetch_or(bits, Release) == 0 {
-        crate::files::bell(crate::ENDPOINT + 56);
+        crate::files::notify_streams();
     }
 }
 
