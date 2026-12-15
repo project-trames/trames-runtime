@@ -2,9 +2,9 @@
 //! Event-driven shared adapters between guest AF_UNIX and native services.
 //! Native threads receive only bytes, owned host FDs and host resource leases.
 use super::*;
-use std::{io::Read, io::Write};
 use trames_platform::fd::OwnedFd;
 use trames_shared::io;
+use trames_shared::{io::Read, io::Write};
 use trames_shared::{NativeSocket, SharedFile, MAX_BYTES_OUT, MAX_FDS_OUT};
 use trames_wayland::Server;
 

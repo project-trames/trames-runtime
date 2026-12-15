@@ -793,7 +793,7 @@ fn native_root_input_and_output_policy_enforces_real_socket_io() {
 
 #[test]
 fn captured_tcp_uses_live_policy_and_retains_original_socket_after_close() {
-    use std::io::{Read, Write};
+    use trames_shared::io::{Read, Write};
     let root = Network::new(NetworkMode::Loopback);
     let listener = root.socket(2, 1, 0).unwrap();
     listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();

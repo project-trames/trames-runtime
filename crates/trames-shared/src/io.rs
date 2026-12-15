@@ -4,7 +4,15 @@
 #[cfg(not(feature = "hosted"))]
 pub use guest::{Error, ErrorKind, Result};
 #[cfg(feature = "hosted")]
-pub use std::io::{Error, ErrorKind, Result};
+pub use std::io::{
+    empty, Cursor, Empty, Error, ErrorKind, IoSlice, IoSliceMut, Read, Result, Seek, SeekFrom,
+    Take, Write,
+};
+
+#[cfg(not(feature = "hosted"))]
+mod stream;
+#[cfg(not(feature = "hosted"))]
+pub use stream::*;
 
 #[cfg(any(not(feature = "hosted"), test))]
 mod guest {
@@ -237,3 +245,25 @@ mod guest {
         }
     }
 }
+
+/// Complete one admitted metadata record and report its actual prefix even
+/// when a later write fails. The caller owns the resource admission.
+pub fn write_record(writer: &mut (impl Write + ?Sized), bytes: &[u8]) -> (usize, Result<()>) {
+    let mut written = 0;
+    let result = (|| {
+        while written < bytes.len() {
+            match writer.write(&bytes[written..]) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(count) if count <= bytes.len() - written => written += count,
+                Ok(_) => return Err(ErrorKind::InvalidData.into()),
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    })();
+    (written, result)
+}
+
+#[cfg(test)]
+mod tests;

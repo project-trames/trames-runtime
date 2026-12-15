@@ -3,7 +3,6 @@
 //! cannot extend that far. Keep the original descriptor for native consumers.
 //! Allocate additional unlinked inodes only when a distant window is touched.
 use super::*;
-use core::ops::Range;
 
 pub(super) const WINDOW: usize = 1 << 40;
 #[derive(Default)]
@@ -32,36 +31,6 @@ impl Windows {
             SharedFile::clear_file_range(file, from, (end - base).min(WINDOW) - from)?;
         }
         Ok(())
-    }
-}
-
-/// Page charges in byte-offset order. Reserving a sparse range costs time
-/// proportional to its overlapping extents, including when quota rejects it.
-#[derive(Default)]
-pub(super) struct Charges(BTreeMap<usize, usize>);
-impl Charges {
-    pub(super) fn extension(&self, range: Range<usize>) -> Option<(Range<usize>, usize)> {
-        let first = self.0.range(..=range.start).next_back();
-        if first.is_some_and(|(_, &end)| end >= range.end) {
-            return None;
-        }
-        let start = first
-            .filter(|(_, &end)| end >= range.start)
-            .map_or(range.start, |(&start, _)| start);
-        let mut end = range.end;
-        let mut covered = 0;
-        for (&from, &to) in self.0.range(start..=range.end) {
-            covered += to - from;
-            end = end.max(to);
-        }
-        let extra = (end - start) - covered;
-        Some((start..end, extra))
-    }
-    pub(super) fn insert(&mut self, range: Range<usize>) {
-        while let Some((&key, _)) = self.0.range(range.clone()).next() {
-            self.0.remove(&key);
-        }
-        self.0.insert(range.start, range.end);
     }
 }
 

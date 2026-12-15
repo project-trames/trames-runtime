@@ -549,7 +549,8 @@ mod tests {
     #[test]
     fn native_completion_options_and_shutdown_share_original_state() {
         use core::net::Ipv4Addr;
-        use std::{io::Read, net::TcpListener};
+        use std::net::TcpListener;
+        use trames_shared::io::Read;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let network = Network::new(NetworkMode::Loopback);
         let socket = network.socket(2, 1, 0).unwrap();

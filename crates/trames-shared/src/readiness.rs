@@ -467,7 +467,7 @@ mod tests {
             let events = crate::HostEvents::new().unwrap();
             let registration = events.subscribe(fd, direction, &signal).unwrap();
             if !write {
-                use std::io::Write;
+                use crate::io::Write;
                 peer.write_all(b"r").unwrap();
             }
             events

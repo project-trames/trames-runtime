@@ -428,7 +428,8 @@ fn memory() -> Memory {
 #[test]
 fn native_tcp_vectors_faults_and_blocking_checkpoint_preserve_stream_bytes() {
     use core::net::Ipv4Addr;
-    use std::{io::Read, io::Write, net::TcpListener};
+    use std::net::TcpListener;
+    use trames_shared::{io::Read, io::Write};
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let mut v = Vfs::default();
     v.configure_network(trames_vfs::NetworkMode::Loopback)
@@ -1325,7 +1326,8 @@ impl IoWake for TcpTarget {
 #[test]
 fn pending_tcp_uses_original_transport_until_completion_and_releases_close() {
     use core::net::Ipv4Addr;
-    use std::{io::Read, io::Write, net::TcpListener};
+    use std::net::TcpListener;
+    use trames_shared::{io::Read, io::Write};
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let mut v = Vfs::default();
     v.configure_network(trames_vfs::NetworkMode::Loopback)
@@ -1376,7 +1378,8 @@ fn pending_tcp_uses_original_transport_until_completion_and_releases_close() {
 #[test]
 fn tcp_timeout_and_cancellation_drop_all_accepted_transport_leases() {
     use core::net::Ipv4Addr;
-    use std::{io::Read, net::TcpListener};
+    use std::net::TcpListener;
+    use trames_shared::io::Read;
     for expired in [false, true] {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let mut v = Vfs::default();
@@ -1425,7 +1428,8 @@ impl IoWake for Target {
 #[test]
 fn native_tcp_epoll_and_ppoll_park_on_edges_without_delaying_last_close() {
     use core::net::Ipv4Addr;
-    use std::{io::Read, io::Write, net::TcpListener};
+    use std::net::TcpListener;
+    use trames_shared::{io::Read, io::Write};
     for epoll in [false, true] {
         let mut vfs = trames_vfs::Vfs::default();
         vfs.configure_network(trames_net::NetworkMode::Loopback)

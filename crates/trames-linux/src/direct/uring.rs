@@ -1869,7 +1869,7 @@ mod tests {
             original.connect(listener.local_addr().unwrap()),
             Ok(()) | Err(trames_net::NetError(115))
         ));
-        use std::io::Write;
+        use trames_shared::io::Write;
         let mut peer = listener.accept().unwrap().0;
         assert_eq!(original.connect_complete(), Ok(true));
         let mut request = read(socket, 62);

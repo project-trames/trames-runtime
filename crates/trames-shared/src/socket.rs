@@ -4,11 +4,11 @@
 // Changes: Apple target coverage; safe FD borrowing; checked ancillary truncation.
 use crate::prelude::*;
 use crate::{io::ErrorKind, io::Result as IoResult};
+use crate::{io::IoSlice, io::IoSliceMut};
 use alloc::collections::VecDeque;
 use core::mem::MaybeUninit;
 use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::{io::IoSlice, io::IoSliceMut};
 
 use rustix::io::retry_on_intr;
 use rustix::net::{

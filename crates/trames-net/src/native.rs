@@ -1808,7 +1808,7 @@ mod tests {
         let info = client.tcp_info().unwrap();
         assert_eq!(info[0], 1);
         assert!(u32::from_le_bytes(info[16..20].try_into().unwrap()) > 0);
-        use std::io::Write;
+        use trames_shared::io::Write;
         (&peer).write_all(b"tail").unwrap();
         peer.shutdown(std::net::Shutdown::Write).unwrap();
         let until = Instant::now() + Duration::from_secs(2);

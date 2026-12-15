@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Owned nonblocking pipe FDs used by clipboard/SCM_RIGHTS adapters.
 use crate::io;
-use std::{
-    fs::File, io::Read, io::Write, os::fd::AsFd, os::fd::BorrowedFd, os::fd::OwnedFd,
-    os::unix::fs::FileTypeExt,
-};
+use crate::{io::Read, io::Write};
+use std::{fs::File, os::fd::AsFd, os::fd::BorrowedFd, os::fd::OwnedFd, os::unix::fs::FileTypeExt};
 pub struct NativePipe(File);
 impl NativePipe {
     pub fn is_pipe(fd: &OwnedFd) -> io::Result<bool> {

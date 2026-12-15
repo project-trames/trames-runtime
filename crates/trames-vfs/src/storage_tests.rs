@@ -92,7 +92,7 @@ fn repeated_host_import_is_atomic_preserves_open_inode_and_survives_cancel() {
         .unwrap();
     let old = v.open_at(AT_FDCWD, b"/upload", 0, 0).unwrap();
     struct Cancel;
-    impl std::io::Read for Cancel {
+    impl trames_shared::io::Read for Cancel {
         fn read(&mut self, _: &mut [u8]) -> trames_shared::io::Result<usize> {
             Err(trames_shared::io::ErrorKind::Interrupted.into())
         }
@@ -1292,7 +1292,7 @@ fn stream_import_export_uses_bounded_chunks_and_rejects_over_budget() {
     struct Source {
         left: usize,
     }
-    impl std::io::Read for Source {
+    impl trames_shared::io::Read for Source {
         fn read(&mut self, buffer: &mut [u8]) -> trames_shared::io::Result<usize> {
             assert!(buffer.len() <= 65536);
             let n = buffer.len().min(self.left);
@@ -1304,7 +1304,7 @@ fn stream_import_export_uses_bounded_chunks_and_rejects_over_budget() {
     struct Sink {
         bytes: u64,
     }
-    impl std::io::Write for Sink {
+    impl trames_shared::io::Write for Sink {
         fn write(&mut self, bytes: &[u8]) -> trames_shared::io::Result<usize> {
             assert!(bytes.len() <= 65536);
             assert!(bytes.iter().all(|&b| b == 0x5a));

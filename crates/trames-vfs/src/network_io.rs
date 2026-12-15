@@ -257,7 +257,8 @@ mod tests {
         assert_eq!(socket.recv(512, 0).unwrap().data[3] & 15, 1);
     }
     use core::{net::Ipv4Addr, time::Duration};
-    use std::{io::Read, net::TcpListener};
+    use std::net::TcpListener;
+    use trames_shared::io::Read;
     #[test]
     fn control_and_timeout_publication_share_the_existing_admission_transaction() {
         let mut v = Vfs::default();
@@ -313,7 +314,7 @@ mod tests {
     }
     #[test]
     fn promoted_tcp_interest_preserves_oneshot_aliases_and_worker_control() {
-        use std::io::Write;
+        use trames_shared::io::Write;
         let mut v = Vfs::default();
         v.configure_network(NetworkMode::Loopback).unwrap();
         let fd = v.socket(2, 1, 0).unwrap();
@@ -374,7 +375,7 @@ mod tests {
     }
     #[test]
     fn worker_completion_publishes_original_tcp_to_live_aliases_with_timeouts() {
-        use std::io::Read;
+        use trames_shared::io::Read;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let mut v = Vfs::default();
         v.configure_network(NetworkMode::Loopback).unwrap();

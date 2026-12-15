@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Accepted host export retains its original inode across namespace changes.
 use super::*;
-use std::io::{Read, Write};
+use trames_shared::io::{Read, Write};
 
 pub struct HostEdit {
     node: NodeRef,
@@ -241,7 +241,7 @@ impl HostEdit {
         let replaced = if !checked {
             // Rename replacement does not consume old mapped bytes and never
             // requests their layout ticket or blocks unrelated mapped writers.
-            replace(&mut std::io::empty())?
+            replace(&mut trames_shared::io::empty())?
         } else if let storage::FileData::Plain(plain) = data {
             plain.with_reader(replace)?
         } else {

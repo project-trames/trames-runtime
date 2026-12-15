@@ -19,7 +19,7 @@ impl Drop for Store {
     }
 }
 struct Stream {
-    data: std::io::Cursor<Vec<u8>>,
+    data: trames_shared::io::Cursor<Vec<u8>>,
     reads: Arc<AtomicUsize>,
 }
 impl Read for Stream {
@@ -32,7 +32,7 @@ fn stream(bytes: Vec<u8>) -> (Stream, Arc<AtomicUsize>) {
     let reads = Arc::new(AtomicUsize::new(0));
     (
         Stream {
-            data: std::io::Cursor::new(bytes),
+            data: trames_shared::io::Cursor::new(bytes),
             reads: reads.clone(),
         },
         reads,

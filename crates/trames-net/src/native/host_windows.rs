@@ -342,7 +342,7 @@ pub(super) mod libc {
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use std::io::Write;
+    use trames_shared::io::Write;
     fn until<T>(socket: &Arc<Socket>, mut operation: impl FnMut() -> Result<T>) -> T {
         let end = Instant::now() + Duration::from_secs(2);
         loop {

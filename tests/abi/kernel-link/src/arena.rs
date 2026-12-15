@@ -6,7 +6,10 @@ use core::{
     ptr::null_mut,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
 };
-const CAPACITY: usize = 128 * 1024;
+// This bump allocator never recycles earlier probes' storage. Reserve the
+// original arena plus one real VFS import buffer, which runs last.
+pub const IMPORT_BYTES: usize = 64 * 1024;
+const CAPACITY: usize = 128 * 1024 + IMPORT_BYTES;
 #[repr(C, align(4096))]
 struct Arena(UnsafeCell<[u8; CAPACITY]>);
 pub static UNDER_GATE: AtomicBool = AtomicBool::new(false);

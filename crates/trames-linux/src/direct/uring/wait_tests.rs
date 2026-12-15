@@ -2,7 +2,8 @@
 use super::*;
 use crate::uring::tests::{add, cq, setup, sqe};
 use core::{cell::Cell, net::Ipv4Addr};
-use std::{io::Read, io::Write, net::TcpListener, os::fd::AsFd, os::unix::net::UnixStream};
+use std::{net::TcpListener, os::fd::AsFd, os::unix::net::UnixStream};
+use trames_shared::{io::Read, io::Write};
 
 struct Target(Arc<trames_vfs::HostEvents>);
 impl IoWake for Target {

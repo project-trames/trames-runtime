@@ -33,6 +33,7 @@ pub mod pipe;
 pub mod poll_mask;
 mod position;
 pub mod quota;
+pub mod staging;
 pub mod statfs;
 pub mod status;
 pub mod statx;

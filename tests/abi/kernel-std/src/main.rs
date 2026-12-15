@@ -65,6 +65,11 @@ fn category(parts: &[String]) -> &'static str {
         ("print" | "println" | "eprint" | "eprintln" | "dbg", _) => "diagnostic",
         ("panic", "catch_unwind") => "unwind",
         ("io", "" | "Error" | "ErrorKind" | "Result") => "io-error",
+        (
+            "io",
+            "Read" | "Write" | "Seek" | "SeekFrom" | "Cursor" | "IoSlice" | "IoSliceMut" | "empty"
+            | "Empty" | "Take",
+        ) => "io-stream",
         ("io", _) => "io",
         ("os" | "fs" | "net" | "env" | "process" | "path" | "ffi", _) => "platform",
         ("hash" | "collections", _) => "hash",
@@ -114,7 +119,7 @@ struct Scan<'a> {
 
 fn destination(kind: &'static str, shared: Option<&'static str>) -> &'static str {
     match kind {
-        "clock" | "io-error" => shared.unwrap_or("std"),
+        "clock" | "io-error" | "io-stream" => shared.unwrap_or("std"),
         "core" | "alloc" => kind,
         _ => "std",
     }
@@ -430,15 +435,17 @@ fn f(){assert_eq!(std::mem::size_of::<u32>(),4,"std::time::Instant");}"#;
         assert!(audit.entries.iter().any(|(_, cat, _)| *cat == "core"));
     }
     #[test]
-    fn resource_errors_are_portable_and_host_calls_stay_visible() {
+    fn resource_streams_are_portable_and_host_calls_stay_visible() {
         let input = r#"#![no_std]
-use std::io::{Error as Failure, Read};
+use std::io::{Error as Failure, Read, stderr};
 fn f() -> std::io::Result<()> { eprintln!("test"); std::println!(); Ok(()) }"#;
         let mut audit = scan(input, Some("trames_shared"));
         assert!(audit.no_std);
         let out = audit.rewritten();
-        assert!(out.contains("use trames_shared::io::Error as Failure;"));
-        assert!(out.contains("use std::io::Read;"));
+        assert!(out.contains("io::Error as Failure"));
+        assert!(out.contains("io::Read"));
+        assert!(out.contains("use std::io::stderr;"));
+        assert!(!out.contains("use std::io::Read"));
         assert!(out.contains("trames_shared::io::Result<()>"));
         assert!(out.contains("std::eprintln!"));
         assert!(!out.contains("std::std"));

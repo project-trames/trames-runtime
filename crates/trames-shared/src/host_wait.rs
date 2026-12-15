@@ -111,8 +111,8 @@ impl HostWait {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::Write;
     use core::time::Duration;
-    use std::io::Write;
     use trames_platform::unix_net::UnixStream;
 
     #[test]

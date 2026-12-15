@@ -205,7 +205,7 @@ fn native_backend_failure_drains_source_read_poll_and_uring_without_owner_replay
             drop(network_epoch);
             root.linux.vfs.close(fd).unwrap();
             // A retained failed read must not postpone last transport close.
-            use std::io::Read;
+            use trames_shared::io::Read;
             peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             assert_eq!(peer.read(&mut [0]).unwrap(), 0);
         }

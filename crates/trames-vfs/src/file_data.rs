@@ -168,13 +168,16 @@ impl Drop for ReadLease {
 impl PlainFile {
     /// Cold conditional host replacement uses the existing byte lock through
     /// its namespace commit. Ordinary writes gain no additional gate/check.
-    pub(super) fn with_reader<T>(&self, call: impl FnOnce(&mut dyn std::io::Read) -> T) -> T {
+    pub(super) fn with_reader<T>(
+        &self,
+        call: impl FnOnce(&mut dyn trames_shared::io::Read) -> T,
+    ) -> T {
         let bytes = self.bytes.read().unwrap();
         struct Reader<'a> {
             bytes: &'a Bytes,
             offset: u64,
         }
-        impl std::io::Read for Reader<'_> {
+        impl trames_shared::io::Read for Reader<'_> {
             fn read(&mut self, out: &mut [u8]) -> trames_shared::io::Result<usize> {
                 let data = self
                     .bytes

@@ -261,7 +261,7 @@ impl NativeConsole {
 #[cfg(unix)]
 impl ConsoleIo for NativeConsole {
     fn read(&self, count: usize) -> Result<Vec<u8>> {
-        use std::io::Read;
+        use trames_shared::io::Read;
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -277,7 +277,7 @@ impl ConsoleIo for NativeConsole {
         Ok(bytes)
     }
     fn write(&self, stream: ConsoleStream, bytes: &[u8]) -> Result<usize> {
-        use std::io::Write;
+        use trames_shared::io::Write;
         if stream == ConsoleStream::Input {
             return Err(Errno(9));
         }
@@ -352,10 +352,8 @@ mod tests {
 #[cfg(all(test, unix))]
 mod native_poll_tests {
     use super::*;
-    use std::{
-        io::{Read, Write},
-        os::{fd::AsRawFd, unix::net::UnixStream},
-    };
+    use std::{os::fd::AsRawFd, os::unix::net::UnixStream};
+    use trames_shared::{io::Read, io::Write};
 
     struct Console(UnixStream);
     impl ConsoleIo for Console {

@@ -2,7 +2,7 @@
 //! Private framed streams. Real backpressure and stable event readiness, no pump thread.
 use crate::ethernet::Frame;
 use alloc::{collections::BTreeMap, collections::VecDeque, sync::Arc};
-use std::{io::IoSlice, io::Read, path::Path, path::PathBuf};
+use std::{path::Path, path::PathBuf};
 use trames_platform::fd::AsFd;
 #[cfg(unix)]
 use trames_platform::fd::BorrowedFd;
@@ -11,6 +11,7 @@ use trames_shared::io;
 use trames_shared::prelude::*;
 #[cfg(any(unix, test))]
 use trames_shared::time::Instant;
+use trames_shared::{io::IoSlice, io::Read};
 #[cfg(unix)]
 use trames_shared::{HostEvents, HostSubscription};
 use trames_shared::{HostFd, IoSignal, IoWake};
@@ -507,7 +508,7 @@ mod tests {
     }
     #[test]
     fn malformed_peer_frame_is_rejected_without_allocating_its_claimed_length() {
-        use std::io::Write;
+        use trames_shared::io::Write;
         let dir = std::env::temp_dir().join(format!("tn-bad-wire-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let mut b = Wire::bind(dir.join("p3"), 3).unwrap();

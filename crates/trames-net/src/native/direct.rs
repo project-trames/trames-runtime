@@ -3,7 +3,7 @@
 use super::*;
 use alloc::sync::Weak;
 use core::{sync::atomic::AtomicU64, sync::atomic::Ordering};
-use std::io::Read;
+use trames_shared::io::Read;
 
 #[derive(Default)]
 struct Link {
@@ -257,7 +257,8 @@ impl DirectTcp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::Write, net::TcpListener};
+    use std::net::TcpListener;
+    use trames_shared::io::Write;
     fn pair() -> (Network, Arc<Socket>, TcpStream) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();

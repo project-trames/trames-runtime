@@ -738,7 +738,7 @@ impl DiskStore {
     }
     fn journal_file<'a>(&self, state: &'a mut ManifestSnapshot) -> Result<&'a mut File> {
         if state.wal_file.is_none() {
-            use std::io::{Seek, SeekFrom};
+            use trames_shared::io::{Seek, SeekFrom};
             let path = self.root.join("manifest.wal");
             let mut options = OpenOptions::new();
             options.read(true).write(true).create(true).truncate(false);
@@ -782,7 +782,7 @@ impl DiskStore {
         state: &mut Option<ManifestSnapshot>,
         bytes: Vec<u8>,
     ) -> Result<()> {
-        use std::io::{Seek, SeekFrom};
+        use trames_shared::io::{Seek, SeekFrom};
         // Test-only native path fault injection. Production retains its open
         // WAL descriptor and never re-stats it on ordinary transactions.
         #[cfg(test)]
@@ -832,7 +832,7 @@ impl DiskStore {
         next: u64,
         limits: StorageLimits,
     ) -> Result<()> {
-        use std::io::{Seek, SeekFrom};
+        use trames_shared::io::{Seek, SeekFrom};
         #[cfg(test)]
         if self.root.join("manifest.wal").is_dir() {
             return Err(Errno(5));

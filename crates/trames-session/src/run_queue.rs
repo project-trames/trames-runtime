@@ -4056,7 +4056,7 @@ mod tests {
     }
     #[test]
     fn tcp_readiness_resumes_parked_view_and_socket_deadline_survives_retry() {
-        use std::io::Write;
+        use trames_shared::io::Write;
         let (v, fd, mut peer) = tcp();
         v.socket_fd(fd)
             .unwrap()
@@ -4180,7 +4180,7 @@ mod tests {
         thread.join().unwrap();
         assert_eq!(epoch.drain().len(), 1);
         v.close(fd).unwrap();
-        use std::io::Read;
+        use trames_shared::io::Read;
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
     }

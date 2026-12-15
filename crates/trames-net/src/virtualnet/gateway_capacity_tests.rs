@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use std::io::{Read, Write};
+use trames_shared::io::{Read, Write};
 
 #[test]
 fn internal_dns_resolves_both_live_members_by_short_and_qualified_names() {

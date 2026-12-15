@@ -3,8 +3,8 @@
 //! never an execution view, a guest page, or a second reference to a COW owner.
 use super::*;
 use alloc::sync::Weak;
-use std::io::Write;
 use std::{sync::Mutex, sync::OnceLock};
+use trames_shared::io::Write;
 use trames_shared::{IoSignal, IoSubscription, Readiness};
 
 #[derive(Default)]

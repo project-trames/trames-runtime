@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Explicit release-only baseline; no guest CPU or physical NIC involved.
 use super::*;
-use std::io::{Read, Write};
+use trames_shared::io::{Read, Write};
 
 #[test]
 #[ignore = "golden baseline; two real 25 ms IP propagation legs"]

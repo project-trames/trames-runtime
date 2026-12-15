@@ -338,7 +338,7 @@ fn current_position_v2_unix_and_signal_waits_keep_original_resources_and_capture
 
 #[test]
 fn current_position_v2_native_tcp_and_udp_retain_transport_timeout_and_post_write_sync() {
-    use std::io::{Read, Write};
+    use trames_shared::io::{Read, Write};
     for tcp in [false, true] {
         let mut v = Vfs::default();
         v.configure_network(trames_vfs::NetworkMode::Loopback)

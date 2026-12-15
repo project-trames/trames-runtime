@@ -327,7 +327,7 @@ fn separate_fabrics_transfer_8mib_tcp_and_64_fragmented_udp_records_over_real_wi
 
 #[test]
 fn published_tcp_and_udp_reuse_existing_gateway_and_waiters() {
-    use std::io::{Read, Write};
+    use trames_shared::io::{Read, Write};
     let fabric = Fabric::new().unwrap();
     let net = Network::virtual_network(&fabric, 2, NetworkMode::Outbound).unwrap();
     let listener = net.socket(2, 1, 0).unwrap();

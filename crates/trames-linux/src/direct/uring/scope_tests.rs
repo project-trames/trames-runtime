@@ -220,8 +220,8 @@ fn linked_published_metadata_observes_original_updates_and_releases_on_cancel_or
 #[test]
 fn hubless_native_wait_uses_original_sources_without_escalating_any_submitter() {
     use core::net::Ipv4Addr;
-    use std::io::Write;
     use std::net::TcpListener;
+    use trames_shared::io::Write;
     for cancel in [false, true] {
         let (mut l, mut m, ring_fd, ring) = setup(8);
         l.vfs

@@ -51,10 +51,28 @@ Remaining categories stay visible for the next horizontal pass.
 The eleven crate roots must use unconditional `#![no_std]`. Modules explicitly
 import allocation types from `trames_shared::prelude` or `alloc`. A crate that
 still needs host services declares `extern crate std` explicitly. The writer
-qualifies host macros and routes resource errors to `trames_shared::io`.
-Review module imports such as `use std::io` for host traits and ambient errno
-before applying a rewrite. Native readers and writers still use `std::io`.
-Only the freestanding link check establishes which code runs without a host.
+qualifies host macros and routes resource errors and stream APIs to
+`trames_shared::io`. Hosted readers, writers, seekable cursors, and vector
+buffers retain their standard-library types. Freestanding builds provide
+memory-backed streams and the same traits for resource providers. The
+`io-stream` category covers the shared surface. The remaining `io` category
+includes native pipe construction and access to standard error. Review
+module imports such as `use std::io` for native calls and ambient errno.
+
+The link probe exercises a real staged copy, including waits after partial
+reads and writes, synchronization, cancellation checks, and final quota
+release. Compile and run the shared unit tests under both feature selections.
+Cargo can unify features when several packages are tested together, so run
+the freestanding selection on its own.
+
+```sh
+cargo test --locked -p trames-shared --no-default-features --lib
+cargo test --locked -p trames-shared -p trames-kernel-files --lib
+python3 tests/abi/kernel-link/check.py --instructions
+```
+
+The unit tests still use a host test runner. Check the final link inputs
+separately, then execute each probe on its matching ISA.
 
 ## Separate library inputs from tests
 

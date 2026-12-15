@@ -8,6 +8,7 @@
 extern crate alloc;
 
 mod arena;
+mod stream;
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     cell::RefCell,
@@ -81,7 +82,7 @@ impl Wake for WakeCount {
 }
 #[no_mangle]
 pub extern "C" fn kernel_probe() -> u32 {
-    match transaction() {
+    match transaction().and_then(|()| stream::probe()) {
         Ok(()) if arena::UNDER_GATE.load(Relaxed) => 181,
         Ok(()) => 0,
         Err(errno) => errno,

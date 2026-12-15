@@ -24,6 +24,11 @@ pub use lock::Lock;
 pub mod time;
 mod wake;
 pub use wake::{IoSignal, IoWake, Listeners, WakeQueue};
+pub mod allocation;
+pub use allocation::{
+    read_buffer, SharedBudget, SharedFileAccess, SharedFileAccounting, SharedFileCharge,
+    SharedFileContext, MAX_SHARED_BYTES, MAX_SHARED_LENGTH,
+};
 #[cfg(feature = "hosted")]
 mod storage;
 #[cfg(feature = "hosted")]

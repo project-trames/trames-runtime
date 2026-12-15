@@ -41,7 +41,19 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3):
         }:
             raise RuntimeError(f"host feature in {name} for {target}: {message['features']}")
         libs.add(name)
-        for path in map(Path, message['filenames']):
+        paths = list(map(Path, message['filenames']))
+        if name == 'trames_kernel':
+            # Cargo republishes release/libtrames_kernel.rlib on every
+            # feature switch. rustc runs after Cargo releases its build lock.
+            # Use the exact sibling of this build's hashed metadata so a
+            # simultaneous guest-entropy build cannot replace the archive.
+            image = next(p for p in paths if p.suffix == '.rlib')
+            archives = [p.with_suffix('.rlib') for p in paths
+                        if p.suffix == '.rmeta' and p.stem.startswith('libtrames_kernel-')]
+            if len(archives) != 1 or not archives[0].is_file():
+                raise RuntimeError(f'missing configuration-specific kernel archive: {paths}')
+            paths = [p for p in paths if p.suffix != '.rlib'] + archives
+        for path in paths:
             if path.suffix not in ('.rmeta', '.rlib'):
                 continue
             # Some Cargo layouts keep full metadata in a separate .rmeta.
@@ -50,8 +62,6 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3):
                 args.extend(['--extern', f'noprelude:{name}={path}'])
             if name in ('trames_kernel', 'trames_execution'):
                 args.extend(['--extern', f'{name}={path}'])
-            if name == 'trames_kernel' and path.suffix == '.rlib':
-                image = path.with_name('trames-kernel-link')
     expected = {'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net', 'trames_shared'}
     if 'guest-entropy' in features:
         # RustCrypto SHA-256, no std or CPU feature dispatch in EL1.

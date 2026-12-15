@@ -435,7 +435,7 @@ fn native_linux_netd_request_reference_and_route_results_match() {
 }
 #[test]
 fn managed_marked_tcp_delivers_original_stream_and_live_prohibit_blocks_writes() {
-    use std::io::{Read, Write};
+    use trames_shared::io::{Read, Write};
     let n = configured();
     let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     host.set_nonblocking(true).unwrap();

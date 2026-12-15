@@ -68,7 +68,7 @@ fn full_namespace_does_not_consume_an_accepted_native_connection() {
 }
 #[test]
 fn large_native_tcp_send_is_a_short_byte_write_while_udp_stays_atomic() {
-    use std::io::Read;
+    use trames_shared::io::Read;
     let root = Network::new(NetworkMode::Loopback);
     let server = root.socket(2, 1, 0).unwrap();
     assert!(server.is_stream());

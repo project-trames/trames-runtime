@@ -7,9 +7,10 @@ use std::fs;
 use std::fs::OpenOptions;
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
-use std::{fs::File, io::Read, io::Write, path::Path};
+use std::{fs::File, path::Path};
 use trames_shared::io;
 use trames_shared::prelude::*;
+use trames_shared::{io::Read, io::Write};
 
 fn open(path: &Path, create: bool) -> io::Result<File> {
     #[cfg(unix)]

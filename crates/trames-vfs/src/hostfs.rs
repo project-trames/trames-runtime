@@ -310,11 +310,11 @@ fn metadata_path(file: &File) -> Result<Option<MetadataPath>> {
     if flags & libc::O_PATH == 0 {
         return Ok(None);
     }
-    use std::io::Write as _;
+    use trames_shared::io::Write as _;
     let mut path = MetadataPath([0; 32]);
     // An i32 FD and this literal fit within 31 bytes; the last stays NUL.
     write!(
-        std::io::Cursor::new(&mut path.0[..31]),
+        trames_shared::io::Cursor::new(&mut path.0[..31]),
         "/proc/self/fd/{}",
         file.as_raw_fd()
     )
@@ -2133,7 +2133,7 @@ mod tests {
         let fs = v.statfs_at(b"/host").unwrap();
         assert_ne!(u64::from_le_bytes(fs[16..24].try_into().unwrap()), 0);
     }
-    use std::io::Write;
+    use trames_shared::io::Write;
     #[test]
     fn authorized_control_mount_updates_original_namespace_without_a_new_owner() {
         let fixture = Fixture::new();

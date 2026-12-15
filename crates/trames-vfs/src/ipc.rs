@@ -221,7 +221,7 @@ pub(super) struct LocalNamespace {
     next_autobind: u32,
 }
 pub(super) fn proc_unix(namespace: Option<&linux_namespace::RootNetwork>) -> Vec<u8> {
-    use std::io::Write;
+    use trames_shared::io::Write;
     let mut bytes = b"Num       RefCount Protocol Flags    Type St Inode Path\n".to_vec();
     let Some(ns) = namespace else { return bytes };
     // Do not take endpoint locks while holding the namespace binding lock.

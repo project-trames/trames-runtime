@@ -717,7 +717,7 @@ mod tests {
     #[cfg(all(feature = "hostfs", unix))]
     #[test]
     fn native_append_uses_the_actual_host_end_after_an_external_writer_changes_eof() {
-        use std::io::Write;
+        use trames_shared::io::Write;
         let directory = std::env::temp_dir().join(format!(
             "trames-cgroup-host-append-{}-{}",
             std::process::id(),

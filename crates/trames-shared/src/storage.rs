@@ -28,11 +28,9 @@ use crate::{
 use crate::{IoWake, NativePipe};
 #[path = "sparse.rs"]
 mod sparse;
+use crate::allocation::*;
 use crate::LogicalSize;
-use sparse::{Charges, Windows, WINDOW};
-pub const MAX_SHARED_BYTES: usize = 128 * 1024 * 1024;
-/// Sparse logical address space is distinct from the retained working-set quota.
-pub const MAX_SHARED_LENGTH: usize = isize::MAX as usize;
+use sparse::{Windows, WINDOW};
 const MAP_BLOCK: usize = 65536;
 static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
 type Key = (u64, u64);
@@ -62,15 +60,6 @@ fn registry() -> &'static Mutex<BTreeMap<Key, Entry>> {
     static FILES: OnceLock<Mutex<BTreeMap<Key, Entry>>> = OnceLock::new();
     FILES.get_or_init(Mutex::default)
 }
-/// Staging for a read whose length has already been shortened to EOF.
-pub fn read_buffer(size: usize) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(size)
-        .map_err(|_| io::ErrorKind::OutOfMemory)?;
-    bytes.resize(size, 0);
-    Ok(bytes)
-}
 fn invalid() -> io::Error {
     io::Error::from(io::ErrorKind::InvalidInput)
 }
@@ -92,107 +81,21 @@ fn round(value: usize, alignment: usize) -> io::Result<usize> {
         .map(|v| v & !(alignment - 1))
         .ok_or_else(invalid)
 }
-/// Physical storage accounting survives descriptor/inode closure and GPU leases.
-#[derive(Clone)]
-pub struct SharedBudget(Arc<BudgetInner>);
-struct BudgetInner {
-    limit: AtomicUsize,
-    used: AtomicUsize,
-}
-impl Default for SharedBudget {
-    fn default() -> Self {
-        Self::new(MAX_SHARED_BYTES)
-    }
-}
-impl SharedBudget {
-    pub fn new(limit: usize) -> Self {
-        Self(Arc::new(BudgetInner {
-            limit: AtomicUsize::new(limit),
-            used: AtomicUsize::new(0),
-        }))
-    }
-    pub fn available(&self) -> usize {
-        self.0
-            .limit
-            .load(Ordering::Relaxed)
-            .saturating_sub(self.0.used.load(Ordering::Acquire))
-    }
-    /// Host-managed sessions retain accounting/leases without a separate
-    /// shared-storage byte ceiling. No storage or mappings are allocated here.
-    pub fn use_host_memory(&self) {
-        self.0.limit.store(usize::MAX, Ordering::Relaxed);
-    }
-    fn reserve(&self, bytes: usize) -> io::Result<()> {
-        self.0
-            .used
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes)
-                    .filter(|next| *next <= self.0.limit.load(Ordering::Relaxed))
-            })
-            .map(|_| ())
-            .map_err(|_| io::Error::from(io::ErrorKind::StorageFull))
-    }
-    fn release(&self, bytes: usize) {
-        self.0.used.fetch_sub(bytes, Ordering::AcqRel);
-    }
-}
 struct Inner {
+    allocation: SharedAllocation<Mutex<Charges>>,
     file: File,
     key: Key,
     logical: AtomicUsize,
     logical_observer: OnceLock<LogicalSize>,
     capacity: AtomicUsize,
-    charged: Mutex<Charges>,
     windows: Windows,
-    allocated: AtomicUsize,
     owned: bool,
-    budget: SharedBudget,
     resize: Mutex<()>,
     mappings: Mutex<BTreeMap<(usize, usize), Weak<Region>>>,
     attachment: OnceLock<Arc<dyn core::any::Any + Send + Sync>>,
     accounting: OnceLock<Arc<dyn SharedFileAccounting>>,
     default_context: OnceLock<Arc<dyn SharedFileContext>>,
     transaction: OnceLock<Arc<FileTransaction>>,
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SharedFileAccess {
-    Allocate,
-    Write,
-    Map,
-}
-/// Resource accounting follows the original shared inode across native FD
-/// transfer. Implementations contain no guest pointers or borrowed task views.
-pub trait SharedFileAccounting: core::any::Any + Send + Sync {
-    fn as_any(&self) -> &dyn core::any::Any;
-    fn reserve(
-        &self,
-        offset: usize,
-        length: usize,
-        access: SharedFileAccess,
-    ) -> io::Result<Box<dyn SharedFileCharge>>;
-    fn truncate(&self, length: usize);
-    fn context(&self) -> Option<Arc<dyn SharedFileContext>> {
-        None
-    }
-    fn write_chunk(&self, _offset: usize, length: usize) -> usize {
-        length
-    }
-}
-pub trait SharedFileContext: Send + Sync {
-    /// Enter only when the native consumer has no explicit task/resource actor.
-    /// The returned thread-local guard is never sent to another executor.
-    fn enter(&self) -> Box<dyn core::any::Any>;
-}
-pub trait SharedFileCharge: Send {
-    /// New resource state uses the file's existing allocation transaction.
-    /// Existing byte operations retain their original concurrent execution.
-    fn changed(&self) -> bool;
-    fn commit(self: Box<Self>, used: usize) -> Arc<dyn Send + Sync>;
-}
-impl Drop for Inner {
-    fn drop(&mut self) {
-        self.budget.release(*self.allocated.get_mut());
-    }
 }
 /// Cloneable inode capability, not a guest descriptor or a borrowed byte slice.
 #[derive(Clone)]
@@ -237,7 +140,7 @@ impl SharedFile {
     /// Called under the original VFS inode admission; native consumers retain
     /// their existing byte/protocol synchronization responsibility.
     pub fn begin_transaction(&self) -> Result<Option<FileTransactionLease>, Arc<dyn ResourceWait>> {
-        let _charges = self.0.charged.lock().unwrap();
+        let _charges = self.0.allocation.charged.lock().unwrap();
         self.0.transaction.get_or_init(Arc::default).try_acquire()
     }
     pub fn transaction_available(&self) -> bool {
@@ -301,11 +204,9 @@ impl SharedFile {
             logical: AtomicUsize::new(size),
             logical_observer: OnceLock::new(),
             capacity: AtomicUsize::new(capacity),
-            charged: Mutex::default(),
+            allocation: SharedAllocation::new(budget),
             windows: Windows::default(),
-            allocated: AtomicUsize::new(0),
             owned,
-            budget,
             resize: Mutex::default(),
             mappings: Mutex::default(),
             attachment: OnceLock::new(),
@@ -418,7 +319,7 @@ impl SharedFile {
         self.0.capacity.load(Ordering::Acquire)
     }
     pub fn allocated(&self) -> usize {
-        self.0.allocated.load(Ordering::Acquire)
+        self.0.allocation.allocated()
     }
     /// Charge only ranges that are mapped, written or explicitly allocated.
     /// Merely extending a sparse memfd does not instantiate its holes.
@@ -444,47 +345,26 @@ impl SharedFile {
         operation: impl FnOnce() -> io::Result<T>,
     ) -> io::Result<(T, Option<Arc<dyn Send + Sync>>)> {
         let _context = self.context_scope();
-        let end = offset
-            .checked_add(length)
-            .filter(|n| *n <= MAX_SHARED_LENGTH + 1)
-            .ok_or_else(invalid)?;
-        if length == 0 {
-            return operation().map(|value| (value, None));
-        }
-        let page = host_page();
-        let range = (offset & !(page - 1))..round(end, page)?;
-        let mut charges = self.0.charged.lock().map_err(lock_error)?;
-        if access != SharedFileAccess::Map {
-            self.check_transaction()?;
-        }
-        let accounting = self
-            .0
-            .accounting
-            .get()
-            .map(|accounting| accounting.reserve(offset, length, access))
-            .transpose()?;
-        let Some((extent, extra)) = charges.extension(range) else {
-            if accounting.as_ref().is_none_or(|charge| !charge.changed()) {
-                drop(charges);
-            }
-            return operation().map(|value| {
-                let count = used(&value);
-                (value, accounting.map(|charge| charge.commit(count)))
-            });
-        };
-        self.0.budget.reserve(extra)?;
-        match operation() {
-            Ok(value) => {
-                charges.insert(extent);
-                self.0.allocated.fetch_add(extra, Ordering::Release);
-                let count = used(&value);
-                Ok((value, accounting.map(|charge| charge.commit(count))))
-            }
-            Err(error) => {
-                self.0.budget.release(extra);
-                Err(error)
-            }
-        }
+        self.0.allocation.with_charge(
+            offset,
+            length,
+            host_page,
+            |lock| {
+                let charges = lock.lock().map_err(lock_error)?;
+                if access != SharedFileAccess::Map {
+                    self.check_transaction()?;
+                }
+                let accounting = self
+                    .0
+                    .accounting
+                    .get()
+                    .map(|accounting| accounting.reserve(offset, length, access))
+                    .transpose()?;
+                Ok((charges, accounting))
+            },
+            used,
+            operation,
+        )
     }
     pub fn set_len(&self, length: usize) -> io::Result<()> {
         let _context = self.context_scope();
@@ -494,7 +374,7 @@ impl SharedFile {
         // Preserve the existing charged -> resize lock order for allocation
         // changes. Never hold an accounting callback lock across host IO.
         let _allocation = (self.0.accounting.get().is_some() || self.0.transaction.get().is_some())
-            .then(|| self.0.charged.lock().map_err(lock_error))
+            .then(|| self.0.allocation.charged.lock().map_err(lock_error))
             .transpose()?;
         self.check_transaction()?;
         let _resize = self.0.resize.lock().map_err(lock_error)?;

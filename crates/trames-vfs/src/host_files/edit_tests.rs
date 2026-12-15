@@ -45,7 +45,7 @@ fn setup(store: &Store) -> (Vfs, Vec<u8>) {
     (v, bytes)
 }
 struct Stream {
-    data: std::io::Cursor<Vec<u8>>,
+    data: trames_shared::io::Cursor<Vec<u8>>,
     calls: Arc<AtomicUsize>,
 }
 impl Read for Stream {
@@ -58,7 +58,7 @@ fn stream(bytes: Vec<u8>) -> (Stream, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     (
         Stream {
-            data: std::io::Cursor::new(bytes),
+            data: trames_shared::io::Cursor::new(bytes),
             calls: calls.clone(),
         },
         calls,

@@ -132,7 +132,7 @@ impl PeerClose {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use crate::io::{Read, Write};
     #[test]
     fn close_with_queued_input_wakes_without_consuming_the_protocol() {
         let (mut peer, mut socket) = UnixStream::pair().unwrap();

@@ -1275,7 +1275,7 @@ impl Gateway {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use trames_shared::io::Write;
 
     pub(super) fn until<T>(
         socket: &Arc<crate::Socket>,
@@ -1348,7 +1348,7 @@ mod tests {
 
     #[test]
     fn tcp_qos_reaches_native_gateway_before_connect_and_after_update() {
-        use std::io::Read;
+        use trames_shared::io::Read;
         for (family, virtual_ip, host_ip, level, name) in [
             (2, "198.18.0.1", "127.0.0.1", 0, 1),
             (10, "2001:db8::1", "::1", 41, 67),

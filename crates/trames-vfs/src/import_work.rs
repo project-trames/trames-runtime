@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! An original host stream and unpublished inode survive resource waits.
 use super::*;
-use std::io::Read;
+use trames_shared::io::Read;
 mod stage;
 pub(super) use stage::StagedImport;
 
@@ -13,15 +13,6 @@ pub struct ImportedFile {
 enum Destination {
     Create,
     Replace(HostEdit),
-}
-struct Stage {
-    data: Arc<file_data::PlainFile>,
-    buffer: Box<[u8; 65536]>,
-    used: usize,
-    written: usize,
-    total: u64,
-    eof: bool,
-    synced: bool,
 }
 /// Owns its reader; restoring work must not reopen a host pathname or ask an
 /// already-advanced stream to reproduce data. Dropping cancels unpublished IO.

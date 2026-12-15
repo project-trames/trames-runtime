@@ -6,9 +6,10 @@ use crate::io;
 use crate::prelude::*;
 use crate::time::Instant;
 use crate::IoSignal;
+use crate::{io::Read, io::Write};
 use alloc::{collections::BTreeMap, sync::Arc, sync::Weak};
 use core::{sync::atomic::AtomicBool, sync::atomic::Ordering};
-use std::{io::Read, io::Write, sync::Mutex};
+use std::sync::Mutex;
 use trames_platform::{
     fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
     unix_net::UnixStream,

@@ -162,8 +162,8 @@ impl HostProtocols {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{io::Read, io::Write};
     use core::{sync::atomic::AtomicUsize, time::Duration};
-    use std::{io::Read, io::Write};
     use trames_platform::{fd::AsFd, unix_net::UnixStream};
     #[derive(Default)]
     struct Wake {

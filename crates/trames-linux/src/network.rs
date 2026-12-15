@@ -907,8 +907,9 @@ impl Linux {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::Write, net::TcpStream};
+    use std::net::TcpStream;
     use trames_memory::{Permissions, PAGE_SIZE};
+    use trames_shared::io::Write;
     use trames_vfs::NetworkMode;
     #[test]
     fn worker_so_error_fault_does_not_consume_the_original_pending_failure() {

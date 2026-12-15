@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One admitted native metadata write, including short writes and true errors.
 use crate::cgroup::IoPermit;
-use std::io::Write;
 use trames_shared::io;
+use trames_shared::io::Write;
 #[cfg(test)]
 use trames_shared::prelude::*;
 
@@ -16,18 +16,7 @@ pub(super) fn write_all(
     bytes: &[u8],
     permit: Option<IoPermit>,
 ) -> io::Result<()> {
-    let mut written = 0;
-    let result = (|| {
-        while written < bytes.len() {
-            match writer.write(&bytes[written..]) {
-                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(count) => written += count,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
-    })();
+    let (written, result) = io::write_record(writer, bytes);
     if let Some(permit) = permit {
         permit.complete(written as u64);
     }

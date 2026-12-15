@@ -285,7 +285,7 @@ fn netfilter_publication_updates_captured_tcp_without_joining_other_workers() {
         }
         assert_eq!(k.processes.read(&2).memory.read_u64(0x1c00).unwrap(), 8);
         let mut bytes = [0; 1];
-        std::io::Read::read_exact(&mut host, &mut bytes).unwrap();
+        trames_shared::io::Read::read_exact(&mut host, &mut bytes).unwrap();
         assert_eq!(bytes, *b"x");
         for p in k.processes.values() {
             assert_eq!(p.seccomp.evaluations(), 7);
