@@ -3,11 +3,14 @@
 //! A directory's lifetime ends at wait/reap, independently of the run
 //! slot and bank. Old descriptions pin the name, never the process.
 use super::{
-    mounts::{index, BUILTIN, FIXED, STORE_BASE, WIDTH},
+    mounts::{index, BUILTIN, PROC, STORE_BASE, WIDTH},
     *,
 };
 use alloc::{boxed::Box, format, rc::Rc};
-const NAMES: [&[u8]; 7] = [
+use trames_kernel::files::oom::Adjustment;
+
+const FIXED: usize = PROC.len();
+const NAMES: [&[u8]; 9] = [
     b"",
     b"comm",
     b"stat",
@@ -15,21 +18,33 @@ const NAMES: [&[u8]; 7] = [
     b"cgroup",
     b"mountinfo",
     b"mounts",
+    b"oom_score",
+    b"oom_score_adj",
 ];
 const LIMIT: usize = 813;
 const _: () = assert!(NAMES.len() * LIMIT <= WIDTH - FIXED);
-const PATH_BYTES: usize = (b"/proc/4294967295/".len() + b"mountinfo".len()) * NAMES.len();
+const PATH_BYTES: usize = {
+    let mut total = 0;
+    let mut i = 0;
+    while i < NAMES.len() {
+        total += b"/proc/4294967295/".len() + NAMES[i].len();
+        i += 1;
+    }
+    assert!(total <= u8::MAX as usize);
+    total
+};
 const COOKIE: usize = MAX + 2;
 
 struct Row {
     pid: u32,
+    oom: Adjustment,
     paths: [u8; PATH_BYTES],
     offsets: [u8; NAMES.len() + 1],
     live: bool,
     pin: Rc<()>,
 }
 impl Row {
-    fn new(pid: u32) -> Self {
+    fn new(pid: u32, oom: Adjustment) -> Self {
         let base = format!("/proc/{pid}").into_bytes();
         // All paths, even with a ten-digit PID, fit in one row.
         let mut paths = [0; PATH_BYTES];
@@ -48,6 +63,7 @@ impl Row {
         }
         Self {
             pid,
+            oom,
             paths,
             offsets,
             live: true,
@@ -84,13 +100,27 @@ impl Root {
         let rows = &self.3.processes.0;
         rows.len() < LIMIT || rows.iter().any(|r| r.reusable())
     }
-    pub fn proc_birth(&mut self, pid: u32) {
+    fn adjustment(&self, pid: u32) -> Result<&Adjustment, u32> {
+        self.3
+            .processes
+            .0
+            .iter()
+            .find(|r| r.live && r.pid == pid)
+            .map(|r| &r.oom)
+            .ok_or(3)
+    }
+    // Threads select their group row via tgid. Exec keeps the row, fork
+    // copies the score and its privileged floor as one snapshot.
+    pub fn proc_birth(&mut self, pid: u32, parent: Option<u32>) {
+        let oom = parent
+            .map(|p| self.adjustment(p).unwrap().fork())
+            .unwrap_or_default();
         let rows = &mut self.3.processes.0;
         if let Some(row) = rows.iter_mut().find(|row| row.reusable()) {
-            **row = Row::new(pid);
+            **row = Row::new(pid, oom);
         } else {
             assert!(rows.len() < LIMIT);
-            rows.push(Box::new(Row::new(pid)));
+            rows.push(Box::new(Row::new(pid, oom)));
         }
     }
     pub fn proc_reap(&mut self, pid: u32) {
@@ -129,7 +159,11 @@ impl Root {
         let row = &self.3.processes.0[i];
         Node {
             name: row.path(k),
-            mode: if k == 0 { DIR | 0o555 } else { FILE | 0o444 },
+            mode: match NAMES[k] {
+                b"" => DIR | 0o555,
+                b"oom_score_adj" => FILE | 0o644,
+                _ => FILE | 0o444,
+            },
             uid: 0,
             gid: 0,
             time: 0,
@@ -198,6 +232,55 @@ impl Root {
                     (COOKIE + i + 1) as u64,
                 )
             })
+    }
+    // Only stat and access checks need target credentials. A /proc/self
+    // description passed to another process keeps the original target.
+    pub fn task_node(&self, id: usize, opener: Option<u32>) -> Node<'_> {
+        let mut node = self.node(id);
+        if !node.name.ends_with(b"/oom_score_adj") && !node.name.ends_with(b"/oom_score") {
+            return node;
+        }
+        if let Some((pid, _)) = self.proc_target(
+            id,
+            opener.unwrap_or_else(|| crate::schedule::current().tgid),
+        ) {
+            if let Ok(view) = crate::schedule::family::view(pid) {
+                if view.task.dumpable && view.space.is_some() {
+                    node.uid = view.task.uid[1];
+                    node.gid = view.task.gid[1];
+                }
+            }
+        }
+        node
+    }
+    pub fn oom_file(&self, id: usize) -> bool {
+        self.proc_target(id, 0)
+            .is_some_and(|(_, leaf)| matches!(leaf, b"oom_score_adj" | b"oom_score"))
+    }
+    pub fn oom_target(&self, id: usize, owner: u32) -> Option<u32> {
+        let (pid, leaf) = self.proc_target(id, owner)?;
+        (leaf == b"oom_score_adj").then_some(pid)
+    }
+    pub fn oom_write(&self, pid: u32, input: &[u8]) -> Result<usize, u32> {
+        use trames_kernel::credentials::capabilities::SYS_RESOURCE;
+        self.adjustment(pid)?
+            .write(input, crate::process::has_cap(SYS_RESOURCE))
+            .map_err(|e| e.0)
+    }
+    pub(super) fn oom_read(&self, pid: u32, leaf: &[u8]) -> Result<Vec<u8>, u32> {
+        let adj = self.adjustment(pid)?;
+        if leaf == b"oom_score_adj" {
+            return Ok(format!("{}\n", adj.snapshot().0).into_bytes());
+        }
+        let view = crate::schedule::family::view(pid)?;
+        let points = match view.space {
+            Some(space) if pid != 1 => {
+                let (_, pages) = crate::memory::footprint(space);
+                adj.points(pages * 4096, crate::memory::usage().0)
+            }
+            _ => 0,
+        };
+        Ok(format!("{points}\n").into_bytes())
     }
     pub fn mount_table(&self, id: usize) -> bool {
         self.proc_target(id, 0)

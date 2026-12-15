@@ -17,7 +17,7 @@ TREES = ('usr/bin', 'usr/sbin', 'usr/lib/systemd', 'usr/lib/aarch64-linux-gnu',
 # These failures are visible in the degraded boot. Reject new failed jobs,
 # but do not require any existing failure to persist.
 KNOWN_FAILURES = {
-    'dbus.service', 'ldconfig.service', 'systemd-initctl.socket',
+    'ldconfig.service', 'systemd-initctl.socket',
     'systemd-journal-flush.service', 'systemd-journald.service',
     'systemd-logind.service', 'systemd-random-seed.service',
     'systemd-tmpfiles-setup-dev-early.service', 'systemd-tmpfiles-setup-dev.service',
@@ -42,7 +42,7 @@ ExecStart=/bin/dash -e /etc/accept
 StandardOutput=null
 StandardError=null
 ''',
-    'etc/accept': b'''for unit in sysinit.target basic.target multi-user.target graphical.target run-lock.mount tmp.mount
+    'etc/accept': b'''for unit in sysinit.target basic.target multi-user.target graphical.target run-lock.mount tmp.mount dbus.service
 do
     systemctl is-active --quiet "$unit"
 done
@@ -109,7 +109,7 @@ def userspace(roots):
 
 def check_default(output):
     check_teardown(output)
-    for failure in ('Failed to drain libmount events', 'Mount process finished, but there is no mount'):
+    for failure in ('206/OOM_ADJUST', 'Failed to drain libmount events', 'Mount process finished, but there is no mount'):
         if failure in output:
             raise ValueError(failure)
     failed = set(re.findall(r'Job \d+ (\S+)/start finished, result=(?!done\b)', output))
@@ -127,6 +127,12 @@ def check_default(output):
                      r'Job \d+ final\.target/start finished, result=done',
                      r'Job \d+ poweroff\.target/start finished, result=done',
                      r'Shutting down\.', r'All filesystems unmounted\.', r'Powering off\.'))
+    ordered(output, (r'dbus\.service: Got notification message from PID \d+: READY=1',
+                     r'Job \d+ dbus\.service/start finished, result=done',
+                     r'Powering off: unit accept\.service succeeded',
+                     r'dbus\.service: Got notification message from PID \d+: STOPPING=1',
+                     r'dbus\.service: Main process exited, code=exited, status=0/SUCCESS',
+                     r'Job \d+ dbus\.service/stop finished, result=done'))
     for mount in ('tmp', 'run-lock'):
         ordered(output, (rf'{mount}\.mount: Executing: /usr/bin/umount ',
                          rf'Job \d+ {mount}\.mount/stop finished, result=done'))

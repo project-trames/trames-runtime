@@ -17,13 +17,14 @@ def main():
     parser.add_argument('images', nargs='+', type=Path)
     args = parser.parse_args()
     archive = volume(args.root, args.probe)
-    names = ('identity', 'lifetime', 'mounted', 'footprint')
+    names = ('identity', 'lifetime', 'common-score', 'mounted', 'footprint',
+             'adjustment', 'privilege', 'oom-mount', 'zombie-score')
     cases = [(name, ['probe', name], b'', b'', 0) for name in names]
     with tempfile.TemporaryDirectory() as directory:
         folder = Path(directory)
         if args.native:
             # Never mount a filesystem in the host namespace.
-            check(args, folder, archive, cases[:2])
+            check(args, folder, archive, cases[:3])
         for image in args.images:
             print(image, flush=True)
             check(args, folder, archive, cases, image)

@@ -17,7 +17,7 @@ impl Files {
                 out
             }
             Object::Node(id) => {
-                let mut bytes = self.node_stat(*id)?;
+                let mut bytes = self.node_stat(*id, slot.open.control.as_ref().map(|c| c.owner))?;
                 if let Some(ref c) = slot.open.control {
                     bytes[8..16].copy_from_slice(&c.inode.to_le_bytes());
                     if self.root.group_check(*id, c.inode).is_err() {
@@ -40,7 +40,7 @@ impl Files {
         };
         let (bytes, node) = if n == 80 || empty_path(a[1], flags)? {
             if fd == CWD {
-                (self.node_stat(self.cwd)?, Some(self.cwd))
+                (self.node_stat(self.cwd, None)?, Some(self.cwd))
             } else {
                 let slot = self.slot(fd)?;
                 let node = match slot.open.object {
@@ -52,7 +52,7 @@ impl Files {
             }
         } else {
             match self.lookup_leaf(fd, a[1], flags & 0x100 == 0)? {
-                Leaf::Node(id) => (self.node_stat(id)?, Some(id)),
+                Leaf::Node(id) => (self.node_stat(id, None)?, Some(id)),
                 Leaf::Info(info) => (info.stat(), Some(info.dir)),
                 Leaf::Missing(..) => return Err(2),
             }
@@ -81,12 +81,12 @@ impl Files {
         }
         Ok(0)
     }
-    fn node_stat(&self, id: usize) -> Result<[u8; 128], u32> {
+    fn node_stat(&self, id: usize, opener: Option<u32>) -> Result<[u8; 128], u32> {
         let mut bytes = stat(
             self.device(id),
             self.root.number(id),
             self.root.links(id)?,
-            self.root.node(id),
+            self.root.task_node(id, opener),
             self.root.length(id) as u64,
         );
         self.root.stat_times(id, &mut bytes);

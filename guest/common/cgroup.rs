@@ -543,6 +543,9 @@ impl Root {
         if matches!(leaf, b"mounts" | b"mountinfo") {
             return self.mount_list(leaf == b"mountinfo");
         }
+        if matches!(leaf, b"oom_score_adj" | b"oom_score") {
+            return self.oom_read(pid, leaf);
+        }
         if leaf != b"cgroup" {
             return crate::system_info::process_file(pid, leaf);
         }

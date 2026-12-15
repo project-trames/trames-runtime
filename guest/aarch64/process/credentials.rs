@@ -34,7 +34,7 @@ impl Dump {
     fn flag(&mut self) -> &Rc<Cell<bool>> {
         self.0.get_or_insert_with(|| Rc::new(Cell::new(true)))
     }
-    fn get(&self) -> bool {
+    pub(super) fn get(&self) -> bool {
         self.0.as_ref().is_none_or(|d| d.get())
     }
 }

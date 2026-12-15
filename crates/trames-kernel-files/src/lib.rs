@@ -22,6 +22,7 @@ pub mod locks;
 pub mod memfd;
 pub mod mount;
 mod numbers;
+pub mod oom;
 pub mod open;
 pub mod perf;
 pub mod permission;

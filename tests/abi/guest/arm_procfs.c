@@ -116,7 +116,9 @@ static int lifetime(void){
     closefd(dir);closefd(root);closefd(pinned);closefd(inherited);
     return 0;
 }
-static int footprint(void){
+// Keep the measurement loop on one text page so the probe itself
+// cannot fault in another code page between VmRSS samples.
+__attribute__((noinline, aligned(4096))) static int footprint(void){
     check(view(-100,"/proc/self/status"));
     long total=num(find("\nVmSize:\t")),rss=num(find("\nVmRSS:\t"));
     check(total>=rss && rss>0);
@@ -149,12 +151,110 @@ static int mounted(void){
     closefd(fd);closefd(dir);
     return 0;
 }
+#define adj "/proc/self/oom_score_adj"
+#define score "/proc/self/oom_score"
+#define rw(p) call(56,-100,p,2)
+
+// Safe on native Linux too. Only increase this short-lived process's score.
+static int common_score(void){
+    int fd=rw(adj);
+    check(fd>=0 && call(64,fd,"1001",4)==-22);
+    check(call(64,fd,"  +0x3e8\n",9)==9);
+    check(view(-100,adj) && eq(buf,"1000\n"));
+    long child=fork();
+    if(!child){
+        check(view(-100,adj) && eq(buf,"1000\n"));
+        check(view(-100,score) && num(buf)>666);
+        return 0;
+    }
+    check(reap(child));
+    return 0;
+}
+static int adjustment(void){
+    long fd=call(56,-100,adj,2|0x200);
+    int dir=open("/proc/1");
+    check(fd>=0 && dir>=0 && listed(dir,"oom_score_adj"));
+    check(view(dir,"oom_score_adj") && eq(buf,"0\n"));
+    check(view(dir,"oom_score") && eq(buf,"0\n"));
+    check(call(64,fd,"-1001",5)==-22 && call(64,fd,"1001",4)==-22);
+    check(call(64,fd,"3x",2)==-22 && call(64,fd,-1,1)==-14);
+    check(call(64,fd,"2147483648",10)==-34 && view(dir,"oom_score_adj") && eq(buf,"0\n"));
+    check(call(64,fd,"  -0x10\n",8)==8 && view(dir,"oom_score_adj") && eq(buf,"-16\n"));
+    check(call(64,fd,"+010        invalid",19)==12);
+    check(four(67,fd,buf,2,0)==2 && buf[0]=='8' && buf[1]=='\n');
+    check(call(64,fd,"-1000",5)==5);
+    long child=fork();
+    if(!child){
+        check(view(-100,adj) && eq(buf,"-1000\n") && view(-100,score) && eq(buf,"0\n"));
+        int own=rw(adj);
+        check(own>=0 && call(64,own,"500",3)==3);
+        check(view(-100,score) && num(buf)>666);
+        // The inherited /proc/self fd still addresses the parent.
+        check(call(64,fd,"120",3)==3 && view(-100,adj) && eq(buf,"500\n"));
+        const char *args[]={"probe","exec-score",0};
+        call(221,"/bin/probe",args,0);
+        return 200;
+    }
+    check(reap(child) && view(dir,"oom_score_adj") && eq(buf,"120\n"));
+    check(view(-100,score) && eq(buf,"0\n"));
+    return 0;
+}
+static int privilege(void){
+    int fd=rw(adj);
+    check(fd>=0 && call(64,fd,"-50",3)==3);
+    check(!call(146,1000,0,0));
+    check(call(64,fd,"-51",3)==-13 && call(64,fd,"-10",3)==3);
+    check(call(64,fd,"-50",3)==3 && view(-100,adj) && eq(buf,"-50\n"));
+    check(rw(adj)==-13 && !call(167,4,1,0));
+    check(!call(48,-100,adj,2));
+    int own=rw("/proc/1/oom_score_adj");
+    check(own>=0 && call(64,own,"1000",4)==4 && call(64,own,"-51",3)==-13);
+    check(view(-100,adj) && eq(buf,"1000\n"));
+    long child=fork();
+    if(!child){
+        int next=rw(adj);
+        check(next>=0 && call(64,next,"-51",3)==-13 && call(64,next,"-50",3)==3);
+        return 0;
+    }
+    check(reap(child) && view(-100,adj) && eq(buf,"1000\n"));
+    return 0;
+}
+static int oom_mount(void){
+    check(!six(40,"proc","/tmp","proc",1,0,0));
+    check(rw("/tmp/self/oom_score_adj")==-30 && rw("/tmp/1/oom_score_adj")==-30);
+    check(!six(40,0,"/tmp",0,32,0,0));
+    int fd=rw("/tmp/self/oom_score_adj");
+    check(fd>=0 && call(64,fd,"123",3)==3 && view(-100,adj) && eq(buf,"123\n"));
+    check(call(39,"/tmp",0,0)==-16 && !call(39,"/tmp",2,0));
+    check(call(64,fd,"456",3)==3 && view(-100,adj) && eq(buf,"456\n"));
+    return 0;
+}
+static int zombie_score(void){
+    int info[32];
+    long child=fork();
+    if(!child)return 0;
+    check(child>0 && !six(95,1,child,info,4|0x1000000,0,0));
+    char path[32]="/proc/";
+    decimal(path+6,child);
+    int dir=open(path);
+    check(dir>=0 && view(dir,"oom_score") && eq(buf,"0\n"));
+    int fd=call(56,dir,"oom_score_adj",2);
+    check(fd>=0 && readfd(fd) && eq(buf,"0\n") && reap(child));
+    check(call(63,fd,buf,1)==-3 && call(64,fd,"10",2)==-3);
+    return 0;
+}
 int main(int argc,char **argv){
     check(argc==2);
     switch(argv[1][0]){
         case 'i':return identity();
         case 'l':return lifetime();
         case 'f':return footprint();
+        case 'c':return common_score();
+        case 'a':return adjustment();
+        case 'e':check(view(-100,adj) && eq(buf,"500\n"));return 0;
+        case 'p':return privilege();
+        case 'o':return oom_mount();
+        case 'z':return zombie_score();
         case 'm':return mounted();
     }
     return 200;

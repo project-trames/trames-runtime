@@ -9,7 +9,7 @@ use trames_kernel::files::status::{fd_can_read, fd_can_write};
 // an fd surviving controller removal from modifying a replacement.
 pub(super) struct Control {
     pub(super) inode: u64,
-    owner: u32,
+    pub(super) owner: u32,
     pub(super) mount_seen: Option<core::cell::Cell<u64>>,
     image: RefCell<alloc::vec::Vec<u8>>,
 }
@@ -106,6 +106,7 @@ impl Transfer {
         let pos = self.start();
         let setting = root.sysctl(self.id);
         if self.write {
+            let oom = root.oom_target(self.id, control.owner);
             if let Some(setting) = setting {
                 if root.read_only(self.id) {
                     return Step::Ready(Err(30));
@@ -114,7 +115,13 @@ impl Transfer {
                     return Step::Ready(Err(e));
                 }
             }
-            let n = self.buffers.remaining;
+            let mut n = self.buffers.remaining;
+            if oom.is_some() {
+                if root.read_only(self.id) {
+                    return Step::Ready(Err(30));
+                }
+                n = n.min(trames_kernel::files::oom::INPUT_LIMIT);
+            }
             if n > 4096 {
                 return Step::Ready(Err(7));
             }
@@ -127,6 +134,8 @@ impl Transfer {
             }
             let result = if let Some(setting) = setting {
                 setting.write(keys, &buf[..n], pos)
+            } else if let Some(pid) = oom {
+                root.oom_write(pid, &buf[..n])
             } else {
                 root.group_write(self.id, slot, &buf[..n]).map(|_| n)
             };
@@ -142,7 +151,7 @@ impl Transfer {
                 return Step::Ready(Ok(0));
             }
             self.sysctl_reply.get_or_insert_with(|| setting.read(keys));
-        } else if pos == 0 || control.image.borrow().is_empty() {
+        } else if pos == 0 || control.image.borrow().is_empty() || root.oom_file(self.id) {
             match root.control_read(self.id, control.owner) {
                 Ok(data) => *control.image.borrow_mut() = data,
                 Err(e) => return Step::Ready(Err(e)),

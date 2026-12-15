@@ -1,29 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Guest OOM preferences used by procfs and guest cgroup victim selection.
 use crate::*;
-use std::sync::atomic::AtomicU32;
+use trames_kernel_files::oom::Adjustment;
 
 /// Task lifetime and signal-group preference are distinct: an open proc file
 /// must not keep a dead task alive, even while another thread survives.
 #[derive(Default)]
 pub struct OomTask {
-    // Score and the privileged floor form one invariant. Both fit in i16;
-    // update the pair atomically, without a task/global lock or byte barriers.
-    score: Arc<AtomicU32>,
-}
-fn pack(value: i32, minimum: i32) -> u32 {
-    u32::from(value as i16 as u16) | (u32::from(minimum as i16 as u16) << 16)
-}
-fn unpack(pair: u32) -> (i32, i32) {
-    (pair as u16 as i16 as i32, (pair >> 16) as u16 as i16 as i32)
+    score: Arc<Adjustment>,
 }
 impl OomTask {
     pub(super) fn protected(&self) -> bool {
-        unpack(self.score.load(Ordering::Relaxed)).0 == -1000
+        self.score.snapshot().0 == -1000
     }
     pub fn fork(&self) -> Self {
         Self {
-            score: Arc::new(AtomicU32::new(self.score.load(Ordering::Relaxed))),
+            score: Arc::new(self.score.fork()),
         }
     }
     pub fn thread(&self) -> Self {
@@ -32,47 +24,17 @@ impl OomTask {
         }
     }
     pub(super) fn points(&self, resident: usize, capacity: usize) -> u32 {
-        let pages = (capacity / 4096) as i128;
-        let adjustment = i128::from(unpack(self.score.load(Ordering::Relaxed)).0);
-        if pages == 0 || adjustment == -1000 {
-            return 0;
-        }
-        // Guest swap and Linux page-table pages have no backing charge here.
-        let badness = (resident / 4096) as i128 + adjustment * (pages / 1000);
-        ((1000 + badness * 1000 / pages) * 2 / 3) as u32
+        self.score.points(resident, capacity)
     }
     fn read(&self, offset: u64, count: usize) -> Vec<u8> {
-        let value = format!("{}\n", unpack(self.score.load(Ordering::Relaxed)).0).into_bytes();
+        let value = format!("{}\n", self.score.snapshot().0).into_bytes();
         let start = usize::try_from(offset)
             .unwrap_or(usize::MAX)
             .min(value.len());
         value[start..start + count.min(value.len() - start)].to_vec()
     }
     fn write(&self, bytes: &[u8], privileged: bool) -> Result<usize> {
-        // Linux fs/proc/base.c uses PROC_NUMBUF (13), strstrip and kstrtoint(0).
-        let count = bytes.len().min(12);
-        let input = &bytes[..count];
-        let input = input.split(|b| *b == 0).next().unwrap_or_default();
-        let input = std::str::from_utf8(input)
-            .map_err(|_| Errno(22))?
-            .trim_ascii();
-        let value = sysctl::parse_kernel_i32(input)?;
-        if !(-1000..=1000).contains(&value) {
-            return Err(Errno(22));
-        }
-        if privileged {
-            self.score.store(pack(value, value), Ordering::Relaxed);
-        } else {
-            // Retest the floor if another writer changes it before commit.
-            // A stale permission check must not overwrite a newer floor.
-            self.score
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |pair| {
-                    let (_, minimum) = unpack(pair);
-                    (value >= minimum).then(|| pack(value, minimum))
-                })
-                .map_err(|_| Errno(13))?;
-        }
-        Ok(count)
+        self.score.write(bytes, privileged)
     }
 }
 
@@ -159,12 +121,12 @@ mod tests {
                             let result = task.write(values[(i + rank) % 3], false);
                             assert!(result.is_ok() || result == Err(Errno(13)));
                         }
-                        let (score, minimum) = unpack(task.score.load(Ordering::Relaxed));
+                        let (score, minimum) = task.score.snapshot();
                         assert!(score >= minimum);
                         assert!((-1000..=1000).contains(&score));
                         // Fork snapshots the pair, not two racing scalar loads.
                         let child = task.fork();
-                        let (score, minimum) = unpack(child.score.load(Ordering::Relaxed));
+                        let (score, minimum) = child.score.snapshot();
                         assert!(score >= minimum);
                     }
                 });

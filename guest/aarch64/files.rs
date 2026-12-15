@@ -227,7 +227,7 @@ pub fn mount(root: Root, terminal: Option<usize>, inputs: [usize; 2]) {
         mask: 0o022,
         table: descriptors::Tables::new(table),
     };
-    files.root.proc_birth(1);
+    files.root.proc_birth(1, None);
     files.install_image(inputs);
     *FILES.0.borrow_mut() = Some(files);
 }
@@ -263,7 +263,9 @@ pub fn group_admit(fd: Option<u32>) -> Result<usize, u32> {
 pub fn fork(id: usize, task: usize, tid: u32, group: usize) {
     let mut owner = FILES.0.borrow_mut();
     let files = owner.as_mut().unwrap();
-    files.root.proc_birth(tid);
+    files
+        .root
+        .proc_birth(tid, Some(crate::schedule::current().tgid));
     files.root.group_birth(group, task, tid, tid);
     files.table.inherit(task, false);
     files.inactive[id] = Some(Context {
@@ -388,7 +390,7 @@ impl Files {
                 Leaf::Missing(..) => return Err(2),
             }
         };
-        let node = self.root.node(id);
+        let node = self.root.task_node(id, None);
         if mode & 1 != 0 && node.kind() == FILE && self.root.noexec(id) {
             return Err(13);
         }
@@ -409,6 +411,7 @@ impl Files {
             && !matches!(node.kind(), NULL | LINK)
             && !self.root.writable(id)
             && !self.root.domain(id)
+            && self.root.oom_target(id, 0).is_none()
             && !self.root.writable_dir(id)
         {
             return Err(30);
@@ -428,7 +431,8 @@ impl Files {
         }
         let mounted_control = self.root.domain(id)
             || self.root.proc_numeric(id) && self.root.mounted(id).is_some()
-            || self.root.mounted(id).is_some() && self.root.sysctl(id).is_some();
+            || self.root.mounted(id).is_some()
+                && (self.root.sysctl(id).is_some() || self.root.oom_file(id));
         if self.root.ram(id).is_some() || mounted_control {
             open._mount = Some(self.root.mounted(id).unwrap().pin.clone());
         }
@@ -497,7 +501,7 @@ impl Files {
         let mut device = false;
         let mut generated = false;
         if !created {
-            let node = self.root.node(id);
+            let node = self.root.task_node(id, None);
             device = node.kind() == NULL;
             if flags & O_DIRECTORY != 0 && node.kind() != DIR {
                 return Err(20);
@@ -524,8 +528,10 @@ impl Files {
                     return Err(6);
                 }
                 let setting = self.root.sysctl(id);
-                generated = self.root.domain(id) || setting.is_some();
                 let writing = flags & (3 | O_TRUNC) != 0;
+                generated = self.root.domain(id)
+                    || setting.is_some()
+                    || writing && self.root.oom_target(id, 0).is_some();
                 if writing {
                     if node.kind() == DIR {
                         return Err(21);

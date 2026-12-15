@@ -84,6 +84,8 @@ pub(super) const PROC: &[Node] = &[
     entry(b"/proc/self/cgroup", FILE | 0o444, b""),
     entry(b"/proc/self/mountinfo", FILE | 0o444, b""),
     entry(b"/proc/self/mounts", FILE | 0o444, b""),
+    entry(b"/proc/self/oom_score", FILE | 0o444, b""),
+    entry(b"/proc/self/oom_score_adj", FILE | 0o644, b""),
     entry(b"/proc/mounts", super::LINK | 0o777, b"self/mounts"),
     dir(b"/proc/sys"),
     dir(b"/proc/sys/fs"),
@@ -103,7 +105,7 @@ pub(super) const PROC: &[Node] = &[
 ];
 const CGROUP: &[Node] = &[dir(b"/cgroup2")];
 const TMP: &[Node] = &[dir(b"/tmpfs")];
-const _: () = assert!(SYS.len() <= FIXED && DEV.len() <= FIXED && PROC.len() <= FIXED);
+const _: () = assert!(SYS.len() <= FIXED && DEV.len() <= FIXED);
 
 #[derive(Clone, Copy)]
 pub struct Tree {
