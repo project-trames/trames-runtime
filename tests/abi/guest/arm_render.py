@@ -24,6 +24,9 @@ def report(result, reader=False):
     status = fields[b'RESULT'].split()
     print('readback' if reader else 'render', fields[b'RESULT'].decode(),
           'ENOSYS', fields.get(b'ENOSYS', b'').decode(), flush=True)
+    if b'CHILD_FAULT' in fields:
+        pid, signal = fields[b'CHILD_FAULT'].split()
+        raise ValueError(f'Guest child {int(pid)} exited on signal {int(signal)}')
     if (int(status[0], 0) != 0x4d350000 or not 0 < int(status[3]) < 65536
             or fields[b'FAULT'] != b'0 0 0'):
         message = result.stdout if reader else bytes.fromhex(fields[b'OUTPUT'].decode())
