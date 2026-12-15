@@ -37,6 +37,7 @@ impl Actor {
 
 /// The owner type is opaque. Release retired storage outside the caller's
 /// lock; destruction may call an allocator or wake a blocked provider.
+#[derive(Clone)]
 pub struct Revocations<T> {
     actors: Vec<Weak<AtomicU64>>,
     changes: VecDeque<(u64, Range<u64>)>,
@@ -81,6 +82,13 @@ impl<T> Revocations<T> {
     /// withdrawn hardware PTEs. Old owners remain local until this publication;
     /// the Release epoch publishes both the index and the bounded history.
     pub fn publish(&mut self, epoch: &AtomicU64, range: Range<u64>, owners: Vec<T>) -> u64 {
+        self.stage(epoch, range, owners);
+        self.publish_staged(epoch)
+    }
+
+    /// The sole mapping writer can prepare a replacement root off-lock.
+    /// No speculative edit may advance an externally visible epoch.
+    pub fn stage(&mut self, epoch: &AtomicU64, range: Range<u64>, owners: Vec<T>) {
         let next = epoch
             .load(Ordering::Relaxed)
             .checked_add(1)
@@ -93,6 +101,11 @@ impl<T> Revocations<T> {
         if !owners.is_empty() {
             self.retired.push_back((next, owners));
         }
+    }
+
+    /// Commit only after installing the exact journal containing this edit.
+    pub fn publish_staged(&self, epoch: &AtomicU64) -> u64 {
+        let next = self.changes.back().expect("prepared mapping edit").0;
         epoch.store(next, Ordering::Release);
         next
     }
@@ -116,6 +129,10 @@ impl<T> Revocations<T> {
             expected = expected.checked_add(1)?;
         }
         (expected == current.checked_add(1)?).then_some(ranges)
+    }
+
+    pub fn has_retired(&self) -> bool {
+        !self.retired.is_empty()
     }
 
     pub fn reclaim(&mut self) -> Vec<(u64, Vec<T>)> {

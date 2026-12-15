@@ -2,10 +2,12 @@
 //! Concurrent anonymous VMA index; metadata exists only for reached pages.
 use super::*;
 use core::sync::atomic::AtomicBool;
-use parking_lot::RwLock;
-use std::sync::Mutex;
+use trames_shared::{
+    intervals::Index as Table,
+    state::{Catalog, SingleWriter},
+};
 
-type FrameCache = [parking_lot::RwLock<BTreeMap<u64, Arc<Frame>>>; 64];
+type FrameCache = [Catalog<Table<Arc<Frame>>>; 64];
 fn shard(base: u64) -> usize {
     ((base >> 12) ^ (base >> 18)) as usize & 63
 }
@@ -30,8 +32,8 @@ pub(crate) struct Anonymous {
     // Performance-only cold Frame publication generation, not a store counter.
     frame_generation: AtomicU64,
     pending_enabled: core::sync::atomic::AtomicBool,
-    pending_frames: Mutex<Vec<Weak<Frame>>>,
-    chunks: RwLock<BTreeMap<u64, u64>>,
+    pending_frames: Catalog<Table<Weak<Frame>>>,
+    chunks: Catalog<Table<u64>>,
     executable_ranges: usize,
     mmu: mmu::Pool,
     space: u64,
@@ -45,19 +47,19 @@ pub(crate) struct Anonymous {
 /// mapping epochs, independently of hardware TLB retirement.
 #[derive(Default)]
 pub(crate) struct Index {
-    ranges: RwLock<BTreeMap<u64, Arc<Range>>>,
+    ranges: SingleWriter<Table<Arc<Range>>>,
     non_empty: AtomicBool,
-    pub(super) gate: RwLock<()>,
+    pub(super) gate: Arc<mapping::Gate>,
 }
 impl Index {
     pub(crate) fn publish(&self, base: u64, source: &crate::anonymous::Range) {
         let range = Arc::new(Anonymous::freeze_range(source, None));
-        let mut ranges = self.ranges.write();
-        assert!(
-            ranges.insert(base, range).is_none(),
-            "additions never replace a live range"
-        );
-        drop(ranges);
+        self.ranges.edit(|ranges| {
+            assert!(
+                ranges.insert(base, range).is_none(),
+                "additions never replace a live range"
+            );
+        });
         self.non_empty.store(true, Ordering::Release);
     }
     fn range_entry(&self, address: u64) -> Option<(u64, Arc<Range>)> {
@@ -159,7 +161,6 @@ impl Anonymous {
         // Keep cache publication and index replacement in the same custody.
         // A host/native Frame miss holds the read side through its insertion;
         // no late old Frame can appear after the retirement set was collected.
-        let mut ranges = self.live.ranges.write();
         let mut retired: Vec<mapping::Owner> = Vec::new();
         let mut caches = BTreeSet::new();
         let mut old_frames = Vec::new();
@@ -168,10 +169,20 @@ impl Anonymous {
                 continue;
             }
             for shard in range.pages.iter() {
-                let mut frames = shard.write();
-                let addresses: Vec<_> = frames.range(start..end).map(|(&base, _)| base).collect();
-                for base in addresses {
-                    let frame = frames.remove(&base).unwrap();
+                // Destructive admission excludes late insertions. Do not
+                // allocate replacement Guest roots for untouched shards.
+                if !shard.inspect(|frames| frames.range(start..end).next().is_some()) {
+                    continue;
+                }
+                let removed = shard.edit(|frames| {
+                    let addresses: Vec<_> =
+                        frames.range(start..end).map(|(&base, _)| base).collect();
+                    addresses
+                        .into_iter()
+                        .map(|base| frames.remove(&base).unwrap())
+                        .collect::<Vec<_>>()
+                });
+                for frame in removed {
                     if preserve_frames {
                         old_frames.push(frame.clone());
                     }
@@ -211,18 +222,23 @@ impl Anonymous {
                 .find(|(base, range)| *base <= frame.base && frame.base < range.end)
             {
                 let next = Arc::new(frame.with_permissions(range.permissions));
-                range.pages[shard(frame.base)]
-                    .write()
-                    .insert(frame.base, next);
+                drop(
+                    range.pages[shard(frame.base)]
+                        .edit(|pages| pages.insert(frame.base, next.clone())),
+                );
             }
         }
-        for (base, _) in previous {
-            retired.push(ranges.remove(&base).expect("original live range"));
-        }
-        ranges.extend(replacements);
+        self.live.ranges.edit(|ranges| {
+            for (base, _) in previous {
+                retired.push(ranges.remove(&base).expect("original live range"));
+            }
+            for (base, range) in replacements {
+                ranges.insert(base, range);
+            }
+        });
         self.live
             .non_empty
-            .store(!ranges.is_empty(), Ordering::Release);
+            .store(!self.live.ranges.read().is_empty(), Ordering::Release);
         retired
     }
     pub(super) fn frame_generation(&self) -> u64 {
@@ -252,10 +268,13 @@ impl Anonymous {
             // First actual shared cohort, backend switch or mapping generation.
             // The complete set is idle; future publications join this queue.
             self.pending_enabled.store(true, Ordering::Relaxed);
-            self.pending_frames.lock().unwrap().clear();
+            if !self.pending_frames.inspect(Table::is_empty) {
+                drop(self.pending_frames.edit(core::mem::take));
+            }
             self.for_each_cached_frame(&mut prepare);
-        } else {
-            for frame in self.pending_frames.lock().unwrap().drain(..) {
+        } else if !self.pending_frames.inspect(Table::is_empty) {
+            let pending = self.pending_frames.edit(core::mem::take);
+            for (_, frame) in &pending {
                 if let Some(frame) = frame.upgrade() {
                     prepare(&frame);
                 }
@@ -272,12 +291,14 @@ impl Anonymous {
                 return;
             }
             for shard in range.pages.iter() {
-                for frame in shard.read().values() {
+                let frames = shard.inspect(Clone::clone);
+                for (_, frame) in &frames {
                     visit(frame);
                 }
             }
         };
-        for item in self.live.ranges.read().values() {
+        let ranges = self.live.ranges.read().clone();
+        for (_, item) in &ranges {
             range(item);
         }
     }
@@ -317,11 +338,7 @@ impl Anonymous {
                         && Arc::ptr_eq(&old.store, &source.store)
                 })
                 .map(|old| old.pages.clone())
-                .unwrap_or_else(|| {
-                    Arc::new(core::array::from_fn(|_| {
-                        parking_lot::RwLock::new(BTreeMap::new())
-                    }))
-                }),
+                .unwrap_or_else(|| Arc::new(core::array::from_fn(|_| Catalog::default()))),
         }
     }
     pub(super) fn freeze(
@@ -330,20 +347,19 @@ impl Anonymous {
         hardware: bool,
         _mmu: &mmu::Pool,
     ) -> Self {
-        let ranges: BTreeMap<_, _> = memory
-            .anonymous
-            .ranges
-            .iter()
-            .map(|(&base, r)| (base, Arc::new(Self::freeze_range(r, None))))
-            .collect();
-        let executable_ranges = ranges.values().filter(|r| r.permissions.execute).count();
+        let mut ranges = Table::default();
+        let mut executable_ranges = 0;
+        for (&base, r) in &memory.anonymous.ranges {
+            executable_ranges += usize::from(r.page.permissions.execute);
+            ranges.insert(base, Arc::new(Self::freeze_range(r, None)));
+        }
         // A full publication creates a new index; retained earlier Snapshots
         // keep their own mapping generation. Incremental joined refresh below
         // reuses unchanged caches instead.
         memory.anonymous.live = Arc::new(Index {
             non_empty: AtomicBool::new(!ranges.is_empty()),
-            ranges: RwLock::new(ranges),
-            gate: RwLock::new(()),
+            ranges: SingleWriter::new(ranges),
+            gate: Arc::default(),
         });
         Self {
             mmu: _mmu.clone(),
@@ -359,7 +375,7 @@ impl Anonymous {
             frame_generation: AtomicU64::new(0),
             pending_enabled: core::sync::atomic::AtomicBool::new(false),
             pending_frames: Default::default(),
-            chunks: RwLock::new(BTreeMap::new()),
+            chunks: Catalog::default(),
         }
     }
     fn overlapping(&self, start: u64, end: u64) -> Vec<(u64, Arc<Range>)> {
@@ -382,7 +398,7 @@ impl Anonymous {
     ) {
         // Joined mapping refresh invalidates backend admission. Its next full
         // scan supersedes old candidates, including dead Weak control blocks.
-        self.pending_frames.get_mut().unwrap().clear();
+        self.pending_frames = Catalog::default();
         self.prune_against(current, changes);
         #[cfg(feature = "native-code")]
         self.cpu.prune();
@@ -391,15 +407,17 @@ impl Anonymous {
             // owners remain independent; additive entries already in the new
             // index win until the affected windows are reconciled below.
             let old = self.live.ranges.read();
-            let mut next = current.live.ranges.write();
-            for (&base, range) in old.iter() {
-                next.entry(base).or_insert_with(|| range.clone());
-            }
+            current.live.ranges.edit(|next| {
+                for (&base, range) in old.iter() {
+                    if !next.contains_key(&base) {
+                        next.insert(base, range.clone());
+                    }
+                }
+            });
             current
                 .live
                 .non_empty
-                .store(!next.is_empty(), Ordering::Release);
-            drop(next);
+                .store(!current.live.ranges.read().is_empty(), Ordering::Release);
             drop(old);
             self.live = current.live.clone();
         }
@@ -449,22 +467,23 @@ impl Anonymous {
                     )
                 })
                 .collect();
-            let mut ranges = self.live.ranges.write();
-            let keys: Vec<_> = ranges
-                .range(window.clone())
-                .map(|(&base, _)| base)
-                .collect();
-            for base in keys {
-                self.executable_ranges -=
-                    usize::from(ranges.remove(&base).unwrap().permissions.execute);
-            }
-            for (base, r) in replacements {
-                self.executable_ranges += usize::from(r.permissions.execute);
-                ranges.insert(base, r);
-            }
+            self.live.ranges.edit(|ranges| {
+                let keys: Vec<_> = ranges
+                    .range(window.clone())
+                    .map(|(&base, _)| base)
+                    .collect();
+                for base in keys {
+                    self.executable_ranges -=
+                        usize::from(ranges.remove(&base).unwrap().permissions.execute);
+                }
+                for (base, r) in replacements {
+                    self.executable_ranges += usize::from(r.permissions.execute);
+                    ranges.insert(base, r);
+                }
+            });
             self.live
                 .non_empty
-                .store(!ranges.is_empty(), Ordering::Release);
+                .store(!self.live.ranges.read().is_empty(), Ordering::Release);
         }
     }
     pub(super) fn hardware_block_range(
@@ -500,33 +519,50 @@ impl Anonymous {
         }
         let result = r.store.export_range(base, len, allocate)?;
         if result.is_some() {
-            self.chunks
-                .write()
-                .entry(base / crate::HARDWARE_MAPPING_CHUNK_SIZE)
-                .or_insert_with(new_backing_identity);
+            self.ensure_chunk(base);
         }
         Ok(result)
     }
+    fn ensure_chunk(&self, base: u64) {
+        let key = base / crate::HARDWARE_MAPPING_CHUNK_SIZE;
+        if self.chunks.inspect(|chunks| chunks.contains_key(&key)) {
+            return;
+        }
+        let version = new_backing_identity();
+        self.chunks.edit(|chunks| {
+            if !chunks.contains_key(&key) {
+                chunks.insert(key, version);
+            }
+        });
+    }
     pub(super) fn chunk_version(&self, chunk: u64) -> Option<u64> {
-        self.chunks.read().get(&chunk).copied()
+        self.chunks.inspect(|chunks| chunks.get(&chunk).copied())
     }
     pub(super) fn note_changes(&self, ranges: &[core::ops::Range<u64>], generation: u64) {
-        let mut chunks = self.chunks.write();
-        for range in ranges {
-            let first = range.start / crate::HARDWARE_MAPPING_CHUNK_SIZE;
-            let last = (range.end - 1) / crate::HARDWARE_MAPPING_CHUNK_SIZE;
-            let keys: Vec<_> = chunks.range(first..=last).map(|(&key, _)| key).collect();
-            for key in keys {
-                if self.overlaps(
-                    key * crate::HARDWARE_MAPPING_CHUNK_SIZE,
-                    (key + 1) * crate::HARDWARE_MAPPING_CHUNK_SIZE,
-                ) {
-                    *chunks.get_mut(&key).unwrap() = generation;
-                } else {
-                    chunks.remove(&key);
+        if self.chunks.inspect(Table::is_empty) {
+            return;
+        }
+        let live = self.live.ranges.read().clone();
+        self.chunks.edit(|chunks| {
+            for range in ranges {
+                let first = range.start / crate::HARDWARE_MAPPING_CHUNK_SIZE;
+                let last = (range.end - 1) / crate::HARDWARE_MAPPING_CHUNK_SIZE;
+                let keys: Vec<_> = chunks.range(first..=last).map(|(&key, _)| key).collect();
+                for key in keys {
+                    let start = key * crate::HARDWARE_MAPPING_CHUNK_SIZE;
+                    let end = start + crate::HARDWARE_MAPPING_CHUNK_SIZE;
+                    if live
+                        .range(..end)
+                        .next_back()
+                        .is_some_and(|(_, r)| r.end > start)
+                    {
+                        chunks.insert(key, generation);
+                    } else {
+                        chunks.remove(&key);
+                    }
                 }
             }
-        }
+        });
     }
     // The current Snapshot is unique before removing Frames. Cold/full rebuilds
     // create fresh frame caches, so other View generations never hold these
@@ -546,7 +582,7 @@ impl Anonymous {
                 crate::anonymous::note_prune_scope();
                 let mut released = Vec::new();
                 for shard in range.pages.iter() {
-                    let mut pages = shard.write();
+                    let pages = shard.inspect(Clone::clone);
                     let retired: Vec<_> = pages
                         .range(change.clone())
                         .filter_map(|(&base, frame)| {
@@ -560,8 +596,14 @@ impl Anonymous {
                             .then_some(base)
                         })
                         .collect();
-                    for base in retired {
-                        released.push((base, pages.remove(&base).unwrap()));
+                    drop(pages);
+                    if !retired.is_empty() {
+                        released.extend(shard.edit(|pages| {
+                            retired
+                                .iter()
+                                .map(|base| (*base, pages.remove(base).unwrap()))
+                                .collect::<Vec<_>>()
+                        }));
                     }
                 }
                 // Keep native reclamation contiguous across the 64 cache shards.
@@ -636,18 +678,15 @@ impl Anonymous {
         if !resident.charge.resident() || resident.bytes.retained_hardware().is_none() {
             return None;
         }
-        let ranges = self.live.ranges.read();
-        let (_, current) = ranges
-            .range(..=address)
-            .next_back()
-            .filter(|(_, r)| address < r.end)?;
+        let _scope = self.live.gate.enter()?;
+        let current = self.range(address)?;
         if !Arc::ptr_eq(&range.store, &current.store)
             || range.permissions != current.permissions
             || range.code_revision != current.code_revision
         {
             return None;
         }
-        self.get_in(current, address, None).ok().flatten()
+        self.get_in(&current, address, None).ok().flatten()
     }
     /// Visit one direction with one range lookup per contiguous anonymous span.
     /// The retained frame cache releases its shard lock before calling the visitor.
@@ -693,7 +732,7 @@ impl Anonymous {
         Self::cached_in(&range, address)
     }
     fn cached_in(r: &Range, address: u64) -> Option<Arc<Frame>> {
-        r.pages[shard(address)].read().get(&address).cloned()
+        r.pages[shard(address)].inspect(|pages| pages.get(&address).cloned())
     }
     pub(super) fn get(
         &self,
@@ -711,15 +750,17 @@ impl Anonymous {
         access: Option<Access>,
     ) -> Result<Option<Arc<Frame>>, MemoryError> {
         let base = address & !(PAGE_SIZE - 1);
-        let ranges = self.live.ranges.read();
-        let Some((_, r)) = ranges
-            .range(..=base)
-            .next_back()
-            .filter(|(_, r)| base < r.end)
-        else {
+        let _scope = self
+            .live
+            .gate
+            .enter()
+            .ok_or_else(|| PageWait::resource(self.live.gate.clone()).fault(address))?;
+        // Retain the stable range under admission, but release the index
+        // read guard before a cold provider, allocation or callback.
+        let Some(range) = self.range(base) else {
             return Ok(None);
         };
-        self.get_in(r, address, access)
+        self.get_in(&range, address, access)
     }
     fn get_in(
         &self,
@@ -736,97 +777,98 @@ impl Anonymous {
         if let Some(mapping) = r.provider {
             return Err(self.report.demand(address, mapping));
         }
-        let shard = shard(base);
-        if let Some(frame) = r.pages[shard].read().get(&base) {
-            return Ok(Some(frame.clone()));
+        let pages = &r.pages[shard(base)];
+        if let Some(frame) = pages.inspect(|pages| pages.get(&base).cloned()) {
+            return Ok(Some(frame));
         }
-        let mut pages = r.pages[shard].write();
-        let frame = pages.entry(base).or_insert_with(|| {
-            // Existing metadata miss/publication only. No ordinary load/store
-            // increments this and it is not a byte-change observation token.
-            if !self.hardware && crate::acceleration::fast_paths() {
-                self.frame_generation.fetch_add(1, Ordering::Relaxed);
-            }
-            if self.hardware {
-                self.chunks
-                    .write()
-                    .entry(base / crate::HARDWARE_MAPPING_CHUNK_SIZE)
-                    .or_insert_with(new_backing_identity);
-            }
-            let resident = r.store.get_with_slot(base, || {
-                let windows = crate::acceleration::fast_paths() || {
-                    #[cfg(feature = "native-code")]
-                    {
-                        self.cpu.available()
-                    }
-                    #[cfg(not(feature = "native-code"))]
-                    {
-                        false
-                    }
-                };
-                // Physical 4KiB slots do not require 4KiB CPU protection.
-                // Pool budget/allocation failure retains the existing heap fallback.
-                (!self.hardware && windows && !r.permissions.execute)
-                    .then(|| self.mmu.slot(self.space, base))
-                    .flatten()
-            });
-            // This store is private to the VM: fork adopts reached pages and
-            // gives unreached child ranges a new store. Existing coordinator
-            // wrappers/pins retain another Arc and stay guarded. Registering a
-            // later pin materializes this address into the root frame table.
-            let private =
-                Arc::strong_count(&resident.bytes) == 1 && resident.bytes.owns_private_storage();
-            let storage = resident.bytes.clone();
-            let bytes = Arc::new(ConcurrentPage::shared(storage, self.code_epoch.clone()));
-            bytes
-                .executable
-                .store(r.permissions.execute, Ordering::Relaxed);
-            let frame = Arc::new(Frame {
+        if self.hardware {
+            self.ensure_chunk(base);
+        }
+        let resident = r.store.get_with_slot(base, || {
+            let windows = crate::acceleration::fast_paths() || {
                 #[cfg(feature = "native-code")]
-                lazy_cpu: trames_shared::Published::new(),
-                write_error: None,
-                base,
-                root_frame: usize::MAX,
-                permissions: r.permissions,
-                code_revision: r.code_revision,
-                data_revision: AtomicU64::new(0),
-                backing_version: AtomicU64::new(0),
-                backing_domain: None,
-                native_retryable: core::sync::atomic::AtomicBool::new(r.permissions.write),
-                native_one_shot: core::sync::atomic::AtomicBool::new(true),
-                native_live_private: core::sync::atomic::AtomicBool::new(false),
-                proc_anonymous: core::sync::atomic::AtomicBool::new(true),
-                error: None,
-                bytes,
-                charge: resident.charge.clone(),
-                direct: true,
-                hardware_shared_export: true,
-                hardware_track_writes: false,
-                hardware_writer_versions: false,
-                hardware_write_epoch: None,
-                backed: false,
-                has_backing: false,
-                dynamic_code: r.permissions.execute && r.permissions.write,
-                private_access: if private {
-                    PrivateMode::Exclusive as u8
-                        | if !r.mutable_cohort {
-                            PrivateMode::ReadOnly as u8
-                        } else {
-                            0
-                        }
-                } else {
-                    0
-                },
-            });
-            if self.pending_enabled.load(Ordering::Relaxed) {
-                self.pending_frames
-                    .lock()
-                    .unwrap()
-                    .push(Arc::downgrade(&frame));
-            }
-            frame
+                {
+                    self.cpu.available()
+                }
+                #[cfg(not(feature = "native-code"))]
+                {
+                    false
+                }
+            };
+            // Physical 4KiB slots do not require 4KiB CPU protection.
+            // Pool budget/allocation failure retains the existing heap fallback.
+            (!self.hardware && windows && !r.permissions.execute)
+                .then(|| self.mmu.slot(self.space, base))
+                .flatten()
         });
-        Ok(Some(frame.clone()))
+        // This store is private to the VM: fork adopts reached pages and
+        // gives unreached child ranges a new store. Existing coordinator
+        // wrappers/pins retain another Arc and stay guarded. Registering a
+        // later pin materializes this address into the root frame table.
+        let private =
+            Arc::strong_count(&resident.bytes) == 1 && resident.bytes.owns_private_storage();
+        let storage = resident.bytes.clone();
+        let bytes = Arc::new(ConcurrentPage::shared(storage, self.code_epoch.clone()));
+        bytes
+            .executable
+            .store(r.permissions.execute, Ordering::Relaxed);
+        let frame = Arc::new(Frame {
+            #[cfg(feature = "native-code")]
+            lazy_cpu: trames_shared::Published::new(),
+            write_error: None,
+            base,
+            root_frame: usize::MAX,
+            permissions: r.permissions,
+            code_revision: r.code_revision,
+            data_revision: AtomicU64::new(0),
+            backing_version: AtomicU64::new(0),
+            backing_domain: None,
+            native_retryable: core::sync::atomic::AtomicBool::new(r.permissions.write),
+            native_one_shot: core::sync::atomic::AtomicBool::new(true),
+            native_live_private: core::sync::atomic::AtomicBool::new(false),
+            proc_anonymous: core::sync::atomic::AtomicBool::new(true),
+            error: None,
+            bytes,
+            charge: resident.charge.clone(),
+            direct: true,
+            hardware_shared_export: true,
+            hardware_track_writes: false,
+            hardware_writer_versions: false,
+            hardware_write_epoch: None,
+            backed: false,
+            has_backing: false,
+            dynamic_code: r.permissions.execute && r.permissions.write,
+            private_access: if private {
+                PrivateMode::Exclusive as u8
+                    | if !r.mutable_cohort {
+                        PrivateMode::ReadOnly as u8
+                    } else {
+                        0
+                    }
+            } else {
+                0
+            },
+        });
+        if let Some(winner) = pages.edit(|pages| {
+            if let Some(winner) = pages.get(&base) {
+                return Some(winner.clone());
+            }
+            pages.insert(base, frame.clone());
+            None
+        }) {
+            return Ok(Some(winner));
+        }
+        // Only the installing worker records a candidate. Backend admission
+        // requires all workers to be idle, including this publisher.
+        if !self.hardware && crate::acceleration::fast_paths() {
+            self.frame_generation.fetch_add(1, Ordering::Relaxed);
+        }
+        if self.pending_enabled.load(Ordering::Relaxed) {
+            self.pending_frames.edit(|pending| {
+                pending.insert(pending.len() as u64, Arc::downgrade(&frame));
+            });
+        }
+        Ok(Some(frame))
     }
 }
 impl Snapshot {
@@ -856,6 +898,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn simultaneous_frame_misses_enqueue_only_the_published_owner() {
+        let mut memory = Memory::default();
+        let base = 0x1000000;
+        memory.map(base, 512 * PAGE_SIZE, Permissions::RW).unwrap();
+        let view = memory.parallel_view(&mut Default::default()).unwrap();
+        let anonymous = &view.snapshot.anonymous;
+        // SAFETY: no worker has entered this snapshot yet.
+        assert_eq!(
+            unsafe { anonymous.prepare_backend::<true>(true, &mut |_| {}) },
+            0
+        );
+        let start = std::sync::Barrier::new(12);
+        let frames: Vec<_> = std::thread::scope(|scope| {
+            let joins: Vec<_> = (0..12)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        anonymous.get(base, Access::Read).unwrap().unwrap()
+                    })
+                })
+                .collect();
+            joins.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(frames.iter().all(|f| Arc::ptr_eq(f, &frames[0])));
+        drop(frames);
+        assert_eq!(anonymous.pending_frames.inspect(Table::len), 1);
+        // SAFETY: all publishers have joined and released their frames.
+        assert_eq!(
+            unsafe { anonymous.prepare_backend::<true>(false, &mut |_| {}) },
+            1
+        );
+        assert!(anonymous.pending_frames.inspect(Table::is_empty));
+    }
+
+    #[test]
     fn admission_visits_only_new_frames_after_the_first_shared_scan() {
         let base = 0x1000000;
         let mut memory = Memory::default();
@@ -868,7 +945,7 @@ mod tests {
         let snapshot = a.snapshot.clone();
         let anonymous = &snapshot.anonymous;
         assert!(!anonymous.pending_enabled.load(Ordering::Relaxed));
-        assert!(anonymous.pending_frames.lock().unwrap().is_empty());
+        assert!(anonymous.pending_frames.inspect(Table::is_empty));
         assert_eq!(
             unsafe { anonymous.prepare_backend::<true>(true, &mut |_| {}) },
             3
@@ -905,7 +982,7 @@ mod tests {
                 .prepare_backend::<true>(true, &mut |_| {});
         }
         a.write_array(base + PAGE_SIZE, [2]).unwrap();
-        assert_eq!(a.snapshot.anonymous.pending_frames.lock().unwrap().len(), 1);
+        assert_eq!(a.snapshot.anonymous.pending_frames.inspect(Table::len), 1);
         drop(a);
         drop(b);
         memory.commit_parallel().unwrap();
@@ -916,9 +993,7 @@ mod tests {
                 .snapshot
                 .anonymous
                 .pending_frames
-                .lock()
-                .unwrap()
-                .is_empty());
+                .inspect(Table::is_empty));
         }
     }
     #[test]
@@ -937,7 +1012,7 @@ mod tests {
         let view = memory.parallel_view(&mut registry).unwrap();
         let anonymous = &view.snapshot.anonymous;
         let index = anonymous.live.ranges.read();
-        let ranges: Vec<_> = index.values().collect();
+        let ranges: Vec<_> = index.iter().map(|(_, range)| range).collect();
         assert_eq!(ranges.len(), 2);
         assert!(Arc::ptr_eq(&ranges[0].pages, &ranges[1].pages));
         let mut visited = Vec::new();

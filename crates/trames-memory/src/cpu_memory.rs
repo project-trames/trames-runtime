@@ -202,7 +202,7 @@ pub trait CpuMemory {
     }
     /// End CPU write grants before calling. The callback discards affected
     /// dormant loans (None means all) before the provider acknowledges/reclaims.
-    /// Its mapping read gate keeps publication stable throughout this operation.
+    /// Acknowledge only the generation actually passed to the invalidator.
     fn refresh_interpreter_mappings(
         &mut self,
         _previous: u64,
@@ -210,7 +210,13 @@ pub trait CpuMemory {
     ) -> u64 {
         0
     }
-    /// Finish a live mapping syscall after ending this CPU's old access scope.
+    /// After an accepted mapping edit, park until all older users have
+    /// retired. Resume with refresh_mappings, without repeating the edit.
+    #[must_use]
+    fn request_mapping_completion(&mut self) -> Option<alloc::sync::Arc<crate::PageWait>> {
+        None
+    }
+    #[cfg(not(target_os = "none"))]
     fn finish_mapping_edit(&mut self) {}
     /// Automatic guest VA placement bound, used at cold ABI boundaries such as
     /// signal return. Custom providers retain the full architectural layout.

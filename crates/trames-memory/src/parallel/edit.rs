@@ -5,11 +5,26 @@ use super::*;
 impl View {
     /// Covers cold metadata lookup and PTE installation. End the closure
     /// before waiting for any TLB acknowledgement.
+    #[cfg(not(target_os = "none"))]
     pub fn with_mapping_read<R>(&mut self, run: impl FnOnce(&Self) -> R) -> R {
         let snapshot = self.snapshot.clone();
         let _guard = snapshot.anonymous.index().gate.read();
         self.refresh_mappings();
         run(self)
+    }
+    /// On contention no installer has run. Suspend at the caller and retry
+    /// the entire installation once the original domain is readable.
+    pub fn try_with_mapping_read<R>(
+        &mut self,
+        run: impl FnOnce(&Self) -> R,
+    ) -> Result<R, Arc<PageWait>> {
+        let snapshot = self.snapshot.clone();
+        let gate = &snapshot.anonymous.index().gate;
+        let Some(_guard) = gate.try_read() else {
+            return Err(PageWait::resource(gate.clone()));
+        };
+        self.refresh_mappings();
+        Ok(run(self))
     }
 }
 
@@ -35,7 +50,7 @@ impl Memory {
         let cache = self.parallel_cache.as_ref()?;
         if (!snapshot.hardware && !state.software_mappings())
             || !Arc::ptr_eq(snapshot.anonymous.index(), &self.anonymous.live)
-            || !snapshot.mapping.covers(&self.parallel_users)
+            || !snapshot.mapping.covers(&self.parallel_users.count)
             || self.userfaults.is_some()
             || self.mapping_cleanup_pending()
             || !self.parallel_mappings.is_empty()
@@ -71,7 +86,7 @@ impl Memory {
         }
 
         let index = self.anonymous.live.clone();
-        let writer = index.gate.write();
+        let writer = index.gate.write()?;
         // Reuse the complete original VMA validation and mutation, including
         // split budgets, proc layout, origins and Linux errno. Its normal
         // retire_sparse detaches the publication for joined edits. This scope

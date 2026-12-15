@@ -136,6 +136,10 @@ impl<M: CpuMemory> CpuMemory for X86_64UserMemory<'_, M> {
         self.memory
             .refresh_interpreter_mappings(previous, invalidate)
     }
+    fn request_mapping_completion(&mut self) -> Option<alloc::sync::Arc<crate::PageWait>> {
+        self.memory.request_mapping_completion()
+    }
+    #[cfg(not(target_os = "none"))]
     fn finish_mapping_edit(&mut self) {
         self.memory.finish_mapping_edit();
     }

@@ -659,14 +659,18 @@ impl CpuMemory for View {
         previous: u64,
         invalidate: impl FnOnce(Option<&[core::ops::Range<u64>]>),
     ) -> u64 {
-        let snapshot = self.snapshot.clone();
-        let _reader = snapshot.anonymous.index().gate.read();
-        let epoch = snapshot.tlb_epoch.load(Ordering::Acquire);
-        let changes = snapshot.mapping.since(previous, epoch);
+        // Never acknowledge an edit that arrived during invalidation. A
+        // newer publication retains its owners until the next CPU boundary.
+        let epoch = self.mapping_epoch_for_entry();
+        let changes = self.snapshot.mapping.since(previous, epoch);
         invalidate(changes.as_deref());
-        self.refresh_mappings();
+        self.refresh_to(epoch);
         epoch
     }
+    fn request_mapping_completion(&mut self) -> Option<alloc::sync::Arc<crate::PageWait>> {
+        View::request_mapping_completion(self)
+    }
+    #[cfg(not(target_os = "none"))]
     fn finish_mapping_edit(&mut self) {
         View::finish_mapping_edit(self);
     }

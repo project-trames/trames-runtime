@@ -7,8 +7,12 @@
 
 extern crate alloc;
 
+#[path = "../../../../crates/trames-memory/src/parallel/mapping/admission.rs"]
+mod admission;
 mod arena;
 mod bytes;
+#[path = "../../../../crates/trames-memory/src/parallel/mapping/domain.rs"]
+mod domain;
 mod locals;
 #[path = "../../../../crates/trames-memory/src/userfault/pending.rs"]
 mod pending;
@@ -94,6 +98,7 @@ impl Wake for WakeCount {
 }
 #[no_mangle]
 pub extern "C" fn kernel_probe() -> u32 {
+    arena::isolated(mapping_completion);
     arena::isolated(pending_faults);
     arena::isolated(page_publication);
     arena::isolated(retained_layout);
@@ -2555,6 +2560,60 @@ fn hash_tables() -> Result<(), u32> {
         return Err(248);
     }
     Ok(())
+}
+
+fn mapping_completion() {
+    use core::sync::atomic::AtomicU64;
+    use trames_shared::{IoSignal, IoWake, ResourceWait};
+    struct Task;
+    impl IoWake for Task {
+        fn wake_io(&self, _: &Arc<IoSignal>) {
+            assert!(!PREEMPT.disabled());
+        }
+    }
+    let task: Arc<dyn IoWake> = Arc::new(Task);
+    let signal = IoSignal::new(42, Arc::downgrade(&task));
+    let gate = admission::Gate::default();
+    let read = gate.enter().unwrap();
+    let nested = gate.try_read().unwrap();
+    assert!(gate.write().is_none());
+    drop((nested, read));
+    let writer = gate.write().unwrap();
+    let listener = gate.subscribe(&signal);
+    assert!(!gate.ready());
+    assert!(gate.enter().is_none());
+    drop(writer);
+    assert!(signal.ready() && gate.ready());
+    drop(listener);
+    signal.reset();
+
+    let mapping = domain::Publication::default();
+    let epoch = AtomicU64::new(0);
+    let reader = mapping.register(&epoch);
+    let idle = mapping.register(&epoch);
+    assert!(mapping.covers(&AtomicUsize::new(2)));
+    idle.park();
+    let owner = Arc::new(5u64);
+    let weak = Arc::downgrade(&owner);
+    let target = mapping.publish(&epoch, 4096..8192, alloc::vec![owner]);
+    assert_eq!(mapping.since(0, target).unwrap()[0], 4096..8192);
+    let wait = mapping.completion(target).unwrap();
+    let subscription = wait.subscribe(&signal);
+    mapping.reclaim();
+    assert!(!wait.ready() && weak.upgrade().is_some());
+    signal.reset();
+    reader.acknowledge(target);
+    mapping.reclaim();
+    assert!(signal.ready() && wait.ready() && weak.upgrade().is_none());
+    drop(subscription);
+    mapping.activate(&idle, &epoch);
+    assert_eq!(idle.epoch(), target);
+    let next = mapping.publish(&epoch, 8192..12288, Vec::new());
+    let pending = mapping.completion(next).unwrap();
+    mapping.unregister(&reader);
+    assert!(!pending.ready());
+    mapping.unregister(&idle);
+    assert!(pending.ready());
 }
 
 fn pending_faults() {

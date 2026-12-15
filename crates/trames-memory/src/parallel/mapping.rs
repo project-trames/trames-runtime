@@ -1,57 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Mapping publication and software capability retirement, shared by backends.
 use super::*;
-use core::{any::Any, ops::Range};
-use parking_lot::{Condvar, Mutex};
-pub(super) use trames_execution::memory::revocation::Actor;
-use trames_execution::memory::revocation::Revocations;
-pub(super) type Owner = Arc<dyn Any + Send + Sync>;
-
-#[derive(Default)]
-pub(super) struct Publication(Mutex<Revocations<Owner>>, Condvar);
-
-impl Publication {
-    fn activate(&self, actor: &Actor, epoch: &AtomicU64) {
-        if actor.parked() {
-            self.0.lock().activate(actor, epoch);
-        }
-    }
-    pub(super) fn covers(&self, users: &Users) -> bool {
-        // Read the all-generation count inside membership custody. Registration
-        // increments it before insertion; Drop removes membership before its
-        // decrement. A transient clone/drop therefore only causes a decline.
-        let journal = self.0.lock();
-        journal.members() == users.count.load(Ordering::Acquire)
-    }
-    pub(super) fn unregister(&self, actor: &Actor) {
-        let mut journal = self.0.lock();
-        journal.unregister(actor);
-        let released = journal.reclaim();
-        drop(journal);
-        self.1.notify_all();
-        drop(released);
-    }
-    pub(super) fn register(&self, epoch: &AtomicU64) -> Actor {
-        self.0.lock().register(epoch)
-    }
-    pub(super) fn publish(&self, epoch: &AtomicU64, range: Range<u64>, owners: Vec<Owner>) -> u64 {
-        self.0.lock().publish(epoch, range, owners)
-    }
-    pub(super) fn since(&self, previous: u64, current: u64) -> Option<Vec<Range<u64>>> {
-        self.0.lock().since(previous, current)
-    }
-    pub(super) fn reclaim(&self) {
-        let released = self.0.lock().reclaim();
-        self.1.notify_all();
-        drop(released);
-    }
-    fn wait(&self, target: u64) {
-        let mut journal = self.0.lock();
-        while journal.pending(target) {
-            self.1.wait(&mut journal);
-        }
-    }
-}
+use core::ops::Range;
+mod admission;
+mod domain;
+pub(super) use admission::Gate;
+pub(super) use domain::{Actor, Owner, Publication};
 
 /// Software engines share the publication protocol, not hardware page tables.
 /// They must poll and revoke their CPU loans before acknowledging an epoch.
@@ -105,17 +59,35 @@ impl View {
             .as_ref()
             .is_some_and(|state| state.software_mappings())
     }
-    pub fn finish_mapping_edit(&mut self) {
+    fn park_mapping_issuer(&mut self) -> Option<u64> {
         if !self.software_mapping_edits() {
-            return;
+            return None;
         }
         self.refresh_mappings();
         let target = self.cached_tlb_epoch;
-        // Do not make two simultaneous mapping issuers wait for one another's
-        // ended native scopes. Existing parked rows remain inert until entry.
+        // Two issuers must not wait on each other's completed access scopes.
         self.park_mappings();
-        self.snapshot.mapping.wait(target);
+        Some(target)
+    }
+
+    /// The operation has already committed. Subscribe before checking ready,
+    /// then refresh this View on re-entry. Never repeat the mapping syscall.
+    #[must_use]
+    pub fn request_mapping_completion(&mut self) -> Option<Arc<PageWait>> {
+        let target = self.park_mapping_issuer()?;
+        if let Some(wait) = self.snapshot.mapping.completion(target) {
+            return Some(PageWait::resource(wait));
+        }
         self.refresh_mappings();
+        None
+    }
+
+    #[cfg(not(target_os = "none"))]
+    pub fn finish_mapping_edit(&mut self) {
+        if let Some(target) = self.park_mapping_issuer() {
+            self.snapshot.mapping.wait(target);
+            self.refresh_mappings();
+        }
     }
     /// End an idle worker's native/CPU borrow scope. Dormant software rows pin
     /// their exact Frames, so this actor cannot retain the entire retirement
@@ -143,10 +115,16 @@ impl View {
     /// The mutable borrow excludes outstanding safe Frame borrows. Unsafe CPU
     /// capabilities must observe the new interpreter_scope before reuse.
     pub fn refresh_mappings(&mut self) {
+        let epoch = self.mapping_epoch_for_entry();
+        self.refresh_to(epoch);
+    }
+    pub(super) fn mapping_epoch_for_entry(&self) -> u64 {
         self.snapshot
             .mapping
             .activate(&self.mapping_actor, &self.snapshot.tlb_epoch);
-        let epoch = self.snapshot.tlb_epoch.load(Ordering::Acquire);
+        self.snapshot.tlb_epoch.load(Ordering::Acquire)
+    }
+    pub(super) fn refresh_to(&mut self, epoch: u64) {
         if epoch == self.cached_tlb_epoch {
             self.scoped_frames.get_mut().clear();
             return;
@@ -189,6 +167,86 @@ impl View {
 mod tests {
     use super::*;
 
+    #[test]
+    fn software_completion_resumes_after_park_or_drop_without_reissuing_the_edit() {
+        use trames_shared::{IoSignal, IoWake};
+        struct Listener;
+        impl IoWake for Listener {
+            fn wake_io(&self, _: &Arc<IoSignal>) {}
+        }
+        for release in [false, true] {
+            let base = 0x1000_0000;
+            let mut memory = Memory::default();
+            memory.map(base, 2 * 1024 * 1024, Permissions::RW).unwrap();
+            memory.prepare_interpreter_mappings().unwrap();
+            let mut issuer = memory.parallel_view(&mut Registry::default()).unwrap();
+            let mut peer = issuer.clone();
+            peer.read_array::<8>(base).unwrap();
+            memory
+                .edit_anonymous_live(base, PAGE_SIZE, AnonymousEdit::Unmap)
+                .unwrap()
+                .unwrap();
+            let wait = CpuMemory::request_mapping_completion(&mut issuer).unwrap();
+            assert!(issuer.mapping_actor.parked());
+            let listener: Arc<dyn IoWake> = Arc::new(Listener);
+            let signal = IoSignal::new(1, Arc::downgrade(&listener));
+            let _subscriptions = wait.subscribe(&signal);
+            assert!(!wait.ready());
+            if release {
+                drop(peer);
+            } else {
+                peer.park_mappings();
+            }
+            assert!(signal.ready() && wait.ready());
+            issuer.refresh_mappings();
+            assert!(!issuer.mapping_actor.parked());
+            assert_eq!(
+                issuer.read_array::<8>(base),
+                Err(MemoryError::Unmapped(base))
+            );
+            assert!(issuer.request_mapping_completion().is_none());
+        }
+    }
+
+    #[test]
+    fn invalidation_does_not_acknowledge_a_newer_generation() {
+        let mut memory = Memory::default();
+        let mut view = memory.parallel_view(&mut Registry::default()).unwrap();
+        let snapshot = view.snapshot.clone();
+        let previous = view.cached_tlb_epoch;
+        let first = snapshot.mapping.publish(&snapshot.tlb_epoch, 1..2, vec![]);
+        let owner = Arc::new(32u64);
+        let weak = Arc::downgrade(&owner);
+        let acknowledged = view.refresh_interpreter_mappings(previous, |ranges| {
+            assert_eq!(ranges.unwrap(), core::slice::from_ref(&(1..2)));
+            snapshot
+                .mapping
+                .publish(&snapshot.tlb_epoch, 2..3, vec![owner]);
+        });
+        assert_eq!(acknowledged, first);
+        assert_eq!(view.mapping_actor.epoch(), first);
+        assert!(weak.upgrade().is_some());
+        view.refresh_interpreter_mappings(first, |ranges| {
+            assert_eq!(ranges.unwrap(), core::slice::from_ref(&(2..3)));
+        });
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn installer_wait_holds_no_view_guard_and_invokes_the_callback_only_after_retry() {
+        let mut memory = Memory::default();
+        let mut view = memory.parallel_view(&mut Registry::default()).unwrap();
+        let gate = view.snapshot.anonymous.index().gate.clone();
+        let writer = gate.write().unwrap();
+        let wait = view
+            .try_with_mapping_read(|_| panic!("premature installer"))
+            .err()
+            .unwrap();
+        assert!(!wait.ready());
+        drop(writer);
+        assert!(wait.ready());
+        assert_eq!(view.try_with_mapping_read(|_| 42).ok(), Some(42));
+    }
     #[test]
     fn first_software_admission_preserves_prior_views_and_pending_snapshot_writes() {
         let base = 0x1000_0000;
