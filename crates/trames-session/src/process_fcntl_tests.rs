@@ -29,6 +29,7 @@ fn complete_fd_control_uses_original_credentials_and_seals_without_joined_dispat
         let alias = v.dup(owned, 0, false).unwrap();
         let foreign = v.open_at(-100, b"/foreign", 2, 0).unwrap();
         let path = v.open_at(-100, b"/", trames_vfs::O_PATH, 0).unwrap();
+        let executable = v.memfd_create(b"executable", 2).unwrap();
         let seal = v.memfd_create(b"readonly", 2).unwrap();
         v.write(seal, b"payload").unwrap();
         let busy = v.memfd_create(b"writable", 2).unwrap();
@@ -84,7 +85,11 @@ fn complete_fd_control_uses_original_credentials_and_seals_without_joined_dispat
         fcntl(path, 1034, 0, -9);
         fcntl(foreign, 1034, 0, -22);
         fcntl(seal, 1034, 0, 0);
-        fcntl(seal, 1033, 32, -22);
+        fcntl(seal, 1033, 64, -22);
+        // Linux F_SEAL_EXEC on an executable memfd implies the write,
+        // future-write, grow and shrink seals. Bit 6 remains invalid.
+        fcntl(executable, 1033, 32, 0);
+        fcntl(executable, 1034, 0, 62);
         fcntl(seal, 1033, 6, 0);
         fcntl(seal, 1034, 0, 6);
         fcntl(busy, 1033, 16, 0);
