@@ -737,12 +737,12 @@ impl DirectSyscalls {
             let result = (|| {
                 let (layout, output) = crate::uring::setup_parameters(a, memory)?;
                 paths
-                    .uring_create_with_output(layout, || {
+                    .uring_create_in(layout, memory.instruction_identity().0, || {
                         memory.write(a[1], &output).map_err(|_| Errno(14))
                     })
                     .map(u64::from)
             })();
-            self.urings.record_completed();
+            self.urings.setup_completed(&result);
             return Some(result);
         }
         let result = crate::descriptor_create::call(self.resources.as_ref()?, number, a, memory)?;

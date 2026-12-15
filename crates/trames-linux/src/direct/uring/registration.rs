@@ -2,6 +2,7 @@
 //! Original io_uring registration across metadata, pin and output waits.
 use super::*;
 pub struct Registration {
+    control: Option<registered::Control>,
     ring: Arc<Uring>,
     args: [u64; 6],
     files: trames_vfs::SharedFiles,
@@ -18,8 +19,10 @@ impl Registration {
         args: [u64; 6],
         files: trames_vfs::SharedFiles,
         resources: trames_vfs::CgroupResourceContext,
+        control: Option<registered::Control>,
     ) -> Self {
         Self {
+            control,
             ring,
             args,
             files,
@@ -39,6 +42,25 @@ impl Registration {
         target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
         let _resources = self.resources.enter();
+        if let Some(control) = &mut self.control {
+            return match control.progress(&self.ring, &self.files, self.args, memory) {
+                Ok(result) => {
+                    source.urings.record_completed();
+                    IoAttempt::Complete(result)
+                }
+                Err(fault) => {
+                    let args = self.args;
+                    source.park_input(
+                        file_input::Accepted::Registration(self),
+                        fault,
+                        427,
+                        args,
+                        pid,
+                        target,
+                    )
+                }
+            };
+        }
         if self.result.is_none() {
             let mut imported = file_input::RegistrationMemory {
                 memory,

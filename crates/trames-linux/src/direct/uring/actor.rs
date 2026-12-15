@@ -47,6 +47,7 @@ struct Accepted {
 }
 #[derive(Default)]
 pub struct UringActor {
+    pub(super) registered: super::registered::Tasks,
     rings: Mutex<BTreeMap<usize, Weak<Uring>>>,
     scopes: scope::Scopes,
     accepted: Mutex<BTreeMap<Key, Accepted>>,
@@ -411,6 +412,7 @@ impl UringActor {
             (scope, revision)
         });
         Self::cancel_task_rings(self.rings(), owner, task);
+        self.forget_rings(task);
         if let Some((scope, revision)) = scope {
             self.finish_scope(&scope, revision);
         }

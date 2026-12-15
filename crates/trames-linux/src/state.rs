@@ -1831,6 +1831,10 @@ impl Linux {
                 Some(result) => result,
                 None => return SyscallReturn::Deferred,
             }
+        } else if number == 425 {
+            self.uring_setup_for(a, memory, task)
+        } else if number == 427 {
+            self.uring_register_for(a, memory, task)
         } else if number == 426 {
             self.uring_enter(a, memory, self.uring_submitted(task), task)
                 .and_then(|(count, ready)| {

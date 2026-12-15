@@ -38,7 +38,10 @@ impl Setup {
                 Err(error) => return Ok(Err(error)),
             };
             self.ring = Some(match self.paths.begin_uring(layout) {
-                Ok(value) => value,
+                Ok(mut value) => {
+                    value.address_space = memory.instruction_identity().0;
+                    value
+                }
                 Err(error) => return Ok(Err(error)),
             });
             self.output.capture(self.args[1], &bytes);

@@ -12,6 +12,7 @@ type Result<T> = std::result::Result<T, Errno>;
 pub(crate) mod actor;
 mod background;
 mod enter;
+pub(crate) mod registered;
 mod registration;
 mod setup;
 pub use actor::UringActor;
@@ -872,9 +873,12 @@ impl UringSnapshot {
         if pid != self.task {
             return Some(IoAttempt::Checkpoint);
         }
-        let Some(ring) = self.ring(args[0] as u32) else {
-            self.record_completed();
-            return Some(IoAttempt::Complete(Err(Errno(9))));
+        let ring = match self.resolve(args, true) {
+            Ok(r) => r,
+            Err(e) => {
+                self.record_completed();
+                return Some(IoAttempt::Complete(Err(e)));
+            }
         };
         let resources = if source.resources.is_some() {
             source.resource_context(pid)
@@ -884,18 +888,28 @@ impl UringSnapshot {
         let _resources = resources.enter();
         // Anonymous-only pin/output can also need memory admission. Do not
         // make retaining the registration depend on file-backed input alone.
-        if memory.async_faults_possible() || trames_memory::CgroupMemoryTarget::active() {
+        let control = registered::Control::new(self.actor(), pid, args);
+        if control.is_some()
+            || memory.async_faults_possible()
+            || trames_memory::CgroupMemoryTarget::active()
+        {
             let Some(files) = self.membership.clone() else {
                 return Some(IoAttempt::Checkpoint);
             };
             return Some(
-                Box::new(Registration::new(ring, args, files, resources))
+                Box::new(Registration::new(ring, args, files, resources, control))
                     .resume(source, memory, pid, target),
             );
         }
         let nofile = match &self.membership {
             Some(files) => files.descriptor_limit(),
-            None if matches!(args[1] as u32, 2 | 13) => return Some(IoAttempt::Checkpoint),
+            None if matches!(
+                trames_kernel::files::uring::registered::operation(args[1]),
+                2 | 13
+            ) =>
+            {
+                return Some(IoAttempt::Checkpoint)
+            }
             None => 0,
         };
         let result = crate::uring::register(
@@ -940,9 +954,12 @@ impl UringSnapshot {
                 return Some(IoAttempt::Complete(Err(error)));
             }
         };
-        let Some(ring) = self.ring(args[0] as u32) else {
-            self.record_completed();
-            return Some(IoAttempt::Complete(Err(Errno(9))));
+        let ring = match self.resolve(args, false) {
+            Ok(r) => r,
+            Err(e) => {
+                self.record_completed();
+                return Some(IoAttempt::Complete(Err(e)));
+            }
         };
         self.start_ring(ring, args, memory, pid, target, None, None, true)
     }
@@ -967,9 +984,12 @@ impl UringSnapshot {
                 return Some(IoAttempt::Complete(Err(error)));
             }
         };
-        let Some(ring) = self.ring(args[0] as u32) else {
-            self.record_completed();
-            return Some(IoAttempt::Complete(Err(Errno(9))));
+        let ring = match self.resolve(args, false) {
+            Ok(r) => r,
+            Err(e) => {
+                self.record_completed();
+                return Some(IoAttempt::Complete(Err(e)));
+            }
         };
         if args[3] & 1 == 0 {
             // No GETEVENTS: native enter ignores argp/argsz completely. The

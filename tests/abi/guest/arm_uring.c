@@ -225,6 +225,83 @@ static int pools(void){
     closefd(pair[0]);closefd(pair[1]);closefd(fd);
     return 0;
 }
+struct ringfd { unsigned slot,res; word fd; };
+struct clonebuf { unsigned fd,flags,from,to,count,pad[3]; };
+static int clones(void){
+    struct params p={.flags=NO_ARRAY}, q={.flags=NO_ARRAY};
+    long a=call(425,8,&p,0), fd=call(425,8,&q,0);
+    check(a>=0 && fd>=0 && (p.features&(1<<13)));
+    long ring=six(222,0,4096,3,1,fd,0), sqes=six(222,0,4096,3,1,fd,0x10000000);
+    check(ring>0 && sqes>0);
+    struct ringfd f[16];
+    for(unsigned i=0;i<16;i++) f[i]=(struct ringfd){~0u,0,i?fd:a};
+    check(four(427,fd,20,f,17)==-22);
+    check(four(427,fd,20,f,16)==16);
+    for(unsigned i=0;i<16;i++) check(f[i].slot==i);
+    check(four(427,fd,20,f,1)==-16);
+    f[0].slot=~0u;
+    check(four(427,fd,20,f,1)==-16);
+    check(six(426,16,0,0,16,0,0)==-22);
+    const unsigned use=1u<<31;
+    struct clonebuf b={.fd=a};
+    check(four(427,fd,30,&b,1)==-6);
+    check(four(427,fd,30,0,1)==-22);
+    static char buf[8] __attribute__((aligned(4096)));
+    struct vector v[3]={{buf,4},{0,0},{buf+4,4}};
+    check(!four(427,0,use, v,3));
+    b.from=1;
+    check(four(427,fd,30,&b,1)==-22);
+    b.count=3;
+    check(four(427,fd,30,&b,1)==-75);
+    b.count=4;
+    check(four(427,fd,30,&b,1)==-22);
+    b=(struct clonebuf){.fd=a,.count=3,.to=16382};
+    check(four(427,fd,30,&b,1)==-22);
+    b.to=~0u;
+    check(four(427,fd,30,&b,1)==-75);
+    b.to=16381;
+    check(!four(427,fd,30,&b,1));
+    b.fd=~0u;
+    check(four(427,fd,30,&b,1)==-16);
+    b.flags=2;
+    check(four(427,fd,30,&b,1)==-9);
+    closefd(a);
+    int pair[2];
+    check(!call(59,pair,0,0));
+    check(six(426,pair[0],0,0,0,0,0)==-95);
+    check(four(427,pair[0],8,&b,1)==-95);
+    check(four(427,fd,~0u,0,0)==-22);
+    b.fd=pair[0];
+    check(four(427,fd,30,&b,1)==-95);
+    closefd(fd);
+    b=(struct clonebuf){.flags=3,.to=3,.count=3};
+    check(!four(427,1,use|30,&b,1));
+    check(!four(427,0,use|1,0,0));
+    b=(struct clonebuf){.fd=1,.flags=3,.from=3,.to=4,.count=3};
+    check(!four(427,1,use|30,&b,1));
+    check(call(64,pair[1],"abcdefgh",8)==8);
+    for(unsigned i=0;i<2;i++){
+        unsigned *sq=(unsigned *)(sqes+64*i);
+        sq[0]=4; sq[1]=pair[0]; *(word *)(sq+4)=(word)(buf+i*4);
+        sq[6]=4;sq[10]=4+2*i;
+        set(q.s.tail,i+1);
+        check(six(426,1,1,1,17,0,0)==1);
+        check(get(q.c.tail)==i+1 && ptr(q.c.dropped_or_cqes+16*i)[2]==4);
+        set(q.c.head,i+1);
+    }
+    check(buf[0]=='a' && buf[7]=='h');
+    check(!four(427,15,use|1,0,0));
+    for(unsigned i=0;i<16;i++) f[i]=(struct ringfd){i,0,0};
+    f[1].res=1;
+    check(four(427,15,use|21,f,16)==1);
+    check(six(426,0,0,0,16,0,0)==-9);
+    f[1].res=0;
+    check(four(427,15,use|21,f,16)==16);
+    check(four(427,15,use|21,f,1)==-9);
+    check(!call(215,ring,4096,0) && !call(215,sqes,4096,0));
+    closefd(pair[0]); closefd(pair[1]);
+    return 0;
+}
 int main(void){
     struct params p={0};
     check(call(425,32769,&p,0)==-22);
@@ -242,5 +319,7 @@ int main(void){
     rc=files();
     if(rc)return rc;
     rc=resources();
-    return rc?rc:pools();
+    if(rc)return rc;
+    rc=pools();
+    return rc?rc:clones();
 }

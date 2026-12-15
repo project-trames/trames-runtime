@@ -194,8 +194,10 @@ impl<C: Cpu> Lifecycle<C> {
                 if matches!(
                     call,
                     crate::structural::Memory::AioSetup | crate::structural::Memory::AioDestroy
-                ) || call.pins_user_pages()
-                {
+                    // Even non-pinning commands may have already imported data
+                    // or installed slots before an asynchronous memory fault.
+                    | crate::structural::Memory::Register { .. }
+                ) {
                     let retained = job
                         .retry
                         .as_mut()
@@ -241,7 +243,8 @@ impl<C: Cpu> Lifecycle<C> {
                         _ => unreachable!("original AIO mapping authority"),
                     }
                 } else {
-                    crate::profile::dispatch_untraced(
+                    crate::profile::dispatch_task_untraced(
+                        pid,
                         &mut p.linux,
                         &mut p.cpu,
                         &mut p.memory,

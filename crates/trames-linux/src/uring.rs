@@ -131,19 +131,52 @@ impl Linux {
         a: [u64; 6],
         memory: &mut impl trames_memory::CpuMemory,
     ) -> Result<u64> {
+        self.uring_setup_for(a, memory, 0)
+    }
+    pub(crate) fn uring_setup_for(
+        &mut self,
+        a: [u64; 6],
+        memory: &mut impl trames_memory::CpuMemory,
+        task: u32,
+    ) -> Result<u64> {
         let (layout, output) = setup_parameters(a, memory)?;
         self.vfs
-            .uring_create_with_output(layout, || {
+            .uring_create_in(layout, memory.instruction_identity().0, || {
                 memory.write(a[1], &output).map_err(|_| Errno(14))
             })
-            .map(|(fd, _)| fd as u64)
+            .map(|(fd, _)| {
+                self.uring_actor.get_or_init(Arc::default).initialized(task);
+                fd as u64
+            })
     }
     pub(crate) fn uring_register(
         &mut self,
         a: [u64; 6],
         memory: &mut impl trames_memory::CpuMemory,
     ) -> Result<u64> {
-        let ring = self.vfs.uring(a[0] as u32)?;
+        self.uring_register_for(a, memory, 0)
+    }
+    pub(crate) fn uring_register_for(
+        &mut self,
+        a: [u64; 6],
+        memory: &mut impl trames_memory::CpuMemory,
+        task: u32,
+    ) -> Result<u64> {
+        let actor = self.uring_actor.get_or_init(Arc::default);
+        let ring = if uring::registered::registered_target(a[0] as u32, a[1])? {
+            actor.registered_ring(task, a[0] as u32)?
+        } else {
+            self.vfs
+                .shared_files()
+                .ring_binding(a[0] as u32)?
+                .uring()
+                .ok_or(Errno(95))?
+        };
+        if let Some(mut call) = crate::direct::uring::registered::Control::new(actor, task, a) {
+            return call
+                .progress(&ring, &self.vfs.shared_files(), a, memory)
+                .unwrap_or(Err(Errno(14)));
+        }
         register(
             &ring,
             a,
@@ -176,7 +209,23 @@ impl Linux {
             .map_or_else(|| crate::direct::uring::enter_args(a), Ok)?;
         let ring = saved
             .and_then(|_| self.uring_enters.get(&task).map(|call| call.ring.clone()))
-            .map_or_else(|| self.vfs.uring(a[0] as u32), Ok)?;
+            .map_or_else(
+                || {
+                    if a[3] as u32 & uring::registered::ENTER_REGISTERED != 0 {
+                        self.uring_actor
+                            .get()
+                            .ok_or(Errno(22))?
+                            .registered_ring(task, a[0] as u32)
+                    } else {
+                        self.vfs
+                            .shared_files()
+                            .ring_binding(a[0] as u32)?
+                            .uring()
+                            .ok_or(Errno(95))
+                    }
+                },
+                Ok,
+            )?;
         self.uring_enter_ring(ring, a, memory, saved, task)
     }
     /// Embeddings keep one accepted enter per task. A false result retains its
@@ -399,6 +448,9 @@ impl Linux {
                 (scope, revision)
             });
         crate::UringActor::cancel_task_rings(self.uring_rings(), owner, task);
+        if let Some(actor) = self.uring_actor.get() {
+            actor.forget_rings(task);
+        }
         if let (Some(actor), Some((scope, revision))) = (self.uring_actor.get(), scope) {
             actor.finish_scope(&scope, revision);
         }

@@ -2570,7 +2570,7 @@ impl<C: Cpu> Kernel<C> {
             },
             173 => Ok(Some(p.linux.vfs.visible_pid(p.family.parent()) as u64)),
             96 => {
-                p.linux.dispatch_untraced(&mut p.cpu, &mut p.memory, io);
+                p.linux.dispatch_task_untraced(pid, &mut p.cpu, &mut p.memory, io);
                 Ok(Some(p.linux.vfs.visible_pid(pid) as u64))
             },
             220 | 435 => {
@@ -6042,6 +6042,9 @@ mod boundary_tests {
         assert_eq!(k.syscall(1, &mut p, 426, args, &mut io), Ok(Some(1)));
         assert!(p.uring_wait.is_none());
         assert_eq!(p.memory.read_array::<1>(0x1f00).unwrap(), *b"x");
+        // A new enter sees the replacement regular file (EOPNOTSUPP).
+        assert_eq!(k.syscall(1, &mut p, 426, args, &mut io), Err(Errno(95)));
+        p.linux.vfs.close(replacement).unwrap();
         assert_eq!(k.syscall(1, &mut p, 426, args, &mut io), Err(Errno(9)));
     }
     #[test]

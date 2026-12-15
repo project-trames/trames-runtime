@@ -174,7 +174,8 @@ pub(crate) fn restart_sleep_entry<C: Cpu>(cpu: &mut C, absolute: bool) {
 }
 
 #[inline(always)]
-pub(crate) fn dispatch_untraced<C: Cpu>(
+pub(crate) fn dispatch_task_untraced<C: Cpu>(
+    task: u32,
     linux: &mut trames_linux::Linux,
     cpu: &mut C,
     memory: &mut trames_memory::Memory,
@@ -182,12 +183,12 @@ pub(crate) fn dispatch_untraced<C: Cpu>(
 ) -> trames_linux::SyscallOutcome {
     #[cfg(not(feature = "guest-amd64"))]
     {
-        linux.dispatch_untraced(cpu, memory, output)
+        linux.dispatch_task_untraced(task, cpu, memory, output)
     }
     #[cfg(feature = "guest-amd64")]
     {
         let entry = cpu.captured_syscall(cpu.program_counter().wrapping_sub(2));
-        match linux.dispatch_session_entry_untraced(0, entry, memory, output) {
+        match linux.dispatch_session_entry_untraced(task, entry, memory, output) {
             trames_linux::SyscallReturn::Return(value) => {
                 cpu.set_syscall_result(value);
                 trames_linux::SyscallOutcome::Continue

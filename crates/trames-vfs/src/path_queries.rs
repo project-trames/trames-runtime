@@ -548,14 +548,15 @@ impl PathQueries {
     }
     /// Anonymous kernel resources use the original filesystem/budget and live
     /// Files domain, with no pathname lookup or owner control projection.
-    pub fn uring_create_with_output(
+    pub fn uring_create_in(
         &self,
         layout: UringLayout,
+        owner: u64,
         output: impl FnOnce() -> Result<()>,
     ) -> Result<u32> {
         self.view
             .borrow_mut()
-            .uring_create_with_output(layout, output)
+            .uring_create_in(layout, owner, output)
             .map(|(fd, _)| fd)
     }
     pub fn begin_uring(&self, layout: UringLayout) -> Result<UringPreparation> {

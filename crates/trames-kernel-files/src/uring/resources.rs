@@ -51,14 +51,14 @@ impl Tag {
     }
 }
 
-struct Slot<T> {
-    value: T,
-    tag: Tag,
+pub(super) struct Slot<T> {
+    pub(super) value: T,
+    pub(super) tag: Tag,
 }
 /// Empty slots consume no resource nodes, including a sparse million-file table.
 pub struct Table<T> {
-    size: u32,
-    slots: BTreeMap<u32, Slot<T>>,
+    pub(super) size: u32,
+    pub(super) slots: BTreeMap<u32, Slot<T>>,
 }
 impl<T> Table<T> {
     pub fn values(&self) -> impl Iterator<Item = &T> {
@@ -388,7 +388,7 @@ impl<F, B> Tables<'_, F, B> {
                         self.queue,
                         s,
                         |n| {
-                            if (1..=16384).contains(&n) {
+                            if (1..=super::registered::MAX_BUFFERS).contains(&n) {
                                 Ok(())
                             } else {
                                 Err(Errno(22))

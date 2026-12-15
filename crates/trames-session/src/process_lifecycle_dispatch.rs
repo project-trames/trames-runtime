@@ -496,7 +496,8 @@ impl<C: Cpu> Lifecycle<C> {
                     let mut output = Console(std::array::from_fn(|fd| {
                         p.linux.vfs.bound_console(fd as u32)
                     }));
-                    crate::profile::dispatch_untraced(
+                    crate::profile::dispatch_task_untraced(
+                        job.work.pid,
                         p.linux,
                         &mut job.work.cpu,
                         p.memory.owner_mut(),

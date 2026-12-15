@@ -109,6 +109,9 @@ fn complete_structural_family_and_ring_controls_share_one_original_dispatch_cont
             (0x1c20, [0, 0x1720, 0, 1]),
             (0x1c40, [1, 0, 0x1600, 0]),
             (0x1c60, [0, 0x1600, 0, 1]),
+            (0x1d00, [3, ring as u64, 0, 0]),
+            (0x1d20, [3 | (3 << 32), 0, 0, 0]),
+            (0x1d40, [3, 0, 0, 0]),
         ] {
             for (index, word) in words.into_iter().enumerate() {
                 root.memory
@@ -156,6 +159,14 @@ fn complete_structural_family_and_ring_controls_share_one_original_dispatch_cont
             (22, 0x1b00, 1, 0),
             (26, 0x1b40, 1, 0),
             (23, 0x1b80, 1, 0),
+            // The registered slot happens to equal the FD. Exercise the same
+            // original-mm structural route with USE_REGISTERED_RING set.
+            (20, 0x1d00, 1, 1),
+            (1 << 31, 0x1600, 1, 0),
+            ((1 << 31) | 30, 0x1d20, 1, 0),
+            ((1 << 31) | 1, 0, 0, 0),
+            ((1 << 31) | 21, 0x1d40, 1, 1),
+            ((1 << 31) | 1, 0, 0, -9),
             (u32::MAX, 0, 0, -22),
         ] {
             calls.push((

@@ -1369,7 +1369,7 @@ impl DirectSyscalls {
                 super::file_input::Accepted::UringSetup(mut call) => {
                     return match call.progress(memory) {
                         Ok(result) => {
-                            self.urings.record_completed();
+                            self.urings.setup_completed(&result);
                             IoAttempt::Complete(result)
                         }
                         Err(fault) => self.park_input(
@@ -1679,7 +1679,7 @@ impl DirectSyscalls {
         ));
         match call.progress(memory) {
             Ok(result) => {
-                self.urings.record_completed();
+                self.urings.setup_completed(&result);
                 Some(result)
             }
             Err(fault) => {

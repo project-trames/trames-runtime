@@ -53,7 +53,7 @@ impl Call {
                 discard: args[2] as u32 == 4,
             }),
             427 => Self::Memory(Memory::Register {
-                operation: args[1] as u32,
+                operation: trames_kernel::files::uring::registered::operation(args[1]),
             }),
             220 => Self::Clone,
             435 => Self::Clone3,

@@ -339,6 +339,7 @@ pub struct UringSelection {
     pub lease: Arc<dyn UringExecutionLease>,
 }
 mod provided;
+mod registered;
 pub use provided::DescriptorRing;
 pub use trames_kernel_files::uring::buffers::Buffer as UringProvidedBuffer;
 pub use trames_kernel_files::uring::UringRunning;
@@ -377,6 +378,7 @@ impl UringRetirement {
 }
 /// Unpublished original ring and FD reservation retained through page admission.
 pub struct UringPreparation {
+    pub address_space: u64,
     account: Option<Arc<Account>>,
     limits: MemoryResourceLimits,
     layout: UringLayout,
@@ -397,6 +399,7 @@ impl UringPreparation {
         }
         let pages = self.pages.bytes.clone();
         let ring = Arc::new(Uring {
+            address_space: self.address_space,
             account: self.account.clone(),
             limits: self.limits.clone(),
             layout: self.layout,
@@ -440,6 +443,7 @@ impl std::ops::Deref for UringPin {
     }
 }
 pub struct Uring {
+    address_space: u64,
     account: Option<Arc<Account>>,
     limits: MemoryResourceLimits,
     pub layout: UringLayout,
@@ -714,7 +718,15 @@ impl Vfs {
         layout: UringLayout,
         output: impl FnOnce() -> Result<()>,
     ) -> Result<(u32, Arc<Uring>)> {
-        let (prepared, ring) = self.prepare_uring_layout(layout)?;
+        self.uring_create_in(layout, 0, output)
+    }
+    pub fn uring_create_in(
+        &mut self,
+        layout: UringLayout,
+        address_space: u64,
+        output: impl FnOnce() -> Result<()>,
+    ) -> Result<(u32, Arc<Uring>)> {
+        let (prepared, ring) = self.prepare_uring_layout(layout, address_space)?;
         output()?;
         let PreparedDescriptor {
             reservation,
@@ -762,6 +774,7 @@ impl Vfs {
             )
         };
         Ok(UringPreparation {
+            address_space: 0,
             account,
             limits: self.memory_resource_limits.clone(),
             layout,
@@ -777,13 +790,15 @@ impl Vfs {
         entries: u32,
         cq_entries: u32,
     ) -> Result<(PreparedDescriptor, Arc<Uring>)> {
-        self.prepare_uring_layout(UringLayout::new(entries, cq_entries)?)
+        self.prepare_uring_layout(UringLayout::new(entries, cq_entries)?, 0)
     }
     fn prepare_uring_layout(
         &mut self,
         layout: UringLayout,
+        address_space: u64,
     ) -> Result<(PreparedDescriptor, Arc<Uring>)> {
         let mut work = self.begin_uring_layout(layout)?;
+        work.address_space = address_space;
         // Synchronous embedding callers wait outside VFS/node/layout custody.
         let mut wait = host_sync::Wait::default();
         loop {

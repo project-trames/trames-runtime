@@ -452,3 +452,42 @@ fn uring_read_keeps_io_and_memory_origins_through_resource_wait_and_observer_cop
     );
     assert!(ring.state.lock().unwrap().pending.is_empty());
 }
+
+#[test]
+fn registered_ring_prefix_survives_a_second_entry_fault_and_resume_never_replays_it() {
+    let (mut l, mut memory, fd, ring) = crate::uring::tests::setup(4);
+    memory.unmap(0x3000, PAGE_SIZE).unwrap();
+    let page = super::super::file::copyout_tests::install(&mut memory, 0x3000);
+    let queue = Arc::new(Queue::default());
+    let source = source(&l, &memory, &queue);
+    let actor = l.uring_actor_root();
+    let wake: Arc<dyn IoWake> = Arc::new(Wake);
+    for at in [0x2fe4, 0x2ff4] {
+        memory.write_array(at, u32::MAX.to_le_bytes()).unwrap();
+        memory.write_array(at + 8, fd.to_le_bytes()).unwrap();
+    }
+    let Some(IoAttempt::Blocked(wait)) = source.start(
+        427,
+        [fd as u64, 20, 0x2fe4, 2, 0, 0],
+        &mut memory,
+        1,
+        &Arc::downgrade(&wake),
+        None,
+    ) else {
+        panic!("second ring descriptor should wait")
+    };
+    let actor = actor.get().unwrap();
+    assert!(Arc::ptr_eq(&actor.registered_ring(1, 0).unwrap(), &ring));
+    assert_eq!(memory.read_u64(0x2fe4).unwrap(), 0);
+    memory.write_array(0x2fe4, 88u32.to_le_bytes()).unwrap();
+    memory.write_array(0x2ff4, 77u32.to_le_bytes()).unwrap();
+    page.finish();
+    assert!(matches!(
+        source.resume(wait, &mut memory),
+        IoAttempt::Complete(Ok(2))
+    ));
+    assert_eq!(memory.read_u64(0x2fe4).unwrap(), 88);
+    assert_eq!(memory.read_u64(0x2ff4).unwrap(), 1);
+    assert!(Arc::ptr_eq(&actor.registered_ring(1, 1).unwrap(), &ring));
+    l.cancel_uring(&mut memory, 1);
+}

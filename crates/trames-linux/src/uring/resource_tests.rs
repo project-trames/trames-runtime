@@ -263,3 +263,126 @@ fn descriptor_regions_and_fixed_pins_share_user_budget_and_retain_mapped_aliases
     alias[1].read(0, &mut bytes).unwrap();
     assert_eq!(bytes, *b"old");
 }
+
+#[test]
+fn cloned_buffers_share_one_charge_and_retire_only_the_replaced_tag() {
+    let mut l = Linux::new(0x100000);
+    l.vfs.credentials.caps.effective &= !(1 << trames_vfs::capabilities::IPC_LOCK);
+    l.vfs.memory_resource_limits().set(8, 2 * PAGE_SIZE);
+    let mut m = Memory::default();
+    m.map(0x1000, 4 * PAGE_SIZE, Permissions::RW).unwrap();
+    let (a, src) = l.vfs.uring_create(2, 4).unwrap();
+    let (b, dst) = l.vfs.uring_create(2, 4).unwrap();
+    for (fd, base, tag) in [(a, 0x3000u64, 41u64), (b, 0x4000, 42)] {
+        header(&mut m, [1, 0, 0x2000, 0x2100]);
+        m.write_array(0x2000, base.to_le_bytes()).unwrap();
+        m.write_array(0x2008, 4u64.to_le_bytes()).unwrap();
+        m.write_array(0x2100, tag.to_le_bytes()).unwrap();
+        call(&mut l, &mut m, fd, 15).unwrap();
+    }
+    let reg = |fd: u32, op| [fd as u64, op, 0x1000, 1, 0, 0];
+    header(&mut m, [u64::from(a) | (2 << 32), 0, 0, 0]);
+    assert_eq!(l.uring_register(reg(b, 30), &mut m), Ok(0));
+    assert_eq!(dst.cq_ready(), 1);
+    assert_eq!(u64::from_le_bytes(dst.read_queue(dst.layout.cqes())), 42);
+    assert_eq!(src.cq_ready(), 0);
+    assert_eq!(l.uring_register([a as u64, 1, 0, 0, 0, 0], &mut m), Ok(0));
+    assert_eq!(src.cq_ready(), 1);
+    assert_eq!(u64::from_le_bytes(src.read_queue(src.layout.cqes())), 41);
+    let pin = dst
+        .state
+        .lock()
+        .unwrap()
+        .buffers
+        .as_ref()
+        .unwrap()
+        .get(0)
+        .unwrap()
+        .clone();
+    m.unmap(0x3000, PAGE_SIZE).unwrap();
+    m.map(0x3000, PAGE_SIZE, Permissions::RW).unwrap();
+    pin.write(0, b"keep").unwrap();
+    assert_eq!(m.read_array::<4>(0x3000).unwrap(), [0; 4]);
+    assert_eq!(pin.read_array::<4>(0).unwrap(), *b"keep");
+    assert_eq!(l.uring_register([b as u64, 1, 0, 0, 0, 0], &mut m), Ok(0));
+    assert_eq!(dst.cq_ready(), 1);
+    l.vfs.memory_resource_limits().set(8, PAGE_SIZE);
+    header(&mut m, [0x4000, 4, 0, 0]);
+    assert_eq!(l.uring_register(reg(a, 0), &mut m), Err(Errno(12)));
+    drop(pin);
+    assert_eq!(l.uring_register(reg(a, 0), &mut m), Ok(0));
+}
+#[test]
+fn buffer_clone_rejects_another_mm_or_user_and_opposite_lock_orders_make_progress() {
+    use trames_kernel::files::uring::registered::CloneBuffers;
+    let (mut l, mut m, a, src) = setup(4);
+    header(&mut m, [0x4000, 16, 0, 0]);
+    l.uring_register([a as u64, 0, 0x1000, 1, 0, 0], &mut m)
+        .unwrap();
+    let create = |l: &mut Linux, m: &mut Memory| {
+        m.write(0x1000, &[0; 120]).unwrap();
+        l.uring_setup([4, 0x1000, 0, 0, 0, 0], m).unwrap()
+    };
+    let b = create(&mut l, &mut m);
+    let dst = l.vfs.uring(b as u32).unwrap();
+    let mut child = m.try_fork().unwrap();
+    let c = create(&mut l, &mut child);
+    header(&mut child, [a as u64, 0, 0, 0]);
+    assert_eq!(
+        l.uring_register([c, 30, 0x1000, 1, 0, 0], &mut child),
+        Err(Errno(22))
+    );
+    l.vfs.credentials.caps.effective &= !(1 << trames_vfs::capabilities::IPC_LOCK);
+    l.vfs.credentials.uid = 1001;
+    let other = create(&mut l, &mut m);
+    header(&mut m, [a as u64, 0, 0, 0]);
+    assert_eq!(
+        l.uring_register([other, 30, 0x1000, 1, 0, 0], &mut m),
+        Err(Errno(22))
+    );
+    assert_eq!(l.uring_register([b, 30, 0x1000, 1, 0, 0], &mut m), Ok(0));
+    let mut bytes = [0; 32];
+    bytes[4] = 2;
+    let spec = CloneBuffers::decode(&bytes, true).unwrap();
+    let start = std::sync::Barrier::new(2);
+    let copy = |dst: &Arc<Uring>, src: &Arc<Uring>| {
+        start.wait();
+        for _ in 0..500 {
+            assert_eq!(dst.clone_buffers(src, &spec), Ok(0));
+        }
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| copy(&dst, &src));
+        copy(&src, &dst);
+    });
+}
+#[test]
+fn ring_handles_are_task_local_released_on_exit_and_rollback_failed_copyout() {
+    let (mut l, mut m, fd, ring) = setup(4);
+    let weak = Arc::downgrade(&ring);
+    m.unmap(0x10000, ring.ring_bytes).unwrap();
+    m.unmap(0x20000, ring.sqe_bytes).unwrap();
+    drop(ring);
+    let args = [fd as u64, 20, 0x2ff0, 2, 0, 0];
+    for at in [0x2ff0, 0x3000] {
+        m.write_array(at, u32::MAX.to_le_bytes()).unwrap();
+        m.write_array(at + 8, u64::from(fd).to_le_bytes()).unwrap();
+    }
+    m.protect(0x3000, PAGE_SIZE, Permissions::R).unwrap();
+    assert_eq!(l.uring_register_for(args, &mut m, 7), Ok(1));
+    assert_eq!(m.read_u64(0x2ff0).unwrap(), 0);
+    let actor = l.uring_actor_root().get().unwrap().clone();
+    assert!(matches!(actor.registered_ring(7, 1), Err(Errno(9))));
+    assert!(matches!(actor.registered_ring(8, 0), Err(Errno(22))));
+    l.vfs.close(fd).unwrap();
+    let replacement = l.vfs.eventfd(0, 0).unwrap();
+    assert_eq!(replacement, fd);
+    assert!(weak.upgrade().is_some());
+    assert_eq!(
+        l.uring_enter([0, 0, 0, 16, 0, 0], &mut m, None, 7),
+        Ok((0, true))
+    );
+    l.cancel_uring(&mut m, 7);
+    assert!(matches!(actor.registered_ring(7, 0), Err(Errno(22))));
+    assert!(weak.upgrade().is_none());
+}

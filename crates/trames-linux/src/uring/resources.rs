@@ -72,7 +72,7 @@ pub(crate) fn register(
     memory: &mut impl CpuMemory,
     mut accept: impl FnMut(u32) -> Option<Result<UringFile>>,
 ) -> Option<Result<u64>> {
-    a[1] = u64::from(a[1] as u32);
+    a[1] = u64::from(trames_kernel::files::uring::registered::operation(a[1]));
     a[3] = u64::from(a[3] as u32);
     let mut retired_group = None;
     let mut accepted_originals = Vec::new();

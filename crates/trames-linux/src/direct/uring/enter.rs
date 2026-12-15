@@ -4,7 +4,8 @@
 use super::*;
 use std::{sync::Mutex, time::Duration};
 
-pub(super) const FLAGS: u32 = 1 | 2 | 4 | 8 | 32;
+pub(super) const FLAGS: u32 =
+    1 | 2 | 4 | 8 | trames_kernel::files::uring::registered::ENTER_REGISTERED | 32;
 pub(super) fn normalize(mut args: [u64; 6]) -> Result<[u64; 6]> {
     for arg in &mut args[..4] {
         *arg = *arg as u32 as u64;
