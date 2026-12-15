@@ -484,6 +484,8 @@
 
 **第二百八十三批进度**见 [通用内核 io_uring 请求调度、等待与取消](../validation/common-kernel-uring-execution-20261215.md)。M6 合并两端的请求调度、超时和取消逻辑。Guest 环适配整体移入 guest/common，HVF 和 KVM 验证了轮询恢复、链接超时和跨环隔离。Guest 文件与套接字执行、后台进度及用户入口仍待接入。
 
+**第二百八十四批进度**见 [通用内核 io_uring 标量、向量和固定缓冲区读写](../validation/common-kernel-uring-transfer-20261215.md)。M6 合并向量导入，Guest 文件传输移入 guest/common。六种读写通过 Linux、Hosted、HVF 和 KVM 对照，专用镜像从用户态验证跨进程唤醒、同步写和重启冷读。普通镜像继续整组关闭 425–427。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
