@@ -18,7 +18,7 @@ use crate::wire::{
 };
 
 mod congestion;
-#[cfg(feature = "std")]
+#[cfg(feature = "alloc")]
 mod receive_timestamps;
 
 macro_rules! tcp_trace {
@@ -52,8 +52,7 @@ impl Display for ListenError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for ListenError {}
+impl core::error::Error for ListenError {}
 
 /// Error returned by [`Socket::connect`]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -72,8 +71,7 @@ impl Display for ConnectError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for ConnectError {}
+impl core::error::Error for ConnectError {}
 
 /// Error returned by [`Socket::send`]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -90,8 +88,7 @@ impl Display for SendError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for SendError {}
+impl core::error::Error for SendError {}
 
 /// Error returned by [`Socket::recv`]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -110,8 +107,7 @@ impl Display for RecvError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for RecvError {}
+impl core::error::Error for RecvError {}
 
 /// A TCP socket ring buffer.
 pub type SocketBuffer<'a> = RingBuffer<'a, u8>;
@@ -434,8 +430,8 @@ pub struct Socket<'a> {
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
     handshake_timeout_only: bool,
-    #[cfg(feature = "std")]
-    receive_timestamps: Option<Box<receive_timestamps::Stamps>>,
+    #[cfg(feature = "alloc")]
+    receive_timestamps: Option<alloc::boxed::Box<receive_timestamps::Stamps>>,
     syn_retries: Option<u8>,
     syn_attempts: u8,
     user_timeout: Option<Duration>,
@@ -451,8 +447,8 @@ pub struct Socket<'a> {
     /// Address passed to listen(). Listen address is set when listen() is called and
     /// used every time the socket is reset back to the LISTEN state.
     listen_endpoint: IpListenEndpoint,
-    #[cfg(feature = "std")]
-    receive_filter: Option<std::sync::Arc<dyn super::ReceiveFilter>>,
+    #[cfg(feature = "alloc")]
+    receive_filter: Option<alloc::sync::Arc<dyn super::ReceiveFilter>>,
     pub(crate) ingress_device: u32,
     pub(crate) listener_rank: u64,
     pub(crate) specific_bind: bool,
@@ -579,7 +575,7 @@ impl<'a> Socket<'a> {
             rx_fin_received: false,
             timeout: None,
             handshake_timeout_only: false,
-            #[cfg(feature = "std")]
+            #[cfg(feature = "alloc")]
             receive_timestamps: None,
             syn_retries: None,
             syn_attempts: 0,
@@ -591,7 +587,7 @@ impl<'a> Socket<'a> {
             hop_limit: None,
             traffic_class: [0; 2],
             listen_endpoint: IpListenEndpoint::default(),
-            #[cfg(feature = "std")]
+            #[cfg(feature = "alloc")]
             receive_filter: None,
             ingress_device: 0,
             listener_rank: 0,
@@ -838,7 +834,7 @@ impl<'a> Socket<'a> {
         self.rx_limit = bytes;
     }
 
-    #[cfg(feature = "std")]
+    #[cfg(feature = "alloc")]
     pub fn enable_receive_timestamps(&mut self, enabled: bool) {
         if enabled {
             self.receive_timestamps.get_or_insert_with(Default::default);
@@ -848,7 +844,7 @@ impl<'a> Socket<'a> {
     }
 
     /// Arrival time of the last byte in a read from the head of the receive ring.
-    #[cfg(feature = "std")]
+    #[cfg(feature = "alloc")]
     pub fn receive_timestamp(&self, count: usize) -> Option<u64> {
         self.receive_timestamps.as_ref()?.last(count)
     }
@@ -1027,14 +1023,14 @@ impl<'a> Socket<'a> {
     }
 
     /// Set the policy applied to this socket after transport demultiplexing.
-    #[cfg(feature = "std")]
-    pub fn set_receive_filter(&mut self, filter: Option<std::sync::Arc<dyn super::ReceiveFilter>>) {
+    #[cfg(feature = "alloc")]
+    pub fn set_receive_filter(&mut self, filter: Option<alloc::sync::Arc<dyn super::ReceiveFilter>>) {
         self.receive_filter = filter;
     }
 
     /// Snapshot the policy inherited by this passive connection during its handshake.
-    #[cfg(feature = "std")]
-    pub fn receive_filter(&self) -> Option<std::sync::Arc<dyn super::ReceiveFilter>> {
+    #[cfg(feature = "alloc")]
+    pub fn receive_filter(&self) -> Option<alloc::sync::Arc<dyn super::ReceiveFilter>> {
         self.receive_filter.clone()
     }
 
@@ -1285,7 +1281,7 @@ impl<'a> Socket<'a> {
     }
 
     fn reset(&mut self) {
-        #[cfg(feature = "std")]
+        #[cfg(feature = "alloc")]
         if let Some(stamps) = self.receive_timestamps.as_deref_mut() {
             *stamps = Default::default();
         }
@@ -1781,7 +1777,7 @@ impl<'a> Socket<'a> {
         if self.recv_urgent.is_some_and(|(seq, _)| seq < self.remote_seq_no - usize::from(self.rx_fin_received)) {
             self.recv_urgent = None;
         }
-        #[cfg(feature = "std")]
+        #[cfg(feature = "alloc")]
         if let Some(stamps) = self.receive_timestamps.as_mut() {
             stamps.consume(size);
         }
@@ -2046,7 +2042,7 @@ impl<'a> Socket<'a> {
         repr: &TcpRepr,
         _wire: &[u8],
     ) -> Option<(IpRepr, TcpRepr<'static>)> {
-        #[cfg(feature = "std")]
+        #[cfg(feature = "alloc")]
         if let Some(filter) = &self.receive_filter {
             let keep = filter.keep(_wire);
             if keep == 0 {
@@ -2742,10 +2738,9 @@ impl<'a> Socket<'a> {
         );
         let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
         debug_assert!(len_written == payload_len);
-        #[cfg(feature = "std")]
+        #[cfg(feature = "alloc")]
         if let Some(stamps) = self.receive_timestamps.as_mut() {
-            let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default().as_nanos() as u64;
+            let ns = (cx.receive_clock)();
             stamps.record(self.rx_buffer.len() + payload_offset, len_written, ns);
         }
 

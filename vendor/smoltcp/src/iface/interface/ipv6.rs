@@ -402,7 +402,7 @@ impl InterfaceInner {
             }
         }
 
-        #[cfg(all(feature = "std", feature = "socket-udp"))]
+        #[cfg(all(feature = "alloc", feature = "socket-udp"))]
         match &icmp_repr {
             Icmpv6Repr::DstUnreachable {
                 reason,

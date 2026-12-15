@@ -33,8 +33,7 @@ impl core::fmt::Display for BindError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for BindError {}
+impl core::error::Error for BindError {}
 
 /// Error returned by [`Socket::send`]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -53,8 +52,7 @@ impl core::fmt::Display for SendError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for SendError {}
+impl core::error::Error for SendError {}
 
 /// Error returned by [`Socket::recv`]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -73,8 +71,7 @@ impl core::fmt::Display for RecvError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for RecvError {}
+impl core::error::Error for RecvError {}
 
 /// Type of endpoint to bind the ICMP socket to. See [IcmpSocket::bind] for
 /// more details.
@@ -141,8 +138,8 @@ pub struct Socket<'a> {
     endpoint: Endpoint,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     hop_limit: Option<u8>,
-    #[cfg(all(feature = "std", feature = "socket-raw"))]
-    error_receiver: Option<std::sync::Arc<dyn crate::socket::raw::ErrorReceiver>>,
+    #[cfg(all(feature = "alloc", feature = "socket-raw"))]
+    error_receiver: Option<alloc::sync::Arc<dyn crate::socket::raw::ErrorReceiver>>,
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
@@ -168,7 +165,7 @@ impl<'a> Socket<'a> {
             tx_buffer,
             endpoint: Default::default(),
             hop_limit: None,
-            #[cfg(all(feature = "std", feature = "socket-raw"))]
+            #[cfg(all(feature = "alloc", feature = "socket-raw"))]
             error_receiver: None,
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
@@ -177,11 +174,11 @@ impl<'a> Socket<'a> {
         }
     }
 
-    #[cfg(all(feature = "std", feature = "socket-raw"))]
-    pub fn observe_errors(&mut self, receiver: std::sync::Arc<dyn crate::socket::raw::ErrorReceiver>) {
+    #[cfg(all(feature = "alloc", feature = "socket-raw"))]
+    pub fn observe_errors(&mut self, receiver: alloc::sync::Arc<dyn crate::socket::raw::ErrorReceiver>) {
         self.error_receiver = Some(receiver);
     }
-    #[cfg(all(feature = "std", feature = "socket-raw"))]
+    #[cfg(all(feature = "alloc", feature = "socket-raw"))]
     pub(crate) fn unreachable(&self, outer: &IpRepr, quoted: &IpRepr, code: u8, data: &[u8], interface: u32) {
         if let Endpoint::Ident(id) = self.endpoint {
             if data.len() >= 8 && u16::from_be_bytes([data[4],data[5]]) == id {
@@ -588,12 +585,7 @@ impl<'a> Socket<'a> {
         match self
             .rx_buffer
             .enqueue(icmp_repr.buffer_len(), MessageMetadata { peer: ip_repr.src_addr.into(), local: Some(ip_repr.dst_addr.into()), ip: meta,
-                received_ns: {
-                    #[cfg(feature = "std")]
-                    { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64 }
-                    #[cfg(not(feature = "std"))]
-                    { 0 }
-                }
+                received_ns: (_cx.receive_clock)()
             })
         {
             Ok(packet_buf) => {
@@ -624,12 +616,7 @@ impl<'a> Socket<'a> {
         match self
             .rx_buffer
             .enqueue(icmp_repr.buffer_len(), MessageMetadata { peer: ip_repr.src_addr.into(), local: Some(ip_repr.dst_addr.into()), ip: meta,
-                received_ns: {
-                    #[cfg(feature = "std")]
-                    { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64 }
-                    #[cfg(not(feature = "std"))]
-                    { 0 }
-                }
+                received_ns: (_cx.receive_clock)()
             })
         {
             Ok(packet_buf) => icmp_repr.emit(

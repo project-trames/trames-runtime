@@ -15,6 +15,7 @@ mod bytes;
 mod domain;
 mod locals;
 mod memory;
+mod packet;
 #[path = "../../../../crates/trames-memory/src/userfault/pending.rs"]
 mod pending;
 #[path = "../../../../crates/trames-memory/src/region_layout.rs"]
@@ -106,6 +107,8 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(memory::load);
     arena::isolated(memory::fork);
     arena::isolated(memory::alias);
+    arena::isolated(packet::udp);
+    arena::isolated(packet::tcp);
     arena::isolated(mapping_completion);
     arena::isolated(pending_faults);
     arena::isolated(page_publication);

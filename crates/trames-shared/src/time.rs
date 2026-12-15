@@ -6,6 +6,16 @@ pub use guest::{Instant, SystemTime, SystemTimeError, UNIX_EPOCH};
 #[cfg(feature = "hosted")]
 pub use std::time::{Instant, SystemTime, SystemTimeError, UNIX_EPOCH};
 
+/// Unix wall time for packet metadata. Protocol timers use Instant separately.
+#[inline]
+pub fn unix_nanos() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .min(u128::from(u64::MAX)) as u64
+}
+
 #[cfg(not(feature = "hosted"))]
 mod guest {
     use core::{

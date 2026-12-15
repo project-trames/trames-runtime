@@ -7,7 +7,7 @@ use crate::socket::dns::Socket as DnsSocket;
 use crate::socket::udp::Socket as UdpSocket;
 
 impl InterfaceInner {
-    #[cfg(all(feature = "std", feature = "socket-udp"))]
+    #[cfg(all(feature = "alloc", feature = "socket-udp"))]
     pub(super) fn udp_unreachable(
         &mut self,
         sockets: &mut SocketSet,

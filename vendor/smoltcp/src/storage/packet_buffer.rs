@@ -91,7 +91,7 @@ impl<'a, H> PacketBuffer<'a, H> {
 
     /// Linux UDP admits one full datagram to an empty receive queue even when
     /// it exceeds SO_RCVBUF. Only grow storage after this packet arrives.
-    #[cfg(feature = "std")]
+    #[cfg(feature = "alloc")]
     pub(crate) fn enqueue_oversized_datagram(&mut self, size: usize, header: H) -> Result<&mut [u8], Full> {
         if !self.is_empty() || self.is_full() {
             return Err(Full);

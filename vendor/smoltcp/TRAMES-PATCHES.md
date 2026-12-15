@@ -153,3 +153,12 @@ socket derives eligibility from its close timer and supplies the preceding
 send sequence for the next SYN. The runtime transfers the tuple while it
 owns the fabric transaction. Timestamped data segments account for the
 padded option length in both send readiness and packet construction.
+
+The runtime enables the alloc profile for both deployments. Linux receive
+filters, ICMP error delivery, oversize packet admission and TCP timestamp
+tracking are available with alloc. The interface takes a Unix nanosecond
+clock through `Config::receive_clock`. The runtime supplies its shared clock
+when constructing each node and passes the same time source to direct raw
+packet injection. Protocol timers retain their monotonic input. The
+freestanding link test covers filtered IPv4 UDP delivery and IPv6 TCP
+stream timestamps.

@@ -192,11 +192,7 @@ impl Hub {
             state.packets = state.packets.wrapping_add(1);
             if enqueue {
                 state.bytes += length;
-                let stamp = trames_shared::time::SystemTime::now()
-                    .duration_since(trames_shared::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos()
-                    .min(u128::from(u64::MAX)) as u64;
+                let stamp = trames_shared::time::unix_nanos();
                 state
                     .queue
                     .push_back((bytes[..length].to_vec(), source, stamp));

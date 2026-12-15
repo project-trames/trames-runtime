@@ -208,6 +208,7 @@ pub struct TransportCounters {
 /// methods on the `Interface` in this time (since its `device` field is borrowed
 /// exclusively). However, it is still possible to call methods on its `inner` field.
 pub struct InterfaceInner {
+    pub(crate) receive_clock: fn() -> u64,
     pub(crate) counters: TransportCounters,
     #[cfg(all(feature = "socket-tcp", feature = "alloc"))]
     pub(crate) filled_listeners: alloc::vec::Vec<IpEndpoint>,
@@ -253,6 +254,10 @@ pub struct Config {
     /// The seed doesn't have to be cryptographically secure.
     pub random_seed: u64,
 
+    /// Wall time in Unix nanoseconds for packet arrival timestamps.
+    /// Independent of the monotonic clock used to drive protocol timers.
+    pub receive_clock: fn() -> u64,
+
     /// Set the Hardware address the interface will use.
     ///
     /// # Panics
@@ -270,6 +275,11 @@ impl Config {
     pub fn new(hardware_addr: HardwareAddress) -> Self {
         Config {
             random_seed: 0,
+            #[cfg(feature = "std")]
+            receive_clock: || std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64,
+            #[cfg(not(feature = "std"))]
+            receive_clock: || 0,
             hardware_addr,
             #[cfg(feature = "medium-ieee802154")]
             pan_id: None,
@@ -355,6 +365,7 @@ impl Interface {
             },
             fragmenter: Fragmenter::new(),
             inner: InterfaceInner {
+                receive_clock: config.receive_clock,
                 counters: TransportCounters::default(),
                 #[cfg(all(feature = "socket-tcp", feature = "alloc"))]
                 filled_listeners: alloc::vec::Vec::new(),
@@ -1048,7 +1059,7 @@ impl InterfaceInner {
                 handled_by_raw_socket = true;
                 if !raw_socket.accepts_payload(ip_payload) { continue; }
                 if let Some(packet) = wire_packet {
-                    raw_socket.enqueue_ip_packet(packet, meta.ingress_index);
+                    raw_socket.enqueue_ip_packet(packet, meta.ingress_index, (self.receive_clock)());
                 } else {
                     raw_socket.process(self, ip_repr, ip_payload, meta);
                 }

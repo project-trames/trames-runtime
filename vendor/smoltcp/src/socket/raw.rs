@@ -31,8 +31,7 @@ impl core::fmt::Display for BindError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for BindError {}
+impl core::error::Error for BindError {}
 
 /// Error returned by [`Socket::send`]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -49,8 +48,7 @@ impl core::fmt::Display for SendError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for SendError {}
+impl core::error::Error for SendError {}
 
 /// Error returned by [`Socket::recv`]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -69,34 +67,21 @@ impl core::fmt::Display for RecvError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for RecvError {}
+impl core::error::Error for RecvError {}
 
-pub(super) fn arrival_ns() -> u64 {
-    #[cfg(feature = "std")]
-    { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64 }
-    #[cfg(not(feature = "std"))]
-    { 0 }
-}
-
-/// Original ingress metadata retained with each raw IP datagram.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IpMetadata {
     pub interface: u32,
     pub received_ns: u64,
 }
-impl IpMetadata {
-    fn received(interface: u32) -> Self {
-        Self { interface, received_ns: arrival_ns() }
-    }
-}
+
 pub type PacketMetadata = crate::storage::PacketMetadata<IpMetadata>;
 
 /// A raw IP packet ring buffer.
 pub type PacketBuffer<'a> = crate::storage::PacketBuffer<'a, IpMetadata>;
 
 /// Original ICMP error notification, separate from the raw data filter/queue.
-#[cfg(feature = "std")]
+#[cfg(feature = "alloc")]
 pub trait ErrorReceiver: core::fmt::Debug + Send + Sync {
     fn unreachable(&self, outer: &IpRepr, quoted: &IpRepr, code: u8, data: &[u8], interface: u32) -> bool;
 }
@@ -112,10 +97,10 @@ pub struct Socket<'a> {
     ip_protocol: IpProtocol,
     rx_buffer: PacketBuffer<'a>,
     tx_buffer: PacketBuffer<'a>,
-    #[cfg(feature = "std")]
+    #[cfg(feature = "alloc")]
     linux_receive: bool,
-    #[cfg(feature = "std")]
-    error_receiver: Option<std::sync::Arc<dyn ErrorReceiver>>,
+    #[cfg(feature = "alloc")]
+    error_receiver: Option<alloc::sync::Arc<dyn ErrorReceiver>>,
     icmp_filter: u32,
     icmp6_filter: [u8; 32],
     #[cfg(feature = "async")]
@@ -139,9 +124,9 @@ impl<'a> Socket<'a> {
             ip_protocol,
             rx_buffer,
             tx_buffer,
-            #[cfg(feature = "std")]
+            #[cfg(feature = "alloc")]
             linux_receive: false,
-            #[cfg(feature = "std")]
+            #[cfg(feature = "alloc")]
             error_receiver: None,
             icmp_filter: 0,
             icmp6_filter: [0; 32],
@@ -383,11 +368,11 @@ impl<'a> Socket<'a> {
         self.rx_buffer.payload_bytes_count()
     }
 
-    #[cfg(feature = "std")]
-    pub fn observe_errors(&mut self, receiver: std::sync::Arc<dyn ErrorReceiver>) {
+    #[cfg(feature = "alloc")]
+    pub fn observe_errors(&mut self, receiver: alloc::sync::Arc<dyn ErrorReceiver>) {
         self.error_receiver = Some(receiver);
     }
-    #[cfg(feature = "std")]
+    #[cfg(feature = "alloc")]
     pub(crate) fn unreachable(&self, outer: &IpRepr, quoted: &IpRepr, code: u8, data: &[u8], interface: u32) {
         if self.accepts(&quoted) {
             if let Some(receiver) = &self.error_receiver {
@@ -431,7 +416,7 @@ impl<'a> Socket<'a> {
     }
 
     /// Admit a single oversized datagram when a Linux receive queue is empty.
-    #[cfg(feature = "std")]
+    #[cfg(feature = "alloc")]
     pub fn set_linux_receive(&mut self, enabled: bool) {
         self.linux_receive = enabled;
     }
@@ -452,9 +437,10 @@ impl<'a> Socket<'a> {
         &mut self,
         size: usize,
         interface: u32,
+        received_ns: u64,
     ) -> Result<&mut [u8], crate::storage::Full> {
-        let metadata = IpMetadata::received(interface);
-        #[cfg(feature = "std")]
+        let metadata = IpMetadata { interface, received_ns };
+        #[cfg(feature = "alloc")]
         if self.linux_receive && size > self.rx_buffer.payload_capacity() {
             return self.rx_buffer.enqueue_oversized_datagram(size, metadata);
         }
@@ -463,8 +449,8 @@ impl<'a> Socket<'a> {
 
     /// Queue a complete IP packet after the enclosing interface has selected
     /// this socket. Preserve the original IP header, including its options.
-    pub fn enqueue_ip_packet(&mut self, packet: &[u8], interface: u32) {
-        if let Ok(buf) = self.receive_slot(packet.len(), interface) {
+    pub fn enqueue_ip_packet(&mut self, packet: &[u8], interface: u32, received_ns: u64) {
+        if let Ok(buf) = self.receive_slot(packet.len(), interface, received_ns) {
             buf.copy_from_slice(packet);
             #[cfg(feature = "async")]
             self.rx_waker.wake();
@@ -493,7 +479,7 @@ impl<'a> Socket<'a> {
             total_len
         );
 
-        match self.receive_slot(total_len, meta.ingress_index) {
+        match self.receive_slot(total_len, meta.ingress_index, (cx.receive_clock)()) {
             Ok(buf) => {
                 match ip_repr {
                     #[cfg(feature = "proto-ipv4")]

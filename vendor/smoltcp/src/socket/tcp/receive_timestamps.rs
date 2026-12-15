@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
 
 /// Changes of timestamp along the receive sequence, relative to the first byte
 /// after enabling the option. Absolute offsets survive ring wrap and reassembly.

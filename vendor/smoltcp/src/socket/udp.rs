@@ -27,7 +27,7 @@ pub struct UdpMetadata {
     pub local_port: u16,
     pub meta: PacketMeta,
     /// Wall-clock nanoseconds at ingress when capture is active.
-    #[cfg(feature = "std")]
+    #[cfg(feature = "alloc")]
     pub received_ns: u64,
 }
 
@@ -38,7 +38,7 @@ impl<T: Into<IpEndpoint>> From<T> for UdpMetadata {
             local_address: None,
             local_port: 0,
             meta: PacketMeta::default(),
-            #[cfg(feature = "std")]
+            #[cfg(feature = "alloc")]
             received_ns: 0,
         }
     }
@@ -77,8 +77,7 @@ impl core::fmt::Display for BindError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for BindError {}
+impl core::error::Error for BindError {}
 
 /// Error returned by [`Socket::send`]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -97,8 +96,7 @@ impl core::fmt::Display for SendError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for SendError {}
+impl core::error::Error for SendError {}
 
 /// Error returned by [`Socket::recv`]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -117,11 +115,10 @@ impl core::fmt::Display for RecvError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for RecvError {}
+impl core::error::Error for RecvError {}
 
 /// Optional destination-unreachable delivery to the owner of this binding.
-#[cfg(feature = "std")]
+#[cfg(feature = "alloc")]
 pub trait ErrorReceiver: core::fmt::Debug + Send + Sync {
     /// Return true when this error made an error available to the application.
     fn unreachable(
@@ -145,16 +142,16 @@ pub struct Socket<'a> {
     bind_order: u64,
     specific_bind: bool,
     reusable: bool,
-    #[cfg(feature = "std")]
-    receive_filter: Option<std::sync::Arc<dyn super::ReceiveFilter>>,
+    #[cfg(feature = "alloc")]
+    receive_filter: Option<alloc::sync::Arc<dyn super::ReceiveFilter>>,
     pub(crate) ingress_device: u32,
     pub(crate) reuse_port_group: Option<u64>,
     #[cfg(feature = "alloc")]
     readable_token: Option<u64>,
-    #[cfg(feature = "std")]
+    #[cfg(feature = "alloc")]
     linux_receive: bool,
-    #[cfg(feature = "std")]
-    error_receiver: Option<std::sync::Arc<dyn ErrorReceiver>>,
+    #[cfg(feature = "alloc")]
+    error_receiver: Option<alloc::sync::Arc<dyn ErrorReceiver>>,
     rx_buffer: PacketBuffer<'a>,
     tx_buffer: PacketBuffer<'a>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
@@ -174,15 +171,15 @@ impl<'a> Socket<'a> {
             bind_order: 0,
             specific_bind: false,
             reusable: false,
-            #[cfg(feature = "std")]
+            #[cfg(feature = "alloc")]
             receive_filter: None,
             ingress_device: 0,
             reuse_port_group: None,
             #[cfg(feature = "alloc")]
             readable_token: None,
-            #[cfg(feature = "std")]
+            #[cfg(feature = "alloc")]
             linux_receive: false,
-            #[cfg(feature = "std")]
+            #[cfg(feature = "alloc")]
             error_receiver: None,
             rx_buffer,
             tx_buffer,
@@ -195,17 +192,17 @@ impl<'a> Socket<'a> {
     }
 
     /// Use Linux datagram arrival timestamps and empty-queue receive admission.
-    #[cfg(feature = "std")]
+    #[cfg(feature = "alloc")]
     pub fn enable_linux_receive(&mut self) {
         self.linux_receive = true;
     }
 
-    #[cfg(feature = "std")]
-    pub fn observe_errors(&mut self, receiver: std::sync::Arc<dyn ErrorReceiver>) {
+    #[cfg(feature = "alloc")]
+    pub fn observe_errors(&mut self, receiver: alloc::sync::Arc<dyn ErrorReceiver>) {
         self.error_receiver = Some(receiver);
     }
 
-    #[cfg(feature = "std")]
+    #[cfg(feature = "alloc")]
     pub(crate) fn error_rank(
         &self,
         local: IpEndpoint,
@@ -218,7 +215,7 @@ impl<'a> Socket<'a> {
         .then_some((self.peer.is_some(), self.specific_bind, self.bind_order))
     }
 
-    #[cfg(feature = "std")]
+    #[cfg(feature = "alloc")]
     pub(crate) fn unreachable(
         &self,
         cx: &mut Context,
@@ -256,8 +253,8 @@ impl<'a> Socket<'a> {
     }
 
     /// Set the policy applied to this socket after transport demultiplexing.
-    #[cfg(feature = "std")]
-    pub fn set_receive_filter(&mut self, filter: Option<std::sync::Arc<dyn super::ReceiveFilter>>) {
+    #[cfg(feature = "alloc")]
+    pub fn set_receive_filter(&mut self, filter: Option<alloc::sync::Arc<dyn super::ReceiveFilter>>) {
         self.receive_filter = filter;
     }
 
@@ -690,7 +687,7 @@ impl<'a> Socket<'a> {
         packet: &crate::wire::UdpPacket<&[u8]>,
     ) {
         let payload = packet.payload();
-        #[cfg(feature = "std")]
+        #[cfg(feature = "alloc")]
         let payload = if let Some(filter) = &self.receive_filter {
             let wire = packet.datagram();
             let keep = filter.keep(wire);
@@ -729,12 +726,9 @@ impl<'a> Socket<'a> {
         );
 
         let metadata = UdpMetadata {
-            #[cfg(feature = "std")]
+            #[cfg(feature = "alloc")]
             received_ns: if self.linux_receive {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos() as u64
+                (cx.receive_clock)()
             } else {
                 0
             },
@@ -748,13 +742,13 @@ impl<'a> Socket<'a> {
         let edge = self.readable_token.filter(|_| self.rx_buffer.is_empty());
         #[cfg(feature = "alloc")]
         self.rx_buffer.prepare_datagram(size);
-        #[cfg(feature = "std")]
+        #[cfg(feature = "alloc")]
         let slot = if size > self.rx_buffer.payload_capacity() && self.linux_receive {
             self.rx_buffer.enqueue_oversized_datagram(size, metadata)
         } else {
             self.rx_buffer.enqueue(size, metadata)
         };
-        #[cfg(not(feature = "std"))]
+        #[cfg(not(feature = "alloc"))]
         let slot = self.rx_buffer.enqueue(size, metadata);
         match slot {
             Ok(buf) => {

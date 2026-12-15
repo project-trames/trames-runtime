@@ -624,6 +624,7 @@ fn udp_socket_with_buffers(receive: usize, send: usize) -> udp::Socket<'static> 
 fn make_node(id: u8, now: smoltcp::time::Instant) -> Result<Box<Node>> {
     let mut port = Port::default();
     let mut config = Config::new(HardwareAddress::Ip);
+    config.receive_clock = trames_shared::time::unix_nanos;
     let mut seed = [0; 8];
     getrandom::fill(&mut seed).map_err(|_| NetError(5))?;
     config.random_seed = u64::from_ne_bytes(seed);
@@ -1590,7 +1591,7 @@ impl Node {
                 if let Some(handle) = state.handles.first() {
                     self.sockets
                         .get_mut::<raw::Socket>(*handle)
-                        .enqueue_ip_packet(packet, route.input);
+                        .enqueue_ip_packet(packet, route.input, trames_shared::time::unix_nanos());
                     delivered = true;
                 }
             }

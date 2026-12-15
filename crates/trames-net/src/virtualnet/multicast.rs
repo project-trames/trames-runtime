@@ -567,7 +567,7 @@ impl Inner {
                     if let Some(handle) = state.handles.first() {
                         node.sockets
                             .get_mut::<raw::Socket>(*handle)
-                            .enqueue_ip_packet(packet, index);
+                            .enqueue_ip_packet(packet, index, trames_shared::time::unix_nanos());
                     }
                 }
                 continue;

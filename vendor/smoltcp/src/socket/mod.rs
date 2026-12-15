@@ -34,7 +34,7 @@ mod waker;
 pub(crate) use self::waker::WakerRegistration;
 
 /// Socket-local ingress policy. The input begins with the transport header.
-#[cfg(feature = "std")]
+#[cfg(feature = "alloc")]
 pub trait ReceiveFilter: core::fmt::Debug + Send + Sync {
     /// Return the number of wire bytes to keep, or zero to drop the packet.
     fn keep(&self, packet: &[u8]) -> usize;
