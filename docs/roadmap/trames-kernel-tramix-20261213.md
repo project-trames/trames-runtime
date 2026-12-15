@@ -400,6 +400,8 @@
 
 **第二百四十一批进度**见 [AArch64 Guest 进程目录与 systemd 在线服务管理](../validation/common-kernel-guest-arm-manager-20261215.md)。M6 通过 Debian systemctl 实测常驻 PID 1，覆盖服务启动、重载、重启、停止、失败重置和 Type=notify。两端共 12 次管理器运行完成主动关机及独立读回。无停止动作的原始 PID 1 仍触发看门狗，嵌套 KVM 的单元变更广播仍有连接重置。
 
+**第二百四十二批进度**见 [AArch64 Guest 默认目标、系统总线激活与持续订阅](../validation/common-kernel-guest-arm-subscriptions-20261215.md)。M6 已在 HVF 和嵌套 KVM 验证自定义 default.target、依赖失败、dbus.socket 按需激活及跨重载订阅。36 次主动关机和读回通过，24 次常驻监听共核对 288 个作业结果。私有连接关闭期间仍可见重置警告。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
