@@ -184,7 +184,12 @@ impl Map {
     // Owner is detached. Drop live descriptions and file frames before
     // restoring the zero-filled representation of each used block.
     fn clear(&mut self, id: usize) {
-        self.generation = self.generation.wrapping_add(1);
+        // Record placement is independent of PID and slot reuse. Old
+        // proc maps descriptors must never match a different mm at this id.
+        static SERIAL: AtomicUsize = AtomicUsize::new(1);
+        let generation = SERIAL.load(Relaxed);
+        SERIAL.store(generation.wrapping_add(1), Relaxed);
+        self.generation = generation as u64;
         self.image = None;
         for range in self.touched.ranges() {
             self.mapped[range.clone()].fill(false);
@@ -235,7 +240,7 @@ pub(super) fn init_heap(heap: u64) {
 /// Include mappings that can regain write access with mprotect, even
 /// after close or fork. The open description pins the mount.
 pub(crate) fn has_shared_writer(includes: impl Fn(&Description) -> bool) -> bool {
-    (0..BANKS).any(|id| {
+    spaces::live().any(|id| {
         // SAFETY: remount runs with IRQs masked on the sole dynamic
         // vCPU and holds no map borrow. No callback can schedule.
         let m = unsafe { &*metadata(id) };
@@ -247,7 +252,7 @@ pub(crate) fn has_shared_writer(includes: impl Fn(&Description) -> bool) -> bool
     })
 }
 pub(super) fn revoke_eof() {
-    for id in 0..BANKS {
+    for id in spaces::live() {
         // SAFETY: no map borrow during completion. Inactive owners
         // can still have cached translations under their own ASIDs.
         sparse::revoke_eof(id);
@@ -275,6 +280,7 @@ pub(super) fn revoke_eof() {
 pub(crate) fn retire_files() {
     // A vfork child may only retire its own translations after exec.
     if owner_id() != bank() {
+        spaces::release(bank());
         return;
     }
     let id = owner_id();
@@ -282,19 +288,22 @@ pub(crate) fn retire_files() {
     context::recycle(id);
     with_map(|m| m.clear(id));
     sparse::reset(id);
-    context::select(id);
+    context::select(0);
+    OWNER.store(0, Relaxed);
+    spaces::release(id);
 }
 pub(crate) fn release_files() {
     // Terminal VM exit can leave several address spaces alive. Unpin
     // archive buckets as well as file descriptions before the heap audit.
     context::detach();
-    for id in 0..BANKS {
+    for id in spaces::live() {
         context::recycle(id);
         // SAFETY: no further translations or frame reuse in any bank.
         unsafe { (&mut *metadata(id)).clear(id) };
         sparse::reset(id);
+        spaces::release(id);
     }
-    assert_eq!(frames::bytes(), (0, 0));
+    spaces::shutdown();
 }
 
 pub fn mdwe(a: [u64; 6]) -> Result<u64, u32> {
@@ -345,7 +354,7 @@ pub(super) fn fork(id: usize) {
     }
 }
 
-pub fn install(va: u64, rights: Permissions, page: ImagePage<'_>) {
+pub fn install(va: u64, rights: Permissions, page: ImagePage) {
     assert!(low(va) && va.is_multiple_of(PAGE_SIZE));
     let i = index(va);
     with_map(|m| {
@@ -356,7 +365,7 @@ pub fn install(va: u64, rights: Permissions, page: ImagePage<'_>) {
             Some((true, offset)) => (Origin::Interpreter, offset),
             None => (Origin::Anonymous, 0),
         };
-        let bytes = match page.data {
+        let private = match page.data {
             PageData::Archive(bytes) => {
                 // The detached L3 is empty. First access uses the same
                 // EL1 fault path as a private archive mmap. An empty
@@ -375,10 +384,8 @@ pub fn install(va: u64, rights: Permissions, page: ImagePage<'_>) {
                 };
                 return;
             }
-            PageData::Staged(bytes) => bytes,
+            PageData::Staged(frame) => frame.install(),
         };
-        assert!(bytes.len() <= PAGE_SIZE as usize);
-        let private = Private::new(bytes);
         let frame = private.address();
         if rights.execute {
             clean_code(frame);
@@ -472,6 +479,9 @@ pub(in crate::memory) fn admit(va: u64, access: Access) -> bool {
             if access == Access::Write
                 && unsafe { entry(va).read_volatile() } & crate::memory::RO != 0
             {
+                if frames::shared(private.address()) && !frames::room(1) {
+                    return false;
+                }
                 private.promote();
                 page.update(i);
             }
@@ -482,6 +492,9 @@ pub(in crate::memory) fn admit(va: u64, access: Access) -> bool {
                 return false;
             }
             if access == Access::Write && page.sharing != Sharing::Writable {
+                if !frames::room(1) {
+                    return false;
+                }
                 page.private = Some(Private::owned(frames::duplicate(file.address(false))));
             } else if page.resident {
                 return true;
@@ -495,6 +508,9 @@ pub(in crate::memory) fn admit(va: u64, access: Access) -> bool {
         }
         let zero = page.source == 0 && access != Access::Write;
         if !zero {
+            if !frames::room(1) {
+                return false;
+            }
             let data = if page.source == 0 {
                 &[][..]
             } else {

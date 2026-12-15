@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Private frames are independent of the process slot. Dense leaves and
-//! sparse leaves and their page tables together can name at most COUNT pages even after every
-//! fork has split. Only EL1 on the dynamic boot CPU changes references.
+//! One physical pool for data, table pages and address-space records.
+//! Only EL1 on the dynamic boot CPU changes ownership or references.
 use super::*;
 use core::num::NonZeroU32;
 
 const PER_BANK: usize = ENTRIES + sparse::CAPACITY / PAGE_SIZE as usize;
-const COUNT: usize = BANKS * PER_BANK;
+const COUNT: usize = SEGMENTS * PER_BANK;
 const STATE: u64 = sparse::GRANT + sparse::CONTROL;
 const REFS: u64 = sparse::CONTROL + BLOCK;
 const _: () = assert!(
@@ -20,6 +19,8 @@ struct State {
     live: usize,
     cached: usize,
     next: usize,
+    reserved: usize,
+    high: usize,
     used: [u64; COUNT / 64],
 }
 
@@ -47,7 +48,7 @@ fn address(i: usize) -> u64 {
 
 fn index(pa: u64) -> usize {
     debug_assert!(pa.is_multiple_of(PAGE_SIZE));
-    let (bank, offset) = if pa < EXEC {
+    let (bank, offset) = if pa < FIRST + POOL {
         let delta = pa - FIRST;
         (delta / SIZE, delta % SIZE)
     } else {
@@ -139,9 +140,55 @@ pub(super) fn release(pa: u64) {
     });
 }
 
-// No separate overcommit policy. Dense slots are bounded by their VA
-// window and sparse slots by Space::count + Space::tables,
-// including inherited pages.
+pub(super) fn reserved() -> usize {
+    with(|s| s.reserved)
+}
+pub(super) fn room(pages: usize) -> bool {
+    with(|s| pages <= COUNT - s.live - s.reserved)
+}
+
+// Carve whole bitmap words from the high ends of the disjoint physical
+// grants. All placements follow the same grid, so an untouched run is
+// either demand-zero or the exact record emptied by the last retirement.
+// Once ordinary pages have reached it, scrub before interpreting Rust data.
+const WORDS: usize = spaces::BYTES.div_ceil(64 * PAGE_SIZE as usize);
+const _: () = assert!(PER_BANK.is_multiple_of(64) && ENTRIES.is_multiple_of(64));
+pub(super) fn record() -> Result<u64, u32> {
+    let (pa, dirty) = with(|s| {
+        for segment in (0..SEGMENTS).rev() {
+            let first = segment * PER_BANK / 64;
+            let middle = first + ENTRIES / 64;
+            for (lo, end) in [(middle, first + PER_BANK / 64), (first, middle)] {
+                let mut top = end;
+                while top - lo >= WORDS {
+                    let start = top - WORDS;
+                    let run = &mut s.used[start..top];
+                    if run.iter().all(|word| *word == 0) {
+                        run.fill(u64::MAX);
+                        s.reserved += WORDS * 64;
+                        return Ok((address(start * 64), start * 64 < s.high));
+                    }
+                    top = start;
+                }
+            }
+        }
+        Err(12u32)
+    })?;
+    if dirty {
+        unsafe { (pa as *mut u8).write_bytes(0, spaces::BYTES) }
+    }
+    Ok(pa)
+}
+pub(super) fn free_record(pa: u64) {
+    let first = index(pa) / 64;
+    with(|s| {
+        s.used[first..first + WORDS].fill(0);
+        s.reserved -= WORDS * 64;
+        s.next = s.next.min(first);
+    })
+}
+
+// Single-CPU callers check room for the whole fault or fork before commit.
 pub(super) fn allocate(data: &[u8]) -> u64 {
     let pa = with(|s| {
         while s.used[s.next] == u64::MAX {
@@ -151,6 +198,7 @@ pub(super) fn allocate(data: &[u8]) -> u64 {
         s.used[s.next] |= 1 << bit;
         let i = s.next * 64 + bit;
         s.live += 1;
+        s.high = s.high.max(i + 1);
         // SAFETY: the free bit grants exclusive use of the frame.
         unsafe { refs(i).write(1) };
         address(i)
@@ -192,6 +240,25 @@ impl Clone for Private {
 impl Drop for Private {
     fn drop(&mut self) {
         release(self.address())
+    }
+}
+
+// Exec can only write an unpublished, unshared frame. Consuming
+// this wrapper transfers the sole pin to the installed page.
+pub(crate) struct StagedPage(Private);
+impl StagedPage {
+    pub(crate) fn stage() -> Result<Self, u32> {
+        if !room(1) {
+            return Err(12);
+        }
+        Ok(Self(Private::new(&[])))
+    }
+    pub(crate) fn staging_bytes(&mut self) -> &mut [u8] {
+        // SAFETY: no clone or translation can exist before install.
+        unsafe { core::slice::from_raw_parts_mut(self.0.address() as *mut u8, PAGE_SIZE as usize) }
+    }
+    pub(super) fn install(self) -> Private {
+        self.0
     }
 }
 

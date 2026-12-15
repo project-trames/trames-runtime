@@ -24,10 +24,12 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         if args.native:
-            check(args, folder, volume, cases + [('many', ['probe', 'many'], b'', b'', 0)])
+            check(args, folder, volume, cases + [('many', ['probe', 'many'], b'', b'', 0),
+                                                ('asid', ['probe', 'asid'], b'', b'', 0)])
         for image in args.images:
             print(image, flush=True)
             check(args, folder, volume, cases + [('many', ['probe', 'many-limit'], b'', b'', 0),
+                                                   ('asid', ['probe', 'asid-limit'], b'', b'', 0),
                                                    ('nproc', ['probe', 'nproc'], b'', b'', 0)], image)
 
 

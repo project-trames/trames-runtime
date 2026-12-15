@@ -58,21 +58,20 @@ static uint64_t now(void) {
 // Anonymous child frames and translation tables, outside the disk
 // archive. Do not read this region from the launch bundle.
 enum { CHILD_BASE = 400 << 20, CHILD_BYTES = 110 << 20,
-       // Sparse anonymous backing. One 256 MiB range per process.
+       // Shared physical pool for frames and dynamically allocated address spaces.
        USER_BASE = UINT64_C(12) << 30, USER_BYTES = UINT64_C(16) << 28,
-       EXEC_BASE = USER_BASE + USER_BYTES, EXEC_BYTES = USER_BYTES,
        // Anonymous sparse mappings. EL1 owns the ranges, translation
        // tables and resident frame allocation within this grant.
-       SPARSE_BASE = EXEC_BASE + EXEC_BYTES, SPARSE_STRIDE = 512 << 20,
+       SPARSE_BASE = UINT64_C(20) << 30, SPARSE_STRIDE = 512 << 20,
        SPARSE_DATA = 16 << 20, SPARSE_BYTES = UINT64_C(16) * SPARSE_STRIDE,
        INDEX_BASE = 1 << 30, VOLUME = SPARSE_BASE + SPARSE_BYTES, MAX_VOLUME = (UINT64_C(1) << 36) - VOLUME };
 _Static_assert(RAM <= ENDPOINT && TEXT_VA + TEXT_BYTES <= CHILD_BASE &&
                CHILD_BASE + CHILD_BYTES <= INDEX_BASE &&
-               INDEX_BASE + MAX_VOLUME / 512 * 4 <= (UINT64_C(2) << 30) && (uint64_t)USER_BASE + USER_BYTES <= EXEC_BASE &&
-               (uint64_t)EXEC_BASE + EXEC_BYTES <= SPARSE_BASE &&
+               INDEX_BASE + MAX_VOLUME / 512 * 4 <= (UINT64_C(2) << 30) &&
+               (uint64_t)USER_BASE + USER_BYTES <= SPARSE_BASE &&
                (uint64_t)SPARSE_BASE + SPARSE_BYTES <= (UINT64_C(1) << 36),
                "overlapping Guest grants");
-static bool exec_scratch;
+static bool writable_launch;
 static size_t file_base, file_bytes;
 // Reserve virtual backing only. Default to 1/8 of the private frame
 // budget. Small grants fit below the sparse EL0 range, larger ones can
@@ -98,13 +97,13 @@ static int provider;
 // The dynamic grants and their IPAs are 2 MiB multiples. Align the
 // corresponding host addresses so KVM can use block mappings where Linux
 // backs them with transparent huge pages. Never fault in the reservation
-// eagerly. Sparse metadata, exec staging and the file cache retain
+// eagerly. Leave the sparse grant headers and archive index at
 // the host default granularity.
 static unsigned char *allocate_ram(bool dynamic) {
     const int prot = PROT_READ | PROT_WRITE;
     int flags = MAP_PRIVATE | MAP_ANONYMOUS;
 #if defined(__linux__) && defined(MAP_NORESERVE)
-    // The single-vCPU fixture reserves address slots for *all* processes.
+    // The dynamic fixture reserves the whole guest physical pool.
     // Commit backing only for touched pages, without changing host policy.
     if (dynamic) flags |= MAP_NORESERVE;
 #endif
@@ -120,7 +119,7 @@ static unsigned char *allocate_ram(bool dynamic) {
             // A hint only. Hosts without THP keep the same valid mappings.
             (void)madvise(aligned, dense, MADV_HUGEPAGE);
             // EL1 allocates sparse data frames consecutively even for
-            // scattered VAs. Leave the per-bank roots and metadata alone.
+            // scattered VAs. Leave the grant headers alone.
             for (size_t i = 0; i < SPARSE_BYTES; i += SPARSE_STRIDE)
                 (void)madvise(aligned + dense + i + SPARSE_DATA,
                               SPARSE_STRIDE - SPARSE_DATA, MADV_HUGEPAGE);
@@ -357,9 +356,7 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
                         SPARSE_BASE, SPARSE_BYTES, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
         CHECK(hv_vm_map(ram + RAM + volume_bytes + CHILD_BYTES + USER_BYTES + SPARSE_BYTES,
                         INDEX_BASE, index_bytes, HV_MEMORY_READ | HV_MEMORY_WRITE));
-        if (exec_scratch) {
-            CHECK(hv_vm_map(ram + ram_size - file_bytes - EXEC_BYTES, EXEC_BASE, EXEC_BYTES,
-                            HV_MEMORY_READ | HV_MEMORY_WRITE));
+        if (writable_launch) {
             CHECK(hv_vm_map(ram + ram_size - file_bytes, file_base, file_bytes,
                             HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
         }
@@ -510,12 +507,7 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
             .userspace_addr = (uintptr_t)(ram + RAM + volume_bytes + CHILD_BYTES + USER_BYTES + SPARSE_BYTES),
         };
         CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
-        if (exec_scratch) {
-            region = (struct kvm_userspace_memory_region){
-                .slot = 4, .guest_phys_addr = EXEC_BASE, .memory_size = EXEC_BYTES,
-                .userspace_addr = (uintptr_t)(ram + ram_size - file_bytes - EXEC_BYTES),
-            };
-            CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
+        if (writable_launch) {
             region = (struct kvm_userspace_memory_region){
                 .slot = 5, .guest_phys_addr = file_base, .memory_size = file_bytes,
                 .userspace_addr = (uintptr_t)(ram + ram_size - file_bytes),
@@ -626,7 +618,7 @@ int main(int argc, char **argv) {
     audit_reads = argc == 5 && !strcmp(argv[2], "--store-audit");
     bool writable = listener >= 0 || tty_store || audit_reads || fail_reads || delay_io || early_io || (argc == 5 && !strcmp(argv[2], "--store"));
     launch |= writable;
-    exec_scratch = writable;
+    writable_launch = writable;
 #endif
     bool save_idle = argc == 4 && !strcmp(argv[2], "--save-idle");
     if (save_idle || (argc == 4 && !strcmp(argv[2], "--save"))) save_path = argv[3];
@@ -651,8 +643,9 @@ int main(int argc, char **argv) {
     if (writable && !tty && service_test && !strcmp(service_test, "1")) watchdog = 30;
     // A browser starts extension, agent and terminal hosts in the same VM.
     browser_reset = listener >= 0 && service_test && !strcmp(service_test, "reconnect");
-    browser_control = browser_reset || (listener >= 0 && service_test && !strcmp(service_test, "browser"));
-    if (browser_control) watchdog = 90;
+    bool slow_browser = listener >= 0 && service_test && !strcmp(service_test, "browser-diagnostic");
+    browser_control = slow_browser || browser_reset || (listener >= 0 && service_test && !strcmp(service_test, "browser"));
+    if (browser_control) watchdog = slow_browser ? 300 : 90;
 #endif
     alarm(tty && isatty(STDIN_FILENO) && isatty(output) ? 300 : watchdog);
     FILE *file = fopen(argv[1], "rb");
@@ -667,9 +660,9 @@ int main(int argc, char **argv) {
         index_bytes = (index + BLOCK_BYTES - 1) / BLOCK_BYTES * BLOCK_BYTES;
     }
     if (launch) ram_size = RAM + volume_bytes + CHILD_BYTES + USER_BYTES + SPARSE_BYTES + index_bytes;
-    if (exec_scratch) {
+    if (writable_launch) {
         if (!file_grant(volume_bytes)) return 2;
-        ram_size += EXEC_BYTES + file_bytes;
+        ram_size += file_bytes;
     }
     size_t image_size = launch ? RAM + volume_bytes : RAM;
     unsigned char *ram = allocate_ram(launch);
@@ -687,7 +680,7 @@ int main(int argc, char **argv) {
     if (!restoring) *(uint64_t *)(ram + 0x11f048) = launch;
     if (launch) {
         *(uint64_t *)(ram + 0x11f098) = tty;
-        *(uint64_t *)(ram + 0x11f0a0) = exec_scratch ? EXEC_BASE : 0;
+        *(uint64_t *)(ram + 0x11f0a0) = writable_launch;
         *(uint64_t *)(ram + 0x11f0a8) = file_base;
         *(uint64_t *)(ram + 0x11f0f0) = file_bytes;
         *(uint64_t *)(ram + 0x11f0b0) = CHILD_BASE + CHILD_BYTES;

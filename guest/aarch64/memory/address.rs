@@ -12,6 +12,16 @@ use core::{
 mod backing;
 mod context;
 mod frames;
+mod spaces;
+pub(crate) use frames::StagedPage;
+pub(crate) use spaces::reserve_space;
+pub(crate) fn stack_room(sp: u64) -> bool {
+    frames::room((sparse::STACK_TOP - sp).div_ceil(PAGE_SIZE) as usize + 3)
+}
+pub(crate) fn audit_frames() {
+    assert_eq!(frames::bytes(), (0, 0));
+    assert_eq!(frames::reserved(), 0);
+}
 pub(super) use context::{invalidate, low_entry};
 mod pages;
 pub(crate) use pages::{bind_image, footprint, Maps};
@@ -20,7 +30,7 @@ pub(crate) use sparse::{page_table_kb, prepare_stack, STACK_TOP, STREAMS};
 // Initial threads-max policy budgets one eighth of the frame grants
 // at a nominal 16 KiB per task. Actual allocation stays demand-driven.
 pub(crate) const DEFAULT_THREADS: u32 =
-    (BANKS * (SIZE as usize + sparse::CAPACITY) / (8 * 16384)) as u32;
+    (SEGMENTS * (SIZE as usize + sparse::CAPACITY) / (8 * 16384)) as u32;
 pub(crate) const ADDRESS_BYTES: u64 = SIZE + sparse::SIZE;
 pub(crate) use backing::{changed, Frame as FileFrame};
 pub(super) use pages::admit;
@@ -29,7 +39,7 @@ pub use pages::{brk, install, mapping, mdwe};
 pub(crate) use pages::{has_cold, has_shared_writer, missing};
 pub(crate) use pages::{release_files, retire_files, Mapping, Source};
 
-pub const BANKS: usize = 16;
+const SEGMENTS: usize = 16;
 // Tag every dynamic user leaf, including read-only aliases, zero pages
 // and execute-only pages. Static SMP translations remain global.
 fn user_page(frame: u64, rights: Permissions) -> u64 {
@@ -40,10 +50,9 @@ fn user_page(frame: u64, rights: Permissions) -> u64 {
     }
 }
 // Each 1 GiB L1 block is a sparse EL1-only direct map. L3 entries
-// expose individual private frames to EL0, never the staging block.
+// expose individual private frames to EL0.
 const FIRST: u64 = 12 << 30;
-const POOL: u64 = BANKS as u64 * SIZE;
-const EXEC: u64 = FIRST + POOL;
+const POOL: u64 = SEGMENTS as u64 * SIZE;
 const BLOCK: u64 = 2 << 20;
 const ENTRIES: usize = (SIZE / PAGE_SIZE) as usize;
 // The linked kernel occupies a separate L2 slot just above the ELF window.
@@ -63,16 +72,16 @@ pub(crate) fn usage() -> (usize, usize, usize, usize, usize) {
     let (files, held) = backing::usage();
     let (heap, used) = crate::arena::usage();
     let (resident, cached) = frames::bytes();
-    let dynamic = (0..BANKS).map(sparse::table_pages).sum::<usize>() * PAGE_SIZE as usize;
+    let dynamic = spaces::live().map(sparse::table_pages).sum::<usize>() * PAGE_SIZE as usize;
     // Only reusable frame and heap grants. Exclude archive, permanent tables,
     // reserved stacks and exec staging, none of which can satisfy faults.
-    let total = BANKS * (SIZE as usize + sparse::CAPACITY) + files + heap;
+    let total = SEGMENTS * (SIZE as usize + sparse::CAPACITY) + files + heap;
     (
         total,
-        total - resident - held - used,
+        total - resident - held - used - frames::reserved() * PAGE_SIZE as usize,
         resident - cached - dynamic,
         cached,
-        dynamic + BANKS * sparse::PERMANENT * PAGE_SIZE as usize,
+        dynamic + spaces::live().count() * sparse::PERMANENT * PAGE_SIZE as usize,
     )
 }
 fn extended_heap() -> bool {
@@ -92,7 +101,7 @@ pub(crate) fn archive_window() -> core::ops::Range<usize> {
         || grant != sparse::GRANT
         || !extended_heap()
         || !(10 << 20..=ARCHIVE_MAX).contains(&bytes)
-        || !backing::valid((ARCHIVE + bytes) as u64, scratch_enabled())
+        || !backing::valid((ARCHIVE + bytes) as u64, writable())
         || length != index_bytes(bytes)
         || !bytes.is_multiple_of(BLOCK as usize)
     {
@@ -104,13 +113,13 @@ pub const STACK_SIZE: usize = 8 << 20;
 const _: () = assert!(
     BASE + SIZE <= KERNEL_TEXT
         && KERNEL_TEXT + BLOCK <= TABLES
-        && TABLES + BANKS as u64 * ENTRIES as u64 * 8 <= SMALL_HEAP as u64
+        && TABLES + ENTRIES as u64 * 8 <= SMALL_HEAP as u64
         && EXTENDED_END <= crate::ENDPOINT
         && crate::irq::REDIST as u64 + BLOCK <= INDEX as u64
         && ARCHIVE.is_multiple_of(1 << 30)
         && INDEX + ARCHIVE_MAX / 512 * 4 <= 2 << 30
         && POOL.is_multiple_of(1 << 30)
-        && EXEC + POOL == sparse::GRANT
+        && FIRST + POOL <= sparse::GRANT
 );
 // Process identity and translation owner differ during vfork. The
 // original process remains parked until exec commits or its child exits.
@@ -120,23 +129,9 @@ pub fn owner_id() -> usize {
 }
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
-fn scratch_enabled() -> bool {
+fn writable() -> bool {
     // SAFETY: immutable EL1 launch record, zero on older runners.
-    unsafe { (0x11f0a0 as *const u64).read() == EXEC }
-}
-
-/// # Safety
-/// The caller holds the single-vCPU Files borrow exclusively and drops
-/// this slice before scheduling. No other scratch borrow may be live.
-pub(crate) unsafe fn scratch<'a>() -> &'a mut [u8] {
-    if !scratch_enabled() {
-        return &mut [];
-    }
-    // SAFETY: init maps one disjoint EL1 window per process. Use the
-    // process bank even when vfork borrows its parent's translations.
-    unsafe {
-        core::slice::from_raw_parts_mut((EXEC + bank() as u64 * SIZE) as *mut u8, SIZE as usize)
-    }
+    unsafe { (0x11f0a0 as *const u64).read() == 1 }
 }
 
 pub(super) fn init() {
@@ -144,12 +139,10 @@ pub(super) fn init() {
     // anonymous ranges are fresh and zero-filled, including all L3s.
     unsafe {
         let archive = archive_window();
-        for (addr, size) in [(FIRST, POOL), (EXEC, POOL), (sparse::GRANT, sparse::BYTES)] {
-            if addr != EXEC || scratch_enabled() {
-                for block in (addr..addr + size).step_by(1 << 30) {
-                    let l1 = (0x2000 + (block >> 30) * 8) as *mut u64;
-                    l1.write_volatile(block | PXN | UXN | 0x701);
-                }
+        for (addr, size) in [(FIRST, POOL), (sparse::GRANT, sparse::BYTES)] {
+            for block in (addr..addr + size).step_by(1 << 30) {
+                let l1 = (0x2000 + (block >> 30) * 8) as *mut u64;
+                l1.write_volatile(block | PXN | UXN | 0x701);
             }
         }
         for addr in (TABLES..EXTENDED_END).step_by(BLOCK as usize) {
@@ -177,7 +170,11 @@ fn directory(va: u64) -> *mut u64 {
     (0x3000 + 8 * (va >> 21)) as *mut u64
 }
 fn table(id: usize) -> *mut u64 {
-    (TABLES + id as u64 * ENTRIES as u64 * 8) as *mut u64
+    (if id == 0 {
+        TABLES
+    } else {
+        spaces::base(id) + spaces::TABLE
+    }) as *mut u64
 }
 pub(super) fn entry(va: u64) -> *mut u64 {
     if sparse::contains(va) {
@@ -191,7 +188,7 @@ pub(super) fn init_heap(heap: u64) {
 
 #[inline(never)]
 pub fn fork(id: usize) {
-    assert!(id != 0 && id < BANKS && id != owner_id() && crate::exec::enabled() && !irq::pair());
+    assert!(id != 0 && id != owner_id() && crate::exec::enabled() && !irq::pair());
     context::recycle(id);
     pages::fork(id);
     sparse::fork(id);
@@ -201,7 +198,7 @@ pub fn fork(id: usize) {
 }
 
 pub fn activate(id: usize, owner: usize) {
-    assert!(id < BANKS && owner < BANKS);
+    debug_assert!(spaces::exists(id) && spaces::exists(owner));
     ACTIVE.store(id, Relaxed);
     if owner_id() == owner {
         return;

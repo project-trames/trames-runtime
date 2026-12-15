@@ -228,6 +228,7 @@ pub fn create(
             }
         }
     };
+    let space = memory::reserve_space(bank, plan.share_vm)?;
     let task = reserve()?;
     let mut family = FAMILY.0.borrow_mut();
     let child = &mut family.children[index];
@@ -239,6 +240,7 @@ pub fn create(
         q.release(task);
         return Err(e);
     }
+    space.commit();
     groups::begin(bank, task);
     let borrowed = plan.vfork.then(|| (memory::owner_id(), active()));
     if !plan.share_vm {

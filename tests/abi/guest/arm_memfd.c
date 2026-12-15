@@ -315,6 +315,24 @@ static int launch(void){
     long nx=mem("noexec",8);
     check(nx==5&&call(221,"/proc/self/fd/5",argv,0)==-13);
     closefd(nx);
+    // Hold every process until its siblings exist. Concurrent execs
+    // must not select staging storage by a fixed physical segment id.
+    int gate[2];
+    long children[32];
+    check(!call(59,gate,CE,0));
+    for(int i=0;i<32;i++){
+        long child=call(220,17,0,0);
+        check(child>=0);
+        if(!child){
+            check(call(63,gate[0],buf,1)==1);
+            call(221,argv[0],argv,0);
+            return 250;
+        }
+        children[i]=child;
+    }
+    check(call(64,gate[1],buf,32)==32);
+    for(int i=0;i<32;i++)check(reap(children[i]));
+    closefd(gate[0]);closefd(gate[1]);
     call(221,argv[0],argv,0);
     return 251;
 }

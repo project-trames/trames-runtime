@@ -393,7 +393,8 @@ fn finish_group(status: u64) -> ! {
 fn finish_instance(code: u32) -> ! {
     if exec::enabled() {
         memory::release_files();
-        files::release()
+        files::release();
+        memory::audit_frames()
     }
     schedule::release_group();
     arena::report();

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Permanent single-vCPU translation roots. ASID 0 belongs to the
-//! supervisor bootstrap, 1..=BANKS to the corresponding translation
-//! owners. A vfork borrower runs under its parent's TTBR until exec.
+//! ASID 0 belongs to the bootstrap. Reuse nonzero hardware tags only
+//! after invalidating the previous owner's translations. A vfork borrower
+//! runs under its parent's TTBR until exec.
 use super::*;
 
 // TCR_EL1.A1=0, AS=0. Use only the low eight bits of TTBR0_EL1.ASID.
@@ -10,10 +10,12 @@ use super::*;
 // everywhere. Only bank-private mappings need nG.
 const BOOT: u64 = 0x1000;
 const ROOT_BYTES: u64 = 4 * PAGE_SIZE;
-const _: () = assert!(BANKS <= 255 && ROOT_BYTES + 3 * PAGE_SIZE <= sparse::ROOT_ROOM);
+const _: () = assert!(ROOT_BYTES + 3 * PAGE_SIZE <= sparse::ROOT_ROOM);
 
+const TAGS: usize = 255;
+static RESIDENT: [AtomicUsize; TAGS] = [const { AtomicUsize::new(usize::MAX) }; TAGS];
 fn asid(id: usize) -> u64 {
-    ((id as u64) + 1) << 48
+    ((id % TAGS + 1) as u64) << 48
 }
 fn low(root: u64, va: u64) -> *mut u64 {
     (root + 3 * PAGE_SIZE + (va / PAGE_SIZE) * 8) as *mut u64
@@ -91,21 +93,25 @@ pub(super) fn init(archive: core::ops::Range<usize>) {
             options(nostack)
         );
         map_archive(archive);
-        for id in 0..BANKS {
-            let root = sparse::root(id);
-            (root as *mut u8).copy_from_nonoverlapping(BOOT as *const u8, ROOT_BYTES as usize);
-            let l1 = root + PAGE_SIZE;
-            let l2 = l1 + PAGE_SIZE;
-            (root as *mut u64).write(l1 | 3);
-            (l1 as *mut u64).write(l2 | 3);
-            (l2 as *mut u64).write((l2 + PAGE_SIZE) | 3);
-            for offset in (0..SIZE).step_by(BLOCK as usize) {
-                let slot = (l2 + 8 * ((BASE + offset) / BLOCK)) as *mut u64;
-                slot.write((table(id) as u64 + offset / PAGE_SIZE * 8) | 3);
-            }
+    }
+    create(0);
+    select(0);
+}
+pub(super) fn create(id: usize) {
+    // SAFETY: unpublished root, disjoint from the boot translation tables.
+    unsafe {
+        let root = sparse::root(id);
+        (root as *mut u8).copy_from_nonoverlapping(BOOT as *const u8, ROOT_BYTES as usize);
+        let l1 = root + PAGE_SIZE;
+        let l2 = l1 + PAGE_SIZE;
+        (root as *mut u64).write(l1 | 3);
+        (l1 as *mut u64).write(l2 | 3);
+        (l2 as *mut u64).write((l2 + PAGE_SIZE) | 3);
+        for offset in (0..SIZE).step_by(BLOCK as usize) {
+            let slot = (l2 + 8 * ((BASE + offset) / BLOCK)) as *mut u64;
+            slot.write((table(id) as u64 + offset / PAGE_SIZE * 8) | 3);
         }
     }
-    select(0);
 }
 
 fn switch(ttbr: u64) {
@@ -114,6 +120,11 @@ fn switch(ttbr: u64) {
     unsafe { asm!("dsb ishst", "msr ttbr0_el1, {}", "isb", in(reg) ttbr, options(nostack)) }
 }
 pub(super) fn select(id: usize) {
+    let tag = &RESIDENT[id % TAGS];
+    if tag.load(Relaxed) != id {
+        recycle(id);
+        tag.store(id, Relaxed);
+    }
     switch(sparse::root(id) | asid(id))
 }
 pub(super) fn detach() {

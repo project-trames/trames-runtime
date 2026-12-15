@@ -273,6 +273,61 @@ static int nproc(void){
     check(reap(p) && start(1,FINISH)>0 && join(1));
     return 0;
 }
+// Two generations, each larger than the set of hardware ASIDs. Keep
+// every child alive after writing the same dense and high sparse VAs.
+static volatile word cookie;
+static int spaces(int guest){
+    enum { N=270 };
+    long ids[N];
+    char bytes[N]={0};
+    volatile word *sparse=(void *)six(222,1UL<<38,4096,3,0x100022,-1,0);
+    check((word)sparse==(1UL<<38));
+    cookie=9;
+    *sparse=17;
+    if(guest){
+        long policy=call(56,-100,"/proc/sys/kernel/threads-max",2);
+        check(policy>=0 && set_threads(policy,N+1));
+        closefd(policy);
+    }
+    for(int wave=0;wave<2;wave++){
+        int seen[2];
+        check(!call(59,pipes,0,0) && !call(59,seen,0,0));
+        for(int i=0;i<N;i++){
+            long p=fork();
+            check(p>=0);
+            if(!p){
+                // EOF releases all peers if the parent fails early.
+                closefd(pipes[1]);
+                closefd(seen[0]);
+                word value=pid()+wave*65536;
+                char token=1;
+                if(cookie!=9 || *sparse!=17)die(198);
+                cookie=value;
+                *sparse=~value;
+                struct duration timer[2]={{0,0},{60,0}};
+                if(call(103,0,timer,0) || call(64,seen[1],&token,1)!=1 ||
+                   call(57,seen[1],0,0) ||
+                   call(63,pipes[0],&token,1)!=1 || call(102,0,timer,0) ||
+                   !timer[1].sec || cookie!=value || *sparse!=~value)die(199);
+                die(0);
+            }
+            ids[i]=p;
+        }
+        closefd(pipes[0]);
+        closefd(seen[1]);
+        for(long at=0;at<N;){
+            long n=call(63,seen[0],bytes+at,N-at);
+            check(n>0);
+            at+=n;
+        }
+        closefd(seen[0]);
+        if(guest)check(fork()==-11);
+        check(cookie==9 && *sparse==17 && call(64,pipes[1],bytes,N)==N);
+        closefd(pipes[1]);
+        for(int i=N-1;i>=0;i--)check(reap(ids[i]));
+    }
+    return 0;
+}
 static int zombies(void){
     long ids[160];
     for(int i=0;i<160;i++){
@@ -291,6 +346,7 @@ int main(int argc,char **argv) {
     check(argc==2);
     parent=pid();
     switch(argv[1][0]) {
+    case 'a':return spaces(argv[1][4]=='-');
     case 'z':return zombies();
     case 'g':return terminate_many();
     case 'n':return nproc();

@@ -75,9 +75,6 @@ impl Pending {
         let identity = process::ExecIdentity::new()?;
         let readable = core::cell::Cell::new(true);
         let image = Image {
-            // SAFETY: the active bank is isolated. The exclusive Files borrow
-            // covers the entire launch, and no scratch reference escapes it.
-            scratch: unsafe { memory::scratch() },
             stage: &mut self.stage,
             root: &files.root,
             cwd: files.cwd,

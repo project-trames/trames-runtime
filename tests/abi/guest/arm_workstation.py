@@ -42,6 +42,21 @@ def combined(args):
     return data.getvalue()
 
 
+class DiagnosticClient(Marionette):
+    """Measure WebDriver round trips without recording keys or credentials."""
+
+    def command(self, name, parameters):
+        if name != 'WebDriver:PerformActions':
+            return super().command(name, parameters)
+        event = parameters['actions'][0]
+        start = time.monotonic()
+        try:
+            return super().command(name, parameters)
+        finally:
+            print('actions', event['type'], len(event['actions']),
+                  round(time.monotonic() - start, 3), flush=True)
+
+
 def check(args, image, data, folder):
     ram, disk = folder / 'boot.ram', folder / 'disk'
     env = dict(ENV, HOME='/tmp', TMPDIR='/tmp', SHELL='/bin/dash')
@@ -57,7 +72,8 @@ def check(args, image, data, folder):
     start = time.monotonic()
 
     def visit(address):
-        client = Marionette(address[1], start + 76)
+        client = (DiagnosticClient(address[1], start + 280) if args.diagnostic else
+                  Marionette(address[1], start + 76))
         with client.socket:
             session = client.command('WebDriver:NewSession', {})['capabilities']
             if (session['browserName'], session['platformName']) != ('firefox', 'linux'):
@@ -82,7 +98,8 @@ def check(args, image, data, folder):
         return failure
 
     failure, fields = launch(args.runner, ram, disk, visit, port=2828, capacity=CAPACITY,
-                             environment=dict(ENVIRONMENT, TRAMES_GUEST_SERVICE_TEST='browser'))
+                             environment=dict(ENVIRONMENT, TRAMES_GUEST_SERVICE_TEST=(
+                                 'browser-diagnostic' if args.diagnostic else 'browser')))
     script = Path(__file__).with_name('arm_code_storage.js').read_text() + """
         const read = name => require('node:fs').readFileSync('/tmp/work/' + name, 'utf8');
         assert.equal(read('note.txt'), 'seeddraft');
@@ -103,10 +120,14 @@ def check(args, image, data, folder):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--diagnostic', action='store_true',
+                        help='trace slow nested guests beyond the normal 76 s deadline')
     for name in ('package', 'manifest', 'root', 'debian', 'runner', 'init', 'firefox', 'fonts'):
         parser.add_argument(name, type=Path)
     parser.add_argument('images', type=Path, nargs='+')
     args = parser.parse_args()
+    if args.diagnostic:
+        print('diagnostic only, 280 s browser deadline', flush=True)
     data = combined(args)
     for image in args.images:
         print(image, 'archive', len(data), flush=True)

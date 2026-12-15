@@ -48,10 +48,13 @@ pub(crate) fn cold_buffer(at: u64, len: usize, write: bool) -> Option<FileFrame>
     let access = if write { Access::Write } else { Access::Read };
     address::missing(at, len as u64, access).map(|(_, source)| source)
 }
-pub(crate) use address::{changed, release_files, retire_files, scratch, Mapping, Source};
+pub(crate) use address::{
+    audit_frames, changed, release_files, reserve_space, retire_files, stack_room, Mapping, Source,
+    StagedPage,
+};
 pub(crate) use demand::{finish_fault, prepare, prepare_input, user_fault};
 
-pub use address::{activate, bank, fork, install, mdwe, owner_id, replace, BANKS, STACK_SIZE};
+pub use address::{activate, bank, fork, install, mdwe, owner_id, replace, STACK_SIZE};
 fn owner() -> &'static SpinLock<Space> {
     &SPACE
 }

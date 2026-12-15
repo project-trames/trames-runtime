@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Dynamic EL1 process timers. Absolute counter deadlines share CNTV with
 //! preemption, memory recalls and blocking waits. No host clock or worker.
+use crate::schedule::Slots;
 use crate::{irq, memory, schedule::family, time};
 use core::{
     cell::RefCell,
@@ -11,6 +12,7 @@ use trames_kernel::timers::{Arm, Input, State};
 
 #[derive(Default)]
 struct Timers {
+    expired: u8,
     timers: [State; 3],
     user: Duration,
     prof: Duration,
@@ -35,9 +37,8 @@ impl Timers {
             .min()
     }
 }
-#[derive(Default)]
 struct Table {
-    banks: [Option<Timers>; memory::BANKS],
+    banks: Slots<Option<Timers>>,
     real: Option<u64>,
     // Some only while a task runs. An EL1 sample stops at handoff, never
     // at the end of a blocking wait or a later task's return to EL0.
@@ -48,7 +49,7 @@ struct Local(RefCell<Table>);
 // crosses delivery, user access, WFI or a scheduler handoff.
 unsafe impl Sync for Local {}
 static TABLE: Local = Local(RefCell::new(Table {
-    banks: [const { None }; memory::BANKS],
+    banks: Slots::new([const { None }; 16]),
     real: None,
     running: None,
 }));
@@ -118,6 +119,12 @@ extern "C" fn resume_intervals() {
 pub fn real_pending() -> bool {
     TABLE.0.borrow().real.is_some()
 }
+pub(crate) fn prepare(id: usize) -> Result<(), u32> {
+    TABLE.0.borrow_mut().banks.ensure(id, || None)
+}
+pub(crate) fn shutdown() {
+    TABLE.0.borrow_mut().banks = Slots::new([const { None }; 16]);
+}
 pub fn release() {
     let mut table = TABLE.0.borrow_mut();
     if table.banks[memory::bank()].take().is_some() {
@@ -127,24 +134,33 @@ pub fn release() {
 }
 
 pub fn expire() {
-    let mut signals = [0u8; memory::BANKS];
-    {
+    let count = {
         let mut table = TABLE.0.borrow_mut();
         let (now, ticks) = time::sample(1);
         table.charge(now, false);
-        for (entry, mask) in table.banks.iter_mut().zip(&mut signals) {
-            let Some(b) = entry else { continue };
+        for i in 0..table.banks.len() {
+            let Some(b) = &mut table.banks[i] else {
+                continue;
+            };
             for i in 0..3 {
                 let sample = b.clock(i, now);
                 let t = &mut b.timers[i];
                 if t.deadline().is_some_and(|d| t.expire(d, sample)) {
-                    *mask |= 1 << i;
+                    b.expired |= 1 << i;
                 }
             }
         }
         table.refresh(now, ticks);
-    }
-    for (bank, mask) in signals.into_iter().enumerate().filter(|(_, m)| *m != 0) {
+        table.banks.len()
+    };
+    // Deliver outside the table borrow without allocating on the IRQ path.
+    for bank in 0..count {
+        let mask = TABLE.0.borrow_mut().banks[bank]
+            .as_mut()
+            .map_or(0, |t| core::mem::take(&mut t.expired));
+        if mask == 0 {
+            continue;
+        }
         for (i, sig) in [14, 26, 27].into_iter().enumerate() {
             if mask & (1 << i) != 0 {
                 family::timer_signal(bank, sig);

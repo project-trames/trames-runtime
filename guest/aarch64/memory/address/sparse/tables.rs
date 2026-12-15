@@ -24,7 +24,7 @@ pub(super) fn find(id: usize, va: u64) -> Option<*mut u64> {
 
 // Reserve the whole missing path before publishing any new descriptor.
 // The caller has already reserved space for any private data frame.
-pub(super) fn ensure(id: usize, va: u64, tables: &mut usize, limit: usize) -> Option<*mut u64> {
+pub(super) fn ensure(id: usize, va: u64, tables: &mut usize, data: usize) -> Option<*mut u64> {
     assert!(contains(va));
     let mut page = root(id);
     for shift in [39, 30, 21] {
@@ -36,7 +36,7 @@ pub(super) fn ensure(id: usize, va: u64, tables: &mut usize, limit: usize) -> Op
             page = link.read_volatile() & FRAME;
             if page == 0 {
                 let total = *tables + ((shift - 12) / 9) as usize;
-                if total > limit {
+                if !frames::room(total - *tables + data) {
                     return None;
                 }
                 let leaf = frames::allocate(&[]);

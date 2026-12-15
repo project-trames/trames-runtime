@@ -74,7 +74,7 @@ def probe(runner, image, volume, folder, program, native=None):
     report = run(runner, folder / 'probe.ram', ram, b'', 0x4d350000,
                  (folder / 'private', '8192'), process=True, child_signal=11)
     print('capacity', *report, flush=True)
-    if report[:2] != (16, 1) or report[3] != 16:
+    if report[:2] != (32, 1) or report[3] != 32:
         raise ValueError(report)
 
 

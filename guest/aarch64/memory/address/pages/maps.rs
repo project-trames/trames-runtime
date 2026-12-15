@@ -33,6 +33,11 @@ impl Maps {
         let Some((bank, generation)) = self.space else {
             return Ok(Vec::new());
         };
+        // An open maps descriptor can outlive the final mm reference
+        // while a zombie still owns the proc row. Never follow a freed run.
+        if !spaces::exists(bank) {
+            return Ok(Vec::new());
+        }
         // SAFETY: no concurrent edits, scheduling, provider I/O or access
         // to user buffers until the entire metadata walk has returned.
         let map = unsafe { &*metadata(bank) };

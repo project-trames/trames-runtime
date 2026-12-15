@@ -23,28 +23,33 @@ impl Group {
     }
 }
 
-struct Local(RefCell<Group>);
-// SAFETY: only the dynamic single-vCPU profile mutates these cells.
-// Static CPUs use the constant initial PID without reading the cells.
-unsafe impl Sync for Local {}
-static GROUPS: [Local; memory::BANKS] = {
-    let mut groups = [const { Local(RefCell::new(Group::new(0, 0))) }; memory::BANKS];
+type Local = RefCell<Group>;
+struct Registry(core::cell::UnsafeCell<Slots<Local>>);
+// SAFETY: dynamic groups are only accessed on CPU 0 with IRQs masked.
+// Growth happens before publication, outside all group visits and borrows.
+// Static CPUs use the constant initial PID without reading these cells.
+unsafe impl Sync for Registry {}
+const fn initial() -> Slots<Local> {
+    let mut groups = [const { RefCell::new(Group::new(0, 0)) }; BOOT];
     core::mem::forget(core::mem::replace(
         &mut groups[0],
-        Local(RefCell::new(Group::new(1, 1))),
+        RefCell::new(Group::new(1, 1)),
     ));
-    groups
-};
-
+    Slots::new(groups)
+}
+static GROUPS: Registry = Registry(core::cell::UnsafeCell::new(initial()));
+fn groups() -> &'static Slots<Local> {
+    unsafe { &*GROUPS.0.get() }
+}
 fn here() -> &'static RefCell<Group> {
-    &GROUPS[memory::bank()].0
+    &groups()[memory::bank()]
 }
 
 pub(crate) fn pid(bank: usize) -> u32 {
     if bank == 0 {
         1
     } else {
-        GROUPS[bank].0.borrow().pid
+        groups()[bank].borrow().pid
     }
 }
 
@@ -53,16 +58,16 @@ pub(crate) fn task_pid(slot: usize) -> u32 {
 }
 
 pub(super) fn inspect(pid: u32) -> Option<(TaskSet, bool)> {
-    GROUPS
+    groups()
         .iter()
-        .map(|g| g.0.borrow())
+        .map(|g| g.borrow())
         .find(|g| g.pid == pid && !g.members.is_empty())
         .map(|g| (g.members.clone(), g.stopped))
 }
 pub(super) fn release() {
-    for group in &GROUPS {
-        *group.0.borrow_mut() = Group::new(0, 0);
-    }
+    // Terminal shutdown. Release overflow blocks as well as membership sets.
+    unsafe { *GROUPS.0.get() = initial() };
+    crate::interval::shutdown();
 }
 pub fn member(slot: usize) -> bool {
     here().borrow().members.contains(slot)
@@ -71,14 +76,19 @@ pub(super) fn isolated() -> bool {
     here().borrow().members.len() == 1
 }
 pub(super) fn vacant() -> Result<usize, u32> {
-    (1..memory::BANKS)
-        .find(|&id| GROUPS[id].0.borrow().members.is_empty())
-        .ok_or(11)
+    // No group reference is retained across a process creation.
+    let table = unsafe { &mut *GROUPS.0.get() };
+    let id = (1..table.len())
+        .find(|&id| table[id].borrow().members.is_empty())
+        .unwrap_or(table.len());
+    table.ensure(id, || RefCell::new(Group::new(0, 0)))?;
+    crate::interval::prepare(id)?;
+    Ok(id)
 }
 pub(super) fn begin(bank: usize, task: Key) {
     let mut group = Group::new(task.tid, 0);
     group.members.insert(task.slot);
-    *GROUPS[bank].0.borrow_mut() = group;
+    *groups()[bank].borrow_mut() = group;
 }
 pub(in crate::schedule) fn join(task: Key) {
     here().borrow_mut().members.insert(task.slot);
@@ -103,7 +113,7 @@ pub fn visit_siblings(mut visit: impl FnMut(u32, &mut process::State)) {
 }
 
 pub(super) fn recipient(pid: u32, sig: u32) -> Option<Key> {
-    let group = GROUPS.iter().map(|g| g.0.borrow()).find(|g| g.pid == pid)?;
+    let group = groups().iter().map(|g| g.borrow()).find(|g| g.pid == pid)?;
     // Prefer an unmasked member, retaining one pending signal if all
     // block it. A slot formerly owned by the leader may now be unrelated.
     let result = keys(&group.members).min_by_key(|key| {
@@ -158,7 +168,7 @@ pub(super) fn stop() {
 }
 
 pub(super) fn resume(bank: usize) {
-    let cell = &GROUPS[bank].0;
+    let cell = &groups()[bank];
     let mut g = cell.borrow_mut();
     if !g.stopped {
         return;

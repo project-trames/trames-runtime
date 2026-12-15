@@ -11,7 +11,7 @@ from arm_memfd import native
 CASES = {'a': 'attributes', 'd': 'dense', 's': 'sparse', 'f': 'memfd', 'w': 'disk',
          'l': 'lifetime', 't': 'tmpfs', 'm': 'mount', 'e': 'exec', 'p': 'credentials', 'h': 'heap',
          'b': 'wide', 'c': 'mixed', 'u': 'reclaim', 'g': 'growth',
-         'z': 'terabytes', 'j': 'accounting', 'v': 'windows'}
+         'z': 'terabytes', 'j': 'accounting', 'v': 'windows', 'k': 'pooled'}
 
 
 def main():
@@ -24,7 +24,7 @@ def main():
     args = parser.parse_args()
     archive = userspace(args.root, (), (LD, 'libc.so.6'), {'usr/bin/probe': args.probe.read_bytes()})
     if args.native:
-        for k in 'adsfwlbcugz':
+        for k in 'adsfwlbcugzk':
             native(args, k, CASES)
     for image in args.images:
         print(image, flush=True)

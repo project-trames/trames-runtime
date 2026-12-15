@@ -141,6 +141,13 @@ static int lifetime(void){
     check(call(64,gate[1],"x",1)==1 && !six(95,1,child,info,4|0x1000000,0,0));
     long zombie=open(name);
     check(zombie>=0 && call(63,zombie,text,8)==0);
+    // The old mm can disappear while its PID and proc row are still
+    // waitable. The descriptor must stay at EOF even after slot reuse.
+    check(!call(62,fd,0,0) && !call(63,fd,text,8));
+    long reuse=fork();
+    if(!reuse){check(call(63,gate[0],text,1)==1);return 0;}
+    check(reuse>0 && !call(62,fd,0,0) && !call(63,fd,text,8));
+    check(call(64,gate[1],"x",1)==1 && reap(reuse));
     check(reap(child));
     long replacement=fork();
     if(!replacement){check(!later());return 0;}
@@ -162,6 +169,29 @@ static int mount_maps(void){
 #define P 4096
 #define fixed(a,n,p,f,d,o) six(222,a,n,p,(f)|16,d,o)
 #define byte(a) (*(volatile unsigned char *)(a))
+// Populate more than one sparse grant segment in one address space.
+// Split distant inherited leaves, then reclaim and fault them back as zero.
+static int pooled(void){
+    const word size=512UL<<20;
+    long p=map(size,3,0x22,-1,0);
+    check(p>0);
+    for(word i=0;i<size;i+=P)byte(p+i)=1+i/P%251;
+    long child=fork();
+    if(!child){
+        for(word i=0;i<size;i+=2UL<<20){
+            check(byte(p+i)==1+i/P%251);
+            byte(p+i)=0;
+        }
+        byte(p+size-P)=0;
+        return 0;
+    }
+    check(reap(child));
+    for(word i=0;i<size;i+=P)check(byte(p+i)==1+i/P%251);
+    check(!call(233,p,size,4));
+    for(word i=0;i<size;i+=2UL<<20)check(!byte(p+i));
+    check(!byte(p+size-P) && !call(215,p,size,0));
+    return 0;
+}
 static int wide_archive(void){
     long f=open("/proc/self/exe"),m=open(MAPS);
     const word size=512UL<<20;
@@ -326,6 +356,7 @@ static int windows(void){
 int main(int argc,char **argv){
     check(argc==2);
     switch(argv[1][0]){
+        case 'k':return pooled();
         case 'z':return terabytes(0);
         case 'j':return terabytes(1);
         case 'v':return windows();

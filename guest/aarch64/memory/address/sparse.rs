@@ -21,7 +21,7 @@ use trames_execution::{
 
 pub(super) const GRANT: u64 = 20 << 30;
 pub(super) const STRIDE: u64 = 512 << 20;
-pub(super) const BYTES: u64 = STRIDE * BANKS as u64;
+pub(super) const BYTES: u64 = STRIDE * SEGMENTS as u64;
 // Permanent supervisor roots. All sparse descendants use the frame pool.
 const ROOT: u64 = 3 << 20;
 // Bank zero reserves two MiB for optional EL1 stream rings.
@@ -29,11 +29,19 @@ pub(crate) const STREAMS: u64 = GRANT + (4 << 20);
 // The dense map fits in each bank's supervisor gap, beyond all stream rings.
 const METADATA: u64 = 6 << 20;
 pub(super) fn metadata(id: usize) -> *mut pages::Map {
-    (base(id) + METADATA) as *mut pages::Map
+    (if id == 0 {
+        GRANT + METADATA
+    } else {
+        spaces::base(id) + spaces::MAP
+    }) as *mut pages::Map
 }
 pub(super) const ROOT_ROOM: u64 = STREAMS - GRANT - ROOT;
 pub(super) fn root(id: usize) -> u64 {
-    base(id) + ROOT
+    if id == 0 {
+        GRANT + ROOT
+    } else {
+        spaces::base(id)
+    }
 }
 pub(super) const DATA: u64 = 16 << 20;
 pub(super) const CAPACITY: usize = (STRIDE - DATA) as usize;
@@ -48,13 +56,10 @@ pub(crate) const SIZE: u64 = FIRST - START + END - HIGH;
 pub(crate) const STACK_TOP: u64 = END;
 const STACK_LOW: u64 = STACK_TOP - STACK_SIZE as u64;
 const GUARD: u64 = 256 * PAGE_SIZE;
-const PAGES: usize = CAPACITY / PAGE_SIZE as usize;
-
-struct Space {
+pub(super) struct Space {
     ranges: Ranges<65536>,
     files: Files,
-    // Private frames consume this bank's COW allowance. Shared volume
-    // translations retain their clean frame in the file interval instead.
+    // Shared volume translations retain their clean frame in the file interval.
     count: usize,
     tables: usize,
     volume: usize,
@@ -152,12 +157,12 @@ pub(crate) fn page_table_kb(id: usize) -> usize {
     (PERMANENT + table_pages(id)) * (PAGE_SIZE as usize / 1024)
 }
 
-fn base(id: usize) -> u64 {
-    GRANT + id as u64 * STRIDE
-}
-
 fn state(id: usize) -> *mut Space {
-    base(id) as *mut Space
+    (if id == 0 {
+        GRANT
+    } else {
+        spaces::base(id) + spaces::SPARSE
+    }) as *mut Space
 }
 
 fn active<T>(f: impl FnOnce(&mut Space) -> T) -> T {
@@ -216,7 +221,7 @@ pub(super) fn fork(child: usize) {
                 }
                 // Same path as the parent, charged against the child's
                 // independent allowance. No allocation for vacant spans.
-                tables::ensure(child, va, &mut dst.tables, src.tables)
+                tables::ensure(child, va, &mut dst.tables, 0)
                     .unwrap()
                     .write_volatile(pte);
             });
@@ -348,6 +353,9 @@ pub(super) fn admit(va: u64, access: Access) -> bool {
         }
         if old != 0 && old != ZERO && !volume(old) {
             if frames::shared(old) {
+                if !frames::room(1) {
+                    return false;
+                }
                 let copy = frames::duplicate(old);
                 publish(aligned, translation(copy, rights, false));
                 frames::release(old);
@@ -371,13 +379,11 @@ pub(super) fn admit(va: u64, access: Access) -> bool {
         } else {
             file.is_some() || write
         };
-        let Some(limit) = PAGES.checked_sub(s.count + usize::from(private)) else {
-            return false;
-        };
-        if s.tables > limit {
+        let data = usize::from(private);
+        if !frames::room(data) {
             return false;
         }
-        let Some(ptr) = tables::ensure(id, va, &mut s.tables, limit) else {
+        let Some(ptr) = tables::ensure(id, va, &mut s.tables, data) else {
             return false;
         };
         let frame = if let Some(clean) = clean {

@@ -214,7 +214,7 @@ replaced:
     expect 134, 0
     ldr x0, [sp]
     cbnz x0, fail
-    // Keep all fifteen child address spaces live until the capacity and
+    // Keep all thirty-one child address spaces live until the capacity and
     // WNOHANG checks complete, regardless of host preemption. The last
     // child has its own gate so earlier exits cannot satisfy its wait.
     mov x25, #23
@@ -236,11 +236,8 @@ replaced:
     b.lt fail
     mov x20, x0
     add x21, x21, #1
-    cmp x21, #16
+    cmp x21, #32
     b.ne 2b
-    mov x0, #17
-    mov x1, #0
-    expect 220, -11
     mov x0, #1
     mov x1, x20
     mov x2, sp
@@ -253,9 +250,9 @@ replaced:
     mov x25, #24
     mov x0, x23
     mov x1, sp
-    mov x2, #14
-    expect 64, 14
-    // Observe one earlier exit without consuming it. All sixteen
+    mov x2, #30
+    expect 64, 30
+    // Observe one earlier exit without consuming it. All thirty-two
     // reaps (including the later slot reuse) are still required.
     mov x0, #0
     mov x1, #0
@@ -280,9 +277,10 @@ replaced:
     cmp x0, x20
     b.ne fail
     ldr w0, [sp]
-    cmp w0, #3840
+    mov w9, #7936
+    cmp w0, w9
     b.ne fail
-    .rept 14
+    .rept 30
     mov x0, #-1
     mov x1, sp
     mov x2, #0
@@ -310,7 +308,7 @@ replaced:
     mov x0, #0
     call 94
 gated:
-    cmp x21, #15
+    cmp x21, #31
     csel x0, x26, x22, eq
     mov x1, sp
     mov x2, #1

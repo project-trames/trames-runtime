@@ -23,6 +23,7 @@ struct Input {
     metadata: Vec<(Range<usize>, Vec<u8>)>,
     plan: Option<Box<Plan>>,
     segment: usize,
+    partial: Option<crate::memory::StagedPage>,
     copied: usize,
 }
 
@@ -114,13 +115,8 @@ impl Input {
         Ok(())
     }
 
-    fn stage(
-        &mut self,
-        reader: &mut Reader<'_>,
-        id: usize,
-        scratch: &mut [u8],
-    ) -> Result<&Plan, u32> {
-        let plan = self.plan.as_deref().unwrap();
+    fn stage(&mut self, reader: &mut Reader<'_>, id: usize) -> Result<&mut Plan, u32> {
+        let plan = self.plan.as_deref_mut().unwrap();
         if plan.archive.is_some() {
             return Ok(plan);
         }
@@ -128,9 +124,23 @@ impl Input {
         // segments. The interpreter's bias is above the application's end.
         for segment in &plan.segments[self.segment..] {
             let (start, end, _) = segment.file_range(plan.length);
-            let at = (segment.base - BASE) as usize;
-            let dest = scratch.get_mut(at..at + (end - start)).ok_or(12u32)?;
-            reader.read(id, start, dest, &mut self.copied)?;
+            // Keep the incomplete page across a parked read. Advance the
+            // segment cursor only for bytes that were actually copied.
+            let page = super::PAGE_SIZE as usize;
+            while self.copied < end - start {
+                let offset = self.copied / page * page;
+                if self.copied == offset && self.partial.is_none() {
+                    plan.staged.try_reserve(1).map_err(|_| 12u32)?;
+                    self.partial = Some(crate::memory::StagedPage::stage()?);
+                }
+                let dest = self.partial.as_mut().unwrap().staging_bytes();
+                let len = page.min(end - start - offset);
+                let mut copied = self.copied - offset;
+                let result = reader.read(id, start + offset, &mut dest[..len], &mut copied);
+                self.copied = offset + copied;
+                result?;
+                plan.staged.push_back(self.partial.take().unwrap());
+            }
             self.copied = 0;
             self.segment += 1;
         }
@@ -144,8 +154,7 @@ impl Stage {
         root: &Root,
         name: &[u8],
         resolve: impl Fn(&[u8]) -> Result<usize, u32>,
-        scratch: &mut [u8],
-    ) -> Result<(&Plan, Option<&Plan>), u32> {
+    ) -> Result<(&mut Plan, Option<&mut Plan>), u32> {
         self.missing = None;
         let mut reader = Reader {
             root,
@@ -153,7 +162,7 @@ impl Stage {
         };
         let program = resolve(name)?;
         self.app.inspect::<A>(&mut reader, program, BASE)?;
-        let app = self.app.stage(&mut reader, program, scratch)?;
+        let app = self.app.stage(&mut reader, program)?;
         let Some(path) = app.interpreter.as_deref() else {
             self.inputs = (program, None);
             return Ok((app, None));
@@ -161,7 +170,7 @@ impl Stage {
         let loader = resolve(path)?;
         let bias = app.layout.end.next_multiple_of(65536);
         self.ld.inspect::<A>(&mut reader, loader, bias)?;
-        let ld = self.ld.stage(&mut reader, loader, scratch)?;
+        let ld = self.ld.stage(&mut reader, loader)?;
         self.inputs = (program, Some(loader));
         Ok((app, Some(ld)))
     }

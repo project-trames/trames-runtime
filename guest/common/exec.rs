@@ -36,20 +36,21 @@ pub struct Start {
     pub sp: u64,
 }
 
-/// Only immutable archive bytes outlive the launch. The next exec can
-/// overwrite staging even if it fails before replacing the old image.
-pub struct ImagePage<'a> {
-    pub data: PageData<'a>,
+/// Immutable archive data can be faulted in later. A mutable source
+/// transfers its private staging frame at the successful exec commit.
+pub struct ImagePage {
+    pub data: PageData,
     // BSS outside the file's last page is anonymous.
     pub file: Option<(bool, u64)>,
 }
 
-pub enum PageData<'a> {
+pub enum PageData {
     Archive(&'static [u8]),
-    Staged(&'a [u8]),
+    Staged(crate::memory::StagedPage),
 }
 
 struct Plan {
+    staged: alloc::collections::VecDeque<crate::memory::StagedPage>,
     length: usize,
     archive: Option<&'static [u8]>,
     interpreter: Option<Vec<u8>>,
@@ -127,6 +128,7 @@ impl Plan {
             return Err(0xe014);
         }
         Ok(Self {
+            staged: Default::default(),
             length,
             archive,
             interpreter,
@@ -145,12 +147,7 @@ impl Plan {
         Err(0xe017)
     }
 
-    fn install<A: GuestAbi>(
-        &self,
-        loader: bool,
-        scratch: &[u8],
-        page: &impl Fn(u64, Permissions, ImagePage<'_>),
-    ) {
+    fn install<A: GuestAbi>(&mut self, loader: bool, page: &impl Fn(u64, Permissions, ImagePage)) {
         for s in &self.segments {
             let (start, end, file_pages) = s.file_range(self.length);
             let (file, anon) = s.protections::<A>();
@@ -161,8 +158,11 @@ impl Plan {
                 let data = if let Some(bytes) = self.archive {
                     PageData::Archive(&bytes[start + at..start + limit])
                 } else {
-                    let base = (s.base - BASE) as usize;
-                    PageData::Staged(&scratch[base + at..base + limit])
+                    if limit == at {
+                        PageData::Archive(&[])
+                    } else {
+                        PageData::Staged(self.staged.pop_front().unwrap())
+                    }
                 };
                 let file = (offset < file_pages).then_some((loader, start as u64 + offset));
                 page(s.base + offset, p, ImagePage { data, file });
@@ -172,7 +172,7 @@ impl Plan {
 }
 
 pub fn load<A: GuestAbi>(
-    page: impl Fn(u64, Permissions, ImagePage<'_>),
+    page: impl Fn(u64, Permissions, ImagePage),
     check: impl Fn(Inode) -> Result<u32, u32> + Copy,
 ) -> (
     Start,
@@ -214,7 +214,6 @@ pub fn load<A: GuestAbi>(
         envc,
         ids: [0; 4],
         stage: &mut stage,
-        scratch: &mut [],
     };
     let (start, heap) = image
         .launch::<A>(page, check, |_| Err(2), None)
@@ -237,14 +236,13 @@ pub struct Image<'a> {
     pub envc: usize,
     pub ids: [u32; 4],
     pub stage: &'a mut Stage,
-    pub scratch: &'a mut [u8],
 }
 
 impl Image<'_> {
     #[inline(never)]
     pub fn launch<A: GuestAbi>(
         self,
-        page: impl Fn(u64, Permissions, ImagePage<'_>),
+        page: impl Fn(u64, Permissions, ImagePage),
         check: impl Fn(Inode) -> Result<u32, u32> + Copy,
         descriptor: impl Fn(&[u8]) -> Result<usize, u32>,
         replace: Option<(fn(u64), [u8; 16])>,
@@ -258,7 +256,6 @@ impl Image<'_> {
             envc,
             ids,
             stage,
-            scratch,
         } = self;
         let size = strings.len();
         if size > 4096 || name.len() > 4096 || argc == 0 || argc + envc > MAX_ITEMS {
@@ -274,7 +271,7 @@ impl Image<'_> {
             }
             Ok(id)
         };
-        let (app, ld) = stage.prepare::<A>(root, name, resolve, scratch)?;
+        let (app, ld) = stage.prepare::<A>(root, name, resolve)?;
         let mut stack = [0u64; MAX_ITEMS + 48];
         stack[0] = argc as u64;
         let mut pos = 0;
@@ -300,7 +297,7 @@ impl Image<'_> {
             6,
             PAGE_SIZE,
             7,
-            ld.map_or(0, |loader| loader.layout.bias),
+            ld.as_deref().map_or(0, |loader| loader.layout.bias),
             9,
             app.layout.entry,
             11,
@@ -325,8 +322,11 @@ impl Image<'_> {
         let end = 3 + argc + envc + aux.len();
         stack[end - aux.len()..end].copy_from_slice(&aux);
         let sp = (random - (end * 8) as u64) & !15;
-        // All fallible work precedes the commit. The two layouts occupy
-        // disjoint ranges in a fully backed fixed-size address space.
+        // All image frames are pinned. Reserve capacity for the new stack
+        // and its three table levels before discarding the old image.
+        if !crate::memory::stack_room(sp) {
+            return Err(12);
+        }
         let entropy = if let Some((reset, sample)) = replace {
             reset(app.layout.end);
             sample
@@ -334,9 +334,10 @@ impl Image<'_> {
             // SAFETY: immutable boot-time AT_RANDOM sample.
             unsafe { (0x11f080 as *const [u8; 16]).read() }
         };
-        app.install::<A>(false, scratch, &page);
+        let entry = ld.as_deref().unwrap_or(app).layout.entry;
+        app.install::<A>(false, &page);
         if let Some(loader) = ld {
-            loader.install::<A>(true, scratch, &page)
+            loader.install::<A>(true, &page)
         }
         super::memory::prepare_stack(sp);
         // SAFETY: checked strings fit one page and the bounded argc, envp
@@ -348,12 +349,6 @@ impl Image<'_> {
             ptr::copy_nonoverlapping(entropy.as_ptr(), random as *mut u8, 16);
             ptr::copy_nonoverlapping(stack.as_ptr(), sp as *mut u64, end);
         }
-        Ok((
-            Start {
-                entry: ld.unwrap_or(app).layout.entry,
-                sp,
-            },
-            app.layout.end,
-        ))
+        Ok((Start { entry, sp }, app.layout.end))
     }
 }
