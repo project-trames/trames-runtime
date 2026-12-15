@@ -7,13 +7,16 @@ license.workspace = true
 
 [dependencies]
 trames-kernel-net = { path = "../trames-kernel-net" }
-trames-platform = { path = "../trames-platform" }
-trames-memory = { path = "../trames-memory" }
-trames-shared = { path = "../trames-shared" }
-parking_lot = "=0.12.5"
-socket2 = { version = "=0.6.1", features = ["all"] }
+trames-memory = { path = "../trames-memory", default-features = false }
+trames-shared = { path = "../trames-shared", default-features = false }
 
 smoltcp = { version = "=0.12.0", default-features = false, features = ["alloc", "iface-allocated-addrs", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-reno", "socket-tcp-cubic", "socket-udp", "socket-icmp", "socket-raw", "proto-ipv4-fragmentation", "proto-ipv6-fragmentation", "fragmentation-buffer-size-65536", "reassembly-buffer-size-65536", "reassembly-buffer-count-2"] }
+
+[target.'cfg(not(target_os = "none"))'.dependencies]
+trames-shared = { path = "../trames-shared", default-features = false, features = ["hosted"] }
+trames-platform = { path = "../trames-platform" }
+parking_lot = "=0.12.5"
+socket2 = { version = "=0.6.1", features = ["all"] }
 getrandom = "=0.3.4"
 
 [build-dependencies]

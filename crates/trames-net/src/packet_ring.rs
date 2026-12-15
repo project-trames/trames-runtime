@@ -5,9 +5,9 @@ use trames_shared::prelude::*;
 mod blocks;
 use super::{NetError, Result};
 use alloc::sync::Arc;
-use std::sync::OnceLock;
 use trames_memory::{MemoryError, PageBacking, SharedPage, PAGE_SIZE};
 use trames_shared::time::{SystemTime, UNIX_EPOCH};
+use trames_shared::Published;
 
 const PAGE: usize = PAGE_SIZE as usize;
 const HEADER: usize = 32;
@@ -31,7 +31,7 @@ struct Storage {
     pages: Pages,
 }
 enum Pages {
-    Dense(Vec<OnceLock<Arc<SharedPage>>>),
+    Dense(Vec<Published<Arc<SharedPage>>>),
     Sparse(trames_shared::memory::SparsePages<SharedPage>),
 }
 impl Storage {
@@ -44,7 +44,7 @@ impl Storage {
     fn page(&self, index: usize) -> Arc<SharedPage> {
         match &self.pages {
             Pages::Dense(slots) => slots[index]
-                .get_or_init(|| Arc::new(SharedPage::zero()))
+                .get_or_publish(|| Arc::new(SharedPage::zero()))
                 .clone(),
             Pages::Sparse(pages) => pages
                 .resolve(index as u64, SharedPage::zero)
@@ -109,7 +109,7 @@ impl Ring {
                 (size / PAGE) as u64,
             ))
         } else {
-            Pages::Dense((0..size / PAGE).map(|_| OnceLock::new()).collect())
+            Pages::Dense((0..size / PAGE).map(|_| Published::new()).collect())
         };
         Ok(Some(Self {
             blocks: block_layout,
@@ -189,7 +189,7 @@ impl Ring {
         Ok((0..if source_only { 1 } else { self.storage.count })
             .map(|index| {
                 Arc::new(Page {
-                    bytes: OnceLock::new(),
+                    bytes: Published::new(),
                     mapping: mapping.clone(),
                     index,
                 }) as Arc<dyn PageBacking>
@@ -258,14 +258,14 @@ struct Mapping {
     _description: Arc<dyn Send + Sync>,
 }
 struct Page {
-    bytes: OnceLock<Arc<SharedPage>>,
+    bytes: Published<Arc<SharedPage>>,
     mapping: Arc<Mapping>,
     index: usize,
 }
 impl Page {
     fn bytes(&self) -> &Arc<SharedPage> {
         self.bytes
-            .get_or_init(|| self.mapping.storage.page(self.index))
+            .get_or_publish(|| self.mapping.storage.page(self.index))
     }
 }
 impl PageBacking for Page {
@@ -349,7 +349,7 @@ impl PageBacking for Page {
             .filter(|i| *i < self.mapping.storage.count)
             .ok_or(MemoryError::InvalidRange)?;
         Ok(Arc::new(Self {
-            bytes: OnceLock::new(),
+            bytes: Published::new(),
             mapping: self.mapping.clone(),
             index,
         }))

@@ -4,6 +4,7 @@
 use core::{net::SocketAddr, sync::atomic::*, time::Duration};
 use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use trames_shared::prelude::*;
+use trames_shared::state::Slot;
 
 pub(crate) trait Value: Copy {
     type Storage: Send + Sync;
@@ -27,6 +28,8 @@ impl<T: Value> Cell<T> {
     pub fn replace(&self, value: T) -> T {
         T::swap(&self.0, value)
     }
+    /// Only scalar transformations. A native atomic may retry the callback,
+    /// and a compound value keeps its short object-local gate for the call.
     pub fn update(&self, f: impl FnMut(T) -> T) -> T {
         T::update(&self.0, f)
     }
@@ -81,12 +84,14 @@ impl Value for [u32; 2] {
 macro_rules! compound {
     ($($value:ty),*) => {$(
         impl Value for $value {
-            type Storage = Mutex<Self>;
-            fn storage(value: Self) -> Self::Storage { Mutex::new(value) }
-            fn load(s: &Self::Storage) -> Self { *s.lock() }
-            fn store(s: &Self::Storage, value: Self) { *s.lock() = value; }
-            fn swap(s: &Self::Storage, value: Self) -> Self { core::mem::replace(&mut *s.lock(), value) }
-            fn update(s: &Self::Storage, mut f: impl FnMut(Self) -> Self) -> Self { let mut v=s.lock(); let old=*v; *v=f(old); old }
+            type Storage = Slot<Self>;
+            fn storage(value: Self) -> Self::Storage { Slot::new(value) }
+            fn load(s: &Self::Storage) -> Self { s.get() }
+            fn store(s: &Self::Storage, value: Self) { s.replace(value); }
+            fn swap(s: &Self::Storage, value: Self) -> Self { s.replace(value) }
+            fn update(s: &Self::Storage, mut f: impl FnMut(Self) -> Self) -> Self {
+                s.with(|v| { let old = *v; *v = f(old); old })
+            }
         }
     )*};
 }

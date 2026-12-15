@@ -11,11 +11,11 @@ type InetInodes = alloc::collections::BTreeMap<(u64, usize), Weak<super::Socket>
 pub(super) struct Namespace {
     id: u64,
     pub(super) inet_inodes: parking_lot::Mutex<InetInodes>,
-    pub(crate) native: std::sync::OnceLock<native::Network>,
+    pub(crate) native: trames_shared::Published<native::Network>,
     pub(crate) socket_count: alloc::sync::Arc<crate::socket_quota::Quota>,
     pub(crate) nft_packet_hooks: Cell<bool>,
     // Netlink sockets also pin the complete stack, not just link metadata.
-    pub(crate) stack: std::sync::OnceLock<virtualnet::Network>,
+    pub(crate) stack: trames_shared::Published<virtualnet::Network>,
     pub(crate) graph: alloc::sync::Arc<std::sync::RwLock<crate::netdev::Topology>>,
     pub(crate) fabric: Arc<crate::protocol::Group>,
     pub(crate) driver: Arc<crate::protocol::Driver>,
@@ -45,10 +45,10 @@ impl Default for Namespace {
         Self {
             id,
             inet_inodes: Default::default(),
-            native: std::sync::OnceLock::new(),
+            native: trames_shared::Published::new(),
             socket_count: Arc::default(),
             nft_packet_hooks: Cell::new(true),
-            stack: std::sync::OnceLock::new(),
+            stack: trames_shared::Published::new(),
             graph,
             fabric,
             driver,
@@ -203,7 +203,7 @@ pub(super) struct Socket {
     readiness: Arc<trames_shared::Readiness>,
     send_buffer: Cell<i32>,
     receive_buffer: Cell<i32>,
-    filter: std::sync::OnceLock<SharedState<Option<crate::socket_filter::Program>>>,
+    filter: trames_shared::Published<SharedState<Option<crate::socket_filter::Program>>>,
     ext_ack: Cell<bool>,
     cap_ack: Cell<bool>,
     strict: Cell<bool>,
@@ -357,7 +357,7 @@ impl Socket {
     pub(super) fn set_filter(&self, instructions: Option<&[u8]>) -> Result<()> {
         if let Some(bytes) = instructions {
             let program = crate::socket_filter::Program::new(bytes)?;
-            *self.filter.get_or_init(Default::default).borrow_mut() = Some(program);
+            *self.filter.get_or_publish(Default::default).borrow_mut() = Some(program);
         } else if self
             .filter
             .get()

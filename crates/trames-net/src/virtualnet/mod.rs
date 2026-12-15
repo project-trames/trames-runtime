@@ -244,7 +244,7 @@ struct NamespaceData {
     finished: Cell<bool>,
     isolated: Cell<bool>,
     loopback_up: alloc::sync::Arc<crate::netdev::Loopback>,
-    routing: std::sync::OnceLock<crate::netdev::View>,
+    routing: trames_shared::Published<crate::netdev::View>,
     managed_uplink: bool,
 }
 #[derive(Clone)]
@@ -513,8 +513,8 @@ impl State {
         socket.set_mark(mark);
         if local.is_loopback() {
             socket.set_tsval_generator(Some(|| {
-                static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-                EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u32
+                static EPOCH: trames_shared::Published<Instant> = trames_shared::Published::new();
+                EPOCH.get_or_publish(Instant::now).elapsed().as_millis() as u32
             }));
         }
         socket.set_receive_filter(self.receive_filter.clone());
@@ -910,7 +910,7 @@ impl Fabric {
                 finished: Cell::new(false),
                 isolated: Cell::new(false),
                 loopback_up: alloc::sync::Arc::new(crate::netdev::Loopback::new(true)),
-                routing: std::sync::OnceLock::new(),
+                routing: trames_shared::Published::new(),
                 managed_uplink: true,
             }),
         });
@@ -955,7 +955,7 @@ impl Fabric {
                 isolated: Cell::new(true),
                 loopback_up,
                 managed_uplink: routing.managed_uplink(),
-                routing: std::sync::OnceLock::from(routing),
+                routing: trames_shared::Published::from(routing),
             }),
         });
         node.owner = Arc::downgrade(&ns.data);

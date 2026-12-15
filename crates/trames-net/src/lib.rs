@@ -5,6 +5,7 @@
 #![recursion_limit = "256"]
 extern crate alloc;
 // Hosted adapters still depend on std explicitly. No implicit std prelude.
+#[cfg(not(target_os = "none"))]
 extern crate std;
 use trames_shared::prelude::*;
 mod conntrack;
@@ -566,7 +567,7 @@ impl TcpLinger {
     }
 }
 pub struct Socket {
-    proc_inode: std::sync::OnceLock<(u64, usize)>,
+    proc_inode: trames_shared::Published<(u64, usize)>,
     inode_owner: Cell<u64>,
     // Immutable ABI type, retained across native/virtual endpoint transitions.
     kind: u32,

@@ -356,6 +356,42 @@ fn tcp_survives_checksum_corruption_and_loss() {
     }
 }
 #[test]
+fn dns_tcp_drains_pipelined_queries_before_eof() {
+    let f = Fabric::new().unwrap();
+    let n = net(&f, 2);
+    let _peer = net(&f, 3);
+    let c = socket(&n, false, true);
+    connect(&c, parse("10.0.0.1:53"));
+    let mut q = b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x04env3\x06trames\0\0\x01\0\x01".to_vec();
+    let mut requests = Vec::new();
+    for id in 1u8..=12 {
+        q[1] = id;
+        requests.extend_from_slice(&(q.len() as u16).to_be_bytes());
+        requests.extend_from_slice(&q);
+    }
+    requests.extend_from_slice(&[0, 30, 1]);
+    assert_eq!(c.send(&requests, 0, None), Ok(requests.len()));
+    c.shutdown(1).unwrap();
+    let mut replies = Vec::new();
+    loop {
+        let chunk = until(&c, || c.recv(64, 0)).data;
+        if chunk.is_empty() {
+            break;
+        }
+        replies.extend_from_slice(&chunk);
+    }
+    let mut left = replies.as_slice();
+    for id in 1u8..=12 {
+        let packet = trames_kernel_net::dns::stream_message(left)
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing reply {id}"));
+        assert_eq!(&packet[..2], &[0x12, id]);
+        assert!(packet.ends_with(&[10, 0, 0, 3]));
+        left = &left[packet.len() + 2..];
+    }
+    assert!(left.is_empty());
+}
+#[test]
 fn icmp_echo_both_families_and_dns_over_tcp() {
     let f = Fabric::new().unwrap();
     let n = net(&f, 2);

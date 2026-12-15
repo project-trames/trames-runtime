@@ -85,3 +85,25 @@ pub fn tcp() {
     assert_eq!(&data, b"abc");
     assert_eq!(rx.receive_timestamp(1), None);
 }
+
+pub fn dns() {
+    use core::net::{IpAddr, Ipv4Addr};
+    use trames_kernel::net::dns;
+    use trames_kernel::Published;
+    let q = b"\x12\x34\x01\x00\x00\x01\0\0\0\0\0\0\x09LOCALHOST\0\0\x01\0\x01";
+    let mut request = q.to_vec();
+    request.resize(dns::MAX_MESSAGE, 0);
+    let bytes = dns::frame(&request).unwrap();
+    assert_eq!(dns::stream_message(&bytes[..bytes.len() - 1]), Ok(None));
+    let message = dns::stream_message(&bytes).unwrap().unwrap();
+    let mut query = Published::from(dns::parse(message, true).unwrap());
+    let question = query.get_or_publish(|| panic!());
+    assert!(question.tcp && question.name == "localhost");
+    assert_eq!(question.packet, q);
+    let addresses = [IpAddr::V4(Ipv4Addr::LOCALHOST); 32];
+    let answer = dns::answer(&question.packet, &addresses, 0, dns::reply_limit(true));
+    assert_eq!(&answer[6..8], &32u16.to_be_bytes());
+    assert!(answer.len() > 512);
+    assert!(query.take().is_some());
+    assert!(query.get().is_none());
+}

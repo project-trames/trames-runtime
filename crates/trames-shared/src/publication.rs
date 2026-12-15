@@ -13,6 +13,12 @@ use std::sync::OnceLock as Storage;
 #[repr(transparent)]
 pub struct Published<T>(Storage<T>);
 
+impl<T> From<T> for Published<T> {
+    fn from(value: T) -> Self {
+        Self(Storage::from(value))
+    }
+}
+
 impl<T> Default for Published<T> {
     fn default() -> Self {
         Self::new()
@@ -83,6 +89,16 @@ mod resident {
     // can take the value and reset the state. T can cross CPU boundaries and
     // must allow shared references after the producer returns.
     unsafe impl<T: Send + Sync> Sync for Storage<T> {}
+
+    // The object has not escaped yet. No CPU pin or publication is needed.
+    impl<T> From<T> for Storage<T> {
+        fn from(value: T) -> Self {
+            Self {
+                state: AtomicU8::new(READY),
+                value: OnceCell::from(value),
+            }
+        }
+    }
 
     impl<T> Storage<T> {
         pub(super) const fn new() -> Self {
@@ -188,6 +204,17 @@ mod tests {
         assert_eq!(cell.get_or_publish(|| unreachable!()).0, 10);
         drop(cell);
         assert_eq!(drops.load(Relaxed), count + 2);
+    }
+
+    #[test]
+    fn initial_value_is_visible_and_take_allows_republication() {
+        let mut cell = Published::from(17u32);
+        assert_eq!(*cell.get_or_publish(|| panic!()), 17);
+        assert_eq!(cell.set(23), Err(23));
+        assert_eq!(cell.take(), Some(17));
+        assert_eq!(cell.get(), None);
+        assert_eq!(cell.set(42), Ok(()));
+        assert_eq!(cell.get(), Some(&42));
     }
 
     #[test]

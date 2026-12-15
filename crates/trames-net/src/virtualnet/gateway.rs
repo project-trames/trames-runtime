@@ -1032,8 +1032,7 @@ impl Gateway {
             ReplyTo::Tcp { handle } => {
                 if let Some(s) = self.dns_tcp.iter_mut().find(|s| s.handle == handle) {
                     s.token = None;
-                    s.output = (data.len() as u16).to_be_bytes().to_vec();
-                    s.output.extend_from_slice(&data);
+                    s.output = dns::frame(&data).expect("bounded DNS response");
                 }
             }
         }
@@ -1045,22 +1044,14 @@ impl Gateway {
         nodes: &BTreeMap<u64, Box<Node>>,
         egress: bool,
     ) {
-        let limit = if matches!(to, ReplyTo::Udp { .. }) {
-            512
-        } else {
-            4096
-        };
-        let q = match dns::parse(&packet) {
+        let stream = matches!(to, ReplyTo::Tcp { .. });
+        let limit = dns::reply_limit(stream);
+        let q = match dns::parse(&packet, stream) {
             Ok(q) => q,
             Err(code) => {
                 self.dns_reply(&to, dns::answer(&packet, &[], code, limit));
                 return;
             }
-        };
-        #[cfg(windows)]
-        let q = dns::Question {
-            tcp: matches!(to, ReplyTo::Tcp { .. }),
-            ..q
         };
         let local = if q.name == "gateway.trames" {
             Some(vec![v4(1).into(), v6(1).into()])
@@ -1179,39 +1170,51 @@ impl Gateway {
                 continue;
             }
             if session.output.is_empty() && session.token.is_none() && t.can_recv() {
-                let room = 4098 - session.input.len();
+                let room = dns::MAX_FRAME - session.input.len();
                 if room == 0 {
                     t.abort();
                     continue;
                 }
-                let mut bytes = vec![0; room.min(t.recv_queue())];
-                if let Ok(n) = t.recv_slice(&mut bytes) {
-                    session.input.extend_from_slice(&bytes[..n]);
+                let start = session.input.len();
+                session.input.resize(start + room.min(t.recv_queue()), 0);
+                let n = t.recv_slice(&mut session.input[start..]).unwrap_or(0);
+                session.input.truncate(start + n);
+                if n != 0 {
                     session.last = Instant::now();
                 }
             }
             if session.input.len() >= 2 && session.token.is_none() && session.output.is_empty() {
-                let size = u16::from_be_bytes([session.input[0], session.input[1]]) as usize;
-                if !(12..=4096).contains(&size) {
-                    t.abort();
-                    continue;
-                }
-                if session.input.len() >= size + 2 {
-                    let q = session.input[2..size + 2].to_vec();
-                    session.input.drain(..size + 2);
+                let message = match dns::stream_message(&session.input) {
+                    Ok(packet) => packet,
+                    Err(_) => {
+                        t.abort();
+                        continue;
+                    }
+                };
+                if let Some(packet) = message {
+                    let q = packet.to_vec();
+                    session.input.drain(..q.len() + 2);
                     queries.push((
                         q,
                         ReplyTo::Tcp {
                             handle: session.handle,
                         },
                     ));
+                    // Dispatch below installs either a reply or a resolver token.
+                    // A FIN in the same segment must not close the send half first.
+                    continue;
                 }
             }
-            if !session.output.is_empty() && t.can_send() {
-                if let Ok(n) = t.send_slice(&session.output) {
-                    session.output.drain(..n);
-                    session.last = Instant::now();
+            if !session.output.is_empty() {
+                if t.can_send() {
+                    if let Ok(n) = t.send_slice(&session.output) {
+                        session.output.drain(..n);
+                        session.last = Instant::now();
+                    }
                 }
+                // Recheck buffered requests after this reply drains. A partial
+                // final frame can be discarded only after all complete frames.
+                continue;
             }
             if matches!(
                 t.state(),
@@ -1219,9 +1222,8 @@ impl Gateway {
                     | tcp::State::LastAck
                     | tcp::State::Closing
                     | tcp::State::TimeWait
-            ) && session.output.is_empty()
-                && session.token.is_none()
-                && !t.is_listening()
+            ) && session.token.is_none()
+                && !t.can_recv()
             {
                 t.close();
             }
@@ -1241,11 +1243,7 @@ impl Gateway {
                         continue;
                     }
                 }
-                let limit = if matches!(p.to, ReplyTo::Udp { .. }) {
-                    512
-                } else {
-                    4096
-                };
+                let limit = dns::reply_limit(matches!(p.to, ReplyTo::Tcp { .. }));
                 self.dns_reply(&p.to, response.answer(&p.question, limit));
             }
         }

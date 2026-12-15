@@ -107,6 +107,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(memory::load);
     arena::isolated(memory::fork);
     arena::isolated(memory::alias);
+    arena::isolated(packet::dns);
     arena::isolated(packet::udp);
     arena::isolated(packet::tcp);
     arena::isolated(mapping_completion);

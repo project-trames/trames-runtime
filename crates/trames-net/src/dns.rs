@@ -3,15 +3,8 @@
 use alloc::sync::Arc;
 use core::net::IpAddr;
 use std::{sync::mpsc, sync::Mutex};
+pub(crate) use trames_kernel_net::dns::*;
 use trames_shared::prelude::*;
-#[derive(Clone)]
-pub(crate) struct Question {
-    pub packet: Vec<u8>,
-    pub name: String,
-    pub kind: u16,
-    #[cfg(windows)]
-    pub tcp: bool,
-}
 pub(crate) struct Resolver {
     jobs: Option<mpsc::SyncSender<Job>>,
     results: mpsc::Receiver<(u64, Response)>,
@@ -22,25 +15,6 @@ struct Job {
     id: u64,
     question: Question,
     complete: Option<Completion>,
-}
-pub(crate) enum Response {
-    Addresses(Vec<IpAddr>, u8),
-    Wire(Vec<u8>),
-}
-impl Response {
-    pub fn answer(self, question: &[u8], limit: usize) -> Vec<u8> {
-        match self {
-            Self::Addresses(addresses, code) => answer(question, &addresses, code, limit),
-            Self::Wire(packet) if packet.len() <= limit => packet,
-            Self::Wire(_) => {
-                // Keep compression pointers valid: never slice an RR mid-record.
-                // TCP clients can retry a truncated UDP answer in the usual way.
-                let mut packet = answer(question, &[], 0, limit);
-                packet[2] |= 2;
-                packet
-            }
-        }
-    }
 }
 #[cfg(unix)]
 unsafe extern "C" {
@@ -102,10 +76,7 @@ fn resolve(name: &str, kind: u16) -> (Vec<IpAddr>, u8) {
     let owned = Addresses(list);
     let mut out = vec![];
     let mut cursor = owned.0;
-    for _ in 0..64 {
-        if cursor.is_null() {
-            break;
-        }
+    while !cursor.is_null() {
         // SAFETY: nodes/address storage belong to the live libc result list.
         // Family and length are checked before copying either sockaddr type.
         let node = unsafe { &*cursor };
@@ -171,7 +142,6 @@ fn resolve_addresses(question: &Question) -> Response {
 fn address_response(mut addresses: Vec<IpAddr>, code: u8) -> Response {
     addresses.sort();
     addresses.dedup();
-    addresses.truncate(8);
     Response::Addresses(addresses, code)
 }
 impl Resolver {
@@ -241,122 +211,6 @@ impl Resolver {
         self.results.try_recv().ok()
     }
 }
-pub(crate) fn parse(packet: &[u8]) -> core::result::Result<Question, u8> {
-    let (question, class) = parse_question(packet)?;
-    if class != 1 || question.kind == 0 {
-        return Err(4);
-    }
-    Ok(question)
-}
-// Wire validity is independent of the record types our host resolver supports.
-// Even NOTIMP replies must echo a valid question so resolvers can match them.
-fn parse_question(packet: &[u8]) -> core::result::Result<(Question, u16), u8> {
-    if packet.len() < 12 || packet.len() > 4096 {
-        return Err(1);
-    }
-    if packet[2] & 0xf8 != 0 || u16::from_be_bytes([packet[4], packet[5]]) != 1 {
-        return Err(4);
-    }
-    let mut cursor = 12;
-    let mut labels = Vec::new();
-    loop {
-        let n = *packet.get(cursor).ok_or(1)? as usize;
-        cursor += 1;
-        if n == 0 {
-            break;
-        }
-        if n > 63 || cursor + n > packet.len() {
-            return Err(1);
-        }
-        let label = &packet[cursor..cursor + n];
-        if !label
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
-            return Err(1);
-        }
-        labels.push(
-            core::str::from_utf8(label)
-                .map_err(|_| 1)?
-                .to_ascii_lowercase(),
-        );
-        cursor += n;
-    }
-    if cursor + 4 > packet.len() {
-        return Err(1);
-    }
-    let kind = u16::from_be_bytes([packet[cursor], packet[cursor + 1]]);
-    let class = u16::from_be_bytes([packet[cursor + 2], packet[cursor + 3]]);
-    cursor += 4;
-    let name = labels.join(".");
-    if name.is_empty() || name.len() > 253 {
-        return Err(1);
-    }
-    // Only the validated question is forwarded. Counts must describe those
-    // actual bytes; an EDNS OPT trailer must not leave ARCOUNT=1 without data.
-    let mut packet = packet[..cursor].to_vec();
-    packet[6..12].fill(0);
-    Ok((
-        Question {
-            packet,
-            name,
-            kind,
-            #[cfg(windows)]
-            tcp: false,
-        },
-        class,
-    ))
-}
-pub(crate) fn answer(q: &[u8], addresses: &[IpAddr], code: u8, limit: usize) -> Vec<u8> {
-    let question = parse_question(q).ok().map(|(question, _)| question);
-    let mut out = if let Some(q) = &question {
-        q.packet.clone()
-    } else {
-        let mut h = vec![0; 12];
-        if q.len() >= 2 {
-            h[..2].copy_from_slice(&q[..2]);
-        }
-        h
-    };
-    out[2] = 0x80 | (q.get(2).copied().unwrap_or(0) & 1);
-    out[3] = 0x80 | code;
-    out[4..6].copy_from_slice(&u16::from(question.is_some()).to_be_bytes());
-    out[6..12].fill(0);
-    let mut count = 0u16;
-    if code == 0 {
-        if let Some(q) = question.filter(|q| matches!(q.kind, 1 | 28)) {
-            for &a in addresses.iter().take(8) {
-                if a.is_ipv4() != (q.kind == 1) {
-                    continue;
-                }
-                let data = match a {
-                    IpAddr::V4(a) => a.octets().to_vec(),
-                    IpAddr::V6(a) => a.octets().to_vec(),
-                };
-                if out.len() + 12 + data.len() > limit {
-                    out[2] |= 2;
-                    break;
-                }
-                out.extend_from_slice(&[0xc0, 0x0c]);
-                out.extend_from_slice(&q.kind.to_be_bytes());
-                out.extend_from_slice(&1u16.to_be_bytes());
-                // Local names follow live endpoint leases, including immediate name reuse.
-                let ttl = if q.name.ends_with(".trames") {
-                    0u32
-                } else {
-                    30
-                };
-                out.extend_from_slice(&ttl.to_be_bytes());
-                out.extend_from_slice(&(data.len() as u16).to_be_bytes());
-                out.extend_from_slice(&data);
-                count += 1;
-            }
-        }
-    }
-    out[6..8].copy_from_slice(&count.to_be_bytes());
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,52 +222,6 @@ mod tests {
         q.extend_from_slice(&kind.to_be_bytes());
         q.extend_from_slice(&class.to_be_bytes());
         q
-    }
-    #[test]
-    fn unsupported_records_echo_the_question_without_claiming_an_answer() {
-        for (kind, class) in [(65, 3), (16, 3), (255, 3), (0, 1)] {
-            let q = query(kind, class);
-            assert!(matches!(parse(&q), Err(4)));
-            let r = answer(&q, &[], 4, 512);
-            assert_eq!(&r[..2], &q[..2]);
-            assert_eq!(&r[2..12], &[0x81, 0x84, 0, 1, 0, 0, 0, 0, 0, 0]);
-            assert_eq!(&r[12..], &q[12..]);
-        }
-    }
-    #[test]
-    fn record_queries_reach_the_host_and_large_wire_replies_require_tcp() {
-        for kind in [16, 33, 64, 65, 255] {
-            assert_eq!(parse(&query(kind, 1)).unwrap().kind, kind);
-        }
-        let q = query(65, 1);
-        let mut packet = answer(&q, &[], 0, 512);
-        packet[7] = 1;
-        packet.resize(600, 0);
-        assert_eq!(Response::Wire(packet.clone()).answer(&q, 4096), packet);
-        let truncated = Response::Wire(packet).answer(&q, 512);
-        assert_eq!(truncated.len(), q.len());
-        assert_ne!(truncated[2] & 2, 0);
-        assert_eq!(&truncated[12..], &q[12..]);
-        assert_eq!(&truncated[6..12], &[0; 6]);
-    }
-    #[test]
-    fn error_echo_strips_additional_records_and_rejects_truncated_questions() {
-        let mut q = query(65, 1);
-        let question_end = q.len();
-        q[11] = 1;
-        q.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0x80, 0, 0, 0]);
-        let forwarded = parse(&q).unwrap().packet;
-        assert_eq!(forwarded.len(), question_end);
-        assert_eq!(&forwarded[6..12], &[0; 6]);
-        let r = answer(&q, &[], 4, 512);
-        assert_eq!(r.len(), question_end);
-        assert_eq!(&r[12..], &q[12..question_end]);
-        assert_eq!(&r[6..12], &[0; 6]);
-        let malformed = &q[..question_end - 1];
-        let r = answer(malformed, &[], 1, 512);
-        assert_eq!(r.len(), 12);
-        assert_eq!(&r[4..6], &[0, 0]);
-        assert_eq!(r[3] & 15, 1);
     }
     #[test]
     fn native_udp_and_tcp_return_local_nodata_with_matchable_replies() {

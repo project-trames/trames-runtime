@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 fn main() {
     println!("cargo:rerun-if-changed=native/dns.c");
-    // Windows uses the native system resolver through trames-platform.
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+    // Windows uses trames-platform. Bare deployments issue external requests.
+    if matches!(
+        std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
+        Ok("windows" | "none")
+    ) {
         return;
     }
     let mut build = cc::Build::new();

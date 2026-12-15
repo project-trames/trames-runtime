@@ -4,10 +4,10 @@
 use super::{Delivery, NetError, Result, Storage, PAGE};
 use core::hash::BuildHasher;
 use core::time::Duration;
-use std::sync::OnceLock;
 use trames_shared::hash::RandomState;
 #[cfg(test)]
 use trames_shared::prelude::*;
+use trames_shared::Published;
 use trames_shared::{time::Instant, time::SystemTime, time::UNIX_EPOCH};
 
 const BLOCK_HEADER: usize = 48;
@@ -159,11 +159,11 @@ impl Blocks {
         header[26..28].copy_from_slice(&(self.net as u16).to_le_bytes());
         if self.hash {
             if let Some(h) = crate::virtualnet::packet::header_after_write(&bytes[link..]) {
-                static SEED: OnceLock<RandomState> = OnceLock::new();
+                static SEED: Published<RandomState> = Published::new();
                 let a = h.tuple.source;
                 let b = h.tuple.destination;
                 let hash =
-                    SEED.get_or_init(RandomState::new)
+                    SEED.get_or_publish(RandomState::new)
                         .hash_one((h.protocol, a.min(b), a.max(b))) as u32;
                 header[28..32].copy_from_slice(&hash.max(1).to_le_bytes());
             }

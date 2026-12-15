@@ -18,7 +18,7 @@ pub(crate) fn system_address(address: SocketAddr) -> bool {
     address == ADDRESS || address == ROUTABLE_ADDRESS
 }
 const LIMIT: usize = 8;
-const BUFFER: usize = 8192;
+const BUFFER: usize = dns::MAX_FRAME;
 type Result<T> = core::result::Result<T, NetError>;
 struct Pending {
     endpoint: Weak<Endpoint>,
@@ -65,7 +65,7 @@ impl Service {
         if let Some(pending) = pending {
             if let Some(endpoint) = pending.endpoint.upgrade() {
                 endpoint.complete(
-                    response.answer(&pending.question, if endpoint.stream { 4096 } else { 512 }),
+                    response.answer(&pending.question, dns::reply_limit(endpoint.stream)),
                 );
             }
         }
@@ -76,17 +76,12 @@ impl Service {
         // all other pending/reply changes. Parallel malformed/local requests
         // must not each pass an independent check and overflow the queue.
         let admission = endpoint.reserve()?;
-        let question = match dns::parse(packet) {
+        let question = match dns::parse(packet, endpoint.stream) {
             Ok(q) => q,
             Err(code) => {
                 admission.reply(dns::answer(packet, &[], code, 512));
                 return Ok(());
             }
-        };
-        #[cfg(windows)]
-        let question = dns::Question {
-            tcp: endpoint.stream,
-            ..question
         };
         // localhost must not leak to an upstream public resolver.
         if question.name == "localhost" && !matches!(question.kind, 1 | 28) {
@@ -233,10 +228,7 @@ impl Endpoint {
             return;
         }
         if self.stream {
-            let mut framed = Vec::with_capacity(packet.len() + 2);
-            framed.extend_from_slice(&(packet.len() as u16).to_be_bytes());
-            framed.append(&mut packet);
-            packet = framed;
+            packet = dns::frame(&packet).expect("bounded DNS response");
         }
         s.replies.push_back(packet);
         self.epoch.fetch_add(1, Relaxed);
@@ -252,26 +244,30 @@ impl Endpoint {
         }
         let mut input = self.input.lock().unwrap();
         loop {
-            if input.bytes.len() < 2 || input.failed {
+            if input.failed {
                 return;
             }
-            let size = u16::from_be_bytes([input.bytes[0], input.bytes[1]]) as usize;
-            if size > 4096 {
-                input.failed = true;
-                input.bytes.clear();
-                self.epoch.fetch_add(1, Relaxed);
-                self.write_epoch.fetch_add(1, Relaxed);
-                self.notify();
-                return;
-            }
-            if input.bytes.len() < size + 2 {
-                return;
-            }
-            if self
-                .service
-                .submit(self, &input.bytes[2..size + 2])
-                .is_err()
-            {
+            let packet = match dns::stream_message(&input.bytes) {
+                Ok(Some(packet)) => packet,
+                Ok(None) => {
+                    // A half-close cannot supply the missing suffix. Queued
+                    // replies and complete blocked frames still drain first.
+                    if !input.bytes.is_empty() && self.state.lock().unwrap().write_closed {
+                        input.bytes.clear();
+                    }
+                    return;
+                }
+                Err(_) => {
+                    input.failed = true;
+                    input.bytes.clear();
+                    self.epoch.fetch_add(1, Relaxed);
+                    self.write_epoch.fetch_add(1, Relaxed);
+                    self.notify();
+                    return;
+                }
+            };
+            let size = packet.len();
+            if self.service.submit(self, packet).is_err() {
                 return;
             }
             let full = input.bytes.len() == BUFFER;
@@ -288,7 +284,7 @@ impl Endpoint {
             if self.state.lock().unwrap().write_closed {
                 return Err(NetError(32));
             }
-            if bytes.len() > 4096 {
+            if bytes.len() > u16::MAX as usize - 20 - 8 {
                 return Err(NetError(90));
             }
             self.service.submit(self, bytes)?;
@@ -506,7 +502,7 @@ mod tests {
         }
         let stream = Endpoint::new(service.clone(), true).unwrap();
         let waiter = stream.waiter();
-        stream.send(&[0xff, 0xff]).unwrap();
+        stream.send(&[0, 11]).unwrap();
         assert_eq!(crate::test_wait::readable(&waiter, 1000), 1);
         assert_eq!(stream.poll(1), 24);
 
@@ -779,6 +775,27 @@ mod tests {
         assert!(matches!(e.recv(1, 0), Err(NetError(11))));
     }
     #[test]
+    fn dns_stream_handles_maximum_body_and_discards_only_incomplete_eof_tail() {
+        let e = Endpoint::new(Service::new(NetworkMode::Loopback), true).unwrap();
+        let mut q = query(17, b"localhost", 65);
+        let question_len = q.len();
+        q.resize(dns::MAX_MESSAGE, 0);
+        let framed = dns::frame(&q).unwrap();
+        assert_eq!(e.send(&framed[..2]), Ok(2));
+        assert_eq!(e.poll(1), 0);
+        assert_eq!(e.send(&framed[2..]), Ok(q.len()));
+        assert_eq!(e.send(&[0, 23, 1]), Ok(3));
+        e.shutdown(1).unwrap();
+        let reply = e.recv(dns::MAX_FRAME, 0).unwrap().data;
+        let packet = dns::stream_message(&reply).unwrap().unwrap();
+        assert_eq!(&packet[12..], &q[12..question_len]);
+        assert_eq!(packet[3] & 15, 0);
+        assert!(e.recv(1, 0).unwrap().data.is_empty());
+        let udp = Endpoint::new(e.service.clone(), false).unwrap();
+        assert_eq!(udp.send(&q[..65507]), Ok(65507));
+        assert_eq!(udp.send(&q[..65508]), Err(NetError(90)));
+    }
+    #[test]
     fn dns_tcp_reassembles_split_frames_and_half_close_preserves_reply() {
         let e = Endpoint::new(Service::new(NetworkMode::Full), true).unwrap();
         let q = query(17, b"localhost", 1);
@@ -811,7 +828,7 @@ mod tests {
             assert_eq!(e.recv(512, 0).unwrap().data[3] & 15, 1);
         }
         let tcp = Endpoint::new(e.service.clone(), true).unwrap();
-        assert_eq!(tcp.send(&[0xff, 0xff]).unwrap(), 2);
+        assert_eq!(tcp.send(&[0, 11]).unwrap(), 2);
         assert_eq!(tcp.poll(1), 24);
         assert!(matches!(tcp.recv(32, 0), Err(NetError(71))));
     }
