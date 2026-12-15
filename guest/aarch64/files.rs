@@ -71,6 +71,7 @@ pub mod pidfd;
 mod pipe;
 mod poll;
 pub(crate) mod pty;
+mod quota;
 pub(crate) mod random;
 mod stat;
 mod statfs;
@@ -1235,6 +1236,13 @@ impl Files {
                 Ok(export) => self.drive(wait::Call::Handle(export)),
                 Err(e) => Outcome::Ready(Err(e)),
             };
+        }
+        if matches!(n, 60 | 443) {
+            let result = self.quotactl(n, args);
+            if self.root.query_needed() {
+                return self.query(wait::Call::Path(n, args));
+            }
+            return Outcome::Ready(result);
         }
         if matches!(n, 43 | 44) {
             self.root.reap_ram();

@@ -22,7 +22,7 @@ impl PathKey {
 }
 #[derive(Default)]
 pub(super) struct AcceptedPaths {
-    pub accepted: BTreeMap<PathKey, ResolvedEntry>,
+    pub accepted: BTreeMap<PathKey, Result<ResolvedEntry>>,
     pub pending: Option<PathKey>,
     pub cursor: usize,
     pub native: bool,
@@ -143,6 +143,15 @@ pub enum NamespaceCall {
     Fchdir(u32),
     Chroot(Vec<u8>),
     Cwd,
+    QuotaSync,
+    QuotaFd {
+        fd: u32,
+        command: u32,
+    },
+    QuotaDevice {
+        file: Option<Vec<u8>>,
+        device: Result<Vec<u8>>,
+    },
     Statfs {
         fd: i32,
         path: Option<Vec<u8>>,
@@ -282,6 +291,13 @@ impl NamespaceCall {
             } => vec![(*fd, path.as_deref(), *follow)],
             Self::Chdir(path) | Self::Chroot(path) => vec![(AT_FDCWD, Some(path), true)],
             Self::Fchdir(fd) => vec![(*fd as i32, None, true)],
+            Self::QuotaSync => Vec::new(),
+            Self::QuotaFd { fd, .. } => vec![(*fd as i32, None, true)],
+            Self::QuotaDevice { file, device } => file
+                .iter()
+                .chain(device.iter())
+                .map(|p| (AT_FDCWD, Some(p.as_slice()), true))
+                .collect(),
             Self::Statfs { fd, path } => vec![(*fd, path.as_deref(), true)],
             Self::Cwd => vec![(AT_FDCWD, Some(b"."), true)],
         }
@@ -313,6 +329,7 @@ impl NamespaceCall {
                 | Self::LocalConnect { .. }
                 | Self::LocalDatagram { .. }
                 | Self::Mount { .. }
+                | Self::QuotaDevice { .. }
                 | Self::Link { .. }
                 | Self::Umount { .. }
                 | Self::PivotRoot { .. }
@@ -498,6 +515,12 @@ impl NamespaceCall {
             Self::Fchdir(fd) => v.chdir_fd(*fd)?,
             Self::Chroot(path) => v.chroot(path)?,
             Self::Cwd => return v.cwd_reply(&v.context.paths.borrow()),
+            // No mounted quota tables need global writeback.
+            Self::QuotaSync => (),
+            Self::QuotaFd { fd, command } => v.quota_fd(*fd, *command)?,
+            Self::QuotaDevice { file, device } => {
+                v.quota_device(file.as_deref(), device.as_deref().map_err(|e| *e))?
+            }
             Self::Statfs { fd, path } => {
                 return path
                     .as_ref()
@@ -595,6 +618,14 @@ fn prepare_namespace(view: &mut Vfs, call: &NamespaceCall) -> bool {
         }
     }
     view.query.as_mut().unwrap().accepted = Some(accepted);
+    // Only the original mount flags are consulted. A disk-backed
+    // descriptor does not require a worker or a filesystem snapshot.
+    if matches!(
+        call,
+        NamespaceCall::QuotaFd { .. } | NamespaceCall::QuotaSync
+    ) {
+        return false;
+    }
     // Anonymous backing construction is real native filesystem I/O, with no
     // pathname/mount lookup or namespace administration transaction.
     if matches!(call, NamespaceCall::Memfd(_)) {
@@ -978,18 +1009,25 @@ impl NamespaceWork {
                     let Some(value) = f.take(view) else {
                         return NamespaceRun::Waiting;
                     };
-                    if let Err(error) = value {
-                        return NamespaceRun::Complete(Err(error));
-                    }
-                    let Some(entry) = f.resolved_entry.take() else {
-                        return NamespaceRun::Complete(Err(Errno(5)));
-                    };
                     let mut paths = paths.borrow_mut();
                     let key = paths.pending.take().unwrap();
-                    let entry = match view.pin_topology_entry(*entry) {
-                        Ok(entry) => entry,
-                        Err(error) => return NamespaceRun::Complete(Err(error)),
-                    };
+                    let entry = value.and_then(|_| {
+                        let entry = f.resolved_entry.take().ok_or(Errno(5))?;
+                        view.pin_topology_entry(*entry)
+                    });
+                    // QUOTAON defers an error on its first operand until
+                    // the device has been resolved. Keep the completed
+                    // failure across a second daemon wait as well.
+                    if let Err(error) = &entry {
+                        if key.0 != 0
+                            || !matches!(
+                                self.call,
+                                NamespaceCall::QuotaDevice { file: Some(_), .. }
+                            )
+                        {
+                            return NamespaceRun::Complete(Err(*error));
+                        }
+                    }
                     paths.accepted.insert(key, entry);
                     drop(paths);
                     self.fuse = None;

@@ -141,7 +141,7 @@ def check(args, image, ram, length, folder):
     print('cold boot verified saved edit and both databases', flush=True)
     if failure is not None:
         raise failure
-    check_service(fields, False, guest_firefox=True)
+    check_service(fields, False)
     print('verified Guest Firefox, editor, shell, watcher and persisted terminal output', flush=True)
 
 

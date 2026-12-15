@@ -187,6 +187,18 @@ impl Probe {
                 self.string(b)?;
                 self.string(d)?;
             }
+            60 => {
+                use trames_kernel::files::quota::{decode, Target};
+                if let Ok(Target::Device { special, file }) = decode(n, [a, b, c, d, e, f]) {
+                    if let Some(at) = file {
+                        // A bad quota-file address cannot outrank the device.
+                        if let Err(Stop::Park) = self.string(at) {
+                            return Err(Stop::Park);
+                        }
+                    }
+                    self.string(special)?;
+                }
+            }
             39 | 43 | 45 | 49 | 51 | 430 => self.string(a)?,
             428 | 433 => self.string(b)?,
             429 => {

@@ -11,6 +11,11 @@ const VALID: u64 = 32;
 const RDONLY: u64 = 1;
 const NOSUID: u64 = 2;
 impl Files {
+    // The immutable launch archive reports ST_RDONLY even without
+    // an explicit mount. Built-in procfs and the grant are separate.
+    pub(super) fn quota_readonly(&self, id: usize) -> bool {
+        self.root.read_only(id) || (self.root.mounted(id).is_none() && self.device(id) == ARCHIVE)
+    }
     pub(super) fn device(&self, id: usize) -> u64 {
         self.root.device(id)
     }

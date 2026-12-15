@@ -1916,7 +1916,7 @@ impl Linux {
     ) -> Result<u64>;
         pub fn has_syscall;
         {
-            5..=17 | 33..=41 | 43 | 44 | 49..=55 | 88 | 180 | 181 | 276 | 279 | 428..=433 | 442 | 452 | 457 | 458 => {
+            5..=17 | 33..=41 | 43 | 44 | 49..=55 | 60 | 443 | 88 | 180 | 181 | 276 | 279 | 428..=433 | 442 | 452 | 457 | 458 => {
                 crate::direct::namespace::owner(number as u32, a, memory, &mut self.vfs)
             },
             217..=219 => crate::key_syscall(number as u32, &self.session_keys, &self.vfs.key_registry(), &self.vfs.credentials, a, memory),

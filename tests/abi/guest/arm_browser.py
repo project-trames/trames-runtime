@@ -170,7 +170,7 @@ def exercise(client, address, password, disconnect=None):
     time.sleep(2)
 
 
-def check_service(fields, reconnect, *, guest_firefox=False):
+def check_service(fields, reconnect):
     log = bytes.fromhex(fields['OUTPUT']).decode(errors='replace')
     events = re.findall(r'\[ExtensionHostConnection\] <([1-9]\d*)> (.*)', log)
     if reconnect:
@@ -184,8 +184,6 @@ def check_service(fields, reconnect, *, guest_firefox=False):
     # Native code-server 4.141.0 also reports one forced cleanup on
     # normal exit and two after a reconnect. Check relay drain separately.
     expected_missing = {'425'}
-    if guest_firefox:
-        expected_missing.add('60')
     warnings = log.count('a socket was left hanging')
     print('forced socket cleanup warnings', warnings, flush=True)
     if (int(fields['DRAINED']) != int(fields['FORWARD'].split()[0]) or warnings > 1 + int(reconnect)

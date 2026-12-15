@@ -4,7 +4,7 @@ use super::*;
 use trames_vfs::NamespaceCall as Call;
 
 pub(crate) fn supported(number: u32) -> bool {
-    matches!(number, 5..=17 | 33..=41 | 43 | 44 | 49..=55 | 88 | 180 | 181 | 276 | 279 | 428..=433 | 442 | 452 | 457 | 458)
+    matches!(number, 5..=17 | 33..=41 | 43 | 44 | 49..=55 | 60 | 443 | 88 | 180 | 181 | 276 | 279 | 428..=433 | 442 | 452 | 457 | 458)
 }
 
 /// Legacy time inputs become the same retained nanosecond values before any
@@ -393,6 +393,19 @@ pub(super) fn import(
                 },
             ));
         }
+        60 | 443 => {
+            use trames_kernel::files::quota::{decode, Target};
+            match decode(number, a)? {
+                Target::SyncAll => Call::QuotaSync,
+                Target::Descriptor { fd, command } => Call::QuotaFd { fd, command },
+                Target::Device { special, file } => Call::QuotaDevice {
+                    // Keep a failed device import until after the optional
+                    // quota-file lookup. Neither operand survives by address.
+                    file: file.and_then(|at| Linux::path(memory, at).ok()),
+                    device: Linux::path(memory, special),
+                },
+            }
+        }
         43 | 44 => {
             return Ok((
                 Call::Statfs {
@@ -549,6 +562,40 @@ pub(crate) fn owner(
 mod tests {
     use super::*;
     use trames_memory::{Memory, Permissions};
+    #[test]
+    fn quota_owner_and_worker_observe_linux_precedence() {
+        for worker in [false, true] {
+            let mut v = trames_vfs::Vfs::default();
+            v.import_file(b"/file", vec![]).unwrap();
+            let fd = v.open_at(-100, b"/file", 0x200000, 0).unwrap() as u64;
+            let direct = DirectSyscalls::default().with_paths(v.path_queries());
+            let mut memory = Memory::default();
+            memory.map(0x1000, 4096, Permissions::RW).unwrap();
+            memory.write(0x1000, b"/file\0").unwrap();
+            memory.write(0x1100, b"/missing\0").unwrap();
+            for (number, first, second, data, expected) in [
+                (60, 0x80000100, 0, 1, Ok(0)),
+                (60, 0x80000103, 1, 1, Err(Errno(22))),
+                (60, 0x80000201, 0, 1, Err(Errno(19))),
+                (60, 0x80000200, 0x1000, 1, Err(Errno(15))),
+                (60, 0x80000200, 0x1100, 0x1000, Err(Errno(2))),
+                (60, 0x80000200, 1, 0x1100, Err(Errno(14))),
+                (60, 0x580300, 0x1000, 1, Err(Errno(15))),
+                (443, u64::MAX, 0x800001ff, 1, Err(Errno(9))),
+                (443, fd, 0x800001ff, 1, Err(Errno(22))),
+                (443, fd | 1 << 32, 0x80000700, 1, Err(Errno(38))),
+            ] {
+                let args = [first, second, 0, data, 0, 0];
+                let actual = if worker {
+                    direct.invoke_path(number, args, &mut memory).unwrap()
+                } else {
+                    owner(number, args, &mut memory, &mut v)
+                };
+                assert_eq!(actual, expected, "worker={worker} args={args:x?}");
+            }
+        }
+    }
+
     #[test]
     fn omitted_chown_ids_revoke_setid_on_owner_and_worker_paths() {
         for worker in [false, true] {

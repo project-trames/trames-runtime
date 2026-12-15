@@ -530,6 +530,33 @@ fn amd64_vdso_syscalls_use_lp64_time_and_original_clock_errors() {
 }
 
 #[test]
+fn amd64_quota_has_distinct_path_and_descriptor_numbers() {
+    let mut linux = Linux::new(0);
+    let mut m = memory();
+    m.write(0x1000, b"/file\0").unwrap();
+    linux.vfs.import_file(b"/file", vec![]).unwrap();
+    let fd = linux.vfs.open_at(-100, b"/file", 0, 0).unwrap() as u64;
+    for (raw, shared, a, b, want) in [
+        (179, 60, 0x80000100, 0, 0),
+        (179, 60, 0x80000400, 0x1000, error(15)),
+        (179, 60, 0x80000400, 0xab00_0000_0000_1000, error(14)),
+        (443, 443, fd, 0x80000403, error(22)),
+        (443, 443, u64::MAX, 0x80000403, error(9)),
+        (443, 443, fd, 0x80000400, error(38)),
+    ] {
+        let args = [a, b, 0, 1, 0, 0];
+        assert_eq!(
+            X86_64Abi::session_call(entry(raw, args)),
+            SessionCall {
+                number: shared,
+                args
+            }
+        );
+        assert_eq!(call(&mut linux, &mut m, raw, args), want);
+    }
+}
+
+#[test]
 fn amd64_statfs_uses_original_lp64_snapshot_and_native_pointer_checks() {
     let mut linux = Linux::new(0);
     let mut memory = memory();

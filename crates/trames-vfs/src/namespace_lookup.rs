@@ -527,7 +527,7 @@ impl Vfs {
         });
         if let Some(paths) = &paths {
             if let Some(entry) = paths.borrow().accepted.get(key.as_ref().unwrap()) {
-                return Ok(entry.clone());
+                return entry.clone();
             }
         }
         let operation = operation.or_else(|| {
@@ -593,11 +593,11 @@ impl Vfs {
             _ => (),
         }
         if let Some(paths) = paths {
-            if let Ok(entry) = &result {
+            if result.is_ok() {
                 paths
                     .borrow_mut()
                     .accepted
-                    .insert(key.unwrap(), entry.clone());
+                    .insert(key.unwrap(), result.clone());
             } else {
                 paths.borrow_mut().pending = key;
             }

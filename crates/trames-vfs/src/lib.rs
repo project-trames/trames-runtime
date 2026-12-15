@@ -187,6 +187,7 @@ mod cpu_topology;
 mod proc_source;
 mod proc_time;
 mod pseudo;
+mod quota;
 pub use oom::OomTask;
 pub use proc_source::{
     proc_task_id, ProcCounters, ProcDirectory, ProcQuery, ProcResources, ProcSource, ProcTask,

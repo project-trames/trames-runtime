@@ -305,6 +305,8 @@ fn decode(entry: SyscallEntry<X86_64Abi>) -> Decoded {
         // Linux LP64 statfs is the same 120-byte wire record on both ISAs.
         137 => 43,
         138 => 44,
+        179 => 60,  // quotactl
+        443 => 443, // quotactl_fd
         170 => 161, // sethostname: shared UTS ownership and int length
         171 => 162, // setdomainname
         188..=190 => {

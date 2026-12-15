@@ -97,3 +97,54 @@ fn statfs_cancellation_and_bad_replies_release_the_lookup_without_path_replay() 
         assert_eq!(c.read(8192), Err(Errno(11)));
     }
 }
+
+#[test]
+fn quotaon_retains_first_lookup_failure_across_second_wait() {
+    let (v, dev) = mounted();
+    let c = dev.connection().unwrap();
+    let paths = v.path_queries();
+    let work = waiting(paths.namespace_work(NamespaceCall::QuotaDevice {
+        file: Some(b"/mnt/limits".to_vec()),
+        device: Ok(b"/mnt/device".to_vec()),
+    }));
+    let first = receive(c, 1, 1);
+    assert_eq!(&first[40..], b"limits\0");
+    c.write(&reply(id(&first), -2, &[])).unwrap();
+    let work = waiting(work);
+    let second = receive(c, 1, 1);
+    assert_eq!(&second[40..], b"device\0");
+    answer(c, &second, &entry(71, 231, 0o100644));
+    assert_eq!(finish(work).err(), Some(Errno(15)));
+    receive(c, 2, 71);
+}
+
+#[test]
+fn quotaon_keeps_lookup_lease_until_special_error_and_never_sends_statfs() {
+    for special in [Err(Errno(14)), Ok(b"/mnt/device".to_vec())] {
+        let (v, dev) = mounted();
+        let c = dev.connection().unwrap();
+        let paths = v.path_queries();
+        let deferred = special.is_ok();
+        let work = waiting(paths.namespace_work(NamespaceCall::QuotaDevice {
+            file: Some(b"/mnt/limits".to_vec()),
+            device: special,
+        }));
+        let first = receive(c, 1, 1);
+        answer(c, &first, &entry(72, 232, 0o100600));
+        let work = if deferred {
+            let work = waiting(work);
+            let second = receive(c, 1, 1);
+            assert_eq!(&second[40..], b"device\0");
+            c.write(&reply(id(&second), -13, &[])).unwrap();
+            work
+        } else {
+            work
+        };
+        assert_eq!(
+            finish(work).err(),
+            Some(Errno(if deferred { 13 } else { 14 }))
+        );
+        receive(c, 2, 72);
+        assert_eq!(c.read(8192), Err(Errno(11)));
+    }
+}
