@@ -398,6 +398,8 @@
 
 **第二百四十批进度**见 [AArch64 Guest 写时复制、只读程序页共享和终端重连](../validation/common-kernel-guest-arm-cow-20261215.md)。M6 在单 vCPU 上实现密集与稀疏私有页写时复制，并跨进程复用只读归档页。嵌套 KVM 五组交替复测中，运行器 RSS 采样峰值中位数降低 69.9%。HVF 和嵌套 KVM 各三种镜像均验证工作台短时断线后保留原 shell。尚未覆盖多 vCPU 并发改表或 Windows WHPX。
 
+**第二百四十一批进度**见 [AArch64 Guest 进程目录与 systemd 在线服务管理](../validation/common-kernel-guest-arm-manager-20261215.md)。M6 通过 Debian systemctl 实测常驻 PID 1，覆盖服务启动、重载、重启、停止、失败重置和 Type=notify。两端共 12 次管理器运行完成主动关机及独立读回。无停止动作的原始 PID 1 仍触发看门狗，嵌套 KVM 的单元变更广播仍有连接重置。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
