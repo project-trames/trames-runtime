@@ -87,6 +87,8 @@
 
 [第 318 批](../validation/common-kernel-hosted-packet-stack-20261216.md)让原有 TCP/IP 栈以 alloc 配置在双架构执行。下一步隔离 trames-net 的宿主资源、外部链路和等待。
 
+[第 319 批](../validation/common-kernel-hosted-network-state-20261216.md)统一网络对象发布、DNS 报文与分帧。完整网络库仍待迁移外部 I/O、通知和复杂锁。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
