@@ -2136,19 +2136,32 @@ impl<C: Cpu> Epoch<C> {
     // terminal decisions must use the stronger locked protocol below.
     #[cfg(all(test, trames_interpreter_conformance))]
     pub fn idle(&self) -> bool {
-        let q = self.queues.lock();
+        let mut q = self.queues.lock();
         if self.host_pause.load(Ordering::Relaxed) {
             return false;
         }
-        q.running == 0
+        // An Idle event may predate the latest park or a maintenance wake.
+        // Match the worker's decision, including a pending proc reader.
+        let idle = q.running == 0
             && q.completing == 0
             && q.ready.is_empty()
             && !q.domains.any_paused()
+            && !q.parked.device_pending()
+            && !q.parked.external()
+            && q.parked.next_deadline().is_none()
             && self.lifecycle.get().is_none_or(|lifecycle| {
                 !lifecycle.retirements_pending()
                     && !lifecycle.layouts_pending()
                     && !lifecycle.host_pending()
-            })
+                    && !lifecycle.futex_pending()
+                    && q.service(lifecycle).is_none()
+            });
+        if !idle {
+            // The current notification has been consumed. A service can
+            // finish without putting a CPU job back onto the ready queue.
+            q.idle.invalidate();
+        }
+        idle
     }
     /// Terminal quiescence is stronger than a momentarily empty ready queue.
     /// Both observations use this same predicate; no producer may be omitted

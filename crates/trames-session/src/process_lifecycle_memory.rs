@@ -199,6 +199,27 @@ mod tests {
     }
 
     #[test]
+    fn proc_reads_pending_after_idle_must_run_before_bounded_handoff() {
+        let mut k = super::super::super::tests::kernel();
+        let root = super::super::super::tests::admitted_process(&k);
+        k.install_proc_source(&root, None);
+        k.publish_task(1, &root);
+        let report = root.memory.memory_report();
+        k.processes.insert(1, root);
+        let epoch = Epoch::with_events(Arc::new(Control::new(10000)), k.workers.events(), false);
+        epoch.bind_lifecycle(Lifecycle::capture(&k));
+        let request = report.request_smaps(false);
+        assert!(
+            !epoch.idle(),
+            "an empty CPU queue still has a proc producer"
+        );
+        assert!(epoch.take(0).is_none());
+        assert!(request.result().unwrap().is_ok());
+        assert!(epoch.collect_lifecycle(&mut k).is_none());
+        assert_eq!(k.vm_checkpoint_groups, 0);
+    }
+
+    #[test]
     fn proc_activation_uses_original_mm_and_releases_the_slot_for_external_borrowers() {
         for external in [false, true] {
             let mut k = super::super::super::tests::kernel();
