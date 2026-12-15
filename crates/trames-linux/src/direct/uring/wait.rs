@@ -228,10 +228,7 @@ pub(super) trait RingWaitOps {
 }
 impl RingWaitOps for Ring {
     fn waitable(&self, state: &State, r: &Request) -> bool {
-        state.eligible(r)
-            && !(r.selection.is_none()
-                && (r.selected() || matches!(r.sqe.opcode(), 31 | 32))
-                && state.provided.busy(r.sqe.buffer_group()).is_some())
+        state.queue.eligible(r.entry()) && r.busy(&state.provided).is_none()
     }
     fn subscribe_requests(
         &self,

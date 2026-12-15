@@ -353,7 +353,12 @@ pub fn file_count(n: u32, nofile: u32) -> Result<()> {
 
 mod submission;
 pub use submission::{Batch, Submission};
+pub mod enter;
+pub mod execution;
+#[cfg(test)]
+mod execution_tests;
 mod queue;
+pub mod request;
 pub use queue::{Cancel, Entry, Queue, UringRunning};
 
 pub mod buffers;

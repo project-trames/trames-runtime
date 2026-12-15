@@ -137,7 +137,10 @@ impl UringSqe {
             && match self.opcode() {
                 6 | 13 => value >= 0,
                 27 => value > 0 || value == 0 && datagram(),
-                11 => matches!(value, 0 | -62) && (self.offset() == 0 || shots < self.offset()),
+                11 => {
+                    matches!(value, 0 | -62)
+                        && (self.timeout_offset() == 0 || shots < u64::from(self.timeout_offset()))
+                }
                 _ => false,
             }
     }
@@ -156,15 +159,25 @@ pub struct UringRunning {
 pub struct Cancel {
     source: UringRunning,
     flags: u32,
+    opcode: u8,
 }
 impl Cancel {
-    pub fn decode(s: &UringSqe, owner: u64, key: Option<usize>) -> Result<Self> {
+    pub fn validate(s: &UringSqe) -> Result<()> {
         let flags = s.op_flags();
         match s.opcode() {
-            7 | 12 if flags == 0 => (),
-            14 if flags & !15 == 0 && (flags & 8 == 0 || flags & 2 != 0) && flags & 6 != 6 => (),
-            _ => return Err(Errno(22)),
+            7 | 12 if flags == 0 => Ok(()),
+            14 if flags & !63 == 0
+                && s.offset() == 0
+                && (flags & 4 == 0 || flags & (2 | 32) == 0) =>
+            {
+                Ok(())
+            }
+            _ => Err(Errno(22)),
         }
+    }
+    pub fn decode(s: &UringSqe, owner: u64, key: Option<usize>) -> Result<Self> {
+        Self::validate(s)?;
+        let flags = s.op_flags();
         Ok(Self {
             source: UringRunning {
                 owner,
@@ -173,6 +186,7 @@ impl Cancel {
                 opcode: s.opcode(),
             },
             flags,
+            opcode: s.length() as u8,
         })
     }
     pub fn all(&self) -> bool {
@@ -180,14 +194,12 @@ impl Cancel {
     }
     pub fn matches(&self, target: &UringRunning) -> bool {
         let s = &self.source;
-        target.owner == s.owner
-            && (if self.flags & 4 != 0 {
-                true
-            } else if self.flags & 2 != 0 {
-                target.key.is_some() && target.key == s.key
-            } else {
-                target.data == s.data
-            })
+        // The ring is the cancellation domain. A shared ring may be
+        // controlled from a peer mm without touching that mm's user bytes.
+        (self.flags & 4 != 0
+            || ((self.flags & 2 == 0 || target.key.is_some() && target.key == s.key)
+                && (self.flags & 32 == 0 || target.opcode == self.opcode)
+                && (self.flags & (2 | 32) != 0 && self.flags & 16 == 0 || target.data == s.data)))
             && matches!((s.opcode, target.opcode), (14, _) | (7, 6) | (12, 11))
     }
 }

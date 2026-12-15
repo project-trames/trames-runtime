@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use trames_vfs::{
     Uring, UringFile, UringObject as Object, UringRequest as Request, UringResource as Resource,
-    UringRunning as Running, UringSqe, UringState as State, Vfs,
+    UringSqe, UringState as State, Vfs,
 };
 type Result<T> = std::result::Result<T, Errno>;
 pub(crate) mod actor;
@@ -57,8 +57,6 @@ impl ResourceOps for Resource {
 
 trait RequestOps: Sized {
     fn supported(s: &UringSqe) -> bool;
-    fn events(&self) -> u16;
-    fn nowait(&self) -> bool;
     fn run(
         &mut self,
         memory: &mut impl CpuMemory,
@@ -72,23 +70,6 @@ impl RequestOps for Request {
         trames_vfs::URING_OPS.contains(&s.opcode())
     }
 
-    fn events(&self) -> u16 {
-        match self.sqe.opcode() {
-            2 | 5 | 16 | 23 | 26 => 4,
-            6 => self.sqe.op_flags() as u16,
-            _ => 1,
-        }
-    }
-    fn nowait(&self) -> bool {
-        if self.copy_pending {
-            return false;
-        }
-        match self.sqe.opcode() {
-            1 | 2 | 4 | 5 | 22 | 23 => self.sqe.op_flags() & 8 != 0,
-            26 | 27 => self.sqe.op_flags() & 0x40 != 0,
-            _ => false,
-        }
-    }
     fn run(
         &mut self,
         memory: &mut impl CpuMemory,
@@ -117,13 +98,6 @@ impl RequestOps for Request {
             sqe.0[24..28].copy_from_slice(&count.to_le_bytes());
         }
         let s = &sqe;
-        if s.opcode() == 0 {
-            return Some(if s.op_flags() == 0 {
-                Ok(0)
-            } else {
-                Err(Errno(22))
-            });
-        }
         // An accepted file actor owns its imported input through native waits.
         // Never retry a second byte operation through the stateless fast helper.
         if self.execution.is_some() && matches!(s.opcode(), 1 | 2 | 4 | 5 | 22 | 23 | 26 | 27) {
@@ -132,35 +106,10 @@ impl RequestOps for Request {
         let resource = self.resource.as_ref()?;
         if s.opcode() == 6 {
             return match &resource.object {
-                Object::Byte(f) => Some(
-                    if s.length() & !9 != 0
-                        || s.length() & 8 != 0 && !s.multishot()
-                        || s.op_flags() & !trames_vfs::poll_mask::SUPPORTED != 0
-                    {
-                        Err(Errno(22))
-                    } else {
-                        let (events, epoch) = f.poll_state(s.op_flags() as u16)?;
-                        let fresh = !s.multishot()
-                            || s.length() & 8 != 0
-                            || trames_vfs::poll_mask::new_edges(
-                                events,
-                                self.poll_ready,
-                                epoch,
-                                self.poll_epoch,
-                            ) != 0;
-                        if events == 0 || !fresh {
-                            if events == 0 {
-                                self.poll_ready = 0;
-                                self.poll_epoch = epoch;
-                            }
-                            Err(Errno(11))
-                        } else {
-                            self.poll_ready = events;
-                            self.poll_epoch = epoch;
-                            Ok(events as i32)
-                        }
-                    },
-                ),
+                Object::Byte(f) => {
+                    let (events, epoch) = f.poll_state(s.op_flags() as u16)?;
+                    Some(self.meta.observe_poll(events, epoch))
+                }
                 // Native TCP poll has no public zero-time readiness capability.
                 Object::Tcp(_) | Object::File(_) => None,
             };
@@ -322,95 +271,11 @@ impl RequestOps for Request {
 
 type Ring = Uring;
 
-pub(crate) trait StateOps: Sized {
-    fn insert(&mut self, r: Request);
-    fn eligible(&self, r: &Request) -> bool;
-    fn finish_request(
-        &mut self,
-        ring: &Ring,
-        r: Request,
-        result: Result<(i32, bool)>,
-        flags: u32,
-    ) -> (bool, Option<Request>);
-    fn terminal(&mut self, r: &mut Request, result: Result<i32>);
-    fn post(&mut self, r: &mut Request, result: Result<i32>, flags: u32, terminal: Option<bool>);
-}
-impl StateOps for State {
-    fn insert(&mut self, mut r: Request) {
-        // Only an accepted SQE may hold a retirement notification. An
-        // uncommitted batch can be discarded after releasing the ring lock.
-        let s = &r.sqe;
-        if r.file.is_some() && (s.flags() & 1 != 0 || s.opcode() == 14 && s.op_flags() & 8 != 0) {
-            if let Some(files) = &self.files {
-                files.acquire(s.fd() as usize, &mut r.file_tag);
-            }
-        }
-        if r.buffer.is_some() {
-            if let Some(buffers) = &self.buffers {
-                buffers.acquire(s.buffer_group() as usize, &mut r.buffer_tag);
-            }
-        }
-        self.queue.insert(r.entry());
-        self.pending.push_back(r);
-    }
-    fn eligible(&self, r: &Request) -> bool {
-        self.queue.eligible(r.entry())
-    }
-    fn finish_request(
-        &mut self,
-        ring: &Ring,
-        mut r: Request,
-        result: Result<(i32, bool)>,
-        flags: u32,
-    ) -> (bool, Option<Request>) {
-        let (value, success) = result.unwrap_or_else(|e| (-(e.0 as i32), false));
-        r.shots = r.shots.saturating_add(1);
-        let more = r.error.is_none()
-            && r.sqe.more(value, r.shots, || {
-                r.file.as_ref().is_some_and(|f| f.datagram())
-            })
-            && self.queue.shot_fits(ring.layout, ring);
-        if r.error.is_none() {
-            if let Some(event) = &mut self.eventfd {
-                event.issued(&self.queue, &r.sqe);
-            }
-        }
-        self.post(
-            &mut r,
-            Ok(value),
-            flags | if more { 2 } else { 0 },
-            (!more).then_some(success),
-        );
-        if more {
-            self.queue.multishot_cursor = r.sequence;
-            if r.sqe.opcode() == 11 {
-                r.deadline = r
-                    .timeout_duration
-                    .and_then(|d| Instant::now().checked_add(d));
-            }
-            self.pending.push_back(r);
-            (true, None)
-        } else {
-            // Actual OFD final-close callbacks run after the ring lock drops.
-            (false, Some(r))
-        }
-    }
-
-    fn terminal(&mut self, r: &mut Request, result: Result<i32>) {
-        let success = r.sqe.successful(result, r.requested);
-        self.post(r, result, 0, Some(success));
-    }
-    fn post(&mut self, r: &mut Request, result: Result<i32>, flags: u32, terminal: Option<bool>) {
-        self.queue.post(r.entry(), result, flags, terminal);
-        if terminal.is_some() {
-            r.file_tag.release(&mut self.queue);
-            r.buffer_tag.release(&mut self.queue);
-        }
-    }
-}
-#[path = "uring/control.rs"]
-mod control;
-use control::{ControlStateOps, TimerRequestOps};
+use crate::uring::time::HostedClock;
+use trames_kernel::files::uring::{
+    execution::{Pass, Step as Dispatch},
+    request::Operation,
+};
 #[path = "uring/poll.rs"]
 mod poll;
 mod wait;
@@ -447,80 +312,41 @@ impl RingOps for Ring {
             Option<trames_vfs::UringProvidedBuffer>,
         ) -> Option<Result<(i32, bool)>>,
     ) -> bool {
-        let (mut scratch, mut cache, mut cutoff) = {
+        let (mut scratch, mut cache, mut pass) = {
             let mut state = self.state.lock().unwrap();
             (
                 std::mem::take(&mut state.scratch),
                 std::mem::take(&mut state.cache),
-                state.queue.multishot_cursor,
+                Pass::new(&state.queue, owner, task),
             )
         };
         let mut deferred = false;
-        let mut attempted = BTreeSet::new();
         // Allocates only for cancellation/linked-timeout batches. Ordinary
         // completed requests return their one retired value without a Vec push.
         let mut cancelled = Vec::new();
-        let mut budget = 64;
         loop {
             let mut state = self.state.lock().unwrap();
-            let mut candidate = None;
-            let mut contended = Vec::new();
-            for (i, r) in state.pending.iter().enumerate() {
-                if r.owner != owner
-                    || r.task != task
-                    || attempted.contains(&r.sequence)
-                    || !state.eligible(r)
-                {
+            let mut r = match state.execution().next(
+                &mut pass,
+                self.layout,
+                self,
+                &HostedClock,
+                &mut cancelled,
+            ) {
+                Dispatch::Idle => {
+                    std::mem::swap(&mut state.scratch, &mut scratch);
+                    std::mem::swap(&mut state.cache, &mut cache);
+                    break;
+                }
+                Dispatch::Posted(retired) => {
+                    drop(state);
+                    drop(retired);
+                    cancelled.clear();
+                    self.readiness.notify_locked();
                     continue;
                 }
-                if r.selection.is_none() && (r.selected() || matches!(r.sqe.opcode(), 31 | 32)) {
-                    if let Some(key) = state.provided.busy(r.sqe.buffer_group()) {
-                        contended.push(key);
-                        continue;
-                    }
-                }
-                if r.sqe.multishot() && r.error.is_none() && (budget == 0 || r.sequence <= cutoff) {
-                    continue;
-                }
-                candidate = Some(i);
-                break;
-            }
-            state.provided.contend(contended);
-            let Some(index) = candidate else {
-                if cutoff != 0 && budget != 0 {
-                    cutoff = 0;
-                    state.queue.multishot_cursor = 0;
-                    continue;
-                }
-                std::mem::swap(&mut state.scratch, &mut scratch);
-                std::mem::swap(&mut state.cache, &mut cache);
-                break;
+                Dispatch::Issue(request) => request,
             };
-            let mut r = state.pending.remove(index).unwrap();
-            if r.error.is_none() && state.queue.cancelled_link(r.entry()) {
-                state.terminal(&mut r, Err(Errno(125)));
-                drop(state);
-                self.readiness.notify_locked();
-                attempted.clear();
-                continue;
-            }
-            if let Some(result) = state.control(&mut r, &mut cancelled) {
-                if result == Err(Errno(11)) && r.error.is_none() && !r.nowait() {
-                    attempted.insert(r.sequence);
-                    state.pending.push_back(r);
-                    continue;
-                }
-                let (more, retired) = state.finish_request(self, r, result, 0);
-                if more {
-                    budget -= 1;
-                }
-                attempted.clear();
-                drop(state);
-                drop(retired);
-                cancelled.clear();
-                self.readiness.notify_locked();
-                continue;
-            }
             let mut selected = None;
             let mut group_lease = None;
             let mut selected_error = None;
@@ -537,7 +363,6 @@ impl RingOps for Ring {
                     Err(e) => selected_error = Some(e),
                 }
             }
-            state.running.insert(r.sequence, r.running());
             drop(state);
             // Only imported metadata/control runs under the object lock. Byte
             // transport and guest memory borrows remain on this worker outside it.
@@ -550,15 +375,7 @@ impl RingOps for Ring {
                     let requested =
                         selected.map_or(r.requested, |b| u64::from(b.selected_len(r.sqe.length())));
                     r.run(memory, &mut scratch, &mut cache, selected)
-                        .map(|result| {
-                            result.map(|n| {
-                                (
-                                    n,
-                                    !matches!(r.sqe.opcode(), 1 | 2 | 4 | 5 | 22 | 23 | 26 | 27)
-                                        || n as u64 == requested,
-                                )
-                            })
-                        })
+                        .map(|result| result.map(|n| (n, r.sqe.successful(Ok(n), requested))))
                         .or_else(|| execute(&mut r, memory, selected))
                 }
             };
@@ -569,7 +386,6 @@ impl RingOps for Ring {
                 r.started = true;
             }
             let mut state = self.state.lock().unwrap();
-            state.running.remove(&r.sequence);
             let mut notify = false;
             let flags = match (selected, group_lease, result) {
                 (Some(buffer), Some((id, key)), Some(outcome))
@@ -596,27 +412,16 @@ impl RingOps for Ring {
                 } else {
                     None
                 };
-            let mut retired = None;
-            match result {
-                None => {
-                    deferred = true;
-                    attempted.insert(r.sequence);
-                    state.pending.push_back(r);
-                }
-                Some(Err(Errno(11))) if r.error.is_none() && !r.nowait() => {
-                    attempted.insert(r.sequence);
-                    state.pending.push_back(r);
-                }
-                Some(result) => {
-                    let (more, completed) = state.finish_request(self, r, result, flags);
-                    if more {
-                        budget -= 1;
-                    }
-                    retired = completed;
-                    attempted.clear();
-                    notify = true;
-                }
-            }
+            deferred |= result.is_none();
+            let (posted, retired) = state.execution().resume(
+                &mut pass,
+                (self.layout, self),
+                &HostedClock,
+                r,
+                result,
+                flags,
+            );
+            notify |= posted;
             drop(state);
             drop(completed_selection);
             drop(retired_group);
@@ -1052,15 +857,7 @@ impl UringSnapshot {
                 ) else {
                     return Some(IoAttempt::Checkpoint);
                 };
-                // A missing source descriptor fails at issue on Linux. Its
-                // early lookup here only pins the submitter’s file identity.
-                if r.error.is_some_and(|error| error != Errno(9)) {
-                    for prior in &mut prepared[batch.fail_preparation()] {
-                        prior.error = Some(Errno(125));
-                    }
-                } else if item.cancelled {
-                    r.error = Some(Errno(125));
-                }
+                batch.prepared(&mut prepared, &mut r, item.cancelled);
                 // No malformed request needs to retain an unused source OFD.
                 if r.error.is_some() {
                     if let Some(file) = r.file.take() {

@@ -130,6 +130,23 @@ impl<M: RingMemory> Batch<'_, M> {
         })
     }
 
+    /// A missing source description is an issue error. Only structural
+    /// failures cancel earlier members before any part of the chain runs.
+    pub fn prepared<R: super::request::Operation>(
+        &mut self,
+        prior: &mut [R],
+        r: &mut R,
+        cancelled: bool,
+    ) {
+        if r.error.is_some_and(|e| e != Errno(9)) {
+            for item in &mut prior[self.fail_preparation()] {
+                item.error = Some(Errno(125));
+            }
+        } else if cancelled {
+            r.error = Some(Errno(125));
+        }
+    }
+
     /// Preparation failed before any member of this chain ran. Cancel
     /// earlier members once, keep importing an open link, and stop on a
     /// failed final member unless the ring requested SUBMIT_ALL.

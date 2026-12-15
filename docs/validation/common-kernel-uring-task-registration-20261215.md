@@ -13,7 +13,7 @@
 
 ## 部署边界
 
-[Hosted](../../crates/trames-linux/src/direct/uring/registration.rs)保留文件表、图引用、页等待及有序锁。[Guest](../../guest/aarch64/files/uring/registration.rs)使用现有的单 vCPU 文件所有者、调度槽和存储等待路径，未新增宿主锁或服务线程。操作保留原目标环和导入进度，等待前释放所有临时借用。成功 exec 和退出均清理任务私有环表和挂起的注册操作。
+[Hosted](../../crates/trames-linux/src/direct/uring/registration.rs)保留文件表、图引用、页等待及有序锁。[Guest](../../guest/common/uring/registration.rs)使用现有的单 vCPU 文件所有者、调度槽和存储等待路径，未新增宿主锁或服务线程。操作保留原目标环和导入进度，等待前释放所有临时借用。成功 exec 和退出均清理任务私有环表和挂起的注册操作。
 
 Guest 取实际 NOFILE 和 MEMLOCK，按创建者的 IPC_LOCK 权限选择是否计费。取消了上一批测试注入的 64 MiB。地址空间标识取自页表的 generation 字段，复用执行槽不会沿用旧地址空间的身份。[分步固定](../../guest/aarch64/memory/address/pin.rs)保留当前向量已完成的物理页和计费，全部获得后才能发布。
 
@@ -21,7 +21,7 @@ Guest 取实际 NOFILE 和 MEMLOCK，按创建者的 IPC_LOCK 权限选择是否
 
 - [新增原始 ABI 用例](../../tests/abi/guest/arm_ring_context.h)与现有 arm_uring.c 在 ARM64 Linux 7.0.0-44-generic、Hosted 1 CPU 和 4 CPU 均返回 0。第二条记录跨入只读页时，第一项保留且第二槽可重用。另覆盖子进程隔离及普通 fd 复用后通过注册索引注销自身。
 - [通用层测试](../../crates/trames-kernel-files/src/uring/registration_tests.rs)注入跨页等待，验证文件和页引用、已写前缀、未读尾部、无上下文注销、任务号复用和克隆输入。通用文件层 128 项、Clippy、AArch64 和 x86_64 裸目标检查、链接及指令检查通过。
-- [Guest EL1 用例](../../guest/aarch64/files/uring/fixture.rs)通过正常文件操作驱动注册。覆盖只读尾页、16 槽满、原 fd 关闭后跨环克隆、重叠自克隆、fork 跨地址空间拒绝、分步固定期间重新映射，以及挂起引用释放。HVF 与 KVM 各通过标量、SIMD 及寄存器覆写三种专用镜像。普通镜像每个后端通过 maps 78、memfd 48、asid 15 和 sparse 21 次，六种布局均通过检查。
+- [Guest EL1 用例](../../guest/common/uring/fixture.rs)通过正常文件操作驱动注册。覆盖只读尾页、16 槽满、原 fd 关闭后跨环克隆、重叠自克隆、fork 跨地址空间拒绝、分步固定期间重新映射，以及挂起引用释放。HVF 与 KVM 各通过标量、SIMD 及寄存器覆写三种专用镜像。普通镜像每个后端通过 maps 78、memfd 48、asid 15 和 sparse 21 次，六种布局均通过检查。
 - macOS、Linux 各通过 421 项定向测试和 44 项完整会话测试，通过 guest-amd64 会话构建检查。定向计数包含两个构建配置的重叠用例，跳过手工计时。另通过 21 项内核一致性测试。
 
 ## 仍需完成

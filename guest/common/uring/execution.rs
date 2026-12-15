@@ -1,0 +1,411 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Guest ownership and scheduler adapter for ring requests. No descriptor
+//! borrow or ring guard is live during poll, page supply or task handoff.
+use super::{registration::State, *};
+use crate::{schedule, time};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    vec::Vec,
+};
+use core::{
+    ops::{Deref, DerefMut},
+    time::Duration,
+};
+use trames_kernel::files::{
+    uring::{
+        enter::{Decision, Wait},
+        execution::{Execution, Pass, Step},
+        request::{Clock, Operation, Request, TimerInput},
+        resources::{Failure, Import},
+        Submission, UringRunning,
+    },
+    Errno,
+};
+
+struct Counter;
+impl Clock for Counter {
+    type Instant = Duration;
+    fn now(&self) -> Duration {
+        time::monotonic()
+    }
+    fn after(&self, base: Duration, delay: Duration) -> Option<Duration> {
+        base.checked_add(delay)
+    }
+    fn realtime(&self, _: Duration) -> Result<Duration, Errno> {
+        Ok(time::sample(0).0)
+    }
+}
+
+type Open = Rc<Description>;
+struct Issued {
+    meta: Request<Duration>,
+    file: Option<Open>,
+    timer: TimerInput,
+}
+impl Deref for Issued {
+    type Target = Request<Duration>;
+    fn deref(&self) -> &Self::Target {
+        &self.meta
+    }
+}
+impl DerefMut for Issued {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.meta
+    }
+}
+impl Operation for Issued {
+    type Instant = Duration;
+    fn key(&self) -> Option<usize> {
+        self.file.as_ref().map(|f| Rc::as_ptr(f) as usize)
+    }
+    fn datagram(&self) -> bool {
+        false
+    }
+    fn has_selection(&self) -> bool {
+        false
+    }
+}
+impl Issued {
+    fn capture(item: Submission, files: &Files, state: &State) -> Self {
+        let task = schedule::slot() as u32;
+        let mut this = Self {
+            meta: Request::new(
+                item.sqe,
+                item.sequence,
+                memory::space_identity(),
+                task,
+                item.dependency,
+                |at, len| vectors::range(at, len as u64).is_ok(),
+            ),
+            file: None,
+            timer: TimerInput::default(),
+        };
+        if this.error.is_some() {
+            return this;
+        }
+        let sqe = &this.meta.sqe;
+        // The user entry remains closed until all file and socket issuers
+        // have been attached. Only accept operations with an issuer.
+        if !matches!(sqe.opcode(), 0 | 6 | 7 | 11 | 12 | 14 | 15 | 31 | 32) {
+            this.error = Some(Errno(95));
+            return this;
+        }
+        let fixed = sqe.flags() & 1 != 0;
+        if sqe.takes_file() {
+            let fd = sqe.fd() as u32;
+            this.file = if fixed || sqe.opcode() == 14 && sqe.op_flags() & 8 != 0 {
+                state
+                    .files
+                    .as_ref()
+                    .and_then(|t| t.get(fd as usize))
+                    .cloned()
+            } else {
+                files
+                    .slot(fd)
+                    .ok()
+                    .map(|s| s.open.clone())
+                    .filter(|f| !f.flags.path_only())
+            };
+            if this.file.is_none() {
+                this.error = Some(Errno(9));
+            } else if this
+                .file
+                .as_ref()
+                .is_some_and(|f| matches!(f.object, Object::Ring(_)))
+            {
+                // A strong edge to another ring needs cycle tracking.
+                this.error = Some(Errno(95));
+            }
+        } else if fixed {
+            this.error = Some(Errno(22));
+        }
+        if this.error.is_none() {
+            this.import(files);
+        }
+        this
+    }
+    fn import(&mut self, files: &Files) -> Option<memory::FileFrame> {
+        let mut page = None;
+        let result = self.meta.import_timer(
+            &Counter,
+            |now| now,
+            |at| {
+                self.timer.read(at, |at, b| -> Import<()> {
+                    page = vectors::pending_range(&files.root, at, b.len(), false);
+                    if page.is_some() {
+                        return Err(Failure::Retry);
+                    }
+                    memory::read(at, b).map_err(|e| Errno(e).into())
+                })
+            },
+        );
+        self.import_pending = matches!(result, Err(Failure::Retry));
+        if let Err(Failure::Error(e)) = result {
+            self.error = Some(e);
+        }
+        page
+    }
+}
+#[derive(Default)]
+pub(super) struct Requests {
+    pending: VecDeque<Issued>,
+    running: BTreeMap<u64, UringRunning>,
+}
+impl State {
+    fn driver(&mut self) -> Execution<'_, Issued, Open, memory::DescriptorPages> {
+        Execution {
+            queue: &mut self.queue,
+            pending: &mut self.requests.pending,
+            running: &mut self.requests.running,
+            provided: &mut self.provided,
+            eventfd: &mut self.eventfd,
+        }
+    }
+}
+
+// The outer file owner keeps submitted work live even after the last
+// numerical descriptor is closed. There is no ring -> self strong edge.
+pub(in crate::files) type Work = BTreeMap<usize, Open>;
+impl Ring {
+    fn submit(&self, files: &Files, count: u32) -> Result<u32, Errno> {
+        let mut state = self.state.borrow_mut();
+        let mut batch = state.queue.batch(self.pages.layout, &self.pages, count);
+        let mut prepared = Vec::new();
+        let State {
+            queue, requests, ..
+        } = &mut *state;
+        batch.reserve(queue, &mut requests.pending, &mut prepared)?;
+        while let Some(item) = batch.take() {
+            let cancelled = item.cancelled;
+            let mut r = Issued::capture(item, files, &state);
+            batch.prepared(&mut prepared, &mut r, cancelled);
+            prepared.push(r);
+        }
+        for mut r in prepared {
+            if r.error.is_none() && r.file.is_some() {
+                r.meta.retain_tags::<_, ()>(state.files.as_ref(), None);
+            }
+            state.driver().insert(r);
+        }
+        let (submitted, freed) = batch.commit(&mut state.queue);
+        drop(state);
+        if freed {
+            self.notify.wake();
+        }
+        Ok(submitted)
+    }
+
+    fn progress(&self, files: &Files) -> Option<(u64, memory::FileFrame)> {
+        let mut pass = Pass::new(
+            &self.state.borrow().queue,
+            memory::space_identity(),
+            schedule::slot() as u32,
+        );
+        let mut retired = Vec::new();
+        let pages = &self.pages;
+        loop {
+            let step = self.state.borrow_mut().driver().next(
+                &mut pass,
+                pages.layout,
+                pages,
+                &Counter,
+                &mut retired,
+            );
+            retired.clear();
+            let mut r = match step {
+                Step::Idle => return None,
+                Step::Posted(_) => continue,
+                Step::Issue(r) => r,
+            };
+            if r.import_pending {
+                let page = r.import(files);
+                let mut state = self.state.borrow_mut();
+                let id = r.sequence;
+                state.requests.running.remove(&id);
+                state.requests.pending.push_front(r);
+                if let Some(page) = page {
+                    return Some((id, page));
+                }
+                continue;
+            }
+            let open = r.file.as_ref().expect("poll description");
+            let (events, epoch) =
+                event::Sources::default().events(files, open, r.events(), memory::eof());
+            let result = r.observe_poll(events, epoch).map(|n| (n, true));
+            r.started = true;
+            let (_, finished) = self.state.borrow_mut().driver().resume(
+                &mut pass,
+                (pages.layout, pages),
+                &Counter,
+                r,
+                Some(result),
+                0,
+            );
+            drop(finished);
+        }
+    }
+}
+
+pub(in crate::files) struct Enter {
+    open: Open,
+    submitted: u32,
+    minimum: u32,
+    timing: Wait<Duration>,
+    sources: event::Sources,
+    subscribed: bool,
+    fault: Option<u64>,
+}
+impl Files {
+    #[cfg_attr(not(ring_probe), allow(dead_code))]
+    pub(in crate::files) fn ring_enter(
+        &mut self,
+        args: [u64; 6],
+        mut timing: Wait<Duration>,
+    ) -> Result<wait::Call, u32> {
+        let args = trames_kernel::files::uring::enter::normalize(args).map_err(|e| e.0)?;
+        let open = self.ring_target(args, false).map_err(|e| e.0)?;
+        let Object::Ring(ring) = &open.object else {
+            unreachable!()
+        };
+        timing.timeouts = ring.state.borrow().queue.timeout_completions;
+        let submitted = ring.submit(self, args[1] as u32).map_err(|e| e.0)?;
+        if submitted != 0 {
+            self.ring_work
+                .entry(Rc::as_ptr(&open) as usize)
+                .or_insert_with(|| open.clone());
+        }
+        let minimum = if args[3] & 1 != 0 {
+            (args[2] as u32).min(ring.pages.layout.cq_entries())
+        } else {
+            0
+        };
+        Ok(wait::Call::RingEnter(Box::new(Enter {
+            open,
+            submitted,
+            minimum,
+            timing,
+            sources: Default::default(),
+            subscribed: false,
+            fault: None,
+        })))
+    }
+    pub(super) fn cancel_ring_work(&mut self, slot: usize) {
+        if matches!(self.waiting[slot], Some(wait::Call::RingEnter(_))) {
+            let Some(wait::Call::RingEnter(mut enter)) = self.waiting[slot].take() else {
+                unreachable!()
+            };
+            enter.clear(self, slot);
+        }
+        self.ring_work.retain(|_, open| {
+            let Object::Ring(ring) = &open.object else {
+                unreachable!()
+            };
+            let mut retired = Vec::new();
+            let mut state = ring.state.borrow_mut();
+            if let Some(owner) = state
+                .requests
+                .pending
+                .iter()
+                .find(|r| r.task == slot as u32)
+                .map(|r| r.owner)
+            {
+                state.driver().cancel_task(owner, slot as u32, &mut retired);
+            }
+            let live = !state.requests.pending.is_empty();
+            drop(state);
+            if !retired.is_empty() {
+                drop(retired);
+                let _ = ring.publish();
+            }
+            live
+        });
+    }
+}
+impl Enter {
+    fn clear(&mut self, files: &Files, slot: usize) {
+        if core::mem::take(&mut self.subscribed) {
+            self.sources.clear(files, slot);
+        }
+    }
+    // A storage completion may run on a different task. Latch the
+    // error on this accepted SQE, then let its issuer post it and drive
+    // dependent requests with the original address space active.
+    pub(in crate::files) fn fail_page(&mut self) {
+        if let (Some(id), Object::Ring(ring)) = (self.fault.take(), &self.open.object) {
+            let mut state = ring.state.borrow_mut();
+            if let Some(r) = state.requests.pending.iter_mut().find(|r| r.sequence == id) {
+                r.error = Some(Errno(14));
+                r.import_pending = false;
+            }
+        }
+    }
+    pub(in crate::files) fn failure(&self, e: u32) -> ResultCode {
+        if self.submitted != 0 {
+            Ok(self.submitted.into())
+        } else {
+            Err(e)
+        }
+    }
+    pub(in crate::files) fn run(&mut self, files: &mut Files) -> wait::Progress {
+        use wait::Progress;
+        let slot = schedule::slot();
+        self.clear(files, slot);
+        self.fault = None;
+        let Object::Ring(ring) = &self.open.object else {
+            unreachable!()
+        };
+        let fault = ring.progress(files);
+        if ring.state.borrow().requests.pending.is_empty() {
+            files.ring_work.remove(&(Rc::as_ptr(&self.open) as usize));
+        }
+        if let Err(e) = ring.publish() {
+            return Progress::Ready(self.failure(e.0));
+        }
+        if let Some((id, page)) = fault {
+            self.fault = Some(id);
+            return Progress::Page(page);
+        }
+        let state = ring.state.borrow();
+        let count = ring.pages.layout.ready(&ring.pages, state.queue.tail);
+        let (now, tick) = time::sample(1);
+        let interrupted = count < self.minimum && process::interruptible();
+        let mut deadline = match self.timing.poll(
+            count,
+            self.minimum,
+            state.queue.timeout_completions,
+            now,
+            interrupted,
+        ) {
+            Decision::Ready(Ok(())) => return Progress::Ready(Ok(self.submitted.into())),
+            Decision::Ready(Err(e)) => return Progress::Ready(self.failure(e.0)),
+            Decision::Pending(d) => d,
+        };
+        self.sources.track(&ring.notify);
+        for r in &state.requests.pending {
+            if r.owner != memory::space_identity()
+                || r.task != slot as u32
+                || !r.started
+                || !state.queue.eligible(r.entry())
+            {
+                continue;
+            }
+            if let Some(at) = r.deadline {
+                deadline = Some(deadline.map_or(at, |old| old.min(at)));
+            }
+            if let Some(open) = &r.file {
+                self.sources.events(files, open, r.events(), memory::eof());
+            }
+        }
+        drop(state);
+        if self.sources.exhausted {
+            return Progress::Ready(self.failure(12));
+        }
+        self.sources.subscribe(
+            files,
+            slot,
+            deadline.map(|d| time::after(tick, d.saturating_sub(now))),
+        );
+        self.subscribed = true;
+        Progress::Wait
+    }
+}

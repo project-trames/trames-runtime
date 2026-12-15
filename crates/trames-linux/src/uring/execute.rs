@@ -244,12 +244,6 @@ pub(crate) fn retained(
             .map(|()| (0, true))
         }
         6 => {
-            if s.length() & !9 != 0
-                || s.length() & 8 != 0 && !s.multishot()
-                || s.op_flags() & !trames_vfs::poll_mask::SUPPORTED != 0
-            {
-                return Err(Errno(22));
-            }
             let file = request.file.as_ref().unwrap();
             let (events, epoch) = if file.is_signalfd() {
                 vfs.direct_descriptors()
@@ -259,25 +253,7 @@ pub(crate) fn retained(
             } else {
                 file.with_retained(vfs, |f| f.readiness(s.op_flags() as u16))
             };
-            let fresh = !s.multishot()
-                || s.length() & 8 != 0
-                || trames_vfs::poll_mask::new_edges(
-                    events,
-                    request.poll_ready,
-                    epoch,
-                    request.poll_epoch,
-                ) != 0;
-            if events == 0 || !fresh {
-                if events == 0 {
-                    request.poll_ready = 0;
-                    request.poll_epoch = epoch;
-                }
-                Err(Errno(11))
-            } else {
-                request.poll_ready = events;
-                request.poll_epoch = epoch;
-                Ok((events as i32, true))
-            }
+            request.meta.observe_poll(events, epoch).map(|n| (n, true))
         }
         13 | 16 | 26 | 27 | 34 | 56 | 57 => resource_network(vfs, None, request, memory),
         17 => vfs

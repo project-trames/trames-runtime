@@ -79,6 +79,7 @@ mod statfs;
 mod transfer;
 mod tty;
 mod unix;
+#[path = "../common/uring/mod.rs"]
 mod uring;
 pub(crate) use unix::tcp::forward::{enabled as forwarding, receive as network_event};
 mod vectors;
@@ -223,6 +224,7 @@ struct Files {
     fifos: pipe::Fifos,
     pipe_users: trames_kernel::files::pipe::quota::Users,
     ring_tasks: uring::Tasks,
+    ring_work: uring::Work,
     ring_users: trames_kernel::files::uring::resources::Users,
     unix: unix::Namespace,
     fs: context::Contexts,
@@ -270,6 +272,7 @@ pub fn mount(root: Root, terminal: Option<usize>, inputs: (usize, Option<usize>)
         fifos: Default::default(),
         pipe_users: Default::default(),
         ring_tasks: Default::default(),
+        ring_work: Default::default(),
         ring_users: Default::default(),
         unix: Default::default(),
         fs: context::Contexts::new(),

@@ -130,6 +130,7 @@ impl Files {
             memory::mapping(215, [area, 8192, 0, 0, 0, 0]).unwrap();
         }
         let meta = map(0, 8192);
+        self.execution_fixtures(meta);
         let register = |this: &mut Files, op, n| {
             let arg = if n == 0 { 0 } else { meta };
             assert_eq!(this.fixture_register(fd, op, arg, n), Ok(0));
@@ -277,5 +278,148 @@ impl Files {
         memory::store(meta, &status).unwrap();
         register(self, 26, 1);
         memory::mapping(215, [meta, 8192, 0, 0, 0, 0]).unwrap();
+    }
+}
+
+impl Files {
+    fn execution_fixtures(&mut self, meta: u64) {
+        use trames_kernel::files::uring::{enter::Wait, RingMemory, NO_SQARRAY};
+        use wait::Progress;
+        let mut params = [0; 120];
+        params[8..12].copy_from_slice(&NO_SQARRAY.to_le_bytes());
+        let fd = self.create_ring(16, params, |_| Ok(())).unwrap() as u32;
+        let open = self.slot(fd).unwrap().open.clone();
+        let Object::Ring(ring) = &open.object else {
+            unreachable!()
+        };
+        let pages = &ring.pages;
+        let sq = |i: u32, op: u32, file: u32, off: u64, addr: u64, len: u32, flags: u32| {
+            let base = pages.layout.ring_bytes() as usize + i as usize * 64;
+            for (j, n) in [
+                op,
+                file,
+                off as u32,
+                (off >> 32) as u32,
+                addr as u32,
+                (addr >> 32) as u32,
+                len,
+                flags,
+                100 + i,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                pages.store_word(base + 4 * j, n);
+            }
+            pages.store_word(4, i + 1);
+        };
+        let cq = |n: usize, tag: u32, value: i32, flags: u32| {
+            assert!(pages.load_word(68) > n as u32);
+            let base = pages.layout.cqes() + 16 * n;
+            assert_eq!(pages.load_word(base), tag);
+            assert_eq!(pages.load_word(base + 8) as i32, value);
+            assert_eq!(pages.load_word(base + 12), flags);
+            pages.store_word(64, n as u32 + 1);
+        };
+        let begin = |this: &mut Files, count: u64, min: u64| {
+            let wait::Call::RingEnter(enter) = this
+                .ring_enter(
+                    [fd.into(), count, min, 1, 0, 0],
+                    Wait {
+                        minimum: None,
+                        deadline: None,
+                        timeouts: 0,
+                    },
+                )
+                .unwrap()
+            else {
+                unreachable!()
+            };
+            enter
+        };
+        let run = |this: &mut Files, count: u64| {
+            assert!(matches!(begin(this,count,0).run(this),Progress::Ready(Ok(n)) if n==count));
+        };
+        let zero = meta + 4096 - 8;
+        memory::store(zero, &[0; 16]).unwrap();
+        sq(0, 11 | (4 << 8), 0, 0, zero, 1, 32);
+        sq(1, 0, 0, 0, 0, 0, 0);
+        run(self, 2);
+        cq(0, 100, -62, 0);
+        cq(1, 101, 0, 0);
+
+        let ev = self.event(19, [0, 0x800, 0, 0, 0, 0]).unwrap() as u32;
+        let original = self.slot(ev).unwrap().open.clone();
+        let Object::Event(counter) = &original.object else {
+            unreachable!()
+        };
+        sq(2, 6, ev, 0, 0, 1, 1);
+        // A different ring can own an otherwise identical poll record.
+        // Cancelling the first ring cannot complete this peer.
+        let peer_fd = self.create_ring(2, params, |_| Ok(())).unwrap() as u32;
+        let peer_open = self.slot(peer_fd).unwrap().open.clone();
+        let Object::Ring(peer) = &peer_open.object else {
+            unreachable!()
+        };
+        let base = peer.pages.layout.ring_bytes() as usize;
+        for (at, n) in [(0, 6), (4, ev), (28, 1), (32, 102)] {
+            peer.pages.store_word(base + at, n);
+        }
+        peer.pages.store_word(4, 1);
+        let peer_enter = self
+            .ring_enter(
+                [peer_fd.into(), 1, 0, 0, 0, 0],
+                Wait {
+                    minimum: None,
+                    deadline: None,
+                    timeouts: 0,
+                },
+            )
+            .unwrap();
+        assert!(matches!(self.drive(peer_enter), Outcome::Ready(Ok(1))));
+        self.close(peer_fd).unwrap();
+        let mut waiting = begin(self, 1, 1);
+        assert!(matches!(waiting.run(self), Progress::Wait));
+        self.close(ev).unwrap();
+        assert_eq!(self.event(19, [0, 0x800, 0, 0, 0, 0]), Ok(ev.into()));
+        // A later producer advances SQ tail while this wait owns no SQEs.
+        sq(3, 14, ev, 0, 102, 6, 2 | 16 | 32);
+        counter.completion();
+        assert!(matches!(waiting.run(self), Progress::Ready(Ok(1))));
+        assert_eq!(pages.load_word(0), 3);
+        cq(2, 102, 1, 2);
+        run(self, 1);
+        cq(3, 103, -2, 0);
+        sq(4, 14, 0, 0, 102, 6, 16 | 32);
+        run(self, 1);
+        cq(4, 102, -125, 0);
+        cq(5, 104, 0, 0);
+
+        sq(5, 6 | (4 << 8), ev, 0, 0, 0, 1);
+        sq(6, 15, 0, 0, zero, 1, 0);
+        run(self, 2);
+        cq(6, 105, -125, 0);
+        cq(7, 106, -62, 0);
+        sq(7, 11, 0, 2, zero, 1, 64);
+        run(self, 1);
+        cq(8, 107, -62, 2);
+        cq(9, 107, -62, 0);
+
+        // The task owns outstanding work even after both numbers close.
+        sq(8, 6, ev, 0, 0, 0, 1);
+        run(self, 1);
+        assert_eq!(self.ring_work.len(), 2);
+        assert_eq!(peer.pages.load_word(68), 0);
+        self.close(ev).unwrap();
+        self.close(fd).unwrap();
+        self.cancel_ring_work(crate::schedule::slot());
+        assert!(self.ring_work.is_empty());
+        cq(10, 108, -125, 0);
+        assert_eq!(peer.pages.load_word(68), 1);
+        assert_eq!(
+            peer.pages.load_word(peer.pages.layout.cqes() + 8),
+            (-125i32) as u32
+        );
+        assert!(ring.state.borrow().queue.active.is_empty());
     }
 }

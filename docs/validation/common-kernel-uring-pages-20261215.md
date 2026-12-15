@@ -6,7 +6,7 @@
 
 ## 环文件和物理页
 
-- [Guest 文件](../../guest/aarch64/files/uring.rs)使用现有的文件额度和 fd 预留、发布、撤销路径，持有独立的打开文件描述。参数输出失败会退还文件和页。最后一个 fd 关闭后，存活的 VMA 继续保留文件。接通 fstat、fstatfs、procfs 链接及映射名称和 poll、epoll。
+- [Guest 文件](../../guest/common/uring/mod.rs)使用现有的文件额度和 fd 预留、发布、撤销路径，持有独立的打开文件描述。参数输出失败会退还文件和页。最后一个 fd 关闭后，存活的 VMA 继续保留文件。接通 fstat、fstatfs、procfs 链接及映射名称和 poll、epoll。
 - [Guest 页存储](../../guest/aarch64/memory/address/ring.rs)在发布时就持有全部物理页。SQ 与 CQ 映射同一对象，SQE 单独持有。内核通过 EL1 别名读写，只有 SQ 尾和 CQ 头使用 acquire，SQ 头和 CQ 尾使用 release。支持 SQE128、CQE32、NO_SQARRAY 组合。没有新增宿主服务或常驻线程。
 - [共同就绪规则](../../crates/trames-kernel-files/src/uring/queue.rs)同时检查可读和可写方向。SQ 有空间报告 OUT 和 WRNORM，CQ 有完成或溢出待刷新时报告 IN 和 RDNORM。观察者不消费溢出记录。Hosted 消费 SQ 槽后在锁外通知，包含无效数组下标和请求尚未完成的情形。参见 [Linux 的轮询实现](https://github.com/torvalds/linux/blob/v7.0/io_uring/io_uring.c#L2102-L2136)。
 

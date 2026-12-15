@@ -470,7 +470,10 @@ static int packet_splice(void) {
 #include "arm_ring_pressure.h"
 #include "arm_ring_registration.h"
 #include "arm_ring_context.h"
+#include "arm_ring_execution.h"
 int main(void){
+    int run=execution();
+    if(run)return run;
     int context=ring_context();
     if(context)return context;
     int registration=registrations();

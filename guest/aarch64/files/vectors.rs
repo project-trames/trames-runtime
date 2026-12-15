@@ -7,7 +7,7 @@ use trames_execution::{Aarch64Abi, GuestAbi};
 
 // Reject ranges outside the ABI before a device consumes an event.
 // Missing mappings inside the range are still resolved at copy time.
-fn range(base: u64, count: u64) -> Result<(), u32> {
+pub(super) fn range(base: u64, count: u64) -> Result<(), u32> {
     if base > Aarch64Abi::ADDRESS_LIMIT || count > Aarch64Abi::ADDRESS_LIMIT - base {
         return Err(14);
     }

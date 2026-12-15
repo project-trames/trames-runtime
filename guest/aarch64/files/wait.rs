@@ -229,6 +229,24 @@ impl Files {
         let progress = match &mut call {
             Call::Exec(_) | Call::Vectors { .. } | Call::Page { .. } => unreachable!(),
             Call::Registration(reg) => reg.run(self),
+            // One batch may hit many inaccessible metadata pages.
+            // Latch synchronous failures iteratively, without nesting drive.
+            Call::RingEnter(enter) => loop {
+                let progress = enter.run(self);
+                let Progress::Page(page) = progress else {
+                    break progress;
+                };
+                if self.root.pending() {
+                    break Progress::Page(page);
+                }
+                let (id, pos) = page.source();
+                if self.root.fetch(id, pos).is_err() {
+                    enter.fail_page();
+                    continue;
+                }
+                self.park(call, Some(Resume::Buffer(slot, page)));
+                return Outcome::Blocked;
+            },
             Call::Lock(request) => request.run(self, waiter),
             Call::FdInfo(read) => read.run(self),
             Call::PidSignal(send) => send.run(&self.root),
@@ -479,6 +497,10 @@ impl Files {
         let done = match (waiting.as_mut(), result) {
             // A temporary signal mask belongs to the issuer, not the task
             // interrupted by completion. Restore it only on that task.
+            (Some(Call::RingEnter(enter)), Err(_)) => {
+                enter.fail_page();
+                return Outcome::Ready(Ok(0));
+            }
             (Some(Call::Epoll(wait)), Err(e)) => {
                 wait.mask.fail(e);
                 return Outcome::Ready(Ok(0));
@@ -556,6 +578,7 @@ pub(super) enum Sink {
 
 pub(super) enum Call {
     Registration(Box<uring::Registration>),
+    RingEnter(Box<uring::Enter>),
     Fifo(pipe::Opening),
     Lock(locks::Request),
     Exec(Box<launch::Pending>),
@@ -592,6 +615,7 @@ impl Call {
     fn query_error(&self, error: u32) -> ResultCode {
         match self {
             Call::Registration(reg) => reg.failure(error),
+            Call::RingEnter(enter) => enter.failure(error),
             Call::Unix(req) => req.query_error(error),
             _ => Err(error),
         }

@@ -118,7 +118,7 @@ impl Execution {
             return Some(Err(Errno(11)));
         }
         call.page = None;
-        let s = &request.sqe;
+        let s = &request.meta.sqe;
         if matches!(s.opcode(), 20 | 54 | 62)
             || s.file_index() != 0 && matches!(s.opcode(), 13 | 18 | 19 | 28 | 45)
         {
@@ -251,7 +251,7 @@ impl Execution {
         actor: &UringActor,
         ring: &Uring,
     ) -> Option<Result<(i32, bool)>> {
-        let s = &request.sqe;
+        let s = &request.meta.sqe;
         Some(match s.opcode() {
             1 | 2 | 3 | 4 | 5 | 17 | 22 | 23 | 55 => {
                 if memory.async_faults_possible()
@@ -264,12 +264,6 @@ impl Execution {
                 return file::execute(self, call, request, memory, actor, ring);
             }
             6 => {
-                if s.length() & !9 != 0
-                    || s.length() & 8 != 0 && !s.multishot()
-                    || s.op_flags() & !trames_vfs::poll_mask::SUPPORTED != 0
-                {
-                    return Some(Err(Errno(22)));
-                }
                 let file = request.file.as_ref()?;
                 let (events, epoch) = if file.is_signalfd() {
                     let Object::Byte(fd) = &request.resource.as_ref()?.object else {
@@ -279,25 +273,7 @@ impl Execution {
                 } else {
                     file.readiness(s.op_flags() as u16)
                 };
-                let fresh = !s.multishot()
-                    || s.length() & 8 != 0
-                    || trames_vfs::poll_mask::new_edges(
-                        events,
-                        request.poll_ready,
-                        epoch,
-                        request.poll_epoch,
-                    ) != 0;
-                if events == 0 || !fresh {
-                    if events == 0 {
-                        request.poll_ready = 0;
-                        request.poll_epoch = epoch;
-                    }
-                    Err(Errno(11))
-                } else {
-                    request.poll_ready = events;
-                    request.poll_epoch = epoch;
-                    Ok((events as i32, true))
-                }
+                request.meta.observe_poll(events, epoch).map(|n| (n, true))
             }
             18 | 28 => {
                 if s.opcode() == 28 && s.op_flags() != 0 {
@@ -399,7 +375,7 @@ impl Execution {
                     None => return None,
                 };
                 if socket.path_error() && matches!(result, Err(Errno(11))) {
-                    request.error = Some(Errno(11));
+                    request.meta.error = Some(Errno(11));
                 }
                 if let Some(fault) = socket.take_fault() {
                     call.page = Some(fault.wait);
@@ -435,15 +411,7 @@ impl UringActor {
         for ring in rings {
             let mut retired = Vec::new();
             let mut state = ring.state.lock().unwrap();
-            let mut pending = std::mem::take(&mut state.pending);
-            while let Some(mut request) = pending.pop_front() {
-                if request.owner == owner && request.task == task {
-                    Linux::complete_request(&mut state, &mut request, -125, false);
-                    retired.push(request);
-                } else {
-                    state.pending.push_back(request);
-                }
-            }
+            state.execution().cancel_task(owner, task, &mut retired);
             state.waits.remove(&task);
             let count = ring.flush(&mut state).unwrap_or(0);
             let event = ring.completion_event(&state, count);

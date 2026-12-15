@@ -37,29 +37,20 @@ pub(crate) fn enter_timeout(
     Ok(Some(start.checked_add(duration).ok_or(Errno(22))?))
 }
 
-pub(crate) fn deadline(
-    memory: &impl CpuMemory,
-    address: u64,
-    flags: u32,
-    clock: Instant,
-) -> Result<(Instant, Duration)> {
-    if flags & !(1 | 4 | 8 | 32) != 0 || flags & 12 == 12 {
-        return Err(Errno(22));
+pub(crate) struct HostedClock;
+impl uring::request::Clock for HostedClock {
+    type Instant = Instant;
+    fn now(&self) -> Instant {
+        Instant::now()
     }
-    let duration = crate::timer::duration(memory, address)?;
-    let now = Instant::now();
-    let delta = if flags & 1 == 0 {
-        duration
-    } else if flags & 8 != 0 {
-        duration.saturating_sub(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| Errno(5))?,
-        )
-    } else {
-        duration.saturating_sub(now.saturating_duration_since(clock))
-    };
-    Ok((now.checked_add(delta).ok_or(Errno(22))?, duration))
+    fn after(&self, base: Instant, duration: Duration) -> Option<Instant> {
+        base.checked_add(duration)
+    }
+    fn realtime(&self, _: Instant) -> Result<Duration> {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Errno(5))
+    }
 }
 
 pub(crate) fn enter_deadline(

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A bounded guest io_uring engine. Requests use the original VFS byte/offset
 //! operations; readiness, timeouts and CQ overflow survive the submitting call.
-use crate::direct::uring::StateOps;
 use crate::{Linux, MAX_WRITE};
 use std::{
     sync::Arc,
@@ -14,7 +13,6 @@ use trames_vfs::URING_SQ_ARRAY;
 use trames_vfs::{Errno, Uring, UringFileView, UringLayout, UringRequest, UringSqe, UringState};
 #[cfg(all(test, feature = "guest-amd64"))]
 mod amd64_tests;
-use trames_kernel::files::uring::buffers;
 pub(crate) mod execute;
 pub(crate) mod input;
 pub(crate) mod time;
@@ -346,24 +344,6 @@ impl Linux {
         };
         Some(call)
     }
-    pub(crate) fn complete_request(
-        state: &mut UringState,
-        request: &mut UringRequest,
-        result: i32,
-        success: bool,
-    ) {
-        Self::post_uring_completion(state, request, result, 0, Some(success));
-    }
-    fn post_uring_completion(
-        state: &mut UringState,
-        request: &mut UringRequest,
-        result: i32,
-        flags: u32,
-        terminal: Option<bool>,
-    ) {
-        state.post(request, Ok(result), flags, terminal);
-    }
-
     fn progress_ring(
         &mut self,
         ring: &Arc<Uring>,
@@ -536,18 +516,17 @@ pub(crate) fn import_request(
     clock: Instant,
     mut accept: impl FnMut(u32) -> Option<Result<trames_vfs::UringFile>>,
 ) -> Option<UringRequest> {
-    let timeout_deadline =
-        |address, flags| time::deadline(memory, address, flags, clock).map(|d| d.0);
-
     let mut request = UringRequest {
         deferred_file: false,
-        file_tag: Default::default(),
-        buffer_tag: Default::default(),
-        owner: memory.instruction_identity().0,
-        task,
+        meta: uring::request::Request::new(
+            sqe,
+            sequence,
+            memory.instruction_identity().0,
+            task,
+            dependency,
+            |at, len| memory.check_user_range(at, len).is_ok(),
+        ),
         resources: trames_vfs::CgroupResourceContext::capture(),
-        sequence,
-        sqe,
         resource: None,
         execution: None,
         source: None,
@@ -555,35 +534,12 @@ pub(crate) fn import_request(
         buffer: None,
         selection: None,
         selected_identity: None,
-        error: None,
-        dependency,
-        deadline: None,
         parts: None,
-        requested: 0,
         path: None,
         how: None,
-        started: false,
-        copy_pending: false,
-        import_pending: false,
-        timeout_count: None,
-        timeout_target: None,
-        timeout_duration: None,
-        shots: 0,
-        poll_ready: 0,
-        poll_epoch: [0; 2],
     };
-    let s = &request.sqe;
-    request.requested = s.length() as u64;
-    request.error = s
-        .validate()
-        .and_then(|()| {
-            if matches!(s.opcode(), 31 | 32) {
-                buffers::validate(s, |addr, len| memory.check_user_range(addr, len).is_ok())?;
-            }
-            Ok(())
-        })
-        .err();
-    if request.error.is_some() {
+    let s = &request.meta.sqe;
+    if request.meta.error.is_some() {
         return Some(request);
     }
     if matches!(s.opcode(), 18 | 28) {
@@ -594,12 +550,12 @@ pub(crate) fn import_request(
         };
         match how {
             Ok(how) if s.file_index() != 0 && how.flags() & trames_vfs::O_CLOEXEC != 0 => {
-                request.error = Some(Errno(22));
+                request.meta.error = Some(Errno(22));
                 return Some(request);
             }
             Ok(how) => request.how = Some(how),
             Err(e) => {
-                request.error = Some(e);
+                request.meta.error = Some(e);
                 return Some(request);
             }
         }
@@ -614,16 +570,13 @@ pub(crate) fn import_request(
         match path {
             Ok(path) => request.path = Some(path),
             Err(e) => {
-                request.error = Some(e);
+                request.meta.error = Some(e);
                 return Some(request);
             }
         }
     }
     let absolute = request.path.as_ref().is_some_and(|p| p.starts_with(b"/"));
-    let takes_file = matches!(
-        s.opcode(),
-        1 | 2 | 3 | 4 | 5 | 6 | 13 | 16 | 17 | 22 | 23 | 26 | 27 | 34 | 54 | 55 | 56 | 57
-    ) || s.opcode() == 14 && s.op_flags() & 2 != 0;
+    let takes_file = s.takes_file();
     // An absolute IN_ROOT name still depends on the submitted directory.
     // Retain it before a worker can close and reuse the numeric descriptor.
     let needs_base = request
@@ -634,24 +587,24 @@ pub(crate) fn import_request(
     } else if takes_file || path_op && s.fd() != -100 && needs_base {
         let file = if s.flags() & 1 != 0 || s.opcode() == 14 && s.op_flags() & 8 != 0 {
             state
-                .fixed_file(s.fd() as usize, &mut request.file_tag)
+                .fixed_file(s.fd() as usize, &mut request.meta.file_tag)
                 .ok_or(Errno(9))
         } else {
             accept(s.fd() as u32)?
         };
         match file {
             Ok(file) => request.file = Some(file),
-            Err(e) => request.error = Some(e),
+            Err(e) => request.meta.error = Some(e),
         }
     } else if s.flags() & 1 != 0 {
-        request.error = Some(Errno(22));
+        request.meta.error = Some(Errno(22));
     }
-    if request.error.is_some() {
+    if request.meta.error.is_some() {
         return Some(request);
     }
     if matches!(s.opcode(), 4 | 5) {
         let index = u16::from_le_bytes(s.0[40..42].try_into().unwrap()) as usize;
-        match state.buffer(index, &mut request.buffer_tag) {
+        match state.buffer(index, &mut request.meta.buffer_tag) {
             Some(buffer)
                 if memory
                     .check_user_range(s.address(), s.length() as usize)
@@ -660,10 +613,10 @@ pub(crate) fn import_request(
             {
                 request.buffer = Some(buffer)
             }
-            _ => request.error = Some(Errno(14)),
+            _ => request.meta.error = Some(Errno(14)),
         }
     }
-    if request.error.is_some() {
+    if request.meta.error.is_some() {
         return Some(request);
     }
     if matches!(s.opcode(), 1 | 2) {
@@ -673,10 +626,10 @@ pub(crate) fn import_request(
             s.opcode() == 2,
         ) {
             Ok(vector) => {
-                request.requested = vector.requested;
+                request.meta.requested = vector.requested;
                 request.parts = Some(vector.parts);
             }
-            Err(e) => request.error = Some(e),
+            Err(e) => request.meta.error = Some(e),
         }
     }
     if matches!(s.opcode(), 16 | 56) {
@@ -692,58 +645,22 @@ pub(crate) fn import_request(
         })();
         match address {
             Ok(bytes) => request.path = Some(bytes),
-            Err(e) => request.error = Some(e),
+            Err(e) => request.meta.error = Some(e),
         }
     }
-    if s.opcode() == 11 && request.error.is_none() {
-        let timeout = if s.length() != 1 {
-            Err(Errno(22))
-        } else {
-            if s.multishot() && s.op_flags() & 1 != 0 {
-                Err(Errno(22))
-            } else {
-                timeout_deadline(s.address(), s.op_flags() & !64)
-            }
-        };
-        request.timeout_duration = crate::timer::duration(memory, s.address()).ok();
-        match timeout {
-            Ok(deadline) => {
-                if s.op_flags() & 1 != 0 {
-                    request.deadline = Some(deadline);
-                }
-            }
-            Err(e) => request.error = Some(e),
-        }
+    if request.meta.error.is_none() {
+        request.meta.error = request
+            .meta
+            .import_timer(
+                &time::HostedClock,
+                |now| now.saturating_duration_since(clock),
+                |at| {
+                    uring::request::TimerInput::default()
+                        .read(at, |at, b| memory.read(at, b).map_err(|_| Errno(14)))
+                },
+            )
+            .err();
     }
-
-    if s.opcode() == 15 {
-        request.timeout_target = dependency.map(|d| d.0);
-        if dependency.is_none() || s.length() != 1 || s.offset() != 0 {
-            request.error = Some(Errno(22));
-        } else {
-            match timeout_deadline(s.address(), s.op_flags()) {
-                Ok(deadline) => {
-                    request.deadline = Some(deadline);
-                    request.timeout_duration = crate::timer::duration(memory, s.address()).ok();
-                }
-                Err(e) => request.error = Some(e),
-            }
-        }
-    }
-    if s.opcode() == 12 && s.op_flags() & (2 | 16) != 0 {
-        if s.op_flags() & 18 == 18 || s.op_flags() & !31 != 0 {
-            request.error = Some(Errno(22));
-        } else {
-            match timeout_deadline(s.offset(), s.op_flags() & !18) {
-                Ok(deadline) => {
-                    request.deadline = Some(deadline);
-                    request.timeout_duration = crate::timer::duration(memory, s.offset()).ok();
-                }
-                Err(e) => request.error = Some(e),
-            }
-        }
-    }
-
     Some(request)
 }
 
@@ -1368,7 +1285,7 @@ pub(crate) mod tests {
         let mut s = sqe(12, 0, 2);
         s[16..24].copy_from_slice(&1u64.to_le_bytes());
         s[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
-        put(&mut s, 28, 2 | 16);
+        put(&mut s, 28, 2 | 8);
         add(&mut m, &r, s);
         enter(&mut l, &mut m, fd, 1);
         assert_eq!(cq(&mut m, &r), (2, -22));

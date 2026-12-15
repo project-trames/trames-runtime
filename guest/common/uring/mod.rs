@@ -3,9 +3,11 @@
 //! until submission, registration and task cancellation are wired together.
 use super::*;
 use alloc::{boxed::Box, sync::Arc};
+mod execution;
 #[cfg(ring_probe)]
 mod fixture;
 mod registration;
+pub(super) use execution::{Enter, Work};
 pub(super) use registration::{Registration, Tasks};
 use trames_kernel::files::uring::{Layout, Queue};
 

@@ -4,17 +4,9 @@
 use super::*;
 use std::{sync::Mutex, time::Duration};
 
-pub(super) const FLAGS: u32 =
-    1 | 2 | 4 | 8 | trames_kernel::files::uring::registered::ENTER_REGISTERED | 32;
-pub(super) fn normalize(mut args: [u64; 6]) -> Result<[u64; 6]> {
-    for arg in &mut args[..4] {
-        *arg = *arg as u32 as u64;
-    }
-    if args[3] as u32 & !FLAGS != 0 {
-        return Err(Errno(22));
-    }
-    Ok(args)
-}
+pub(super) use trames_kernel::files::uring::enter::normalize;
+use trames_kernel::files::uring::enter::{self as shared, Wait as Timing};
+pub(super) type Decision = shared::Decision<Instant>;
 #[derive(Clone, Copy)]
 struct Descriptor {
     mask: u64,
@@ -26,9 +18,7 @@ struct Control {
     ring: Option<Arc<Uring>>,
     lease: Option<Arc<dyn trames_vfs::TemporaryMask>>,
     reader: Option<Arc<dyn trames_vfs::SignalReader>>,
-    deadline: Option<Instant>,
-    minimum: Option<Instant>,
-    timeouts: u32,
+    timing: Timing<Instant>,
     interrupted: bool,
     result: Option<Result<u64>>,
 }
@@ -39,10 +29,6 @@ pub struct EnterControl {
     args: [u64; 6],
     submitted: u32,
     state: Mutex<Control>,
-}
-pub(super) enum Decision {
-    Ready(Result<()>),
-    Pending(Option<Instant>),
 }
 impl Drop for EnterControl {
     fn drop(&mut self) {
@@ -75,9 +61,11 @@ impl EnterControl {
                 ring: Some(ring),
                 lease: None,
                 reader: None,
-                deadline,
-                minimum: None,
-                timeouts,
+                timing: Timing {
+                    deadline,
+                    minimum: None,
+                    timeouts,
+                },
                 interrupted: false,
                 result: None,
             }),
@@ -100,7 +88,7 @@ impl EnterControl {
     }
     pub(super) fn deadline(&self) -> Option<Instant> {
         let state = self.state.lock().unwrap();
-        state.minimum.or(state.deadline)
+        state.timing.next()
     }
     pub(super) fn poll(&self, count: u32, minimum: u32, timeouts: u32) -> Decision {
         self.poll_at(count, minimum, timeouts, Instant::now())
@@ -110,33 +98,18 @@ impl EnterControl {
         if let Some(result) = state.result {
             return Decision::Ready(result.map(|_| ()));
         }
-        if state
+        let interrupted = state
             .lease
             .as_ref()
             .is_some_and(|lease| lease.signal_pending())
             || state
                 .reader
                 .as_ref()
-                .is_some_and(|reader| reader.interrupted())
-        {
-            state.interrupted = true;
-            return Decision::Ready(if count != 0 { Ok(()) } else { Err(Errno(4)) });
-        }
-        if count >= minimum || timeouts != state.timeouts {
-            return Decision::Ready(Ok(()));
-        }
-        if let Some(at) = state.minimum.filter(|at| *at <= now) {
-            // At the minimum timer, native Linux returns for existing CQEs or
-            // a shorter/absent normal timer; otherwise it arms the latter.
-            if count != 0 || state.deadline.is_none_or(|deadline| deadline <= at) {
-                return Decision::Ready(if count != 0 { Ok(()) } else { Err(Errno(62)) });
-            }
-            state.minimum = None;
-        }
-        if state.minimum.is_none() && state.deadline.is_some_and(|at| at <= now) {
-            return Decision::Ready(if count != 0 { Ok(()) } else { Err(Errno(62)) });
-        }
-        Decision::Pending(state.minimum.or(state.deadline))
+                .is_some_and(|reader| reader.interrupted());
+        state.interrupted |= interrupted;
+        state
+            .timing
+            .poll(count, minimum, timeouts, now, interrupted)
     }
     pub(super) fn finish(&self, result: Result<u64>, interrupted: bool) -> Result<u64> {
         let mut state = self.state.lock().unwrap();
@@ -423,9 +396,11 @@ impl EnterInput {
                     ring: Some(self.ring.clone()),
                     lease,
                     reader: source.signal_reader.clone(),
-                    deadline: self.deadline.unwrap(),
-                    minimum,
-                    timeouts: self.timeouts,
+                    timing: Timing {
+                        deadline: self.deadline.unwrap(),
+                        minimum,
+                        timeouts: self.timeouts,
+                    },
                     interrupted: false,
                     result: None,
                 }),

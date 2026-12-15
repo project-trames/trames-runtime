@@ -4,8 +4,10 @@
 use super::*;
 use std::time::Instant;
 use trames_kernel_files::uring::{
+    execution::Execution,
     registration::Event,
-    resources::{Account, Charge, Table, Tag},
+    request::{Operation, Request},
+    resources::{Account, Charge, Table},
     RingMemory,
 };
 pub use trames_kernel_files::uring::{
@@ -298,15 +300,10 @@ pub struct UringRequest {
     /// A predecessor can install or replace this fixed file. Acquire its
     /// OFD and tag at first issue, then retain both through every retry.
     pub deferred_file: bool,
-    pub file_tag: Tag,
-    pub buffer_tag: Tag,
-    pub owner: u64,
-    pub task: u32,
+    pub meta: Request<Instant>,
     /// Original acceptance origin also covers stateless fast requests which
     /// have no execution actor until a later resource/admission boundary.
     pub resources: crate::CgroupResourceContext,
-    pub sequence: u64,
-    pub sqe: UringSqe,
     pub resource: Option<UringResource>,
     pub execution: Option<Arc<dyn UringExecutionLease>>,
     pub source: Option<std::sync::Weak<dyn UringSource>>,
@@ -314,26 +311,9 @@ pub struct UringRequest {
     pub buffer: Option<Arc<UringPin>>,
     pub selection: Option<UringSelection>,
     pub selected_identity: Option<u64>,
-    pub error: Option<Errno>,
-    pub dependency: Option<(u64, bool)>,
-    pub deadline: Option<Instant>,
     pub parts: Option<Vec<(u64, usize)>>,
-    pub requested: u64,
     pub path: Option<Vec<u8>>,
     pub how: Option<OpenHow>,
-    pub started: bool,
-    /// An accepted operation is finishing a user copy, independently of the
-    /// SQE's nonblocking transport/file policy.
-    pub copy_pending: bool,
-    /// Pure SQE metadata import is waiting on its original user pages. It has
-    /// already accepted its file/buffer capabilities but has issued no I/O.
-    pub import_pending: bool,
-    pub timeout_count: Option<u64>,
-    pub timeout_target: Option<u64>,
-    pub timeout_duration: Option<std::time::Duration>,
-    pub shots: u64,
-    pub poll_ready: u16,
-    pub poll_epoch: [u64; 2],
 }
 #[derive(Clone)]
 pub struct UringSelection {
@@ -347,15 +327,45 @@ mod registered;
 pub use provided::DescriptorRing;
 pub use trames_kernel_files::uring::buffers::Buffer as UringProvidedBuffer;
 pub use trames_kernel_files::uring::UringRunning;
-impl UringRequest {
-    pub fn entry(&self) -> trames_kernel_files::uring::Entry<'_> {
-        trames_kernel_files::uring::Entry {
-            sqe: &self.sqe,
-            sequence: self.sequence,
-            dependency: self.dependency,
-            timeout_target: self.timeout_target,
-            started: self.started,
+impl std::ops::Deref for UringRequest {
+    type Target = Request<Instant>;
+    fn deref(&self) -> &Self::Target {
+        &self.meta
+    }
+}
+impl std::ops::DerefMut for UringRequest {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.meta
+    }
+}
+impl Operation for UringRequest {
+    type Instant = Instant;
+    fn key(&self) -> Option<usize> {
+        self.file.as_ref().map(UringFile::identity)
+    }
+    fn datagram(&self) -> bool {
+        self.file.as_ref().is_some_and(UringFile::datagram)
+    }
+    fn has_selection(&self) -> bool {
+        self.selection.is_some()
+    }
+}
+impl UringState {
+    pub fn execution(&mut self) -> Execution<'_, UringRequest, UringFile, DescriptorRing> {
+        Execution {
+            queue: &mut self.queue,
+            pending: &mut self.pending,
+            running: &mut self.running,
+            provided: &mut self.provided,
+            eventfd: &mut self.eventfd,
         }
+    }
+    pub fn insert(&mut self, mut r: UringRequest) {
+        r.meta.retain_tags(
+            self.files.as_ref().filter(|_| r.file.is_some()),
+            self.buffers.as_ref().filter(|_| r.buffer.is_some()),
+        );
+        self.execution().insert(r);
     }
 }
 #[derive(Default)]

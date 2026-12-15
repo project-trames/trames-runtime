@@ -20,7 +20,8 @@ pub(super) struct State {
     pub files: Option<Table<Rc<Description>>>,
     pub buffers: Option<Table<Rc<memory::PinnedPages>>>,
     pub provided: Pools<memory::DescriptorPages>,
-    eventfd: Option<Event<Rc<Description>>>,
+    pub(super) requests: super::execution::Requests,
+    pub(super) eventfd: Option<Event<Rc<Description>>>,
 }
 type Slots = Rc<RefCell<RingFiles<Rc<Description>>>>;
 pub(in crate::files) type Tasks = TaskFiles<usize, Slots>;
@@ -43,6 +44,7 @@ impl Files {
         if matches!(self.waiting[task], Some(wait::Call::Registration(_))) {
             self.waiting[task] = None;
         }
+        self.cancel_ring_work(task);
         self.ring_tasks.forget(task);
     }
 
@@ -207,6 +209,7 @@ impl Ring {
             buffers,
             provided,
             eventfd,
+            ..
         } = &mut *state;
         let before = queue.overflow.len();
         let registry = Registry {
@@ -247,7 +250,9 @@ impl Ring {
                 counter.completion();
             }
         }
-        self.notify.wake();
+        if count != 0 {
+            self.notify.wake();
+        }
         Ok(count)
     }
 }
