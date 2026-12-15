@@ -396,7 +396,7 @@
 
 **第二百三十九批进度**见 [AArch64 Guest 的 code-server 浏览器工作台与集成终端](../validation/common-kernel-guest-arm-browser-20261215.md)。M6 通过宿主 Firefox 验证 HVF 和嵌套 KVM 各三种镜像的编辑保存、扩展宿主、集成终端、文件监视和冷启动读回。动态镜像支持 16 个地址空间与 128 个任务。嵌套 KVM 在内存压力下仍会超时，终端断线恢复和产品接入待验证。
 
-**第二百四十批进度**见 [AArch64 Guest 写时复制、只读程序页共享和终端重连](../validation/common-kernel-guest-arm-cow-20261215.md)。M6 在单 vCPU 上实现密集与稀疏私有页写时复制，并跨进程复用只读归档页。嵌套 KVM 两组交替对照中，运行器 RSS 采样峰值均值降低约 71%。HVF 和嵌套 KVM 各三种镜像均验证工作台短时断线后保留原 shell。尚未覆盖多 vCPU 并发改表或 Windows WHPX。
+**第二百四十批进度**见 [AArch64 Guest 写时复制、只读程序页共享和终端重连](../validation/common-kernel-guest-arm-cow-20261215.md)。M6 在单 vCPU 上实现密集与稀疏私有页写时复制，并跨进程复用只读归档页。嵌套 KVM 五组交替复测中，运行器 RSS 采样峰值中位数降低 69.9%。HVF 和嵌套 KVM 各三种镜像均验证工作台短时断线后保留原 shell。尚未覆盖多 vCPU 并发改表或 Windows WHPX。
 
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
