@@ -1,21 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Existing socket bounds, reserved before effects and released by actual leases.
-use crate::MAX_SOCKETS;
-pub use trames_kernel_net::GUEST_SOCKET_LIMIT;
-#[cfg(test)]
-use trames_shared::prelude::*;
-pub(crate) type Quota<const LIMIT: usize = MAX_SOCKETS> = trames_kernel_net::Quota<LIMIT>;
-pub(crate) type Reservation<const LIMIT: usize = MAX_SOCKETS> =
-    trames_kernel_net::Reservation<LIMIT>;
+//! Socket lifetime accounting uses the same implementation on both targets.
+pub(crate) use trames_kernel_net::{Quota, Reservation};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::NetError;
+    use trames_shared::prelude::*;
+    const LIMIT: usize = 64;
     use alloc::sync::Arc;
     #[test]
     fn concurrent_reservations_obey_the_bound_and_release_on_the_worker() {
-        let quota = Arc::new(Quota::<MAX_SOCKETS>::default());
+        let quota = Arc::new(Quota::<LIMIT>::default());
         let ready = std::sync::Barrier::new(9);
         let release = std::sync::Barrier::new(9);
         std::thread::scope(|s| {
@@ -39,7 +35,7 @@ mod tests {
                 });
             }
             ready.wait();
-            assert_eq!(quota.live(), MAX_SOCKETS);
+            assert_eq!(quota.live(), LIMIT);
             assert!(matches!(quota.reserve(), Err(NetError(24))));
             release.wait();
         });

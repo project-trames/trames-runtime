@@ -126,12 +126,10 @@ pub fn linger_bytes(value: Option<Duration>) -> [u8; 8] {
     out
 }
 
-/// Packet-stack endpoints are allocated on demand and do not reserve BSD descriptors.
-// Guest packet endpoints consume guest resource state, not scarce host BSD
-// descriptors. Keep the namespace ceiling aligned with the default guest FD
-// budget so protocol exhaustion can occur before an unrelated 1,024 cap.
-pub const GUEST_SOCKET_LIMIT: usize = 1 << 20;
-pub struct Quota<const LIMIT: usize> {
+/// The open file table enforces RLIMIT_NOFILE for each caller. Namespace
+/// accounting tracks original sockets across fork, dup, rights and workers.
+/// Only a backend with an explicit resource budget may bound reservations.
+pub struct Quota<const LIMIT: usize = { usize::MAX }> {
     live: AtomicUsize,
     limit: usize,
 }
@@ -153,6 +151,12 @@ impl<const LIMIT: usize> Quota<LIMIT> {
     pub fn reserve(self: &Arc<Self>) -> Result<Reservation<LIMIT>> {
         // Accounting does not publish socket data. Reserve before host creation
         // or accept, and return the slot on every failure and final close.
+        if self.limit == usize::MAX {
+            // Every reservation owns an Arc, so the Arc strong count bounds
+            // live leases far below usize overflow. Avoid CAS retries here.
+            self.live.fetch_add(1, Ordering::Relaxed);
+            return Ok(Reservation(self.clone()));
+        }
         self.live
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < self.limit).then(|| n + 1)
@@ -161,7 +165,7 @@ impl<const LIMIT: usize> Quota<LIMIT> {
         Ok(Reservation(self.clone()))
     }
 }
-pub struct Reservation<const LIMIT: usize>(Arc<Quota<LIMIT>>);
+pub struct Reservation<const LIMIT: usize = { usize::MAX }>(Arc<Quota<LIMIT>>);
 impl<const LIMIT: usize> Drop for Reservation<LIMIT> {
     fn drop(&mut self) {
         self.0.live.fetch_sub(1, Ordering::Relaxed);

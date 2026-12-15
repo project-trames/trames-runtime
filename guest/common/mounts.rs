@@ -134,6 +134,8 @@ pub(super) const PROC: &[Node] = &[
     entry(b"/proc/sys/kernel/keys/maxbytes", FILE | 0o644, b""),
     entry(b"/proc/sys/kernel/keys/root_maxbytes", FILE | 0o644, b""),
     dir(b"/proc/sys/net"),
+    dir(b"/proc/sys/net/core"),
+    entry(b"/proc/sys/net/core/somaxconn", FILE | 0o644, b""),
     dir(b"/proc/sys/net/unix"),
     entry(b"/proc/sys/net/unix/max_dgram_qlen", FILE | 0o644, b""),
 ];

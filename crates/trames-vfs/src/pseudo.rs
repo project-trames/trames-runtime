@@ -2235,7 +2235,7 @@ impl Vfs {
             b"/sys/devices/virtual/block/vda/vda1" | b"/sys/devices/virtual/block/vda/queue" |
             b"/sys/dev" | b"/sys/dev/block" | b"/dev/block" | b"/proc/fs" | b"/proc/sys" |
             b"/proc/sys/kernel" | b"/proc/sys/kernel/yama" | b"/proc/sys/kernel/keys" | b"/proc/sys/kernel/random" | b"/proc/sys/fs" | b"/proc/sys/vm" | b"/proc/sys/user" | b"/proc/sys/net" |
-            b"/proc/sys/net/ipv4" | b"/dev/pts" => return Ok(directory()),
+            b"/proc/sys/net/core" | b"/proc/sys/net/ipv4" | b"/dev/pts" => return Ok(directory()),
             b"/dev/tty" => return Ok(Some((Content::Terminal, 0o20666))),
             b"/sys/devices/system/cpu/online"|b"/sys/devices/system/cpu/possible"|b"/sys/devices/system/cpu/present"=>return Ok(regular(cpu_topology::list(r.cpu_count).into_bytes())),
             b"/sys/devices/system/cpu/offline"=>return Ok(regular(b"\n".to_vec())),
@@ -2349,7 +2349,7 @@ impl Vfs {
             b"/proc/sys/net/bridge/bridge-nf-call-iptables"|b"/proc/sys/net/bridge/bridge-nf-call-ip6tables"|b"/proc/sys/net/ipv4/ip_forward"|b"/proc/sys/net/ipv4/conf/all/forwarding"|b"/proc/sys/net/ipv6/conf/all/forwarding"=>return Ok(Some((file(Vec::new()),0o100644))),
             b"/proc/sys/net/bridge"|b"/proc/sys/net/ipv4/conf"|b"/proc/sys/net/ipv4/conf/all"|b"/proc/sys/net/ipv6"|b"/proc/sys/net/ipv6/conf"|b"/proc/sys/net/ipv6/conf/all"=>return Ok(directory()),
             b"/proc/sys/net/ipv4/ip_local_port_range" | b"/proc/sys/net/ipv4/tcp_sack" if self.network.has_guest_transport() => return Ok(Some((file(Vec::new()),0o100644))),
-            b"/proc/sys/net/ipv4/tcp_recovery" | b"/proc/sys/net/ipv6/auto_flowlabels"
+            b"/proc/sys/net/core/somaxconn" | b"/proc/sys/net/ipv4/tcp_recovery" | b"/proc/sys/net/ipv6/auto_flowlabels"
             | b"/proc/sys/net/ipv6/bindv6only" | b"/proc/sys/net/ipv6/ip6frag_time"
             | b"/proc/sys/net/ipv6/ip_nonlocal_bind" => return Ok(Some((file(Vec::new()),0o100644))),
             b"/proc/sys/net/ipv4/ip_local_port_range" => return Ok(regular(b"49152\t65535\n".to_vec())),
@@ -3218,7 +3218,8 @@ impl Vfs {
                 b"mmap_min_addr".to_vec(),
                 b"max_map_count".to_vec(),
             ],
-            b"/proc/sys/net" => vec![b"ipv4".to_vec(), b"ipv6".to_vec(), b"bridge".to_vec()],
+            b"/proc/sys/net" => vec![b"core".to_vec(), b"ipv4".to_vec(), b"ipv6".to_vec(), b"bridge".to_vec()],
+            b"/proc/sys/net/core" => vec![b"somaxconn".to_vec()],
             b"/proc/sys/net/bridge" => vec![
                 b"bridge-nf-call-iptables".to_vec(),
                 b"bridge-nf-call-ip6tables".to_vec(),

@@ -9,7 +9,7 @@ fn addr(ip: &str, port: u16) -> SocketAddr {
 #[test]
 fn socket_admission_lease_rolls_back_errors_and_releases_without_namespace_rc() {
     let root = Network::new(NetworkMode::Loopback);
-    for _ in 0..MAX_SOCKETS * 2 {
+    for _ in 0..64 * 2 {
         assert!(matches!(root.socket(2, 1, 17), Err(NetError(93))));
         assert_eq!(root.live_sockets(), 0);
     }
@@ -31,20 +31,20 @@ fn socket_admission_lease_rolls_back_errors_and_releases_without_namespace_rc() 
     assert_eq!(root.live_sockets(), 0);
 }
 #[test]
-fn full_namespace_does_not_consume_an_accepted_native_connection() {
+fn explicit_backend_budget_does_not_consume_an_accepted_native_connection() {
     use core::time::Duration;
     use trames_shared::time::Instant;
-    let root = Network::new(NetworkMode::Loopback);
+    let mut namespace = netlink::Namespace::default();
+    namespace.socket_count = Arc::new(socket_quota::Quota::with_limit(64));
+    let root = Network::with_native(NetworkMode::Loopback, namespace);
     let server = root.socket(2, 1, 0).unwrap();
     assert!(server.is_stream());
     assert!(!root.socket(2, 2, 0).unwrap().is_stream());
     server.bind(addr("127.0.0.1", 0)).unwrap();
     server.listen(2).unwrap();
-    let mut netlink: Vec<_> = (1..MAX_SOCKETS)
-        .map(|_| root.socket(16, 3, 0).unwrap())
-        .collect();
+    let mut netlink: Vec<_> = (1..64).map(|_| root.socket(16, 3, 0).unwrap()).collect();
     let _client = TcpStream::connect(server.local_addr().unwrap()).unwrap();
-    assert_eq!(root.live_sockets(), MAX_SOCKETS);
+    assert_eq!(root.live_sockets(), 64);
     assert!(matches!(server.accept(), Err(NetError(24))));
     netlink.pop();
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -59,12 +59,12 @@ fn full_namespace_does_not_consume_an_accepted_native_connection() {
         }
     };
     assert!(accepted.is_stream());
-    assert_eq!(root.live_sockets(), MAX_SOCKETS);
+    assert_eq!(root.live_sockets(), 64);
     drop(accepted);
-    assert_eq!(root.live_sockets(), MAX_SOCKETS - 1);
+    assert_eq!(root.live_sockets(), 64 - 1);
     // A retry with no pending connection must return its reservation too.
     assert!(matches!(server.accept(), Err(NetError(11))));
-    assert_eq!(root.live_sockets(), MAX_SOCKETS - 1);
+    assert_eq!(root.live_sockets(), 64 - 1);
 }
 #[test]
 fn large_native_tcp_send_is_a_short_byte_write_while_udp_stays_atomic() {
@@ -185,11 +185,12 @@ fn root_bind_conflict_rolls_back_native_half_and_preserves_socket_quota() {
     wildcard.bind(addr("127.0.0.1", 0)).unwrap();
     let baseline = root.live_sockets();
     let mut sockets = vec![];
-    for _ in baseline..MAX_SOCKETS {
+    for _ in baseline..256 {
         sockets.push(root.socket(16, 3, 0).unwrap());
     }
-    assert_eq!(root.live_sockets(), MAX_SOCKETS);
-    assert!(matches!(root.socket(2, 2, 0), Err(NetError(24))));
+    assert_eq!(root.live_sockets(), 256);
+    sockets.push(root.socket(2, 2, 0).unwrap());
+    assert_eq!(root.live_sockets(), 257);
     drop(sockets);
     assert_eq!(root.live_sockets(), baseline);
 }

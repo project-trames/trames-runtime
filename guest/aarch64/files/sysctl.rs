@@ -20,6 +20,10 @@ static FILE_MAX: AtomicU64 = AtomicU64::new(i64::MAX as u64);
 static FILES: AtomicU64 = AtomicU64::new(0);
 static THREADS: AtomicU32 = AtomicU32::new(crate::memory::DEFAULT_THREADS);
 static PID_MAX: AtomicU32 = AtomicU32::new(4194304);
+static NET: trames_kernel::net::IpSettings = trames_kernel::net::IpSettings::new();
+pub(super) fn listen_backlog(requested: u32) -> u32 {
+    NET.listen_backlog(requested)
+}
 static DGRAM: AtomicU32 = AtomicU32::new(10);
 
 pub(crate) fn nr_open() -> u32 {
@@ -74,6 +78,7 @@ pub(crate) enum Setting {
     PidMax,
     LastCap,
     Keys(KeySetting),
+    Somaxconn,
     Datagram,
 }
 impl Setting {
@@ -108,6 +113,7 @@ impl Setting {
             Self::PidMax => PID_MAX.load(Relaxed),
             Self::LastCap => capabilities::LAST,
             Self::Keys(setting) => keys.read(setting),
+            Self::Somaxconn => NET.get(trames_kernel::net::IpSysctl::Somaxconn) as u32,
             Self::Datagram => DGRAM.load(Relaxed),
         };
         format!("{value}\n").into_bytes()
@@ -130,6 +136,7 @@ impl Setting {
             Self::Threads => (1, (1 << 30) - 1),
             Self::PidMax => (301, 4194304),
             Self::Keys(setting) => return keys.write(setting, bytes, pos).map_err(|e| e.0),
+            Self::Somaxconn => (0, i32::MAX as u64),
             Self::Datagram => (0, 1023),
             Self::FileNr | Self::LastCap | Self::Uts(_) => return Err(13),
         };
@@ -141,6 +148,9 @@ impl Setting {
                 Self::FileMax => FILE_MAX.store(value, Relaxed),
                 Self::Threads => THREADS.store(value as u32, Relaxed),
                 Self::PidMax => PID_MAX.store(value as u32, Relaxed),
+                Self::Somaxconn => NET
+                    .set(trames_kernel::net::IpSysctl::Somaxconn, value as i32)
+                    .map_err(|e| e.0)?,
                 Self::Datagram => DGRAM.store(value as u32, Relaxed),
                 Self::Pipe(_)
                 | Self::Keys(_)
@@ -179,6 +189,7 @@ impl Root {
             b"/proc/sys/kernel/threads-max" => Setting::Threads,
             b"/proc/sys/kernel/pid_max" => Setting::PidMax,
             b"/proc/sys/kernel/cap_last_cap" => Setting::LastCap,
+            b"/proc/sys/net/core/somaxconn" => Setting::Somaxconn,
             b"/proc/sys/net/unix/max_dgram_qlen" => Setting::Datagram,
             _ => match KeySetting::at(name) {
                 Some(setting) => Setting::Keys(setting),

@@ -1052,6 +1052,39 @@ mod tests {
         assert_eq!(v.stat_fd(a).unwrap()[0..8], v.stat_fd(c).unwrap()[0..8]);
     }
     #[test]
+    fn somaxconn_stays_with_the_original_listener_and_control_file() {
+        let mut v = Vfs::default();
+        v.configure_network(NetworkMode::Loopback).unwrap();
+        snapshot(&mut v);
+        let path = b"/proc/sys/net/core/somaxconn";
+        let control = v.open_at(AT_FDCWD, path, 2, 0).unwrap();
+        assert_eq!(v.read(control, 32).unwrap(), b"4096\n");
+        v.seek(control, 0, 0).unwrap();
+        assert_eq!(v.write(control, b"-1"), Err(Errno(22)));
+        assert_eq!(v.write(control, b"0\n"), Ok(2));
+        let fd = v.local_create(1, 0).unwrap();
+        let server = v.local_socket(fd).unwrap().unwrap();
+        let name = b"\x01\x00\0somaxconn";
+        v.local_bind(&server, name).unwrap();
+        v.local_listen(&server, u32::MAX).unwrap();
+        let a = v.local_create(1, 0).unwrap();
+        let b = v.local_create(1, 0).unwrap();
+        let first = v.local_socket(a).unwrap().unwrap();
+        let second = v.local_socket(b).unwrap().unwrap();
+        v.local_connect(&first, name).unwrap();
+        assert_eq!(v.local_connect(&second, name), Err(Errno(11)));
+        v.seek(control, 0, 0).unwrap();
+        v.write(control, b"512").unwrap();
+        assert_eq!(v.local_connect(&second, name), Err(Errno(11)));
+        v.local_listen(&server, u32::MAX).unwrap();
+        v.local_connect(&second, name).unwrap();
+        v.unshare_net().unwrap();
+        let own = v.open_at(AT_FDCWD, path, 2, 0).unwrap();
+        assert_eq!(v.read(own, 32).unwrap(), b"4096\n");
+        v.seek(control, 0, 0).unwrap();
+        assert_eq!(v.read(control, 32).unwrap(), b"512\n");
+    }
+    #[test]
     fn network_sysctls_pin_their_namespace_and_change_actual_ping_policy() {
         let mut v = Vfs::default();
         v.configure_network(NetworkMode::Loopback).unwrap();

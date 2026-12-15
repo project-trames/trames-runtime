@@ -705,13 +705,75 @@ impl Socket {
             Err(NetError(98))
         }
     }
+    // Keep completed and half-open children even when the new limit is
+    // smaller. Only idle slots can be removed. Grow lazily after each SYN.
+    fn resize_listener(&self, backlog: usize) -> Result<()> {
+        let mut fabric = self.network.0.fabric.0.borrow_mut();
+        let n = fabric
+            .nodes
+            .get_mut(&self.network.0.key)
+            .ok_or(NetError(100))?;
+        let mut state = self.state.borrow_mut();
+        if state.connection != Connection::Listening {
+            return Err(NetError(22));
+        }
+        if state.backlog == backlog {
+            return Ok(());
+        }
+        let mut addresses = BTreeMap::new();
+        for &handle in &state.handles {
+            let slot = n.sockets.get::<tcp::Socket>(handle);
+            let local = addr(slot.listen_endpoint().addr.expect("per-address listener"));
+            let entry = addresses.entry(local).or_insert((0usize, None));
+            if slot.is_listening() {
+                entry.1 = Some(handle);
+            } else {
+                entry.0 += 1;
+            }
+        }
+        let port = state.bound.expect("bound listener").port();
+        for (ip, (pending, idle)) in addresses {
+            let ep = endpoint(SocketAddr::new(ip, port));
+            if let Some(handle) = idle {
+                if pending >= backlog {
+                    state.handles.retain(|&h| h != handle);
+                    n.tcp_waiters.remove(&handle);
+                    n.sockets.remove(handle);
+                } else {
+                    // Same endpoint updates capacity without resetting the slot.
+                    n.sockets
+                        .get_mut::<tcp::Socket>(handle)
+                        .listen_queued(ep, backlog)
+                        .map_err(|_| NetError(22))?;
+                }
+            } else if pending < backlog {
+                let mut slot = state.new_tcp_socket(ip, self.mark.get());
+                slot.listen_queued(ep, backlog).map_err(|_| NetError(22))?;
+                state.add_listener_slot(slot, &mut n.sockets, &mut n.tcp_waiters);
+            }
+        }
+        if state.backlog == 1 && backlog > 1 {
+            n.growing_listeners.push(Arc::downgrade(&self.meta));
+        } else if state.backlog > 1 && backlog == 1 {
+            n.growing_listeners
+                .retain(|w| w.as_ptr() != Arc::as_ptr(&self.meta));
+        }
+        state.backlog = backlog;
+        Ok(())
+    }
+
     pub fn listen(&self, backlog: u32) -> Result<()> {
         if self.kind != 1 {
             return Err(NetError(95));
         }
+        // The Linux accept queue is full once the count exceeds sk_max_ack_backlog.
+        let backlog = backlog as usize + 1;
         let state = self.state.borrow();
         match state.connection {
-            Connection::Listening => return Ok(()),
+            Connection::Listening => {
+                drop(state);
+                return self.resize_listener(backlog);
+            }
             Connection::Idle => {}
             _ => return Err(NetError(22)),
         }
@@ -732,9 +794,6 @@ impl Socket {
             return Err(NetError(98));
         }
         let addresses = self.addresses(bound);
-        let backlog = (backlog as usize)
-            .saturating_add(1)
-            .min(crate::socket_quota::GUEST_SOCKET_LIMIT);
         let mut i = self.network.0.fabric.0.borrow_mut();
         let n = i.nodes.get_mut(&self.network.0.key).ok_or(NetError(100))?;
         let mut state = self.state.borrow_mut();
@@ -796,10 +855,16 @@ impl Socket {
             s.observe_io(None);
             n.tcp_waiters.remove(&handle);
         }
-        if !state.handles.iter().any(|&other| {
+        let mut occupied = 0;
+        let has_idle = state.handles.iter().any(|&other| {
             let slot = n.sockets.get::<tcp::Socket>(other);
-            slot.is_listening() && slot.listen_endpoint().addr == Some(listen_address)
-        }) {
+            if slot.listen_endpoint().addr != Some(listen_address) {
+                return false;
+            }
+            occupied += 1;
+            slot.is_listening()
+        });
+        if !has_idle && occupied < state.backlog {
             let mut replacement = state.new_tcp_socket(addr(listen_address), self.mark.get());
             replacement
                 .listen_queued(IpEndpoint::new(listen_address, local.port()), state.backlog)

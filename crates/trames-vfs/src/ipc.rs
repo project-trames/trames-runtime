@@ -426,6 +426,7 @@ impl LocalResource {
         self.listen_as(backlog, None)
     }
     fn listen_as(&self, backlog: u32, identity: Option<LocalIdentity>) -> Result<()> {
+        let backlog = self.network.network.borrow().listen_backlog(backlog) as usize;
         let transition = self.transition.lock().unwrap();
         if self.kind == 2 {
             return Err(Errno(95));
@@ -434,7 +435,6 @@ impl LocalResource {
             return Err(Errno(22));
         }
         let mut listener = self.listener.borrow_mut();
-        let backlog = backlog.min(128) as usize;
         if let Some(l) = listener.as_mut() {
             l.backlog = backlog;
         } else {

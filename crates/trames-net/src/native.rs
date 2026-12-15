@@ -61,7 +61,6 @@ use std::{net::Shutdown, net::TcpStream, net::UdpSocket};
 use trames_shared::io;
 use trames_shared::time::Instant;
 
-pub const MAX_SOCKETS: usize = 64;
 pub use trames_kernel_net::{
     MAX_BUFFER, MAX_TRANSFER, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_OOB, MSG_PEEK, MSG_TRUNC,
 };
@@ -254,7 +253,7 @@ impl Network {
         self.0.mode
     }
     pub fn new(mode: NetworkMode) -> Self {
-        Self::with_socket_limit(mode, MAX_SOCKETS)
+        Self::with_socket_limit(mode, usize::MAX)
     }
     pub(crate) fn with_socket_limit(mode: NetworkMode, limit: usize) -> Self {
         Self(Arc::new(Namespace {
@@ -870,7 +869,7 @@ impl Socket {
         self.network.binding(local, self.kind)?;
         self.native
             .control()?
-            .listen(backlog.min(128) as i32)
+            .listen(backlog.min(i32::MAX as u32) as i32)
             .map_err(from_io)?;
         self.native.state.set_connection(Connection::Listening);
         Ok(())
@@ -1835,7 +1834,7 @@ mod tests {
         fn shared<T: Send + Sync>() {}
         shared::<Network>();
         shared::<PreparedSocket>();
-        let network = Network::new(NetworkMode::Loopback);
+        let network = Network::with_socket_limit(NetworkMode::Loopback, 64);
         let ready = std::sync::Barrier::new(9);
         let release = std::sync::Barrier::new(9);
         std::thread::scope(|scope| {
@@ -1851,7 +1850,7 @@ mod tests {
                 });
             }
             ready.wait();
-            assert_eq!(network.live_sockets(), MAX_SOCKETS);
+            assert_eq!(network.live_sockets(), 64);
             assert!(matches!(network.prepare_socket(2, 2, 0), Err(NetError(24))));
             release.wait();
         });

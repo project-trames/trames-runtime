@@ -184,7 +184,7 @@ impl Socket {
             backlog: 0,
             identity: identity(),
         });
-        l.backlog = backlog.min(4096) as usize;
+        l.backlog = sysctl::listen_backlog(backlog) as usize;
         self.notify.wake();
         Ok(0)
     }

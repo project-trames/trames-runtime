@@ -169,10 +169,8 @@ fn policy_quota_teardown_and_reused_environment_id() {
     );
     let off = Network::virtual_network(&f, 4, NetworkMode::Off).unwrap();
     assert!(matches!(off.socket(2, 1, 0), Err(NetError(13))));
-    let many: Vec<_> = (0..trames_net::GUEST_SOCKET_LIMIT)
-        .map(|_| socket(&b, false, false))
-        .collect();
-    assert!(matches!(b.socket(2, 2, 0), Err(NetError(24))));
+    let many: Vec<_> = (0..1025).map(|_| socket(&b, false, false)).collect();
+    assert_eq!(b.live_sockets(), 1025);
     drop(many);
     assert_eq!(b.live_sockets(), 0);
     a.finish();

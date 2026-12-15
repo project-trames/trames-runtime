@@ -149,6 +149,7 @@ impl Sysctl {
             b"/proc/sys/net/ipv4/ip_unprivileged_port_start" => Some(Self::UnprivilegedPort),
             b"/proc/sys/net/ipv4/ip_local_port_range" => Some(Self::LocalPortRange),
             b"/proc/sys/net/ipv4/tcp_sack" => Some(Self::TcpSack),
+            b"/proc/sys/net/core/somaxconn" => Some(Self::Ip(trames_net::IpSysctl::Somaxconn)),
             b"/proc/sys/net/ipv4/tcp_recovery" => Some(Self::Ip(trames_net::IpSysctl::TcpRecovery)),
             b"/proc/sys/net/ipv6/auto_flowlabels" => {
                 Some(Self::Ip(trames_net::IpSysctl::AutoFlowLabels))
@@ -602,6 +603,13 @@ mod tests {
         replacement.listen(4).unwrap();
         assert_ne!(replacement.local_addr().unwrap(), address);
         let _peer = std::net::TcpStream::connect(address).unwrap();
+        // A full descriptor table must not dequeue an established connection.
+        v.set_descriptor_limit(reused + 1);
+        assert_eq!(
+            v.accept_socket_output(&original, O_NONBLOCK, |_| panic!()),
+            Err(Errno(24))
+        );
+        v.set_descriptor_limit(reused + 2);
         let deadline = trames_shared::time::Instant::now() + core::time::Duration::from_secs(2);
         let (accepted, _) = loop {
             match v.accept_socket_output(&original, O_NONBLOCK, |_| Ok(())) {
@@ -945,13 +953,17 @@ mod tests {
         assert_eq!(parent.configure_network(NetworkMode::Off), Err(Errno(16)));
         child.close(copy).unwrap();
         assert_eq!(parent.live_sockets(), 0);
-        let descriptors: Vec<_> = (0..trames_net::MAX_SOCKETS)
-            .map(|_| parent.socket(2, 2, 0).unwrap())
-            .collect();
-        assert_eq!(child.socket(2, 1, 0), Err(Errno(24)));
-        parent.close(descriptors[0]).unwrap();
+        parent.set_descriptor_limit(83);
+        child.set_descriptor_limit(4);
+        let descriptors: Vec<_> = (0..80).map(|_| parent.socket(2, 2, 0).unwrap()).collect();
+        assert_eq!(parent.socket(2, 1, 0), Err(Errno(24)));
         let new = child.socket(2, 1, 0).unwrap();
-        assert_eq!(parent.live_sockets(), trames_net::MAX_SOCKETS);
+        assert_eq!(child.socket(16, 3, 0), Err(Errno(24)));
+        assert_eq!(parent.live_sockets(), 81);
+        parent.close(descriptors[0]).unwrap();
+        assert_eq!(parent.socket(16, 3, 0).unwrap(), descriptors[0]);
+        assert_eq!(child.socket(2, 2, 0), Err(Errno(24)));
+        assert_eq!(parent.live_sockets(), 81);
         parent.close_all();
         assert_eq!(child.live_sockets(), 1);
         child.close(new).unwrap();

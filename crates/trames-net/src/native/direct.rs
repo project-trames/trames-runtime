@@ -265,7 +265,7 @@ mod tests {
         let (peer, _) = listener.accept().unwrap();
         let native = RawNativeSocket::from(client);
         configure(&native).unwrap();
-        let network = Network::new(NetworkMode::Loopback);
+        let network = Network::with_socket_limit(NetworkMode::Loopback, 64);
         let socket = network.wrap(
             native,
             network.reserve().unwrap(),
@@ -382,18 +382,16 @@ mod tests {
         let mut bytes = [0; 8];
         peer.read_exact(&mut bytes).unwrap();
         assert_eq!(&bytes, b"original");
-        let remaining: Vec<_> = (1..MAX_SOCKETS)
-            .map(|_| network.socket(2, 2, 0).unwrap())
-            .collect();
+        let remaining: Vec<_> = (1..64).map(|_| network.socket(2, 2, 0).unwrap()).collect();
         assert!(matches!(network.socket(2, 2, 0), Err(NetError(24))));
         std::thread::spawn(move || drop(alias)).join().unwrap();
-        assert_eq!(network.live_sockets(), MAX_SOCKETS - 1);
+        assert_eq!(network.live_sockets(), 64 - 1);
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
         assert!(matches!(direct.retain(), Err(NetError(9))));
         assert_eq!(direct.send(b"closed", 0), Err(NetError(9)));
         let replacement = network.socket(2, 2, 0).unwrap();
-        assert_eq!(network.live_sockets(), MAX_SOCKETS);
+        assert_eq!(network.live_sockets(), 64);
         drop((remaining, replacement));
         assert_eq!(network.live_sockets(), 0);
     }
@@ -403,7 +401,7 @@ mod tests {
         let listener = network.socket(2, 1, 0).unwrap();
         listener.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
         listener.listen(1).unwrap();
-        for _ in 0..MAX_SOCKETS * 2 {
+        for _ in 0..64 * 2 {
             assert!(matches!(listener.accept(), Err(NetError(11))));
             assert_eq!(network.live_sockets(), 1);
         }

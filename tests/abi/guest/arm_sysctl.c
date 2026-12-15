@@ -193,6 +193,20 @@ static int mounted(void){
     check(open("/a/sys/fs/nr_open",2)==-30 && open("/a/sys/fs/nr_open",0)>=0);
     return 0;
 }
+static int stream_backlog(void){
+    const char addr[]={1,0,0,'m','a','x'};
+    long fd=open("/proc/sys/net/core/somaxconn",2);
+    check(fd>=0 && number(fd)==4096 && put(fd,"-1")==-22 && put(fd,"0")==1);
+    long server=call(198,1,1|NB,0),a=call(198,1,1|NB,0),b=call(198,1,1|NB,0);
+    check(server>=0 && a>=0 && b>=0 && !call(200,server,addr,sizeof addr));
+    check(!call(201,server,-1,0) && !call(203,a,addr,sizeof addr));
+    check(call(203,b,addr,sizeof addr)==-11);
+    check(put(fd,"512")==3 && number(fd)==512 && call(203,b,addr,sizeof addr)==-11);
+    check(!call(201,server,512,0) && !call(203,b,addr,sizeof addr));
+    check(!call(201,server,0,0));
+    check(call(202,server,0,0)>=0 && call(202,server,0,0)>=0 && call(202,server,0,0)==-11);
+    return 0;
+}
 static int queue(int large){
     const char addr[]={1,0,0,'s','y','s'};
     long fd=open(dgrams,2);
@@ -380,6 +394,7 @@ int main(int argc,char **argv){
         case 'k':return keys();
         case 'm':return mounted();
         case 'z':return shadow();
+        case 'c':return stream_backlog();
         case 'q':return queue(0);
         case 'b':return queue(1);
         case 'w':case 'i':case 'o':case 'd':return cold(argv[1][0]);

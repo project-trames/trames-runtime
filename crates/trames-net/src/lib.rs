@@ -44,7 +44,6 @@ mod test_wait {
         result
     }
 }
-pub use socket_quota::GUEST_SOCKET_LIMIT;
 pub use trames_kernel_net::{
     batch, channel as local_channel, local_control, local_input, SocketCall, LOCAL_CONTROL_INLINE,
     MAX_RIGHTS,
@@ -58,8 +57,8 @@ use core::{net::SocketAddr, time::Duration};
 pub use ethernet::Frame as EthernetFrame;
 pub use native::{
     decode_address, encode_address, DirectControl, DirectTcp, NetError, NetworkMode, Received,
-    TcpLease, TcpPoll, MAX_BUFFER, MAX_SOCKETS, MAX_TRANSFER, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_OOB,
-    MSG_PEEK, MSG_TRUNC,
+    TcpLease, TcpPoll, MAX_BUFFER, MAX_TRANSFER, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_OOB, MSG_PEEK,
+    MSG_TRUNC,
 };
 pub use virtualnet::{
     ExternalLink, Fabric, LinkStats, NetworkInfo, NetworkStats, WireSource, WireWait,
@@ -106,6 +105,9 @@ impl Network {
         firewall.legacy_names(family)
     }
 
+    pub fn listen_backlog(&self, requested: u32) -> u32 {
+        self.1.ip_settings.listen_backlog(requested)
+    }
     pub fn ip_sysctl(&self, knob: IpSysctl) -> i32 {
         self.1.ip_settings.get(knob)
     }
@@ -348,7 +350,7 @@ impl Network {
     /// Configurable guest IP link with the existing userspace/native gateway;
     /// host interface addresses and routes remain outside guest control.
     pub fn managed_uplink(mode: NetworkMode) -> Result<Self> {
-        let mut namespace = netlink::Namespace::packet_stack();
+        let mut namespace = netlink::Namespace::default();
         namespace.loopback = Some(Arc::new(netdev::Loopback::new(true)));
         let network = Self::with_native(mode, namespace);
         network.1.graph.write().unwrap().manage_uplink(
@@ -378,7 +380,7 @@ impl Network {
     }
     pub fn virtual_network(fabric: &Fabric, id: u8, mode: NetworkMode) -> Result<Self> {
         let stack = fabric.environment(id, mode)?;
-        let mut namespace = netlink::Namespace::packet_stack();
+        let mut namespace = netlink::Namespace::default();
         namespace.loopback = Some(stack.loopback());
         let namespace = Arc::new(namespace);
         *namespace.fabric.borrow_mut() = Some(fabric.clone());
@@ -1416,7 +1418,17 @@ impl Socket {
     }
     delegate!(read_recursive, address_size() -> usize);
     delegate!(write, bind(address: SocketAddr) -> Result<()>);
-    delegate!(write, listen(backlog: u32) -> Result<()>);
+    pub fn listen(&self, requested: u32) -> Result<()> {
+        let _operation = self.operation.write();
+        let backlog = self.namespace.ip_settings.listen_backlog(requested);
+        match &self.backend {
+            SocketBackend::Packet(s) => s.listen(backlog),
+            SocketBackend::Hybrid(s) => s.listen(backlog),
+            SocketBackend::Native(s) => s.listen(backlog),
+            SocketBackend::Virtual(s) => s.listen(backlog),
+            SocketBackend::Netlink(s) => s.listen(backlog),
+        }
+    }
     delegate!(write, connect(address: SocketAddr) -> Result<()>);
     delegate!(read_recursive, connect_complete() -> Result<bool>);
     delegate!(write, resume_connect() -> Result<bool>);

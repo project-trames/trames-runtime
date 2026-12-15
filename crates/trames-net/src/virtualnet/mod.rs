@@ -902,7 +902,7 @@ impl Fabric {
                 key,
                 info,
                 mode,
-                live: Arc::new(Quota::with_limit(crate::socket_quota::GUEST_SOCKET_LIMIT)),
+                live: Arc::default(),
                 ephemeral_port: Cell::new(0),
                 port_range: Cell::new((65535 << 16) | 49152),
                 binding: parking_lot::Mutex::new(()),
@@ -946,7 +946,7 @@ impl Fabric {
                     prefix6: 0,
                 },
                 mode,
-                live: Arc::new(Quota::with_limit(crate::socket_quota::GUEST_SOCKET_LIMIT)),
+                live: Arc::default(),
                 ephemeral_port: Cell::new(0),
                 port_range: Cell::new((65535 << 16) | 49152),
                 binding: parking_lot::Mutex::new(()),
@@ -2256,6 +2256,48 @@ mod shared_lifetime_tests {
         }
         drop(networks);
         assert_eq!(fabric.stats().environments, 0);
+    }
+    #[test]
+    fn relisten_resizes_without_evicting_pending_tcp_children() {
+        let fabric = Fabric::new().unwrap();
+        let network = crate::Network::virtual_network(&fabric, 2, NetworkMode::Full).unwrap();
+        let listener = network.socket(2, 1, 0).unwrap();
+        let crate::SocketBackend::Virtual(inner) = &listener.backend else {
+            panic!()
+        };
+        let address = "127.0.0.1:34035".parse().unwrap();
+        listener.bind(address).unwrap();
+        let resize = |value| {
+            network
+                .set_ip_sysctl(crate::IpSysctl::Somaxconn, value)
+                .unwrap();
+            listener.listen(u32::MAX).unwrap();
+            assert_eq!(inner.state.borrow().backlog, value as usize + 1);
+        };
+        let connect = || {
+            let client = network.socket(2, 1, 0).unwrap();
+            assert_eq!(client.connect(address), Err(NetError(115)));
+            for _ in 0..100 {
+                if client.connect_complete().unwrap() {
+                    return client;
+                }
+            }
+            panic!("loopback handshake");
+        };
+        resize(0);
+        let first = connect();
+        resize(5000);
+        let second = connect();
+        assert_eq!(inner.state.borrow().handles.len(), 3);
+        resize(0);
+        assert_eq!(inner.state.borrow().handles.len(), 2);
+        let (child_a, _) = listener.accept().unwrap();
+        assert_eq!(inner.state.borrow().handles.len(), 1);
+        let (child_b, _) = listener.accept().unwrap();
+        assert_eq!(inner.state.borrow().handles.len(), 1);
+        let third = connect();
+        let (child_c, _) = listener.accept().unwrap();
+        drop((first, second, third, child_a, child_b, child_c));
     }
     #[test]
     fn abortive_close_reaches_the_virtual_peer() {
