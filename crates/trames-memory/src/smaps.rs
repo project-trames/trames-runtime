@@ -50,11 +50,14 @@ impl Memory {
     /// Call while the original structural owner is admitted. Scanning page-table
     /// metadata and atomic residency does not require execution views to return.
     pub fn serve_mapping_statistics(&self, report: &MemoryReport) -> bool {
-        if !report.requested_smaps() || !self.has_memory_report(report) {
+        if !self.has_memory_report(report) {
             return false;
         }
         report.finish_smaps(Some(self));
-        !report.has_requested_reads()
+        // A reader woken by finish_smaps can already have queued another
+        // sample. It carries its own wake. Leave it for the next pass so
+        // continuous statistics requests cannot starve the owner.
+        !report.needs_quiescent_memory()
     }
     pub fn smaps(&self, rollup: bool) -> Result<Arc<[u8]>, MemoryError> {
         self.smaps_at_root(rollup, None)
@@ -283,6 +286,44 @@ mod tests {
             }
         }
         fields
+    }
+    #[test]
+    fn smaps_wakeup_can_queue_rollup_without_a_vm_checkpoint() {
+        // Deliver the next request exactly between publishing the sample
+        // and deciding whether this mm needs its execution views returned.
+        struct Next(MemoryReport, OnceLock<Arc<SmapsRead>>);
+        impl trames_shared::IoWake for Next {
+            fn wake_io(&self, _: &Arc<IoSignal>) {
+                assert!(self.1.set(self.0.request_smaps(true)).is_ok());
+            }
+        }
+        let mut mm = Memory::default();
+        mm.map(PAGE_SIZE, PAGE_SIZE, Permissions::RW).unwrap();
+        let report = mm.memory_report();
+        let (tx, rx) = std::sync::mpsc::channel();
+        report.bind_read_waker(Arc::new(move |_| tx.send(()).unwrap()));
+        let first = report.request_smaps(false);
+        rx.try_recv().unwrap();
+        let next = Arc::new(Next(report.clone(), OnceLock::new()));
+        let wake: Arc<dyn trames_shared::IoWake> = next.clone();
+        let signal = IoSignal::new(1, Arc::downgrade(&wake));
+        let _subscription = first.subscribe(&signal);
+        assert!(mm.serve_mapping_statistics(&report));
+        assert!(first.result().unwrap().is_ok());
+        rx.try_recv().unwrap();
+        let second = next.1.get().unwrap();
+        assert!(report.has_requested_reads() && second.result().is_none());
+        assert!(mm.serve_mapping_statistics(&report));
+        assert!(second.result().unwrap().is_ok());
+        assert!(!report.has_requested_reads());
+        // A page request in the same batch still needs the original mm.
+        let page = report.request_read_page(PAGE_SIZE).unwrap();
+        let sample = report.request_smaps(false);
+        assert!(!mm.serve_mapping_statistics(&report));
+        assert!(sample.result().unwrap().is_ok());
+        assert!(mm.activate_proc_reads());
+        assert!(!report.has_requested_reads());
+        drop(page);
     }
     #[test]
     fn sparse_census_never_populates_or_pins_pages_and_tracks_fork_and_cow() {

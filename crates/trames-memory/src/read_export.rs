@@ -49,10 +49,14 @@ impl MemoryReport {
         }
     }
     pub fn has_requested_reads(&self) -> bool {
+        self.requested_smaps() || self.needs_quiescent_memory()
+    }
+    /// Only requests that must borrow or mutate original memory require
+    /// the workers to return their execution views.
+    pub(super) fn needs_quiescent_memory(&self) -> bool {
         self.has_controls()
             || self.has_reclaims()
             || self.has_transfers()
-            || self.requested_smaps()
             || self.read_ranges(0, u64::MAX).iter().any(|read| {
                 matches!(
                     *read.state.read().unwrap(),
