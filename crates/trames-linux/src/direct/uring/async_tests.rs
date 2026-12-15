@@ -429,7 +429,7 @@ fn worker_unregister_buffers_keeps_accepted_pin_and_rejects_new_fixed_io() {
 }
 
 #[test]
-fn multishot_backpressure_reserves_terminal_space_and_rotates_past_budget() {
+fn multishot_retires_on_overflow_and_rotates_past_budget() {
     let (l, mut m, fd, r) = setup(2);
     let mut epoch = UringEpoch::default();
     let s = epoch.capture(&l.vfs, m.instruction_identity().0, 7);
@@ -437,9 +437,9 @@ fn multishot_backpressure_reserves_terminal_space_and_rotates_past_budget() {
     complete(start(&s, fd, 1, 0, &mut m), 1);
     {
         let state = s.rings[&fd].state.lock().unwrap();
-        assert_eq!(s.rings[&fd].outstanding(&state), 16);
-        assert!(s.rings[&fd].backpressured(&state, &state.pending[0]));
-        assert_eq!(state.queue.active.len(), 1);
+        assert!(state.queue.active.is_empty());
+        assert!(state.pending.is_empty());
+        assert_eq!(state.queue.overflow.len(), 1);
     }
     for _ in 0..4 {
         assert_eq!(flags(&mut m, &r), (1, -62, 2));
@@ -449,8 +449,10 @@ fn multishot_backpressure_reserves_terminal_space_and_rotates_past_budget() {
     {
         let state = s.rings[&fd].state.lock().unwrap();
         assert!(state.queue.active.is_empty());
-        assert!(s.rings[&fd].outstanding(&state) <= 16);
+        assert!(state.queue.overflow.is_empty());
     }
+    assert_eq!(flags(&mut m, &r), (1, -62, 0));
+    assert_eq!(flags(&mut m, &r), (2, -2, 0));
     drop(s);
     epoch.finish();
     let (mut l, mut m, fd, r) = setup(128);

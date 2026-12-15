@@ -11,6 +11,7 @@ pub const MAX_CQ: u32 = 2 * URING_MAX_ENTRIES;
 pub const URING_SQ_ARRAY: usize = 128;
 pub const CQSIZE: u32 = 1 << 3;
 pub const CLAMP: u32 = 1 << 4;
+pub const SUBMIT_ALL: u32 = 1 << 7;
 pub const SQE128: u32 = 1 << 10;
 pub const CQE32: u32 = 1 << 11;
 pub const NO_SQARRAY: u32 = 1 << 16;
@@ -157,7 +158,7 @@ impl Layout {
 
     pub fn setup(requested: u32, params: &mut [u8; 120]) -> Result<Self> {
         let flags = u32::from_le_bytes(params[8..12].try_into().unwrap());
-        if flags & !(CQSIZE | CLAMP | SQE128 | CQE32 | NO_SQARRAY) != 0
+        if flags & !(CQSIZE | CLAMP | SUBMIT_ALL | SQE128 | CQE32 | NO_SQARRAY) != 0
             || params[28..40].iter().any(|&v| v != 0)
         {
             return Err(Errno(22));
@@ -272,13 +273,6 @@ impl Layout {
         }
     }
 
-    pub fn submissions(self, memory: &impl RingMemory, head: u32, requested: u32) -> Result<u32> {
-        let available = memory.load_word(4).wrapping_sub(head);
-        if available > self.entries {
-            return Err(Errno(22));
-        }
-        Ok(available.min(requested))
-    }
     pub fn sqe(self, memory: &impl RingMemory, head: u32) -> Option<UringSqe> {
         let slot = head & (self.entries - 1);
         let index = if self.has_array() {
@@ -357,6 +351,8 @@ pub fn file_count(n: u32, nofile: u32) -> Result<()> {
     Ok(())
 }
 
+mod submission;
+pub use submission::{Batch, Submission};
 mod queue;
 pub use queue::{Cancel, Entry, Queue, UringRunning};
 

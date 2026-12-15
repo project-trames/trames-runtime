@@ -23,7 +23,6 @@ pub struct Queue {
     drains: BTreeSet<u64>,
     pub dependencies: BTreeMap<u64, usize>,
     pub completed: BTreeMap<u64, bool>,
-    pub shot_reservations: usize,
     pub multishot_cursor: u64,
     pub completion_count: u64,
     pub timeout_completions: u32,

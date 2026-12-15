@@ -1106,7 +1106,7 @@ fn concurrent_drain_waits_for_claimed_io_but_unrelated_work_uses_same_ring() {
             complete(start(&a, fd, 1, 0, &mut memory), 1);
         });
         receive.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(b.rings[&fd].state.lock().unwrap().inflight, 1);
+        assert_eq!(b.rings[&fd].state.lock().unwrap().running.len(), 1);
         add_view(&mut vb, &r, sqe(0, 0, 19));
         let mut drain = sqe(0, 0, 20);
         drain[1] = 2;

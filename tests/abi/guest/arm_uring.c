@@ -467,7 +467,12 @@ static int packet_splice(void) {
     closefd(p[0]);closefd(p[1]);closefd(q[0]);closefd(q[1]);
     return 0;
 }
+#include "arm_ring_pressure.h"
 int main(void){
+    for(unsigned flags=0;flags<=128;flags+=128){
+        int result=pressure(flags);
+        if(result)return result;
+    }
     int prc=packets();
     if(prc)return prc;
     prc=packet_splice();

@@ -360,8 +360,6 @@ impl UringRequest {
 #[derive(Default)]
 pub struct UringState {
     pub queue: trames_kernel_files::uring::Queue,
-    pub inflight: usize,
-    pub inflight_metadata: usize,
     pub waits: BTreeMap<u32, (u32, Option<Instant>)>,
     pub scratch: Vec<u8>,
     pub cache: DiskReadCache,
@@ -565,11 +563,6 @@ impl Uring {
         }
         self.readiness.notify_locked();
     }
-    pub fn outstanding_limit(&self) -> usize {
-        // Keep room for a full CQ and at least one complete new SQ,
-        // even when CQSIZE exceeds the default completion ratio.
-        (self.entries as usize * 8).max(self.cq_entries as usize + self.entries as usize)
-    }
     pub fn sq_tail(&self) -> u32 {
         self.load_queue(4)
     }
@@ -593,9 +586,6 @@ impl Uring {
     pub fn cq_head(&self, state: &UringState) -> Result<u32> {
         self.layout.cq_head(self, state.queue.tail)
     }
-    pub fn sqe(&self, head: u32) -> Option<UringSqe> {
-        self.layout.sqe(self, head)
-    }
     pub fn publish_head(&self, state: &UringState) {
         self.layout
             .publish(self, state.queue.head, state.queue.dropped);
@@ -606,36 +596,22 @@ impl Uring {
     pub fn mapping_offset(&self, offset: u64, len: u64, shared: bool) -> Result<u64> {
         self.layout.mapping_offset(offset, len, shared)
     }
-    fn backpressured(&self, state: &UringState) -> bool {
-        self.cq_head(state).map_or(true, |head| {
-            state.pending.len()
-                + state.queue.overflow.len()
-                + state.queue.tail.wrapping_sub(head) as usize
-                >= self.outstanding_limit()
-        })
-    }
     pub fn next_deadline(&self) -> Option<Instant> {
         let state = self.state.lock().unwrap();
-        let blocked = self.backpressured(&state);
         state
             .pending
             .iter()
-            .filter(|r| {
-                matches!(r.sqe.opcode(), 11 | 15) && r.started && !(blocked && r.sqe.multishot())
-            })
+            .filter(|r| matches!(r.sqe.opcode(), 11 | 15) && r.started)
             .filter_map(|r| r.deadline)
             .min()
     }
     pub fn native_wait_fds(&self) -> Vec<HostFd> {
         let state = self.state.lock().unwrap();
-        let blocked = self.backpressured(&state);
         state
             .pending
             .iter()
             .filter(|r| {
-                r.started
-                    && !(blocked && r.sqe.multishot())
-                    && !(r.sqe.opcode() == 6 && r.sqe.multishot() && r.poll_ready != 0)
+                r.started && !(r.sqe.opcode() == 6 && r.sqe.multishot() && r.poll_ready != 0)
             })
             .filter_map(|r| r.file.as_ref())
             .flat_map(|file| file.native_wait_fds())
@@ -643,12 +619,11 @@ impl Uring {
     }
     pub fn sockets(&self) -> Vec<(Arc<NetSocket>, u16)> {
         let state = self.state.lock().unwrap();
-        let blocked = self.backpressured(&state);
         state
             .pending
             .iter()
             .filter(|r| {
-                r.started && !(blocked && r.sqe.multishot())
+                r.started
                 // A reported edge that remains level-ready would wake host
                 // poll continuously. Existing joined checkpoints sample its
                 // epoch again; no new polling thread or busy wait is added.

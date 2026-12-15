@@ -94,11 +94,17 @@ impl Files {
             let stride = if flags & SQE128 == 0 { 64 } else { 128 };
             let pos = layout.ring_bytes() as usize + last as usize * stride + 32;
             pages.store_word(pos, 0xace0 + index);
-            let sqe = layout.sqe(pages, last).unwrap();
-            assert_eq!(sqe.user_data(), 0xace0 + index as u64);
+            q.head = u32::MAX;
+            let mut batch = q.batch(layout, pages, 1);
+            let item = batch.take().unwrap();
+            assert_eq!(item.sqe.user_data(), 0xace0 + index as u64);
+            q.insert(item.entry());
+            assert_eq!(batch.commit(&mut q), (1, true));
+            assert_eq!(q.head, 0);
             q.tail = layout.cq_entries() - 1;
             pages.store_word(64, q.tail);
-            q.overflow.push_back((sqe.user_data(), 42, 0));
+            q.post(item.entry(), Ok(42), 0, Some(true));
+            assert!(q.active.is_empty());
             q.overflow.push_back((7, -9, 0));
             assert_eq!(q.flush(layout, pages), Ok(2));
             if flags & CQE32 != 0 {

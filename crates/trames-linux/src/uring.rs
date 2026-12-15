@@ -1004,7 +1004,7 @@ pub(crate) mod tests {
             l.uring_setup([8, 0x4ff0, 0, 0, 0, 0], &mut m),
             Err(Errno(14))
         );
-        for flags in [1u32, 2, 4, 32, 64, 128, 256] {
+        for flags in [1u32, 2, 4, 32, 64, 256] {
             m.write_array(0x1008, flags.to_le_bytes()).unwrap();
             assert_eq!(
                 l.uring_setup([8, 0x1000, 0, 0, 0, 0], &mut m),
@@ -1019,13 +1019,17 @@ pub(crate) mod tests {
         m.write_array(QUEUE + 4, 3u32.to_le_bytes()).unwrap();
         assert_eq!(
             l.uring_enter([fd as u64, 3, 0, 0, 0, 0], &mut m, None, 7),
-            Err(Errno(22))
+            Ok((2, true))
         );
-        assert_eq!(r.state.lock().unwrap().queue.head, 0);
-        m.write_array(QUEUE + 4, 1u32.to_le_bytes()).unwrap();
+        assert_eq!(r.state.lock().unwrap().queue.head, 2);
+        assert_eq!(cq(&mut m, &r), (0, 0));
+        assert_eq!(cq(&mut m, &r), (0, 0));
         m.write_array(QUEUE + URING_SQ_ARRAY as u64, 99u32.to_le_bytes())
             .unwrap();
-        enter(&mut l, &mut m, fd, 1);
+        assert_eq!(
+            l.uring_enter([fd as u64, 1, 1, 1, 0, 0], &mut m, None, 7),
+            Ok((0, true))
+        );
         assert_eq!(r.state.lock().unwrap().queue.dropped, 1);
         assert_eq!(r.cq_ready(), 0);
         m.write_array(QUEUE + 64, (r.cq_entries + 1).to_le_bytes())
@@ -1055,27 +1059,21 @@ pub(crate) mod tests {
         assert_eq!(r.cq_ready(), 0);
     }
     #[test]
-    fn accepted_cq_overflow_applies_backpressure_without_dropping_requests() {
+    fn cq_overflow_preserves_order_across_many_sq_reuses() {
         let (mut l, mut m, fd, r) = setup(2);
-        for i in (0..16).step_by(2) {
+        for i in (0..1024).step_by(2) {
             add(&mut m, &r, sqe(0, 0, i));
             add(&mut m, &r, sqe(0, 0, i + 1));
             enter(&mut l, &mut m, fd, 2);
         }
-        add(&mut m, &r, sqe(0, 0, 16));
-        assert_eq!(
-            l.uring_enter([fd as u64, 1, 0, 0, 0, 0], &mut m, None, 7),
-            Err(Errno(16))
-        );
-        assert_eq!(r.state.lock().unwrap().queue.head, 16);
-        for i in 0..16 {
+        assert_eq!(r.state.lock().unwrap().queue.head, 1024);
+        for i in 0..1024 {
             if r.cq_ready() == 0 {
                 assert!(l.progress_uring(&mut m, 7));
             }
             assert_eq!(cq(&mut m, &r), (i, 0));
         }
-        enter(&mut l, &mut m, fd, 1);
-        assert_eq!(cq(&mut m, &r), (16, 0));
+        assert!(r.state.lock().unwrap().queue.overflow.is_empty());
     }
     #[test]
     fn short_linked_read_cancels_following_request_and_preserves_file_position() {
@@ -1210,7 +1208,7 @@ pub(crate) mod tests {
         l.vfs.flock(contender, 6).unwrap();
     }
     #[test]
-    fn imported_vector_metadata_is_bounded_and_partial_submissions_are_not_lost() {
+    fn whole_sq_of_maximum_iovecs_survives_until_cancel() {
         let (mut l, mut m, fd, r) = setup(128);
         let [read, _write] = l.vfs.pipe(0).unwrap();
         m.write(0x1000, &[0; 16384]).unwrap();
@@ -1222,17 +1220,9 @@ pub(crate) mod tests {
             put(&mut s, 24, 1024);
             add(&mut m, &r, s);
         }
-        let mut consumed = 0;
-        while consumed < 128 {
-            let (n, ready) = l
-                .uring_enter([fd as u64, 128, 0, 0, 0, 0], &mut m, None, 7)
-                .unwrap();
-            assert!(ready && n > 0 && n < 128);
-            assert!(r.state.lock().unwrap().pending.len() < 64);
-            l.cancel_uring(&mut m, 7);
-            consumed += n;
-        }
-        assert_eq!(consumed, 128);
+        enter(&mut l, &mut m, fd, 128);
+        assert_eq!(r.state.lock().unwrap().pending.len(), 128);
+        l.cancel_uring(&mut m, 7);
         for i in 0..128 {
             assert_eq!(cq(&mut m, &r), (i, -125));
         }
@@ -1458,23 +1448,13 @@ pub(crate) mod tests {
         add(m, r, s);
     }
     #[test]
-    fn multishot_cq_pressure_preserves_more_flags_and_leaves_room_for_terminal_results() {
+    fn multishot_poll_overflow_retires_once_and_cancel_finds_no_target() {
         let (mut l, mut m, fd, r) = setup(2);
         let event = l.vfs.eventfd(1, 0).unwrap();
         poll_multi(&mut m, &r, event, 1, true);
         enter(&mut l, &mut m, fd, 1);
-        {
-            let ready = r.cq_ready();
-            let s = r.state.lock().unwrap();
-            assert_eq!(s.pending.len(), 1);
-            assert_eq!(
-                s.pending.len() + s.queue.overflow.len() + ready as usize,
-                r.outstanding_limit()
-            );
-        }
-        let before = r.state.lock().unwrap().queue.completion_count;
-        l.progress_uring(&mut m, 7);
-        assert_eq!(r.state.lock().unwrap().queue.completion_count, before);
+        assert!(r.state.lock().unwrap().pending.is_empty());
+        assert_eq!(r.state.lock().unwrap().queue.overflow.len(), 1);
         for _ in 0..4 {
             assert_eq!(cq_flags(&mut m, &r), (1, 1, 2));
         }
@@ -1482,23 +1462,9 @@ pub(crate) mod tests {
         cancel[16..24].copy_from_slice(&1u64.to_le_bytes());
         add(&mut m, &r, cancel);
         enter(&mut l, &mut m, fd, 1);
-        let mut final_count = 0;
-        for _ in 0..32 {
-            if r.cq_ready() == 0 {
-                l.progress_uring(&mut m, 7);
-            }
-            if r.cq_ready() == 0 {
-                break;
-            }
-            let c = cq_flags(&mut m, &r);
-            match c {
-                (1, 1, 2) => {}
-                (1, -125, 0) | (2, 0, 0) => final_count += 1,
-                _ => panic!("unexpected CQE {c:?}"),
-            }
-        }
-        assert_eq!(final_count, 2);
-        assert!(r.state.lock().unwrap().pending.is_empty());
+        assert_eq!(cq_flags(&mut m, &r), (1, 1, 0));
+        assert_eq!(cq_flags(&mut m, &r), (2, -2, 0));
+        assert_eq!(r.cq_ready(), 0);
     }
     #[test]
     fn multishot_budget_rotates_past_64_requests_and_idle_high_sequences_do_not_starve_peers() {
@@ -1702,7 +1668,7 @@ pub(crate) mod tests {
         assert_eq!(cq_flags(&mut m, &r), (2, 0, 0));
     }
     #[test]
-    fn backpressured_multishot_timer_does_not_force_expired_scheduler_wakeups() {
+    fn overflowed_multishot_timer_retires_and_removes_its_wakeup() {
         let (mut l, mut m, fd, r) = setup(2);
         m.write(0x2000, &[0; 16]).unwrap();
         let mut s = sqe(11, 0, 1);
@@ -1711,12 +1677,14 @@ pub(crate) mod tests {
         put(&mut s, 28, 64);
         add(&mut m, &r, s);
         enter(&mut l, &mut m, fd, 1);
-        assert_eq!(r.state.lock().unwrap().pending.len(), 1);
+        assert!(r.state.lock().unwrap().pending.is_empty());
         assert_eq!(l.uring_deadline(), None);
         for _ in 0..4 {
             assert_eq!(cq_flags(&mut m, &r), (1, -62, 2));
         }
-        assert!(l.uring_deadline().is_some());
+        l.progress_uring(&mut m, 7);
+        assert_eq!(cq_flags(&mut m, &r), (1, -62, 0));
+        assert_eq!(l.uring_deadline(), None);
     }
 }
 

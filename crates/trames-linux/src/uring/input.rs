@@ -9,9 +9,6 @@ use trames_memory::{CpuMemory, PageWait};
 use trames_vfs::UringFile;
 use trames_vfs::UringPin as PinnedBuffer;
 
-// Reserve the largest iovec and pathname import while a request is incomplete,
-// so completing metadata cannot grow beyond the ring's accepted batch budget.
-pub(crate) const RESERVED_METADATA: usize = 512 + 1024 * 16 + 4096;
 pub(crate) trait Resources {
     fn defer_file(&self) -> bool {
         false

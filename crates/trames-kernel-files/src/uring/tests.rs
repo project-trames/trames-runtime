@@ -85,8 +85,6 @@ fn all_formats_preserve_wrapping_indices_and_flush_in_order() {
             assert_eq!(mem.load_word(8), 1);
             assert_eq!(mem.load_word(76), 2);
             mem.store_word(4, 1);
-            assert_eq!(l.submissions(&mem, u32::MAX, 3), Ok(2));
-            assert_eq!(l.submissions(&mem, u32::MAX - 1, 3), Err(Errno(22)));
             let array = u32::from_le_bytes(p[64..68].try_into().unwrap());
             assert_eq!(array == 0, flags & NO_SQARRAY != 0);
             if array != 0 {
@@ -233,4 +231,100 @@ fn mapping_selector_preserves_region_boundaries() {
         layout.mapping_offset(0x10000000, 28673, true),
         Ok(layout.ring_bytes())
     );
+}
+
+#[test]
+fn speculative_batch_wraps_and_commits_only_the_valid_prefix() {
+    let (l, _) = setup(0, 0, 4).unwrap();
+    let m = Pages(RefCell::new(vec![
+        0;
+        (l.ring_bytes() + l.sqe_bytes()) as usize
+    ]));
+    l.initialize(&m);
+    let mut q = Queue::default();
+    q.head = u32::MAX;
+    q.next = 17;
+    q.dropped = u32::MAX;
+    m.store_word(4, 9);
+    m.store_word(URING_SQ_ARRAY + 12, 1);
+    m.store_word(URING_SQ_ARRAY, 4);
+    m.store_word(l.ring_bytes() as usize + 64, 4 << 8);
+    {
+        let mut abandoned = q.batch(l, &m, 4);
+        assert_eq!(abandoned.take().unwrap().sequence, 18);
+    }
+    assert_eq!((q.head, q.next, m.load_word(0)), (u32::MAX, 17, 0));
+    let mut b = q.batch(l, &m, 4);
+    let first = b.take().unwrap();
+    assert_eq!(first.sequence, 18);
+    assert!(b.take().is_none());
+    assert!(b.take().is_none());
+    assert_eq!(b.commit(&mut q), (1, true));
+    assert_eq!(
+        (q.head, q.next, q.dropped, m.load_word(0), m.load_word(20)),
+        (1, 18, 0, 1, 0)
+    );
+    m.store_word(URING_SQ_ARRAY, 0);
+    let mut b = q.batch(l, &m, u32::MAX);
+    for i in 19..23 {
+        let item = b.take().unwrap();
+        assert_eq!(item.sequence, i);
+        if i == 19 {
+            assert_eq!(item.dependency, None);
+        }
+    }
+    assert!(b.take().is_none());
+    assert_eq!(b.commit(&mut q), (4, true));
+}
+
+#[test]
+fn chain_failure_file_visibility_and_submit_all_are_per_batch() {
+    for flags in [NO_SQARRAY, NO_SQARRAY | SUBMIT_ALL] {
+        let (l, _) = setup(flags, 0, 8).unwrap();
+        let m = Pages(RefCell::new(vec![
+            0;
+            (l.ring_bytes() + l.sqe_bytes()) as usize
+        ]));
+        l.initialize(&m);
+        let offset = l.ring_bytes() as usize;
+        for (i, word) in [8 << 8, 4 << 8, 0, 20, 0, 0, 0, 0].into_iter().enumerate() {
+            m.store_word(offset + i * 64, word);
+        }
+        m.store_word(4, 8);
+        let mut q = Queue::default();
+        let mut b = q.batch(l, &m, 8);
+        let first = b.take().unwrap();
+        assert!(!first.defer_file);
+        let next = b.take().unwrap();
+        assert_eq!(next.dependency, Some((1, true)));
+        assert!(next.defer_file);
+        assert_eq!(b.fail_preparation(), 0..1);
+        let last = b.take().unwrap();
+        assert_eq!(last.dependency, Some((2, false)));
+        assert!(last.cancelled);
+        let close = b.take().unwrap();
+        assert!(!close.defer_file && !close.cancelled);
+        assert!(b.take().unwrap().defer_file);
+        assert_eq!(b.fail_preparation(), 4..4);
+        let all = flags & SUBMIT_ALL != 0;
+        assert_eq!(b.take().is_some(), all);
+        assert_eq!(b.commit(&mut q), (if all { 6 } else { 5 }, true));
+        assert!(!q.batch(l, &m, 1).take().unwrap().defer_file);
+    }
+}
+
+#[test]
+fn more_requires_room_after_staged_completions() {
+    let (l, _) = setup(0, 0, 1).unwrap();
+    let m = Pages(RefCell::new(vec![0; 8192]));
+    let mut q = Queue::default();
+    q.tail = u32::MAX;
+    m.store_word(64, u32::MAX - 1);
+    assert!(q.shot_fits(l, &m));
+    q.overflow.push_back((1, 0, 2));
+    assert!(!q.shot_fits(l, &m));
+    assert_eq!(q.flush(l, &m), Ok(1));
+    assert!(!q.shot_fits(l, &m));
+    m.store_word(64, u32::MAX);
+    assert!(q.shot_fits(l, &m));
 }

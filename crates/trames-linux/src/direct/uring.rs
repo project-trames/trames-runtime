@@ -57,7 +57,6 @@ impl ResourceOps for Resource {
 
 trait RequestOps: Sized {
     fn supported(s: &UringSqe) -> bool;
-    fn metadata(&self) -> usize;
     fn events(&self) -> u16;
     fn nowait(&self) -> bool;
     fn run(
@@ -73,14 +72,6 @@ impl RequestOps for Request {
         trames_vfs::URING_OPS.contains(&s.opcode())
     }
 
-    fn metadata(&self) -> usize {
-        if self.import_pending {
-            return crate::uring::input::RESERVED_METADATA;
-        }
-        512 + std::mem::size_of::<trames_vfs::CgroupResourceContext>()
-            + self.parts.as_ref().map_or(0, |p| p.len() * 16)
-            + self.path.as_ref().map_or(0, Vec::len)
-    }
     fn events(&self) -> u16 {
         match self.sqe.opcode() {
             2 | 5 | 16 | 23 | 26 => 4,
@@ -336,6 +327,7 @@ pub(crate) trait StateOps: Sized {
     fn eligible(&self, r: &Request) -> bool;
     fn finish_request(
         &mut self,
+        ring: &Ring,
         r: Request,
         result: Result<(i32, bool)>,
         flags: u32,
@@ -366,6 +358,7 @@ impl StateOps for State {
     }
     fn finish_request(
         &mut self,
+        ring: &Ring,
         mut r: Request,
         result: Result<(i32, bool)>,
         flags: u32,
@@ -375,7 +368,8 @@ impl StateOps for State {
         let more = r.error.is_none()
             && r.sqe.more(value, r.shots, || {
                 r.file.as_ref().is_some_and(|f| f.datagram())
-            });
+            })
+            && self.queue.shot_fits(ring.layout, ring);
         self.post(
             &mut r,
             Ok(value),
@@ -424,8 +418,6 @@ impl Wait {
     }
 }
 pub(crate) trait RingOps {
-    fn outstanding(&self, state: &State) -> usize;
-    fn backpressured(&self, state: &State, r: &Request) -> bool;
     fn progress_with<M: CpuMemory>(
         &self,
         memory: &mut M,
@@ -439,19 +431,6 @@ pub(crate) trait RingOps {
     ) -> bool;
 }
 impl RingOps for Ring {
-    fn outstanding(&self, state: &State) -> usize {
-        let unread = self.layout.ready(self, state.queue.tail) as usize;
-        state.pending.len()
-            + state.inflight
-            + state.queue.overflow.len()
-            + unread
-            + state.queue.shot_reservations
-    }
-    fn backpressured(&self, state: &State, r: &Request) -> bool {
-        r.sqe.multishot()
-            && r.error.is_none()
-            && self.outstanding(state) >= self.outstanding_limit()
-    }
     fn progress_with<M: CpuMemory>(
         &self,
         memory: &mut M,
@@ -495,10 +474,7 @@ impl RingOps for Ring {
                         continue;
                     }
                 }
-                if r.sqe.multishot()
-                    && r.error.is_none()
-                    && (budget == 0 || r.sequence <= cutoff || self.backpressured(&state, r))
-                {
+                if r.sqe.multishot() && r.error.is_none() && (budget == 0 || r.sequence <= cutoff) {
                     continue;
                 }
                 candidate = Some(i);
@@ -516,7 +492,7 @@ impl RingOps for Ring {
                 break;
             };
             let mut r = state.pending.remove(index).unwrap();
-            if state.queue.cancelled_link(r.entry()) {
+            if r.error.is_none() && state.queue.cancelled_link(r.entry()) {
                 state.terminal(&mut r, Err(Errno(125)));
                 drop(state);
                 self.readiness.notify_locked();
@@ -529,7 +505,7 @@ impl RingOps for Ring {
                     state.pending.push_back(r);
                     continue;
                 }
-                let (more, retired) = state.finish_request(r, result, 0);
+                let (more, retired) = state.finish_request(self, r, result, 0);
                 if more {
                     budget -= 1;
                 }
@@ -556,11 +532,6 @@ impl RingOps for Ring {
                     Err(e) => selected_error = Some(e),
                 }
             }
-            let reserved = r.sqe.multishot() && r.error.is_none();
-            state.queue.shot_reservations += usize::from(reserved);
-            state.inflight += 1;
-            let inflight_metadata = r.metadata();
-            state.inflight_metadata += inflight_metadata;
             state.running.insert(r.sequence, r.running());
             drop(state);
             // Only imported metadata/control runs under the object lock. Byte
@@ -594,9 +565,6 @@ impl RingOps for Ring {
             }
             let mut state = self.state.lock().unwrap();
             state.running.remove(&r.sequence);
-            state.inflight -= 1;
-            state.inflight_metadata -= inflight_metadata;
-            state.queue.shot_reservations -= usize::from(reserved);
             let mut notify = false;
             let flags = match (selected, group_lease, result) {
                 (Some(buffer), Some((id, key)), Some(outcome))
@@ -635,7 +603,7 @@ impl RingOps for Ring {
                     state.pending.push_back(r);
                 }
                 Some(result) => {
-                    let (more, completed) = state.finish_request(r, result, flags);
+                    let (more, completed) = state.finish_request(self, r, result, flags);
                     if more {
                         budget -= 1;
                     }
@@ -1024,9 +992,8 @@ impl UringSnapshot {
             return Some(IoAttempt::Checkpoint);
         }
         let mut rejected_files = Vec::new();
-        let mut prepared = Vec::new();
+        let mut prepared: Vec<Request> = Vec::new();
         let mut retired_graph = Vec::new();
-        let mut rejected_requests = Vec::new();
         // The enter accepts this SQE batch before any body runs. Snapshot the
         // actual submitter before taking the ring lock; each request retains
         // its own origin through later imports and other observers' pumps.
@@ -1039,13 +1006,10 @@ impl UringSnapshot {
         let mut freed_slots = false;
         let mut state = ring.state.lock().unwrap();
         let minimum = (args[2] as u32).min(ring.cq_entries);
-        let head = match ring.cq_head(&state) {
-            Ok(h) => h,
-            Err(e) => {
-                state.waits.remove(&pid);
-                return Some(IoAttempt::Complete(Err(e)));
-            }
-        };
+        if let Err(e) = ring.cq_head(&state) {
+            state.waits.remove(&pid);
+            return Some(IoAttempt::Complete(Err(e)));
+        }
         if !state.waits.contains_key(&pid) {
             let deadline = match imported_deadline.map_or_else(
                 || {
@@ -1060,56 +1024,38 @@ impl UringSnapshot {
                 Ok(deadline) => deadline,
                 Err(e) => return Some(IoAttempt::Complete(Err(e))),
             };
-            let count =
-                match ring
-                    .layout
-                    .submissions(ring.as_ref(), state.queue.head, args[1] as u32)
-                {
-                    Ok(n) => n,
-                    Err(e) => return Some(IoAttempt::Complete(Err(e))),
-                };
-            let limit = ring.outstanding_limit();
-            if state.pending.len()
-                + state.inflight
-                + state.queue.overflow.len()
-                + state.queue.tail.wrapping_sub(head) as usize
-                + count as usize
-                > limit
-            {
-                return Some(IoAttempt::Complete(Err(Errno(16))));
+            let mut batch = state
+                .queue
+                .batch(ring.layout, ring.as_ref(), args[1] as u32);
+            let State { queue, pending, .. } = &mut *state;
+            if let Err(e) = batch.reserve(queue, pending, &mut prepared) {
+                return Some(IoAttempt::Complete(Err(e)));
             }
-            // Import the complete accepted batch before the first effect.
-            // Original opaque OFDs are retained just like ordinary resources.
-            let mut metadata = state.inflight_metadata
-                + state.pending.iter().map(Request::metadata).sum::<usize>();
-            let mut previous = None;
-            let mut files_changed = false;
-            let mut sequence = state.queue.next;
-            for i in 0..count {
-                let Some(s) = ring.sqe(state.queue.head.wrapping_add(i)) else {
-                    prepared.push(None);
-                    previous = None;
-                    continue;
-                };
-                // A linked or drained consumer must see its predecessor's
-                // installation, including a replacement of an occupied slot.
-                let defer = files_changed || previous.is_some() || s.flags() & 2 != 0;
-                files_changed |= s.changes_files();
+            while let Some(item) = batch.take() {
                 let Some((mut r, imported)) = crate::uring::input::capture(
-                    s,
-                    sequence + 1,
+                    item.sqe,
+                    item.sequence,
                     &crate::uring::input::Batch {
                         state: &state,
-                        defer,
+                        defer: item.defer_file,
                     },
                     memory,
                     pid,
-                    previous,
+                    item.dependency,
                     self.clock.unwrap_or_else(Instant::now),
                     |fd| Some(self.membership.as_ref()?.uring_file(fd)),
                 ) else {
                     return Some(IoAttempt::Checkpoint);
                 };
+                // A missing source descriptor fails at issue on Linux. Its
+                // early lookup here only pins the submitter’s file identity.
+                if r.error.is_some_and(|error| error != Errno(9)) {
+                    for prior in &mut prepared[batch.fail_preparation()] {
+                        prior.error = Some(Errno(125));
+                    }
+                } else if item.cancelled {
+                    r.error = Some(Errno(125));
+                }
                 // No malformed request needs to retain an unused source OFD.
                 if r.error.is_some() {
                     if let Some(file) = r.file.take() {
@@ -1131,17 +1077,7 @@ impl UringSnapshot {
                         }
                     }
                 }
-                if r.error.is_none() && matches!(r.sqe.opcode(), 26 | 27) && r.sqe.offset() != 0 {
-                    r.error = Some(Errno(22));
-                }
                 r.resources = accepted_resources.clone();
-                metadata += r.metadata();
-                // Reserve room for at least one full SQ of ordinary
-                // requests even on queues larger than the old 4096 limit.
-                if metadata > (1024 * 1024).max(ring.entries as usize * 1024) {
-                    rejected_requests.push(r);
-                    break;
-                }
                 let context = r.deferred_file
                     || r.import_pending
                     || matches!(r.sqe.opcode(), 1 | 2 | 4 | 5 | 22 | 23)
@@ -1194,37 +1130,20 @@ impl UringSnapshot {
                         self.actor()
                             .accept_import(&ring, &mut r, context.clone(), imported);
                     } else if r.resource.is_none() || r.sqe.opcode() != 6 {
-                        prepared.push(Some(r));
+                        prepared.push(r);
                         return Some(IoAttempt::Checkpoint);
                     }
                 }
-                sequence = r.sequence;
-                previous = if r.sqe.flags() & (4 | 8) != 0 {
-                    Some((r.sequence, r.sqe.flags() & 8 != 0))
-                } else {
-                    None
-                };
-                prepared.push(Some(r));
+                prepared.push(r);
             }
-            if count != 0 && prepared.is_empty() {
-                return Some(IoAttempt::Complete(Err(Errno(16))));
-            }
-            let submitted = prepared.len() as u32;
-            for request in prepared {
-                state.queue.head = state.queue.head.wrapping_add(1);
-                if let Some(r) = request {
-                    state.queue.next = r.sequence;
-                    let mut r = r;
-                    if r.source.is_none() {
-                        self.actor().bind_source(&mut r);
-                    }
-                    state.insert(r);
-                } else {
-                    state.queue.dropped = state.queue.dropped.wrapping_add(1);
+            for mut r in prepared {
+                if r.source.is_none() {
+                    self.actor().bind_source(&mut r);
                 }
+                state.insert(r);
             }
-            ring.publish_head(&state);
-            freed_slots = submitted != 0;
+            let submitted;
+            (submitted, freed_slots) = batch.commit(&mut state.queue);
             state.waits.insert(pid, (submitted, deadline));
         }
         drop(state);
@@ -1253,7 +1172,9 @@ impl UringSnapshot {
         let completion_event = ring.completion_event(&state, count);
         let (submitted, mut deadline) = state.waits.get(&pid).copied().unwrap_or((0, None));
         let count = state.queue.tail.wrapping_sub(ring.load_queue(64));
-        let completed = if let Some(control) = &control {
+        let completed = if submitted < args[1] as u32 {
+            Some(Ok(submitted as u64))
+        } else if let Some(control) = &control {
             match control.poll(count, minimum, state.queue.timeout_completions) {
                 enter::Decision::Ready(result) => Some(result.map(|()| submitted as u64)),
                 enter::Decision::Pending(next) => {
