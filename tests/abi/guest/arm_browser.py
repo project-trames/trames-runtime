@@ -170,7 +170,7 @@ def exercise(client, address, password, disconnect=None):
     time.sleep(2)
 
 
-def check_service(fields, reconnect):
+def check_service(fields, reconnect, *, guest_firefox=False):
     log = bytes.fromhex(fields['OUTPUT']).decode(errors='replace')
     events = re.findall(r'\[ExtensionHostConnection\] <([1-9]\d*)> (.*)', log)
     if reconnect:
@@ -183,11 +183,14 @@ def check_service(fields, reconnect):
     queued, observed = map(int, fields['IO'].split()[:2])
     # Native code-server 4.141.0 also reports one forced cleanup on
     # normal exit and two after a reconnect. Check relay drain separately.
+    expected_missing = {'165', '425'}
+    if guest_firefox:
+        expected_missing.update({'60', '167', '213'})
     warnings = log.count('a socket was left hanging')
     print('forced socket cleanup warnings', warnings, flush=True)
     if (int(fields['DRAINED']) != int(fields['FORWARD'].split()[0]) or warnings > 1 + int(reconnect)
             or not queued or queued - observed not in (0, 1)
-            or set(fields['ENOSYS'].split()) - {'165', '425'}
+            or set(fields['ENOSYS'].split()) - expected_missing
             or '[ManagementConnection] New connection established.' not in log
             or '[ManagementConnection] The client has disconnected gracefully' not in log
             or len({pid for pid, _ in events}) != 1

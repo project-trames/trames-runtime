@@ -246,6 +246,58 @@ static int recycle(void){
     closefd(ro);
     return 0;
 }
+// Cross 65535 simultaneously live shared frames. The sparse mapping,
+// duplicate view and child must keep the same frames until the last release.
+static int large(void){
+    const long bytes=272L<<20;
+    long fd=mem("large",2);
+    check(fd>=0 && !size(fd,bytes));
+    long base=six(222,0,bytes,3,1,fd,0);
+    check(base>0);
+    volatile unsigned *p=(volatile unsigned *)base;
+    for(long i=0;i<bytes/4096;i++)p[i*1024]=i+17;
+    long off=65535L*4096;
+    long alias=six(222,0,8192,3,1,fd,off);
+    check(alias>0);
+    volatile unsigned *a=(volatile unsigned *)alias;
+    check(a[0]==65552 && a[1024]==65553);
+    long child=six(220,17,0,0,0,0,0);
+    check(child>=0);
+    if(!child){
+        a[1024]=42;
+        return p[off/4]==65552 && p[off/4+1024]==42 ? 0 : 1;
+    }
+    check(reap(child) && p[off/4+1024]==42);
+    check(readat(fd,buf,4,off+4096)==4 && buf[0]==42);
+    check(!size(fd,off) && !size(fd,bytes));
+    check(a[0]==0 && a[1024]==0 && p[off/4-1024]==65551);
+    check(!call(215,alias,8192,0) && !call(215,base,bytes,0));
+    closefd(fd);
+    return 0;
+}
+// Under a deliberately small provider grant, an oversized fixed replacement
+// must return its partially acquired pins without touching the old mapping.
+static int pressure(void){
+    const long bytes=2L<<20;
+    long fd=mem("pressure",2);
+    check(fd>=0 && !size(fd,bytes));
+    long base=six(222,0,bytes,3,34,-1,0);
+    check(base>0);
+    volatile unsigned char *p=(volatile unsigned char *)base;
+    p[0]=11;
+    p[bytes-1]=22;
+    for(int wave=0;wave<3;wave++){
+        check(six(222,base,bytes,3,17,fd,0)==-12);
+        check(p[0]==11 && p[bytes-1]==22);
+        long tmp=six(222,0,bytes/2,3,1,fd,0);
+        check(tmp>0 && !*(volatile unsigned char *)tmp);
+        *(volatile unsigned char *)tmp=99;
+        check(!call(215,tmp,bytes/2,0) && !size(fd,0) && !size(fd,bytes));
+    }
+    check(!call(215,base,bytes,0));
+    closefd(fd);
+    return 0;
+}
 static int launch(void){
     long file=mem("elf",19),src=open("/bin/probe",0);
     check(file==3&&src==4);
@@ -269,6 +321,8 @@ static int launch(void){
 int main(int argc,char **argv){
     check(argc==2);
     switch(argv[1][0]){
+        case 'g':return large();
+        case 'h':return pressure();
         case 'b':return basic();
         case 'e':return errors();
         case 's':return resize();

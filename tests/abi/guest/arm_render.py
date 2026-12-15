@@ -36,7 +36,7 @@ def report(result, reader=False):
     return int(status[4]), tuple(map(int, fields[b'TASKS'].split()))
 
 
-def verify(png):
+def scanlines(png, width, height):
     """Decode noninterlaced 8-bit RGB(A) samples without a host graphics library."""
     if not png.startswith(b'\x89PNG\r\n\x1a\n'):
         raise ValueError('missing PNG signature')
@@ -49,8 +49,8 @@ def verify(png):
         block = png[pos+8:end]
         pos = end + 4
         if tag == b'IHDR':
-            width, height, depth, kind, comp, filt, interlace = struct.unpack('>IIBBBBB', block)
-            if (width, height, depth, comp, filt, interlace) != (960, 540, 8, 0, 0, 0):
+            w, h, depth, kind, comp, filt, interlace = struct.unpack('>IIBBBBB', block)
+            if (w, h, depth, comp, filt, interlace) != (width, height, 8, 0, 0, 0):
                 raise ValueError('unexpected PNG format or dimensions')
             channels = {2: 3, 6: 4}[kind]
         elif tag == b'IDAT':
@@ -63,11 +63,7 @@ def verify(png):
     raw = zlib.decompress(stream)
     if len(raw) != height * (size + 1):
         raise ValueError('incomplete scanlines')
-    # CSS background, Canvas sky, sun and water, and a DOM indicator changed by JS.
-    samples = {8: (8, '102336'), 150: (600, 'f7bb80'), 207: (786, 'fff2cf'),
-               372: (560, '62dacb'), 491: (58, '62dacb')}
     previous = bytearray(size)
-    ink = 0
     for y in range(height):
         start = y * (size + 1)
         mode = raw[start]
@@ -83,13 +79,22 @@ def verify(png):
             else:
                 predictor = (0, left, up, (left+up)//2)[mode]
             row[i] = (value + predictor) & 255
+        yield y, row, channels
+        previous = row
+
+
+def verify(png):
+    # CSS background, Canvas sky, sun and water, and a DOM indicator changed by JS.
+    samples = {8: (8, '102336'), 150: (600, 'f7bb80'), 207: (786, 'fff2cf'),
+               372: (560, '62dacb'), 491: (58, '62dacb')}
+    ink = 0
+    for y, row, channels in scanlines(png, 960, 540):
         if y in samples:
             x, expected = samples[y]
             if row[x*channels:x*channels+3].hex() != expected:
                 raise ValueError(f'pixel mismatch at ({x}, {y})')
         if 200 <= y < 270:
             ink += sum(row[x*channels] > 200 for x in range(50, 440))
-        previous = row
     if ink < 1000:
         raise ValueError('missing headline')
 

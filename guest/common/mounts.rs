@@ -721,7 +721,9 @@ impl Root {
         }
         let mut tree = Tree::new(b"tmpfs", b"", owner)?;
         tree.device = 16;
-        tree.options.as_mut().unwrap().bytes = trames_kernel::files::memfd::CAPACITY;
+        // Internal shmem is limited by the instance's physical grants,
+        // independently of a mounted tmpfs or Hosted storage policy.
+        tree.options.as_mut().unwrap().bytes = crate::memory::usage().0 as u64;
         self.new_tree(tree, None, MS_NOSUID | MS_NODEV, true)
     }
 

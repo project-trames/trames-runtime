@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Trames PNG decode burst</title>
+<body>
+<script>
+// Disjoint URLs and palettes from the scroll test. Sample pixels only after
+// the timed region so that synchronous Canvas readbacks do not serialize it.
+async function measure() {
+    const decoded = [], failed = [];
+    const images = Array.from({length: 112}, () => new Image());
+    const start = performance.now();
+    await Promise.all(images.map(async (image, i) => {
+        const id = 112 + i;
+        image.src = '/' + id + '.png';
+        try { await image.decode(); }
+        catch (e) { failed.push([id, String(e), image.naturalWidth]); return; }
+        decoded.push([id, performance.now()]);
+    }));
+    const finish = performance.now();
+    const requests = performance.getEntriesByType('resource').filter(r => r.initiatorType === 'img')
+        .map(r => [r.name.split('/').pop(), r.responseEnd, r.responseStatus, r.encodedBodySize]);
+    if (failed.length) return {failed, requests, decoded, start, finish};
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const ctx = canvas.getContext('2d', {willReadFrequently: true});
+    for (const [i, image] of images.entries()) {
+        const id = i + 112;
+        if (image.naturalWidth !== 640 || image.naturalHeight !== 360)
+            throw Error('wrong dimensions ' + id);
+        ctx.drawImage(image, 0, 0);
+        const rgba = ctx.getImageData(0, 0, 1, 1).data;
+        if (rgba[3] !== 255 || [0, 1, 2].some(c => rgba[c] !== (id * 37 + c * 13) % 256))
+            throw Error('wrong palette ' + id);
+    }
+    return {start, finish, requests, decoded, hidden: document.hidden};
+}
+measure().then(report => document.body.dataset.result = JSON.stringify(report))
+         .catch(error => document.body.dataset.result = JSON.stringify({error: String(error)}));
+</script>

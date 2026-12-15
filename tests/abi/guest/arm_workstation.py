@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Exercise Firefox, code-server and the integrated shell in a single ARM Guest."""
+import argparse
+import io
+from pathlib import Path
+import secrets
+import subprocess
+import tarfile
+import tempfile
+import time
+
+from arm_alpine import run
+from arm_browser import Marionette, archive, exercise, check_service
+from arm_code_acceptance import verify
+from arm_code_server import ENV, PREFIX
+from arm_code_service import arguments, bundle
+from arm_firefox import volume
+from arm_forward import ENVIRONMENT, launch
+
+CAPACITY = 128 << 20
+# PID 1 mounts devpts and execs the server wrapper. The browser only
+# receives its password at login. Do not give it the service environment.
+START = """(unset PASSWORD; export MOZ_HEADLESS=1;
+            exec /usr/lib/firefox-esr/firefox-esr --headless --no-remote --marionette about:blank) &
+           exec "$@" """
+SETUP = """const fs = require('node:fs');
+           fs.mkdirSync('/tmp/work');
+           fs.writeFileSync('/tmp/work/note.txt', 'seed');"""
+
+
+def combined(args):
+    # Firefox's Debian tree already includes Node's glibc dependencies.
+    data = io.BytesIO(volume(args.firefox))
+    with tarfile.open(fileobj=data, mode='a', format=tarfile.USTAR_FORMAT) as dest:
+        dest.add(args.fonts / 'etc/fonts', './etc/fonts')
+        dest.add(args.firefox / 'usr/share/fontconfig', './usr/share/fontconfig')
+        with tarfile.open(fileobj=io.BytesIO(archive(args))) as src:
+            for entry in src:
+                if entry.name.startswith('./usr/bin/') or entry.name == './etc/config.yaml':
+                    dest.addfile(entry, src.extractfile(entry) if entry.isfile() else None)
+    return data.getvalue()
+
+
+def check(args, image, data, folder):
+    ram, disk = folder / 'boot.ram', folder / 'disk'
+    env = dict(ENV, HOME='/tmp', TMPDIR='/tmp', SHELL='/bin/dash')
+    password = secrets.token_hex(18)
+    argv = arguments('/' + PREFIX, '/tmp/editor.sock', '/etc/config.yaml')
+    argv[argv.index('--auth') + 1] = 'password'
+    argv[2:4] = ['--bind-addr', '127.0.0.1:8080']
+    node = argv[0]
+    run(args.runner, ram, bundle(image, data, [node, '-e', SETUP], b'', env),
+        b'', 0x4d350000, (disk, str(CAPACITY)), expected_missing=(425,))
+    ram.write_bytes(bundle(image, data, ['/usr/bin/init', '/bin/dash', '-c', START, 'init', *argv],
+                           b'', dict(env, PASSWORD=password)))
+    start = time.monotonic()
+
+    def visit(address):
+        client = Marionette(address[1], start + 76)
+        with client.socket:
+            session = client.command('WebDriver:NewSession', {})['capabilities']
+            if (session['browserName'], session['platformName']) != ('firefox', 'linux'):
+                raise ValueError('unexpected browser')
+            print('session', session['browserVersion'], time.monotonic() - start, flush=True)
+            failure = None
+            try:
+                exercise(client, ('127.0.0.1', 8080), password)
+            except TimeoutError as error:
+                # Preserve a post-save failure and independently check the
+                # edit on disk. A terminal timeout still fails acceptance.
+                if not error.args or not isinstance(error.args[0], tuple) or error.args[0][0] != 'terminal':
+                    raise
+                failure = error
+                print('terminal timeout', error, flush=True)
+                client.command('WebDriver:Navigate', {'url': 'about:blank'})
+                time.sleep(2)
+            shutdown = client.command('Marionette:Quit', {'flags': ['eAttemptQuit']})
+            if shutdown['forced'] or not shutdown['in_app']:
+                raise ValueError(shutdown)
+        time.sleep(2)
+        return failure
+
+    failure, fields = launch(args.runner, ram, disk, visit, port=2828, capacity=CAPACITY,
+                             environment=dict(ENVIRONMENT, TRAMES_GUEST_SERVICE_TEST='browser'))
+    script = Path(__file__).with_name('arm_code_storage.js').read_text() + """
+        const read = name => require('node:fs').readFileSync('/tmp/work/' + name, 'utf8');
+        assert.equal(read('note.txt'), 'seeddraft');
+    """
+    if failure is None:
+        script += r"""assert.equal(read('result.txt'), '42\n');"""
+    ram.write_bytes(bundle(image, data, [node, '--no-warnings', '-e', script], b'', dict(env, CHECK_SESSION='1')))
+    result = subprocess.run([args.runner, ram, '--store', disk, str(CAPACITY)], capture_output=True,
+                            env=ENVIRONMENT, timeout=35, check=True)
+    if b'CHILD_FAULT' in result.stdout or verify(result.stdout.decode(), 'check-persistence') != 95:
+        raise ValueError('unexpected cold boot state')
+    print('cold boot verified saved edit and both databases', flush=True)
+    if failure is not None:
+        raise failure
+    check_service(fields, False, guest_firefox=True)
+    print('verified Guest Firefox, editor, shell, watcher and persisted terminal output', flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('package', 'manifest', 'root', 'debian', 'runner', 'init', 'firefox', 'fonts'):
+        parser.add_argument(name, type=Path)
+    parser.add_argument('images', type=Path, nargs='+')
+    args = parser.parse_args()
+    data = combined(args)
+    for image in args.images:
+        print(image, 'archive', len(data), flush=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            check(args, image, data, Path(tmp))
+
+
+if __name__ == '__main__':
+    main()

@@ -5,18 +5,39 @@
 use super::{clean_code, pages, sync_code, BLOCK, PAGE_SIZE};
 use crate::root::{Root, BLOCK_SIZE};
 use alloc::rc::Rc;
-use core::{mem::MaybeUninit, num::NonZeroU16};
+use core::{mem::MaybeUninit, num::NonZeroU32};
 
-pub(super) const BASE: u64 = 896 << 20;
-pub(super) const END: u64 = 1 << 30;
-const FIRST: u64 = BASE + BLOCK;
-const COUNT: usize = ((END - FIRST) / PAGE_SIZE) as usize;
 const BUCKETS: usize = 1 << 15;
 const SIZE: usize = PAGE_SIZE as usize;
 
+// The provider writes both words after copying the launch image. They
+// remain immutable for the lifetime of the single-vCPU address spaces.
+pub(super) fn base() -> u64 {
+    unsafe { (0x11f0a8 as *const u64).read() }
+}
+pub(super) fn bytes() -> u64 {
+    unsafe { (0x11f0f0 as *const u64).read() }
+}
 pub(super) fn enabled() -> bool {
-    // SAFETY: immutable EL1 launch record. Old launchers leave it zero.
-    unsafe { (0x11f0a8 as *const u64).read() == BASE }
+    bytes() != 0
+}
+pub(super) fn valid(archive_end: u64, writable: bool) -> bool {
+    if !writable {
+        return base() == 0 && bytes() == 0;
+    }
+    // A GiB-aligned start lets the archive and writable grant use
+    // separate tail tables even when both end on a partial GiB.
+    let limit = if base() == 2 << 30 {
+        4 << 30
+    } else if base() == archive_end.next_multiple_of(1 << 30) {
+        1 << 36
+    } else {
+        return false;
+    };
+    bytes() != 0 && bytes().is_multiple_of(BLOCK) && bytes() <= limit - base()
+}
+pub(super) fn contains(pa: u64) -> bool {
+    pa.wrapping_sub(base()) < bytes()
 }
 
 // Index zero terminates a chain. Recycle both the slot and its physical
@@ -28,24 +49,44 @@ struct Slot {
     id: usize,
     ready: bool,
     refs: u32,
-    next: u16,
+    next: u32,
     beyond: bool,
     code: bool,
 }
-struct Pool {
-    heads: [u16; BUCKETS],
-    slots: [Slot; COUNT + 1],
+struct Header {
+    heads: [u32; BUCKETS],
     used: usize,
-    free: u16,
+    free: u32,
     cold: usize,
     live: usize,
 }
-const _: () = assert!(COUNT < u16::MAX as usize && size_of::<Pool>() as u64 <= BLOCK);
-fn pool<T>(f: impl FnOnce(&mut Pool) -> T) -> T {
-    // SAFETY: fresh zero-filled metadata (pin is uninitialized for free
-    // slots). Exclusive until return. No closure may drop/clone a Frame,
-    // reenter the pool, keep a reference into it or schedule.
-    unsafe { f(&mut *(BASE as *mut Pool)) }
+const _: () = assert!(
+    (1u64 << 36) / PAGE_SIZE < u32::MAX as u64
+        && size_of::<Header>().is_multiple_of(align_of::<Slot>())
+        && size_of::<Header>() + 2 * size_of::<Slot>() + SIZE <= BLOCK as usize
+);
+struct Pool<'a> {
+    header: &'a mut Header,
+    slots: &'a mut [Slot],
+}
+// The prefix holds the hash and exactly one descriptor per granted
+// frame plus the null descriptor. Pack frames backwards from the end
+// so the prefix never requires a separate host mapping or allocation.
+fn count() -> usize {
+    (bytes() as usize - size_of::<Header>() - size_of::<Slot>()) / (SIZE + size_of::<Slot>())
+}
+fn pool<T>(f: impl FnOnce(&mut Pool<'_>) -> T) -> T {
+    // SAFETY: valid() checked the disjoint zero-filled grant before
+    // EL0 launch. A free slot has an uninitialized pin. Neither borrow
+    // crosses a scheduler call or a recursive frame operation.
+    unsafe {
+        let header = base() as *mut Header;
+        let slots = core::slice::from_raw_parts_mut(header.add(1).cast::<Slot>(), count() + 1);
+        f(&mut Pool {
+            header: &mut *header,
+            slots,
+        })
+    }
 }
 fn bucket(inode: u64, offset: usize) -> usize {
     (inode as usize)
@@ -53,12 +94,12 @@ fn bucket(inode: u64, offset: usize) -> usize {
         .wrapping_add(offset / SIZE)
         % BUCKETS
 }
-fn address(index: u16) -> u64 {
-    FIRST + (index as u64 - 1) * PAGE_SIZE
+fn address(index: u32) -> u64 {
+    base() + bytes() - index as u64 * PAGE_SIZE
 }
-impl Pool {
-    fn find(&self, inode: u64, offset: usize) -> u16 {
-        let mut i = self.heads[bucket(inode, offset)];
+impl Pool<'_> {
+    fn find(&self, inode: u64, offset: usize) -> u32 {
+        let mut i = self.header.heads[bucket(inode, offset)];
         while i != 0 {
             let s = &self.slots[i as usize];
             if s.inode == inode && s.offset == offset {
@@ -75,19 +116,19 @@ impl Pool {
         id: usize,
         root: &Root,
         data: Option<&[u8]>,
-    ) -> Result<u16, u32> {
-        let i = if self.free != 0 {
-            let i = self.free;
-            self.free = self.slots[i as usize].next;
+    ) -> Result<u32, u32> {
+        let i = if self.header.free != 0 {
+            let i = self.header.free;
+            self.header.free = self.slots[i as usize].next;
             i
         } else {
-            if self.used == COUNT {
+            if self.header.used + 1 == self.slots.len() {
                 return Err(12);
             }
-            self.used += 1;
-            self.used as u16
+            self.header.used += 1;
+            self.header.used as u32
         };
-        let head = &mut self.heads[bucket(inode, offset)];
+        let head = &mut self.header.heads[bucket(inode, offset)];
         self.slots[i as usize] = Slot {
             inode,
             offset,
@@ -107,7 +148,7 @@ impl Pool {
             code: false,
         };
         *head = i;
-        self.live += 1;
+        self.header.live += 1;
         // Keep holes beyond EOF sparse. Growth zeroes the old contents
         // before publishing a valid page, including after slot reuse.
         if let Some(bytes) = data {
@@ -115,11 +156,11 @@ impl Pool {
                 Self::fill(i, bytes);
             }
         } else {
-            self.cold += 1;
+            self.header.cold += 1;
         }
         Ok(i)
     }
-    fn fill(i: u16, data: &[u8]) {
+    fn fill(i: u32, data: &[u8]) {
         // SAFETY: unpublished clean frame, separate from the read cache.
         let dst = address(i) as *mut u8;
         let n = SIZE.min(data.len());
@@ -129,7 +170,7 @@ impl Pool {
         }
     }
     fn supply(&mut self, inode: u64, base: usize, data: &[u8]) {
-        if self.cold == 0 {
+        if self.header.cold == 0 {
             return;
         }
         for off in (0..data.len()).step_by(SIZE) {
@@ -141,7 +182,7 @@ impl Pool {
             if !slot.ready && !slot.beyond {
                 Self::fill(i, &data[off..]);
                 slot.ready = true;
-                self.cold -= 1;
+                self.header.cold -= 1;
             }
         }
     }
@@ -155,7 +196,7 @@ impl Pool {
         // A small append costs only the affected lookups. Bound the
         // work for a sparse resize by the pool size, not file length.
         let pages = start / SIZE..end.div_ceil(SIZE);
-        if pages.len() < self.used {
+        if pages.len() < self.header.used {
             for page in pages {
                 let i = self.find(inode, page * SIZE);
                 if i != 0 {
@@ -163,42 +204,42 @@ impl Pool {
                 }
             }
         } else {
-            for (i, s) in self.slots[..=self.used].iter_mut().enumerate() {
+            for (i, s) in self.slots[..=self.header.used].iter_mut().enumerate() {
                 if s.refs != 0 && s.inode == inode && pages.contains(&(s.offset / SIZE)) {
-                    visit(address(i as u16), s);
+                    visit(address(i as u32), s);
                 }
             }
         }
     }
-    fn release(&mut self, i: u16) {
+    fn release(&mut self, i: u32) {
         let slot = &mut self.slots[i as usize];
         slot.refs -= 1;
         if slot.refs != 0 {
             return;
         }
         if !slot.ready {
-            self.cold -= 1;
+            self.header.cold -= 1;
         }
         // SAFETY: initialized once per allocation, dropped on last release.
         unsafe { slot.pin.assume_init_drop() };
         let b = bucket(slot.inode, slot.offset);
-        let mut at = self.heads[b];
+        let mut at = self.header.heads[b];
         if at == i {
-            self.heads[b] = slot.next;
+            self.header.heads[b] = slot.next;
         } else {
             while self.slots[at as usize].next != i {
                 at = self.slots[at as usize].next;
             }
             self.slots[at as usize].next = self.slots[i as usize].next;
         }
-        self.slots[i as usize].next = self.free;
-        self.free = i;
-        self.live -= 1;
+        self.slots[i as usize].next = self.header.free;
+        self.header.free = i;
+        self.header.live -= 1;
     }
 }
 
 #[derive(PartialEq, Eq)]
-pub(crate) struct Frame(NonZeroU16);
+pub(crate) struct Frame(NonZeroU32);
 impl Frame {
     pub(crate) fn get(
         root: &Root,
@@ -227,7 +268,7 @@ impl Frame {
             }
             p.allocate(inode, pos, id, root, data)
         })?;
-        Ok(NonZeroU16::new(index).map(Self))
+        Ok(NonZeroU32::new(index).map(Self))
     }
     pub(crate) fn exclusive(&self) -> bool {
         pool(|p| p.slots[self.0.get() as usize].refs == 1)
@@ -271,10 +312,10 @@ pub(super) fn usage() -> (usize, usize) {
     }
     // Each live slot already reserves one usable frame, even when
     // the first data read is deferred. Aliases only raise refs.
-    (COUNT * SIZE, pool(|p| p.live) * SIZE)
+    (count() * SIZE, pool(|p| p.header.live) * SIZE)
 }
 pub(super) fn cold() -> bool {
-    enabled() && pool(|p| p.cold != 0)
+    enabled() && pool(|p| p.header.cold != 0)
 }
 impl Clone for Frame {
     fn clone(&self) -> Self {
@@ -303,7 +344,7 @@ pub(crate) fn changed(inode: u64, old: usize, at: usize, bytes: &[u8]) {
     let mut code = false;
     let mut revoke = false;
     pool(|p| {
-        if p.live == 0 {
+        if p.header.live == 0 {
             return;
         }
         if end != old {
@@ -341,7 +382,7 @@ pub(crate) fn changed(inode: u64, old: usize, at: usize, bytes: &[u8]) {
                     code = true;
                 }
             });
-            p.cold -= removed;
+            p.header.cold -= removed;
         }
         let mut done = 0;
         while done < bytes.len() {

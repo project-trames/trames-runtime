@@ -155,14 +155,15 @@ def reject(runner, ram, disk):
                 raise ValueError('accepted invalid grant')
 
 
-def launch(runner, ram, disk, test, service=True, *, environment=ENVIRONMENT, reconnect=False):
+def launch(runner, ram, disk, test, service=True, *, environment=ENVIRONMENT, reconnect=False,
+           port=8080, capacity=8 << 20):
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
         listener.listen()
         listener.setblocking(False)
         address = listener.getsockname()
         fd = listener.fileno()
-        proc = subprocess.Popen([runner, ram, '--forward-store', disk, str(8 << 20), str(fd), '8080'],
+        proc = subprocess.Popen([runner, ram, '--forward-store', disk, str(capacity), str(fd), str(port)],
                                 pass_fds=(fd,), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, env=environment)
     try:
@@ -190,7 +191,7 @@ def launch(runner, ram, disk, test, service=True, *, environment=ENVIRONMENT, re
         print('runner', proc.returncode, errors.decode(errors='replace')[-500:], flush=True)
         for line in report.splitlines():
             if line.startswith('OUTPUT '):
-                if service:
+                if service or proc.returncode:
                     print(bytes.fromhex(line[7:]).decode(errors='replace')[-1600:])
             elif line.split(' ')[0] in ('RESULT', 'LOG', 'DISCONNECTED', 'DRAINED', 'CHILD_FAULT', 'FORWARD', 'PROCESS', 'FAULT', 'ENOSYS', 'IO', 'STORE'):
                 print(line, flush=True)

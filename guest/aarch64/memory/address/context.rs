@@ -10,7 +10,7 @@ use super::*;
 // everywhere. Only bank-private mappings need nG.
 const BOOT: u64 = 0x1000;
 const ROOT_BYTES: u64 = 4 * PAGE_SIZE;
-const _: () = assert!(BANKS <= 255 && ROOT_BYTES + 2 * PAGE_SIZE <= sparse::ROOT_ROOM);
+const _: () = assert!(BANKS <= 255 && ROOT_BYTES + 3 * PAGE_SIZE <= sparse::ROOT_ROOM);
 
 fn asid(id: usize) -> u64 {
     ((id as u64) + 1) << 48
@@ -26,7 +26,6 @@ pub(in crate::memory) fn low_entry(va: u64) -> *mut u64 {
 // A final partial GiB uses one fresh L2 page after bank zero's root.
 // Leave every entry beyond the provider grant invalid.
 unsafe fn map_archive(window: core::ops::Range<usize>) {
-    const GIB: usize = 1 << 30;
     const RO: u64 = PXN | UXN | 0x781;
     // A disjoint, writable supervisor L2 backs the weak sector index.
     let index = sparse::root(0) + ROOT_BYTES + PAGE_SIZE;
@@ -42,15 +41,32 @@ unsafe fn map_archive(window: core::ops::Range<usize>) {
             .add(INDEX >> 30)
             .write_volatile(index | 3)
     };
+    unsafe {
+        map_blocks(window, RO, sparse::root(0) + ROOT_BYTES);
+        if backing::enabled() {
+            let base = backing::base() as usize;
+            map_blocks(
+                base..base + backing::bytes() as usize,
+                PXN | UXN | 0x701,
+                sparse::root(0) + ROOT_BYTES + 2 * PAGE_SIZE,
+            );
+        }
+    }
+}
+unsafe fn map_blocks(window: core::ops::Range<usize>, rights: u64, tail: u64) {
+    const GIB: usize = 1 << 30;
     let end = window.end;
     for base in window.step_by(GIB) {
         let l1 = (BOOT + PAGE_SIZE + 8 * (base >> 30) as u64) as *mut u64;
         let descriptor = if end - base >= GIB {
-            base as u64 | RO
+            base as u64 | rights
         } else {
-            let tail = sparse::root(0) + ROOT_BYTES;
             for (i, addr) in (base..end).step_by(BLOCK as usize).enumerate() {
-                unsafe { (tail as *mut u64).add(i).write_volatile(addr as u64 | RO) };
+                unsafe {
+                    (tail as *mut u64)
+                        .add(i)
+                        .write_volatile(addr as u64 | rights)
+                };
             }
             tail | 3
         };

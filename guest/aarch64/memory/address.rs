@@ -91,8 +91,8 @@ pub(crate) fn archive_window() -> core::ops::Range<usize> {
         || index != INDEX
         || grant != sparse::GRANT
         || !extended_heap()
-        || scratch_enabled() != backing::enabled()
         || !(10 << 20..=ARCHIVE_MAX).contains(&bytes)
+        || !backing::valid((ARCHIVE + bytes) as u64, scratch_enabled())
         || length != index_bytes(bytes)
         || !bytes.is_multiple_of(BLOCK as usize)
     {
@@ -106,9 +106,8 @@ const _: () = assert!(
         && KERNEL_TEXT + BLOCK <= TABLES
         && TABLES + BANKS as u64 * ENTRIES as u64 * 8 <= SMALL_HEAP as u64
         && EXTENDED_END <= crate::ENDPOINT
-        && crate::irq::REDIST as u64 + BLOCK <= backing::BASE
+        && crate::irq::REDIST as u64 + BLOCK <= INDEX as u64
         && ARCHIVE.is_multiple_of(1 << 30)
-        && backing::END <= INDEX as u64
         && INDEX + ARCHIVE_MAX / 512 * 4 <= 2 << 30
         && POOL.is_multiple_of(1 << 30)
         && EXEC + POOL == sparse::GRANT
@@ -153,14 +152,7 @@ pub(super) fn init() {
                 }
             }
         }
-        for addr in (TABLES..EXTENDED_END).step_by(BLOCK as usize).chain(
-            (backing::BASE..if backing::enabled() {
-                backing::END
-            } else {
-                backing::BASE
-            })
-                .step_by(BLOCK as usize),
-        ) {
+        for addr in (TABLES..EXTENDED_END).step_by(BLOCK as usize) {
             directory(addr).write_volatile(addr | PXN | UXN | 0x701);
         }
         context::init(archive);

@@ -135,7 +135,10 @@ def check(args, archive, image=None):
                 limit = 8192 if k == 'i' else (12 if 'x' in group else 8) << 20
                 store = (folder / 'disk', str(limit))
                 directory = []
+                # The rollback case needs room for four but not five
+                # 27 MiB mappings. Give only that VM a bounded grant.
                 result = run(args.runner, folder / 'image.ram', ram, stdout, 0x4d350000, store, mode,
+                             file_mib=128 if k == 'B' else None,
                              directory=directory, reads=audit,
                              terminal=(b'ok\r\x04', b'ok\r\nC' + bytes(2045)) if k == '6' else None)
                 lookups = 0 if k in 'aijmoBD8' or k == 'k' and i == 0 else (

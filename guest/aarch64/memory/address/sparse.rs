@@ -225,7 +225,7 @@ pub(super) fn fork(child: usize) {
 }
 
 fn volume(pa: u64) -> bool {
-    (backing::BASE..backing::END).contains(&pa)
+    backing::contains(pa)
 }
 fn translation(frame: u64, mut rights: Permissions, shared_write: bool) -> u64 {
     if rights.write

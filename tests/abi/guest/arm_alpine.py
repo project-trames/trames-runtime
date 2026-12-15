@@ -4,6 +4,7 @@
 import argparse
 import gzip
 import hashlib
+import os
 from pathlib import Path
 import re
 import struct
@@ -137,16 +138,17 @@ def bundle(image, volume, argv, stdin, environ=ENV, *, store_mount=None):
 
 
 def run(runner, path, ram, expected, code, store=None, control='--store', process=False, directory=None, reads=None,
-        terminal=None, power=None, expected_missing=(), child_signal=None):
+        terminal=None, power=None, expected_missing=(), child_signal=None, file_mib=None):
     if ram is not None:  # Sparse grant tests supply an already populated image.
         path.write_bytes(ram)
     mode = ['--exec'] if store is None else [control, *store]
+    env = None if file_mib is None else dict(os.environ, TRAMES_GUEST_FILE_MIB=str(file_mib))
     if terminal is None:
-        result = subprocess.run([runner, path, *mode], capture_output=True, text=True, timeout=8)
+        result = subprocess.run([runner, path, *mode], capture_output=True, text=True, timeout=8, env=env)
         out = result.stdout
     else:
         payload, echo = terminal
-        result = subprocess.run([runner, path, *mode], input=payload, capture_output=True, timeout=8)
+        result = subprocess.run([runner, path, *mode], input=payload, capture_output=True, timeout=8, env=env)
         out = result.stderr.decode()
         if result.stdout != echo:
             raise ValueError(f'terminal output {len(result.stdout)} bytes {result.stdout[:80]!r} {out}')
