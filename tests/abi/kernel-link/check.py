@@ -33,7 +33,8 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3):
         if message['reason'] != 'compiler-artifact':
             continue
         name = message['target']['name']
-        if rebuild_core and message['target']['kind'] == ['custom-build']:
+        # Build-script executables are host tools on either target.
+        if message['target']['kind'] == ['custom-build']:
             continue
         libs.add(name)
         for path in map(Path, message['filenames']):
@@ -48,6 +49,10 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3):
             if name == 'trames_kernel' and path.suffix == '.rlib':
                 image = path.with_name('trames-kernel-link')
     expected = {'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net'}
+    if 'guest-entropy' in features:
+        # RustCrypto SHA-256, no std or CPU feature dispatch in EL1.
+        expected.update(('sha2', 'cfg_if', 'cpufeatures', 'digest', 'block_buffer',
+                         'crypto_common', 'generic_array', 'typenum', 'version_check'))
     if rebuild_core:
         expected.update(('core', 'alloc', 'compiler_builtins'))
     if libs != expected or not image:

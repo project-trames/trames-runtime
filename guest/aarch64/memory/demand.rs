@@ -170,6 +170,12 @@ impl Probe {
             29 => {
                 if let Some((len, write)) = files::ioctl_buffer(a as u32, b as u32) {
                     self.range(c, len as u64, if write { Write } else { Read })?;
+                    if b as u32 == files::random::ADD_ENTROPY {
+                        let [header] = self.words(c)?;
+                        if let Ok(n) = files::random::length(header) {
+                            self.input(c.saturating_add(8), n as u64)?;
+                        }
+                    }
                 }
             }
             27 | 33..=35 | 48 | 53 | 54 | 56 | 439 | 452 => self.string(b)?,

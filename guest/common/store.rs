@@ -95,6 +95,8 @@ pub(super) struct Volume {
     writers: Rc<()>,
     update: Option<MountUpdate>,
     pub(super) dir: usize,
+    parent: u64,
+    basename: Box<[u8]>,
     root_times: Times,
     pub(super) base: usize,
     epoch: u64,
@@ -195,8 +197,8 @@ impl Volume {
             return Entry {
                 id: self.dir,
                 inode: self.dir as u64 + 1,
-                parent: 1,
-                name: &PREFIX[1..PREFIX.len() - 1],
+                parent: self.parent,
+                name: &self.basename,
                 directory: true,
                 last: false,
             };
@@ -430,22 +432,43 @@ impl Root {
     /// window. A zero version means the read-only profile.
     pub unsafe fn attach(&mut self) -> Option<()> {
         let [version, epoch, cold, mode, owner] = unsafe { (CONTROL as *const [u64; 5]).read() };
+        // Optional destination in the immutable EL1 launch header. The
+        // storage provider still exports the same private tree by handle.
+        let len = unsafe { (0x11f0d0 as *const usize).read() };
         if version == 0 {
-            return Some(());
+            return (len == 0).then_some(());
         }
         if version != VERSION || epoch == 0 || cold > 1 || mode & !0o7777 != u64::from(DIR) {
             return None;
         }
-        let dir = self.find(&PREFIX[..PREFIX.len() - 1]).ok()?;
-        if self.node(dir).kind() != DIR || self.0.iter().any(|n| n.name.starts_with(PREFIX)) {
+        let path = match len {
+            0 => &PREFIX[..PREFIX.len() - 1],
+            // SAFETY: the header ends at 0x120000, before argv.
+            1..=0xf00 => unsafe { core::slice::from_raw_parts(0x11f100 as *const u8, len) },
+            _ => return None,
+        };
+        // Exact immutable archive entry, no symlink following, no shadowing.
+        let dir = self.find(path).ok()?;
+        if dir == 0
+            || self.node(dir).kind() != DIR
+            || self.0.iter().any(|n| {
+                n.name
+                    .strip_prefix(path)
+                    .is_some_and(|tail| tail.starts_with(b"/"))
+            })
+        {
             return None;
         }
+        let parent = self.number(self.parent_id(dir).ok()?);
+        let basename = Box::from(path.rsplit(|&b| b == b'/').next()?);
         let original = (self.0[dir].mode, self.0[dir].uid, self.0[dir].gid);
         self.0[dir].mode = mode as u32;
         (self.0[dir].uid, self.0[dir].gid) = unpack(owner);
         // SAFETY: the loader grants these nonoverlapping private ranges.
         let v = Volume {
             dir,
+            parent,
+            basename,
             original,
             flags: trames_kernel::files::mount::MS_NOSUID,
             anchor: Rc::new(()),

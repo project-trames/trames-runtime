@@ -54,13 +54,14 @@ def main():
                  'usr/bin/high': misplaced(probe, 704 << 20), 'usr/bin/text': misplaced(probe, TEXT),
                  directory + '/probe': probe}
         volume = userspace(args.root, (), (LD, 'libc.so.6'), files, directories=[directory])
-        # Supply a proc subtree so only /dev/null is synthesized. The
-        # last available archive slot must not alias the first mount.
+        # Supply a proc subtree to isolate the fixed archive limit from
+        # sysctl additions. The final slot must not alias the first mount.
+        devices = ('dev/null', 'dev/random', 'dev/urandom')
         indexed = {'usr/bin/probe': probe, 'proc/sample': b''}
         def archive():
             return userspace(args.root, (), (LD, 'libc.so.6'), indexed, directories=['proc'])
         with tarfile.open(fileobj=io.BytesIO(archive())) as initial:
-            free = 16384 - 1 - len(initial.getmembers())
+            free = 16384 - len(devices) - len(initial.getmembers())
         indexed.update((f'f{i}', b'') for i in range(free))
         full = archive()
         indexed['overflow'] = b''

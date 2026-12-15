@@ -66,6 +66,7 @@ pub mod pidfd;
 mod pipe;
 mod poll;
 pub(crate) mod pty;
+pub(crate) mod random;
 mod stat;
 mod statfs;
 mod transfer;
@@ -90,12 +91,19 @@ enum Object {
     Node(usize),
 }
 // Keep ordinary descriptions within the existing allocator size class.
-// Only device nodes own this extension, never both endpoint types.
+// Only active device and FIFO endpoints own this extension.
 enum Endpoint {
     Terminal(pty::End),
     Fifo(pipe::End),
+    Random(random::Device),
 }
 impl Description {
+    fn random(&self) -> Option<random::Device> {
+        match self.endpoint.as_deref() {
+            Some(Endpoint::Random(device)) => Some(*device),
+            _ => None,
+        }
+    }
     fn pty(&self) -> Option<&pty::End> {
         match self.endpoint.as_deref() {
             Some(Endpoint::Terminal(end)) => Some(end),
@@ -501,6 +509,7 @@ impl Files {
         // A persistent create reserves an index. Its node is not
         // readable until the pending grant completes.
         let mut device = false;
+        let mut random_device = None;
         let mut generated = false;
         if !created {
             let node = self.root.task_node(id, None);
@@ -509,6 +518,10 @@ impl Files {
                 return Err(20);
             }
             if flags & O_PATH == 0 {
+                random_device = random::device(&node);
+                if flags & trames_kernel::files::status::O_DIRECT != 0 && random_device.is_some() {
+                    return Err(22);
+                }
                 if node.kind() == SOCK {
                     return Err(6);
                 }
@@ -594,6 +607,10 @@ impl Files {
             (id, None)
         };
         let mut slot = self.node_slot(id, flags, end);
+        if let Some(random) = random_device {
+            Rc::get_mut(&mut slot.open).unwrap().endpoint =
+                Some(alloc::boxed::Box::new(Endpoint::Random(random)));
+        }
         if delayed && self.root.ram(id).is_none() {
             // No scheduling point since available(). Reserve before
             // notifying so dup3 sees EBUSY until publication or rollback.
@@ -776,6 +793,12 @@ impl Files {
             29 => {
                 let open = &self.slot(fd)?.open;
                 let cmd = a[1] as u32;
+                if open.flags.path_only() {
+                    return Err(9);
+                }
+                if open.random().is_some() {
+                    return random::ioctl(cmd, a[2]);
+                }
                 match &open.object {
                     Object::Watch(w) => w.ioctl(cmd, a[2]),
                     Object::Socket(s) => s.ioctl(cmd, a[2]),
@@ -890,6 +913,9 @@ impl Files {
                             return Err(29);
                         }
                         if node.kind() == NULL {
+                            if n == 62 && ofd.random().is_some() && a[2] as u32 > 4 {
+                                return Err(22);
+                            }
                             return null_io(ofd.flags.get(), n, a);
                         }
                         if n == 62 {
@@ -1283,6 +1309,7 @@ pub(crate) fn ioctl_buffer(fd: u32, cmd: u32) -> Option<(usize, bool)> {
         _ => {}
     }
     match &open.object {
+        _ if open.random().is_some() => random::buffer(cmd),
         Object::Watch(w) => w.ioctl_buffer(cmd),
         Object::Socket(_) if matches!(cmd, 0x5411 | 0x541b) => Some((4, true)),
         _ if cmd == 0x541b && open.pipe_end().is_some() => Some((4, true)),

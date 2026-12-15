@@ -13,7 +13,11 @@ hosted = ["dep:trames-memory", "dep:trames-shared", "dep:trames-vfs"]
 # selected independently; this flag never enables cross-ISA execution.
 guest-amd64 = ["trames-vfs?/guest-amd64"]
 
+# Only the freestanding device profile mixes caller-supplied seeds.
+guest-entropy = ["dep:sha2"]
+
 [dependencies]
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"], optional = true }
 trames-kernel-net = { path = "../trames-kernel-net" }
 trames-kernel-files = { path = "../trames-kernel-files" }
 trames-execution = { path = "../trames-execution" }

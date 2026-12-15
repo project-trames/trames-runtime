@@ -8,6 +8,8 @@ pub mod barrier;
 pub mod clock;
 pub mod clone;
 pub mod completion;
+#[cfg(feature = "guest-entropy")]
+pub mod entropy;
 pub mod execution;
 pub use trames_kernel_files as files;
 pub use trames_kernel_files::credentials;

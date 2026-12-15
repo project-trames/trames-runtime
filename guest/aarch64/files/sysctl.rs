@@ -53,6 +53,10 @@ impl Drop for Charge {
 #[derive(Clone, Copy)]
 pub(crate) enum Setting {
     Uts(Field),
+    Identifier { boot: bool },
+    Entropy,
+    Threshold,
+    MinReseed,
     NrOpen,
     FileMax,
     FileNr,
@@ -66,7 +70,10 @@ impl Setting {
     pub(super) fn check_write(self, uid: u32) -> Result<(), u32> {
         if uid != 0
             || matches!(self,Self::Uts(field) if field.mutable().is_none())
-            || matches!(self, Self::LastCap | Self::FileNr)
+            || matches!(
+                self,
+                Self::LastCap | Self::FileNr | Self::Identifier { .. } | Self::Entropy
+            )
         {
             Err(13)
         } else {
@@ -76,6 +83,9 @@ impl Setting {
     pub(super) fn read(self, keys: &process::keys::Registry) -> Vec<u8> {
         let value = match self {
             Self::Uts(field) => return field.line(),
+            Self::Identifier { boot } => return super::memory::entropy::identifier(boot).to_vec(),
+            Self::Entropy | Self::Threshold => trames_kernel::entropy::BITS,
+            Self::MinReseed => 60,
             Self::NrOpen => nr_open(),
             Self::FileMax => return format!("{}\n", FILE_MAX.load(Relaxed)).into_bytes(),
             Self::FileNr => {
@@ -97,6 +107,9 @@ impl Setting {
         pos: u64,
     ) -> Result<usize, u32> {
         let (min, max) = match self {
+            // Legacy tunables accept writes but do not reconfigure a seeded pool.
+            Self::Threshold | Self::MinReseed => return Ok(bytes.len()),
+            Self::Identifier { .. } | Self::Entropy => return Err(13),
             Self::NrOpen => (64, MAX_FDS as u64),
             Self::FileMax => (0, i64::MAX as u64),
             Self::Threads => (1, crate::schedule::TASKS as u64),
@@ -114,7 +127,13 @@ impl Setting {
                 Self::PidMax => PID_MAX.store(value as u32, Relaxed),
                 Self::Keys(root) => keys.set_limit(root, value as u32),
                 Self::Datagram => DGRAM.store(value as u32, Relaxed),
-                Self::FileNr | Self::LastCap | Self::Uts(_) => unreachable!(),
+                Self::FileNr
+                | Self::LastCap
+                | Self::Uts(_)
+                | Self::Threshold
+                | Self::MinReseed
+                | Self::Identifier { .. }
+                | Self::Entropy => unreachable!(),
             }
         }
         Ok(n)
@@ -127,6 +146,13 @@ impl Root {
             b"/proc/sys/fs/nr_open" => Setting::NrOpen,
             b"/proc/sys/fs/file-max" => Setting::FileMax,
             b"/proc/sys/fs/file-nr" => Setting::FileNr,
+            b"/proc/sys/kernel/random/boot_id" => Setting::Identifier { boot: true },
+            b"/proc/sys/kernel/random/uuid" => Setting::Identifier { boot: false },
+            b"/proc/sys/kernel/random/poolsize" | b"/proc/sys/kernel/random/entropy_avail" => {
+                Setting::Entropy
+            }
+            b"/proc/sys/kernel/random/write_wakeup_threshold" => Setting::Threshold,
+            b"/proc/sys/kernel/random/urandom_min_reseed_secs" => Setting::MinReseed,
             b"/proc/sys/kernel/hostname" => Setting::Uts(Field::Host),
             b"/proc/sys/kernel/domainname" => Setting::Uts(Field::Domain),
             b"/proc/sys/kernel/ostype" => Setting::Uts(Field::Type),

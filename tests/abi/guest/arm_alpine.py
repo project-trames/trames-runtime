@@ -93,7 +93,7 @@ def native(temp, binaries):
         print('native', name, code, result.stdout, flush=True)
 
 
-def bundle(image, volume, argv, stdin, environ=ENV):
+def bundle(image, volume, argv, stdin, environ=ENV, *, store_mount=None):
     ram = bytearray(image.read_bytes())
     if len(ram) != RAM:
         raise ValueError('expected ARM boot template')
@@ -119,6 +119,12 @@ def bundle(image, volume, argv, stdin, environ=ENV):
     name = argv[0].encode()
     struct.pack_into('<5Q', ram, 0x11f050, len(volume), len(argv), len(env), len(strings), len(name))
     struct.pack_into('<Q', ram, 0x11f090, len(stdin))
+    if store_mount is not None:
+        target = store_mount.encode()
+        if not 0 < len(target) <= 0xf00:
+            raise ValueError('invalid store mount length')
+        struct.pack_into('<Q', ram, 0x11f0d0, len(target))
+        ram[0x11f100:0x11f100+len(target)] = target
     for start, data in [(0x120000, strings), (0x121000, name), (0x122000, stdin)]:
         ram[start:start+len(data)] = data
     return ram

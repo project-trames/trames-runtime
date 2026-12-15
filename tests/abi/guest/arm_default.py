@@ -18,7 +18,7 @@ TREES = ('usr/bin', 'usr/sbin', 'usr/lib/systemd', 'usr/lib/aarch64-linux-gnu',
 # but do not require any existing failure to persist.
 KNOWN_FAILURES = {
     'ldconfig.service',
-    'systemd-logind.service', 'systemd-random-seed.service',
+    'systemd-logind.service',
 }
 LINKS = {
     'lib': 'usr/lib', 'bin': 'usr/bin', 'sbin': 'usr/sbin',
@@ -50,7 +50,8 @@ StandardError=null
 
 
 REQUIRED = ('sysinit.target', 'basic.target', 'multi-user.target', 'graphical.target',
-            'run-lock.mount', 'tmp.mount', 'dbus.service', 'systemd-initctl.socket')
+            'run-lock.mount', 'tmp.mount', 'dbus.service', 'systemd-initctl.socket',
+            'systemd-random-seed.service')
 TMPFILES = ('systemd-tmpfiles-setup-dev-early.service', 'systemd-tmpfiles-setup-dev.service',
             'systemd-tmpfiles-setup.service')
 
@@ -58,11 +59,13 @@ TMPFILES = ('systemd-tmpfiles-setup-dev-early.service', 'systemd-tmpfiles-setup-
 JOURNAL = ('systemd-journald.service', 'systemd-journal-flush.service')
 
 
-def configuration(private_run):
+def configuration(private_run, state=False):
     config = dict(CONFIG)
     units = REQUIRED + TMPFILES + JOURNAL + (('run-private.service',) if private_run else ())
     config['etc/accept'] = b''.join(b'systemctl is-active --quiet ' + unit.encode() + b'\n'
                                     for unit in units) + b'test -p /run/initctl\necho active >/tmp/accepted\n'
+    if state:
+        config['etc/accept'] = config['etc/accept'].replace(b'/tmp/accepted', b'/var/lib/accepted')
     if not private_run:
         return config
     # Diagnostic control only. The normal boot retains the vendor propagation
@@ -81,7 +84,7 @@ ExecStart=/usr/bin/mount -n --make-private /run
     return config
 
 
-def userspace(roots, private_run=False):
+def userspace(roots, private_run=False, state=False):
     files = {}
     directory = (tarfile.DIRTYPE, '', 0o755)
 
@@ -106,12 +109,15 @@ def userspace(roots, private_run=False):
         if name not in files:
             raise ValueError(f'incomplete Debian package tree: {name}')
     for name in ('', 'etc/dbus-1/system.d', 'dev', 'proc', 'run/systemd', 'sys', 'tmp', 'root',
-                 'var/tmp', 'var/log', 'var/lib/systemd', 'var/cache', 'home', 'boot', 'srv',
+                 'var/tmp', 'var/log', 'var/lib' if state else 'var/lib/systemd', 'var/cache', 'home', 'boot', 'srv',
                  'opt', 'mnt', 'media'):
         files[name] = directory
     for name, target in LINKS.items():
         files[name] = (tarfile.SYMTYPE, target, 0o777)
-    for name, data in configuration(private_run).items():
+    if state:
+        files['etc/systemd/system/local-fs.target.wants/tmp.mount'] = (
+            tarfile.SYMTYPE, '/usr/lib/systemd/system/tmp.mount', 0o777)
+    for name, data in configuration(private_run, state).items():
         files[name] = (tarfile.REGTYPE, data, 0o644)
     for name in list(files):
         for parent in Path(name).parents:
@@ -130,7 +136,7 @@ def userspace(roots, private_run=False):
     return stream.getvalue()
 
 
-def check_default(output, private_run=False):
+def check_default(output, private_run=False, state=False):
     check_teardown(output)
     for failure in ('206/OOM_ADJUST', 'Failed to drain libmount events', 'Mount process finished, but there is no mount'):
         if failure in output:
@@ -139,6 +145,22 @@ def check_default(output, private_run=False):
     print('failed start jobs', sorted(failed), flush=True)
     ordered(output, (r'systemd-initctl\.socket: Changed dead -> listening',
                      r'Job \d+ systemd-initctl\.socket/start finished, result=done'))
+    seed = r'systemd-random-seed\.service: '
+    ordered(output, (seed + r'Main process exited, code=exited, status=0/SUCCESS',
+                     seed + r'Changed start -> exited',
+                     r'Job \d+ systemd-random-seed\.service/start finished, result=done'))
+    if state:
+        ordered(output, (r'tmp\.mount: Changed dead -> mounting',
+                         r'Job \d+ tmp\.mount/start finished, result=done',
+                         r'Job \d+ sysinit\.target/start finished, result=done'))
+        ordered(output, (seed + r'Changed exited -> stop',
+                         seed + r'Control process exited, code=exited, status=0/SUCCESS',
+                         seed + r'Changed stop -> dead',
+                         r'Job \d+ systemd-random-seed\.service/stop finished, result=done',
+                         r'var-lib\.mount: Executing: /usr/bin/umount /var/lib ',
+                         r'Job \d+ var-lib\.mount/stop finished, result=done'))
+        if 'systemd-random-seed.service: Failed' in output:
+            raise ValueError('seed service failed')
     if '243/CREDENTIALS' in output:
         raise ValueError('credential preparation failed')
     if private_run:
@@ -158,7 +180,8 @@ def check_default(output, private_run=False):
         r'Job \d+ systemd-journal-flush\.service/start finished, result=done'))
     if failed - KNOWN_FAILURES:
         raise ValueError(failed - KNOWN_FAILURES)
-    ordered(output, (r'tmp\.mount: Changed dead -> mounted',
+    initial = r'var-lib\.mount' if state else r'tmp\.mount'
+    ordered(output, (initial + r': Changed dead -> mounted',
                      r'Job \d+ run-lock\.mount/start finished, result=done',
                      r'Job \d+ sysinit\.target/start finished, result=done',
                      r'Job \d+ basic\.target/start finished, result=done',
@@ -184,23 +207,45 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--private-run', action='store_true',
                         help='compare credential setup under a private /run inside the Guest')
+    parser.add_argument('--state', action='store_true',
+                        help='persist /var/lib across two boots and mount tmpfs on /tmp')
     parser.add_argument('runner', type=Path)
     parser.add_argument('root', type=Path)
     parser.add_argument('overlay', type=Path)
     parser.add_argument('images', nargs='+', type=Path)
     args = parser.parse_args()
-    archive = userspace((args.root, args.overlay), args.private_run)
+    archive = userspace((args.root, args.overlay), args.private_run, args.state)
+    mount = '/var/lib' if args.state else None
     for image in args.images:
-        ram = bundle(image, archive, ['/' + INIT, '--system', '--log-level=debug'], b'', ENVIRONMENT)
-        verify = bundle(image, archive, ['/bin/dash', '-ec', 'read x </tmp/accepted; test "$x" = active'],
-                        b'', ENVIRONMENT)
+        ram = bundle(image, archive, ['/' + INIT, '--system', '--log-level=debug'], b'', ENVIRONMENT,
+                     store_mount=mount)
         for console in (True, False):
             with tempfile.TemporaryDirectory() as folder:
-                _, stats = launch(args.runner, Path(folder), ram, pid1=True, console=console,
-                                  poweroff=True, manager=True, shutdown=True,
-                                  console_check=lambda out: check_default(out, args.private_run))
-                launch(args.runner, Path(folder), verify)
-                print('private-run verified' if args.private_run else 'default verified', image, console, *stats, flush=True)
+                for cycle in range(2 if args.state else 1):
+                    _, stats = launch(args.runner, Path(folder), ram, pid1=True, console=console,
+                                      poweroff=True, manager=True, shutdown=True,
+                                      console_check=lambda out: check_default(out, args.private_run, args.state))
+                    script = 'read x </tmp/accepted; test "$x" = active'
+                    if args.state:
+                        # Verify after cold reopen. Never emit seed bytes or digests.
+                        script = """cd /var/lib
+read x <accepted
+test "$x" = active
+rm accepted
+file=systemd/random-seed
+test -s "$file"
+test "$(stat -c %a "$file")" = 600
+digest=$(sha256sum "$file")
+"""
+                        if cycle:
+                            script += 'read prior <digest; test "$digest" != "$prior"\n'
+                        else:
+                            script += 'echo "$digest" >digest\n'
+                    verify = bundle(image, archive, ['/bin/dash', '-ec', script], b'', ENVIRONMENT,
+                                    store_mount=mount)
+                    launch(args.runner, Path(folder), verify)
+                    group = 'private-run' if args.private_run else 'default'
+                    print(group, 'verified', image, console, cycle, *stats, flush=True)
 
 
 if __name__ == '__main__':

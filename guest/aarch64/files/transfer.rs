@@ -166,7 +166,12 @@ impl Transfer {
             return Step::Ready(Ok(n as u64));
         }
         if let Some(setting) = setting {
-            if pos != 0 && !matches!(setting, sysctl::Setting::Uts(_)) {
+            if pos != 0
+                && !matches!(
+                    setting,
+                    sysctl::Setting::Uts(_) | sysctl::Setting::Identifier { .. }
+                )
+            {
                 return Step::Ready(Ok(0));
             }
             self.sysctl_reply.get_or_insert_with(|| setting.read(keys));
@@ -201,9 +206,42 @@ impl Transfer {
             Ok(done as u64)
         })
     }
+    // Character devices never advance f_pos. Consume only the prefix
+    // that copied successfully and keep the iovec cursor across a page wait.
+    #[inline(never)]
+    fn random(&mut self, root: &Root) -> Step {
+        while self.buffers.remaining > 0 {
+            let (base, len) = self.buffers.spans()[0];
+            let mut n = len.min(4096 - (base as usize & 4095));
+            if self.write {
+                n = n.min(256);
+            }
+            if let Some(page) = self.buffers.pending(root, n, !self.write) {
+                return Step::Page(page);
+            }
+            let result = if self.write {
+                let mut buf = [0; 256];
+                self.buffers
+                    .copy(true, &mut buf[..n])
+                    .map(|()| memory::entropy::absorb(&buf[..n]))
+            } else {
+                let (count, result) = memory::entropy::take(n, |data| self.buffers.store(data));
+                n = count;
+                result
+            };
+            if let Err(e) = result {
+                return Step::Ready(self.failure(e));
+            }
+            self.done += n as u64;
+        }
+        Step::Ready(Ok(self.done))
+    }
     pub fn drive(&mut self, root: &mut Root, keys: &process::keys::Registry) -> Step {
         if self.buffers.remaining == 0 {
             return Step::Ready(Ok(self.done));
+        }
+        if self.open.random().is_some() {
+            return self.random(root);
         }
         if self.open.control.is_some() {
             return self.control(root, keys);

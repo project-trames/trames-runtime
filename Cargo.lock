@@ -1080,6 +1080,7 @@ name = "trames-kernel"
 version = "1.3.0"
 dependencies = [
  "libc",
+ "sha2",
  "trames-execution",
  "trames-kernel-files",
  "trames-kernel-net",

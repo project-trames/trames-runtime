@@ -184,24 +184,30 @@ impl Root {
             });
             bytes = bytes.get(512 + size.next_multiple_of(512)..)?;
         }
-        // Reserve the null device in the Guest namespace. Archive
+        // Reserve the built-in devices in the Guest namespace. Archive
         // entries must never redirect a shell's implicit background I/O.
         if nodes
             .iter()
             .any(|n| n.name.as_ref() == b"/dev" && n.kind() == DIR)
         {
-            if nodes.len() == MAX {
+            #[cfg(target_arch = "aarch64")]
+            let devices: &[&'static [u8]] = &[b"/dev/null", b"/dev/random", b"/dev/urandom"];
+            #[cfg(not(target_arch = "aarch64"))]
+            let devices: &[&'static [u8]] = &[b"/dev/null"];
+            if nodes.len() + devices.len() > MAX {
                 return None;
             }
-            nodes.try_reserve(1).ok()?;
-            nodes.push(ArchiveNode {
-                name: Cow::Borrowed(b"/dev/null"),
-                data: &[],
-                mode: NULL | 0o666,
-                uid: 0,
-                gid: 0,
-                time: 0,
-            });
+            nodes.try_reserve(devices.len()).ok()?;
+            for &name in devices {
+                nodes.push(ArchiveNode {
+                    name: Cow::Borrowed(name),
+                    data: &[],
+                    mode: NULL | 0o666,
+                    uid: 0,
+                    gid: 0,
+                    time: 0,
+                });
+            }
         }
         // The dynamic ARM profile resolves numeric fdinfo leaves from
         // the active table. Mount its directories before assigning IDs.

@@ -208,6 +208,7 @@ impl Sources {
             Object::Stream(0) if eof => (16, none),
             Object::Stream(0) => (mask & 0x41, none),
             Object::Stream(_) => (mask & 0x104, none),
+            Object::Node(_) if open.random() == Some(random::Device::Random) => (mask & 0x41, none),
             Object::Node(_) if open.pty().is_some() => {
                 let end = open.pty().unwrap();
                 self.track(&end.pair.notify);
@@ -375,6 +376,8 @@ impl Epoll {
         }
         if matches!(open.object, Object::Node(_) | Object::Info(_))
             && open.fifo().is_none()
+            && open.random() != Some(random::Device::Random)
+            && !matches!(open.object,Object::Node(id) if !open.flags.path_only() && files.root.sysctl(id).is_some())
             && !files.is_tty(open)
             && (open.proc_watch().is_none() || open.flags.path_only())
         {

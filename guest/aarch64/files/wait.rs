@@ -100,10 +100,11 @@ impl Files {
                 return Some(fdinfo::Read::new(open, n, a).map(Call::FdInfo));
             }
             if let Object::Node(id) = open.object {
-                if self.root.node(id).kind() == FILE
-                    && (open.control.is_some()
-                        || self.root.writable(id)
-                        || (matches!(n, 63 | 65 | 67) && memory::has_cold()))
+                if open.random().is_some()
+                    || self.root.node(id).kind() == FILE
+                        && (open.control.is_some()
+                            || self.root.writable(id)
+                            || (matches!(n, 63 | 65 | 67) && memory::has_cold()))
                 {
                     return Some(Transfer::new(open, id, n, a).map(Call::Regular));
                 }
@@ -136,7 +137,14 @@ impl Files {
                 {
                     return Some(Err(9));
                 }
-                return Some(Send::new(self, a).map(|file| Call::Sink(file, discard)));
+                let sink = if open.random().is_some() {
+                    Sink::Random(open.clone())
+                } else if discard {
+                    Sink::Null
+                } else {
+                    Sink::Stream
+                };
+                return Some(Send::new(self, a).map(|file| Call::Sink(file, sink)));
             }
             return None;
         }
@@ -287,13 +295,17 @@ impl Files {
                 let step = io.drive(&mut self.root, &self.keys);
                 return self.handoff(call, step);
             }
-            Call::Sink(file, discard) => Progress::Ready(file.progress(&self.root, |bytes| {
-                if *discard {
-                    Ok(bytes.len() as u64)
-                } else {
-                    memory::send(bytes)
-                }
-            })),
+            Call::Sink(file, sink) => {
+                Progress::Ready(file.progress(&self.root, |bytes| match sink {
+                    Sink::Stream => memory::send(bytes),
+                    Sink::Null => Ok(bytes.len() as u64),
+                    Sink::Random(open) => {
+                        memory::entropy::absorb(bytes);
+                        open.modified();
+                        Ok(bytes.len() as u64)
+                    }
+                }))
+            }
             Call::Io(io) if matches!(io.open.object, Object::Stream(_)) => io.stream(&self.root),
             Call::Io(io) if io.open.pty().is_some() => {
                 let open = io.open.clone();
@@ -496,7 +508,7 @@ impl Files {
                 let Object::Node(id) = io.open.object else {
                     unreachable!()
                 };
-                if self.root.ram(id).is_some() {
+                if self.root.ram(id).is_some() || io.open.random().is_some() {
                     return Outcome::Ready(result);
                 }
                 if let Err(e) = self.root.flush(id, flags & 0x100000 == 0) {
@@ -508,6 +520,12 @@ impl Files {
         }
         Outcome::Ready(result)
     }
+}
+
+pub(super) enum Sink {
+    Stream,
+    Null,
+    Random(Rc<Description>),
 }
 
 pub(super) enum Call {
@@ -531,7 +549,7 @@ pub(super) enum Call {
     Path(u32, [u64; 6]),
     Regular(Transfer),
     Copy(copy::Copy),
-    Sink(Send, bool),
+    Sink(Send, Sink),
     Vectors {
         open: Rc<Description>,
         read: bool,

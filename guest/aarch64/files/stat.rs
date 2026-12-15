@@ -111,6 +111,8 @@ fn stat(device: u64, number: u64, links: u32, node: Node<'_>, size: u64) -> [u8;
     bytes[28..32].copy_from_slice(&node.gid.to_le_bytes());
     if node.kind() == NULL {
         let dev: u64 = match node.name {
+            b"/dev/random" => 0x108,
+            b"/dev/urandom" => 0x109,
             b"/dev/tty" => 0x500,
             b"/dev/console" => 0x501,
             b"/dev/ptmx" | b"/dev/pts/ptmx" => 0x502,
