@@ -4,6 +4,35 @@ use crate::{NetError, Result};
 use alloc::{vec, vec::Vec};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 pub mod route;
+pub mod uevent;
+pub fn capped_ack(mut reply: Vec<u8>, cap: bool) -> Vec<u8> {
+    // A single datagram may pack several aligned nlmsghdr records. Compact
+    // each ACK in place; never drop later batch ACKs or dump records.
+    let (mut read, mut write) = (0, 0);
+    while read + 16 <= reply.len() {
+        let length = u32::from_le_bytes(reply[read..read + 4].try_into().unwrap()) as usize;
+        if length < 16 || length > reply.len() - read {
+            return reply;
+        }
+        let capped = length >= 36
+            && u16::from_le_bytes(reply[read + 4..read + 6].try_into().unwrap()) == 2
+            && (cap || reply[read + 16..read + 20] == [0; 4]);
+        let kept = if capped { 36 } else { length };
+        let stored = ((length + 3) & !3).min(reply.len() - read);
+        let kept_stored = if capped { 36 } else { stored };
+        reply.copy_within(read..read + kept_stored, write);
+        if capped {
+            reply[write..write + 4].copy_from_slice(&(kept as u32).to_le_bytes());
+            let flags = u16::from_le_bytes(reply[write + 6..write + 8].try_into().unwrap()) | 0x100;
+            reply[write + 6..write + 8].copy_from_slice(&flags.to_le_bytes());
+        }
+        read += stored;
+        write += kept_stored;
+    }
+    reply.truncate(write);
+    reply
+}
+
 pub fn source(port: u32, groups: u32) -> [u8; 12] {
     let mut bytes = [0; 12];
     bytes[..2].copy_from_slice(&16u16.to_le_bytes());

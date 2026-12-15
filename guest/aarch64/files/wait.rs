@@ -292,7 +292,7 @@ impl Files {
                 return self.handoff(call, step);
             }
             Call::Regular(io) => {
-                let step = io.drive(&mut self.root, &self.keys);
+                let step = io.drive(&mut self.root, &self.keys, &mut self.unix);
                 return self.handoff(call, step);
             }
             Call::Sink(file, sink) => {

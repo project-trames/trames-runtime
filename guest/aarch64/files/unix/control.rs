@@ -35,6 +35,9 @@ impl Socket {
             201 => self.listen(a[1] as u32),
             204 => address::output(a[1], a[2], &self.name.borrow()),
             205 => address::output(a[1], a[2], &self.peer_name()?),
+            208 if self.route.is_some() && a[1] as u32 == 270 => {
+                self.set_netlink(a[2] as u32, a[3], a[4] as u32)
+            }
             208 if a[1] as u32 != 1 => {
                 let ip = self.tcp.as_ref().ok_or(92u32)?;
                 if (a[4] as i32) < 4 {
@@ -87,6 +90,12 @@ impl Socket {
     fn set(&self, key: u32, at: u64, len: u32) -> ResultCode {
         let mut input = [0; 16];
         let count = match key {
+            26 if self.route.is_some() => {
+                if len != 16 {
+                    return Err(22);
+                }
+                16
+            }
             20 | 21 | 66 | 67 => 16,
             13 => 8,
             _ => 4,
@@ -104,10 +113,44 @@ impl Socket {
                 opt.toggles
                     .set((opt.toggles.get() & !bit) | if on { bit } else { 0 });
             }
-            7 | 8 => {
-                let amount = channel::buffer_bytes(key == 8, value).min(CAP);
-                self.with_data(|d, s| d.set_buffer(s, key == 8, amount));
-                if key == 7 {
+            26 | 27 | 44 if self.route.is_some() => {
+                let ep = self.route.as_ref().unwrap();
+                if ep.locked.get() && (key != 44 || !on) {
+                    return Err(1);
+                }
+                match key {
+                    26 => {
+                        let n = value as u16 as usize;
+                        if !(1..=4096).contains(&n) {
+                            return Err(22);
+                        }
+                        let ptr = u64::from_le_bytes(input[8..].try_into().unwrap());
+                        let mut bytes = vec![0; n * 8];
+                        memory::read(ptr, &mut bytes)?;
+                        *ep.filter.borrow_mut() =
+                            Some(net::filter::Program::new(&bytes).map_err(|e| e.0)?)
+                    }
+                    27 => {
+                        ep.filter.borrow_mut().take().ok_or(2u32)?;
+                    }
+                    _ => ep.locked.set(on),
+                }
+            }
+            7 | 8 | 32 | 33 => {
+                if key >= 32
+                    && !process::has_cap(trames_kernel::credentials::capabilities::NET_ADMIN)
+                {
+                    return Err(1);
+                }
+                let receive = matches!(key, 8 | 33);
+                let requested = if key >= 32 {
+                    (value as i32).max(0) as u32
+                } else {
+                    value.min(DEFAULT_BUFFER as u32)
+                };
+                let amount = channel::buffer_bytes(receive, requested);
+                self.with_data(|d, s| d.set_buffer(s, receive, amount));
+                if !receive {
                     opt.send_configured.set(true);
                     self.budget.set_limit_unnotified(amount)
                 }
@@ -118,7 +161,7 @@ impl Socket {
                 opt.passcred.set(on);
                 self.with_data(|d, s| d.set_passcred(s, on && self.tcp.is_none()))
             }
-            18 => self.with_data(|d, s| d.set_low_water(s, value.min(CAP as u32))),
+            18 => self.with_data(|d, s| d.set_low_water(s, value)),
             20 | 21 | 66 | 67 => opt.timeouts[usize::from(matches!(key, 20 | 66))]
                 .set(net::parse_timeout(input).map_err(|e| e.0)?),
             29 | 35 | 63 | 64 => {
@@ -143,6 +186,25 @@ impl Socket {
             memory::store(len, &(n as u32).to_le_bytes())?;
             Ok(0)
         };
+        if let Some(ep) = &self.route {
+            if level == 270 {
+                return ep.get(key, at, len, max as usize);
+            }
+            if level == 1 && key == 26 {
+                let filter = ep.filter.borrow();
+                let count = filter.as_ref().map_or(0, |f| f.instructions());
+                if max != 0 {
+                    if (max as usize) < count {
+                        return Err(22);
+                    }
+                    if let Some(f) = filter.as_ref() {
+                        memory::store(at, &f.encode())?
+                    }
+                }
+                memory::store(len, &(count as u32).to_le_bytes())?;
+                return Ok(0);
+            }
+        }
         if level != 1 {
             let v = self.tcp.as_ref().ok_or(92u32)?.option(level, key, None)?;
             return output(&v.to_le_bytes());
@@ -150,7 +212,7 @@ impl Socket {
         let opt = &self.options;
         let v = match key {
             2 | 6 | 9 | 15 => u32::from(opt.enabled(key)),
-            3 => self.route.unwrap_or(self.kind),
+            3 => self.route.as_ref().map_or(self.kind, |ep| ep.kind),
             4 if self.tcp.is_some() && self.link.borrow().peer.is_none() => {
                 self.tcp.as_ref().unwrap().take_error()
             }
@@ -183,7 +245,8 @@ impl Socket {
             29 | 35 | 63 | 64 => u32::from(opt.stamp.get() == key),
             30 => self.listener.borrow().is_some().into(),
             38 if self.tcp.is_some() => 6,
-            38 => 0,
+            38 => self.route.as_ref().map_or(0, |ep| ep.protocol),
+            44 if self.route.is_some() => self.route.as_ref().unwrap().locked.get().into(),
             39 if self.tcp.is_some() => self.tcp.as_ref().unwrap().family,
             39 => {
                 if self.route.is_some() {

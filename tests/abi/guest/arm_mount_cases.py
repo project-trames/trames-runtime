@@ -8,12 +8,12 @@ import tempfile
 from arm_debian import LD, LIB, bundle, run, userspace
 
 
-def native(args, k, cases, directories):
+def native(args, k, cases, directories, private_net=False):
     with tempfile.TemporaryDirectory() as tmp:
         for name in directories:
             (Path(tmp) / name).mkdir()
         lib = args.root.resolve() / LIB
-        command = ['unshare', '--mount', '--propagation', 'private', '--fork',
+        command = ['unshare', *(['--net'] if private_net else []), '--mount', '--propagation', 'private', '--fork',
                    str(lib / LD), '--inhibit-cache', '--library-path', str(lib),
                    str(args.probe.resolve()), k]
         completed = subprocess.run(command, cwd=tmp, capture_output=True, timeout=8)
@@ -22,7 +22,7 @@ def native(args, k, cases, directories):
         print('native', cases[k], flush=True)
 
 
-def mount_cases(description, cases, reference, directories):
+def mount_cases(description, cases, reference, directories, *, private_net=False):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument('--native', action='store_true')
     parser.add_argument('runner', type=Path)
@@ -32,7 +32,7 @@ def mount_cases(description, cases, reference, directories):
     args = parser.parse_args()
     if args.native:
         for k in reference:
-            native(args, k, cases, directories)
+            native(args, k, cases, directories, private_net)
     if not args.images:
         if not args.native:
             parser.error('provide at least one image or --native')

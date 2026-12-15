@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! AF_UNIX, loopback TCP and NETLINK_ROUTE in the single-vCPU launch namespace. Pending connections own
+//! AF_UNIX, loopback TCP and Netlink in the single-vCPU launch namespace. Pending connections own
 //! their server endpoint. Names, peers and readiness waits never own an OFD.
 use super::{event::Notify, *};
 use crate::schedule::TaskMask;
@@ -23,17 +23,33 @@ pub(super) mod tcp;
 pub(super) use address::Binding;
 use message::Message;
 
-const CAP: usize = 8192;
-// Shared by local streams, IPC pairs, pending accepts and forwarded clients.
-// Reservations are charged on creation, without preallocating channel buffers.
-const SOCKETS: usize = 256;
-// Bound the number of pending rights bundles independently of bytes.
+// Linux socket buffer defaults are byte budgets, with lazy allocation.
+const DEFAULT_BUFFER: usize = 212992;
+// Count descriptors in transit by real uid, including references held
+// by blocked sends. Cloning a bundle for PEEK never charges twice.
 struct Bundle {
     fds: Vec<Rc<Description>>,
-    _ticket: net::Reservation<128>,
+    flight: Rc<Cell<usize>>,
+}
+impl Drop for Bundle {
+    fn drop(&mut self) {
+        self.flight.set(self.flight.get() - self.fds.len())
+    }
 }
 type Rights = Rc<Bundle>;
-type Data = Channel<Rights, DatagramCharge<Wake>>;
+enum Origin {
+    Local(DatagramCharge<Wake>),
+    Netlink([u8; 12]),
+}
+impl AsRef<[u8]> for Origin {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Local(x) => x.as_ref(),
+            Self::Netlink(x) => x,
+        }
+    }
+}
+type Data = Channel<Rights, Origin>;
 struct Wake(Rc<Notify>);
 impl SenderWake for Wake {
     fn publish(&self) {
@@ -45,8 +61,8 @@ pub(super) struct Namespace {
     next: u64,
     auto: u32,
     tcp: tcp::Ports,
-    quota: Arc<net::Quota<SOCKETS>>,
-    bundles: Arc<net::Quota<128>>,
+    flights: RefCell<alloc::collections::BTreeMap<u32, Weak<Cell<usize>>>>,
+    pub(super) sequence: u64,
     names: Vec<Weak<Socket>>,
     ports: Vec<Weak<Socket>>,
 }
@@ -79,11 +95,10 @@ struct Link {
     addressed: bool,
 }
 pub(super) struct Socket {
-    _reservation: net::Reservation<SOCKETS>,
     id: u64,
     kind: u32,
-    // Both Linux NETLINK_ROUTE socket types use the datagram transport.
-    route: Option<u32>,
+    // Both Linux Netlink socket types use the datagram transport.
+    route: Option<alloc::boxed::Box<route::Endpoint>>,
     tcp: Option<tcp::Endpoint>,
     pub(super) attributes: metadata::Local,
     name: Rc<RefCell<Vec<u8>>>,
@@ -112,22 +127,23 @@ fn flags(raw: u32) -> Result<u32, u32> {
     Ok(raw | 2)
 }
 impl Namespace {
-    fn allocate(&mut self, kind: u32, family: u32) -> Result<Rc<Socket>, u32> {
-        let route = (family == 16).then_some(kind);
+    fn allocate(&mut self, kind: u32, family: u32, protocol: u32) -> Result<Rc<Socket>, u32> {
+        if crate::arena::metadata_room() < 8192 {
+            return Err(12);
+        }
+        let route =
+            (family == 16).then(|| alloc::boxed::Box::new(route::Endpoint::new(kind, protocol)));
         let tcp = matches!(family, 2 | 10).then(|| tcp::Endpoint::new(family));
         let kind = if route.is_some() { 2 } else { kind };
-        let ticket = self.quota.reserve().map_err(|e| e.0)?;
         self.next += 1;
         let notify = Rc::new(Notify::default());
-        let mut channel = Data::new(kind, false, CAP);
+        let mut channel = Data::new(kind, false, DEFAULT_BUFFER);
         if kind == 2 && route.is_none() {
             channel.set_datagram_backlog(sysctl::datagram_backlog());
         }
-        Ok(Rc::new(Socket {
-            _reservation: ticket,
+        let socket = Rc::new(Socket {
             id: self.next,
             kind,
-            route,
             tcp,
             attributes: metadata::Local::new(0o140777),
             name: Rc::new(RefCell::new(if route.is_some() {
@@ -148,16 +164,23 @@ impl Namespace {
                 addressed: kind == 2 && route.is_none(),
             }),
             space_epoch: Cell::new(0),
-            budget: Arc::new(DatagramBudget::new(CAP, Wake(notify.clone()))),
+            route,
+            budget: Arc::new(DatagramBudget::new(DEFAULT_BUFFER, Wake(notify.clone()))),
             notify,
             options: Default::default(),
             incoming: Default::default(),
-        }))
+        });
+        if family == 16 {
+            self.ports.retain(|w| w.strong_count() != 0);
+            self.ports.try_reserve(1).map_err(|_| 12u32)?;
+            self.ports.push(Rc::downgrade(&socket));
+        }
+        Ok(socket)
     }
 }
 impl Socket {
     fn pair(a: &Rc<Self>, b: &Rc<Self>, server: [u32; 3]) {
-        let data = Rc::new(RefCell::new(Data::new(a.kind, true, CAP)));
+        let data = Rc::new(RefCell::new(Data::new(a.kind, true, DEFAULT_BUFFER)));
         for (side, (socket, remote, ids)) in
             [(a, b, server), (b, a, identity())].into_iter().enumerate()
         {
@@ -181,8 +204,8 @@ impl Socket {
         self.link.borrow().peer.as_ref()?.socket.upgrade()
     }
     fn peer_name(&self) -> Result<Vec<u8>, u32> {
-        if self.route.is_some() {
-            return Ok(net::netlink::KERNEL_ADDRESS.to_vec());
+        if let Some(ep) = &self.route {
+            return Ok(ep.peer_address());
         }
         Ok(self
             .link
@@ -313,7 +336,7 @@ impl Files {
             if !matches!(kind, 2 | 3) {
                 return Err(94);
             }
-            if a[2] as u32 != 0 {
+            if !matches!(a[2] as u32, 0 | 15) {
                 return Err(93);
             }
             if n == 199 {
@@ -326,14 +349,14 @@ impl Files {
             return Err(93);
         }
         crate::files::sysctl::admit(if n == 198 { 1 } else { 2 })?;
-        let first = self.unix.allocate(kind, family)?;
+        let first = self.unix.allocate(kind, family, a[2] as u32)?;
         if n == 198 {
             let fd = self.table.available(0, process::nofile()).ok_or(24u32)?;
             self.table
                 .insert(fd, Slot::new(Object::Socket(first), status));
             return Ok(fd.into());
         }
-        let second = self.unix.allocate(kind, 1)?;
+        let second = self.unix.allocate(kind, 1, 0)?;
         let ticket = self.table.reserve::<2>(process::nofile())?;
         let [r, w] = ticket.numbers();
         if let Err(e) = memory::store(a[3], &(u64::from(r) | (u64::from(w) << 32)).to_le_bytes()) {

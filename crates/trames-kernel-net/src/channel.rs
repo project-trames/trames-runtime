@@ -135,6 +135,13 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
     pub fn epochs(&self) -> [[u64; 2]; 2] {
         self.epochs
     }
+    fn record_budget(&self, side: usize) -> usize {
+        // Keep Linux's minimum send budget for metadata even in a
+        // transport that chooses a smaller payload window.
+        self.send_limit[side]
+            .max(buffer_bytes(false, 0))
+            .div_ceil(core::mem::size_of::<Packet<R, C>>())
+    }
     pub fn outgoing_bytes(&self, side: usize) -> usize {
         self.used[1 - side]
     }
@@ -148,6 +155,17 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
     /// Publish a netlink kernel response atomically. An overfull queue must never
     /// expose a multipart dump without its terminating datagram.
     pub fn kernel_reply(&mut self, side: usize, replies: Vec<Vec<u8>>) -> Result<()> {
+        self.netlink_datagrams(side, replies, [0; 3], || None)
+    }
+    /// Account the per-record allocation too. Small datagrams must
+    /// not allow an unbounded queue independently of SO_RCVBUF.
+    pub fn netlink_datagrams(
+        &mut self,
+        side: usize,
+        replies: Vec<Vec<u8>>,
+        sender: [u32; 3],
+        source: impl Fn() -> Option<C>,
+    ) -> Result<()> {
         if self.kind != 2 {
             return Err(NetError(95));
         }
@@ -156,7 +174,13 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
             .iter()
             .try_fold(self.used[side], |n, v| n.checked_add(v.len()))
             .ok_or(NetError(105))?;
-        if total > self.receive_limit[side] || replies.len() > 128usize.saturating_sub(queue.len())
+        let overhead =
+            (queue.len() + replies.len()).saturating_mul(core::mem::size_of::<Packet<R, C>>());
+        // A single datagram can always enter an empty receive queue.
+        // Otherwise an oversized unicast could sleep without a reader
+        // ever having a packet to dequeue.
+        if !(queue.is_empty() && replies.len() == 1)
+            && total.saturating_add(overhead) > self.receive_limit[side]
         {
             return Err(NetError(105));
         }
@@ -166,9 +190,9 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
             queue.push_back(Packet {
                 data,
                 rights: None,
-                credentials: Some([0; 3]),
+                credentials: Some(sender),
                 timestamp: None,
-                source: None,
+                source: source(),
             });
             self.epochs[side][0] = self.epochs[side][0].wrapping_add(1);
         }
@@ -351,6 +375,7 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
         };
 
         let timestamp = (self.timestamp[peer] != 0).then(clock);
+        let budget = self.record_budget(side);
         let queue = &mut self.queues[peer];
         if self.kind != 1 && length > self.send_limit[side].saturating_sub(32) {
             return Err(NetError(90));
@@ -358,10 +383,12 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
         // AF_UNIX flow control uses the sender's SO_SNDBUF. SO_RCVBUF is
         // observable but does not constrain the peer's write budget.
         let room = self.send_limit[side].saturating_sub(self.used[peer]);
+        // The connected sender pays for queue entries even for empty
+        // datagrams. Addressed sends use a separate per-sender charge.
         let slots = if ADDRESSED {
-            (self.datagram_backlog as usize).saturating_add(1).max(128)
+            (self.datagram_backlog as usize).saturating_add(1)
         } else {
-            128
+            budget
         };
         if (WHOLE && room < length)
             || (self.kind != 1 && (room < length || queue.len() >= slots))
@@ -378,7 +405,7 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
         if !merge && queue.len() >= slots {
             return Err(NetError(11));
         }
-        if ADDRESSED && !merge {
+        if !merge {
             queue.try_reserve(1).map_err(|_| NetError(12))?;
         }
         let bytes = supply(count)?;
@@ -636,7 +663,7 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
             used <= limit / 4
         } else {
             room != 0
-                && (send_queue.len() < 128
+                && (send_queue.len() < self.record_budget(side)
                     || self.kind == 1 && send_queue.back().is_some_and(|p| p.rights.is_none()))
         };
         let ready = (if !queue.is_empty() || eof {

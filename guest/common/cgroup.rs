@@ -483,6 +483,7 @@ impl Root {
             parts(id).1 != 0
         } else {
             self.sysctl(id).is_some()
+                || self.uevent_file(id).is_some()
                 || self
                     .proc_target(id, 0)
                     .is_some_and(|(_, leaf)| !leaf.is_empty())

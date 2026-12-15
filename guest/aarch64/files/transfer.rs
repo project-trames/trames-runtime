@@ -111,7 +111,12 @@ impl Transfer {
         self.done += count as u64;
     }
     #[inline(never)]
-    fn control(&mut self, root: &mut Root, keys: &process::keys::Registry) -> Step {
+    fn control(
+        &mut self,
+        root: &mut Root,
+        keys: &process::keys::Registry,
+        unix: &mut unix::Namespace,
+    ) -> Step {
         let open = self.open.clone();
         let control = open.control.as_ref().unwrap();
         if let Err(e) = root.group_check(self.id, control.inode) {
@@ -120,6 +125,7 @@ impl Transfer {
         let slot = crate::schedule::slot();
         let pos = self.start();
         let setting = root.sysctl(self.id);
+        let event = root.uevent_file(self.id);
         if self.write {
             let oom = root.oom_target(self.id, control.owner);
             if let Some(setting) = setting {
@@ -157,7 +163,15 @@ impl Transfer {
                     }
                 }
             }
-            let result = if let Some(setting) = setting {
+            let result = if let Some(device) = event {
+                if !device {
+                    return Step::Ready(Err(13));
+                }
+                if root.read_only(self.id) {
+                    return Step::Ready(Err(30));
+                }
+                unix.emit_cpu(&buf[..n]).map(|_| n)
+            } else if let Some(setting) = setting {
                 setting.write(keys, &buf[..n], pos)
             } else if let Some(pid) = oom {
                 root.oom_write(pid, &buf[..n])
@@ -181,6 +195,14 @@ impl Transfer {
                 return Step::Ready(Ok(0));
             }
             self.sysctl_reply.get_or_insert_with(|| setting.read(keys));
+        } else if let Some(device) = event {
+            if pos == 0 || control.image.borrow().is_empty() {
+                *control.image.borrow_mut() = if device {
+                    alloc::vec::Vec::new()
+                } else {
+                    alloc::format!("{}\n", unix.sequence).into_bytes()
+                };
+            }
         } else if pos == 0 || control.image.borrow().is_empty() || root.oom_file(self.id) {
             match root.control_read(
                 self.id,
@@ -243,7 +265,12 @@ impl Transfer {
         }
         Step::Ready(Ok(self.done))
     }
-    pub fn drive(&mut self, root: &mut Root, keys: &process::keys::Registry) -> Step {
+    pub fn drive(
+        &mut self,
+        root: &mut Root,
+        keys: &process::keys::Registry,
+        unix: &mut unix::Namespace,
+    ) -> Step {
         if self.buffers.remaining == 0 {
             return Step::Ready(Ok(self.done));
         }
@@ -251,7 +278,7 @@ impl Transfer {
             return self.random(root);
         }
         if self.open.control.is_some() {
-            return self.control(root, keys);
+            return self.control(root, keys, unix);
         }
         if self.write {
             if root.pending() && root.ram(self.id).is_none() {

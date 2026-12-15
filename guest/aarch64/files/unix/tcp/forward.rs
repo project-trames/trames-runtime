@@ -89,7 +89,7 @@ impl Lane {
         if !listener.room() || ports.in_use(dest, source) {
             return Err(111);
         }
-        let client = files.unix.allocate(1, 2)?;
+        let client = files.unix.allocate(1, 2, 6)?;
         client.local(source);
         listener.establish(files, &client, dest)?;
         // Batch a full ring per send unless the listener selected SO_SNDBUF.

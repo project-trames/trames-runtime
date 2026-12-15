@@ -429,12 +429,25 @@ impl Probe {
                 self.output(b, 8)?;
             }
             199 => self.output(d, 8)?,
-            200 | 203 => self.input(b, c.min(110))?,
+            200 | 203 => self.input(b, c.min(128))?,
             202 | 204 | 205 | 242 => {
                 self.input(c, 4)?;
                 self.output(b, 110)?;
             }
+            208 if b == 1 && c == 26 && e == 16 => {
+                let [count, ptr] = self.words::<2>(d)?;
+                let count = count & 0xffff;
+                if count <= 4096 {
+                    self.input(ptr, count * 8)?
+                }
+            }
             208 => self.input(d, e.min(16))?,
+            209 if b == 1 && c == 26 => {
+                self.input(e, 4)?;
+                let mut count = [0; 4];
+                read(e, &mut count).map_err(|_| Stop::Invalid)?;
+                self.output(d, u64::from(u32::from_le_bytes(count).min(4096)) * 8)?;
+            }
             209 => {
                 self.input(e, 4)?;
                 self.output(d, 16)?;

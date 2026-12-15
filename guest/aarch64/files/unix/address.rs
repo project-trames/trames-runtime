@@ -5,7 +5,7 @@
 use super::*;
 
 pub(super) fn input(at: u64, len: u32) -> Result<Vec<u8>, u32> {
-    if !(2..=110).contains(&len) {
+    if !(2..=128).contains(&len) {
         return Err(22);
     }
     let mut bytes = vec![0; len as usize];
@@ -158,7 +158,7 @@ impl Socket {
             backlog: 0,
             identity: identity(),
         });
-        l.backlog = backlog.min(128) as usize;
+        l.backlog = backlog.min(4096) as usize;
         self.notify.wake();
         Ok(0)
     }
@@ -199,7 +199,7 @@ impl Socket {
             *wait = Some(remote.notify.clone());
             return Err(11);
         }
-        let accepted = files.unix.allocate(self.kind, 1)?;
+        let accepted = files.unix.allocate(self.kind, 1, 0)?;
         *accepted.name.borrow_mut() = remote.name.borrow().clone();
         accepted.inherit(&remote);
         Self::pair(self, &accepted, l.identity);

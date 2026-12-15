@@ -632,6 +632,9 @@ static int socket_race(void) {
 }
 static int socket_partial(void) {
     cold_socket(1);
+    // Request a one-block send window independently of the default.
+    int requested=block/2;
+    check(!six(208,pair[0],1,7,&requested,sizeof requested,0));
     check(!call(25,pair[0],4,0) && !call(25,pair[1],4,0));
     struct vector tx[]={{data,block},{p,1}};
     struct mmsg a={.h={.vec=tx,.count=2}};
@@ -647,6 +650,9 @@ static int socket_partial(void) {
 }
 static int socket_room(void) {
     cold_socket(1);
+    // Request a one-block send window independently of the default.
+    int requested=block/2;
+    check(!six(208,pair[0],1,7,&requested,sizeof requested,0));
     check(four(206,pair[0],p,4*mib,0)==block);
     check(write(pair[0],p+mib,mib)==-11);
     check(read(pair[1],data,block)==block && data[0]=='A');

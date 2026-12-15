@@ -150,6 +150,13 @@ def check_default(output, private_run=False, state=False):
                      seed + r'Changed start -> exited',
                      r'Job \d+ systemd-random-seed\.service/start finished, result=done'))
     if state:
+        login = r'systemd-logind\.service: '
+        ordered(output, (login + r'Changed start -> running',
+                         r'Job \d+ systemd-logind\.service/start finished, result=done',
+                         login + r'Main process exited, code=exited, status=0/SUCCESS',
+                         r'Job \d+ systemd-logind\.service/stop finished, result=done'))
+        if 'systemd-logind.service' in failed:
+            raise ValueError('logind failed with writable state')
         ordered(output, (r'tmp\.mount: Changed dead -> mounting',
                          r'Job \d+ tmp\.mount/start finished, result=done',
                          r'Job \d+ sysinit\.target/start finished, result=done'))

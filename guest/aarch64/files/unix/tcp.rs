@@ -206,7 +206,7 @@ impl Socket {
         }
         ports.sockets.retain(|w| w.strong_count() != 0);
         let ephemeral = addr.port() == 0;
-        for _ in 0..=SOCKETS {
+        for _ in 32768..=60999 {
             if ephemeral {
                 ports.cursor = if (32768..60999).contains(&ports.cursor) {
                     ports.cursor + 1
@@ -262,7 +262,7 @@ impl Socket {
         client: &Rc<Socket>,
         dest: SocketAddr,
     ) -> Result<(), u32> {
-        let server = files.unix.allocate(1, self.ip().family)?;
+        let server = files.unix.allocate(1, self.ip().family, 6)?;
         server.inherit(self);
         server.ip().only.set(self.ip().only.get());
         server.ip().settings.set(self.ip().settings.get());

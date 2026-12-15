@@ -170,9 +170,7 @@ impl View<'_> {
             }
             let mut push = |v: Vec<u8>| {
                 room = room.checked_sub(v.len()).ok_or(NetError(105))?;
-                if replies.len() >= 128 {
-                    return Err(NetError(105));
-                }
+                replies.try_reserve(1).map_err(|_| NetError(12))?;
                 replies.push(v);
                 Ok(())
             };

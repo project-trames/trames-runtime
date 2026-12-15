@@ -62,6 +62,8 @@ const SYS: &[Node] = &[
     dir(b"/sys/fs"),
     dir(b"/sys/fs/cgroup"),
     dir(b"/sys/kernel"),
+    entry(b"/sys/kernel/uevent_seqnum", FILE | 0o444, b""),
+    entry(b"/sys/devices/system/cpu/cpu0/uevent", FILE | 0o644, b""),
 ];
 const DEV: &[Node] = &[
     entry(b"/dev", DIR | 0o755, b""),
@@ -487,6 +489,17 @@ impl Root {
         }
         let name = self.node(id).name;
         (name == b"/proc/sys" || name.starts_with(b"/proc/sys/")).then_some(name)
+    }
+    // Resolve by mounted tree and original node, including bind views.
+    pub fn uevent_file(&self, id: usize) -> Option<bool> {
+        if self.mounted(id)?.tree.magic != 0x62656572 {
+            return None;
+        }
+        match self.node(id).name {
+            b"/sys/devices/system/cpu/cpu0/uevent" => Some(true),
+            b"/sys/kernel/uevent_seqnum" => Some(false),
+            _ => None,
+        }
     }
     pub fn cover(&self, id: usize) -> usize {
         self.3.cross(id)

@@ -6,6 +6,7 @@ use crate::files::{vectors::Buffers, wait::Send};
 use net::{NetError, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, MSG_WAITALL};
 
 struct Header {
+    pktinfo: bool,
     at: u64,
     iov: u64,
     count: u64,
@@ -28,6 +29,7 @@ impl Header {
             return Err(90);
         }
         Ok(Self {
+            pktinfo: false,
             at,
             iov: word(16),
             count: word(24),
@@ -71,10 +73,28 @@ impl Header {
         for fd in fds {
             rights.push(files.slot(fd)?.open.clone())
         }
+        let mut flights = files.unix.flights.borrow_mut();
+        let uid = process::ids()[0];
+        let flight = flights
+            .get(&uid)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                flights.retain(|_, weak| weak.strong_count() != 0);
+                let count = Rc::new(Cell::new(0));
+                flights.insert(uid, Rc::downgrade(&count));
+                count
+            });
+        if flight.get() > process::nofile() as usize
+            && !process::sys_admin()
+            && !process::has_cap(trames_kernel::credentials::capabilities::SYS_RESOURCE)
+        {
+            return Err(109);
+        }
+        flight.set(flight.get() + rights.len());
         Ok((
             Some(Rc::new(Bundle {
                 fds: rights,
-                _ticket: files.unix.bundles.reserve().map_err(|_| 109u32)?,
+                flight,
             })),
             explicit,
         ))
@@ -87,6 +107,17 @@ impl Header {
     ) -> (alloc::borrow::Cow<'a, [u8]>, bool) {
         let cred = (msg.options[0] != 0 && msg.has_sender)
             .then(|| msg.credentials.unwrap_or([0, 65534, 65534]));
+        if self.pktinfo {
+            let mask = net::netlink::decode(&msg.source).map_or(0, |(_, mask)| mask);
+            let group = if mask == 0 {
+                0
+            } else {
+                mask.trailing_zeros() + 1
+            };
+            let cap = scratch.len().min(self.capacity as usize);
+            let (n, lost) = net::netlink_control(&mut scratch[..cap], Some(group), cred);
+            return (alloc::borrow::Cow::Borrowed(&scratch[..n]), lost);
+        }
         let stamp = msg.timestamp.filter(|_| msg.options[1] != 0).map(|mut ts| {
             if matches!(msg.options[1], 29 | 63) {
                 ts[1] /= 1000;
@@ -211,7 +242,7 @@ impl Import {
                 return batch::Batch::new(socket, n, a).map(Operation::Batch);
             }
             65 | 66 if a[2] <= 1024 => pages.range(files, a[1], a[2] as usize * 16, false)?,
-            206 if a[4] != 0 && (2..=110).contains(&(a[5] as u32)) => {
+            206 if a[4] != 0 && (2..=128).contains(&(a[5] as u32)) => {
                 pages.range(files, a[4], a[5] as u32 as usize, false)?
             }
             _ => {}
@@ -239,7 +270,7 @@ impl Import {
         }
         let (rights, explicit) = if n == 211 {
             if self.addr.is_none() && h.name != 0 && h.size != 0 {
-                if (2..=110).contains(&h.size) {
+                if (2..=128).contains(&h.size) {
                     pages.range(files, h.name, h.size as usize, false)?;
                 }
                 self.addr = Some(address::input(h.name, h.size)?);
@@ -300,7 +331,7 @@ impl Message {
     fn from_buffers(socket: &Socket, n: u32, flags: u32, buffers: Buffers) -> Result<Self, u32> {
         let read = matches!(n, 63 | 65 | 207 | 212);
         if read {
-            channel::check_receive(socket.kind, buffers.remaining.min(CAP), flags, CAP)
+            channel::check_receive(socket.kind, buffers.remaining, flags, usize::MAX)
                 .map_err(|e| e.0)?;
         } else {
             channel::check_send_flags(flags).map_err(|e| e.0)?;
@@ -329,6 +360,9 @@ impl Message {
         pages: &mut Pages,
     ) -> ResultCode {
         if self.read {
+            if let Some(header) = &mut self.header {
+                header.pktinfo = socket.route.as_ref().is_some_and(|ep| ep.enabled(3))
+            }
             return self.receive(files, socket, immediate, pages);
         }
         if let Some(ip) = &socket.tcp {
@@ -355,10 +389,15 @@ impl Message {
             {
                 return Err(90);
             }
+            if n > crate::arena::metadata_room().saturating_sub(8192) / 2 {
+                return Err(105);
+            }
             pages.require(self.buffers.pending(&files.root, n, false))?;
-            let mut bytes = vec![0; n];
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(n).map_err(|_| 105u32)?;
+            bytes.resize(n, 0);
             self.buffers.peek(&mut bytes)?;
-            return socket.route_request(files, self.addr.as_deref(), &bytes);
+            return socket.route_request(files, self.addr.as_deref(), bytes, wait, credentials());
         }
         if self.addr.is_some() && socket.kind != 2 {
             return Err(106);
@@ -407,9 +446,6 @@ impl Message {
                 dest.send(bytes.len(), None, false, |n| Ok(&bytes[..n]))
             });
         }
-        if socket.kind != 1 && self.buffers.remaining > CAP {
-            return Err(90);
-        }
         let mut staged = Vec::new();
         loop {
             let buffers = &mut self.buffers;
@@ -424,6 +460,10 @@ impl Message {
                     pages
                         .require(buffers.pending(root, n, false))
                         .map_err(NetError)?;
+                    if n > crate::arena::metadata_room().saturating_sub(8192) / 2 {
+                        return Err(NetError(105));
+                    }
+                    bytes.try_reserve_exact(n).map_err(|_| NetError(105))?;
                     bytes.resize(n, 0);
                     buffers.peek(bytes).map_err(NetError)?;
                     Ok(bytes.as_slice())
@@ -453,16 +493,22 @@ impl Message {
             }
             return Err(if stream { 22 } else { 107 });
         }
+        if socket.route.is_some() {
+            let error = socket.with_data(|d, s| d.take_error(s));
+            if error != 0 {
+                return Err(error);
+            }
+        }
         let flags = self.flags | if immediate { MSG_DONTWAIT } else { 0 };
         // Drain at most one sender budget per attempt. WAITALL cannot
         // wait for more bytes than the peer is allowed to queue.
         let cap = if stream {
             socket.with_data(|d, s| d.buffer_size(1 - s, false).max(d.readable_bytes(s)))
         } else {
-            CAP
+            socket.with_data(|d, s| d.readable_bytes(s))
         };
         let count = self.buffers.remaining.min(cap);
-        let addressed = socket.link.borrow().addressed;
+        let addressed = socket.link.borrow().addressed || socket.route.is_some();
         let peer = if addressed || socket.tcp.is_some() {
             Vec::new()
         } else {
@@ -532,11 +578,11 @@ impl Message {
             msg.data.len()
         };
         let name = if addressed {
-            core::mem::take(&mut msg.source)
+            msg.source.as_slice()
         } else {
-            peer
+            peer.as_slice()
         };
-        let name = if name.len() == 2 { &[][..] } else { &name };
+        let name = if name.len() == 2 { &[][..] } else { name };
         if let Some((at, len)) = self.output {
             address::output(at, len, name)?;
         }
@@ -597,7 +643,7 @@ impl Destination<'_> {
                     Some(credentials()),
                     explicit,
                     clock,
-                    |n| source.charge::<Rights>(n),
+                    |n| source.charge::<Rights>(n).map(Origin::Local),
                     supply,
                 )
             })

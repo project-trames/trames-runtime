@@ -407,6 +407,7 @@ impl Files {
             && !matches!(node.kind(), NULL | LINK | FIFO)
             && !self.root.writable(id)
             && !self.root.domain(id)
+            && self.root.uevent_file(id) != Some(true)
             && self.root.oom_target(id, 0).is_none()
             && !self.root.writable_dir(id)
         {
@@ -436,6 +437,7 @@ impl Files {
             )))
         }
         let mounted_control = self.root.store_view(id)
+            || self.root.uevent_file(id).is_some()
             || self.root.domain(id)
             || self.root.proc_numeric(id) && self.root.mounted(id).is_some()
             || self.root.mounted(id).is_some()
@@ -562,7 +564,12 @@ impl Files {
                 }
                 let setting = self.root.sysctl(id);
                 let writing = flags & (3 | O_TRUNC) != 0;
+                let event = self.root.uevent_file(id);
+                if writing && event == Some(false) {
+                    return Err(13);
+                }
                 generated = self.root.domain(id)
+                    || event.is_some()
                     || setting.is_some()
                     || writing && self.root.oom_target(id, 0).is_some();
                 if writing {

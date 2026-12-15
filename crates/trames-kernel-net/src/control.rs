@@ -169,6 +169,26 @@ impl ControlOutput<'_> {
     }
 }
 
+/// Linux emits packet information before the optional sender credentials.
+pub fn netlink_control(
+    output: &mut [u8],
+    group: Option<u32>,
+    credentials: Option<[u32; 3]>,
+) -> (usize, bool) {
+    let mut out = ControlOutput {
+        output,
+        used: 0,
+        truncated: false,
+    };
+    if let Some(g) = group {
+        out.push(270, 3, &g.to_le_bytes());
+    }
+    if let Some(ids) = credentials {
+        out.credentials(ids);
+    }
+    (out.used, out.truncated)
+}
+
 /// Credential and timestamp records plus up to eight descriptors fit in
 /// caller storage. Larger sets use exactly the bytes to be copied.
 pub const LOCAL_CONTROL_INLINE: usize = 32 + 32 + 16 + 8 * 4;
