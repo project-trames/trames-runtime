@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise Firefox, code-server and the integrated shell in a single ARM Guest."""
 import argparse
+import contextlib
 import io
+import os
 from pathlib import Path
 import secrets
 import subprocess
@@ -81,6 +83,12 @@ def check(args, image, ram, length, folder):
     node = argv[0]
     boot([node, '-e', SETUP], env)
     run(args.runner, ram, None, b'', 0x4d350000, (disk, str(CAPACITY)), expected_missing=(425,))
+    # Linux DONTNEED can leave dirty pages behind. Finish writing only
+    # this temporary archive before starting the timed browser launch.
+    reclaim = hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED')
+    if reclaim:
+        with ram.open('r+b') as stream:
+            os.fsync(stream.fileno())
     boot(['/usr/bin/init', '/bin/dash', '-c', START, 'init', *argv], dict(env, PASSWORD=password))
     start = time.monotonic()
 
@@ -89,6 +97,12 @@ def check(args, image, ram, length, folder):
                   Marionette(address[1], start + 76))
         with client.socket:
             session = client.command('WebDriver:NewSession', {})['capabilities']
+            # A live browser proves that the runner has closed boot.ram
+            # and is using its own snapshot. Let Linux reclaim the extra
+            # copy until the cold boot. Some filesystems ignore advice.
+            if reclaim:
+                with ram.open('rb') as stream, contextlib.suppress(OSError):
+                    os.posix_fadvise(stream.fileno(), RAM, 0, os.POSIX_FADV_DONTNEED)
             if (session['browserName'], session['platformName']) != ('firefox', 'linux'):
                 raise ValueError('unexpected browser')
             print('session', session['browserVersion'], time.monotonic() - start, flush=True)

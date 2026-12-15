@@ -927,20 +927,17 @@ impl Files {
             61 => self.directory(fd, a[1], a[2] as u32),
             78 => self.readlink(fd, a),
             79 | 80 | 291 => self.stat_at(n, a),
-            223 => {
-                // The archive is already resident and has no readahead
-                // or evictable page cache. Advice is advisory only.
+            213 | 223 => {
+                use trames_kernel::files::advice;
                 let desc = &self.slot(fd)?.open;
-                if desc.flags.path_only() {
-                    return Err(9);
-                }
-                if matches!(desc.object, Object::Stream(_)) || desc.pipe_end().is_some() {
-                    return Err(29);
-                }
-                if (a[2] as i64) < 0 || a[3] as u32 > 5 {
-                    return Err(22);
-                }
-                Ok(0)
+                advice::access(desc.flags.get(), n == 213).map_err(|e| e.0)?;
+                let kind = match &desc.object {
+                    Object::Stream(_) | Object::Pipe(_) => FIFO,
+                    Object::Info(info) if !info.link => FILE,
+                    Object::Node(id) => self.root.node(*id).kind(),
+                    _ => 0,
+                };
+                advice::call(n, a, kind).map_err(|e| e.0)
             }
             65 => self.readv(a),
             62..=64 | 66..=68 => {

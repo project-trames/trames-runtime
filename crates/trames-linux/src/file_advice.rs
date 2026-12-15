@@ -10,19 +10,7 @@ pub(crate) fn call(
     args: [u64; 6],
     file_type: Result<u32, Errno>,
 ) -> Result<u64, Errno> {
-    let kind = file_type?;
-    if number == 223 && kind == 0o010000 {
-        return Err(Errno(29));
-    }
-    if kind != 0o100000 {
-        return Err(Errno(22));
-    }
-    if args[1] > i64::MAX as u64 || number == 223 && (args[2] > i64::MAX as u64 || args[3] > 5) {
-        return Err(Errno(22));
-    }
-    // Preserve the existing optional-advice policy. No data transfer, cache
-    // population/eviction, file-position update or guest-byte access occurs.
-    Ok(0)
+    trames_kernel::files::advice::call(number, args, file_type?)
 }
 
 #[cfg(test)]

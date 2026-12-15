@@ -42,18 +42,18 @@ fn source_and_solo_file_advice_share_fd_type_range_and_unused_operand_precedence
                 u64::MAX,
                 u64::MAX,
             ],
-            Ok(0),
+            Err(Errno(22)),
         ),
         (213, [path as u64, 0, 0, 0, 0, 0], Err(Errno(9))),
         (223, [path as u64, 0, 0, 5, 0, 0], Err(Errno(9))),
         (223, [file as u64, 0, 0, 6, 0, 0], Err(Errno(22))),
-        (223, [file as u64, 0, 0, 0x100000000, 0, 0], Err(Errno(22))),
+        (223, [file as u64, 0, 0, 0x100000000, 0, 0], Ok(0)),
         (223, [file as u64, 0, u64::MAX, 0, 0, 0], Err(Errno(22))),
-        (213, [file as u64, u64::MAX, 0, 0, 0, 0], Err(Errno(22))),
+        (213, [file as u64, u64::MAX, 0, 0, 0, 0], Ok(0)),
         (223, [pipe as u64, 0, 0, 6, 0, 0], Err(Errno(29))),
         (213, [write_only as u64, 0, 0, 0, 0, 0], Err(Errno(9))),
         (223, [write_only as u64, 0, 0, 0, 0, 0], Ok(0)),
-        (223, [directory as u64, 0, 0, 0, 0, 0], Err(Errno(22))),
+        (223, [directory as u64, 0, 0, 0, 0, 0], Ok(0)),
         (213, [pipe as u64, 0, 0, 0, 0, 0], Err(Errno(22))),
         (
             223,
@@ -112,11 +112,11 @@ fn source_file_advice_observes_original_live_files_and_detached_membership() {
     shared.vfs.close(fd).unwrap();
     assert_eq!(shared.vfs.open_at(-100, b"/", 0, 0).unwrap(), fd);
     assert_eq!(
-        source.invoke_file(223, args, &mut memory),
+        source.invoke_file(213, args, &mut memory),
         Some(Err(Errno(22)))
     );
     assert_eq!(
-        detached_source.invoke_file(223, args, &mut memory),
+        detached_source.invoke_file(213, args, &mut memory),
         Some(Ok(0))
     );
     shared.vfs.close(fd).unwrap();

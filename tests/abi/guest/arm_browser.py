@@ -185,7 +185,7 @@ def check_service(fields, reconnect, *, guest_firefox=False):
     # normal exit and two after a reconnect. Check relay drain separately.
     expected_missing = {'165', '425'}
     if guest_firefox:
-        expected_missing.update({'60', '167', '213'})
+        expected_missing.update({'60', '167'})
     warnings = log.count('a socket was left hanging')
     print('forced socket cleanup warnings', warnings, flush=True)
     if (int(fields['DRAINED']) != int(fields['FORWARD'].split()[0]) or warnings > 1 + int(reconnect)

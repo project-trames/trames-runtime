@@ -293,10 +293,7 @@ impl Vfs {
     }
     /// Cache operations need the open mode and file type from the same OFD.
     pub(super) fn cache_file_type(&self, open: &OpenDescription, reading: bool) -> Result<u32> {
-        let flags = open.flags.get();
-        if flags & O_PATH != 0 || reading && flags & 1 != 0 {
-            return Err(Errno(9));
-        }
+        trames_kernel_files::advice::access(open.flags.get(), reading)?;
         if let Some(node) = open.metadata_node() {
             return Ok(node.borrow().mode & 0o170000);
         }
