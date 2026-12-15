@@ -279,6 +279,9 @@ impl Frame {
         // Callers snapshot data before copying to any user alias.
         unsafe { core::slice::from_raw_parts(address(self.0.get()) as *const u8, SIZE) }
     }
+    pub(super) fn inode(&self) -> u64 {
+        pool(|p| p.slots[self.0.get() as usize].inode)
+    }
     pub(super) fn cold(&self) -> bool {
         pool(|p| !p.slots[self.0.get() as usize].ready)
     }

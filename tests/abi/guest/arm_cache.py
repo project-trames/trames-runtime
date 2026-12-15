@@ -96,6 +96,7 @@ def check(args, archive, image=None):
     groups += ['DNOPQRSTUVWXYZ' if image else 'DNOPQTUY']
     groups += ['D0123456789+-' if image else 'D01234']
     expected_blocks = {
+        'I': [0, 1, 2],
         'N': [0], 'O': [0, 128, 256, 384], 'P': [0, 128, 255, 256],
         'Q': [0, 1, 128, 129, 256, 384], 'T': [], 'U': [1, 2], 'X': [0],
         'Y': [0, 1, 256], '0': [0], '1': [], '2': [0, 2, 128, 256, 384],

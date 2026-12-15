@@ -9,8 +9,7 @@ use crate::files::Description;
 use crate::memory::{publish, FRAME, USER, ZERO};
 use alloc::vec::Vec;
 use backing::Frame;
-use files::{Files, Region};
-use pages::Sharing;
+pub(super) use files::{Files, Region};
 use trames_execution::{
     memory::{
         mapping::{ranges::Ranges, AnonymousEdit, MappingAbi, Request},
@@ -97,12 +96,7 @@ pub(super) fn anonymous(range: core::ops::Range<u64>) -> bool {
 
 pub(super) fn visit(
     id: usize,
-    mut f: impl FnMut(
-        core::ops::Range<u64>,
-        Permissions,
-        Option<(&Description, u64, bool)>,
-        bool,
-    ) -> Result<(), u32>,
+    mut f: impl FnMut(core::ops::Range<u64>, Permissions, Option<&Region>, bool) -> Result<(), u32>,
 ) -> Result<(), u32> {
     // SAFETY: single dynamic CPU, no map edits during procfs formatting.
     let s = unsafe { &*state(id) };
@@ -114,16 +108,7 @@ pub(super) fn visit(
                 at = file.range.start;
             }
             let end = file.range.end.min(range.end);
-            f(
-                at..end,
-                rights,
-                Some((
-                    &file.open,
-                    file.offset(at),
-                    file.sharing != Sharing::Private,
-                )),
-                false,
-            )?;
+            f(at..end, rights, Some(file), false)?;
             at = end;
         }
         if at < range.end {
@@ -248,7 +233,7 @@ pub(super) fn fork(child: usize) {
                 let frame = pte & FRAME;
                 if frame != ZERO && !volume(frame) {
                     frames::retain(frame);
-                    if pte & 1 != 0 && pte & crate::memory::RO == 0 {
+                    if pte & 1 != 0 && pte & crate::memory::RO == 0 && pte & SHMEM == 0 {
                         pte |= crate::memory::RO;
                         ptr.write_volatile(pte);
                     }
@@ -263,21 +248,19 @@ pub(super) fn fork(child: usize) {
     }
 }
 
+// EL1 stage-1 leaf bit 55 is software-defined. Preserve the distinction
+// between a shared data pin and a private COW pin without a VMA search
+// for each resident page at fork or mprotect (also across PROT_NONE).
+const SHMEM: u64 = 1 << 55;
 fn volume(pa: u64) -> bool {
     backing::contains(pa)
 }
 fn translation(frame: u64, mut rights: Permissions, shared_write: bool) -> u64 {
-    if rights.write
-        && frame != ZERO
-        && (if volume(frame) {
-            !shared_write
-        } else {
-            frames::protected(frame)
-        })
+    if rights.write && frame != ZERO && !shared_write && (volume(frame) || frames::protected(frame))
     {
         rights.write = false;
     }
-    if rights.execute && !rights.read {
+    let desc = if rights.execute && !rights.read {
         user_page(
             frame,
             Permissions {
@@ -290,6 +273,11 @@ fn translation(frame: u64, mut rights: Permissions, shared_write: bool) -> u64 {
         frame | UXN | PXN
     } else {
         user_page(frame, rights)
+    };
+    if shared_write && !volume(frame) {
+        desc | SHMEM
+    } else {
+        desc
     }
 }
 
@@ -317,7 +305,7 @@ impl Space {
                     }
                     r.writable()
                 } else {
-                    false
+                    pte & SHMEM != 0
                 };
                 crate::memory::publish_at(va, translation(frame, p, writable), ptr);
             } else {
@@ -389,6 +377,10 @@ pub(super) fn admit(va: u64, access: Access, major: bool) -> bool {
             return true;
         }
         if old != 0 && old != ZERO && !volume(old) {
+            if pte & SHMEM != 0 {
+                publish(aligned, translation(old, rights, true));
+                return true;
+            }
             if frames::shared(old) {
                 if !frames::room(1) {
                     return false;
@@ -412,7 +404,10 @@ pub(super) fn admit(va: u64, access: Access, major: bool) -> bool {
             return false;
         }
         let writable = file.is_some_and(|f| f.writable());
-        let private = if clean.is_some() {
+        let object = file.and_then(Region::object);
+        let private = if object.is_some() {
+            false
+        } else if clean.is_some() {
             write && !writable
         } else {
             file.is_some() || write
@@ -424,7 +419,12 @@ pub(super) fn admit(va: u64, access: Access, major: bool) -> bool {
         let Some(ptr) = tables::ensure(id, va, &mut s.tables, data) else {
             return false;
         };
-        let frame = if let Some(clean) = clean {
+        let frame = if let Some(object) = object {
+            let Some(pin) = object.pin(file.unwrap().offset(aligned)) else {
+                return false;
+            };
+            pin.into_leaf()
+        } else if let Some(clean) = clean {
             if private {
                 frames::duplicate(clean.address(false))
             } else {
@@ -457,6 +457,25 @@ pub(super) fn admit(va: u64, access: Access, major: bool) -> bool {
     })
 }
 
+pub(super) fn shared_word(va: u64) -> Option<(u64, u64, u64)> {
+    active(|s| {
+        let r = s.files.get(va)?;
+        if r.sharing == pages::Sharing::Private {
+            return None;
+        }
+        let offset = r.offset(va);
+        if let Some(frame) = r.frame(va) {
+            Some((1, frame.inode(), offset))
+        } else if let Some(obj) = r.object() {
+            Some((3, obj.inode, offset))
+        } else if !r.beyond(va) {
+            Some((4, r.archive_page(va).as_ptr() as u64 - offset, offset))
+        } else {
+            None
+        }
+    })
+}
+
 pub(super) fn has_volume(id: usize) -> bool {
     // SAFETY: no active interval edit on this CPU.
     unsafe { &*state(id) }
@@ -470,7 +489,7 @@ pub(super) fn has_writer(id: usize, includes: &impl Fn(&Description) -> bool) ->
         .files
         .all()
         .iter()
-        .any(|r| r.writable() && includes(&r.open))
+        .any(|r| r.writable() && r.open.as_deref().is_some_and(includes))
 }
 
 pub(super) fn missing(at: u64, len: u64, access: Access) -> Option<(u64, Frame)> {
@@ -486,6 +505,16 @@ pub(super) fn missing(at: u64, len: u64, access: Access) -> Option<(u64, Frame)>
                     .covers_with(from..base, |p| effective(p).allows(access))
             {
                 return None;
+            }
+            if file.object().is_some() {
+                if !s
+                    .ranges
+                    .covers_with(base..stop, |p| effective(p).allows(access))
+                {
+                    return None;
+                }
+                from = stop;
+                continue;
             }
             let mut va = base;
             while va < stop {

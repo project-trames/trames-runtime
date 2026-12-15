@@ -47,10 +47,10 @@ fn ram(root: &mut Root, info: &mut Snapshot) -> (usize, usize, usize) {
     // As in statfs, drop unlinked inodes after the last FD or mapping
     // has gone away before sampling either heap or shmem charges.
     root.reap_ram();
-    let (total, free, private, cached, tables) = memory::usage();
+    let (total, free, private, cached, tables, shared) = memory::usage();
     info.total = total as u64;
     info.free = free as u64 & !4095;
-    info.shared = root.shared_bytes();
+    info.shared = root.shared_bytes() + shared as u64;
     (private, cached, tables)
 }
 

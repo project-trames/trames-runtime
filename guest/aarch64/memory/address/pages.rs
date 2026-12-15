@@ -90,6 +90,7 @@ struct Page {
     // the clean frame shared by different opens of the same inode.
     open: Option<Rc<Description>>,
     file: Option<Frame>,
+    // A local-pool pin, either a private page or an anonymous shared leaf.
     private: Option<Private>,
     source: usize, // immutable archive address, zero otherwise
     length: u16,   // zero with a nonzero source denotes a full page beyond EOF
@@ -148,6 +149,7 @@ pub(super) struct Map {
     aux: [u8; AUX_BYTES],
     aux_len: usize,
     names: Option<alloc::boxed::Box<names::Names>>,
+    shmem: sparse::Files,
     touched: Touched,
     files: usize,
     volume: usize,
@@ -185,10 +187,11 @@ impl Page {
         let frame = self.frame();
         let mut rights = self.rights;
         if rights.write
-            && self.private.as_ref().map_or(
-                self.file.is_some() && self.sharing != Sharing::Writable,
-                Private::protected,
-            )
+            && self.sharing != Sharing::Writable
+            && self
+                .private
+                .as_ref()
+                .map_or(self.file.is_some(), Private::protected)
         {
             rights.write = false;
         }
@@ -222,6 +225,22 @@ impl Page {
     }
 }
 impl Map {
+    // Shared anonymous mappings keep one object per extent. Avoid
+    // growing every dense Page and keep unpopulated pages cheap at fork.
+    fn replace_shared(
+        &mut self,
+        area: core::ops::Range<u64>,
+        next: Option<sparse::Region>,
+    ) -> Result<(), u32> {
+        let change = self.shmem.prepare(area.clone(), next)?;
+        if let Some(names) = &mut self.names {
+            names.reserve(1)?;
+            names.replace(area, None);
+        }
+        self.shmem.apply(change);
+        Ok(())
+    }
+
     fn mark(&mut self, i: usize) {
         let block = i / LEAVES;
         self.touched.0[block / 64] |= 1 << (block % 64);
@@ -238,6 +257,7 @@ impl Map {
         self.generation = generation as u64;
         self.image = None;
         self.names = None;
+        self.shmem = sparse::Files::default();
         self.aux_len = 0;
         self.barriers = Default::default();
         for range in self.touched.ranges() {
@@ -403,6 +423,7 @@ pub(super) fn fork(id: usize) {
         child.aux = src.aux;
         child.aux_len = src.aux_len;
         child.names = src.names.clone();
+        child.shmem = src.shmem.clone();
         child.touched = src.touched;
         child.heap = src.heap;
         child.current = src.current;
@@ -416,7 +437,11 @@ pub(super) fn fork(id: usize) {
             *p = src.pages[i].clone();
             let slot = table(parent).add(i);
             let mut pte = slot.read_volatile();
-            if p.private.is_some() && pte & 1 != 0 && pte & crate::memory::RO == 0 {
+            if p.private.is_some()
+                && p.sharing != Sharing::Writable
+                && pte & 1 != 0
+                && pte & crate::memory::RO == 0
+            {
                 pte |= crate::memory::RO;
                 slot.write_volatile(pte);
             }
@@ -474,6 +499,37 @@ pub fn install(va: u64, rights: Permissions, page: ImagePage) {
         // until the complete image has been synchronized.
         unsafe {
             entry(va).write_volatile(user_page(frame, rights));
+        }
+    })
+}
+
+// Futex namespaces 0 and 2 are reserved for address-space keys. Use
+// the object identity and byte offset even before the first page fault,
+// and across descriptor close, VMA splits and MADV_DONTNEED.
+pub(crate) fn shared_word(va: u64) -> Option<(u64, u64, u64)> {
+    if !crate::exec::enabled() {
+        return None;
+    }
+    if sparse::contains(va) {
+        return sparse::shared_word(va);
+    }
+    if !low(va) {
+        return None;
+    }
+    with_map(|m| {
+        let page = &m.pages[index(va)];
+        if page.sharing == Sharing::Private {
+            return None;
+        }
+        let offset = page.offset + (va & (PAGE_SIZE - 1));
+        if let Some(frame) = &page.file {
+            Some((1, frame.inode(), offset))
+        } else if page.origin == Origin::Anonymous {
+            Some((3, m.shmem.get(va)?.object()?.inode, offset))
+        } else if !page.beyond() {
+            Some((4, page.source as u64 - page.offset, offset))
+        } else {
+            None
         }
     })
 }
@@ -550,6 +606,20 @@ pub(in crate::memory) fn resolve(va: u64, access: Access, major: bool) -> bool {
         let page = &mut m.pages[i];
         if !page.rights.allows(access) || page.beyond() {
             return false;
+        }
+        if page.sharing == Sharing::Writable && page.origin == Origin::Anonymous {
+            if !page.resident {
+                let object = m.shmem.get(va).unwrap().object().unwrap();
+                let Some(pin) = object.pin(page.offset) else {
+                    return false;
+                };
+                page.private = Some(pin);
+                page.resident = true;
+                sparse::dense_change(owner_id(), false, true);
+                crate::interval::fault(major);
+                page.update(i);
+            }
+            return true;
         }
         if let Some(private) = &mut page.private {
             // This path is shared by EL0 faults and EL1 copyout, futex
@@ -638,7 +708,7 @@ pub fn brk(addr: u64) -> Result<u64, u32> {
                 },
             );
         }
-        if new < old && m.forget(address(new)..address(old)).is_err() {
+        if new < old && m.replace_shared(address(new)..address(old), None).is_err() {
             return Ok(m.current);
         }
         for i in new..old {
@@ -659,7 +729,7 @@ impl Source {
     pub(super) fn sharing(&self, shared: bool) -> Sharing {
         if !shared {
             Sharing::Private
-        } else if matches!(self, Self::Volume(_, _, true, _)) {
+        } else if matches!(self, Self::Anonymous | Self::Volume(_, _, true, _)) {
             Sharing::Writable
         } else {
             Sharing::ReadOnly
@@ -718,9 +788,6 @@ impl Mapping {
             return Err(95);
         }
         let source = if req.flags & 0x20 != 0 {
-            if req.shared {
-                return Err(95);
-            }
             Source::Anonymous
         } else {
             if a[5]
@@ -746,6 +813,12 @@ impl Mapping {
         })
     }
 
+    fn populate(&self) -> bool {
+        const MAP_POPULATE: u64 = 0x8000;
+        const MAP_NONBLOCK: u64 = 0x10000;
+        self.req.flags & (MAP_POPULATE | MAP_NONBLOCK) == MAP_POPULATE
+    }
+
     // Reserve all sources before replacing even one MAP_FIXED page.
     // A miss parks only the calling task. The mapping is placed again
     // after resumption in case another thread edited the address space.
@@ -753,7 +826,7 @@ impl Mapping {
         if let Source::Volume(id, _pin, shared_write, _) = &self.source {
             while self.frames.len() < (self.req.len / PAGE_SIZE) as usize {
                 let pos = self.args[5] as usize + self.frames.len() * PAGE_SIZE as usize;
-                let populate = self.req.flags & 0xc000 == 0x4000;
+                let populate = self.populate();
                 let frame = match Frame::get(root, *id, pos, populate) {
                     Err(12) => {
                         root.reclaim_frames();
@@ -775,6 +848,26 @@ impl Mapping {
     }
 
     pub(crate) fn commit(&mut self) -> Result<u64, u32> {
+        let start = self.install()?;
+        // MAP_POPULATE is best effort. Resolve only after all metadata
+        // borrows have ended. MAP_NONBLOCK suppresses prefaulting.
+        if self.populate() {
+            let access = match self.args[2] & 7 {
+                0 => return Ok(start),
+                4 => Access::Execute,
+                p if p & 2 != 0 && !self.req.shared => Access::Write,
+                _ => Access::Read,
+            };
+            for at in (start..start + self.req.len).step_by(PAGE_SIZE as usize) {
+                if !admit(at, access) {
+                    break;
+                }
+            }
+        }
+        Ok(start)
+    }
+
+    fn install(&mut self) -> Result<u64, u32> {
         if matches!(self.source, Source::Volume(..)) {
             assert_eq!(self.frames.len(), (self.req.len / PAGE_SIZE) as usize);
         }
@@ -793,8 +886,10 @@ impl Mapping {
             Location::Dense(range, rights) => (range, rights),
         };
         with_map(|m| {
-            if req.fixed {
-                m.forget(address(range.start)..address(range.end))?;
+            if req.fixed || (anonymous && req.shared) {
+                let area = address(range.start)..address(range.end);
+                let next = (anonymous && req.shared).then(|| sparse::Region::shared(area.clone()));
+                m.replace_shared(area, next)?;
             }
             let first = range.start;
             let open = match &self.source {
@@ -810,7 +905,11 @@ impl Mapping {
                         Origin::File
                     },
                     offset: if anonymous {
-                        0
+                        if req.shared {
+                            (i - first) as u64 * PAGE_SIZE
+                        } else {
+                            0
+                        }
                     } else {
                         a[5] + (i - first) as u64 * PAGE_SIZE
                     },
@@ -871,7 +970,7 @@ pub fn mapping(number: u32, a: [u64; 6]) -> Result<u64, u32> {
             return Ok(0);
         }
         if edit == AnonymousEdit::Unmap {
-            m.forget(addr..addr + len)?;
+            m.replace_shared(addr..addr + len, None)?;
         }
         for i in range {
             if edit == AnonymousEdit::Unmap {

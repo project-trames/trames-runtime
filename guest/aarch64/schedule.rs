@@ -451,12 +451,11 @@ fn retire(task: Key, status: u64) {
 }
 
 fn key(address: u64, private: bool) -> Result<WordKey, u32> {
-    // Anonymous mappings only. No shared file owner to substitute.
     resolve_key(
         current().tgid.into(),
         address,
         private,
-        |_| Ok(None),
+        |va| Ok(memory::shared_word(va)),
         || 14u32,
     )
 }

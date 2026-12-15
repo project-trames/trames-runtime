@@ -16,11 +16,11 @@ pub(super) struct Names(Vec<Span>);
 impl Names {
     // At most one original interval can be split in two. Reserve before
     // changing any mapping so unmap and fixed replacement cannot fail late.
-    fn reserve(&mut self, extra: usize) -> Result<(), u32> {
+    pub(super) fn reserve(&mut self, extra: usize) -> Result<(), u32> {
         self.0.try_reserve(extra).map_err(|_| 12)
     }
 
-    fn replace(&mut self, area: Range<u64>, label: Option<&Rc<[u8]>>) {
+    pub(super) fn replace(&mut self, area: Range<u64>, label: Option<&Rc<[u8]>>) {
         let spans = &mut self.0;
         let mut i = spans.partition_point(|s| s.area.end <= area.start);
         let end = spans.partition_point(|s| s.area.start < area.end);
@@ -65,16 +65,6 @@ impl Names {
             Some(s) => (end.min(s.area.start), None),
             None => (end, None),
         }
-    }
-}
-
-impl Map {
-    pub(super) fn forget(&mut self, area: Range<u64>) -> Result<(), u32> {
-        if let Some(names) = &mut self.names {
-            names.reserve(1)?;
-            names.replace(area, None);
-        }
-        Ok(())
     }
 }
 
@@ -167,7 +157,7 @@ pub(crate) fn name_area(start: u64, len: u64, ptr: u64) -> Result<u64, u32> {
             visit(start..end, false)?;
         } else if end > BASE + SIZE {
             sparse::visit(owner_id(), |area, _, backing, _| {
-                visit(area, backing.is_some())
+                visit(area, backing.is_some_and(|r| r.open.is_some()))
             })?;
         }
         if hole || cursor != end {

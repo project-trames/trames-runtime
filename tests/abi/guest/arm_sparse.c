@@ -127,11 +127,13 @@ static int cycle(void){
 // Cross the old bank ceiling and verify accounting, discard and reuse.
 static int resident(void){
     static word info[32];
-    long p=map(0,256*M,3,0);
-    check(p>0 && !call(179,info,0,0));
+    // An untouched 512 GiB slot makes the exact table charge predictable.
+    const word base=4UL<<40,tables=(1+1+128)*P;
+    long p=map(base,256*M,3,0x100000);
+    check(p==(long)base && !call(179,info,0,0));
     word before=info[5];
     for(word i=0;i<256*M;i+=P) byte(p+i)=(i/P)%251+1;
-    check(!call(179,info,0,0) && info[5]+256*M==before);
+    check(!call(179,info,0,0) && info[5]+256*M+tables==before);
     for(word i=0;i<256*M;i+=P) check(byte(p+i)==(i/P)%251+1);
     check(!discard(p,256*M));
     check(!call(179,info,0,0) && info[5]==before);
@@ -146,15 +148,21 @@ static int usage(void){
     static word info[32];
     check(!call(179,info,0,0));
     word before=info[5];
-    long p=map(0,4*G,0,0);
-    check(p>0 && !protect(p,4*G,3));
-    for(int i=0;i<4;i++)check(!byte(p+i*G));
+    // A read from each GiB shares the zero page but creates one L1,
+    // four L2 and four L3 tables. Writes charge four additional frames.
+    const word base=4UL<<40,tables=(1+4+4)*P;
+    long p=map(base,4*G,0,0x100000);
+    check(p==(long)base && !protect(p,4*G,3));
     check(!call(179,info,0,0) && info[5]==before);
+    for(int i=0;i<4;i++)check(!byte(p+i*G));
+    check(!call(179,info,0,0) && info[5]+tables==before);
     for(int i=0;i<4;i++)byte(p+i*G)=11;
-    check(!call(179,info,0,0) && info[5]+4*P==before);
-    check(!protect(p,4*G,0) && !call(179,info,0,0) && info[5]+4*P==before);
+    check(!call(179,info,0,0) && info[5]+tables+4*P==before);
+    check(!protect(p,4*G,0) && !call(179,info,0,0) && info[5]+tables+4*P==before);
     check(!unmap(p,4*G) && !call(179,info,0,0) && info[5]==before);
-    check(map(0,8*G+P,0,0)==-12);
+    p=map(0,8*G+P,0,0);
+    check(p>0 && !unmap(p,8*G+P));
+    check(map(0,1UL<<48,0,0)==-12);
     check(map(12*G-P,2*P,3,0x10)==-12 && map(3*G,P,3,0x10)==-12);
     return 0;
 }

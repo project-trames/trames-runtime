@@ -10,6 +10,7 @@ use pages::{Sharing, Source};
 
 #[derive(Clone)]
 enum Data {
+    Shmem(Rc<shmem::Object>),
     Archive(&'static [u8]),
     // Each slice owns precisely the clean frames it may refault after
     // discard. Fork shares the immutable vector until a mapping is cut.
@@ -17,9 +18,9 @@ enum Data {
 }
 
 #[derive(Clone)]
-pub(super) struct Region {
+pub(in crate::memory::address) struct Region {
     pub range: Range<u64>,
-    pub open: Rc<Description>,
+    pub open: Option<Rc<Description>>,
     pub sharing: Sharing,
     noexec: bool,
     offset: u64,
@@ -27,6 +28,24 @@ pub(super) struct Region {
 }
 
 impl Region {
+    pub fn shared(range: Range<u64>) -> Self {
+        Self {
+            data: Data::Shmem(shmem::Object::new(range.end - range.start)),
+            range,
+            offset: 0,
+            open: None,
+            sharing: Sharing::Writable,
+            noexec: false,
+        }
+    }
+
+    pub fn object(&self) -> Option<&shmem::Object> {
+        match &self.data {
+            Data::Shmem(object) => Some(object),
+            _ => None,
+        }
+    }
+
     pub fn new(
         range: Range<u64>,
         offset: u64,
@@ -35,14 +54,14 @@ impl Region {
         frames: &mut Vec<Frame>,
     ) -> Option<Self> {
         let (data, open) = match source {
-            Source::Anonymous => return None,
+            Source::Anonymous => return shared.then(|| Self::shared(range)),
             Source::Archive(bytes, file, _) => (Data::Archive(bytes), file),
             Source::Volume(_, file, ..) => (Data::Volume(Rc::new(core::mem::take(frames))), file),
         };
         Some(Self {
             range,
             offset,
-            open: open.clone(),
+            open: Some(open.clone()),
             data,
             sharing: source.sharing(shared),
             noexec: source.noexec(),
@@ -55,6 +74,7 @@ impl Region {
 
     fn piece(&self, range: Range<u64>) -> Result<Self, u32> {
         let data = match &self.data {
+            Data::Shmem(obj) => Data::Shmem(obj.clone()),
             Data::Archive(data) => Data::Archive(data),
             Data::Volume(list) => {
                 let from = self.index(range.start);
@@ -79,7 +99,7 @@ impl Region {
 
     pub fn frame(&self, va: u64) -> Option<&Frame> {
         match &self.data {
-            Data::Archive(_) => None,
+            Data::Archive(_) | Data::Shmem(_) => None,
             Data::Volume(list) => Some(&list[self.index(va)]),
         }
     }
@@ -94,6 +114,7 @@ impl Region {
 
     pub fn beyond(&self, va: u64) -> bool {
         match &self.data {
+            Data::Shmem(_) => false,
             Data::Archive(bytes) => self.offset(va) >= bytes.len() as u64,
             Data::Volume(list) => list[self.index(va)].beyond(),
         }
@@ -111,9 +132,9 @@ impl Region {
 // None is the empty, zero-initialized supervisor state. No allocation on
 // fork or anonymous edits outside file mappings.
 #[derive(Clone, Default)]
-pub(super) struct Files(Option<Rc<Vec<Region>>>);
+pub(in crate::memory::address) struct Files(Option<Rc<Vec<Region>>>);
 
-pub(super) struct Change {
+pub(in crate::memory::address) struct Change {
     cut: Range<usize>,
     pieces: [Option<Region>; 3],
 }

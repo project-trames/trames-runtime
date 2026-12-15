@@ -8,7 +8,9 @@ import tempfile
 from arm_debian import LD, bundle, run, userspace
 from arm_memfd import native
 
-CASES = {'a': 'attributes', 'd': 'dense', 's': 'sparse', 'f': 'memfd', 'w': 'disk',
+CASES = {'A': 'shared-dense', 'B': 'shared-sparse', 'C': 'shared-terabytes',
+         'D': 'futex-dense', 'E': 'futex-sparse', 'F': 'futex-alias', 'G': 'shared-charge',
+         'a': 'attributes', 'd': 'dense', 's': 'sparse', 'f': 'memfd', 'w': 'disk',
          'l': 'lifetime', 't': 'tmpfs', 'm': 'mount', 'e': 'exec', 'p': 'credentials', 'h': 'heap',
          'b': 'wide', 'c': 'mixed', 'u': 'reclaim', 'g': 'growth',
          'z': 'terabytes', 'j': 'accounting', 'v': 'windows', 'k': 'pooled'}
@@ -24,7 +26,7 @@ def main():
     args = parser.parse_args()
     archive = userspace(args.root, (), (LD, 'libc.so.6'), {'usr/bin/probe': args.probe.read_bytes()})
     if args.native:
-        for k in 'adsfwlbcugzk':
+        for k in 'ABCDEFadsfwlbcugzk':
             native(args, k, CASES)
     for image in args.images:
         print(image, flush=True)
@@ -33,7 +35,7 @@ def main():
             with tempfile.TemporaryDirectory() as tmp:
                 folder = Path(tmp)
                 ram = bundle(image, archive, ['/bin/probe', k], b'')
-                store = (folder / 'disk', '1048576') if k in 'wftc' else None
+                store = (folder / 'disk', '1048576') if k in 'Fwftc' else None
                 print(case, *run(args.runner, folder / 'boot.ram', ram, b'', 0x4d350000, store),
                       flush=True)
 

@@ -93,7 +93,13 @@ impl Words for User {
         core::sync::atomic::fence(order)
     }
     fn key(&self, vm: u64, address: u64) -> Result<WordKey, u32> {
-        resolve_key(vm, address, false, |_| Ok(None), || 14u32)
+        resolve_key(
+            vm,
+            address,
+            false,
+            |va| Ok(memory::shared_word(va)),
+            || 14u32,
+        )
     }
 }
 

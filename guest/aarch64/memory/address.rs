@@ -12,6 +12,7 @@ use core::{
 mod backing;
 mod context;
 mod frames;
+mod shmem;
 mod spaces;
 pub(crate) use frames::StagedPage;
 pub(crate) use spaces::reserve_space;
@@ -21,11 +22,13 @@ pub(crate) fn stack_room(sp: u64) -> bool {
 pub(crate) fn audit_frames() {
     assert_eq!(frames::bytes(), (0, 0));
     assert_eq!(frames::reserved(), 0);
+    assert_eq!(frames::shmem_bytes(), (0, 0));
 }
 pub(super) use context::{invalidate, low_entry};
 mod pages;
 pub(crate) use pages::{
-    bind_image, footprint, get_auxv, membarrier, name_area, save_auxv, thp, Maps, AUX_BYTES,
+    bind_image, footprint, get_auxv, membarrier, name_area, save_auxv, shared_word, thp, Maps,
+    AUX_BYTES,
 };
 mod sparse;
 pub(crate) use sparse::{page_table_kb, peak, prepare_stack, STACK_TOP, STREAMS};
@@ -70,7 +73,8 @@ const TABLES: u64 = 400 << 20;
 const SMALL_HEAP: usize = 412 << 20;
 const HEAP: usize = 414 << 20;
 const EXTENDED_END: u64 = 510 << 20;
-pub(crate) fn usage() -> (usize, usize, usize, usize, usize) {
+pub(crate) fn usage() -> (usize, usize, usize, usize, usize, usize) {
+    let (shared, indices) = frames::shmem_bytes();
     let (files, held) = backing::usage();
     let (heap, used) = crate::arena::usage();
     let (resident, cached) = frames::bytes();
@@ -81,9 +85,10 @@ pub(crate) fn usage() -> (usize, usize, usize, usize, usize) {
     (
         total,
         total - resident - held - used - frames::reserved() * PAGE_SIZE as usize,
-        resident - cached - dynamic,
+        resident - cached - dynamic - shared - indices,
         cached,
         dynamic + spaces::live().count() * sparse::PERMANENT * PAGE_SIZE as usize,
+        shared,
     )
 }
 fn extended_heap() -> bool {

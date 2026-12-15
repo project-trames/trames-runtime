@@ -353,9 +353,147 @@ static int windows(void){
     check(p>0 && (word)p>=upper && !call(215,p,16UL<<30,0));
     return 0;
 }
+#define label(a,n,s) six(167,0x53564d41,0,a,n,s,0)
+static int shmem(long p){
+    const char *zero="/dev/zero (deleted)";
+    long fd=open(MAPS);
+    check(six(222,p,5*P-1,3,0x100021,12345,P)==p);
+    check(six(222,p,P,3,0x100021,-1,0)==-17);
+    check(map(P,3,0x23,-1,0)==-22 && map(P,3,0x21,-1,1)==-22);
+    struct vma v;
+    check(snapshot(fd,4096) && find(p,&v,zero)==1);
+    check(v.ino && !v.offset && !strcmp(v.mode,"rw-s") && v.end-v.start==5*P);
+    word ino=v.ino;
+    check(!label(p+P,2*P,"pool") && snapshot(fd,4096));
+    check(find(p+P,&v,"[anon_shmem:pool]")==1 && v.ino==ino && v.offset==P);
+    check(find(p+3*P,&v,zero)==1 && v.ino==ino && v.offset==3*P);
+    byte(p)=20;
+    check(!byte(p+P));
+    byte(p+2*P)=7;
+    check(!call(226,p+2*P,P,0));
+    long child=fork();
+    if(!child){
+        check(byte(p)==20 && !byte(p+P));
+        byte(p)=21;
+        byte(p+P)=22;
+        check(!call(226,p+2*P,P,3) && byte(p+2*P)==7);
+        byte(p+2*P)=23;
+        int pipe[2];
+        check(!call(59,pipe,0,0) && call(64,pipe[1],"copy",4)==4);
+        check(call(63,pipe[0],p+3*P,4)==4);
+        byte(p+4*P)=25;
+        check(!call(233,p,5*P,4) && byte(p)==21 && byte(p+4*P)==25);
+        check(!label(p,5*P,0));
+        check(fixed(p+P,P,3,0x21,-1,0)==p+P && !byte(p+P));
+        byte(p+P)=82;
+        check(!call(215,p+2*P,P,0));
+        check(snapshot(open(MAPS),4096) && find(p+P,&v,zero)==1 && v.ino!=ino && !v.offset);
+        check(find(p+4*P,&v,zero)==1 && v.ino==ino && v.offset==3*P);
+        return 0;
+    }
+    int status;
+    check(child>0 && call(260,child,&status,0)==child);
+    if(status)return status>>8 ? status>>8 : 254;
+    check(byte(p)==21 && byte(p+P)==22);
+    check(!call(226,p+2*P,P,1) && byte(p+2*P)==23);
+    check(byte(p+3*P)=='c' && byte(p+4*P)==25);
+    check(!call(233,p,5*P,4) && byte(p)==21 && byte(p+P)==22 && byte(p+2*P)==23);
+    check(snapshot(fd,4096) && find(p+2*P,&v,"[anon_shmem:pool]")==1 && v.offset==2*P);
+    check(fixed(p+P,2*P,3,0x22,-1,0)==p+P && !byte(p+P) && !byte(p+2*P));
+    check(snapshot(fd,4096) && !strstr(text,"[anon_shmem:pool]"));
+    check(byte(p+4*P)==25 && !call(215,p,5*P,0));
+    return 0;
+}
+
+static int shared_span(void){
+    const word n=2UL<<40;
+    long p=map(n,3,0x4021,-1,0); // MAP_NORESERVE
+    check(p>0);
+    word at[]={0,P,(2UL<<20)-P,2UL<<20,1UL<<30,512UL<<30,n-P};
+    for(int i=0;i<7;i++)byte(p+at[i])=i+1;
+    long child=fork();
+    if(!child){
+        for(int i=0;i<7;i++){
+            check(byte(p+at[i])==i+1);
+            byte(p+at[i])+=20;
+        }
+        check(!call(215,p+P,n-2*P,0));
+        check(byte(p)==21 && byte(p+n-P)==27);
+        return 0;
+    }
+    check(reap(child) && !call(233,p,n,4));
+    for(int i=0;i<7;i++)check(byte(p+at[i])==i+21);
+    check(!call(215,p,n,0));
+    return 0;
+}
+
+static int shared_wait(long p,int file){
+    long q=p;
+    if(file){
+        long fd=call(279,"words",0,0);
+        check(fd>=0 && !call(46,fd,3*P,0));
+        check(fixed(p,3*P,3,1,fd,0)==p);
+        q=1UL<<38;
+        check(fixed(q,2*P,1,1,fd,P)==q);
+        closefd(fd);
+        p+=P;
+    }else check(six(222,p,2*P,3,0x100021,-1,0)==p);
+    long child=fork();
+    if(!child){
+        struct duration limit={2,0};
+        byte(p)=1;
+        check(!four(98,p+P+12,0,0,&limit));
+        return 0;
+    }
+    check(child>0);
+    if(file){
+        // Replace the child's wait address in this mm. A wake through
+        // the new object must miss, the original read-only alias must hit.
+        check(fixed(p,2*P,3,0x21,-1,0)==p);
+    }
+    for(int i=0;i<100;i++){
+        if(byte(q)){
+            if(file)check(!call(98,p+P+12,1,1));
+            check(!call(98,q+P+12,129,1) && !call(98,q+12,1,1));
+            check(!call(233,q+P,P,4));
+            long woke=call(98,q+P+12,1,1);
+            if(woke==1){check(reap(child));return 0;}
+            check(!woke);
+        }
+        check(!later());
+    }
+    return 1;
+}
+
+static word shared_bytes(void){
+    struct {word prefix[6],shared,rest[7];} s;
+    return call(179,&s,0,0)?~0UL:s.shared;
+}
+static int charge(void){
+    word base=shared_bytes();
+    check(base!=~0UL);
+    for(int i=0;i<128;i++){
+        long p=map(4*P,3,0x18021,-1,0);
+        check(p>0 && shared_bytes()==base);
+        byte(p)=1;
+        check(!call(233,p,P,4) && shared_bytes()==base+P);
+        check(!call(215,p,4*P,0) && shared_bytes()==base);
+        p=map(4*P,3,0x8021,-1,0);
+        check(p>0 && shared_bytes()==base+4*P);
+        check(!call(215,p,4*P,0) && shared_bytes()==base);
+    }
+    return 0;
+}
 int main(int argc,char **argv){
     check(argc==2);
     switch(argv[1][0]){
+        case 'A':return shmem(0xf000000);
+        case 'B':return shmem(1UL<<38);
+        case 'C':return shared_span();
+        case 'D':return shared_wait(0xf000000,0);
+        case 'E':return shared_wait(1UL<<38,0);
+        case 'F':return shared_wait(0xf000000,1);
+        case 'G':return charge();
         case 'k':return pooled();
         case 'z':return terabytes(0);
         case 'j':return terabytes(1);

@@ -432,7 +432,11 @@ static int names(void) {
 }
 static int populate_pages(void) {
     long f=open("big",0);
-    check(f>=0 && map(0,3*block,1,0x4002,f,0)>0);
+    // Only the last mapping should fetch blocks. MAP_NORESERVE and
+    // MAP_POPULATE | MAP_NONBLOCK leave disjoint file ranges cold.
+    check(f>=0 && map(0,3*block,1,0x4002,f,8*block)>0);
+    check(map(0,3*block,1,0x18002,f,16*block)>0);
+    check(map(0,3*block,1,0x8002,f,0)>0);
     return 0;
 }
 static int together(void) {

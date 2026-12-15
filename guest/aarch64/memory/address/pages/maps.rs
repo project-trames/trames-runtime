@@ -123,7 +123,13 @@ impl Maps {
                     row.label = b"[heap]";
                     None
                 }
-                Origin::Anonymous => None,
+                Origin::Anonymous => {
+                    if row.shared {
+                        let r = map.shmem.get(row.start).unwrap();
+                        shared_label(&mut row, r.object().unwrap());
+                    }
+                    None
+                }
             };
             let label;
             if let Some(file) = open {
@@ -151,19 +157,31 @@ impl Maps {
                 row.label = b"[stack]";
             }
             let label;
-            if let Some((file, offset, shared)) = backing {
-                let id = file.image_path(root);
-                row.offset = offset;
-                row.shared = shared;
-                row.device = root.device(id);
-                row.inode = root.number(id);
-                label = root.file_label(id)?;
-                row.label = label.as_ref();
+            if let Some(region) = backing {
+                row.offset = region.offset(row.start);
+                row.shared = region.sharing != Sharing::Private;
+                if let Some(file) = &region.open {
+                    let id = file.image_path(root);
+                    row.device = root.device(id);
+                    row.inode = root.number(id);
+                    label = root.file_label(id)?;
+                    row.label = label.as_ref();
+                } else {
+                    shared_label(&mut row, region.object().unwrap());
+                }
             }
             map.append(row, &mut out)
         })?;
         Ok(out)
     }
+}
+
+fn shared_label(row: &mut Record<'_>, object: &shmem::Object) {
+    // The internal shmem device is shared with memfd. Ramfs inode
+    // numbers have bit 63 set, anonymous mapping serials start at one.
+    row.device = 16;
+    row.inode = object.inode;
+    row.label = b"/dev/zero (deleted)";
 }
 
 impl Map {
@@ -176,11 +194,18 @@ impl Map {
         while row.start < end {
             (row.end, row.anon_name) = names.piece(row.start, end);
             row.label = if row.anon_name.is_some() {
-                b"[anon:"
+                if row.shared {
+                    b"[anon_shmem:"
+                } else {
+                    b"[anon:"
+                }
             } else {
                 original
             };
             row.append(out).map_err(|_| 12u32)?;
+            if row.shared {
+                row.offset += row.end - row.start;
+            }
             row.start = row.end;
         }
         Ok(())
@@ -197,6 +222,9 @@ impl Page {
             return false;
         }
         match self.origin {
+            Origin::Anonymous if self.sharing == Sharing::Writable => {
+                self.offset + delta == next.offset
+            }
             Origin::Anonymous | Origin::Heap => true,
             Origin::Program | Origin::Interpreter => self.offset + delta == next.offset,
             Origin::File => {

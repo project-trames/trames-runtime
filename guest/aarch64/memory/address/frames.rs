@@ -18,6 +18,8 @@ const _: () = assert!(
 struct State {
     live: usize,
     cached: usize,
+    shmem: usize,
+    indices: usize,
     next: usize,
     reserved: usize,
     high: usize,
@@ -28,6 +30,22 @@ fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
     // SAFETY: the fresh grant is zeroed. No borrow crosses a callback
     // into the scheduler, mapping code or another allocator operation.
     unsafe { f(&mut *(STATE as *mut State)) }
+}
+
+pub(super) fn shmem_bytes() -> (usize, usize) {
+    with(|s| (s.shmem * PAGE_SIZE as usize, s.indices * PAGE_SIZE as usize))
+}
+
+// One charge per object page, independent of fork and resident PTE pins.
+pub(super) fn charge_shmem(index: bool, add: bool) {
+    with(|s| {
+        let count = if index { &mut s.indices } else { &mut s.shmem };
+        if add {
+            *count += 1;
+        } else {
+            *count -= 1;
+        }
+    });
 }
 
 pub(super) fn bytes() -> (usize, usize) {
