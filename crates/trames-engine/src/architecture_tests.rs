@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Contract checks only: these fixtures execute no guest instructions.
 use super::*;
-use std::rc::Rc;
+use alloc::rc::Rc;
+use alloc::string::ToString;
 use trames_execution::{ArchitecturalState, Features, X86_64Abi, X86_64Features};
 
 #[derive(Default)]

@@ -6,14 +6,26 @@ the parser is never linked into kernel or product builds.
 ```sh
 cargo build --locked --manifest-path tests/abi/kernel-std/Cargo.toml --target-dir target/std-audit
 cargo test --locked --manifest-path tests/abi/kernel-std/Cargo.toml --target-dir target/std-audit
+target/std-audit/debug/kernel-std --graph >target/std-graph.tsv
+target/std-audit/debug/kernel-std --adapters >target/std-adapters.tsv
 target/std-audit/debug/kernel-std >target/std-explicit.tsv
 target/std-audit/debug/kernel-std --indirect >target/std-candidates.tsv
 target/std-audit/debug/kernel-std --check
 ```
 
-Each row contains a category, file and line, and path or identifier. The audit
-visits all Rust sources under the eleven kernel crate source directories listed
-in [main.rs](src/main.rs), including tests and every cfg branch. It splits
+The scanner resolves normal dependencies of trames-session for each selected
+target and guest ABI with locked offline Cargo. The graph TSV lists target,
+role, package, version and enabled features. It omits build scripts, procedural
+macros and dev dependencies. Cargo tree shows dependency selection even when
+a target cannot yet compile. Review features such as hosted, std-locks and std
+alongside actual build and link results. The explicit adapter list in
+[graph.rs](src/graph.rs) isolates hardware and platform implementations from
+automatic rewriting. Their explicit references are reported by --adapters.
+New local trames-* dependencies enter the kernel check by default.
+
+Each source row contains a category, file and line, and path or identifier.
+The audit visits all Rust sources under the selected crate source directories,
+including tests and every cfg branch. It splits
 grouped standard library imports, keeps aliases, and reads explicit paths in
 macro token trees. It excludes strings and comments. Counts measure references,
 not runtime calls or the percentage of the kernel ported.
@@ -48,7 +60,7 @@ The check rejects known portable paths left behind, including mixed imports
 with internal comments which the writer deliberately leaves for manual review.
 Remaining categories stay visible for the next horizontal pass.
 
-The eleven crate roots must use unconditional `#![no_std]`. Modules explicitly
+The kernel crate roots must use unconditional `#![no_std]`. Modules explicitly
 import allocation types from `trames_shared::prelude` or `alloc`. A crate that
 still needs host services declares `extern crate std` explicitly. The writer
 qualifies host macros and routes resource errors and stream APIs to
@@ -81,7 +93,7 @@ feature selection per Cargo output file. Keep the build directory available.
 
 ```sh
 cargo check --locked --lib --tests --message-format=json-render-diagnostics \
-    -ptrames-{execution,shared,kernel,kernel-files,kernel-net,memory,elf,net,vfs,linux,session} \
+    -ptrames-{execution,shared,kernel,kernel-files,kernel-net,memory,elf,net,vfs,linux,session,engine,graphics,bridge} \
     >target/kernel-inputs.jsonl
 target/std-audit/debug/kernel-std --scope >target/kernel-scope.tsv
 python3 tests/abi/kernel-std/scope.py target/kernel-inputs.jsonl \

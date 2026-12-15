@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Native capabilities retain platform resources, layout and completion authority.
-use std::{io, sync::Arc};
+use alloc::sync::Arc;
+#[cfg(unix)]
+use alloc::vec::Vec;
+use trames_shared::io;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeDevice {
     Metal(usize),
@@ -255,11 +258,9 @@ mod tests {
     }
     #[test]
     fn owned_notification_fence_wakes_original_host_wait() {
-        use std::{
-            io::Write,
-            os::unix::net::UnixStream,
-            time::{Duration, Instant},
-        };
+        use core::time::Duration;
+        use std::os::unix::net::UnixStream;
+        use trames_shared::{io::Write, time::Instant};
         let (reader, mut writer) = UnixStream::pair().unwrap();
         let fence = FenceFd::notification(reader.into());
         assert!(!fence.ready().unwrap());

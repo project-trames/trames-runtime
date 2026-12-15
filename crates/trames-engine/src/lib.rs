@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Cold task/executor interface. Ordinary guest instructions and accesses stay
 //! inside each engine, with static dispatch and its existing memory model.
-use std::fmt;
+#![no_std]
+extern crate alloc;
+use alloc::{boxed::Box, string::String};
+use core::fmt;
 use trames_execution::{
     Aarch64Abi, ArchitecturalException, ExecutionArchitecture, Registers, SmeConfig, SmeState,
 };
@@ -94,7 +97,7 @@ impl<A: ExecutionArchitecture> fmt::Display for CpuFault<A> {
         }
     }
 }
-impl<A: ExecutionArchitecture> std::error::Error for CpuFault<A> {}
+impl<A: ExecutionArchitecture> core::error::Error for CpuFault<A> {}
 
 #[derive(Debug)]
 pub enum SliceOutcome<A: ExecutionArchitecture = Aarch64Abi> {
@@ -172,11 +175,11 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     /// The amd64 vDSO can read the current Runtime slot through selector 0x4b.
     const VDSO_GETCPU_LSL: bool = false;
     /// Maximum host sampling window accepted for this backend's clock source.
-    const CLOCK_SAMPLE_MAX_DURATION: std::time::Duration = std::time::Duration::from_micros(1);
+    const CLOCK_SAMPLE_MAX_DURATION: core::time::Duration = core::time::Duration::from_micros(1);
     /// The backend invalidates registered clock pages before host suspend and
     /// rebases them on resume. clock_sample must be unavailable while suspended.
     const CLOCK_SUSPEND_OBSERVED: bool = false;
-    fn observe_clock(_: std::sync::Arc<dyn trames_shared::monotonic::ClockObserver>) {}
+    fn observe_clock(_: alloc::sync::Arc<dyn trames_shared::monotonic::ClockObserver>) {}
     /// Optional coherent counter for the common Linux monotonic clock vDSO.
     /// Without a counter the vDSO delegates clock reads to Linux syscalls.
     fn clock_sample() -> Option<ClockSample> {
@@ -192,7 +195,7 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     /// entry of an assignment. Software engines use their existing local poll.
     fn execution_interrupt(
         _: &mut Self::Engine,
-    ) -> Result<Option<std::sync::Arc<dyn ExecutionInterrupt>>, CpuFault<A>> {
+    ) -> Result<Option<alloc::sync::Arc<dyn ExecutionInterrupt>>, CpuFault<A>> {
         Ok(None)
     }
     /// Begin one worker assignment before binding its interrupt. A backend may
@@ -200,7 +203,7 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     /// and quiesced CPU calls retain their existing per-call lifetime.
     fn begin_execution(
         engine: &mut Self::Engine,
-    ) -> Result<Option<std::sync::Arc<dyn ExecutionInterrupt>>, CpuFault<A>> {
+    ) -> Result<Option<alloc::sync::Arc<dyn ExecutionInterrupt>>, CpuFault<A>> {
         Self::execution_interrupt(engine)
     }
     /// Release assignment-local host resources on the original worker before
@@ -215,7 +218,7 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
         Ok(())
     }
     /// Bound this CPU entry with its existing timer; no auxiliary timer actor.
-    fn set_execution_deadline(_: &mut Self::Engine, _: Option<std::time::Instant>) {}
+    fn set_execution_deadline(_: &mut Self::Engine, _: Option<trames_shared::time::Instant>) {}
     const FEATURES: A::Features;
     const FEATURE_NAMES: &'static str;
     /// A backend may query its actual execution configuration once at runtime.
@@ -301,7 +304,7 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
         _: &mut Self::Engine,
         _: &mut Memory,
         _: &mut trames_memory::parallel::Registry,
-        _: std::time::Duration,
+        _: core::time::Duration,
     ) -> Option<SliceOutcome<A>> {
         None
     }
@@ -316,7 +319,7 @@ pub trait Cpu<A: ExecutionArchitecture = Aarch64Abi>: Default + Clone + Send + '
     }
     fn take_hardware_wait(
         _: &mut Self::Engine,
-    ) -> Option<std::sync::Arc<trames_memory::HardwareWait>> {
+    ) -> Option<alloc::sync::Arc<trames_memory::HardwareWait>> {
         None
     }
     fn run_parallel(

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Cancelable scheduling notification for an original Metal shared event.
-use std::ffi::c_void;
+use core::ffi::c_void;
 unsafe extern "C" {
     fn trames_graphics_observe_event(
         event: *mut c_void,

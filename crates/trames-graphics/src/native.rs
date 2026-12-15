@@ -4,7 +4,9 @@ use super::*;
 #[cfg(target_vendor = "apple")]
 mod apple {
     use super::*;
-    use std::{collections::BTreeMap, ffi::c_void, sync::Mutex};
+    use alloc::collections::BTreeMap;
+    use core::ffi::c_void;
+    use std::sync::Mutex;
     unsafe extern "C" {
         fn trames_graphics_default_device() -> *mut c_void;
         fn trames_graphics_allocate(format: u32, width: u32, height: u32) -> *mut c_void;

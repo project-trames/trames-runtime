@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Opt-in host SHA-256 service and accounting, independent of guest execution.
+use alloc::{format, string::String};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::time::Instant;
+use trames_shared::time::Instant;
 pub const ABI_VERSION: u32 = 1;
 pub const MAX_INPUT: usize = 16 * 1024;
 #[derive(Default, Serialize)]
@@ -35,6 +36,7 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
     #[test]
     fn disabled_fallback_and_known_vectors() {
         let mut r = Registry::default();

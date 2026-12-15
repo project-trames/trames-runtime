@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Canonical guest pages alias the retained native plane, including across mms.
-use std::{
-    io,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex, Weak,
-    },
-};
+use alloc::vec::Vec;
+use alloc::{sync::Arc, sync::Weak};
+use core::{sync::atomic::AtomicU64, sync::atomic::Ordering};
+use std::sync::Mutex;
 use trames_memory::{MemoryError, PageBacking, SharedPage, PAGE_SIZE};
+use trames_shared::io;
 pub(super) struct Plane {
     address: usize,
     length: usize,

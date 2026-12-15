@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bounded asynchronous NDJSON device, isolated per embedding session and open.
 //! Native effects require a host reply. Guest uid 0 never grants host authority.
+#![no_std]
+extern crate alloc;
+extern crate std;
+use alloc::{string::String, vec::Vec};
 pub mod hash;
+use alloc::{collections::BTreeMap, collections::VecDeque, sync::Arc};
+use core::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex, MutexGuard},
-    time::{Duration, Instant},
-};
+use std::{sync::Mutex, sync::MutexGuard};
+use trames_shared::time::Instant;
 pub const VERSION: u32 = 1;
 pub const MAX_FRAME: usize = 32768;
 const MAX_OUTPUT: usize = 65536;
@@ -211,7 +214,7 @@ struct State {
     changed: [Option<Arc<trames_shared::Readiness>>; MAX_CONNECTIONS],
 }
 #[derive(Clone, Default)]
-pub struct Broker(Arc<Mutex<State>>, Arc<std::sync::atomic::AtomicBool>);
+pub struct Broker(Arc<Mutex<State>>, Arc<core::sync::atomic::AtomicBool>);
 pub struct Connection {
     broker: Broker,
     id: u64,
@@ -219,15 +222,15 @@ pub struct Connection {
 }
 struct Guard<'a>(
     Option<MutexGuard<'a, State>>,
-    &'a std::sync::atomic::AtomicBool,
+    &'a core::sync::atomic::AtomicBool,
 );
-impl std::ops::Deref for Guard<'_> {
+impl core::ops::Deref for Guard<'_> {
     type Target = State;
     fn deref(&self) -> &State {
         self.0.as_ref().unwrap()
     }
 }
-impl std::ops::DerefMut for Guard<'_> {
+impl core::ops::DerefMut for Guard<'_> {
     fn deref_mut(&mut self) -> &mut State {
         self.0.as_mut().unwrap()
     }
@@ -241,10 +244,10 @@ impl Drop for Guard<'_> {
                 .pending
                 .values()
                 .any(|p| !p.dispatched),
-            std::sync::atomic::Ordering::Relaxed,
+            core::sync::atomic::Ordering::Relaxed,
         );
-        let notifications = std::mem::take(&mut self.0.as_mut().unwrap().changed);
-        let wake = if std::mem::take(&mut self.0.as_mut().unwrap().host_pending) {
+        let notifications = core::mem::take(&mut self.0.as_mut().unwrap().changed);
+        let wake = if core::mem::take(&mut self.0.as_mut().unwrap().host_pending) {
             self.0.as_ref().unwrap().host_wake.clone()
         } else {
             None
@@ -323,7 +326,7 @@ impl Broker {
             .map_err(|_| 5)
     }
     pub fn host_ready(&self) -> bool {
-        self.1.load(std::sync::atomic::Ordering::Relaxed)
+        self.1.load(core::sync::atomic::Ordering::Relaxed)
     }
     pub fn bind_host_wake(&self, wake: Arc<trames_shared::HostWake>) {
         if let Ok(mut s) = self.lock() {
@@ -620,7 +623,7 @@ impl Connection {
             consumed += length;
             s.changed(self.id, 1);
             if end.is_some() {
-                let frame = std::mem::take(&mut s.streams.get_mut(&self.id).ok_or(9u32)?.input);
+                let frame = core::mem::take(&mut s.streams.get_mut(&self.id).ok_or(9u32)?.input);
                 submit(&mut s, self.id, &frame)?;
             }
         }
@@ -641,7 +644,7 @@ impl trames_shared::ReadinessDriver for Connection {
     fn notification_only(&self) -> bool {
         true
     }
-    fn attach(&self, _: Arc<trames_shared::HostEvents>) -> std::io::Result<()> {
+    fn attach(&self, _: Arc<trames_shared::HostEvents>) -> trames_shared::io::Result<()> {
         Ok(())
     }
 }
@@ -850,6 +853,7 @@ fn submit(s: &mut State, connection: u64, frame: &[u8]) -> Result<(), u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
     fn request(c: &Connection, id: u64, method: &str, params: Value) {
         let mut b =
             serde_json::to_vec(&json!({"version":VERSION,"id":id,"method":method,"params":params}))
@@ -929,7 +933,7 @@ mod tests {
     fn replies_notify_original_connection_after_unlock_and_pure_peek_never_notifies() {
         use trames_shared::{IoSignal, IoWake};
         struct Wake {
-            connection: std::sync::Weak<Connection>,
+            connection: alloc::sync::Weak<Connection>,
             replies: Mutex<Vec<Value>>,
         }
         impl IoWake for Wake {

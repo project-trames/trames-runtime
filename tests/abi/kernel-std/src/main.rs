@@ -10,19 +10,7 @@ use std::{
 };
 use syn::{visit::Visit, UseTree};
 
-const CRATES: &[&str] = &[
-    "execution",
-    "shared",
-    "kernel",
-    "kernel-files",
-    "kernel-net",
-    "memory",
-    "elf",
-    "net",
-    "vfs",
-    "linux",
-    "session",
-];
+mod graph;
 
 fn category(parts: &[String]) -> &'static str {
     let Some(module) = parts.first().map(String::as_str) else {
@@ -333,11 +321,18 @@ fn main() {
     let mode = env::args().nth(1).unwrap_or_default();
     assert!(matches!(
         mode.as_str(),
-        "" | "--write" | "--check" | "--indirect" | "--scope"
+        "" | "--write" | "--check" | "--indirect" | "--scope" | "--graph" | "--adapters"
     ));
     let mut files = vec![];
-    for name in CRATES {
-        collect(Path::new(&format!("crates/trames-{name}/src")), &mut files);
+    let crates = graph::resolve(mode == "--graph");
+    if mode == "--graph" {
+        return;
+    }
+    for name in crates {
+        if graph::adapter(&name) != (mode == "--adapters") {
+            continue;
+        }
+        collect(&Path::new("crates").join(name).join("src"), &mut files);
     }
     files.sort();
     let mut remaining = 0;

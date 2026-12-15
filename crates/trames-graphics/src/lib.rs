@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Owned native image planes shared by video, Vulkan and guest FD resources.
-use std::{io, sync::Arc};
+#![no_std]
+extern crate alloc;
+extern crate std;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use trames_shared::io;
 mod resource;
 pub use resource::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
