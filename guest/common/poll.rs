@@ -97,7 +97,7 @@ fn sets(a: [u64; 6], capacity: u32) -> Result<(Output, Vec<Item>), u32> {
     Ok((Output::Sets(out, words), items))
 }
 
-// poll and epoll temporarily replace the issuing task's mask. A page
+// poll, epoll and io_uring temporarily replace the issuing task's mask. A page
 // completion may run with another task active, so it only latches errors.
 pub(super) struct WaitMask {
     requested: Option<u64>,
@@ -125,8 +125,13 @@ impl WaitMask {
         Ok(())
     }
     pub fn finish(&mut self, result: ResultCode) -> ResultCode {
+        self.finish_signal(result, result == Err(4))
+    }
+    // A positive submission count can hide EINTR from the caller. The
+    // signal frame still has to restore the original mask on sigreturn.
+    pub fn finish_signal(&mut self, result: ResultCode, interrupted: bool) -> ResultCode {
         if let Some(saved) = self.saved.take() {
-            if result == Err(4) {
+            if interrupted {
                 process::restore_on_return(saved);
             } else {
                 process::poll_mask(saved);

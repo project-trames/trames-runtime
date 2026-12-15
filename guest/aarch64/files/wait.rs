@@ -228,6 +228,7 @@ impl Files {
         }
         let progress = match &mut call {
             Call::Exec(_) | Call::Vectors { .. } | Call::Page { .. } => unreachable!(),
+            Call::RingSetup(setup) => setup.run(self),
             Call::Registration(reg) => reg.run(self),
             // One batch may hit many inaccessible metadata pages.
             // Latch synchronous failures iteratively, without nesting drive.
@@ -590,6 +591,7 @@ pub(super) enum Sink {
 
 pub(super) enum Call {
     Registration(Box<uring::Registration>),
+    RingSetup(Box<uring::Setup>),
     RingEnter(Box<uring::Enter>),
     Fifo(pipe::Opening),
     Lock(locks::Request),

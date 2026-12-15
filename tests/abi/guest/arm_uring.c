@@ -4,6 +4,7 @@
 #include "arm_packet.h"
 #include "arm_ring_map.h"
 #include "arm_ring_abi.h"
+#include "arm_ring_enter.h"
 static int readiness(int fd, int expected){
     struct duration zero={0,0};
     struct pollfd f={fd,0x145,0};
@@ -333,7 +334,9 @@ static int packet_splice(void) {
 #include "arm_ring_transfer.h"
 #include "arm_ring_file.h"
 int main(void){
-    int control=ring_file();
+    int control=enter_tests();
+    if(control)return control;
+    control=ring_file();
     if(control)return control;
     int transfer=ring_transfer();
     if(transfer)return transfer;

@@ -17,11 +17,13 @@ pub(crate) mod execute;
 pub(crate) mod input;
 pub(crate) mod time;
 type Result<T> = std::result::Result<T, Errno>;
-pub(crate) fn u32_at(bytes: &[u8], i: usize) -> u32 {
+#[cfg(test)]
+fn u32_at(bytes: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap())
 }
 
-pub(crate) fn u64_at(bytes: &[u8], i: usize) -> u64 {
+#[cfg(test)]
+fn u64_at(bytes: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap())
 }
 #[cfg(test)]
@@ -1122,7 +1124,7 @@ pub(crate) mod tests {
         l.vfs.write(file, b"data").unwrap();
         add(&mut m, &r, sqe(3, file, 1));
         assert_eq!(
-            l.uring_enter([fd as u64, 1, 0, 64, 0, 0], &mut m, None, 7),
+            l.uring_enter([fd as u64, 1, 0, 256, 0, 0], &mut m, None, 7),
             Err(Errno(22))
         );
         assert_eq!(r.state.lock().unwrap().queue.head, 0);

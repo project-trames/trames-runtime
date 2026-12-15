@@ -6,35 +6,6 @@ use trames_kernel::files::uring::buffers::DescriptorMemory;
 use trames_kernel::files::Errno;
 
 impl Files {
-    // Test images alone drive the three existing entry points from EL0.
-    // Limit the harness to resident parameters and unmasked basic enters.
-    pub(in crate::files) fn probe_ring(&mut self, n: u32, args: [u64; 6]) -> Outcome {
-        let call = match n {
-            425 => {
-                let mut params = [0; 120];
-                if let Err(e) = memory::read(args[1], &mut params) {
-                    return Outcome::Ready(Err(e));
-                }
-                return Outcome::Ready(
-                    self.create_ring(args[0] as u32, params, |out| memory::store(args[1], out)),
-                );
-            }
-            426 if args[4] == 0 && args[3] & !1 == 0 => self.ring_enter(
-                args,
-                trames_kernel::files::uring::enter::Wait {
-                    minimum: None,
-                    deadline: None,
-                    timeouts: 0,
-                },
-            ),
-            427 => self.begin_registration(args),
-            _ => Err(22),
-        };
-        match call {
-            Ok(c) => self.drive(c),
-            Err(e) => Outcome::Ready(Err(e)),
-        }
-    }
     fn fixture_register(&mut self, fd: u32, op: u64, arg: u64, n: u64) -> ResultCode {
         let call = self.begin_registration([fd.into(), op, arg, n, 0, 0])?;
         let Outcome::Ready(result) = self.drive(call) else {
@@ -313,7 +284,7 @@ impl Files {
 
 impl Files {
     fn execution_fixtures(&mut self, meta: u64, bytes: bool) {
-        use trames_kernel::files::uring::{enter::Wait, RingMemory, NO_SQARRAY};
+        use trames_kernel::files::uring::{RingMemory, NO_SQARRAY};
         use wait::Progress;
         let mut params = [0; 120];
         params[8..12].copy_from_slice(&NO_SQARRAY.to_le_bytes());
@@ -354,16 +325,8 @@ impl Files {
             pages.store_word(64, n as u32 + 1);
         };
         let begin = |this: &mut Files, count: u64, min: u64| {
-            let wait::Call::RingEnter(enter) = this
-                .ring_enter(
-                    [fd.into(), count, min, 1, 0, 0],
-                    Wait {
-                        minimum: None,
-                        deadline: None,
-                        timeouts: 0,
-                    },
-                )
-                .unwrap()
+            let wait::Call::RingEnter(enter) =
+                this.ring_enter([fd.into(), count, min, 1, 0, 0]).unwrap()
             else {
                 unreachable!()
             };
@@ -576,16 +539,7 @@ impl Files {
             peer.pages.store_word(base + at, n);
         }
         peer.pages.store_word(4, 1);
-        let peer_enter = self
-            .ring_enter(
-                [peer_fd.into(), 1, 0, 0, 0, 0],
-                Wait {
-                    minimum: None,
-                    deadline: None,
-                    timeouts: 0,
-                },
-            )
-            .unwrap();
+        let peer_enter = self.ring_enter([peer_fd.into(), 1, 0, 0, 0, 0]).unwrap();
         assert!(matches!(self.drive(peer_enter), Outcome::Ready(Ok(1))));
         self.close(peer_fd).unwrap();
         let mut waiting = begin(self, 1, 1);

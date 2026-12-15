@@ -94,7 +94,7 @@ fn descriptor(memory: &mut Memory, mask: u64, size: u32, timeout: u64) {
 }
 #[test]
 fn no_getevents_ignores_faulting_control_and_sq_hints_without_creating_a_wait() {
-    for flags in [0u64, 2, 4, 8, 32, (1 << 32) | 8] {
+    for flags in [0u64, 2, 4, 8, 32, 64, 128, (1 << 32) | 8] {
         let (linux, mut memory, fd, ring) = setup(4);
         let source = caller(&linux, &memory, 7, None);
         let wake = target();
@@ -151,7 +151,7 @@ fn partial_submission_skips_getevents_parameters_and_positive_count_wins_over_la
     }
 }
 #[test]
-fn ready_cq_skips_actual_timeout_mask_and_size_checks_and_min_complete_is_clamped() {
+fn ready_cq_imports_timeout_but_skips_mask_and_clamps_min_complete() {
     let (linux, mut memory, fd, ring) = setup(2);
     let mask = mask();
     let source = caller(&linux, &memory, 7, Some(mask.clone()));
@@ -175,22 +175,24 @@ fn ready_cq_skips_actual_timeout_mask_and_size_checks_and_min_complete_is_clampe
             Ok(2)
         );
     }
-    descriptor(&mut memory, 0x9000, 7, 0x9000);
-    assert_eq!(
-        result(
-            source
-                .start(
-                    426,
-                    [fd as u64, 0, u32::MAX as u64, 9, 0x2600, 24],
-                    &mut memory,
-                    7,
-                    &Arc::downgrade(&wake),
-                    None
-                )
-                .unwrap()
-        ),
-        Ok(0)
-    );
+    for (timeout, expected) in [(0x9000, Err(Errno(14))), (0, Ok(0))] {
+        descriptor(&mut memory, 0x9000, 7, timeout);
+        assert_eq!(
+            result(
+                source
+                    .start(
+                        426,
+                        [fd as u64, 0, u32::MAX as u64, 9, 0x2600, 24],
+                        &mut memory,
+                        7,
+                        &Arc::downgrade(&wake),
+                        None
+                    )
+                    .unwrap()
+            ),
+            expected
+        );
+    }
     assert_eq!(mask.entered.load(Relaxed), 0);
     assert_eq!(mask.value.load(Relaxed), 4);
 }

@@ -3,6 +3,7 @@
 #include "arm_probe.h"
 #include "arm_ring_map.h"
 #include "arm_ring_abi.h"
+#include "arm_ring_enter.h"
 #include "arm_ring_transfer.h"
 #include "arm_ring_file.h"
 #include "arm_ring_direct.h"
@@ -388,9 +389,57 @@ static int cold_socket(char phase){
     closefd(file);closefd(d.fd);
     return 0;
 }
+// Straddle four separate 8 KiB store boundaries. Each operand needs
+// two grants even though one storage reply can supply two 4 KiB pages.
+// Keep their virtual addresses stable across the two boots.
+static int cold_enter(int writing){
+    enum {block=8192,length=8*block,params_at=block-56,arg_at=3*block-8,
+          timer_at=5*block-8,mask_at=7*block-4};
+    const word base=1UL<<38;
+    static unsigned char bytes[length] __attribute__((aligned(8)));
+    int file=four(56,-100,"/tmp/ring-enter",writing?0xc2:0,0600);
+    check(file>=0);
+    if(writing){
+        struct params p={.flags=NO_ARRAY};
+        struct enter_arg a={.mask=base+mask_at,.size=8,.timeout=base+timer_at};
+        struct duration ts={0,1000000};
+        for(unsigned i=0;i<8;i++)bytes[i*block+512]=i+1;
+        for(unsigned i=0;i<sizeof p;i++)bytes[params_at+i]=((unsigned char*)&p)[i];
+        for(unsigned i=0;i<sizeof a;i++)bytes[arg_at+i]=((unsigned char*)&a)[i];
+        for(unsigned i=0;i<sizeof ts;i++)bytes[timer_at+i]=((unsigned char*)&ts)[i];
+        bytes[mask_at+1]=2;
+        check(call(64,file,bytes,length)==length);
+        closefd(file);
+        return 0;
+    }
+    check(map(base,length,0x100002,file,0)==(long)base);
+    closefd(file);
+    struct params *p=(void*)(base+params_at);
+    int fd=call(425,4,p,0);
+    check(fd>=0 && p->sq==4 && p->cq==8);
+    long ring=map(0,4096,1,fd,0);
+    struct ring_op *sq=(void*)map(0,4096,1,fd,0x10000000);
+    check(ring>0 && (long)sq>0);
+    sq[0]=(struct ring_op){.data=0x290};
+    set(p->s.tail,1);
+    word before=0,after=0;
+    check(!four(135,0,0,&before,8));
+    check(six(426,fd,1,2,9,base+arg_at,24)==1);
+    check(get(p->s.head)==1 && get(p->c.tail)==1);
+    struct ring_result *cq=(void*)(ring+p->c.dropped_or_cqes);
+    check(cq->data==0x290 && !cq->res);
+    set(p->c.head,1);
+    check(six(426,fd,0,1,9,base+arg_at,24)==-62);
+    check(!four(135,0,0,&after,8) && after==before);
+    check(!unmap(base,length) && !unmap(ring,4096) && !unmap(sq,4096));
+    closefd(fd);
+    return 0;
+}
 int main(int argc,char **argv){
     if(argc>1){
         switch(argv[1][0]){
+            case 'a': return cold_enter(1);
+            case 'e': return cold_enter(0);
             case 'n': case 's': case 'v': return cold_socket(argv[1][0]);
             case 'w': return storage(1);
             case 'r': return storage(0);
@@ -400,7 +449,9 @@ int main(int argc,char **argv){
             default: return 253;
         }
     }
-    int rc=pipe_wait();
+    int rc=enter_tests();
+    if(rc)return rc;
+    rc=pipe_wait();
     if(rc)return rc<0?0:rc;
     rc=socket_wait();
     if(rc)return rc<0?0:rc;

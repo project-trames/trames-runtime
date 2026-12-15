@@ -383,7 +383,9 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
     );
     if exec::enabled()
         && (matches!(number, 135 | 293)
-            || (io || matches!(number, 22 | 441 | 72 | 73 | 129..=131 | 138 | 240 | 424))
+            // An immediately interrupted enter can return a positive submission
+            // count while a temporary signal mask is still in force.
+            || (io || matches!(number, 22 | 441 | 72 | 73 | 129..=131 | 138 | 240 | 424 | 426))
                 && process::interruptible())
     {
         Action::Deliver

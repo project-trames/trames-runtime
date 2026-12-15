@@ -13,7 +13,7 @@ use core::{
 };
 use trames_kernel::files::{
     uring::{
-        enter::{Decision, Wait},
+        enter::Decision,
         execution::{Execution, Pass, Step},
         request::{Clock, Operation, Request, TimerInput},
         resources::{Failure, Import},
@@ -426,8 +426,7 @@ impl Ring {
 pub(in crate::files) struct Enter {
     open: Open,
     submitted: u32,
-    minimum: u32,
-    timing: Wait<Duration>,
+    events: input::Events,
     sources: event::Sources,
     subscribed: bool,
     fault: Option<u64>,
@@ -438,33 +437,23 @@ pub(in crate::files) struct Enter {
 }
 impl Files {
     #[cfg_attr(not(ring_probe), allow(dead_code))]
-    pub(in crate::files) fn ring_enter(
-        &mut self,
-        args: [u64; 6],
-        mut timing: Wait<Duration>,
-    ) -> Result<wait::Call, u32> {
+    pub(in crate::files) fn ring_enter(&mut self, args: [u64; 6]) -> Result<wait::Call, u32> {
         let args = trames_kernel::files::uring::enter::normalize(args).map_err(|e| e.0)?;
         let open = self.ring_target(args, false).map_err(|e| e.0)?;
         let Object::Ring(ring) = &open.object else {
             unreachable!()
         };
-        timing.timeouts = ring.state.borrow().queue.timeout_completions;
         let submitted = ring.submit(self, args[1] as u32).map_err(|e| e.0)?;
         if submitted != 0 {
             self.ring_work
                 .entry(Rc::as_ptr(&open) as usize)
                 .or_insert_with(|| open.clone());
         }
-        let minimum = if args[3] & 1 != 0 {
-            (args[2] as u32).min(ring.pages.layout.cq_entries())
-        } else {
-            0
-        };
+        let events = input::Events::new(args, submitted, ring.pages.layout.cq_entries());
         Ok(wait::Call::RingEnter(Box::new(Enter {
             open,
             submitted,
-            minimum,
-            timing,
+            events,
             sources: Default::default(),
             subscribed: false,
             fault: None,
@@ -571,6 +560,8 @@ impl Enter {
                 r.error = Some(Errno(14));
                 r.import_pending = false;
             }
+        } else {
+            self.events.fail();
         }
     }
     pub(in crate::files) fn failure(&self, e: u32) -> ResultCode {
@@ -581,6 +572,12 @@ impl Enter {
         }
     }
     pub(in crate::files) fn run(&mut self, files: &mut Files) -> wait::Progress {
+        match self.advance(files) {
+            wait::Progress::Ready(result) => wait::Progress::Ready(self.events.finish(result)),
+            progress => progress,
+        }
+    }
+    fn advance(&mut self, files: &mut Files) -> wait::Progress {
         use wait::Progress;
         let slot = schedule::slot();
         self.clear(files, slot);
@@ -607,14 +604,14 @@ impl Enter {
         let state = ring.state.borrow();
         let count = ring.pages.layout.ready(&ring.pages, state.queue.tail);
         let (now, tick) = time::sample(1);
-        let interrupted = count < self.minimum && process::interruptible();
-        let mut deadline = match self.timing.poll(
-            count,
-            self.minimum,
-            state.queue.timeout_completions,
-            now,
-            interrupted,
-        ) {
+        let decision = match self
+            .events
+            .poll(files, count, state.queue.timeout_completions, now)
+        {
+            Ok(decision) => decision,
+            Err(page) => return Progress::Page(page),
+        };
+        let mut deadline = match decision {
             Decision::Ready(Ok(())) => return Progress::Ready(Ok(self.submitted.into())),
             Decision::Ready(Err(e)) => return Progress::Ready(self.failure(e.0)),
             Decision::Pending(d) => d,

@@ -8,6 +8,8 @@ mod direct;
 mod execution;
 #[cfg(ring_probe)]
 mod fixture;
+mod input;
+pub(super) use input::Setup;
 mod paths;
 mod registration;
 mod socket;

@@ -1,19 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! One original enter: submit first, then import GETEVENTS descriptors. Actual
-//! timeout/mask accesses are reached only when the initial CQ test needs a wait.
+//! One original enter: submit first, then import GETEVENTS descriptors. The
+//! timespec is part of the input. Lease a mask only if the CQ requires a wait.
 use super::*;
-use std::{sync::Mutex, time::Duration};
+use std::sync::Mutex;
+#[cfg(test)]
+use std::time::Duration;
 
 pub(super) use trames_kernel::files::uring::enter::normalize;
 use trames_kernel::files::uring::enter::{self as shared, Wait as Timing};
 pub(super) type Decision = shared::Decision<Instant>;
-#[derive(Clone, Copy)]
-struct Descriptor {
-    mask: u64,
-    size: u64,
-    timeout: u64,
-    minimum_us: u32,
-}
 struct Control {
     ring: Option<Arc<Uring>>,
     lease: Option<Arc<dyn trames_vfs::TemporaryMask>>,
@@ -152,15 +147,28 @@ pub(super) fn finish_attempt(control: &Option<Arc<EnterControl>>, attempt: IoAtt
         (_, attempt) => attempt,
     }
 }
+fn user_copy<'a>(
+    memory: &'a impl CpuMemory,
+    fault: &'a mut Option<trames_memory::PageFault>,
+) -> impl FnMut(u64, &mut [u8]) -> Result<()> + 'a {
+    move |at, out| {
+        memory.read(at, out).map_err(|e| {
+            if let trames_memory::MemoryError::Pending(page) = e {
+                *fault = Some(page);
+            }
+            Errno(14)
+        })
+    }
+}
+
 pub struct EnterInput {
     ring: Arc<Uring>,
     args: [u64; 6],
-    bytes: file_input::Bytes,
+    input: shared::Arguments,
     clock: Instant,
     submitted: Option<u32>,
-    descriptor: Option<Descriptor>,
+    descriptor: Option<shared::Descriptor>,
     wait_started: Option<Instant>,
-    deadline: Option<Option<Instant>>,
     timeouts: u32,
     control: Option<Arc<EnterControl>>,
     resources: trames_vfs::CgroupResourceContext,
@@ -175,12 +183,11 @@ impl EnterInput {
         Self {
             ring,
             args,
-            bytes: Default::default(),
+            input: Default::default(),
             clock,
             submitted: None,
             descriptor: None,
             wait_started: None,
-            deadline: None,
             timeouts: 0,
             control: None,
             resources,
@@ -271,34 +278,15 @@ impl EnterInput {
             }
         }
         let submitted = self.submitted.unwrap();
-        if submitted != self.args[1] as u32 || self.args[3] & 1 == 0 {
+        if !shared::getevents(&self.args, submitted) {
             return self.complete(source, Ok(submitted as u64));
         }
         if self.descriptor.is_none() {
-            let reader = file_input::Reader::new(memory, &self.bytes);
-            let result = (|| {
-                if self.args[3] & 8 == 0 {
-                    return Ok(Descriptor {
-                        mask: self.args[4],
-                        size: self.args[5],
-                        timeout: 0,
-                        minimum_us: 0,
-                    });
-                }
-                if self.args[5] != 24 {
-                    return Err(Errno(22));
-                }
-                let bytes = reader
-                    .read_array::<24>(self.args[4])
-                    .map_err(|_| Errno(14))?;
-                Ok(Descriptor {
-                    mask: crate::uring::u64_at(&bytes, 0),
-                    size: crate::uring::u32_at(&bytes, 8) as u64,
-                    timeout: crate::uring::u64_at(&bytes, 16),
-                    minimum_us: crate::uring::u32_at(&bytes, 12),
-                })
-            })();
-            if let Some(fault) = reader.fault() {
+            let mut fault = None;
+            let result = self
+                .input
+                .descriptor(&self.args, user_copy(memory, &mut fault));
+            if let Some(fault) = fault {
                 return self.page(source, fault, pid, target);
             }
             self.descriptor = Some(match result {
@@ -327,49 +315,26 @@ impl EnterInput {
             }
             self.wait_started = Some(Instant::now());
         }
-        let descriptor = self.descriptor.unwrap();
-        if self.deadline.is_none() {
-            let reader = file_input::Reader::new(memory, &self.bytes);
-            let result = crate::uring::time::enter_timeout(
-                &reader,
-                descriptor.timeout,
-                self.args[3] as u32,
-                self.clock,
-                self.wait_started.unwrap(),
-            );
-            if let Some(fault) = reader.fault() {
-                return self.page(source, fault, pid, target);
-            }
-            self.deadline = Some(match result {
-                Ok(deadline) => deadline,
-                Err(error) => return self.complete(source, Err(error)),
-            });
-        }
         if self.control.is_none() {
-            let reader = file_input::Reader::new(memory, &self.bytes);
-            let mask = (|| {
-                if descriptor.mask == 0 {
-                    return Ok(None);
-                }
-                if descriptor.size != 8 {
-                    return Err(Errno(22));
-                }
-                Ok(Some(
-                    u64::from_le_bytes(
-                        reader
-                            .read_array::<8>(descriptor.mask)
-                            .map_err(|_| Errno(14))?,
-                    ) & !((1 << 8) | (1 << 18)),
-                ))
-            })();
-            if let Some(fault) = reader.fault() {
+            let start = self.wait_started.unwrap();
+            let mut fault = None;
+            let result = self.input.parameters(
+                self.descriptor.unwrap(),
+                start.saturating_duration_since(self.clock),
+                user_copy(memory, &mut fault),
+            );
+            if let Some(fault) = fault {
                 return self.page(source, fault, pid, target);
             }
-            let mask = match mask {
-                Ok(mask) => mask,
+            let params = match result {
+                Ok(params) => params,
                 Err(error) => return self.complete(source, Err(error)),
             };
-            let lease = if let Some(mask) = mask {
+            let timing = match params.timing(self.timeouts, |d| start.checked_add(d)) {
+                Ok(timing) => timing,
+                Err(error) => return self.complete(source, Err(error)),
+            };
+            let lease = if let Some(mask) = params.mask {
                 let Some(lease) = source
                     .task_signal
                     .clone()
@@ -381,13 +346,6 @@ impl EnterInput {
             } else {
                 None
             };
-            let minimum = (descriptor.minimum_us != 0)
-                .then(|| {
-                    self.wait_started
-                        .unwrap()
-                        .checked_add(Duration::from_micros(descriptor.minimum_us as u64))
-                })
-                .flatten();
             self.control = Some(Arc::new(EnterControl {
                 task: pid,
                 args: self.args,
@@ -396,11 +354,7 @@ impl EnterInput {
                     ring: Some(self.ring.clone()),
                     lease,
                     reader: source.signal_reader.clone(),
-                    timing: Timing {
-                        deadline: self.deadline.unwrap(),
-                        minimum,
-                        timeouts: self.timeouts,
-                    },
+                    timing,
                     interrupted: false,
                     result: None,
                 }),

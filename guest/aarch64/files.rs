@@ -77,6 +77,7 @@ pub mod pidfd;
 #[path = "../common/pipe.rs"]
 mod pipe;
 pub(crate) use pipe::KeySink;
+#[path = "../common/poll.rs"]
 mod poll;
 pub(crate) mod pty;
 mod quota;
@@ -1067,7 +1068,7 @@ impl Files {
         }
         #[cfg(ring_probe)]
         if matches!(n, 425..=427) {
-            return self.probe_ring(n, args);
+            return self.ring_call(n, args);
         }
         if let Some(call) = self.begin(n, args) {
             return match call {
