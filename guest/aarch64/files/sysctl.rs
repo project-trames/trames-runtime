@@ -5,7 +5,7 @@ use super::{process, Root};
 use alloc::{format, vec::Vec};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use process::uts::Field;
-use trames_kernel::files::pipe::quota;
+use trames_kernel::files::{keyrings::Setting as KeySetting, pipe::quota};
 use trames_kernel::{
     credentials::capabilities,
     files::{sysctl::unsigned, MAX_FDS, MIN_NR_OPEN},
@@ -73,7 +73,7 @@ pub(crate) enum Setting {
     Threads,
     PidMax,
     LastCap,
-    Keys(bool),
+    Keys(KeySetting),
     Datagram,
 }
 impl Setting {
@@ -107,7 +107,7 @@ impl Setting {
             Self::Threads => THREADS.load(Relaxed),
             Self::PidMax => PID_MAX.load(Relaxed),
             Self::LastCap => capabilities::LAST,
-            Self::Keys(root) => keys.limit(root),
+            Self::Keys(setting) => keys.read(setting),
             Self::Datagram => DGRAM.load(Relaxed),
         };
         format!("{value}\n").into_bytes()
@@ -129,7 +129,7 @@ impl Setting {
             Self::FileMax => (0, i64::MAX as u64),
             Self::Threads => (1, (1 << 30) - 1),
             Self::PidMax => (301, 4194304),
-            Self::Keys(_) => (1, i32::MAX as u64),
+            Self::Keys(setting) => return keys.write(setting, bytes, pos).map_err(|e| e.0),
             Self::Datagram => (0, 1023),
             Self::FileNr | Self::LastCap | Self::Uts(_) => return Err(13),
         };
@@ -141,9 +141,9 @@ impl Setting {
                 Self::FileMax => FILE_MAX.store(value, Relaxed),
                 Self::Threads => THREADS.store(value as u32, Relaxed),
                 Self::PidMax => PID_MAX.store(value as u32, Relaxed),
-                Self::Keys(root) => keys.set_limit(root, value as u32),
                 Self::Datagram => DGRAM.store(value as u32, Relaxed),
                 Self::Pipe(_)
+                | Self::Keys(_)
                 | Self::FileNr
                 | Self::LastCap
                 | Self::Uts(_)
@@ -179,10 +179,11 @@ impl Root {
             b"/proc/sys/kernel/threads-max" => Setting::Threads,
             b"/proc/sys/kernel/pid_max" => Setting::PidMax,
             b"/proc/sys/kernel/cap_last_cap" => Setting::LastCap,
-            b"/proc/sys/kernel/keys/maxkeys" => Setting::Keys(false),
-            b"/proc/sys/kernel/keys/root_maxkeys" => Setting::Keys(true),
             b"/proc/sys/net/unix/max_dgram_qlen" => Setting::Datagram,
-            _ => Setting::Pipe(quota::Setting::at(name)?),
+            _ => match KeySetting::at(name) {
+                Some(setting) => Setting::Keys(setting),
+                None => Setting::Pipe(quota::Setting::at(name)?),
+            },
         })
     }
 }

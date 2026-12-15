@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original environment sysctl capabilities; no coordinator or service task.
 use super::*;
-use trames_kernel_files::pipe::quota as pipe_quota;
+use trames_kernel_files::{keyrings::Setting as KeySetting, pipe::quota as pipe_quota};
 pub(super) const PTRACE_SCOPE: &[u8] = b"/proc/sys/kernel/yama/ptrace_scope";
 pub(super) const MAX_USER_NAMESPACES: &[u8] = b"/proc/sys/user/max_user_namespaces";
 pub(super) const THREADS_MAX: &[u8] = b"/proc/sys/kernel/threads-max";
@@ -52,7 +52,7 @@ pub(super) enum Control {
     OverflowId(bool, Arc<user_namespace::OverflowIds>),
     UtsName(bool, Arc<readiness::ProcWatch>),
     Namei(Protection, Arc<NameiPolicy>),
-    KeyLimit(bool, Arc<KeyRegistry>),
+    KeyLimit(KeySetting, Arc<KeyRegistry>),
     MountMax(Arc<mounts::MountPolicy>),
     Pipe(pipe_quota::Setting, Arc<pipe_quota::Limits>),
     TaskIo {
@@ -158,7 +158,7 @@ impl Control {
             Self::Network(control) => return control.read(offset, count),
             Self::Namei(kind, policy) => policy.get(*kind),
             Self::PtraceScope(ns) => ns.ptrace_scope(),
-            Self::KeyLimit(root, keys) => keys.limit(*root),
+            Self::KeyLimit(setting, keys) => keys.read(*setting),
             Self::MountMax(policy) => policy.get(),
             Self::OverflowId(group, ids) => ids.get(*group),
             Self::NrOpen(limit) => limit.get(),
@@ -178,6 +178,12 @@ impl Control {
         let credentials = &caller.credentials;
         let tgid = caller.lock_owner;
         let n = match self {
+            Self::KeyLimit(setting, keys) => {
+                if !self.authorized(credentials, tgid) {
+                    return Err(Errno(13));
+                }
+                keys.write(*setting, bytes, offset)
+            }
             Self::Pipe(setting, limits) => {
                 if !self.authorized(credentials, tgid) {
                     return Err(Errno(13));
@@ -250,7 +256,6 @@ impl Control {
             Self::OverflowId(..)
             | Self::PtraceScope(_)
             | Self::Namei(..)
-            | Self::KeyLimit(..)
             | Self::MountMax(_)
             | Self::NrOpen(_)
             | Self::UserNamespaces(_, _) => {
@@ -275,9 +280,6 @@ impl Control {
                     }
                     Self::Namei(kind, policy) if value <= kind.max() => {
                         policy.0[*kind as usize].store(value, Ordering::Relaxed)
-                    }
-                    Self::KeyLimit(root, keys) if (1..=i32::MAX as u32).contains(&value) => {
-                        keys.set_limit(*root, value)
                     }
                     Self::MountMax(policy) if value > 0 => policy.set(value),
                     Self::NrOpen(limit)
@@ -421,15 +423,10 @@ impl Vfs {
             ))
         } else if let Some(kind) = Protection::at(path).filter(|_| self.uses_pseudo(path)) {
             Some(Control::Namei(kind, self.namei_policy.clone()))
-        } else if matches!(
-            path.as_ref(),
-            b"/proc/sys/kernel/keys/maxkeys" | b"/proc/sys/kernel/keys/root_maxkeys"
-        ) && self.uses_pseudo(path)
+        } else if let Some(setting) =
+            KeySetting::at(path.as_ref()).filter(|_| self.uses_pseudo(path))
         {
-            Some(Control::KeyLimit(
-                path.ends_with(b"/root_maxkeys"),
-                self.key_registry(),
-            ))
+            Some(Control::KeyLimit(setting, self.key_registry()))
         } else if let Some(setting) =
             pipe_quota::Setting::at(path.as_ref()).filter(|_| self.uses_pseudo(path))
         {

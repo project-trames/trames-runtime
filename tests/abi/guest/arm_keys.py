@@ -9,9 +9,9 @@ import tempfile
 from arm_debian import LD, LIB, bundle, run, userspace
 
 CASES = dict(a='session', b='errors', l='logon', u='user', g='graph', p='permissions',
-             v='revoke', n='invalidate', f='fork', e='exec', q='release', w='save',
+             v='revoke', n='invalidate', f='fork', e='exec', q='release', m='move', z='large-ring', w='save',
              i='cold-input', o='cold-output', d='denied-cold')
-NATIVE = 'ablugpvnf'
+NATIVE = 'ablugpvnfm'
 
 
 def main():
@@ -36,7 +36,7 @@ def main():
     archive = userspace(args.root, (), (LD, 'libc.so.6'), {'usr/bin/probe': args.probe.read_bytes()})
     for image in args.images:
         print(image, flush=True)
-        for scenario in (*NATIVE, 'e', 'q', 'wiod'):
+        for scenario in (*NATIVE, 'e', 'q', 'z', 'wiod'):
             with tempfile.TemporaryDirectory() as tmp:
                 folder = Path(tmp)
                 for k in scenario:

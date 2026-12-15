@@ -80,6 +80,48 @@ int main(int argc,char **argv){
     long id=add("user",name,data,9,r);
     check(id>0);
     switch(k){
+    case 'm':{
+        long a=add("keyring","src",0,0,r), b=add("keyring","dst",0,0,r);
+        check(a>0 && b>0 && key(30,id,r,a,2)==-22);
+        check(!key(30,id,r,a,1) && find(a,"user",name,0)==id);
+        check(key(30,id,r,b,0)==-2 && !key(30,id,r,r,1));
+        long old=add("user",name,"v",1,b);
+        check(old>0 && old!=id && key(30,id,a,b,1)==-17);
+        check(find(a,"user",name,0)==id && find(b,"user",name,0)==old);
+        check(!key(30,id,a,b,0) && find(b,"user",name,0)==id);
+        check(find(a,"user",name,0)==-126 && !key(8,id,a,0,0));
+        check(key(30,id,a,b,1)==-17 && !key(30,id,a,b,0));
+        check(readkey(a,0,0)==0 && readkey(b,0,0)==4);
+        check(key(30,b,r,b,0)==-35 && find(r,"keyring","dst",0)==b);
+        check(!key(5,id,0x2f010000,0,0) && key(30,id,b,a,0)==-13);
+        check(readkey(a,0,0)==0 && readkey(b,0,0)==4);
+        break;
+    }
+    case 'z':{
+        // Guest root, hold all objects live across lookup, read and fork.
+        char label[6]="k0000";
+        long last=0;
+        for(int i=0;i<4096;i++){
+            for(int j=0,x=i;j<4;j++,x/=10)label[4-j]='0'+x%10;
+            last=add("user",label,data,1,r);
+            check(last>0);
+        }
+        check(find(r,"user",label,0)==last && readkey(r,0,0)==4097*4);
+        static int list[4097];
+        check(readkey(r,list,4)==sizeof list && !list[0]);
+        check(readkey(r,list,sizeof list)==sizeof list);
+        int found=0;
+        for(int j=0;j<4097;j++)found+=list[j]==last;
+        check(found==1 && !key(2,last,data,9,0));
+        long pid=call(220,17,0,0);
+        if(!pid){
+            check(readkey(last,out,9)==9 && out[8]=='i');
+            check(!key(7,r,0,0,0));
+            return 0;
+        }
+        check(reap(pid) && readkey(r,0,0)==0 && readkey(last,out,9)==-126);
+        break;
+    }
     case 'u':
         check(readkey(id,0,0)==9 && readkey(id,out,3)==9 && out[2]==0 && out[3]==0);
         check(readkey(id,1,9)==-14 && key(2,id,1,9,0)==-14);

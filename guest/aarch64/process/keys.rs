@@ -6,7 +6,6 @@ use trames_kernel::files::{keyrings, Errno};
 
 impl keyrings::Domain for Initial {
     type Lock<T> = core::cell::RefCell<T>;
-    const MAX_LIVE: usize = 256;
     fn key_namespace_id(&self) -> u64 {
         1
     }
@@ -37,7 +36,10 @@ pub(crate) fn invoke(registry: &Registry, number: u32, args: [u64; 6]) -> Result
     if crate::arena::metadata_room() < 128 * 1024
         && !(number == 219 && matches!(args[0] as u32, 3 | 7 | 9 | 21))
     {
-        return Err(12);
+        registry.collect();
+        if crate::arena::metadata_room() < 128 * 1024 {
+            return Err(12);
+        }
     }
     schedule::with_state(|task| {
         let selection = task.keys.get_or_insert_with(Default::default);

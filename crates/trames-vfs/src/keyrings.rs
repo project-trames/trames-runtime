@@ -42,6 +42,8 @@ pub(super) type UserSessions = keyrings::UserSessions<UserNamespace>;
 use crate::{Credentials, Errno};
 #[cfg(test)]
 mod links;
+#[cfg(test)]
+mod quota;
 
 impl Vfs {
     pub fn key_registry(&self) -> Arc<KeyRegistry> {

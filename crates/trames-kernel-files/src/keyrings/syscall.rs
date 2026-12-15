@@ -108,18 +108,19 @@ impl<N: Domain> SessionKeys<N> {
                     .map(Reply::number)
             }
             11 => KeyOperation::Read,
+            30 => {
+                return self
+                    .move_key(registry, c, id, d as i32, e as i32, f as u32)
+                    .map(Reply::number)
+            }
             _ => return Err(Errno(95)),
         };
-        let (value, lease) = self.access_retained(registry, c, id, op)?;
+        let capacity = if d == 0 { 0 } else { e as usize };
+        let (value, lease) = self.access_sized(registry, c, id, op, capacity)?;
         let (bytes, capacity) = match value {
             KeyResult::Number(n) => return Ok(Reply::number(n)),
             KeyResult::Description(b) => (b, e as u32 as usize),
-            KeyResult::Bytes(b) => {
-                if d != 0 && e <= 4096 && e & 3 != 0 {
-                    return Err(Errno(22));
-                }
-                (b, e as usize)
-            }
+            KeyResult::Bytes(b) => (b, e as usize),
             KeyResult::Payload(b) => (b, e as usize),
         };
         let value = bytes.len() as u64;

@@ -45,21 +45,19 @@ impl Type {
     }
 }
 
-impl<N: Domain> Index<N> {
-    // Called under the registry guard on insert and replacement. Count a
-    // linked object once, including while held only by a pending read.
-    fn quota(&self, uid: u32, replace: i32, bytes: usize) -> Result<()> {
-        let mut left: usize = if uid == 0 { 25_000_000 } else { 20_000 };
-        for key in self.by_id.values().filter_map(Weak::upgrade) {
-            if key.uid == uid && key.id != replace {
-                left = left.saturating_sub(key.payload.guard().len());
-            }
+impl<N: Domain> Ring<N> {
+    fn replace(&self, registry: &KeyRegistry<N>, data: Vec<u8>) -> Result<()> {
+        let mut old = self.payload.guard();
+        if data.len() > old.len() {
+            self.charge.grow(
+                data.len() - old.len(),
+                registry.read(Setting::Bytes(self.uid == 0)),
+            )?;
+        } else if data.len() < old.len() {
+            self.charge.refund(old.len() - data.len());
         }
-        if bytes > left {
-            Err(Errno(122))
-        } else {
-            Ok(())
-        }
+        *old = data;
+        Ok(())
     }
 }
 
@@ -84,15 +82,13 @@ impl<N: Domain> SessionKeys<N> {
             let old = parent.links.guard().get(&label).cloned();
             if let Some(key) = old.filter(|k| k.live().is_ok()) {
                 links::check(&key, c, have, WRITE)?;
-                index.quota(key.uid, key.id, bytes.len())?;
-                *key.payload.guard() = bytes;
+                key.replace(registry, bytes)?;
                 return Ok(key.id as u64);
             }
         }
-        index.quota(c.fsuid, 0, bytes.len())?;
         let key = registry.allocate(&mut index, c, Kind::Child(kind, name, bytes), false)?;
         let id = key.id;
-        parent.links.guard().insert(key.label(), key);
+        parent.insert(registry, key)?;
         Ok(id as u64)
     }
 
@@ -104,15 +100,16 @@ impl<N: Domain> SessionKeys<N> {
         data: Vec<u8>,
     ) -> Result<u64> {
         let (key, have) = self.resolve(registry, c, id, false)?;
-        let index = registry.index.guard();
+        let mask = key.permissions.guard();
         key.live()?;
-        links::check(&key, c, have, WRITE)?;
+        if !key.allows(c, *mask, have, WRITE) {
+            return Err(Errno(13));
+        }
         if key.kind == Type::Ring {
             return Err(Errno(95));
         }
         key.kind.validate(&key.name, &data)?;
-        index.quota(key.uid, key.id, data.len())?;
-        *key.payload.guard() = data;
+        key.replace(registry, data)?;
         Ok(0)
     }
 
@@ -132,14 +129,12 @@ impl<N: Domain> SessionKeys<N> {
         }
         key.state
             .store(if invalidate { 126 } else { 128 }, Ordering::Relaxed);
-        key.links.guard().clear();
-        *key.payload.guard() = Vec::new();
+        key.clear_members();
+        key.replace(registry, Vec::new())?;
         if invalidate {
-            let label = key.label();
             for parent in index.by_id.values().filter_map(Weak::upgrade) {
-                let mut links = parent.links.guard();
-                if links.get(&label).is_some_and(|k| k.id == key.id) {
-                    links.remove(&label);
+                if parent.kind == Type::Ring {
+                    parent.remove(&key);
                 }
             }
         }

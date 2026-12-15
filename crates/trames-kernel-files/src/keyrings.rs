@@ -43,7 +43,6 @@ impl<T> Cell<T> for RefCell<T> {
 }
 
 pub trait Domain: Namespace + Default {
-    const MAX_LIVE: usize = usize::MAX;
     type Lock<T>: Cell<T>;
     fn key_namespace_id(&self) -> u64;
     fn key_sessions<'a>(&'a self, initial: &'a UserSessions<Self>) -> &'a UserSessions<Self> {
@@ -52,6 +51,8 @@ pub trait Domain: Namespace + Default {
 }
 mod links;
 mod objects;
+mod quota;
+pub use quota::Setting;
 mod syscall;
 use objects::Type;
 pub use syscall::{Input, Reply};
@@ -71,6 +72,7 @@ pub struct Ring<N: Domain> {
     gid: u32,
     namespace: u64,
     user_session: bool,
+    charge: quota::Charge,
     permissions: N::Lock<u32>,
     links: N::Lock<Members<N>>,
     kind: Type,
@@ -113,13 +115,37 @@ impl<N: Domain> Ring<N> {
 #[derive(Default)]
 struct Index<N: Domain> {
     last_id: i32,
+    sweep: usize,
+    accounts: BTreeMap<u32, Weak<quota::Usage>>,
     by_id: BTreeMap<i32, Weak<Ring<N>>>,
+}
+impl<N: Domain> Index<N> {
+    fn collect(&mut self) {
+        self.by_id.retain(|_, ring| ring.strong_count() != 0);
+        self.accounts.retain(|_, user| user.strong_count() != 0);
+        self.sweep = ((self.by_id.len() + self.accounts.len()) * 2).max(32);
+    }
+    fn next_id(&self) -> Result<i32> {
+        let mut id = self.last_id;
+        for _ in 0..=self.by_id.len() {
+            id = id.checked_add(1).unwrap_or(1);
+            if self
+                .by_id
+                .get(&id)
+                .is_none_or(|weak| weak.strong_count() == 0)
+            {
+                return Ok(id);
+            }
+        }
+        Err(Errno(28))
+    }
 }
 pub type UserSessions<N> = <N as Domain>::Lock<BTreeMap<(u32, bool), Arc<Ring<N>>>>;
 pub struct KeyRegistry<N: Domain> {
     initial_sessions: UserSessions<N>,
     index: N::Lock<Index<N>>,
     limits: [AtomicU32; 2],
+    bytes: [AtomicU32; 2],
 }
 impl<N: Domain> Default for KeyRegistry<N> {
     fn default() -> Self {
@@ -127,6 +153,7 @@ impl<N: Domain> Default for KeyRegistry<N> {
             initial_sessions: N::Lock::new(BTreeMap::new()),
             index: N::Lock::new(Index::default()),
             limits: [200, 1_000_000].map(AtomicU32::new),
+            bytes: [20_000, 25_000_000].map(AtomicU32::new),
         }
     }
 }
@@ -136,6 +163,10 @@ impl<N: Domain> KeyRegistry<N> {
     }
     pub fn set_limit(&self, root: bool, limit: u32) {
         self.limits[root as usize].store(limit, Ordering::Relaxed);
+    }
+    /// Reclaim dead weak slots before reporting real Guest memory pressure.
+    pub fn collect(&self) {
+        self.index.guard().collect();
     }
     fn user_ring(&self, c: &Identity<N>, session: bool) -> Result<Arc<Ring<N>>> {
         let mut rings = c
@@ -157,7 +188,7 @@ impl<N: Domain> KeyRegistry<N> {
             return Ok(user);
         }
         let ring = self.obtain(c, Kind::UserSession, false)?;
-        ring.links.guard().insert(user.label(), user);
+        ring.insert(self, user)?;
         rings.insert((c.uid, true), ring.clone());
         Ok(ring)
     }
@@ -176,11 +207,13 @@ impl<N: Domain> KeyRegistry<N> {
         } else {
             c.uid
         };
-        let mut charged = 0;
-        index.by_id.retain(|_, ring| ring.strong_count() != 0);
-        for ring in index.by_id.values().filter_map(Weak::upgrade) {
-            charged += u32::from(ring.uid == uid);
-            if let Kind::Named(name) = &kind {
+        // Drop stale weak references amortized over object churn. A fresh
+        // serial or payload update must not walk every key in the instance.
+        if index.by_id.len() + index.accounts.len() >= index.sweep {
+            index.collect();
+        }
+        if let Kind::Named(name) = &kind {
+            for ring in index.by_id.values().filter_map(Weak::upgrade) {
                 if ring.named
                     && ring.live().is_ok()
                     && ring.name.as_ref() == name.as_slice()
@@ -191,10 +224,7 @@ impl<N: Domain> KeyRegistry<N> {
                 }
             }
         }
-        if index.by_id.len() >= N::MAX_LIVE || !overrun && charged >= self.limit(uid == 0) {
-            return Err(Errno(122));
-        }
-        let id = index.last_id.checked_add(1).ok_or(Errno(28))?;
+        let id = index.next_id()?;
         let named = matches!(kind, Kind::Named(_) | Kind::Child(Type::Ring, _, _));
         let mut ty = Type::Ring;
         let mut payload = Vec::new();
@@ -226,7 +256,9 @@ impl<N: Domain> KeyRegistry<N> {
                 0x1f3f0000,
             ),
         };
+        let charge = quota::Charge::new(self, index, uid, name.len() + 1 + payload.len(), overrun)?;
         let ring = Arc::new(Ring {
+            charge,
             id,
             uid,
             gid,
@@ -326,7 +358,7 @@ impl<N: Domain> SessionKeys<N> {
                             .ok_or(Errno(126))?;
                         let possessed = selection
                             .as_ref()
-                            .is_some_and(|root| links::possessed(root, c, id));
+                            .is_some_and(|root| links::possessed(root, c, &ring));
                         (ring, possessed)
                     }
                 }
@@ -351,6 +383,16 @@ impl<N: Domain> SessionKeys<N> {
         c: &Identity<N>,
         id: i32,
         op: KeyOperation,
+    ) -> Result<(KeyResult, Option<KeyLease<N>>)> {
+        self.access_sized(registry, c, id, op, usize::MAX)
+    }
+    fn access_sized(
+        &self,
+        registry: &KeyRegistry<N>,
+        c: &Identity<N>,
+        id: i32,
+        op: KeyOperation,
+        capacity: usize,
     ) -> Result<(KeyResult, Option<KeyLease<N>>)> {
         let (ring, possessed) =
             self.resolve(registry, c, id, matches!(op, KeyOperation::Lookup(true)))?;
@@ -382,15 +424,28 @@ impl<N: Domain> SessionKeys<N> {
         let result = match op {
             KeyOperation::Lookup(_) => KeyResult::Number(ring.id as u64),
             KeyOperation::Read if ring.kind == Type::User => {
-                KeyResult::Payload(ring.payload.guard().clone())
+                let payload = ring.payload.guard();
+                if capacity < payload.len() {
+                    return Ok((KeyResult::Number(payload.len() as u64), None));
+                }
+                KeyResult::Payload(payload.clone())
             }
-            KeyOperation::Read => KeyResult::Bytes(
-                ring.links
-                    .guard()
-                    .values()
-                    .flat_map(|r| r.id.to_le_bytes())
-                    .collect(),
-            ),
+            KeyOperation::Read => {
+                let links = ring.links.guard();
+                let len = links.len() * size_of::<i32>();
+                if capacity <= 4096 && capacity & 3 != 0 {
+                    return Err(Errno(22));
+                }
+                if capacity < len {
+                    return Ok((KeyResult::Number(len as u64), None));
+                }
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(len).map_err(|_| Errno(12))?;
+                for key in links.values() {
+                    bytes.extend_from_slice(&key.id.to_le_bytes());
+                }
+                KeyResult::Bytes(bytes)
+            }
             KeyOperation::Describe => {
                 let uid = c.user_namespace.visible(false, ring.uid);
                 let gid = c.user_namespace.visible(true, ring.gid);

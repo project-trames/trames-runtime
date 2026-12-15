@@ -2320,7 +2320,10 @@ impl Vfs {
             b"/proc/sys/kernel/msgmax" => return Ok(regular(format!("{}\n", sysv_message::MSGMAX).into_bytes())),
             b"/proc/sys/kernel/msgmnb" => return Ok(regular(format!("{}\n", sysv_message::MSGMNB).into_bytes())),
             b"/proc/sys/kernel/msgmni" => return Ok(regular(format!("{}\n", sysv_message::MSGMNI).into_bytes())),
-            name @ (b"/proc/sys/kernel/keys/maxkeys" | b"/proc/sys/kernel/keys/root_maxkeys") => return Ok(Some((file(format!("{}\n", self.key_registry().limit(name.ends_with(b"/root_maxkeys"))).into_bytes()), 0o100644))),
+            name @ (b"/proc/sys/kernel/keys/maxkeys" | b"/proc/sys/kernel/keys/root_maxkeys" | b"/proc/sys/kernel/keys/maxbytes" | b"/proc/sys/kernel/keys/root_maxbytes") => {
+                let setting = trames_kernel_files::keyrings::Setting::at(name).unwrap();
+                return Ok(Some((file(format!("{}\n", self.key_registry().read(setting)).into_bytes()), 0o100644)));
+            }
             b"/proc/sys/kernel/pid_max" => return Ok(regular(b"2147483647\n".to_vec())),
             b"/proc/sys/kernel/threads-max" => return Ok(Some((file(format!("{task_limit}\n").into_bytes()), 0o100644))),
             name if perf::Setting::at(name).is_some() => {
@@ -3153,7 +3156,12 @@ impl Vfs {
                 .map(|s| s.as_bytes().to_vec())
                 .collect(),
             b"/proc/sys/kernel/yama" => vec![b"ptrace_scope".to_vec()],
-            b"/proc/sys/kernel/keys" => vec![b"maxkeys".to_vec(), b"root_maxkeys".to_vec()],
+            b"/proc/sys/kernel/keys" => vec![
+                b"maxkeys".to_vec(),
+                b"maxbytes".to_vec(),
+                b"root_maxkeys".to_vec(),
+                b"root_maxbytes".to_vec(),
+            ],
             b"/proc/sys/kernel" => [
                 "keys",
                 "yama",

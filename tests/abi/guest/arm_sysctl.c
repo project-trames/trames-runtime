@@ -26,7 +26,8 @@ static long number(long fd){
 }
 static int basics(void){
     const char *paths[]={nr,count,maximum,threads,pids,cap,dgrams,quota,
-                         "/proc/sys/kernel/keys/maxkeys"};
+                         "/proc/sys/kernel/keys/maxkeys","/proc/sys/kernel/keys/root_maxbytes",
+                         "/proc/sys/kernel/keys/maxbytes"};
     for(word i=0;i<sizeof paths/sizeof paths[0];i++){
         long fd=open(paths[i],0);
         word fs[16],st[16];
@@ -148,6 +149,23 @@ static int keys(void){
     check(ring>0 && six(217,"user","x","a",1,ring,0)>0);
     check(six(217,"user","y","b",1,ring,0)==-122);
     check(put(fd,"3")==1 && six(217,"user","y","c",1,ring,0)>0);
+    long bytes=open("/proc/sys/kernel/keys/root_maxbytes",2);
+    long user=open("/proc/sys/kernel/keys/maxbytes",2);
+    check(bytes>=0 && number(bytes)==25000000 && user>=0 && number(user)==20000);
+    check(put(bytes,"0")==-22 && put(user,"2147483648")==-22);
+    // _ses plus NUL, two one-character names including NUL, two one-byte
+    // payloads and two links cost 5 + 2*(2+1+4) = 19 bytes.
+    check(put(fd,"9")==1 && put(bytes,"19")==2);
+    long x=six(217,"user","x","c",1,ring,0);
+    check(x>0 && six(217,"user","x","cc",2,ring,0)==-122);
+    check(six(219,2,x,"cc",2,0,0)==-122 && six(219,11,x,buf,1,0,0)==1 && buf[0]=='c');
+    check(!six(219,7,ring,0,0,0,0) && put(bytes,"11")==2);
+    check(six(217,"user","x","a",1,ring,0)==-122);
+    check(put(bytes,"12")==2 && six(217,"user","x","a",1,ring,0)>0);
+    check(put(user,"10")==2 && !call(146,1000,0,0));
+    check(put(user,"20")==-13);
+    // The parent link still charges root, the payload belongs to the caller.
+    check(six(217,"user","y","c",1,ring,0)==-122);
     return 0;
 }
 static int shadow(void){
