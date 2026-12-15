@@ -47,6 +47,8 @@
 
 [第 298 批](../validation/common-kernel-hosted-elf-20261216.md)移除执行输入的 256 MiB 门槛，五端启动与原 Session 使用文件范围读取。Guest 已删除重复的 ELF 元数据恢复循环和程序头地址算法，页表安装、任务与文件对象仍待合并。普通库 std 候选 722 处，含同步 561 处。
 
+[第 299 批](../validation/common-kernel-hosted-dependencies-20261216.md)改为逐目标解析 Session 的实际依赖，将 engine、bridge、graphics 纳入统一迁移。14 个通用库和 8 个适配库单列，原 11 库的引用数只作为历史基线。裸目标依然会引入宿主特性，需要沿实际依赖边解除。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
