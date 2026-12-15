@@ -320,6 +320,7 @@ fn retire(task: Key, status: u64) {
         family::cancel_wait();
         family::pidfd::retire(task);
         if let Some((code, fatal)) = family::leave(task, status) {
+            super::files::release_image(current().tgid);
             super::interval::release();
             if memory::bank() != 0 {
                 let pid = current().tgid;

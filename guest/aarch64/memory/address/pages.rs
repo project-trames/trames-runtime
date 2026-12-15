@@ -37,8 +37,8 @@ struct Page {
     open: Option<Rc<Description>>,
     file: Option<Frame>,
     private: Option<Private>,
-    source: u32, // immutable archive address, zero otherwise
-    length: u16, // zero with a nonzero source denotes a full page beyond EOF
+    source: usize, // immutable archive address, zero otherwise
+    length: u16,   // zero with a nonzero source denotes a full page beyond EOF
     rights: Permissions,
     resident: bool,
     zero: bool,
@@ -263,19 +263,16 @@ pub(crate) fn retire_files() {
     context::select(id);
 }
 pub(crate) fn release_files() {
-    // SAFETY: terminal VM exit, no further translations or frame reuse.
+    // Terminal VM exit can leave several address spaces alive. Unpin
+    // archive buckets as well as file descriptions before the heap audit.
+    context::detach();
     for id in 0..BANKS {
-        let m = unsafe { &mut *metadata(id) };
-        if m.files != 0 {
-            for i in m.touched.indices() {
-                let p = &mut m.pages[i];
-                p.file = None;
-                p.open = None;
-            }
-            m.files = 0;
-            m.volume = 0;
-        }
+        context::recycle(id);
+        // SAFETY: no further translations or frame reuse in any bank.
+        unsafe { (&mut *metadata(id)).clear(id) };
+        sparse::reset(id);
     }
+    assert_eq!(frames::bytes(), (0, 0));
 }
 
 pub fn mdwe(a: [u64; 6]) -> Result<u64, u32> {
@@ -341,7 +338,7 @@ pub fn install(va: u64, rights: Permissions, data: PageData<'_>) {
                     source: if bytes.is_empty() {
                         0
                     } else {
-                        bytes.as_ptr() as u32
+                        bytes.as_ptr() as usize
                     },
                     length: bytes.len() as u16,
                     ..EMPTY
@@ -647,7 +644,7 @@ impl Mapping {
                 if let Source::Archive(bytes, _) = self.source {
                     let offset = a[5] as usize + (i - first) * PAGE_SIZE as usize;
                     let part = bytes.get(offset..).unwrap_or(&bytes[..0]);
-                    p.source = part.as_ptr() as u32;
+                    p.source = part.as_ptr() as usize;
                     p.length = part.len().min(PAGE_SIZE as usize) as u16;
                 }
                 m.mark(i);

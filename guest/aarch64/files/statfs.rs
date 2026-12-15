@@ -29,6 +29,7 @@ impl Files {
                     | b"/proc/uptime"
                     | b"/proc/self"
                     | b"/proc/self/fd"
+                    | b"/proc/self/exe"
                     | b"/proc/self/stat"
                     | b"/proc/self/status"
                     | b"/proc/self/comm"

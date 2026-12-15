@@ -10,7 +10,7 @@ use alloc::{boxed::Box, format, rc::Rc};
 use trames_kernel::files::oom::Adjustment;
 
 const FIXED: usize = PROC.len();
-const NAMES: [&[u8]; 9] = [
+const NAMES: [&[u8]; 10] = [
     b"",
     b"comm",
     b"stat",
@@ -20,6 +20,7 @@ const NAMES: [&[u8]; 9] = [
     b"mounts",
     b"oom_score",
     b"oom_score_adj",
+    b"exe",
 ];
 const LIMIT: usize = 813;
 const _: () = assert!(NAMES.len() * LIMIT <= WIDTH - FIXED);
@@ -37,6 +38,9 @@ const COOKIE: usize = MAX + 2;
 
 struct Row {
     pid: u32,
+    // Exec belongs to the process, not fs_struct. A thread may unshare
+    // cwd without splitting the image or extending its lifetime.
+    image: Option<crate::files::ExecFiles>,
     oom: Adjustment,
     paths: [u8; PATH_BYTES],
     offsets: [u8; NAMES.len() + 1],
@@ -44,7 +48,7 @@ struct Row {
     pin: Rc<()>,
 }
 impl Row {
-    fn new(pid: u32, oom: Adjustment) -> Self {
+    fn new(pid: u32, oom: Adjustment, image: Option<crate::files::ExecFiles>) -> Self {
         let base = format!("/proc/{pid}").into_bytes();
         // All paths, even with a ten-digit PID, fit in one row.
         let mut paths = [0; PATH_BYTES];
@@ -63,6 +67,7 @@ impl Row {
         }
         Self {
             pid,
+            image,
             oom,
             paths,
             offsets,
@@ -115,14 +120,60 @@ impl Root {
         let oom = parent
             .map(|p| self.adjustment(p).unwrap().fork())
             .unwrap_or_default();
+        let image = parent.and_then(|p| {
+            self.3
+                .processes
+                .0
+                .iter()
+                .find(|r| r.live && r.pid == p)?
+                .image
+                .clone()
+        });
         let rows = &mut self.3.processes.0;
         if let Some(row) = rows.iter_mut().find(|row| row.reusable()) {
-            **row = Row::new(pid, oom);
+            **row = Row::new(pid, oom, image);
         } else {
             assert!(rows.len() < LIMIT);
-            rows.push(Box::new(Row::new(pid, oom)));
+            rows.push(Box::new(Row::new(pid, oom, image)));
         }
     }
+    pub fn set_image(&mut self, pid: u32, image: Option<crate::files::ExecFiles>) {
+        self.3
+            .processes
+            .0
+            .iter_mut()
+            .find(|r| r.live && r.pid == pid)
+            .unwrap()
+            .image = image;
+    }
+
+    // Follow the pinned object, not the printable name. A numeric link
+    // and an O_PATH handle keep their target process across fork/exec.
+    pub fn exe_target(&self, id: usize, opener: Option<u32>) -> Option<Result<usize, u32>> {
+        let (pid, leaf) = self.proc_target(id, opener.unwrap_or(0))?;
+        if leaf != b"exe" {
+            return None;
+        }
+        Some(self.image_node(pid))
+    }
+
+    fn image_node(&self, pid: u32) -> Result<usize, u32> {
+        let own = crate::schedule::current().tgid;
+        let pid = if pid == 0 { own } else { pid };
+        let image = self
+            .3
+            .processes
+            .0
+            .iter()
+            .find(|r| r.live && r.pid == pid)
+            .and_then(|r| r.image.as_ref())
+            .ok_or(2u32)?;
+        if pid != own {
+            crate::schedule::target(pid, crate::process::inspect_proc).map_err(|_| 2u32)??;
+        }
+        Ok(image.0.image_path(self))
+    }
+
     pub fn proc_reap(&mut self, pid: u32) {
         self.3
             .processes
@@ -161,6 +212,7 @@ impl Root {
             name: row.path(k),
             mode: match NAMES[k] {
                 b"" => DIR | 0o555,
+                b"exe" => LINK | 0o777,
                 b"oom_score_adj" => FILE | 0o644,
                 _ => FILE | 0o444,
             },
@@ -237,7 +289,10 @@ impl Root {
     // description passed to another process keeps the original target.
     pub fn task_node(&self, id: usize, opener: Option<u32>) -> Node<'_> {
         let mut node = self.node(id);
-        if !node.name.ends_with(b"/oom_score_adj") && !node.name.ends_with(b"/oom_score") {
+        if !node.name.ends_with(b"/exe")
+            && !node.name.ends_with(b"/oom_score_adj")
+            && !node.name.ends_with(b"/oom_score")
+        {
             return node;
         }
         if let Some((pid, _)) = self.proc_target(

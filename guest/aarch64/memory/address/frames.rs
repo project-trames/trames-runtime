@@ -21,9 +21,6 @@ struct State {
     cached: usize,
     next: usize,
     used: [u64; COUNT / 64],
-    // Weak index by exact 512-byte tar offset. The last mapping removes
-    // its entry before the frame can be reused. Partial ELF tails stay private.
-    archive: [u32; ARCHIVE_MAX / 512],
 }
 
 fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
@@ -85,10 +82,19 @@ pub(super) fn retain(pa: u64) {
     }
 }
 
+// One-based tar sectors fit in u32 even when archive pointers don't.
+// A fault can arrive in a non-preemptible copyout. The direct weak index
+// lives in its own demand-zero grant and never borrows the boot allocator.
+const _: () = assert!(ARCHIVE_MAX / 512 <= u32::MAX as usize);
+fn entry(sector: u32) -> *mut u32 {
+    (INDEX as *mut u32).wrapping_add(sector as usize - 1)
+}
+
 fn forget(source: u32) {
     if source != 0 {
         with(|s| {
-            s.archive[(source as usize - ARCHIVE) / 512] = 0;
+            // SAFETY: the last owner or writable promotion retires this entry.
+            unsafe { entry(source).write(0) };
             s.cached -= 1;
         });
     }
@@ -192,24 +198,27 @@ impl Private {
         let source = data.as_ptr() as usize;
         if data.len() != PAGE_SIZE as usize
             || !source.is_multiple_of(512)
-            || !(ARCHIVE..ARCHIVE + ARCHIVE_MAX).contains(&source)
+            || !(ARCHIVE..=ARCHIVE + ARCHIVE_MAX - PAGE_SIZE as usize).contains(&source)
         {
             return Self::new(data);
         }
-        let key = (source - ARCHIVE) / 512;
-        let pfn = with(|s| NonZeroU32::new(s.archive[key]));
+        let sector = ((source - ARCHIVE) / 512 + 1) as u32;
+        // SAFETY: only the dynamic vCPU accesses this index. The input
+        // is a valid slice of the granted archive, not just a raw IPA.
+        let slot = entry(sector);
+        let pfn = unsafe { NonZeroU32::new(slot.read()) };
         let mut frame = if let Some(pfn) = pfn {
             retain(u64::from(pfn.get()) * PAGE_SIZE);
             Self { pfn, source: 0 }
         } else {
             let frame = Self::new(data);
             with(|s| {
-                s.archive[key] = frame.pfn.get();
+                unsafe { slot.write(frame.pfn.get()) };
                 s.cached += 1;
             });
             frame
         };
-        frame.source = source as u32;
+        frame.source = sector;
         frame
     }
 

@@ -53,11 +53,20 @@ struct Plan {
 
 impl Plan {
     fn parse<A: GuestAbi>(
-        header: Header<'_, A>,
+        mut header: Header<'_, A>,
         bias: u64,
         length: usize,
         archive: Option<&'static [u8]>,
     ) -> Result<Self, u32> {
+        // Keep the interval above brk contiguous for top-down mmap.
+        // PT_INTERP must not bisect the arena or overlap the program.
+        let bias = if bias == BASE {
+            bias
+        } else {
+            header
+                .place_high(BASE + SIZE, 65536)
+                .map_err(|_| 0xe014u32)?
+        };
         let interpreter = header.interpreter.map(<[u8]>::to_vec);
         let mut segments: Vec<Segment> = Vec::new();
 

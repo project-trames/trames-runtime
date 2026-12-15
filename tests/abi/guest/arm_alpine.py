@@ -15,7 +15,8 @@ from arm import RAM, TEXT, TEXT_IPA
 
 INTERP = '/lib/ld-musl-aarch64.so.1'
 MIB = 1 << 20
-MAX_VOLUME = 192 * MIB
+ARCHIVE_BASE = 28 << 30
+MAX_VOLUME = (1 << 36) - ARCHIVE_BASE
 ENV = {'HOME': '/', 'PATH': '/bin:/usr/bin', 'PWD': '/', 'LABEL': 'trames'}
 CASES = [
     ('args', ['/bin/sh', '-c', 'echo "$LABEL $0 $# $1 $2 $((6*7))"; exit 37',
@@ -72,9 +73,12 @@ def files(rootfs, temp):
         offsets = [archive.getmember('.' + path).offset_data for path in ('/bin/busybox', INTERP)]
         offsets.append(archive.getmember('./bin/sh').offset)
     with gzip.open(rootfs, 'rb') as stream:
-        volume = stream.read(MAX_VOLUME + 1)
-    if len(volume) > MAX_VOLUME:
-        raise ValueError('oversized archive')
+        volume = bytearray()
+        while chunk := stream.read(MIB):
+            if len(volume) + len(chunk) > MAX_VOLUME:
+                raise ValueError('oversized archive')
+            volume.extend(chunk)
+    volume = bytes(volume)
     return binaries, offsets, volume
 
 
@@ -97,7 +101,9 @@ def bundle(image, volume, argv, stdin, environ=ENV, *, store_mount=None):
     ram = bytearray(image.read_bytes())
     if len(ram) != RAM:
         raise ValueError('expected ARM boot template')
-    ram[0x11f000:0x170000] = bytes(0x51000)
+    # Preserve the kernel's archive ABI tag, including on old templates.
+    ram[0x11f000:0x11f0d8] = bytes(0xd8)
+    ram[0x11f0e0:0x170000] = bytes(0x51000 - 0xe0)
     # Private EL1 cache and fixed storage transfer windows. Static ELF
     # launches still map their entire boot input read-only.
     for address in range(0x134000, 0x170000, 4096):
@@ -132,7 +138,8 @@ def bundle(image, volume, argv, stdin, environ=ENV, *, store_mount=None):
 
 def run(runner, path, ram, expected, code, store=None, control='--store', process=False, directory=None, reads=None,
         terminal=None, power=None, expected_missing=(), child_signal=None):
-    path.write_bytes(ram)
+    if ram is not None:  # Sparse grant tests supply an already populated image.
+        path.write_bytes(ram)
     mode = ['--exec'] if store is None else [control, *store]
     if terminal is None:
         result = subprocess.run([runner, path, *mode], capture_output=True, text=True, timeout=8)
@@ -177,9 +184,32 @@ def run(runner, path, ram, expected, code, store=None, control='--store', proces
     return calls, faults, stack, ns, sorted(missing)
 
 
+def sparse_archive(runner, path, image, volume, size):
+    # Place both BusyBox and its ELF interpreter at the high end. Each
+    # unreferenced extent fits a ustar size field, even at the IPA limit.
+    ram = bundle(image, volume, ['/bin/sh', '-c', 'echo high; exit 37'], b'')
+    struct.pack_into('<Q', ram, 0x11f050, size)
+    with path.open('wb') as out:
+        out.write(memoryview(ram)[:RAM])
+        space = size - (len(volume) + 511) // 512 * 512
+        while space:
+            chunk = min(space, 8 << 30)
+            header = tarfile.TarInfo('./hole-' + str(space))
+            header.size = chunk - 512
+            out.write(header.tobuf(tarfile.USTAR_FORMAT))
+            out.seek(header.size, 1)
+            space -= chunk
+        out.write(volume)
+        out.truncate(RAM + size)
+    run(runner, path, None, b'high\n', 0x4d350025)
+    print('archive high end', size, flush=True)
+
+
 def check_archive_grants(runner, path, image, volume):
+    for size in ((4 << 30) + 2 * MIB, MAX_VOLUME):
+        sparse_archive(runner, path, image, volume, size)
     # Zero trailing tar blocks let the same executable test each slot.
-    for size in (10 * MIB + 1, MAX_VOLUME):
+    for size in (10 * MIB + 1, 192 * MIB + 1):
         if size < len(volume):
             continue
         ram = bundle(image, volume.ljust(size, b'\0'), ['/bin/sh', '-c', 'exit 37'], b'')
@@ -190,6 +220,11 @@ def check_archive_grants(runner, path, image, volume):
         print('archive grant', size, len(ram) - RAM, flush=True)
     # A pre-extension template with enough trailing archive bytes to
     # satisfy the new minimum size must still fail before entering EL1.
+    old = bundle(image, volume.ljust(12 * MIB, b'\0'), ['/bin/sh'], b'')
+    struct.pack_into('<Q', old, 0x11f0d8, 0)
+    path.write_bytes(old)
+    if subprocess.run([runner, path, '--exec'], capture_output=True, timeout=8).returncode != 2:
+        raise ValueError('accepted old archive ABI')
     old = bundle(image, volume.ljust(12 * MIB, b'\0'), ['/bin/sh'], b'')
     struct.pack_into('<Q', old, 0x3000 + (TEXT >> 21) * 8, 0)
     del old[TEXT_IPA:RAM]

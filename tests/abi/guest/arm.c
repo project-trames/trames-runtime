@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Trusted AArch64 fixture. Normally one EL1 entry and one terminal MMIO.
 // --pause additionally forces asynchronous stops without editing guest state.
+#ifdef __linux__
+#define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <pthread.h>
 #include <poll.h>
@@ -28,9 +31,8 @@
 #endif
 
 enum { TEXT_IPA = 4 << 20, TEXT_VA = 260 << 20, TEXT_BYTES = 2 << 20,
-       RAM = TEXT_IPA + TEXT_BYTES, ENDPOINT = 6 << 20, VOLUME = 704 << 20, CAPACITY = 10 << 20,
-       MAX_VOLUME = 192 << 20, BLOCK_BYTES = 2 << 20 };
-static size_t volume_bytes = CAPACITY;
+       RAM = TEXT_IPA + TEXT_BYTES, ENDPOINT = 6 << 20, CAPACITY = 10 << 20, BLOCK_BYTES = 2 << 20 };
+static size_t volume_bytes = CAPACITY, index_bytes;
 
 // Optional diagnostics for a frozen PID 1. The single-vCPU launch leaves
 // the report and console mapped until exit. Never treat a timeout as a
@@ -65,10 +67,11 @@ enum { CHILD_BASE = 400 << 20, CHILD_BYTES = 110 << 20,
        SPARSE_DATA = 32 << 20, SPARSE_BYTES = UINT64_C(16) * SPARSE_STRIDE,
        // Sparse data for Guest-owned clean file pages. The first 2 MiB
        // holds EL1 metadata and is never exposed through an EL0 PTE.
-       FILE_BASE = 896 << 20, FILE_BYTES = 128 << 20 };
+       FILE_BASE = 896 << 20, FILE_BYTES = 128 << 20,
+       INDEX_BASE = 1 << 30, VOLUME = SPARSE_BASE + SPARSE_BYTES, MAX_VOLUME = (UINT64_C(1) << 36) - VOLUME };
 _Static_assert(RAM <= ENDPOINT && TEXT_VA + TEXT_BYTES <= CHILD_BASE &&
-               CHILD_BASE + CHILD_BYTES <= VOLUME && VOLUME + MAX_VOLUME <= FILE_BASE &&
-               FILE_BASE + FILE_BYTES <= USER_BASE && (uint64_t)USER_BASE + USER_BYTES <= EXEC_BASE &&
+               CHILD_BASE + CHILD_BYTES <= FILE_BASE &&
+               FILE_BASE + FILE_BYTES <= INDEX_BASE && INDEX_BASE + MAX_VOLUME / 512 * 4 <= (UINT64_C(2) << 30) && (uint64_t)USER_BASE + USER_BYTES <= EXEC_BASE &&
                (uint64_t)EXEC_BASE + EXEC_BYTES <= SPARSE_BASE &&
                (uint64_t)SPARSE_BASE + SPARSE_BYTES <= (UINT64_C(1) << 36),
                "overlapping Guest grants");
@@ -333,6 +336,8 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
                         HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
         CHECK(hv_vm_map(ram + RAM + volume_bytes + CHILD_BYTES + USER_BYTES,
                         SPARSE_BASE, SPARSE_BYTES, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+        CHECK(hv_vm_map(ram + RAM + volume_bytes + CHILD_BYTES + USER_BYTES + SPARSE_BYTES,
+                        INDEX_BASE, index_bytes, HV_MEMORY_READ | HV_MEMORY_WRITE));
         if (exec_scratch) {
             CHECK(hv_vm_map(ram + ram_size - FILE_BYTES - EXEC_BYTES, EXEC_BASE, EXEC_BYTES,
                             HV_MEMORY_READ | HV_MEMORY_WRITE));
@@ -481,6 +486,11 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
             .userspace_addr = (uintptr_t)(ram + RAM + volume_bytes + CHILD_BYTES + USER_BYTES),
         };
         CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
+        region = (struct kvm_userspace_memory_region){
+            .slot = 7, .guest_phys_addr = INDEX_BASE, .memory_size = index_bytes,
+            .userspace_addr = (uintptr_t)(ram + RAM + volume_bytes + CHILD_BYTES + USER_BYTES + SPARSE_BYTES),
+        };
+        CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
         if (exec_scratch) {
             region = (struct kvm_userspace_memory_region){
                 .slot = 4, .guest_phys_addr = EXEC_BASE, .memory_size = EXEC_BYTES,
@@ -548,6 +558,36 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
 
 #include "arm_smp.h"
 
+// Keep a private snapshot for the lifetime of immutable Guest references.
+// Skip holes in sparse archives so untouched pages stay demand-zero.
+static bool snapshot(int fd, unsigned char *ram, off_t start, off_t end) {
+    for (off_t pos = start; pos < end;) {
+        off_t limit = end;
+#if defined(SEEK_DATA) && defined(SEEK_HOLE)
+        off_t data = lseek(fd, pos, SEEK_DATA);
+        if (data < 0) {
+            if (errno == ENXIO) break;
+            if (errno != EINVAL && errno != ENOTSUP) return false;
+        } else {
+            if (data < pos) return false;
+            if (data >= end) break;
+            pos = data;
+            off_t hole = lseek(fd, pos, SEEK_HOLE);
+            if (hole <= pos) return false;
+            if (hole < limit) limit = hole;
+        }
+#endif
+        while (pos < limit) {
+            size_t bytes = limit - pos > BLOCK_BYTES ? BLOCK_BYTES : (size_t)(limit - pos);
+            ssize_t n = pread(fd, ram + pos, bytes, pos);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            pos += n;
+        }
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     tty = argc == 3 && !strcmp(argv[2], "--tty");
 #ifdef GUEST_STORE
@@ -602,16 +642,22 @@ int main(int argc, char **argv) {
         // The file length, not the archive header, bounds the stage-2 grant.
         struct stat st;
         if (fstat(fileno(file), &st) || st.st_size < RAM + CAPACITY ||
-            st.st_size > RAM + MAX_VOLUME || st.st_size % BLOCK_BYTES) return 2;
+            (uint64_t)st.st_size > RAM + MAX_VOLUME || st.st_size % BLOCK_BYTES) return 2;
         volume_bytes = (size_t)st.st_size - RAM;
+        size_t index = volume_bytes / 512 * sizeof(uint32_t);
+        index_bytes = (index + BLOCK_BYTES - 1) / BLOCK_BYTES * BLOCK_BYTES;
     }
-    if (launch) ram_size = RAM + volume_bytes + CHILD_BYTES + USER_BYTES + SPARSE_BYTES;
+    if (launch) ram_size = RAM + volume_bytes + CHILD_BYTES + USER_BYTES + SPARSE_BYTES + index_bytes;
     if (exec_scratch) ram_size += EXEC_BYTES + FILE_BYTES;
     size_t image_size = launch ? RAM + volume_bytes : RAM;
     unsigned char *ram = allocate_ram(launch);
     if (ram == MAP_FAILED) { perror("mmap guest RAM"); return 2; }
-    if (fread(ram, 1, image_size, file) != image_size ||
-        fgetc(file) != EOF || ferror(file)) return 2;
+    int fd = fileno(file);
+    struct stat after;
+    if (!snapshot(fd, ram, 0, RAM)) return 2;
+    if (launch && (*(uint64_t *)(ram + 0x11f0d8) != 0x41524348 ||
+                   !snapshot(fd, ram, RAM, (off_t)image_size))) return 2;
+    if (fstat(fd, &after) || after.st_size != (off_t)image_size) return 2;
     fclose(file);
     // An old boot image followed by a large volume can have a valid
     // total length but lacks the dedicated kernel text translation.
@@ -624,6 +670,9 @@ int main(int argc, char **argv) {
         *(uint64_t *)(ram + 0x11f0b0) = CHILD_BASE + CHILD_BYTES;
         *(uint64_t *)(ram + 0x11f0b8) = volume_bytes;
         *(uint64_t *)(ram + 0x11f0c0) = SPARSE_BASE;
+        *(uint64_t *)(ram + 0x11f0d8) = VOLUME;
+        *(uint64_t *)(ram + 0x11f0e0) = INDEX_BASE;
+        *(uint64_t *)(ram + 0x11f0e8) = index_bytes;
         stream_setup(ram);
         if (!tty && getenv("TRAMES_GUEST_TIMEOUT_REPORT")) {
             atomic_store_explicit(&diagnostic, ram, memory_order_relaxed);

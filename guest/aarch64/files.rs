@@ -129,6 +129,14 @@ pub(crate) struct Description {
     control: Option<alloc::boxed::Box<transfer::Control>>,
     endpoint: Option<alloc::boxed::Box<Endpoint>>,
 }
+impl Description {
+    pub(crate) fn image_path(&self, root: &Root) -> usize {
+        let Object::Node(id) = self.object else {
+            unreachable!()
+        };
+        root.pinned_path(id, self._mount.as_ref())
+    }
+}
 impl Drop for Description {
     fn drop(&mut self) {
         self.release_locks();
@@ -208,7 +216,6 @@ struct Files {
     root: Root,
     cwd: usize,
     cwd_pin: Option<Rc<Description>>,
-    image: Option<ExecFiles>,
     mask: u32,
     table: descriptors::Tables,
 }
@@ -218,7 +225,7 @@ struct Single(RefCell<Option<Files>>);
 unsafe impl Sync for Single {}
 static FILES: Single = Single(RefCell::new(None));
 
-type ExecFiles = (Rc<Description>, Option<Rc<Description>>);
+pub(crate) type ExecFiles = (Rc<Description>, Option<Rc<Description>>);
 pub fn mount(root: Root, terminal: Option<usize>, inputs: (usize, Option<usize>)) {
     let mut table = Table::default();
     if let Some(id) = terminal {
@@ -249,13 +256,21 @@ pub fn mount(root: Root, terminal: Option<usize>, inputs: (usize, Option<usize>)
         root,
         cwd: 0,
         cwd_pin: None,
-        image: None,
         mask: 0o022,
         table: descriptors::Tables::new(table),
     };
     files.root.proc_birth(1, None);
-    files.install_image(inputs);
+    files.install_image(1, inputs);
     *FILES.0.borrow_mut() = Some(files);
+}
+pub fn release_image(pid: u32) {
+    FILES
+        .0
+        .borrow_mut()
+        .as_mut()
+        .unwrap()
+        .root
+        .set_image(pid, None);
 }
 pub fn proc_reap(pid: u32) {
     FILES.0.borrow_mut().as_mut().unwrap().root.proc_reap(pid);
@@ -641,14 +656,15 @@ impl Files {
     }
     // Program and interpreter have independent opens. Keep each alive
     // through fork until the last process replaces or exits the image.
-    fn install_image(&mut self, (program, loader): (usize, Option<usize>)) {
+    fn install_image(&mut self, pid: u32, (program, loader): (usize, Option<usize>)) {
         let open = |id| {
             let mut file = self.node_slot(id, O_LARGEFILE, None);
             self.hub.open(&self.root, &mut file);
             file.open.accessed();
             file.open
         };
-        self.image = Some((open(program), loader.map(open)));
+        let image = (open(program), loader.map(open));
+        self.root.set_image(pid, Some(image));
     }
     fn change(&mut self, id: usize) -> ResultCode {
         let node = self.root.node(id);

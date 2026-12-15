@@ -7,7 +7,7 @@ mod scheduling;
 pub use scheduling::placement;
 mod credentials;
 pub(crate) mod keys;
-pub use credentials::{credential, group_count, inspect, ExecIdentity, MAX_GROUPS};
+pub use credentials::{credential, group_count, inspect, inspect_proc, ExecIdentity, MAX_GROUPS};
 mod resources;
 pub mod seccomp;
 mod signals;

@@ -44,9 +44,13 @@ const BLOCK: u64 = 2 << 20;
 const ENTRIES: usize = (SIZE / PAGE_SIZE) as usize;
 // The linked kernel occupies a separate L2 slot just above the ELF window.
 const KERNEL_TEXT: u64 = 260 << 20;
-// The immutable archive follows the distributor and redistributors.
-const ARCHIVE: usize = 704 << 20;
-const ARCHIVE_MAX: usize = 192 << 20;
+// The final grant extends to the IPS=36 limit set by entry.S.
+const INDEX: usize = 1 << 30;
+fn index_bytes(bytes: usize) -> usize {
+    (bytes / 512 * size_of::<u32>()).next_multiple_of(BLOCK as usize)
+}
+const ARCHIVE: usize = (sparse::GRANT + sparse::BYTES) as usize;
+const ARCHIVE_MAX: usize = (1usize << 36) - ARCHIVE;
 const TABLES: u64 = 400 << 20;
 const STACKS: u64 = 410 << 20;
 const SMALL_HEAP: usize = 412 << 20;
@@ -75,10 +79,16 @@ pub(crate) fn archive_window() -> core::ops::Range<usize> {
     // before publishing any of the new supervisor or user translations.
     let bytes = unsafe { (0x11f0b8 as *const usize).read() };
     let grant = unsafe { (0x11f0c0 as *const u64).read() };
-    if grant != sparse::GRANT
+    let archive = unsafe { (0x11f0d8 as *const usize).read() };
+    let index = unsafe { (0x11f0e0 as *const usize).read() };
+    let length = unsafe { (0x11f0e8 as *const usize).read() };
+    if archive != ARCHIVE
+        || index != INDEX
+        || grant != sparse::GRANT
         || !extended_heap()
         || scratch_enabled() != backing::enabled()
         || !(10 << 20..=ARCHIVE_MAX).contains(&bytes)
+        || length != index_bytes(bytes)
         || !bytes.is_multiple_of(BLOCK as usize)
     {
         crate::finish(0xe011)
@@ -93,9 +103,10 @@ const _: () = assert!(
         && TABLES + BANKS as u64 * ENTRIES as u64 * 8 <= STACKS
         && STACKS as usize + BANKS * STACK_SIZE <= SMALL_HEAP
         && EXTENDED_END <= crate::ENDPOINT
-        && crate::irq::REDIST + BLOCK as usize <= ARCHIVE
-        && (ARCHIVE + ARCHIVE_MAX) as u64 <= backing::BASE
-        && backing::END <= 1 << 30
+        && crate::irq::REDIST as u64 + BLOCK <= backing::BASE
+        && ARCHIVE.is_multiple_of(1 << 30)
+        && backing::END <= INDEX as u64
+        && INDEX + ARCHIVE_MAX / 512 * 4 <= 2 << 30
         && POOL.is_multiple_of(1 << 30)
         && EXEC + POOL == sparse::GRANT
 );
@@ -130,9 +141,7 @@ pub(super) fn init() {
     // SAFETY: first CPU before EL0 or secondary tasks. Provider-created
     // anonymous ranges are fresh and zero-filled, including all L3s.
     unsafe {
-        for addr in archive_window().step_by(BLOCK as usize) {
-            directory(addr as u64).write_volatile(addr as u64 | PXN | UXN | 0x781);
-        }
+        let archive = archive_window();
         for (addr, size) in [(FIRST, POOL), (EXEC, POOL), (sparse::GRANT, sparse::BYTES)] {
             if addr != EXEC || scratch_enabled() {
                 for block in (addr..addr + size).step_by(1 << 30) {
@@ -151,7 +160,7 @@ pub(super) fn init() {
         ) {
             directory(addr).write_volatile(addr | PXN | UXN | 0x701);
         }
-        context::init();
+        context::init(archive);
         crate::arena::extend(
             SMALL_HEAP,
             HEAP,

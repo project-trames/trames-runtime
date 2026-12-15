@@ -12,7 +12,6 @@ struct Context {
     boundary: Option<crate::root::TaskRoot>,
     cwd: usize,
     cwd_pin: Option<Rc<Description>>,
-    image: Option<ExecFiles>,
     mask: u32,
 }
 pub(super) struct Contexts {
@@ -131,7 +130,6 @@ impl Files {
             boundary,
             cwd,
             cwd_pin,
-            image: self.image.clone(),
             mask: self.mask,
         })
     }
@@ -142,7 +140,6 @@ impl Files {
         }
         self.fs.active = TASKS;
         self.cwd_pin = None;
-        self.image = None;
         self.cwd = 0;
         self.root.switch_boundary(None);
         self.root.leave_mounts();
@@ -159,7 +156,6 @@ impl Files {
             boundary: self.root.switch_boundary(next.boundary),
             cwd: replace(&mut self.cwd, next.cwd),
             cwd_pin: replace(&mut self.cwd_pin, next.cwd_pin),
-            image: replace(&mut self.image, next.image),
             mask: replace(&mut self.mask, next.mask),
         };
         if self.fs.active != TASKS {

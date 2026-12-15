@@ -8,10 +8,11 @@ use trames_kernel::files::{
 };
 
 // Keep small launches in one 64 KiB block. Larger application
-// archives grow into the boot heap's pre-mapped extent pool. MAX also
-// separates archive indices from the mount and writable object ranges.
+// archives grow into the boot heap's pre-mapped extent pool. Reserve
+// enough IDs for one header per sector of the entire 36-bit IPA space.
+// This is an ID partition only. Actual growth uses fallible allocation.
 const INITIAL: usize = 1024;
-const MAX: usize = 16 * INITIAL;
+const MAX: usize = (1usize << 36) / 512;
 const USTAR_PATH: usize = 155 + 1 + 100;
 pub const NULL: u32 = 0o020000;
 pub const DIR: u32 = 0o040000;
@@ -513,6 +514,10 @@ impl Root {
                 }
                 policy.check_link(links, false).map_err(|_| 40u32)?;
                 links += 1;
+                if let Some(target) = self.exe_target(next, None) {
+                    current = target?;
+                    continue;
+                }
                 let target = self.link_data(next);
                 if target.len() >= pos {
                     return Err(36);

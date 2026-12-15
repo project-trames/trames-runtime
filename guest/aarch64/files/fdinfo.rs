@@ -173,8 +173,11 @@ impl Files {
         if a[3] as i32 <= 0 {
             return Err(22);
         }
+        let mut opener = None;
         let id = if a[1] != 0 && empty_path(a[1], 0x1000)? {
-            match &self.slot(fd)?.open.object {
+            let open = &self.slot(fd)?.open;
+            opener = open.control.as_ref().map(|c| c.owner);
+            match &open.object {
                 Object::Info(info) => return copy_link(&info.target(self)?, a),
                 Object::Node(id) => *id,
                 _ => return Err(22),
@@ -188,6 +191,14 @@ impl Files {
         };
         if self.root.node(id).kind() != LINK {
             return Err(22);
+        }
+        if let Some(target) = self.root.exe_target(id, opener) {
+            let target = target?;
+            let mut path = self.root.task_path(target, false)?.into_owned();
+            if self.root.links(target)? == 0 {
+                path.extend_from_slice(b" (deleted)");
+            }
+            return copy_link(&path, a);
         }
         copy_link(self.root.link_data(id), a)
     }

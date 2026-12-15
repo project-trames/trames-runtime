@@ -93,11 +93,19 @@ pub fn credential(number: u32, args: [u64; 6]) -> Result<u64, u32> {
 }
 
 pub fn inspect(target: &mut State) -> Result<(), u32> {
+    inspect_as(target, Mode::Real)
+}
+
+pub fn inspect_proc(target: &mut State) -> Result<(), u32> {
+    inspect_as(target, Mode::Filesystem).map_err(|_| 13)
+}
+
+fn inspect_as(target: &mut State, mode: Mode) -> Result<(), u32> {
     let ids = target.ids.get_or_insert_with(Default::default);
     let access = Inspection {
         same_group: false,
         require_cap: false,
-        mode: Mode::Real,
+        mode,
         dumpable: target.dump.get(),
         mm_namespace: Some(&Initial),
     };

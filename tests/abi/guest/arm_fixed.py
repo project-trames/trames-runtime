@@ -54,8 +54,8 @@ def main():
                  'usr/bin/high': misplaced(probe, 704 << 20), 'usr/bin/text': misplaced(probe, TEXT),
                  directory + '/probe': probe}
         volume = userspace(args.root, (), (LD, 'libc.so.6'), files, directories=[directory])
-        # Supply a proc subtree to isolate the fixed archive limit from
-        # sysctl additions. The final slot must not alias the first mount.
+        # Cross both the former archive limit and the old mount ID stride.
+        # Put the executable after the filler entries in sorted order.
         devices = ('dev/null', 'dev/random', 'dev/urandom')
         indexed = {'usr/bin/probe': probe, 'proc/sample': b''}
         def archive():
@@ -64,7 +64,7 @@ def main():
             free = 16384 - len(devices) - len(initial.getmembers())
         indexed.update((f'f{i}', b'') for i in range(free))
         full = archive()
-        indexed['overflow'] = b''
+        indexed.update((f'g{i}', b'') for i in range(65537 - 16384))
         over = archive()
         for image in args.images:
             print(image, flush=True)
@@ -91,9 +91,9 @@ def main():
             header[148:156] = f'{sum(header):06o}\0 '.encode()
             run(args.runner, folder / 'boot.ram', ram, b'', 0xe01a)
             print('rejected prefix traversal', flush=True)
-            for data, code in ((full, 0x4d350000), (over, 0xe01a)):
+            for data in (full, over):
                 ram = bundle(image, data, ['/bin/probe', 'guard'], b'')
-                run(args.runner, folder / 'boot.ram', ram, b'', code)
+                run(args.runner, folder / 'boot.ram', ram, b'', 0x4d350000)
             print('archive index boundary verified', flush=True)
 
 

@@ -213,6 +213,43 @@ impl<'a, A: GuestAbi> Header<'a, A> {
         })
     }
 
+    /// Raise a nonzero ET_DYN bias to the highest aligned position below
+    /// an exclusive limit. Include BSS in the footprint. The caller's
+    /// original bias is the lower bound. Final validation stays in plan().
+    pub fn place_high(&mut self, limit: u64, alignment: u64) -> Result<u64, Error> {
+        use Error::{Invalid, SegmentMapping};
+        if self.bias == 0 || !alignment.is_power_of_two() {
+            return Err(Invalid("relocatable image placement"));
+        }
+        let mut align = alignment.max(PAGE_SIZE);
+        let mut end = 0;
+        for header in self.headers.chunks_exact(PH_SIZE) {
+            if u32_at(header, 0) != 1 {
+                continue;
+            }
+            let length = u64_at(header, 40);
+            let required = u64_at(header, 48);
+            if required > 1 && !required.is_power_of_two() {
+                return Err(Invalid("segment alignment"));
+            }
+            align = align.max(required);
+            if length != 0 {
+                end = end.max(
+                    u64_at(header, 16)
+                        .checked_add(length)
+                        .ok_or(SegmentMapping("segment address range"))?,
+                );
+            }
+        }
+        let ceiling = limit.min(A::ADDRESS_LIMIT) & !(PAGE_SIZE - 1);
+        self.bias = ceiling
+            .checked_sub(end)
+            .map(|last| last & !(align - 1))
+            .filter(|&bias| bias >= self.bias && end != 0)
+            .ok_or(SegmentMapping("no space for relocatable image"))?;
+        Ok(self.bias)
+    }
+
     /// Collect tentative segments in program-header order. Commit mappings
     /// only after the entire plan succeeds, including entry validation.
     pub fn plan(self, mut visit: impl FnMut(Segment)) -> Result<Layout, Error> {
@@ -320,5 +357,59 @@ impl<'a, A: GuestAbi> Header<'a, A> {
             phend,
             phnum: self.phnum,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Aarch64Abi;
+
+    fn loader(ph: &[u8], bias: u64) -> Header<'_, Aarch64Abi> {
+        Header {
+            headers: ph,
+            length: 4096,
+            entry: 0,
+            abi: PhantomData,
+            dynamic: true,
+            bias,
+            phoff: EH_SIZE,
+            phend: EH_SIZE + ph.len(),
+            phnum: (ph.len() / PH_SIZE) as u16,
+            interpreter: None,
+        }
+    }
+
+    #[test]
+    fn top_down_interpreter_includes_bss_and_honors_largest_alignment() {
+        let mut ph = [0; 2 * PH_SIZE];
+        for (i, h) in ph.chunks_exact_mut(PH_SIZE).enumerate() {
+            h[0] = 1;
+            h[4] = 5;
+            h[16..24].copy_from_slice(&(i as u64 * 0x200000).to_le_bytes());
+            h[32..40].copy_from_slice(&1024u64.to_le_bytes());
+            h[40..48].copy_from_slice(&0x12000u64.to_le_bytes());
+            h[48..56].copy_from_slice(&(4096u64 << (9 * i)).to_le_bytes());
+        }
+        let mut header = loader(&ph, 0x3f0000);
+        let bias = header.place_high(0x811fff, 65536).unwrap();
+        assert_eq!(bias, 0x400000);
+        let plan = header.plan(|_| {}).unwrap();
+        assert_eq!(plan.entry, bias);
+        assert_eq!(plan.end, bias + 0x212000);
+    }
+
+    #[test]
+    fn high_placement_rejects_overlap_overflow_bad_alignment_and_fixed_addresses() {
+        let mut ph = [0; PH_SIZE];
+        ph[0] = 1;
+        ph[40] = 1;
+        assert!(loader(&ph, 0).place_high(0x800000, 65536).is_err());
+        assert!(loader(&ph, 0x800000).place_high(0x800fff, 65536).is_err());
+        ph[48] = 3;
+        assert!(loader(&ph, 0x400000).place_high(0x800000, 65536).is_err());
+        ph[48] = 0;
+        ph[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(loader(&ph, 0x400000).place_high(0x800000, 65536).is_err());
     }
 }

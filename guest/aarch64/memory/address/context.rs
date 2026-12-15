@@ -10,7 +10,7 @@ use super::*;
 // everywhere. Only bank-private mappings need nG.
 const BOOT: u64 = 0x1000;
 const ROOT_BYTES: u64 = 4 * PAGE_SIZE;
-const _: () = assert!(BANKS <= 255 && ROOT_BYTES <= sparse::ROOT_ROOM);
+const _: () = assert!(BANKS <= 255 && ROOT_BYTES + 2 * PAGE_SIZE <= sparse::ROOT_ROOM);
 
 fn asid(id: usize) -> u64 {
     ((id as u64) + 1) << 48
@@ -22,7 +22,43 @@ pub(in crate::memory) fn stack_entry(va: u64) -> *mut u64 {
     low(sparse::root(owner_id()), va)
 }
 
-pub(super) fn init() {
+// All roots share the same read-only, non-executable supervisor blocks.
+// A final partial GiB uses one fresh L2 page after bank zero's root.
+// Leave every entry beyond the provider grant invalid.
+unsafe fn map_archive(window: core::ops::Range<usize>) {
+    const GIB: usize = 1 << 30;
+    const RO: u64 = PXN | UXN | 0x781;
+    // A disjoint, writable supervisor L2 backs the weak sector index.
+    let index = sparse::root(0) + ROOT_BYTES + PAGE_SIZE;
+    for off in (0..index_bytes(window.len())).step_by(BLOCK as usize) {
+        unsafe {
+            (index as *mut u64)
+                .add(off / BLOCK as usize)
+                .write_volatile((INDEX + off) as u64 | PXN | UXN | 0x701)
+        };
+    }
+    unsafe {
+        ((BOOT + PAGE_SIZE) as *mut u64)
+            .add(INDEX >> 30)
+            .write_volatile(index | 3)
+    };
+    let end = window.end;
+    for base in window.step_by(GIB) {
+        let l1 = (BOOT + PAGE_SIZE + 8 * (base >> 30) as u64) as *mut u64;
+        let descriptor = if end - base >= GIB {
+            base as u64 | RO
+        } else {
+            let tail = sparse::root(0) + ROOT_BYTES;
+            for (i, addr) in (base..end).step_by(BLOCK as usize).enumerate() {
+                unsafe { (tail as *mut u64).add(i).write_volatile(addr as u64 | RO) };
+            }
+            tail | 3
+        };
+        unsafe { l1.write_volatile(descriptor) };
+    }
+}
+
+pub(super) fn init(archive: core::ops::Range<usize>) {
     assert!(!irq::pair());
     // SAFETY: no user access has occurred. Remove the static boot
     // stack's global leaves before installing dynamic non-global aliases.
@@ -38,6 +74,7 @@ pub(super) fn init() {
             "isb",
             options(nostack)
         );
+        map_archive(archive);
         for id in 0..BANKS {
             let root = sparse::root(id);
             (root as *mut u8).copy_from_nonoverlapping(BOOT as *const u8, ROOT_BYTES as usize);

@@ -30,8 +30,7 @@ pub(super) const FIXED: usize = 32;
 pub(super) const RAM_WIDTH: usize = 4096;
 // ID stride, not an allocation. Leave room for devpts and numeric proc
 // leaves without shrinking the number of pinned process records.
-pub(super) const WIDTH: usize = 1 << 16;
-const _: () = assert!(WIDTH >= MAX);
+pub(super) const WIDTH: usize = MAX;
 pub(super) const BUILTIN: usize = MAX + (1usize << 32) * WIDTH;
 pub(super) const STORE_BASE: usize = BUILTIN + WIDTH;
 
@@ -93,6 +92,7 @@ pub(super) const PROC: &[Node] = &[
     entry(b"/proc/self/stat", FILE | 0o444, b""),
     entry(b"/proc/self/status", FILE | 0o444, b""),
     dir(b"/proc/self"),
+    entry(b"/proc/self/exe", super::LINK | 0o777, b""),
     dir(b"/proc/self/fd"),
     dir(b"/proc/self/fdinfo"),
     entry(b"/proc/self/cgroup", FILE | 0o444, b""),

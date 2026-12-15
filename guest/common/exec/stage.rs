@@ -2,7 +2,7 @@
 //! Stage the program and any interpreter before replacing the active user mappings. Only owned
 //! metadata and offsets survive an I/O wait. The cache may evict every block
 //! already consumed, including block zero.
-use super::{Header, Plan, Root, BASE, SIZE};
+use super::{Header, Plan, Root, BASE};
 use alloc::{boxed::Box, vec::Vec};
 use core::ops::Range;
 use trames_execution::GuestAbi;
@@ -159,7 +159,7 @@ impl Stage {
             return Ok((app, None));
         };
         let loader = resolve(path)?;
-        let bias = app.layout.end.next_multiple_of(65536).max(BASE + SIZE / 2);
+        let bias = app.layout.end.next_multiple_of(65536);
         self.ld.inspect::<A>(&mut reader, loader, bias)?;
         let ld = self.ld.stage(&mut reader, loader, scratch)?;
         self.inputs = (program, Some(loader));

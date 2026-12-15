@@ -69,6 +69,7 @@ def pack(kernel, user):
     if len(data) > 0x50000:
         raise ValueError('user file exceeds boot window')
     put(INPUT, len(data))
+    put(INPUT + 0xd8, 0x41524348)  # high archive ABI, replaced by provider IPA
     ram[0x120000:0x120000 + len(data)] = data
     data = kernel.read_bytes()
     entry, ph = struct.unpack_from('<QQ', data, 24)

@@ -9,7 +9,7 @@ static int eq(const char *a,const char *b){
     while(*a && *a==*b){a++;b++;}
     return *a==*b;
 }
-static char *find(const char *s){
+__attribute__((noinline)) static char *find(const char *s){
     for(char *p=buf;*p;p++){
         const char *k=s;
         char *q=p;
@@ -24,7 +24,7 @@ static char *decimal(char *p,long n){
     *p=0;
     return p;
 }
-static long num(char *p){
+__attribute__((noinline)) static long num(char *p){
     if(!p||*p<'0'||*p>'9')return -1;
     long n=0;
     while(*p>='0'&&*p<='9')n=n*10+*p++-'0';
@@ -36,7 +36,7 @@ static int readfd(long fd){
     buf[n]=0;
     return 1;
 }
-static int view(long dir,const char *file){
+__attribute__((noinline)) static int view(long dir,const char *file){
     long fd=at(dir,file);
     return fd>=0 && readfd(fd) && !call(57,fd,0,0);
 }
@@ -52,6 +52,58 @@ static int listed(long dir,const char *name){
             off+=len;
         }
     }
+}
+#define EXE "/proc/self/exe"
+static int link_is(long dir,const char *path,const char *target){
+    long n=four(78,dir,path,buf,sizeof buf-1);
+    if(n<=0)return 0;
+    buf[n]=0;
+    return eq(buf,target);
+}
+static int executable(void){
+    char target[4096],path[32]="/proc/";
+    decimal(path+6,call(172,0,0,0));
+    long n=four(78,-100,EXE,target,sizeof target-1);
+    check(n>0 && target[0]=='/');
+    target[n]=0;
+    long dir=open(path),link=call(56,-100,EXE,0x208000);
+    check(dir>=0 && link>=0 && listed(dir,"exe"));
+    check(link_is(dir,"exe",target) && link_is(link,"",target));
+    check(four(78,-100,EXE,buf,0)==-22 && four(78,-100,EXE,0,1)==-14);
+    buf[1]=42;
+    check(four(78,-100,EXE,buf,1)==1 && buf[0]=='/' && buf[1]==42);
+    check(call(56,-100,EXE,0x8000)==-40);
+    word st[16],actual[16];
+    check(!four(79,-100,EXE,st,0x100) && (st[2]&0170000)==0120000 && st[6]==0);
+    check(!four(79,-100,EXE,st,0) && !four(79,-100,target,actual,0));
+    check(st[0]==actual[0] && st[1]==actual[1]);
+    long fd=open(EXE);
+    check(fd>=0 && call(63,fd,buf,4)==4 && buf[0]==127 && buf[1]=='E');
+    closefd(fd);
+    long child=fork();
+    if(!child){
+        check(link_is(-100,EXE,target) && link_is(link,"",target));
+        return 0;
+    }
+    check(reap(child));
+    closefd(link);closefd(dir);
+    return 0;
+}
+static int replace_image(void){
+    check(link_is(-100,EXE,"/usr/bin/probe"));
+    const char *bad[]={"bad",0};
+    check(call(221,"/sample",bad,0)<0 && link_is(-100,EXE,"/usr/bin/probe"));
+    long child=fork();
+    if(!child){
+        const char *args[]={"not-the-executable","-c",
+            "exec /bin/probe after-replace",0};
+        call(221,"/bin/sh",args,0);
+        return 211;
+    }
+    check(reap(child) && link_is(-100,EXE,"/usr/bin/probe"));
+    const char *again[]={"unrelated-argv","after-replace",0};
+    call(221,EXE,again,0);
+    return 212;
 }
 static int identity(void){
     long me=call(172,0,0,0),pp=call(173,0,0,0);
@@ -99,9 +151,11 @@ static int lifetime(void){
     check(view(dir,"comm")&&eq(buf,"live child\n"));
     check(view(dir,"status") && num(find("\nPPid:\t"))==me && num(find("\nPid:\t"))==child);
     check(view(dir,"cgroup"));
+    check(four(78,dir,"exe",buf,sizeof buf)>0);
     long pinned=at(dir,"stat");
     check(pinned>=0 && call(64,pipe[1],"x",1)==1);
     check(!six(95,1,child,info,4|0x1000000,0,0));
+    check(four(78,dir,"exe",buf,sizeof buf)==-2);
     check(view(dir,"status") && find("\nState:\tZ (zombie)") && num(find("\nPPid:\t"))==me);
     check(view(dir,"stat") && num(find(" (gone) Z "))==me);
     check(reap(child) && open(path)==-2);
@@ -140,6 +194,7 @@ static int mounted(void){
     check(!six(40,"proc","/tmp","proc",0,0,0));
     long dir=open("/tmp/1"),fd=open("/tmp/1/status");
     check(dir>=0 && fd>=0 && listed(dir,"comm"));
+    check(link_is(dir,"exe","/usr/bin/probe") && link_is(-100,"/tmp/self/exe","/usr/bin/probe"));
     check(view(dir,"comm") && eq(buf,"init-view\n"));
     check(view(dir,"cgroup") && eq(buf,"0::/\n"));
     check(!call(49,"/tmp/1",0,0) && call(17,buf,sizeof buf,0)>0 && eq(buf,"/tmp/1"));
@@ -147,7 +202,7 @@ static int mounted(void){
     check(!call(49,"/",0,0) && call(39,"/tmp",0,0)==-16);
     check(!call(39,"/tmp",2,0) && open("/tmp/1/status")==-2);
     check(readfd(fd) && num(find("\nPid:\t"))==1);
-    check(view(dir,"stat") && num(buf)==1);
+    check(view(dir,"stat") && num(buf)==1 && link_is(dir,"exe","/usr/bin/probe"));
     closefd(fd);closefd(dir);
     return 0;
 }
@@ -245,6 +300,9 @@ static int zombie_score(void){
 }
 int main(int argc,char **argv){
     check(argc==2);
+    if(eq(argv[1],"executable"))return executable();
+    if(eq(argv[1],"replace"))return replace_image();
+    if(eq(argv[1],"after-replace")){check(link_is(-100,EXE,"/usr/bin/probe"));return 0;}
     switch(argv[1][0]){
         case 'i':return identity();
         case 'l':return lifetime();

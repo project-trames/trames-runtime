@@ -119,7 +119,7 @@ impl Pending {
             return Ok(None);
         }
         let (start, _) = launched?;
-        files.install_image(self.stage.inputs);
+        files.install_image(crate::schedule::current().tgid, self.stage.inputs);
         memory::sync_code();
         files.close_exec();
         process::exec(identity, readable.get(), &self.name);
