@@ -486,7 +486,7 @@ impl Memory {
                 && c.source_backing_revision == backing_revision
                 && c.snapshot.identity == self.identity
                 && self.parallel_mappings.is_empty()
-                && !self.parallel_reservations_dirty
+                && self.reservation_changes.is_empty()
                 && !self.parallel_anonymous_dirty
                 && self.parallel_dirty.iter().all(|&index| {
                     let frame =
@@ -660,7 +660,7 @@ impl Memory {
                     c.snapshot.code_revision == self.code_revision
                         && c.snapshot.identity == self.identity
                         && self.parallel_mappings.is_empty()
-                        && !self.parallel_reservations_dirty
+                        && self.reservation_changes.is_empty()
                 })
                 .map_or_else(
                     || Arc::new(DirtyPages::new(self.frames.len())),
@@ -680,7 +680,7 @@ impl Memory {
             source_backing_revision: backing_revision,
         });
         self.parallel_mappings.clear();
-        self.parallel_reservations_dirty = false;
+        self.reservation_changes = Default::default();
         self.parallel_anonymous_dirty = false;
         self.parallel_anonymous_changes.clear();
         for index in self.parallel_dirty.drain(..) {

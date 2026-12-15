@@ -40,7 +40,7 @@ impl Memory {
             || self.mapping_cleanup_pending()
             || !self.parallel_mappings.is_empty()
             || !self.parallel_dirty.is_empty()
-            || self.parallel_reservations_dirty
+            || !self.reservation_changes.is_empty()
             || cache.source_fork_epoch != self.fork_epoch.get()
             || (cache.source_revision != self.revision && !self.parallel_anonymous_dirty)
             || !snapshot
@@ -93,11 +93,11 @@ impl Memory {
             end,
             state.software_mappings() && matches!(edit, AnonymousEdit::Protect(_)),
         );
-        if matches!(edit, AnonymousEdit::Unmap | AnonymousEdit::Protect(_)) {
-            let mut reserved = snapshot.reservations.write();
-            let mut old = vma_policy::Ranges(core::mem::take(&mut *reserved));
-            old.remove(address, end);
-            *reserved = old.0;
+        if !self.reservation_changes.is_empty() {
+            snapshot
+                .reservations
+                .write()
+                .refresh(&self.reservations, &mut self.reservation_changes);
         }
         // Withdraw the old hardware mappings while export/install is excluded.
         // Their independent strong owners stay in the backend retirement queue.
@@ -114,7 +114,6 @@ impl Memory {
         self.anonymous.prune(&self.anonymous_retired);
         self.anonymous_retired.clear();
         self.parallel_anonymous_dirty = false;
-        self.parallel_reservations_dirty = false;
         self.parallel_anonymous_changes.clear();
         self.parallel_cache.as_mut().unwrap().source_revision = self.revision;
         drop(writer);

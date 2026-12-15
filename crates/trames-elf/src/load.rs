@@ -59,6 +59,13 @@ impl<A: GuestAbi> LoaderFor<A> {
             resources: trames_memory::CgroupMemoryContext::capture(),
         })
     }
+    pub fn with_map_count(mut self, policy: trames_memory::MapCount) -> Self {
+        self.memory
+            .as_mut()
+            .expect("unstarted ELF")
+            .bind_map_count(policy);
+        self
+    }
     pub fn wait(&self) -> Option<&Arc<trames_memory::PageWait>> {
         self.wait.as_ref()
     }

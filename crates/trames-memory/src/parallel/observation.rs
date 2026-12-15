@@ -30,15 +30,7 @@ impl View {
         while at < end {
             if let Some(stop) = self.snapshot.anonymous.mapped_end(at) {
                 at = stop.min(end);
-            } else if let Some(&stop) = self
-                .snapshot
-                .reservations
-                .read()
-                .range(..=at)
-                .next_back()
-                .map(|(_, end)| end)
-                .filter(|&&end| at < end)
-            {
+            } else if let Some(stop) = self.snapshot.reservations.read().end_at(at) {
                 at = stop.min(end);
             } else if self.snapshot.pages.contains_key(&at) {
                 at += PAGE_SIZE;

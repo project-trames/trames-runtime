@@ -1304,6 +1304,26 @@ impl Linux {
     pub fn cancel_pending_mmap(&mut self) {
         self.mmap_pending = None;
     }
+    // A finite RLIMIT_AS covers address ownership, including PROT_NONE.
+    // Inspect only the replaced span, never allocate a complete /proc map.
+    fn admit_virtual_growth(&self, memory: &Memory, len: u64, replace: Option<u64>) -> Result<()> {
+        let limit = self.vfs.memory_resource_limits().address_space();
+        if limit == u64::MAX || len == 0 {
+            return Ok(());
+        }
+        let removed = replace.map_or(0, |start| {
+            memory.mapped_in(start, start.saturating_add(len))
+        });
+        if memory
+            .virtual_bytes()
+            .saturating_sub(removed)
+            .saturating_add(len)
+            > limit
+        {
+            return Err(Errno(12));
+        }
+        Ok(())
+    }
     fn revalidate_mmap_for<A: LinuxMemoryAbi>(
         &self,
         a: [u64; 6],
@@ -1311,6 +1331,7 @@ impl Linux {
         memory: &Memory,
     ) -> Result<()> {
         let fixed = plan.flags & (0x10 | 0x100000) != 0;
+        self.admit_virtual_growth(memory, plan.length, fixed.then_some(plan.address))?;
         if !fixed && !memory.is_free(plan.address, plan.length) {
             plan.address = A::find_mapping(
                 memory,
@@ -1353,30 +1374,7 @@ impl Linux {
             fixed,
             reservation,
         } = request;
-        // RLIMIT_AS covers virtual ownership, not resident bytes or lazy budgets.
-        let limit = self.vfs.memory_resource_limits().address_space();
-        if limit != u64::MAX {
-            let removed = if fixed {
-                memory
-                    .regions()
-                    .into_iter()
-                    .map(|(start, end, _)| {
-                        end.min(a[0].saturating_add(len))
-                            .saturating_sub(start.max(a[0]))
-                    })
-                    .sum::<u64>()
-            } else {
-                0
-            };
-            if memory
-                .virtual_bytes()
-                .saturating_sub(removed)
-                .saturating_add(len)
-                > limit
-            {
-                return Err(Errno(12));
-            }
-        }
+        self.admit_virtual_growth(memory, len, fixed.then_some(a[0]))?;
         request.validate_fixed::<A>(a[0]).map_err(Errno)?;
         let hint = A::hint_address(a[0], flags);
         let hinted = !fixed
@@ -1595,6 +1593,14 @@ impl Linux {
             // Linux 6.12 removes the destination before validating the surviving VMA.
             memory.unmap(dest, new_len).map_err(Self::memory_errno)?;
         }
+        if old_len == 0 {
+            memory
+                .validate_alias_source(old)
+                .map_err(|error| match error {
+                    MemoryError::Unmapped(_) => Errno(14),
+                    other => Self::memory_errno(other),
+                })?;
+        }
         if new_len > old_len && !memory.mapping_expandable(old) {
             return Err(Errno(14));
         }
@@ -1609,6 +1615,9 @@ impl Linux {
             }
             old_len = new_len;
         }
+        // MREMAP_FIXED has already removed the destination. A zero-length
+        // source duplicates the entire new range, a move charges only growth.
+        self.admit_virtual_growth(memory, new_len - old_len, None)?;
         let reservation = memory.is_reserved(old, old_len);
         let address = if fixed {
             a[4]
@@ -1625,7 +1634,7 @@ impl Linux {
             };
             A::find_mapping(memory, start, new_len, 0).ok_or(Errno(12))?
         } else if old_len == 0 {
-            // Let the source distinguish private (EFAULT) from shared (ENOMEM).
+            // A duplicate needs a distinct destination.
             old
         } else {
             return Err(Errno(12));
@@ -2395,6 +2404,42 @@ mod tests {
         );
     }
     #[test]
+    fn finite_address_limit_covers_growth_aliases_replacement_and_revalidation() {
+        let mut linux = Linux::new(0x10000);
+        let mut m = Memory::default();
+        const P: u64 = PAGE_SIZE;
+        let a = 0x20000;
+        let b = 0x80000;
+        m.reserve(a, 2 * P, false).unwrap();
+        m.map_shared_anonymous(b, P, Permissions::RW, false)
+            .unwrap();
+        let args = [0, 2 * P, 3, 0x22, u64::MAX, 0];
+        let mut plan = linux.prepare_mmap(args, &m).unwrap();
+        linux.vfs.memory_resource_limits().set(9, 3 * P);
+        assert_eq!(
+            linux.revalidate_mmap_for::<Aarch64Abi>(args, &mut plan, &m),
+            Err(Errno(12))
+        );
+        assert_eq!(
+            linux.mremap([a, 2 * P, 3 * P, 0, 0, 0], &mut m),
+            Err(Errno(12))
+        );
+        assert_eq!(linux.mremap([b, 0, P, 1, 0, 0], &mut m), Err(Errno(12)));
+        assert_eq!(linux.mremap([a, 0, P, 1, 0, 0], &mut m), Err(Errno(22)));
+        assert_eq!(linux.mmap([a, 2 * P, 3, 0x32, u64::MAX, 0], &mut m), Ok(a));
+        assert_eq!(
+            linux.mmap([a + P, 2 * P, 3, 0x32, u64::MAX, 0], &mut m),
+            Err(Errno(12))
+        );
+        m.write(a, b"Q").unwrap();
+        assert_eq!(linux.mremap([a, 2 * P, 3 * P, 3, b, 0], &mut m), Ok(b));
+        assert_eq!(m.read_array::<1>(b).unwrap(), *b"Q");
+        assert_eq!(m.virtual_bytes(), 3 * P);
+        linux.vfs.memory_resource_limits().set(9, P);
+        assert_eq!(linux.mremap([b, 3 * P, 2 * P, 0, 0, 0], &mut m), Ok(b));
+        assert_eq!(m.virtual_bytes(), 2 * P);
+    }
+    #[test]
     fn constrained_mmap_cursor_reuses_freed_large_ranges_at_arena_end() {
         let mut linux = Linux::new(0x3000);
         let mut memory = Memory::new(PAGE_SIZE as usize);
@@ -2488,7 +2533,9 @@ mod tests {
         let mut linux = Linux::new(0);
         let mut m = Memory::new(0);
         let mut out = CapturedOutput::default();
-        for i in 0..trames_memory::MAX_RESERVATIONS as u64 {
+        linux.vfs.map_count_limit().set(8);
+        m.bind_map_count(linux.vfs.map_count_limit());
+        for i in 0..8 {
             m.reserve(0x10000 + i * 4 * PAGE_SIZE, 3 * PAGE_SIZE, false)
                 .unwrap();
         }

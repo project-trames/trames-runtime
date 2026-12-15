@@ -23,6 +23,7 @@ pub mod prelude {
 pub mod collections;
 pub mod flows;
 pub mod hash;
+pub mod intervals;
 pub mod io;
 mod lock;
 pub mod memory;

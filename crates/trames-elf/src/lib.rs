@@ -142,8 +142,25 @@ pub fn load_with_files_for_va_limit<A: GuestAbi>(
     bytes: &[u8],
     memory_limit: usize,
     main_file: Option<&MappingFileInfo>,
+    resolve: impl FnMut(&[u8]) -> Result<(Vec<u8>, Option<MappingFileInfo>), ElfError>,
+    va_limit: u64,
+) -> Result<LoadedElfFor<A>, ElfError> {
+    load_with_mapping_limits::<A>(
+        bytes,
+        memory_limit,
+        main_file,
+        resolve,
+        va_limit,
+        Default::default(),
+    )
+}
+pub fn load_with_mapping_limits<A: GuestAbi>(
+    bytes: &[u8],
+    memory_limit: usize,
+    main_file: Option<&MappingFileInfo>,
     mut resolve: impl FnMut(&[u8]) -> Result<(Vec<u8>, Option<MappingFileInfo>), ElfError>,
     va_limit: u64,
+    map_count: trames_memory::MapCount,
 ) -> Result<LoadedElfFor<A>, ElfError> {
     let header = Header::<A>::parse(bytes, 0x4000_0000)?;
     // Linux opens and validates PT_INTERP before begin_new_exec. A missing
@@ -155,7 +172,8 @@ pub fn load_with_files_for_va_limit<A: GuestAbi>(
         main_file.cloned(),
         interpreter,
         va_limit,
-    )?;
+    )?
+    .with_map_count(map_count);
     let mut wait = None;
     loop {
         if let Some(loaded) = load.run()? {

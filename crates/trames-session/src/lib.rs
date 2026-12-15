@@ -668,7 +668,7 @@ impl<C: Cpu> Runtime<C> {
             vfs.enable_video_device();
         }
         let main_file = executable.map(|f| vfs.executable_mapping(f));
-        Ok(trames_elf::load_with_files_for_va_limit::<
+        Ok(trames_elf::load_with_mapping_limits::<
             crate::profile::GuestAbi,
         >(
             bytes,
@@ -676,6 +676,7 @@ impl<C: Cpu> Runtime<C> {
             main_file.as_ref(),
             resolve,
             C::VA_LIMIT,
+            vfs.map_count_limit(),
         )?)
     }
     fn start_image(

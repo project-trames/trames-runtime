@@ -1073,6 +1073,7 @@ pub(super) struct PseudoFs {
     pub(super) keys: Arc<KeyRegistry>,
     pub(super) mount_policy: Arc<mounts::MountPolicy>,
     pub(super) nr_open: DescriptorCeiling,
+    pub(super) map_count: trames_memory::MapCount,
     pub(super) boot_id: Arc<std::sync::OnceLock<Result<Vec<u8>>>>,
     pub(super) video_device: Arc<core::sync::atomic::AtomicBool>,
     pub(super) dxg: Arc<std::sync::OnceLock<Arc<dxg::Devices>>>,
@@ -2314,7 +2315,7 @@ impl Vfs {
             b"/proc/sys/kernel/randomize_va_space" => return Ok(regular(b"0\n".to_vec())),
             // MAP_FIXED admits guest address zero. No low-address floor is configured.
             b"/proc/sys/vm/mmap_min_addr" => return Ok(regular(b"0\n".to_vec())),
-            b"/proc/sys/vm/max_map_count" => return Ok(regular(format!("{}\n", trames_memory::MAX_PAGE_DESCRIPTORS).into_bytes())),
+            b"/proc/sys/vm/max_map_count" => return Ok(Some((file(format!("{}\n", self.map_count_limit().get()).into_bytes()), 0o100644))),
             b"/proc/sys/kernel/shmmax" | b"/proc/sys/kernel/shmall" => return Ok(regular(format!("{}\n", sysv_shm::MAX_SIZE).into_bytes())),
             b"/proc/sys/kernel/shmmni" => return Ok(regular(format!("{}\n", sysv_shm::MAX_SEGMENTS).into_bytes())),
             b"/proc/sys/kernel/sem" => return Ok(regular(format!("{}\t{}\t{}\t{}\n", sysv_semaphore::MAX_SEMS, sysv_semaphore::MAX_SEMS * sysv_semaphore::MAX_SETS, sysv_semaphore::MAX_OPS, sysv_semaphore::MAX_SETS).into_bytes())),

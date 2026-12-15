@@ -46,6 +46,7 @@ pub(super) enum Control {
     FuseAbort(fuse::Abort),
     Network(network::Control),
     NrOpen(DescriptorCeiling),
+    MapCount(trames_memory::MapCount),
     ThreadsMax(TaskLimit),
     Perf(perf::Setting, Arc<perf::Settings>),
     PtraceScope(PidNamespace),
@@ -93,6 +94,7 @@ impl Control {
             | Self::OverflowId(..)
             | Self::MountMax(_)
             | Self::Namei(..)
+            | Self::MapCount(_)
             | Self::ThreadsMax(_)
             | Self::Perf(..) => credentials.euid == 0 && credentials.user_namespace.is_initial(),
             Self::PtraceScope(_) => {
@@ -162,6 +164,12 @@ impl Control {
             Self::MountMax(policy) => policy.get(),
             Self::OverflowId(group, ids) => ids.get(*group),
             Self::NrOpen(limit) => limit.get(),
+            Self::MapCount(limit) => {
+                if offset != 0 {
+                    return Ok(Vec::new());
+                }
+                limit.get()
+            }
             Self::ThreadsMax(limit) => {
                 if offset != 0 {
                     return Ok(Vec::new());
@@ -178,6 +186,17 @@ impl Control {
         let credentials = &caller.credentials;
         let tgid = caller.lock_owner;
         let n = match self {
+            Self::MapCount(limit) => {
+                if !self.authorized(credentials, tgid) {
+                    return Err(Errno(13));
+                }
+                let (value, n) =
+                    trames_kernel_files::sysctl::unsigned(bytes, offset, 0, i32::MAX as u64)?;
+                if let Some(value) = value {
+                    limit.set(value as u32);
+                }
+                Ok(n)
+            }
             Self::KeyLimit(setting, keys) => {
                 if !self.authorized(credentials, tgid) {
                     return Err(Errno(13));
@@ -438,6 +457,8 @@ impl Vfs {
             Some(Control::MountMax(self.pseudo.borrow().mount_policy.clone()))
         } else if self.uses_pseudo(path) && path.as_ref() == b"/proc/sys/fs/nr_open" {
             Some(Control::NrOpen(self.descriptor_ceiling()))
+        } else if self.uses_pseudo(path) && path.as_ref() == b"/proc/sys/vm/max_map_count" {
+            Some(Control::MapCount(self.map_count_limit()))
         } else {
             self.network_control(path).map(Control::Network)
         }
@@ -447,6 +468,44 @@ impl Vfs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn map_count_control_keeps_one_kernel_policy_and_independent_mm_counts() {
+        use trames_memory::{Memory, MemoryError, PAGE_SIZE as P};
+        let mut v = Vfs::default();
+        v.set_runtime_info(1, RuntimeInfo::default());
+        let path = b"/proc/sys/vm/max_map_count";
+        let handle = v.map_count_limit();
+        let mut memory = Memory::default();
+        memory.bind_map_count(handle.clone());
+        memory.reserve(P, 3 * P, false).unwrap();
+        let mut fork = memory.clone();
+        let paths = v.path_queries();
+        let mut epoch = FileEpoch::default();
+        let files = epoch.capture(&v, true);
+        let fd = paths
+            .open_at_resolve(AT_FDCWD, path, 2, 0, 0, &files)
+            .unwrap()
+            .unwrap();
+        let mut child = v.clone();
+        child.unshare_user().unwrap();
+        assert_eq!(child.pwrite(fd, b"1", 0), Err(Errno(13)));
+        for bad in [b"-1".as_slice(), b"2147483648", b"bogus"] {
+            assert_eq!(v.pwrite(fd, bad, 0), Err(Errno(22)));
+        }
+        assert_eq!(v.write(fd, b"1"), Ok(1));
+        assert_eq!(v.write(fd, b"99"), Ok(2));
+        assert_eq!(handle.get(), 1);
+        assert_eq!(child.pread(fd, 64, 0).unwrap(), b"1\n");
+        assert_eq!(memory.unmap(2 * P, P), Err(MemoryError::Limit));
+        assert_eq!(fork.reserve(10 * P, P, false), Err(MemoryError::Limit));
+        assert_eq!(v.pwrite(fd, b"0x2\n", 0), Ok(4));
+        memory.unmap(2 * P, P).unwrap();
+        fork.reserve(10 * P, P, false).unwrap();
+        assert_eq!(
+            Vfs::default().map_count_limit().get(),
+            trames_memory::MapCount::DEFAULT
+        );
+    }
     #[test]
     fn perf_controls_remain_live_across_descriptor_and_namespace_aliases() {
         let mut root = Vfs::default();

@@ -118,7 +118,7 @@ impl Mappings {
         }
         Ok(())
     }
-    fn spans(&self) -> &[(u64, Mapping)] {
+    pub(super) fn spans(&self) -> &[(u64, Mapping)] {
         self.0.as_deref().map_or(&[], Vec::as_slice)
     }
     fn overlap(&self, start: u64, end: u64) -> core::ops::Range<usize> {
@@ -321,7 +321,7 @@ impl Memory {
         let mut hole = None;
         let mut edits = Vec::new();
         let layout = self.region_layout.read();
-        for (a, b, _) in layout.overlapping(start, end) {
+        for (a, b, _) in layout.index.overlapping(start, end) {
             if a >= end {
                 break;
             }
@@ -359,6 +359,13 @@ impl Memory {
             }
         }
         drop(layout);
+        if !edits.is_empty() {
+            self.admit_regions(&[], edits.len() * 2, |origins| {
+                for (a, m) in &edits {
+                    origins.insert(*a, m.clone());
+                }
+            })?;
+        }
         self.apply_proc_edits(edits);
         result?;
         if let Some(missing) = hole.or_else(|| (cursor != end).then_some(cursor)) {
@@ -370,7 +377,7 @@ impl Memory {
 impl super::report::RegionLayout {
     pub(super) fn vm_sizes(&self) -> super::report::VmSizes {
         let mut sizes = super::report::VmSizes::default();
-        for (&a, &(b, perm)) in &self.ranges {
+        for (a, b, perm) in self.index.iter() {
             self.origins.pieces(a, b, |start, end, entry| {
                 let mapping = entry.map(|(_, m)| m);
                 if mapping.is_some_and(|m| matches!(m.origin, Origin::Stack)) {
@@ -395,7 +402,7 @@ impl super::report::RegionLayout {
         mut visit: impl FnMut(&mut Vec<u8>, u64, u64, Permissions, Option<&Mapping>),
     ) -> Arc<[u8]> {
         let mut text = Vec::new();
-        for (&a, &(b, perm)) in &self.ranges {
+        for (a, b, perm) in self.index.iter() {
             self.origins.pieces(a, b, |start, end, entry| {
                 let m = entry.map(|(_, m)| m);
                 if headers {

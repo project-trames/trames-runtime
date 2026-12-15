@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Anonymous inaccessible ranges: virtual ownership without page allocations.
 use super::*;
-pub const MAX_RESERVATIONS: usize = 65_536;
-
 impl Memory {
     pub fn virtual_bytes(&self) -> u64 {
         if let Some(shared) = &self.shared {
             return shared.borrow().virtual_bytes();
         }
-        self.region_layout.read().virtual_bytes
+        self.region_layout.read().index.bytes()
     }
     pub fn validate_mapped(&self, address: u64, len: u64) -> Result<(), MemoryError> {
         if let Some(shared) = &self.shared {
@@ -25,14 +23,12 @@ impl Memory {
             .is_ok_and(|end| self.reserved_end(address).is_some_and(|stop| stop >= end))
     }
     pub(super) fn reserved_end(&self, address: u64) -> Option<u64> {
-        self.reservations
-            .range(..=address)
-            .next_back()
-            .and_then(|(_, &end)| (address < end).then_some(end))
+        self.reservations.end_at(address)
     }
     pub(super) fn reservation_collision_end(&self, start: u64, end: u64) -> Option<u64> {
         self.reserved_end(start).or_else(|| {
             self.reservations
+                .spans()
                 .range(start..end)
                 .next()
                 .map(|(_, &stop)| stop)
@@ -41,52 +37,19 @@ impl Memory {
     pub(super) fn reservation_overlaps(&self, start: u64, end: u64) -> bool {
         self.reservation_collision_end(start, end).is_some()
     }
-    pub(super) fn check_reservation_split(
-        &self,
-        start: u64,
-        end: u64,
-        extra: usize,
-    ) -> Result<(), MemoryError> {
-        if self.reservations.len() + 2 + extra <= MAX_RESERVATIONS {
-            return Ok(());
+    pub fn mapped_in(&self, start: u64, end: u64) -> u64 {
+        if let Some(shared) = &self.shared {
+            return shared.borrow().mapped_in(start, end);
         }
-        let mut count = self.reservations.len() + extra;
-        for (&a, &b) in self.reservations.range(..end) {
-            if b > start {
-                count = count - 1 + usize::from(a < start) + usize::from(b > end);
-            }
-        }
-        if count > MAX_RESERVATIONS {
-            Err(MemoryError::Limit)
-        } else {
-            Ok(())
-        }
+        self.region_layout.read().index.covered(start, end)
     }
-    pub(super) fn remove_reservations(&mut self, start: u64, end: u64) -> Result<(), MemoryError> {
-        self.check_reservation_split(start, end, 0)?;
-        let mut overlaps: Vec<_> = self
-            .reservations
-            .range(start..end)
-            .map(|(&a, &b)| (a, b))
-            .collect();
-        if let Some((&a, &b)) = self.reservations.range(..start).next_back() {
-            if b > start {
-                overlaps.push((a, b));
+    pub(super) fn remove_reservations(&mut self, start: u64, end: u64) {
+        if self.reservation_overlaps(start, end) {
+            self.reservations.remove(start, end);
+            if self.parallel_cache.is_some() {
+                self.reservation_changes.insert(start, end);
             }
         }
-        if !overlaps.is_empty() && self.parallel_cache.is_some() {
-            self.parallel_reservations_dirty = true;
-        }
-        for (a, b) in overlaps {
-            self.reservations.remove(&a);
-            if a < start {
-                self.reservations.insert(a, start);
-            }
-            if b > end {
-                self.reservations.insert(end, b);
-            }
-        }
-        Ok(())
     }
     pub(super) fn missing_page(&self, address: u64, access: Access) -> MemoryError {
         if self.reserved_end(address).is_some() {
@@ -120,25 +83,20 @@ impl Memory {
         if !fixed && !self.is_free(address, len) {
             return Err(MemoryError::Overlap(address));
         }
-        self.check_reservation_split(address, end, 1)?;
+        self.admit_region(address, end, Some(Permissions::NONE), None)?;
         if fixed {
-            self.unmap(address, len)?;
+            self.unmap_inner(address, end)?;
         }
-        let mut start = address;
-        let mut stop = end;
-        if let Some((&a, &b)) = self.reservations.range(..address).next_back() {
-            if b == address {
-                start = a;
-                self.reservations.remove(&a);
-            }
-        }
-        if let Some(&b) = self.reservations.get(&end) {
-            stop = b;
-            self.reservations.remove(&end);
-        }
-        self.reservations.insert(start, stop);
+        self.install_reservation(address, end)
+    }
+    pub(super) fn install_reservation(
+        &mut self,
+        address: u64,
+        end: u64,
+    ) -> Result<(), MemoryError> {
+        self.reservations.insert(address, end);
         if self.parallel_cache.is_some() {
-            self.parallel_reservations_dirty = true;
+            self.reservation_changes.insert(address, end);
         }
         self.revision = self.revision.wrapping_add(1);
         self.advance_mapping_revision(address, end, Some(Permissions::NONE));
@@ -152,9 +110,13 @@ mod tests {
     #[test]
     fn metadata_budget_and_commit_failures_preserve_reservations() {
         let mut m = Memory::new(PAGE_SIZE as usize);
-        for i in 0..MAX_RESERVATIONS as u64 {
+        const LIMIT: u64 = 4;
+        let policy = MapCount::default();
+        policy.set(LIMIT as u32);
+        m.bind_map_count(policy);
+        for i in 0..LIMIT {
             let start = i * 4 * PAGE_SIZE;
-            m.reservations.insert(start, start + 3 * PAGE_SIZE);
+            m.reserve(start, 3 * PAGE_SIZE, false).unwrap();
         }
         let before = m.instruction_identity();
         assert_eq!(m.unmap(PAGE_SIZE, PAGE_SIZE), Err(MemoryError::Limit));
@@ -166,12 +128,11 @@ mod tests {
         assert_eq!(m.mapped_bytes(), 0);
         assert!(m.is_reserved(0, 3 * PAGE_SIZE));
         assert_eq!(
-            m.reserve(MAX_RESERVATIONS as u64 * 4 * PAGE_SIZE, PAGE_SIZE, false),
+            m.reserve(LIMIT * 4 * PAGE_SIZE, PAGE_SIZE, false),
             Err(MemoryError::Limit)
         );
         m.unmap(0, 3 * PAGE_SIZE).unwrap();
-        m.reserve(MAX_RESERVATIONS as u64 * 4 * PAGE_SIZE, PAGE_SIZE, false)
-            .unwrap();
+        m.reserve(LIMIT * 4 * PAGE_SIZE, PAGE_SIZE, false).unwrap();
     }
     #[test]
     fn large_reservation_commit_split_fork_share_and_failed_commit_are_atomic() {

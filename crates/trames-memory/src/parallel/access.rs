@@ -320,14 +320,7 @@ impl View {
             }
             // A live anonymous addition may commit an old PROT_NONE snapshot
             // reservation. Only an actual anonymous miss consults that snapshot.
-            if self
-                .snapshot
-                .reservations
-                .read()
-                .range(..=address)
-                .next_back()
-                .is_some_and(|(_, end)| address < *end)
-            {
+            if self.snapshot.reservations.read().contains(address) {
                 return Err(MemoryError::Permission { address, access });
             }
             return Err(MemoryError::Unmapped(address));
@@ -1143,6 +1136,7 @@ impl CpuMemory for View {
                 .snapshot
                 .reservations
                 .read()
+                .spans()
                 .last_key_value()
                 .is_some_and(|(_, &end)| address < end)
             || self.snapshot.anonymous.mapped_at_or_after(address)
@@ -1278,13 +1272,7 @@ impl CpuMemory for View {
             .pages
             .contains_key(&(address & !(PAGE_SIZE - 1)))
             || self.snapshot.anonymous.overlaps(address, address + 1)
-            || self
-                .snapshot
-                .reservations
-                .read()
-                .range(..=address)
-                .next_back()
-                .is_some_and(|(_, end)| address < *end)
+            || self.snapshot.reservations.read().contains(address)
         {
             Ok(())
         } else {

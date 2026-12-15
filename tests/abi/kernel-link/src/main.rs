@@ -90,6 +90,7 @@ pub extern "C" fn kernel_probe() -> u32 {
 }
 
 fn transaction() -> Result<(), u32> {
+    interval_index()?;
     hash_tables()?;
     syscall_policy()?;
     io_completion()?;
@@ -2386,6 +2387,37 @@ fn hash_tables() -> Result<(), u32> {
         || live[slot] != 8
     {
         return Err(248);
+    }
+    Ok(())
+}
+
+fn interval_index() -> Result<(), u32> {
+    use trames_kernel::intervals::{Ranges, Regions};
+    let end = black_box(1_u64 << 40);
+    let mut layout = Regions::default();
+    layout.replace(0, end, Some(0u8));
+    let edits = [(4096, 8192, Some(3)), (8192, 12288, None)];
+    if layout.projected_count(&edits) != 3 {
+        return Err(159);
+    }
+    for (lo, hi, perm) in edits {
+        layout.replace(lo, hi, perm);
+    }
+    let mut original = Ranges::default();
+    original.insert(0, end);
+    let mut reader = original.clone();
+    original.remove(4096, 12288);
+    let mut dirty = Ranges::default();
+    dirty.insert(4096, 12288);
+    reader.refresh(&original, &mut dirty);
+    if layout.covered(0, end) != end - 4096
+        || layout.count() != 3
+        || layout.at(8192).is_some()
+        || reader != original
+        || !reader.contains(end - 1)
+        || reader.contains(4096)
+    {
+        return Err(160);
     }
     Ok(())
 }

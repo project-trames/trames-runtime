@@ -58,10 +58,10 @@ impl Locks {
             let mut r = s.write().unwrap();
             r.remove(old, old + len);
             r.remove(new, new + new_len);
-            for (a, b) in moved.all.0 {
+            for (&a, &b) in moved.all.spans() {
                 r.all.insert(a, b);
             }
-            for (a, b) in moved.on_fault.0 {
+            for (&a, &b) in moved.on_fault.spans() {
                 r.on_fault.insert(a, b);
             }
         }

@@ -90,80 +90,15 @@ impl Layout {
 #[derive(Clone, Default)]
 pub(super) struct RegionLayout {
     pub(super) origins: proc_maps::Mappings,
-    pub(super) ranges: BTreeMap<u64, (u64, Permissions)>,
+    pub(super) index: trames_shared::intervals::Regions<Permissions>,
     pub(super) revision: u64,
-    pub(super) virtual_bytes: u64,
 }
 impl RegionLayout {
-    pub(super) fn regions(&self) -> Vec<(u64, u64, Permissions)> {
-        self.ranges.iter().map(|(&a, &(b, p))| (a, b, p)).collect()
-    }
-    pub(super) fn overlapping(
-        &self,
-        start: u64,
-        end: u64,
-    ) -> impl Iterator<Item = (u64, u64, Permissions)> + '_ {
-        let first = self
-            .ranges
-            .range(..=start)
-            .next_back()
-            .filter(|(_, (stop, _))| *stop > start)
-            .map_or(start, |(&a, _)| a);
-        self.ranges.range(first..end).map(|(&a, &(b, p))| (a, b, p))
-    }
-    fn insert(&mut self, mut start: u64, mut end: u64, permissions: Permissions) {
-        if let Some((&a, &(b, p))) = self.ranges.range(..start).next_back() {
-            if b == start && p == permissions {
-                self.ranges.remove(&a);
-                self.virtual_bytes -= b - a;
-                start = a;
-            }
-        }
-        if let Some(&(b, p)) = self.ranges.get(&end) {
-            if p == permissions {
-                self.ranges.remove(&end);
-                self.virtual_bytes -= b - end;
-                end = b;
-            }
-        }
-        self.virtual_bytes += end - start;
-        self.ranges.insert(start, (end, permissions));
-    }
     pub(super) fn replace(&mut self, start: u64, end: u64, permissions: Option<Permissions>) {
         if permissions.is_none() {
             self.origins.remove(start, end);
         }
-        // At most the two boundary fragments survive; all interior entries are
-        // genuinely overlapped by this edit. Unrelated VMAs are never copied.
-        let mut cursor = self
-            .ranges
-            .range(..=start)
-            .next_back()
-            .filter(|(_, (stop, _))| *stop > start)
-            .map_or(start, |(&a, _)| a);
-        let mut left = None;
-        let mut right = None;
-        while let Some((&a, &(b, p))) = self.ranges.range(cursor..end).next() {
-            self.ranges.remove(&a);
-            self.virtual_bytes -= b - a;
-            if a < start {
-                left = Some((a, start, p));
-            }
-            if b > end {
-                right = Some((end, b, p));
-            }
-            cursor = b;
-            if cursor >= end {
-                break;
-            }
-        }
-        for (a, b, p) in left
-            .into_iter()
-            .chain(permissions.map(|p| (start, end, p)))
-            .chain(right)
-        {
-            self.insert(a, b, p);
-        }
+        self.index.replace(start, end, permissions)
     }
 }
 
@@ -332,7 +267,7 @@ impl MemoryReport {
         self.0.identity
     }
     pub fn virtual_bytes(&self) -> u64 {
-        self.0.state.read().unwrap().regions.read().virtual_bytes
+        self.0.state.read().unwrap().regions.read().index.bytes()
     }
     pub fn resident_bytes(&self) -> usize {
         {
@@ -431,7 +366,7 @@ mod tests {
             assert_eq!(memory.regions(), expected);
             memory.memory_report();
             let layout = report.0.state.read().unwrap().clone();
-            assert_eq!(layout.regions.read().regions(), expected);
+            assert_eq!(layout.regions.read().index.regions(), expected);
             assert_eq!(
                 report.virtual_bytes(),
                 expected.iter().map(|r| r.1 - r.0).sum::<u64>()

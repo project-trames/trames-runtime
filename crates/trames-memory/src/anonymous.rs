@@ -612,9 +612,7 @@ impl Memory {
         if !self.is_free(address, len) {
             return Err(MemoryError::Overlap(address));
         }
-        if self.anonymous.ranges.len() >= MAX_PAGE_DESCRIPTORS {
-            return Err(MemoryError::Limit);
-        }
+        self.admit_region(address, end, Some(Permissions::RW), None)?;
         self.invalidate_proc_reads(address, end);
         self.advance_mapping_revision(address, end, Some(Permissions::RW));
         self.anonymous.insert(

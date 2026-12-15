@@ -873,15 +873,6 @@ impl Memory {
             permissions.execute && objects.iter().any(|object| object.external_code_updates());
         let async_sources = objects.iter().any(|object| object.page_source().is_some());
         self.check_backed_mapping(address, len, fixed)?;
-        let charges: Vec<_> = (0..objects.len())
-            .map(|_| Charge::new(&self.account))
-            .collect();
-        if fixed {
-            self.map_fixed(address, len, permissions)?;
-        } else {
-            self.map(address, len, permissions)?;
-        }
-        self.materialize_descriptors(address, len as usize);
         let source = &objects[0];
         let origin = if let Some(info) = source.proc_file() {
             proc_maps::Origin::File(info)
@@ -890,23 +881,34 @@ impl Memory {
         } else {
             proc_maps::Origin::Other
         };
-        self.region_layout.write().origins.insert(
-            address,
-            proc_maps::Mapping {
-                end: address + len,
-                offset: source.parallel_domain_offset().unwrap_or(0),
-                origin,
-                shared: shared_mapping,
-                write_only: false,
-                may_write: if shared_mapping {
-                    source.writable()
-                } else {
-                    source.private_writable()
-                },
-                may_execute: source.executable(),
-                name: None,
+        let mapping = proc_maps::Mapping {
+            end: address + len,
+            offset: source.parallel_domain_offset().unwrap_or(0),
+            origin,
+            shared: shared_mapping,
+            write_only: false,
+            may_write: if shared_mapping {
+                source.writable()
+            } else {
+                source.private_writable()
             },
-        );
+            may_execute: source.executable(),
+            name: None,
+        };
+        let end = address + len;
+        if !fixed && !self.is_free(address, len) {
+            return Err(MemoryError::Overlap(address));
+        }
+        self.admit_region(address, end, Some(permissions), Some(&mapping))?;
+        let charges: Vec<_> = (0..objects.len())
+            .map(|_| Charge::new(&self.account))
+            .collect();
+        if fixed {
+            self.unmap_inner(address, end)?;
+        }
+        self.install_anonymous(address, end, permissions)?;
+        self.materialize_descriptors(address, len as usize);
+        self.region_layout.write().origins.insert(address, mapping);
         self.advance_layout_revision();
         let zero = Arc::new(PageBytes::Zero);
         for (i, (object, charge)) in objects.into_iter().zip(charges).enumerate() {
@@ -1089,6 +1091,31 @@ impl Memory {
         self.reclaim_unused();
         Ok(())
     }
+    /// An old_size of zero can duplicate only a shared mapping. Validate
+    /// before RLIMIT_AS so a private source still reports EINVAL at the limit.
+    pub fn validate_alias_source(&self, address: u64) -> Result<(), MemoryError> {
+        if let Some(mm) = &self.shared {
+            return mm.borrow().validate_alias_source(address);
+        }
+        if self.reserved_end(address).is_some() {
+            return Err(MemoryError::InvalidRange);
+        }
+        self.alias_source(address).map(|_| ())
+    }
+    fn alias_source(&self, address: u64) -> Result<(&Backed, Permissions), MemoryError> {
+        let page = self
+            .page_for_access_unchecked(address)
+            .ok_or(MemoryError::Unmapped(address))?;
+        let source = page
+            .backing
+            .as_ref()
+            .filter(|b| b.shared)
+            .ok_or(MemoryError::InvalidRange)?;
+        if !source.object.expandable() {
+            return Err(MemoryError::BackingIo(14));
+        }
+        Ok((source, page.permissions))
+    }
     /// Linux old_size == 0 duplicates the source VMA's backing and file offset.
     /// The caller has already removed a fixed destination, even if that removed the source.
     pub fn alias_shared_mapping(
@@ -1102,21 +1129,10 @@ impl Memory {
         }
         Self::mapping_end(old, PAGE_SIZE)?;
         self.check_backed_mapping(new, len, false)?;
-        let page = self
-            .page_for_access_unchecked(old)
-            .ok_or(MemoryError::Unmapped(old))?;
-        let source = page
-            .backing
-            .as_ref()
-            .filter(|b| b.shared)
-            .ok_or(MemoryError::BackingIo(14))?;
-        if !source.object.expandable() {
-            return Err(MemoryError::BackingIo(14));
-        }
+        let (source, permissions) = self.alias_source(old)?;
         if old == new {
             return Err(MemoryError::Overlap(new));
         }
-        let permissions = page.permissions;
         let mut objects = Vec::with_capacity((len / PAGE_SIZE) as usize);
         objects.push(source.object.clone());
         for offset in 1..len / PAGE_SIZE {
@@ -1246,17 +1262,18 @@ impl Memory {
             return Err(MemoryError::InvalidRange);
         }
         if self.is_reserved(old, old_len) {
-            // Both splits and the final insertion must fit before either
-            // source or destination changes. Conservative near the metadata cap.
-            self.check_reservation_split(0, 0, 4)?;
             if old == new && new_len > old_len && !self.is_free(old_end, new_len - old_len) {
                 return Err(MemoryError::Overlap(old_end));
             }
             if old != new && !fixed && !self.is_free(new, new_len) {
                 return Err(MemoryError::Overlap(new));
             }
-            self.unmap(old, old_len)?;
-            return self.reserve(new, new_len, fixed);
+            self.admit_move(old, old_end, new, new_end, Permissions::NONE)?;
+            self.unmap_inner(old, old_end)?;
+            if fixed {
+                self.unmap_inner(new, new_end)?;
+            }
+            return self.install_reservation(new, new_end);
         }
         self.check_mapped_range(old, old_end)?;
         if new_len > old_len && !self.mapping_expandable(old) {
@@ -1268,10 +1285,7 @@ impl Memory {
             .ok_or(MemoryError::Unmapped(old))?
             .clone();
         if first.backing.is_none() {
-            if self
-                .reservations
-                .range(..old_end)
-                .any(|(&a, &b)| a < old_end && b > old)
+            if self.reservation_overlaps(old, old_end)
                 || self.pages.range(old..old_end).any(|(_, &i)| {
                     let p = self.frames[i].as_ref().unwrap();
                     p.backing.is_some()
@@ -1293,18 +1307,18 @@ impl Memory {
             if old != new && !fixed && !self.is_free(new, new_len) {
                 return Err(MemoryError::Overlap(new));
             }
-            self.check_reservation_split(new, new_end, 0)?;
+            self.admit_move(old, old_end, new, new_end, first.permissions)?;
             let pages: Vec<_> = self
                 .pages
                 .range(old..old_end.min(old + new_len))
                 .map(|(&base, &i)| (new + base - old, self.frames[i].as_ref().unwrap().clone()))
                 .collect();
-            self.unmap(old, old_len)?;
+            self.unmap_inner(old, old_end)?;
             if fixed {
-                self.unmap(new, new_len)?;
+                self.unmap_inner(new, new_end)?;
             }
             // One range replaces the VMA; only reached pages move individually.
-            self.map(new, new_len, first.permissions)?;
+            self.install_anonymous(new, new_end, first.permissions)?;
             for r in self
                 .anonymous
                 .ranges
@@ -1359,9 +1373,7 @@ impl Memory {
         if old != new && !fixed && !self.is_free(new, new_len) {
             return Err(MemoryError::Overlap(new));
         }
-        if fixed && old != new {
-            self.check_reservation_split(new, new_end, 0)?;
-        }
+        self.admit_move(old, old_end, new, new_end, permissions)?;
         if (self.pages.len() as u64 * PAGE_SIZE)
             .saturating_sub(old_len + if old == new { 0 } else { replaced })
             .checked_add(new_len)
@@ -1398,11 +1410,11 @@ impl Memory {
                 pages.push(page);
             }
         }
-        self.unmap(old, old_len)?;
+        self.unmap_inner(old, old_end)?;
         if fixed && old != new {
-            self.unmap(new, new_len)?;
+            self.unmap_inner(new, new_end)?;
         }
-        self.map_fixed(new, new_len, permissions)?;
+        self.install_anonymous(new, new_end, permissions)?;
         self.materialize_descriptors(new, new_len as usize);
         self.cpu_borrow_safe &= pages.iter().all(|p| {
             p.backing
@@ -1813,7 +1825,7 @@ mod tests {
         m.map(base, p, Permissions::RW).unwrap();
         assert_eq!(
             m.alias_shared_mapping(base, base + p, p),
-            Err(MemoryError::BackingIo(14))
+            Err(MemoryError::InvalidRange)
         );
     }
     #[test]

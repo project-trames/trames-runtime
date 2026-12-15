@@ -110,7 +110,7 @@ impl Mappings {
             return Self::default();
         }
         let mut copy = Self(self.0.clone());
-        for (&a, &b) in &excluded.0 {
+        for (&a, &b) in excluded.spans() {
             copy.remove(a, b)
         }
         let mut owners: BTreeMap<usize, Arc<dyn SegmentAttachment>> = BTreeMap::new();

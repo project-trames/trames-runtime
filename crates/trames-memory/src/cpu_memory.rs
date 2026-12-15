@@ -1242,9 +1242,9 @@ impl CpuMemory for Memory {
         let address = address & 0x00ff_ffff_ffff_ffff;
         self.region_layout
             .read()
-            .ranges
-            .last_key_value()
-            .is_some_and(|(_, (end, _))| address < *end)
+            .index
+            .bounds()
+            .is_some_and(|(_, end)| address < end)
     }
     fn async_faults_possible(&self) -> bool {
         self.account.pressure_possible()

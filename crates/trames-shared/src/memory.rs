@@ -15,3 +15,23 @@ pub type MemorySource = Arc<dyn Fn() -> MemoryInfo + Send + Sync>;
 mod host;
 #[cfg(feature = "hosted")]
 pub use host::source as native_source;
+
+/// Kernel-wide vm.max_map_count policy. Each mm counts its own VMAs.
+/// Changing the scalar publishes no other state and revokes no mappings.
+#[derive(Clone)]
+pub struct MapCount(Arc<core::sync::atomic::AtomicU32>);
+impl Default for MapCount {
+    fn default() -> Self {
+        Self(Arc::new(core::sync::atomic::AtomicU32::new(Self::DEFAULT)))
+    }
+}
+impl MapCount {
+    /// Preserve the limit previously advertised by the virtual procfs.
+    pub const DEFAULT: u32 = 4_194_304;
+    pub fn get(&self) -> u32 {
+        self.0.load(core::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn set(&self, value: u32) {
+        self.0.store(value, core::sync::atomic::Ordering::Relaxed)
+    }
+}

@@ -1741,7 +1741,8 @@ impl Request {
                     interpreter,
                     C::VA_LIMIT,
                 )
-                .map_err(|error| image_error(RuntimeError::Elf(error)))?,
+                .map_err(|error| image_error(RuntimeError::Elf(error)))?
+                .with_map_count(self.vfs.map_count_limit()),
             );
         }
         if input.loaded.is_none() {

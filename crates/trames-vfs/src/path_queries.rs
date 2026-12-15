@@ -249,6 +249,7 @@ impl Vfs {
             pseudo.keys = source.keys.clone();
             pseudo.mount_policy = source.mount_policy.clone();
             pseudo.nr_open = source.nr_open.clone();
+            pseudo.map_count = source.map_count.clone();
             pseudo.video_device = source.video_device.clone();
             pseudo.dxg = source.dxg.clone();
         }
@@ -323,6 +324,7 @@ impl Vfs {
                 keys: root.keys.clone(),
                 mount_policy: root.mount_policy.clone(),
                 nr_open: root.nr_open.clone(),
+                map_count: root.map_count.clone(),
                 video_device: root.video_device.clone(),
                 dxg: root.dxg.clone(),
                 enabled: root.enabled,

@@ -859,7 +859,10 @@ fn additive_protection_preflights_holes_permissions_locks_and_reservation_split_
         .protect_additive(BASE, PAGE_SIZE, Permissions::RW)
         .unwrap());
     memory.set_range_lock(BASE, PAGE_SIZE, None).unwrap();
-    for index in 1..MAX_RESERVATIONS {
+    let policy = MapCount::default();
+    policy.set(5);
+    memory.bind_map_count(policy);
+    for index in 1..4 {
         memory
             .reserve(BASE + (index as u64 * 4) * PAGE_SIZE, PAGE_SIZE, false)
             .unwrap();
@@ -877,7 +880,7 @@ fn additive_protection_preflights_holes_permissions_locks_and_reservation_split_
         memory
             .protect_additive(BASE, PAGE_SIZE, Permissions::RW)
             .unwrap(),
-        "an edge conversion needs no extra reservation"
+        "an edge conversion needs only one new VMA"
     );
 }
 

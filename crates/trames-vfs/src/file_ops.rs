@@ -527,6 +527,9 @@ impl Vfs {
     pub fn bind_memory_resource_limits(&mut self, limits: MemoryResourceLimits) {
         self.memory_resource_limits = limits;
     }
+    pub fn map_count_limit(&self) -> trames_memory::MapCount {
+        self.pseudo.borrow().map_count.clone()
+    }
     pub fn descriptor_ceiling(&self) -> DescriptorCeiling {
         self.pseudo.borrow().nr_open.clone()
     }

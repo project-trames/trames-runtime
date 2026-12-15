@@ -185,15 +185,14 @@ impl Memory {
         if !rollup {
             return Ok(text);
         }
-        let Some(first) = layout.ranges.first_key_value() else {
+        let Some((first, end)) = layout.index.bounds() else {
             return Ok(text);
         };
-        let (_, &(end, _)) = layout.ranges.last_key_value().unwrap();
         let mut out = Vec::new();
         writeln!(
             out,
             "{:08x}-{end:08x} ---p 00000000 00:00 0 [rollup]",
-            first.0
+            first
         )
         .unwrap();
         total.write(&mut out);

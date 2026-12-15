@@ -468,6 +468,7 @@ impl UserfaultFile {
             if !memory
                 .region_layout
                 .read()
+                .index
                 .overlapping(start, end)
                 .next()
                 .is_some()
