@@ -355,6 +355,7 @@ pub fn file_count(n: u32, nofile: u32) -> Result<()> {
 mod queue;
 pub use queue::{Cancel, Entry, Queue, UringRunning};
 
+pub mod buffers;
 pub mod resources;
 #[cfg(test)]
 mod tests;

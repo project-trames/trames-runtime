@@ -14,7 +14,7 @@ use trames_vfs::URING_SQ_ARRAY;
 use trames_vfs::{Errno, Uring, UringFileView, UringLayout, UringRequest, UringSqe, UringState};
 #[cfg(all(test, feature = "guest-amd64"))]
 mod amd64_tests;
-pub(crate) mod buffers;
+use trames_kernel::files::uring::buffers;
 pub(crate) mod execute;
 pub(crate) mod input;
 pub(crate) mod time;
@@ -532,7 +532,15 @@ pub(crate) fn import_request(
     };
     let s = &request.sqe;
     request.requested = s.length() as u64;
-    request.error = s.validate().err();
+    request.error = s
+        .validate()
+        .and_then(|()| {
+            if matches!(s.opcode(), 31 | 32) {
+                buffers::validate(s, |addr, len| memory.check_user_range(addr, len).is_ok())?;
+            }
+            Ok(())
+        })
+        .err();
     if request.error.is_some() {
         return Some(request);
     }
@@ -1420,9 +1428,24 @@ pub(crate) mod tests {
         assert_eq!(r.state.lock().unwrap().provided[&9].slots(), 1);
         assert_eq!(l.vfs.read(read, 4).unwrap(), b"keep");
     }
+    pub(crate) fn wrapped_ring(l: &mut Linux, m: &mut Memory, fd: u32, r: &Uring) {
+        m.write_array(0x2000, [0; 40]).unwrap();
+        m.write_array(0x2000, 0x3000u64.to_le_bytes()).unwrap();
+        m.write_array(0x2008, 2u32.to_le_bytes()).unwrap();
+        m.write_array(0x200c, 7u16.to_le_bytes()).unwrap();
+        l.uring_register([fd as u64, 22, 0x2000, 1, 0, 0], m)
+            .unwrap();
+        let pools = &mut r.state.lock().unwrap().provided;
+        for tail in 1..=u16::MAX {
+            m.write_array(0x300e, tail.to_le_bytes()).unwrap();
+            let (key, b) = pools.select(7, m.instruction_identity().0).unwrap();
+            pools.commit(7, key, b, Ok(0));
+            pools.release(key);
+        }
+        m.write_array(0x300e, 0u16.to_le_bytes()).unwrap();
+    }
     #[test]
     fn provided_ring_tail_wrap_is_bounded_and_status_does_not_advance_it() {
-        use trames_vfs::{UringBufferGroup, UringBufferSource};
         let (mut l, mut m, fd, r) = setup(4);
         let [read, write] = l.vfs.pipe(0).unwrap();
         let pin = std::sync::Arc::new(m.pin_rw(0x3000, 32).unwrap());
@@ -1432,17 +1455,7 @@ pub(crate) mod tests {
         descriptor[12..14].copy_from_slice(&65535u16.to_le_bytes());
         pin.write(16, &descriptor).unwrap();
         pin.write(14, &0u16.to_le_bytes()).unwrap();
-        r.state.lock().unwrap().provided.insert(
-            7,
-            UringBufferGroup::new(
-                m.instruction_identity().0,
-                UringBufferSource::Ring {
-                    memory: pin.clone(),
-                    head: u16::MAX,
-                    entries: 2,
-                },
-            ),
-        );
+        wrapped_ring(&mut l, &mut m, fd, &r);
         l.vfs.write(write, b"ab").unwrap();
         let mut s = sqe(22, read, 1);
         s[1] = 32;
@@ -1465,7 +1478,7 @@ pub(crate) mod tests {
         assert_eq!(m.read_u64(0x2100).unwrap(), 7);
     }
     #[test]
-    fn buffer_ring_registration_validates_before_pin_and_classic_pools_have_metadata_limits() {
+    fn buffer_ring_registration_validates_before_pin_and_classic_limits_are_per_group() {
         let (mut l, mut m, fd, r) = setup(4);
         m.write(0x2000, &[0; 40]).unwrap();
         m.write_array(0x2000, 0x3000u64.to_le_bytes()).unwrap();
@@ -1486,8 +1499,10 @@ pub(crate) mod tests {
         s[32..40].copy_from_slice(&2u64.to_le_bytes());
         add(&mut m, &r, s);
         enter(&mut l, &mut m, fd, 1);
-        assert_eq!(cq_flags(&mut m, &r), (2, -12, 0));
-        assert_eq!(r.state.lock().unwrap().provided[&0].slots(), 65536);
+        assert_eq!(cq_flags(&mut m, &r), (2, 0, 0));
+        let state = r.state.lock().unwrap();
+        assert_eq!(state.provided[&0].slots(), 65535);
+        assert_eq!(state.provided[&1].slots(), 1);
     }
     #[test]
     fn multishot_notifications_include_more_and_cancellation_has_no_stale_flags() {

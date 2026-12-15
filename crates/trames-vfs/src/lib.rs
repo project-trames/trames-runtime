@@ -118,10 +118,10 @@ mod events;
 pub mod sync_file;
 mod uring;
 pub use uring::{
-    RetainedFd, Uring, UringBufferGroup, UringBufferSource, UringExecutionLease, UringFile,
-    UringFileView, UringLayout, UringObject, UringPin, UringPreparation, UringProvidedBuffer,
-    UringRequest, UringResource, UringRetirement, UringRunning, UringSelection, UringSource,
-    UringSqe, UringState, URING_MAX_ENTRIES, URING_OPS, URING_SQ_ARRAY,
+    DescriptorRing, RetainedFd, Uring, UringExecutionLease, UringFile, UringFileView, UringLayout,
+    UringObject, UringPin, UringPreparation, UringProvidedBuffer, UringRequest, UringResource,
+    UringRetirement, UringRunning, UringSelection, UringSource, UringSqe, UringState,
+    URING_MAX_ENTRIES, URING_OPS, URING_SQ_ARRAY,
 };
 mod executable;
 pub use executable::{script_interpreter, ScriptInterpreter};

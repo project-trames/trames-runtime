@@ -939,6 +939,7 @@ impl MutablePage {
         self.changed(&mut raw.ownership, offset, bytes.len());
         raw.write_from(offset, bytes);
     }
+    page_publication_word!(load_acquire_u16, store_release_u16, u16, 2);
     page_publication_word!(load_acquire_u32, store_release_u32, u32, 4);
     page_publication_word!(load_acquire_u64, store_release_u64, u64, 8);
     pub(crate) fn raw_lock(&self, offset: usize, len: usize) -> RawGuard<'_> {

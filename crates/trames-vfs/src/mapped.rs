@@ -1562,17 +1562,23 @@ impl MappingFile {
         context: Option<u64>,
     ) -> Result<Vec<Arc<dyn PageBacking>>> {
         let o = self.0.open.borrow();
-        let offset = if let Some(events::Anonymous::Uring(ring)) = &o.anonymous {
-            ring.mapping_offset(offset, len, shared)?
-        } else {
-            offset
-        };
         if o.flags.get() & O_PATH != 0 {
             return Err(Errno(9));
         }
         if !fd_can_read(o.flags.get()) {
             return Err(Errno(13));
         }
+        let offset = if let Some(events::Anonymous::Uring(ring)) = &o.anonymous {
+            if let Some(id) = trames_kernel_files::uring::buffers::mapping_id(offset)? {
+                let ring = ring.clone();
+                let open = o.shared.clone();
+                drop(o);
+                return ring.descriptor_pages(open, id, len);
+            }
+            ring.mapping_offset(offset, len, shared)?
+        } else {
+            offset
+        };
         if let Some(events::SharedControl::Perf(event)) = &o.control {
             return event.pages(
                 o.shared.clone(),

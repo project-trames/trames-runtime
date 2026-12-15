@@ -120,11 +120,7 @@ impl RequestOps for Request {
         }
         let mut sqe = self.sqe.clone();
         if let Some(b) = selected {
-            let count = if sqe.opcode() == 27 && sqe.length() == 0 {
-                b.length
-            } else {
-                b.length.min(sqe.length())
-            };
+            let count = b.selected_len(sqe.length());
             sqe.0[16..24].copy_from_slice(&b.address.to_le_bytes());
             sqe.0[24..28].copy_from_slice(&count.to_le_bytes());
         }
@@ -492,15 +488,11 @@ impl RingOps for Ring {
                 {
                     continue;
                 }
-                if r.selection.is_none()
-                    && (r.selected() || matches!(r.sqe.opcode(), 31 | 32))
-                    && state
-                        .provided
-                        .get(&r.sqe.buffer_group())
-                        .is_some_and(|g| state.busy_groups.contains(&g.identity))
-                {
-                    contended.push(state.provided[&r.sqe.buffer_group()].identity);
-                    continue;
+                if r.selection.is_none() && (r.selected() || matches!(r.sqe.opcode(), 31 | 32)) {
+                    if let Some(key) = state.provided.busy(r.sqe.buffer_group()) {
+                        contended.push(key);
+                        continue;
+                    }
                 }
                 if r.sqe.multishot()
                     && r.error.is_none()
@@ -511,7 +503,7 @@ impl RingOps for Ring {
                 candidate = Some(i);
                 break;
             }
-            state.contended_groups.extend(contended);
+            state.provided.contend(contended);
             let Some(index) = candidate else {
                 if cutoff != 0 && budget != 0 {
                     cutoff = 0;
@@ -554,11 +546,9 @@ impl RingOps for Ring {
                 selected = Some(lease.buffer);
                 group_lease = Some((lease.group, lease.identity));
             } else if r.selected() && !r.import_pending {
-                match crate::uring::buffers::peek(&r.sqe, r.owner, &state.provided) {
-                    Ok(buffer) => {
+                match state.provided.select(r.sqe.buffer_group(), r.owner) {
+                    Ok((key, buffer)) => {
                         selected = Some(buffer);
-                        let key = state.provided[&r.sqe.buffer_group()].identity;
-                        state.busy_groups.insert(key);
                         r.selected_identity = Some(key);
                         group_lease = Some((r.sqe.buffer_group(), key));
                     }
@@ -580,13 +570,8 @@ impl RingOps for Ring {
                 if let Some(e) = selected_error {
                     Some(Err(e))
                 } else {
-                    let requested = selected.map_or(r.requested, |b| {
-                        if r.sqe.opcode() == 27 && r.sqe.length() == 0 {
-                            b.length as u64
-                        } else {
-                            b.length.min(r.sqe.length()) as u64
-                        }
-                    });
+                    let requested =
+                        selected.map_or(r.requested, |b| u64::from(b.selected_len(r.sqe.length())));
                     r.run(memory, &mut scratch, &mut cache, selected)
                         .map(|result| {
                             result.map(|n| {
@@ -612,29 +597,15 @@ impl RingOps for Ring {
             state.inflight_metadata -= inflight_metadata;
             state.queue.shot_reservations -= usize::from(reserved);
             let mut notify = false;
-            let consumed =
-                selected.filter(|_| result.is_some() && !matches!(result, Some(Err(Errno(11)))));
-            let flags = if let Some(buffer) = consumed {
-                let (id, key) = group_lease.expect("selected group lease");
-                let group = if state.provided.get(&id).is_some_and(|g| g.identity == key) {
-                    state.provided.get_mut(&id).unwrap()
-                } else {
+            let flags = match (selected, group_lease, result) {
+                (Some(buffer), Some((id, key)), Some(outcome))
+                    if !matches!(outcome, Err(Errno(11))) =>
+                {
                     state
-                        .retired_groups
-                        .get_mut(&key)
-                        .expect("retained unregistered group")
-                };
-                match &mut group.source {
-                    trames_vfs::UringBufferSource::Classic(buffers) => {
-                        buffers.pop_front();
-                    }
-                    trames_vfs::UringBufferSource::Ring { head, .. } => {
-                        *head = head.wrapping_add(1)
-                    }
+                        .provided
+                        .commit(id, key, buffer, outcome.map(|(n, _)| n))
                 }
-                1 | (buffer.id as u32) << 16
-            } else {
-                0
+                _ => 0,
             };
             let selection_owned = r.selection.is_some();
             let completed_selection = if r.sqe.multishot() && matches!(result, Some(Ok(_))) {
@@ -645,9 +616,9 @@ impl RingOps for Ring {
             let keep_group = r.selection.is_some() && matches!(result, Some(Err(Errno(11))));
             let retired_group =
                 if let Some((_, key)) = group_lease.filter(|_| !keep_group && !selection_owned) {
-                    state.busy_groups.remove(&key);
-                    notify |= state.contended_groups.remove(&key);
-                    state.retired_groups.remove(&key)
+                    let (wake, group) = state.provided.release(key);
+                    notify |= wake;
+                    group
                 } else {
                     None
                 };

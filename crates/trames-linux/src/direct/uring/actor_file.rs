@@ -60,9 +60,7 @@ impl Drop for SelectionLease {
     fn drop(&mut self) {
         if let Some(ring) = self.ring.upgrade() {
             let mut state = ring.state.lock().unwrap();
-            state.busy_groups.remove(&self.identity);
-            let retired = state.retired_groups.remove(&self.identity);
-            state.contended_groups.remove(&self.identity);
+            let (_, retired) = state.provided.release(self.identity);
             drop(state);
             drop(retired);
             ring.readiness.notify_locked();

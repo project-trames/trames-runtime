@@ -62,6 +62,17 @@ impl PinnedBuffer {
         });
         Ok(())
     }
+    /// Observe an aligned publication counter in a retained descriptor page.
+    pub fn load_acquire_u16(&self, offset: usize) -> Result<u16, MemoryError> {
+        let mut word = Err(MemoryError::InvalidRange);
+        self.visit(offset, 2, |page, at, _, n| {
+            if n == 2 && at.is_multiple_of(2) {
+                // SAFETY: a complete naturally aligned word inside one pinned page.
+                word = Ok(unsafe { page.bytes.load_acquire_u16(at) });
+            }
+        });
+        word
+    }
     /// Stack-sized metadata read from retained pages, without allocating a Vec.
     pub fn read_array<const N: usize>(&self, offset: usize) -> Result<[u8; N], MemoryError> {
         if offset > self.length || N > self.length - offset {

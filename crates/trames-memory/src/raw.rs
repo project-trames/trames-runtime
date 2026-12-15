@@ -298,6 +298,16 @@ macro_rules! publication_word {
     };
 }
 publication_word!(
+    load_acquire_u16,
+    store_release_u16,
+    u16,
+    AtomicU16,
+    "ldarh {value:w}, [{source}]",
+    "stlrh {value:w}, [{destination}]",
+    "mov {value:x}, word ptr [{source}]",
+    "mov word ptr [{destination}], {value:x}"
+);
+publication_word!(
     load_acquire_u32,
     store_release_u32,
     u32,

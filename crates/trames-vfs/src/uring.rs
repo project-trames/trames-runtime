@@ -338,41 +338,9 @@ pub struct UringSelection {
     pub identity: u64,
     pub lease: Arc<dyn UringExecutionLease>,
 }
-#[derive(Clone, Copy)]
-pub struct UringProvidedBuffer {
-    pub address: u64,
-    pub length: u32,
-    pub id: u16,
-}
-pub enum UringBufferSource {
-    Classic(VecDeque<UringProvidedBuffer>),
-    Ring {
-        memory: Arc<trames_memory::PinnedBuffer>,
-        head: u16,
-        entries: u16,
-    },
-}
-pub struct UringBufferGroup {
-    pub identity: u64,
-    pub owner: u64,
-    pub source: UringBufferSource,
-}
-impl UringBufferGroup {
-    pub fn new(owner: u64, source: UringBufferSource) -> Self {
-        Self {
-            identity: trames_memory::new_backing_identity(),
-            owner,
-            source,
-        }
-    }
-
-    pub fn slots(&self) -> usize {
-        match &self.source {
-            UringBufferSource::Classic(b) => b.len(),
-            UringBufferSource::Ring { entries, .. } => *entries as usize,
-        }
-    }
-}
+mod provided;
+pub use provided::DescriptorRing;
+pub use trames_kernel_files::uring::buffers::Buffer as UringProvidedBuffer;
 pub use trames_kernel_files::uring::UringRunning;
 impl UringRequest {
     pub fn entry(&self) -> trames_kernel_files::uring::Entry<'_> {
@@ -393,12 +361,9 @@ pub struct UringState {
     pub waits: BTreeMap<u32, (u32, Option<Instant>)>,
     pub scratch: Vec<u8>,
     pub cache: DiskReadCache,
-    pub busy_groups: std::collections::BTreeSet<u64>,
-    pub contended_groups: std::collections::BTreeSet<u64>,
     pub running: BTreeMap<u64, UringRunning>,
     pub pending: VecDeque<UringRequest>,
-    pub provided: BTreeMap<u16, UringBufferGroup>,
-    pub retired_groups: BTreeMap<u64, UringBufferGroup>,
+    pub provided: trames_kernel_files::uring::buffers::Pools<DescriptorRing>,
     pub files: Option<Table<UringFile>>,
     pub buffers: Option<Table<Arc<UringPin>>>,
     pub eventfd: Option<UringFile>,

@@ -221,11 +221,7 @@ pub(crate) fn retained(
             return Err(Errno(11));
         }
         view = request.clone();
-        let length = if request.sqe.opcode() == 27 && request.sqe.length() == 0 {
-            buffer.length
-        } else {
-            buffer.length.min(request.sqe.length())
-        };
+        let length = buffer.selected_len(request.sqe.length());
         view.sqe.0[16..24].copy_from_slice(&buffer.address.to_le_bytes());
         view.sqe.0[24..28].copy_from_slice(&length.to_le_bytes());
         view.requested = length as u64;

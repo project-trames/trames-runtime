@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::tests::{add, cq, enter, setup, sqe};
 use super::*;
-use trames_memory::{Permissions, PAGE_SIZE};
+use trames_memory::{CpuMemory, Permissions, PAGE_SIZE};
 
 fn header(m: &mut Memory, words: [u64; 4]) {
     for (i, v) in words.into_iter().enumerate() {
@@ -176,4 +176,90 @@ fn tag_notifications_share_cq_overflow_and_eventfd_without_partial_registration(
         assert_eq!(cq(&mut m, &r), (52 - 2 * i, 0));
     }
     assert_eq!(r.load_queue(16), 0);
+}
+
+#[test]
+fn descriptor_regions_and_fixed_pins_share_user_budget_and_retain_mapped_aliases() {
+    let mut l = Linux::new(0x100000);
+    l.vfs.credentials.caps.effective &= !(1 << trames_vfs::capabilities::IPC_LOCK);
+    l.vfs.memory_resource_limits().set(8, 2 * PAGE_SIZE);
+    let (a, r) = l.vfs.uring_create(2, 4).unwrap();
+    let (b, _) = l.vfs.uring_create(2, 4).unwrap();
+    let mut m = Memory::default();
+    m.map(0x1000, 4 * PAGE_SIZE, Permissions::RW).unwrap();
+    let reg = |fd: u32, op| [u64::from(fd), op, 0x1000, 1, 0, 0];
+    header(&mut m, [0x2000, 1, 0, 0]);
+    assert_eq!(l.uring_register(reg(a, 22), &mut m), Ok(0));
+    assert!(l
+        .vfs
+        .mapping_pages(a, 0x8000_0000, PAGE_SIZE, true, true)
+        .is_err());
+    header(&mut m, [0, 1 << 48 | 1 << 32 | 512, 0, 0]);
+    assert_eq!(l.uring_register(reg(b, 22), &mut m), Err(Errno(12)));
+    assert_eq!(l.uring_register(reg(a, 0), &mut m), Err(Errno(14)));
+    header(&mut m, [0x2000, 1, 0, 0]);
+    assert_eq!(l.uring_register(reg(a, 23), &mut m), Ok(0));
+    assert!(r.state.lock().unwrap().provided.is_empty());
+    header(&mut m, [0, 1 << 48 | 1 << 32 | 512, 0, 0]);
+    assert_eq!(l.uring_register(reg(b, 22), &mut m), Ok(0));
+    let off = 0x8001_0000;
+    assert!(matches!(
+        l.vfs.mapping_pages(b, off, PAGE_SIZE, true, true),
+        Err(Errno(14))
+    ));
+    assert!(matches!(
+        l.vfs
+            .mapping_pages(b, off + (1 << 32), 2 * PAGE_SIZE, true, true),
+        Err(Errno(12))
+    ));
+    let longer = l
+        .vfs
+        .mapping_pages(b, off, 3 * PAGE_SIZE, true, true)
+        .unwrap();
+    m.map_backed(0x6000, longer, true, Permissions::RW, false)
+        .unwrap();
+    assert!(matches!(
+        m.read_array::<1>(0x8000),
+        Err(trames_memory::MemoryError::Bus(_))
+    ));
+    let private = l
+        .vfs
+        .mapping_pages(b, off, 2 * PAGE_SIZE, false, true)
+        .unwrap();
+    m.map_backed(0x9000, private, false, Permissions::RW, false)
+        .unwrap();
+    {
+        let mut view = m.parallel_view(&mut Default::default()).unwrap();
+        view.write(0x6000, b"one").unwrap();
+        assert_eq!(view.read_array::<3>(0x9000).unwrap(), *b"one");
+        view.write(0x9000, b"two").unwrap();
+        assert_eq!(view.read_array::<3>(0x6000).unwrap(), *b"one");
+    }
+    m.commit_parallel().unwrap();
+    assert_eq!(m.read_array::<3>(0x6000).unwrap(), *b"one");
+    assert_eq!(m.read_array::<3>(0x9000).unwrap(), *b"two");
+    let pages = l
+        .vfs
+        .mapping_pages(b, off, 2 * PAGE_SIZE, true, true)
+        .unwrap();
+    let alias = l
+        .vfs
+        .mapping_pages(b, off, 2 * PAGE_SIZE, true, true)
+        .unwrap();
+    pages[1].write(0, b"old").unwrap();
+    let mut bytes = [0; 3];
+    alias[1].read(0, &mut bytes).unwrap();
+    assert_eq!(bytes, *b"old");
+    header(&mut m, [0x3000, 1, 0, 0]);
+    assert_eq!(l.uring_register(reg(a, 0), &mut m), Err(Errno(12)));
+    header(&mut m, [0, 1 << 32, 0, 0]);
+    assert_eq!(l.uring_register(reg(b, 23), &mut m), Ok(0));
+    assert!(l
+        .vfs
+        .mapping_pages(b, off, 2 * PAGE_SIZE, true, true)
+        .is_err());
+    header(&mut m, [0x3000, 1, 0, 0]);
+    assert_eq!(l.uring_register(reg(a, 0), &mut m), Ok(0));
+    alias[1].read(0, &mut bytes).unwrap();
+    assert_eq!(bytes, *b"old");
 }

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hosted authority for the freestanding fixed-resource registration protocol.
 use super::*;
+use trames_kernel::files::uring::buffers::Allocation;
 use trames_kernel::files::uring::resources::{Failure, Import, Source, Tables};
 use trames_memory::{CpuMemory, MemoryError};
-use trames_vfs::{UringFile, UringPin};
+use trames_vfs::{DescriptorRing, UringFile, UringPin};
 
 pub(crate) type Pins = Vec<(u64, u64, Arc<UringPin>)>;
 struct Original<'a, M, F> {
@@ -73,7 +74,7 @@ pub(crate) fn register(
 ) -> Option<Result<u64>> {
     a[1] = u64::from(a[1] as u32);
     a[3] = u64::from(a[3] as u32);
-    let deferred = std::cell::Cell::new(false);
+    let mut retired_group = None;
     let mut accepted_originals = Vec::new();
     let mut retired_graph = Vec::new();
     let mut capture = |fd| {
@@ -92,60 +93,99 @@ pub(crate) fn register(
     let mut retired_event = None;
     let mut state = ring.state.lock().unwrap();
     let before = state.queue.overflow.len();
-    let value: Import<u64> = (|| match a[1] as u32 {
-        0..=3 | 6 | 13..=16 => {
-            let mut source = Original {
-                ring,
-                memory,
-                capture: &mut capture,
-                limit: locked,
-                pins,
-                cursor: 0,
-            };
-            let UringState {
-                files,
-                buffers,
-                queue,
-                ..
-            } = &mut *state;
-            let (result, retired) = Tables {
-                files,
-                buffers,
-                queue,
+    let value: Import<u64> =
+        (|| match a[1] as u32 {
+            0..=3 | 6 | 13..=16 => {
+                let mut source = Original {
+                    ring,
+                    memory,
+                    capture: &mut capture,
+                    limit: locked,
+                    pins,
+                    cursor: 0,
+                };
+                let UringState {
+                    files,
+                    buffers,
+                    queue,
+                    ..
+                } = &mut *state;
+                let (result, retired) = Tables {
+                    files,
+                    buffers,
+                    queue,
+                }
+                .register(a, nofile, &mut source);
+                retirement = Some(retired);
+                result
             }
-            .register(a, nofile, &mut source);
-            retirement = Some(retired);
-            result
-        }
-        22 | 23 | 26 => {
-            buffers::register_ring(&mut state, a, memory, &deferred).map_err(Into::into)
-        }
-        4 => {
-            if a[3] != 1 {
-                return Err(Errno(22).into());
+            22 | 23 | 26 => {
+                if a[3] != 1 {
+                    return Err(Errno(22).into());
+                }
+                let mut source = Original {
+                    ring,
+                    memory,
+                    capture: &mut capture,
+                    limit: locked,
+                    pins,
+                    cursor: 0,
+                };
+                let mut bytes = source.read::<40>(a[2])?;
+                match a[1] {
+                    22 => {
+                        let owner = source.memory.instruction_identity().0;
+                        state
+                            .provided
+                            .register::<Failure>(&bytes, owner, |allocation| match allocation {
+                                Allocation::Map { size } => {
+                                    ring.allocate_descriptors(size, locked).map_err(Into::into)
+                                }
+                                Allocation::Pin { address, size } => {
+                                    source.pin(address, size).map(DescriptorRing::pinned)
+                                }
+                            })?;
+                    }
+                    23 => retired_group = state.provided.unregister(&bytes)?,
+                    _ => {
+                        state.provided.status(&mut bytes)?;
+                        source
+                            .memory
+                            .write_array(a[2], bytes)
+                            .map_err(|e| match e {
+                                MemoryError::Pending(_) => Failure::Retry,
+                                _ => Errno(14).into(),
+                            })?;
+                    }
+                }
+                Ok(0)
             }
-            if state.eventfd.is_some() {
-                return Err(Errno(16).into());
+            4 => {
+                if a[3] != 1 {
+                    return Err(Errno(22).into());
+                }
+                if state.eventfd.is_some() {
+                    return Err(Errno(16).into());
+                }
+                let fd = u32::from_le_bytes(memory.read_array(a[2]).map_err(|_| Errno(14))?);
+                let file = capture(fd).ok_or(Failure::Retry)??;
+                if !file.is_eventfd() {
+                    retired_event = Some(file);
+                    return Err(Errno(22).into());
+                }
+                state.eventfd = Some(file);
+                Ok(0)
             }
-            let fd = u32::from_le_bytes(memory.read_array(a[2]).map_err(|_| Errno(14))?);
-            let file = capture(fd).ok_or(Failure::Retry)??;
-            if !file.is_eventfd() {
-                retired_event = Some(file);
-                return Err(Errno(22).into());
+            5 => {
+                if a[2] != 0 || a[3] != 0 {
+                    return Err(Errno(22).into());
+                }
+                retired_event = Some(state.eventfd.take().ok_or(Errno(6))?);
+                Ok(0)
             }
-            state.eventfd = Some(file);
-            Ok(0)
-        }
-        5 => {
-            if a[2] != 0 || a[3] != 0 {
-                return Err(Errno(22).into());
-            }
-            retired_event = Some(state.eventfd.take().ok_or(Errno(6))?);
-            Ok(0)
-        }
-        8 => probe(a, memory).map_err(Into::into),
-        _ => Err(Errno(22).into()),
-    })();
+            8 => probe(a, memory).map_err(Into::into),
+            _ => Err(Errno(22).into()),
+        })();
     let tags = state.queue.overflow.len() != before;
     let event = if tags {
         let n = ring.flush(&mut state).unwrap_or(0);
@@ -154,13 +194,18 @@ pub(crate) fn register(
         None
     };
     drop(state);
-    drop((retirement, retired_event, retired_graph, accepted_originals));
+    drop((
+        retired_group,
+        retirement,
+        retired_event,
+        retired_graph,
+        accepted_originals,
+    ));
     if tags {
         ring.notify_completion(event);
     }
     match value {
         Err(Failure::Retry) => None,
-        _ if deferred.get() => None,
         Err(Failure::Error(e)) => Some(Err(e)),
         Ok(n) => Some(Ok(n)),
     }

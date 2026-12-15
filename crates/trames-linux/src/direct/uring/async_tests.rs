@@ -304,7 +304,6 @@ fn in_flight_cancel_reports_already_executing_and_other_worker_keeps_running() {
 
 #[test]
 fn registered_descriptor_ring_keeps_original_pin_and_controls_stay_local() {
-    use trames_vfs::{UringBufferGroup, UringBufferSource};
     let (mut l, mut m, fd, r) = setup(8);
     let [reader, writer] = l.vfs.pipe(0).unwrap();
     let pin = Arc::new(m.pin_rw(0x3000, 32).unwrap());
@@ -315,17 +314,7 @@ fn registered_descriptor_ring_keeps_original_pin_and_controls_stay_local() {
     descriptor[12..14].copy_from_slice(&65535u16.to_le_bytes());
     pin.write(16, &descriptor).unwrap();
     pin.write(14, &0u16.to_le_bytes()).unwrap();
-    r.state.lock().unwrap().provided.insert(
-        7,
-        UringBufferGroup::new(
-            owner,
-            UringBufferSource::Ring {
-                memory: pin.clone(),
-                head: u16::MAX,
-                entries: 2,
-            },
-        ),
-    );
+    crate::uring::tests::wrapped_ring(&mut l, &mut m, fd, &r);
     m.unmap(0x3000, PAGE_SIZE).unwrap();
     m.map(0x3000, PAGE_SIZE, Permissions::RW).unwrap();
     m.write_array(0x300e, 99u16.to_le_bytes()).unwrap();

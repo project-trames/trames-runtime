@@ -1078,7 +1078,7 @@ fn queued_file_read_reserves_its_selected_buffer_and_copies_out_on_the_source() 
         "no CQ before output is ready"
     );
     assert!(
-        !r.state.lock().unwrap().busy_groups.is_empty(),
+        !r.state.lock().unwrap().provided.idle(),
         "selected buffer stays leased through its page wait"
     );
     assert!(
@@ -1093,7 +1093,7 @@ fn queued_file_read_reserves_its_selected_buffer_and_copies_out_on_the_source() 
     assert_eq!(cq(&mut m, &r), (901, 16));
     assert_eq!(cq(&mut m, &r), (902, -105));
     assert_eq!(m.read_array::<16>(0x3000).unwrap(), *b"abcdefghijklmnop");
-    assert!(r.state.lock().unwrap().busy_groups.is_empty());
+    assert!(r.state.lock().unwrap().provided.idle());
     drop((d, m, r));
     assert!(epoch.finish().is_empty());
     files.finish();

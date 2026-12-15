@@ -146,6 +146,85 @@ static int resources(void){
     closefd(fd);
     return 0;
 }
+struct bufreg { word addr; unsigned count; unsigned short group, flags; word reserved[3]; };
+struct buf { word addr; unsigned len; unsigned short id,tail; };
+static int pools(void){
+    struct params p={.flags=NO_ARRAY};
+    long fd=call(425,8,&p,0);
+    check(fd>=0);
+    long ring=six(222,0,4096,3,1,fd,0), sqes=six(222,0,4096,3,1,fd,0x10000000);
+    check(ring>0 && sqes>0);
+    static struct buf user[256] __attribute__((aligned(4096)));
+    static char data[8];
+    int pair[2];
+    check(!call(59,pair,0,0));
+    struct bufreg reg={.count=2,.group=33};
+    check(four(427,fd,22,&reg,1)==-14);
+    reg.addr=(word)user+16;
+    check(four(427,fd,22,&reg,1)==-22);
+    for(unsigned kind=0;kind<2;kind++){
+        reg.flags=kind|2;
+        reg.addr=kind?0:(word)user;
+        check(!four(427,fd,22,&reg,1));
+        check(four(427,fd,22,&reg,1)==-17);
+        word off=0x80000000u|((unsigned)reg.group<<16);
+        long mapped=six(222,0,4096,3,1,fd,off);
+        check(kind?mapped>0:mapped==-12);
+        if(kind){
+            check(six(222,0,4096,3,1,fd,off+(1ul<<32))==-12);
+            long alias=six(222,0,8192,3,2,fd,off);
+            check(alias>0);
+            *(volatile unsigned *)mapped=12;
+            check(*(volatile unsigned *)alias==12);
+            *(volatile unsigned *)alias=33;
+            check(*(volatile unsigned *)mapped==12);
+            check(!call(215,alias,8192,0));
+        }
+        struct buf *b=kind?(struct buf *)mapped:user;
+        check(!b->tail);
+        b->addr=(word)data; b->len=5; b->id=65535;
+        __atomic_store_n(&b->tail,1,__ATOMIC_RELEASE);
+        check(call(64,pair[1],"abcde",5)==5);
+        for(unsigned j=0;j<2;j++){
+            unsigned i=2*kind+j;
+            unsigned *sq=(unsigned *)(sqes+64*i);
+            sq[0]=22|(32<<8);sq[1]=pair[0];sq[6]=j?0:2;sq[10]=reg.group;
+            set(p.s.tail,i+1);
+            check(six(426,fd,1,1,1,0,0)==1 && get(p.c.tail)==i+1);
+            unsigned *cq=ptr(p.c.dropped_or_cqes+16*i);
+            check(cq[2]==(j?3:2));
+            check(cq[3]==(0xffff0001u|(j?0:16)));
+            check(b->len==(j?0:3) && b->addr==(word)(data+2) && b->tail==1 && b->id==65535);
+            unsigned status[10]={reg.group};
+            check(!four(427,fd,26,status,1) && status[1]==j);
+            set(p.c.head,i+1);
+        }
+        check(data[0]=='a' && data[4]=='e');
+        reg.flags=0;
+        check(!four(427,fd,23,&reg,1));
+        check(four(427,fd,23,&reg,1)==-2);
+        if(kind){
+            reg.flags=1;
+            check(!four(427,fd,22,&reg,1));
+            long replacement=six(222,0,4096,3,1,fd,off);
+            check(replacement>0 && !((struct buf *)replacement)->tail && b->tail==1);
+            check(!call(215,replacement,4096,0) && !call(215,mapped,4096,0));
+        }
+    }
+    const int expected[]={0,-75,0,65535};
+    for(unsigned j=0;j<4;j++){
+        unsigned i=j+4,*sq=(unsigned *)(sqes+64*i);
+        sq[0]=j==3?32:31;sq[1]=j==1?1:65536;sq[10]=j==2?65535:300;
+        if(j!=3){ *(word *)(sq+4)=(word)data; sq[6]=1; }
+        set(p.s.tail,i+1);
+        check(six(426,fd,1,1,1,0,0)==1 && get(p.c.tail)==i+1);
+        check((int)ptr(p.c.dropped_or_cqes+16*i)[2]==expected[j]);
+        set(p.c.head,i+1);
+    }
+    check(!call(215,sqes,4096,0) && !call(215,ring,4096,0));
+    closefd(pair[0]);closefd(pair[1]);closefd(fd);
+    return 0;
+}
 int main(void){
     struct params p={0};
     check(call(425,32769,&p,0)==-22);
@@ -161,5 +240,7 @@ int main(void){
     rc=exercise(CLAMP|NO_ARRAY,32769,32768,65536);
     if(rc)return rc;
     rc=files();
-    return rc?rc:resources();
+    if(rc)return rc;
+    rc=resources();
+    return rc?rc:pools();
 }

@@ -584,11 +584,7 @@ impl UringActor {
         let mut selected_view;
         let request = if let Some(buffer) = selected {
             selected_view = original.clone();
-            let length = if original.sqe.opcode() == 27 && original.sqe.length() == 0 {
-                buffer.length
-            } else {
-                buffer.length.min(original.sqe.length())
-            };
+            let length = buffer.selected_len(original.sqe.length());
             selected_view.sqe.0[16..24].copy_from_slice(&buffer.address.to_le_bytes());
             selected_view.sqe.0[24..28].copy_from_slice(&length.to_le_bytes());
             selected_view.requested = length as u64;

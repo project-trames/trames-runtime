@@ -1179,12 +1179,7 @@ fn unregister_and_reuse_buffer_group_keeps_the_inflight_original_generation() {
         child.write_array(0x120c, 9u16.to_le_bytes()).unwrap();
         l.uring_register([fd as u64, 23, 0x1200, 1, 0, 0], &mut child)
             .unwrap();
-        assert!(r
-            .state
-            .lock()
-            .unwrap()
-            .retired_groups
-            .contains_key(&original));
+        assert!(r.state.lock().unwrap().provided.retired(original));
         child.write_array(0x1200, 0x4000u64.to_le_bytes()).unwrap();
         child.write_array(0x1208, 1u32.to_le_bytes()).unwrap();
         l.uring_register([fd as u64, 22, 0x1200, 1, 0, 0], &mut child)
@@ -1197,10 +1192,10 @@ fn unregister_and_reuse_buffer_group_keeps_the_inflight_original_generation() {
     assert_eq!(cq(&mut m, &r), (77, 1));
     assert_eq!(m.read_array::<1>(0x2200).unwrap(), *b"o");
     let state = r.state.lock().unwrap();
-    assert!(state.retired_groups.is_empty() && state.busy_groups.is_empty());
-    assert!(matches!(
-        &state.provided[&9].source,
-        trames_vfs::UringBufferSource::Ring { head: 0, .. }
-    ));
+    assert!(state.provided.idle());
+    let mut status = [0; 40];
+    status[0] = 9;
+    state.provided.status(&mut status).unwrap();
+    assert_eq!(&status[4..8], &[0; 4]);
     assert_eq!(child.read_array::<1>(0x2300).unwrap(), [0]);
 }

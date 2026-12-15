@@ -231,11 +231,8 @@ impl RingWaitOps for Ring {
         state.eligible(r)
             && !self.backpressured(state, r)
             && !(r.selection.is_none()
-                && r.selected()
-                && state
-                    .provided
-                    .get(&r.sqe.buffer_group())
-                    .is_some_and(|g| state.busy_groups.contains(&g.identity)))
+                && (r.selected() || matches!(r.sqe.opcode(), 31 | 32))
+                && state.provided.busy(r.sqe.buffer_group()).is_some())
     }
     fn subscribe_requests(
         &self,

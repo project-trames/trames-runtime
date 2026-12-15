@@ -1535,6 +1535,13 @@ impl SharedAnonymousPages {
             .count() as u64
     }
 }
+impl SharedPage {
+    /// Keep a canonical page as a cold source. Private writable mappings
+    /// should copy its bytes on first access, not when freezing the CPU view.
+    pub fn retained_source(self: &Arc<Self>) -> Arc<dyn PageSource> {
+        Arc::new(RetainedPageSource(self.clone()))
+    }
+}
 struct RetainedPageSource(std::sync::Arc<SharedPage>);
 impl PageSource for RetainedPageSource {
     fn load(&self) -> Result<std::sync::Arc<SharedPage>, MemoryError> {
@@ -1569,7 +1576,7 @@ impl PageBacking for AnonymousPage {
         false
     }
     fn page_source(&self) -> Option<std::sync::Arc<dyn PageSource>> {
-        Some(std::sync::Arc::new(RetainedPageSource(self.bytes.clone())))
+        Some(self.bytes.retained_source())
     }
 
     fn cpu_borrow_safe(&self) -> bool {

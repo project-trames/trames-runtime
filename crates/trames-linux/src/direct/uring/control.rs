@@ -50,7 +50,7 @@ impl ControlStateOps for State {
                     Err(Errno(22))
                 }
             }
-            31 | 32 => crate::uring::buffers::provide(s, r.owner, &mut self.provided),
+            31 | 32 => self.provided.manage(s, r.owner).map(|n| (n, true)),
             11 => {
                 if !r.started {
                     if s.op_flags() & 1 == 0 {
