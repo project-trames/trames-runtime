@@ -2,6 +2,7 @@
 // Static ELF with independently placed metadata, executable text and sparse EOF.
 #define _GNU_SOURCE
 #include <elf.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,7 +25,7 @@ static void check(int ok, const char *what) {
     }
 }
 
-static void probe(off_t phoff, off_t text, off_t eof, int count) {
+static void probe(off_t phoff, off_t text, off_t eof, int count, int expected_error) {
     const unsigned long start = 0x400000;
     Elf64_Ehdr header = {
         .e_ident = {ELFMAG0, ELFMAG1, ELFMAG2, ELFMAG3, ELFCLASS64, ELFDATA2LSB, EV_CURRENT},
@@ -50,13 +51,15 @@ static void probe(off_t phoff, off_t text, off_t eof, int count) {
     if (!child) {
         char *argv[] = {"sparse-image", NULL}, *env[] = {NULL};
         execveat(fd, "", argv, env, AT_EMPTY_PATH);
+        if (expected_error && errno == expected_error)
+            _exit(0);
         perror("execveat");
         _exit(127);
     }
     close(fd);
     int status;
     check(waitpid(child, &status, 0) == child, "waitpid");
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 42) {
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != (expected_error ? 0 : 42)) {
         fprintf(stderr, "phoff=%ld text=%ld eof=%ld status=%d\n", phoff, text, eof, status);
         exit(1);
     }
@@ -64,11 +67,13 @@ static void probe(off_t phoff, off_t text, off_t eof, int count) {
 
 int main(void) {
     const off_t far = 32LL << 30;
-    probe(64, 65536, 131072, 2);
-    probe(64, 65536, 131072, 65536 / sizeof(Elf64_Phdr));
-    probe(64, 65536, far, 2);
-    probe(64, far, far + 4096, 2);
-    probe(far + 64, 65536, far + 4096, 2);
+    probe(64, 65536, 131072, 2, 0);
+    const int max_phdrs = 65536 / sizeof(Elf64_Phdr);
+    probe(64, 65536, 131072, max_phdrs, 0);
+    probe(64, 65536, 131072, max_phdrs + 1, ENOEXEC);
+    probe(64, 65536, far, 2, 0);
+    probe(64, far, far + 4096, 2, 0);
+    probe(far + 64, 65536, far + 4096, 2, 0);
     puts("sparse exec ok");
     return 0;
 }
