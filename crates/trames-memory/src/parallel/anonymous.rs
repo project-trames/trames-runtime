@@ -15,6 +15,7 @@ struct Range {
     end: u64,
     permissions: Permissions,
     code_revision: u64,
+    provider: Option<u64>,
     store: Arc<crate::anonymous::Store>,
     pages: Arc<FrameCache>,
     // A live cohort that has admitted writable bytes must never turn a later
@@ -34,6 +35,7 @@ pub(crate) struct Anonymous {
     executable_ranges: usize,
     mmu: mmu::Pool,
     space: u64,
+    report: crate::MemoryReport,
     #[cfg(feature = "native-code")]
     cpu: mmu::Lazy,
 }
@@ -300,6 +302,7 @@ impl Anonymous {
         Range {
             end: source.end,
             permissions: source.page.permissions,
+            provider: source.page.backing.as_ref().map(|_| source.page.mapping),
             code_revision: source.page.instruction_revision,
             store: source.store.clone(),
             mutable_cohort: source.page.permissions.write
@@ -345,6 +348,7 @@ impl Anonymous {
         Self {
             mmu: _mmu.clone(),
             space: memory.identity,
+            report: memory.memory_report(),
             #[cfg(feature = "native-code")]
             cpu: mmu::Lazy::default(),
             live: memory.anonymous.live.clone(),
@@ -469,7 +473,10 @@ impl Anonymous {
         len: usize,
     ) -> Option<Arc<dyn crate::HardwareRange>> {
         let r = self.range(base)?;
-        if base.checked_add(len as u64)? > r.end || r.permissions != Permissions::RW {
+        if r.provider.is_some()
+            || base.checked_add(len as u64)? > r.end
+            || r.permissions != Permissions::RW
+        {
             return None;
         }
         r.store.hardware_block_range(base, len)
@@ -484,7 +491,8 @@ impl Anonymous {
         let Some(r) = self.range(base) else {
             return Ok(None);
         };
-        if base.checked_add(len as u64).is_none_or(|end| end > r.end)
+        if r.provider.is_some()
+            || base.checked_add(len as u64).is_none_or(|end| end > r.end)
             || r.permissions != Permissions::RW
             || access == Access::Execute
         {
@@ -724,6 +732,9 @@ impl Anonymous {
             if !r.permissions.allows(access) {
                 return Err(MemoryError::Permission { address, access });
             }
+        }
+        if let Some(mapping) = r.provider {
+            return Err(self.report.demand(address, mapping));
         }
         let shard = shard(base);
         if let Some(frame) = r.pages[shard].read().get(&base) {

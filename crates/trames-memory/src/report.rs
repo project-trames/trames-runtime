@@ -42,6 +42,7 @@ pub(super) struct Report {
     state: RwLock<Arc<Layout>>,
     pub(super) smaps: OnceLock<smaps::Requests>,
     pub(super) transfers: OnceLock<process_transfer::Transfers>,
+    pub(super) demands: OnceLock<crate::anonymous::Demands>,
     pub(super) controls: OnceLock<mm_control::Controls>,
     pub(super) userfaults: OnceLock<alloc::sync::Weak<userfault::Faults>>,
     pub(super) reads: OnceLock<read_export::Reads>,
@@ -198,6 +199,7 @@ impl Memory {
                 state: RwLock::new(layout),
                 smaps: OnceLock::new(),
                 transfers: OnceLock::new(),
+                demands: OnceLock::new(),
                 controls: OnceLock::new(),
                 userfaults: OnceLock::new(),
                 reads: OnceLock::new(),
@@ -252,6 +254,7 @@ impl MemoryReport {
         self.retire_reads();
         self.finish_smaps(None);
         self.finish_transfers(None);
+        self.finish_demands(None);
         self.finish_controls(None);
         self.finish_reclaims(None);
     }

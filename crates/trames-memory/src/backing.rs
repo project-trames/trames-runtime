@@ -445,6 +445,11 @@ pub trait PageBacking: Send + Sync {
     fn executable(&self) -> bool {
         true
     }
+    /// Any page offset can be resolved independently, including beyond EOF.
+    /// Device and attachment providers keep their explicit page geometry.
+    fn linear_mapping(&self) -> bool {
+        false
+    }
     fn next_page(&self, pages: u64) -> Result<Arc<dyn PageBacking>, MemoryError>;
 }
 /// A physical backing page may appear in several guest page tables. Execution
@@ -581,6 +586,9 @@ pub(super) struct Backed {
     pub object: Arc<dyn PageBacking>,
     pub shared: bool,
     pub private_copy: bool,
+    // Only a cold range template carries this address. Splitting a range
+    // preserves the original provider offset even after its prefix is gone.
+    pub sparse_start: Option<u64>,
     private_generation: u64,
     // An immutable kernel-output preflight may reach a truncated private page
     // before the next joined snapshot. Retain that admission for the actual
@@ -593,6 +601,7 @@ impl Clone for Backed {
             object: self.object.clone(),
             shared: self.shared,
             private_copy: self.private_copy,
+            sparse_start: self.sparse_start,
             private_generation: self.private_generation,
             // A fork has its own RSS account, installed by the caller. An
             // unmaterialized parent preflight is not a shared physical page.
@@ -601,6 +610,34 @@ impl Clone for Backed {
     }
 }
 impl Backed {
+    fn new(object: Arc<dyn PageBacking>, shared: bool) -> Self {
+        Self {
+            object,
+            shared,
+            private_copy: false,
+            sparse_start: None,
+            private_generation: 0,
+            refault: Default::default(),
+        }
+    }
+    pub(super) fn try_resolve(&mut self, base: u64) -> Result<(), MemoryError> {
+        if let Some(start) = self.sparse_start.take() {
+            if base != start {
+                self.object = self.object.next_page((base - start) / PAGE_SIZE)?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn resolve(&mut self, base: u64) {
+        if self.try_resolve(base).is_err() {
+            // A provider unable to supply a mapped page faults on access.
+            self.object = Arc::new(BeyondAnonymousEnd {
+                object: new_backing_identity(),
+                index: 0,
+                may_write: self.object.writable(),
+            });
+        }
+    }
     pub(super) fn account_rebound(&mut self) {
         self.refault.get_mut().take();
     }
@@ -827,6 +864,34 @@ impl Memory {
                 .and_then(|p| p.backing.as_ref())
                 .is_none_or(|b| b.object.dumpable())
     }
+    fn install_provider(
+        &mut self,
+        start: u64,
+        end: u64,
+        source: Arc<dyn PageBacking>,
+        shared: bool,
+        mapping: Option<u64>,
+    ) {
+        let mut template = Backed::new(source, shared);
+        template.sparse_start = Some(start);
+        for (_, r) in self.anonymous.ranges.range_mut(start..end) {
+            let page = Arc::make_mut(&mut r.page);
+            page.backing = Some(template.clone());
+            if let Some(id) = mapping {
+                page.mapping = id;
+            }
+        }
+        for (&at, &i) in self.pages.range(start..end) {
+            let page = self.frames[i].as_mut().unwrap();
+            let mut backing = template.clone();
+            backing.resolve(at);
+            page.backing = Some(backing);
+            if let Some(id) = mapping {
+                page.mapping = id;
+            }
+            page.register_backing();
+        }
+    }
     pub fn map_backed(
         &mut self,
         address: u64,
@@ -835,18 +900,51 @@ impl Memory {
         permissions: Permissions,
         fixed: bool,
     ) -> Result<(), MemoryError> {
+        let len = (objects.len() as u64)
+            .checked_mul(PAGE_SIZE)
+            .ok_or(MemoryError::Limit)?;
+        self.install_backed(address, len, objects, shared_mapping, permissions, fixed)
+    }
+    pub fn map_linear(
+        &mut self,
+        address: u64,
+        len: u64,
+        source: Arc<dyn PageBacking>,
+        shared_mapping: bool,
+        permissions: Permissions,
+        fixed: bool,
+    ) -> Result<(), MemoryError> {
+        if !source.linear_mapping() {
+            return Err(MemoryError::InvalidRange);
+        }
+        self.install_backed(
+            address,
+            len,
+            vec![source],
+            shared_mapping,
+            permissions,
+            fixed,
+        )
+    }
+    fn install_backed(
+        &mut self,
+        address: u64,
+        len: u64,
+        objects: Vec<Arc<dyn PageBacking>>,
+        shared_mapping: bool,
+        permissions: Permissions,
+        fixed: bool,
+    ) -> Result<(), MemoryError> {
         if let Some(shared) = &self.shared {
-            return shared.borrow_mut().map_backed(
+            return shared.borrow_mut().install_backed(
                 address,
+                len,
                 objects,
                 shared_mapping,
                 permissions,
                 fixed,
             );
         }
-        let len = (objects.len() as u64)
-            .checked_mul(PAGE_SIZE)
-            .ok_or(MemoryError::Limit)?;
         Self::mapping_end(address, len)?;
         if permissions.execute && objects.iter().any(|backing| !backing.executable()) {
             return Err(MemoryError::Permission {
@@ -900,30 +998,24 @@ impl Memory {
             return Err(MemoryError::Overlap(address));
         }
         self.admit_region(address, end, Some(permissions), Some(&mapping))?;
-        let charges: Vec<_> = (0..objects.len())
-            .map(|_| Charge::new(&self.account))
-            .collect();
         if fixed {
             self.unmap_inner(address, end)?;
         }
         self.install_anonymous(address, end, permissions)?;
-        self.materialize_descriptors(address, len as usize);
         self.region_layout.write().origins.insert(address, mapping);
         self.advance_layout_revision();
-        let zero = Arc::new(PageBytes::Zero);
-        for (i, (object, charge)) in objects.into_iter().zip(charges).enumerate() {
-            let frame = self.pages[&(address + i as u64 * PAGE_SIZE)];
-            let page = self.frames[frame].as_mut().expect("mapped page");
-            page.bytes = zero.clone();
-            page.charge = charge;
-            page.backing = Some(Backed {
-                object,
-                shared: shared_mapping,
-                private_copy: false,
-                private_generation: 0,
-                refault: Default::default(),
-            });
-            page.register_backing();
+        if objects.len() == 1 && len > PAGE_SIZE {
+            self.install_provider(address, end, objects[0].clone(), shared_mapping, None);
+        } else {
+            self.materialize_descriptors(address, len as usize);
+            let zero = Arc::new(PageBytes::Zero);
+            for (i, object) in objects.into_iter().enumerate() {
+                let frame = self.pages[&(address + i as u64 * PAGE_SIZE)];
+                let page = self.frames[frame].as_mut().expect("mapped page");
+                page.bytes = zero.clone();
+                page.backing = Some(Backed::new(object, shared_mapping));
+                page.register_backing();
+            }
         }
         self.refresh_mapping_mmu(address, len);
         self.invalidate_translations();
@@ -1133,14 +1225,7 @@ impl Memory {
         if old == new {
             return Err(MemoryError::Overlap(new));
         }
-        let mut objects = Vec::with_capacity((len / PAGE_SIZE) as usize);
-        objects.push(source.object.clone());
-        for offset in 1..len / PAGE_SIZE {
-            objects.push(match self.attachments.extension(old + PAGE_SIZE, offset) {
-                Some(page) => page?,
-                None => source.object.next_page(offset)?,
-            });
-        }
+        let source = source.object.clone();
         let origins = self
             .region_layout
             .read()
@@ -1149,7 +1234,18 @@ impl Memory {
         let policy = self.vma_policy.moved(old, PAGE_SIZE, new, len);
         let locks = self.locks.moved(old, PAGE_SIZE, new, len);
         let attachments = self.attachments.moved(old, PAGE_SIZE, new, len);
-        self.map_backed(new, objects, true, permissions, false)?;
+        if source.linear_mapping() && trames_shared::memory::sparse_backing(len) {
+            self.map_linear(new, len, source, true, permissions, false)?;
+        } else {
+            let mut objects = vec![source.clone()];
+            for offset in 1..len / PAGE_SIZE {
+                objects.push(match self.attachments.extension(old + PAGE_SIZE, offset) {
+                    Some(page) => page?,
+                    None => source.next_page(offset)?,
+                });
+            }
+            self.map_backed(new, objects, true, permissions, false)?;
+        }
         self.region_layout.write().origins.extend(origins);
         self.advance_layout_revision();
         self.attachments.0.extend(attachments);
@@ -1284,20 +1380,27 @@ impl Memory {
             .page_for_access_unchecked(old)
             .ok_or(MemoryError::Unmapped(old))?
             .clone();
-        if first.backing.is_none() {
+        let sparse = first.backing.as_ref().is_some_and(|b| {
+            b.object.linear_mapping()
+                && (trames_shared::memory::sparse_backing(new_len)
+                    || self.anonymous.overlaps(old, old_end))
+        });
+        if first.backing.is_none() || sparse {
+            let mismatched = |p: &Page| {
+                p.backing.is_some() != first.backing.is_some()
+                    || p.permissions != first.permissions
+                    || p.mapping != first.mapping
+            };
             if self.reservation_overlaps(old, old_end)
-                || self.pages.range(old..old_end).any(|(_, &i)| {
-                    let p = self.frames[i].as_ref().unwrap();
-                    p.backing.is_some()
-                        || p.permissions != first.permissions
-                        || p.mapping != first.mapping
-                })
-                || self.anonymous.ranges.range(..old_end).any(|(&a, r)| {
-                    a < old_end
-                        && r.end > old
-                        && (r.page.permissions != first.permissions
-                            || r.page.mapping != first.mapping)
-                })
+                || self
+                    .pages
+                    .range(old..old_end)
+                    .any(|(_, &i)| mismatched(self.frames[i].as_ref().unwrap()))
+                || self
+                    .anonymous
+                    .overlapping(old, old_end)
+                    .iter()
+                    .any(|(_, r)| mismatched(&r.page))
             {
                 return Err(MemoryError::BackingIo(14));
             }
@@ -1319,17 +1422,23 @@ impl Memory {
             }
             // One range replaces the VMA; only reached pages move individually.
             self.install_anonymous(new, new_end, first.permissions)?;
-            for r in self
-                .anonymous
-                .ranges
-                .range_mut(new..new_end)
-                .map(|(_, r)| r)
-            {
-                Arc::make_mut(&mut r.page).mapping = first.mapping;
+            if let Some(b) = &first.backing {
+                self.install_provider(
+                    new,
+                    new_end,
+                    b.object.clone(),
+                    b.shared,
+                    Some(first.mapping),
+                );
+            } else {
+                for (_, r) in self.anonymous.ranges.range_mut(new..new_end) {
+                    Arc::make_mut(&mut r.page).mapping = first.mapping;
+                }
             }
             for (base, mut page) in pages {
                 page.instruction_revision = self.code_revision;
                 self.anonymous.remove(base, base + PAGE_SIZE);
+                page.register_backing();
                 self.insert_owned_page(base, page);
             }
             // Small mappings may already have materialized zero descriptors.
@@ -1363,24 +1472,10 @@ impl Memory {
         }) {
             return Err(MemoryError::BackingIo(14));
         }
-        let replaced = if old == new {
-            old_len
-        } else if fixed {
-            (self.pages.range(new..new_end).count() as u64) * PAGE_SIZE
-        } else {
-            0
-        };
         if old != new && !fixed && !self.is_free(new, new_len) {
             return Err(MemoryError::Overlap(new));
         }
         self.admit_move(old, old_end, new, new_end, permissions)?;
-        if (self.pages.len() as u64 * PAGE_SIZE)
-            .saturating_sub(old_len + if old == new { 0 } else { replaced })
-            .checked_add(new_len)
-            .is_none_or(|n| n > MAX_DESCRIBED_BYTES as u64)
-        {
-            return Err(MemoryError::Limit);
-        }
         if old == new && new_len > old_len && !self.is_free(old_end, new_len - old_len) {
             return Err(MemoryError::Overlap(old_end));
         }
@@ -1450,16 +1545,21 @@ impl AnonymousData {
     }
 }
 
+struct AnonymousExtent {
+    inode: u64,
+    pages: parking_lot::Mutex<trames_shared::memory::SparsePages<AnonymousData>>,
+}
 struct AnonymousPage {
-    extent: Arc<[AnonymousData]>,
-    index: usize,
+    extent: Option<Arc<AnonymousExtent>>,
+    data: Arc<AnonymousData>,
+    index: u64,
     fixed_extent: bool,
     may_write: bool,
 }
 impl core::ops::Deref for AnonymousPage {
     type Target = AnonymousData;
     fn deref(&self) -> &AnonymousData {
-        &self.extent[self.index]
+        &self.data
     }
 }
 impl AnonymousPage {
@@ -1468,10 +1568,27 @@ impl AnonymousPage {
     }
     fn with_extent(fixed_extent: bool) -> Arc<Self> {
         Arc::new(Self {
-            extent: Arc::new([AnonymousData::zero()]),
+            extent: None,
+            data: Arc::new(AnonymousData::zero()),
             index: 0,
             fixed_extent,
             may_write: true,
+        })
+    }
+    fn first(count: u64, may_write: bool) -> Arc<Self> {
+        let mut pages = trames_shared::memory::SparsePages::new(count);
+        let data = pages
+            .resolve(0, AnonymousData::zero)
+            .expect("nonempty mapping");
+        Arc::new(Self {
+            extent: Some(Arc::new(AnonymousExtent {
+                inode: data.identity,
+                pages: parking_lot::Mutex::new(pages),
+            })),
+            data,
+            index: 0,
+            fixed_extent: false,
+            may_write,
         })
     }
 }
@@ -1483,6 +1600,9 @@ struct BeyondAnonymousEnd {
     index: u64,
 }
 impl PageBacking for BeyondAnonymousEnd {
+    fn linear_mapping(&self) -> bool {
+        true
+    }
     fn parallel_key(&self) -> Option<(u64, u64)> {
         Some((self.object, self.index))
     }
@@ -1587,7 +1707,7 @@ impl PageBacking for AnonymousPage {
         !self.bytes.unmaterialized_zero()
     }
     fn proc_shmem_inode(&self) -> Option<u64> {
-        Some(self.extent[0].identity)
+        Some(self.extent.as_ref().map_or(self.identity, |e| e.inode))
     }
     fn sync_required(&self) -> bool {
         false
@@ -1668,25 +1788,33 @@ impl PageBacking for AnonymousPage {
     fn writable(&self) -> bool {
         self.may_write
     }
+    fn linear_mapping(&self) -> bool {
+        self.extent.is_some()
+    }
     fn next_page(&self, pages: u64) -> Result<Arc<dyn PageBacking>, MemoryError> {
         if self.fixed_extent {
             return Err(MemoryError::BackingIo(14));
         }
-        let Some(index) = self
+        let index = self
             .index
-            .checked_add(pages as usize)
-            .filter(|&i| i < self.extent.len())
+            .checked_add(pages)
+            .ok_or(MemoryError::InvalidRange)?;
+        // Only cold descriptor creation consults the extent. All aliases
+        // subsequently use the same physical page without an index lock.
+        let Some(data) = self
+            .extent
+            .as_ref()
+            .and_then(|e| e.pages.lock().resolve(index, AnonymousData::zero))
         else {
             return Ok(Arc::new(BeyondAnonymousEnd {
-                object: self.extent[0].identity,
+                object: self.proc_shmem_inode().unwrap(),
                 may_write: self.may_write,
-                index: (self.index as u64)
-                    .checked_add(pages)
-                    .ok_or(MemoryError::InvalidRange)?,
+                index,
             }));
         };
         Ok(Arc::new(Self {
             extent: self.extent.clone(),
+            data,
             index,
             fixed_extent: false,
             may_write: self.may_write,
@@ -1739,19 +1867,14 @@ impl Memory {
     ) -> Result<(), MemoryError> {
         Self::mapping_end(address, len)?;
         self.check_backed_mapping(address, len, fixed)?;
-        let extent: Arc<[AnonymousData]> = (0..len / PAGE_SIZE)
-            .map(|_| AnonymousData::zero())
-            .collect();
-        let objects = (0..extent.len())
-            .map(|index| {
-                Arc::new(AnonymousPage {
-                    extent: extent.clone(),
-                    index,
-                    fixed_extent: false,
-                    may_write,
-                }) as Arc<dyn PageBacking>
-            })
-            .collect();
+        let source = AnonymousPage::first(len / PAGE_SIZE, may_write);
+        if trames_shared::memory::sparse_backing(len) {
+            return self.map_linear(address, len, source, true, permissions, fixed);
+        }
+        let mut objects: Vec<Arc<dyn PageBacking>> = vec![source.clone()];
+        for i in 1..len / PAGE_SIZE {
+            objects.push(source.next_page(i)?);
+        }
         self.map_backed(address, objects, true, permissions, fixed)
     }
 }
@@ -1766,6 +1889,117 @@ pub(super) fn external_epoch() -> &'static AtomicU64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sparse_worker_demand_joins_once_and_rejects_replaced_mappings() {
+        let mut mm = Memory::default();
+        let start = 1 << 34;
+        let len = 1 << 36;
+        let last = start + len - PAGE_SIZE;
+        mm.map_shared_anonymous(start, len, Permissions::RW, false)
+            .unwrap();
+        assert!(mm.pages.is_empty());
+        assert_eq!(
+            mm.advise_fork(start, len, 18),
+            Err(MemoryError::InvalidRange)
+        );
+        let report = mm.memory_report();
+        let mut registry = crate::parallel::Registry::default();
+        let view = mm.parallel_view(&mut registry).unwrap();
+        let demand = |at| match view.read_array::<1>(at) {
+            Err(MemoryError::Pending(f)) => f.wait,
+            other => panic!("{other:?}"),
+        };
+        let first = demand(last);
+        let peer = demand(last + 17);
+        assert!(Arc::ptr_eq(&first, &peer));
+        let cancelled = demand(start);
+        drop(cancelled);
+        assert!(report.has_requested_reads());
+        assert!(!mm.activate_proc_reads());
+        drop(view);
+        mm.commit_parallel().unwrap();
+        assert!(mm.activate_proc_reads());
+        assert!(first.ready());
+        assert_eq!(mm.pages.len(), 1);
+        let mut view = mm.parallel_view(&mut registry).unwrap();
+        view.write_array(last, [11]).unwrap();
+        let Err(MemoryError::Pending(stale)) = view.read_array::<1>(start) else {
+            panic!()
+        };
+        drop(view);
+        mm.commit_parallel().unwrap();
+        mm.map_shared_anonymous(start, len, Permissions::RW, true)
+            .unwrap();
+        assert!(mm.activate_proc_reads());
+        assert!(stale.wait.ready());
+        assert!(mm.pages.is_empty());
+        assert_eq!(mm.read_array::<1>(last), Ok([0]));
+    }
+    #[test]
+    fn sparse_clusters_stop_at_protection_boundaries_without_charging_neighbors() {
+        let mut mm = Memory::new(PAGE_SIZE as usize);
+        let start = 1 << 28;
+        let len = 1 << 34;
+        mm.map_shared_anonymous(start, len, Permissions::RW, false)
+            .unwrap();
+        mm.protect(start + 32 * PAGE_SIZE, PAGE_SIZE, Permissions::NONE)
+            .unwrap();
+        let mut registry = crate::parallel::Registry::default();
+        for offset in [0, PAGE_SIZE] {
+            let v = mm.parallel_view(&mut registry).unwrap();
+            let Err(MemoryError::Pending(f)) = v.read_array::<1>(start + offset) else {
+                panic!()
+            };
+            drop(v);
+            mm.commit_parallel().unwrap();
+            assert!(mm.activate_proc_reads());
+            assert!(f.wait.ready());
+        }
+        assert_eq!(mm.pages.len(), 32);
+        assert_eq!(mm.resident_bytes(), 0);
+        let mut v = mm.parallel_view(&mut registry).unwrap();
+        v.write_array(start + 31 * PAGE_SIZE, [7]).unwrap();
+        assert!(matches!(
+            v.read_array::<1>(start + 32 * PAGE_SIZE),
+            Err(MemoryError::Permission { .. })
+        ));
+        assert_eq!(mm.resident_bytes(), PAGE_SIZE as usize);
+    }
+    #[test]
+    fn sparse_shared_split_alias_and_growth_keep_original_offsets() {
+        let p = PAGE_SIZE;
+        let (base, alias, len) = (1 << 36, 1 << 38, 1 << 35);
+        let mut mm = Memory::default();
+        mm.map_shared_anonymous_with_access(base, len, Permissions::R, false, false)
+            .unwrap();
+        assert!(matches!(
+            mm.protect(base + p, len - p, Permissions::RW),
+            Err(MemoryError::Permission { .. })
+        ));
+        mm.map_shared_anonymous(base, len, Permissions::RW, true)
+            .unwrap();
+        mm.unmap(base, p).unwrap();
+        mm.alias_shared_mapping(base + p, alias, len).unwrap();
+        let mut child = mm.clone();
+        child.write_array(alias + len - 2 * p, [71]).unwrap();
+        assert_eq!(mm.read_array::<1>(base + len - p), Ok([71]));
+        assert_eq!(
+            mm.shared_futex_key(alias + len - 2 * p),
+            mm.shared_futex_key(base + len - p)
+        );
+        assert!(matches!(
+            mm.read_array::<1>(alias + len - p),
+            Err(MemoryError::Bus(_))
+        ));
+        mm.remap(base + p, len - p, base + p, 2 * len, false)
+            .unwrap();
+        assert_eq!(mm.read_array::<1>(base + len - p), Ok([71]));
+        assert!(matches!(
+            mm.read_array::<1>(base + len),
+            Err(MemoryError::Bus(_))
+        ));
+        assert!(mm.pages.len() < 10);
+    }
     #[test]
     fn shared_anon_data_keeps_live_bytes_across_independent_commits() {
         let mut parent = Memory::default();

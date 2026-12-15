@@ -469,6 +469,15 @@ impl Vfs {
 mod tests {
     use super::*;
     #[test]
+    fn overcommit_reports_fault_time_charging() {
+        let mut v = Vfs::default();
+        v.set_runtime_info(1, RuntimeInfo::default());
+        let fd = v
+            .open_at(AT_FDCWD, b"/proc/sys/vm/overcommit_memory", 0, 0)
+            .unwrap();
+        assert_eq!(v.pread(fd, 64, 0).unwrap(), b"1\n");
+    }
+    #[test]
     fn map_count_control_keeps_one_kernel_policy_and_independent_mm_counts() {
         use trames_memory::{Memory, MemoryError, PAGE_SIZE as P};
         let mut v = Vfs::default();

@@ -213,6 +213,9 @@ impl PageBacking for PrivatePage {
     fn executable(&self) -> bool {
         self.executable
     }
+    fn linear_mapping(&self) -> bool {
+        true
+    }
     fn next_page(&self, pages: u64) -> core::result::Result<Arc<dyn PageBacking>, MemoryError> {
         let offset = pages
             .checked_mul(PAGE_SIZE)

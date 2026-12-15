@@ -1365,8 +1365,7 @@ impl Linux {
         a: [u64; 6],
         memory: &Memory,
     ) -> Result<MmapPlan> {
-        let request = mapping::Request::parse::<A>(a, trames_memory::MAX_DESCRIBED_BYTES as u64)
-            .map_err(Errno)?;
+        let request = mapping::Request::parse::<A>(a).map_err(Errno)?;
         let mapping::Request {
             len,
             flags,
@@ -1457,20 +1456,20 @@ impl Linux {
             None => None,
         };
         if let Some(file) = file.filter(|_| zero_access.is_none()) {
-            let (objects, shared) =
-                if let Some(pages) = file.binder_pages(address, offset, len, permissions.write) {
-                    // Binder maps kernel-owned pages even with MAP_PRIVATE. They
-                    // must remain canonical shared bytes, never a file COW copy.
-                    (pages?, true)
-                } else {
-                    (
-                        file.pages_for_memory(offset, len, shared, permissions.write, memory)?,
-                        shared,
-                    )
-                };
-            memory
-                .map_backed(address, objects, shared, permissions, flags & 0x10 != 0)
-                .map_err(Self::memory_errno)?;
+            let fixed = flags & 0x10 != 0;
+            if let Some(pages) = file.binder_pages(address, offset, len, permissions.write) {
+                // Binder maps kernel-owned pages even with MAP_PRIVATE.
+                memory.map_backed(address, pages?, true, permissions, fixed)
+            } else if let Some(source) =
+                file.linear_source(offset, len, shared, permissions.write)?
+            {
+                memory.map_linear(address, len, source, shared, permissions, fixed)
+            } else {
+                let pages =
+                    file.pages_for_memory(offset, len, shared, permissions.write, memory)?;
+                memory.map_backed(address, pages, shared, permissions, fixed)
+            }
+            .map_err(Self::memory_errno)?;
         } else if reservation {
             memory
                 .reserve(address, len, flags & 0x10 != 0)
@@ -2481,9 +2480,15 @@ mod tests {
         assert_eq!(memory.read_array::<8>(target + len - 8).unwrap(), [42; 8]);
         assert_eq!(memory.read_array::<8>(target + len).unwrap(), [0; 8]);
         assert_eq!(memory.resident_bytes(), PAGE_SIZE as usize);
+        let shared = linux
+            .mmap([0, len, 3, 0x21, u64::MAX, 0], &mut memory)
+            .unwrap();
+        assert_eq!(memory.resident_bytes(), PAGE_SIZE as usize);
+        memory.write_array(shared + len - 8, [23; 8]).unwrap();
+        assert_eq!(memory.resident_bytes(), 2 * PAGE_SIZE as usize);
         assert_eq!(
-            linux.mmap([0, len, 3, 0x21, u64::MAX, 0], &mut memory),
-            Err(Errno(12))
+            memory.write_array(shared, [1]),
+            Err(trames_memory::MemoryError::Limit)
         );
     }
 

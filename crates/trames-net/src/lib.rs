@@ -1431,7 +1431,21 @@ impl Socket {
         let SocketBackend::Packet(s) = &self.backend else {
             return Err(NetError(19));
         };
-        s.ring_pages(owner, offset, len, shared)
+        s.ring_pages(false, owner, offset, len, shared)
+    }
+    pub fn packet_ring_source(
+        &self,
+        owner: Arc<dyn Send + Sync>,
+        offset: u64,
+        len: u64,
+        shared: bool,
+    ) -> Result<Arc<dyn trames_memory::PageBacking>> {
+        let SocketBackend::Packet(s) = &self.backend else {
+            return Err(NetError(19));
+        };
+        s.ring_pages(true, owner, offset, len, shared)?
+            .pop()
+            .ok_or(NetError(22))
     }
     pub fn packet_statistics(&self) -> Result<[u8; 8]> {
         let SocketBackend::Packet(s) = &self.backend else {

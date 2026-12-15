@@ -594,6 +594,44 @@ fn scheduled<A: ExecutionArchitecture, C: Cpu<A>>(
         memory.commit_parallel().unwrap();
         result
     });
+    // A cold shared VMA must fault back to its original mm. A writable
+    // anonymous block here would silently create a second set of bytes.
+    let mut sparse = setup(code, 0);
+    let len = 32_u64 << 30;
+    let at = DATA + len - 8;
+    sparse
+        .map_shared_anonymous(DATA, len, Permissions::RW, true)
+        .unwrap();
+    let mut peer = sparse.try_fork().unwrap();
+    for (mm, write) in [(&mut sparse, true), (&mut peer, false)] {
+        let mut view = prepare(mm, &mut registry);
+        let result = run(engine, &mut view, at, write);
+        drop(view);
+        mm.commit_parallel().unwrap();
+        let Err(MemoryError::Pending(fault)) = result else {
+            panic!("expected a shared mapping demand, got {result:?}")
+        };
+        assert!(mm.activate_proc_reads());
+        assert!(fault.wait.ready());
+        let mut view = prepare(mm, &mut registry);
+        assert_eq!(run(engine, &mut view, at, write), Ok(STORED));
+        drop(view);
+        mm.commit_parallel().unwrap();
+    }
+    sparse
+        .protect(at - (PAGE_SIZE - 8), PAGE_SIZE, Permissions::NONE)
+        .unwrap();
+    let mut view = prepare(&mut sparse, &mut registry);
+    assert_eq!(
+        run(engine, &mut view, at, false),
+        Err(MemoryError::Permission {
+            address: at,
+            access: Access::Read
+        })
+    );
+    drop(view);
+    sparse.commit_parallel().unwrap();
+    drop((sparse, peer));
     concurrent_revocation(code, custody, prepare, run);
     concurrent_cow(code, prepare, |engine, view, address| {
         run(engine, view, address, true)

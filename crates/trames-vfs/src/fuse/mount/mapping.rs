@@ -247,6 +247,9 @@ impl PageBacking for Mapping {
     fn executable(&self) -> bool {
         self.file.mount.flags.get() & mounts::MS_NOEXEC == 0
     }
+    fn linear_mapping(&self) -> bool {
+        true
+    }
     fn next_page(&self, pages: u64) -> core::result::Result<Arc<dyn PageBacking>, MemoryError> {
         let index = self
             .index

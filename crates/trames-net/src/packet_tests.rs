@@ -347,6 +347,39 @@ fn tun_ipv6_and_notification_reentry_hold_no_fabric_or_topology_lock() {
 }
 
 #[test]
+fn packet_ring_sparse_mapping_retains_exact_geometry_and_ownership() {
+    let net = Network::managed_uplink(NetworkMode::Loopback).unwrap();
+    let rx = net.socket(17, 2, 0x0800u16.to_be() as u32).unwrap();
+    let request: Vec<u8> = [4096u32, 1 << 23, 4096, 1 << 23]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    rx.set_option_bytes(263, 5, &request).unwrap();
+    let len = 32u64 << 30;
+    assert!(rx
+        .packet_ring_source(rx.clone(), 0, len - 4096, true)
+        .is_err());
+    let source = rx.packet_ring_source(rx.clone(), 0, len, true).unwrap();
+    let last = source.next_page((1 << 23) - 1).unwrap();
+    assert!(last.next_page(1).is_err());
+    last.write(0, &[55]).unwrap();
+    let mut mm = trames_memory::Memory::default();
+    mm.map_linear(
+        4096,
+        len,
+        source,
+        true,
+        trames_memory::Permissions::RW,
+        false,
+    )
+    .unwrap();
+    assert_eq!(mm.read_array::<1>(len), Ok([55]));
+    drop(last);
+    assert_eq!(rx.set_option_bytes(263, 5, &[0; 16]), Err(NetError(16)));
+    mm.unmap(4096, len).unwrap();
+    rx.set_option_bytes(263, 5, &[0; 16]).unwrap();
+}
+#[test]
 fn packet_ring_truncation_copy_and_mapping_lifetime() {
     for version in [0u32, 1] {
         let net = Network::managed_uplink(NetworkMode::Loopback).unwrap();

@@ -35,3 +35,35 @@ impl MapCount {
         self.0.store(value, core::sync::atomic::Ordering::Relaxed)
     }
 }
+
+/// Contiguous file or shmem mappings can retain their original page provider.
+/// The cutoff only selects a representation. Both have identical admission.
+pub const fn sparse_backing(len: u64) -> bool {
+    len > 2 * 1024 * 1024
+}
+
+/// Canonical pages of a fixed-size object, indexed independently of its
+/// virtual mappings. The caller owns synchronization during a cold lookup.
+pub struct SparsePages<T> {
+    count: u64,
+    reached: alloc::collections::BTreeMap<u64, Arc<T>>,
+}
+impl<T> SparsePages<T> {
+    pub fn new(count: u64) -> Self {
+        Self {
+            count,
+            reached: Default::default(),
+        }
+    }
+    pub fn get(&self, index: u64) -> Option<Arc<T>> {
+        self.reached.get(&index).cloned()
+    }
+    pub fn resolve(&mut self, index: u64, create: impl FnOnce() -> T) -> Option<Arc<T>> {
+        (index < self.count).then(|| {
+            self.reached
+                .entry(index)
+                .or_insert_with(|| Arc::new(create()))
+                .clone()
+        })
+    }
+}

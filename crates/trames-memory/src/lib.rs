@@ -140,11 +140,6 @@ pub const ADDRESS_LIMIT: u64 = 1 << 48;
 /// No lower resident quota unless the embedding explicitly supplies one.
 /// The VA boundary is checked separately and this reserves no pages.
 pub const DEFAULT_MEMORY_LIMIT: usize = ADDRESS_LIMIT as usize;
-/// Bound for explicitly described pages (including file/shared backing).
-/// Large private anonymous VMAs use sparse ranges; their virtual size does not
-/// consume this bound or the guest resident quota.
-pub const MAX_PAGE_DESCRIPTORS: usize = 4 * 1024 * 1024;
-pub const MAX_DESCRIBED_BYTES: usize = MAX_PAGE_DESCRIPTORS * PAGE_SIZE as usize;
 static NEXT_SPACE: AtomicU64 = AtomicU64::new(1);
 static NEXT_BACKING: AtomicU64 = AtomicU64::new(1);
 /// Opaque identity shared by aliases of one backing page, never a host pointer.
@@ -559,12 +554,20 @@ impl Memory {
                     PageBytes::Zero
                 });
             }
-            page.charge = Charge::fork(&cloned.account, &source.charge, true)?;
+            page.charge = Charge::fork(
+                &cloned.account,
+                &source.charge,
+                source
+                    .backing
+                    .as_ref()
+                    .is_none_or(|b| !b.shared && b.private_copy),
+            )?;
             if page.charge.fork_pending() {
                 cow_parents.push(source.charge.clone());
             }
             page.parallel_dirty = false;
             cloned.anonymous.remove(base, base + PAGE_SIZE);
+            page.register_backing();
             cloned.insert_owned_page(base, page);
         }
         cloned.apply_fork_policy(&self.vma_policy)?;
@@ -899,7 +902,10 @@ impl Memory {
         let (frame, page) = if let Some(&frame) = self.pages.get(&base) {
             (frame, self.frames[frame].as_ref().expect("mapped frame"))
         } else {
-            let page = self.anonymous.page(base)?;
+            let mut page = self.anonymous.page(base)?;
+            if page.backing.is_some() {
+                page = self.sparse_page(base);
+            }
             (anonymous::TOKEN | (base / PAGE_SIZE) as usize, page)
         };
         let mut permissions = page.permissions;
@@ -995,7 +1001,12 @@ impl Memory {
         if let Some(&i) = self.pages.get(&base) {
             return self.frames[i].as_ref();
         }
-        self.anonymous.page(base)
+        let page = self.anonymous.page(base)?;
+        Some(if page.backing.is_some() {
+            self.sparse_page(base)
+        } else {
+            page
+        })
     }
     fn translated_page(&self, entry: Translation) -> &Page {
         // SAFETY: entries are filled only from pages -> live slab slots. Every
@@ -1474,6 +1485,19 @@ impl Memory {
         written
     }
 
+    /// VMA checks include cold provider templates. Walking page slots alone
+    /// misses untouched file and shared ranges.
+    fn mapping_descriptors(&self, address: u64, end: u64) -> impl Iterator<Item = (u64, &Page)> {
+        self.pages
+            .range(address..end)
+            .map(move |(&base, &frame)| (base, self.frames[frame].as_ref().expect("page")))
+            .chain(
+                self.anonymous
+                    .overlapping(address, end)
+                    .into_iter()
+                    .map(move |(base, r)| (base.max(address), r.page.as_ref())),
+            )
+    }
     fn protect_range(
         &mut self,
         address: u64,
@@ -1493,8 +1517,7 @@ impl Memory {
             }
         }
         self.attachments.check_protect(address, end, permissions)?;
-        for (&base, &frame) in self.pages.range(address..end) {
-            let p = self.frames[frame].as_ref().expect("page");
+        for (base, p) in self.mapping_descriptors(address, end) {
             if permissions.execute && p.backing.as_ref().is_some_and(|b| !b.object.executable()) {
                 return Err(MemoryError::Permission {
                     address: base,
@@ -2150,9 +2173,8 @@ mod tests {
             m.map(0x1000, PAGE_SIZE, Permissions::RW),
             Err(MemoryError::Overlap(_))
         ));
-        m.map(0x2000, MAX_DESCRIBED_BYTES as u64, Permissions::RW)
-            .unwrap();
-        assert_eq!(m.mapped_bytes(), MAX_DESCRIBED_BYTES + PAGE_SIZE as usize);
+        m.map(0x2000, 16_u64 << 30, Permissions::RW).unwrap();
+        assert_eq!(m.mapped_bytes(), (16_usize << 30) + PAGE_SIZE as usize);
         assert_eq!(m.resident_bytes(), 0);
         assert!(m.check(u64::MAX, 2, Access::Read).is_err());
         assert!(m.check(ADDRESS_LIMIT - 1, 2, Access::Read).is_err());

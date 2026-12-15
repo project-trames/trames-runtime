@@ -373,6 +373,9 @@ impl UserfaultFile {
             let mut at = start;
             while at < end {
                 if let Some((_, range)) = memory.anonymous.containing(at) {
+                    if range.page.backing.is_some() {
+                        return Err(22);
+                    }
                     at = range.end.min(end);
                 } else {
                     let page = memory.page_for_access_unchecked(at).ok_or(12u32)?;

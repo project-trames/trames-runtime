@@ -580,31 +580,14 @@ impl Drop for Charge {
     }
 }
 impl Memory {
-    /// Preflight before VFS creates file/shared-page storage. A fixed mapping
-    /// can reuse already charged destination slots; no byte owner changes here.
+    /// Virtual admission is independent of the number of reached pages.
     pub fn check_backed_mapping(
         &self,
         address: u64,
         len: u64,
-        fixed: bool,
+        _fixed: bool,
     ) -> Result<(), MemoryError> {
-        if let Some(shared) = &self.shared {
-            return shared.borrow().check_backed_mapping(address, len, fixed);
-        }
-        let end = Self::mapping_end(address, len)?;
-        let reused = if fixed {
-            self.pages.range(address..end).count() * PAGE_SIZE as usize
-        } else {
-            0
-        };
-        if (self.pages.len() * PAGE_SIZE as usize - reused)
-            .checked_add(len as usize)
-            .is_none_or(|bytes| bytes > MAX_DESCRIBED_BYTES)
-        {
-            return Err(MemoryError::Limit);
-        }
-        // No resident charge until this mapping actually supplies CPU/native bytes.
-        Ok(())
+        Self::mapping_end(address, len).map(|_| ())
     }
     /// Anonymous zero mappings are not resident until their first write. File
     /// mappings are charged on access; fork still charges each VM.

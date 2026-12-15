@@ -52,7 +52,7 @@ impl Memory {
                 .anonymous
                 .overlapping(address, end)
                 .iter()
-                .any(|(_, r)| r.page.permissions.execute)
+                .any(|(_, r)| r.page.permissions.execute || r.page.backing.is_some())
             || matches!(edit, AnonymousEdit::Protect(p) if p.execute)
         {
             return None;

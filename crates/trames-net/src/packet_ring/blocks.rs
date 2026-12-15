@@ -67,8 +67,8 @@ impl Blocks {
         })
     }
     fn owned(&self, storage: &Storage, index: usize) -> bool {
-        storage.pages[index * self.size / PAGE]
-            .get()
+        storage
+            .lookup(index * self.size / PAGE)
             .is_some_and(|p| unsafe { p.load_acquire_u32(8) != 0 })
     }
     pub(super) fn readable(&self, storage: &Storage) -> bool {

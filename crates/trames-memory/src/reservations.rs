@@ -138,7 +138,7 @@ mod tests {
     fn large_reservation_commit_split_fork_share_and_failed_commit_are_atomic() {
         let mut m = Memory::new(2 * PAGE_SIZE as usize);
         let start = 0x10000;
-        let len = MAX_DESCRIBED_BYTES as u64 + PAGE_SIZE;
+        let len = (16_u64 << 30) + PAGE_SIZE;
         m.reserve(start, len, false).unwrap();
         assert_eq!(m.mapped_bytes(), 0);
         assert!(!m.is_free(start + PAGE_SIZE, PAGE_SIZE));

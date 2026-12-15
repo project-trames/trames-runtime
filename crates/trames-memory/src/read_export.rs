@@ -55,7 +55,8 @@ impl MemoryReport {
     /// Only requests that must borrow or mutate original memory require
     /// the workers to return their execution views.
     pub(super) fn needs_quiescent_memory(&self) -> bool {
-        self.has_controls()
+        self.has_demands()
+            || self.has_controls()
             || self.has_reclaims()
             || self.has_transfers()
             || self.read_ranges(0, u64::MAX).iter().any(|read| {
@@ -234,6 +235,7 @@ impl Memory {
             .as_ref()
             .map(|(_, r, _)| r.clone());
         let Some(report) = report else { return true };
+        report.finish_demands(Some(self));
         report.finish_controls(Some(self));
         report.finish_transfers(Some(self));
         report.finish_smaps(Some(self));

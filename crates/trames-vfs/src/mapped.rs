@@ -1094,6 +1094,7 @@ impl FileMapping {
         }
         self.page.changed();
     }
+    #[cfg(test)]
     fn create(
         open: OpenHandle,
         node: NodeRef,
@@ -1101,6 +1102,17 @@ impl FileMapping {
         offset: u64,
         writable: bool,
         executable: bool,
+    ) -> Result<Arc<Self>> {
+        Self::resolve(open, node, mount, offset, writable, executable, None)
+    }
+    fn resolve(
+        open: OpenHandle,
+        node: NodeRef,
+        mount: Option<MappingMount>,
+        offset: u64,
+        writable: bool,
+        executable: bool,
+        retained: Option<&MappingWriter>,
     ) -> Result<Arc<Self>> {
         let open = open.borrow().shared.clone();
         let (page, state, writers, pressure) =
@@ -1120,9 +1132,14 @@ impl FileMapping {
             };
         let resource: Arc<dyn trames_memory::CgroupReclaim> = pressure;
         page.owners.register_reclaimer(&resource);
-        let writer = writable
-            .then(|| MappingWriter::new(&open, &node, &writers, mount.as_ref()))
-            .transpose()?;
+        // Faults, aliases and mremap retain the original write admission.
+        // Never repeat the mmap-time capability mutation on a page fault.
+        let writer = match retained {
+            Some(writer) => Some(writer.clone()),
+            None => writable
+                .then(|| MappingWriter::new(&open, &node, &writers, mount.as_ref()))
+                .transpose()?,
+        };
         Ok(Arc::new(Self {
             open,
             mount,
@@ -1377,6 +1394,9 @@ impl PageBacking for FileMapping {
     fn writable(&self) -> bool {
         self.writable
     }
+    fn linear_mapping(&self) -> bool {
+        true
+    }
     fn next_page(&self, pages: u64) -> core::result::Result<Arc<dyn PageBacking>, MemoryError> {
         let offset = self
             .offset
@@ -1386,13 +1406,14 @@ impl PageBacking for FileMapping {
                     .ok_or(MemoryError::InvalidRange)?,
             )
             .ok_or(MemoryError::InvalidRange)?;
-        Self::create(
+        Self::resolve(
             OpenHandle::Shared(self.open.clone()),
             self.node.clone(),
             self.mount.clone(),
             offset,
             self.writable,
             self.executable,
+            self.writer.as_ref(),
         )
         .map(|page| page as Arc<dyn PageBacking>)
         .map_err(|e| MemoryError::BackingIo(e.0))
@@ -1556,6 +1577,50 @@ impl MappingFile {
         }
         use trames_memory::CpuMemory;
         self.pages_inner(offset, len, shared, writable, memory.proc_address_space())
+    }
+    /// Regular, FUSE and private HostFS providers can resolve arbitrary
+    /// offsets. Device mappings validate and retain their complete geometry.
+    pub fn linear_source(
+        &self,
+        offset: u64,
+        len: u64,
+        shared: bool,
+        writable: bool,
+    ) -> Result<Option<Arc<dyn PageBacking>>> {
+        if !trames_shared::memory::sparse_backing(len) {
+            return Ok(None);
+        }
+        let o = self.0.open.borrow();
+        if let Some(socket) = &o.socket {
+            if o.flags.get() & O_PATH != 0 {
+                return Err(Errno(9));
+            }
+            if !fd_can_read(o.flags.get()) || (shared && writable && o.flags.get() & 3 != 2) {
+                return Err(Errno(13));
+            }
+            return socket
+                .packet_ring_source(o.shared.clone(), offset, len, shared)
+                .map(Some)
+                .map_err(|e| Errno(e.0));
+        }
+        if o.native_image.is_some()
+            || matches!(o.anonymous, Some(events::Anonymous::Uring(_)))
+            || matches!(
+                o.control,
+                Some(events::SharedControl::Perf(_) | events::SharedControl::Binder(_))
+            )
+        {
+            return Ok(None);
+        }
+        drop(o);
+        offset
+            .checked_add(len)
+            .filter(|v| *v <= i64::MAX as u64)
+            .ok_or(Errno(75))?;
+        self.pages(offset, PAGE_SIZE, shared, writable)?
+            .pop()
+            .map(Some)
+            .ok_or(Errno(19))
     }
     fn pages_inner(
         &self,

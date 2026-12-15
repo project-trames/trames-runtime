@@ -136,22 +136,11 @@ impl Memory {
         }
         let end = Self::mapping_end(address, len)?;
         self.check_mapped_range(address, end)?;
-        if advice == 18
-            && self
-                .pages
-                .range(address..end)
-                .any(|(_, i)| self.frames[*i].as_ref().unwrap().backing.is_some())
-        {
-            return Err(MemoryError::InvalidRange);
-        }
-        if advice == 17
-            && self.pages.range(address..end).any(|(_, i)| {
-                self.frames[*i]
+        if matches!(advice, 17 | 18)
+            && self.mapping_descriptors(address, end).any(|(_, page)| {
+                page.backing
                     .as_ref()
-                    .unwrap()
-                    .backing
-                    .as_ref()
-                    .is_some_and(|b| !b.object.dumpable())
+                    .is_some_and(|b| advice == 18 || !b.object.dumpable())
             })
         {
             return Err(MemoryError::InvalidRange);

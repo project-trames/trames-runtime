@@ -538,6 +538,7 @@ impl Socket {
     }
     pub fn ring_pages(
         &self,
+        source_only: bool,
         owner: Arc<dyn Send + Sync>,
         offset: u64,
         len: u64,
@@ -551,7 +552,7 @@ impl Socket {
             .ring
             .as_ref()
             .ok_or(NetError(22))?
-            .pages(owner, len)
+            .pages(owner, len, source_only)
     }
     pub fn set_option_bytes(&self, level: u32, name: u32, bytes: &[u8]) -> Result<()> {
         if (level, name) == (1, 13) {

@@ -432,6 +432,19 @@ impl Memory {
         if !self.reap_mapping_cleanup().ok()? {
             return None;
         }
+        // Standalone View users may have no session read waker. A joined
+        // retry services their pending descriptors through the same path.
+        if self.has_backings && !self.has_parallel_users() {
+            let report = self
+                .report_cache
+                .borrow()
+                .as_ref()
+                .filter(|(_, r, _)| r.has_demands())
+                .map(|(_, report, _)| report.clone());
+            if let Some(report) = report {
+                report.finish_demands(Some(self));
+            }
+        }
         // Acquire before any provider read or metadata refresh. A failed
         // admission retains the original mm and lets its caller park on the
         // original backing; no page access is used to probe a native mutation.

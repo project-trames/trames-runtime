@@ -6,7 +6,7 @@ mod blocks;
 use super::{NetError, Result};
 use alloc::sync::Arc;
 use std::sync::OnceLock;
-use trames_memory::{MemoryError, PageBacking, SharedPage, MAX_DESCRIBED_BYTES, PAGE_SIZE};
+use trames_memory::{MemoryError, PageBacking, SharedPage, PAGE_SIZE};
 use trames_shared::time::{SystemTime, UNIX_EPOCH};
 
 const PAGE: usize = PAGE_SIZE as usize;
@@ -27,11 +27,30 @@ pub(super) struct Ring {
 }
 struct Storage {
     id: u64,
-    pages: Vec<OnceLock<Arc<SharedPage>>>,
+    count: usize,
+    pages: Pages,
+}
+enum Pages {
+    Dense(Vec<OnceLock<Arc<SharedPage>>>),
+    Sparse(parking_lot::Mutex<trames_shared::memory::SparsePages<SharedPage>>),
 }
 impl Storage {
-    fn page(&self, index: usize) -> &Arc<SharedPage> {
-        self.pages[index].get_or_init(|| Arc::new(SharedPage::zero()))
+    fn lookup(&self, index: usize) -> Option<Arc<SharedPage>> {
+        match &self.pages {
+            Pages::Dense(slots) => slots[index].get().cloned(),
+            Pages::Sparse(pages) => pages.lock().get(index as u64),
+        }
+    }
+    fn page(&self, index: usize) -> Arc<SharedPage> {
+        match &self.pages {
+            Pages::Dense(slots) => slots[index]
+                .get_or_init(|| Arc::new(SharedPage::zero()))
+                .clone(),
+            Pages::Sparse(pages) => pages
+                .lock()
+                .resolve(index as u64, SharedPage::zero)
+                .expect("checked ring offset"),
+        }
     }
     fn write(&self, mut offset: usize, mut bytes: &[u8]) {
         while !bytes.is_empty() {
@@ -78,10 +97,7 @@ impl Ring {
         if per_block == 0 || per_block.checked_mul(blocks) != Some(count) {
             return Err(NetError(22));
         }
-        let size = block
-            .checked_mul(blocks)
-            .filter(|&v| v <= MAX_DESCRIBED_BYTES)
-            .ok_or(NetError(12))?;
+        let size = block.checked_mul(blocks).ok_or(NetError(12))?;
         let block_layout = if version == 2 {
             Some(Box::new(blocks::Blocks::configure(
                 bytes, block, blocks, reserve,
@@ -89,15 +105,18 @@ impl Ring {
         } else {
             None
         };
-        let mut pages = Vec::new();
-        pages
-            .try_reserve_exact(size / PAGE)
-            .map_err(|_| NetError(12))?;
-        pages.resize_with(size / PAGE, OnceLock::new);
+        let pages = if trames_shared::memory::sparse_backing(size as u64) {
+            Pages::Sparse(parking_lot::Mutex::new(
+                trames_shared::memory::SparsePages::new((size / PAGE) as u64),
+            ))
+        } else {
+            Pages::Dense((0..size / PAGE).map(|_| OnceLock::new()).collect())
+        };
         Ok(Some(Self {
             blocks: block_layout,
             storage: Arc::new(Storage {
                 id: trames_memory::new_backing_identity(),
+                count: size / PAGE,
                 pages,
             }),
             block,
@@ -113,7 +132,7 @@ impl Ring {
         index / self.per_block * self.block + index % self.per_block * self.frame
     }
     fn owned(&self, offset: usize) -> bool {
-        let Some(page) = self.storage.pages[offset / PAGE].get() else {
+        let Some(page) = self.storage.lookup(offset / PAGE) else {
             return false;
         };
         // Frame starts are 16-byte aligned, so the ABI status cell fits in one page.
@@ -159,17 +178,19 @@ impl Ring {
         &self,
         owner: Arc<dyn Send + Sync>,
         len: u64,
+        source_only: bool,
     ) -> Result<Vec<Arc<dyn PageBacking>>> {
-        if len != self.storage.pages.len() as u64 * PAGE_SIZE {
+        if len != self.storage.count as u64 * PAGE_SIZE {
             return Err(NetError(22));
         }
         let mapping = Arc::new(Mapping {
             storage: self.storage.clone(),
             _description: owner,
         });
-        Ok((0..self.storage.pages.len())
+        Ok((0..if source_only { 1 } else { self.storage.count })
             .map(|index| {
                 Arc::new(Page {
+                    bytes: OnceLock::new(),
                     mapping: mapping.clone(),
                     index,
                 }) as Arc<dyn PageBacking>
@@ -238,15 +259,23 @@ struct Mapping {
     _description: Arc<dyn Send + Sync>,
 }
 struct Page {
+    bytes: OnceLock<Arc<SharedPage>>,
     mapping: Arc<Mapping>,
     index: usize,
 }
 impl Page {
     fn bytes(&self) -> &Arc<SharedPage> {
-        self.mapping.storage.page(self.index)
+        self.bytes
+            .get_or_init(|| self.mapping.storage.page(self.index))
     }
 }
 impl PageBacking for Page {
+    fn linear_mapping(&self) -> bool {
+        true
+    }
+    fn expandable(&self) -> bool {
+        false
+    }
     fn check(&self, _: u64) -> core::result::Result<(), MemoryError> {
         Ok(())
     }
@@ -318,9 +347,10 @@ impl PageBacking for Page {
         let index = self
             .index
             .checked_add(pages as usize)
-            .filter(|i| *i < self.mapping.storage.pages.len())
+            .filter(|i| *i < self.mapping.storage.count)
             .ok_or(MemoryError::InvalidRange)?;
         Ok(Arc::new(Self {
+            bytes: OnceLock::new(),
             mapping: self.mapping.clone(),
             index,
         }))

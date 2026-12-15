@@ -79,12 +79,9 @@ pub struct Request {
     pub reservation: bool,
 }
 impl Request {
-    pub fn parse<A: MappingAbi>(a: [u64; 6], max_described: u64) -> Result<Self, u32> {
+    pub fn parse<A: MappingAbi>(a: [u64; 6]) -> Result<Self, u32> {
         let len = page_length(a[1]).map_err(|e| if a[1] != 0 { 12 } else { e })?;
         let reservation = a[2] == 0 && a[3] & 0x23 == 0x22;
-        if a[3] & 0x23 != 0x22 && len > max_described {
-            return Err(12);
-        }
         let flags = a[3];
         let shared = flags & 3 != 2;
         // Linux currently treats MAP_STACK as an advisory no-op. glibc uses
@@ -182,17 +179,17 @@ mod tests {
     #[test]
     fn preflight_preserves_alignment_limits_and_abi_differences() {
         let args = [0, PAGE_SIZE + 1, 0, 0x22, u64::MAX, 0];
-        let req = Request::parse::<Aarch64Abi>(args, 0).unwrap();
+        let req = Request::parse::<Aarch64Abi>(args).unwrap();
         assert!(req.reservation && !req.shared && !req.fixed);
         assert_eq!(req.len, 2 * PAGE_SIZE);
         let mut a = args;
         a[3] |= 0x40;
-        assert_eq!(Request::parse::<Aarch64Abi>(a, 0), Err(22));
-        assert!(Request::parse::<X86_64Abi>(a, 0).is_ok());
+        assert_eq!(Request::parse::<Aarch64Abi>(a), Err(22));
+        assert!(Request::parse::<X86_64Abi>(a).is_ok());
         assert_eq!(X86_64Abi::hint_address(1, 0x40), Some(PAGE_SIZE));
         assert!(!Aarch64Abi::permissions(4).read && X86_64Abi::permissions(4).read);
         a[3] = 0x100022;
-        let req = Request::parse::<X86_64Abi>(a, 0).unwrap();
+        let req = Request::parse::<X86_64Abi>(a).unwrap();
         assert_eq!(req.validate_fixed::<X86_64Abi>(1), Err(22));
         assert_eq!(
             req.validate_fixed::<X86_64Abi>(X86_64Abi::ADDRESS_LIMIT - PAGE_SIZE),
@@ -207,7 +204,7 @@ mod tests {
         ] {
             let mut a = args;
             a[index] = value;
-            assert_eq!(Request::parse::<X86_64Abi>(a, u64::MAX), Err(errno));
+            assert_eq!(Request::parse::<X86_64Abi>(a), Err(errno));
         }
     }
 

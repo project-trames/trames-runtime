@@ -4,6 +4,44 @@ use super::*;
 use alloc::sync::Arc;
 use std::sync::Mutex;
 
+// A worker cannot borrow coordinator-owned VFS objects. Retain only the
+// generation and virtual address until the existing mm checkpoint. Requests
+// coalesce by page and never keep a cancelled waiter or a mapping alive.
+pub(super) type Demands = parking_lot::Mutex<BTreeMap<(u64, u64), alloc::sync::Weak<PageWait>>>;
+impl MemoryReport {
+    pub(super) fn demand(&self, address: u64, mapping: u64) -> MemoryError {
+        let key = (address & !(PAGE_SIZE - 1), mapping);
+        let mut requests = self.0.demands.get_or_init(Default::default).lock();
+        if !self.alive() {
+            return MemoryError::Unmapped(address);
+        }
+        if let Some(wait) = requests.get(&key).and_then(alloc::sync::Weak::upgrade) {
+            return wait.fault(address);
+        }
+        let wait = Arc::new(PageWait::default());
+        requests.insert(key, Arc::downgrade(&wait));
+        drop(requests);
+        self.wake_reads();
+        wait.fault(address)
+    }
+    pub(super) fn has_demands(&self) -> bool {
+        self.0.demands.get().is_some_and(|q| !q.lock().is_empty())
+    }
+    pub(super) fn finish_demands(&self, mut memory: Option<&mut Memory>) {
+        let Some(requests) = self.0.demands.get() else {
+            return;
+        };
+        let batch = core::mem::take(&mut *requests.lock());
+        for ((base, mapping), weak) in batch {
+            let Some(wait) = weak.upgrade() else { continue };
+            if let Some(mm) = memory.as_deref_mut() {
+                mm.activate_provider(base, mapping);
+            }
+            wait.finish();
+        }
+    }
+}
+
 pub(super) struct Resident {
     pub bytes: Arc<SharedPage>,
     pub charge: Arc<Charge>,
@@ -691,6 +729,64 @@ impl Memory {
             parallel_dirty: false,
         })
     }
+    /// Resolve isolated misses one at a time. Once an adjacent descriptor
+    /// proves a run, prepare a bounded cluster in that direction with one
+    /// interval edit. Never cross a split, populate bytes or spend RSS here.
+    fn activate_provider(&mut self, base: u64, mapping: u64) {
+        let Some((start, range)) = self.anonymous.containing(base) else {
+            return;
+        };
+        if range.page.mapping != mapping || range.page.backing.is_none() {
+            return;
+        }
+        let adjacent = |addr: &u64| {
+            self.pages
+                .get(addr)
+                .and_then(|&i| self.frames[i].as_ref())
+                .is_some_and(|p| p.mapping == mapping && p.backing.is_some())
+        };
+        let forward = base.checked_sub(PAGE_SIZE).as_ref().is_some_and(adjacent);
+        let backward = !forward && adjacent(&(base + PAGE_SIZE));
+        let store = range.store.clone();
+        let template = range.page.clone();
+        let end = range.end;
+        let mut lo = base;
+        let mut hi = base + PAGE_SIZE;
+        self.invalidate_translations();
+        for n in 0..256 {
+            let at = if n == 0 {
+                base
+            } else if forward && hi < end {
+                hi
+            } else if backward && lo > start {
+                lo - PAGE_SIZE
+            } else {
+                break;
+            };
+            let page = if let Some(existing) = self.sparse_pages.get_mut().remove(&at) {
+                (*existing).clone()
+            } else if n == 0 || store.lookup(at).is_some() {
+                let page = self.sparse_page(at).clone();
+                self.sparse_pages.get_mut().remove(&at);
+                page
+            } else {
+                let mut page = (*template).clone();
+                if page.backing.as_mut().unwrap().try_resolve(at).is_err() {
+                    break;
+                }
+                page.charge = Charge::new(&self.account);
+                page.register_backing();
+                page
+            };
+            lo = lo.min(at);
+            hi = hi.max(at + PAGE_SIZE);
+            self.insert_owned_page(at, page);
+        }
+        self.retire_anonymous_range(lo, hi);
+        self.anonymous.remove(lo, hi);
+        self.parallel_anonymous_dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+    }
     pub(super) fn materialize_descriptors(&mut self, address: u64, len: usize) {
         if self.anonymous.ranges.is_empty() || len == 0 {
             return;
@@ -709,7 +805,8 @@ impl Memory {
                 continue;
             }
             let range = self.anonymous.containing(base).unwrap().1;
-            let mut page = if !self.has_parallel_users()
+            let mut page = if range.page.backing.is_none()
+                && !self.has_parallel_users()
                 && range.store.lookup(base).is_none()
                 && !range.store.native_contains(base)
             {
@@ -763,8 +860,13 @@ impl Memory {
         let page = pages.entry(base).or_insert_with(|| {
             let resident = range.store.get(base);
             let mut page = (*range.page).clone();
-            page.bytes = Arc::new(PageBytes::Concurrent(resident.bytes.clone()));
             page.charge = resident.charge.clone();
+            if let Some(backing) = &mut page.backing {
+                backing.resolve(base);
+                page.register_backing();
+            } else {
+                page.bytes = Arc::new(PageBytes::Concurrent(resident.bytes.clone()));
+            }
             Arc::new(page)
         });
         let pointer = Arc::as_ptr(page);
