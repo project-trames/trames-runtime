@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Live memory observations. Capacity is metadata, never an admission quota.
 use alloc::sync::Arc;
+pub mod raw;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryInfo {

@@ -227,7 +227,9 @@ impl CpuMapping {
             clone_alias(source, target, len)
         }
     }
-    pub fn protect(&self, offset: usize, len: usize, permissions: i32) -> bool {
+    pub fn protect(&self, offset: usize, len: usize, read: bool, write: bool) -> bool {
+        let permissions =
+            (if read { libc::PROT_READ } else { 0 }) | (if write { libc::PROT_WRITE } else { 0 });
         debug_assert!(offset <= WINDOW && len <= WINDOW - offset);
         // SAFETY: host-page-aligned, owned CPU VA only; physical storage and
         // unrelated host mappings retain their existing permissions.
@@ -322,7 +324,7 @@ mod tests {
         let cpu = CpuMapping::with_budget(&BUDGET).unwrap();
         assert_eq!(BUDGET.used.load(Ordering::Relaxed), 2 * WINDOW);
         assert!(cpu.alias(0, &physical, 0, WINDOW));
-        assert!(cpu.protect(0, WINDOW, libc::PROT_READ));
+        assert!(cpu.protect(0, WINDOW, true, false));
         // SAFETY: private in-bounds storage and its live readable CPU alias.
         unsafe {
             physical.kernel.as_ptr().write(42);

@@ -7,7 +7,6 @@ use super::{
     smp, time, user, Frame,
 };
 use core::{
-    arch::asm,
     convert::Infallible,
     sync::atomic::{
         AtomicU32, AtomicU64,
@@ -54,7 +53,7 @@ fn pause_owner() {
         if (0x11f060 as *const u64).read() == cpu + 1 && !FIRED.load(Relaxed) {
             assert!(smp::pin().disabled());
             FIRED.store(true, Relaxed);
-            asm!("out 0xf5, eax", in("eax") 0x4d355000u32 | cpu as u32,
+            core::arch::asm!("out 0xf5, eax", in("eax") 0x4d355000u32 | cpu as u32,
                 options(nostack, preserves_flags));
         }
     }
@@ -204,7 +203,7 @@ pub fn store_tid(address: u64, tid: u32) -> bool {
     }
     // SAFETY: this CPU owns revocation of the aligned, writable word.
     unsafe {
-        asm!("mov [{}], {:e}", in(reg) address, in(reg) tid, options(nostack, preserves_flags));
+        trames_kernel::raw::write_array(address as *mut u8, tid.to_le_bytes());
     }
     true
 }

@@ -140,8 +140,8 @@ impl State {
         let active = self.active();
         let nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
         self.average.account(nanos, active);
-        for kind in 0..2 {
-            self.total[kind] = self.total[kind].saturating_add(active.weighted(nanos, kind));
+        for (kind, total) in self.total.iter_mut().enumerate() {
+            *total = total.saturating_add(active.weighted(nanos, kind));
         }
         if active.stalled[0] != 0 {
             if let Some((_, end, _)) = self

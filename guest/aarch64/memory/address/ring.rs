@@ -5,11 +5,10 @@
 use super::{shmem, Source, PAGE_SIZE};
 use crate::files::Description;
 use alloc::{rc::Rc, vec::Vec};
-use core::sync::atomic::{
-    AtomicU32,
-    Ordering::{Acquire, Relaxed, Release},
+use trames_kernel::{
+    files::uring::{self, Layout, RingMemory},
+    raw,
 };
-use trames_kernel::files::uring::{Layout, RingMemory};
 
 pub(crate) struct RingPages {
     pub(crate) layout: Layout,
@@ -67,43 +66,49 @@ impl RingPages {
         assert!(len <= page - within);
         (self.addresses[offset / page] as usize + within) as *mut u8
     }
-    fn word(&self, offset: usize) -> &AtomicU32 {
+    fn word(&self, offset: usize) -> *mut u8 {
         assert!(offset.is_multiple_of(4));
-        // SAFETY: frames are aligned and live throughout this access.
-        // No Rust references to EL0 payloads are retained between calls.
-        unsafe { &*self.pointer(offset, 4).cast::<AtomicU32>() }
+        self.pointer(offset, 4)
     }
 }
 
 impl RingMemory for RingPages {
     fn load_word(&self, offset: usize) -> u32 {
-        self.word(offset).load(if matches!(offset, 4 | 64) {
-            Acquire
-        } else {
-            Relaxed
-        })
+        let ptr = self.word(offset);
+        // SAFETY: the ring owns the aligned frame for this entire access.
+        unsafe {
+            if uring::acquire_word(offset) {
+                raw::load_acquire_u32(ptr)
+            } else {
+                u32::from_le_bytes(raw::read_array(ptr))
+            }
+        }
     }
     fn store_word(&self, offset: usize, value: u32) {
-        self.word(offset).store(
-            value,
-            if matches!(offset, 0 | 68) {
-                Release
+        let ptr = self.word(offset);
+        // SAFETY: same aligned lifetime, with the queue's publication order.
+        unsafe {
+            if uring::release_word(offset) {
+                raw::store_release_u32(ptr, value);
             } else {
-                Relaxed
-            },
-        );
+                raw::write_array(ptr, value.to_le_bytes());
+            }
+        }
     }
     fn read_submission(&self, offset: usize) -> [u8; 64] {
         // SAFETY: the queue reader has acquired the SQ tail. The checked
         // 64-byte span lies entirely in a live, initialized frame.
-        unsafe { self.pointer(offset, 64).cast::<[u8; 64]>().read() }
+        unsafe { raw::read_array(self.pointer(offset, 64)) }
     }
     fn write_completion(&self, offset: usize, bytes: &[u8]) {
         // SAFETY: the source is kernel-local and the destination is a
         // checked span. Release of the CQ tail follows the last write.
         unsafe {
-            self.pointer(offset, bytes.len())
-                .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len())
+            raw::copy(
+                bytes.as_ptr(),
+                self.pointer(offset, bytes.len()),
+                bytes.len(),
+            )
         }
     }
 }

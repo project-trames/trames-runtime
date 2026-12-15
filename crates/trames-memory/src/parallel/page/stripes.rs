@@ -10,7 +10,7 @@ impl Stripes {
     pub(super) fn new() -> Self {
         Self(core::array::from_fn(|_| Stripe(AtomicU64::new(0))))
     }
-    #[cfg(feature = "native-code")]
+    #[cfg(all(unix, feature = "native-code"))]
     pub(super) fn pointer(&self) -> *const AtomicU64 {
         &self.0[0].0
     }

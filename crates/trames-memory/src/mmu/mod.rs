@@ -1,22 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Sparse, non-executable hardware-protected views of ordinary guest RAM.
-#[cfg_attr(windows, path = "access_windows.rs")]
+#[cfg(unix)]
 pub(super) mod access;
 mod cache;
 pub(crate) use cache::Cache;
-#[cfg(all(feature = "bench-internals", target_arch = "aarch64"))]
+#[cfg(all(unix, feature = "bench-internals", target_arch = "aarch64"))]
 pub(crate) mod benchmark;
-#[cfg_attr(windows, path = "fault_windows.rs")]
+#[cfg(unix)]
 mod fault;
-#[cfg(feature = "native-code")]
+#[cfg(all(unix, feature = "native-code"))]
 pub(crate) use fault::NativeDataRange;
-#[cfg_attr(windows, path = "host_windows.rs")]
+#[cfg(not(unix))]
+pub(super) use host::access;
+#[cfg_attr(not(unix), path = "checked.rs")]
 pub(crate) mod host;
 mod worker;
 use super::*;
 use host::WINDOW;
-#[cfg(windows)]
-use trames_platform as libc;
 pub(super) fn host_mapping_granule() -> usize {
     host::page_size().unwrap_or(PAGE_SIZE as usize)
 }
@@ -188,7 +188,7 @@ impl Window {
     fn new(base: u64, granule: usize) -> Option<Self> {
         let mapping = Arc::new(host::Mapping::new()?);
         let cpu = host::CpuMapping::new()?;
-        if !cpu.alias(0, &mapping, 0, WINDOW) || !cpu.protect(0, WINDOW, libc::PROT_NONE) {
+        if !cpu.alias(0, &mapping, 0, WINDOW) || !cpu.protect(0, WINDOW, false, false) {
             return None;
         }
         Some(Self::with_view(base, granule, cpu, Some(mapping)))
@@ -258,19 +258,11 @@ impl Window {
         }
     }
     fn protect_run(&self, begin: usize, end: usize, state: u8) {
-        let protection = (if state & READ != 0 {
-            libc::PROT_READ
-        } else {
-            0
-        }) | if state & WRITE != 0 {
-            libc::PROT_WRITE
-        } else {
-            0
-        };
         let ok = self.cpu.protect(
             begin * self.granule,
             (end - begin) * self.granule,
-            protection,
+            state & READ != 0,
+            state & WRITE != 0,
         );
         for index in begin..end {
             self.flags[index].store(if ok { state } else { SOFTWARE }, Ordering::Relaxed);
@@ -382,7 +374,7 @@ impl Arena {
             for flag in &window.flags {
                 flag.store(0, Ordering::Relaxed);
             }
-            window.cpu.protect(0, WINDOW, libc::PROT_NONE);
+            window.cpu.protect(0, WINDOW, false, false);
         }
         self.windows.borrow_mut().clear();
     }

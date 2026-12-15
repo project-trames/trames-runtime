@@ -8,6 +8,7 @@
 extern crate alloc;
 
 mod arena;
+mod bytes;
 mod locals;
 mod stream;
 use alloc::{sync::Arc, vec::Vec};
@@ -94,6 +95,7 @@ pub extern "C" fn kernel_probe() -> u32 {
 }
 
 fn transaction() -> Result<(), u32> {
+    bytes::probe();
     diagnostics()?;
     interval_index()?;
     hash_tables()?;

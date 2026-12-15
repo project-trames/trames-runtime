@@ -28,7 +28,13 @@ pub fn input(args: [u64; 6]) -> Result<u64, u32> {
         }
         // SAFETY: the source is the immutable 64 KiB supervisor input
         // region. The guard pins this writable user page until copied.
-        unsafe { copy(at as usize, 0x122000 + space.input.start, n) }
+        unsafe {
+            raw::copy(
+                (0x122000 + space.input.start) as *const u8,
+                at as *mut u8,
+                n,
+            )
+        }
         space.input.start += n;
         done += n as u64;
     }
@@ -130,7 +136,7 @@ fn output(fd: u64, parts: impl IntoIterator<Item = (u64, u64)>) -> Result<u64, u
             }
             let n = (len - offset).min(4096 - (va as usize & 4095));
             // SAFETY: the pinned source and bounded console do not overlap.
-            unsafe { copy(0x6004 + used + copied, va as usize, n) }
+            unsafe { raw::copy(va as *const u8, (0x6004 + used + copied) as *mut u8, n) }
             copied += n;
             offset += n;
         }

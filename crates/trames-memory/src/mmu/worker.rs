@@ -161,16 +161,7 @@ impl Lazy {
             owner
         };
         if !owner.alias(offset, physical, at, P)
-            || !owner.protect(
-                offset,
-                P,
-                libc::PROT_READ
-                    | if permissions.write {
-                        libc::PROT_WRITE
-                    } else {
-                        0
-                    },
-            )
+            || !owner.protect(offset, P, true, permissions.write)
         {
             return None;
         }

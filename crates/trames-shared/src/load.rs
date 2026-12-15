@@ -37,7 +37,7 @@ fn advance(values: &mut [u64; 3], factors: [u64; 3], level: u64, periods: u64) {
         };
         // calc_load rounds towards the incoming level in both directions.
         // A wider intermediate keeps the full representable task range.
-        let delta = (u128::from(value.abs_diff(level)) * u128::from(weight) >> 11) as u64;
+        let delta = ((u128::from(value.abs_diff(level)) * u128::from(weight)) >> 11) as u64;
         *value = if *value < level {
             level - delta
         } else {
@@ -121,8 +121,8 @@ impl Pressure {
     pub fn account(&mut self, mut nanos: u64, rate: Activity) {
         if self.elapsed != 0 {
             let part = nanos.min(PERIOD - self.elapsed);
-            for kind in 0..2 {
-                self.partial[kind] += rate.weighted(part, kind);
+            for (kind, total) in self.partial.iter_mut().enumerate() {
+                *total += rate.weighted(part, kind);
             }
             self.elapsed += part;
             if self.elapsed < PERIOD {

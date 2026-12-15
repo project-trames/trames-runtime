@@ -480,14 +480,9 @@ pub fn futex(args: [u64; 6]) -> Result<Option<u64>, u32> {
                         return Ok(false);
                     };
                     guard.register(key, &request, active(), || {
-                        let word;
-                        // SAFETY: validated, aligned and resident until
-                        // registration. No Rust alias to user storage.
-                        unsafe {
-                            asm!("ldr {word:w}, [{p}]", word=out(reg) word, p=in(reg) p,
-                                      options(nostack,preserves_flags))
-                        }
-                        Ok(word)
+                        // SAFETY: the word remains aligned and resident
+                        // under the existing page and wait bucket guards.
+                        Ok(unsafe { u32::from_le_bytes(trames_kernel::raw::read_array(p.cast())) })
                     })?;
                     Ok(true)
                 })? {

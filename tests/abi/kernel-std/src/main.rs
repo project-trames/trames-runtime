@@ -326,6 +326,9 @@ fn main() {
         "" | "--write" | "--check" | "--indirect" | "--scope" | "--graph" | "--adapters"
     ));
     let mut files = vec![];
+    if mode == "--check" {
+        graph::check_memory();
+    }
     let crates = graph::resolve(mode == "--graph");
     if mode == "--graph" {
         return;

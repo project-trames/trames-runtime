@@ -17,14 +17,14 @@ static ZERO: [u8; PAGE] = [0; PAGE];
 
 struct HeapPage {
     // Retire exact signal ownership before the allocation can be freed/reused.
-    #[cfg(feature = "native-code")]
+    #[cfg(all(unix, feature = "native-code"))]
     native: OnceLock<crate::mmu::NativeDataRange>,
     bytes: Box<[UnsafeCell<u8>; PAGE]>,
 }
 impl HeapPage {
     fn new(bytes: Box<[UnsafeCell<u8>; PAGE]>) -> Self {
         Self {
-            #[cfg(feature = "native-code")]
+            #[cfg(all(unix, feature = "native-code"))]
             native: OnceLock::new(),
             bytes,
         }
@@ -32,7 +32,7 @@ impl HeapPage {
     fn as_ptr(&self) -> *const UnsafeCell<u8> {
         self.bytes.as_ptr()
     }
-    #[cfg(feature = "native-code")]
+    #[cfg(all(unix, feature = "native-code"))]
     fn register_native(&self) -> bool {
         if self.native.get().is_none() {
             let Some(range) = crate::mmu::NativeDataRange::new(self.as_ptr() as usize, PAGE) else {
@@ -513,12 +513,14 @@ impl MutablePage {
         }
     }
 
+    #[cfg(any(unix, windows))]
     pub(crate) fn file_mapping(&self) -> Option<crate::SharedMapping> {
         self.resource
             .get()
             .filter(|m| m.file_descriptor().is_some())
             .map(|m| (**m).clone())
     }
+    #[cfg(any(unix, windows))]
     pub(crate) fn file_promotable(&self) -> bool {
         let _regions = self.lock_regions(u64::MAX);
         if self.file_mapping().is_some() {
@@ -534,6 +536,7 @@ impl MutablePage {
     /// quiescent original mm and supplies a fresh disjoint initialized RW page.
     /// Existing pins keep this SharedPage identity; future hardware exports use
     /// the new canonical bytes. External or already exported GPU bytes never move.
+    #[cfg(any(unix, windows))]
     pub(crate) unsafe fn promote_file_mapping(
         self: &alloc::sync::Arc<Self>,
         mapping: crate::SharedMapping,
@@ -1312,7 +1315,13 @@ impl RawGuard<'_> {
     pub(crate) fn native_ram(&self, write: bool) -> Option<crate::SharedNativePage> {
         self.native_ram_mask(if write { self.ownership.mask } else { 0 })
     }
-    #[cfg(feature = "native-code")]
+    // A native operand loan needs registered recovery for the entire span.
+    // Hardware exports and permission-checked copies use separate paths.
+    #[cfg(all(not(unix), feature = "native-code"))]
+    pub(super) fn native_ram_mask(&self, _: u64) -> Option<crate::SharedNativePage> {
+        None
+    }
+    #[cfg(all(unix, feature = "native-code"))]
     pub(super) fn native_ram_mask(&self, write_mask: u64) -> Option<crate::SharedNativePage> {
         debug_assert_eq!(write_mask & !self.ownership.mask, 0);
         let write = write_mask != 0;

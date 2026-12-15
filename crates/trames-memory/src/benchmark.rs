@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Optional manual diagnostics, excluded from production feature defaults.
 use trames_shared::prelude::*;
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(unix, target_arch = "aarch64"))]
 mod signals {
     use crate::{mmu::benchmark::Windows, NativeCodeFixups};
     use core::hint::black_box;
@@ -99,8 +99,8 @@ mod signals {
 /// Measures real signal dispatch separately from registry lookup. Faulting
 /// instructions are static image code, requiring no dynamic executable mapping.
 pub fn signal_costs() {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(unix, target_arch = "aarch64"))]
     signals::run();
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(unix, target_arch = "aarch64")))]
     std::println!("B5 actual_signal_fault=unsupported_arch");
 }

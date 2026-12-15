@@ -223,9 +223,9 @@ fn write(mut address: u64, count: usize) -> Result<u64, u32> {
         // SAFETY: only validated user pages, no alias with the kernel
         // output page. The current user thread is stopped in this syscall.
         unsafe {
-            super::user::copy(
-                (BASE + 4 + used + copied) as *mut u8,
+            trames_kernel::raw::copy(
                 address as *const u8,
+                (BASE + 4 + used + copied) as *mut u8,
                 n,
             );
         }

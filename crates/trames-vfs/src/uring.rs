@@ -540,7 +540,7 @@ impl Uring {
         self.pages[offset / PAGE_SIZE as usize].copy_write(offset % PAGE_SIZE as usize, bytes);
     }
     pub fn load_queue(&self, offset: usize) -> u32 {
-        if matches!(offset, 4 | 64) {
+        if trames_kernel_files::uring::acquire_word(offset) {
             // SAFETY: fixed aligned publication cells in the original queue.
             unsafe { self.pages[0].load_acquire_u32(offset) }
         } else {
@@ -548,7 +548,7 @@ impl Uring {
         }
     }
     pub fn store_queue(&self, offset: usize, value: u32) {
-        if matches!(offset, 0 | 68) {
+        if trames_kernel_files::uring::release_word(offset) {
             // SAFETY: the same fixed publication cells, under the ring lock.
             unsafe {
                 self.pages[0].store_release_u32(offset, value);

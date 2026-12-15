@@ -2,16 +2,7 @@
 //! Only the boot CPU can revoke mappings. The other CPU can modify user
 //! bytes concurrently, so never lend Rust references to the user window.
 
-/// # Safety
-/// Both spans must be resident, disjoint and accessible for the duration.
-/// Use ordinary machine accesses even when another user task races a copy.
-pub unsafe fn copy(dst: *mut u8, src: *const u8, count: usize) {
-    // SAFETY: caller has admitted the spans. Kernel entries clear DF.
-    unsafe {
-        core::arch::asm!("rep movsb", inout("rdi") dst => _, inout("rsi") src => _,
-            inout("rcx") count => _, options(nostack, preserves_flags));
-    }
-}
+use trames_kernel::raw;
 
 /// Return the accessible prefix up to the next page boundary. Anonymous user
 /// copies can resolve first touch before dereferencing the address.
@@ -63,7 +54,7 @@ pub fn read(
         match copy_alias(address, n, false).map_err(trames_kernel::user_access::Failure::Error)? {
             None => out[..n].fill(0),
             // SAFETY: resident source with IF masked and a disjoint buffer.
-            Some(source) => unsafe { copy(out.as_mut_ptr(), source as *const u8, n) },
+            Some(source) => unsafe { raw::copy(source as *const u8, out.as_mut_ptr(), n) },
         }
         address += n as u64;
         out = &mut out[n..];
@@ -92,7 +83,7 @@ pub fn write(mut address: u64, mut data: &[u8]) -> Result<(), u32> {
         }
         let dest = copy_alias(address, n, true)?.ok_or(14u32)?;
         // SAFETY: writable resident frame with IF masked and a disjoint buffer.
-        unsafe { copy(dest as *mut u8, data.as_ptr(), n) }
+        unsafe { raw::copy(data.as_ptr(), dest as *mut u8, n) }
         address += n as u64;
         data = &data[n..];
     }
@@ -102,9 +93,6 @@ pub fn write(mut address: u64, mut data: &[u8]) -> Result<(), u32> {
 /// # Safety
 /// Aligned resident word pinned until the load completes.
 pub unsafe fn load_word(address: u64) -> u32 {
-    let word: u32;
-    unsafe {
-        core::arch::asm!("mov {:e}, [{}]", out(reg) word, in(reg) address, options(nostack, preserves_flags));
-    }
-    word
+    // SAFETY: the caller retains the aligned, resident word.
+    unsafe { u32::from_le_bytes(raw::read_array(address as *const u8)) }
 }

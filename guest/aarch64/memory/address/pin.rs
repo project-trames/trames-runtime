@@ -3,9 +3,9 @@
 //! address, VMA or temporary user borrow is used for later I/O.
 use super::*;
 use alloc::{rc::Rc, vec::Vec};
-use core::sync::atomic::{AtomicU16, Ordering::Acquire};
 use trames_execution::memory::Access;
 use trames_kernel::files::uring::{buffers::DescriptorMemory, resources::Charge};
+use trames_kernel::raw;
 
 enum Page {
     Ram(frames::Pin),
@@ -150,13 +150,13 @@ impl PinnedPages {
     pub(crate) fn read_into(&self, at: usize, out: &mut [u8]) -> Result<(), u32> {
         self.transfer(at, out.len(), |src, done, n| {
             // SAFETY: each frame is retained and disjoint from the EL1 output.
-            unsafe { out.as_mut_ptr().add(done).copy_from_nonoverlapping(src, n) }
+            unsafe { raw::copy(src, out.as_mut_ptr().add(done), n) }
         })
     }
     pub(crate) fn write(&self, at: usize, input: &[u8]) -> Result<(), u32> {
         self.transfer(at, input.len(), |dst, done, n| {
             // SAFETY: the checked slice is writable and disjoint from EL1 input.
-            unsafe { dst.copy_from_nonoverlapping(input.as_ptr().add(done), n) }
+            unsafe { raw::copy(input.as_ptr().add(done), dst, n) }
         })
     }
 }
@@ -166,8 +166,8 @@ impl DescriptorMemory for DescriptorPages {
     fn acquire_tail(&self) -> u16 {
         // SAFETY: both group allocation modes provide at least one aligned
         // page. The producer publishes all descriptor writes through byte 14.
-        let ptr = (self.0.pages[0].address() + 14) as *const AtomicU16;
-        unsafe { (*ptr).load(Acquire) }
+        let ptr = (self.0.pages[0].address() + 14) as *const u8;
+        unsafe { raw::load_acquire_u16(ptr) }
     }
     fn load(&self, at: usize, out: &mut [u8]) {
         self.0

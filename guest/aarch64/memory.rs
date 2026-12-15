@@ -288,17 +288,7 @@ pub fn fault(va: u64, esr: u64, major: bool) -> bool {
     extent::prepare(space, i, access).is_some_and(|mut space| space.admit(i, access))
 }
 
-// SAFETY: both regions are accessible for n > 0 bytes and disjoint.
-// Other CPUs can concurrently access EL0 bytes. Never form Rust
-// references to them or assume that multiple loads are atomic.
-unsafe fn copy(dst: usize, src: usize, n: usize) {
-    unsafe {
-        asm!("2:", "ldrb {byte:w}, [{src}], #1", "strb {byte:w}, [{dst}], #1",
-             "subs {left}, {left}, #1", "b.ne 2b",
-             byte = out(reg) _, src = inout(reg) src => _,
-             dst = inout(reg) dst => _, left = inout(reg) n => _, options(nostack));
-    }
-}
+use trames_kernel::raw;
 
 fn pin_page(
     mut space: Guard<'static, Space>,
@@ -340,7 +330,7 @@ fn transfer(
 pub fn read(va: u64, bytes: &mut [u8]) -> Result<(), u32> {
     transfer(va, bytes.len(), Access::Read, |at, done, n| {
         // SAFETY: transfer pins the source and bounds the destination.
-        unsafe { copy(bytes[done..].as_mut_ptr() as usize, at, n) }
+        unsafe { raw::copy(at as *const u8, bytes.as_mut_ptr().add(done), n) }
     })
 }
 
@@ -371,7 +361,7 @@ pub fn check_store(va: u64, len: usize) -> Result<(), u32> {
 pub fn store(va: u64, bytes: &[u8]) -> Result<(), u32> {
     transfer(va, bytes.len(), Access::Write, |at, done, n| {
         // SAFETY: transfer pins the destination and bounds the source.
-        unsafe { copy(at, bytes[done..].as_ptr() as usize, n) }
+        unsafe { raw::copy(bytes.as_ptr().add(done), at as *mut u8, n) }
     })
 }
 
@@ -430,9 +420,7 @@ pub fn store_tid(va: u64, tid: u32) -> bool {
     };
     // SAFETY: pinned aligned writable word. A concurrent user load or
     // store observes ordinary architectural word semantics.
-    unsafe {
-        asm!("str {tid:w}, [{p}]", p=in(reg) p, tid=in(reg) tid, options(nostack,preserves_flags))
-    }
+    unsafe { raw::write_array(p.cast(), tid.to_le_bytes()) }
     true
 }
 

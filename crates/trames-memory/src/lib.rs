@@ -4,6 +4,7 @@
 #![no_std]
 extern crate alloc;
 // Hosted adapters still depend on std explicitly. No implicit std prelude.
+#[cfg(not(target_os = "none"))]
 extern crate std;
 use trames_shared::prelude::*;
 mod acceleration;
@@ -61,9 +62,9 @@ pub use fastmem::{
 };
 use mmu::PageBytes;
 #[cfg(feature = "native-code")]
-pub use native_code::{
-    DirectPage, NativeBatchRange, NativeCodeFixups, NativeOperand, NativePage, SharedNativePage,
-};
+pub use native_code::{DirectPage, NativeBatchRange, NativePage, SharedNativePage};
+#[cfg(all(feature = "native-code", unix))]
+pub use native_code::{NativeCodeFixups, NativeOperand};
 /// Sanitizer-only compile policy. Production native instruction streams do not
 /// contain tracing calls or a runtime feature check.
 #[cfg(feature = "native-code")]
@@ -78,7 +79,11 @@ pub use parallel::page::MutablePage as SharedPage;
 pub use parallel::InterpreterRead;
 mod pinned;
 pub use pinned::{PinnedBuffer, ReadBuffer};
+// CPU-visible file aliases are a host device import capability.
+// The normal pinned-page and physical export APIs are shared.
+#[cfg(any(unix, windows))]
 mod native_buffer;
+#[cfg(any(unix, windows))]
 pub use native_buffer::NativeBuffer;
 mod mm_control;
 pub mod pressure;

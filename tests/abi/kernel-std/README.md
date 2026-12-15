@@ -23,6 +23,12 @@ alongside actual build and link results. The explicit adapter list in
 automatic rewriting. Their explicit references are reported by --adapters.
 New local trames-* dependencies enter the kernel check by default.
 
+The check also resolves the production trames-elf graph on both bare targets.
+It requires the original trames-memory and trames-shared implementations and
+rejects host adapters, libc, parking_lot and activated std, hosted or std-locks
+features on this path. Verify compilation separately with cargo check for the
+same target. This check only constrains dependency selection.
+
 Each source row contains a category, file and line, and path or identifier.
 The audit visits all Rust sources under the selected crate source directories,
 including tests and every cfg branch. It splits

@@ -341,6 +341,16 @@ impl Layout {
     }
 }
 
+/// SQ tail and CQ head publish user writes to the kernel.
+pub const fn acquire_word(offset: usize) -> bool {
+    matches!(offset, 4 | 64)
+}
+
+/// SQ head and CQ tail publish kernel writes to userspace.
+pub const fn release_word(offset: usize) -> bool {
+    matches!(offset, 0 | 68)
+}
+
 /// Queue and SQEs form one logical byte range. Each transfer is naturally
 /// aligned and fits in one 4 KiB page. Implementations acquire SQ tail and
 /// CQ head (4, 64), release SQ head and CQ tail (0, 68), and use ordinary
