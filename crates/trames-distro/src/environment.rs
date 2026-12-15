@@ -285,7 +285,7 @@ pub fn resolve_login(vfs: &mut trames_vfs::Vfs, session: &Session) -> ResolvedLo
         }
     }
     let shell = if is_login_shell_allowed(&passwd_shell)
-        && vfs.executable(passwd_shell.as_bytes()).is_ok()
+        && vfs.open_executable(passwd_shell.as_bytes()).is_ok()
     {
         passwd_shell
     } else {

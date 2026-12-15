@@ -352,8 +352,13 @@ impl Vfs {
         self.notification_entry(dest, inotify::CREATE, 0, false);
         Ok(())
     }
+    /// Resolve the executable capability without materializing the file.
+    pub fn open_executable(&self, path: &[u8]) -> Result<Arc<ExecutableFile>> {
+        self.executable_file_at(AT_FDCWD, path, 0)
+    }
+    /// For consumers that explicitly require a complete file copy.
     pub fn executable(&self, path: &[u8]) -> Result<Vec<u8>> {
-        self.executable_file_at(AT_FDCWD, path, 0)?.bytes()
+        self.open_executable(path)?.bytes()
     }
     pub fn mkdir_at(&mut self, dirfd: i32, path: &[u8], mode: u32) -> Result<()> {
         if self.host_resources() {

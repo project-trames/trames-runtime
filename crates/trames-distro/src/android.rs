@@ -20,7 +20,7 @@ pub fn validate_image(vfs: &mut Vfs) -> Result<()> {
         b"/system/bin/init".as_slice(),
         b"/system/bin/bootstrap/linker64",
     ] {
-        vfs.executable(path)?;
+        vfs.open_executable(path)?;
     }
     for path in [
         b"/vendor/lib64/hw/vulkan.trames.so".as_slice(),
@@ -177,9 +177,9 @@ fn prepare_network(vfs: &mut Vfs) -> Result<()> {
 /// Each boot gets fresh device/property/socket state; /data stays private and
 /// persistent. The image's Waydroid property overlay, if supplied, is retained.
 pub fn prepare(vfs: &mut Vfs) -> Result<()> {
-    vfs.executable(b"/system/bin/init")
+    vfs.open_executable(b"/system/bin/init")
         .map_err(|e| format!("Android init is missing: {e}"))?;
-    vfs.executable(b"/system/bin/bootstrap/linker64")
+    vfs.open_executable(b"/system/bin/bootstrap/linker64")
         .map_err(|e| format!("Android bootstrap linker is missing: {e}"))?;
     vfs.set_runtime_info(1, Default::default());
     for path in [

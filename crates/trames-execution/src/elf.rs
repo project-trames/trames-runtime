@@ -4,11 +4,17 @@
 use crate::{memory::Permissions, GuestAbi};
 use core::marker::PhantomData;
 
+#[cfg(any(test, feature = "elf-input"))]
+mod metadata;
+#[cfg(any(test, feature = "elf-input"))]
+pub use metadata::Metadata;
+
 pub const PAGE_SIZE: u64 = 4096;
 pub const EH_SIZE: usize = 64;
 pub const PH_SIZE: usize = 56;
-/// Bounded input for large unmodified Go executables, including dockerd.
-pub const MAX_ELF_SIZE: usize = 256 * 1024 * 1024;
+/// Linux file offsets are signed. On supported 64-bit targets the final
+/// partial page can still be rounded up in usize without overflowing.
+pub const MAX_ELF_SIZE: usize = isize::MAX as usize;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -24,6 +30,7 @@ pub struct Layout {
     pub end: u64,
     pub code: (u64, u64),
     pub data: (u64, u64),
+    pub phdr: Option<u64>,
     pub phoff: usize,
     pub phend: usize,
     pub phnum: u16,
@@ -158,7 +165,11 @@ impl<'a, A: GuestAbi> Header<'a, A> {
         let phoff =
             usize::try_from(u64_at(bytes, 32)).map_err(|_| Invalid("program header offset"))?;
         let phnum = u16_at(bytes, 56);
-        if u16_at(bytes, 54) != PH_SIZE as u16 || phnum == 0 || phnum > 1024 || phoff < EH_SIZE {
+        if u16_at(bytes, 54) != PH_SIZE as u16
+            || phnum == 0
+            || phnum as usize * PH_SIZE > 65536
+            || phoff < EH_SIZE
+        {
             return Err(Invalid("program header table"));
         }
         let phend = phoff
@@ -266,6 +277,7 @@ impl<'a, A: GuestAbi> Header<'a, A> {
         let entry = entry
             .checked_add(bias)
             .ok_or(SegmentMapping("entry overflow"))?;
+        let mut phdr = None;
         let mut entry_mapped = false;
         let mut image_end = None;
         let mut code = (u64::MAX, 0u64);
@@ -330,14 +342,27 @@ impl<'a, A: GuestAbi> Header<'a, A> {
             };
             entry_mapped |= permissions.execute && (base..page_end).contains(&entry);
             image_end = Some(page_end.max(image_end.unwrap_or(0)));
-            visit(Segment {
+            let segment = Segment {
                 offset,
                 filesz,
                 memsz,
                 permissions,
                 base,
                 size: page_end - base,
-            });
+            };
+            // The first surviving full program table supplies AT_PHDR.
+            // A later fixed mapping may replace it. A second mapping of
+            // the same file prefix at a different bias is just an alias.
+            if phdr.is_some_and(|p| (base..page_end).contains(&p)) {
+                phdr = None;
+            }
+            if phdr.is_none() && filesz != 0 {
+                let (start, stop, _) = segment.file_range(length);
+                if start <= phoff && phend <= stop {
+                    phdr = Some(base + (phoff - start) as u64);
+                }
+            }
+            visit(segment);
         }
         // PT_INTERP supplies the first instruction. The main entry is AT_ENTRY
         // data for that loader, including executables with no main entry point.
@@ -356,6 +381,7 @@ impl<'a, A: GuestAbi> Header<'a, A> {
             phoff,
             phend,
             phnum: self.phnum,
+            phdr,
         })
     }
 }

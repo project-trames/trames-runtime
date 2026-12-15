@@ -16,6 +16,7 @@ mod barrier;
 mod clock;
 mod clock_sleep;
 mod devices;
+mod executable_input;
 mod execution_control;
 mod exit_groups;
 mod futex;
@@ -596,17 +597,8 @@ impl<C: Cpu> Runtime<C> {
         self.terminal = Some(terminal);
         Ok(())
     }
-    pub(crate) fn load_guest(
-        bytes: &[u8],
-        argv: &[Vec<u8>],
-        envp: &[Vec<u8>],
-        vfs: &trames_vfs::Vfs,
-        options: RuntimeOptions,
-    ) -> Result<Self, RuntimeError> {
-        Self::load_guest_execfn(bytes, argv, envp, vfs, options, None, None)
-    }
-    pub(crate) fn load_guest_execfn(
-        bytes: &[u8],
+    fn load_guest_execfn(
+        bytes: trames_elf::Input<'_>,
         argv: &[Vec<u8>],
         envp: &[Vec<u8>],
         vfs: &trames_vfs::Vfs,
@@ -614,12 +606,32 @@ impl<C: Cpu> Runtime<C> {
         exec_filename: Option<&[u8]>,
         accepted: Option<alloc::sync::Arc<trames_vfs::ExecutingFile>>,
     ) -> Result<Self, RuntimeError> {
-        let elf = Self::load_elf(
+        options.memory_limits.validate()?;
+        options.memory_limits.configure_shared_memory(vfs);
+        if options.video_accelerator {
+            vfs.enable_video_device();
+        }
+        let interpreter = if let Some(path) = bytes.interpreter::<crate::profile::GuestAbi>()? {
+            let file = vfs
+                .executable_file_at(trames_vfs::AT_FDCWD, path, 0)
+                .map_err(|e| ElfError::Interpreter(e.0))?;
+            let access = file
+                .begin_execution()
+                .map_err(|e| ElfError::Interpreter(e.0))?;
+            let mut source =
+                executable_input::open(&access).map_err(|e| ElfError::Interpreter(e.0))?;
+            trames_elf::wait_for(|| source.prepare::<crate::profile::GuestAbi>())?;
+            Some((source, Some(vfs.executable_mapping(&file))))
+        } else {
+            None
+        };
+        let elf = trames_elf::load_inputs::<crate::profile::GuestAbi>(
             bytes,
-            vfs,
-            options,
-            accepted.as_ref().map(|f| f.file().as_ref()),
-            None,
+            options.memory_limits.per_process,
+            accepted.as_ref().map(|f| vfs.executable_mapping(f.file())),
+            interpreter,
+            C::VA_LIMIT,
+            vfs.map_count_limit(),
         )?;
         let accepted = match (accepted, argv.first()) {
             (None, Some(path)) => vfs
@@ -631,55 +643,6 @@ impl<C: Cpu> Runtime<C> {
             (accepted, _) => accepted,
         };
         Self::start_image(elf, argv, envp, vfs, options, exec_filename, accepted)
-    }
-    fn load_elf(
-        bytes: &[u8],
-        vfs: &trames_vfs::Vfs,
-        options: RuntimeOptions,
-        executable: Option<&trames_vfs::ExecutableFile>,
-        mut credentials: Option<&mut trames_vfs::ExecCredentials>,
-    ) -> Result<LoadedElf, RuntimeError> {
-        Self::load_elf_resolved(bytes, vfs, options, executable, |path| {
-            let file = vfs
-                .executable_file_at(trames_vfs::AT_FDCWD, path, 0)
-                .map_err(|e| ElfError::Interpreter(e.0))?;
-            if let Some(creds) = credentials.as_mut() {
-                creds.include_interpreter(vfs, &file);
-            }
-            let _access = file
-                .begin_execution()
-                .map_err(|e| ElfError::Interpreter(e.0))?;
-            let bytes = file.bytes().map_err(|e| ElfError::Interpreter(e.0))?;
-            Ok((bytes, Some(vfs.executable_mapping(&file))))
-        })
-    }
-    fn load_elf_resolved(
-        bytes: &[u8],
-        vfs: &trames_vfs::Vfs,
-        options: RuntimeOptions,
-        executable: Option<&trames_vfs::ExecutableFile>,
-        resolve: impl FnMut(
-            &[u8],
-        )
-            -> Result<(Vec<u8>, Option<trames_memory::MappingFileInfo>), ElfError>,
-    ) -> Result<LoadedElf, RuntimeError> {
-        crate::profile::validate_options(options)?;
-        options.memory_limits.validate()?;
-        options.memory_limits.configure_shared_memory(vfs);
-        if options.video_accelerator {
-            vfs.enable_video_device();
-        }
-        let main_file = executable.map(|f| vfs.executable_mapping(f));
-        Ok(trames_elf::load_with_mapping_limits::<
-            crate::profile::GuestAbi,
-        >(
-            bytes,
-            options.memory_limits.per_process,
-            main_file.as_ref(),
-            resolve,
-            C::VA_LIMIT,
-            vfs.map_count_limit(),
-        )?)
     }
     fn start_image(
         elf: LoadedElf,
@@ -733,6 +696,9 @@ impl<C: Cpu> Runtime<C> {
             linux.executing_file = Some(access);
         } else if let Ok(path) = vfs.resolve(trames_vfs::AT_FDCWD, &linux.executable_path) {
             linux.executable_path = path.into_bytes();
+        } else if !linux.executable_path.is_empty() {
+            linux.executable_path =
+                executable_input::display(&vfs.cwd().unwrap_or_default(), &linux.executable_path);
         }
         let sp = match stack {
             Some(sp) => sp,
@@ -793,26 +759,68 @@ impl<C: Cpu> Runtime<C> {
     ) -> Result<Self, RuntimeError> {
         Self::load_with_options(bytes, argv, envp, vfs, RuntimeOptions::default())
     }
-    #[allow(unused_mut)] // ARM's compute preparation mutates this input.
     pub fn load_with_options(
         bytes: &[u8],
         argv: &[String],
         envp: &[String],
+        vfs: trames_vfs::Vfs,
+        options: RuntimeOptions,
+    ) -> Result<Self, RuntimeError> {
+        Self::load_input(
+            trames_elf::Input::borrowed(bytes),
+            argv,
+            envp,
+            vfs,
+            options,
+            None,
+        )
+    }
+
+    /// Initial launch from an actual guest inode. Keep this lease through
+    /// script resolution and mapping even if the namespace changes.
+    pub fn load_file_with_options(
+        file: alloc::sync::Arc<trames_vfs::ExecutableFile>,
+        argv: &[String],
+        envp: &[String],
+        vfs: trames_vfs::Vfs,
+        options: RuntimeOptions,
+    ) -> Result<Self, RuntimeError> {
+        let access = file
+            .begin_execution()
+            .map_err(|e| ElfError::Interpreter(e.0))?;
+        let bytes = executable_input::open(&access).map_err(|e| ElfError::Interpreter(e.0))?;
+        Self::load_input(bytes, argv, envp, vfs, options, Some(access))
+    }
+    pub fn load_source_with_options(
+        bytes: trames_elf::Input<'_>,
+        argv: &[String],
+        envp: &[String],
+        vfs: trames_vfs::Vfs,
+        options: RuntimeOptions,
+    ) -> Result<Self, RuntimeError> {
+        Self::load_input(bytes, argv, envp, vfs, options, None)
+    }
+    #[allow(unused_mut)] // ARM's compute preparation mutates this input.
+    fn load_input(
+        mut bytes: trames_elf::Input<'_>,
+        argv: &[String],
+        envp: &[String],
         mut vfs: trames_vfs::Vfs,
         options: RuntimeOptions,
+        mut accepted: Option<alloc::sync::Arc<trames_vfs::ExecutingFile>>,
     ) -> Result<Self, RuntimeError> {
         crate::profile::validate_options(options)?;
         #[cfg(not(feature = "guest-amd64"))]
         prepare_compute(&mut vfs, options.pure_accelerator)?;
         let mut argv: Vec<_> = argv.iter().map(|s| s.as_bytes().to_vec()).collect();
         let envp: Vec<_> = envp.iter().map(|s| s.as_bytes().to_vec()).collect();
+        trames_elf::wait_for(|| bytes.prepare::<crate::profile::GuestAbi>())?;
         let filename = bytes
+            .prefix()
             .starts_with(b"#!")
             .then(|| argv.first().cloned().unwrap_or_default());
-        let mut accepted = None;
-        let mut bytes = alloc::borrow::Cow::Borrowed(bytes);
         for depth in 0..=5 {
-            let Some((interpreter, optional)) = trames_vfs::script_interpreter(&bytes)
+            let Some((interpreter, optional)) = trames_vfs::script_interpreter(bytes.prefix())
                 .map_err(|e| RuntimeError::Elf(ElfError::Interpreter(e.0)))?
             else {
                 break;
@@ -838,25 +846,19 @@ impl<C: Cpu> Runtime<C> {
             let access = file
                 .begin_execution()
                 .map_err(|e| ElfError::Interpreter(e.0))?;
-            bytes = alloc::borrow::Cow::Owned(
-                file.bytes()
-                    .map_err(|e| RuntimeError::Elf(ElfError::Interpreter(e.0)))?,
-            );
+            bytes = executable_input::open(&access).map_err(|e| ElfError::Interpreter(e.0))?;
+            trames_elf::wait_for(|| bytes.prepare::<crate::profile::GuestAbi>())?;
             accepted = Some(access);
         }
-        let mut runtime = if let Some(filename) = filename {
-            Self::load_guest_execfn(
-                &bytes,
-                &argv,
-                &envp,
-                &vfs,
-                options,
-                Some(&filename),
-                accepted,
-            )?
-        } else {
-            Self::load_guest(&bytes, &argv, &envp, &vfs, options)?
-        };
+        let mut runtime = Self::load_guest_execfn(
+            bytes,
+            &argv,
+            &envp,
+            &vfs,
+            options,
+            filename.as_deref(),
+            accepted,
+        )?;
         runtime.linux.vfs = vfs;
         Ok(runtime)
     }

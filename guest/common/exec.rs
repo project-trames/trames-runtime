@@ -137,16 +137,6 @@ impl Plan {
         })
     }
 
-    fn phdr(&self) -> Result<u64, u32> {
-        for s in &self.segments {
-            let (start, end, _) = s.file_range(self.length);
-            if start <= self.layout.phoff && self.layout.phend <= end {
-                return Ok(s.base + (self.layout.phoff - start) as u64);
-            }
-        }
-        Err(0xe017)
-    }
-
     fn install<A: GuestAbi>(&mut self, loader: bool, page: &impl Fn(u64, Permissions, ImagePage)) {
         for s in &self.segments {
             let (start, end, file_pages) = s.file_range(self.length);
@@ -289,7 +279,7 @@ impl Image<'_> {
         let random = (filename - 16) & !15;
         let aux = [
             3,
-            app.phdr()?,
+            app.layout.phdr.ok_or(0xe017u32)?,
             4,
             PH_SIZE as u64,
             5,

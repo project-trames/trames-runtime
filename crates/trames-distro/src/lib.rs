@@ -102,10 +102,8 @@ pub fn install_resolver(vfs: &mut Vfs, contents: &[u8]) -> Result<(), Error> {
 /// a no-op, so opening an existing environment does not rewrite its library.
 pub fn install_musl(reader: &mut impl Read, vfs: &mut Vfs) -> Result<bool, Error> {
     let mut bytes = Vec::new();
-    reader
-        .take(trames_elf::MAX_ELF_SIZE as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > trames_elf::MAX_ELF_SIZE || bytes.get(16..18) != Some(&3u16.to_le_bytes()) {
+    reader.read_to_end(&mut bytes)?;
+    if bytes.get(16..18) != Some(&3u16.to_le_bytes()) {
         return Err(Error::Invalid(
             "musl must be a shared ELF for the selected guest ABI",
         ));

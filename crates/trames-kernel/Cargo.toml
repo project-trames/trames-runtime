@@ -20,7 +20,7 @@ guest-entropy = ["dep:sha2"]
 sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"], optional = true }
 trames-kernel-net = { path = "../trames-kernel-net" }
 trames-kernel-files = { path = "../trames-kernel-files" }
-trames-execution = { path = "../trames-execution" }
+trames-execution = { path = "../trames-execution", features = ["elf-input"] }
 trames-memory = { path = "../trames-memory", optional = true }
 trames-shared = { path = "../trames-shared", default-features = false }
 trames-vfs = { path = "../trames-vfs", optional = true }

@@ -1413,8 +1413,7 @@ struct Inputs {
     inaccessible: bool,
     depth: usize,
     access: Arc<trames_vfs::ExecutingFile>,
-    read: trames_vfs::ExecutableRead,
-    bytes: Option<Vec<u8>>,
+    bytes: Option<trames_elf::Input<'static>>,
     loader: Option<InterpreterInput>,
     credentials: Option<trames_vfs::ExecCredentials>,
     mapping: Option<crate::profile::ElfLoader>,
@@ -1426,8 +1425,7 @@ struct Inputs {
 struct InterpreterInput {
     file: Arc<trames_vfs::ExecutableFile>,
     _access: Arc<trames_vfs::ExecutingFile>,
-    read: trames_vfs::ExecutableRead,
-    bytes: Option<Vec<u8>>,
+    bytes: Option<trames_elf::Input<'static>>,
 }
 impl Request {
     #[allow(clippy::too_many_arguments)]
@@ -1622,15 +1620,14 @@ impl Request {
             self.argv.push(Vec::new());
         }
         let access = file.begin_execution()?;
-        let read = trames_vfs::ExecutableRead::new(file.clone())?;
+        let bytes = crate::executable_input::open(&access)?;
         self.file = Some(file);
         self.input = Some(Box::new(Inputs {
             filename,
             inaccessible,
             depth: 0,
             access,
-            read,
-            bytes: None,
+            bytes: Some(bytes),
             loader: None,
             credentials: None,
             mapping: None,
@@ -1647,13 +1644,14 @@ impl Request {
         }
         loop {
             let input = self.input.as_mut().unwrap();
-            if input.bytes.is_none() {
-                let Some(bytes) = input.read.run()? else {
-                    return Ok(Some(
-                        input.read.wait().expect("original executable wait").clone(),
-                    ));
-                };
-                if let Some((interpreter, optional)) = trames_vfs::script_interpreter(&bytes)? {
+            if input.credentials.is_none() {
+                let bytes = input.bytes.as_mut().expect("original main input");
+                if let Some(wait) = Self::prepare_input(bytes)? {
+                    return Ok(Some(wait));
+                }
+                if let Some((interpreter, optional)) =
+                    trames_vfs::script_interpreter(bytes.prefix())?
+                {
                     if input.depth == 0 && input.inaccessible {
                         return Err(Errno(2).into());
                     }
@@ -1672,47 +1670,48 @@ impl Request {
                     self.path = interpreter;
                     let file = self.vfs.executable_file_at(AT_FDCWD, &self.path, 0)?;
                     let access = file.begin_execution()?;
-                    let read = trames_vfs::ExecutableRead::new(file.clone())?;
+                    let bytes = crate::executable_input::open(&access)?;
                     self.file = Some(file);
                     input.depth += 1;
                     input.access = access;
-                    input.read = read;
+                    input.bytes = Some(bytes);
                     continue;
                 }
-                input.bytes = Some(bytes);
-            }
-            if input.credentials.is_none() {
                 let mut credentials = self.vfs.exec_credentials(self.file.as_ref().unwrap())?;
                 self.options.memory_limits.validate().map_err(image_error)?;
-                let interpreter = trames_elf::interpreter_for::<crate::profile::GuestAbi>(
-                    input.bytes.as_ref().unwrap(),
-                )
-                .map_err(|e| image_error(RuntimeError::Elf(e)))?;
+                let interpreter = bytes
+                    .interpreter::<crate::profile::GuestAbi>()
+                    .map_err(|e| image_error(RuntimeError::Elf(e)))?;
                 if let Some(path) = interpreter {
                     let file = self.vfs.executable_file_at(AT_FDCWD, path, 0)?;
                     credentials.include_interpreter(&self.vfs, &file);
                     let access = file.begin_execution()?;
-                    let read = trames_vfs::ExecutableRead::new(file.clone())?;
+                    let bytes = crate::executable_input::open(&access)?;
                     input.loader = Some(InterpreterInput {
                         file,
                         _access: access,
-                        read,
-                        bytes: None,
+                        bytes: Some(bytes),
                     });
                 }
                 input.credentials = Some(credentials);
             }
             if let Some(loader) = &mut input.loader {
-                if loader.bytes.is_none() {
-                    let Some(bytes) = loader.read.run()? else {
-                        return Ok(Some(
-                            loader.read.wait().expect("original PT_INTERP wait").clone(),
-                        ));
-                    };
-                    loader.bytes = Some(bytes);
-                }
+                return Self::prepare_input(
+                    loader.bytes.as_mut().expect("original PT_INTERP input"),
+                );
             }
             return Ok(None);
+        }
+    }
+    fn prepare_input(
+        bytes: &mut trames_elf::Input<'_>,
+    ) -> Result<Option<Arc<trames_memory::PageWait>>, ImageError> {
+        match bytes.prepare::<crate::profile::GuestAbi>() {
+            Ok(()) => Ok(None),
+            Err(trames_elf::ElfError::Memory(trames_memory::MemoryError::Pending(fault))) => {
+                Ok(Some(fault.wait))
+            }
+            Err(error) => Err(image_error(RuntimeError::Elf(error))),
         }
     }
     fn prepare_mapping<C: Cpu>(
@@ -1734,7 +1733,7 @@ impl Request {
                 )
             });
             input.mapping = Some(
-                crate::profile::ElfLoader::new_with_va_limit(
+                crate::profile::ElfLoader::from_inputs(
                     input.bytes.take().expect("original main image bytes"),
                     self.options.memory_limits.per_process,
                     Some(self.vfs.executable_mapping(self.file.as_ref().unwrap())),

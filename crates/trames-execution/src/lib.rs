@@ -3,7 +3,7 @@
 #![no_std]
 
 /// Native run admission and interruption reasons shared by hardware transports.
-#[cfg(test)]
+#[cfg(any(test, feature = "elf-input"))]
 extern crate alloc;
 pub mod run_request;
 

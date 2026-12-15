@@ -828,7 +828,7 @@ impl Mapping {
         a: [u64; 6],
         resolve: impl FnOnce(bool) -> Result<Source, u32>,
     ) -> Result<Self, u32> {
-        let req = Request::parse::<Aarch64Abi>(a, sparse::SIZE)?;
+        let req = Request::parse::<Aarch64Abi>(a)?;
         req.validate_fixed::<Aarch64Abi>(a[0])?;
         policy().check_mapping(Aarch64Abi::permissions(a[2]))?;
         if req.flags & 0x2000 != 0 {

@@ -6,9 +6,11 @@ use alloc::vec::Vec;
 #[cfg(test)]
 use alloc::{string::String, vec};
 use core::fmt;
+mod input;
+pub use input::{Input, Source};
 mod load;
 use core::marker::PhantomData;
-pub use load::LoaderFor;
+pub use load::{ImageLoader, LoaderFor};
 pub use trames_execution::{Aarch64Abi, GuestAbi, X86_64Abi};
 pub type Loader = LoaderFor<Aarch64Abi>;
 pub type LoadedElf = LoadedElfFor<Aarch64Abi>;
@@ -166,20 +168,45 @@ pub fn load_with_mapping_limits<A: GuestAbi>(
     // Linux opens and validates PT_INTERP before begin_new_exec. A missing
     // loader must still return ENOENT even if a later PT_LOAD cannot map.
     let interpreter = header.interpreter.map(&mut resolve).transpose()?;
-    let mut load = LoaderFor::<A>::new_with_va_limit(
-        bytes.to_vec(),
+    load_inputs::<A>(
+        Input::borrowed(bytes),
         memory_limit,
         main_file.cloned(),
-        interpreter,
+        interpreter.map(|(bytes, file)| (Input::owned(bytes), file)),
         va_limit,
-    )?
-    .with_map_count(map_count);
+        map_count,
+    )
+}
+
+pub fn load_inputs<'a, A: GuestAbi>(
+    bytes: Input<'a>,
+    memory_limit: usize,
+    main_file: Option<MappingFileInfo>,
+    interpreter: Option<(Input<'a>, Option<MappingFileInfo>)>,
+    va_limit: u64,
+    map_count: trames_memory::MapCount,
+) -> Result<LoadedElfFor<A>, ElfError> {
+    let mut load =
+        ImageLoader::<A>::from_inputs(bytes, memory_limit, main_file, interpreter, va_limit)?
+            .with_map_count(map_count);
+    wait_for(|| match load.run()? {
+        Some(loaded) => Ok(loaded),
+        None => Err(load
+            .wait()
+            .expect("retained ELF mapping wait")
+            .fault(0)
+            .into()),
+    })
+}
+
+/// Blocking adapter only for initial launch. Worker exec retains its page wait.
+pub fn wait_for<T>(mut operation: impl FnMut() -> Result<T, ElfError>) -> Result<T, ElfError> {
     let mut wait = None;
     loop {
-        if let Some(loaded) = load.run()? {
-            return Ok(loaded);
-        }
-        let page = load.wait().expect("retained ELF mapping wait");
+        let page = match operation() {
+            Err(ElfError::Memory(MemoryError::Pending(fault))) => fault.wait,
+            result => return result,
+        };
         let wait = match &mut wait {
             Some(wait) => wait,
             slot @ None => {
@@ -217,8 +244,6 @@ struct ImageWork<A: GuestAbi> {
     recorded: bool,
     written: usize,
     protected: u8,
-    phoff: usize,
-    phend: usize,
 }
 impl<A: GuestAbi> ImageWork<A> {
     fn new(memory: &Memory, header: Header<'_, A>) -> Result<Self, ElfError> {
@@ -230,9 +255,9 @@ impl<A: GuestAbi> ImageWork<A> {
             data,
             end,
             bias,
-            phoff,
-            phend,
+            phdr,
             phnum,
+            ..
         } = header.plan(|segment| segments.push(segment))?;
         // A fixed segment in a single image may replace an earlier segment.
         // A separately placed PIE interpreter must not replace the main image.
@@ -243,7 +268,7 @@ impl<A: GuestAbi> ImageWork<A> {
             abi: PhantomData,
             image: Some(Image {
                 entry,
-                phdr: None,
+                phdr,
                 phnum,
                 bias,
                 executable: trames_memory::ExecutableRanges {
@@ -258,30 +283,21 @@ impl<A: GuestAbi> ImageWork<A> {
             recorded: false,
             written: 0,
             protected: 0,
-            phoff,
-            phend,
         })
     }
     fn run(
         &mut self,
-        bytes: &[u8],
+        bytes: &mut Input<'_>,
         memory: &mut Memory,
         file: Option<&MappingFileInfo>,
     ) -> Result<Image, ElfError> {
         while let Some(s) = self.segments.get(self.index) {
-            let image = self.image.as_mut().expect("unpublished ELF image");
             if !self.mapped {
                 match memory.map(s.base, s.size, Permissions::RW) {
                     Err(MemoryError::Overlap(_)) => {
                         memory.map_fixed(s.base, s.size, Permissions::RW)?
                     }
                     other => other?,
-                }
-                if image
-                    .phdr
-                    .is_some_and(|p| (s.base..s.base + s.size).contains(&p))
-                {
-                    image.phdr = None;
                 }
                 self.mapped = true;
             }
@@ -300,16 +316,10 @@ impl<A: GuestAbi> ImageWork<A> {
                         let count = (end - start - self.written).min(PAGE_SIZE as usize);
                         memory.write(
                             s.base + self.written as u64,
-                            &bytes[start + self.written..start + self.written + count],
+                            bytes
+                                .segment(start + self.written..start + self.written + count, end)?,
                         )?;
                         self.written += count;
-                    }
-                    // Keep the first surviving complete header mapping. Later
-                    // PT_LOADs can expose the same file-page prefix at another
-                    // virtual address; that alias has a different load bias and
-                    // must not replace the main image's AT_PHDR.
-                    if image.phdr.is_none() && start <= self.phoff && self.phend <= end {
-                        image.phdr = Some(s.base + (self.phoff - start) as u64);
                     }
                 }
             }
@@ -370,6 +380,53 @@ mod tests {
         b[112..120].copy_from_slice(&4096u64.to_le_bytes());
         b
     }
+    #[test]
+    fn sparse_payload_wait_retains_the_header_and_original_source() {
+        use alloc::sync::Arc;
+        use core::ops::Range;
+        const FAR: usize = 32 << 30;
+        struct Sparse {
+            wait: Arc<trames_memory::PageWait>,
+            started: bool,
+        }
+        impl Source for Sparse {
+            fn read(&mut self, range: Range<usize>) -> Result<Vec<u8>, ElfError> {
+                if range == (0..4096) {
+                    assert!(!self.started, "reissued metadata");
+                    self.started = true;
+                    let mut bytes = image();
+                    bytes[72..80].copy_from_slice(&FAR.to_le_bytes());
+                    bytes.resize(4096, 0);
+                    return Ok(bytes);
+                }
+                assert_eq!(range, FAR..FAR + 124);
+                if !self.wait.ready() {
+                    return Err(self.wait.fault(FAR as u64).into());
+                }
+                Ok(vec![0x42; 124])
+            }
+        }
+        let wait = Arc::new(trames_memory::PageWait::default());
+        let mut input = Input::file(
+            FAR + 4096,
+            Sparse {
+                wait: wait.clone(),
+                started: false,
+            },
+        )
+        .unwrap();
+        input.prepare::<Aarch64Abi>().unwrap();
+        let mut loader =
+            Loader::from_inputs(input, 4096, None, None, trames_memory::ADDRESS_LIMIT).unwrap();
+        assert!(loader.run().unwrap().is_none());
+        assert!(Arc::ptr_eq(loader.wait().unwrap(), &wait));
+        assert!(loader.run().unwrap().is_none());
+        wait.finish();
+        let image = loader.run().unwrap().unwrap();
+        assert_eq!(image.memory.fetch_u32(image.entry).unwrap(), 0x42424242);
+        assert_eq!(image.memory.read_u64(0x1080).unwrap(), 0);
+    }
+
     #[test]
     fn loads_permissions_zero_fill_and_phdr() {
         let e = load(&image(), 4096).unwrap();

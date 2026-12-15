@@ -4,7 +4,7 @@
 //! already consumed, including block zero.
 use super::{Header, Plan, Root, BASE};
 use alloc::{boxed::Box, vec::Vec};
-use core::ops::Range;
+use trames_execution::elf::Metadata;
 use trames_execution::GuestAbi;
 
 #[derive(Default)]
@@ -20,7 +20,8 @@ pub struct Stage {
 #[derive(Default)]
 struct Input {
     identity: Option<(u64, u64)>,
-    metadata: Vec<(Range<usize>, Vec<u8>)>,
+    metadata: Metadata,
+    pending: Vec<u8>,
     plan: Option<Box<Plan>>,
     segment: usize,
     partial: Option<crate::memory::StagedPage>,
@@ -80,36 +81,29 @@ impl Input {
             let header = Header::<A>::parse(bytes, bias).map_err(|_| 0xe012u32)?;
             Plan::parse(header, bias, length, archive)?
         } else {
-            loop {
-                // At most three bounded records. Fill a missing record
-                // completely before lending any part of it to the parser.
-                if let Some((range, buf)) = self.metadata.last_mut() {
-                    reader.read(id, range.start, buf, &mut self.copied)?;
-                }
-                let mut need = None;
-                let result = Header::<A>::parse_with(length, bias, |range| {
-                    if let Some((_, bytes)) = self.metadata.iter().find(|(r, _)| *r == range) {
-                        Some(bytes.as_slice())
-                    } else {
-                        need = Some(range);
-                        None
+            self.metadata.prepare::<A, _>(
+                length,
+                |range| {
+                    if self.pending.is_empty() {
+                        self.pending
+                            .try_reserve_exact(range.len())
+                            .map_err(|_| 12u32)?;
+                        self.pending.resize(range.len(), 0);
                     }
-                });
-                if let Some(range) = need {
-                    let mut bytes = Vec::new();
-                    bytes.try_reserve_exact(range.len()).map_err(|_| 12u32)?;
-                    bytes.resize(range.len(), 0);
-                    self.metadata.push((range, bytes));
+                    reader.read(id, range.start, &mut self.pending, &mut self.copied)?;
                     self.copied = 0;
-                    continue;
-                }
-                break Plan::parse(result.map_err(|_| 0xe012u32)?, bias, length, None)?;
-            }
+                    Ok(core::mem::take(&mut self.pending))
+                },
+                |n| n,
+            )?;
+            let header = Header::<A>::parse_with(length, bias, |range| self.metadata.get(range))
+                .map_err(|_| 0xe012u32)?;
+            Plan::parse(header, bias, length, None)?
         };
         if bias != BASE && plan.interpreter.is_some() {
             return Err(0xe013);
         }
-        self.metadata.clear();
+        self.metadata = Metadata::default();
         self.copied = 0;
         self.plan = Some(Box::new(plan));
         Ok(())

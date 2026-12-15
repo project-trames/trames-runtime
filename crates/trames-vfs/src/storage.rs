@@ -22,9 +22,6 @@ pub const DEFAULT_DISK_NODES: usize = 131_072;
 pub const MAX_DISK_NODES: usize = 262_144;
 pub const MAX_TRANSFER: usize = 1024 * 1024;
 const MAX_MANIFEST: u64 = 128 * 1024 * 1024;
-// Large Go executables (including the unmodified Docker daemon) exceed 64 MiB.
-// This is an input-buffer bound; mapped guest memory retains its own quota.
-pub(super) const MAX_EXECUTABLE: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StorageLimits {

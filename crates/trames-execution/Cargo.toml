@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Execution backends parsing contiguous bytes need no allocator.
+elf-input = []
+
 [lints]
 workspace = true
 

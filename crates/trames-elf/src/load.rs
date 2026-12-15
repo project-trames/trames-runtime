@@ -3,11 +3,12 @@
 use super::*;
 use alloc::sync::Arc;
 
-pub struct LoaderFor<A: GuestAbi> {
+pub type LoaderFor<A> = ImageLoader<'static, A>;
+pub struct ImageLoader<'a, A: GuestAbi> {
     abi: PhantomData<A>,
-    bytes: Vec<u8>,
+    bytes: Input<'a>,
     file: Option<MappingFileInfo>,
-    interpreter: Option<(Vec<u8>, Option<MappingFileInfo>)>,
+    interpreter: Option<(Input<'a>, Option<MappingFileInfo>)>,
     memory: Option<Memory>,
     work: Option<ImageWork<A>>,
     main: Option<Image>,
@@ -36,9 +37,28 @@ impl<A: GuestAbi> LoaderFor<A> {
         interpreter: Option<(Vec<u8>, Option<MappingFileInfo>)>,
         va_limit: u64,
     ) -> Result<Self, ElfError> {
+        Self::from_inputs(
+            Input::owned(bytes),
+            memory_limit,
+            file,
+            interpreter.map(|(bytes, file)| (Input::owned(bytes), file)),
+            va_limit,
+        )
+    }
+}
+
+impl<'a, A: GuestAbi> ImageLoader<'a, A> {
+    /// File inputs have already completed prepare(), including PT_INTERP.
+    pub fn from_inputs(
+        bytes: Input<'a>,
+        memory_limit: usize,
+        file: Option<MappingFileInfo>,
+        interpreter: Option<(Input<'a>, Option<MappingFileInfo>)>,
+        va_limit: u64,
+    ) -> Result<Self, ElfError> {
         let mut memory = Memory::new(memory_limit);
         memory.set_va_limit(va_limit)?;
-        let header = Header::<A>::parse(&bytes, 0x4000_0000)?;
+        let header = bytes.header::<A>(0x4000_0000)?;
         if header.interpreter.is_some() != interpreter.is_some() {
             return Err(ElfError::Interpreter(2));
         }
@@ -78,7 +98,7 @@ impl<A: GuestAbi> LoaderFor<A> {
         let _resources = self.resources.enter();
         if self.main.is_none() {
             let result = self.work.as_mut().unwrap().run(
-                &self.bytes,
+                &mut self.bytes,
                 self.memory.as_mut().unwrap(),
                 self.file.as_ref(),
             );
@@ -91,7 +111,7 @@ impl<A: GuestAbi> LoaderFor<A> {
             }
             self.work = None;
         }
-        let (start_entry, interpreter_base) = if let Some((bytes, file)) = &self.interpreter {
+        let (start_entry, interpreter_base) = if let Some((bytes, file)) = &mut self.interpreter {
             let memory = self.memory.as_mut().unwrap();
             if self.work.is_none() {
                 self.work = Some(ImageWork::<A>::new(
@@ -132,8 +152,11 @@ impl<A: GuestAbi> LoaderFor<A> {
         }))
     }
 }
-fn loader_header<A: GuestAbi>(bytes: &[u8], base: u64) -> Result<Header<'_, A>, ElfError> {
-    let header = Header::<A>::parse(bytes, base).map_err(|error| match ElfError::from(error) {
+fn loader_header<'a, A: GuestAbi>(
+    bytes: &'a Input<'_>,
+    base: u64,
+) -> Result<Header<'a, A>, ElfError> {
+    let header = bytes.header::<A>(base).map_err(|error| match error {
         ElfError::Invalid(_) | ElfError::Unsupported(_) => ElfError::Interpreter(80),
         error => error,
     })?;

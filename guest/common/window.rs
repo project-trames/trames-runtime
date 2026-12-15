@@ -25,7 +25,7 @@ pub fn place<A: MappingAbi>(
     mapped: &[bool; COUNT],
     args: [u64; 6],
 ) -> Result<(Range<usize>, Permissions), u32> {
-    let req = Request::parse::<A>(args, END - BASE)?;
+    let req = Request::parse::<A>(args)?;
     req.validate_fixed::<A>(args[0])?;
     // No file owner, sharing across address spaces, MAP_32BIT window,
     // locked memory or population policy in this boot profile yet.

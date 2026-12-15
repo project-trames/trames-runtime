@@ -27,7 +27,7 @@ fn bind(vfs: &mut Vfs, source: &[u8], destination: &[u8]) -> Result<()> {
 /// Match systemd's container interface using only guest VFS objects. /run and
 /// /dev are per boot; no host mount, device or shutdown operation is involved.
 pub fn prepare(vfs: &mut Vfs) -> Result<Monitor> {
-    if vfs.executable(b"/usr/lib/systemd/systemd").is_err() {
+    if vfs.open_executable(b"/usr/lib/systemd/systemd").is_err() {
         return Err(
             "systemd executable is missing; prepare the image or use env configure NAME --init systemd"
                 .into(),

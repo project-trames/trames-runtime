@@ -61,6 +61,7 @@ fn executable_prefix_survives_reclaim_migration_fd_reuse_and_path_replacement() 
     let mut input = ExecutableRead::new(file).unwrap();
     assert!(input.run().unwrap().is_none());
     assert_eq!(input.bytes.len(), 4096);
+    assert_eq!(input.read_range(4096..8192), Err(Errno(22)));
     assert_eq!(rios(&mut v), 1);
     assert!(input
         .wait()

@@ -107,6 +107,8 @@ pub struct ExecutableRead {
     bytes: Vec<u8>,
     wait: Option<Arc<trames_memory::PageWait>>,
     resources: CgroupResourceContext,
+    active: Option<core::ops::Range<usize>>,
+    notified: bool,
     done: bool,
 }
 impl ExecutableRead {
@@ -115,17 +117,13 @@ impl ExecutableRead {
             Content::File(data) => data.len(),
             _ => return Err(Errno(13)),
         };
-        if length > storage::MAX_EXECUTABLE {
-            return Err(Errno(27));
-        }
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(length as usize)
-            .map_err(|_| Errno(12))?;
+        let length = usize::try_from(length).map_err(|_| Errno(75))?;
         Ok(Self {
             file,
-            length: length as usize,
-            bytes,
+            length,
+            bytes: Vec::new(),
+            active: None,
+            notified: false,
             wait: None,
             resources: CgroupResourceContext::capture(),
             done: false,
@@ -134,19 +132,41 @@ impl ExecutableRead {
     pub fn wait(&self) -> Option<&Arc<trames_memory::PageWait>> {
         self.wait.as_ref()
     }
-    /// None is an owned continuation, never a guest errno or a short exec read.
-    /// Each data step covers at most one cache page, so a pending later page
-    /// cannot discard a prefix hidden inside a legacy Vec-returning helper.
+    pub fn file_len(&self) -> usize {
+        self.length
+    }
+    /// Callers that explicitly need complete contents use the same page
+    /// reader as the sparse loader. Only these callers materialize holes.
     pub fn run(&mut self) -> Result<Option<Vec<u8>>> {
+        let result = self.read_range(0..self.length)?;
+        self.done = result.is_some();
+        Ok(result)
+    }
+    /// Resume exactly the accepted range. A page wait retains the completed
+    /// prefix, inode, resource scope and original byte offset.
+    pub fn read_range(&mut self, range: core::ops::Range<usize>) -> Result<Option<Vec<u8>>> {
         assert!(!self.done, "completed executable input");
+        if range.start > range.end || range.end > self.length {
+            return Err(Errno(22));
+        }
+        if let Some(active) = &self.active {
+            if *active != range {
+                return Err(Errno(22));
+            }
+        } else {
+            self.bytes
+                .try_reserve_exact(range.len())
+                .map_err(|_| Errno(12))?;
+            self.active = Some(range.clone());
+        }
         if self.wait.as_ref().is_some_and(|wait| !wait.ready()) {
             return Ok(None);
         }
         let _resumed = self.wait.take();
         let _resources = self.resources.enter();
-        while self.bytes.len() < self.length {
-            let offset = self.bytes.len();
-            let count = (self.length - offset).min(
+        while self.bytes.len() < range.len() {
+            let offset = range.start + self.bytes.len();
+            let count = (range.end - offset).min(
                 trames_memory::PAGE_SIZE as usize - offset % trames_memory::PAGE_SIZE as usize,
             );
             let scope = resource_io::Scope::enter();
@@ -167,8 +187,9 @@ impl ExecutableRead {
             }
             self.bytes.extend(bytes);
         }
-        self.done = true;
-        if !self.bytes.is_empty() {
+        self.active = None;
+        if !self.notified && !self.bytes.is_empty() {
+            self.notified = true;
             self.file.notification.path_event(inotify::ACCESS);
         }
         Ok(Some(core::mem::take(&mut self.bytes)))
