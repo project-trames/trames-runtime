@@ -55,6 +55,8 @@
 
 [第 302 批](../validation/common-kernel-hosted-memory-access-20261216.md)将原 Memory 的原始字节操作接入两个 Guest，删除各自的用户复制实现。ELF 和 Memory 裸目标不再拉入宿主库。原 Memory 的同步、就绪通知、对象访问与剩余类型问题仍需解决。
 
+[第 303 批](../validation/common-kernel-hosted-readiness-20261216.md)统一就绪通知与订阅生命周期。Guest 复用原互斥和完成队列的凭证，消除裸 Memory 的 11 条就绪类型错误。对象准入、一次初始化和其他锁仍需按各自保护的数据迁移。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
