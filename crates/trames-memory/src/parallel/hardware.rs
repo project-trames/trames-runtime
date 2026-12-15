@@ -91,7 +91,9 @@ impl View {
         let _guard = frame
             .bytes
             .mutable()
-            .map(|_| self.frame_guard(frame, offset, N));
+            .map(|_| self.request_guard(frame, offset, N, false))
+            .transpose()
+            .ok()?;
         // SAFETY: mutable physical bytes retain the exact same region guard;
         // constant frames cannot be mutated through any published view.
         unsafe { entry.read(offset) }
@@ -117,7 +119,9 @@ impl View {
         let Some(_) = frame.bytes.mutable() else {
             return false;
         };
-        let mut guard = self.frame_guard(frame, offset, N);
+        let Ok(mut guard) = self.request_guard(frame, offset, N, false) else {
+            return false;
+        };
         if !frame.charge.write_ready() {
             return false;
         }

@@ -253,14 +253,14 @@ impl NativeMemory for Memory {
                 let ai = (a % PAGE_SIZE) as usize;
                 let bi = (b % PAGE_SIZE) as usize;
                 if alloc::sync::Arc::ptr_eq(&left, &right) {
-                    let guard = left.lock_pair(ai, bi, n);
+                    let guard = left.request_pair(ai, bi, n, a)?;
                     return Ok((f(guard.read(ai, n), guard.read(bi, n)), true, true));
                 }
                 let (ag, bg) = if left.identity < right.identity {
-                    (left.lock(ai, n), right.lock(bi, n))
+                    (left.request(ai, n, a)?, right.request(bi, n, b)?)
                 } else {
-                    let bg = right.lock(bi, n);
-                    (left.lock(ai, n), bg)
+                    let bg = right.request(bi, n, b)?;
+                    (left.request(ai, n, a)?, bg)
                 };
                 return Ok((f(ag.read(ai, n), bg.read(bi, n)), true, true));
             }
@@ -378,9 +378,13 @@ impl Memory {
             .is_none_or(|b| !b.shared && b.private_current())
         {
             page.charge.note_zero_read();
-            return Ok(page.bytes.with_read(offset, len, |bytes| {
-                read_ordered::<ACQUIRE, T>(bytes, operation)
-            }));
+            let read = |bytes: &[u8]| read_ordered::<ACQUIRE, T>(bytes, operation);
+            if let Some(bytes) = page.bytes.shared() {
+                return bytes
+                    .try_with_read(offset, len, read)
+                    .map_err(|e| e.at_access(address));
+            }
+            return Ok(page.bytes.with_read(offset, len, read));
         }
         if page
             .backing
@@ -529,11 +533,14 @@ impl Memory {
                 .map_err(|e| e.at_access(address))?;
             return Ok((result, false));
         }
-        Ok(
-            Arc::make_mut(&mut page.bytes).with_write(offset, len, |bytes| {
-                write_ordered::<RELEASE, T>(bytes, operation)
-            }),
-        )
+        let bytes = Arc::make_mut(&mut page.bytes);
+        let write = |bytes: &mut [u8]| write_ordered::<RELEASE, T>(bytes, operation);
+        if let Some(shared) = bytes.shared() {
+            return shared
+                .try_with_write(offset, len, write)
+                .map_err(|e| e.at_access(address));
+        }
+        Ok(bytes.with_write(offset, len, write))
     }
 
     pub(crate) fn mark_native_write(&mut self, frame: usize) {

@@ -10,6 +10,7 @@ use trames_shared::{state::Slot as StateSlot, Published};
 
 mod staged;
 mod stripes;
+mod word;
 
 const REGION: usize = 64;
 const PAGE: usize = PAGE_SIZE as usize;
@@ -165,7 +166,7 @@ pub struct MutablePage {
     pub(crate) cgroup: crate::charge_cell::Cell<
         Option<Option<alloc::sync::Arc<crate::cgroup_memory::PhysicalCharge>>>,
     >,
-    held: AtomicU64,
+    held: word::Word,
     #[cfg(test)]
     acquisitions: AtomicU64,
 }
@@ -971,6 +972,7 @@ impl MutablePage {
     /// Backend is the checked row's immutable epoch-qualified selection. No
     /// backend publication may occur until the whole cohort retires/invalidates.
     #[inline(always)]
+    #[cfg(not(target_os = "none"))]
     pub(super) unsafe fn raw_lock_cached(
         &self,
         offset: usize,
@@ -1034,7 +1036,7 @@ impl MutablePage {
                 epoch: AtomicU64::new(0),
             },
             version: AtomicU64::new(0),
-            held: AtomicU64::new(0),
+            held: word::Word::default(),
             stripes: UnsafeCell::new(None),
             #[cfg(test)]
             acquisitions: AtomicU64::new(0),
@@ -1117,6 +1119,17 @@ impl MutablePage {
             if readonly { 2 } else { 1 },
         )
     }
+    pub(crate) fn request_pair(
+        &self,
+        a: usize,
+        b: usize,
+        len: usize,
+        address: u64,
+    ) -> Result<Guard<'_>, crate::MemoryError> {
+        Ok(self
+            .request_mask(mask(a, len) | mask(b, len), address)?
+            .into_bytes())
+    }
     pub(crate) fn lock_pair(&self, a: usize, b: usize, len: usize) -> Guard<'_> {
         self.lock_mask(mask(a, len) | mask(b, len))
     }
@@ -1163,7 +1176,7 @@ impl MutablePage {
             // backend. Its Box remains present and pinned until this guard ends.
             unsafe { self.stripes().unwrap_unchecked() }.unlock(mask);
         } else {
-            self.held.fetch_and(!mask, Ordering::Release);
+            self.held.release(mask);
         }
     }
     pub(super) fn is_striped(&self) -> bool {
@@ -1186,40 +1199,93 @@ impl MutablePage {
     }
     #[inline(always)]
     fn lock_regions_word(&self, mask: u64) -> Regions<'_> {
-        if mask.is_power_of_two() && self.held.fetch_or(mask, Ordering::Acquire) & mask == 0 {
-            #[cfg(test)]
-            self.acquisitions.fetch_add(1, Ordering::Relaxed);
-            return Regions::new(self, mask, false);
+        if !self.held.acquire(mask) {
+            word::synchronous((&self.held, mask), || {
+                (!self.held.acquire(mask)).then_some((&self.held, mask))
+            });
         }
-        self.lock_word_slow(mask)
+        #[cfg(test)]
+        self.acquisitions.fetch_add(1, Ordering::Relaxed);
+        Regions::new(self, mask, false)
     }
-    #[cold]
-    #[inline(never)]
-    fn lock_word_slow(&self, mask: u64) -> Regions<'_> {
-        // A failed single-bit OR is idempotent. We own no bit and must never
-        // clear the incumbent's lock. Multi-bit masks retain all-or-none CAS.
-        let mut attempts = 0;
+    // The failed stripe has already released every provisional bit. Register
+    // only against the actual conflicting word and retry the union on resume.
+    #[cfg(any(test, target_os = "none"))]
+    fn request_regions(&self, mask: u64) -> Result<Regions<'_>, alloc::sync::Arc<crate::PageWait>> {
+        let stripes = self.stripes();
+        let mut retries = 0;
         loop {
-            if self
-                .held
-                .try_update(Ordering::Acquire, Ordering::Relaxed, |held| {
-                    (held & mask == 0).then_some(held | mask)
-                })
-                .is_ok()
-            {
+            let conflict = match stripes {
+                Some(s) => s.conflict(mask),
+                None => (!self.held.acquire(mask)).then_some((&self.held, mask)),
+            };
+            let Some((word, part)) = conflict else {
                 #[cfg(test)]
                 self.acquisitions.fetch_add(1, Ordering::Relaxed);
-                return Regions::new(self, mask, false);
-            }
-            // Native borrows are bounded. Avoid an unbounded tight spin when a
-            // peer is descheduled while holding an overlapping region.
-            if attempts < 16 {
+                return Ok(Regions::new(self, mask, stripes.is_some()));
+            };
+            if retries < 8 {
+                retries += 1;
                 core::hint::spin_loop();
-                attempts += 1;
-            } else {
-                std::thread::yield_now();
+            } else if let Some(wait) = word.wait(part) {
+                return Err(wait);
             }
         }
+    }
+    #[inline(always)]
+    fn request_mask(&self, mask: u64, address: u64) -> Result<Regions<'_>, crate::MemoryError> {
+        #[cfg(target_os = "none")]
+        {
+            self.request_regions(mask)
+                .map_err(|wait| wait.fault(address))
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = address;
+            Ok(self.lock_regions(mask))
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn request(
+        &self,
+        offset: usize,
+        len: usize,
+        address: u64,
+    ) -> Result<Guard<'_>, crate::MemoryError> {
+        Ok(self.request_mask(mask(offset, len), address)?.into_bytes())
+    }
+    #[inline(always)]
+    pub(super) fn request_raw(
+        &self,
+        offset: usize,
+        len: usize,
+        address: u64,
+    ) -> Result<RawGuard<'_>, crate::MemoryError> {
+        Ok(Self::raw_regions(
+            self.request_mask(mask(offset, len), address)?,
+        ))
+    }
+    /// Like with_read, with Guest suspension before the callback on conflict.
+    /// The caller supplies the virtual address when mapping a pending fault.
+    pub fn try_with_read<T>(
+        &self,
+        offset: usize,
+        len: usize,
+        f: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T, crate::MemoryError> {
+        let guard = self.request(offset, len, 0)?;
+        Ok(guard.external_read(offset, len, f))
+    }
+    /// Like with_write, without invalidating any bytes on failed admission.
+    pub fn try_with_write<T>(
+        &self,
+        offset: usize,
+        len: usize,
+        f: impl FnOnce(&mut [u8]) -> T,
+    ) -> Result<T, crate::MemoryError> {
+        let mut guard = self.request(offset, len, 0)?;
+        self.changed(&mut guard, offset, len);
+        Ok(guard.external_write(offset, len, f))
     }
 }
 
@@ -1373,7 +1439,7 @@ impl RawGuard<'_> {
             base: 0,
             read: pointer,
             write: if write { pointer } else { 0 },
-            held: &page.held,
+            held: &*page.held,
             stripes: page
                 .stripes()
                 .map_or(core::ptr::null(), stripes::Stripes::pointer),

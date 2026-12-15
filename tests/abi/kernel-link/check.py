@@ -11,13 +11,14 @@ import subprocess
 import sys
 
 
-def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3):
+def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, memory=False):
     # Use Cargo's exact artifacts. A second manifest would resolve a different
     # lockfile, and building this as an example would add hosted dev dependencies.
     extra = ['-Zbuild-std=core,alloc', '-Zbuild-std-features=compiler-builtins-mem',
              '-Zjson-target-spec'] if rebuild_core else []
+    products = ['-p', 'trames-elf', '-p', 'trames-memory'] if memory else []
     stream = subprocess.check_output([
-        'cargo', 'build', '--locked', '--release', '--lib', '-p', 'trames-kernel',
+        'cargo', 'build', '--locked', '--release', '--lib', '-p', 'trames-kernel', *products,
         '--no-default-features', '--target', target, *features, *extra,
         '--message-format=json-render-diagnostics',
     ], text=True)
@@ -36,7 +37,7 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3):
         # Build-script executables are host tools on either target.
         if message['target']['kind'] == ['custom-build']:
             continue
-        if name in ('trames_kernel', 'trames_shared') and set(message['features']) & {
+        if name in ('trames_kernel', 'trames_shared', 'trames_memory', 'trames_elf') and set(message['features']) & {
             'default', 'hosted', 'std-locks',
         }:
             raise RuntimeError(f"host feature in {name} for {target}: {message['features']}")
@@ -44,16 +45,17 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3):
             raise RuntimeError(f"unexpected table features for {target}: {message['features']}")
         libs.add(name)
         paths = list(map(Path, message['filenames']))
-        if name == 'trames_kernel':
+        if name in ('trames_kernel', 'trames_memory', 'trames_elf'):
             # Cargo republishes release/libtrames_kernel.rlib on every
             # feature switch. rustc runs after Cargo releases its build lock.
             # Use the exact sibling of this build's hashed metadata so a
             # simultaneous guest-entropy build cannot replace the archive.
-            image = next(p for p in paths if p.suffix == '.rlib')
+            if name == 'trames_kernel':
+                image = next(p for p in paths if p.suffix == '.rlib')
             archives = [p.with_suffix('.rlib') for p in paths
-                        if p.suffix == '.rmeta' and p.stem.startswith('libtrames_kernel-')]
+                        if p.suffix == '.rmeta' and p.stem.startswith(f'lib{name}-')]
             if len(archives) != 1 or not archives[0].is_file():
-                raise RuntimeError(f'missing configuration-specific kernel archive: {paths}')
+                raise RuntimeError(f'missing configuration-specific {name} archive: {paths}')
             paths = [p for p in paths if p.suffix != '.rlib'] + archives
         for path in paths:
             if path.suffix not in ('.rmeta', '.rlib'):
@@ -62,9 +64,11 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3):
             args.extend(['-L', f'dependency={path.parent}'])
             if rebuild_core and name in ('core', 'alloc', 'compiler_builtins'):
                 args.extend(['--extern', f'noprelude:{name}={path}'])
-            if name in ('trames_kernel', 'trames_execution', 'trames_shared'):
+            if name in ('trames_kernel', 'trames_execution', 'trames_shared', 'trames_memory', 'trames_elf'):
                 args.extend(['--extern', f'{name}={path}'])
     expected = {'hashbrown', 'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net', 'trames_shared'}
+    if memory:
+        expected.update(('trames_memory', 'trames_elf'))
     if 'guest-entropy' in features:
         # RustCrypto SHA-256, no std or CPU feature dispatch in EL1.
         expected.update(('sha2', 'cfg_if', 'cpufeatures', 'digest', 'block_buffer',
@@ -77,7 +81,7 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3):
 
 
 def build(target, features):
-    args, directory = kernel_inputs(target, features)
+    args, directory = kernel_inputs(target, features, memory=True)
     image = directory / 'trames-kernel-link'
     source = Path(__file__).parent / 'src' / 'main.rs'
     subprocess.run([*args, '-Clink-arg=-Ttests/abi/kernel-link/locals.ld', source, '-o', image], check=True)

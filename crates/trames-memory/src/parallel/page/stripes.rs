@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One immutable lock domain, selected only at complete quiescent admission.
-use core::sync::atomic::{AtomicU64, Ordering};
+use super::word::{self, Word};
+#[cfg(any(test, all(unix, feature = "native-code")))]
+use core::sync::atomic::AtomicU64;
+#[cfg(test)]
+use core::sync::atomic::Ordering;
 // Apple has 128-byte data cache lines. 64-byte padding still makes neighboring
 // stripes share a physical line there (including our Linux VM on that host).
 #[repr(C, align(128))]
-struct Stripe(AtomicU64);
+struct Stripe(Word);
 pub(super) struct Stripes([Stripe; 8]);
 impl Stripes {
     pub(super) fn new() -> Self {
-        Self(core::array::from_fn(|_| Stripe(AtomicU64::new(0))))
+        Self(core::array::from_fn(|_| Stripe(Word::default())))
     }
     #[cfg(all(unix, feature = "native-code"))]
     pub(super) fn pointer(&self) -> *const AtomicU64 {
-        &self.0[0].0
+        &*self.0[0].0
     }
     // Reverse the low region-index bits: CLZ(mask) & 7 in generated scalar
     // code selects the same word without changing the original 64-bit mask.
@@ -26,76 +30,46 @@ impl Stripes {
     }
     #[inline(always)]
     pub(super) fn lock(&self, mask: u64) {
-        if mask.is_power_of_two()
-            && self.0[Self::index(mask)]
-                .0
-                .fetch_or(mask, Ordering::Acquire)
-                & mask
-                == 0
-        {
-            return;
-        }
-        self.lock_slow(mask);
-    }
-    #[cold]
-    #[inline(never)]
-    fn lock_slow(&self, mask: u64) {
-        let mut attempts = 0;
-        while !self.try_lock(mask) {
-            if attempts < 16 {
-                core::hint::spin_loop();
-                attempts += 1;
-            } else {
-                std::thread::yield_now();
-            }
+        if let Some(busy) = self.conflict(mask) {
+            word::synchronous(busy, || self.conflict(mask));
         }
     }
     #[inline]
     pub(super) fn try_lock(&self, mask: u64) -> bool {
+        self.conflict(mask).is_none()
+    }
+    #[inline]
+    pub(super) fn conflict(&self, mask: u64) -> Option<(&Word, u64)> {
         if mask.is_power_of_two() {
-            return self.0[Self::index(mask)]
-                .0
-                .fetch_or(mask, Ordering::Acquire)
-                & mask
-                == 0;
+            let word = &self.0[Self::index(mask)].0;
+            return (!word.acquire(mask)).then_some((word, mask));
         }
         for stripe in 0..8 {
             let part = Self::part(mask, stripe);
-            if part == 0 {
-                continue;
-            }
-            if self.0[stripe]
-                .0
-                .try_update(Ordering::Acquire, Ordering::Relaxed, |held| {
-                    (held & part == 0).then_some(held | part)
-                })
-                .is_err()
-            {
-                // Never wait holding a partial multi-stripe mask: a callback
-                // owning a disjoint region may acquire another stripe itself.
-                // Release only our acquired pieces, never an incumbent's bits.
-                for (previous, word) in self.0.iter().enumerate().take(stripe) {
-                    let part = Self::part(mask, previous);
-                    if part != 0 {
-                        word.0.fetch_and(!part, Ordering::Release);
+            let word = &self.0[stripe].0;
+            if part != 0 && !word.acquire(part) {
+                // Only return pieces acquired by this attempt. A waiter
+                // could have observed any of those temporary claims.
+                for (previous, held) in self.0[..stripe].iter().enumerate() {
+                    let piece = Self::part(mask, previous);
+                    if piece != 0 {
+                        held.0.release(piece);
                     }
                 }
-                return false;
+                return Some((word, part));
             }
         }
-        true
+        None
     }
     #[inline]
     pub(super) fn unlock(&self, mask: u64) {
         if mask.is_power_of_two() {
-            self.0[Self::index(mask)]
-                .0
-                .fetch_and(!mask, Ordering::Release);
+            self.0[Self::index(mask)].0.release(mask);
         } else {
             for (stripe, word) in self.0.iter().enumerate() {
                 let part = Self::part(mask, stripe);
                 if part != 0 {
-                    word.0.fetch_and(!part, Ordering::Release);
+                    word.0.release(part);
                 }
             }
         }
@@ -150,6 +124,56 @@ mod tests {
         stripes.unlock(u64::MAX);
         assert!(stripes.0.iter().all(|s| s.0.load(Ordering::Relaxed) == 0));
     }
+    #[test]
+    fn overlapping_waiters_recheck_the_whole_union_after_partial_rollback() {
+        use super::super::MutablePage;
+        for striped in [false, true] {
+            let page = MutablePage::new([0; 4096]);
+            if striped {
+                // SAFETY: no byte actors until the first acquisition below.
+                assert!(unsafe { page.prepare_stripes() });
+            }
+            let first = page.request_regions(1).ok().unwrap();
+            let high = 1 << 63;
+            let pending = page.request_regions(1 | high).err().unwrap();
+            let peer = page.request_regions(1).err().unwrap();
+            assert!(Arc::ptr_eq(&pending, &peer));
+            // The failed union cannot retain its provisional high region.
+            let held = page.request_regions(high).ok().unwrap();
+            drop(page.request_regions(2).ok().unwrap());
+            assert!(!pending.ready());
+            drop(first);
+            assert!(pending.ready());
+            let second = page.request_regions(1 | high).err().unwrap();
+            assert!(!second.ready());
+            drop(held);
+            assert!(second.ready());
+            drop(page.request_regions(1 | high).ok().unwrap());
+        }
+    }
+
+    #[test]
+    fn registration_racing_unlock_never_leaves_an_orphan() {
+        let word = Word::default();
+        let gate = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..1024 {
+                    gate.wait();
+                    word.release(1);
+                    gate.wait();
+                }
+            });
+            for _ in 0..1024 {
+                assert!(word.acquire(1));
+                gate.wait();
+                let pending = word.wait(1);
+                gate.wait();
+                assert!(pending.is_none_or(|wait| wait.ready()));
+            }
+        });
+    }
+
     #[test]
     fn crossing_region_and_whole_page_callbacks_keep_the_same_domain() {
         let page = super::super::MutablePage::new([0; 4096]);

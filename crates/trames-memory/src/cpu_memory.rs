@@ -915,7 +915,7 @@ impl Memory {
             if let Some(storage) = page.bytes.shared() {
                 // Unique serial owner: publish the same 16-byte reservation
                 // domain before the raw window; no region guard spans it.
-                let mut guard = storage.lock(0, PAGE_SIZE as usize);
+                let mut guard = storage.request(0, PAGE_SIZE as usize, 0).ok()?;
                 storage.changed(&mut guard, 0, PAGE_SIZE as usize);
             }
             let page = self.translated_page_mut(entry);
@@ -998,7 +998,7 @@ impl Memory {
         let page = self.page_for_access(a, len, Access::Read)?;
         if let Some(storage) = page.shared_storage() {
             let offset = (a % crate::PAGE_SIZE) as usize;
-            let guard = storage.lock(offset, len);
+            let guard = storage.request(offset, len, a)?;
             let value = operation(guard.read(offset, len));
             return Ok((
                 value,
@@ -1039,7 +1039,7 @@ impl Memory {
                 .as_ref()
                 .filter(|b| b.shared)
                 .map(|b| b.object.clone());
-            let mut guard = storage.lock(offset, len);
+            let mut guard = storage.request(offset, len, a)?;
             if token
                 != Some((storage.identity as u128) << 64 | guard.reservation(offset / 16) as u128)
             {
@@ -1505,7 +1505,7 @@ impl CpuMemory for Memory {
                 .as_ref()
                 .filter(|b| b.shared)
                 .map(|b| b.object.clone());
-            let mut guard = storage.lock(offset, n);
+            let mut guard = storage.request(offset, n, a)?;
             let (value, write) = f(guard.write(offset, n));
             if write {
                 storage.changed(&mut guard, offset, n);

@@ -15,18 +15,29 @@ impl View {
         offset: usize,
         len: usize,
         striped: bool,
-    ) -> page::Guard<'a> {
+    ) -> Option<page::Guard<'a>> {
         // SAFETY: the canonical capability was filled only after mutable RAM
         // qualification and the immutable Snapshot pins that allocation.
         let storage = unsafe { frame.bytes.mutable().unwrap_unchecked() };
         let mode = self.private_mode as u8 & frame.private_access;
-        if mode != 0 {
+        Some(if mode != 0 {
             // SAFETY: unchanged exclusive/immutable admission, same byte mask.
             unsafe { storage.unlocked(offset, len, mode == PrivateMode::ReadOnly as u8) }
         } else {
             // SAFETY: row selection is retired at the same cold backend epoch.
-            unsafe { storage.raw_lock_cached(offset, len, striped) }.ownership
-        }
+            #[cfg(not(target_os = "none"))]
+            {
+                unsafe { storage.raw_lock_cached(offset, len, striped) }.ownership
+            }
+            #[cfg(target_os = "none")]
+            {
+                let _ = striped;
+                storage
+                    .request_raw(offset, len, frame.base + offset as u64)
+                    .ok()?
+                    .ownership
+            }
+        })
     }
     #[cold]
     #[inline(never)]
@@ -44,7 +55,9 @@ impl View {
         } else {
             // Any owned region excludes a full storage transfer. Do not lock the
             // entire page: a caller may hold another disjoint callback region.
-            let guard = self.frame_read_guard(frame, offset, len);
+            let Ok(guard) = self.request_guard(frame, offset, len, true) else {
+                return entry;
+            };
             match guard.software_pointer() {
                 page::SoftwarePointer::Ready(pointer) => {
                     entry.read_data = pointer as usize;
@@ -96,7 +109,7 @@ impl View {
         // stable pointer. Same original guard excludes all callback references.
         let _guard = unsafe {
             self.canonical_guard(frame, offset, N, entry.tag & Translation::STRIPED != 0)
-        };
+        }?;
         Some(unsafe { crate::raw::read_array((entry.read_data as *const u8).add(offset)) })
     }
     #[inline(always)]
@@ -126,8 +139,10 @@ impl View {
         }
         // Retain the original relaxed write-admission check: fork can revoke
         // it on retained Views even though their physical pointer remains live.
-        let mut guard = unsafe {
+        let Some(mut guard) = (unsafe {
             self.canonical_guard(frame, offset, N, entry.tag & Translation::STRIPED != 0)
+        }) else {
+            return false;
         };
         if !frame.charge.write_ready() {
             return false;

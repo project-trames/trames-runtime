@@ -14,6 +14,7 @@ mod bytes;
 #[path = "../../../../crates/trames-memory/src/parallel/mapping/domain.rs"]
 mod domain;
 mod locals;
+mod memory;
 #[path = "../../../../crates/trames-memory/src/userfault/pending.rs"]
 mod pending;
 #[path = "../../../../crates/trames-memory/src/region_layout.rs"]
@@ -98,6 +99,13 @@ impl Wake for WakeCount {
 }
 #[no_mangle]
 pub extern "C" fn kernel_probe() -> u32 {
+    if !trames_kernel::hash::initialize(black_box([67; 16])) {
+        return 246;
+    }
+    arena::isolated(memory::regions);
+    arena::isolated(memory::load);
+    arena::isolated(memory::fork);
+    arena::isolated(memory::alias);
     arena::isolated(mapping_completion);
     arena::isolated(pending_faults);
     arena::isolated(page_publication);
@@ -2528,7 +2536,7 @@ fn hash_tables() -> Result<(), u32> {
         flows::{Flows, Tuple},
         hash,
     };
-    if !hash::initialize(black_box([67; 16])) || hash::initialize([13; 16]) {
+    if hash::initialize([13; 16]) {
         return Err(246);
     }
     let mut table = HashMap::default();

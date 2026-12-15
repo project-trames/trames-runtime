@@ -111,7 +111,7 @@ impl View {
             // Materialize canonical storage before the first host atomic. The
             // old guarded read/modify/write must never overlap a peer that can
             // already see the published allocation and use host RMWs.
-            let mut guard = self.frame_guard(frame, offset, len);
+            let mut guard = self.request_guard(frame, offset, len, false)?;
             guard.write_pointer(offset, len);
             pointer = unsafe { storage.private_raw_base(true) };
         }

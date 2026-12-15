@@ -1775,12 +1775,12 @@ impl PageBacking for AnonymousPage {
     }
     fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), MemoryError> {
         self.bytes
-            .with_read(offset, out.len(), |bytes| out.copy_from_slice(bytes));
+            .try_with_read(offset, out.len(), |bytes| out.copy_from_slice(bytes))?;
         Ok(())
     }
     fn write(&self, offset: usize, bytes: &[u8]) -> Result<(), MemoryError> {
         self.bytes
-            .with_write(offset, bytes.len(), |out| out.copy_from_slice(bytes));
+            .try_with_write(offset, bytes.len(), |out| out.copy_from_slice(bytes))?;
         self.revision.fetch_add(1, Ordering::Relaxed);
         backing_changed();
         Ok(())
@@ -1791,7 +1791,7 @@ impl PageBacking for AnonymousPage {
         len: usize,
         f: &mut dyn FnMut(&[u8]),
     ) -> Result<bool, MemoryError> {
-        self.bytes.with_read(offset, len, f);
+        self.bytes.try_with_read(offset, len, f)?;
         Ok(true)
     }
     fn with_write(
@@ -1800,9 +1800,11 @@ impl PageBacking for AnonymousPage {
         len: usize,
         f: &mut dyn FnMut(&mut [u8]),
     ) -> Result<bool, MemoryError> {
-        self.revision.fetch_add(1, Ordering::Relaxed);
-        backing_changed();
-        self.bytes.with_write(offset, len, f);
+        self.bytes.try_with_write(offset, len, |bytes| {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+            backing_changed();
+            f(bytes)
+        })?;
         Ok(true)
     }
     fn sync(&self) -> Result<(), MemoryError> {

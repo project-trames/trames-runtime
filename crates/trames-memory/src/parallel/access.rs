@@ -4,7 +4,7 @@ use super::*;
 
 // One ownership selector for canonical reads and cached page metadata.
 #[inline]
-fn page_access_guard(
+fn page_access_guard<const REQUEST: bool>(
     private: PrivateMode,
     raw: bool,
     read: bool,
@@ -12,23 +12,30 @@ fn page_access_guard(
     private_access: u8,
     offset: usize,
     len: usize,
-) -> page::Guard<'_> {
+) -> Result<page::Guard<'_>, MemoryError> {
     let storage = bytes.mutable().expect("mutable page");
     let mode = private as u8 & private_access;
-    if read
-        && raw
-        && private_access & PrivateMode::Exclusive as u8 != 0
-        && storage.supports_raw_read()
-    {
-        unsafe { storage.raw_read_borrow(offset, len) }
-    } else if mode != 0 {
-        // SAFETY: original admitted exclusive/immutable ownership and frame bits.
-        unsafe { storage.unlocked(offset, len, mode == PrivateMode::ReadOnly as u8) }
-    } else if raw && private_access & PrivateMode::Exclusive as u8 != 0 && storage.supports_raw() {
-        unsafe { storage.raw_borrow(offset, len) }
-    } else {
-        storage.lock(offset, len)
-    }
+    Ok(
+        if read
+            && raw
+            && private_access & PrivateMode::Exclusive as u8 != 0
+            && storage.supports_raw_read()
+        {
+            unsafe { storage.raw_read_borrow(offset, len) }
+        } else if mode != 0 {
+            // SAFETY: original admitted exclusive/immutable ownership and frame bits.
+            unsafe { storage.unlocked(offset, len, mode == PrivateMode::ReadOnly as u8) }
+        } else if raw
+            && private_access & PrivateMode::Exclusive as u8 != 0
+            && storage.supports_raw()
+        {
+            unsafe { storage.raw_borrow(offset, len) }
+        } else if REQUEST {
+            storage.request(offset, len, 0)?
+        } else {
+            storage.lock(offset, len)
+        },
+    )
 }
 
 #[cfg(feature = "interpreter-stats")]
@@ -148,7 +155,7 @@ impl InterpreterRead {
         if let Some(bytes) = &frame.bytes.constant {
             Some(operation(bytes.as_ptr().wrapping_add(offset)))
         } else {
-            let guard = page_access_guard(
+            let guard = page_access_guard::<true>(
                 self.mode,
                 self.raw,
                 true,
@@ -156,7 +163,8 @@ impl InterpreterRead {
                 frame.private_access,
                 offset,
                 len,
-            );
+            )
+            .ok()?;
             Some(operation(guard.read_pointer(offset, len)))
         }
     }
@@ -180,7 +188,7 @@ impl View {
                 access: Access::Read,
             });
         }
-        let mut guard = self.frame_guard(frame, offset, len);
+        let mut guard = self.request_guard(frame, offset, len, false)?;
         self.ensure_resident(frame, address)?;
         let (value, write) = if STAGED {
             guard.staged_atomic(offset, len, update)
@@ -202,7 +210,7 @@ impl View {
         offset: usize,
         len: usize,
     ) -> page::Guard<'a> {
-        page_access_guard(
+        page_access_guard::<false>(
             self.private_mode,
             self.raw_enabled,
             false,
@@ -211,6 +219,7 @@ impl View {
             offset,
             len,
         )
+        .expect("synchronous page guard")
     }
     #[inline]
     pub(super) fn page_read_guard<'a>(
@@ -220,7 +229,7 @@ impl View {
         offset: usize,
         len: usize,
     ) -> page::Guard<'a> {
-        page_access_guard(
+        page_access_guard::<false>(
             self.private_mode,
             self.raw_enabled,
             true,
@@ -229,6 +238,28 @@ impl View {
             offset,
             len,
         )
+        .expect("synchronous page guard")
+    }
+    // Request admission before invoking any operand callback. A failed
+    // attempt carries the original virtual alias rather than a page offset.
+    #[inline]
+    pub(super) fn request_guard<'a>(
+        &self,
+        frame: &'a Frame,
+        offset: usize,
+        len: usize,
+        read: bool,
+    ) -> Result<page::Guard<'a>, MemoryError> {
+        page_access_guard::<true>(
+            self.private_mode,
+            self.raw_enabled,
+            read,
+            &frame.bytes,
+            frame.private_access,
+            offset,
+            len,
+        )
+        .map_err(|e| e.at_access(frame.base + offset as u64))
     }
     #[inline]
     pub(super) fn frame_read_guard<'a>(
@@ -247,10 +278,11 @@ impl View {
         a: usize,
         b: usize,
         len: usize,
-    ) -> page::Guard<'a> {
+        request: Option<u64>,
+    ) -> Result<page::Guard<'a>, MemoryError> {
         let storage = bytes.mutable().expect("mutable page");
         let mode = self.private_mode as u8 & private_access;
-        if mode != 0 {
+        Ok(if mode != 0 {
             // SAFETY: same epoch/physical ownership proof for both subranges.
             unsafe { storage.unlocked_pair(a, b, len, mode == PrivateMode::ReadOnly as u8) }
         } else if self.raw_enabled
@@ -258,9 +290,11 @@ impl View {
             && storage.supports_raw()
         {
             unsafe { storage.raw_borrow(a.min(b), a.abs_diff(b) + len) }
+        } else if let Some(at) = request {
+            storage.request_pair(a, b, len, at)?
         } else {
             storage.lock_pair(a, b, len)
-        }
+        })
     }
     #[inline]
     pub(super) fn frame_guard<'a>(
@@ -395,7 +429,12 @@ impl View {
         Ok((frame, offset))
     }
     #[inline]
-    pub(super) fn read_fragment(&self, frame: &Frame, offset: usize, out: &mut [u8]) {
+    pub(super) fn read_fragment(
+        &self,
+        frame: &Frame,
+        offset: usize,
+        out: &mut [u8],
+    ) -> Result<(), MemoryError> {
         if let Some(bytes) = &frame.bytes.constant {
             out.copy_from_slice(&bytes[offset..offset + out.len()]);
         } else {
@@ -404,12 +443,14 @@ impl View {
                     .bytes
                     .mutable()
                     .expect("hardware page")
-                    .copy_read(offset, out);
+                    .request_raw(offset, out.len(), frame.base + offset as u64)?
+                    .read_into(offset, out);
             } else {
-                let guard = self.frame_read_guard(frame, offset, out.len());
+                let guard = self.request_guard(frame, offset, out.len(), true)?;
                 guard.copy_read_into(offset, out);
             }
         }
+        Ok(())
     }
     #[inline]
     pub(super) fn changed(
@@ -484,7 +525,7 @@ impl View {
             }
             let offset = (address % PAGE_SIZE) as usize;
             let len = (out.len() - done).min(PAGE_SIZE as usize - offset);
-            self.read_fragment(frame, offset, &mut out[done..done + len]);
+            self.read_fragment(frame, offset, &mut out[done..done + len])?;
             frame.charge.note_zero_read();
             done += len;
             address += len as u64;
@@ -510,7 +551,7 @@ impl View {
         if out.len() <= (PAGE_SIZE - address % PAGE_SIZE) as usize {
             let (frame, offset) = self.reached(address, out.len(), Access::Read)?;
             admit(frame)?;
-            self.read_fragment(frame, offset, out);
+            self.read_fragment(frame, offset, out)?;
             return Ok(());
         }
         Memory::end(address, out.len() as u64)?;
@@ -538,11 +579,16 @@ impl View {
         input: &[u8],
     ) -> Result<(), MemoryError> {
         self.ensure_resident(frame, frame.base + offset as u64)?;
-        self.write_resident_fragment(frame, offset, input);
-        Ok(())
+        self.write_resident_fragment(frame, offset, input, true)
     }
     #[inline]
-    pub(super) fn write_resident_fragment(&self, frame: &Frame, offset: usize, input: &[u8]) {
+    pub(super) fn write_resident_fragment(
+        &self,
+        frame: &Frame,
+        offset: usize,
+        input: &[u8],
+        can_defer: bool,
+    ) -> Result<(), MemoryError> {
         if !input.is_empty() && self.raw_frame(frame) {
             let mut entry = self.translations.entry(frame.base).get();
             if entry.matches(frame.base, Translation::VALID) {
@@ -558,23 +604,29 @@ impl View {
                             input.len(),
                         );
                     }
-                    return;
+                    return Ok(());
                 }
             }
         }
         if self.hardware_mode {
-            let mut raw = frame
-                .bytes
-                .mutable()
-                .expect("hardware page")
-                .raw_lock(offset, input.len());
+            let page = frame.bytes.mutable().expect("hardware page");
+            let mut raw = if can_defer {
+                page.request_raw(offset, input.len(), frame.base + offset as u64)?
+            } else {
+                page.raw_lock(offset, input.len())
+            };
             raw.write_from(offset, input);
             self.changed(frame, &mut raw.ownership, offset, input.len());
         } else {
-            let mut guard = self.frame_guard(frame, offset, input.len());
+            let mut guard = if can_defer {
+                self.request_guard(frame, offset, input.len(), false)?
+            } else {
+                self.frame_guard(frame, offset, input.len())
+            };
             guard.copy_write_from(offset, input);
             self.changed(frame, &mut guard, offset, input.len());
         }
+        Ok(())
     }
 }
 
@@ -610,7 +662,7 @@ impl View {
                 Ordering::Relaxed,
             );
         }
-        let guard = self.frame_guard(frame, offset, len);
+        let guard = self.request_guard(frame, offset, len, false)?;
         let value = guard.with_read(offset, len, operation);
         Ok((
             value,
@@ -631,7 +683,7 @@ impl View {
         }
         let address = address & 0x00ffffffffffffff;
         let (frame, offset) = self.reached(address, len, Access::Write)?;
-        let mut guard = self.frame_guard(frame, offset, len);
+        let mut guard = self.request_guard(frame, offset, len, false)?;
         if token
             != Some((frame.bytes.identity as u128) << 64 | guard.reservation(offset / 16) as u128)
         {
@@ -792,7 +844,9 @@ impl CpuMemory for View {
             let storage = frame.bytes.mutable()?;
             if write {
                 if !self.native_write_published(frame) {
-                    let mut guard = self.frame_guard(frame, 0, PAGE_SIZE as usize);
+                    let mut guard = self
+                        .request_guard(frame, 0, PAGE_SIZE as usize, false)
+                        .ok()?;
                     self.changed(frame, &mut guard, 0, PAGE_SIZE as usize);
                     // Materialize zero storage inside the canonical private guard.
                     guard.copy_write_from(0, &[]);
@@ -897,7 +951,7 @@ impl CpuMemory for View {
             }
             let (frame, offset) = self.reached(address, len, Access::Read)?;
             if let Some(page) = frame.bytes.mutable() {
-                let guard = page.raw_lock(offset, len);
+                let guard = page.request_raw(offset, len, address)?;
                 let value = guard.acquire(offset, len);
                 let mut bytes = crate::ordered::Operand([0; 8]);
                 bytes.0[..len].copy_from_slice(&value.to_le_bytes()[..len]);
@@ -938,7 +992,7 @@ impl CpuMemory for View {
             if let Some(page) = frame.bytes.mutable() {
                 let mut bytes = crate::ordered::Operand([0; 8]);
                 let result = operation(&mut bytes.0[..len]);
-                let mut guard = page.raw_lock(offset, len);
+                let mut guard = page.request_raw(offset, len, address)?;
                 guard.release(offset, len, u64::from_le_bytes(bytes.0));
                 self.changed(frame, &mut guard.ownership, offset, len);
                 return Ok((result, true));
@@ -1054,7 +1108,9 @@ impl CpuMemory for View {
             entry.cpu & !3
         } else if frame.root_frame == usize::MAX {
             {
-                let guard = self.frame_guard(frame, 0, PAGE_SIZE as usize);
+                let guard = self
+                    .request_guard(frame, 0, PAGE_SIZE as usize, false)
+                    .ok()?;
                 guard.prepare_native_zero();
             }
             // Alias installation requires single initialization on Hosted.
@@ -1077,7 +1133,9 @@ impl CpuMemory for View {
             // Publish all potentially touched private fragments and invalidate
             // reservations before unguarded scalar stores. An exclusive guest
             // instruction ends this native block/loan before it can reserve.
-            let mut guard = self.frame_guard(frame, 0, PAGE_SIZE as usize);
+            let mut guard = self
+                .request_guard(frame, 0, PAGE_SIZE as usize, false)
+                .ok()?;
             self.changed(frame, &mut guard, 0, PAGE_SIZE as usize);
         }
         Some(crate::NativePage {
@@ -1186,7 +1244,7 @@ impl CpuMemory for View {
                 || frame.bytes.private_source && frame.bytes.dirty.load(Ordering::Relaxed) != 0
             {
                 self.ensure_resident(frame, address)?;
-                self.read_fragment(frame, (address % PAGE_SIZE) as usize, out);
+                self.read_fragment(frame, (address % PAGE_SIZE) as usize, out)?;
                 Ok(())
             } else {
                 Err(MemoryError::BackingIo(95))
@@ -1220,7 +1278,7 @@ impl CpuMemory for View {
         let value = if let Some(bytes) = &frame.bytes.constant {
             operation(&bytes[offset..offset + len])
         } else {
-            let guard = self.frame_read_guard(frame, offset, len);
+            let guard = self.request_guard(frame, offset, len, true)?;
             guard.with_read(offset, len, operation)
         };
         Ok((value, true))
@@ -1236,7 +1294,7 @@ impl CpuMemory for View {
         }
         let (frame, offset) = self.reached(address & 0x00ffffffffffffff, len, Access::Write)?;
         self.ensure_resident(frame, address)?;
-        let mut guard = self.frame_guard(frame, offset, len);
+        let mut guard = self.request_guard(frame, offset, len, false)?;
         // Match native/CPU writes: invalidate reservations and code even when
         // the external callback unwinds. No borrow escapes this call.
         self.changed(frame, &mut guard, offset, len);
@@ -1325,7 +1383,7 @@ impl CpuMemory for View {
                 frame.charge.ensure()?;
             }
             frame.charge.note_zero_read();
-            self.read_fragment(frame, offset, &mut bytes);
+            self.read_fragment(frame, offset, &mut bytes)?;
         } else {
             self.read(address, &mut bytes)?;
         }
@@ -1367,8 +1425,7 @@ impl CpuMemory for View {
                 ready.tag |= Translation::RESIDENT;
                 self.install_translation(ready);
             }
-            self.write_resident_fragment(frame, offset, &bytes);
-            Ok(())
+            self.write_resident_fragment(frame, offset, &bytes, true)
         } else {
             self.write(address, &bytes)
         }
@@ -1397,7 +1454,9 @@ impl CpuMemory for View {
             let frame = self.frame(address, Access::Write)?;
             let offset = (address % PAGE_SIZE) as usize;
             let len = (input.len() - done).min(PAGE_SIZE as usize - offset);
-            self.write_fragment(frame, offset, &input[done..done + len])?;
+            // All pages already passed write admission. Only the first
+            // region can suspend a store with no partial progress cursor.
+            self.write_resident_fragment(frame, offset, &input[done..done + len], done == 0)?;
             address += len as u64;
             done += len;
         }
@@ -1409,7 +1468,7 @@ impl CpuMemory for View {
         }
         let (frame, offset) = self.reached(address, 4, Access::Execute)?;
         let mut bytes = [0; 4];
-        self.read_fragment(frame, offset, &mut bytes);
+        self.read_fragment(frame, offset, &mut bytes)?;
         Ok(u32::from_le_bytes(bytes))
     }
     fn fetch_instruction_words(
@@ -1425,7 +1484,7 @@ impl CpuMemory for View {
         }
         // Resolve/charge/load only the reached page, exactly as fetch_u32 does.
         // A View has normalized even file-backed sources into complete page
-        // storage; read_fragment cannot fault or invoke another backing read.
+        // storage; region contention can still defer this fetch before copying.
         let (frame, offset) = self.reached(address, 4, Access::Execute)?;
         let hardware_bytes = self.hardware_mode
             && frame
@@ -1441,7 +1500,7 @@ impl CpuMemory for View {
             frame,
             offset,
             crate::cpu_memory::instruction_bytes(&mut words[..count]),
-        );
+        )?;
         for word in &mut words[..count] {
             *word = u32::from_le(*word);
         }
@@ -1467,7 +1526,7 @@ impl CpuMemory for View {
                 frame,
                 offset,
                 crate::cpu_memory::instruction_bytes(&mut actual[..count]),
-            );
+            )?;
             if actual[..count]
                 .iter()
                 .zip(words)
@@ -1586,7 +1645,7 @@ impl CpuMemory for View {
             let (frame, offset) = self.reached(address, len, Access::Write)?;
             self.ensure_resident(frame, address)?;
             if let Some(page) = frame.bytes.mutable() {
-                let mut guard = page.raw_lock(offset, len);
+                let mut guard = page.request_raw(offset, len, address)?;
                 let (result, written) = guard.atomic(offset, len, operation);
                 if written {
                     self.changed(frame, &mut guard.ownership, offset, len);

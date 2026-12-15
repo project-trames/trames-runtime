@@ -44,6 +44,7 @@ impl ReadBuffer {
     }
 }
 impl PinnedBuffer {
+    #[cfg(any(unix, windows))]
     pub(crate) fn native_pages(&self) -> impl Iterator<Item = Arc<SharedPage>> + '_ {
         self.parts.iter().map(|(page, _, _)| page.bytes.clone())
     }

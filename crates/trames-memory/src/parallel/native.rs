@@ -302,7 +302,8 @@ impl View {
             let dst = &df.bytes;
             let src = &sf.bytes;
             if Arc::ptr_eq(dst, src) {
-                let mut guard = self.page_guard_pair(dst, df.private_access, si, di, count);
+                let mut guard =
+                    self.page_guard_pair(dst, df.private_access, si, di, count, None)?;
                 self.changed(df, &mut guard, di, count);
                 guard.copy_within(si, di, count);
             } else if let Some(bytes) = &src.constant {
@@ -397,7 +398,7 @@ impl NativeMemory for View {
         let result = if let Some(bytes) = &frame.bytes.constant {
             operation(bytes.as_ptr().wrapping_add(offset))
         } else {
-            let guard = self.frame_read_guard(frame, offset, len);
+            let guard = self.request_guard(frame, offset, len, true)?;
             operation(guard.read_pointer(offset, len))
         };
         Ok((result, true))
@@ -427,7 +428,7 @@ impl NativeMemory for View {
             return Err(NativeAccessError::Checkpoint);
         }
         let ap = a.private_access;
-        let bp = b.private_access;
+        let (left_frame, right_frame) = (a, b);
         let a = &a.bytes;
         let b = &b.bytes;
         let result = match (&a.constant, &b.constant) {
@@ -435,11 +436,11 @@ impl NativeMemory for View {
                 operation(a.as_ptr().wrapping_add(ai), b.as_ptr().wrapping_add(bi))
             }
             (Some(a), None) => {
-                let bg = self.page_read_guard(b, bp, bi, len);
+                let bg = self.request_guard(right_frame, bi, len, true)?;
                 operation(a.as_ptr().wrapping_add(ai), bg.read_pointer(bi, len))
             }
             (None, Some(b)) => {
-                let ag = self.page_read_guard(a, ap, ai, len);
+                let ag = self.request_guard(left_frame, ai, len, true)?;
                 operation(ag.read_pointer(ai, len), b.as_ptr().wrapping_add(bi))
             }
             (None, None) if Arc::ptr_eq(a, b) => {
@@ -453,7 +454,7 @@ impl NativeMemory for View {
                             .raw_read_borrow(ai.min(bi), ai.abs_diff(bi) + len)
                     }
                 } else {
-                    self.page_guard_pair(a, ap, ai, bi, len)
+                    self.page_guard_pair(a, ap, ai, bi, len, Some(left & 0x00ffffffffffffff))?
                 };
                 operation(guard.read_pointer(ai, len), guard.read_pointer(bi, len))
             }
@@ -461,12 +462,12 @@ impl NativeMemory for View {
                 // Physical identity order applies equally to aliases and opposite
                 // direction comparisons; no AB/BA lock inversion is possible.
                 let (ag, bg) = if a.identity < b.identity {
-                    let ag = self.page_read_guard(a, ap, ai, len);
-                    let bg = self.page_read_guard(b, bp, bi, len);
+                    let ag = self.request_guard(left_frame, ai, len, true)?;
+                    let bg = self.request_guard(right_frame, bi, len, true)?;
                     (ag, bg)
                 } else {
-                    let bg = self.page_read_guard(b, bp, bi, len);
-                    let ag = self.page_read_guard(a, ap, ai, len);
+                    let bg = self.request_guard(right_frame, bi, len, true)?;
+                    let ag = self.request_guard(left_frame, ai, len, true)?;
                     (ag, bg)
                 };
                 operation(ag.read_pointer(ai, len), bg.read_pointer(bi, len))
@@ -491,7 +492,7 @@ impl NativeMemory for View {
         let result = if let Some(bytes) = &frame.bytes.constant {
             operation(&bytes[offset..offset + len])
         } else {
-            let guard = self.frame_read_guard(frame, offset, len);
+            let guard = self.request_guard(frame, offset, len, true)?;
             guard.with_read(offset, len, operation)
         };
         Ok((result, true))
@@ -514,17 +515,17 @@ impl NativeMemory for View {
             return Err(NativeAccessError::Checkpoint);
         }
         let ap = a.private_access;
-        let bp = b.private_access;
+        let (left_frame, right_frame) = (a, b);
         let a = &a.bytes;
         let b = &b.bytes;
         let result = match (&a.constant, &b.constant) {
             (Some(a), Some(b)) => operation(&a[ai..ai + len], &b[bi..bi + len]),
             (Some(a), None) => {
-                let bg = self.page_read_guard(b, bp, bi, len);
+                let bg = self.request_guard(right_frame, bi, len, true)?;
                 bg.with_read(bi, len, |bytes| operation(&a[ai..ai + len], bytes))
             }
             (None, Some(b)) => {
-                let ag = self.page_read_guard(a, ap, ai, len);
+                let ag = self.request_guard(left_frame, ai, len, true)?;
                 ag.with_read(ai, len, |bytes| operation(bytes, &b[bi..bi + len]))
             }
             (None, None) if Arc::ptr_eq(a, b) => {
@@ -538,7 +539,7 @@ impl NativeMemory for View {
                             .raw_read_borrow(ai.min(bi), ai.abs_diff(bi) + len)
                     }
                 } else {
-                    self.page_guard_pair(a, ap, ai, bi, len)
+                    self.page_guard_pair(a, ap, ai, bi, len, Some(left & 0x00ffffffffffffff))?
                 };
                 guard.with_read(ai, len, |a| guard.with_read(bi, len, |b| operation(a, b)))
             }
@@ -546,12 +547,12 @@ impl NativeMemory for View {
                 // Physical identity order applies equally to aliases and opposite
                 // direction comparisons; no AB/BA lock inversion is possible.
                 let (ag, bg) = if a.identity < b.identity {
-                    let ag = self.page_read_guard(a, ap, ai, len);
-                    let bg = self.page_read_guard(b, bp, bi, len);
+                    let ag = self.request_guard(left_frame, ai, len, true)?;
+                    let bg = self.request_guard(right_frame, bi, len, true)?;
                     (ag, bg)
                 } else {
-                    let bg = self.page_read_guard(b, bp, bi, len);
-                    let ag = self.page_read_guard(a, ap, ai, len);
+                    let bg = self.request_guard(right_frame, bi, len, true)?;
+                    let ag = self.request_guard(left_frame, ai, len, true)?;
                     (ag, bg)
                 };
                 ag.with_read(ai, len, |a| bg.with_read(bi, len, |b| operation(a, b)))
