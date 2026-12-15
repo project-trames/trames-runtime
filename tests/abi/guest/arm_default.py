@@ -42,12 +42,6 @@ ExecStart=/bin/dash -e /etc/accept
 StandardOutput=null
 StandardError=null
 ''',
-    'etc/accept': b'''for unit in sysinit.target basic.target multi-user.target graphical.target run-lock.mount tmp.mount dbus.service
-do
-    systemctl is-active --quiet "$unit"
-done
-echo active >/tmp/accepted
-''',
     'etc/os-release': b'ID=debian\nVERSION_ID=13\n',
     'etc/fstab': b'',
     'etc/passwd': (b'root:x:0:0:root:/root:/bin/sh\nmessagebus:x:100:100::/nonexistent:/bin/false\n'
@@ -58,7 +52,36 @@ echo active >/tmp/accepted
 }
 
 
-def userspace(roots):
+REQUIRED = ('sysinit.target', 'basic.target', 'multi-user.target', 'graphical.target',
+            'run-lock.mount', 'tmp.mount', 'dbus.service')
+TMPFILES = ('systemd-tmpfiles-setup-dev-early.service', 'systemd-tmpfiles-setup-dev.service',
+            'systemd-tmpfiles-setup.service')
+
+
+def configuration(private_run):
+    config = dict(CONFIG)
+    units = REQUIRED + (('run-private.service', *TMPFILES) if private_run else ())
+    config['etc/accept'] = b''.join(b'systemctl is-active --quiet ' + unit.encode() + b'\n'
+                                    for unit in units) + b'echo active >/tmp/accepted\n'
+    if not private_run:
+        return config
+    # Diagnostic control only. The normal boot retains the vendor propagation
+    # policy. Change it with a real mount command, never a special Guest flag.
+    config['etc/systemd/system/run-private.service'] = b'''[Unit]
+Description=Test private propagation on /run
+DefaultDependencies=no
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/mount -n --make-private /run
+'''
+    for unit in ('systemd-journald.service', *TMPFILES):
+        config[f'etc/systemd/system/{unit}.d/propagation.conf'] = (
+            b'[Unit]\nRequires=run-private.service\nAfter=run-private.service\n')
+    return config
+
+
+def userspace(roots, private_run=False):
     files = {}
     directory = (tarfile.DIRTYPE, '', 0o755)
 
@@ -88,7 +111,7 @@ def userspace(roots):
         files[name] = directory
     for name, target in LINKS.items():
         files[name] = (tarfile.SYMTYPE, target, 0o777)
-    for name, data in CONFIG.items():
+    for name, data in configuration(private_run).items():
         files[name] = (tarfile.REGTYPE, data, 0o644)
     for name in list(files):
         for parent in Path(name).parents:
@@ -107,13 +130,22 @@ def userspace(roots):
     return stream.getvalue()
 
 
-def check_default(output):
+def check_default(output, private_run=False):
     check_teardown(output)
     for failure in ('206/OOM_ADJUST', 'Failed to drain libmount events', 'Mount process finished, but there is no mount'):
         if failure in output:
             raise ValueError(failure)
     failed = set(re.findall(r'Job \d+ (\S+)/start finished, result=(?!done\b)', output))
     print('failed start jobs', sorted(failed), flush=True)
+    if private_run:
+        if '243/CREDENTIALS' in output:
+            raise ValueError('credential preparation failed despite private /run')
+        for unit in TMPFILES:
+            ordered(output, (r'Job \d+ run-private\.service/start finished, result=done',
+                             rf'Job \d+ {re.escape(unit)}/start finished, result=done'))
+        if not re.search(r'systemd-journald\.service: (Main process exited, .*status=228/SECCOMP'
+                         r'|Got notification message .*READY=1)', output):
+            raise ValueError('expected journald readiness or known seccomp failure')
     if failed - KNOWN_FAILURES:
         raise ValueError(failed - KNOWN_FAILURES)
     ordered(output, (r'tmp\.mount: Changed dead -> mounted',
@@ -140,12 +172,14 @@ def check_default(output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--private-run', action='store_true',
+                        help='compare credential setup under a private /run inside the Guest')
     parser.add_argument('runner', type=Path)
     parser.add_argument('root', type=Path)
     parser.add_argument('overlay', type=Path)
     parser.add_argument('images', nargs='+', type=Path)
     args = parser.parse_args()
-    archive = userspace((args.root, args.overlay))
+    archive = userspace((args.root, args.overlay), args.private_run)
     for image in args.images:
         ram = bundle(image, archive, ['/' + INIT, '--system', '--log-level=debug'], b'', ENVIRONMENT)
         verify = bundle(image, archive, ['/bin/dash', '-ec', 'read x </tmp/accepted; test "$x" = active'],
@@ -153,9 +187,10 @@ def main():
         for console in (True, False):
             with tempfile.TemporaryDirectory() as folder:
                 _, stats = launch(args.runner, Path(folder), ram, pid1=True, console=console,
-                                  poweroff=True, manager=True, shutdown=True, console_check=check_default)
+                                  poweroff=True, manager=True, shutdown=True,
+                                  console_check=lambda out: check_default(out, args.private_run))
                 launch(args.runner, Path(folder), verify)
-                print('default verified', image, console, *stats, flush=True)
+                print('private-run verified' if args.private_run else 'default verified', image, console, *stats, flush=True)
 
 
 if __name__ == '__main__':
