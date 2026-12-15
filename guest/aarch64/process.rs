@@ -185,6 +185,41 @@ pub fn ids() -> [u32; 4] {
     })
 }
 
+#[derive(Default, Clone)]
+pub(crate) struct Status {
+    pub name: Name,
+    pub uid: [u32; 4],
+    pub gid: [u32; 4],
+    pub groups: alloc::vec::Vec<u32>,
+    pub caps: [u64; 5],
+    pub nnp: bool,
+    pub mask: u64,
+    pub policy: u32,
+    pub nice: i32,
+}
+impl State {
+    pub(crate) fn status(&mut self) -> Status {
+        let c = self.ids.get_or_insert_with(Default::default);
+        Status {
+            name: self.name,
+            uid: [c.uid, c.euid, c.suid, c.fsuid],
+            gid: [c.gid, c.egid, c.sgid, c.fsgid],
+            groups: c.groups.clone(),
+            caps: [
+                c.caps.inheritable,
+                c.caps.permitted,
+                c.caps.effective,
+                c.caps.bounding,
+                c.caps.ambient,
+            ],
+            nnp: c.caps.no_new_privs.get(),
+            mask: self.mask,
+            policy: self.scheduling.policy(),
+            nice: self.scheduling.nice(),
+        }
+    }
+}
+
 pub fn initial_name(value: Name) {
     schedule::with_state(|task| task.name = value)
 }

@@ -18,8 +18,9 @@ const SHMEM: usize = SLOTS;
 pub(super) const FIXED: usize = 32;
 pub(super) const RAM_WIDTH: usize = 4096;
 // devpts has two fixed entries in addition to 4096 possible slaves.
-const WIDTH: usize = 4098;
-pub(super) const STORE_BASE: usize = MAX + (SLOTS + 1) * WIDTH;
+pub(super) const WIDTH: usize = 4098;
+pub(super) const BUILTIN: usize = MAX + (SLOTS + 1) * WIDTH;
+pub(super) const STORE_BASE: usize = BUILTIN + WIDTH;
 
 const fn entry(name: &'static [u8], mode: u32, data: &'static [u8]) -> Node<'static> {
     Node {
@@ -71,8 +72,9 @@ pub(super) const PROC: &[Node] = &[
     entry(b"/proc/meminfo", FILE|0o444,b""),
     entry(b"/proc/uptime", FILE|0o444,b""),
     entry(b"/proc/loadavg", FILE|0o444,b""),
-    dir(b"/proc/1"),
-    entry(b"/proc/1/cgroup",FILE|0o444,b""),
+    entry(b"/proc/self/comm", FILE | 0o444, b""),
+    entry(b"/proc/self/stat", FILE | 0o444, b""),
+    entry(b"/proc/self/status", FILE | 0o444, b""),
     dir(b"/proc/self"),
     dir(b"/proc/self/fd"),
     dir(b"/proc/self/fdinfo"),
@@ -131,7 +133,9 @@ impl Tree {
             _ => return Err(19),
         };
         let options = if matches!(kind, b"tmpfs" | b"devtmpfs") {
-            let memory = crate::arena::metadata_capacity() as u64;
+            // tmpfs quotas are logical limits against MemTotal. The
+            // allocator independently admits each actual resident page.
+            let memory = crate::memory::usage().0 as u64;
             let mut o = trames_kernel::files::tmpfs::Options::parse(
                 data,
                 memory,
@@ -187,7 +191,7 @@ fn base(slot: usize) -> usize {
     MAX + slot * WIDTH
 }
 fn slot(id: usize) -> Option<usize> {
-    (MAX..STORE_BASE).contains(&id).then(|| (id - MAX) / WIDTH)
+    (MAX..BUILTIN).contains(&id).then(|| (id - MAX) / WIDTH)
 }
 pub(super) fn index(id: usize) -> usize {
     (id - MAX) % WIDTH
@@ -286,6 +290,7 @@ impl Mount {
 #[derive(Default)]
 pub(super) struct Mounts {
     pub(super) builtin_proc: bool,
+    pub(super) processes: super::proc_tasks::Processes,
     pub(super) domains: cgroup::Domains,
     slots: Vec<Option<Mount>>,
     // A bind or cloned tree has its own flags and namespace edges. Its
@@ -486,6 +491,9 @@ impl Root {
                 if let Some(r) = self.ram(id) {
                     return Ok(r.parent(id));
                 }
+                if self.proc_numeric(id) {
+                    return self.proc_parent(id);
+                }
                 let path = parent(m.node(self, id).name);
                 let i = m
                     .tree
@@ -510,8 +518,8 @@ impl Root {
             } else if let Some(r) = self.ram(dir) {
                 parts.push(r.relative(dir, m.first)?);
             } else {
-                let prefix = m.tree.nodes[m.first].name;
-                parts.push(m.node(self, dir).name[prefix.len()..].to_vec());
+                let prefix = self.node(dir - index(dir) + m.first).name;
+                parts.push(self.node(dir).name[prefix.len()..].to_vec());
             }
             dir = m.covered.ok_or(2u32)?;
         }
@@ -534,11 +542,13 @@ impl Root {
         if self.3.edges.contains_key(&target) {
             return Err(16);
         }
-        Ok(if self.writable(target) || self.domain(target) {
-            self.pin(target)
-        } else {
-            None
-        })
+        Ok(
+            if self.writable(target) || self.domain(target) || self.proc_numeric(target) {
+                self.pin(target)
+            } else {
+                None
+            },
+        )
     }
     pub fn attach_tree(&mut self, target: usize, tree: Tree, flags: u64) -> Result<(), u32> {
         let guard = self.target_pin(target)?;
@@ -621,7 +631,7 @@ impl Root {
             })
         };
         let source_pin = source.and_then(|id| {
-            if self.domain(id) {
+            if self.domain(id) || self.proc_numeric(id) {
                 self.pin(id)
             } else {
                 self.ram(id).map(|r| r.pin(id))
@@ -841,7 +851,7 @@ impl Root {
         }
         Ok(i)
     }
-    pub fn remount(&mut self, id: usize, options: Options) -> Result<(), u32> {
+    pub fn remount(&mut self, id: usize, options: Options, data: &[u8]) -> Result<(), u32> {
         let i = self.attached(id)?;
         let m = self.3.slots[i].as_ref().unwrap();
         let readonly = options.flags & MS_RDONLY != 0;
@@ -850,8 +860,8 @@ impl Root {
         }
         // MS_REMOUNT changes the underlying tmpfs as well as this view.
         // MS_BIND limits the change (and writer check) to this attachment.
-        if options.flags & BIND == 0 && m.ram.is_some() {
-            self.reconfigure(id, &[], Some(readonly))?;
+        if options.flags & BIND == 0 && (m.ram.is_some() || !data.is_empty()) {
+            self.reconfigure(id, data, Some(readonly))?;
         }
         let m = self.3.slots[i].as_mut().unwrap();
         let times = if options.preserve_atime {

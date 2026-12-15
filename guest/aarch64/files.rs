@@ -33,7 +33,12 @@ pub(crate) fn select_bytes(count: u32) -> u64 {
 }
 
 pub fn check_fork() -> Result<(), u32> {
-    FILES.0.borrow().as_ref().unwrap().table.check_copy()
+    let owner = FILES.0.borrow();
+    let files = owner.as_ref().unwrap();
+    if !files.root.proc_room() {
+        return Err(11);
+    }
+    files.table.check_copy()
 }
 const CWD: u32 = (-100i32) as u32;
 type ResultCode = Result<u64, u32>;
@@ -219,8 +224,12 @@ pub fn mount(root: Root, terminal: Option<usize>, inputs: [usize; 2]) {
         mask: 0o022,
         table: descriptors::Tables::new(table),
     };
+    files.root.proc_birth(1);
     files.install_image(inputs);
     *FILES.0.borrow_mut() = Some(files);
+}
+pub fn proc_reap(pid: u32) {
+    FILES.0.borrow_mut().as_mut().unwrap().root.proc_reap(pid);
 }
 pub fn release() {
     FILES.0.borrow_mut().take();
@@ -251,6 +260,7 @@ pub fn group_admit(fd: Option<u32>) -> Result<usize, u32> {
 pub fn fork(id: usize, task: usize, tid: u32, group: usize) {
     let mut owner = FILES.0.borrow_mut();
     let files = owner.as_mut().unwrap();
+    files.root.proc_birth(tid);
     files.root.group_birth(group, task, tid, tid);
     files.table.inherit(task, false);
     files.inactive[id] = Some(Context {
@@ -413,6 +423,7 @@ impl Files {
             )))
         }
         let mounted_control = self.root.domain(id)
+            || self.root.proc_numeric(id) && self.root.mounted(id).is_some()
             || self.root.mounted(id).is_some() && self.root.sysctl(id).is_some();
         if self.root.ram(id).is_some() || mounted_control {
             open._mount = Some(self.root.mounted(id).unwrap().pin.clone());

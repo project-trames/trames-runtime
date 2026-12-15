@@ -240,7 +240,8 @@ def main():
                     exercise(client, address, password, disconnect)
 
             _, fields = launch(args.runner, ram, disk, visit,
-                               reconnect=args.reconnect, environment=dict(ENVIRONMENT, TRAMES_GUEST_SERVICE_TEST='browser'))
+                               reconnect=args.reconnect, environment=dict(
+                                   ENVIRONMENT, TRAMES_GUEST_SERVICE_TEST='reconnect' if args.reconnect else 'browser'))
             check_service(fields, args.reconnect)
             ram.write_bytes(bundle(image, data, [node, '--no-warnings', '-e', check], b'',
                                    dict(env, CHECK_SESSION='1')))

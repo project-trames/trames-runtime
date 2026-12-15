@@ -229,11 +229,13 @@ static bool launch_device(unsigned char *ram, uint64_t address) {
     if (listener >= 0 && address == ENDPOINT + 64) {
         uint32_t *used = (uint32_t *)(ram + 0x6000);
         if (*used != 4092) exit(2);
+        browser_ready(ram);
         capture_log(ram, *used);
         *used = 0;
         return true;
     }
     if (listener >= 0 && address == FORWARD_BELL) {
+        browser_ready(ram);
         notify_host();
         return true;
     }
@@ -589,7 +591,8 @@ int main(int argc, char **argv) {
     const char *service_test = getenv("TRAMES_GUEST_SERVICE_TEST");
     if (writable && !tty && service_test && !strcmp(service_test, "1")) watchdog = 30;
     // A browser starts extension, agent and terminal hosts in the same VM.
-    browser_control = listener >= 0 && service_test && !strcmp(service_test, "browser");
+    browser_reset = listener >= 0 && service_test && !strcmp(service_test, "reconnect");
+    browser_control = browser_reset || (listener >= 0 && service_test && !strcmp(service_test, "browser"));
     if (browser_control) watchdog = 90;
 #endif
     alarm(tty && isatty(STDIN_FILENO) && isatty(output) ? 300 : watchdog);

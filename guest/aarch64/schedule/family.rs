@@ -20,6 +20,8 @@ use trames_kernel::{
 };
 
 struct Child {
+    start: u64,
+    zombie: Option<alloc::boxed::Box<process::Status>>,
     pidfd: Option<Rc<files::pidfd::Target>>,
     session: u32,
     execed: bool,
@@ -57,6 +59,87 @@ pub(super) fn release() {
     family.threads.fill_with(|| None);
     family.children.fill_with(|| None);
     family.waiting.fill_with(|| None);
+}
+
+pub(crate) struct ProcessView {
+    pub parent: u32,
+    pub group: u32,
+    pub session: u32,
+    pub space: Option<usize>,
+    pub start: u64,
+    pub exit: i32,
+    pub threads: u32,
+    pub state: u8,
+    pub task: process::Status,
+}
+pub(crate) fn view(pid: u32) -> Result<ProcessView, u32> {
+    let family = FAMILY.0.borrow();
+    let (group, session) = family.ids(pid).ok_or(3u32)?;
+    let child = family
+        .children
+        .iter()
+        .flatten()
+        .find(|c| c.record.id == pid);
+    let parent = child.map_or(0, |c| c.parent);
+    let start = child.map_or(0, |c| c.start);
+    if let Some(c) = child.filter(|c| c.record.exited) {
+        return Ok(ProcessView {
+            parent,
+            group,
+            session,
+            start,
+            exit: c.record.event.unwrap_or(0),
+            space: None,
+            threads: 1,
+            state: b'Z',
+            task: c.zombie.as_deref().unwrap().clone(),
+        });
+    }
+    let (members, stopped) = groups::inspect(pid).ok_or(3u32)?;
+    // The run slot may be reused after an individual leader exit. In
+    // that case query a surviving member, never the new slot occupant.
+    let (slot, sleeping) = {
+        let queue = smp::lock(&QUEUE);
+        let mut slot = members.trailing_zeros() as usize;
+        let mut sleeping = false;
+        if let Some(run) = queue.as_ref() {
+            if let Some(i) = run
+                .queue
+                .state
+                .iter()
+                .position(|&(tid, state)| tid == pid && state != State::Empty)
+            {
+                slot = i
+            }
+            sleeping = run.queue.state[slot].1 == State::Sleeping;
+        }
+        (slot, sleeping)
+    };
+    let mut source = SLOTS[slot].0.borrow_mut();
+    let space = Some(
+        child
+            .and_then(|c| c.borrowed)
+            .map_or(source.bank, |(owner, _)| owner),
+    );
+    let task = source.state.as_mut().unwrap().status();
+    let state = if stopped {
+        b'T'
+    } else if sleeping {
+        b'S'
+    } else {
+        b'R'
+    };
+    Ok(ProcessView {
+        parent,
+        group,
+        session,
+        start,
+        exit: 0,
+        space,
+        threads: members.count_ones(),
+        state,
+        task,
+    })
 }
 
 pub fn parent() -> u64 {
@@ -140,6 +223,8 @@ pub fn create(
     let owner = Arc::new(Parentage::default());
     owner.set_parent_thread(parent.tid);
     *child = Some(Child {
+        start: crate::time::monotonic().as_millis() as u64 / 10,
+        zombie: None,
         pidfd: None,
         session,
         execed: false,
@@ -211,7 +296,10 @@ pub(super) fn exit(pid: u32, status: u64, failure: bool) {
                 send::interrupt(parent);
             }
             if child.record.reaped {
+                files::proc_reap(pid);
                 *item = None
+            } else {
+                child.zombie = Some(alloc::boxed::Box::new(with_state(process::State::status)));
             }
         } else if child.parent == pid {
             if let Some(owner) = &child.record.owner {
@@ -282,6 +370,7 @@ fn selected(parent: &Key, request: Wait) -> Option<Output> {
             );
             if child.record.reaped {
                 child.publish();
+                files::proc_reap(child.record.id);
                 *item = None;
                 count(3)
             }

@@ -124,3 +124,103 @@ pub fn proc_file(root: &mut Root, id: usize) -> Option<Vec<u8>> {
     };
     Some(text.into_bytes())
 }
+
+pub fn process_file(pid: u32, leaf: &[u8]) -> Result<Vec<u8>, u32> {
+    use core::fmt::Write;
+    let view = schedule::family::view(pid)?;
+    let task = view.task;
+    let name = task.name.split(|&c| c == 0).next().unwrap();
+    let mut out = Vec::new();
+    match leaf {
+        b"comm" => {
+            out.extend_from_slice(name);
+            out.push(b'\n')
+        }
+        b"stat" => {
+            out.extend_from_slice(format!("{pid} (").as_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(&[b')', b' ', view.state]);
+            // Linux fields 4..52. No register addresses are exposed.
+            // Per-task CPU times and fault counters are not yet collected.
+            let (bytes, rss) = view.space.map(memory::footprint).unwrap_or_default();
+            let mut fields = [0i64; 49];
+            fields[0] = view.parent.into();
+            fields[1] = view.group.into();
+            fields[2] = view.session.into();
+            fields[8 - 4] = -1;
+            fields[18 - 4] = (20 + task.nice).into();
+            fields[19 - 4] = task.nice.into();
+            fields[20 - 4] = view.threads.into();
+            fields[22 - 4] = view.start as i64;
+            fields[23 - 4] = bytes as i64;
+            fields[24 - 4] = rss as i64;
+            fields[38 - 4] = 17;
+            fields[41 - 4] = task.policy.into();
+            fields[52 - 4] = view.exit.into();
+            let mut tail = alloc::string::String::new();
+            for v in fields {
+                write!(tail, " {v}").unwrap()
+            }
+            out.extend_from_slice(tail.as_bytes());
+            out.push(b'\n');
+        }
+        b"status" => {
+            out.extend_from_slice(b"Name:\t");
+            for &b in name {
+                match b {
+                    b'\n' => out.extend_from_slice(b"\\n"),
+                    b'\\' => out.extend_from_slice(b"\\\\"),
+                    _ => out.push(b),
+                }
+            }
+            let state = match view.state {
+                b'T' => "T (stopped)",
+                b'Z' => "Z (zombie)",
+                b'S' => "S (sleeping)",
+                _ => "R (running)",
+            };
+            let mut text = format!(
+                "\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{}\nTracerPid:\t0\n",
+                view.parent
+            );
+            for (kind, [a, b, c, d]) in [("Uid", task.uid), ("Gid", task.gid)] {
+                writeln!(text, "{kind}:\t{a}\t{b}\t{c}\t{d}").unwrap()
+            }
+            text.push_str("Groups:\t");
+            for g in task.groups {
+                write!(text, "{g} ").unwrap()
+            }
+            writeln!(
+                text,
+                "\nNStgid:\t{pid}\nNSpid:\t{pid}\nNSpgid:\t{}\nNSsid:\t{}",
+                view.group, view.session
+            )
+            .unwrap();
+            if let Some(id) = view.space {
+                let (bytes, rss) = memory::footprint(id);
+                writeln!(text, "VmSize:\t{} kB\nVmRSS:\t{} kB", bytes / 1024, rss * 4).unwrap();
+            }
+            writeln!(
+                text,
+                "Threads:\t{}\nSigBlk:\t{:016x}",
+                view.threads, task.mask
+            )
+            .unwrap();
+            for (kind, bits) in ["Inh", "Prm", "Eff", "Bnd", "Amb"]
+                .into_iter()
+                .zip(task.caps)
+            {
+                writeln!(text, "Cap{kind}:\t{bits:016x}").unwrap()
+            }
+            writeln!(
+                text,
+                "NoNewPrivs:\t{}\nCpus_allowed:\t1\nCpus_allowed_list:\t0",
+                u8::from(task.nnp)
+            )
+            .unwrap();
+            out.extend_from_slice(text.as_bytes());
+        }
+        _ => return Err(2),
+    }
+    Ok(out)
+}

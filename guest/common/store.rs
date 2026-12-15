@@ -494,6 +494,9 @@ impl Root {
     // One pin per open description. dup, fork, parked calls and SCM_RIGHTS
     // all keep that description alive without a descriptor-table scan.
     pub fn pin(&self, index: usize) -> Option<Rc<()>> {
+        if self.proc_numeric(index) {
+            return Some(self.proc_pin(index));
+        }
         if self.domain(index) {
             return Some(self.3.domains.pin(index));
         }
@@ -539,6 +542,9 @@ impl Root {
         }
     }
     pub fn number(&self, index: usize) -> u64 {
+        if self.proc_numeric(index) {
+            return self.proc_number(index);
+        }
         if let Some(v) = self.1.as_ref() {
             if index >= v.base {
                 return v.number(index);

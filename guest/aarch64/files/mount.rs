@@ -74,16 +74,6 @@ impl Files {
             } else {
                 path(a[4], &mut buf)?
             };
-            let pts = if data.is_empty() {
-                None
-            } else if self.root.pts(target).is_some() {
-                Some(
-                    trames_kernel::files::terminal::devpts::DevptsOptions::parse(data)
-                        .map_err(|e| e.0)?,
-                )
-            } else {
-                return Err(95);
-            };
             if flags & MS_RDONLY != 0 {
                 if let Some(m) = self
                     .root
@@ -98,10 +88,7 @@ impl Files {
                     }
                 }
             }
-            self.root.remount(target, options)?;
-            if let Some(o) = pts {
-                self.root.pts_mut(target).unwrap().reconfigure(o);
-            }
+            self.root.remount(target, options, data)?;
         } else if flags & BIND != 0 {
             let id = self.lookup(CWD, a[0], true, false)?;
             if self.root.node(id).kind() != DIR {

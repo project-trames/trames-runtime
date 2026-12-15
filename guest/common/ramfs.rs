@@ -158,7 +158,7 @@ impl Ram {
     pub(super) fn reconfigure(&mut self, data: &[u8]) -> Result<(), u32> {
         let o = Options::parse(
             data,
-            crate::arena::metadata_capacity() as u64,
+            crate::memory::usage().0 as u64,
             self.bytes,
             self.limit,
             0,

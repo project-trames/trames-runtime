@@ -132,6 +132,9 @@ static int quota(void){
     check(!cap("/run") && fs[2]==2 && fs[3]==2 && fs[5]==3 && fs[6]==2);
     long fd=open("/run/a",fresh);
     check(fd>=0 && put(fd,buf,sizeof(buf))==8192 && put(fd,buf,1)==-28);
+    check(mount("/run",32|1,"size=4k")==-16);
+    check(mount("/run",32,"size=4k")==-22 && !cap("/run") && fs[2]==2 && !fs[3]);
+    check(!mount("/run",32|4096,"size=4k") && !cap("/run") && fs[2]==2);
     check(!link("/run/a","/run/b") && !mkdir("/run/dir") && mkdir("/run/q")==-28);
     check(!cap("/run") && !fs[3] && !fs[6]);
     check(!unlink("/run/b") && !unlink("/run/a") && !cap("/run") && !fs[3]);
@@ -144,6 +147,10 @@ static int quota(void){
 static int policy(void){
     check(mount("/run",0,"mode=888")==-22 && mount("/run",0,"size=1q")==-22);
     check(!mount("/run",8,"mode=01777,uid=31,gid=42,size=20%,nr_inodes=800k"));
+    word info[14];
+    check(!call(179,info,0,0) && info[4] && (unsigned)info[13]==1);
+    check(!cap("/run") && fs[2]==(info[4]/5+4095)/4096);
+    check(!mount("/run",32|8,"size=25%") && !cap("/run") && fs[2]==(info[4]/4+4095)/4096);
     long dir=open("/run",0);
     check(dir>=0 && !stat(dir,a) && (a[2]&07777)==01777 && (unsigned)a[3]==31 && (a[3]>>32)==42);
     long fd=open("/run/exec",fresh);

@@ -426,15 +426,6 @@ pub fn usage() -> (usize, usize) {
     (total, s.used)
 }
 
-/// Resident memory available to heap-backed files and metadata. Percentage
-/// limits use the same denominator throughout the life of a launch.
-#[cfg(all(target_arch = "aarch64", not(test)))]
-pub fn metadata_capacity() -> usize {
-    check_gate();
-    // SAFETY: the sole heap owner reads the immutable post-boot pool count.
-    CAPACITY * (unsafe { &*HEAP.state.get() }.pools.len() / STRIDE)
-}
-
 /// Remaining small-allocation budget on the boot CPU. The separate
 /// fixed-size 64 KiB pool cannot satisfy ordinary metadata allocations.
 #[cfg(all(target_arch = "aarch64", not(test)))]

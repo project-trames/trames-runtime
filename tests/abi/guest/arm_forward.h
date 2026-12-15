@@ -35,7 +35,28 @@ struct stream {
 };
 static struct stream streams[LANES];
 static unsigned long long retired_before_stop, disconnected;
-static bool browser_control;
+static bool browser_control, browser_reset;
+
+// The integrated terminal can become usable before the extension host
+// has started. Observe the application log only at existing exits of
+// the sole dynamic vCPU. The network thread never reads guest RAM here.
+static void browser_ready(const unsigned char *ram) {
+    static size_t inspected;
+    if (!browser_reset) return;
+    uint32_t used;
+    memcpy(&used, ram + 0x6000, sizeof(used));
+    if (used > 4092 || used >= sizeof(service_log) - captured) exit(2);
+    if (captured + used <= inspected) return;
+    // Preview the current partial page. capture_log still owns the
+    // committed length and will replace the preview on the next flush.
+    memcpy(service_log + captured, ram + 0x6004, used);
+    inspected = captured + used;
+    service_log[inspected] = 0;
+    if (!strstr((const char *)service_log, "[reconnection-grace-time] Extension host: read ")) return;
+    static const char signal[] = "EXTENSION\n";
+    if (write(STDOUT_FILENO, signal, sizeof(signal)-1) != sizeof(signal)-1) exit(2);
+    browser_reset = false;
+}
 
 static void nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL);

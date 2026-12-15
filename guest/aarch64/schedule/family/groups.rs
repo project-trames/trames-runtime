@@ -50,6 +50,14 @@ pub(crate) fn task_pid(slot: usize) -> u32 {
     pid(SLOTS[slot].0.borrow().bank)
 }
 
+pub(super) fn inspect(pid: u32) -> Option<(TaskMask, bool)> {
+    GROUPS
+        .iter()
+        .map(|g| g.0.get())
+        .find(|g| g.pid == pid && g.members != 0)
+        .map(|g| (g.members, g.stopped))
+}
+
 pub fn members() -> TaskMask {
     here().get().members
 }

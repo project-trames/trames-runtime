@@ -36,6 +36,11 @@ impl<const N: usize> Ranges<N> {
         &self.areas[..self.len]
     }
 
+    /// Sum disjoint mapping lengths, including inaccessible reservations.
+    pub fn mapped_bytes(&self) -> u64 {
+        self.live().iter().map(|a| a.end - a.start).sum()
+    }
+
     pub fn clear(&mut self) {
         self.len = 0;
     }
@@ -200,6 +205,7 @@ mod tests {
             ][next() % 4];
             map.replace(r, p).unwrap();
             dense[i..j].fill(p);
+            assert_eq!(map.mapped_bytes(), dense.iter().flatten().count() as u64);
             assert!(map
                 .live()
                 .windows(2)

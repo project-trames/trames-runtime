@@ -483,13 +483,12 @@ impl Root {
             parts(id).1 != 0
         } else {
             self.sysctl(id).is_some()
+                || self
+                    .proc_target(id, 0)
+                    .is_some_and(|(_, leaf)| !leaf.is_empty())
                 || matches!(
                     self.node(id).name,
-                    b"/proc/self/cgroup"
-                        | b"/proc/1/cgroup"
-                        | b"/proc/uptime"
-                        | b"/proc/loadavg"
-                        | b"/proc/meminfo"
+                    b"/proc/uptime" | b"/proc/loadavg" | b"/proc/meminfo"
                 )
         }
     }
@@ -540,11 +539,10 @@ impl Root {
         }
         let d = &self.3.domains;
         // An inherited /proc/self/cgroup fd still refers to the opener.
-        let pid = if self.node(id).name == b"/proc/1/cgroup" {
-            1
-        } else {
-            owner
-        };
+        let (pid, leaf) = self.proc_target(id, owner).ok_or(3u32)?;
+        if leaf != b"cgroup" {
+            return crate::system_info::process_file(pid, leaf);
+        }
         let g = d.tasks.iter().find(|t| t.pid == pid).ok_or(3u32)?.group;
         let mut out = b"0::".to_vec();
         if g == 0 {

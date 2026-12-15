@@ -62,6 +62,8 @@ impl Node<'_> {
 mod cgroup;
 #[path = "mounts.rs"]
 mod mounts;
+#[path = "proc_tasks.rs"]
+mod proc_tasks;
 #[path = "ramfs.rs"]
 mod ramfs;
 pub use mounts::Tree;
@@ -270,6 +272,9 @@ impl Root {
                 return v.node(slot);
             }
         }
+        if self.proc_numeric(id) {
+            return self.proc_node(id);
+        }
         if id >= MAX {
             return self.mounted(id).unwrap().node(self, id);
         }
@@ -286,6 +291,9 @@ impl Root {
             if dir >= v.base {
                 return Ok(v.parent(dir));
             }
+        }
+        if self.proc_numeric(dir) && !self.mount_root(dir) {
+            return self.proc_parent(dir);
         }
         if self.mounted(dir).is_some() {
             return self.view_parent(dir);
@@ -321,6 +329,9 @@ impl Root {
         self.lookup_child(dir, part).map(|id| self.3.cross(id))
     }
     fn lookup_child(&self, dir: usize, part: &[u8]) -> Result<usize, u32> {
+        if let Some(found) = self.proc_child(dir, part) {
+            return found;
+        }
         if let Some(m) = self.mounted(dir) {
             return m.child(self, dir, part);
         }
@@ -346,6 +357,13 @@ impl Root {
     }
     // Cookies index slots independently of the user buffer size.
     pub fn next(&self, dir: usize, pos: u64) -> Option<(usize, &[u8], u64)> {
+        if pos >= 2 && self.proc_numeric(dir) {
+            return self.proc_next(dir, pos);
+        }
+        self.fixed_next(dir, pos)
+            .or_else(|| self.proc_next(dir, pos))
+    }
+    fn fixed_next(&self, dir: usize, pos: u64) -> Option<(usize, &[u8], u64)> {
         let path = self.node(dir).name;
         if path.is_empty() {
             return None;

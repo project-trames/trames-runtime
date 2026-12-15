@@ -167,6 +167,9 @@ def launch(runner, ram, disk, test, service=True, *, environment=ENVIRONMENT, re
                                 stderr=subprocess.PIPE, env=environment)
     try:
         def disconnect():
+            if not select.select([proc.stdout], [], [], 15)[0] or proc.stdout.readline() != b'EXTENSION\n':
+                raise TimeoutError('extension host not ready before reset')
+            print('extension host ready before reset', flush=True)
             proc.stdin.write(b'D')
             proc.stdin.flush()
             if not select.select([proc.stdout], [], [], 15)[0] or proc.stdout.readline() != b'RESUMING\n':

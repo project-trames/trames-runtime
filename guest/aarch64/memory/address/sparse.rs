@@ -55,6 +55,12 @@ const _: () = assert!(
         && END <= 1 << 39
 );
 
+pub(super) fn footprint(id: usize) -> (u64, usize) {
+    // SAFETY: single dynamic CPU, outside a mapping operation.
+    let space = unsafe { &*state(id) };
+    (space.ranges.mapped_bytes(), space.count)
+}
+
 pub(super) fn contains(va: u64) -> bool {
     (START..END).contains(&va)
 }

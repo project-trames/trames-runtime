@@ -41,7 +41,7 @@ mod address;
 pub(crate) use address::STREAMS;
 mod demand;
 pub(crate) use address::{
-    archive_window, has_cold, has_shared_writer, usage, FileFrame, ADDRESS_BYTES,
+    archive_window, footprint, has_cold, has_shared_writer, usage, FileFrame, ADDRESS_BYTES,
 };
 pub(crate) fn cold_buffer(at: u64, len: usize, write: bool) -> Option<FileFrame> {
     let access = if write { Access::Write } else { Access::Read };

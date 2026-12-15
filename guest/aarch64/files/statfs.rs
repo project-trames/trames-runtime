@@ -17,7 +17,8 @@ impl Files {
         }
         if self.root.writable(id) || self.root.writable_dir(id) {
             VOLUME
-        } else if self.root.proc_sys_path(id).is_some()
+        } else if self.root.proc_numeric(id)
+            || self.root.proc_sys_path(id).is_some()
             || matches!(
                 self.root.node(id).name,
                 b"/proc"
@@ -28,8 +29,9 @@ impl Files {
                     | b"/proc/uptime"
                     | b"/proc/self"
                     | b"/proc/self/fd"
-                    | b"/proc/1"
-                    | b"/proc/1/cgroup"
+                    | b"/proc/self/stat"
+                    | b"/proc/self/status"
+                    | b"/proc/self/comm"
                     | b"/proc/self/cgroup"
                     | b"/proc/self/fdinfo"
             )

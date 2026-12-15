@@ -187,6 +187,23 @@ impl Map {
         self.pages[i] = next;
     }
 }
+// Charged once per mapping here, unlike sysinfo's physical frame count.
+// Count on explicit proc reads, not in the page fault or fork paths.
+pub(crate) fn footprint(id: usize) -> (u64, usize) {
+    let (mut bytes, mut resident) = sparse::footprint(id);
+    bytes += STACK_SIZE as u64;
+    resident += STACK_SIZE / PAGE_SIZE as usize;
+    // SAFETY: immutable snapshot in EL1, outside any map edit or switch.
+    let map = unsafe { &*metadata(id) };
+    for i in map.touched.indices() {
+        if map.mapped[i] {
+            bytes += PAGE_SIZE;
+            resident += usize::from(map.pages[i].resident && !map.pages[i].zero);
+        }
+    }
+    (bytes, resident)
+}
+
 pub(super) fn init_heap(heap: u64) {
     with_map(|m| {
         m.heap = heap;
