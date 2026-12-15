@@ -69,6 +69,24 @@ pub struct OpenHow {
     resolve: Resolve,
 }
 impl OpenHow {
+    /// Check the extensible ABI length before touching the user pointer.
+    pub fn size(size: u64) -> Result<usize, crate::Errno> {
+        match size {
+            0..=23 => Err(crate::Errno(22)),
+            24..=4096 => Ok(size as usize),
+            _ => Err(crate::Errno(7)),
+        }
+    }
+    pub fn decode(bytes: &[u8], normalize: impl FnOnce(u32) -> u32) -> Result<Self, crate::Errno> {
+        Self::size(bytes.len() as u64)?;
+        if bytes[24..].iter().any(|&v| v != 0) {
+            return Err(crate::Errno(7));
+        }
+        let word = |i: usize| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let raw = word(0);
+        let flags = raw & !u64::from(u32::MAX) | u64::from(normalize(raw as u32));
+        Self::strict(flags, word(8), word(16)).map_err(crate::Errno::open)
+    }
     /// open/openat discard unknown bits and mode outside creation.
     pub fn legacy(flags: u32, mode: u32) -> Result<Self, Error> {
         let flags = flags

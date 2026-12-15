@@ -25,16 +25,16 @@ def main():
             if result[4]:
                 raise ValueError(f'nonlocal {result}')
             print(image, *result, flush=True)
-            for extra in (['write'], ['pairs', 'cold', 'copy'], ['read', 'cold']):
-                ram = bundle(image, archive, ['/bin/probe', *extra], b'')
+            # Keep the same disk across boots. Reject any duplicate grant,
+            # including a second truncate after resuming the path operation.
+            for mode, expected in (('write', 9), ('pairs', 3), ('read', 3),
+                                   ('create', 9), ('open', 5)):
+                ram = bundle(image, archive, ['/bin/probe', mode], b'')
                 result = run(args.runner, folder / 'image', ram, b'', 0x4d350000,
                              (folder / 'disk', '1048576'), '--store')
-                # Two blocks plus creation/lookup. The write boot also has
-                # O_DSYNC, three allocations (one failed), truncate and datasync.
-                expected = 9 if extra[0] == 'write' else 3
                 if result[4] != expected or result[6:8] != (expected, expected):
                     raise ValueError(f'missing storage handoff {result}')
-                print(image, extra[0], *result, flush=True)
+                print(image, mode, *result, flush=True)
 
 
 if __name__ == '__main__':

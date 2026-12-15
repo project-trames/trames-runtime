@@ -203,6 +203,12 @@ static int aliases(void){
     check(x>=0 && !call(46,x,4096,0));
     long b=tree(a,"dir",1|CE);
     check(b>=0 && !attach(b,"b"));
+    word how[3]={0,0,1}; // NO_XDEV compares attachments, not device numbers.
+    check(four(437,cwd,"b/x",how,24)==-18);
+    check(four(437,b,"..",how,24)==-18);
+    int local=four(437,b,"x",how,24);
+    check(local>=0);
+    closefd(local);
     long y=open(b,"x",2);
     word first[16],second[16];
     check(y>=0 && !call(80,x,first,0) && !call(80,y,second,0));

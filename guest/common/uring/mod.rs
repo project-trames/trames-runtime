@@ -8,6 +8,7 @@ mod direct;
 mod execution;
 #[cfg(ring_probe)]
 mod fixture;
+mod paths;
 mod registration;
 pub(super) use execution::{Enter, Work};
 pub(super) use registration::{Registration, Tasks};

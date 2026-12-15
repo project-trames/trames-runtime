@@ -516,6 +516,34 @@ impl Files {
             cq(18, 118, 0, 0);
             cq(19, 119, -9, 0);
             assert!(self.ring_work.is_empty());
+            // The accepted IN_ROOT directory, name and open_how survive
+            // close, numeric reuse and mutation of both user buffers.
+            memory::store(meta, b"/usr\0").unwrap();
+            let Ok(Outcome::Ready(Ok(dir))) =
+                self.open(false, [CWD.into(), meta, O_PATH.into(), 0, 0, 0])
+            else {
+                panic!()
+            };
+            memory::store(meta, b"/bin/probe\0").unwrap();
+            memory::store(meta + 32, &[0; 24]).unwrap();
+            put(meta + 48, 16);
+            sq(20, 28, dir as u32, meta + 32, meta, 24, 0);
+            sq(21, 21, dir as u32, meta + 256, meta + 1, 0x7ff, 0);
+            let mut entered = begin(self, 2, 0);
+            self.close(dir as u32).unwrap();
+            assert_eq!(self.event(19, [0; 6]), Ok(dir));
+            memory::store(meta, &[0xff; 64]).unwrap();
+            assert!(matches!(entered.run(self), Progress::Ready(Ok(2))));
+            let opened = pages.load_word(pages.layout.cqes() + 16 * 20 + 8);
+            let Object::Node(id) = self.slot(opened).unwrap().open.object else {
+                panic!()
+            };
+            cq(20, 120, opened as i32, 0);
+            cq(21, 121, 0, 0);
+            assert_eq!(get(meta + 256 + 32), self.root.number(id));
+            self.close(opened).unwrap();
+            self.close(dir as u32).unwrap();
+            memory::store(meta + 256, &[0; 256]).unwrap();
             for n in [file, a, b, fd] {
                 self.close(n).unwrap();
             }

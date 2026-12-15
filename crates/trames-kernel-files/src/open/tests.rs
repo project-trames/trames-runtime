@@ -104,3 +104,22 @@ fn tmpfile_publication_is_consumed_only_on_success() {
     assert!(!tmpfile::may_link(0, 0));
     assert!(tmpfile::may_link(0, 2));
 }
+
+#[test]
+fn extensible_open_how_checks_tail_and_preserves_high_flags() {
+    use crate::Errno;
+    assert_eq!(OpenHow::size(23), Err(Errno(22)));
+    assert_eq!(OpenHow::size(u64::MAX), Err(Errno(7)));
+    let mut buf = [0u8; 4096];
+    buf[0] = 1;
+    assert_eq!(
+        OpenHow::decode(&buf, |low| low | O_CLOEXEC)
+            .unwrap()
+            .flags(),
+        O_CLOEXEC | 1
+    );
+    buf[4] = 1;
+    assert_eq!(OpenHow::decode(&buf, |_| 0), Err(Errno(22)));
+    buf[4095] = 1;
+    assert_eq!(OpenHow::decode(&buf, |_| 0), Err(Errno(7)));
+}

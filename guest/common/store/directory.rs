@@ -232,6 +232,12 @@ impl Root {
         }
         Err(v.need(LIST, dir, &cursor.after))
     }
+    // A cache-only lookup must never leave work for the next syscall.
+    pub(crate) fn discard_query(&self) {
+        if let Some(v) = &self.1 {
+            v.query.take();
+        }
+    }
     pub fn query_needed(&self) -> bool {
         self.1.as_ref().is_some_and(|v| v.query.borrow().is_some())
     }

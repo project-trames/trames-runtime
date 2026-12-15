@@ -321,6 +321,16 @@ impl Files {
                 };
                 return self.handoff(call, step);
             }
+            Call::Open(pending) => {
+                return match pending.run(self) {
+                    Outcome::Submit => {
+                        schedule::park_io(false);
+                        crate::store_notify();
+                        Outcome::Blocked
+                    }
+                    outcome => outcome,
+                }
+            }
             Call::Path(n, args) => {
                 // No user output or namespace change before a query.
                 // Resolve again against the now-active descriptor table.
@@ -449,7 +459,7 @@ impl Files {
     pub(super) fn defer_exec(&mut self, pending: Box<launch::Pending>, wait: bool) {
         self.park_transfer(Call::Exec(pending), wait);
     }
-    fn park_transfer(&mut self, call: Call, wait: bool) {
+    pub(super) fn park_transfer(&mut self, call: Call, wait: bool) {
         self.park(call, (!wait).then(|| Resume::Transfer(schedule::slot())));
     }
     fn park(&mut self, call: Call, resume: Option<Resume>) {
@@ -598,6 +608,7 @@ pub(super) enum Call {
         trap: Option<(u64, u64)>,
         ready: bool,
     },
+    Open(Box<opening::Retry>),
     Path(u32, [u64; 6]),
     Regular(Transfer),
     Copy(copy::Copy),

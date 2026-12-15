@@ -184,6 +184,7 @@ impl Files {
         if flags & O_CREAT != 0 && flags & 0x80 != 0 {
             return Err(17);
         }
-        self.open_node(n, id, flags, false)
+        let opened = self.open_node(id, flags, false)?;
+        self.finish_open(n, opened)
     }
 }

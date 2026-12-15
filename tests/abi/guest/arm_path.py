@@ -20,7 +20,7 @@ TREE = (
     'parent-move', 'detached', 'scoped', 'cycle', 'aliases', 'link-flags',
     'directory-errors', 'exchange-tree', 'enumerated', 'socket-alias',
     'prepare-tree', 'recover-tree', 'check-tree', 'cwd-fork', 'deep', 'empty-path',
-    'targeted', 'paged', 'hidden-alias', 'cold-symlink', 'cold-sendmmsg', 'cold-inode',
+    'targeted', 'paged', 'hidden-alias', 'cold-symlink', 'cold-sendmmsg', 'cold-inode', 'openat2',
 )
 
 
@@ -29,7 +29,7 @@ def check(args, archive, image=None):
     lib = root / LIB
     paths = ['pqr' if k == 'p' else k for k in 'abcdefghijklmnop']
     paths += list('ABCDEFGHIJ') + ['KLM', 'N', 'O', 'P']
-    paths += ['sQRSV', 'TU']
+    paths += ['sQRSV', 'TU', 'W']
     if image:
         paths += ['t', 'u', 'v']
     for group in paths:

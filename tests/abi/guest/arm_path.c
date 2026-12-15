@@ -551,6 +551,54 @@ static int cold_batch(void){
     check(receive(server,buf,1)==-11);
     return 0;
 }
+static int open_how(void){
+    word h[4]={0};
+    check(four(437,cwd,1,1,23)==-22 && four(437,cwd,1,1,4097)==-7);
+    check(four(437,cwd,".",1,24)==-14);
+    h[3]=1;
+    check(four(437,cwd,1,h,32)==-7);
+    h[3]=0;
+    h[0]=1UL<<32;
+    check(four(437,cwd,1,h,24)==-22);
+    h[0]=0;h[1]=0600;
+    check(four(437,cwd,".",h,24)==-22);
+    h[1]=0;h[2]=24;
+    check(four(437,cwd,".",h,24)==-22);
+    check(!mkdir("dir") && !mkdir("dir/sub"));
+    int d=open("dir",pathonly|0x4000);
+    check(d>=0);
+    h[0]=fresh;h[1]=0600;h[2]=32;
+    check(four(437,d,"item",h,24)==-11);
+    h[2]=8;
+    int f=four(437,d,"sub/../item",h,32);
+    check(f>=0 && !fstat(f,&x));
+    check(!symlink("/item","dir/absolute") && !symlink("item","dir/relative"));
+    check(!symlink("../dir/item","dir/escape"));
+    h[0]=h[1]=0;
+    check(four(437,d,"../dir/item",h,24)==-18);
+    check(four(437,d,"escape",h,24)==-18);
+    check(four(437,d,"absolute",h,24)==-18);
+    check(four(437,d,"/item",h,24)==-18);
+    h[2]=16;
+    int inside=four(437,d,"/../../absolute",h,24);
+    check(inside>=0 && !fstat(inside,&y) && x.ino==y.ino);
+    h[2]=4;
+    check(four(437,d,"relative",h,24)==-40);
+    h[0]=pathonly|nofollow;
+    int link=four(437,d,"relative",h,24);
+    check(link>=0 && !fstat(link,&y) && (y.mode&0xf000)==0xa000);
+    h[0]=0;h[2]=2;
+    int normal=four(437,d,"relative",h,24);
+    check(normal>=0 && !fstat(normal,&y) && x.ino==y.ino);
+    check(four(437,cwd,"/proc/self/exe",h,24)==-40);
+    h[2]=1;
+    check(four(437,cwd,"/proc",h,24)==-18);
+    h[2]=32;
+    check(four(437,d,"item",h,24)>=0);
+    h[0]=0x200;
+    check(four(437,d,"item",h,24)==-11);
+    return 0;
+}
 int main(int argc,char **argv){
     if(argc!=2 || call(49,"tmp",0,0))return 254;
     switch(argv[1][0]){
@@ -576,6 +624,7 @@ int main(int argc,char **argv){
         case 'T': check(!symlink("a","via")); return 0;
         case 'U': return cold_batch();
         case 'V': return identity();
+        case 'W': return open_how();
         case 'Q': return targeted();
         case 'R': return paged();
         case 'S': return hidden_alias();

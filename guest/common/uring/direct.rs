@@ -21,6 +21,18 @@ impl Files {
     }
 }
 impl Ring {
+    pub(super) fn install(&self, dest: u32, slot: Slot) -> ResultCode {
+        self.transact(|table| table.create(dest, slot.open))
+            .map(|n| n as u64)
+            .map_err(|e| e.0)
+    }
+    pub(super) fn publish_open(&self, files: &mut Files, dest: u32, slot: Slot) -> ResultCode {
+        if dest == 0 {
+            files.install_slot(slot)
+        } else {
+            self.install(dest, slot)
+        }
+    }
     fn transact<R>(
         &self,
         f: impl FnOnce(&mut common::Files<'_, Rc<Description>>) -> Result<R, Errno>,
@@ -131,15 +143,7 @@ pub(super) fn issue(
         }),
         45 => files
             .socket_slot(fd, s.offset() as u32 | s.op_flags(), s.length())
-            .and_then(|slot| {
-                if dest == 0 {
-                    files.install_slot(slot)
-                } else {
-                    ring.transact(|table| table.create(dest, slot.open))
-                        .map(|n| n as u64)
-                        .map_err(|e| e.0)
-                }
-            }),
+            .and_then(|slot| ring.publish_open(files, dest, slot)),
         62 if dest == 0 => {
             let op = op.get_or_insert_with(Default::default);
             if op.ordinary.is_none() {

@@ -43,6 +43,7 @@ struct Issued {
     timer: TimerInput,
     direct: Option<Box<direct::Operation>>,
     deferred: bool,
+    path: Option<Box<paths::Path>>,
     bytes: Option<Box<bytes::Bytes>>,
     control_reply: Option<ResultCode>,
 }
@@ -85,6 +86,7 @@ impl Issued {
             timer: TimerInput::default(),
             direct: None,
             deferred: false,
+            path: None,
             bytes: None,
             control_reply: None,
         };
@@ -95,6 +97,7 @@ impl Issued {
         // The user entry remains closed until all file and socket issuers
         // have been attached. Only accept operations with an issuer.
         if !sqe.byte_io()
+            && !sqe.path_op()
             && !sqe.descriptor_op()
             && sqe.file_control().is_none()
             && !matches!(sqe.opcode(), 0 | 6 | 7 | 11 | 12 | 14 | 15 | 31 | 32)
@@ -133,6 +136,9 @@ impl Issued {
         } else if fixed {
             this.error = Some(Errno(22));
         }
+        if this.error.is_none() && this.meta.sqe.path_op() {
+            this.path = Some(Box::new(paths::Path::new(files, &this.meta.sqe)));
+        }
         if this.error.is_none() && this.meta.sqe.byte_io() {
             match bytes::Bytes::new(&this.meta.sqe, state) {
                 Ok(io) => this.bytes = Some(Box::new(io)),
@@ -153,7 +159,9 @@ impl Issued {
             }
             memory::read(at, b).map_err(|e| Errno(e).into())
         };
-        let result = if let Some(io) = &mut self.bytes {
+        let result = if let Some(path) = &mut self.path {
+            path.import(&self.meta.sqe, &mut copy)
+        } else if let Some(io) = &mut self.bytes {
             io.import(&self.meta.sqe, &mut copy)
                 .map(|n| self.meta.requested = n)
         } else {
@@ -287,21 +295,25 @@ impl Ring {
                 state.requests.pending.push_front(r);
                 continue;
             }
-            let (result, flags) = if r.sqe.descriptor_op() {
-                let step = direct::issue(
-                    self,
-                    files,
-                    &r.meta.sqe,
-                    r.file.as_ref(),
-                    &mut r.direct,
-                    r.control_reply.take(),
-                );
+            let (result, flags) = if r.sqe.descriptor_op() || r.path.is_some() {
+                let step = if let Some(path) = &mut r.path {
+                    path.issue(files, self, &r.meta.sqe, r.control_reply.take())
+                } else {
+                    direct::issue(
+                        self,
+                        files,
+                        &r.meta.sqe,
+                        r.file.as_ref(),
+                        &mut r.direct,
+                        r.control_reply.take(),
+                    )
+                };
                 let transfer::Step::Ready(value) = step else {
                     let id = r.sequence;
                     *active = Some(r);
                     return Some((id, step));
                 };
-                if value == Err(11) {
+                if value == Err(11) && r.path.as_deref().and_then(paths::Path::fifo).is_none() {
                     r.error = Some(Errno(11));
                 }
                 (value.map(|n| (n as i32, true)).map_err(Errno), 0)
@@ -426,6 +438,9 @@ impl Files {
             };
             enter.clear(self, slot);
             if let (Some(mut r), Object::Ring(ring)) = (enter.active.take(), &enter.open.object) {
+                if let Some(path) = r.path.as_mut() {
+                    path.cancel(self, slot);
+                }
                 if let Some(op) = r.direct.as_mut() {
                     op.cancel(ring, self, slot);
                 }
@@ -463,6 +478,18 @@ impl Files {
     }
 }
 impl Enter {
+    pub(in crate::files) fn opening(&self) -> bool {
+        self.active.as_ref().is_some_and(|r| r.path.is_some())
+    }
+    pub(in crate::files) fn opening_resize(&mut self) {
+        self.active
+            .as_mut()
+            .unwrap()
+            .path
+            .as_mut()
+            .unwrap()
+            .truncated = true;
+    }
     pub(in crate::files) fn shares(&self, open: &Open) -> bool {
         self.active
             .as_ref()
@@ -555,7 +582,11 @@ impl Enter {
             if let Some(at) = r.deadline {
                 deadline = Some(deadline.map_or(at, |old| old.min(at)));
             }
-            if let Some(open) = &r.file {
+            if let Some(open) = r
+                .file
+                .as_deref()
+                .or_else(|| r.path.as_deref().and_then(paths::Path::fifo))
+            {
                 self.sources.events(files, open, r.events(), memory::eof());
             }
         }

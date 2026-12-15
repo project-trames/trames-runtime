@@ -196,6 +196,12 @@ pub(super) struct Opening {
     epoch: u64,
 }
 impl Opening {
+    pub(super) fn new(ticket: Reservation<1>, slot: Slot, epoch: u64) -> Self {
+        Self {
+            pending: Some((ticket, slot)),
+            epoch,
+        }
+    }
     pub(super) fn progress(&mut self, files: &mut Files, waiter: usize) -> wait::Progress {
         let (_, slot) = self.pending.as_ref().unwrap();
         let end = slot.open.fifo().unwrap();
@@ -220,7 +226,11 @@ impl Opening {
 }
 
 impl Files {
-    pub(super) fn open_fifo(&mut self, id: usize, flags: u32) -> Result<Opened, u32> {
+    pub(super) fn fifo_ready(slot: &Slot, epoch: u64) -> bool {
+        let end = slot.open.fifo().unwrap();
+        end.pipe.borrow().data.open_ready(end.reader, epoch)
+    }
+    pub(super) fn open_fifo(&mut self, id: usize, flags: u32) -> Result<opening::Prepared, u32> {
         let key = (self.device(id), self.root.number(id));
         // Poll registrations can outlive the last open file. In that
         // case a fresh group must not inherit its capacity or epochs.
@@ -236,20 +246,13 @@ impl Files {
             self.fifos.insert(key, Rc::downgrade(&p));
             p
         };
-        let ticket = self.table.reserve::<1>(process::nofile())?;
         let admission = {
             let mut p = pipe.borrow_mut();
             let user = self.pipe_users.get(process::ids()[0]);
-            let a = match p
+            let a = p
                 .data
                 .open_fifo(flags, user, Privileges::from_caps(process::has_cap))
-            {
-                Ok(a) => a,
-                Err(e) => {
-                    self.table.cancel(ticket);
-                    return Err(e.0);
-                }
-            };
+                .map_err(|e| e.0)?;
             // Wake after incrementing epochs. A short-lived peer still
             // completes an opener even if it closes before rescheduling.
             schedule::wake_files(p.opening.iter().chain(p.poll.iter()));
@@ -266,19 +269,13 @@ impl Files {
             inode: key.1,
         })));
         if let Some(epoch) = admission.waiting {
-            return Ok(Opened::Wait(Opening {
-                pending: Some((ticket, slot)),
-                epoch,
-            }));
+            return Ok(opening::Prepared::Fifo(slot, epoch));
         }
         if flags & O_DIRECT != 0 {
-            self.table.cancel(ticket);
             return Err(22);
         }
-        let [n] = ticket.numbers();
         self.hub.open(&self.root, &mut slot);
-        self.table.publish(ticket, [slot]);
-        Ok(Opened::Fd(n))
+        Ok(opening::Prepared::Ready(slot))
     }
 
     pub(super) fn make_pipe(&mut self, flags: u32) -> Result<[Slot; 2], u32> {

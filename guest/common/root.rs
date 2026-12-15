@@ -458,19 +458,64 @@ impl Root {
         path: &[u8],
         follow: bool,
         search: impl Fn(Inode) -> Result<u32, u32>,
+        missing: Option<&mut Option<(usize, Vec<u8>)>>,
+        descriptor: impl Fn(&[u8]) -> Result<usize, u32>,
+    ) -> Result<usize, u32> {
+        self.walk_policy(
+            start,
+            path,
+            (follow, Resolve::new(0).unwrap()),
+            search,
+            missing,
+            descriptor,
+        )
+    }
+
+    pub(crate) fn walk_policy(
+        &self,
+        start: usize,
+        path: &[u8],
+        (follow, policy): (bool, Resolve),
+        search: impl Fn(Inode) -> Result<u32, u32>,
         mut missing: Option<&mut Option<(usize, Vec<u8>)>>,
         descriptor: impl Fn(&[u8]) -> Result<usize, u32>,
     ) -> Result<usize, u32> {
-        validate_path(path).map_err(|_| if path.is_empty() { 2u32 } else { 36 })?;
-        let mut current = if path[0] == b'/' {
+        use trames_kernel::files::Errno;
+        let error = |e| Errno::open(e).0;
+        validate_path(path).map_err(error)?;
+        let root = if policy.in_root() {
+            start
+        } else {
             self.absolute_root()
+        };
+        let mut current = if path[0] == b'/' {
+            policy.leave_base().map_err(error)?;
+            root
         } else {
             start
+        };
+        let crossing = |from, to| {
+            if policy.no_xdev() && from != to {
+                let identity = |id| {
+                    self.mounted(id)
+                        .map(|m| Ok(m.serial))
+                        .unwrap_or_else(|| Err(self.device(id)))
+                };
+                if identity(from) != identity(to) {
+                    return Err(18u32);
+                }
+            }
+            Ok(to)
+        };
+        let magic = |from, to| {
+            if let Some(e) = policy.magic_error() {
+                return Err(error(e));
+            }
+            crossing(from, to)
         };
         let mut pending = [0u8; MAX_PATH];
         let mut pos = MAX_PATH - path.len();
         pending[pos..].copy_from_slice(path);
-        let policy = Resolve::new(0).unwrap();
         let mut links = 0;
         while pos < MAX_PATH {
             let dir = self.node(current);
@@ -489,8 +534,10 @@ impl Root {
             match part {
                 b"" | b"." => continue,
                 b".." => {
-                    if current != self.absolute_root() {
-                        current = self.parent_id(current)?;
+                    if policy.scoped() && current == start {
+                        policy.leave_base().map_err(error)?;
+                    } else if current != root {
+                        current = crossing(current, self.parent_id(current)?)?;
                     }
                     continue;
                 }
@@ -508,10 +555,18 @@ impl Root {
                     return Err(40);
                 }
                 links += 1;
-                current = descriptor(part)?;
+                if policy.cached() {
+                    return Err(11);
+                }
+                current = magic(current, descriptor(part)?)?;
                 continue;
             }
-            let next = match self.child(current, part) {
+            let child = self.child(current, part);
+            if policy.cached() && self.query_needed() {
+                self.discard_query();
+                return Err(11);
+            }
+            let next = match child {
                 Err(2) if pos == MAX_PATH => {
                     if let Some(slot) = missing.take() {
                         *slot = Some((current, part.to_vec()))
@@ -520,6 +575,7 @@ impl Root {
                 }
                 result => result?,
             };
+            crossing(current, next)?;
             let node = self.node(next);
             if node.kind() == LINK && (pos < MAX_PATH || follow) {
                 if self
@@ -540,10 +596,16 @@ impl Root {
                 policy.check_link(links, false).map_err(|_| 40u32)?;
                 links += 1;
                 if let Some(target) = self.exe_target(next, None) {
-                    current = target?;
+                    if policy.cached() {
+                        return Err(11);
+                    }
+                    current = magic(next, target?)?;
                     continue;
                 }
                 let target = self.link_data(next);
+                if target.is_empty() {
+                    return Err(2);
+                }
                 if target.len() >= pos {
                     return Err(36);
                 }
@@ -551,7 +613,8 @@ impl Root {
                 pos -= target.len();
                 pending[pos..end].copy_from_slice(target);
                 if target[0] == b'/' {
-                    current = self.absolute_root()
+                    policy.leave_base().map_err(error)?;
+                    current = crossing(next, root)?;
                 }
             } else {
                 current = next

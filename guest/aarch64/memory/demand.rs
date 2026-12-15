@@ -209,6 +209,10 @@ impl Probe {
                 }
             }
             39 | 43 | 45 | 49 | 51 | 430 => self.string(a)?,
+            437 if (24..=4096).contains(&d) => {
+                self.input(c, d)?;
+                self.string(b)?;
+            }
             428 | 433 => self.string(b)?,
             429 => {
                 self.string(b)?;

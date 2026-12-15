@@ -211,12 +211,25 @@ impl Files {
         follow: bool,
         search: impl Fn(Inode) -> Result<u32, u32>,
     ) -> Result<Leaf, u32> {
+        self.leaf_policy(base, path, follow, search, open::Resolve::new(0).unwrap())
+    }
+    pub(super) fn leaf_policy(
+        &self,
+        base: usize,
+        path: &[u8],
+        follow: bool,
+        search: impl Fn(Inode) -> Result<u32, u32>,
+        policy: open::Resolve,
+    ) -> Result<Leaf, u32> {
         let mut missing = None;
-        match self
-            .root
-            .walk(base, path, follow, search, Some(&mut missing), |name| {
-                self.descriptor_node(name)
-            }) {
+        match self.root.walk_policy(
+            base,
+            path,
+            (follow, policy),
+            search,
+            Some(&mut missing),
+            |name| self.descriptor_node(name),
+        ) {
             Ok(id) => Ok(Leaf::Node(id)),
             Err(2) if missing.is_some() => {
                 let (dir, part) = missing.unwrap();

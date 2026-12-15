@@ -542,27 +542,17 @@ pub(crate) fn import_request(
     if request.meta.error.is_some() {
         return Some(request);
     }
-    if matches!(s.opcode(), 18 | 28) {
-        let how = if s.opcode() == 18 {
-            trames_vfs::OpenHow::legacy(open_flags(s.op_flags()), s.length()).map_err(Errno::open)
-        } else {
-            Linux::decode_open_how_with(memory, s.offset(), s.length() as u64, open_flags)
-        };
-        match how {
-            Ok(how) if s.file_index() != 0 && how.flags() & trames_vfs::O_CLOEXEC != 0 => {
-                request.meta.error = Some(Errno(22));
-                return Some(request);
-            }
-            Ok(how) => request.how = Some(how),
+    if s.path_op() {
+        match s.path_how(open_flags, |at, size| {
+            Linux::decode_open_how_with(memory, at, size, open_flags)
+        }) {
+            Ok(how) => request.how = how,
             Err(e) => {
                 request.meta.error = Some(e);
                 return Some(request);
             }
         }
-    }
-    let path_op = matches!(s.opcode(), 18 | 21 | 28);
-    if path_op {
-        let path = if s.opcode() == 21 && s.address() == 0 && s.op_flags() & 0x1000 != 0 {
+        let path = if s.empty_stat_path() {
             Ok(Vec::new())
         } else {
             Linux::path(memory, s.address())
@@ -575,16 +565,14 @@ pub(crate) fn import_request(
             }
         }
     }
-    let absolute = request.path.as_ref().is_some_and(|p| p.starts_with(b"/"));
     let takes_file = s.takes_file();
-    // An absolute IN_ROOT name still depends on the submitted directory.
-    // Retain it before a worker can close and reuse the numeric descriptor.
     let needs_base = request
-        .how
-        .map_or(!absolute, |how| how.resolve().needs_base(absolute));
+        .path
+        .as_ref()
+        .is_some_and(|p| s.path_base(request.how, p));
     if s.defer_fixed(state.defer_file()) {
         request.deferred_file = true;
-    } else if takes_file || path_op && s.fd() != -100 && needs_base {
+    } else if takes_file || needs_base {
         let file = if s.flags() & 1 != 0 || s.opcode() == 14 && s.op_flags() & 8 != 0 {
             state
                 .fixed_file(s.fd() as usize, &mut request.meta.file_tag)

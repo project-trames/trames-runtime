@@ -181,25 +181,11 @@ impl Linux {
         size: u64,
         normalize_flags: impl FnOnce(u32) -> u32,
     ) -> Result<OpenHow> {
-        if size < 24 {
-            return Err(Errno(22));
-        }
-        if size > 4096 {
-            return Err(Errno(7));
-        }
-        Self::check(memory, address, size as usize, Access::Read)?;
-        let flags = memory.read_u64(address).map_err(|_| Errno(14))?;
-        let mode = memory.read_u64(address + 8).map_err(|_| Errno(14))?;
-        let resolve = memory.read_u64(address + 16).map_err(|_| Errno(14))?;
-        let mut tail = vec![0; (size - 24) as usize];
-        memory
-            .read(address + 24, &mut tail)
-            .map_err(|_| Errno(14))?;
-        if tail.iter().any(|b| *b != 0) {
-            return Err(Errno(7));
-        }
-        let flags = (flags & !u64::from(u32::MAX)) | u64::from(normalize_flags(flags as u32));
-        OpenHow::strict(flags, mode, resolve).map_err(Errno::open)
+        let size = OpenHow::size(size)?;
+        Self::check(memory, address, size, Access::Read)?;
+        let mut bytes = vec![0; size];
+        memory.read(address, &mut bytes).map_err(|_| Errno(14))?;
+        OpenHow::decode(&bytes, normalize_flags)
     }
 
     pub(super) fn file_syscall(

@@ -230,10 +230,82 @@ static int cold_pairs(void){
     closefd(d.fd);closefd(file);
     return 0;
 }
+// Cold path operands and statx output span distinct backing blocks.
+// A duplicate creation returns EEXIST and a replayed truncate adds a grant.
+static int paths(int writing){
+    struct direct_ring d={.p.flags=NO_ARRAY};
+    d.fd=call(425,8,&d.p,0);
+    check(d.fd>=0);
+    d.r=map(0,4096,1,d.fd,0);
+    d.s=map(0,4096,1,d.fd,0x10000000);
+    check(d.r>0 && d.s>0);
+    int dir=call(56,-100,"/tmp",0x204000);
+    check(dir>=0);
+    struct registration reg={.n=4,.flags=1};
+    check(!four(427,d.fd,13,&reg,32));
+    word h[3]={0xc2,0600,8};
+    if(writing){
+        int f=issue(&d,(struct dsqe){.op=28,.fd=dir,.addr=(word)"args",.off=(word)h,.len=24});
+        check(f>=0);
+        static unsigned char spec[16384];
+        h[0]=0;h[1]=0;
+        for(unsigned i=0;i<24;i++)spec[4090+i]=((unsigned char*)h)[i];
+        for(unsigned i=0;i<6;i++)spec[8190+i]="entry"[i];
+        check(call(64,f,spec,sizeof spec)==sizeof spec);
+        closefd(f);
+        check(!issue(&d,(struct dsqe){.op=18,.fd=dir,.addr=(word)"entry",.flags=0xc2,.len=0600,.index=1}));
+        check(issue(&d,(struct dsqe){.op=23|256,.fd=0,.addr=(word)"data",.len=4})==4);
+        check(!four(33,dir,"fifo",0010666,0));
+        // A blocking reader must leave room for the next independent SQE.
+        long ring=d.r;
+        unsigned i=get(d.p.s.tail);
+        struct dsqe *sq=(struct dsqe*)d.s;
+        sq[i&7]=(struct dsqe){.op=18,.fd=dir,.addr=(word)"fifo",.index=2,.user=11};
+        sq[(i+1)&7]=(struct dsqe){.op=18,.fd=dir,.addr=(word)"fifo",.flags=NB|1,.user=12};
+        set(d.p.s.tail,i+2);
+        check(six(426,d.fd,2,2,1,0,0)==2 && get(d.p.c.tail)==i+2);
+        unsigned *w=ptr(d.p.c.dropped_or_cqes+16*(i&15));
+        unsigned *r=ptr(d.p.c.dropped_or_cqes+16*((i+1)&15));
+        check(w[0]==12 && (int)w[2]>=0 && r[0]==11 && !r[2]);
+        int writer=w[2];
+        set(d.p.c.head,i+2);
+        check(call(64,writer,"z",1)==1);
+        char out;
+        check(issue(&d,(struct dsqe){.op=22|256,.fd=1,.addr=(word)&out,.len=1})==1 && out=='z');
+        closefd(writer);
+    }else{
+        h[0]=h[1]=0;h[2]=32;
+        check(four(437,dir,"entry",h,24)==-11);
+        int f=call(56,dir,"args",0);
+        check(f>=0);
+        long area=map(0,16384,2,f,0);
+        check(area>0);
+        check(!issue(&d,(struct dsqe){.op=28,.fd=dir,.addr=area+8190,.off=area+4090,.len=24,.index=1}));
+        word *sx=(word*)(area+12288-128);
+        check(!issue(&d,(struct dsqe){.op=21,.fd=dir,.addr=(word)"entry",.off=(word)sx,.len=0x7ff}));
+        check(sx[5]==4);
+        check(!issue(&d,(struct dsqe){.op=18,.fd=dir,.addr=(word)"entry",.flags=0x202,.index=1}));
+        check(!issue(&d,(struct dsqe){.op=21,.fd=dir,.addr=(word)"entry",.off=(word)sx,.len=0x7ff}));
+        check(!sx[5]);
+        check(!unmap(area,16384));
+        closefd(f);
+    }
+    check(!four(427,d.fd,3,0,0));
+    check(!unmap(d.r,4096) && !unmap(d.s,4096));
+    closefd(dir);closefd(d.fd);
+    return 0;
+}
 int main(int argc,char **argv){
-    (void)argv;
-    if(argc==4)return cold_pairs();
-    if(argc>1)return storage(argc==2);
+    if(argc>1){
+        switch(argv[1][0]){
+            case 'w': return storage(1);
+            case 'r': return storage(0);
+            case 'p': return cold_pairs();
+            case 'c': return paths(1);
+            case 'o': return paths(0);
+            default: return 253;
+        }
+    }
     int rc=pipe_wait();
     if(rc)return rc<0?0:rc;
     rc=direct_files(0);

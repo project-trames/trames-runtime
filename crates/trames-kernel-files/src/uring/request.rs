@@ -291,6 +291,32 @@ impl UringSqe {
             n => Ok(Some(n)),
         }
     }
+    pub fn path_op(&self) -> bool {
+        matches!(self.opcode(), 18 | 21 | 28)
+    }
+    pub fn empty_stat_path(&self) -> bool {
+        self.opcode() == 21 && self.address() == 0 && self.op_flags() & 0x1000 != 0
+    }
+    pub fn path_how<E: From<Errno>>(
+        &self,
+        normalize: impl FnOnce(u32) -> u32,
+        extended: impl FnOnce(u64, u64) -> core::result::Result<crate::open::OpenHow, E>,
+    ) -> core::result::Result<Option<crate::open::OpenHow>, E> {
+        let how = match self.opcode() {
+            18 => crate::open::OpenHow::legacy(normalize(self.op_flags()), self.length())
+                .map_err(Errno::open)?,
+            28 => extended(self.offset(), self.length().into())?,
+            _ => return Ok(None),
+        };
+        if self.file_index() != 0 && how.flags() & crate::open::O_CLOEXEC != 0 {
+            return Err(Errno(22).into());
+        }
+        Ok(Some(how))
+    }
+    pub fn path_base(&self, how: Option<crate::open::OpenHow>, name: &[u8]) -> bool {
+        let absolute = name.first() == Some(&b'/');
+        self.fd() != -100 && how.map_or(!absolute, |h| h.resolve().needs_base(absolute))
+    }
     pub fn takes_file(&self) -> bool {
         matches!(
             self.opcode(),

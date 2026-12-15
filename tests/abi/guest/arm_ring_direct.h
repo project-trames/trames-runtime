@@ -19,7 +19,7 @@ static int issue(struct direct_ring *d,struct dsqe item){
 #define submit(...) issue(&d,(struct dsqe){__VA_ARGS__})
 #define exportfd(n,flags_) submit(.op=54|256,.fd=n,.flags=flags_)
 #define release(n) submit(.op=19,.index=(n)+1)
-static int direct_files(int producers){
+static int direct_files(int network){
     struct direct_ring d={.p.flags=NO_ARRAY};
     long fd=call(425,8,&d.p,0);
     check(fd>=0);
@@ -43,7 +43,7 @@ static int direct_files(int producers){
     check(submit(.op=19,.fd=1,.index=1)==-22);
     check(submit(.op=54,.fd=0)==-9);
     check(exportfd(1,0)==-9);
-    if(producers)check(submit(.op=18,.fd=-100,.addr=(word)"/",.flags=CE,.index=2)==-22);
+    check(submit(.op=18,.fd=-100,.addr=(word)"/",.flags=CE,.index=2)==-22);
     check(submit(.op=45,.fd=1,.off=1|CE,.index=1)==-22);
     int e=call(19,5,0,0);
     check(e>=0);
@@ -114,14 +114,13 @@ static int direct_files(int producers){
     check(!submit(.op=62,.addr=(word)pair,.index=1));
     check(!release(0) && !release(1));
     check(!four(427,fd,25,range,0));
-    if(producers)check(submit(.op=18,.fd=-100,.addr=(word)"/",.index=~0u)==2);
-    else check(submit(.op=45,.fd=1,.off=1,.index=~0u)==2);
+    check(submit(.op=18,.fd=-100,.addr=(word)"/",.index=~0u)==2);
     check(submit(.op=45,.fd=1,.off=1,.index=~0u)==3);
     check(exportfd(2,0)==-24);
     word how[3]={0};
-    if(producers)check(!submit(.op=28,.fd=-100,.addr=(word)"/",.off=(word)how,.len=24,.index=8));
+    check(!submit(.op=28,.fd=-100,.addr=(word)"/",.off=(word)how,.len=24,.index=8));
     check(!four(261,0,7,old,0));
-    if(producers)check(!release(7));
+    check(!release(7));
     check(!release(2) && !release(3));
     check(submit(.op=62,.addr=(word)pair,.index=8)==-22);
     check(release(7)==-9);
@@ -146,7 +145,28 @@ static int direct_files(int producers){
     check(call(25,pair[0],3,0)==0 && call(25,pair[1],3,0)==0x10001);
     check(call(25,pair[0],1,0)==1 && call(25,pair[1],1,0)==1);
     closefd(pair[0]);closefd(pair[1]);
-    if(producers){
+    word sx[32]={0},ext[4]={0};
+    a=submit(.op=18,.fd=-1,.addr=(word)"/",.flags=CE|0x4000);
+    check(a>=0 && call(25,a,1,0)==1);
+    check(!submit(.op=21,.fd=a,.addr=(word)".",.off=(word)sx,.len=0x7ff));
+    check((sx[3]>>32&0xf000)==0x4000 && sx[4]);
+    word ino=sx[4];
+    sx[4]=0;
+    check(!submit(.op=21,.fd=a,.addr=(word)"",.off=(word)sx,.flags=0x1000,.len=0x7ff));
+    check(sx[4]==ino);
+    check(submit(.op=21,.fd=a,.addr=(word)".",.off=1,.len=0x7ff)==-14);
+    check(submit(.op=21,.fd=a,.addr=(word)".",.off=(word)sx,.len=0x80000000)==-22);
+    check(submit(.op=28,.fd=a,.addr=(word)".",.off=(word)ext,.len=23)==-22);
+    ext[3]=1;
+    check(submit(.op=28,.fd=a,.addr=(word)".",.off=(word)ext,.len=32)==-7);
+    ext[3]=0;
+    ext[2]=8;
+    check(submit(.op=28,.fd=a,.addr=(word)"../",.off=(word)ext,.len=24)==-18);
+    ext[2]=16;
+    b=submit(.op=28,.fd=a,.addr=(word)"/..",.off=(word)ext,.len=32);
+    check(b>=0);
+    closefd(a);closefd(b);
+    if(network){
         const char name[]="\1\0\0trames-direct-uring";
         int listener=call(198,1,1,0),client=call(198,1,1,0);
         check(listener>=0 && client>=0);
@@ -159,26 +179,26 @@ static int direct_files(int producers){
         check(submit(.op=27|256,.fd=7,.addr=(word)&data,.len=1)==1 && (char)data=='A');
         check(!release(7));
         closefd(listener);closefd(client);
-        // An earlier SQE in this chain creates the OFD. A later one imports
-        // it and close must not invalidate the installed ordinary descriptor.
-        {
-            long ring=d.r;
-            unsigned i=get(d.p.s.tail);
-            struct dsqe *sq=(struct dsqe*)d.s;
-            sq[i&7]=(struct dsqe){.op=18|(4<<8),.fd=-100,.addr=(word)"/",.index=8,.user=100};
-            sq[(i+1)&7]=(struct dsqe){.op=54|(5<<8),.fd=7,.user=101};
-            sq[(i+2)&7]=(struct dsqe){.op=19,.index=8,.user=102};
-            set(d.p.s.tail,i+3);
-            check(six(426,fd,3,3,1,0,0)==3 && get(d.p.c.tail)==i+3);
-            for(unsigned j=0;j<3;j++){
-                unsigned *item=ptr(d.p.c.dropped_or_cqes+16*((i+j)&15));
-                check(item[0]==100+j && (j==1?(int)item[2]>=0:item[2]==0));
-                if(j==1)a=item[2];
-            }
-            set(d.p.c.head,i+3);
-            check(call(25,a,1,0)==1 && release(7)==-9);
-            closefd(a);
+    }
+    // An earlier SQE in this chain creates the OFD. A later one imports
+    // it and close must not invalidate the installed ordinary descriptor.
+    {
+        long ring=d.r;
+        unsigned i=get(d.p.s.tail);
+        struct dsqe *sq=(struct dsqe*)d.s;
+        sq[i&7]=(struct dsqe){.op=18|(4<<8),.fd=-100,.addr=(word)"/",.index=8,.user=100};
+        sq[(i+1)&7]=(struct dsqe){.op=54|(5<<8),.fd=7,.user=101};
+        sq[(i+2)&7]=(struct dsqe){.op=19,.index=8,.user=102};
+        set(d.p.s.tail,i+3);
+        check(six(426,fd,3,3,1,0,0)==3 && get(d.p.c.tail)==i+3);
+        for(unsigned j=0;j<3;j++){
+            unsigned *item=ptr(d.p.c.dropped_or_cqes+16*((i+j)&15));
+            check(item[0]==100+j && (j==1?(int)item[2]>=0:item[2]==0));
+            if(j==1)a=item[2];
         }
+        set(d.p.c.head,i+3);
+        check(call(25,a,1,0)==1 && release(7)==-9);
+        closefd(a);
     }
     check(!four(427,fd,3,0,0));
     check(!call(215,d.r,4096,0) && !call(215,d.s,4096,0));
