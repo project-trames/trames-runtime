@@ -452,6 +452,8 @@
 
 **第二百六十七批进度**见 [AArch64 Guest 进程控制与匿名映射命名](../validation/common-kernel-guest-arm-prctl-20261215.md)。M6 处理 prctl 的线程与地址空间状态、孤儿进程接管、匿名映射名称和辅助向量。原生及六组 Guest 共 91 项通过。工作台剩余 ENOSYS 60、425，嵌套 KVM 首轮终端超时后按原期限重测通过。
 
+**第二百六十八批进度**见 [AArch64 Guest 与 Hosted 文件系统配额接口](../validation/common-kernel-guest-arm-quotactl-20261215.md)。M6 对齐现有无按 ID 配额操作表挂载的 quotactl 和 quotactl_fd 语义。原生及六组 Guest 共 46 组通过。工作台只观测到 ENOSYS 425，嵌套 KVM 的 softfloat 两次信任提示超时后单独重测通过。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
