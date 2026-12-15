@@ -233,16 +233,14 @@ impl Vfs {
             return Ok(0);
         }
         if let Some((pipe, _)) = source_pipe {
-            let (read, bytes) =
-                stream_transfer::ReadLease::take(pipe.data.clone(), count.min(PIPE_CAPACITY))?;
+            let (read, bytes) = stream_transfer::ReadLease::take(pipe.data.clone(), count)?;
             if bytes.is_empty() {
                 return Ok(0);
             }
             let n = if let Some((target, _)) = &dest_pipe {
                 let mut write =
-                    stream_transfer::WriteLease::take(target.data.clone(), bytes.len(), false)?;
-                let n = write.count;
-                write.commit(&bytes[..n])?
+                    stream_transfer::WriteLease::for_pipe(target.data.clone(), bytes.len())?;
+                write.transfer(&bytes, Some(&read), false)?
             } else if let Some(offset) = to {
                 self.pwrite(output, &bytes, offset)?
             } else {
@@ -252,17 +250,13 @@ impl Vfs {
             return Ok(n);
         }
         let (pipe, _) = dest_pipe.unwrap();
-        let mut write = stream_transfer::WriteLease::take(
-            pipe.data.clone(),
-            count,
-            source.borrow().is_regular_file(),
-        )?;
+        let mut write = stream_transfer::WriteLease::take(pipe.data.clone(), count)?;
         let bytes = if let Some(offset) = from {
             self.pread(input, write.count, offset)?
         } else {
             self.read(input, write.count)?
         };
-        write.commit(&bytes)
+        write.transfer(&bytes, None, false)
     }
     pub fn tun_file(&self, fd: u32) -> Result<Option<TunOperation>> {
         let d = self.descriptor(fd)?;
@@ -514,7 +508,11 @@ impl Vfs {
             if !end.write {
                 return Err(Errno(9));
             }
-            return end.data.lock().unwrap().write(bytes);
+            return end
+                .data
+                .lock()
+                .unwrap()
+                .write_mode(bytes, o.flags.get() & O_DIRECT != 0);
         }
         drop(o);
         self.file_write_description(descriptor, bytes, None)

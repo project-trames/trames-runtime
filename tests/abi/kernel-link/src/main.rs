@@ -182,7 +182,7 @@ fn transaction() -> Result<(), u32> {
     let mut pipe = PipeData::default();
     let reader = pipe.open(0, true).map_err(|e| e.0)?;
     pipe.open(1, true).map_err(|e| e.0)?;
-    let mut room = pipe.reserve_write(8, false).map_err(|e| e.0)?;
+    let mut room = pipe.reserve_write(8).map_err(|e| e.0)?;
     pipe.commit_write(&mut room, black_box(b"tty"))
         .map_err(|e| e.0)?;
     pipe.close(false, true);

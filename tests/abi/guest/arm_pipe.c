@@ -27,7 +27,10 @@ static void handler(int signo) {
     if (restart_writer>=0) call(64,restart_writer,"s",1);
 }
 
+#include "arm_packet.h"
 static int basics(void) {
+    int rc=packets();
+    if (rc) return rc;
     int p[2], n=-1;
     check(call(59,p,4,0)==-22);
     check(call(59,-1,0,0)==-14);
@@ -220,20 +223,37 @@ static int send_file(void) {
 }
 
 static int limits(void) {
-    // Exhaust both the fast block pool and the donated buddy pools.
-    // Keep the descriptor limit above the entire guest heap's capacity.
+    // Empty pipes only allocate descriptors, not 64 KiB of payload.
+    // Exercise the actual soft limit and reuse after exhaustion.
     word allowed[2]={4096,4096};
     check(call(164,7,allowed,0)==0);
     static int p[2048][2];
     int n=0;
     for (;n<2048;n++) {
         long created=call(59,p[n],0,0);
-        if (created==-12) break;
+        if (created==-24) break;
         check(created==0);
     }
-    check(n>32 && n<2048);
+    check(n==2046);
+    // Force payload allocation independently of the fd limit. Each
+    // successful write uses a new slot. ENOMEM must leave that slot free.
+    int full=-1;
+    for (int i=0;i<n && full<0;i++) {
+        for (int page=0;page<16;page++) {
+            long bytes=call(64,p[i][1],data,4096);
+            if (bytes==-12) {
+                full=i;
+                int queued=-1;
+                check(call(29,p[i][0],0x541b,&queued)==0 && queued==page*4096);
+                break;
+            }
+            check(bytes==4096);
+        }
+    }
+    check(full>0);
     closefd(p[0][0]);
     closefd(p[0][1]);
+    check(call(64,p[full][1],data,4096)==4096);
     check(call(59,p[0],0,0)==0 && p[0][0]==3 && p[0][1]==4);
     for (int i=0;i<n;i++) {
         closefd(p[i][0]);

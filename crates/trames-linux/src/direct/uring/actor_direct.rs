@@ -159,7 +159,7 @@ impl Operation {
         if s.file_index() == 0 {
             if self.ordinary.is_none() {
                 self.ordinary = Some(file_input::Pair::new(
-                    factory.prepare_pipe(s.op_flags())?,
+                    factory.prepare_pipe(crate::uring::open_flags(s.op_flags()))?,
                     s.address(),
                 ));
             }
@@ -170,7 +170,7 @@ impl Operation {
                 .map_err(|e| Stop::Wait(e.wait))??;
         } else {
             if self.pending.is_none() {
-                let [r, w] = self.output.pipe(s.op_flags())?;
+                let [r, w] = self.output.pipe(crate::uring::open_flags(s.op_flags()))?;
                 let bind = |fd| ring.bind_file(&self.output.files().uring_file(fd)?);
                 self.publish(ring, s.address(), s.file_index(), [bind(r)?, bind(w)?])?;
             }

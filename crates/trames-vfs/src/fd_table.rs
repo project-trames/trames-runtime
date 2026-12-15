@@ -604,13 +604,23 @@ impl FifoOpen {
             .subscribe(signal)
     }
     pub fn finish(&mut self) -> Option<Result<u32>> {
-        let ready = self.open.pipe.as_ref().unwrap().open_ready();
+        let pipe = self.open.pipe.as_ref().unwrap();
+        let reject = self.open.flags.get() & O_DIRECT != 0;
+        let ready = if reject {
+            pipe.peer_ready()
+        } else {
+            pipe.open_ready()
+        };
         let mut entries = self.files.0.entries.lock().unwrap();
         let present = entries
             .get(&self.fd)
             .is_some_and(|slot| slot.cloexec.same_slot(&self.identity));
         if present && !ready {
             return None;
+        }
+        if present && reject {
+            // Keep the reservation invisible until cancellation on drop.
+            return Some(Err(Errno(22)));
         }
         self.complete = true;
         if present {
@@ -1339,6 +1349,27 @@ impl Clone for DescriptorTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fifo_direct_open_checks_the_peer_before_rejecting_and_never_publishes() {
+        let mut v = Vfs::default();
+        v.mknod_at(AT_FDCWD, b"/fifo", 0o10600, 0).unwrap();
+        assert_eq!(
+            v.open_at(AT_FDCWD, b"/fifo", O_NONBLOCK | O_DIRECT | 1, 0),
+            Err(Errno(6))
+        );
+        assert_eq!(
+            v.open_at(AT_FDCWD, b"/fifo", O_NONBLOCK | O_DIRECT | 2, 0),
+            Err(Errno(22))
+        );
+        let fd = v.open_at(AT_FDCWD, b"/fifo", O_DIRECT, 0).unwrap();
+        let mut wait = v.shared_files().pending_fifo_open(fd).unwrap();
+        assert!(wait.finish().is_none());
+        let w = v.open_at(AT_FDCWD, b"/fifo", O_NONBLOCK | 1, 0).unwrap();
+        assert_eq!(wait.finish(), Some(Err(Errno(22))));
+        drop(wait);
+        assert_eq!(v.eventfd(0, 0), Ok(fd));
+        assert_eq!(v.write(w, b"!"), Err(Errno(32)));
+    }
     #[test]
     fn late_fifo_completion_and_cancel_ignore_reused_numbers() {
         for finish in [false, true] {

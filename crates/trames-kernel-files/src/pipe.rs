@@ -12,6 +12,43 @@ type Result<T> = core::result::Result<T, Errno>;
 pub const PIPE_CAPACITY: usize = 65536;
 pub const PAGE_BYTES: usize = 4096;
 
+/// Linux stores a pipe_buffer per occupied page. Keep payload packed but
+/// retain page offsets and flags even after a partial read or F_SETFL.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Stream,
+    Packet,
+    Imported,
+}
+#[derive(Clone, Copy)]
+pub struct Segment {
+    offset: u16,
+    len: u16,
+    kind: Kind,
+}
+impl Segment {
+    fn new(len: usize, kind: Kind) -> Self {
+        Self {
+            offset: 0,
+            len: len as u16,
+            kind,
+        }
+    }
+}
+
+pub fn validate_flags(flags: u32) -> Result<()> {
+    use crate::{open::O_CLOEXEC, status::O_DIRECT};
+    const O_NOTIFICATION_PIPE: u32 = 0x80;
+    if flags & !(O_NONBLOCK | O_CLOEXEC | O_DIRECT | O_NOTIFICATION_PIPE) != 0 {
+        return Err(Errno(22));
+    }
+    // CONFIG_WATCH_QUEUE is not enabled in this kernel.
+    if flags & O_NOTIFICATION_PIPE != 0 {
+        return Err(Errno(65));
+    }
+    Ok(())
+}
+
 pub struct Admission {
     pub read: bool,
     pub write: bool,
@@ -25,6 +62,8 @@ impl Default for PipeData {
 }
 pub struct PipeData {
     bytes: VecDeque<u8>,
+    pages: VecDeque<Segment>,
+    reserved_pages: usize,
     capacity: usize,
     pub readers: u32,
     pub writers: u32,
@@ -38,6 +77,8 @@ impl PipeData {
     pub fn new() -> Self {
         Self {
             bytes: VecDeque::new(),
+            pages: VecDeque::new(),
+            reserved_pages: 0,
             capacity: PIPE_CAPACITY,
             readers: 0,
             writers: 0,
@@ -51,6 +92,9 @@ impl PipeData {
     /// A fixed-memory embedding can provision the entire queue before
     /// publishing either descriptor. Hosted pipes may still grow lazily.
     pub fn provision(&mut self) -> Result<()> {
+        self.pages
+            .try_reserve_exact(self.capacity / PAGE_BYTES - self.pages.len())
+            .map_err(|_| Errno(12))?;
         self.bytes
             .try_reserve_exact(self.capacity - self.bytes.len())
             .map_err(|_| Errno(12))
@@ -66,17 +110,53 @@ impl PipeData {
         a + b
     }
     pub fn write_room(&self) -> usize {
-        self.capacity - self.bytes.len() - self.write_reserved
+        self.capacity - (self.pages.len() + self.reserved_pages) * PAGE_BYTES
     }
-    // File splice inserts a page buffer. Free bytes at the tail of an
-    // occupied page can serve byte writes but cannot accept a file page.
-    pub fn transfer_room(&self, file_pages: bool) -> usize {
-        let room = self.write_room();
-        if file_pages {
-            room & !(PAGE_BYTES - 1)
+    fn merge(&self, requested: usize) -> usize {
+        let prefix = requested % PAGE_BYTES;
+        if self.pages.back().is_some_and(|tail| {
+            tail.kind == Kind::Stream
+                && tail.offset as usize + tail.len as usize + prefix <= PAGE_BYTES
+        }) {
+            prefix
         } else {
-            room
+            0
         }
+    }
+    /// At most one packet can terminate a byte read. Splice and tee
+    /// instead walk raw segments and preserve their packet bits.
+    pub fn read_limit(&self, count: usize) -> usize {
+        let mut next = 0;
+        for page in &self.pages {
+            next += page.len as usize;
+            if next >= count || page.kind == Kind::Packet {
+                break;
+            }
+        }
+        next.min(count)
+    }
+    pub fn front(&self) -> Option<(usize, bool)> {
+        self.pages
+            .front()
+            .map(|p| (p.len as usize, p.kind == Kind::Packet))
+    }
+    pub fn consume_read(&mut self, count: usize) {
+        let mut left = count;
+        let mut discard = 0;
+        for page in &self.pages {
+            if left == 0 {
+                break;
+            }
+            let len = page.len as usize;
+            if left < len {
+                if page.kind == Kind::Packet {
+                    discard = len - left;
+                }
+                break;
+            }
+            left -= len;
+        }
+        self.consume(count + discard)
     }
     pub fn readable(&self) -> bool {
         !self.read_reserved && !self.bytes.is_empty()
@@ -109,11 +189,10 @@ impl PipeData {
         if !self.can_read() {
             return Err(Errno(11));
         }
-        let n = count.min(self.bytes.len());
-        if n != 0 {
-            self.consumed();
-        }
-        Ok(self.bytes.drain(..n).collect())
+        let n = self.read_limit(count);
+        let bytes = self.prefix(n);
+        self.consume_read(n);
+        Ok(bytes)
     }
     /// Decide on the whole remaining request before copying a page.
     /// Small writes must fit in one transaction, including writev.
@@ -124,16 +203,67 @@ impl PipeData {
         if self.readers == 0 {
             return Err(Errno(32));
         }
-        let room = self.write_room();
-        if room == 0 || requested <= PAGE_BYTES && room < requested {
+        let n = requested.min(self.merge(requested) + self.write_room());
+        if n == 0 {
             return Err(Errno(11));
         }
-        Ok(room.min(requested))
+        Ok(n)
+    }
+    pub fn write_chunk(&self, requested: usize) -> Result<usize> {
+        let count = self.write_count(requested)?;
+        let prefix = self.merge(requested);
+        Ok(if prefix != 0 {
+            prefix
+        } else {
+            count.min(PAGE_BYTES)
+        })
     }
     pub fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+        self.write_mode(bytes, false)
+    }
+    fn prepare(&mut self, bytes: usize, pages: usize) -> Result<()> {
+        self.pages.try_reserve(pages).map_err(|_| Errno(12))?;
+        self.bytes.try_reserve(bytes).map_err(|_| Errno(12))
+    }
+    fn publish(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.bytes.extend(bytes);
+            self.io_epoch[0] = self.io_epoch[0].wrapping_add(1);
+        }
+    }
+    pub fn write_mode(&mut self, bytes: &[u8], packet: bool) -> Result<usize> {
         let n = self.write_count(bytes.len())?;
-        self.append(&bytes[..n]);
+        let prefix = self.merge(bytes.len());
+        self.prepare(n, (n - prefix).div_ceil(PAGE_BYTES))?;
+        if prefix != 0 {
+            self.pages.back_mut().unwrap().len += prefix as u16;
+        }
+        let kind = if packet { Kind::Packet } else { Kind::Stream };
+        for chunk in bytes[prefix..n].chunks(PAGE_BYTES) {
+            self.pages.push_back(Segment::new(chunk.len(), kind));
+        }
+        self.publish(&bytes[..n]);
         Ok(n)
+    }
+    /// Copy the layout while the source prefix is leased. A tee or a
+    /// split buffer cannot be merged into by a later destination writer.
+    pub fn layout(&self, count: usize, duplicate: bool) -> Vec<Segment> {
+        let mut left = count;
+        self.pages
+            .iter()
+            .copied()
+            .map_while(|mut page| {
+                if left == 0 {
+                    return None;
+                }
+                if (duplicate || left < page.len as usize) && page.kind == Kind::Stream {
+                    page.kind = Kind::Imported;
+                }
+                page.len = left.min(page.len as usize) as u16;
+                left -= page.len as usize;
+                Some(page)
+            })
+            .collect()
     }
 }
 
@@ -197,7 +327,11 @@ impl PipeData {
             self.io_epoch[0] = self.io_epoch[0].wrapping_add(1);
         }
         if self.readers == 0 && self.writers == 0 {
-            self.bytes.clear();
+            // A FIFO inode may survive its last open description. A new
+            // group starts with the default capacity and no retained data.
+            self.bytes = VecDeque::new();
+            self.pages = VecDeque::new();
+            self.capacity = PIPE_CAPACITY;
         }
     }
     pub fn resize(&mut self, argument: u64, can_raise: impl FnOnce() -> bool) -> Result<()> {
@@ -209,10 +343,10 @@ impl PipeData {
             .max(4096)
             .checked_next_power_of_two()
             .ok_or(Errno(22))? as usize;
-        if size > 1024 * 1024 && !can_raise() {
+        if size > self.capacity && size > 1024 * 1024 && !can_raise() {
             return Err(Errno(1));
         }
-        if size < self.bytes.len() + self.write_reserved {
+        if size < (self.pages.len() + self.reserved_pages) * PAGE_BYTES {
             return Err(Errno(16));
         }
         if size != self.capacity {
@@ -245,15 +379,19 @@ impl PipeData {
     }
     pub fn consume(&mut self, count: usize) {
         self.bytes.drain(..count);
+        let mut left = count;
+        while left > 0 {
+            let front = self.pages.front_mut().unwrap();
+            if left < front.len as usize {
+                front.len -= left as u16;
+                front.offset += left as u16;
+                break;
+            }
+            left -= front.len as usize;
+            self.pages.pop_front();
+        }
         if count != 0 {
             self.consumed();
-        }
-    }
-    pub fn append(&mut self, bytes: &[u8]) {
-        assert!(bytes.len() <= self.write_room());
-        if !bytes.is_empty() {
-            self.bytes.extend(bytes);
-            self.io_epoch[0] = self.io_epoch[0].wrapping_add(1);
         }
     }
     pub fn reserve_read(&mut self, maximum: usize) -> Result<Vec<u8>> {
@@ -269,20 +407,22 @@ impl PipeData {
         self.read_reserved = false;
         self.io_epoch[0] = self.io_epoch[0].wrapping_add(1);
     }
-    pub fn reserve_write(&mut self, maximum: usize, pages: bool) -> Result<usize> {
+    pub fn reserve_write(&mut self, maximum: usize) -> Result<usize> {
         if self.readers == 0 {
             return Err(Errno(32));
         }
-        let count = maximum.min(self.transfer_room(pages));
+        let count = maximum.min(self.write_room());
         if count == 0 {
             return Err(Errno(11));
         }
         self.write_reserved += count;
+        self.reserved_pages += count.div_ceil(PAGE_BYTES);
         self.consumed();
         Ok(count)
     }
     pub fn release_write(&mut self, count: usize) {
         self.write_reserved -= count;
+        self.reserved_pages -= count.div_ceil(PAGE_BYTES);
         self.consumed();
     }
     pub fn commit_write(&mut self, reserved: &mut usize, bytes: &[u8]) -> Result<usize> {
@@ -293,8 +433,45 @@ impl PipeData {
             return Err(Errno(5));
         }
         self.release_write(core::mem::take(reserved));
-        self.append(bytes);
-        Ok(bytes.len())
+        self.write(bytes)
+    }
+    pub fn commit_transfer(
+        &mut self,
+        reserved: &mut usize,
+        bytes: &[u8],
+        layout: Option<&[Segment]>,
+    ) -> Result<usize> {
+        if self.readers == 0 {
+            return Err(Errno(32));
+        }
+        let slots = reserved.div_ceil(PAGE_BYTES);
+        let (n, pages) = if let Some(layout) = layout {
+            let pages = slots.min(layout.len());
+            (
+                layout[..pages]
+                    .iter()
+                    .map(|p| p.len as usize)
+                    .sum::<usize>(),
+                pages,
+            )
+        } else {
+            (bytes.len(), bytes.len().div_ceil(PAGE_BYTES))
+        };
+        if n > *reserved || n > bytes.len() {
+            return Err(Errno(5));
+        }
+        self.prepare(n, pages)?;
+        self.release_write(core::mem::take(reserved));
+        if let Some(layout) = layout {
+            self.pages.extend(&layout[..pages]);
+        } else {
+            for part in bytes.chunks(PAGE_BYTES) {
+                self.pages
+                    .push_back(Segment::new(part.len(), Kind::Imported));
+            }
+        }
+        self.publish(&bytes[..n]);
+        Ok(n)
     }
 }
 
@@ -305,17 +482,30 @@ mod tests {
     #[test]
     fn provisioned_queue_peeks_across_wrap_without_consuming() {
         let mut p = PipeData::default();
-        p.resize(4096, || false).unwrap();
+        p.resize(8192, || false).unwrap();
         p.provision().unwrap();
         p.open(2, false).unwrap();
-        p.write(&[1; 4096]).unwrap();
-        p.consume(4094);
+        p.write(&[1; 8192]).unwrap();
+        p.consume(8190);
         p.write(&[2; 3]).unwrap();
         let mut out = [0; 6];
         assert_eq!(p.peek(&mut out), 5);
         assert_eq!(out, [1, 1, 2, 2, 2, 0]);
         p.consume(1);
         assert_eq!(p.read(4).unwrap(), [1, 2, 2, 2]);
+    }
+    #[test]
+    fn fifo_last_close_releases_packet_storage_and_capacity() {
+        let mut p = PipeData::default();
+        p.open(2, true).unwrap();
+        p.resize(4096, || false).unwrap();
+        p.write_mode(b"packet", true).unwrap();
+        assert_eq!(p.write(b"x"), Err(Errno(11)));
+        p.close(true, true);
+        p.open(2, true).unwrap();
+        assert_eq!(p.capacity(), PIPE_CAPACITY);
+        assert_eq!(p.buffered(), 0);
+        assert_eq!(p.write_room(), PIPE_CAPACITY);
     }
     #[test]
     fn fifo_open_remembers_even_a_transient_peer_and_hangup() {
@@ -339,10 +529,10 @@ mod tests {
     fn reservations_prevent_shrink_and_overcommit_and_release_on_cancel() {
         let mut p = PipeData::default();
         p.open(2, false).unwrap();
-        let mut a = p.reserve_write(4097, true).unwrap();
-        let b = p.reserve_write(usize::MAX, true).unwrap();
+        let mut a = p.reserve_write(4097).unwrap();
+        let b = p.reserve_write(usize::MAX).unwrap();
         assert_eq!(b, PIPE_CAPACITY - 8192);
-        assert_eq!(p.write_room(), 4095);
+        assert_eq!(p.write_room(), 0);
         assert_eq!(p.write(&[0; 4096]), Err(Errno(11)));
         assert_eq!(p.resize(4096, || unreachable!()), Err(Errno(16)));
         assert_eq!(p.commit_write(&mut a, &vec![0; 4098]), Err(Errno(5)));
@@ -368,7 +558,7 @@ mod tests {
         p.resize(1, || unreachable!()).unwrap();
         p.write(b"!").unwrap();
         assert_eq!(p.write(&[55; 4096]), Err(Errno(11)));
-        assert_eq!(p.write(&[55; 4097]), Ok(4095));
+        assert_eq!(p.write(&[55; 4097]), Ok(1));
         assert_eq!(p.read(2).unwrap(), [b'!', 55]);
         p.close(true, false);
         let epochs = p.io_epoch;

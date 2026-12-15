@@ -794,7 +794,10 @@ mod tests {
         v.write(w2, &vec![0; PIPE_CAPACITY]).unwrap();
         assert_eq!(v.splice(r, w2, 8, None, None), Err(Errno(11)));
         v.read(r2, 3).unwrap();
-        assert_eq!(v.splice(r, w2, 8, None, None), Ok(3));
+        // A partial drain still occupies the head slot.
+        assert_eq!(v.splice(r, w2, 8, None, None), Err(Errno(11)));
+        assert_eq!(v.read(r2, 4093).unwrap().len(), 4093);
+        assert_eq!(v.splice(r, w2, 3, None, None), Ok(3));
         assert_eq!(v.read(r, 20).unwrap(), b"serve");
         assert_eq!(v.splice(r, w, 1, None, None), Err(Errno(22)));
         assert_eq!(v.splice(r, w2, 1, Some(0), None), Err(Errno(29)));

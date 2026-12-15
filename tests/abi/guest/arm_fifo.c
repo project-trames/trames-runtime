@@ -28,6 +28,7 @@ static int sample(int d,short mask){
 static int flags(void){
     check(fifo(queue)==-17 && open(queue,NB|1)==-6);
     check(open(queue,0x4000|NB)==-20 && open(queue,0xc2)==-17);
+    check(open(queue,0x10000|1|NB)==-6 && open(queue,0x10000|NB)==-22);
     int path=open(queue,0x200000);
     check(path>=0 && open(queue,NB|1)==-6 && read(path,data,1)==-9);
     check(!call(80,path,st,0) && (st[2]&0177777)==0010640 && !st[6]);
@@ -39,6 +40,10 @@ static int flags(void){
     check(call(62,r,0,0)==-29 && four(67,r,data,1,0)==-29 && four(68,w,data,1,0)==-29);
     check(call(46,w,1,0)==-22 && call(82,w,0,0)==-22);
     check(!call(52,w,0600,0) && !call(80,r,other,0) && (other[2]&0777)==0600);
+    check(!ctrl(w,4,0x10000|NB) && (ctrl(w,3,0)&0x10000));
+    check(write(w,"abc",3)==3 && write(w,"def",3)==3);
+    check(!ctrl(w,4,NB) && read(r,data,1)==1 && data[0]=='a');
+    check(count(r)==3 && read(r,data,6)==3 && data[0]=='d' && data[2]=='f');
     check(!ctrl(r,4,0) && !(ctrl(r,3,0)&NB));
     closefd(w);
     check(read(r,data,1)==0 && (sample(r,1)&16));

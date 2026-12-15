@@ -38,8 +38,8 @@ pub(super) fn call(
         26 => factory.inotify_init(a[0] as u32).map(u64::from),
         85 => factory.timerfd(a[0] as u32, a[1] as u32).map(u64::from),
         59 => (|| {
-            Linux::check(memory, a[0], 8, Access::Write)?;
             factory.pipe_with_output(a[1] as u32, |fds| {
+                Linux::check(memory, a[0], 8, Access::Write)?;
                 let mut bytes = [0; 8];
                 bytes[..4].copy_from_slice(&fds[0].to_le_bytes());
                 bytes[4..].copy_from_slice(&fds[1].to_le_bytes());

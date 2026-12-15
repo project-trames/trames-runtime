@@ -183,7 +183,7 @@ impl<H: Read + Write> PipeRelay<H> {
                 _ => return false,
             }
         } else {
-            let mut lease = match WriteLease::take(pipe, LIMIT, false) {
+            let mut lease = match WriteLease::take(pipe, LIMIT) {
                 Ok(lease) => lease,
                 Err(Errno(11)) => return true,
                 Err(_) => return false,

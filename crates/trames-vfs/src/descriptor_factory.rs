@@ -515,9 +515,7 @@ impl DescriptorFactory {
         prepared.publish()
     }
     pub fn prepare_pipe(&self, flags: u32) -> Result<PreparedPair> {
-        if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
-            return Err(Errno(22));
-        }
+        trames_kernel_files::pipe::validate_flags(flags)?;
         let reservation = self.files.reserve_pair()?;
         let p = Pipe::new(self.open_id());
         let inode = p.inode;
@@ -571,7 +569,10 @@ impl DescriptorFactory {
                         id: self.open_id(),
                         owner: self.owner,
                         kind,
-                        flags: ((flags & O_NONBLOCK) | access).into(),
+                        flags: ((flags & O_NONBLOCK)
+                            | access
+                            | if access == 1 { flags & O_DIRECT } else { 0 })
+                        .into(),
                         file_position: Arc::default(),
                         flock: std::sync::OnceLock::new(),
                         ofd_records: Default::default(),

@@ -62,12 +62,17 @@ impl PipeEndpoint {
     pub(super) fn has_waiter(&self) -> bool {
         self.waiting.load(Ordering::Relaxed)
     }
+    pub(super) fn peer_ready(&self) -> bool {
+        self.data
+            .lock()
+            .unwrap()
+            .open_ready(self.read, self.wait_epoch)
+    }
     pub(super) fn open_ready(&self) -> bool {
         if !self.has_waiter() {
             return true;
         }
-        let p = self.data.lock().unwrap();
-        let ready = p.open_ready(self.read, self.wait_epoch);
+        let ready = self.peer_ready();
         if ready {
             // Only a monotonic "FIFO handshake already completed" bit.
             // Epoch is immutable; actual resource publication uses pipe lock.
@@ -98,6 +103,11 @@ impl PipeEnd {
         }
         let data = pipe.data.clone();
         let endpoint = PipeEndpoint::open(data, flags, true)?;
+        // open checks direct I/O support after FIFO peer admission. A
+        // blocking handshake completes this check in FifoOpen::finish.
+        if flags & O_DIRECT != 0 && !endpoint.has_waiter() {
+            return Err(Errno(22));
+        }
         Ok(Some(Arc::new(Self {
             pipe: pipe.clone(),
             endpoint,

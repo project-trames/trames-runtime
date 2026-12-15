@@ -406,7 +406,7 @@ fn dup2_same_fd_keeps_cloexec_and_replacement_shares_the_original_offset() {
 fn legacy_pipe_ignores_unused_registers_and_pipe2_preserves_supported_flags() {
     let mut linux = Linux::new(0);
     let mut memory = memory();
-    for (number, flags) in [(22, u64::MAX), (293, 0x80800)] {
+    for (number, flags) in [(22, u64::MAX), (293, 0x80800), (293, 0x84800)] {
         assert_eq!(
             call(&mut linux, &mut memory, number, [0x1000, flags, 0, 0, 0, 0]),
             0
@@ -426,8 +426,8 @@ fn legacy_pipe_ignores_unused_registers_and_pipe2_preserves_supported_flags() {
         if number == 293 {
             assert_eq!(call(&mut linux, &mut memory, 72, [write, 1, 0, 0, 0, 0]), 1);
             assert_eq!(
-                call(&mut linux, &mut memory, 72, [write, 3, 0, 0, 0, 0]) & 0x800,
-                0x800
+                call(&mut linux, &mut memory, 72, [write, 3, 0, 0, 0, 0]) & 0x4800,
+                flags & 0x4800
             );
         }
     }

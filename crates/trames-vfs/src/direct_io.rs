@@ -1636,7 +1636,7 @@ impl DirectFd {
             return None;
         }
         Some(
-            stream_transfer::ReadLease::take(data.clone(), count)
+            stream_transfer::ReadLease::take_bytes(data.clone(), count)
                 .map(|(lease, bytes)| ReadReply::new(bytes, lease)),
         )
     }
@@ -1869,7 +1869,9 @@ impl DirectFd {
                 if !write {
                     return Err(Errno(9));
                 }
-                data.lock().unwrap().write(bytes)
+                data.lock()
+                    .unwrap()
+                    .write_mode(bytes, self.status.get() & O_DIRECT != 0)
             }
         }
     }
@@ -2765,6 +2767,26 @@ mod tests {
         assert_eq!(vfs.poll(sem, 1), 0);
     }
 
+    #[test]
+    fn pipe_packet_copyout_cancellation_preserves_original_and_alias_status() {
+        let mut vfs = Vfs::default();
+        let [r, w] = vfs.pipe(O_DIRECT | O_NONBLOCK).unwrap();
+        let direct = vfs.direct_descriptors();
+        let writer = direct.get(w).unwrap();
+        let reader = direct.get(r).unwrap();
+        assert_eq!(writer.write(b"abc"), Ok(3));
+        assert_eq!(vfs.write(w, b"def"), Ok(3));
+        let reply = reader.read_reply(1).unwrap().unwrap();
+        assert_eq!(vfs.read(r, 6), Err(Errno(11)));
+        drop(reply);
+        assert_eq!(reader.readable_bytes(), 6);
+        vfs.set_status_flags(w, O_NONBLOCK).unwrap();
+        assert_eq!(writer.write(b"gh"), Ok(2));
+        assert_eq!(writer.write(b"ij"), Ok(2));
+        assert_eq!(reader.read_reply(1).unwrap().unwrap().into_bytes(), b"a");
+        assert_eq!(reader.read_reply(8).unwrap().unwrap().into_bytes(), b"def");
+        assert_eq!(reader.read(4).unwrap(), b"ghij");
+    }
     #[test]
     fn direct_pipe_writers_share_vfs_bytes_and_keep_records_atomic() {
         let mut vfs = Vfs::default();

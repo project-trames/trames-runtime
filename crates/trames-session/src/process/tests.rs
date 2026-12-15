@@ -4028,6 +4028,9 @@ fn splice_blocks_on_backpressure_and_respects_output_nonblocking() {
     assert_eq!(p.cpu.x(0), error(Errno(11)));
     p.linux.vfs.read(r2, 3).unwrap();
     k.call(1, &mut p, 76, a, &mut io);
+    assert_eq!(p.cpu.x(0), error(Errno(11)));
+    p.linux.vfs.read(r2, 4093).unwrap();
+    k.call(1, &mut p, 76, a, &mut io);
     assert!(matches!(p.state, State::Ready));
     assert_eq!(p.cpu.x(0), 3);
     assert_eq!(p.linux.vfs.read(r, 3), Err(Errno(11)));

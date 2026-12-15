@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Native Linux and Hosted use their own offsets. Never infer CQ layout from SQ size.
 #include "arm_probe.h"
+#include "arm_packet.h"
 enum { CQSIZE=8, CLAMP=16, SQE128=1024, CQE32=2048, NO_ARRAY=65536 };
 struct offsets { unsigned head,tail,mask,count,flags_or_overflow,dropped_or_cqes,array_or_flags,pad; word addr; };
 struct params {
@@ -384,14 +385,18 @@ static int direct_files(void){
     check(release(7)==-9);
     check(submit(.op=62,.addr=1,.index=1)==-14);
     check(release(0)==-9 && release(1)==-9);
-    check(!submit(.op=62,.addr=(word)pair,.index=~0u));
+    check(!submit(.op=62,.addr=(word)pair,.index=~0u,.flags=NB|0x10000));
     check(pair[0]>=2 && pair[0]<=4 && pair[1]>=2 && pair[1]<=4 && pair[0]!=pair[1]);
     a=exportfd(pair[0],0); b=exportfd(pair[1],1);
     check(a>=0 && b>=0);
     check(!release(pair[0]) && !release(pair[1]));
-    check(call(64,b,"d",1)==1 && call(63,a,&data,1)==1 && (char)data=='d');
+    check(call(25,a,3,0)==NB && call(25,b,3,0)==(NB|0x10001));
+    check(call(64,b,"drop",4)==4 && call(64,b,"s",1)==1);
+    check(call(63,a,&data,1)==1 && (char)data=='d');
+    check(call(63,a,&data,4)==1 && (char)data=='s');
     closefd(a);closefd(b);
-    check(!submit(.op=62,.addr=(word)pair,.flags=CE));
+    check(!submit(.op=62,.addr=(word)pair,.flags=CE|0x10000));
+    check(call(25,pair[0],3,0)==0 && call(25,pair[1],3,0)==0x10001);
     check(call(25,pair[0],1,0)==1 && call(25,pair[1],1,0)==1);
     closefd(pair[0]);closefd(pair[1]);
     const char name[]="\1\0\0trames-direct-uring";
@@ -431,7 +436,31 @@ static int direct_files(void){
     closefd(fd);
     return 0;
 }
+// The page slot becomes available only after the last byte is removed.
+static int packet_splice(void) {
+    int p[2],q[2];
+    static char buf[4096];
+    check(!call(59,p,NB|0x10000,0) && !call(59,q,NB,0));
+    check(call(25,q[1],1031,4096)==4096 && call(64,q[1],buf,4096)==4096);
+    check(call(64,p[1],"abc",3)==3 && call(64,p[1],"def",3)==3);
+    check(call(63,q[0],buf,3)==3);
+    check(six(76,p[0],0,q[1],0,6,2)==-11);
+    check(call(63,q[0],buf,4096)==4093);
+    check(four(77,p[0],q[1],6,2)==3);
+    check(call(63,q[0],buf,1)==1 && buf[0]=='a' && call(63,q[0],buf,3)==-11);
+    check(call(25,q[1],1031,8192)==8192);
+    check(six(76,p[0],0,q[1],0,4,2)==4);
+    check(call(63,q[0],buf,6)==3 && buf[2]=='c');
+    check(call(63,q[0],buf,6)==1 && buf[0]=='d');
+    check(call(63,p[0],buf,6)==2 && buf[0]=='e' && buf[1]=='f');
+    closefd(p[0]);closefd(p[1]);closefd(q[0]);closefd(q[1]);
+    return 0;
+}
 int main(void){
+    int prc=packets();
+    if(prc)return prc;
+    prc=packet_splice();
+    if(prc)return prc;
     struct params p={0};
     check(call(425,32769,&p,0)==-22);
     p.reserved[0]=1;

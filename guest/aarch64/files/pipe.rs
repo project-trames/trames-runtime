@@ -9,7 +9,7 @@ use super::{
 use crate::schedule;
 use crate::schedule::TaskSet;
 use trames_kernel::files::{
-    pipe::{PipeData, PAGE_BYTES, PIPE_CAPACITY},
+    pipe::{validate_flags, PipeData, PAGE_BYTES},
     status::{O_ASYNC, O_DIRECT, O_NONBLOCK},
 };
 
@@ -116,7 +116,7 @@ impl Description {
 pub(super) fn control(open: &Description, cmd: u32, arg: u32) -> ResultCode {
     match cmd {
         4 => {
-            if arg & (O_DIRECT | O_ASYNC) != 0 {
+            if arg & O_ASYNC != 0 || arg & O_DIRECT != 0 && open.pipe_end().is_none() {
                 return Err(22);
             }
             open.flags.replace(arg);
@@ -125,13 +125,11 @@ pub(super) fn control(open: &Description, cmd: u32, arg: u32) -> ResultCode {
         1031 | 1032 => {
             let mut pipe = open.pipe_end().unwrap().pipe.borrow_mut();
             if cmd == 1031 {
-                if arg > i32::MAX as u32 {
-                    return Err(22);
-                }
-                if arg as usize > PIPE_CAPACITY {
-                    return Err(1);
-                }
-                pipe.data.resize(arg.into(), || false).map_err(|e| e.0)?;
+                pipe.data
+                    .resize(arg.into(), || {
+                        process::has_cap(trames_kernel::credentials::capabilities::SYS_RESOURCE)
+                    })
+                    .map_err(|e| e.0)?;
                 pipe.wake(false);
             }
             Ok(pipe.data.capacity() as u64)
@@ -165,9 +163,9 @@ impl Opening {
         }
         drop(pipe);
         let (ticket, mut slot) = self.pending.take().unwrap();
-        if !ready {
+        if !ready || slot.open.flags.get() & O_DIRECT != 0 {
             files.table.cancel(ticket);
-            return wait::Progress::Ready(Err(4));
+            return wait::Progress::Ready(Err(if ready { 22 } else { 4 }));
         }
         let [n] = ticket.numbers();
         files.hub.open(&files.root, &mut slot);
@@ -178,9 +176,6 @@ impl Opening {
 
 impl Files {
     pub(super) fn open_fifo(&mut self, id: usize, flags: u32) -> Result<Opened, u32> {
-        if flags & O_DIRECT != 0 {
-            return Err(22);
-        }
         let key = (self.device(id), self.root.number(id));
         // Poll registrations can outlive the last open file. In that
         // case a fresh group must not inherit its capacity or epochs.
@@ -192,9 +187,7 @@ impl Files {
             pipe
         } else {
             self.fifos.retain(|_, p| p.strong_count() != 0);
-            let mut p = Pipe::default();
-            p.data.provision().map_err(|e| e.0)?;
-            let p = Rc::new(RefCell::new(p));
+            let p = Rc::new(RefCell::new(Pipe::default()));
             self.fifos.insert(key, Rc::downgrade(&p));
             p
         };
@@ -229,6 +222,10 @@ impl Files {
                 epoch,
             }));
         }
+        if flags & O_DIRECT != 0 {
+            self.table.cancel(ticket);
+            return Err(22);
+        }
         let [n] = ticket.numbers();
         self.hub.open(&self.root, &mut slot);
         self.table.publish(ticket, [slot]);
@@ -236,22 +233,16 @@ impl Files {
     }
 
     pub(super) fn pipe(&mut self, at: u64, flags: u32) -> ResultCode {
-        if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
-            return Err(22);
-        }
+        validate_flags(flags).map_err(|e| e.0)?;
         crate::files::sysctl::admit(2)?;
         let ticket = self.table.reserve::<2>(process::nofile())?;
-        let mut pipe = Pipe {
+        let pipe = Pipe {
             attributes: metadata::Local::new(0o10600),
             ..Pipe::default()
         };
         let [r, w] = ticket.numbers();
         let pair = (r as u64) | ((w as u64) << 32);
-        let result = pipe
-            .data
-            .provision()
-            .map_err(|e| e.0)
-            .and_then(|_| memory::store(at, &pair.to_le_bytes()));
+        let result = memory::store(at, &pair.to_le_bytes());
         if let Err(e) = result {
             self.table.cancel(ticket);
             return Err(e);
@@ -260,7 +251,7 @@ impl Files {
         let id = self.next_pipe;
         self.next_pipe += 1;
         let ends = [
-            End::slot(pipe.clone(), id, flags),
+            End::slot(pipe.clone(), id, flags & !O_DIRECT),
             End::slot(pipe, id, flags | 1),
         ];
         self.table.publish(ticket, ends);
@@ -277,7 +268,7 @@ impl Io {
         let count = {
             let pipe = end.pipe.borrow();
             if self.read {
-                pipe.data.buffered()
+                pipe.data.read_limit(buffers.remaining)
             } else {
                 pipe.data.write_count(buffers.remaining).ok()?
             }
@@ -291,9 +282,21 @@ impl Io {
         let before = data.buffered();
         let mut result = match &mut self.source {
             Source::File(send) => send.progress(root, |bytes| {
-                data.write(bytes).map(|n| n as u64).map_err(|e| e.0)
+                let mut reserved = data.reserve_write(bytes.len()).map_err(|e| e.0)?;
+                let count = reserved;
+                let result = data.commit_transfer(&mut reserved, &bytes[..count], None);
+                if reserved != 0 {
+                    data.release_write(reserved);
+                }
+                result.map(|n| n as u64).map_err(|e| e.0)
             }),
-            Source::User(buffers) => transfer(data, buffers, !self.read, &mut self.done),
+            Source::User(buffers) => transfer(
+                data,
+                buffers,
+                !self.read,
+                self.open.flags.get() & O_DIRECT != 0,
+                &mut self.done,
+            ),
         };
         if before != data.buffered() {
             pipe.wake(!self.read)
@@ -335,17 +338,15 @@ fn transfer(
     data: &mut PipeData,
     buffers: &mut Buffers,
     write: bool,
+    packet: bool,
     done: &mut usize,
 ) -> ResultCode {
     let mut scratch = [0; PAGE_BYTES];
     while buffers.remaining > 0 {
         if write {
-            let n = data
-                .write_count(buffers.remaining)
-                .map_err(|e| e.0)?
-                .min(PAGE_BYTES);
+            let n = data.write_chunk(buffers.remaining).map_err(|e| e.0)?;
             buffers.copy(true, &mut scratch[..n])?;
-            data.append(&scratch[..n]);
+            data.write_mode(&scratch[..n], packet).map_err(|e| e.0)?;
             *done += n;
         } else {
             if !data.readable() {
@@ -354,12 +355,14 @@ fn transfer(
                 }
                 break;
             }
-            let left = buffers.remaining;
-            let n = data.peek(&mut scratch[..left.min(PAGE_BYTES)]);
-            let copied = buffers.copy(false, &mut scratch[..n]);
-            data.consume(left - buffers.remaining);
-            *done += left - buffers.remaining;
-            copied?;
+            let (len, packet) = data.front().unwrap();
+            let n = data.peek(&mut scratch[..buffers.remaining.min(len)]);
+            buffers.copy(false, &mut scratch[..n])?;
+            data.consume_read(n);
+            *done += n;
+            if packet {
+                break;
+            }
         }
     }
     Ok(*done as u64)
