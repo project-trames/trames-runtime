@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 
 from arm_alpine import bundle, ENV, MIB
+from arm_bus import config
 from arm_debian import LD, LIB, userspace
 
 INIT = 'usr/lib/systemd/systemd'
@@ -93,12 +94,134 @@ echo done >>/tmp/actions
 ACTIONS = b"0::/system.slice/client.service\nstart\nreload\nstop\nstart\nstop\nfresh\ndone\n"
 
 
-def check_manager(output):
+TARGET = b"""[Unit]
+DefaultDependencies=no
+Requires=client.service
+After=client.service
+"""
+OBSERVER = b"""[Unit]
+DefaultDependencies=no
+Requires=trames.service
+After=trames.service
+SuccessAction=poweroff-immediate
+[Service]
+Type=notify
+ExecStart=/bin/observer
+"""
+BLOCKED = b"""[Unit]
+DefaultDependencies=no
+Requires=fail.service
+After=fail.service
+[Service]
+Type=oneshot
+ExecStart=/bin/dash -ec "echo unexpected >>/tmp/actions"
+"""
+
+
+ACTIVATE = b"""[Unit]
+DefaultDependencies=no
+Requires=dbus.socket
+After=dbus.socket
+[Service]
+Type=oneshot
+ExecStart=/bin/dbus-send --system --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ListNames
+"""
+
+BUS_SOCKET = b"""[Unit]
+DefaultDependencies=no
+[Socket]
+ListenStream=/run/dbus/system_bus_socket
+"""
+BUS_SERVICE = b"""[Unit]
+DefaultDependencies=no
+Requires=dbus.socket
+After=dbus.socket
+[Service]
+Type=notify
+ExecStart=/bin/dbus-daemon --nofork --nopidfile --systemd-activation --config-file=/etc/bus.conf
+"""
+
+
+def check_events(events, jobs):
+    # Identical ActiveState values can recur when another property changes.
+    # Preserve ordering relative to JobRemoved, including both restart phases.
+    order, ids = [], {}
+    last = None
+    for line in events.decode().splitlines():
+        if line.startswith('demo '):
+            if line != last:
+                order.append(line)
+            last = line
+        elif line.startswith('reload '):
+            order.append(line)
+        else:
+            number, path, unit, result = line.split()
+            if (not re.fullmatch('[1-9][0-9]*', number) or number in ids
+                    or path != '/org/freedesktop/systemd1/job/' + number):
+                raise ValueError(line)
+            ids[number] = unit, result
+            order.append(unit + ' ' + result)
+    expected = [
+        'observer.service done', 'client.service done', 'default.target done',
+        'demo inactive', 'demo activating', 'demo active', 'demo.service done',
+        'demo reloading', 'demo active', 'demo.service done',
+        'demo deactivating', 'demo inactive', 'demo activating', 'demo active', 'demo.service done',
+        'demo deactivating', 'demo inactive', 'demo.service done',
+        'fail.service failed', 'blocked.service dependency', 'reload 1', 'reload 0',
+        'fresh.service done', 'fresh.service done', 'finish.service done',
+    ]
+    if order != expected or jobs is not None and any(jobs.get(k) != v for k, v in ids.items()):
+        raise ValueError((events, jobs))
+    print('verified events', len(ids), 'jobs', order, flush=True)
+
+
+def ordered(output, patterns):
+    offset = 0
+    for pattern in patterns:
+        match = re.search(pattern, output[offset:])
+        if not match:
+            raise ValueError(f'missing or out of order: {pattern}')
+        offset += match.end()
+
+
+def check_observer(output, system_bus):
+    if system_bus:
+        ordered(output, (r'dbus\.socket: Changed dead -> listening',
+                         r'activate\.service: Forked /bin/dbus-send ',
+                         r'dbus\.socket: Incoming traffic',
+                         r'dbus\.service: Forked /bin/dbus-daemon ',
+                         r'dbus\.service: Got notification message from PID \d+: READY=1',
+                         r'Successfully connected to system bus\.'))
+    sender = r':1\.\d+' if system_bus else 'n/a'
+    peers = re.findall(rf'Got message type=method_call sender=({sender}) .*? member=(Subscribe|Unsubscribe) ', output)
+    if len(peers) != 2 or peers != [(peers[0][0], 'Subscribe'), (peers[0][0], 'Unsubscribe')]:
+        raise ValueError(peers)
+    ordered(output, (r'member=Subscribe ',
+                     r'observer\.service: Got notification message from PID \d+: READY=1',
+                     r'client\.service: Changed dead -> running',
+                     r'default\.target: Job \d+ default\.target/start finished, result=done',
+                     r'blocked\.service: Job \d+ blocked\.service/start finished, result=dependency',
+                     r'client\.service: Main process exited, code=exited, status=0/SUCCESS',
+                     r'finish\.service: Job \d+ finish\.service/start finished, result=done',
+                     r'member=Unsubscribe ',
+                     r'observer\.service: Main process exited, code=exited, status=0/SUCCESS'))
+    return {number: (unit, result) for number, unit, result in
+            re.findall(r': Job (\d+) ([^/\s]+)/\w+ finished, result=([\w-]+)', output)}
+
+
+def check_manager(output, observer=False):
     # A short-lived systemctl may close after receiving its reply and
     # before a later unit-change broadcast. Count these separately from
     # job failures and require every action and its persistent effect.
-    resets = re.findall(r'Failed to send unit change signal for .*: Connection reset by peer', output)
-    print('unit change signal resets', len(resets), flush=True)
+    closing, resets = False, 0
+    for line in output.splitlines():
+        if 'Bus private-bus-connection: changing state' in line:
+            closing = '-> CLOSING' in line
+        if 'Failed to send unit change signal for ' in line:
+            if not closing or not line.endswith(': Connection reset by peer'):
+                raise ValueError(line)
+            resets += 1
+    print('unit change signal resets', resets, flush=True)
     if ("Can't determine if process" in output or 'Freezing execution.' in output
             or re.search(r'(client|demo|fresh|trames)\.service: Failed with result', output)):
         raise ValueError('PID 1 lost the client or failed a managed action')
@@ -106,8 +229,7 @@ def check_manager(output):
     if (len(sender) != 1 or f'Received barrier notification message from PID {sender[0]}.' not in output
             or f'fresh.service: Got notification message from PID {sender[0]}: READY=1, STATUS=available' not in output):
         raise ValueError('missing status or barrier from the notification process')
-    offset = 0
-    for pattern in (r'trames\.service: Job \d+ trames\.service/start finished, result=done',
+    ordered(output, (r'trames\.service: Job \d+ trames\.service/start finished, result=done',
                     r'client\.service: Changed dead -> running',
                     r'Startup finished in ',
                     r'Accepting direct incoming connection from \d+ \(systemctl\)',
@@ -121,11 +243,7 @@ def check_manager(output):
                     r'fresh\.service: Job \d+ fresh\.service/start finished, result=done',
                     r'fresh\.service: Job \d+ fresh\.service/stop finished, result=done',
                     r'client\.service: Main process exited, code=exited, status=0/SUCCESS',
-                    r'Powering off immediately: unit client\.service succeeded'):
-        match = re.search(pattern, output[offset:])
-        if not match:
-            raise ValueError(f'missing or out of order: {pattern}')
-        offset += match.end()
+                    rf'Powering off immediately: unit {"observer" if observer else "client"}\.service succeeded'))
 
 
 CASES = (
@@ -142,7 +260,8 @@ CASES = (
 )
 
 
-def volume(root, unit=SERVICE, keys=None, sysctl=None, propagation=None, tmpfile=None, manager=False):
+def volume(root, unit=SERVICE, keys=None, sysctl=None, propagation=None, tmpfile=None,
+           manager=False, observer=None, system_bus=False):
     extra = {}
     directories = DIRECTORIES
     programs = PROGRAMS
@@ -155,6 +274,32 @@ def volume(root, unit=SERVICE, keys=None, sysctl=None, propagation=None, tmpfile
             'etc/systemd/system/fail.service': SERVICE.replace(b'true', b'false'),
             'etc/manage': MANAGE,
         }
+    if observer:
+        unit = SERVICE.replace(b'[Service]', b'[Service]\nRemainAfterExit=yes')
+        extra.update({
+            'usr/bin/observer': observer.read_bytes(),
+            'etc/systemd/system/default.target': TARGET,
+            'etc/systemd/system/observer.service': OBSERVER,
+            'etc/systemd/system/blocked.service': BLOCKED,
+            'etc/systemd/system/finish.service': SERVICE,
+            'etc/systemd/system/client.service': CLIENT.replace(
+                b'After=trames.service\nSuccessAction=poweroff-immediate',
+                b'Requires=observer.service\nAfter=observer.service\nOnSuccess=finish.service'),
+            'etc/manage': MANAGE.replace(b'trames.service)" = inactive', b'trames.service)" = active')
+                                .replace(b'start fail.service', b'start blocked.service'),
+        })
+    libs = LIBS + (('libsystemd.so.0',) if observer else ())
+    if system_bus:
+        libs += ('libdbus-1.so.3', 'libexpat.so.1')
+        programs += ('dbus-daemon', 'dbus-send')
+        extra.update({
+            'etc/systemd/system/dbus.socket': BUS_SOCKET,
+            'etc/systemd/system/activate.service': ACTIVATE,
+            'etc/systemd/system/dbus.service': BUS_SERVICE,
+            'etc/bus.conf': config('systemd:').replace(b'>session<', b'>system<'),
+            'etc/systemd/system/observer.service': OBSERVER.replace(
+                b'trames.service', b'trames.service activate.service').replace(b'/bin/observer', b'/bin/observer system'),
+        })
     if keys:
         unit = unit.replace(b'[Service]', b'[Service]\nKeyringMode=shared')
     if propagation:
@@ -164,7 +309,7 @@ def volume(root, unit=SERVICE, keys=None, sysctl=None, propagation=None, tmpfile
         case = b'P' if propagation else b'S' if tmpfile else b's'
         unit = unit.replace(b'exec /bin/true', b'exec /bin/probe ' + case)
         extra['usr/bin/probe'] = probe.read_bytes()
-    return userspace(root, programs, LIBS, {
+    return userspace(root, programs, libs, {
         'etc/os-release': b'ID=debian\nVERSION_ID=13\n',
         'etc/passwd': b'root:x:0:0:root:/root:/bin/sh\n',
         'etc/group': b'root:x:0:\n',
@@ -240,7 +385,8 @@ def check_service(output):
         offset += match.end()
 
 
-def launch(runner, folder, ram, pid1=False, console=False, service=False, poweroff=False, manager=False):
+def launch(runner, folder, ram, pid1=False, console=False, service=False, poweroff=False,
+           manager=False, observer_jobs=None, system_bus=False):
     path = folder / 'launch.ram'
     path.write_bytes(ram)
     # The tty runner streams the guest console to stdout and writes its
@@ -280,7 +426,9 @@ def launch(runner, folder, ram, pid1=False, console=False, service=False, powero
         raise ValueError(out)
     if poweroff:
         if manager and console:
-            check_manager(output)
+            check_manager(output, observer_jobs is not None)
+            if observer_jobs is not None:
+                observer_jobs.update(check_observer(output, system_bus))
         elif console:
             check_service(output)
             if 'Powering off immediately: unit trames.service succeeded' not in output:
@@ -304,6 +452,8 @@ def main():
     boot = parser.add_mutually_exclusive_group()
     boot.add_argument('--poweroff', action='store_true', help='verify successful unit shutdown and readback')
     boot.add_argument('--service', action='store_true', help='verify PID 1 launched the oneshot in its cgroup')
+    boot.add_argument('--system-bus', type=Path, help='observe the manager through a socket-activated dbus-daemon')
+    boot.add_argument('--observe', type=Path, help='observe the default target and manager jobs over sd-bus')
     boot.add_argument('--manager', action='store_true', help='manage services over the live PID 1 private bus')
     boot.add_argument('--pid1-console', action='store_true', help='boot PID 1 with a piped guest console')
     boot.add_argument('--pid1', action='store_true', help='diagnose the early manager boot separately')
@@ -311,31 +461,42 @@ def main():
     parser.add_argument('root', type=Path)
     parser.add_argument('images', nargs='+', type=Path)
     args = parser.parse_args()
+    observer = args.observe or args.system_bus
+    manager = args.manager or bool(observer)
     if (args.propagation or args.tmpfile) and not (args.service or args.poweroff):
         parser.error('mount and tmpfile probes require --service or --poweroff')
-    if args.manager and (args.keys or args.sysctl):
+    if manager and (args.keys or args.sysctl):
         parser.error('manager mode uses its own service set')
     archive = volume(args.root, POWER_OFF if args.poweroff else PLACEMENT if args.service else SERVICE,
-                     args.keys, args.sysctl, args.propagation, args.tmpfile, args.manager)
+                     args.keys, args.sysctl, args.propagation, args.tmpfile,
+                     manager, observer, bool(args.system_bus))
     if len(archive) <= 10 * MIB:
         raise ValueError('fixture did not exercise the large archive slot')
     version = native(args.root.resolve()) if args.native else None
     print('archive', len(archive), flush=True)
     for image in args.images:
         print(image, flush=True)
-        if args.pid1 or args.pid1_console or args.service or args.poweroff or args.manager:
+        if args.pid1 or args.pid1_console or args.service or args.poweroff or manager:
             argv = ['/' + INIT, '--system', '--unit=trames.service', '--log-level=debug']
-            for console in ((False, True) if args.poweroff or args.manager else (args.pid1_console or args.service,)):
+            if observer:
+                argv.remove('--unit=trames.service')
+            for console in ((False, True) if args.poweroff or manager else (args.pid1_console or args.service,)):
                 with tempfile.TemporaryDirectory() as tmp:
                     folder = Path(tmp)
                     ram = bundle(image, archive, argv, b'', ENVIRONMENT)
+                    jobs = {} if observer and console else None
                     result = launch(args.runner, folder, ram, pid1=True, console=console,
-                                    service=args.service, poweroff=args.poweroff or args.manager, manager=args.manager)
-                    if args.manager:
+                                    service=args.service, poweroff=args.poweroff or manager, manager=manager,
+                                    observer_jobs=jobs, system_bus=bool(args.system_bus))
+                    if manager:
                         name = 'tty' if console else 'headless'
                         print(name + '-manager', *result[1], flush=True)
                         read = ['/bin/cat', '/tmp/actions']
                         data, stats = launch(args.runner, folder, bundle(image, archive, read, b'', ENVIRONMENT))
+                        if observer:
+                            read = ['/bin/cat', '/tmp/events']
+                            events, _ = launch(args.runner, folder, bundle(image, archive, read, b'', ENVIRONMENT))
+                            check_events(events, jobs)
                         if data != ACTIONS:
                             raise ValueError(data)
                         print(name + '-actions', *stats, flush=True)
