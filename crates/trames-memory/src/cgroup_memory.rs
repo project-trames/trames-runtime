@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hierarchical resident-page accounting on the original page lease.
+use crate::charge_cell::Cell;
 use crate::{MemoryError, MemoryPressure, PressureTask, PAGE_SIZE};
 use alloc::{sync::Arc, sync::Weak};
 use core::{
@@ -847,24 +848,26 @@ impl CgroupPageCharge {
     /// Bind an admitted allocation to its actual bytes. Aliases retain this
     /// same page; allocating a physical copy requires a separate lease.
     pub fn bind(&self, page: &Arc<crate::SharedPage>) {
-        if page.cgroup_ready.load(Relaxed) {
-            return;
-        }
-        let mut physical = page.cgroup.lock();
-        if physical.is_none() {
-            *physical = Some(self.0.clone());
-            page.cgroup_ready.store(true, Relaxed);
+        if !page.cgroup_ready.load(Relaxed) {
+            page.cgroup.edit(|slot| {
+                slot.get_or_insert_with(|| self.0.clone());
+                page.cgroup_ready.store(true, Relaxed);
+            });
         }
     }
 }
 
+type Physical = Option<Arc<PhysicalCharge>>;
 #[derive(Default)]
 struct CacheOwner {
-    charge: Option<Option<Arc<PhysicalCharge>>>,
+    charge: Option<Physical>,
     bytes: Weak<crate::SharedPage>,
-    resources: Vec<Weak<dyn CgroupReclaim>>,
 }
-pub(super) struct SharedCharge(parking_lot::Mutex<CacheOwner>, CgroupMemoryKind);
+pub(super) struct SharedCharge {
+    owner: Cell<CacheOwner>,
+    kind: CgroupMemoryKind,
+    resources: Catalog<Vec<Weak<dyn CgroupReclaim>>>,
+}
 impl Default for SharedCharge {
     fn default() -> Self {
         Self::new(CgroupMemoryKind::File)
@@ -872,160 +875,176 @@ impl Default for SharedCharge {
 }
 impl SharedCharge {
     pub(super) fn reset(&mut self) {
-        *self.0.get_mut() = CacheOwner::default();
+        *self = Self::new(self.kind);
     }
-    fn register_resources(owner: &mut CacheOwner) {
-        owner
+    fn register_resources(&self, charge: &Physical) {
+        let Some(physical) = charge else { return };
+        let resources: Vec<_> = self
             .resources
-            .retain(|resource| resource.strong_count() != 0);
-        if let Some(physical) = owner.charge.as_ref().and_then(Option::as_ref) {
-            for resource in owner.resources.iter().filter_map(Weak::upgrade) {
-                physical.register_reclaimer(&resource);
-            }
+            .inspect(|list| list.iter().filter_map(Weak::upgrade).collect());
+        for resource in resources {
+            physical.register_reclaimer(&resource);
         }
     }
     pub(super) fn physical_owner(&self) -> Option<Arc<MemoryCgroup>> {
-        self.0.try_lock()?.charge.as_ref()?.as_ref()?.0.clone()
+        self.owner
+            .idle(|owner| owner.charge.as_ref()?.as_ref()?.0.clone())?
     }
     pub(super) fn mark_reclaimed(&self) -> bool {
-        let Some(owner) = self.0.try_lock() else {
-            return false;
-        };
-        let Some(physical) = owner.charge.as_ref().and_then(Option::as_ref) else {
-            return false;
-        };
-        // Only pressure eviction uses this marker. Truncation and normal last
-        // close do not contribute to pgsteal. The final lease accounts once in
-        // its original group and ancestors, even if an old byte pin survives.
-        physical.3.store(true, Relaxed);
-        true
+        self.owner
+            .idle(|owner| {
+                let Some(physical) = owner.charge.as_ref().and_then(Option::as_ref) else {
+                    return false;
+                };
+                // Truncation and last close do not count as pressure eviction.
+                // An outstanding byte pin defers pgsteal to the last release.
+                physical.3.store(true, Relaxed);
+                true
+            })
+            .unwrap_or(false)
     }
     pub(super) fn new(kind: CgroupMemoryKind) -> Self {
-        Self(Default::default(), kind)
+        Self {
+            owner: Default::default(),
+            kind,
+            resources: Default::default(),
+        }
     }
     pub(super) fn adopt(&self, charge: &CgroupPageCharge) {
-        let mut owner = self.0.lock();
+        let (old, bytes) = self.owner.edit(|owner| {
+            (
+                owner.charge.replace(charge.0.clone()),
+                owner.bytes.upgrade(),
+            )
+        });
         debug_assert!(
-            owner
-                .bytes
-                .upgrade()
-                .is_none_or(|bytes| !bytes.cgroup_ready.load(Relaxed)),
+            bytes.is_none_or(|bytes| !bytes.cgroup_ready.load(Relaxed)),
             "adopt before byte publication"
         );
-        owner.charge = Some(charge.0.clone());
-        Self::register_resources(&mut owner);
+        drop(old);
+        self.register_resources(&charge.0);
     }
-    pub(super) fn get(&self) -> Result<Option<Arc<PhysicalCharge>>, MemoryError> {
-        let mut owner = self.0.lock();
-        let charge = if let Some(page) = owner.bytes.upgrade() {
-            let mut physical = page.cgroup.lock();
-            if let Some(charge) = &*physical {
-                charge.clone()
-            } else {
-                let charge = if let Some(charge) = &owner.charge {
-                    charge.clone()
+    pub(super) fn get(&self) -> Result<Physical, MemoryError> {
+        self.resolve(None)
+    }
+    // A cache identity and a physical allocation are distinct: independent
+    // aliases can point at one page. Reserve in cache -> bytes order before
+    // touching the controller so a loser cannot spuriously hit memory.max.
+    fn resolve(&self, supplied: Option<&Arc<crate::SharedPage>>) -> Result<Physical, MemoryError> {
+        let mut permit = self.owner.claim()?;
+        loop {
+            let (known, bytes) = permit.sample(|owner| {
+                (
+                    owner.charge.clone(),
+                    supplied.cloned().or_else(|| owner.bytes.upgrade()),
+                )
+            });
+            let physical = bytes.as_ref().map(|page| page.cgroup.claim()).transpose()?;
+            let pinned = bytes
+                .as_ref()
+                .and_then(|page| page.cgroup.read(Clone::clone));
+            let next = match pinned.or(known) {
+                Some(charge) => charge,
+                None => PhysicalCharge::of_kind(self.kind)?,
+            };
+            let Some((charge, old, previous)) = permit.commit(|owner| {
+                let charge = if let Some(page) = &bytes {
+                    page.cgroup.edit(|slot| {
+                        let chosen = slot.get_or_insert_with(|| next.clone()).clone();
+                        page.cgroup_ready.store(true, Relaxed);
+                        chosen
+                    })
                 } else {
-                    PhysicalCharge::of_kind(self.1)?
+                    next.clone()
                 };
-                *physical = Some(charge.clone());
-                page.cgroup_ready.store(true, Relaxed);
-                charge
-            }
-        } else if let Some(charge) = &owner.charge {
-            charge.clone()
-        } else {
-            PhysicalCharge::of_kind(self.1)?
-        };
-        owner.charge = Some(charge.clone());
-        Self::register_resources(&mut owner);
-        Ok(charge)
+                let previous =
+                    supplied.map(|page| core::mem::replace(&mut owner.bytes, Arc::downgrade(page)));
+                let old = owner.charge.replace(charge.clone());
+                (charge, old, previous)
+            }) else {
+                // A bind or invalidation superseded the snapshot. Drop the
+                // tentative physical charge before consulting the new owner.
+                continue;
+            };
+            drop(physical);
+            drop(permit);
+            drop((old, previous));
+            self.register_resources(&charge);
+            return Ok(charge);
+        }
     }
-    pub(super) fn existing(&self) -> Option<Arc<PhysicalCharge>> {
-        self.0.lock().charge.as_ref().and_then(Clone::clone)
+    pub(super) fn existing(&self) -> Physical {
+        self.owner.read(|owner| owner.charge.clone().flatten())
     }
     pub(super) fn bind(&self, page: &Arc<crate::SharedPage>) {
-        let mut owner = self.0.lock();
-        owner.bytes = Arc::downgrade(page);
-        if let Some(charge) = &*page.cgroup.lock() {
-            owner.charge = Some(charge.clone());
-        }
-        Self::register_resources(&mut owner);
+        self.link(page, false);
     }
     pub(super) fn publish(&self, page: &Arc<crate::SharedPage>) -> Result<(), MemoryError> {
-        // This scalar only skips repeated binding; byte access still uses its
-        // original guards. No new ordering is imposed on normal guest loads.
-        if page.cgroup_ready.load(Relaxed) {
-            return Ok(());
+        if !page.cgroup_ready.load(Relaxed) {
+            self.resolve(Some(page))?;
         }
-        let mut owner = self.0.lock();
-        let mut physical = page.cgroup.lock();
-        let charge = if let Some(charge) = &*physical {
-            charge.clone()
-        } else if let Some(charge) = &owner.charge {
-            charge.clone()
-        } else {
-            PhysicalCharge::of_kind(self.1)?
-        };
-        *physical = Some(charge.clone());
-        owner.charge = Some(charge);
-        owner.bytes = Arc::downgrade(page);
-        Self::register_resources(&mut owner);
-        page.cgroup_ready.store(true, Relaxed);
         Ok(())
     }
     pub(super) fn retain_existing(&self, page: &Arc<crate::SharedPage>) {
-        if page.cgroup_ready.load(Relaxed) {
-            return;
+        if !page.cgroup_ready.load(Relaxed) {
+            self.link(page, true);
         }
-        let mut owner = self.0.lock();
-        owner.bytes = Arc::downgrade(page);
-        let mut physical = page.cgroup.lock();
-        if let Some(charge) = &*physical {
-            owner.charge = Some(charge.clone());
-        } else if let Some(charge) = &owner.charge {
-            *physical = Some(charge.clone());
-            page.cgroup_ready.store(true, Relaxed);
-        }
-        Self::register_resources(&mut owner);
+    }
+    fn link(&self, page: &Arc<crate::SharedPage>, retain: bool) {
+        let (previous, old, charge) = self.owner.edit(|owner| {
+            let previous = core::mem::replace(&mut owner.bytes, Arc::downgrade(page));
+            let pinned = if retain {
+                page.cgroup.edit(|slot| {
+                    if slot.is_none() && owner.charge.is_some() {
+                        *slot = owner.charge.clone();
+                        page.cgroup_ready.store(true, Relaxed);
+                    }
+                    slot.clone()
+                })
+            } else {
+                page.cgroup.read(Clone::clone)
+            };
+            let old = pinned.and_then(|charge| owner.charge.replace(charge));
+            (previous, old, owner.charge.clone().flatten())
+        });
+        drop((previous, old));
+        self.register_resources(&charge);
     }
     pub(super) fn invalidate(&self) {
-        let mut owner = self.0.lock();
-        let resources = core::mem::take(&mut owner.resources);
-        *owner = CacheOwner {
-            resources,
-            ..CacheOwner::default()
-        };
+        drop(self.owner.edit(core::mem::take));
     }
     pub(super) fn register_reclaimer(&self, resource: &Arc<dyn CgroupReclaim>) {
-        let mut owner = self.0.lock();
         let weak = Arc::downgrade(resource);
-        if !owner.resources.iter().any(|old| old.ptr_eq(&weak)) {
-            owner.resources.push(weak);
+        self.resources.edit(|resources| {
+            resources.retain(|old| old.strong_count() != 0);
+            if !resources.iter().any(|old| old.ptr_eq(&weak)) {
+                resources.push(weak.clone());
+            }
+        });
+        // Publish each side before sampling the other. Whichever arrives
+        // last connects them, with no callback in either metadata gate.
+        if let Some(physical) = self.existing() {
+            physical.register_reclaimer(resource);
         }
-        Self::register_resources(&mut owner);
     }
     pub(super) fn is_within(&self, group: &MemoryCgroup) -> bool {
-        self.0.try_lock().is_some_and(|owner| {
-            owner
-                .charge
-                .as_ref()
-                .and_then(|charge| charge.as_ref())
-                .and_then(|charge| charge.0.as_ref())
-                .is_some_and(|owner| owner.is_within(group))
-        })
+        self.physical_owner()
+            .is_some_and(|owner| owner.is_within(group))
     }
     pub(super) fn cancel_unused(&self) {
-        let mut owner = self.0.lock();
-        if owner.charge.as_ref().is_some_and(|charge| {
-            charge
-                .as_ref()
-                .is_none_or(|charge| Arc::strong_count(charge) == 1)
-        }) {
-            owner.charge = None;
-        }
+        drop(self.owner.edit(|owner| {
+            if owner.charge.as_ref().is_some_and(|charge| {
+                charge
+                    .as_ref()
+                    .is_none_or(|charge| Arc::strong_count(charge) == 1)
+            }) {
+                owner.charge.take()
+            } else {
+                None
+            }
+        }));
     }
 }
-
 #[cfg(test)]
 #[path = "cgroup_cache_tests.rs"]
 mod cache_tests;
@@ -1127,6 +1146,40 @@ mod tests {
         drop((next, allocation));
         assert_eq!(group.current(), 0);
     }
+    #[test]
+    fn simultaneous_alias_admission_spends_one_page_at_the_exact_limit() {
+        let group = MemoryCgroup::new(None);
+        group.set_limit(PAGE_SIZE as usize);
+        let bytes = Arc::new(crate::SharedPage::zero());
+        let aliases: Vec<_> = (0..16)
+            .map(|_| {
+                let alias = crate::MappedResidents::default();
+                alias.bind_cache(&bytes);
+                alias
+            })
+            .collect();
+        let gate = std::sync::Barrier::new(aliases.len());
+        std::thread::scope(|scope| {
+            for alias in &aliases {
+                scope.spawn(|| {
+                    let target = Arc::new(CgroupMemoryTarget::default());
+                    target.set(Some(group.clone()));
+                    let _scope = target.scope();
+                    gate.wait();
+                    alias.reserve_cache().unwrap();
+                    assert!(Arc::ptr_eq(&alias.physical_owner().unwrap(), &group));
+                });
+            }
+        });
+        assert_eq!(group.current(), PAGE_SIZE as usize);
+        assert_eq!(group.events.max.load(Relaxed), 0);
+        assert_eq!(group.events.oom.load(Relaxed), 0);
+        drop(aliases);
+        assert_eq!(group.current(), PAGE_SIZE as usize);
+        drop(bytes);
+        assert_eq!(group.current(), 0);
+    }
+
     #[test]
     fn physical_byte_pins_outlive_cache_invalidation_and_aliases_keep_one_owner() {
         let first = MemoryCgroup::new(None);

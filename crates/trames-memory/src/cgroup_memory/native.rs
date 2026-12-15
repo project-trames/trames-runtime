@@ -155,7 +155,7 @@ impl NativeCharge {
     }
     /// Transfer an already resident granule to its original physical lease.
     /// This is not a new allocation or a migration to the current task's group.
-    /// The original Charge's object lock makes each transfer unique.
+    /// The original Charge grants exclusive admission for this transfer.
     pub(crate) fn materialize(&self, offset: usize, resident: bool) -> Option<Arc<PhysicalCharge>> {
         let page = offset / PAGE_SIZE as usize;
         self.materialized[page / 64].fetch_or(1 << (page % 64), Relaxed);

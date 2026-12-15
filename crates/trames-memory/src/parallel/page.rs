@@ -162,8 +162,9 @@ pub struct MutablePage {
     reservation_written: AtomicU64,
     pub(crate) version: AtomicU64,
     // Cached file bytes retain their original physical charge owner.
-    pub(crate) cgroup:
-        parking_lot::Mutex<Option<Option<alloc::sync::Arc<crate::cgroup_memory::PhysicalCharge>>>>,
+    pub(crate) cgroup: crate::charge_cell::Cell<
+        Option<Option<alloc::sync::Arc<crate::cgroup_memory::PhysicalCharge>>>,
+    >,
     held: AtomicU64,
     #[cfg(test)]
     acquisitions: AtomicU64,

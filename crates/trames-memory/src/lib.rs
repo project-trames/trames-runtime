@@ -17,6 +17,7 @@ mod atomic;
 #[cfg(feature = "bench-internals")]
 pub mod benchmark;
 pub use atomic::AtomicOp;
+mod charge_cell;
 mod cpu_memory;
 mod user_abi;
 pub use user_abi::{UserAbi, UserMemoryAccess, X86_64UserMemory};

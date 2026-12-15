@@ -3,6 +3,7 @@
 //! Anonymous software zeros pay on write; file bytes and physical hardware
 //! exports pay on access. Worker frames retain the same per-page charge.
 use super::*;
+use crate::charge_cell::Cell;
 use alloc::sync::Arc;
 use core::{sync::atomic::AtomicBool, sync::atomic::AtomicU64, sync::atomic::AtomicUsize};
 use trames_execution::memory::residency::{Admission, AtomicResidency, Residency};
@@ -245,22 +246,47 @@ impl Account {
         Ok(())
     }
     fn release(&self, bytes: usize) {
+        self.refund(bytes);
+        self.notify_release();
+    }
+    // Keep the atomic refund in the same short edit as withdrawing RSS.
+    // The pressure callback must run after that edit.
+    fn refund(&self, bytes: usize) {
         // The count immediately before a release captures the charged high-water
         // mark without changing first-touch or already-resident guest accesses.
         let before = self.local.used.fetch_sub(bytes, Ordering::Relaxed);
         self.record_peak(before);
         if let Some(total) = &self.total {
             total.used.fetch_sub(bytes, Ordering::Relaxed);
-            if let Some(pressure) = total.pressure.get() {
-                pressure.released();
-            }
         }
+    }
+    fn notify_release(&self) {
+        if let Some(pressure) = self.total.as_ref().and_then(|total| total.pressure.get()) {
+            pressure.released();
+        }
+    }
+}
+// A tentative RSS ticket is returned on failed physical admission, a
+// superseding layout change, or an interrupted preparation.
+struct Ticket<'a>(&'a Account);
+impl<'a> Ticket<'a> {
+    fn reserve(account: &'a Account) -> Result<Self, MemoryError> {
+        account.take(PAGE_SIZE as usize)?;
+        Ok(Self(account))
+    }
+    fn commit(self) {
+        core::mem::forget(self)
+    }
+}
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        self.0.release(PAGE_SIZE as usize);
     }
 }
 pub(super) struct Charge {
     account: Arc<Account>,
     state: AtomicResidency,
-    ownership: parking_lot::Mutex<Ownership>,
+    ownership: Cell<Ownership>,
     major: AtomicBool,
 }
 #[derive(Clone, Default)]
@@ -274,10 +300,16 @@ impl Charge {
         Self::new(&self.account)
     }
     pub(super) fn retire_mapping(&self) {
-        let _owner = self.ownership.lock();
-        if self.state.load().owns_rss() {
+        let released = self.ownership.edit(|_| {
+            let rss = self.state.load().owns_rss();
             self.state.store(Residency::RETIRED);
-            self.account.release(PAGE_SIZE as usize);
+            if rss {
+                self.account.refund(PAGE_SIZE as usize);
+            }
+            rss
+        });
+        if released {
+            self.account.notify_release();
         }
         // Keep the physical lease on this old object until its last actual
         // snapshot/byte owner dies. RSS admission belongs to the replacement PTE.
@@ -298,26 +330,55 @@ impl Charge {
         old: &Self,
         private: bool,
     ) -> Result<Arc<Self>, MemoryError> {
+        Self::copy_to(account, old, Some(private))
+    }
+    // Rebinding a budget keeps the original physical lease. Fork alone
+    // introduces a new COW relationship, including uncharged root pages.
+    fn copy_to(
+        account: &Arc<Account>,
+        old: &Self,
+        fork: Option<bool>,
+    ) -> Result<Arc<Self>, MemoryError> {
         let native = old.state.load() == Residency::NATIVE;
         old.materialize_native_owner()?;
-        let mut owner = old.ownership.lock();
-        let state = old.state.load();
-        let resident = state.resident();
-        if resident {
-            account.take(PAGE_SIZE as usize)?;
+        let mut permit = old.ownership.claim()?;
+        loop {
+            let (state, cow, needs_root) = permit.sample(|owner| {
+                let state = old.state.load();
+                let cow = fork == Some(true)
+                    && (native || matches!(state, Residency::RESIDENT | Residency::FORK_SHARED))
+                    && owner.cache.is_none();
+                (state, cow, cow && owner.physical.is_none())
+            });
+            let ticket = state
+                .resident()
+                .then(|| Ticket::reserve(account))
+                .transpose()?;
+            let mut root = needs_root.then(crate::cgroup_memory::PhysicalCharge::root);
+            let Some(owner) = permit.commit(|owner| {
+                if needs_root {
+                    owner.physical = root.take();
+                }
+                owner.clone()
+            }) else {
+                continue;
+            };
+            let state = if fork.is_some() {
+                state.child(cow)
+            } else {
+                state
+            };
+            let page = Arc::new(Self {
+                account: account.clone(),
+                state: AtomicResidency::new(state),
+                ownership: Cell::new(owner),
+                major: AtomicBool::new(fork.is_none() && old.major.load(Ordering::Relaxed)),
+            });
+            if let Some(ticket) = ticket {
+                ticket.commit();
+            }
+            return Ok(page);
         }
-        let cow = private
-            && (native || matches!(state, Residency::RESIDENT | Residency::FORK_SHARED))
-            && owner.cache.is_none();
-        if cow && owner.physical.is_none() {
-            owner.physical = Some(crate::cgroup_memory::PhysicalCharge::root());
-        }
-        Ok(Arc::new(Self {
-            account: account.clone(),
-            state: AtomicResidency::new(state.child(cow)),
-            ownership: parking_lot::Mutex::new(owner.clone()),
-            major: AtomicBool::new(false),
-        }))
     }
     pub(super) fn fork_pending(&self) -> bool {
         match self.state.load() {
@@ -325,19 +386,20 @@ impl Charge {
             // Even an untouched native extent needs its block proof withdrawn
             // after fork: a later hardware store must not reach the child's
             // retained zero bytes. This marker carries no resident charge.
-            Residency::ABSENT => self.ownership.lock().physical.is_some(),
+            Residency::ABSENT => self.ownership.read(|owner| owner.physical.is_some()),
             _ => false,
         }
     }
     /// Called only after all child RSS admissions and fork policies succeeded.
     pub(super) fn commit_fork(&self) {
-        let owner = self.ownership.lock();
-        if owner.cache.is_none()
-            && owner.physical.is_some()
-            && self.state.load() == Residency::RESIDENT
-        {
-            self.state.store(Residency::FORK_SHARED);
-        }
+        self.ownership.edit(|owner| {
+            if owner.cache.is_none()
+                && owner.physical.is_some()
+                && self.state.load() == Residency::RESIDENT
+            {
+                self.state.store(Residency::FORK_SHARED);
+            }
+        });
     }
     pub(super) fn native(
         account: &Arc<Account>,
@@ -347,7 +409,7 @@ impl Charge {
         Arc::new(Self {
             account: account.clone(),
             state: AtomicResidency::new(Residency::NATIVE),
-            ownership: parking_lot::Mutex::new(Ownership {
+            ownership: Cell::new(Ownership {
                 native: Some((native.clone(), offset)),
                 ..Default::default()
             }),
@@ -358,30 +420,51 @@ impl Charge {
         if self.state.load() != Residency::NATIVE {
             return self.ensure();
         }
-        let mut owner = self.ownership.lock();
-        if self.state.load() == Residency::NATIVE {
-            self.take(&mut owner, false)?;
-        }
-        Ok(())
+        self.transfer_native(true)
     }
     fn materialize_native_owner(&self) -> Result<(), MemoryError> {
         if self.state.load() != Residency::NATIVE {
             return Ok(());
         }
-        let mut owner = self.ownership.lock();
-        if self.state.load() == Residency::NATIVE {
-            let (native, offset) = owner.native.as_ref().expect("native allocation owner");
-            let resident = native.page_resident(*offset)?;
-            if resident {
-                self.account.take(PAGE_SIZE as usize)?;
+        self.transfer_native(false)
+    }
+    fn transfer_native(&self, promote: bool) -> Result<(), MemoryError> {
+        let permit = self.ownership.claim()?;
+        let Some((native, offset)) = self.ownership.read(|owner| {
+            (self.state.load() == Residency::NATIVE)
+                .then(|| owner.native.clone().expect("native allocation owner"))
+        }) else {
+            // A concurrent fork can materialize an untouched extent as
+            // ABSENT between the optimistic read and this admission.
+            drop(permit);
+            return if promote { self.ensure() } else { Ok(()) };
+        };
+        let resident = promote || native.page_resident(offset)?;
+        let ticket = resident
+            .then(|| Ticket::reserve(&self.account))
+            .transpose()?;
+        // The native bitmap transfer is irreversible. A concurrent retirement
+        // can discard RSS, but must never cause a second materialization.
+        let mut physical = native.materialize(offset, resident);
+        let (old, extent, live) = self.ownership.edit(|owner| {
+            let live = self.state.load() == Residency::NATIVE;
+            let extent = owner.native.take();
+            let old = core::mem::replace(&mut owner.physical, physical.take());
+            if live {
+                self.state.store(if resident {
+                    Residency::RESIDENT
+                } else {
+                    Residency::ABSENT
+                });
             }
-            owner.physical = native.materialize(*offset, resident);
-            owner.native = None;
-            self.state.store(if resident {
-                Residency::RESIDENT
-            } else {
-                Residency::ABSENT
-            });
+            (old, extent, live)
+        });
+        drop((old, extent));
+        if live && resident {
+            ticket.unwrap().commit();
+            if promote {
+                self.record_fault();
+            }
         }
         Ok(())
     }
@@ -430,111 +513,60 @@ impl Charge {
         cache: Arc<crate::cgroup_memory::SharedCharge>,
         private: bool,
     ) {
-        let mut owner = self.ownership.lock();
-        if self.resident() {
-            owner.physical = cache.existing();
-        }
-        owner.cache = Some((cache, private));
-        if private && self.state.load() == Residency::RESIDENT {
-            self.state.store(Residency::PRIVATE_CACHE);
-        }
+        let mut next = Some((cache, private));
+        let old = self.ownership.edit(|owner| {
+            let prev = core::mem::replace(&mut owner.cache, next.take());
+            let old = if self.resident() {
+                let physical = owner.cache.as_ref().unwrap().0.existing();
+                core::mem::replace(&mut owner.physical, physical)
+            } else {
+                None
+            };
+            if private && self.state.load() == Residency::RESIDENT {
+                self.state.store(Residency::PRIVATE_CACHE);
+            }
+            (prev, old)
+        });
+        drop(old);
     }
     pub(super) fn invalidate_cache(&self, cache: &Arc<crate::cgroup_memory::SharedCharge>) {
-        let mut owner = self.ownership.lock();
-        if owner
-            .cache
-            .as_ref()
-            .is_some_and(|(original, _)| Arc::ptr_eq(original, cache))
-        {
-            owner.physical = None;
+        let (old, released) = self.ownership.edit(|owner| {
+            if !owner
+                .cache
+                .as_ref()
+                .is_some_and(|(original, _)| Arc::ptr_eq(original, cache))
+            {
+                return (None, false);
+            }
             self.account.reclaim_epoch.fetch_add(1, Ordering::Relaxed);
-            if matches!(
+            let rss = matches!(
                 self.state.load(),
                 Residency::RESIDENT | Residency::PRIVATE_CACHE
-            ) {
+            );
+            if rss {
                 self.state.store(Residency::ABSENT);
-                self.account.release(PAGE_SIZE as usize);
+                self.account.refund(PAGE_SIZE as usize);
             }
+            (owner.physical.take(), rss)
+        });
+        drop(old);
+        if released {
+            self.account.notify_release();
         }
     }
-    /// Replacing an RSS budget is not a physical page allocation or cgroup
-    /// migration. Preserve the original page/cache lease through that rebinding.
     fn reaccount(account: &Arc<Account>, old: &Self) -> Result<Arc<Self>, MemoryError> {
-        old.materialize_native_owner()?;
-        let owner = old.ownership.lock();
-        let state = old.state.load();
-        if state.resident() {
-            account.take(PAGE_SIZE as usize)?;
-        }
-        Ok(Arc::new(Self {
-            account: account.clone(),
-            state: AtomicResidency::new(if state == Residency::NATIVE {
-                Residency::RESIDENT
-            } else {
-                state
-            }),
-            ownership: parking_lot::Mutex::new(owner.clone()),
-            major: AtomicBool::new(old.major.load(Ordering::Relaxed)),
-        }))
+        Self::copy_to(account, old, None)
     }
     /// Cold I/O preflight only. The final atomic ensure remains authoritative;
     /// a peer already reserving this same page must not get a false quota error.
     pub(super) fn check_available(&self) -> Result<(), MemoryError> {
         if !self.state.load().needs_quota()
             || self.account.available() >= PAGE_SIZE as usize
-            || !self.state.load().needs_quota()
+            || self.ownership.idle(|_| self.state.load().needs_quota()) != Some(true)
         {
             Ok(())
         } else {
             Err(MemoryError::Limit)
-        }
-    }
-    fn take(&self, owner: &mut Ownership, write: bool) -> Result<(), MemoryError> {
-        self.account.take(PAGE_SIZE as usize)?;
-        let private = owner.cache.as_ref().is_some_and(|(_, private)| *private);
-        let physical = if let Some((native, offset)) = &owner.native {
-            Ok(native.materialize(*offset, true))
-        } else if private && write {
-            // A private file fault first reaches the original cache page, then
-            // creates its own page. Use the same leases for direct software,
-            // native and worker/hardware paths, including a first-access write.
-            owner
-                .cache
-                .as_ref()
-                .unwrap()
-                .0
-                .get()
-                .and_then(|_| crate::cgroup_memory::PhysicalCharge::new())
-        } else if let Some((cache, _)) = &owner.cache {
-            cache.get()
-        } else {
-            crate::cgroup_memory::PhysicalCharge::new()
-        };
-        match physical {
-            Ok(charge) => {
-                owner.native = None;
-                if owner.cache.is_some() && !(private && write) {
-                    self.account.reclaim_epoch.fetch_add(1, Ordering::Relaxed);
-                    if let Some(physical) = &charge {
-                        self.account.track_reclaimer(physical);
-                    }
-                }
-                owner.physical = charge;
-                if private && write {
-                    owner.cache = None;
-                }
-                self.state.store(if private && !write {
-                    Residency::PRIVATE_CACHE
-                } else {
-                    Residency::RESIDENT
-                });
-                self.record_fault();
-                Ok(())
-            }
-            Err(error) => {
-                self.account.release(PAGE_SIZE as usize);
-                Err(error)
-            }
         }
     }
     pub(super) fn ensure(&self) -> Result<(), MemoryError> {
@@ -551,29 +583,75 @@ impl Charge {
     }
     #[cold]
     fn admit(&self, write: bool) -> Result<(), MemoryError> {
-        let mut owner = self.ownership.lock();
-        match self.state.load().admission(write) {
-            Admission::Ready => return Ok(()),
-            Admission::FirstTouch => return self.take(&mut owner, write),
-            Admission::CheckForkOwner => {
-                // A surviving exclusive owner keeps its physical lease.
-                if owner
-                    .physical
-                    .as_ref()
-                    .is_some_and(|page| Arc::strong_count(page) > 1)
-                {
-                    owner.physical = crate::cgroup_memory::PhysicalCharge::new()?;
+        let mut permit = self.ownership.claim()?;
+        loop {
+            let (action, cache, shared) = permit.sample(|owner| {
+                let action = self.state.load().admission(write);
+                let shared = action == Admission::CheckForkOwner
+                    && owner
+                        .physical
+                        .as_ref()
+                        .is_some_and(|p| Arc::strong_count(p) > 1);
+                (action, owner.cache.clone(), shared)
+            });
+            if action == Admission::Ready {
+                return Ok(());
+            }
+            let first = action == Admission::FirstTouch;
+            let ticket = first.then(|| Ticket::reserve(&self.account)).transpose()?;
+            let private = cache.as_ref().is_some_and(|(_, private)| *private);
+            let detach = action == Admission::CopyCache || (first && private && write);
+            // A first private store reaches the cache and then obtains its
+            // own physical lease. Do not detach before both charges succeed.
+            let mut next = match action {
+                Admission::FirstTouch => match &cache {
+                    Some((cache, _)) if detach => {
+                        cache.get()?;
+                        crate::cgroup_memory::PhysicalCharge::new()?
+                    }
+                    Some((cache, _)) => cache.get()?,
+                    None => crate::cgroup_memory::PhysicalCharge::new()?,
+                },
+                Admission::CheckForkOwner if !shared => None,
+                Admission::CheckForkOwner | Admission::CopyCache => {
+                    crate::cgroup_memory::PhysicalCharge::new()?
                 }
+                Admission::Ready => unreachable!(),
+            };
+            let keep = action == Admission::CheckForkOwner && !shared;
+            let Some((old, link, tracked)) = permit.commit(|owner| {
+                let old = if keep {
+                    None
+                } else {
+                    core::mem::replace(&mut owner.physical, next.take())
+                };
+                let link = if detach { owner.cache.take() } else { None };
+                let tracked = if first && owner.cache.is_some() {
+                    self.account.reclaim_epoch.fetch_add(1, Ordering::Relaxed);
+                    owner.physical.clone()
+                } else {
+                    None
+                };
+                self.state.store(if private && !write {
+                    Residency::PRIVATE_CACHE
+                } else {
+                    Residency::RESIDENT
+                });
+                (old, link, tracked)
+            }) else {
+                continue;
+            };
+            if let Some(ticket) = ticket {
+                ticket.commit();
             }
-            Admission::CopyCache => {
-                // Charge before detaching. A failed COW must keep the cache link.
-                owner.physical = crate::cgroup_memory::PhysicalCharge::new()?;
-                owner.cache = None;
+            drop(permit);
+            drop((old, link));
+            if let Some(physical) = tracked {
+                self.account.track_reclaimer(&physical);
             }
+            self.record_fault();
+            return Ok(());
         }
-        self.state.store(Residency::RESIDENT);
-        self.record_fault();
-        Ok(())
     }
 }
 impl Drop for Charge {
@@ -861,6 +939,30 @@ mod tests {
     use super::*;
     use crate::{parallel::Registry, CpuMemory};
     const P: usize = PAGE_SIZE as usize;
+    #[test]
+    fn superseded_first_touch_refunds_the_ticket_and_does_not_revive_a_retired_mapping() {
+        let account = Account::new(PAGE_SIZE as usize);
+        let page = Charge::new(&account);
+        let mut permit = page.ownership.claim().unwrap();
+        permit.sample(|_| ());
+        let ticket = Ticket::reserve(&account).unwrap();
+        assert_eq!(account.available(), 0);
+        assert!(page.check_available().is_ok());
+        page.retire_mapping();
+        assert!(permit
+            .commit(|_| page.state.store(Residency::RESIDENT))
+            .is_none());
+        drop(ticket);
+        drop(permit);
+        page.ensure_write().unwrap();
+        assert_eq!(page.state.load(), Residency::RETIRED);
+        assert_eq!(account.available(), PAGE_SIZE as usize);
+        let fresh = page.fresh();
+        fresh.ensure_write().unwrap();
+        assert_eq!(account.available(), 0);
+        drop(fresh);
+        assert_eq!(account.available(), PAGE_SIZE as usize);
+    }
     #[test]
     fn zero_mapping_native_write_discard_remap_and_quota_follow_reached_pages() {
         let mut m = Memory::new(16 << 20);
