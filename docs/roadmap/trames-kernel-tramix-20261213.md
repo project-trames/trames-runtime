@@ -404,6 +404,8 @@
 
 **第二百四十三批进度**见 [AArch64 Guest 定时信号等待与 Debian 关机事务](../validation/common-kernel-guest-arm-shutdown-20261215.md)。M6 已将 rt_sigtimedwait 接入 Guest 调度器，原生 Linux 47 项和两端 Guest 282 项通过。12 次 Debian 关机均按顺序停止服务、等待同步子进程并读回关机记录。缺少 /proc/self/mountinfo，尚未验证实际卸载完成。
 
+**第二百四十四批进度**见 [AArch64 Guest 挂载表与持久卷卸载](../validation/common-kernel-guest-arm-mount-list-20261215.md)。M6 接入 /proc 挂载表、持久卷只读重挂载和同步卸载。HVF 与嵌套 KVM 的 12 次 Debian 关机和重启读回全部通过，6 份控制台日志均确认文件系统卸载完成。两端均验证等待同步期间新开文件会阻止卸载。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
