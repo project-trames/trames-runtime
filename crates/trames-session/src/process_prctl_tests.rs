@@ -141,7 +141,7 @@ fn residual_prctl_family_runs_without_join_and_proc_observes_name_before_drain()
         k.processes.insert(2, peer);
         assert!(k.parallel_epoch(&mut output, 1_000_000, true).unwrap());
         let root = k.processes.read(&1);
-        std::eprintln!(
+        trames_shared::eprintln!(
             "prctl CPUs={cpus} slots={slots} filtered={filtered} marker={:?} cohorts={} returned={:?} live_name={}",
             root.memory.read_array::<4>(0x2800).unwrap(),
             k.parallel_rounds,

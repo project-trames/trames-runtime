@@ -62,7 +62,8 @@ fn category(parts: &[String]) -> &'static str {
         ("time", "Instant" | "SystemTime" | "UNIX_EPOCH" | "SystemTimeError") => "clock",
         ("thread", _) => "execution",
         ("thread_local", _) => "tls",
-        ("print" | "println" | "eprint" | "eprintln" | "dbg", _) => "diagnostic",
+        ("eprintln", _) => "diagnostic-line",
+        ("print" | "println" | "eprint" | "dbg", _) => "diagnostic",
         ("panic", "catch_unwind") => "unwind",
         ("io", "" | "Error" | "ErrorKind" | "Result") => "io-error",
         (
@@ -122,7 +123,7 @@ struct Scan<'a> {
 
 fn destination(kind: &'static str, shared: Option<&'static str>) -> &'static str {
     match kind {
-        "clock" | "io-error" | "io-stream" | "hash" => shared.unwrap_or("std"),
+        "clock" | "io-error" | "io-stream" | "hash" | "diagnostic-line" => shared.unwrap_or("std"),
         "core" | "alloc" => kind,
         _ => "std",
     }
@@ -257,7 +258,8 @@ impl Scan<'_> {
                     && !matches!(name.as_str(), "vec" | "format")
                     && !matches!(tokens.get(i.wrapping_sub(1)),Some(TokenTree::Punct(p)) if matches!(p.as_char(),':'|'$'))
                 {
-                    self.changes.push((at..at, "std::".to_owned()));
+                    let root = destination(category(core::slice::from_ref(&name)), self.shared);
+                    self.changes.push((at..at, format!("{root}::")));
                     self.entries.push((at, "host-macro", name.clone()));
                 }
                 self.indirect.push((at, kind, name));
@@ -342,6 +344,7 @@ fn main() {
     for file in &files {
         let source = fs::read_to_string(file).unwrap();
         let shared = if file.ends_with("trames-shared/src/time.rs")
+            || file.ends_with("trames-shared/src/diagnostics.rs")
             || file.ends_with("trames-shared/src/io.rs")
             || file.ends_with("trames-shared/src/hash.rs")
             || file.ends_with("trames-shared/src/collections.rs")
@@ -441,6 +444,19 @@ fn f(){assert_eq!(std::mem::size_of::<u32>(),4,"std::time::Instant");}"#;
         assert!(audit.entries.iter().any(|(_, cat, _)| *cat == "core"));
     }
     #[test]
+    fn diagnostic_lines_cover_imports_and_macro_bodies_without_rewriting_the_adapter() {
+        let input = r#"use std::{eprintln as log, sync::Mutex};
+macro_rules! warn { () => { std::eprintln!("warn") } }
+fn f() { log!(); eprintln!(); }"#;
+        let out = scan(input, Some("trames_shared")).rewritten();
+        assert!(out.contains("use trames_shared::eprintln as log;"));
+        assert!(out.contains("use std::sync::Mutex;"));
+        assert_eq!(out.matches("trames_shared::eprintln!").count(), 2);
+        assert_eq!(scan(&out, Some("trames_shared")).rewritten(), out);
+        let adapter = "fn f() { std::eprintln!(); }";
+        assert_eq!(scan(adapter, None).rewritten(), adapter);
+    }
+    #[test]
     fn resource_streams_are_portable_and_host_calls_stay_visible() {
         let input = r#"#![no_std]
 use std::io::{Error as Failure, Read, stderr};
@@ -453,7 +469,8 @@ fn f() -> std::io::Result<()> { eprintln!("test"); std::println!(); Ok(()) }"#;
         assert!(out.contains("use std::io::stderr;"));
         assert!(!out.contains("use std::io::Read"));
         assert!(out.contains("trames_shared::io::Result<()>"));
-        assert!(out.contains("std::eprintln!"));
+        assert!(out.contains("trames_shared::eprintln!"));
+        assert!(out.contains("std::println!"));
         assert!(!out.contains("std::std"));
         assert_eq!(scan(&out, Some("trames_shared")).rewritten(), out);
         assert!(!scan("#![cfg_attr(not(test),no_std)]", None).no_std);

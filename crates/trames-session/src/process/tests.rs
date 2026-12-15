@@ -3073,7 +3073,7 @@ fn continuous_peers_cancel_at_control_checkpoints_and_commit_the_exact_budget() 
     assert!(k.instructions > 0);
     assert!(k.worker_chunks > 0);
     for limit in [1, 17, 65_539] {
-        std::eprintln!("checking continuous source budget {limit}");
+        trames_shared::eprintln!("checking continuous source budget {limit}");
         let mut k = spinning_peers();
         let began = Instant::now();
         let watchdog = began + Duration::from_secs(5);

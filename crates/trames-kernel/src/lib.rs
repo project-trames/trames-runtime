@@ -17,8 +17,8 @@ pub use trames_kernel_files as files;
 pub use trames_kernel_files::credentials;
 pub use trames_kernel_net as net;
 pub use trames_shared::{
-    allocation, collections, flows, hash, intervals, io, time, IoSignal, IoSubscription, IoWake,
-    Listeners, Readiness, ResourcePending, ResourceWait, WakeQueue,
+    allocation, collections, diagnostics, eprintln, flows, hash, intervals, io, time, IoSignal,
+    IoSubscription, IoWake, Listeners, Readiness, ResourcePending, ResourceWait, WakeQueue,
 };
 pub mod futex;
 pub mod identity;
@@ -36,6 +36,7 @@ pub mod scheduling;
 pub mod seccomp;
 pub mod signal;
 pub mod sync;
+pub mod syscall_trace;
 pub mod system_info;
 pub mod task;
 pub mod timers;

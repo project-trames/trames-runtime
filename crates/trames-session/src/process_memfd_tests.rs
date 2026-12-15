@@ -110,7 +110,7 @@ fn guest_memfd_creation_sparse_mapping_seals_aliases_and_reuse_stay_on_source() 
                 true
             )
             .unwrap());
-        std::eprintln!(
+        trames_shared::eprintln!(
             "memfd CPUs={cpus} slots={slots} filter={filtered} cohorts={} returned={:?} scopes={}",
             k.parallel_rounds,
             k.cohort_return_syscalls,

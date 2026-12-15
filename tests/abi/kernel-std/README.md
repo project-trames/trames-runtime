@@ -104,3 +104,10 @@ aliases bind the builder explicitly, so hashbrown's default-hasher feature
 and its constructors are unavailable. Check `--indirect` and both builds
 for implicit constructor calls. The dynamic boot path supplies one private
 sample per VM before the first table. Static probes must inject a test seed.
+
+The diagnostic-line rule rewrites explicit and unqualified `eprintln!`
+calls, grouped imports and macro bodies wherever the shared library is
+available. Hosted reexports the standard macro. The freestanding path
+retains records in a private diagnostic journal. Output to process streams
+and general `std::io::stderr` handles require manual review. For an already
+formatted, newline-terminated diagnostic use `trames_shared::diagnostics::line`.

@@ -90,6 +90,7 @@ pub extern "C" fn kernel_probe() -> u32 {
 }
 
 fn transaction() -> Result<(), u32> {
+    diagnostics()?;
     interval_index()?;
     hash_tables()?;
     syscall_policy()?;
@@ -2418,6 +2419,52 @@ fn interval_index() -> Result<(), u32> {
         || reader.contains(4096)
     {
         return Err(160);
+    }
+    Ok(())
+}
+
+fn diagnostics() -> Result<(), u32> {
+    use trames_kernel::{
+        diagnostics::JOURNAL,
+        execution::budget::{Budget, UNLIMITED},
+        syscall_trace::Trace,
+    };
+    let budget = Budget::new(Budget::after(black_box(UNLIMITED), 13_000_000));
+    let chunk = budget.claim(65536).ok_or(161u32)?;
+    budget.refund(chunk - 1);
+    if budget.available() != UNLIMITED || budget.precise() {
+        return Err(161);
+    }
+    let mut trace = Trace::default();
+    trace.enable(true);
+    trace.observe_entry();
+    trace.begin(black_box(42), 63, [7; 6]);
+    trace.suspend();
+    trace.suspend();
+    trace.begin(42, 999, [0; 6]);
+    trace.record((-4i64) as u64);
+    trace.replaced();
+    if trace.take_return(|| false) || !trace.take_return(|| true) || trace.take_return(|| true) {
+        return Err(162);
+    }
+    if trace.retained_number() != Some(63) {
+        return Err(163);
+    }
+    trace.flush();
+    trames_kernel::eprintln!("completed pid {}", black_box(42));
+    let expected = [
+        "trames pid 42 syscall 63(0x7, 0x7, 0x7, 0x7, 0x7, 0x7) = suspended/replaced\n",
+        "trames pid 42 syscall 63(0x7, 0x7, 0x7, 0x7, 0x7, 0x7) = -4\n",
+        "completed pid 42\n",
+    ];
+    let mut count = 0;
+    JOURNAL.drain(|r| {
+        if !r.truncated && expected.get(count) == Some(&r.text()) && r.sequence == count as u64 {
+            count += 1;
+        }
+    });
+    if count != expected.len() || JOURNAL.lost() != 0 || trace.retained_number().is_some() {
+        return Err(164);
     }
     Ok(())
 }

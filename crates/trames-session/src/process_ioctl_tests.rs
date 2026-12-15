@@ -284,7 +284,7 @@ fn descriptor_ioctl_family_finishes_on_source_workers_without_joined_dispatch() 
             )
             .unwrap());
         let root = k.processes.read(&1);
-        std::eprintln!("ioctl CPUs={cpus} slots={slots} filtered={filtered} marker={:?} cohorts={} scopes={} returned={:?}",root.memory.read_array::<4>(0x2800).unwrap(),k.parallel_rounds,k.vm_checkpoint_spaces,k.cohort_return_syscalls);
+        trames_shared::eprintln!("ioctl CPUs={cpus} slots={slots} filtered={filtered} marker={:?} cohorts={} scopes={} returned={:?}",root.memory.read_array::<4>(0x2800).unwrap(),k.parallel_rounds,k.vm_checkpoint_spaces,k.cohort_return_syscalls);
         assert_eq!(
             root.memory.read_array::<4>(0x2800).unwrap(),
             1u32.to_le_bytes()

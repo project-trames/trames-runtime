@@ -521,7 +521,7 @@ impl File {
         }
         let result = self.prepare(control, request, address, memory, output);
         if std::env::var_os("TRAMES_DXG_TRACE").is_some() {
-            std::eprintln!("[dxg] tgid={tgid} ioctl={request:#010x} result={result:?}");
+            trames_shared::eprintln!("[dxg] tgid={tgid} ioctl={request:#010x} result={result:?}");
         }
         result
     }
@@ -1010,7 +1010,7 @@ impl File {
                 let pointer = u64_at(&args, 8);
                 let size = u32_at(&args, 16) as usize;
                 if std::env::var_os("TRAMES_DXG_TRACE").is_some() {
-                    std::eprintln!("[dxg] query type={kind} bytes={size}");
+                    trames_shared::eprintln!("[dxg] query type={kind} bytes={size}");
                 }
                 if size == 0 || size > 128 * 1024 {
                     return Err(Errno(22));

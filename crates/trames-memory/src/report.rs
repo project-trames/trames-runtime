@@ -462,7 +462,7 @@ mod tests {
             memory.memory_report();
         }
         let elapsed = start.elapsed();
-        std::eprintln!("20k fragmented munmap + report: {elapsed:?}");
+        trames_shared::eprintln!("20k fragmented munmap + report: {elapsed:?}");
         assert_eq!(report.virtual_bytes(), 0);
         assert!(memory.regions().is_empty());
         assert!(

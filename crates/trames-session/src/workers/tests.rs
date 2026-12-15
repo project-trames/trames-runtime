@@ -3301,10 +3301,7 @@ fn gpu_calls_retire_once_on_the_calling_worker_and_owner_fallback_has_no_effects
             .unwrap()
             .unwrap();
         // Invalid transport faults before reserving/retiring the HLT.
-        assert_eq!(
-            control.budget.available(),
-            u64::from(function == 2)
-        );
+        assert_eq!(control.budget.available(), u64::from(function == 2));
         memory.commit_parallel().unwrap();
         if operation == 79 && context && function == 1 {
             assert_eq!(done.instructions, 4);

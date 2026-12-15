@@ -128,7 +128,7 @@ fn guest_msync_shared_aliases_private_and_unrelated_mms_complete_on_source() {
                 true
             )
             .unwrap());
-        std::eprintln!(
+        trames_shared::eprintln!(
             "msync CPUs={cpus} slots={slots} filter={filtered} cohorts={} returned={:?} scopes={}",
             k.parallel_rounds,
             k.cohort_return_syscalls,

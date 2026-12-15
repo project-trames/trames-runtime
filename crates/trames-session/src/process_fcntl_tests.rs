@@ -152,7 +152,7 @@ fn complete_fd_control_uses_original_credentials_and_seals_without_joined_dispat
             )
             .unwrap());
         let root = k.processes.get_mut(&1).unwrap();
-        std::eprintln!("fcntl CPUs={cpus} slots={slots} filter={filtered} cohorts={} returned={:?} marker={:?}",k.parallel_rounds,k.cohort_return_syscalls,root.memory.read_array::<4>(0x2800).unwrap());
+        trames_shared::eprintln!("fcntl CPUs={cpus} slots={slots} filter={filtered} cohorts={} returned={:?} marker={:?}",k.parallel_rounds,k.cohort_return_syscalls,root.memory.read_array::<4>(0x2800).unwrap());
         assert_eq!(
             root.memory.read_array::<4>(0x2800).unwrap(),
             1u32.to_le_bytes()

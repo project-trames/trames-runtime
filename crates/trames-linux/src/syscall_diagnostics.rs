@@ -22,7 +22,7 @@ impl Linux {
 impl SyscallDiagnostics {
     pub fn fault(&self, tgid: u32, fault: &impl core::fmt::Display) {
         if self.trace {
-            std::eprintln!("trames pid {}: {fault}", self.pid);
+            trames_shared::eprintln!("trames pid {}: {fault}", self.pid);
         }
         let name = self.name.bytes();
         let length = name.iter().position(|b| *b == 0).unwrap_or(15);

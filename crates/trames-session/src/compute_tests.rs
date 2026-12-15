@@ -67,7 +67,7 @@ fn run_case(input: PathBuf, enabled: bool, store: PathBuf, cpus: usize, stream: 
     runtime.cpu_count = cpus;
     let mut output = trames_linux::CapturedOutput::default();
     let exit = runtime.run(&mut output, 5_000_000_000).unwrap();
-    std::eprintln!(
+    trames_shared::eprintln!(
         "{}",
         serde_json::json!({"family":input.file_name().unwrap().to_string_lossy(),"enabled":enabled,"cpus":cpus,"calls":runtime.metrics.native.compute_calls,"worker_calls":runtime.metrics.native.worker_calls,"operations":runtime.metrics.native.compute_operations,"fallbacks":runtime.metrics.native.compute_fallbacks,"stream_steps":runtime.metrics.native.stream_native_operations,"stream_learns":runtime.metrics.native.stream_learn_operations})
     );

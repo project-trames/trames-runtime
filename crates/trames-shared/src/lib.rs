@@ -21,6 +21,9 @@ pub mod prelude {
     };
 }
 pub mod collections;
+pub mod diagnostics;
+#[cfg(feature = "hosted")]
+pub use diagnostics::eprintln;
 pub mod flows;
 pub mod hash;
 pub mod intervals;

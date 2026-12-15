@@ -130,7 +130,7 @@ fn caught_cpu_and_rejected_native_faults_restore_the_original_frame_on_source() 
                     )
                     .unwrap());
                 let root = k.processes.get_mut(&1).unwrap();
-                std::eprintln!("source-fault CPUs={cpus} slots={slots} filter={filtered} alt={alternate} kind={kind} cohorts={} marker={:?} returned={:?}", k.parallel_rounds, root.memory.read_array::<4>(0x2800).unwrap(), k.cohort_return_syscalls);
+                trames_shared::eprintln!("source-fault CPUs={cpus} slots={slots} filter={filtered} alt={alternate} kind={kind} cohorts={} marker={:?} returned={:?}", k.parallel_rounds, root.memory.read_array::<4>(0x2800).unwrap(), k.cohort_return_syscalls);
                 assert_eq!(
                     root.memory.read_array::<4>(0x2800).unwrap(),
                     1u32.to_le_bytes()

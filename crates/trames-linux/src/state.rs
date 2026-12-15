@@ -1787,7 +1787,7 @@ impl Linux {
             }
             self.exit_tid(memory);
             if trace {
-                std::eprintln!(
+                trames_shared::eprintln!(
                     "trames {} syscall {}: exit {}",
                     A::NAME,
                     entry.number,
@@ -1869,7 +1869,7 @@ impl Linux {
             A::unsupported(self, entry, raw.wrapping_neg() as u32);
         }
         if trace {
-            std::eprintln!(
+            trames_shared::eprintln!(
                 "trames {} syscall {}({:x?}) = {}",
                 A::NAME,
                 entry.number,

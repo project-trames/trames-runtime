@@ -649,7 +649,7 @@ mod tests {
                 rows.sort_unstable();
                 let publish = rows[32].0;
                 rows.sort_unstable_by_key(|row| row.1);
-                std::eprintln!(
+                trames_shared::eprintln!(
                     "writers={count} packed={mode} publish_ns={publish} publish_and_commit_ns={}",
                     rows[32].1
                 );

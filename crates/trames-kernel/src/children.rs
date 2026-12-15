@@ -1124,7 +1124,7 @@ mod tests {
         let samples = samples.lock().unwrap();
         assert_eq!(samples.len(), 256);
         let span = samples.iter().max().unwrap() - samples.iter().min().unwrap();
-        std::eprintln!("256 retirement callback stack marker span: {span} bytes");
+        trames_shared::eprintln!("256 retirement callback stack marker span: {span} bytes");
         assert!(span < 4096, "callback stack grew by {span} bytes");
     }
     #[test]

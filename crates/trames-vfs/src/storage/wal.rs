@@ -538,7 +538,7 @@ mod store_tests {
         assert_eq!(fs::read(store.0.join("manifest")).unwrap(), baseline);
         let final_bytes = super::super::test_image(&store.0).len();
         let journal = fs::metadata(store.0.join("manifest.wal")).unwrap().len();
-        std::eprintln!(
+        trames_shared::eprintln!(
             "200 small files: WAL {journal} bytes; equivalent full publications {full_bytes} bytes"
         );
         assert!(

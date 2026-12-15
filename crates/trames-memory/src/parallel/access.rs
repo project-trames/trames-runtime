@@ -37,10 +37,10 @@ mod read_stats {
     struct Counters([Cell<u64>; 16]);
     impl Drop for Counters {
         fn drop(&mut self) {
-            std::eprintln!("interpreter-read-routes constant={} raw={} private={} locked_file={} locked_zero={} locked_ram={} other={}",
+            trames_shared::eprintln!("interpreter-read-routes constant={} raw={} private={} locked_file={} locked_zero={} locked_ram={} other={}",
                 self.0[0].get(), self.0[1].get(), self.0[2].get(), self.0[3].get(), self.0[4].get(), self.0[5].get(), self.0[6].get());
-            std::eprintln!("interpreter-read-declines no_epoch={} ownership={} backing={} zero={} monitored={} unprepared={} geometry={}", self.0[7].get(),self.0[8].get(),self.0[9].get(),self.0[10].get(),self.0[11].get(),self.0[12].get(),self.0[13].get());
-            std::eprintln!(
+            trames_shared::eprintln!("interpreter-read-declines no_epoch={} ownership={} backing={} zero={} monitored={} unprepared={} geometry={}", self.0[7].get(),self.0[8].get(),self.0[9].get(),self.0[10].get(),self.0[11].get(),self.0[12].get(),self.0[13].get());
+            trames_shared::eprintln!(
                 "interpreter-read-pinned hits={} zero_hits={}",
                 self.0[14].get(),
                 self.0[15].get()

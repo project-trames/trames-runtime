@@ -1921,7 +1921,7 @@ impl<C: Cpu> Kernel<C> {
         }
         if !traced && !p.signals.force_fault(fault_info) {
             if pid == 1 {
-                std::eprintln!("trames: {fault}");
+                trames_shared::eprintln!("trames: {fault}");
             }
             self.exit(pid, p, fault_info.signal as i32);
             return;
@@ -3814,7 +3814,7 @@ impl<C: Cpu> Kernel<C> {
         match outcome {
             SliceOutcome::Fault(e) => {
                 if p.linux.trace {
-                    std::eprintln!("trames pid {id}: {e}");
+                    trames_shared::eprintln!("trames pid {id}: {e}");
                 }
                 if account {
                     self.instructions += p.cpu.fault_retired();
@@ -4892,10 +4892,10 @@ impl<C: Cpu> Kernel<C> {
                 ),
             );
             if p.linux.trace {
-                std::eprintln!("trames pid {}: {fault}", done.pid);
+                trames_shared::eprintln!("trames pid {}: {fault}", done.pid);
             }
             if done.pid == 1 {
-                std::eprintln!("trames: {fault}");
+                trames_shared::eprintln!("trames: {fault}");
             }
         }
         if let Some((pc, module, function)) = done.rejected_native {

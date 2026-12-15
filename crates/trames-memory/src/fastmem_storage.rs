@@ -707,7 +707,7 @@ mod tests {
             })
             .collect();
         let growth = map_count().saturating_sub(before);
-        std::eprintln!("fastmem 256 MiB: {count} random-order canonical granules + aliases, VMA growth {growth}");
+        trames_shared::eprintln!("fastmem 256 MiB: {count} random-order canonical granules + aliases, VMA growth {growth}");
         assert!(growth < 1024, "per-page VMA growth: {growth}");
         drop(bindings);
         drop(owners);
