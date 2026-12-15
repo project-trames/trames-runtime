@@ -1500,7 +1500,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                             unreachable!("production CPU execution requires source resources");
                         }
                     }
-                    work.control.remaining.fetch_add(credit, Ordering::Relaxed);
+                    work.control.refund(credit);
                     drop(perf_execution);
                     let elapsed = began.elapsed();
                     if let Some(share) = cpu_share { share.account(elapsed); }

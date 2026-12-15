@@ -4346,7 +4346,7 @@ impl<C: Cpu> Kernel<C> {
         if chosen.is_empty() {
             return Ok(false);
         }
-        let remaining = limit.saturating_sub(self.instructions);
+        let remaining = trames_kernel::execution::budget::Budget::after(limit, self.instructions);
         if remaining == 0 {
             return if terminal {
                 Err(RuntimeError::BudgetExceeded(limit))

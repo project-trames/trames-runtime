@@ -2062,7 +2062,7 @@ fn shared_futex_alias_requeue_and_wake_release_one_slot_with_exact_svc_retiremen
         results[1].outcome
     );
     assert_eq!(results.iter().map(|r| r.instructions).sum::<u64>(), 13);
-    assert_eq!(control.remaining.load(Ordering::Relaxed), 987);
+    assert_eq!(control.budget.available(), 987);
     assert!(results
         .iter()
         .all(|r| r.serviced_syscalls == 0 && r.waiting.is_none()));
@@ -2206,7 +2206,7 @@ fn cohort_wait_wake_and_yield_release_one_host_slot_without_a_checkpoint() {
         results[1].outcome
     );
     assert_eq!(results.iter().map(|r| r.instructions).sum::<u64>(), 9);
-    assert_eq!(control.remaining.load(Ordering::Relaxed), 991);
+    assert_eq!(control.budget.available(), 991);
     assert_eq!(results.iter().map(|r| r.assignments).sum::<u64>(), 3);
     assert!(results
         .iter()
@@ -2333,7 +2333,7 @@ fn byte_resource_and_epoll_handoff_release_one_slot_and_retire_each_svc_once() {
         assert_eq!(results[0].cpu.x(0), if mode == 1 { 8 } else { 1 });
         assert_eq!(results[1].cpu.x(19), if mode == 1 { 8 } else { 1 });
         assert_eq!(results.iter().map(|r| r.instructions).sum::<u64>(), 7);
-        assert_eq!(control.remaining.load(Ordering::Relaxed), 93);
+        assert_eq!(control.budget.available(), 93);
         assert_eq!(results.iter().map(|r| r.direct_syscalls).sum::<u64>(), 2);
         assert!(results
             .iter()
@@ -2395,7 +2395,7 @@ fn epoll_timeout_reuses_pending_call_without_retiring_a_second_svc() {
         result.cpu.x(8),
         result.outcome
     );
-    assert_eq!(control.remaining.load(Ordering::Relaxed), 97);
+    assert_eq!(control.budget.available(), 97);
 }
 
 #[test]
@@ -2479,7 +2479,7 @@ fn log_readers_park_and_resume_on_one_slot_without_services_or_svc_replay() {
         assert_eq!((done[0].io_waits, done[0].resumes), (1, 1));
         assert!(done[0].cpu.x(0) > 4 && done[0].cpu.x(0) < 1024);
         assert_eq!(done.iter().map(|d| d.instructions).sum::<u64>(), 6);
-        assert_eq!(control.remaining.load(Ordering::Relaxed), 994);
+        assert_eq!(control.budget.available(), 994);
         assert_eq!(done.iter().map(|d| d.direct_syscalls).sum::<u64>(), 2);
         assert!(done
             .iter()
@@ -2563,7 +2563,7 @@ fn blocking_flock_releases_one_host_slot_and_retires_each_svc_once() {
     assert_eq!(done[0].cpu.x(0), 0);
     assert_eq!(done.iter().map(|d| d.fd_syscalls).sum::<u64>(), 2);
     assert_eq!(done.iter().map(|d| d.instructions).sum::<u64>(), 6);
-    assert_eq!(control.remaining.load(Ordering::Relaxed), 994);
+    assert_eq!(control.budget.available(), 994);
     assert!(done
         .iter()
         .all(|d| d.serviced_syscalls == 0 && d.io.is_none()));
@@ -2751,7 +2751,7 @@ fn timer_read_epoll_and_ppoll_rearm_and_wake_on_one_host_slot_without_services()
         assert_eq!(done[0].cpu.x(0), if mode == 0 { 8 } else { 1 },
                 "mode={mode} first pc={:x} outcome={:?} peer pc={:x} outcome={:?} x0={} x8={} x19={} instructions={} remaining={} input={} timer={:?} io_waits={} resumes={}",
                 done[0].cpu.pc,done[0].outcome,done[1].cpu.pc,done[1].outcome,done[1].cpu.x(0),done[1].cpu.x(8),done[1].cpu.x(19),
-                done.iter().map(|d|d.instructions).sum::<u64>(),control.remaining.load(Ordering::Relaxed),memory.read_u64(0x3118).unwrap(),vfs.timerfd_get(timer),done[0].io_waits,done[0].resumes);
+                done.iter().map(|d|d.instructions).sum::<u64>(),control.budget.available(),memory.read_u64(0x3118).unwrap(),vfs.timerfd_get(timer),done[0].io_waits,done[0].resumes);
         assert_eq!(done[1].cpu.x(19), 0);
         assert!(done[0].io_waits >= 1 && done[0].resumes >= 1);
         assert!(done.iter().all(|d| d.serviced_syscalls == 0));
@@ -3118,7 +3118,7 @@ fn local_syscalls_continue_with_exact_budget_and_fall_back_before_mutations() {
             .unwrap()
             .unwrap();
         assert_eq!(done.instructions, budget);
-        assert_eq!(control.remaining.load(Ordering::Relaxed), 0);
+        assert_eq!(control.budget.available(), 0);
         assert_eq!(done.syscalls, u64::from(budget >= 2));
         assert_eq!(done.cpu.x(19), 0x1234);
         assert_eq!(done.cpu.tpidr_el0, 0x5678);
@@ -3192,7 +3192,7 @@ fn repeated_queries_run_without_a_coordinator_rendezvous() {
     assert_eq!(done.instructions, budget);
     assert_eq!(done.syscalls, budget.div_ceil(2));
     assert_eq!(done.cpu.x(0), 21);
-    assert_eq!(control.remaining.load(Ordering::Relaxed), 0);
+    assert_eq!(control.budget.available(), 0);
     assert!(matches!(done.outcome, Some(SliceOutcome::Yield { .. })));
 }
 
@@ -3302,7 +3302,7 @@ fn gpu_calls_retire_once_on_the_calling_worker_and_owner_fallback_has_no_effects
             .unwrap();
         // Invalid transport faults before reserving/retiring the HLT.
         assert_eq!(
-            control.remaining.load(Ordering::Relaxed),
+            control.budget.available(),
             u64::from(function == 2)
         );
         memory.commit_parallel().unwrap();
@@ -3463,7 +3463,7 @@ fn gpu_context_wait_releases_one_slot_and_unlock_wakes_an_otherwise_idle_cohort_
     pool.launch(0, epoch.clone()).unwrap();
     epoch.await_gpu_park(1);
     assert!(!control.stopped());
-    assert_eq!(control.remaining.load(Ordering::Relaxed), 97);
+    assert_eq!(control.budget.available(), 97);
     drop(lease);
     assert!(matches!(
         pool.event_timeout(Duration::from_secs(2)).unwrap(),
@@ -3475,7 +3475,7 @@ fn gpu_context_wait_releases_one_slot_and_unlock_wakes_an_otherwise_idle_cohort_
     assert_eq!(done.gpu.waits, 1);
     assert_eq!(done.native.calls, 1);
     assert_eq!(done.native.checkpoint_retries, 0);
-    assert_eq!(control.remaining.load(Ordering::Relaxed), 94);
+    assert_eq!(control.budget.available(), 94);
     assert!(done.gpu_pending.is_none());
     memory.commit_parallel().unwrap();
     assert_eq!(memory.read_array::<24>(0x3000).unwrap(), [0; 24]);
@@ -3572,7 +3572,7 @@ fn a_native_peer_runs_while_gpu_lock_is_held_and_stop_cancels_only_the_unstarted
     assert_eq!(gpu.cpu.pc, 0x100c);
     assert!(gpu.gpu_pending.is_none());
     assert_eq!(peer.native.function_calls[2], 1);
-    assert_eq!(control.remaining.load(Ordering::Relaxed), 91);
+    assert_eq!(control.budget.available(), 91);
     memory.commit_parallel().unwrap();
     peer_memory.commit_parallel().unwrap();
     assert_eq!(memory.read_array::<32>(0x3000).unwrap(), [0xa5; 32]);
@@ -3622,7 +3622,7 @@ fn adopted_gpu_completion_never_replays_or_retires_its_accepted_hlt_twice_case(p
     assert_eq!(done.gpu.errors, 1);
     assert_eq!(done.gpu.peer_instructions, 37);
     assert!(done.gpu_pending.is_none());
-    assert_eq!(control.remaining.load(Ordering::Relaxed), 98);
+    assert_eq!(control.budget.available(), 98);
 }
 
 #[test]
@@ -3675,7 +3675,7 @@ fn deferred_native_reserves_hlt_before_effects_and_unstable_code_never_enters_bo
         Some(SliceOutcome::NativeCall { pc: 0x100c, .. })
     ));
     assert_eq!(done.instructions, 3);
-    assert_eq!(control.remaining.load(Ordering::Relaxed), 0);
+    assert_eq!(control.budget.available(), 0);
     assert_eq!(done.cpu.pc, 0x100c);
     assert_eq!((done.cpu.x(0), done.cpu.x(1)), (0x2000, 7));
     assert_eq!(done.native.checkpoint_retries, 1);
@@ -3820,7 +3820,7 @@ fn native_returns_continue_locally_with_exact_retirement_and_guest_state() {
             .unwrap()
             .unwrap();
         assert_eq!(done.instructions, budget);
-        assert_eq!(control.remaining.load(Ordering::Relaxed), 0);
+        assert_eq!(control.budget.available(), 0);
         assert_eq!(done.cpu.x(19), 0x1234);
         assert_eq!(done.cpu.sp(), 0x3000);
         assert_eq!(done.cpu.tpidr_el0, 0x5678);
@@ -3870,7 +3870,7 @@ fn native_oversized_and_protection_faults_refund_their_credit_case(profile: bool
     assert_eq!(done.cpu.x(1), 7);
     assert_eq!(done.native.fallbacks, 0);
     assert_eq!(done.native.faults, 1);
-    assert_eq!(control.remaining.load(Ordering::Relaxed), 1);
+    assert_eq!(control.budget.available(), 1);
     memory.commit_parallel().unwrap();
     assert_eq!(memory.read_array::<128>(0x2000).unwrap(), [0; 128]);
     let control = Arc::new(Control::new(4));
@@ -3882,7 +3882,7 @@ fn native_oversized_and_protection_faults_refund_their_credit_case(profile: bool
     assert_eq!(done.cpu.x(0), 0x2000);
     assert_eq!(done.cpu.x(1), 7);
     assert_eq!(done.native.faults, 1);
-    assert_eq!(control.remaining.load(Ordering::Relaxed), 1);
+    assert_eq!(control.budget.available(), 1);
     assert!(matches!(
         done.outcome,
         Some(SliceOutcome::Fault(trames_cpu::CpuFault::Memory {
@@ -3937,7 +3937,7 @@ fn concurrent_workers_share_an_exact_non_divisible_budget() {
         let a = pool.complete().unwrap();
         let b = pool.complete().unwrap();
         assert_eq!(a.instructions + b.instructions, budget);
-        assert_eq!(control.remaining.load(Ordering::Relaxed), 0);
+        assert_eq!(control.budget.available(), 0);
         assert_eq!(pool.active.load(Ordering::Relaxed), 0);
     }
 }
@@ -3963,7 +3963,7 @@ fn rejected_native_does_not_retire_and_stops_queued_peers() {
     ));
     assert_eq!(done.instructions, 0);
     assert_eq!(done.native.rejected, 1);
-    assert_eq!(control.remaining.load(Ordering::Relaxed), 1);
+    assert_eq!(control.budget.available(), 1);
     pool.dispatch(1, work(2, &[0x14000000], 0, control))
         .unwrap();
     let peer = pool.complete().unwrap();

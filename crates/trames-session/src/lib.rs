@@ -173,7 +173,9 @@ pub struct RuntimeOptions {
 }
 
 pub use trames_linux::image::{STACK_SIZE, STACK_TOP};
-pub const DEFAULT_INSTRUCTION_LIMIT: u64 = 10_000_000;
+/// Execution is unmetered unless the caller requests an exact diagnostic
+/// budget. Hardware and interpreter backends accept the same sentinel.
+pub const DEFAULT_INSTRUCTION_LIMIT: u64 = trames_kernel::execution::budget::UNLIMITED;
 
 #[derive(Debug)]
 pub enum RuntimeError {
@@ -1336,13 +1338,17 @@ mod accelerator_tests {
     use super::*;
     type Runtime = crate::Runtime<trames_cpu::Cpu>;
     #[test]
-    fn default_memory_runs_with_plain_output_on_every_execution_width() {
+    fn default_budgets_run_with_plain_output_on_every_execution_width() {
+        assert_eq!(DEFAULT_INSTRUCTION_LIMIT, u64::MAX);
         for cpus in [1, 4, 12] {
             let mut guest = runtime(8, Permissions::RW);
             guest.cpu_count = cpus;
             assert_eq!(guest.memory_limits, MemoryLimits::host_managed());
             let exit = guest
-                .run(&mut trames_linux::CapturedOutput::default(), 1000)
+                .run(
+                    &mut trames_linux::CapturedOutput::default(),
+                    DEFAULT_INSTRUCTION_LIMIT,
+                )
                 .unwrap();
             assert_eq!(exit.code, 0);
             assert_eq!(guest.memory.read_array::<8>(0x2000).unwrap(), [0x91; 8]);

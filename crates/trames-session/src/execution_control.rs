@@ -3,7 +3,8 @@
 //!
 //! Production admission only runs or closes. Bounded interpreter fixtures alone
 //! can suspend. Physical CPU interruption never authorizes host guest dispatch.
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
+use trames_kernel::execution::budget::Budget;
 
 const RUNNING: u8 = 0;
 #[cfg(all(test, trames_interpreter_conformance))]
@@ -21,9 +22,8 @@ pub(crate) enum End {
 pub(crate) struct Control {
     phase: AtomicU8,
     wake: std::sync::OnceLock<alloc::sync::Arc<trames_linux::HostWake>>,
-    pub(crate) remaining: AtomicU64,
+    pub(crate) budget: Budget,
     terminal_budget: bool,
-    precise: bool,
 }
 impl Control {
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -31,12 +31,12 @@ impl Control {
         Self::with_budget(budget, false)
     }
     pub(crate) fn with_budget(budget: u64, terminal_budget: bool) -> Self {
+        let budget = Budget::new(budget);
         Self {
             phase: AtomicU8::new(RUNNING),
             wake: Default::default(),
-            remaining: AtomicU64::new(budget),
-            terminal_budget: terminal_budget && budget != u64::MAX,
-            precise: budget != u64::MAX,
+            terminal_budget: terminal_budget && budget.precise(),
+            budget,
         }
     }
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -91,33 +91,25 @@ impl Control {
         self.phase.load(Ordering::Acquire) != RUNNING
     }
     pub(crate) fn refund(&self, instructions: u64) {
-        self.remaining.fetch_add(instructions, Ordering::Relaxed);
+        self.budget.refund(instructions);
     }
     pub(crate) fn precise_budget(&self) -> bool {
-        self.precise
+        self.budget.precise()
     }
     pub(crate) fn claim(&self) -> Option<u64> {
         if self.stopped() {
             return None;
         }
-        match self
-            .remaining
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                (left != 0).then(|| left.saturating_sub(super::workers::POLL_INSTRUCTIONS))
-            }) {
-            Ok(left) => Some(left.min(super::workers::POLL_INSTRUCTIONS)),
-            Err(_) => {
-                if !self.terminal_budget {
-                    self.finish_bounded_test();
-                }
-                None
-            }
+        let credit = self.budget.claim(super::workers::POLL_INSTRUCTIONS);
+        if credit.is_none() && !self.terminal_budget {
+            self.finish_bounded_test();
         }
+        credit
     }
     /// Zero unallocated credit may still belong to a running CPU. Only the
     /// queue's real quiescence boundary can declare a finite budget exhausted.
     pub(crate) fn budget_ready(&self) -> bool {
-        !self.terminal_budget || self.remaining.load(Ordering::Relaxed) != 0
+        !self.terminal_budget || self.budget.available() != 0
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub(crate) fn stop(&self) {
@@ -129,7 +121,7 @@ impl Control {
 mod tests {
     use super::*;
     #[test]
-    fn hard_limits_remain_precise_and_free_sessions_reclaim_partial_credit() {
+    fn hard_limits_remain_precise_and_free_sessions_skip_accounting() {
         let unlimited = Control::with_budget(u64::MAX, false);
         assert!(!unlimited.precise_budget());
         assert_eq!(unlimited.claim(), Some(65_536));
