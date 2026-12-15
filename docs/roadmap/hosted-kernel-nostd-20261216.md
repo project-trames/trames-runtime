@@ -83,6 +83,8 @@
 
 [第 316 批](../validation/common-kernel-hosted-memory-elf-20261216.md)让原有内存库和 ELF 装载器通过两种裸目标构建、链接与用户态执行。真实 Guest 页表和 exec 切换仍待验证。
 
+[第 317 批](../validation/common-kernel-hosted-socket-limits-20261216.md)移除普通套接字重复额度，共用命名空间监听规则。网络栈的宿主依赖、完整 VFS 和 Guest 命名空间仍在迁移。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
