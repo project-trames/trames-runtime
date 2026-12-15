@@ -432,6 +432,8 @@
 
 **第二百五十七批进度**见 [AArch64 Guest 进程映射与主线程栈](../validation/common-kernel-guest-arm-proc-maps-20261215.md)。M6 两种 ARM 后端的原版 Firefox 版本与帮助命令均通过。无头截图仍遇到大文件映射失败。
 
+**第二百五十八批进度**见 [AArch64 Guest 进程目录容量与回收](../validation/common-kernel-guest-arm-proc-capacity-20261215.md)。M6 移除固定的进程目录行数限制。原生 Linux 和两种 ARM 后端验证了 900 个已回收进程目录的保留与隔离。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
