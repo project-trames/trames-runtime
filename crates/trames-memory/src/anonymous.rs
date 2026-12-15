@@ -2,7 +2,7 @@
 //! Unreached anonymous addresses own range metadata, not page descriptors.
 use super::*;
 use alloc::sync::Arc;
-use std::sync::Mutex;
+use trames_shared::{intervals::Index, state::Catalog};
 
 // A worker cannot borrow coordinator-owned VFS objects. Retain only the
 // generation and virtual address until the existing mm checkpoint. Requests
@@ -50,16 +50,23 @@ pub(super) struct Resident {
     pub bytes: Arc<SharedPage>,
     pub charge: Arc<Charge>,
 }
-#[derive(Default)]
-struct NativeRanges {
-    ranges: BTreeMap<u64, NativeRange>,
-    refused: BTreeSet<(u64, usize)>,
+// An aligned hardware run and every constituent 4 KiB page share one
+// publication domain. Table snapshots pin the original owners while
+// residency probes or provider callbacks run outside that domain.
+#[derive(Clone, Default)]
+struct Shard {
+    pages: Index<Arc<Resident>>,
+    ranges: Index<NativeRange>,
+    // Each bit names a power-of-two length refused at this exact base.
+    refused: Index<u64>,
+    preparing: Index<u64>,
 }
 #[derive(Clone)]
 struct NativeRange {
     storage: Arc<dyn crate::HardwareRange>,
     charge: Arc<crate::cgroup_memory::NativeCharge>,
     cow_epoch: u64,
+    len: usize,
 }
 impl core::ops::Deref for NativeRange {
     type Target = dyn crate::HardwareRange;
@@ -67,201 +74,237 @@ impl core::ops::Deref for NativeRange {
         self.storage.as_ref()
     }
 }
+impl Shard {
+    fn covering(&self, address: u64) -> Option<(u64, &NativeRange)> {
+        let (&base, range) = self.ranges.range(..=address).next_back()?;
+        (address - base < range.len as u64).then_some((base, range))
+    }
+    fn overlaps(&self, base: u64, len: usize) -> bool {
+        self.ranges
+            .range(..base + len as u64)
+            .next_back()
+            .is_some_and(|(&at, r)| at + r.len as u64 > base)
+    }
+    fn refuse(&mut self, base: u64, len: usize) {
+        let bits = self.refused.get(&base).copied().unwrap_or_default();
+        self.refused.insert(base, bits | len as u64);
+    }
+    fn refused(&self, base: u64, len: usize) -> bool {
+        self.refused
+            .get(&base)
+            .is_some_and(|bits| bits & len as u64 != 0)
+    }
+    fn occupied(&self, base: u64, len: usize) -> bool {
+        self.pages.range(base..base + len as u64).next().is_some()
+    }
+}
+type ShardSlot = trames_shared::Published<Box<Catalog<Shard>>>;
 pub(super) struct Store {
-    pages: [parking_lot::RwLock<BTreeMap<u64, Arc<Resident>>>; 64],
+    // A sparse VMA does not allocate a table for every possible stripe.
+    shards: [ShardSlot; 64],
     account: Arc<Account>,
-    native: Option<Mutex<NativeRanges>>,
+    native: bool,
 }
 impl Drop for Store {
     fn drop(&mut self) {
-        if let Some(native) = &mut self.native {
-            // Teardown maintains lifetime hints without adding a whole-mm RSS
-            // query. Process accounting samples explicitly before destruction.
-            let native = native.get_mut().unwrap_or_else(|error| error.into_inner());
-            let bytes = native.ranges.values().map(|range| range.len()).sum();
+        if self.native {
+            // Unobserved destruction only updates the lifetime hint.
+            let bytes = self
+                .shards
+                .iter()
+                .filter_map(ShardSlot::get)
+                .map(|shard| shard.inspect(|s| s.ranges.iter().map(|(_, r)| r.len).sum::<usize>()))
+                .sum();
             self.account.note_native_retire(bytes);
         }
     }
 }
-fn store_shard(base: u64) -> usize {
-    ((base >> 12) ^ (base >> 18)) as usize & 63
-}
 impl Store {
     fn new(account: Arc<Account>) -> Arc<Self> {
         Arc::new(Self {
-            pages: core::array::from_fn(|_| parking_lot::RwLock::new(BTreeMap::new())),
-            native: account
-                .native_allowed()
-                .then(|| Mutex::new(NativeRanges::default())),
+            shards: core::array::from_fn(|_| ShardSlot::default()),
+            native: account.native_allowed(),
             account,
         })
     }
+    fn shard(&self, base: u64) -> &Catalog<Shard> {
+        self.stripe(base).get_or_publish(Default::default)
+    }
+    fn stripe(&self, base: u64) -> &ShardSlot {
+        // All eligible extents are aligned subsets of one hardware chunk.
+        // Without coarse admission keep the original page-level striping.
+        let index = if self.native {
+            base / HARDWARE_MAPPING_CHUNK_SIZE
+        } else {
+            base / PAGE_SIZE
+        };
+        &self.shards[((index ^ (index >> 6)) as usize) & 63]
+    }
     pub fn get(&self, base: u64) -> Arc<Resident> {
         self.get_with_slot(base, || None)
+    }
+    fn subpage(&self, r: &NativeRange, offset: usize) -> Arc<Resident> {
+        let storage = Arc::new(RangePage {
+            range: r.storage.clone(),
+            offset,
+        });
+        Arc::new(Resident {
+            bytes: Arc::new(SharedPage::from_hardware(storage)),
+            charge: Charge::native(&self.account, &r.charge, offset),
+        })
     }
     pub fn get_with_slot(
         &self,
         base: u64,
         slot: impl FnOnce() -> Option<Arc<crate::mmu::Slot>>,
     ) -> Arc<Resident> {
-        if self.native.is_some() {
-            return self.get_native(base, slot);
-        }
-        if let Some(resident) = self.lookup(base) {
-            return resident;
-        }
-        self.pages[store_shard(base)]
-            .write()
-            .entry(base)
-            .or_insert_with(|| {
-                Arc::new(Resident {
-                    bytes: Arc::new(SharedPage::from_owned(PageBytes::Zero, slot())),
-                    charge: Charge::new(&self.account),
-                })
-            })
-            .clone()
-    }
-    #[inline(never)]
-    fn get_native(
-        &self,
-        base: u64,
-        slot: impl FnOnce() -> Option<Arc<crate::mmu::Slot>>,
-    ) -> Arc<Resident> {
-        // An existing canonical page already excludes competing range admission.
-        // Its retained Arc needs only the page shard, not the range index lock.
-        if let Some(resident) = self.lookup(base) {
-            return resident;
-        }
-        let native = self.native.as_ref().map(|n| n.lock().unwrap());
-        let range = native
-            .as_ref()
-            .and_then(|n| n.ranges.range(..=base).next_back())
-            .filter(|(start, r)| base - **start < r.len() as u64);
-        self.pages[store_shard(base)]
-            .write()
-            .entry(base)
-            .or_insert_with(|| {
-                if let Some((&start, range)) = range {
-                    let storage = Arc::new(RangePage {
-                        range: range.storage.clone(),
-                        offset: (base - start) as usize,
-                    });
-                    Arc::new(Resident {
-                        bytes: Arc::new(SharedPage::from_hardware(storage)),
-                        charge: Charge::native(
-                            &self.account,
-                            &range.charge,
-                            (base - start) as usize,
-                        ),
-                    })
+        let shard = self.shard(base);
+        let mut slot = Some(slot);
+        let mut zero = None;
+        loop {
+            let (existing, range) = shard.inspect(|s| {
+                let page = s.pages.get(&base).cloned();
+                let range = if page.is_none() && self.native {
+                    s.covering(base).map(|(start, r)| (start, r.clone()))
                 } else {
-                    Arc::new(Resident {
-                        bytes: Arc::new(SharedPage::from_owned(PageBytes::Zero, slot())),
-                        charge: Charge::new(&self.account),
+                    None
+                };
+                (page, range)
+            });
+            if let Some(page) = existing {
+                return page;
+            }
+            let prepared = match &range {
+                Some((start, r)) => self.subpage(r, (base - *start) as usize),
+                None => zero
+                    .get_or_insert_with(|| {
+                        Arc::new(Resident {
+                            bytes: Arc::new(SharedPage::from_owned(
+                                PageBytes::Zero,
+                                slot.take().unwrap()(),
+                            )),
+                            charge: Charge::new(&self.account),
+                        })
                     })
+                    .clone(),
+            };
+            if let Some(winner) = shard.edit(|s| {
+                if let Some(page) = s.pages.get(&base) {
+                    return Some(page.clone());
                 }
-            })
-            .clone()
+                if self.native {
+                    match (s.covering(base), &range) {
+                        (None, None) => {}
+                        (Some((a, r)), Some((b, old)))
+                            if a == *b && Arc::ptr_eq(&r.charge, &old.charge) => {}
+                        _ => return None,
+                    }
+                }
+                s.pages.insert(base, prepared.clone());
+                Some(prepared.clone())
+            }) {
+                return winner;
+            }
+        }
     }
     pub fn lookup(&self, base: u64) -> Option<Arc<Resident>> {
-        self.pages[store_shard(base)].read().get(&base).cloned()
+        self.stripe(base)
+            .get()?
+            .inspect(|s| s.pages.get(&base).cloned())
     }
     pub fn remove(&self, base: u64) {
-        self.pages[store_shard(base)].write().remove(&base);
+        if let Some(shard) = self.stripe(base).get() {
+            drop(shard.edit(|s| s.pages.remove(&base)));
+        }
+    }
+    fn snapshots(&self, start: u64, end: u64) -> impl Iterator<Item = Shard> + '_ {
+        let first = self.stripe(start);
+        let span = if self.native {
+            HARDWARE_MAPPING_CHUNK_SIZE
+        } else {
+            PAGE_SIZE
+        };
+        let single = end > start && (end - 1) / span == start / span;
+        let shards = if single {
+            core::slice::from_ref(first)
+        } else {
+            &self.shards[..]
+        };
+        shards
+            .iter()
+            .filter_map(ShardSlot::get)
+            .map(|s| s.inspect(Clone::clone))
     }
     pub fn populated(&self, start: u64, end: u64) -> Vec<u64> {
         let mut out = Vec::new();
-        for shard in &self.pages {
+        for shard in self.snapshots(start, end) {
             out.extend(
                 shard
-                    .read()
+                    .pages
                     .range(start..end)
                     .filter_map(|(&base, p)| p.charge.present().then_some(base)),
             );
-        }
-        if let Some(native) = &self.native {
-            for (&base, r) in native.lock().unwrap().ranges.iter() {
+            for (&base, r) in shard
+                .ranges
+                .range((start & !(HARDWARE_MAPPING_CHUNK_SIZE - 1))..end)
+            {
                 out.extend(
                     r.populated_pages()
                         .into_iter()
                         .filter(|&offset| {
-                            offset < r.len() && offset.is_multiple_of(PAGE_SIZE as usize)
+                            offset < r.len && offset.is_multiple_of(PAGE_SIZE as usize)
                         })
                         .map(|offset| base + offset as u64)
                         .filter(|&at| at >= start && at < end),
                 );
             }
+        }
+        if self.native {
             out.sort_unstable();
             out.dedup();
         }
         out
     }
-    /// Observe residency without creating page descriptors. A native range
-    /// owns physical residency even after a 4 KiB wrapper has been created.
+    /// Native storage owns physical residency even after creating a wrapper.
     pub(super) fn residency(&self, start: u64, pages: &mut [u8]) -> Result<(), MemoryError> {
         let end = start + pages.len() as u64 * PAGE_SIZE;
-        if pages.len() == 1 {
-            pages[0] = u8::from(self.lookup(start).is_some_and(|p| p.charge.present()));
-        } else {
-            pages.fill(0);
-            for shard in &self.pages {
-                for (&at, p) in shard.read().range(start..end) {
-                    pages[((at - start) / PAGE_SIZE) as usize] = u8::from(p.charge.present());
-                }
+        pages.fill(0);
+        for shard in self.snapshots(start, end) {
+            for (&at, p) in shard.pages.range(start..end) {
+                pages[((at - start) / PAGE_SIZE) as usize] = u8::from(p.charge.present());
             }
-        }
-        if let Some(native) = &self.native {
-            let native = native.lock().unwrap();
-            let first = native
-                .ranges
-                .range(..=start)
-                .next_back()
-                .map_or(start, |(&at, _)| at);
-            for (&at, r) in native.ranges.range(first..end) {
+            let first = shard.covering(start).map_or(start, |(at, _)| at);
+            for (&at, r) in shard.ranges.range(first..end) {
                 let lo = start.max(at);
-                let hi = end.min(at + r.len() as u64);
-                if hi > lo {
-                    let indices =
-                        ((lo - start) / PAGE_SIZE) as usize..((hi - start) / PAGE_SIZE) as usize;
-                    r.residency((lo - at) as usize, &mut pages[indices])?;
-                }
+                let hi = end.min(at + r.len as u64);
+                let indices =
+                    ((lo - start) / PAGE_SIZE) as usize..((hi - start) / PAGE_SIZE) as usize;
+                r.residency((lo - at) as usize, &mut pages[indices])?;
             }
         }
         Ok(())
     }
-    /// Enumerate only present descriptors and admitted hardware extents. Virtual
-    /// reservations can span terabytes, so do not build a mincore vector for the VMA.
+    /// Enumerate only present descriptors and admitted hardware extents.
     pub(super) fn visit_resident(
         &self,
         start: u64,
         end: u64,
         mut visit: impl FnMut(u64),
     ) -> Result<(), MemoryError> {
-        let native = self.native.as_ref().map(|n| n.lock().unwrap());
-        for shard in &self.pages {
-            for (&base, page) in shard.read().range(start..end) {
-                if page.charge.resident()
-                    && !native.as_ref().is_some_and(|n| {
-                        n.ranges
-                            .range(..=base)
-                            .next_back()
-                            .is_some_and(|(&at, r)| base - at < r.len() as u64)
-                    })
-                {
+        for shard in self.snapshots(start, end) {
+            for (&base, page) in shard.pages.range(start..end) {
+                if page.charge.resident() && shard.covering(base).is_none() {
                     visit(base);
                 }
             }
-        }
-        if let Some(n) = native {
-            let first = n
-                .ranges
-                .range(..=start)
-                .next_back()
-                .map_or(start, |(&at, _)| at);
+            let first = shard.covering(start).map_or(start, |(at, _)| at);
+            if shard.ranges.is_empty() {
+                continue;
+            }
             let mut flags = [0u8; (HARDWARE_MAPPING_CHUNK_SIZE / PAGE_SIZE) as usize];
-            for (&at, r) in n.ranges.range(first..end) {
+            for (&at, r) in shard.ranges.range(first..end) {
                 let mut lo = at.max(start);
-                let hi = end.min(at + r.len() as u64);
+                let hi = end.min(at + r.len as u64);
                 while lo < hi {
                     let count = flags.len().min(((hi - lo) / PAGE_SIZE) as usize);
                     r.residency((lo - at) as usize, &mut flags[..count])?;
@@ -277,105 +320,101 @@ impl Store {
         Ok(())
     }
     pub fn native_contains(&self, address: u64) -> bool {
-        self.native.as_ref().is_some_and(|n| {
-            n.lock()
-                .unwrap()
-                .ranges
-                .range(..=address)
-                .next_back()
-                .is_some_and(|(&base, r)| address - base < r.len() as u64)
-        })
+        self.native
+            && self
+                .stripe(address)
+                .get()
+                .is_some_and(|shard| shard.inspect(|s| s.covering(address).is_some()))
     }
     pub fn hardware_block_range(
         &self,
         base: u64,
         len: usize,
     ) -> Option<Arc<dyn crate::HardwareRange>> {
-        if !self.account.native_allowed() {
+        if !self.native || !self.account.native_allowed() {
             return None;
         }
-        let native = self.native.as_ref()?.lock().unwrap();
-        // Only forks after this fresh range was admitted can introduce COW
-        // obligations in its bytes. An older fork elsewhere in the mm must not
-        // permanently disable blocks for subsequently allocated private RAM.
-        native
-            .ranges
-            .get(&base)
-            .filter(|r| r.cow_epoch == self.account.cow_epoch() && r.len() == len && r.is_live())
-            .map(|r| r.storage.clone())
+        let range = self
+            .stripe(base)
+            .get()?
+            .inspect(|s| s.ranges.get(&base).cloned())?;
+        (range.cow_epoch == self.account.cow_epoch() && range.len == len && range.is_live())
+            .then_some(range.storage)
     }
-
     pub fn export_range(
         &self,
         base: u64,
         len: usize,
         allocate: impl FnOnce() -> Result<Arc<dyn crate::HardwareRange>, MemoryError>,
     ) -> Result<Option<Arc<dyn crate::HardwareRange>>, MemoryError> {
-        if !self.account.native_allowed() {
+        if !self.native || !self.account.native_allowed() {
             return Ok(None);
         }
-        let Some(native) = &self.native else {
-            return Ok(None);
-        };
-        let mut native = native.lock().unwrap();
-        if let Some(r) = native.ranges.get(&base).cloned() {
+        let shard = self.shard(base);
+        let state = shard.inspect(Clone::clone);
+        if let Some(r) = state.ranges.get(&base) {
             if r.is_live() {
-                return Ok((r.len() == len && r.cow_epoch == self.account.cow_epoch())
-                    .then_some(r.storage));
+                return Ok((r.len == len && r.cow_epoch == self.account.cow_epoch())
+                    .then(|| r.storage.clone()));
             }
-            // The former VM is gone. Preserve only its populated subpages in
-            // the canonical store, then retire the coarse owner. Rebinding
-            // each SharedPage can release that old RAM instead of retaining
-            // a duplicate complete extent for the rest of the address space.
-            for offset in r
+            // Preserve reached subpages of a departed VM before retiring its
+            // range. Revalidate the owner after calling the provider.
+            let pages: Vec<_> = r
                 .populated_pages()
                 .into_iter()
-                .filter(|&a| a < r.len() && a.is_multiple_of(PAGE_SIZE as usize))
-            {
-                let address = base + offset as u64;
-                self.pages[store_shard(address)]
-                    .write()
-                    .entry(address)
-                    .or_insert_with(|| {
-                        let page = Arc::new(RangePage {
-                            range: r.storage.clone(),
-                            offset,
-                        });
-                        Arc::new(Resident {
-                            bytes: Arc::new(SharedPage::from_hardware(page)),
-                            charge: Charge::native(&self.account, &r.charge, offset),
-                        })
-                    });
-            }
-            if self.account.note_native_retire(r.len()) {
+                .filter(|&a| a < r.len && a.is_multiple_of(PAGE_SIZE as usize))
+                .map(|offset| (base + offset as u64, self.subpage(r, offset)))
+                .collect();
+            let removed = shard.edit(|s| {
+                if s.ranges
+                    .get(&base)
+                    .is_none_or(|live| !Arc::ptr_eq(&live.charge, &r.charge))
+                {
+                    return None;
+                }
+                for (at, page) in &pages {
+                    if !s.pages.contains_key(at) {
+                        s.pages.insert(*at, page.clone());
+                    }
+                }
+                s.refuse(base, len);
+                s.ranges.remove(&base)
+            });
+            if removed.is_some() && self.account.note_native_retire(r.len) {
                 self.account.peak_bytes();
             }
-            native.ranges.remove(&base);
-            native.refused.insert((base, len));
             return Ok(None);
         }
-        // An occupied page vetoes its containing block, but not disjoint
-        // smaller runs. Reject overlaps in either direction under the same
-        // lock used by individual page allocation.
-        if native.refused.contains(&(base, len))
-            || native
-                .ranges
-                .range(..base + len as u64)
-                .next_back()
-                .is_some_and(|(&at, r)| at + r.len() as u64 > base)
-        {
+        if state.refused(base, len) || state.overlaps(base, len) {
             return Ok(None);
         }
-        // Get and install take this object lock before the shards. No page can
-        // acquire a competing canonical allocation while a range is admitted.
-        if self
-            .pages
-            .iter()
-            .any(|s| s.read().range(base..base + len as u64).next().is_some())
-        {
-            native.refused.insert((base, len));
+        drop(state);
+        // An optional block may decline while another allocator is preparing
+        // an overlapping run. Ordinary page faults keep making progress.
+        let admitted = shard.edit(|s| {
+            if s.overlaps(base, len)
+                || s.preparing
+                    .range(..base + len as u64)
+                    .next_back()
+                    .is_some_and(|(_, &end)| end > base)
+            {
+                return false;
+            }
+            if s.occupied(base, len) {
+                s.refuse(base, len);
+                return false;
+            }
+            s.preparing.insert(base, base + len as u64);
+            true
+        });
+        if !admitted {
             return Ok(None);
         }
+        let mut reservation = Preparation {
+            shard,
+            base,
+            active: true,
+        };
         let range = allocate()?;
         if range.len() != len
             || !range.physical_address().is_multiple_of(len as u64)
@@ -383,16 +422,45 @@ impl Store {
         {
             return Err(MemoryError::InvalidRange);
         }
-        let charge = self.account.register_native(&range);
-        native.ranges.insert(
-            base,
-            NativeRange {
-                storage: range.clone(),
-                charge,
-                cow_epoch: self.account.cow_epoch(),
-            },
-        );
-        Ok(Some(range))
+        if !self.account.native_allowed() || shard.inspect(|s| s.occupied(base, len)) {
+            return Ok(None);
+        }
+        let candidate = NativeRange {
+            storage: range.clone(),
+            charge: self.account.register_native(&range),
+            cow_epoch: self.account.cow_epoch(),
+            len,
+        };
+        let installed = shard.edit(|s| {
+            s.preparing.remove(&base);
+            if s.occupied(base, len) {
+                s.refuse(base, len);
+                return false;
+            }
+            s.ranges.insert(base, candidate.clone());
+            true
+        });
+        reservation.active = false;
+        if installed {
+            Ok(Some(range))
+        } else {
+            self.account.note_native_retire(len);
+            Ok(None)
+        }
+    }
+}
+
+// Unwind, validation failure and provider errors all release the same claim.
+struct Preparation<'a> {
+    shard: &'a Catalog<Shard>,
+    base: u64,
+    active: bool,
+}
+impl Drop for Preparation<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.shard.edit(|s| s.preparing.remove(&self.base));
+        }
     }
 }
 
@@ -557,49 +625,66 @@ impl Anonymous {
     pub fn prune(&self, changes: &[Retirement]) {
         let mut sampled_account = None;
         for change in changes {
-            if let Some(native) = &change.store.native {
-                let mut native = native.lock().unwrap();
-                let first = change.start & !(HARDWARE_MAPPING_CHUNK_SIZE - 1);
-                let candidates: Vec<_> = native
-                    .ranges
-                    .range(first..change.end)
-                    .map(|(&base, r)| (base, r.len() as u64))
-                    .collect();
-                for (base, len) in candidates {
-                    if !self
-                        .overlapping(base, base + len)
-                        .iter()
-                        .any(|(_, r)| Arc::ptr_eq(&r.store, &change.store))
-                    {
-                        let account = &change.store.account;
-                        if account.note_native_retire(len as usize)
-                            && sampled_account != Some(Arc::as_ptr(account))
-                        {
-                            account.peak_bytes();
-                            sampled_account = Some(Arc::as_ptr(account));
-                        }
-                        native.ranges.remove(&base);
-                    }
-                }
-            }
             #[cfg(test)]
             note_prune_scope();
             let mut released = Vec::new();
-            for shard in &change.store.pages {
-                let mut pages = shard.write();
-                let retired: Vec<_> = pages
+            let first = change.start & !(HARDWARE_MAPPING_CHUNK_SIZE - 1);
+            for shard in change.store.shards.iter().filter_map(ShardSlot::get) {
+                let snapshot = shard.inspect(Clone::clone);
+                let retired: Vec<_> = snapshot
+                    .pages
                     .range(change.start..change.end)
-                    .filter_map(|(&base, _)| {
+                    .filter_map(|(&base, page)| {
                         #[cfg(test)]
                         note_prune_visit();
                         (!self
                             .containing(base)
                             .is_some_and(|(_, r)| Arc::ptr_eq(&r.store, &change.store)))
-                        .then_some(base)
+                        .then_some((base, page.clone()))
                     })
                     .collect();
-                for base in retired {
-                    released.push((base, pages.remove(&base).unwrap()));
+                let ranges: Vec<_> = snapshot
+                    .ranges
+                    .range(first..change.end)
+                    .filter_map(|(&base, r)| {
+                        (!self
+                            .overlapping(base, base + r.len as u64)
+                            .iter()
+                            .any(|(_, range)| Arc::ptr_eq(&range.store, &change.store)))
+                        .then_some((base, r.charge.clone()))
+                    })
+                    .collect();
+                drop(snapshot);
+                if retired.is_empty() && ranges.is_empty() {
+                    continue;
+                }
+                let (pages, extents) = shard.edit(|s| {
+                    let mut pages = Vec::new();
+                    let mut extents = Vec::new();
+                    for (base, page) in &retired {
+                        if s.pages.get(base).is_some_and(|p| Arc::ptr_eq(p, page)) {
+                            pages.push((*base, s.pages.remove(base).unwrap()));
+                        }
+                    }
+                    for (base, charge) in &ranges {
+                        if s.ranges
+                            .get(base)
+                            .is_some_and(|r| Arc::ptr_eq(&r.charge, charge))
+                        {
+                            extents.push(s.ranges.remove(base).unwrap());
+                        }
+                    }
+                    (pages, extents)
+                });
+                released.extend(pages);
+                let account = &change.store.account;
+                for extent in &extents {
+                    if account.note_native_retire(extent.len)
+                        && sampled_account != Some(Arc::as_ptr(account))
+                    {
+                        account.peak_bytes();
+                        sampled_account = Some(Arc::as_ptr(account));
+                    }
                 }
             }
             // Keep native reclamation contiguous across the 64 cache shards.
@@ -924,6 +1009,7 @@ pub(crate) fn note_index_visit() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     #[test]
     fn pruning_releases_native_owners_in_address_order_outside_shard_locks() {
         #[repr(align(4096))]
@@ -950,7 +1036,11 @@ mod tests {
         impl Drop for Probe {
             fn drop(&mut self) {
                 let store = self.store.upgrade().unwrap();
-                let unlocked = store.pages.iter().all(|shard| shard.try_write().is_some());
+                let unlocked = store
+                    .shards
+                    .iter()
+                    .filter_map(ShardSlot::get)
+                    .all(|shard| shard.inspect(|s| s.pages.is_empty()));
                 self.retired.lock().unwrap().push((self.base, unlocked));
             }
         }
@@ -965,13 +1055,13 @@ mod tests {
                 store: Arc::downgrade(&store),
                 retired: retired.clone(),
             }));
-            store.pages[store_shard(base)].write().insert(
-                base,
-                Arc::new(Resident {
-                    bytes: Arc::new(bytes),
-                    charge: Charge::new(&memory.account),
-                }),
-            );
+            let resident = Arc::new(Resident {
+                bytes: Arc::new(bytes),
+                charge: Charge::new(&memory.account),
+            });
+            store
+                .shard(base)
+                .edit(|s| s.pages.insert(base, resident.clone()));
         }
         Anonymous::default().prune(&[Retirement {
             store,
@@ -1401,6 +1491,75 @@ mod native_tests {
         r.use_hardware();
         m.prepare_hardware().unwrap();
         (m, r)
+    }
+    #[test]
+    fn ordinary_page_can_win_while_extent_provider_runs_and_failed_claims_release() {
+        let memory = Memory::default();
+        let store = Store::new(memory.account.clone());
+        let base = HARDWARE_MAPPING_CHUNK_SIZE;
+        let len = base as usize;
+        let inner = base + PAGE_SIZE;
+        let failed = store.export_range(base, len, || Err(MemoryError::Limit));
+        assert!(matches!(failed, Err(MemoryError::Limit)));
+        let reached = std::sync::Barrier::new(2);
+        let resume = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let exporting = scope.spawn(|| {
+                store.export_range(base, len, || {
+                    reached.wait();
+                    resume.wait();
+                    Ok(Native::new())
+                })
+            });
+            reached.wait();
+            assert!(store
+                .export_range(base, len / 2, || panic!("overlapping allocation"))
+                .unwrap()
+                .is_none());
+            let page = store.get(inner);
+            resume.wait();
+            assert!(exporting.join().unwrap().unwrap().is_none());
+            assert!(Arc::ptr_eq(&page, &store.get(inner)));
+            assert!(!store.native_contains(inner));
+        });
+        assert!(store
+            .export_range(base, len, || panic!("existing page"))
+            .unwrap()
+            .is_none());
+        assert!(store
+            .export_range(base + base, len, || Ok(Native::new()))
+            .unwrap()
+            .is_some());
+        assert!(store.native_contains(base + base + PAGE_SIZE));
+    }
+
+    #[test]
+    fn coarse_publication_during_a_cold_slot_request_rebinds_the_same_page() {
+        let memory = Memory::default();
+        let store = Store::new(memory.account.clone());
+        let base = HARDWARE_MAPPING_CHUNK_SIZE;
+        let native = Native::new();
+        let address = base + 3 * PAGE_SIZE;
+        let page = store.get_with_slot(address, || {
+            assert!(store
+                .export_range(base, base as usize, || Ok(native.clone()))
+                .unwrap()
+                .is_some());
+            None
+        });
+        assert!(Arc::ptr_eq(&page, &store.lookup(address).unwrap()));
+        assert!(store.native_contains(address));
+        native.resident.store(PAGE_SIZE as usize, Ordering::Relaxed);
+        let mut flags = [0u8; 1];
+        store.residency(address, &mut flags).unwrap();
+        assert_eq!(flags, [1]);
+        // SAFETY: there are no other byte actors, the offset lies in the range.
+        unsafe {
+            native.pointer().add(3 * PAGE_SIZE as usize).write(41);
+        }
+        let mut byte = [0];
+        page.bytes.copy_read(0, &mut byte);
+        assert_eq!(byte, [41]);
     }
     #[test]
     fn native_extent_admission_respects_existing_owners_and_vma_boundaries() {

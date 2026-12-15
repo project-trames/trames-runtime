@@ -2,9 +2,11 @@
 //! Anonymous missing faults share the original mm and PageWait with CPU,
 //! native and syscall users. No execution thread waits inside this resource.
 use crate::*;
-use alloc::{collections::VecDeque, sync::Weak};
+use alloc::sync::Weak;
 use core::sync::atomic::AtomicBool;
-use std::sync::Mutex;
+use trames_shared::{intervals::Index, state::Catalog};
+mod pending;
+use pending::Pending;
 #[cfg(test)]
 mod tests;
 
@@ -37,12 +39,12 @@ impl Drop for Resolving {
 }
 
 #[derive(Default)]
-pub(super) struct Faults(Mutex<State>, AtomicBool);
-#[derive(Default)]
+pub(super) struct Faults(Catalog<State>, AtomicBool);
+#[derive(Clone, Default)]
 struct State {
-    ranges: BTreeMap<u64, Registration>,
-    present: BTreeSet<u64>,
-    pending: BTreeMap<u64, Vec<Weak<Event>>>,
+    ranges: Index<Registration>,
+    present: Index<()>,
+    pending: Pending<Event>,
 }
 #[derive(Clone)]
 struct Registration {
@@ -60,7 +62,9 @@ struct Event {
     page: u64,
     write: bool,
     id: u64,
-    resolved: AtomicBool,
+    faults: Weak<Faults>,
+    sequence: trames_shared::Published<u64>,
+    detached: AtomicBool,
     wait: trames_shared::Published<Weak<PageWait>>,
     changed: Arc<trames_shared::Readiness>,
     allocation: CgroupMemoryContext,
@@ -71,208 +75,195 @@ pub struct UserfaultFile {
     faults: Arc<Faults>,
     user_only: bool,
     initialized: AtomicBool,
-    queue: Mutex<VecDeque<Weak<Event>>>,
     changed: Arc<trames_shared::Readiness>,
     epoch: AtomicU64,
     allocation: CgroupMemoryContext,
 }
 impl State {
-    fn take_pending(&mut self, start: u64, end: u64, owner: Option<u64>) -> Vec<Arc<Event>> {
+    fn registration(&self, page: u64) -> Option<&Registration> {
+        self.ranges
+            .range(..=page)
+            .next_back()
+            .map(|(_, r)| r)
+            .filter(|r| page < r.end)
+    }
+    fn split(&mut self, start: u64, end: u64, owner: Option<u64>) {
         let keys: Vec<_> = self
-            .pending
+            .ranges
+            .range(..end)
+            .filter_map(|(&a, r)| (r.end > start && owner.is_none_or(|id| id == r.id)).then_some(a))
+            .collect();
+        for a in keys {
+            let r = self.ranges.remove(&a).unwrap();
+            if r.end > end {
+                self.ranges.insert(end, r.clone());
+            }
+            if a < start {
+                self.ranges.insert(a, Registration { end: start, ..r });
+            }
+        }
+    }
+    fn forget(&mut self, start: u64, end: u64) {
+        let keys: Vec<_> = self
+            .present
             .range(start..end)
             .map(|(&page, _)| page)
             .collect();
-        let mut taken = Vec::new();
-        for page in keys {
-            let mut retained = Vec::new();
-            for event in self
-                .pending
-                .remove(&page)
-                .unwrap()
-                .into_iter()
-                .filter_map(|e| e.upgrade())
-            {
-                if owner.is_none_or(|id| id == event.id) {
-                    taken.push(event);
-                } else {
-                    retained.push(Arc::downgrade(&event));
-                }
-            }
-            if !retained.is_empty() {
-                self.pending.insert(page, retained);
-            }
+        for key in keys {
+            self.present.remove(&key);
         }
-        taken
     }
 }
 impl Faults {
+    fn update_ranges<R>(&self, edit: impl Fn(&mut State) -> R) -> R {
+        self.0.edit_and_publish(edit, |state| {
+            self.1.store(!state.ranges.is_empty(), Ordering::Relaxed)
+        })
+    }
     #[inline]
     pub(super) fn active(&self) -> bool {
         self.1.load(Ordering::Relaxed)
     }
     pub(super) fn missing(&self, page: u64) -> bool {
-        if !self.active() {
-            return false;
-        }
-        let state = self.0.lock().unwrap();
-        !state.present.contains(&page)
-            && state
-                .ranges
-                .range(..=page)
-                .next_back()
-                .is_some_and(|(_, r)| page < r.end && r.file.strong_count() != 0)
+        self.active()
+            && self.0.inspect(|state| {
+                !state.present.contains_key(&page)
+                    && state
+                        .registration(page)
+                        .is_some_and(|r| r.file.strong_count() != 0)
+            })
     }
     pub(super) fn in_place(&self, start: u64, old_end: u64, new_end: u64) -> InPlace {
-        let state = self.0.lock().unwrap();
-        InPlace {
+        self.0.inspect(|state| InPlace {
             ranges: state
                 .ranges
-                .iter()
-                .filter_map(|(&a, r)| {
-                    (a < old_end && r.end > start).then_some((a.max(start), r.clone()))
-                })
+                .range(..old_end)
+                .filter_map(|(&a, r)| (r.end > start).then_some((a.max(start), r.clone())))
                 .collect(),
             present: state
                 .present
                 .range(start..old_end.min(new_end))
-                .copied()
+                .map(|(&page, _)| page)
                 .collect(),
             old_end,
             new_end,
-        }
+        })
     }
     pub(super) fn restore_in_place(&self, saved: InPlace) {
-        let mut state = self.0.lock().unwrap();
-        state.present.extend(saved.present);
-        for (a, mut range) in saved.ranges {
-            range.end = if range.end == saved.old_end {
-                saved.new_end
-            } else {
-                range.end.min(saved.new_end)
-            };
-            if a < range.end && range.file.strong_count() != 0 {
-                state.ranges.insert(a, range);
-            }
-        }
-        self.1.store(!state.ranges.is_empty(), Ordering::Relaxed);
-    }
-    pub(super) fn check(&self, address: u64, access: Access) -> Result<(), MemoryError> {
-        if !self.active() {
-            return Ok(());
-        }
-        if RESOLVING.with(Cell::get) {
-            return Ok(());
-        }
-        let page = address & !(PAGE_SIZE - 1);
-        let mut state = self.0.lock().unwrap();
-        if state.present.contains(&page) {
-            return Ok(());
-        }
-        let Some((_, registration)) = state
-            .ranges
-            .range(..=page)
-            .next_back()
-            .filter(|(_, r)| page < r.end)
-        else {
-            return Ok(());
-        };
-        let Some(file) = registration.file.upgrade() else {
-            return Ok(());
-        };
-        if file.user_only && !USER.with(Cell::get) {
-            drop(state);
-            return Err(MemoryError::Bus(address));
-        }
-        if state.pending.len() >= 4096 {
-            state.pending.retain(|_, events| {
-                events.retain(|event| event.strong_count() != 0);
-                !events.is_empty()
-            });
-        }
-        let event = Arc::new(Event {
-            page,
-            write: access == Access::Write,
-            id: file.id,
-            resolved: AtomicBool::new(false),
-            wait: Default::default(),
-            changed: file.changed.clone(),
-            allocation: CgroupMemoryContext::capture(),
-        });
-        let wait = PageWait::resource(event.clone());
-        let _ = event.wait.set(Arc::downgrade(&wait));
-        state
-            .pending
-            .entry(page)
-            .or_default()
-            .push(Arc::downgrade(&event));
-        {
-            let mut queue = file.queue.lock().unwrap();
-            if queue.len() >= 4096 {
-                queue.retain(|e| e.strong_count() != 0);
-            }
-            queue.push_back(Arc::downgrade(&event));
-        }
-        drop(state);
-        file.changed();
-        Err(wait.fault(address))
-    }
-
-    pub(super) fn remove(&self, start: u64, end: u64, unregister: bool, owner: Option<u64>) {
-        let mut state = self.0.lock().unwrap();
-        let owned: Vec<_> = state
-            .ranges
-            .iter()
-            .filter_map(|(&a, r)| {
-                (a < end && r.end > start && owner.is_none_or(|id| id == r.id))
-                    .then_some((a.max(start), r.end.min(end)))
-            })
-            .collect();
-        if unregister {
-            let keys: Vec<_> = state
-                .ranges
-                .iter()
-                .filter_map(|(&a, r)| {
-                    (a < end && r.end > start && owner.is_none_or(|id| id == r.id)).then_some(a)
-                })
-                .collect();
-            for a in keys {
-                let r = state.ranges.remove(&a).unwrap();
-                if r.end > end {
+        self.update_ranges(|state| {
+            for (a, range) in &saved.ranges {
+                let end = if range.end == saved.old_end {
+                    saved.new_end
+                } else {
+                    range.end.min(saved.new_end)
+                };
+                if *a < end && range.file.strong_count() != 0 {
                     state.ranges.insert(
-                        end,
+                        *a,
                         Registration {
-                            end: r.end,
-                            id: r.id,
-                            file: r.file.clone(),
+                            end,
+                            ..range.clone()
                         },
                     );
                 }
-                if a < start {
-                    state.ranges.insert(a, Registration { end: start, ..r });
+            }
+            for &page in &saved.present {
+                if state.registration(page).is_some() {
+                    state.present.insert(page, ());
                 }
             }
-        }
-        state.present.retain(|&page| {
-            if owner.is_none() {
-                page < start || page >= end
-            } else {
-                !owned.iter().any(|&(a, b)| page >= a && page < b)
-            }
         });
-        let events = state.take_pending(start, end, owner);
-        self.1.store(!state.ranges.is_empty(), Ordering::Relaxed);
-        drop(state);
-        for event in events {
-            event.resolved.store(true, Ordering::Relaxed);
-            event.wake();
+    }
+    pub(super) fn check(&self, address: u64, access: Access) -> Result<(), MemoryError> {
+        if !self.active() || RESOLVING.with(Cell::get) {
+            return Ok(());
         }
+        let page = address & !(PAGE_SIZE - 1);
+        loop {
+            let file = self.0.inspect(|state| {
+                if state.present.contains_key(&page) {
+                    return None;
+                }
+                state.registration(page)?.file.upgrade()
+            });
+            let Some(file) = file else {
+                return Ok(());
+            };
+            if file.user_only && !USER.with(Cell::get) {
+                return Err(MemoryError::Bus(address));
+            }
+            let event = Arc::new(Event {
+                page,
+                write: access == Access::Write,
+                id: file.id,
+                faults: Arc::downgrade(&file.faults),
+                sequence: Default::default(),
+                detached: AtomicBool::new(false),
+                wait: Default::default(),
+                changed: file.changed.clone(),
+                allocation: CgroupMemoryContext::capture(),
+            });
+            let wait = PageWait::resource(event.clone());
+            let _ = event.wait.set(Arc::downgrade(&wait));
+            // Check registration and presence again when publishing both
+            // indices. A fill or unregister cannot miss an accepted waiter.
+            let key = self.0.edit(|state| {
+                if state.present.contains_key(&page) || state.registration(page)?.id != file.id {
+                    return None;
+                }
+                Some(state.pending.submit(page, file.id, &event))
+            });
+            if let Some(key) = key {
+                let _ = event.sequence.set(key);
+                file.changed();
+                return Err(wait.fault(address));
+            }
+        }
+    }
+
+    pub(super) fn remove(&self, start: u64, end: u64, unregister: bool, owner: Option<u64>) {
+        let events = self.update_ranges(|state| {
+            if let Some(owner) = owner {
+                let owned: Vec<_> = state
+                    .ranges
+                    .range(..end)
+                    .filter_map(|(&a, r)| {
+                        (r.end > start && r.id == owner).then_some((a.max(start), r.end.min(end)))
+                    })
+                    .collect();
+                for (a, b) in owned {
+                    state.forget(a, b);
+                }
+            } else {
+                state.forget(start, end);
+            }
+            if unregister {
+                state.split(start, end, owner);
+            }
+            state.pending.resolve(start, end, owner, true)
+        });
+        Event::finish(events);
+    }
+    fn filled(&self, page: u64, owner: u64, wake: bool) {
+        let events = self.0.edit(|state| {
+            if state.registration(page).is_none_or(|r| r.id != owner) {
+                return Vec::new();
+            }
+            state.present.insert(page, ());
+            state
+                .pending
+                .resolve(page, page + PAGE_SIZE, Some(owner), wake)
+        });
+        Event::finish(events);
     }
 }
 impl Event {
-    fn wake(&self) {
-        if let Some(wait) = self.wait.get().and_then(Weak::upgrade) {
-            wait.finish();
+    fn finish(events: Vec<Weak<Self>>) {
+        for event in events.into_iter().filter_map(|e| e.upgrade()) {
+            event.detached.store(true, Ordering::Relaxed);
+            if let Some(wait) = event.wait.get().and_then(Weak::upgrade) {
+                wait.finish();
+            }
         }
     }
 }
@@ -286,6 +277,16 @@ impl trames_shared::ResourceWait for Event {
 }
 impl Drop for Event {
     fn drop(&mut self) {
+        let Some(&key) = self.sequence.get() else {
+            return;
+        };
+        if !self.detached.load(Ordering::Relaxed) {
+            if let Some(faults) = self.faults.upgrade() {
+                faults
+                    .0
+                    .edit(|state| state.pending.cancel(self.page, self.id, key));
+            }
+        }
         self.changed.notify_atomic();
     }
 }
@@ -306,14 +307,7 @@ impl UserfaultFile {
     pub fn poll(&self, events: u16, nonblocking: bool) -> (u16, [u64; 2]) {
         let ready = if !self.initialized() || !nonblocking {
             8
-        } else if self
-            .queue
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .any(|event| !event.resolved.load(Ordering::Relaxed))
-        {
+        } else if self.faults.0.inspect(|state| state.pending.ready(self.id)) {
             events & 1
         } else {
             0
@@ -330,18 +324,12 @@ impl UserfaultFile {
         if !self.initialized() || count < 32 {
             return Err(22);
         }
-        let mut queue = self.queue.lock().unwrap();
-        let mut out = Vec::new();
-        while out.len() + 32 <= count {
-            let Some(event) = queue.pop_front() else {
-                break;
-            };
-            let Some(event) = event.upgrade() else {
-                continue;
-            };
-            if event.resolved.load(Ordering::Relaxed) {
-                continue;
-            }
+        let events = self
+            .faults
+            .0
+            .edit(|state| state.pending.read(self.id, count / 32));
+        let mut out = Vec::with_capacity(events.len() * 32);
+        for event in events {
             let mut msg = [0; 32];
             msg[0] = 0x12;
             msg[8..16].copy_from_slice(&u64::from(event.write).to_le_bytes());
@@ -385,15 +373,13 @@ impl UserfaultFile {
                     at += PAGE_SIZE;
                 }
             }
-            {
-                let state = file.faults.0.lock().unwrap();
-                if state
+            if file.faults.0.inspect(|state| {
+                state
                     .ranges
-                    .iter()
-                    .any(|(&a, r)| a < end && r.end > start && r.id != file.id)
-                {
-                    return Err(16);
-                }
+                    .range(..end)
+                    .any(|(_, r)| r.end > start && r.id != file.id)
+            }) {
+                return Err(16);
             }
             let mut present: BTreeSet<u64> = memory
                 .pages
@@ -425,40 +411,20 @@ impl UserfaultFile {
             // Only registered ranges can introduce missing-fault imports.
             // API-only ART probes retain ordinary syscall and native paths.
             memory.has_async_sources = true;
-            let mut state = file.faults.0.lock().unwrap();
-            state.present.extend(present);
-            // Preserve adjacent pieces, including this context's earlier range.
-            let keys: Vec<_> = state
-                .ranges
-                .iter()
-                .filter_map(|(&a, r)| (a < end && r.end > start).then_some(a))
-                .collect();
-            for a in keys {
-                let r = state.ranges.remove(&a).unwrap();
-                if r.end > end {
-                    state.ranges.insert(
+            file.faults.update_ranges(|state| {
+                for &page in &present {
+                    state.present.insert(page, ());
+                }
+                state.split(start, end, Some(file.id));
+                state.ranges.insert(
+                    start,
+                    Registration {
                         end,
-                        Registration {
-                            end: r.end,
-                            id: r.id,
-                            file: r.file.clone(),
-                        },
-                    );
-                }
-                if a < start {
-                    state.ranges.insert(a, Registration { end: start, ..r });
-                }
-            }
-            state.ranges.insert(
-                start,
-                Registration {
-                    end,
-                    id: file.id,
-                    file: Arc::downgrade(&file),
-                },
-            );
-            file.faults.1.store(true, Ordering::Relaxed);
-            drop(state);
+                        id: file.id,
+                        file: Arc::downgrade(&file),
+                    },
+                );
+            });
             memory.invalidate_translations();
             memory.parallel_cache = None;
             Ok(((1u64 << 2) | (1 << 3) | (1 << 4)).to_le_bytes().to_vec())
@@ -486,13 +452,11 @@ impl UserfaultFile {
     }
     pub fn wake(&self, start: u64, len: u64) -> Result<(), u32> {
         let end = Self::range(start, len)?;
-        let mut state = self.faults.0.lock().unwrap();
-        let events = state.take_pending(start, end, Some(self.id));
-        drop(state);
-        for e in events {
-            e.resolved.store(true, Ordering::Relaxed);
-            e.wake();
-        }
+        let events = self
+            .faults
+            .0
+            .edit(|state| state.pending.resolve(start, end, Some(self.id), true));
+        Event::finish(events);
         self.changed();
         Ok(())
     }
@@ -511,31 +475,19 @@ impl UserfaultFile {
         }
         let file = self.clone();
         self.report.submit_deferred_control(move |memory| {
-            let (events, allocation) = {
-                let state = file.faults.0.lock().unwrap();
-                if !state
-                    .ranges
-                    .range(..=address)
-                    .next_back()
-                    .is_some_and(|(_, r)| address < r.end && r.id == file.id)
-                {
-                    return Err(2.into());
+            // Only choose the allocation context before copying. The set
+            // of events to wake is determined when the PTE is published.
+            let first = file.faults.0.inspect(|state| {
+                if state.registration(address).is_none_or(|r| r.id != file.id) {
+                    return Err(2u32);
                 }
-                if state.present.contains(&address) {
-                    return Err(17.into());
+                if state.present.contains_key(&address) {
+                    return Err(17u32);
                 }
-                let events: Vec<_> = state
-                    .pending
-                    .get(&address)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Weak::upgrade)
-                    .collect();
-                let allocation = events
-                    .first()
-                    .map_or_else(|| file.allocation.clone(), |e| e.allocation.clone());
-                (events, allocation)
-            };
+                Ok(state.pending.first(address))
+            })?;
+            let allocation =
+                first.map_or_else(|| file.allocation.clone(), |e| e.allocation.clone());
             let _allocation = allocation.enter();
             let _resolving = Resolving(RESOLVING.with(|v| v.replace(true)));
             // Install bytes even in a read-only VMA, as UFFDIO_COPY does. The
@@ -552,18 +504,7 @@ impl UserfaultFile {
                 let entry = memory.translation(address).ok_or(2u32)?;
                 memory.translated_page(entry).charge.note_zero_read();
             }
-            let mut state = file.faults.0.lock().unwrap();
-            state.present.insert(address);
-            if wake {
-                state.pending.remove(&address);
-            }
-            drop(state);
-            for event in events {
-                event.resolved.store(true, Ordering::Relaxed);
-                if wake {
-                    event.wake();
-                }
-            }
+            file.faults.filled(address, file.id, wake);
             memory.invalidate_translations();
             file.changed();
             Ok(Vec::new())
@@ -593,7 +534,6 @@ impl Memory {
             faults,
             user_only,
             initialized: AtomicBool::new(false),
-            queue: Mutex::new(VecDeque::new()),
             changed: Arc::default(),
             epoch: AtomicU64::new(0),
             allocation: CgroupMemoryContext::capture_live(),

@@ -7,18 +7,18 @@ fn an_unregistered_or_closed_probe_does_not_lock_ordinary_memory_accesses() {
     file.initialize().unwrap();
     assert!(!memory.async_faults_possible());
     let faults = file.faults.clone();
-    {
-        let _state = faults.0.lock().unwrap();
+    faults.0.edit(|_| {
         assert!(UserAccessScope::for_memory(&memory).is_none());
         assert_eq!(memory.read_array::<1>(0x10000).unwrap(), [0]);
-    }
+    });
     finish(&mut memory, file.register(0x10000, PAGE_SIZE).unwrap());
     assert!(memory.userfaults_active());
     assert!(memory.async_faults_possible());
     drop(file);
-    let _state = faults.0.lock().unwrap();
-    assert!(!memory.userfaults_active());
-    assert_eq!(memory.read_array::<1>(0x10000).unwrap(), [0]);
+    faults.0.edit(|_| {
+        assert!(!memory.userfaults_active());
+        assert_eq!(memory.read_array::<1>(0x10000).unwrap(), [0]);
+    });
 }
 fn memory() -> Memory {
     let mut memory = Memory::default();
@@ -225,4 +225,104 @@ fn eager_copy_follows_migration_while_an_accepted_fault_keeps_its_original_owner
     assert!(fault.wait.ready());
     assert_eq!(first.current(), PAGE_SIZE as usize);
     assert_eq!(second.current(), PAGE_SIZE as usize);
+}
+
+#[test]
+fn fill_covers_faults_arriving_after_allocation_selection_and_before_publication() {
+    for wake in [true, false] {
+        let mut memory = memory();
+        let file = memory.userfaultfd(false);
+        file.initialize().unwrap();
+        let page = 0x11000;
+        finish(&mut memory, file.register(page, PAGE_SIZE).unwrap());
+        let early = pending(memory.read_array::<1>(page).unwrap_err());
+        // Hold precisely the first fault selected by the fill preflight.
+        let first = file
+            .faults
+            .0
+            .inspect(|state| state.pending.first(page))
+            .unwrap();
+        let late = pending(file.faults.check(page, Access::Write).unwrap_err());
+        file.faults.filled(page, file.id, wake);
+        assert_eq!(file.read(64), Err(11));
+        assert_eq!(file.poll(1, true).0, 0);
+        assert_eq!(early.wait.ready(), wake);
+        assert_eq!(late.wait.ready(), wake);
+        file.wake(page, PAGE_SIZE).unwrap();
+        assert!(early.wait.ready() && late.wait.ready());
+        assert!(file
+            .faults
+            .0
+            .inspect(|state| state.pending.first(page).is_none()));
+        drop(first);
+    }
+}
+
+#[test]
+fn thousands_of_same_page_waiters_cancel_and_read_independently() {
+    let mut memory = memory();
+    let file = memory.userfaultfd(false);
+    file.initialize().unwrap();
+    let page = 0x10000;
+    finish(&mut memory, file.register(page, PAGE_SIZE * 2).unwrap());
+    let mut waiters = Vec::new();
+    for i in 0..8193 {
+        let at = page + (i % 2) * PAGE_SIZE;
+        let fault = pending(file.faults.check(at, Access::Read).unwrap_err());
+        waiters.push((i, at, fault));
+    }
+    waiters.retain(|(i, _, _)| i % 3 != 1);
+    let mut remaining = waiters.as_slice();
+    while !remaining.is_empty() {
+        let messages = file.read(32 * 61 + 31).unwrap();
+        assert_eq!(messages.len(), 32 * remaining.len().min(61));
+        for msg in messages.chunks_exact(32) {
+            assert_eq!(
+                u64::from_le_bytes(msg[16..24].try_into().unwrap()),
+                remaining[0].1
+            );
+            remaining = &remaining[1..];
+        }
+    }
+    assert_eq!(file.read(32), Err(11));
+    file.wake(page, PAGE_SIZE).unwrap();
+    for (_, at, fault) in &waiters {
+        assert_eq!(fault.wait.ready(), *at == page);
+    }
+    drop(waiters);
+    assert!(file.faults.0.inspect(|state| state.pending.is_empty()));
+}
+
+#[test]
+fn concurrent_read_cancel_wake_and_close_leave_no_live_subscriptions() {
+    let mut memory = memory();
+    let file = memory.userfaultfd(false);
+    file.initialize().unwrap();
+    let page = 0x11000;
+    finish(&mut memory, file.register(page, PAGE_SIZE).unwrap());
+    let waiters: Vec<_> = (0..512)
+        .map(|_| pending(file.faults.check(page, Access::Read).unwrap_err()))
+        .collect();
+    let (keep, cancel): (Vec<_>, Vec<_>) = waiters
+        .into_iter()
+        .enumerate()
+        .partition(|(i, _)| i % 2 == 0);
+    let start = std::sync::Barrier::new(3);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            drop(cancel);
+        });
+        scope.spawn(|| {
+            start.wait();
+            while file.read(32 * 7).is_ok() {}
+        });
+        start.wait();
+        file.wake(page, PAGE_SIZE).unwrap();
+    });
+    assert!(keep.iter().all(|(_, fault)| fault.wait.ready()));
+    assert!(file.faults.0.inspect(|state| state.pending.is_empty()));
+    let last = pending(file.faults.check(page, Access::Read).unwrap_err());
+    drop(file);
+    assert!(last.wait.ready());
 }

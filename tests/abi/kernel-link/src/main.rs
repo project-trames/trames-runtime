@@ -10,6 +10,8 @@ extern crate alloc;
 mod arena;
 mod bytes;
 mod locals;
+#[path = "../../../../crates/trames-memory/src/userfault/pending.rs"]
+mod pending;
 #[path = "../../../../crates/trames-memory/src/region_layout.rs"]
 mod region_layout;
 mod stream;
@@ -92,6 +94,7 @@ impl Wake for WakeCount {
 }
 #[no_mangle]
 pub extern "C" fn kernel_probe() -> u32 {
+    arena::isolated(pending_faults);
     arena::isolated(page_publication);
     arena::isolated(retained_layout);
     match transaction().and_then(|()| stream::probe()) {
@@ -2552,6 +2555,29 @@ fn hash_tables() -> Result<(), u32> {
         return Err(248);
     }
     Ok(())
+}
+
+fn pending_faults() {
+    use pending::Pending;
+    use trames_shared::state::Catalog;
+    let state = Catalog::<Pending<u64>>::default();
+    let first = Arc::new(10);
+    let second = Arc::new(20);
+    let third = Arc::new(30);
+    let ticket = state.edit(|s| s.submit(1, 5, &first));
+    state.edit(|s| s.submit(1, 5, &second));
+    state.edit(|s| s.submit(3, 9, &third));
+    assert!(state.inspect(|s| s.ready(5)));
+    state.edit(|s| s.cancel(1, 5, ticket));
+    assert_eq!(state.inspect(|s| s.first(1)), Some(second.clone()));
+    assert_eq!(state.edit(|s| s.read(9, 1)), alloc::vec![third]);
+    assert!(state.edit(|s| s.resolve(1, 2, None, false)).is_empty());
+    assert!(!state.inspect(|s| s.ready(5)));
+    assert!(state.edit(|s| s.resolve(1, 2, Some(9), true)).is_empty());
+    let waking = state.edit(|s| s.resolve(1, 2, Some(5), true));
+    assert_eq!(waking.len(), 1);
+    assert_eq!(waking[0].upgrade(), Some(second));
+    assert_eq!(state.edit(|s| s.resolve(0, 4, None, true)).len(), 1);
 }
 
 fn page_publication() {
