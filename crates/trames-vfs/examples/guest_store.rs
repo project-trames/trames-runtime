@@ -2,6 +2,7 @@
 //! Host adapter for the isolated, single-vCPU persistence fixture.
 //! VFS owns the existing v4 lock, recovery, quota, objects and journal.
 #![recursion_limit = "512"]
+extern crate alloc;
 #[path = "../../../guest/common/store_abi.rs"]
 mod abi;
 use abi::*;

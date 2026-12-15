@@ -4,7 +4,7 @@
 use core::time::Duration;
 
 pub const SIZE: usize = 112;
-pub const UNIT: u64 = 1 << 16;
+pub use trames_shared::load::{loadavg, uptime, Load, UNIT};
 
 #[derive(Clone, Copy, Default)]
 pub struct Snapshot {
@@ -41,47 +41,6 @@ impl Snapshot {
     }
 }
 
-// Q30 one-second decay factors, round(exp(-1 / seconds) * 2^30).
-// Advance by squaring rather than replaying ticks after a long idle.
-const DECAY: [u64; 3] = [1055994433, 1070168643, 1072549440];
-const ONE: u64 = 1 << 30;
-fn mul(a: u64, b: u64) -> u64 {
-    (a * b + ONE / 2) >> 30
-}
-fn power(mut factor: u64, mut seconds: u64) -> u64 {
-    let mut result = ONE;
-    while seconds != 0 {
-        if seconds & 1 != 0 {
-            result = mul(result, factor);
-        }
-        seconds >>= 1;
-        factor = mul(factor, factor);
-    }
-    result
-}
-
-/// Match Hosted's observation-driven five-second sampling gate. The
-/// integer variant measures elapsed whole seconds from the boot epoch.
-#[derive(Default, Clone, Copy)]
-pub struct Load {
-    at: u64,
-    values: [u64; 3],
-}
-impl Load {
-    pub fn sample(&mut self, seconds: u64, active: u16) -> [u64; 3] {
-        let delta = seconds.saturating_sub(self.at);
-        if delta >= 5 {
-            let level = u64::from(active) * UNIT;
-            for (value, decay) in self.values.iter_mut().zip(DECAY) {
-                let weight = power(decay, delta);
-                *value = (*value * weight + level * (ONE - weight) + ONE / 2) >> 30;
-            }
-            self.at = seconds;
-        }
-        self.values
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,15 +74,10 @@ mod tests {
         assert_eq!(load.sample(3, 0), first);
         assert_eq!(load.sample(9, 0), first);
         let second = load.sample(20, 0);
-        for (i, period) in [60.0f64, 300.0, 900.0].iter().enumerate() {
-            let expected = 4.0 * (1.0 - (-5.0 / period).exp()) * UNIT as f64;
-            assert!((first[i] as f64 - expected).abs() < 1.0);
-            assert!((second[i] as f64 - expected * (-15.0 / period).exp()).abs() < 1.5);
-        }
-        assert_eq!(
-            load.sample(u64::MAX - 5, u16::MAX),
-            [u16::MAX as u64 * UNIT; 3]
-        );
-        assert_eq!(load.sample(u64::MAX, u16::MAX), [u16::MAX as u64 * UNIT; 3]);
+        assert_eq!(first, [656, 136, 44].map(|n| n << 5));
+        assert_eq!(second, [510, 129, 43].map(|n| n << 5));
+        let many = 1usize << 22;
+        assert_eq!(load.sample(u64::MAX - 5, many), [many as u64 * UNIT; 3]);
+        assert_eq!(load.sample(u64::MAX, many), [many as u64 * UNIT; 3]);
     }
 }

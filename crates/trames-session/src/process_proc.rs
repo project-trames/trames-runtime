@@ -86,7 +86,7 @@ impl<C: Cpu> Kernel<C> {
         let owner = std::thread::current();
         Arc::new(crate::proc_views::Source {
             directory,
-            counters: Arc::default(),
+            counters: Arc::new(trames_vfs::ProcCounters::new(self.cpu_count)),
             created: core::sync::atomic::AtomicU32::new(self.task_ids.created()),
             load: self.load.clone(),
             started: self.started,

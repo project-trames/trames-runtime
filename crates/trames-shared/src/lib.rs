@@ -29,6 +29,7 @@ pub mod flows;
 pub mod hash;
 pub mod intervals;
 pub mod io;
+pub mod load;
 pub mod local;
 #[cfg(any(feature = "hosted", test))]
 pub use local::thread_local;

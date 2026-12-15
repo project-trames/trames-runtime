@@ -1059,7 +1059,8 @@ pub struct RuntimeInfo {
     pub memory_limit: usize,
     /// Host-managed MemAvailable hint; None retains total minus guest usage.
     pub available_memory: Option<usize>,
-    pub load: [f64; 3],
+    /// Linux SI_LOAD_SHIFT units.
+    pub load: [u64; 3],
     pub processes_created: u32,
     pub used_memory: usize,
 }
@@ -2266,7 +2267,7 @@ impl Vfs {
             b"/sys/dev/block/253:0" => return Ok(link(b"../../devices/virtual/block/vda".to_vec())),
             b"/sys/dev/block/253:1" => return Ok(link(b"../../devices/virtual/block/vda/vda1".to_vec())),
             b"/dev/ptmx" => return Ok(Some((Content::Device(Device::Ptmx),0o20666))),
-            b"/proc/uptime" => return Ok(regular(format!("{:.2} {:.2}\n", r.uptime.as_secs_f64(), r.idle.as_secs_f64()).into_bytes())),
+            b"/proc/uptime" => return Ok(regular(trames_shared::load::uptime(r.uptime, r.idle).into_bytes())),
             b"/proc/pressure" if pseudo.memory_pressure.read().unwrap().is_some() => return Ok(Some((Content::Directory,0o40555))),
             b"/proc/pressure/memory" if pseudo.memory_pressure.read().unwrap().is_some() => return Ok(Some((file(Vec::new()),0o100666))),
             b"/proc/zoneinfo" | b"/proc/vmstat" if pseudo.memory_pressure.read().unwrap().is_some() => return Ok(regular(Vec::new())),
@@ -2300,7 +2301,7 @@ impl Vfs {
             }
             b"/proc/loadavg" => {
                 let running = r.processes.iter().filter(|p| p.state == 'R').count();
-                return Ok(regular(format!("{:.2} {:.2} {:.2} {running}/{} {}\n", r.load[0],r.load[1],r.load[2],r.processes.len(),r.processes_created).into_bytes()));
+                return Ok(regular(trames_shared::load::loadavg(r.load, running, r.processes.len(), r.processes_created).into_bytes()));
             }
             b"/proc/sys/kernel/random/uuid" => return Ok(regular(proc_uuid()?)),
             b"/proc/sys/kernel/random/boot_id" => return Ok(regular(pseudo.boot_id.get_or_init(proc_uuid).clone()?)),

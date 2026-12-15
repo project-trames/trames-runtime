@@ -4,7 +4,7 @@
 use crate::{memory, root::Root, schedule, smp, time};
 use alloc::{format, vec::Vec};
 use core::{cell::Cell, time::Duration};
-use trames_kernel::system_info::{Load, Snapshot, SIZE, UNIT};
+use trames_kernel::system_info::{loadavg, uptime, Load, Snapshot, SIZE};
 
 struct Observer {
     idle: Cell<Duration>,
@@ -29,7 +29,7 @@ fn tasks() -> (Snapshot, usize, u32) {
     let (tasks, running, latest) = schedule::statistics();
     let uptime = time::monotonic();
     let mut sample = STATS.load.get().unwrap_or_default();
-    let load = sample.sample(uptime.as_secs(), running as u16);
+    let load = sample.sample(uptime.as_secs(), running);
     STATS.load.set(Some(sample));
     (
         Snapshot {
@@ -64,32 +64,10 @@ pub fn sysinfo(root: &mut Root, at: u64) -> Result<u64, u32> {
 
 pub fn proc_file(root: &mut Root, id: usize) -> Option<Vec<u8>> {
     let text = match root.node(id).name {
-        b"/proc/uptime" => {
-            let now = time::monotonic();
-            let idle = STATS.idle.get();
-            format!(
-                "{}.{:02} {}.{:02}\n",
-                now.as_secs(),
-                now.subsec_millis() / 10,
-                idle.as_secs(),
-                idle.subsec_millis() / 10
-            )
-        }
+        b"/proc/uptime" => uptime(time::monotonic(), STATS.idle.get()),
         b"/proc/loadavg" => {
             let (info, running, latest) = tasks();
-            let [a, b, c] = info.load.map(|n| (n * 100 + UNIT / 2) / UNIT);
-            format!(
-                "{}.{:02} {}.{:02} {}.{:02} {}/{} {}\n",
-                a / 100,
-                a % 100,
-                b / 100,
-                b % 100,
-                c / 100,
-                c % 100,
-                running,
-                info.tasks,
-                latest
-            )
+            loadavg(info.load, running, info.tasks, latest)
         }
         b"/proc/meminfo" => {
             let mut info = Snapshot::default();

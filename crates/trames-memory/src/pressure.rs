@@ -7,6 +7,7 @@ use alloc::sync::Weak;
 use core::time::Duration;
 use core::{sync::atomic::AtomicBool, sync::atomic::AtomicUsize};
 use std::sync::Mutex;
+use trames_shared::load::{Activity, Pressure};
 use trames_shared::time::Instant;
 
 pub use trames_shared::memory::{MemoryInfo as PressureMemory, MemorySource as PressureSource};
@@ -40,13 +41,11 @@ struct State {
     active_stalls: Arc<AtomicBool>,
     last: Instant,
     tasks: BTreeMap<u64, TaskState>,
-    cpus: [CpuState; 32],
+    cpus: BTreeMap<usize, CpuState>,
     stalled: usize,
     total: [u64; 2], // nanoseconds, rendered as microseconds only at the ABI
-    average: [[f64; 3]; 2],
-    average_at: Instant,
-    average_rate: [f64; 2],
-    history: VecDeque<(Instant, Instant, [f64; 2])>,
+    average: Pressure,
+    history: VecDeque<(Instant, Instant, Activity)>,
     guards: BTreeMap<u64, (u64, Option<Instant>)>,
     deadlines: BTreeMap<(Instant, u64), u64>,
 }
@@ -82,25 +81,16 @@ struct Monitor {
     next_poll: Option<Instant>,
 }
 impl State {
-    fn active(&self) -> [f64; 2] {
-        if self.stalled == 0 {
-            return [0.0; 2];
+    fn active(&self) -> Activity {
+        let mut rate = Activity::default();
+        if self.stalled != 0 {
+            for cpu in self.cpus.values() {
+                rate.busy += usize::from(cpu.running != 0 || cpu.stalled != 0);
+                rate.stalled[0] += usize::from(cpu.stalled != 0);
+                rate.stalled[1] += usize::from(cpu.stalled != 0 && cpu.productive == 0);
+            }
         }
-        let nonidle = self
-            .cpus
-            .iter()
-            .filter(|c| c.running != 0 || c.stalled != 0)
-            .count();
-        if nonidle == 0 {
-            return [0.0; 2];
-        }
-        let some = self.cpus.iter().filter(|c| c.stalled != 0).count();
-        let full = self
-            .cpus
-            .iter()
-            .filter(|c| c.stalled != 0 && c.productive == 0)
-            .count();
-        [some as f64 / nonidle as f64, full as f64 / nonidle as f64]
+        rate
     }
     fn advance(&mut self, now: Instant) {
         while self
@@ -122,16 +112,25 @@ impl State {
         // barrier. Every stall/observation reconciles the live atomic metadata,
         // including a dispatch racing the first stall. Metadata owns no task
         // or retirement callback, so refreshing cannot retire under this lock.
-        self.cpus = [CpuState::default(); 32];
+        // Retain allocations across ordinary transitions. CPU identifiers
+        // can be sparse and must never be folded into another CPU.
+        for cpu in self.cpus.values_mut() {
+            *cpu = CpuState::default();
+        }
         for task in self.tasks.values_mut() {
             task.running = task.schedule.runnable.load(Ordering::Relaxed);
-            task.cpu = task.schedule.cpu.load(Ordering::Relaxed).min(31);
+            task.cpu = task.schedule.cpu.load(Ordering::Relaxed);
             let stalled = task.depth != 0 || task.admission;
-            let cpu = &mut self.cpus[task.cpu];
+            if !task.running && !stalled {
+                continue;
+            }
+            let cpu = self.cpus.entry(task.cpu).or_default();
             cpu.running += usize::from(task.running);
             cpu.stalled += usize::from(stalled);
             cpu.productive += usize::from(task.running && !stalled);
         }
+        self.cpus
+            .retain(|_, cpu| cpu.running != 0 || cpu.stalled != 0);
     }
     fn advance_time(&mut self, now: Instant) {
         let elapsed = now.saturating_duration_since(self.last);
@@ -139,18 +138,12 @@ impl State {
             return;
         }
         let active = self.active();
-        // Consecutive scheduling transitions with the same PSI ratio compose
-        // into one exact exponential interval. Flush only at ratio changes or
-        // observation, rather than doing six exp calls per ordinary dispatch.
-        if active != self.average_rate {
-            self.advance_average(self.last);
-            self.average_rate = active;
-        }
         let nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
-        for (kind, &ratio) in active.iter().enumerate() {
-            self.total[kind] = self.total[kind].saturating_add((nanos as f64 * ratio) as u64);
+        self.average.account(nanos, active);
+        for kind in 0..2 {
+            self.total[kind] = self.total[kind].saturating_add(active.weighted(nanos, kind));
         }
-        if active[0] > 0.0 {
+        if active.stalled[0] != 0 {
             if let Some((_, end, _)) = self
                 .history
                 .back_mut()
@@ -168,18 +161,6 @@ impl State {
             self.history.pop_front();
         }
     }
-    fn advance_average(&mut self, now: Instant) {
-        let elapsed = now.saturating_duration_since(self.average_at);
-        for (kind, &ratio) in self.average_rate.iter().enumerate() {
-            for (average, seconds) in self.average[kind].iter_mut().zip([10.0, 60.0, 300.0]) {
-                if *average != 0.0 || ratio != 0.0 {
-                    let decay = (-elapsed.as_secs_f64() / seconds).exp();
-                    *average = *average * decay + 100.0 * ratio * (1.0 - decay);
-                }
-            }
-        }
-        self.average_at = now;
-    }
     fn transition(
         &mut self,
         id: u64,
@@ -193,15 +174,18 @@ impl State {
         };
         let stalled = task.depth != 0 || task.admission;
         self.stalled -= usize::from(stalled);
-        let old = &mut self.cpus[task.cpu];
-        old.running -= usize::from(task.running);
-        old.stalled -= usize::from(stalled);
-        old.productive -= usize::from(task.running && !stalled);
+        let previous = task.cpu;
+        if task.running || stalled {
+            let old = self.cpus.get_mut(&previous).unwrap();
+            old.running -= usize::from(task.running);
+            old.stalled -= usize::from(stalled);
+            old.productive -= usize::from(task.running && !stalled);
+        }
         if let Some(value) = runnable {
             task.running = value;
         }
         if let Some(cpu) = cpu {
-            task.cpu = cpu.min(31);
+            task.cpu = cpu;
         }
         task.depth = task.depth.saturating_add_signed(stall as isize);
         if let Some(admission) = admission {
@@ -209,24 +193,32 @@ impl State {
         }
         let stalled = task.depth != 0 || task.admission;
         self.stalled += usize::from(stalled);
-        let new = &mut self.cpus[task.cpu];
-        new.running += usize::from(task.running);
-        new.stalled += usize::from(stalled);
-        new.productive += usize::from(task.running && !stalled);
+        if task.running || stalled {
+            let new = self.cpus.entry(task.cpu).or_default();
+            new.running += usize::from(task.running);
+            new.stalled += usize::from(stalled);
+            new.productive += usize::from(task.running && !stalled);
+        }
+        if self
+            .cpus
+            .get(&previous)
+            .is_some_and(|cpu| cpu.running == 0 && cpu.stalled == 0)
+        {
+            self.cpus.remove(&previous);
+        }
         self.active_stalls
             .store(self.stalled != 0, Ordering::Relaxed);
     }
     fn in_window(&self, kind: usize, now: Instant, window: Duration) -> Duration {
         let start = now.checked_sub(window).unwrap_or(now);
-        self.history.iter().filter(|(_, _, a)| a[kind] > 0.0).fold(
-            Duration::ZERO,
-            |sum, (a, b, active)| {
-                sum + b
-                    .min(&now)
-                    .saturating_duration_since((*a).max(start))
-                    .mul_f64(active[kind])
-            },
-        )
+        self.history
+            .iter()
+            .filter(|(_, _, a)| a.stalled[kind] != 0)
+            .fold(Duration::ZERO, |sum, (a, b, active)| {
+                let span = b.min(&now).saturating_duration_since((*a).max(start));
+                // Monitor windows are at most ten seconds.
+                sum + Duration::from_nanos(active.weighted(span.as_nanos() as u64, kind))
+            })
     }
 }
 impl MemoryPressure {
@@ -256,12 +248,10 @@ impl MemoryPressure {
                 active_stalls,
                 last: now,
                 tasks: BTreeMap::new(),
-                cpus: [CpuState::default(); 32],
+                cpus: BTreeMap::new(),
                 stalled: 0,
                 total: [0; 2],
-                average: [[0.0; 3]; 2],
-                average_at: now,
-                average_rate: [0.0; 2],
+                average: Pressure::default(),
                 history: VecDeque::new(),
                 guards: BTreeMap::new(),
                 deadlines: BTreeMap::new(),
@@ -312,8 +302,9 @@ impl MemoryPressure {
                 cpu: 0,
             },
         );
-        state.cpus[0].running += 1;
-        state.cpus[0].productive += 1;
+        let cpu = state.cpus.entry(0).or_default();
+        cpu.running += 1;
+        cpu.productive += 1;
         task
     }
     fn track(&self) {
@@ -335,16 +326,21 @@ impl MemoryPressure {
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
         state.advance(now);
-        state.advance_average(now);
+        let totals = state.total;
+        let averages = [state.average.hundredths(0), state.average.hundredths(1)];
+        drop(state);
         let mut text = String::new();
         for (kind, name) in ["some", "full"].iter().enumerate() {
-            let a = state.average[kind];
+            let [a, b, c] = averages[kind];
             text.push_str(&format!(
-                "{name} avg10={:.2} avg60={:.2} avg300={:.2} total={}\n",
-                a[0],
-                a[1],
-                a[2],
-                state.total[kind] / 1000
+                "{name} avg10={}.{:02} avg60={}.{:02} avg300={}.{:02} total={}\n",
+                a / 100,
+                a % 100,
+                b / 100,
+                b % 100,
+                c / 100,
+                c % 100,
+                totals[kind] / 1000
             ));
         }
         text.into_bytes()
@@ -562,7 +558,6 @@ impl PressureTask {
         }
     }
     pub fn dispatched(&self, cpu: usize) {
-        let cpu = cpu.min(31);
         if self.schedule.cpu.swap(cpu, Ordering::Relaxed) == cpu {
             return;
         }
@@ -939,10 +934,22 @@ mod tests {
             b.runnable(false);
         }
         let stall = a.stall();
-        assert_eq!(domain.state.lock().unwrap().active(), [1.0, 1.0]);
+        assert_eq!(
+            domain.state.lock().unwrap().active(),
+            Activity {
+                busy: 1,
+                stalled: [1, 1]
+            }
+        );
         assert!(monitor.deadline().is_some());
         b.runnable(true);
-        assert_eq!(domain.state.lock().unwrap().active(), [0.5, 0.5]);
+        assert_eq!(
+            domain.state.lock().unwrap().active(),
+            Activity {
+                busy: 2,
+                stalled: [1, 1]
+            }
+        );
         drop(stall);
         assert!(!domain.active_stalls.load(Ordering::Relaxed));
         let _state = domain.state.lock().unwrap();
@@ -950,66 +957,47 @@ mod tests {
         b.dispatched(1);
     }
     #[test]
-    fn merged_average_intervals_match_per_transition_decay_and_flush_at_observation() {
+    fn sparse_cpu_ids_preserve_some_full_windows_and_retire() {
         let domain = MemoryPressure::new(constant());
         let a = domain.task();
         let b = domain.task();
-        let mut state = domain.state.lock().unwrap();
-        let start = state.last;
-        let mut reference = [[0.0; 3]; 2];
-        for step in 1..=100 {
-            let active = state.active();
-            for (kind, ratio) in active.into_iter().enumerate() {
-                for (average, seconds) in reference[kind].iter_mut().zip([10.0, 60.0, 300.0]) {
-                    let decay = (-0.007f64 / seconds).exp();
-                    *average = *average * decay + 100.0 * ratio * (1.0 - decay);
-                }
-            }
-            let now = start + Duration::from_millis(step * 7);
-            state.advance_time(now);
-            if step % 11 == 0 {
-                state.advance_average(now);
-                for (actual, expected) in state
-                    .average
-                    .iter()
-                    .flatten()
-                    .zip(reference.iter().flatten())
-                {
-                    assert!((actual - expected).abs() < 1e-10);
-                }
-            }
-            if step % 13 == 0 {
-                state.transition(a.id, None, 0, None, Some(step % 26 == 0));
-            }
-            if step % 17 == 0 {
-                state.transition(
-                    b.id,
-                    Some(step % 34 == 0),
-                    0,
-                    Some((step % 2) as usize),
-                    None,
-                );
-            }
-        }
-        let last = state.last;
-        state.advance_average(last);
-        for (actual, expected) in state
-            .average
-            .iter()
-            .flatten()
-            .zip(reference.iter().flatten())
+        a.dispatched(31);
+        b.dispatched(usize::MAX);
+        let stall = a.stall();
         {
-            assert!((actual - expected).abs() < 1e-10);
+            let mut state = domain.state.lock().unwrap();
+            assert_eq!(
+                state.active(),
+                Activity {
+                    busy: 2,
+                    stalled: [1, 1]
+                }
+            );
+            let start = state.last;
+            state.advance_time(start + Duration::from_secs(1));
+            state.transition(b.id, None, 0, Some(31), None);
+            assert_eq!(
+                state.active(),
+                Activity {
+                    busy: 1,
+                    stalled: [1, 0]
+                }
+            );
+            let end = start + Duration::from_secs(2);
+            state.advance_time(end);
+            assert_eq!(state.total, [1_500_000_000, 500_000_000]);
+            assert_eq!(
+                state.in_window(0, end, Duration::from_millis(1500)),
+                Duration::from_millis(1250)
+            );
+            assert_eq!(
+                state.in_window(1, end, Duration::from_millis(1500)),
+                Duration::from_millis(250)
+            );
         }
-        let flushed = state.average_at;
-        let now = state.last + Duration::from_millis(1);
-        state.advance_time(now);
-        let now = state.last + Duration::from_millis(1);
-        state.advance_time(now);
-        assert_eq!(
-            state.average_at, flushed,
-            "unchanged ratios need no decay work"
-        );
+        drop(stall);
+        drop((a, b));
+        assert!(domain.state.lock().unwrap().cpus.is_empty());
     }
     #[test]
     fn host_monitor_keeps_ordinary_imports_direct_but_still_observes_native_stalls() {
@@ -1186,16 +1174,34 @@ mod tests {
         let monitor = domain.monitor(b"full 1 1000000", true).unwrap();
         let original = Arc::new(PageWait::default());
         let wait = a.memory_wait(original.clone());
-        assert_eq!(domain.state.lock().unwrap().active(), [0.5, 0.5]);
+        assert_eq!(
+            domain.state.lock().unwrap().active(),
+            Activity {
+                busy: 2,
+                stalled: [1, 1]
+            }
+        );
         b.dispatched(0);
-        assert_eq!(domain.state.lock().unwrap().active(), [1.0, 0.0]);
+        assert_eq!(
+            domain.state.lock().unwrap().active(),
+            Activity {
+                busy: 1,
+                stalled: [1, 0]
+            }
+        );
         b.runnable(false);
-        assert_eq!(domain.state.lock().unwrap().active(), [1.0, 1.0]);
+        assert_eq!(
+            domain.state.lock().unwrap().active(),
+            Activity {
+                busy: 1,
+                stalled: [1, 1]
+            }
+        );
         assert!(monitor.deadline().is_some());
         let _text = domain.format();
         original.finish();
         assert!(wait.ready());
-        assert_eq!(domain.state.lock().unwrap().active(), [0.0, 0.0]);
+        assert_eq!(domain.state.lock().unwrap().active(), Activity::default());
         assert_eq!(domain.anonymous_refaults(), 1);
         let weak = Arc::downgrade(&a);
         drop(a);

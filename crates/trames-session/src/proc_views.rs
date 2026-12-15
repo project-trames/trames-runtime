@@ -24,31 +24,23 @@ pub(super) struct Source {
     #[cfg(all(test, trames_interpreter_conformance))]
     pub wake: Arc<dyn Fn() + Send + Sync>,
 }
-/// The existing five-second exponential sample, advanced by actual observers.
-/// It is shared by source and legacy callers, never copied by the drive loop.
+/// Both Hosted entry paths share this epoch and one scheduler sample.
 pub(super) struct Load {
-    values: [f64; 3],
-    sampled: Instant,
+    origin: Instant,
+    averages: trames_shared::load::Load,
 }
 impl Default for Load {
     fn default() -> Self {
         Self {
-            values: [0.0; 3],
-            sampled: Instant::now(),
+            origin: Instant::now(),
+            averages: Default::default(),
         }
     }
 }
 impl Load {
-    pub fn sample(&mut self, at: Instant, running: usize) -> [f64; 3] {
-        let elapsed = at.saturating_duration_since(self.sampled).as_secs_f64();
-        if elapsed >= 5.0 {
-            for (load, seconds) in self.values.iter_mut().zip([60.0, 300.0, 900.0]) {
-                let decay = (-elapsed / seconds).exp();
-                *load = *load * decay + running as f64 * (1.0 - decay);
-            }
-            self.sampled = at;
-        }
-        self.values
+    pub fn sample(&mut self, at: Instant, running: usize) -> [u64; 3] {
+        self.averages
+            .sample(at.saturating_duration_since(self.origin).as_secs(), running)
     }
 }
 #[derive(Default)]
@@ -97,12 +89,12 @@ impl Source {
             })
             .count()
     }
-    fn load(&self, at: Instant, sample: bool) -> [f64; 3] {
+    fn load(&self, at: Instant, sample: bool) -> [u64; 3] {
         if sample {
             let running = Self::running(&self.directory.proc_tasks());
             self.load.lock().unwrap().sample(at, running)
         } else {
-            self.load.lock().unwrap().values
+            self.load.lock().unwrap().averages.values()
         }
     }
     fn idle(&self, at: Instant, times: &[Duration]) -> Duration {
@@ -428,20 +420,13 @@ mod tests {
     use super::*;
     #[test]
     fn load_sampling_advances_without_drive_loop_and_preserves_decay() {
-        let origin = Instant::now();
-        let mut load = Load {
-            values: [0.0; 3],
-            sampled: origin,
-        };
-        assert_eq!(load.sample(origin + Duration::from_secs(4), 12), [0.0; 3]);
-        let active = load.sample(origin + Duration::from_secs(5), 4);
-        for (value, seconds) in active.into_iter().zip([60.0_f64, 300.0, 900.0]) {
-            assert!((value - 4.0 * (1.0 - (-5.0 / seconds).exp())).abs() < 1e-12);
-        }
+        let mut load = Load::default();
+        let origin = load.origin;
+        assert_eq!(load.sample(origin + Duration::from_secs(4), 12), [0; 3]);
+        let active = load.sample(origin + Duration::from_millis(9900), 4);
+        assert_eq!(active, [656, 136, 44].map(|n| n << 5));
         let idle = load.sample(origin + Duration::from_secs(20), 0);
-        for ((value, old), seconds) in idle.into_iter().zip(active).zip([60.0_f64, 300.0, 900.0]) {
-            assert!((value - old * (-15.0 / seconds).exp()).abs() < 1e-12);
-        }
+        assert_eq!(idle, [510, 129, 43].map(|n| n << 5));
         assert_eq!(load.sample(origin + Duration::from_secs(19), 100), idle);
     }
 }

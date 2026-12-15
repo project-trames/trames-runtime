@@ -161,23 +161,23 @@ pub trait ProcTask: Send + Sync {
 }
 
 pub struct ProcCounters {
-    per_cpu: [Time; 32],
-    last_task: [AtomicU64; 32],
+    per_cpu: Box<[Time]>,
+    last_task: Box<[AtomicU64]>,
     pub switches: AtomicU64,
 }
-impl Default for ProcCounters {
-    fn default() -> Self {
+impl ProcCounters {
+    /// The session's CPU set is immutable for the lifetime of this source.
+    /// Allocate once at installation, never on dispatch or accounting.
+    pub fn new(cpus: usize) -> Self {
         let origin = Instant::now();
         Self {
-            per_cpu: core::array::from_fn(|_| Time::new(origin)),
-            last_task: core::array::from_fn(|_| AtomicU64::new(0)),
+            per_cpu: (0..cpus).map(|_| Time::new(origin)).collect(),
+            last_task: (0..cpus).map(|_| AtomicU64::new(0)).collect(),
             switches: AtomicU64::new(0),
         }
     }
-}
-impl ProcCounters {
     pub fn times(&self, cpus: usize, at: Instant) -> Vec<Duration> {
-        self.per_cpu[..cpus.min(32)]
+        self.per_cpu[..cpus.min(self.per_cpu.len())]
             .iter()
             .map(|time| time.read_at(at))
             .collect()
@@ -1130,9 +1130,24 @@ impl ProcessView {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn statistics_include_every_configured_cpu_and_switch() {
+        let counters = Arc::new(ProcCounters::new(129));
+        let task = ProcessView::default();
+        task.bind_counters(&counters);
+        for cpu in [31, 32, 64, 128] {
+            task.dispatched(cpu);
+            task.dispatched(cpu);
+            task.account(Duration::from_millis(10 * cpu as u64), cpu);
+        }
+        let ticks = counters.ticks(129);
+        assert_eq!(ticks.len(), 129);
+        assert_eq!([31, 32, 64, 128].map(|cpu| ticks[cpu]), [31, 32, 64, 128]);
+        assert_eq!(counters.switches.load(Ordering::Relaxed), 4);
+    }
+    #[test]
     fn live_original_cpu_accounting_survives_migration_and_cold_publication() {
         use super::*;
-        let counters = Arc::new(ProcCounters::default());
+        let counters = Arc::new(ProcCounters::new(4));
         let task = ProcessView::default();
         task.bind_counters(&counters);
         let origin = Instant::now();

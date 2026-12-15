@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Common sysinfo ABI, over original session statistics rather than a VFS copy.
 use crate::Linux;
-use trames_kernel::system_info::{Snapshot, SIZE, UNIT};
+use trames_kernel::system_info::{Snapshot, SIZE};
 use trames_memory::{Access, CpuMemory};
 use trames_vfs::Errno;
 #[derive(Clone, Copy, Default)]
 pub struct SystemInfo {
     pub uptime: core::time::Duration,
-    pub load: [f64; 3],
+    /// Linux SI_LOAD_SHIFT units.
+    pub load: [u64; 3],
     pub total: usize,
     pub free: usize,
     pub tasks: usize,
@@ -36,7 +37,7 @@ pub fn sysinfo<M: CpuMemory>(
 pub(crate) fn encode(info: SystemInfo) -> [u8; SIZE] {
     Snapshot {
         uptime: info.uptime,
-        load: info.load.map(|v| (v * UNIT as f64) as u64),
+        load: info.load,
         total: info.total as u64,
         free: info.free as u64,
         tasks: info.tasks,
@@ -74,7 +75,7 @@ mod tests {
         assert_eq!(
             sysinfo(&mut memory, 0x1000, |_| Some(SystemInfo {
                 uptime: core::time::Duration::from_millis(12345),
-                load: [1.25, 2.5, 0.5],
+                load: [5, 10, 2].map(|n| n * trames_kernel::system_info::UNIT / 4),
                 total: 1 << 30,
                 free: 1 << 29,
                 tasks: 65539,
