@@ -404,8 +404,23 @@ a futex identity does not charge the mapped length to the guest RAM budget.
 Private anonymous VMAs larger than 64 KiB now use interval metadata, including
 accessible mappings. Their virtual size does not spend a per-page descriptor
 budget. Small mappings retain direct frame indexing and software CPU aliases.
-File/shared mappings retain the 4,194,304-page (16 GiB) descriptor bound, while
-PROT_NONE reservations retain their separate interval bound.
+Linear file and shared mappings above 2 MiB retain a provider and offset on
+the original interval. Smaller mappings use explicit descriptors. This choice
+does not affect virtual admission. PROT_NONE reservations share the same
+per-mm VMA count. The read-only overcommit setting reports mode 1 since
+the kernel charges actual use and reserves no aggregate commit up front.
+
+The coordinator resolves a cold provider under the original mm's ownership.
+A worker with a frozen view waits on a per-page request at the existing mm
+checkpoint. Aliases resolve against the retained inode or shmem extent.
+The checkpoint checks the mapping generation, installs an ordinary backed
+descriptor and wakes waiters. A removed or replaced mapping forces a fresh
+lookup. Cancellation leaves only a weak reference. No worker receives a VFS
+object or admits a private anonymous hardware block over an unresolved range.
+An isolated miss installs one descriptor. An adjacent page from the same
+mapping triggers preparation of up to 256 consecutive descriptors, bounded by
+the current subrange. The cluster consumes no RSS quota until access.
+Sequential first access can still require additional checkpoints.
 
 PlainFile-backed VFS pages retain an Arc-owned page source, offset and live EOF
 capability. Creating a mapping or worker frame does not read file bytes. CPU or
@@ -793,8 +808,9 @@ An untouched large private anonymous VMA owns interval metadata and an immutable
 zero-page template. Worker snapshots freeze those intervals without constructing
 a Frame/ConcurrentPage graph per 4 KiB. First accesses create descriptors only
 for reached addresses. Linux private anonymous mmap, brk and mremap can exceed
-the former 16 GiB virtual descriptor ceiling. File/shared mapping and mincore
-output bounds remain independent and unchanged.
+the former 16 GiB virtual descriptor ceiling. Linear file and shared mappings
+use the same interval operations. Linux mincore copies results in batches
+of at most one temporary page.
 
 Every interval owns a shared, object-sharded sparse store of canonical bytes and
 quota charges. Successive snapshot generations clone that store identity;

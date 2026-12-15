@@ -387,7 +387,11 @@ fn concurrent_cow<E: Default>(
 // controller and admitted accessors together, never imposing a race winner.
 enum Custody<E> {
     Live,
-    Joined { init: fn(&mut E), verify: fn(&E) },
+    Joined {
+        init: fn(&mut E),
+        verify: fn(&E),
+        verify_high: fn(&E),
+    },
 }
 
 fn concurrent_revocation<E: Default>(
@@ -596,42 +600,58 @@ fn scheduled<A: ExecutionArchitecture, C: Cpu<A>>(
     });
     // A cold shared VMA must fault back to its original mm. A writable
     // anonymous block here would silently create a second set of bytes.
-    let mut sparse = setup(code, 0);
     let len = 32_u64 << 30;
-    let at = DATA + len - 8;
-    sparse
-        .map_shared_anonymous(DATA, len, Permissions::RW, true)
-        .unwrap();
-    let mut peer = sparse.try_fork().unwrap();
-    for (mm, write) in [(&mut sparse, true), (&mut peer, false)] {
-        let mut view = prepare(mm, &mut registry);
-        let result = run(engine, &mut view, at, write);
+    let mut sparse_trace = |engine: &mut C::Engine, at: u64| {
+        let mut sparse = setup(code, 0);
+
+        sparse
+            .map_shared_anonymous(DATA, len, Permissions::RW, true)
+            .unwrap();
+        let mut peer = sparse.try_fork().unwrap();
+        for (mm, write) in [(&mut sparse, true), (&mut peer, false)] {
+            let mut view = prepare(mm, &mut registry);
+            let result = run(engine, &mut view, at, write);
+            drop(view);
+            mm.commit_parallel().unwrap();
+            let Err(MemoryError::Pending(fault)) = result else {
+                panic!("expected a shared mapping demand, got {result:?}")
+            };
+            assert!(mm.activate_proc_reads());
+            assert!(fault.wait.ready());
+            let mut view = prepare(mm, &mut registry);
+            assert_eq!(run(engine, &mut view, at, write), Ok(STORED));
+            drop(view);
+            mm.commit_parallel().unwrap();
+        }
+        sparse
+            .protect(at - (PAGE_SIZE - 8), PAGE_SIZE, Permissions::NONE)
+            .unwrap();
+        let mut view = prepare(&mut sparse, &mut registry);
+        assert_eq!(
+            run(engine, &mut view, at, false),
+            Err(MemoryError::Permission {
+                address: at,
+                access: Access::Read
+            })
+        );
         drop(view);
-        mm.commit_parallel().unwrap();
-        let Err(MemoryError::Pending(fault)) = result else {
-            panic!("expected a shared mapping demand, got {result:?}")
-        };
-        assert!(mm.activate_proc_reads());
-        assert!(fault.wait.ready());
-        let mut view = prepare(mm, &mut registry);
-        assert_eq!(run(engine, &mut view, at, write), Ok(STORED));
-        drop(view);
-        mm.commit_parallel().unwrap();
+        sparse.commit_parallel().unwrap();
+        drop((sparse, peer));
+    };
+    // Keep the original no-fallback contract inside the fastmem aperture.
+    // The same mapping's last word must work even outside that aperture.
+    sparse_trace(engine, DATA + (1_u64 << 30) - 8);
+    if let Custody::Joined {
+        init, verify_high, ..
+    } = custody
+    {
+        let mut high = C::Engine::default();
+        init(&mut high);
+        sparse_trace(&mut high, DATA + len - 8);
+        verify_high(&high);
+    } else {
+        sparse_trace(engine, DATA + len - 8);
     }
-    sparse
-        .protect(at - (PAGE_SIZE - 8), PAGE_SIZE, Permissions::NONE)
-        .unwrap();
-    let mut view = prepare(&mut sparse, &mut registry);
-    assert_eq!(
-        run(engine, &mut view, at, false),
-        Err(MemoryError::Permission {
-            address: at,
-            access: Access::Read
-        })
-    );
-    drop(view);
-    sparse.commit_parallel().unwrap();
-    drop((sparse, peer));
     concurrent_revocation(code, custody, prepare, run);
     concurrent_cow(code, prepare, |engine, view, address| {
         run(engine, view, address, true)
@@ -647,8 +667,16 @@ pub fn arm_joined<C: trames_engine::Aarch64Cpu>(
     engine: &mut C::Engine,
     init: fn(&mut C::Engine),
     verify: fn(&C::Engine),
+    verify_high: fn(&C::Engine),
 ) {
-    arm_with_custody::<C>(engine, Custody::Joined { init, verify });
+    arm_with_custody::<C>(
+        engine,
+        Custody::Joined {
+            init,
+            verify,
+            verify_high,
+        },
+    );
 }
 fn arm_with_custody<C: trames_engine::Aarch64Cpu>(
     engine: &mut C::Engine,

@@ -22,6 +22,13 @@ fn joined_mapping_revocation() {
                 assert_eq!(stats.fallback_instructions, 0);
             }
         },
+        |high| {
+            // A 32 GiB address exceeds the standard 16 GiB fastmem window.
+            // The cold retry and denied access must not retire an instruction.
+            eprintln!("high address revocation {:?}", high.stats);
+            assert!(high.stats.native_entries > 0);
+            assert!(high.stats.fallback_instructions <= 2);
+        },
     );
     // Unbounded blocks omit instruction accounting. Require actual native
     // entries and repaired fastmem faults, including a reprojection.
