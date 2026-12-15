@@ -4,6 +4,8 @@
 use super::*;
 #[path = "actor_byte.rs"]
 mod byte;
+#[path = "actor_direct.rs"]
+mod direct_files;
 #[path = "actor_file.rs"]
 mod file;
 use std::sync::{
@@ -37,6 +39,7 @@ struct Accepted {
     page: Option<Arc<trames_memory::PageWait>>,
     input: Option<Box<file_input::Bytes>>,
     fifo_open: Option<trames_vfs::FifoOpen>,
+    direct: Option<Box<direct_files::Operation>>,
     context: Arc<Execution>,
     owner: u64,
     task: u32,
@@ -68,6 +71,16 @@ impl Drop for Lease {
     }
 }
 impl Execution {
+    // Resolve reader-sensitive byte access only in the submitter's context.
+    fn resource(&self, file: &UringFile) -> Option<Resource> {
+        file.shared_file()
+            .and_then(|file| self.descriptors.byte_file(file))
+            .map(|fd| Resource {
+                object: Object::Byte(fd),
+                identity: file.identity(),
+            })
+            .or_else(|| Resource::capture(file))
+    }
     pub(super) fn resource_context(&self, task: u32) -> trames_vfs::CgroupResourceContext {
         self.factory.task_resource_context(task).unwrap_or_default()
     }
@@ -105,6 +118,14 @@ impl Execution {
             return Some(Err(Errno(11)));
         }
         call.page = None;
+        let s = &request.sqe;
+        if matches!(s.opcode(), 20 | 54 | 62)
+            || s.file_index() != 0 && matches!(s.opcode(), 13 | 18 | 19 | 28 | 45)
+        {
+            return Some(direct_files::execute(
+                self, call, request, memory, actor, ring,
+            ));
+        }
         let mut signal = false;
         let byte_copy = memory.async_faults_possible()
             && request.buffer.is_none()
@@ -205,14 +226,7 @@ impl Execution {
             drop(retired);
             match bound {
                 Ok(file) => {
-                    parsed.resource = file
-                        .shared_file()
-                        .and_then(|file| self.descriptors.byte_file(file))
-                        .map(|fd| Resource {
-                            object: Object::Byte(fd),
-                            identity: file.identity(),
-                        })
-                        .or_else(|| Resource::capture(&file));
+                    parsed.resource = self.resource(&file);
                     parsed.file = Some(file);
                 }
                 Err(error) => parsed.error = Some(error),
@@ -337,14 +351,14 @@ impl Execution {
                 {
                     Err(Errno(22))
                 } else {
-                    self.factory
+                    call.output(self)
                         .socket(s.fd() as u32, s.offset() as u32 | s.op_flags(), s.length())
                         .map(|fd| (fd as i32, true))
                 }
             }
             13 | 16 | 26 | 27 | 34 | 56 | 57 => {
                 if call.socket.is_none() {
-                    match socket_wait::RetainedSocket::uring(&self.factory, request, memory)? {
+                    match socket_wait::RetainedSocket::uring(call.output(self), request, memory)? {
                         Ok(socket) => call.socket = Some(socket),
                         Err(e) => return Some(Err(e)),
                     }
@@ -500,18 +514,10 @@ impl UringActor {
             import.bind(request);
         }
         if request.resource.is_none() {
-            // Reader/task-sensitive byte resources belong to the submitter,
-            // including requests imported before its first worker capture.
-            // A later CQ observer cannot supply its own reader or re-resolve FD.
-            request.resource = request.file.as_ref().and_then(|file| {
-                file.shared_file()
-                    .and_then(|file| context.descriptors.byte_file(file))
-                    .map(|fd| Resource {
-                        object: Object::Byte(fd),
-                        identity: file.identity(),
-                    })
-                    .or_else(|| Resource::capture(file))
-            });
+            request.resource = request
+                .file
+                .as_ref()
+                .and_then(|file| context.resource(file));
         }
         let key = (Arc::as_ptr(ring) as usize, request.sequence);
         self.rings
@@ -534,6 +540,7 @@ impl UringActor {
                 file: None,
                 byte: None,
                 fifo_open: None,
+                direct: None,
             },
         );
         request.execution = Some(Arc::new(Lease {
@@ -582,6 +589,23 @@ impl UringActor {
             call.socket.as_ref().map(|s| s.uring_wait_kind()),
             call.file.as_ref().map(|f| f.wait_revision),
         );
+        if request.deferred_file && call.import.is_none() {
+            let file = ring
+                .state
+                .lock()
+                .unwrap()
+                .files
+                .as_ref()
+                .and_then(|files| files.acquire(request.sqe.fd() as usize, &mut request.file_tag))
+                .cloned();
+            let Some(file) = file else {
+                return Some(Err(Errno(9)));
+            };
+            request.deferred_file = false;
+            request.resource = call.context.resource(&file);
+            request.file = Some(file);
+            call.retained = retained(request);
+        }
         let original = request;
         let mut selected_view;
         let request = if let Some(buffer) = selected {
@@ -610,7 +634,7 @@ impl UringActor {
         let selection = request.selection.clone();
         let terminal_error = request.error;
         if request.sqe.multishot()
-            && matches!(request.sqe.opcode(), 26 | 27)
+            && matches!(request.sqe.opcode(), 13 | 26 | 27)
             && matches!(result, Some(Ok(_)))
         {
             call.socket = None;

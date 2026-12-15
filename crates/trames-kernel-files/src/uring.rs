@@ -16,8 +16,8 @@ pub const CQE32: u32 = 1 << 11;
 pub const NO_SQARRAY: u32 = 1 << 16;
 
 pub const URING_OPS: &[u8] = &[
-    0, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 26, 27, 28, 31, 32, 34,
-    45, 55, 56, 57,
+    0, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 26, 27, 28, 31, 32,
+    34, 45, 54, 55, 56, 57, 62,
 ];
 #[derive(Clone)]
 pub struct UringSqe(pub [u8; 64]);
@@ -78,14 +78,14 @@ impl UringSqe {
             27 => 3,
             _ => 0,
         };
+        let file_index = matches!(s.opcode(), 13 | 18 | 19 | 28 | 45 | 62);
         let group_field = matches!(s.opcode(), 4 | 5 | 31 | 32) || s.flags() & 32 != 0;
         if s.flags() & !63 != 0
             || s.ioprio() & !ioprio_mask != 0
             || s.flags() & 32 != 0 && !matches!(s.opcode(), 22 | 27)
-            || s.0[40..64]
-                .iter()
-                .enumerate()
-                .any(|(i, b)| *b != 0 && !(group_field && i < 2))
+            || s.0[40..64].iter().enumerate().any(|(i, b)| {
+                *b != 0 && !(group_field && i < 2 || file_index && (4..8).contains(&i))
+            })
             || s.opcode() == 27
                 && s.multishot()
                 && (s.flags() & 32 == 0
@@ -95,6 +95,7 @@ impl UringSqe {
         {
             return Err(Errno(22));
         }
+        s.validate_direct()?;
         if !URING_OPS.contains(&s.opcode()) {
             return Err(Errno(22));
         }
@@ -356,6 +357,7 @@ mod queue;
 pub use queue::{Cancel, Entry, Queue, UringRunning};
 
 pub mod buffers;
+pub mod direct;
 pub mod registered;
 pub mod resources;
 #[cfg(test)]

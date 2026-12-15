@@ -565,9 +565,10 @@ pub(super) fn open(
             request.path.as_deref()?,
             how,
             &execution.files,
+            call.direct.as_ref().map(|op| op.output.files()),
         ) {
             Some(Ok(fd)) => {
-                if let Some(mut open) = paths.pending_fifo_open(fd) {
+                if let Some(mut open) = call.output(execution).files().pending_fifo_open(fd) {
                     if let Some(result) = open.finish() {
                         return Some(result.map(|fd| (fd as i32, true)));
                     }
@@ -609,7 +610,7 @@ fn finish_open(
     result: Result<(i32, bool)>,
 ) -> Result<(i32, bool)> {
     let (fd, complete) = result?;
-    if let Some(mut open) = execution.paths.lock().unwrap().pending_fifo_open(fd as u32) {
+    if let Some(mut open) = call.output(execution).files().pending_fifo_open(fd as u32) {
         if let Some(result) = open.finish() {
             return result.map(|fd| (fd as i32, complete));
         }

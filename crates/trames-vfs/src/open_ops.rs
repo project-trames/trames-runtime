@@ -50,6 +50,16 @@ impl Vfs {
         how: OpenHow,
         publication: Option<&DirectFiles>,
     ) -> Result<u32> {
+        self.open_to::<PATH_TRUNCATE>(dirfd, path, how, publication, None)
+    }
+    pub(super) fn open_to<const PATH_TRUNCATE: bool>(
+        &mut self,
+        dirfd: i32,
+        path: &[u8],
+        how: OpenHow,
+        publication: Option<&DirectFiles>,
+        output: Option<&SharedFiles>,
+    ) -> Result<u32> {
         // No host-I/O-free lookup guarantee exists for the disk-backed namespace.
         if how.resolve().cached() {
             return Err(Errno(11));
@@ -70,7 +80,7 @@ impl Vfs {
             .query
             .as_ref()
             .map_or_else(|| self.shared_files(), |q| q.files.clone());
-        let reservation = membership.reserve()?;
+        let reservation = output.unwrap_or(&membership).reserve()?;
         let resolved = self.resolve_entry_operation(
             dirfd,
             path,

@@ -98,6 +98,7 @@ pub(crate) fn resource_rw(
 }
 pub(crate) fn resource_network(
     vfs: &mut trames_vfs::Vfs,
+    output: Option<&trames_vfs::SharedFiles>,
     request: &UringRequest,
     memory: &mut impl trames_memory::CpuMemory,
 ) -> Result<(i32, bool)> {
@@ -167,7 +168,7 @@ pub(crate) fn resource_network(
             return Err(Errno(22));
         }
         return vfs
-            .with_uring_install(file, |v, fd| {
+            .with_uring_install_into(file, output, |v, fd| {
                 Linux::network_vfs(
                     v,
                     242,
@@ -278,7 +279,7 @@ pub(crate) fn retained(
                 Ok((events as i32, true))
             }
         }
-        13 | 16 | 26 | 27 | 34 | 56 | 57 => resource_network(vfs, request, memory),
+        13 | 16 | 26 | 27 | 34 | 56 | 57 => resource_network(vfs, None, request, memory),
         17 => vfs
             .with_uring_fd(request.file.as_ref().unwrap(), |v, fd| {
                 v.allocate_fd(fd, s.length() as u64, s.offset(), s.address())

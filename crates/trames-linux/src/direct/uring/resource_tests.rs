@@ -491,3 +491,113 @@ fn registered_ring_prefix_survives_a_second_entry_fault_and_resume_never_replays
     assert!(Arc::ptr_eq(&actor.registered_ring(1, 1).unwrap(), &ring));
     l.cancel_uring(&mut memory, 1);
 }
+
+#[test]
+fn direct_pipe_fault_resumes_or_rolls_back_only_its_original_slots() {
+    for cancel in [false, true] {
+        let (mut l, mut m, fd, ring) = crate::uring::tests::setup(4);
+        let register = |op, n| [fd as u64, op, 0x1000, n, 0, 0];
+        m.write(0x1000, &[0; 32]).unwrap();
+        m.write_array(0x1000, (4u64 | 1 << 32).to_le_bytes())
+            .unwrap();
+        l.uring_register(register(13, 32), &mut m).unwrap();
+        m.unmap(0x3000, PAGE_SIZE).unwrap();
+        let page = crate::direct::file::copyout_tests::install(&mut m, 0x3000);
+        let queue = Arc::new(Queue::default());
+        let source = source(&l, &m, &queue);
+        let wake: Arc<dyn IoWake> = Arc::new(Wake);
+        let mut pipe = operation(62, 0, 0x2ffc, 0);
+        pipe[44..48].copy_from_slice(&1u32.to_le_bytes());
+        add(&mut m, &ring, pipe);
+        enter(&source, fd, &mut m, &wake);
+        assert_eq!(ring.state.lock().unwrap().pending.len(), 1);
+        let get = |index| {
+            ring.state
+                .lock()
+                .unwrap()
+                .files
+                .as_ref()
+                .unwrap()
+                .get(index)
+                .cloned()
+        };
+        let original = get(0).unwrap();
+        assert!(get(1).is_some());
+        m.write_array(0x2ffc, 77u32.to_le_bytes()).unwrap();
+        if cancel {
+            // Reinstall precisely the same OFD via the ordinary fd table on
+            // another thread. Numeric and OFD equality must not erase it.
+            let exported = l
+                .vfs
+                .shared_files()
+                .install_uring_file(&original, false)
+                .unwrap();
+            m.write_array(0x1000, 0u64.to_le_bytes()).unwrap();
+            m.write_array(0x1008, 0x1100u64.to_le_bytes()).unwrap();
+            m.write_array(0x1100, exported.to_le_bytes()).unwrap();
+            std::thread::scope(|scope| {
+                let files = l.vfs.shared_files();
+                let ring = ring.clone();
+                let m = &mut m;
+                scope.spawn(move || {
+                    assert_eq!(
+                        crate::uring::register(&ring, register(6, 1), 1024, 0, None, m, |n| Some(
+                            files.uring_file(n)
+                        )),
+                        Some(Ok(1))
+                    );
+                });
+            });
+            l.cancel_uring(&mut m, 1);
+            assert!(get(0).unwrap().same_file(&original));
+            assert!(get(1).is_none());
+            l.vfs.close(exported).unwrap();
+        }
+        page.finish();
+        pump(&ring, &mut m, &UringActor::default());
+        assert_eq!(cq(&mut m, &ring), (123, if cancel { -125 } else { 0 }));
+        assert_eq!(
+            m.read_u64(0x2ffc).unwrap(),
+            if cancel { 77 } else { 77 | (1 << 32) }
+        );
+        assert!(get(0).unwrap().same_file(&original));
+        assert!(ring.state.lock().unwrap().pending.is_empty());
+    }
+}
+
+#[test]
+fn allocate_files_across_fault_keeps_completed_prefix_and_first_ofd() {
+    let (mut l, mut m, fd, ring) = crate::uring::tests::setup(4);
+    m.write(0x1000, &[0; 32]).unwrap();
+    m.write_array(0x1000, (4u64 | 1 << 32).to_le_bytes())
+        .unwrap();
+    l.uring_register([fd as u64, 13, 0x1000, 32, 0, 0], &mut m)
+        .unwrap();
+    let event = l.vfs.eventfd(7, 0).unwrap();
+    let first = l.vfs.retain_uring_file(event).unwrap();
+    m.unmap(0x3000, PAGE_SIZE).unwrap();
+    let page = crate::direct::file::copyout_tests::install(&mut m, 0x3000);
+    m.write_array(0x2ffc, event.to_le_bytes()).unwrap();
+    let mut update = operation(20, 0, 0x2ffc, 2);
+    update[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+    let queue = Arc::new(Queue::default());
+    let source = source(&l, &m, &queue);
+    let wake: Arc<dyn IoWake> = Arc::new(Wake);
+    add(&mut m, &ring, update);
+    enter(&source, fd, &mut m, &wake);
+    assert_eq!(ring.state.lock().unwrap().pending.len(), 1);
+    assert_eq!(m.read_array::<4>(0x2ffc).unwrap(), [0; 4]);
+    l.vfs.close(event).unwrap();
+    assert_eq!(l.vfs.eventfd(8, 0).unwrap(), event);
+    m.write_array(0x2ffc, 77u32.to_le_bytes()).unwrap();
+    page.finish();
+    m.write_array(0x3000, event.to_le_bytes()).unwrap();
+    pump(&ring, &mut m, &UringActor::default());
+    assert_eq!(cq(&mut m, &ring), (123, 2));
+    assert_eq!(m.read_u64(0x2ffc).unwrap(), 77 | (1 << 32));
+    let state = ring.state.lock().unwrap();
+    let table = state.files.as_ref().unwrap();
+    assert!(table.get(0).unwrap().same_file(&first));
+    assert!(!table.get(1).unwrap().same_file(&first));
+    assert!(table.get(2).is_none());
+}

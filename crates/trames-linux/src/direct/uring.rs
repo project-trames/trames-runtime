@@ -1082,6 +1082,7 @@ impl UringSnapshot {
             let mut metadata = state.inflight_metadata
                 + state.pending.iter().map(Request::metadata).sum::<usize>();
             let mut previous = None;
+            let mut files_changed = false;
             let mut sequence = state.queue.next;
             for i in 0..count {
                 let Some(s) = ring.sqe(state.queue.head.wrapping_add(i)) else {
@@ -1089,10 +1090,17 @@ impl UringSnapshot {
                     previous = None;
                     continue;
                 };
+                // A linked or drained consumer must see its predecessor's
+                // installation, including a replacement of an occupied slot.
+                let defer = files_changed || previous.is_some() || s.flags() & 2 != 0;
+                files_changed |= s.changes_files();
                 let Some((mut r, imported)) = crate::uring::input::capture(
                     s,
                     sequence + 1,
-                    &*state,
+                    &crate::uring::input::Batch {
+                        state: &state,
+                        defer,
+                    },
                     memory,
                     pid,
                     previous,
@@ -1133,7 +1141,8 @@ impl UringSnapshot {
                     rejected_requests.push(r);
                     break;
                 }
-                let context = r.import_pending
+                let context = r.deferred_file
+                    || r.import_pending
                     || matches!(r.sqe.opcode(), 1 | 2 | 4 | 5 | 22 | 23)
                         && (self.staged_files.get()
                             || self.context.get().is_some()
@@ -1145,7 +1154,21 @@ impl UringSnapshot {
                         && r.file.is_some()
                     || matches!(
                         r.sqe.opcode(),
-                        3 | 13 | 16 | 17 | 18 | 19 | 21 | 28 | 34 | 45 | 55 | 56 | 57
+                        3 | 13
+                            | 16
+                            | 17
+                            | 18
+                            | 19
+                            | 20
+                            | 21
+                            | 28
+                            | 34
+                            | 45
+                            | 54
+                            | 55
+                            | 56
+                            | 57
+                            | 62
                     )
                     || r.sqe.opcode() == 6
                         && !matches!(

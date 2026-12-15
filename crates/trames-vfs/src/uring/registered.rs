@@ -64,3 +64,20 @@ impl Uring {
         Ok(0)
     }
 }
+
+impl DescriptorFactory {
+    /// A private output destination for existing open, FIFO and socket providers.
+    /// No entry is ever reserved or published in the process files_struct.
+    pub fn uring_output(&self) -> Self {
+        let mut output = self.clone();
+        output.files = SharedFiles::default();
+        output
+    }
+}
+impl SharedFiles {
+    pub fn install_uring_file(&self, file: &UringFile, cloexec: bool) -> Result<u32> {
+        let mut descriptor = file.retained().0;
+        descriptor.cloexec = cloexec.into();
+        self.install_slot(fd_table::Slot::from_descriptor(&descriptor))
+    }
+}

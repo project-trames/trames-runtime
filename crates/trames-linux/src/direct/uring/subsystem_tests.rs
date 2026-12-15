@@ -1551,3 +1551,70 @@ fn fifo_open_sqes_wait_for_original_peer_and_cancel_the_hidden_descriptor() {
         }
     }
 }
+
+#[test]
+fn multishot_accept_uses_last_two_slots_of_sparse_million_file_table() {
+    let (mut l, mut m, fd, r) = setup(16);
+    l.vfs.set_descriptor_limit(1 << 20);
+    m.write(0x1000, &[0; 32]).unwrap();
+    m.write_array(0x1000, ((1u64 << 32) | (1 << 20)).to_le_bytes())
+        .unwrap();
+    l.uring_register([fd as u64, 13, 0x1000, 32, 0, 0], &mut m)
+        .unwrap();
+    let first = (1u32 << 20) - 2;
+    let range = (2u64 << 32) | u64::from(first);
+    m.write_array(0x1000, range.to_le_bytes()).unwrap();
+    l.uring_register([fd as u64, 25, 0x1000, 0, 0, 0], &mut m)
+        .unwrap();
+    let mut epoch = UringEpoch::default();
+    let d = direct(&l, &m, &mut epoch, &Default::default());
+    let t = target();
+    let address = b"\x01\0\0direct-multishot";
+    m.write(0x2100, address).unwrap();
+    let socket = || {
+        let mut s = sqe(45, 1, 1);
+        s[8..16].copy_from_slice(&1u64.to_le_bytes());
+        s
+    };
+    let connect = |op, file| {
+        let mut s = scalar(op, file, 0x2100, 0, 2);
+        s[8..16].copy_from_slice(&(address.len() as u64).to_le_bytes());
+        s
+    };
+    let listener = submit(&d, &mut m, fd, &r, socket(), &t) as u32;
+    assert_eq!(submit(&d, &mut m, fd, &r, connect(56, listener), &t), 0);
+    assert_eq!(
+        submit(&d, &mut m, fd, &r, scalar(57, listener, 0, 4, 3), &t),
+        0
+    );
+    for _ in 0..2 {
+        let client = submit(&d, &mut m, fd, &r, socket(), &t) as u32;
+        assert_eq!(submit(&d, &mut m, fd, &r, connect(16, client), &t), 0);
+    }
+    l.vfs.set_descriptor_limit(0);
+    let mut accept = sqe(13, listener, 11);
+    accept[2] = 1;
+    accept[44..48].copy_from_slice(&u32::MAX.to_le_bytes());
+    add(&mut m, &r, accept);
+    assert!(matches!(
+        enter(&d, fd, 1, 0, &mut m, &t),
+        IoAttempt::Complete(Ok(1))
+    ));
+    for slot in first..first + 2 {
+        if r.cq_ready() == 0 {
+            let _ = enter(&d, fd, 0, 0, &mut m, &t);
+        }
+        assert_ne!(r.cq_ready(), 0);
+        assert_eq!(cq(&mut m, &r), (11, slot as i32));
+    }
+    let state = r.state.lock().unwrap();
+    let files = state.files.as_ref().unwrap();
+    assert_eq!(files.values().count(), 2);
+    assert!(!files
+        .get(first as usize)
+        .unwrap()
+        .same_file(files.get(first as usize + 1).unwrap()));
+    drop(state);
+    l.cancel_uring(&mut m, 7);
+    assert_eq!(cq(&mut m, &r), (11, -125));
+}

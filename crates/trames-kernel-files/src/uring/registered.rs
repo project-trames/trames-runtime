@@ -190,6 +190,7 @@ impl<T> Transfer<T> {
     pub fn publish(mut self, dst: &mut Option<Table<T>>, queue: &mut Queue) -> Vec<T> {
         let table = dst.get_or_insert_with(|| Table {
             size: self.end,
+            allocation: super::direct::Allocation::new(self.end),
             slots: BTreeMap::new(),
         });
         table.size = table.size.max(self.end);
@@ -202,6 +203,7 @@ impl<T> Transfer<T> {
             table.slots.insert(
                 index,
                 Slot {
+                    delivery: None,
                     value,
                     tag: Tag::default(),
                 },

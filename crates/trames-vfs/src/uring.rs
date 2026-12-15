@@ -294,6 +294,9 @@ impl Vfs {
 }
 #[derive(Clone)]
 pub struct UringRequest {
+    /// A predecessor can install or replace this fixed file. Acquire its
+    /// OFD and tag at first issue, then retain both through every retry.
+    pub deferred_file: bool,
     pub file_tag: Tag,
     pub buffer_tag: Tag,
     pub owner: u64,
@@ -919,10 +922,18 @@ impl Vfs {
         file: &impl UringFileView,
         f: impl FnOnce(&mut Self, u32) -> Result<u32>,
     ) -> Result<u32> {
+        self.with_uring_install_into(file, None, f)
+    }
+    pub fn with_uring_install_into(
+        &mut self,
+        file: &impl UringFileView,
+        output: Option<&SharedFiles>,
+        f: impl FnOnce(&mut Self, u32) -> Result<u32>,
+    ) -> Result<u32> {
         let retained = file.with_retained(self, Clone::clone);
         let file = &retained;
         {
-            let target = self.fds.membership().reserve()?;
+            let target = output.unwrap_or_else(|| self.fds.membership()).reserve()?;
             let operation = |v: &mut Self, fd| {
                 let created = f(v, fd)?;
                 v.descriptor(created)

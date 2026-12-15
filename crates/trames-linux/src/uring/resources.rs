@@ -119,6 +119,16 @@ pub(crate) fn register(
                 retirement = Some(retired);
                 result
             }
+            25 => {
+                if a[2] == 0 || a[3] != 0 {
+                    return Err(Errno(22).into());
+                }
+                let bytes = memory.read_array(a[2]).map_err(|e| match e {
+                    MemoryError::Pending(_) => Failure::Retry,
+                    _ => Failure::Error(Errno(14)),
+                })?;
+                uring::direct::set_range(&mut state.files, bytes).map_err(Into::into)
+            }
             22 | 23 | 26 => {
                 if a[3] != 1 {
                     return Err(Errno(22).into());

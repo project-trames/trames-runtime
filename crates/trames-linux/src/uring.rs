@@ -551,6 +551,7 @@ pub(crate) fn import_request(
         |address, flags| time::deadline(memory, address, flags, clock).map(|d| d.0);
 
     let mut request = UringRequest {
+        deferred_file: false,
         file_tag: Default::default(),
         buffer_tag: Default::default(),
         owner: memory.instruction_identity().0,
@@ -603,6 +604,10 @@ pub(crate) fn import_request(
             Linux::decode_open_how_with(memory, s.offset(), s.length() as u64, open_flags)
         };
         match how {
+            Ok(how) if s.file_index() != 0 && how.flags() & trames_vfs::O_CLOEXEC != 0 => {
+                request.error = Some(Errno(22));
+                return Some(request);
+            }
             Ok(how) => request.how = Some(how),
             Err(e) => {
                 request.error = Some(e);
@@ -628,14 +633,16 @@ pub(crate) fn import_request(
     let absolute = request.path.as_ref().is_some_and(|p| p.starts_with(b"/"));
     let takes_file = matches!(
         s.opcode(),
-        1 | 2 | 3 | 4 | 5 | 6 | 13 | 16 | 17 | 22 | 23 | 26 | 27 | 34 | 55 | 56 | 57
+        1 | 2 | 3 | 4 | 5 | 6 | 13 | 16 | 17 | 22 | 23 | 26 | 27 | 34 | 54 | 55 | 56 | 57
     ) || s.opcode() == 14 && s.op_flags() & 2 != 0;
     // An absolute IN_ROOT name still depends on the submitted directory.
     // Retain it before a worker can close and reuse the numeric descriptor.
     let needs_base = request
         .how
         .map_or(!absolute, |how| how.resolve().needs_base(absolute));
-    if takes_file || path_op && s.fd() != -100 && needs_base {
+    if takes_file && s.flags() & 1 != 0 && s.opcode() != 14 && state.defer_file() {
+        request.deferred_file = true;
+    } else if takes_file || path_op && s.fd() != -100 && needs_base {
         let file = if s.flags() & 1 != 0 || s.opcode() == 14 && s.op_flags() & 8 != 0 {
             state
                 .fixed_file(s.fd() as usize, &mut request.file_tag)

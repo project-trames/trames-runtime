@@ -383,7 +383,13 @@ fn registered_descriptor_ring_keeps_original_pin_and_controls_stay_local() {
         .unwrap(),
         0,
     );
-    assert_eq!(m.read_array::<2>(0x2000).unwrap(), [57, 58]);
+    assert_eq!(m.read_array::<2>(0x2000).unwrap(), [62, 63]);
+    for opcode in [20, 54, 62] {
+        assert_eq!(
+            m.read_array::<1>(0x2000 + 16 + opcode * 8 + 2).unwrap(),
+            [1]
+        );
+    }
     assert!(s.rings[&fd].state.lock().unwrap().provided.is_empty());
     drop(s);
     assert!(epoch.finish().is_empty());

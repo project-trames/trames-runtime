@@ -54,10 +54,12 @@ impl Tag {
 pub(super) struct Slot<T> {
     pub(super) value: T,
     pub(super) tag: Tag,
+    pub(super) delivery: Option<Arc<()>>,
 }
 /// Empty slots consume no resource nodes, including a sparse million-file table.
 pub struct Table<T> {
     pub(super) size: u32,
+    pub(super) allocation: super::direct::Allocation,
     pub(super) slots: BTreeMap<u32, Slot<T>>,
 }
 impl<T> Table<T> {
@@ -75,9 +77,11 @@ impl<T> Table<T> {
     pub fn single(value: T) -> Self {
         Self {
             size: 1,
+            allocation: super::direct::Allocation::new(1),
             slots: BTreeMap::from([(
                 0,
                 Slot {
+                    delivery: None,
                     value,
                     tag: Tag::default(),
                 },
@@ -210,6 +214,7 @@ impl Spec {
         *change = Change::Set(None);
         if fd != -1 {
             *change = Change::Set(Some(Slot {
+                delivery: None,
                 value: src.file(fd as u32)?,
                 tag: Tag::new(tag),
             }));
@@ -239,6 +244,7 @@ impl Spec {
             base.checked_add(len.next_multiple_of(4096))
                 .ok_or(Errno(75))?;
             Some(Slot {
+                delivery: None,
                 value: src.pin(base, len)?,
                 tag: Tag::new(tag),
             })
@@ -312,13 +318,18 @@ impl<T> Batch<T> {
         }
         let current = table.get_or_insert_with(|| Table {
             size: s.count,
+            allocation: super::direct::Allocation::new(s.count),
             slots: BTreeMap::new(),
         });
         for (index, slot) in &mut self.changes {
+            let installed = slot.is_some();
             let mut old = match slot.take() {
                 None => current.slots.remove(index),
                 Some(new) => current.slots.insert(*index, new),
             };
+            if s.update && (installed || old.is_some()) {
+                current.allocation.changed(*index, installed);
+            }
             if let Some(old) = &mut old {
                 old.tag.release(queue);
             }

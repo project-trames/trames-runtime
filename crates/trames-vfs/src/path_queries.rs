@@ -455,14 +455,15 @@ impl PathQueries {
         path: &[u8],
         how: OpenHow,
         files: &DirectFiles,
+        output: Option<&SharedFiles>,
     ) -> Option<Result<u32>> {
         let operation = |v: &mut Vfs| {
             if let Some(file) = file {
                 v.with_uring_path_fd(file, |v, alias| {
-                    v.open_published::<false>(alias as i32, path, how, Some(files))
+                    v.open_to::<false>(alias as i32, path, how, Some(files), output)
                 })
             } else {
-                v.open_published::<false>(dirfd, path, how, Some(files))
+                v.open_to::<false>(dirfd, path, how, Some(files), output)
             }
         };
         let result = self.uring_query(operation);

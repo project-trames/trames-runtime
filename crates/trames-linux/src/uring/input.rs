@@ -13,6 +13,9 @@ use trames_vfs::UringPin as PinnedBuffer;
 // so completing metadata cannot grow beyond the ring's accepted batch budget.
 pub(crate) const RESERVED_METADATA: usize = 512 + 1024 * 16 + 4096;
 pub(crate) trait Resources {
+    fn defer_file(&self) -> bool {
+        false
+    }
     fn fixed_file(&self, index: usize, _tag: &mut Tag) -> Option<UringFile>;
     fn buffer(&self, index: usize, _tag: &mut Tag) -> Option<Arc<PinnedBuffer>>;
 }
@@ -24,7 +27,23 @@ impl Resources for UringState {
         self.buffers.as_ref()?.get(index).cloned()
     }
 }
+pub(crate) struct Batch<'a> {
+    pub state: &'a UringState,
+    pub defer: bool,
+}
+impl Resources for Batch<'_> {
+    fn defer_file(&self) -> bool {
+        self.defer
+    }
+    fn fixed_file(&self, index: usize, tag: &mut Tag) -> Option<UringFile> {
+        self.state.fixed_file(index, tag)
+    }
+    fn buffer(&self, index: usize, tag: &mut Tag) -> Option<Arc<PinnedBuffer>> {
+        self.state.buffer(index, tag)
+    }
+}
 pub(crate) struct Pending {
+    defer: bool,
     bytes: Box<Bytes>,
     pub(crate) wait: Arc<PageWait>,
     file: Option<UringFile>,
@@ -64,6 +83,7 @@ pub(crate) fn capture(
         // Copy it into the pending import only at accept_import/bind, so a
         // rejected batch never closes an extra original OFD under the ring lock.
         Some(Pending {
+            defer: resources.defer_file(),
             bytes,
             wait: fault.wait,
             file: None,
@@ -80,6 +100,9 @@ struct Original<'a> {
     ring: &'a Uring,
 }
 impl Resources for Original<'_> {
+    fn defer_file(&self) -> bool {
+        self.pending.defer
+    }
     fn fixed_file(&self, index: usize, tag: &mut Tag) -> Option<UringFile> {
         self.pending.file.clone().or_else(|| {
             self.ring
