@@ -109,6 +109,7 @@ pub(crate) struct Machine {
     pub run: *mut kvm_run,
     run_size: usize,
     pending_io: bool,
+    quarantined: bool,
     #[cfg(test)]
     pub captures: usize,
     xsave: Xsave,
@@ -305,6 +306,7 @@ impl Machine {
             run,
             run_size,
             pending_io: false,
+            quarantined: false,
             #[cfg(test)]
             captures: 0,
             xsave,
@@ -376,7 +378,19 @@ impl Machine {
                 root.pointer().as_ptr().add(i).write(0);
             }
         }
-        self.invalidate_shared()
+        // A failed barrier leaves the private root inconsistent with
+        // synced_pml4_version. Do not enter or pool this fd again.
+        if let Err(error) = self.invalidate_shared() {
+            self.quarantined = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+    pub(super) fn check_root(&self) -> Result<()> {
+        if self.quarantined {
+            return Err(Error("KVM root detachment failed".into()));
+        }
+        Ok(())
     }
     #[cfg(test)]
     pub(super) fn root_address(&self) -> u64 {
@@ -686,7 +700,7 @@ impl Drop for Machine {
     fn drop(&mut self) {
         // The fd is reusable only after emulation completed. A failed transport
         // is quarantined until VM destruction, never handed to a new executor.
-        if self.pending_io && self.complete_io().is_err() {
+        if (self.pending_io && self.complete_io().is_err()) || self.quarantined {
             unsafe {
                 ManuallyDrop::drop(&mut self.cpu);
             }

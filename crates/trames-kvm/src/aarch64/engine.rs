@@ -187,6 +187,7 @@ pub(crate) struct Executor {
     pub(crate) cpu: std::mem::ManuallyDrop<VcpuFd>,
     controls: Option<PrivateControls>,
     current_space: Option<Arc<SharedSpace>>,
+    tlb_lease: Option<trames_memory::TlbLease<crate::deadline::Interrupt>>,
     acked_tlb_gen: u64,
     instruction_identity: Option<(u64, u64, u64)>,
     healthy: bool,
@@ -299,6 +300,7 @@ impl Executor {
             cpu: std::mem::ManuallyDrop::new(cpu),
             controls: Some(controls),
             current_space: None,
+            tlb_lease: None,
             acked_tlb_gen: 0,
             instruction_identity: None,
             healthy: true,
@@ -669,12 +671,12 @@ impl Executor {
         {
             self.detach_space()?;
             self.select_root(space.tables.root())?;
-            space.tlb.register(self.id as usize, &self.interrupt);
+            self.tlb_lease = Some(space.tlb.register(self.id as usize, &self.interrupt));
             self.current_space = Some(space.clone());
             let generation = space.tables.generation();
             self.flush_native()?;
             self.acked_tlb_gen = generation;
-            space.tlb.acknowledge(self.id as usize, generation);
+            self.tlb_lease.as_ref().unwrap().acknowledge(generation);
         }
         self.service_shared()?;
         Ok(())
@@ -685,9 +687,8 @@ impl Executor {
         }
         self.select_root(self.empty.physical_address())?;
         self.flush_native()?;
-        if let Some(old) = self.current_space.take() {
-            old.tlb.unregister(self.id as usize);
-        }
+        self.tlb_lease.take();
+        self.current_space.take();
         Ok(())
     }
     fn service_shared(&mut self) -> Result<()> {
@@ -703,7 +704,7 @@ impl Executor {
                 return Err(error);
             }
             self.acked_tlb_gen = generation;
-            space.tlb.acknowledge(self.id as usize, generation);
+            self.tlb_lease.as_ref().unwrap().acknowledge(generation);
         }
         Ok(())
     }
@@ -712,10 +713,10 @@ impl Executor {
             return self.service_shared();
         }
         let space = self.space().clone();
-        let peers = space.tlb.request_peers(self.id as usize, generation)?;
-        space
+        let peers = space
             .tlb
-            .wait_peers(&peers, generation, || self.service_shared())?;
+            .request_peers(Some(self.id as usize), generation)?;
+        space.tlb.wait_peers(&peers, || self.service_shared())?;
         self.service_shared()?;
         unsafe {
             space.tables.reclaim(generation);
@@ -1131,9 +1132,8 @@ impl Drop for Executor {
                 std::mem::ManuallyDrop::drop(&mut self.cpu);
             }
         }
-        if let Some(old) = self.current_space.take() {
-            old.tlb.unregister(self.id as usize);
-        }
+        self.tlb_lease.take();
+        self.current_space.take();
     }
 }
 
@@ -2684,7 +2684,7 @@ mod hardware_checkpoints {
         view.enable_hardware();
         let space = view.execution_state::<SharedSpace>().unwrap();
         let interrupt = crate::deadline::Interrupt::new().unwrap();
-        space.tlb.register(63, &interrupt);
+        let _probe = space.tlb.register(4096, &interrupt);
         let _running = interrupt.requests.enter().unwrap();
         let generation = space.tables.generation();
         view.write_array(LIVE, 17u64.to_le_bytes()).unwrap();

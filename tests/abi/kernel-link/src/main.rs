@@ -98,7 +98,43 @@ pub extern "C" fn kernel_probe() -> u32 {
     }
 }
 
+fn hardware_tlb() {
+    use trames_execution::{
+        memory::tlb::{Registry, TlbInterrupt},
+        run_request::Requests,
+    };
+    struct Cpu(Requests);
+    impl TlbInterrupt for Cpu {
+        type Error = core::convert::Infallible;
+        fn request_tlb(&self) -> Result<bool, Self::Error> {
+            Ok(self.0.request_tlb())
+        }
+        fn running(&self) -> bool {
+            self.0.running()
+        }
+    }
+    let mut walkers = Registry::default();
+    let active = Arc::new(Cpu(Requests::default()));
+    let idle = Arc::new(Cpu(Requests::default()));
+    let _run = active.0.enter().unwrap();
+    let (old, _) = walkers.register(usize::MAX, &active);
+    let (sleeping, _) = walkers.register(4096, &idle);
+    let first = walkers.snapshot(None, 1).issue().unwrap();
+    assert!(!first.complete() && idle.0.enter().is_none());
+    assert!(idle.0.take_tlb() && idle.0.enter().is_some());
+    let (new, replaced) = walkers.register(usize::MAX, &active);
+    assert!(replaced && first.complete());
+    old.acknowledge(10);
+    assert!(!walkers.unregister(&old));
+    let second = walkers.snapshot(Some(4096), 2).issue().unwrap();
+    assert!(!second.complete());
+    new.acknowledge(2);
+    assert!(second.complete());
+    assert!(walkers.unregister(&sleeping) && walkers.unregister(&new));
+}
+
 fn transaction() -> Result<(), u32> {
+    hardware_tlb();
     bytes::probe();
     let mut value = trames_kernel::Published::new();
     let chosen = value.get_or_publish(|| {

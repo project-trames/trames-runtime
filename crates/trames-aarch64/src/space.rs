@@ -100,7 +100,7 @@ impl<V: Transport> SharedSpace<V> {
     }
     pub fn poison(&self) {
         self.poisoned.store(true, Release);
-        let _ = self.tlb.request_peers(usize::MAX, u64::MAX);
+        let _ = self.tlb.request_peers(None, u64::MAX);
     }
     fn current(&self, memory: &View) -> bool {
         let publication = memory.hardware_publication().identity();
@@ -175,8 +175,8 @@ impl<V: Transport> SharedSpace<V> {
         if generation == 0 || generation <= self.tables.completed() {
             return Ok(());
         }
-        let peers = self.tlb.request_peers(usize::MAX, generation)?;
-        self.tlb.wait_peers(&peers, generation, || Ok(()))?;
+        let peers = self.tlb.request_peers(None, generation)?;
+        self.tlb.wait_peers(&peers, || Ok(()))?;
         // SAFETY: all active readers acknowledged; stopped readers retain the
         // entry barrier, and detached leases no longer name this root.
         unsafe { self.tables.reclaim(generation) };

@@ -341,10 +341,13 @@ fn mm_owners_retire_after_detachment_without_a_worker_lru() {
 }
 
 const RANGE: u64 = trames_memory::HARDWARE_MAPPING_CHUNK_SIZE;
-fn space_register_probe(view: &View, interrupt: &Arc<Interrupt>) {
+fn space_register_probe(
+    view: &View,
+    interrupt: &Arc<Interrupt>,
+) -> trames_memory::TlbLease<Interrupt> {
     view.execution_state::<SharedSpace>()
         .unwrap()
-        .register(63, interrupt);
+        .register(4096, interrupt)
 }
 #[test]
 #[ignore = "requires real Linux/amd64 KVM"]
@@ -361,7 +364,7 @@ fn live_anonymous_edits_without_present_ptes_do_not_cancel_native_cpus() {
     view.write_array(LIVE, 17u64.to_le_bytes()).unwrap();
     let generation = space.tables.tlb_generation();
     let probe_interrupt = crate::deadline::Interrupt::new().unwrap();
-    space_register_probe(&view, &probe_interrupt);
+    let _probe = space_register_probe(&view, &probe_interrupt);
     let _running = probe_interrupt.requests.enter().unwrap();
     let cancels = probe_interrupt
         .tlb_kicks
@@ -415,7 +418,7 @@ fn live_discard_splits_large_ptes_and_inactive_cpus_flush_before_reentry() {
     ));
     assert!(executor.space().tables.binding(LIVE).unwrap().large);
     let probe_interrupt = crate::deadline::Interrupt::new().unwrap();
-    space_register_probe(&view, &probe_interrupt);
+    let _probe = space_register_probe(&view, &probe_interrupt);
     let cancels = probe_interrupt
         .tlb_kicks
         .load(std::sync::atomic::Ordering::Relaxed);

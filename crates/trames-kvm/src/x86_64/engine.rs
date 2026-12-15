@@ -33,6 +33,7 @@ pub(crate) struct Executor {
     deadline: Option<Instant>,
     current_space: Option<Arc<SharedSpace>>,
     synced_pml4_version: u64,
+    tlb_lease: Option<trames_memory::TlbLease<Interrupt>>,
     acked_tlb_gen: u64,
     #[cfg(test)]
     shadow_faults: usize,
@@ -54,6 +55,7 @@ impl Executor {
             deadline: None,
             current_space: None,
             synced_pml4_version: 0,
+            tlb_lease: None,
             acked_tlb_gen: 0,
             #[cfg(test)]
             shadow_faults: 0,
@@ -104,6 +106,7 @@ impl Executor {
         self.current_space.as_ref().expect("prepared hardware mm")
     }
     fn synchronize(&mut self, memory: &View) -> std::result::Result<(), Fault> {
+        self.machine.check_root().map_err(Self::host)?;
         let space = memory
             .execution_state::<SharedSpace>()
             .ok_or_else(|| Self::host("missing prepared KVM SharedSpace"))?;
@@ -115,18 +118,19 @@ impl Executor {
             .is_none_or(|old| !Arc::ptr_eq(old, &space))
         {
             self.machine.detach_shared().map_err(Self::host)?;
-            if let Some(old) = self.current_space.take() {
-                old.unregister(slot);
-            }
+            self.tlb_lease.take();
+            self.current_space.take();
             self.synced_pml4_version = 0;
-            space.register(slot, &self.interrupt);
+            self.tlb_lease = Some(space.register(slot, &self.interrupt));
             self.current_space = Some(space.clone());
             self.machine
                 .sync_shared_root(&space.tables, &mut self.synced_pml4_version)
                 .map_err(Self::host)?;
+            // A generation published during the barrier needs another flush.
+            let generation = space.tables.tlb_generation();
             self.machine.invalidate_shared().map_err(Self::host)?;
-            self.acked_tlb_gen = space.tables.tlb_generation();
-            space.acknowledge(slot, self.acked_tlb_gen);
+            self.acked_tlb_gen = generation;
+            self.tlb_lease.as_ref().unwrap().acknowledge(generation);
         } else {
             if self
                 .machine
@@ -149,7 +153,7 @@ impl Executor {
         if requested || generation != self.acked_tlb_gen {
             self.machine.invalidate_shared()?;
             self.acked_tlb_gen = generation;
-            space.acknowledge(self.machine.id as usize, generation);
+            self.tlb_lease.as_ref().unwrap().acknowledge(generation);
         }
         Ok(())
     }
@@ -161,10 +165,10 @@ impl Executor {
         let generation = space.tables.tlb_generation();
         if generation != before {
             let peers = space
-                .request_peers(self.machine.id as usize, generation)
+                .request_peers(Some(self.machine.id as usize), generation)
                 .map_err(Self::host)?;
             space
-                .wait_peers(&peers, generation, || self.service_shared())
+                .wait_peers(&peers, || self.service_shared())
                 .map_err(Self::host)?;
             // All registered peers acknowledged or stopped behind their latched
             // TLB request. Native reentry must flush before using this root.
@@ -583,9 +587,8 @@ impl Drop for Executor {
         // No View is retained here. Detach the private root before the mm's
         // final strong owner can disappear or this stopped fd can be reused.
         let _ = self.machine.detach_shared();
-        if let Some(space) = self.current_space.take() {
-            space.unregister(self.machine.id as usize);
-        }
+        self.tlb_lease.take();
+        self.current_space.take();
         self.interrupt.retire();
     }
 }

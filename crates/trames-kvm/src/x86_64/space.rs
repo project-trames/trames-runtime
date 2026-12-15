@@ -69,8 +69,8 @@ impl trames_memory::ExecutionState for SharedSpace {
         let result = (|| -> Result<()> {
             #[cfg(test)]
             let begin = std::time::Instant::now();
-            let peers = self.request_peers(usize::MAX, generation)?;
-            self.wait_peers(&peers, generation, || Ok(()))?;
+            let peers = self.request_peers(None, generation)?;
+            self.wait_peers(&peers, || Ok(()))?;
             #[cfg(test)]
             {
                 self.tlb_measurements[0].fetch_add(begin.elapsed().as_nanos() as u64, Relaxed);
@@ -94,7 +94,7 @@ impl SharedSpace {
         self.poisoned.store(true, Release);
         // Latch reentry barriers even if a host cancellation failed. Existing
         // timers still stop admitted runs; no quarantined table owner is freed.
-        let _ = self.request_peers(usize::MAX, u64::MAX);
+        let _ = self.request_peers(None, u64::MAX);
     }
     pub fn check(&self) -> Result<()> {
         if self.poisoned.load(Acquire) {
@@ -193,31 +193,28 @@ impl SharedSpace {
             .publish_writes(memory)
             .map_err(|e| Error(e.to_string()))
     }
-    pub fn register(&self, slot: usize, interrupt: &Arc<Interrupt>) {
-        self.tlb.register(slot, interrupt);
-    }
-    pub fn unregister(&self, slot: usize) {
-        self.tlb.unregister(slot);
-    }
-    pub fn acknowledge(&self, slot: usize, generation: u64) {
-        self.tlb.acknowledge(slot, generation);
+    pub fn register(
+        &self,
+        slot: usize,
+        interrupt: &Arc<Interrupt>,
+    ) -> trames_memory::TlbLease<Interrupt> {
+        self.tlb.register(slot, interrupt)
     }
     pub fn notify(&self) {
         self.tlb.notify();
     }
     pub fn request_peers(
         &self,
-        slot: usize,
+        slot: Option<usize>,
         generation: u64,
-    ) -> Result<Vec<(usize, Arc<Interrupt>)>> {
+    ) -> Result<trames_memory::TlbPending<Interrupt>> {
         self.tlb.request_peers(slot, generation)
     }
     pub fn wait_peers(
         &self,
-        peers: &[(usize, Arc<Interrupt>)],
-        generation: u64,
+        peers: &trames_memory::TlbPending<Interrupt>,
         service: impl FnMut() -> Result<()>,
     ) -> Result<()> {
-        self.tlb.wait_peers(peers, generation, service)
+        self.tlb.wait_peers(peers, service)
     }
 }

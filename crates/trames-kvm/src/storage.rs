@@ -103,7 +103,7 @@ impl Vm {
             return Ok(cpu);
         }
         let id = cpus.next;
-        if id >= (self.kvm.get_max_vcpus() as u64).min(64) {
+        if id >= self.kvm.get_max_vcpus() as u64 {
             return Err(Error("KVM vCPU capacity exhausted".into()));
         }
         let cpu = self

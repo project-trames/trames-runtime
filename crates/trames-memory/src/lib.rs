@@ -28,8 +28,13 @@ mod page_fault_tests;
 pub use page_fault::{PageFault, PageWait};
 mod hardware;
 pub use hardware::{HardwarePageInfo, HardwarePublication, HardwareWriteFrame};
+#[cfg(not(target_os = "none"))]
 mod hardware_tlb;
-pub use hardware_tlb::{TlbDomain, TlbInterrupt};
+#[cfg(not(target_os = "none"))]
+pub use hardware_tlb::{TlbDomain, TlbLease};
+pub use trames_execution::memory::tlb::{
+    Pending as TlbPending, Registry as TlbRegistry, TlbInterrupt,
+};
 mod hardware_writes;
 pub use hardware_writes::HardwareWrites;
 mod hardware_shared;

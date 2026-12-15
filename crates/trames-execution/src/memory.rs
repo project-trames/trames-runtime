@@ -9,6 +9,7 @@ pub mod mapping;
 pub mod maps;
 pub mod residency;
 pub mod revocation;
+pub mod tlb;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
