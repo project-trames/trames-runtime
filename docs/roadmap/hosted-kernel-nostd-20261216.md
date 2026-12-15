@@ -85,6 +85,8 @@
 
 [第 317 批](../validation/common-kernel-hosted-socket-limits-20261216.md)移除普通套接字重复额度，共用命名空间监听规则。网络栈的宿主依赖、完整 VFS 和 Guest 命名空间仍在迁移。
 
+[第 318 批](../validation/common-kernel-hosted-packet-stack-20261216.md)让原有 TCP/IP 栈以 alloc 配置在双架构执行。下一步隔离 trames-net 的宿主资源、外部链路和等待。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
