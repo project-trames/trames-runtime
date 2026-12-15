@@ -1651,7 +1651,7 @@ mod tests {
 
     #[test]
     fn trace_writes_release_the_slot_and_reject_a_replacement_stop() {
-        use crate::signal::frame_copy_tests::Faults;
+        use crate::user_access::faults::Faults;
         for (op, addr, trigger) in [
             (PTRACE_SETSIGMASK, 8, 0x1000),
             (PTRACE_SETSIGINFO, 0, 0x1000),
@@ -1720,7 +1720,7 @@ mod tests {
 
     #[test]
     fn regset_late_read_fault_retains_only_the_abi_accepted_prefix() {
-        use crate::signal::frame_copy_tests::Faults;
+        use crate::user_access::faults::Faults;
         let (routes, tracer, task, _children, _parentage) = seized_pair();
         let mut memory = Faults::new(0x2000);
         memory

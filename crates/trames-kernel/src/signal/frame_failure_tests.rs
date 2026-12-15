@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::frame_copy_tests::Faults;
 use super::*;
+use crate::user_access::faults::Faults;
 use alloc::sync::Arc;
 use core::{sync::atomic::AtomicUsize, sync::atomic::Ordering};
 use trames_execution::{Aarch64State, Registers};

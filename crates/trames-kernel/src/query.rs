@@ -6,10 +6,8 @@ use crate::{
     user_access::{Cursor, Failure, UserMemory},
 };
 use core::time::Duration;
-#[cfg(feature = "hosted")]
-mod hosted;
-#[cfg(feature = "hosted")]
-pub use hosted::Call;
+mod call;
+pub use call::Call;
 
 pub fn entry(number: u32) -> bool {
     matches!(number, 100 | 153 | 165)

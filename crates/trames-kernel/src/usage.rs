@@ -154,6 +154,16 @@ pub struct Usage {
     pub peak_bytes: usize,
 }
 impl Usage {
+    pub fn write(
+        self,
+        memory: &mut impl trames_memory::CpuMemory,
+        address: u64,
+    ) -> Result<(), Errno> {
+        crate::user_copy::write_bytes(memory, address, &self.encode()).map_err(|_| Errno(14))
+    }
+}
+
+impl Usage {
     pub fn include(&mut self, other: Self) {
         self.include_thread(other.cpu, other.io);
         self.system = self.system.saturating_add(other.system);

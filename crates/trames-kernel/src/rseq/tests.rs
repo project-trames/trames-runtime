@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use trames_vfs::Errno;
+use crate::files::Errno;
 #[cfg(feature = "guest-amd64")]
 #[test]
 fn amd64_registration_rejects_arm_tags_and_above_47_bit_addresses() {

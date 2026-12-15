@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::frame_copy_tests::Faults;
 use super::*;
+use crate::user_access::faults::Faults;
 #[cfg(not(feature = "guest-amd64"))]
 use trames_memory::Permissions;
 use trames_memory::{Memory, PAGE_SIZE};

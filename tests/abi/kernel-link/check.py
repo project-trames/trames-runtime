@@ -16,7 +16,7 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
     # lockfile, and building this as an example would add hosted dev dependencies.
     extra = ['-Zbuild-std=core,alloc', '-Zbuild-std-features=compiler-builtins-mem',
              '-Zjson-target-spec'] if rebuild_core else []
-    products = ['-p', 'trames-elf', '-p', 'trames-memory'] if full else []
+    products = ['-p', 'trames-elf'] if full else []
     stream = subprocess.check_output([
         'cargo', 'build', '--locked', '--release', '--lib', '-p', 'trames-kernel', *products,
         '--no-default-features', '--target', target, *features, *extra,
@@ -76,9 +76,9 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
                 args.extend(['--extern', f'noprelude:{name}={path}'])
             if name in ('trames_kernel', 'trames_execution', 'trames_shared', 'trames_memory', 'trames_elf', 'smoltcp'):
                 args.extend(['--extern', f'{name}={path}'])
-    expected = {'hashbrown', 'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net', 'trames_shared'}
+    expected = {'hashbrown', 'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net', 'trames_memory', 'trames_shared'}
     if full:
-        expected.update(('trames_memory', 'trames_elf', 'smoltcp', 'bitflags', 'byteorder',
+        expected.update(('trames_elf', 'smoltcp', 'bitflags', 'byteorder',
                          'cfg_if', 'heapless', 'hash32', 'stable_deref_trait', 'managed'))
     if 'guest-entropy' in features:
         # RustCrypto SHA-256, no std or CPU feature dispatch in EL1.

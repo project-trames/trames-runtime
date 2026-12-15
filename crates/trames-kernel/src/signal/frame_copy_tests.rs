@@ -1,92 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use alloc::sync::Arc;
-#[cfg(not(feature = "guest-amd64"))]
+use crate::user_access::faults::Faults;
 use trames_execution::Aarch64State;
-use trames_memory::{Access, Memory, MemoryError, PageWait, Permissions, PAGE_SIZE};
-
-pub(crate) struct Faults {
-    pub(crate) memory: Memory,
-    blocked: u64,
-    pub(crate) on_copy: Option<Box<dyn Fn(u64)>>,
-    pub(crate) wait: Arc<PageWait>,
-}
-impl Faults {
-    pub(crate) fn new(blocked: u64) -> Self {
-        let mut memory = Memory::default();
-        memory.map(0x1000, 16 * PAGE_SIZE, Permissions::RW).unwrap();
-        Self {
-            memory,
-            blocked,
-            on_copy: None,
-            wait: Arc::default(),
-        }
-    }
-    fn check_fault(&self, address: u64, size: usize) -> Result<(), MemoryError> {
-        if let Some(callback) = &self.on_copy {
-            callback(address);
-        }
-        if address < self.blocked + PAGE_SIZE
-            && address.saturating_add(size as u64) > self.blocked
-            && !self.wait.ready()
-        {
-            Err(self.wait.fault(address.max(self.blocked)))
-        } else {
-            Ok(())
-        }
-    }
-}
-impl CpuMemory for Faults {
-    fn guest_va_limit(&self) -> u64 {
-        self.memory.va_limit()
-    }
-    fn mapped_at_or_after(&self, address: u64) -> bool {
-        self.memory.mapped_at_or_after(address)
-    }
-    fn async_faults_possible(&self) -> bool {
-        true
-    }
-    fn read(&self, address: u64, output: &mut [u8]) -> Result<(), MemoryError> {
-        self.check_fault(address, output.len())?;
-        self.memory.read(address, output)
-    }
-    fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
-        self.check_fault(address, bytes.len())?;
-        self.memory.write(address, bytes)
-    }
-    fn check(&self, address: u64, len: usize, access: Access) -> Result<(), MemoryError> {
-        self.check_fault(address, len)?;
-        self.memory.check(address, len, access)
-    }
-    fn check_translation(&self, address: u64) -> Result<(), MemoryError> {
-        self.memory.check_translation(address)
-    }
-    fn fetch_u32(&self, address: u64) -> Result<u32, MemoryError> {
-        self.memory.fetch_u32(address)
-    }
-    fn instruction_identity(&self) -> (u64, u64, u64) {
-        self.memory.instruction_identity()
-    }
-    fn instruction_page_identity(&self, address: u64) -> Result<(u64, u64, u64), MemoryError> {
-        self.memory.instruction_page_identity(address)
-    }
-    fn atomic_update<T>(
-        &mut self,
-        _: u64,
-        _: usize,
-        _: impl FnOnce(&mut [u8]) -> (T, bool),
-    ) -> Result<T, MemoryError> {
-        unreachable!("signal frame test")
-    }
-    fn exclusive_read(&mut self, _: u64, _: &mut [u8]) -> Result<u128, MemoryError> {
-        unreachable!("signal frame test")
-    }
-    fn exclusive_write(&mut self, _: u64, _: &[u8], _: Option<u128>) -> Result<bool, MemoryError> {
-        unreachable!("signal frame test")
-    }
-}
-
-#[cfg(not(feature = "guest-amd64"))]
+use trames_memory::PAGE_SIZE;
 #[test]
 fn accepted_frame_keeps_original_registers_mask_and_copied_prefix_until_the_last_page() {
     let mut signals = Signals {
@@ -153,7 +69,6 @@ fn accepted_frame_keeps_original_registers_mask_and_copied_prefix_until_the_last
     assert_eq!(signals.io.context.lock().unwrap().frames, 1);
 }
 
-#[cfg(not(feature = "guest-amd64"))]
 #[test]
 fn accepted_rseq_fixup_keeps_read_fragments_and_original_signal_state_across_a_page_wait() {
     let mut signals = Signals::default();
@@ -217,7 +132,6 @@ fn accepted_rseq_fixup_keeps_read_fragments_and_original_signal_state_across_a_p
     assert_eq!(memory.memory.read_u64(0x1008).unwrap(), 0);
 }
 
-#[cfg(not(feature = "guest-amd64"))]
 #[test]
 fn abandoning_a_frame_releases_its_original_continuation_without_committing_a_handler() {
     let mut signals = Signals::default();
@@ -250,7 +164,6 @@ fn abandoning_a_frame_releases_its_original_continuation_without_committing_a_ha
     assert_eq!(state, original);
 }
 
-#[cfg(not(feature = "guest-amd64"))]
 #[test]
 fn sigreturn_publishes_the_original_scalar_prefix_before_waiting_for_later_frame_pages() {
     let mut signals = Signals {
@@ -320,7 +233,6 @@ fn sigreturn_publishes_the_original_scalar_prefix_before_waiting_for_later_frame
     assert!(task.resume_frame(&mut memory).is_none());
 }
 
-#[cfg(not(feature = "guest-amd64"))]
 #[test]
 fn sigreturn_permanent_tail_failure_preserves_restored_scalars_and_finishes_the_original_continuation(
 ) {
@@ -399,7 +311,6 @@ fn rseq_user_memory_can_withdraw_a_frame_during_a_repeated_page_wait() {
     assert!(task.resume_frame(&mut memory).is_none());
 }
 
-#[cfg(not(feature = "guest-amd64"))]
 #[test]
 fn suspended_handler_keeps_the_original_layout_across_memory_views() {
     use trames_execution::Registers;

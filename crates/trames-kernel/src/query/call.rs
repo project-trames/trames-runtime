@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original metadata snapshots; only their user copies can wait or resume.
+use crate::files::Errno;
+#[cfg(feature = "hosted")]
 use crate::{
     children::Children,
     signal::{IoRoutes, IoTask},
@@ -7,8 +9,7 @@ use crate::{
 };
 use trames_memory::{CpuMemory, PageFault};
 use trames_shared::time::Instant;
-use trames_vfs::Errno;
-#[cfg(test)]
+#[cfg(all(test, feature = "hosted"))]
 mod tests;
 use super::Snapshot;
 use crate::user_access::{Failure, View};
@@ -19,6 +20,7 @@ pub struct Call {
     fault: Option<PageFault>,
 }
 impl Call {
+    #[cfg(feature = "hosted")]
     pub fn new(
         number: u32,
         args: [u64; 6],
@@ -35,11 +37,15 @@ impl Call {
             |scope| usage::observe(task, children, scope),
         )
         .map_err(Errno)?;
-        Ok(Self {
+        Ok(Self::from_snapshot(output, started))
+    }
+    /// Capture task metadata once, before the first faultable user store.
+    pub fn from_snapshot(output: Snapshot, started: Instant) -> Self {
+        Self {
             output,
             started,
             fault: None,
-        })
+        }
     }
     pub fn ready(&self) -> bool {
         self.fault.as_ref().is_none_or(|fault| fault.wait.ready())

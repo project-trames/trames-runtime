@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use crate::signal::frame_copy_tests::Faults;
+use crate::user_access::faults::Faults;
 struct Task {
     signals: Signals,
     _child: Arc<crate::children::Child>,

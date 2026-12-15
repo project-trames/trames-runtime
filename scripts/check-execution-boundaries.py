@@ -92,7 +92,7 @@ else:
             ['cargo', 'tree', *options, '--prefix', 'none', '-e', 'normal,build'],
             text=True)
         packages = {line.split()[0] for line in tree.splitlines() if line.strip()}
-        assert packages == {'hashbrown', 'trames-execution', 'trames-kernel', 'trames-kernel-files', 'trames-kernel-net', 'trames-shared'}, (target, tree)
+        assert packages == {'hashbrown', 'trames-execution', 'trames-kernel', 'trames-kernel-files', 'trames-kernel-net', 'trames-memory', 'trames-shared'}, (target, tree)
     # Check cfg branches and test code as well as the active host target.
     subprocess.run(['cargo', 'run', '--quiet', '--locked',
                     '--manifest-path', 'tests/abi/kernel-std/Cargo.toml',

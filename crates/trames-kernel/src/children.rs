@@ -706,7 +706,7 @@ mod tests {
         let family = Arc::new(Children::default());
         let selected = child(&family, 42, 1);
         selected.exited(7 << 8);
-        let mut memory = crate::signal::frame_copy_tests::Faults::new(0x2000);
+        let mut memory = crate::user_access::faults::Faults::new(0x2000);
         let mut call = WaitCall::accepted(Wait {
             args: [42, 0x1100, 0, 0x1ff8, 0, 0],
             ..wait4(0)
@@ -743,7 +743,7 @@ mod tests {
         let family = Arc::new(Children::default());
         let selected = child(&family, 42, 1);
         selected.exited(7 << 8);
-        let mut memory = crate::signal::frame_copy_tests::Faults::new(0x2000);
+        let mut memory = crate::user_access::faults::Faults::new(0x2000);
         let mut call = WaitCall::accepted(Wait {
             args: [0, 0, 0x1ff0, 4 | 0x01000000, 0, 0],
             ..waitid(4)
@@ -781,7 +781,7 @@ mod tests {
         let family = Arc::new(Children::default());
         let namespace = PidNamespace::default();
         let vfs = trames_vfs::Vfs::default();
-        let mut memory = crate::signal::frame_copy_tests::Faults::new(0x2000);
+        let mut memory = crate::user_access::faults::Faults::new(0x2000);
         memory.memory.write(0x1ff0, &[0x55; 128]).unwrap();
         let mut call = WaitCall::prepare(
             1,

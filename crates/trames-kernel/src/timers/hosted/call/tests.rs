@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use crate::signal::frame_copy_tests::Faults;
+use crate::user_access::faults::Faults;
 use trames_memory::PAGE_SIZE;
 fn fixture() -> (Arc<Timers>, Arc<IoDirectory>, Arc<IoTask>, Faults) {
     let (timers, directory, task, _) = super::super::tests::setup();

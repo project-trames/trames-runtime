@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use crate::signal::frame_copy_tests::Faults;
+use crate::user_access::faults::Faults;
 use alloc::sync::Arc;
 use core::time::Duration;
 fn fixture() -> (Arc<IoTask>, Children, IoRoutes, Faults) {

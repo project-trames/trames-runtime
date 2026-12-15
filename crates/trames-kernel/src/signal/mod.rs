@@ -72,8 +72,8 @@ mod return_gprs;
 mod return_tests;
 #[cfg(feature = "hosted")]
 pub use frame_entry::{FrameCommit, FrameProgress};
-#[cfg(all(feature = "hosted", test))]
-pub(crate) mod frame_copy_tests;
+#[cfg(all(feature = "hosted", test, not(feature = "guest-amd64")))]
+mod frame_copy_tests;
 #[cfg(feature = "hosted")]
 mod io;
 #[cfg(all(feature = "hosted", test))]

@@ -52,7 +52,9 @@ pub type GuestAbi = trames_execution::Aarch64Abi;
 #[cfg(feature = "guest-amd64")]
 pub type GuestAbi = trames_execution::X86_64Abi;
 pub type GuestState = <GuestAbi as trames_execution::ExecutionArchitecture>::State;
-// Still transitively dependent on VFS, Memory or host synchronization.
+mod user_copy;
+
+// Still transitively dependent on VFS or host synchronization.
 #[cfg(feature = "hosted")]
 pub mod children;
 #[cfg(feature = "hosted")]
@@ -62,7 +64,5 @@ pub mod family;
 pub mod task_control;
 #[cfg(feature = "hosted")]
 pub mod task_parent;
-#[cfg(feature = "hosted")]
-mod user_copy;
 #[cfg(feature = "hosted")]
 pub mod vfork;

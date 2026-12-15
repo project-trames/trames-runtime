@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::super::frame_copy_tests::Faults;
 use super::*;
+use crate::user_access::faults::Faults;
 use crate::user_access::PAGE_SIZE;
 use trames_memory::{Memory, Permissions};
 #[test]

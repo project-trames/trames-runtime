@@ -71,14 +71,12 @@ impl TlsCall {
     }
 }
 
-#[cfg(feature = "hosted")]
-pub use hosted::ArchPrctl;
-#[cfg(feature = "hosted")]
-mod hosted {
+pub use memory::ArchPrctl;
+mod memory {
     use super::*;
+    use crate::files::Errno;
     use crate::user_access::View;
     use trames_memory::{CpuMemory, PageFault, UserAbi};
-    use trames_vfs::Errno;
     pub struct ArchPrctl {
         call: TlsCall,
         fault: Option<PageFault>,
@@ -117,5 +115,5 @@ mod hosted {
 }
 #[cfg(test)]
 mod progress_tests;
-#[cfg(all(feature = "hosted", test))]
+#[cfg(test)]
 mod tests;

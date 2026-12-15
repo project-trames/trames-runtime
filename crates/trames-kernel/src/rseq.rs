@@ -17,11 +17,11 @@ mod call;
 mod resume;
 pub use call::Call;
 pub use resume::Resume;
-#[cfg(feature = "hosted")]
-mod hosted;
-#[cfg(feature = "hosted")]
-pub use hosted::{ResumeError, ResumeProgress, Rseq};
-#[cfg(all(test, feature = "hosted"))]
+mod memory;
+pub use memory::{ResumeError, ResumeProgress};
+#[cfg(any(feature = "hosted", test))]
+pub type Rseq = RseqFor<crate::sync::Hosted>;
+#[cfg(test)]
 mod tests;
 
 pub use crate::user_access::{Failure, UserMemory};

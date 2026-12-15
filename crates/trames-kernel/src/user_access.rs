@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Fixed-size user transfers. A completed page fragment is never repeated.
 //! Only the byte cursor and owned data survive suspension.
+#[cfg(test)]
+pub(crate) mod faults;
 mod inputs;
 pub use inputs::InputError;
 pub(crate) use inputs::{Inputs, Source};
-pub(crate) const PAGE_SIZE: u64 = 4096;
+pub(crate) use trames_memory::PAGE_SIZE;
 
 /// A failed fragment can suspend with an owned page dependency, or fail
 /// permanently. The deployment applies its original ABI and access rules.
@@ -127,13 +129,10 @@ impl<const N: usize> WriteBack<N> {
         Ok(())
     }
 }
-#[cfg(feature = "hosted")]
-pub(crate) use hosted::View;
-#[cfg(feature = "hosted")]
-mod hosted {
+pub(crate) use memory::View;
+mod memory {
     use super::*;
     use trames_memory::{CpuMemory, MemoryError, PageFault};
-    const _: () = assert!(trames_memory::PAGE_SIZE == PAGE_SIZE);
     pub(crate) struct View<'a, M>(pub(crate) &'a mut M);
     fn access(error: MemoryError) -> Failure<PageFault> {
         match error {

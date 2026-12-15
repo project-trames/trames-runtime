@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use crate::signal::frame_copy_tests::Faults;
 use crate::signal::x86_64::{MCONTEXT, SIGMASK};
+use crate::user_access::faults::Faults;
 
 fn action() -> Action {
     Action {

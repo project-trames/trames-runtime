@@ -115,3 +115,96 @@ pub fn alias() {
     mm.commit_parallel().unwrap();
     assert_eq!(mm.read_array::<1>(a + 3).unwrap(), [42]);
 }
+
+/// Exercise the same task-copy adapters with the real bare memory implementation.
+pub fn task_copies() {
+    use trames_execution::SyscallEntry;
+    use trames_kernel::{clone::CloneFor, files::Errno, rseq::RseqFor, signal::AltStack};
+    let mut mm = Memory::default();
+    let base = 0x4000;
+    mm.map(base, PAGE_SIZE, Permissions::RW).unwrap();
+    let entry = |address| SyscallEntry::<Abi>::new(435, [address, 88, 0, 0, 0, 0], 0, 4);
+    mm.write_array(base + 32, 17u64.to_le_bytes()).unwrap();
+    let request = CloneFor::import(entry(base), &mut mm).unwrap().unwrap();
+    assert_eq!(request.arguments.flags, 17);
+    assert!(matches!(
+        CloneFor::import(entry(base + PAGE_SIZE - 8), &mut mm),
+        Some(Err(Errno(14)))
+    ));
+
+    let tls = base + 128;
+    let task = RseqFor::<super::GuestLocks<super::BootCpu>>::default();
+    let mut args = [tls, 32, 0, 0x53053053, 0, 0];
+    assert_eq!(task.call(&mut mm, args), Ok(0));
+    assert_eq!(task.resume(&mut mm, 0x1200, 3), Ok(0x1200));
+    assert_eq!(mm.read_array::<4>(tls + 4).unwrap(), 3u32.to_le_bytes());
+    args[2] = 1;
+    assert_eq!(task.call(&mut mm, args), Ok(0));
+    assert_eq!(mm.read_array::<4>(tls + 4).unwrap(), u32::MAX.to_le_bytes());
+
+    let stack = AltStack {
+        sp: 0x20000,
+        size: 65536,
+        flags: 0,
+    };
+    mm.write_array(base, stack.encode(0)).unwrap();
+    assert_eq!(AltStack::restore(&mm, base), Ok(stack));
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use trames_kernel::x86_64::ArchPrctl;
+        let mut state = trames_execution::X86_64UserState::for_exec(0x400000, 0x700000);
+        for (cmd, value) in [(0x1002, tls), (0x1003, base)] {
+            let mut call =
+                ArchPrctl::new(SyscallEntry::new(158, [cmd, value, 0, 0, 0, 0], 0, 2)).unwrap();
+            assert_eq!(call.check(&mut state, &mut mm), Some(Ok(0)));
+        }
+        assert_eq!(mm.read_u64(base).unwrap(), tls);
+    }
+}
+
+pub fn query_resume() {
+    use trames_kernel::{
+        query::{Call, Snapshot},
+        time::Instant,
+    };
+    use trames_memory::{parallel::Registry, CpuMemory, SharedAnonymousPages};
+    let mut mm = Memory::default();
+    let base = 0x40000;
+    let pages = SharedAnonymousPages::default();
+    mm.map_backed(base, pages.mapping(1), true, Permissions::RW, false)
+        .unwrap();
+    mm.write(base, &[1]).unwrap();
+    let page = pages.page(0).unwrap().shared_page().unwrap();
+    let mut registry = Registry::default();
+    let mut view = mm.parallel_view(&mut registry).unwrap();
+    let snapshot = Snapshot::new(
+        100,
+        [0, base, base + 128, 0, 0, 0],
+        |_| Ok(0x1234),
+        || panic!(),
+        |_| panic!(),
+    )
+    .unwrap();
+    let mut op = Call::from_snapshot(snapshot, Instant::now());
+    page.try_with_read(0, 8, |_| {
+        assert_eq!(op.check(&mut view), None);
+        assert!(!op.ready());
+        assert_eq!(op.fault().unwrap().address, base);
+        assert_eq!(
+            view.read_array::<8>(base + 128).unwrap(),
+            24u64.to_le_bytes()
+        );
+        view.write_array(base + 128, 99u64.to_le_bytes()).unwrap();
+    })
+    .unwrap();
+    assert!(op.ready());
+    assert_eq!(op.check(&mut view), Some(Ok(0)));
+    assert_eq!(view.read_array::<8>(base).unwrap(), 0x1234u64.to_le_bytes());
+    assert_eq!(
+        view.read_array::<8>(base + 128).unwrap(),
+        99u64.to_le_bytes()
+    );
+    drop(view);
+    mm.commit_parallel().unwrap();
+}

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use crate::signal::frame_copy_tests::Faults;
+use crate::files::Errno;
+use crate::user_access::faults::Faults;
 use trames_memory::{Memory, Permissions, PAGE_SIZE};
-use trames_vfs::Errno;
 fn entry(command: u64, operand: u64) -> SyscallEntry<X86_64Abi> {
     SyscallEntry::new(158, [command, operand, 0, 0, 0, 0], 0x1000, 0x1002)
 }

@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 # Keep the default composition unchanged while extracting the freestanding core.
 default = ["hosted"]
-hosted = ["dep:trames-memory", "trames-shared/hosted", "dep:trames-vfs"]
+hosted = ["trames-shared/hosted", "dep:trames-vfs"]
 # One task graph uses one guest ABI. Host target and execution backend are
 # selected independently; this flag never enables cross-ISA execution.
 guest-amd64 = ["trames-vfs?/guest-amd64"]
@@ -21,7 +21,7 @@ sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"
 trames-kernel-net = { path = "../trames-kernel-net" }
 trames-kernel-files = { path = "../trames-kernel-files" }
 trames-execution = { path = "../trames-execution", features = ["elf-input"] }
-trames-memory = { path = "../trames-memory", optional = true }
+trames-memory = { path = "../trames-memory", default-features = false }
 trames-shared = { path = "../trames-shared", default-features = false }
 trames-vfs = { path = "../trames-vfs", optional = true }
 

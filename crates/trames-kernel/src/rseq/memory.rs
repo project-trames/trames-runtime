@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Adapt the original faultable memory view without adding access policy.
 use super::*;
+use crate::files::Errno;
 pub use crate::user_copy::CopyError as ResumeError;
 use trames_memory::{CpuMemory, PageFault};
-use trames_vfs::Errno;
-pub type Rseq = RseqFor<crate::sync::Hosted>;
 pub enum ResumeProgress {
     Complete(u64),
     Page { fault: PageFault, pc: u64 },
@@ -12,28 +11,24 @@ pub enum ResumeProgress {
 }
 
 use crate::user_access::View;
-fn convert(error: Failure<PageFault>) -> ResumeError {
-    match error {
-        Failure::Page(fault) => ResumeError::Page(fault),
-        Failure::Error(n) => ResumeError::Error(Errno(n)),
-    }
-}
 impl Call {
     pub fn progress(
         &mut self,
-        task: &Rseq,
+        task: &RseqFor<impl ShortLocks>,
         memory: &mut impl CpuMemory,
     ) -> Result<(), ResumeError> {
-        self.advance(task, &mut View(memory)).map_err(convert)
+        self.advance(task, &mut View(memory))
+            .map_err(ResumeError::from)
     }
 }
 impl Resume {
     pub fn progress(
         &mut self,
-        task: &Rseq,
+        task: &RseqFor<impl ShortLocks>,
         memory: &mut impl CpuMemory,
     ) -> Result<u64, ResumeError> {
-        self.advance(task, &mut View(memory)).map_err(convert)
+        self.advance(task, &mut View(memory))
+            .map_err(ResumeError::from)
     }
 }
 fn immediate(error: ResumeError) -> Errno {
@@ -43,7 +38,7 @@ fn immediate(error: ResumeError) -> Errno {
     }
 }
 
-impl Rseq {
+impl<P: ShortLocks> RseqFor<P> {
     pub fn call(&self, memory: &mut impl CpuMemory, args: [u64; 6]) -> Result<u64, Errno> {
         Call::new(args)
             .progress(self, memory)

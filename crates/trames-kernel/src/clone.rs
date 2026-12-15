@@ -5,20 +5,16 @@ use crate::credentials::namespace::transition::{SIGHAND, THREAD, VM};
 use core::marker::PhantomData;
 use trames_execution::{Aarch64Abi, CloneRegisters, GuestAbi, SyscallEntry, X86_64Abi};
 mod admission;
+use crate::files::Errno;
 pub use admission::BirthPlan;
-#[cfg(feature = "hosted")]
 use trames_memory::{CpuMemory, UserAbi};
-#[cfg(feature = "hosted")]
-use trames_vfs::Errno;
 
 const VFORK: u64 = 0x4000;
 const PARENT: u64 = 0x8000;
 const PARENT_SETTID: u64 = 0x100000;
 const DETACHED: u64 = 0x400000;
 const CLEAR_SIGHAND: u64 = 1 << 32;
-const MAX_ARGS: u64 = 4096;
-#[cfg(feature = "hosted")]
-const _: () = assert!(MAX_ARGS == trames_memory::PAGE_SIZE);
+const MAX_ARGS: u64 = trames_memory::PAGE_SIZE;
 pub const CLONE_PIDFD: u64 = 0x1000;
 pub const CLONE_SETTLS: u64 = 0x80000;
 pub const CLONE_INTO_CGROUP: u64 = 1 << 33;
@@ -97,7 +93,6 @@ pub struct CloneFor<A: CloneAbi> {
     pub cgroup: Option<u32>,
     abi: PhantomData<A>,
 }
-#[cfg(feature = "hosted")]
 impl<A: CloneAbi + UserAbi> CloneFor<A> {
     pub fn import(
         entry: SyscallEntry<A>,
@@ -259,5 +254,5 @@ impl<A: CloneAbi> ChildStartFor<A> {
     }
 }
 
-#[cfg(all(test, feature = "hosted"))]
+#[cfg(test)]
 mod tests;

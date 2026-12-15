@@ -17,7 +17,6 @@ impl<F: Clone> InputError for Failure<F> {
         matches!(self, Self::Page(_))
     }
 }
-#[cfg(feature = "hosted")]
 impl InputError for trames_memory::MemoryError {
     fn invalid() -> Self {
         Self::InvalidRange

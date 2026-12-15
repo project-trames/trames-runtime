@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#[cfg(feature = "hosted")]
+use crate::files::Errno;
 use trames_memory::CpuMemory;
-#[cfg(feature = "hosted")]
-use trames_vfs::Errno;
 
 pub const SS_DISABLE: u32 = 2;
 pub const SS_AUTODISARM: u32 = 0x8000_0000;
@@ -103,7 +101,6 @@ impl AltStack {
         }
     }
 }
-#[cfg(feature = "hosted")]
 impl AltStack {
     pub(super) fn import(memory: &impl CpuMemory, address: u64) -> Result<Option<Self>, Errno> {
         if address == 0 {

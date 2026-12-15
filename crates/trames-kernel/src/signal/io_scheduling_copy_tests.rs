@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use crate::signal::frame_copy_tests::Faults;
+use crate::user_access::faults::Faults;
 use trames_memory::{Permissions, PAGE_SIZE};
 fn task(routes: &IoRoutes, id: u32, uid: u32) -> Signals {
     let signals = Signals {

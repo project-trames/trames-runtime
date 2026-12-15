@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Cold task-boundary copies. Successful fragments belong to one accepted
 //! operation; providers are not invoked again after a backing-page wait.
+use crate::files::Errno;
 use crate::user_access::Failure;
 use trames_memory::{CpuMemory, MemoryError, PageFault, PAGE_SIZE};
-use trames_vfs::Errno;
 
 pub enum CopyError {
     Page(PageFault),
