@@ -4,8 +4,8 @@
 use super::{Delivery, NetError, Result, Storage, PAGE};
 use core::hash::BuildHasher;
 use core::time::Duration;
-use std::hash::RandomState;
 use std::sync::OnceLock;
+use trames_shared::hash::RandomState;
 #[cfg(test)]
 use trames_shared::prelude::*;
 use trames_shared::{time::Instant, time::SystemTime, time::UNIX_EPOCH};

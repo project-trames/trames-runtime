@@ -40,6 +40,8 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3):
             'default', 'hosted', 'std-locks',
         }:
             raise RuntimeError(f"host feature in {name} for {target}: {message['features']}")
+        if name == 'hashbrown' and message['features']:
+            raise RuntimeError(f"unexpected table features for {target}: {message['features']}")
         libs.add(name)
         paths = list(map(Path, message['filenames']))
         if name == 'trames_kernel':
@@ -62,7 +64,7 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3):
                 args.extend(['--extern', f'noprelude:{name}={path}'])
             if name in ('trames_kernel', 'trames_execution'):
                 args.extend(['--extern', f'{name}={path}'])
-    expected = {'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net', 'trames_shared'}
+    expected = {'hashbrown', 'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net', 'trames_shared'}
     if 'guest-entropy' in features:
         # RustCrypto SHA-256, no std or CPU feature dispatch in EL1.
         expected.update(('sha2', 'cfg_if', 'cpufeatures', 'digest', 'block_buffer',

@@ -937,7 +937,7 @@ impl Gateway {
             }
             true
         });
-        let destinations: std::collections::HashSet<_> =
+        let destinations: trames_shared::collections::HashSet<_> =
             self.udp.iter().map(|f| f.tuple.destination).collect();
         let unused: Vec<_> = self
             .udp_handles

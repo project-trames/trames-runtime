@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Keep the standard containers and their types at Hosted API boundaries.
+//! Use Default for empty tables so both implementations supply their builder.
+#[cfg(feature = "hosted")]
+pub type HashMap<K, V> = std::collections::HashMap<K, V>;
+#[cfg(feature = "hosted")]
+pub type HashSet<K> = std::collections::HashSet<K>;
+
+#[cfg(not(feature = "hosted"))]
+pub type HashMap<K, V> = hashbrown::HashMap<K, V, crate::hash::RandomState>;
+#[cfg(not(feature = "hosted"))]
+pub type HashSet<K> = hashbrown::HashSet<K, crate::hash::RandomState>;
+
+pub mod hash_map {
+    pub use crate::hash::DefaultHasher;
+}

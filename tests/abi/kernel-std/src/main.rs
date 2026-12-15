@@ -72,7 +72,10 @@ fn category(parts: &[String]) -> &'static str {
         ) => "io-stream",
         ("io", _) => "io",
         ("os" | "fs" | "net" | "env" | "process" | "path" | "ffi", _) => "platform",
-        ("hash" | "collections", _) => "hash",
+        ("hash", "DefaultHasher" | "RandomState") | ("collections", "HashMap" | "HashSet") => {
+            "hash"
+        }
+        ("collections", "hash_map") if parts.get(2).is_some_and(|s| s == "DefaultHasher") => "hash",
         _ => "review",
     }
 }
@@ -119,7 +122,7 @@ struct Scan<'a> {
 
 fn destination(kind: &'static str, shared: Option<&'static str>) -> &'static str {
     match kind {
-        "clock" | "io-error" | "io-stream" => shared.unwrap_or("std"),
+        "clock" | "io-error" | "io-stream" | "hash" => shared.unwrap_or("std"),
         "core" | "alloc" => kind,
         _ => "std",
     }
@@ -238,6 +241,7 @@ impl Scan<'_> {
                     "Vec" | "String" | "Box" | "ToOwned" | "ToString" | "to_owned"
                     | "to_string" => "prelude",
                     "last_os_error" => "ambient-errno",
+                    "HashMap" | "HashSet" | "RandomState" | "DefaultHasher" => "hash",
                     "libc" | "trames_platform" | "parking_lot" | "rustix" => "adapter",
                     "format" | "vec" | "thread_local" | "eprintln" | "println" | "eprint"
                     | "print" | "dbg"
@@ -339,6 +343,8 @@ fn main() {
         let source = fs::read_to_string(file).unwrap();
         let shared = if file.ends_with("trames-shared/src/time.rs")
             || file.ends_with("trames-shared/src/io.rs")
+            || file.ends_with("trames-shared/src/hash.rs")
+            || file.ends_with("trames-shared/src/collections.rs")
             || file.starts_with("crates/trames-execution")
             || file.starts_with("crates/trames-kernel-files")
             || file.starts_with("crates/trames-kernel-net")
@@ -453,6 +459,16 @@ fn f() -> std::io::Result<()> { eprintln!("test"); std::println!(); Ok(()) }"#;
         assert!(!scan("#![cfg_attr(not(test),no_std)]", None).no_std);
         let errno = scan("fn f() { io::Error::last_os_error(); }", None);
         assert_eq!(errno.indirect[0].1, "ambient-errno");
+    }
+    #[test]
+    fn only_known_hash_interfaces_cross_the_boundary() {
+        let input = "use std::{collections::{HashMap as Map,hash_map::Entry},hash::RandomState};fn f(){let _=std::collections::hash_map::DefaultHasher::new();}";
+        let out = scan(input, Some("trames_shared")).rewritten();
+        assert!(out.contains("collections::HashMap as Map"));
+        assert!(out.contains("hash::RandomState"));
+        assert!(out.contains("use std::collections::hash_map::Entry;"));
+        assert!(out.contains("trames_shared::collections::hash_map::DefaultHasher::new()"));
+        assert_eq!(scan(&out, Some("trames_shared")).rewritten(), out);
     }
     #[test]
     fn test_scopes_preserve_mixed_production_conditions() {

@@ -3,7 +3,7 @@
 //! refer only to that image, never host paths or inode object contents.
 use super::*;
 #[cfg(test)]
-use std::collections::HashMap;
+use trames_shared::collections::HashMap;
 pub(super) const CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
 const MAGIC: &[u8; 8] = b"TRMWAL01";
 #[cfg(test)]
@@ -42,7 +42,7 @@ pub(super) fn encode(old: &[u8], new: &[u8]) -> Vec<u8> {
     // Aligned anchors let insertions/deletions resynchronize without rewriting
     // all later inode/path records. Matching is exact; hashes grant no trust.
     let stride = BLOCK.max(old.len().div_ceil(65536).next_power_of_two());
-    let mut anchors: HashMap<&[u8], Vec<usize>> = HashMap::new();
+    let mut anchors: HashMap<&[u8], Vec<usize>> = HashMap::default();
     for at in (0..old.len().saturating_sub(BLOCK - 1)).step_by(stride) {
         anchors.entry(&old[at..at + BLOCK]).or_default().push(at);
     }

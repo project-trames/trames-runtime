@@ -2404,7 +2404,7 @@ mod tests {
             .map(limit - PAGE_SIZE, PAGE_SIZE, Permissions::NONE)
             .unwrap();
         let len = 0x14004000; // Navigation's repeated 320 MiB + 16 KiB request.
-        let mut addresses = std::collections::HashSet::new();
+        let mut addresses = trames_shared::collections::HashSet::default();
         let mut reused = false;
         for _ in 0..100 {
             let address = linux

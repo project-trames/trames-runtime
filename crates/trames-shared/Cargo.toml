@@ -11,6 +11,8 @@ std-locks = []
 hosted = ["std-locks", "dep:trames-platform", "dep:parking_lot", "dep:libc", "dep:rustix"]
 
 [dependencies]
+# Use only the allocator-backed table. The kernel supplies the keyed builder.
+hashbrown = { version = "=0.16.1", default-features = false }
 trames-platform = { path = "../trames-platform", optional = true }
 parking_lot = { version = "=0.12.5", optional = true }
 libc = { version = "0.2", optional = true }

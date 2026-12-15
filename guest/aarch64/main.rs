@@ -85,6 +85,8 @@ extern "C" fn load_user() -> exec::Start {
     time::init();
     memory::init();
     if exec::enabled() {
+        // Consume a private provider sample before ELF startup and file IDs.
+        assert!(trames_kernel::hash::initialize(memory::entropy::sample()));
         let (start, heap, volume, mut inputs, name) =
             exec::load::<Aarch64Abi>(memory::install, process::check_execute);
         let mut volume = volume;

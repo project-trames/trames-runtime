@@ -228,7 +228,7 @@ impl View {
         // virtual address instead needs a source snapshot, preserving alias moves.
         let mut aliased = false;
         if self.snapshot.has_aliases && !(unique_source && unique_destination) {
-            let mut identities = std::collections::HashMap::new();
+            let mut identities = trames_shared::collections::HashMap::default();
             if identities
                 .try_reserve(len / PAGE_SIZE as usize + 2)
                 .is_err()

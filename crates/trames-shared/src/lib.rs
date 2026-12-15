@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared execution primitives and optional host resource adapters.
 #![no_std]
+// Reuse the pinned Rust toolchain's SipHash-1-3 implementation in bare builds.
+#![cfg_attr(not(feature = "hosted"), allow(internal_features))]
+#![cfg_attr(not(feature = "hosted"), feature(hashmap_internals))]
 extern crate alloc;
 #[cfg(feature = "hosted")]
 extern crate std;
@@ -17,6 +20,9 @@ pub mod prelude {
         vec::Vec,
     };
 }
+pub mod collections;
+pub mod flows;
+pub mod hash;
 pub mod io;
 mod lock;
 mod syscall_dispatch;

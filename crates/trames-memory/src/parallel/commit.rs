@@ -723,7 +723,7 @@ impl Memory {
             return Ok(());
         };
         let result = {
-            let mut published = std::collections::HashSet::new();
+            let mut published = trames_shared::collections::HashSet::default();
             let mut joined = JoinedWrites::default();
             let journal = &cache.snapshot.dirty_pages;
             // Harvest before draining anything. A provider failure leaves

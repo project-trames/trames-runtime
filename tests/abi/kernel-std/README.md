@@ -96,3 +96,11 @@ appears in a regular library build and may still contain inactive branches,
 test helpers, and macros. Files absent from both sets are `outside-build`.
 This gives a review list for that configuration. It cannot prove that an
 individual path is live or that all test-only code has been identified.
+
+The hash family maps table types to `trames_shared::collections` and builders
+to `trames_shared::hash`. Use `HashMap::default()` and `HashSet::default()`
+for empty tables, including after a rewrite of an imported alias. The bare
+aliases bind the builder explicitly, so hashbrown's default-hasher feature
+and its constructors are unavailable. Check `--indirect` and both builds
+for implicit constructor calls. The dynamic boot path supplies one private
+sample per VM before the first table. Static probes must inject a test seed.

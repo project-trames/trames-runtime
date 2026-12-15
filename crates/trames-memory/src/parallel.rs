@@ -609,7 +609,7 @@ pub struct View {
     interpreter_scope: Option<crate::InterpreterScope>,
     // Cold borrowed metadata survives row collisions until the mutable scope
     // boundary. Hot rows own their exact anonymous Frames, not the whole mm.
-    scoped_frames: core::cell::RefCell<std::collections::HashMap<usize, Arc<Frame>>>,
+    scoped_frames: core::cell::RefCell<trames_shared::collections::HashMap<usize, Arc<Frame>>>,
 }
 /// Clone a worker-local view over the same frozen address space, with its own
 /// translation cells. This is a shared-VM view, not a process fork.

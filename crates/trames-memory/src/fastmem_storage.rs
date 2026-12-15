@@ -146,7 +146,7 @@ impl FastmemAllocation {
 /// when first touched in random order. COW can start a new slab for that window.
 #[derive(Default)]
 pub struct FastmemAllocator {
-    windows: std::collections::HashMap<u64, Weak<Slab>>,
+    windows: trames_shared::collections::HashMap<u64, Weak<Slab>>,
 }
 impl FastmemAllocator {
     pub fn clear(&mut self) {

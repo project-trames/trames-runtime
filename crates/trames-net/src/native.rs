@@ -135,7 +135,7 @@ pub fn wait_with_fds(
         })
         .collect();
     let mut unique: Vec<(Arc<Socket>, u16)> = Vec::new();
-    let mut positions = std::collections::HashMap::new();
+    let mut positions = trames_shared::collections::HashMap::default();
     for (socket, events) in sockets {
         if socket.dns_peer.get() {
             continue;

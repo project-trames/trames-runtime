@@ -1953,32 +1953,6 @@ impl Context<'_> {
         self.graph
             .address_type(self.namespace, self.address(source), device)
     }
-    fn nat_address(&self, low: core::net::IpAddr, high: core::net::IpAddr) -> core::net::IpAddr {
-        use core::{hash::Hash, hash::Hasher, net::IpAddr, net::Ipv4Addr, net::Ipv6Addr};
-        use std::hash::DefaultHasher;
-        if low == high {
-            return low;
-        }
-        // Choose on first binding only. Subsequent packets use the stored tuple.
-        let mut hasher = DefaultHasher::new();
-        self.tuple.source.hash(&mut hasher);
-        let upper = hasher.finish();
-        self.tuple.destination.hash(&mut hasher);
-        let sample = (u128::from(upper) << 64) | u128::from(hasher.finish());
-        match (low, high) {
-            (IpAddr::V4(a), IpAddr::V4(b)) => {
-                let start = u32::from(a);
-                let span = u128::from(u32::from(b) - start) + 1;
-                Ipv4Addr::from(start + (sample % span) as u32).into()
-            }
-            (IpAddr::V6(a), IpAddr::V6(b)) => {
-                let start = u128::from(a);
-                let span = (u128::from(b) - start).checked_add(1);
-                Ipv6Addr::from(start + span.map_or(sample, |n| sample % n)).into()
-            }
-            _ => unreachable!("NAT range endpoints share the rule family"),
-        }
-    }
     fn masquerade(&self) -> Option<core::net::IpAddr> {
         self.graph
             .interface_address(self.namespace, self.output, self.family() == 2)
@@ -2480,7 +2454,7 @@ impl Rule {
                             ctx.graph
                                 .redirect_address(ctx.namespace, ctx.input, ctx.address(false))
                         }
-                        _ => addresses.map(|(low, high)| ctx.nat_address(low, high)),
+                        _ => addresses.map(|(low, high)| ctx.tuple.nat_address(low, high)),
                     };
                     if matches!(kind, FixedNatKind::Masquerade | FixedNatKind::Redirect)
                         && address.is_none()
@@ -2635,7 +2609,7 @@ impl Rule {
                         if high < low {
                             return Some((0, None));
                         }
-                        Some(ctx.nat_address(low, high))
+                        Some(ctx.tuple.nat_address(low, high))
                     } else {
                         None
                     };

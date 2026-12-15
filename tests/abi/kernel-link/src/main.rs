@@ -90,6 +90,7 @@ pub extern "C" fn kernel_probe() -> u32 {
 }
 
 fn transaction() -> Result<(), u32> {
+    hash_tables()?;
     syscall_policy()?;
     io_completion()?;
     let review = trames_kernel::parked::Review::sample(|| black_box(false), || Some(11u64));
@@ -2344,6 +2345,47 @@ fn group_exit() -> Result<(), u32> {
     );
     if order.get() != 234 || arena::remaining() != before {
         return Err(166);
+    }
+    Ok(())
+}
+
+fn hash_tables() -> Result<(), u32> {
+    use core::{hash::BuildHasher, net::SocketAddr};
+    use trames_kernel::{
+        collections::{HashMap, HashSet},
+        flows::{Flows, Tuple},
+        hash,
+    };
+    if !hash::initialize(black_box([67; 16])) || hash::initialize([13; 16]) {
+        return Err(246);
+    }
+    let mut table = HashMap::default();
+    let mut set = HashSet::default();
+    table.try_reserve(2).map_err(|_| 247u32)?;
+    let addr = black_box(0xff00_u64);
+    if !set.insert(addr)
+        || set.insert(addr)
+        || table.insert(addr, 1).is_some()
+        || table.entry(addr).or_insert(2) != &1
+        || table.hasher().hash_one(addr) == set.hasher().hash_one(addr)
+        || table.remove(&addr) != Some(1)
+        || !set.remove(&addr)
+    {
+        return Err(247);
+    }
+    let tuple = Tuple {
+        source: SocketAddr::from(([10, 0, 0, 2], 42)),
+        destination: SocketAddr::from(([198, 51, 100, 1], 443)),
+    };
+    let mut live = Flows::default();
+    let slot = live.insert(1, tuple, 7);
+    if live.find(1, tuple) != Some(slot)
+        || live.remove(slot) != 7
+        || live.insert(2, tuple, 8) != slot
+        || live.find(1, tuple).is_some()
+        || live[slot] != 8
+    {
+        return Err(248);
     }
     Ok(())
 }

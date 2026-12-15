@@ -323,11 +323,7 @@ impl TxToken for Tx<'_> {
             && p[1] & 0x0f == 0
             && p[2..4] == [0, 0]
         {
-            use core::hash::{Hash, Hasher};
-            let mut hash = std::collections::hash_map::DefaultHasher::new();
-            p[6].hash(&mut hash);
-            p[8..44].hash(&mut hash);
-            let label = (hash.finish() as u32 & 0x7ffff) | 0x80000;
+            let label = trames_shared::flows::ipv6_label(p[6], &p[8..44]);
             smoltcp::wire::Ipv6Packet::new_unchecked(&mut p).set_flow_label(label);
         }
         // smoltcp implements IPv4 fragmentation; supply the missing IPv6 adapter.
@@ -389,11 +385,7 @@ impl Device for Port {
         c
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct Tuple {
-    pub source: SocketAddr,
-    pub destination: SocketAddr,
-}
+pub(crate) use trames_shared::flows::Tuple;
 pub(crate) struct Header {
     pub tuple: Tuple,
     pub protocol: u8,

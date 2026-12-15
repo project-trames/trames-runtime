@@ -2,8 +2,9 @@
 use crate::{parallel::View, HardwareWriteFrame, MemoryError};
 use alloc::{collections::BTreeMap, sync::Arc, sync::Weak};
 use core::{ops::Range, sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed};
-use std::{collections::HashMap, sync::OnceLock};
+use std::sync::OnceLock;
 use trames_execution::memory::dirty::DirtyPages;
+use trames_shared::collections::HashMap;
 use trames_shared::prelude::*;
 
 /// One entry per writing address space, shared by all writable aliases of
