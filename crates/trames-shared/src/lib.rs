@@ -39,6 +39,7 @@ mod publication;
 pub use publication::Published;
 pub mod queue;
 pub mod spin;
+pub mod state;
 mod syscall_dispatch;
 pub use lock::Lock;
 pub mod time;

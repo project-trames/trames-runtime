@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Cold publication resources. CPU/native views never enter these locks.
 use super::*;
-use parking_lot::Mutex;
+use trames_shared::memory::WeakIndex;
 
-type Pages = BTreeMap<(u64, u64), Weak<ConcurrentPage>>;
 #[derive(Clone, Default)]
-pub(super) struct SharedPages(Arc<Mutex<Pages>>);
+pub(super) struct SharedPages(Arc<WeakIndex<ConcurrentPage>>);
 
 impl SharedPages {
     /// Preserve one canonical live wrapper even when two address spaces prepare
@@ -17,25 +16,12 @@ impl SharedPages {
         matches: impl Fn(&ConcurrentPage) -> bool,
         make: impl FnOnce() -> Arc<ConcurrentPage>,
     ) -> (Arc<ConcurrentPage>, bool) {
-        let current = self.0.lock().get(&key).and_then(Weak::upgrade);
-        if let Some(current) = current.filter(|page| matches(page)) {
-            return (current, false);
-        }
-        let candidate = make();
-        let mut pages = self.0.lock();
-        let current = pages.get(&key).and_then(Weak::upgrade);
-        if current.as_ref().is_some_and(|page| matches(page)) {
-            drop(pages);
-            return (current.expect("matched page"), false);
-        }
-        pages.insert(key, Arc::downgrade(&candidate));
-        drop(pages);
-        drop(current);
-        (candidate, true)
+        let key = (u128::from(key.0) << 64) | u128::from(key.1);
+        self.0.intern(key, matches, make)
     }
 
     pub(super) fn prune(&self) {
-        self.0.lock().retain(|_, page| page.strong_count() != 0);
+        self.0.prune();
     }
 }
 
@@ -178,10 +164,10 @@ mod tests {
             assert!(Arc::ptr_eq(page, &pages[0].0));
         }
         registry.shared.prune();
-        assert_eq!(registry.shared.0.lock().len(), 1);
+        assert_eq!(registry.shared.0.slots(), 1);
         drop(pages);
         registry.shared.prune();
-        assert!(registry.shared.0.lock().is_empty());
+        assert_eq!(registry.shared.0.slots(), 0);
     }
 
     #[test]

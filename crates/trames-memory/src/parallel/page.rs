@@ -6,7 +6,7 @@ use core::{
     sync::atomic::Ordering,
 };
 use trames_shared::prelude::*;
-use trames_shared::Published;
+use trames_shared::{state::Slot as StateSlot, Published};
 
 mod staged;
 mod stripes;
@@ -151,7 +151,7 @@ pub struct MutablePage {
     stripes: UnsafeCell<Option<Box<stripes::Stripes>>>,
     // Created only by the first ordinary reader of this physical allocation.
     // Cold registration/export take the original regions before this mutex.
-    readers: parking_lot::Mutex<Option<alloc::sync::Arc<ReadDescriptor>>>,
+    readers: StateSlot<Option<alloc::sync::Arc<ReadDescriptor>>>,
     resource: Published<alloc::sync::Arc<crate::SharedMapping>>,
     external_revision: Option<alloc::sync::Arc<AtomicU64>>,
     bytes: UnsafeCell<Bytes>,
@@ -498,7 +498,9 @@ impl MutablePage {
     /// Replace bytes under the complete region/host gate. Ordinary read
     /// descriptors retain their former owner and redirect future observations.
     unsafe fn replace_storage(&self, next: Bytes) {
-        let mut readers = self.readers.lock();
+        // Both publication and replacement hold all region bits. The
+        // descriptor slot never spans allocation or retired storage drop.
+        let readers = self.readers.load();
         let previous = unsafe { core::mem::replace(&mut *self.bytes.get(), next) };
         if let Some(old) = readers
             .as_ref()
@@ -517,7 +519,7 @@ impl MutablePage {
                 alloc::sync::Arc::as_ptr(&next).cast_mut(),
                 Ordering::Release,
             );
-            *readers = Some(next);
+            drop(self.readers.replace(Some(next)));
         }
     }
 
@@ -576,10 +578,9 @@ impl MutablePage {
             guard.page = guard.page.map_addr(|at| at & !3);
         }
         let resource = alloc::sync::Arc::new(mapping);
-        resource.pages.lock().unwrap().insert(
-            resource.allocation_offset(),
-            alloc::sync::Arc::downgrade(self),
-        );
+        resource
+            .pages
+            .replace(resource.allocation_offset() as u128, self);
         assert!(self.resource.set(resource.clone()).is_ok());
         self.unmaterialized.store(false, Ordering::Relaxed);
         // SAFETY: byte guards exclude concurrent mutable actors; old raw
@@ -706,9 +707,8 @@ impl MutablePage {
             Bytes::Zero(zero) => zero.storage.get()?.pointer().cast::<u8>(),
             _ => return None, // hardware gates and opaque external owners
         };
-        let mut readers = self.readers.lock();
-        if let Some(current) = readers.as_ref() {
-            return Some(current.clone());
+        if let Some(current) = self.readers.load() {
+            return Some(current);
         }
         let reader = alloc::sync::Arc::new(ReadDescriptor {
             pointer: core::ptr::NonNull::new(pointer.cast_mut()),
@@ -716,7 +716,7 @@ impl MutablePage {
             next: Published::new(),
             retired: Published::new(),
         });
-        *readers = Some(reader.clone());
+        assert!(self.readers.replace(Some(reader.clone())).is_none());
         Some(reader)
     }
     /// Scoped access, using the very same region guard as CPU/native workers.

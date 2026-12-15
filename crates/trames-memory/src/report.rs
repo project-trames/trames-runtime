@@ -3,7 +3,7 @@
 //! a guest byte actor, a Memory Arc, a physical page, or an execution View.
 use super::*;
 use alloc::sync::Arc;
-use std::sync::RwLock;
+use trames_shared::state::Slot;
 use trames_shared::Published;
 
 /// Main ELF file ranges after applying its load bias.
@@ -39,8 +39,8 @@ pub(super) struct Report {
     pub(super) owner: alloc::sync::Weak<ReportOwner>,
     retired: core::sync::atomic::AtomicBool,
     pub(super) process_reaped: core::sync::atomic::AtomicBool,
-    image: RwLock<Option<ImageRanges>>,
-    state: RwLock<Arc<Layout>>,
+    image: Slot<Option<ImageRanges>>,
+    state: Slot<Arc<Layout>>,
     pub(super) smaps: Published<smaps::Requests>,
     pub(super) transfers: Published<process_transfer::Transfers>,
     pub(super) demands: Published<crate::anonymous::Demands>,
@@ -48,7 +48,7 @@ pub(super) struct Report {
     pub(super) userfaults: Published<alloc::sync::Weak<userfault::Faults>>,
     pub(super) reads: Published<read_export::Reads>,
     pub(super) reclaims: Published<cgroup_memory::reclaim::Requests>,
-    pub(super) read_waker: RwLock<Option<read_export::ReadWaker>>,
+    pub(super) read_waker: Slot<Option<read_export::ReadWaker>>,
 }
 #[derive(Default)]
 pub(super) struct ReportOwner(pub(super) Published<alloc::sync::Weak<Report>>);
@@ -68,8 +68,8 @@ pub struct VmSizes {
 struct Layout {
     regions: Arc<parking_lot::RwLock<RegionLayout>>,
     account: Arc<Account>,
-    vm_sizes: std::sync::Mutex<Option<(u64, VmSizes)>>,
-    maps: std::sync::Mutex<Option<CachedMaps>>,
+    vm_sizes: Slot<Option<(u64, VmSizes)>>,
+    maps: Slot<Option<CachedMaps>>,
 }
 struct CachedMaps {
     revision: u64,
@@ -107,9 +107,9 @@ impl RegionLayout {
 impl Memory {
     pub(super) fn invalidate_report_layout_cache(&self) {
         if let Some((_, report, _)) = &*self.report_cache.borrow() {
-            let layout = report.0.state.read().unwrap().clone();
-            *layout.maps.lock().unwrap() = None;
-            *layout.vm_sizes.lock().unwrap() = None;
+            let layout = report.0.state.load();
+            drop(layout.maps.replace(None));
+            layout.vm_sizes.replace(None);
         }
     }
     /// Match an already-published original mm without rebuilding unrelated
@@ -164,7 +164,9 @@ impl Memory {
         }
         self.image_ranges = Some(ranges);
         if let Some((_, report, _)) = &*self.report_cache.borrow() {
-            *report.0.image.write().unwrap() = Some(ranges);
+            if report.alive() {
+                report.0.image.replace(Some(ranges));
+            }
         }
     }
     /// Publish at actual mapping/accounting changes. Live residency is queried
@@ -175,7 +177,7 @@ impl Memory {
         }
         let mut cache = self.report_cache.borrow_mut();
         if let Some((_, report, _)) = &*cache {
-            if Arc::ptr_eq(&report.0.state.read().unwrap().account, &self.account) {
+            if !report.alive() || Arc::ptr_eq(&report.0.state.load().account, &self.account) {
                 return report.clone();
             }
         }
@@ -188,7 +190,7 @@ impl Memory {
             |(_, _, owner)| owner.clone(),
         );
         let report = if let Some((_, report, _)) = &*cache {
-            *report.0.state.write().unwrap() = layout;
+            drop(report.0.state.replace(layout));
             report.clone()
         } else {
             MemoryReport(Arc::new(Report {
@@ -196,8 +198,8 @@ impl Memory {
                 owner: Arc::downgrade(&owner),
                 retired: core::sync::atomic::AtomicBool::new(false),
                 process_reaped: core::sync::atomic::AtomicBool::new(false),
-                image: RwLock::new(self.image_ranges),
-                state: RwLock::new(layout),
+                image: Slot::new(self.image_ranges),
+                state: Slot::new(layout),
                 smaps: Published::new(),
                 transfers: Published::new(),
                 demands: Published::new(),
@@ -205,7 +207,7 @@ impl Memory {
                 userfaults: Published::new(),
                 reads: Published::new(),
                 reclaims: Published::new(),
-                read_waker: RwLock::new(None),
+                read_waker: Slot::new(None),
             }))
         };
         owner.0.get_or_publish(|| Arc::downgrade(&report.0));
@@ -236,18 +238,21 @@ impl Page {
 }
 impl MemoryReport {
     pub(crate) fn reclaim_generation(&self) -> (u64, u64) {
-        self.0.state.read().unwrap().account.reclaim_generation()
+        self.0.state.load().account.reclaim_generation()
     }
     pub(super) fn retire(&self) {
         if !self.0.retired.swap(true, Ordering::Relaxed) {
             // A reopened image uses the live mm layout; retired proc handles
             // keep their final metadata and cannot observe its later edits.
-            let mut state = self.0.state.write().unwrap();
+            // Only the original mm publishes layouts. Observers retain their
+            // selected layout while the final snapshot is built.
+            let state = self.0.state.load();
             let frozen = state.regions.read().clone();
-            *state = Arc::new(Layout::new(
+            let final_layout = Arc::new(Layout::new(
                 Arc::new(parking_lot::RwLock::new(frozen)),
                 state.account.clone(),
             ));
+            drop(self.0.state.replace(final_layout));
         }
         if let Some(faults) = self.0.userfaults.get().and_then(alloc::sync::Weak::upgrade) {
             faults.remove(0, ADDRESS_LIMIT, true, None);
@@ -260,7 +265,7 @@ impl MemoryReport {
         self.finish_reclaims(None);
     }
     pub fn image_ranges(&self) -> Option<ImageRanges> {
-        *self.0.image.read().unwrap()
+        self.0.image.get()
     }
     /// Metadata observers do not keep a dead address space alive. CLONE_VM
     /// aliases retain the same original owner until its last Memory is gone.
@@ -271,39 +276,39 @@ impl MemoryReport {
         self.0.identity
     }
     pub fn virtual_bytes(&self) -> u64 {
-        self.0.state.read().unwrap().regions.read().index.bytes()
+        self.0.state.load().regions.read().index.bytes()
     }
     pub fn resident_bytes(&self) -> usize {
         {
-            let account = self.0.state.read().unwrap().account.clone();
+            let account = self.0.state.load().account.clone();
             account.resident_bytes()
         }
     }
     pub fn peak_resident_bytes(&self) -> usize {
-        let account = self.0.state.read().unwrap().account.clone();
+        let account = self.0.state.load().account.clone();
         account.peak_bytes()
     }
     pub fn peak_with_residency(&self, resident: usize) -> usize {
-        self.0.state.read().unwrap().account.record_peak(resident)
+        self.0.state.load().account.record_peak(resident)
     }
     /// Classify virtual ranges only on observation, once per layout revision.
     pub fn vm_sizes(&self) -> VmSizes {
-        let layout = self.0.state.read().unwrap().clone();
+        let layout = self.0.state.load();
         let regions = layout.regions.read();
-        let mut cached = layout.vm_sizes.lock().unwrap();
-        if cached
-            .as_ref()
-            .is_none_or(|(revision, _)| *revision != regions.revision)
-        {
-            *cached = Some((regions.revision, regions.vm_sizes()));
+        if let Some((revision, sizes)) = layout.vm_sizes.get() {
+            if revision == regions.revision {
+                return sizes;
+            }
         }
-        cached.as_ref().unwrap().1
+        let sizes = regions.vm_sizes();
+        layout.vm_sizes.replace(Some((regions.revision, sizes)));
+        sizes
     }
     pub fn maps_at_root(&self, root: Option<&MappingRoot>) -> Arc<[u8]> {
         let Some(root) = root else {
             return self.maps();
         };
-        let layout = self.0.state.read().unwrap().clone();
+        let layout = self.0.state.load();
         let regions = layout.regions.read();
         regions.describe_maps(
             self.image_ranges().map(|r| r.start_stack),
@@ -313,27 +318,75 @@ impl MemoryReport {
         )
     }
     pub fn maps(&self) -> Arc<[u8]> {
-        let layout = self.0.state.read().unwrap().clone();
+        let layout = self.0.state.load();
         let stack = self.image_ranges().map(|r| r.start_stack);
         let regions = layout.regions.read();
-        let mut cached = layout.maps.lock().unwrap();
-        if cached
-            .as_ref()
-            .is_none_or(|entry| entry.revision != regions.revision || entry.stack != stack)
-        {
-            *cached = Some(CachedMaps {
-                revision: regions.revision,
-                stack,
-                bytes: regions.maps(stack),
-            });
+        let hit = |slot: &Option<CachedMaps>| {
+            slot.as_ref()
+                .filter(|entry| entry.revision == regions.revision && entry.stack == stack)
+                .map(|entry| entry.bytes.clone())
+        };
+        if let Some(bytes) = layout.maps.with(|slot| hit(slot)) {
+            return bytes;
         }
-        cached.as_ref().unwrap().bytes.clone()
+        // Formatting and releasing a displaced buffer can both allocate.
+        let bytes = regions.maps(stack);
+        let (result, old) = layout.maps.with(|slot| {
+            if let Some(current) = hit(slot) {
+                return (current, None);
+            }
+            (
+                bytes.clone(),
+                slot.replace(CachedMaps {
+                    revision: regions.revision,
+                    stack,
+                    bytes: bytes.clone(),
+                }),
+            )
+        });
+        drop(old);
+        result
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn simultaneous_cache_misses_publish_one_snapshot_and_exit_freezes_metadata() {
+        let mut memory = Memory::default();
+        memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory.set_image_ranges(ImageRanges {
+            start_stack: 0x1000,
+            ..Default::default()
+        });
+        let report = memory.memory_report();
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        report.maps()
+                    })
+                })
+                .collect();
+            for worker in workers {
+                assert!(Arc::ptr_eq(&worker.join().unwrap(), &report.maps()));
+            }
+        });
+        let before = report.maps();
+        memory.retire_memory_report();
+        memory.set_image_ranges(ImageRanges::default());
+        memory.unmap(0x1000, PAGE_SIZE).unwrap();
+        assert_eq!(report.maps(), before);
+        assert_eq!(report.image_ranges().unwrap().start_stack, 0x1000);
+        memory.renew_memory_report();
+        assert_eq!(
+            memory.memory_report().image_ranges().unwrap().start_stack,
+            0
+        );
+    }
     #[test]
     fn compact_layout_matches_page_and_reservation_oracle_across_virtual_edits() {
         let mut memory = Memory::default();
@@ -369,7 +422,7 @@ mod tests {
             let expected = memory.regions_from_pages();
             assert_eq!(memory.regions(), expected);
             memory.memory_report();
-            let layout = report.0.state.read().unwrap().clone();
+            let layout = report.0.state.load();
             assert_eq!(layout.regions.read().index.regions(), expected);
             assert_eq!(
                 report.virtual_bytes(),
@@ -517,7 +570,7 @@ mod tests {
             .unwrap();
         memory.map(0x3000, PAGE_SIZE * 32, Permissions::RW).unwrap();
         let report = memory.memory_report();
-        let original = report.0.state.read().unwrap().clone();
+        let original = report.0.state.load();
         let maps = report.maps();
         let code = memory.instruction_revision();
         for value in 0..64 {
@@ -532,13 +585,13 @@ mod tests {
         memory.commit_parallel().unwrap();
         memory.memory_report();
         assert_ne!(memory.instruction_revision(), code);
-        assert!(Arc::ptr_eq(&original, &report.0.state.read().unwrap()));
+        assert!(Arc::ptr_eq(&original, &report.0.state.load()));
         assert!(Arc::ptr_eq(&maps, &report.maps()));
         assert_eq!(report.resident_bytes(), PAGE_SIZE as usize * 2);
 
         memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
         memory.memory_report();
-        assert!(Arc::ptr_eq(&original, &report.0.state.read().unwrap()));
+        assert!(Arc::ptr_eq(&original, &report.0.state.load()));
         assert!(!Arc::ptr_eq(&maps, &report.maps()));
         assert!(String::from_utf8_lossy(&report.maps()).contains("r-xp"));
         memory.unmap(0x3000, PAGE_SIZE * 32).unwrap();

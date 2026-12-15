@@ -3,16 +3,14 @@
 //! to ordinary guest loads; only host byte borrows revoke hardware access.
 use alloc::{sync::Arc, sync::Weak};
 use core::{sync::atomic::AtomicBool, sync::atomic::Ordering};
-use std::sync::Mutex;
 use trames_shared::prelude::*;
+use trames_shared::{memory::WeakIndex, state::Slot};
 
 /// Retained host resource mapping. Geometry is explicit: an executor may
 /// import complete host granules without moving bytes observed by a presenter.
 #[derive(Clone)]
 pub struct SharedMapping {
-    pub(crate) pages: alloc::sync::Arc<
-        Mutex<alloc::collections::BTreeMap<usize, alloc::sync::Weak<crate::SharedPage>>>,
-    >,
+    pub(crate) pages: Arc<WeakIndex<crate::SharedPage>>,
     #[cfg(any(unix, windows))]
     pub(crate) file_alias: Option<FileAlias>,
     pub(crate) external_revision: Option<alloc::sync::Arc<core::sync::atomic::AtomicU64>>,
@@ -85,16 +83,17 @@ impl SharedMapping {
     /// The cache holds only weak pages; page owners retain the allocation.
     pub fn shared_page(&self) -> alloc::sync::Arc<crate::SharedPage> {
         assert!(self.offset.is_multiple_of(crate::PAGE_SIZE as usize));
-        let mut pages = self.pages.lock().unwrap();
-        if let Some(page) = pages.get(&self.offset).and_then(alloc::sync::Weak::upgrade) {
-            return page;
-        }
-        // SAFETY: this capability already retains a complete initialized page.
-        let page = alloc::sync::Arc::new(unsafe {
-            crate::SharedPage::from_resource_mapping(self.clone())
-        });
-        pages.insert(self.offset, alloc::sync::Arc::downgrade(&page));
-        page
+        self.pages
+            .intern(
+                self.offset as u128,
+                |_| true,
+                || {
+                    // SAFETY: the capability retains a full page. A losing candidate
+                    // has never touched its bytes or been handed to any executor.
+                    Arc::new(unsafe { crate::SharedPage::from_resource_mapping(self.clone()) })
+                },
+            )
+            .0
     }
     /// Optional code-version publication by an external device at its original
     /// synchronization boundaries. Data loads/stores never inspect this token.
@@ -188,13 +187,7 @@ impl SharedMapping {
     ) -> trames_shared::io::Result<Self> {
         #[cfg(unix)]
         use trames_platform::fd::AsRawFd;
-        if self
-            .pages
-            .lock()
-            .unwrap()
-            .values()
-            .any(|page| page.strong_count() != 0)
-        {
+        if self.pages.has_live() {
             return Err(trames_shared::io::Error::from_raw_os_error(libc::EBUSY));
         }
         let granule = crate::host_mapping_granule();
@@ -357,8 +350,12 @@ pub unsafe trait HardwareRange: HardwareStorage {
 #[derive(Default)]
 pub struct HardwareWait {
     ready: AtomicBool,
-    wake: Mutex<Option<HardwareWake>>,
-    completion: Mutex<Option<Box<dyn Send + Sync>>>,
+    state: Slot<WaitState>,
+}
+#[derive(Default)]
+struct WaitState {
+    wake: Option<HardwareWake>,
+    completion: Option<Box<dyn Send + Sync>>,
 }
 struct HardwareWake {
     callback: Box<dyn FnOnce() + Send>,
@@ -372,7 +369,10 @@ impl HardwareWait {
             // Resource registries may hold only Weak<HardwareWait>. The
             // wrapper owns the source until firing/cancellation; the source's
             // callback owns only Weak<HardwareWait>, so this creates no cycle.
-            completion: Mutex::new(Some(Box::new((self.clone(), lease)))),
+            state: Slot::new(WaitState {
+                completion: Some(Box::new((self.clone(), lease))),
+                wake: None,
+            }),
             ..Self::default()
         });
         let weak = Arc::downgrade(&wrapper);
@@ -394,31 +394,31 @@ impl HardwareWait {
         self.subscribe_inner(Box::new(wake), None);
     }
     fn subscribe_inner(&self, wake: Box<dyn FnOnce() + Send>, wrapper: Option<Weak<Self>>) {
-        let mut slot = self.wake.lock().unwrap();
-        if self.ready() {
-            drop(slot);
-            wake();
-        } else {
-            if slot
-                .as_ref()
-                .is_some_and(|wake| wake.wrapper.as_ref().is_some_and(|w| w.strong_count() == 0))
-            {
-                *slot = None;
+        let mut pending = Some(HardwareWake {
+            callback: wake,
+            wrapper,
+        });
+        let canceled = self.state.with(|state| {
+            if self.ready() {
+                return None;
             }
-            assert!(slot.is_none());
-            *slot = Some(HardwareWake {
-                callback: wake,
-                wrapper,
-            });
+            assert!(state
+                .wake
+                .as_ref()
+                .is_none_or(|wake| wake.wrapper.as_ref().is_some_and(|w| w.strong_count() == 0)));
+            core::mem::replace(&mut state.wake, pending.take())
+        });
+        drop(canceled);
+        if let Some(immediate) = pending {
+            (immediate.callback)();
         }
     }
     pub fn fire(&self) {
-        let mut slot = self.wake.lock().unwrap();
-        self.ready.store(true, Ordering::Release);
-        let wake = slot.take();
-        drop(slot);
-        let lease = self.completion.lock().unwrap().take();
-        drop(lease);
+        let WaitState { wake, completion } = self.state.with(|state| {
+            self.ready.store(true, Ordering::Release);
+            core::mem::take(state)
+        });
+        drop(completion);
         if let Some(wake) = wake {
             (wake.callback)();
         }
@@ -429,6 +429,27 @@ impl HardwareWait {
 mod tests {
     use super::*;
     use crate::{HardwareStorage, SharedPage, PAGE_SIZE};
+    #[test]
+    fn completion_release_can_reenter_source_and_wake_once() {
+        struct Lease(Weak<HardwareWait>);
+        impl Drop for Lease {
+            fn drop(&mut self) {
+                self.0.upgrade().unwrap().fire();
+            }
+        }
+        let source = Arc::new(HardwareWait::default());
+        let wrapper = source.retaining(Lease(Arc::downgrade(&source)));
+        let wakes = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let seen = wakes.clone();
+        let target = Arc::downgrade(&wrapper);
+        wrapper.subscribe(move || {
+            target.upgrade().unwrap().fire();
+            seen.fetch_add(1, Ordering::Relaxed);
+        });
+        source.fire();
+        assert!(wrapper.ready());
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    }
     #[test]
     fn retained_hardware_wait_owns_its_weakly_registered_source() {
         for fire in [false, true] {

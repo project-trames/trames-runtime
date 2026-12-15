@@ -21,6 +21,21 @@ pub struct PinnedBuffer {
 #[derive(Clone)]
 pub struct ReadBuffer(PinnedBuffer);
 impl ReadBuffer {
+    /// The proc reader pins exactly one aligned page. Acquire its region
+    /// before validating the virtual lease, without staging a second copy.
+    pub(super) fn with_page_bytes<R>(
+        &self,
+        offset: usize,
+        len: usize,
+        copy: impl FnOnce(&[u8]) -> R,
+    ) -> R {
+        let [(page, 0, count)] = self.0.parts.as_slice() else {
+            unreachable!("one aligned read pin")
+        };
+        debug_assert_eq!(*count, PAGE_SIZE as usize);
+        page.bytes.with_read(offset, len, copy)
+    }
+
     pub fn read(&self, offset: usize, length: usize) -> Result<Vec<u8>, MemoryError> {
         self.0.read(offset, length)
     }
@@ -170,7 +185,6 @@ impl Memory {
             cursor = (cursor | (PAGE_SIZE - 1)) + 1;
         }
         self.prepare_mmu_write(address, length)?;
-        self.pinned.retain(|_, page| page.strong_count() != 0);
         let mut parts = Vec::new();
         cursor = address;
         while cursor < end {
@@ -214,7 +228,17 @@ impl Memory {
                         _charge: page.charge.clone(),
                     })
                 });
-            self.pinned.insert(bytes.identity, Arc::downgrade(&pin));
+            if self
+                .pinned
+                .insert(bytes.identity, Arc::downgrade(&pin))
+                .is_none()
+                && self.pinned.len() >= self.next_pin_sweep
+            {
+                // Structural owner only. Do not scan all live pins on every
+                // single-page proc activation or add a lock to the MMU.
+                self.pinned.retain(|_, page| page.strong_count() != 0);
+                self.next_pin_sweep = trames_shared::memory::next_weak_sweep(self.pinned.len());
+            }
             let at = (cursor - base) as usize;
             let count = (end - cursor).min(PAGE_SIZE - at as u64) as usize;
             parts.push((pin, at, count));

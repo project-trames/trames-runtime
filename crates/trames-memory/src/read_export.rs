@@ -3,11 +3,11 @@
 //! at its existing quiescent boundary. Readers retain bounded physical pins;
 //! mapping changes and last-mm retirement revoke the cached virtual authority.
 use super::*;
-use alloc::{sync::Arc, sync::Weak};
-use std::{sync::Mutex, sync::RwLock};
+use alloc::sync::Arc;
+use trames_shared::{memory::WeakIndex, state::Slot};
 use trames_shared::{IoSignal, IoSubscription, Readiness};
 
-pub(super) type Reads = Mutex<BTreeMap<u64, Weak<ReadRange>>>;
+pub(super) type Reads = WeakIndex<ReadRange>;
 pub(super) type ReadWaker = Arc<dyn Fn(MemoryReport) + Send + Sync>;
 
 #[derive(Clone)]
@@ -15,12 +15,12 @@ pub struct MemoryRead(Arc<ReadRange>);
 pub(super) struct ReadRange {
     report: MemoryReport,
     base: u64,
-    state: RwLock<ReadState>,
+    state: Slot<ReadState>,
     ready: Arc<Readiness>,
 }
 enum ReadState {
     Pending { requested: bool },
-    Ready(Option<ReadLease>),
+    Ready(Option<Arc<ReadLease>>),
 }
 struct ReadLease {
     bytes: Option<ReadBuffer>,
@@ -34,17 +34,21 @@ impl ReadState {
         match self {
             Self::Pending { .. } => false,
             Self::Ready(None) => true,
-            Self::Ready(Some(lease)) => lease
-                .backing_revision
-                .is_none_or(|revision| revision == backing::backing_revision()),
+            Self::Ready(Some(lease)) => lease.current(),
         }
+    }
+}
+impl ReadLease {
+    fn current(&self) -> bool {
+        self.backing_revision
+            .is_none_or(|revision| revision == backing::backing_revision())
     }
 }
 impl MemoryReport {
     /// Rebind when the same live image enters a new execution session. The
     /// callback must weakly reference that session and must not retain Memory.
     pub fn bind_read_waker(&self, wake: ReadWaker) {
-        *self.0.read_waker.write().unwrap() = Some(wake.clone());
+        drop(self.0.read_waker.replace(Some(wake.clone())));
         if self.has_requested_reads() {
             wake(self.clone());
         }
@@ -59,12 +63,10 @@ impl MemoryReport {
             || self.has_controls()
             || self.has_reclaims()
             || self.has_transfers()
-            || self.read_ranges(0, u64::MAX).iter().any(|read| {
-                matches!(
-                    *read.state.read().unwrap(),
-                    ReadState::Pending { requested: true }
-                )
-            })
+            || self
+                .read_ranges(0, u64::MAX)
+                .iter()
+                .any(|read| read.requested())
     }
     /// Retry an already requested read when its original task becomes visible.
     /// This neither creates a new request nor retains a guest byte actor.
@@ -84,41 +86,30 @@ impl MemoryReport {
     }
     /// Gather one operation's page dependencies before publishing its wakeup.
     pub fn supports_reads(&self) -> bool {
-        !self.alive() || self.0.read_waker.read().unwrap().is_some()
+        !self.alive() || self.0.read_waker.with(|wake| wake.is_some())
     }
     pub fn prepare_read_page(&self, address: u64) -> Option<MemoryRead> {
         if !self.supports_reads() {
             return None;
         }
         let base = (address & 0x00ffffffffffffff) & !(PAGE_SIZE - 1);
-        let read = {
-            let mut reads = self
-                .0
-                .reads
-                .get_or_publish(Default::default)
-                .lock()
-                .unwrap();
-            if let Some(read) = reads.get(&base).and_then(Weak::upgrade) {
-                MemoryRead(read)
-            } else {
-                if reads.len() >= 4096 {
-                    reads.retain(|_, read| read.strong_count() != 0);
-                }
-                let read = Arc::new(ReadRange {
+        let (read, _) = self.0.reads.get_or_publish(Default::default).intern(
+            base.into(),
+            |_| true,
+            || {
+                Arc::new(ReadRange {
                     report: self.clone(),
                     base,
-                    state: RwLock::new(if self.alive() {
-                        ReadState::Pending { requested: false }
-                    } else {
-                        ReadState::Ready(None)
-                    }),
+                    state: Slot::new(ReadState::Pending { requested: false }),
                     ready: Default::default(),
-                });
-                reads.insert(base, Arc::downgrade(&read));
-                MemoryRead(read)
-            }
-        };
-        Some(read)
+                })
+            },
+        );
+        // A late registration can have missed retirement's range walk.
+        if !self.alive() {
+            drop(read.state.replace(ReadState::Ready(None)));
+        }
+        Some(MemoryRead(read))
     }
     pub fn request_reads(&self, reads: &[MemoryRead]) {
         let mut requested = false;
@@ -131,26 +122,29 @@ impl MemoryReport {
         }
     }
     pub(super) fn wake_reads(&self) {
-        let wake = self.0.read_waker.read().unwrap().clone();
+        let wake = self.0.read_waker.load();
         if let Some(wake) = wake {
             wake(self.clone());
         }
     }
     fn read_ranges(&self, start: u64, end: u64) -> Vec<Arc<ReadRange>> {
-        self.0.reads.get().map_or_else(Vec::new, |reads| {
-            reads
-                .lock()
-                .unwrap()
-                .range(start..end)
-                .filter_map(|(_, read)| read.upgrade())
-                .collect()
-        })
+        self.0
+            .reads
+            .get()
+            .map_or_else(Vec::new, |reads| reads.range(start.into()..end.into()))
     }
     pub(super) fn retire_reads(&self) {
         for read in self.read_ranges(0, u64::MAX) {
-            *read.state.write().unwrap() = ReadState::Ready(None);
+            drop(read.state.replace(ReadState::Ready(None)));
             read.ready.notify_locked();
         }
+    }
+}
+
+impl ReadRange {
+    fn requested(&self) -> bool {
+        self.state
+            .with(|state| matches!(state, ReadState::Pending { requested: true }))
     }
 }
 
@@ -161,16 +155,26 @@ impl MemoryRead {
         }
     }
     fn mark_requested(&self) -> bool {
-        let mut state = self.0.state.write().unwrap();
-        if !self.0.report.alive() {
-            *state = ReadState::Ready(None);
-            false
-        } else if state.ready() || matches!(*state, ReadState::Pending { requested: true }) {
-            false
-        } else {
-            *state = ReadState::Pending { requested: true };
-            true
-        }
+        let (requested, old) = self.0.state.with(|state| {
+            if !self.0.report.alive() {
+                (
+                    false,
+                    Some(core::mem::replace(state, ReadState::Ready(None))),
+                )
+            } else if state.ready() || matches!(state, ReadState::Pending { requested: true }) {
+                (false, None)
+            } else {
+                (
+                    true,
+                    Some(core::mem::replace(
+                        state,
+                        ReadState::Pending { requested: true },
+                    )),
+                )
+            }
+        });
+        drop(old);
+        requested
     }
     /// Subscribe before testing readiness. An invalidated reader requests a
     /// fresh activation; unused cached pages are never repinned speculatively.
@@ -179,9 +183,9 @@ impl MemoryRead {
     }
     pub fn ready(&self) -> bool {
         self.request();
-        self.0.state.read().unwrap().ready()
+        self.0.state.with(|state| state.ready())
     }
-    /// None means wait before effects. The original state guard spans the byte
+    /// None means wait before effects. The final state check spans the byte
     /// copy, ordering a successful virtual invalidation after an accepted read.
     pub fn read_chunk(&self, address: u64, out: &mut [u8]) -> Option<Result<usize, MemoryError>> {
         let result = self.try_read_chunk(address, out);
@@ -207,20 +211,49 @@ impl MemoryRead {
         if out.is_empty() {
             return Some(Ok(0));
         }
-        let state = self.0.state.read().unwrap();
-        if !self.0.report.alive() {
+        let Some(lease) = self.0.state.with(|state| {
+            if !self.0.report.alive() {
+                return Some(None);
+            }
+            match state {
+                ReadState::Ready(lease) => Some(lease.clone()),
+                ReadState::Pending { .. } => None,
+            }
+        })?
+        else {
             return Some(Ok(0));
+        };
+        if !lease.current() {
+            return None;
         }
-        if state.ready() {
-            return Some(match &*state {
-                ReadState::Ready(Some(lease)) => lease.bytes.as_ref().map_or(Ok(0), |bytes| {
-                    bytes.read_into(offset as usize, out).map(|()| out.len())
-                }),
-                ReadState::Ready(None) => Ok(0),
-                ReadState::Pending { .. } => unreachable!(),
-            });
-        }
-        None
+        let Some(bytes) = &lease.bytes else {
+            return Some(Ok(0));
+        };
+        bytes.with_page_bytes(offset as usize, out.len(), |source| {
+            self.copy_if_current(&lease, source, out)
+        })
+    }
+    /// The physical guard can wait. Invalidation can run during that wait,
+    /// and a new pin at the same virtual address is a different authority.
+    fn copy_if_current(
+        &self,
+        lease: &Arc<ReadLease>,
+        source: &[u8],
+        out: &mut [u8],
+    ) -> Option<Result<usize, MemoryError>> {
+        self.0.state.with(|state| {
+            if !self.0.report.alive() {
+                return Some(Ok(0));
+            }
+            let ReadState::Ready(Some(current)) = state else {
+                return None;
+            };
+            if !Arc::ptr_eq(current, lease) || !lease.current() {
+                return None;
+            }
+            out.copy_from_slice(source);
+            Some(Ok(out.len()))
+        })
     }
 }
 impl Memory {
@@ -246,25 +279,34 @@ impl Memory {
         report.finish_smaps(Some(self));
         report.finish_reclaims(Some(self));
         for read in report.read_ranges(0, u64::MAX) {
-            let mut state = read.state.write().unwrap();
-            if !matches!(*state, ReadState::Pending { requested: true }) {
+            if !read.requested() {
                 continue;
             }
-            let lease = if report.alive() {
+            let mut lease = if report.alive() {
                 let revision = self
                     .page_for_access_unchecked(read.base)
                     .and_then(|page| page.backing.as_ref())
                     .map(|_| backing::backing_revision());
-                Some(ReadLease {
+                Some(Arc::new(ReadLease {
                     bytes: self.pin_read(read.base, PAGE_SIZE as usize).ok(),
                     backing_revision: revision,
-                })
+                }))
             } else {
                 None
             };
-            *state = ReadState::Ready(lease);
-            drop(state);
-            read.ready.notify_locked();
+            // Only the original mm activates pages. Do not hold the state
+            // slot while allocating, charging, promoting or validating a pin.
+            let published = read.state.with(|state| {
+                if !matches!(state, ReadState::Pending { requested: true }) {
+                    return false;
+                }
+                *state = ReadState::Ready(if report.alive() { lease.take() } else { None });
+                true
+            });
+            drop(lease);
+            if published {
+                read.ready.notify_locked();
+            }
         }
         true
     }
@@ -276,12 +318,18 @@ impl Memory {
             .map(|(_, r, _)| r.clone());
         if let Some(report) = report {
             for read in report.read_ranges(start, end) {
-                let mut state = read.state.write().unwrap();
-                // Keep a real request which raced this mapping operation.
-                if matches!(*state, ReadState::Ready(_)) {
-                    *state = ReadState::Pending { requested: false };
-                }
-                drop(state);
+                // Keep requests racing this edit. Retirement is terminal.
+                let old = read.state.with(|state| {
+                    if matches!(state, ReadState::Ready(_)) && report.alive() {
+                        Some(core::mem::replace(
+                            state,
+                            ReadState::Pending { requested: false },
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                drop(old);
                 read.ready.notify_locked();
             }
         }
@@ -301,6 +349,31 @@ mod tests {
         }));
         let read = report.request_read_page(address).unwrap();
         (report, read, requests)
+    }
+    #[test]
+    fn waiting_copy_rechecks_the_exact_virtual_pin_and_retirement() {
+        let mut memory = Memory::default();
+        memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory.write(0x1000, b"old").unwrap();
+        let (_, read, _) = reader(&memory, 0x1000);
+        assert!(memory.activate_proc_reads());
+        let old = read.0.state.with(|state| match state {
+            ReadState::Ready(Some(pin)) => pin.clone(),
+            _ => panic!("missing pin"),
+        });
+        memory.unmap(0x1000, PAGE_SIZE).unwrap();
+        memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        memory.write(0x1000, b"new").unwrap();
+        assert!(!read.ready());
+        assert!(memory.activate_proc_reads());
+        let mut out = *b"---";
+        assert_eq!(read.copy_if_current(&old, b"old", &mut out), None);
+        assert_eq!(out, *b"---");
+        assert_eq!(read.read_chunk(0x1000, &mut out), Some(Ok(3)));
+        assert_eq!(out, *b"new");
+        memory.retire_memory_report();
+        assert_eq!(read.copy_if_current(&old, b"old", &mut out), Some(Ok(0)));
+        assert_eq!(out, *b"new");
     }
     #[test]
     fn multiple_page_dependencies_publish_one_activation_request() {

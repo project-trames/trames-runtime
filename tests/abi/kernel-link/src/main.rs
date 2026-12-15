@@ -150,6 +150,33 @@ fn structural_admission() {
     assert!(original.same(&root) && original.available());
 }
 
+fn page_index() {
+    use trames_shared::{memory::WeakIndex, state::Slot};
+    let index = WeakIndex::default();
+    let values = [0, 1, 2, 3].map(Arc::new);
+    for (k, value) in [0, 1, 1 << 127, u128::MAX].into_iter().zip(&values) {
+        let (page, created) = index.intern(
+            k,
+            |_| true,
+            || {
+                assert!(!PREEMPT.disabled());
+                value.clone()
+            },
+        );
+        assert!(created && Arc::ptr_eq(&page, value));
+    }
+    assert_eq!(index.range(1..u128::MAX), values[1..3]);
+    let slot = Slot::new(Some(values[0].clone()));
+    slot.with(|_| assert!(PREEMPT.disabled()));
+    assert!(Arc::ptr_eq(&slot.load().unwrap(), &values[0]));
+    index.replace(0, &values[2]);
+    drop(values);
+    index.prune();
+    assert_eq!(index.slots(), 0);
+    drop(slot.replace(None));
+    assert!(!PREEMPT.disabled());
+}
+
 fn checkpoint_requests() {
     use trames_shared::queue::{Prepared, Requests};
     let queue = Requests::default();
@@ -177,6 +204,7 @@ fn checkpoint_requests() {
 }
 
 fn transaction() -> Result<(), u32> {
+    page_index();
     checkpoint_requests();
     structural_admission();
     hardware_tlb();
