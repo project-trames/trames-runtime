@@ -55,6 +55,26 @@ const _: () = assert!(
         && END <= 1 << 39
 );
 
+// Store the requested VMA permissions, including PROT_WRITE without
+// PROT_READ. ARM data accesses still use the effective hardware rights.
+fn effective(p: Permissions) -> Permissions {
+    Permissions {
+        read: p.read || p.write,
+        ..p
+    }
+}
+
+pub(super) fn visit(
+    id: usize,
+    mut f: impl FnMut(core::ops::Range<u64>, Permissions) -> Result<(), u32>,
+) -> Result<(), u32> {
+    // SAFETY: single dynamic CPU, no map edits during procfs formatting.
+    for (range, rights) in unsafe { &*state(id) }.ranges.iter() {
+        f(range, rights)?;
+    }
+    Ok(())
+}
+
 pub(super) fn footprint(id: usize) -> (u64, usize) {
     // SAFETY: single dynamic CPU, outside a mapping operation.
     let space = unsafe { &*state(id) };
@@ -209,7 +229,12 @@ impl Space {
 
 pub(super) fn admit(va: u64, access: Access) -> bool {
     active(|s| {
-        let Some(rights) = s.ranges.rights(va).filter(|p| p.allows(access)) else {
+        let Some(rights) = s
+            .ranges
+            .rights(va)
+            .map(effective)
+            .filter(|p| p.allows(access))
+        else {
             return false;
         };
         let block = ((va - START) / BLOCK) as usize;
@@ -253,7 +278,7 @@ pub(super) fn admit(va: u64, access: Access) -> bool {
 }
 
 pub(super) fn fault_signal(va: u64, access: Access) -> (u32, i32) {
-    active(|s| match s.ranges.rights(va) {
+    active(|s| match s.ranges.rights(va).map(effective) {
         None => (11, 1),
         Some(p) if !p.allows(access) => (11, 2),
         Some(_) => (7, 2),
@@ -281,7 +306,10 @@ pub(super) fn map(args: [u64; 6], req: Request) -> Result<u64, u32> {
             s.ranges.top_down(START..END, req.len).ok_or(12u32)?
         };
         let end = start + req.len;
-        let rights = Aarch64Abi::permissions(args[2]);
+        let rights = Permissions {
+            read: args[2] & 1 != 0,
+            ..Aarch64Abi::permissions(args[2])
+        };
         s.ranges.replace(start..end, Some(rights))?;
         if req.fixed {
             s.update(start, end, None);
@@ -290,7 +318,13 @@ pub(super) fn map(args: [u64; 6], req: Request) -> Result<u64, u32> {
     })
 }
 
-pub(super) fn edit(start: u64, len: u64, op: AnonymousEdit, advice: bool) -> Result<u64, u32> {
+pub(super) fn edit(
+    start: u64,
+    len: u64,
+    op: AnonymousEdit,
+    prot: u64,
+    advice: bool,
+) -> Result<u64, u32> {
     if len > END - start {
         return Err(12);
     }
@@ -314,11 +348,17 @@ pub(super) fn edit(start: u64, len: u64, op: AnonymousEdit, advice: bool) -> Res
                     && p.execute
                     && !s
                         .ranges
-                        .covers_with(start..end, |old| gate.allows_change(old, p))
+                        .covers_with(start..end, |old| gate.allows_change(effective(old), p))
                 {
                     return Err(13);
                 }
-                s.ranges.replace(start..end, Some(p))?;
+                s.ranges.replace(
+                    start..end,
+                    Some(Permissions {
+                        read: prot & 1 != 0,
+                        ..p
+                    }),
+                )?;
                 Some(p)
             }
         };

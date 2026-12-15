@@ -15,6 +15,7 @@ pub(super) struct ProcWatch {
 pub(super) struct Control {
     pub(super) inode: u64,
     pub(super) owner: u32,
+    pub(super) maps: Option<memory::Maps>,
     pub(super) watch: Option<ProcWatch>,
     boundary: Option<crate::root::TaskRoot>,
     image: RefCell<alloc::vec::Vec<u8>>,
@@ -34,6 +35,7 @@ impl Control {
                 normal,
             }),
             owner: crate::schedule::current().tgid,
+            maps: None,
             image: RefCell::default(),
         }
     }
@@ -204,12 +206,17 @@ impl Transfer {
                 };
             }
         } else if pos == 0 || control.image.borrow().is_empty() || root.oom_file(self.id) {
-            match root.control_read(
-                self.id,
-                control.owner,
-                control.watch.as_ref().map(|w| &w.source),
-                control.boundary.as_ref(),
-            ) {
+            let snapshot = if let Some(maps) = &control.maps {
+                maps.read(root)
+            } else {
+                root.control_read(
+                    self.id,
+                    control.owner,
+                    control.watch.as_ref().map(|w| &w.source),
+                    control.boundary.as_ref(),
+                )
+            };
+            match snapshot {
                 Ok(data) => *control.image.borrow_mut() = data,
                 Err(e) => return Step::Ready(Err(e)),
             }

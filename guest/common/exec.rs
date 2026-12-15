@@ -38,6 +38,12 @@ pub struct Start {
 
 /// Only immutable archive bytes outlive the launch. The next exec can
 /// overwrite staging even if it fails before replacing the old image.
+pub struct ImagePage<'a> {
+    pub data: PageData<'a>,
+    // BSS outside the file's last page is anonymous.
+    pub file: Option<(bool, u64)>,
+}
+
 pub enum PageData<'a> {
     Archive(&'static [u8]),
     Staged(&'a [u8]),
@@ -139,7 +145,12 @@ impl Plan {
         Err(0xe017)
     }
 
-    fn install<A: GuestAbi>(&self, scratch: &[u8], page: &impl Fn(u64, Permissions, PageData<'_>)) {
+    fn install<A: GuestAbi>(
+        &self,
+        loader: bool,
+        scratch: &[u8],
+        page: &impl Fn(u64, Permissions, ImagePage<'_>),
+    ) {
         for s in &self.segments {
             let (start, end, file_pages) = s.file_range(self.length);
             let (file, anon) = s.protections::<A>();
@@ -153,14 +164,15 @@ impl Plan {
                     let base = (s.base - BASE) as usize;
                     PageData::Staged(&scratch[base + at..base + limit])
                 };
-                page(s.base + offset, p, data);
+                let file = (offset < file_pages).then_some((loader, start as u64 + offset));
+                page(s.base + offset, p, ImagePage { data, file });
             }
         }
     }
 }
 
 pub fn load<A: GuestAbi>(
-    page: impl Fn(u64, Permissions, PageData<'_>),
+    page: impl Fn(u64, Permissions, ImagePage<'_>),
     check: impl Fn(Inode) -> Result<u32, u32> + Copy,
 ) -> (
     Start,
@@ -232,7 +244,7 @@ impl Image<'_> {
     #[inline(never)]
     pub fn launch<A: GuestAbi>(
         self,
-        page: impl Fn(u64, Permissions, PageData<'_>),
+        page: impl Fn(u64, Permissions, ImagePage<'_>),
         check: impl Fn(Inode) -> Result<u32, u32> + Copy,
         descriptor: impl Fn(&[u8]) -> Result<usize, u32>,
         replace: Option<(fn(u64), [u8; 16])>,
@@ -322,9 +334,9 @@ impl Image<'_> {
             // SAFETY: immutable boot-time AT_RANDOM sample.
             unsafe { (0x11f080 as *const [u8; 16]).read() }
         };
-        app.install::<A>(scratch, &page);
+        app.install::<A>(false, scratch, &page);
         if let Some(loader) = ld {
-            loader.install::<A>(scratch, &page)
+            loader.install::<A>(true, scratch, &page)
         }
         // SAFETY: checked strings fit one page and the bounded argc, envp
         // and auxiliary vector end below the private 16-byte entropy sample.

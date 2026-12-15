@@ -102,8 +102,8 @@ impl Volume {
         } else {
             self.objects[object].links -= 1;
         }
-        self.forget(id);
-        self.detached.insert(id);
+        let name = self.forget(id);
+        self.detached.insert(id, name);
     }
 
     pub(super) fn receive(

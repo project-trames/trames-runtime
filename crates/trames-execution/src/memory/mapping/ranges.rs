@@ -36,6 +36,11 @@ impl<const N: usize> Ranges<N> {
         &self.areas[..self.len]
     }
 
+    /// Virtual mappings include reservations with no resident translations.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (Range<u64>, Permissions)> + '_ {
+        self.live().iter().map(|a| (a.start..a.end, a.rights))
+    }
+
     /// Sum disjoint mapping lengths, including inaccessible reservations.
     pub fn mapped_bytes(&self) -> u64 {
         self.live().iter().map(|a| a.end - a.start).sum()

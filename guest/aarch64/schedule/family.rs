@@ -142,6 +142,16 @@ pub(crate) fn view(pid: u32) -> Result<ProcessView, u32> {
     })
 }
 
+// Access checks must follow a surviving member if the leader has
+// exited. Never inspect credentials in a recycled leader slot.
+pub(crate) fn inspect_proc(pid: u32) -> Result<(), u32> {
+    if pid == current().tgid {
+        return Ok(());
+    }
+    let member = recipient(pid, 0).ok_or(3u32)?;
+    super::target(member.tid, process::inspect_proc)?
+}
+
 pub(crate) fn process_slot(pid: u32) -> Option<usize> {
     recipient(pid, 0).map(|key| key.slot)
 }

@@ -12,15 +12,20 @@ const RDONLY: u64 = 1;
 const NOSUID: u64 = 2;
 impl Files {
     pub(super) fn device(&self, id: usize) -> u64 {
-        if let Some(m) = self.root.mounted(id) {
+        self.root.device(id)
+    }
+}
+impl Root {
+    pub(crate) fn device(&self, id: usize) -> u64 {
+        if let Some(m) = self.mounted(id) {
             return m.tree.device;
         }
-        if self.root.writable(id) || self.root.writable_dir(id) {
+        if self.writable(id) || self.writable_dir(id) {
             VOLUME
-        } else if self.root.proc_numeric(id)
-            || self.root.proc_sys_path(id).is_some()
+        } else if self.proc_numeric(id)
+            || self.proc_sys_path(id).is_some()
             || matches!(
-                self.root.node(id).name,
+                self.node(id).name,
                 b"/proc"
                     | b"/proc/cmdline"
                     | b"/proc/filesystems"
@@ -30,6 +35,7 @@ impl Files {
                     | b"/proc/self"
                     | b"/proc/self/fd"
                     | b"/proc/self/exe"
+                    | b"/proc/self/maps"
                     | b"/proc/self/stat"
                     | b"/proc/self/status"
                     | b"/proc/self/comm"

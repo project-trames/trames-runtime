@@ -13,7 +13,7 @@ CASES = {'b': 'basic', 'e': 'errors', 's': 'size', 'm': 'mappings', 'x': 'exec',
          't': 'mount-slots', 'q': 'reclaim', 'u': 'launch', 'w': 'save', 'r': 'cold-name'}
 
 
-def native(args, k):
+def native(args, k, cases=CASES):
     with tempfile.TemporaryDirectory() as tmp:
         (Path(tmp) / 'tmp').mkdir()
         lib = args.root.resolve() / LIB
@@ -21,8 +21,8 @@ def native(args, k):
                    str(args.probe.resolve()), k]
         completed = subprocess.run(command, cwd=tmp, capture_output=True, timeout=8)
         if completed.returncode or completed.stdout or completed.stderr:
-            raise ValueError(f'native {CASES[k]}: {completed}')
-        print('native', CASES[k], flush=True)
+            raise ValueError(f'native {cases[k]}: {completed}')
+        print('native', cases[k], flush=True)
 
 
 def main():

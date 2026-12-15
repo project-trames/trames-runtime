@@ -10,7 +10,7 @@ use alloc::{boxed::Box, format, rc::Rc};
 use trames_kernel::files::oom::Adjustment;
 
 const FIXED: usize = PROC.len();
-const NAMES: [&[u8]; 10] = [
+const NAMES: [&[u8]; 11] = [
     b"",
     b"comm",
     b"stat",
@@ -21,6 +21,7 @@ const NAMES: [&[u8]; 10] = [
     b"oom_score",
     b"oom_score_adj",
     b"exe",
+    b"maps",
 ];
 const LIMIT: usize = 813;
 const _: () = assert!(NAMES.len() * LIMIT <= WIDTH - FIXED);
@@ -31,7 +32,7 @@ const PATH_BYTES: usize = {
         total += b"/proc/4294967295/".len() + NAMES[i].len();
         i += 1;
     }
-    assert!(total <= u8::MAX as usize);
+    assert!(total <= u16::MAX as usize);
     total
 };
 const COOKIE: usize = MAX + 2;
@@ -43,7 +44,7 @@ struct Row {
     image: Option<crate::files::ExecFiles>,
     oom: Adjustment,
     paths: [u8; PATH_BYTES],
-    offsets: [u8; NAMES.len() + 1],
+    offsets: [u16; NAMES.len() + 1],
     live: bool,
     pin: Rc<()>,
 }
@@ -63,7 +64,7 @@ impl Row {
                 paths[end..end + name.len()].copy_from_slice(name);
                 end += name.len();
             }
-            offsets[i + 1] = end as u8;
+            offsets[i + 1] = end as u16;
         }
         Self {
             pid,
@@ -168,10 +169,44 @@ impl Root {
             .find(|r| r.live && r.pid == pid)
             .and_then(|r| r.image.as_ref())
             .ok_or(2u32)?;
-        if pid != own {
-            crate::schedule::target(pid, crate::process::inspect_proc).map_err(|_| 2u32)??;
-        }
+        crate::schedule::family::inspect_proc(pid).map_err(|e| if e == 3 { 2 } else { e })?;
         Ok(image.0.image_path(self))
+    }
+
+    pub fn open_maps(&self, id: usize, writing: bool) -> Result<Option<crate::memory::Maps>, u32> {
+        let Some((pid, b"maps")) = self.proc_target(id, crate::schedule::current().tgid) else {
+            return Ok(None);
+        };
+        if writing {
+            return Err(13);
+        }
+        let (index, row) = self
+            .3
+            .processes
+            .0
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.live && r.pid == pid)
+            .ok_or(3u32)?;
+        let space = if pid == crate::schedule::current().tgid {
+            Some(crate::memory::owner_id())
+        } else {
+            let space = crate::schedule::family::view(pid)?.space;
+            if space.is_some() {
+                crate::schedule::family::inspect_proc(pid)?;
+            }
+            space
+        };
+        Ok(Some(crate::memory::Maps::open(
+            space,
+            index,
+            Rc::downgrade(&row.pin),
+        )))
+    }
+
+    pub(crate) fn maps_alive(&self, index: usize, pin: &alloc::rc::Weak<()>) -> bool {
+        let row = &self.3.processes.0[index];
+        row.live && core::ptr::eq(Rc::as_ptr(&row.pin), pin.as_ptr())
     }
 
     pub fn proc_reap(&mut self, pid: u32) {
@@ -289,7 +324,8 @@ impl Root {
     // description passed to another process keeps the original target.
     pub fn task_node(&self, id: usize, opener: Option<u32>) -> Node<'_> {
         let mut node = self.node(id);
-        if !node.name.ends_with(b"/exe")
+        if !node.name.ends_with(b"/maps")
+            && !node.name.ends_with(b"/exe")
             && !node.name.ends_with(b"/oom_score_adj")
             && !node.name.ends_with(b"/oom_score")
         {

@@ -3,13 +3,16 @@
 //! Writable-volume mappings own their clean frames through close, fork
 //! and discard. No translation holds a pointer into the eviction cache.
 use super::*;
-use crate::exec::PageData;
+use crate::exec::{ImagePage, PageData};
+
+mod maps;
 use crate::{
     files::Description,
     memory::{publish, USER, ZERO},
     root::Root,
     window,
 };
+pub(crate) use maps::{bind_image, Maps};
 use trames_execution::{
     memory::{
         mapping::{self, mdwe::Mdwe, AnonymousEdit, MappingAbi, Request},
@@ -30,8 +33,21 @@ enum Sharing {
     ReadOnly,
     Writable,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Origin {
+    Anonymous = 0,
+    Heap,
+    Program,
+    Interpreter,
+    File,
+}
+
 #[derive(Clone)]
 struct Page {
+    origin: Origin,
+    offset: u64,
+    write_only: bool,
     // A mapping keeps the originating open description, distinct from
     // the clean frame shared by different opens of the same inode.
     open: Option<Rc<Description>>,
@@ -46,6 +62,9 @@ struct Page {
     noexec: bool,
 }
 const EMPTY: Page = Page {
+    origin: Origin::Anonymous,
+    offset: 0,
+    write_only: false,
     open: None,
     file: None,
     private: None,
@@ -83,6 +102,8 @@ impl Touched {
 }
 
 pub(super) struct Map {
+    generation: u64,
+    image: Option<crate::files::ExecFiles>,
     mdwe: Mdwe,
     touched: Touched,
     files: usize,
@@ -163,6 +184,8 @@ impl Map {
     // Owner is detached. Drop live descriptions and file frames before
     // restoring the zero-filled representation of each used block.
     fn clear(&mut self, id: usize) {
+        self.generation = self.generation.wrapping_add(1);
+        self.image = None;
         for range in self.touched.ranges() {
             self.mapped[range.clone()].fill(false);
             let pages = &mut self.pages[range.clone()];
@@ -299,6 +322,7 @@ pub(super) fn fork(id: usize) {
         let child = &mut *metadata(id);
         assert_eq!(child.files, 0);
         child.clear(id);
+        child.image = src.image.clone();
         child.mdwe = src.mdwe.inherited();
         child.touched = src.touched;
         child.heap = src.heap;
@@ -322,18 +346,25 @@ pub(super) fn fork(id: usize) {
     }
 }
 
-pub fn install(va: u64, rights: Permissions, data: PageData<'_>) {
+pub fn install(va: u64, rights: Permissions, page: ImagePage<'_>) {
     assert!(low(va) && va.is_multiple_of(PAGE_SIZE));
     let i = index(va);
     with_map(|m| {
         assert!(!m.mapped[i]);
         m.mark(i);
-        let bytes = match data {
+        let (origin, offset) = match page.file {
+            Some((false, offset)) => (Origin::Program, offset),
+            Some((true, offset)) => (Origin::Interpreter, offset),
+            None => (Origin::Anonymous, 0),
+        };
+        let bytes = match page.data {
             PageData::Archive(bytes) => {
                 // The detached L3 is empty. First access uses the same
                 // EL1 fault path as a private archive mmap. An empty
                 // ELF tail denotes zero-filled BSS, never a SIGBUS page.
                 m.pages[i] = Page {
+                    origin,
+                    offset,
                     rights,
                     source: if bytes.is_empty() {
                         0
@@ -354,6 +385,8 @@ pub fn install(va: u64, rights: Permissions, data: PageData<'_>) {
             clean_code(frame);
         }
         m.pages[i] = Page {
+            origin,
+            offset,
             private: Some(private),
             rights,
             resident: true,
@@ -500,6 +533,7 @@ pub fn brk(addr: u64) -> Result<u64, u32> {
             m.set(
                 i,
                 Page {
+                    origin: Origin::Heap,
                     rights: Permissions::RW,
                     ..EMPTY
                 },
@@ -628,6 +662,17 @@ impl Mapping {
             let mut frames = self.frames.drain(..);
             for i in range {
                 let mut p = Page {
+                    origin: if anonymous {
+                        Origin::Anonymous
+                    } else {
+                        Origin::File
+                    },
+                    offset: if anonymous {
+                        0
+                    } else {
+                        a[5] + (i - first) as u64 * PAGE_SIZE
+                    },
+                    write_only: a[2] & 3 == 2,
                     rights,
                     sharing: if !req.shared {
                         Sharing::Private
@@ -642,7 +687,7 @@ impl Mapping {
                     ..EMPTY
                 };
                 if let Source::Archive(bytes, _) = self.source {
-                    let offset = a[5] as usize + (i - first) * PAGE_SIZE as usize;
+                    let offset = p.offset as usize;
                     let part = bytes.get(offset..).unwrap_or(&bytes[..0]);
                     p.source = part.as_ptr() as usize;
                     p.length = part.len().min(PAGE_SIZE as usize) as u16;
@@ -667,7 +712,7 @@ pub fn mapping(number: u32, a: [u64; 6]) -> Result<u64, u32> {
         return Ok(0);
     };
     if sparse::contains(addr) {
-        return sparse::edit(addr, len, edit, number == 233 && a[2] != 4);
+        return sparse::edit(addr, len, edit, a[2], number == 233 && a[2] != 4);
     }
     if !low(addr) || addr.checked_add(len).is_none_or(|end| end > BASE + SIZE) {
         return Err(if number == 233 { 12 } else { 22 });
@@ -697,6 +742,7 @@ pub fn mapping(number: u32, a: [u64; 6]) -> Result<u64, u32> {
                 let p = &mut m.pages[i];
                 let _old = match edit {
                     AnonymousEdit::Protect(rights) => {
+                        p.write_only = a[2] & 3 == 2;
                         p.rights = rights;
                         None
                     }

@@ -3,11 +3,7 @@
 //! identities. An open path pins its slot even if another name replaces it.
 use super::{Edit, Entry, Node, DIR, LINK};
 use crate::memory::FileFrame;
-use alloc::{
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-    vec::Vec,
-};
+use alloc::{collections::BTreeMap, rc::Rc, vec::Vec};
 use core::cell::Cell;
 use trames_kernel::files::{
     memfd,
@@ -135,7 +131,7 @@ pub struct Ram {
     root: usize,
     names: BTreeMap<usize, Name>,
     objects: BTreeMap<u64, Object>,
-    dead: BTreeSet<usize>,
+    dead: BTreeMap<usize, Vec<u8>>,
     next: u64,
     hint: usize,
     pub(super) readonly: bool,
@@ -363,10 +359,10 @@ impl Ram {
             }
             self.release_name(id);
         }
-        while let Some(id) = self.dead.iter().copied().find(|id| {
+        while let Some(id) = self.dead.keys().copied().find(|id| {
             Rc::strong_count(&self.names[id].pin) == 1
                 && (self.node(*id).kind() != DIR
-                    || !self.dead.iter().any(|child| self.parent(*child) == *id))
+                    || !self.dead.keys().any(|child| self.parent(*child) == *id))
         }) {
             self.dead.remove(&id);
             self.release_name(id);
@@ -406,14 +402,17 @@ impl Ram {
         self.object_mut(id).times.changed(now);
         part
     }
+    pub(super) fn detached_name(&self, id: usize) -> Option<&[u8]> {
+        self.dead.get(&self.key(id)).map(Vec::as_slice)
+    }
     fn detach(&mut self, id: usize) {
-        self.disconnect(id);
+        let name = self.disconnect(id);
         if self.node(id).kind() == DIR {
             self.object_mut(id).links = 0;
         } else {
             self.object_mut(id).links -= 1;
         }
-        self.dead.insert(id);
+        self.dead.insert(id, name);
     }
     fn vacant(&mut self, dir: usize, part: &[u8]) -> Result<usize, u32> {
         if self.node(dir).name.is_empty() {

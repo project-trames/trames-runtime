@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Cold VMA metadata. Ordinary unnamed private mappings need no extra entry.
 use super::*;
-use std::io::Write;
+use trames_execution::memory::maps::Record;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MappingFileInfo {
@@ -407,26 +407,6 @@ impl super::report::RegionLayout {
                         },
                         None => (0, 0, 0),
                     };
-                    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xfffff000);
-                    let minor = (dev & 0xff) | ((dev >> 12) & 0xffffff00);
-                    let line = text.len();
-                    write!(
-                    text,
-                    "{start:08x}-{end:08x} {}{}{}{} {offset:08x} {major:02x}:{minor:02x} {inode} ",
-                    if perm.read && !m.is_some_and(|m| m.write_only) {
-                        'r'
-                    } else {
-                        '-'
-                    },
-                    if perm.write { 'w' } else { '-' },
-                    if perm.execute { 'x' } else { '-' },
-                    if m.is_some_and(|m| m.shared) {
-                        's'
-                    } else {
-                        'p'
-                    }
-                )
-                    .unwrap();
                     let label: &[u8] = match m {
                         Some(Mapping {
                             origin: Origin::File(f),
@@ -454,21 +434,23 @@ impl super::report::RegionLayout {
                         _ if stack.is_some_and(|sp| start <= sp && sp < end) => b"[stack]",
                         _ => b"",
                     };
-                    if !label.is_empty() {
-                        text.resize(text.len().max(line + 73), b' ');
-                        for &byte in label {
-                            if byte == b'\n' {
-                                text.extend_from_slice(b"\\012");
-                            } else {
-                                text.push(byte);
-                            }
-                        }
-                        if let Some(name) = m.and_then(|m| m.name.as_ref()) {
-                            text.extend_from_slice(name);
-                            text.push(b']');
-                        }
+                    Record {
+                        start,
+                        end,
+                        rights: Permissions {
+                            read: perm.read && !m.is_some_and(|m| m.write_only),
+                            write: perm.write,
+                            execute: perm.execute,
+                        },
+                        shared: m.is_some_and(|m| m.shared),
+                        offset,
+                        device: dev,
+                        inode,
+                        label,
+                        anon_name: m.and_then(|m| m.name.as_deref()),
                     }
-                    text.push(b'\n');
+                    .append(&mut text)
+                    .unwrap();
                 }
                 visit(&mut text, start, end, perm, m);
             });

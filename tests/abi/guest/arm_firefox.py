@@ -5,6 +5,7 @@ import argparse
 import configparser
 import io
 from pathlib import Path
+import re
 import tarfile
 import tempfile
 
@@ -35,19 +36,31 @@ def main():
     env = {**ENV, 'HOME': '/tmp', 'MOZ_HEADLESS': '1'}
     archive = volume(args.root)
     print('archive', len(archive), flush=True)
-    argv = ['/' + APP + '/firefox-esr', '--version']
+    binary = '/' + APP + '/firefox-esr'
     config = configparser.ConfigParser(interpolation=None)
     config.read(args.root / APP / 'application.ini')
     expected = f"Mozilla Firefox {config['App']['Version']}esr\n".encode()
+    # This path needs pthread_getattr_np on the main thread, and hence
+    # actual proc maps. Verify the end of the usage text and a clean exit.
+    usage = re.compile(rb'\*\*\* You are running in headless mode\.\nUsage: '
+                       + re.escape(binary.encode()) + rb' \[ options .*--headless.*'
+                       rb'--dbus-service .*launcher .*for it\.\n', re.S)
     with tempfile.TemporaryDirectory() as temp:
         for image in args.images:
-            ram = bundle(image, archive, argv, b'', env)
+            ram = bundle(image, archive, [binary, '--version'], b'', env)
             # ESR probes prctl and readahead. Keep both visible in the
             # report and fail if a different unsupported call appears.
             report = run(args.runner, Path(temp) / 'firefox.ram', ram, expected,
                          0x4d350000, expected_missing=(167, 213))
             print(image, expected.decode().strip(), *report, flush=True)
             del ram
+            with tempfile.TemporaryDirectory(dir=temp) as store:
+                ram = bundle(image, archive, [binary, '--help'], b'', env)
+                report = run(args.runner, Path(temp) / 'firefox.ram', ram, usage,
+                             0x4d350000, (Path(store) / 'disk', str(128 << 20)),
+                             expected_missing=(167, 213))
+                print(image, 'help', *report, flush=True)
+                del ram
 
 
 if __name__ == '__main__':

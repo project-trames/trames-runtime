@@ -534,6 +534,7 @@ impl Files {
         let mut device = false;
         let mut random_device = None;
         let mut generated = false;
+        let mut maps = None;
         if !created {
             let node = self.root.task_node(id, None);
             device = node.kind() == NULL;
@@ -580,6 +581,7 @@ impl Files {
                 }
                 let setting = self.root.sysctl(id);
                 let writing = flags & (3 | O_TRUNC) != 0;
+                maps = self.root.open_maps(id, writing)?;
                 let event = self.root.uevent_file(id);
                 if writing && event == Some(false) {
                     return Err(13);
@@ -635,6 +637,14 @@ impl Files {
             (id, None)
         };
         let mut slot = self.node_slot(id, flags, end);
+        if let Some(maps) = maps {
+            Rc::get_mut(&mut slot.open)
+                .unwrap()
+                .control
+                .as_mut()
+                .unwrap()
+                .maps = Some(maps);
+        }
         if let Some(random) = random_device {
             Rc::get_mut(&mut slot.open).unwrap().endpoint =
                 Some(alloc::boxed::Box::new(Endpoint::Random(random)));
@@ -664,6 +674,7 @@ impl Files {
             file.open
         };
         let image = (open(program), loader.map(open));
+        memory::bind_image(image.clone());
         self.root.set_image(pid, Some(image));
     }
     fn change(&mut self, id: usize) -> ResultCode {

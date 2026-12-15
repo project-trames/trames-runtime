@@ -83,15 +83,8 @@ impl Info {
         let task = schedule::live(self.tid).map_err(|_| 2u32)?;
         let slot = files.table.member(task).get(&self.fd).ok_or(2u32)?;
         if let Object::Node(id) = slot.open.object {
-            if let Some(name) = files.root.ram(id).and_then(|r| r.memfd_target(id)) {
-                return Ok(name.to_vec());
-            }
             let id = files.root.pinned_path(id, slot.open._mount.as_ref());
-            let mut target = files.root.task_path(id, false).map(Cow::into_owned)?;
-            if files.root.ram(id).and_then(|r| r.tmp_label(id)).is_some() {
-                target.extend_from_slice(b" (deleted)");
-            }
-            return Ok(target);
+            return files.root.file_label(id).map(Cow::into_owned);
         }
         let stat = files.slot_stat(slot)?;
         let ino = u64::from_le_bytes(stat[8..16].try_into().unwrap());
@@ -193,12 +186,7 @@ impl Files {
             return Err(22);
         }
         if let Some(target) = self.root.exe_target(id, opener) {
-            let target = target?;
-            let mut path = self.root.task_path(target, false)?.into_owned();
-            if self.root.links(target)? == 0 {
-                path.extend_from_slice(b" (deleted)");
-            }
-            return copy_link(&path, a);
+            return copy_link(&self.root.file_label(target?)?, a);
         }
         copy_link(self.root.link_data(id), a)
     }

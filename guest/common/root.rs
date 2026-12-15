@@ -318,6 +318,31 @@ impl Root {
         }
         self.find(parent(self.node(dir).name))
     }
+    // The open dentry determines deletion, even when another hardlink
+    // is still reachable. Never look the old name up in the new directory.
+    pub(crate) fn file_label(&self, mut id: usize) -> Result<Cow<'_, [u8]>, u32> {
+        if let Some(label) = self.ram(id).and_then(|r| r.memfd_target(id)) {
+            return Ok(Cow::Borrowed(label));
+        }
+        let mut path = Vec::new();
+        while let Some(part) = self.detached_name(id) {
+            path.push(part);
+            id = self.parent_id(id)?;
+        }
+        let base = self.task_path(id, false)?;
+        if path.is_empty() && self.ram(id).and_then(|r| r.tmp_label(id)).is_none() {
+            return Ok(base);
+        }
+        let mut label = base.into_owned();
+        for part in path.into_iter().rev() {
+            if !label.ends_with(b"/") {
+                label.push(b'/');
+            }
+            label.extend_from_slice(part);
+        }
+        label.extend_from_slice(b" (deleted)");
+        Ok(Cow::Owned(label))
+    }
     pub fn directory_path(&self, mut dir: usize) -> Result<alloc::borrow::Cow<'_, [u8]>, u32> {
         if let Some(v) = &self.1 {
             if dir >= v.base {

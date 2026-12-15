@@ -163,7 +163,8 @@ def run(runner, path, ram, expected, code, store=None, control='--store', proces
         pid, cad, command = power
         if f'\nPOWER {pid} {cad} {command.hex()}\n' not in out:
             raise ValueError(f'unexpected power report {out}')
-    if ((status, output) != (code, expected) or not 0 < stack < 65536
+    matched = expected.fullmatch(output) if isinstance(expected, re.Pattern) else output == expected
+    if (status != code or not matched or not 0 < stack < 65536
             or missing != set(expected_missing)):
         raise ValueError(f'unexpected result {result}')
     if store is not None:

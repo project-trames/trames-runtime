@@ -15,7 +15,7 @@ pub enum Attribute {
     Remove,
 }
 use abi::*;
-use alloc::{boxed::Box, collections::BTreeSet, rc::Rc, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, rc::Rc, vec::Vec};
 use core::cell::RefCell;
 use trames_kernel::files::{
     permission::Inode,
@@ -108,7 +108,7 @@ pub(super) struct Volume {
     root: Cursor,
     root_links: Option<u32>,
     negative: Vec<(usize, Vec<u8>)>,
-    detached: BTreeSet<usize>,
+    detached: BTreeMap<usize, Rc<[u8]>>,
     free_objects: Vec<usize>,
     pins: Vec<Rc<()>>,
     blocks: Cache,
@@ -247,13 +247,13 @@ impl Volume {
     // SAFETY: EL1 owns the bitmap until the doorbell. Only unlinked
     // grants are retired. A detached cwd still needs its parent chain.
     fn retirement(&self) -> (usize, usize) {
-        let Some(&last) = self.detached.last() else {
+        let Some(&last) = self.detached.keys().next_back() else {
             return (self.leaves.len(), 0);
         };
         let count = last / 64 + 1;
         let words = unsafe { core::slice::from_raw_parts_mut(RETIRED as *mut u64, count) };
         words.fill(0);
-        for &id in &self.detached {
+        for &id in self.detached.keys() {
             // Keep one canonical token while an unvisited hardlink still
             // names this inode. The next lookup installs its own grant,
             // after which the tombstone can be recycled normally.
@@ -262,12 +262,11 @@ impl Volume {
                 words[id / 64] |= 1 << (id % 64);
             }
         }
-        // Only detached directories can have a detached parent.
-        for &id in &self.detached {
+        // Pinned mappings and descriptors can still print a removed
+        // dentry. Keep detached parent names until all such pins retire.
+        for &id in self.detached.keys() {
             let leaf = &self.leaves[id];
-            if self.objects[leaf.object].mode & 0o170000 != DIR
-                || words[id / 64] & (1 << (id % 64)) != 0
-            {
+            if words[id / 64] & (1 << (id % 64)) != 0 {
                 continue;
             }
             let mut parent = leaf.parent;
@@ -487,7 +486,7 @@ impl Root {
             root: Cursor::new(cold == 0),
             root_links: (cold == 0).then_some(2),
             negative: Vec::new(),
-            detached: BTreeSet::new(),
+            detached: BTreeMap::new(),
             free_objects: Vec::new(),
             blocks: Cache {
                 tags: [None; BLOCKS],
@@ -514,6 +513,15 @@ impl Root {
             return !self.mount_root(id) || self.node(id).kind() != DIR;
         }
         self.1.as_ref().is_some_and(|v| id >= v.base)
+    }
+    pub(super) fn detached_name(&self, id: usize) -> Option<&[u8]> {
+        if let Some(r) = self.ram(id) {
+            return r.detached_name(id);
+        }
+        let v = self.1.as_ref()?;
+        v.detached
+            .get(&self.grant_id(id).checked_sub(v.base)?)
+            .map(|s| s.as_ref())
     }
     pub fn length(&self, id: usize) -> usize {
         let id = self.grant_id(id);
