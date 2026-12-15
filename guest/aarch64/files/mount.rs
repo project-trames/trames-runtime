@@ -16,6 +16,18 @@ impl Files {
             .map_or_else(|| self.device(id), |m| m.serial)
     }
     pub(super) fn mount_call(&mut self, n: u32, a: [u64; 6]) -> ResultCode {
+        if self.change_namespace(n, a)? {
+            // A volume update is published only after provider sync and
+            // revalidation of live references in root.complete().
+            if self.root.pending() {
+                self.resume = Some(Resume::Mount);
+            } else {
+                self.mount_events.wake();
+            }
+        }
+        Ok(0)
+    }
+    fn change_namespace(&mut self, n: u32, a: [u64; 6]) -> Result<bool, u32> {
         if !process::sys_admin() {
             return Err(1);
         }
@@ -30,7 +42,7 @@ impl Files {
             } else {
                 self.root.detach_tree(target, flags & DETACH != 0)?;
             }
-            return Ok(0);
+            return Ok(true);
         }
         let options = normalize(a[3]);
         let flags = options.flags;
@@ -49,7 +61,7 @@ impl Files {
             }
             let target = self.lookup(CWD, a[1], true, false)?;
             self.root.propagation(target, flags & REC != 0, change)?;
-            return Ok(0);
+            return Ok(true);
         }
         if flags & !(ATTRS | BIND | REMOUNT | REC | MOVE) != 0 {
             return Err(95);
@@ -61,7 +73,7 @@ impl Files {
             }
             let src = self.lookup(CWD, a[0], true, false)?;
             self.root.move_tree(src, target)?;
-            return Ok(0);
+            return Ok(self.root.visible_mount(src));
         }
         if flags & REC != 0 && flags & BIND == 0 {
             return Err(22);
@@ -89,7 +101,7 @@ impl Files {
                 };
                 self.root
                     .update_volume(Some((flags & ATTRS) | MS_NOSUID | keep))?;
-                return Ok(0);
+                return Ok(true);
             }
             if flags & MS_RDONLY != 0 {
                 if let Some(m) = self
@@ -114,6 +126,7 @@ impl Files {
             self.root.mounted(id).ok_or(95u32)?;
             let copy = self.root.clone_tree(id, flags & REC != 0)?;
             self.root.move_tree(copy, target)?;
+            return Ok(self.root.visible_mount(copy));
         } else {
             if a[2] == 0 {
                 return Err(22);
@@ -132,6 +145,6 @@ impl Files {
             };
             self.root.attach_tree(target, tree, flags)?;
         }
-        Ok(0)
+        Ok(true)
     }
 }

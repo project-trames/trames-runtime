@@ -155,6 +155,7 @@ enum Resume {
     Transfer(usize),
     Buffer(usize, memory::FileFrame),
     Return(u64),
+    Mount,
     Sync,
 }
 
@@ -170,6 +171,7 @@ struct Files {
     keys: process::keys::Registry,
     handle_generation: u32,
     hub: inotify::Hub,
+    mount_events: Rc<event::Notify>,
     streams: [metadata::Local; 3],
     tty: Option<tty::Device>,
     controllers: alloc::collections::BTreeMap<u32, alloc::rc::Weak<pty::Pair>>,
@@ -209,6 +211,7 @@ pub fn mount(root: Root, terminal: Option<usize>, inputs: [usize; 2]) {
         keys: Default::default(),
         handle_generation: u32::from_le_bytes(memory::entropy::sample()[..4].try_into().unwrap()),
         hub: Default::default(),
+        mount_events: Default::default(),
         streams: Default::default(),
         tty: terminal.map(tty::Device::new),
         controllers: Default::default(),
@@ -420,6 +423,7 @@ impl Files {
         if self.root.control(id) {
             open.control = Some(alloc::boxed::Box::new(transfer::Control::new(
                 self.root.number(id),
+                self.root.mount_table(id).then(|| self.mount_events.epoch()),
             )))
         }
         let mounted_control = self.root.domain(id)
@@ -1057,6 +1061,10 @@ impl Files {
                     return self.complete_transfer(slot, Err(14));
                 }
             }
+            Resume::Mount => result.map(|_| {
+                self.mount_events.wake();
+                0
+            }),
             Resume::Sync => Ok(0),
             Resume::Return(value) => result.map(|_| value),
         })

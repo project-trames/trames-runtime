@@ -10,12 +10,14 @@ use trames_kernel::files::status::{fd_can_read, fd_can_write};
 pub(super) struct Control {
     pub(super) inode: u64,
     owner: u32,
+    pub(super) mount_seen: Option<core::cell::Cell<u64>>,
     image: RefCell<alloc::vec::Vec<u8>>,
 }
 impl Control {
-    pub(super) fn new(inode: u64) -> Self {
+    pub(super) fn new(inode: u64, mount_seen: Option<u64>) -> Self {
         Self {
             inode,
+            mount_seen: mount_seen.map(core::cell::Cell::new),
             owner: crate::schedule::current().tgid,
             image: RefCell::default(),
         }

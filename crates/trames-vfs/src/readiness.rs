@@ -47,11 +47,11 @@ impl ProcWatch {
     }
     pub fn peek(&self, interest: u16) -> (u16, [u64; 2]) {
         let generation = self.events.generation.load(Ordering::Relaxed);
-        let mask = if generation == self.observed.load(Ordering::Relaxed) {
-            interest & self.normal
-        } else {
-            (interest & (poll_mask::READ_NORMAL | 2)) | 8
-        };
+        let mask = poll_mask::proc_ready(
+            interest,
+            self.normal,
+            generation != self.observed.load(Ordering::Relaxed),
+        );
         (mask, [generation, 0])
     }
     pub fn acknowledge(&self, generation: u64) {

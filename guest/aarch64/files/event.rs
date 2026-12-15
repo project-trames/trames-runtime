@@ -130,6 +130,12 @@ pub(super) struct Sources {
     inbox: bool,
     earliest: Option<u64>,
 }
+impl Description {
+    pub(super) fn mount_seen(&self) -> Option<&Cell<u64>> {
+        self.control.as_ref()?.mount_seen.as_ref()
+    }
+}
+
 impl Sources {
     pub fn clear(&mut self, files: &Files, bit: TaskMask) {
         self.exhausted = false;
@@ -205,6 +211,16 @@ impl Sources {
                 self.tty = true;
                 (files.tty.as_ref().unwrap().events(mask), none)
             }
+            Object::Node(_) if open.mount_seen().is_some() => {
+                use trames_kernel::files::poll_mask;
+                self.track(&files.mount_events);
+                let epoch = files.mount_events.epoch();
+                let changed = open.mount_seen().unwrap().get() != epoch;
+                (
+                    poll_mask::proc_ready(mask, poll_mask::READ_NORMAL, changed),
+                    [epoch, 0],
+                )
+            }
             Object::Node(_) | Object::Info(_) => (mask & 0x145, none),
             Object::Pipe(end) => {
                 self.pipes
@@ -253,6 +269,18 @@ struct Interest {
     state: WatchState,
 }
 impl Interest {
+    // Parent epolls only peek. A failed copy must leave a pending change
+    // intact, including when the watched file was duplicated or inherited.
+    fn accept(&mut self, ready: u16, epoch: [u64; 2]) {
+        self.state.observe(ready, epoch);
+        if ready & 8 != 0 {
+            if let Some(open) = self.open.upgrade() {
+                if let Some(seen) = open.mount_seen() {
+                    seen.set(epoch[0]);
+                }
+            }
+        }
+    }
     fn sample(&self, files: &Files, sources: &mut Sources, eof: bool) -> Option<(u16, [u64; 2])> {
         if !self.state.armed {
             return None;
@@ -343,7 +371,10 @@ impl Epoll {
                 child.check(self, self.above() + 1)?
             }
         }
-        if matches!(open.object, Object::Node(_) | Object::Info(_)) && !files.is_tty(open) {
+        if matches!(open.object, Object::Node(_) | Object::Info(_))
+            && !files.is_tty(open)
+            && (open.mount_seen().is_none() || open.flags.path_only())
+        {
             return Err(1);
         }
         let mut items = self.items.borrow_mut();
@@ -364,7 +395,7 @@ impl Epoll {
         if op != 2 && events & epoll::EXCLUSIVE != 0 {
             return Err(95);
         }
-        let state = WatchState::new(events, data, false);
+        let state = WatchState::new(events, data, open.mount_seen().is_some());
         match (op, index) {
             (1, None) => {
                 if items.len() >= limit() as usize {
@@ -534,7 +565,7 @@ impl Wait {
                     failure = Some(e);
                     break;
                 }
-                item.state.observe(ready, epoch);
+                item.accept(ready, epoch);
                 count += 1;
                 if count == self.max {
                     ep.first.set(i + 1);
@@ -547,7 +578,7 @@ impl Wait {
                 failure = Some(e);
                 break;
             }
-            items[i].state.observe(ready, epoch);
+            items[i].accept(ready, epoch);
             count += 1;
             if count == self.max {
                 ep.first.set(i + 1);

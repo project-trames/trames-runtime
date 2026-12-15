@@ -18,7 +18,8 @@ def main():
     archive = userspace(args.root, (), (LD, 'libc.so.6'),
                         {'usr/bin/probe': args.probe.read_bytes(), 'sys/old': b'old'},
                         directories=('sys', 'mnt'))
-    names = ('views', 'device', 'bind', 'nested', 'stack', 'proc', 'errors', 'limits', 'fork', 'uts', 'report', 'aliases')
+    names = ('views', 'device', 'bind', 'nested', 'stack', 'proc', 'errors', 'limits', 'fork', 'uts', 'report', 'aliases',
+             'topology', 'modern')
     cases = [(name, ['probe', name], b'', b'', 0) for name in names]
     cases.append(('console', ['probe', 'console'], b'', b'boot', 0))
     with tempfile.TemporaryDirectory() as directory:

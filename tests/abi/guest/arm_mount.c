@@ -13,6 +13,58 @@
 #define cpu "/sys/devices/system/cpu"
 static word a[32],b[32],fs[15];
 static char buf[512];
+static int sample(int fd, short events){
+    struct duration zero={0};
+    struct pollfd p={fd,events,0};
+    long r=six(73,&p,1,&zero,0,8,0);
+    return r==(p.ready!=0)?p.ready:-1;
+}
+static int topology(void){
+    int fd=open("/proc/self/mountinfo",0),other=open("/proc/1/mounts",0);
+    int copy=call(23,fd,0,0),ep=call(20,0,0,0),parent=call(20,0,0,0);
+    struct event e={0x80000002,42},out={0},readable={1,24};
+    check(fd>=0 && other>=0 && copy>=0 && ep>=0 && parent>=0);
+    check(ctl(ep,1,open("/proc/self/stat",0),&e)==-1);
+    check(ctl(ep,1,open("/proc/self/mountinfo",pathonly),&e)<0);
+    check(!ctl(ep,1,fd,&e) && !ctl(parent,1,ep,&readable));
+    check(sample(copy,67)==65 && sample(other,2)==0);
+    check(sys("/absent")==-2 && !wait(parent,&out,1,0));
+    check(!sys("/sys") && wait(parent,&out,1,0)==1 && out.data==24);
+    check(wait(ep,1,1,0)==-14 && wait(parent,&out,1,0)==1);
+    check(wait(ep,&out,1,0)==1 && out.data==42 && out.mask==10);
+    check(sample(copy,2)==0 && sample(other,2)==10 && sample(other,2)==0);
+    check(!mount(0,"/sys",0,33,0) && wait(ep,&out,1,0)==1 && out.mask==10);
+    check(!mount("/sys","/mnt",0,8192,0) && sample(copy,0)==8);
+    check(!wait(ep,&out,1,0) && !unmount("/mnt",0));
+    check(sample(copy,67)==75 && !wait(parent,&out,1,0));
+    long child=call(220,17,0,0);
+    if(!child){
+        check(!later() && !sys("/sys"));
+        return 0;
+    }
+    check(child>0 && wait(ep,&out,1,500)==1 && out.mask==10 && reap(child));
+    check(!wait(ep,&out,1,0));
+    return 0;
+}
+static int modern(void){
+    int fd=open("/proc/self/mounts",0);
+    int c=call(430,"tmpfs",0,0);
+    check(fd>=0 && c>=0 && !six(431,c,6,0,0,0,0));
+    int t=call(432,c,0,0);
+    check(t>=0 && !call(34,t,"child",0755));
+    word attr[]={2,0,0,0};
+    check(!six(442,t,"",0x1000,attr,32,0) && sample(fd,2)==0);
+    c=call(430,"tmpfs",0,0);
+    check(c>=0 && !six(431,c,6,0,0,0,0));
+    int sub=call(432,c,0,0);
+    check(sub>=0 && !six(429,sub,"",t,"child",4,0) && sample(fd,2)==0);
+    check(!six(429,t,"",cwd,"/mnt",4,0) && sample(fd,2)==10);
+    check(!six(442,sub,"",0x1000,attr,32,0) && sample(fd,2)==10);
+    int pick=call(433,cwd,"/mnt",0);
+    check(pick>=0 && !six(431,pick,1,"size","16k",0,0));
+    check(!six(431,pick,7,0,0,0,0) && sample(fd,2)==10 && sample(fd,2)==0);
+    return 0;
+}
 static int views(void){
     long old=open("/sys",pathonly);
     check(old==3 && !sys("/proc/self/fd/3"));
@@ -233,6 +285,8 @@ static int disk(void){
 // would strand a writer or invalidate the child's live description.
 static int racing(int detach){
     int p[2];
+    int events=open("/proc/self/mountinfo",0);
+    check(events>=0);
     int fd=four(56,cwd,"/tmp/cached",0x42,0600);
     check(fd>=0 && !call(59,p,0,0));
     closefd(fd);
@@ -248,7 +302,7 @@ static int racing(int detach){
     long result=detach?unmount("/tmp",1):mount(0,"/tmp",0,33,0);
     check(result==-16 && call(64,p[1],"y",1)==1 && reap(child));
     check(!call(43,"/tmp",fs,0) && fs[10]==34);
-    check(!unmount("/tmp",1));
+    check(sample(events,2)==0 && !unmount("/tmp",1) && sample(events,2)==10);
     return 0;
 }
 
@@ -274,6 +328,8 @@ static int uts(void){
 int main(int argc,char **argv){
     check(argc==2);
     switch(argv[1][0]){
+        case 't':return topology();
+        case 'm':return modern();
         case 'r':return report();
         case 'a':return escaping();
         case 'g':return disk();

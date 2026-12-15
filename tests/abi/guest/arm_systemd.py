@@ -209,7 +209,7 @@ def check_observer(output, system_bus):
             re.findall(r': Job (\d+) ([^/\s]+)/\w+ finished, result=([\w-]+)', output)}
 
 
-def check_shutdown(output):
+def check_teardown(output):
     if ('Failed to sync filesystems' in output or 'Failed to wait for' in output
             or not re.search(r'umount\.target: Job \d+ umount\.target/start finished, result=done', output)):
         raise ValueError('incomplete shutdown transaction or failed sync')
@@ -219,6 +219,10 @@ def check_shutdown(output):
                     'Cannot finalize remaining file systems'):
         if failure in output:
             raise ValueError(failure)
+
+
+def check_shutdown(output):
+    check_teardown(output)
     ordered(output, (r'Powering off: unit observer\.service succeeded',
                      r'trames\.service: Job \d+ trames\.service/stop finished, result=done',
                      r'dbus\.service: Got notification message from PID \d+: STOPPING=1',
@@ -431,7 +435,7 @@ def check_service(output):
 
 
 def launch(runner, folder, ram, pid1=False, console=False, service=False, poweroff=False,
-           manager=False, observer_jobs=None, system_bus=False, shutdown=False):
+           manager=False, observer_jobs=None, system_bus=False, shutdown=False, console_check=None):
     path = folder / 'launch.ram'
     path.write_bytes(ram)
     # The tty runner streams the guest console to stdout and writes its
@@ -470,7 +474,9 @@ def launch(runner, folder, ram, pid1=False, console=False, service=False, powero
     if 'CHILD_FAULT ' in out:
         raise ValueError(out)
     if poweroff:
-        if manager and console:
+        if console and console_check is not None:
+            console_check(output)
+        elif manager and console:
             check_manager(output, observer_jobs is not None, shutdown)
             if shutdown:
                 check_shutdown(output)

@@ -854,6 +854,9 @@ impl Root {
         }
         Ok(())
     }
+    pub fn visible_mount(&self, id: usize) -> bool {
+        id == 0 || self.attached(id).is_ok()
+    }
     fn attached(&self, id: usize) -> Result<usize, u32> {
         let i = slot(id).ok_or(22u32)?;
         if !self.mount_root(id) || self.3.group(i).is_some() {

@@ -199,6 +199,10 @@ impl Root {
                 )
             })
     }
+    pub fn mount_table(&self, id: usize) -> bool {
+        self.proc_target(id, 0)
+            .is_some_and(|(_, leaf)| matches!(leaf, b"mounts" | b"mountinfo"))
+    }
     pub(super) fn proc_target(&self, id: usize, owner: u32) -> Option<(u32, &[u8])> {
         if self.proc_numeric(id) {
             let (i, k) = parts(id);

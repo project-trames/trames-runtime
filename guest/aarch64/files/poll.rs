@@ -270,6 +270,15 @@ impl Poll {
         } else {
             self.publish(ready)
         };
+        if result.is_ok() && ready != 0 {
+            for item in self.items.iter().filter(|item| item.ready & 8 != 0) {
+                if let Ok(slot) = files.slot(item.fd as u32) {
+                    if let Some(seen) = slot.open.mount_seen() {
+                        seen.set(files.mount_events.epoch());
+                    }
+                }
+            }
+        }
         Progress::Ready(self.mask.finish(result))
     }
 
