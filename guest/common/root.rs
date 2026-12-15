@@ -16,6 +16,7 @@ const USTAR_PATH: usize = 155 + 1 + 100;
 pub const NULL: u32 = 0o020000;
 pub const DIR: u32 = 0o040000;
 pub const FILE: u32 = 0o100000;
+pub const FIFO: u32 = 0o010000;
 pub const SOCK: u32 = 0o140000;
 pub const LINK: u32 = 0o120000;
 
@@ -124,6 +125,7 @@ impl Root {
                 b'0' | 0 => FILE,
                 b'2' => LINK,
                 b'5' => DIR,
+                b'6' => FIFO,
                 _ => return None,
             };
             let leaf = field(&h[..100]);

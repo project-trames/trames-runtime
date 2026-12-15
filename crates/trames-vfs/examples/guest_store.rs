@@ -153,13 +153,14 @@ impl Store {
             return Err(Errno(22));
         }
         let mut object = handle;
-        let mut path_only = matches!(op, SOCKET | SYMLINK);
+        let mut path_only = matches!(op, SOCKET | MAKE_FIFO | SYMLINK);
         let mut inode = None;
         let fd = match op {
-            SOCKET | MKDIR | SYMLINK => {
+            SOCKET | MAKE_FIFO | MKDIR | SYMLINK => {
                 let flags = match op {
-                    SOCKET => {
-                        self.fs.mknod_at(dir, name, 0o140000 | mode, 0)?;
+                    SOCKET | MAKE_FIFO => {
+                        let kind = if op == SOCKET { 0o140000 } else { 0o010000 };
+                        self.fs.mknod_at(dir, name, kind | mode, 0)?;
                         PATH_ONLY
                     }
                     MKDIR => {
@@ -320,7 +321,7 @@ impl Store {
                         }
                         bytes
                     }
-                    0o140000 if size == 0 => Vec::new(),
+                    0o140000 | 0o010000 if size == 0 => Vec::new(),
                     _ => return Err(Errno(22)),
                 };
                 if reply.len() + RECORD + name.len() + data.len() >= SIZE {
@@ -346,7 +347,7 @@ impl Store {
                         parent,
                         object,
                         directory: kind == 0o040000,
-                        path_only: matches!(kind, 0o120000 | 0o140000),
+                        path_only: matches!(kind, 0o120000 | 0o140000 | 0o010000),
                         inode: Some(ino),
                         name: Some(name),
                         fd,
@@ -455,7 +456,7 @@ impl Store {
         let ids = &mut self.fs.credentials;
         let saved = (ids.fsuid, ids.fsgid, ids.caps.effective);
         match op {
-            CREATE | MKDIR | SOCKET | SYMLINK if lo != u32::MAX && hi != u32::MAX => {
+            CREATE | MKDIR | SOCKET | MAKE_FIFO | SYMLINK if lo != u32::MAX && hi != u32::MAX => {
                 ids.fsuid = lo;
                 ids.fsgid = hi;
             }
@@ -586,7 +587,7 @@ impl Store {
             return Err(Errno(22));
         }
         let bytes = &packet[HEADER..HEADER + length as usize];
-        if matches!(op, CREATE | SOCKET | MKDIR | SYMLINK | HARDLINK) {
+        if matches!(op, CREATE | SOCKET | MAKE_FIFO | MKDIR | SYMLINK | HARDLINK) {
             let fresh = id == self.files.len() && handle == id as u64;
             let reuse = self
                 .files
@@ -1263,6 +1264,22 @@ mod tests {
         send(&mut s, CREATE, GENERATION, 0o600, b"b", |h| h[8] = 1).unwrap();
         assert_eq!(send(&mut s, CHMOD, 0, 0o777, b"", |_| {}), Err(Errno(9)));
         assert_eq!(send(&mut s, CHOWN, 0, owner, b"", |_| {}), Err(Errno(9)));
+    }
+    #[test]
+    fn fifo_is_only_a_metadata_grant_across_reopen() {
+        let temp = Temp::new();
+        let mut ram = vec![0; CONTENT + SIZE * BLOCKS];
+        let mut s = Store::open(&temp.0, 16, &mut ram).unwrap();
+        assert_eq!(send(&mut s, MAKE_FIFO, 0, 0o640, b"queue", |_| {}), Ok(0));
+        assert!(s.files[0].path_only);
+        assert_eq!(send(&mut s, WRITE, 0, 0, b"x", |_| {}), Err(Errno(9)));
+        drop(s);
+        let mut s = Store::open(&temp.0, 16, &mut ram).unwrap();
+        list(&mut s, None);
+        assert_eq!(s.files.len(), 1);
+        assert!(s.files[0].path_only);
+        assert_eq!(send(&mut s, WRITE, 0, 0, b"x", |_| {}), Err(Errno(9)));
+        assert_eq!(send(&mut s, REMOVE, 0, 0, b"", |_| {}), Ok(0));
     }
     #[test]
     fn nodes_survive_reopen_and_stale_handles_cannot_edit_replacements() {

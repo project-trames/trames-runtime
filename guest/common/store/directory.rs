@@ -159,7 +159,7 @@ impl Volume {
             let target = match mode & !0o7777 {
                 DIR if size == 0 && token == slot as u64 && links >= 2 => &[][..],
                 FILE if size <= LIMIT => &[],
-                SOCK if size == 0 => &[],
+                SOCK | FIFO if size == 0 => &[],
                 LINK if size > 0 && size < 4096 => {
                     let target = data.get(..size as usize).ok_or(5u32)?;
                     if target.contains(&0) {

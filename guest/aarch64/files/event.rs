@@ -198,12 +198,18 @@ impl Sources {
         eof: bool,
     ) -> (u16, [u64; 2]) {
         let none = [0; 2];
+        if let Some(end) = open.pipe_end() {
+            self.pipes
+                .entry(Rc::as_ptr(&end.pipe))
+                .or_insert_with(|| end.pipe.clone());
+            return (end.events(mask), end.epochs());
+        }
         match &open.object {
             Object::Stream(0) if eof => (16, none),
             Object::Stream(0) => (mask & 0x41, none),
             Object::Stream(_) => (mask & 0x104, none),
-            Object::Node(_) if open.pty.is_some() => {
-                let end = open.pty.as_ref().unwrap();
+            Object::Node(_) if open.pty().is_some() => {
+                let end = open.pty().unwrap();
                 self.track(&end.pair.notify);
                 end.events(mask)
             }
@@ -223,12 +229,7 @@ impl Sources {
                 )
             }
             Object::Node(_) | Object::Info(_) => (mask & 0x145, none),
-            Object::Pipe(end) => {
-                self.pipes
-                    .entry(Rc::as_ptr(&end.pipe))
-                    .or_insert_with(|| end.pipe.clone());
-                (end.events(mask), end.epochs())
-            }
+            Object::Pipe(_) => unreachable!(),
             Object::Socket(s) => {
                 self.track(&s.notify);
                 if let Some(peer) = s.peer_notify() {
@@ -373,6 +374,7 @@ impl Epoll {
             }
         }
         if matches!(open.object, Object::Node(_) | Object::Info(_))
+            && open.fifo().is_none()
             && !files.is_tty(open)
             && (open.proc_watch().is_none() || open.flags.path_only())
         {

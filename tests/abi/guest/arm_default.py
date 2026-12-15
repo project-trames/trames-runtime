@@ -17,7 +17,7 @@ TREES = ('usr/bin', 'usr/sbin', 'usr/lib/systemd', 'usr/lib/aarch64-linux-gnu',
 # These failures are visible in the degraded boot. Reject new failed jobs,
 # but do not require any existing failure to persist.
 KNOWN_FAILURES = {
-    'ldconfig.service', 'systemd-initctl.socket',
+    'ldconfig.service',
     'systemd-logind.service', 'systemd-random-seed.service',
 }
 LINKS = {
@@ -50,7 +50,7 @@ StandardError=null
 
 
 REQUIRED = ('sysinit.target', 'basic.target', 'multi-user.target', 'graphical.target',
-            'run-lock.mount', 'tmp.mount', 'dbus.service')
+            'run-lock.mount', 'tmp.mount', 'dbus.service', 'systemd-initctl.socket')
 TMPFILES = ('systemd-tmpfiles-setup-dev-early.service', 'systemd-tmpfiles-setup-dev.service',
             'systemd-tmpfiles-setup.service')
 
@@ -62,7 +62,7 @@ def configuration(private_run):
     config = dict(CONFIG)
     units = REQUIRED + TMPFILES + JOURNAL + (('run-private.service',) if private_run else ())
     config['etc/accept'] = b''.join(b'systemctl is-active --quiet ' + unit.encode() + b'\n'
-                                    for unit in units) + b'echo active >/tmp/accepted\n'
+                                    for unit in units) + b'test -p /run/initctl\necho active >/tmp/accepted\n'
     if not private_run:
         return config
     # Diagnostic control only. The normal boot retains the vendor propagation
@@ -137,6 +137,8 @@ def check_default(output, private_run=False):
             raise ValueError(failure)
     failed = set(re.findall(r'Job \d+ (\S+)/start finished, result=(?!done\b)', output))
     print('failed start jobs', sorted(failed), flush=True)
+    ordered(output, (r'systemd-initctl\.socket: Changed dead -> listening',
+                     r'Job \d+ systemd-initctl\.socket/start finished, result=done'))
     if '243/CREDENTIALS' in output:
         raise ValueError('credential preparation failed')
     if private_run:

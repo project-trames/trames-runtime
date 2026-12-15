@@ -194,7 +194,8 @@ impl Files {
                     0 | FILE => FILE,
                     SOCK => SOCK,
                     DIR => return Err(1),
-                    0o010000 | 0o020000 | 0o060000 => return Err(95),
+                    FIFO => FIFO,
+                    0o020000 | 0o060000 => return Err(95),
                     _ => return Err(22),
                 }
             };

@@ -44,7 +44,7 @@ impl Files {
         })
     }
     pub(super) fn is_tty(&self, open: &Description) -> bool {
-        open.pty.is_some() || matches!(open.object,Object::Node(id) if self.terminal(id))
+        open.pty().is_some() || matches!(open.object,Object::Node(id) if self.terminal(id))
     }
 }
 

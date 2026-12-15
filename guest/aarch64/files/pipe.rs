@@ -20,6 +20,7 @@ pub(super) struct Pipe {
     readers: TaskMask,
     writers: TaskMask,
     poll: TaskMask,
+    opening: TaskMask,
 }
 impl Pipe {
     pub fn subscribe(&mut self, bit: TaskMask) {
@@ -36,6 +37,7 @@ impl Pipe {
 pub(super) struct End {
     pub pipe: Rc<RefCell<Pipe>>,
     reader: bool,
+    writer: bool,
     epoch: u64,
     inode: u64,
 }
@@ -46,6 +48,7 @@ impl End {
             Object::Pipe(Self {
                 pipe,
                 reader: admission.read,
+                writer: admission.write,
                 epoch: admission.initial_write_epoch,
                 inode,
             }),
@@ -59,7 +62,7 @@ impl End {
         self.pipe
             .borrow()
             .data
-            .poll(self.reader, !self.reader, self.epoch, requested)
+            .poll(self.reader, self.writer, self.epoch, requested)
     }
     pub fn ioctl(&self, cmd: u32, at: u64) -> ResultCode {
         match cmd {
@@ -86,17 +89,22 @@ impl Drop for End {
         // Only the final reference to this open description closes an
         // endpoint. A blocked syscall holds its own reference.
         let mut pipe = self.pipe.borrow_mut();
-        pipe.data.close(self.reader, !self.reader);
-        pipe.wake(!self.reader);
+        pipe.data.close(self.reader, self.writer);
+        if self.reader {
+            pipe.wake(false);
+        }
+        if self.writer {
+            pipe.wake(true);
+        }
     }
 }
 
 impl Description {
-    fn end(&self) -> &End {
-        let Object::Pipe(end) = &self.object else {
-            unreachable!()
-        };
-        end
+    pub(super) fn pipe_end(&self) -> Option<&End> {
+        match &self.object {
+            Object::Pipe(end) => Some(end),
+            _ => self.fifo(),
+        }
     }
 }
 
@@ -110,7 +118,7 @@ pub(super) fn control(open: &Description, cmd: u32, arg: u32) -> ResultCode {
             Ok(0)
         }
         1031 | 1032 => {
-            let mut pipe = open.end().pipe.borrow_mut();
+            let mut pipe = open.pipe_end().unwrap().pipe.borrow_mut();
             if cmd == 1031 {
                 if arg > i32::MAX as u32 {
                     return Err(22);
@@ -127,7 +135,101 @@ pub(super) fn control(open: &Description, cmd: u32, arg: u32) -> ResultCode {
     }
 }
 
+// Names and open files keep their filesystem identity. The byte queue
+// lives only while a reader, writer or opening syscall holds a reference.
+pub(super) type Fifos = alloc::collections::BTreeMap<(u64, u64), alloc::rc::Weak<RefCell<Pipe>>>;
+
+pub(super) enum Opened {
+    Fd(u32),
+    Wait(Opening),
+}
+pub(super) struct Opening {
+    pending: Option<(Reservation<1>, Slot)>,
+    epoch: u64,
+}
+impl Opening {
+    pub(super) fn progress(&mut self, files: &mut Files, bit: TaskMask) -> wait::Progress {
+        let (_, slot) = self.pending.as_ref().unwrap();
+        let end = slot.open.fifo().unwrap();
+        let mut pipe = end.pipe.borrow_mut();
+        pipe.opening &= !bit;
+        let ready = pipe.data.open_ready(end.reader, self.epoch);
+        if !ready && !process::interruptible() {
+            pipe.opening |= bit;
+            return wait::Progress::Wait;
+        }
+        drop(pipe);
+        let (ticket, mut slot) = self.pending.take().unwrap();
+        if !ready {
+            files.table.cancel(ticket);
+            return wait::Progress::Ready(Err(4));
+        }
+        let [n] = ticket.numbers();
+        files.hub.open(&files.root, &mut slot);
+        files.table.publish(ticket, [slot]);
+        wait::Progress::Ready(Ok(n.into()))
+    }
+}
+
 impl Files {
+    pub(super) fn open_fifo(&mut self, id: usize, flags: u32) -> Result<Opened, u32> {
+        if flags & O_DIRECT != 0 {
+            return Err(22);
+        }
+        let key = (self.device(id), self.root.number(id));
+        // Poll registrations can outlive the last open file. In that
+        // case a fresh group must not inherit its capacity or epochs.
+        let active = self.fifos.get(&key).and_then(|p| p.upgrade()).filter(|p| {
+            let state = p.borrow();
+            state.data.readers != 0 || state.data.writers != 0
+        });
+        let pipe = if let Some(pipe) = active {
+            pipe
+        } else {
+            self.fifos.retain(|_, p| p.strong_count() != 0);
+            let mut p = Pipe::default();
+            p.data.provision().map_err(|e| e.0)?;
+            let p = Rc::new(RefCell::new(p));
+            self.fifos.insert(key, Rc::downgrade(&p));
+            p
+        };
+        let ticket = self.table.reserve::<1>(process::nofile())?;
+        let admission = {
+            let mut p = pipe.borrow_mut();
+            let a = match p.data.open(flags, true) {
+                Ok(a) => a,
+                Err(e) => {
+                    self.table.cancel(ticket);
+                    return Err(e.0);
+                }
+            };
+            // Wake after incrementing epochs. A short-lived peer still
+            // completes an opener even if it closes before rescheduling.
+            schedule::wake_files(p.opening | p.poll);
+            a
+        };
+        let mut slot = self.node_slot(id, flags, None);
+        let open = Rc::get_mut(&mut slot.open).unwrap();
+        open._writer = None;
+        open.endpoint = Some(alloc::boxed::Box::new(Endpoint::Fifo(End {
+            pipe,
+            reader: admission.read,
+            writer: admission.write,
+            epoch: admission.initial_write_epoch,
+            inode: key.1,
+        })));
+        if let Some(epoch) = admission.waiting {
+            return Ok(Opened::Wait(Opening {
+                pending: Some((ticket, slot)),
+                epoch,
+            }));
+        }
+        let [n] = ticket.numbers();
+        self.hub.open(&self.root, &mut slot);
+        self.table.publish(ticket, [slot]);
+        Ok(Opened::Fd(n))
+    }
+
     pub(super) fn pipe(&mut self, at: u64, flags: u32) -> ResultCode {
         if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
             return Err(22);
@@ -166,50 +268,54 @@ impl Io {
         let Source::User(buffers) = &self.source else {
             return None;
         };
-        let end = self.open.end();
+        let end = self.open.pipe_end().unwrap();
         let count = {
             let pipe = end.pipe.borrow();
-            if end.reader {
+            if self.read {
                 pipe.data.buffered()
             } else {
                 pipe.data.write_count(buffers.remaining).ok()?
             }
         };
-        buffers.pending(root, count, end.reader)
+        buffers.pending(root, count, self.read)
     }
     pub(super) fn pipe_progress(&mut self, root: &Root, bit: TaskMask) -> Option<ResultCode> {
-        let end = self.open.end();
+        let end = self.open.pipe_end().unwrap();
         let mut pipe = end.pipe.borrow_mut();
         let data = &mut pipe.data;
         let before = data.buffered();
-        let result = match &mut self.source {
+        let mut result = match &mut self.source {
             Source::File(send) => send.progress(root, |bytes| {
                 data.write(bytes).map(|n| n as u64).map_err(|e| e.0)
             }),
-            Source::User(buffers) => transfer(data, buffers, !end.reader, &mut self.done),
+            Source::User(buffers) => transfer(data, buffers, !self.read, &mut self.done),
         };
         if before != data.buffered() {
-            pipe.wake(!end.reader)
+            pipe.wake(!self.read)
         }
-        let waiting = if end.reader {
+        let waiting = if self.read {
             &mut pipe.readers
         } else {
             &mut pipe.writers
         };
         *waiting &= !bit;
         if result == Err(11) && self.open.flags.get() & O_NONBLOCK == 0 {
-            if process::interruptible() {
-                return Some(if self.done > 0 {
-                    Ok(self.done as u64)
-                } else {
-                    Err(4)
-                });
+            if !process::interruptible() {
+                *waiting |= bit;
+                return None;
             }
-            *waiting |= bit;
-            return None;
+            result = Err(4);
         }
+        drop(pipe);
         if result == Err(32) {
             process::broken_pipe()
+        }
+        if self.open.fifo().is_some() && (self.done != 0 || matches!(result, Ok(n) if n>0)) {
+            if self.read {
+                self.open.accessed()
+            } else {
+                self.open.modified()
+            }
         }
         Some(if self.done != 0 {
             Ok(self.done as u64)

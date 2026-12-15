@@ -153,7 +153,10 @@ impl Files {
         })
     }
 
-    pub(super) fn open_handle(&mut self, [fd, at, flags, ..]: [u64; 6]) -> ResultCode {
+    pub(super) fn open_handle(
+        &mut self,
+        [fd, at, flags, ..]: [u64; 6],
+    ) -> Result<pipe::Opened, u32> {
         let mut header = [0; 8];
         memory::read(at, &mut header)?;
         let header = u64::from_le_bytes(header);

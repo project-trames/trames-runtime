@@ -3,7 +3,7 @@
 //! description and its offset live until the final reference is dropped.
 use super::{
     memory, process,
-    root::{Node, Root, DIR, FILE, LINK, NULL, SOCK},
+    root::{Node, Root, DIR, FIFO, FILE, LINK, NULL, SOCK},
     time::file_now,
 };
 use alloc::rc::Rc;
@@ -89,6 +89,26 @@ enum Object {
     Stream(u32),
     Node(usize),
 }
+// Keep ordinary descriptions within the existing allocator size class.
+// Only device nodes own this extension, never both endpoint types.
+enum Endpoint {
+    Terminal(pty::End),
+    Fifo(pipe::End),
+}
+impl Description {
+    fn pty(&self) -> Option<&pty::End> {
+        match self.endpoint.as_deref() {
+            Some(Endpoint::Terminal(end)) => Some(end),
+            _ => None,
+        }
+    }
+    fn fifo(&self) -> Option<&pipe::End> {
+        match self.endpoint.as_deref() {
+            Some(Endpoint::Fifo(end)) => Some(end),
+            _ => None,
+        }
+    }
+}
 pub(crate) struct Description {
     locks: locks::Lease,
     _charge: sysctl::Charge,
@@ -101,7 +121,7 @@ pub(crate) struct Description {
     _writer: Option<Rc<()>>,
     _mount: Option<Rc<()>>,
     control: Option<alloc::boxed::Box<transfer::Control>>,
-    pty: Option<pty::End>,
+    endpoint: Option<alloc::boxed::Box<Endpoint>>,
 }
 impl Drop for Description {
     fn drop(&mut self) {
@@ -130,7 +150,7 @@ impl Slot {
                 _writer: None,
                 _mount: None,
                 control: None,
-                pty: None,
+                endpoint: None,
             }),
             flag: (flags & O_CLOEXEC != 0).into(),
         }
@@ -175,6 +195,7 @@ struct Files {
     // Allocate the operation slots once, off the per-vCPU kernel stack.
     waiting: alloc::boxed::Box<[Option<wait::Call>]>,
     next_pipe: u64,
+    fifos: pipe::Fifos,
     unix: unix::Namespace,
     fs: context::Contexts,
     resume: Option<Resume>,
@@ -214,6 +235,7 @@ pub fn mount(root: Root, terminal: Option<usize>, inputs: [usize; 2]) {
         controllers: Default::default(),
         waiting: (0..crate::schedule::TASKS).map(|_| None).collect(),
         next_pipe: 1,
+        fifos: Default::default(),
         unix: Default::default(),
         fs: context::Contexts::new(),
         resume: None,
@@ -360,7 +382,7 @@ impl Files {
         if mode & 1 != 0 && node.kind() == FILE && self.root.noexec(id) {
             return Err(13);
         }
-        if mode & 2 != 0 && node.kind() != NULL && self.root.read_only(id) {
+        if mode & 2 != 0 && !matches!(node.kind(), NULL | FIFO) && self.root.read_only(id) {
             return Err(30);
         }
         if mode & 2 != 0 {
@@ -374,7 +396,7 @@ impl Files {
             check(node.inode(), mode)?;
         }
         if mode & 2 != 0
-            && !matches!(node.kind(), NULL | LINK)
+            && !matches!(node.kind(), NULL | LINK | FIFO)
             && !self.root.writable(id)
             && !self.root.domain(id)
             && self.root.oom_target(id, 0).is_none()
@@ -419,10 +441,10 @@ impl Files {
         } else if flags & 3 != 0 && flags & O_PATH == 0 {
             open._writer = self.root.volume_writer(id);
         }
-        open.pty = end;
+        open.endpoint = end.map(|p| alloc::boxed::Box::new(Endpoint::Terminal(p)));
         slot
     }
-    fn open(&mut self, fd: u32, args: [u64; 6]) -> ResultCode {
+    fn open(&mut self, fd: u32, args: [u64; 6]) -> Result<pipe::Opened, u32> {
         let how = OpenHow::legacy(args[2] as u32, args[3] as u32).map_err(|_| 22u32)?;
         let flags = how.flags();
         sysctl::admit(1)?;
@@ -460,7 +482,7 @@ impl Files {
                         flags
                     };
                     self.table.insert(n, Slot::new(Object::Info(info), flags));
-                    return Ok(n.into());
+                    return Ok(pipe::Opened::Fd(n));
                 }
                 Leaf::Node(dir) if flags & open::TMPFILE_BIT != 0 => {
                     (self.create_tmpfile(dir, how)?, true)
@@ -469,7 +491,13 @@ impl Files {
             };
         self.open_node(n, id, flags, created)
     }
-    fn open_node(&mut self, n: u32, id: usize, flags: u32, created: bool) -> ResultCode {
+    fn open_node(
+        &mut self,
+        n: u32,
+        id: usize,
+        flags: u32,
+        created: bool,
+    ) -> Result<pipe::Opened, u32> {
         // A persistent create reserves an index. Its node is not
         // readable until the pending grant completes.
         let mut device = false;
@@ -500,6 +528,19 @@ impl Files {
                     && crate::schedule::family::ids().1 != 1
                 {
                     return Err(6);
+                }
+                if node.kind() == FIFO {
+                    let mode = match flags & 3 {
+                        0 => 4,
+                        1 => 2,
+                        2 => 6,
+                        _ => return Err(22),
+                    };
+                    process::access(node.inode(), mode)?;
+                    if flags & O_NOATIME != 0 && !process::permission::owner(node.inode()) {
+                        return Err(1);
+                    }
+                    return self.open_fifo(id, (flags | O_LARGEFILE) & !(O_CREAT | 0x80 | O_TRUNC));
                 }
                 let setting = self.root.sysctl(id);
                 let writing = flags & (3 | O_TRUNC) != 0;
@@ -566,7 +607,7 @@ impl Files {
             }
             self.table.insert(n, slot);
         }
-        Ok(n.into())
+        Ok(pipe::Opened::Fd(n))
     }
     // Program and interpreter have independent opens. Keep each alive
     // through fork until the last process replaces or exits the image.
@@ -627,9 +668,7 @@ impl Files {
                 }
                 pipe::control(&slot.open, cmd, arg)
             }
-            1031 | 1032 if matches!(slot.open.object, Object::Pipe(_)) => {
-                pipe::control(&slot.open, cmd, arg)
-            }
+            1031 | 1032 if slot.open.pipe_end().is_some() => pipe::control(&slot.open, cmd, arg),
             1031 | 1032 => Err(9),
             1033 | 1034 => self.seals(fd, (cmd == 1033).then_some(arg)),
             _ => Err(38),
@@ -729,17 +768,20 @@ impl Files {
                     return Err(9);
                 }
                 let open = self.slot(fd)?.open.clone();
-                if let Some(end) = &open.pty {
+                if let Some(end) = open.pty() {
                     return end.ioctl(self, a[1] as u32, a[2]);
                 }
                 self.tty.as_mut().unwrap().ioctl(a[1] as u32, a[2])
             }
-            29 => match &self.slot(fd)?.open.object {
-                Object::Watch(w) => w.ioctl(a[1] as u32, a[2]),
-                Object::Socket(s) => s.ioctl(a[1] as u32, a[2]),
-                Object::Pipe(end) => end.ioctl(a[1] as u32, a[2]),
-                _ => Err(25),
-            },
+            29 => {
+                let open = &self.slot(fd)?.open;
+                let cmd = a[1] as u32;
+                match &open.object {
+                    Object::Watch(w) => w.ioctl(cmd, a[2]),
+                    Object::Socket(s) => s.ioctl(cmd, a[2]),
+                    _ => open.pipe_end().ok_or(25u32)?.ioctl(cmd, a[2]),
+                }
+            }
             47 => self.allocate(a),
             45 | 46 => {
                 let id = if n == 45 {
@@ -762,7 +804,7 @@ impl Files {
                 if a[1] > i64::MAX as u64 {
                     return Err(22);
                 }
-                if matches!(self.root.node(id).kind(), NULL | SOCK) {
+                if matches!(self.root.node(id).kind(), NULL | FIFO | SOCK) {
                     return Err(22);
                 }
                 self.resize(id, a[1], false)?;
@@ -791,7 +833,7 @@ impl Files {
                     return Err(9);
                 }
                 let id = self.base(fd).map_err(|_| 22u32)?;
-                if self.root.node(id).kind() == NULL {
+                if matches!(self.root.node(id).kind(), NULL | FIFO) {
                     return Err(22);
                 }
                 self.root.flush(id, n == 83)?;
@@ -800,8 +842,6 @@ impl Files {
             49 => self.change(self.lookup(CWD, a[0], true, false)?),
             50 if fd == CWD => Err(9),
             50 => self.change(self.base(fd)?),
-            56 => self.open(fd, a),
-            265 => self.open_handle(a),
             59 => self.pipe(a[0], a[1] as u32),
             57 => self.close(fd),
             436 => self.close_range(fd, a[1] as u32, a[2] as u32),
@@ -815,7 +855,7 @@ impl Files {
                 if desc.flags.path_only() {
                     return Err(9);
                 }
-                if matches!(desc.object, Object::Stream(_) | Object::Pipe(_)) {
+                if matches!(desc.object, Object::Stream(_)) || desc.pipe_end().is_some() {
                     return Err(29);
                 }
                 if (a[2] as i64) < 0 || a[3] as u32 > 5 {
@@ -846,7 +886,7 @@ impl Files {
                     Object::Stream(_) => Err(29),
                     Object::Node(id) => {
                         let node = self.root.node(id);
-                        if self.is_tty(ofd) || self.console(ofd) {
+                        if ofd.fifo().is_some() || self.is_tty(ofd) || self.console(ofd) {
                             return Err(29);
                         }
                         if node.kind() == NULL {
@@ -967,7 +1007,7 @@ impl Files {
             64 | 66 | 68 => self
                 .table
                 .get(&fd)
-                .is_some_and(|s| matches!(s.open.object, Object::Node(_))),
+                .is_some_and(|s| s.open.fifo().is_none() && matches!(s.open.object, Object::Node(_))),
             285 | 71 if n == 285 || self.regular_target(fd) => {
                 // A tmpfs-to-tmpfs copy has no interaction with the store.
                 let args = trames_kernel::files::io::CopyArgs::decode(n, a);
@@ -1128,7 +1168,18 @@ impl Files {
                 Err(e) => Outcome::Ready(Err(e)),
             };
         }
-        let result = if n == 88 {
+        let result = if matches!(n, 56 | 265) {
+            let opened = if n == 56 {
+                self.open(args[0] as u32, args)
+            } else {
+                self.open_handle(args)
+            };
+            match opened {
+                Ok(pipe::Opened::Fd(n)) => Ok(n.into()),
+                Ok(pipe::Opened::Wait(pending)) => return self.drive(wait::Call::Fifo(pending)),
+                Err(e) => Err(e),
+            }
+        } else if n == 88 {
             let Some(result) = self.utimens(args).transpose() else {
                 return Outcome::Wait;
             };
@@ -1234,8 +1285,8 @@ pub(crate) fn ioctl_buffer(fd: u32, cmd: u32) -> Option<(usize, bool)> {
     match &open.object {
         Object::Watch(w) => w.ioctl_buffer(cmd),
         Object::Socket(_) if matches!(cmd, 0x5411 | 0x541b) => Some((4, true)),
-        Object::Pipe(_) if cmd == 0x541b => Some((4, true)),
-        _ if open.pty.is_some() => open.pty.as_ref()?.ioctl_buffer(cmd),
+        _ if cmd == 0x541b && open.pipe_end().is_some() => Some((4, true)),
+        _ if open.pty().is_some() => open.pty()?.ioctl_buffer(cmd),
         _ if files.is_tty(open) => files.tty.as_ref()?.ioctl_buffer(cmd),
         _ => None,
     }
@@ -1251,7 +1302,9 @@ pub(crate) fn prepare_vectors(fd: u32) -> bool {
     let owner = FILES.0.borrow();
     let files = owner.as_ref().unwrap();
     files.slot(fd).is_ok_and(|slot| {
-        matches!(slot.open.object, Object::Node(_) | Object::Info(_)) && !files.is_tty(&slot.open)
+        matches!(slot.open.object, Object::Node(_) | Object::Info(_))
+            && slot.open.fifo().is_none()
+            && !files.is_tty(&slot.open)
     })
 }
 pub use wait::{resume, Resumed};

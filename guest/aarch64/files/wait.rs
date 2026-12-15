@@ -120,6 +120,7 @@ impl Files {
         let console = self.console(open) && !tty;
         let stream = n != 71 && (console || matches!(open.object, Object::Stream(_)));
         if !tty
+            && open.fifo().is_none()
             && !stream
             && !matches!(
                 open.object,
@@ -294,9 +295,9 @@ impl Files {
                 }
             })),
             Call::Io(io) if matches!(io.open.object, Object::Stream(_)) => io.stream(&self.root),
-            Call::Io(io) if io.open.pty.is_some() => {
+            Call::Io(io) if io.open.pty().is_some() => {
                 let open = io.open.clone();
-                open.pty.as_ref().unwrap().progress(io, &self.root, bit)
+                open.pty().unwrap().progress(io, &self.root, bit)
             }
             Call::Io(io) if self.is_tty(&io.open) => {
                 self.tty.as_mut().unwrap().progress(io, &self.root, bit)
@@ -320,6 +321,7 @@ impl Files {
                 }
                 io.pipe_progress(&self.root, bit).into()
             }
+            Call::Fifo(pending) => pending.progress(self, bit),
             Call::Poll(poll) => poll.progress(self, bit),
         };
         if self.root.query_needed() {
@@ -332,7 +334,7 @@ impl Files {
             // A socket timeout suppresses SA_RESTART, including when a
             // signal was already pending on initial entry.
             if result == Err(4)
-                && (matches!(&call, Call::Io(_) | Call::Lock(_))
+                && (matches!(&call, Call::Io(_) | Call::Lock(_) | Call::Fifo(_))
                     || matches!(&call, Call::Unix(r) if r.restartable()))
                 && process::restart()
             {
@@ -509,6 +511,7 @@ impl Files {
 }
 
 pub(super) enum Call {
+    Fifo(pipe::Opening),
     Lock(locks::Request),
     Exec(Box<launch::Pending>),
     Map(memory::Mapping),

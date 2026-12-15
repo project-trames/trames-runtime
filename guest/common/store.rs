@@ -4,7 +4,7 @@
 //! block into a fixed-size cache shared by all names of each inode.
 #[path = "store_abi.rs"]
 mod abi;
-use super::{Node, Root, DIR, FILE, LINK, SOCK};
+use super::{Node, Root, DIR, FIFO, FILE, LINK, SOCK};
 pub(super) use abi::PREFIX;
 pub use abi::SIZE as BLOCK_SIZE;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -345,7 +345,7 @@ impl Volume {
         if id == DIRECTORY_HANDLE {
             return Some(id as u64);
         }
-        if matches!(op, CREATE | SOCKET | MKDIR | SYMLINK | HARDLINK) {
+        if matches!(op, CREATE | SOCKET | MAKE_FIFO | MKDIR | SYMLINK | HARDLINK) {
             return match self.leaves.get(id) {
                 Some(old) => old.token.checked_add(GENERATION),
                 None => Some(id as u64),
@@ -624,6 +624,7 @@ impl Root {
         let op = match kind {
             FILE => CREATE,
             SOCK => SOCKET,
+            FIFO => MAKE_FIFO,
             DIR => MKDIR,
             _ => return Err(95),
         };
@@ -869,7 +870,7 @@ impl Root {
                 capacity(data);
             }
             ROOT_STAT if (2..=u32::MAX as usize).contains(&n) => v.root_links = Some(n as u32),
-            CREATE | SOCKET | MKDIR | SYMLINK | HARDLINK if n == id => {
+            CREATE | SOCKET | MAKE_FIFO | MKDIR | SYMLINK | HARDLINK if n == id => {
                 let (parent, perm) = v.destination(arg);
                 let (name, extra) = entry(op, bytes)?;
                 let token = v.token(op, id)?;
@@ -890,6 +891,7 @@ impl Root {
                     let kind = match op {
                         CREATE => FILE,
                         SOCKET => SOCK,
+                        MAKE_FIFO => FIFO,
                         MKDIR => DIR,
                         _ => LINK,
                     };

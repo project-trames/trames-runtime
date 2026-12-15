@@ -128,7 +128,7 @@ impl Info {
             },
             word(8)
         );
-        if let Some(index) = open.pty.as_ref().and_then(pty::End::tty_index) {
+        if let Some(index) = open.pty().and_then(pty::End::tty_index) {
             writeln!(text, "tty-index:\t{index}").unwrap();
         }
         match &open.object {

@@ -219,7 +219,7 @@ impl Files {
             return Err(9);
         }
         let id = match open.object {
-            Object::Pipe(_) => return Err(29),
+            _ if open.pipe_end().is_some() => return Err(29),
             Object::Node(id) if self.root.node(id).kind() == FILE && self.root.writable(id) => id,
             _ => return Err(19),
         };
