@@ -205,6 +205,192 @@ static int service(void){
     check(!um("/probe-a",0) && !um("/probe-b",0));
     return 0;
 }
+#define newns 0x20000
+#define spawn(flags) six(220,(flags)|17,0,0,0,0,0)
+static int isolated(void){
+    check(!tmp("a") && !mk("a/x") && !mk("a/x/lower"));
+    long d=fd("a/x");
+    check(d>=0 && !call(49,"a",0,0));
+    long child=spawn(newns);
+    if(!child){
+        check(!mk("data") && !tmp("x") && !mk("x/upper") && !exists("x/lower"));
+        long old=call(56,d,"lower",0);
+        check(old>=0);
+        closefd(old);
+        long other=spawn(0);
+        if(!other){
+            check(exists("x/upper") && !mk("x/inside"));
+            return 0;
+        }
+        check(reap(other) && exists("x/inside"));
+        return 0;
+    }
+    check(reap(child) && exists("data") && exists("x/lower") && !exists("x/upper"));
+    closefd(d);
+    return 0;
+}
+static int credentials(void){
+    check(!tmp("a") && !tmp("b") && !mk("a/x") && !mk("b/y"));
+    check(!change("a",shared) && !change("b",shared));
+    long child=spawn(newns);
+    if(!child){
+        check(!change("a",slave|rec) && !tmp("a/x") && !mk("a/x/key"));
+        check(!change("a/x",bind|32|1) && !mount("a/x","b/y",0,8192));
+        check(!exists("a/x/key") && exists("b/y/key"));
+        return 0;
+    }
+    check(reap(child) && !exists("a/x/key") && exists("b/y/key"));
+    check(mk("b/y/no")==-30 && !um("b/y",0) && !exists("b/y/key"));
+    return 0;
+}
+static int split3(void){
+    word a[11]={newns,0,0,0,17};
+    check(spawn(newns|512)==-22);
+    a[0]|=512;
+    check(call(435,a,88,0)==-22);
+    a[0]=newns;
+    check(!tmp("a") && !mk("a/x"));
+    long child=call(435,a,88,0);
+    if(!child){
+        check(!um("a",0) && !exists("a/x"));
+        return 0;
+    }
+    check(reap(child) && exists("a/x"));
+    check(!call(146,65534,65534,65534));
+    check(spawn(newns)==-1 && call(435,a,88,0)==-1);
+    return 0;
+}
+static int disposal(void){
+    check(!tmp("a") && !mk("a/x"));
+    for(int i=0;i<40;i++){
+        long child=spawn(newns);
+        if(!child){
+            check(!tmp("a/x") && !mk("a/x/gone"));
+            return 0;
+        }
+        check(reap(child) && !exists("a/x/gone"));
+    }
+    // Force reservation failure before child publication or parent_tid store.
+    for(int i=0;i<16;i++)check(!tmp("d"));
+    int tid=-1;
+    for(int i=0;i<40;i++)check(six(220,newns|0x100011,0,&tid,0,0,0)==-28 && tid==-1);
+    long child=spawn(0);
+    if(!child)return 0;
+    check(reap(child) && !um("d",0));
+    child=spawn(newns);
+    if(!child)return 0;
+    check(reap(child));
+    return 0;
+}
+static int rootspace(void){
+    check(!change("/",shared|rec));
+    long child=spawn(newns);
+    if(!child){
+        check(!tmp("a") && !mk("a/shared"));
+        check(!change("/",private|rec) && !tmp("b") && !mk("b/private"));
+        return 0;
+    }
+    check(reap(child) && exists("a/shared") && !exists("b/private"));
+    return 0;
+}
+static int terminals(void){
+    check(!six(40,"devpts","a","devpts",0,"newinstance,ptmxmode=0666",0));
+    long master=call(56,cwd,"a/ptmx",258);
+    int lock=0;
+    check(master>=0 && !call(29,master,0x40045431,&lock));
+    long child=spawn(newns);
+    if(!child){
+        check(exists("a/0") && !alias("a","b"));
+        long slavefd=call(56,cwd,"b/0",258);
+        check(slavefd>=0 && !call(52,slavefd,0620,0));
+        closefd(slavefd);
+        return 0;
+    }
+    check(reap(child) && exists("a/0") && !exists("b/0"));
+    closefd(master);
+    check(!exists("a/0"));
+    return 0;
+}
+#define split(flags) call(97,flags,0,0)
+static int unshare(void){
+    check(!split(0) && !split(0x10900) && split(1)==-22);
+    check(!tmp("a") && !mk("a/x") && !mk("a/x/under"));
+    long child=spawn(0);
+    if(!child){
+        check(!split(newns|512|1024) && !tmp("a/x") && !mk("a/x/over"));
+        check(!exists("a/x/under"));
+        check(!call(146,65534,65534,65534) && split(newns)==-1);
+        return 0;
+    }
+    check(reap(child) && exists("a/x/under") && !exists("a/x/over"));
+    return 0;
+}
+static char thread_stack[16384] __attribute__((aligned(16)));
+static int joined;
+static long held;
+extern long thread(word,void *,word,word,int *);
+asm(".global thread\nthread:\n mov x8,#220\n svc 0\n cbnz x0,1f\n b peer\n1: ret\n");
+__attribute__((used,noreturn)) static void peer(void){
+    if(split(0x10000)!=-22 || split(newns|1024) || call(57,held,0,0) ||
+        call(49,"a",0,0) || tmp("x") || mk("x/hidden") || mk("visible") ||
+        call(166,0077,0,0)!=0022)call(94,212,0,0);
+    call(93,0,0,0);
+    __builtin_unreachable();
+}
+static int task(void){
+    call(166,0022,0,0);
+    check(!tmp("a") && !mk("a/x"));
+    held=fd("a");
+    joined=1;
+    check(held>=0 && thread(0x210f00,thread_stack+sizeof thread_stack,0,0,&joined)>0);
+    for(int i=0;i<150 && __atomic_load_n(&joined,__ATOMIC_ACQUIRE);i++)later();
+    check(!joined && exists("a/visible") && !exists("a/x/hidden"));
+    check(call(166,0022,0,0)==0022);
+    closefd(held);
+    return 0;
+}
+static int changed(int d){
+    struct duration zero={0};
+    struct pollfd p={d,2,0};
+    return six(73,&p,1,&zero,0,8,0)==1 && (p.ready&2);
+}
+static int events(void){
+    check(!tmp("a") && !mk("a/x") && !change("a",shared));
+    int d=fd("/proc/self/mountinfo");
+    check(d>=0 && !changed(d));
+    long child=spawn(newns);
+    if(!child){
+        check(!tmp("b") && !changed(d) && !tmp("a/x") && !mk("a/x/propagated"));
+        return 0;
+    }
+    check(reap(child) && changed(d) && !changed(d) && exists("a/x/propagated"));
+    return 0;
+}
+extern char *strstr(const char *,const char *);
+static int includes(int d,const char *key){
+    static char data[16384];
+    long n=call(63,d,data,sizeof(data)-1);
+    if(n<0)return -1;
+    data[n]=0;
+    return !!strstr(data,key);
+}
+static int snapshot(void){
+    int old=fd("/proc/self/mountinfo");
+    check(old>=0 && !split(newns) && !tmp("a"));
+    int now=fd("/proc/self/mountinfo");
+    check(includes(old," /a ")==0 && includes(now," /a ")==1);
+    closefd(old);
+    closefd(now);
+    long child=spawn(newns);
+    if(!child){
+        check(!tmp("b"));
+        int d=fd("/proc/1/mountinfo");
+        check(d>=0 && includes(d," /b ")==0);
+        return 0;
+    }
+    check(reap(child));
+    return 0;
+}
 int main(int argc,char **argv){
     if(argc!=2)return 253;
     switch(argv[1][0]){
@@ -225,6 +411,16 @@ int main(int argc,char **argv){
         case 'l':return retain();
         case 'h':return reparent();
         case 'o':return detached();
+        case 'U':return unshare();
+        case 'T':return task();
+        case 'E':return events();
+        case 'S':return snapshot();
+        case 'x':return isolated();
+        case 'y':return credentials();
+        case 'z':return split3();
+        case 'w':return disposal();
+        case 'j':return rootspace();
+        case 'k':return terminals();
         case 'P':return service();
         case 'g':return root();
         case 'f':return capacity();

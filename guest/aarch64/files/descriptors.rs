@@ -42,6 +42,15 @@ impl Tables {
         }
         Ok(())
     }
+    pub(super) fn shared(&self, task: usize) -> bool {
+        self.members[self.active] != 1 << task
+    }
+    pub(super) fn detach(&mut self, task: usize) {
+        let id = self.copy();
+        self.leave(task);
+        self.join(task, id);
+        self.active = id;
+    }
     fn copy(&mut self) -> usize {
         // Fork has a free task slot. Unsharing is needed only if two
         // slots name one table. Both guarantee a free table index.
@@ -110,14 +119,11 @@ impl Files {
             return Err(22);
         }
         let task = slot();
-        if flags & UNSHARE != 0 && self.table.members[self.table.active] != 1 << task {
+        if flags & UNSHARE != 0 && self.table.shared(task) {
             // The child table copies descriptor flags, shares descriptions
             // and excludes unpublished reservations. No wait in between.
             self.table.check_copy()?;
-            let id = self.table.copy();
-            self.table.leave(task);
-            self.table.join(task, id);
-            self.table.active = id;
+            self.table.detach(task);
         }
         if flags & CLOEXEC != 0 {
             self.table.mark_exec(first, last)?;
@@ -144,6 +150,7 @@ pub fn inherit(task: usize, tid: u32, group: usize) {
     files
         .root
         .group_birth(group, task, tid, crate::schedule::current().tgid);
+    files.fs.share(task);
     files.table.inherit(task, true);
 }
 pub fn leave(task: usize) {
@@ -155,4 +162,5 @@ pub fn leave(task: usize) {
         files.locks.leave(table as u32);
     }
     files.table.leave(task);
+    files.leave_context(task);
 }

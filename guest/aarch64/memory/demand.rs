@@ -308,6 +308,15 @@ impl Probe {
                 self.input(a, 16)?;
                 self.output(b, 16)?;
             }
+            102 => self.output(b, 32)?,
+            103 => {
+                if b != 0 {
+                    self.input(b, 32)?;
+                }
+                if c != 0 {
+                    self.output(c, 32)?;
+                }
+            }
             113 | 114 => self.output(b, 16)?,
             115 => {
                 self.input(c, 16)?;
@@ -399,6 +408,7 @@ impl Probe {
             }
             163 => self.output(b, 16)?,
             164 => self.input(b, 16)?,
+            167 if a as u32 == 2 => self.output(b, 4)?,
             167 if a as u32 == 15 => {
                 self.bounded_string(b, trames_kernel::task::name::LEN as u64 - 1)?
             }

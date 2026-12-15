@@ -133,6 +133,31 @@ fn deliver(f: &mut Family, key: Key, sig: u32, info: Info) -> Result<(), u32> {
     Ok(())
 }
 
+pub(super) fn parent_died(f: &mut Family, pid: u32, sig: u32, sender: u32) {
+    if let Some(key) = recipient(pid, sig) {
+        let info = Info {
+            sender,
+            uid: process::ids()[0],
+            ..Default::default()
+        };
+        let _ = deliver(f, key, sig, info);
+    }
+}
+
+pub(crate) fn timer_signal(bank: usize, sig: u32) {
+    if let Some(key) = recipient(pid(bank), sig) {
+        let _ = deliver(
+            &mut FAMILY.0.borrow_mut(),
+            key,
+            sig,
+            Info {
+                code: 128,
+                ..Default::default()
+            },
+        );
+    }
+}
+
 pub fn shutdown_init() {
     if let Some(key) = recipient(1, 15) {
         let _ = deliver(

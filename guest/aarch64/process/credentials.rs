@@ -83,7 +83,12 @@ pub fn credential(number: u32, args: [u64; 6]) -> Result<u64, u32> {
                 t.ids.get_or_insert_with(Default::default).caps.clone()
             })
         })
-        .map(|result| result.value)
+        .map(|result| {
+            if result.sensitive {
+                task.parent_signal = 0;
+            }
+            result.value
+        })
     })
 }
 
@@ -123,6 +128,14 @@ impl ExecIdentity {
         [c.uid, c.euid, c.gid, c.egid]
     }
     pub(super) fn commit(self, task: &mut State, readable: bool) {
+        let identity = |c: &Identity<Initial>| [c.euid, c.egid, c.fsuid, c.fsgid];
+        if task
+            .ids
+            .as_ref()
+            .is_some_and(|old| identity(old) != identity(&self.ids))
+        {
+            task.parent_signal = 0;
+        }
         task.ids = Some(self.ids);
         task.dump = Dump(Some(Rc::new(Cell::new(readable && self.dumpable))));
     }

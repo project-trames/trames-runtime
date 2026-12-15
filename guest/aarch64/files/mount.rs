@@ -22,7 +22,7 @@ impl Files {
             if self.root.pending() {
                 self.resume = Some(Resume::Mount);
             } else {
-                self.mount_events.wake();
+                self.root.mount_events().wake();
             }
         }
         Ok(0)

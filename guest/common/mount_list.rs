@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! One Guest mount namespace. Build a snapshot on the first read, using
+//! Current Guest mount namespace. Build a snapshot on the first read, using
 //! the same device and attachment numbers as statx and fdinfo.
 use super::*;
 use alloc::format;
@@ -126,7 +126,7 @@ impl Root {
             kind: b"trames",
             flags: MS_NOSUID,
             readonly: true,
-            state: &self.3.archive,
+            state: &self.3.views[&self.3.current].archive,
         }
         .emit(&mut out, info);
         if let Some(volume) = &self.1 {
@@ -161,7 +161,7 @@ impl Root {
         // pins it. None of those edges are visible to the namespace.
         for (i, item) in self.3.slots.iter().enumerate() {
             let Some(m) = item else { continue };
-            if i == SHMEM || self.3.group(i).is_some() {
+            if i == SHMEM || !self.3.local(i) {
                 continue;
             }
             let covered = m.covered.ok_or(2u32)?;

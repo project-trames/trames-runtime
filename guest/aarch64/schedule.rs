@@ -320,6 +320,7 @@ fn retire(task: Key, status: u64) {
         family::cancel_wait();
         family::pidfd::retire(task);
         if let Some((code, fatal)) = family::leave(task, status) {
+            super::interval::release();
             if memory::bank() != 0 {
                 let pid = current().tgid;
                 super::files::pty::retire(pid);
@@ -664,6 +665,7 @@ fn clear_vectors(_image: *mut Vectors) {
 #[no_mangle]
 extern "C" fn switch_task(action: Action, frame: &mut Frame, _image: *mut Vectors) {
     assert!(!smp::pin().disabled());
+    super::interval::suspend();
     if action == Action::Exec {
         clear_vectors(_image);
         return;
@@ -910,6 +912,7 @@ fn select(
             && run.file_waiters == 0
             && !(super::exec::enabled() && super::files::listening())
             && run.alarms.iter().all(Option::is_none)
+            && !(super::exec::enabled() && super::interval::real_pending())
             && !q
                 .state
                 .iter()

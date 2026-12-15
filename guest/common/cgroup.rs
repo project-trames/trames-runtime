@@ -530,7 +530,12 @@ impl Root {
         }
         Ok(())
     }
-    pub fn control_read(&mut self, id: usize, owner: u32) -> Result<Vec<u8>, u32> {
+    pub fn control_read(
+        &mut self,
+        id: usize,
+        owner: u32,
+        source: Option<&alloc::rc::Rc<crate::files::MountEvents>>,
+    ) -> Result<Vec<u8>, u32> {
         if self.domain(id) {
             return self.3.domains.read(id);
         }
@@ -541,7 +546,7 @@ impl Root {
         // An inherited /proc/self/cgroup fd still refers to the opener.
         let (pid, leaf) = self.proc_target(id, owner).ok_or(3u32)?;
         if matches!(leaf, b"mounts" | b"mountinfo") {
-            return self.mount_list(leaf == b"mountinfo");
+            return self.read_mount_table(leaf == b"mountinfo", source.ok_or(3u32)?);
         }
         if matches!(leaf, b"oom_score_adj" | b"oom_score") {
             return self.oom_read(pid, leaf);

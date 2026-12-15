@@ -20,7 +20,7 @@ use trames_kernel::{
 };
 
 #[derive(Default)]
-pub(super) struct Notify {
+pub(crate) struct Notify {
     bits: Cell<TaskMask>,
     generation: Cell<u64>,
 }

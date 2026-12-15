@@ -171,7 +171,11 @@ impl Transfer {
             }
             self.sysctl_reply.get_or_insert_with(|| setting.read(keys));
         } else if pos == 0 || control.image.borrow().is_empty() || root.oom_file(self.id) {
-            match root.control_read(self.id, control.owner) {
+            match root.control_read(
+                self.id,
+                control.owner,
+                control.watch.as_ref().map(|w| &w.source),
+            ) {
                 Ok(data) => *control.image.borrow_mut() = data,
                 Err(e) => return Step::Ready(Err(e)),
             }

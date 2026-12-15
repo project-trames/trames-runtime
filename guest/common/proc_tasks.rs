@@ -282,9 +282,9 @@ impl Root {
         };
         Ok(format!("{points}\n").into_bytes())
     }
-    pub fn mount_table(&self, id: usize) -> bool {
+    pub fn mount_table_pid(&self, id: usize) -> Option<u32> {
         self.proc_target(id, 0)
-            .is_some_and(|(_, leaf)| matches!(leaf, b"mounts" | b"mountinfo"))
+            .and_then(|(pid, leaf)| matches!(leaf, b"mounts" | b"mountinfo").then_some(pid))
     }
     pub(super) fn proc_target(&self, id: usize, owner: u32) -> Option<(u32, &[u8])> {
         if self.proc_numeric(id) {

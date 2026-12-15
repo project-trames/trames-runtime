@@ -5,6 +5,7 @@ use super::*;
 pub(super) type State = propagation::State<u64>;
 
 struct Publication {
+    space: u64,
     target: usize,
     root: usize,
     guard: Option<Rc<()>>,
@@ -24,7 +25,13 @@ impl Mounts {
             .iter()
             .flatten()
             .filter_map(|m| m.state.shared)
+            .chain(self.views.values().filter_map(|v| v.archive.shared))
             .collect();
+        for view in self.views.values_mut() {
+            if view.archive.master.is_some() {
+                view.archive = core::mem::take(&mut view.archive).resolved(|g| alive.contains(g));
+            }
+        }
         for m in self.slots.iter_mut().flatten() {
             if m.state.master.is_some() {
                 m.state = core::mem::take(&mut m.state).resolved(|g| alive.contains(g));
@@ -35,7 +42,11 @@ impl Mounts {
 
 impl Root {
     pub(super) fn parent_state(&self, at: usize) -> &State {
-        self.mounted(at).map_or(&self.3.archive, |m| &m.state)
+        self.parent_in(self.3.current, at)
+    }
+    fn parent_in(&self, space: u64, at: usize) -> &State {
+        self.mounted(at)
+            .map_or_else(|| &self.3.views[&space].archive, |m| &m.state)
     }
 
     pub(super) fn selected(&self, id: usize, recursive: bool) -> Result<u64, u32> {
@@ -49,7 +60,7 @@ impl Root {
             }
             let take = match slot(id) {
                 Some(root) => i == root || recursive && self.3.inside(i, root),
-                None => recursive && self.3.group(i).is_none(),
+                None => recursive && self.3.local(i),
             };
             if take {
                 mask |= 1 << i;
@@ -86,11 +97,18 @@ impl Root {
             updates.push((i, state));
         }
         if id == 0 {
-            self.3.archive =
-                self.3
-                    .archive
-                    .clone()
-                    .changed(change, |_| false, || allocate(&mut last))?;
+            let space = self.3.current;
+            let state = self.3.views[&space].archive.clone().changed(
+                change,
+                |g| {
+                    self.3
+                        .views
+                        .iter()
+                        .any(|(&other, v)| other != space && v.archive.shared == Some(*g))
+                },
+                || allocate(&mut last),
+            )?;
+            self.3.views.get_mut(&space).unwrap().archive = state;
         }
         self.3.next_group = last;
         for (i, state) in updates {
@@ -103,11 +121,30 @@ impl Root {
     // Peer views always share a filesystem, but a bind of a subdirectory
     // receives only events reachable from that subdirectory. A slave can
     // itself be shared. Visit it after its nearest participating master.
-    fn recipients(&self, at: usize) -> Vec<usize> {
+    fn recipients(&self, at: usize) -> Vec<(u64, usize)> {
         let mut routes = Vec::new();
-        let Some(origin) = self.mounted(at).and_then(|m| m.state.shared) else {
+        let Some(origin) = self.parent_state(at).shared else {
             return routes;
         };
+        if slot(at).is_none() {
+            for (&space, v) in &self.3.views {
+                if space != self.3.current
+                    && (v.archive.shared == Some(origin)
+                        || v.archive.masters().any(|&g| g == origin))
+                {
+                    routes.push((space, at));
+                }
+            }
+            routes.sort_unstable_by_key(|&(space, _)| {
+                let state = &self.3.views[&space].archive;
+                if state.shared == Some(origin) {
+                    0
+                } else {
+                    1 + state.lineage.len()
+                }
+            });
+            return routes;
+        }
         for (i, item) in self.3.slots.iter().enumerate() {
             let Some(m) = item else {
                 continue;
@@ -120,10 +157,10 @@ impl Root {
             }
             let dst = base(i) + index(at);
             if self.within(dst, base(i) + m.first) {
-                routes.push(dst);
+                routes.push((self.3.owner(i).unwrap(), dst));
             }
         }
-        routes.sort_unstable_by_key(|&dst| {
+        routes.sort_unstable_by_key(|&(_, dst)| {
             let state = self.parent_state(dst);
             if state.shared == Some(origin) {
                 0
@@ -172,11 +209,11 @@ impl Root {
             return Err(28);
         }
         let mut plans = Vec::new();
-        for dst in routes {
-            if self.3.inside(slot(dst).unwrap(), source) {
+        for (space, dst) in routes {
+            if slot(dst).is_some_and(|i| self.3.inside(i, source)) {
                 return Err(22);
             }
-            let above = self.3.edges.get(&dst).copied();
+            let above = self.3.edges.get(&Mounts::key(space, dst)).copied();
             let pin = if let Some(old) = above {
                 if self.3.inside(source, slot(old).unwrap()) {
                     return Err(22);
@@ -188,13 +225,14 @@ impl Root {
             let views = self.copy_views(id, true)?;
             let root = views[0].1;
             plans.push(Publication {
+                space,
                 target: dst,
                 root,
                 guard: pin,
                 _hold: self.mounted(root).unwrap().pin.clone(),
                 above,
             });
-            let parent = self.parent_state(dst);
+            let parent = self.parent_in(space, dst);
             for (from, to) in views {
                 let original = slot(from).unwrap();
                 let planned = |group| {
@@ -230,7 +268,8 @@ impl Root {
             if let Some(old) = p.above {
                 self.link_tree(old, self.cover(p.root), None);
             }
-            self.link_tree(p.root, p.target, p.guard);
+            self.link_in(p.space, p.root, p.target, p.guard);
+            self.3.notify_peer(p.space);
         }
         Ok(())
     }
@@ -247,8 +286,8 @@ impl Root {
                 continue;
             }
             let at = item.as_ref().unwrap().covered.unwrap();
-            for dst in self.recipients(at) {
-                if let Some(&child) = self.3.edges.get(&dst) {
+            for (space, dst) in self.recipients(at) {
+                if let Some(&child) = self.3.edges.get(&Mounts::key(space, dst)) {
                     candidates |= 1 << slot(child).unwrap();
                 }
             }
@@ -261,7 +300,7 @@ impl Root {
                 if candidates & !removed & (1 << i) == 0 {
                     continue;
                 }
-                if !self.3.edges.iter().any(|(&key, &child)| {
+                if !self.3.edges.iter().any(|(&(_, key), &child)| {
                     slot(key) == Some(i)
                         && !self.mount_root(key)
                         && removed & (1 << slot(child).unwrap()) == 0
@@ -294,7 +333,15 @@ impl Root {
                 at = old.covered.unwrap();
             }
             if Some(at) != m.covered {
-                restore.push((base(i) + m.first, at, pin));
+                restore.push((self.3.owner(i).unwrap(), base(i) + m.first, at, pin));
+            }
+        }
+        let mut pending = removed;
+        while pending != 0 {
+            let i = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            if let Some(space) = self.3.owner(i) {
+                self.3.notify_peer(space);
             }
         }
         for (i, item) in self.3.slots.iter_mut().enumerate() {
@@ -309,12 +356,14 @@ impl Root {
                 .and_then(slot)
                 .is_some_and(|j| removed & (1 << j) != 0)
             {
-                self.3.edges.remove(&m.covered.take().unwrap());
+                self.3
+                    .edges
+                    .remove(&Mounts::key(m.space, m.covered.take().unwrap()));
                 m._target = None;
             }
         }
-        for (child, at, pin) in restore {
-            self.link_tree(child, at, pin);
+        for (space, child, at, pin) in restore {
+            self.link_in(space, child, at, pin);
         }
         self.3.normalize_groups();
         self.3.collect();

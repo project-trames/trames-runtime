@@ -1096,9 +1096,17 @@ impl Root {
             .filter(|v| id >= v.base)
             .map(|v| v.writers.clone())
     }
+    pub(super) fn volume_changing(&self) -> bool {
+        self.1.as_ref().is_some_and(|v| v.update.is_some())
+    }
     // This launch has one fixed provider grant. Its archive directory
     // can be uncovered only after the last path or description is gone.
     pub fn update_volume(&mut self, flags: Option<u64>) -> Result<(), u32> {
+        // The external grant has a single flag set and completion owner.
+        // Never unmount it or change its policy behind another namespace.
+        if self.multiple_mount_spaces() {
+            return Err(16);
+        }
         let v = self.1.as_mut().ok_or(22u32)?;
         let update = flags.map_or(MountUpdate::Unmount, MountUpdate::Remount);
         v.check_update(&update)?;

@@ -175,6 +175,40 @@ pub(super) fn resume(bank: usize) {
 
 pub(in crate::schedule) fn leave(task: Key, status: u64) -> Option<(u64, bool)> {
     let mut g = here().get();
+    // The creator thread can leave while siblings remain. Deliver before
+    // transferring ownership, while SIGCONT can still notify the old group.
+    let mut family = FAMILY.0.borrow_mut();
+    for i in 0..TASKS {
+        let Some(child) = &family.children[i] else {
+            continue;
+        };
+        if child.parent != g.pid
+            || child.record.exited
+            || child
+                .record
+                .owner
+                .as_ref()
+                .is_none_or(|o| o.parent_thread() != task.tid)
+        {
+            continue;
+        }
+        let pid = child.record.id;
+        let Some((members, _)) = inspect(pid) else {
+            continue;
+        };
+        for member in keys(members) {
+            let sig = SLOTS[member.slot]
+                .0
+                .borrow()
+                .state
+                .as_ref()
+                .map_or(0, |s| s.parent_signal);
+            if sig != 0 {
+                send::parent_died(&mut family, pid, sig, g.pid);
+            }
+        }
+    }
+    drop(family);
     g.members &= !(1 << task.slot);
     here().set(g);
     if let Some(next) = keys(g.members).next() {

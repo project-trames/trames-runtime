@@ -52,6 +52,7 @@ mod xattr;
 pub use descriptors::{inherit, leave};
 use fdinfo::Leaf;
 mod event;
+pub(crate) use event::Notify as MountEvents;
 mod handle;
 pub(crate) use handle::can_import;
 mod inotify;
@@ -159,19 +160,14 @@ enum Resume {
     Sync,
 }
 
-struct Context {
-    cwd: usize,
-    cwd_pin: Option<Rc<Description>>,
-    image: Option<[Rc<Description>; 2]>,
-    mask: u32,
-}
+mod context;
+pub use context::{activate, prepare_context, unshare};
 
 struct Files {
     locks: locks::Registry,
     keys: process::keys::Registry,
     handle_generation: u32,
     hub: inotify::Hub,
-    mount_events: Rc<event::Notify>,
     name_events: [Rc<event::Notify>; 2],
     streams: [metadata::Local; 3],
     tty: Option<tty::Device>,
@@ -180,7 +176,7 @@ struct Files {
     waiting: alloc::boxed::Box<[Option<wait::Call>]>,
     next_pipe: u64,
     unix: unix::Namespace,
-    inactive: [Option<Context>; memory::BANKS],
+    fs: context::Contexts,
     resume: Option<Resume>,
     root: Root,
     cwd: usize,
@@ -212,7 +208,6 @@ pub fn mount(root: Root, terminal: Option<usize>, inputs: [usize; 2]) {
         keys: Default::default(),
         handle_generation: u32::from_le_bytes(memory::entropy::sample()[..4].try_into().unwrap()),
         hub: Default::default(),
-        mount_events: Default::default(),
         name_events: Default::default(),
         streams: Default::default(),
         tty: terminal.map(tty::Device::new),
@@ -220,7 +215,7 @@ pub fn mount(root: Root, terminal: Option<usize>, inputs: [usize; 2]) {
         waiting: (0..crate::schedule::TASKS).map(|_| None).collect(),
         next_pipe: 1,
         unix: Default::default(),
-        inactive: [const { None }; memory::BANKS],
+        fs: context::Contexts::new(),
         resume: None,
         root,
         cwd: 0,
@@ -262,7 +257,7 @@ pub fn group_admit(fd: Option<u32>) -> Result<usize, u32> {
     };
     files.root.group_admit(crate::schedule::slot(), target)
 }
-pub fn fork(id: usize, task: usize, tid: u32, group: usize) {
+pub fn fork(task: usize, tid: u32, group: usize) {
     let mut owner = FILES.0.borrow_mut();
     let files = owner.as_mut().unwrap();
     files
@@ -270,37 +265,6 @@ pub fn fork(id: usize, task: usize, tid: u32, group: usize) {
         .proc_birth(tid, Some(crate::schedule::current().tgid));
     files.root.group_birth(group, task, tid, tid);
     files.table.inherit(task, false);
-    files.inactive[id] = Some(Context {
-        cwd: files.cwd,
-        cwd_pin: files.cwd_pin.clone(),
-        image: files.image.clone(),
-        mask: files.mask,
-    });
-}
-
-pub fn activate(id: usize, task: usize) {
-    use core::mem::replace;
-    let mut owner = FILES.0.borrow_mut();
-    let files = owner.as_mut().unwrap();
-    files.table.select(task);
-    if id == memory::bank() {
-        return;
-    }
-    let next = files.inactive[id].take().unwrap();
-    files.inactive[memory::bank()] = Some(Context {
-        cwd: replace(&mut files.cwd, next.cwd),
-        cwd_pin: replace(&mut files.cwd_pin, next.cwd_pin),
-        image: replace(&mut files.image, next.image),
-        mask: replace(&mut files.mask, next.mask),
-    });
-}
-
-pub fn release_context() {
-    let mut owner = FILES.0.borrow_mut();
-    let files = owner.as_mut().unwrap();
-    files.cwd_pin = None;
-    files.image = None;
-    files.cwd = 0;
 }
 
 fn empty_path(at: u64, flags: u32) -> Result<bool, u32> {
@@ -428,11 +392,8 @@ impl Files {
         if self.root.control(id) {
             open.control = Some(alloc::boxed::Box::new(transfer::Control::new(
                 self.root.number(id),
-                if self.root.mount_table(id) {
-                    Some((
-                        self.mount_events.clone(),
-                        trames_kernel::files::poll_mask::READ_NORMAL,
-                    ))
+                if let Some(source) = self.mount_source(id) {
+                    Some((source, trames_kernel::files::poll_mask::READ_NORMAL))
                 } else if let Some(sysctl::Setting::Uts(field)) = self.root.sysctl(id) {
                     field
                         .mutable()
@@ -626,12 +587,15 @@ impl Files {
         self.cwd = id;
         // An unlinked cwd retains the directory without emitting an
         // OPEN or CLOSE. Fork shares this reference until a chdir or exit.
-        self.cwd_pin = self.root.pin(id).map(|_| {
+        self.cwd_pin = self.pin_cwd(id);
+        Ok(0)
+    }
+    fn pin_cwd(&mut self, id: usize) -> Option<Rc<Description>> {
+        self.root.pin(id).map(|_| {
             let mut path = self.node_slot(id, O_PATH, None);
             self.hub.open(&self.root, &mut path);
             path.open
-        });
-        Ok(0)
+        })
     }
     fn fcntl(&mut self, fd: u32, cmd: u32, arg: u32) -> ResultCode {
         let slot = self.slot(fd)?;
@@ -1087,7 +1051,7 @@ impl Files {
                 }
             }
             Resume::Mount => result.map(|_| {
-                self.mount_events.wake();
+                self.root.mount_events().wake();
                 0
             }),
             Resume::Sync => Ok(0),

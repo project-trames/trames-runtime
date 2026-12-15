@@ -105,7 +105,7 @@ impl Context {
                 }
                 files.root.reconfigure(id, &self.data, self.readonly)?;
                 if files.root.visible_mount(id) {
-                    files.mount_events.wake();
+                    files.root.mount_events().wake();
                 }
                 self.phase = Phase::Reconfigure(id);
                 self.data.clear();
@@ -231,7 +231,7 @@ impl Files {
         self.root
             .change_mounts(id, flags & RECURSIVE != 0, attrs, check_writers)?;
         if self.root.visible_mount(id) {
-            self.mount_events.wake();
+            self.root.mount_events().wake();
         }
         Ok(0)
     }
@@ -275,7 +275,7 @@ impl Files {
                 let dst = self.lookup(flags, a[3], f & 0x10 != 0, f & 0x40 != 0)?;
                 self.root.move_tree(src, dst)?;
                 if self.root.visible_mount(src) {
-                    self.mount_events.wake();
+                    self.root.mount_events().wake();
                 }
                 Ok(0)
             }

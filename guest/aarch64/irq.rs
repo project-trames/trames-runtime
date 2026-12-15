@@ -148,12 +148,14 @@ struct Deadlines {
     slice: AtomicU64,
     memory: AtomicU64,
     task: AtomicU64,
+    interval: AtomicU64,
 }
 static CLOCK: [Deadlines; 2] = [const {
     Deadlines {
         slice: AtomicU64::new(0),
         memory: AtomicU64::new(0),
         task: AtomicU64::new(0),
+        interval: AtomicU64::new(0),
     }
 }; 2];
 
@@ -173,7 +175,7 @@ fn program(cpu: usize) {
     let slice = CLOCK[cpu].slice.load(Relaxed);
     let recall = CLOCK[cpu].memory.load(Relaxed);
     let task = CLOCK[cpu].task.load(Relaxed);
-    let next = [slice, recall, task]
+    let next = [slice, recall, task, CLOCK[cpu].interval.load(Relaxed)]
         .into_iter()
         .filter(|&at| at != 0)
         .min()
@@ -187,6 +189,14 @@ fn program(cpu: usize) {
             asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
                  in(reg) next, in(reg) 1u64, options(nostack));
         }
+    }
+}
+
+pub fn interval_deadline(due: u64) {
+    let clock = &CLOCK[0].interval;
+    if clock.load(Relaxed) != due {
+        clock.store(due, Relaxed);
+        program(0);
     }
 }
 
@@ -280,7 +290,7 @@ fn wait(idle: bool) {
     // even if sent between publishing idle and entering this instruction.
     // A stale PPI or unrelated wake simply rechecks the run queue.
     unsafe { asm!("dsb sy", "wfi", "isb", options(nostack)) }
-    if acknowledge(false) == Action::Freeze {
+    if acknowledge(false, idle) == Action::Freeze {
         assert!(idle);
         super::schedule::freeze_idle();
     }
@@ -323,16 +333,18 @@ pub fn rotations() -> u64 {
 
 #[no_mangle]
 extern "C" fn dispatch_irq() -> Action {
-    acknowledge(true)
+    super::interval::enter();
+    acknowledge(true, false)
 }
 
-fn acknowledge(user: bool) -> Action {
+fn acknowledge(user: bool, idle: bool) -> Action {
     assert!(cores() != 0 && !smp::pin().disabled());
     let id: u64;
     // SAFETY: read the Group 1 acknowledge register exactly once.
     unsafe { asm!("mrs {}, ICC_IAR1_EL1", out(reg) id, options(nostack)) }
     let mut expired = false;
     let mut task_due = false;
+    let mut interval_due = false;
     let action = match id {
         TIMER => {
             let cpu = smp::cpu();
@@ -342,6 +354,11 @@ fn acknowledge(user: bool) -> Action {
             expired = due != 0 && now >= due;
             if expired {
                 CLOCK[cpu].memory.store(0, Relaxed);
+            }
+            let interval = CLOCK[cpu].interval.load(Relaxed);
+            interval_due = (user || idle) && interval != 0 && now >= interval;
+            if interval_due {
+                CLOCK[cpu].interval.store(0, Relaxed);
             }
             let alarm = CLOCK[cpu].task.load(Relaxed);
             task_due = alarm != 0 && now >= alarm;
@@ -406,7 +423,15 @@ fn acknowledge(user: bool) -> Action {
     } else if expired {
         memory::expire();
     }
-    if task_due && super::schedule::expire() && user {
+    if interval_due {
+        super::interval::expire();
+    }
+    let wake = task_due && super::schedule::expire();
+    if interval_due && user && super::process::interruptible() {
+        competing();
+        return Action::Deliver;
+    }
+    if (wake || interval_due) && user {
         return Action::Slice;
     }
     action

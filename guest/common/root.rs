@@ -66,6 +66,7 @@ mod mounts;
 mod proc_tasks;
 #[path = "ramfs.rs"]
 mod ramfs;
+pub(crate) use mounts::index as mount_index;
 pub use mounts::Tree;
 pub(crate) use ramfs::Retired;
 #[path = "store.rs"]

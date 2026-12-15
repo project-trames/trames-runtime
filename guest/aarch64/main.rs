@@ -16,6 +16,7 @@ mod boot;
 #[path = "../common/exec.rs"]
 mod exec;
 mod files;
+mod interval;
 mod irq;
 mod memory;
 mod power;
@@ -118,6 +119,7 @@ fn count(offset: usize) {
 
 #[no_mangle]
 extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vectors) -> Action {
+    interval::enter();
     // SVC #1 is reserved for the entry-only timing image. Preserve the
     // complete user frame without decoding an ordinary Linux call.
     // SAFETY: pinned, immutable supervisor boot record.
@@ -193,6 +195,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
             process::credential(number, args)
         }
         167 if exec::enabled() && matches!(args[0] as u32, 65 | 66) => memory::mdwe(args),
+        167 if exec::enabled() && matches!(args[0] as u32, 1 | 2) => process::parent_signal(args),
         167 if exec::enabled() && matches!(args[0] as u32, 15 | 16) => process::task_name(args),
         129..=131 | 138 | 240 if exec::enabled() => schedule::family::send(number, args),
         133 | 137 if exec::enabled() => match process::wait_signal(number, args) {
@@ -240,10 +243,12 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         },
         99 | 100 if exec::enabled() => schedule::robust(number, args),
         163 | 164 | 261 if exec::enabled() => process::limits(number, args),
+        97 if exec::enabled() => files::unshare(args[0]),
         96 => Ok(schedule::set_tid_address(args[0])),
         169 if exec::enabled() => time::timeofday(args[0], args[1]),
         278 if exec::enabled() => memory::entropy::get(args),
         293 if exec::enabled() => process::register(args),
+        102 | 103 if exec::enabled() => interval::call(number, args),
         113 | 114 => time::get(number, args[0] as u32, args[1]),
         98 | 101 | 115 => match if number == 98 {
             schedule::futex(args)

@@ -142,6 +142,10 @@ pub(crate) fn view(pid: u32) -> Result<ProcessView, u32> {
     })
 }
 
+pub(crate) fn process_slot(pid: u32) -> Option<usize> {
+    recipient(pid, 0).map(|key| key.slot)
+}
+
 pub fn parent() -> u64 {
     if memory::bank() == 0 {
         return 0;
@@ -171,7 +175,13 @@ pub fn create(
 ) -> Result<(u64, bool), u32> {
     let request = CloneFor::decode(entry, memory::read).ok_or(38u32)??;
     let args = request.arguments;
-    let plan = request.admit_with_thread_pidfd(true, || true, || true, || false)?;
+    use trames_kernel::credentials::namespace::transition::CLONE_NEWNS;
+    let plan = request.admit_with_thread_pidfd(
+        true,
+        || true,
+        || true,
+        || args.flags & CLONE_NEWNS != 0 && process::sys_admin(),
+    )?;
     if plan.threaded {
         if request.cgroup.is_some() {
             return Err(95);
@@ -180,7 +190,7 @@ pub fn create(
         return spawn_thread(plan, frame, image).map(|tid| (tid, false));
     }
     // Only private processes and vfork share the single-CPU loader.
-    let extras = 0x1000 | 0x80000 | 0x100000 | 0x200000 | 0x1000000 | (1 << 32);
+    let extras = CLONE_NEWNS | 0x1000 | 0x80000 | 0x100000 | 0x200000 | 0x1000000 | (1 << 32);
     if !matches!(args.flags & !extras, 17 | 0x4111) {
         return Err(38);
     }
@@ -200,6 +210,15 @@ pub fn create(
         let q = &mut owner.get_or_insert_with(Run::default).queue;
         q.reserve().ok_or(11u32)?
     };
+    // The task has not been published. Namespace copying can fail,
+    // and must happen without the queue spinlock or any parent effects.
+    if let Err(e) = files::prepare_context(task.slot, plan.new_mounts) {
+        let mut owner = smp::lock(&QUEUE);
+        let q = &mut owner.as_mut().unwrap().queue;
+        q.state[task.slot] = (0, State::Empty);
+        q.free |= 1 << task.slot;
+        return Err(e);
+    }
     groups::begin(bank, task);
     let borrowed = plan.vfork.then(|| (memory::owner_id(), active()));
     if !plan.share_vm {
@@ -208,7 +227,7 @@ pub fn create(
     if let Some(address) = plan.parent_tid {
         memory::store_tid(address, task.tid);
     }
-    files::fork(bank, task.slot, task.tid, domain);
+    files::fork(task.slot, task.tid, domain);
     let state = process::fork(plan.share_vm, plan.clear_sighand, task.tid);
     {
         let mut slot = SLOTS[task.slot].0.borrow_mut();
@@ -310,7 +329,6 @@ pub(super) fn exit(pid: u32, status: u64, failure: bool) {
     }
     family.wake_waiters();
     drop(family);
-    files::release_context();
 }
 
 impl Family {
@@ -426,7 +444,7 @@ pub(super) fn restore(task: Key, id: usize) {
             child.child_tid.take(),
         )
     };
-    files::activate(id, task.slot);
+    files::activate(task.slot);
     if id != memory::bank() {
         memory::activate(id, owner);
         count(4);
@@ -597,4 +615,5 @@ pub fn job(number: u32, a: [u64; 6]) -> Result<u64, u32> {
 
 mod send;
 pub(super) use send::stop;
+pub(crate) use send::timer_signal;
 pub use send::{pid_signal, send, shutdown_init, terminal_signal};

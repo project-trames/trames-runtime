@@ -18,10 +18,7 @@ TREES = ('usr/bin', 'usr/sbin', 'usr/lib/systemd', 'usr/lib/aarch64-linux-gnu',
 # but do not require any existing failure to persist.
 KNOWN_FAILURES = {
     'ldconfig.service', 'systemd-initctl.socket',
-    'systemd-journal-flush.service', 'systemd-journald.service',
     'systemd-logind.service', 'systemd-random-seed.service',
-    'systemd-tmpfiles-setup-dev-early.service', 'systemd-tmpfiles-setup-dev.service',
-    'systemd-tmpfiles-setup.service',
 }
 LINKS = {
     'lib': 'usr/lib', 'bin': 'usr/bin', 'sbin': 'usr/sbin',
@@ -63,7 +60,7 @@ JOURNAL = ('systemd-journald.service', 'systemd-journal-flush.service')
 
 def configuration(private_run):
     config = dict(CONFIG)
-    units = REQUIRED + (('run-private.service', *TMPFILES, *JOURNAL) if private_run else ())
+    units = REQUIRED + TMPFILES + JOURNAL + (('run-private.service',) if private_run else ())
     config['etc/accept'] = b''.join(b'systemctl is-active --quiet ' + unit.encode() + b'\n'
                                     for unit in units) + b'echo active >/tmp/accepted\n'
     if not private_run:
@@ -140,23 +137,23 @@ def check_default(output, private_run=False):
             raise ValueError(failure)
     failed = set(re.findall(r'Job \d+ (\S+)/start finished, result=(?!done\b)', output))
     print('failed start jobs', sorted(failed), flush=True)
+    if '243/CREDENTIALS' in output:
+        raise ValueError('credential preparation failed')
     if private_run:
-        if '243/CREDENTIALS' in output:
-            raise ValueError('credential preparation failed despite private /run')
         for unit in TMPFILES:
             ordered(output, (r'Job \d+ run-private\.service/start finished, result=done',
                              rf'Job \d+ {re.escape(unit)}/start finished, result=done'))
-        if '228/SECCOMP' in output:
-            raise ValueError('journald failed to install syscall filters')
-        if failed.intersection((*TMPFILES, *JOURNAL)):
-            raise ValueError('private /run service failed before or after readiness')
-        journal = r'systemd-journald\.service: '
-        ordered(output, (
-            journal + r'Got notification message from PID \d+: READY=1\b',
-            journal + r'Changed start -> running',
-            r'Job \d+ systemd-journald\.service/start finished, result=done',
-            r'systemd-journal-flush\.service: Main process exited, code=exited, status=0/SUCCESS',
-            r'Job \d+ systemd-journal-flush\.service/start finished, result=done'))
+    if '228/SECCOMP' in output:
+        raise ValueError('journald failed to install syscall filters')
+    if failed.intersection((*TMPFILES, *JOURNAL)):
+        raise ValueError('required service failed before or after readiness')
+    journal = r'systemd-journald\.service: '
+    ordered(output, (
+        journal + r'Got notification message from PID \d+: READY=1\b',
+        journal + r'Changed start -> running',
+        r'Job \d+ systemd-journald\.service/start finished, result=done',
+        r'systemd-journal-flush\.service: Main process exited, code=exited, status=0/SUCCESS',
+        r'Job \d+ systemd-journal-flush\.service/start finished, result=done'))
     if failed - KNOWN_FAILURES:
         raise ValueError(failed - KNOWN_FAILURES)
     ordered(output, (r'tmp\.mount: Changed dead -> mounted',

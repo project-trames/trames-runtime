@@ -234,6 +234,12 @@ sync_entry:
 .endif
     bl switch_task
 .Lreturn_user:
+    // No accounting call on the unarmed path, including static SMP.
+    adrp x9, CPU_INTERVALS
+    ldrb w9, [x9, :lo12:CPU_INTERVALS]
+    cbz w9, 4f
+    bl resume_intervals
+4:
 .if kernel_simd
     ldr x9, [sp,#512]
     ldr x10, [sp,#520]

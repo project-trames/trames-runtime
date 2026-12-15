@@ -124,6 +124,7 @@ pub fn access_as(
 pub struct State {
     // The boot heap is single-CPU. Static SMP profiles keep this
     // absent until a per-CPU allocator can own credential lifetimes.
+    pub(crate) parent_signal: u32,
     name: Name,
     personality: trames_kernel::task::personality::Personality,
     scheduling: trames_kernel::scheduling::Policy,
@@ -148,6 +149,7 @@ impl State {
         scheduling.inherit(&self.scheduling);
         Self {
             scheduling,
+            parent_signal: 0,
             name: self.name,
             personality: self.personality.fork(),
             keys: self.keys.as_ref().map(|k| k.fork()),
@@ -236,6 +238,19 @@ pub fn personality(word: u64) -> Result<u64, u32> {
 pub fn initial_name(value: Name) {
     schedule::with_state(|task| task.name = value)
 }
+pub fn parent_signal(args: [u64; 6]) -> Result<u64, u32> {
+    if args[0] as u32 == 1 {
+        if args[1] > 64 {
+            return Err(22);
+        }
+        schedule::with_state(|s| s.parent_signal = args[1] as u32);
+    } else {
+        let sig = schedule::with_state(|s| s.parent_signal);
+        memory::store(args[1], &sig.to_le_bytes())?;
+    }
+    Ok(0)
+}
+
 pub fn task_name(args: [u64; 6]) -> Result<u64, u32> {
     if args[0] as u32 == 15 {
         let value = name::import(args[1], memory::read)?;

@@ -13,6 +13,7 @@ pub(crate) use instance::Instance;
 pub(super) const O_NOCTTY: u32 = 0x100;
 
 pub(super) struct Pair {
+    _mount: Rc<()>,
     id: usize,
     number: u32,
     line: RefCell<Terminal>,
@@ -32,12 +33,13 @@ pub(super) struct End {
 }
 
 impl Pair {
-    fn new(id: usize, number: u32) -> Self {
+    fn new(id: usize, number: u32, pin: Rc<()>) -> Self {
         let mut line = Terminal::default();
         line.session = 0;
         line.foreground = 0;
         line.window = [0; 8];
         Self {
+            _mount: pin,
             id,
             number,
             line: RefCell::new(line),
@@ -182,7 +184,8 @@ impl Files {
             if self.root.mounted(id).unwrap().flags & MS_NODEV != 0 {
                 return Err(13);
             }
-            let pair = self.root.pts_mut(id).unwrap().allocate()?;
+            let pin = self.root.mounted(id).unwrap().pin.clone();
+            let pair = self.root.pts_mut(id).unwrap().allocate(id, pin)?;
             Ok((
                 id,
                 Some(End {
