@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Read-only mm metadata. Reports retain accounting and shared layout, never
 //! a guest byte actor, a Memory Arc, a physical page, or an execution View.
+use super::region_layout::RegionLayout;
 use super::*;
 use alloc::sync::Arc;
-use trames_shared::state::Slot;
+use trames_shared::state::{SingleWriter, Slot};
 use trames_shared::Published;
 
 /// Main ELF file ranges after applying its load bias.
@@ -59,14 +60,8 @@ impl Drop for ReportOwner {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct VmSizes {
-    pub executable: u64,
-    pub data: u64,
-    pub stack: u64,
-}
 struct Layout {
-    regions: Arc<parking_lot::RwLock<RegionLayout>>,
+    regions: Arc<SingleWriter<RegionLayout>>,
     account: Arc<Account>,
     vm_sizes: Slot<Option<(u64, VmSizes)>>,
     maps: Slot<Option<CachedMaps>>,
@@ -77,30 +72,13 @@ struct CachedMaps {
     bytes: Arc<[u8]>,
 }
 impl Layout {
-    fn new(regions: Arc<parking_lot::RwLock<RegionLayout>>, account: Arc<Account>) -> Self {
+    fn new(regions: Arc<SingleWriter<RegionLayout>>, account: Arc<Account>) -> Self {
         Self {
             regions,
             account,
             vm_sizes: Default::default(),
             maps: Default::default(),
         }
-    }
-}
-
-/// Proc metadata shared by one mm and its observers. Edits touch only overlapping
-/// intervals; only fork/retirement copies the layout. No guest bytes are retained.
-#[derive(Clone, Default)]
-pub(super) struct RegionLayout {
-    pub(super) origins: proc_maps::Mappings,
-    pub(super) index: trames_shared::intervals::Regions<Permissions>,
-    pub(super) revision: u64,
-}
-impl RegionLayout {
-    pub(super) fn replace(&mut self, start: u64, end: u64, permissions: Option<Permissions>) {
-        if permissions.is_none() {
-            self.origins.remove(start, end);
-        }
-        self.index.replace(start, end, permissions)
     }
 }
 
@@ -249,7 +227,7 @@ impl MemoryReport {
             let state = self.0.state.load();
             let frozen = state.regions.read().clone();
             let final_layout = Arc::new(Layout::new(
-                Arc::new(parking_lot::RwLock::new(frozen)),
+                Arc::new(SingleWriter::new(frozen)),
                 state.account.clone(),
             ));
             drop(self.0.state.replace(final_layout));

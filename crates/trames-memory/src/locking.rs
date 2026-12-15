@@ -2,11 +2,11 @@
 //! Guest residency policy belongs to an mm. Views only query it for MS_INVALIDATE.
 //! Ordinary guest accesses use the existing resident backing and fault path.
 use super::*;
-use std::sync::RwLock;
+use trames_shared::state::SingleWriter;
 use trames_shared::Published;
 use vma_policy::Ranges;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct LockedRanges {
     all: Ranges,
     on_fault: Ranges,
@@ -18,19 +18,17 @@ impl LockedRanges {
     }
 }
 #[derive(Default, Clone)]
-pub(super) struct Locks(Arc<Published<RwLock<LockedRanges>>>);
+pub(super) struct Locks(Arc<Published<SingleWriter<LockedRanges>>>);
 impl Locks {
     fn read<T: Default>(&self, f: impl FnOnce(&LockedRanges) -> T) -> T {
-        self.0
-            .get()
-            .map_or_else(T::default, |s| f(&s.read().unwrap()))
+        self.0.get().map_or_else(T::default, |s| f(&s.read()))
     }
     pub(super) fn overlaps(&self, start: u64, end: u64) -> bool {
         self.read(|r| r.all.pieces(start, end).next().is_some())
     }
     pub(super) fn remove(&self, start: u64, end: u64) {
         if let Some(s) = self.0.get() {
-            s.write().unwrap().remove(start, end);
+            s.edit(|r| r.remove(start, end));
         }
     }
     pub(super) fn moved(&self, old: u64, len: u64, new: u64, new_len: u64) -> LockedRanges {
@@ -56,15 +54,16 @@ impl Locks {
         moved: LockedRanges,
     ) {
         if let Some(s) = self.0.get() {
-            let mut r = s.write().unwrap();
-            r.remove(old, old + len);
-            r.remove(new, new + new_len);
-            for (&a, &b) in moved.all.spans() {
-                r.all.insert(a, b);
-            }
-            for (&a, &b) in moved.on_fault.spans() {
-                r.on_fault.insert(a, b);
-            }
+            s.edit(|r| {
+                r.remove(old, old + len);
+                r.remove(new, new + new_len);
+                for (&a, &b) in moved.all.spans() {
+                    r.all.insert(a, b);
+                }
+                for (&a, &b) in moved.on_fault.spans() {
+                    r.on_fault.insert(a, b);
+                }
+            });
         }
     }
 }
@@ -112,20 +111,17 @@ impl Memory {
             self.locks.remove(start, end);
             return Ok(());
         };
-        {
-            let mut ranges = self
-                .locks
-                .0
-                .get_or_publish(Default::default)
-                .write()
-                .unwrap();
-            ranges.all.insert(start, end);
-            if on_fault {
-                ranges.on_fault.insert(start, end);
-            } else {
-                ranges.on_fault.remove(start, end);
-            }
-        }
+        self.locks
+            .0
+            .get_or_publish(Default::default)
+            .edit(|ranges| {
+                ranges.all.insert(start, end);
+                if on_fault {
+                    ranges.on_fault.insert(start, end);
+                } else {
+                    ranges.on_fault.remove(start, end);
+                }
+            });
         if !on_fault {
             self.populate_range(start, end - start)?;
         }
@@ -168,7 +164,7 @@ impl Memory {
             }
         } else if !future {
             if let Some(ranges) = self.locks.0.get() {
-                *ranges.write().unwrap() = Default::default();
+                ranges.edit(|r| *r = Default::default());
             }
         }
     }

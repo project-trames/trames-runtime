@@ -666,10 +666,11 @@ impl Memory {
         if executable_changed {
             snapshot.backing_revision = backing_revision;
         }
-        snapshot
-            .reservations
-            .get_mut()
-            .refresh(&self.reservations, &mut self.reservation_changes);
+        if !self.reservation_changes.is_empty() {
+            snapshot
+                .reservations
+                .edit(|r| r.refresh(&self.reservations, &mut self.reservation_changes));
+        }
         cache.source_revision = self.revision;
         cache.source_backing_revision = backing_revision;
         if registry.metrics.incremental_updates.is_multiple_of(256) {

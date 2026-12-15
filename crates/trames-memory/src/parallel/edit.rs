@@ -96,8 +96,7 @@ impl Memory {
         if !self.reservation_changes.is_empty() {
             snapshot
                 .reservations
-                .write()
-                .refresh(&self.reservations, &mut self.reservation_changes);
+                .edit(|r| r.refresh(&self.reservations, &mut self.reservation_changes));
         }
         // Withdraw the old hardware mappings while export/install is excluded.
         // Their independent strong owners stay in the backend retirement queue.

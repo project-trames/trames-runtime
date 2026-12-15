@@ -1,100 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Cold VMA metadata. Ordinary unnamed private mappings need no extra entry.
+use super::region_layout::{Mapping, Mappings, Origin};
 use super::*;
-use trames_execution::memory::maps::Record;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MappingFileInfo {
-    pub device: u64,
-    pub inode: u64,
-    pub path: Arc<[u8]>,
-    /// Original mount for a filesystem-relative path. Executable image labels
-    /// may already have been rendered relative to the executing task.
-    pub path_mount: Option<u64>,
-}
-
-#[derive(Clone, Debug)]
-pub struct MappingRoot {
-    pub mount: u64,
-    pub path: Arc<[u8]>,
-}
-impl MappingRoot {
-    fn visible<'a>(&self, file: &'a MappingFileInfo) -> &'a [u8] {
-        if file.path_mount != Some(self.mount) || self.path.as_ref() == b"/" {
-            return &file.path;
-        }
-        file.path
-            .strip_prefix(self.path.as_ref())
-            .filter(|relative| relative.starts_with(b"/"))
-            .unwrap_or(&file.path)
-    }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub(super) enum Origin {
-    Private,
-    Stack,
-    Vdso,
-    Vvar,
-    SharedAnon(u64),
-    File(MappingFileInfo),
-    Other,
-}
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct Mapping {
-    pub end: u64,
-    pub offset: u64,
-    pub origin: Origin,
-    pub shared: bool,
-    pub write_only: bool,
-    pub may_write: bool,
-    pub may_execute: bool,
-    pub name: Option<Arc<[u8]>>,
-}
-impl Mapping {
-    fn private(end: u64) -> Self {
-        Self {
-            end,
-            offset: 0,
-            origin: Origin::Private,
-            shared: false,
-            write_only: false,
-            may_write: true,
-            may_execute: true,
-            name: None,
-        }
-    }
-    fn redundant(&self) -> bool {
-        matches!(self.origin, Origin::Private) && self.name.is_none() && !self.write_only
-    }
-    fn joins(&self, base: u64, next: &Self) -> bool {
-        self.origin == next.origin
-            && !matches!(self.origin, Origin::Other)
-            && self.name == next.name
-            && self.shared == next.shared
-            && self.write_only == next.write_only
-            && self.may_write == next.may_write
-            && self.may_execute == next.may_execute
-            && (matches!(self.origin, Origin::Private)
-                || self.offset.checked_add(self.end - base) == Some(next.offset))
-    }
-    fn slice(&self, base: u64, start: u64, end: u64) -> Self {
-        Self {
-            end,
-            offset: self.offset + (start - base),
-            ..self.clone()
-        }
-    }
-}
-
-#[derive(Default, Clone)]
-pub(super) struct Mappings(Option<Arc<Vec<(u64, Mapping)>>>);
 impl Mappings {
-    pub(super) fn vvar_at(&self, address: u64) -> bool {
-        self.spans()[self.overlap(address, address.saturating_add(1))]
-            .first()
-            .is_some_and(|(_, mapping)| mapping.origin == Origin::Vvar)
-    }
     pub(super) fn check_vvar_protection(
         &self,
         start: u64,
@@ -102,8 +11,8 @@ impl Mappings {
         permissions: Permissions,
     ) -> Result<(), MemoryError> {
         if permissions.write || permissions.execute {
-            if let Some((base, _)) = self.spans()[self.overlap(start, end)]
-                .iter()
+            if let Some((base, _)) = self
+                .overlap(start, end)
                 .find(|(_, mapping)| mapping.origin == Origin::Vvar)
             {
                 return Err(MemoryError::Permission {
@@ -117,93 +26,6 @@ impl Mappings {
             }
         }
         Ok(())
-    }
-    pub(super) fn spans(&self) -> &[(u64, Mapping)] {
-        self.0.as_deref().map_or(&[], Vec::as_slice)
-    }
-    fn overlap(&self, start: u64, end: u64) -> core::ops::Range<usize> {
-        let spans = self.spans();
-        if spans.last().is_none_or(|(_, m)| m.end <= start) {
-            return spans.len()..spans.len();
-        }
-        let first = spans.partition_point(|(_, m)| m.end <= start);
-        let count = spans[first..].partition_point(|(a, _)| *a < end);
-        first..first + count
-    }
-    pub fn remove(&mut self, start: u64, end: u64) {
-        let overlap = self.overlap(start, end);
-        if overlap.is_empty() {
-            return;
-        }
-        let spans = Arc::make_mut(self.0.as_mut().unwrap());
-        let (base, first) = &spans[overlap.start];
-        let left = (*base < start).then(|| (*base, first.slice(*base, *base, start)));
-        let (base, last) = &spans[overlap.end - 1];
-        let right = (last.end > end).then(|| (end, last.slice(*base, end, last.end)));
-        spans.splice(overlap, left.into_iter().chain(right));
-        if spans.is_empty() {
-            self.0 = None;
-        }
-    }
-    pub fn insert(&mut self, mut start: u64, mut mapping: Mapping) {
-        self.remove(start, mapping.end);
-        if mapping.redundant() {
-            return;
-        }
-        let spans = Arc::make_mut(self.0.get_or_insert_with(Arc::default));
-        let index = spans.partition_point(|(a, _)| *a < start);
-        let mut first = index;
-        let mut last = index;
-        if let Some((base, prev)) = index.checked_sub(1).and_then(|i| spans.get(i)) {
-            if prev.end == start && prev.joins(*base, &mapping) {
-                start = *base;
-                mapping.offset = prev.offset;
-                first -= 1;
-            }
-        }
-        if let Some((_, next)) = spans
-            .get(index)
-            .filter(|(a, m)| *a == mapping.end && mapping.joins(start, m))
-        {
-            mapping.end = next.end;
-            last += 1;
-        }
-        spans.splice(first..last, [(start, mapping)]);
-    }
-    pub fn moved(&self, old: u64, len: u64, new: u64, new_len: u64) -> Vec<(u64, Mapping)> {
-        self.spans()[self.overlap(old, old + len.min(new_len))]
-            .iter()
-            .map(|(base, m)| {
-                let start = (*base).max(old);
-                let end = m.end.min(old + len.min(new_len));
-                let mut part = m.slice(*base, start, end);
-                part.end = if end == old + len && new_len > len {
-                    new + new_len
-                } else {
-                    new + (end - old)
-                };
-                (new + (start - old), part)
-            })
-            .collect()
-    }
-    pub fn extend(&mut self, other: Vec<(u64, Mapping)>) {
-        for (a, m) in other {
-            self.insert(a, m);
-        }
-    }
-    fn pieces(&self, start: u64, end: u64, mut f: impl FnMut(u64, u64, Option<(u64, &Mapping)>)) {
-        let mut cursor = start;
-        for &(base, ref m) in &self.spans()[self.overlap(start, end)] {
-            if base > cursor {
-                f(cursor, base, None);
-            }
-            let stop = m.end.min(end);
-            f(cursor.max(base), stop, Some((base, m)));
-            cursor = stop;
-        }
-        if cursor < end {
-            f(cursor, end, None);
-        }
     }
 }
 
@@ -236,7 +58,7 @@ impl Memory {
         if let Some(mm) = &self.shared {
             return mm.borrow_mut().report_write_only(start, len, enabled);
         }
-        if !enabled && self.region_layout.read().origins.0.is_none() {
+        if !enabled && self.region_layout.read().origins.spans().is_empty() {
             return;
         }
         let end = start + len;
@@ -256,13 +78,7 @@ impl Memory {
     }
     fn apply_proc_edits(&mut self, edits: Vec<(u64, Mapping)>) {
         if !edits.is_empty() {
-            let mut layout = self.region_layout.write();
-            let origins = &mut layout.origins;
-            for (a, m) in edits {
-                origins.insert(a, m);
-            }
-            drop(layout);
-            self.advance_layout_revision();
+            self.publish_layout(|layout| layout.origins.extend(edits));
         }
     }
     /// The initial Linux stack is a distinct VMA even next to another private RW map.
@@ -271,14 +87,15 @@ impl Memory {
             return mm.borrow_mut().map_initial_stack(start, length);
         }
         self.map(start, length, Permissions::RW)?;
-        self.region_layout.write().origins.insert(
-            start,
-            Mapping {
-                origin: Origin::Stack,
-                ..Mapping::private(start + length)
-            },
-        );
-        self.advance_layout_revision();
+        self.publish_layout(|layout| {
+            layout.origins.insert(
+                start,
+                Mapping {
+                    origin: Origin::Stack,
+                    ..Mapping::private(start + length)
+                },
+            )
+        });
         Ok(())
     }
     /// Records file provenance for private pages populated by the ELF loader.
@@ -295,15 +112,16 @@ impl Memory {
                 .record_image_file(start, length, offset, file);
         }
         let end = start.checked_add(length).expect("validated image range");
-        self.region_layout.write().origins.insert(
-            start,
-            Mapping {
-                offset,
-                origin: Origin::File(file),
-                ..Mapping::private(end)
-            },
-        );
-        self.advance_layout_revision();
+        self.publish_layout(|layout| {
+            layout.origins.insert(
+                start,
+                Mapping {
+                    offset,
+                    origin: Origin::File(file),
+                    ..Mapping::private(end)
+                },
+            )
+        });
     }
     /// PR_SET_VMA_ANON_NAME operates on mapping metadata only.
     pub fn name_anonymous(
@@ -374,98 +192,6 @@ impl Memory {
         Ok(())
     }
 }
-impl super::report::RegionLayout {
-    pub(super) fn vm_sizes(&self) -> super::report::VmSizes {
-        let mut sizes = super::report::VmSizes::default();
-        for (a, b, perm) in self.index.iter() {
-            self.origins.pieces(a, b, |start, end, entry| {
-                let mapping = entry.map(|(_, m)| m);
-                if mapping.is_some_and(|m| matches!(m.origin, Origin::Stack)) {
-                    sizes.stack += end - start;
-                } else if perm.execute && !perm.write {
-                    sizes.executable += end - start;
-                } else if perm.write && !mapping.is_some_and(|m| m.shared) {
-                    sizes.data += end - start;
-                }
-            });
-        }
-        sizes
-    }
-    pub(super) fn maps(&self, stack: Option<u64>) -> Arc<[u8]> {
-        self.describe_maps(stack, true, None, |_, _, _, _, _| {})
-    }
-    pub(super) fn describe_maps(
-        &self,
-        stack: Option<u64>,
-        headers: bool,
-        root: Option<&MappingRoot>,
-        mut visit: impl FnMut(&mut Vec<u8>, u64, u64, Permissions, Option<&Mapping>),
-    ) -> Arc<[u8]> {
-        let mut text = Vec::new();
-        for (a, b, perm) in self.index.iter() {
-            self.origins.pieces(a, b, |start, end, entry| {
-                let m = entry.map(|(_, m)| m);
-                if headers {
-                    let (dev, inode, offset) = match entry {
-                        Some((base, m)) => match &m.origin {
-                            Origin::File(f) => (f.device, f.inode, m.offset + (start - base)),
-                            Origin::SharedAnon(id) => (1, *id, m.offset + (start - base)),
-                            _ => (0, 0, 0),
-                        },
-                        None => (0, 0, 0),
-                    };
-                    let label: &[u8] = match m {
-                        Some(Mapping {
-                            origin: Origin::File(f),
-                            ..
-                        }) => root.map_or(f.path.as_ref(), |r| r.visible(f)),
-                        Some(Mapping {
-                            origin: Origin::Vvar,
-                            ..
-                        }) => b"[vvar]",
-                        Some(Mapping {
-                            origin: Origin::Vdso,
-                            ..
-                        }) => b"[vdso]",
-                        Some(Mapping {
-                            origin: Origin::SharedAnon(_),
-                            name: None,
-                            ..
-                        }) => b"/dev/zero (deleted)",
-                        Some(Mapping {
-                            origin: Origin::SharedAnon(_),
-                            name: Some(_),
-                            ..
-                        }) => b"[anon_shmem:",
-                        Some(Mapping { name: Some(_), .. }) => b"[anon:",
-                        _ if stack.is_some_and(|sp| start <= sp && sp < end) => b"[stack]",
-                        _ => b"",
-                    };
-                    Record {
-                        start,
-                        end,
-                        rights: Permissions {
-                            read: perm.read && !m.is_some_and(|m| m.write_only),
-                            write: perm.write,
-                            execute: perm.execute,
-                        },
-                        shared: m.is_some_and(|m| m.shared),
-                        offset,
-                        device: dev,
-                        inode,
-                        label,
-                        anon_name: m.and_then(|m| m.name.as_deref()),
-                    }
-                    .append(&mut text)
-                    .unwrap();
-                }
-                visit(&mut text, start, end, perm, m);
-            });
-        }
-        text.into()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -478,17 +204,64 @@ mod tests {
                 ..Mapping::private(0x2000)
             },
         );
-        let previous = mappings.0.as_ref().unwrap().clone();
+        let previous = mappings.spans().clone();
         mappings.remove(0x4000, 0x5000);
-        assert!(Arc::ptr_eq(&previous, mappings.0.as_ref().unwrap()));
+        assert!(core::ptr::eq(
+            previous.get(&0x1000).unwrap(),
+            mappings.spans().get(&0x1000).unwrap()
+        ));
         mappings.remove(0, 0x1000);
-        assert!(Arc::ptr_eq(&previous, mappings.0.as_ref().unwrap()));
+        assert!(core::ptr::eq(
+            previous.get(&0x1000).unwrap(),
+            mappings.spans().get(&0x1000).unwrap()
+        ));
         mappings.remove(0x1000, 0x2000);
-        assert!(mappings.0.is_none());
+        assert!(mappings.spans().is_empty());
         assert_eq!(previous.len(), 1);
     }
 
     use super::*;
+
+    #[ignore = "release-only mapping origin index timing"]
+    #[test]
+    fn retained_provenance_cost() {
+        use core::hint::black_box;
+        let mut origins = Mappings::default();
+        let start = trames_shared::time::Instant::now();
+        for i in 0..16384u64 {
+            let address = i * 4096;
+            origins.insert(
+                address,
+                Mapping {
+                    origin: Origin::SharedAnon(i),
+                    shared: true,
+                    ..Mapping::private(address + 4096)
+                },
+            );
+        }
+        let append = start.elapsed();
+        assert_eq!(origins.spans().len(), 16384);
+        let begin = trames_shared::time::Instant::now();
+        for i in 0..400u64 {
+            let mut next = black_box(origins.clone());
+            let at = (i * 137) % 16384 * 4096;
+            next.remove(at, at + 4096);
+            assert_eq!(black_box(next.spans().len()), 16383);
+        }
+        let retained = begin.elapsed();
+        let begin = trames_shared::time::Instant::now();
+        for i in 0..4096u64 {
+            let at = i * 3 * 4096;
+            origins.remove(at, at + 4096);
+        }
+        assert_eq!(black_box(origins.spans().len()), 12288);
+        std::println!(
+            "16384 origins append {} us, 400 snapshots + removal {} us, 4096 removals {} us",
+            append.as_micros(),
+            retained.as_micros(),
+            begin.elapsed().as_micros()
+        );
+    }
 
     fn maps(mm: &Memory) -> String {
         String::from_utf8(mm.memory_report().maps().to_vec()).unwrap()

@@ -106,7 +106,8 @@ pub use read_export::MemoryRead;
 mod proc_maps;
 mod smaps;
 pub use backing::MappedResidents;
-pub use proc_maps::{MappingFileInfo, MappingRoot};
+mod region_layout;
+pub use region_layout::{MappingFileInfo, MappingRoot, VmSizes};
 pub use smaps::{SmapsRead, SmapsResult};
 mod cgroup_memory;
 mod map_count;
@@ -118,7 +119,7 @@ pub use cgroup_memory::{
     CgroupMemoryTarget, CgroupPageCharge, CgroupReclaim, CgroupReservation, CgroupWriteback,
     MemoryCgroup,
 };
-pub use report::{ExecutableRanges, ImageRanges, MemoryReport, VmSizes};
+pub use report::{ExecutableRanges, ImageRanges, MemoryReport};
 #[cfg(test)]
 mod ownership_tests;
 mod root;
@@ -355,7 +356,7 @@ pub struct Memory {
     limit: usize,
     account: alloc::sync::Arc<Account>,
     report_cache: RefCell<Option<(u64, MemoryReport, alloc::sync::Arc<report::ReportOwner>)>>,
-    region_layout: Arc<parking_lot::RwLock<report::RegionLayout>>,
+    region_layout: Arc<trames_shared::state::SingleWriter<region_layout::RegionLayout>>,
     image_ranges: Option<ImageRanges>,
     revision: u64,
     code_revision: u64,
@@ -509,7 +510,9 @@ impl Memory {
             limit: self.limit,
             account,
             report_cache: RefCell::new(None),
-            region_layout: Arc::new(parking_lot::RwLock::new(self.region_layout.read().clone())),
+            region_layout: Arc::new(trames_shared::state::SingleWriter::new(
+                self.region_layout.read().clone(),
+            )),
             image_ranges: self.image_ranges,
             revision: self.revision,
             code_revision: self.code_revision,
@@ -538,14 +541,13 @@ impl Memory {
             reservation_changes: Default::default(),
         };
         if !excluded.is_empty() {
-            for (&base, frame) in &self.pages {
-                if excluded.contains(frame) {
-                    cloned
-                        .region_layout
-                        .write()
-                        .replace(base, base + PAGE_SIZE, None);
+            cloned.region_layout.edit(|layout| {
+                for (&base, frame) in &self.pages {
+                    if excluded.contains(frame) {
+                        layout.replace(base, base + PAGE_SIZE, None);
+                    }
                 }
-            }
+            });
             for frame in excluded {
                 cloned.free_frames.push(frame);
             }
@@ -1154,17 +1156,14 @@ impl Memory {
         self.publish_layout(|layout| layout.replace(start, end, permissions));
     }
 
-    fn advance_layout_revision(&mut self) {
-        self.publish_layout(|_| {});
-    }
-
-    fn publish_layout(&mut self, edit: impl FnOnce(&mut report::RegionLayout)) {
+    // The original mm is the only structural writer. Publish the revision
+    // together with its permission and origin edits, including remap rollback.
+    fn publish_layout(&mut self, edit: impl FnOnce(&mut region_layout::RegionLayout)) {
         self.layout_revision = self.layout_revision.wrapping_add(1);
-        {
-            let mut layout = self.region_layout.write();
-            edit(&mut layout);
+        self.region_layout.edit(|layout| {
+            edit(layout);
             layout.revision = self.layout_revision;
-        }
+        });
         if self.layout_revision == 0 {
             self.invalidate_report_layout_cache();
             if let Some((generation, _, _)) = &mut *self.report_cache.borrow_mut() {

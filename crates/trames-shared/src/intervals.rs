@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Compact half-open ranges used by VMA ownership, policy and view publication.
 //! No per-page allocation, host locks or page access.
-use alloc::{collections::BTreeMap, vec::Vec};
+mod index;
+use alloc::vec::Vec;
+pub use index::Index;
+#[cfg(feature = "hosted")]
+type Runs<T> = alloc::collections::BTreeMap<u64, T>;
+#[cfg(not(feature = "hosted"))]
+type Runs<T> = Index<T>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Ranges(BTreeMap<u64, u64>);
+pub struct Ranges(Runs<u64>);
 impl Ranges {
-    pub fn spans(&self) -> &BTreeMap<u64, u64> {
+    pub fn spans(&self) -> &Runs<u64> {
         &self.0
     }
     pub fn end_at(&self, address: u64) -> Option<u64> {
@@ -74,7 +80,7 @@ impl Ranges {
     /// Apply only edited spans of the original index to a retained reader.
     /// Edits can overlap, cancel, join neighbours or split an old interval.
     pub fn refresh(&mut self, source: &Self, changes: &mut Self) {
-        for (a, b) in core::mem::take(&mut changes.0) {
+        for (&a, &b) in &core::mem::take(&mut changes.0) {
             self.remove(a, b);
             for (lo, hi) in source.pieces(a, b) {
                 self.insert(lo, hi);
@@ -86,13 +92,13 @@ impl Ranges {
 /// Disjoint runs with identical adjacent attributes coalesced.
 #[derive(Clone)]
 pub struct Regions<P> {
-    ranges: BTreeMap<u64, (u64, P)>,
+    ranges: Runs<(u64, P)>,
     virtual_bytes: u64,
 }
 impl<P> Default for Regions<P> {
     fn default() -> Self {
         Self {
-            ranges: BTreeMap::new(),
+            ranges: Runs::default(),
             virtual_bytes: 0,
         }
     }

@@ -10,6 +10,8 @@ extern crate alloc;
 mod arena;
 mod bytes;
 mod locals;
+#[path = "../../../../crates/trames-memory/src/region_layout.rs"]
+mod region_layout;
 mod stream;
 use alloc::{sync::Arc, vec::Vec};
 use core::{
@@ -88,6 +90,7 @@ impl Wake for WakeCount {
 }
 #[no_mangle]
 pub extern "C" fn kernel_probe() -> u32 {
+    arena::isolated(retained_layout);
     match transaction().and_then(|()| stream::probe()) {
         Ok(()) if arena::UNDER_GATE.load(Relaxed) => 181,
         Ok(()) => {
@@ -2546,6 +2549,80 @@ fn hash_tables() -> Result<(), u32> {
         return Err(248);
     }
     Ok(())
+}
+
+fn retained_layout() {
+    use region_layout::{Mapping, MappingFileInfo, MappingRoot, Origin, RegionLayout};
+    use trames_execution::memory::Permissions;
+    use trames_shared::state::SingleWriter;
+    let layout = SingleWriter::new(RegionLayout::default());
+    layout.edit(|mm| {
+        mm.revision = 1;
+        mm.replace(0x1000, 0x9000, Some(Permissions::RW));
+        for (i, origin) in [
+            Origin::Stack,
+            Origin::Vdso,
+            Origin::Vvar,
+            Origin::SharedAnon(8),
+            Origin::Other,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let base = 0x1000 + (i as u64) * 4096;
+            mm.origins.insert(
+                base,
+                Mapping {
+                    origin,
+                    shared: i == 3,
+                    ..Mapping::private(base + 4096)
+                },
+            );
+        }
+        mm.origins.insert(
+            0x6000,
+            Mapping {
+                origin: Origin::File(MappingFileInfo {
+                    device: 1,
+                    inode: 9,
+                    path: Arc::from(&b"/root/data"[..]),
+                    path_mount: Some(1),
+                }),
+                offset: 0x1000,
+                ..Mapping::private(0x9000)
+            },
+        );
+    });
+    let kept = layout.read();
+    assert_eq!(kept.vm_sizes().stack, 4096);
+    assert!(kept.origins.vvar_at(0x3001));
+    let rights = [(0x7000, 0x8000, Some(Permissions::R))];
+    assert!(!kept.admits(7, &rights, 0, |_| {}));
+    assert!(kept.admits(8, &rights, 0, |_| {}));
+    let before = kept.maps(Some(0x1000));
+    let root = MappingRoot {
+        mount: 1,
+        path: Arc::from(&b"/root"[..]),
+    };
+    layout.edit(|mm| {
+        assert!(!PREEMPT.disabled());
+        let moved = mm.origins.moved(0x7000, 4096, 0xa000, 8192);
+        mm.replace(0x7000, 0x8000, None);
+        mm.replace(0xa000, 0xc000, Some(Permissions::R));
+        mm.origins.extend(moved);
+        mm.revision += 1;
+    });
+    let current = layout.read();
+    assert_eq!(current.revision, 2);
+    assert_eq!(current.origins.spans().get(&0xa000).unwrap().offset, 0x2000);
+    assert_eq!(current.origins.spans().get(&0x8000).unwrap().offset, 0x3000);
+    assert_eq!(current.index.at(0x7000), None);
+    let text = current.describe_maps(None, true, Some(&root), |_, _, _, _, _| {});
+    let rendered = core::str::from_utf8(&text).unwrap();
+    assert!(rendered.contains("/data") && !rendered.contains("/root/data"));
+    assert_eq!(kept.revision, 1);
+    assert_eq!(kept.maps(Some(0x1000)), before);
+    assert_eq!(kept.index.at(0x7000), Some(Permissions::RW));
 }
 
 fn interval_index() -> Result<(), u32> {

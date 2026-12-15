@@ -680,7 +680,7 @@ impl Memory {
                     |c| c.snapshot.dirty_pages.clone(),
                 ),
             frames,
-            reservations: parking_lot::RwLock::new(self.reservations.clone()),
+            reservations: trames_shared::state::SingleWriter::new(self.reservations.clone()),
             code_epoch: registry.code_epoch.clone(),
             users: self.parallel_users.clone(),
         };

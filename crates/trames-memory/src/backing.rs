@@ -973,13 +973,13 @@ impl Memory {
         self.check_backed_mapping(address, len, fixed)?;
         let source = &objects[0];
         let origin = if let Some(info) = source.proc_file() {
-            proc_maps::Origin::File(info)
+            region_layout::Origin::File(info)
         } else if let Some(id) = source.proc_shmem_inode() {
-            proc_maps::Origin::SharedAnon(id)
+            region_layout::Origin::SharedAnon(id)
         } else {
-            proc_maps::Origin::Other
+            region_layout::Origin::Other
         };
-        let mapping = proc_maps::Mapping {
+        let mapping = region_layout::Mapping {
             end: address + len,
             offset: source.parallel_domain_offset().unwrap_or(0),
             origin,
@@ -1002,8 +1002,7 @@ impl Memory {
             self.unmap_inner(address, end)?;
         }
         self.install_anonymous(address, end, permissions)?;
-        self.region_layout.write().origins.insert(address, mapping);
-        self.advance_layout_revision();
+        self.publish_layout(|layout| layout.origins.insert(address, mapping));
         if objects.len() == 1 && len > PAGE_SIZE {
             self.install_provider(address, end, objects[0].clone(), shared_mapping, None);
         } else {
@@ -1246,8 +1245,7 @@ impl Memory {
             }
             self.map_backed(new, objects, true, permissions, false)?;
         }
-        self.region_layout.write().origins.extend(origins);
-        self.advance_layout_revision();
+        self.publish_layout(|layout| layout.origins.extend(origins));
         self.attachments.0.extend(attachments);
         self.vma_policy.extend(policy);
         self.locks.finish_move(new, len, new, len, locks);
@@ -1320,16 +1318,14 @@ impl Memory {
                 // surviving source pages, preserving that same failure boundary.
                 self.remap_inner(new, new_len, old, new_len, false)?;
                 let (origins, policy, attachments, locks) = restore.unwrap();
-                self.region_layout.write().origins.extend(origins);
-                self.advance_layout_revision();
+                self.publish_layout(|layout| layout.origins.extend(origins));
                 self.vma_policy.extend(policy);
                 self.attachments.0.extend(attachments);
                 self.locks.finish_move(old, old_len, old, new_len, locks);
                 return Err(error);
             }
         }
-        self.region_layout.write().origins.extend(origins);
-        self.advance_layout_revision();
+        self.publish_layout(|layout| layout.origins.extend(origins));
         self.attachments.0.extend(moved);
         self.locks
             .finish_move(old, old_len, new, new_len, moved_locks);

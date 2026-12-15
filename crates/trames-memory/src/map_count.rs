@@ -2,8 +2,7 @@
 //! Preflight the final layout, never intermediate holes in a fixed replacement.
 //! A split counts virtual areas, independently of page descriptors and RSS.
 use super::*;
-use proc_maps::{Mapping, Mappings};
-type Edit = (u64, u64, Option<Permissions>);
+use region_layout::{Edit, Mapping, Mappings};
 
 impl Memory {
     /// Set the VMA policy for this mm and its future children. Lowering a
@@ -82,44 +81,11 @@ impl Memory {
             .max_map_count
             .as_ref()
             .map_or(MapCount::DEFAULT, MapCount::get) as usize;
-        let layout = self.region_layout.read();
-        let index = &layout.index;
-        // Two boundaries per edit or new origin. Remapping an existing
-        // metadata run can duplicate both boundary fragments.
-        let upper =
-            index.count() + 2 * (layout.origins.spans().len() + 2 * edits.len() + extra_origins);
-        if upper <= limit {
-            return Ok(());
-        }
-        let mut origins = layout.origins.clone();
-        edit_origins(&mut origins);
-        // Count each origin boundary strictly inside a rights run once.
-        // A file/name boundary coincident with a protection change is already
-        // counted by the permission index. No walk of guest pages is needed.
-        let extra = |origins: &Mappings, changes: &[Edit]| {
-            let at = |address| {
-                changes
-                    .iter()
-                    .find(|&&(a, b, _)| a <= address && address < b)
-                    .map_or_else(|| index.at(address), |e| e.2)
-            };
-            let mut previous = None;
-            let mut n = 0;
-            for &(base, ref m) in origins.spans() {
-                for edge in [base, m.end] {
-                    if edge > 0
-                        && previous != Some(edge)
-                        && at(edge).is_some_and(|p| Some(p) == at(edge - 1))
-                    {
-                        n += 1;
-                    }
-                    previous = Some(edge);
-                }
-            }
-            n
-        };
-        let projected = index.projected_count(edits) + extra(&origins, edits);
-        if projected <= limit || projected <= index.count() + extra(&layout.origins, &[]) {
+        if self
+            .region_layout
+            .read()
+            .admits(limit, edits, extra_origins, edit_origins)
+        {
             Ok(())
         } else {
             Err(MemoryError::Limit)
