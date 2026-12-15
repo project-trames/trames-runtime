@@ -6,7 +6,7 @@
 
 ## 网络
 
-- [共用 IP 规则](../../crates/trames-kernel-net/src/inet.rs)由 [Hosted 虚拟网络](../../crates/trames-net/src/virtualnet/sockets.rs)和 [Guest 本地流](../../guest/aarch64/files/unix/tcp.rs)共同使用。涵盖通配地址、IPv4 映射地址的对端呈现、未指定目的地址转回环和双栈绑定冲突。
+- [共用 IP 规则](../../crates/trames-kernel-net/src/inet.rs)由 [Hosted 虚拟网络](../../crates/trames-net/src/virtualnet/sockets.rs)和 [Guest 本地流](../../guest/common/unix/tcp.rs)共同使用。涵盖通配地址、IPv4 映射地址的对端呈现、未指定目的地址转回环和双栈绑定冲突。
 - 单 vCPU Guest 在本网络命名空间完成 AF_INET 与 AF_INET6 的 SOCK_STREAM 建立、绑定、自动分配端口、监听、连接、accept 和 accept4、地址查询、读写、半关闭及关闭。端口随最后一个套接字引用释放。支持 IPV6_V6ONLY、SO_REUSEADDR、SO_REUSEPORT，按四元组检查重复连接。非阻塞连接经 EINPROGRESS、poll 或 epoll 和 SO_ERROR 通知结果。监听队列满时等待者仅持弱引用，accept 腾出位置时推进，关闭监听端时唤醒。
 - 两端都在本机时用通用 Channel 传字节，复用已有的向量、批量消息、背压、信号、超时、页等待和就绪通知。IP 流不传递 Unix 文件描述符和凭据。TCP_NODELAY 和 keepalive 选项可设置、读取和继承。本地通道没有分包、重传、保活探测或 TIME_WAIT。非本地目的地址返回 ENETUNREACH，不创建宿主套接字、锁或线程。当前没有 UDP、外部 IP 包传输或宿主端口转发。
 

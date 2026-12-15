@@ -7,7 +7,7 @@
 ## 边界与生命周期
 
 - [宿主运行器](../../tests/abi/guest/arm_forward.h)只接受父进程明确传入、已在 127.0.0.1 监听的 IPv4 TCP 描述符和一个 Guest 目标端口。启动时覆盖镜像内的设备声明。默认无授权，Guest 不能选择宿主地址、描述符或缓冲区指针。macOS 的 SO_ACCEPTCONN 查询返回 ENOPROTOOPT，改用当前进程的套接字信息检查 TCP 监听状态。Linux 使用 SO_ACCEPTCONN。
-- [Guest 连接端点](../../guest/aarch64/files/unix/tcp/forward.rs)在监听成功后发出首次通知。每个入站连接占一个内部客户端和一个正常的服务端套接字。目标监听者、积压队列、accept、就绪、阻塞、关闭和错误均走现有 Guest TCP 与 Channel 路径。应用无需专用系统调用。父进程结束控制输入时，Guest 向 PID 1 发送 SIGTERM。
+- [Guest 连接端点](../../guest/common/unix/tcp/forward.rs)在监听成功后发出首次通知。每个入站连接占一个内部客户端和一个正常的服务端套接字。目标监听者、积压队列、accept、就绪、阻塞、关闭和错误均走现有 Guest TCP 与 Channel 路径。应用无需专用系统调用。父进程结束控制输入时，Guest 向 PID 1 发送 SIGTERM。
 - 数据放在第一个稀疏地址空间的 EL1 页表预留间隙，边界由编译期断言约束。8 个槽位各用两个 64 KiB 单向环，游标为可回绕的 32 位计数。两端以 release 发布有效范围，以 acquire 读取消费进度。发送环满时登记唤醒并复查消费游标，避免错过腾出空间的事件。普通发送默认批量上限为一环，保留监听端显式设置的 SO_SNDBUF。
 - 运行器沿用已有中断线程，通过 poll 等待事件。Guest 以 MMIO 通知宿主，宿主经 SPI 37 唤醒 Guest，同方向待处理位合并。宿主排空待发送数据后才关闭正常连接。上一代完成标记保留到下一代发布，避免旧中断重新挂接已退役的槽位。没有新增宿主锁、轮询线程或按连接分配线程。
 

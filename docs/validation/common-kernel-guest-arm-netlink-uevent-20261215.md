@@ -6,7 +6,7 @@ M6，Runtime `bb636168`。可写 /var/lib 下 Debian 的 systemd-logind 已能�
 
 ## 协议与资源
 
-- [Guest Netlink](../../guest/aarch64/files/unix/route.rs) 在同一网络命名空间按协议分配端口，绑定、自动分配、连接和断开、单播、组播、订阅、报错、等待都跟随打开的套接字。地址导入允许 128 字节 sockaddr_storage，Unix 地址仍由自己的解析器限制长度。最初 PID 1 在设置回环地址时传 128 字节，过早拒绝使 sd-netlink 触发断言。
+- [Guest Netlink](../../guest/common/unix/route.rs) 在同一网络命名空间按协议分配端口，绑定、自动分配、连接和断开、单播、组播、订阅、报错、等待都跟随打开的套接字。地址导入允许 128 字节 sockaddr_storage，Unix 地址仍由自己的解析器限制长度。最初 PID 1 在设置回环地址时传 128 字节，过早拒绝使 sd-netlink 触发断言。
 - [通用网络层](../../crates/trames-kernel-net/src/netlink/uevent.rs) 编码事件及 ACK。Guest 的 sysfs 以实际挂载树确定 cpu0/uevent 和 kernel/uevent_seqnum，合成事件只在该实例内分发。向内核端口注入事件要求创建时和发送时均具备 SYS_ADMIN，指定用户目的端需要 NET_ADMIN。权限和报文字段参考 Linux [kobject](https://github.com/torvalds/linux/blob/master/lib/kobject_uevent.c) 与 [Netlink](https://github.com/torvalds/linux/blob/master/net/netlink/af_netlink.c)。
 - [经典 BPF](../../crates/trames-kernel-net/src/filter.rs) 的验证和执行由 Hosted 与 Guest 共享。接收端过滤后再入队，支持查询、替换、锁定、移除，MSG_PEEK 与控制消息截断沿用同一编码。实测 Linux 单播过滤器返回 4 时，6 字节发送和接收都返回 4。
 - 移除 Guest 的 256 个套接字、128 组 SCM_RIGHTS、128 条回复等固定额度。套接字受文件描述符、文件对象和内存额度约束，在途描述符按真实 uid 计数，队列按发送或接收缓冲区、记录开销及 Unix 数据报策略分配。冷页测试显式申请一块大小的发送窗口。普通读写不走宿主套接字。

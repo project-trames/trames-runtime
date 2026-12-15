@@ -8,7 +8,7 @@
 
 - [共用编解码](../../crates/trames-kernel-net/src/netlink.rs)提供 sockaddr_nl、报文和属性、链路、地址及路由编码。[Hosted 网络](../../crates/trames-net/src/rtnetlink.rs)继续持有可变拓扑，沿用已有的权限、名字空间和通知机制。
 - [只读查询](../../crates/trames-kernel-net/src/netlink/route.rs)从传入的接口和路由快照生成 RTM_GETLINK、RTM_GETADDR 和 RTM_GETROUTE 的分段结果，支持按名字或索引查找链路、按地址族枚举和按目的地址查路由，返回序号、端口、ACK、NLMSG_ERROR 与 NLMSG_DONE。回复按接收预算和记录上限整批入队，超限返回 ENOBUFS，不留半份结果。
-- [单 vCPU Guest](../../guest/aarch64/files/unix/route.rs)支持 AF_NETLINK 的 RAW 和 DGRAM 两种 NETLINK_ROUTE 端点。端口按打开的套接字持有，最后引用释放后可复用。复用已有的消息收发、向量、批量收发、页等待、超时、信号和 epoll 唤醒。内核凭据为三个零，SO_TIMESTAMP 可设置但内核回复不附带时间戳。没有新增宿主锁或线程。
+- [单 vCPU Guest](../../guest/common/unix/route.rs)支持 AF_NETLINK 的 RAW 和 DGRAM 两种 NETLINK_ROUTE 端点。端口按打开的套接字持有，最后引用释放后可复用。复用已有的消息收发、向量、批量收发、页等待、超时、信号和 epoll 唤醒。内核凭据为三个零，SO_TIMESTAMP 可设置但内核回复不附带时间戳。没有新增宿主锁或线程。
 - 当前快照只有 lo、127.0.0.1/8、::1/128 和相应本地路由。没有向 Guest 提供宿主地址。此处只验证查询，尚未接入外部网卡、IP 数据通路、路由配置、组播订阅、其他 Netlink 协议或用户端口互发。code-server 仍提示无法取得可用 MAC 和发行版信息。lo 的全零 MAC 与原生 Linux 对照一致。
 
 ## 服务与持久化

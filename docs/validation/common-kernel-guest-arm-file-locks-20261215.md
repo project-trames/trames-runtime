@@ -22,7 +22,7 @@
 
 初次复测沿用 8 KiB 文件预算，SQLite 能加锁后写入超出预算，出现 SQLITE_FULL 和 ENOSPC。最终测试改用 1 MiB 测试卷，产品配额未变。嵌套 KVM 的 SQLite 双进程测试曾触发普通五秒看门狗，最终使用现有的 30 秒服务测试看门狗。没有修改发行包或应用内超时。
 
-HVF 仍有 `uv_interface_addresses` 错误 97。用同一 Node 在原生 ARM64 Linux 调用 `os.networkInterfaces()`，观察到 AF_NETLINK、SOCK_RAW、NETLINK_ROUTE，随后是 bind、getsockname、RTM_GETLINK 和 RTM_GETADDR 的分段应答及 NLMSG_DONE。当前 [Guest socket 入口](../../guest/aarch64/files/unix.rs)只接受 AF_UNIX。后续需基于 Guest 的接口状态处理路由查询。尚未验证浏览器编辑、长时间运行和 Windows WHPX。
+HVF 仍有 `uv_interface_addresses` 错误 97。用同一 Node 在原生 ARM64 Linux 调用 `os.networkInterfaces()`，观察到 AF_NETLINK、SOCK_RAW、NETLINK_ROUTE，随后是 bind、getsockname、RTM_GETLINK 和 RTM_GETADDR 的分段应答及 NLMSG_DONE。当前 [Guest socket 入口](../../guest/common/unix/mod.rs)只接受 AF_UNIX。后续需基于 Guest 的接口状态处理路由查询。尚未验证浏览器编辑、长时间运行和 Windows WHPX。
 
 ## 回归与复现
 
