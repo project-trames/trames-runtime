@@ -158,8 +158,8 @@ fn reset_hand_is_published_before_another_shared_thread_can_deliver_it() {
 fn host_root_signal_uses_guest_pending_delivery_without_signalling_other_jobs() {
     struct Control(Option<u32>);
     impl GuestOutput for Control {
-        fn source_console(&mut self) -> std::sync::Arc<dyn trames_vfs::ConsoleIo> {
-            std::sync::Arc::new(trames_vfs::CapturedConsole::default())
+        fn source_console(&mut self) -> alloc::sync::Arc<dyn trames_vfs::ConsoleIo> {
+            alloc::sync::Arc::new(trames_vfs::CapturedConsole::default())
         }
 
         fn root_signal(&mut self) -> Option<u32> {
@@ -204,7 +204,7 @@ fn host_root_signal_uses_guest_pending_delivery_without_signalling_other_jobs() 
 
 #[test]
 fn host_spawn_loads_literal_argv_and_reports_group_completion() {
-    use std::sync::atomic::Ordering;
+    use core::sync::atomic::Ordering;
     let mut k = kernel();
     let mut root = process();
     let mut image = vec![0u8; 140];
@@ -278,8 +278,8 @@ fn host_spawn_loads_literal_argv_and_reports_group_completion() {
 fn host_command_signal_is_scoped_to_its_process_group() {
     struct Control;
     impl GuestOutput for Control {
-        fn source_console(&mut self) -> std::sync::Arc<dyn trames_vfs::ConsoleIo> {
-            std::sync::Arc::new(trames_vfs::CapturedConsole::default())
+        fn source_console(&mut self) -> alloc::sync::Arc<dyn trames_vfs::ConsoleIo> {
+            alloc::sync::Arc::new(trames_vfs::CapturedConsole::default())
         }
 
         fn host_signal(&mut self) -> Option<(u32, u32)> {
@@ -291,12 +291,12 @@ fn host_command_signal_is_scoped_to_its_process_group() {
     }
     struct Signal(bool);
     impl GuestOutput for Signal {
-        fn source_console(&mut self) -> std::sync::Arc<dyn trames_vfs::ConsoleIo> {
-            std::sync::Arc::new(trames_vfs::CapturedConsole::default())
+        fn source_console(&mut self) -> alloc::sync::Arc<dyn trames_vfs::ConsoleIo> {
+            alloc::sync::Arc::new(trames_vfs::CapturedConsole::default())
         }
 
         fn host_signal(&mut self) -> Option<(u32, u32)> {
-            if std::mem::take(&mut self.0) {
+            if core::mem::take(&mut self.0) {
                 Some((2, 2))
             } else {
                 None
@@ -407,7 +407,8 @@ fn solo_cpu_can_adopt_its_vm_futex_waiter_but_not_an_unrelated_vm() {
 }
 #[test]
 fn solo_cpu_adopts_inherited_tcp_waiter_but_not_unrelated_socket_waiter() {
-    use std::net::{Ipv4Addr, TcpListener};
+    use core::net::Ipv4Addr;
+    use std::net::TcpListener;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let mut k = kernel();
     let mut cpu = process();
@@ -1559,7 +1560,7 @@ fn process_with_presence(presence: Arc<trames_kernel::task::Presence>) -> Box<Pr
         space: Default::default(),
         #[cfg(all(test, trames_interpreter_conformance))]
         rekey: None,
-        membarrier_registered: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        membarrier_registered: Arc::new(core::sync::atomic::AtomicU32::new(0)),
         limits,
         oom: Arc::new(trames_vfs::OomTask::default()),
         seccomp: seccomp::Seccomp::default(),
@@ -1572,7 +1573,7 @@ fn process_with_presence(presence: Arc<trames_kernel::task::Presence>) -> Box<Pr
 #[test]
 #[ignore = "manual fixed-cohort preparation benchmark; not Firefox acceptance"]
 fn cohort_preparation_profile() {
-    use std::hint::black_box;
+    use core::hint::black_box;
     const TASKS: u32 = 128;
     const ROUNDS: u64 = 4096;
     let mut k = kernel();
@@ -1649,26 +1650,26 @@ fn process_table_churn_profile() {
     let began = Instant::now();
     for _ in 0..ROUNDS {
         for id in 1..=TASKS {
-            let p = std::hint::black_box(values.remove(&id).unwrap());
+            let p = core::hint::black_box(values.remove(&id).unwrap());
             values.insert(id, p);
         }
     }
     let value_seconds = began.elapsed().as_secs_f64();
-    assert_eq!(std::hint::black_box(&values).len(), TASKS as usize);
+    assert_eq!(core::hint::black_box(&values).len(), TASKS as usize);
     drop(values);
     let mut pointers: BTreeMap<_, _> = (1..=TASKS).map(|id| (id, process())).collect();
     let began = Instant::now();
     for _ in 0..ROUNDS {
         for id in 1..=TASKS {
-            let p = std::hint::black_box(pointers.remove(&id).unwrap());
+            let p = core::hint::black_box(pointers.remove(&id).unwrap());
             pointers.insert(id, p);
         }
     }
     let pointer_seconds = began.elapsed().as_secs_f64();
-    assert_eq!(std::hint::black_box(&pointers).len(), TASKS as usize);
+    assert_eq!(core::hint::black_box(&pointers).len(), TASKS as usize);
     println!(
             "process_table tasks={TASKS} rounds={ROUNDS} state_bytes={} value_seconds={value_seconds:.6} pointer_seconds={pointer_seconds:.6}",
-            std::mem::size_of::<Process>()
+            core::mem::size_of::<Process>()
         );
 }
 #[test]
@@ -1707,7 +1708,7 @@ fn host_pty_keyboard_and_resize_signals_are_scoped_to_the_foreground_session() {
     }
     pair.resize_from_host(40, 120);
     pair.host_signals
-        .store(1 << 1, std::sync::atomic::Ordering::Relaxed);
+        .store(1 << 1, core::sync::atomic::Ordering::Relaxed);
     let mut foreground = process();
     foreground.set_session(9);
     foreground.set_group(3);
@@ -1727,12 +1728,13 @@ fn host_pty_keyboard_and_resize_signals_are_scoped_to_the_foreground_session() {
         assert!(!k.processes.read(&id).signals.io.inbox.contains_key(&28));
     }
     assert_eq!(
-        pair.host_signals.load(std::sync::atomic::Ordering::Relaxed),
+        pair.host_signals
+            .load(core::sync::atomic::Ordering::Relaxed),
         0
     );
     assert!(!pair
         .host_resize_pending
-        .load(std::sync::atomic::Ordering::Relaxed));
+        .load(core::sync::atomic::Ordering::Relaxed));
 }
 pub(super) fn kernel() -> Kernel {
     Kernel {
@@ -1802,8 +1804,8 @@ pub(super) fn kernel() -> Kernel {
         task_ids: Default::default(),
         started: Instant::now(),
         instructions: 0,
-        boot_time: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        boot_time: trames_shared::time::SystemTime::now()
+            .duration_since(trames_shared::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs(),
         context_switches: 0,
@@ -1824,7 +1826,7 @@ pub(super) fn kernel() -> Kernel {
         profile_syscalls: false,
         idle: Duration::ZERO,
         load: Arc::default(),
-        next_resource: Arc::new(std::sync::atomic::AtomicU64::new(2)),
+        next_resource: Arc::new(core::sync::atomic::AtomicU64::new(2)),
         timers: Default::default(),
         native: trames_accel::native::Registry::default(),
         gpu_budget: trames_vulkan::Budget::default(),
@@ -1997,7 +1999,7 @@ fn proc_mapping_cache_never_freezes_argv_fds_or_credentials_and_retires_dead_vms
 
 #[test]
 fn proc_residency_queries_each_real_owner_once_and_refreshes_live_values() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicUsize, Ordering};
     #[derive(Clone)]
     #[repr(align(4096))]
     struct AlignedPage([u8; 4096]);
@@ -2534,7 +2536,7 @@ fn native_workers_execute_shared_atomic_guest_loops_and_account_the_budget() {
     assert!(k.parallel_memory.metrics.readonly_private_views > 0);
     // Without a startup barrier the host may schedule these finite tasks
     // consecutively. Real SMP publication fixtures require overlapping work.
-    assert!(k.workers.peak.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    assert!(k.workers.peak.load(core::sync::atomic::Ordering::Relaxed) > 0);
 }
 fn spinning_peers() -> Kernel {
     let mut p = process();
@@ -2691,7 +2693,7 @@ fn original_birth_and_dispatch_feed_the_existing_queue_without_a_kernel() {
     let mut registry = k.parallel_memory.share();
     // Keep the actual session executors alive while removing the Kernel
     // and its entire task table. No replacement resource service is made.
-    let mut workers = std::mem::replace(&mut k.workers, crate::workers::Pool::new(0));
+    let mut workers = core::mem::replace(&mut k.workers, crate::workers::Pool::new(0));
     let control = Arc::new(crate::workers::Control::new(20_000));
     let epoch = crate::run_queue::Epoch::with_events(control.clone(), workers.events(), true);
     drop(k);
@@ -2861,8 +2863,8 @@ fn pure_queries_run_on_source_with_blocked_peers() {
             self.0 += 1;
             Ok(HostState::Running)
         }
-        fn source_console(&mut self) -> std::sync::Arc<dyn trames_vfs::ConsoleIo> {
-            std::sync::Arc::new(trames_vfs::CapturedConsole::default())
+        fn source_console(&mut self) -> alloc::sync::Arc<dyn trames_vfs::ConsoleIo> {
+            alloc::sync::Arc::new(trames_vfs::CapturedConsole::default())
         }
 
         fn write(&mut self, _: OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
@@ -3024,8 +3026,8 @@ fn continuous_peers_cancel_at_control_checkpoints_and_commit_the_exact_budget() 
                 progressed || Instant::now() >= self.1,
             ))
         }
-        fn source_console(&mut self) -> std::sync::Arc<dyn trames_vfs::ConsoleIo> {
-            std::sync::Arc::new(trames_vfs::CapturedConsole::default())
+        fn source_console(&mut self) -> alloc::sync::Arc<dyn trames_vfs::ConsoleIo> {
+            alloc::sync::Arc::new(trames_vfs::CapturedConsole::default())
         }
 
         fn write(&mut self, _: OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
@@ -3184,7 +3186,8 @@ fn socket_timeout_wakes_continuous_peers_but_not_stopped_or_runnable_tasks() {
 }
 #[test]
 fn worker_tcp_waits_do_not_keep_owner_socket_polling_or_reset_deadlines() {
-    use std::net::{Ipv4Addr, TcpListener};
+    use core::net::Ipv4Addr;
+    use std::net::TcpListener;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let k = spinning_peers();
     let mut custody = k.processes.get_mut(&1).unwrap();
@@ -3245,7 +3248,7 @@ fn prctl_seccomp_modes_translate_to_syscall_operations() {
 }
 #[test]
 fn process_vm_cpu_return_keeps_the_request_and_rebinds_its_executor() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicUsize, Ordering};
     for early in [true, false] {
         let mut k = kernel();
         k.processes.insert(1, process());
@@ -3733,13 +3736,13 @@ fn original_group_completion_uses_final_thread_or_first_group_exit_status() {
         let mut child = k.processes.remove(&2).unwrap();
         k.syscall(2, &mut child, 220, [0x10f00, 0, 0, 0, 0, 0], &mut output)
             .unwrap();
-        let status = Arc::new(std::sync::atomic::AtomicI32::new(-1));
+        let status = Arc::new(core::sync::atomic::AtomicI32::new(-1));
         child.family.bind_host_status(status.clone());
         k.publish_io_tasks(Some((2, &child)));
         k.exit_one(2, &mut child, 11 << 8);
         assert!(!child.auto_reap);
         assert_eq!(child.wait_event.pending(), None);
-        assert_eq!(status.load(std::sync::atomic::Ordering::Relaxed), -1);
+        assert_eq!(status.load(core::sync::atomic::Ordering::Relaxed), -1);
         let event = child.wait_event.clone();
         k.processes.insert(2, child);
         let mut peer = k.processes.remove(&3).unwrap();
@@ -3754,7 +3757,7 @@ fn original_group_completion_uses_final_thread_or_first_group_exit_status() {
         }
         let expected = if group_exit { 31 } else { 37 } << 8;
         assert_eq!(event.pending(), Some(expected));
-        assert_eq!(status.load(std::sync::atomic::Ordering::Relaxed), expected);
+        assert_eq!(status.load(core::sync::atomic::Ordering::Relaxed), expected);
         assert!(matches!(k.processes.read(&2).state, State::Zombie(s) if s == expected));
     }
 }
@@ -3890,7 +3893,7 @@ fn failed_blocked_epoll_clears_deadline_and_restores_its_temporary_signal_mask()
 }
 #[test]
 fn indefinite_poll_waits_keep_host_stdin_as_an_external_source() {
-    struct Input(Arc<std::sync::atomic::AtomicBool>);
+    struct Input(Arc<core::sync::atomic::AtomicBool>);
     impl GuestOutput for Input {
         fn source_console(&mut self) -> Arc<dyn trames_vfs::ConsoleIo> {
             let ready = self.0.clone();
@@ -3899,7 +3902,7 @@ fn indefinite_poll_waits_keep_host_stdin_as_an_external_source() {
                 |_, bytes| Ok(bytes.len()),
                 move |stream, events| {
                     let ready = if stream == trames_vfs::ConsoleStream::Input {
-                        u16::from(ready.load(std::sync::atomic::Ordering::Relaxed))
+                        u16::from(ready.load(core::sync::atomic::Ordering::Relaxed))
                     } else {
                         4
                     };
@@ -3912,7 +3915,7 @@ fn indefinite_poll_waits_keep_host_stdin_as_an_external_source() {
             Ok(bytes.len())
         }
         fn stdin_ready(&mut self) -> std::io::Result<bool> {
-            Ok(self.0.load(std::sync::atomic::Ordering::Relaxed))
+            Ok(self.0.load(core::sync::atomic::Ordering::Relaxed))
         }
     }
     for number in [73, 72, 22, 441] {
@@ -3936,7 +3939,7 @@ fn indefinite_poll_waits_keep_host_stdin_as_an_external_source() {
                 8,
             ]
         };
-        let mut input = Input(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let mut input = Input(Arc::new(core::sync::atomic::AtomicBool::new(false)));
         k.call(1, &mut p, number, a, &mut input);
         assert!(matches!(p.state, State::Blocked(n, _) if n == number));
         assert_eq!(p.linux.vfs.live_sockets(), 0);
@@ -3947,7 +3950,7 @@ fn indefinite_poll_waits_keep_host_stdin_as_an_external_source() {
             write_u64(&mut p.memory, 0x1000, u32::MAX as u64).unwrap();
             assert!(Kernel::waits_for_host_stdin(&p));
         }
-        input.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        input.0.store(true, core::sync::atomic::Ordering::Relaxed);
         k.call(1, &mut p, number, a, &mut input);
         assert!(matches!(p.state, State::Ready));
         assert_eq!(p.cpu.x(0), 1);
@@ -3962,7 +3965,7 @@ fn indefinite_poll_waits_keep_host_stdin_as_an_external_source() {
         &mut p,
         73,
         [0x1000, 1, 0, 0, 0, 0],
-        &mut Input(Arc::new(std::sync::atomic::AtomicBool::new(false))),
+        &mut Input(Arc::new(core::sync::atomic::AtomicBool::new(false))),
     );
     assert!(matches!(p.state, State::Blocked(73, _)));
     assert!(!Kernel::waits_for_host_stdin(&p));

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original group termination readiness; no task body or executor is owned here.
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, Weak};
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::{sync::Arc, sync::Weak};
+use std::sync::Mutex;
 use trames_kernel::task_control::Group;
 use trames_shared::{IoSignal, IoSubscription, IoWake, Readiness};
 
@@ -61,11 +62,11 @@ impl ExitGroups {
         };
         let mut groups = self.groups.lock().unwrap();
         let old = match groups.watches.entry(key) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
+            alloc::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(watch);
                 None
             }
-            std::collections::btree_map::Entry::Occupied(_) => Some(watch),
+            alloc::collections::btree_map::Entry::Occupied(_) => Some(watch),
         };
         drop(groups);
         drop(old);
@@ -96,7 +97,7 @@ impl ExitGroups {
     pub fn take(&self) -> Vec<Arc<Group>> {
         let mut result = Vec::new();
         let mut groups = self.groups.lock().unwrap();
-        let pending = std::mem::take(&mut groups.pending);
+        let pending = core::mem::take(&mut groups.pending);
         let mut dead = Vec::new();
         for key in pending {
             let Some(watch) = groups.watches.get(&key) else {

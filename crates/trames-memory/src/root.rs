@@ -21,7 +21,7 @@ impl crate::Memory {
     /// structural owner, so its already-owned task body supplies custody.
     pub fn subscribe_custody(
         &self,
-        signal: &std::sync::Arc<trames_shared::IoSignal>,
+        signal: &alloc::sync::Arc<trames_shared::IoSignal>,
     ) -> Option<trames_shared::IoSubscription> {
         self.shared.as_ref().map(|root| root.subscribe(signal))
     }

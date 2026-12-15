@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hosted memory adapter for process_vm and ptrace word access.
-use std::sync::Arc;
+use alloc::sync::Arc;
 use trames_kernel::{
     process_vm::{Local, Scratch, Transfer},
     user_access::{Failure, UserMemory},

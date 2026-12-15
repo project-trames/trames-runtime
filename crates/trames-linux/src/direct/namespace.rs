@@ -114,7 +114,7 @@ pub(super) fn import(
     a: [u64; 6],
     memory: &mut impl CpuMemory,
     check_mount_admin: impl FnOnce() -> Result<(), Errno>,
-    mount_idmap: impl FnOnce(u64) -> Result<std::sync::Arc<trames_vfs::MountIdmap>, Errno>,
+    mount_idmap: impl FnOnce(u64) -> Result<alloc::sync::Arc<trames_vfs::MountIdmap>, Errno>,
 ) -> Result<(Call, FileOutput), Errno> {
     let output = FileOutput::None;
     let call = match number {

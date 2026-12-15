@@ -79,7 +79,7 @@ impl Control {
         ring: &Arc<Uring>,
         files: &SharedFiles,
         memory: &mut impl CpuMemory,
-    ) -> std::result::Result<Result<u64>, PageFault> {
+    ) -> core::result::Result<Result<u64>, PageFault> {
         let mut access = Access {
             ring,
             files,

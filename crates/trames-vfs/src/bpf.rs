@@ -29,7 +29,7 @@ pub(super) struct Program {
 #[derive(Default)]
 pub(super) struct Registry {
     next: u32,
-    programs: BTreeMap<u32, std::sync::Weak<Program>>,
+    programs: BTreeMap<u32, alloc::sync::Weak<Program>>,
 }
 impl Registry {
     fn publish(&mut self, kind: u32, code: Vec<Insn>) -> Result<Arc<Program>> {
@@ -229,7 +229,7 @@ impl DescriptorFactory {
             .bpf
             .programs
             .get(&id)
-            .and_then(std::sync::Weak::upgrade)
+            .and_then(alloc::sync::Weak::upgrade)
             .ok_or(Errno(2))?;
         let reserved = self.files.reserve()?;
         reserved.publish(
@@ -362,7 +362,7 @@ mod tests {
                 })
             })
             .collect();
-        let ids: std::collections::BTreeSet<_> = workers
+        let ids: alloc::collections::BTreeSet<_> = workers
             .into_iter()
             .map(|worker| worker.join().unwrap())
             .collect();
@@ -641,7 +641,7 @@ mod tests {
                 assert!(program.allows(context));
             }
             release
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(core::time::Duration::from_secs(5))
                 .unwrap();
             drop(program);
         });

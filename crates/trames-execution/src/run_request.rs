@@ -119,7 +119,8 @@ mod tests {
     }
     #[test]
     fn request_racing_entry_is_either_latched_or_kicks_the_original_run() {
-        use std::sync::{Arc, Barrier};
+        use alloc::sync::Arc;
+        use std::sync::Barrier;
         for _ in 0..256 {
             let r = Arc::new(Requests::default());
             let barrier = Arc::new(Barrier::new(2));

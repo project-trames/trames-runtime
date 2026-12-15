@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original task metadata input and one accepted output, independent of CPU custody.
 use crate::direct::file_input::{Bytes, Reader};
-use std::sync::Arc;
+use alloc::sync::Arc;
 use trames_memory::{CopiedOutput, CpuMemory, MemoryError, PageFault};
 use trames_vfs::{Credentials, Errno, KeyLease, KeyRegistry, SessionKeys, TaskName};
 #[cfg(test)]

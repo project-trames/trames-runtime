@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use crate::fuse::tests::{answer, mounted, open_file, receive, reply};
-use std::collections::VecDeque;
-use std::sync::{Mutex, Weak};
+use alloc::collections::VecDeque;
+use alloc::sync::Weak;
+use std::sync::Mutex;
 use trames_memory::{SyncCompletion, SyncExecutor};
 #[path = "buffered_tests.rs"]
 mod buffered_tests;
@@ -10,7 +11,7 @@ mod buffered_tests;
 struct Executor {
     this: Weak<Self>,
     jobs: Mutex<VecDeque<Box<Job>>>,
-    closed: std::sync::atomic::AtomicBool,
+    closed: core::sync::atomic::AtomicBool,
 }
 struct Job {
     executor: Weak<Executor>,
@@ -26,7 +27,7 @@ impl Drop for Job {
     }
 }
 impl SyncCompletion for Job {
-    fn complete(mut self: Box<Self>, result: std::result::Result<(), MemoryError>) {
+    fn complete(mut self: Box<Self>, result: core::result::Result<(), MemoryError>) {
         self.completion.take().unwrap().complete(result);
     }
     fn retry(self: Box<Self>) {
@@ -74,13 +75,13 @@ impl Executor {
     }
     fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
-        let jobs = std::mem::take(&mut *self.jobs.lock().unwrap());
+        let jobs = core::mem::take(&mut *self.jobs.lock().unwrap());
         drop(jobs);
     }
 }
-struct Done(Arc<Mutex<Option<std::result::Result<(), MemoryError>>>>);
+struct Done(Arc<Mutex<Option<core::result::Result<(), MemoryError>>>>);
 impl SyncCompletion for Done {
-    fn complete(self: Box<Self>, result: std::result::Result<(), MemoryError>) {
+    fn complete(self: Box<Self>, result: core::result::Result<(), MemoryError>) {
         *self.0.lock().unwrap() = Some(result);
     }
 }

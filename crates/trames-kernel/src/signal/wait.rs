@@ -139,7 +139,7 @@ impl<D: Copy> Wait<D> {
 mod hosted {
     use super::super::{CpuMemory, Errno, IoTask};
     use super::{Wait, WaitOutput};
-    use std::time::Instant;
+    use trames_shared::time::Instant;
     pub type SignalWait = Wait<Instant>;
     impl SignalWait {
         pub fn prepare(number: u32, a: [u64; 6], memory: &impl CpuMemory) -> Result<Self, Errno> {

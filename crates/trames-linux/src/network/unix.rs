@@ -24,7 +24,7 @@ pub(crate) fn prepare_transfer_cached<I: MessageIo>(
 impl Linux {
     pub(crate) fn local_network_vfs(
         vfs: &mut trames_vfs::Vfs,
-        socket: &std::rc::Rc<trames_vfs::LocalSocket>,
+        socket: &alloc::rc::Rc<trames_vfs::LocalSocket>,
         number: u64,
         a: [u64; 6],
         memory: &mut impl CpuMemory,
@@ -82,7 +82,7 @@ impl Linux {
 
 pub(crate) fn write_packet_vfs(
     vfs: &mut trames_vfs::Vfs,
-    socket: &std::rc::Rc<trames_vfs::LocalSocket>,
+    socket: &alloc::rc::Rc<trames_vfs::LocalSocket>,
     number: u32,
     args: [u64; 6],
     memory: &impl CpuMemory,
@@ -313,7 +313,7 @@ pub(crate) trait MessageIo {
 }
 struct OwnerMessage<'a> {
     vfs: &'a mut trames_vfs::Vfs,
-    socket: &'a std::rc::Rc<trames_vfs::LocalSocket>,
+    socket: &'a alloc::rc::Rc<trames_vfs::LocalSocket>,
     nonblocking: u32,
     datagram: Option<&'a DatagramState>,
 }
@@ -442,7 +442,7 @@ pub(crate) struct PreparedMessage<R> {
     args: [u64; 6],
     receive: bool,
     send: Option<(Vec<u8>, R, [u32; 3], bool)>,
-    pending: Option<std::sync::Arc<std::sync::Mutex<replay::Receive<R>>>>,
+    pending: Option<alloc::sync::Arc<std::sync::Mutex<replay::Receive<R>>>>,
 }
 fn resolve_credentials(
     io: &impl MessageIo,
@@ -481,7 +481,7 @@ pub(crate) fn prepare_message<I: MessageIo>(
     memory: &impl CpuMemory,
     io: &I,
 ) -> Option<Result<PreparedMessage<I::Rights>>> {
-    let deferred = std::cell::Cell::new(false);
+    let deferred = core::cell::Cell::new(false);
     let result = (|| {
         let receive = number == 212;
         let frame = Message::prepare(
@@ -638,7 +638,7 @@ impl<R: Clone + Default> PreparedMessage<R> {
         let control_size = self.frame.control_size;
         let vectors = &self.frame.vectors;
         let output = self.frame.output;
-        let deferred = std::cell::Cell::new(false);
+        let deferred = core::cell::Cell::new(false);
         let nonblocking = io.nonblocking();
         let result = (|| {
             if self.receive {

@@ -3,8 +3,9 @@
 //! No owner VFS, namespace Rc, or accepted descriptor number is transferred.
 use super::*;
 use crate::proc_time::Time;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::time::Duration;
+use trames_shared::time::Instant;
 
 static NEXT_VIEW: AtomicU64 = AtomicU64::new(1);
 
@@ -88,7 +89,7 @@ pub fn proc_task_id(part: &[u8]) -> Option<u32> {
     if !matches!(part.first(), Some(b'1'..=b'9')) {
         return None;
     }
-    std::str::from_utf8(part)
+    core::str::from_utf8(part)
         .ok()?
         .parse::<i32>()
         .ok()
@@ -168,8 +169,8 @@ impl Default for ProcCounters {
     fn default() -> Self {
         let origin = Instant::now();
         Self {
-            per_cpu: std::array::from_fn(|_| Time::new(origin)),
-            last_task: std::array::from_fn(|_| AtomicU64::new(0)),
+            per_cpu: core::array::from_fn(|_| Time::new(origin)),
+            last_task: core::array::from_fn(|_| AtomicU64::new(0)),
             switches: AtomicU64::new(0),
         }
     }
@@ -489,7 +490,7 @@ pub struct ProcResources {
     fs: FsHandle,
     paths: fs_context::PathSource,
     files: SharedFiles,
-    nodes: std::sync::Weak<SharedCell<pseudo::PseudoNodes>>,
+    nodes: alloc::sync::Weak<SharedCell<pseudo::PseudoNodes>>,
     namespaces: SharedNamespaceSnapshot,
 }
 impl Vfs {
@@ -564,7 +565,7 @@ impl ProcResources {
             if let Some(file) = info
                 .executable_file
                 .as_ref()
-                .and_then(std::sync::Weak::upgrade)
+                .and_then(alloc::sync::Weak::upgrade)
             {
                 info.executable = view.executable_display(&file);
             }
@@ -733,7 +734,7 @@ process_metadata! {
     seccomp: u32,
     seccomp_filters: usize,
     executable: Vec<u8>,
-    executable_file: Option<std::sync::Weak<ExecutableFile>>,
+    executable_file: Option<alloc::sync::Weak<ExecutableFile>>,
     mapped_bytes: usize,
     peak_resident_bytes: usize,
     virtual_bytes: u64,
@@ -744,7 +745,7 @@ process_metadata! {
     mutable_limits: Option<MutableLimits>,
     stack_limit: Option<u64>,
     address_space_limit: Option<u64>,
-    oom: std::sync::Weak<OomTask>,
+    oom: alloc::sync::Weak<OomTask>,
     pending: u64,
     shared_pending: u64,
     blocked: u64,
@@ -780,8 +781,8 @@ pub struct ProcessView {
     perf_domain: std::sync::OnceLock<crate::perf::Domain>,
     perf_cgroup: std::sync::OnceLock<CgroupTask>,
     perf_retired: parking_lot::Mutex<bool>,
-    perf_owned: std::sync::OnceLock<parking_lot::Mutex<Vec<std::sync::Weak<crate::perf::Event>>>>,
-    perf_exec: Arc<std::sync::atomic::AtomicU64>,
+    perf_owned: std::sync::OnceLock<parking_lot::Mutex<Vec<alloc::sync::Weak<crate::perf::Event>>>>,
+    perf_exec: Arc<core::sync::atomic::AtomicU64>,
     state: AtomicU32,
     counters: std::sync::OnceLock<Arc<ProcCounters>>,
 }
@@ -934,7 +935,7 @@ impl ProcessView {
         let events: Vec<_> = owned
             .lock()
             .iter()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(alloc::sync::Weak::upgrade)
             .collect();
         for event in events {
             event.task_control(enabled);
@@ -1298,7 +1299,8 @@ mod tests {
     }
     #[test]
     fn namespace_observation_on_a_worker_does_not_make_umount_busy() {
-        use std::{sync::mpsc, time::Duration};
+        use core::time::Duration;
+        use std::sync::mpsc;
         let mut owner = Vfs::default();
         owner.mkdir_at(AT_FDCWD, b"/mount", 0o755).unwrap();
         owner
@@ -1642,8 +1644,8 @@ mod tests {
     fn original_proc_fdinfo_read_observes_its_own_position_without_relocking() {
         let (send, receive) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            struct Source(std::sync::Weak<ProcessView>);
-            struct Task(std::sync::Weak<ProcessView>);
+            struct Source(alloc::sync::Weak<ProcessView>);
+            struct Task(alloc::sync::Weak<ProcessView>);
             impl ProcTask for Task {
                 fn identity(&self) -> u64 {
                     self.0.upgrade().unwrap().identity()
@@ -1734,7 +1736,7 @@ mod tests {
             send.send(()).unwrap();
         });
         receive
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(core::time::Duration::from_secs(5))
             .expect("original proc metadata must not deadlock its own position transaction");
         worker.join().unwrap();
     }

@@ -54,7 +54,7 @@ impl Group {
         if self.members.fetch_sub(1, Ordering::AcqRel) != 1 {
             return;
         }
-        let sets = std::mem::take(&mut *self.sets.lock().unwrap());
+        let sets = core::mem::take(&mut *self.sets.lock().unwrap());
         for set in sets.into_values().filter_map(|s| s.upgrade()) {
             let mut s = set.state.lock().unwrap();
             if let Some(r) = s.undo.remove(&(self as *const Self as usize)) {
@@ -73,7 +73,7 @@ impl Group {
     }
 }
 pub(super) fn clear_all(set: &Set, s: &mut State) {
-    for r in std::mem::take(&mut s.undo).into_values() {
+    for r in core::mem::take(&mut s.undo).into_values() {
         if let Some(g) = r.group.upgrade() {
             g.sets.lock().unwrap().remove(&(set as *const Set as usize));
         }

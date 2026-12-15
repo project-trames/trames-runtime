@@ -2,14 +2,9 @@
 //! Guest shmem ownership follows SharedFile's original resource, including
 //! native mappings and transferred FDs. No resource/accounting thread exists.
 use crate::Result;
-use std::{
-    collections::BTreeMap,
-    io,
-    sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
-        Arc, Mutex,
-    },
-};
+use alloc::{collections::BTreeMap, sync::Arc};
+use core::{sync::atomic::AtomicBool, sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed};
+use std::{io, sync::Mutex};
 use trames_memory::{
     CgroupMemoryContext, CgroupMemoryKind, CgroupPageCharge, CgroupReservation, MappedResidents,
     PAGE_SIZE,
@@ -17,7 +12,7 @@ use trames_memory::{
 use trames_shared::{SharedFile, SharedFileAccess, SharedFileAccounting, SharedFileCharge};
 struct Context(CgroupMemoryContext);
 impl trames_shared::SharedFileContext for Context {
-    fn enter(&self) -> Box<dyn std::any::Any> {
+    fn enter(&self) -> Box<dyn core::any::Any> {
         match self.0.enter_if_absent() {
             Some(scope) => Box::new(scope),
             None => Box::new(()),
@@ -29,8 +24,8 @@ pub(super) struct Page {
     pub owners: Arc<MappedResidents>,
     pub dirty: Arc<AtomicBool>,
     pub generation: Arc<AtomicU64>,
-    bytes: Mutex<(u64, std::sync::Weak<trames_memory::SharedPage>)>,
-    observers: Mutex<Vec<std::sync::Weak<crate::mapped::MappingState>>>,
+    bytes: Mutex<(u64, alloc::sync::Weak<trames_memory::SharedPage>)>,
+    observers: Mutex<Vec<alloc::sync::Weak<crate::mapped::MappingState>>>,
 }
 impl Default for Page {
     fn default() -> Self {
@@ -58,7 +53,7 @@ impl Page {
             .lock()
             .unwrap()
             .iter()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(alloc::sync::Weak::upgrade)
             .collect();
         for observer in observers {
             observer.changed(None);
@@ -293,7 +288,7 @@ impl SharedFileAccounting for Account {
     fn context(&self) -> Option<Arc<dyn trames_shared::SharedFileContext>> {
         Some(Arc::new(Context(CgroupMemoryContext::capture())))
     }
-    fn as_any(&self) -> &dyn std::any::Any {
+    fn as_any(&self) -> &dyn core::any::Any {
         self
     }
     fn reserve(
@@ -354,7 +349,7 @@ impl SharedFileCharge for Loan {
             self.discard_from(last);
         }
         self.committed = true;
-        Arc::new(std::mem::take(&mut self.pins))
+        Arc::new(core::mem::take(&mut self.pins))
     }
 }
 impl Loan {

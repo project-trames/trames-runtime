@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! An accepted asynchronous page resource, independent of its virtual aliases.
-use std::{
-    fmt,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-};
+use alloc::sync::Arc;
+use core::{fmt, sync::atomic::AtomicBool, sync::atomic::Ordering};
 use trames_shared::{IoSignal, IoSubscription, Readiness};
 
 /// Completion belongs to the original page request. All faulting actors may
@@ -67,7 +62,7 @@ impl PageWait {
         subscriptions.push(self.changed.subscribe(signal));
         subscriptions
     }
-    pub fn deadline(&self) -> Option<std::time::Instant> {
+    pub fn deadline(&self) -> Option<trames_shared::time::Instant> {
         self.resource
             .as_ref()
             .and_then(|resource| resource.deadline())
@@ -86,7 +81,7 @@ impl trames_shared::ResourceWait for PageWait {
     fn subscribe(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
         self.subscribe(signal)
     }
-    fn deadline(&self) -> Option<std::time::Instant> {
+    fn deadline(&self) -> Option<trames_shared::time::Instant> {
         self.deadline()
     }
 }

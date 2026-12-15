@@ -128,7 +128,8 @@ impl DirectSyscalls {
             let mut copy =
                 file::FileCopyout::new(&FileOutput::None, Ok(trames_vfs::FileValue::Count(0)));
             if args[0] != 0 {
-                let time = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                let time = match trames_shared::time::SystemTime::now()
+                    .duration_since(trames_shared::time::UNIX_EPOCH)
                 {
                     Ok(time) => time,
                     Err(_) => return Some(Err(Errno(5))),

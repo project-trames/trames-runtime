@@ -2,7 +2,7 @@
 //! ARM64 Linux resource usage from the guest execution clock and resident mm.
 use super::{ticks, times_bytes, Scope, Usage};
 use crate::{children::Children, signal::IoTask};
-use std::time::Duration;
+use core::time::Duration;
 use trames_memory::CpuMemory;
 use trames_vfs::Errno;
 
@@ -66,7 +66,7 @@ pub fn times(
 pub fn times_since(
     task: &IoTask,
     children: &Children,
-    started: std::time::Instant,
+    started: trames_shared::time::Instant,
     address: u64,
     memory: &mut impl CpuMemory,
 ) -> Result<u64, Errno> {

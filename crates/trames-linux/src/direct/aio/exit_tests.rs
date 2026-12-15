@@ -11,7 +11,7 @@ impl FileExecutor for Disk {
 }
 impl Disk {
     fn complete(&self) {
-        let requests = std::mem::take(&mut *self.0.lock().unwrap());
+        let requests = core::mem::take(&mut *self.0.lock().unwrap());
         for (work, result) in requests {
             result.complete(work.run());
         }

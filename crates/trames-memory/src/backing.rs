@@ -35,7 +35,7 @@ pub trait PageSource: Send + Sync {
     }
     /// A missing asynchronous page returns MemoryError::Pending with its
     /// original PageWait. Never block a CPU worker or encode a guest errno.
-    fn load(&self) -> Result<std::sync::Arc<SharedPage>, MemoryError>;
+    fn load(&self) -> Result<alloc::sync::Arc<SharedPage>, MemoryError>;
     /// Physical byte replacement, published with the provider's existing layout
     /// and version notification. Ordinary writes do not change this generation.
     fn generation(&self) -> u64 {
@@ -129,7 +129,7 @@ impl SyncRange {
     pub(crate) fn capture<'a>(
         objects: impl Iterator<Item = &'a Arc<dyn PageBacking>>,
     ) -> Result<Self, MemoryError> {
-        let mut synced = std::collections::BTreeSet::new();
+        let mut synced = alloc::collections::BTreeSet::new();
         Ok(Self {
             objects: objects
                 .filter(|b| b.sync_required() && b.sync_key().is_none_or(|key| synced.insert(key)))
@@ -161,13 +161,13 @@ impl SyncRange {
 /// Joined file writes still publish page-local state individually. Only
 /// contiguous, infallible notifications to the same owner may be combined.
 pub trait WriteDomain {
-    fn changed_range(&self, bytes: std::ops::Range<u64>);
+    fn changed_range(&self, bytes: core::ops::Range<u64>);
 }
 
 #[derive(Default)]
-pub struct JoinedWrites(Option<(Arc<dyn WriteDomain>, std::ops::Range<u64>)>);
+pub struct JoinedWrites(Option<(Arc<dyn WriteDomain>, core::ops::Range<u64>)>);
 impl JoinedWrites {
-    pub fn append(&mut self, domain: Arc<dyn WriteDomain>, bytes: std::ops::Range<u64>) {
+    pub fn append(&mut self, domain: Arc<dyn WriteDomain>, bytes: core::ops::Range<u64>) {
         if let Some((previous, run)) = &mut self.0 {
             if Arc::ptr_eq(previous, &domain) && run.end == bytes.start {
                 run.end = bytes.end;
@@ -285,11 +285,11 @@ pub trait PageBacking: Send + Sync {
     }
     /// Share resident physical bytes with workers. Provider metadata has its own
     /// synchronization; byte access keeps the existing SharedPage protocol.
-    fn shared_page(&self) -> Option<std::sync::Arc<SharedPage>> {
+    fn shared_page(&self) -> Option<alloc::sync::Arc<SharedPage>> {
         None
     }
     /// No byte read/allocation: a stable resource handle for deferred page-in.
-    fn page_source(&self) -> Option<std::sync::Arc<dyn PageSource>> {
+    fn page_source(&self) -> Option<alloc::sync::Arc<dyn PageSource>> {
         None
     }
     /// Joined snapshot metadata is unchanged when version() and check() match.
@@ -335,7 +335,7 @@ pub trait PageBacking: Send + Sync {
     /// generation. Some must cover EVERY version/check/storage/capability change
     /// in that interval. None requests the existing complete domain scan (also
     /// on layout/EOF changes or expired history). No byte-publication fence.
-    fn parallel_changes_since(&self, _generation: u64) -> Option<Vec<std::ops::Range<u64>>> {
+    fn parallel_changes_since(&self, _generation: u64) -> Option<Vec<core::ops::Range<u64>>> {
         None
     }
     /// Range hints use the selected metadata domain's token. Providers with a
@@ -343,7 +343,7 @@ pub trait PageBacking: Send + Sync {
     fn parallel_metadata_changes_since(
         &self,
         generation: u64,
-    ) -> Option<Vec<std::ops::Range<u64>>> {
+    ) -> Option<Vec<core::ops::Range<u64>>> {
         self.parallel_changes_since(generation)
     }
     /// Publish dirty metadata after this address space's workers have joined,
@@ -368,7 +368,7 @@ pub trait PageBacking: Send + Sync {
     /// epoch. No byte/storage/check change may require a per-page commit hook.
     /// Executable mappings never use this optimization. Other providers retain
     /// their original dirty-page publication, including file writeback.
-    fn hardware_write_epoch(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
+    fn hardware_write_epoch(&self) -> Option<alloc::sync::Arc<core::sync::atomic::AtomicU64>> {
         None
     }
     /// Direct shared bytes whose observers use SharedPage::revision and whose
@@ -458,8 +458,8 @@ pub struct MappedResidents(
 enum Members {
     #[default]
     Empty,
-    One(std::sync::Weak<Charge>),
-    Several(Vec<std::sync::Weak<Charge>>),
+    One(alloc::sync::Weak<Charge>),
+    Several(Vec<alloc::sync::Weak<Charge>>),
 }
 impl MappedResidents {
     pub fn with_kind(kind: crate::CgroupMemoryKind) -> Self {
@@ -513,7 +513,7 @@ impl MappedResidents {
             Members::One(member) => member.upgrade().into_iter().collect(),
             Members::Several(members) => members
                 .iter()
-                .filter_map(std::sync::Weak::upgrade)
+                .filter_map(alloc::sync::Weak::upgrade)
                 .collect(),
         };
         for member in members {
@@ -569,7 +569,7 @@ impl MappedResidents {
         }
     }
     pub(super) fn resident_count(&self) -> usize {
-        let resident = |w: &std::sync::Weak<Charge>| w.upgrade().is_some_and(|c| c.resident());
+        let resident = |w: &alloc::sync::Weak<Charge>| w.upgrade().is_some_and(|c| c.resident());
         match &*self.0.lock() {
             Members::Empty => 0,
             Members::One(w) => usize::from(resident(w)),
@@ -648,11 +648,11 @@ impl Backed {
     }
 }
 impl Page {
-    pub(super) fn access_charge(&self) -> std::borrow::Cow<'_, Arc<Charge>> {
+    pub(super) fn access_charge(&self) -> alloc::borrow::Cow<'_, Arc<Charge>> {
         if let Some(backing) = self.backing.as_ref().filter(|b| b.private_stale()) {
-            std::borrow::Cow::Owned(backing.refault_charge(&self.charge))
+            alloc::borrow::Cow::Owned(backing.refault_charge(&self.charge))
         } else {
-            std::borrow::Cow::Borrowed(&self.charge)
+            alloc::borrow::Cow::Borrowed(&self.charge)
         }
     }
     /// Original mm custody only. Old Views and byte pins keep their original
@@ -684,7 +684,7 @@ impl Page {
     pub(super) fn parallel_changes_since(
         &self,
         generation: u64,
-    ) -> Option<Vec<std::ops::Range<u64>>> {
+    ) -> Option<Vec<core::ops::Range<u64>>> {
         let backing = self.backing.as_ref()?.object.as_ref();
         if self.permissions.execute {
             backing.parallel_changes_since(generation)
@@ -732,7 +732,7 @@ impl Page {
         }
         Ok(())
     }
-    pub(crate) fn shared_storage(&self) -> Option<std::sync::Arc<SharedPage>> {
+    pub(crate) fn shared_storage(&self) -> Option<alloc::sync::Arc<SharedPage>> {
         if let Some(b) = &self.backing {
             if b.shared || !b.private_current() {
                 return b.object.shared_page();
@@ -740,7 +740,7 @@ impl Page {
         }
         self.bytes.shared().cloned()
     }
-    pub(super) fn shared_write_storage(&self) -> Option<std::sync::Arc<SharedPage>> {
+    pub(super) fn shared_write_storage(&self) -> Option<alloc::sync::Arc<SharedPage>> {
         if self
             .backing
             .as_ref()
@@ -956,7 +956,7 @@ impl Memory {
         if let Some(shared) = &self.shared {
             return shared.borrow_mut().take_closed_resources();
         }
-        std::mem::take(&mut self.closed_resources)
+        core::mem::take(&mut self.closed_resources)
             .into_values()
             .collect()
     }
@@ -1444,7 +1444,7 @@ struct AnonymousPage {
     fixed_extent: bool,
     may_write: bool,
 }
-impl std::ops::Deref for AnonymousPage {
+impl core::ops::Deref for AnonymousPage {
     type Target = AnonymousData;
     fn deref(&self) -> &AnonymousData {
         &self.extent[self.index]
@@ -1556,9 +1556,9 @@ impl SharedPage {
         Arc::new(RetainedPageSource(self.clone()))
     }
 }
-struct RetainedPageSource(std::sync::Arc<SharedPage>);
+struct RetainedPageSource(alloc::sync::Arc<SharedPage>);
 impl PageSource for RetainedPageSource {
-    fn load(&self) -> Result<std::sync::Arc<SharedPage>, MemoryError> {
+    fn load(&self) -> Result<alloc::sync::Arc<SharedPage>, MemoryError> {
         Ok(self.0.clone())
     }
 }
@@ -1589,7 +1589,7 @@ impl PageBacking for AnonymousPage {
     fn charge_reads(&self) -> bool {
         false
     }
-    fn page_source(&self) -> Option<std::sync::Arc<dyn PageSource>> {
+    fn page_source(&self) -> Option<alloc::sync::Arc<dyn PageSource>> {
         Some(self.bytes.retained_source())
     }
 
@@ -1602,7 +1602,7 @@ impl PageBacking for AnonymousPage {
     fn parallel_key(&self) -> Option<(u64, u64)> {
         Some((self.identity, 0))
     }
-    fn shared_page(&self) -> Option<std::sync::Arc<SharedPage>> {
+    fn shared_page(&self) -> Option<alloc::sync::Arc<SharedPage>> {
         Some(self.bytes.clone())
     }
     fn publish_write(&self, _: usize, _: usize) -> Result<(), MemoryError> {

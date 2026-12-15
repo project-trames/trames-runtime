@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Linux namespace identities are owned objects, never host namespace handles.
 use super::*;
-use std::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use task_credentials::namespace::transition::{Join, Target};
 
 pub use task_credentials::namespace::transition::CLONE_NEWCGROUP;
@@ -11,7 +11,7 @@ pub use task_credentials::namespace::transition::CLONE_NEWUTS;
 const MAX_NAMESPACES: usize = 128;
 static NEXT_INODE: AtomicU64 = AtomicU64::new(0xf000_0000);
 
-fn reserve_namespace(live: &std::sync::atomic::AtomicUsize) -> Result<u64> {
+fn reserve_namespace(live: &core::sync::atomic::AtomicUsize) -> Result<u64> {
     live.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
         (n < MAX_NAMESPACES).then_some(n + 1)
     })
@@ -32,7 +32,7 @@ pub(super) struct RootNetwork {
     inode: u64,
     pub network: SharedCell<trames_net::Network>,
     pub local: Arc<SharedCell<ipc::LocalNamespace>>,
-    live: Arc<std::sync::atomic::AtomicUsize>,
+    live: Arc<core::sync::atomic::AtomicUsize>,
 }
 impl Default for RootNetwork {
     fn default() -> Self {
@@ -42,7 +42,7 @@ impl Default for RootNetwork {
             inode: NEXT_INODE.fetch_add(1, Ordering::Relaxed),
             network: SharedCell::default(),
             local: Arc::default(),
-            live: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            live: Arc::new(core::sync::atomic::AtomicUsize::new(1)),
         }
     }
 }
@@ -59,7 +59,7 @@ pub(super) struct IpcNamespace {
     inode: u64,
     pub mqueue: std::sync::OnceLock<FsHandle>,
     pub queue_accounts: Arc<posix_mq::Accounts>,
-    live: Arc<std::sync::atomic::AtomicUsize>,
+    live: Arc<core::sync::atomic::AtomicUsize>,
 }
 impl Default for IpcNamespace {
     fn default() -> Self {
@@ -71,7 +71,7 @@ impl Default for IpcNamespace {
             inode: NEXT_INODE.fetch_add(1, Ordering::Relaxed),
             mqueue: Default::default(),
             queue_accounts: Default::default(),
-            live: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            live: Arc::new(core::sync::atomic::AtomicUsize::new(1)),
         }
     }
 }
@@ -85,7 +85,7 @@ pub(super) struct CgroupNamespace {
     inode: u64,
     pub root: Option<NodeRef>,
     pub path: Vec<u8>,
-    live: Arc<std::sync::atomic::AtomicUsize>,
+    live: Arc<core::sync::atomic::AtomicUsize>,
 }
 pub(super) fn relative_cgroup_path(root: &[u8], path: &[u8]) -> Vec<u8> {
     if root == b"/" {
@@ -113,7 +113,7 @@ impl Default for CgroupNamespace {
             inode: NEXT_INODE.fetch_add(1, Ordering::Relaxed),
             root: None,
             path: b"/".to_vec(),
-            live: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            live: Arc::new(core::sync::atomic::AtomicUsize::new(1)),
         }
     }
 }
@@ -125,7 +125,7 @@ impl Drop for CgroupNamespace {
 
 #[derive(Default)]
 struct UtsFamily {
-    live: std::sync::atomic::AtomicUsize,
+    live: core::sync::atomic::AtomicUsize,
     // The kernel has one poll counter per sysctl table entry. Names themselves
     // belong to each UTS namespace, notifications span this guest kernel.
     changes: [std::sync::OnceLock<Arc<readiness::ProcEvents>>; 2],
@@ -360,14 +360,14 @@ impl NamespaceHandle {
 #[derive(Clone, Default)]
 pub struct NamespaceSnapshot {
     user: user_namespace::WeakUserNamespace,
-    uts: std::sync::Weak<Uts>,
-    pub(super) net: std::sync::Weak<RootNetwork>,
-    ipc: std::sync::Weak<IpcNamespace>,
-    cgroup: std::sync::Weak<CgroupNamespace>,
-    pub(super) pid: std::sync::Weak<pid_namespace::PidSpace>,
-    pub(super) pid_children: std::sync::Weak<pid_namespace::PidSpace>,
-    pub(super) mount: std::sync::Weak<SharedCell<mounts::Table>>,
-    pub(super) root: Option<(std::sync::Weak<Mount>, std::sync::Weak<Inode>)>,
+    uts: alloc::sync::Weak<Uts>,
+    pub(super) net: alloc::sync::Weak<RootNetwork>,
+    ipc: alloc::sync::Weak<IpcNamespace>,
+    cgroup: alloc::sync::Weak<CgroupNamespace>,
+    pub(super) pid: alloc::sync::Weak<pid_namespace::PidSpace>,
+    pub(super) pid_children: alloc::sync::Weak<pid_namespace::PidSpace>,
+    pub(super) mount: alloc::sync::Weak<SharedCell<mounts::Table>>,
+    pub(super) root: Option<(alloc::sync::Weak<Mount>, alloc::sync::Weak<Inode>)>,
 }
 
 /// Weak original namespace resources for a dynamic proc observer. Metadata
@@ -375,14 +375,17 @@ pub struct NamespaceSnapshot {
 #[derive(Clone, Default)]
 pub struct SharedNamespaceSnapshot {
     user: user_namespace::WeakUserNamespace,
-    uts: std::sync::Weak<Uts>,
-    net: std::sync::Weak<RootNetwork>,
-    ipc: std::sync::Weak<IpcNamespace>,
-    cgroup: std::sync::Weak<CgroupNamespace>,
-    pid: std::sync::Weak<pid_namespace::PidSpace>,
-    pid_children: std::sync::Weak<pid_namespace::PidSpace>,
-    mount: std::sync::Weak<SharedCell<mounts::Table>>,
-    root: Option<(std::sync::Weak<mounts::MountData>, std::sync::Weak<Inode>)>,
+    uts: alloc::sync::Weak<Uts>,
+    net: alloc::sync::Weak<RootNetwork>,
+    ipc: alloc::sync::Weak<IpcNamespace>,
+    cgroup: alloc::sync::Weak<CgroupNamespace>,
+    pid: alloc::sync::Weak<pid_namespace::PidSpace>,
+    pid_children: alloc::sync::Weak<pid_namespace::PidSpace>,
+    mount: alloc::sync::Weak<SharedCell<mounts::Table>>,
+    root: Option<(
+        alloc::sync::Weak<mounts::MountData>,
+        alloc::sync::Weak<Inode>,
+    )>,
 }
 
 /// Query-local lifetime for freshly projected weak namespace metadata.
@@ -405,7 +408,7 @@ impl NamespaceSnapshot {
                 .mount
                 .upgrade()
                 .and_then(|n| MountNamespace(n).original())
-                .map_or_else(std::sync::Weak::new, |n| Arc::downgrade(&n.0)),
+                .map_or_else(alloc::sync::Weak::new, |n| Arc::downgrade(&n.0)),
             root: self
                 .root
                 .as_ref()
@@ -452,7 +455,7 @@ impl SharedNamespaceSnapshot {
             cgroup: self.cgroup.clone(),
             pid: self.pid.clone(),
             pid_children: self.pid_children.clone(),
-            mount: std::sync::Weak::new(),
+            mount: alloc::sync::Weak::new(),
             root: None,
         }
     }
@@ -483,7 +486,7 @@ impl SharedNamespaceSnapshot {
             pid_children: self.pid_children.clone(),
             mount: mount
                 .as_ref()
-                .map_or_else(std::sync::Weak::new, |n| Arc::downgrade(&n.0)),
+                .map_or_else(alloc::sync::Weak::new, |n| Arc::downgrade(&n.0)),
             root: root.as_ref().map(|(m, n)| (Arc::downgrade(m), n.clone())),
         };
         (
@@ -528,7 +531,7 @@ impl Vfs {
             mount: self
                 .mounts
                 .as_ref()
-                .map_or_else(std::sync::Weak::new, |n| Arc::downgrade(&n.0)),
+                .map_or_else(alloc::sync::Weak::new, |n| Arc::downgrade(&n.0)),
             root: paths.root_mount.as_ref().map(|m| {
                 (
                     Arc::downgrade(m),
@@ -658,7 +661,7 @@ impl Vfs {
         single_threaded: bool,
     ) -> Result<()> {
         let join = Join::descriptor(kind, ns.kind()).map_err(Errno)?;
-        self.authorize_join(join, std::slice::from_ref(ns), single_threaded)
+        self.authorize_join(join, core::slice::from_ref(ns), single_threaded)
     }
     pub(super) fn set_namespace(
         &mut self,
@@ -740,7 +743,7 @@ impl Vfs {
             _ => return Ok(None),
         };
         let parse = |p: &[u8]| {
-            std::str::from_utf8(p)
+            core::str::from_utf8(p)
                 .ok()
                 .and_then(|p| p.parse::<u32>().ok())
         };
@@ -904,7 +907,7 @@ pub(super) fn snapshot_label(snapshot: &NamespaceSnapshot, kind: &[u8]) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use core::time::Duration;
     fn snapshot(v: &mut Vfs) {
         v.set_runtime_info(
             1,
@@ -979,12 +982,12 @@ mod tests {
         let client = child.socket(2, 1, 0).unwrap();
         let client = child.socket_fd(client).unwrap();
         assert_eq!(client.connect(address), Err(trames_net::NetError(115)));
-        let end = std::time::Instant::now() + Duration::from_secs(2);
+        let end = trames_shared::time::Instant::now() + Duration::from_secs(2);
         let accepted = loop {
             if let Ok((s, _)) = private.accept() {
                 break s;
             }
-            assert!(std::time::Instant::now() < end);
+            assert!(trames_shared::time::Instant::now() < end);
             trames_net::wait(&[(private.clone(), 1)], Duration::from_millis(1)).unwrap();
         };
         assert_eq!(server.poll(1), Ok(0));
@@ -993,7 +996,7 @@ mod tests {
             if let Ok(r) = accepted.recv(7, 0) {
                 break r.data;
             }
-            assert!(std::time::Instant::now() < end);
+            assert!(trames_shared::time::Instant::now() < end);
             trames_net::wait(&[(accepted.clone(), 1)], Duration::from_millis(1)).unwrap();
         };
         assert_eq!(received, b"private");

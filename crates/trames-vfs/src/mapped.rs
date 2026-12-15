@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Coherent mapped pages retained by mappings, not by the inode's weak cache.
 use super::*;
-use std::{
-    collections::VecDeque,
-    ops::Range,
-    sync::{atomic::AtomicBool, Arc, RwLock},
-};
+use alloc::{collections::VecDeque, sync::Arc};
+use core::{ops::Range, sync::atomic::AtomicBool};
+use std::sync::RwLock;
 #[cfg(test)]
 mod concurrency;
 mod pressure;
@@ -24,9 +22,9 @@ pub(super) struct FilePage {
     pub(super) owners: Arc<trames_memory::MappedResidents>,
     identity: u64,
     bytes: RwLock<PageStorage>,
-    writeback: std::sync::Mutex<std::sync::Weak<sync::Ticket>>,
+    writeback: std::sync::Mutex<alloc::sync::Weak<sync::Ticket>>,
     dirty_resources: std::sync::Mutex<Option<CgroupResourceContext>>,
-    reclaimed_owner: std::sync::Mutex<std::sync::Weak<trames_memory::MemoryCgroup>>,
+    reclaimed_owner: std::sync::Mutex<alloc::sync::Weak<trames_memory::MemoryCgroup>>,
     dirty: Arc<AtomicBool>,
     version: AtomicU64,
     source_generation: AtomicU64,
@@ -40,13 +38,13 @@ enum PageStorage {
     Deferred {
         source: Arc<file_data::PlainFile>,
         offset: u64,
-        state: std::sync::Weak<MappingState>,
+        state: alloc::sync::Weak<MappingState>,
     },
     DeferredShared {
         file: trames_shared::SharedFile,
         cell: Arc<shared_account::Page>,
         offset: u64,
-        state: std::sync::Weak<MappingState>,
+        state: alloc::sync::Weak<MappingState>,
     },
     Published {
         bytes: Arc<SharedPage>,
@@ -180,7 +178,7 @@ impl FilePage {
             .as_ref()
             .map_or(0, |generation| generation.load(Ordering::Relaxed))
     }
-    fn materialize(&self) -> std::result::Result<(), MemoryError> {
+    fn materialize(&self) -> core::result::Result<(), MemoryError> {
         let scope = resource_io::Scope::enter();
         let result = self.materialize_inner();
         if let Some(pending) = scope.finish() {
@@ -189,7 +187,7 @@ impl FilePage {
             result
         }
     }
-    fn materialize_inner(&self) -> std::result::Result<(), MemoryError> {
+    fn materialize_inner(&self) -> core::result::Result<(), MemoryError> {
         let mut storage = self.bytes.write().unwrap();
         let generation = self.external_version();
         if generation != self.loaded_generation.load(Ordering::Relaxed) {
@@ -291,7 +289,7 @@ impl FilePage {
     fn with_bytes<T>(
         &self,
         f: impl FnOnce(&PageStorage) -> T,
-    ) -> std::result::Result<T, MemoryError> {
+    ) -> core::result::Result<T, MemoryError> {
         let storage = self.bytes.read().unwrap();
         if self.external_version() == self.loaded_generation.load(Ordering::Relaxed)
             && !matches!(
@@ -333,7 +331,7 @@ impl trames_memory::PageSource for FilePage {
             .wrapping_add(self.invalidation_generation.load(Ordering::Relaxed))
             .wrapping_add(self.external_version())
     }
-    fn load(&self) -> std::result::Result<Arc<SharedPage>, MemoryError> {
+    fn load(&self) -> core::result::Result<Arc<SharedPage>, MemoryError> {
         self.materialize()?;
         Ok(self.shared_page())
     }
@@ -357,7 +355,7 @@ struct RangeChange {
 #[derive(Default)]
 struct MappingHistory {
     ranges: VecDeque<RangeChange>,
-    code: Vec<std::sync::Weak<AtomicU64>>,
+    code: Vec<alloc::sync::Weak<AtomicU64>>,
 }
 pub(super) struct MappingState {
     identity: u64,
@@ -496,7 +494,7 @@ impl MappingState {
 pub(super) struct MappedData {
     state: Arc<MappingState>,
     data: Arc<SharedCell<Box<FileData>>>,
-    pages: Arc<SharedCell<BTreeMap<u64, std::sync::Weak<FilePage>>>>,
+    pages: Arc<SharedCell<BTreeMap<u64, alloc::sync::Weak<FilePage>>>>,
     pressure: std::sync::OnceLock<Arc<pressure::Provider>>,
     writers: Arc<Writers>,
 }
@@ -590,7 +588,7 @@ impl MappedData {
     }
     pub(super) fn begin_validation(
         &self,
-    ) -> Result<std::result::Result<storage::Validation, Arc<dyn trames_shared::ResourceWait>>>
+    ) -> Result<core::result::Result<storage::Validation, Arc<dyn trames_shared::ResourceWait>>>
     {
         let data = self.data.borrow();
         let mut validation = match data.begin_validation()? {
@@ -685,7 +683,7 @@ impl MappedData {
             .pages
             .borrow()
             .get(&offset)
-            .and_then(std::sync::Weak::upgrade)
+            .and_then(alloc::sync::Weak::upgrade)
         {
             return Ok(p);
         }
@@ -720,7 +718,7 @@ impl MappedData {
         };
         let page = FilePage::new(bytes);
         let mut pages = self.pages.borrow_mut();
-        if let Some(existing) = pages.get(&offset).and_then(std::sync::Weak::upgrade) {
+        if let Some(existing) = pages.get(&offset).and_then(alloc::sync::Weak::upgrade) {
             return Ok(existing);
         }
         pages.insert(offset, Arc::downgrade(&page));
@@ -744,7 +742,7 @@ impl MappedData {
                     .pages
                     .borrow()
                     .get(&at)
-                    .and_then(std::sync::Weak::upgrade);
+                    .and_then(alloc::sync::Weak::upgrade);
                 let page = if let Some(page) = existing {
                     page
                 } else {
@@ -762,7 +760,7 @@ impl MappedData {
                     };
                     let page = FilePage::new(storage);
                     let mut pages = self.pages.borrow_mut();
-                    if let Some(existing) = pages.get(&at).and_then(std::sync::Weak::upgrade) {
+                    if let Some(existing) = pages.get(&at).and_then(alloc::sync::Weak::upgrade) {
                         existing
                     } else {
                         pages.insert(at, Arc::downgrade(&page));
@@ -992,7 +990,7 @@ impl MappedData {
     pub(super) fn begin_transaction(
         &self,
     ) -> Result<
-        std::result::Result<
+        core::result::Result<
             Option<trames_shared::FileTransactionLease>,
             Arc<dyn trames_shared::ResourceWait>,
         >,
@@ -1062,7 +1060,7 @@ impl FileMapping {
     fn with_bytes<T>(
         &self,
         f: impl FnOnce(&PageStorage) -> T,
-    ) -> std::result::Result<T, MemoryError> {
+    ) -> core::result::Result<T, MemoryError> {
         self.page.with_bytes(f)
     }
 
@@ -1288,7 +1286,7 @@ impl PageBacking for FileMapping {
         _: usize,
         _: usize,
         batch: &mut trames_memory::JoinedWrites,
-    ) -> std::result::Result<(), MemoryError> {
+    ) -> core::result::Result<(), MemoryError> {
         if !self.writable {
             return Err(MemoryError::BackingIo(13));
         }
@@ -1296,25 +1294,25 @@ impl PageBacking for FileMapping {
         batch.append(self.state.clone(), self.file_range());
         Ok(())
     }
-    fn publish_write(&self, _: usize, _: usize) -> std::result::Result<(), MemoryError> {
+    fn publish_write(&self, _: usize, _: usize) -> core::result::Result<(), MemoryError> {
         if !self.writable {
             return Err(MemoryError::BackingIo(13));
         }
         self.changed();
         Ok(())
     }
-    fn check(&self, address: u64) -> std::result::Result<(), MemoryError> {
+    fn check(&self, address: u64) -> core::result::Result<(), MemoryError> {
         let length = self.state.len();
         if self.offset / PAGE_SIZE >= length.div_ceil(PAGE_SIZE) {
             return Err(MemoryError::Bus(address));
         }
         Ok(())
     }
-    fn read(&self, offset: usize, out: &mut [u8]) -> std::result::Result<(), MemoryError> {
+    fn read(&self, offset: usize, out: &mut [u8]) -> core::result::Result<(), MemoryError> {
         self.with_bytes(|storage| storage.copy_read(offset, out))?;
         Ok(())
     }
-    fn write(&self, offset: usize, bytes: &[u8]) -> std::result::Result<(), MemoryError> {
+    fn write(&self, offset: usize, bytes: &[u8]) -> core::result::Result<(), MemoryError> {
         if !self.writable {
             return Err(MemoryError::BackingIo(13));
         }
@@ -1327,7 +1325,7 @@ impl PageBacking for FileMapping {
         offset: usize,
         len: usize,
         f: &mut dyn FnMut(&[u8]),
-    ) -> std::result::Result<bool, MemoryError> {
+    ) -> core::result::Result<bool, MemoryError> {
         self.with_bytes(|storage| storage.with_read(offset, len, f))?;
         Ok(true)
     }
@@ -1336,7 +1334,7 @@ impl PageBacking for FileMapping {
         offset: usize,
         len: usize,
         f: &mut dyn FnMut(&mut [u8]),
-    ) -> std::result::Result<bool, MemoryError> {
+    ) -> core::result::Result<bool, MemoryError> {
         if !self.writable {
             return Err(MemoryError::BackingIo(13));
         }
@@ -1344,7 +1342,7 @@ impl PageBacking for FileMapping {
         self.changed();
         Ok(true)
     }
-    fn sync(&self) -> std::result::Result<(), MemoryError> {
+    fn sync(&self) -> core::result::Result<(), MemoryError> {
         let scope = resource_io::Scope::enter();
         let node = self.node.borrow();
         let result = if let Content::File(FileData::Mapped(data)) = &node.content {
@@ -1356,7 +1354,7 @@ impl PageBacking for FileMapping {
     }
     fn sync_resource(
         &self,
-    ) -> Option<std::result::Result<Arc<dyn trames_memory::SyncResource>, MemoryError>> {
+    ) -> Option<core::result::Result<Arc<dyn trames_memory::SyncResource>, MemoryError>> {
         Some(
             sync::Resource::capture(self)
                 .map(|resource| Arc::new(resource) as Arc<dyn trames_memory::SyncResource>)
@@ -1379,7 +1377,7 @@ impl PageBacking for FileMapping {
     fn writable(&self) -> bool {
         self.writable
     }
-    fn next_page(&self, pages: u64) -> std::result::Result<Arc<dyn PageBacking>, MemoryError> {
+    fn next_page(&self, pages: u64) -> core::result::Result<Arc<dyn PageBacking>, MemoryError> {
         let offset = self
             .offset
             .checked_add(
@@ -1449,7 +1447,7 @@ pub(super) fn uring_pages(node: &Arc<Inode>, length: u64) -> Result<UringPages> 
         return Err(Errno(19));
     };
     if !matches!(data, FileData::Mapped(_)) {
-        let original = std::mem::replace(data, FileData::memory(Vec::new()));
+        let original = core::mem::replace(data, FileData::memory(Vec::new()));
         *data = FileData::Mapped(Box::new(MappedData::with_inode(
             original,
             true,
@@ -1661,7 +1659,7 @@ impl MappingFile {
             return Err(Errno(19));
         };
         if !matches!(data, FileData::Mapped(_)) {
-            let original = std::mem::replace(data, FileData::memory(Vec::new()));
+            let original = core::mem::replace(data, FileData::memory(Vec::new()));
             *data = FileData::Mapped(Box::new(MappedData::with_inode(
                 original,
                 stable,
@@ -1913,7 +1911,7 @@ mod tests {
                 v.truncate_fd(fd, length).unwrap();
                 tx.send(()).unwrap();
                 let (live, changed) = result
-                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .recv_timeout(core::time::Duration::from_secs(5))
                     .unwrap();
                 assert_eq!(live, length);
                 assert_eq!(changed.0, domain.0);
@@ -2475,11 +2473,11 @@ mod tests {
         state.changed(Some(0..PAGE_SIZE));
         assert_eq!(
             state.changes_since(initial),
-            Some(std::iter::once(0..PAGE_SIZE).collect())
+            Some(core::iter::once(0..PAGE_SIZE).collect())
         );
         assert_eq!(
             state.changes_since(middle),
-            Some(std::iter::once(0..PAGE_SIZE).collect())
+            Some(core::iter::once(0..PAGE_SIZE).collect())
         );
         assert_eq!(state.changes_since(state.domain().1), Some(Vec::new()));
         state.changed(None);
@@ -2925,7 +2923,7 @@ mod tests {
         view.read(0x5000, &mut value).unwrap();
         assert_eq!(value, [b'x']);
         let body = mm.smaps(false).unwrap();
-        let text = std::str::from_utf8(&body).unwrap();
+        let text = core::str::from_utf8(&body).unwrap();
         assert_eq!(text.lines().filter(|l| *l == "Pss: 2 kB").count(), 2);
         assert_eq!(
             text.lines().filter(|l| *l == "Shared_Dirty: 4 kB").count(),
@@ -3325,7 +3323,7 @@ mod demand_page_tests {
                 .pages
                 .borrow()
                 .values()
-                .filter_map(std::sync::Weak::upgrade)
+                .filter_map(alloc::sync::Weak::upgrade)
                 .filter(|page| !page.deferred())
                 .count();
             count

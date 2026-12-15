@@ -2,7 +2,8 @@
 //! Accepted mutations of an original mm, run by its existing checkpoint executor.
 //! The queue owns weak requests: cancellation cannot retain an mm or do work later.
 use crate::*;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use alloc::{sync::Arc, sync::Weak};
+use std::{sync::Mutex, sync::OnceLock};
 
 pub enum ControlError {
     Errno(u32),
@@ -53,7 +54,7 @@ impl MmControl {
             if !matches!(*state, State::Queued(_)) {
                 return;
             }
-            let State::Queued(action) = std::mem::replace(&mut *state, State::Running) else {
+            let State::Queued(action) = core::mem::replace(&mut *state, State::Running) else {
                 unreachable!()
             };
             action
@@ -138,7 +139,7 @@ impl MemoryReport {
     }
     pub(super) fn finish_controls(&self, mut memory: Option<&mut Memory>) {
         if let Some(queue) = self.0.controls.get() {
-            let batch = std::mem::take(&mut *queue.lock().unwrap());
+            let batch = core::mem::take(&mut *queue.lock().unwrap());
             for request in batch.into_iter().filter_map(|r| r.upgrade()) {
                 request.finish(memory.as_deref_mut());
             }

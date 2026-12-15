@@ -2,7 +2,8 @@
 //! The original process controlling-terminal reference, shared by its threads
 //! and retained query contexts. Metadata does not borrow another tty object.
 use super::*;
-use std::sync::{atomic::AtomicU32, Mutex};
+use core::sync::atomic::AtomicU32;
+use std::sync::Mutex;
 
 /// Trusted terminal events address the original live process resources. The
 /// route outlives any individual caller; a PTY never retains a task CPU.
@@ -61,7 +62,7 @@ impl ControllingGuard<'_> {
     }
     pub fn replace(&mut self, value: Option<(u32, Option<Arc<Pty>>)>) {
         self.changed = true;
-        if let Some(old) = std::mem::replace(&mut **self.state.as_mut().unwrap(), value) {
+        if let Some(old) = core::mem::replace(&mut **self.state.as_mut().unwrap(), value) {
             self.retired.push(old);
         }
     }

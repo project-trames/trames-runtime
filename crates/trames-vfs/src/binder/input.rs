@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The current command's copied fragments. Shared resources captured by import
 //! live in its packet cursor; they are never looked up again on a page retry.
-use std::cell::RefCell;
+use core::cell::RefCell;
 use trames_memory::{Access, CopiedInput, CpuMemory, MemoryError, PageFault};
 
 pub(super) struct Reader<'a, M> {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Sparse, bounded guest address spaces. Guest addresses are never host pointers.
 #![recursion_limit = "512"]
+extern crate alloc;
 mod acceleration;
 mod anonymous;
 mod attachments;
@@ -109,11 +110,13 @@ mod root;
 mod slots;
 mod user_copy;
 mod vma_policy;
+use alloc::{collections::BTreeMap, collections::BTreeSet, sync::Arc};
 use backing::Backed;
 pub use backing::{
     backing_changed, backing_invalidated, external_memory_changed, JoinedWrites, MappingRemap,
     PageBacking, PageSource, SyncCompletion, SyncExecutor, SyncRange, SyncResource, WriteDomain,
 };
+use core::{cell::Cell, cell::RefCell, fmt, sync::atomic::AtomicU64, sync::atomic::Ordering};
 pub use cpu_memory::{
     CpuMemory, CpuSlice, InstructionEpochs, InterpreterPage, InterpreterScope, PageWriter,
 };
@@ -123,15 +126,6 @@ use residency::{Account, Charge};
 use root::Root;
 pub use root::{MemoryAdmission, Write as SharedMemoryWrite};
 use slots::Slots;
-use std::{
-    cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
-};
 pub use user_copy::{CopiedInput, CopiedOutput};
 
 pub const PAGE_SIZE: u64 = 4096;
@@ -188,7 +182,7 @@ impl fmt::Display for MemoryError {
         write!(f, "guest memory: {self:?}")
     }
 }
-impl std::error::Error for MemoryError {}
+impl core::error::Error for MemoryError {}
 
 #[derive(Clone)]
 struct Page {
@@ -197,7 +191,7 @@ struct Page {
     // ownership lets distinct original mms retire or detach their page bytes
     // independently; the remaining root/backing graph is still owner-local.
     bytes: Arc<PageBytes>,
-    charge: std::sync::Arc<Charge>,
+    charge: alloc::sync::Arc<Charge>,
     permissions: Permissions,
     instruction_revision: u64,
     backing: Option<Backed>,
@@ -292,7 +286,7 @@ impl Translation {
 
 /// Address-space backend ownership and architectural instruction-cache publication.
 /// The state must not own Memory or its execution snapshots.
-pub trait ExecutionState: std::any::Any + Send + Sync {
+pub trait ExecutionState: core::any::Any + Send + Sync {
     fn invalidate_instructions(&self);
     /// At an mm join all hardware actors are stopped. Report dirty virtual
     /// pages for backends using HardwareWrites::with_dirty_tracking. They
@@ -309,7 +303,7 @@ pub trait ExecutionState: std::any::Any + Send + Sync {
     }
     /// Called with the original mm's mapping writer held. Withdraw mappings;
     /// retain their hardware owners until complete_mapping_edit proves a flush.
-    fn invalidate_mappings(&self, _: std::ops::Range<u64>) -> Result<u64, MemoryError> {
+    fn invalidate_mappings(&self, _: core::ops::Range<u64>) -> Result<u64, MemoryError> {
         unreachable!("backend did not opt into concurrent mappings")
     }
     /// Called after releasing the mapping writer, so peers can finish faults.
@@ -340,14 +334,14 @@ pub struct Memory {
     anonymous: anonymous::Anonymous,
     sparse_pages: RefCell<BTreeMap<u64, Arc<Page>>>,
     parallel_anonymous_dirty: bool,
-    parallel_anonymous_changes: Vec<std::ops::Range<u64>>,
+    parallel_anonymous_changes: Vec<core::ops::Range<u64>>,
     anonymous_retired: Vec<anonymous::Retirement>,
     frames: Slots<Option<Page>>,
     free_frames: Slots<usize>,
     translations: [Cell<Translation>; TRANSLATION_SLOTS],
     limit: usize,
-    account: std::sync::Arc<Account>,
-    report_cache: RefCell<Option<(u64, MemoryReport, std::sync::Arc<report::ReportOwner>)>>,
+    account: alloc::sync::Arc<Account>,
+    report_cache: RefCell<Option<(u64, MemoryReport, alloc::sync::Arc<report::ReportOwner>)>>,
     region_layout: Arc<parking_lot::RwLock<report::RegionLayout>>,
     image_ranges: Option<ImageRanges>,
     revision: u64,
@@ -370,9 +364,9 @@ pub struct Memory {
     layout_publication: Option<Arc<layout::Publication>>,
     layout_cold_revision: Option<u64>,
     layout_wait: Vec<Arc<layout::Layout>>,
-    pinned: BTreeMap<u64, std::sync::Weak<pinned::PinnedPage>>,
+    pinned: BTreeMap<u64, alloc::sync::Weak<pinned::PinnedPage>>,
     fork_epoch: Cell<u64>,
-    parallel_users: std::sync::Arc<parallel::Users>,
+    parallel_users: alloc::sync::Arc<parallel::Users>,
     parallel_dirty: Vec<usize>,
     parallel_mappings: BTreeSet<u64>,
     parallel_reservations_dirty: bool,
@@ -496,7 +490,7 @@ impl Memory {
             future_lock: None,
             frames,
             free_frames: self.free_frames.clone(),
-            translations: std::array::from_fn(|_| Cell::new(Translation::EMPTY)),
+            translations: core::array::from_fn(|_| Cell::new(Translation::EMPTY)),
             limit: self.limit,
             account,
             report_cache: RefCell::new(None),
@@ -591,7 +585,7 @@ impl Default for Memory {
 
 /// Coordinator-local weak custody of an original CLONE_VM graph. Capturing it
 /// neither adds an address-space owner nor retains guest RAM after final exit.
-pub struct SharedRoot(std::sync::Weak<Root<Memory>>);
+pub struct SharedRoot(alloc::sync::Weak<Root<Memory>>);
 impl SharedRoot {
     /// Existing lifecycle executors may reap cancelled mapping allocations on
     /// a still-shared old mm. Weak custody cannot extend its owner count.
@@ -655,7 +649,7 @@ impl Memory {
     /// once; no guard crosses a scheduler turn or native/host callback.
     pub fn share(&mut self) -> Self {
         if self.shared.is_none() {
-            let owned = std::mem::replace(self, Self::new(self.limit));
+            let owned = core::mem::replace(self, Self::new(self.limit));
             self.shared = Some(Arc::new(Root::new(owned)));
         }
         Self {
@@ -723,7 +717,7 @@ impl Memory {
             anonymous_retired: Vec::new(),
             frames: Slots::new(),
             free_frames: Slots::new(),
-            translations: std::array::from_fn(|_| Cell::new(Translation::EMPTY)),
+            translations: core::array::from_fn(|_| Cell::new(Translation::EMPTY)),
             limit,
             account: Account::new(limit),
             report_cache: RefCell::new(None),
@@ -757,11 +751,11 @@ impl Memory {
     }
     /// Address-space-owned backend metadata. Fork starts a new backend; CLONE_VM
     /// and live execution snapshots share the original owner.
-    pub fn execution_state<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+    pub fn execution_state<T: core::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
         if let Some(shared) = &self.shared {
             return shared.borrow().execution_state();
         }
-        let state: Arc<dyn std::any::Any + Send + Sync> = self.execution_state.as_ref()?.clone();
+        let state: Arc<dyn core::any::Any + Send + Sync> = self.execution_state.as_ref()?.clone();
         state.downcast().ok()
     }
     pub fn set_execution_state<T: ExecutionState>(&mut self, state: Arc<T>) {
@@ -1886,20 +1880,20 @@ mod tests {
         }
         let mut memory = crate::Memory::default();
         let state = memory
-            .get_or_init_execution_state(|| Ok::<_, ()>(std::sync::Arc::new(State)))
+            .get_or_init_execution_state(|| Ok::<_, ()>(alloc::sync::Arc::new(State)))
             .unwrap();
         let mut same = memory.share();
         let again = same
-            .get_or_init_execution_state(|| -> Result<std::sync::Arc<State>, ()> {
+            .get_or_init_execution_state(|| -> Result<alloc::sync::Arc<State>, ()> {
                 panic!("CLONE_VM must reuse its original backend")
             })
             .unwrap();
-        assert!(std::sync::Arc::ptr_eq(&state, &again));
+        assert!(alloc::sync::Arc::ptr_eq(&state, &again));
         let child = same.try_fork().unwrap();
         assert!(child.execution_state::<State>().is_none());
         let mut other = crate::Memory::default();
         assert!(other
-            .get_or_init_execution_state(|| Err::<std::sync::Arc<State>, _>(()))
+            .get_or_init_execution_state(|| Err::<alloc::sync::Arc<State>, _>(()))
             .is_err());
         assert!(other.execution_state::<State>().is_none());
     }

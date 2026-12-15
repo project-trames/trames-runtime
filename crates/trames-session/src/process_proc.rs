@@ -87,7 +87,7 @@ impl<C: Cpu> Kernel<C> {
         Arc::new(crate::proc_views::Source {
             directory,
             counters: Arc::default(),
-            created: std::sync::atomic::AtomicU32::new(self.task_ids.created()),
+            created: core::sync::atomic::AtomicU32::new(self.task_ids.created()),
             load: self.load.clone(),
             started: self.started,
             boot_time: self.boot_time,
@@ -397,7 +397,7 @@ mod tests {
         first.memory.write(0x5804, b"A=9\0").unwrap();
         let mut next = super::super::tests::process();
         image(&mut next.memory, b"new\0B=2\0");
-        let old = std::mem::replace(&mut first.memory, next.memory);
+        let old = core::mem::replace(&mut first.memory, next.memory);
         kernel.publish_proc_task(1, &first);
         let read = |target| FileWork::new(&paths, target, command()).run();
         let FileOutcome::Complete(reply) = read(env_target.clone()) else {
@@ -1158,8 +1158,8 @@ mod tests {
     fn actual_proc_metadata_and_body_svcs_finish_on_workers_in_one_cohort() {
         struct Output;
         impl GuestOutput for Output {
-            fn source_console(&mut self) -> std::sync::Arc<dyn trames_vfs::ConsoleIo> {
-                std::sync::Arc::new(trames_vfs::CapturedConsole::default())
+            fn source_console(&mut self) -> alloc::sync::Arc<dyn trames_vfs::ConsoleIo> {
+                alloc::sync::Arc::new(trames_vfs::CapturedConsole::default())
             }
 
             fn poll_host(

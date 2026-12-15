@@ -248,7 +248,7 @@ mod tests {
     #[test]
     fn process_vm_finishes_vector_import_before_one_admission() {
         use crate::direct::test_memory::Gate;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use core::sync::atomic::{AtomicUsize, Ordering};
         for remote in [false, true] {
             let mut memory = Gate::new(true, false);
             let (local_iov, remote_iov) = if remote {

@@ -281,8 +281,8 @@ impl ProcFile {
         let bytes = self.image_read(&memory, offset, count, |address, out| {
             let base = address & !(trames_memory::PAGE_SIZE - 1);
             let page = match readers.pages.entry(base) {
-                std::collections::btree_map::Entry::Occupied(page) => page.into_mut(),
-                std::collections::btree_map::Entry::Vacant(page) => {
+                alloc::collections::btree_map::Entry::Occupied(page) => page.into_mut(),
+                alloc::collections::btree_map::Entry::Vacant(page) => {
                     page.insert(memory.prepare_read_page(base)?)
                 }
             };
@@ -358,7 +358,7 @@ impl ProcFile {
                 .map(|m| Mount::query_projection(m.clone(), &mut BTreeMap::new())),
         };
         if path.ends_with(b"/children") {
-            use std::fmt::Write;
+            use core::fmt::Write;
             let tids = self
                 .target
                 .as_ref()
@@ -460,7 +460,7 @@ impl Vfs {
         } else {
             parts.first()
         }
-        .and_then(|part| std::str::from_utf8(part).ok())
+        .and_then(|part| core::str::from_utf8(part).ok())
         .and_then(|part| part.parse::<u32>().ok());
         let target = match local_pid {
             Some(pid) => {
@@ -607,7 +607,7 @@ impl Vfs {
 #[cfg(test)]
 mod published_tests {
     use super::*;
-    use std::time::Duration;
+    use core::time::Duration;
     fn bytes(outcome: FileOutcome) -> Vec<u8> {
         let FileOutcome::Complete(reply) = outcome else {
             panic!("global metadata needs no owner/layout/byte wait")
@@ -715,7 +715,7 @@ mod published_tests {
                     "BogoMIPS\t: 48.00"
                 };
                 assert_eq!(
-                    std::str::from_utf8(&bytes)
+                    core::str::from_utf8(&bytes)
                         .unwrap()
                         .matches(bogomips)
                         .count(),
@@ -780,7 +780,7 @@ mod published_tests {
     }
     #[test]
     fn retained_global_file_observes_publication_and_live_provider_without_files_cycle() {
-        struct Live(std::sync::Weak<SharedCell<pseudo::PseudoFs>>);
+        struct Live(alloc::sync::Weak<SharedCell<pseudo::PseudoFs>>);
         impl ProcSource for Live {
             fn observe(&self, _: ProcQuery<'_>) -> RuntimeInfo {
                 // Provider callbacks can reenter the original publication.

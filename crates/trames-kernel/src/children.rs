@@ -12,10 +12,9 @@ use crate::lifecycle::{
     },
 };
 use crate::user_access::{Failure, View};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex, Weak,
-};
+use alloc::{sync::Arc, sync::Weak};
+use core::{sync::atomic::AtomicBool, sync::atomic::Ordering};
+use std::sync::Mutex;
 use trames_memory::CpuMemory;
 use trames_shared::Readiness;
 use trames_vfs::{Errno, IoSignal, IoSubscription, PidNamespace};
@@ -209,7 +208,7 @@ impl Child {
             }
             state.record.traced_by_parent = false;
             state.record.trap = None;
-            (std::mem::replace(&mut state.parent, next), previous_id)
+            (core::mem::replace(&mut state.parent, next), previous_id)
         };
         if let Some(old) = previous.upgrade() {
             old.entries.lock().unwrap().detach(previous_id, self);
@@ -932,7 +931,8 @@ mod tests {
     }
     #[test]
     fn targeted_wait_skips_locked_siblings() {
-        use std::{sync::mpsc, thread, time::Duration};
+        use core::time::Duration;
+        use std::{sync::mpsc, thread};
         let family = Arc::new(Children::default());
         let sibling = child(&family, 41, 1);
         let target = child(&family, 42, 1);
@@ -1108,7 +1108,7 @@ mod tests {
             let original = Arc::downgrade(&child);
             child.on_reap(Box::new(move || {
                 let marker = 0u8;
-                let at = std::hint::black_box(&marker) as *const u8 as usize;
+                let at = core::hint::black_box(&marker) as *const u8 as usize;
                 assert!(original.upgrade().unwrap().reaped());
                 let mut samples = samples.lock().unwrap();
                 assert_eq!(samples.len(), n);

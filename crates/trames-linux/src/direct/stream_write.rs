@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A blocking Unix stream send owns its iovec layout and byte cursor until completion.
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 enum Source {
     Scalar(u64),

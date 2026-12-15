@@ -6,7 +6,7 @@ use super::*;
 /// The weak allocation prevents address reuse while an accepted wait compares
 /// owner bindings. Capture only after the OFD's constructor has completed.
 #[derive(Clone)]
-pub struct OfdIdentity(std::sync::Weak<SharedOpenDescription>);
+pub struct OfdIdentity(alloc::sync::Weak<SharedOpenDescription>);
 impl OfdIdentity {
     pub(super) fn open(&self) -> Option<Arc<SharedOpenDescription>> {
         self.0.upgrade()
@@ -18,7 +18,7 @@ impl OfdIdentity {
         Self(Arc::downgrade(open))
     }
     pub(super) fn matches(&self, open: &Arc<SharedOpenDescription>) -> bool {
-        std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(open))
+        core::ptr::eq(self.0.as_ptr(), Arc::as_ptr(open))
     }
 }
 impl PartialEq for OfdIdentity {
@@ -33,7 +33,7 @@ pub(super) enum OpenMount {
     Owner(Arc<Mount>),
     Shared(Arc<mounts::MountData>),
 }
-impl std::ops::Deref for OpenMount {
+impl core::ops::Deref for OpenMount {
     type Target = mounts::MountData;
     fn deref(&self) -> &Self::Target {
         match self {
@@ -58,8 +58,8 @@ pub(super) enum OpenHandle {
 }
 #[derive(Clone)]
 pub(super) enum OpenWeak {
-    Shared(std::sync::Weak<SharedOpenDescription>),
-    Owner(std::sync::Weak<SharedCell<OpenDescription>>),
+    Shared(alloc::sync::Weak<SharedOpenDescription>),
+    Owner(alloc::sync::Weak<SharedCell<OpenDescription>>),
 }
 pub(super) enum OpenView<'a> {
     Shared(&'a Arc<SharedOpenDescription>),
@@ -109,7 +109,7 @@ impl OpenDescription {
     }
     /// Metadata-only admission for remaining owner controls. The weak lease
     /// cannot extend last-close life or publish a complete shared OFD.
-    pub(super) fn query_metadata(&self) -> Option<std::sync::Weak<SharedOpenDescription>> {
+    pub(super) fn query_metadata(&self) -> Option<alloc::sync::Weak<SharedOpenDescription>> {
         if self.namespace_resource.is_some() {
             // A bound nsfs open retains its original owner control. Numeric
             // nsfs/mount metadata alone does not grant a complete description.
@@ -240,7 +240,7 @@ impl OpenWeak {
         }
     }
 }
-impl std::ops::Deref for OpenRead<'_> {
+impl core::ops::Deref for OpenRead<'_> {
     type Target = OpenDescription;
     fn deref(&self) -> &Self::Target {
         match self {
@@ -249,7 +249,7 @@ impl std::ops::Deref for OpenRead<'_> {
         }
     }
 }
-impl std::ops::Deref for OpenWrite<'_> {
+impl core::ops::Deref for OpenWrite<'_> {
     type Target = OpenDescription;
     fn deref(&self) -> &Self::Target {
         match self {
@@ -258,7 +258,7 @@ impl std::ops::Deref for OpenWrite<'_> {
         }
     }
 }
-impl std::ops::DerefMut for OpenWrite<'_> {
+impl core::ops::DerefMut for OpenWrite<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
             Self::Shared(open) => open,

@@ -3,17 +3,17 @@
 //! Execution bytes do not use this lock. A parked operation subscribes, retries
 //! admission, then releases its executor slot until the resource notifies it.
 use crate::{IoSignal, IoSubscription, Readiness};
+use alloc::sync::Arc;
+use core::cell::{Ref, RefCell, RefMut};
+use core::ops::{Deref, DerefMut};
 use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
-use std::cell::{Ref, RefCell, RefMut};
-use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
 
 struct State<T> {
     value: ReentrantMutex<RefCell<T>>,
     ready: Arc<Readiness>,
 }
 pub struct Custody<T>(Arc<State<T>>);
-pub struct WeakCustody<T>(std::sync::Weak<State<T>>);
+pub struct WeakCustody<T>(alloc::sync::Weak<State<T>>);
 impl<T> WeakCustody<T> {
     pub fn matches(&self, target: &Custody<T>) -> bool {
         self.0.as_ptr() == Arc::as_ptr(&target.0)
@@ -231,8 +231,8 @@ impl<T> Admission<T> {
 mod tests {
     use super::*;
     use crate::IoWake;
+    use core::time::Duration;
     use std::sync::{mpsc, Barrier};
-    use std::time::Duration;
 
     struct Wake(mpsc::Sender<()>);
     impl IoWake for Wake {

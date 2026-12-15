@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Object state only. Scalar metadata uses relaxed atomics; owned compound
 //! values use their own mutex. These cells never publish guest memory.
+use core::{net::SocketAddr, sync::atomic::*, time::Duration};
 use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::{net::SocketAddr, sync::atomic::*, time::Duration};
 
 pub(crate) trait Value: Copy {
     type Storage: Send + Sync;
@@ -84,7 +84,7 @@ macro_rules! compound {
             fn storage(value: Self) -> Self::Storage { Mutex::new(value) }
             fn load(s: &Self::Storage) -> Self { *s.lock() }
             fn store(s: &Self::Storage, value: Self) { *s.lock() = value; }
-            fn swap(s: &Self::Storage, value: Self) -> Self { std::mem::replace(&mut *s.lock(), value) }
+            fn swap(s: &Self::Storage, value: Self) -> Self { core::mem::replace(&mut *s.lock(), value) }
             fn update(s: &Self::Storage, mut f: impl FnMut(Self) -> Self) -> Self { let mut v=s.lock(); let old=*v; *v=f(old); old }
         }
     )*};
@@ -112,17 +112,17 @@ pub(crate) trait AfterUnlock {
     fn take_callbacks(&mut self) -> Vec<Box<dyn FnOnce() + Send>> {
         vec![]
     }
-    fn take_notifications(&mut self) -> Vec<std::sync::Arc<trames_shared::Readiness>>;
+    fn take_notifications(&mut self) -> Vec<alloc::sync::Arc<trames_shared::Readiness>>;
 }
 pub(crate) struct FabricState<T: AfterUnlock>(Mutex<T>);
 pub(crate) struct FabricGuard<'a, T: AfterUnlock>(Option<parking_lot::MutexGuard<'a, T>>);
-impl<T: AfterUnlock> std::ops::Deref for FabricGuard<'_, T> {
+impl<T: AfterUnlock> core::ops::Deref for FabricGuard<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
         self.0.as_ref().unwrap()
     }
 }
-impl<T: AfterUnlock> std::ops::DerefMut for FabricGuard<'_, T> {
+impl<T: AfterUnlock> core::ops::DerefMut for FabricGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
         self.0.as_mut().unwrap()
     }
@@ -135,8 +135,8 @@ impl<T: AfterUnlock> Drop for FabricGuard<'_, T> {
         for callback in callbacks {
             callback();
         }
-        wakes.sort_unstable_by_key(std::sync::Arc::as_ptr);
-        wakes.dedup_by(|a, b| std::sync::Arc::ptr_eq(a, b));
+        wakes.sort_unstable_by_key(alloc::sync::Arc::as_ptr);
+        wakes.dedup_by(|a, b| alloc::sync::Arc::ptr_eq(a, b));
         for source in wakes {
             source.notify_locked();
         }

@@ -44,7 +44,7 @@ pub(super) fn value(cpu: usize, count: usize, name: &[u8]) -> Option<String> {
         b"package_cpus" | b"core_siblings" | b"cluster_cpus" | b"die_cpus" => false,
         _ => return None,
     };
-    use std::fmt::Write;
+    use core::fmt::Write;
     let mut result = String::new();
     for group in (0..count.div_ceil(32)).rev() {
         let mask = if single {

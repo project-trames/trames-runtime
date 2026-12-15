@@ -1,26 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared physical exports and one-shot wakeups. No hardware policy is added
 //! to ordinary guest loads; only host byte borrows revoke hardware access.
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex, Weak,
-};
+use alloc::{sync::Arc, sync::Weak};
+use core::{sync::atomic::AtomicBool, sync::atomic::Ordering};
+use std::sync::Mutex;
 
 /// Retained host resource mapping. Geometry is explicit: an executor may
 /// import complete host granules without moving bytes observed by a presenter.
 #[derive(Clone)]
 pub struct SharedMapping {
-    pub(crate) pages: std::sync::Arc<
-        Mutex<std::collections::BTreeMap<usize, std::sync::Weak<crate::SharedPage>>>,
+    pub(crate) pages: alloc::sync::Arc<
+        Mutex<alloc::collections::BTreeMap<usize, alloc::sync::Weak<crate::SharedPage>>>,
     >,
     #[cfg(any(unix, windows))]
     pub(crate) file_alias: Option<FileAlias>,
-    pub(crate) external_revision: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    pub(crate) external_revision: Option<alloc::sync::Arc<core::sync::atomic::AtomicU64>>,
     pub(crate) base: usize,
     pub(crate) length: usize,
     pub(crate) offset: usize,
     pub(crate) writable: bool,
-    pub(crate) _owner: std::sync::Arc<dyn Send + Sync>,
+    pub(crate) _owner: alloc::sync::Arc<dyn Send + Sync>,
 }
 impl SharedMapping {
     /// Retain initialized host storage, including complete host-page granules.
@@ -67,7 +66,7 @@ impl SharedMapping {
             length,
             offset: 0,
             writable,
-            _owner: std::sync::Arc::new(owner),
+            _owner: alloc::sync::Arc::new(owner),
         }
     }
     pub fn writable(&self) -> bool {
@@ -75,7 +74,7 @@ impl SharedMapping {
     }
     /// Retain an additional native API lease without replacing byte ownership.
     pub fn retaining(mut self, owner: impl Send + Sync + 'static) -> Self {
-        self._owner = std::sync::Arc::new((self._owner, owner));
+        self._owner = alloc::sync::Arc::new((self._owner, owner));
         self
     }
     pub fn allocation_pointer(&self) -> *mut u8 {
@@ -83,23 +82,24 @@ impl SharedMapping {
     }
     /// Reuse the original byte-borrow domain across resource aliases and mms.
     /// The cache holds only weak pages; page owners retain the allocation.
-    pub fn shared_page(&self) -> std::sync::Arc<crate::SharedPage> {
+    pub fn shared_page(&self) -> alloc::sync::Arc<crate::SharedPage> {
         assert!(self.offset.is_multiple_of(crate::PAGE_SIZE as usize));
         let mut pages = self.pages.lock().unwrap();
-        if let Some(page) = pages.get(&self.offset).and_then(std::sync::Weak::upgrade) {
+        if let Some(page) = pages.get(&self.offset).and_then(alloc::sync::Weak::upgrade) {
             return page;
         }
         // SAFETY: this capability already retains a complete initialized page.
-        let page =
-            std::sync::Arc::new(unsafe { crate::SharedPage::from_resource_mapping(self.clone()) });
-        pages.insert(self.offset, std::sync::Arc::downgrade(&page));
+        let page = alloc::sync::Arc::new(unsafe {
+            crate::SharedPage::from_resource_mapping(self.clone())
+        });
+        pages.insert(self.offset, alloc::sync::Arc::downgrade(&page));
         page
     }
     /// Optional code-version publication by an external device at its original
     /// synchronization boundaries. Data loads/stores never inspect this token.
     pub fn with_external_revision(
         mut self,
-        revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        revision: alloc::sync::Arc<core::sync::atomic::AtomicU64>,
     ) -> Self {
         self.external_revision = Some(revision);
         self
@@ -133,7 +133,7 @@ pub(crate) struct FileAlias {
 #[cfg(any(unix, windows))]
 #[derive(Clone)]
 pub(crate) enum FileDescriptor {
-    Owned(std::sync::Arc<trames_platform::fd::OwnedFd>),
+    Owned(alloc::sync::Arc<trames_platform::fd::OwnedFd>),
     Shared(trames_shared::Mapping),
 }
 #[cfg(any(unix, windows))]
@@ -182,7 +182,7 @@ impl SharedMapping {
     /// this capability never authorizes guest descriptors or opaque GPU handles.
     pub unsafe fn with_file_descriptor(
         mut self,
-        descriptor: std::sync::Arc<trames_platform::fd::OwnedFd>,
+        descriptor: alloc::sync::Arc<trames_platform::fd::OwnedFd>,
         offset: u64,
     ) -> std::io::Result<Self> {
         #[cfg(unix)]
@@ -205,7 +205,7 @@ impl SharedMapping {
         }
         #[cfg(unix)]
         let length = {
-            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            let mut stat: libc::stat = unsafe { core::mem::zeroed() };
             if unsafe { libc::fstat(descriptor.as_raw_fd(), &mut stat) } != 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -445,13 +445,8 @@ mod tests {
             assert!(weak.upgrade().is_none(), "cancellation releases the source");
         }
     }
-    use std::{
-        cell::UnsafeCell,
-        sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        },
-    };
+    use alloc::sync::Arc;
+    use core::{cell::UnsafeCell, sync::atomic::AtomicUsize, sync::atomic::Ordering};
     struct Storage {
         bytes: Box<UnsafeCell<[u8; PAGE_SIZE as usize]>>,
         borrows: AtomicUsize,
@@ -460,7 +455,7 @@ mod tests {
         bytes: Arc<SharedPage>,
         identity: u64,
         published: AtomicUsize,
-        fail: std::sync::atomic::AtomicBool,
+        fail: core::sync::atomic::AtomicBool,
     }
     impl PublishedPage {
         fn new() -> Arc<Self> {
@@ -491,7 +486,7 @@ mod tests {
         fn parallel_metadata_domain(&self) -> Option<(u64, u64)> {
             Some((self.identity, 0))
         }
-        fn parallel_metadata_changes_since(&self, _: u64) -> Option<Vec<std::ops::Range<u64>>> {
+        fn parallel_metadata_changes_since(&self, _: u64) -> Option<Vec<core::ops::Range<u64>>> {
             Some(Vec::new())
         }
         fn publish_write(&self, _: usize, _: usize) -> Result<(), crate::MemoryError> {
@@ -639,7 +634,7 @@ mod tests {
                 let mode = (round ^ (round >> 1)) & 1;
                 writes.force_scalar = mode == 0;
                 let view = writer_view(&mut memory, &mut registry);
-                let start = std::time::Instant::now();
+                let start = trames_shared::time::Instant::now();
                 writes.publish(&view).unwrap();
                 let publication = start.elapsed().as_nanos();
                 drop(view);
@@ -986,7 +981,7 @@ mod tests {
                 view.write_array(address, [1]).unwrap();
                 tokens.push(view.hardware_write_frame(address).unwrap());
             }
-            let mut words = std::collections::BTreeMap::new();
+            let mut words = alloc::collections::BTreeMap::new();
             for token in &tokens {
                 let (word, bit) = token.publication_word().unwrap();
                 *words.entry(word).or_insert(0) |= bit;
@@ -994,7 +989,7 @@ mod tests {
             drop(view);
             memory.commit_parallel().unwrap();
             let initial = pages[0].published.load(Ordering::Relaxed);
-            let began = std::time::Instant::now();
+            let began = trames_shared::time::Instant::now();
             for _ in 0..128 {
                 let mut view = memory.parallel_view(&mut registry).unwrap();
                 view.enable_hardware();
@@ -1092,7 +1087,7 @@ mod tests {
         drop(owner);
         page.with_write(7, 3, |bytes| bytes.copy_from_slice(b"RGB"));
         assert_eq!(
-            unsafe { std::ptr::read_unaligned(storage.pointer().add(7).cast::<[u8; 3]>()) },
+            unsafe { core::ptr::read_unaligned(storage.pointer().add(7).cast::<[u8; 3]>()) },
             *b"RGB"
         );
         page.with_read(7, 3, |bytes| {
@@ -1126,7 +1121,7 @@ mod tests {
         });
         unsafe {
             page.export_hardware(|bytes| {
-                std::ptr::copy_nonoverlapping(
+                core::ptr::copy_nonoverlapping(
                     bytes.unwrap().as_ptr(),
                     storage.pointer(),
                     PAGE_SIZE as usize,
@@ -1160,7 +1155,7 @@ mod tests {
         // SAFETY: unpublished test page, no native aliases or external actors.
         let first = unsafe {
             page.export_hardware(|bytes| {
-                std::ptr::copy_nonoverlapping(
+                core::ptr::copy_nonoverlapping(
                     bytes.unwrap().as_ptr(),
                     storage.pointer(),
                     PAGE_SIZE as usize,
@@ -1251,7 +1246,7 @@ mod tests {
         });
         entered_rx.recv().unwrap();
         assert!(done_rx
-            .recv_timeout(std::time::Duration::from_millis(20))
+            .recv_timeout(core::time::Duration::from_millis(20))
             .is_err());
         release_tx.send(()).unwrap();
         reading.join().unwrap();
@@ -1308,7 +1303,7 @@ mod tests {
             .unwrap();
         let frame = memory.pages[&0x1000];
         memory.frames[frame].as_mut().unwrap().bytes =
-            std::sync::Arc::new(crate::mmu::PageBytes::Concurrent(Arc::new(page)));
+            alloc::sync::Arc::new(crate::mmu::PageBytes::Concurrent(Arc::new(page)));
         for word in 0..32u64 {
             memory.write_array(0x1018, word.to_le_bytes()).unwrap();
             assert_eq!(memory.read_array::<8>(0x1018).unwrap(), word.to_le_bytes());
@@ -1559,7 +1554,7 @@ mod tests {
         unsafe {
             view.export_hardware_page(0x1000, crate::Access::Write, |bytes| {
                 if let Some(bytes) = bytes {
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), storage.pointer(), bytes.len());
+                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), storage.pointer(), bytes.len());
                 }
                 Ok(storage.clone())
             })
@@ -1778,7 +1773,7 @@ mod tests {
         memory
             .map_anonymous_live(BASE + 8 * PAGE_SIZE, 2 * PAGE_SIZE)
             .unwrap();
-        let mut owners = std::collections::BTreeMap::new();
+        let mut owners = alloc::collections::BTreeMap::new();
         for index in [0, 1, 2, 3, 6, 7, 8, 9] {
             let owner = Arc::new(Storage {
                 bytes: Box::new(UnsafeCell::new([0; PAGE_SIZE as usize])),

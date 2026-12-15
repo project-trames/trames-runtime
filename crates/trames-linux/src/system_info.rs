@@ -6,7 +6,7 @@ use trames_memory::{Access, CpuMemory};
 use trames_vfs::Errno;
 #[derive(Clone, Copy, Default)]
 pub struct SystemInfo {
-    pub uptime: std::time::Duration,
+    pub uptime: core::time::Duration,
     pub load: [f64; 3],
     pub total: usize,
     pub free: usize,
@@ -73,7 +73,7 @@ mod tests {
         memory.write(0x1000, &[0xff; 112]).unwrap();
         assert_eq!(
             sysinfo(&mut memory, 0x1000, |_| Some(SystemInfo {
-                uptime: std::time::Duration::from_millis(12345),
+                uptime: core::time::Duration::from_millis(12345),
                 load: [1.25, 2.5, 0.5],
                 total: 1 << 30,
                 free: 1 << 29,

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Daemon writeback driven by original file tasks and reply readiness.
 use super::*;
-use std::collections::VecDeque;
-use std::sync::{Mutex, Weak};
+use alloc::collections::VecDeque;
+use alloc::sync::Weak;
+use std::sync::Mutex;
 use trames_memory::{MemoryError, PageWait, SyncCompletion, SyncExecutor, SyncResource, PAGE_SIZE};
 
 #[derive(Default)]
@@ -143,7 +144,7 @@ struct BeginRange {
     outcome: Arc<Outcome>,
 }
 impl SyncCompletion for BeginRange {
-    fn complete(self: Box<Self>, result: std::result::Result<(), MemoryError>) {
+    fn complete(self: Box<Self>, result: core::result::Result<(), MemoryError>) {
         if result.is_ok() {
             self.executor.submit(self.resource, Box::new(Discard));
         }
@@ -185,7 +186,7 @@ struct Accepted {
     group: Option<Arc<trames_memory::MemoryCgroup>>,
     actor: Option<crate::FileActorSnapshot>,
     write: bool,
-    times: std::sync::atomic::AtomicBool,
+    times: core::sync::atomic::AtomicBool,
     _writer: Option<Arc<OpenWriter>>,
     executor: Option<Arc<dyn SyncExecutor>>,
     wave: Mutex<Option<Arc<Wave>>>,
@@ -198,7 +199,7 @@ struct Outcome {
 }
 struct OutcomeCompletion(Arc<Outcome>);
 impl SyncCompletion for OutcomeCompletion {
-    fn complete(self: Box<Self>, result: std::result::Result<(), MemoryError>) {
+    fn complete(self: Box<Self>, result: core::result::Result<(), MemoryError>) {
         let result = result.map_err(|error| match error {
             MemoryError::BackingIo(code) => Errno(code),
             _ => Errno(5),
@@ -209,7 +210,7 @@ impl SyncCompletion for OutcomeCompletion {
 }
 struct Discard;
 impl SyncCompletion for Discard {
-    fn complete(self: Box<Self>, _: std::result::Result<(), MemoryError>) {}
+    fn complete(self: Box<Self>, _: core::result::Result<(), MemoryError>) {}
 }
 impl Sync {
     pub(super) fn pressure(
@@ -267,7 +268,7 @@ impl Sync {
             group: None,
             actor: crate::FileActorScope::frozen(),
             write: true,
-            times: std::sync::atomic::AtomicBool::new(true),
+            times: core::sync::atomic::AtomicBool::new(true),
             _writer: writer,
             executor,
             wave: Mutex::default(),
@@ -318,7 +319,7 @@ impl SyncResource for Sync {
             self.0.file.attr.cache.record_error(error);
         }
     }
-    fn sync(&self) -> std::result::Result<(), MemoryError> {
+    fn sync(&self) -> core::result::Result<(), MemoryError> {
         let _actor = self.0.actor.as_ref().map(crate::FileActorSnapshot::enter);
         let outcome = self.0.outcome.get_or_init(|| {
             let outcome = Arc::new(Outcome::default());
@@ -341,7 +342,7 @@ impl SyncResource for Sync {
     fn sync_async(
         &self,
         completion: Box<dyn SyncCompletion>,
-    ) -> std::result::Result<(), Box<dyn SyncCompletion>> {
+    ) -> core::result::Result<(), Box<dyn SyncCompletion>> {
         let _actor = self.0.actor.as_ref().map(crate::FileActorSnapshot::enter);
         let (wave, new) = {
             let mut slot = self.0.wave.lock().unwrap();
@@ -422,7 +423,7 @@ struct Background {
     accepted: Weak<Accepted>,
 }
 impl SyncCompletion for Background {
-    fn complete(self: Box<Self>, result: std::result::Result<(), MemoryError>) {
+    fn complete(self: Box<Self>, result: core::result::Result<(), MemoryError>) {
         let cache = &self.writer.file.attr.cache;
         let accepted = self.accepted.upgrade();
         let times = {
@@ -980,7 +981,7 @@ impl Wave {
                 state.transaction.take(),
                 state.request.take(),
                 state.receiver.take(),
-                std::mem::take(&mut state.subscriptions),
+                core::mem::take(&mut state.subscriptions),
             )
         };
         let (retired, next) = {

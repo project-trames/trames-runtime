@@ -8,7 +8,7 @@ use trames_memory::{
 };
 use trames_vfs::{Errno, FdKind, Vfs, MAX_PATH};
 
-type Result<T> = std::result::Result<T, Errno>;
+type Result<T> = core::result::Result<T, Errno>;
 use trames_kernel::files::iovec::{self, Vector as VectorImport};
 
 // Keep anonymous PROT_NONE cages/stacks away from the ordinary mmap cursor.
@@ -30,7 +30,7 @@ pub struct MmapPlan {
     reservation: bool,
     advance_cursor: bool,
     file: Option<trames_vfs::MappingFile>,
-    layout: Option<std::sync::Arc<trames_memory::layout::Layout>>,
+    layout: Option<alloc::sync::Arc<trames_memory::layout::Layout>>,
     lease: Option<trames_memory::layout::LayoutRead>,
 }
 struct PendingMmap {
@@ -38,12 +38,12 @@ struct PendingMmap {
     plan: Result<MmapPlan>,
     waited: bool,
     wake: Option<(
-        std::sync::Arc<trames_shared::IoSignal>,
+        alloc::sync::Arc<trames_shared::IoSignal>,
         Vec<trames_shared::IoSubscription>,
     )>,
 }
 impl MmapPlan {
-    pub fn layout(&self) -> Option<&std::sync::Arc<trames_memory::layout::Layout>> {
+    pub fn layout(&self) -> Option<&alloc::sync::Arc<trames_memory::layout::Layout>> {
         self.layout.as_ref()
     }
     pub fn try_admit(&mut self, owner: trames_memory::MemoryReport) -> bool {
@@ -58,18 +58,19 @@ impl MmapPlan {
 }
 
 pub struct Linux {
-    pub vdso_clock: Option<std::sync::Arc<crate::vdso::Clock>>,
+    pub vdso_clock: Option<alloc::sync::Arc<crate::vdso::Clock>>,
     pub aio: crate::Aio,
     pub(crate) batch_pipe_signal: bool,
-    pub(crate) file_executor: Option<std::sync::Arc<dyn crate::FileExecutor>>,
-    pub(crate) file_layouts: Option<std::sync::Arc<crate::FileLayouts>>,
+    pub(crate) file_executor: Option<alloc::sync::Arc<dyn crate::FileExecutor>>,
+    pub(crate) file_layouts: Option<alloc::sync::Arc<crate::FileLayouts>>,
     mmap_pending: Option<PendingMmap>,
-    pub(crate) uring_clock: std::time::Instant,
+    pub(crate) uring_clock: trames_shared::time::Instant,
     pub(crate) boot_clock: trames_shared::boottime::Boottime,
-    pub(crate) uring_actor: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::UringActor>>>,
-    pub(crate) uring_enters: std::collections::BTreeMap<u32, crate::uring::SoloEnter>,
-    task_copies: std::collections::BTreeMap<u32, crate::TaskCopyCall>,
-    pub(crate) ioctl_calls: std::collections::BTreeMap<u32, crate::direct::ioctl_control::Solo>,
+    pub(crate) uring_actor:
+        alloc::sync::Arc<std::sync::OnceLock<alloc::sync::Arc<crate::UringActor>>>,
+    pub(crate) uring_enters: alloc::collections::BTreeMap<u32, crate::uring::SoloEnter>,
+    task_copies: alloc::collections::BTreeMap<u32, crate::TaskCopyCall>,
+    pub(crate) ioctl_calls: alloc::collections::BTreeMap<u32, crate::direct::ioctl_control::Solo>,
     pub vfs: Vfs,
     pub trace: bool,
     /// Initial session capacity for guest processes and threads. Jobs and
@@ -78,16 +79,16 @@ pub struct Linux {
     pub arguments: Vec<Vec<u8>>,
     pub environment: Vec<Vec<u8>>,
     pub executable_path: Vec<u8>,
-    pub executing_file: Option<std::sync::Arc<trames_vfs::ExecutingFile>>,
-    pub executable_file: Option<std::sync::Arc<trames_vfs::ExecutableFile>>,
-    pub memory_policy: std::sync::Arc<crate::TaskMemoryPolicy>,
+    pub executing_file: Option<alloc::sync::Arc<trames_vfs::ExecutingFile>>,
+    pub executable_file: Option<alloc::sync::Arc<trames_vfs::ExecutableFile>>,
+    pub memory_policy: alloc::sync::Arc<crate::TaskMemoryPolicy>,
     pub session_keys: trames_vfs::SessionKeys,
     pub personality: crate::TaskPersonality,
     pub command_name: trames_vfs::TaskName,
     pub argument_pointers: Vec<u64>,
-    pub auxiliary: std::sync::Arc<Vec<u8>>,
+    pub auxiliary: alloc::sync::Arc<Vec<u8>>,
     heap: crate::heap::Heap,
-    thread_addresses: std::sync::Arc<trames_execution::ThreadAddresses>,
+    thread_addresses: alloc::sync::Arc<trames_execution::ThreadAddresses>,
 }
 impl Clone for Linux {
     fn clone(&self) -> Self {
@@ -131,7 +132,7 @@ impl Linux {
             executable_path: self.executable_path.clone(),
             executing_file: self.executing_file.clone(),
             executable_file: self.executable_file.clone(),
-            memory_policy: std::sync::Arc::new(self.memory_policy.fork()),
+            memory_policy: alloc::sync::Arc::new(self.memory_policy.fork()),
             session_keys: self.session_keys.fork(),
             personality: self.personality.fork(),
             command_name: self.command_name.fork(),
@@ -142,7 +143,7 @@ impl Linux {
             } else {
                 self.heap.clone()
             },
-            thread_addresses: std::sync::Arc::new(trames_execution::ThreadAddresses::new(
+            thread_addresses: alloc::sync::Arc::new(trames_execution::ThreadAddresses::new(
                 self.clear_tid_address(),
             )),
         }
@@ -160,7 +161,7 @@ impl Linux {
     pub fn clear_tid_address(&self) -> u64 {
         self.thread_addresses.clear_tid()
     }
-    pub fn thread_addresses(&self) -> &std::sync::Arc<trames_execution::ThreadAddresses> {
+    pub fn thread_addresses(&self) -> &alloc::sync::Arc<trames_execution::ThreadAddresses> {
         &self.thread_addresses
     }
     pub fn inherit_exec_addresses(&mut self, old: &Self) {
@@ -181,7 +182,7 @@ impl Linux {
         Self {
             aio: Default::default(),
             batch_pipe_signal: false,
-            uring_clock: std::time::Instant::now(),
+            uring_clock: trames_shared::time::Instant::now(),
             boot_clock: Default::default(),
             vdso_clock: None,
             file_executor: None,
@@ -1260,14 +1261,14 @@ impl Linux {
         &mut self,
         a: [u64; 6],
         memory: &Memory,
-    ) -> std::result::Result<(), std::sync::Arc<trames_memory::layout::Layout>> {
+    ) -> core::result::Result<(), alloc::sync::Arc<trames_memory::layout::Layout>> {
         self.admit_mmap_for::<Aarch64Abi>(a, memory)
     }
     pub fn admit_mmap_for<A: LinuxMemoryAbi>(
         &mut self,
         a: [u64; 6],
         memory: &Memory,
-    ) -> std::result::Result<(), std::sync::Arc<trames_memory::layout::Layout>> {
+    ) -> core::result::Result<(), alloc::sync::Arc<trames_memory::layout::Layout>> {
         if self.mmap_pending.is_none() {
             self.mmap_pending = Some(PendingMmap {
                 args: a,
@@ -1291,7 +1292,7 @@ impl Linux {
     }
     pub fn retain_mmap_wait(
         &mut self,
-        signal: std::sync::Arc<trames_shared::IoSignal>,
+        signal: alloc::sync::Arc<trames_shared::IoSignal>,
         subscriptions: Vec<trames_shared::IoSubscription>,
     ) {
         self.mmap_pending.as_mut().expect("accepted mmap").wake = Some((signal, subscriptions));
@@ -2276,7 +2277,7 @@ mod tests {
         let mut child = l.clone_with_files(true);
         assert_eq!(child.thread_addresses().robust(), 0);
         child.fork_tid(0x9004);
-        assert!(!std::sync::Arc::ptr_eq(
+        assert!(!alloc::sync::Arc::ptr_eq(
             l.thread_addresses(),
             child.thread_addresses()
         ));
@@ -2290,7 +2291,10 @@ mod tests {
         l.fork_tid(0x9000);
         let mut image = Linux::new(0);
         image.inherit_exec_addresses(&l);
-        assert!(std::sync::Arc::ptr_eq(image.thread_addresses(), &original));
+        assert!(alloc::sync::Arc::ptr_eq(
+            image.thread_addresses(),
+            &original
+        ));
         assert_eq!(original.clear_tid(), 0);
         assert_eq!(original.robust(), 0);
     }
@@ -2685,8 +2689,8 @@ mod tests {
         let directory = std::env::temp_dir().join(format!(
             "trames-linux-sync-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            trames_shared::time::SystemTime::now()
+                .duration_since(trames_shared::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
@@ -2985,21 +2989,21 @@ mod tests {
 
     #[test]
     fn partial_vectored_output_is_returned_without_retry() {
-        struct Short(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        struct Short(alloc::sync::Arc<core::sync::atomic::AtomicUsize>);
         impl crate::execution_io::Output for Short {
-            fn source_console(&mut self) -> std::sync::Arc<dyn trames_vfs::ConsoleIo> {
+            fn source_console(&mut self) -> alloc::sync::Arc<dyn trames_vfs::ConsoleIo> {
                 let calls = self.0.clone();
-                std::sync::Arc::new(trames_vfs::ConsoleCallbacks::new(
+                alloc::sync::Arc::new(trames_vfs::ConsoleCallbacks::new(
                     |_| Ok(Vec::new()),
                     move |_, _| {
-                        calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        calls.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                         Ok(1)
                     },
                     |_, events| (events, [0; 2]),
                 ))
             }
             fn write(&mut self, _: OutputFd, _: &[u8]) -> std::io::Result<usize> {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 Ok(1)
             }
         }
@@ -3012,7 +3016,7 @@ mod tests {
             linux.syscall(66, [1, 0x1000, 1, 0, 0, 0], &mut m, &mut out),
             Ok(1)
         );
-        assert_eq!(out.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(out.0.load(core::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[test]

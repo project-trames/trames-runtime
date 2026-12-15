@@ -2,7 +2,8 @@
 //! Flatten actual native socket events into the existing executor wait set.
 //! IOCP queues cannot themselves be nested as waitable handles on Windows.
 use super::*;
-use std::sync::{Mutex, Weak};
+use alloc::sync::Weak;
+use std::sync::Mutex;
 use trames_platform::{
     fd::{AsRawFd, OwnedFd},
     socket_events::SocketEvents,

@@ -80,7 +80,7 @@ fn shared_batch(shared: &Firewall, r: &[Vec<u8>]) -> Result<Vec<Vec<u8>>> {
 #[test]
 fn dormant_and_socket_owned_tables_follow_hook_and_socket_lifetimes() {
     use crate::netlink::Socket;
-    let ns = std::sync::Arc::new(Namespace::default());
+    let ns = alloc::sync::Arc::new(Namespace::default());
     let owned_table = |flags| {
         let mut attrs = vec![];
         string(&mut attrs, 1, "owned");
@@ -172,7 +172,7 @@ fn resource_id_and_unspecified_flush_use_one_original_rules_transaction() {
 }
 #[test]
 fn concurrent_rule_batches_preserve_every_commit_and_generation() {
-    let rules = std::sync::Arc::new(Firewall::default());
+    let rules = alloc::sync::Arc::new(Firewall::default());
     let start = std::sync::Barrier::new(9);
     std::thread::scope(|scope| {
         for index in 0..8 {
@@ -211,7 +211,7 @@ fn concurrent_rule_batches_preserve_every_commit_and_generation() {
 }
 #[test]
 fn counters_keep_parallel_packets_across_live_rule_publication() {
-    let rules = std::sync::Arc::new(Firewall::default());
+    let rules = alloc::sync::Arc::new(Firewall::default());
     assert_eq!(
         errno(
             &shared_batch(
@@ -732,10 +732,10 @@ fn native_root_input_and_output_policy_enforces_real_socket_io() {
         0
     );
     let ready = || {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = trames_shared::time::Instant::now() + core::time::Duration::from_secs(2);
         while receiver.poll(1).unwrap() & 1 == 0 {
             assert!(
-                std::time::Instant::now() < deadline,
+                trames_shared::time::Instant::now() < deadline,
                 "native UDP delivery timed out"
             );
             std::thread::yield_now();
@@ -784,7 +784,7 @@ fn native_root_input_and_output_policy_enforces_real_socket_io() {
         .send(b"marked", 0, Some(peer.local_addr().unwrap()))
         .unwrap();
     peer.set_nonblocking(false).unwrap();
-    peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+    peer.set_read_timeout(Some(core::time::Duration::from_secs(2)))
         .unwrap();
     let mut bytes = [0; 6];
     assert_eq!(peer.recv(&mut bytes).unwrap(), 6);
@@ -799,9 +799,9 @@ fn captured_tcp_uses_live_policy_and_retains_original_socket_after_close() {
     listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     listener.listen(1).unwrap();
     let mut host = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    host.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+    host.set_read_timeout(Some(core::time::Duration::from_secs(2)))
         .unwrap();
-    crate::wait(&[(listener.clone(), 1)], std::time::Duration::from_secs(1)).unwrap();
+    crate::wait(&[(listener.clone(), 1)], core::time::Duration::from_secs(1)).unwrap();
     let (accepted, _) = listener.accept().unwrap();
     let direct = accepted.direct_tcp().unwrap();
     let control = accepted.direct_control().unwrap();
@@ -869,7 +869,7 @@ fn captured_tcp_uses_live_policy_and_retains_original_socket_after_close() {
     drop(_lease);
     assert_eq!(direct.send(b"stale", 0), Err(NetError(9)));
     drop(listener);
-    let namespace = std::sync::Arc::downgrade(&root.1);
+    let namespace = alloc::sync::Arc::downgrade(&root.1);
     drop(root);
     assert!(
         namespace.upgrade().is_none(),
@@ -1098,7 +1098,7 @@ fn first_and_established_packets_reach_filters_with_the_same_nat_binding() {
             &mut state
         ));
         let server = key(&packet).unwrap().tuple.destination;
-        assert_eq!(server.ip(), std::net::IpAddr::from(backend));
+        assert_eq!(server.ip(), core::net::IpAddr::from(backend));
         assert!(crate::virtualnet::packet::valid_transport(&packet));
         state.finish(track, true);
         let mut reply = message(server, from, 17, 0, b"reply");
@@ -1369,7 +1369,7 @@ fn set_dump_chunks_large_element_lists_without_splitting_keys() {
     );
     let dump = req(13, 2, 0x300, &a);
     let packets = request(&ns, &[&dump], 1, true, 128, MAX_BYTES).unwrap();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = alloc::collections::BTreeSet::new();
     let mut messages = 0;
     for datagram in &packets {
         let mut bytes = datagram.as_slice();
@@ -1742,10 +1742,10 @@ fn payload_address_checksum_and_following_expression_observe_same_packet() {
         ("192.0.2.1:3001", "192.0.2.2:3002", "192.0.2.99", 16),
         ("[fd00::1]:3001", "[fd00::2]:3002", "fd00::99", 24),
     ] {
-        let new_address: std::net::IpAddr = new_address.parse().unwrap();
+        let new_address: core::net::IpAddr = new_address.parse().unwrap();
         let bytes = match new_address {
-            std::net::IpAddr::V4(ip) => ip.octets().to_vec(),
-            std::net::IpAddr::V6(ip) => ip.octets().to_vec(),
+            core::net::IpAddr::V4(ip) => ip.octets().to_vec(),
+            core::net::IpAddr::V6(ip) => ip.octets().to_vec(),
         };
         let ns = Namespace::default();
         let mut load = vec![];
@@ -1820,7 +1820,7 @@ fn payload_address_checksum_and_following_expression_observe_same_packet() {
 #[test]
 fn xt_redirect_validates_hooks_and_translates_udp_in_both_directions() {
     use crate::conntrack::{key, message, State};
-    use std::net::SocketAddr;
+    use core::net::SocketAddr;
     let fabric = crate::Fabric::new().unwrap();
     let network = Network::virtual_network(&fabric, 2, NetworkMode::Outbound).unwrap();
     let ns = &network.1;

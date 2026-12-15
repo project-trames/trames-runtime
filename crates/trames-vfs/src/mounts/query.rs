@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Read the original mount topology under its existing administration lease.
 use super::*;
-use std::collections::BTreeSet;
+use alloc::collections::BTreeSet;
 
 pub const UNIQUE_MOUNT_ID_BASE: u64 = 1 << 31;
 const ROOT: u64 = u64::MAX;
@@ -77,7 +77,7 @@ impl Vfs {
             .namespaces
             .borrow()
             .get(&id)
-            .and_then(std::sync::Weak::upgrade)
+            .and_then(alloc::sync::Weak::upgrade)
             .ok_or(Errno(2))?;
         if !self
             .credentials

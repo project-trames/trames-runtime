@@ -8,10 +8,8 @@ mod byte;
 mod direct_files;
 #[path = "actor_file.rs"]
 mod file;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Mutex,
-};
+use core::{sync::atomic::AtomicBool, sync::atomic::Ordering};
+use std::sync::Mutex;
 #[path = "scope.rs"]
 mod scope;
 pub(crate) use scope::Scope;
@@ -204,10 +202,10 @@ impl Execution {
         // Replayed operands keep the original slot's tag, even if it was
         // removed while this request waited for user pages.
         if request.file.is_some() {
-            parsed.file_tag = std::mem::take(&mut request.file_tag);
+            parsed.file_tag = core::mem::take(&mut request.file_tag);
         }
         if request.buffer.is_some() {
-            parsed.buffer_tag = std::mem::take(&mut request.buffer_tag);
+            parsed.buffer_tag = core::mem::take(&mut request.buffer_tag);
         }
         if let Some(original) = &request.file {
             parsed.file = Some(original.clone());
@@ -525,11 +523,11 @@ impl UringActor {
     ) -> Option<Result<(i32, bool)>> {
         if request.execution.is_some() {
             if let Some(source) = &request.source {
-                if !std::ptr::addr_eq(source.as_ptr(), self as *const Self) {
+                if !core::ptr::addr_eq(source.as_ptr(), self as *const Self) {
                     let Some(source) = source.upgrade() else {
                         return Some(Err(Errno(125)));
                     };
-                    let source: Arc<dyn std::any::Any + Send + Sync> = source;
+                    let source: Arc<dyn core::any::Any + Send + Sync> = source;
                     let source = Arc::downcast::<Self>(source).ok()?;
                     return source.execute_original(ring, request, memory, selected);
                 }

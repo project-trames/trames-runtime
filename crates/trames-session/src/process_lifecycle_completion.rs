@@ -32,12 +32,12 @@ impl<C: Cpu> Lifecycle<C> {
             }
             self.report.lock().unwrap().workers.merge(published.stats);
         }
-        for group in std::mem::take(&mut self.report.lock().unwrap().exit_groups) {
+        for group in core::mem::take(&mut self.report.lock().unwrap().exit_groups) {
             self.exit_groups.watch(&group);
         }
         self.retain_final_survivors();
         self.finish_retirements(epoch)?;
-        let mut committed = std::collections::BTreeSet::new();
+        let mut committed = alloc::collections::BTreeSet::new();
         for (id, task) in self.tasks.all() {
             let mut custody = task.write();
             let p = &mut *custody;

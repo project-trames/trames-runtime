@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Legacy xtables ARM64 table images and their validated packet rules.
 use super::*;
-use std::sync::Arc;
+use alloc::sync::Arc;
 
 pub const INFO_SIZE: usize = 84;
 pub const ENTRIES_HEADER: usize = 40;
@@ -106,12 +106,12 @@ impl Layout {
         let p = a * 4 + 64;
         let flags = if a == 4 { bytes[p + 2] } else { bytes[p + 3] };
         let inverse = bytes[p + if a == 4 { 3 } else { 4 }];
-        let test_addr = |idx: usize, ip: std::net::IpAddr| {
-            let source = if let std::net::IpAddr::V4(ip) = ip {
+        let test_addr = |idx: usize, ip: core::net::IpAddr| {
+            let source = if let core::net::IpAddr::V4(ip) = ip {
                 let mut address = [0; 16];
                 address[..4].copy_from_slice(&ip.octets());
                 address
-            } else if let std::net::IpAddr::V6(ip) = ip {
+            } else if let core::net::IpAddr::V6(ip) = ip {
                 ip.octets()
             } else {
                 unreachable!()
@@ -556,7 +556,7 @@ fn extension(bytes: &[u8]) -> Result<(&str, u32, &[u8], &[u8])> {
     if size < XT_HEADER || size % 8 != 0 || size > bytes.len() {
         return Err(NetError(22));
     }
-    let name = std::str::from_utf8(terminated(&bytes[2..31])).map_err(|_| NetError(22))?;
+    let name = core::str::from_utf8(terminated(&bytes[2..31])).map_err(|_| NetError(22))?;
     Ok((
         name,
         u32::from(bytes[31]),
@@ -633,8 +633,8 @@ impl Firewall {
         if word(bytes, 32) != name.hooks() as usize {
             return Err(NetError(22));
         }
-        let start = std::array::from_fn(|i| word(bytes, 44 + i * 4));
-        let policy = std::array::from_fn(|i| word(bytes, 64 + i * 4));
+        let start = core::array::from_fn(|i| word(bytes, 44 + i * 4));
+        let policy = core::array::from_fn(|i| word(bytes, 64 + i * 4));
         let replacement = LegacyTable::parse(
             family,
             name,
@@ -770,9 +770,9 @@ mod tests {
             let marker = default_entry(&mut wire, layout, ERROR);
             marker[2..7].copy_from_slice(b"ERROR");
             marker[XT_HEADER..XT_HEADER + 5].copy_from_slice(b"ERROR");
-            let start = std::array::from_fn(|hook| initial.entries[initial.start[hook]].offset);
+            let start = core::array::from_fn(|hook| initial.entries[initial.start[hook]].offset);
             let mut policy =
-                std::array::from_fn(|hook| initial.entries[initial.policy[hook]].offset);
+                core::array::from_fn(|hook| initial.entries[initial.policy[hook]].offset);
             policy[1] = start[2];
             let mut valid = filter_replacement(wire, 6, start, policy);
             let verdict = REPLACE_HEADER + layout.entry() + XT_HEADER;

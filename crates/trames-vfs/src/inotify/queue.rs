@@ -3,7 +3,7 @@
 use super::*;
 use crate::readiness::Readiness;
 #[cfg(all(feature = "hostfs", unix))]
-use std::collections::BTreeSet;
+use alloc::collections::BTreeSet;
 use std::sync::Mutex;
 
 #[derive(Default)]

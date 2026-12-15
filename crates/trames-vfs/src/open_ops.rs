@@ -695,8 +695,10 @@ impl Vfs {
                 Content::Device(pseudo::Device::Ptmx) => Some(self.allocate_pty(&p)?),
                 Content::Device(pseudo::Device::Pts(id, _)) => {
                     let pair = self.pty_by_id(id).ok_or(Errno(5))?;
-                    if pair.locked.load(std::sync::atomic::Ordering::Relaxed)
-                        || !pair.master_alive.load(std::sync::atomic::Ordering::Relaxed)
+                    if pair.locked.load(core::sync::atomic::Ordering::Relaxed)
+                        || !pair
+                            .master_alive
+                            .load(core::sync::atomic::Ordering::Relaxed)
                     {
                         return Err(Errno(5));
                     }
@@ -706,7 +708,10 @@ impl Vfs {
                     None => return Err(Errno(6)),
                     Some(id) => {
                         let pair = self.pty_by_id(id).ok_or(Errno(6))?;
-                        if !pair.master_alive.load(std::sync::atomic::Ordering::Relaxed) {
+                        if !pair
+                            .master_alive
+                            .load(core::sync::atomic::Ordering::Relaxed)
+                        {
                             return Err(Errno(6));
                         }
                         Some(PtyEnd::new(pair, false))
@@ -775,7 +780,7 @@ impl Vfs {
                             .borrow()
                             .runtime
                             .monotonic_origin
-                            .unwrap_or_else(std::time::Instant::now),
+                            .unwrap_or_else(trames_shared::time::Instant::now),
                     )))
                 }
                 _ => None,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use std::sync::{Mutex, Weak};
+use alloc::sync::Weak;
+use std::sync::Mutex;
 
 struct Receiver {
     connection: Weak<Connection>,
@@ -50,7 +51,7 @@ fn ready() -> Arc<Connection> {
 }
 struct Cancellation {
     connection: Weak<Connection>,
-    count: Arc<std::sync::atomic::AtomicUsize>,
+    count: Arc<core::sync::atomic::AtomicUsize>,
     receiver: Option<Arc<Receiver>>,
 }
 impl Drop for Cancellation {
@@ -67,7 +68,10 @@ impl Drop for Cancellation {
         self.count.fetch_add(1, Ordering::Relaxed);
     }
 }
-fn cancellation(c: &Arc<Connection>, count: &Arc<std::sync::atomic::AtomicUsize>) -> Box<dyn Send> {
+fn cancellation(
+    c: &Arc<Connection>,
+    count: &Arc<core::sync::atomic::AtomicUsize>,
+) -> Box<dyn Send> {
     Box::new(Cancellation {
         connection: Arc::downgrade(c),
         count: count.clone(),
@@ -102,7 +106,7 @@ fn delivered_cancellation_keeps_original_credit_until_reply_or_disconnect() {
         let c = ready();
         let request = ordinary_read(&c);
         let input = c.read(8192).unwrap();
-        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::new(core::sync::atomic::AtomicUsize::new(0));
         assert!(request
             .retain_cancellation(cancellation(&c, &count))
             .is_none());
@@ -120,7 +124,7 @@ fn delivered_cancellation_keeps_original_credit_until_reply_or_disconnect() {
 fn unread_cancellation_releases_original_credit_when_the_request_is_withdrawn() {
     let c = ready();
     let request = ordinary_read(&c);
-    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::new(core::sync::atomic::AtomicUsize::new(0));
     assert!(request
         .retain_cancellation(cancellation(&c, &count))
         .is_none());
@@ -135,7 +139,7 @@ fn consumed_reply_cannot_capture_a_later_cancellation_credit() {
     let input = c.read(8192).unwrap();
     c.write(&reply(id(&input), b"data")).unwrap();
     assert_eq!(request.take(), Some(Ok(b"data".to_vec())));
-    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::new(core::sync::atomic::AtomicUsize::new(0));
     let released = request.retain_cancellation(cancellation(&c, &count));
     assert!(released.is_some());
     assert_eq!(count.load(Ordering::Relaxed), 0);
@@ -147,7 +151,7 @@ fn page_receiver_completes_before_original_cancellation_credit_is_released() {
     let c = ready();
     let (receiver, request) = receive_page(&c);
     let input = c.read(8192).unwrap();
-    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::new(core::sync::atomic::AtomicUsize::new(0));
     assert!(request
         .retain_cancellation(Box::new(Cancellation {
             connection: Arc::downgrade(&c),

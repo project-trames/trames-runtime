@@ -4,7 +4,7 @@ use crate::dns;
 use crate::shared_state::FabricState;
 use crate::shared_state::{Cell, State as SharedState};
 use crate::socket_quota::{Quota, Reservation};
-use std::ops::Deref;
+use core::ops::Deref;
 mod discovery;
 mod ethernet;
 mod multicast;
@@ -25,19 +25,16 @@ use super::native::{
     MSG_OOB, MSG_PEEK, MSG_TRUNC,
 };
 use crate::ethernet::PacketType;
+use alloc::{collections::BTreeMap, collections::VecDeque, sync::Arc, sync::Weak};
+use core::{net::IpAddr, net::Ipv4Addr, net::Ipv6Addr, net::SocketAddr, time::Duration};
 use packet::{Port, Tuple};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
     socket::{icmp, raw, tcp, udp},
     wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint},
 };
-use std::{
-    collections::{BTreeMap, VecDeque},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, Weak},
-    time::{Duration, Instant},
-};
-type Result<T> = std::result::Result<T, NetError>;
+use trames_shared::time::Instant;
+type Result<T> = core::result::Result<T, NetError>;
 fn tcp_errno(failure: tcp::Failure) -> u32 {
     match failure {
         tcp::Failure::HostUnreachable => 113,
@@ -245,7 +242,7 @@ struct NamespaceData {
     binding: parking_lot::Mutex<()>,
     finished: Cell<bool>,
     isolated: Cell<bool>,
-    loopback_up: std::sync::Arc<crate::netdev::Loopback>,
+    loopback_up: alloc::sync::Arc<crate::netdev::Loopback>,
     routing: std::sync::OnceLock<crate::netdev::View>,
     managed_uplink: bool,
 }
@@ -366,7 +363,7 @@ struct State {
     raw_ingress: u32,
     hop_message: u32,
     device: Option<u32>,
-    raw_identifiers: std::collections::BTreeSet<u16>,
+    raw_identifiers: alloc::collections::BTreeSet<u16>,
     receive_buffer: usize,
     send_buffer: usize,
 }
@@ -389,7 +386,7 @@ pub(super) struct SocketMeta {
     mark: Cell<u32>,
     uid: Cell<u32>,
     route_device: Cell<u32>,
-    connecting: std::sync::atomic::AtomicBool,
+    connecting: core::sync::atomic::AtomicBool,
 }
 impl SocketMeta {
     fn raw_transport(&self) -> bool {
@@ -459,7 +456,7 @@ impl State {
     fn existing_tcp_connect(&mut self) -> Result<bool> {
         match self.connection {
             Connection::Connecting => Err(NetError(114)),
-            Connection::Connected if std::mem::take(&mut self.connect_result_pending) => Ok(true),
+            Connection::Connected if core::mem::take(&mut self.connect_result_pending) => Ok(true),
             Connection::Connected => Err(NetError(106)),
             Connection::Listening => Err(NetError(22)),
             Connection::Failed(_) => {
@@ -472,7 +469,7 @@ impl State {
     }
 
     fn release_tcp_bind(&mut self, buckets: &mut BTreeMap<u16, TcpBindBucket>) {
-        let port = std::mem::take(&mut self.tcp_bind_port);
+        let port = core::mem::take(&mut self.tcp_bind_port);
         if port != 0 {
             let bucket = buckets.get_mut(&port).unwrap();
             bucket.owners -= 1;
@@ -775,7 +772,7 @@ impl Fabric {
             let Inner { nodes, gateway, .. } = &mut *inner;
             nodes
                 .values_mut()
-                .chain(std::iter::once(&mut gateway.node))
+                .chain(core::iter::once(&mut gateway.node))
                 .filter_map(|n| n.iface.poll_delay(now, &n.sockets))
                 .map(|d| Duration::from_millis(d.total_millis()))
                 .min()
@@ -910,7 +907,7 @@ impl Fabric {
                 binding: parking_lot::Mutex::new(()),
                 finished: Cell::new(false),
                 isolated: Cell::new(false),
-                loopback_up: std::sync::Arc::new(crate::netdev::Loopback::new(true)),
+                loopback_up: alloc::sync::Arc::new(crate::netdev::Loopback::new(true)),
                 routing: std::sync::OnceLock::new(),
                 managed_uplink: true,
             }),
@@ -923,7 +920,7 @@ impl Fabric {
         &self,
         mode: NetworkMode,
         routing: crate::netdev::View,
-        loopback_up: std::sync::Arc<crate::netdev::Loopback>,
+        loopback_up: alloc::sync::Arc<crate::netdev::Loopback>,
     ) -> Result<Network> {
         let mut i = self.0.borrow_mut();
         if i.nodes.len() >= MAX_ENVIRONMENTS {
@@ -984,7 +981,7 @@ impl Fabric {
         let Inner { nodes, gateway, .. } = &mut *i;
         nodes
             .values_mut()
-            .chain(std::iter::once(&mut gateway.node))
+            .chain(core::iter::once(&mut gateway.node))
             .filter_map(|n| n.iface.poll_delay(now, &n.sockets))
             .map(|d| Duration::from_millis(d.total_millis()))
             .min()
@@ -1008,8 +1005,8 @@ fn private_ip(a: IpAddr) -> bool {
 }
 impl crate::shared_state::AfterUnlock for Inner {
     fn take_callbacks(&mut self) -> Vec<Box<dyn FnOnce() + Send>> {
-        let dirty = std::mem::take(&mut self.driver_dirty);
-        let maintenance = std::mem::take(&mut self.driver_maintenance);
+        let dirty = core::mem::take(&mut self.driver_dirty);
+        let maintenance = core::mem::take(&mut self.driver_maintenance);
         if !dirty || maintenance {
             return vec![];
         }
@@ -1025,7 +1022,7 @@ impl crate::shared_state::AfterUnlock for Inner {
         })]
     }
     fn take_notifications(&mut self) -> Vec<Arc<trames_shared::Readiness>> {
-        std::mem::take(&mut self.notifications)
+        core::mem::take(&mut self.notifications)
     }
 }
 impl Inner {
@@ -1404,7 +1401,7 @@ impl Inner {
                         n.owner.upgrade().and_then(|ns| {
                             ns.routing.get().and_then(|r| {
                                 (r.namespace == route.namespace
-                                    && std::sync::Arc::ptr_eq(&r.graph, &view.graph))
+                                    && alloc::sync::Arc::ptr_eq(&r.graph, &view.graph))
                                 .then_some(key)
                             })
                         })
@@ -1489,7 +1486,10 @@ impl Inner {
         for node in self.nodes.values_mut() {
             for weak in &node.registry {
                 if let Some(socket) = weak.upgrade() {
-                    if !socket.connecting.load(std::sync::atomic::Ordering::Relaxed) {
+                    if !socket
+                        .connecting
+                        .load(core::sync::atomic::Ordering::Relaxed)
+                    {
                         continue;
                     }
                     let mut state = socket.state.borrow_mut();
@@ -1519,7 +1519,7 @@ impl Inner {
                     }
                     socket.connecting.store(
                         state.connection == Connection::Connecting,
-                        std::sync::atomic::Ordering::Relaxed,
+                        core::sync::atomic::Ordering::Relaxed,
                     );
                 }
             }
@@ -2086,7 +2086,7 @@ impl Network {
                 raw_checksum: if protocol == 58 { 2 } else { -1 },
                 hop_message: 52,
                 device: None,
-                raw_identifiers: std::collections::BTreeSet::new(),
+                raw_identifiers: alloc::collections::BTreeSet::new(),
                 receive_buffer: BUFFER,
                 send_buffer: BUFFER,
             },
@@ -2115,7 +2115,7 @@ impl Network {
                 mark: Cell::new(0),
                 uid: Cell::new(0),
                 route_device: Cell::new(0),
-                connecting: std::sync::atomic::AtomicBool::new(false),
+                connecting: core::sync::atomic::AtomicBool::new(false),
             }),
             _reservation: reservation,
         });

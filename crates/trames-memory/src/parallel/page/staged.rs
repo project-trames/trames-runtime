@@ -145,12 +145,12 @@ impl Guard<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::MutablePage;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicUsize, Ordering};
     #[test]
     fn opaque_callback_runs_once_and_preserves_partial_panic_bytes() {
         let page = MutablePage::new([41; 4096]);
         let calls = AtomicUsize::new(0);
-        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let unwind = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             let mut guard = page.lock(0, 8);
             guard.staged_atomic::<()>(0, 8, |bytes| {
                 calls.fetch_add(1, Ordering::Relaxed);

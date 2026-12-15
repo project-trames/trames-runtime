@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Guest Landlock ruleset descriptions and immutable per-thread policy layers.
 use super::*;
-use std::{fmt, sync::Mutex};
+use core::fmt;
+use std::sync::Mutex;
 use trames_memory::CpuMemory;
 
 pub(super) const EXECUTE: u64 = 1 << 0;
@@ -74,7 +75,7 @@ impl fmt::Debug for Domain {
 
 impl Domain {
     fn layers(&self) -> impl Iterator<Item = &Layer> {
-        std::iter::successors(self.0.as_deref(), |layer| layer.parent.0.as_deref())
+        core::iter::successors(self.0.as_deref(), |layer| layer.parent.0.as_deref())
     }
 
     fn depth(&self) -> u8 {
@@ -103,7 +104,7 @@ impl Domain {
     pub fn contains(&self, target: &Self) -> bool {
         self.0
             .as_deref()
-            .is_none_or(|ancestor| target.layers().any(|layer| std::ptr::eq(layer, ancestor)))
+            .is_none_or(|ancestor| target.layers().any(|layer| core::ptr::eq(layer, ancestor)))
     }
 
     pub fn scoped(&self, scope: u64) -> bool {
@@ -118,7 +119,7 @@ impl Domain {
         }
         self.layers()
             .find(|layer| layer.scopes & scope != 0)
-            .is_none_or(|boundary| target.layers().any(|layer| std::ptr::eq(layer, boundary)))
+            .is_none_or(|boundary| target.layers().any(|layer| core::ptr::eq(layer, boundary)))
     }
 
     pub(super) fn fs_mask(&self) -> u64 {
@@ -142,7 +143,7 @@ impl Domain {
         socket: &trames_net::Socket,
         address: &[u8],
         right: u64,
-    ) -> std::result::Result<(), trames_net::NetError> {
+    ) -> core::result::Result<(), trames_net::NetError> {
         if !self.handles_net(BIND_TCP | CONNECT_TCP) || !socket.is_stream() {
             return Ok(());
         }

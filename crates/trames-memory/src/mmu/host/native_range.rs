@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Variable-sized protected operands use the original VA budget and fault table.
 use super::{Budget, Reservation, BUDGET, WINDOW};
-use std::ptr::NonNull;
+use core::ptr::NonNull;
 
 pub(crate) struct NativeRange {
     pointer: NonNull<u8>,
@@ -30,7 +30,7 @@ impl NativeRange {
         }
         let pointer = unsafe {
             libc::mmap(
-                std::ptr::null_mut(),
+                core::ptr::null_mut(),
                 length,
                 libc::PROT_NONE,
                 libc::MAP_PRIVATE | libc::MAP_ANON,
@@ -131,7 +131,7 @@ impl Drop for NativeRange {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::Ordering;
+    use core::sync::atomic::Ordering;
     #[test]
     fn variable_operands_share_the_original_budget_and_release_on_failure() {
         static BUDGET: Budget = Budget::new(3 * WINDOW);

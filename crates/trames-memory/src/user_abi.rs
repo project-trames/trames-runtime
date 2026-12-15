@@ -130,7 +130,7 @@ impl<M: CpuMemory> CpuMemory for X86_64UserMemory<'_, M> {
     fn refresh_interpreter_mappings(
         &mut self,
         previous: u64,
-        invalidate: impl FnOnce(Option<&[std::ops::Range<u64>]>),
+        invalidate: impl FnOnce(Option<&[core::ops::Range<u64>]>),
     ) -> u64 {
         self.memory
             .refresh_interpreter_mappings(previous, invalidate)
@@ -295,7 +295,7 @@ impl<M: CpuMemory> CpuMemory for X86_64UserMemory<'_, M> {
         Self::range(address, bytes.len())?;
         self.memory.exclusive_write(address, bytes, token)
     }
-    fn fence(&self, order: std::sync::atomic::Ordering) {
+    fn fence(&self, order: core::sync::atomic::Ordering) {
         self.memory.fence(order)
     }
     fn userfaults_active(&self) -> bool {

@@ -8,7 +8,7 @@ mod tests;
 
 struct SyncTask {
     current: Arc<dyn SyncResource>,
-    remaining: std::vec::IntoIter<Arc<dyn SyncResource>>,
+    remaining: alloc::vec::IntoIter<Arc<dyn SyncResource>>,
     layouts: Weak<crate::FileLayouts>,
     result: Option<Arc<FileResult>>,
     close_value: Option<u64>,

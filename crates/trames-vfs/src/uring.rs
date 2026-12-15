@@ -2,7 +2,6 @@
 //! Linux io_uring shared queues and retained open descriptions. Execution lives
 //! in trames-linux; no guest FD or guest-selected path becomes a host FD/path.
 use super::*;
-use std::time::Instant;
 use trames_kernel_files::uring::{
     execution::Execution,
     registration::Event,
@@ -14,6 +13,7 @@ pub use trames_kernel_files::uring::{
     Layout as UringLayout, UringSqe, URING_MAX_ENTRIES, URING_OPS, URING_SQ_ARRAY,
 };
 use trames_memory::PAGE_SIZE;
+use trames_shared::time::Instant;
 #[derive(Clone)]
 pub struct RetainedFd(pub(super) Descriptor);
 impl RetainedFd {
@@ -283,7 +283,7 @@ pub struct UringResource {
 /// Lifetime hook for source-task execution state. The ring never owns the task,
 /// Files root, path island or factory; only this weak cleanup token crosses it.
 pub trait UringExecutionLease: Send + Sync {}
-pub trait UringSource: std::any::Any + Send + Sync {}
+pub trait UringSource: core::any::Any + Send + Sync {}
 impl Vfs {
     /// One compatibility source per original task. Production workers bind
     /// their existing Linux task source and leave this slot uninitialized.
@@ -306,7 +306,7 @@ pub struct UringRequest {
     pub resources: crate::CgroupResourceContext,
     pub resource: Option<UringResource>,
     pub execution: Option<Arc<dyn UringExecutionLease>>,
-    pub source: Option<std::sync::Weak<dyn UringSource>>,
+    pub source: Option<alloc::sync::Weak<dyn UringSource>>,
     pub file: Option<UringFile>,
     pub buffer: Option<Arc<UringPin>>,
     pub selection: Option<UringSelection>,
@@ -327,13 +327,13 @@ mod registered;
 pub use provided::DescriptorRing;
 pub use trames_kernel_files::uring::buffers::Buffer as UringProvidedBuffer;
 pub use trames_kernel_files::uring::UringRunning;
-impl std::ops::Deref for UringRequest {
+impl core::ops::Deref for UringRequest {
     type Target = Request<Instant>;
     fn deref(&self) -> &Self::Target {
         &self.meta
     }
 }
-impl std::ops::DerefMut for UringRequest {
+impl core::ops::DerefMut for UringRequest {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.meta
     }
@@ -395,7 +395,7 @@ pub struct UringPreparation {
     reservation: Option<fd_table::ReservedFd>,
     pages: mapped::UringPages,
     resources: CgroupResourceContext,
-    ownership: std::sync::Weak<ipc::ownership::Ownership>,
+    ownership: alloc::sync::Weak<ipc::ownership::Ownership>,
 }
 impl UringPreparation {
     pub fn wait(&self) -> Option<&Arc<trames_memory::PageWait>> {
@@ -446,7 +446,7 @@ pub struct UringPin {
     pin: trames_memory::PinnedBuffer,
     _charge: Option<Charge>,
 }
-impl std::ops::Deref for UringPin {
+impl core::ops::Deref for UringPin {
     type Target = trames_memory::PinnedBuffer;
     fn deref(&self) -> &Self::Target {
         &self.pin
@@ -466,7 +466,7 @@ pub struct Uring {
     regions: [std::sync::OnceLock<Arc<provided::Region>>; 2],
     pub state: std::sync::Mutex<UringState>,
     pub readiness: Arc<Readiness>,
-    pub(crate) ownership: std::sync::Weak<ipc::ownership::Ownership>,
+    pub(crate) ownership: alloc::sync::Weak<ipc::ownership::Ownership>,
 }
 impl RingMemory for Uring {
     fn load_word(&self, offset: usize) -> u32 {
@@ -812,7 +812,7 @@ impl Vfs {
                     if let Some(events::Anonymous::Uring(ring)) = &d.open.borrow().anonymous {
                         if !rings
                             .iter()
-                            .any(|r: &std::sync::Weak<Uring>| r.ptr_eq(&Arc::downgrade(ring)))
+                            .any(|r: &alloc::sync::Weak<Uring>| r.ptr_eq(&Arc::downgrade(ring)))
                         {
                             rings.push(Arc::downgrade(ring));
                         }
@@ -821,7 +821,7 @@ impl Vfs {
                 rings.into()
             })
             .iter()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(alloc::sync::Weak::upgrade)
             .collect()
     }
     pub fn retain_uring_file(&self, fd: u32) -> Result<UringFile> {
@@ -872,13 +872,13 @@ impl Vfs {
         }
         impl Drop for Restore<'_> {
             fn drop(&mut self) {
-                self.vfs.fds = std::mem::take(&mut self.saved);
+                self.vfs.fds = core::mem::take(&mut self.saved);
                 if let Some(query) = &mut self.vfs.query {
                     query.retained = self.retained.take();
                 }
             }
         }
-        let saved = std::mem::take(&mut self.fds);
+        let saved = core::mem::take(&mut self.fds);
         let alias = if paths {
             self.fds = saved.clone();
             MAX_FDS

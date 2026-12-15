@@ -27,7 +27,7 @@ fn structural_admission_keeps_actual_root_counts_and_never_locks_view_bytes() {
         peer
     });
     received
-        .recv_timeout(std::time::Duration::from_secs(5))
+        .recv_timeout(core::time::Duration::from_secs(5))
         .unwrap();
     let peer = join.join().unwrap();
     drop(permit);

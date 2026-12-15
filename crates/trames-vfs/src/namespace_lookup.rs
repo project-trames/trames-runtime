@@ -1291,7 +1291,7 @@ impl Vfs {
                         };
                         if let Some(ResolveOperation::CaptureFuse(captured)) = operation {
                             let mut walk = walk;
-                            let names = std::mem::take(&mut walk.parts);
+                            let names = core::mem::take(&mut walk.parts);
                             let accepted = walk.current.clone();
                             *captured.borrow_mut() = Some(
                                 fuse::PathPlan::root(&mount, fs, names, trailing)

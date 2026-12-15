@@ -203,8 +203,8 @@ pub(super) fn conntrack_matches(ctx: &Context<'_>, revision: u32, b: &[u8]) -> b
                     .all(|(j, v)| (v ^ b[a + j]) & b[a + 16 + j] == 0)
             };
             let matched = match endpoint.ip() {
-                std::net::IpAddr::V4(ip) => masked(&ip.octets()),
-                std::net::IpAddr::V6(ip) => masked(&ip.octets()),
+                core::net::IpAddr::V4(ip) => masked(&ip.octets()),
+                core::net::IpAddr::V6(ip) => masked(&ip.octets()),
             };
             if !check(addr_flag, matched) {
                 return false;

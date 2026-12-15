@@ -1152,11 +1152,11 @@ fn queued_file_read_reserves_its_selected_buffer_and_copies_out_on_the_source() 
 #[test]
 fn fixed_file_size_failure_keeps_original_submitter_signal_when_another_context_pumps() {
     #[derive(Default)]
-    struct Signals(std::sync::atomic::AtomicUsize);
+    struct Signals(core::sync::atomic::AtomicUsize);
     impl trames_vfs::TaskSignal for Signals {
         fn raise(&self, sig: u32) {
             assert_eq!(sig, 25);
-            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
     }
     struct Queue(std::sync::mpsc::Sender<(trames_vfs::FileWork, Arc<crate::FileResult>)>);
@@ -1231,8 +1231,8 @@ fn fixed_file_size_failure_keeps_original_submitter_signal_when_another_context_
         IoAttempt::Complete(Ok(0))
     ));
     assert_eq!(cq(&mut m, &r), (77, -27));
-    assert_eq!(a.0.load(std::sync::atomic::Ordering::Relaxed), 1);
-    assert_eq!(b.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(a.0.load(core::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(b.0.load(core::sync::atomic::Ordering::Relaxed), 0);
     assert!(!l.take_file_size_signal());
     // Updating a caller changes future acceptance; old in-flight work above
     // still publishes to its original submitter. A new request uses B.
@@ -1249,8 +1249,8 @@ fn fixed_file_size_failure_keeps_original_submitter_signal_when_another_context_
         IoAttempt::Complete(Ok(0))
     ));
     assert_eq!(cq(&mut m, &r), (78, -27));
-    assert_eq!(a.0.load(std::sync::atomic::Ordering::Relaxed), 1);
-    assert_eq!(b.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(a.0.load(core::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(b.0.load(core::sync::atomic::Ordering::Relaxed), 1);
     drop((pump, l));
     files.finish();
     std::fs::remove_dir_all(directory).unwrap();

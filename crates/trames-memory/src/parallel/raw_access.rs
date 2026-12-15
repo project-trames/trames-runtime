@@ -36,7 +36,7 @@ impl View {
         }
     }
     pub(super) fn retire_raw_writes(&self) {
-        let writes = std::mem::take(&mut *self.raw_writes.borrow_mut());
+        let writes = core::mem::take(&mut *self.raw_writes.borrow_mut());
         for (base, writer) in writes {
             let row = self.translations.entry(base);
             let mut entry = row.get();
@@ -443,7 +443,7 @@ mod tests {
         let mut a = m.parallel_view(&mut Registry::default()).unwrap();
         let other = (1..8192)
             .map(|i| 0x10000 + i * PAGE_SIZE)
-            .find(|&base| std::ptr::eq(a.translations.entry(0x10000), a.translations.entry(base)))
+            .find(|&base| core::ptr::eq(a.translations.entry(0x10000), a.translations.entry(base)))
             .unwrap();
         a.write_array(0x10000, [1u8; 8]).unwrap();
         a.write_array(other, [2u8; 8]).unwrap();

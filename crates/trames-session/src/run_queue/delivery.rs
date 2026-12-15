@@ -2,14 +2,14 @@
 //! A selected signal owns interrupted output through the original handler
 //! entry. It never returns to a competing reader while a user copy is parked.
 use super::{IoCall, WaitState};
-use std::{
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use alloc::sync::Arc;
+use core::time::Duration;
+use std::sync::Mutex;
 use trames_kernel::signal::{Action, Interrupted, IoWait, RetainedInfo};
 use trames_kernel::sync::receipt::{Receipt, Source};
 use trames_kernel::{clock::sleep::Remainder, user_access::Failure};
 use trames_memory::{CpuMemory, MemoryError, PageFault};
+use trames_shared::time::Instant;
 use trames_vfs::{Errno, IoSignal, IoSubscription};
 
 pub(crate) struct Delivery {

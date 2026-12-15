@@ -3,7 +3,7 @@
 //! not copies of lower file contents. A single backing manifest replacement is
 //! the namespace commit point, including whiteouts and copied parent directories.
 use super::*;
-use std::collections::BTreeSet;
+use alloc::collections::BTreeSet;
 mod copy_up;
 #[cfg(test)]
 #[path = "overlay/copy_up_tests.rs"]
@@ -11,7 +11,7 @@ mod copy_up_tests;
 pub(super) mod projection;
 
 type Tree = BTreeMap<Vec<u8>, NodeRef>;
-static NEXT_DEVICE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x6f00_0000);
+static NEXT_DEVICE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0x6f00_0000);
 #[derive(Clone)]
 struct Layer {
     at: LayerPath,
@@ -23,7 +23,7 @@ struct LayerPath {
     root: NodeRef,
     identity: Arc<mounts::MountIdentity>,
 }
-impl std::ops::Deref for LayerPath {
+impl core::ops::Deref for LayerPath {
     type Target = Vec<u8>;
     fn deref(&self) -> &Self::Target {
         &self.key
@@ -239,7 +239,7 @@ impl Drop for ProjectionEdits {
             } else if e.moved {
                 let mut view = e.view.borrow_mut();
                 let mut raw = e.raw.borrow_mut();
-                let content = std::mem::replace(
+                let content = core::mem::replace(
                     &mut raw.content,
                     Content::File(storage::FileData::memory(Vec::new())),
                 );
@@ -292,7 +292,7 @@ impl Metadata {
     }
 }
 struct Entry {
-    node: std::sync::Weak<Inode>,
+    node: alloc::sync::Weak<Inode>,
     metadata: Metadata,
 }
 fn snapshot(paths: &Tree) -> BTreeMap<Vec<u8>, Entry> {
@@ -309,13 +309,13 @@ fn snapshot(paths: &Tree) -> BTreeMap<Vec<u8>, Entry> {
         })
         .collect()
 }
-type UpperNodes = BTreeMap<usize, (std::sync::Weak<Inode>, std::sync::Weak<Inode>)>;
+type UpperNodes = BTreeMap<usize, (alloc::sync::Weak<Inode>, alloc::sync::Weak<Inode>)>;
 
 pub(super) struct Overlay {
     pub(super) depth: usize,
     // Metadata/FsHandle observers retain no semantic layer use. Namespace
     // owners and real OFD/fs/image users share a lease only while needed.
-    layer_uses: std::sync::Mutex<std::sync::Weak<LayerUses>>,
+    layer_uses: std::sync::Mutex<alloc::sync::Weak<LayerUses>>,
     pub(super) device: u64,
     // Retain backing mount capabilities across detach / mount namespace copies.
     lowers: Vec<Layer>,
@@ -674,7 +674,7 @@ impl Overlay {
             Content::Device(d) => Content::Device(*d),
             Content::Fifo(p) => Content::Fifo(p.clone()),
             Content::Socket(s) => Content::Socket(s.clone()),
-            Content::File(_) => std::mem::replace(
+            Content::File(_) => core::mem::replace(
                 &mut n.content,
                 Content::File(storage::FileData::memory(Vec::new())),
             ),
@@ -901,7 +901,7 @@ impl Overlay {
         let mut known: BTreeSet<_> = backing
             .inodes
             .iter()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(alloc::sync::Weak::upgrade)
             .map(|n| pointer(&n))
             .collect();
         let tracked = (|| {
@@ -918,7 +918,7 @@ impl Overlay {
         let invalid_attrs = backing
             .inodes
             .iter()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(alloc::sync::Weak::upgrade)
             .any(|n| {
                 let n = n.borrow();
                 let bytes = xattr::xattr_size(&n.xattrs);
@@ -1330,7 +1330,7 @@ impl Vfs {
                 .mount_resources
                 .borrow()
                 .iter()
-                .filter_map(std::sync::Weak::upgrade)
+                .filter_map(alloc::sync::Weak::upgrade)
             {
                 if let Some(o) = &m.fs.borrow().overlay {
                     // Proc/query projections retain identity and bytes, not
@@ -1390,7 +1390,7 @@ impl Vfs {
                 .max()
                 .unwrap_or(0),
             layer_uses: Default::default(),
-            device: NEXT_DEVICE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            device: NEXT_DEVICE.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             lowers,
             upper,
             work,
@@ -1557,8 +1557,8 @@ mod tests {
     }
     #[test]
     fn file_epoch_stat_needs_no_overlay_namespace_lock() {
+        use core::time::Duration;
         use std::sync::mpsc;
-        use std::time::Duration;
         let (ready, receive) = mpsc::channel();
         let (go, start) = mpsc::channel();
         let (done, finish) = mpsc::channel();
@@ -1586,8 +1586,8 @@ mod tests {
     }
     #[test]
     fn copy_up_does_not_pin_inode_while_waiting_for_upper_namespace() {
+        use core::time::Duration;
         use std::sync::mpsc;
-        use std::time::Duration;
         let mut v = Vfs::default();
         dirs(&mut v);
         write(&mut v, b"/lower/file", b"lower");
@@ -1624,8 +1624,8 @@ mod tests {
     }
     #[test]
     fn overlay_rename_checkpoint_and_directory_stat_share_one_lock_order() {
+        use core::time::Duration;
         use std::sync::{mpsc, Barrier};
-        use std::time::Duration;
         let mut v = Vfs::default();
         dirs(&mut v);
         write(&mut v, b"/lower/file", b"lower");
@@ -1758,7 +1758,7 @@ mod tests {
             .mount_resources
             .borrow()
             .iter()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(alloc::sync::Weak::upgrade)
             .any(|m| m.id == id));
         assert_eq!(read(&mut v, b"/merged/file"), b"lower");
         v.umount(b"/merged", 0).unwrap();
@@ -2141,11 +2141,11 @@ mod tests {
     }
     #[test]
     fn disk_reopen_persists_copy_up_whiteout_metadata_and_opaque() {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "trames-overlay-{}-{}",
             std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
         ));
         {
             let mut v = Vfs::open_disk(&path, DiskOptions::default()).unwrap();
@@ -2329,11 +2329,11 @@ mod tests {
     }
     #[test]
     fn failed_manifest_commit_rolls_back_whiteout_and_visible_namespace() {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "trames-overlay-rollback-{}-{}",
             std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
         ));
         {
             let mut v = Vfs::open_disk(&path, DiskOptions::default()).unwrap();

@@ -2,7 +2,7 @@
 //! Reverse dentry invalidation uses original mount resources and namespace
 //! admission. A contended namespace returns its readiness to the existing caller.
 use super::*;
-use std::collections::{BTreeSet, VecDeque};
+use alloc::collections::{BTreeSet, VecDeque};
 
 pub(crate) struct Invalidate {
     registry: registry::Snapshot,
@@ -63,7 +63,7 @@ impl Invalidate {
         let weak_namespaces: Vec<_> = self.policy.namespaces.borrow().values().cloned().collect();
         let namespaces: Vec<_> = weak_namespaces
             .iter()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(alloc::sync::Weak::upgrade)
             .map(MountNamespace)
             .filter(|namespace| {
                 private_namespaces.contains(&namespace.id())
@@ -97,7 +97,7 @@ impl Invalidate {
     pub(crate) fn run(
         &self,
         entry: &Arc<fuse::Entry>,
-    ) -> std::result::Result<(), Arc<admin::Admin>> {
+    ) -> core::result::Result<(), Arc<admin::Admin>> {
         let initial = self.plan(entry);
         if initial.removed.is_empty() {
             return Ok(());

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Guest memory barriers over original execution leases, never guest bytes.
-use std::sync::{atomic::AtomicU32, Arc, Mutex};
+use alloc::sync::Arc;
+use core::sync::atomic::AtomicU32;
+use std::sync::Mutex;
 pub(crate) use trames_kernel::barrier::{Action, Scope};
 use trames_kernel::sync::binding::Binding;
 use trames_vfs::{Errno, IoSignal, IoSubscription, Readiness};

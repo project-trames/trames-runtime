@@ -7,10 +7,9 @@ use crate::{
     task_control::Group,
     task_parent::Parents,
 };
-use std::sync::{
-    atomic::{AtomicU64, AtomicUsize, Ordering},
-    Arc, Mutex, Weak,
-};
+use alloc::{sync::Arc, sync::Weak};
+use core::{sync::atomic::AtomicU64, sync::atomic::AtomicUsize, sync::atomic::Ordering};
+use std::sync::Mutex;
 use trames_vfs::PidNamespace;
 
 use crate::lifecycle::family::{Displaced, Identity, Process};
@@ -20,7 +19,7 @@ pub struct Resources {
     credential_identity: AtomicUsize,
     presence: AtomicUsize,
     registry: std::sync::OnceLock<Weak<Families>>,
-    host_status: std::sync::OnceLock<Arc<std::sync::atomic::AtomicI32>>,
+    host_status: std::sync::OnceLock<Arc<core::sync::atomic::AtomicI32>>,
     host_ready: std::sync::OnceLock<Arc<trames_shared::Readiness>>,
 }
 impl Default for Resources {
@@ -42,7 +41,7 @@ impl Family {
     pub fn bind_host_ready(&self, ready: Arc<trames_shared::Readiness>) {
         self.resources.host_ready.get_or_init(|| ready);
     }
-    pub fn bind_host_status(&self, status: Arc<std::sync::atomic::AtomicI32>) {
+    pub fn bind_host_status(&self, status: Arc<core::sync::atomic::AtomicI32>) {
         self.resources.host_status.get_or_init(|| status);
     }
 }
@@ -697,7 +696,7 @@ mod tests {
     }
     #[test]
     fn nested_namespace_completion_follows_original_victims_not_cleanup_order() {
-        use std::sync::atomic::AtomicI32;
+        use core::sync::atomic::AtomicI32;
         let families = Arc::new(Families::default());
         let parents = Parents::default();
         let mut vfs = Vfs::default();
@@ -857,7 +856,7 @@ mod tests {
             if dead_first {
                 start.send(()).unwrap();
                 assert!(exit
-                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .recv_timeout(core::time::Duration::from_secs(2))
                     .unwrap()
                     .victims
                     .is_empty());
@@ -890,7 +889,7 @@ mod tests {
             } else {
                 assert_eq!(result, Ok(()));
                 let plan = exit
-                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .recv_timeout(core::time::Duration::from_secs(2))
                     .unwrap();
                 assert_eq!(plan.victims.len(), 1);
                 assert!(Arc::ptr_eq(&plan.victims[0].family, &child.family));

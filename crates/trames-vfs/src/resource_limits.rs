@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Process resource-policy fields shared with the original enforcement objects.
-use std::sync::{
-    atomic::{AtomicU32, AtomicU64, Ordering},
-    Arc,
-};
+use alloc::sync::Arc;
+use core::{sync::atomic::AtomicU32, sync::atomic::AtomicU64, sync::atomic::Ordering};
 use trames_kernel_files::pid::TaskLimit as KernelTaskLimit;
 
 /// Keep the VFS errno adapter on the same ceiling used by task admission.

@@ -66,7 +66,7 @@ fn executable_prefix_survives_reclaim_migration_fd_reuse_and_path_replacement() 
         .wait()
         .unwrap()
         .deadline()
-        .is_some_and(|deadline| deadline > std::time::Instant::now()));
+        .is_some_and(|deadline| deadline > trames_shared::time::Instant::now()));
     v.close(fd).unwrap();
     v.rename_at(AT_FDCWD, b"/image", AT_FDCWD, b"/moved", 0)
         .unwrap();

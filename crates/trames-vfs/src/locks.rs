@@ -33,7 +33,7 @@ impl Drop for WaitRegistration {
     }
 }
 struct RegistryEntries {
-    live: Vec<std::sync::Weak<Records>>,
+    live: Vec<alloc::sync::Weak<Records>>,
     next_gc: usize,
 }
 impl Default for RegistryEntries {
@@ -61,7 +61,7 @@ impl Registry {
             let live = all
                 .live
                 .iter()
-                .filter_map(std::sync::Weak::upgrade)
+                .filter_map(alloc::sync::Weak::upgrade)
                 .collect();
             all.live.retain(|entry| entry.strong_count() != 0);
             all.next_gc = all.live.len().saturating_mul(2).max(64);
@@ -94,7 +94,7 @@ impl Records {
     }
     fn update(
         &self,
-        change: impl FnOnce(&mut Ranges) -> std::result::Result<bool, Error>,
+        change: impl FnOnce(&mut Ranges) -> core::result::Result<bool, Error>,
     ) -> Result<()> {
         let wake = change(&mut self.0.lock().unwrap()).map_err(errno)?;
         if wake {
@@ -641,8 +641,8 @@ mod tests {
         let records = Records::default();
         let gate = std::sync::Barrier::new(2);
         let outcomes = [
-            std::sync::atomic::AtomicU32::new(0),
-            std::sync::atomic::AtomicU32::new(0),
+            core::sync::atomic::AtomicU32::new(0),
+            core::sync::atomic::AtomicU32::new(0),
         ];
         std::thread::scope(|scope| {
             for owner in 1..=2 {
@@ -823,7 +823,7 @@ mod tests {
                 }))
                 .unwrap()
             });
-            let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+            let result = rx.recv_timeout(core::time::Duration::from_secs(2));
             drop(held);
             assert_eq!(result.unwrap(), Ok(()));
         });

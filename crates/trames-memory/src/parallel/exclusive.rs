@@ -283,7 +283,7 @@ fn native_unwind_ends_private_borrows_and_keeps_dirty_and_monitor_effects() {
     admit(&mut view);
     let mut old = [0; 8];
     let token = view.exclusive_read(0x40000, &mut old).unwrap();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
         view.fill_with(0x40000, 8, |b| {
             b.fill(19);
             panic!("native unwind");
@@ -302,19 +302,19 @@ fn native_unwind_ends_private_borrows_and_keeps_dirty_and_monitor_effects() {
 
 #[test]
 fn raw_bulk_merges_real_mapping_runs_and_preserves_overlapping_moves() {
-    thread_local! { static LARGEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    thread_local! { static LARGEST: core::cell::Cell<usize> = const { core::cell::Cell::new(0) }; }
     unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) {
         LARGEST.with(|n| n.set(n.get().max(len)));
         // SAFETY: caller supplies live epoch-owned ranges and permits overlap.
         unsafe {
-            std::ptr::copy(src, dst, len);
+            core::ptr::copy(src, dst, len);
         }
     }
     unsafe fn fill(dst: *mut u8, value: u8, len: usize) {
         LARGEST.with(|n| n.set(n.get().max(len)));
         // SAFETY: complete writable epoch-owned range.
         unsafe {
-            std::ptr::write_bytes(dst, value, len);
+            core::ptr::write_bytes(dst, value, len);
         }
     }
     let mut memory = Memory::default();
@@ -670,12 +670,12 @@ fn lazy_anonymous_raw_runs_coalesce_without_a_native_code_requirement() {
         return;
     }
     use crate::NativeMemory;
-    thread_local! { static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    thread_local! { static CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) }; }
     unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) {
         CALLS.with(|v| v.set(v.get() + 1));
         // SAFETY: validated disjoint private source/destination callback ranges.
         unsafe {
-            std::ptr::copy_nonoverlapping(src, dst, len);
+            core::ptr::copy_nonoverlapping(src, dst, len);
         }
     }
     let mut m = Memory::default();
@@ -691,7 +691,7 @@ fn lazy_anonymous_raw_runs_coalesce_without_a_native_code_requirement() {
     unsafe { v.copy_raw_with(0x110000, 0x100000, 65536, copy) }
         .unwrap()
         .unwrap();
-    assert_eq!(CALLS.with(std::cell::Cell::get), 1);
+    assert_eq!(CALLS.with(core::cell::Cell::get), 1);
     for page in 0..16u64 {
         assert_eq!(
             v.read_array::<8>(0x110000 + page * PAGE_SIZE).unwrap(),

@@ -2,7 +2,8 @@
 //! Accepted cross-resource transfers. Pipe reservations protect the original
 //! prefix/capacity without holding a pipe mutex over disk I/O or a parked task.
 use super::*;
-use std::{io, time::Instant};
+use std::io;
+use trames_shared::time::Instant;
 
 pub(super) struct ReadLease {
     pipe: Arc<PipeResource>,
@@ -121,7 +122,7 @@ pub(super) struct CancelledTransfer {
 }
 impl Drop for CancelledTransfer {
     fn drop(&mut self) {
-        drop(std::mem::take(&mut self._io));
+        drop(core::mem::take(&mut self._io));
         if let Some(stage) = &mut self.stage {
             if let Some(lease) = stage.read.take() {
                 lease.commit(self.prefix);
@@ -177,7 +178,7 @@ impl StreamTransfer {
                             .unwrap_or(position.offset + prefix as u64)
                     })
                 }),
-            _io: std::mem::take(&mut self.io),
+            _io: core::mem::take(&mut self.io),
             position: self.source_position.take(),
             output: self.output_position.take(),
             stage: self.stage.take(),

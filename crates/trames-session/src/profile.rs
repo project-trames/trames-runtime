@@ -35,7 +35,7 @@ pub(crate) fn start_memory(
     number: u32,
     args: [u64; 6],
     pid: u32,
-    target: &std::sync::Weak<dyn trames_shared::IoWake>,
+    target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
 ) -> Option<trames_linux::IoAttempt> {
     user(memory, |memory| {
         source.start(number, args, memory, pid, target, None)

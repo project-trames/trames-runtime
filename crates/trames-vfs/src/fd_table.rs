@@ -2,18 +2,16 @@
 //! One membership object per Linux files_struct, with stable lookup leases.
 use super::open_handle::OpenView;
 use super::*;
-use std::sync::{
-    atomic::{AtomicBool, AtomicUsize},
-    Mutex,
-};
+use core::{sync::atomic::AtomicBool, sync::atomic::AtomicUsize};
+use std::sync::Mutex;
 
 #[derive(Clone)]
 pub(super) enum SlotOpen {
     Shared(Arc<SharedOpenDescription>),
     Owner(
         OpenHandle,
-        Option<std::sync::Weak<SharedOpenDescription>>,
-        Option<std::sync::Weak<SharedOpenDescription>>,
+        Option<alloc::sync::Weak<SharedOpenDescription>>,
+        Option<alloc::sync::Weak<SharedOpenDescription>>,
     ),
 }
 #[derive(Clone)]
@@ -24,10 +22,10 @@ pub(super) struct Slot {
 }
 #[derive(Clone)]
 pub(super) struct ProcMetadata {
-    open: std::sync::Weak<SharedOpenDescription>,
+    open: alloc::sync::Weak<SharedOpenDescription>,
     label: Option<Vec<u8>>,
     namespace: bool,
-    mount: Option<std::sync::Weak<mounts::MountData>>,
+    mount: Option<alloc::sync::Weak<mounts::MountData>>,
 }
 pub(super) struct ProcDescriptor {
     pub fd: u32,
@@ -134,13 +132,13 @@ impl trames_kernel_files::FileSlot for Slot {
 #[derive(Clone)]
 pub struct SharedFiles(
     pub(super) Arc<Membership>,
-    Arc<std::sync::atomic::AtomicU32>,
+    Arc<core::sync::atomic::AtomicU32>,
 );
 impl Default for SharedFiles {
     fn default() -> Self {
         Self(
             Arc::default(),
-            Arc::new(std::sync::atomic::AtomicU32::new(DEFAULT_NOFILE_SOFT)),
+            Arc::new(core::sync::atomic::AtomicU32::new(DEFAULT_NOFILE_SOFT)),
         )
     }
 }
@@ -414,7 +412,7 @@ impl SharedFiles {
                             metadata.open.upgrade()?,
                             metadata.label.clone(),
                             metadata.namespace,
-                            metadata.mount.as_ref().and_then(std::sync::Weak::upgrade),
+                            metadata.mount.as_ref().and_then(alloc::sync::Weak::upgrade),
                         )
                     }
                 };
@@ -553,7 +551,7 @@ impl SharedFiles {
     fn copy_limit(&self) -> Self {
         Self(
             self.0.clone(),
-            Arc::new(std::sync::atomic::AtomicU32::new(self.descriptor_limit())),
+            Arc::new(core::sync::atomic::AtomicU32::new(self.descriptor_limit())),
         )
     }
 }
@@ -1083,8 +1081,8 @@ pub(super) struct TableState {
     pub(super) flags: Option<(u64, FdFlags)>,
     pub(super) io: OnceCell<(FdMask, FdMask)>,
     pub(super) direct: Option<(u64, PreparedBytes)>,
-    pub(super) urings: OnceCell<Arc<[std::sync::Weak<Uring>]>>,
-    pub(super) timers: OnceCell<Arc<[std::sync::Weak<TimerFd>]>>,
+    pub(super) urings: OnceCell<Arc<[alloc::sync::Weak<Uring>]>>,
+    pub(super) timers: OnceCell<Arc<[alloc::sync::Weak<TimerFd>]>>,
 }
 type PreparedBytes = Arc<[Option<DirectFd>]>;
 #[derive(Default)]
@@ -1102,7 +1100,7 @@ impl DescriptorTable {
         self.2 = FileTableOwner::observation(&self.1);
     }
 
-    pub(super) fn bind_limit(&mut self, limit: Arc<std::sync::atomic::AtomicU32>) {
+    pub(super) fn bind_limit(&mut self, limit: Arc<core::sync::atomic::AtomicU32>) {
         self.1 .1 = limit;
     }
     #[cfg(test)]
@@ -1178,7 +1176,7 @@ impl DescriptorTable {
         descriptor.ready()?;
         Ok(descriptor)
     }
-    fn sync_cache(&self) -> std::cell::RefMut<'_, TableState> {
+    fn sync_cache(&self) -> core::cell::RefMut<'_, TableState> {
         let mut state = self.0.borrow_mut();
         let revision = self.1 .0.revision.load(Ordering::Relaxed);
         if state.observed != revision {
@@ -1190,7 +1188,7 @@ impl DescriptorTable {
     pub(super) fn identity(&self) -> Arc<DescriptorVersion> {
         self.sync_cache().identity.clone()
     }
-    pub(super) fn cache(&self) -> std::cell::RefMut<'_, TableState> {
+    pub(super) fn cache(&self) -> core::cell::RefMut<'_, TableState> {
         self.sync_cache()
     }
     pub(super) fn insert(&mut self, fd: u32, descriptor: Descriptor) -> Option<Descriptor> {
@@ -1560,7 +1558,7 @@ mod tests {
             .unwrap()
             .direct_byte()
             .unwrap();
-        let owners: Vec<_> = std::iter::once(v.file_table_owner())
+        let owners: Vec<_> = core::iter::once(v.file_table_owner())
             .chain(peers.iter().map(Vfs::file_table_owner))
             .collect();
         let barrier = Arc::new(std::sync::Barrier::new(owners.len()));

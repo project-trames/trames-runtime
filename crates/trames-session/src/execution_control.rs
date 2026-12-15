@@ -3,7 +3,7 @@
 //!
 //! Production admission only runs or closes. Bounded interpreter fixtures alone
 //! can suspend. Physical CPU interruption never authorizes host guest dispatch.
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 const RUNNING: u8 = 0;
 #[cfg(all(test, trames_interpreter_conformance))]
@@ -20,7 +20,7 @@ pub(crate) enum End {
 }
 pub(crate) struct Control {
     phase: AtomicU8,
-    wake: std::sync::OnceLock<std::sync::Arc<trames_linux::HostWake>>,
+    wake: std::sync::OnceLock<alloc::sync::Arc<trames_linux::HostWake>>,
     pub(crate) remaining: AtomicU64,
     terminal_budget: bool,
     precise: bool,
@@ -55,7 +55,7 @@ impl Control {
         #[cfg(not(all(test, trames_interpreter_conformance)))]
         self.close(End::Budget);
     }
-    pub(crate) fn bind_host(&self, wake: std::sync::Arc<trames_linux::HostWake>) {
+    pub(crate) fn bind_host(&self, wake: alloc::sync::Arc<trames_linux::HostWake>) {
         let _ = self.wake.set(wake);
     }
     pub(crate) fn notify_host(&self) {

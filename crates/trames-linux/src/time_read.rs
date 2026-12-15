@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Source/solo time observation ABI. Clocks are read on the calling executor.
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use trames_memory::CpuMemory;
+use trames_shared::time::{Instant, SystemTime, UNIX_EPOCH};
 use trames_vfs::Errno;
 
 pub fn gettimeofday(memory: &mut impl CpuMemory, tv: u64, tz: u64) -> Result<u64, Errno> {
@@ -93,7 +93,7 @@ pub fn cpu_clock_read(
     memory: &mut impl CpuMemory,
     number: u32,
     address: u64,
-    elapsed: std::time::Duration,
+    elapsed: core::time::Duration,
 ) -> Result<u64, Errno> {
     if number == 114 && address == 0 {
         return Ok(0);
@@ -101,9 +101,9 @@ pub fn cpu_clock_read(
     copy_timespec(memory, address, cpu_clock_snapshot(number, elapsed))?;
     Ok(0)
 }
-pub(crate) fn cpu_clock_snapshot(number: u32, elapsed: std::time::Duration) -> [u8; 16] {
+pub(crate) fn cpu_clock_snapshot(number: u32, elapsed: core::time::Duration) -> [u8; 16] {
     let elapsed = if number == 114 {
-        std::time::Duration::from_nanos(1)
+        core::time::Duration::from_nanos(1)
     } else {
         elapsed
     };
@@ -150,8 +150,8 @@ mod tests {
         let started = Instant::now();
         let task = trames_vfs::ProcessView::default();
         let other = trames_vfs::ProcessView::default();
-        task.account(std::time::Duration::new(2, 123), 0);
-        other.account(std::time::Duration::from_secs(19), 1);
+        task.account(core::time::Duration::new(2, 123), 0);
+        other.account(core::time::Duration::from_secs(19), 1);
         let mut read = |task: &trames_vfs::ProcessView| {
             assert_eq!(
                 clock_read(
@@ -174,12 +174,12 @@ mod tests {
         assert_eq!(read(&other), (19, 0));
         // Parking leaves this total frozen; subsequent execution on another
         // slot resumes the same task rather than that worker's lifetime.
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::thread::sleep(core::time::Duration::from_millis(2));
         assert_eq!(read(&task), (2, 123));
         let began = Instant::now();
         task.begin_accounting(began, 2);
         assert!(read(&task) >= (2, 123));
-        task.finish_accounting(began, std::time::Duration::from_millis(5), 2);
+        task.finish_accounting(began, core::time::Duration::from_millis(5), 2);
         assert_eq!(read(&task), (2, 5_000_123));
         assert_eq!(read(&other), (19, 0));
     }
@@ -245,9 +245,9 @@ mod tests {
         let after = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         let seconds = u64::from_le_bytes(memory.read_array::<8>(0x1000).unwrap());
         let micros = u64::from_le_bytes(memory.read_array::<8>(0x1008).unwrap());
-        let observed = std::time::Duration::new(seconds, (micros * 1000) as u32);
+        let observed = core::time::Duration::new(seconds, (micros * 1000) as u32);
         assert!(micros < 1_000_000);
-        assert!(observed >= before.saturating_sub(std::time::Duration::from_micros(1)));
+        assert!(observed >= before.saturating_sub(core::time::Duration::from_micros(1)));
         assert!(observed <= after);
         assert_eq!(gettimeofday(&mut memory, 0x1000, 0x1008), Ok(0));
         assert_eq!(memory.read_array::<8>(0x1008).unwrap(), [0; 8]);

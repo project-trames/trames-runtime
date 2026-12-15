@@ -19,7 +19,7 @@ impl Linux {
     }
 }
 impl SyscallDiagnostics {
-    pub fn fault(&self, tgid: u32, fault: &impl std::fmt::Display) {
+    pub fn fault(&self, tgid: u32, fault: &impl core::fmt::Display) {
         if self.trace {
             eprintln!("trames pid {}: {fault}", self.pid);
         }

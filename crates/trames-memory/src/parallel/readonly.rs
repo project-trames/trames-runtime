@@ -72,7 +72,7 @@ fn concurrent_cpu_native_reads_and_monitors_need_no_region_lock_but_rw_stays_ato
             view.with_read_chunk(0x44000, 4096, |bytes| {
                 ready.send(rank).unwrap();
                 start
-                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .recv_timeout(core::time::Duration::from_secs(5))
                     .unwrap();
                 assert!(bytes.iter().all(|&b| b == 0x37));
                 // Reentrant immutable reads need no recursive region lock.
@@ -121,7 +121,7 @@ fn concurrent_cpu_native_reads_and_monitors_need_no_region_lock_but_rw_stays_ato
     }
     for _ in 0..4 {
         received
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(core::time::Duration::from_secs(5))
             .unwrap();
     }
     for go in release {
@@ -194,7 +194,7 @@ fn readonly_native_unwind_and_joined_permission_changes_preserve_monitor_lifetim
     let mut bytes = [0; 8];
     let token = readers[0].exclusive_read(0x44000, &mut bytes).unwrap();
     let neighbor = readers[1].exclusive_read(0x44010, &mut bytes).unwrap();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
         readers[0]
             .with_read_chunk(0x44000, 8, |_| panic!("readonly unwind"))
             .unwrap();

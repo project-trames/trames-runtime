@@ -58,7 +58,7 @@ impl MemoryWrite {
         if bytes.is_empty() {
             return Ok(None);
         }
-        let text = std::str::from_utf8(bytes).map_err(|_| Errno(22))?.trim();
+        let text = core::str::from_utf8(bytes).map_err(|_| Errno(22))?.trim();
         let mode = match file.name.as_slice() {
             b"memory.max" => Mode::Max(controllers::memory_limit(text)?),
             b"memory.high" => Mode::High(controllers::memory_limit(text)?),
@@ -302,7 +302,7 @@ impl ResourceWait for Configured {
         subscriptions.push(self.group.subscribe_configuration(signal));
         subscriptions
     }
-    fn deadline(&self) -> Option<std::time::Instant> {
+    fn deadline(&self) -> Option<trames_shared::time::Instant> {
         self.wait.deadline()
     }
 }

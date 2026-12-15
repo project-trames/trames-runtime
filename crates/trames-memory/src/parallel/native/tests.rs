@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::*;
+use core::time::Duration;
 use std::sync::mpsc;
-use std::time::Duration;
 
 #[test]
 fn native_and_cpu_scalar_reads_share_permissions_tags_and_cross_page_faults() {
@@ -65,7 +65,9 @@ fn native_and_cpu_scalar_reads_share_permissions_tags_and_cross_page_faults() {
 
 #[test]
 fn independent_atomic_pairs_share_one_page_without_torn_reads() {
-    use std::sync::{atomic::AtomicUsize, Arc, Barrier};
+    use alloc::sync::Arc;
+    use core::sync::atomic::AtomicUsize;
+    use std::sync::Barrier;
     let mut memory = Memory::default();
     memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
     for rank in 0..4 {

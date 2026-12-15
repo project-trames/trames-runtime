@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::routing_tests::{assign, bridge, pair};
 use super::*;
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use core::{net::Ipv4Addr, net::SocketAddr};
+use std::net::TcpStream;
 fn addr(ip: &str, port: u16) -> SocketAddr {
     SocketAddr::new(ip.parse().unwrap(), port)
 }
@@ -21,7 +22,7 @@ fn socket_admission_lease_rolls_back_errors_and_releases_without_namespace_rc() 
     // ownership test; ordinary sockets retain it through backend teardown.
     let mut socket = Arc::try_unwrap(socket).ok().unwrap();
     let replacement = Arc::new(socket_quota::Quota::default()).reserve().unwrap();
-    let reservation = std::mem::replace(&mut socket._reservation, replacement);
+    let reservation = core::mem::replace(&mut socket._reservation, replacement);
     drop(socket);
     assert_eq!(root.live_sockets(), 1);
     std::thread::spawn(move || drop(reservation))
@@ -31,7 +32,8 @@ fn socket_admission_lease_rolls_back_errors_and_releases_without_namespace_rc() 
 }
 #[test]
 fn full_namespace_does_not_consume_an_accepted_native_connection() {
-    use std::time::{Duration, Instant};
+    use core::time::Duration;
+    use trames_shared::time::Instant;
     let root = Network::new(NetworkMode::Loopback);
     let server = root.socket(2, 1, 0).unwrap();
     assert!(server.is_stream());
@@ -76,12 +78,12 @@ fn large_native_tcp_send_is_a_short_byte_write_while_udp_stays_atomic() {
     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     // A completed client connect need not have reached the nonblocking listener
     // yet on macOS. This setup wait is outside the short-write assertion.
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = trames_shared::time::Instant::now() + Duration::from_secs(2);
     let accepted = loop {
         match server.accept() {
             Ok((socket, _)) => break socket,
             Err(NetError(11)) => {
-                assert!(std::time::Instant::now() < deadline);
+                assert!(trames_shared::time::Instant::now() < deadline);
                 std::thread::yield_now();
             }
             Err(error) => panic!("{error:?}"),
@@ -118,7 +120,10 @@ fn root_wildcard_accepts_native_and_guest_and_guest_can_use_bridge_service() {
     assert_eq!(client.connect(addr("172.29.0.1", port)), Err(NetError(115)));
     assert_eq!(client.connect_complete(), Ok(true));
     let (accepted, peer) = server.accept().unwrap();
-    assert_eq!(peer.ip(), "172.29.0.2".parse::<std::net::IpAddr>().unwrap());
+    assert_eq!(
+        peer.ip(),
+        "172.29.0.2".parse::<core::net::IpAddr>().unwrap()
+    );
     client.send(b"guest to root", 0, None).unwrap();
     assert_eq!(accepted.recv(64, 0).unwrap().data, b"guest to root");
     accepted.send(b"bridge service", 0, None).unwrap();
@@ -145,7 +150,10 @@ fn root_reaches_private_tcp_udp_without_routing_regular_sockets_through_the_stac
     );
     assert_eq!(client.connect_complete(), Ok(true));
     let (accepted, peer) = listener.accept().unwrap();
-    assert_eq!(peer.ip(), "172.30.0.1".parse::<std::net::IpAddr>().unwrap());
+    assert_eq!(
+        peer.ip(),
+        "172.30.0.1".parse::<core::net::IpAddr>().unwrap()
+    );
     client.set_option_bytes(6, 13, b"reno").unwrap();
     assert_eq!(&client.congestion_name().unwrap()[..5], b"reno\0");
     client.send(b"root to guest", 0, None).unwrap();
@@ -186,7 +194,7 @@ fn root_bind_conflict_rolls_back_native_half_and_preserves_socket_quota() {
     assert_eq!(root.live_sockets(), baseline);
 }
 fn default_route(n: &Network, device: u32, gateway: &str) {
-    let gateway: std::net::IpAddr = gateway.parse().unwrap();
+    let gateway: core::net::IpAddr = gateway.parse().unwrap();
     let r = netdev::Route {
         onlink: false,
         destination: netdev::Address {
@@ -264,7 +272,7 @@ fn l3_forwarding_is_per_family_and_hop_limit_and_routes_really_apply() {
         assert_eq!(
             message.address.unwrap().ip(),
             if family6 { "fd25::1" } else { "172.25.0.1" }
-                .parse::<std::net::IpAddr>()
+                .parse::<core::net::IpAddr>()
                 .unwrap()
         );
     }
@@ -363,17 +371,17 @@ fn rtm_setlink_updates_guest_devices_and_cannot_change_native_eth0() {
 #[test]
 fn ipv6_defaults_are_dual_stack_for_native_and_guest_tcp_udp() {
     fn until<T>(mut operation: impl FnMut() -> Result<T>) -> T {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = trames_shared::time::Instant::now() + core::time::Duration::from_secs(5);
         loop {
             match operation() {
                 Ok(value) => return value,
                 Err(NetError(11)) => assert!(
-                    std::time::Instant::now() < deadline,
+                    trames_shared::time::Instant::now() < deadline,
                     "socket readiness timed out"
                 ),
                 Err(error) => panic!("socket failed: {error}"),
             }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            std::thread::sleep(core::time::Duration::from_millis(1));
         }
     }
     let root = Network::new(NetworkMode::Full);
@@ -404,7 +412,7 @@ fn ipv6_defaults_are_dual_stack_for_native_and_guest_tcp_udp() {
             }
         }
         let (accepted, peer) = until(|| listener.accept());
-        assert!(matches!(peer.ip(), std::net::IpAddr::V6(v) if v.to_ipv4_mapped().is_some()));
+        assert!(matches!(peer.ip(), core::net::IpAddr::V6(v) if v.to_ipv4_mapped().is_some()));
         client.send(b"default dual TCP", 0, None).unwrap();
         let message = until(|| accepted.recv(64, 0));
         assert_eq!(message.data, b"default dual TCP");
@@ -422,7 +430,7 @@ fn ipv6_defaults_are_dual_stack_for_native_and_guest_tcp_udp() {
         let message = until(|| receiver.recv(64, 0));
         assert_eq!(message.data, b"default dual UDP");
         assert!(
-            matches!(message.address.unwrap().ip(), std::net::IpAddr::V6(v) if v.to_ipv4_mapped().is_some())
+            matches!(message.address.unwrap().ip(), core::net::IpAddr::V6(v) if v.to_ipv4_mapped().is_some())
         );
     }
     let only = child.socket(10, 1, 0).unwrap();

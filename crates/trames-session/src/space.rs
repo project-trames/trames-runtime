@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Actual per-mm native ownership. A capability clone retains one task; only
 //! creating another real CLONE_VM task increments the live-task count.
-use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc, Mutex, OnceLock,
-};
+use alloc::sync::Arc;
+use core::{sync::atomic::AtomicBool, sync::atomic::AtomicUsize, sync::atomic::Ordering};
+use std::{sync::Mutex, sync::OnceLock};
 use trames_vfs::task_credentials::namespace::transition::Sharing;
 
 #[derive(Default)]
@@ -184,7 +183,7 @@ impl<R> Owner<R> {
 #[cfg(all(test, trames_interpreter_conformance))]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU32;
+    use core::sync::atomic::AtomicU32;
     #[derive(Default)]
     struct Resources {
         item: Option<Arc<Item>>,
@@ -216,7 +215,7 @@ mod tests {
                 .unwrap();
             sent.send(context).unwrap();
         });
-        let result = got.recv_timeout(std::time::Duration::from_secs(1));
+        let result = got.recv_timeout(core::time::Duration::from_secs(1));
         drop(metadata);
         worker.join().unwrap();
         assert!(

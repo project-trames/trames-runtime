@@ -5,7 +5,7 @@ use crate::MAX_WRITE;
 use trames_memory::Memory;
 use trames_memory::{Access, CpuMemory};
 use trames_vfs::{Errno, OpenHow, Vfs};
-type Result<T> = std::result::Result<T, Errno>;
+type Result<T> = core::result::Result<T, Errno>;
 /// Shared transfer prelude. It accepts the caller's actual VFS bindings and
 /// imports pointers before data effects; source rejection uses the same order.
 fn regular_file(vfs: &Vfs, fd: u32, copy: bool) -> Result<[u8; 128]> {

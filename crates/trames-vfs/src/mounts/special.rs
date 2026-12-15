@@ -14,7 +14,7 @@ pub(super) fn ramfs(credentials: &Credentials, data: &[u8], readonly: bool) -> R
         false,
     )?;
     fs.owner = credentials.user_namespace.clone();
-    fs.super_readonly = Some(Arc::new(std::sync::atomic::AtomicBool::new(readonly)));
+    fs.super_readonly = Some(Arc::new(core::sync::atomic::AtomicBool::new(readonly)));
     Ok(fs)
 }
 
@@ -32,7 +32,7 @@ pub(super) fn options(
             .position(|b| *b == b'=')
             .map_or((item, &[][..]), |at| (&item[..at], &item[at + 1..]));
         if key == b"mode" || debug && matches!(key, b"uid" | b"gid") {
-            let value = std::str::from_utf8(value).map_err(|_| Errno(22))?;
+            let value = core::str::from_utf8(value).map_err(|_| Errno(22))?;
             let value = u32::from_str_radix(value, if key == b"mode" { 8 } else { 10 })
                 .map_err(|_| Errno(22))?;
             match key {

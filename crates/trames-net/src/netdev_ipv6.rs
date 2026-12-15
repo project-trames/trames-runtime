@@ -3,7 +3,7 @@
 use super::*;
 type Changes = Vec<(u64, u16, u32, Vec<u8>)>;
 impl Topology {
-    pub fn stable_secret(&self, id: u64, scope: u32) -> Result<std::net::Ipv6Addr> {
+    pub fn stable_secret(&self, id: u64, scope: u32) -> Result<core::net::Ipv6Addr> {
         self.ipv6_knob(id, scope, 0)?;
         let secret = match scope {
             0 => None,
@@ -16,7 +16,7 @@ impl Topology {
         &mut self,
         id: u64,
         scope: u32,
-        secret: std::net::Ipv6Addr,
+        secret: core::net::Ipv6Addr,
     ) -> Result<()> {
         self.ipv6_knob(id, scope, 0)?;
         // Linux refuses conf/all and makes stable privacy the interface mode

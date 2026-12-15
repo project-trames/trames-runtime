@@ -20,12 +20,9 @@ use trames_platform as libc;
 pub(super) fn host_mapping_granule() -> usize {
     host::page_size().unwrap_or(PAGE_SIZE as usize)
 }
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
-use std::{
-    ops::{Deref, DerefMut},
-    ptr::NonNull,
-    sync::Arc,
-};
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
+use core::{ops::Deref, ops::DerefMut, ptr::NonNull};
 pub(crate) use worker::{Frozen, Pool, Slot};
 #[cfg(feature = "native-code")]
 pub(crate) use worker::{Lazy, LazyPage};
@@ -234,7 +231,7 @@ impl Window {
             // SAFETY: a newly installed private anonymous page has no existing
             // byte borrows. Fork retires the complete CPU arena before sharing.
             unsafe {
-                std::ptr::write_bytes(mapping.kernel.as_ptr().add(offset), 0, P);
+                core::ptr::write_bytes(mapping.kernel.as_ptr().add(offset), 0, P);
             }
         } else {
             self.initialized[offset / P].store(true, Ordering::Relaxed);
@@ -252,7 +249,7 @@ impl Window {
             // SAFETY: mapping checkpoint, no CPU or byte borrow is live. A
             // previously used slot must be cleared before exposing a zero page.
             unsafe {
-                std::ptr::write_bytes(
+                core::ptr::write_bytes(
                     self.mapping.as_ref().unwrap().kernel.as_ptr().add(offset),
                     0,
                     P,
@@ -712,7 +709,7 @@ impl Memory {
                             // SAFETY: private destination, all old sources were
                             // captured; no Rust references alias this write.
                             unsafe {
-                                std::ptr::copy_nonoverlapping(
+                                core::ptr::copy_nonoverlapping(
                                     bytes.as_ptr(),
                                     mapping.kernel.as_ptr().add(offset),
                                     P,

@@ -342,13 +342,13 @@ impl DataSync {
     }
     /// Release bytes and wake followers only after inode/data guards are gone.
     pub(crate) fn notify(&mut self) {
-        drop(std::mem::take(&mut self.retired));
+        drop(core::mem::take(&mut self.retired));
         if let Step::Mapped { backing, .. } | Step::Layer { backing, .. } = &mut self.step {
             backing.notify();
         }
     }
     pub(crate) fn take_notifications(&mut self) -> Notifications {
-        let mut retired = std::mem::take(&mut self.retired);
+        let mut retired = core::mem::take(&mut self.retired);
         if let Step::Mapped { backing, .. } | Step::Layer { backing, .. } = &mut self.step {
             retired.append(&mut backing.take_notifications().0);
         }
@@ -369,7 +369,7 @@ pub(super) struct Resource {
 enum State {
     Ready(DataSync),
     Running(Arc<PageWait>),
-    Complete(std::result::Result<(), MemoryError>),
+    Complete(core::result::Result<(), MemoryError>),
 }
 impl Resource {
     pub(super) fn capture(mapping: &FileMapping) -> Result<Self> {
@@ -444,7 +444,7 @@ impl SyncResource for Resource {
     fn layout(&self) -> Option<Arc<trames_memory::layout::Layout>> {
         self.layout.clone()
     }
-    fn sync(&self) -> std::result::Result<(), MemoryError> {
+    fn sync(&self) -> core::result::Result<(), MemoryError> {
         let (plan, wait) = {
             let mut state = self.state.lock().unwrap();
             match &*state {
@@ -453,7 +453,7 @@ impl SyncResource for Resource {
                 State::Ready(_) => {}
             }
             let wait = Arc::new(PageWait::default());
-            let State::Ready(plan) = std::mem::replace(&mut *state, State::Running(wait.clone()))
+            let State::Ready(plan) = core::mem::replace(&mut *state, State::Running(wait.clone()))
             else {
                 unreachable!()
             };
@@ -486,7 +486,7 @@ impl SyncResource for Resource {
                 } else {
                     State::Complete(result.clone())
                 };
-                Some(std::mem::replace(&mut *state, next))
+                Some(core::mem::replace(&mut *state, next))
             } else {
                 None
             }
@@ -505,7 +505,7 @@ impl SyncResource for Resource {
             if matches!(*state, State::Complete(_)) {
                 return;
             }
-            std::mem::replace(&mut *state, State::Complete(Err(error)))
+            core::mem::replace(&mut *state, State::Complete(Err(error)))
         };
         if let State::Running(wait) = &old {
             wait.finish();
@@ -537,7 +537,7 @@ mod tests {
         }
     }
     impl SharedFileAccounting for Account {
-        fn as_any(&self) -> &dyn std::any::Any {
+        fn as_any(&self) -> &dyn core::any::Any {
             self
         }
         fn reserve(

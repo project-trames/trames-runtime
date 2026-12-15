@@ -588,7 +588,7 @@ impl Vfs {
                 .mount_resources
                 .borrow()
                 .iter()
-                .filter_map(std::sync::Weak::upgrade)
+                .filter_map(alloc::sync::Weak::upgrade)
                 .any(|m| native(&m.fs))
     }
 }
@@ -1111,11 +1111,11 @@ impl NamespaceWork {
                     self.view.query.as_mut().unwrap().topology_paths = self.previous.take();
                 }
             }
-            let previous = std::mem::replace(
+            let previous = core::mem::replace(
                 &mut view.query.as_mut().unwrap().topology_paths,
                 self.paths.clone(),
             );
-            let previous_metadata = std::mem::replace(
+            let previous_metadata = core::mem::replace(
                 &mut view.query.as_mut().unwrap().metadata_call,
                 self.call.metadata(),
             );
@@ -1185,10 +1185,10 @@ impl NamespaceWork {
         }
         impl Drop for Restore<'_> {
             fn drop(&mut self) {
-                self.owner.fds = std::mem::take(&mut self.fds);
+                self.owner.fds = core::mem::take(&mut self.fds);
             }
         }
-        let fds = std::mem::take(&mut owner.fds);
+        let fds = core::mem::take(&mut owner.fds);
         owner.fds = fds.clone();
         let guard = Restore { owner, fds };
         let view = paths.view.borrow();
@@ -1357,7 +1357,8 @@ mod tests {
     }
     #[test]
     fn executing_namespace_io_pins_only_walked_mounts_until_completion() {
-        use std::time::{Duration, Instant};
+        use core::time::Duration;
+        use trames_shared::time::Instant;
         let mut owner = Vfs::default();
         for path in [b"/used".as_slice(), b"/unrelated"] {
             owner.mkdir_at(AT_FDCWD, path, 0o755).unwrap();

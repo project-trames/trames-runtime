@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Filesystem-wide writeback retains each original inode before parking.
 use super::*;
-use std::collections::VecDeque;
+use alloc::collections::VecDeque;
 
 pub(super) struct Batch {
     groups: VecDeque<(Arc<Mounted>, Caller, Vec<writeback::Pending>)>,
@@ -90,7 +90,7 @@ impl Mounted {
             .lock()
             .unwrap()
             .values()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(alloc::sync::Weak::upgrade)
             .collect();
         nodes
             .into_iter()

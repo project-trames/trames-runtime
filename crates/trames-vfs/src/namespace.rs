@@ -487,8 +487,8 @@ impl Vfs {
             fs.paths.insert(to.clone(), n.clone());
         }
         let now = storage::Timestamp::now();
-        let src_ctime = std::mem::replace(&mut src.borrow_mut().times[2], now);
-        let other_ctime = exchanged.map(|n| std::mem::replace(&mut n.borrow_mut().times[2], now));
+        let src_ctime = core::mem::replace(&mut src.borrow_mut().times[2], now);
+        let other_ctime = exchanged.map(|n| core::mem::replace(&mut n.borrow_mut().times[2], now));
         if let Err(e) = parent_times.commit(now, || fs.checkpoint()) {
             for (_, to, _) in &moves {
                 fs.paths.remove(to);

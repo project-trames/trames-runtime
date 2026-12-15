@@ -4,10 +4,12 @@ mod boottime;
 mod clock_watch;
 use crate::readiness::Readiness;
 use crate::{Errno, Result};
+use alloc::sync::Arc;
 pub use boottime::BootTimer;
 use clock_watch::ClockWatch;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use core::time::Duration;
+use std::sync::Mutex;
+use trames_shared::time::Instant;
 
 use trames_kernel_files::timerfd::{self, Timer};
 
@@ -233,8 +235,8 @@ impl State {
             // clock step. Cancellation is reported once; an unrearmed timer
             // still expires at that target, rather than the stale host Instant.
             self.deadline = self.timer.clock_changed().and_then(|target| {
-                let real = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
+                let real = trames_shared::time::SystemTime::now()
+                    .duration_since(trames_shared::time::UNIX_EPOCH)
                     .ok()?;
                 now.checked_add(target.saturating_sub(real))
             });

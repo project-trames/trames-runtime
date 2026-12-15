@@ -2,9 +2,9 @@
 // Adapted from wayland-backend 0.3.17 src/rs/socket.rs (MIT).
 // Original copyright and license: vendor/wayland-backend/LICENSE.txt.
 // Changes: Apple target coverage; safe FD borrowing; checked ancillary truncation.
-use std::collections::VecDeque;
+use alloc::collections::VecDeque;
+use core::mem::MaybeUninit;
 use std::io::{ErrorKind, IoSlice, IoSliceMut, Result as IoResult};
-use std::mem::MaybeUninit;
 use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 

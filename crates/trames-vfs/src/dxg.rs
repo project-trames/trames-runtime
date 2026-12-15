@@ -3,10 +3,9 @@
 //! Inputs precede provider effects; accepted controls retain outputs and roll
 //! back unpublished handles if their original copyout is cancelled or faults.
 use super::*;
-use std::sync::{
-    atomic::{AtomicU32, Ordering},
-    Mutex, OnceLock, Weak,
-};
+use alloc::sync::Weak;
+use core::{sync::atomic::AtomicU32, sync::atomic::Ordering};
+use std::{sync::Mutex, sync::OnceLock};
 use trames_memory::{CopiedOutput, CpuMemory, MappingLease, Memory, SharedMapping, PAGE_SIZE};
 use trames_platform::dxg::abi::Operation;
 pub use trames_platform::dxg::{

@@ -10,7 +10,7 @@ pub(crate) struct Admin {
     readiness: Arc<crate::readiness::Readiness>,
     // Only namespaces with real shared/slave mount relationships share this
     // structural transaction domain. Weak entries never retain a namespace.
-    namespaces: std::sync::Mutex<Vec<std::sync::Weak<SharedCell<Table>>>>,
+    namespaces: std::sync::Mutex<Vec<alloc::sync::Weak<SharedCell<Table>>>>,
 }
 pub(crate) struct Lease<'a> {
     guard: Option<parking_lot::MutexGuard<'a, ()>>,
@@ -68,7 +68,7 @@ mod tests {
         let admin = Admin::default();
         let start = std::sync::Barrier::new(4);
         let busy = std::thread::scope(|scope| {
-            let workers = std::array::from_fn::<_, 4, _>(|_| {
+            let workers = core::array::from_fn::<_, 4, _>(|_| {
                 scope.spawn(|| {
                     start.wait();
                     (0..16384).filter(|_| !admin.ready()).count()

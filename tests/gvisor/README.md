@@ -362,3 +362,29 @@ interface and selects IPv4 traffic, makes fault handler assertions determine a c
 parent emits complete GTest XML, and gives process_vm_readv's variadic LP64
 arguments their declared widths. Results from these different ELFs must remain
 supplemental; they cannot replace original baseline case results.
+
+## Hosted kernel migration baselines
+
+Keep one initial outcome per selected case. Use `compare.py` separately for the
+native Linux oracle and retries. A migrated run can lose prior passes even when
+its total number of passes increases.
+
+```sh
+python3 tests/gvisor/migration.py --arch aarch64 --binaries "$BIN_DIR" \
+    --plan "$RUN/plan.json" --results "$RUN/results.json" \
+    --baseline tests/gvisor/baselines/hosted-hvf-20261212.json \
+    --output "$RUN/migration.json"
+python3 -B tests/gvisor/migration_test.py
+```
+
+For amd64 use `--arch x86_64` and the WHPX baseline. The binary input can also
+be a tar archive containing `bin/*_test`. Output paths must be new. Omit
+`--baseline` to freeze a full local record. Add `--compact` when publishing a
+baseline without raw results. Each suite's codes follow sorted case IDs. The
+selection digest binds the IDs to the suite names and ELF digests.
+
+The comparator rejects incomplete or duplicated results, differing ABIs,
+changed binaries, changed case selections and any lost pass, including a skip.
+Review changed configuration fields before attributing differences to code.
+A matching historical record verifies the archived inputs only. Run the same
+cases on the target build for a migration verdict.

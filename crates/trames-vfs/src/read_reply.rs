@@ -9,7 +9,7 @@ use super::*;
 #[derive(Default)]
 pub struct ReadBuffer(Vec<u8>);
 thread_local! {
-    static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SCRATCH: core::cell::RefCell<Vec<u8>> = const { core::cell::RefCell::new(Vec::new()) };
 }
 fn reuse_buffers() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -21,22 +21,22 @@ fn reuse_buffers() -> bool {
 impl ReadBuffer {
     pub(crate) fn take() -> Self {
         if reuse_buffers() {
-            Self(SCRATCH.with(|slot| std::mem::take(&mut *slot.borrow_mut())))
+            Self(SCRATCH.with(|slot| core::mem::take(&mut *slot.borrow_mut())))
         } else {
             Self::default()
         }
     }
     pub fn into_vec(mut self) -> Vec<u8> {
-        std::mem::take(&mut self.0)
+        core::mem::take(&mut self.0)
     }
 }
-impl std::ops::Deref for ReadBuffer {
+impl core::ops::Deref for ReadBuffer {
     type Target = Vec<u8>;
     fn deref(&self) -> &Vec<u8> {
         &self.0
     }
 }
-impl std::ops::DerefMut for ReadBuffer {
+impl core::ops::DerefMut for ReadBuffer {
     fn deref_mut(&mut self) -> &mut Vec<u8> {
         &mut self.0
     }
@@ -52,7 +52,7 @@ impl Drop for ReadBuffer {
             let mut slot = slot.borrow_mut();
             if self.0.capacity() >= slot.capacity() {
                 self.0.clear();
-                *slot = std::mem::take(&mut self.0);
+                *slot = core::mem::take(&mut self.0);
             }
         });
     }

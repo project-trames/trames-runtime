@@ -2,10 +2,11 @@
 //! Original mapped-file mutations, driven by existing execution slots. This
 //! resource owns accepted work across executor changes; it runs no thread.
 use crate::{FileExecutor, FileResult, HostFileTask};
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::{sync::Arc, sync::Weak};
+use std::sync::Mutex;
 use trames_memory::layout::{Layout, LayoutWrite};
+use trames_shared::time::Instant;
 use trames_shared::{IoSignal, IoSubscription, IoWake};
 use trames_vfs::FileWork;
 
@@ -136,9 +137,9 @@ struct WaitingHost {
 impl Drop for FileLayouts {
     fn drop(&mut self) {
         let state = self.state.get_mut().unwrap();
-        let pending = std::mem::take(&mut state.pending);
-        let syncs = std::mem::take(&mut state.syncs);
-        let waiting = std::mem::take(&mut state.waiting);
+        let pending = core::mem::take(&mut state.pending);
+        let syncs = core::mem::take(&mut state.syncs);
+        let waiting = core::mem::take(&mut state.waiting);
         // Queued jobs still own their completion directly. Parked providers
         // retain it themselves and must be failed through the weak index.
         for request in pending.into_values() {
@@ -499,7 +500,7 @@ impl FileLayouts {
     fn take_ready(&self) -> Vec<FileLayoutRequest> {
         let mut state = self.state.lock().unwrap();
         let mut requests = Vec::new();
-        for id in std::mem::take(&mut state.ready) {
+        for id in core::mem::take(&mut state.ready) {
             if let Some(request) = state.pending.remove(&id) {
                 request.signal.reset();
                 requests.push(request);

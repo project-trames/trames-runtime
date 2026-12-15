@@ -108,7 +108,7 @@ impl IoRoutes {
         if !Self::task_pidfd(&task, pidfd.pid()).is_some_and(|p| Arc::ptr_eq(&p, &pidfd)) {
             return Err(Errno(3));
         }
-        let report = std::iter::once(task.clone())
+        let report = core::iter::once(task.clone())
             .chain(task.lifecycle().members().into_iter().map(|(_, t)| t))
             .find_map(|t| t.proc_view.memory_report().filter(|mm| mm.alive()))
             .ok_or(Errno(3))?;
@@ -296,7 +296,7 @@ impl IoRoutes {
         // A dead/reused target cannot replace an input-copy error or receive
         // a signal intended for the original pidfd identity.
         let groups = if accepted.scope == PidScope::Group {
-            let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+            let mut groups = alloc::collections::BTreeMap::<_, Vec<_>>::new();
             for task in self.directory.tasks(2, global) {
                 groups.entry(task.tgid()).or_default().push(task);
             }

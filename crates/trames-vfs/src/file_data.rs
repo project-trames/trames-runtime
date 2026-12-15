@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Plain file bytes are shared independently of namespace and mapping owners.
 use super::*;
+use core::{sync::atomic::AtomicBool, sync::atomic::AtomicUsize};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-use std::sync::{
-    atomic::{AtomicBool, AtomicUsize},
-    Mutex, RwLock,
-};
+use std::{sync::Mutex, sync::RwLock};
 use storage::{DiskObject, Timestamp};
 use trames_platform::fs::FileExt;
 mod projection_caps;
@@ -90,13 +88,13 @@ impl Drop for WritePosition {
         self.position.finish(self.commit.then_some(self.end));
     }
 }
-impl std::ops::Deref for PositionGuard<'_> {
+impl core::ops::Deref for PositionGuard<'_> {
     type Target = PositionState;
     fn deref(&self) -> &Self::Target {
         &self.state
     }
 }
-impl std::ops::DerefMut for PositionGuard<'_> {
+impl core::ops::DerefMut for PositionGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.state
     }
@@ -296,7 +294,7 @@ impl PlainFile {
     }
     pub(super) fn begin_transaction(
         &self,
-    ) -> std::result::Result<
+    ) -> core::result::Result<
         Option<trames_shared::FileTransactionLease>,
         Arc<dyn trames_shared::ResourceWait>,
     > {

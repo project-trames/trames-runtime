@@ -92,7 +92,11 @@ else:
             ['cargo', 'tree', *options, '--prefix', 'none', '-e', 'normal,build'],
             text=True)
         packages = {line.split()[0] for line in tree.splitlines() if line.strip()}
-        assert packages == {'trames-execution', 'trames-kernel', 'trames-kernel-files', 'trames-kernel-net'}, (target, tree)
+        assert packages == {'trames-execution', 'trames-kernel', 'trames-kernel-files', 'trames-kernel-net', 'trames-shared'}, (target, tree)
+    # Check cfg branches and test code as well as the active host target.
+    subprocess.run(['cargo', 'run', '--quiet', '--locked',
+                    '--manifest-path', 'tests/abi/kernel-std/Cargo.toml',
+                    '--target-dir', 'target/std-audit', '--', '--check'], check=True)
     if '--freestanding' in sys.argv:
         extra = [flag for flag in ('--instructions', '--run-native') if flag in sys.argv]
         subprocess.run([sys.executable, 'tests/abi/kernel-link/check.py', *extra], check=True)

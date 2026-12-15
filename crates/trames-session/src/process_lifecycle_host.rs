@@ -59,7 +59,7 @@ impl<C: Cpu> Lifecycle<C> {
                 work.process.fail(125);
                 return Ok(true);
             }
-            match std::mem::replace(&mut work.phase, Phase::Taken) {
+            match core::mem::replace(&mut work.phase, Phase::Taken) {
                 Phase::Request(request) => {
                     let Some(root) = self.tasks.handle(&1) else {
                         work.process.fail(3);
@@ -370,7 +370,7 @@ mod tests {
                 self.output.host_spawn()
             }
             fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> std::io::Result<()> {
-                wait.until(std::time::Instant::now() + Duration::from_millis(1));
+                wait.until(trames_shared::time::Instant::now() + Duration::from_millis(1));
                 Ok(())
             }
             fn poll_host(&mut self, _: &trames_vfs::Vfs) -> std::io::Result<HostState> {

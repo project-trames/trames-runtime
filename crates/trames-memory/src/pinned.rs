@@ -4,7 +4,7 @@
 //! gains a pin lookup or lock. Private pinned pages are copied on the child's
 //! side of fork, keeping the parent's registered bytes stable.
 use super::*;
-use std::sync::Arc;
+use alloc::sync::Arc;
 
 pub(crate) struct PinnedPage {
     bytes: Arc<SharedPage>,
@@ -206,7 +206,7 @@ impl Memory {
             let pin = self
                 .pinned
                 .get(&bytes.identity)
-                .and_then(std::sync::Weak::upgrade)
+                .and_then(alloc::sync::Weak::upgrade)
                 .filter(|pin| Arc::ptr_eq(&pin.bytes, bytes))
                 .unwrap_or_else(|| {
                     Arc::new(PinnedPage {
@@ -235,7 +235,7 @@ impl Memory {
         };
         self.pinned
             .get(&bytes.identity)
-            .and_then(std::sync::Weak::upgrade)
+            .and_then(alloc::sync::Weak::upgrade)
             .zip(page.bytes.shared())
             .is_some_and(|(pin, bytes)| Arc::ptr_eq(&pin.bytes, bytes))
     }

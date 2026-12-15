@@ -31,7 +31,7 @@ fn dns_reply_wakes_the_retained_native_wait_without_polling_or_a_guest_tick() {
             "DNS completion must be an actual wait source"
         );
         let query = b"\x12\x34\x01\x00\x00\x01\0\0\0\0\0\0\x09localhost\0\0\x01\0\x01";
-        let start = std::time::Instant::now();
+        let start = trames_shared::time::Instant::now();
         wait.until(start + Duration::from_secs(2));
         std::thread::scope(|scope| {
             let socket = &socket;
@@ -158,14 +158,14 @@ fn independent_virtual_udp_operations_progress_on_the_same_fabric() {
                 let peer = rx.local_addr().unwrap();
                 for n in 0u32..100 {
                     tx.send(&n.to_le_bytes(), 0, Some(peer)).unwrap();
-                    let end = std::time::Instant::now() + Duration::from_secs(3);
+                    let end = trames_shared::time::Instant::now() + Duration::from_secs(3);
                     loop {
                         match rx.recv(4, 0) {
                             Ok(r) => {
                                 assert_eq!(r.data, n.to_le_bytes());
                                 break;
                             }
-                            Err(NetError(11)) if std::time::Instant::now() < end => {
+                            Err(NetError(11)) if trames_shared::time::Instant::now() < end => {
                                 wait(&[(rx.clone(), 1)], Duration::from_millis(1)).unwrap();
                             }
                             Err(e) => panic!("UDP did not progress: {e:?}"),
@@ -216,14 +216,17 @@ fn separate_fabrics_exchange_packets_and_isolate_named_links() {
 fn separate_fabrics_transfer_8mib_tcp_and_64_fragmented_udp_records_over_real_wire() {
     #[track_caller]
     fn until<T>(s: &Arc<Socket>, mut f: impl FnMut() -> Result<T>) -> T {
-        let end = std::time::Instant::now() + Duration::from_secs(30);
+        let end = trames_shared::time::Instant::now() + Duration::from_secs(30);
         loop {
             match f() {
                 Ok(v) => return v,
                 Err(NetError(11 | 115)) => (),
                 Err(e) => panic!("{e}"),
             }
-            assert!(std::time::Instant::now() < end, "wire transfer timed out");
+            assert!(
+                trames_shared::time::Instant::now() < end,
+                "wire transfer timed out"
+            );
             wait(&[(s.clone(), 5)], Duration::from_millis(2)).unwrap();
         }
     }
@@ -270,9 +273,9 @@ fn separate_fabrics_transfer_8mib_tcp_and_64_fragmented_udp_records_over_real_wi
             }
             // Standalone library tests have no Runtime executor. Keep driving
             // the original server fabric until the final UDP fragments drain.
-            let end = std::time::Instant::now() + Duration::from_secs(30);
+            let end = trames_shared::time::Instant::now() + Duration::from_secs(30);
             while completion.try_recv().is_err() {
-                assert!(std::time::Instant::now() < end);
+                assert!(trames_shared::time::Instant::now() < end);
                 wait(&[(rx.clone(), 1)], Duration::from_millis(2)).unwrap();
             }
         });
@@ -344,11 +347,11 @@ fn published_tcp_and_udp_reuse_existing_gateway_and_waiters() {
         c.read_exact(&mut b).unwrap();
         assert_eq!(&b, b"ok!");
     });
-    let end = std::time::Instant::now() + Duration::from_secs(3);
+    let end = trames_shared::time::Instant::now() + Duration::from_secs(3);
     let accepted = loop {
         match listener.accept() {
             Ok((s, _)) => break s,
-            Err(NetError(11)) if std::time::Instant::now() < end => {
+            Err(NetError(11)) if trames_shared::time::Instant::now() < end => {
                 wait(&[(listener.clone(), 1)], Duration::from_millis(20)).unwrap()
             }
             other => panic!("accept: {}", other.err().unwrap()),
@@ -360,7 +363,7 @@ fn published_tcp_and_udp_reuse_existing_gateway_and_waiters() {
                 assert_eq!(r.data, b"tcp");
                 break;
             }
-            Err(NetError(11)) if std::time::Instant::now() < end => {
+            Err(NetError(11)) if trames_shared::time::Instant::now() < end => {
                 wait(&[(accepted.clone(), 1)], Duration::from_millis(20)).unwrap()
             }
             other => panic!("recv: {}", other.err().unwrap()),
@@ -368,7 +371,7 @@ fn published_tcp_and_udp_reuse_existing_gateway_and_waiters() {
     }
     accepted.send(b"ok!", 0, None).unwrap();
     // Drive the original stack while the host consumes its reply.
-    while !worker.is_finished() && std::time::Instant::now() < end {
+    while !worker.is_finished() && trames_shared::time::Instant::now() < end {
         wait(&[(accepted.clone(), 1)], Duration::from_millis(5)).unwrap();
     }
     worker.join().unwrap();
@@ -388,7 +391,7 @@ fn published_tcp_and_udp_reuse_existing_gateway_and_waiters() {
     let received = loop {
         match udp.recv(3, 0) {
             Ok(r) => break r,
-            Err(NetError(11)) if std::time::Instant::now() < end => {
+            Err(NetError(11)) if trames_shared::time::Instant::now() < end => {
                 wait(&[(udp.clone(), 1)], Duration::from_millis(5)).unwrap()
             }
             other => panic!("udp recv: {}", other.err().unwrap()),

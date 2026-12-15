@@ -55,7 +55,7 @@ fn compatibility_source_survives_snapshot_handoff_but_does_not_cycle_through_fil
             "original task owns its outstanding calls"
         );
         let next = UringEpoch::default().capture(&linux.vfs, owner, 7);
-        assert!(std::ptr::addr_eq(
+        assert!(core::ptr::addr_eq(
             source.as_ptr(),
             Arc::as_ptr(next.actor())
         ));
@@ -97,7 +97,7 @@ fn register_files(l: &mut Linux, m: &mut Memory, fd: u32, files: &[i32]) {
 }
 #[derive(Default)]
 struct SignalQueue {
-    queue: std::sync::Mutex<std::collections::VecDeque<[u8; 128]>>,
+    queue: std::sync::Mutex<alloc::collections::VecDeque<[u8; 128]>>,
     ready: Arc<trames_vfs::Readiness>,
 }
 impl trames_vfs::SignalReader for SignalQueue {
@@ -293,7 +293,7 @@ fn foreign_capture_leaves_legacy_requests_unbound_until_the_original_submitter_a
 }
 #[test]
 fn proc_image_reads_use_original_mm_for_fixed_fds_vectors_and_registered_buffers() {
-    use std::sync::atomic::Ordering;
+    use core::sync::atomic::Ordering;
     use trames_vfs::{ProcRefresh, ProcSource, ProcTask, ProcessInfo, ProcessView, RuntimeInfo};
     struct Task {
         view: Weak<ProcessView>,
@@ -346,7 +346,7 @@ fn proc_image_reads_use_original_mm_for_fixed_fds_vectors_and_registered_buffers
                         environment: (0x3ffc, 0x4004),
                     });
                     let report = image.memory_report();
-                    let activations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let activations = Arc::new(core::sync::atomic::AtomicUsize::new(0));
                     let count = activations.clone();
                     report.bind_read_waker(Arc::new(move |_| {
                         count.fetch_add(1, Ordering::Relaxed);
@@ -635,7 +635,7 @@ fn shared_pending_pipe_keeps_original_across_handoff_and_releases_at_completion(
 }
 struct CloseWake {
     ring: Weak<Ring>,
-    calls: std::sync::atomic::AtomicUsize,
+    calls: core::sync::atomic::AtomicUsize,
 }
 impl IoWake for CloseWake {
     fn wake_io(&self, _: &Arc<IoSignal>) {
@@ -648,7 +648,7 @@ impl IoWake for CloseWake {
             .expect("final close callback outside ring lock");
         drop(guard);
         self.calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 }
 #[test]
@@ -695,7 +695,7 @@ fn accepted_shared_file_releases_at_completion_or_cancel_after_handoff_and_reuse
         let snapshot = epoch.capture_all(&l.vfs, owner, 7, &caps, &retained);
         let wake = Arc::new(CloseWake {
             ring: Arc::downgrade(&snapshot.rings[&fd]),
-            calls: std::sync::atomic::AtomicUsize::new(0),
+            calls: core::sync::atomic::AtomicUsize::new(0),
         });
         let callback: Arc<dyn IoWake> = wake.clone();
         let signal = IoSignal::new(99, Arc::downgrade(&callback));
@@ -718,7 +718,7 @@ fn accepted_shared_file_releases_at_completion_or_cancel_after_handoff_and_reuse
             assert_eq!(m.read_array::<3>(0x2000).unwrap(), *b"old");
         }
         assert!(close.upgrade().is_none()); // no completed/cancelled owner pin
-        assert_eq!(wake.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(wake.calls.load(core::sync::atomic::Ordering::Relaxed), 1);
         assert!(signal.ready());
         drop(subscriptions);
         let event = l.vfs.read(notify, 1024).unwrap();
@@ -1003,27 +1003,27 @@ impl<M: CpuMemory> CpuMemory for Gate<M> {
     fn mapped_at_or_after(&self, address: u64) -> bool {
         self.inner.mapped_at_or_after(address)
     }
-    fn read(&self, a: u64, b: &mut [u8]) -> std::result::Result<(), MemoryError> {
+    fn read(&self, a: u64, b: &mut [u8]) -> core::result::Result<(), MemoryError> {
         if a == 0x2100 && !self.once.replace(true) {
             self.entered.send(()).unwrap();
             self.release.recv_timeout(Duration::from_secs(2)).unwrap();
         }
         self.inner.read(a, b)
     }
-    fn write(&mut self, a: u64, b: &[u8]) -> std::result::Result<(), MemoryError> {
+    fn write(&mut self, a: u64, b: &[u8]) -> core::result::Result<(), MemoryError> {
         if a == 0x2200 && !self.once.replace(true) {
             self.entered.send(()).unwrap();
             self.release.recv_timeout(Duration::from_secs(2)).unwrap();
         }
         self.inner.write(a, b)
     }
-    fn check(&self, a: u64, n: usize, x: Access) -> std::result::Result<(), MemoryError> {
+    fn check(&self, a: u64, n: usize, x: Access) -> core::result::Result<(), MemoryError> {
         self.inner.check(a, n, x)
     }
-    fn check_translation(&self, a: u64) -> std::result::Result<(), MemoryError> {
+    fn check_translation(&self, a: u64) -> core::result::Result<(), MemoryError> {
         self.inner.check_translation(a)
     }
-    fn fetch_u32(&self, a: u64) -> std::result::Result<u32, MemoryError> {
+    fn fetch_u32(&self, a: u64) -> core::result::Result<u32, MemoryError> {
         self.inner.fetch_u32(a)
     }
     fn instruction_identity(&self) -> (u64, u64, u64) {
@@ -1032,7 +1032,7 @@ impl<M: CpuMemory> CpuMemory for Gate<M> {
     fn instruction_page_identity(
         &self,
         a: u64,
-    ) -> std::result::Result<(u64, u64, u64), MemoryError> {
+    ) -> core::result::Result<(u64, u64, u64), MemoryError> {
         self.inner.instruction_page_identity(a)
     }
     fn atomic_update<T>(
@@ -1040,10 +1040,10 @@ impl<M: CpuMemory> CpuMemory for Gate<M> {
         a: u64,
         n: usize,
         f: impl FnOnce(&mut [u8]) -> (T, bool),
-    ) -> std::result::Result<T, MemoryError> {
+    ) -> core::result::Result<T, MemoryError> {
         self.inner.atomic_update(a, n, f)
     }
-    fn exclusive_read(&mut self, a: u64, b: &mut [u8]) -> std::result::Result<u128, MemoryError> {
+    fn exclusive_read(&mut self, a: u64, b: &mut [u8]) -> core::result::Result<u128, MemoryError> {
         self.inner.exclusive_read(a, b)
     }
     fn exclusive_write(
@@ -1051,7 +1051,7 @@ impl<M: CpuMemory> CpuMemory for Gate<M> {
         a: u64,
         b: &[u8],
         t: Option<u128>,
-    ) -> std::result::Result<bool, MemoryError> {
+    ) -> core::result::Result<bool, MemoryError> {
         self.inner.exclusive_write(a, b, t)
     }
 }

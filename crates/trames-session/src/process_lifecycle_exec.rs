@@ -70,7 +70,7 @@ impl<C: Cpu> Lifecycle<C> {
         &self,
         checkpoint: &Checkpoint<C>,
         custody: &mut tasks::Cohort<C>,
-        target: &std::sync::Weak<dyn trames_shared::IoWake>,
+        target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
     ) -> Result<Groups<C>, tasks::AdmissionWait> {
         let mut groups = Groups::new();
         for job in checkpoint
@@ -135,7 +135,7 @@ impl<C: Cpu> Lifecycle<C> {
             let a = args(&job.work.cpu);
             let group = p.signals.io.lifecycle().clone();
             let members = &groups[&(Arc::as_ptr(&group) as usize)];
-            p.cpu = std::mem::take(&mut job.work.cpu);
+            p.cpu = core::mem::take(&mut job.work.cpu);
             p.state = State::Ready;
             p.linux.vfs.sync_task_namespaces();
             p.linux.vfs.set_process_context(pid);
@@ -167,7 +167,7 @@ impl<C: Cpu> Lifecycle<C> {
                         report.exit_groups.push(group.clone());
                     }
                     p.signals.begin_io();
-                    job.work.cpu = std::mem::take(&mut p.cpu);
+                    job.work.cpu = core::mem::take(&mut p.cpu);
                     control.finish(job.stop_hold());
                     let elapsed = began.elapsed();
                     if job.work.syscalls.as_ref().is_some_and(|s| s.profile) {
@@ -199,7 +199,7 @@ impl<C: Cpu> Lifecycle<C> {
                         }
                         p.exec_pending = Some(exec::Preparation::PeerExit(Box::new(image), hold));
                         p.signals.begin_io();
-                        job.work.cpu = std::mem::take(&mut p.cpu);
+                        job.work.cpu = core::mem::take(&mut p.cpu);
                         job.pending_cpu = accepted;
                         job.pending_accounted = true;
                         job.waiting = Some(crate::run_queue::WaitState::Custody(Arc::new(
@@ -242,7 +242,7 @@ impl<C: Cpu> Lifecycle<C> {
             });
             let old_memory = Kernel::install_exec(p, image, self.birth.started);
             job.work.trace.replaced();
-            p.trace = std::mem::take(&mut job.work.trace);
+            p.trace = core::mem::take(&mut job.work.trace);
             if identity(p) != old_ids {
                 p.parentage.set_death_signal(0);
             }
@@ -250,7 +250,7 @@ impl<C: Cpu> Lifecycle<C> {
                 if let Some(index) = checkpoint.jobs.iter().position(|job| job.work.pid == *peer) {
                     let mut peer_job = checkpoint.jobs.remove(index);
                     epoch.forget_checkpoint_member(*peer);
-                    report.workers.merge(std::mem::take(&mut peer_job.stats));
+                    report.workers.merge(core::mem::take(&mut peer_job.stats));
                     // Drop original background waits/Views before clearing tid.
                     drop(peer_job);
                 }
@@ -291,7 +291,7 @@ impl<C: Cpu> Lifecycle<C> {
                 t.state = State::Zombie(0);
                 Kernel::clear_exit_resources(t);
                 t.linux.vfs.retire_task_namespace();
-                self.memory.retire(std::mem::take(&mut t.memory))?;
+                self.memory.retire(core::mem::take(&mut t.memory))?;
                 self.tasks.retire(*peer, original);
             }
             self.timers.clear_process(actual, true);
@@ -338,7 +338,7 @@ impl<C: Cpu> Lifecycle<C> {
             }
             report.time[3] += elapsed;
             let slot = job.stats.worker;
-            report.workers.merge(std::mem::take(&mut job.stats));
+            report.workers.merge(core::mem::take(&mut job.stats));
             replaced.push((actual, slot));
             drop(job);
         }

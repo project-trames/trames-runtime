@@ -10,7 +10,7 @@ pub(crate) type Reservation<const LIMIT: usize = MAX_SOCKETS> =
 mod tests {
     use super::*;
     use crate::NetError;
-    use std::sync::Arc;
+    use alloc::sync::Arc;
     #[test]
     fn concurrent_reservations_obey_the_bound_and_release_on_the_worker() {
         let quota = Arc::new(Quota::<MAX_SOCKETS>::default());

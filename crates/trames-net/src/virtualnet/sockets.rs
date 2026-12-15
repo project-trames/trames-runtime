@@ -363,7 +363,7 @@ impl Socket {
                     .take(if self.kind == 3 { usize::MAX } else { 0 }),
             )
             .filter_map(Weak::upgrade)
-            .filter(|s| !std::ptr::eq(s.as_ref(), self.meta.as_ref()) && s.kind == self.kind)
+            .filter(|s| !core::ptr::eq(s.as_ref(), self.meta.as_ref()) && s.kind == self.kind)
             .all(|s| {
                 let other = s.state.borrow();
                 let Some(bound) = other.bound else {
@@ -868,7 +868,7 @@ impl Socket {
             header_included: state.header_included,
             hop_message: state.hop_message,
             device: state.device,
-            raw_identifiers: std::collections::BTreeSet::new(),
+            raw_identifiers: alloc::collections::BTreeSet::new(),
             receive_buffer: state.receive_buffer,
             send_buffer: state.send_buffer,
         };
@@ -1052,7 +1052,7 @@ impl Socket {
         state.connect_result_pending = true;
         state.connection = Connection::Connecting;
         self.connecting
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .store(true, core::sync::atomic::Ordering::Relaxed);
         drop(state);
         drop(i);
         drop(binding);
@@ -1131,7 +1131,7 @@ impl Socket {
                     }
                     if state.connection == Connection::Connecting {
                         self.connecting
-                            .store(false, std::sync::atomic::Ordering::Relaxed);
+                            .store(false, core::sync::atomic::Ordering::Relaxed);
                         state.fail_connect(104, &mut n.tcp_binds);
                     } else {
                         state.connection = Connection::Idle;

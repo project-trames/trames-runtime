@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Linux process-entry ABI shared by interpreter and hardware execution.
-use std::marker::PhantomData;
+use core::marker::PhantomData;
 use trames_elf::{LoadedElf, LoadedElfFor};
 use trames_execution::Features;
 use trames_execution::{Aarch64Abi, ExecutionArchitecture, X86_64Abi};

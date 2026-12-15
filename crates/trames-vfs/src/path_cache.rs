@@ -2,14 +2,14 @@
 //! Per-executor bounded name cache under the original filesystem read guard.
 //! Only namespace edits invalidate it; inode attributes remain live.
 use super::*;
-use std::ops::{Deref, DerefMut};
+use core::ops::{Deref, DerefMut};
 const SLOTS: usize = 256;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 struct Entry {
     owner: u64,
     generation: u64,
     key: Vec<u8>,
-    node: Option<std::sync::Weak<Inode>>,
+    node: Option<alloc::sync::Weak<Inode>>,
 }
 thread_local! {
     static CACHE: RefCell<Vec<Option<Entry>>> = RefCell::new((0..SLOTS).map(|_| None).collect());
@@ -116,7 +116,7 @@ impl DerefMut for Index {
 }
 impl<'a> IntoIterator for &'a Index {
     type Item = (&'a Vec<u8>, &'a NodeRef);
-    type IntoIter = std::collections::btree_map::Iter<'a, Vec<u8>, NodeRef>;
+    type IntoIter = alloc::collections::btree_map::Iter<'a, Vec<u8>, NodeRef>;
     fn into_iter(self) -> Self::IntoIter {
         self.entries.iter()
     }
@@ -127,7 +127,7 @@ impl<'a> IntoIterator for &'a Index {
 pub(super) struct Pending {
     pub enabled: bool,
     pub all: bool,
-    pub keys: Vec<(Vec<u8>, Option<std::sync::Weak<Inode>>)>,
+    pub keys: Vec<(Vec<u8>, Option<alloc::sync::Weak<Inode>>)>,
     pub renames: Vec<(Vec<u8>, Vec<u8>, bool)>,
 }
 impl Pending {
@@ -187,7 +187,7 @@ impl Index {
     }
     pub(super) fn remove<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<NodeRef>
     where
-        Vec<u8>: std::borrow::Borrow<Q>,
+        Vec<u8>: core::borrow::Borrow<Q>,
     {
         if let Some((at, old)) = self.entries.get_key_value(key) {
             self.pending.get_mut().unwrap().key(at, Some(old));

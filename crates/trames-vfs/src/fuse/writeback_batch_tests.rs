@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 
-type Completion = Arc<Mutex<Option<std::result::Result<(), MemoryError>>>>;
+type Completion = Arc<Mutex<Option<core::result::Result<(), MemoryError>>>>;
 
 fn fill(v: &mut Vfs, file: &Arc<File>, original: &SharedFd, bytes: &[u8]) {
     let limit = file.reference.fs.connection.data_limit();
@@ -494,7 +494,7 @@ fn metadata_error_after_data_only_writeback_reaches_fsync_once_without_a_false_f
 fn retirement_during_request_publication_withdraws_the_uninstalled_original_handle() {
     struct Retire {
         resource: Arc<writeback::Sync>,
-        armed: std::sync::atomic::AtomicBool,
+        armed: core::sync::atomic::AtomicBool,
     }
     impl trames_shared::IoWake for Retire {
         fn wake_io(&self, _: &Arc<IoSignal>) {
@@ -515,7 +515,7 @@ fn retirement_during_request_publication_withdraws_the_uninstalled_original_hand
     let (resource, done) = full_flush(&file, &original, &executor);
     let wake: Arc<dyn trames_shared::IoWake> = Arc::new(Retire {
         resource,
-        armed: std::sync::atomic::AtomicBool::new(true),
+        armed: core::sync::atomic::AtomicBool::new(true),
     });
     let signal = IoSignal::new(0, Arc::downgrade(&wake));
     let _subscription = c.subscribe(&signal);

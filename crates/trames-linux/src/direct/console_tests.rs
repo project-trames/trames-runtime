@@ -94,9 +94,9 @@ fn all_fd_observations_and_epoll_creation_match_solo_without_compatibility_servi
                 .invoke_path(number, args, &mut m)
                 .expect("FD observations cannot request owner service");
             let bytes = m
-                .read_array::<{ std::mem::size_of::<crate::stat_abi::Bytes>() }>(0x1400)
+                .read_array::<{ core::mem::size_of::<crate::stat_abi::Bytes>() }>(0x1400)
                 .unwrap();
-            m.write(0x1400, &[0; std::mem::size_of::<crate::stat_abi::Bytes>()])
+            m.write(0x1400, &[0; core::mem::size_of::<crate::stat_abi::Bytes>()])
                 .unwrap();
             let solo = linux.syscall(
                 number as u64,

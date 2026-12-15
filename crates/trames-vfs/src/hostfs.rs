@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Explicit directory capabilities. No host pathname is inferred from guest input.
 use super::*;
-use std::ffi::{CStr, CString};
+use alloc::ffi::CString;
+use core::ffi::CStr;
 mod path_syscalls;
+use core::sync::atomic::AtomicBool;
 #[cfg(target_os = "linux")]
 use path_syscalls::open_beneath;
 use path_syscalls::with_c_path;
@@ -11,7 +13,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::{atomic::AtomicBool, Mutex};
+use std::sync::Mutex;
 #[cfg(target_os = "linux")]
 mod metadata_cache;
 pub(super) mod native_wait;
@@ -113,7 +115,7 @@ fn meta_at(parent: &File, name: &CStr) -> Result<libc::stat> {
     meta_at_flags(parent, name, libc::AT_SYMLINK_NOFOLLOW)
 }
 fn meta_at_flags(parent: &File, name: &CStr, flags: i32) -> Result<libc::stat> {
-    let mut out = std::mem::MaybeUninit::uninit();
+    let mut out = core::mem::MaybeUninit::uninit();
     // SAFETY: one initialized stat on success, retained directory, valid name.
     status(unsafe { libc::fstatat(parent.as_raw_fd(), name.as_ptr(), out.as_mut_ptr(), flags) })?;
     // SAFETY: successful fstatat initialized all fields.
@@ -131,7 +133,7 @@ pub(super) enum Parent<'a> {
     Open(File),
     Shared(Arc<OpenFile>),
 }
-impl std::ops::Deref for Parent<'_> {
+impl core::ops::Deref for Parent<'_> {
     type Target = File;
     fn deref(&self) -> &File {
         match self {
@@ -375,7 +377,7 @@ impl OpenFile {
         Ok(encode_stat(&self.root, &self.native_stat()?))
     }
     fn native_stat(&self) -> Result<libc::stat> {
-        let mut native = std::mem::MaybeUninit::uninit();
+        let mut native = core::mem::MaybeUninit::uninit();
         // SAFETY: retained original fd and space for one initialized native stat.
         status(unsafe { libc::fstat(self.file.as_raw_fd(), native.as_mut_ptr()) })?;
         Ok(unsafe { native.assume_init() })
@@ -439,8 +441,8 @@ fn creation_mode(parent: &File, mode: u32, umask: u32) -> Result<u32> {
     Ok(mode & !umask)
 }
 struct FileState {
-    handles: [Vec<std::sync::Weak<OpenFile>>; 4],
-    metadata: std::sync::Weak<OpenFile>,
+    handles: [Vec<alloc::sync::Weak<OpenFile>>; 4],
+    metadata: alloc::sync::Weak<OpenFile>,
 }
 impl FileState {
     fn retained(&mut self, write: Option<bool>) -> Option<Arc<OpenFile>> {
@@ -674,7 +676,7 @@ impl HostFile {
 }
 struct Entry {
     kind: u32,
-    node: std::sync::Weak<Inode>,
+    node: alloc::sync::Weak<Inode>,
     file: Arc<HostFile>,
 }
 pub(super) struct HostFs {
@@ -743,7 +745,7 @@ impl HostFs {
     // libc's stat/statvfs scalar widths differ between Darwin and Linux.
     #[allow(clippy::unnecessary_cast)]
     pub fn statfs(&self, flags: u64) -> Result<[u8; 120]> {
-        let mut native = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        let mut native = core::mem::MaybeUninit::<libc::statvfs>::uninit();
         // SAFETY: retained directory and space for one initialized statvfs.
         status(unsafe { libc::fstatvfs(self.root.directory.as_raw_fd(), native.as_mut_ptr()) })?;
         let native = unsafe { native.assume_init() };
@@ -834,8 +836,8 @@ impl HostFs {
                     directory: kind == 0o40000,
                     key: parking_lot::RwLock::new(key.to_vec()),
                     state: Mutex::new(FileState {
-                        handles: std::array::from_fn(|_| Vec::new()),
-                        metadata: std::sync::Weak::new(),
+                        handles: core::array::from_fn(|_| Vec::new()),
+                        metadata: alloc::sync::Weak::new(),
                     }),
                     length: AtomicU64::new(meta.st_size.max(0) as u64),
                     length_generation: AtomicU64::new(0),
@@ -1290,7 +1292,7 @@ impl HostFs {
             }
             // SAFETY: readdir's current dirent is valid until the next call.
             let entry = unsafe { &*entry };
-            let name = unsafe { std::ffi::CStr::from_ptr(entry.d_name.as_ptr()) }.to_bytes();
+            let name = unsafe { core::ffi::CStr::from_ptr(entry.d_name.as_ptr()) }.to_bytes();
             if name != b"." && name != b".." {
                 result.insert(name.to_vec(), (entry.d_ino, entry.d_type));
             }

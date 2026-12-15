@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use std::sync::{Mutex, Weak};
+use alloc::sync::Weak;
+use std::sync::Mutex;
 
 #[derive(Default)]
 pub(crate) struct Controller(Mutex<Option<FsHandle>>);

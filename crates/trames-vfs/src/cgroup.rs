@@ -2,13 +2,9 @@
 //! Guest-wide cgroup v2 domains, freezer and hierarchical pids controller.
 //! Original shared hierarchy and task membership, independent of CPU custody.
 use super::*;
-use std::{
-    collections::BTreeSet,
-    sync::{
-        atomic::{AtomicBool, AtomicU32},
-        Mutex, Weak,
-    },
-};
+use alloc::{collections::BTreeSet, sync::Weak};
+use core::{sync::atomic::AtomicBool, sync::atomic::AtomicU32};
+use std::sync::Mutex;
 
 mod controllers;
 mod io;
@@ -118,7 +114,7 @@ struct Group {
 }
 struct Dying {
     id: u64,
-    nodes: Vec<std::sync::Weak<Inode>>,
+    nodes: Vec<alloc::sync::Weak<Inode>>,
     ancestors: Vec<u64>,
     resources: Resources,
 }
@@ -331,9 +327,9 @@ impl CgroupTask {
     }
     pub fn resource_deadline(
         &self,
-        now: std::time::Instant,
-        elapsed: std::time::Duration,
-    ) -> Option<std::time::Instant> {
+        now: trames_shared::time::Instant,
+        elapsed: core::time::Duration,
+    ) -> Option<trames_shared::time::Instant> {
         let high = self.member.memory.high_delay();
         let deadline = (!high.is_zero()).then(|| now + high);
         if let Some(deadline) = deadline {
@@ -1072,7 +1068,7 @@ impl Cgroups {
         self.dying
             .iter()
             .filter(|group| group.live())
-            .flat_map(|group| std::iter::once(group.id).chain(group.ancestors.iter().copied()))
+            .flat_map(|group| core::iter::once(group.id).chain(group.ancestors.iter().copied()))
             .collect()
     }
     fn prune(&mut self) {
@@ -1355,7 +1351,7 @@ impl Vfs {
     /// Unbound original tasks await binding; source-bound tasks receive the
     /// request directly. Pending state follows the original membership object.
     pub fn take_cgroup_kills(&self) -> BTreeSet<u32> {
-        std::mem::take(&mut self.cgroups.borrow_mut().kill)
+        core::mem::take(&mut self.cgroups.borrow_mut().kill)
     }
     pub(super) fn cgroup_mount(path: &ResolvedPath) -> bool {
         path.mount
@@ -1854,7 +1850,7 @@ impl CgroupFile {
         if bytes.is_empty() {
             return Ok(Some(0));
         }
-        let text = std::str::from_utf8(bytes).map_err(|_| Errno(22))?.trim();
+        let text = core::str::from_utf8(bytes).map_err(|_| Errno(22))?.trim();
         match name.as_slice() {
             b"cgroup.controllers" => return Err(Errno(22)),
             b"cgroup.max.depth" | b"cgroup.max.descendants" => {

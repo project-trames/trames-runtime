@@ -2,7 +2,7 @@
 //! Reading-task signal authority. The OFD owns its mask; the current syscall
 //! supplies pending queues. No creator-task authority is stored in shared FDs.
 use crate::{IoSignal, IoSubscription};
-use std::sync::Arc;
+use alloc::sync::Arc;
 pub trait SignalReader: Send + Sync {
     /// Original task identity for per-thread file readiness (not a PID lookup).
     fn global_tid(&self) -> Option<u32> {

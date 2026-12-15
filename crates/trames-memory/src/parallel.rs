@@ -35,7 +35,7 @@ use translation::Entry as Translation;
 mod raw_access;
 mod read_pointer;
 use super::*;
-use std::sync::{Arc, Weak};
+use alloc::sync::{Arc, Weak};
 
 #[derive(Default)]
 pub struct Registry {
@@ -103,7 +103,7 @@ pub(super) struct ConcurrentPage {
     private_source: bool,
     dirty: AtomicU64,
     version: AtomicU64,
-    executable: std::sync::atomic::AtomicBool,
+    executable: core::sync::atomic::AtomicBool,
     code_epoch: Arc<AtomicU64>,
 }
 impl ConcurrentPage {
@@ -119,7 +119,7 @@ impl ConcurrentPage {
             constant: None,
             dirty: AtomicU64::new(0),
             version: AtomicU64::new(0),
-            executable: std::sync::atomic::AtomicBool::new(false),
+            executable: core::sync::atomic::AtomicBool::new(false),
             code_epoch,
         }
     }
@@ -141,7 +141,7 @@ impl ConcurrentPage {
             private_source,
             dirty: AtomicU64::new(0),
             version: AtomicU64::new(0),
-            executable: std::sync::atomic::AtomicBool::new(false),
+            executable: core::sync::atomic::AtomicBool::new(false),
             code_epoch,
         }
     }
@@ -233,7 +233,7 @@ impl ConcurrentPage {
             private_source: false,
             dirty: AtomicU64::new(0),
             version: AtomicU64::new(0),
-            executable: std::sync::atomic::AtomicBool::new(false),
+            executable: core::sync::atomic::AtomicBool::new(false),
             code_epoch,
         }
     }
@@ -331,10 +331,10 @@ pub(super) struct Frame {
     code_revision: u64,
     data_revision: AtomicU64,
     backing_version: AtomicU64,
-    native_retryable: std::sync::atomic::AtomicBool,
-    native_one_shot: std::sync::atomic::AtomicBool,
-    native_live_private: std::sync::atomic::AtomicBool,
-    proc_anonymous: std::sync::atomic::AtomicBool,
+    native_retryable: core::sync::atomic::AtomicBool,
+    native_one_shot: core::sync::atomic::AtomicBool,
+    native_live_private: core::sync::atomic::AtomicBool,
+    proc_anonymous: core::sync::atomic::AtomicBool,
     hardware_shared_export: bool,
     hardware_track_writes: bool,
     hardware_writer_versions: bool,
@@ -366,10 +366,10 @@ impl Frame {
             code_revision: self.code_revision,
             data_revision: AtomicU64::new(self.data_revision.load(Ordering::Relaxed)),
             backing_version: AtomicU64::new(self.backing_version.load(Ordering::Relaxed)),
-            native_retryable: std::sync::atomic::AtomicBool::new(permissions.write),
-            native_one_shot: std::sync::atomic::AtomicBool::new(true),
-            native_live_private: std::sync::atomic::AtomicBool::new(false),
-            proc_anonymous: std::sync::atomic::AtomicBool::new(true),
+            native_retryable: core::sync::atomic::AtomicBool::new(permissions.write),
+            native_one_shot: core::sync::atomic::AtomicBool::new(true),
+            native_live_private: core::sync::atomic::AtomicBool::new(false),
+            proc_anonymous: core::sync::atomic::AtomicBool::new(true),
             hardware_shared_export: self.hardware_shared_export,
             hardware_track_writes: self.hardware_track_writes,
             hardware_writer_versions: self.hardware_writer_versions,
@@ -496,8 +496,8 @@ pub(super) struct Snapshot {
     hardware_chunks: BTreeMap<u64, u64>,
     hardware_changes: trames_execution::memory::revocation::HardwareHistory,
     hardware_writes: AtomicU64,
-    hardware_private_dirty: std::sync::atomic::AtomicBool,
-    anonymous_dirty: Arc<std::sync::atomic::AtomicBool>,
+    hardware_private_dirty: core::sync::atomic::AtomicBool,
+    anonymous_dirty: Arc<core::sync::atomic::AtomicBool>,
     mmu: mmu::Frozen,
     has_aliases: bool,
     dynamic_code: bool,
@@ -527,7 +527,7 @@ pub(super) struct Snapshot {
     fast_reads: bool,
     striped_tlb_epoch: AtomicU64,
     striped_anonymous_epoch: AtomicU64,
-    prepared_raw: std::sync::atomic::AtomicBool,
+    prepared_raw: core::sync::atomic::AtomicBool,
 }
 pub(super) struct SnapshotCache {
     pub(super) snapshot: Arc<Snapshot>,
@@ -565,16 +565,16 @@ enum PrivateMode {
 /// byte-ownership rules. This is metadata, never a borrowed guest byte pointer.
 #[derive(Clone, Copy, Debug)]
 pub struct InterpreterRead {
-    frame: std::ptr::NonNull<Frame>,
+    frame: core::ptr::NonNull<Frame>,
     mode: PrivateMode,
     raw: bool,
-    direct_read: Option<std::ptr::NonNull<ReadLease>>,
+    direct_read: Option<core::ptr::NonNull<ReadLease>>,
 }
 #[derive(Default)]
 struct ReadLease {
     // Worker-local, initialized only after the zero has materialized. None is a
     // permanent opaque/hardware decline, not an empty logical zero pointer.
-    reader: std::cell::OnceCell<Option<Arc<page::ReadDescriptor>>>,
+    reader: core::cell::OnceCell<Option<Arc<page::ReadDescriptor>>>,
 }
 impl ReadLease {
     fn pointer(&self, storage: &page::MutablePage) -> Option<*const u8> {
@@ -588,7 +588,7 @@ impl ReadLease {
 /// The readiness object is allocated only when a real retirement must wait.
 #[derive(Default)]
 pub(super) struct Users {
-    count: std::sync::atomic::AtomicUsize,
+    count: core::sync::atomic::AtomicUsize,
     idle: std::sync::OnceLock<Arc<trames_shared::Readiness>>,
 }
 /// Send, with worker-local translations and read leases; never Sync.
@@ -604,12 +604,12 @@ pub struct View {
     private_mode: PrivateMode,
     hardware_mode: bool,
     raw_enabled: bool,
-    raw_writes: std::cell::RefCell<BTreeMap<u64, crate::PageWriter>>,
-    read_leases: std::cell::RefCell<BTreeMap<(u64, usize), Box<ReadLease>>>,
+    raw_writes: core::cell::RefCell<BTreeMap<u64, crate::PageWriter>>,
+    read_leases: core::cell::RefCell<BTreeMap<(u64, usize), Box<ReadLease>>>,
     interpreter_scope: Option<crate::InterpreterScope>,
     // Cold borrowed metadata survives row collisions until the mutable scope
     // boundary. Hot rows own their exact anonymous Frames, not the whole mm.
-    scoped_frames: std::cell::RefCell<std::collections::HashMap<usize, Arc<Frame>>>,
+    scoped_frames: core::cell::RefCell<std::collections::HashMap<usize, Arc<Frame>>>,
 }
 /// Clone a worker-local view over the same frozen address space, with its own
 /// translation cells. This is a shared-VM view, not a process fork.
@@ -662,7 +662,7 @@ impl View {
             cached_tlb_epoch,
             mapping_actor,
             mmu_cache: mmu::Cache::default(),
-            hardware_chunks: std::array::from_fn(|_| Cell::new((u64::MAX, 0))),
+            hardware_chunks: core::array::from_fn(|_| Cell::new((u64::MAX, 0))),
             private_mode: PrivateMode::Guarded,
             hardware_mode: false,
             raw_enabled: false,
@@ -842,7 +842,7 @@ impl Registry {
 impl Memory {
     /// Cold filesystem-layout ownership only. This walks mapped provider
     /// metadata, never guest bytes or an ordinary CPU/data path.
-    pub fn uses_backing_domains(&self, domains: &std::collections::BTreeSet<u64>) -> bool {
+    pub fn uses_backing_domains(&self, domains: &alloc::collections::BTreeSet<u64>) -> bool {
         if domains.is_empty() {
             return false;
         }

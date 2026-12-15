@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Statically selected Linux vDSO, independent of the execution backend.
 //! Guest RX code uses ordinary memory; ARM also has adjacent R calibration data.
-use std::marker::PhantomData;
+use core::marker::PhantomData;
 use trames_execution::{Aarch64Abi, GuestAbi, X86_64Abi};
 use trames_memory::{Memory, MemoryError, Permissions, PAGE_SIZE};
 #[path = "vdso/code.rs"]
@@ -279,7 +279,7 @@ pub fn initialize(memory: &mut Memory, base: u64, time: TimeBase) -> Result<(), 
     if time.frequency > u64::MAX / 1_000_000_000 || time.nanos >= 1_000_000_000 {
         return Err(MemoryError::InvalidRange);
     }
-    bind(memory, base, std::sync::Arc::new(move || time)).map(|_| ())
+    bind(memory, base, alloc::sync::Arc::new(move || time)).map(|_| ())
 }
 
 #[cfg(test)]
@@ -288,7 +288,7 @@ mod tests {
     use trames_memory::Access;
     #[test]
     fn partial_install_keeps_its_original_address_owner_and_written_prefix() {
-        use std::sync::Arc;
+        use alloc::sync::Arc;
         use trames_memory::{
             CgroupMemoryKind, CgroupMemoryTarget, CgroupPageCharge, CgroupReclaim, MemoryCgroup,
             PageWait,
@@ -453,7 +453,7 @@ mod amd64_tests {
         let clock = bind(
             &mut memory,
             base,
-            std::sync::Arc::new(|| TimeBase {
+            alloc::sync::Arc::new(|| TimeBase {
                 getcpu_lsl: true,
                 frequency: 3_600_000_000,
                 ..TimeBase::default()

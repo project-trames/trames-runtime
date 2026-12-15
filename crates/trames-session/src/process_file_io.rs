@@ -481,7 +481,7 @@ mod tests {
 
     #[test]
     fn host_export_uses_original_backing_on_four_and_twelve_cpu_sources() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use core::sync::atomic::{AtomicBool, Ordering};
         struct Export {
             file: trames_vfs::HostExport,
             done: Arc<AtomicBool>,
@@ -553,7 +553,7 @@ mod tests {
             }
 
             fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> std::io::Result<()> {
-                wait.until(std::time::Instant::now() + Duration::from_millis(1));
+                wait.until(trames_shared::time::Instant::now() + Duration::from_millis(1));
                 Ok(())
             }
             fn write(&mut self, _: OutputFd, bytes: &[u8]) -> std::io::Result<usize> {

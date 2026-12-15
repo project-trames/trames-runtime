@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original protocol resources run on existing executors, independently of guest waits.
+use crate::time::Instant;
 use crate::{HostEvents, HostFd, HostSubscription, IoSignal, IoSubscription, IoWake, Readiness};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io,
-    sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
-        Arc, Mutex, Weak,
-    },
-    time::Instant,
-};
+use alloc::{collections::BTreeMap, collections::BTreeSet, sync::Arc, sync::Weak};
+use core::{sync::atomic::AtomicBool, sync::atomic::Ordering::Relaxed};
+use std::{io, sync::Mutex};
 pub type ProtocolInterests = (Vec<(usize, HostFd)>, Option<Instant>);
 
 /// Owns transport state only. Never add task, CPU, memory or syscall authority.
@@ -145,7 +140,7 @@ impl HostProtocols {
             }
             external |= !e.sources.is_empty();
             deadline = match (deadline, e.deadline) {
-                (Some(a), Some(b)) => Some(std::cmp::min(a, b)),
+                (Some(a), Some(b)) => Some(core::cmp::min(a, b)),
                 (a, b) => a.or(b),
             };
         }
@@ -165,11 +160,8 @@ impl HostProtocols {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        io::{Read, Write},
-        sync::atomic::AtomicUsize,
-        time::Duration,
-    };
+    use core::{sync::atomic::AtomicUsize, time::Duration};
+    use std::{io::Read, io::Write};
     use trames_platform::{fd::AsFd, unix_net::UnixStream};
     #[derive(Default)]
     struct Wake {

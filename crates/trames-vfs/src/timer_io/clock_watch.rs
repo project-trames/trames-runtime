@@ -14,7 +14,7 @@ pub(super) struct ClockWatch {
 #[cfg(target_vendor = "apple")]
 unsafe extern "C" {
     fn notify_register_file_descriptor(
-        name: *const std::ffi::c_char,
+        name: *const core::ffi::c_char,
         fd: *mut i32,
         flags: i32,
         token: *mut i32,
@@ -49,7 +49,7 @@ impl ClockWatch {
                 raw,
                 libc::TFD_TIMER_ABSTIME | libc::TFD_TIMER_CANCEL_ON_SET,
                 &timer,
-                std::ptr::null_mut(),
+                core::ptr::null_mut(),
             ) < 0
             {
                 return Err(Errno(5));
@@ -71,7 +71,7 @@ impl ClockWatch {
         Err(Errno(95))
     }
     #[cfg(target_vendor = "apple")]
-    fn register(name: &std::ffi::CStr) -> Result<Self> {
+    fn register(name: &core::ffi::CStr) -> Result<Self> {
         let mut raw = -1;
         let mut token = 0;
         // notify_cancel owns/closes the returned original. Retain a distinct
@@ -168,13 +168,13 @@ mod tests {
     #[test]
     fn native_clock_event_uses_an_existing_wait_fd_without_setting_system_time() {
         unsafe extern "C" {
-            fn notify_post(name: *const std::ffi::c_char) -> u32;
+            fn notify_post(name: *const core::ffi::c_char) -> u32;
         }
-        let name = std::ffi::CString::new(format!(
+        let name = alloc::ffi::CString::new(format!(
             "org.trames.test.clock.{}.{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            trames_shared::time::SystemTime::now()
+                .duration_since(trames_shared::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ))
@@ -185,8 +185,8 @@ mod tests {
             assert!(!watch.changed());
             let timer = crate::TimerFd::new(clock);
             timer.update(Some((
-                std::time::Duration::ZERO,
-                Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+                core::time::Duration::ZERO,
+                Some(trames_shared::time::Instant::now() + core::time::Duration::from_secs(60)),
             )));
             timer
                 .state
@@ -194,12 +194,12 @@ mod tests {
                 .unwrap()
                 .timer
                 .replace(
-                    std::time::Duration::ZERO,
+                    core::time::Duration::ZERO,
                     Some(
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
+                        trames_shared::time::SystemTime::now()
+                            .duration_since(trames_shared::time::UNIX_EPOCH)
                             .unwrap()
-                            + std::time::Duration::from_secs(60),
+                            + core::time::Duration::from_secs(60),
                     ),
                 )
                 .unwrap();
@@ -214,7 +214,7 @@ mod tests {
             assert_eq!(timer.poll(1).0, 1);
             assert_eq!(timer.read(8), Err(Errno(125)));
             assert_eq!(timer.read(8), Err(Errno(11)));
-            timer.update(Some((std::time::Duration::ZERO, None)));
+            timer.update(Some((core::time::Duration::ZERO, None)));
             assert!(timer.native_fds().is_empty());
         }
     }
@@ -225,7 +225,8 @@ mod windows_tests {
     use super::*;
     #[test]
     fn realtime_cancel_on_set_arms_and_disarms_on_existing_native_waits() {
-        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+        use core::time::Duration;
+        use trames_shared::{time::Instant, time::SystemTime, time::UNIX_EPOCH};
         for clock in [0, 8] {
             let timer = crate::TimerFd::new(clock);
             let target =

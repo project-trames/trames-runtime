@@ -3,11 +3,11 @@
 use super::*;
 
 #[derive(Default)]
-pub(super) struct Validity(std::sync::atomic::AtomicU64);
+pub(super) struct Validity(core::sync::atomic::AtomicU64);
 fn now() -> u64 {
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static START: OnceLock<trames_shared::time::Instant> = OnceLock::new();
     START
-        .get_or_init(std::time::Instant::now)
+        .get_or_init(trames_shared::time::Instant::now)
         .elapsed()
         .as_nanos()
         .min(u64::MAX as u128) as u64
@@ -213,7 +213,8 @@ impl Metadata {
         v: &mut Vfs,
         result: Option<Result<Vec<u8>>>,
     ) -> Result<Option<FileValue>> {
-        let ResultKind::Permission(mut p) = std::mem::replace(&mut self.kind, ResultKind::Readlink)
+        let ResultKind::Permission(mut p) =
+            core::mem::replace(&mut self.kind, ResultKind::Readlink)
         else {
             unreachable!()
         };

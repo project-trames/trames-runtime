@@ -15,9 +15,9 @@ pub(super) struct Endpoint {
     #[cfg(target_vendor = "apple")]
     pub(super) urgent_cursor: std::sync::OnceLock<Mutex<urgent::Cursor>>,
     #[cfg(windows)]
-    pub(super) oob_inline: std::sync::atomic::AtomicBool,
+    pub(super) oob_inline: core::sync::atomic::AtomicBool,
     #[cfg(windows)]
-    pub(super) udp_ecn: [std::sync::atomic::AtomicU8; 2],
+    pub(super) udp_ecn: [core::sync::atomic::AtomicU8; 2],
     pub(super) socket: NativeSocket,
     pub(super) state: state::State,
     pub(super) completion: Mutex<()>,
@@ -35,7 +35,7 @@ impl Endpoint {
     }
     pub(super) fn oob_inline(&self) -> Result<bool> {
         #[cfg(windows)]
-        return Ok(self.oob_inline.load(std::sync::atomic::Ordering::Relaxed));
+        return Ok(self.oob_inline.load(core::sync::atomic::Ordering::Relaxed));
         #[cfg(unix)]
         self.control()?.out_of_band_inline().map_err(from_io)
     }
@@ -183,7 +183,7 @@ impl Endpoint {
         }
     }
 }
-impl std::ops::Deref for Endpoint {
+impl core::ops::Deref for Endpoint {
     type Target = NativeSocket;
     fn deref(&self) -> &Self::Target {
         &self.socket

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Retained sleeps whose clocks can advance independently of host Instant.
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use alloc::sync::Arc;
+use core::time::Duration;
+use std::sync::Mutex;
 use trames_kernel::sync::binding::Binding;
 use trames_kernel::{signal::IoTask, timers::CpuSleep};
+use trames_shared::time::Instant;
 use trames_vfs::{BootTimer, Errno, IoSignal};
 
 enum Source {

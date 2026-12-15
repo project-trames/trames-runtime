@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The interpreter's checked memory contract. Both views use the same CPU engine.
 use crate::{Access, Memory, MemoryError, PAGE_SIZE};
-use std::sync::atomic::Ordering;
+use core::sync::atomic::Ordering;
 
 /// Cold write capability, retained only while the owning Memory/View is pinned.
 /// CPU caches call begin/end exactly once per installed writable row. Ordinary
 /// stores perform neither an RMW nor a fence for this observation protocol.
 #[derive(Clone, Copy, Debug)]
 pub struct PageWriter {
-    pub active: *const std::sync::atomic::AtomicU32,
-    pub version: *const std::sync::atomic::AtomicU64,
+    pub active: *const core::sync::atomic::AtomicU32,
+    pub version: *const core::sync::atomic::AtomicU64,
 }
 // SAFETY: this is inert atomic metadata, not a byte reference or an RAII owner.
 // Access requires the unsafe begin/end lifetime contract. A View may move its
@@ -18,8 +18,8 @@ unsafe impl Send for PageWriter {}
 unsafe impl Sync for PageWriter {}
 impl PageWriter {
     pub const NONE: Self = Self {
-        active: std::ptr::null(),
-        version: std::ptr::null(),
+        active: core::ptr::null(),
+        version: core::ptr::null(),
     };
     /// # Safety
     /// Both metadata words belong to the live page owner until matching end().
@@ -62,7 +62,7 @@ pub struct InterpreterPage {
 pub struct InterpreterScope(u64);
 impl InterpreterScope {
     pub(crate) fn new() -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
         Self(
             NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
@@ -77,7 +77,7 @@ pub enum CpuSlice<'a, M> {
     Direct(&'a mut M),
     Shared(crate::SharedMemoryWrite<'a, M>),
 }
-impl<M> std::ops::Deref for CpuSlice<'_, M> {
+impl<M> core::ops::Deref for CpuSlice<'_, M> {
     type Target = M;
     fn deref(&self) -> &M {
         match self {
@@ -86,7 +86,7 @@ impl<M> std::ops::Deref for CpuSlice<'_, M> {
         }
     }
 }
-impl<M> std::ops::DerefMut for CpuSlice<'_, M> {
+impl<M> core::ops::DerefMut for CpuSlice<'_, M> {
     fn deref_mut(&mut self) -> &mut M {
         match self {
             Self::Direct(m) => m,
@@ -99,7 +99,7 @@ impl<M> std::ops::DerefMut for CpuSlice<'_, M> {
 /// Counter 0 uses acquire ordering (parallel code publication); counters 1/2
 /// retain relaxed backing/external notifications. Mapping custody and immutable
 /// address-space identity stay with the borrowed Memory/View, not these counters.
-pub struct InstructionEpochs<'a>(pub [Option<&'a std::sync::atomic::AtomicU64>; 3]);
+pub struct InstructionEpochs<'a>(pub [Option<&'a core::sync::atomic::AtomicU64>; 3]);
 
 #[cfg(feature = "native-code")]
 fn atomic_transport<M: CpuMemory + ?Sized, T>(
@@ -205,7 +205,7 @@ pub trait CpuMemory {
     fn refresh_interpreter_mappings(
         &mut self,
         _previous: u64,
-        _invalidate: impl FnOnce(Option<&[std::ops::Range<u64>]>),
+        _invalidate: impl FnOnce(Option<&[core::ops::Range<u64>]>),
     ) -> u64 {
         0
     }
@@ -831,7 +831,7 @@ impl Memory {
                 && (!page.permissions.write
                     || page.permissions.execute
                     || !page.charge.write_ready()
-                    || std::sync::Arc::strong_count(&page.bytes) != 1))
+                    || alloc::sync::Arc::strong_count(&page.bytes) != 1))
             || (!write && !page.permissions.read)
         {
             return None;
@@ -862,9 +862,13 @@ impl Memory {
             read: if readable {
                 pointer.cast_const()
             } else {
-                std::ptr::null()
+                core::ptr::null()
             },
-            write: if write { pointer } else { std::ptr::null_mut() },
+            write: if write {
+                pointer
+            } else {
+                core::ptr::null_mut()
+            },
             stable: false,
             writer: PageWriter::NONE,
         })
@@ -889,11 +893,11 @@ impl Memory {
             || page.backing.is_some()
             || (page.permissions.execute && (write || exclusive))
             || !page.charge.write_ready()
-            || std::sync::Arc::strong_count(&page.bytes) != 1
+            || alloc::sync::Arc::strong_count(&page.bytes) != 1
             || page
                 .bytes
                 .shared()
-                .is_some_and(|bytes| !exclusive || std::sync::Arc::strong_count(bytes) != 1)
+                .is_some_and(|bytes| !exclusive || alloc::sync::Arc::strong_count(bytes) != 1)
             || exclusive && !(page.permissions.read && page.permissions.write)
         {
             return None;
@@ -946,7 +950,7 @@ impl Memory {
             .backing
             .as_ref()
             .is_none_or(|b| !b.shared && (b.private_copy || page.permissions.write))
-            && (page.bytes.shared().is_none() || std::sync::Arc::strong_count(&page.bytes) > 1)
+            && (page.bytes.shared().is_none() || alloc::sync::Arc::strong_count(&page.bytes) > 1)
         {
             // Give serial LL/SC the same 16-byte reservation domain as workers.
             // A global memory revision makes a compiler's unrelated stack spill
@@ -958,11 +962,11 @@ impl Memory {
             // Private file reads may borrow the page cache; an exclusive store
             // must instead reserve private COW bytes, never the file's bytes.
             page.detach_private()?;
-            let old = std::mem::replace(
+            let old = core::mem::replace(
                 &mut page.bytes,
-                std::sync::Arc::new(crate::mmu::PageBytes::Zero),
+                alloc::sync::Arc::new(crate::mmu::PageBytes::Zero),
             );
-            let mut owned = std::sync::Arc::try_unwrap(old).unwrap_or_else(|old| {
+            let mut owned = alloc::sync::Arc::try_unwrap(old).unwrap_or_else(|old| {
                 if page.charge.resident() {
                     (*old).clone()
                 } else {
@@ -971,13 +975,13 @@ impl Memory {
             });
             if owned.is_zero() {
                 if let Some(bytes) = self.mmu.page(base) {
-                    owned = std::sync::Arc::try_unwrap(bytes)
+                    owned = alloc::sync::Arc::try_unwrap(bytes)
                         .unwrap_or_else(|_| unreachable!("fresh MMU page"));
                 }
             }
-            let storage = std::sync::Arc::new(crate::SharedPage::from_owned(owned, None));
+            let storage = alloc::sync::Arc::new(crate::SharedPage::from_owned(owned, None));
             self.frames[frame].as_mut().unwrap().bytes =
-                std::sync::Arc::new(crate::mmu::PageBytes::Concurrent(storage));
+                alloc::sync::Arc::new(crate::mmu::PageBytes::Concurrent(storage));
             if self.parallel_cache.is_some() {
                 self.parallel_mappings.insert(base);
             }
@@ -1421,17 +1425,17 @@ impl CpuMemory for Memory {
         if page.bytes.shared().is_none() {
             // Promote one uniquely owned allocation, preserving its bytes and
             // charge. Fork-shared serial allocations decline until normal COW.
-            if std::sync::Arc::strong_count(&page.bytes) != 1 {
+            if alloc::sync::Arc::strong_count(&page.bytes) != 1 {
                 return None;
             }
             let page = self.translated_page_mut(entry);
-            let old = std::mem::replace(
+            let old = core::mem::replace(
                 &mut page.bytes,
-                std::sync::Arc::new(crate::mmu::PageBytes::Zero),
+                alloc::sync::Arc::new(crate::mmu::PageBytes::Zero),
             );
-            let owned = std::sync::Arc::try_unwrap(old).ok()?;
-            page.bytes = std::sync::Arc::new(crate::mmu::PageBytes::Concurrent(
-                std::sync::Arc::new(crate::SharedPage::from_owned(owned, None)),
+            let owned = alloc::sync::Arc::try_unwrap(old).ok()?;
+            page.bytes = alloc::sync::Arc::new(crate::mmu::PageBytes::Concurrent(
+                alloc::sync::Arc::new(crate::SharedPage::from_owned(owned, None)),
             ));
         }
         self.translated_page(entry).bytes.shared()?.data_token()
@@ -1537,7 +1541,7 @@ impl CpuMemory for Memory {
         .map(|(written, _)| written)
     }
     fn fence(&self, order: Ordering) {
-        std::sync::atomic::fence(order);
+        core::sync::atomic::fence(order);
     }
 }
 
@@ -1573,7 +1577,7 @@ pub(crate) fn instruction_bytes(words: &mut [u32]) -> &mut [u8] {
     // SAFETY: u32 accepts every bit pattern; the exclusive output slice supplies
     // the complete allocation and no reference to its words is used concurrently.
     unsafe {
-        std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), std::mem::size_of_val(words))
+        core::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), core::mem::size_of_val(words))
     }
 }
 
@@ -1581,7 +1585,7 @@ pub(crate) fn instruction_bytes(words: &mut [u32]) -> &mut [u8] {
 mod tests {
     use super::*;
     use crate::{PageBacking, Permissions, PAGE_SIZE};
-    use std::sync::{Arc, Weak};
+    use alloc::sync::{Arc, Weak};
     #[test]
     fn known_instruction_comparison_preserves_cross_page_execute_faults_and_first_mismatch() {
         let mut memory = Memory::default();
@@ -1649,7 +1653,7 @@ mod tests {
             memory.fetch_instruction_words(0x1004, &mut words).unwrap(),
             16
         );
-        assert_eq!(words, std::array::from_fn(|i| i as u32 + 1));
+        assert_eq!(words, core::array::from_fn(|i| i as u32 + 1));
         assert_eq!(
             memory.fetch_instruction_words(0x1ffc, &mut words).unwrap(),
             1
@@ -1664,7 +1668,7 @@ mod tests {
             view.fetch_instruction_words(0x1004, &mut words).unwrap(),
             16
         );
-        assert_eq!(words, std::array::from_fn(|i| i as u32 + 1));
+        assert_eq!(words, core::array::from_fn(|i| i as u32 + 1));
         assert_eq!(view.fetch_instruction_words(0x1ffc, &mut words).unwrap(), 1);
         assert!(matches!(
             view.fetch_instruction_words(0x2000, &mut words),
@@ -1691,7 +1695,7 @@ mod tests {
     }
     #[test]
     fn instruction_prefixes_do_not_expand_live_backing_callbacks() {
-        use std::sync::atomic::AtomicUsize;
+        use core::sync::atomic::AtomicUsize;
         struct Source(AtomicUsize);
         impl PageBacking for Source {
             fn parallel_key(&self) -> Option<(u64, u64)> {
@@ -1745,7 +1749,7 @@ mod tests {
             view.fetch_instruction_words(0x1004, &mut words).unwrap(),
             16
         );
-        assert_eq!(words, std::array::from_fn(|i| i as u32 + 1));
+        assert_eq!(words, core::array::from_fn(|i| i as u32 + 1));
         assert_eq!(
             source.0.load(Ordering::Relaxed),
             0,
@@ -2064,7 +2068,7 @@ mod direct_page_tests {
             assert_eq!(p.read, p.write);
             // SAFETY: exclusive serial loan, checked writable resident page.
             unsafe {
-                std::ptr::copy_nonoverlapping(99u64.to_le_bytes().as_ptr(), p.write as *mut u8, 8);
+                core::ptr::copy_nonoverlapping(99u64.to_le_bytes().as_ptr(), p.write as *mut u8, 8);
             }
         }
         assert!(m.revision > before);
@@ -2130,7 +2134,7 @@ mod direct_page_tests {
                 let mut bytes = [0u8; 8];
                 // SAFETY: stable native loans explicitly permit checked scalar stores.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(p.read as *const u8, bytes.as_mut_ptr(), 8);
+                    core::ptr::copy_nonoverlapping(p.read as *const u8, bytes.as_mut_ptr(), 8);
                 }
                 assert_eq!(bytes, 77u64.to_le_bytes());
             }

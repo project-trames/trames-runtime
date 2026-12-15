@@ -12,11 +12,8 @@ use crate::{
     netlink::{attr, message, Namespace},
     NetError,
 };
-use std::{
-    cmp::Ordering,
-    collections::BTreeMap,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
-};
+use alloc::collections::BTreeMap;
+use core::{cmp::Ordering, sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed};
 // Counters are independent accounting metadata, not packet publication.
 #[derive(Default)]
 struct Counter(AtomicU64);
@@ -36,7 +33,7 @@ impl Clone for Counter {
         Self::new(self.get())
     }
 }
-type Result<T> = std::result::Result<T, NetError>;
+type Result<T> = core::result::Result<T, NetError>;
 #[path = "nft_conntrack.rs"]
 mod ctnetlink;
 const SUBSYSTEM: u16 = 10 << 8;
@@ -146,12 +143,12 @@ impl Default for Ruleset {
 #[derive(Default)]
 pub(crate) struct Firewall {
     rules: std::sync::RwLock<Ruleset>,
-    active: std::sync::atomic::AtomicBool,
+    active: core::sync::atomic::AtomicBool,
 }
 impl From<Ruleset> for Firewall {
     fn from(rules: Ruleset) -> Self {
         Self {
-            active: std::sync::atomic::AtomicBool::new(rules.has_rules()),
+            active: core::sync::atomic::AtomicBool::new(rules.has_rules()),
             rules: std::sync::RwLock::new(rules),
         }
     }
@@ -168,7 +165,7 @@ impl Firewall {
         }
     }
     pub fn has_rules(&self) -> bool {
-        self.active.load(std::sync::atomic::Ordering::Relaxed)
+        self.active.load(core::sync::atomic::Ordering::Relaxed)
     }
     pub fn read(&self) -> std::sync::LockResult<std::sync::RwLockReadGuard<'_, Ruleset>> {
         self.rules.read()
@@ -305,7 +302,7 @@ enum Expr {
     },
     FixedNat {
         kind: FixedNatKind,
-        addresses: Option<(std::net::IpAddr, std::net::IpAddr)>,
+        addresses: Option<(core::net::IpAddr, core::net::IpAddr)>,
         ports: Option<(u16, u16)>,
     },
     Zone(u16),
@@ -499,11 +496,11 @@ fn xt_target_expression(rule_family: u8, kind: &str, revision: u32, b: &[u8]) ->
         let addresses = if flags & 1 == 0 {
             None
         } else {
-            let address = |at: usize| -> std::net::IpAddr {
+            let address = |at: usize| -> core::net::IpAddr {
                 if rule_family == 2 {
-                    std::net::Ipv4Addr::from(<[u8; 4]>::try_from(&b[at..at + 4]).unwrap()).into()
+                    core::net::Ipv4Addr::from(<[u8; 4]>::try_from(&b[at..at + 4]).unwrap()).into()
                 } else {
-                    std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&b[at..at + 16]).unwrap()).into()
+                    core::net::Ipv6Addr::from(<[u8; 16]>::try_from(&b[at..at + 16]).unwrap()).into()
                 }
             };
             let (start, end) = if legacy { (8, 12) } else { (4, 20) };
@@ -1082,7 +1079,7 @@ impl Ruleset {
                 nat: bool,
                 hook: u32,
                 priority: i32,
-                seen: &mut std::collections::BTreeSet<String>,
+                seen: &mut alloc::collections::BTreeSet<String>,
             ) -> Result<()> {
                 if !seen.insert(n.to_owned()) {
                     return Ok(());
@@ -1145,7 +1142,7 @@ impl Ruleset {
                         c.chain_type == "nat",
                         hook,
                         priority,
-                        &mut std::collections::BTreeSet::new(),
+                        &mut alloc::collections::BTreeSet::new(),
                     )?;
                 }
             }
@@ -1675,7 +1672,7 @@ impl Ruleset {
                         return Err(NetError(95));
                     }
                     handle = old;
-                    let previous = std::mem::replace(
+                    let previous = core::mem::replace(
                         &mut c.rules[i],
                         Rule {
                             handle: old,
@@ -1758,7 +1755,7 @@ impl Ruleset {
                         let deleted = c.rules.remove(at);
                         t.release_bindings([deleted]);
                     } else {
-                        let deleted = std::mem::take(&mut c.rules);
+                        let deleted = core::mem::take(&mut c.rules);
                         t.release_bindings(deleted);
                     }
                 } else if handle.is_none() && get(&a, 9).is_none() {
@@ -1898,7 +1895,7 @@ fn request_rules(
     let mut datagram = vec![];
     for message in out {
         if datagram.len() + message.len() > 32768 && !datagram.is_empty() {
-            packed.push(std::mem::take(&mut datagram));
+            packed.push(core::mem::take(&mut datagram));
         }
         datagram.extend(message);
     }
@@ -1918,7 +1915,7 @@ fn request_rules(
         // later calls evaluate the actual current rules, never a cached allow.
         shared.active.store(
             publication.as_ref().unwrap().has_rules(),
-            std::sync::atomic::Ordering::Relaxed,
+            core::sync::atomic::Ordering::Relaxed,
         );
     }
     Ok(out)
@@ -1944,7 +1941,7 @@ impl Context<'_> {
             10
         }
     }
-    fn address(&self, source: bool) -> std::net::IpAddr {
+    fn address(&self, source: bool) -> core::net::IpAddr {
         if source {
             self.tuple.source.ip()
         } else {
@@ -1955,11 +1952,9 @@ impl Context<'_> {
         self.graph
             .address_type(self.namespace, self.address(source), device)
     }
-    fn nat_address(&self, low: std::net::IpAddr, high: std::net::IpAddr) -> std::net::IpAddr {
-        use std::{
-            hash::{DefaultHasher, Hash, Hasher},
-            net::{IpAddr, Ipv4Addr, Ipv6Addr},
-        };
+    fn nat_address(&self, low: core::net::IpAddr, high: core::net::IpAddr) -> core::net::IpAddr {
+        use core::{hash::Hash, hash::Hasher, net::IpAddr, net::Ipv4Addr, net::Ipv6Addr};
+        use std::hash::DefaultHasher;
         if low == high {
             return low;
         }
@@ -1983,7 +1978,7 @@ impl Context<'_> {
             _ => unreachable!("NAT range endpoints share the rule family"),
         }
     }
-    fn masquerade(&self) -> Option<std::net::IpAddr> {
+    fn masquerade(&self) -> Option<core::net::IpAddr> {
         self.graph
             .interface_address(self.namespace, self.output, self.family() == 2)
     }
@@ -2122,7 +2117,7 @@ struct Effects {
 }
 struct NatAction {
     source: bool,
-    address: Option<std::net::IpAddr>,
+    address: Option<core::net::IpAddr>,
     ports: Option<(u16, u16)>,
 }
 /// Mutable state of one packet while it traverses this namespace. Nothing here is cached on the flow.
@@ -2131,13 +2126,13 @@ pub(crate) struct RoutedPacket<'a> {
     pub mark: u32,
     pub route_mark: u32,
 }
-impl std::ops::Deref for RoutedPacket<'_> {
+impl core::ops::Deref for RoutedPacket<'_> {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         self.bytes
     }
 }
-impl std::ops::DerefMut for RoutedPacket<'_> {
+impl core::ops::DerefMut for RoutedPacket<'_> {
     fn deref_mut(&mut self) -> &mut [u8] {
         self.bytes
     }
@@ -2476,9 +2471,9 @@ impl Rule {
                     let address = match kind {
                         FixedNatKind::Masquerade => ctx.masquerade(),
                         FixedNatKind::Redirect if ctx.hook == 3 => Some(if ctx.family() == 2 {
-                            std::net::Ipv4Addr::LOCALHOST.into()
+                            core::net::Ipv4Addr::LOCALHOST.into()
                         } else {
-                            std::net::Ipv6Addr::LOCALHOST.into()
+                            core::net::Ipv6Addr::LOCALHOST.into()
                         }),
                         FixedNatKind::Redirect => {
                             ctx.graph
@@ -2623,12 +2618,12 @@ impl Rule {
                     if *family != u32::from(ctx.family()) {
                         return None;
                     }
-                    let ip = |r: usize| -> std::net::IpAddr {
+                    let ip = |r: usize| -> core::net::IpAddr {
                         if *family == 2 {
-                            std::net::Ipv4Addr::from(<[u8; 4]>::try_from(&regs[r..r + 4]).unwrap())
+                            core::net::Ipv4Addr::from(<[u8; 4]>::try_from(&regs[r..r + 4]).unwrap())
                                 .into()
                         } else {
-                            std::net::Ipv6Addr::from(
+                            core::net::Ipv6Addr::from(
                                 <[u8; 16]>::try_from(&regs[r..r + 16]).unwrap(),
                             )
                             .into()

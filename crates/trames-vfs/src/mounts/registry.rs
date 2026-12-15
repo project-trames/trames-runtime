@@ -5,7 +5,7 @@
 use super::*;
 
 struct Source {
-    entries: SharedCell<Arc<Vec<std::sync::Weak<Mount>>>>,
+    entries: SharedCell<Arc<Vec<alloc::sync::Weak<Mount>>>>,
     publishing: SharedCell<Publications>,
     revision: AtomicU64,
 }
@@ -18,7 +18,7 @@ impl Default for Source {
         }
     }
 }
-pub(super) type Publications = BTreeMap<(u64, usize), (std::sync::Weak<admin::Admin>, usize)>;
+pub(super) type Publications = BTreeMap<(u64, usize), (alloc::sync::Weak<admin::Admin>, usize)>;
 pub(super) struct Publication {
     source: Arc<Source>,
     owner: usize,
@@ -43,7 +43,7 @@ impl Drop for Publication {
 pub(crate) struct Registry {
     source: Arc<Source>,
     observed: Cell<u64>,
-    cache: RefCell<Option<Arc<Vec<std::sync::Weak<Mount>>>>>,
+    cache: RefCell<Option<Arc<Vec<alloc::sync::Weak<Mount>>>>>,
 }
 #[derive(Clone)]
 pub(super) struct Snapshot(Arc<Source>);
@@ -55,7 +55,7 @@ impl Snapshot {
         let entries = self.0.entries.borrow().clone();
         entries
             .iter()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(alloc::sync::Weak::upgrade)
             .collect()
     }
 }
@@ -97,7 +97,7 @@ impl Registry {
     pub(super) fn snapshot(&self) -> Snapshot {
         Snapshot(self.source.clone())
     }
-    pub(crate) fn borrow(&self) -> std::cell::Ref<'_, Vec<std::sync::Weak<Mount>>> {
+    pub(crate) fn borrow(&self) -> core::cell::Ref<'_, Vec<alloc::sync::Weak<Mount>>> {
         // Acquire pairs only with an actual index edit. Ordinary guest memory
         // and the parent topology do not use this cache's publication protocol.
         let revision = self.source.revision.load(Ordering::Acquire);
@@ -107,7 +107,7 @@ impl Registry {
             self.observed
                 .set(self.source.revision.load(Ordering::Relaxed));
         }
-        std::cell::Ref::map(self.cache.borrow(), |cache| cache.as_deref().unwrap())
+        core::cell::Ref::map(self.cache.borrow(), |cache| cache.as_deref().unwrap())
     }
     pub(crate) fn borrow_mut(&self) -> Write<'_> {
         // Drop this writer's observation before COW. Without other readers a
@@ -121,16 +121,16 @@ impl Registry {
     }
 }
 pub(crate) struct Write<'a> {
-    entries: std::sync::RwLockWriteGuard<'a, Arc<Vec<std::sync::Weak<Mount>>>>,
+    entries: std::sync::RwLockWriteGuard<'a, Arc<Vec<alloc::sync::Weak<Mount>>>>,
     revision: &'a AtomicU64,
 }
-impl std::ops::Deref for Write<'_> {
-    type Target = Vec<std::sync::Weak<Mount>>;
+impl core::ops::Deref for Write<'_> {
+    type Target = Vec<alloc::sync::Weak<Mount>>;
     fn deref(&self) -> &Self::Target {
         &self.entries
     }
 }
-impl std::ops::DerefMut for Write<'_> {
+impl core::ops::DerefMut for Write<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         Arc::make_mut(&mut self.entries)
     }

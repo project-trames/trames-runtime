@@ -2,10 +2,8 @@
 //! Read-only live execution time. One original actor owns begin/finish; cold
 //! projections may only raise a completed total. A single relaxed word avoids
 //! publishing a separately sampled start and accumulated-time pair.
-use std::{
-    sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, Instant},
-};
+use core::{sync::atomic::AtomicU64, sync::atomic::Ordering, time::Duration};
+use trames_shared::time::Instant;
 const MAX: i128 = (1i128 << 61) - 1;
 pub(super) struct Time {
     origin: Instant,

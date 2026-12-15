@@ -617,7 +617,7 @@ fn amd64_system_statistics_route_uses_live_provider_and_native_pointer_checks() 
     impl crate::SystemStatistics for Statistics {
         fn observe(&self) -> Option<crate::SystemInfo> {
             Some(crate::SystemInfo {
-                uptime: std::time::Duration::from_secs(12),
+                uptime: core::time::Duration::from_secs(12),
                 total: 1 << 29,
                 free: 1 << 28,
                 tasks: 9,
@@ -626,7 +626,7 @@ fn amd64_system_statistics_route_uses_live_provider_and_native_pointer_checks() 
         }
     }
     let source =
-        crate::DirectSyscalls::default().with_statistics(Some(std::sync::Arc::new(Statistics)));
+        crate::DirectSyscalls::default().with_statistics(Some(alloc::sync::Arc::new(Statistics)));
     let mut memory = memory();
     memory.write(0x11f8, &[0xa5; 128]).unwrap();
     let raw = entry(99, [0x1200, 0, 0, 0, 0, 0]);

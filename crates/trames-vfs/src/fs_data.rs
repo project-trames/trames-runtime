@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared filesystem and overlay resources, independent of namespace topology.
 use super::*;
-use std::ops::{Deref, DerefMut};
+use core::ops::{Deref, DerefMut};
 use std::sync::{RwLockReadGuard, RwLockWriteGuard};
 
 #[derive(Clone)]
@@ -15,7 +15,7 @@ pub(super) struct FsResources {
     pseudo_super: Option<Arc<PseudoSuper>>,
     pub fuse: Option<Arc<fuse::Mounted>>,
     pub shared: Arc<SharedCell<Filesystem>>,
-    pub super_readonly: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub super_readonly: Option<Arc<core::sync::atomic::AtomicBool>>,
     pub write_admission: Arc<std::sync::Mutex<()>>,
     pub writers: Arc<mapped::Writers>,
     pub quota: Arc<file_accounting::FileQuota>,
@@ -41,7 +41,7 @@ pub(super) struct FsBorrow<'a, G> {
     pub quota: &'a Arc<file_accounting::FileQuota>,
 }
 pub(super) struct PseudoSuper {
-    readonly: Arc<std::sync::atomic::AtomicBool>,
+    readonly: Arc<core::sync::atomic::AtomicBool>,
     admission: Arc<std::sync::Mutex<()>>,
     writers: Arc<mapped::Writers>,
 }
@@ -51,7 +51,7 @@ pub(super) struct SpecialSupers {
     nsfs: std::sync::OnceLock<Arc<PseudoSuper>>,
 }
 #[derive(Default)]
-pub(super) struct SuperSlot(std::sync::Mutex<std::sync::Weak<PseudoSuper>>);
+pub(super) struct SuperSlot(std::sync::Mutex<alloc::sync::Weak<PseudoSuper>>);
 impl SuperSlot {
     fn get(&self, readonly: bool) -> Arc<PseudoSuper> {
         let mut weak = self.0.lock().unwrap();
@@ -154,7 +154,7 @@ impl FsHandle {
             .map_or_else(|| Arc::new(AtomicU64::new(0)), |d| d.used.clone());
         let quota =
             file_accounting::FileQuota::new(used, data.limits.file_bytes, data.volume, tmpfs);
-        for node in data.inodes.iter().filter_map(std::sync::Weak::upgrade) {
+        for node in data.inodes.iter().filter_map(alloc::sync::Weak::upgrade) {
             node.bind_quota(&quota)
                 .expect("validated initial filesystem");
         }
@@ -176,7 +176,7 @@ impl FsHandle {
     }
     pub fn with_overlay(data: Filesystem, overlay: Arc<overlay::Overlay>) -> Self {
         let quota = overlay.file_quota();
-        for node in data.inodes.iter().filter_map(std::sync::Weak::upgrade) {
+        for node in data.inodes.iter().filter_map(alloc::sync::Weak::upgrade) {
             node.bind_quota(&quota)
                 .expect("validated initial filesystem");
         }

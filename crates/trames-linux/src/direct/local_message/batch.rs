@@ -99,7 +99,7 @@ impl Batch {
         self.state.lock().unwrap().pipe
     }
     pub fn take_pipe_signal(&self) -> bool {
-        std::mem::take(&mut self.state.lock().unwrap().pipe)
+        core::mem::take(&mut self.state.lock().unwrap().pipe)
     }
     pub fn subscribe(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
         let state = self.state.lock().unwrap();

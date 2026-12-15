@@ -2,9 +2,10 @@
 //! ELF, initial Linux stack, CPU slices, and syscall dispatch composition.
 // Retained OFDs expand the worker graph checked by Rust's auto-trait solver.
 #![recursion_limit = "512"]
+extern crate alloc;
 use crate::profile::LoadedElf;
 use crate::profile::{Cpu, CpuFault};
-use std::fmt;
+use core::fmt;
 use trames_elf::ElfError;
 use trames_linux::{GuestOutput, Linux};
 mod barrier;
@@ -145,7 +146,7 @@ pub enum RuntimeError {
     Configuration(&'static str),
     Cpu(CpuFault),
     Backend(String),
-    HostIo(std::sync::Arc<std::io::Error>),
+    HostIo(alloc::sync::Arc<std::io::Error>),
     BudgetExceeded(u64),
     Deadlock,
     Cancelled,
@@ -169,7 +170,7 @@ impl fmt::Display for RuntimeError {
         }
     }
 }
-impl std::error::Error for RuntimeError {}
+impl core::error::Error for RuntimeError {}
 impl From<ElfError> for RuntimeError {
     fn from(e: ElfError) -> Self {
         Self::Elf(e)
@@ -205,15 +206,15 @@ pub struct RuntimeMetrics {
     pub gpu_peak_pending: usize,
     /// Sum over pending-call windows; overlapping waits may count retirement twice.
     pub gpu_peer_instructions: u64,
-    pub gpu_wait_time: std::time::Duration,
+    pub gpu_wait_time: core::time::Duration,
     pub gpu_transfers: trames_vulkan::TransferMetrics,
     pub cpu_count: usize,
     pub parallel_rounds: u64,
     /// Pending calls returned at a whole-cohort join, collected only with
     /// profile_syscalls. Several pending calls can share one join; these are
     /// occurrences, not unique first-stop causes or worker-local completions.
-    pub cohort_return_syscalls: std::collections::BTreeMap<u32, u64>,
-    pub cohort_return_native: std::collections::BTreeMap<(u64, u64), u64>,
+    pub cohort_return_syscalls: alloc::collections::BTreeMap<u32, u64>,
+    pub cohort_return_native: alloc::collections::BTreeMap<(u64, u64), u64>,
     /// Mapping checkpoint groups and actual address spaces quiesced locally.
     pub vm_checkpoint_groups: u64,
     pub vm_checkpoint_spaces: u64,
@@ -222,7 +223,7 @@ pub struct RuntimeMetrics {
     pub vm_checkpoint_calls: [u64; 10],
     /// Group wall times: quiescence, owner queue, commit, syscalls, rebuild, resume, exclusive CPU.
     /// Disjoint groups can overlap, so summed durations are not session wall time.
-    pub vm_checkpoint_time: [std::time::Duration; 7],
+    pub vm_checkpoint_time: [core::time::Duration; 7],
     /// Quiescence samples below 5/20/100/500/1000/2000/5000 us, then >=5000 us.
     pub vm_checkpoint_wait_bins: [u64; 8],
     /// Exclusive windows used, CPU runs, and extra mapping calls coalesced.
@@ -267,20 +268,20 @@ pub struct RuntimeMetrics {
     /// Retained diagnostic compatibility field; always zero after RPC retirement.
     pub serviced_syscalls: u64,
     /// Retained diagnostic compatibility field; always zero after RPC retirement.
-    pub service_wait_time: std::time::Duration,
+    pub service_wait_time: core::time::Duration,
     /// Peak tracking is collected with profile_syscalls; parked resource callers
     /// are excluded. Production avoids its shared counter updates.
     pub peak_parallel_cpus: usize,
     /// Global native-overlap instrumentation, collected with profile_syscalls.
     /// Production calls otherwise avoid its cross-worker atomic RMW operations.
     pub peak_parallel_native_calls: usize,
-    pub parallel_memory_time: std::time::Duration,
-    pub parallel_dispatch_time: std::time::Duration,
+    pub parallel_memory_time: core::time::Duration,
+    pub parallel_dispatch_time: core::time::Duration,
     /// Time to drain peers after the first exit or a requested timed checkpoint.
-    pub parallel_stop_time: std::time::Duration,
-    pub cpu_time: std::time::Duration,
-    pub syscall_time: std::time::Duration,
-    pub idle_time: std::time::Duration,
+    pub parallel_stop_time: core::time::Duration,
+    pub cpu_time: core::time::Duration,
+    pub syscall_time: core::time::Duration,
+    pub idle_time: core::time::Duration,
     pub syscalls: u64,
     pub proc_refreshes: u64,
     pub context_switches: u64,
@@ -572,7 +573,7 @@ impl<C: Cpu> Runtime<C> {
         vfs: &trames_vfs::Vfs,
         options: RuntimeOptions,
         exec_filename: Option<&[u8]>,
-        accepted: Option<std::sync::Arc<trames_vfs::ExecutingFile>>,
+        accepted: Option<alloc::sync::Arc<trames_vfs::ExecutingFile>>,
     ) -> Result<Self, RuntimeError> {
         let elf = Self::load_elf(
             bytes,
@@ -647,7 +648,7 @@ impl<C: Cpu> Runtime<C> {
         vfs: &trames_vfs::Vfs,
         options: RuntimeOptions,
         exec_filename: Option<&[u8]>,
-        executable: Option<std::sync::Arc<trames_vfs::ExecutingFile>>,
+        executable: Option<alloc::sync::Arc<trames_vfs::ExecutingFile>>,
     ) -> Result<Self, RuntimeError> {
         Self::start_image_at(
             elf,
@@ -668,7 +669,7 @@ impl<C: Cpu> Runtime<C> {
         vfs: &trames_vfs::Vfs,
         options: RuntimeOptions,
         exec_filename: Option<&[u8]>,
-        executable: Option<std::sync::Arc<trames_vfs::ExecutingFile>>,
+        executable: Option<alloc::sync::Arc<trames_vfs::ExecutingFile>>,
         stack: Option<u64>,
     ) -> Result<Self, RuntimeError> {
         let mut linux = Linux::new(elf.brk_base);
@@ -713,8 +714,8 @@ impl<C: Cpu> Runtime<C> {
         loop {
             let key = elf.memory.read_u64(aux)?;
             let value = elf.memory.read_u64(aux + 8)?;
-            std::sync::Arc::make_mut(&mut linux.auxiliary).extend(key.to_le_bytes());
-            std::sync::Arc::make_mut(&mut linux.auxiliary).extend(value.to_le_bytes());
+            alloc::sync::Arc::make_mut(&mut linux.auxiliary).extend(key.to_le_bytes());
+            alloc::sync::Arc::make_mut(&mut linux.auxiliary).extend(value.to_le_bytes());
             aux += 16;
             if key == 0 {
                 break;
@@ -769,7 +770,7 @@ impl<C: Cpu> Runtime<C> {
             .starts_with(b"#!")
             .then(|| argv.first().cloned().unwrap_or_default());
         let mut accepted = None;
-        let mut bytes = std::borrow::Cow::Borrowed(bytes);
+        let mut bytes = alloc::borrow::Cow::Borrowed(bytes);
         for depth in 0..=5 {
             let Some((interpreter, optional)) = trames_vfs::script_interpreter(&bytes)
                 .map_err(|e| RuntimeError::Elf(ElfError::Interpreter(e.0)))?
@@ -797,7 +798,7 @@ impl<C: Cpu> Runtime<C> {
             let access = file
                 .begin_execution()
                 .map_err(|e| ElfError::Interpreter(e.0))?;
-            bytes = std::borrow::Cow::Owned(
+            bytes = alloc::borrow::Cow::Owned(
                 file.bytes()
                     .map_err(|e| RuntimeError::Elf(ElfError::Interpreter(e.0)))?,
             );
@@ -996,7 +997,7 @@ mod tests {
     }
     fn elf() -> LoadedElf {
         LoadedElf {
-            abi: std::marker::PhantomData,
+            abi: core::marker::PhantomData,
             memory: Memory::default(),
             entry: 0x4000,
             phdr: Some(0x4040),
@@ -1092,8 +1093,8 @@ mod tests {
         let env = "b".repeat(budget - max_string - 2 * 8 - 1);
         assert!(initial_stack(
             &mut elf(),
-            std::slice::from_ref(&arg),
-            std::slice::from_ref(&env)
+            core::slice::from_ref(&arg),
+            core::slice::from_ref(&env)
         )
         .is_ok());
         assert!(initial_stack(&mut elf(), &[arg], &[env + "b"]).is_err());
@@ -1135,7 +1136,7 @@ mod tests {
 
     #[test]
     fn resumed_vdso_keeps_the_original_clock_epoch_and_publication() {
-        use std::time::Duration;
+        use core::time::Duration;
         let mut memory = Memory::default();
         memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
         memory.map(0x2000, PAGE_SIZE, Permissions::RW).unwrap();
@@ -1152,7 +1153,7 @@ mod tests {
         memory.protect(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
         let base = trames_linux::vdso::install(&mut memory).unwrap();
         let mut linux = Linux::new(0x3000);
-        linux.auxiliary = std::sync::Arc::new(
+        linux.auxiliary = alloc::sync::Arc::new(
             [trames_linux::vdso::AUXV, base, 0, 0]
                 .into_iter()
                 .flat_map(u64::to_le_bytes)
@@ -1193,7 +1194,7 @@ mod tests {
             Err(RuntimeError::BudgetExceeded(20000))
         ));
         assert!(value(&runtime) >= before + Duration::from_millis(20));
-        assert!(std::sync::Arc::ptr_eq(
+        assert!(alloc::sync::Arc::ptr_eq(
             &clock,
             runtime.linux.vdso_clock.as_ref().unwrap()
         ));
@@ -1215,8 +1216,8 @@ mod tests {
                     Ok(())
                 }
             }
-            fn source_console(&mut self) -> std::sync::Arc<dyn trames_vfs::ConsoleIo> {
-                std::sync::Arc::new(trames_vfs::CapturedConsole::default())
+            fn source_console(&mut self) -> alloc::sync::Arc<dyn trames_vfs::ConsoleIo> {
+                alloc::sync::Arc::new(trames_vfs::CapturedConsole::default())
             }
             fn poll_host(
                 &mut self,

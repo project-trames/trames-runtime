@@ -9,7 +9,7 @@ use trames_vfs::{Errno, FdKind};
 #[cfg(all(test, feature = "guest-amd64"))]
 mod amd64_tests;
 
-type Result<T> = std::result::Result<T, Errno>;
+type Result<T> = core::result::Result<T, Errno>;
 pub(crate) fn requested(memory: &impl CpuMemory, header: u64) -> Result<u64> {
     batch::requested(header, |address| {
         memory
@@ -23,7 +23,7 @@ pub(crate) fn requested(memory: &impl CpuMemory, header: u64) -> Result<u64> {
 /// wake an empty receive queue). Socket SO_RCVTIMEO keeps its existing wait.
 /// The accepted call owns this clock and output pointer across worker parking.
 pub(crate) struct Receive {
-    timeout: Option<(u64, std::time::Instant)>,
+    timeout: Option<(u64, trames_shared::time::Instant)>,
 }
 impl Receive {
     pub fn new(a: [u64; 6], memory: &impl CpuMemory) -> Result<Self> {
@@ -34,7 +34,7 @@ impl Receive {
             let duration = crate::timer::duration(memory, a[4])?;
             Some((
                 a[4],
-                std::time::Instant::now()
+                trames_shared::time::Instant::now()
                     .checked_add(duration)
                     .ok_or(Errno(22))?,
             ))
@@ -43,12 +43,12 @@ impl Receive {
     }
     pub fn expired(&self) -> bool {
         self.timeout
-            .is_some_and(|(_, end)| std::time::Instant::now() >= end)
+            .is_some_and(|(_, end)| trames_shared::time::Instant::now() >= end)
     }
     pub fn finish(&self, result: Result<u64>, memory: &mut impl CpuMemory) -> Result<u64> {
         if result.is_ok_and(|n| n != 0) {
             if let Some((address, end)) = self.timeout {
-                let left = end.saturating_duration_since(std::time::Instant::now());
+                let left = end.saturating_duration_since(trames_shared::time::Instant::now());
                 let mut bytes = [0; 16];
                 bytes[..8].copy_from_slice(&left.as_secs().to_le_bytes());
                 bytes[8..].copy_from_slice(&(left.subsec_nanos() as u64).to_le_bytes());
@@ -105,7 +105,7 @@ impl Linux {
     /// Batch sends can deliver SIGPIPE after earlier messages succeeded, even
     /// though the syscall returns a positive count instead of the final EPIPE.
     pub fn take_batch_pipe_signal(&mut self) -> bool {
-        std::mem::take(&mut self.batch_pipe_signal)
+        core::mem::take(&mut self.batch_pipe_signal)
     }
     pub(super) fn send_messages(
         &mut self,

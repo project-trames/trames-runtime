@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Owned streams retain a consumed buffer and unpublished bytes across waits.
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 struct Store(std::path::PathBuf);
 impl Store {

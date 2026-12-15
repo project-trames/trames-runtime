@@ -27,7 +27,7 @@ impl PreparedPair {
 pub struct DescriptorFactory {
     pub memory_limits: MemoryResourceLimits,
     monotonic: trames_shared::monotonic::Monotonic,
-    pub(super) fence_origin: std::time::Instant,
+    pub(super) fence_origin: trames_shared::time::Instant,
     pub(super) files: SharedFiles,
     ids: Arc<OpenIds>,
     pub(super) sem_undo: sysv_semaphore::UndoMember,
@@ -73,7 +73,7 @@ impl Vfs {
                 .borrow()
                 .runtime
                 .monotonic_origin
-                .unwrap_or_else(std::time::Instant::now),
+                .unwrap_or_else(trames_shared::time::Instant::now),
             files: self.shared_files(),
             ids: self.next_open.clone(),
             ipc_namespace: self.ipc_namespace.clone(),
@@ -277,7 +277,7 @@ impl DescriptorFactory {
     fn check_network_socket(&self, family: u32, kind: u32, protocol: u32) -> Result<()> {
         if matches!((family, kind & 0xf, protocol), (2, 2, 1) | (10, 2, 58)) {
             let [low, high] = self.network.ping_range();
-            if !std::iter::once(self.credentials.egid)
+            if !core::iter::once(self.credentials.egid)
                 .chain(self.credentials.groups.iter().copied())
                 .any(|gid| (low..=high).contains(&gid))
             {
@@ -341,7 +341,7 @@ impl DescriptorFactory {
         &self,
         socket: &SocketOperation,
         address: &[u8],
-    ) -> std::result::Result<(), trames_net::NetError> {
+    ) -> core::result::Result<(), trames_net::NetError> {
         if socket.is_netlink() {
             return socket.netlink_address(address, self.local_pid(self.local_identity[0]), false);
         }
@@ -354,7 +354,7 @@ impl DescriptorFactory {
         &self,
         socket: &SocketOperation,
         address: &[u8],
-    ) -> std::result::Result<(), trames_net::NetError> {
+    ) -> core::result::Result<(), trames_net::NetError> {
         if socket.is_netlink() {
             return socket.netlink_address(address, self.local_pid(self.local_identity[0]), true);
         }
@@ -377,7 +377,7 @@ impl DescriptorFactory {
         flags: u32,
         destination: Option<&[u8]>,
     ) -> Result<usize> {
-        let retained = std::cell::RefCell::new(Vec::new());
+        let retained = core::cell::RefCell::new(Vec::new());
         socket
             .send_bytes_from(
                 bytes,
@@ -427,8 +427,8 @@ impl DescriptorFactory {
         &self,
         socket: &SocketOperation,
         flags: u32,
-        output: impl FnOnce(std::net::SocketAddr) -> Result<()>,
-    ) -> Result<(u32, std::net::SocketAddr)> {
+        output: impl FnOnce(core::net::SocketAddr) -> Result<()>,
+    ) -> Result<(u32, core::net::SocketAddr)> {
         let (prepared, address) = self.prepare_accept_socket(socket, flags)?;
         output(address)?;
         Ok((prepared.publish()?, address))
@@ -437,7 +437,7 @@ impl DescriptorFactory {
         &self,
         socket: &SocketOperation,
         flags: u32,
-    ) -> Result<(PreparedDescriptor, std::net::SocketAddr)> {
+    ) -> Result<(PreparedDescriptor, core::net::SocketAddr)> {
         if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
             return Err(Errno(22));
         }
@@ -829,7 +829,7 @@ mod tests {
             }),
             Err(Errno(14))
         );
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        assert!(std::panic::catch_unwind(core::panic::AssertUnwindSafe(
             || factory.pipe_with_output(0, |_| panic!("copyout interrupted"))
         ))
         .is_err());
@@ -892,11 +892,11 @@ mod tests {
         assert_eq!(
             fds.iter()
                 .copied()
-                .collect::<std::collections::BTreeSet<_>>()
+                .collect::<alloc::collections::BTreeSet<_>>()
                 .len(),
             40
         );
-        let ids: std::collections::BTreeSet<_> = fds
+        let ids: alloc::collections::BTreeSet<_> = fds
             .iter()
             .map(|&fd| owner.descriptor(fd).unwrap().open.borrow().id)
             .collect();

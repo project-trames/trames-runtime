@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Read-only process directory over original task resources and live counters.
-use std::{
-    collections::BTreeMap,
-    sync::{
-        atomic::{AtomicU32, Ordering},
-        Arc, Mutex, Weak,
-    },
-    time::{Duration, Instant},
-};
+use alloc::{collections::BTreeMap, sync::Arc, sync::Weak};
+use core::{sync::atomic::AtomicU32, sync::atomic::Ordering, time::Duration};
+use std::sync::Mutex;
+use trames_shared::time::Instant;
 use trames_vfs::{PidNamespace, ProcQuery, ProcRefresh, ProcSource, ProcTask, RuntimeInfo};
 
 pub(super) struct Source {
@@ -168,7 +164,7 @@ impl Source {
         } {
             return Vec::new();
         }
-        let mut reports = std::mem::take(&mut reads.pending);
+        let mut reports = core::mem::take(&mut reads.pending);
         let mut retired = Vec::new();
         let mut i = 0;
         while i < reads.waiting.len() {
@@ -333,7 +329,7 @@ impl ProcSource for Source {
             if let Some(group) = path
                 .split(|b| *b == b'/')
                 .nth(2)
-                .and_then(|part| std::str::from_utf8(part).ok())
+                .and_then(|part| core::str::from_utf8(part).ok())
                 .and_then(|part| part.parse::<u32>().ok())
                 .and_then(|pid| namespace.global(pid))
                 .and_then(|pid| self.directory.proc_task(pid))

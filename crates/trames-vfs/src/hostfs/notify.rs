@@ -132,9 +132,9 @@ mod backend {
                     self.queue.as_ref().ok_or(Errno(9))?.as_raw_fd(),
                     &event,
                     1,
-                    std::ptr::null_mut(),
+                    core::ptr::null_mut(),
                     0,
-                    std::ptr::null(),
+                    core::ptr::null(),
                 )
             })?;
             self.targets.insert(token, (wd, name));
@@ -149,16 +149,16 @@ mod backend {
                     flags: libc::EV_DELETE,
                     fflags: 0,
                     data: 0,
-                    udata: std::ptr::null_mut(),
+                    udata: core::ptr::null_mut(),
                 };
                 unsafe {
                     libc::kevent(
                         queue.as_raw_fd(),
                         &event,
                         1,
-                        std::ptr::null_mut(),
+                        core::ptr::null_mut(),
                         0,
-                        std::ptr::null(),
+                        core::ptr::null(),
                     );
                 }
             }
@@ -203,7 +203,7 @@ mod backend {
             }
         }
         pub fn close(&mut self) {
-            let watches = std::mem::take(&mut self.watches);
+            let watches = core::mem::take(&mut self.watches);
             for watch in watches.into_values() {
                 self.retire(watch);
             }
@@ -241,7 +241,8 @@ mod backend {
                     }
                     break;
                 }
-                let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+                let name =
+                    unsafe { core::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
                 if name == b"." || name == b".." {
                     continue;
                 }
@@ -291,7 +292,7 @@ mod backend {
                 })
                 .map(|(n, (id, mode))| (n.clone(), *id, *mode))
                 .collect();
-            let mut paired = std::collections::BTreeSet::new();
+            let mut paired = alloc::collections::BTreeSet::new();
             if emit {
                 for (name, id, mode) in &removed {
                     if let Some((new, _, _)) = added
@@ -376,7 +377,7 @@ mod backend {
             };
             let fd = queue.as_raw_fd();
             let mut events = Vec::new();
-            let mut native: [libc::kevent; 64] = unsafe { std::mem::zeroed() };
+            let mut native: [libc::kevent; 64] = unsafe { core::mem::zeroed() };
             let timeout = libc::timespec {
                 tv_sec: 0,
                 tv_nsec: 0,
@@ -385,7 +386,7 @@ mod backend {
                 let count = unsafe {
                     libc::kevent(
                         fd,
-                        std::ptr::null(),
+                        core::ptr::null(),
                         0,
                         native.as_mut_ptr(),
                         native.len() as i32,

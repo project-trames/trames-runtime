@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One timeout importer for owner and worker execution.
 use super::*;
-use std::time::Duration;
+use core::time::Duration;
 use trames_memory::CpuMemory;
 
 pub(crate) use trames_kernel::files::uring::enter::raw_ktime;

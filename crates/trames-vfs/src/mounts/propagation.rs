@@ -3,7 +3,7 @@
 //! structural lease. Ordinary file IO never consults this state. No service
 //! thread, guest-wide pause, host mount or polling bus participates.
 use super::*;
-use std::collections::BTreeSet;
+use alloc::collections::BTreeSet;
 use std::sync::Mutex;
 
 // A detached tree and a slave's ancestry keep their IDs alive. Each guest
@@ -11,7 +11,7 @@ use std::sync::Mutex;
 #[derive(Debug)]
 pub(super) struct Group {
     pub(super) id: u64,
-    pool: std::sync::Weak<Mutex<GroupIds>>,
+    pool: alloc::sync::Weak<Mutex<GroupIds>>,
 }
 impl PartialEq for Group {
     fn eq(&self, other: &Self) -> bool {
@@ -297,7 +297,7 @@ impl Vfs {
             .collect();
         let mut charges = BTreeMap::new();
         let limit = self.mount_limit();
-        for ns in std::iter::once(namespace).chain(recipients.iter().map(|(ns, ..)| ns)) {
+        for ns in core::iter::once(namespace).chain(recipients.iter().map(|(ns, ..)| ns)) {
             let total = charges
                 .entry(ns.id())
                 .or_insert_with(|| ns.0.borrow().mounts.len());

@@ -274,13 +274,15 @@ fn current_position_v2_unix_and_signal_waits_keep_original_resources_and_capture
         assert_eq!(v.read(read, 8).unwrap(), 77u64.to_le_bytes());
     }
     struct Signals {
-        pending: std::sync::atomic::AtomicBool,
+        pending: core::sync::atomic::AtomicBool,
         changed: Arc<trames_shared::Readiness>,
     }
     impl trames_vfs::SignalReader for Signals {
         fn poll(&self, mask: u64) -> (u16, [u64; 2]) {
             (
-                u16::from(mask & 1 != 0 && self.pending.load(std::sync::atomic::Ordering::Relaxed)),
+                u16::from(
+                    mask & 1 != 0 && self.pending.load(core::sync::atomic::Ordering::Relaxed),
+                ),
                 [0; 2],
             )
         }
@@ -288,7 +290,7 @@ fn current_position_v2_unix_and_signal_waits_keep_original_resources_and_capture
             (mask & 1 != 0
                 && self
                     .pending
-                    .swap(false, std::sync::atomic::Ordering::Relaxed))
+                    .swap(false, core::sync::atomic::Ordering::Relaxed))
             .then(|| {
                 let mut record = [0; 128];
                 record[..4].copy_from_slice(&1u32.to_le_bytes());
@@ -321,7 +323,7 @@ fn current_position_v2_unix_and_signal_waits_keep_original_resources_and_capture
     memory.write_array(0x1000, 0x1300u64.to_le_bytes()).unwrap();
     reader
         .pending
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+        .store(true, core::sync::atomic::Ordering::Relaxed);
     reader.changed.notify_atomic();
     assert!(wait.signal.ready());
     assert_eq!(

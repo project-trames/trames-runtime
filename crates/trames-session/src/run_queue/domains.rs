@@ -6,7 +6,8 @@
 #![allow(clippy::vec_box)]
 use super::mm_pause::Paused;
 use super::*;
-use std::sync::{atomic::AtomicBool, mpsc::Sender};
+use core::sync::atomic::AtomicBool;
+use std::sync::mpsc::Sender;
 use trames_kernel::execution::{
     checkpoint::{Publication, Ready},
     dependencies::Dependencies,
@@ -18,7 +19,7 @@ pub(crate) struct Domain {
     memory_pause: AtomicBool,
     host_pause: Arc<AtomicBool>,
     interrupts: Mutex<BTreeMap<usize, Active>>,
-    membarrier_registered: Option<Arc<std::sync::atomic::AtomicU32>>,
+    membarrier_registered: Option<Arc<core::sync::atomic::AtomicU32>>,
 }
 type Active = trames_kernel::execution::Lease<
     Arc<dyn trames_engine::ExecutionInterrupt>,
@@ -373,7 +374,7 @@ impl<C: Cpu> Domains<C> {
         self.ready_checkpoints.any()
     }
     pub fn take_retired(&mut self) -> Vec<u64> {
-        std::mem::take(&mut self.retired)
+        core::mem::take(&mut self.retired)
     }
     pub fn suspended(&self, id: u64) -> bool {
         self.entries
@@ -591,7 +592,7 @@ impl<C: Cpu> Domains<C> {
         let entry = self.entries.get_mut(&id).unwrap();
         entry.publication.claim(&mut self.ready_checkpoints, true);
         entry.layouts = false;
-        let jobs = std::mem::take(&mut entry.jobs);
+        let jobs = core::mem::take(&mut entry.jobs);
         let now = Instant::now();
         Some(Checkpoint {
             ids: BTreeSet::from([id]),
@@ -856,7 +857,7 @@ mod tests {
     };
     use trames_vfs::Errno;
 
-    struct Interrupt(std::sync::atomic::AtomicUsize);
+    struct Interrupt(core::sync::atomic::AtomicUsize);
     impl trames_engine::ExecutionInterrupt for Interrupt {
         fn request_exit(&self) {
             self.0.fetch_add(1, Ordering::Relaxed);
@@ -1262,7 +1263,7 @@ mod tests {
         epoch.finish(completed);
         assert!(!control.stopped());
         assert!(matches!(
-            receive.recv_timeout(std::time::Duration::from_secs(1)),
+            receive.recv_timeout(core::time::Duration::from_secs(1)),
             Ok(crate::workers::Event::VmReady)
         ));
         let checkpoint = epoch.take_checkpoint().unwrap();
@@ -1344,7 +1345,7 @@ mod tests {
         fn writable(&self) -> bool {
             true
         }
-        fn next_page(&self, _: u64) -> Result<std::sync::Arc<dyn PageBacking>, MemoryError> {
+        fn next_page(&self, _: u64) -> Result<alloc::sync::Arc<dyn PageBacking>, MemoryError> {
             Err(MemoryError::InvalidRange)
         }
     }
@@ -1582,7 +1583,7 @@ mod tests {
         let job_view = &*views[0].2 as *const _;
         let peer_view = &*views[1].2 as *const _;
         checkpoint.install_views(views);
-        assert!(std::ptr::eq(
+        assert!(core::ptr::eq(
             checkpoint.jobs[0].work.memory.as_deref().unwrap(),
             job_view
         ));
@@ -1594,7 +1595,7 @@ mod tests {
             p.resume();
         }
         peer.work.memory = paused.wait();
-        assert!(std::ptr::eq(
+        assert!(core::ptr::eq(
             peer.work.memory.as_deref().unwrap(),
             peer_view
         ));
@@ -1762,7 +1763,7 @@ mod tests {
         let joined = epoch.take_checkpoint().unwrap();
         assert_eq!(joined.jobs.len(), 3);
         assert_eq!(joined.ids.len(), 3);
-        assert!(joined.jobs.iter().any(|job| std::ptr::eq(&**job, a_ptr)));
+        assert!(joined.jobs.iter().any(|job| core::ptr::eq(&**job, a_ptr)));
         // Cancellation returns each original pending SVC once, while the
         // already-completed layout operation has no SVC left to replay.
         epoch.restore_checkpoint(joined, false);
@@ -1830,7 +1831,7 @@ mod tests {
         } else {
             (two, one)
         };
-        assert!(std::ptr::eq(&*waiting, address));
+        assert!(core::ptr::eq(&*waiting, address));
         let pending = waiting.io.take().unwrap();
         assert!(matches!(
             direct.resume(pending, waiting.work.memory.as_deref_mut().unwrap()),

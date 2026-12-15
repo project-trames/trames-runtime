@@ -5,10 +5,9 @@ use crate::{
     children::{Child, Notice},
     signal::{Info, IoTask},
 };
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc, Mutex, Weak,
-};
+use alloc::{sync::Arc, sync::Weak};
+use core::{sync::atomic::AtomicUsize, sync::atomic::Ordering};
+use std::sync::Mutex;
 
 type InterruptTarget = Arc<dyn trames_execution::ExecutionInterrupt>;
 
@@ -57,7 +56,7 @@ impl Publication {
     }
 }
 impl crate::lifecycle::group::Accounting for IoTask {
-    fn cpu_time(&self) -> std::time::Duration {
+    fn cpu_time(&self) -> core::time::Duration {
         self.proc_view.elapsed()
     }
     fn io_usage(&self) -> crate::usage::IoUsage {
@@ -468,7 +467,7 @@ impl Group {
     }
     /// Original process accounting includes retired threads; no host-wide clock
     /// or stopped-task wall time is charged to this process.
-    pub fn cpu_time(&self) -> std::time::Duration {
+    pub fn cpu_time(&self) -> core::time::Duration {
         self.state.lock().unwrap().group.cpu_time()
     }
     pub(crate) fn io_usage(&self) -> crate::usage::IoUsage {
@@ -550,7 +549,7 @@ impl Drop for Lease {
 mod tests {
     use super::*;
     use crate::signal::Signals;
-    use std::sync::atomic::AtomicBool;
+    use core::sync::atomic::AtomicBool;
 
     #[test]
     fn cgroup_callbacks_follow_the_original_in_the_exec_rekey_window() {
@@ -648,7 +647,7 @@ mod tests {
         struct Wake {
             group: Arc<Group>,
             task: Arc<IoTask>,
-            seen: std::sync::atomic::AtomicUsize,
+            seen: core::sync::atomic::AtomicUsize,
         }
         impl trames_vfs::IoWake for Wake {
             fn wake_io(&self, _: &Arc<trames_vfs::IoSignal>) {
@@ -1012,17 +1011,17 @@ mod cpu_clock_regression {
         let unrelated = IoTask::default();
         group.register(&a, 1);
         group.register(&b, 2);
-        a.proc_view.account(std::time::Duration::from_secs(2), 0);
-        b.proc_view.account(std::time::Duration::from_secs(3), 1);
+        a.proc_view.account(core::time::Duration::from_secs(2), 0);
+        b.proc_view.account(core::time::Duration::from_secs(3), 1);
         unrelated
             .proc_view
-            .account(std::time::Duration::from_secs(99), 2);
-        assert_eq!(group.cpu_time(), std::time::Duration::from_secs(5));
+            .account(core::time::Duration::from_secs(99), 2);
+        assert_eq!(group.cpu_time(), core::time::Duration::from_secs(5));
         assert_eq!(group.begin_exit(2, &b, 0, false, || {}), Some(false));
         group.finish_exit(2, &b);
         drop(b);
-        assert_eq!(group.cpu_time(), std::time::Duration::from_secs(5));
-        a.proc_view.account(std::time::Duration::from_secs(1), 1);
-        assert_eq!(group.cpu_time(), std::time::Duration::from_secs(6));
+        assert_eq!(group.cpu_time(), core::time::Duration::from_secs(5));
+        a.proc_view.account(core::time::Duration::from_secs(1), 1);
+        assert_eq!(group.cpu_time(), core::time::Duration::from_secs(6));
     }
 }

@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! GPU resource waits retain the original task and notify the shared run queue.
-use std::{
-    sync::{Arc, Weak},
-    time::Instant,
-};
+use alloc::{sync::Arc, sync::Weak};
 use trames_accel::native::{Error, Return};
 use trames_memory::CpuMemory;
+use trames_shared::time::Instant;
 use trames_vfs::{IoSignal, IoSubscription, IoWake, WaylandAuth};
 use trames_vulkan::{Context, Invocation};
 

@@ -49,7 +49,7 @@ impl WaitSources {
         signal: &Arc<IoSignal>,
         fd: impl FnOnce() -> std::io::Result<trames_vfs::HostFd>,
     ) -> std::io::Result<bool> {
-        use std::collections::btree_map::Entry;
+        use alloc::collections::btree_map::Entry;
         match self.hosts.entry((key.0, key.1, slot)) {
             Entry::Occupied(mut entry) => {
                 let subscription = entry.get_mut();

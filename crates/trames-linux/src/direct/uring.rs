@@ -2,13 +2,13 @@
 //! Worker io_uring capabilities. No owner Rc graph or namespace crosses threads.
 //! A ring lock arbitrates kernel cursors, not unrelated rings or byte resources.
 use super::*;
-use std::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet};
 
 use trames_vfs::{
     Uring, UringFile, UringObject as Object, UringRequest as Request, UringResource as Resource,
     UringSqe, UringState as State, Vfs,
 };
-type Result<T> = std::result::Result<T, Errno>;
+type Result<T> = core::result::Result<T, Errno>;
 pub(crate) mod actor;
 mod background;
 mod enter;
@@ -315,8 +315,8 @@ impl RingOps for Ring {
         let (mut scratch, mut cache, mut pass) = {
             let mut state = self.state.lock().unwrap();
             (
-                std::mem::take(&mut state.scratch),
-                std::mem::take(&mut state.cache),
+                core::mem::take(&mut state.scratch),
+                core::mem::take(&mut state.cache),
                 Pass::new(&state.queue, owner, task),
             )
         };
@@ -334,8 +334,8 @@ impl RingOps for Ring {
                 &mut cancelled,
             ) {
                 Dispatch::Idle => {
-                    std::mem::swap(&mut state.scratch, &mut scratch);
-                    std::mem::swap(&mut state.cache, &mut cache);
+                    core::mem::swap(&mut state.scratch, &mut scratch);
+                    core::mem::swap(&mut state.cache, &mut cache);
                     break;
                 }
                 Dispatch::Posted(retired) => {
@@ -1056,7 +1056,7 @@ impl UringSnapshot {
         let wait = pending.uring.as_mut().unwrap();
         let before = wait.ring.request_deadline(wait.owner, wait.task);
         match wait.sources.prepare(
-            std::slice::from_ref(&wait.ring),
+            core::slice::from_ref(&wait.ring),
             wait.owner,
             wait.task,
             &pending.signal,
@@ -1266,7 +1266,7 @@ impl Wait {
 
 #[derive(Default)]
 pub struct UringEpoch {
-    _marker: std::marker::PhantomData<()>,
+    _marker: core::marker::PhantomData<()>,
 }
 pub struct UringHandoff {
     pub task: u32,
@@ -1388,7 +1388,7 @@ impl UringEpoch {
         retained_files: &BTreeMap<usize, trames_vfs::PreparedFile>,
     ) -> UringSnapshot {
         let mut snapshot = self.capture_worker(vfs, owner, task, files, retained_files);
-        let source: Arc<dyn std::any::Any + Send + Sync> =
+        let source: Arc<dyn core::any::Any + Send + Sync> =
             vfs.uring_source(|| Arc::new(UringActor::default()));
         snapshot.compat_actor = Some(
             Arc::downcast::<UringActor>(source)
@@ -1452,7 +1452,7 @@ mod resource_tests;
 mod tests {
     use super::*;
     use crate::uring::tests::{add, cq, setup, sqe};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicUsize, Ordering};
     struct Target(AtomicUsize);
     impl IoWake for Target {
         fn wake_io(&self, _: &Arc<IoSignal>) {
@@ -1854,7 +1854,8 @@ mod tests {
     }
     #[test]
     fn original_capture_validates_native_tcp_extended_flags_without_owner_context() {
-        use std::net::{Ipv4Addr, TcpListener};
+        use core::net::Ipv4Addr;
+        use std::net::TcpListener;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let (mut l, mut m, fd, r) = setup(4);
         l.vfs

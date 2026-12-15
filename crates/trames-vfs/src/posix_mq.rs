@@ -2,7 +2,7 @@
 //! A namespace's mqueue mount and mq_open use one directory. Open descriptions
 //! keep the original queue after unlink, namespace changes and FD reuse.
 use super::*;
-use std::collections::VecDeque;
+use alloc::collections::VecDeque;
 use std::sync::Mutex;
 
 const CREATE: u32 = 0x40;

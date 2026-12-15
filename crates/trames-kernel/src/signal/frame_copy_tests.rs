@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use std::sync::Arc;
+use alloc::sync::Arc;
 #[cfg(not(feature = "guest-amd64"))]
 use trames_execution::Aarch64State;
 use trames_memory::{Access, Memory, MemoryError, PageWait, Permissions, PAGE_SIZE};

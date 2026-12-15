@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Resource notifications, independent of the scheduler and descriptor tables.
-use std::collections::BTreeMap;
-use std::sync::{
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    Arc, Mutex, OnceLock, Weak,
-};
-use std::time::Instant;
+use crate::time::Instant;
+use crate::IoSignal;
+#[cfg(test)]
+use crate::IoWake;
+use crate::{Listeners, WakeQueue};
+use alloc::{sync::Arc, sync::Weak};
+use std::{sync::Mutex, sync::OnceLock};
 
 /// One original resource continuation. Subscription precedes the ready check;
 /// no host thread is retained while waiting for IO credits or writeback.
@@ -16,8 +17,8 @@ pub trait ResourceWait: Send + Sync {
         None
     }
 }
-impl std::fmt::Debug for dyn ResourceWait + '_ {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for dyn ResourceWait + '_ {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         out.write_str("ResourceWait")
     }
 }
@@ -48,133 +49,24 @@ impl ResourcePending {
         std::io::Error::other(pending)
     }
 }
-impl std::fmt::Debug for ResourcePending {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for ResourcePending {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         out.debug_struct("ResourcePending")
             .field("ready", &self.wait.ready())
             .field("progress", &self.progress)
             .finish()
     }
 }
-impl std::fmt::Display for ResourcePending {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ResourcePending {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         out.write_str("original resource is pending")
     }
 }
-impl std::error::Error for ResourcePending {}
+impl core::error::Error for ResourcePending {}
 
-pub trait IoWake: Send + Sync {
-    fn register_protocol(&self, _protocol: Arc<dyn crate::HostProtocol>) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn wake_io(&self, signal: &Arc<IoSignal>);
-    fn host_events(&self) -> std::io::Result<Option<Arc<crate::HostEvents>>> {
-        Ok(None)
-    }
-}
-pub struct IoSignal {
-    pub pid: u32,
-    fired: AtomicBool,
-    target: Weak<dyn IoWake>,
-    exclusive: Option<Box<ExclusiveWake>>,
-}
-struct ExclusiveWake {
-    key: u64,
-    parent: Weak<IoSignal>,
-    ready: Box<dyn Fn() -> bool + Send + Sync>,
-}
-impl IoSignal {
-    /// A missing embedding capability differs from a failed native backend.
-    pub fn host_events(&self) -> std::io::Result<Option<Arc<crate::HostEvents>>> {
-        self.target
-            .upgrade()
-            .map_or(Ok(None), |target| target.host_events())
-    }
-    pub fn subscribe_host(
-        self: &Arc<Self>,
-        fd: impl FnOnce() -> std::io::Result<crate::HostFd>,
-        write: bool,
-    ) -> std::io::Result<Option<crate::HostSubscription>> {
-        self.host_events()?
-            .map(|events| events.subscribe(fd()?, write, self))
-            .transpose()
-    }
-    pub fn new(pid: u32, target: Weak<dyn IoWake>) -> Arc<Self> {
-        Arc::new(Self {
-            pid,
-            fired: AtomicBool::new(false),
-            target,
-            exclusive: None,
-        })
-    }
-    /// A wait-scoped exclusive interest. The predicate checks the original
-    /// resource after its mutation lock has been released. Weak ownership must
-    /// not keep an epoll target or a sleeping task alive after last close.
-    pub fn exclusive(
-        parent: &Arc<Self>,
-        key: u64,
-        ready: impl Fn() -> bool + Send + Sync + 'static,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            pid: parent.pid,
-            fired: AtomicBool::new(false),
-            target: parent.target.clone(),
-            exclusive: Some(Box::new(ExclusiveWake {
-                key,
-                parent: Arc::downgrade(parent),
-                ready: Box::new(ready),
-            })),
-        })
-    }
-    pub(crate) fn exclusive_key(&self) -> Option<u64> {
-        self.exclusive.as_ref().map(|w| w.key)
-    }
-    pub fn ready(&self) -> bool {
-        self.fired.load(Ordering::Relaxed)
-    }
-    pub fn reset(&self) {
-        // A coalesced notification can precede this retry while the task is
-        // already running. Acquire its release RMW before checking an atomic
-        // resource again; otherwise clearing a separate relaxed flag can lose
-        // both the notification and the counter update on ARM.
-        self.fired.swap(false, Ordering::Acquire);
-    }
-    pub fn notify(self: &Arc<Self>) {
-        self.fire();
-    }
-    pub(crate) fn fire(self: &Arc<Self>) -> bool {
-        if let Some(wake) = &self.exclusive {
-            return (wake.ready)() && wake.parent.upgrade().is_some_and(|p| p.fire());
-        }
-        if !self.fired.swap(true, Ordering::Release) {
-            if let Some(target) = self.target.upgrade() {
-                target.wake_io(self);
-                return true;
-            }
-        }
-        false
-    }
-}
-/// Wake ordinary listeners and one eligible exclusive listener per original
-/// open description. Already-woken tasks do not consume another wakeup.
-pub(crate) fn notify(signals: &[Arc<IoSignal>]) -> std::collections::BTreeSet<u64> {
-    let mut selected = std::collections::BTreeSet::new();
-    for signal in signals {
-        if let Some(key) = signal.exclusive_key() {
-            if !selected.contains(&key) && signal.fire() {
-                selected.insert(key);
-            }
-        } else {
-            signal.fire();
-        }
-    }
-    selected
-}
 #[derive(Default)]
 pub struct Readiness {
-    armed: AtomicUsize,
-    next: AtomicU64,
-    listeners: Mutex<BTreeMap<u64, Weak<IoSignal>>>,
+    queue: WakeQueue<Mutex<Listeners>>,
     driver: OnceLock<Weak<dyn ReadinessDriver>>,
 }
 /// A shared native adapter attaches its existing event queue to the caller's
@@ -259,7 +151,7 @@ impl DynamicHost {
                 (Some(fd), _, _) => Some(HostBinding::Direct(fd, false)),
                 _ => None,
             };
-            let previous = std::mem::replace(&mut state.host, host);
+            let previous = core::mem::replace(&mut state.host, host);
             state.external = external;
             state.revision = Some(revision);
             drop(state);
@@ -292,15 +184,7 @@ impl Readiness {
         }
     }
     pub fn subscribe(self: &Arc<Self>, signal: &Arc<IoSignal>) -> IoSubscription {
-        let mut listeners = self.listeners.lock().unwrap();
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        listeners.insert(id, Arc::downgrade(signal));
-        // Subscribe, then retry the resource before parking. Atomic resources
-        // pair this RMW with notify_atomic: either the retry sees the change,
-        // or the changer sees this subscription. Separate flag/counter loads
-        // would allow store buffering and a lost wake on ARM.
-        self.armed.fetch_or(1, Ordering::AcqRel);
-        drop(listeners);
+        let id = self.queue.subscribe(signal);
         let driver = self.driver.get().and_then(Weak::upgrade);
         let host_error = driver
             .as_ref()
@@ -321,84 +205,22 @@ impl Readiness {
             retained_signal: None,
         }
     }
-    /// Subscribe then retry an actual mutex before parking. The AArch64 full
-    /// fence is paid only by wait registration and orders publication before
-    /// even a relaxed unsuccessful native mutex probe.
     pub fn subscribe_mutex(self: &Arc<Self>, signal: &Arc<IoSignal>) -> IoSubscription {
         let subscription = self.subscribe(signal);
-        #[cfg(target_arch = "aarch64")]
-        std::sync::atomic::fence(Ordering::SeqCst);
+        self.queue.before_mutex_retry();
         subscription
     }
-    /// Only after releasing the mutex paired with subscribe_mutex. ARM orders
-    /// that release before the acquire arm load (L -> A); the waiter fence
-    /// closes the other side of the store-buffering cycle. The compiler fence
-    /// preserves that instruction order without a hot hardware DMB. Other
-    /// architectures retain the original same-word RMW handshake.
     pub fn notify_mutex_unlock(&self) {
-        #[cfg(target_arch = "aarch64")]
-        {
-            std::sync::atomic::compiler_fence(Ordering::SeqCst);
-            // Rust Acquire may lower to RCpc LDAPR on Apple CPUs. This
-            // store->load handshake specifically needs RCsc LDAR (L -> A).
-            // The aligned word is the original AtomicUsize; no payload is
-            // published through this load, and the actual mutex still owns
-            // Rust synchronization. Keep this instruction explicit.
-            let armed: usize;
-            unsafe {
-                std::arch::asm!(
-                    "ldar {armed}, [{address}]",
-                    armed = out(reg) armed,
-                    address = in(reg) self.armed.as_ptr(),
-                    options(nostack, preserves_flags, readonly),
-                );
-            }
-            if armed != 0 {
-                self.notify();
-            }
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        self.notify_atomic();
+        self.queue.notify_mutex_unlock()
     }
     pub fn notify_atomic(&self) {
-        // Also publishes an eventfd change when nobody is subscribed yet.
-        if self.armed.fetch_or(0, Ordering::Release) != 0 {
-            self.notify();
-        }
+        self.queue.notify_atomic()
     }
-    /// Publish a resource unlock while excluding its own maintenance listener.
-    /// Normal waiters and exclusive-wake selection keep their original behavior.
-    /// This is only used by an actual completion handler, not ordinary I/O.
     pub fn notify_atomic_except(&self, excluded: &Arc<IoSignal>) {
-        if self.armed.fetch_or(0, Ordering::Release) == 0 {
-            return;
-        }
-        let signals: Vec<_> = self
-            .listeners
-            .lock()
-            .unwrap()
-            .values()
-            .filter_map(Weak::upgrade)
-            .filter(|s| !Arc::ptr_eq(s, excluded))
-            .collect();
-        notify(&signals);
+        self.queue.notify_atomic_except(excluded)
     }
     pub fn notify_locked(&self) {
-        // Pipe retries and mutations already synchronize through the pipe lock.
-        if self.armed.load(Ordering::Relaxed) != 0 {
-            self.notify();
-        }
-    }
-    fn notify(&self) {
-        let signals: Vec<_> = self
-            .listeners
-            .lock()
-            .unwrap()
-            .values()
-            .filter_map(Weak::upgrade)
-            .collect();
-        // Never enter the scheduler holding a resource or subscription lock.
-        notify(&signals);
+        self.queue.notify_locked()
     }
 }
 impl IoSubscription {
@@ -543,11 +365,7 @@ impl IoSubscription {
 impl Drop for IoSubscription {
     fn drop(&mut self) {
         let Some(source) = &self.source else { return };
-        let mut listeners = source.listeners.lock().unwrap();
-        listeners.remove(&self.id);
-        if listeners.is_empty() {
-            source.armed.fetch_and(!1, Ordering::Relaxed);
-        }
+        source.queue.unsubscribe(self.id);
     }
 }
 
@@ -581,7 +399,7 @@ mod tests {
             }
             events
                 .wait(Some(
-                    std::time::Instant::now() + std::time::Duration::from_secs(2),
+                    crate::time::Instant::now() + core::time::Duration::from_secs(2),
                 ))
                 .unwrap();
             assert!(signal.ready());
@@ -602,8 +420,7 @@ mod tests {
         for _ in 0..1024 {
             drop(source.subscribe(&signal));
         }
-        assert!(source.listeners.lock().unwrap().is_empty());
-        assert_eq!(source.armed.load(Ordering::Relaxed), 0);
+        assert!(source.queue.is_empty());
         source.notify_atomic();
         assert!(!signal.ready());
     }
@@ -713,7 +530,7 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
         assert!(error.to_string().contains("original attach failure"));
         drop(subscription);
-        assert!(source.listeners.lock().unwrap().is_empty());
+        assert!(source.queue.is_empty());
         let dynamic: Arc<dyn HostSource> = Arc::new(Dynamic);
         let source = Arc::new(Readiness::default());
         let subscription = source

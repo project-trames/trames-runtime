@@ -190,10 +190,10 @@ impl Dispatch {
             gpu,
             audio,
             pid: id,
-            cpu: std::mem::take(&mut p.cpu),
+            cpu: core::mem::take(&mut p.cpu),
             memory: view.into(),
             control: control.clone(),
-            trace: std::mem::take(&mut p.trace),
+            trace: core::mem::take(&mut p.trace),
             syscalls: Some(crate::worker_syscalls::Snapshot {
                 diagnostics: Some(p.linux.syscall_diagnostics(id)),
                 name: p.linux.command_name.clone(),
@@ -210,7 +210,7 @@ impl Dispatch {
                 children: p.children.clone(),
                 limits: Some(limits),
                 timers: Some(self.timers.clone()),
-                saved_wait_mask: std::cell::Cell::new(p.signals.wait_mask),
+                saved_wait_mask: core::cell::Cell::new(p.signals.wait_mask),
                 seccomp: p.seccomp.clone(),
                 task_ids: trames_kernel::identity::TaskIds {
                     tgid: p.tgid,
@@ -421,7 +421,7 @@ pub(super) fn prepare_views<C: Cpu>(
     // Decide a shared mm's policy before publishing its first View. A root
     // peer must not publish coarse RW extents for a controlled peer selected
     // later in this same cohort. Normal root-only epochs do no peer-body scan.
-    let controlled: std::collections::BTreeSet<_> = chosen
+    let controlled: alloc::collections::BTreeSet<_> = chosen
         .iter()
         .filter_map(|(id, _)| {
             let task = tasks.handle(id)?;

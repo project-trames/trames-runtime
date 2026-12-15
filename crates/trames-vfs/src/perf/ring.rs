@@ -18,10 +18,10 @@ pub(super) struct Ring {
     writable: bool,
     pub(super) identity: u64,
     producer: parking_lot::Mutex<Producer>,
-    pending: std::sync::atomic::AtomicU32,
+    pending: core::sync::atomic::AtomicU32,
     epoch: AtomicU64,
-    maps: std::sync::atomic::AtomicUsize,
-    attached: parking_lot::Mutex<Vec<std::sync::Weak<output::Output>>>,
+    maps: core::sync::atomic::AtomicUsize,
+    attached: parking_lot::Mutex<Vec<alloc::sync::Weak<output::Output>>>,
 }
 struct Mapping {
     ring: Arc<Ring>,
@@ -41,7 +41,7 @@ impl Ring {
     pub(super) fn attach(
         self: &Arc<Self>,
         output: &Arc<output::Output>,
-        state: &mut std::sync::Weak<Self>,
+        state: &mut alloc::sync::Weak<Self>,
     ) -> Result<()> {
         let mut attached = self.attached.lock();
         if !self.mapped() {
@@ -62,7 +62,7 @@ impl Ring {
         self.attached
             .lock()
             .iter()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(alloc::sync::Weak::upgrade)
             .filter(|output| output.buffer.load(Ordering::Relaxed) == self.identity)
             .map(|output| output.changed.clone())
             .collect()
@@ -101,7 +101,7 @@ impl Ring {
         page.copy_write(8, &sequence.to_le_bytes());
         // The mmap ABI's actual sequence publication: odd precedes data,
         // final even releases it. Ordinary guest memory accesses add no fence.
-        std::sync::atomic::fence(Ordering::Release);
+        core::sync::atomic::fence(Ordering::Release);
         page.copy_write(16, &value.to_le_bytes());
         page.copy_write(24, &enabled.to_le_bytes());
         page.copy_write(32, &time.to_le_bytes());
@@ -257,7 +257,7 @@ impl Event {
                 }),
                 pending: Default::default(),
                 epoch: Default::default(),
-                maps: std::sync::atomic::AtomicUsize::new(1),
+                maps: core::sync::atomic::AtomicUsize::new(1),
                 attached: Default::default(),
             });
             ring.attach(&self.output, &mut destination)?;
@@ -354,17 +354,17 @@ impl PageBacking for Page {
     fn parallel_metadata_domain(&self) -> Option<(u64, u64)> {
         Some((self.ring.identity, 0))
     }
-    fn check(&self, _: u64) -> std::result::Result<(), MemoryError> {
+    fn check(&self, _: u64) -> core::result::Result<(), MemoryError> {
         Ok(())
     }
     fn write_fault(&self, address: u64) -> Option<MemoryError> {
         (self.index != 0).then_some(MemoryError::Bus(address))
     }
-    fn read(&self, offset: usize, out: &mut [u8]) -> std::result::Result<(), MemoryError> {
+    fn read(&self, offset: usize, out: &mut [u8]) -> core::result::Result<(), MemoryError> {
         self.ring.pages[self.index].copy_read(offset, out);
         Ok(())
     }
-    fn write(&self, offset: usize, bytes: &[u8]) -> std::result::Result<(), MemoryError> {
+    fn write(&self, offset: usize, bytes: &[u8]) -> core::result::Result<(), MemoryError> {
         if self.index != 0 {
             return Err(MemoryError::Bus(0));
         }
@@ -376,7 +376,7 @@ impl PageBacking for Page {
         offset: usize,
         len: usize,
         f: &mut dyn FnMut(&[u8]),
-    ) -> std::result::Result<bool, MemoryError> {
+    ) -> core::result::Result<bool, MemoryError> {
         self.ring.pages[self.index].with_read(offset, len, f);
         Ok(true)
     }
@@ -385,17 +385,17 @@ impl PageBacking for Page {
         offset: usize,
         len: usize,
         f: &mut dyn FnMut(&mut [u8]),
-    ) -> std::result::Result<bool, MemoryError> {
+    ) -> core::result::Result<bool, MemoryError> {
         if self.index != 0 {
             return Err(MemoryError::Bus(0));
         }
         self.ring.pages[0].with_write(offset, len, f);
         Ok(true)
     }
-    fn publish_write(&self, _: usize, _: usize) -> std::result::Result<(), MemoryError> {
+    fn publish_write(&self, _: usize, _: usize) -> core::result::Result<(), MemoryError> {
         Ok(())
     }
-    fn sync(&self) -> std::result::Result<(), MemoryError> {
+    fn sync(&self) -> core::result::Result<(), MemoryError> {
         Ok(())
     }
     fn sync_required(&self) -> bool {
@@ -413,7 +413,7 @@ impl PageBacking for Page {
     fn version(&self) -> u64 {
         self.ring.pages[self.index].revision()
     }
-    fn next_page(&self, _: u64) -> std::result::Result<Arc<dyn PageBacking>, MemoryError> {
+    fn next_page(&self, _: u64) -> core::result::Result<Arc<dyn PageBacking>, MemoryError> {
         Err(MemoryError::BackingIo(14))
     }
 }

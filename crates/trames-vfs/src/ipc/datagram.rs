@@ -77,7 +77,7 @@ impl Vfs {
 #[derive(Clone)]
 pub struct LocalDatagram {
     source: Arc<LocalResource>,
-    peer: std::sync::Weak<LocalResource>,
+    peer: alloc::sync::Weak<LocalResource>,
     channel: Arc<Channel>,
 }
 impl LocalDatagram {
@@ -170,7 +170,7 @@ impl LocalResource {
             let expected = self.datagram_peer.borrow().upgrade();
             if !expected
                 .as_ref()
-                .is_some_and(|expected| std::ptr::eq(&**expected, source))
+                .is_some_and(|expected| core::ptr::eq(&**expected, source))
             {
                 return Err(Errno(1));
             }
@@ -413,7 +413,7 @@ mod tests {
                 other => panic!("empty packet: {other:?}"),
             }
         }
-        let signal = IoSignal::new(1, std::sync::Weak::<Wake>::new());
+        let signal = IoSignal::new(1, alloc::sync::Weak::<Wake>::new());
         let _sub = socket.subscribe(&signal);
         assert_eq!(
             v.local_send_to(&socket, b"", 0x40, Some(name), Default::default()),
@@ -562,7 +562,7 @@ mod tests {
         for job in jobs {
             job.join().unwrap();
         }
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = alloc::collections::BTreeSet::new();
         for _ in 0..64 {
             let received = receiver.recv(2, 0).unwrap();
             let n = received.data[0];

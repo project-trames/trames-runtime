@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Cold file faults use the task executing this worker assignment.
 use crate::CredentialState;
-use std::{cell::RefCell, marker::PhantomData, rc::Rc, sync::Arc};
+use alloc::{rc::Rc, sync::Arc};
+use core::{cell::RefCell, marker::PhantomData};
 
 thread_local! {
     static CURRENT: RefCell<Option<(Arc<CredentialState>, u32)>> = const { RefCell::new(None) };

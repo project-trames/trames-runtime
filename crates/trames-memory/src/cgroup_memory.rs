@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hierarchical resident-page accounting on the original page lease.
 use crate::{MemoryError, MemoryPressure, PressureTask, PAGE_SIZE};
-use parking_lot::RwLock;
-use std::{
-    cell::RefCell,
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
-        Arc, Weak,
-    },
+use alloc::{sync::Arc, sync::Weak};
+use core::{
+    cell::RefCell, sync::atomic::AtomicBool, sync::atomic::AtomicUsize,
+    sync::atomic::Ordering::Relaxed,
 };
+use parking_lot::RwLock;
 mod native;
 pub(super) mod reclaim;
 pub(super) use native::{NativeCharge, NativeUsage};
@@ -300,7 +298,7 @@ impl MemoryCgroup {
                 entries.retain(|(_, observer)| observer.strong_count() != 0);
                 entries
                     .iter()
-                    .filter(|(local, _)| !*local || std::ptr::eq(group, self))
+                    .filter(|(local, _)| !*local || core::ptr::eq(group, self))
                     .filter_map(|(_, observer)| observer.upgrade())
                     .collect()
             };
@@ -327,7 +325,7 @@ impl MemoryCgroup {
     pub fn is_within(&self, ancestor: &Self) -> bool {
         let mut cursor = Some(self);
         while let Some(group) = cursor {
-            if std::ptr::eq(group, ancestor) {
+            if core::ptr::eq(group, ancestor) {
                 return true;
             }
             cursor = group.parent.as_deref();
@@ -344,7 +342,7 @@ impl MemoryCgroup {
             if group.oom_group() {
                 victim = Some(group.clone());
             }
-            if std::ptr::eq(group.as_ref(), limit) {
+            if core::ptr::eq(group.as_ref(), limit) {
                 break;
             }
             current = group.parent.as_ref();
@@ -487,7 +485,7 @@ impl trames_shared::ResourceWait for HighWait {
         subscriptions.push(self.group.subscribe_configuration(signal));
         subscriptions
     }
-    fn deadline(&self) -> Option<std::time::Instant> {
+    fn deadline(&self) -> Option<trames_shared::time::Instant> {
         self.wait.deadline()
     }
 }
@@ -522,7 +520,7 @@ impl trames_shared::ResourceWait for QuotaWait {
         }
         subscriptions
     }
-    fn deadline(&self) -> Option<std::time::Instant> {
+    fn deadline(&self) -> Option<trames_shared::time::Instant> {
         self.wait.deadline()
     }
 }
@@ -600,7 +598,7 @@ impl CgroupMemoryContext {
     pub fn enter(&self) -> CgroupMemoryScope {
         CgroupMemoryScope {
             previous: SOURCE.with(|slot| slot.replace(Some(self.0.clone()))),
-            _executor: std::marker::PhantomData,
+            _executor: core::marker::PhantomData,
         }
     }
     pub fn enter_if_absent(&self) -> Option<CgroupMemoryScope> {
@@ -613,7 +611,7 @@ impl CgroupMemoryContext {
 }
 pub struct CgroupMemoryScope {
     previous: Option<Binding>,
-    _executor: std::marker::PhantomData<std::rc::Rc<()>>,
+    _executor: core::marker::PhantomData<alloc::rc::Rc<()>>,
 }
 impl Drop for CgroupMemoryScope {
     fn drop(&mut self) {
@@ -635,7 +633,7 @@ impl CgroupMemoryTarget {
     pub fn memory_pressure_task(&self) -> Option<Arc<PressureTask>> {
         self.pressure.get().cloned()
     }
-    pub fn pressure_delay_until(&self, deadline: std::time::Instant) {
+    pub fn pressure_delay_until(&self, deadline: trames_shared::time::Instant) {
         if let Some(task) = self.pressure.get() {
             *self.pressure_delay.lock() = Some(task.stall_until(Some(deadline)));
         }
@@ -699,7 +697,7 @@ impl CgroupMemoryTarget {
     pub fn scope(self: &Arc<Self>) -> CgroupMemoryScope {
         CgroupMemoryScope {
             previous: SOURCE.with(|slot| slot.replace(Some(Binding::Live(self.clone())))),
-            _executor: std::marker::PhantomData,
+            _executor: core::marker::PhantomData,
         }
     }
     pub fn take_oom(&self) -> Option<(Arc<MemoryCgroup>, Arc<MemoryCgroup>)> {
@@ -708,10 +706,10 @@ impl CgroupMemoryTarget {
     pub fn above_high(&self) -> bool {
         self.high_pages.load(Relaxed) != 0
     }
-    pub fn high_delay(&self) -> std::time::Duration {
+    pub fn high_delay(&self) -> core::time::Duration {
         // Bound a single delay while the guest is over its configured high mark.
         // The executor releases its slot between bursts of page admissions.
-        std::time::Duration::from_micros(self.high_pages.swap(0, Relaxed).min(500) as u64 * 100)
+        core::time::Duration::from_micros(self.high_pages.swap(0, Relaxed).min(500) as u64 * 100)
     }
     /// Whether the current accepted resource context enforces memory limits.
     /// Short file paths use this before effects so pressure can retain the
@@ -975,7 +973,7 @@ impl SharedCharge {
     }
     pub(super) fn invalidate(&self) {
         let mut owner = self.0.lock();
-        let resources = std::mem::take(&mut owner.resources);
+        let resources = core::mem::take(&mut owner.resources);
         *owner = CacheOwner {
             resources,
             ..CacheOwner::default()

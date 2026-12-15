@@ -3,8 +3,8 @@ use super::*;
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 /// Build the IPv4 envelope for a transport payload supplied by a raw socket.
 pub(super) fn raw_ipv4(
-    source: std::net::Ipv4Addr,
-    destination: std::net::Ipv4Addr,
+    source: core::net::Ipv4Addr,
+    destination: core::net::Ipv4Addr,
     protocol: u8,
     ttl: u8,
     payload: &[u8],
@@ -62,7 +62,7 @@ struct Fragments {
 }
 impl Fragments {
     fn bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.header.len() + self.data.len() + self.covered.len()
+        core::mem::size_of::<Self>() + self.header.len() + self.data.len() + self.covered.len()
     }
 }
 impl Port {
@@ -189,7 +189,7 @@ impl Port {
         let now = Instant::now();
         let extent = offset + n;
         let extra = self.fragments.iter().find(|f| f.key == key).map_or(
-            std::mem::size_of::<Fragments>() + header_len + extent * 2,
+            core::mem::size_of::<Fragments>() + header_len + extent * 2,
             |f| extent.saturating_sub(f.data.len()) * 2,
         );
         let mut retained: usize = self.fragments.iter().map(Fragments::bytes).sum();
@@ -323,7 +323,7 @@ impl TxToken for Tx<'_> {
             && p[1] & 0x0f == 0
             && p[2..4] == [0, 0]
         {
-            use std::hash::{Hash, Hasher};
+            use core::hash::{Hash, Hasher};
             let mut hash = std::collections::hash_map::DefaultHasher::new();
             p[6].hash(&mut hash);
             p[8..44].hash(&mut hash);

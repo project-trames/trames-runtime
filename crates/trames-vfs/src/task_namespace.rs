@@ -2,8 +2,9 @@
 //! Task namespace transactions retain original resources and private caches.
 //! This capability moves with one task; observers never become task owners.
 use super::*;
+use core::sync::atomic::AtomicBool;
 use linux_namespace::NamespaceHandle;
-use std::sync::{atomic::AtomicBool, Mutex};
+use std::sync::Mutex;
 use task_credentials::namespace::transition::{Join, Sharing, FILES, FS, SYSVSEM};
 
 /// Cold original task binding. Only actual membership commits publish here;
@@ -482,7 +483,7 @@ impl TaskNamespaces {
 }
 impl Change {
     /// A no-op can use the original objects without constructing a candidate.
-    fn prepare(&self, original: &Vfs) -> std::result::Result<(bool, bool), Result<u64>> {
+    fn prepare(&self, original: &Vfs) -> core::result::Result<(bool, bool), Result<u64>> {
         let (files, context) = match self {
             Change::Unshare(flags) => (
                 flags & FILES != 0 && original.shared_files().task_shared(),

@@ -151,8 +151,8 @@ impl View {
 impl View {
     /// Called before dispatch; frozen CPU aliases are bypassed because physical
     /// storage can be exported on demand under the original page region lock.
-    pub fn execution_state<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
-        let state: Arc<dyn std::any::Any + Send + Sync> =
+    pub fn execution_state<T: core::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        let state: Arc<dyn core::any::Any + Send + Sync> =
             self.snapshot.execution_state.as_ref()?.clone();
         state.downcast().ok()
     }
@@ -184,7 +184,7 @@ impl View {
     }
     /// Next mapped metadata interval, without materializing bytes or querying
     /// each page in an unmapped hole. Pure PROT_NONE reservations have no frame.
-    pub fn next_mapped_range(&self, start: u64, end: u64) -> Option<std::ops::Range<u64>> {
+    pub fn next_mapped_range(&self, start: u64, end: u64) -> Option<core::ops::Range<u64>> {
         if start >= end {
             return None;
         }
@@ -220,7 +220,7 @@ impl View {
     pub fn hardware_mapping_ranges(
         &self,
         since: u64,
-    ) -> Option<impl Iterator<Item = std::ops::Range<u64>> + Clone + '_> {
+    ) -> Option<impl Iterator<Item = core::ops::Range<u64>> + Clone + '_> {
         self.hardware_mapping_delta(since).ok()
     }
     /// Joined backends reconcile PTEs and writable tokens against one union.
@@ -230,7 +230,7 @@ impl View {
         &self,
         since: u64,
         publication_domain: u64,
-    ) -> Option<Vec<std::ops::Range<u64>>> {
+    ) -> Option<Vec<core::ops::Range<u64>>> {
         if since == u64::MAX || publication_domain != self.snapshot.hardware_publication.0 {
             return None;
         }
@@ -243,7 +243,8 @@ impl View {
     pub fn hardware_mapping_delta(
         &self,
         since: u64,
-    ) -> Result<impl Iterator<Item = std::ops::Range<u64>> + Clone + '_, HardwareMappingReset> {
+    ) -> Result<impl Iterator<Item = core::ops::Range<u64>> + Clone + '_, HardwareMappingReset>
+    {
         self.snapshot.hardware_changes.delta(
             since,
             self.snapshot.hardware_generation,

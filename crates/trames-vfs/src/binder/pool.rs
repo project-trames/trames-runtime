@@ -117,14 +117,14 @@ impl PageBacking for Page {
     fn parallel_commit_isolated(&self) -> bool {
         true
     }
-    fn check(&self, _: u64) -> std::result::Result<(), MemoryError> {
+    fn check(&self, _: u64) -> core::result::Result<(), MemoryError> {
         Ok(())
     }
-    fn read(&self, offset: usize, out: &mut [u8]) -> std::result::Result<(), MemoryError> {
+    fn read(&self, offset: usize, out: &mut [u8]) -> core::result::Result<(), MemoryError> {
         self.pool.pages[self.index].copy_read(offset, out);
         Ok(())
     }
-    fn write(&self, _: usize, _: &[u8]) -> std::result::Result<(), MemoryError> {
+    fn write(&self, _: usize, _: &[u8]) -> core::result::Result<(), MemoryError> {
         Err(MemoryError::BackingIo(1))
     }
     fn native_resident(&self) -> bool {
@@ -135,11 +135,11 @@ impl PageBacking for Page {
         offset: usize,
         len: usize,
         f: &mut dyn FnMut(&[u8]),
-    ) -> std::result::Result<bool, MemoryError> {
+    ) -> core::result::Result<bool, MemoryError> {
         self.pool.pages[self.index].with_read(offset, len, f);
         Ok(true)
     }
-    fn sync(&self) -> std::result::Result<(), MemoryError> {
+    fn sync(&self) -> core::result::Result<(), MemoryError> {
         Ok(())
     }
     fn sync_required(&self) -> bool {
@@ -154,7 +154,7 @@ impl PageBacking for Page {
     fn executable(&self) -> bool {
         false
     }
-    fn next_page(&self, pages: u64) -> std::result::Result<Arc<dyn PageBacking>, MemoryError> {
+    fn next_page(&self, pages: u64) -> core::result::Result<Arc<dyn PageBacking>, MemoryError> {
         let index = self
             .index
             .checked_add(pages as usize)

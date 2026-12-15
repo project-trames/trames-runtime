@@ -5,7 +5,7 @@ use crate::{
     conntrack::{Key, Track},
     virtualnet::packet::Tuple,
 };
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 fn tuple(bytes: &[u8], family: u8) -> Result<Key> {
     let a = fields(bytes, &[1, 2])?;
     let ip = fields(need(&a, 1)?, &[1, 2, 3, 4])?;
@@ -235,7 +235,7 @@ fn request_state(
     let mut datagram = vec![];
     for m in messages {
         if datagram.len() + m.len() > 32768 && !datagram.is_empty() {
-            out.push(std::mem::take(&mut datagram));
+            out.push(core::mem::take(&mut datagram));
         }
         datagram.extend(m);
     }
@@ -255,7 +255,8 @@ mod tests {
     use super::*;
     #[test]
     fn delete_transactions_do_not_restore_deleted_flows_or_erase_parallel_packets() {
-        use std::sync::{Arc, Barrier, Mutex};
+        use alloc::sync::Arc;
+        use std::{sync::Barrier, sync::Mutex};
         let state = Arc::new(Mutex::new(crate::conntrack::State::default()));
         let deletes: Vec<_> = (0..64)
             .map(|index| {
@@ -308,7 +309,7 @@ mod tests {
         let flows = current.records();
         assert_eq!(flows.len(), 128);
         assert!(flows.iter().all(|(t, _)| t.original.tuple.source.ip()
-            == "172.17.0.3".parse::<std::net::IpAddr>().unwrap()));
+            == "172.17.0.3".parse::<core::net::IpAddr>().unwrap()));
     }
     #[test]
     fn original_docker_dump_replay_delete_is_scoped_atomic_and_authorized() {

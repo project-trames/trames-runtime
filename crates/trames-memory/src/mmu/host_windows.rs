@@ -2,7 +2,7 @@
 //! Canonical host RAM for checked Runtime copies. WHPX, like KVM/HVF, owns
 //! guest translations and uses Arena::without_cpu_aliases. A software-CPU
 //! protected alias arena is not selected by the Windows hardware composition.
-use std::{convert::Infallible, ptr::NonNull};
+use core::{convert::Infallible, ptr::NonNull};
 use windows_sys::Win32::System::Memory::{
     VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
@@ -17,7 +17,7 @@ impl Mapping {
     pub fn new() -> Option<Self> {
         let pointer = unsafe {
             VirtualAlloc(
-                std::ptr::null(),
+                core::ptr::null(),
                 WINDOW,
                 MEM_RESERVE | MEM_COMMIT,
                 PAGE_READWRITE,

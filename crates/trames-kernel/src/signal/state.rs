@@ -11,10 +11,10 @@ impl Pending {
 
 #[derive(Default)]
 pub struct Signals {
-    pub presence: std::sync::Arc<crate::task::Presence>,
-    pub reader: std::sync::OnceLock<std::sync::Arc<TaskReader>>,
-    pub io: std::sync::Arc<IoTask>,
-    pub io_directory: std::sync::Arc<IoDirectory>,
+    pub presence: alloc::sync::Arc<crate::task::Presence>,
+    pub reader: std::sync::OnceLock<alloc::sync::Arc<TaskReader>>,
+    pub io: alloc::sync::Arc<IoTask>,
+    pub io_directory: alloc::sync::Arc<IoDirectory>,
     pub actions: Actions,
     pub mask: u64,
     pub wait_mask: Option<u64>,

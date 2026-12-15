@@ -153,7 +153,7 @@ fn pivot_replaces_original_fs_contexts_but_preserves_subdirectories_and_open_fds
 
 #[test]
 fn busy_namespace_waits_on_original_resource_and_cancellation_has_no_effects() {
-    use std::sync::atomic::AtomicUsize;
+    use core::sync::atomic::AtomicUsize;
     struct Wake(AtomicUsize);
     impl IoWake for Wake {
         fn wake_io(&self, _: &Arc<IoSignal>) {

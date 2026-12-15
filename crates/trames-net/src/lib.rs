@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Checked sockets with native and isolated userspace packet-stack backends.
+extern crate alloc;
 mod conntrack;
 mod direct_dns;
 mod dns;
@@ -46,17 +47,18 @@ pub mod tun;
 pub use netdev::{Address as DeviceAddress, Device, DeviceKind, Ipv4Ingress, Route as DeviceRoute};
 mod virtualnet;
 use crate::shared_state::Cell;
+use alloc::sync::Arc;
+use core::{net::SocketAddr, time::Duration};
 pub use ethernet::Frame as EthernetFrame;
 pub use native::{
     decode_address, encode_address, DirectControl, DirectTcp, NetError, NetworkMode, Received,
     TcpLease, TcpPoll, MAX_BUFFER, MAX_SOCKETS, MAX_TRANSFER, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_OOB,
     MSG_PEEK, MSG_TRUNC,
 };
-use std::{net::SocketAddr, sync::Arc, time::Duration};
 pub use virtualnet::{
     ExternalLink, Fabric, LinkStats, NetworkInfo, NetworkStats, WireSource, WireWait,
 };
-type Result<T> = std::result::Result<T, NetError>;
+type Result<T> = core::result::Result<T, NetError>;
 use trames_kernel_net::{linger_bytes, parse_linger};
 
 #[derive(Clone)]
@@ -107,14 +109,14 @@ impl Network {
     pub fn is_managed_uplink(&self) -> bool {
         self.1.graph.read().unwrap().managed(self.namespace_id())
     }
-    pub fn stable_secret(&self, scope: u32) -> Result<std::net::Ipv6Addr> {
+    pub fn stable_secret(&self, scope: u32) -> Result<core::net::Ipv6Addr> {
         self.1
             .graph
             .read()
             .unwrap()
             .stable_secret(self.namespace_id(), scope)
     }
-    pub fn set_stable_secret(&self, scope: u32, secret: std::net::Ipv6Addr) -> Result<()> {
+    pub fn set_stable_secret(&self, scope: u32, secret: core::net::Ipv6Addr) -> Result<()> {
         self.1
             .graph
             .write()
@@ -141,8 +143,8 @@ impl Network {
     /// Trusted embedder test/service mapping; never reachable from a guest syscall.
     pub fn map_host_ip(
         &self,
-        virtual_ip: std::net::IpAddr,
-        host_ip: std::net::IpAddr,
+        virtual_ip: core::net::IpAddr,
+        host_ip: core::net::IpAddr,
     ) -> Result<()> {
         let fabric = {
             let mut shared = self.1.fabric.borrow_mut();
@@ -254,7 +256,7 @@ impl Network {
             }
             shared.as_ref().unwrap().clone()
         };
-        let loopback = std::sync::Arc::new(netdev::Loopback::new(false));
+        let loopback = alloc::sync::Arc::new(netdev::Loopback::new(false));
         let namespace = Arc::new(self.1.isolated(loopback.clone())?);
         let view = netdev::View {
             graph: namespace.graph.clone(),
@@ -353,7 +355,7 @@ impl Network {
     pub fn set_device_ipv4(
         &self,
         index: u32,
-        address: Option<std::net::Ipv4Addr>,
+        address: Option<core::net::Ipv4Addr>,
         prefix: Option<u8>,
     ) -> Result<()> {
         let changes = {
@@ -538,15 +540,15 @@ impl Network {
 /// Closing task's wait for acknowledgement of the original stream's FIN.
 pub struct TcpLinger {
     socket: Arc<virtualnet::Socket>,
-    deadline: std::time::Instant,
+    deadline: trames_shared::time::Instant,
 }
 impl TcpLinger {
     pub fn ready(&self) -> bool {
-        std::time::Instant::now() >= self.deadline || self.socket.linger_done()
+        trames_shared::time::Instant::now() >= self.deadline || self.socket.linger_done()
     }
-    pub fn deadline(&self) -> std::time::Instant {
+    pub fn deadline(&self) -> trames_shared::time::Instant {
         self.deadline
-            .min(std::time::Instant::now() + self.socket.fabric().next_wait())
+            .min(trames_shared::time::Instant::now() + self.socket.fabric().next_wait())
     }
     pub fn subscribe(
         &self,
@@ -630,7 +632,7 @@ impl WaitSource {
         }
     }
     pub fn open(&self) -> std::io::Result<trames_shared::HostFd> {
-        let keep: Arc<dyn std::any::Any + Send + Sync> = match self {
+        let keep: Arc<dyn core::any::Any + Send + Sync> = match self {
             Self::Native(s) => Arc::new(Arc::downgrade(s)),
             Self::Link(s) => s.clone(),
             Self::Wire(s) => s.clone(),
@@ -1040,7 +1042,7 @@ impl Socket {
             SocketBackend::Hybrid(s) => s.guest_for_close()?,
             _ => return None,
         };
-        let deadline = std::time::Instant::now() + socket.start_linger()?;
+        let deadline = trames_shared::time::Instant::now() + socket.start_linger()?;
         let wait = TcpLinger { socket, deadline };
         (!wait.ready()).then_some(wait)
     }
@@ -1166,9 +1168,9 @@ impl Socket {
             self.namespace.refresh_native();
             let graph = self.namespace.graph.read().unwrap();
             let owned_ip = match info.address {
-                std::net::IpAddr::V6(ip) => ip
+                core::net::IpAddr::V6(ip) => ip
                     .to_ipv4_mapped()
-                    .map_or(info.address, std::net::IpAddr::V4),
+                    .map_or(info.address, core::net::IpAddr::V4),
                 ip => ip,
             };
             if info.interface != 0 {

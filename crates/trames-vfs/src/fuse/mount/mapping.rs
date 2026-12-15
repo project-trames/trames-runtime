@@ -42,7 +42,7 @@ impl Mapping {
             _executor: executor,
         })
     }
-    fn bytes(&self) -> std::result::Result<Arc<SharedPage>, MemoryError> {
+    fn bytes(&self) -> core::result::Result<Arc<SharedPage>, MemoryError> {
         self.source.load()
     }
     fn changed(&self) {
@@ -136,7 +136,7 @@ impl PageBacking for Mapping {
     fn native_resident(&self) -> bool {
         self.page.valid()
     }
-    fn check(&self, address: u64) -> std::result::Result<(), MemoryError> {
+    fn check(&self, address: u64) -> core::result::Result<(), MemoryError> {
         self.file
             .attr
             .check()
@@ -147,11 +147,11 @@ impl PageBacking for Mapping {
         }
         Ok(())
     }
-    fn read(&self, offset: usize, output: &mut [u8]) -> std::result::Result<(), MemoryError> {
+    fn read(&self, offset: usize, output: &mut [u8]) -> core::result::Result<(), MemoryError> {
         self.bytes()?.copy_read(offset, output);
         Ok(())
     }
-    fn write(&self, offset: usize, bytes: &[u8]) -> std::result::Result<(), MemoryError> {
+    fn write(&self, offset: usize, bytes: &[u8]) -> core::result::Result<(), MemoryError> {
         if !self.writable {
             return Err(MemoryError::BackingIo(13));
         }
@@ -164,7 +164,7 @@ impl PageBacking for Mapping {
         offset: usize,
         len: usize,
         read: &mut dyn FnMut(&[u8]),
-    ) -> std::result::Result<bool, MemoryError> {
+    ) -> core::result::Result<bool, MemoryError> {
         self.bytes()?.with_read(offset, len, read);
         Ok(true)
     }
@@ -173,7 +173,7 @@ impl PageBacking for Mapping {
         offset: usize,
         len: usize,
         write: &mut dyn FnMut(&mut [u8]),
-    ) -> std::result::Result<bool, MemoryError> {
+    ) -> core::result::Result<bool, MemoryError> {
         if !self.writable {
             return Err(MemoryError::BackingIo(13));
         }
@@ -181,20 +181,20 @@ impl PageBacking for Mapping {
         self.changed();
         Ok(true)
     }
-    fn publish_write(&self, _: usize, _: usize) -> std::result::Result<(), MemoryError> {
+    fn publish_write(&self, _: usize, _: usize) -> core::result::Result<(), MemoryError> {
         if !self.writable {
             return Err(MemoryError::BackingIo(13));
         }
         self.changed();
         Ok(())
     }
-    fn sync(&self) -> std::result::Result<(), MemoryError> {
+    fn sync(&self) -> core::result::Result<(), MemoryError> {
         if self.writable {
             return Err(MemoryError::BackingIo(95));
         }
         Ok(())
     }
-    fn sync_resource(&self) -> Option<std::result::Result<Arc<dyn SyncResource>, MemoryError>> {
+    fn sync_resource(&self) -> Option<core::result::Result<Arc<dyn SyncResource>, MemoryError>> {
         if !self.writable {
             return None;
         }
@@ -247,7 +247,7 @@ impl PageBacking for Mapping {
     fn executable(&self) -> bool {
         self.file.mount.flags.get() & mounts::MS_NOEXEC == 0
     }
-    fn next_page(&self, pages: u64) -> std::result::Result<Arc<dyn PageBacking>, MemoryError> {
+    fn next_page(&self, pages: u64) -> core::result::Result<Arc<dyn PageBacking>, MemoryError> {
         let index = self
             .index
             .checked_add(pages)

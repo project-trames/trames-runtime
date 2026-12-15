@@ -2,7 +2,8 @@
 //! Bounded cross-mm copies serviced by the original address-space owner.
 //! Only Memory can publish a target. A read-only proc report cannot create one.
 use super::*;
-use std::sync::{Arc, Mutex, Weak};
+use alloc::{sync::Arc, sync::Weak};
+use std::sync::Mutex;
 use trames_shared::{IoSignal, IoSubscription, Readiness};
 
 #[derive(Clone)]
@@ -75,7 +76,7 @@ impl trames_shared::ResourceWait for TargetPage {
         );
         subscriptions
     }
-    fn deadline(&self) -> Option<std::time::Instant> {
+    fn deadline(&self) -> Option<trames_shared::time::Instant> {
         self.page.deadline()
     }
 }
@@ -357,7 +358,7 @@ impl TransferRequest {
         let mut slot = self.slot.lock().unwrap();
         if matches!(slot.state, TransferState::Completed(_)) {
             let TransferState::Completed(result) =
-                std::mem::replace(&mut slot.state, TransferState::Consumed)
+                core::mem::replace(&mut slot.state, TransferState::Consumed)
             else {
                 unreachable!()
             };
@@ -375,7 +376,7 @@ impl TransferRequest {
                 TransferState::Waiting { report, wait, .. } => (report.clone(), wait.clone()),
                 TransferState::Completed(_) => {
                     let TransferState::Completed(result) =
-                        std::mem::replace(&mut slot.state, TransferState::Consumed)
+                        core::mem::replace(&mut slot.state, TransferState::Consumed)
                     else {
                         unreachable!()
                     };
@@ -395,7 +396,7 @@ impl TransferRequest {
             return TransferProgress::Pending;
         }
         let TransferState::Waiting { data, done, .. } =
-            std::mem::replace(&mut slot.state, TransferState::Consumed)
+            core::mem::replace(&mut slot.state, TransferState::Consumed)
         else {
             unreachable!()
         };
@@ -415,7 +416,7 @@ impl TransferRequest {
     fn finish(&self, report: &MemoryReport, memory: Option<&mut Memory>) {
         // A spurious caller wake can check completion while this owner's
         // guest file or memory access runs. Keep the result lock out of I/O.
-        let queued = std::mem::replace(
+        let queued = core::mem::replace(
             &mut self.slot.lock().unwrap().state,
             TransferState::Consumed,
         );
@@ -506,7 +507,7 @@ impl MemoryReport {
     }
     pub(super) fn finish_transfers(&self, mut memory: Option<&mut Memory>) {
         if let Some(queue) = self.0.transfers.get() {
-            let batch = std::mem::take(&mut *queue.queued.lock().unwrap());
+            let batch = core::mem::take(&mut *queue.queued.lock().unwrap());
             if memory.is_none() {
                 if let Some(retired) = queue.retired.get() {
                     retired.notify_atomic();
@@ -595,7 +596,7 @@ mod tests {
         let mut mm = Memory::default();
         mm.map(0x1000, PAGE_SIZE, Permissions::RX).unwrap();
         mm.memory_report().bind_read_waker(Arc::new(|_| {}));
-        let finished = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+        let finished = Arc::new(core::sync::atomic::AtomicUsize::new(usize::MAX));
         let output = finished.clone();
         let request = mm
             .transfer_target()
@@ -614,7 +615,7 @@ mod tests {
         assert_eq!(request.take(), Some(Ok(b"ab".to_vec())));
         assert_eq!(mm.read_array::<2>(0x1ffe).unwrap(), *b"ab");
         assert!(mm.write_array(0x1ffe, *b"xy").is_err());
-        let cancelled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancelled = Arc::new(core::sync::atomic::AtomicUsize::new(0));
         let count = cancelled.clone();
         let request = mm
             .transfer_target()

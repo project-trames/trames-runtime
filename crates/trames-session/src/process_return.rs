@@ -13,8 +13,8 @@ pub(super) fn publish<C: Cpu>(
 ) -> Published {
     Kernel::<C>::log_worker_diagnostics(p, &done);
     p.linux.vfs.sync_task_namespaces();
-    p.cpu = std::mem::take(&mut done.cpu);
-    p.trace = std::mem::take(&mut done.trace);
+    p.cpu = core::mem::take(&mut done.cpu);
+    p.trace = core::mem::take(&mut done.trace);
     p.pending_entry = done.pending_entry.take();
     p.signals.finish_io();
     if let Some(entry) = done.seccomp_entry.take() {
@@ -101,7 +101,7 @@ pub(super) fn publish<C: Cpu>(
         p.state = State::Zombie(status);
     }
     let group = p.signals.io.lifecycle().clone();
-    let mut groups = std::mem::take(&mut done.exit_groups);
+    let mut groups = core::mem::take(&mut done.exit_groups);
     if group.termination().is_some() {
         groups.push(group);
     }

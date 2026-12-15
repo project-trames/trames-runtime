@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unreached anonymous addresses own range metadata, not page descriptors.
 use super::*;
-use std::sync::{Arc, Mutex};
+use alloc::sync::Arc;
+use std::sync::Mutex;
 
 pub(super) struct Resident {
     pub bytes: Arc<SharedPage>,
@@ -18,7 +19,7 @@ struct NativeRange {
     charge: Arc<crate::cgroup_memory::NativeCharge>,
     cow_epoch: u64,
 }
-impl std::ops::Deref for NativeRange {
+impl core::ops::Deref for NativeRange {
     type Target = dyn crate::HardwareRange;
     fn deref(&self) -> &Self::Target {
         self.storage.as_ref()
@@ -46,7 +47,7 @@ fn store_shard(base: u64) -> usize {
 impl Store {
     fn new(account: Arc<Account>) -> Arc<Self> {
         Arc::new(Self {
-            pages: std::array::from_fn(|_| parking_lot::RwLock::new(BTreeMap::new())),
+            pages: core::array::from_fn(|_| parking_lot::RwLock::new(BTreeMap::new())),
             native: account
                 .native_allowed()
                 .then(|| Mutex::new(NativeRanges::default())),
@@ -577,7 +578,7 @@ impl Anonymous {
         out.extend(self.ranges.range(start..end).map(|(&base, r)| (base, r)));
         out
     }
-    pub fn fork(&self, account: &std::sync::Arc<residency::Account>) -> Self {
+    pub fn fork(&self, account: &alloc::sync::Arc<residency::Account>) -> Self {
         Self {
             live: Default::default(),
             ranges: self
@@ -659,7 +660,7 @@ impl Memory {
             });
         }
     }
-    pub(super) fn anonymous_index_changes(&self) -> Vec<std::ops::Range<u64>> {
+    pub(super) fn anonymous_index_changes(&self) -> Vec<core::ops::Range<u64>> {
         let mut ranges = self.parallel_anonymous_changes.clone();
         ranges.extend(self.anonymous_retired.iter().map(|r| r.start..r.end));
         ranges.extend(
@@ -668,7 +669,7 @@ impl Memory {
                 .map(|&base| base..base + PAGE_SIZE),
         );
         ranges.sort_unstable_by_key(|r| r.start);
-        let mut merged: Vec<std::ops::Range<u64>> = Vec::new();
+        let mut merged: Vec<core::ops::Range<u64>> = Vec::new();
         for r in ranges {
             if let Some(last) = merged.last_mut() {
                 if r.start <= last.end {
@@ -824,9 +825,9 @@ mod tests {
         #[repr(align(4096))]
         struct Bytes([u8; 4096]);
         struct Probe {
-            bytes: Box<std::cell::UnsafeCell<Bytes>>,
+            bytes: Box<core::cell::UnsafeCell<Bytes>>,
             base: u64,
-            store: std::sync::Weak<Store>,
+            store: alloc::sync::Weak<Store>,
             retired: Arc<Mutex<Vec<(u64, bool)>>>,
         }
         // SAFETY: retained aligned test bytes; no concurrent byte actor runs.
@@ -834,7 +835,7 @@ mod tests {
         unsafe impl Sync for Probe {}
         unsafe impl crate::HardwareStorage for Probe {
             fn pointer(&self) -> *mut u8 {
-                unsafe { std::ptr::addr_of_mut!((*self.bytes.get()).0).cast() }
+                unsafe { core::ptr::addr_of_mut!((*self.bytes.get()).0).cast() }
             }
             fn physical_address(&self) -> u64 {
                 self.base
@@ -855,7 +856,7 @@ mod tests {
         let expected: Vec<_> = (1..257).map(|i| (i * PAGE_SIZE, true)).collect();
         for &(base, _) in &expected {
             let bytes = SharedPage::from_hardware(Arc::new(Probe {
-                bytes: Box::new(std::cell::UnsafeCell::new(Bytes([0; 4096]))),
+                bytes: Box::new(core::cell::UnsafeCell::new(Bytes([0; 4096]))),
                 base,
                 store: Arc::downgrade(&store),
                 retired: retired.clone(),
@@ -1227,7 +1228,7 @@ mod tests {
 mod native_tests {
     use super::*;
     use crate::{parallel::Registry, CpuMemory, HardwareRange, HardwareStorage};
-    use std::sync::atomic::AtomicUsize;
+    use core::sync::atomic::AtomicUsize;
     struct Native {
         length: usize,
         pointer: usize,
@@ -1239,8 +1240,8 @@ mod native_tests {
             Self::with_len(HARDWARE_MAPPING_CHUNK_SIZE as usize)
         }
         fn with_len(length: usize) -> Arc<Self> {
-            let layout = std::alloc::Layout::from_size_align(length, PAGE_SIZE as usize).unwrap();
-            let pointer = unsafe { std::alloc::alloc_zeroed(layout) };
+            let layout = core::alloc::Layout::from_size_align(length, PAGE_SIZE as usize).unwrap();
+            let pointer = unsafe { alloc::alloc::alloc_zeroed(layout) };
             assert!(!pointer.is_null());
             Arc::new(Self {
                 length,
@@ -1253,9 +1254,9 @@ mod native_tests {
     impl Drop for Native {
         fn drop(&mut self) {
             unsafe {
-                std::alloc::dealloc(
+                alloc::alloc::dealloc(
                     self.pointer as *mut _,
-                    std::alloc::Layout::from_size_align(self.length, PAGE_SIZE as usize).unwrap(),
+                    core::alloc::Layout::from_size_align(self.length, PAGE_SIZE as usize).unwrap(),
                 );
             }
         }

@@ -119,17 +119,17 @@ fn word(bytes: &[u8], index: usize) -> u64 {
 #[test]
 #[ignore = "requires native Linux/amd64 ptrace of an owned child"]
 fn native_linux_regset_wire_and_partial_effects_match_task_contract() {
-    assert_eq!(std::mem::size_of::<libc::user_regs_struct>(), 216);
+    assert_eq!(core::mem::size_of::<libc::user_regs_struct>(), 216);
     assert_eq!(
-        std::mem::offset_of!(libc::user_regs_struct, orig_rax),
+        core::mem::offset_of!(libc::user_regs_struct, orig_rax),
         15 * 8
     );
-    assert_eq!(std::mem::offset_of!(libc::user_regs_struct, rip), 16 * 8);
+    assert_eq!(core::mem::offset_of!(libc::user_regs_struct, rip), 16 * 8);
     assert_eq!(
-        std::mem::offset_of!(libc::user_regs_struct, fs_base),
+        core::mem::offset_of!(libc::user_regs_struct, fs_base),
         21 * 8
     );
-    assert_eq!(std::mem::size_of::<libc::user_fpregs_struct>(), 512);
+    assert_eq!(core::mem::size_of::<libc::user_fpregs_struct>(), 512);
     let child = child(0);
     let mut gp = [0u8; 216];
     assert_eq!(regset(&child, false, 1, &mut gp, 4096), Ok(216));
@@ -192,7 +192,7 @@ fn native_linux_bad_sigreturn_uses_zero_result_and_si_kernel() {
                 (99, 0x400003, 0x8000)
             );
         }
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let mut info: libc::siginfo_t = unsafe { core::mem::zeroed() };
         assert_ne!(
             unsafe { libc::ptrace(libc::PTRACE_GETSIGINFO, child.0, 0usize, &raw mut info) },
             -1

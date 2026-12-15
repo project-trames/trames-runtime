@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Retained sealed memfd allocations for CPU/device imports, with real host pages.
 use super::SharedMapping;
-use std::{
-    io,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    ptr,
-    sync::Arc,
-};
+use alloc::sync::Arc;
+use core::ptr;
+use std::{io, os::fd::AsRawFd, os::fd::FromRawFd, os::fd::OwnedFd};
 struct Allocation {
     pointer: usize,
     length: usize,

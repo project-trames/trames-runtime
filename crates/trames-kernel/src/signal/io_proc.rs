@@ -116,8 +116,8 @@ impl IoTask {
     }
     pub fn finish_accounting(
         &self,
-        began: std::time::Instant,
-        elapsed: std::time::Duration,
+        began: trames_shared::time::Instant,
+        elapsed: core::time::Duration,
         cpu: usize,
     ) {
         self.proc_view.finish_accounting(began, elapsed, cpu);

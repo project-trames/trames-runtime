@@ -4,7 +4,7 @@ use super::*;
 
 #[derive(Default)]
 pub(in super::super) struct Rename {
-    busy: std::sync::atomic::AtomicBool,
+    busy: core::sync::atomic::AtomicBool,
     changed: Arc<Readiness>,
 }
 pub(in super::super) struct RenameLease(Arc<Rename>);

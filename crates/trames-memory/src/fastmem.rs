@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Non-executable fastmem VA and compact, signal-safe generated-code recovery.
 //! Physical page ownership remains in CpuMemory; this module never grants RAM.
-use std::{
+use core::{
     ptr::NonNull,
     sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
 };
@@ -40,7 +40,7 @@ impl FastmemReservation {
         .map_err(|_| std::io::Error::other("fastmem VA budget"))?;
         let raw = unsafe {
             libc::mmap(
-                std::ptr::null_mut(),
+                core::ptr::null_mut(),
                 reserved,
                 libc::PROT_NONE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
@@ -167,16 +167,16 @@ struct Table {
 struct Node {
     entries: [AtomicPtr<()>; 512],
 }
-static ROOT: [AtomicPtr<()>; 256] = [const { AtomicPtr::new(std::ptr::null_mut()) }; 256];
+static ROOT: [AtomicPtr<()>; 256] = [const { AtomicPtr::new(core::ptr::null_mut()) }; 256];
 fn child<const ALLOCATE: bool>(slot: &AtomicPtr<()>) -> Option<&'static Node> {
     let mut pointer = slot.load(Ordering::Acquire);
     if pointer.is_null() && ALLOCATE {
         let fresh = Box::into_raw(Box::new(Node {
-            entries: [const { AtomicPtr::new(std::ptr::null_mut()) }; 512],
+            entries: [const { AtomicPtr::new(core::ptr::null_mut()) }; 512],
         }))
         .cast();
         pointer = match slot.compare_exchange(
-            std::ptr::null_mut(),
+            core::ptr::null_mut(),
             fresh,
             Ordering::AcqRel,
             Ordering::Acquire,
@@ -270,7 +270,7 @@ impl FastmemCode {
             let slot = page_slot::<true>(page)
                 .ok_or_else(|| std::io::Error::other("unsupported fastmem code address"))?;
             slot.compare_exchange(
-                std::ptr::null_mut(),
+                core::ptr::null_mut(),
                 table.cast(),
                 Ordering::Release,
                 Ordering::Relaxed,
@@ -286,7 +286,7 @@ impl Drop for FastmemCode {
         for &slot in &self.slots {
             // SAFETY: these leaf slots belong to process-lifetime radix Nodes.
             unsafe { &*(slot as *const AtomicPtr<()>) }
-                .store(std::ptr::null_mut(), Ordering::Release);
+                .store(core::ptr::null_mut(), Ordering::Release);
         }
     }
 }
@@ -321,7 +321,7 @@ mod tests {
         let pages = WORKERS * PAGES_PER_WORKER;
         let raw = unsafe {
             libc::mmap(
-                std::ptr::null_mut(),
+                core::ptr::null_mut(),
                 pages * granule,
                 libc::PROT_NONE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
@@ -392,7 +392,7 @@ mod tests {
         let granule = crate::host_mapping_granule();
         let page = unsafe {
             libc::mmap(
-                std::ptr::null_mut(),
+                core::ptr::null_mut(),
                 granule * 3,
                 libc::PROT_NONE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,

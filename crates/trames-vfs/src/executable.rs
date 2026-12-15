@@ -18,7 +18,7 @@ pub(super) struct WriteAccess {
 
 impl Inode {
     fn claim_text_access(&self, writer: bool) -> Result<()> {
-        use std::sync::atomic::Ordering;
+        use core::sync::atomic::Ordering;
         self.text_users
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |users| {
                 if writer && users >= 0 {
@@ -72,19 +72,19 @@ impl Drop for WriteAccess {
     fn drop(&mut self) {
         self.node
             .text_users
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            .fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
     }
 }
 impl Drop for ExecutingFile {
     fn drop(&mut self) {
         for node in &self.1 {
             node.text_users
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         self.0
             .node
             .text_users
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -171,7 +171,7 @@ impl ExecutableRead {
         if !self.bytes.is_empty() {
             self.file.notification.path_event(inotify::ACCESS);
         }
-        Ok(Some(std::mem::take(&mut self.bytes)))
+        Ok(Some(core::mem::take(&mut self.bytes)))
     }
 }
 
@@ -207,7 +207,7 @@ impl Vfs {
                 .mount_resources
                 .borrow()
                 .iter()
-                .filter_map(std::sync::Weak::upgrade)
+                .filter_map(alloc::sync::Weak::upgrade)
                 .any(|mount| external(&mount.fs))
         {
             return Ok(None);
@@ -406,11 +406,11 @@ impl ExecutableFile {
             if let Err(error) = source.claim_text_access(false) {
                 self.node
                     .text_users
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 for old in sources {
                     let old: NodeRef = old;
                     old.text_users
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 }
                 return Err(error);
             }
@@ -468,8 +468,8 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "trames-resident-exec-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            trames_shared::time::SystemTime::now()
+                .duration_since(trames_shared::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
@@ -597,8 +597,8 @@ mod tests {
         let directory = std::env::temp_dir().join(format!(
             "trames-memfd-exe-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            trames_shared::time::SystemTime::now()
+                .duration_since(trames_shared::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));

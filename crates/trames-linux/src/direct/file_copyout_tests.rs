@@ -305,7 +305,7 @@ fn stat_output_keeps_its_inline_body_and_copied_prefix_across_a_page_wait() {
     page.finish();
     assert_eq!(copy.progress(&mut memory), Ok(Ok(0)));
     let bytes = memory
-        .read_array::<{ std::mem::size_of::<crate::stat_abi::Bytes>() }>(address)
+        .read_array::<{ core::mem::size_of::<crate::stat_abi::Bytes>() }>(address)
         .unwrap();
     assert_eq!(&bytes[..2], b"XY");
     assert_eq!(bytes[2..], expected[2..]);

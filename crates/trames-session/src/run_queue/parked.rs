@@ -6,7 +6,7 @@ use trames_kernel::parked::{Interest, Wait};
 pub(super) type Parked<C> = trames_kernel::parked::Parked<Box<Job<C>>>;
 
 impl<C: Cpu> Wait for Box<Job<C>> {
-    type Time = std::time::Instant;
+    type Time = trames_shared::time::Instant;
 
     fn deadline(&self) -> Option<Self::Time> {
         self.wake_deadline()

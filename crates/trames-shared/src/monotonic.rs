@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Linux monotonic time stops while the embedding suspends the whole guest.
+use crate::time::Instant;
 use crate::{IoSignal, IoSubscription, Readiness};
-use std::{
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex, OnceLock, Weak,
-    },
-    time::{Duration, Instant},
-};
+use alloc::{sync::Arc, sync::Weak};
+use core::{sync::atomic::AtomicU64, sync::atomic::Ordering, time::Duration};
+use std::{sync::Mutex, sync::OnceLock};
 
 /// Active sessions share this handle across forks, exec and accepted waits.
 /// A standalone resource uses the host monotonic clock directly.

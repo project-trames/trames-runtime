@@ -32,7 +32,7 @@ impl CpuClock {
         } else {
             let task = directory
                 .proc_task(caller.tid())
-                .filter(|t| std::ptr::eq(t.as_ref(), caller))
+                .filter(|t| core::ptr::eq(t.as_ref(), caller))
                 .ok_or(Errno(3))?;
             (
                 Owner::Thread(Arc::downgrade(&task)),

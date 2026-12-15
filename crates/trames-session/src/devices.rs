@@ -12,14 +12,15 @@ fn notification(
     events: Option<&NativeEvents>,
     memory: &impl CpuMemory,
     address: u64,
-) -> Result<Option<std::sync::Arc<dyn Fn() + Send + Sync>>, MemoryError> {
+) -> Result<Option<alloc::sync::Arc<dyn Fn() + Send + Sync>>, MemoryError> {
     // Preserve the original FD lookup before reading the rest of the record.
     let fd = memory.read_u64(address)?;
     Ok(u32::try_from(fd)
         .ok()
         .and_then(|fd| events?.event(fd).ok())
         .map(|event| {
-            std::sync::Arc::new(move || event.notify()) as std::sync::Arc<dyn Fn() + Send + Sync>
+            alloc::sync::Arc::new(move || event.notify())
+                as alloc::sync::Arc<dyn Fn() + Send + Sync>
         }))
 }
 struct AudioNotification(trames_vfs::NativeEvent);
@@ -29,7 +30,7 @@ impl trames_audio::Notification for AudioNotification {
     }
     fn register(
         &self,
-        source: std::sync::Weak<dyn trames_shared::ReadinessDriver>,
+        source: alloc::sync::Weak<dyn trames_shared::ReadinessDriver>,
     ) -> std::io::Result<()> {
         self.0.attach_source(source);
         Ok(())
@@ -48,7 +49,7 @@ pub(super) fn audio(
         let Some(event) = u32::try_from(fd).ok().and_then(|fd| events?.event(fd).ok()) else {
             return Ok((-22i64) as u64);
         };
-        Some(std::sync::Arc::new(AudioNotification(event)) as trames_audio::Notify)
+        Some(alloc::sync::Arc::new(AudioNotification(event)) as trames_audio::Notify)
     } else {
         None
     };
@@ -78,7 +79,7 @@ pub(super) fn audio_for_guest(
 pub(super) fn video(
     context: &trames_video::Context,
     events: Option<&NativeEvents>,
-    images: Option<&std::sync::Arc<dyn trames_graphics::ImageFds>>,
+    images: Option<&alloc::sync::Arc<dyn trames_graphics::ImageFds>>,
     memory: &mut impl CpuMemory,
     op: u64,
     address: u64,

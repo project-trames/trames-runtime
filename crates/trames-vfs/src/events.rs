@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! In-process event descriptors. No guest descriptor is a host descriptor.
 use super::*;
-use std::time::{Duration, Instant};
+use core::time::Duration;
+use trames_shared::time::Instant;
 
 pub(super) enum Anonymous {
     Userfault(Arc<trames_memory::userfault::UserfaultFile>),
@@ -314,7 +315,7 @@ impl Vfs {
                 timers.into_values().collect::<Vec<_>>().into()
             })
             .iter()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(alloc::sync::Weak::upgrade)
             .filter_map(|timer| timer.deadline())
             .min()
     }

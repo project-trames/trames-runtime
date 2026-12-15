@@ -7,7 +7,7 @@ use super::*;
 #[derive(Clone)]
 pub struct LocalConnection {
     client: Arc<LocalResource>,
-    peer: std::sync::Weak<LocalResource>,
+    peer: alloc::sync::Weak<LocalResource>,
     readiness: Arc<Readiness>,
     identity: LocalIdentity,
 }
@@ -249,7 +249,7 @@ impl Vfs {
                 .borrow()
                 .abstract_names
                 .get(&(socket.kind, name))
-                .and_then(std::sync::Weak::upgrade)
+                .and_then(alloc::sync::Weak::upgrade)
                 .ok_or(Errno(111))?
         } else {
             let p = self.resolve_final(-100, &name[2..name.len() - 1], true)?;
@@ -272,7 +272,10 @@ impl Vfs {
                 .landlock
                 .allows_scope(&peer.domain, landlock::ABSTRACT_UNIX_SOCKET)
             && !(socket.kind == 2
-                && std::sync::Weak::ptr_eq(&socket.datagram_peer.borrow(), &Arc::downgrade(&peer)))
+                && alloc::sync::Weak::ptr_eq(
+                    &socket.datagram_peer.borrow(),
+                    &Arc::downgrade(&peer),
+                ))
         {
             return Err(Errno(1));
         }

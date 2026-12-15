@@ -2,16 +2,13 @@
 //! Virtual processes and continuous parallel CPU execution. Guest fork/exec stay virtual.
 use super::{Exit, Runtime, RuntimeError};
 use crate::profile::{Cpu, SliceOutcome};
-use std::{
-    cell::RefCell,
-    collections::BTreeMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use alloc::{collections::BTreeMap, sync::Arc};
+use core::{cell::RefCell, time::Duration};
 #[cfg(all(test, trames_interpreter_conformance))]
 use trames_engine::Cpu as CpuBackend;
 #[cfg(all(test, trames_interpreter_conformance))]
 use trames_linux::{OutputFd, TerminalEvent};
+use trames_shared::time::Instant;
 #[path = "process_host.rs"]
 mod host;
 /// The same guest fault classification is used by source and owner delivery.
@@ -149,7 +146,7 @@ enum State {
     Child(Arc<crate::run_queue::ChildWait>),
     Delivery(Arc<crate::run_queue::Delivery>),
     Futex {
-        wait: std::sync::Arc<crate::futex::Wait>,
+        wait: alloc::sync::Arc<crate::futex::Wait>,
         deadline: Option<crate::futex::Deadline>,
     },
     #[cfg_attr(
@@ -216,7 +213,7 @@ pub(crate) struct Process<C: Cpu> {
     space: crate::space::Native,
     #[cfg(all(test, trames_interpreter_conformance))]
     rekey: Option<u32>,
-    membarrier_registered: Arc<std::sync::atomic::AtomicU32>,
+    membarrier_registered: Arc<core::sync::atomic::AtomicU32>,
     limits: Arc<trames_kernel::limits::Limits>,
     oom: Arc<trames_vfs::OomTask>,
     seccomp: seccomp::Seccomp,
@@ -710,9 +707,9 @@ impl<C: Cpu> Process<C> {
             },
             #[cfg(all(test, trames_interpreter_conformance))]
             rekey: None,
-            membarrier_registered: Arc::new(std::sync::atomic::AtomicU32::new(
+            membarrier_registered: Arc::new(core::sync::atomic::AtomicU32::new(
                 self.membarrier_registered
-                    .load(std::sync::atomic::Ordering::Relaxed),
+                    .load(core::sync::atomic::Ordering::Relaxed),
             )),
             limits,
             oom: Arc::new(self.oom.fork()),
@@ -786,7 +783,7 @@ struct HostContext {
     directory: Arc<trames_kernel::signal::IoDirectory>,
 }
 #[cfg(all(test, trames_interpreter_conformance))]
-type EpochObserver<C> = Arc<std::sync::OnceLock<std::sync::Weak<crate::run_queue::Epoch<C>>>>;
+type EpochObserver<C> = Arc<std::sync::OnceLock<alloc::sync::Weak<crate::run_queue::Epoch<C>>>>;
 
 pub(crate) struct Kernel<C: Cpu> {
     host_launches: Arc<host::Launches<C>>,
@@ -805,7 +802,7 @@ pub(crate) struct Kernel<C: Cpu> {
     source_completed: bool,
     futexes: crate::futex::Futexes,
     #[cfg(all(test, trames_interpreter_conformance))]
-    futex_ready: Vec<std::sync::Arc<crate::futex::Ticket>>,
+    futex_ready: Vec<alloc::sync::Arc<crate::futex::Ticket>>,
     parallel_memory: trames_memory::parallel::Registry,
     parallel_rounds: u64,
     cohort_return_syscalls: BTreeMap<u32, u64>,
@@ -878,7 +875,7 @@ pub(crate) struct Kernel<C: Cpu> {
     profile_syscalls: bool,
     idle: Duration,
     load: Arc<std::sync::Mutex<crate::proc_views::Load>>,
-    next_resource: Arc<std::sync::atomic::AtomicU64>,
+    next_resource: Arc<core::sync::atomic::AtomicU64>,
     timers: Arc<trames_kernel::timers::Timers>,
     native: trames_accel::native::Registry,
     gpu_budget: trames_vulkan::Budget,
@@ -1203,8 +1200,8 @@ impl<C: Cpu> Kernel<C> {
     fn resource_id(&self) -> u64 {
         self.next_resource
             .try_update(
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
+                core::sync::atomic::Ordering::Relaxed,
+                core::sync::atomic::Ordering::Relaxed,
                 |id| id.checked_add(1),
             )
             .expect("resource identity overflow")
@@ -1319,7 +1316,7 @@ impl<C: Cpu> Kernel<C> {
         // Do not cache across requests; hardware can populate/reclaim pages
         // without changing the guest mapping generation.
         let mut resident = BTreeMap::new();
-        let mut live = std::collections::BTreeSet::new();
+        let mut live = alloc::collections::BTreeSet::new();
         let mut observe = |task: &Process<C>| {
             let owner = task.memory.instruction_identity().0;
             resident.entry(owner).or_insert_with(|| {
@@ -3746,14 +3743,14 @@ impl<C: Cpu> Kernel<C> {
             pair.flush_echo();
             if pair
                 .host_resize_pending
-                .swap(false, std::sync::atomic::Ordering::Relaxed)
+                .swap(false, core::sync::atomic::Ordering::Relaxed)
             {
                 pair.host_signals
-                    .fetch_or(1 << 27, std::sync::atomic::Ordering::Relaxed);
+                    .fetch_or(1 << 27, core::sync::atomic::Ordering::Relaxed);
             }
             let signals = pair
                 .host_signals
-                .swap(0, std::sync::atomic::Ordering::Relaxed);
+                .swap(0, core::sync::atomic::Ordering::Relaxed);
             if signals != 0 {
                 let tty = pair.terminal.borrow();
                 for (pid, mut process) in self.processes.iter_mut() {
@@ -3769,10 +3766,12 @@ impl<C: Cpu> Kernel<C> {
                     }
                 }
             }
-            if pair.master_alive.load(std::sync::atomic::Ordering::Relaxed)
+            if pair
+                .master_alive
+                .load(core::sync::atomic::Ordering::Relaxed)
                 || pair
                     .hangup_notified
-                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+                    .swap(true, core::sync::atomic::Ordering::Relaxed)
             {
                 continue;
             }
@@ -4255,7 +4254,7 @@ impl<C: Cpu> Kernel<C> {
         ready.rotate_left(rotate);
         // Freeze a complete execution cohort before launch. Retained blocked
         // Views may move to a worker on wake, but are never cloned mid-epoch.
-        let vms: std::collections::BTreeSet<_> = ready
+        let vms: alloc::collections::BTreeSet<_> = ready
             .iter()
             .map(|id| self.processes.read(id).vm_id)
             .collect();
@@ -4358,7 +4357,7 @@ impl<C: Cpu> Kernel<C> {
         // Original sleeping actors remain addressable by futexes, deadlines and
         // signals even when no runnable CPU selected their mm. Register their
         // wait metadata now; byte/hardware Views are prepared only on a wake.
-        let warm: std::collections::BTreeSet<_> = members.iter().map(|(id, _)| *id).collect();
+        let warm: alloc::collections::BTreeSet<_> = members.iter().map(|(id, _)| *id).collect();
         let mut dormant: Vec<_> = self
             .processes
             .iter()
@@ -4423,7 +4422,7 @@ impl<C: Cpu> Kernel<C> {
                 .map_err(|_| RuntimeError::Arguments("cannot start CPU worker"))?;
         }
         let control =
-            std::sync::Arc::new(crate::workers::Control::with_budget(remaining, terminal));
+            alloc::sync::Arc::new(crate::workers::Control::with_budget(remaining, terminal));
         let epoch = crate::run_queue::Epoch::<C>::with_events(
             control.clone(),
             self.workers.events(),
@@ -4473,7 +4472,7 @@ impl<C: Cpu> Kernel<C> {
         // No cached connection/policy decision survives into guest execution.
         drop(network_epoch);
         #[cfg(all(test, trames_interpreter_conformance))]
-        let owned_waiters: std::collections::BTreeSet<_> =
+        let owned_waiters: alloc::collections::BTreeSet<_> =
             members.iter().map(|(id, _)| *id).collect();
         epoch.assign(chosen);
         for &(_, slot) in chosen {
@@ -4493,7 +4492,7 @@ impl<C: Cpu> Kernel<C> {
             {
                 checkpoint_error = None;
                 let mut deadline = Instant::now() + timeout;
-                proc_waits = std::mem::take(&mut self.proc_owner_waits);
+                proc_waits = core::mem::take(&mut self.proc_owner_waits);
                 if let Some(source) = &self.proc_source {
                     let reads = source.take_reads();
                     checkpoint_error = self
@@ -4812,7 +4811,7 @@ impl<C: Cpu> Kernel<C> {
             let began = Instant::now();
             // Source returns committed quiescent mms or retained their real idle
             // dependency. Live wrappers publish the remaining ordinary cohort work.
-            let mut committed = std::collections::BTreeSet::new();
+            let mut committed = alloc::collections::BTreeSet::new();
             for &(id, _) in &members {
                 let Some(mut p) = self.processes.get_mut(&id) else {
                     continue;
@@ -5013,13 +5012,13 @@ impl<C: Cpu> Kernel<C> {
     #[cfg(all(test, trames_interpreter_conformance))]
     fn parallel_timeout_for(
         &self,
-        owned_waiters: Option<&std::collections::BTreeSet<u32>>,
+        owned_waiters: Option<&alloc::collections::BTreeSet<u32>>,
     ) -> Duration {
         let now = Instant::now();
         // Bounded host control and affinity fairness even when every guest spins
         // forever. A local instruction poll does not yield to the coordinator.
         let mut timeout = Duration::from_millis(10);
-        let worker_vms: std::collections::BTreeSet<_> = self
+        let worker_vms: alloc::collections::BTreeSet<_> = self
             .processes
             .iter()
             .filter(|(id, p)| !p.frozen(*id) && (p.runnable() || p.worker_gpu_candidate()))
@@ -5227,7 +5226,7 @@ pub(super) fn run<C: Cpu>(
     runtime.linux.vfs.monotonic.epoch(started);
     runtime.linux.set_uring_clock(started);
     super::clock::initialize::<C>(&mut runtime.memory, &mut runtime.linux, started)?;
-    let mut linux = std::mem::replace(&mut runtime.linux, Linux::new(0));
+    let mut linux = core::mem::replace(&mut runtime.linux, Linux::new(0));
     linux.vfs.reset_terminal_task();
     let limits = trames_kernel::limits::Limits::new(&linux.vfs);
     let task_limit = linux.vfs.task_limit_control();
@@ -5255,9 +5254,9 @@ pub(super) fn run<C: Cpu>(
         pending_cpu,
         pending_entry,
         trace: Default::default(),
-        cpu: std::mem::take(&mut runtime.cpu),
+        cpu: core::mem::take(&mut runtime.cpu),
         last_cpu: 0,
-        memory: std::mem::take(&mut runtime.memory),
+        memory: core::mem::take(&mut runtime.memory),
         linux,
         family: Arc::default(),
         parentage: Arc::default(),
@@ -5298,7 +5297,7 @@ pub(super) fn run<C: Cpu>(
         space: Default::default(),
         #[cfg(all(test, trames_interpreter_conformance))]
         rekey: None,
-        membarrier_registered: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        membarrier_registered: Arc::new(core::sync::atomic::AtomicU32::new(0)),
         limits,
         oom: Arc::new(trames_vfs::OomTask::default()),
         seccomp: policy,
@@ -5377,8 +5376,8 @@ pub(super) fn run<C: Cpu>(
         task_ids: Default::default(),
         started,
         instructions: 0,
-        boot_time: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        boot_time: trames_shared::time::SystemTime::now()
+            .duration_since(trames_shared::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs(),
         context_switches: 0,
@@ -5400,7 +5399,7 @@ pub(super) fn run<C: Cpu>(
         profile_syscalls: runtime.profile_syscalls,
         idle: Duration::ZERO,
         load: Arc::default(),
-        next_resource: Arc::new(std::sync::atomic::AtomicU64::new(2)),
+        next_resource: Arc::new(core::sync::atomic::AtomicU64::new(2)),
         timers: Arc::new(trames_kernel::timers::Timers::with_clock(
             root.linux.vfs.monotonic.clone(),
         )),
@@ -5492,11 +5491,11 @@ pub(super) fn run<C: Cpu>(
         peak_parallel_native_calls: kernel
             .workers
             .peak_native
-            .load(std::sync::atomic::Ordering::Relaxed),
+            .load(core::sync::atomic::Ordering::Relaxed),
         peak_parallel_cpus: kernel
             .workers
             .peak
-            .load(std::sync::atomic::Ordering::Relaxed),
+            .load(core::sync::atomic::Ordering::Relaxed),
         parallel_memory_time: kernel.parallel_memory_time,
         parallel_dispatch_time: kernel.parallel_dispatch_time,
         parallel_stop_time: kernel.parallel_stop_time,
@@ -5776,7 +5775,7 @@ mod boundary_tests {
         let master = root.linux.vfs.open_at(-100, b"/dev/ptmx", 2, 0).unwrap();
         let pair = root.linux.vfs.pty(master).unwrap().unwrap().pair.clone();
         pair.locked
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+            .store(false, core::sync::atomic::Ordering::Relaxed);
         let slave = root.linux.vfs.open_pty_peer(master, 2).unwrap();
         root.linux.vfs.dup3(slave, 0, 0).unwrap();
         {

@@ -5,10 +5,10 @@ use crate::{
     netlink::{attr, message},
     NetError, Network,
 };
-use std::net::{IpAddr, Ipv4Addr};
+use core::net::{IpAddr, Ipv4Addr};
 #[path = "rtnetlink_ethernet.rs"]
 mod ethernet;
-type Result<T> = std::result::Result<T, NetError>;
+type Result<T> = core::result::Result<T, NetError>;
 use trames_kernel_net::netlink::{
     attrs, get, ip, octets, repeated_attrs, text, u32v, Link, Prefix, RouteInfo,
 };
@@ -207,7 +207,7 @@ pub(crate) fn request(
         } else {
             request
         };
-    let mut namespaces = std::collections::BTreeMap::new();
+    let mut namespaces = alloc::collections::BTreeMap::new();
     for fd in namespace_fds(request, admin) {
         namespaces.entry(fd).or_insert_with(|| resolve(fd));
     }
@@ -435,7 +435,7 @@ pub(crate) fn request(
                 let target = get(&a, 28).map(|fd| resolve(u32v(fd)?)).transpose()?;
                 if target
                     .as_ref()
-                    .is_some_and(|n| !std::sync::Arc::ptr_eq(&n.1.graph, &namespace.graph))
+                    .is_some_and(|n| !alloc::sync::Arc::ptr_eq(&n.1.graph, &namespace.graph))
                 {
                     return Err(NetError(22));
                 }
@@ -500,7 +500,7 @@ pub(crate) fn request(
                             }
                             let pn = get(&pa, 28).map(|v| resolve(u32v(v)?)).transpose()?;
                             if pn.as_ref().is_some_and(|n| {
-                                !std::sync::Arc::ptr_eq(&n.1.graph, &namespace.graph)
+                                !alloc::sync::Arc::ptr_eq(&n.1.graph, &namespace.graph)
                             }) {
                                 return Err(NetError(22));
                             }
@@ -801,7 +801,12 @@ pub(crate) fn request(
                                     | u128::MAX.checked_shr(dst.prefix.into()).unwrap_or(0)
                             }
                         };
-                        (dst.ip.is_ipv6(), *table, end, std::cmp::Reverse(dst.prefix))
+                        (
+                            dst.ip.is_ipv6(),
+                            *table,
+                            end,
+                            core::cmp::Reverse(dst.prefix),
+                        )
                     });
                     for (table, r) in routes {
                         if (family == 0 || (family == 2) == r.route.destination.ip.is_ipv4())

@@ -16,13 +16,13 @@ enum Namespace {
     Child(Arc<UserSpace>),
 }
 pub(super) struct OverflowIds(
-    [std::sync::atomic::AtomicU32; 2],
+    [core::sync::atomic::AtomicU32; 2],
     pub(super) Arc<perf::Accounts>,
 );
 impl Default for OverflowIds {
     fn default() -> Self {
         Self(
-            [65534, 65534].map(std::sync::atomic::AtomicU32::new),
+            [65534, 65534].map(core::sync::atomic::AtomicU32::new),
             Arc::default(),
         )
     }
@@ -39,8 +39,8 @@ impl OverflowIds {
 pub(super) enum WeakUserNamespace {
     #[default]
     Unspecified,
-    Initial(std::sync::Weak<OverflowIds>),
-    Child(std::sync::Weak<UserSpace>),
+    Initial(alloc::sync::Weak<OverflowIds>),
+    Child(alloc::sync::Weak<UserSpace>),
 }
 impl Default for UserNamespace {
     fn default() -> Self {
@@ -69,8 +69,8 @@ impl mapping::Hierarchy for UserNamespace {
         self.child().map(|ns| &ns.layer)
     }
 }
-impl std::fmt::Debug for UserNamespace {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for UserNamespace {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_tuple("UserNamespace").field(&self.id()).finish()
     }
 }
@@ -284,7 +284,7 @@ impl Vfs {
             b"setgroups" => MapKind::Groups,
             _ => return None,
         };
-        let number = |b: &[u8]| std::str::from_utf8(b).ok()?.parse::<u32>().ok();
+        let number = |b: &[u8]| core::str::from_utf8(b).ok()?.parse::<u32>().ok();
         let pseudo = self.pseudo.borrow();
         let runtime = self.proc_runtime(path, &pseudo.runtime);
         let task = runtime.processes.iter().find(|p| {

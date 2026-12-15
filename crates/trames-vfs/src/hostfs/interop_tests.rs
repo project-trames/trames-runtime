@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::{tests::Fixture, *};
+use core::time::Duration;
 use std::os::fd::AsFd;
-use std::time::{Duration, Instant};
+use trames_shared::time::Instant;
 
 fn events(v: &mut Vfs, fd: u32) -> Vec<(i32, u32, u32, Vec<u8>)> {
     let bytes = v.read(fd, 65536).unwrap();

@@ -48,7 +48,7 @@ impl PressureFile {
             .as_ref()
             .map_or((events & 0x147 | 8, [0; 2]), |monitor| monitor.peek(events))
     }
-    pub(super) fn deadline(&self) -> Option<std::time::Instant> {
+    pub(super) fn deadline(&self) -> Option<trames_shared::time::Instant> {
         self.monitor
             .lock()
             .unwrap()
@@ -186,7 +186,7 @@ mod tests {
         };
         let task = domain.task();
         let _stall = task.stall();
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::thread::sleep(core::time::Duration::from_millis(2));
         assert_eq!(file.peek(2).0, 2);
         let barrier = Arc::new(std::sync::Barrier::new(3));
         let mut pollers = Vec::new();
@@ -217,7 +217,7 @@ mod tests {
             v.epoll_ctl(ep, 1, fd, 2, 77).unwrap();
             let task = domain.task();
             let _stall = task.stall();
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::thread::sleep(core::time::Duration::from_millis(2));
             for _ in 0..2 {
                 assert!(v.epoll_ready_signals(ep, 0, |_, _| Ok(None)).unwrap());
             }

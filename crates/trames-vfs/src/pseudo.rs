@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Runtime-owned pseudo files. These nodes never enter a disk manifest.
 use super::*;
-use std::time::Duration;
+use core::time::Duration;
 
 // /proc/net/route exposes the guest's little-endian in_addr words, even though
 // Rust's u32::from(Ipv4Addr) is a network-order numeric value. to_le() alone is
 // therefore wrong on a little-endian host. Netlink keeps its separate wire ABI.
 fn proc_ipv4_route_row(
     name: &[u8],
-    ip: std::net::Ipv4Addr,
+    ip: core::net::Ipv4Addr,
     prefix: u8,
-    gateway: Option<std::net::Ipv4Addr>,
+    gateway: Option<core::net::Ipv4Addr>,
     metric: u32,
 ) -> String {
     let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
@@ -77,8 +77,9 @@ mod tests {
         ] {
             let device = u64::from_le_bytes(v.stat_fd(fd).unwrap()[..8].try_into().unwrap());
             let data = v.statfs_fd(fd).unwrap();
-            let words: [u64; 15] =
-                std::array::from_fn(|i| u64::from_le_bytes(data[i * 8..][..8].try_into().unwrap()));
+            let words: [u64; 15] = core::array::from_fn(|i| {
+                u64::from_le_bytes(data[i * 8..][..8].try_into().unwrap())
+            });
             assert_eq!(
                 words,
                 [magic, 4096, 0, 0, 0, 0, 0, device, 255, 4096, 32, 0, 0, 0, 0]
@@ -114,7 +115,7 @@ mod tests {
     }
     #[test]
     fn proc_cache_pressure_retires_original_dead_pids_even_with_retained_inodes() {
-        struct Task(std::sync::atomic::AtomicBool);
+        struct Task(core::sync::atomic::AtomicBool);
         impl ProcTask for Task {
             fn identity(&self) -> u64 {
                 1
@@ -138,7 +139,7 @@ mod tests {
             }
         }
         let mut cache = PseudoFs::default();
-        let task = Arc::new(Task(std::sync::atomic::AtomicBool::new(true)));
+        let task = Arc::new(Task(core::sync::atomic::AtomicBool::new(true)));
         struct Source(Arc<Task>);
         impl ProcSource for Source {
             fn task(&self, pid: u32) -> Option<Arc<dyn ProcTask>> {
@@ -281,7 +282,7 @@ mod tests {
         snapshot(&mut v);
         let capacity = v.capacity();
         let path = b"/proc/sys/kernel/random/uuid";
-        let mut values = std::collections::BTreeSet::new();
+        let mut values = alloc::collections::BTreeSet::new();
         for _ in 0..16 {
             let fd = v.open_at(AT_FDCWD, path, 0, 0).unwrap();
             let value = v.read(fd, 128).unwrap();
@@ -376,7 +377,7 @@ mod tests {
     }
     #[test]
     fn proc_route_uses_guest_little_endian_addresses_for_native_and_bridge_rows() {
-        use std::net::Ipv4Addr;
+        use core::net::Ipv4Addr;
         // Decode the text exactly as little-endian route/BusyBox consumers do.
         let decode =
             |field: &str| Ipv4Addr::from(u32::from_str_radix(field, 16).unwrap().to_le_bytes());
@@ -904,7 +905,7 @@ pub struct ProcessInfo {
     pub arguments_bytes: Option<Vec<u8>>,
     pub environment_bytes: Option<Vec<u8>>,
     pub executable: Vec<u8>,
-    pub executable_file: Option<std::sync::Weak<ExecutableFile>>,
+    pub executable_file: Option<alloc::sync::Weak<ExecutableFile>>,
     pub cwd: Vec<u8>,
     pub cwd_directory: Option<ProcDirectory>,
     pub root_directory: Option<ProcDirectory>,
@@ -923,7 +924,7 @@ pub struct ProcessInfo {
     pub mutable_limits: Option<MutableLimits>,
     pub stack_limit: Option<u64>,
     pub address_space_limit: Option<u64>,
-    pub oom: std::sync::Weak<OomTask>,
+    pub oom: alloc::sync::Weak<OomTask>,
     pub pending: u64,
     pub shared_pending: u64,
     pub blocked: u64,
@@ -932,7 +933,7 @@ pub struct ProcessInfo {
 }
 impl ProcessInfo {
     fn limit_text(&self, tasks: u64) -> Vec<u8> {
-        use std::fmt::Write;
+        use core::fmt::Write;
         let fixed = FixedLimits {
             address_space: self.address_space_limit.unwrap_or(512 << 20),
             stack: self.stack_limit.unwrap_or(1 << 20),
@@ -1007,7 +1008,7 @@ fn proc_open_flags(flags: u32) -> u32 {
 }
 impl RuntimeInfo {
     fn cpuinfo(&self) -> Vec<u8> {
-        use std::fmt::Write;
+        use core::fmt::Write;
         // ARM64 derives BogoMIPS from the architectural delay timer. Trames
         // exposes a generic guest CPU and does not advertise a vendor MIDR.
         let hundredths = self.cpu_counter_hz / 5_000;
@@ -1050,7 +1051,7 @@ pub struct RuntimeInfo {
     pub processes: Vec<ProcessInfo>,
     pub uptime: Duration,
     /// Original guest CLOCK_MONOTONIC epoch, also used by sync-file timestamps.
-    pub monotonic_origin: Option<std::time::Instant>,
+    pub monotonic_origin: Option<trames_shared::time::Instant>,
     pub boot_time: u64,
     pub context_switches: u64,
     pub cpu_user_ticks: u64,
@@ -1073,7 +1074,7 @@ pub(super) struct PseudoFs {
     pub(super) mount_policy: Arc<mounts::MountPolicy>,
     pub(super) nr_open: DescriptorCeiling,
     pub(super) boot_id: Arc<std::sync::OnceLock<Result<Vec<u8>>>>,
-    pub(super) video_device: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) video_device: Arc<core::sync::atomic::AtomicBool>,
     pub(super) dxg: Arc<std::sync::OnceLock<Arc<dxg::Devices>>>,
     pub(super) enabled: bool,
     pub(super) runtime: RuntimeInfo,
@@ -1473,7 +1474,7 @@ impl Vfs {
             {
                 return true;
             }
-            let pid = std::str::from_utf8(parts[2])
+            let pid = core::str::from_utf8(parts[2])
                 .ok()
                 .and_then(|p| p.parse::<u32>().ok());
             if !runtime
@@ -1484,7 +1485,7 @@ impl Vfs {
                 return false;
             }
             if parts.len() > 4 && parts[3] == b"task" {
-                let tid = std::str::from_utf8(parts[4])
+                let tid = core::str::from_utf8(parts[4])
                     .ok()
                     .and_then(|p| p.parse::<u32>().ok());
                 return runtime
@@ -1686,7 +1687,7 @@ impl Vfs {
             _ => return Ok(None),
         };
         self.refresh_proc_source(path)?;
-        let number = |part: &[u8]| std::str::from_utf8(part).ok()?.parse::<u32>().ok();
+        let number = |part: &[u8]| core::str::from_utf8(part).ok()?.parse::<u32>().ok();
         let pseudo = self.pseudo.borrow();
         let runtime = self.proc_runtime(path, &pseudo.runtime);
         let process = runtime
@@ -1757,7 +1758,7 @@ impl Vfs {
             _ => return Ok(None),
         };
         let parse = |s: &[u8]| {
-            std::str::from_utf8(s)
+            core::str::from_utf8(s)
                 .ok()
                 .and_then(|s| s.parse::<u32>().ok())
         };
@@ -1774,7 +1775,7 @@ impl Vfs {
         let Some(file) = process
             .executable_file
             .as_ref()
-            .and_then(std::sync::Weak::upgrade)
+            .and_then(alloc::sync::Weak::upgrade)
         else {
             return Ok(None);
         };
@@ -2051,7 +2052,7 @@ impl Vfs {
                 } else {
                     parts.first()
                 }
-                .and_then(|s| std::str::from_utf8(s).ok())
+                .and_then(|s| core::str::from_utf8(s).ok())
                 .and_then(|s| s.parse::<u32>().ok());
                 if let Some(p) = self
                     .proc_runtime(at, &self.pseudo.borrow().runtime)
@@ -2163,13 +2164,13 @@ impl Vfs {
             return Err(Errno(2));
         }
         if let Some(tail) = path.strip_prefix(b"/dev/pts/") {
-            if let Some(id) = std::str::from_utf8(tail)
+            if let Some(id) = core::str::from_utf8(tail)
                 .ok()
                 .and_then(|s| s.parse::<u32>().ok())
             {
                 if id == 0 && self.embedding_terminal.get().is_some()
                     || self.pty_by_id(id).is_some_and(|p| {
-                        !p.private() && p.master_alive.load(std::sync::atomic::Ordering::Relaxed)
+                        !p.private() && p.master_alive.load(core::sync::atomic::Ordering::Relaxed)
                     })
                 {
                     return Ok(Some((Content::Device(Device::Pts(id, id)), 0o20620)));
@@ -2179,7 +2180,7 @@ impl Vfs {
         }
         if let Some(tail) = path.strip_prefix(b"/sys/devices/system/cpu/cpu") {
             let parts: Vec<_> = tail.split(|c| *c == b'/').collect();
-            if let Some(cpu) = std::str::from_utf8(parts[0])
+            if let Some(cpu) = core::str::from_utf8(parts[0])
                 .ok()
                 .and_then(|n| n.parse::<usize>().ok())
                 .filter(|n| *n < r.cpu_count.max(1))
@@ -2733,13 +2734,13 @@ impl Vfs {
                             let devices = n.devices();
                             let mut data=String::from("Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n");
                             for route in n.routes() {
-                                if let std::net::IpAddr::V4(ip) = route.destination.ip {
+                                if let core::net::IpAddr::V4(ip) = route.destination.ip {
                                     let Some(d) = devices.iter().find(|d| d.index == route.device)
                                     else {
                                         continue;
                                     };
                                     let gateway = match route.gateway {
-                                        Some(std::net::IpAddr::V4(gateway)) => Some(gateway),
+                                        Some(core::net::IpAddr::V4(gateway)) => Some(gateway),
                                         _ => None,
                                     };
                                     data.push_str(&proc_ipv4_route_row(
@@ -2758,7 +2759,7 @@ impl Vfs {
                                 let mut data = String::from("Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n");
                                 data.push_str(&proc_ipv4_route_row(
                                     b"eth0",
-                                    std::net::Ipv4Addr::UNSPECIFIED,
+                                    core::net::Ipv4Addr::UNSPECIFIED,
                                     0,
                                     None,
                                     0,
@@ -2778,7 +2779,7 @@ impl Vfs {
                             if let Some(n) = &network {
                                 for d in n.devices() {
                                     for a in d.addresses {
-                                        if let std::net::IpAddr::V6(ip) = a.ip {
+                                        if let core::net::IpAddr::V6(ip) = a.ip {
                                             data.push_str(&format!(
                                                 "{:032x} {:02x} {:02x} {:02x} 80 {}\n",
                                                 u128::from(ip),
@@ -2990,7 +2991,7 @@ impl Vfs {
         let path = at.key();
         if let Some(tail) = path.strip_prefix(b"/sys/devices/system/cpu/cpu") {
             let parts: Vec<_> = tail.split(|c| *c == b'/').collect();
-            if std::str::from_utf8(parts[0])
+            if core::str::from_utf8(parts[0])
                 .ok()
                 .and_then(|n| n.parse::<usize>().ok())
                 .is_some_and(|n| n < self.pseudo.borrow().runtime.cpu_count.max(1))
@@ -3327,7 +3328,7 @@ impl Vfs {
                 self.live_ptys()
                     .iter()
                     .filter(|p| {
-                        !p.private() && p.master_alive.load(std::sync::atomic::Ordering::Relaxed)
+                        !p.private() && p.master_alive.load(core::sync::atomic::Ordering::Relaxed)
                     })
                     .map(|p| p.id.to_string().into_bytes()),
             );

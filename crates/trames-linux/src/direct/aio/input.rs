@@ -34,7 +34,7 @@ impl Header {
         args: [u64; 6],
         memory: &impl CpuMemory,
         deadline: Option<Instant>,
-    ) -> std::result::Result<Result<bool, Errno>, trames_memory::PageFault> {
+    ) -> core::result::Result<Result<bool, Errno>, trames_memory::PageFault> {
         if self.timeout.is_none() || self.mask.is_none() {
             let reader = file_input::Reader::new(memory, &self.bytes);
             let imported = (|| {
@@ -105,7 +105,7 @@ impl Header {
         args: [u64; 6],
         memory: &impl CpuMemory,
         deadline: Option<Instant>,
-    ) -> std::result::Result<Result<Parameters, Errno>, trames_memory::PageFault> {
+    ) -> core::result::Result<Result<Parameters, Errno>, trames_memory::PageFault> {
         match self.import(source, number, args, memory, deadline)? {
             Ok(true) => {}
             Ok(false) => return Ok(Ok(Parameters::NeedsTask)),

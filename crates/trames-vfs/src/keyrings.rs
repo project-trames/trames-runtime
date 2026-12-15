@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hosted object locks and namespace lifetime for the common keyring graph.
 use crate::{UserNamespace, Vfs};
+use alloc::sync::Arc;
 pub use keyrings::{KeyOperation, KeyResult};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::{sync::Mutex, sync::MutexGuard};
 use trames_kernel_files::keyrings::{self, Cell, Domain};
 
 // One mutation may unlink the last key while holding several graph
 // guards. Publish bytes immediately, but allow reentrant readiness callbacks
 // only after the outermost guard on this worker has been released.
 thread_local! {
-    static DEPTH: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
-    static PENDING: std::cell::RefCell<Vec<Arc<crate::Readiness>>> = const {std::cell::RefCell::new(Vec::new())};
+    static DEPTH: core::cell::Cell<usize> = const {core::cell::Cell::new(0)};
+    static PENDING: core::cell::RefCell<Vec<Arc<crate::Readiness>>> = const {core::cell::RefCell::new(Vec::new())};
 }
 pub(super) fn wake_after_graph(ready: &Arc<crate::Readiness>) {
     if DEPTH.get() == 0 {
@@ -34,13 +35,13 @@ impl Drop for Flush {
 }
 // Field order releases the mutex before Flush can run a callback.
 pub struct Guard<'a, T>(MutexGuard<'a, T>, Flush);
-impl<T> std::ops::Deref for Guard<'_, T> {
+impl<T> core::ops::Deref for Guard<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
         &self.0
     }
 }
-impl<T> std::ops::DerefMut for Guard<'_, T> {
+impl<T> core::ops::DerefMut for Guard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
         &mut self.0
     }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use std::time::Duration;
+use core::time::Duration;
 use trames_memory::{CpuMemory, Memory, MemoryError, Permissions, PAGE_SIZE};
 
 const BASE: u64 = 0x10000;
@@ -103,7 +103,7 @@ fn cpu_filter_distinguishes_enabled_task_context_from_running_selected_cpu() {
     task.account(Duration::from_nanos(17), 1);
     assert_eq!(words(event.read(24).unwrap()), [0, 17, 0]);
     let domain = Domain::default();
-    let began = std::time::Instant::now();
+    let began = trames_shared::time::Instant::now();
     task.begin_accounting(began, 0);
     let execution = domain
         .enter(
@@ -136,7 +136,7 @@ fn a_new_filter_does_not_use_a_cpu_observed_before_collection_stopped() {
         time: 1,
     };
     let previous = Event::new(attr(1, 0, false), task.perf_clock(), None).unwrap();
-    let began = std::time::Instant::now();
+    let began = trames_shared::time::Instant::now();
     task.begin_accounting(began, 0);
     let execution = domain.enter(&task, None, context).unwrap();
     drop(previous);
@@ -144,7 +144,7 @@ fn a_new_filter_does_not_use_a_cpu_observed_before_collection_stopped() {
     task.finish_accounting(began, began.elapsed(), 0);
     assert!(!domain.observing(&task, 0));
 
-    let began = std::time::Instant::now();
+    let began = trames_shared::time::Instant::now();
     task.begin_accounting(began, 1);
     let event = Event::new(attr(1, 3, false), task.perf_clock().for_cpu(0), None).unwrap();
     let execution = domain

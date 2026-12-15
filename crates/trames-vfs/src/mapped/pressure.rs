@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original mapped providers use existing writeback and layout admission.
 use super::*;
-use std::sync::{Mutex, Weak};
+use alloc::sync::Weak;
+use std::sync::Mutex;
 use trames_memory::{CgroupReclaim, CgroupWriteback, MemoryCgroup, PageWait, SyncExecutor};
 
 pub(super) struct Provider {

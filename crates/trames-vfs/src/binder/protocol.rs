@@ -136,7 +136,7 @@ impl Ioctl {
         memory: &M,
         action: impl FnOnce(&mut Self, &Reader<'_, M>) -> Result<T>,
     ) -> Result<Option<T>> {
-        let input = std::mem::take(&mut self.input);
+        let input = core::mem::take(&mut self.input);
         let reader = Reader::new(memory, &input);
         let result = action(self, &reader);
         self.fault = reader.fault();

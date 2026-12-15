@@ -90,13 +90,13 @@ fn first_monitor_waits_for_the_writer_and_later_aba_invalidates_it() {
 #[test]
 fn access_facts_stay_in_the_first_frame_cache_line() {
     for offset in [
-        std::mem::offset_of!(Frame, bytes),
-        std::mem::offset_of!(Frame, charge),
-        std::mem::offset_of!(Frame, base),
-        std::mem::offset_of!(Frame, root_frame),
-        std::mem::offset_of!(Frame, permissions),
-        std::mem::offset_of!(Frame, private_access),
-        std::mem::offset_of!(Frame, has_backing),
+        core::mem::offset_of!(Frame, bytes),
+        core::mem::offset_of!(Frame, charge),
+        core::mem::offset_of!(Frame, base),
+        core::mem::offset_of!(Frame, root_frame),
+        core::mem::offset_of!(Frame, permissions),
+        core::mem::offset_of!(Frame, private_access),
+        core::mem::offset_of!(Frame, has_backing),
     ] {
         assert!(offset < 64);
     }

@@ -2,18 +2,18 @@
 //! Scoped native names and one confined Linux path walk. No guest text escapes
 //! the retained grant, and no pointer to a stack name survives the callback.
 use super::*;
-use std::ffi::CStr;
+use core::ffi::CStr;
 pub(super) fn with_c_path<T>(bytes: &[u8], call: impl FnOnce(&CStr) -> Result<T>) -> Result<T> {
     if bytes.len() < 512 {
         if bytes.contains(&0) {
             return Err(Errno(22));
         }
-        let mut buffer = std::mem::MaybeUninit::<[u8; 512]>::uninit();
+        let mut buffer = core::mem::MaybeUninit::<[u8; 512]>::uninit();
         let pointer = buffer.as_mut_ptr().cast::<u8>();
         // SAFETY: initialize every byte through the terminator in this bounded
         // stack buffer. The callback only borrows the resulting native string.
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len());
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len());
             pointer.add(bytes.len()).write(0);
             call(CStr::from_ptr(pointer.cast()))
         }
@@ -24,7 +24,7 @@ pub(super) fn with_c_path<T>(bytes: &[u8], call: impl FnOnce(&CStr) -> Result<T>
 }
 #[cfg(target_os = "linux")]
 pub(super) fn open_beneath(parent: &File, name: &CStr, flags: i32) -> Option<Result<File>> {
-    use std::sync::atomic::AtomicU8;
+    use core::sync::atomic::AtomicU8;
     static SUPPORT: AtomicU8 = AtomicU8::new(0);
     let support = SUPPORT.load(Ordering::Relaxed);
     if support == 2 {
@@ -58,7 +58,7 @@ pub(super) fn open_beneath(parent: &File, name: &CStr, flags: i32) -> Option<Res
             parent.as_raw_fd(),
             name.as_ptr(),
             &how,
-            std::mem::size_of::<How>(),
+            core::mem::size_of::<How>(),
         )
     };
     if fd < 0 {

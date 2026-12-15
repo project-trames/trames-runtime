@@ -2,12 +2,10 @@
 //! A bounded guest io_uring engine. Requests use the original VFS byte/offset
 //! operations; readiness, timeouts and CQ overflow survive the submitting call.
 use crate::{Linux, MAX_WRITE};
-use std::{
-    sync::Arc,
-    time::{Instant, SystemTime, UNIX_EPOCH},
-};
+use alloc::sync::Arc;
 use trames_kernel::files::uring;
 use trames_memory::{Access, Memory};
+use trames_shared::{time::Instant, time::SystemTime, time::UNIX_EPOCH};
 #[cfg(test)]
 use trames_vfs::URING_SQ_ARRAY;
 use trames_vfs::{Errno, Uring, UringFileView, UringLayout, UringRequest, UringSqe, UringState};
@@ -16,7 +14,7 @@ mod amd64_tests;
 pub(crate) mod execute;
 pub(crate) mod input;
 pub(crate) mod time;
-type Result<T> = std::result::Result<T, Errno>;
+type Result<T> = core::result::Result<T, Errno>;
 #[cfg(test)]
 fn u32_at(bytes: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap())
@@ -89,11 +87,13 @@ impl Linux {
             .and_then(|actor| actor.scope(memory.instruction_identity().0, task))
             .is_some_and(|scope| scope.active())
     }
-    pub fn uring_actor_root(&self) -> std::sync::Arc<std::sync::OnceLock<Arc<crate::UringActor>>> {
+    pub fn uring_actor_root(
+        &self,
+    ) -> alloc::sync::Arc<std::sync::OnceLock<Arc<crate::UringActor>>> {
         self.uring_actor.clone()
     }
     pub fn track_uring(&mut self, ring: &Arc<Uring>) {
-        let sources: std::collections::BTreeSet<_> = ring
+        let sources: alloc::collections::BTreeSet<_> = ring
             .state
             .lock()
             .unwrap()
@@ -454,7 +454,7 @@ impl Linux {
             .flat_map(|ring| ring.native_wait_fds())
             .collect()
     }
-    pub fn uring_sockets(&self) -> Vec<(std::sync::Arc<trames_net::Socket>, u16)> {
+    pub fn uring_sockets(&self) -> Vec<(alloc::sync::Arc<trames_net::Socket>, u16)> {
         self.uring_rings()
             .iter()
             .flat_map(|r| r.sockets())
@@ -1062,7 +1062,7 @@ pub(crate) mod tests {
         assert!(r.state.lock().unwrap().files.is_none());
         let handle = l.vfs.retain_uring_fd(file).unwrap();
         let before = l.vfs.clone_with_files(true);
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| l
+        assert!(std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| l
             .vfs
             .with_uring_fd(&handle, |_, _| panic!("injected operation panic"))))
         .is_err());
@@ -1423,7 +1423,7 @@ pub(crate) mod tests {
     fn provided_ring_tail_wrap_is_bounded_and_status_does_not_advance_it() {
         let (mut l, mut m, fd, r) = setup(4);
         let [read, write] = l.vfs.pipe(0).unwrap();
-        let pin = std::sync::Arc::new(m.pin_rw(0x3000, 32).unwrap());
+        let pin = alloc::sync::Arc::new(m.pin_rw(0x3000, 32).unwrap());
         let mut descriptor = [0u8; 16];
         descriptor[..8].copy_from_slice(&0x4000u64.to_le_bytes());
         put(&mut descriptor, 8, 1);

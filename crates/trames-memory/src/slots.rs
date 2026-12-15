@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Indexed metadata in small allocations, independent of host VA contiguity.
-use std::ops::{Index, IndexMut};
+use core::ops::{Index, IndexMut};
 
 const CHUNK: usize = 256;
 
@@ -42,7 +42,7 @@ impl<T> Slots<T> {
         if index == self.len {
             last
         } else {
-            std::mem::replace(&mut self[index], last)
+            core::mem::replace(&mut self[index], last)
         }
     }
     pub(super) fn get(&self, index: usize) -> Option<&T> {
@@ -126,7 +126,7 @@ impl<T> FromIterator<T> for Slots<T> {
 }
 impl<T> IntoIterator for Slots<T> {
     type Item = T;
-    type IntoIter = std::iter::Flatten<std::vec::IntoIter<Vec<T>>>;
+    type IntoIter = core::iter::Flatten<alloc::vec::IntoIter<Vec<T>>>;
     fn into_iter(self) -> Self::IntoIter {
         self.chunks.into_iter().flatten()
     }
@@ -146,11 +146,11 @@ mod tests {
         assert_eq!(first, &slots[0] as *const usize);
         for (a, b) in [(0, 1), (CHUNK - 1, CHUNK), (CHUNK * 2, 0)] {
             let (left, right) = slots.pair_mut(a, b);
-            std::mem::swap(left, right);
+            core::mem::swap(left, right);
             assert_eq!(slots[a], b);
             assert_eq!(slots[b], a);
             let (left, right) = slots.pair_mut(a, b);
-            std::mem::swap(left, right);
+            core::mem::swap(left, right);
         }
         let mut clone = slots.clone();
         assert_eq!(clone.swap_remove(CHUNK - 1), CHUNK - 1);

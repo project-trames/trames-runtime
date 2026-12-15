@@ -119,7 +119,7 @@ fn floating_regset_requires_complete_valid_image_and_keeps_state_on_failure() {
 }
 #[test]
 fn original_tracer_retains_amd64_override_even_when_setregset_later_fails() {
-    use std::sync::Arc;
+    use alloc::sync::Arc;
     let routes = IoRoutes {
         directory: Arc::default(),
         namespace: Default::default(),
@@ -201,7 +201,7 @@ fn legacy_user_words_and_regsets_share_validation_and_original_number() {
 
 #[test]
 fn sysemu_entry_preserves_injected_result_and_skips_once_after_detach() {
-    use std::sync::Arc;
+    use alloc::sync::Arc;
     let routes = IoRoutes {
         directory: Arc::default(),
         namespace: Default::default(),

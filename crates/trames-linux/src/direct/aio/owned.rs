@@ -198,7 +198,7 @@ impl Fsync {
             }
             (
                 inner.waiting.take().unwrap(),
-                std::mem::take(&mut inner.subscriptions),
+                core::mem::take(&mut inner.subscriptions),
             )
         };
         drop(accepted.1);
@@ -210,7 +210,7 @@ impl Fsync {
             (
                 inner.request.take(),
                 inner.waiting.take(),
-                std::mem::take(&mut inner.subscriptions),
+                core::mem::take(&mut inner.subscriptions),
             )
         };
         drop(waiting);

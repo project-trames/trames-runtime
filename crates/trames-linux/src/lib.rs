@@ -3,6 +3,7 @@
 //! No host syscall is forwarded blindly.
 // Nested io_uring/resource subscriptions retain native readiness capabilities.
 #![recursion_limit = "512"]
+extern crate alloc;
 use std::io;
 use trames_execution::Registers;
 pub use trames_execution::{Aarch64Abi, SyscallAbi, SyscallEntry, X86_64Abi};
@@ -124,23 +125,23 @@ pub struct HostSpawn {
     pub argv: Vec<Vec<u8>>,
     pub environment: Vec<Vec<u8>>,
     pub vfs: trames_vfs::Vfs,
-    pub process: std::sync::Arc<HostProcess>,
+    pub process: alloc::sync::Arc<HostProcess>,
 }
 pub const HOST_RUNNING: i32 = i32::MIN;
 /// One original launch/transport lifetime. PID publication and cancellation
 /// share a single atomic modification order; neither can miss the other.
 pub struct HostProcess {
-    state: std::sync::atomic::AtomicU32,
-    status: std::sync::Arc<std::sync::atomic::AtomicI32>,
-    cancellation: std::sync::OnceLock<std::sync::Arc<trames_shared::Readiness>>,
-    completion: std::sync::Arc<trames_shared::Readiness>,
-    control: std::sync::OnceLock<std::sync::Arc<dyn Fn(u32, u32) + Send + Sync>>,
+    state: core::sync::atomic::AtomicU32,
+    status: alloc::sync::Arc<core::sync::atomic::AtomicI32>,
+    cancellation: std::sync::OnceLock<alloc::sync::Arc<trames_shared::Readiness>>,
+    completion: alloc::sync::Arc<trames_shared::Readiness>,
+    control: std::sync::OnceLock<alloc::sync::Arc<dyn Fn(u32, u32) + Send + Sync>>,
 }
 impl Default for HostProcess {
     fn default() -> Self {
         Self {
             state: Default::default(),
-            status: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(HOST_RUNNING)),
+            status: alloc::sync::Arc::new(core::sync::atomic::AtomicI32::new(HOST_RUNNING)),
             cancellation: Default::default(),
             completion: Default::default(),
             control: Default::default(),
@@ -150,16 +151,16 @@ impl Default for HostProcess {
 impl HostProcess {
     const CANCELLED: u32 = 1 << 31;
     pub fn pid(&self) -> u32 {
-        self.state.load(std::sync::atomic::Ordering::Acquire) & !Self::CANCELLED
+        self.state.load(core::sync::atomic::Ordering::Acquire) & !Self::CANCELLED
     }
     pub fn status(&self) -> i32 {
-        self.status.load(std::sync::atomic::Ordering::Relaxed)
+        self.status.load(core::sync::atomic::Ordering::Relaxed)
     }
-    pub fn status_cell(&self) -> std::sync::Arc<std::sync::atomic::AtomicI32> {
+    pub fn status_cell(&self) -> alloc::sync::Arc<core::sync::atomic::AtomicI32> {
         self.status.clone()
     }
     pub fn cancelled(&self) -> bool {
-        self.state.load(std::sync::atomic::Ordering::Relaxed) & Self::CANCELLED != 0
+        self.state.load(core::sync::atomic::Ordering::Relaxed) & Self::CANCELLED != 0
     }
     pub fn publish(&self, pid: u32) -> bool {
         assert!(pid != 0 && pid < Self::CANCELLED);
@@ -167,8 +168,8 @@ impl HostProcess {
             .compare_exchange(
                 0,
                 pid,
-                std::sync::atomic::Ordering::Release,
-                std::sync::atomic::Ordering::Relaxed,
+                core::sync::atomic::Ordering::Release,
+                core::sync::atomic::Ordering::Relaxed,
             )
             .is_ok()
     }
@@ -177,7 +178,7 @@ impl HostProcess {
     pub fn cancel(&self) -> Option<u32> {
         let old = self
             .state
-            .fetch_or(Self::CANCELLED, std::sync::atomic::Ordering::Acquire);
+            .fetch_or(Self::CANCELLED, core::sync::atomic::Ordering::Acquire);
         if let Some(ready) = self.cancellation.get() {
             ready.notify_locked();
         }
@@ -189,7 +190,7 @@ impl HostProcess {
         }
         (pid != 0 && old & Self::CANCELLED == 0).then_some(pid)
     }
-    pub fn bind_control(&self, control: std::sync::Arc<dyn Fn(u32, u32) + Send + Sync>) {
+    pub fn bind_control(&self, control: alloc::sync::Arc<dyn Fn(u32, u32) + Send + Sync>) {
         self.control.get_or_init(|| control);
     }
     pub fn signal(&self, signal: u32) {
@@ -200,17 +201,17 @@ impl HostProcess {
             }
         }
     }
-    pub fn completion(&self) -> std::sync::Arc<trames_shared::Readiness> {
+    pub fn completion(&self) -> alloc::sync::Arc<trames_shared::Readiness> {
         self.completion.clone()
     }
     pub fn fail(&self, errno: u32) {
         self.status
-            .store(-(errno as i32), std::sync::atomic::Ordering::Relaxed);
+            .store(-(errno as i32), core::sync::atomic::Ordering::Relaxed);
         self.completion.notify_locked();
     }
     pub fn subscribe(
         &self,
-        signal: &std::sync::Arc<trames_shared::IoSignal>,
+        signal: &alloc::sync::Arc<trames_shared::IoSignal>,
     ) -> trames_shared::IoSubscription {
         self.cancellation
             .get_or_init(Default::default)
@@ -255,21 +256,22 @@ pub trait GuestOutput {
     /// execution. Embedding jobs never create a resource-service thread.
     fn bind_host_files(
         &mut self,
-        _executor: std::sync::Arc<dyn FileExecutor>,
-        _layouts: std::sync::Arc<FileLayouts>,
+        _executor: alloc::sync::Arc<dyn FileExecutor>,
+        _layouts: alloc::sync::Arc<FileLayouts>,
     ) {
     }
     /// Original byte resource, shared with execution workers. Lifecycle hooks
     /// remain on the host; console bytes never call those hooks through RPC.
-    fn source_console(&mut self) -> std::sync::Arc<dyn trames_vfs::ConsoleIo>;
+    fn source_console(&mut self) -> alloc::sync::Arc<dyn trames_vfs::ConsoleIo>;
     /// Read-only host accounting can run on the querying executor. Adapters
     /// retain their actual provider, not a periodically copied memory hint.
     /// Shared pressure accounting accepts native notifications and real pager
     /// progress; the adapter retains no guest CPU or mutable Vfs authority.
-    fn bind_memory_pressure(&mut self, _pressure: std::sync::Arc<trames_memory::MemoryPressure>) {}
+    fn bind_memory_pressure(&mut self, _pressure: alloc::sync::Arc<trames_memory::MemoryPressure>) {
+    }
     fn host_memory_source(
         &self,
-    ) -> Option<std::sync::Arc<dyn Fn() -> HostMemoryInfo + Send + Sync>> {
+    ) -> Option<alloc::sync::Arc<dyn Fn() -> HostMemoryInfo + Send + Sync>> {
         None
     }
 
@@ -282,7 +284,7 @@ pub trait GuestOutput {
         Ok(())
     }
     /// Producers retain this notification, never the guest dispatcher.
-    fn bind_host_wake(&mut self, _wake: std::sync::Arc<HostWake>) {}
+    fn bind_host_wake(&mut self, _wake: alloc::sync::Arc<HostWake>) {}
     /// Source execution has closed; reject new embedding work before draining.
     fn finish_host(&mut self) {}
     /// Cancel owned host work before teardown after an error or unwind.
@@ -357,23 +359,23 @@ pub mod execution_io {
         /// execution. Embedding jobs never create a resource-service thread.
         fn bind_host_files(
             &mut self,
-            _executor: std::sync::Arc<dyn FileExecutor>,
-            _layouts: std::sync::Arc<FileLayouts>,
+            _executor: alloc::sync::Arc<dyn FileExecutor>,
+            _layouts: alloc::sync::Arc<FileLayouts>,
         ) {
         }
         /// Original byte resource, shared with execution workers. Lifecycle hooks
         /// remain on the host; console bytes never call those hooks through RPC.
-        fn source_console(&mut self) -> std::sync::Arc<dyn trames_vfs::ConsoleIo>;
+        fn source_console(&mut self) -> alloc::sync::Arc<dyn trames_vfs::ConsoleIo>;
         /// Read-only host accounting can run on the querying executor. Adapters
         /// retain their actual provider, not a periodically copied memory hint.
         fn bind_memory_pressure(
             &mut self,
-            _pressure: std::sync::Arc<trames_memory::MemoryPressure>,
+            _pressure: alloc::sync::Arc<trames_memory::MemoryPressure>,
         ) {
         }
         fn host_memory_source(
             &self,
-        ) -> Option<std::sync::Arc<dyn Fn() -> HostMemoryInfo + Send + Sync>> {
+        ) -> Option<alloc::sync::Arc<dyn Fn() -> HostMemoryInfo + Send + Sync>> {
             None
         }
 
@@ -386,7 +388,7 @@ pub mod execution_io {
             Ok(())
         }
         /// Producers retain this notification, never the guest dispatcher.
-        fn bind_host_wake(&mut self, _wake: std::sync::Arc<HostWake>) {}
+        fn bind_host_wake(&mut self, _wake: alloc::sync::Arc<HostWake>) {}
         /// Source execution has closed; reject new embedding work before draining.
         fn finish_host(&mut self) {}
         /// Error teardown of original embedding work, before I/O workers join.
@@ -445,23 +447,23 @@ pub mod execution_io {
     impl<T: super::GuestOutput + ?Sized> Output for T {
         fn bind_host_files(
             &mut self,
-            executor: std::sync::Arc<dyn FileExecutor>,
-            layouts: std::sync::Arc<FileLayouts>,
+            executor: alloc::sync::Arc<dyn FileExecutor>,
+            layouts: alloc::sync::Arc<FileLayouts>,
         ) {
             super::GuestOutput::bind_host_files(self, executor, layouts)
         }
-        fn source_console(&mut self) -> std::sync::Arc<dyn trames_vfs::ConsoleIo> {
+        fn source_console(&mut self) -> alloc::sync::Arc<dyn trames_vfs::ConsoleIo> {
             super::GuestOutput::source_console(self)
         }
         fn bind_memory_pressure(
             &mut self,
-            pressure: std::sync::Arc<trames_memory::MemoryPressure>,
+            pressure: alloc::sync::Arc<trames_memory::MemoryPressure>,
         ) {
             super::GuestOutput::bind_memory_pressure(self, pressure)
         }
         fn host_memory_source(
             &self,
-        ) -> Option<std::sync::Arc<dyn Fn() -> HostMemoryInfo + Send + Sync>> {
+        ) -> Option<alloc::sync::Arc<dyn Fn() -> HostMemoryInfo + Send + Sync>> {
             super::GuestOutput::host_memory_source(self)
         }
         fn waits_for_host(&self) -> bool {
@@ -470,7 +472,7 @@ pub mod execution_io {
         fn host_interest(&mut self, wait: &mut HostWait) -> io::Result<()> {
             super::GuestOutput::host_interest(self, wait)
         }
-        fn bind_host_wake(&mut self, wake: std::sync::Arc<HostWake>) {
+        fn bind_host_wake(&mut self, wake: alloc::sync::Arc<HostWake>) {
             super::GuestOutput::bind_host_wake(self, wake)
         }
         fn finish_host(&mut self) {
@@ -526,8 +528,8 @@ pub struct CapturedOutput {
     pub stdin: trames_vfs::CapturedBytes,
 }
 impl GuestOutput for CapturedOutput {
-    fn source_console(&mut self) -> std::sync::Arc<dyn trames_vfs::ConsoleIo> {
-        std::sync::Arc::new(trames_vfs::CapturedConsole {
+    fn source_console(&mut self) -> alloc::sync::Arc<dyn trames_vfs::ConsoleIo> {
+        alloc::sync::Arc::new(trames_vfs::CapturedConsole {
             input: self.stdin.clone(),
             output: self.stdout.clone(),
             error: self.stderr.clone(),
@@ -678,18 +680,18 @@ mod tests {
     #[test]
     fn partial_write_and_error_are_never_retried() {
         struct Partial {
-            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-            fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            calls: alloc::sync::Arc<core::sync::atomic::AtomicUsize>,
+            fail: alloc::sync::Arc<core::sync::atomic::AtomicBool>,
         }
         impl GuestOutput for Partial {
-            fn source_console(&mut self) -> std::sync::Arc<dyn trames_vfs::ConsoleIo> {
+            fn source_console(&mut self) -> alloc::sync::Arc<dyn trames_vfs::ConsoleIo> {
                 let calls = self.calls.clone();
                 let fail = self.fail.clone();
-                std::sync::Arc::new(trames_vfs::ConsoleCallbacks::new(
+                alloc::sync::Arc::new(trames_vfs::ConsoleCallbacks::new(
                     |_| Ok(Vec::new()),
                     move |_, _| {
-                        calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if fail.load(std::sync::atomic::Ordering::Relaxed) {
+                        calls.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        if fail.load(core::sync::atomic::Ordering::Relaxed) {
                             Err(trames_vfs::Errno(4))
                         } else {
                             Ok(1)
@@ -700,8 +702,8 @@ mod tests {
             }
             fn write(&mut self, _: OutputFd, _: &[u8]) -> io::Result<usize> {
                 self.calls
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if self.fail.load(core::sync::atomic::Ordering::Relaxed) {
                     Err(io::ErrorKind::Interrupted.into())
                 } else {
                     Ok(1)
@@ -717,22 +719,21 @@ mod tests {
         let mut c = write_cpu(1, 0x1000, 3);
         dispatch(&mut c, &m, &mut out);
         assert_eq!(c.x(0), 1);
-        assert_eq!(out.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
-        out.fail.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(out.calls.load(core::sync::atomic::Ordering::Relaxed), 1);
+        out.fail.store(true, core::sync::atomic::Ordering::Relaxed);
         c = write_cpu(1, 0x1000, 3);
         dispatch(&mut c, &m, &mut out);
         assert_eq!(c.x(0), errno(4));
-        assert_eq!(out.calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(out.calls.load(core::sync::atomic::Ordering::Relaxed), 2);
     }
 }
 
 #[cfg(test)]
 mod host_process_tests {
     use super::*;
-    use std::sync::{
-        atomic::{AtomicU32, Ordering},
-        Arc, Barrier,
-    };
+    use alloc::sync::Arc;
+    use core::{sync::atomic::AtomicU32, sync::atomic::Ordering};
+    use std::sync::Barrier;
     #[test]
     fn cancellation_and_publication_cannot_miss_each_other_or_deliver_twice() {
         for _ in 0..64 {

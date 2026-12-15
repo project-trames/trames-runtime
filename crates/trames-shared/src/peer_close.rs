@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Close-only monitoring without consuming a suspended protocol's bytes/FDs.
+#[cfg(target_vendor = "apple")]
+use core::{sync::atomic::AtomicBool, sync::atomic::Ordering};
 use std::{io, os::fd::AsRawFd, os::unix::net::UnixStream};
 #[cfg(target_vendor = "apple")]
-use std::{
-    os::fd::{FromRawFd, OwnedFd},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        OnceLock,
-    },
-};
+use std::{os::fd::FromRawFd, os::fd::OwnedFd, sync::OnceLock};
 
 pub struct PeerClose {
     socket: UnixStream,
@@ -47,7 +43,7 @@ impl PeerClose {
             if self.closed.load(Ordering::Relaxed) {
                 return Ok(true);
             }
-            let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+            let mut event: libc::kevent = unsafe { core::mem::zeroed() };
             let timeout = libc::timespec {
                 tv_sec: 0,
                 tv_nsec: 0,
@@ -57,7 +53,7 @@ impl PeerClose {
             let count = unsafe {
                 libc::kevent(
                     self.monitor()?.as_raw_fd(),
-                    std::ptr::null(),
+                    core::ptr::null(),
                     0,
                     &mut event,
                     1,
@@ -109,7 +105,7 @@ impl PeerClose {
             flags: libc::EV_ADD | libc::EV_CLEAR,
             fflags: 0,
             data: 0,
-            udata: std::ptr::null_mut(),
+            udata: core::ptr::null_mut(),
         };
         // SAFETY: retained socket and kqueue, initialized registration. EV_CLEAR
         // consumes the initial input edge; peer EOF supplies a separate edge
@@ -119,9 +115,9 @@ impl PeerClose {
                 fd.as_raw_fd(),
                 &event,
                 1,
-                std::ptr::null_mut(),
+                core::ptr::null_mut(),
                 0,
-                std::ptr::null(),
+                core::ptr::null(),
             )
         } < 0
         {

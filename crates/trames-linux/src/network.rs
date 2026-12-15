@@ -2,7 +2,7 @@
 //! Linux AArch64 socket ABI. Preflight every destination before host side
 //! effects. Never pass guest structs, flags, descriptors or pointers to the OS.
 use super::Linux;
-use std::net::SocketAddr;
+use core::net::SocketAddr;
 #[cfg(test)]
 use trames_memory::Memory;
 use trames_memory::{Access, CpuMemory};
@@ -12,7 +12,7 @@ use trames_net::{
     address_bytes, parse_timeout, socket_timestamp, timeout_bytes, NetError, MSG_TRUNC,
 };
 use trames_vfs::Errno;
-type Result<T> = std::result::Result<T, Errno>;
+type Result<T> = core::result::Result<T, Errno>;
 pub(crate) mod data;
 pub(crate) mod local;
 pub(crate) mod unix;
@@ -164,7 +164,7 @@ pub(super) fn control(
                 }
                 let query = memory.read_array::<30>(a[3]).map_err(|_| Errno(14))?;
                 let end = query[..28].iter().position(|&c| c == 0).unwrap_or(28);
-                let name = std::str::from_utf8(&query[..end]).map_err(|_| Errno(2))?;
+                let name = core::str::from_utf8(&query[..end]).map_err(|_| Errno(2))?;
                 trames_net::xt_revision(
                     family as u8,
                     name,
@@ -280,7 +280,7 @@ pub(super) fn control(
     })())
 }
 
-fn timeout_option(memory: &impl CpuMemory, a: [u64; 6]) -> Result<Option<std::time::Duration>> {
+fn timeout_option(memory: &impl CpuMemory, a: [u64; 6]) -> Result<Option<core::time::Duration>> {
     if (a[4] as u32) < 16 || (a[4] as u32) > i32::MAX as u32 {
         return Err(Errno(22));
     }
@@ -645,7 +645,7 @@ impl Linux {
                     .iter()
                     .flat_map(|d| {
                         d.addresses.iter().filter_map(move |a| {
-                            if let std::net::IpAddr::V4(ip) = a.ip {
+                            if let core::net::IpAddr::V4(ip) = a.ip {
                                 Some((d.name.as_slice(), ip))
                             } else {
                                 None
@@ -711,7 +711,8 @@ impl Linux {
                     if u16::from_le_bytes(entry[16..18].try_into().unwrap()) != 2 {
                         return Err(Errno(22));
                     }
-                    let ip = std::net::Ipv4Addr::from(<[u8; 4]>::try_from(&entry[20..24]).unwrap());
+                    let ip =
+                        core::net::Ipv4Addr::from(<[u8; 4]>::try_from(&entry[20..24]).unwrap());
                     if request == 0x8916 {
                         vfs.set_network_device_ipv4(device.index, Some(ip), None)?;
                     } else {
@@ -798,7 +799,7 @@ impl Linux {
                         .find(|a| a.ip.is_ipv4())
                         .ok_or(Errno(99))?;
                     let ip = if request == 0x891b {
-                        std::net::IpAddr::V4(std::net::Ipv4Addr::from(
+                        core::net::IpAddr::V4(core::net::Ipv4Addr::from(
                             u32::MAX
                                 .checked_shl(32 - u32::from(address.prefix))
                                 .unwrap_or(0),
@@ -910,10 +911,9 @@ mod tests {
     use trames_vfs::NetworkMode;
     #[test]
     fn worker_so_error_fault_does_not_consume_the_original_pending_failure() {
-        use std::{
-            net::{Ipv4Addr, TcpListener},
-            time::{Duration, Instant},
-        };
+        use core::{net::Ipv4Addr, time::Duration};
+        use std::net::TcpListener;
+        use trames_shared::time::Instant;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
         drop(listener);
@@ -1109,9 +1109,9 @@ mod tests {
             Err(Errno(14))
         );
         memory.write(0x1020, &0x1400u64.to_le_bytes()).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = trames_shared::time::Instant::now() + core::time::Duration::from_secs(2);
         while socket.poll(1).unwrap() & 1 == 0 {
-            assert!(std::time::Instant::now() < deadline);
+            assert!(trames_shared::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
         assert_eq!(
@@ -1135,7 +1135,7 @@ mod tests {
             match peer.recv(&mut bytes) {
                 Ok(n) => break n,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(std::time::Instant::now() < deadline);
+                    assert!(trames_shared::time::Instant::now() < deadline);
                     std::thread::yield_now();
                 }
                 Err(e) => panic!("{e}"),
@@ -1156,21 +1156,21 @@ mod tests {
     #[test]
     fn invalid_accept_destination_does_not_drop_queued_connection() {
         fn ready<T>(
-            socket: &std::sync::Arc<trames_net::Socket>,
+            socket: &alloc::sync::Arc<trames_net::Socket>,
             mut operation: impl FnMut() -> Result<T>,
         ) -> T {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = trames_shared::time::Instant::now() + core::time::Duration::from_secs(5);
             loop {
                 match operation() {
                     Ok(value) => return value,
                     Err(Errno(11)) => {
                         assert!(
-                            std::time::Instant::now() < deadline,
+                            trames_shared::time::Instant::now() < deadline,
                             "socket readiness timed out"
                         );
                         trames_net::wait(
                             &[(socket.clone(), 1)],
-                            std::time::Duration::from_millis(10),
+                            core::time::Duration::from_millis(10),
                         )
                         .unwrap();
                     }
@@ -1231,9 +1231,9 @@ mod tests {
         let error = socket.connect(address).unwrap_err().0;
         assert!(matches!(error, 115 | 111));
         if error == 115 {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let deadline = trames_shared::time::Instant::now() + core::time::Duration::from_secs(2);
             while socket.connect_complete() == Ok(false) {
-                assert!(std::time::Instant::now() < deadline);
+                assert!(trames_shared::time::Instant::now() < deadline);
                 std::thread::yield_now();
             }
             assert_eq!(

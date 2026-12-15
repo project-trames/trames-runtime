@@ -291,7 +291,7 @@ mod tests {
     #[test]
     fn cold_hardware_transfer_retires_software_read_addresses() {
         #[repr(align(4096))]
-        struct Storage(std::cell::UnsafeCell<[u8; PAGE_SIZE as usize]>);
+        struct Storage(core::cell::UnsafeCell<[u8; PAGE_SIZE as usize]>);
         // SAFETY: isolated test; the original page gate owns every host access.
         unsafe impl Sync for Storage {}
         unsafe impl crate::HardwareStorage for Storage {
@@ -321,7 +321,9 @@ mod tests {
         registry.use_hardware();
         let mut v = m.parallel_view(&mut registry).unwrap();
         v.enable_hardware();
-        let storage = Arc::new(Storage(std::cell::UnsafeCell::new([0; PAGE_SIZE as usize])));
+        let storage = Arc::new(Storage(core::cell::UnsafeCell::new(
+            [0; PAGE_SIZE as usize],
+        )));
         // SAFETY: software Snapshot/CPU aliases retired; the sole execution
         // View uses hardware mode. No native actors run in this test.
         unsafe {
@@ -359,8 +361,8 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn software_read_address_does_not_enlarge_coordinator_rows() {
-        assert_eq!(std::mem::size_of::<crate::Translation>(), 24);
-        assert_eq!(std::mem::size_of::<translation::Entry>(), 32);
+        assert_eq!(core::mem::size_of::<crate::Translation>(), 24);
+        assert_eq!(core::mem::size_of::<translation::Entry>(), 32);
     }
 }
 
@@ -513,16 +515,16 @@ mod canonical_tests {
             complete.send(v.read_array::<8>(0x40000)).unwrap();
         });
         enter
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(core::time::Duration::from_secs(5))
             .unwrap();
         let early = completed
-            .recv_timeout(std::time::Duration::from_millis(30))
+            .recv_timeout(core::time::Duration::from_millis(30))
             .ok();
         let escaped = early.is_some();
         drop(guard);
         let output = early.unwrap_or_else(|| {
             completed
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(core::time::Duration::from_secs(5))
                 .unwrap()
         });
         reader.join().unwrap();
@@ -552,7 +554,7 @@ mod canonical_tests {
         });
         assert_eq!(
             receive
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(core::time::Duration::from_secs(5))
                 .unwrap(),
             [73; 8]
         );
@@ -668,11 +670,11 @@ mod canonical_tests {
                 let guard = frame.bytes.mutable().unwrap().raw_lock(0, 8);
                 locked.send(()).unwrap();
                 released
-                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .recv_timeout(core::time::Duration::from_secs(5))
                     .unwrap();
                 drop(guard);
             });
-            held.recv_timeout(std::time::Duration::from_secs(5))
+            held.recv_timeout(core::time::Duration::from_secs(5))
                 .unwrap();
             let (enter, entered) = std::sync::mpsc::channel();
             let (complete, completed) = std::sync::mpsc::channel();
@@ -681,16 +683,16 @@ mod canonical_tests {
                 complete.send(b.read_array::<8>(0x40000)).unwrap();
             });
             entered
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(core::time::Duration::from_secs(5))
                 .unwrap();
             let early = completed
-                .recv_timeout(std::time::Duration::from_millis(30))
+                .recv_timeout(core::time::Duration::from_millis(30))
                 .ok();
             let escaped = early.is_some();
             release.send(()).unwrap();
             let output = early.unwrap_or_else(|| {
                 completed
-                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .recv_timeout(core::time::Duration::from_secs(5))
                     .unwrap()
             });
             writer.join().unwrap();

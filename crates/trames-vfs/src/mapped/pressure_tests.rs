@@ -26,7 +26,7 @@ impl Executor {
     }
 }
 fn pending(
-    result: std::result::Result<CgroupPageCharge, MemoryError>,
+    result: core::result::Result<CgroupPageCharge, MemoryError>,
 ) -> Arc<trames_memory::PageWait> {
     match result {
         Err(MemoryError::Pending(fault)) => fault.wait,

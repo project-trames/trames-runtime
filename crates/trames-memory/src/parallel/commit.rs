@@ -121,7 +121,7 @@ pub(super) fn prepare_frame(
         {
             page.bytes.shared().unwrap().clone()
         } else {
-            let old = std::mem::replace(&mut page.bytes, Arc::new(PageBytes::Zero));
+            let old = core::mem::replace(&mut page.bytes, Arc::new(PageBytes::Zero));
             let owned = Arc::try_unwrap(old).unwrap_or_else(|old| {
                 if !page.charge.resident() {
                     return PageBytes::Zero;
@@ -248,10 +248,10 @@ pub(super) fn prepare_frame(
         data_revision: AtomicU64::new(page.data_revision),
         backing_version: AtomicU64::new(backing_version),
         backing_domain: page.parallel_domain(),
-        native_retryable: std::sync::atomic::AtomicBool::new(page.native_retryable()),
-        native_one_shot: std::sync::atomic::AtomicBool::new(page.native_one_shot()),
-        proc_anonymous: std::sync::atomic::AtomicBool::new(page.proc_anonymous()),
-        native_live_private: std::sync::atomic::AtomicBool::new(
+        native_retryable: core::sync::atomic::AtomicBool::new(page.native_retryable()),
+        native_one_shot: core::sync::atomic::AtomicBool::new(page.native_one_shot()),
+        proc_anonymous: core::sync::atomic::AtomicBool::new(page.proc_anonymous()),
+        native_live_private: core::sync::atomic::AtomicBool::new(
             page.backing
                 .as_ref()
                 .is_some_and(|b| !b.shared && !b.private_copy && !direct),
@@ -496,7 +496,7 @@ impl Memory {
         }) {
             registry.metrics.dirty_refreshes += 1;
             let mut cache = self.parallel_cache.take().expect("checked cache");
-            let dirty = std::mem::take(&mut self.parallel_dirty);
+            let dirty = core::mem::take(&mut self.parallel_dirty);
             for &index in &dirty {
                 self.frames[index]
                     .as_mut()
@@ -617,7 +617,7 @@ impl Memory {
             fast_reads: crate::acceleration::fast_paths(),
             striped_tlb_epoch: AtomicU64::new(u64::MAX),
             striped_anonymous_epoch: AtomicU64::new(u64::MAX),
-            prepared_raw: std::sync::atomic::AtomicBool::new(false),
+            prepared_raw: core::sync::atomic::AtomicBool::new(false),
             account: self.account.clone(),
             anonymous,
             hardware: registry.hardware,
@@ -625,12 +625,12 @@ impl Memory {
             hardware_chunks,
             hardware_changes: Default::default(),
             hardware_writes: AtomicU64::new(0),
-            hardware_private_dirty: std::sync::atomic::AtomicBool::new(false),
+            hardware_private_dirty: core::sync::atomic::AtomicBool::new(false),
             anonymous_dirty: old
                 .as_ref()
                 .filter(|cache| cache.snapshot.identity == self.identity)
                 .map_or_else(
-                    || Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    || Arc::new(core::sync::atomic::AtomicBool::new(false)),
                     |cache| cache.snapshot.anonymous_dirty.clone(),
                 ),
             mmu: mmu::Frozen::default(),

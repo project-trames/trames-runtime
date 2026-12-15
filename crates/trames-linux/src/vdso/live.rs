@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One read-only guest clock page, refreshed by the original syscall worker.
 use super::*;
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc, Mutex,
-};
-use std::time::{Duration, Instant};
+use alloc::sync::Arc;
+use core::time::Duration;
+use core::{sync::atomic::AtomicU64, sync::atomic::Ordering};
+use std::sync::Mutex;
 use trames_memory::{PageBacking, SharedMapping, SharedPage};
+use trames_shared::time::Instant;
 
 pub struct Clock {
     mapping: trames_shared::Mapping,
@@ -71,7 +71,7 @@ impl Clock {
         let sequence = cell(0).load(Ordering::Relaxed);
         cell(0).store(sequence.wrapping_add(1), Ordering::Relaxed);
         // Publish the odd sequence before any following data stores.
-        std::sync::atomic::fence(Ordering::Release);
+        core::sync::atomic::fence(Ordering::Release);
         cell(1).store(time.counter_includes_suspend as u64, Ordering::Relaxed);
         cell(11).store(time.getcpu_lsl as u64, Ordering::Relaxed);
         for (index, value) in [
@@ -196,7 +196,7 @@ pub fn bind(
     let page = resource.shared_page();
     // A nonzero entropy generation is published before any guest can run.
     unsafe { &*mapping.pointer().cast::<AtomicU64>().add(10) }.store(1, Ordering::Relaxed);
-    unsafe { std::ptr::copy_nonoverlapping(MAGIC.as_ptr(), mapping.pointer().add(96), 8) };
+    unsafe { core::ptr::copy_nonoverlapping(MAGIC.as_ptr(), mapping.pointer().add(96), 8) };
     let clock = Arc::new(Clock {
         mapping,
         page,

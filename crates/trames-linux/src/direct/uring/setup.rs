@@ -25,7 +25,7 @@ impl Setup {
     pub(in crate::direct) fn progress(
         &mut self,
         memory: &mut impl CpuMemory,
-    ) -> std::result::Result<Result<u64>, trames_memory::PageFault> {
+    ) -> core::result::Result<Result<u64>, trames_memory::PageFault> {
         let _resources = self.resources.enter();
         if self.ring.is_none() && self.prepared.is_none() {
             let reader = file_input::Reader::new(memory, &self.bytes);

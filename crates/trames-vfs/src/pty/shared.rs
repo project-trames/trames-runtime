@@ -3,10 +3,8 @@
 //! devpts resources and original task/job-control signal authority.
 use super::*;
 use crate::readiness::Readiness;
-use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicU8},
-    Mutex, MutexGuard,
-};
+use core::{sync::atomic::AtomicBool, sync::atomic::AtomicU32, sync::atomic::AtomicU8};
+use std::{sync::Mutex, sync::MutexGuard};
 
 /// Original caller authority captured for this byte/control attempt.
 #[derive(Clone, Copy)]
@@ -57,13 +55,13 @@ impl TerminalLock {
         }
     }
 }
-impl std::ops::Deref for TerminalGuard<'_> {
+impl core::ops::Deref for TerminalGuard<'_> {
     type Target = Terminal;
     fn deref(&self) -> &Terminal {
         self.guard.as_ref().unwrap()
     }
 }
-impl std::ops::DerefMut for TerminalGuard<'_> {
+impl core::ops::DerefMut for TerminalGuard<'_> {
     fn deref_mut(&mut self) -> &mut Terminal {
         self.guard.as_mut().unwrap()
     }
@@ -371,7 +369,7 @@ impl PtyIo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use core::sync::atomic::AtomicUsize;
     fn access(group: u32) -> TerminalAccess {
         TerminalAccess {
             session: 1,

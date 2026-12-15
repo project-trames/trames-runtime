@@ -42,14 +42,14 @@ pub(super) fn table(
     } else {
         (2, if family == 2 { 1 } else { 58 })
     };
-    let hex = |a: Option<std::net::SocketAddr>, port: Option<u16>| {
+    let hex = |a: Option<core::net::SocketAddr>, port: Option<u16>| {
         let (address, p) = a.map_or(
             (if family == 2 { vec![0; 4] } else { vec![0; 16] }, 0),
             |a| {
                 (
                     match a.ip() {
-                        std::net::IpAddr::V4(v) => v.octets().to_vec(),
-                        std::net::IpAddr::V6(v) => v.octets().to_vec(),
+                        core::net::IpAddr::V4(v) => v.octets().to_vec(),
+                        core::net::IpAddr::V6(v) => v.octets().to_vec(),
                     },
                     a.port(),
                 )

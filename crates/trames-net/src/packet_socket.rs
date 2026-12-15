@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! AF_PACKET on guest-owned IP-fabric links. Native host sockets are not taps.
 use crate::*;
+use alloc::{collections::VecDeque, sync::Weak};
+use core::{sync::atomic::AtomicUsize, sync::atomic::Ordering::Relaxed};
 use parking_lot::Mutex;
-use std::{
-    collections::VecDeque,
-    sync::{
-        atomic::{AtomicUsize, Ordering::Relaxed},
-        Weak,
-    },
-};
 #[derive(Default)]
 pub(crate) struct Hub {
     active: AtomicUsize,
@@ -26,13 +21,13 @@ impl Hub {
             .filter_map(Weak::upgrade)
             .filter_map(|r| r.state.lock().ring.as_ref()?.block_deadline())
             .min()
-            .map(|d| d.saturating_duration_since(std::time::Instant::now()))
+            .map(|d| d.saturating_duration_since(trames_shared::time::Instant::now()))
     }
     pub fn retire_blocks(&self, wakes: &mut Vec<Arc<trames_shared::Readiness>>) {
         if self.block_rings.load(Relaxed) == 0 {
             return;
         }
-        let now = std::time::Instant::now();
+        let now = trames_shared::time::Instant::now();
         for r in self.sockets.lock().iter().filter_map(Weak::upgrade) {
             let mut s = r.state.lock();
             let losing = s.dropped != 0;
@@ -113,7 +108,7 @@ impl Hub {
             .filter_map(Weak::upgrade)
             .collect();
         for socket in sockets {
-            if sender.is_some_and(|r| std::ptr::eq(r, Arc::as_ptr(&socket))) {
+            if sender.is_some_and(|r| core::ptr::eq(r, Arc::as_ptr(&socket))) {
                 continue;
             }
             let mut state = socket.state.lock();
@@ -197,8 +192,8 @@ impl Hub {
             state.packets = state.packets.wrapping_add(1);
             if enqueue {
                 state.bytes += length;
-                let stamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
+                let stamp = trames_shared::time::SystemTime::now()
+                    .duration_since(trames_shared::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_nanos()
                     .min(u128::from(u64::MAX)) as u64;
@@ -214,7 +209,7 @@ impl Hub {
     }
 }
 struct State {
-    memberships: std::collections::BTreeMap<(u32, u16, [u8; 6]), u32>,
+    memberships: alloc::collections::BTreeMap<(u32, u16, [u8; 6]), u32>,
     index: u32,
     protocol: u16,
     queue: VecDeque<(Vec<u8>, [u8; 20], u64)>,
@@ -246,7 +241,7 @@ pub(super) struct Socket {
     hub: Arc<Hub>,
     receiver: Arc<Receiver>,
 }
-impl std::ops::Deref for Socket {
+impl core::ops::Deref for Socket {
     type Target = Receiver;
     fn deref(&self) -> &Receiver {
         &self.receiver

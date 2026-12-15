@@ -2,7 +2,8 @@
 //! Ethernet endpoint ARP/NDP and object-owned resolution queues.
 use super::*;
 use crate::ethernet::{Action, Frame, Mac, Neighbor};
-use std::time::{Duration, Instant};
+use core::time::Duration;
+use trames_shared::time::Instant;
 impl Topology {
     pub fn ethernet_ip(
         &self,

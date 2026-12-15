@@ -2,13 +2,12 @@
 //! Resource-generated signals: shared mailboxes, task-local frames and weak PID
 //! ownership. Resource callbacks never borrow a CPU or call a coordinator.
 use super::*;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
-        Arc, Mutex, RwLock, Weak,
-    },
+use alloc::{collections::BTreeMap, collections::BTreeSet, sync::Arc, sync::Weak};
+use core::{
+    sync::atomic::AtomicBool, sync::atomic::AtomicU32, sync::atomic::AtomicU64,
+    sync::atomic::AtomicU8, sync::atomic::Ordering,
 };
+use std::{sync::Mutex, sync::RwLock};
 use trames_vfs::{AsyncOwner, AsyncOwners, IoSignal, PidNamespace};
 #[path = "io_guest.rs"]
 mod guest;
@@ -657,7 +656,7 @@ impl trames_vfs::TaskSignal for IoTask {
             active: AtomicBool::new(true),
         }))
     }
-    fn cpu_elapsed(&self) -> std::time::Duration {
+    fn cpu_elapsed(&self) -> core::time::Duration {
         self.proc_view.elapsed()
     }
     fn terminate_process(&self) {
@@ -1208,7 +1207,7 @@ impl IoRoutes {
         &self,
         caller: &IoTask,
         id: u64,
-    ) -> Option<Result<std::time::Duration, Errno>> {
+    ) -> Option<Result<core::time::Duration, Errno>> {
         let id = id as u32 as i32;
         if id == 2 {
             return Some(Ok(caller.lifecycle().cpu_time()));

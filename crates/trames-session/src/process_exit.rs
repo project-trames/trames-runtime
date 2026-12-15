@@ -101,7 +101,7 @@ impl<C: Cpu> Kernel<C> {
     #[cfg(all(test, trames_interpreter_conformance))]
     pub(super) fn accept_source_return(&mut self, mut done: Done<C>) -> Result<(), RuntimeError> {
         let status = done.thread_exit.expect("accepted source exit");
-        for group in std::mem::take(&mut done.exit_groups) {
+        for group in core::mem::take(&mut done.exit_groups) {
             self.queue_exit_group(group);
         }
         let pid = done.pid;
@@ -179,7 +179,7 @@ impl<C: Cpu> Kernel<C> {
             // losing later guarded-borrower marks, then detach physical mm
             // custody from PID/group completion (like an external mm reference).
             if pid != 1 {
-                let memory = std::mem::take(&mut p.memory);
+                let memory = core::mem::take(&mut p.memory);
                 self.memory_retirements().retire(memory)?;
             } else {
                 p.memory.commit_retired_parallel()?;
@@ -386,7 +386,7 @@ impl<C: Cpu> Kernel<C> {
         }
         // Namespace shutdown can enqueue more original groups. Drain that real
         // dependency worklist, rather than recursively walking ProcessMap.
-        let mut pending = std::mem::take(&mut self.exits.groups);
+        let mut pending = core::mem::take(&mut self.exits.groups);
         while let Some((_, group)) = pending.pop_first() {
             let status = group.termination().expect("terminal original group");
             for (pid, task) in group.members() {

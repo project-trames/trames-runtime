@@ -4,7 +4,7 @@ use crate::Linux;
 use trames_kernel::files::locks::abi;
 use trames_memory::{Access, CpuMemory};
 use trames_vfs::{Errno, RecordLock};
-type Result<T> = std::result::Result<T, Errno>;
+type Result<T> = core::result::Result<T, Errno>;
 
 pub(crate) fn control(
     file: &trames_vfs::RecordFile,
@@ -259,16 +259,16 @@ mod tests {
         assert!(direct.supports_call(25, [fd as u64, 7, 0, 0, 0, 0]));
         struct Wake;
         impl trames_vfs::IoWake for Wake {
-            fn wake_io(&self, _: &std::sync::Arc<trames_vfs::IoSignal>) {}
+            fn wake_io(&self, _: &alloc::sync::Arc<trames_vfs::IoSignal>) {}
         }
-        let target: std::sync::Arc<dyn trames_vfs::IoWake> = std::sync::Arc::new(Wake);
+        let target: alloc::sync::Arc<dyn trames_vfs::IoWake> = alloc::sync::Arc::new(Wake);
         assert!(matches!(
             direct.start(
                 25,
                 [fd as u64, 7, 0, 0, 0, 0],
                 &mut m,
                 2,
-                &std::sync::Arc::downgrade(&target),
+                &alloc::sync::Arc::downgrade(&target),
                 None
             ),
             Some(crate::IoAttempt::Complete(Err(Errno(14))))
@@ -278,7 +278,7 @@ mod tests {
             [fd as u64, 7, 0x1000, 0, 0, 0],
             &mut m,
             2,
-            &std::sync::Arc::downgrade(&target),
+            &alloc::sync::Arc::downgrade(&target),
             None,
         ) else {
             panic!("the original conflicting lock must park")
@@ -295,7 +295,7 @@ mod tests {
                 [fd as u64, 7, 0x1000, 0, 0, 0],
                 &mut m,
                 2,
-                &std::sync::Arc::downgrade(&target),
+                &alloc::sync::Arc::downgrade(&target),
                 None
             )
             .is_none());

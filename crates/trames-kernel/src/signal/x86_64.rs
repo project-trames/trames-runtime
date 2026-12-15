@@ -112,7 +112,7 @@ pub fn control_call(
     entry: SyscallEntry<X86_64Abi>,
     sp: u64,
     actions: Actions,
-    directory: std::sync::Arc<IoDirectory>,
+    directory: alloc::sync::Arc<IoDirectory>,
 ) -> Option<ControlCallFor<X86_64Abi>> {
     let number = match entry.dispatch_number() {
         13 => 134,

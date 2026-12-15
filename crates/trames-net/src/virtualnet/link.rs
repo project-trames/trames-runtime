@@ -19,13 +19,13 @@ pub(super) struct External {
     pub link: Box<dyn ExternalLink>,
     pub nat: bool,
 }
-impl std::ops::Deref for External {
+impl core::ops::Deref for External {
     type Target = dyn ExternalLink;
     fn deref(&self) -> &Self::Target {
         &*self.link
     }
 }
-impl std::ops::DerefMut for External {
+impl core::ops::DerefMut for External {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut *self.link
     }

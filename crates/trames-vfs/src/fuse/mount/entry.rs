@@ -2,7 +2,8 @@
 //! Names held by original lookups, open descriptions and directory paths.
 //! The index is weak and never bypasses a fresh daemon LOOKUP.
 use super::*;
-use std::sync::{Mutex, Weak};
+use alloc::sync::Weak;
+use std::sync::Mutex;
 
 type Key = (u64, Vec<u8>);
 #[derive(Default)]
@@ -11,7 +12,7 @@ pub(crate) struct Entry {
     node: Weak<Inode>,
     index: Weak<Entries>,
     pub(super) location: Mutex<Option<(NodeRef, Vec<u8>)>>,
-    hashed: std::sync::atomic::AtomicBool,
+    hashed: core::sync::atomic::AtomicBool,
 }
 impl Entries {
     pub(super) fn new_entry(
@@ -239,7 +240,7 @@ impl Entry {
         action()
     }
     pub(crate) fn below(&self, ancestor: &Arc<Self>) -> bool {
-        if std::ptr::eq(self, ancestor.as_ref()) {
+        if core::ptr::eq(self, ancestor.as_ref()) {
             return true;
         }
         let mut next = self
@@ -355,7 +356,7 @@ impl Entry {
             let key = (parent.identity, name.clone());
             if names
                 .get(&key)
-                .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self))
+                .is_some_and(|entry| core::ptr::eq(entry.as_ptr(), self))
             {
                 names.remove(&key);
             }

@@ -11,7 +11,7 @@ impl FileExecutor for Disk {
 }
 impl Disk {
     fn complete(&self) {
-        let requests = std::mem::take(&mut *self.0.lock().unwrap());
+        let requests = core::mem::take(&mut *self.0.lock().unwrap());
         for (work, result) in requests {
             result.complete(work.run());
         }
@@ -170,13 +170,13 @@ fn losing_the_close_executor_releases_its_receipt_but_keeps_accepted_native_aio_
     let resource = memory.close_resources().pop().unwrap();
     let queue = Arc::new(HostQueue::default());
     let layouts = crate::FileLayouts::new(queue.clone());
-    let notified = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let notified = Arc::new(core::sync::atomic::AtomicUsize::new(0));
     let observed = notified.clone();
     let result = layouts.close_mappings_notify(
         vec![resource],
         77,
         Some(Box::new(move || {
-            observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            observed.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         })),
     );
     let job = queue.0.lock().unwrap().pop().unwrap();
@@ -189,11 +189,11 @@ fn losing_the_close_executor_releases_its_receipt_but_keeps_accepted_native_aio_
         panic!("retired close receipt")
     };
     assert!(matches!(reply.result, Ok(trames_vfs::FileValue::Count(77))));
-    assert_eq!(notified.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(notified.load(core::sync::atomic::Ordering::Relaxed), 1);
     assert!(context.state.lock().unwrap().active.contains(&0x2000));
     disk.complete();
     assert!(context.state.lock().unwrap().active.is_empty());
-    assert_eq!(notified.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(notified.load(core::sync::atomic::Ordering::Relaxed), 1);
     assert!(
         !result.ready(),
         "late native completion cannot publish another close receipt"

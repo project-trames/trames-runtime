@@ -2,11 +2,11 @@
 //! Original-device hierarchical admission. Waiting requests consume no credit
 //! and park on the existing executor's deadline/configuration readiness.
 use crate::{Errno, Result};
-use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
-    Arc, Mutex,
-};
-use std::time::{Duration, Instant};
+use alloc::sync::Arc;
+use core::time::Duration;
+use core::{sync::atomic::AtomicBool, sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed};
+use std::sync::Mutex;
+use trames_shared::time::Instant;
 use trames_shared::{IoSignal, IoSubscription, Readiness};
 mod context;
 #[cfg(test)]
@@ -163,7 +163,7 @@ pub(crate) struct Group {
 }
 /// Includes admitted backend requests, whose permits retain devices directly
 /// after the original Group and its accepted contexts have been dropped.
-pub(super) struct Reference(std::sync::Weak<Device>);
+pub(super) struct Reference(alloc::sync::Weak<Device>);
 impl Reference {
     pub fn live(&self) -> bool {
         self.0.strong_count() != 0
@@ -262,7 +262,7 @@ impl Group {
         bytes: u64,
         write: bool,
         now: Instant,
-    ) -> std::result::Result<Permit, Wait> {
+    ) -> core::result::Result<Permit, Wait> {
         self.admit_with_clock(bytes, write, || now)
     }
     pub(super) fn admit_with_clock(
@@ -270,7 +270,7 @@ impl Group {
         bytes: u64,
         write: bool,
         clock: impl FnOnce() -> Instant,
-    ) -> std::result::Result<Permit, Wait> {
+    ) -> core::result::Result<Permit, Wait> {
         let nodes: Vec<_> = self
             .chain
             .iter()

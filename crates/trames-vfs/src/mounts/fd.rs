@@ -195,7 +195,7 @@ struct ContextState {
 /// parent (or namespace) on attach. Mount identities only point back weakly.
 pub(crate) struct TreeOrigin {
     owner: UserNamespace,
-    tree: std::sync::Weak<DetachedTree>,
+    tree: alloc::sync::Weak<DetachedTree>,
 }
 pub(crate) struct DetachedTree {
     root: Arc<Mount>,
@@ -456,12 +456,12 @@ impl Vfs {
             }
         }
         let pid =
-            (ctx.kind == Kind::Proc).then(|| std::mem::replace(&mut self.pid_ns, ctx.pid.clone()));
+            (ctx.kind == Kind::Proc).then(|| core::mem::replace(&mut self.pid_ns, ctx.pid.clone()));
         let net = if ctx.kind == Kind::Sysfs {
             let network = ctx.net.network.borrow().clone();
             Some((
-                std::mem::replace(&mut self.root_network, ctx.net.clone()),
-                std::mem::replace(&mut self.network, network),
+                core::mem::replace(&mut self.root_network, ctx.net.clone()),
+                core::mem::replace(&mut self.network, network),
             ))
         } else {
             None
@@ -607,7 +607,7 @@ impl Vfs {
             {
                 let text = item
                     .get(key.len() + 1..)
-                    .and_then(|v| std::str::from_utf8(v).ok())
+                    .and_then(|v| core::str::from_utf8(v).ok())
                     .ok_or(Errno(22))?;
                 let local = text.parse().map_err(|_| Errno(22))?;
                 let global = self.credentials.mapped_id(key == b"gid", local)?;
@@ -679,7 +679,7 @@ impl Vfs {
                     return Err(Errno(22));
                 }
                 let option = if ctx.kind == Kind::Debugfs && matches!(key, b"uid" | b"gid") {
-                    let local = std::str::from_utf8(value)
+                    let local = core::str::from_utf8(value)
                         .ok()
                         .and_then(|s| s.parse::<u32>().ok())
                         .ok_or(Errno(22))?;
@@ -703,7 +703,7 @@ impl Vfs {
                     return Err(Errno(22));
                 }
                 let option = if matches!(key, b"uid" | b"gid") {
-                    let local = std::str::from_utf8(value)
+                    let local = core::str::from_utf8(value)
                         .ok()
                         .and_then(|s| s.parse::<u32>().ok())
                         .ok_or(Errno(22))?;
@@ -831,7 +831,7 @@ impl Vfs {
                             gid.unwrap_or(ctx.creator.fsgid),
                             true,
                         )?;
-                        fs.super_readonly = Some(Arc::new(std::sync::atomic::AtomicBool::new(
+                        fs.super_readonly = Some(Arc::new(core::sync::atomic::AtomicBool::new(
                             state.readonly.unwrap_or(false),
                         )));
                         fs.owner = ctx.owner.clone();
@@ -1264,7 +1264,7 @@ pub(super) fn detached_namespace(
     parents: &BTreeMap<u64, Option<Attachment>>,
 ) -> Option<u64> {
     let mut at = mount.clone();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = alloc::collections::BTreeSet::new();
     while seen.insert(at.id) {
         if let Some(tree) = at
             .anonymous_tree
@@ -1282,7 +1282,7 @@ pub(super) fn detached_namespace(
 
 pub(super) fn remove_detached_members(
     mounts: &[Arc<Mount>],
-    removed: &std::collections::BTreeSet<u64>,
+    removed: &alloc::collections::BTreeSet<u64>,
 ) {
     let trees: BTreeMap<_, _> = mounts
         .iter()

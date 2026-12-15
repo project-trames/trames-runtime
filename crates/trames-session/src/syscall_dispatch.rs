@@ -3,9 +3,10 @@
 //! Both warm View execution and cold original-mm custody use this same body.
 use crate::profile::{Cpu, PendingEntry, SliceOutcome};
 use crate::run_queue::{Epoch, Job, WaitState};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use alloc::sync::Arc;
+use core::time::Duration;
 use trames_memory::CpuMemory;
+use trames_shared::time::Instant;
 
 pub(crate) struct Step {
     pub outcome: Option<SliceOutcome>,
@@ -363,11 +364,11 @@ fn execute_user<C: Cpu>(
             .is_some_and(|s| s.namespaces.is_some())
             && crate::process::seccomp::local_entry(
                 crate::profile::number(&work.cpu),
-                std::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
+                core::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
             )
         {
             let number = crate::profile::number(&work.cpu);
-            let args = std::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
+            let args = core::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
             let snapshot = work.syscalls.as_ref().unwrap();
             let entry = snapshot.seccomp.entry_cpu(&work.cpu);
             if !entry.allowed() {
@@ -410,7 +411,7 @@ fn execute_user<C: Cpu>(
                 .is_some_and(|s| s.namespaces.is_some())
         {
             let number = crate::profile::number(&work.cpu);
-            let args = std::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
+            let args = core::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
             let snapshot = work.syscalls.as_ref().unwrap();
             let began = snapshot.profile.then(Instant::now);
             let entry = snapshot.seccomp.entry_cpu(&work.cpu);
@@ -446,11 +447,11 @@ fn execute_user<C: Cpu>(
             && (matches!(crate::profile::number(&work.cpu), 444..=446)
                 || trames_linux::credential_entry(
                     crate::profile::number(&work.cpu),
-                    std::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
+                    core::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
                 ))
         {
             let number = crate::profile::number(&work.cpu);
-            let args = std::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
+            let args = core::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
             let snapshot = work.syscalls.as_ref().unwrap();
             let began = snapshot.profile.then(Instant::now);
             let entry = snapshot.seccomp.entry_cpu(&work.cpu);
@@ -496,11 +497,11 @@ fn execute_user<C: Cpu>(
             (snapshot.seccomp.mode() != 0
                 || snapshot.direct.supports_binder(
                     crate::profile::number(&work.cpu),
-                    std::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
+                    core::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
                 ))
                 && (trames_linux::DirectSyscalls::file_entry(
                     crate::profile::number(&work.cpu),
-                    std::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
+                    core::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
                 ) || snapshot
                     .direct
                     .supports_creation(crate::profile::number(&work.cpu))
@@ -519,7 +520,7 @@ fn execute_user<C: Cpu>(
                         .supports_epoll_control(crate::profile::number(&work.cpu))
                     || snapshot.direct.supports_ioctl(
                         crate::profile::number(&work.cpu),
-                        std::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
+                        core::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
                     )
                     || matches!(
                         crate::profile::number(&work.cpu),
@@ -530,7 +531,7 @@ fn execute_user<C: Cpu>(
         }) {
             let began = snapshot.profile.then(Instant::now);
             let number = crate::profile::number(&work.cpu);
-            let args = std::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
+            let args = core::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
             let entry = snapshot.seccomp.entry_cpu(&work.cpu);
             if entry.allowed() {
                 if let Some(epoch) = &epoch {
@@ -907,11 +908,11 @@ fn execute_user<C: Cpu>(
             crate::profile::number(&work.cpu) == 237
                 || trames_linux::memory_query_entry(
                     crate::profile::number(&work.cpu),
-                    std::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
+                    core::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
                 )
         }) {
             let number = crate::profile::number(&work.cpu);
-            let args = std::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
+            let args = core::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
             let entry = snapshot.seccomp.entry_cpu(&work.cpu);
             if !entry.allowed() {
                 job.seccomp_entry = Some(entry);
@@ -981,7 +982,7 @@ fn execute_user<C: Cpu>(
                 if crate::profile::number(&work.cpu) == 142 {
                     let began = snapshot.profile.then(Instant::now);
                     let attempt = snapshot.shutdown_guest(
-                        std::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
+                        core::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
                         epoch.is_some(),
                     );
                     if let Some(began) = began {
@@ -1036,7 +1037,7 @@ fn execute_user<C: Cpu>(
                     let request = trames_kernel::children::WaitCall::prepare(
                         work.pid,
                         number,
-                        std::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
+                        core::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
                         &snapshot.fd_flags,
                         &snapshot.io_routes.namespace,
                     );
@@ -1049,7 +1050,7 @@ fn execute_user<C: Cpu>(
                         &mut *memory,
                         || snapshot.io_wake.clone().expect("child wait wake"),
                     ) {
-                        std::ops::ControlFlow::Continue(value) => {
+                        core::ops::ControlFlow::Continue(value) => {
                             work.trace.finish(
                                 &mut work.cpu,
                                 value.unwrap_or_else(|e| 0u64.wrapping_sub(e.0 as u64)),
@@ -1057,7 +1058,7 @@ fn execute_user<C: Cpu>(
                             syscalls += 1;
                             break 'entry None;
                         }
-                        std::ops::ControlFlow::Break(wait) => {
+                        core::ops::ControlFlow::Break(wait) => {
                             parked = Some(crate::run_queue::WaitState::Child(wait));
                         }
                     }
@@ -1069,7 +1070,7 @@ fn execute_user<C: Cpu>(
                 }
                 if number == 167 && crate::profile::argument(&work.cpu, 0) as u32 == 0x4155_5856 {
                     let args: [u64; 6] =
-                        std::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
+                        core::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
                     if args[3] != 0 || args[4] != 0 {
                         work.trace.finish(&mut work.cpu, 0u64.wrapping_sub(22));
                     } else {
@@ -1105,7 +1106,7 @@ fn execute_user<C: Cpu>(
                                 2 | 15 | 16 | 37 | 40
                             ))
                 {
-                    let args = std::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
+                    let args = core::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
                     let mut call = if matches!(number, 217..=219) {
                         let (registry, credentials) = snapshot
                             .namespaces
@@ -1175,7 +1176,7 @@ fn execute_user<C: Cpu>(
                 if memory.async_faults_possible()
                     && trames_kernel::signal::FdControlCall::entry(
                         number,
-                        std::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
+                        core::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
                     )
                 {
                     snapshot.direct.record_fd_control();
@@ -1184,7 +1185,7 @@ fn execute_user<C: Cpu>(
                         snapshot.io_routes.clone(),
                         &snapshot.fd_flags,
                         number,
-                        std::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
+                        core::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
                     );
                     if let Some(value) = call.check(&mut *memory) {
                         work.trace.finish(
@@ -1214,7 +1215,7 @@ fn execute_user<C: Cpu>(
                         snapshot.io_routes.clone(),
                         snapshot.fd_flags.clone(),
                         number,
-                        std::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
+                        core::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
                     );
                     if let Some(value) = call.check(&mut *memory) {
                         work.trace.finish(
@@ -1247,7 +1248,7 @@ fn execute_user<C: Cpu>(
                         snapshot.io_routes.clone(),
                         snapshot.fd_flags.clone(),
                         snapshot.direct.descriptor_factory().unwrap().clone(),
-                        std::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
+                        core::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
                         snapshot.cpus,
                     );
                     if let Some(value) = call.check(&mut *memory) {
@@ -1278,7 +1279,7 @@ fn execute_user<C: Cpu>(
                         snapshot.io_routes.clone(),
                         snapshot.cpus,
                         number,
-                        std::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
+                        core::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
                     );
                     if let Some(value) = call.check(&mut *memory) {
                         work.trace.finish(
@@ -1303,7 +1304,7 @@ fn execute_user<C: Cpu>(
                     break 'entry Some(SliceOutcome::Yield { instructions: 0 });
                 }
                 if trames_kernel::query::entry(number) {
-                    let args = std::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
+                    let args = core::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
                     if !memory.async_faults_possible() {
                         let value = snapshot
                             .invoke(&work.cpu, &mut *memory)
@@ -1362,7 +1363,7 @@ fn execute_user<C: Cpu>(
                     .as_ref()
                     .filter(|_| trames_kernel::timers::timer_call(number))
                 {
-                    let args = std::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
+                    let args = core::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
                     if !memory.async_faults_possible() {
                         let value = timers.call(
                             number,
@@ -1418,7 +1419,7 @@ fn execute_user<C: Cpu>(
                     if !memory.async_faults_possible() {
                         let value = snapshot.limits.as_ref().unwrap().call(
                             number,
-                            std::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
+                            core::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
                             &mut *memory,
                         );
                         work.trace.finish(
@@ -1434,7 +1435,7 @@ fn execute_user<C: Cpu>(
                     let mut call = trames_kernel::limits::Call::new(
                         snapshot.limits.as_ref().unwrap().clone(),
                         number,
-                        std::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
+                        core::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
                     );
                     if let Some(value) = call.check(&mut *memory) {
                         work.trace.finish(
@@ -1461,7 +1462,7 @@ fn execute_user<C: Cpu>(
                 if matches!(number, 132 | 134..=136 | 293) {
                     let mut request = crate::profile::ControlCall::new(
                         number,
-                        std::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
+                        core::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
                         work.cpu.sp(),
                         snapshot.actions.shared(),
                         snapshot.io_routes.directory.clone(),
@@ -1491,7 +1492,7 @@ fn execute_user<C: Cpu>(
                 if matches!(number, 133 | 137) {
                     let mut request = trames_kernel::signal::WaitCall::new(
                         number,
-                        std::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
+                        core::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
                     );
                     if let Some(value) = request.check(
                         &snapshot.io_signals,
@@ -1517,7 +1518,7 @@ fn execute_user<C: Cpu>(
                         &snapshot.io_signals,
                         snapshot.cpus,
                         number,
-                        std::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
+                        core::array::from_fn(|i| crate::profile::argument(&work.cpu, i)),
                         &mut *memory,
                     );
                     if let Some(began) = began {
@@ -1546,7 +1547,7 @@ fn execute_user<C: Cpu>(
                     }
                 }
                 let value = if number == 167 {
-                    let args = std::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
+                    let args = core::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
                     crate::process::prctl::call(
                         &mut work.cpu,
                         &snapshot.name,
@@ -1577,7 +1578,7 @@ fn execute_user<C: Cpu>(
                 }
                 if let Some(epoch) = &epoch {
                     let number = crate::profile::number(&work.cpu);
-                    let args = std::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
+                    let args = core::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
                     let began = snapshot.profile.then(Instant::now);
                     if let Some(attempt) = snapshot.direct.start(
                         number,
@@ -1661,7 +1662,7 @@ fn execute_user<C: Cpu>(
             }
             if let Some(epoch) = &epoch {
                 let number = crate::profile::number(&work.cpu);
-                let args = std::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
+                let args = core::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
 
                 if let Some(attempt) = snapshot.direct.start_socket_control(
                     number,
@@ -1858,7 +1859,7 @@ fn execute_user<C: Cpu>(
             }
             if let Some(epoch) = epoch.as_ref() {
                 let number = crate::profile::number(&work.cpu);
-                let args = std::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
+                let args = core::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
                 if let Some(attempt) = snapshot.direct.start_metadata_copy(
                     number,
                     args,
@@ -1902,7 +1903,7 @@ fn execute_user<C: Cpu>(
                 && matches!(crate::profile::number(&work.cpu), 215 | 226 | 233)
             {
                 let number = crate::profile::number(&work.cpu);
-                let args = std::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
+                let args = core::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
                 if number != 233 || args[2] as u32 == 4 {
                     let task = work.task.as_ref().expect("original local mapping task");
                     let began = Instant::now();
@@ -1940,7 +1941,7 @@ fn execute_user<C: Cpu>(
                 && matches!(crate::profile::number(&work.cpu), 222 | 226)
             {
                 let number = crate::profile::number(&work.cpu);
-                let args = std::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
+                let args = core::array::from_fn(|i| crate::profile::argument(&work.cpu, i));
                 let additive = if number == 222 {
                     trames_linux::Linux::mmap_is_additive(args)
                 } else {

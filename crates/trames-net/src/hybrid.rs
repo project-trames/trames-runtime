@@ -3,7 +3,7 @@
 //! bridge listeners use the shared packet stack; no host route is modified.
 use super::*;
 use crate::shared_state::{Cell, State as SharedState};
-use std::net::IpAddr;
+use core::net::IpAddr;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Path {
     Idle,
@@ -160,9 +160,9 @@ impl Socket {
                 if a.port() != 0 {
                     self.bound.set(Some(SocketAddr::new(
                         if self.family == 2 {
-                            std::net::Ipv4Addr::UNSPECIFIED.into()
+                            core::net::Ipv4Addr::UNSPECIFIED.into()
                         } else {
-                            std::net::Ipv6Addr::UNSPECIFIED.into()
+                            core::net::Ipv6Addr::UNSPECIFIED.into()
                         },
                         a.port(),
                     )));
@@ -503,9 +503,9 @@ impl Socket {
                 if self.bound.get().is_none() {
                     let wildcard = SocketAddr::new(
                         if self.family == 2 {
-                            std::net::Ipv4Addr::UNSPECIFIED.into()
+                            core::net::Ipv4Addr::UNSPECIFIED.into()
                         } else {
-                            std::net::Ipv6Addr::UNSPECIFIED.into()
+                            core::net::Ipv6Addr::UNSPECIFIED.into()
                         },
                         0,
                     );

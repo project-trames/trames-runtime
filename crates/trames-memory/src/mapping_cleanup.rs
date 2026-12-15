@@ -3,7 +3,9 @@
 //! Drop never edits a live mapping or creates an executor. Existing original
 //! mm admission drains these records after its execution Views have returned.
 use super::*;
-use std::sync::{atomic::AtomicBool, Mutex, Weak};
+use alloc::sync::Weak;
+use core::sync::atomic::AtomicBool;
+use std::sync::Mutex;
 
 /// Original resource cleanup under admitted, quiescent structural mm custody.
 /// Providers define the kernel ABI's range/identity rule; ordinary byte access
@@ -122,7 +124,7 @@ impl Memory {
             let mut pending = {
                 let mut objects = cleanup.objects.lock().unwrap();
                 cleanup.pending.store(false, Ordering::Relaxed);
-                std::mem::take(&mut *objects)
+                core::mem::take(&mut *objects)
             };
             while let Some(objects) = pending.pop() {
                 if let Err(error) = objects.cleanup(self) {

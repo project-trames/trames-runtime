@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::frame_copy_tests::Faults;
 use super::*;
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
-};
+use alloc::sync::Arc;
+use core::{sync::atomic::AtomicUsize, sync::atomic::Ordering};
 use trames_execution::{Aarch64State, Registers};
 use trames_memory::{Memory, Permissions, PAGE_SIZE};
 

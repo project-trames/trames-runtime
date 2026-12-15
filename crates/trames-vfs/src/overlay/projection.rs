@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Nested projections prepare capability bytes once and publish at the leaf.
 use super::*;
-use std::{cell::RefCell, rc::Rc};
+use alloc::rc::Rc;
+use core::cell::RefCell;
 
 type Caps = Option<file_caps::FileCaps>;
 struct Change {

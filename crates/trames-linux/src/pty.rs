@@ -18,7 +18,7 @@ pub fn pty_control(
     address: u64,
     memory: &mut impl CpuMemory,
 ) -> Result<u64, Errno> {
-    use std::sync::atomic::Ordering::Relaxed;
+    use core::sync::atomic::Ordering::Relaxed;
     // Preserve ENOTTY before touching guest memory, including invalid pointers.
     if !end.master {
         return Err(Errno(25));
@@ -202,9 +202,9 @@ fn terminal_control_impl(
             }
             0x540b => {
                 let status = tty.flush_queues(end.master, address)?;
-                if status != 0 && pair.packet.load(std::sync::atomic::Ordering::Relaxed) {
+                if status != 0 && pair.packet.load(core::sync::atomic::Ordering::Relaxed) {
                     pair.packet_status
-                        .fetch_or(status, std::sync::atomic::Ordering::Relaxed);
+                        .fetch_or(status, core::sync::atomic::Ordering::Relaxed);
                     tty.output_epoch = tty.output_epoch.wrapping_add(1);
                 }
             }

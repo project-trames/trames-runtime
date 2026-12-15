@@ -185,8 +185,8 @@ impl Decoded {
                 linux.mapping_syscall::<X86_64Abi>(number, a, memory.owner_mut())
             }
             Self::Time(address) => {
-                let seconds = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
+                let seconds = trames_shared::time::SystemTime::now()
+                    .duration_since(trames_shared::time::UNIX_EPOCH)
                     .map_err(|_| Errno(5))?
                     .as_secs();
                 if address != 0 {

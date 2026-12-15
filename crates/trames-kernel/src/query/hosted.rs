@@ -5,8 +5,8 @@ use crate::{
     signal::{IoRoutes, IoTask},
     usage,
 };
-use std::time::Instant;
 use trames_memory::{CpuMemory, PageFault};
+use trames_shared::time::Instant;
 use trames_vfs::Errno;
 #[cfg(test)]
 mod tests;

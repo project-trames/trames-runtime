@@ -93,7 +93,7 @@ impl FileWork {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use core::sync::atomic::AtomicUsize;
     use trames_memory::PageWait;
     use trames_shared::{SharedFile, SharedFileAccess, SharedFileAccounting, SharedFileCharge};
     struct Account {
@@ -111,7 +111,7 @@ mod tests {
         }
     }
     impl SharedFileAccounting for Account {
-        fn as_any(&self) -> &dyn std::any::Any {
+        fn as_any(&self) -> &dyn core::any::Any {
             self
         }
         fn reserve(

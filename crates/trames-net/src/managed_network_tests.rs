@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use crate::netdev::{Address, PolicyRoute, Route, Rule};
-use std::net::{IpAddr, SocketAddr};
-use std::time::{Duration, Instant};
+use core::net::{IpAddr, SocketAddr};
+use core::time::Duration;
+use trames_shared::time::Instant;
 fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
 }

@@ -46,8 +46,8 @@ impl Ioctl {
                     .unwrap()
                     .nodes
                     .range((
-                        std::ops::Bound::Excluded(word(&input, 0)),
-                        std::ops::Bound::Unbounded,
+                        core::ops::Bound::Excluded(word(&input, 0)),
+                        core::ops::Bound::Unbounded,
                     ))
                     .next()
                     .map(|(_, node)| node.clone());
@@ -88,7 +88,7 @@ impl Ioctl {
                 let error = {
                     let mut state = process.state.lock().unwrap();
                     let thread = state.threads.entry(tid).or_default();
-                    std::mem::replace(&mut thread.error, (0, BR_OK, 0))
+                    core::mem::replace(&mut thread.error, (0, BR_OK, 0))
                 };
                 let mut out = [0; 12];
                 put32(&mut out, 0, error.0);

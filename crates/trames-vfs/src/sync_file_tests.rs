@@ -4,7 +4,7 @@ use trames_memory::{Memory, Permissions, PAGE_SIZE};
 
 #[test]
 fn native_points_wake_from_actual_host_events_and_merge_with_software_points() {
-    use std::sync::atomic::AtomicBool;
+    use core::sync::atomic::AtomicBool;
     use trames_platform::fd::AsFd;
     use trames_shared::HostEvents;
     struct Shared;
@@ -34,7 +34,7 @@ fn native_points_wake_from_actual_host_events_and_merge_with_software_points() {
     let completion = Arc::new(Done(AtomicBool::new(false), receiver));
     let value = (1u64 << 48) + 37;
     let native = File::dxg(
-        std::time::Instant::now(),
+        trames_shared::time::Instant::now(),
         completion.clone(),
         Arc::new(Shared),
         value,
@@ -74,7 +74,7 @@ fn native_points_wake_from_actual_host_events_and_merge_with_software_points() {
     sender.notify().unwrap();
     events
         .wait(Some(
-            std::time::Instant::now() + std::time::Duration::from_secs(2),
+            trames_shared::time::Instant::now() + core::time::Duration::from_secs(2),
         ))
         .unwrap();
     // No intervening resource poll/read: the actual native event must wake it.
@@ -151,13 +151,13 @@ fn merged_points_notify_original_epoll_and_finish_without_a_service() {
     let epoll = vfs.epoll_create(0).unwrap();
     vfs.epoll_ctl(epoll, 1, merged, 0x80000001, 42).unwrap();
     let direct = vfs.direct_descriptors().get(merged).unwrap().clone();
-    struct Target(std::sync::atomic::AtomicUsize);
+    struct Target(core::sync::atomic::AtomicUsize);
     impl IoWake for Target {
         fn wake_io(&self, _: &Arc<IoSignal>) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
     }
-    let target = Arc::new(Target(std::sync::atomic::AtomicUsize::new(0)));
+    let target = Arc::new(Target(core::sync::atomic::AtomicUsize::new(0)));
     let erased: Arc<dyn IoWake> = target.clone();
     let signal = IoSignal::new(99, Arc::downgrade(&erased));
     let _subscriptions = direct.subscribe(&signal);

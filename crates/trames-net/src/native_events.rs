@@ -25,10 +25,10 @@ pub(super) fn urgent_queue(
         flags: libc::EV_ADD,
         fflags: libc::NOTE_OOB,
         data: 0,
-        udata: std::ptr::null_mut(),
+        udata: core::ptr::null_mut(),
     };
     // SAFETY: one change record and no output records.
-    if unsafe { libc::kevent(raw, &event, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0 {
+    if unsafe { libc::kevent(raw, &event, 1, core::ptr::null_mut(), 0, core::ptr::null()) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(fd)
@@ -82,7 +82,7 @@ impl Events {
                     flags: nix::libc::EV_ADD | nix::libc::EV_CLEAR | nix::libc::EV_OOBAND,
                     fflags: 0,
                     data: 0,
-                    udata: std::ptr::null_mut(),
+                    udata: core::ptr::null_mut(),
                 },
                 nix::libc::kevent {
                     ident: socket as usize,
@@ -90,7 +90,7 @@ impl Events {
                     flags: nix::libc::EV_ADD | nix::libc::EV_CLEAR,
                     fflags: 0,
                     data: 0,
-                    udata: std::ptr::null_mut(),
+                    udata: core::ptr::null_mut(),
                 },
             ];
             if unsafe {
@@ -98,9 +98,9 @@ impl Events {
                     fd.as_raw_fd(),
                     changes.as_ptr(),
                     2,
-                    std::ptr::null_mut(),
+                    core::ptr::null_mut(),
                     0,
-                    std::ptr::null(),
+                    core::ptr::null(),
                 )
             } < 0
             {
@@ -136,7 +136,7 @@ impl Events {
         {
             // SAFETY: initialized POD storage, bounded element counts, zero
             // timeout. kqueue owns neither guest pointers nor socket lifetime.
-            let mut events: [nix::libc::kevent; 2] = unsafe { std::mem::zeroed() };
+            let mut events: [nix::libc::kevent; 2] = unsafe { core::mem::zeroed() };
             let timeout = nix::libc::timespec {
                 tv_sec: 0,
                 tv_nsec: 0,
@@ -144,7 +144,7 @@ impl Events {
             let count = unsafe {
                 nix::libc::kevent(
                     self.fd.as_raw_fd(),
-                    std::ptr::null(),
+                    core::ptr::null(),
                     0,
                     events.as_mut_ptr(),
                     2,

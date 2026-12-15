@@ -3,7 +3,7 @@
 //! identities retain no guest node. Hits lend the FD locally without Arc RMWs.
 use super::*;
 thread_local! {
-    static CACHE:RefCell<Vec<(std::sync::Weak<HostFile>,Arc<OpenFile>)>>=const{RefCell::new(Vec::new())};
+    static CACHE:RefCell<Vec<(alloc::sync::Weak<HostFile>,Arc<OpenFile>)>>=const{RefCell::new(Vec::new())};
 }
 pub(super) fn with<T>(
     file: &Arc<HostFile>,

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use std::collections::BTreeSet;
+use alloc::collections::BTreeSet;
 use trames_memory::{Memory, Permissions, PAGE_SIZE};
 fn target(v: &Vfs, fd: u32) -> FileTarget {
     v.shared_files()

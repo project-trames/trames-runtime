@@ -135,10 +135,8 @@ impl<S, L: Lock<PendingQueue<S>>> Mailbox<S, L> {
 mod tests {
     extern crate std;
     use super::*;
-    use std::{
-        sync::{Arc, Barrier, Mutex, Weak},
-        thread,
-    };
+    use alloc::{sync::Arc, sync::Weak};
+    use std::{sync::Barrier, sync::Mutex, thread};
     type Queue = Mailbox<(), Mutex<PendingQueue<()>>>;
     #[test]
     fn candidates_use_published_bits_but_only_one_reader_claims_each_record() {

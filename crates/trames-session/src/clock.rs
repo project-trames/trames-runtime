@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bind the read-only vDSO clock page to the original session clock authority.
 use crate::profile::Cpu;
-use std::time::Instant;
-use std::time::{SystemTime, UNIX_EPOCH};
 use trames_memory::{Memory, MemoryError};
+use trames_shared::time::Instant;
+use trames_shared::time::{SystemTime, UNIX_EPOCH};
 fn sample<C: Cpu>(
     origin: Instant,
     boot: trames_linux::Boottime,
@@ -80,7 +80,7 @@ pub(super) fn initialize<C: Cpu>(
     linux.vdso_clock = trames_linux::vdso::bind(
         memory,
         base,
-        std::sync::Arc::new(move || sample::<C>(origin, boot, &mono)),
+        alloc::sync::Arc::new(move || sample::<C>(origin, boot, &mono)),
     )?;
     if let Some(clock) = &linux.vdso_clock {
         linux.vfs.monotonic.observe(clock.clone());

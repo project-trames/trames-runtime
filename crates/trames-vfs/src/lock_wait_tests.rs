@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use std::sync::{atomic::AtomicUsize, Barrier};
+use core::sync::atomic::AtomicUsize;
+use std::sync::Barrier;
 #[derive(Default)]
 struct Wake(AtomicUsize);
 impl IoWake for Wake {

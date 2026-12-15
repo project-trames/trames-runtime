@@ -7,7 +7,7 @@ pub(crate) struct Leaf {
     pub(super) _lookup: Arc<LookupLease>,
     pub(super) attr: Arc<inode::Attr>,
     pub(super) acl: posix::Cache,
-    cache: (std::sync::Weak<directory::Directories>, (u64, u64)),
+    cache: (alloc::sync::Weak<directory::Directories>, (u64, u64)),
 }
 impl Drop for Leaf {
     fn drop(&mut self) {
@@ -42,7 +42,7 @@ impl Mounted {
             u32::from_le_bytes(attr[60..64].try_into().unwrap()) & 0o170000,
         );
         let key = (reference.node, generation);
-        if let Some(node) = inodes.get(&key).and_then(std::sync::Weak::upgrade) {
+        if let Some(node) = inodes.get(&key).and_then(alloc::sync::Weak::upgrade) {
             drop(inodes);
             drop(retired);
             if node.fuse_leaf.get().is_none() {

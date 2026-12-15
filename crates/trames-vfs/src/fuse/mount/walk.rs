@@ -8,7 +8,7 @@ pub(super) struct RestoreCredentials<'a> {
 }
 impl Drop for RestoreCredentials<'_> {
     fn drop(&mut self) {
-        std::mem::swap(&mut self.view.credentials, &mut self.previous);
+        core::mem::swap(&mut self.view.credentials, &mut self.previous);
     }
 }
 
@@ -91,7 +91,7 @@ impl Metadata {
             .credentials
             .take()
             .expect("accepted pathname credentials");
-        let previous = std::mem::replace(&mut v.credentials, credentials);
+        let previous = core::mem::replace(&mut v.credentials, credentials);
         let restore = RestoreCredentials { view: v, previous };
         let v = &mut *restore.view;
         if self.retry.is_none() {
@@ -135,7 +135,7 @@ impl Metadata {
         operation: PathOperation,
         credentials: Credentials,
     ) -> Result<Option<FileValue>> {
-        let previous = std::mem::replace(&mut v.credentials, credentials);
+        let previous = core::mem::replace(&mut v.credentials, credentials);
         let restore = RestoreCredentials { view: v, previous };
         let v = &mut *restore.view;
         v.query.as_ref().unwrap().clear_deferred();
@@ -259,7 +259,7 @@ impl Metadata {
         v: &mut Vfs,
         mut target: Vec<u8>,
     ) -> Result<Option<FileValue>> {
-        let ResultKind::FollowLink(link) = std::mem::replace(&mut self.kind, ResultKind::Readlink)
+        let ResultKind::FollowLink(link) = core::mem::replace(&mut self.kind, ResultKind::Readlink)
         else {
             unreachable!()
         };

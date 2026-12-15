@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Optional actor-local cold-fault accounting. No observer enters a page lock.
-use std::{
-    cell::RefCell,
-    sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
-    },
+use alloc::sync::Arc;
+use core::{
+    cell::RefCell, sync::atomic::AtomicBool, sync::atomic::AtomicU64, sync::atomic::Ordering,
 };
 #[derive(Default)]
 pub struct FaultCounts {
@@ -17,11 +14,11 @@ impl FaultCounts {
         self.kernel.store(kernel, Ordering::Relaxed);
     }
     pub fn take(&self) -> [u64; 4] {
-        std::array::from_fn(|i| self.counts[i].swap(0, Ordering::Relaxed))
+        core::array::from_fn(|i| self.counts[i].swap(0, Ordering::Relaxed))
     }
 }
 thread_local! {static CURRENT:RefCell<Option<Arc<FaultCounts>>>=const {RefCell::new(None)};}
-pub struct FaultScope(Option<Arc<FaultCounts>>, std::marker::PhantomData<*mut ()>);
+pub struct FaultScope(Option<Arc<FaultCounts>>, core::marker::PhantomData<*mut ()>);
 impl FaultScope {
     pub fn enter(counts: Option<Arc<FaultCounts>>) -> Self {
         Self(

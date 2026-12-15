@@ -4,14 +4,11 @@
 #[cfg(test)]
 use crate::Errno;
 use crate::Result;
-use std::{
-    cell::Cell,
-    collections::BTreeMap,
-    sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
-        Arc, Mutex, RwLock,
-    },
+use alloc::{collections::BTreeMap, sync::Arc};
+use core::{
+    cell::Cell, sync::atomic::AtomicBool, sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed,
 };
+use std::{sync::Mutex, sync::RwLock};
 use trames_memory::{
     CgroupMemoryKind, CgroupReclaim, MappedResidents, MemoryCgroup, SharedPage, PAGE_SIZE,
 };
@@ -126,7 +123,7 @@ pub(super) struct Cache {
     // restart the same reclaim search on every later mmap page admission.
     reclaim_cursor: AtomicU64,
     #[cfg(test)]
-    miss_probes: std::sync::atomic::AtomicUsize,
+    miss_probes: core::sync::atomic::AtomicUsize,
 }
 impl Cache {
     pub fn resident(&self, offset: u64) -> bool {

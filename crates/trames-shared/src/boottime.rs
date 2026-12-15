@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Host continuous time includes sleep; Linux MONOTONIC keeps its existing Instant.
-use std::time::{Duration, Instant};
+use crate::time::Instant;
+use core::time::Duration;
 #[derive(Clone, Copy)]
 pub struct Boottime {
     origin: Duration,

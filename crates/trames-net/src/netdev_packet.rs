@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 impl Topology {
-    pub fn packet_block_delay(&self, ns: u64) -> Option<std::time::Duration> {
+    pub fn packet_block_delay(&self, ns: u64) -> Option<core::time::Duration> {
         self.spaces.get(&ns)?.packets.block_delay()
     }
     pub fn retire_packet_blocks(&self, ns: u64, wakes: &mut Vec<Arc<trames_shared::Readiness>>) {
@@ -50,7 +50,7 @@ impl Topology {
             .get_mut(&ns)
             .and_then(|s| s.tunnels.get_mut(&index))
             .ok_or(NetError(77))?;
-        Ok(std::mem::replace(&mut binding.persistent, enabled) != enabled)
+        Ok(core::mem::replace(&mut binding.persistent, enabled) != enabled)
     }
     pub fn detach_tun(&mut self, ns: u64, index: u32) -> bool {
         let exists = self.devices.contains_key(&(ns, index));

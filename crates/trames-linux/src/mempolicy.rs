@@ -2,7 +2,7 @@
 //! The guest exposes one NUMA node. Placement therefore changes policy
 //! metadata without migrating host pages or consulting policy on a CPU access.
 use crate::Linux;
-use std::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 use trames_memory::{
     Access, CpuMemory, Memory, MemoryError, UserMemoryAccess, ADDRESS_LIMIT, PAGE_SIZE,
 };

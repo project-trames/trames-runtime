@@ -14,6 +14,7 @@ pub mod execution;
 pub use trames_kernel_files as files;
 pub use trames_kernel_files::credentials;
 pub use trames_kernel_net as net;
+pub use trames_shared::{time, IoSignal, IoWake, Listeners, WakeQueue};
 pub mod futex;
 pub mod identity;
 pub mod lifecycle;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Environment-wide policy shared across user namespaces and accepted events.
 use super::*;
-use std::sync::atomic::AtomicI32;
+use core::sync::atomic::AtomicI32;
 
 pub(crate) struct Settings([AtomicI32; 4]);
 #[derive(Clone, Copy)]

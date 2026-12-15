@@ -159,7 +159,7 @@ impl DescriptorMemory for DescriptorRing {
     }
 }
 impl Page {
-    fn bytes(&self, address: u64) -> std::result::Result<&SharedPage, MemoryError> {
+    fn bytes(&self, address: u64) -> core::result::Result<&SharedPage, MemoryError> {
         self.region
             .pages
             .get(self.index)
@@ -212,14 +212,14 @@ impl PageBacking for Page {
     fn parallel_metadata_domain(&self) -> Option<(u64, u64)> {
         Some((self.region.identity, 0))
     }
-    fn check(&self, address: u64) -> std::result::Result<(), MemoryError> {
+    fn check(&self, address: u64) -> core::result::Result<(), MemoryError> {
         self.bytes(address).map(|_| ())
     }
-    fn read(&self, offset: usize, out: &mut [u8]) -> std::result::Result<(), MemoryError> {
+    fn read(&self, offset: usize, out: &mut [u8]) -> core::result::Result<(), MemoryError> {
         self.bytes(offset as u64)?.copy_read(offset, out);
         Ok(())
     }
-    fn write(&self, offset: usize, bytes: &[u8]) -> std::result::Result<(), MemoryError> {
+    fn write(&self, offset: usize, bytes: &[u8]) -> core::result::Result<(), MemoryError> {
         self.bytes(offset as u64)?.copy_write(offset, bytes);
         Ok(())
     }
@@ -228,7 +228,7 @@ impl PageBacking for Page {
         offset: usize,
         len: usize,
         f: &mut dyn FnMut(&[u8]),
-    ) -> std::result::Result<bool, MemoryError> {
+    ) -> core::result::Result<bool, MemoryError> {
         self.bytes(offset as u64)?.with_read(offset, len, f);
         Ok(true)
     }
@@ -237,14 +237,14 @@ impl PageBacking for Page {
         offset: usize,
         len: usize,
         f: &mut dyn FnMut(&mut [u8]),
-    ) -> std::result::Result<bool, MemoryError> {
+    ) -> core::result::Result<bool, MemoryError> {
         self.bytes(offset as u64)?.with_write(offset, len, f);
         Ok(true)
     }
-    fn publish_write(&self, _: usize, _: usize) -> std::result::Result<(), MemoryError> {
+    fn publish_write(&self, _: usize, _: usize) -> core::result::Result<(), MemoryError> {
         Ok(())
     }
-    fn sync(&self) -> std::result::Result<(), MemoryError> {
+    fn sync(&self) -> core::result::Result<(), MemoryError> {
         Ok(())
     }
     fn sync_required(&self) -> bool {
@@ -265,7 +265,7 @@ impl PageBacking for Page {
             .get(self.index)
             .map_or(0, |p| p.revision())
     }
-    fn next_page(&self, _: u64) -> std::result::Result<Arc<dyn PageBacking>, MemoryError> {
+    fn next_page(&self, _: u64) -> core::result::Result<Arc<dyn PageBacking>, MemoryError> {
         Err(MemoryError::BackingIo(14))
     }
 }

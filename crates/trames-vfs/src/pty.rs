@@ -12,9 +12,9 @@ pub struct Pty {
     pub(super) mount: Option<Arc<mounts::MountData>>,
     pub(super) slave: NodeRef,
     pub(super) io: Arc<PtyIo>,
-    pub locked: std::sync::atomic::AtomicBool,
-    pub hangup_notified: std::sync::atomic::AtomicBool,
-    pub host_resize_pending: std::sync::atomic::AtomicBool,
+    pub locked: core::sync::atomic::AtomicBool,
+    pub hangup_notified: core::sync::atomic::AtomicBool,
+    pub host_resize_pending: core::sync::atomic::AtomicBool,
     pub host_signals: AtomicU64,
     embedding_route: Option<Arc<EmbeddingRoute>>,
 }
@@ -87,7 +87,7 @@ impl Drop for PtyEnd {
         drop(self.slave.take());
     }
 }
-impl std::ops::Deref for Pty {
+impl core::ops::Deref for Pty {
     type Target = PtyIo;
     fn deref(&self) -> &PtyIo {
         &self.io
@@ -100,7 +100,7 @@ impl Pty {
             mount: None,
             slave,
             io: Arc::new(PtyIo::new(0, Terminal::default())),
-            locked: std::sync::atomic::AtomicBool::new(false),
+            locked: core::sync::atomic::AtomicBool::new(false),
             hangup_notified: Default::default(),
             host_resize_pending: Default::default(),
             host_signals: Default::default(),
@@ -191,14 +191,14 @@ impl Vfs {
             .lock()
             .unwrap()
             .get(&id)
-            .and_then(std::sync::Weak::upgrade)
+            .and_then(alloc::sync::Weak::upgrade)
     }
     pub fn live_ptys(&self) -> Vec<Arc<Pty>> {
         self.ptys
             .lock()
             .unwrap()
             .values()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(alloc::sync::Weak::upgrade)
             .collect()
     }
     pub(super) fn allocate_pty(&mut self, at: &ResolvedPath) -> Result<Arc<PtyEnd>> {
@@ -258,9 +258,9 @@ impl Vfs {
             mount: mount.map(|m| m.shared.clone()),
             slave,
             io: Arc::new(PtyIo::new(id, tty)),
-            locked: std::sync::atomic::AtomicBool::new(true),
-            hangup_notified: std::sync::atomic::AtomicBool::new(false),
-            host_resize_pending: std::sync::atomic::AtomicBool::new(false),
+            locked: core::sync::atomic::AtomicBool::new(true),
+            hangup_notified: core::sync::atomic::AtomicBool::new(false),
+            host_resize_pending: core::sync::atomic::AtomicBool::new(false),
             host_signals: AtomicU64::new(0),
             embedding_route: None,
         });
@@ -748,21 +748,21 @@ mod tests {
         let rows: Vec<_> = (0..8)
             .map(|_| {
                 receiver
-                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .recv_timeout(core::time::Duration::from_secs(5))
                     .unwrap()
             })
             .collect();
         assert_eq!(
             rows.iter()
                 .map(|r| r.0.id)
-                .collect::<std::collections::BTreeSet<_>>()
+                .collect::<alloc::collections::BTreeSet<_>>()
                 .len(),
             8
         );
         assert_eq!(
             rows.iter()
                 .map(|r| r.0.number)
-                .collect::<std::collections::BTreeSet<_>>()
+                .collect::<alloc::collections::BTreeSet<_>>()
                 .len(),
             8
         );
@@ -800,7 +800,7 @@ mod tests {
             .unwrap()
             .pair
             .locked
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+            .store(false, core::sync::atomic::Ordering::Relaxed);
         let slave = v.open_pty_peer(master, 2).unwrap();
         let direct = v.direct_descriptors();
         let read = DirectFd::snapshot(&v.descriptor(master).unwrap().open.borrow()).unwrap();
@@ -861,7 +861,7 @@ mod tests {
         send_sync::<PtySlaveEndpoint>();
         struct Wake {
             master: DirectFd,
-            calls: std::sync::atomic::AtomicUsize,
+            calls: core::sync::atomic::AtomicUsize,
         }
         impl IoWake for Wake {
             fn wake_io(&self, _: &Arc<IoSignal>) {
@@ -877,7 +877,7 @@ mod tests {
         let master = v.open_at(AT_FDCWD, b"/pts/ptmx", 2, 0).unwrap();
         let pair = v.pty(master).unwrap().unwrap().pair.clone();
         pair.locked
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+            .store(false, core::sync::atomic::Ordering::Relaxed);
         assert!(v.pty(master).unwrap().unwrap().slave_endpoint().is_none());
         let slave = v.open_pty_peer(master, 2).unwrap();
         let lease = v.pty(slave).unwrap().unwrap().slave_endpoint().unwrap();
@@ -895,7 +895,7 @@ mod tests {
         assert_eq!(bytes.get(master).unwrap().read(1), Err(Errno(11)));
         let wake = Arc::new(Wake {
             master: bytes.get(master).unwrap().clone(),
-            calls: std::sync::atomic::AtomicUsize::new(0),
+            calls: core::sync::atomic::AtomicUsize::new(0),
         });
         let target: Arc<dyn IoWake> = wake.clone();
         let signal = IoSignal::new(1, Arc::downgrade(&target));
@@ -922,7 +922,7 @@ mod tests {
         let master = v.open_at(AT_FDCWD, b"/pts/ptmx", 2, 0).unwrap();
         let pair = v.pty(master).unwrap().unwrap().pair.clone();
         pair.locked
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+            .store(false, core::sync::atomic::Ordering::Relaxed);
         let first = v.open_pty_peer(master, 2).unwrap();
         let second = v.open_at(AT_FDCWD, b"/pts/0", 2, 0).unwrap();
         let one = v.pty(first).unwrap().unwrap().slave_endpoint().unwrap();
@@ -970,7 +970,7 @@ mod tests {
         let master = v.open_at(AT_FDCWD, b"/pts/ptmx", 2, 0).unwrap();
         let pair = v.pty(master).unwrap().unwrap().pair.clone();
         pair.locked
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+            .store(false, core::sync::atomic::Ordering::Relaxed);
         let slave = v.open_pty_peer(master, 2).unwrap();
         let lease = v.pty(slave).unwrap().unwrap().slave_endpoint().unwrap();
         let bytes = v.direct_descriptors();
@@ -1062,7 +1062,7 @@ mod tests {
             .unwrap()
             .pair
             .locked
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+            .store(false, core::sync::atomic::Ordering::Relaxed);
         let slave = v.open_pty_peer(master, 2).unwrap();
         assert_eq!(v.stat_fd(slave).unwrap()[8..16], 3u64.to_le_bytes());
         v.open_at(AT_FDCWD, b"/ptmx-alias", 0x42, 0o600).unwrap();
@@ -1120,12 +1120,12 @@ mod tests {
         );
         a.pair
             .locked
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+            .store(false, core::sync::atomic::Ordering::Relaxed);
         let slave = v.open_at(AT_FDCWD, slave_link.as_bytes(), 2, 0).unwrap();
         assert!(!v.pty(slave).unwrap().unwrap().master);
-        assert_eq!(a.pair.slaves.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(a.pair.slaves.load(core::sync::atomic::Ordering::Relaxed), 1);
         v.close(slave).unwrap();
-        assert_eq!(a.pair.slaves.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(a.pair.slaves.load(core::sync::atomic::Ordering::Relaxed), 0);
         v.close(second).unwrap();
         v.umount(b"/pts", 2).unwrap();
         let detached = v.open_at(AT_FDCWD, link.as_bytes(), 2, 0).unwrap();
@@ -1146,10 +1146,10 @@ mod tests {
         assert_eq!(v.open_at(AT_FDCWD, b"/pts-a/0", 2, 0), Err(Errno(5)));
         pa.pair
             .locked
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+            .store(false, core::sync::atomic::Ordering::Relaxed);
         pb.pair
             .locked
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+            .store(false, core::sync::atomic::Ordering::Relaxed);
         let sa = v.open_pty_peer(a, 2 | O_CLOEXEC).unwrap();
         let sb = v.open_at(AT_FDCWD, b"/pts-b/0", 2, 0).unwrap();
         assert!(Arc::ptr_eq(&v.pty(sa).unwrap().unwrap().pair, &pa.pair));
@@ -1182,7 +1182,7 @@ mod tests {
             .unwrap()
             .pair
             .master_alive
-            .load(std::sync::atomic::Ordering::Relaxed));
+            .load(core::sync::atomic::Ordering::Relaxed));
         // Linux reuses the slave inode with its local number. Retained FDs
         // still refer to the old, unlinked object, never the replacement PTY.
         assert_eq!(v.stat_fd(sa).unwrap()[8..16], 3u64.to_le_bytes());
@@ -1206,7 +1206,7 @@ mod tests {
             .unwrap()
             .pair
             .locked
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+            .store(false, core::sync::atomic::Ordering::Relaxed);
         let mut child = v.clone();
         child.unshare_mounts().unwrap();
         assert_eq!(

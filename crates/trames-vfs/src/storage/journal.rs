@@ -201,7 +201,7 @@ impl Image {
             if count > nodes.len() {
                 return Err(Errno(22));
             }
-            let mut seen = std::collections::BTreeSet::new();
+            let mut seen = alloc::collections::BTreeSet::new();
             for _ in 0..count {
                 let ino = d.u64()?;
                 if !seen.insert(ino) {
@@ -253,7 +253,7 @@ impl Image {
         })
     }
     pub(super) fn encode(&self) -> Result<Vec<u8>> {
-        let live: std::collections::BTreeSet<_> = self.paths.values().copied().collect();
+        let live: alloc::collections::BTreeSet<_> = self.paths.values().copied().collect();
         let mut out = b"TRAMESFS".to_vec();
         out.extend(5u32.to_le_bytes());
         out.extend(self.limits.file_bytes.to_le_bytes());
@@ -638,7 +638,7 @@ impl ManifestSnapshot {
     ) -> Result<()> {
         self.operations.clear();
         if pending.all {
-            let mut seen = std::collections::BTreeSet::new();
+            let mut seen = alloc::collections::BTreeSet::new();
             for n in fs.paths.values() {
                 let (ino, record) = Record::capture(n)?;
                 if seen.insert(ino)
@@ -664,7 +664,7 @@ impl ManifestSnapshot {
             }
         } else {
             for (key, old) in &pending.keys {
-                if let Some(node) = old.as_ref().and_then(std::sync::Weak::upgrade) {
+                if let Some(node) = old.as_ref().and_then(alloc::sync::Weak::upgrade) {
                     self.node(&node)?;
                 }
                 if let Some(node) = fs.paths.get(key) {
@@ -728,7 +728,7 @@ impl DiskStore {
             files.retain(|_, file| file.strong_count() != 0);
             files
                 .values()
-                .filter_map(std::sync::Weak::upgrade)
+                .filter_map(alloc::sync::Weak::upgrade)
                 .collect::<Vec<_>>()
         };
         for file in files {
@@ -988,7 +988,7 @@ impl Drop for Filesystem {
             state.operations.clear();
             // Never promote unpublished staged paths on close. Only metadata
             // of already accepted inode identities can enter the final frame.
-            let mut seen = std::collections::BTreeSet::new();
+            let mut seen = alloc::collections::BTreeSet::new();
             for node in self.paths.values() {
                 let ino = node.borrow().inode;
                 if state.image.nodes.contains_key(&ino) && seen.insert(ino) {

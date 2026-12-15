@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Concurrent anonymous VMA index; metadata exists only for reached pages.
 use super::*;
+use core::sync::atomic::AtomicBool;
 use parking_lot::RwLock;
-use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
 type FrameCache = [parking_lot::RwLock<BTreeMap<u64, Arc<Frame>>>; 64];
@@ -28,7 +28,7 @@ pub(crate) struct Anonymous {
     pub(super) native_allowed: bool,
     // Performance-only cold Frame publication generation, not a store counter.
     frame_generation: AtomicU64,
-    pending_enabled: std::sync::atomic::AtomicBool,
+    pending_enabled: core::sync::atomic::AtomicBool,
     pending_frames: Mutex<Vec<Weak<Frame>>>,
     chunks: RwLock<BTreeMap<u64, u64>>,
     executable_ranges: usize,
@@ -101,7 +101,7 @@ impl Anonymous {
     pub(super) fn published_changes(
         &self,
         source: &crate::anonymous::Anonymous,
-        changes: &[std::ops::Range<u64>],
+        changes: &[core::ops::Range<u64>],
     ) -> bool {
         changes.iter().all(|change| {
             source
@@ -315,7 +315,7 @@ impl Anonymous {
                 })
                 .map(|old| old.pages.clone())
                 .unwrap_or_else(|| {
-                    Arc::new(std::array::from_fn(|_| {
+                    Arc::new(core::array::from_fn(|_| {
                         parking_lot::RwLock::new(BTreeMap::new())
                     }))
                 }),
@@ -353,7 +353,7 @@ impl Anonymous {
             hardware,
             native_allowed: memory.account.native_allowed(),
             frame_generation: AtomicU64::new(0),
-            pending_enabled: std::sync::atomic::AtomicBool::new(false),
+            pending_enabled: core::sync::atomic::AtomicBool::new(false),
             pending_frames: Default::default(),
             chunks: RwLock::new(BTreeMap::new()),
         }
@@ -374,7 +374,7 @@ impl Anonymous {
     pub(super) fn refresh(
         &mut self,
         current: &crate::anonymous::Anonymous,
-        changes: &[std::ops::Range<u64>],
+        changes: &[core::ops::Range<u64>],
     ) {
         // Joined mapping refresh invalidates backend admission. Its next full
         // scan supersedes old candidates, including dead Weak control blocks.
@@ -399,7 +399,7 @@ impl Anonymous {
             drop(old);
             self.live = current.live.clone();
         }
-        let mut windows: Vec<std::ops::Range<u64>> = Vec::new();
+        let mut windows: Vec<core::ops::Range<u64>> = Vec::new();
         for change in changes {
             if windows
                 .last()
@@ -502,7 +502,7 @@ impl Anonymous {
     pub(super) fn chunk_version(&self, chunk: u64) -> Option<u64> {
         self.chunks.read().get(&chunk).copied()
     }
-    pub(super) fn note_changes(&self, ranges: &[std::ops::Range<u64>], generation: u64) {
+    pub(super) fn note_changes(&self, ranges: &[core::ops::Range<u64>], generation: u64) {
         let mut chunks = self.chunks.write();
         for range in ranges {
             let first = range.start / crate::HARDWARE_MAPPING_CHUNK_SIZE;
@@ -526,7 +526,7 @@ impl Anonymous {
     fn prune_against(
         &self,
         current: &crate::anonymous::Anonymous,
-        changes: &[std::ops::Range<u64>],
+        changes: &[core::ops::Range<u64>],
     ) {
         for change in changes {
             let mut seen = BTreeSet::new();
@@ -574,7 +574,7 @@ impl Anonymous {
     fn range(&self, address: u64) -> Option<Arc<Range>> {
         self.range_entry(address).map(|(_, r)| r)
     }
-    pub(super) fn next_mapped_range(&self, start: u64, end: u64) -> Option<std::ops::Range<u64>> {
+    pub(super) fn next_mapped_range(&self, start: u64, end: u64) -> Option<core::ops::Range<u64>> {
         let ranges = self.live.ranges.read();
         ranges
             .range(..=start)
@@ -781,10 +781,10 @@ impl Anonymous {
                 data_revision: AtomicU64::new(0),
                 backing_version: AtomicU64::new(0),
                 backing_domain: None,
-                native_retryable: std::sync::atomic::AtomicBool::new(r.permissions.write),
-                native_one_shot: std::sync::atomic::AtomicBool::new(true),
-                native_live_private: std::sync::atomic::AtomicBool::new(false),
-                proc_anonymous: std::sync::atomic::AtomicBool::new(true),
+                native_retryable: core::sync::atomic::AtomicBool::new(r.permissions.write),
+                native_one_shot: core::sync::atomic::AtomicBool::new(true),
+                native_live_private: core::sync::atomic::AtomicBool::new(false),
+                proc_anonymous: core::sync::atomic::AtomicBool::new(true),
                 error: None,
                 bytes,
                 charge: resident.charge.clone(),

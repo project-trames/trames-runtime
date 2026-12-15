@@ -43,7 +43,7 @@ mod tests {
     }
     impl Write for Writer {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if std::mem::take(&mut self.interrupt) {
+            if core::mem::take(&mut self.interrupt) {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             let available = self

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original event families keep resource identities, never tasks or FD graphs.
 use super::*;
-use std::sync::{atomic::AtomicBool, Weak};
+use alloc::sync::Weak;
+use core::sync::atomic::AtomicBool;
 
 #[derive(Clone, Copy, Default)]
 struct Totals {
@@ -344,7 +345,7 @@ impl Clock {
                     let commands = source.members[&original]
                         .branch
                         .as_ref()
-                        .map(|branch| std::mem::take(&mut *branch.commands.lock()))
+                        .map(|branch| core::mem::take(&mut *branch.commands.lock()))
                         .unwrap_or_default();
                     for (at, request) in commands {
                         source.advance(at);

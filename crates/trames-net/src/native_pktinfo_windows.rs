@@ -28,7 +28,7 @@ pub(super) fn send(
     source: IpAddr,
 ) -> Result<usize> {
     let ecn = endpoint.udp_ecn[usize::from(unmapped(peer).is_ipv6())]
-        .load(std::sync::atomic::Ordering::Relaxed);
+        .load(core::sync::atomic::Ordering::Relaxed);
     endpoint
         .packet_io()?
         .send_with_options(data, peer, Some(source), Some(ecn))

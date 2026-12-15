@@ -2,7 +2,7 @@
 //! The FUSE device transports one complete message per read or write.
 //! Requests stay attached to their original connection across descriptor clones.
 use super::*;
-use std::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 #[cfg(test)]
 #[path = "receiver_tests.rs"]
@@ -96,8 +96,8 @@ struct Queue {
 }
 struct Completion {
     result: Mutex<CompletionState>,
-    receiver: Option<std::sync::Weak<dyn ReplyReceiver>>,
-    cleanup: Option<(std::sync::Weak<Connection>, Caller, ReplyResource)>,
+    receiver: Option<alloc::sync::Weak<dyn ReplyReceiver>>,
+    cleanup: Option<(alloc::sync::Weak<Connection>, Caller, ReplyResource)>,
     attributes: Option<AbandonedAttributes>,
     attr_version: u64,
     changed: Arc<Readiness>,
@@ -115,8 +115,8 @@ pub(super) trait ReplyReceiver: Send + Sync {
     fn complete(&self, result: Result<Vec<u8>>);
 }
 struct AbandonedAttributes {
-    fs: std::sync::Weak<Mounted>,
-    inode: std::sync::Weak<Inode>,
+    fs: alloc::sync::Weak<Mounted>,
+    inode: alloc::sync::Weak<Inode>,
     set: bool,
 }
 enum ReplyResource {
@@ -149,7 +149,7 @@ impl Drop for Completion {
         let Some(c) = connection.upgrade() else {
             return;
         };
-        if let Some(fs) = c.mounted.get().and_then(std::sync::Weak::upgrade) {
+        if let Some(fs) = c.mounted.get().and_then(alloc::sync::Weak::upgrade) {
             match resource {
                 ReplyResource::Lookup { kind } => {
                     fs.abandoned_entry(&bytes, self.attr_version, *kind)
@@ -229,7 +229,7 @@ impl Completion {
     fn finish(&self, result: Result<Vec<u8>>) {
         let mut state = self.result.lock().unwrap();
         state.finished = true;
-        let cancellation = std::mem::take(&mut state.cancellation);
+        let cancellation = core::mem::take(&mut state.cancellation);
         if let Some(receiver) = &self.receiver {
             drop(state);
             if let Some(receiver) = receiver.upgrade() {
@@ -248,11 +248,11 @@ impl Completion {
 pub struct Connection {
     queue: Mutex<Queue>,
     changed: Arc<Readiness>,
-    max_write: std::sync::atomic::AtomicUsize,
-    options: std::sync::atomic::AtomicU32,
-    minor: std::sync::atomic::AtomicU32,
-    attr_version: std::sync::atomic::AtomicU64,
-    pub(super) mounted: OnceLock<std::sync::Weak<Mounted>>,
+    max_write: core::sync::atomic::AtomicUsize,
+    options: core::sync::atomic::AtomicU32,
+    minor: core::sync::atomic::AtomicU32,
+    attr_version: core::sync::atomic::AtomicU64,
+    pub(super) mounted: OnceLock<alloc::sync::Weak<Mounted>>,
 }
 /// An accepted operation. Dropping the last guest wait withdraws an unread
 /// request. A delivered request keeps its ID until reply or disconnect.
@@ -426,10 +426,10 @@ impl Connection {
                 requests: [(2, init)].into(),
             }),
             changed: Arc::default(),
-            max_write: std::sync::atomic::AtomicUsize::new(4096),
+            max_write: core::sync::atomic::AtomicUsize::new(4096),
             options: Default::default(),
             minor: Default::default(),
-            attr_version: std::sync::atomic::AtomicU64::new(1),
+            attr_version: core::sync::atomic::AtomicU64::new(1),
             mounted: OnceLock::new(),
         })
     }
@@ -437,7 +437,7 @@ impl Connection {
         self.options.load(Ordering::Relaxed) & (1 << 31) != 0
     }
     pub(super) fn mounted(&self) -> Option<Arc<Mounted>> {
-        self.mounted.get().and_then(std::sync::Weak::upgrade)
+        self.mounted.get().and_then(alloc::sync::Weak::upgrade)
     }
     pub(super) fn minor(&self) -> u32 {
         self.minor.load(Ordering::Relaxed)
@@ -485,7 +485,7 @@ impl Connection {
         node: u64,
         caller: Caller,
         body: &[u8],
-        receiver: std::sync::Weak<dyn ReplyReceiver>,
+        receiver: alloc::sync::Weak<dyn ReplyReceiver>,
     ) -> Result<Request> {
         // Resource-granting replies need the ordinary abandoned-reply cleanup.
         // Page IO and timestamp writeback grant no daemon-owned resources.
@@ -509,7 +509,7 @@ impl Connection {
         caller: Caller,
         body: &[u8],
         kind: Option<u32>,
-        receiver: Option<std::sync::Weak<dyn ReplyReceiver>>,
+        receiver: Option<alloc::sync::Weak<dyn ReplyReceiver>>,
     ) -> Result<Request> {
         let attr_version = if matches!(opcode, 1 | 3 | 4 | 6 | 8 | 9 | 13 | 35) {
             self.attr_version.load(Ordering::Relaxed)
@@ -519,7 +519,7 @@ impl Connection {
         let attributes = if matches!(opcode, 3 | 4) {
             self.mounted
                 .get()
-                .and_then(std::sync::Weak::upgrade)
+                .and_then(alloc::sync::Weak::upgrade)
                 .and_then(|fs| {
                     Some(AbandonedAttributes {
                         inode: Arc::downgrade(&fs.attribute_target(node)?),
@@ -670,7 +670,7 @@ impl Connection {
                 let fs = self
                     .mounted
                     .get()
-                    .and_then(std::sync::Weak::upgrade)
+                    .and_then(alloc::sync::Weak::upgrade)
                     .ok_or(Errno(2))?;
                 let id = u64::from_le_bytes(body[..8].try_into().unwrap());
                 if fs
@@ -871,7 +871,7 @@ impl Connection {
         q.pending.clear();
         q.interrupts.clear();
         q.notifications.clear();
-        let requests = std::mem::take(&mut q.requests);
+        let requests = core::mem::take(&mut q.requests);
         drop(q);
         self.changed.notify_atomic();
         for e in requests.into_values() {

@@ -39,15 +39,6 @@ pub trait Platform: Sized {
 mod hosted {
     extern crate std;
     use super::*;
-    // On Apple, the standard mutex allocates on its first acquisition
-    // (once per freshly created ticket). The inline lock is used only
-    // exclusively, with the same poison handling and bucket order.
-    #[cfg(target_vendor = "apple")]
-    impl<T> Lock<T> for std::sync::RwLock<T> {
-        fn guard(&self) -> impl core::ops::DerefMut<Target = T> {
-            self.write().unwrap()
-        }
-    }
     pub struct Hosted<W: ?Sized>(core::marker::PhantomData<fn(&W)>);
     impl<W: ?Sized> Platform for Hosted<W> {
         type Target = W;

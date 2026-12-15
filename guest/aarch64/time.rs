@@ -61,12 +61,19 @@ pub fn after(now: u64, delay: Duration) -> u64 {
         .saturating_add(fraction)
 }
 
+#[unsafe(no_mangle)]
+pub fn trames_guest_clock(wall: bool) -> Duration {
+    sample(if wall { 0 } else { 1 }).0
+}
+
 pub fn monotonic() -> Duration {
-    Duration::from_nanos(elapsed(irq::ticks()))
+    trames_kernel::time::Instant::now().since_boot()
 }
 
 pub fn timestamp() -> [u64; 2] {
-    let t = realtime(irq::ticks());
+    let t = trames_kernel::time::SystemTime::now()
+        .duration_since(trames_kernel::time::UNIX_EPOCH)
+        .expect("boot wall time is unsigned");
     [t.as_secs(), t.subsec_nanos().into()]
 }
 

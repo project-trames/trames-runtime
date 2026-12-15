@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Separate owner inode projection from the actual shared pipe endpoint.
 use super::*;
-use std::sync::atomic::AtomicBool;
+use core::sync::atomic::AtomicBool;
 use trames_kernel_files::pipe::{quota::Privileges, PipeData};
 
 pub(super) fn privileges(caller: &Credentials) -> Privileges {
@@ -162,14 +162,14 @@ impl PipeEnd {
         })
     }
 }
-impl std::ops::Deref for PipeEnd {
+impl core::ops::Deref for PipeEnd {
     type Target = PipeEndpoint;
     fn deref(&self) -> &PipeEndpoint {
         &self.endpoint
     }
 }
 
-pub struct KeySink(std::sync::Weak<PipeResource>);
+pub struct KeySink(alloc::sync::Weak<PipeResource>);
 impl trames_kernel_files::pipe::watch::Sink for KeySink {
     fn access<T>(&self, call: impl FnOnce(&mut PipeData) -> T) -> Option<T> {
         self.0.upgrade()?.key_event(call)
@@ -224,7 +224,7 @@ impl SharedFd {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use core::sync::atomic::AtomicUsize;
 
     #[test]
     fn pipe_budget_survives_fork_alias_and_fixed_file_transfer() {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original per-thread comm bytes. Only actual updates/observers synchronize.
-use std::sync::{Arc, Mutex};
+use alloc::sync::Arc;
+use std::sync::Mutex;
 
 #[derive(Clone, Debug, Default)]
 pub struct TaskName(Arc<Mutex<[u8; 16]>>);

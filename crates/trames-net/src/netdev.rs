@@ -2,14 +2,12 @@
 //! Shared guest-owned topology, with namespace-local rules and connection state.
 //! Veth/bridge connectivity is explicit; a shared fabric is never all-to-all.
 use crate::{LinkStats, NetError, NetworkInfo};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
-        Arc, Mutex, RwLock,
-    },
+use alloc::{collections::BTreeMap, collections::BTreeSet, sync::Arc};
+use core::{
+    net::IpAddr, net::Ipv4Addr, net::Ipv6Addr, sync::atomic::AtomicBool, sync::atomic::AtomicU64,
+    sync::atomic::Ordering::Relaxed,
 };
+use std::{sync::Mutex, sync::RwLock};
 /// The same loopback flag is shared by topology and its packet-stack view.
 /// This metadata does not publish packet/guest bytes.
 pub(crate) struct Loopback(AtomicBool);
@@ -24,7 +22,7 @@ impl Loopback {
         self.0.store(up, Relaxed);
     }
 }
-type Result<T> = std::result::Result<T, NetError>;
+type Result<T> = core::result::Result<T, NetError>;
 /// An unchanged host interface is a read query. Recheck changed metadata under
 /// the writer before publication, without locking topology during host queries.
 pub(crate) fn refresh_native(
@@ -81,7 +79,7 @@ impl DeviceKind {
             _ => 1,
         }
     }
-    pub(crate) fn link_kind(self) -> Option<&'static std::ffi::CStr> {
+    pub(crate) fn link_kind(self) -> Option<&'static core::ffi::CStr> {
         match self {
             Self::Bridge => Some(c"bridge"),
             Self::Dummy => Some(c"dummy"),
@@ -164,7 +162,7 @@ struct Link {
     stats: Arc<Counters>,
     ipv4_ingress: u8,
     ipv6: [i32; 5],
-    stable_secret: Option<std::net::Ipv6Addr>,
+    stable_secret: Option<core::net::Ipv6Addr>,
 }
 impl Link {
     fn snapshot(&self) -> Device {
@@ -213,7 +211,7 @@ struct Space {
     ipv4_default: u8,
     ipv6_all: [i32; 5],
     ipv6_default: [i32; 5],
-    stable_secret: Option<std::net::Ipv6Addr>,
+    stable_secret: Option<core::net::Ipv6Addr>,
     forwarding: [bool; 2],
     firewall: Arc<crate::nftables::Firewall>,
     connections: Arc<Mutex<crate::conntrack::State>>,
@@ -1299,7 +1297,7 @@ impl Topology {
                         .device(id, r.device)
                         .is_ok_and(|d| d.up && d.master.is_none())
             })
-            .min_by_key(|r| (std::cmp::Reverse(r.destination.prefix), r.metric, r.device))
+            .min_by_key(|r| (core::cmp::Reverse(r.destination.prefix), r.metric, r.device))
             .map(|r| r.device)
     }
     pub fn route(
@@ -1397,7 +1395,7 @@ impl Topology {
             return Err(NetError(if destination.is_ipv4() { 101 } else { 99 }));
         }
         let mut routes = self.routes(id);
-        routes.sort_by_key(|r| (std::cmp::Reverse(r.destination.prefix), r.metric));
+        routes.sort_by_key(|r| (core::cmp::Reverse(r.destination.prefix), r.metric));
         for r in routes {
             let d = self.device(id, r.device)?;
             if d.up
@@ -1437,7 +1435,7 @@ impl Topology {
                 .filter(|a| !a.is_unspecified());
         };
         // Linux restricts ingress REDIRECT only for node-, link- and site-local destinations.
-        fn scope(ip: std::net::Ipv6Addr) -> u8 {
+        fn scope(ip: core::net::Ipv6Addr) -> u8 {
             if ip.is_multicast() {
                 return match ip.octets()[1] & 15 {
                     n @ (1 | 2 | 5) => n,

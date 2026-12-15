@@ -3,7 +3,8 @@
 //! at its existing quiescent boundary. Readers retain bounded physical pins;
 //! mapping changes and last-mm retirement revoke the cached virtual authority.
 use super::*;
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use alloc::{sync::Arc, sync::Weak};
+use std::{sync::Mutex, sync::RwLock};
 use trames_shared::{IoSignal, IoSubscription, Readiness};
 
 pub(super) type Reads = Mutex<BTreeMap<u64, Weak<ReadRange>>>;
@@ -283,7 +284,7 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use core::sync::atomic::AtomicUsize;
     fn reader(memory: &Memory, address: u64) -> (MemoryReport, MemoryRead, Arc<AtomicUsize>) {
         let report = memory.memory_report();
         let requests = Arc::new(AtomicUsize::new(0));
@@ -367,7 +368,7 @@ mod tests {
             return;
         }
         struct Backing {
-            valid: std::sync::atomic::AtomicBool,
+            valid: core::sync::atomic::AtomicBool,
         }
         impl PageBacking for Backing {
             fn check(&self, a: u64) -> Result<(), MemoryError> {
@@ -399,7 +400,7 @@ mod tests {
         }
         let mut memory = Memory::default();
         let backing = Arc::new(Backing {
-            valid: std::sync::atomic::AtomicBool::new(true),
+            valid: core::sync::atomic::AtomicBool::new(true),
         });
         memory
             .map_backed(0x1000, vec![backing.clone()], false, Permissions::RW, false)

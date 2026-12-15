@@ -351,7 +351,7 @@ pub(super) fn prepare(
             })?;
         } else {
             let handles = read_u32s(memory, u64_at(&args, 8), count)?;
-            let mut unique = std::collections::BTreeSet::new();
+            let mut unique = alloc::collections::BTreeSet::new();
             for handle in &handles {
                 if !allocation(control, device_id, *handle)?.individually_destroyable() {
                     return Err(Errno(22));

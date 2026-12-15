@@ -46,7 +46,7 @@ impl<C: Cpu> Kernel<C> {
                 .all(|job| job.structural_call().is_some_and(|call| call.task()));
         if checkpoint.proc_reads && !lifecycle_only {
             let mut wait = self.proc_read_wait();
-            let mut ids = std::collections::BTreeSet::new();
+            let mut ids = alloc::collections::BTreeSet::new();
             let mut pending = false;
             for job in &checkpoint.jobs {
                 let memory = &self.processes.read(&job.work.pid).memory;
@@ -71,7 +71,7 @@ impl<C: Cpu> Kernel<C> {
                 || !checkpoint.mm_only
                 || checkpoint.jobs.iter().any(|job| job.checkpoint.is_some());
             let mut created = Vec::new();
-            let mut committed = std::collections::BTreeSet::new();
+            let mut committed = alloc::collections::BTreeSet::new();
             for job in checkpoint.jobs.iter().filter(|_| metadata) {
                 let p = &mut self.processes.get_mut(&job.work.pid).unwrap();
                 let id = p.memory.coordinator_ownership().0;
@@ -134,7 +134,7 @@ impl<C: Cpu> Kernel<C> {
                 let mut p = self.processes.checkout(&pid).expect("paused task");
                 p.linux.vfs.sync_task_namespaces();
 
-                p.cpu = std::mem::take(&mut job.work.cpu);
+                p.cpu = core::mem::take(&mut job.work.cpu);
                 let control = p.signals.io.lifecycle().enter(&p.signals.io, pid);
                 p.state = State::Ready;
                 if p.seccomp.mode() != 0 {
@@ -149,7 +149,7 @@ impl<C: Cpu> Kernel<C> {
                         // boundary. Preserve this entry and its BPF result for
                         // the ordinary joined call, without replaying either.
                         job.checkpoint = Some(outcome);
-                        job.work.cpu = std::mem::take(&mut p.cpu);
+                        job.work.cpu = core::mem::take(&mut p.cpu);
                         self.processes.insert(pid, p);
                         return Ok(false);
                     }
@@ -163,10 +163,10 @@ impl<C: Cpu> Kernel<C> {
                     p.signals.finish_io();
                     let a = args(&p.cpu);
                     let call_began = Instant::now();
-                    p.trace = std::mem::take(&mut job.work.trace);
+                    p.trace = core::mem::take(&mut job.work.trace);
                     let number = crate::profile::number(&p.cpu);
                     self.call(pid, &mut p, number, a, io);
-                    job.work.trace = std::mem::take(&mut p.trace);
+                    job.work.trace = core::mem::take(&mut p.trace);
                     self.vm_checkpoint_time[3] += call_began.elapsed();
                     let value = p.cpu.syscall_result();
                     if value != 0 && value <= i32::MAX as u64 {
@@ -191,7 +191,7 @@ impl<C: Cpu> Kernel<C> {
                         job.waiting = Some(crate::run_queue::WaitState::Completion(wait));
                     }
                     p.signals.begin_io();
-                    job.work.cpu = std::mem::take(&mut p.cpu);
+                    job.work.cpu = core::mem::take(&mut p.cpu);
                     control.finish(job.stop_hold());
                     self.processes.insert(pid, p);
                     continue;
@@ -200,12 +200,12 @@ impl<C: Cpu> Kernel<C> {
                     .and_then(|call| call.memory())
                     .expect("original memory operation");
                 let number = call.number();
-                let args = std::array::from_fn(|i| crate::profile::argument(&p.cpu, i));
+                let args = core::array::from_fn(|i| crate::profile::argument(&p.cpu, i));
                 self.vm_checkpoint_calls[call.index()] += 1;
                 let call_began = Instant::now();
-                p.trace = std::mem::take(&mut job.work.trace);
+                p.trace = core::mem::take(&mut job.work.trace);
                 self.call(pid, &mut p, number, args, io);
-                job.work.trace = std::mem::take(&mut p.trace);
+                job.work.trace = core::mem::take(&mut p.trace);
                 self.vm_checkpoint_time[3] += call_began.elapsed();
                 if number == 1 && p.byte_wait.is_some() {
                     job.io = p.byte_wait.take();
@@ -216,7 +216,7 @@ impl<C: Cpu> Kernel<C> {
                 // The compatibility handler can finish the accepted operation,
                 // but it cannot execute a subsequent guest instruction. Native
                 // batching exists only on the original execution worker.
-                job.work.cpu = std::mem::take(&mut p.cpu);
+                job.work.cpu = core::mem::take(&mut p.cpu);
                 control.finish(job.stop_hold());
                 if let Some(task) = p.signals.io.cgroup() {
                     task.acknowledge();
@@ -398,7 +398,8 @@ impl<C: Cpu> Kernel<C> {
         io: &mut impl GuestOutput,
     ) -> Result<bool, RuntimeError> {
         let now = Instant::now();
-        let members: std::collections::BTreeSet<_> = members.iter().map(|(pid, _)| *pid).collect();
+        let members: alloc::collections::BTreeSet<_> =
+            members.iter().map(|(pid, _)| *pid).collect();
         Ok(self.processes.iter().any(|(pid, p)| {
             if p.frozen(pid) {
                 return false;
@@ -469,10 +470,8 @@ mod tests {
     type Process = crate::process::Process<Cpu>;
 
     use super::*;
-    use std::sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc, Mutex,
-    };
+    use core::{sync::atomic::AtomicBool, sync::atomic::AtomicU64, sync::atomic::Ordering};
+    use std::{sync::mpsc, sync::Mutex};
     use trames_memory::{MemoryError, PageBacking, Permissions, SharedPage, PAGE_SIZE};
 
     #[test]
@@ -740,8 +739,8 @@ mod tests {
             Ok(())
         }
 
-        fn source_console(&mut self) -> std::sync::Arc<dyn trames_vfs::ConsoleIo> {
-            std::sync::Arc::new(trames_vfs::CapturedConsole::default())
+        fn source_console(&mut self) -> alloc::sync::Arc<dyn trames_vfs::ConsoleIo> {
+            alloc::sync::Arc::new(trames_vfs::CapturedConsole::default())
         }
 
         fn poll_host(&mut self, _: &trames_vfs::Vfs) -> std::io::Result<trames_linux::HostState> {
@@ -768,8 +767,8 @@ mod tests {
                 Ok(())
             }
 
-            fn source_console(&mut self) -> std::sync::Arc<dyn trames_vfs::ConsoleIo> {
-                std::sync::Arc::new(trames_vfs::CapturedConsole::default())
+            fn source_console(&mut self) -> alloc::sync::Arc<dyn trames_vfs::ConsoleIo> {
+                alloc::sync::Arc::new(trames_vfs::CapturedConsole::default())
             }
 
             fn poll_host(
@@ -1111,8 +1110,8 @@ mod tests {
                 Ok(())
             }
 
-            fn source_console(&mut self) -> std::sync::Arc<dyn trames_vfs::ConsoleIo> {
-                std::sync::Arc::new(trames_vfs::CapturedConsole::default())
+            fn source_console(&mut self) -> alloc::sync::Arc<dyn trames_vfs::ConsoleIo> {
+                alloc::sync::Arc::new(trames_vfs::CapturedConsole::default())
             }
 
             fn poll_host(
@@ -1164,7 +1163,7 @@ mod tests {
     fn host_pause_resume_keeps_original_cpus_views_and_one_cohort() {
         struct Pauses {
             pages: Vec<Arc<SharedPage>>,
-            epoch: Arc<std::sync::OnceLock<std::sync::Weak<crate::run_queue::Epoch<Cpu>>>>,
+            epoch: Arc<std::sync::OnceLock<alloc::sync::Weak<crate::run_queue::Epoch<Cpu>>>>,
             previous: Vec<u64>,
             stable: usize,
             since: Instant,
@@ -1181,7 +1180,7 @@ mod tests {
                 self.paused
             }
             fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> std::io::Result<()> {
-                wait.until(std::time::Instant::now() + Duration::from_millis(1));
+                wait.until(trames_shared::time::Instant::now() + Duration::from_millis(1));
                 Ok(())
             }
             fn poll_host(
@@ -1366,7 +1365,7 @@ mod tests {
             }
 
             fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> std::io::Result<()> {
-                wait.until(std::time::Instant::now() + Duration::from_millis(1));
+                wait.until(trames_shared::time::Instant::now() + Duration::from_millis(1));
                 Ok(())
             }
             fn write(&mut self, _: OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
@@ -1457,8 +1456,8 @@ mod tests {
                 Ok(())
             }
 
-            fn source_console(&mut self) -> std::sync::Arc<dyn trames_vfs::ConsoleIo> {
-                std::sync::Arc::new(trames_vfs::CapturedConsole::default())
+            fn source_console(&mut self) -> alloc::sync::Arc<dyn trames_vfs::ConsoleIo> {
+                alloc::sync::Arc::new(trames_vfs::CapturedConsole::default())
             }
 
             fn poll_host(
@@ -1585,7 +1584,7 @@ mod tests {
                 self.paused
             }
             fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> std::io::Result<()> {
-                wait.until(std::time::Instant::now() + Duration::from_millis(1));
+                wait.until(trames_shared::time::Instant::now() + Duration::from_millis(1));
                 Ok(())
             }
             fn waits_for_host(&self) -> bool {

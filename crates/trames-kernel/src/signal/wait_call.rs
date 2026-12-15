@@ -2,7 +2,8 @@
 //! Hosted signal task, process namespace and clock for a shared wait.
 use super::*;
 use crate::user_access::{Failure, View};
-use std::{sync::Arc, time::Instant};
+use alloc::sync::Arc;
+use trames_shared::time::Instant;
 
 pub struct WaitCall {
     operation: WaitOperation<Instant>,

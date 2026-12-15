@@ -2,12 +2,12 @@
 //! Original session memory stalls, observed through existing resource deadlines.
 //! No timer, polling bus or pressure-service thread belongs to this resource.
 use crate::*;
-use std::collections::VecDeque;
-use std::sync::{
-    atomic::{AtomicBool, AtomicUsize},
-    Mutex, Weak,
-};
-use std::time::{Duration, Instant};
+use alloc::collections::VecDeque;
+use alloc::sync::Weak;
+use core::time::Duration;
+use core::{sync::atomic::AtomicBool, sync::atomic::AtomicUsize};
+use std::sync::Mutex;
+use trames_shared::time::Instant;
 
 #[derive(Clone, Copy, Default)]
 pub struct PressureMemory {
@@ -405,7 +405,7 @@ impl MemoryPressure {
         bytes: &[u8],
         privileged: bool,
     ) -> Result<Arc<PressureMonitor>, u32> {
-        let text = std::str::from_utf8(bytes.split(|b| *b == 0).next().unwrap_or_default())
+        let text = core::str::from_utf8(bytes.split(|b| *b == 0).next().unwrap_or_default())
             .map_err(|_| 22u32)?;
         let mut parts = text.split_whitespace();
         let kind = match parts.next() {

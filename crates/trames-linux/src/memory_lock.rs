@@ -2,7 +2,7 @@
 use super::Linux;
 use trames_memory::{Memory, ADDRESS_LIMIT, PAGE_SIZE};
 use trames_vfs::{capabilities, Errno};
-type Result<T> = std::result::Result<T, Errno>;
+type Result<T> = core::result::Result<T, Errno>;
 
 impl Linux {
     fn memlock_limit(&self) -> u64 {

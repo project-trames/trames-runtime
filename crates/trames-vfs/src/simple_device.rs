@@ -230,7 +230,7 @@ mod tests {
             .node
             .clone()
             .unwrap();
-        let mut ids = std::collections::BTreeSet::new();
+        let mut ids = alloc::collections::BTreeSet::new();
         for fd in fds {
             let d = v.descriptor(fd).unwrap();
             let o = d.open.borrow();

@@ -74,7 +74,8 @@ impl<T> Binding<T> {
 mod tests {
     extern crate std;
     use super::*;
-    use std::sync::{Arc, Mutex, Weak};
+    use alloc::{sync::Arc, sync::Weak};
+    use std::sync::Mutex;
     struct Subscription(Weak<Mutex<Binding<Subscription>>>, u8);
     impl Drop for Subscription {
         fn drop(&mut self) {

@@ -150,7 +150,7 @@ pub struct ExecPeerExit {
 impl Drop for ExecPeerExit {
     fn drop(&mut self) {
         let mut slot = self.task.trace.get().unwrap().lock().unwrap();
-        if !std::ptr::eq(slot.retirement.as_ptr(), self) {
+        if !core::ptr::eq(slot.retirement.as_ptr(), self) {
             return;
         }
         slot.retirement = Weak::new();
@@ -329,7 +329,7 @@ impl IoTask {
     pub fn take_trace_syscall_skip(&self) -> bool {
         self.trace
             .get()
-            .is_some_and(|slot| std::mem::take(&mut slot.lock().unwrap().skip_syscall))
+            .is_some_and(|slot| core::mem::take(&mut slot.lock().unwrap().skip_syscall))
     }
 
     pub fn tracer_tid(&self) -> u32 {
@@ -360,7 +360,7 @@ impl IoTask {
             let mut slot = slot.lock().unwrap();
             slot.relationship
                 .as_mut()
-                .is_some_and(|rel| rel.stop.is_none() && std::mem::take(&mut rel.step_pending))
+                .is_some_and(|rel| rel.stop.is_none() && core::mem::take(&mut rel.step_pending))
         });
         pending && self.trace_step_stop(registers)
     }
@@ -419,7 +419,8 @@ impl IoTask {
         if self.tid() == self.tgid() {
             return;
         }
-        let source = std::mem::replace(&mut *self.thread_wait.lock().unwrap(), ThreadWait::Retired);
+        let source =
+            core::mem::replace(&mut *self.thread_wait.lock().unwrap(), ThreadWait::Retired);
         if let ThreadWait::Open(source) = source {
             if let Some((notice, signo, status)) = source.finish_quiet(Some(status), None, None) {
                 notice.signal(
@@ -520,8 +521,8 @@ impl IoTask {
             let mut list = list.lock().unwrap();
             list.retired = true;
             (
-                std::mem::take(&mut list.tasks),
-                std::mem::take(&mut list.observers),
+                core::mem::take(&mut list.tasks),
+                core::mem::take(&mut list.observers),
             )
         };
         for task in tasks.into_iter().filter_map(|t| t.upgrade()) {
@@ -529,7 +530,7 @@ impl IoTask {
             if slot
                 .relationship
                 .as_ref()
-                .is_none_or(|r| !std::ptr::eq(r.tracer.as_ptr(), self))
+                .is_none_or(|r| !core::ptr::eq(r.tracer.as_ptr(), self))
             {
                 continue;
             }
@@ -990,7 +991,7 @@ impl IoRoutes {
             .directory
             .tasks(0, task.tid())
             .into_iter()
-            .find(|t| std::ptr::eq(&**t, task))
+            .find(|t| core::ptr::eq(&**t, task))
             .ok_or(Errno(3))?;
         let creds = tracer.credentials().read().clone();
         let own = task.credentials().read();
@@ -1098,7 +1099,7 @@ impl IoRoutes {
             || !rel
                 .tracer
                 .upgrade()
-                .is_some_and(|t| std::ptr::eq(&*t, caller))
+                .is_some_and(|t| core::ptr::eq(&*t, caller))
         {
             return Err(Errno(3));
         }
@@ -1147,7 +1148,7 @@ impl IoRoutes {
             if let Some(rel) = slot.relationship.as_mut().filter(|r| {
                 r.tracer
                     .upgrade()
-                    .is_some_and(|t| std::ptr::eq(&*t, caller))
+                    .is_some_and(|t| core::ptr::eq(&*t, caller))
             }) {
                 if matches!(request, PTRACE_ATTACH | PTRACE_SEIZE) {
                     return Err(Errno(1));
@@ -1486,7 +1487,7 @@ impl IoRoutes {
             .directory
             .tasks(0, caller.tid())
             .into_iter()
-            .find(|t| std::ptr::eq(&**t, caller))
+            .find(|t| core::ptr::eq(&**t, caller))
             .ok_or(Errno(3))?;
         let mode = if request == PTRACE_SEIZE {
             Mode::Seize
@@ -1684,7 +1685,7 @@ mod tests {
                 let routes = routes.clone();
                 let tracer = tracer.clone();
                 let task = task.clone();
-                let fired = std::cell::Cell::new(false);
+                let fired = core::cell::Cell::new(false);
                 move |at| {
                     assert!(
                         task.trace.get().unwrap().try_lock().is_ok(),

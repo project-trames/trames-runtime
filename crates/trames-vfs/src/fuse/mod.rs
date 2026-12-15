@@ -23,7 +23,7 @@ pub use transport::{Caller, Connection, Request};
 /// filesystem requests must wake up when the final daemon closes its device.
 struct Daemon {
     connection: Arc<Connection>,
-    mounted: std::sync::Weak<Mounted>,
+    mounted: alloc::sync::Weak<Mounted>,
 }
 impl Drop for Daemon {
     fn drop(&mut self) {
@@ -35,7 +35,7 @@ pub struct Device {
     daemon: OnceLock<Arc<Daemon>>,
     attached: Arc<Readiness>,
     relay: OnceLock<(Arc<IoSignal>, IoSubscription)>,
-    reserved: std::sync::atomic::AtomicBool,
+    reserved: core::sync::atomic::AtomicBool,
 }
 impl Device {
     pub(super) fn new(namespace: UserNamespace) -> Arc<Self> {

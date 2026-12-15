@@ -252,7 +252,7 @@ impl NativeMemory for Memory {
             if let (Some(left), Some(right)) = (left, right) {
                 let ai = (a % PAGE_SIZE) as usize;
                 let bi = (b % PAGE_SIZE) as usize;
-                if std::sync::Arc::ptr_eq(&left, &right) {
+                if alloc::sync::Arc::ptr_eq(&left, &right) {
                     let guard = left.lock_pair(ai, bi, n);
                     return Ok((f(guard.read(ai, n), guard.read(bi, n)), true, true));
                 }
@@ -412,7 +412,7 @@ impl Memory {
         page.read_bytes(offset, &mut snapshot.0[..len])
             .map_err(|e| e.at_access(address))?;
         if ACQUIRE {
-            std::sync::atomic::fence(Ordering::Acquire);
+            core::sync::atomic::fence(Ordering::Acquire);
         }
         Ok((operation(&snapshot.0[..len]), false))
     }
@@ -523,7 +523,7 @@ impl Memory {
             }
             let result = operation(&mut bytes.0[..len]);
             if RELEASE {
-                std::sync::atomic::fence(Ordering::Release);
+                core::sync::atomic::fence(Ordering::Release);
             }
             page.write_bytes(offset, &bytes.0[..len])
                 .map_err(|e| e.at_access(address))?;

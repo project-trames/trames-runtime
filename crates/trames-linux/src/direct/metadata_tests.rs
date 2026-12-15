@@ -293,10 +293,10 @@ fn uts_permission_and_length_errors_precede_any_lazy_input() {
 }
 #[test]
 fn sysinfo_samples_once_and_keeps_output_prefix_and_original_statistics_across_wait() {
-    struct Statistics(std::sync::atomic::AtomicUsize);
+    struct Statistics(core::sync::atomic::AtomicUsize);
     impl crate::SystemStatistics for Statistics {
         fn observe(&self) -> Option<crate::SystemInfo> {
-            let value = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let value = self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
             Some(crate::SystemInfo {
                 tasks: 17 * value,
                 ..Default::default()
@@ -312,7 +312,7 @@ fn sysinfo_samples_once_and_keeps_output_prefix_and_original_statistics_across_w
     memory.write(0x2ffe, b"zz").unwrap();
     page.finish();
     assert_eq!(value(source.resume(wait, &mut memory)), Ok(0));
-    assert_eq!(provider.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(provider.0.load(core::sync::atomic::Ordering::Relaxed), 1);
     assert_eq!(memory.read_array::<2>(0x2ffe).unwrap(), *b"zz");
     assert_eq!(
         u16::from_le_bytes(memory.read_array(0x2ffe + 80).unwrap()),

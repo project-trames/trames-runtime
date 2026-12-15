@@ -175,7 +175,7 @@ fn shared_anonymous_waits_keep_original_event_timer_and_inotify_after_fd_reuse()
 }
 #[test]
 fn shared_anonymous_completion_uses_accepted_type_when_callbacks_replace_the_slot() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicBool, Ordering};
     struct Replace {
         files: trames_vfs::SharedFiles,
         fd: u32,
@@ -358,7 +358,7 @@ fn shared_named_fifo_ppoll_waits_for_real_data_then_reports_the_original_hangup(
 }
 #[test]
 fn syslog_subscription_retries_without_lost_wake_and_cancel_drops_listener() {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicU64, Ordering};
     struct Wake {
         log: trames_vfs::KernelLogAccess,
         count: AtomicU64,
@@ -427,10 +427,8 @@ fn memory() -> Memory {
 }
 #[test]
 fn native_tcp_vectors_faults_and_blocking_checkpoint_preserve_stream_bytes() {
-    use std::{
-        io::{Read, Write},
-        net::{Ipv4Addr, TcpListener},
-    };
+    use core::net::Ipv4Addr;
+    use std::{io::Read, io::Write, net::TcpListener};
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let mut v = Vfs::default();
     v.configure_network(trames_vfs::NetworkMode::Loopback)
@@ -512,7 +510,7 @@ fn pty_vectors_queries_and_faults_preserve_bytes_and_original_abi() {
         .unwrap()
         .pair
         .locked
-        .store(false, std::sync::atomic::Ordering::Relaxed);
+        .store(false, core::sync::atomic::Ordering::Relaxed);
     let slave = v.open_pty_peer(master, 2 | O_NONBLOCK).unwrap();
     let direct =
         DirectSyscalls::new(v.direct_descriptors()).with_terminal(trames_vfs::TerminalAccess {
@@ -602,7 +600,7 @@ fn pty_peer_creation_preserves_type_flags_lock_limit_and_permission_order() {
     assert_eq!(invoke(&v, master, 0, &mut m), Some(Err(Errno(22))));
     assert_eq!(invoke(&v, master, 2, &mut m), Some(Err(Errno(5))));
     pair.locked
-        .store(false, std::sync::atomic::Ordering::Relaxed);
+        .store(false, core::sync::atomic::Ordering::Relaxed);
     assert_eq!(invoke(&v, master, 2, &mut m), Some(Err(Errno(24))));
     v.set_descriptor_limit(master + 4);
     let slave = invoke(&v, master, 2 | trames_vfs::O_CLOEXEC | O_NONBLOCK, &mut m)
@@ -626,7 +624,7 @@ fn pty_short_controls_keep_original_endpoint_fault_order_and_shared_state() {
     let master = v.open_at(trames_vfs::AT_FDCWD, b"/dev/ptmx", 2, 0).unwrap();
     let pair = v.pty(master).unwrap().unwrap().pair.clone();
     pair.locked
-        .store(false, std::sync::atomic::Ordering::Relaxed);
+        .store(false, core::sync::atomic::Ordering::Relaxed);
     let slave = v.open_pty_peer(master, 2).unwrap();
     let alias = v.dup(master, 0, false).unwrap();
     let direct = DirectSyscalls::new(v.direct_descriptors());
@@ -641,8 +639,8 @@ fn pty_short_controls_keep_original_endpoint_fault_order_and_shared_state() {
             Some(Err(Errno(14)))
         );
     }
-    assert!(!pair.locked.load(std::sync::atomic::Ordering::Relaxed));
-    assert!(!pair.packet.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(!pair.locked.load(core::sync::atomic::Ordering::Relaxed));
+    assert!(!pair.packet.load(core::sync::atomic::Ordering::Relaxed));
     for (set, get) in [(0x40045431, 0x80045439), (0x5420, 0x80045438)] {
         m.write_array(0x1100, 7u32.to_le_bytes()).unwrap();
         assert_eq!(
@@ -1222,7 +1220,7 @@ fn file_scalar_vector_positioned_seek_and_stat_share_the_original_abi() {
             Some(Ok(0))
         );
         assert_eq!(
-            m.read_array::<{ std::mem::size_of::<crate::stat_abi::Bytes>() }>(0x1200)
+            m.read_array::<{ core::mem::size_of::<crate::stat_abi::Bytes>() }>(0x1200)
                 .unwrap(),
             crate::stat_abi::encode(vfs.stat_fd(fd).unwrap())
         );
@@ -1326,10 +1324,8 @@ impl IoWake for TcpTarget {
 }
 #[test]
 fn pending_tcp_uses_original_transport_until_completion_and_releases_close() {
-    use std::{
-        io::{Read, Write},
-        net::{Ipv4Addr, TcpListener},
-    };
+    use core::net::Ipv4Addr;
+    use std::{io::Read, io::Write, net::TcpListener};
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let mut v = Vfs::default();
     v.configure_network(trames_vfs::NetworkMode::Loopback)
@@ -1379,10 +1375,8 @@ fn pending_tcp_uses_original_transport_until_completion_and_releases_close() {
 }
 #[test]
 fn tcp_timeout_and_cancellation_drop_all_accepted_transport_leases() {
-    use std::{
-        io::Read,
-        net::{Ipv4Addr, TcpListener},
-    };
+    use core::net::Ipv4Addr;
+    use std::{io::Read, net::TcpListener};
     for expired in [false, true] {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let mut v = Vfs::default();
@@ -1430,10 +1424,8 @@ impl IoWake for Target {
 
 #[test]
 fn native_tcp_epoll_and_ppoll_park_on_edges_without_delaying_last_close() {
-    use std::{
-        io::{Read, Write},
-        net::{Ipv4Addr, TcpListener},
-    };
+    use core::net::Ipv4Addr;
+    use std::{io::Read, io::Write, net::TcpListener};
     for epoll in [false, true] {
         let mut vfs = trames_vfs::Vfs::default();
         vfs.configure_network(trames_net::NetworkMode::Loopback)

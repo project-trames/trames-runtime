@@ -2,7 +2,7 @@
 //! Cold hardware-MMU binding. Virtual mappings, quotas and backing semantics
 //! stay in Memory; an executor only retains physical storage for its mappings.
 use super::*;
-use std::sync::Arc;
+use alloc::sync::Arc;
 
 /// Publication schema identity. Dirty commits alone do not change it; replacing
 /// or editing frame membership does. Contains no owner of guest RAM.
@@ -26,7 +26,7 @@ pub struct HardwareWriteFrame {
     pub(crate) storage: u64,
     pub(crate) publication: bool,
     pub(crate) writers: Option<Arc<crate::hardware_writes::PageWriters>>,
-    pub(crate) epoch: Option<Arc<std::sync::atomic::AtomicU64>>,
+    pub(crate) epoch: Option<Arc<core::sync::atomic::AtomicU64>>,
 }
 impl HardwareWriteFrame {
     /// Canonical private RAM needs no joined provider/instruction publication.
@@ -42,7 +42,7 @@ impl HardwareWriteFrame {
     }
     /// Existing allocation epoch, not byte ownership. Retain membership only
     /// while the executor's original mapping validation keeps this binding live.
-    pub fn publication_epoch(&self) -> Option<&Arc<std::sync::atomic::AtomicU64>> {
+    pub fn publication_epoch(&self) -> Option<&Arc<core::sync::atomic::AtomicU64>> {
         self.epoch.as_ref()
     }
 }

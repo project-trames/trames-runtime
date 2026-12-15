@@ -3,7 +3,8 @@
 //! protects identity publication only; transfer and waits use one queue's lock.
 use super::*;
 use crate::sysv_ipc::{now, Permissions};
-use std::{collections::VecDeque, sync::Mutex};
+use alloc::collections::VecDeque;
+use std::sync::Mutex;
 #[cfg(test)]
 #[path = "sysv_message_tests.rs"]
 mod tests;

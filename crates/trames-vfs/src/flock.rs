@@ -132,7 +132,7 @@ impl SharedOpenDescription {
             })
         }))
     }
-    pub(super) fn flock_capability(&self) -> std::sync::Weak<Owner> {
+    pub(super) fn flock_capability(&self) -> alloc::sync::Weak<Owner> {
         self.flock_owner().map(Arc::downgrade).unwrap_or_default()
     }
 }
@@ -185,7 +185,8 @@ impl Vfs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{atomic::AtomicUsize, Barrier};
+    use core::sync::atomic::AtomicUsize;
+    use std::sync::Barrier;
 
     #[test]
     fn anonymous_pipe_locks_share_the_inode_and_socket_locks_follow_the_original_ofd() {

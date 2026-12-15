@@ -105,8 +105,8 @@ impl Lookup {
 
 pub(super) struct User {
     context: Arc<Context>,
-    active: std::sync::atomic::AtomicBool,
-    exiting: std::sync::atomic::AtomicBool,
+    active: core::sync::atomic::AtomicBool,
+    exiting: core::sync::atomic::AtomicBool,
     destroy: bool,
     // Old syscall snapshots share logical completion. They must not keep a
     // deleted controller alive after this one user has actually retired.
@@ -121,14 +121,14 @@ impl User {
             .map(|resources| resources.enter())
     }
     pub(super) fn active(&self) -> bool {
-        self.active.load(std::sync::atomic::Ordering::Relaxed)
+        self.active.load(core::sync::atomic::Ordering::Relaxed)
     }
     pub(super) fn exiting(&self) -> bool {
-        self.exiting.load(std::sync::atomic::Ordering::Relaxed)
+        self.exiting.load(core::sync::atomic::Ordering::Relaxed)
     }
     pub(super) fn begin_exit(&self) {
         self.exiting
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .store(true, core::sync::atomic::Ordering::Relaxed);
     }
     pub(super) fn setup(context: Arc<Context>) -> Arc<Self> {
         context.state.lock().unwrap().users += 1;
@@ -145,7 +145,7 @@ impl User {
         // Completion releases that user even while a retired snapshot exists.
         if self
             .active
-            .swap(false, std::sync::atomic::Ordering::Relaxed)
+            .swap(false, core::sync::atomic::Ordering::Relaxed)
         {
             let mut state = self.context.state.lock().unwrap();
             if self.destroy {

@@ -3,26 +3,24 @@
 //! The logical host eth0 is a read-only view; dynamic links never configure the host.
 use super::*;
 use crate::shared_state::{Cell, State as SharedState};
-use std::sync::Weak;
-use std::{
-    collections::{BTreeSet, VecDeque},
-    sync::atomic::{AtomicU64, Ordering},
-};
+use alloc::sync::Weak;
+use alloc::{collections::BTreeSet, collections::VecDeque};
+use core::{sync::atomic::AtomicU64, sync::atomic::Ordering};
 static NEXT_NAMESPACE: AtomicU64 = AtomicU64::new(1);
-type InetInodes = std::collections::BTreeMap<(u64, usize), Weak<super::Socket>>;
+type InetInodes = alloc::collections::BTreeMap<(u64, usize), Weak<super::Socket>>;
 pub(super) struct Namespace {
     id: u64,
     pub(super) inet_inodes: parking_lot::Mutex<InetInodes>,
     pub(crate) native: std::sync::OnceLock<native::Network>,
-    pub(crate) socket_count: std::sync::Arc<crate::socket_quota::Quota>,
+    pub(crate) socket_count: alloc::sync::Arc<crate::socket_quota::Quota>,
     pub(crate) nft_packet_hooks: Cell<bool>,
     // Netlink sockets also pin the complete stack, not just link metadata.
     pub(crate) stack: std::sync::OnceLock<virtualnet::Network>,
-    pub(crate) graph: std::sync::Arc<std::sync::RwLock<crate::netdev::Topology>>,
+    pub(crate) graph: alloc::sync::Arc<std::sync::RwLock<crate::netdev::Topology>>,
     pub(crate) fabric: Arc<crate::protocol::Group>,
     pub(crate) driver: Arc<crate::protocol::Driver>,
     listeners: Arc<SharedState<Vec<Weak<Socket>>>>,
-    pub(super) loopback: Option<std::sync::Arc<crate::netdev::Loopback>>,
+    pub(super) loopback: Option<alloc::sync::Arc<crate::netdev::Loopback>>,
     pub(super) ping_range: Cell<[u32; 2]>,
     pub(super) unprivileged_port: Cell<u16>,
     pub(super) ip_settings: Arc<crate::IpSettings>,
@@ -45,7 +43,8 @@ impl Namespace {
     }
     fn with_socket_limit(socket_limit: usize) -> Self {
         let id = NEXT_NAMESPACE.fetch_add(1, Ordering::Relaxed);
-        let graph = std::sync::Arc::new(std::sync::RwLock::new(crate::netdev::Topology::default()));
+        let graph =
+            alloc::sync::Arc::new(std::sync::RwLock::new(crate::netdev::Topology::default()));
         graph.write().unwrap().add_space(id, None, None);
         let quota = Arc::new(crate::socket_quota::Quota::default());
         let reservation = quota.reserve().expect("initial namespace reservation");
@@ -95,7 +94,7 @@ impl Namespace {
             }
         }
     }
-    pub fn isolated(&self, loopback: std::sync::Arc<crate::netdev::Loopback>) -> Result<Self> {
+    pub fn isolated(&self, loopback: alloc::sync::Arc<crate::netdev::Loopback>) -> Result<Self> {
         let reservation = self.quota.reserve().map_err(|_| NetError(28))?;
         let mut namespace = Self::packet_stack();
         namespace.quota = self.quota.clone();
@@ -994,7 +993,7 @@ mod tests {
         attr(&mut data, 28, &55u32.to_le_bytes());
         let request = message(19, 1, 7, 0, &data);
         let mut count = 0;
-        let calls = std::cell::Cell::new(0);
+        let calls = core::cell::Cell::new(0);
         let reply = crate::rtnetlink::request(&network.1, &request, 0, true, &|fd| {
             assert_eq!(fd, 55);
             assert!(
@@ -1019,7 +1018,7 @@ mod tests {
         let network = Network::new(NetworkMode::Loopback);
         let target = network.isolated().unwrap();
         let weak = Arc::downgrade(&target.1);
-        let target = std::cell::RefCell::new(Some(target));
+        let target = core::cell::RefCell::new(Some(target));
         let mut data = vec![0; 16];
         data[4..8].copy_from_slice(&1u32.to_le_bytes());
         attr(&mut data, 28, &55u32.to_le_bytes());

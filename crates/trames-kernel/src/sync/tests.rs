@@ -5,15 +5,12 @@ use super::{
     try_or_wait, Hosted, ShortLocks,
 };
 use alloc::sync::Arc;
+use core::time::Duration;
 use core::{
     cell::{Cell, RefCell},
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
-use std::{
-    sync::{mpsc, Barrier},
-    thread,
-    time::Duration,
-};
+use std::{sync::mpsc, sync::Barrier, thread};
 
 #[test]
 fn readiness_retry_neither_leaks_a_subscription_nor_registers_on_success() {
@@ -43,12 +40,6 @@ fn readiness_retry_neither_leaks_a_subscription_nor_registers_on_success() {
     );
     assert_eq!(subscribers.get(), 0);
     assert_eq!(try_or_wait::<_, ()>(acquire, || panic!()), Ok(1));
-}
-
-impl<T> super::Lock<T> for RefCell<T> {
-    fn guard(&self) -> impl core::ops::DerefMut<Target = T> {
-        self.borrow_mut()
-    }
 }
 
 struct Local;

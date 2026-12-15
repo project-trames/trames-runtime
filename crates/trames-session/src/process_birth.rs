@@ -2,7 +2,7 @@
 //! Task construction and publication on the original session resources.
 //! Capturing this authority retains no Kernel, process-table view or CPU slot.
 use super::*;
-use std::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::profile::GuestAbi;
 use trames_execution::CloneRegisters;
@@ -731,7 +731,7 @@ mod tests {
         // with a Kernel: its executor pool and task table no longer exist.
         drop(kernel);
         let completed: Vec<_> = executors.into_iter().map(|t| t.join().unwrap()).collect();
-        let ids: std::collections::BTreeSet<_> = completed
+        let ids: alloc::collections::BTreeSet<_> = completed
             .iter()
             .flat_map(|(_, children)| children.iter().map(|child| child.id))
             .collect();

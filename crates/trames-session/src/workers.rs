@@ -5,16 +5,14 @@
 //! resolver and shared inode objects. Lifecycle and namespace changes still join.
 //! No queue lock spans interpreter or native execution.
 use crate::profile::{execution_state, Cpu, SliceOutcome};
-use std::{
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc, Arc, Mutex,
-    },
-    thread,
-    time::{Duration, Instant},
+use alloc::sync::Arc;
+use core::{
+    sync::atomic::AtomicBool, sync::atomic::AtomicUsize, sync::atomic::Ordering, time::Duration,
 };
+use std::{sync::mpsc, sync::Mutex, thread};
 use trames_engine::DecodeStats;
 use trames_memory::parallel::View;
+use trames_shared::time::Instant;
 
 struct NativeContinuation<F>(F);
 // SAFETY: the read-only catalog contains only immutable guest byte reads; the
@@ -270,17 +268,17 @@ impl<C: Cpu> DiskJob<C> {
                 // A panic drops the original response and admission. Preserve
                 // the disk worker for other accepted operations.
                 let _ =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.run(exclusive)));
+                    std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| work.run(exclusive)));
             }
             Self::Console(work) => work.run(),
             Self::File(job, result) => {
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run())) {
+                match std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| job.run())) {
                     Ok(reply) => result.complete(reply),
                     Err(_) => result.fail(5),
                 }
             }
             Self::Image(request, result) => result.complete(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| request.load()))
+                std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| request.load()))
                     .unwrap_or(Err(trames_vfs::Errno(5).into())),
             ),
         }
@@ -608,7 +606,7 @@ impl<C: Cpu> Starter<C> {
                     let mut syscalls = 0;
                     let mut syscall_time = Duration::ZERO;
                     let mut resource_start = began;
-                    let mut outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut outcome = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
                         loop {
                             if let Some(perf)=&perf_execution {
                                 perf.kernel(job.io.is_some() || job.retry.is_some()
@@ -1122,7 +1120,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                 running = true;
                             }
                             let resumed_policy = matches!(job.pending_cpu,Some(SliceOutcome::Syscall {..})) && job.seccomp_entry.is_some();
-                            let already_accounted = job.pending_cpu.is_some() && std::mem::take(&mut job.pending_accounted);
+                            let already_accounted = job.pending_cpu.is_some() && core::mem::take(&mut job.pending_accounted);
                             let fresh_entry = job.pending_cpu.is_none();
                             let inline_retired = 0;
                             let mut inline_error = None;
@@ -1535,7 +1533,7 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                         stats.futex_requeues = snapshot.futex.requeues();
                     }
                     registry.metrics.worker_calls = registry.metrics.calls;
-                    stats.native.merge(std::mem::take(&mut registry.metrics));
+                    stats.native.merge(core::mem::take(&mut registry.metrics));
                     stats.rejected_native = rejected_native.or(stats.rejected_native);
                     if let Some(lease)=control_lease {
                         let held=job.stop_hold().map(|held|held || vm_checkpoint || (!maintenance && !yielded && parked.is_none() && parked_hardware.is_none() && parked_io.is_none() && parked_gpu.is_none() && matches!(outcome,Some(SliceOutcome::Syscall{..}|SliceOutcome::NativeCall{..}|SliceOutcome::Fault(_)))));

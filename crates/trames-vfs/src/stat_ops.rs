@@ -63,7 +63,7 @@ impl Vfs {
                         .find(|(_, n)| n.identity == inode.identity)
                         .map(|((_, p), _)| p.clone())
                 });
-                let mut directories = std::collections::BTreeSet::new();
+                let mut directories = alloc::collections::BTreeSet::new();
                 if let Some(path) = &path {
                     for (name, n) in directory::children(&fs.paths, path) {
                         if matches!(n.borrow().content, Content::Directory) {

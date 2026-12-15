@@ -8,7 +8,7 @@ pub(super) enum Update {
     Set,
 }
 pub(super) struct Attr {
-    bad: std::sync::atomic::AtomicBool,
+    bad: core::sync::atomic::AtomicBool,
     kind: u32,
     data: std::sync::Mutex<Snapshot>,
     pub(super) validity: permissions::Validity,
@@ -17,7 +17,7 @@ pub(super) struct Attr {
     pub(super) dirty_times: AtomicU64,
     // Writer/waiter bits and four units per shared directory lookup. This is the
     // original inode transaction, separate from its short metadata mutex.
-    access: std::sync::atomic::AtomicUsize,
+    access: core::sync::atomic::AtomicUsize,
     writers: std::sync::Mutex<usize>,
     changed: Arc<Readiness>,
 }
@@ -84,13 +84,13 @@ pub(super) struct Snapshot {
     bytes: [u8; 88],
     pub(super) version: u64,
 }
-impl std::ops::Deref for Snapshot {
+impl core::ops::Deref for Snapshot {
     type Target = [u8; 88];
     fn deref(&self) -> &Self::Target {
         &self.bytes
     }
 }
-impl std::ops::DerefMut for Snapshot {
+impl core::ops::DerefMut for Snapshot {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.bytes
     }
@@ -393,7 +393,7 @@ impl Mounted {
             .lock()
             .unwrap()
             .get(&(id, generation))
-            .and_then(std::sync::Weak::upgrade);
+            .and_then(alloc::sync::Weak::upgrade);
         if let Some(node) = node {
             let attr = attr(&node);
             if attr.cache.mapped() {
@@ -432,7 +432,7 @@ impl Mounted {
                 self.retire_inodes(&mut inodes, id, generation, word(&raw, 60) & 0o170000);
             let node = inodes
                 .get(&(id, generation))
-                .and_then(std::sync::Weak::upgrade);
+                .and_then(alloc::sync::Weak::upgrade);
             drop(inodes);
             drop(retired);
             if let Some(node) = node {
@@ -498,7 +498,7 @@ impl Mounted {
     /// identity-table guard has gone; their destructors may revisit that table.
     pub(super) fn retire_inodes(
         &self,
-        map: &mut BTreeMap<(u64, u64), std::sync::Weak<Inode>>,
+        map: &mut BTreeMap<(u64, u64), alloc::sync::Weak<Inode>>,
         id: u64,
         generation: u64,
         kind: u32,
@@ -532,7 +532,7 @@ impl trames_memory::SyncResource for Abandoned {
     fn layout(&self) -> Option<Arc<trames_memory::layout::Layout>> {
         Some(attr(&self.node).layout.clone())
     }
-    fn sync(&self) -> std::result::Result<(), trames_memory::MemoryError> {
+    fn sync(&self) -> core::result::Result<(), trames_memory::MemoryError> {
         if let Some(fs) = &self.fs {
             match self.kind {
                 AbandonedKind::Attributes(set) => {
@@ -548,11 +548,11 @@ impl trames_memory::SyncResource for Abandoned {
 }
 struct AbandonedDone;
 impl trames_memory::SyncCompletion for AbandonedDone {
-    fn complete(self: Box<Self>, _: std::result::Result<(), trames_memory::MemoryError>) {}
+    fn complete(self: Box<Self>, _: core::result::Result<(), trames_memory::MemoryError>) {}
 }
 
 pub(super) fn times(raw: &[u8]) -> [storage::Timestamp; 3] {
-    std::array::from_fn(|i| storage::Timestamp {
+    core::array::from_fn(|i| storage::Timestamp {
         seconds: i64::from_le_bytes(raw[24 + i * 8..32 + i * 8].try_into().unwrap()),
         nanos: word(raw, 48 + i * 4),
     })

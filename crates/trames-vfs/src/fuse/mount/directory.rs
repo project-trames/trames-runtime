@@ -6,15 +6,15 @@
 //! keep daemon lookup references alive after the last actual path user exits.
 use super::*;
 
-pub(super) type Directories = std::sync::Mutex<BTreeMap<(u64, u64), std::sync::Weak<Inode>>>;
+pub(super) type Directories = std::sync::Mutex<BTreeMap<(u64, u64), alloc::sync::Weak<Inode>>>;
 
 pub(crate) struct Directory {
     pub(super) node: u64,
     pub(super) attr: Arc<inode::Attr>,
     pub(super) acl: posix::Cache,
     pub(super) _lookup: Arc<LookupLease>,
-    pub(super) linked: std::sync::atomic::AtomicBool,
-    pub(super) cache: Option<(std::sync::Weak<Directories>, (u64, u64))>,
+    pub(super) linked: core::sync::atomic::AtomicBool,
+    pub(super) cache: Option<(alloc::sync::Weak<Directories>, (u64, u64))>,
     pub(super) entry: Arc<entry::Entry>,
 }
 impl Drop for Directory {
@@ -108,7 +108,7 @@ impl Mounted {
             .lock()
             .unwrap()
             .get(&(node, generation))
-            .and_then(std::sync::Weak::upgrade)
+            .and_then(alloc::sync::Weak::upgrade)
             .filter(|node| !node.directory)
     }
     pub(super) fn known_directory(&self, node: u64, generation: u64) -> Option<NodeRef> {
@@ -116,7 +116,7 @@ impl Mounted {
             .lock()
             .unwrap()
             .get(&(node, generation))
-            .and_then(std::sync::Weak::upgrade)
+            .and_then(alloc::sync::Weak::upgrade)
             .filter(|node| node.directory)
     }
     pub(super) fn root_directory(&self) -> NodeRef {
@@ -142,7 +142,7 @@ impl Mounted {
         let mut directories = self.directories.lock().unwrap();
         retired = self.retire_inodes(&mut directories, reference.node, generation, 0o040000);
         let key = (reference.node, generation);
-        if let Some(node) = directories.get(&key).and_then(std::sync::Weak::upgrade) {
+        if let Some(node) = directories.get(&key).and_then(alloc::sync::Weak::upgrade) {
             // One retained lookup is sufficient to keep a canonical directory
             // live. The independently granted reference is forgotten normally.
             drop(directories);
@@ -184,7 +184,7 @@ impl Mounted {
             attr: cached_attr,
             acl: Default::default(),
             _lookup: reference.lease.clone(),
-            linked: std::sync::atomic::AtomicBool::new(true),
+            linked: core::sync::atomic::AtomicBool::new(true),
             cache: Some((Arc::downgrade(&self.directories), key)),
             entry: self
                 .entries

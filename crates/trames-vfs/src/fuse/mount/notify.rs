@@ -79,7 +79,7 @@ struct Flushed {
     completion: Box<dyn SyncCompletion>,
 }
 impl SyncCompletion for Flushed {
-    fn complete(self: Box<Self>, result: std::result::Result<(), MemoryError>) {
+    fn complete(self: Box<Self>, result: core::result::Result<(), MemoryError>) {
         self.state.lock().unwrap().flushed = Some(result.map_err(|error| match error {
             MemoryError::BackingIo(code) => Errno(code),
             _ => Errno(5),
@@ -91,7 +91,7 @@ impl SyncResource for Notification {
     fn layout(&self) -> Option<Arc<trames_memory::layout::Layout>> {
         Some(inode::attr(&self.node).layout.clone())
     }
-    fn sync(&self) -> std::result::Result<(), MemoryError> {
+    fn sync(&self) -> core::result::Result<(), MemoryError> {
         Err(MemoryError::BackingIo(95))
     }
     fn failed(&self, error: MemoryError) {
@@ -127,7 +127,7 @@ impl SyncResource for Notification {
     fn sync_async(
         &self,
         completion: Box<dyn SyncCompletion>,
-    ) -> std::result::Result<(), Box<dyn SyncCompletion>> {
+    ) -> core::result::Result<(), Box<dyn SyncCompletion>> {
         let attr = inode::attr(&self.node);
         let mut state = self.state.lock().unwrap();
         let old_retry = state.retry.take();

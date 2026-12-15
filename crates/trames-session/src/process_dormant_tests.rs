@@ -463,7 +463,7 @@ fn enrolled_deadlines_do_not_poll_stale_projections_or_hide_legacy_waits() {
     waiting.state = State::Sleep(Instant::now() - Duration::from_secs(1), 0);
     k.processes.insert(1, waiting);
     k.processes.insert(2, process());
-    let owned = std::collections::BTreeSet::from([1]);
+    let owned = alloc::collections::BTreeSet::from([1]);
     assert_eq!(k.parallel_timeout(), Duration::ZERO);
     assert_eq!(
         k.parallel_timeout_for(Some(&owned)),

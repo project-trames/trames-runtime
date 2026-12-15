@@ -65,7 +65,7 @@ impl Backend for Driver {
             Operation::WaitForSynchronizationObjectFromGpu
         );
         assert!(call.context.is_some());
-        let opened = (&*call.objects[0] as &dyn std::any::Any)
+        let opened = (&*call.objects[0] as &dyn core::any::Any)
             .downcast_ref::<MockOpenedFence>()
             .unwrap();
         assert!(matches!(&*opened._origin, MockShared::Sync(_)));
@@ -433,7 +433,7 @@ fn native_sync_file_event_import_and_gpu_wait_use_the_original_fence() {
             .unwrap();
         events
             .wait(Some(
-                std::time::Instant::now() + std::time::Duration::from_secs(5),
+                trames_shared::time::Instant::now() + core::time::Duration::from_secs(5),
             ))
             .unwrap();
         assert!(

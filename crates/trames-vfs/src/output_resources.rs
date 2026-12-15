@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original resources retained through guest output, without a Files backref.
 use super::*;
-use std::{marker::PhantomData, rc::Rc};
+use alloc::rc::Rc;
+use core::marker::PhantomData;
 #[cfg(test)]
 #[path = "output_resources_tests.rs"]
 mod tests;

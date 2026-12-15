@@ -3,7 +3,8 @@
 //! Points notify existing waiters after the timeline unlocks. No thread, polling
 //! loop or guest memory borrow is retained; accepted OFDs replace FD relookup.
 use super::*;
-use std::sync::{Mutex, OnceLock, Weak};
+use alloc::sync::Weak;
+use std::{sync::Mutex, sync::OnceLock};
 use trames_memory::{CopiedOutput, CpuMemory};
 #[path = "sync_file_dxg.rs"]
 mod dxg;
@@ -22,7 +23,7 @@ fn later(a: u32, b: u32) -> bool {
 }
 struct Point {
     context: u64,
-    origin: std::time::Instant,
+    origin: trames_shared::time::Instant,
     value: u32,
     finished: OnceLock<(i32, u64)>,
     ready: Arc<Readiness>,
@@ -55,7 +56,7 @@ enum Kind {
     Fence(Vec<Arc<Point>>),
 }
 pub struct File {
-    origin: std::time::Instant,
+    origin: trames_shared::time::Instant,
     identity: u64,
     name: [u8; 32],
     kind: Kind,
@@ -102,7 +103,7 @@ impl Control {
     }
 }
 impl File {
-    pub(super) fn timeline(origin: std::time::Instant) -> Arc<Self> {
+    pub(super) fn timeline(origin: trames_shared::time::Instant) -> Arc<Self> {
         Arc::new(Self {
             origin,
             identity: trames_memory::new_backing_identity(),

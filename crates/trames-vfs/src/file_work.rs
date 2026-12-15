@@ -2,7 +2,7 @@
 //! Accepted filesystem operations. Host work owns original OFDs and owned bytes;
 //! guest pointers, source task execution and descriptor membership stay outside.
 use super::*;
-use std::sync::atomic::AtomicUsize;
+use core::sync::atomic::AtomicUsize;
 use trames_kernel_files::io::{self as file_io_policy, Transfer};
 mod open;
 mod read;
@@ -528,7 +528,7 @@ pub struct FileWork {
     sync: Option<Box<write::Sync>>,
     mutation: Option<Box<resize::Mutation>>,
     copy_tail: Option<write::CopyTail>,
-    write_end: Option<Arc<std::sync::atomic::AtomicU64>>,
+    write_end: Option<Arc<core::sync::atomic::AtomicU64>>,
 }
 struct ProcMemory {
     request: Option<Arc<trames_memory::TransferRequest>>,
@@ -545,7 +545,7 @@ impl ProcMemory {
         if self.writing {
             FileValue::Count(self.done as u64)
         } else {
-            let bytes = std::mem::take(&mut self.output);
+            let bytes = core::mem::take(&mut self.output);
             match self.position.take() {
                 Some(position) => FileValue::Read(ReadReply::new(bytes, position)),
                 None => FileValue::Bytes(bytes),
@@ -689,7 +689,7 @@ impl FileWork {
     fn descriptor_result(result: Result<FileValue>, command: &mut FileCommand) -> FileReply {
         let scratch = match command {
             FileCommand::Write { bytes, .. } | FileCommand::WriteSync { bytes, .. } => {
-                Some(std::mem::take(bytes))
+                Some(core::mem::take(bytes))
             }
             _ => None,
         };
@@ -1322,7 +1322,7 @@ impl FileWork {
                     .mount_resources
                     .borrow()
                     .iter()
-                    .filter_map(std::sync::Weak::upgrade)
+                    .filter_map(alloc::sync::Weak::upgrade)
                 {
                     if let Some(fs) = &mount.fs.fuse {
                         filesystems
@@ -1429,7 +1429,7 @@ impl FileWork {
         let signal = vfs.take_file_size_signal();
         let scratch = match &mut command {
             FileCommand::Write { bytes, .. } | FileCommand::WriteSync { bytes, .. } => {
-                Some(std::mem::take(bytes))
+                Some(core::mem::take(bytes))
             }
             _ => None,
         };
@@ -1504,7 +1504,7 @@ impl FileWork {
                 }
                 let scratch = match &mut command {
                     FileCommand::Write { bytes, .. } | FileCommand::WriteSync { bytes, .. } => {
-                        Some(std::mem::take(bytes))
+                        Some(core::mem::take(bytes))
                     }
                     _ => None,
                 };
@@ -2052,7 +2052,7 @@ impl FileWork {
                         if original.pending.native_stale(slot) {
                             let mut next = FileWork::sync_all(*original.paths);
                             next.command =
-                                std::mem::replace(&mut self.command, FileCommand::SyncAll);
+                                core::mem::replace(&mut self.command, FileCommand::SyncAll);
                             next.fuse_stat = Some(original.pending);
                             // Release the failed native OFD, writer and layout
                             // admission before rewalking the original pathname.
@@ -2076,7 +2076,7 @@ impl FileWork {
                 result = self.publish_open(result);
                 let scratch = match &mut self.command {
                     FileCommand::Write { bytes, .. } | FileCommand::WriteSync { bytes, .. } => {
-                        Some(std::mem::take(bytes))
+                        Some(core::mem::take(bytes))
                     }
                     _ => None,
                 };
@@ -2666,7 +2666,7 @@ struct CancelledCopy {
 }
 impl Drop for CancelledCopy {
     fn drop(&mut self) {
-        drop(std::mem::take(&mut self._io));
+        drop(core::mem::take(&mut self._io));
         if let (Some(position), Some(end)) = (&self.position, self.prefix_end) {
             position.record(end);
         }
@@ -2801,7 +2801,7 @@ impl FileCopy {
                         })
                     })
                 }),
-            _io: std::mem::take(&mut self.io),
+            _io: core::mem::take(&mut self.io),
             position: self.source_position.take(),
             output: self.output_position.take(),
             _stage: self.stage.take(),

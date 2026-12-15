@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Real writable OFD/mapping references and mount transition admission.
 use super::super::{mounts::MountIdentity, NodeRef, SharedOpenDescription};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
-};
+use alloc::sync::Arc;
+use core::{sync::atomic::AtomicUsize, sync::atomic::Ordering};
 
 #[derive(Default)]
 pub(crate) struct Writers(AtomicUsize);
@@ -156,7 +154,7 @@ mod tests {
             done.send(()).unwrap();
             drop(writer);
         });
-        let admitted = result.recv_timeout(std::time::Duration::from_secs(2));
+        let admitted = result.recv_timeout(core::time::Duration::from_secs(2));
         // Always release the gates before asserting or joining a failed worker.
         drop(mount_guard);
         drop(super_guard);

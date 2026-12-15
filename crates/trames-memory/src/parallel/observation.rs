@@ -141,7 +141,7 @@ mod tests {
     }
     #[test]
     fn descriptor_residency_observation_never_loads_deferred_backing_bytes() {
-        use std::sync::atomic::AtomicUsize;
+        use core::sync::atomic::AtomicUsize;
         struct Source {
             page: Arc<SharedPage>,
             loads: AtomicUsize,

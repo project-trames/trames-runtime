@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use crate::uring::tests::{add, cq, setup, sqe};
-use std::{
-    cell::Cell,
-    io::{Read, Write},
-    net::{Ipv4Addr, TcpListener},
-    os::{fd::AsFd, unix::net::UnixStream},
-};
+use core::{cell::Cell, net::Ipv4Addr};
+use std::{io::Read, io::Write, net::TcpListener, os::fd::AsFd, os::unix::net::UnixStream};
 
 struct Target(Arc<trames_vfs::HostEvents>);
 impl IoWake for Target {

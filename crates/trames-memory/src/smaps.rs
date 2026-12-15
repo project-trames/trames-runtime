@@ -2,8 +2,9 @@
 //! On-demand physical accounting. A proc descriptor retains formatted bytes,
 //! never an execution view, a guest page, or a second reference to a COW owner.
 use super::*;
+use alloc::sync::Weak;
 use std::io::Write;
-use std::sync::{Mutex, OnceLock, Weak};
+use std::{sync::Mutex, sync::OnceLock};
 use trames_shared::{IoSignal, IoSubscription, Readiness};
 
 #[derive(Default)]
@@ -248,7 +249,7 @@ impl MemoryReport {
         let Some(q) = self.0.smaps.get() else {
             return;
         };
-        let requests = std::mem::take(&mut *q.lock().unwrap());
+        let requests = core::mem::take(&mut *q.lock().unwrap());
         let mut texts = [None, None];
         for r in requests.into_iter().filter_map(|w| w.upgrade()) {
             let render = || {
@@ -276,7 +277,7 @@ mod tests {
     use super::*;
     fn fields(mm: &Memory, rollup: bool) -> BTreeMap<String, u64> {
         let body = mm.smaps(rollup).unwrap();
-        let text = std::str::from_utf8(&body).unwrap();
+        let text = core::str::from_utf8(&body).unwrap();
         let mut fields = BTreeMap::new();
         for line in text.lines() {
             if let Some((name, value)) = line.split_once(": ") {

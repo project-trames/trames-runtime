@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use std::sync::{atomic::AtomicUsize, Mutex};
+use core::sync::atomic::AtomicUsize;
+use std::sync::Mutex;
 use trames_shared::{IoSignal, IoWake};
 
 struct Deferred {
@@ -186,8 +187,8 @@ fn resource_faults_keep_all_ancestor_notifications_and_a_live_deadline() {
     use trames_shared::{Readiness, ResourcePending, ResourceWait};
     struct Resource {
         changed: [Arc<Readiness>; 2],
-        deadline: Mutex<std::time::Instant>,
-        ready: std::sync::atomic::AtomicBool,
+        deadline: Mutex<trames_shared::time::Instant>,
+        ready: core::sync::atomic::AtomicBool,
     }
     impl ResourceWait for Resource {
         fn ready(&self) -> bool {
@@ -199,7 +200,7 @@ fn resource_faults_keep_all_ancestor_notifications_and_a_live_deadline() {
                 .map(|changed| changed.subscribe(signal))
                 .collect()
         }
-        fn deadline(&self) -> Option<std::time::Instant> {
+        fn deadline(&self) -> Option<trames_shared::time::Instant> {
             Some(*self.deadline.lock().unwrap())
         }
     }
@@ -210,10 +211,10 @@ fn resource_faults_keep_all_ancestor_notifications_and_a_live_deadline() {
     let target: Arc<dyn IoWake> = Arc::new(Wake);
     let first = IoSignal::new(1, Arc::downgrade(&target));
     let second = IoSignal::new(2, Arc::downgrade(&target));
-    let now = std::time::Instant::now();
+    let now = trames_shared::time::Instant::now();
     let resource = Arc::new(Resource {
-        changed: std::array::from_fn(|_| Arc::default()),
-        deadline: Mutex::new(now + std::time::Duration::from_secs(600)),
+        changed: core::array::from_fn(|_| Arc::default()),
+        deadline: Mutex::new(now + core::time::Duration::from_secs(600)),
         ready: Default::default(),
     });
     let wait = PageWait::resource(resource.clone());
@@ -227,7 +228,7 @@ fn resource_faults_keep_all_ancestor_notifications_and_a_live_deadline() {
             .min(),
         wait.deadline()
     );
-    let earlier = now + std::time::Duration::from_secs(60);
+    let earlier = now + core::time::Duration::from_secs(60);
     *resource.deadline.lock().unwrap() = earlier;
     resource.changed[1].notify_atomic();
     assert!(second.ready() && !first.ready() && !wait.ready());

@@ -2,9 +2,11 @@
 //! Linux TPACKET_V3 publishes whole blocks. Producer bookkeeping stays private
 //! even while the guest changes its mapping or returns a previously read block.
 use super::{Delivery, NetError, Result, Storage, PAGE};
-use std::hash::{BuildHasher, RandomState};
+use core::hash::BuildHasher;
+use core::time::Duration;
+use std::hash::RandomState;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use trames_shared::{time::Instant, time::SystemTime, time::UNIX_EPOCH};
 
 const BLOCK_HEADER: usize = 48;
 const PACKET_HEADER: usize = 48;

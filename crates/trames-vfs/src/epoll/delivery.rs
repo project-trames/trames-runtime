@@ -85,7 +85,7 @@ impl EpollObservations {
             }
         }
     }
-    pub fn admit(&mut self) -> std::result::Result<(), EpollBlocked> {
+    pub fn admit(&mut self) -> core::result::Result<(), EpollBlocked> {
         // A poll can name the same independent epolls in opposite orders.
         // Admission order is stable; failed admission releases every permit.
         self.permits.clear();
@@ -157,7 +157,7 @@ impl EpollDelivery {
             committed: 0,
         }
     }
-    pub fn prepare(&mut self, max: usize) -> std::result::Result<(), EpollPrepareError> {
+    pub fn prepare(&mut self, max: usize) -> core::result::Result<(), EpollPrepareError> {
         self.prepare_inner(max, None, 0, &mut |_, _| Ok(None))
     }
     pub fn prepare_owned(
@@ -166,7 +166,7 @@ impl EpollDelivery {
         vfs: &Vfs,
         pending: u64,
         special: &mut impl FnMut(&FdKind, u16) -> Result<Option<(u16, [u64; 2])>>,
-    ) -> std::result::Result<(), EpollPrepareError> {
+    ) -> core::result::Result<(), EpollPrepareError> {
         self.prepare_inner(max, Some(vfs), pending, special)
     }
     fn prepare_inner<F: FnMut(&FdKind, u16) -> Result<Option<(u16, [u64; 2])>>>(
@@ -175,7 +175,7 @@ impl EpollDelivery {
         owner: Option<&Vfs>,
         pending: u64,
         special: &mut F,
-    ) -> std::result::Result<(), EpollPrepareError> {
+    ) -> core::result::Result<(), EpollPrepareError> {
         if self.events.is_some() {
             return Ok(());
         }
@@ -301,7 +301,7 @@ impl Drop for EpollDelivery {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     #[test]
     fn executor_admission_does_not_enter_the_embedding_mutex() {
@@ -349,7 +349,8 @@ mod tests {
                 }
             }
             for _ in 0..4 {
-                rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                rx.recv_timeout(core::time::Duration::from_secs(10))
+                    .unwrap();
             }
         });
         let permit = gate.enter().unwrap();

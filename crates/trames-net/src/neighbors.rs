@@ -17,7 +17,8 @@ impl Topology {
                 index,
                 address,
                 mac: e.mac,
-                state: if e.state == 2 && e.updated.elapsed() > std::time::Duration::from_secs(30) {
+                state: if e.state == 2 && e.updated.elapsed() > core::time::Duration::from_secs(30)
+                {
                     4
                 } else {
                     e.state

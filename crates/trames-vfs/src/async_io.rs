@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! FASYNC state belongs to an OFD, not its numeric descriptor or a coordinator.
 use super::*;
-use std::sync::{Mutex, Weak};
+use alloc::sync::Weak;
+use std::sync::Mutex;
 
 pub trait AsyncOwner: Send + Sync {
     fn identity(&self) -> (u32, u32);
@@ -28,8 +29,8 @@ pub trait TaskSignal: Send + Sync {
         None
     }
     fn raise(&self, signal: u32);
-    fn cpu_elapsed(&self) -> std::time::Duration {
-        std::time::Duration::ZERO
+    fn cpu_elapsed(&self) -> core::time::Duration {
+        core::time::Duration::ZERO
     }
     /// An accepted process-wide kill retains the original process incarnation,
     /// even if the particular member captured by the resource has retired.

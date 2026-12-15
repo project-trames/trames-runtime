@@ -26,12 +26,12 @@ pub(super) fn error(p: &[u8]) -> Option<(usize, Key)> {
             (
                 IpAddr::V4(
                     <[u8; 4]>::try_from(&q[12..16])
-                        .map(std::net::Ipv4Addr::from)
+                        .map(core::net::Ipv4Addr::from)
                         .ok()?,
                 ),
                 IpAddr::V4(
                     <[u8; 4]>::try_from(&q[16..20])
-                        .map(std::net::Ipv4Addr::from)
+                        .map(core::net::Ipv4Addr::from)
                         .ok()?,
                 ),
                 q[9],
@@ -45,12 +45,12 @@ pub(super) fn error(p: &[u8]) -> Option<(usize, Key)> {
             (
                 IpAddr::V6(
                     <[u8; 16]>::try_from(&q[8..24])
-                        .map(std::net::Ipv6Addr::from)
+                        .map(core::net::Ipv6Addr::from)
                         .ok()?,
                 ),
                 IpAddr::V6(
                     <[u8; 16]>::try_from(&q[24..40])
-                        .map(std::net::Ipv6Addr::from)
+                        .map(core::net::Ipv6Addr::from)
                         .ok()?,
                 ),
                 q[6],

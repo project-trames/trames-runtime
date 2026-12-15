@@ -2,7 +2,7 @@
 //! GPU VA jobs reuse the existing blocking executor. Jobs retain native objects
 //! and captured GPU addresses; guest CPU output addresses stay in Control.
 use super::*;
-use std::sync::atomic::AtomicBool;
+use core::sync::atomic::AtomicBool;
 use trames_platform::dxg::{
     GpuCall, GpuMap, GpuOwner, GpuReserve, GpuResult, GpuUpdate, GpuUpdateOp,
 };
@@ -44,7 +44,7 @@ impl trames_memory::SyncResource for Job {
     fn layout(&self) -> Option<Arc<trames_memory::layout::Layout>> {
         None
     }
-    fn sync(&self) -> std::result::Result<(), trames_memory::MemoryError> {
+    fn sync(&self) -> core::result::Result<(), trames_memory::MemoryError> {
         if self.done.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -74,7 +74,7 @@ impl trames_memory::SyncResource for Job {
 }
 struct CompletionReceipt(Arc<Job>);
 impl trames_memory::SyncCompletion for CompletionReceipt {
-    fn complete(self: Box<Self>, result: std::result::Result<(), trames_memory::MemoryError>) {
+    fn complete(self: Box<Self>, result: core::result::Result<(), trames_memory::MemoryError>) {
         if result.is_err() {
             self.0.finish(Err(Errno(5)));
         }

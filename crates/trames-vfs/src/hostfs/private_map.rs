@@ -16,7 +16,7 @@ struct LoadDomain {
 struct LoadedRange {
     before: u64,
     after: u64,
-    bytes: std::ops::Range<u64>,
+    bytes: core::ops::Range<u64>,
 }
 impl LoadDomain {
     fn revision(&self) -> u64 {
@@ -49,7 +49,7 @@ impl LoadDomain {
             }
         }
     }
-    fn changes_since(&self, generation: u64) -> Option<Vec<std::ops::Range<u64>>> {
+    fn changes_since(&self, generation: u64) -> Option<Vec<core::ops::Range<u64>>> {
         let changes = self.changes.lock().unwrap();
         let current = self.revision();
         if current == generation {
@@ -80,7 +80,7 @@ impl PageSource for Source {
     fn requires_io(&self) -> bool {
         self.bytes.get().is_none()
     }
-    fn load(&self) -> std::result::Result<Arc<SharedPage>, MemoryError> {
+    fn load(&self) -> core::result::Result<Arc<SharedPage>, MemoryError> {
         if let Some(page) = self.bytes.get() {
             return Ok(page.clone());
         }
@@ -150,7 +150,7 @@ impl PageBacking for PrivatePage {
     fn parallel_domain_offset(&self) -> Option<u64> {
         Some(self.source.offset)
     }
-    fn parallel_changes_since(&self, generation: u64) -> Option<Vec<std::ops::Range<u64>>> {
+    fn parallel_changes_since(&self, generation: u64) -> Option<Vec<core::ops::Range<u64>>> {
         self.source.domain.changes_since(generation)
     }
     fn parallel_commit_isolated(&self) -> bool {
@@ -165,7 +165,7 @@ impl PageBacking for PrivatePage {
     fn native_resident(&self) -> bool {
         self.source.bytes.get().is_some()
     }
-    fn check(&self, address: u64) -> std::result::Result<(), MemoryError> {
+    fn check(&self, address: u64) -> core::result::Result<(), MemoryError> {
         if self.source.offset / PAGE_SIZE
             >= self
                 .source
@@ -179,7 +179,7 @@ impl PageBacking for PrivatePage {
         }
         Ok(())
     }
-    fn read(&self, offset: usize, out: &mut [u8]) -> std::result::Result<(), MemoryError> {
+    fn read(&self, offset: usize, out: &mut [u8]) -> core::result::Result<(), MemoryError> {
         self.source.load()?.copy_read(offset, out);
         Ok(())
     }
@@ -188,14 +188,14 @@ impl PageBacking for PrivatePage {
         offset: usize,
         len: usize,
         f: &mut dyn FnMut(&[u8]),
-    ) -> std::result::Result<bool, MemoryError> {
+    ) -> core::result::Result<bool, MemoryError> {
         self.source.load()?.with_read(offset, len, f);
         Ok(true)
     }
-    fn write(&self, _: usize, _: &[u8]) -> std::result::Result<(), MemoryError> {
+    fn write(&self, _: usize, _: &[u8]) -> core::result::Result<(), MemoryError> {
         Err(MemoryError::BackingIo(13))
     }
-    fn sync(&self) -> std::result::Result<(), MemoryError> {
+    fn sync(&self) -> core::result::Result<(), MemoryError> {
         Ok(())
     }
     fn version(&self) -> u64 {
@@ -213,7 +213,7 @@ impl PageBacking for PrivatePage {
     fn executable(&self) -> bool {
         self.executable
     }
-    fn next_page(&self, pages: u64) -> std::result::Result<Arc<dyn PageBacking>, MemoryError> {
+    fn next_page(&self, pages: u64) -> core::result::Result<Arc<dyn PageBacking>, MemoryError> {
         let offset = pages
             .checked_mul(PAGE_SIZE)
             .and_then(|n| self.source.offset.checked_add(n))

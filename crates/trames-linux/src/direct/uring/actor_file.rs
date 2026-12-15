@@ -147,7 +147,7 @@ impl FileIo {
         }
         self.copyout = Some(
             FileCopyout::new(
-                &FileOutput::Vectors(std::mem::take(&mut self.parts)),
+                &FileOutput::Vectors(core::mem::take(&mut self.parts)),
                 Ok(value),
             )
             .retain(resources),

@@ -2,7 +2,9 @@
 //! Namespace-owned System V sets. Arrays commit under their original set lock.
 //! Sleepers retain the set and use normal source-executor readiness.
 use super::*;
-use std::sync::{atomic::AtomicUsize, Mutex, Weak};
+use alloc::sync::Weak;
+use core::sync::atomic::AtomicUsize;
+use std::sync::Mutex;
 
 mod undo;
 use undo::Group;

@@ -24,7 +24,7 @@ pub struct FileResult {
     result: Mutex<FileResultState>,
     readiness: Arc<trames_vfs::Readiness>,
     owner: std::sync::OnceLock<std::thread::Thread>,
-    finished: std::sync::atomic::AtomicBool,
+    finished: core::sync::atomic::AtomicBool,
 }
 #[derive(Default)]
 struct FileResultState {
@@ -51,9 +51,9 @@ impl FileResult {
             state.outcome.replace(result)
         };
         let release = state.release.take();
-        let notifiers = std::mem::take(&mut state.notifiers);
+        let notifiers = core::mem::take(&mut state.notifiers);
         self.finished
-            .store(true, std::sync::atomic::Ordering::Release);
+            .store(true, core::sync::atomic::Ordering::Release);
         drop(state);
         let release = Self::defer_fuse_release(&discarded, release);
         // Replies can own original positions, FUSE requests and AIO credits.
@@ -78,15 +78,15 @@ impl FileResult {
     }
     pub fn begin(&self) {
         self.finished
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+            .store(false, core::sync::atomic::Ordering::Relaxed);
     }
     pub fn finished(&self) -> bool {
-        self.finished.load(std::sync::atomic::Ordering::Acquire)
+        self.finished.load(core::sync::atomic::Ordering::Acquire)
     }
     pub(crate) fn on_finished(&self, notify: Box<dyn FnOnce() + Send>) {
         let notify = {
             let mut state = self.result.lock().unwrap();
-            if self.finished.load(std::sync::atomic::Ordering::Relaxed) {
+            if self.finished.load(core::sync::atomic::Ordering::Relaxed) {
                 Some(notify)
             } else {
                 state.notifiers.push(notify);
@@ -124,7 +124,7 @@ impl FileResult {
         let target = state.target.take();
         let deferred = native_pending
             && outcome.is_none()
-            && !self.finished.load(std::sync::atomic::Ordering::Relaxed);
+            && !self.finished.load(core::sync::atomic::Ordering::Relaxed);
         let release = if deferred {
             // A batch drains each original request once, even when its caller
             // kept snapshots. A later generic cancel cannot take this credit.
@@ -2012,7 +2012,7 @@ pub(super) fn import(
             memory.read(a[1], scratch).map_err(|_| Errno(14))?;
             Ok((
                 Command::Write {
-                    bytes: std::mem::take(scratch),
+                    bytes: core::mem::take(scratch),
                     offset,
                 },
                 FileOutput::Write,
@@ -2028,7 +2028,7 @@ pub(super) fn import(
                 let (parts, count) = Linux::positioned_vector_parts(memory, a, true)?;
                 Linux::gather_parts(memory, &parts, count, scratch)?;
             }
-            let bytes = std::mem::take(scratch);
+            let bytes = core::mem::take(scratch);
             Ok((
                 if number == 287 && a[5] & 6 != 0 {
                     Command::WriteSync {
@@ -2295,7 +2295,7 @@ impl DirectSyscalls {
         });
         if let Some(result) = result {
             let scratch = match &mut command {
-                trames_vfs::FileCommand::Write { bytes, .. } => Some(std::mem::take(bytes)),
+                trames_vfs::FileCommand::Write { bytes, .. } => Some(core::mem::take(bytes)),
                 _ => None,
             };
             return self.finish_file_reply(
@@ -2331,7 +2331,7 @@ type ImportedCopy = (
     FileOutput,
 );
 
-fn copy_import<Q: std::borrow::Borrow<trames_vfs::PathQueries>>(
+fn copy_import<Q: core::borrow::Borrow<trames_vfs::PathQueries>>(
     files: &trames_vfs::SharedFiles,
     paths: impl FnOnce() -> Q,
     number: u32,

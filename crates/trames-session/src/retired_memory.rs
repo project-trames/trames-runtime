@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Detached original mms finish on existing executors after their last borrower.
 //! Membership never covers memory commits, notifications or final destruction.
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
+use alloc::{sync::Arc, sync::Weak};
+use std::sync::Mutex;
 #[cfg(all(test, trames_interpreter_conformance))]
 use std::sync::OnceLock;
-use std::sync::{Arc, Mutex, Weak};
 use trames_memory::{Memory, MemoryError};
 use trames_shared::{IoSignal, IoSubscription, IoWake};
 
@@ -43,8 +44,8 @@ mod close_tests;
 #[cfg(all(test, trames_interpreter_conformance))]
 mod tests {
     use super::*;
+    use core::time::Duration;
     use std::sync::mpsc;
-    use std::time::Duration;
     use trames_memory::{CpuMemory, Permissions, PAGE_SIZE};
 
     struct Wake(mpsc::Sender<()>);
@@ -307,7 +308,7 @@ impl RetiredMemory {
             .as_ref()
             .and_then(Weak::upgrade)
             .ok_or(MemoryError::BackingIo(95))?;
-        let result = layouts.close_mappings(std::mem::take(&mut closing.resources), 0);
+        let result = layouts.close_mappings(core::mem::take(&mut closing.resources), 0);
         closing.subscription = Some(result.subscribe(signal));
         let finished = result.ready();
         closing.result = Some(result);
@@ -375,11 +376,11 @@ impl RetiredMemory {
                 let signal = {
                     let mut cleanup = self.cleanup.lock().unwrap();
                     match cleanup.entry(id) {
-                        std::collections::btree_map::Entry::Occupied(mut entry) => {
+                        alloc::collections::btree_map::Entry::Occupied(mut entry) => {
                             entry.get_mut().again = true;
                             entry.get().signal.clone()
                         }
-                        std::collections::btree_map::Entry::Vacant(entry) => {
+                        alloc::collections::btree_map::Entry::Vacant(entry) => {
                             let state = CleanupPending {
                                 root: memory.shared_root().expect("shared original mm"),
                                 signal: signal.clone(),
@@ -451,7 +452,7 @@ impl RetiredMemory {
         }
         let mut pending = entry.state.take().expect("unclaimed original cleanup");
         entry.running = true;
-        if std::mem::take(&mut entry.again) {
+        if core::mem::take(&mut entry.again) {
             pending.reaped = false;
         }
         Some(pending)
@@ -464,7 +465,7 @@ impl RetiredMemory {
             let entry = cleanup
                 .get_mut(&id)
                 .expect("original cleanup membership remains published");
-            let again = std::mem::take(&mut entry.again);
+            let again = core::mem::take(&mut entry.again);
             if finished && !again {
                 removed = cleanup.remove(&id);
             } else {

@@ -2,10 +2,9 @@
 //! Shared PID identities. Root translations remain direct; only nested maps and
 //! their lifecycle transactions synchronize. No CPU/guest-memory access locks.
 use super::*;
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc, Mutex, Weak,
-};
+use alloc::{sync::Arc, sync::Weak};
+use core::{sync::atomic::AtomicU64, sync::atomic::Ordering};
+use std::sync::Mutex;
 pub use task_credentials::namespace::transition::CLONE_NEWPID;
 use trames_kernel_files::pid::{self, Numbers, State};
 static NEXT: AtomicU64 = AtomicU64::new(0xd000_0000);
@@ -16,7 +15,7 @@ pub(super) struct PidSpace {
     inode: u64,
     parent: Option<PidNamespace>,
     depth: usize,
-    ptrace_scope: Arc<std::sync::atomic::AtomicU32>,
+    ptrace_scope: Arc<core::sync::atomic::AtomicU32>,
     state: State,
     maps: Mutex<Numbers<Identity>>,
     registry: Arc<Mutex<Vec<Weak<PidSpace>>>>,
@@ -29,8 +28,8 @@ struct Identity {
     global: u32,
     namespaces: Vec<PidNamespace>,
 }
-impl std::fmt::Debug for PidReference {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for PidReference {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_tuple("PidReference").field(&self.0.global).finish()
     }
 }
@@ -338,10 +337,10 @@ impl Vfs {
         &self,
         path: &P,
         runtime: &'a RuntimeInfo,
-    ) -> std::borrow::Cow<'a, RuntimeInfo> {
+    ) -> alloc::borrow::Cow<'a, RuntimeInfo> {
         let ns = self.proc_namespace(path);
         if !ns.is_nested() {
-            return std::borrow::Cow::Borrowed(runtime);
+            return alloc::borrow::Cow::Borrowed(runtime);
         }
         let mut r = runtime.clone();
         r.processes.retain(|p| ns.local(p.pid) != 0);
@@ -359,7 +358,7 @@ impl Vfs {
                 *foreground = ns.local(*foreground);
             }
         }
-        std::borrow::Cow::Owned(r)
+        alloc::borrow::Cow::Owned(r)
     }
 }
 
@@ -434,7 +433,7 @@ mod tests {
 
     #[test]
     fn credential_pid_uses_original_namespace_and_liveness_without_proc_projection() {
-        struct Task(std::sync::atomic::AtomicBool);
+        struct Task(core::sync::atomic::AtomicBool);
         impl ProcTask for Task {
             fn identity(&self) -> u64 {
                 77
@@ -465,7 +464,7 @@ mod tests {
         let child = PidNamespace::new(Some(root.clone()), root.0.registry.clone()).unwrap();
         let _caller = child.allocate(55).unwrap();
         let _target = child.allocate(77).unwrap();
-        let task = Arc::new(Task(std::sync::atomic::AtomicBool::new(true)));
+        let task = Arc::new(Task(core::sync::atomic::AtomicBool::new(true)));
         let source: Arc<dyn ProcSource> = Arc::new(Source(task.clone()));
         assert_eq!(credential_pid(&root, Some(&source), 55, 77), Ok(77));
         assert_eq!(credential_pid(&child, Some(&source), 55, 2), Ok(77));
@@ -520,10 +519,10 @@ mod tests {
                 .flat_map(|w| w.join().unwrap())
                 .collect::<Vec<_>>()
         });
-        let mut ancestors = std::collections::BTreeSet::new();
+        let mut ancestors = alloc::collections::BTreeSet::new();
         let mut children = [
-            std::collections::BTreeSet::new(),
-            std::collections::BTreeSet::new(),
+            alloc::collections::BTreeSet::new(),
+            alloc::collections::BTreeSet::new(),
         ];
         for writer in 0..8 {
             for i in 0..12 {

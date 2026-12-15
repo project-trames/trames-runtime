@@ -24,7 +24,7 @@ impl core::ops::Deref for CredentialRead<'_> {
 struct PidfdResources {
     memory: Option<trames_memory::TransferTarget>,
     namespaces: SharedNamespaceSnapshot,
-    table: std::sync::Weak<fd_table::Membership>,
+    table: alloc::sync::Weak<fd_table::Membership>,
     dumpable: Dumpable,
 }
 impl PidfdResources {
@@ -234,8 +234,8 @@ impl CredentialState {
 pub struct Dumpable(Arc<DumpPolicy>);
 struct DumpPolicy {
     namespace: UserNamespace,
-    enabled: std::sync::atomic::AtomicBool,
-    filter: std::sync::atomic::AtomicU32,
+    enabled: core::sync::atomic::AtomicBool,
+    filter: core::sync::atomic::AtomicU32,
 }
 impl Default for Dumpable {
     fn default() -> Self {
@@ -504,7 +504,7 @@ impl Vfs {
         };
         let parts: Vec<_> = rest.split(|b| *b == b'/').collect();
         let parse = |s: &[u8]| {
-            std::str::from_utf8(s)
+            core::str::from_utf8(s)
                 .ok()
                 .and_then(|s| s.parse::<u32>().ok())
         };

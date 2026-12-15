@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Enumerate immediate children without walking every descendant in a flat map.
-use std::collections::{btree_map::Range, BTreeMap};
+use alloc::collections::{btree_map::Range, BTreeMap};
 
 /// Serialize parent mtime/ctime with explicit metadata changes. Acquire before
 /// taking the filesystem write guard, and never hold an inode data borrow
@@ -13,7 +13,7 @@ impl<'a> EntryTimes<'a> {
     pub fn lock(first: Option<&'a super::Inode>, second: Option<&'a super::Inode>) -> Self {
         let mut parents = [first, second];
         if let (Some(a), Some(b)) = (first, second) {
-            if std::ptr::eq(a, b) {
+            if core::ptr::eq(a, b) {
                 parents[1] = None;
             } else if a.identity > b.identity {
                 parents.swap(0, 1);
@@ -101,7 +101,7 @@ pub(super) fn encode(
     entries.push((1, b"..".to_vec(), dots.1, 4));
     for (i, (name, (inode, kind))) in children.into_iter().enumerate() {
         let index = if numbered {
-            let Ok(fd) = std::str::from_utf8(&name).unwrap_or("").parse::<u32>() else {
+            let Ok(fd) = core::str::from_utf8(&name).unwrap_or("").parse::<u32>() else {
                 continue;
             };
             u64::from(fd)

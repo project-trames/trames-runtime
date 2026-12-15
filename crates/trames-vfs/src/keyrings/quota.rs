@@ -128,7 +128,7 @@ fn concurrent_key_updates_share_exact_capacity_and_lowered_limits_allow_reclaim(
     let ids: Vec<_> = (10..42).map(|i| f.add(i, 1, f.root).unwrap()).collect();
     f.limit(5 + 32 * 11 + 4 * 100);
     std::thread::scope(|scope| {
-        let ready = std::sync::Arc::new(std::sync::Barrier::new(32));
+        let ready = alloc::sync::Arc::new(std::sync::Barrier::new(32));
         let f = &f;
         let edits = ids
             .iter()

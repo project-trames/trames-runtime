@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Per-reader signalfd authority; shared masks never capture their creator.
 use super::*;
-use std::sync::Arc;
+use alloc::sync::Arc;
 pub struct TaskReader {
     pub task: Arc<IoTask>,
     pub namespace: trames_vfs::PidNamespace,

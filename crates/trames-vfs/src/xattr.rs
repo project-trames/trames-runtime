@@ -133,7 +133,7 @@ impl CapabilitiesWork {
         if let Some(sync) = &mut self.sync {
             sync.notify();
         }
-        if std::mem::take(&mut self.notify) {
+        if core::mem::take(&mut self.notify) {
             inotify::notify(&self.node, inotify::ATTRIB, None);
         }
     }
@@ -611,7 +611,7 @@ impl Vfs {
             .borrow()
             .inodes
             .iter()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(alloc::sync::Weak::upgrade)
             .map(|n| xattr_size(&n.borrow().xattrs))
             .sum();
         let result = if invalid || used > XATTR_BUDGET {

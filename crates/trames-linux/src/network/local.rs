@@ -139,7 +139,7 @@ pub(crate) fn message(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use core::cell::Cell;
     use trames_memory::{Permissions, PAGE_SIZE};
 
     #[test]

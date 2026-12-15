@@ -4,7 +4,7 @@
 mod aio_exit_tests;
 #[path = "tests/signal_delivery_tests.rs"]
 mod signal_delivery_tests;
-use std::sync::atomic::AtomicU64;
+use core::sync::atomic::AtomicU64;
 use trames_cpu::Cpu;
 type Pool = crate::workers::Pool<Cpu>;
 type Work = crate::workers::Work<Cpu>;
@@ -31,7 +31,7 @@ fn closed_cpu_pool_reports_source_activation_failure_and_keeps_the_job() {
 }
 
 use super::*;
-use std::cell::Cell;
+use core::cell::Cell;
 use trames_memory::{Memory, MemoryError, NativeMemory, PageBacking, Permissions, PAGE_SIZE};
 
 #[test]
@@ -167,7 +167,7 @@ fn cohort_blocked_recvmsg_checkpoint_restores_original_arguments() {
         done.outcome,
         Some(SliceOutcome::Syscall { instructions: 0 })
     ));
-    assert_eq!(std::array::from_fn::<_, 6, _>(|i| done.cpu.x(i)), args);
+    assert_eq!(core::array::from_fn::<_, 6, _>(|i| done.cpu.x(i)), args);
     assert_eq!((done.cpu.x(8), done.cpu.pc), (212, 0x1004));
     assert_eq!(done.instructions, 0);
     memory.commit_parallel().unwrap();
@@ -3024,8 +3024,8 @@ fn inline_native_control_poll_keeps_finite_credit_across_many_calls() {
 fn phase5_native_slice_costs_manual() {
     println!(
         "PHASE5_LAYOUT cpu={} execution_options={}",
-        std::mem::size_of::<Cpu>(),
-        std::mem::size_of::<trames_engine::ExecutionOptions>()
+        core::mem::size_of::<Cpu>(),
+        core::mem::size_of::<trames_engine::ExecutionOptions>()
     );
     for cycle in 0..5 {
         for enabled in [false, true] {

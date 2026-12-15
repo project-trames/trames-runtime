@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Session-scoped log shared by virtual processes, never stored in the disk manifest.
 use super::*;
-use std::time::{Duration, Instant};
+use core::time::Duration;
+use trames_shared::time::Instant;
 
 pub const LOG_CAPACITY: usize = 256 * 1024;
 const MAX_MESSAGE: usize = 1024;
@@ -439,7 +440,7 @@ mod tests {
                 .flat_map(|r| r.join().unwrap())
                 .collect::<Vec<_>>()
         });
-        let unique: std::collections::BTreeSet<_> = records.iter().collect();
+        let unique: alloc::collections::BTreeSet<_> = records.iter().collect();
         assert_eq!((records.len(), unique.len()), (32, 32));
         assert!(unique.contains(&first));
         assert_eq!(v.read(fd, 2048), Err(Errno(11)));
@@ -500,7 +501,7 @@ mod tests {
             .lines()
             .map(|line| line.split_once("] ").unwrap().1)
             .collect();
-        let unique: std::collections::BTreeSet<_> = records.iter().copied().collect();
+        let unique: alloc::collections::BTreeSet<_> = records.iter().copied().collect();
         assert_eq!(records.len(), 32);
         assert_eq!(unique.len(), 32);
         for writer in 0..2 {

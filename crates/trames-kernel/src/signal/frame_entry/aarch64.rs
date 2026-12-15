@@ -29,7 +29,7 @@ impl Returning {
                 alt_stack: self.frame.alt_stack,
             },
             state: if complete {
-                std::mem::take(&mut self.state)
+                core::mem::take(&mut self.state)
             } else {
                 self.state.clone()
             },

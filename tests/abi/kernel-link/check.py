@@ -36,6 +36,10 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3):
         # Build-script executables are host tools on either target.
         if message['target']['kind'] == ['custom-build']:
             continue
+        if name in ('trames_kernel', 'trames_shared') and set(message['features']) & {
+            'default', 'hosted', 'std-locks',
+        }:
+            raise RuntimeError(f"host feature in {name} for {target}: {message['features']}")
         libs.add(name)
         for path in map(Path, message['filenames']):
             if path.suffix not in ('.rmeta', '.rlib'):
@@ -48,7 +52,7 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3):
                 args.extend(['--extern', f'{name}={path}'])
             if name == 'trames_kernel' and path.suffix == '.rlib':
                 image = path.with_name('trames-kernel-link')
-    expected = {'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net'}
+    expected = {'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net', 'trames_shared'}
     if 'guest-entropy' in features:
         # RustCrypto SHA-256, no std or CPU feature dispatch in EL1.
         expected.update(('sha2', 'cfg_if', 'cpufeatures', 'digest', 'block_buffer',

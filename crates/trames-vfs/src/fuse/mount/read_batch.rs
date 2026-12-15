@@ -25,7 +25,7 @@ impl Cache {
         offset: u64,
         count: usize,
         caller: Caller,
-    ) -> std::result::Result<Vec<Read>, MemoryError> {
+    ) -> core::result::Result<Vec<Read>, MemoryError> {
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -203,7 +203,7 @@ impl trames_memory::SyncResource for Publish {
     fn layout(&self) -> Option<Arc<trames_memory::layout::Layout>> {
         Some(self.batch.file.attr.layout.clone())
     }
-    fn sync(&self) -> std::result::Result<(), MemoryError> {
+    fn sync(&self) -> core::result::Result<(), MemoryError> {
         if let Some(result) = self.result.lock().unwrap().take() {
             self.batch.publish(result);
         }
@@ -212,7 +212,7 @@ impl trames_memory::SyncResource for Publish {
 }
 struct Published(Arc<Batch>);
 impl trames_memory::SyncCompletion for Published {
-    fn complete(self: Box<Self>, result: std::result::Result<(), MemoryError>) {
+    fn complete(self: Box<Self>, result: core::result::Result<(), MemoryError>) {
         if result.is_err() {
             self.0.publish(Err(Errno(5)));
         }

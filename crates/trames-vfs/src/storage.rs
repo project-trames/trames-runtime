@@ -3,12 +3,8 @@
 use super::*;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs, fs::File, fs::OpenOptions, io, io::Read, io::Write, path::Path, path::PathBuf};
+use trames_shared::{time::SystemTime, time::UNIX_EPOCH};
 mod cap_record;
 mod io_write;
 mod journal;
@@ -140,12 +136,12 @@ pub(super) struct DiskObject {
 // This lease retains both the object and the store lock until the last job ends.
 #[derive(Default)]
 pub(super) struct FileHandles {
-    entries: [std::sync::Weak<File>; 2],
+    entries: [alloc::sync::Weak<File>; 2],
     newborn: bool,
 }
 pub(super) struct DiskBacking {
     pub(super) path: PathBuf,
-    pub(super) remove_on_drop: std::sync::atomic::AtomicBool,
+    pub(super) remove_on_drop: core::sync::atomic::AtomicBool,
     // An open-unlinked file must keep the store's exclusive lock alive.
     pub(super) _store: Option<Arc<DiskStore>>,
     #[cfg(all(feature = "hostfs", unix))]
@@ -156,7 +152,7 @@ pub(super) struct DiskBacking {
     pub(super) charge: std::sync::OnceLock<Arc<file_accounting::FileCharge>>,
     pub(super) preallocated_on_load: u64,
     // Updated under the original PlainFile byte guard; no per-byte counter.
-    pub(super) dirty: std::sync::atomic::AtomicU8,
+    pub(super) dirty: core::sync::atomic::AtomicU8,
 }
 pub(super) fn reserve_backing_range(file: &File, offset: u64, end: u64) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -713,7 +709,7 @@ impl FileData {
     pub(super) fn begin_transaction(
         &mut self,
     ) -> Result<
-        std::result::Result<
+        core::result::Result<
             Option<trames_shared::FileTransactionLease>,
             Arc<dyn trames_shared::ResourceWait>,
         >,
@@ -823,10 +819,10 @@ pub(super) struct DiskStore {
     root: PathBuf,
     _lock: File,
     checkpoint: std::sync::Mutex<Option<ManifestSnapshot>>,
-    initializing: std::sync::atomic::AtomicBool,
+    initializing: core::sync::atomic::AtomicBool,
     wal_bytes: AtomicU64,
     pub(super) wal_records: AtomicU64,
-    wal_failed: std::sync::atomic::AtomicBool,
+    wal_failed: core::sync::atomic::AtomicBool,
     // Namespace publication only; normal byte reads/writes do not touch these.
     // A generation observed before a successful host flush is covered by it.
     // Concurrent later mutations remain pending; completion never regresses.
@@ -837,15 +833,15 @@ pub(super) struct DiskStore {
     #[cfg(test)]
     sync_trace: std::sync::Mutex<Vec<&'static str>>,
     #[cfg(test)]
-    directory_failures: std::sync::atomic::AtomicUsize,
+    directory_failures: core::sync::atomic::AtomicUsize,
     #[cfg(test)]
-    pub(super) wal_failures: std::sync::atomic::AtomicUsize,
+    pub(super) wal_failures: core::sync::atomic::AtomicUsize,
     #[cfg(test)]
-    pub(super) wal_rollback_failures: std::sync::atomic::AtomicUsize,
+    pub(super) wal_rollback_failures: core::sync::atomic::AtomicUsize,
     pub(super) used: Arc<AtomicU64>,
     retired: std::sync::Mutex<Vec<u64>>,
     pub(super) canonical_files:
-        std::sync::Mutex<BTreeMap<u64, std::sync::Weak<crate::file_data::PlainFile>>>,
+        std::sync::Mutex<BTreeMap<u64, alloc::sync::Weak<crate::file_data::PlainFile>>>,
     // One cold creation handoff slot, never an FD per closed cached inode.
     newborn: std::sync::Mutex<Option<(u64, Arc<File>)>>,
 }
@@ -923,10 +919,10 @@ impl DiskStore {
             root,
             _lock: lock,
             checkpoint: std::sync::Mutex::new(None),
-            initializing: std::sync::atomic::AtomicBool::new(false),
+            initializing: core::sync::atomic::AtomicBool::new(false),
             wal_bytes: AtomicU64::new(0),
             wal_records: AtomicU64::new(0),
-            wal_failed: std::sync::atomic::AtomicBool::new(false),
+            wal_failed: core::sync::atomic::AtomicBool::new(false),
             objects_generation: AtomicU64::new(1),
             objects_synced: AtomicU64::new(0),
             directory_generation: AtomicU64::new(1),
@@ -934,11 +930,11 @@ impl DiskStore {
             #[cfg(test)]
             sync_trace: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
-            directory_failures: std::sync::atomic::AtomicUsize::new(0),
+            directory_failures: core::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
-            wal_failures: std::sync::atomic::AtomicUsize::new(0),
+            wal_failures: core::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
-            wal_rollback_failures: std::sync::atomic::AtomicUsize::new(0),
+            wal_rollback_failures: core::sync::atomic::AtomicUsize::new(0),
             used: Arc::new(AtomicU64::new(0)),
             retired: Default::default(),
             canonical_files: Default::default(),
@@ -992,7 +988,7 @@ impl DiskStore {
                 preallocated_on_load: 0,
                 dirty: Default::default(),
                 path,
-                remove_on_drop: std::sync::atomic::AtomicBool::new(true),
+                remove_on_drop: core::sync::atomic::AtomicBool::new(true),
                 _store: Some(self.clone()),
                 #[cfg(all(feature = "hostfs", unix))]
                 host: None,
@@ -1027,7 +1023,7 @@ impl DiskStore {
                 preallocated_on_load,
                 dirty: Default::default(),
                 path,
-                remove_on_drop: std::sync::atomic::AtomicBool::new(false),
+                remove_on_drop: core::sync::atomic::AtomicBool::new(false),
                 _store: Some(self.clone()),
                 #[cfg(all(feature = "hostfs", unix))]
                 host: None,
@@ -1092,7 +1088,7 @@ impl DiskStore {
     }
     #[cfg(test)]
     pub(super) fn take_sync_trace(&self) -> Vec<&'static str> {
-        std::mem::take(&mut *self.sync_trace.lock().unwrap())
+        core::mem::take(&mut *self.sync_trace.lock().unwrap())
     }
     #[cfg(test)]
     pub(super) fn fail_directory_syncs(&self, count: usize) {
@@ -1456,7 +1452,7 @@ fn decode(disk: &Arc<DiskStore>, data: &[u8]) -> Result<Filesystem> {
         if count > nodes.len() {
             return Err(Errno(22));
         }
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = alloc::collections::BTreeSet::new();
         let mut total = 0;
         for _ in 0..count {
             let ino = d.u64()?;
@@ -1713,8 +1709,8 @@ impl Vfs {
     /// before its manifest; unwinding always restores normal checkpoints.
     pub fn populate_staged<T, E: From<Errno>>(
         &mut self,
-        populate: impl FnOnce(&mut Self) -> std::result::Result<T, E>,
-    ) -> std::result::Result<T, E> {
+        populate: impl FnOnce(&mut Self) -> core::result::Result<T, E>,
+    ) -> core::result::Result<T, E> {
         let disk = self.fs.borrow().disk.clone().ok_or(Errno(22))?;
         if disk.initializing.swap(true, Ordering::Relaxed) {
             return Err(Errno(16).into());
@@ -1832,12 +1828,12 @@ impl Vfs {
         Self::filesystem_capacity(&self.fs.borrow())
     }
     pub(super) fn filesystem_used_bytes(
-        fs: &FsBorrow<'_, impl std::ops::Deref<Target = Filesystem>>,
+        fs: &FsBorrow<'_, impl core::ops::Deref<Target = Filesystem>>,
     ) -> u64 {
         fs.quota.used.load(Ordering::Relaxed)
     }
     pub(super) fn filesystem_bytes(
-        fs: &FsBorrow<'_, impl std::ops::Deref<Target = Filesystem>>,
+        fs: &FsBorrow<'_, impl core::ops::Deref<Target = Filesystem>>,
     ) -> (u64, u64, u64) {
         if let Some(overlay) = &fs.overlay {
             return overlay.capacity_bytes();
@@ -1860,7 +1856,7 @@ impl Vfs {
         (used, budget, available)
     }
     pub(super) fn filesystem_capacity(
-        fs: &FsBorrow<'_, impl std::ops::Deref<Target = Filesystem>>,
+        fs: &FsBorrow<'_, impl core::ops::Deref<Target = Filesystem>>,
     ) -> StorageCapacity {
         if let Some(overlay) = &fs.overlay {
             return overlay.capacity();
@@ -1903,7 +1899,7 @@ impl Vfs {
         }
     }
     pub(super) fn filesystem_empty_data(
-        fs: &mut FsBorrow<'_, impl std::ops::DerefMut<Target = Filesystem>>,
+        fs: &mut FsBorrow<'_, impl core::ops::DerefMut<Target = Filesystem>>,
     ) -> Result<FileData> {
         if let Some(overlay) = &fs.overlay {
             return overlay.empty_data();
@@ -1922,12 +1918,12 @@ impl Vfs {
     pub fn checkpoint(&self) -> Result<()> {
         if self.query.is_none() {
             let mut filesystems = Vec::new();
-            let mut seen = std::collections::BTreeSet::new();
+            let mut seen = alloc::collections::BTreeSet::new();
             for mount in self
                 .mount_resources
                 .borrow()
                 .iter()
-                .filter_map(std::sync::Weak::upgrade)
+                .filter_map(alloc::sync::Weak::upgrade)
             {
                 if seen.insert(mount.fs.identity()) && mount.fs.borrow().overlay.is_some() {
                     filesystems.push(mount.fs.clone());
@@ -1945,12 +1941,12 @@ impl Vfs {
             }
             return Ok(());
         }
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = alloc::collections::BTreeSet::new();
         for mount in self
             .mount_resources
             .borrow()
             .iter()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(alloc::sync::Weak::upgrade)
         {
             if seen.insert(mount.fs.identity()) && mount.fs.borrow().overlay.is_some() {
                 mount.fs.borrow().checkpoint_flush()?;
@@ -1970,7 +1966,7 @@ impl Vfs {
             .mount_resources
             .borrow()
             .iter()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(alloc::sync::Weak::upgrade)
         {
             filesystems
                 .entry(mount.fs.identity())
@@ -1992,7 +1988,7 @@ impl Vfs {
                 .mount_resources
                 .borrow()
                 .iter()
-                .filter_map(std::sync::Weak::upgrade)
+                .filter_map(alloc::sync::Weak::upgrade)
             {
                 filesystems
                     .entry(mount.fs.identity())
@@ -2237,7 +2233,7 @@ impl FilesystemSync {
             .borrow()
             .inodes
             .iter()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(alloc::sync::Weak::upgrade)
             .filter(|node| node.regular_file)
             .collect();
         Self {
@@ -2378,7 +2374,7 @@ pub(super) fn force_checkpoint_for_test(v: &Vfs, root: &Path) {
         .mount_resources
         .borrow()
         .iter()
-        .filter_map(std::sync::Weak::upgrade)
+        .filter_map(alloc::sync::Weak::upgrade)
     {
         set(&mount.fs);
     }

@@ -8,7 +8,7 @@ use trames_vfs::{ProcQuery, ProcRefresh, ProcSource};
 
 #[test]
 fn task_proc_observations_use_original_mm_without_sampling_host_global_memory() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicUsize, Ordering};
     let paths: &[&[u8]] = &[
         b"/proc/1/status",
         b"/proc/1/stat",
@@ -153,7 +153,7 @@ fn system_statistics_deduplicate_original_mm_and_follow_live_task_membership() {
 
 #[test]
 fn system_statistics_share_host_reports_and_preflight_before_host_sampling() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicUsize, Ordering};
     let mut k = kernel();
     k.memory_limits = crate::MemoryLimits::host_managed();
     let mut p = process();
@@ -280,7 +280,7 @@ fn sysinfo_and_live_cpu_statistics_keep_four_twelve_and_one_slot_cohorts() {
             self.console.clone()
         }
         fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> std::io::Result<()> {
-            wait.until(std::time::Instant::now() + Duration::from_millis(1));
+            wait.until(trames_shared::time::Instant::now() + Duration::from_millis(1));
             Ok(())
         }
         fn poll_host(&mut self, _: &trames_vfs::Vfs) -> std::io::Result<trames_linux::HostState> {

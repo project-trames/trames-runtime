@@ -65,7 +65,7 @@ impl Metadata {
     }
     pub(super) fn advance_create_permission(&mut self, result: Result<Vec<u8>>) -> Result<()> {
         let ResultKind::CreatePermission(mut pending) =
-            std::mem::replace(&mut self.kind, ResultKind::Readlink)
+            core::mem::replace(&mut self.kind, ResultKind::Readlink)
         else {
             unreachable!()
         };
@@ -125,7 +125,7 @@ impl Metadata {
     pub(super) fn finish_create(&mut self, result: Result<Vec<u8>>) -> Option<Result<FileValue>> {
         if matches!(self.kind, ResultKind::Create(_)) && matches!(result, Err(Errno(38))) {
             let ResultKind::Create(create) =
-                std::mem::replace(&mut self.kind, ResultKind::Readlink)
+                core::mem::replace(&mut self.kind, ResultKind::Readlink)
             else {
                 unreachable!()
             };

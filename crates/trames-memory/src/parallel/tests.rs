@@ -118,7 +118,7 @@ fn hardware_metadata_contention_probe() {
             let mut sum = 0;
             for i in 0..rounds {
                 let address =
-                    std::hint::black_box(0x1000000 + ((i + id as u64 * 17) % 512) * PAGE_SIZE);
+                    core::hint::black_box(0x1000000 + ((i + id as u64 * 17) % 512) * PAGE_SIZE);
                 let info = view.hardware_page_info(address).unwrap();
                 assert!(view.retained_hardware_page(address).is_none());
                 let again = view.hardware_page_info(address).unwrap();
@@ -132,7 +132,7 @@ fn hardware_metadata_contention_probe() {
         }));
     }
     barrier.wait();
-    let began = std::time::Instant::now();
+    let began = trames_shared::time::Instant::now();
     let sum: u64 = workers.into_iter().map(|w| w.join().unwrap()).sum();
     assert_eq!(sum, cpus as u64 * rounds * 2);
     assert_eq!(memory.resident_bytes(), 0);
@@ -222,7 +222,7 @@ fn commit_coalesces_dirty_runs_and_preserves_clean_backing_alias_holes() {
         writes: std::sync::Mutex<Vec<(usize, usize)>>,
         version: AtomicU64,
         identity: u64,
-        fail_once: std::sync::atomic::AtomicBool,
+        fail_once: core::sync::atomic::AtomicBool,
     }
     impl PageBacking for Backing {
         fn parallel_key(&self) -> Option<(u64, u64)> {
@@ -266,7 +266,7 @@ fn commit_coalesces_dirty_runs_and_preserves_clean_backing_alias_holes() {
         writes: std::sync::Mutex::new(Vec::new()),
         version: AtomicU64::new(0),
         identity: new_backing_identity(),
-        fail_once: std::sync::atomic::AtomicBool::new(false),
+        fail_once: core::sync::atomic::AtomicBool::new(false),
     });
     let mut memory = Memory::default();
     memory
@@ -538,9 +538,9 @@ fn acquire_release_publication_and_page_code_tokens_reach_peers() {
         writer.write_array(0x2000, 1u64.to_le_bytes()).unwrap();
     });
     started.wait();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = trames_shared::time::Instant::now() + core::time::Duration::from_secs(10);
     while reader.read_u64(0x2000).unwrap() == 0 {
-        assert!(std::time::Instant::now() < deadline);
+        assert!(trames_shared::time::Instant::now() < deadline);
         std::thread::yield_now();
     }
     reader.fence(Ordering::Acquire);
@@ -609,7 +609,7 @@ fn direct_interpreter_reader_keeps_guard_and_observes_zero_materialization() {
             "callback return must release the guard"
         );
     }
-    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+    let unwind = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| unsafe {
         reader.with_read::<()>(4088, 8, |_| panic!("operand load unwind"))
     }));
     assert!(unwind.is_err());

@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Shared wake selection. The embedding supplies the actual runnable queue.
+use crate::Lock;
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+pub trait IoWake: Send + Sync {
+    #[cfg(feature = "hosted")]
+    fn register_protocol(&self, _protocol: Arc<dyn crate::HostProtocol>) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn wake_io(&self, signal: &Arc<IoSignal>);
+    #[cfg(feature = "hosted")]
+    fn host_events(&self) -> std::io::Result<Option<Arc<crate::HostEvents>>> {
+        Ok(None)
+    }
+}
+pub struct IoSignal {
+    pub pid: u32,
+    fired: AtomicBool,
+    target: Weak<dyn IoWake>,
+    exclusive: Option<Box<ExclusiveWake>>,
+}
+struct ExclusiveWake {
+    key: u64,
+    parent: Weak<IoSignal>,
+    ready: Box<dyn Fn() -> bool + Send + Sync>,
+}
+impl IoSignal {
+    /// A missing embedding capability differs from a failed native backend.
+    #[cfg(feature = "hosted")]
+    pub fn host_events(&self) -> std::io::Result<Option<Arc<crate::HostEvents>>> {
+        self.target
+            .upgrade()
+            .map_or(Ok(None), |target| target.host_events())
+    }
+    #[cfg(feature = "hosted")]
+    pub fn subscribe_host(
+        self: &Arc<Self>,
+        fd: impl FnOnce() -> std::io::Result<crate::HostFd>,
+        write: bool,
+    ) -> std::io::Result<Option<crate::HostSubscription>> {
+        self.host_events()?
+            .map(|events| events.subscribe(fd()?, write, self))
+            .transpose()
+    }
+    pub fn new(pid: u32, target: Weak<dyn IoWake>) -> Arc<Self> {
+        Arc::new(Self {
+            pid,
+            fired: AtomicBool::new(false),
+            target,
+            exclusive: None,
+        })
+    }
+    /// A wait-scoped exclusive interest. The predicate checks the original
+    /// resource after its mutation lock has been released. Weak ownership must
+    /// not keep an epoll target or a sleeping task alive after last close.
+    pub fn exclusive(
+        parent: &Arc<Self>,
+        key: u64,
+        ready: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            pid: parent.pid,
+            fired: AtomicBool::new(false),
+            target: parent.target.clone(),
+            exclusive: Some(Box::new(ExclusiveWake {
+                key,
+                parent: Arc::downgrade(parent),
+                ready: Box::new(ready),
+            })),
+        })
+    }
+    pub(crate) fn exclusive_key(&self) -> Option<u64> {
+        self.exclusive.as_ref().map(|w| w.key)
+    }
+    pub fn ready(&self) -> bool {
+        self.fired.load(Ordering::Relaxed)
+    }
+    pub fn reset(&self) {
+        // A coalesced notification can precede this retry while the task is
+        // already running. Acquire its release RMW before checking an atomic
+        // resource again; otherwise clearing a separate relaxed flag can lose
+        // both the notification and the counter update on ARM.
+        self.fired.swap(false, Ordering::Acquire);
+    }
+    pub fn notify(self: &Arc<Self>) {
+        self.fire();
+    }
+    pub(crate) fn fire(self: &Arc<Self>) -> bool {
+        if let Some(wake) = &self.exclusive {
+            return (wake.ready)() && wake.parent.upgrade().is_some_and(|p| p.fire());
+        }
+        if !self.fired.swap(true, Ordering::Release) {
+            if let Some(target) = self.target.upgrade() {
+                target.wake_io(self);
+                return true;
+            }
+        }
+        false
+    }
+}
+/// Wake ordinary listeners and one eligible exclusive listener per original
+/// open description. Already-woken tasks do not consume another wakeup.
+pub(crate) fn notify(signals: &[Arc<IoSignal>]) -> BTreeSet<u64> {
+    let mut selected = BTreeSet::new();
+    for signal in signals {
+        if let Some(key) = signal.exclusive_key() {
+            if !selected.contains(&key) && signal.fire() {
+                selected.insert(key);
+            }
+        } else {
+            signal.fire();
+        }
+    }
+    selected
+}
+
+pub type Listeners = BTreeMap<u64, Weak<IoSignal>>;
+
+/// One resource's registrations. Map insertion and snapshotting may allocate.
+/// Use a lock that permits allocation, never a preemption-disabled spin gate.
+pub struct WakeQueue<L: Lock<Listeners>> {
+    armed: AtomicUsize,
+    next: AtomicU64,
+    listeners: L,
+}
+impl<L: Lock<Listeners>> Default for WakeQueue<L> {
+    fn default() -> Self {
+        Self {
+            armed: AtomicUsize::new(0),
+            next: AtomicU64::new(0),
+            listeners: L::from(Listeners::new()),
+        }
+    }
+}
+impl<L: Lock<Listeners>> WakeQueue<L> {
+    #[must_use = "keep the registration until retry, cancellation or completion"]
+    pub fn subscribe(&self, signal: &Arc<IoSignal>) -> u64 {
+        let mut listeners = self.listeners.guard();
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        listeners.insert(id, Arc::downgrade(signal));
+        // Subscribe, then retry the resource before parking. Atomic resources
+        // pair this RMW with notify_atomic: either the retry sees the change,
+        // or the changer sees this subscription. Separate flag/counter loads
+        // would allow store buffering and a lost wake on ARM.
+        self.armed.fetch_or(1, Ordering::AcqRel);
+        drop(listeners);
+        id
+    }
+    pub fn unsubscribe(&self, id: u64) {
+        let mut listeners = self.listeners.guard();
+        listeners.remove(&id);
+        if listeners.is_empty() {
+            self.armed.fetch_and(!1, Ordering::Relaxed);
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        let listeners = self.listeners.guard();
+        assert_eq!(
+            listeners.is_empty(),
+            self.armed.load(Ordering::Relaxed) == 0
+        );
+        listeners.is_empty()
+    }
+    /// Subscribe then retry an actual mutex before parking. The AArch64 full
+    /// fence is paid only by wait registration and orders publication before
+    /// even a relaxed unsuccessful native mutex probe.
+    pub fn before_mutex_retry(&self) {
+        #[cfg(target_arch = "aarch64")]
+        core::sync::atomic::fence(Ordering::SeqCst);
+    }
+    /// Only after releasing the mutex paired with subscribe_mutex. ARM orders
+    /// that release before the acquire arm load (L -> A); the waiter fence
+    /// closes the other side of the store-buffering cycle. The compiler fence
+    /// preserves that instruction order without a hot hardware DMB. Other
+    /// architectures retain the original same-word RMW handshake.
+    pub fn notify_mutex_unlock(&self) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            core::sync::atomic::compiler_fence(Ordering::SeqCst);
+            // Rust Acquire may lower to RCpc LDAPR on Apple CPUs. This
+            // store->load handshake specifically needs RCsc LDAR (L -> A).
+            // The aligned word is the original AtomicUsize; no payload is
+            // published through this load, and the actual mutex still owns
+            // Rust synchronization. Keep this instruction explicit.
+            let armed: usize;
+            unsafe {
+                core::arch::asm!(
+                    "ldar {armed}, [{address}]",
+                    armed = out(reg) armed,
+                    address = in(reg) self.armed.as_ptr(),
+                    options(nostack, preserves_flags, readonly),
+                );
+            }
+            if armed != 0 {
+                self.notify();
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        self.notify_atomic();
+    }
+    pub fn notify_atomic(&self) {
+        // Also publishes an eventfd change when nobody is subscribed yet.
+        if self.armed.fetch_or(0, Ordering::Release) != 0 {
+            self.notify();
+        }
+    }
+    /// Publish a resource unlock while excluding its own maintenance listener.
+    /// Normal waiters and exclusive-wake selection keep their original behavior.
+    /// This is only used by an actual completion handler, not ordinary I/O.
+    pub fn notify_atomic_except(&self, excluded: &Arc<IoSignal>) {
+        if self.armed.fetch_or(0, Ordering::Release) == 0 {
+            return;
+        }
+        let signals: Vec<_> = self
+            .listeners
+            .guard()
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter(|s| !Arc::ptr_eq(s, excluded))
+            .collect();
+        notify(&signals);
+    }
+    pub fn notify_locked(&self) {
+        // Pipe retries and mutations already synchronize through the pipe lock.
+        if self.armed.load(Ordering::Relaxed) != 0 {
+            self.notify();
+        }
+    }
+    fn notify(&self) {
+        let signals: Vec<_> = self
+            .listeners
+            .guard()
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        // Never enter the scheduler holding a resource or subscription lock.
+        notify(&signals);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::RefCell;
+
+    #[derive(Default)]
+    struct Task(AtomicUsize);
+    impl IoWake for Task {
+        fn wake_io(&self, _: &Arc<IoSignal>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn exclusive_selection_coalesces_and_cancellation_removes_the_original_id() {
+        let queue = WakeQueue::<RefCell<Listeners>>::default();
+        let task = Arc::new(Task::default());
+        let target: Arc<dyn IoWake> = task.clone();
+        let signal = |pid| IoSignal::new(pid, Arc::downgrade(&target));
+        let (a, b, ordinary) = (signal(1), signal(2), signal(3));
+        let first = IoSignal::exclusive(&a, 10, || true);
+        let second = IoSignal::exclusive(&b, 10, || true);
+        let ids = [&first, &second, &ordinary].map(|s| queue.subscribe(s));
+        queue.notify_atomic();
+        assert!(a.ready() && !b.ready() && ordinary.ready());
+        queue.notify_atomic();
+        assert!(b.ready());
+        assert_eq!(task.0.load(Ordering::Relaxed), 3);
+        a.reset();
+        b.reset();
+        ordinary.reset();
+        queue.unsubscribe(ids[0]);
+        queue.notify_atomic_except(&ordinary);
+        assert!(!a.ready() && b.ready() && !ordinary.ready());
+        queue.unsubscribe(ids[1]);
+        queue.unsubscribe(ids[2]);
+        assert!(queue.is_empty());
+        queue.notify_locked();
+        assert_eq!(task.0.load(Ordering::Relaxed), 4);
+    }
+
+    #[cfg(feature = "hosted")]
+    #[test]
+    fn exclusive_predicates_can_reenter_after_the_snapshot() {
+        let queue = Arc::new(WakeQueue::<std::sync::Mutex<Listeners>>::default());
+        let task: Arc<dyn IoWake> = Arc::new(Task::default());
+        let parent = IoSignal::new(1, Arc::downgrade(&task));
+        let old = queue.subscribe(&parent);
+        let q = queue.clone();
+        let exclusive = IoSignal::exclusive(&parent, 17, move || {
+            q.unsubscribe(old);
+            true
+        });
+        let id = queue.subscribe(&exclusive);
+        queue.notify_atomic_except(&parent);
+        assert!(parent.ready());
+        drop(parent);
+        queue.notify_atomic();
+        queue.unsubscribe(id);
+        assert!(queue.is_empty());
+    }
+}

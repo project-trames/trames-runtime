@@ -7,12 +7,12 @@ use trames_shared::FileTransactionLease;
 #[derive(Clone, Copy)]
 pub(crate) struct Policy<'a> {
     pub progress: &'a WriteProgress,
-    pub end: &'a std::cell::Cell<Option<u64>>,
+    pub end: &'a core::cell::Cell<Option<u64>>,
 }
 pub(super) struct CopyTail {
     from: u64,
     count: usize,
-    offered: Arc<std::sync::atomic::AtomicUsize>,
+    offered: Arc<core::sync::atomic::AtomicUsize>,
 }
 pub(super) struct Cursor {
     lease: Option<FileTransactionLease>,
@@ -218,7 +218,7 @@ impl Cursor {
     }
 }
 impl FileWork {
-    pub(crate) fn report_write_end(mut self, end: Arc<std::sync::atomic::AtomicU64>) -> Self {
+    pub(crate) fn report_write_end(mut self, end: Arc<core::sync::atomic::AtomicU64>) -> Self {
         self.write_end = Some(end);
         self
     }
@@ -226,7 +226,7 @@ impl FileWork {
         mut self,
         from: u64,
         count: usize,
-        offered: Arc<std::sync::atomic::AtomicUsize>,
+        offered: Arc<core::sync::atomic::AtomicUsize>,
     ) -> Self {
         self.copy_tail = Some(CopyTail {
             from,
@@ -340,7 +340,7 @@ impl FileWork {
                 FileCommand::Write { bytes, .. } | FileCommand::WriteSync { bytes, .. } => bytes,
                 _ => unreachable!(),
             };
-            let end = std::cell::Cell::new(None);
+            let end = core::cell::Cell::new(None);
             let policy = Policy {
                 progress: &cursor.progress,
                 end: &end,
@@ -425,7 +425,7 @@ impl FileWork {
         self.write.take();
         let scratch = match &mut self.command {
             FileCommand::Write { bytes, .. } | FileCommand::WriteSync { bytes, .. } => {
-                Some(std::mem::take(bytes))
+                Some(core::mem::take(bytes))
             }
             _ => None,
         };
@@ -442,7 +442,7 @@ impl FileWork {
 mod tests {
     use super::*;
     use crate::storage::FileData;
-    use std::sync::atomic::AtomicBool;
+    use core::sync::atomic::AtomicBool;
     use trames_memory::PageWait;
     use trames_shared::{SharedFile, SharedFileAccess, SharedFileAccounting, SharedFileCharge};
 
@@ -456,12 +456,12 @@ mod tests {
         fn changed(&self) -> bool {
             true
         }
-        fn commit(self: Box<Self>, _: usize) -> Arc<dyn Send + std::marker::Sync> {
+        fn commit(self: Box<Self>, _: usize) -> Arc<dyn Send + core::marker::Sync> {
             Arc::new(())
         }
     }
     impl SharedFileAccounting for Account {
-        fn as_any(&self) -> &dyn std::any::Any {
+        fn as_any(&self) -> &dyn core::any::Any {
             self
         }
         fn reserve(

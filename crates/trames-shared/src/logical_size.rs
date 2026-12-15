@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Live scalar dependencies for retained inode/backing identities. Byte access
 //! never takes these binding/observer locks; only real size or source changes do.
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc, Mutex, OnceLock, Weak,
-};
+use alloc::{sync::Arc, sync::Weak};
+use core::{sync::atomic::AtomicU64, sync::atomic::Ordering};
+use std::{sync::Mutex, sync::OnceLock};
 
 #[derive(Clone)]
 pub struct LogicalSize(Arc<Value>);
@@ -21,12 +20,12 @@ struct Parent {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SizeCycle;
-impl std::fmt::Display for SizeCycle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for SizeCycle {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("cyclic size dependency")
     }
 }
-impl std::error::Error for SizeCycle {}
+impl core::error::Error for SizeCycle {}
 impl LogicalSize {
     pub fn new(value: u64) -> Self {
         Self(Arc::new(Value {

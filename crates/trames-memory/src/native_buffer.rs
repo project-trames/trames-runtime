@@ -166,9 +166,9 @@ fn native_error(error: std::io::Error) -> MemoryError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
-        Arc,
+    use alloc::sync::Arc;
+    use core::{
+        sync::atomic::AtomicBool, sync::atomic::AtomicUsize, sync::atomic::Ordering::Relaxed,
     };
 
     #[test]
@@ -180,7 +180,7 @@ mod tests {
         let native = memory.pin_native_rw(0x1ffe, 8).unwrap();
         assert_eq!(native.len(), 8);
         unsafe {
-            std::ptr::copy_nonoverlapping(b"native!!".as_ptr(), native.pointer(), 8);
+            core::ptr::copy_nonoverlapping(b"native!!".as_ptr(), native.pointer(), 8);
         }
         assert_eq!(memory.read_array::<8>(0x1ffe).unwrap(), *b"native!!");
         assert_eq!(original.read(4094, 8).unwrap(), b"native!!");
@@ -188,7 +188,7 @@ mod tests {
         let mut view = memory.parallel_view(&mut registry).unwrap();
         view.write(0x1ffe, b"view!!!!").unwrap();
         assert_eq!(
-            unsafe { std::slice::from_raw_parts(native.pointer(), 8) },
+            unsafe { core::slice::from_raw_parts(native.pointer(), 8) },
             b"view!!!!"
         );
         drop(view);
@@ -200,12 +200,12 @@ mod tests {
         memory.map(0x1000, PAGE_SIZE * 3, Permissions::RW).unwrap();
         memory.write(0x1ffe, b"new!!!!!").unwrap();
         assert_eq!(
-            unsafe { std::slice::from_raw_parts(native.pointer(), 8) },
+            unsafe { core::slice::from_raw_parts(native.pointer(), 8) },
             b"view!!!!"
         );
         original.write(4094, b"retained").unwrap();
         assert_eq!(
-            unsafe { std::slice::from_raw_parts(native.pointer(), 8) },
+            unsafe { core::slice::from_raw_parts(native.pointer(), 8) },
             b"retained"
         );
         assert_eq!(memory.read_array::<8>(0x1ffe).unwrap(), *b"new!!!!!");
@@ -239,7 +239,7 @@ mod tests {
     }
 
     #[repr(align(4096))]
-    struct Bytes(std::cell::UnsafeCell<[u8; 4096]>);
+    struct Bytes(core::cell::UnsafeCell<[u8; 4096]>);
     struct Private {
         bytes: Box<Bytes>,
         retired: AtomicBool,
@@ -278,7 +278,7 @@ mod tests {
     fn first_native_registration_retires_only_explicitly_movable_private_hardware() {
         for movable in [false, true] {
             let storage = Arc::new(Private {
-                bytes: Box::new(Bytes(std::cell::UnsafeCell::new([41; 4096]))),
+                bytes: Box::new(Bytes(core::cell::UnsafeCell::new([41; 4096]))),
                 retired: AtomicBool::new(false),
                 hosts: AtomicUsize::new(0),
                 movable,

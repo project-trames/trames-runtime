@@ -2,7 +2,8 @@
 //! Read-only mm metadata. Reports retain accounting and shared layout, never
 //! a guest byte actor, a Memory Arc, a physical page, or an execution View.
 use super::*;
-use std::sync::{Arc, OnceLock, RwLock};
+use alloc::sync::Arc;
+use std::{sync::OnceLock, sync::RwLock};
 
 /// Main ELF file ranges after applying its load bias.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -34,24 +35,24 @@ pub struct ImageRanges {
 pub struct MemoryReport(pub(super) Arc<Report>);
 pub(super) struct Report {
     identity: u64,
-    pub(super) owner: std::sync::Weak<ReportOwner>,
-    retired: std::sync::atomic::AtomicBool,
-    pub(super) process_reaped: std::sync::atomic::AtomicBool,
+    pub(super) owner: alloc::sync::Weak<ReportOwner>,
+    retired: core::sync::atomic::AtomicBool,
+    pub(super) process_reaped: core::sync::atomic::AtomicBool,
     image: RwLock<Option<ImageRanges>>,
     state: RwLock<Arc<Layout>>,
     pub(super) smaps: OnceLock<smaps::Requests>,
     pub(super) transfers: OnceLock<process_transfer::Transfers>,
     pub(super) controls: OnceLock<mm_control::Controls>,
-    pub(super) userfaults: OnceLock<std::sync::Weak<userfault::Faults>>,
+    pub(super) userfaults: OnceLock<alloc::sync::Weak<userfault::Faults>>,
     pub(super) reads: OnceLock<read_export::Reads>,
     pub(super) reclaims: OnceLock<cgroup_memory::reclaim::Requests>,
     pub(super) read_waker: RwLock<Option<read_export::ReadWaker>>,
 }
 #[derive(Default)]
-pub(super) struct ReportOwner(pub(super) OnceLock<std::sync::Weak<Report>>);
+pub(super) struct ReportOwner(pub(super) OnceLock<alloc::sync::Weak<Report>>);
 impl Drop for ReportOwner {
     fn drop(&mut self) {
-        if let Some(report) = self.0.get().and_then(std::sync::Weak::upgrade) {
+        if let Some(report) = self.0.get().and_then(alloc::sync::Weak::upgrade) {
             MemoryReport(report).retire();
         }
     }
@@ -256,8 +257,8 @@ impl Memory {
             MemoryReport(Arc::new(Report {
                 identity: self.original_identity,
                 owner: Arc::downgrade(&owner),
-                retired: std::sync::atomic::AtomicBool::new(false),
-                process_reaped: std::sync::atomic::AtomicBool::new(false),
+                retired: core::sync::atomic::AtomicBool::new(false),
+                process_reaped: core::sync::atomic::AtomicBool::new(false),
                 image: RwLock::new(self.image_ranges),
                 state: RwLock::new(layout),
                 smaps: OnceLock::new(),
@@ -310,7 +311,7 @@ impl MemoryReport {
                 state.account.clone(),
             ));
         }
-        if let Some(faults) = self.0.userfaults.get().and_then(std::sync::Weak::upgrade) {
+        if let Some(faults) = self.0.userfaults.get().and_then(alloc::sync::Weak::upgrade) {
             faults.remove(0, ADDRESS_LIMIT, true, None);
         }
         self.retire_reads();
@@ -475,14 +476,14 @@ mod tests {
         memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
         let report = memory.memory_report();
         let regions = memory.region_layout.clone();
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = Arc::new(core::sync::atomic::AtomicBool::new(false));
         let reader = {
             let done = done.clone();
             let report = report.clone();
             std::thread::spawn(move || {
                 while !done.load(Ordering::Relaxed) {
                     let maps = report.maps();
-                    let text = std::str::from_utf8(&maps).unwrap();
+                    let text = core::str::from_utf8(&maps).unwrap();
                     assert!(text.contains("00001000-00002000"));
                     assert!(matches!(report.virtual_bytes(), PAGE_SIZE | 8192));
                     assert!(matches!(report.vm_sizes().data, PAGE_SIZE | 8192));
@@ -517,7 +518,7 @@ mod tests {
             memory.memory_report();
         }
         assert_eq!(memory.regions().len(), 20_000);
-        let start = std::time::Instant::now();
+        let start = trames_shared::time::Instant::now();
         for i in 0..20_000 {
             memory.unmap((2 * i + 1) * PAGE_SIZE, PAGE_SIZE).unwrap();
             memory.memory_report();
@@ -527,7 +528,7 @@ mod tests {
         assert_eq!(report.virtual_bytes(), 0);
         assert!(memory.regions().is_empty());
         assert!(
-            elapsed < std::time::Duration::from_millis(50),
+            elapsed < core::time::Duration::from_millis(50),
             "{elapsed:?}"
         );
     }
@@ -544,7 +545,7 @@ mod tests {
         // or allocating its bytes. Each tiny edit must publish current proc maps.
         memory.materialize_descriptors(0x10000, (PAGE_SIZE * pages) as usize);
         let report = memory.memory_report();
-        let began = std::time::Instant::now();
+        let began = trames_shared::time::Instant::now();
         for _ in 0..200 {
             memory.map(0x20000000, PAGE_SIZE, Permissions::RW).unwrap();
             memory.memory_report();

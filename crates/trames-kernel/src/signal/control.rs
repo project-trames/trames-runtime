@@ -59,7 +59,7 @@ impl IoTask {
     }
     pub fn subscribe(
         &self,
-        signal: &std::sync::Arc<trames_vfs::IoSignal>,
+        signal: &alloc::sync::Arc<trames_vfs::IoSignal>,
     ) -> Vec<trames_vfs::IoSubscription> {
         vec![
             self.inbox.subscribe(signal),

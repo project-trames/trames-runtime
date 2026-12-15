@@ -89,7 +89,7 @@ impl Events {
         &mut self,
         memory: &mut impl CpuMemory,
         address: u64,
-    ) -> std::result::Result<Result<u64, Errno>, PageFault> {
+    ) -> core::result::Result<Result<u64, Errno>, PageFault> {
         if let Some(result) = self.result {
             return Ok(result);
         }

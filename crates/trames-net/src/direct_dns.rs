@@ -1,26 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! DNS-only endpoint for native networking. Ordinary traffic never enters an IP fabric.
 use crate::{dns, NetError, NetworkMode, Received, MSG_PEEK};
-use std::{
-    collections::{BTreeMap, VecDeque},
-    net::{Ipv4Addr, SocketAddr},
-    sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
-        Arc, Mutex, Weak,
-    },
-    time::{Duration, Instant},
+use alloc::{collections::BTreeMap, collections::VecDeque, sync::Arc, sync::Weak};
+use core::{
+    net::Ipv4Addr, net::SocketAddr, sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed,
+    time::Duration,
 };
+use std::sync::Mutex;
+use trames_shared::time::Instant;
 
 pub(crate) const ADDRESS: SocketAddr =
-    SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53)), 53);
+    SocketAddr::new(core::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53)), 53);
 pub(crate) const ROUTABLE_ADDRESS: SocketAddr =
-    SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(169, 254, 0, 53)), 53);
+    SocketAddr::new(core::net::IpAddr::V4(Ipv4Addr::new(169, 254, 0, 53)), 53);
 pub(crate) fn system_address(address: SocketAddr) -> bool {
     address == ADDRESS || address == ROUTABLE_ADDRESS
 }
 const LIMIT: usize = 8;
 const BUFFER: usize = 8192;
-type Result<T> = std::result::Result<T, NetError>;
+type Result<T> = core::result::Result<T, NetError>;
 struct Pending {
     endpoint: Weak<Endpoint>,
     question: Vec<u8>,
@@ -432,16 +430,21 @@ mod tests {
     #[cfg(unix)]
     fn localhost_rcode(kind: u16) -> u8 {
         use nix::libc;
-        let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
+        let mut hints: libc::addrinfo = unsafe { core::mem::zeroed() };
         hints.ai_family = if kind == 1 {
             libc::AF_INET
         } else {
             libc::AF_INET6
         };
         hints.ai_socktype = libc::SOCK_STREAM;
-        let mut result = std::ptr::null_mut();
+        let mut result = core::ptr::null_mut();
         let code = unsafe {
-            libc::getaddrinfo(c"localhost".as_ptr(), std::ptr::null(), &hints, &mut result)
+            libc::getaddrinfo(
+                c"localhost".as_ptr(),
+                core::ptr::null(),
+                &hints,
+                &mut result,
+            )
         };
         if code == 0 && !result.is_null() {
             unsafe { libc::freeaddrinfo(result) }
@@ -575,7 +578,7 @@ mod tests {
             }
             start.wait();
             let mut bytes = Vec::new();
-            let mut ids = std::collections::BTreeSet::new();
+            let mut ids = alloc::collections::BTreeSet::new();
             let deadline = Instant::now() + Duration::from_secs(5);
             while ids.len() < 64 {
                 match e.recv(7, 0) {

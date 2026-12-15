@@ -53,7 +53,7 @@ fn workers_aliases_and_fork_advance_one_original_directory_cursor() {
     assert_eq!(
         found
             .into_iter()
-            .collect::<std::collections::BTreeSet<_>>()
+            .collect::<alloc::collections::BTreeSet<_>>()
             .len(),
         66
     );
@@ -260,13 +260,13 @@ fn directory_walk_and_concurrent_creation_finish_without_nested_namespace_reads(
     drop(sent);
     for _ in 0..6 {
         if received
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(core::time::Duration::from_secs(5))
             .is_err()
         {
             // A failed regression must report failure, not deadlock its own
             // cleanup on the namespace held by the blocked test workers.
-            std::mem::forget(owner);
-            std::mem::forget(epoch);
+            core::mem::forget(owner);
+            core::mem::forget(epoch);
             panic!("directory readers/namespace creators failed to make progress");
         }
     }

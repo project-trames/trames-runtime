@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original submitter maintenance state. No request, Files or task is retained.
 use super::*;
-use std::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 type Identity = (u64, u32);
 #[derive(Default)]
@@ -45,7 +45,7 @@ impl Drop for Scope {
             let mut scopes = actor.scopes.other.lock().unwrap();
             if scopes
                 .get(&self.identity)
-                .is_some_and(|entry| std::ptr::eq(entry.weak.as_ptr(), self))
+                .is_some_and(|entry| core::ptr::eq(entry.weak.as_ptr(), self))
             {
                 scopes.remove(&self.identity);
             }

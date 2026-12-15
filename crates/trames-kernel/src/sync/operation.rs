@@ -209,7 +209,7 @@ mod tests {
     fn registration_can_reenter_and_publish_a_newer_target() {
         #[derive(Default)]
         struct Probe {
-            owner: std::sync::OnceLock<std::sync::Weak<HostedOperation<Job>>>,
+            owner: std::sync::OnceLock<alloc::sync::Weak<HostedOperation<Job>>>,
             next: Arc<Signal>,
             rebound: AtomicBool,
         }

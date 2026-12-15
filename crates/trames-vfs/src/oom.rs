@@ -39,13 +39,13 @@ impl OomTask {
 }
 
 impl Vfs {
-    pub(super) fn oom_for_path(&self, at: &ResolvedPath) -> Option<std::sync::Weak<OomTask>> {
+    pub(super) fn oom_for_path(&self, at: &ResolvedPath) -> Option<alloc::sync::Weak<OomTask>> {
         if !self.uses_pseudo(at) || !self.pseudo.borrow().enabled {
             return None;
         }
         let rest = at.key.strip_prefix(b"/proc/")?;
         let parts: Vec<_> = rest.split(|b| *b == b'/').collect();
-        let number = |s: &[u8]| std::str::from_utf8(s).ok()?.parse::<u32>().ok();
+        let number = |s: &[u8]| core::str::from_utf8(s).ok()?.parse::<u32>().ok();
         let pid = number(parts[0])?;
         let pseudo = self.pseudo.borrow();
         let runtime = self.proc_runtime(at, &pseudo.runtime);

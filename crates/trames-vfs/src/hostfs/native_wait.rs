@@ -24,16 +24,16 @@ impl Unlock {
             flags: libc::EV_ADD | libc::EV_CLEAR,
             fflags: libc::NOTE_FUNLOCK,
             data: 0,
-            udata: std::ptr::null_mut(),
+            udata: core::ptr::null_mut(),
         };
         status(unsafe {
             libc::kevent(
                 queue.as_raw_fd(),
                 &event,
                 1,
-                std::ptr::null_mut(),
+                core::ptr::null_mut(),
                 0,
-                std::ptr::null(),
+                core::ptr::null(),
             )
         })?;
         Ok(Self { queue, _file: file })
@@ -57,11 +57,11 @@ impl Unlock {
                 tv_sec: 0,
                 tv_nsec: 0,
             };
-            let mut event = std::mem::MaybeUninit::<libc::kevent>::uninit();
+            let mut event = core::mem::MaybeUninit::<libc::kevent>::uninit();
             unsafe {
                 libc::kevent(
                     self.queue.as_raw_fd(),
-                    std::ptr::null(),
+                    core::ptr::null(),
                     0,
                     event.as_mut_ptr(),
                     1,

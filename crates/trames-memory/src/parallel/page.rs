@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Audited bytes: region locks, or proven exclusive/immutable epoch ownership.
 use crate::PAGE_SIZE;
-use std::{
-    cell::UnsafeCell,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-    sync::OnceLock,
+use core::{
+    cell::UnsafeCell, sync::atomic::AtomicBool, sync::atomic::AtomicU32, sync::atomic::AtomicU64,
+    sync::atomic::Ordering,
 };
+use std::sync::OnceLock;
 
 mod staged;
 mod stripes;
@@ -48,12 +48,12 @@ impl HeapPage {
 struct ZeroPage {
     storage: OnceLock<ZeroBytes>,
     #[cfg(feature = "native-code")]
-    slot: Option<std::sync::Arc<crate::mmu::Slot>>,
+    slot: Option<alloc::sync::Arc<crate::mmu::Slot>>,
 }
 enum ZeroBytes {
     Heap(HeapPage),
     #[cfg(feature = "native-code")]
-    Mapped(std::sync::Arc<crate::mmu::Slot>),
+    Mapped(alloc::sync::Arc<crate::mmu::Slot>),
 }
 impl ZeroBytes {
     fn pointer(&self) -> *const UnsafeCell<u8> {
@@ -65,24 +65,24 @@ impl ZeroBytes {
     }
 }
 enum Bytes {
-    Hardware(std::sync::Arc<dyn crate::HardwareStorage>),
-    ReadOnlyHardware(std::sync::Arc<dyn crate::HardwareStorage>),
+    Hardware(alloc::sync::Arc<dyn crate::HardwareStorage>),
+    ReadOnlyHardware(alloc::sync::Arc<dyn crate::HardwareStorage>),
     Heap(HeapPage),
     Zero(ZeroPage),
     External {
         pointer: usize,
-        _owner: std::sync::Arc<dyn Send + Sync>,
+        _owner: alloc::sync::Arc<dyn Send + Sync>,
         mapping: Option<(usize, usize)>,
     },
     ReadOnlyExternal {
         pointer: usize,
-        _owner: std::sync::Arc<dyn Send + Sync>,
+        _owner: alloc::sync::Arc<dyn Send + Sync>,
         mapping: Option<(usize, usize)>,
     },
     Mapped {
-        owner: std::sync::Arc<crate::mmu::host::Mapping>,
+        owner: alloc::sync::Arc<crate::mmu::host::Mapping>,
         offset: usize,
-        _lease: Option<std::sync::Arc<crate::mmu::Slot>>,
+        _lease: Option<alloc::sync::Arc<crate::mmu::Slot>>,
     },
 }
 impl Bytes {
@@ -98,7 +98,7 @@ impl Bytes {
                         return ZeroBytes::Mapped(slot.clone());
                     }
                     unmaterialized.store(false, Ordering::Relaxed);
-                    ZeroBytes::Heap(HeapPage::new(Box::new(std::array::from_fn(|_| {
+                    ZeroBytes::Heap(HeapPage::new(Box::new(core::array::from_fn(|_| {
                         UnsafeCell::new(0)
                     }))))
                 })
@@ -146,10 +146,10 @@ pub struct MutablePage {
     stripes: UnsafeCell<Option<Box<stripes::Stripes>>>,
     // Created only by the first ordinary reader of this physical allocation.
     // Cold registration/export take the original regions before this mutex.
-    readers: parking_lot::Mutex<Option<std::sync::Arc<ReadDescriptor>>>,
-    resource: OnceLock<std::sync::Arc<crate::SharedMapping>>,
-    external_revision: Option<std::sync::Arc<AtomicU64>>,
-    pub(super) hardware_writers: OnceLock<std::sync::Arc<crate::hardware_writes::PageWriters>>,
+    readers: parking_lot::Mutex<Option<alloc::sync::Arc<ReadDescriptor>>>,
+    resource: OnceLock<alloc::sync::Arc<crate::SharedMapping>>,
+    external_revision: Option<alloc::sync::Arc<AtomicU64>>,
+    pub(super) hardware_writers: OnceLock<alloc::sync::Arc<crate::hardware_writes::PageWriters>>,
     bytes: UnsafeCell<Bytes>,
     reservations: OnceLock<Box<ReservationRows>>,
     reservation_base: AtomicU64,
@@ -157,7 +157,7 @@ pub struct MutablePage {
     pub(crate) version: AtomicU64,
     // Cached file bytes retain their original physical charge owner.
     pub(crate) cgroup:
-        parking_lot::Mutex<Option<Option<std::sync::Arc<crate::cgroup_memory::PhysicalCharge>>>>,
+        parking_lot::Mutex<Option<Option<alloc::sync::Arc<crate::cgroup_memory::PhysicalCharge>>>>,
     held: AtomicU64,
     #[cfg(test)]
     acquisitions: AtomicU64,
@@ -256,13 +256,13 @@ macro_rules! page_publication_word {
 /// links a successor and transfers the old allocation into the old node before
 /// releasing its region lock. No reader counter/RMW is needed on an operand.
 pub(crate) struct ReadDescriptor {
-    pointer: Option<std::ptr::NonNull<u8>>,
-    redirected: std::sync::atomic::AtomicPtr<ReadDescriptor>,
-    next: OnceLock<std::sync::Arc<ReadDescriptor>>,
+    pointer: Option<core::ptr::NonNull<u8>>,
+    redirected: core::sync::atomic::AtomicPtr<ReadDescriptor>,
+    next: OnceLock<alloc::sync::Arc<ReadDescriptor>>,
     retired: OnceLock<Box<Bytes>>,
 }
-impl std::fmt::Debug for ReadDescriptor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for ReadDescriptor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ReadDescriptor")
             .field("pointer", &self.pointer)
             .finish_non_exhaustive()
@@ -330,7 +330,7 @@ impl MutablePage {
     }
     /// Retain a previously exported owner without touching guest bytes, paging
     /// in a source or revoking hardware access. Cold translation reuse only.
-    pub(crate) fn retained_hardware(&self) -> Option<std::sync::Arc<dyn crate::HardwareStorage>> {
+    pub(crate) fn retained_hardware(&self) -> Option<alloc::sync::Arc<dyn crate::HardwareStorage>> {
         let _regions = self.lock_regions(u64::MAX);
         match self.storage() {
             Bytes::Hardware(storage) | Bytes::ReadOnlyHardware(storage) if storage.is_live() => {
@@ -350,9 +350,11 @@ impl MutablePage {
         &self,
         allocate: impl FnOnce(
             Option<&[u8]>,
-        )
-            -> Result<std::sync::Arc<dyn crate::HardwareStorage>, crate::MemoryError>,
-    ) -> Result<std::sync::Arc<dyn crate::HardwareStorage>, crate::MemoryError> {
+        ) -> Result<
+            alloc::sync::Arc<dyn crate::HardwareStorage>,
+            crate::MemoryError,
+        >,
+    ) -> Result<alloc::sync::Arc<dyn crate::HardwareStorage>, crate::MemoryError> {
         // SAFETY: inherited cold export contract; opaque external mappings stay refused.
         unsafe {
             self.export_hardware_with_mapping(allocate, |_| Err(crate::MemoryError::BackingIo(95)))
@@ -368,13 +370,15 @@ impl MutablePage {
         &self,
         allocate: impl FnOnce(
             Option<&[u8]>,
-        )
-            -> Result<std::sync::Arc<dyn crate::HardwareStorage>, crate::MemoryError>,
+        ) -> Result<
+            alloc::sync::Arc<dyn crate::HardwareStorage>,
+            crate::MemoryError,
+        >,
         import: impl FnOnce(
             crate::SharedMapping,
         )
-            -> Result<std::sync::Arc<dyn crate::HardwareStorage>, crate::MemoryError>,
-    ) -> Result<std::sync::Arc<dyn crate::HardwareStorage>, crate::MemoryError> {
+            -> Result<alloc::sync::Arc<dyn crate::HardwareStorage>, crate::MemoryError>,
+    ) -> Result<alloc::sync::Arc<dyn crate::HardwareStorage>, crate::MemoryError> {
         // Holding the region mask stabilizes the storage enum/owner. Keeping
         // an existing handle does not read guest bytes or create a byte reference.
         let regions = self.lock_regions(u64::MAX);
@@ -486,22 +490,24 @@ impl MutablePage {
     /// descriptors retain their former owner and redirect future observations.
     unsafe fn replace_storage(&self, next: Bytes) {
         let mut readers = self.readers.lock();
-        let previous = unsafe { std::mem::replace(&mut *self.bytes.get(), next) };
+        let previous = unsafe { core::mem::replace(&mut *self.bytes.get(), next) };
         if let Some(old) = readers
             .as_ref()
             .filter(|old| old.pointer.is_some())
             .cloned()
         {
-            let next = std::sync::Arc::new(ReadDescriptor {
+            let next = alloc::sync::Arc::new(ReadDescriptor {
                 pointer: None,
-                redirected: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+                redirected: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 next: OnceLock::new(),
                 retired: OnceLock::new(),
             });
             assert!(old.retired.set(Box::new(previous)).is_ok());
             assert!(old.next.set(next.clone()).is_ok());
-            old.redirected
-                .store(std::sync::Arc::as_ptr(&next).cast_mut(), Ordering::Release);
+            old.redirected.store(
+                alloc::sync::Arc::as_ptr(&next).cast_mut(),
+                Ordering::Release,
+            );
             *readers = Some(next);
         }
     }
@@ -528,7 +534,7 @@ impl MutablePage {
     /// Existing pins keep this SharedPage identity; future hardware exports use
     /// the new canonical bytes. External or already exported GPU bytes never move.
     pub(crate) unsafe fn promote_file_mapping(
-        self: &std::sync::Arc<Self>,
+        self: &alloc::sync::Arc<Self>,
         mapping: crate::SharedMapping,
     ) -> Result<crate::SharedMapping, crate::MemoryError> {
         let regions = self.lock_regions(u64::MAX);
@@ -547,7 +553,7 @@ impl MutablePage {
             .is_some_and(|n| n <= mapping.allocation_len()));
         let mut guard = regions.into_bytes();
         guard.with_read(0, PAGE, |bytes| unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapping.pointer(), PAGE);
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), mapping.pointer(), PAGE);
         });
         if let Bytes::Hardware(storage) = self.storage() {
             // SAFETY: full original host gate and stopped original execution.
@@ -557,10 +563,10 @@ impl MutablePage {
             storage.end_host_access();
             guard.page = guard.page.map_addr(|at| at & !3);
         }
-        let resource = std::sync::Arc::new(mapping);
+        let resource = alloc::sync::Arc::new(mapping);
         resource.pages.lock().unwrap().insert(
             resource.allocation_offset(),
-            std::sync::Arc::downgrade(self),
+            alloc::sync::Arc::downgrade(self),
         );
         assert!(self.resource.set(resource.clone()).is_ok());
         self.unmaterialized.store(false, Ordering::Relaxed);
@@ -586,7 +592,7 @@ impl MutablePage {
         assert!(!pointer.is_null());
         Self::with_storage(Bytes::External {
             pointer: pointer as usize,
-            _owner: std::sync::Arc::new(owner),
+            _owner: alloc::sync::Arc::new(owner),
             mapping: None,
         })
     }
@@ -606,7 +612,7 @@ impl MutablePage {
         assert!(offset.checked_add(PAGE).is_some_and(|end| end <= length));
         Self::with_storage(Bytes::External {
             pointer: base as usize + offset,
-            _owner: std::sync::Arc::new(owner),
+            _owner: alloc::sync::Arc::new(owner),
             mapping: Some((base as usize, length)),
         })
     }
@@ -616,7 +622,7 @@ impl MutablePage {
     /// foreign GPU actors retain their original raw-access synchronization.
     pub unsafe fn from_resource_mapping(mapping: crate::SharedMapping) -> Self {
         let revision = mapping.external_revision.clone();
-        let resource = std::sync::Arc::new(mapping);
+        let resource = alloc::sync::Arc::new(mapping);
         assert!(resource
             .allocation_offset()
             .checked_add(PAGE)
@@ -646,7 +652,7 @@ impl MutablePage {
         let bytes = unsafe { Box::from_raw(Box::into_raw(bytes).cast::<[UnsafeCell<u8>; PAGE]>()) };
         Self::with_storage(Bytes::Heap(HeapPage::new(bytes)))
     }
-    pub(crate) fn from_hardware(storage: std::sync::Arc<dyn crate::HardwareStorage>) -> Self {
+    pub(crate) fn from_hardware(storage: alloc::sync::Arc<dyn crate::HardwareStorage>) -> Self {
         let readonly = storage
             .shared_mapping()
             .is_some_and(|mapping| !mapping.writable());
@@ -658,7 +664,7 @@ impl MutablePage {
     }
     pub(crate) fn from_owned(
         bytes: crate::mmu::PageBytes,
-        slot: Option<std::sync::Arc<crate::mmu::Slot>>,
+        slot: Option<alloc::sync::Arc<crate::mmu::Slot>>,
     ) -> Self {
         match bytes {
             crate::mmu::PageBytes::Zero => Self::new_zero(slot),
@@ -678,7 +684,7 @@ impl MutablePage {
     /// Register after canonical permission/residency checks. Only ordinary raw
     /// observers use this capability; ordered and reference-borrowing operations
     /// retain their original guards. Registration never reads guest payload.
-    pub(crate) fn read_descriptor(&self) -> Option<std::sync::Arc<ReadDescriptor>> {
+    pub(crate) fn read_descriptor(&self) -> Option<alloc::sync::Arc<ReadDescriptor>> {
         if !cfg!(target_arch = "aarch64") {
             return None;
         }
@@ -692,9 +698,9 @@ impl MutablePage {
         if let Some(current) = readers.as_ref() {
             return Some(current.clone());
         }
-        let reader = std::sync::Arc::new(ReadDescriptor {
-            pointer: std::ptr::NonNull::new(pointer.cast_mut()),
-            redirected: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+        let reader = alloc::sync::Arc::new(ReadDescriptor {
+            pointer: core::ptr::NonNull::new(pointer.cast_mut()),
+            redirected: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             next: OnceLock::new(),
             retired: OnceLock::new(),
         });
@@ -728,7 +734,7 @@ impl MutablePage {
         // SAFETY: complete bounded allocation, caller-owned unpublished bytes;
         // this callback is the entire lifetime of the exclusive byte borrow.
         f(unsafe {
-            std::slice::from_raw_parts(self.storage().as_ptr().cast::<u8>().add(offset), len)
+            core::slice::from_raw_parts(self.storage().as_ptr().cast::<u8>().add(offset), len)
         })
     }
     /// Write under the unpublished ownership contract above. The provider must
@@ -747,7 +753,7 @@ impl MutablePage {
         // SAFETY: no external actor/monitor exists. UnsafeCell permits this
         // bounded mutation, and no slice survives the synchronous callback.
         f(unsafe {
-            std::slice::from_raw_parts_mut(
+            core::slice::from_raw_parts_mut(
                 self.storage().write_ptr(&self.unmaterialized).add(offset),
                 len,
             )
@@ -922,7 +928,7 @@ impl MutablePage {
     pub(crate) fn has_external_revision(&self) -> bool {
         self.external_revision.is_some()
     }
-    pub(crate) fn external_write_epoch(&self) -> Option<std::sync::Arc<AtomicU64>> {
+    pub(crate) fn external_write_epoch(&self) -> Option<alloc::sync::Arc<AtomicU64>> {
         self.external_revision.clone()
     }
     pub(crate) fn snapshot(&self) -> [u8; PAGE] {
@@ -975,12 +981,12 @@ impl MutablePage {
         let ownership = Guard {
             page: regions.page,
             mask: regions.mask,
-            _owner: std::marker::PhantomData,
+            _owner: core::marker::PhantomData,
         };
         // Unsupported raw-copy architectures retain the original exclusion.
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         let ownership = Guard::from_regions(&regions);
-        std::mem::forget(regions);
+        core::mem::forget(regions);
         RawGuard { ownership }
     }
     /// A shared logical zero page stays unallocated until its first write.
@@ -1027,7 +1033,7 @@ impl MutablePage {
             monitored_regions: AtomicU64::new(0),
         }
     }
-    pub(super) fn new_mapped(bytes: [u8; PAGE], slot: std::sync::Arc<crate::mmu::Slot>) -> Self {
+    pub(super) fn new_mapped(bytes: [u8; PAGE], slot: alloc::sync::Arc<crate::mmu::Slot>) -> Self {
         slot.initialize(&bytes);
         Self::with_storage(Bytes::Mapped {
             owner: slot.owner.clone(),
@@ -1035,7 +1041,7 @@ impl MutablePage {
             _lease: Some(slot),
         })
     }
-    pub(super) fn new_zero(slot: Option<std::sync::Arc<crate::mmu::Slot>>) -> Self {
+    pub(super) fn new_zero(slot: Option<alloc::sync::Arc<crate::mmu::Slot>>) -> Self {
         #[cfg(feature = "native-code")]
         {
             // Reserve geometry without faulting in unpaid zeros. The same
@@ -1057,7 +1063,7 @@ impl MutablePage {
             Self::zero()
         }
     }
-    pub(crate) fn physical(&self) -> Option<(&std::sync::Arc<crate::mmu::host::Mapping>, usize)> {
+    pub(crate) fn physical(&self) -> Option<(&alloc::sync::Arc<crate::mmu::host::Mapping>, usize)> {
         match self.storage() {
             Bytes::Mapped { owner, offset, .. } => Some((owner, *offset)),
             #[cfg(feature = "native-code")]
@@ -1191,7 +1197,7 @@ impl MutablePage {
             // Native borrows are bounded. Avoid an unbounded tight spin when a
             // peer is descheduled while holding an overlapping region.
             if attempts < 16 {
-                std::hint::spin_loop();
+                core::hint::spin_loop();
                 attempts += 1;
             } else {
                 std::thread::yield_now();
@@ -1208,15 +1214,15 @@ struct Regions<'a> {
     // Bit 2 records the immutable selected backend; no tagged dereference.
     page: *const MutablePage,
     mask: u64,
-    _owner: std::marker::PhantomData<&'a MutablePage>,
+    _owner: core::marker::PhantomData<&'a MutablePage>,
 }
 impl<'a> Regions<'a> {
     #[inline(always)]
     fn new(page: &'a MutablePage, mask: u64, striped: bool) -> Self {
         Self {
-            page: std::ptr::from_ref(page).map_addr(|at| at | if striped { 4 } else { 0 }),
+            page: core::ptr::from_ref(page).map_addr(|at| at | if striped { 4 } else { 0 }),
             mask,
-            _owner: std::marker::PhantomData,
+            _owner: core::marker::PhantomData,
         }
     }
     #[inline(always)]
@@ -1228,7 +1234,7 @@ impl<'a> Regions<'a> {
     #[inline(always)]
     fn into_bytes(self) -> Guard<'a> {
         let guard = Guard::from_regions(&self);
-        std::mem::forget(self);
+        core::mem::forget(self);
         guard
     }
 }
@@ -1347,7 +1353,7 @@ impl RawGuard<'_> {
             held: &page.held,
             stripes: page
                 .stripes()
-                .map_or(std::ptr::null(), stripes::Stripes::pointer),
+                .map_or(core::ptr::null(), stripes::Stripes::pointer),
             unmonitored: &page.unmonitored,
             version: &page.version,
             writer: page.writer(),
@@ -1385,7 +1391,7 @@ impl RawGuard<'_> {
 // Mode and backend occupy three unused aligned pointer bits, keeping this hot return
 // value at two words on supported 64-bit hosts. map_addr preserves provenance;
 // no tagged pointer is dereferenced or exposed outside this scoped guard.
-const _: () = assert!(std::mem::align_of::<MutablePage>() >= 8);
+const _: () = assert!(core::mem::align_of::<MutablePage>() >= 8);
 pub(super) enum SoftwarePointer {
     Ready(*const u8),
     PendingZero,
@@ -1394,7 +1400,7 @@ pub(super) enum SoftwarePointer {
 pub(crate) struct Guard<'a> {
     page: *const MutablePage,
     mask: u64,
-    _owner: std::marker::PhantomData<&'a MutablePage>,
+    _owner: core::marker::PhantomData<&'a MutablePage>,
 }
 impl<'a> Guard<'a> {
     #[inline(always)]
@@ -1409,7 +1415,7 @@ impl<'a> Guard<'a> {
         Self {
             page: pointer,
             mask: regions.mask,
-            _owner: std::marker::PhantomData,
+            _owner: core::marker::PhantomData,
         }
     }
     fn new(page: &'a MutablePage, mask: u64, mut mode: usize) -> Self {
@@ -1420,9 +1426,9 @@ impl<'a> Guard<'a> {
             }
         }
         Self {
-            page: std::ptr::from_ref(page).map_addr(|at| at | mode),
+            page: core::ptr::from_ref(page).map_addr(|at| at | mode),
             mask,
-            _owner: std::marker::PhantomData,
+            _owner: core::marker::PhantomData,
         }
     }
     #[inline]
@@ -1486,7 +1492,7 @@ impl<'a> Guard<'a> {
                 pointer,
                 ..
             } => Some((
-                std::ptr::with_exposed_provenance_mut(*base),
+                core::ptr::with_exposed_provenance_mut(*base),
                 *len,
                 pointer - base + offset,
             )),
@@ -1559,7 +1565,10 @@ impl<'a> Guard<'a> {
         // SAFETY: UnsafeCell is transparent over u8; bounds and ownership of
         // every touched region were checked. The reference ends before unlock.
         unsafe {
-            std::slice::from_raw_parts(self.page().storage().as_ptr().cast::<u8>().add(offset), len)
+            core::slice::from_raw_parts(
+                self.page().storage().as_ptr().cast::<u8>().add(offset),
+                len,
+            )
         }
     }
     pub(in crate::parallel) fn write_pointer(&mut self, offset: usize, len: usize) -> *mut u8 {
@@ -1580,7 +1589,7 @@ impl<'a> Guard<'a> {
         // SAFETY: the live exclusive region mask excludes every overlapping
         // reader/writer. &mut self also excludes another slice from this guard.
         unsafe {
-            std::slice::from_raw_parts_mut(
+            core::slice::from_raw_parts_mut(
                 self.page()
                     .storage()
                     .write_ptr(&self.page().unmaterialized)
@@ -1600,7 +1609,7 @@ impl<'a> Guard<'a> {
             if self.page().raw_compatible() {
                 crate::raw::move_bytes(ptr.add(source), ptr.add(destination), len);
             } else {
-                std::ptr::copy(ptr.add(source), ptr.add(destination), len);
+                core::ptr::copy(ptr.add(source), ptr.add(destination), len);
             }
         }
     }
@@ -1629,8 +1638,8 @@ impl<'a> Guard<'a> {
                 Ordering::Relaxed,
             );
             Box::new(ReservationRows {
-                values: std::array::from_fn(|_| UnsafeCell::new([0; 4])),
-                overrides: std::array::from_fn(|_| UnsafeCell::new(0)),
+                values: core::array::from_fn(|_| UnsafeCell::new([0; 4])),
+                overrides: core::array::from_fn(|_| UnsafeCell::new(0)),
             })
         });
         let region = slot / 4;
@@ -1770,7 +1779,7 @@ mod tests {
     #[test]
     #[cfg(target_arch = "aarch64")]
     fn raw_zero_eligibility_waits_for_actual_storage_publication() {
-        let page = std::sync::Arc::new(MutablePage::zero());
+        let page = alloc::sync::Arc::new(MutablePage::zero());
         assert!(unsafe { page.prepare_raw() });
         std::thread::scope(|scope| {
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -1784,7 +1793,7 @@ mod tests {
                     initializing.unmaterialized.store(false, Ordering::Relaxed);
                     ready_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
-                    ZeroBytes::Heap(HeapPage::new(Box::new(std::array::from_fn(|_| {
+                    ZeroBytes::Heap(HeapPage::new(Box::new(core::array::from_fn(|_| {
                         UnsafeCell::new(9)
                     }))))
                 });
@@ -1806,7 +1815,7 @@ mod tests {
     #[test]
     #[cfg(target_arch = "aarch64")]
     fn pinned_observers_of_guarded_slice_writers_are_bounded_to_guest_bytes() {
-        let page = std::sync::Arc::new(MutablePage::new([0x11; PAGE]));
+        let page = alloc::sync::Arc::new(MutablePage::new([0x11; PAGE]));
         let reader = page.read_descriptor().unwrap();
         let barrier = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
@@ -1837,7 +1846,7 @@ mod tests {
         // original SharedPage guards. The protocol orders payload ownership;
         // neither thread constructs a reference into concurrent native bytes.
         unsafe impl Sync for Storage {}
-        let storage = std::sync::Arc::new(Storage(UnsafeCell::new([0; PAGE])));
+        let storage = alloc::sync::Arc::new(Storage(UnsafeCell::new([0; PAGE])));
         let pointer = storage.0.get().cast::<u8>();
         let address = pointer as usize;
         // SAFETY: the initialized aligned page stays owned by this Arc. No
@@ -1882,7 +1891,7 @@ mod tests {
         let pointer = unsafe { page.with_unpublished_read(7, 4, |b| b.as_ptr() as usize) };
         assert_eq!(page.acquisitions(), 0);
         assert_eq!(page.revision(), 0);
-        let page = std::sync::Arc::new(page);
+        let page = alloc::sync::Arc::new(page);
         let worker = page.clone();
         std::thread::spawn(move || {
             worker.with_write(7, 4, |b| b.copy_from_slice(b"live"));
@@ -1907,7 +1916,7 @@ mod tests {
         assert_eq!(read.read(0, 8), read.read(32, 8));
         assert!(!read.is_exclusive());
         assert!(read.is_readonly());
-        assert_eq!(std::mem::size_of_val(&read), 16);
+        assert_eq!(core::mem::size_of_val(&read), 16);
         drop(read);
         assert_eq!(page.held.load(Ordering::Relaxed), before);
         drop(held);
@@ -1948,10 +1957,9 @@ mod tests {
         }
         assert_ne!(page.lock(0, 16).reservation(0), token);
     }
-    use std::{
-        sync::{mpsc, Arc},
-        time::Duration,
-    };
+    use alloc::sync::Arc;
+    use core::time::Duration;
+    use std::sync::mpsc;
 
     #[test]
     fn disjoint_regions_progress_while_a_peer_borrows_the_same_page() {
@@ -2003,7 +2011,7 @@ mod tests {
         drop(guard);
         done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         peer.join().unwrap();
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             let mut guard = page.lock(128, 1);
             guard.write(128, 1)[0] = 55;
             panic!("internal operation unwinds");
@@ -2019,11 +2027,11 @@ mod scalar_layout_tests {
     use super::*;
     #[test]
     fn readonly_scalar_gates_stay_away_from_the_contended_lock_word() {
-        let held = std::mem::offset_of!(MutablePage, held);
-        let monitors = std::mem::offset_of!(MutablePage, monitored_regions);
-        let gate = std::mem::offset_of!(MutablePage, unmonitored);
-        let storage_end = std::mem::offset_of!(MutablePage, bytes) + std::mem::size_of::<Bytes>();
-        let stripes = std::mem::offset_of!(MutablePage, stripes);
+        let held = core::mem::offset_of!(MutablePage, held);
+        let monitors = core::mem::offset_of!(MutablePage, monitored_regions);
+        let gate = core::mem::offset_of!(MutablePage, unmonitored);
+        let storage_end = core::mem::offset_of!(MutablePage, bytes) + core::mem::size_of::<Bytes>();
+        let stripes = core::mem::offset_of!(MutablePage, stripes);
         assert!(
             held - stripes >= 128,
             "backend lookup must not read the contended held line"
@@ -2033,7 +2041,7 @@ mod scalar_layout_tests {
         assert!(held - storage_end >= 63);
         println!(
             "page_read_layout held={held} monitors={monitors} gate={gate} storage_end={storage_end} test_header={}",
-            std::mem::size_of::<MutablePage>()
+            core::mem::size_of::<MutablePage>()
         );
     }
 }

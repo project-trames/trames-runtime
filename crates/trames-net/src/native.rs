@@ -19,11 +19,12 @@ pub use control::DirectControl;
 pub(crate) use control::SavedOptions;
 mod endpoint;
 use crate::socket_quota::{Quota, Reservation};
+use alloc::sync::Arc;
 use direct::Links;
 pub use direct::{DirectTcp, TcpPoll};
 use endpoint::Endpoint;
 pub use endpoint::TcpLease;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 #[cfg(unix)]
 #[path = "native_events.rs"]
 mod edge;
@@ -48,17 +49,15 @@ mod icmp;
 mod icmp;
 #[path = "native_icmp_common.rs"]
 mod icmp_common;
+use core::{net::IpAddr, net::Ipv4Addr, net::Ipv6Addr, net::SocketAddr, time::Duration};
 #[cfg(unix)]
 use nix::{
     errno::Errno as HostErrno,
     poll::{poll, PollFd, PollFlags, PollTimeout},
 };
 use socket2::{Domain, Protocol, SockAddr, SockRef, Socket as RawNativeSocket, TcpKeepalive, Type};
-use std::{
-    io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, UdpSocket},
-    time::{Duration, Instant},
-};
+use std::{io, net::Shutdown, net::TcpStream, net::UdpSocket};
+use trames_shared::time::Instant;
 
 pub const MAX_SOCKETS: usize = 64;
 pub use trames_kernel_net::{
@@ -105,7 +104,7 @@ pub(crate) fn ready_many(sockets: &[(&Arc<Socket>, u16)]) -> Vec<u16> {
 }
 
 pub use trames_kernel_net::{decode_address, encode_address, NetError};
-type Result<T> = std::result::Result<T, NetError>;
+type Result<T> = core::result::Result<T, NetError>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NetworkMode {
@@ -482,7 +481,7 @@ pub struct Socket {
     network: Network,
     family: u32,
     kind: u32,
-    dns: SharedState<std::collections::BTreeMap<SocketAddr, Arc<direct_dns::Endpoint>>>,
+    dns: SharedState<alloc::collections::BTreeMap<SocketAddr, Arc<direct_dns::Endpoint>>>,
     dns_revision: Cell<u64>,
     dns_target: Cell<SocketAddr>,
     dns_peer: Cell<bool>,
@@ -494,7 +493,7 @@ pub struct Socket {
     policy: Option<Policy>,
     pub(super) mark: Cell<u32>,
     policy_forward: SharedState<
-        std::collections::BTreeMap<
+        alloc::collections::BTreeMap<
             (SocketAddr, SocketAddr),
             (crate::netdev::NativeForward, Instant),
         >,
@@ -663,7 +662,7 @@ impl Socket {
             return Err(NetError(97));
         }
         let mut endpoints = self.dns.borrow_mut();
-        if let std::collections::btree_map::Entry::Vacant(entry) = endpoints.entry(address) {
+        if let alloc::collections::btree_map::Entry::Vacant(entry) = endpoints.entry(address) {
             if self.local_addr()?.port() == 0 {
                 self.native
                     .control()?
@@ -741,7 +740,7 @@ impl Socket {
             // SO_NREAD returns the first datagram length. Linux FIONREAD does too.
             #[cfg(target_vendor = "apple")]
             let result = {
-                let mut len = std::mem::size_of_val(&bytes) as libc::socklen_t;
+                let mut len = core::mem::size_of_val(&bytes) as libc::socklen_t;
                 unsafe {
                     libc::getsockopt(
                         fd,
@@ -957,7 +956,7 @@ impl Socket {
             self.native
                 .state
                 .blocking_failed
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+                .store(true, core::sync::atomic::Ordering::Relaxed);
         }
         result
     }
@@ -1163,7 +1162,7 @@ impl Socket {
                 .native
                 .udp_ecn
                 .each_ref()
-                .map(|ecn| ecn.load(std::sync::atomic::Ordering::Relaxed));
+                .map(|ecn| ecn.load(core::sync::atomic::Ordering::Relaxed));
             if values != [0; 2] {
                 let peer = address
                     .or_else(|| self.peer_addr().ok())
@@ -1331,7 +1330,7 @@ impl Socket {
                     .native
                     .state
                     .blocking_failed
-                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .load(core::sync::atomic::Ordering::Relaxed)
                 {
                     return Err(NetError(107));
                 }
@@ -1490,7 +1489,7 @@ impl Socket {
             return Err(NetError(92));
         }
         let words = self.echo.borrow().filter;
-        Ok(std::array::from_fn(|i| words[i / 4].to_le_bytes()[i % 4]))
+        Ok(core::array::from_fn(|i| words[i / 4].to_le_bytes()[i % 4]))
     }
     pub fn set_option_bytes(&self, level: u32, name: u32, value: &[u8]) -> Result<()> {
         if (level, name) == (1, 13) {
@@ -1504,7 +1503,7 @@ impl Socket {
             let length = value.len().min(32);
             let mut bytes = self.icmp6_filter()?;
             bytes[..length].copy_from_slice(&value[..length]);
-            self.echo.borrow_mut().filter = std::array::from_fn(|i| {
+            self.echo.borrow_mut().filter = core::array::from_fn(|i| {
                 u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
             });
             return Ok(());
@@ -1602,8 +1601,8 @@ impl Socket {
             }
             #[cfg(target_vendor = "apple")]
             {
-                let mut info: libc::tcp_connection_info = unsafe { std::mem::zeroed() };
-                let mut length = std::mem::size_of_val(&info) as libc::socklen_t;
+                let mut info: libc::tcp_connection_info = unsafe { core::mem::zeroed() };
+                let mut length = core::mem::size_of_val(&info) as libc::socklen_t;
                 // SAFETY: the host writes only into this initialized local struct.
                 if unsafe {
                     libc::getsockopt(
@@ -1889,7 +1888,7 @@ mod tests {
     fn sockaddr_roundtrip_network_port_and_flow_host_scope() {
         for address in [
             "127.0.0.1:32123".parse().unwrap(),
-            SocketAddr::V6(std::net::SocketAddrV6::new(
+            SocketAddr::V6(core::net::SocketAddrV6::new(
                 Ipv6Addr::LOCALHOST,
                 443,
                 0x12345678,

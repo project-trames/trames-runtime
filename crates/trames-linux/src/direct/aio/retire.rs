@@ -64,7 +64,7 @@ impl Context {
                     .get()
                     .is_none_or(|close| close.finished())
             {
-                std::mem::take(&mut state.closing)
+                core::mem::take(&mut state.closing)
             } else {
                 Vec::new()
             }
@@ -80,7 +80,7 @@ impl SyncResource for FinalClose {
         let waits = {
             let mut state = self.waits.lock().unwrap();
             state.failed = Some(error.clone());
-            std::mem::take(&mut state.live)
+            core::mem::take(&mut state.live)
         };
         for wait in waits.into_iter().filter_map(|wait| wait.upgrade()) {
             wait.failed(error.clone());
@@ -116,7 +116,7 @@ impl SyncResource for FinalClose {
             self.aio
                 .0
                 .closed
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+                .store(true, core::sync::atomic::Ordering::Relaxed);
             let mut retiring = self.aio.0.retiring.lock().unwrap();
             retiring.retain(|context| context.strong_count() != 0);
             retiring.extend(contexts.values().map(Arc::downgrade));
@@ -124,7 +124,7 @@ impl SyncResource for FinalClose {
                 .iter()
                 .filter_map(Weak::upgrade)
                 .collect::<Vec<_>>();
-            (active, std::mem::take(&mut *contexts))
+            (active, core::mem::take(&mut *contexts))
         };
         drop(registered);
         for context in contexts {

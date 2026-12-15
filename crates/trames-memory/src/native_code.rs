@@ -45,11 +45,8 @@ impl NativeOperand {
     }
 }
 
-use std::{
-    marker::PhantomData,
-    rc::Rc,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use alloc::rc::Rc;
+use core::{marker::PhantomData, sync::atomic::AtomicUsize, sync::atomic::Ordering};
 
 /// Protected aliases of the canonical bytes, never kernel/native RW pointers.
 /// A zero pointer declines that access. See CpuMemory::cpu_native_page.
@@ -104,14 +101,14 @@ pub struct SharedNativePage {
     pub read: usize,
     pub write: usize,
     pub writer: crate::PageWriter,
-    pub held: *const std::sync::atomic::AtomicU64,
+    pub held: *const core::sync::atomic::AtomicU64,
     /// Optional eight 128-byte-stride lock words. CLZ(region_mask) & 7 selects
     /// the word, retaining the original mask; null selects the original held.
-    pub stripes: *const std::sync::atomic::AtomicU64,
-    pub unmonitored: *const std::sync::atomic::AtomicBool,
+    pub stripes: *const core::sync::atomic::AtomicU64,
+    pub unmonitored: *const core::sync::atomic::AtomicBool,
     /// Non-executable publication version; advance once more before revoking a
     /// cached write export, after its native stores have finished.
-    pub version: *const std::sync::atomic::AtomicU64,
+    pub version: *const core::sync::atomic::AtomicU64,
 }
 
 /// A bounded interval used by one synchronous, region-owned native batch.
@@ -287,7 +284,7 @@ mod tests {
 
     #[test]
     fn lookup_survives_collisions_and_retired_holes() {
-        let sites = std::array::from_fn::<_, 4, _>(|_| site());
+        let sites = core::array::from_fn::<_, 4, _>(|_| site());
         let bound = AtomicUsize::new(0);
         let first = 0x700000001234usize;
         let second = (first + 4..)
@@ -320,7 +317,7 @@ mod tests {
 
     #[test]
     fn concurrent_publishers_reserve_distinct_sites() {
-        let sites = std::array::from_fn::<_, 512, _>(|_| site());
+        let sites = core::array::from_fn::<_, 512, _>(|_| site());
         let bound = &AtomicUsize::new(0);
         let all = std::thread::scope(|scope| {
             let workers: Vec<_> = (0..4)
@@ -341,7 +338,7 @@ mod tests {
             workers
                 .into_iter()
                 .flat_map(|worker| worker.join().unwrap())
-                .collect::<std::collections::BTreeSet<_>>()
+                .collect::<alloc::collections::BTreeSet<_>>()
         });
         assert_eq!(all.len(), sites.len());
         assert_eq!(claim(&sites, bound, 0x1000), None);

@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{parallel::View, HardwareWriteFrame, MemoryError};
-use std::{
-    collections::{BTreeMap, HashMap},
-    ops::Range,
-    sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
-        Arc, OnceLock, Weak,
-    },
-};
+use alloc::{collections::BTreeMap, sync::Arc, sync::Weak};
+use core::{ops::Range, sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed};
+use std::{collections::HashMap, sync::OnceLock};
 use trames_execution::memory::dirty::DirtyPages;
 
 /// One entry per writing address space, shared by all writable aliases of
@@ -143,12 +138,12 @@ pub struct HardwareWrites {
     // maintain this index. No frame or RAM ownership is retained here.
     tracked: Option<BTreeMap<u64, [u64; 8]>>,
     #[cfg(test)]
-    pub(crate) replayed_words: std::sync::atomic::AtomicUsize,
+    pub(crate) replayed_words: core::sync::atomic::AtomicUsize,
     #[cfg(test)]
     pub(crate) force_scalar: bool,
     #[cfg(test)]
     regroupings: usize,
-    epochs: HashMap<usize, (usize, Arc<std::sync::atomic::AtomicU64>)>,
+    epochs: HashMap<usize, (usize, Arc<core::sync::atomic::AtomicU64>)>,
 }
 impl Drop for HardwareWrites {
     fn drop(&mut self) {
@@ -191,7 +186,7 @@ impl HardwareWrites {
     /// Withdraw through replace so writer clocks, epochs and dirty work follow
     /// exactly the same lifetime as on a single page fault.
     pub fn remove_range(&mut self, range: Range<u64>) {
-        for va in self.refresh_addresses(Some(std::slice::from_ref(&range))) {
+        for va in self.refresh_addresses(Some(core::slice::from_ref(&range))) {
             self.replace(va, None);
         }
     }
@@ -357,7 +352,7 @@ impl HardwareWrites {
         }
         Ok(())
     }
-    pub fn publish(&self, memory: &View) -> std::result::Result<(), MemoryError> {
+    pub fn publish(&self, memory: &View) -> core::result::Result<(), MemoryError> {
         memory.mark_hardware_private_writes();
         let batch = &self.batch;
         if batch.count != 0 {
@@ -387,7 +382,7 @@ impl HardwareWrites {
             return Ok(());
         }
         for (_, epoch) in self.epochs.values() {
-            epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            epoch.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         for (&word, &bits) in &self.words {
             memory.mark_hardware_write_word(word, bits)?;
@@ -400,7 +395,7 @@ impl HardwareWrites {
 mod tests {
     use super::*;
     use crate::{parallel::Registry, Memory};
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
     #[test]
     fn sparse_refresh_and_withdraw_preserve_unrelated_membership() {
         let mut writes = HardwareWrites::default();
@@ -430,7 +425,7 @@ mod tests {
         writes.remove_range(8192..16384);
         assert_eq!(writes.epochs[&key].0, 4094);
         assert_eq!(
-            writes.refresh_addresses(Some(std::slice::from_ref(&(0..20480)))),
+            writes.refresh_addresses(Some(core::slice::from_ref(&(0..20480)))),
             [4096, 16384]
         );
         writes.remove_range(0..u64::MAX);

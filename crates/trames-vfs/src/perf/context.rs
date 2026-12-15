@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Actual execution resources; CPU/cgroup observers retain no task or Files.
 use super::*;
-use std::sync::atomic::AtomicU32;
-use std::time::{Duration, Instant};
+use core::sync::atomic::AtomicU32;
+use core::time::Duration;
+use trames_shared::time::Instant;
 
 #[derive(Clone)]
 pub struct Scope(pub(crate) crate::cgroup::PerfGroup);
 pub(super) struct CpuContext {
     pub(super) clock: Clock,
-    pub(super) groups: Vec<(Scope, std::sync::Weak<ClockData>)>,
+    pub(super) groups: Vec<(Scope, alloc::sync::Weak<ClockData>)>,
 }
 #[derive(Clone, Default)]
 pub struct Domain {
-    pub(super) active: Arc<std::sync::atomic::AtomicUsize>,
-    used: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) active: Arc<core::sync::atomic::AtomicUsize>,
+    used: Arc<core::sync::atomic::AtomicBool>,
     pub(super) cpus: Arc<parking_lot::Mutex<BTreeMap<u32, CpuContext>>>,
     quota: Arc<[Arc<quota::Quota>; 32]>,
     origin: Arc<std::sync::OnceLock<Instant>>,
@@ -286,7 +287,7 @@ impl Clock {
     fn execution(
         cpu: Option<u32>,
         wall: bool,
-        wake_domain: Option<Arc<std::sync::atomic::AtomicUsize>>,
+        wake_domain: Option<Arc<core::sync::atomic::AtomicUsize>>,
     ) -> Self {
         Self(Arc::new(ClockData {
             time: Arc::default(),
@@ -335,7 +336,7 @@ impl Clock {
         registry
             .groups
             .iter()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(alloc::sync::Weak::upgrade)
             .collect()
     }
     pub(super) fn record(

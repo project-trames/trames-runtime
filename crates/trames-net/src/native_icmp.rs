@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Guest raw echo ABI over host unprivileged ICMP datagrams. No host raw socket.
 use super::*;
+use core::mem::{size_of, size_of_val, zeroed};
 use nix::libc;
-use std::mem::{size_of, size_of_val, zeroed};
 use trames_platform::fd::AsRawFd;
 
 use super::icmp_common::checksum;

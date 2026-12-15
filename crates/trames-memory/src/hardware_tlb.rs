@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Per-mm hardware walker acknowledgements, separate from software byte loans.
-use parking_lot::{Condvar, Mutex, RwLock};
-use std::sync::{
-    atomic::{
-        AtomicU64,
-        Ordering::{Acquire, Release},
-    },
-    Arc, Weak,
+use alloc::{sync::Arc, sync::Weak};
+use core::{
+    sync::atomic::AtomicU64, sync::atomic::Ordering::Acquire, sync::atomic::Ordering::Release,
 };
+use parking_lot::{Condvar, Mutex, RwLock};
 
 /// Native cancellation stays in the transport. A stopped CPU must retain the
 /// TLB request and cannot enter its user root before an actual invalidation.
@@ -32,8 +29,8 @@ pub struct TlbDomain<I: TlbInterrupt> {
 impl<I: TlbInterrupt> Default for TlbDomain<I> {
     fn default() -> Self {
         Self {
-            cpus: RwLock::new(std::array::from_fn(|_| Weak::new())),
-            acknowledgements: std::array::from_fn(|_| AtomicU64::new(0)),
+            cpus: RwLock::new(core::array::from_fn(|_| Weak::new())),
+            acknowledgements: core::array::from_fn(|_| AtomicU64::new(0)),
             wait: Mutex::new(()),
             changed: Condvar::new(),
         }
@@ -111,7 +108,8 @@ impl<I: TlbInterrupt> TlbDomain<I> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{convert::Infallible, sync::mpsc, time::Duration};
+    use core::{convert::Infallible, time::Duration};
+    use std::sync::mpsc;
     use trames_execution::run_request::Requests;
     #[derive(Default)]
     struct Cpu(Requests);

@@ -2,7 +2,8 @@
 //! Typed Win32/Winsock host calls. Guest flags/errno remain explicit in the
 //! existing network layer; native SOCKET/HANDLE values never become Unix ints.
 use super::NetError;
-use std::{io, time::Duration};
+use core::time::Duration;
+use std::io;
 use trames_platform::fd::{AsRawFd, BorrowedFd};
 use windows_sys::Win32::Networking::WinSock as wsa;
 fn socket_error() -> io::Error {
@@ -74,7 +75,7 @@ impl From<u16> for PollTimeout {
     }
 }
 impl TryFrom<Duration> for PollTimeout {
-    type Error = std::num::TryFromIntError;
+    type Error = core::num::TryFromIntError;
     fn try_from(value: Duration) -> Result<Self, Self::Error> {
         Ok(Self(
             value
@@ -209,7 +210,7 @@ fn native_tcp_info(fd: BorrowedFd<'_>) -> io::Result<wsa::TCP_INFO_v0> {
             (&raw mut info).cast(),
             size_of_val(&info) as u32,
             &mut length,
-            std::ptr::null_mut(),
+            core::ptr::null_mut(),
             None,
         )
     } != 0
@@ -266,7 +267,7 @@ pub(super) fn tcp_info(fd: BorrowedFd<'_>) -> io::Result<[u8; 104]> {
 #[allow(non_camel_case_types)]
 pub(super) mod libc {
     use super::wsa;
-    pub use std::ffi::c_int;
+    pub use core::ffi::c_int;
     use trames_platform::fd::RawFd;
     pub type socklen_t = i32;
     pub use wsa::{FIONREAD, IPPROTO_IPV6, IPV6_TCLASS, MSG_OOB, MSG_PEEK};
@@ -299,7 +300,7 @@ pub(super) mod libc {
         fd: RawFd,
         level: i32,
         option: i32,
-        value: *mut std::ffi::c_void,
+        value: *mut core::ffi::c_void,
         length: *mut socklen_t,
     ) -> i32 {
         let Some(socket) = socket(fd) else {
@@ -311,7 +312,7 @@ pub(super) mod libc {
         fd: RawFd,
         level: i32,
         option: i32,
-        value: *const std::ffi::c_void,
+        value: *const core::ffi::c_void,
         length: socklen_t,
     ) -> i32 {
         let Some(socket) = socket(fd) else {
@@ -321,7 +322,7 @@ pub(super) mod libc {
     }
     pub unsafe fn recv(
         fd: RawFd,
-        bytes: *mut std::ffi::c_void,
+        bytes: *mut core::ffi::c_void,
         length: usize,
         flags: i32,
     ) -> isize {

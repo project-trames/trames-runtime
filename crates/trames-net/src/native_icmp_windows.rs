@@ -4,10 +4,8 @@
 use super::icmp_common::checksum;
 pub(super) use super::icmp_common::Echo;
 use super::*;
-use std::{
-    collections::VecDeque,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
-};
+use alloc::collections::VecDeque;
+use core::{sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed};
 use trames_platform::{
     icmp::{Icmp, Options},
     NotifyReceiver, NotifySender,

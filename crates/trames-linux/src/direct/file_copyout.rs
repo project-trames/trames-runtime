@@ -2,7 +2,8 @@
 //! The accepted result and copy cursor survive guest page waits. Retrying a
 //! copy never re-runs its file operation or revisits its numeric descriptor.
 use super::*;
-use std::{collections::VecDeque, ops::Range};
+use alloc::collections::VecDeque;
+use core::ops::Range;
 use trames_memory::{MemoryError, PageFault, PAGE_SIZE};
 
 struct Part {
@@ -338,7 +339,7 @@ impl FileCopyout {
             .unwrap_or_else(|| self.failed_result(Errno(4)));
         let mut finished = Self::new(&FileOutput::None, Err(Errno(4)));
         finished.finished = Some(result);
-        std::mem::replace(self, finished)
+        core::mem::replace(self, finished)
     }
     pub fn progress(
         &mut self,

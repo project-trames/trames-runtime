@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bounded DNS wire service, backed by the supported host system resolver.
-use std::net::IpAddr;
-use std::sync::{mpsc, Arc, Mutex};
+use alloc::sync::Arc;
+use core::net::IpAddr;
+use std::{sync::mpsc, sync::Mutex};
 #[derive(Clone)]
 pub(crate) struct Question {
     pub packet: Vec<u8>,
@@ -74,20 +75,20 @@ fn resolve_records(question: &Question) -> Response {
 #[cfg(unix)]
 fn resolve(name: &str, kind: u16) -> (Vec<IpAddr>, u8) {
     use nix::libc;
-    let Ok(name) = std::ffi::CString::new(name) else {
+    let Ok(name) = alloc::ffi::CString::new(name) else {
         return (vec![], 1);
     };
     // SAFETY: zero is a valid addrinfo hint, the CString is NUL terminated,
     // result is written by libc. Each owned result is freed exactly once.
-    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
+    let mut hints: libc::addrinfo = unsafe { core::mem::zeroed() };
     hints.ai_family = if kind == 1 {
         libc::AF_INET
     } else {
         libc::AF_INET6
     };
     hints.ai_socktype = libc::SOCK_STREAM;
-    let mut list = std::ptr::null_mut();
-    let code = unsafe { libc::getaddrinfo(name.as_ptr(), std::ptr::null(), &hints, &mut list) };
+    let mut list = core::ptr::null_mut();
+    let code = unsafe { libc::getaddrinfo(name.as_ptr(), core::ptr::null(), &hints, &mut list) };
     if code != 0 {
         return (vec![], if code == libc::EAI_NONAME { 3 } else { 2 });
     }
@@ -109,15 +110,15 @@ fn resolve(name: &str, kind: u16) -> (Vec<IpAddr>, u8) {
         let node = unsafe { &*cursor };
         if !node.ai_addr.is_null() {
             if node.ai_family == libc::AF_INET
-                && (node.ai_addrlen as usize) >= std::mem::size_of::<libc::sockaddr_in>()
+                && (node.ai_addrlen as usize) >= core::mem::size_of::<libc::sockaddr_in>()
             {
                 let a = unsafe { &*(node.ai_addr as *const libc::sockaddr_in) };
-                out.push(std::net::Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr)).into());
+                out.push(core::net::Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr)).into());
             } else if node.ai_family == libc::AF_INET6
-                && (node.ai_addrlen as usize) >= std::mem::size_of::<libc::sockaddr_in6>()
+                && (node.ai_addrlen as usize) >= core::mem::size_of::<libc::sockaddr_in6>()
             {
                 let a = unsafe { &*(node.ai_addr as *const libc::sockaddr_in6) };
-                out.push(std::net::Ipv6Addr::from(a.sin6_addr.s6_addr).into());
+                out.push(core::net::Ipv6Addr::from(a.sin6_addr.s6_addr).into());
             }
         }
         cursor = node.ai_next;
@@ -128,7 +129,7 @@ fn resolve(name: &str, kind: u16) -> (Vec<IpAddr>, u8) {
 fn resolve_records(question: &Question) -> Response {
     match trames_platform::dns::query_wire(
         &question.packet,
-        std::time::Duration::from_secs(3),
+        core::time::Duration::from_secs(3),
         question.tcp,
     ) {
         Ok(packet)
@@ -239,7 +240,7 @@ impl Resolver {
         self.results.try_recv().ok()
     }
 }
-pub(crate) fn parse(packet: &[u8]) -> std::result::Result<Question, u8> {
+pub(crate) fn parse(packet: &[u8]) -> core::result::Result<Question, u8> {
     let (question, class) = parse_question(packet)?;
     if class != 1 || question.kind == 0 {
         return Err(4);
@@ -248,7 +249,7 @@ pub(crate) fn parse(packet: &[u8]) -> std::result::Result<Question, u8> {
 }
 // Wire validity is independent of the record types our host resolver supports.
 // Even NOTIMP replies must echo a valid question so resolvers can match them.
-fn parse_question(packet: &[u8]) -> std::result::Result<(Question, u16), u8> {
+fn parse_question(packet: &[u8]) -> core::result::Result<(Question, u16), u8> {
     if packet.len() < 12 || packet.len() > 4096 {
         return Err(1);
     }
@@ -274,7 +275,7 @@ fn parse_question(packet: &[u8]) -> std::result::Result<(Question, u16), u8> {
             return Err(1);
         }
         labels.push(
-            std::str::from_utf8(label)
+            core::str::from_utf8(label)
                 .map_err(|_| 1)?
                 .to_ascii_lowercase(),
         );

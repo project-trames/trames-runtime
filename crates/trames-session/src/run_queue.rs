@@ -6,20 +6,20 @@ use crate::{
     futex::{Ticket, Wait},
     workers::{Control, Done, Work},
 };
-use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Condvar, Mutex, OnceLock, Weak,
-    },
-    time::{Duration, Instant},
+use alloc::{
+    collections::BTreeMap, collections::BTreeSet, collections::VecDeque, sync::Arc, sync::Weak,
 };
+use core::{
+    sync::atomic::AtomicBool, sync::atomic::AtomicU64, sync::atomic::Ordering, time::Duration,
+};
+use std::{sync::Condvar, sync::Mutex, sync::OnceLock};
 use trames_engine::DecodeStats;
 use trames_kernel::parked::Review;
 use trames_kernel::placement::{Claim, Reservations};
 use trames_kernel::sync::binding::Binding;
 use trames_kernel::wake::idle::{Decision, Idle, Service};
 use trames_kernel::{clock::deadline::Deadline, sync::batch::Batch};
+use trames_shared::time::Instant;
 mod accepted;
 pub(super) use accepted::{ChildWait, SignalWait};
 mod control;
@@ -153,8 +153,8 @@ impl trames_kernel::sync::operation::Work for Namespace {
     fn notify(target: &Self::Target) {
         target.notify()
     }
-    fn attempt(self) -> std::ops::ControlFlow<Self::Output, Self> {
-        use std::ops::ControlFlow::*;
+    fn attempt(self) -> core::ops::ControlFlow<Self::Output, Self> {
+        use core::ops::ControlFlow::*;
         match self.0.run() {
             trames_vfs::TaskNamespaceAttempt::Complete(state, result) => Break((state, result)),
             trames_vfs::TaskNamespaceAttempt::Waiting(work) => Continue(Self(work)),
@@ -421,39 +421,39 @@ pub(super) struct Stats {
 impl<C: Cpu> Done<C> {
     pub fn take_stats(&mut self) -> Stats {
         Stats {
-            elapsed: std::mem::take(&mut self.elapsed),
-            before: std::mem::take(&mut self.before),
-            after: std::mem::take(&mut self.after),
-            worker: std::mem::take(&mut self.worker),
-            instructions: std::mem::take(&mut self.instructions),
-            chunks: std::mem::take(&mut self.chunks),
-            syscalls: std::mem::take(&mut self.syscalls),
-            direct_syscalls: std::mem::take(&mut self.direct_syscalls),
-            futex_wakes: std::mem::take(&mut self.futex_wakes),
-            futex_woken: std::mem::take(&mut self.futex_woken),
-            futex_requeues: std::mem::take(&mut self.futex_requeues),
-            serviced_syscalls: std::mem::take(&mut self.serviced_syscalls),
-            additive_mmaps: std::mem::take(&mut self.additive_mmaps),
-            live_mapping_edits: std::mem::take(&mut self.live_mapping_edits),
-            live_mapping_time: std::mem::take(&mut self.live_mapping_time),
-            service_wait: std::mem::take(&mut self.service_wait),
-            syscall_time: std::mem::take(&mut self.syscall_time),
-            native: std::mem::take(&mut self.native),
-            rejected_native: std::mem::take(&mut self.rejected_native),
-            cpu_times: std::mem::take(&mut self.cpu_times),
-            assignments: std::mem::take(&mut self.assignments),
-            waits: std::mem::take(&mut self.waits),
-            resumes: std::mem::take(&mut self.resumes),
-            yields: std::mem::take(&mut self.yields),
-            io_waits: std::mem::take(&mut self.io_waits),
-            service_waits: std::mem::take(&mut self.service_waits),
-            file_syscalls: std::mem::take(&mut self.file_syscalls),
-            socket_syscalls: std::mem::take(&mut self.socket_syscalls),
-            timer_syscalls: std::mem::take(&mut self.timer_syscalls),
-            poll_syscalls: std::mem::take(&mut self.poll_syscalls),
-            uring_syscalls: std::mem::take(&mut self.uring_syscalls),
-            fd_syscalls: std::mem::take(&mut self.fd_syscalls),
-            gpu: std::mem::take(&mut self.gpu),
+            elapsed: core::mem::take(&mut self.elapsed),
+            before: core::mem::take(&mut self.before),
+            after: core::mem::take(&mut self.after),
+            worker: core::mem::take(&mut self.worker),
+            instructions: core::mem::take(&mut self.instructions),
+            chunks: core::mem::take(&mut self.chunks),
+            syscalls: core::mem::take(&mut self.syscalls),
+            direct_syscalls: core::mem::take(&mut self.direct_syscalls),
+            futex_wakes: core::mem::take(&mut self.futex_wakes),
+            futex_woken: core::mem::take(&mut self.futex_woken),
+            futex_requeues: core::mem::take(&mut self.futex_requeues),
+            serviced_syscalls: core::mem::take(&mut self.serviced_syscalls),
+            additive_mmaps: core::mem::take(&mut self.additive_mmaps),
+            live_mapping_edits: core::mem::take(&mut self.live_mapping_edits),
+            live_mapping_time: core::mem::take(&mut self.live_mapping_time),
+            service_wait: core::mem::take(&mut self.service_wait),
+            syscall_time: core::mem::take(&mut self.syscall_time),
+            native: core::mem::take(&mut self.native),
+            rejected_native: core::mem::take(&mut self.rejected_native),
+            cpu_times: core::mem::take(&mut self.cpu_times),
+            assignments: core::mem::take(&mut self.assignments),
+            waits: core::mem::take(&mut self.waits),
+            resumes: core::mem::take(&mut self.resumes),
+            yields: core::mem::take(&mut self.yields),
+            io_waits: core::mem::take(&mut self.io_waits),
+            service_waits: core::mem::take(&mut self.service_waits),
+            file_syscalls: core::mem::take(&mut self.file_syscalls),
+            socket_syscalls: core::mem::take(&mut self.socket_syscalls),
+            timer_syscalls: core::mem::take(&mut self.timer_syscalls),
+            poll_syscalls: core::mem::take(&mut self.poll_syscalls),
+            uring_syscalls: core::mem::take(&mut self.uring_syscalls),
+            fd_syscalls: core::mem::take(&mut self.fd_syscalls),
+            gpu: core::mem::take(&mut self.gpu),
         }
     }
 }
@@ -1025,7 +1025,7 @@ impl<C: Cpu> CustodyWait<C> {
 }
 pub(super) struct Epoch<C: Cpu> {
     pub control: Arc<Control>,
-    host_pause: Arc<std::sync::atomic::AtomicBool>,
+    host_pause: Arc<core::sync::atomic::AtomicBool>,
     queues: parking_lot::Mutex<Queues<C>>,
     #[cfg(all(test, trames_interpreter_conformance))]
     changed: parking_lot::Condvar,
@@ -1046,14 +1046,14 @@ pub(super) struct Epoch<C: Cpu> {
     starter: OnceLock<crate::workers::Starter<C>>,
     lifecycle: OnceLock<crate::process::lifecycle::Lifecycle<C>>,
     active_slots: AtomicU64,
-    activation_failed: std::sync::atomic::AtomicBool,
+    activation_failed: core::sync::atomic::AtomicBool,
     deadline_origin: Instant,
     next_deadline: AtomicU64,
     ready_slots: AtomicU64,
     idle_slots: AtomicU64,
     maintenance_slot: trames_kernel::wake::Maintenance,
     #[cfg(all(test, trames_interpreter_conformance))]
-    preemption: std::sync::atomic::AtomicBool,
+    preemption: core::sync::atomic::AtomicBool,
     pub progress: AtomicU64,
     pub local_vm: bool,
     persistent: bool,
@@ -1095,10 +1095,10 @@ impl<C: Cpu> Epoch<C> {
             }),
             #[cfg(all(test, trames_interpreter_conformance))]
             changed: parking_lot::Condvar::new(),
-            slot_changed: std::array::from_fn(|_| parking_lot::Condvar::new()),
+            slot_changed: core::array::from_fn(|_| parking_lot::Condvar::new()),
             preemption_slots: parking_lot::Mutex::new(preemption::Slots::default()),
             #[cfg(test)]
-            wake_traffic: std::array::from_fn(|_| AtomicU64::new(0)),
+            wake_traffic: core::array::from_fn(|_| AtomicU64::new(0)),
             #[cfg(all(test, trames_interpreter_conformance))]
             host_waits: AtomicU64::new(0),
             #[cfg(all(test, trames_interpreter_conformance))]
@@ -1112,14 +1112,14 @@ impl<C: Cpu> Epoch<C> {
             starter: OnceLock::new(),
             lifecycle: OnceLock::new(),
             active_slots: AtomicU64::new(0),
-            activation_failed: std::sync::atomic::AtomicBool::new(false),
+            activation_failed: core::sync::atomic::AtomicBool::new(false),
             deadline_origin: Instant::now(),
             next_deadline: AtomicU64::new(u64::MAX),
             ready_slots: AtomicU64::new(0),
             idle_slots: AtomicU64::new(0),
             maintenance_slot: Default::default(),
             #[cfg(all(test, trames_interpreter_conformance))]
-            preemption: std::sync::atomic::AtomicBool::new(true),
+            preemption: core::sync::atomic::AtomicBool::new(true),
             progress: AtomicU64::new(0),
             local_vm: events.is_some(),
             persistent,
@@ -1199,7 +1199,7 @@ impl<C: Cpu> Epoch<C> {
     pub(crate) fn finish_closed(&self) {
         assert!(self.control.closing());
         let lifecycle = self.lifecycle.get().expect("source completion lifecycle");
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             lifecycle.finish_closed(
                 self,
                 self.control.end() != Some(crate::execution_control::End::Budget),
@@ -1849,7 +1849,7 @@ impl<C: Cpu> Epoch<C> {
                 q.initial_slots.release(&mut job.claim);
                 q.domains.hold(job);
             }
-            for job in std::mem::take(&mut q.parked).into_values() {
+            for job in core::mem::take(&mut q.parked).into_values() {
                 q.domains.hold(job);
             }
         } else {
@@ -2264,7 +2264,7 @@ impl<C: Cpu> Epoch<C> {
         }
     }
     pub fn wake(&self, ticket: &Arc<Ticket>) -> bool {
-        self.wake_many(std::slice::from_ref(ticket)).is_empty()
+        self.wake_many(core::slice::from_ref(ticket)).is_empty()
     }
     /// One original queue custody/notification for a futex broadcast. Wake may
     /// precede park; its already-claimed ticket is then consumed by park below.
@@ -2383,7 +2383,7 @@ impl<C: Cpu> Epoch<C> {
             }
             if !exits.is_empty() {
                 drop(q);
-                dispatch_exits(std::mem::take(&mut exits));
+                dispatch_exits(core::mem::take(&mut exits));
                 q = self.queues.lock();
                 continue;
             }
@@ -2579,7 +2579,7 @@ impl<C: Cpu> Epoch<C> {
                         let idle = self.close_idle(&mut q, observed, native, &mut exits);
                         if !exits.is_empty() {
                             drop(q);
-                            dispatch_exits(std::mem::take(&mut exits));
+                            dispatch_exits(core::mem::take(&mut exits));
                             q = self.queues.lock();
                             continue;
                         }
@@ -2984,12 +2984,12 @@ impl<C: Cpu> Epoch<C> {
             q.completing, 0,
             "in-flight resource completion still owns a View"
         );
-        let mut done = std::mem::take(&mut q.finished);
+        let mut done = core::mem::take(&mut q.finished);
         q.retirement_notified = false;
         let mut jobs: Vec<_> = q.ready.drain(..).collect();
         q.initial_slots = Reservations::default();
-        jobs.extend(std::mem::take(&mut q.parked).into_values());
-        let waits = std::mem::take(&mut q.custody_waits);
+        jobs.extend(core::mem::take(&mut q.parked).into_values());
+        let waits = core::mem::take(&mut q.custody_waits);
         let mut peers = Vec::new();
         let mut subscriptions = Vec::new();
         for wait in waits {
@@ -2997,7 +2997,7 @@ impl<C: Cpu> Epoch<C> {
             subscriptions.push(wait.registration);
         }
         jobs.extend(q.domains.drain());
-        let retired = std::mem::take(&mut q.retired);
+        let retired = core::mem::take(&mut q.retired);
         self.refresh_ready(&q);
         drop(q);
         dispatch_exits(exits);
@@ -3187,7 +3187,7 @@ mod tests {
     #[test]
     fn cancelled_control_binding_notifies_after_releasing_its_original_receipt_lock() {
         struct Wake {
-            wait: std::sync::Weak<SignalWait>,
+            wait: alloc::sync::Weak<SignalWait>,
             called: AtomicBool,
         }
         impl trames_vfs::IoWake for Wake {
@@ -3306,7 +3306,7 @@ mod tests {
 
     #[test]
     fn a_resource_deadline_reclaims_its_original_checkpoint_without_a_notification() {
-        struct Budget(Mutex<Instant>, std::sync::Weak<Epoch>);
+        struct Budget(Mutex<Instant>, alloc::sync::Weak<Epoch>);
         impl trames_shared::ResourceWait for Budget {
             fn ready(&self) -> bool {
                 *self.0.lock().unwrap() <= Instant::now()
@@ -3761,7 +3761,7 @@ mod tests {
         assert!(parked.expired(now + Duration::from_secs(42)).is_empty());
         assert!(parked.next_deadline().is_none());
         assert_eq!(
-            std::mem::take(&mut parked)
+            core::mem::take(&mut parked)
                 .into_values()
                 .map(|j| j.work.pid)
                 .collect::<Vec<_>>(),
@@ -3824,7 +3824,7 @@ mod tests {
                 } else {
                     (parked.expired(now).len(), parked.next_deadline())
                 };
-                assert_eq!(std::hint::black_box(expired), 0);
+                assert_eq!(core::hint::black_box(expired), 0);
                 assert_eq!(next, Some(now + Duration::from_secs(60)));
             }
             println!(
@@ -3958,7 +3958,8 @@ mod tests {
         assert!(epoch.queues.lock().parked.is_empty());
     }
     pub(super) fn tcp() -> (trames_vfs::Vfs, u32, std::net::TcpStream) {
-        use std::net::{Ipv4Addr, TcpListener};
+        use core::net::Ipv4Addr;
+        use std::net::TcpListener;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let mut v = trames_vfs::Vfs::default();
         v.configure_network(trames_vfs::NetworkMode::Loopback)
@@ -4343,7 +4344,7 @@ mod tests {
     fn futex_broadcast_resumes_parked_and_not_yet_parked_jobs_exactly_once() {
         let table = crate::futex::Futexes::default();
         let epoch = Epoch::new(Arc::new(Control::new(100)));
-        let target: std::sync::Weak<dyn crate::futex::Wake> = Arc::downgrade(&epoch) as _;
+        let target: alloc::sync::Weak<dyn crate::futex::Wake> = Arc::downgrade(&epoch) as _;
         let key = (0, 1, 0x1000);
         for pid in 1..=20 {
             epoch.add(job(pid, &epoch));
@@ -4377,7 +4378,7 @@ mod tests {
             }),
         );
         assert_eq!(epoch.queues.lock().ready.len(), 20);
-        let mut resumed = std::collections::BTreeSet::new();
+        let mut resumed = alloc::collections::BTreeSet::new();
         for _ in 0..20 {
             let running = epoch.take(0).unwrap();
             assert_eq!(running.stats.resumes, 1);
@@ -4406,7 +4407,7 @@ mod tests {
             let epoch = Epoch::new(Arc::new(Control::new(100)));
             epoch.add(job(1, &epoch));
             let running = epoch.take(0).unwrap();
-            let target: std::sync::Weak<dyn crate::futex::Wake> = Arc::downgrade(&epoch) as _;
+            let target: alloc::sync::Weak<dyn crate::futex::Wake> = Arc::downgrade(&epoch) as _;
             let key = (0, 1, 0x1000);
             let wait = table
                 .wait_target(key, 1, 1, Some(target.clone()), || Ok::<_, ()>(()))
@@ -4451,7 +4452,7 @@ mod tests {
                 1,
                 Some({
                     let target = Arc::downgrade(&epoch);
-                    let target: std::sync::Weak<dyn crate::futex::Wake> = target;
+                    let target: alloc::sync::Weak<dyn crate::futex::Wake> = target;
                     target
                 }),
                 || Ok::<_, ()>(()),
@@ -4475,7 +4476,7 @@ mod tests {
                 1,
                 Some({
                     let target = Arc::downgrade(&epoch);
-                    let target: std::sync::Weak<dyn crate::futex::Wake> = target;
+                    let target: alloc::sync::Weak<dyn crate::futex::Wake> = target;
                     target
                 }),
                 || Ok::<_, ()>(()),

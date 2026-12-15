@@ -94,12 +94,12 @@ mod tests {
             slots.retain(address, i * 4096);
             // SAFETY: sole test owner of this mapped 1MiB physical allocation.
             unsafe {
-                std::ptr::write_bytes(address.add(i * 4096), (i + 1) as u8, 4096);
+                core::ptr::write_bytes(address.add(i * 4096), (i + 1) as u8, 4096);
             }
         }
         slots.retain(address, 16384);
         unsafe {
-            std::ptr::write_bytes(address.add(16384), 0x77, 4096);
+            core::ptr::write_bytes(address.add(16384), 0x77, 4096);
         }
         for i in 0..3 {
             slots.release(address, i * 4096);
@@ -113,7 +113,7 @@ mod tests {
         assert_eq!(unsafe { address.add(16384).read() }, 0x77);
         slots.retain(address, 4096); // MADV_FREE_REUSE on Apple before reuse.
         unsafe {
-            std::ptr::write_bytes(address.add(4096), 0, 4096);
+            core::ptr::write_bytes(address.add(4096), 0, 4096);
         }
         slots.release(address, 4096);
         assert_eq!(slots.retired_bytes.load(Ordering::Relaxed), 32768);

@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Recover only our exact scalar memory instructions inside a live arena.
 use super::host::WINDOW;
-use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    OnceLock,
-};
+use core::{sync::atomic::AtomicBool, sync::atomic::AtomicUsize, sync::atomic::Ordering};
+use std::sync::OnceLock;
 
 const MAX_WINDOWS: usize = 32768;
 static WINDOWS: [AtomicUsize; MAX_WINDOWS] = [const { AtomicUsize::new(0) }; MAX_WINDOWS];
@@ -127,34 +125,34 @@ pub(super) fn install() -> bool {
         // SAFETY: zero initializes sigsets/unused union fields; sigaction fills
         // both saved dispositions before any arena or assembly access exists.
         unsafe {
-            let (mut segv, mut bus): (libc::sigaction, libc::sigaction) = std::mem::zeroed();
-            if libc::sigaction(libc::SIGSEGV, std::ptr::null(), &mut segv) != 0
-                || libc::sigaction(libc::SIGBUS, std::ptr::null(), &mut bus) != 0
+            let (mut segv, mut bus): (libc::sigaction, libc::sigaction) = core::mem::zeroed();
+            if libc::sigaction(libc::SIGSEGV, core::ptr::null(), &mut segv) != 0
+                || libc::sigaction(libc::SIGBUS, core::ptr::null(), &mut bus) != 0
             {
                 return false;
             }
             if PREVIOUS.set(Previous { segv, bus }).is_err() {
                 return false;
             }
-            let mut action: libc::sigaction = std::mem::zeroed();
+            let mut action: libc::sigaction = core::mem::zeroed();
             let previous = PREVIOUS.get().expect("saved signal dispositions");
             action.sa_flags = libc::SA_SIGINFO
                 | libc::SA_ONSTACK
                 | (previous.segv.sa_flags & (libc::SA_NODEFER | libc::SA_RESTART));
             action.sa_sigaction = handle as *const () as usize;
             action.sa_mask = previous.segv.sa_mask;
-            if libc::sigaction(libc::SIGSEGV, &action, std::ptr::null_mut()) != 0 {
+            if libc::sigaction(libc::SIGSEGV, &action, core::ptr::null_mut()) != 0 {
                 return false;
             }
             action.sa_flags = libc::SA_SIGINFO
                 | libc::SA_ONSTACK
                 | (previous.bus.sa_flags & (libc::SA_NODEFER | libc::SA_RESTART));
             action.sa_mask = previous.bus.sa_mask;
-            if libc::sigaction(libc::SIGBUS, &action, std::ptr::null_mut()) != 0 {
+            if libc::sigaction(libc::SIGBUS, &action, core::ptr::null_mut()) != 0 {
                 libc::sigaction(
                     libc::SIGSEGV,
                     &PREVIOUS.get().unwrap().segv,
-                    std::ptr::null_mut(),
+                    core::ptr::null_mut(),
                 );
                 return false;
             }
@@ -273,27 +271,27 @@ extern "C" fn handle(signal: i32, info: *mut libc::siginfo_t, context: *mut libc
         let already_reset =
             old.sa_flags & libc::SA_RESETHAND != 0 && reset.swap(true, Ordering::Relaxed);
         if old.sa_sigaction == libc::SIG_DFL || already_reset {
-            let mut default: libc::sigaction = std::mem::zeroed();
+            let mut default: libc::sigaction = core::mem::zeroed();
             default.sa_sigaction = libc::SIG_DFL;
             libc::sigemptyset(&mut default.sa_mask);
-            libc::sigaction(signal, &default, std::ptr::null_mut());
+            libc::sigaction(signal, &default, core::ptr::null_mut());
             // A forwarding dispatcher may have blocked this signal. Unblock
             // before redelivery so Darwin/Linux cannot return with it pending.
             libc::sigaddset(&mut default.sa_mask, signal);
-            libc::sigprocmask(libc::SIG_UNBLOCK, &default.sa_mask, std::ptr::null_mut());
+            libc::sigprocmask(libc::SIG_UNBLOCK, &default.sa_mask, core::ptr::null_mut());
             libc::raise(signal);
         } else {
             // Interposed signal dispatchers (including TSan) may invoke us with
             // their own mask. Establish the previous handler's POSIX mask from
             // the interrupted context, then restore our caller's mask on return.
-            let mut saved: libc::sigset_t = std::mem::zeroed();
-            libc::sigprocmask(libc::SIG_SETMASK, std::ptr::null(), &mut saved);
+            let mut saved: libc::sigset_t = core::mem::zeroed();
+            libc::sigprocmask(libc::SIG_SETMASK, core::ptr::null(), &mut saved);
             let original = if context.is_null() {
                 &raw const saved
             } else {
                 context_mask(context)
             };
-            let mut mask: libc::sigset_t = std::mem::zeroed();
+            let mut mask: libc::sigset_t = core::mem::zeroed();
             libc::sigemptyset(&mut mask);
             let maximum = if cfg!(target_vendor = "apple") {
                 31
@@ -310,16 +308,16 @@ extern "C" fn handle(signal: i32, info: *mut libc::siginfo_t, context: *mut libc
             if old.sa_flags & libc::SA_NODEFER == 0 {
                 libc::sigaddset(&mut mask, signal);
             }
-            libc::sigprocmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut());
+            libc::sigprocmask(libc::SIG_SETMASK, &mask, core::ptr::null_mut());
             if old.sa_flags & libc::SA_SIGINFO != 0 {
                 let callback: extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void) =
-                    std::mem::transmute(old.sa_sigaction);
+                    core::mem::transmute(old.sa_sigaction);
                 callback(signal, info, context);
             } else {
-                let callback: extern "C" fn(i32) = std::mem::transmute(old.sa_sigaction);
+                let callback: extern "C" fn(i32) = core::mem::transmute(old.sa_sigaction);
                 callback(signal);
             }
-            libc::sigprocmask(libc::SIG_SETMASK, &saved, std::ptr::null_mut());
+            libc::sigprocmask(libc::SIG_SETMASK, &saved, core::ptr::null_mut());
         }
     }
 }
@@ -342,7 +340,7 @@ unsafe fn context_register(context: *mut libc::c_void, register: usize) -> *mut 
     #[cfg(not(target_arch = "aarch64"))]
     {
         let _ = (context, register);
-        std::ptr::null_mut()
+        core::ptr::null_mut()
     }
 }
 
@@ -359,13 +357,13 @@ unsafe fn context_memory_access(context: *mut libc::c_void) -> u64 {
         // and __reserved[4096]. ESR must be in this first reserved area, never
         // in an extra-context allocation. Bionic/glibc expose different names.
         let machine = &raw const (*context.cast::<libc::ucontext_t>()).uc_mcontext;
-        let records = std::slice::from_raw_parts(machine.cast::<u8>().add(288), 4096);
+        let records = core::slice::from_raw_parts(machine.cast::<u8>().add(288), 4096);
         esr_access(records)
     }
     #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
     unsafe {
         let machine = (*context.cast::<DarwinContext>()).machine;
-        let esr = std::ptr::read_unaligned((*machine).exception.as_ptr().add(8).cast::<u32>());
+        let esr = core::ptr::read_unaligned((*machine).exception.as_ptr().add(8).cast::<u32>());
         u64::from((esr >> 6) & 1)
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -431,8 +429,8 @@ unsafe fn context_pc(context: *mut libc::c_void) -> *mut usize {
     // the x86_64 layout permits native development/CI on Intel Macs.
     unsafe {
         let context = &mut *context.cast::<DarwinContext>();
-        if context.machine.is_null() || context.size < std::mem::size_of::<DarwinMachine>() {
-            return std::ptr::null_mut();
+        if context.machine.is_null() || context.size < core::mem::size_of::<DarwinMachine>() {
+            return core::ptr::null_mut();
         }
         (&raw mut (*context.machine).pc).cast()
     }

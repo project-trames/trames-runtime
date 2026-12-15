@@ -279,7 +279,7 @@ fn arp_and_ndp_packets_resolve_real_neighbors_and_opaque_frames_preserve_bytes()
         .unwrap()
         .neighbors(a.namespace_id(), ai, 10)
         .iter()
-        .any(|e| e.address == "fd00:ab::20".parse::<std::net::IpAddr>().unwrap() && e.state == 2));
+        .any(|e| e.address == "fd00:ab::20".parse::<core::net::IpAddr>().unwrap() && e.state == 2));
 }
 
 #[test]
@@ -611,7 +611,9 @@ fn original_protocol_resources_progress_arp_while_sender_has_no_network_wait() {
     for _ in 0..6 {
         wake.0.progress(&|| Ok(events.clone())).unwrap();
         events
-            .wait(Some(std::time::Instant::now() + Duration::from_millis(10)))
+            .wait(Some(
+                trames_shared::time::Instant::now() + Duration::from_millis(10),
+            ))
             .unwrap();
     }
     assert_eq!(rx.recv(64, 0).unwrap().data, b"no sender wait");

@@ -17,8 +17,8 @@ pub(super) struct Io {
     blocked: Option<Blocked>,
     child: Option<Box<Child>>,
     offered: usize,
-    write_offered: Option<Arc<std::sync::atomic::AtomicUsize>>,
-    write_end: Option<Arc<std::sync::atomic::AtomicU64>>,
+    write_offered: Option<Arc<core::sync::atomic::AtomicUsize>>,
+    write_end: Option<Arc<core::sync::atomic::AtomicU64>>,
 }
 struct Child {
     step: Step,
@@ -28,7 +28,7 @@ struct Child {
 pub(super) struct Position {
     file: SharedFd,
     pub offset: u64,
-    end: std::cell::Cell<Option<u64>>,
+    end: core::cell::Cell<Option<u64>>,
 }
 impl Position {
     pub(super) fn capture(file: SharedFd, offset: Option<u64>) -> Self {
@@ -36,7 +36,7 @@ impl Position {
         Self {
             file,
             offset,
-            end: std::cell::Cell::new(None),
+            end: core::cell::Cell::new(None),
         }
     }
     pub(super) fn record(&self, end: u64) {
@@ -258,14 +258,14 @@ impl Io {
             let original = FileTarget(SharedFd::new(descriptor.open.borrow().shared.clone()));
             self.offered = bytes.len();
             self.write_offered =
-                tail.map(|_| Arc::new(std::sync::atomic::AtomicUsize::new(bytes.len())));
-            let end = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+                tail.map(|_| Arc::new(core::sync::atomic::AtomicUsize::new(bytes.len())));
+            let end = Arc::new(core::sync::atomic::AtomicU64::new(u64::MAX));
             self.write_end = Some(end.clone());
             let mut work = FileWork::from_vfs(
                 v,
                 original,
                 FileCommand::Write {
-                    bytes: std::mem::take(bytes),
+                    bytes: core::mem::take(bytes),
                     offset,
                 },
             )

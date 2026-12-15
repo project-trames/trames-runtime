@@ -2,7 +2,8 @@
 //! Inode-owned clean pages and retained, independently completed read requests.
 //! Mapping/writeback admission is deliberately separate from byte reception.
 use super::*;
-use std::sync::{Mutex, RwLock, Weak};
+use alloc::sync::Weak;
+use std::{sync::Mutex, sync::RwLock};
 use trames_memory::{MappedResidents, MemoryError, PageSource, PageWait, SharedPage, PAGE_SIZE};
 #[path = "read_batch.rs"]
 mod batch;
@@ -12,7 +13,7 @@ mod tests;
 
 pub(super) struct Cache {
     pages: Mutex<BTreeMap<u64, Arc<Page>>>,
-    mappings: std::sync::atomic::AtomicUsize,
+    mappings: core::sync::atomic::AtomicUsize,
     pub(super) identity: u64,
     pub(super) metadata_identity: u64,
     pub(super) revision: AtomicU64,
@@ -58,7 +59,7 @@ pub(super) struct Page {
     // sources which survive removal from the inode's current cache map.
     pub(super) owners: MappedResidents,
     pub(super) dirty: AtomicU64,
-    mappings: std::sync::atomic::AtomicUsize,
+    mappings: core::sync::atomic::AtomicUsize,
     state: Mutex<PageState>,
     reclaimed_owner: Mutex<Weak<trames_memory::MemoryCgroup>>,
 }
@@ -301,7 +302,7 @@ impl Cache {
         &self,
         page: &Page,
         owner: &Arc<inode::Attr>,
-    ) -> std::result::Result<Arc<Allocation>, MemoryError> {
+    ) -> core::result::Result<Arc<Allocation>, MemoryError> {
         page.owner.get_or_init(|| Arc::downgrade(owner));
         let charge = page.owners.cache_charge()?;
         let allocation = page.allocation.read().unwrap().clone();
@@ -588,7 +589,7 @@ impl Cache {
         range: (u64, u64),
         size: u64,
         caller: Caller,
-    ) -> std::result::Result<Read, MemoryError> {
+    ) -> core::result::Result<Read, MemoryError> {
         let (start, end) = range;
         let page = self.page(index);
         let offset = index * PAGE_SIZE;
@@ -743,7 +744,7 @@ impl Cache {
         file: &Arc<File>,
         original: &SharedFd,
         index: u64,
-    ) -> std::result::Result<Read, MemoryError> {
+    ) -> core::result::Result<Read, MemoryError> {
         self.read_from(file, original, index, self.page(index))
     }
     fn read_from(
@@ -752,7 +753,7 @@ impl Cache {
         original: &SharedFd,
         index: u64,
         page: Arc<Page>,
-    ) -> std::result::Result<Read, MemoryError> {
+    ) -> core::result::Result<Read, MemoryError> {
         let caller = file
             .reference
             .fs
@@ -767,7 +768,7 @@ impl Cache {
         index: u64,
         page: Arc<Page>,
         caller: Caller,
-    ) -> std::result::Result<Read, MemoryError> {
+    ) -> core::result::Result<Read, MemoryError> {
         let fs = &file.reference.fs;
         file.attr.check().map_err(|e| MemoryError::BackingIo(e.0))?;
         let fh = file.fh.unwrap_or(0);
@@ -888,7 +889,7 @@ impl trames_memory::SyncResource for Publish {
     fn layout(&self) -> Option<Arc<trames_memory::layout::Layout>> {
         Some(self.read.file.attr.layout.clone())
     }
-    fn sync(&self) -> std::result::Result<(), MemoryError> {
+    fn sync(&self) -> core::result::Result<(), MemoryError> {
         if let Some(result) = self.result.lock().unwrap().take() {
             self.read.publish(result);
         }
@@ -897,7 +898,7 @@ impl trames_memory::SyncResource for Publish {
 }
 struct Published(Arc<ReadWave>);
 impl trames_memory::SyncCompletion for Published {
-    fn complete(self: Box<Self>, result: std::result::Result<(), MemoryError>) {
+    fn complete(self: Box<Self>, result: core::result::Result<(), MemoryError>) {
         if result.is_err() {
             self.0.publish(Err(Errno(5)));
         }
@@ -1090,7 +1091,7 @@ impl File {
         self: &Arc<Self>,
         original: &SharedFd,
         index: u64,
-    ) -> std::result::Result<Read, MemoryError> {
+    ) -> core::result::Result<Read, MemoryError> {
         if self.directory {
             return Err(MemoryError::BackingIo(21));
         }
@@ -1121,7 +1122,7 @@ impl PageSource for Source {
             .as_ref()
             .map_or(0, |page| page.source_generation.load(Ordering::Relaxed))
     }
-    fn load(&self) -> std::result::Result<Arc<SharedPage>, MemoryError> {
+    fn load(&self) -> core::result::Result<Arc<SharedPage>, MemoryError> {
         let actor = if self.page.is_some() {
             crate::file_actor::current().map_or(0, |(_, tid)| tid)
         } else {

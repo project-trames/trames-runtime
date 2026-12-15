@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared owning Unix rights. Queue links never own this graph or an OFD.
 use super::*;
-use std::sync::{Mutex, Weak};
+use alloc::sync::Weak;
+use std::sync::Mutex;
 
 type NodeKey = (u8, usize);
 #[derive(Clone)]
@@ -106,7 +107,7 @@ impl Ownership {
         let result = (|| {
             let mut state = self.0.lock().unwrap();
             let mut pending = targets.clone();
-            let mut visited = std::collections::BTreeSet::new();
+            let mut visited = alloc::collections::BTreeSet::new();
             while let Some(weak) = pending.pop() {
                 let node = weak.key();
                 if node == destination {

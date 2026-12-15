@@ -3,7 +3,7 @@
 //! cannot extend that far. Keep the original descriptor for native consumers.
 //! Allocate additional unlinked inodes only when a distant window is touched.
 use super::*;
-use std::ops::Range;
+use core::ops::Range;
 
 pub(super) const WINDOW: usize = 1 << 40;
 #[derive(Default)]
@@ -129,7 +129,7 @@ impl SharedFile {
         // inside a backing file that outlives the complete mapping.
         let ptr = unsafe {
             libc::mmap(
-                std::ptr::null_mut(),
+                core::ptr::null_mut(),
                 len,
                 prot,
                 flags,

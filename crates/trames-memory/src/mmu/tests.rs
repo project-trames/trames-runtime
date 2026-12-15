@@ -518,13 +518,13 @@ fn signal_probe_child() {
         return;
     };
     static SEEN: AtomicUsize = AtomicUsize::new(0);
-    static CHECK_MASK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static CHECK_MASK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     extern "C" fn previous(_: i32) {
         // SAFETY: sigprocmask/sigismember are async-signal-safe. Record masks
         // without assertions, formatting, allocation or panic in the callback.
         unsafe {
-            let mut mask: libc::sigset_t = std::mem::zeroed();
-            libc::sigprocmask(libc::SIG_SETMASK, std::ptr::null(), &mut mask);
+            let mut mask: libc::sigset_t = core::mem::zeroed();
+            libc::sigprocmask(libc::SIG_SETMASK, core::ptr::null(), &mut mask);
             if CHECK_MASK.load(Ordering::Relaxed) {
                 let correct = libc::sigismember(&mask, libc::SIGUSR1) == 1
                     && libc::sigismember(&mask, libc::SIGSEGV) == 0;
@@ -542,7 +542,7 @@ fn signal_probe_child() {
                 rlim_max: 0,
             },
         );
-        let mut action: libc::sigaction = std::mem::zeroed();
+        let mut action: libc::sigaction = core::mem::zeroed();
         libc::sigemptyset(&mut action.sa_mask);
         CHECK_MASK.store(mode == "mask", Ordering::Relaxed);
         if mode == "chain" || mode.ends_with("reset") || mode == "mask" {
@@ -559,20 +559,20 @@ fn signal_probe_child() {
             action.sa_sigaction = libc::SIG_DFL;
         }
         assert_eq!(
-            libc::sigaction(libc::SIGSEGV, &action, std::ptr::null_mut()),
+            libc::sigaction(libc::SIGSEGV, &action, core::ptr::null_mut()),
             0
         );
         if mode == "native-reset" || mode == "roundtrip-reset" {
             if mode == "roundtrip-reset" {
                 // XNU's getter omits ps_sigreset/SA_RESETHAND. Independently
                 // measure that native query/restore boundary without our MMU.
-                let mut queried: libc::sigaction = std::mem::zeroed();
+                let mut queried: libc::sigaction = core::mem::zeroed();
                 assert_eq!(
-                    libc::sigaction(libc::SIGSEGV, std::ptr::null(), &mut queried),
+                    libc::sigaction(libc::SIGSEGV, core::ptr::null(), &mut queried),
                     0
                 );
                 assert_eq!(
-                    libc::sigaction(libc::SIGSEGV, &queried, std::ptr::null_mut()),
+                    libc::sigaction(libc::SIGSEGV, &queried, core::ptr::null_mut()),
                     0
                 );
             }
@@ -593,7 +593,7 @@ fn signal_probe_child() {
         if mode == "default" || mode == "mask" {
             // A synchronous hardware fault preserves the OS handler mask even
             // under TSan, whose deferred user-signal dispatcher changes masks.
-            access::access::<8>(false, std::ptr::null_mut(), bytes.as_mut_ptr());
+            access::access::<8>(false, core::ptr::null_mut(), bytes.as_mut_ptr());
             panic!("non-arena fault was incorrectly swallowed");
         } else {
             libc::raise(libc::SIGSEGV);

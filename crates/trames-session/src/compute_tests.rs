@@ -129,7 +129,8 @@ fn native_compute_auxv_is_distinct_from_audio_capabilities() {
                     audio_input: input,
                     ..Default::default()
                 });
-                let keys: std::collections::BTreeSet<_> = pairs.iter().map(|pair| pair.0).collect();
+                let keys: alloc::collections::BTreeSet<_> =
+                    pairs.iter().map(|pair| pair.0).collect();
                 assert_eq!(keys.len(), pairs.len());
                 assert_eq!(
                     pairs

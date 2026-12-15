@@ -5,11 +5,11 @@ use crate::{
     poll::{Poll, PollOutput},
     RetainedPoll, RetainedSelect,
 };
-use std::{
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use alloc::sync::Arc;
+use core::time::Duration;
+use std::sync::Mutex;
 use trames_memory::CpuMemory;
+use trames_shared::time::Instant;
 use trames_vfs::{
     DirectFd, DirectFds, DirectPoll, Errno, IoSignal, IoSubscription, OfdIdentity, Vfs,
 };
@@ -682,7 +682,7 @@ impl RetainedWait {
         match &self.sources {
             Sources::Poll(p) => p.shares_resources(fds),
             Sources::Select(s) => s.shares_resources(fds),
-            Sources::Epoll(fd) => fds.shares_with(std::iter::once(fd)),
+            Sources::Epoll(fd) => fds.shares_with(core::iter::once(fd)),
         }
     }
 }

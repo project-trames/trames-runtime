@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hosted futex adapter. Kernel tickets retain only scheduler targets, never
 //! Process, Memory or Rc. Notification follows the kernel queue transaction.
+use alloc::{sync::Arc, sync::Weak};
+use core::cell::Cell;
 #[cfg(all(test, trames_interpreter_conformance))]
-use std::sync::atomic::Ordering;
-use std::{
-    cell::Cell,
-    sync::{Arc, Mutex, Weak},
-};
+use core::sync::atomic::Ordering;
+use std::sync::Mutex;
 #[cfg(all(test, trames_interpreter_conformance))]
 use trames_kernel::futex::queue::shard;
 use trames_kernel::futex::queue::{self, Hosted, Selection, Table};
@@ -126,21 +125,24 @@ impl Futexes {
 #[derive(Clone)]
 pub(super) struct Deadline {
     clock: trames_shared::monotonic::Monotonic,
-    at: std::time::Instant,
+    at: trames_shared::time::Instant,
 }
 impl Deadline {
-    pub fn new(at: std::time::Instant, clock: &trames_shared::monotonic::Monotonic) -> Self {
+    pub fn new(
+        at: trames_shared::time::Instant,
+        clock: &trames_shared::monotonic::Monotonic,
+    ) -> Self {
         Self {
             at,
             clock: clock.clone(),
         }
     }
-    pub fn host(&self) -> Option<std::time::Instant> {
+    pub fn host(&self) -> Option<trames_shared::time::Instant> {
         self.clock.host_deadline(self.at)
     }
 }
-impl From<std::time::Instant> for Deadline {
-    fn from(at: std::time::Instant) -> Self {
+impl From<trames_shared::time::Instant> for Deadline {
+    fn from(at: trames_shared::time::Instant) -> Self {
         Self {
             at,
             clock: Default::default(),
@@ -411,7 +413,7 @@ mod tests {
     use super::*;
     struct BatchWake {
         table: Weak<Inner>,
-        singles: std::sync::atomic::AtomicUsize,
+        singles: core::sync::atomic::AtomicUsize,
         batches: Mutex<Vec<Vec<u32>>>,
         reject: u32,
     }
@@ -597,7 +599,7 @@ mod tests {
     }
     struct ReadyWake {
         table: Weak<Inner>,
-        hits: std::sync::atomic::AtomicUsize,
+        hits: core::sync::atomic::AtomicUsize,
     }
     impl trames_shared::IoWake for ReadyWake {
         fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {
@@ -674,7 +676,7 @@ mod tests {
         table.defer_ready(wait.ticket.clone(), retry.clone(), Vec::new());
         assert!(table.source_pending(&new_signal));
         assert!(table.take_source_ready(&new_signal).is_empty());
-        let owner_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let owner_hits = Arc::new(core::sync::atomic::AtomicUsize::new(0));
         let hits = owner_hits.clone();
         let original = Arc::downgrade(&table.0);
         table.bind_owner(Arc::new(move || {
@@ -711,7 +713,7 @@ mod tests {
         table.defer_ready(tickets[0].clone(), retry, Vec::new());
         assert!(signal.ready());
         assert!(wake.hits.load(Ordering::Relaxed) >= 2);
-        let owner_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let owner_hits = Arc::new(core::sync::atomic::AtomicUsize::new(0));
         let hits = owner_hits.clone();
         table.bind_owner(Arc::new(move || {
             hits.fetch_add(1, Ordering::Relaxed);
@@ -839,7 +841,7 @@ mod tests {
         assert!(!filtered.woken() && !private_vm.woken() && !shared.woken());
         let mut ready = Vec::new();
         table.take_ready(&mut ready);
-        let ids: std::collections::BTreeSet<_> = ready.iter().map(|t| t.pid).collect();
+        let ids: alloc::collections::BTreeSet<_> = ready.iter().map(|t| t.pid).collect();
         assert_eq!(ids.len(), 257);
         assert_eq!(ready.len(), 257);
         drop((waits, filtered, private_vm, shared));

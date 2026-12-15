@@ -89,7 +89,7 @@ fn original_uring_context_unwind_restores_policy_files_reader_and_signal_state()
     let reader: Arc<dyn SignalReader> = Arc::new(Reader);
     let descriptors = DirectFds::default().with_signal_reader(Some(reader.clone()));
     paths.view.borrow().file_size_signal.set(true);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
         paths.uring_original(Some(&descriptors), |view| -> Result<()> {
             assert!(view.query.as_ref().unwrap().original);
             assert!(Arc::ptr_eq(

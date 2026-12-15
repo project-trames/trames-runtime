@@ -211,7 +211,7 @@ fn legacy_select_normalizes_timeval_and_pselect_does_not_accept_its_marker() {
     assert!(write);
     assert!(
         deadline.unwrap().saturating_duration_since(clock.now())
-            <= std::time::Duration::from_millis(250)
+            <= core::time::Duration::from_millis(250)
     );
     assert_eq!(
         crate::event_wait::wait_mask(&m, call.number, call.args),

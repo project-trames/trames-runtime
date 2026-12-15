@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Internal Ethernet frames and object-owned switching state; never a host NIC.
 use crate::{NetError, Result};
+use alloc::{collections::BTreeMap, sync::Arc};
+use core::{sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed, time::Duration};
 use parking_lot::RwLock;
-use std::{
-    collections::BTreeMap,
-    sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
-        Arc,
-    },
-    time::{Duration, Instant},
-};
+use trames_shared::time::Instant;
 /// Linux ingress packet classes used by both AF_PACKET and Netfilter.
 #[derive(Clone, Copy, Default)]
 #[repr(u8)]
@@ -335,8 +330,8 @@ pub(crate) enum Action {
 }
 #[derive(Default)]
 pub(crate) struct NeighborCache {
-    pub probing: std::sync::atomic::AtomicBool,
-    pub entries: RwLock<BTreeMap<(u32, std::net::IpAddr), Neighbor>>,
+    pub probing: core::sync::atomic::AtomicBool,
+    pub entries: RwLock<BTreeMap<(u32, core::net::IpAddr), Neighbor>>,
 }
 pub(crate) struct Neighbor {
     pub mac: Option<Mac>,
@@ -350,7 +345,7 @@ impl NeighborCache {
     pub fn forget(&self, index: u32) {
         self.entries.write().retain(|(i, _), _| *i != index);
     }
-    pub fn learn(&self, index: u32, ip: std::net::IpAddr, mac: Mac) -> Vec<(Vec<u8>, u32)> {
+    pub fn learn(&self, index: u32, ip: core::net::IpAddr, mac: Mac) -> Vec<(Vec<u8>, u32)> {
         if ip.is_unspecified() || ip.is_multicast() || mac == [0; 6] {
             return vec![];
         }

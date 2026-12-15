@@ -6,7 +6,7 @@ use super::*;
 
 #[derive(Default)]
 pub(crate) struct NativeUsage {
-    entries: parking_lot::Mutex<std::collections::BTreeMap<usize, (Weak<NativeCharge>, usize)>>,
+    entries: parking_lot::Mutex<alloc::collections::BTreeMap<usize, (Weak<NativeCharge>, usize)>>,
     // A conservative ceiling, including transferred offsets and dead entries
     // until the next query. It never understates this index's native RSS.
     // Only admission, index pruning and clear change it, never guest accesses.
@@ -77,7 +77,7 @@ pub(crate) struct NativeCharge {
     group: Option<Arc<MemoryCgroup>>,
     // Exclude transferred offsets, not a byte count: host residency can change
     // independently after a page has become an ordinary physical lease.
-    materialized: Box<[std::sync::atomic::AtomicU64]>,
+    materialized: Box<[core::sync::atomic::AtomicU64]>,
 }
 impl NativeCharge {
     pub(crate) fn new(range: &Arc<dyn crate::HardwareRange>) -> Arc<Self> {
@@ -92,7 +92,7 @@ impl NativeCharge {
             range: Arc::downgrade(range),
             group,
             materialized: (0..range.len().div_ceil(PAGE_SIZE as usize * 64))
-                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .map(|_| core::sync::atomic::AtomicU64::new(0))
                 .collect(),
         });
         let mut cursor = charge.group.as_deref();

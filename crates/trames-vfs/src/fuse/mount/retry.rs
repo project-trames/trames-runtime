@@ -192,11 +192,11 @@ impl PathRetry {
         impl Drop for Restore<'_> {
             fn drop(&mut self) {
                 self.v.query.as_mut().unwrap().original = self.original;
-                std::mem::swap(&mut self.v.credentials, &mut self.credentials);
+                core::mem::swap(&mut self.v.credentials, &mut self.credentials);
             }
         }
-        let original = std::mem::replace(&mut v.query.as_mut().unwrap().original, true);
-        let credentials = std::mem::replace(&mut v.credentials, self.credentials.clone());
+        let original = core::mem::replace(&mut v.query.as_mut().unwrap().original, true);
+        let credentials = core::mem::replace(&mut v.credentials, self.credentials.clone());
         let scope = Restore {
             v,
             original,
@@ -273,7 +273,7 @@ impl Metadata {
         let restart = self
             .retry
             .as_mut()
-            .is_some_and(|retry| std::mem::take(&mut retry.native_restart));
+            .is_some_and(|retry| core::mem::take(&mut retry.native_restart));
         let mut result = if restart {
             self.restart_path(v).transpose()
         } else {

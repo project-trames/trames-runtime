@@ -2,7 +2,7 @@
 //! An event is created only after the original attr and unknown tail finish.
 use super::*;
 use crate::user_access::View;
-use std::sync::Arc;
+use alloc::sync::Arc;
 use trames_memory::PageFault;
 #[cfg(test)]
 mod tests;

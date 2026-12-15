@@ -8,7 +8,7 @@ use delivery::Gate;
 pub use delivery::{EpollBlocked, EpollDelivery, EpollObservations, EpollPrepareError};
 
 type Observation = ((u32, u64), [u64; 2]);
-type Parent = (std::sync::Weak<LiveEpoll>, (u32, u64));
+type Parent = (alloc::sync::Weak<LiveEpoll>, (u32, u64));
 
 use trames_kernel_files::epoll::Scan;
 pub(super) use trames_kernel_files::epoll::{validate, EXCLUSIVE};
@@ -81,7 +81,7 @@ pub(super) fn inspect(
 pub(super) struct LiveEpoll {
     pub(super) gate: Arc<Gate>,
     pub(super) graph: Arc<epoll_graph::Graph>,
-    open: std::sync::OnceLock<std::sync::Weak<SharedOpenDescription>>,
+    open: std::sync::OnceLock<alloc::sync::Weak<SharedOpenDescription>>,
     watches: RwLock<Arc<Vec<DirectWatch>>>,
     pub(super) cursor: Arc<Mutex<Option<(u32, u64)>>>,
     parents: RwLock<Vec<Parent>>,
@@ -136,7 +136,7 @@ impl LiveEpoll {
         if parents.is_empty() {
             return;
         }
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = alloc::collections::BTreeSet::new();
         let mut pending = parents;
         while let Some(parent) = pending.pop() {
             if !seen.insert(Arc::as_ptr(&parent) as usize) {
@@ -185,7 +185,7 @@ impl LiveEpoll {
                 }
                 if op == 2 {
                     parents.retain(|(parent, at)| {
-                        *at != key || !std::ptr::eq(parent.as_ptr(), Arc::as_ptr(self))
+                        *at != key || !core::ptr::eq(parent.as_ptr(), Arc::as_ptr(self))
                     });
                 }
             }

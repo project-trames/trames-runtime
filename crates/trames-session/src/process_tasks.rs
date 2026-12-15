@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original task-body custody. CPU/View execution does not hold this guard.
 use super::*;
-use std::ops::{Deref, DerefMut};
+use core::ops::{Deref, DerefMut};
 use trames_kernel::sync::try_or_wait;
 use trames_shared::{Custody, OwnedRead, OwnedWrite};
 
@@ -93,7 +93,7 @@ impl AdmissionWait {
 fn obtain<T>(
     acquire: impl FnMut() -> Option<T>,
     subscribe: impl FnOnce(&Arc<trames_shared::IoSignal>) -> Vec<trames_shared::IoSubscription>,
-    target: &std::sync::Weak<dyn trames_shared::IoWake>,
+    target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
     pid: u32,
 ) -> Result<T, AdmissionWait> {
     try_or_wait(acquire, || {
@@ -107,7 +107,7 @@ fn obtain<T>(
 }
 pub(crate) fn admit<C: Cpu>(
     jobs: &[Box<crate::run_queue::Job<C>>],
-    target: &std::sync::Weak<dyn trames_shared::IoWake>,
+    target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
 ) -> Result<Cohort<C>, AdmissionWait> {
     let mut cohort = Cohort {
         _permits: Vec::with_capacity(jobs.len()),
@@ -122,7 +122,7 @@ impl<C: Cpu> Cohort<C> {
     pub fn include(
         &mut self,
         task: &Handle<C>,
-        target: &std::sync::Weak<dyn trames_shared::IoWake>,
+        target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
     ) -> Result<bool, AdmissionWait> {
         let Some(permit) = admit_one(task, 0, target)? else {
             return Ok(false);
@@ -136,7 +136,7 @@ impl<C: Cpu> Cohort<C> {
 pub(crate) fn admit_one<C: Cpu>(
     task: &Handle<C>,
     pid: u32,
-    target: &std::sync::Weak<dyn trames_shared::IoWake>,
+    target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
 ) -> Result<Option<(trames_memory::MemoryAdmission, Admission<C>)>, AdmissionWait> {
     let permit = obtain(
         || task.try_admit(),
@@ -233,7 +233,7 @@ type Entries<C> = Arc<[(u32, Handle<C>)]>;
 struct Members<C: Cpu> {
     tasks: BTreeMap<u32, Handle<C>>,
     snapshot: Option<Entries<C>>,
-    groups: BTreeMap<usize, std::collections::BTreeSet<u32>>,
+    groups: BTreeMap<usize, alloc::collections::BTreeSet<u32>>,
 }
 pub(super) struct Directory<C: Cpu>(
     Arc<parking_lot::Mutex<Members<C>>>,
@@ -451,7 +451,7 @@ impl<C: Cpu> Members<C> {
 /// executors retain Directory directly and can still resolve checked-out tasks.
 pub(super) struct Table<C: Cpu> {
     directory: Directory<C>,
-    excluded: std::rc::Rc<RefCell<std::collections::BTreeSet<u32>>>,
+    excluded: alloc::rc::Rc<RefCell<alloc::collections::BTreeSet<u32>>>,
 }
 impl<C: Cpu> Default for Table<C> {
     fn default() -> Self {
@@ -564,7 +564,7 @@ pub(super) struct Checkout<C: Cpu> {
     value: Option<Write<C>>,
     directory: Directory<C>,
     id: u32,
-    excluded: std::rc::Rc<RefCell<std::collections::BTreeSet<u32>>>,
+    excluded: alloc::rc::Rc<RefCell<alloc::collections::BTreeSet<u32>>>,
 }
 #[cfg(all(test, trames_interpreter_conformance))]
 impl<C: Cpu> Deref for Checkout<C> {

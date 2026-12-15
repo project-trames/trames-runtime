@@ -2,16 +2,11 @@
 //! An existing idle executor drives host readiness. No reactor/service thread.
 //! Each pending call owns a distinct duplicate FD and one-shot registration;
 //! several readers/writers on one open description cannot overwrite each other.
+use crate::time::Instant;
 use crate::IoSignal;
-use std::{
-    collections::BTreeMap,
-    io::{self, Read, Write},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, Weak,
-    },
-    time::Instant,
-};
+use alloc::{collections::BTreeMap, sync::Arc, sync::Weak};
+use core::{sync::atomic::AtomicBool, sync::atomic::Ordering};
+use std::{io, io::Read, io::Write, sync::Mutex};
 use trames_platform::{
     fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
     unix_net::UnixStream,
@@ -171,7 +166,7 @@ impl HostEvents {
         };
         // Callbacks may re-enter the run queue and cancel subscriptions. Never
         // retain the registry or scheduler mutex across notification.
-        let selected = crate::readiness::notify(&signals);
+        let selected = crate::wake::notify(&signals);
         let mut r = self.registrations.lock().unwrap();
         for id in ids {
             let Some(entry) = r.entries.get_mut(&id) else {
@@ -248,7 +243,7 @@ impl Drop for HostSubscription {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::atomic::AtomicUsize, time::Duration};
+    use core::{sync::atomic::AtomicUsize, time::Duration};
     use trames_platform::fd::AsFd;
     struct Target(AtomicUsize);
     impl crate::IoWake for Target {
@@ -496,7 +491,7 @@ mod backend {
                     self.0.as_raw_fd(),
                     libc::EPOLL_CTL_DEL,
                     fd,
-                    std::ptr::null_mut(),
+                    core::ptr::null_mut(),
                 );
             }
         }
@@ -567,9 +562,9 @@ mod backend {
                     self.0.as_raw_fd(),
                     &event,
                     1,
-                    std::ptr::null_mut(),
+                    core::ptr::null_mut(),
                     0,
-                    std::ptr::null(),
+                    core::ptr::null(),
                 )
             } < 0
             {
@@ -584,7 +579,7 @@ mod backend {
             let _ = self.change(fd, write, 0, libc::EV_DELETE);
         }
         pub fn wait(&self, deadline: Option<Instant>) -> io::Result<Vec<u64>> {
-            let mut events: [libc::kevent; 64] = unsafe { std::mem::zeroed() };
+            let mut events: [libc::kevent; 64] = unsafe { core::mem::zeroed() };
             loop {
                 let timeout = deadline.map(|d| {
                     let left = d.saturating_duration_since(Instant::now());
@@ -596,11 +591,11 @@ mod backend {
                 let count = unsafe {
                     libc::kevent(
                         self.0.as_raw_fd(),
-                        std::ptr::null(),
+                        core::ptr::null(),
                         0,
                         events.as_mut_ptr(),
                         events.len() as i32,
-                        timeout.as_ref().map_or(std::ptr::null(), |t| t),
+                        timeout.as_ref().map_or(core::ptr::null(), |t| t),
                     )
                 };
                 if count >= 0 {

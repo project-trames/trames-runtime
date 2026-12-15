@@ -104,7 +104,7 @@ impl Parent {
                 path.link,
             ),
             NamespaceTarget::Walk(mut walk) => {
-                let names = std::mem::take(&mut walk.parts);
+                let names = core::mem::take(&mut walk.parts);
                 let trailing = walk.trailing;
                 (walk, names, trailing, None, None, None)
             }

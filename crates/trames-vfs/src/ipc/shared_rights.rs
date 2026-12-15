@@ -243,7 +243,7 @@ impl DescriptorFactory {
                     fd_table::SlotOpen::Owner(open, ..) => {
                         originals
                             .get_or_insert_with(|| {
-                                std::mem::take(&mut shared)
+                                core::mem::take(&mut shared)
                                     .into_iter()
                                     .map(OpenHandle::Shared)
                                     .collect()

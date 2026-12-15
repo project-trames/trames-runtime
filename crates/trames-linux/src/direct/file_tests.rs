@@ -11,10 +11,10 @@ impl FileExecutor for Queue {
     }
 }
 #[derive(Default)]
-struct Target(std::sync::atomic::AtomicUsize);
+struct Target(core::sync::atomic::AtomicUsize);
 impl IoWake for Target {
     fn wake_io(&self, _: &Arc<IoSignal>) {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 }
 fn t() -> Arc<dyn IoWake> {
@@ -1132,11 +1132,11 @@ fn stream_wait_rearms_original_fds_and_copies_offsets_only_on_commit() {
 }
 
 #[derive(Default)]
-struct FileSignal(std::sync::atomic::AtomicUsize);
+struct FileSignal(core::sync::atomic::AtomicUsize);
 impl trames_vfs::TaskSignal for FileSignal {
     fn raise(&self, signal: u32) {
         assert_eq!(signal, 25);
-        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 }
 #[test]
@@ -1182,7 +1182,7 @@ fn size_failure_notifies_the_source_without_inline_or_native_owner_checkpoint() 
             result
         };
         assert!(matches!(result, IoAttempt::Complete(Err(Errno(27)))));
-        assert_eq!(signal.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(signal.0.load(core::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(v.pread(fd, 8, 0).unwrap(), b"");
         drop((direct, v));
         epoch.finish();

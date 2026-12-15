@@ -37,7 +37,7 @@ impl Vfs {
         if !matches!(key, b"mounts" | b"mountinfo") {
             return None;
         }
-        let pid: u32 = std::str::from_utf8(parts.first()?).ok()?.parse().ok()?;
+        let pid: u32 = core::str::from_utf8(parts.first()?).ok()?.parse().ok()?;
         let pseudo = self.pseudo.borrow();
         let runtime = self.proc_runtime(path, &pseudo.runtime);
         let snapshot = runtime

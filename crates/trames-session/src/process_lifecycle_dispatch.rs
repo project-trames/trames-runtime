@@ -80,7 +80,7 @@ impl<C: Cpu> Lifecycle<C> {
             p.linux.vfs.set_lock_owner(p.tgid);
             let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
             let number = crate::profile::number(&job.work.cpu);
-            let args = std::array::from_fn(|i| crate::profile::argument(&job.work.cpu, i));
+            let args = core::array::from_fn(|i| crate::profile::argument(&job.work.cpu, i));
             let result = self.dispatch_call(epoch, job, p, number, args)?;
             let elapsed = began.elapsed();
             job.stats.elapsed += elapsed;
@@ -103,7 +103,7 @@ impl<C: Cpu> Lifecycle<C> {
                     let outcome = job.checkpoint.take();
                     let done = job.finish_retired(
                         outcome,
-                        epoch.progress.load(std::sync::atomic::Ordering::Relaxed),
+                        epoch.progress.load(core::sync::atomic::Ordering::Relaxed),
                         exit,
                     );
                     epoch.finish_checkpoint_retired(done);
@@ -493,7 +493,7 @@ impl<C: Cpu> Lifecycle<C> {
                             "session operation escaped the shared source dispatcher",
                         ));
                     }
-                    let mut output = Console(std::array::from_fn(|fd| {
+                    let mut output = Console(core::array::from_fn(|fd| {
                         p.linux.vfs.bound_console(fd as u32)
                     }));
                     crate::profile::dispatch_task_untraced(

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Accepted main/interpreter bytes and anonymous page progress survive pressure.
 use super::*;
-use std::sync::Arc;
+use alloc::sync::Arc;
 
 pub struct LoaderFor<A: GuestAbi> {
     abi: PhantomData<A>,

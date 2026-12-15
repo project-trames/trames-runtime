@@ -1,16 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Extend one file's existing data transaction across resource suspension.
 use crate::{IoSignal, IoSubscription, Readiness, ResourcePending, ResourceWait};
-use std::{
-    cell::RefCell,
-    io,
-    marker::PhantomData,
-    rc::Rc,
-    sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
-        Arc,
-    },
+use alloc::{rc::Rc, sync::Arc};
+use core::{
+    cell::RefCell, marker::PhantomData, sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed,
 };
+use std::io;
 
 #[derive(Default)]
 pub struct FileTransaction {
@@ -38,7 +33,7 @@ impl FileTransaction {
         owner == 0
             || CURRENT.with(|current| match current.borrow().as_ref() {
                 Some(Binding::Owner(resource, admitted)) => {
-                    std::ptr::eq(Arc::as_ptr(resource), self) && *admitted == owner
+                    core::ptr::eq(Arc::as_ptr(resource), self) && *admitted == owner
                 }
                 Some(Binding::Writeback) => true,
                 None => false,

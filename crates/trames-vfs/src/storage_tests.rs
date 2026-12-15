@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{sync::atomic::AtomicU64, sync::atomic::Ordering};
+use std::{fs, path::PathBuf};
 static NEXT: AtomicU64 = AtomicU64::new(0);
 #[test]
 fn private_file_capability_survives_reopen_and_revocation_precedes_bytes() {
@@ -658,7 +655,7 @@ fn private_usage_counts_live_objects_once_through_growth_replacement_and_rollbac
         let scanned: u64 = fs
             .inodes
             .iter()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(alloc::sync::Weak::upgrade)
             .map(|node| {
                 let node = node.borrow();
                 match &node.content {
@@ -2094,7 +2091,8 @@ fn data_sync_survives_process_exit_without_vfs_shutdown() {
 
 #[test]
 fn inode_sync_does_not_wait_for_unrelated_inode_metadata() {
-    use std::{sync::mpsc, time::Duration};
+    use core::time::Duration;
+    use std::sync::mpsc;
     let dir = Temp::new();
     let mut v = dir.open();
     v.import_file(b"/target", b"old".to_vec()).unwrap();
@@ -2260,7 +2258,7 @@ fn staged_population_publishes_once_and_restores_checkpointing_after_error_or_pa
     drop(v);
     let mut v = dir.open();
     assert_eq!(v.stat_at(AT_FDCWD, b"/not-published"), Err(Errno(2)));
-    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let panicked = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
         let _ = v.populate_staged::<(), Errno>(|_| panic!("installer interrupted"));
     }));
     assert!(panicked.is_err());

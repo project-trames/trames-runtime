@@ -7,7 +7,7 @@ pub struct DirectTcpFd {
     pub(super) lease: Option<trames_net::TcpLease>,
     pub flags: u32,
     pub(super) status: StatusFlags,
-    pub timeouts: [Option<std::time::Duration>; 2],
+    pub timeouts: [Option<core::time::Duration>; 2],
 }
 impl DirectTcpFd {
     pub fn nonblocking(&self) -> bool {
@@ -17,7 +17,7 @@ impl DirectTcpFd {
 /// Weak full-socket control admission. The socket owns the sole control gate;
 /// no separate VFS publication lock or Files lock covers a native operation.
 #[derive(Clone)]
-pub(super) struct SocketControl(std::sync::Weak<NetSocket>, pub(super) UserNamespace);
+pub(super) struct SocketControl(alloc::sync::Weak<NetSocket>, pub(super) UserNamespace);
 impl SocketControl {
     pub(super) fn new(socket: &Arc<NetSocket>, owner: UserNamespace) -> Self {
         Self(Arc::downgrade(socket), owner)
@@ -256,11 +256,8 @@ mod tests {
         );
         assert_eq!(socket.recv(512, 0).unwrap().data[3] & 15, 1);
     }
-    use std::{
-        io::Read,
-        net::{Ipv4Addr, TcpListener},
-        time::Duration,
-    };
+    use core::{net::Ipv4Addr, time::Duration};
+    use std::{io::Read, net::TcpListener};
     #[test]
     fn control_and_timeout_publication_share_the_existing_admission_transaction() {
         let mut v = Vfs::default();
@@ -343,12 +340,12 @@ mod tests {
             Some(Ok(()))
         );
         peer.write_all(b"x").unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = trames_shared::time::Instant::now() + Duration::from_secs(2);
         while direct.get(fd).unwrap().poll_ready(1) == Some(0) {
-            assert!(std::time::Instant::now() < deadline);
+            assert!(trames_shared::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
-        let count = std::sync::atomic::AtomicUsize::new(0);
+        let count = core::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..8 {
                 let (direct, count) = (&direct, &count);
@@ -601,7 +598,7 @@ mod tests {
         let capture = v.direct_network();
         let factory = v.descriptor_factory();
         let mut client = std::net::TcpStream::connect(socket.local_addr().unwrap()).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = trames_shared::time::Instant::now() + Duration::from_secs(2);
         let failed = loop {
             let factory = factory.clone();
             let result = v.accept_output(fd, 0, |_| {
@@ -614,7 +611,7 @@ mod tests {
             if result != Err(Errno(11)) {
                 break result;
             }
-            assert!(std::time::Instant::now() < deadline);
+            assert!(trames_shared::time::Instant::now() < deadline);
             std::thread::yield_now();
         };
         assert_eq!(failed, Err(Errno(14)));
@@ -627,7 +624,7 @@ mod tests {
             match v.accept(fd, O_CLOEXEC | O_NONBLOCK) {
                 Ok(result) => break result,
                 Err(Errno(11)) => {
-                    assert!(std::time::Instant::now() < deadline);
+                    assert!(trames_shared::time::Instant::now() < deadline);
                     std::thread::yield_now();
                 }
                 other => panic!("{other:?}"),

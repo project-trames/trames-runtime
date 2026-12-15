@@ -2,7 +2,8 @@
 //! Linux host IPv4 UDP error queues, copied into the shared guest message model.
 //! No guest pointer or ancillary layout is passed to the host kernel.
 use super::*;
-use std::{mem, os::fd::RawFd};
+use core::mem;
+use std::os::fd::RawFd;
 
 pub(super) fn enable(fd: RawFd, enabled: bool) -> Result<()> {
     let value = i32::from(enabled);
@@ -77,7 +78,7 @@ pub(super) fn receive(fd: RawFd, count: usize, flags: u32, controls: u32) -> Res
     };
     // SAFETY: the returned byte length was checked against initialized storage.
     let bytes = unsafe {
-        std::slice::from_raw_parts(ancillary.as_ptr().cast::<u8>(), msg.msg_controllen as usize)
+        core::slice::from_raw_parts(ancillary.as_ptr().cast::<u8>(), msg.msg_controllen as usize)
     };
     let header_len = unsafe { libc::CMSG_LEN(0) } as usize;
     let mut offset = 0;
@@ -86,8 +87,9 @@ pub(super) fn receive(fd: RawFd, count: usize, flags: u32, controls: u32) -> Res
     let mut original_destination = None;
     while bytes.len().saturating_sub(offset) >= mem::size_of::<libc::cmsghdr>() {
         // SAFETY: complete native header within the bounded returned prefix.
-        let header =
-            unsafe { std::ptr::read_unaligned(bytes.as_ptr().add(offset).cast::<libc::cmsghdr>()) };
+        let header = unsafe {
+            core::ptr::read_unaligned(bytes.as_ptr().add(offset).cast::<libc::cmsghdr>())
+        };
         let cmsg_len = header.cmsg_len as usize;
         if cmsg_len < header_len || cmsg_len > bytes.len() - offset {
             return Err(NetError(5));

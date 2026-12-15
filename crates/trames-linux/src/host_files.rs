@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Authorized embedding I/O on the existing disk pool. Jobs retain original
 //! resources and owned host operands; no guest CPU or pointer crosses this API.
-use std::sync::Arc;
+use alloc::sync::Arc;
 pub use trames_memory::layout::{Layout as HostFileLayout, LayoutExclusive as HostFileAdmission};
 pub use trames_memory::PageWait as HostFileWait;
 

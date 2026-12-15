@@ -592,7 +592,7 @@ impl Vfs {
         let old_ctime = {
             let mut n = node.borrow_mut();
             n.links -= 1;
-            std::mem::replace(&mut n.times[2], now)
+            core::mem::replace(&mut n.times[2], now)
         };
         let mut fs = filesystem.borrow_mut();
         fs.paths.remove(&p.key);

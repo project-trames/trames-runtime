@@ -8,7 +8,7 @@ use trames_platform::fs::FileExt;
 /// unlinked object nor keep a store locked after its last guest/job reference.
 #[derive(Default)]
 pub struct DiskReadCache {
-    entries: Vec<(std::sync::Weak<storage::DiskBacking>, bool, Arc<File>)>,
+    entries: Vec<(alloc::sync::Weak<storage::DiskBacking>, bool, Arc<File>)>,
 }
 impl DiskReadCache {
     pub(super) fn file(

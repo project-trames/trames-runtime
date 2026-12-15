@@ -2,10 +2,9 @@
 //! Anonymous missing faults share the original mm and PageWait with CPU,
 //! native and syscall users. No execution thread waits inside this resource.
 use crate::*;
-use std::{
-    collections::VecDeque,
-    sync::{atomic::AtomicBool, Mutex, Weak},
-};
+use alloc::{collections::VecDeque, sync::Weak};
+use core::sync::atomic::AtomicBool;
+use std::sync::Mutex;
 #[cfg(test)]
 mod tests;
 
@@ -13,7 +12,7 @@ thread_local! {
     static USER: Cell<bool> = const { Cell::new(false) };
     static RESOLVING: Cell<bool> = const { Cell::new(false) };
 }
-pub struct UserAccessScope(bool, std::marker::PhantomData<std::rc::Rc<()>>);
+pub struct UserAccessScope(bool, core::marker::PhantomData<alloc::rc::Rc<()>>);
 impl UserAccessScope {
     #[inline]
     pub fn for_memory(memory: &impl CpuMemory) -> Option<Self> {
@@ -21,7 +20,7 @@ impl UserAccessScope {
     }
     #[inline]
     pub fn enter() -> Self {
-        Self(USER.with(|v| v.replace(true)), std::marker::PhantomData)
+        Self(USER.with(|v| v.replace(true)), core::marker::PhantomData)
     }
 }
 impl Drop for UserAccessScope {

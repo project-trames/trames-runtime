@@ -2,8 +2,8 @@
 //! Physical slots are shared only inside a frozen worker epoch. Replacing a
 //! still-owned slot advances its physical window, preserving retained views.
 use super::*;
+use alloc::sync::Weak;
 use parking_lot::Mutex;
-use std::sync::Weak;
 
 pub(crate) struct Slot {
     pub(crate) owner: Arc<host::Mapping>,
@@ -26,7 +26,7 @@ impl Slot {
         // SAFETY: Pool returns a new slot only when no earlier owner can still
         // observe its bytes. Initialization finishes before frame publication.
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.pointer(), P);
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.pointer(), P);
         }
     }
     pub fn initialize_zero(&self) {
@@ -339,7 +339,7 @@ mod tests {
             let slot = remote.slot(2, 0).unwrap();
             tx.send(slot).unwrap();
         });
-        let slot = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let slot = rx.recv_timeout(core::time::Duration::from_secs(5)).unwrap();
         join.join().unwrap();
         assert!(Arc::ptr_eq(&pool.windows.lock()[&(1, 0)], &window));
         drop(held);
@@ -365,7 +365,7 @@ mod tests {
         assert!(!reused.fresh);
         reused.initialize_zero();
         // SAFETY: retained exclusive unpublished test slots.
-        assert!(unsafe { std::slice::from_raw_parts(reused.pointer(), P) }
+        assert!(unsafe { core::slice::from_raw_parts(reused.pointer(), P) }
             .iter()
             .all(|&b| b == 0));
         peer.initialize_zero();

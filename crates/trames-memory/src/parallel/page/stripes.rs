@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One immutable lock domain, selected only at complete quiescent admission.
-use std::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 // Apple has 128-byte data cache lines. 64-byte padding still makes neighboring
 // stripes share a physical line there (including our Linux VM on that host).
 #[repr(C, align(128))]
@@ -8,7 +8,7 @@ struct Stripe(AtomicU64);
 pub(super) struct Stripes([Stripe; 8]);
 impl Stripes {
     pub(super) fn new() -> Self {
-        Self(std::array::from_fn(|_| Stripe(AtomicU64::new(0))))
+        Self(core::array::from_fn(|_| Stripe(AtomicU64::new(0))))
     }
     #[cfg(feature = "native-code")]
     pub(super) fn pointer(&self) -> *const AtomicU64 {
@@ -43,7 +43,7 @@ impl Stripes {
         let mut attempts = 0;
         while !self.try_lock(mask) {
             if attempts < 16 {
-                std::hint::spin_loop();
+                core::hint::spin_loop();
                 attempts += 1;
             } else {
                 std::thread::yield_now();
@@ -105,7 +105,8 @@ impl Stripes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Barrier};
+    use alloc::sync::Arc;
+    use std::sync::Barrier;
     #[test]
     fn disjoint_cachelines_hold_different_words_without_a_failed_lock() {
         let stripes = Arc::new(Stripes::new());
@@ -126,7 +127,7 @@ mod tests {
                 });
             }
         });
-        assert_eq!(std::mem::size_of::<Stripes>(), 1024);
+        assert_eq!(core::mem::size_of::<Stripes>(), 1024);
         for i in 1..8 {
             assert_eq!(
                 (&stripes.0[i].0 as *const _ as usize) - (&stripes.0[i - 1].0 as *const _ as usize),
@@ -179,7 +180,7 @@ mod tests {
 
     #[test]
     fn striped_hardware_callback_unwind_releases_the_same_gate_and_regions() {
-        use std::cell::UnsafeCell;
+        use core::cell::UnsafeCell;
         struct Storage {
             bytes: UnsafeCell<[u8; 4096]>,
             borrowed: AtomicU64,
@@ -215,7 +216,7 @@ mod tests {
             })
             .unwrap()
         };
-        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let unwind = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             page.with_write(63, 2, |bytes| {
                 assert_eq!(storage.borrowed.load(Ordering::Relaxed), 1);
                 bytes.copy_from_slice(&[73, 91]);

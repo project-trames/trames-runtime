@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Mutex,
-};
+use core::{sync::atomic::AtomicUsize, sync::atomic::Ordering};
+use std::sync::Mutex;
 use trames_memory::{Memory, MemoryError, PageBacking, Permissions, SharedPage, PAGE_SIZE};
 
 struct Probe {
@@ -218,7 +216,7 @@ fn mapped_sync_error_unwind_and_closed_pool_release_admissions_and_stop_the_suff
             drop(admission);
         } else {
             let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.run(admission)));
+                std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| work.run(admission)));
             assert_eq!(result.is_err(), mode == -1);
         }
         assert!(wait.signal.ready());

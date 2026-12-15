@@ -83,7 +83,7 @@ fn opposite_nested_adds_join_foreign_original_graphs_without_a_cycle() {
         let results: Vec<_> = (0..2)
             .map(|_| {
                 receive
-                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .recv_timeout(core::time::Duration::from_secs(5))
                     .unwrap()
             })
             .collect();
@@ -146,7 +146,7 @@ fn nested_graph_churn_and_flat_mod_do_not_lock_recursive_watch_state() {
     }
     for _ in 0..3 {
         receive
-            .recv_timeout(std::time::Duration::from_secs(10))
+            .recv_timeout(core::time::Duration::from_secs(10))
             .unwrap();
     }
     for worker in workers {

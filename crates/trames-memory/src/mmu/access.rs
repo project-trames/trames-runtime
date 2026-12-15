@@ -53,7 +53,7 @@ fn fixups() -> &'static [[usize; 2]] {
     // SAFETY: linker-defined, aligned pairs of native addresses, immutable after
     // loader relocation. The sentinel ensures the section always exists.
     let entries =
-        unsafe { std::slice::from_raw_parts(begin as *const [usize; 2], (end - begin) / 16) };
+        unsafe { core::slice::from_raw_parts(begin as *const [usize; 2], (end - begin) / 16) };
     entries
 }
 pub(super) fn recovery(pc: usize) -> Option<usize> {
@@ -116,7 +116,7 @@ pub(crate) unsafe fn access<const N: usize>(write: bool, target: *mut u8, bytes:
         let mut input = [0; 8];
         // SAFETY: the input buffer contains N bytes and input has room for N.
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes, input.as_mut_ptr(), N);
+            core::ptr::copy_nonoverlapping(bytes, input.as_mut_ptr(), N);
         }
         let value = u64::from_le_bytes(input);
         #[cfg(target_arch = "aarch64")]
@@ -151,7 +151,7 @@ pub(crate) unsafe fn access<const N: usize>(write: bool, target: *mut u8, bytes:
     if ok {
         // SAFETY: output is written only after a successful complete load.
         unsafe {
-            std::ptr::copy_nonoverlapping(value.to_le_bytes().as_ptr(), bytes, N);
+            core::ptr::copy_nonoverlapping(value.to_le_bytes().as_ptr(), bytes, N);
         }
     }
     ok
@@ -164,7 +164,7 @@ unsafe fn vector(write: bool, target: *mut u8, bytes: *mut u8) -> bool {
         use core::arch::aarch64::uint8x16_t;
         if write {
             // SAFETY: the trusted Rust buffer has a complete unaligned vector.
-            let value = unsafe { std::ptr::read_unaligned(bytes.cast::<uint8x16_t>()) };
+            let value = unsafe { core::ptr::read_unaligned(bytes.cast::<uint8x16_t>()) };
             unsafe {
                 asm!(concat!("2: str {value:q}, [{pointer}]\nmov {ok:w}, #1\nb 4f\n3: mov {ok:w}, #0\n4:\n",table!()),
                 pointer=in(reg) target,value=in(vreg) value,ok=lateout(reg) ok,options(nostack));
@@ -177,7 +177,7 @@ unsafe fn vector(write: bool, target: *mut u8, bytes: *mut u8) -> bool {
             }
             if ok != 0 {
                 unsafe {
-                    std::ptr::write_unaligned(bytes.cast::<uint8x16_t>(), value);
+                    core::ptr::write_unaligned(bytes.cast::<uint8x16_t>(), value);
                 }
             }
         }
@@ -186,7 +186,7 @@ unsafe fn vector(write: bool, target: *mut u8, bytes: *mut u8) -> bool {
     {
         use core::arch::x86_64::__m128i;
         if write {
-            let value = unsafe { std::ptr::read_unaligned(bytes.cast::<__m128i>()) };
+            let value = unsafe { core::ptr::read_unaligned(bytes.cast::<__m128i>()) };
             unsafe {
                 asm!(concat!("2: movdqu xmmword ptr [{pointer}], {value}\nmov {ok:e}, 1\njmp 4f\n3: xor {ok:e}, {ok:e}\n4:\n",table!()),
                 pointer=in(reg) target,value=in(xmm_reg) value,ok=lateout(reg) ok,options(nostack));
@@ -199,7 +199,7 @@ unsafe fn vector(write: bool, target: *mut u8, bytes: *mut u8) -> bool {
             }
             if ok != 0 {
                 unsafe {
-                    std::ptr::write_unaligned(bytes.cast::<__m128i>(), value);
+                    core::ptr::write_unaligned(bytes.cast::<__m128i>(), value);
                 }
             }
         }

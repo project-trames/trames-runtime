@@ -219,13 +219,9 @@ impl<C, S: Source> Receipt<C, S, Infallible> {
 mod tests {
     extern crate std;
     use super::*;
-    use std::{
-        sync::{
-            atomic::{AtomicUsize, Ordering::Relaxed},
-            Arc, Barrier, Mutex,
-        },
-        thread,
-    };
+    use alloc::sync::Arc;
+    use core::{sync::atomic::AtomicUsize, sync::atomic::Ordering::Relaxed};
+    use std::{sync::Barrier, sync::Mutex, thread};
     #[derive(Clone)]
     struct Target {
         wake: Arc<AtomicUsize>,
@@ -346,7 +342,7 @@ mod tests {
                 .is_none());
                 assert!(Single::bind_pending(&slot, target.clone(), snapshot).is_ok());
                 *n += 1;
-                Some(std::boxed::Box::new(7))
+                Some(alloc::boxed::Box::new(7))
             },
             |_| unreachable!(),
         )

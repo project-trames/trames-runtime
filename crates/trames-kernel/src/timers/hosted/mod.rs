@@ -5,16 +5,15 @@ mod call;
 mod cpu;
 use super::{Arm, DeadlineQueue, Event, Input, State, Times};
 use crate::signal::{IoDirectory, IoTask, TimerTarget};
+use alloc::{collections::BTreeMap, sync::Arc, sync::Weak};
 pub use call::Call;
+use core::time::Duration;
 use cpu::CpuClock;
 pub(crate) use cpu::CpuSchedule;
 pub use cpu::CpuSleep;
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex, MutexGuard, RwLock, Weak},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
+use std::{sync::Mutex, sync::MutexGuard, sync::RwLock};
 use trames_memory::CpuMemory;
+use trames_shared::{time::Instant, time::SystemTime, time::UNIX_EPOCH};
 type Output = crate::user_access::WriteBack<32>;
 use trames_vfs::{Errno, PidNamespace};
 
@@ -446,7 +445,7 @@ impl Timers {
 mod tests {
     use super::*;
     use crate::signal::IoTask;
-    use std::sync::atomic::Ordering;
+    use core::sync::atomic::Ordering;
     use trames_memory::{Memory, Permissions, PAGE_SIZE};
     pub(super) fn setup() -> (Timers, Arc<IoDirectory>, Arc<IoTask>, Memory) {
         let directory = Arc::new(IoDirectory::default());
@@ -672,7 +671,7 @@ mod tests {
         struct Probe {
             timers: Weak<Timers>,
             id: i32,
-            count: std::sync::atomic::AtomicUsize,
+            count: core::sync::atomic::AtomicUsize,
         }
         impl TimerWake for Probe {
             fn timers_changed(&self) {
@@ -756,7 +755,7 @@ mod tests {
         let mut delivered = ids.map(|_| task.process().take(14).unwrap().timer.unwrap().0);
         delivered.sort_unstable();
         assert_eq!(delivered, ids);
-        let expected: std::collections::BTreeSet<_> = ids
+        let expected: alloc::collections::BTreeSet<_> = ids
             .into_iter()
             .map(|id| {
                 (

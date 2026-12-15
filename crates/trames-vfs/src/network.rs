@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use std::net::SocketAddr;
+use core::net::SocketAddr;
 /// One syscall's accepted original network OFD, independent of numeric reuse.
 #[derive(Clone)]
 pub struct SocketOperation(pub(super) Arc<SharedOpenDescription>);
@@ -13,7 +13,7 @@ impl TunOperation {
         &self.namespace
     }
 }
-impl std::ops::Deref for TunOperation {
+impl core::ops::Deref for TunOperation {
     type Target = trames_net::tun::Connection;
     fn deref(&self) -> &Self::Target {
         &self.file
@@ -23,7 +23,7 @@ pub enum SocketControlOperation {
     Network(SocketOperation),
     Unix(LocalOperation),
 }
-impl std::ops::Deref for SocketOperation {
+impl core::ops::Deref for SocketOperation {
     type Target = NetSocket;
     fn deref(&self) -> &Self::Target {
         self.0.socket.as_deref().expect("network OFD")
@@ -223,7 +223,7 @@ impl Control {
         if bytes.len() > 4096 || offset != 0 {
             return Err(Errno(22));
         }
-        let text = std::str::from_utf8(bytes).map_err(|_| Errno(22))?;
+        let text = core::str::from_utf8(bytes).map_err(|_| Errno(22))?;
         if let Sysctl::Ip(knob) = self.kind {
             self.namespace
                 .network
@@ -330,8 +330,8 @@ impl Vfs {
     }
     pub fn map_network_host_ip(
         &self,
-        virtual_ip: std::net::IpAddr,
-        host_ip: std::net::IpAddr,
+        virtual_ip: core::net::IpAddr,
+        host_ip: core::net::IpAddr,
     ) -> Result<()> {
         self.network
             .map_host_ip(virtual_ip, host_ip)
@@ -379,7 +379,7 @@ impl Vfs {
     pub fn set_network_device_ipv4(
         &self,
         index: u32,
-        address: Option<std::net::Ipv4Addr>,
+        address: Option<core::net::Ipv4Addr>,
         prefix: Option<u8>,
     ) -> Result<()> {
         if !self
@@ -412,7 +412,7 @@ impl Vfs {
     /// Trusted embedder control; guest socket and netlink paths cannot grant it.
     pub fn publish_host_port(
         &self,
-        host: std::net::SocketAddr,
+        host: core::net::SocketAddr,
         port: u16,
         kind: u32,
     ) -> Result<()> {
@@ -420,7 +420,7 @@ impl Vfs {
             .publish_port(host, port, kind)
             .map_err(|e| Errno(e.0))
     }
-    pub fn unpublish_host_port(&self, host: std::net::SocketAddr, kind: u32) -> Result<()> {
+    pub fn unpublish_host_port(&self, host: core::net::SocketAddr, kind: u32) -> Result<()> {
         self.network
             .unpublish_port(host, kind)
             .map_err(|e| Errno(e.0))
@@ -602,11 +602,11 @@ mod tests {
         replacement.listen(4).unwrap();
         assert_ne!(replacement.local_addr().unwrap(), address);
         let _peer = std::net::TcpStream::connect(address).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = trames_shared::time::Instant::now() + core::time::Duration::from_secs(2);
         let (accepted, _) = loop {
             match v.accept_socket_output(&original, O_NONBLOCK, |_| Ok(())) {
-                Err(Errno(11)) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(1))
+                Err(Errno(11)) if trames_shared::time::Instant::now() < deadline => {
+                    std::thread::sleep(core::time::Duration::from_millis(1))
                 }
                 result => break result.unwrap(),
             }
@@ -692,12 +692,12 @@ mod tests {
         v.seek(fd, 0, 0).unwrap();
         let text = v.read(fd, 128).unwrap();
         assert_eq!(
-            std::str::from_utf8(&text)
+            core::str::from_utf8(&text)
                 .unwrap()
                 .trim()
-                .parse::<std::net::Ipv6Addr>()
+                .parse::<core::net::Ipv6Addr>()
                 .unwrap(),
-            "fdaa::1".parse::<std::net::Ipv6Addr>().unwrap()
+            "fdaa::1".parse::<core::net::Ipv6Addr>().unwrap()
         );
         let original = v.network.clone();
         v.unshare_net().unwrap();
@@ -706,13 +706,13 @@ mod tests {
         assert_eq!(v.write(fd, b"fdaa::2"), Err(Errno(13)));
         assert_eq!(
             original.stable_secret(2).unwrap(),
-            "fdaa::1".parse::<std::net::Ipv6Addr>().unwrap()
+            "fdaa::1".parse::<core::net::Ipv6Addr>().unwrap()
         );
         v.credentials = Credentials::default();
         v.write(fd, b"fdaa::3").unwrap();
         assert_eq!(
             original.stable_secret(2).unwrap(),
-            "fdaa::3".parse::<std::net::Ipv6Addr>().unwrap()
+            "fdaa::3".parse::<core::net::Ipv6Addr>().unwrap()
         );
         assert!(!v.network.is_managed_uplink());
     }
@@ -829,15 +829,16 @@ mod tests {
                     Some(&address),
                 )
                 .unwrap();
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let deadline =
+                    trames_shared::time::Instant::now() + core::time::Duration::from_secs(2);
                 loop {
                     let ready = v.epoll_wait(ep, 1, |_, _| Ok(None)).unwrap();
                     if !ready.is_empty() {
                         assert_eq!(ready, vec![(1, 7)]);
                         break;
                     }
-                    assert!(std::time::Instant::now() < deadline);
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    assert!(trames_shared::time::Instant::now() < deadline);
+                    std::thread::sleep(core::time::Duration::from_millis(1));
                 }
                 assert_eq!(v.read(fd, 3).unwrap(), text);
             }
@@ -865,9 +866,9 @@ mod tests {
                     .unwrap();
                 let dest = SocketAddr::new(
                     if v6 {
-                        std::net::Ipv6Addr::LOCALHOST.into()
+                        core::net::Ipv6Addr::LOCALHOST.into()
                     } else {
-                        std::net::Ipv4Addr::LOCALHOST.into()
+                        core::net::Ipv4Addr::LOCALHOST.into()
                     },
                     receiver.local_addr().unwrap().port(),
                 );
@@ -878,12 +879,13 @@ mod tests {
                     address: dest.ip(),
                     interface: 1,
                 };
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let deadline =
+                    trames_shared::time::Instant::now() + core::time::Duration::from_secs(2);
                 let peek = loop {
                     match receiver.recv(100, 2) {
                         Ok(r) => break r,
                         Err(trames_net::NetError(11)) => {
-                            assert!(std::time::Instant::now() < deadline);
+                            assert!(trames_shared::time::Instant::now() < deadline);
                             std::thread::yield_now();
                         }
                         Err(e) => panic!("{e}"),
@@ -903,7 +905,7 @@ mod tests {
                             break;
                         }
                         Err(trames_net::NetError(11)) => {
-                            assert!(std::time::Instant::now() < deadline);
+                            assert!(trames_shared::time::Instant::now() < deadline);
                             std::thread::yield_now();
                         }
                         Err(e) => panic!("{e}"),

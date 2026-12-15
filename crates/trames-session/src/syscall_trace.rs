@@ -45,7 +45,7 @@ impl Trace {
         if self
             .0
             .as_mut()
-            .is_some_and(|s| std::mem::take(&mut s.pause_restart))
+            .is_some_and(|s| core::mem::take(&mut s.pause_restart))
             && cpu.syscall_result() == 0u64.wrapping_sub(514)
         {
             if caught {
@@ -166,8 +166,8 @@ impl State {
         }
     }
 }
-impl std::fmt::Display for Outcome {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Outcome {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Return(value) => write!(f, "{}", *value as i64),
             Self::Replaced => f.write_str("suspended/replaced"),
@@ -178,7 +178,8 @@ impl std::fmt::Display for Outcome {
 }
 impl Call {
     fn write(&self, line: &mut String, result: Outcome) {
-        use std::{fmt::Write as _, io::Write as _};
+        use core::fmt::Write as _;
+        use std::io::Write as _;
         line.clear();
         // Stderr is unbuffered. Format once in the original task's reusable
         // scratch, then issue one line write instead of a host write per field.

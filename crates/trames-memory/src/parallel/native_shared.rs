@@ -158,13 +158,13 @@ impl View {
         // same-page masks first, so opposing/aliased ranges cannot self-deadlock.
         pages[..page_count].sort_unstable_by_key(|p| p.unwrap().page.identity);
         let mut leases = Leases {
-            guards: std::array::from_fn(|_| None),
+            guards: core::array::from_fn(|_| None),
             written: [None; 4],
         };
         for (i, p) in pages[..page_count].iter().flatten().enumerate() {
             leases.guards[i] = Some(p.page.raw_mask(p.mask));
         }
-        let mut exports: [Option<SharedNativePage>; 4] = std::array::from_fn(|_| None);
+        let mut exports: [Option<SharedNativePage>; 4] = core::array::from_fn(|_| None);
         for (i, p) in pages[..page_count].iter().flatten().enumerate() {
             exports[i] = Some(leases.guards[i].as_ref()?.native_ram_mask(p.write_mask)?);
         }
@@ -246,12 +246,12 @@ mod tests {
         unsafe {
             crate::raw::copy(
                 pointer as *const u8,
-                std::ptr::from_mut(&mut value).cast(),
+                core::ptr::from_mut(&mut value).cast(),
                 8,
             )
         };
         value = value.wrapping_add(1);
-        unsafe { crate::raw::copy(std::ptr::from_ref(&value).cast(), pointer as *mut u8, 8) };
+        unsafe { crate::raw::copy(core::ptr::from_ref(&value).cast(), pointer as *mut u8, 8) };
     }
     #[test]
     fn shared_export_preserves_an_incumbent_slice_bit_on_contention() {
@@ -380,7 +380,7 @@ mod tests {
             .unwrap()
             .clone();
         let before = page.revision();
-        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let out = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| unsafe {
             v.cpu_native_shared_batch(&[range(0x40000)], |p| {
                 increment(p[0]);
                 panic!("batch callback unwind");

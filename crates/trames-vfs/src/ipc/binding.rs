@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Inodes retain a shared weak identity, never a local socket control object.
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 struct Identity(AtomicBool);
 
@@ -50,7 +50,7 @@ impl Drop for BindLease {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct PathBinding(std::sync::Weak<Identity>);
+pub(crate) struct PathBinding(alloc::sync::Weak<Identity>);
 impl PathBinding {
     pub(super) fn is_live(&self) -> bool {
         self.0
@@ -68,7 +68,7 @@ impl PathBinding {
 /// including after unshare/setns(CLONE_NEWNET):
 /// pathname sockets belong to the filesystem, unlike abstract socket names.
 #[derive(Clone, Default)]
-pub(crate) struct PathBindings(Arc<SharedCell<BTreeMap<usize, std::sync::Weak<LocalResource>>>>);
+pub(crate) struct PathBindings(Arc<SharedCell<BTreeMap<usize, alloc::sync::Weak<LocalResource>>>>);
 impl PathBindings {
     pub(super) fn bind(&self, socket: &Arc<LocalResource>) -> OwnedBinding {
         let identity = Arc::new(Identity(AtomicBool::new(true)));
@@ -90,7 +90,7 @@ impl PathBindings {
         self.0
             .borrow()
             .get(&path.key())
-            .and_then(std::sync::Weak::upgrade)
+            .and_then(alloc::sync::Weak::upgrade)
     }
 }
 

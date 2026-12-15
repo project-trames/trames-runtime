@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Retained external resource bytes use the same shared-page memory model.
 use crate::*;
-use std::sync::Arc;
+use alloc::sync::Arc;
 
 struct ImportedPage(Arc<SharedPage>, u64, bool);
 impl PageBacking for ImportedPage {
@@ -34,7 +34,7 @@ impl PageBacking for ImportedPage {
     fn native_resident(&self) -> bool {
         true
     }
-    fn hardware_write_epoch(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
+    fn hardware_write_epoch(&self) -> Option<Arc<core::sync::atomic::AtomicU64>> {
         self.0.external_write_epoch()
     }
     fn publish_write(&self, _: usize, _: usize) -> Result<(), MemoryError> {
@@ -173,10 +173,8 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        alloc::{alloc_zeroed, dealloc, Layout},
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use alloc::{alloc::alloc_zeroed, alloc::dealloc};
+    use core::{alloc::Layout, sync::atomic::AtomicUsize, sync::atomic::Ordering};
     struct Owner {
         pointer: usize,
         layout: Layout,
@@ -282,9 +280,9 @@ mod tests {
         assert!(memory.protect(0x10000, PAGE_SIZE, Permissions::RW).is_err());
         // Even direct safe SharedPage consumers cannot create mutable references
         // into physically read-only native memory.
-        assert!(std::panic::catch_unwind(
-            std::panic::AssertUnwindSafe(|| page.copy_write(0, &[1]))
-        )
+        assert!(std::panic::catch_unwind(core::panic::AssertUnwindSafe(
+            || page.copy_write(0, &[1])
+        ))
         .is_err());
         assert_eq!(unsafe { pointer.read_volatile() }, 23);
         drop(page);
@@ -351,7 +349,7 @@ mod tests {
     }
     #[test]
     fn hardware_data_publication_uses_one_allocation_epoch_and_preserves_reservations() {
-        let revision = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let revision = Arc::new(core::sync::atomic::AtomicU64::new(0));
         let mapping =
             mapping(Arc::new(AtomicUsize::new(0))).with_external_revision(revision.clone());
         let mut memory = Memory::default();
@@ -406,7 +404,7 @@ mod tests {
     }
     #[test]
     fn external_publication_invalidates_serial_worker_code_and_exclusive_tokens() {
-        let revision = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let revision = Arc::new(core::sync::atomic::AtomicU64::new(0));
         let mapping =
             mapping(Arc::new(AtomicUsize::new(0))).with_external_revision(revision.clone());
         let pointer = mapping.pointer();

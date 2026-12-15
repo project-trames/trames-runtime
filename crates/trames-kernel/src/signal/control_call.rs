@@ -2,12 +2,12 @@
 //! Retain the original task and action table while a signal control waits.
 use super::*;
 use crate::user_access::{Failure, View};
-use std::sync::Arc;
+use alloc::sync::Arc;
 use trames_memory::PageFault;
 
 pub type ControlCall = ControlCallFor<trames_execution::Aarch64Abi>;
 pub struct ControlCallFor<A: trames_memory::UserAbi> {
-    abi: std::marker::PhantomData<A>,
+    abi: core::marker::PhantomData<A>,
     operation: ControlOperation,
     actions: Actions,
     directory: Arc<IoDirectory>,
@@ -24,7 +24,7 @@ impl<A: trames_memory::UserAbi> ControlCallFor<A> {
         directory: Arc<IoDirectory>,
     ) -> Self {
         Self {
-            abi: std::marker::PhantomData,
+            abi: core::marker::PhantomData,
             operation: ControlOperation::new(number, args, sp),
             actions,
             directory,
@@ -81,7 +81,7 @@ struct Owner<'a, A> {
     entry_mask: u64,
     actions: &'a Actions,
     directory: &'a IoDirectory,
-    abi: std::marker::PhantomData<A>,
+    abi: core::marker::PhantomData<A>,
 }
 impl<A: trames_memory::UserAbi> Controls for Owner<'_, A> {
     type Locks = crate::sync::Hosted;

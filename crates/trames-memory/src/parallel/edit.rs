@@ -95,7 +95,7 @@ impl Memory {
         );
         if matches!(edit, AnonymousEdit::Unmap | AnonymousEdit::Protect(_)) {
             let mut reserved = snapshot.reservations.write();
-            let mut old = vma_policy::Ranges(std::mem::take(&mut *reserved));
+            let mut old = vma_policy::Ranges(core::mem::take(&mut *reserved));
             old.remove(address, end);
             *reserved = old.0;
         }
@@ -105,7 +105,7 @@ impl Memory {
         let change = address..end;
         snapshot
             .anonymous
-            .note_changes(std::slice::from_ref(&change), new_backing_identity());
+            .note_changes(core::slice::from_ref(&change), new_backing_identity());
         snapshot
             .mapping
             .publish(&snapshot.tlb_epoch, change, retired);
@@ -139,7 +139,7 @@ mod tests {
         fn concurrent_mappings(&self) -> bool {
             true
         }
-        fn invalidate_mappings(&self, _: std::ops::Range<u64>) -> Result<u64, MemoryError> {
+        fn invalidate_mappings(&self, _: core::ops::Range<u64>) -> Result<u64, MemoryError> {
             Ok(self.edits.fetch_add(1, Ordering::Relaxed) + 1)
         }
         fn complete_mapping_edit(&self, _: u64) -> Result<(), MemoryError> {
@@ -310,7 +310,7 @@ mod tests {
         let slot = parked.translations.entry(BASE) as *const _;
         let collision = (BASE + PAGE_SIZE..BASE + 10 * 1024 * 1024)
             .step_by(PAGE_SIZE as usize)
-            .find(|&at| std::ptr::eq(parked.translations.entry(at), slot))
+            .find(|&at| core::ptr::eq(parked.translations.entry(at), slot))
             .unwrap();
         parked.read_array::<8>(collision).unwrap();
         memory

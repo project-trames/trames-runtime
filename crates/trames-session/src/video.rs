@@ -15,7 +15,7 @@ pub(super) fn image_call(
     }
     let record = memory.read_array::<128>(at)?;
     let a: [u64; 16] =
-        std::array::from_fn(|i| u64::from_le_bytes(record[i * 8..i * 8 + 8].try_into().unwrap()));
+        core::array::from_fn(|i| u64::from_le_bytes(record[i * 8..i * 8 + 8].try_into().unwrap()));
     let (images, output) = if op == trames_video::EXPORT_FRAME {
         let frame = match context.frame(a[0]) {
             Ok(frame) => frame,

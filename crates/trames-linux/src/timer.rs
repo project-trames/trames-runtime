@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared timerfd ABI over retained timers, including worker-created resources.
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use core::time::Duration;
 use trames_memory::CpuMemory;
+use trames_shared::{time::Instant, time::SystemTime, time::UNIX_EPOCH};
 use trames_vfs::{Errno, TimerFd};
 
 pub(crate) fn duration(memory: &impl CpuMemory, address: u64) -> Result<Duration, Errno> {

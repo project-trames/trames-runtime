@@ -45,7 +45,7 @@ fn pair_kind(p: &mut Process<Interpreter>, private: bool) -> (u32, u32, Arc<tram
         .unwrap();
     let pair = p.linux.vfs.pty(master).unwrap().unwrap().pair.clone();
     pair.locked
-        .store(false, std::sync::atomic::Ordering::Relaxed);
+        .store(false, core::sync::atomic::Ordering::Relaxed);
     let slave = p.linux.vfs.open_pty_peer(master, 2 | 0x100).unwrap();
     (master, slave, pair)
 }
@@ -499,9 +499,13 @@ fn tty_detach_steal_hangup_and_last_nonleader_exit_use_original_resources() {
     root.linux.vfs.close(master).unwrap();
     child.linux.vfs.close(master).unwrap();
     thread.linux.vfs.close(master).unwrap();
-    assert!(pair.master_alive.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(pair
+        .master_alive
+        .load(core::sync::atomic::Ordering::Relaxed));
     descendant.linux.vfs.close(master).unwrap();
-    assert!(!pair.master_alive.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(!pair
+        .master_alive
+        .load(core::sync::atomic::Ordering::Relaxed));
     assert_eq!(descendant.linux.vfs.controlling_terminal(), None);
     assert!(descendant.signals.io.process().contains_key(&1));
 }

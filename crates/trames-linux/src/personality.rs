@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Per-task Linux execution-domain word. Worker handles observe the original
 //! task. A clone (including CLONE_THREAD) inherits an independent value.
-use std::sync::Arc;
+use alloc::sync::Arc;
 use trames_kernel::task::personality::Personality;
 use trames_vfs::Errno;
 

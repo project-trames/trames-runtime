@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Statically selected ELF64 loading; the guest interpreter performs dynamic relocation.
-use std::fmt;
+#![cfg_attr(not(test), no_std)]
+extern crate alloc;
+use alloc::vec::Vec;
+use core::fmt;
 mod load;
+use core::marker::PhantomData;
 pub use load::LoaderFor;
-use std::marker::PhantomData;
 pub use trames_execution::{Aarch64Abi, GuestAbi, X86_64Abi};
 pub type Loader = LoaderFor<Aarch64Abi>;
 pub type LoadedElf = LoadedElfFor<Aarch64Abi>;
@@ -49,7 +52,7 @@ impl fmt::Display for ElfError {
         }
     }
 }
-impl std::error::Error for ElfError {}
+impl core::error::Error for ElfError {}
 impl From<MemoryError> for ElfError {
     fn from(e: MemoryError) -> Self {
         Self::Memory(e)
@@ -374,7 +377,7 @@ mod tests {
         assert_eq!(e.memory.read_array::<4>(0x1000).unwrap(), *b"\x7fELF");
         assert_eq!(e.phdr, Some(0x1040));
         let report = e.memory.memory_report().maps();
-        let maps = std::str::from_utf8(&report).unwrap();
+        let maps = core::str::from_utf8(&report).unwrap();
         let line = maps.lines().find(|l| l.ends_with("/image")).unwrap();
         let (start, end) = line
             .split_whitespace()

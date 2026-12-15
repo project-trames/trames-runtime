@@ -200,11 +200,11 @@ fn eof_clamped_at_publication_survives_growth_before_copyout() {
 struct LeaseChecked {
     layout: Arc<trames_memory::layout::Layout>,
     owner: trames_memory::MemoryReport,
-    checked: Arc<std::sync::atomic::AtomicBool>,
-    done: Arc<Mutex<Option<std::result::Result<(), MemoryError>>>>,
+    checked: Arc<core::sync::atomic::AtomicBool>,
+    done: Arc<Mutex<Option<core::result::Result<(), MemoryError>>>>,
 }
 impl SyncCompletion for LeaseChecked {
-    fn complete(self: Box<Self>, result: std::result::Result<(), MemoryError>) {
+    fn complete(self: Box<Self>, result: core::result::Result<(), MemoryError>) {
         self.checked.store(
             self.layout.try_read(self.owner.clone()).is_some(),
             Ordering::Relaxed,
@@ -228,7 +228,7 @@ fn reply_lease(contended: bool) {
     count(&mut operation, &mut v, 5);
     drop(operation);
     let memory = trames_memory::Memory::default();
-    let checked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let checked = Arc::new(core::sync::atomic::AtomicBool::new(false));
     let done = Arc::new(Mutex::new(None));
     let resource = writeback::Sync::with_options(
         file.clone(),

@@ -18,7 +18,7 @@ fn native_memfd_creation_reserves_original_inode_and_fd_without_holding_fs_lock(
         let factory = v.descriptor_factory();
         let nodes = v.capacity().nodes_used;
         let first = v.available(0).unwrap();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             v.memfd_publish_with(b"failed", 2, |_| {
                 assert!(
                     fs.shared.try_borrow().is_some(),
@@ -64,7 +64,7 @@ fn concurrent_original_memfd_workers_obey_live_inode_and_fd_limits() {
                 ))
             })
             .collect();
-        let gate = std::sync::Arc::new(std::sync::Barrier::new(works.len()));
+        let gate = alloc::sync::Arc::new(std::sync::Barrier::new(works.len()));
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             for work in works {

@@ -1,18 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Private framed streams. Real backpressure and stable event readiness, no pump thread.
 use crate::ethernet::Frame;
-#[cfg(any(unix, test))]
-use std::time::Instant;
-use std::{
-    collections::{BTreeMap, VecDeque},
-    io::{self, IoSlice, Read},
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use alloc::{collections::BTreeMap, collections::VecDeque, sync::Arc};
+use std::{io, io::IoSlice, io::Read, path::Path, path::PathBuf};
 use trames_platform::fd::AsFd;
 #[cfg(unix)]
 use trames_platform::fd::BorrowedFd;
 use trames_platform::local_net::{UnixListener, UnixStream};
+#[cfg(any(unix, test))]
+use trames_shared::time::Instant;
 #[cfg(unix)]
 use trames_shared::{HostEvents, HostSubscription};
 use trames_shared::{HostFd, IoSignal, IoWake};
@@ -190,7 +186,7 @@ impl Outbound {
             if !self.pending() {
                 return Ok(());
             }
-            let mut vectors: [IoSlice<'_>; 32] = std::array::from_fn(|_| IoSlice::new(&[]));
+            let mut vectors: [IoSlice<'_>; 32] = core::array::from_fn(|_| IoSlice::new(&[]));
             let mut count = 0;
             if self.hello_offset < 8 {
                 vectors[count] = IoSlice::new(&self.hello[self.hello_offset..]);
@@ -465,7 +461,7 @@ impl Drop for Wire {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use core::time::Duration;
     #[test]
     fn blocked_stream_preserves_order_frames_and_actual_writable_wakeup() {
         let dir = std::env::temp_dir().join(format!("tn-wire-{}", std::process::id()));

@@ -1,0 +1,11 @@
+[workspace]
+
+[package]
+name = "kernel-std"
+edition = "2021"
+version = "0.1.0"
+publish = false
+
+[dependencies]
+proc-macro2 = { version = "=1.0.107", features = ["span-locations"] }
+syn = { version = "=2.0.119", features = ["full", "visit"] }

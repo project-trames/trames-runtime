@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use crate::{CapturedOutput, DirectSyscalls, IoAttempt, Linux};
-use std::sync::Arc;
+use alloc::sync::Arc;
 use trames_memory::{Memory, PAGE_SIZE};
 
 #[test]

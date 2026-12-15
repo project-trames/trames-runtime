@@ -11,7 +11,7 @@ struct Queue(Mutex<Vec<Host>>);
 struct AdmissionTask {
     layout: Arc<Layout>,
     owner: trames_memory::MemoryReport,
-    ran: Arc<std::sync::atomic::AtomicBool>,
+    ran: Arc<core::sync::atomic::AtomicBool>,
 }
 impl HostFileTask for AdmissionTask {
     fn layout(&self) -> Option<Arc<Layout>> {
@@ -24,7 +24,7 @@ impl HostFileTask for AdmissionTask {
             self.layout.try_read(self.owner.clone()).is_none(),
             "a new publication cannot overtake accepted host work"
         );
-        self.ran.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.ran.store(true, core::sync::atomic::Ordering::Relaxed);
     }
     fn fail(self: Box<Self>) {
         panic!("accepted task was not retired");
@@ -38,7 +38,7 @@ fn unmapped_host_work_uses_the_existing_pool_with_original_publication_exclusion
     let layout = Arc::new(Layout::default());
     let memory = trames_memory::Memory::default();
     let owner = memory.memory_report();
-    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ran = Arc::new(core::sync::atomic::AtomicBool::new(false));
     layouts.submit_host(Box::new(AdmissionTask {
         layout: layout.clone(),
         owner: owner.clone(),
@@ -48,7 +48,7 @@ fn unmapped_host_work_uses_the_existing_pool_with_original_publication_exclusion
     assert_eq!(queue.0.lock().unwrap().len(), 1);
     assert!(layout.try_read(owner.clone()).is_none());
     queue.run(&layouts);
-    assert!(ran.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(ran.load(core::sync::atomic::Ordering::Relaxed));
     assert!(layout.try_read(owner).is_some());
 }
 
@@ -60,7 +60,7 @@ fn mapped_host_work_keeps_readiness_wait_and_original_lease_until_the_last_reade
     let memory = trames_memory::Memory::default();
     let owner = memory.memory_report();
     let reader = layout.try_read(owner.clone()).unwrap();
-    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ran = Arc::new(core::sync::atomic::AtomicBool::new(false));
     layouts.submit_host(Box::new(AdmissionTask {
         layout: layout.clone(),
         owner: owner.clone(),
@@ -77,7 +77,7 @@ fn mapped_host_work_keeps_readiness_wait_and_original_lease_until_the_last_reade
     drop(reader);
     assert!(layouts.try_submit(request).is_ok());
     queue.run(&layouts);
-    assert!(ran.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(ran.load(core::sync::atomic::Ordering::Relaxed));
     assert!(layout.try_read(owner).is_some());
 }
 impl FileExecutor for Queue {
@@ -93,7 +93,7 @@ impl Queue {
         for request in layouts.take_owner() {
             assert!(layouts.try_submit(request).is_ok());
         }
-        let mut jobs = std::mem::take(&mut *self.0.lock().unwrap());
+        let mut jobs = core::mem::take(&mut *self.0.lock().unwrap());
         assert_eq!(jobs.len(), 1);
         let (job, admission) = jobs.pop().unwrap();
         job.run(admission);
@@ -103,8 +103,8 @@ impl Queue {
 struct DeferredSync {
     layout: Arc<Layout>,
     wait: Arc<trames_memory::PageWait>,
-    cursor: std::sync::atomic::AtomicUsize,
-    errors: std::sync::atomic::AtomicUsize,
+    cursor: core::sync::atomic::AtomicUsize,
+    errors: core::sync::atomic::AtomicUsize,
 }
 impl trames_memory::SyncResource for DeferredSync {
     fn layout(&self) -> Option<Arc<Layout>> {
@@ -112,16 +112,22 @@ impl trames_memory::SyncResource for DeferredSync {
     }
     fn sync(&self) -> Result<(), trames_memory::MemoryError> {
         if !self.wait.ready() {
-            assert_eq!(self.cursor.swap(1, std::sync::atomic::Ordering::Relaxed), 0);
+            assert_eq!(
+                self.cursor.swap(1, core::sync::atomic::Ordering::Relaxed),
+                0
+            );
             Err(self.wait.fault(0))
         } else {
-            assert_eq!(self.cursor.swap(2, std::sync::atomic::Ordering::Relaxed), 1);
+            assert_eq!(
+                self.cursor.swap(2, core::sync::atomic::Ordering::Relaxed),
+                1
+            );
             Ok(())
         }
     }
     fn failed(&self, _: trames_memory::MemoryError) {
         self.errors
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 }
 struct SyncDone(Arc<Mutex<Vec<Result<(), trames_memory::MemoryError>>>>);
@@ -133,7 +139,7 @@ impl trames_memory::SyncCompletion for SyncDone {
 
 #[test]
 fn pending_sync_releases_layout_and_keeps_original_progress_until_resource_completion() {
-    use std::sync::atomic::Ordering::Relaxed;
+    use core::sync::atomic::Ordering::Relaxed;
     let queue = Arc::new(Queue::default());
     let layouts = FileLayouts::new(queue.clone());
     let resource = Arc::new(DeferredSync {
@@ -175,7 +181,7 @@ fn pending_sync_releases_layout_and_keeps_original_progress_until_resource_compl
 
 #[test]
 fn retiring_a_resource_wait_fails_the_original_sync_once_and_removes_its_subscription() {
-    use std::sync::atomic::Ordering::Relaxed;
+    use core::sync::atomic::Ordering::Relaxed;
     let queue = Arc::new(Queue::default());
     let layouts = FileLayouts::new(queue.clone());
     let resource = Arc::new(DeferredSync {
@@ -203,7 +209,7 @@ fn retiring_a_resource_wait_fails_the_original_sync_once_and_removes_its_subscri
 
 #[test]
 fn resource_deadline_uses_the_existing_layout_driver_without_holding_publication() {
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
     struct Resource {
         ready: AtomicBool,
         deadline: Mutex<Instant>,
@@ -230,7 +236,7 @@ fn resource_deadline_uses_the_existing_layout_driver_without_holding_publication
     let now = Instant::now();
     let wait = Arc::new(Resource {
         ready: AtomicBool::new(false),
-        deadline: Mutex::new(now + std::time::Duration::from_secs(600)),
+        deadline: Mutex::new(now + core::time::Duration::from_secs(600)),
     });
     let resource = Arc::new(DeferredSync {
         layout: Arc::default(),
@@ -248,7 +254,7 @@ fn resource_deadline_uses_the_existing_layout_driver_without_holding_publication
     assert!(!driver.ready());
     assert_eq!(
         driver.deadline(),
-        Some(now + std::time::Duration::from_secs(600))
+        Some(now + core::time::Duration::from_secs(600))
     );
     wait.ready.store(true, Relaxed);
     *wait.deadline.lock().unwrap() = now;
@@ -411,7 +417,7 @@ fn retiring_the_real_executor_finishes_a_parked_fuse_notification_and_releases_i
 
 #[test]
 fn retiring_layout_admission_fails_a_queued_sync_once_without_running_its_provider() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicUsize, Ordering};
     use trames_memory::{MemoryError, SyncCompletion, SyncResource};
     struct Resource {
         layout: Arc<Layout>,

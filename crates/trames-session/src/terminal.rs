@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Host transport for the original embedding PTY. No guest syscall executes here.
-use std::{io, sync::Arc};
+use alloc::sync::Arc;
+use std::io;
 use trames_linux::{GuestOutput, HostMemoryInfo, HostSpawn, OutputFd, TerminalEvent};
 pub use trames_vfs::terminal::Terminal;
 use trames_vfs::{terminal::ConsoleOutput, Errno, Pty, Vfs};
@@ -19,7 +20,7 @@ impl Write {
         self.result.complete(self.output, Err(Errno(5)));
     }
     pub(crate) fn run(mut self) {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.flush()))
+        let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| self.flush()))
             .unwrap_or(Err(Errno(5)));
         self.result.complete(self.output, result);
     }
@@ -152,7 +153,7 @@ impl<'a, T: GuestOutput> Adapter<'a, T> {
                     let work = Write {
                         source: console.clone(),
                         pair: pair.clone(),
-                        output: std::mem::take(&mut self.output),
+                        output: core::mem::take(&mut self.output),
                         result: result.clone(),
                     };
                     self.pending = Some(result);
@@ -304,7 +305,8 @@ impl<T: GuestOutput> GuestOutput for Adapter<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::VecDeque, sync::Mutex};
+    use alloc::collections::VecDeque;
+    use std::sync::Mutex;
     struct Unused;
     impl Executor for Unused {
         fn write(&self, _: Write) {
@@ -464,7 +466,9 @@ mod tests {
         let mut adapter = Adapter::new(&mut host, Some(pair.clone()), Arc::new(Unused));
         adapter.poll_host(&vfs).unwrap();
         assert!(pair.terminal.borrow().eof);
-        assert!(pair.master_alive.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(pair
+            .master_alive
+            .load(core::sync::atomic::Ordering::Relaxed));
         pair.terminal
             .borrow_mut()
             .queue_output(b"after-eof")
@@ -507,11 +511,11 @@ mod tests {
         let released = Mutex::new(released);
         let output = Arc::new(Mutex::new(Vec::new()));
         let written = output.clone();
-        let first = std::sync::atomic::AtomicBool::new(true);
+        let first = core::sync::atomic::AtomicBool::new(true);
         let source = trames_vfs::ConsoleCallbacks::new(
             |_| Err(Errno(11)),
             move |_, bytes| {
-                if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                if first.swap(false, core::sync::atomic::Ordering::Relaxed) {
                     started.send(()).unwrap();
                     released
                         .lock()
@@ -549,9 +553,11 @@ mod tests {
     }
 
     #[cfg(any(unix, trames_interpreter_conformance))]
-    use std::time::Duration;
+    use core::time::Duration;
     #[cfg(unix)]
-    use std::{os::fd::AsFd, time::Instant};
+    use std::os::fd::AsFd;
+    #[cfg(unix)]
+    use trames_shared::time::Instant;
     #[cfg(unix)]
     struct ClosedInput<F: AsFd + Send + Sync>(F);
     #[cfg(unix)]

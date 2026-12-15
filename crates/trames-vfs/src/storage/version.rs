@@ -19,7 +19,7 @@ impl FileData {
     /// have mutable providers, so validation follows them without copy-up.
     pub(crate) fn begin_validation(
         &self,
-    ) -> Result<std::result::Result<Validation, Arc<dyn trames_shared::ResourceWait>>> {
+    ) -> Result<core::result::Result<Validation, Arc<dyn trames_shared::ResourceWait>>> {
         let (lease, version) = match self {
             Self::Plain(file) => {
                 let lease = match file.begin_transaction() {

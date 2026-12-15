@@ -188,7 +188,7 @@ impl<'a> Native<'a> {
     pub(super) fn read(&self, name: Option<&CStr>, bytes: &mut [u8]) -> Result<usize> {
         let fd = self.file.as_raw_fd();
         let data = if bytes.is_empty() {
-            std::ptr::null_mut()
+            core::ptr::null_mut()
         } else {
             bytes.as_mut_ptr()
         };

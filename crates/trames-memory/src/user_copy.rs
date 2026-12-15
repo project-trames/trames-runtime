@@ -2,10 +2,8 @@
 //! Owned fragments of one faultable user copy. This adds no memory policy:
 //! every new fragment uses the caller's ordinary CpuMemory read/write model.
 use crate::{CpuMemory, MemoryError, PAGE_SIZE};
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::Mutex,
-};
+use alloc::{collections::BTreeMap, collections::VecDeque};
+use std::sync::Mutex;
 
 #[derive(Default)]
 pub struct CopiedInput {

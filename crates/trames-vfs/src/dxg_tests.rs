@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use trames_memory::{Memory, Permissions, PAGE_SIZE};
 #[path = "dxg_sync_file_tests.rs"]
 mod sync_interop;
 #[test]
 fn asynchronous_native_completions_count_once_and_keep_the_original_eventfd_after_reuse() {
-    use std::sync::atomic::AtomicBool;
+    use core::sync::atomic::AtomicBool;
     struct Done(AtomicBool);
     impl Completion for Done {
         fn ready(&self) -> trames_platform::dxg::Result<bool> {
@@ -181,13 +181,13 @@ impl Device for MockDevice {
         affinity: u32,
     ) -> trames_platform::dxg::Result<trames_platform::dxg::SyncInfo> {
         assert!(matches!((flags, affinity), (0, 1) | (0x13, 0)));
-        let object = (object as Arc<dyn std::any::Any + Send + Sync>)
+        let object = (object as Arc<dyn core::any::Any + Send + Sync>)
             .downcast::<MockShared>()
             .map_err(|_| 22u32)?;
         let MockShared::Sync(source) = &*object else {
             return Err(22);
         };
-        let source = (&**source as &dyn std::any::Any)
+        let source = (&**source as &dyn core::any::Any)
             .downcast_ref::<MockFence>()
             .ok_or(22u32)?;
         let page = source._queue.page.clone();
@@ -225,13 +225,13 @@ impl Device for MockDevice {
         count: u32,
     ) -> trames_platform::dxg::Result<trames_platform::dxg::OpenedResource> {
         assert_eq!(count, 1);
-        let object = (object as Arc<dyn std::any::Any + Send + Sync>)
+        let object = (object as Arc<dyn core::any::Any + Send + Sync>)
             .downcast::<MockShared>()
             .map_err(|_| 22u32)?;
         let MockShared::Resource(source) = &*object else {
             return Err(22);
         };
-        let source = (&**source as &dyn std::any::Any)
+        let source = (&**source as &dyn core::any::Any)
             .downcast_ref::<MockResource>()
             .ok_or(22u32)?;
         let pin = source.pin.as_ref().unwrap().clone();
@@ -727,7 +727,7 @@ fn allocation_pins_original_input_once_and_cancels_unpublished_resource_graph() 
         let device = memory.read_array::<4>(0x110c).unwrap();
         let device_id = u32::from_le_bytes(device);
         let creates = match file.objects.lock().unwrap().get(&device_id).unwrap() {
-            Object::Device(native) => (&**native as &dyn std::any::Any)
+            Object::Device(native) => (&**native as &dyn core::any::Any)
                 .downcast_ref::<MockDevice>()
                 .unwrap()
                 .creates
@@ -1052,7 +1052,7 @@ fn nt_resource_import_preserves_original_pin_and_ordered_copyout_after_source_cl
         let resource = u32::from_le_bytes(memory.read_array::<4>(0x1504).unwrap());
         let weak = match file.objects.lock().unwrap().get(&resource).unwrap() {
             Object::Resource { native, .. } => Arc::downgrade(
-                (&**native as &dyn std::any::Any)
+                (&**native as &dyn core::any::Any)
                     .downcast_ref::<MockResource>()
                     .unwrap()
                     .pin
@@ -1186,7 +1186,7 @@ fn hw_queue_copyout_fault_keeps_original_fence_and_retires_with_its_context() {
         let file = file(&vfs, fd);
         let (_, context) = prepare_test_context(&file, &mut memory);
         let creates = match file.objects.lock().unwrap().get(&context).unwrap() {
-            Object::Context { native, .. } => (&**native as &dyn std::any::Any)
+            Object::Context { native, .. } => (&**native as &dyn core::any::Any)
                 .downcast_ref::<MockContext>()
                 .unwrap()
                 ._device
@@ -1293,7 +1293,7 @@ fn submission_batch_captures_arrays_and_keeps_original_objects_after_close_and_f
                 Submission::Command(command) => {
                     assert_eq!((command.address, command.length), (0x20000000, 64));
                     assert_eq!(command.primaries.len(), 1);
-                    assert!((&*command.primaries[0] as &dyn std::any::Any).is::<Buffer>());
+                    assert!((&*command.primaries[0] as &dyn core::any::Any).is::<Buffer>());
                     if index == 0 {
                         let CommandTarget::Contexts(contexts) = command.target else {
                             panic!("original contexts");
@@ -1307,7 +1307,7 @@ fn submission_batch_captures_arrays_and_keeps_original_objects_after_close_and_f
                     let CommandTarget::Queue(queue) = command.target else {
                         panic!("original HW queue");
                     };
-                    assert!((&*queue as &dyn std::any::Any).is::<MockHwQueue>());
+                    assert!((&*queue as &dyn core::any::Any).is::<MockHwQueue>());
                     assert_eq!(command.fence, 9);
                     assert!(command.private.is_empty());
                 }

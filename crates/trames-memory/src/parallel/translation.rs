@@ -85,21 +85,21 @@ impl Entry {
         // No reference into guest RAM is constructed. Exclusive/immutable
         // admission supplies the original CPU ownership, not a new policy.
         Some(unsafe {
-            std::ptr::read_unaligned(self.read_data.wrapping_add(offset) as *const [u8; N])
+            core::ptr::read_unaligned(self.read_data.wrapping_add(offset) as *const [u8; N])
         })
     }
 }
 #[derive(Default)]
 pub(super) struct Table {
     pub(super) entries: Box<[Cell<Translation>]>,
-    owners: std::cell::RefCell<Vec<Option<Arc<Frame>>>>,
+    owners: core::cell::RefCell<Vec<Option<Arc<Frame>>>>,
 }
 impl Table {
     fn new(slots: usize) -> Self {
         assert!(slots.is_power_of_two() && (256..=4096).contains(&slots));
         Self {
             entries: (0..slots).map(|_| Cell::new(Translation::EMPTY)).collect(),
-            owners: std::cell::RefCell::new((0..slots).map(|_| None).collect()),
+            owners: core::cell::RefCell::new((0..slots).map(|_| None).collect()),
         }
     }
     #[inline(always)]
@@ -115,7 +115,7 @@ impl Table {
     }
     fn replace_owner(&self, base: u64, owner: Option<Arc<Frame>>) -> Option<Arc<Frame>> {
         let slot = ((base >> 12) ^ (base >> 22)) as usize & (self.entries.len() - 1);
-        std::mem::replace(&mut self.owners.borrow_mut()[slot], owner)
+        core::mem::replace(&mut self.owners.borrow_mut()[slot], owner)
     }
 }
 pub(super) struct Retired {
@@ -206,7 +206,7 @@ impl View {
         row.set(entry);
     }
     pub(super) fn retire_tlb(&mut self) {
-        let mut table = std::mem::take(&mut self.translations); // empty Box allocates nothing
+        let mut table = core::mem::take(&mut self.translations); // empty Box allocates nothing
         if self.hardware_mode {
             table.clear();
         }
@@ -254,7 +254,7 @@ mod tests {
             .collect();
         assert_eq!(pointers.len(), 2048);
         let table = Table::new(1024);
-        assert!(!std::ptr::eq(table.entry(0), table.entry(4 << 20)));
+        assert!(!core::ptr::eq(table.entry(0), table.entry(4 << 20)));
     }
     #[test]
     fn unchanged_snapshot_reuses_hot_rows_without_sharing_live_cells() {
@@ -421,28 +421,28 @@ mod tests {
     fn layout_receipt() {
         println!(
             "memory_p4_page_header bytes={} lazy_versions=true",
-            std::mem::size_of::<page::MutablePage>()
+            core::mem::size_of::<page::MutablePage>()
         );
         println!(
             "frame_offsets bytes={} charge={} base={} root={} permissions={} private={} error={} write_error={}",
-            std::mem::offset_of!(Frame, bytes),
-            std::mem::offset_of!(Frame, charge),
-            std::mem::offset_of!(Frame, base),
-            std::mem::offset_of!(Frame, root_frame),
-            std::mem::offset_of!(Frame, permissions),
-            std::mem::offset_of!(Frame, private_access),
-            std::mem::offset_of!(Frame, error),
-            std::mem::offset_of!(Frame, write_error)
+            core::mem::offset_of!(Frame, bytes),
+            core::mem::offset_of!(Frame, charge),
+            core::mem::offset_of!(Frame, base),
+            core::mem::offset_of!(Frame, root_frame),
+            core::mem::offset_of!(Frame, permissions),
+            core::mem::offset_of!(Frame, private_access),
+            core::mem::offset_of!(Frame, error),
+            core::mem::offset_of!(Frame, write_error)
         );
         println!("memory_p3_flags slots=2048 reuse=true exports=true");
         println!(
             "memory_p3_layout View={} Frame={} Table={} Snapshot={} Anonymous={} Store={}",
-            std::mem::size_of::<View>(),
-            std::mem::size_of::<Frame>(),
-            std::mem::size_of::<Table>(),
-            std::mem::size_of::<Snapshot>(),
-            std::mem::size_of::<super::super::anonymous::Anonymous>(),
-            std::mem::size_of::<crate::anonymous::Store>()
+            core::mem::size_of::<View>(),
+            core::mem::size_of::<Frame>(),
+            core::mem::size_of::<Table>(),
+            core::mem::size_of::<Snapshot>(),
+            core::mem::size_of::<super::super::anonymous::Anonymous>(),
+            core::mem::size_of::<crate::anonymous::Store>()
         );
     }
 }

@@ -107,14 +107,14 @@ mod tests {
 
     #[test]
     fn retirement_and_output_destruction_never_hold_the_frame_gate() {
-        struct Check(std::sync::Weak<FrameSlot<Hosted, Check>>);
+        struct Check(alloc::sync::Weak<FrameSlot<Hosted, Check>>);
         impl Drop for Check {
             fn drop(&mut self) {
                 assert!(self.0.upgrade().unwrap().entry.try_lock().is_ok());
             }
         }
-        let slot = std::sync::Arc::new(FrameSlot::default());
-        let check = || Check(std::sync::Arc::downgrade(&slot));
+        let slot = alloc::sync::Arc::new(FrameSlot::default());
+        let check = || Check(alloc::sync::Arc::downgrade(&slot));
         slot.park(Box::new(check()));
         slot.discard();
         slot.park(Box::new(check()));

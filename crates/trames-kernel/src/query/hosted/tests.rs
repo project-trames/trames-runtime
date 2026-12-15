@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use crate::signal::frame_copy_tests::Faults;
-use std::{sync::Arc, time::Duration};
+use alloc::sync::Arc;
+use core::time::Duration;
 fn fixture() -> (Arc<IoTask>, Children, IoRoutes, Faults) {
     let task = Arc::new(IoTask::default());
     let routes = IoRoutes::default();

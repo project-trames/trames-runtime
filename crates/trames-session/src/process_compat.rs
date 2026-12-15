@@ -138,7 +138,7 @@ mod tests {
         ] {
             let mut p = process();
             p.membarrier_registered
-                .store(registered, std::sync::atomic::Ordering::Relaxed);
+                .store(registered, core::sync::atomic::Ordering::Relaxed);
             let mov = |rd: u32, value: u32| 0xd2800000u32 | (value << 5) | rd;
             let code = [
                 mov(0, command),

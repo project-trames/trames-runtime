@@ -11,7 +11,7 @@ pub(super) fn notification_needs_executor(node: &NodeRef) -> bool {
 
 pub(crate) struct Mounted {
     pub connection: Arc<Connection>,
-    active: OnceLock<std::sync::Weak<ConnectionUse>>,
+    active: OnceLock<alloc::sync::Weak<ConnectionUse>>,
     filesystem: FsHandle,
     controller: Arc<Controller>,
     minor: u64,
@@ -21,15 +21,15 @@ pub(crate) struct Mounted {
     gid: u32,
     allow_other: bool,
     pub(crate) default_permissions: bool,
-    access_unsupported: std::sync::atomic::AtomicBool,
-    flush_unsupported: std::sync::atomic::AtomicBool,
-    sync_unsupported: std::sync::atomic::AtomicU8,
-    syncfs_unsupported: std::sync::atomic::AtomicBool,
-    allocate_unsupported: std::sync::atomic::AtomicBool,
-    create_unsupported: std::sync::atomic::AtomicBool,
-    rename_unsupported: std::sync::atomic::AtomicBool,
-    link_unsupported: std::sync::atomic::AtomicBool,
-    xattr_unsupported: std::sync::atomic::AtomicU8,
+    access_unsupported: core::sync::atomic::AtomicBool,
+    flush_unsupported: core::sync::atomic::AtomicBool,
+    sync_unsupported: core::sync::atomic::AtomicU8,
+    syncfs_unsupported: core::sync::atomic::AtomicBool,
+    allocate_unsupported: core::sync::atomic::AtomicBool,
+    create_unsupported: core::sync::atomic::AtomicBool,
+    rename_unsupported: core::sync::atomic::AtomicBool,
+    link_unsupported: core::sync::atomic::AtomicBool,
+    xattr_unsupported: core::sync::atomic::AtomicU8,
     directories: Arc<directory::Directories>,
     entries: Arc<entry::Entries>,
     rename: Arc<namespace::locks::Rename>,
@@ -112,7 +112,7 @@ struct Options {
 }
 impl Options {
     fn parse(data: &[u8], ns: &UserNamespace) -> Result<Self> {
-        let text = std::str::from_utf8(data).map_err(|_| Errno(22))?;
+        let text = core::str::from_utf8(data).map_err(|_| Errno(22))?;
         let (mut fd, mut uid, mut gid, mut mode) = (None, None, None, None);
         let mut allow_other = false;
         let mut default_permissions = false;
@@ -250,7 +250,7 @@ pub(crate) fn prepare(v: &Vfs, data: &[u8]) -> Result<(FsHandle, Option<Binding>
             caller: c,
             node: 1,
         }),
-        linked: std::sync::atomic::AtomicBool::new(true),
+        linked: core::sync::atomic::AtomicBool::new(true),
         cache: None,
         entry: mounted.entries.new_entry(&root, None),
     }));
@@ -337,7 +337,7 @@ impl LookupRef {
         }
     }
 }
-impl std::ops::Deref for LookupRef {
+impl core::ops::Deref for LookupRef {
     type Target = LookupLease;
     fn deref(&self) -> &LookupLease {
         &self.lease
@@ -806,12 +806,12 @@ impl Metadata {
             .and_then(|w| w.credentials.as_deref())
             .cloned()
             .unwrap_or_else(|| v.credentials.clone());
-        let previous = std::mem::replace(&mut v.credentials, credentials);
+        let previous = core::mem::replace(&mut v.credentials, credentials);
         let restore = walk::RestoreCredentials { view: v, previous };
         let v = &mut *restore.view;
         // The lookup reference belongs to the daemon's nodeid; attr.ino is
         // separately chosen by the filesystem for stat(2).
-        let root = std::mem::take(&mut walk.root);
+        let root = core::mem::take(&mut walk.root);
         if root {
             if bytes.len() != 104 {
                 return Err(Errno(5));
@@ -986,7 +986,7 @@ impl Metadata {
             walk.fs
                 .check_inode(self.reference.as_ref().unwrap().leaf.as_ref().unwrap())?;
             let request = Arc::new(walk.fs.connection.request(5, node, walk.caller, &[])?);
-            let ResultKind::Lookup(walk) = std::mem::replace(&mut self.kind, ResultKind::Readlink)
+            let ResultKind::Lookup(walk) = core::mem::replace(&mut self.kind, ResultKind::Readlink)
             else {
                 unreachable!()
             };
@@ -1335,7 +1335,7 @@ impl Metadata {
     pub(crate) fn join_owner(&mut self) {
         if self.owner_work() {
             let ResultKind::OwnerWalk(walk) =
-                std::mem::replace(&mut self.kind, ResultKind::Readlink)
+                core::mem::replace(&mut self.kind, ResultKind::Readlink)
             else {
                 unreachable!()
             };
@@ -1532,7 +1532,7 @@ impl Metadata {
                 Some(Ok(())) => {}
             }
             let ResultKind::Writeback(mut operation) =
-                std::mem::replace(&mut self.kind, ResultKind::Readlink)
+                core::mem::replace(&mut self.kind, ResultKind::Readlink)
             else {
                 unreachable!()
             };
@@ -1562,7 +1562,7 @@ impl Metadata {
                 return Some(Err(e));
             }
             let ResultKind::InitWalk(walk, _, native) =
-                std::mem::replace(&mut self.kind, ResultKind::Readlink)
+                core::mem::replace(&mut self.kind, ResultKind::Readlink)
             else {
                 unreachable!()
             };
@@ -1588,7 +1588,7 @@ impl Metadata {
         }
         if matches!(self.kind, ResultKind::NativeEntry(_)) {
             let ResultKind::NativeEntry(entry) =
-                std::mem::replace(&mut self.kind, ResultKind::Readlink)
+                core::mem::replace(&mut self.kind, ResultKind::Readlink)
             else {
                 unreachable!()
             };
@@ -1603,7 +1603,7 @@ impl Metadata {
         ) {
             let native = self.host_work();
             let (ResultKind::NativeWalk(continuation) | ResultKind::JoinedWalk(continuation)) =
-                std::mem::replace(&mut self.kind, ResultKind::Readlink)
+                core::mem::replace(&mut self.kind, ResultKind::Readlink)
             else {
                 unreachable!()
             };

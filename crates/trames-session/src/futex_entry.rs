@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hosted futex memory, clock and delivery adapters.
 use crate::{futex, run_queue::WaitState};
-use std::{
-    sync::Weak,
-    time::{Instant, SystemTime, UNIX_EPOCH},
-};
+use alloc::sync::Weak;
 use trames_kernel::{
     futex::entry::{self, legacy},
     user_access::Failure,
 };
 use trames_memory::{CpuMemory, MemoryError, PageFault};
+use trames_shared::{time::Instant, time::SystemTime, time::UNIX_EPOCH};
 use trames_vfs::Errno;
 
 pub(super) enum Error {
@@ -45,7 +43,7 @@ fn fault(error: MemoryError) -> Failure<PageFault> {
     }
 }
 pub(super) struct View<T>(pub(super) T);
-impl<T: std::ops::Deref<Target: CpuMemory>> entry::Access for View<T> {
+impl<T: core::ops::Deref<Target: CpuMemory>> entry::Access for View<T> {
     type Fault = PageFault;
     fn read(&self, address: u64, out: &mut [u8]) -> Result<(), Failure<PageFault>> {
         self.0.read(address, out).map_err(fault)
@@ -61,7 +59,7 @@ impl<T: std::ops::Deref<Target: CpuMemory>> entry::Access for View<T> {
     }
 }
 
-impl<T: std::ops::Deref<Target: CpuMemory>> legacy::Checked for View<T> {
+impl<T: core::ops::Deref<Target: CpuMemory>> legacy::Checked for View<T> {
     fn check(&self, address: u64, write: bool) -> Result<(), Failure<PageFault>> {
         use trames_memory::Access;
         self.0
@@ -112,7 +110,7 @@ impl<M: trames_memory::CpuMemory> trames_kernel::futex::queue::Words for View<&m
             .map(|old| old as u32)
             .map_err(fault)
     }
-    fn fence(&mut self, order: std::sync::atomic::Ordering) {
+    fn fence(&mut self, order: core::sync::atomic::Ordering) {
         self.0.fence(order);
     }
     fn key(&self, vm: u64, address: u64) -> Result<futex::Key, u32> {
@@ -196,7 +194,8 @@ pub(super) fn deadline(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::Arc, time::Duration};
+    use alloc::sync::Arc;
+    use core::time::Duration;
     use trames_memory::{Access, Memory, PageWait, Permissions, PAGE_SIZE};
     struct Faults {
         memory: Memory,

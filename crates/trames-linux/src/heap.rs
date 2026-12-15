@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Allocation metadata follows the actual VM ownership domain. Mapping edits
 //! still join the VM; a worker may only read the current program break.
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
-};
+use alloc::sync::Arc;
+use core::{sync::atomic::AtomicU64, sync::atomic::Ordering};
 
 #[derive(Clone, Default)]
 pub struct ProgramBreak(Arc<AtomicU64>);

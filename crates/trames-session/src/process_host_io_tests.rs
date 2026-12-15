@@ -8,7 +8,8 @@ fn native_backend_failure_drains_source_read_poll_and_uring_without_owner_replay
     for slots in [1, 4] {
         for mode in 0..7 {
             let mut k = kernel();
-            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let listener =
+                std::net::TcpListener::bind((core::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
             let mut root = process();
             root.linux
                 .vfs

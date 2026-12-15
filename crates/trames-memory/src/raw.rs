@@ -120,7 +120,7 @@ pub(crate) unsafe fn copy(mut source: *const u8, mut destination: *mut u8, len: 
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     unsafe {
-        std::ptr::copy_nonoverlapping(source, destination, len);
+        core::ptr::copy_nonoverlapping(source, destination, len);
     }
 }
 
@@ -133,7 +133,7 @@ pub(crate) unsafe fn copy(mut source: *const u8, mut destination: *mut u8, len: 
 /// documented observation protocol no overlapping Rust mutable borrow may exist.
 #[inline(always)]
 pub(crate) unsafe fn read_array<const N: usize>(source: *const u8) -> [u8; N] {
-    let mut output = std::mem::MaybeUninit::<[u8; N]>::uninit();
+    let mut output = core::mem::MaybeUninit::<[u8; N]>::uninit();
     #[cfg(target_arch = "aarch64")]
     {
         use core::arch::asm;
@@ -268,7 +268,7 @@ macro_rules! publication_word {
             }
             #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
             unsafe {
-                (&*source.cast::<std::sync::atomic::$atomic>()).load(std::sync::atomic::Ordering::Acquire)
+                (&*source.cast::<core::sync::atomic::$atomic>()).load(core::sync::atomic::Ordering::Acquire)
             }
         }
 
@@ -291,8 +291,8 @@ macro_rules! publication_word {
             }
             #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
             unsafe {
-                (&*destination.cast::<std::sync::atomic::$atomic>())
-                    .store(value, std::sync::atomic::Ordering::Release);
+                (&*destination.cast::<core::sync::atomic::$atomic>())
+                    .store(value, core::sync::atomic::Ordering::Release);
             }
         }
     };
@@ -341,7 +341,7 @@ mod tests {
             #[cfg(unix)]
             let base = unsafe {
                 let base = libc::mmap(
-                    std::ptr::null_mut(),
+                    core::ptr::null_mut(),
                     size * 3,
                     libc::PROT_NONE,
                     libc::MAP_PRIVATE | libc::MAP_ANON,
@@ -363,7 +363,7 @@ mod tests {
             let base = unsafe {
                 use windows_sys::Win32::System::Memory::*;
                 let base = VirtualAlloc(
-                    std::ptr::null(),
+                    core::ptr::null(),
                     size * 3,
                     MEM_RESERVE | MEM_COMMIT,
                     PAGE_NOACCESS,
@@ -420,7 +420,7 @@ mod tests {
                             len,
                         );
                         let bytes =
-                            std::slice::from_raw_parts(destination.bytes(), destination.size);
+                            core::slice::from_raw_parts(destination.bytes(), destination.size);
                         assert!(bytes[..output].iter().all(|&x| x == 0x93));
                         assert!(bytes[output..output + len].iter().all(|&x| x == 0x5a));
                         assert!(bytes[output + len..].iter().all(|&x| x == 0x93));
@@ -485,7 +485,7 @@ mod scalar_write_tests {
             ($n:literal) => {
                 for at in [1, 65 - $n] {
                     let mut bytes = [0xa5; 65];
-                    let value = std::array::from_fn::<_, $n, _>(|i| (i * 19) as u8);
+                    let value = core::array::from_fn::<_, $n, _>(|i| (i * 19) as u8);
                     // SAFETY: initialized private host buffers, exact live range.
                     unsafe { super::write_array(bytes.as_mut_ptr().add(at), value) };
                     assert_eq!(bytes[at..at + $n], value);
@@ -543,6 +543,6 @@ pub(crate) unsafe fn move_bytes(source: *const u8, destination: *mut u8, len: us
     }
     #[cfg(not(target_arch = "aarch64"))]
     unsafe {
-        std::ptr::copy(source, destination, len);
+        core::ptr::copy(source, destination, len);
     }
 }

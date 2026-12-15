@@ -33,7 +33,7 @@ fn page_access_guard(
 
 #[cfg(feature = "interpreter-stats")]
 mod read_stats {
-    use std::cell::Cell;
+    use core::cell::Cell;
     struct Counters([Cell<u64>; 16]);
     impl Drop for Counters {
         fn drop(&mut self) {
@@ -47,7 +47,7 @@ mod read_stats {
             );
         }
     }
-    thread_local! { static COUNTERS: Counters = Counters(std::array::from_fn(|_| Cell::new(0))); }
+    thread_local! { static COUNTERS: Counters = Counters(core::array::from_fn(|_| Cell::new(0))); }
     pub(super) fn note(slot: usize) {
         COUNTERS.with(|c| c.0[slot].set(c.0[slot].get() + 1));
     }
@@ -664,7 +664,7 @@ impl CpuMemory for View {
     fn refresh_interpreter_mappings(
         &mut self,
         previous: u64,
-        invalidate: impl FnOnce(Option<&[std::ops::Range<u64>]>),
+        invalidate: impl FnOnce(Option<&[core::ops::Range<u64>]>),
     ) -> u64 {
         let snapshot = self.snapshot.clone();
         let _reader = snapshot.anonymous.index().gate.read();
@@ -739,7 +739,7 @@ impl CpuMemory for View {
                 let key = Arc::as_ptr(storage) as usize;
                 let mut leases = self.read_leases.borrow_mut();
                 let reader = leases.entry((frame.base, key)).or_default();
-                std::ptr::NonNull::from(reader.as_ref())
+                core::ptr::NonNull::from(reader.as_ref())
             })
         } else {
             None
@@ -749,7 +749,7 @@ impl CpuMemory for View {
         // This also covers shared guarded RAM and writable zero pages: each
         // copy acquires the original guard and resolves current storage again.
         Some(InterpreterRead {
-            frame: std::ptr::NonNull::from(frame),
+            frame: core::ptr::NonNull::from(frame),
             mode: self.private_mode,
             raw: self.raw_enabled,
             direct_read,
@@ -814,9 +814,13 @@ impl CpuMemory for View {
             read: if frame.permissions.read {
                 pointer.cast_const()
             } else {
-                std::ptr::null()
+                core::ptr::null()
             },
-            write: if write { pointer } else { std::ptr::null_mut() },
+            write: if write {
+                pointer
+            } else {
+                core::ptr::null_mut()
+            },
             stable,
             writer: if write {
                 frame.bytes.mutable()?.writer()
@@ -1646,6 +1650,6 @@ impl CpuMemory for View {
         .map(|(written, _)| written)
     }
     fn fence(&self, order: Ordering) {
-        std::sync::atomic::fence(order)
+        core::sync::atomic::fence(order)
     }
 }

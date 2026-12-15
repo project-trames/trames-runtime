@@ -33,17 +33,15 @@ mod retire;
 #[cfg(test)]
 #[path = "aio/submit_tests.rs"]
 mod submit_tests;
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::Mutex,
-};
+use alloc::{collections::BTreeMap, collections::VecDeque};
+use std::sync::Mutex;
 
 #[derive(Clone, Default)]
 pub struct Aio(Arc<Registry>);
 struct Registry {
     contexts: Mutex<BTreeMap<u32, Arc<Context>>>,
     retiring: Mutex<Vec<Weak<Context>>>,
-    closed: std::sync::atomic::AtomicBool,
+    closed: core::sync::atomic::AtomicBool,
     close_key: u64,
 }
 impl Default for Registry {
@@ -109,7 +107,7 @@ impl RetainedAio {
         if let Some(batch) = &self.batch {
             let (requests, pending) = {
                 let mut batch = batch.lock().unwrap();
-                (std::mem::take(&mut batch.requests), batch.pending.take())
+                (core::mem::take(&mut batch.requests), batch.pending.take())
             };
             Batch::discard_pending(&self.context, pending);
             Batch::abandon(&self.context, requests);
@@ -287,7 +285,7 @@ impl Batch {
 impl Drop for Batch {
     fn drop(&mut self) {
         Self::discard_pending(&self.context, self.pending.take());
-        Self::abandon(&self.context, std::mem::take(&mut self.requests));
+        Self::abandon(&self.context, core::mem::take(&mut self.requests));
     }
 }
 impl Context {
@@ -393,7 +391,7 @@ impl Aio {
         memory: &mut trames_memory::Memory,
     ) -> Result<setup::Allocation, Errno> {
         let mut contexts = self.0.contexts.lock().unwrap();
-        if self.0.closed.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.0.closed.load(core::sync::atomic::Ordering::Relaxed) {
             return Err(Errno(22));
         }
         let slot = (0..128)

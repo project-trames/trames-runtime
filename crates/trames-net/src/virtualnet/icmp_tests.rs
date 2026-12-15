@@ -74,13 +74,13 @@ fn virtual_gateway_echo_replies_in_both_ip_families() {
             socket.send(&data, 0, Some(address.parse().unwrap())),
             Ok(data.len())
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let deadline = trames_shared::time::Instant::now() + Duration::from_secs(3);
         let received = loop {
             match socket.recv(64, 0) {
                 Ok(received) => break received,
                 Err(NetError(11)) => {
                     assert!(
-                        std::time::Instant::now() < deadline,
+                        trames_shared::time::Instant::now() < deadline,
                         "gateway {address} did not reply"
                     );
                     crate::wait(&[(socket.clone(), 1)], Duration::from_millis(1)).unwrap();

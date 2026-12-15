@@ -4,8 +4,8 @@
 use super::*;
 use smoltcp::wire::IpRepr;
 pub(super) struct Receiver(pub Weak<SocketMeta>);
-impl std::fmt::Debug for Receiver {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Receiver {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("RawErrorReceiver")
     }
 }

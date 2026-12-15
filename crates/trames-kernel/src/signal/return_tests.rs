@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::aarch64::{EXTRA_MAGIC, TPIDR2_MAGIC, ZA_MAGIC};
 use super::*;
-use std::{cell::RefCell, sync::Arc};
+use alloc::sync::Arc;
+use core::cell::RefCell;
 use trames_execution::{Aarch64State, SmeConfig, SmeState};
 use trames_memory::{Access, Memory, MemoryError, PageWait, Permissions, PAGE_SIZE};
 

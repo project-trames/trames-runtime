@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A copy-up owns its unpublished provider and completed byte prefixes.
 use super::*;
-use std::sync::{Mutex, Weak};
+use alloc::sync::Weak;
+use std::sync::Mutex;
 
 pub(super) type Copies = BTreeMap<usize, Weak<Mutex<Copy>>>;
 pub(super) struct Copy {

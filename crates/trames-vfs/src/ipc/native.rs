@@ -11,7 +11,7 @@ use trames_wayland::Server;
 /// one original OFD before native work; closed/reused slots cannot redirect it.
 #[derive(Clone, Default)]
 pub struct WaylandAuth {
-    source: Option<(SharedFiles, std::sync::Weak<Services>)>,
+    source: Option<(SharedFiles, alloc::sync::Weak<Services>)>,
 }
 pub struct WaylandGrant {
     server: Server,
@@ -111,7 +111,7 @@ struct RelayWake {
 }
 impl RelayWake {
     fn new(parent: &Arc<IoSignal>) -> Arc<Self> {
-        Arc::new_cyclic(|me: &std::sync::Weak<Self>| Self {
+        Arc::new_cyclic(|me: &alloc::sync::Weak<Self>| Self {
             parent: parent.clone(),
             native: IoSignal::new(0, me.clone()),
         })
@@ -213,7 +213,7 @@ struct Registry {
 /// Only registry membership is shared across connections. Transport progress,
 /// partial messages and resource destruction belong to the connection itself.
 pub(crate) struct Services {
-    me: std::sync::Weak<Services>,
+    me: alloc::sync::Weak<Services>,
     server: Server,
     importer: Importer,
     log: Arc<kernel_log::KernelLog>,
@@ -238,7 +238,7 @@ struct Bridge {
     local: Arc<LocalResource>,
     token: u64,
     xwm: bool,
-    services: std::sync::Weak<Services>,
+    services: alloc::sync::Weak<Services>,
     signal: Arc<IoSignal>,
     _guest: IoSubscription,
     state: std::sync::Mutex<Option<Connection>>,
@@ -247,7 +247,7 @@ struct Bridge {
 struct Interest {
     subscription: Option<HostSubscription>,
     #[cfg(windows)]
-    events: std::sync::Weak<HostEvents>,
+    events: alloc::sync::Weak<HostEvents>,
 }
 impl Interest {
     fn update(
@@ -259,7 +259,7 @@ impl Interest {
         signal: &Arc<IoSignal>,
     ) -> Result<()> {
         #[cfg(windows)]
-        if !std::sync::Weak::ptr_eq(&self.events, &Arc::downgrade(events)) {
+        if !alloc::sync::Weak::ptr_eq(&self.events, &Arc::downgrade(events)) {
             self.subscription = None;
             self.events = Arc::downgrade(events);
         }
@@ -337,7 +337,7 @@ impl SharedOpenDescription {
 impl Services {
     fn new(vfs: &Vfs, server: Server) -> Result<Arc<Self>> {
         let events = HostEvents::new().map_err(io_errno)?;
-        Ok(Arc::new_cyclic(|me: &std::sync::Weak<Self>| Self {
+        Ok(Arc::new_cyclic(|me: &alloc::sync::Weak<Self>| Self {
             me: me.clone(),
             server,
             importer: Importer {
@@ -424,7 +424,7 @@ impl Services {
             let Some(index) = registry
                 .connections
                 .iter()
-                .position(|b| std::ptr::eq(b.as_ref(), bridge))
+                .position(|b| core::ptr::eq(b.as_ref(), bridge))
             else {
                 return;
             };
@@ -454,10 +454,10 @@ impl Services {
                 }
                 events.0.clone()
             };
-            let _ = events.wait(Some(std::time::Instant::now()));
+            let _ = events.wait(Some(trames_shared::time::Instant::now()));
         }
         #[cfg(unix)]
-        let _ = self.events.wait(Some(std::time::Instant::now()));
+        let _ = self.events.wait(Some(trames_shared::time::Instant::now()));
     }
 }
 impl IoWake for Services {
@@ -521,7 +521,7 @@ impl Bridge {
         owner: (u32, u32),
         native: NativeSocket,
     ) -> Arc<Self> {
-        let bridge = Arc::new_cyclic(|me: &std::sync::Weak<Self>| {
+        let bridge = Arc::new_cyclic(|me: &alloc::sync::Weak<Self>| {
             let signal = IoSignal::new(0, me.clone());
             Self {
                 _guest: local.subscribe(&signal),
@@ -1097,7 +1097,7 @@ mod tests {
         executor
             .events
             .wait(Some(
-                std::time::Instant::now() + std::time::Duration::from_secs(2),
+                trames_shared::time::Instant::now() + core::time::Duration::from_secs(2),
             ))
             .unwrap();
     }
@@ -1145,10 +1145,10 @@ mod tests {
             signals[i].reset();
             native.send_msg(&[i as u8 + 10; 64], &[]).unwrap();
         }
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let end = trames_shared::time::Instant::now() + core::time::Duration::from_secs(2);
         while signals.iter().any(|signal| !signal.ready()) {
             assert!(
-                std::time::Instant::now() < end,
+                trames_shared::time::Instant::now() < end,
                 "a native bridge lost readiness"
             );
             wait_executor(&executor);
@@ -1258,9 +1258,9 @@ mod tests {
         native
             .send_msg(b"retained original connection", &[])
             .unwrap();
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let end = trames_shared::time::Instant::now() + core::time::Duration::from_secs(2);
         while !signal.ready() {
-            assert!(std::time::Instant::now() < end);
+            assert!(trames_shared::time::Instant::now() < end);
             wait_executor(&next);
         }
         assert_eq!(io.read(64).unwrap(), b"retained original connection");
@@ -1290,7 +1290,7 @@ mod tests {
                         libc::SOL_SOCKET,
                         libc::SO_SNDBUF,
                         (&size as *const i32).cast(),
-                        std::mem::size_of_val(&size) as _,
+                        core::mem::size_of_val(&size) as _,
                     )
                 },
                 0
@@ -1305,7 +1305,7 @@ mod tests {
             let state = bridge.state.lock().unwrap();
             loop {
                 match state.as_ref().unwrap().native.send_msg(&[0x4a; 4096], &[]) {
-                    Ok(n) => prefix.extend(std::iter::repeat_n(0x4a, n)),
+                    Ok(n) => prefix.extend(core::iter::repeat_n(0x4a, n)),
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                     other => panic!("{other:?}"),
                 }
@@ -1624,7 +1624,7 @@ mod tests {
                 0,
             )
             .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = trames_shared::time::Instant::now() + core::time::Duration::from_secs(2);
         let response = loop {
             vfs.dispatch_native_events();
             if vfs.poll(fd, 1) & 1 != 0 {
@@ -1632,7 +1632,7 @@ mod tests {
             }
             match socket.recv(4096, 0x40) {
                 Ok(packet) => break packet,
-                Err(Errno(11)) => assert!(std::time::Instant::now() < deadline),
+                Err(Errno(11)) => assert!(trames_shared::time::Instant::now() < deadline),
                 Err(e) => panic!("{e}"),
             };
             std::thread::yield_now();

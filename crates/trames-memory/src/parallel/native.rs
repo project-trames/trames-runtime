@@ -130,7 +130,7 @@ impl View {
         backwards: bool,
     ) -> Result<Option<(*mut u8, usize)>, NativeAccessError> {
         let (mut total, mut allocation, mut geometry, mut low) =
-            (0usize, std::ptr::null_mut::<u8>(), 0usize, 0usize);
+            (0usize, core::ptr::null_mut::<u8>(), 0usize, 0usize);
         while total < len {
             let (at, count) = if backwards {
                 let end = address + (len - total) as u64;
@@ -385,7 +385,7 @@ impl NativeMemory for View {
     ) -> Result<(T, bool), NativeAccessError> {
         if len == 0 {
             return Ok((
-                operation(std::ptr::NonNull::<u8>::dangling().as_ptr()),
+                operation(core::ptr::NonNull::<u8>::dangling().as_ptr()),
                 true,
             ));
         }
@@ -412,8 +412,8 @@ impl NativeMemory for View {
         if len == 0 {
             return Ok((
                 operation(
-                    std::ptr::NonNull::<u8>::dangling().as_ptr(),
-                    std::ptr::NonNull::<u8>::dangling().as_ptr(),
+                    core::ptr::NonNull::<u8>::dangling().as_ptr(),
+                    core::ptr::NonNull::<u8>::dangling().as_ptr(),
                 ),
                 true,
                 true,

@@ -3,7 +3,7 @@
 //! A busy object retains its request and releases the existing execution slot.
 use super::*;
 use crate::workers::Done;
-use std::collections::BTreeSet;
+use alloc::collections::BTreeSet;
 
 pub(super) struct Retiring<C: Cpu> {
     pid: u32,
@@ -511,12 +511,12 @@ impl<C: Cpu> Lifecycle<C> {
                 }
                 Kernel::<C>::log_worker_diagnostics(p, done);
                 p.linux.vfs.sync_task_namespaces();
-                p.cpu = std::mem::take(&mut done.cpu);
-                p.trace = std::mem::take(&mut done.trace);
+                p.cpu = core::mem::take(&mut done.cpu);
+                p.trace = core::mem::take(&mut done.trace);
                 p.signals.finish_io();
                 p.last_cpu = done.worker;
                 p.cpu_time += done.elapsed;
-                for group in std::mem::take(&mut done.exit_groups) {
+                for group in core::mem::take(&mut done.exit_groups) {
                     self.exit_groups.watch(&group);
                 }
             } else {
@@ -693,7 +693,7 @@ impl<C: Cpu> Lifecycle<C> {
         }
         if last_mm && !p.memory.parallel_views_quiescent() {
             if work.pid != 1 {
-                self.memory.retire(std::mem::take(&mut p.memory))?;
+                self.memory.retire(core::mem::take(&mut p.memory))?;
             } else {
                 p.memory.commit_retired_parallel()?;
             }
@@ -829,7 +829,7 @@ impl<C: Cpu> Lifecycle<C> {
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub(super) fn collect_retirements(&self, kernel: &mut Kernel<C>) {
-        for work in std::mem::take(&mut *self.retiring.lock().unwrap()) {
+        for work in core::mem::take(&mut *self.retiring.lock().unwrap()) {
             if let Some(done) = work.done {
                 if let Err(error) = kernel.accept_source_return(done) {
                     self.report.lock().unwrap().error = Some(error);

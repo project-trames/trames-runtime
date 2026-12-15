@@ -129,7 +129,8 @@ fn idle_cross_cpu_notifies_an_armed_consumer_once() {
         });
         assert!(idle.wait(|| {
             armed.send(()).unwrap();
-            irq.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            irq.recv_timeout(core::time::Duration::from_secs(5))
+                .unwrap();
         }));
         assert_eq!(published.load(Relaxed), 42);
     });

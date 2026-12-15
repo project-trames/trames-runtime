@@ -121,7 +121,7 @@ impl Mappings {
     fn spans(&self) -> &[(u64, Mapping)] {
         self.0.as_deref().map_or(&[], Vec::as_slice)
     }
-    fn overlap(&self, start: u64, end: u64) -> std::ops::Range<usize> {
+    fn overlap(&self, start: u64, end: u64) -> core::ops::Range<usize> {
         let spans = self.spans();
         if spans.last().is_none_or(|(_, m)| m.end <= start) {
             return spans.len()..spans.len();

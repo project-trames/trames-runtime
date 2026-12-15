@@ -2,12 +2,11 @@
 //! Worker-local syscalls on retained shared resources. All byte ABI helpers are
 //! the original Linux implementations; only resource ownership differs.
 use crate::state::Linux;
-use std::cell::{Cell, RefCell};
-use std::{
-    sync::{Arc, Weak},
-    time::{Duration, Instant},
-};
+use alloc::{sync::Arc, sync::Weak};
+use core::cell::{Cell, RefCell};
+use core::time::Duration;
 use trames_memory::{Access, CpuMemory};
+use trames_shared::time::Instant;
 use trames_vfs::{DirectFds, Errno};
 use trames_vfs::{IoSignal, IoSubscription, IoWake};
 mod aio;
@@ -238,7 +237,7 @@ impl RetainedByte {
         self.fd.ofd_identity()
     }
     pub fn shares_resources(&self, fds: &DirectFds) -> bool {
-        fds.shares_with(std::iter::once(&self.fd))
+        fds.shares_with(core::iter::once(&self.fd))
             || self
                 .datagram_target()
                 .is_some_and(|target| target.shares_resources(fds))
@@ -526,7 +525,7 @@ pub struct DirectSyscalls {
     fd_control_completed: Cell<u64>,
     started: Option<Instant>,
     boot_clock: Option<trames_shared::boottime::Boottime>,
-    vdso_clock: Option<std::sync::Arc<crate::vdso::Clock>>,
+    vdso_clock: Option<alloc::sync::Arc<crate::vdso::Clock>>,
     scratch: RefCell<Vec<u8>>,
     completed: Cell<u64>,
 }
@@ -1304,7 +1303,7 @@ impl DirectSyscalls {
         self.record_fd_control();
         Some(value)
     }
-    pub fn with_vdso_clock(mut self, clock: Option<std::sync::Arc<crate::vdso::Clock>>) -> Self {
+    pub fn with_vdso_clock(mut self, clock: Option<alloc::sync::Arc<crate::vdso::Clock>>) -> Self {
         self.vdso_clock = clock;
         self
     }
@@ -1437,7 +1436,7 @@ impl DirectSyscalls {
         Some(result)
     }
     pub fn swap_disk_cache(&self, cache: &mut trames_vfs::DiskReadCache) {
-        std::mem::swap(&mut *self.disk_cache.borrow_mut(), cache);
+        core::mem::swap(&mut *self.disk_cache.borrow_mut(), cache);
     }
     pub fn retire_sem_undo(&self, pid: u32) {
         if let Some(resources) = &self.resources {
@@ -1450,7 +1449,7 @@ impl DirectSyscalls {
     /// Move the persistent worker's bounded byte buffer into/out of a dispatch.
     /// No borrow or partially executed operation survives this ownership swap.
     pub fn swap_scratch(&self, buffer: &mut Vec<u8>) {
-        std::mem::swap(&mut *self.scratch.borrow_mut(), buffer);
+        core::mem::swap(&mut *self.scratch.borrow_mut(), buffer);
     }
     pub fn supports_call(&self, number: u32, args: [u64; 6]) -> bool {
         if self.supports_binder(number, args) {
@@ -2342,7 +2341,7 @@ impl DirectSyscalls {
         self.start_event_wait(poll, memory, pid, target)
     }
     fn start_event_wait<
-        W: std::borrow::Borrow<crate::RetainedWait> + Into<Arc<crate::RetainedWait>>,
+        W: core::borrow::Borrow<crate::RetainedWait> + Into<Arc<crate::RetainedWait>>,
     >(
         &self,
         accepted: W,
@@ -2363,7 +2362,7 @@ impl DirectSyscalls {
         self.start_bound_event_wait(accepted, memory, pid, target)
     }
     fn start_bound_event_wait<
-        W: std::borrow::Borrow<crate::RetainedWait> + Into<Arc<crate::RetainedWait>>,
+        W: core::borrow::Borrow<crate::RetainedWait> + Into<Arc<crate::RetainedWait>>,
     >(
         &self,
         accepted: W,

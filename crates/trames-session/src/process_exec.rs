@@ -14,8 +14,8 @@ pub(crate) struct Retry {
     request: Request,
     wait: Arc<trames_memory::PageWait>,
 }
-impl std::fmt::Debug for Retry {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Retry {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         out.write_str("original executable input waiting")
     }
 }
@@ -175,7 +175,7 @@ impl<C: Cpu> Kernel<C> {
         p.linux.vfs.close_exec();
         let credentials = runtime.linux.vfs.credentials.clone();
         let dumpable = runtime.linux.vfs.dumpable_state();
-        std::mem::swap(&mut runtime.linux.vfs, &mut p.linux.vfs);
+        core::mem::swap(&mut runtime.linux.vfs, &mut p.linux.vfs);
         runtime.linux.vfs.credentials = credentials;
         runtime.linux.vfs.install_exec_dumpable(dumpable);
         runtime.linux.session_keys = p.linux.session_keys.clone();
@@ -195,7 +195,7 @@ impl<C: Cpu> Kernel<C> {
             .io
             .lifecycle()
             .retain_image_peak(p.memory.peak_resident_bytes());
-        let old_memory = std::mem::replace(&mut p.memory, runtime.memory);
+        let old_memory = core::mem::replace(&mut p.memory, runtime.memory);
         p.family.mark_exec();
         p.wait_event.exec();
         p.signals.exec();
@@ -203,7 +203,7 @@ impl<C: Cpu> Kernel<C> {
             p.signals.io.proc_view.revoke_perf();
         }
 
-        p.membarrier_registered = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        p.membarrier_registered = Arc::new(core::sync::atomic::AtomicU32::new(0));
         p.state = State::Ready;
         old_memory
     }
@@ -273,7 +273,7 @@ impl<C: Cpu> Kernel<C> {
                     t.signals.presence.visibility().reap();
                 }
                 Self::release_vfork(&mut t);
-                self.retire_detached_memory(std::mem::take(&mut t.memory))?;
+                self.retire_detached_memory(core::mem::take(&mut t.memory))?;
             }
         }
         self.timers.clear_process(p.tgid, true);
@@ -345,9 +345,9 @@ impl<C: Cpu> Kernel<C> {
             let slot = job.stats.worker;
             // Only CPU/stat custody returns here. The original job retains its
             // background ring/resource state if image preparation fails.
-            let mut done = std::mem::take(&mut job.stats).finish(
+            let mut done = core::mem::take(&mut job.stats).finish(
                 pid,
-                std::mem::take(&mut job.work.cpu),
+                core::mem::take(&mut job.work.cpu),
                 Some(outcome),
                 None,
                 None,
@@ -408,7 +408,7 @@ impl<C: Cpu> Kernel<C> {
                 drop(job);
             } else {
                 p.signals.begin_io();
-                job.work.cpu = std::mem::take(&mut p.cpu);
+                job.work.cpu = core::mem::take(&mut p.cpu);
                 let before = job.work.cpu.decode_stats();
                 job.stats = crate::run_queue::Stats {
                     before,
@@ -431,7 +431,8 @@ impl<C: Cpu> Kernel<C> {
 #[cfg(all(test, trames_interpreter_conformance))]
 mod tests {
     use super::*;
-    use std::sync::{mpsc, Arc, Mutex};
+    use alloc::sync::Arc;
+    use std::{sync::mpsc, sync::Mutex};
     use trames_memory::CpuMemory;
     use trames_memory::{Permissions, PAGE_SIZE};
     fn mov(reg: u32, value: u32) -> u32 {
@@ -846,8 +847,8 @@ mod tests {
                     let disk_path = std::env::temp_dir().join(format!(
                         "trames-source-image-{}-{}-{cpus}-{mode}",
                         std::process::id(),
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
+                        trames_shared::time::SystemTime::now()
+                            .duration_since(trames_shared::time::UNIX_EPOCH)
                             .unwrap()
                             .as_nanos()
                     ));
@@ -1666,7 +1667,7 @@ impl Request {
                     } else {
                         self.path.clone()
                     });
-                    next.extend(std::mem::take(&mut self.argv).into_iter().skip(1));
+                    next.extend(core::mem::take(&mut self.argv).into_iter().skip(1));
                     self.argv = next;
                     self.path = interpreter;
                     let file = self.vfs.executable_file_at(AT_FDCWD, &self.path, 0)?;

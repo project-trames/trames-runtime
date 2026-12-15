@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![recursion_limit = "512"]
+extern crate alloc;
 #[path = "../src/run_queue/preemption.rs"]
 mod preemption;
 use std::{

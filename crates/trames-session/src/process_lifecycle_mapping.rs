@@ -8,7 +8,7 @@ pub(crate) fn additive<C: Cpu>(
     task: &tasks::Handle<C>,
     pid: u32,
     args: [u64; 6],
-    target: &std::sync::Weak<dyn trames_shared::IoWake>,
+    target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
 ) -> Result<Option<u64>, tasks::AdmissionWait> {
     let _permit = tasks::admit_one(task, pid, target)?.expect("original additive task");
     let p = &mut *task.write();
@@ -29,7 +29,7 @@ pub(crate) fn additive_protect<C: Cpu>(
     task: &tasks::Handle<C>,
     pid: u32,
     args: [u64; 6],
-    target: &std::sync::Weak<dyn trames_shared::IoWake>,
+    target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
 ) -> Result<Option<u64>, tasks::AdmissionWait> {
     let _permit = tasks::admit_one(task, pid, target)?.expect("original additive task");
     let p = &mut *task.write();
@@ -51,7 +51,7 @@ pub(crate) fn concurrent<C: Cpu>(
     pid: u32,
     number: u32,
     args: [u64; 6],
-    target: &std::sync::Weak<dyn trames_shared::IoWake>,
+    target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
 ) -> Result<Option<u64>, tasks::AdmissionWait> {
     let _permit = tasks::admit_one(task, pid, target)?.expect("original concurrent mapping task");
     let p = &mut *task.write();
@@ -72,9 +72,9 @@ impl<C: Cpu> Lifecycle<C> {
     pub(super) fn wait_mapping_borrowers(
         &self,
         checkpoint: &Checkpoint<C>,
-        target: &std::sync::Weak<dyn trames_shared::IoWake>,
+        target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
     ) -> Option<tasks::AdmissionWait> {
-        let mut ids = std::collections::BTreeSet::new();
+        let mut ids = alloc::collections::BTreeSet::new();
         let mut wait: Option<tasks::AdmissionWait> = None;
         let mut pending = false;
         for job in &checkpoint.jobs {
@@ -162,7 +162,7 @@ impl<C: Cpu> Lifecycle<C> {
             p.linux.vfs.sync_task_namespaces();
             p.linux.vfs.set_process_context(pid);
             p.linux.vfs.set_lock_owner(p.tgid);
-            p.cpu = std::mem::take(&mut job.work.cpu);
+            p.cpu = core::mem::take(&mut job.work.cpu);
             p.state = State::Ready;
             let control = p.signals.io.lifecycle().enter(&p.signals.io, pid);
             // A metadata scope can briefly execute guest code with its root mm.
@@ -352,7 +352,7 @@ impl<C: Cpu> Lifecycle<C> {
                 break;
             }
             p.publish_stop_hold(pid);
-            job.work.cpu = std::mem::take(&mut p.cpu);
+            job.work.cpu = core::mem::take(&mut p.cpu);
             control.finish(job.stop_hold());
             if let Some(cgroup) = p.signals.io.cgroup() {
                 cgroup.acknowledge();

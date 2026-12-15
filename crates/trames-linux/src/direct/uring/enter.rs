@@ -2,9 +2,9 @@
 //! One original enter: submit first, then import GETEVENTS descriptors. The
 //! timespec is part of the input. Lease a mask only if the CQ requires a wait.
 use super::*;
-use std::sync::Mutex;
 #[cfg(test)]
-use std::time::Duration;
+use core::time::Duration;
+use std::sync::Mutex;
 
 pub(super) use trames_kernel::files::uring::enter::normalize;
 use trames_kernel::files::uring::enter::{self as shared, Wait as Timing};

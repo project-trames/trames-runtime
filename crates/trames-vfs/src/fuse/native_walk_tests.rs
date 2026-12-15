@@ -4,15 +4,15 @@ use super::*;
 struct HostRoot(std::path::PathBuf);
 impl HostRoot {
     fn new() -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "trames-fuse-native-{}-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            trames_shared::time::SystemTime::now()
+                .duration_since(trames_shared::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
         ));
         std::fs::create_dir(&root).unwrap();
         Self(root)

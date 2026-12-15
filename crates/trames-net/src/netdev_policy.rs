@@ -363,7 +363,7 @@ impl Topology {
                 })
                 .min_by_key(|e| {
                     (
-                        std::cmp::Reverse(e.route.destination.prefix),
+                        core::cmp::Reverse(e.route.destination.prefix),
                         e.route.metric,
                     )
                 });

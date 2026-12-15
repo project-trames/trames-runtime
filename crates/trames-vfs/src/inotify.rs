@@ -20,12 +20,12 @@ pub(super) struct Marks {
 }
 #[derive(Default)]
 pub(super) struct Source {
-    watchers: std::sync::Mutex<Vec<(std::sync::Weak<Queue>, i32)>>,
-    deleted: std::sync::atomic::AtomicBool,
-    interest: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
+    watchers: std::sync::Mutex<Vec<(alloc::sync::Weak<Queue>, i32)>>,
+    deleted: core::sync::atomic::AtomicBool,
+    interest: std::sync::OnceLock<Arc<core::sync::atomic::AtomicBool>>,
 }
 impl Source {
-    fn interest(&self) -> &Arc<std::sync::atomic::AtomicBool> {
+    fn interest(&self) -> &Arc<core::sync::atomic::AtomicBool> {
         self.interest.get_or_init(Default::default)
     }
     fn interested(&self) -> bool {
@@ -33,7 +33,7 @@ impl Source {
             .get()
             .is_some_and(|i| i.load(Ordering::Relaxed))
     }
-    fn snapshot(&self) -> Vec<(std::sync::Weak<Queue>, i32)> {
+    fn snapshot(&self) -> Vec<(alloc::sync::Weak<Queue>, i32)> {
         self.watchers.lock().unwrap().clone()
     }
     fn send(&self, mask: u32, cookie: u32, name: &[u8], unlinked: bool) {
@@ -54,11 +54,11 @@ impl Source {
             if let Some(i) = self.interest.get() {
                 i.store(false, Ordering::Relaxed);
             }
-            std::mem::take(&mut *marks)
+            core::mem::take(&mut *marks)
         };
         Self::destroy_watches(watchers, deleted);
     }
-    fn destroy_watches(watchers: Vec<(std::sync::Weak<Queue>, i32)>, deleted: bool) {
+    fn destroy_watches(watchers: Vec<(alloc::sync::Weak<Queue>, i32)>, deleted: bool) {
         for (weak, wd) in watchers {
             if let Some(queue) = weak.upgrade() {
                 if deleted {
@@ -76,8 +76,9 @@ impl Source {
     }
     fn remove(&self, queue: &Arc<Queue>, wd: i32) {
         let mut marks = self.watchers.lock().unwrap();
-        marks
-            .retain(|(weak, w)| *w != wd || !std::sync::Weak::ptr_eq(weak, &Arc::downgrade(queue)));
+        marks.retain(|(weak, w)| {
+            *w != wd || !alloc::sync::Weak::ptr_eq(weak, &Arc::downgrade(queue))
+        });
         if marks.is_empty() {
             self.interest().store(false, Ordering::Relaxed);
         }
@@ -86,7 +87,7 @@ impl Source {
 impl Drop for Source {
     fn drop(&mut self) {
         Self::destroy_watches(
-            std::mem::take(self.watchers.get_mut().unwrap()),
+            core::mem::take(self.watchers.get_mut().unwrap()),
             self.deleted.load(Ordering::Relaxed),
         );
     }
@@ -95,12 +96,12 @@ pub(super) struct Link {
     state: std::sync::Mutex<LinkState>,
     // The initial parent's interest bit can outlive its inode. Once reparented,
     // resolve the current parent under the link lock.
-    initial_interest: Arc<std::sync::atomic::AtomicBool>,
-    reparented: std::sync::atomic::AtomicBool,
+    initial_interest: Arc<core::sync::atomic::AtomicBool>,
+    reparented: core::sync::atomic::AtomicBool,
 }
 #[derive(Clone)]
 struct LinkState {
-    parent: std::sync::Weak<Source>,
+    parent: alloc::sync::Weak<Source>,
     name: Arc<[u8]>,
     linked: bool,
 }
@@ -108,7 +109,7 @@ impl Link {
     fn matches(&self, parent: &Arc<Source>, name: &[u8]) -> bool {
         let state = self.state.lock().unwrap();
         state.name.as_ref() == name
-            && std::sync::Weak::ptr_eq(&state.parent, &Arc::downgrade(parent))
+            && alloc::sync::Weak::ptr_eq(&state.parent, &Arc::downgrade(parent))
     }
     fn snapshot(&self) -> LinkState {
         self.state.lock().unwrap().clone()
@@ -133,8 +134,8 @@ pub(crate) struct Notifications(Vec<Notification>);
 /// Live watch identity captured before resource admission. Sending never needs
 /// the inode borrow and includes watches registered after this capture.
 pub(super) struct LiveNotifications {
-    source: std::sync::Weak<Source>,
-    links: Vec<std::sync::Weak<Link>>,
+    source: alloc::sync::Weak<Source>,
+    links: Vec<alloc::sync::Weak<Link>>,
 }
 impl LiveNotifications {
     pub(super) fn capture(node: &Node) -> Self {
@@ -154,7 +155,7 @@ impl LiveNotifications {
                 return;
             }
             source.send(mask, 0, b"", false);
-            for link in self.links.iter().filter_map(std::sync::Weak::upgrade) {
+            for link in self.links.iter().filter_map(alloc::sync::Weak::upgrade) {
                 link.send(mask);
             }
         }
@@ -162,7 +163,7 @@ impl LiveNotifications {
 }
 #[derive(Clone)]
 struct Notification {
-    queue: std::sync::Weak<Queue>,
+    queue: alloc::sync::Weak<Queue>,
     wd: i32,
     name: Vec<u8>,
     unlinked: bool,
@@ -293,7 +294,7 @@ impl Marks {
 }
 #[derive(Default)]
 struct Registrations {
-    watches: BTreeMap<i32, std::sync::Weak<Source>>,
+    watches: BTreeMap<i32, alloc::sync::Weak<Source>>,
     next: i32,
 }
 /// Actual notification instance lifetime. Its index contains only weak shared
@@ -318,7 +319,7 @@ impl InotifyInstance {
     fn add(&self, source: &Arc<Source>, mask: u32) -> Result<i32> {
         let mut i = self.registrations.lock().unwrap();
         for (&wd, weak) in &i.watches {
-            if std::sync::Weak::ptr_eq(weak, &Arc::downgrade(source))
+            if alloc::sync::Weak::ptr_eq(weak, &Arc::downgrade(source))
                 && self.queue.update_watch(wd, mask)?
             {
                 return Ok(wd);
@@ -361,9 +362,9 @@ impl InotifyInstance {
 #[derive(Clone)]
 pub(crate) struct Capability {
     pub(crate) queue: Arc<Queue>,
-    instance: std::sync::Weak<InotifyInstance>,
+    instance: alloc::sync::Weak<InotifyInstance>,
 }
-impl std::ops::Deref for Capability {
+impl core::ops::Deref for Capability {
     type Target = Queue;
     fn deref(&self) -> &Queue {
         &self.queue
@@ -385,7 +386,7 @@ impl InotifyInstance {
 impl Drop for InotifyInstance {
     fn drop(&mut self) {
         self.queue.close();
-        for (wd, weak) in std::mem::take(&mut self.registrations.get_mut().unwrap().watches) {
+        for (wd, weak) in core::mem::take(&mut self.registrations.get_mut().unwrap().watches) {
             if let Some(source) = weak.upgrade() {
                 source.remove(&self.queue, wd);
             }
@@ -421,7 +422,7 @@ pub(super) fn unlink(node: &NodeRef, parent: &NodeRef, name: &[u8]) {
     node.borrow_mut().notifications.links.retain(|l| {
         let mut state = l.state.lock().unwrap();
         let remove = state.name.as_ref() == name
-            && std::sync::Weak::ptr_eq(&state.parent, &Arc::downgrade(&parent));
+            && alloc::sync::Weak::ptr_eq(&state.parent, &Arc::downgrade(&parent));
         if remove {
             state.linked = false;
         }
@@ -440,7 +441,7 @@ pub(super) fn move_link(
     for l in &node.borrow().notifications.links {
         let mut state = l.state.lock().unwrap();
         if state.name.as_ref() == old_name
-            && std::sync::Weak::ptr_eq(&state.parent, &Arc::downgrade(&old))
+            && alloc::sync::Weak::ptr_eq(&state.parent, &Arc::downgrade(&old))
         {
             if !Arc::ptr_eq(&old, &new) {
                 l.reparented.store(true, Ordering::Relaxed);
@@ -674,7 +675,7 @@ mod tests {
 
     #[test]
     fn worker_remove_releases_index_before_return_and_notify_can_register_replacement() {
-        use std::sync::atomic::AtomicI32;
+        use core::sync::atomic::AtomicI32;
         struct Wake {
             instance: Arc<InotifyInstance>,
             source: Arc<Source>,
@@ -816,10 +817,10 @@ mod tests {
 
     #[test]
     fn shared_close_callbacks_reenter_registration_and_link_state_without_locks() {
-        use std::sync::atomic::AtomicUsize;
+        use core::sync::atomic::AtomicUsize;
         struct Wake {
-            source: std::sync::Weak<Source>,
-            link: std::sync::Weak<Link>,
+            source: alloc::sync::Weak<Source>,
+            link: alloc::sync::Weak<Link>,
             queue: Arc<Queue>,
             calls: AtomicUsize,
         }
@@ -886,7 +887,7 @@ mod tests {
 
     #[test]
     fn worker_oneshot_is_atomic_and_notifies_after_unlock() {
-        use std::sync::atomic::AtomicUsize;
+        use core::sync::atomic::AtomicUsize;
         struct Wake {
             queue: Arc<Queue>,
             calls: AtomicUsize,

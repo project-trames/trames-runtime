@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The existing bounded I/O workers consume one original shared work queue.
 //! A blocked host operation cannot hide later work in that worker's private inbox.
-use std::{
-    sync::{
-        atomic::{AtomicUsize, Ordering::Relaxed},
-        mpsc, Arc, Mutex,
-    },
-    thread,
-};
+use alloc::sync::Arc;
+use core::{sync::atomic::AtomicUsize, sync::atomic::Ordering::Relaxed};
+use std::{sync::mpsc, sync::Mutex, thread};
 pub(crate) trait Work: Send + 'static {
     fn run(self);
     fn fail(self);
@@ -70,7 +66,7 @@ impl<J: Work> Queue<J> {
                         // No queue mutex spans host I/O. A panic in an embedding
                         // also must not strand the remaining accepted queue.
                         let _ =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()));
+                            std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| job.run()));
                     }
                 })
             {
@@ -101,7 +97,7 @@ impl<J: Work> Queue<J> {
     pub(crate) fn shutdown(&self) {
         let (send, joins) = {
             let mut workers = self.workers.lock().unwrap();
-            (workers.send.take(), std::mem::take(&mut workers.joins))
+            (workers.send.take(), core::mem::take(&mut workers.joins))
         };
         drop(send);
         for join in joins {
@@ -117,7 +113,7 @@ impl<J: Work> Drop for Queue<J> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use core::time::Duration;
     enum Job {
         Block(mpsc::Sender<()>, mpsc::Receiver<()>),
         Finish(u32, mpsc::Sender<u32>),

@@ -7,7 +7,7 @@ fn memory() -> Memory {
     m.map(0x1000, 0x1000, Permissions::RW).unwrap();
     m
 }
-fn address(m: &mut Memory, value: std::net::SocketAddr) -> u64 {
+fn address(m: &mut Memory, value: core::net::SocketAddr) -> u64 {
     let bytes = trames_net::encode_address(value);
     m.write(0x1000, &bytes).unwrap();
     bytes.len() as u64

@@ -23,7 +23,7 @@ impl Drop for NativeWriter {
 impl NativeEvent {
     /// Retain only a weak native producer: the stream owns its descriptors and
     /// unregisters before native close. Already parked readers reattach on wake.
-    pub fn attach_source(&self, source: std::sync::Weak<dyn trames_shared::ReadinessDriver>) {
+    pub fn attach_source(&self, source: alloc::sync::Weak<dyn trames_shared::ReadinessDriver>) {
         let sources = self
             .0
             .counter
@@ -45,7 +45,7 @@ impl NativeEvent {
     }
 }
 
-type NativeSources = Mutex<Vec<std::sync::Weak<dyn trames_shared::ReadinessDriver>>>;
+type NativeSources = Mutex<Vec<alloc::sync::Weak<dyn trames_shared::ReadinessDriver>>>;
 pub(super) struct EventCounter {
     // No allocation for ordinary eventfds, GPU or callback-only producers.
     native_sources: std::sync::OnceLock<Box<NativeSources>>,
@@ -72,7 +72,7 @@ impl trames_shared::ReadinessDriver for EventCounter {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter_map(std::sync::Weak::upgrade)
+                .filter_map(alloc::sync::Weak::upgrade)
                 .collect();
             for producer in producers {
                 producer.attach(events.clone())?;
@@ -90,7 +90,7 @@ impl EventCounter {
             .lock()
             .unwrap()
             .iter()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(alloc::sync::Weak::upgrade)
             .collect();
         for source in sources {
             source.refresh()?;
@@ -189,13 +189,13 @@ impl PipeResource {
         }
     }
 }
-impl std::ops::Deref for PipeGuard<'_> {
+impl core::ops::Deref for PipeGuard<'_> {
     type Target = PipeData;
     fn deref(&self) -> &PipeData {
         self.guard.as_ref().unwrap()
     }
 }
-impl std::ops::DerefMut for PipeGuard<'_> {
+impl core::ops::DerefMut for PipeGuard<'_> {
     fn deref_mut(&mut self) -> &mut PipeData {
         self.guard.as_mut().unwrap()
     }
@@ -233,16 +233,16 @@ enum ByteResource {
     Console(console::ConsoleEndpoint),
     Cgroup(Arc<cgroup::CgroupFile>, Option<cgroup::CgroupAccess>),
     TcpPoll(trames_net::TcpPoll),
-    SocketPoll(std::sync::Weak<NetSocket>),
+    SocketPoll(alloc::sync::Weak<NetSocket>),
     ProcWatch(Arc<readiness::ProcWatch>),
     Regular,
     Bpf,
     SimpleDevice(simple_device::Kind),
     Device(pseudo::Device),
-    UnixControl(std::sync::Weak<ipc::LocalResource>),
+    UnixControl(alloc::sync::Weak<ipc::LocalResource>),
     UnixDatagram(Arc<ipc::channel::Resource>),
     Kmsg(Arc<kernel_log::Kmsg>),
-    Bridge(std::sync::Weak<trames_bridge::Connection>),
+    Bridge(alloc::sync::Weak<trames_bridge::Connection>),
     PollOnly(Arc<dyn DirectPoll>),
     Event(Arc<EventCounter>),
     Timer(Arc<TimerFd>),
@@ -268,7 +268,7 @@ enum ByteResource {
 pub(super) enum WatchResource {
     Original(OpenWeak),
     Nested(OpenWeak),
-    Shared(std::sync::Weak<SharedOpenDescription>),
+    Shared(alloc::sync::Weak<SharedOpenDescription>),
     Owner(DirectFd),
 }
 impl WatchResource {
@@ -723,12 +723,12 @@ impl DirectFd {
             }
             (ByteResource::TcpPoll(a), ByteResource::TcpPoll(b)) => a.shares_socket(b),
             (ByteResource::SocketPoll(a), ByteResource::SocketPoll(b)) => {
-                std::sync::Weak::ptr_eq(a, b)
+                alloc::sync::Weak::ptr_eq(a, b)
             }
             (ByteResource::Fuse(a), ByteResource::Fuse(b)) => Arc::ptr_eq(a, b),
             (ByteResource::Tun(a), ByteResource::Tun(b)) => Arc::ptr_eq(a, b),
             (ByteResource::Kmsg(a), ByteResource::Kmsg(b)) => a.same_log(b),
-            (ByteResource::Bridge(a), ByteResource::Bridge(b)) => std::sync::Weak::ptr_eq(a, b),
+            (ByteResource::Bridge(a), ByteResource::Bridge(b)) => alloc::sync::Weak::ptr_eq(a, b),
             (ByteResource::Epoll(a), _) => {
                 let Some(_traversal) = epoll::Traversal::enter(&a.live) else {
                     return false;
@@ -1268,23 +1268,23 @@ impl DirectFd {
             _ => false,
         }
     }
-    pub fn poll_deadline(&self, events: u16) -> Option<std::time::Instant> {
+    pub fn poll_deadline(&self, events: u16) -> Option<trames_shared::time::Instant> {
         if events & 1 == 0 && matches!(self.resource, ByteResource::Timer(_)) {
             return None;
         }
         self.next_deadline()
     }
-    pub fn next_deadline(&self) -> Option<std::time::Instant> {
+    pub fn next_deadline(&self) -> Option<trames_shared::time::Instant> {
         match &self.resource {
             ByteResource::Tun(file) => file
                 .wait_delay()
-                .and_then(|d| std::time::Instant::now().checked_add(d)),
+                .and_then(|d| trames_shared::time::Instant::now().checked_add(d)),
             ByteResource::Pressure(file) => file.deadline(),
             ByteResource::Timer(timer) => timer.deadline(),
             ByteResource::SocketPoll(socket) => socket
                 .upgrade()
                 .and_then(|socket| socket.wait_delay())
-                .and_then(|delay| std::time::Instant::now().checked_add(delay)),
+                .and_then(|delay| trames_shared::time::Instant::now().checked_add(delay)),
             ByteResource::Bridge(bridge) => bridge.upgrade().and_then(|b| b.next_deadline()),
             ByteResource::Epoll(epoll) => {
                 let _traversal = epoll::Traversal::enter(&epoll.live)?;
@@ -2373,7 +2373,8 @@ mod tests {
         assert!(subscriptions.iter().all(|s| !s.external()));
     }
     use super::*;
-    use std::{thread, time::Duration};
+    use core::time::Duration;
+    use std::thread;
     #[test]
     fn live_epoll_controls_reach_old_views_and_never_retarget_reused_numbers() {
         let mut v = Vfs::default();
@@ -2657,7 +2658,7 @@ mod tests {
         let ep = vfs.epoll_create(0).unwrap();
         vfs.epoll_ctl(ep, 1, a, 0x40000001, 123).unwrap();
         let direct = vfs.direct_descriptors();
-        let deliveries = std::sync::atomic::AtomicUsize::new(0);
+        let deliveries = core::sync::atomic::AtomicUsize::new(0);
         thread::scope(|scope| {
             for _ in 0..8 {
                 let deliveries = &deliveries;
@@ -2710,11 +2711,11 @@ mod tests {
         let event = vfs.native_event(fd).unwrap();
         // Consume any pre-existing park token; completion then wins the race
         // with the owner's idle park, with no subscription/CPU worker running.
-        std::thread::park_timeout(std::time::Duration::ZERO);
+        std::thread::park_timeout(core::time::Duration::ZERO);
         std::thread::spawn(move || event.notify()).join().unwrap();
-        let began = std::time::Instant::now();
-        std::thread::park_timeout(std::time::Duration::from_secs(2));
-        assert!(began.elapsed() < std::time::Duration::from_secs(1));
+        let began = trames_shared::time::Instant::now();
+        std::thread::park_timeout(core::time::Duration::from_secs(2));
+        assert!(began.elapsed() < core::time::Duration::from_secs(1));
         assert_eq!(vfs.read(fd, 8).unwrap(), 1u64.to_le_bytes());
     }
     #[test]
@@ -2823,7 +2824,7 @@ mod tests {
         });
         let bytes = vfs.read(read, PIPE_CAPACITY).unwrap();
         assert_eq!(bytes.len(), 4 * 1024 * 8);
-        let records: std::collections::BTreeSet<_> = bytes
+        let records: alloc::collections::BTreeSet<_> = bytes
             .chunks_exact(8)
             .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
             .collect();

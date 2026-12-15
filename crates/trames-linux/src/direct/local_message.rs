@@ -3,7 +3,7 @@
 use super::*;
 mod batch;
 use batch::Batch;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 pub(super) struct Preparing {
     fd: trames_vfs::DirectFd,
     factory: trames_vfs::DescriptorFactory,
@@ -1221,7 +1221,7 @@ mod tests {
         // SAFETY: this retained managed mapping owns five initialized bytes;
         // no other thread mutates them in this test.
         assert_eq!(
-            unsafe { std::slice::from_raw_parts(mapping.pointer(), 5) },
+            unsafe { core::slice::from_raw_parts(mapping.pointer(), 5) },
             b"hello"
         );
         epoch.finish();
@@ -1234,7 +1234,7 @@ mod tests {
         let master = v.open_at(-100, b"/dev/ptmx", 2, 0).unwrap();
         let pair = v.pty(master).unwrap().unwrap().pair.clone();
         pair.locked
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+            .store(false, core::sync::atomic::Ordering::Relaxed);
         let slave = v.open_pty_peer(master, 2).unwrap();
         let d = direct(&v);
         let mut m = memory();
@@ -1247,8 +1247,10 @@ mod tests {
             v.close(fd).unwrap();
             assert_eq!(v.eventfd(99, 0).unwrap(), fd);
         }
-        assert!(pair.master_alive.load(std::sync::atomic::Ordering::Relaxed));
-        assert_eq!(pair.slaves.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(pair
+            .master_alive
+            .load(core::sync::atomic::Ordering::Relaxed));
+        assert_eq!(pair.slaves.load(core::sync::atomic::Ordering::Relaxed), 1);
         header(&mut m, 24);
         assert_eq!(
             d.invoke(212, [rx as u64, 0x1000, 0x40000000, 0, 0, 0], &mut m),
@@ -1278,9 +1280,11 @@ mod tests {
         );
         assert_eq!(m.read_array::<4>(0x1500).unwrap(), *b"live");
         v.close(got_master).unwrap();
-        assert!(!pair.master_alive.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!pair
+            .master_alive
+            .load(core::sync::atomic::Ordering::Relaxed));
         v.close(got_slave).unwrap();
-        assert_eq!(pair.slaves.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(pair.slaves.load(core::sync::atomic::Ordering::Relaxed), 0);
     }
     #[test]
     fn signal_bpf_and_namespace_rights_use_original_shared_objects_after_source_reuse() {
@@ -1876,11 +1880,11 @@ mod tests {
     #[test]
     fn batch_partial_datagram_epipe_returns_count_without_signal_or_owner_handoff() {
         #[derive(Default)]
-        struct Signals(std::sync::atomic::AtomicUsize);
+        struct Signals(core::sync::atomic::AtomicUsize);
         impl trames_vfs::TaskSignal for Signals {
             fn raise(&self, signal: u32) {
                 assert_eq!(signal, 13);
-                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             }
         }
         for no_signal in [false, true] {
@@ -1912,7 +1916,7 @@ mod tests {
                 .start(269, args, &mut m, 1, &Arc::downgrade(&target), None)
                 .unwrap();
             assert!(matches!(attempt, IoAttempt::Complete(Ok(1))));
-            assert_eq!(signals.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+            assert_eq!(signals.0.load(core::sync::atomic::Ordering::Relaxed), 0);
             assert_eq!(v.read(rx, 4).unwrap(), b"abcd");
             assert_eq!(v.read(rx, 4), Err(Errno(11)));
         }
@@ -2041,11 +2045,11 @@ mod signal_interleaving_tests {
         }
     }
     #[derive(Default)]
-    struct Signals(std::sync::atomic::AtomicUsize);
+    struct Signals(core::sync::atomic::AtomicUsize);
     impl trames_vfs::TaskSignal for Signals {
         fn raise(&self, n: u32) {
             assert_eq!(n, 13);
-            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
     }
     #[test]
@@ -2090,7 +2094,7 @@ mod signal_interleaving_tests {
                         "kind={kind} number={number}"
                     );
                     assert_eq!(
-                        raised.0.load(std::sync::atomic::Ordering::Relaxed),
+                        raised.0.load(core::sync::atomic::Ordering::Relaxed),
                         usize::from(kind == 1 && !no_signal),
                         "kind={kind} number={number}"
                     );
@@ -2133,7 +2137,7 @@ mod signal_interleaving_tests {
                 .unwrap(),
             IoAttempt::Complete(Ok(1))
         ));
-        assert_eq!(raised.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(raised.0.load(core::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(m.read_array::<4>(0x1338).unwrap(), 1u32.to_le_bytes());
         assert_eq!(m.read_array::<4>(0x1378).unwrap(), [0; 4]);
     }

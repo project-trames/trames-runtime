@@ -25,7 +25,7 @@ impl PageBacking for Backing {
         if let Some((start, wrote)) = self.gate.lock().unwrap().take() {
             start.send(()).unwrap();
             wrote
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(core::time::Duration::from_secs(5))
                 .unwrap();
         }
         self.bytes.lock().unwrap()[offset..offset + input.len()].copy_from_slice(input);
@@ -74,12 +74,12 @@ fn retired_publication_keeps_new_dirty_bits_until_the_last_borrow_returns() {
     view.write_array(0x1000, [7]).unwrap();
     let borrower = std::thread::spawn(move || {
         ready
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(core::time::Duration::from_secs(5))
             .unwrap();
         view.write_array(0x2000, [9]).unwrap();
         wrote.send(()).unwrap();
         finished
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(core::time::Duration::from_secs(5))
             .unwrap();
         drop(view);
     });

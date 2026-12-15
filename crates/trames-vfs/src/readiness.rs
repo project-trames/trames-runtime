@@ -4,10 +4,8 @@ pub(super) use trames_shared::Readiness;
 pub use trames_shared::{IoSignal, IoSubscription, IoWake};
 
 use crate::poll_mask;
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
-};
+use alloc::sync::Arc;
+use core::{sync::atomic::AtomicU64, sync::atomic::Ordering};
 
 /// A proc table's change counter is shared by all opens. Each open file
 /// description owns its cursor; dup shares it and a new open starts current.
@@ -68,10 +66,8 @@ impl ProcWatch {
 mod tests {
     use super::*;
     use crate::{DirectFd, Errno, Vfs};
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    };
+    use alloc::sync::Arc;
+    use core::{sync::atomic::AtomicUsize, sync::atomic::Ordering};
     struct Target {
         fd: Option<DirectFd>,
         calls: AtomicUsize,

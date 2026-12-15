@@ -71,7 +71,7 @@ impl Endpoint {
     pub(super) fn native_urgent_pending(&self) -> Result<bool> {
         let queue = self.urgent_fd().map_err(from_io)?;
         // SAFETY: kevent fills one record, with no changes and a live queue.
-        let mut event = std::mem::MaybeUninit::<libc::kevent>::uninit();
+        let mut event = core::mem::MaybeUninit::<libc::kevent>::uninit();
         let timeout = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
@@ -79,7 +79,7 @@ impl Endpoint {
         let n = unsafe {
             libc::kevent(
                 queue.as_raw_fd(),
-                std::ptr::null(),
+                core::ptr::null(),
                 0,
                 event.as_mut_ptr(),
                 1,

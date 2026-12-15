@@ -2,7 +2,7 @@
 //! Guest classic-BPF seccomp. Immutable programs run only at syscall entry;
 //! filters never reach the host kernel and add no CPU/memory hot-path work.
 use super::*;
-use std::sync::Arc;
+use alloc::sync::Arc;
 
 use trames_kernel::seccomp::{
     entry::{Accepted, Call, Entries},
@@ -16,13 +16,13 @@ use trames_kernel::seccomp::{Filter, Instruction, ALLOW, ARCH, KILL_PROCESS};
 #[derive(Clone)]
 pub(crate) struct Seccomp {
     entries: Entries<Policy>,
-    group: trames_shared::Custody<Vec<std::sync::Weak<Policy>>>,
+    group: trames_shared::Custody<Vec<alloc::sync::Weak<Policy>>>,
     #[cfg(all(test, trames_interpreter_conformance))]
-    evaluations: Arc<std::sync::atomic::AtomicU64>,
+    evaluations: Arc<core::sync::atomic::AtomicU64>,
 }
 struct Binding {
-    task: std::sync::Weak<trames_kernel::signal::IoTask>,
-    pid: std::sync::atomic::AtomicU32,
+    task: alloc::sync::Weak<trames_kernel::signal::IoTask>,
+    pid: core::sync::atomic::AtomicU32,
 }
 pub(super) struct Policy {
     binding: std::sync::OnceLock<Binding>,
@@ -79,9 +79,11 @@ impl Seccomp {
     pub(super) fn bind(&self, task: &Arc<trames_kernel::signal::IoTask>, pid: u32) {
         let binding = self.entries.owner().binding.get_or_init(|| Binding {
             task: Arc::downgrade(task),
-            pid: std::sync::atomic::AtomicU32::new(pid),
+            pid: core::sync::atomic::AtomicU32::new(pid),
         });
-        binding.pid.store(pid, std::sync::atomic::Ordering::Relaxed);
+        binding
+            .pid
+            .store(pid, core::sync::atomic::Ordering::Relaxed);
         self.publish_status(&task.proc_view);
     }
     /// Birth and filter synchronization serialize only original policy membership.
@@ -107,14 +109,14 @@ impl Seccomp {
             members.push(Arc::downgrade(self.entries.owner()));
         }
     }
-    pub(super) fn birth_group(&self) -> trames_shared::Custody<Vec<std::sync::Weak<Policy>>> {
+    pub(super) fn birth_group(&self) -> trames_shared::Custody<Vec<alloc::sync::Weak<Policy>>> {
         self.group.clone()
     }
     pub(super) fn admit_birth(
         &self,
-        target: &std::sync::Weak<dyn trames_shared::IoWake>,
+        target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
         pid: u32,
-    ) -> Result<trames_shared::Admission<Vec<std::sync::Weak<Policy>>>, super::tasks::AdmissionWait>
+    ) -> Result<trames_shared::Admission<Vec<alloc::sync::Weak<Policy>>>, super::tasks::AdmissionWait>
     {
         if let Some(permit) = self.group.try_admit() {
             return Ok(permit);
@@ -221,7 +223,7 @@ impl Seccomp {
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub(super) fn evaluations(&self) -> u64 {
-        self.evaluations.load(std::sync::atomic::Ordering::Relaxed)
+        self.evaluations.load(core::sync::atomic::Ordering::Relaxed)
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     fn decision(&self, number: u32, pc: u64, args: [u64; 6]) -> u32 {
@@ -234,7 +236,7 @@ impl Seccomp {
     fn note_evaluation(&self) {
         #[cfg(all(test, trames_interpreter_conformance))]
         self.evaluations
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 }
 pub(crate) use trames_kernel::seccomp::control::local_entry;
@@ -269,7 +271,7 @@ pub(crate) struct Install {
     change: Change,
     namespace: trames_vfs::PidNamespace,
 }
-pub(crate) struct GroupWatch(trames_shared::Custody<Vec<std::sync::Weak<Policy>>>);
+pub(crate) struct GroupWatch(trames_shared::Custody<Vec<alloc::sync::Weak<Policy>>>);
 impl trames_kernel::sync::operation::Work for Install {
     type Target = Arc<trames_vfs::IoSignal>;
     type Subscription = trames_vfs::IoSubscription;
@@ -290,22 +292,22 @@ impl trames_kernel::sync::operation::Work for Install {
     fn notify(target: &Self::Target) {
         target.notify()
     }
-    fn attempt(mut self) -> std::ops::ControlFlow<Self::Output, Self> {
+    fn attempt(mut self) -> core::ops::ControlFlow<Self::Output, Self> {
         let Some(permit) = self.policy.group.try_admit() else {
-            return std::ops::ControlFlow::Continue(self);
+            return core::ops::ControlFlow::Continue(self);
         };
         let result = self.commit(&mut permit.write());
-        std::ops::ControlFlow::Break(result)
+        core::ops::ControlFlow::Break(result)
     }
 }
 impl Install {
-    fn commit(&mut self, members: &mut Vec<std::sync::Weak<Policy>>) -> Result<u64, Errno> {
+    fn commit(&mut self, members: &mut Vec<alloc::sync::Weak<Policy>>) -> Result<u64, Errno> {
         let result = self
             .change
             .commit(self.policy.entries.owner(), members, |member| {
                 let binding = member.binding.get().expect("live seccomp member");
                 self.namespace
-                    .local(binding.pid.load(std::sync::atomic::Ordering::Relaxed))
+                    .local(binding.pid.load(core::sync::atomic::Ordering::Relaxed))
             })?;
         if let Some(pid) = result {
             return Ok(pid as u64);
@@ -362,8 +364,8 @@ impl Seccomp {
     ) -> Attempt {
         match self.prepare(number, a, memory, credentials, namespace) {
             Ok(Err(install)) => match trames_kernel::sync::operation::Work::attempt(install) {
-                std::ops::ControlFlow::Break(result) => Attempt::Complete(result),
-                std::ops::ControlFlow::Continue(work) => Attempt::Waiting(Box::new(work)),
+                core::ops::ControlFlow::Break(result) => Attempt::Complete(result),
+                core::ops::ControlFlow::Continue(work) => Attempt::Waiting(Box::new(work)),
             },
             Ok(Ok(value)) => Attempt::Complete(Ok(value)),
             Err(e) => Attempt::Complete(Err(e)),
@@ -1013,8 +1015,10 @@ mod tests {
             panic!("must park")
         };
         let wait = crate::run_queue::PolicyWait::new(*work);
-        let wake =
-            trames_shared::IoSignal::new(1, std::sync::Weak::<crate::run_queue::Epoch<Cpu>>::new());
+        let wake = trames_shared::IoSignal::new(
+            1,
+            alloc::sync::Weak::<crate::run_queue::Epoch<Cpu>>::new(),
+        );
         wait.bind(&wake);
         assert!(!wait.ready());
         // Guest overwrites the accepted program while the executor is released.
@@ -1795,7 +1799,10 @@ mod tests {
             }
             assert!(k.processes.values().all(|p| p.cpu.x(9) == 0));
             assert_eq!(k.service_requests, 0);
-            assert_eq!(evaluations.load(std::sync::atomic::Ordering::Relaxed), 2000);
+            assert_eq!(
+                evaluations.load(core::sync::atomic::Ordering::Relaxed),
+                2000
+            );
             assert!(!k.cohort_return_syscalls.contains_key(&163));
             assert!(k.worker_syscalls >= 2000);
             for p in k.processes.values() {
@@ -1895,7 +1902,10 @@ mod tests {
                         }
                     );
                 }
-                assert_eq!(evaluations.load(std::sync::atomic::Ordering::Relaxed), 2000);
+                assert_eq!(
+                    evaluations.load(core::sync::atomic::Ordering::Relaxed),
+                    2000
+                );
                 assert!(!k.cohort_return_syscalls.contains_key(&number));
                 assert_eq!(k.service_requests, 0);
             }
@@ -2329,7 +2339,7 @@ mod tests {
                     crate::workers::Work {
                         task: None,
                         pid: 1,
-                        cpu: std::mem::take(&mut p.cpu),
+                        cpu: core::mem::take(&mut p.cpu),
                         memory: Some(Box::new(
                             p.memory.parallel_view(&mut Default::default()).unwrap(),
                         )),
@@ -2469,7 +2479,7 @@ mod tests {
                     crate::workers::Work {
                         task: None,
                         pid: 1,
-                        cpu: std::mem::take(&mut p.cpu),
+                        cpu: core::mem::take(&mut p.cpu),
                         memory: Some(Box::new(
                             p.memory.parallel_view(&mut Default::default()).unwrap(),
                         )),
@@ -2598,7 +2608,7 @@ mod tests {
                         audio: None,
                         gpu: None,
                         pid: 1,
-                        cpu: std::mem::take(&mut p.cpu),
+                        cpu: core::mem::take(&mut p.cpu),
                         memory: Some(Box::new(
                             p.memory.parallel_view(&mut Default::default()).unwrap(),
                         )),
@@ -2732,7 +2742,7 @@ mod tests {
                 task: None,
                 audio: None,
                 pid: 1,
-                cpu: std::mem::take(&mut p.cpu),
+                cpu: core::mem::take(&mut p.cpu),
                 memory: Some(Box::new(
                     p.memory.parallel_view(&mut Default::default()).unwrap(),
                 )),
@@ -4074,7 +4084,7 @@ mod tests {
                 // A shared instruction budget can expire before any particular PID runs.
                 let directory = p.signals.io_directory.clone();
                 let tasks =
-                    std::iter::once(p).chain((2..=4).map(|_| super::super::tests::process()));
+                    core::iter::once(p).chain((2..=4).map(|_| super::super::tests::process()));
                 for (id, mut p) in (1..=4).zip(tasks) {
                     p.tgid = id;
                     p.vm_id = id as u64;

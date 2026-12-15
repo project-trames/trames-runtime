@@ -126,7 +126,7 @@ impl<C: Cpu> Kernel<C> {
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub(super) fn resume_futex_ready(&mut self) -> bool {
-        let mut ready = std::mem::take(&mut self.futex_ready);
+        let mut ready = core::mem::take(&mut self.futex_ready);
         self.futexes.take_ready(&mut ready);
         let mut progress = false;
         for ticket in ready.drain(..) {
@@ -136,7 +136,7 @@ impl<C: Cpu> Kernel<C> {
             // PID reuse or a preceding signal/exit cannot apply an old wake to
             // a different wait. Stopped tasks retain the ticket until SIGCONT.
             if !p.stopped()
-                && matches!(&p.state, State::Futex { wait, .. } if std::sync::Arc::ptr_eq(&wait.ticket, &ticket))
+                && matches!(&p.state, State::Futex { wait, .. } if alloc::sync::Arc::ptr_eq(&wait.ticket, &ticket))
             {
                 let value = ticket.value();
                 p.state = State::Ready;
@@ -168,8 +168,8 @@ impl<C: Cpu> Kernel<C> {
             self.reap_waited();
         }
         match result {
-            std::ops::ControlFlow::Continue(result) => result.map(Some),
-            std::ops::ControlFlow::Break(wait) => {
+            core::ops::ControlFlow::Continue(result) => result.map(Some),
+            core::ops::ControlFlow::Break(wait) => {
                 p.state = State::Child(wait);
                 Ok(None)
             }

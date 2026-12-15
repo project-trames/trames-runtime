@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One Linux fs_struct per CLONE_FS domain; no per-syscall peer propagation.
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 
 /// One original task's fs_struct membership, independently of path observers.
 #[derive(Clone)]
@@ -9,7 +9,7 @@ pub struct FsOwner(Arc<TaskFs>);
 struct TaskFs {
     users: Arc<AtomicUsize>,
     active: AtomicBool,
-    paths: std::sync::Weak<SharedCell<SharedPaths>>,
+    paths: alloc::sync::Weak<SharedCell<SharedPaths>>,
 }
 impl FsOwner {
     fn new(paths: &PathStore) -> Self {
@@ -107,7 +107,7 @@ struct SharedPaths {
 /// Read-only authority over the original fs_struct paths, with fresh private
 /// mount projections for each observer. It is not a task or namespace owner.
 #[derive(Clone)]
-pub(super) struct PathSource(std::sync::Weak<SharedCell<SharedPaths>>);
+pub(super) struct PathSource(alloc::sync::Weak<SharedCell<SharedPaths>>);
 impl PathSource {
     pub(super) fn directories(&self) -> (Option<ProcDirectory>, Option<ProcDirectory>) {
         self.0
@@ -182,13 +182,13 @@ pub(super) struct PathStore {
     // Cache only cwd/root projections. Real namespace, OFD and fs_struct
     // directory users retain topology; a stale observer must not keep an
     // unmounted filesystem (and its daemon connection) alive.
-    projections: RefCell<Vec<std::sync::Weak<Mount>>>,
+    projections: RefCell<Vec<alloc::sync::Weak<Mount>>>,
     pub(super) registry: mounts::Registry,
     contexts: Arc<std::sync::Mutex<Contexts>>,
     users: Arc<AtomicUsize>,
 }
 struct Contexts {
-    paths: Vec<std::sync::Weak<SharedCell<SharedPaths>>>,
+    paths: Vec<alloc::sync::Weak<SharedCell<SharedPaths>>>,
     prune_at: usize,
 }
 impl Contexts {
@@ -231,7 +231,7 @@ impl PathStore {
                 None => Some(None),
                 Some(mount) => cached
                     .iter()
-                    .filter_map(std::sync::Weak::upgrade)
+                    .filter_map(alloc::sync::Weak::upgrade)
                     .find(|m| Arc::ptr_eq(&m.shared, mount))
                     .map(Some),
             };
@@ -257,7 +257,7 @@ impl PathStore {
             .registry
             .borrow()
             .iter()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(alloc::sync::Weak::upgrade)
         {
             cache.insert(Arc::as_ptr(&mount.shared) as usize, mount);
         }
@@ -265,7 +265,7 @@ impl PathStore {
             .projections
             .borrow()
             .iter()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(alloc::sync::Weak::upgrade)
         {
             cache
                 .entry(Arc::as_ptr(&mount.shared) as usize)
@@ -379,13 +379,13 @@ pub(super) struct PathsWrite<'a> {
     state: std::sync::RwLockWriteGuard<'a, SharedPaths>,
     paths: Paths,
 }
-impl std::ops::Deref for PathsWrite<'_> {
+impl core::ops::Deref for PathsWrite<'_> {
     type Target = Paths;
     fn deref(&self) -> &Paths {
         &self.paths
     }
 }
-impl std::ops::DerefMut for PathsWrite<'_> {
+impl core::ops::DerefMut for PathsWrite<'_> {
     fn deref_mut(&mut self) -> &mut Paths {
         &mut self.paths
     }

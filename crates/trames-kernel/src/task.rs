@@ -186,7 +186,7 @@ mod tests {
             workers
                 .into_iter()
                 .flat_map(|worker| worker.join().unwrap())
-                .collect::<std::collections::BTreeSet<_>>()
+                .collect::<alloc::collections::BTreeSet<_>>()
         });
         assert_eq!(allocated, (2..4098).collect());
         assert_eq!(ids.created(), 4097);

@@ -362,7 +362,7 @@ fn recover_missing_creations(
     image: &mut journal::Image,
 ) -> Result<()> {
     let base_next = u64::from_le_bytes(base[24..32].try_into().map_err(|_| Errno(22))?);
-    let mut missing = std::collections::BTreeSet::new();
+    let mut missing = alloc::collections::BTreeSet::new();
     for (ino, node) in &image.nodes {
         if *ino >= base_next && node.fixed[12] == 1 && node.references > 0 {
             match fs::symlink_metadata(disk.object_path(*ino)) {
@@ -418,7 +418,7 @@ mod tests {
         let text = source.trim().as_bytes();
         let old: Vec<u8> = text
             .chunks_exact(2)
-            .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
+            .map(|p| u8::from_str_radix(core::str::from_utf8(p).unwrap(), 16).unwrap())
             .collect();
         let mut next = old.clone();
         let mut journal = Vec::new();

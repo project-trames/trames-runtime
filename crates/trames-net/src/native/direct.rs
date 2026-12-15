@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Established BSD TCP bytes over a weak native endpoint capability.
 use super::*;
-use std::{
-    io::Read,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Weak,
-    },
-};
+use alloc::sync::Weak;
+use core::{sync::atomic::AtomicU64, sync::atomic::Ordering};
+use std::io::Read;
 
 #[derive(Default)]
 struct Link {

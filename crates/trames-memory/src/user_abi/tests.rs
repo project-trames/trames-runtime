@@ -153,7 +153,8 @@ fn amd64_mapping_capabilities_preserve_provider_custody_and_residency() {
 
 #[test]
 fn amd64_gpu_import_preserves_checkpoint_custody_and_shared_bytes() {
-    use std::alloc::{alloc_zeroed, dealloc, Layout};
+    use alloc::{alloc::alloc_zeroed, alloc::dealloc};
+    use core::alloc::Layout;
     struct Allocation(usize, Layout);
     impl Drop for Allocation {
         fn drop(&mut self) {

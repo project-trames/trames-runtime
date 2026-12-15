@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Imported poll requests retain shared OFDs; owner controls stay explicit.
-use std::sync::Arc;
-use std::time::Instant;
+use alloc::sync::Arc;
 use trames_memory::CpuMemory;
+use trames_shared::time::Instant;
 use trames_vfs::{DirectFd, DirectFds, Errno, IoSignal, IoSubscription, OfdIdentity, Vfs};
 
 #[derive(Clone)]

@@ -341,7 +341,7 @@ fn initial_busy_memory_is_admitted_without_host_cpu_execution() {
             Ok(HostState::Running)
         }
         fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> std::io::Result<()> {
-            wait.until(std::time::Instant::now() + Duration::from_millis(1));
+            wait.until(trames_shared::time::Instant::now() + Duration::from_millis(1));
             Ok(())
         }
         fn write(&mut self, _: trames_linux::OutputFd, bytes: &[u8]) -> std::io::Result<usize> {
@@ -396,7 +396,7 @@ fn explicit_host_cancel_finishes_on_source_without_a_stopped_host_hook() {
             Ok(bytes.len())
         }
         fn host_interest(&mut self, wait: &mut trames_linux::HostWait) -> std::io::Result<()> {
-            wait.until(std::time::Instant::now() + Duration::from_millis(1));
+            wait.until(trames_shared::time::Instant::now() + Duration::from_millis(1));
             Ok(())
         }
         fn poll_host(&mut self, _: &trames_vfs::Vfs) -> std::io::Result<trames_linux::HostState> {
@@ -686,9 +686,9 @@ fn a_live_source_waits_for_its_host_event_without_periodic_task_scans() {
 
 #[test]
 fn an_initially_paused_source_resumes_from_the_original_host_notification() {
-    use std::sync::atomic::Ordering;
+    use core::sync::atomic::Ordering;
     struct Host {
-        paused: Arc<std::sync::atomic::AtomicBool>,
+        paused: Arc<core::sync::atomic::AtomicBool>,
         observed: std::sync::mpsc::Sender<()>,
         bound: Option<std::sync::mpsc::Sender<Arc<trames_linux::HostWake>>>,
         deadline: Instant,
@@ -725,7 +725,7 @@ fn an_initially_paused_source_resumes_from_the_original_host_notification() {
     executable(&mut root, &[0xd28000e0, 0xd2800ba8, 0xd4000001]);
     k.publish_task(1, &root);
     k.processes.insert(1, root);
-    let paused = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let paused = Arc::new(core::sync::atomic::AtomicBool::new(true));
     let (bound, binding) = std::sync::mpsc::channel();
     let (observed, observation) = std::sync::mpsc::channel();
     let resume = paused.clone();

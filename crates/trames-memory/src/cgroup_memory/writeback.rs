@@ -2,7 +2,8 @@
 //! Original dirty generations use existing writeback workers and completion.
 use super::MemoryCgroup;
 use crate::{MemoryError, PageWait, SyncCompletion, SyncExecutor, SyncResource};
-use std::sync::{Arc, Mutex, Weak};
+use alloc::{sync::Arc, sync::Weak};
+use std::sync::Mutex;
 use trames_shared::{IoSignal, IoSubscription, ResourceWait};
 
 /// Per-resource coalescing and bounded failure. An unchanged dirty generation
@@ -85,7 +86,7 @@ impl ResourceWait for Batch {
             .flat_map(|wait| wait.subscribe(signal))
             .collect()
     }
-    fn deadline(&self) -> Option<std::time::Instant> {
+    fn deadline(&self) -> Option<trames_shared::time::Instant> {
         self.0.iter().filter_map(|wait| wait.deadline()).min()
     }
 }
@@ -94,7 +95,7 @@ impl ResourceWait for Batch {
 mod tests {
     use super::*;
     use crate::{CgroupMemoryKind, CgroupMemoryTarget, CgroupPageCharge, CgroupReclaim, PAGE_SIZE};
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     type Writeback = (Arc<dyn SyncResource>, Box<dyn SyncCompletion>);
     #[derive(Default)]

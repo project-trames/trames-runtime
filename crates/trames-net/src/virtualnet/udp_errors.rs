@@ -2,7 +2,7 @@
 //! All per-address transport handles for a UDP descriptor share one error queue.
 use super::*;
 use crate::ExtendedError;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 #[derive(Debug)]
 struct Record {
@@ -12,7 +12,7 @@ struct Record {
 }
 impl Record {
     fn charge(len: usize) -> usize {
-        std::mem::size_of::<Self>() + len
+        core::mem::size_of::<Self>() + len
     }
 }
 

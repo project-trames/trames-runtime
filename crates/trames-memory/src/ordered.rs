@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Ordered operands use real canonical bytes whenever the host can address them.
-use std::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, Ordering};
 
 #[repr(align(16))]
 pub(crate) struct Operand(pub [u8; 8]);

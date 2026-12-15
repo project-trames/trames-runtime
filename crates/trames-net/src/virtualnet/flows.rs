@@ -70,13 +70,13 @@ impl<T> Flows<T> {
         }
     }
 }
-impl<T> std::ops::Index<usize> for Flows<T> {
+impl<T> core::ops::Index<usize> for Flows<T> {
     type Output = T;
     fn index(&self, i: usize) -> &T {
         &self.slots[i].as_ref().unwrap().value
     }
 }
-impl<T> std::ops::IndexMut<usize> for Flows<T> {
+impl<T> core::ops::IndexMut<usize> for Flows<T> {
     fn index_mut(&mut self, i: usize) -> &mut T {
         &mut self.slots[i].as_mut().unwrap().value
     }

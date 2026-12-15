@@ -14,7 +14,7 @@ pub(crate) struct File {
     // Writable OPEN's original mount reference survives descriptor close while
     // accepted file/page work still retains this same daemon FH.
     pub(super) _writer: Option<Arc<mapped::MountWrite>>,
-    pub(super) position_busy: std::sync::atomic::AtomicBool,
+    pub(super) position_busy: core::sync::atomic::AtomicBool,
     pub(super) position_changed: Arc<Readiness>,
     pub(super) writeback_seen: AtomicU64,
 }
@@ -32,7 +32,7 @@ struct ImplicitFlush {
     owner: u32,
 }
 impl trames_memory::SyncCompletion for ImplicitFlush {
-    fn complete(self: Box<Self>, result: std::result::Result<(), trames_memory::MemoryError>) {
+    fn complete(self: Box<Self>, result: core::result::Result<(), trames_memory::MemoryError>) {
         if result.is_ok() {
             self.file.flush_implicit_now(self.owner);
         }
@@ -191,7 +191,7 @@ impl FileResult {
             ..
         } = self
         {
-            let bytes = std::mem::take(bytes);
+            let bytes = core::mem::take(bytes);
             return self.finish(Ok(bytes));
         }
         self.finish(Ok(if matches!(self, Self::Write { .. }) {
@@ -244,7 +244,7 @@ impl FileResult {
                 Err(error) => return Err(error),
             }
             if let Some(position) = position {
-                let end = std::mem::take(&mut position.pending);
+                let end = core::mem::take(&mut position.pending);
                 if end != 0 {
                     position.offset.lock().unwrap().value = end;
                 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use std::time::{SystemTime, UNIX_EPOCH};
+use trames_shared::time::{SystemTime, UNIX_EPOCH};
 use trames_vfs::posix_mq::QueueFd;
 
 enum Operation {

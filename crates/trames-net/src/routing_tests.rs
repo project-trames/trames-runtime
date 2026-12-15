@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use crate::netdev::{Address, DeviceKind};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 fn addr(ip: &str, port: u16) -> SocketAddr {
     SocketAddr::new(ip.parse().unwrap(), port)
 }
@@ -458,7 +458,7 @@ fn route_get_uses_namespace_routes_and_selected_source_without_mutating_them() {
         s.recv(65536, 0).unwrap().data
     };
     let attributes = |reply: &[u8]| {
-        let mut attrs = std::collections::BTreeMap::new();
+        let mut attrs = alloc::collections::BTreeMap::new();
         let mut at = 28;
         while at < reply.len() {
             let len = u16::from_le_bytes(reply[at..at + 2].try_into().unwrap()) as usize;
@@ -700,7 +700,7 @@ fn an_old_netlink_fd_keeps_the_protocol_stack_alive_until_last_close() {
 
 #[test]
 fn scoped_veth_addresses_follow_carrier_and_carry_udp() {
-    use std::net::SocketAddrV6;
+    use core::net::SocketAddrV6;
     let root = Network::new(NetworkMode::Full);
     let left = root.isolated().unwrap();
     let right = root.isolated().unwrap();
@@ -759,7 +759,7 @@ fn scoped_veth_addresses_follow_carrier_and_carry_udp() {
     sender.send(b"scoped", 0, Some(destination.into())).unwrap();
     assert_eq!(receiver.recv(16, 0).unwrap().data, b"scoped");
 
-    let group: std::net::Ipv6Addr = "ff02::1234".parse().unwrap();
+    let group: core::net::Ipv6Addr = "ff02::1234".parse().unwrap();
     let rx = right.socket(10, 2, 0).unwrap();
     let mut target = SocketAddrV6::new(group, 20422, 0, 0);
     assert_eq!(rx.bind(target.into()), Err(NetError(22)));

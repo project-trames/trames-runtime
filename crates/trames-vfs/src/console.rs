@@ -113,8 +113,8 @@ impl From<Vec<u8>> for CapturedBytes {
         })))
     }
 }
-impl std::fmt::Debug for CapturedBytes {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for CapturedBytes {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         self.0.lock().unwrap().bytes.fmt(f)
     }
 }
@@ -222,7 +222,7 @@ impl Vfs {
 
 #[cfg(unix)]
 pub struct NativeConsole {
-    files: [std::result::Result<Arc<std::fs::File>, u32>; 3],
+    files: [core::result::Result<Arc<std::fs::File>, u32>; 3],
     input: std::sync::Mutex<()>,
     revision: [AtomicU64; 3],
 }
@@ -231,7 +231,7 @@ impl NativeConsole {
     pub fn stdio() -> Self {
         use std::os::fd::FromRawFd;
         Self {
-            files: std::array::from_fn(|index| {
+            files: core::array::from_fn(|index| {
                 // SAFETY: duplicate an existing process descriptor; the resulting
                 // File owns only this new descriptor and never changes host flags.
                 let fd = unsafe { libc::fcntl(index as i32, libc::F_DUPFD_CLOEXEC, 3) };
@@ -242,7 +242,7 @@ impl NativeConsole {
                 }
             }),
             input: Default::default(),
-            revision: std::array::from_fn(|_| AtomicU64::new(0)),
+            revision: core::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
     fn index(stream: ConsoleStream) -> usize {
@@ -418,7 +418,7 @@ mod native_poll_tests {
             assert!(!signal.ready());
             peer.write_all(b"q").unwrap();
             hub.wait(Some(
-                std::time::Instant::now() + std::time::Duration::from_secs(2),
+                trames_shared::time::Instant::now() + core::time::Duration::from_secs(2),
             ))
             .unwrap();
             assert!(signal.ready());

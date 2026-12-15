@@ -8,8 +8,8 @@ pub(super) struct Permissions {
     pub(super) mode: u32,
 }
 pub(super) fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    trames_shared::time::SystemTime::now()
+        .duration_since(trames_shared::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
 }

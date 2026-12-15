@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A sleep-aware native wait FD, consumed by the existing event hub/executors.
 use crate::{Errno, HostFd, Result};
-use std::time::{Duration, Instant};
+use core::time::Duration;
 use trames_platform::fd::AsFd;
 #[cfg(unix)]
 use trames_platform::fd::{AsRawFd, FromRawFd, OwnedFd};
+use trames_shared::time::Instant;
 pub struct BootTimer {
     pub deadline: Duration,
     pub armed: Duration,
@@ -87,7 +88,7 @@ impl BootTimer {
         {
             // NOTE_MACH_CONTINUOUS_TIME applies to relative timers as well;
             // these one-shot events become ready on wake, without a new thread.
-            let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+            let mut event: libc::kevent = unsafe { core::mem::zeroed() };
             event.ident = 1;
             event.filter = libc::EVFILT_TIMER;
             event.flags = libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT;
@@ -98,9 +99,9 @@ impl BootTimer {
                     self.fd.as_raw_fd(),
                     &event,
                     1,
-                    std::ptr::null_mut(),
+                    core::ptr::null_mut(),
                     0,
-                    std::ptr::null(),
+                    core::ptr::null(),
                 )
             } < 0
             {
@@ -120,7 +121,7 @@ impl BootTimer {
                 },
             };
             if unsafe {
-                libc::timerfd_settime(self.fd.as_raw_fd(), 0, &timer, std::ptr::null_mut())
+                libc::timerfd_settime(self.fd.as_raw_fd(), 0, &timer, core::ptr::null_mut())
             } < 0
             {
                 return Err(Errno(5));
@@ -135,14 +136,14 @@ impl BootTimer {
         }
         #[cfg(target_vendor = "apple")]
         unsafe {
-            let mut event: libc::kevent = std::mem::zeroed();
+            let mut event: libc::kevent = core::mem::zeroed();
             let timeout = libc::timespec {
                 tv_sec: 0,
                 tv_nsec: 0,
             };
             libc::kevent(
                 self.fd.as_raw_fd(),
-                std::ptr::null(),
+                core::ptr::null(),
                 0,
                 &mut event,
                 1,

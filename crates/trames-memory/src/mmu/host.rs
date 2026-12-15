@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Separate physical RAM and protected CPU views; neither is executable.
-use std::{
+use core::{
     ptr::NonNull,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -103,7 +103,7 @@ impl Mapping {
                     return None;
                 }
                 let kernel = libc::mmap(
-                    std::ptr::null_mut(),
+                    core::ptr::null_mut(),
                     WINDOW,
                     libc::PROT_READ | libc::PROT_WRITE,
                     libc::MAP_SHARED,
@@ -116,7 +116,7 @@ impl Mapping {
             #[cfg(target_vendor = "apple")]
             {
                 libc::mmap(
-                    std::ptr::null_mut(),
+                    core::ptr::null_mut(),
                     WINDOW,
                     libc::PROT_READ | libc::PROT_WRITE,
                     libc::MAP_PRIVATE | libc::MAP_ANON,
@@ -184,7 +184,7 @@ impl CpuMapping {
         // bytes. Only alias() replaces subranges of this reservation.
         unsafe {
             let cpu = libc::mmap(
-                std::ptr::null_mut(),
+                core::ptr::null_mut(),
                 WINDOW,
                 libc::PROT_NONE,
                 libc::MAP_PRIVATE | libc::MAP_ANON,

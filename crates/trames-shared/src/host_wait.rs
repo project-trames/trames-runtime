@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The embedding waits on actual transports and resource notifications. This
 //! waiter has no guest tasks, scheduler deadlines or dispatch authority.
+use crate::time::Instant;
 use crate::{HostEvents, HostFd, HostSubscription, IoSignal, IoSubscription, IoWake};
-use std::{
-    io,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Instant,
-};
+use alloc::sync::Arc;
+use core::{sync::atomic::AtomicBool, sync::atomic::Ordering};
+use std::io;
 use trames_platform::fd::AsFd;
 
 pub struct HostWake {
@@ -55,8 +51,8 @@ impl HostWait {
     }
     pub fn new() -> io::Result<Self> {
         let events = HostEvents::new()?;
-        let wake = Arc::new_cyclic(|weak: &std::sync::Weak<HostWake>| {
-            let target: std::sync::Weak<dyn IoWake> = weak.clone();
+        let wake = Arc::new_cyclic(|weak: &alloc::sync::Weak<HostWake>| {
+            let target: alloc::sync::Weak<dyn IoWake> = weak.clone();
             HostWake {
                 events,
                 ready: AtomicBool::new(false),
@@ -114,7 +110,8 @@ impl HostWait {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::Write, time::Duration};
+    use core::time::Duration;
+    use std::io::Write;
     use trames_platform::unix_net::UnixStream;
 
     #[test]

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared virtual namespace; host IO is confined to an explicitly selected store.
 #![recursion_limit = "512"]
+extern crate alloc;
 pub mod binder;
 mod bpf;
 pub mod dxg;
@@ -207,18 +208,13 @@ pub use credentials::{CredentialState, Credentials, Dumpable, ExecCredentials};
 mod file_actor;
 mod host_sync;
 mod resource_io;
+use alloc::{collections::BTreeMap, collections::VecDeque, rc::Rc, sync::Arc};
+use core::{
+    cell::Cell, cell::OnceCell, cell::RefCell, sync::atomic::AtomicU64, sync::atomic::Ordering,
+};
 pub use file_actor::{FileActorScope, FileActorSnapshot};
 pub use linux_namespace::{NamespaceProjection, PidfdNamespaces, SharedNamespaceSnapshot};
 pub use pseudo::{FdInfo, ProcessInfo, RuntimeInfo};
-use std::{
-    cell::{Cell, OnceCell, RefCell},
-    collections::{BTreeMap, VecDeque},
-    rc::Rc,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
-};
 // Resource lifetime changes invalidate cached epoll/direct capabilities.
 // Mutable OFD status is shared separately and needs no cache invalidation.
 static FD_FLAGS_REVISION: AtomicU64 = AtomicU64::new(0);
@@ -260,11 +256,11 @@ pub use trames_kernel_files::MAX_FDS;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FdMask(Arc<[u64]>);
 impl FdMask {
-    pub fn iter(&self) -> std::slice::Iter<'_, u64> {
+    pub fn iter(&self) -> core::slice::Iter<'_, u64> {
         self.0.iter()
     }
 }
-impl std::ops::Index<usize> for FdMask {
+impl core::ops::Index<usize> for FdMask {
     type Output = u64;
     fn index(&self, word: usize) -> &u64 {
         self.0.get(word).unwrap_or(&0)
@@ -283,7 +279,7 @@ pub use trames_kernel_files::status::{
 };
 pub use trames_kernel_files::times::{UTIME_NOW, UTIME_OMIT};
 pub use trames_kernel_files::Errno;
-type Result<T> = std::result::Result<T, Errno>;
+type Result<T> = core::result::Result<T, Errno>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FdKind {
     Stdin,
@@ -307,7 +303,7 @@ struct OpenDescription {
 struct SharedOpenDescription {
     _write_access: Option<executable::WriteAccess>,
     console: std::sync::OnceLock<console::ConsoleEndpoint>,
-    oom: Option<std::sync::Weak<OomTask>>,
+    oom: Option<alloc::sync::Weak<OomTask>>,
     sysctl_control: Option<sysctl::Control>,
     mount_file: Option<Arc<mounts::watch::MountFile>>,
     runtime_file: Option<Arc<proc_file::ProcFile>>,
@@ -339,7 +335,7 @@ struct SharedOpenDescription {
     pipe: Option<Arc<PipeEnd>>,
     pty: Option<Arc<PtyEnd>>,
     local: Option<Arc<ipc::LocalResource>>,
-    bridge: Option<std::sync::Arc<trames_bridge::Connection>>,
+    bridge: Option<alloc::sync::Arc<trames_bridge::Connection>>,
     kernel_log: Option<Arc<kernel_log::Kmsg>>,
     notification: Option<Arc<FileClose>>,
 }
@@ -391,7 +387,7 @@ impl SharedOpenDescription {
             || matches!(self.control, Some(events::SharedControl::Pressure(_)))
     }
 }
-impl std::ops::Deref for OpenDescription {
+impl core::ops::Deref for OpenDescription {
     type Target = SharedOpenDescription;
     fn deref(&self) -> &Self::Target {
         &self.shared
@@ -456,8 +452,8 @@ enum Content {
 }
 type NodeRef = Arc<Inode>;
 struct Inode {
-    text_users: std::sync::atomic::AtomicIsize,
-    tmpfile: std::sync::atomic::AtomicU8,
+    text_users: core::sync::atomic::AtomicIsize,
+    tmpfile: core::sync::atomic::AtomicU8,
     proc_node: std::sync::OnceLock<proc_source::ProcNode>,
     removed_directory_parent: std::sync::OnceLock<NodeRef>,
     fuse_abort: std::sync::OnceLock<fuse::Abort>,
@@ -466,12 +462,12 @@ struct Inode {
     seq_file: bool,
     regular_file: bool,
     directory: bool,
-    active_file_work: std::sync::atomic::AtomicUsize,
+    active_file_work: core::sync::atomic::AtomicUsize,
     layout: std::sync::OnceLock<Arc<trames_memory::layout::Layout>>,
     metadata: std::sync::Mutex<()>,
     // Immutable device behavior belongs to inode identity, not its pathname.
     simple_device: Option<simple_device::Kind>,
-    mount_target: std::sync::atomic::AtomicBool,
+    mount_target: core::sync::atomic::AtomicBool,
     #[cfg(all(feature = "hostfs", unix))]
     host: std::sync::OnceLock<Arc<hostfs::HostFile>>,
     identity: u64,
@@ -502,11 +498,11 @@ impl Inode {
             fuse_abort: Default::default(),
             fuse_directory: Default::default(),
             fuse_leaf: Default::default(),
-            active_file_work: std::sync::atomic::AtomicUsize::new(0),
+            active_file_work: core::sync::atomic::AtomicUsize::new(0),
             layout: Default::default(),
             metadata: std::sync::Mutex::new(()),
             simple_device: simple_device::Kind::content(&node.content),
-            mount_target: std::sync::atomic::AtomicBool::new(false),
+            mount_target: core::sync::atomic::AtomicBool::new(false),
             #[cfg(all(feature = "hostfs", unix))]
             host: std::sync::OnceLock::new(),
             identity: node.identity,
@@ -569,13 +565,13 @@ struct InodeWrite<'a> {
     owner_cell: &'a Inode,
     state_guard: std::sync::RwLockWriteGuard<'a, Node>,
 }
-impl std::ops::Deref for InodeWrite<'_> {
+impl core::ops::Deref for InodeWrite<'_> {
     type Target = Node;
     fn deref(&self) -> &Node {
         &self.state_guard
     }
 }
-impl std::ops::DerefMut for InodeWrite<'_> {
+impl core::ops::DerefMut for InodeWrite<'_> {
     fn deref_mut(&mut self) -> &mut Node {
         &mut self.state_guard
     }
@@ -795,7 +791,7 @@ struct PathWalk {
 struct Filesystem {
     shared_budget: trames_shared::SharedBudget,
     paths: path_cache::Index,
-    inodes: Vec<std::sync::Weak<Inode>>,
+    inodes: Vec<alloc::sync::Weak<Inode>>,
     next_inode: u64,
     limits: StorageLimits,
     disk: Option<Arc<storage::DiskStore>>,
@@ -1001,7 +997,7 @@ pub struct Vfs {
     pid_children: PidNamespace,
     mounts: Option<MountNamespace>,
     mount_registry: mounts::Registry,
-    mount_resources: Arc<SharedCell<Vec<std::sync::Weak<mounts::MountIdentity>>>>,
+    mount_resources: Arc<SharedCell<Vec<alloc::sync::Weak<mounts::MountIdentity>>>>,
     detached_mounts: Arc<SharedCell<Vec<Vec<Arc<Mount>>>>>,
     pub credentials: Credentials,
     namei_policy: Arc<sysctl::NameiPolicy>,
@@ -1021,7 +1017,7 @@ pub struct Vfs {
     proc_accessed: Cell<bool>,
     proc_refresh: Cell<ProcRefresh>,
     source_observed: Cell<Option<proc_source::Observation>>,
-    ptys: Arc<std::sync::Mutex<BTreeMap<u32, std::sync::Weak<Pty>>>>,
+    ptys: Arc<std::sync::Mutex<BTreeMap<u32, alloc::sync::Weak<Pty>>>>,
     embedding_terminal: Arc<std::sync::OnceLock<Arc<Pty>>>,
     controlling: std::sync::OnceLock<Arc<pty::ControllingTerminal>>,
     terminal_task: std::sync::OnceLock<Arc<dyn pty::TerminalTask>>,

@@ -193,7 +193,7 @@ fn netfilter_publication_updates_captured_tcp_without_joining_other_workers() {
             .vfs
             .configure_network(trames_vfs::NetworkMode::Loopback)
             .unwrap();
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listener = std::net::TcpListener::bind((core::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let tcp = p.linux.vfs.socket(2, 1, 0).unwrap();
         let socket = p.linux.vfs.socket_fd(tcp).unwrap();
         assert!(matches!(
@@ -943,7 +943,7 @@ pub(super) fn filter(k: &mut Kernel<Interpreter>, p: &mut Process<Interpreter>, 
     p.memory.write(0x1608, &0x1700u64.to_le_bytes()).unwrap();
     k.seccomp(p, [1, 0, 0x1600, 0, 0, 0]).unwrap();
 }
-fn listener(p: &mut Process<Interpreter>) -> (u32, std::net::SocketAddr) {
+fn listener(p: &mut Process<Interpreter>) -> (u32, core::net::SocketAddr) {
     p.linux
         .vfs
         .configure_network(trames_vfs::NetworkMode::Loopback)
@@ -1584,7 +1584,7 @@ fn joined_pty_wait_and_signal_handoff_keep_accepted_endpoints_after_fd_reuse() {
         .unwrap();
     let pair = p.linux.vfs.pty(master).unwrap().unwrap().pair.clone();
     pair.locked
-        .store(false, std::sync::atomic::Ordering::Relaxed);
+        .store(false, core::sync::atomic::Ordering::Relaxed);
     let slave = p.linux.vfs.open_pty_peer(master, 2).unwrap();
     p.set_session(1);
     p.set_group(1);
@@ -1635,7 +1635,9 @@ fn joined_pty_wait_and_signal_handoff_keep_accepted_endpoints_after_fd_reuse() {
     assert_eq!(p.cpu.x(0), 1);
     assert!(p.signals.io.process().contains_key(&2));
     assert!(p.retained_byte.is_none());
-    assert!(!pair.master_alive.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(!pair
+        .master_alive
+        .load(core::sync::atomic::Ordering::Relaxed));
 }
 
 #[test]
@@ -1651,7 +1653,7 @@ fn pty_aliases_and_short_controls_run_on_workers_with_one_filter_decision() {
             .unwrap();
         let pair = p.linux.vfs.pty(master).unwrap().unwrap().pair.clone();
         pair.locked
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+            .store(false, core::sync::atomic::Ordering::Relaxed);
         let slave = p.linux.vfs.open_pty_peer(master, 2).unwrap();
         p.memory.write_array(0x1000, 1u32.to_le_bytes()).unwrap();
         filter(&mut k, &mut p, 0x7fff0000);

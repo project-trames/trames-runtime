@@ -2,7 +2,8 @@
 //! Namespace-group protocol readiness, consumed by existing executors.
 use crate::shared_state::State;
 use crate::*;
-use std::{ops::Deref, sync::Weak};
+use alloc::sync::Weak;
+use core::ops::Deref;
 #[derive(Default)]
 pub(crate) struct Group {
     state: State<Option<Fabric>>,
@@ -72,7 +73,7 @@ impl trames_shared::HostProtocol for Driver {
             sources,
             fabric
                 .protocol_delay()
-                .and_then(|d| std::time::Instant::now().checked_add(d)),
+                .and_then(|d| trames_shared::time::Instant::now().checked_add(d)),
         ))
     }
 }

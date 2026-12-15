@@ -450,10 +450,10 @@ fn contended_entry_invalidation_parks_on_original_namespace_and_keeps_fd_reuse_o
 fn executor_failure_releases_the_original_namespace_retry_and_does_not_replay_accepted_unhash() {
     struct Completion {
         _resource: Arc<Notification>,
-        results: Arc<Mutex<Vec<std::result::Result<(), MemoryError>>>>,
+        results: Arc<Mutex<Vec<core::result::Result<(), MemoryError>>>>,
     }
     impl SyncCompletion for Completion {
-        fn complete(self: Box<Self>, result: std::result::Result<(), MemoryError>) {
+        fn complete(self: Box<Self>, result: core::result::Result<(), MemoryError>) {
             self.results.lock().unwrap().push(result);
         }
         fn retry(self: Box<Self>) {

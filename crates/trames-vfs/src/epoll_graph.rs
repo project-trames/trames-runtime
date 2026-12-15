@@ -2,7 +2,8 @@
 //! Original nested-interest topology. Only nested-edge transactions take this
 //! gate; flat controls, readiness, data I/O and CPU execution do not.
 use super::*;
-use std::sync::{Mutex, Weak};
+use alloc::sync::Weak;
+use std::sync::Mutex;
 
 #[derive(Default)]
 pub(super) struct Graph(Mutex<State>);
@@ -41,7 +42,7 @@ impl Graph {
                 return operation(&mut state.nodes);
             }
             if Arc::as_ptr(&a) > Arc::as_ptr(&b) {
-                std::mem::swap(&mut a, &mut b);
+                core::mem::swap(&mut a, &mut b);
             }
             let mut first = a.0.lock().unwrap();
             let mut second = b.0.lock().unwrap();
@@ -71,7 +72,7 @@ impl Graph {
                     node: &Arc<epoll::LiveEpoll>,
                     source: &Arc<epoll::LiveEpoll>,
                     target: &Arc<epoll::LiveEpoll>,
-                    active: &mut std::collections::BTreeSet<usize>,
+                    active: &mut alloc::collections::BTreeSet<usize>,
                     memo: &mut BTreeMap<usize, usize>,
                 ) -> Result<usize> {
                     let id = Arc::as_ptr(node) as usize;
@@ -97,7 +98,7 @@ impl Graph {
                     Ok(depth)
                 }
                 let mut memo = BTreeMap::new();
-                let mut active = std::collections::BTreeSet::new();
+                let mut active = alloc::collections::BTreeSet::new();
                 for node in nodes
                     .iter()
                     .filter_map(Weak::upgrade)

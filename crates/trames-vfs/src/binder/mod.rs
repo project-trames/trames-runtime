@@ -6,7 +6,9 @@
 //! retained. Notifications run after unlocking; a waiting ioctl yields its CPU
 //! slot through the same resource subscriptions as pipes/futexes.
 use super::*;
-use std::sync::{atomic::AtomicBool, Mutex, Weak};
+use alloc::sync::Weak;
+use core::sync::atomic::AtomicBool;
+use std::sync::Mutex;
 pub mod abi;
 mod input;
 mod pool;
@@ -323,8 +325,8 @@ impl Node {
         let (watchers, queued) = {
             let mut state = self.state.lock().unwrap();
             (
-                std::mem::take(&mut state.watchers),
-                std::mem::take(&mut state.async_queue),
+                core::mem::take(&mut state.watchers),
+                core::mem::take(&mut state.async_queue),
             )
         };
         for (process, cookie) in watchers {
@@ -383,7 +385,7 @@ impl NodeLease {
         Self(node)
     }
 }
-impl std::ops::Deref for NodeLease {
+impl core::ops::Deref for NodeLease {
     type Target = Node;
     fn deref(&self) -> &Node {
         &self.0
@@ -1261,7 +1263,7 @@ impl Connection {
             if state.closed {
                 return;
             }
-            let mut retired = std::mem::take(&mut *state);
+            let mut retired = core::mem::take(&mut *state);
             state.closed = true;
             retired.closed = true;
             retired
@@ -1481,13 +1483,13 @@ impl trames_memory::PageBacking for MappedPage {
     fn parallel_commit_isolated(&self) -> bool {
         true
     }
-    fn check(&self, a: u64) -> std::result::Result<(), trames_memory::MemoryError> {
+    fn check(&self, a: u64) -> core::result::Result<(), trames_memory::MemoryError> {
         self.page.check(a)
     }
-    fn read(&self, o: usize, b: &mut [u8]) -> std::result::Result<(), trames_memory::MemoryError> {
+    fn read(&self, o: usize, b: &mut [u8]) -> core::result::Result<(), trames_memory::MemoryError> {
         self.page.read(o, b)
     }
-    fn write(&self, o: usize, b: &[u8]) -> std::result::Result<(), trames_memory::MemoryError> {
+    fn write(&self, o: usize, b: &[u8]) -> core::result::Result<(), trames_memory::MemoryError> {
         self.page.write(o, b)
     }
     fn native_resident(&self) -> bool {
@@ -1498,10 +1500,10 @@ impl trames_memory::PageBacking for MappedPage {
         o: usize,
         l: usize,
         f: &mut dyn FnMut(&[u8]),
-    ) -> std::result::Result<bool, trames_memory::MemoryError> {
+    ) -> core::result::Result<bool, trames_memory::MemoryError> {
         self.page.with_read(o, l, f)
     }
-    fn sync(&self) -> std::result::Result<(), trames_memory::MemoryError> {
+    fn sync(&self) -> core::result::Result<(), trames_memory::MemoryError> {
         Ok(())
     }
     fn sync_required(&self) -> bool {
@@ -1525,7 +1527,7 @@ impl trames_memory::PageBacking for MappedPage {
     fn next_page(
         &self,
         _: u64,
-    ) -> std::result::Result<Arc<dyn trames_memory::PageBacking>, trames_memory::MemoryError> {
+    ) -> core::result::Result<Arc<dyn trames_memory::PageBacking>, trames_memory::MemoryError> {
         Err(trames_memory::MemoryError::InvalidRange)
     }
 }

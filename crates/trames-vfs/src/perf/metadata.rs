@@ -196,7 +196,7 @@ impl Clock {
                         continue;
                     };
                     let hex = |bytes: &[u8]| {
-                        std::str::from_utf8(bytes)
+                        core::str::from_utf8(bytes)
                             .ok()
                             .and_then(|text| u64::from_str_radix(text, 16).ok())
                     };
@@ -231,7 +231,7 @@ impl Clock {
                                 (dev.next().and_then(hex).unwrap_or(0) as u32).to_le_bytes(),
                             );
                         }
-                        let inode = std::str::from_utf8(fields[4])
+                        let inode = core::str::from_utf8(fields[4])
                             .ok()
                             .and_then(|s| s.parse::<u64>().ok())
                             .unwrap_or(0);
@@ -322,7 +322,7 @@ impl Domain {
             let Some(cpu) = cpus.get(&context.cpu) else {
                 return;
             };
-            std::iter::once(cpu.clock.clone())
+            core::iter::once(cpu.clock.clone())
                 .chain(
                     cpu.groups
                         .iter()

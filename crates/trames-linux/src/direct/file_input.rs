@@ -2,7 +2,7 @@
 //! Read-only ABI import. Successful fragments and the original OFD survive a
 //! page wait; no filesystem/descriptor operation has executed at this point.
 use super::*;
-use std::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet};
 use trames_memory::{MemoryError, PageFault, PAGE_SIZE};
 
 #[derive(Default)]

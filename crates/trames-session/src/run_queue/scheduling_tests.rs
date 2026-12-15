@@ -207,7 +207,8 @@ fn an_already_timely_sleeper_covers_a_later_deadline() {
 }
 #[test]
 fn incomplete_checkpoint_does_not_wake_idle_workers_or_unarmed_host_io() {
-    use std::net::{Ipv4Addr, TcpListener};
+    use core::net::Ipv4Addr;
+    use std::net::TcpListener;
     let e = epoch::<false>(15);
     let mut m = memory();
     e.add(job(1, &e, &mut m));
@@ -384,7 +385,7 @@ fn physical_mapping_and_control_cancels_run_after_queue_and_preemption_unlock() 
     });
     let domain = peer.domain.as_ref().unwrap();
     let lease = domain
-        .enter(1, Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        .enter(1, Arc::new(core::sync::atomic::AtomicBool::new(false)))
         .unwrap();
     assert!(lease.bind_interrupt(interrupt.clone()));
     // One actual mapping request publishes paused/pending before dispatching.

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Reusable projection payloads have no capability effect until publication.
 use super::*;
-use std::sync::Weak;
+use alloc::sync::Weak;
 
 type Caps = Option<file_caps::FileCaps>;
 pub(super) type Cache = Mutex<BTreeMap<Caps, Weak<PreparedCaps>>>;

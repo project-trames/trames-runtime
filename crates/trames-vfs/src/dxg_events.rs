@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Native completions use the existing event hub and retained guest eventfd.
 use super::*;
-use std::sync::atomic::AtomicBool;
+use core::sync::atomic::AtomicBool;
 use trames_shared::{HostEvents, HostFd, HostSubscription, IoSignal, IoWake, ReadinessDriver};
 
 pub(super) struct Notification {

@@ -43,8 +43,8 @@ impl<C: Cpu> Lifecycle<C> {
             job.work.cpu.clear_exclusive();
         }
         let mut wait: Option<tasks::AdmissionWait> = None;
-        let mut seen = std::collections::BTreeSet::new();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut seen = alloc::collections::BTreeSet::new();
+        let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             let mut pending = false;
             for job in &checkpoint.jobs {
                 let p = &mut *job.work.task.as_ref().unwrap().write();
@@ -93,7 +93,7 @@ impl<C: Cpu> Lifecycle<C> {
     pub(super) fn admit_layouts(
         &self,
         checkpoint: &Checkpoint<C>,
-        target: &std::sync::Weak<dyn trames_shared::IoWake>,
+        target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
     ) -> Result<Option<tasks::AdmissionWait>, RuntimeError> {
         let mut ready = true;
         for job in &checkpoint.jobs {
@@ -116,7 +116,7 @@ impl<C: Cpu> Lifecycle<C> {
             .get()
             .is_some_and(|driver| driver.ready())
     }
-    pub(crate) fn layouts_deadline(&self) -> Option<std::time::Instant> {
+    pub(crate) fn layouts_deadline(&self) -> Option<trames_shared::time::Instant> {
         self.layout_driver
             .get()
             .and_then(|driver| driver.deadline())
@@ -145,7 +145,7 @@ impl<C: Cpu> Lifecycle<C> {
     pub(super) fn wait_layout_publication(
         &self,
         checkpoint: &Checkpoint<C>,
-        target: &std::sync::Weak<dyn trames_shared::IoWake>,
+        target: &alloc::sync::Weak<dyn trames_shared::IoWake>,
     ) -> Result<Option<tasks::AdmissionWait>, RuntimeError> {
         let mut layouts = BTreeMap::new();
         for job in &checkpoint.jobs {
@@ -177,7 +177,7 @@ impl<C: Cpu> Lifecycle<C> {
         signal: &Arc<trames_shared::IoSignal>,
         subscriptions: &mut Vec<trames_shared::IoSubscription>,
     ) -> Result<(), RuntimeError> {
-        let mut committed = std::collections::BTreeSet::new();
+        let mut committed = alloc::collections::BTreeSet::new();
         // Failed preparation dropped every tentative View. A writer can have
         // arrived after the initial commit, so release those new root leases
         // too before waiting; otherwise two independent layout waits can cycle.
@@ -497,7 +497,7 @@ mod tests {
 
     struct LateFile {
         layout: Arc<trames_memory::layout::Layout>,
-        armed: std::sync::atomic::AtomicBool,
+        armed: core::sync::atomic::AtomicBool,
         writer: Mutex<Option<trames_memory::layout::LayoutWrite>>,
     }
     impl trames_memory::PageBacking for LateFile {
@@ -505,7 +505,10 @@ mod tests {
             Some(self.layout.clone())
         }
         fn parallel_key(&self) -> Option<(u64, u64)> {
-            if self.armed.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            if self
+                .armed
+                .swap(false, core::sync::atomic::Ordering::Relaxed)
+            {
                 *self.writer.lock().unwrap() = Some(self.layout.write());
             }
             Some((self.layout.identity(), 0))
@@ -576,7 +579,8 @@ mod tests {
             assert_eq!(caller.work.pid, 1);
             caller.work.cpu.set_x(8, 220);
             put_args(&mut caller.work.cpu, [17, 0, 0, 0, 0, 0]);
-            file.armed.store(true, std::sync::atomic::Ordering::Relaxed);
+            file.armed
+                .store(true, core::sync::atomic::Ordering::Relaxed);
             epoch.checkpoint(caller, SliceOutcome::Syscall { instructions: 0 });
             let foreign = epoch.take(0).unwrap();
             assert_eq!(foreign.work.pid, 2);
@@ -600,8 +604,8 @@ mod tests {
                 let first = epoch.take(0).unwrap();
                 let second = epoch.take(0).unwrap();
                 assert_eq!(
-                    std::collections::BTreeSet::from([first.work.pid, second.work.pid]),
-                    std::collections::BTreeSet::from([1, 3])
+                    alloc::collections::BTreeSet::from([first.work.pid, second.work.pid]),
+                    alloc::collections::BTreeSet::from([1, 3])
                 );
                 for job in [first, second] {
                     assert_eq!(job.work.cpu.x(0), if job.work.pid == 1 { 3 } else { 0 });

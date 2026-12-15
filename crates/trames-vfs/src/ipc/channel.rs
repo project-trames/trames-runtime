@@ -48,7 +48,7 @@ impl From<local_channel::Received<QueuedRights>> for Received {
     }
 }
 pub(crate) struct Resource {
-    pub(super) ends: [std::sync::Weak<super::LocalResource>; 2],
+    pub(super) ends: [alloc::sync::Weak<super::LocalResource>; 2],
     kind: u32,
     data: Mutex<Data>,
     pub readiness: Arc<Readiness>,
@@ -273,8 +273,8 @@ impl Resource {
                 identity,
                 explicit,
                 || {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
+                    let now = trames_shared::time::SystemTime::now()
+                        .duration_since(trames_shared::time::UNIX_EPOCH)
                         .unwrap_or_default();
                     [now.as_secs(), u64::from(now.subsec_nanos())]
                 },
@@ -404,7 +404,7 @@ mod tests {
                     .send_addressed(&[0; 2016], 0, None, [0; 3], source.clone(), false)
                     .unwrap();
                 assert_eq!(sender.poll(0, 4).0, 0);
-                let signal = IoSignal::new(1, std::sync::Weak::<Wake>::new());
+                let signal = IoSignal::new(1, alloc::sync::Weak::<Wake>::new());
                 start.send(()).unwrap();
                 let subscription = sender.readiness.subscribe(&signal);
                 let writable = sender.poll(0, 4).0;

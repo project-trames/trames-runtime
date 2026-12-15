@@ -2,7 +2,7 @@
 //! Named zero extents own allocated guest pages without eagerly allocating
 //! host buffers. Materialized byte pins inherit slices of that same resource.
 use super::*;
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
 
 struct Slice {
     objects: usize,

@@ -223,7 +223,7 @@ fn mapping_handoff_retains_original_ofd_until_last_remote_unmap() {
             child.unmap(0x20000, PAGE_SIZE * 2).unwrap();
         });
         reached
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(core::time::Duration::from_secs(5))
             .unwrap();
         assert_eq!(vfs.flock(contender, 6), Err(Errno(11)));
         assert_eq!(vfs.read(notify, 4096), Err(Errno(11)));

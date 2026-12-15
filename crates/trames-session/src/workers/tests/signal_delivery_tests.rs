@@ -9,7 +9,7 @@ use trames_memory::{
 
 struct Deferred {
     on_load: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
-    probe: std::sync::OnceLock<(std::sync::Weak<Delivery>, bool)>,
+    probe: std::sync::OnceLock<(alloc::sync::Weak<Delivery>, bool)>,
     wait: Arc<PageWait>,
     page: Arc<SharedPage>,
     identity: u64,
@@ -1972,7 +1972,7 @@ fn rseq_abort_pc_is_kept_when_later_signal_frame_publication_waits_and_fails() {
 
 #[test]
 fn child_wait_skips_immediate_registration_and_rechecks_exit_before_subscribing() {
-    use std::ops::ControlFlow::Continue;
+    use core::ops::ControlFlow::Continue;
     use trames_kernel::children::{Child, Wait, WaitCall};
     let snapshot = syscall_snapshot();
     let mut memory = memory();

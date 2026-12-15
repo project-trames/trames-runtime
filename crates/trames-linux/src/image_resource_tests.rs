@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use std::sync::Arc;
+use alloc::sync::Arc;
 use trames_memory::{
     CgroupMemoryKind, CgroupMemoryTarget, CgroupPageCharge, CgroupReclaim, MemoryCgroup, PageWait,
 };
@@ -100,7 +100,7 @@ fn amd64_stack_has_native_platform_auxv_and_sigreturn_without_arm_features() {
     assert_eq!(sp % 16, 0);
     assert_eq!(elf.memory.read_u64(sp).unwrap(), 1);
     let mut at = sp + 5 * 8;
-    let mut auxv = std::collections::BTreeMap::new();
+    let mut auxv = alloc::collections::BTreeMap::new();
     loop {
         let key = elf.memory.read_u64(at).unwrap();
         let value = elf.memory.read_u64(at + 8).unwrap();

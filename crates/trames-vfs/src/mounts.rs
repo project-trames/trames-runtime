@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Mount identity and metadata are separate from owner namespace controls.
 use super::*;
-use std::borrow::Cow;
+use alloc::borrow::Cow;
 pub(super) mod admin;
 mod detach;
 pub(crate) mod fd;
@@ -17,7 +17,7 @@ mod propagation_tests;
 pub(super) mod watch;
 #[cfg(test)]
 mod worker_tests;
-use std::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 pub use task_credentials::namespace::transition::CLONE_NEWNS;
 use trames_kernel_files::mount as policy;
@@ -40,15 +40,15 @@ fn hides_locked_child(mounts: &[Arc<Mount>], parent: &Arc<Mount>, key: &[u8]) ->
 }
 // This is an environment-wide setting applied separately to each mount table.
 pub(super) struct MountPolicy {
-    limit: std::sync::atomic::AtomicU32,
+    limit: core::sync::atomic::AtomicU32,
     groups: propagation::Groups,
     path_changes: AtomicU64,
-    namespaces: SharedCell<BTreeMap<u64, std::sync::Weak<SharedCell<Table>>>>,
+    namespaces: SharedCell<BTreeMap<u64, alloc::sync::Weak<SharedCell<Table>>>>,
 }
 impl Default for MountPolicy {
     fn default() -> Self {
         Self {
-            limit: std::sync::atomic::AtomicU32::new(policy::DEFAULT_MOUNT_MAX),
+            limit: core::sync::atomic::AtomicU32::new(policy::DEFAULT_MOUNT_MAX),
             groups: Default::default(),
             path_changes: AtomicU64::new(0),
             namespaces: Default::default(),
@@ -91,7 +91,7 @@ impl Vfs {
     // Most paths stay in one mount. Only a deep traversal needs the size
     // of the live registry, which also contains detached descriptor trees.
     fn mount_walk(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..8).chain(std::iter::once_with(|| 8..=self.mount_registry.borrow().len()).flatten())
+        (0..8).chain(core::iter::once_with(|| 8..=self.mount_registry.borrow().len()).flatten())
     }
     pub(super) fn mount_limit(&self) -> usize {
         self.pseudo.borrow().mount_policy.get() as usize
@@ -169,7 +169,7 @@ impl Attachment {
 }
 #[derive(Clone, Default)]
 pub(super) struct MountDisplay {
-    nsdelegate: Option<Arc<std::sync::atomic::AtomicBool>>,
+    nsdelegate: Option<Arc<core::sync::atomic::AtomicBool>>,
     source: Option<Arc<[u8]>>,
     tmpfs_mode: Option<u32>,
 }
@@ -195,8 +195,8 @@ pub(super) struct MountIdentity {
     pub idmap: std::sync::OnceLock<Arc<user_namespace::IdMapping>>,
     inherited: AtomicU64,
     anonymous_tree: std::sync::OnceLock<fd::TreeOrigin>,
-    users: std::sync::atomic::AtomicUsize,
-    has_children: std::sync::atomic::AtomicBool,
+    users: core::sync::atomic::AtomicUsize,
+    has_children: core::sync::atomic::AtomicBool,
     pub id: u64,
     // Immutable mount identity; stat must not acquire the filesystem or root
     // inode lock while it already holds another inode guard.
@@ -216,7 +216,7 @@ pub(super) struct MountIdentity {
     pub(super) writer_admission: std::sync::Mutex<()>,
 }
 pub(super) struct MountData {
-    directory_users: std::sync::atomic::AtomicUsize,
+    directory_users: core::sync::atomic::AtomicUsize,
     pub identity: Arc<MountIdentity>,
     parent: Arc<SharedCell<Option<SharedAttachment>>>,
     // Complete original namespace authority; metadata projections normalize
@@ -273,7 +273,7 @@ impl Drop for DirectoryPin {
         self.0.directory_users.fetch_sub(1, Ordering::Relaxed);
     }
 }
-impl std::ops::Deref for MountData {
+impl core::ops::Deref for MountData {
     type Target = MountIdentity;
     fn deref(&self) -> &Self::Target {
         &self.identity
@@ -285,7 +285,7 @@ struct SharedAttachment {
     _fallback: Vec<u8>,
     _fuse_entry: Option<Arc<fuse::Entry>>,
 }
-pub(super) struct MountFlags(AtomicU64, Option<Arc<std::sync::atomic::AtomicBool>>);
+pub(super) struct MountFlags(AtomicU64, Option<Arc<core::sync::atomic::AtomicBool>>);
 impl MountFlags {
     pub fn get(&self) -> u64 {
         self.local() | u64::from(self.1.as_ref().is_some_and(|ro| ro.load(Ordering::Relaxed)))
@@ -319,13 +319,13 @@ impl MountParent {
         }
     }
 }
-impl std::ops::Deref for ParentWrite<'_> {
+impl core::ops::Deref for ParentWrite<'_> {
     type Target = Option<Attachment>;
     fn deref(&self) -> &Self::Target {
         &self.owner
     }
 }
-impl std::ops::DerefMut for ParentWrite<'_> {
+impl core::ops::DerefMut for ParentWrite<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.owner
     }
@@ -350,7 +350,7 @@ impl Drop for ParentWrite<'_> {
                 .store(true, Ordering::Relaxed);
         }
         let parent = self.owner.as_ref().map(SharedAttachment::from_owner);
-        let old = std::mem::replace(&mut *self.shared.borrow_mut(), parent);
+        let old = core::mem::replace(&mut *self.shared.borrow_mut(), parent);
         drop(old);
     }
 }
@@ -363,7 +363,7 @@ pub(super) struct Mount {
     pub namespace: Option<linux_namespace::NamespaceHandle>,
     pub parent: MountParent,
 }
-impl std::ops::Deref for Mount {
+impl core::ops::Deref for Mount {
     type Target = MountData;
     fn deref(&self) -> &Self::Target {
         &self.shared
@@ -395,7 +395,7 @@ impl Mount {
             inherited: AtomicU64::new(0),
             anonymous_tree: Default::default(),
             users: Default::default(),
-            has_children: std::sync::atomic::AtomicBool::new(false),
+            has_children: core::sync::atomic::AtomicBool::new(false),
             id: init.id,
             device: init
                 .fs
@@ -595,8 +595,8 @@ pub(super) struct Table {
     pub(super) admin: Arc<admin::Admin>,
     // A query-local topology snapshot is observation, never mutable authority.
     // Accepted nsfs opens upgrade this original resource instead.
-    original: Option<std::sync::Weak<SharedCell<Table>>>,
-    registry: Option<std::sync::Weak<MountPolicy>>,
+    original: Option<alloc::sync::Weak<SharedCell<Table>>>,
+    registry: Option<alloc::sync::Weak<MountPolicy>>,
 }
 impl Table {
     fn new(root: Arc<Mount>, mounts: Vec<Arc<Mount>>) -> Result<Self> {
@@ -637,7 +637,7 @@ impl Table {
 }
 impl Drop for Table {
     fn drop(&mut self) {
-        if let Some(policy) = self.registry.as_ref().and_then(std::sync::Weak::upgrade) {
+        if let Some(policy) = self.registry.as_ref().and_then(alloc::sync::Weak::upgrade) {
             policy.namespaces.borrow_mut().remove(&self.id);
         }
     }
@@ -671,21 +671,21 @@ pub struct ResolvedPath {
     #[cfg(all(feature = "hostfs", unix))]
     pub(super) host_position: Option<Arc<hostfs::Position>>,
 }
-impl std::fmt::Debug for ResolvedPath {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for ResolvedPath {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ResolvedPath")
             .field("key", &self.key)
             .field("mount", &self.mount.as_ref().map(|m| m.id))
             .finish()
     }
 }
-impl std::ops::Deref for ResolvedPath {
+impl core::ops::Deref for ResolvedPath {
     type Target = Vec<u8>;
     fn deref(&self) -> &Vec<u8> {
         &self.key
     }
 }
-impl std::ops::DerefMut for ResolvedPath {
+impl core::ops::DerefMut for ResolvedPath {
     fn deref_mut(&mut self) -> &mut Vec<u8> {
         self.directory_inode = None;
         self.fuse_entry = None;
@@ -983,7 +983,7 @@ impl Vfs {
                 .mount_registry
                 .borrow()
                 .iter()
-                .filter_map(std::sync::Weak::upgrade)
+                .filter_map(alloc::sync::Weak::upgrade)
                 .find(|owner| Arc::ptr_eq(&owner.shared, shared))
                 .unwrap_or_else(|| Mount::resource_projection(shared.clone())),
         })
@@ -1225,7 +1225,7 @@ impl Vfs {
                 .borrow()
                 .iter()
                 .rev()
-                .filter_map(std::sync::Weak::upgrade)
+                .filter_map(alloc::sync::Weak::upgrade)
                 .find(|m| {
                     (self.pseudo.borrow().enabled
                         || !matches!(
@@ -2053,7 +2053,7 @@ impl Vfs {
                         true,
                     )?;
                     fs.owner = self.credentials.user_namespace.clone();
-                    fs.super_readonly = Some(Arc::new(std::sync::atomic::AtomicBool::new(
+                    fs.super_readonly = Some(Arc::new(core::sync::atomic::AtomicBool::new(
                         flags & MS_RDONLY != 0,
                     )));
                     let root = fs.borrow().paths[b"/".as_slice()].clone();

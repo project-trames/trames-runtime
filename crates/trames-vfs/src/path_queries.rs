@@ -29,7 +29,7 @@ pub(super) struct Authority {
     // This selects that graph, not a second permission or memory policy.
     pub(super) original: bool,
     pub(super) joined_owner: bool,
-    deferred: Arc<std::sync::atomic::AtomicBool>,
+    deferred: Arc<core::sync::atomic::AtomicBool>,
     pub(super) file_layout_exclusive: bool,
     pub(super) prepared: Arc<SharedCell<PreparedPath>>,
     pub(super) namespace_uses: ActiveMounts,
@@ -52,7 +52,7 @@ impl ActiveMounts {
     }
     pub(super) fn finish(&self) -> Vec<mounts::MountUse> {
         self.active.set(false);
-        std::mem::take(&mut *self.uses.borrow_mut())
+        core::mem::take(&mut *self.uses.borrow_mut())
     }
     fn pin(&self, mount: Option<&Arc<Mount>>) {
         if !self.active.get() {
@@ -81,7 +81,7 @@ impl Authority {
             accepted: None,
             original: false,
             joined_owner: false,
-            deferred: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            deferred: Arc::new(core::sync::atomic::AtomicBool::new(false)),
             file_layout_exclusive: false,
             prepared: Default::default(),
             namespace_uses: ActiveMounts::default(),
@@ -101,7 +101,7 @@ impl Authority {
             accepted: None,
             original: false,
             joined_owner: false,
-            deferred: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            deferred: Arc::new(core::sync::atomic::AtomicBool::new(false)),
             file_layout_exclusive: false,
             prepared: Default::default(),
             namespace_uses: ActiveMounts::default(),
@@ -267,7 +267,7 @@ impl Vfs {
                 .query
                 .as_ref()
                 .map_or_else(|| self.device_access(), |q| q.devices.clone()),
-            deferred: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            deferred: Arc::new(core::sync::atomic::AtomicBool::new(false)),
             file_layout_exclusive: false,
             prepared: Default::default(),
             namespace_uses: ActiveMounts::default(),
@@ -301,7 +301,7 @@ impl Vfs {
         }
         impl Drop for Restore<'_> {
             fn drop(&mut self) {
-                self.view.fds = std::mem::take(&mut self.files);
+                self.view.fds = core::mem::take(&mut self.files);
                 self.view.pseudo = self.pseudo.clone();
                 *self.view.signal_reader.borrow_mut() = self.reader.take();
                 self.view.source_observed.set(self.observed);
@@ -333,11 +333,11 @@ impl Vfs {
             }))
         };
         let query = view.query.as_mut().unwrap();
-        let original = std::mem::replace(&mut query.original, true);
+        let original = core::mem::replace(&mut query.original, true);
         let files = DescriptorTable::observe(query.files.clone());
-        let files = std::mem::replace(&mut view.fds, files);
-        let pseudo = std::mem::replace(&mut view.pseudo, pseudo);
-        let reader = std::mem::replace(
+        let files = core::mem::replace(&mut view.fds, files);
+        let pseudo = core::mem::replace(&mut view.pseudo, pseudo);
+        let reader = core::mem::replace(
             &mut *view.signal_reader.borrow_mut(),
             descriptors.and_then(|fds| fds.2.clone()),
         );
@@ -429,7 +429,7 @@ impl PathQueries {
         let accepted = query
             .accepted
             .replace(aliases.into_iter().zip(files).collect());
-        let original = std::mem::replace(&mut query.original, false);
+        let original = core::mem::replace(&mut query.original, false);
         query.clear_deferred();
         let scope = Restore {
             view: &mut view,
@@ -818,7 +818,7 @@ mod control_tests {
                 })
             };
             assert_eq!(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation)).is_err(),
+                std::panic::catch_unwind(core::panic::AssertUnwindSafe(operation)).is_err(),
                 panics
             );
             assert_eq!(
@@ -1121,7 +1121,7 @@ mod tests {
                 })
             })
             .collect();
-        let fds: std::collections::BTreeSet<_> =
+        let fds: alloc::collections::BTreeSet<_> =
             jobs.into_iter().map(|j| j.join().unwrap()).collect();
         assert_eq!(fds.len(), 8);
         for fd in fds {
@@ -1174,7 +1174,7 @@ mod tests {
             .open_at_resolve(AT_FDCWD, b"/file", 2, 0, 0, &files)
             .unwrap()
             .unwrap();
-        let ids: std::collections::BTreeSet<_> = [original, a, b]
+        let ids: alloc::collections::BTreeSet<_> = [original, a, b]
             .into_iter()
             .map(|fd| owner.descriptor(fd).unwrap().open.borrow().id)
             .collect();
@@ -1517,7 +1517,7 @@ mod tests {
             })
             .collect();
         let fds: Vec<_> = jobs.into_iter().map(|j| j.join().unwrap()).collect();
-        let inodes: std::collections::BTreeSet<_> = fds
+        let inodes: alloc::collections::BTreeSet<_> = fds
             .iter()
             .map(|&fd| owner.stat_fd(fd).unwrap()[8..16].to_vec())
             .collect();
@@ -1525,7 +1525,7 @@ mod tests {
         assert_eq!(
             fds.iter()
                 .copied()
-                .collect::<std::collections::BTreeSet<_>>()
+                .collect::<alloc::collections::BTreeSet<_>>()
                 .len(),
             8
         );
@@ -1539,7 +1539,7 @@ mod tests {
     #[cfg(all(feature = "hostfs", unix))]
     #[test]
     fn host_mutations_remain_visible_without_a_recapture_or_query_cache() {
-        use std::sync::atomic::AtomicU64;
+        use core::sync::atomic::AtomicU64;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "trames-path-query-{}-{}",
@@ -1615,7 +1615,7 @@ mod fd_admission_tests {
                 .fd_kind(aliases[0])),
             Some(Err(Errno(9)))
         );
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             query.fd_pair::<()>([Some(old), bad], |_, _| panic!("callback unwind"));
         }));
         let view = query.view.borrow();

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Mapping publication and software capability retirement, shared by backends.
 use super::*;
+use core::{any::Any, ops::Range};
 use parking_lot::{Condvar, Mutex};
-use std::{any::Any, ops::Range};
 pub(super) use trames_execution::memory::revocation::Actor;
 use trames_execution::memory::revocation::Revocations;
 pub(super) type Owner = Arc<dyn Any + Send + Sync>;
@@ -244,11 +244,11 @@ mod tests {
             done_tx.send(()).unwrap();
         });
         started
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(core::time::Duration::from_secs(5))
             .unwrap();
         assert_eq!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
         reader.refresh_mappings();
-        done.recv_timeout(std::time::Duration::from_secs(5))
+        done.recv_timeout(core::time::Duration::from_secs(5))
             .unwrap();
         worker.join().unwrap();
         assert_eq!(
@@ -382,7 +382,7 @@ mod tests {
         assert_eq!(publication.since(1, 9).unwrap().len(), 8);
         assert_eq!(
             publication.since(8, 9),
-            Some(std::iter::once(8 * PAGE_SIZE..9 * PAGE_SIZE).collect())
+            Some(core::iter::once(8 * PAGE_SIZE..9 * PAGE_SIZE).collect())
         );
         epoch.store(10, Ordering::Relaxed); // original joined backend admission
         publication.publish(&epoch, 0..PAGE_SIZE, vec![]);

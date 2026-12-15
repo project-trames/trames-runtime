@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Alignment transport at the existing exclusive byte boundary. Ordinary
 //! aligned canonical operands gain no fence or software atomic algorithm.
-use std::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, Ordering};
 #[repr(align(16))]
 pub(crate) struct Operand(pub [u8; 16]);
 pub(crate) fn read<T>(

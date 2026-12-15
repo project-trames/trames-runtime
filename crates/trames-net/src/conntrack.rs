@@ -3,11 +3,9 @@
 #[path = "conntrack_icmp.rs"]
 mod icmp;
 use crate::virtualnet::packet::{self, Tuple};
-use std::{
-    collections::BTreeMap,
-    net::{IpAddr, SocketAddr},
-    time::{Duration, Instant},
-};
+use alloc::collections::BTreeMap;
+use core::{net::IpAddr, net::SocketAddr, time::Duration};
+use trames_shared::time::Instant;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Key {
     pub protocol: u8,

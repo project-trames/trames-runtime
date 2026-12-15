@@ -9,7 +9,7 @@ pub(super) struct ImageFile {
     image: Arc<dyn Image>,
     export: std::sync::OnceLock<trames_shared::SharedFile>,
 }
-impl std::ops::Deref for ImageFile {
+impl core::ops::Deref for ImageFile {
     type Target = dyn Image;
     fn deref(&self) -> &Self::Target {
         self.image.as_ref()

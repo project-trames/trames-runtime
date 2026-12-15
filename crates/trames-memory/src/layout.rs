@@ -4,9 +4,10 @@
 //! Views have returned. Pending mutations exclude new publications; existing
 //! readers are asked to quiesce on their ordinary executor readiness.
 use crate::MemoryReport;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::{sync::Arc, sync::Weak};
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use trames_shared::{IoSignal, IoSubscription, Readiness};
 
 pub struct Layout {
@@ -201,8 +202,8 @@ impl Drop for LayoutWrite {
 mod tests {
     use super::*;
     use crate::{Memory, Permissions};
+    use core::time::Duration;
     use std::sync::mpsc;
-    use std::time::Duration;
     use trames_shared::IoWake;
     struct Wake(mpsc::Sender<()>);
     impl IoWake for Wake {

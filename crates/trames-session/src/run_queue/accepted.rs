@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hosted bindings for accepted child, signal and control calls.
-use std::{
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use alloc::sync::Arc;
+use std::sync::Mutex;
 use trames_kernel::{
     children::{Children, WaitCall as ChildCall},
     completion::Completion,
@@ -11,6 +9,7 @@ use trames_kernel::{
     sync::receipt::{Receipt, Source},
 };
 use trames_memory::PageFault;
+use trames_shared::time::Instant;
 use trames_vfs::{Errno, IoSignal, IoSubscription, PidNamespace};
 
 #[derive(Clone)]
@@ -105,8 +104,8 @@ impl ChildWait {
         group: u32,
         memory: &mut impl trames_memory::CpuMemory,
         wake: impl FnOnce() -> Arc<IoSignal>,
-    ) -> std::ops::ControlFlow<Arc<Self>, Result<u64, Errno>> {
-        use std::ops::ControlFlow::{Break, Continue};
+    ) -> core::ops::ControlFlow<Arc<Self>, Result<u64, Errno>> {
+        use core::ops::ControlFlow::{Break, Continue};
         if let Some(result) = call.check(family, namespace, group, memory) {
             return Continue(result);
         }

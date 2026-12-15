@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A perf event points at an accepted ring, never at another event/OFD graph.
 use super::*;
-use std::sync::Weak;
+use alloc::sync::Weak;
 
 pub(super) struct Output {
     pub(super) ring: parking_lot::Mutex<Weak<ring::Ring>>,
     pub(super) buffer: AtomicU64,
     pub(super) owned: AtomicU64,
     pub(super) changed: Arc<Readiness>,
-    pending_hup: std::sync::atomic::AtomicBool,
+    pending_hup: core::sync::atomic::AtomicBool,
     epoch: AtomicU64,
 }
 impl Output {

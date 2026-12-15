@@ -15,7 +15,7 @@ impl Faults<'_> {
         at: u64,
         len: usize,
         write: bool,
-    ) -> std::result::Result<(), MemoryError> {
+    ) -> core::result::Result<(), MemoryError> {
         if write == self.write
             && at < self.blocked + PAGE_SIZE
             && at.saturating_add(len as u64) > self.blocked
@@ -34,21 +34,21 @@ impl CpuMemory for Faults<'_> {
     fn async_faults_possible(&self) -> bool {
         true
     }
-    fn read(&self, at: u64, bytes: &mut [u8]) -> std::result::Result<(), MemoryError> {
+    fn read(&self, at: u64, bytes: &mut [u8]) -> core::result::Result<(), MemoryError> {
         self.check_fault(at, bytes.len(), false)?;
         self.memory.read(at, bytes)
     }
-    fn write(&mut self, at: u64, bytes: &[u8]) -> std::result::Result<(), MemoryError> {
+    fn write(&mut self, at: u64, bytes: &[u8]) -> core::result::Result<(), MemoryError> {
         self.check_fault(at, bytes.len(), true)?;
         self.memory.write(at, bytes)
     }
-    fn check(&self, at: u64, len: usize, access: Access) -> std::result::Result<(), MemoryError> {
+    fn check(&self, at: u64, len: usize, access: Access) -> core::result::Result<(), MemoryError> {
         self.memory.check(at, len, access)
     }
-    fn check_translation(&self, at: u64) -> std::result::Result<(), MemoryError> {
+    fn check_translation(&self, at: u64) -> core::result::Result<(), MemoryError> {
         self.memory.check_translation(at)
     }
-    fn fetch_u32(&self, at: u64) -> std::result::Result<u32, MemoryError> {
+    fn fetch_u32(&self, at: u64) -> core::result::Result<u32, MemoryError> {
         self.memory.fetch_u32(at)
     }
     fn instruction_identity(&self) -> (u64, u64, u64) {
@@ -57,7 +57,7 @@ impl CpuMemory for Faults<'_> {
     fn instruction_page_identity(
         &self,
         address: u64,
-    ) -> std::result::Result<(u64, u64, u64), MemoryError> {
+    ) -> core::result::Result<(u64, u64, u64), MemoryError> {
         self.memory.instruction_page_identity(address)
     }
     fn atomic_update<T>(
@@ -65,10 +65,10 @@ impl CpuMemory for Faults<'_> {
         _: u64,
         _: usize,
         _: impl FnOnce(&mut [u8]) -> (T, bool),
-    ) -> std::result::Result<T, MemoryError> {
+    ) -> core::result::Result<T, MemoryError> {
         unreachable!("Binder copy")
     }
-    fn exclusive_read(&mut self, _: u64, _: &mut [u8]) -> std::result::Result<u128, MemoryError> {
+    fn exclusive_read(&mut self, _: u64, _: &mut [u8]) -> core::result::Result<u128, MemoryError> {
         unreachable!("Binder copy")
     }
     fn exclusive_write(
@@ -76,7 +76,7 @@ impl CpuMemory for Faults<'_> {
         _: u64,
         _: &[u8],
         _: Option<u128>,
-    ) -> std::result::Result<bool, MemoryError> {
+    ) -> core::result::Result<bool, MemoryError> {
         unreachable!("Binder copy")
     }
 }

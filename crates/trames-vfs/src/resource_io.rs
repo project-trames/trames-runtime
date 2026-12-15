@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Typed internal waits cross legacy errno helpers only within one request.
 use crate::Errno;
-use std::{cell::RefCell, marker::PhantomData, rc::Rc, sync::Arc};
+use alloc::{rc::Rc, sync::Arc};
+use core::{cell::RefCell, marker::PhantomData};
 use trames_memory::{MemoryError, PageWait};
 
 /// The accepted caller's wait owns cold resource progress. The resource keeps
@@ -24,7 +25,7 @@ pub(super) fn holding<T: Send + Sync + 'static>(
         ) -> Vec<trames_shared::IoSubscription> {
             self.wait.subscribe(signal)
         }
-        fn deadline(&self) -> Option<std::time::Instant> {
+        fn deadline(&self) -> Option<trames_shared::time::Instant> {
             self.wait.deadline()
         }
     }

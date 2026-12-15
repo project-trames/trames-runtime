@@ -193,7 +193,7 @@ impl Memory {
         }
         let owner = self.memory_report();
         let mut publication = layout::Publication::default();
-        for (identity, (layout, _)) in std::mem::take(&mut layouts) {
+        for (identity, (layout, _)) in core::mem::take(&mut layouts) {
             if layout.pending() {
                 self.layout_wait.push(layout);
                 return None;
@@ -232,7 +232,7 @@ use trames_execution::memory::revocation::HARDWARE_HISTORY_ENTRIES;
 pub(super) use trames_execution::memory::changes::merge_ranges;
 
 impl Snapshot {
-    fn note_anonymous_changes(&mut self, mut ranges: Vec<std::ops::Range<u64>>) {
+    fn note_anonymous_changes(&mut self, mut ranges: Vec<core::ops::Range<u64>>) {
         if !self.hardware || ranges.is_empty() {
             return;
         }
@@ -257,7 +257,7 @@ impl Snapshot {
     fn note_hardware_changes(
         &mut self,
         addresses: impl Iterator<Item = u64>,
-        mut ranges: Vec<std::ops::Range<u64>>,
+        mut ranges: Vec<core::ops::Range<u64>>,
     ) {
         if !self.hardware {
             return;
@@ -444,9 +444,9 @@ impl Memory {
         snapshot.invalidate_tlb_epoch();
         registry.metrics.incremental_updates += 1;
         let anonymous_changes = self.anonymous_index_changes();
-        let mapping_changes = std::mem::take(&mut self.parallel_mappings);
+        let mapping_changes = core::mem::take(&mut self.parallel_mappings);
         let mut changed = mapping_changes.clone();
-        let dirty = std::mem::take(&mut self.parallel_dirty);
+        let dirty = core::mem::take(&mut self.parallel_dirty);
         for index in dirty {
             if let Some(Some(position)) = snapshot.positions.get(index) {
                 changed.insert(snapshot.frames[*position].base);
@@ -653,7 +653,7 @@ impl Memory {
         }
         snapshot.note_hardware_changes(
             mmu_changed.iter().copied(),
-            std::mem::take(&mut self.parallel_anonymous_changes),
+            core::mem::take(&mut self.parallel_anonymous_changes),
         );
         snapshot.refresh_mmu(mmu_changed);
         snapshot.has_aliases = snapshot.alias_count != 0;

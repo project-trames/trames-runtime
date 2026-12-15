@@ -36,7 +36,7 @@ impl Drop for LocalRights {
                 queue.append(&mut self.0);
                 return;
             }
-            *queue = Some(std::mem::take(&mut self.0));
+            *queue = Some(core::mem::take(&mut self.0));
             drop(queue);
             loop {
                 let next = pending.borrow_mut().as_mut().expect("rights drain").pop();
@@ -60,7 +60,7 @@ struct Channel {
     resource: Arc<channel::Resource>,
 }
 impl Channel {
-    fn ends(&self) -> &[std::sync::Weak<LocalResource>; 2] {
+    fn ends(&self) -> &[alloc::sync::Weak<LocalResource>; 2] {
         &self.resource.ends
     }
 }
@@ -78,7 +78,7 @@ enum ChannelRead<'a> {
     Connected(&'a Arc<Channel>),
     Initial(Arc<Channel>),
 }
-impl std::ops::Deref for ChannelRead<'_> {
+impl core::ops::Deref for ChannelRead<'_> {
     type Target = Arc<Channel>;
     fn deref(&self) -> &Self::Target {
         match self {
@@ -127,7 +127,7 @@ pub struct LocalSocket {
     core: Arc<LocalResource>,
     _ownership: Option<Arc<ownership::Ownership>>,
 }
-impl std::ops::Deref for LocalSocket {
+impl core::ops::Deref for LocalSocket {
     type Target = LocalResource;
     fn deref(&self) -> &Self::Target {
         &self.core
@@ -153,7 +153,7 @@ impl LocalIdentity {
 pub struct LocalResource {
     // Pending accepts have no file inode until installed as a description.
     inode: AtomicU64,
-    ownership: std::sync::Weak<ownership::Ownership>,
+    ownership: alloc::sync::Weak<ownership::Ownership>,
     domain: landlock::Domain,
     namespace: Arc<SharedCell<LocalNamespace>>,
     network: Arc<linux_namespace::RootNetwork>,
@@ -161,22 +161,22 @@ pub struct LocalResource {
     pub(crate) bind_lock: Arc<binding::BindLock>,
     channel: LocalChannel,
     transition: std::sync::Mutex<()>,
-    datagram_connected: std::sync::atomic::AtomicBool,
+    datagram_connected: core::sync::atomic::AtomicBool,
     // A peer retains the address cell, never the endpoint or its file rights.
     name: Arc<SharedCell<Vec<u8>>>,
     peer_name: SharedCell<Option<Arc<SharedCell<Vec<u8>>>>>,
-    pub(super) inode_permissions: std::sync::atomic::AtomicU32,
+    pub(super) inode_permissions: core::sync::atomic::AtomicU32,
     credentials: SharedCell<LocalIdentity>,
     peer_credentials: SharedCell<LocalIdentity>,
     listener: SharedCell<Option<Listener>>,
     listen_epoch: AtomicU64,
     kind: u32,
-    reuse: [std::sync::atomic::AtomicU32; 5],
-    passcred: std::sync::atomic::AtomicBool,
-    timestamp: std::sync::atomic::AtomicU32,
-    timeouts: SharedCell<[Option<std::time::Duration>; 2]>,
+    reuse: [core::sync::atomic::AtomicU32; 5],
+    passcred: core::sync::atomic::AtomicBool,
+    timestamp: core::sync::atomic::AtomicU32,
+    timeouts: SharedCell<[Option<core::time::Duration>; 2]>,
     linger: SharedCell<[u32; 2]>,
-    datagram_peer: SharedCell<std::sync::Weak<LocalResource>>,
+    datagram_peer: SharedCell<alloc::sync::Weak<LocalResource>>,
     datagram_source: SharedCell<Option<Arc<channel::DatagramSource>>>,
 }
 /// One accepted complete Unix OFD, independent of later close/numeric reuse.
@@ -188,7 +188,7 @@ impl LocalOperation {
         Ok(Self(file.open))
     }
 }
-impl std::ops::Deref for LocalOperation {
+impl core::ops::Deref for LocalOperation {
     type Target = LocalResource;
     fn deref(&self) -> &Self::Target {
         self.0.local.as_deref().expect("Unix OFD")
@@ -216,8 +216,8 @@ struct Listener {
 }
 #[derive(Default)]
 pub(super) struct LocalNamespace {
-    abstract_names: BTreeMap<(u32, Vec<u8>), std::sync::Weak<LocalResource>>,
-    sockets: Vec<std::sync::Weak<LocalResource>>,
+    abstract_names: BTreeMap<(u32, Vec<u8>), alloc::sync::Weak<LocalResource>>,
+    sockets: Vec<alloc::sync::Weak<LocalResource>>,
     next_autobind: u32,
 }
 pub(super) fn proc_unix(namespace: Option<&linux_namespace::RootNetwork>) -> Vec<u8> {
@@ -230,7 +230,7 @@ pub(super) fn proc_unix(namespace: Option<&linux_namespace::RootNetwork>) -> Vec
         .borrow()
         .sockets
         .iter()
-        .filter_map(std::sync::Weak::upgrade)
+        .filter_map(alloc::sync::Weak::upgrade)
         .collect();
     for socket in sockets {
         let refs = Arc::strong_count(&socket);
@@ -296,7 +296,7 @@ impl LocalResource {
         kind: u32,
         credentials: LocalIdentity,
         network: Arc<linux_namespace::RootNetwork>,
-        ownership: std::sync::Weak<ownership::Ownership>,
+        ownership: alloc::sync::Weak<ownership::Ownership>,
         domain: landlock::Domain,
     ) -> Result<Arc<Self>> {
         let mut ns = network.local.borrow_mut();
@@ -313,7 +313,7 @@ impl LocalResource {
         kind: u32,
         credentials: LocalIdentity,
         network: Arc<linux_namespace::RootNetwork>,
-        ownership: std::sync::Weak<ownership::Ownership>,
+        ownership: alloc::sync::Weak<ownership::Ownership>,
         domain: landlock::Domain,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -326,7 +326,7 @@ impl LocalResource {
             bind_lock: Arc::default(),
             channel: LocalChannel::new(kind),
             transition: std::sync::Mutex::new(()),
-            datagram_connected: std::sync::atomic::AtomicBool::new(false),
+            datagram_connected: core::sync::atomic::AtomicBool::new(false),
             name: Arc::new(SharedCell::new(vec![1, 0])),
             peer_name: Default::default(),
             inode_permissions: 0o777.into(),
@@ -339,18 +339,18 @@ impl LocalResource {
             listen_epoch: AtomicU64::new(0),
             kind,
             reuse: Default::default(),
-            passcred: std::sync::atomic::AtomicBool::new(false),
-            timestamp: std::sync::atomic::AtomicU32::new(0),
+            passcred: core::sync::atomic::AtomicBool::new(false),
+            timestamp: core::sync::atomic::AtomicU32::new(0),
             timeouts: SharedCell::new([None, None]),
             linger: SharedCell::new([0; 2]),
-            datagram_peer: SharedCell::new(std::sync::Weak::new()),
+            datagram_peer: SharedCell::new(alloc::sync::Weak::new()),
             datagram_source: SharedCell::default(),
         })
     }
-    pub fn set_io_timeout(&self, receive: bool, duration: Option<std::time::Duration>) {
+    pub fn set_io_timeout(&self, receive: bool, duration: Option<core::time::Duration>) {
         self.timeouts.borrow_mut()[usize::from(receive)] = duration;
     }
-    pub fn io_timeout(&self, receive: bool) -> Option<std::time::Duration> {
+    pub fn io_timeout(&self, receive: bool) -> Option<core::time::Duration> {
         self.timeouts.borrow()[usize::from(receive)]
     }
     pub fn set_linger(&self, mut value: [u32; 2]) {

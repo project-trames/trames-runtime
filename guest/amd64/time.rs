@@ -55,6 +55,16 @@ fn realtime(elapsed: u64) -> Duration {
     Duration::from_nanos(WALL.load(Relaxed).saturating_add(elapsed))
 }
 
+#[unsafe(no_mangle)]
+pub fn trames_guest_clock(wall: bool) -> Duration {
+    let elapsed = now();
+    if wall {
+        realtime(elapsed)
+    } else {
+        Duration::from_nanos(elapsed)
+    }
+}
+
 pub fn deadline(timeout: Timeout) -> Result<u64, u32> {
     let at = now();
     timeout.resolve(
@@ -66,10 +76,12 @@ pub fn deadline(timeout: Timeout) -> Result<u64, u32> {
 }
 
 pub fn get(clock: u32, address: u64) -> Result<u64, u32> {
-    let elapsed = now();
+    use trames_kernel::time::{Instant, SystemTime, UNIX_EPOCH};
     let value = match clock {
-        0 => realtime(elapsed),
-        1 | 7 => Duration::from_nanos(elapsed),
+        0 => SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("boot wall time is unsigned"),
+        1 | 7 => Instant::now().since_boot(),
         _ => return Err(22),
     };
     let mut bytes = [0; 16];

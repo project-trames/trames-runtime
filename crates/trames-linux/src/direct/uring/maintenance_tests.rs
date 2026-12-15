@@ -579,7 +579,7 @@ fn cold_packet_binding_keeps_the_accepted_ofd_through_numeric_reuse() {
 
 #[test]
 fn cold_poll_and_select_bind_the_original_reader_without_fd_or_buffer_donation() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicBool, Ordering};
     #[derive(Default)]
     struct Reader {
         ready: AtomicBool,

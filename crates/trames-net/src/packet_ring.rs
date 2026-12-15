@@ -3,9 +3,10 @@
 //! the same physical pages that the interpreter and hardware executor map.
 mod blocks;
 use super::{NetError, Result};
-use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use alloc::sync::Arc;
+use std::sync::OnceLock;
 use trames_memory::{MemoryError, PageBacking, SharedPage, MAX_DESCRIBED_BYTES, PAGE_SIZE};
+use trames_shared::time::{SystemTime, UNIX_EPOCH};
 
 const PAGE: usize = PAGE_SIZE as usize;
 const HEADER: usize = 32;
@@ -50,7 +51,7 @@ pub(super) enum Delivery {
 impl Ring {
     pub fn configure(bytes: &[u8], version: u32, reserve: u32) -> Result<Option<Self>> {
         let request: &[u8; 16] = bytes.get(..16).ok_or(NetError(22))?.try_into().unwrap();
-        let [block, blocks, frame, count] = std::array::from_fn(|i| {
+        let [block, blocks, frame, count] = core::array::from_fn(|i| {
             u32::from_le_bytes(request[i * 4..i * 4 + 4].try_into().unwrap()) as usize
         });
         if version == 2 && bytes.len() < 28 {
@@ -137,10 +138,10 @@ impl Ring {
     pub fn published_blocks(&self) -> Option<u64> {
         self.blocks.as_ref().map(|b| b.published())
     }
-    pub fn block_deadline(&self) -> Option<std::time::Instant> {
+    pub fn block_deadline(&self) -> Option<trames_shared::time::Instant> {
         self.blocks.as_ref().and_then(|b| b.deadline())
     }
-    pub fn retire_due(&mut self, now: std::time::Instant, losing: bool) -> bool {
+    pub fn retire_due(&mut self, now: trames_shared::time::Instant, losing: bool) -> bool {
         self.blocks
             .as_mut()
             .is_some_and(|b| b.retire_due(&self.storage, now, losing))
@@ -148,7 +149,7 @@ impl Ring {
     pub fn take_freezes(&mut self) -> u32 {
         self.blocks
             .as_mut()
-            .map_or(0, |b| std::mem::take(&mut b.freezes))
+            .map_or(0, |b| core::mem::take(&mut b.freezes))
     }
     pub fn mapped(&self) -> bool {
         Arc::strong_count(&self.storage) > 1
@@ -245,7 +246,7 @@ impl Page {
     }
 }
 impl PageBacking for Page {
-    fn check(&self, _: u64) -> std::result::Result<(), MemoryError> {
+    fn check(&self, _: u64) -> core::result::Result<(), MemoryError> {
         Ok(())
     }
     fn parallel_key(&self) -> Option<(u64, u64)> {
@@ -257,7 +258,7 @@ impl PageBacking for Page {
     fn cpu_borrow_safe(&self) -> bool {
         true
     }
-    fn publish_write(&self, _: usize, _: usize) -> std::result::Result<(), MemoryError> {
+    fn publish_write(&self, _: usize, _: usize) -> core::result::Result<(), MemoryError> {
         // Workers already write the canonical SharedPage. There is no file to flush.
         trames_memory::backing_changed();
         Ok(())
@@ -271,11 +272,11 @@ impl PageBacking for Page {
     fn parallel_commit_isolated(&self) -> bool {
         true
     }
-    fn read(&self, start: usize, dst: &mut [u8]) -> std::result::Result<(), MemoryError> {
+    fn read(&self, start: usize, dst: &mut [u8]) -> core::result::Result<(), MemoryError> {
         self.bytes().copy_read(start, dst);
         Ok(())
     }
-    fn write(&self, start: usize, src: &[u8]) -> std::result::Result<(), MemoryError> {
+    fn write(&self, start: usize, src: &[u8]) -> core::result::Result<(), MemoryError> {
         self.bytes().copy_write(start, src);
         Ok(())
     }
@@ -284,7 +285,7 @@ impl PageBacking for Page {
         start: usize,
         len: usize,
         f: &mut dyn FnMut(&[u8]),
-    ) -> std::result::Result<bool, MemoryError> {
+    ) -> core::result::Result<bool, MemoryError> {
         self.bytes().with_read(start, len, f);
         Ok(true)
     }
@@ -293,14 +294,14 @@ impl PageBacking for Page {
         start: usize,
         len: usize,
         f: &mut dyn FnMut(&mut [u8]),
-    ) -> std::result::Result<bool, MemoryError> {
+    ) -> core::result::Result<bool, MemoryError> {
         self.bytes().with_write(start, len, f);
         Ok(true)
     }
     fn sync_required(&self) -> bool {
         false
     }
-    fn sync(&self) -> std::result::Result<(), MemoryError> {
+    fn sync(&self) -> core::result::Result<(), MemoryError> {
         Ok(())
     }
     fn version(&self) -> u64 {
@@ -312,7 +313,7 @@ impl PageBacking for Page {
     fn executable(&self) -> bool {
         false
     }
-    fn next_page(&self, pages: u64) -> std::result::Result<Arc<dyn PageBacking>, MemoryError> {
+    fn next_page(&self, pages: u64) -> core::result::Result<Arc<dyn PageBacking>, MemoryError> {
         let index = self
             .index
             .checked_add(pages as usize)

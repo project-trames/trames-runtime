@@ -3,10 +3,8 @@
 //! Anonymous software zeros pay on write; file bytes and physical hardware
 //! exports pay on access. Worker frames retain the same per-page charge.
 use super::*;
-use std::sync::{
-    atomic::{AtomicBool, AtomicU64, AtomicUsize},
-    Arc,
-};
+use alloc::sync::Arc;
+use core::{sync::atomic::AtomicBool, sync::atomic::AtomicU64, sync::atomic::AtomicUsize};
 use trames_execution::memory::residency::{Admission, AtomicResidency, Residency};
 
 pub(super) struct Budget {
@@ -38,8 +36,8 @@ impl Budget {
 }
 #[derive(Default)]
 struct Reclaimers {
-    report: Option<std::sync::Weak<dyn crate::CgroupReclaim>>,
-    groups: Vec<std::sync::Weak<crate::MemoryCgroup>>,
+    report: Option<alloc::sync::Weak<dyn crate::CgroupReclaim>>,
+    groups: Vec<alloc::sync::Weak<crate::MemoryCgroup>>,
 }
 #[derive(Default)]
 struct NativeRanges {
@@ -87,7 +85,7 @@ impl Account {
             pressure.register_report(&MemoryReport(report.clone()));
         }
         index.groups.retain(|group| group.strong_count() != 0);
-        for group in index.groups.iter().filter_map(std::sync::Weak::upgrade) {
+        for group in index.groups.iter().filter_map(alloc::sync::Weak::upgrade) {
             group.register_reclaimer(&resource);
         }
     }
@@ -101,7 +99,7 @@ impl Account {
         if !index.groups.iter().any(|old| old.ptr_eq(&weak)) {
             index.groups.push(weak);
         }
-        if let Some(resource) = index.report.as_ref().and_then(std::sync::Weak::upgrade) {
+        if let Some(resource) = index.report.as_ref().and_then(alloc::sync::Weak::upgrade) {
             physical.register_reclaimer(&resource);
         }
     }

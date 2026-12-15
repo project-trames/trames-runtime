@@ -50,16 +50,16 @@ impl Writer {
     }
 }
 struct FileAuthority {
-    original: std::sync::Weak<SharedOpenDescription>,
-    data: std::sync::Weak<PlainFile>,
-    position: std::sync::Weak<FilePosition>,
-    locks: std::sync::Weak<locks::Records>,
+    original: alloc::sync::Weak<SharedOpenDescription>,
+    data: alloc::sync::Weak<PlainFile>,
+    position: alloc::sync::Weak<FilePosition>,
+    locks: alloc::sync::Weak<locks::Records>,
     origin: OfdIdentity,
-    flock: std::sync::Weak<flock::Owner>,
+    flock: alloc::sync::Weak<flock::Owner>,
     device: u64,
     flags: u32,
     status: StatusFlags,
-    notification: std::sync::Weak<FileClose>,
+    notification: alloc::sync::Weak<FileClose>,
     write_error: Option<Errno>,
     unlimited: bool,
     mount_flags: Option<Arc<mounts::MountFlags>>,
@@ -114,7 +114,7 @@ struct PublishedFiles {
 }
 // Weak epoch identity prevents a later checkpoint from reusing stale admission.
 pub(super) struct PublishedFile {
-    epoch: std::sync::Weak<PublishedEpoch>,
+    epoch: alloc::sync::Weak<PublishedEpoch>,
     prepared: PreparedFile,
 }
 #[derive(Default)]
@@ -183,7 +183,7 @@ impl DirectFiles {
     }
     /// Consume the one accepted lookup. A full-path miss returns that same
     /// original OFD instead of requiring another numeric lookup or Arc clone.
-    pub fn accept_or_return(&self, file: SharedFd) -> std::result::Result<DirectFile, SharedFd> {
+    pub fn accept_or_return(&self, file: SharedFd) -> core::result::Result<DirectFile, SharedFd> {
         let (prepared, publication) = if let Some(prepared) = self.1.get(&file.identity()) {
             debug_assert!(prepared.0.origin == file.ofd_identity());
             (prepared, None)
@@ -301,7 +301,7 @@ impl FileEpoch {
                 .flat_map(|table| table.values())
                 .chain(state.pending.iter().filter_map(|r| r.file.as_ref()));
             for file in retained {
-                if let std::collections::btree_map::Entry::Vacant(slot) =
+                if let alloc::collections::btree_map::Entry::Vacant(slot) =
                     files.entry(file.identity())
                 {
                     if let Some(cap) = file.with_retained(vfs, |file| {
@@ -716,7 +716,7 @@ mod tests {
         }
         let target: Arc<dyn IoWake> = Arc::new(Wake(std::thread::current()));
         let signal = IoSignal::new(0, Arc::downgrade(&target));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = trames_shared::time::Instant::now() + core::time::Duration::from_secs(2);
         loop {
             match outcome {
                 FileOutcome::Complete(reply) => {
@@ -731,7 +731,7 @@ mod tests {
                     let _subscriptions = work.wait_sources(&signal).unwrap();
                     if !work.ready() {
                         let remaining =
-                            deadline.saturating_duration_since(std::time::Instant::now());
+                            deadline.saturating_duration_since(trames_shared::time::Instant::now());
                         assert!(!remaining.is_zero(), "original OFD wait timed out");
                         std::thread::park_timeout(remaining);
                     }
@@ -888,7 +888,7 @@ mod tests {
         assert_eq!(&unlinked[8..16], &stat[8..16]);
         assert_ne!(&unlinked[8..16], &v.stat_fd(fd).unwrap()[8..16]);
     }
-    fn weak_file(v: &Vfs, fd: u32) -> (std::sync::Weak<Inode>, std::sync::Weak<PlainFile>) {
+    fn weak_file(v: &Vfs, fd: u32) -> (alloc::sync::Weak<Inode>, alloc::sync::Weak<PlainFile>) {
         let descriptor = v.descriptor(fd).unwrap();
         let node = descriptor.open.borrow().node.clone().unwrap();
         let n = node.borrow();

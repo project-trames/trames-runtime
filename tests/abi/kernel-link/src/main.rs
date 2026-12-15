@@ -12,7 +12,6 @@ use alloc::{sync::Arc, vec::Vec};
 use core::{
     cell::RefCell,
     hint::black_box,
-    ops::DerefMut,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 use trames_kernel::{
@@ -63,17 +62,7 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 // Single-threaded harness only. A conflicting borrow is a test failure.
 // Never use this gate as a preemption or inter-vCPU primitive.
 type Local = GuestLocks<BootCpu>;
-struct Gate<T>(RefCell<T>);
-impl<T> From<T> for Gate<T> {
-    fn from(value: T) -> Self {
-        Self(RefCell::new(value))
-    }
-}
-impl<T> Lock<T> for Gate<T> {
-    fn guard(&self) -> impl DerefMut<Target = T> {
-        self.0.borrow_mut()
-    }
-}
+type Gate<T> = RefCell<T>;
 // This probe has one execution slot and no asynchronous interrupt handler.
 struct BootCpu;
 static PREEMPT: Preemption = Preemption::new();
@@ -639,7 +628,22 @@ fn signals() -> Result<(), u32> {
     Ok(())
 }
 
+// The standalone transaction has no hardware counter. Distinct samples
+// check both statically linked clock routes without entering Linux.
+#[unsafe(no_mangle)]
+pub fn trames_guest_clock(wall: bool) -> core::time::Duration {
+    core::time::Duration::from_nanos(black_box(if wall { 137 } else { 31 }))
+}
+
 fn periodic_event() -> Result<(), u32> {
+    use trames_kernel::time::{Instant, SystemTime, UNIX_EPOCH};
+    let stamp = Instant::now();
+    if stamp.since_boot().as_nanos() != 31
+        || (stamp + Duration::from_nanos(7)) - stamp != Duration::from_nanos(7)
+        || SystemTime::now().duration_since(UNIX_EPOCH).ok() != Some(Duration::from_nanos(137))
+    {
+        return Err(20);
+    }
     use core::time::Duration;
     use trames_kernel::files::{epoll::WatchState, eventfd::Counter, timerfd::Timer};
     let mut timer = Timer::default();
@@ -659,11 +663,28 @@ fn periodic_event() -> Result<(), u32> {
     if watch.observe(ready, epoch).is_some() || !timer.rearm() {
         return Err(22);
     }
+    use trames_kernel::{IoSignal, IoWake, Listeners, WakeQueue};
+    struct Task;
+    impl IoWake for Task {
+        fn wake_io(&self, _: &Arc<IoSignal>) {}
+    }
+    let task: Arc<dyn IoWake> = Arc::new(Task);
+    let signal = IoSignal::new(1, Arc::downgrade(&task));
+    let listener = IoSignal::exclusive(&signal, 12, || true);
+    let queue = WakeQueue::<Gate<Listeners>>::default();
+    let id = queue.subscribe(&listener);
     let event = Counter::new(0, false);
     event
         .write(&timer.take_ticks().map_err(|e| e.0)?.to_le_bytes())
         .map_err(|e| e.0)?;
-    if event.poll(5) != 5 || event.read() != Ok(5) || event.poll(5) != 4 {
+    queue.notify_atomic();
+    if !signal.ready() {
+        return Err(23);
+    }
+    queue.unsubscribe(id);
+    signal.reset();
+    queue.notify_atomic();
+    if signal.ready() || event.poll(5) != 5 || event.read() != Ok(5) || event.poll(5) != 4 {
         return Err(23);
     }
     Ok(())

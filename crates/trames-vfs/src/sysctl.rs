@@ -30,10 +30,10 @@ impl Protection {
         }
     }
 }
-pub(super) struct NameiPolicy([std::sync::atomic::AtomicU32; 4]);
+pub(super) struct NameiPolicy([core::sync::atomic::AtomicU32; 4]);
 impl Default for NameiPolicy {
     fn default() -> Self {
-        Self([1, 1, 0, 0].map(std::sync::atomic::AtomicU32::new))
+        Self([1, 1, 0, 0].map(core::sync::atomic::AtomicU32::new))
     }
 }
 impl NameiPolicy {
@@ -268,7 +268,7 @@ impl Control {
                 if offset != 0 || bytes.len() > 4096 {
                     return Err(Errno(22));
                 }
-                let value = std::str::from_utf8(bytes)
+                let value = core::str::from_utf8(bytes)
                     .map_err(|_| Errno(22))?
                     .trim()
                     .parse::<u32>()
@@ -316,7 +316,7 @@ fn parse_dump_filter(bytes: &[u8]) -> Result<u32> {
     } else {
         (10, bytes)
     };
-    let digits = std::str::from_utf8(digits).map_err(|_| Errno(22))?;
+    let digits = core::str::from_utf8(digits).map_err(|_| Errno(22))?;
     if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
         return Err(Errno(22));
     }

@@ -2,10 +2,8 @@
 //! Per-accepted-call IP message state; no socket or Files algorithm lock.
 use super::*;
 use crate::network::data::Prepared;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Mutex,
-};
+use core::{sync::atomic::AtomicBool, sync::atomic::Ordering};
+use std::sync::Mutex;
 use trames_net::batch::{BatchProgress, Direction};
 
 pub(super) fn number(number: u32) -> bool {

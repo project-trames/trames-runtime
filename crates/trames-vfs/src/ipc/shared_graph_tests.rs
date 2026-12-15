@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use std::sync::atomic::AtomicUsize;
+use core::sync::atomic::AtomicUsize;
 
 #[test]
 fn shared_namespace_socket_count_is_not_an_extra_process_file_limit() {
@@ -96,7 +96,7 @@ fn queued_unix_final_close_can_reenter_the_same_ownership_graph_from_notificatio
         .unwrap();
     v.close(c).unwrap();
     let worker = std::thread::spawn(move || factory.files.close(b, 1).unwrap().unwrap());
-    wait.recv_timeout(std::time::Duration::from_secs(3))
+    wait.recv_timeout(core::time::Duration::from_secs(3))
         .expect("final close ran under an ownership/queue lock");
     worker.join().unwrap();
     drop(_subscription);
@@ -317,7 +317,7 @@ fn pair_copyout_errors_and_panics_leave_no_fds_or_endpoint_quota() {
         factory.local_pair_with_output(1, 1, 0, |_| Err(Errno(14))),
         Err(Errno(14))
     );
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
         let _ = factory.local_pair_with_output(1, 1, 0, |_| panic!("copyout panic"));
     }));
     assert!(result.is_err());
@@ -552,7 +552,7 @@ fn accept_preflight_capacity_and_output_failure_preserve_reservations_and_queue_
         Err(Errno(22))
     );
     assert_eq!(server.accept_address_size(), Ok(2));
-    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let failed = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
         let _ = factory.accept_local_output(
             &server,
             0,

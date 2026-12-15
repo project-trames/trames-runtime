@@ -135,7 +135,7 @@ impl<C: Cpu> Lifecycle<C> {
             registry.metrics.worker_calls = registry.metrics.calls;
             job.stats
                 .native
-                .merge(std::mem::take(&mut registry.metrics));
+                .merge(core::mem::take(&mut registry.metrics));
         }
     }
 }
@@ -185,7 +185,7 @@ fn invoke<C: Cpu>(
                     work.pid,
                     &epoch.io_target,
                     stats,
-                    epoch.progress.load(std::sync::atomic::Ordering::Relaxed),
+                    epoch.progress.load(core::sync::atomic::Ordering::Relaxed),
                 );
             }
             trames_video::PROFILE => {
@@ -234,7 +234,7 @@ fn invoke<C: Cpu>(
 mod tests {
     use super::*;
     use crate::workers::{Control, Event};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use trames_cpu::Cpu;
     use trames_memory::CpuMemory;
     use trames_memory::{MemoryError, PageBacking, Permissions, PAGE_SIZE};

@@ -3,25 +3,25 @@
 //! value; original objective publication and lifecycle effects belong to callers.
 use trames_memory::{Access, CpuMemory};
 use trames_vfs::{capabilities, Credentials, Dumpable, Errno};
-type Result<T> = std::result::Result<T, Errno>;
+type Result<T> = core::result::Result<T, Errno>;
 
 pub use common::{credential_entry, credential_mutation, CredentialResult};
 use trames_vfs::task_credentials as common;
 
 struct MemoryView<'a, M>(&'a mut M);
 impl<M: CpuMemory> common::UserMemory for MemoryView<'_, M> {
-    fn read_u32(&self, address: u64) -> std::result::Result<u32, u32> {
+    fn read_u32(&self, address: u64) -> core::result::Result<u32, u32> {
         self.0
             .read_array::<4>(address)
             .map(u32::from_le_bytes)
             .map_err(|_| 14)
     }
-    fn write_u32(&mut self, address: u64, value: u32) -> std::result::Result<(), u32> {
+    fn write_u32(&mut self, address: u64, value: u32) -> core::result::Result<(), u32> {
         self.0
             .write_array(address, value.to_le_bytes())
             .map_err(|_| 14)
     }
-    fn check(&self, address: u64, length: usize, write: bool) -> std::result::Result<(), u32> {
+    fn check(&self, address: u64, length: usize, write: bool) -> core::result::Result<(), u32> {
         self.0
             .check(
                 address,

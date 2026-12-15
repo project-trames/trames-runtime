@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use std::time::Duration;
+use core::time::Duration;
 
 #[test]
 fn topology_readers_and_other_namespace_packets_progress_independently() {

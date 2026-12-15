@@ -3,7 +3,8 @@
 #[cfg(target_arch = "aarch64")]
 mod signals {
     use crate::{mmu::benchmark::Windows, NativeCodeFixups};
-    use std::{hint::black_box, time::Instant};
+    use core::hint::black_box;
+    use trames_shared::time::Instant;
     macro_rules! sites {
         ($name:literal) => {
             core::arch::global_asm!(concat!(
@@ -74,7 +75,7 @@ mod signals {
         );
         // SAFETY: an aligned function entry in the static table above. Native
         // LDR and local RET only; the registered PROT_NONE CPU VA stays live.
-        let load: unsafe extern "C" fn(*const u64) -> u64 = unsafe { std::mem::transmute(pc - 4) };
+        let load: unsafe extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(pc - 4) };
         let value = 42u64;
         assert_eq!(unsafe { load(&value) }, value);
         assert_eq!(unsafe { load(address as *const u64) }, address as u64);

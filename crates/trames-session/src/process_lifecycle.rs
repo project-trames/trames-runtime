@@ -148,7 +148,7 @@ impl<C: Cpu> Lifecycle<C> {
     }
     pub(crate) fn bind_memory(
         &self,
-        target: std::sync::Weak<dyn trames_shared::IoWake>,
+        target: alloc::sync::Weak<dyn trames_shared::IoWake>,
         control: &Arc<crate::workers::Control>,
     ) {
         let signal = trames_shared::IoSignal::new(0, target.clone());
@@ -243,7 +243,7 @@ impl<C: Cpu> Lifecycle<C> {
         error.or_else(|| kernel.backend_error.take().map(RuntimeError::Backend))
     }
     fn collect_report(&self, kernel: &mut Kernel<C>) -> Option<RuntimeError> {
-        let report = std::mem::take(&mut *self.report.lock().unwrap());
+        let report = core::mem::take(&mut *self.report.lock().unwrap());
         kernel.account_worker_stats(report.workers);
         for group in report.exit_groups {
             kernel.queue_exit_group(group);
@@ -363,7 +363,7 @@ impl<C: Cpu> Lifecycle<C> {
         // Keep the original checkpoint available for drain even if a host
         // implementation panics; the CPU pool must still acknowledge stop.
         let mut pending_image = None;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             self.execute(
                 epoch,
                 &mut checkpoint,
@@ -463,7 +463,7 @@ impl<C: Cpu> Lifecycle<C> {
             }
         }
         let began = Instant::now();
-        let mut committed = std::collections::BTreeSet::new();
+        let mut committed = alloc::collections::BTreeSet::new();
         let metadata = checkpoint.proc_reads
             || checkpoint.layouts
             || !checkpoint.mm_only
@@ -549,7 +549,7 @@ impl<C: Cpu> Lifecycle<C> {
             p.linux.vfs.sync_task_namespaces();
             p.linux.vfs.set_process_context(job.work.pid);
             p.linux.vfs.set_lock_owner(p.tgid);
-            p.cpu = std::mem::take(&mut job.work.cpu);
+            p.cpu = core::mem::take(&mut job.work.cpu);
             p.state = State::Ready;
             let control = p.signals.io.lifecycle().enter(&p.signals.io, job.work.pid);
             // The accepted BPF result already allowed this exact entry. Never
@@ -594,7 +594,7 @@ impl<C: Cpu> Lifecycle<C> {
                 .proc_view
                 .waiting(!matches!(p.state, State::Ready));
             p.memory.memory_report();
-            job.work.cpu = std::mem::take(&mut p.cpu);
+            job.work.cpu = core::mem::take(&mut p.cpu);
             control.finish(job.stop_hold());
             if let Some(cgroup) = p.signals.io.cgroup() {
                 cgroup.acknowledge();
@@ -812,8 +812,8 @@ mod tests {
             let path = std::env::temp_dir().join(format!(
                 "trames-image-wait-{}-{}-{cancel}",
                 std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
+                trames_shared::time::SystemTime::now()
+                    .duration_since(trames_shared::time::UNIX_EPOCH)
                     .unwrap()
                     .as_nanos()
             ));

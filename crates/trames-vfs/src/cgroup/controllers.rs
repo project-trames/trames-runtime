@@ -43,25 +43,25 @@ pub(super) struct ControllerChange {
 
 pub(super) struct CpuBandwidth(Mutex<Bandwidth>);
 struct Bandwidth {
-    quota: std::time::Duration,
-    period: std::time::Duration,
-    expires: Option<std::time::Instant>,
-    used: std::time::Duration,
+    quota: core::time::Duration,
+    period: core::time::Duration,
+    expires: Option<trames_shared::time::Instant>,
+    used: core::time::Duration,
 }
 impl CpuBandwidth {
     fn new(quota: u64, period: u64) -> Arc<Self> {
         Arc::new(Self(Mutex::new(Bandwidth {
-            quota: std::time::Duration::from_micros(quota),
-            period: std::time::Duration::from_micros(period),
+            quota: core::time::Duration::from_micros(quota),
+            period: core::time::Duration::from_micros(period),
             expires: None,
-            used: std::time::Duration::ZERO,
+            used: core::time::Duration::ZERO,
         })))
     }
     pub(super) fn charge(
         &self,
-        now: std::time::Instant,
-        elapsed: std::time::Duration,
-    ) -> Option<std::time::Instant> {
+        now: trames_shared::time::Instant,
+        elapsed: core::time::Duration,
+    ) -> Option<trames_shared::time::Instant> {
         let mut policy = self.0.lock().unwrap();
         let start = now.checked_sub(elapsed).unwrap_or(now);
         if policy.expires.is_none_or(|deadline| deadline <= now) {
@@ -101,7 +101,7 @@ impl CpuShare {
     pub fn start(&self, floor: u64) {
         self.service.fetch_max(floor, Ordering::Relaxed);
     }
-    pub fn account(&self, elapsed: std::time::Duration) {
+    pub fn account(&self, elapsed: core::time::Duration) {
         let service = elapsed.as_nanos() / u128::from(self.weight.load(Ordering::Relaxed));
         self.service
             .fetch_add(service.min(u64::MAX as u128) as u64, Ordering::Relaxed);
@@ -471,7 +471,7 @@ impl Cgroups {
                 let memory =
                     enable.then(|| trames_memory::MemoryCgroup::new(self.memory_at(parent)));
                 let group = self.groups.get_mut(&id).unwrap();
-                if let Some(previous) = std::mem::replace(&mut group.memory, memory) {
+                if let Some(previous) = core::mem::replace(&mut group.memory, memory) {
                     group.retired.memory(&previous);
                 }
                 MEMORY_FILES
@@ -480,7 +480,7 @@ impl Cgroups {
                 let parent = self.groups[&id].parent.expect("controllers below root");
                 let next = enable.then(|| io::Group::new(Some(&self.io_at(parent))));
                 let group = self.groups.get_mut(&id).unwrap();
-                if let Some(previous) = std::mem::replace(&mut group.io, next) {
+                if let Some(previous) = core::mem::replace(&mut group.io, next) {
                     group.retired.io(&previous);
                     previous.retire_state();
                 }
@@ -510,7 +510,8 @@ impl Cgroups {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use core::time::Duration;
+    use trames_shared::time::Instant;
 
     #[test]
     fn cpu_quota_is_shared_until_the_period_expires() {

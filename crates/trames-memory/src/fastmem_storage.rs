@@ -3,8 +3,9 @@
 //! byte counter is touched by generated loads/stores. Host borrows use the
 //! existing HardwareStorage gate; mapping changes use the View journal.
 use crate::{HardwareStorage, MemoryError, SharedMapping};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use alloc::{sync::Arc, sync::Weak};
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 struct Allocation {
     pointer: usize,
     len: usize,
@@ -56,7 +57,7 @@ impl Slab {
     fn new() -> Result<Arc<Self>, MemoryError> {
         let p = unsafe {
             libc::mmap(
-                std::ptr::null_mut(),
+                core::ptr::null_mut(),
                 SLAB,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED | libc::MAP_ANONYMOUS,
@@ -103,7 +104,7 @@ impl Drop for Slot {
         // without splitting the slab VMA; reused slots must start demand-zero.
         if unsafe { libc::madvise(pointer, self.len, libc::MADV_REMOVE) } != 0 {
             unsafe {
-                std::ptr::write_bytes(pointer.cast::<u8>(), 0, self.len);
+                core::ptr::write_bytes(pointer.cast::<u8>(), 0, self.len);
             }
         }
         let index = self.offset / self.len;
@@ -131,7 +132,7 @@ impl FastmemAllocation {
         if let Some(bytes) = bytes {
             assert_eq!(bytes.len(), crate::PAGE_SIZE as usize);
             unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapping.pointer(), bytes.len());
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), mapping.pointer(), bytes.len());
             }
         }
         Arc::new(FastmemStorage {
@@ -181,7 +182,7 @@ impl FastmemStorage {
             let len = crate::host_mapping_granule();
             let target = unsafe {
                 libc::mmap(
-                    std::ptr::null_mut(),
+                    core::ptr::null_mut(),
                     len,
                     libc::PROT_NONE,
                     libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
@@ -337,7 +338,7 @@ unsafe impl HardwareStorage for FastmemStorage {
             .checked_sub(1)
             .expect("balanced hardware borrow");
         let waiters = if gate.borrows == 0 {
-            std::mem::take(&mut gate.waiters)
+            core::mem::take(&mut gate.waiters)
         } else {
             Vec::new()
         };
@@ -648,7 +649,7 @@ mod tests {
             let wait = owner.fastmem_storage().unwrap().wait_for_access();
             end.join().unwrap();
             if let Some(wait) = wait {
-                let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let calls = Arc::new(core::sync::atomic::AtomicUsize::new(0));
                 let called = calls.clone();
                 wait.subscribe(move || {
                     called.fetch_add(1, Ordering::Relaxed);
@@ -751,9 +752,9 @@ mod tests {
         // must wait, while a borrower still sees an independently owned Alias.
         let mut gate = storage.fastmem_storage().unwrap().gate.lock().unwrap();
         let worker = std::thread::spawn(move || drop(mapping));
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let until = trames_shared::time::Instant::now() + core::time::Duration::from_secs(2);
         while weak.strong_count() != 0 {
-            assert!(std::time::Instant::now() < until);
+            assert!(trames_shared::time::Instant::now() < until);
             std::thread::yield_now();
         }
         assert!(weak.upgrade().is_none());

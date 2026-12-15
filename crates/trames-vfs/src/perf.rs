@@ -2,7 +2,7 @@
 //! Software perf OFDs over the original task's execution clock. No host PMU,
 //! process image, Files root, guest pointer or numeric target PID is retained.
 use super::*;
-use std::sync::atomic::AtomicU64;
+use core::sync::atomic::AtomicU64;
 mod accounting;
 mod context;
 mod inheritance;
@@ -39,20 +39,20 @@ struct ClockData {
     terminal: parking_lot::Mutex<Option<Stamp>>,
     enabled_time: Option<Arc<crate::proc_time::Time>>,
     groups: parking_lot::Mutex<Registry>,
-    sampling: std::sync::atomic::AtomicBool,
-    active: std::sync::atomic::AtomicBool,
-    metadata: std::sync::atomic::AtomicBool,
+    sampling: core::sync::atomic::AtomicBool,
+    active: core::sync::atomic::AtomicBool,
+    metadata: core::sync::atomic::AtomicBool,
     history: parking_lot::Mutex<BTreeMap<u64, metadata::Seen>>,
-    cpu: std::sync::atomic::AtomicU32,
+    cpu: core::sync::atomic::AtomicU32,
     filters: parking_lot::Mutex<BTreeMap<u32, Clock>>,
-    wall: Option<std::time::Instant>,
+    wall: Option<trames_shared::time::Instant>,
     filter: Option<u32>,
-    wake_domain: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    wake_domain: Option<Arc<core::sync::atomic::AtomicUsize>>,
 }
 #[derive(Default)]
 struct Registry {
     revision: u64,
-    groups: Vec<std::sync::Weak<parking_lot::Mutex<Group>>>,
+    groups: Vec<alloc::sync::Weak<parking_lot::Mutex<Group>>>,
     inherited: Vec<Arc<parking_lot::Mutex<Group>>>,
 }
 impl Clock {
@@ -66,7 +66,7 @@ impl Clock {
             active: Default::default(),
             metadata: Default::default(),
             history: Default::default(),
-            cpu: std::sync::atomic::AtomicU32::new(u32::MAX),
+            cpu: core::sync::atomic::AtomicU32::new(u32::MAX),
             filters: Default::default(),
             wall: None,
             filter: None,
@@ -74,9 +74,9 @@ impl Clock {
         }))
     }
     fn read(&self) -> Stamp {
-        self.read_at(std::time::Instant::now())
+        self.read_at(trames_shared::time::Instant::now())
     }
-    fn read_at(&self, at: std::time::Instant) -> Stamp {
+    fn read_at(&self, at: trames_shared::time::Instant) -> Stamp {
         if let Some(terminal) = *self.0.terminal.lock() {
             return terminal;
         }
@@ -122,7 +122,7 @@ impl Clock {
                 .lock()
                 .groups
                 .iter()
-                .filter_map(std::sync::Weak::upgrade)
+                .filter_map(alloc::sync::Weak::upgrade)
                 .collect();
             let mut changes = Vec::new();
             for group in groups {
@@ -142,7 +142,7 @@ impl Clock {
             }
         }
     }
-    pub(super) fn sample(&self, context: impl FnOnce(std::time::Instant) -> Sample) {
+    pub(super) fn sample(&self, context: impl FnOnce(trames_shared::time::Instant) -> Sample) {
         if !self.0.sampling.load(Ordering::Relaxed) || self.0.terminal.lock().is_some() {
             return;
         }
@@ -153,12 +153,12 @@ impl Clock {
                 registry
                     .groups
                     .iter()
-                    .filter_map(std::sync::Weak::upgrade)
+                    .filter_map(alloc::sync::Weak::upgrade)
                     .collect(),
                 registry.revision,
             )
         };
-        let now = std::time::Instant::now();
+        let now = trames_shared::time::Instant::now();
         let context = context(now);
         let source = self.read_at(now);
         let mut changes = Vec::new();
@@ -272,7 +272,7 @@ struct Counter {
     namespace: PidNamespace,
     changed: Arc<Readiness>,
     closed_at: Arc<parking_lot::Mutex<Option<Stamp>>>,
-    connected: Arc<std::sync::atomic::AtomicBool>,
+    connected: Arc<core::sync::atomic::AtomicBool>,
     family: Option<Arc<inheritance::Family>>,
     branch: Option<Arc<inheritance::Branch>>,
     settings: Arc<Settings>,
@@ -414,7 +414,7 @@ pub struct Event {
     changed: Arc<Readiness>,
     output: Arc<output::Output>,
     closed_at: Arc<parking_lot::Mutex<Option<Stamp>>>,
-    connected: Arc<std::sync::atomic::AtomicBool>,
+    connected: Arc<core::sync::atomic::AtomicBool>,
     family: Option<Arc<inheritance::Family>>,
 }
 impl Event {
@@ -453,7 +453,7 @@ impl Event {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let changed: Arc<Readiness> = Arc::default();
         let closed_at = Arc::new(parking_lot::Mutex::new(None));
-        let connected = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let connected = Arc::new(core::sync::atomic::AtomicBool::new(true));
         let family = attr.inherit.then(|| Arc::new(inheritance::Family::new(id)));
         let destination = output::Output::new(changed.clone());
         let group = if let Some(leader) = leader {

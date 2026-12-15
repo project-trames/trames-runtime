@@ -2,10 +2,9 @@
 //! Original host launch resources. Existing execution/disk workers own progress;
 //! accepted images and cancellation survive execution-cohort replacement.
 use super::*;
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Mutex, Weak,
-};
+use alloc::sync::Weak;
+use core::{sync::atomic::AtomicUsize, sync::atomic::Ordering};
+use std::sync::Mutex;
 use trames_shared::{IoSignal, IoSubscription, IoWake};
 
 pub(super) enum Phase<C: Cpu> {
@@ -137,7 +136,7 @@ impl<C: Cpu> Launches<C> {
         }
         let mut ready = Vec::new();
         let mut waiting = Vec::new();
-        for launch in std::mem::take(&mut state.pending) {
+        for launch in core::mem::take(&mut state.pending) {
             if launch.ready() {
                 ready.push(launch)
             } else {

@@ -31,7 +31,7 @@ pub(crate) struct PreparedPacket<R> {
     send: Option<Vec<u8>>,
     destination: Option<Vec<u8>>,
     identity: [u32; 3],
-    pending: Option<std::sync::Arc<std::sync::Mutex<replay::Receive<R>>>>,
+    pending: Option<alloc::sync::Arc<std::sync::Mutex<replay::Receive<R>>>>,
 }
 pub(crate) fn prepare_transfer<I: MessageIo>(
     number: u32,

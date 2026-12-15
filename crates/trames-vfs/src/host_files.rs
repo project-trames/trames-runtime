@@ -363,7 +363,8 @@ pub(super) fn read_sync(node: NodeRef) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{atomic::AtomicBool, mpsc};
+    use core::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
     fn read(v: &Vfs, path: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
         v.export_writer(path, &mut bytes).unwrap();
@@ -405,8 +406,8 @@ mod tests {
         let path = Temp(std::env::temp_dir().join(format!(
                 "trames-host-edit-fault-{}-{}",
                 std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
+                trames_shared::time::SystemTime::now()
+                    .duration_since(trames_shared::time::UNIX_EPOCH)
                     .unwrap()
                     .as_nanos()
             )));

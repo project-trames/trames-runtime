@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original process limits, callable by any executor. No CPU/VFS owner crosses.
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, RwLock, Weak},
-};
+use alloc::{collections::BTreeMap, sync::Arc, sync::Weak};
+use std::sync::RwLock;
 use trames_memory::CpuMemory;
 mod call;
 use super::{MutableLimits, Pair, Policy, Transfer};
@@ -85,7 +83,7 @@ impl Limits {
     pub(crate) fn cpu_limited(&self) -> bool {
         self.policy.cpu_limited()
     }
-    pub(crate) fn cpu_signal(&self, elapsed: impl FnOnce() -> std::time::Duration) -> Option<u32> {
+    pub(crate) fn cpu_signal(&self, elapsed: impl FnOnce() -> core::time::Duration) -> Option<u32> {
         self.policy.cpu_signal(elapsed)
     }
     pub fn call(
@@ -332,7 +330,7 @@ mod tests {
         limits.set(0, (0, 3));
         assert!(signals.has_cpu_deadline());
         let child = limits.fork(&v);
-        let at = |seconds| move || std::time::Duration::from_secs(seconds);
+        let at = |seconds| move || core::time::Duration::from_secs(seconds);
         assert_eq!(limits.cpu_signal(at(0)), Some(24));
         assert_eq!(limits.cpu_signal(at(0)), None);
         assert_eq!(child.get(0), (0, 3));

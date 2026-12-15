@@ -4,7 +4,7 @@
 use crate::Linux;
 use trames_memory::{Access, CpuMemory};
 use trames_vfs::{Errno, PathQueries, AT_FDCWD};
-type Result<T> = std::result::Result<T, Errno>;
+type Result<T> = core::result::Result<T, Errno>;
 pub(super) fn readlink_capacity(raw: u64) -> Result<usize> {
     let capacity = raw as u32 as i32;
     if capacity <= 0 {

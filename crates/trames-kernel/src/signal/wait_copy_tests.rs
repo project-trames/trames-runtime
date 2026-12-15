@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::frame_copy_tests::Faults;
 use super::*;
-use std::time::Instant;
+use trames_shared::time::Instant;
 
 #[test]
 fn siginfo_page_wait_keeps_the_consumed_record_without_redequeue_or_timeout_pulses() {

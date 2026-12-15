@@ -134,7 +134,7 @@ fn mqueue_path_directory_and_namespace_calls_keep_the_original_cohort() {
                         p.cpu.x(19)
                     );
                 } else {
-                    assert_eq!(p.cpu.x(19), expected, "pid={id} syscall={number} cpus={cpus} slots={slots} pc={:#x} state={:?} total_syscalls={}", p.cpu.pc, std::mem::discriminant(&p.state), k.syscalls);
+                    assert_eq!(p.cpu.x(19), expected, "pid={id} syscall={number} cpus={cpus} slots={slots} pc={:#x} state={:?} total_syscalls={}", p.cpu.pc, core::mem::discriminant(&p.state), k.syscalls);
                 }
             }
         }

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! TCP controls over the original shared socket, without membership/path authority.
 use super::*;
-use std::sync::{Mutex, Weak};
+use alloc::sync::Weak;
+use std::sync::Mutex;
 pub(crate) type SavedOptions = Arc<Mutex<Vec<(u32, u32, Vec<u8>)>>>;
 #[derive(Clone)]
 pub struct DirectControl {
@@ -179,7 +180,7 @@ impl Endpoint {
                 self.set_traffic_class_v6(class & !3)?;
             }
             self.udp_ecn[usize::from(level == 41)]
-                .store(class & 3, std::sync::atomic::Ordering::Relaxed);
+                .store(class & 3, core::sync::atomic::Ordering::Relaxed);
             return Ok(());
         }
         let result = match (level, name) {
@@ -221,7 +222,7 @@ impl Endpoint {
             #[cfg(windows)]
             (1, 10) => {
                 self.oob_inline
-                    .store(value != 0, std::sync::atomic::Ordering::Relaxed);
+                    .store(value != 0, core::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
             (1, 9) => {
@@ -296,7 +297,7 @@ impl Endpoint {
             return Ok(class
                 | i32::from(
                     self.udp_ecn[usize::from(level == 41)]
-                        .load(std::sync::atomic::Ordering::Relaxed),
+                        .load(core::sync::atomic::Ordering::Relaxed),
                 ));
         }
         match (level, name) {
@@ -353,7 +354,7 @@ impl Endpoint {
     // every host, keeping guest option numbers out of the host call.
     fn traffic_class_v6(&self) -> Result<i32> {
         let mut value: libc::c_int = 0;
-        let mut length = std::mem::size_of_val(&value) as libc::socklen_t;
+        let mut length = core::mem::size_of_val(&value) as libc::socklen_t;
         // SAFETY: the retained descriptor and the initialized integer buffer
         // remain live throughout this synchronous host query.
         let result = unsafe {
@@ -380,7 +381,7 @@ impl Endpoint {
                 libc::IPPROTO_IPV6,
                 libc::IPV6_TCLASS,
                 (&value as *const libc::c_int).cast(),
-                std::mem::size_of_val(&value) as libc::socklen_t,
+                core::mem::size_of_val(&value) as libc::socklen_t,
             )
         };
         if result == -1 {
@@ -547,10 +548,8 @@ mod tests {
     }
     #[test]
     fn native_completion_options_and_shutdown_share_original_state() {
-        use std::{
-            io::Read,
-            net::{Ipv4Addr, TcpListener},
-        };
+        use core::net::Ipv4Addr;
+        use std::{io::Read, net::TcpListener};
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let network = Network::new(NetworkMode::Loopback);
         let socket = network.socket(2, 1, 0).unwrap();

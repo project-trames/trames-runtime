@@ -56,7 +56,7 @@ pub struct Attachment {
     ns: Arc<linux_namespace::IpcNamespace>,
     segment: Arc<Segment>,
     pid_ns: PidNamespace,
-    pid: std::sync::atomic::AtomicU32,
+    pid: core::sync::atomic::AtomicU32,
     active: bool,
 }
 impl Attachment {
@@ -106,7 +106,7 @@ impl SegmentAttachment for Attachment {
             active: true,
         })
     }
-    fn page(&self, offset: u64) -> std::result::Result<Arc<dyn PageBacking>, MemoryError> {
+    fn page(&self, offset: u64) -> core::result::Result<Arc<dyn PageBacking>, MemoryError> {
         let index = offset / PAGE_SIZE;
         if index >= self.size().div_ceil(PAGE_SIZE) {
             return Err(MemoryError::InvalidRange);

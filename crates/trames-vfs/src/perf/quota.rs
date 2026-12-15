@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Per execution CPU sampling budget, using the existing actor's boundaries.
 use super::*;
-use std::{
-    cell::RefCell,
-    time::{Duration, Instant},
-};
+use core::{cell::RefCell, time::Duration};
+use trames_shared::time::Instant;
 struct Window {
     at: Instant,
     count: u64,
@@ -21,7 +19,7 @@ impl Default for Quota {
     }
 }
 thread_local! {static CURRENT:RefCell<Option<Arc<Quota>>>=const {RefCell::new(None)};}
-pub(super) struct Guard(Option<Arc<Quota>>, std::marker::PhantomData<*mut ()>);
+pub(super) struct Guard(Option<Arc<Quota>>, core::marker::PhantomData<*mut ()>);
 impl Guard {
     pub(super) fn enter(quota: Arc<Quota>) -> Self {
         Self(

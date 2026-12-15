@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use crate::routing_tests::{assign, bridge, pair};
-use std::net::{IpAddr, SocketAddr};
+use core::net::{IpAddr, SocketAddr};
 fn addr(ip: &str, port: u16) -> SocketAddr {
     SocketAddr::new(ip.parse().unwrap(), port)
 }
@@ -290,10 +290,10 @@ fn neighbors_netlink_override_real_delivery_and_dump() {
 
 #[test]
 fn tun_ipv6_and_notification_reentry_hold_no_fabric_or_topology_lock() {
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     struct Wake {
         network: Network,
-        tun: std::sync::Weak<crate::tun::Connection>,
+        tun: alloc::sync::Weak<crate::tun::Connection>,
         count: AtomicUsize,
     }
     impl trames_shared::IoWake for Wake {
@@ -338,9 +338,9 @@ fn tun_ipv6_and_notification_reentry_hold_no_fabric_or_topology_lock() {
     reply.swap(40, 42);
     reply.swap(41, 43);
     let source =
-        smoltcp::wire::IpAddress::from("fd00:55::2".parse::<std::net::Ipv6Addr>().unwrap());
+        smoltcp::wire::IpAddress::from("fd00:55::2".parse::<core::net::Ipv6Addr>().unwrap());
     let destination =
-        smoltcp::wire::IpAddress::from("fd00:55::1".parse::<std::net::Ipv6Addr>().unwrap());
+        smoltcp::wire::IpAddress::from("fd00:55::1".parse::<core::net::Ipv6Addr>().unwrap());
     smoltcp::wire::UdpPacket::new_unchecked(&mut reply[40..]).fill_checksum(&source, &destination);
     tun.write(&reply).unwrap();
     assert_eq!(client.recv(100, 0).unwrap().data, b"IPv6");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Connection/error state belongs to the original transport, not an owner copy.
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 // The failure cause and its consumable SO_ERROR bit change in one word. These
 // are resource metadata; they do not publish guest bytes or require barriers.
@@ -130,8 +130,8 @@ impl Endpoint {
             // Darwin has no POLLRDHUP. Query the original TCP state only for
             // requested, readable half-close observations, including queued data.
             // A peek alone misses FIN while unread payload remains buffered.
-            let mut info: nix::libc::tcp_connection_info = unsafe { std::mem::zeroed() };
-            let mut length = std::mem::size_of_val(&info) as nix::libc::socklen_t;
+            let mut info: nix::libc::tcp_connection_info = unsafe { core::mem::zeroed() };
+            let mut length = core::mem::size_of_val(&info) as nix::libc::socklen_t;
             // SAFETY: initialized local host struct and its exact writable size.
             let ok = unsafe {
                 nix::libc::getsockopt(

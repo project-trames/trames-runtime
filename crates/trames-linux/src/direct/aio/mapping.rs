@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The AIO file VMA survives fork; its current-mm context identity does not.
 use super::*;
-use std::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use trames_memory::{MappingCleanup, MappingRemap, MemoryError, PageBacking};
 #[cfg(test)]
 #[path = "mapping_tests.rs"]

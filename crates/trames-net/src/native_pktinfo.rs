@@ -2,8 +2,8 @@
 //! Translate copied native ancillary metadata; no guest cmsg or pointer crosses
 //! the host ABI. Aligned fixed-size storage and explicit family/length checks.
 use super::*;
+use core::mem;
 use nix::libc;
-use std::mem;
 pub(super) fn enable(endpoint: &Endpoint, v6: bool, enabled: bool) -> Result<()> {
     let fd = endpoint.as_fd().as_raw_fd();
     let value = i32::from(enabled);
@@ -74,7 +74,7 @@ pub(super) fn receive(
                 >= unsafe { libc::CMSG_LEN(mem::size_of::<libc::in_pktinfo>() as _) } as usize
         {
             let info = unsafe {
-                std::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<libc::in_pktinfo>())
+                core::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<libc::in_pktinfo>())
             };
             destination = Some(Ipv4Addr::from(info.ipi_addr.s_addr.to_ne_bytes()).into());
         }
@@ -84,7 +84,7 @@ pub(super) fn receive(
                 >= unsafe { libc::CMSG_LEN(mem::size_of::<libc::in6_pktinfo>() as _) } as usize
         {
             let info = unsafe {
-                std::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<libc::in6_pktinfo>())
+                core::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<libc::in6_pktinfo>())
             };
             destination = Some(Ipv6Addr::from(info.ipi6_addr.s6_addr).into());
         }
@@ -127,14 +127,14 @@ pub(super) fn send(
                 (*h).cmsg_type = libc::IP_PKTINFO;
                 let mut info: libc::in_pktinfo = mem::zeroed();
                 info.ipi_spec_dst.s_addr = u32::from_ne_bytes(ip.octets());
-                std::ptr::write_unaligned(libc::CMSG_DATA(h).cast::<libc::in_pktinfo>(), info);
+                core::ptr::write_unaligned(libc::CMSG_DATA(h).cast::<libc::in_pktinfo>(), info);
             }
             IpAddr::V6(ip) => {
                 (*h).cmsg_level = libc::IPPROTO_IPV6;
                 (*h).cmsg_type = libc::IPV6_PKTINFO;
                 let mut info: libc::in6_pktinfo = mem::zeroed();
                 info.ipi6_addr.s6_addr = ip.octets();
-                std::ptr::write_unaligned(libc::CMSG_DATA(h).cast::<libc::in6_pktinfo>(), info);
+                core::ptr::write_unaligned(libc::CMSG_DATA(h).cast::<libc::in6_pktinfo>(), info);
             }
         }
     }

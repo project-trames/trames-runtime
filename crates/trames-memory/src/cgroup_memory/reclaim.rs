@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Cold mm reclamation runs at the existing original-address-space checkpoint.
 use crate::*;
-use std::sync::{
-    atomic::{
-        AtomicBool,
-        Ordering::{Acquire, Release},
-    },
-    Arc, Mutex, Weak,
+use alloc::{sync::Arc, sync::Weak};
+use core::{
+    sync::atomic::AtomicBool, sync::atomic::Ordering::Acquire, sync::atomic::Ordering::Release,
 };
+use std::sync::Mutex;
 
 #[derive(Default)]
 pub(crate) struct Requests(Mutex<State>);

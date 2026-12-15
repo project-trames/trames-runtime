@@ -2,7 +2,7 @@
 //! Named exact-key sets and data maps. The containing rules transaction owns
 //! each version, so a packet sees one set for the entire chain traversal.
 use super::*;
-use std::sync::Arc;
+use alloc::sync::Arc;
 
 pub(super) type Sets = BTreeMap<String, Arc<Set>>;
 pub(super) type BatchIds = BTreeMap<(u64, u32), (String, u64)>;

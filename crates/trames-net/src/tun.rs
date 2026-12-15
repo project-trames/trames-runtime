@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Namespace-owned, single-queue TUN. No host device, worker, or polling thread.
 use crate::*;
+use alloc::collections::VecDeque;
 use parking_lot::Mutex;
-use std::collections::VecDeque;
 pub const FEATURES: u32 = 1 | 2 | 0x1000; // IFF_TUN | IFF_TAP | IFF_NO_PI
 #[derive(Clone, Default)]
 pub(crate) struct Binding {
-    pub port: std::sync::Weak<Port>,
+    pub port: alloc::sync::Weak<Port>,
     pub persistent: bool,
     pub packet_info: bool,
 }
@@ -18,7 +18,7 @@ pub struct Connection {
 pub(crate) struct Port {
     pub index: u32,
     pub(crate) flags: u16,
-    location: parking_lot::RwLock<(u64, std::sync::Weak<netlink::Namespace>)>,
+    location: parking_lot::RwLock<(u64, alloc::sync::Weak<netlink::Namespace>)>,
     queue: Mutex<Queue>,
     readiness: Arc<trames_shared::Readiness>,
 }
