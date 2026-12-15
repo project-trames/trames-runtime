@@ -9,7 +9,7 @@
 ## 描述符与等待
 
 - [资源策略](../../guest/aarch64/process/resources.rs)默认软限制为 1,024，硬限制为 65,536。旧运行器没有扩展区时仍使用 64。降低软限制后已有高编号句柄继续有效。新分配受限，F_DUPFD 和 F_DUPFD_CLOEXEC 区分非法最小值与表满，dup3 先检查同号和标志。
-- [pselect6 与 ppoll](../../guest/aarch64/files/poll.rs)中，pselect6 按分配过的表容量截断 nfds，读取完整 LP64 字并忽略末字越界位。读、写、异常三组分别计数，等待恢复后重新检查输出页。ppoll 按数组长度检查软限制，保留重复项、负值忽略及 POLLNVAL。冷文件映射验证跨页输入和回写。
+- [pselect6 与 ppoll](../../guest/common/poll.rs)中，pselect6 按分配过的表容量截断 nfds，读取完整 LP64 字并忽略末字越界位。读、写、异常三组分别计数，等待恢复后重新检查输出页。ppoll 按数组长度检查软限制，保留重复项、负值忽略及 POLLNVAL。冷文件映射验证跨页输入和回写。
 - [epoll](../../guest/aarch64/files/event.rs)按描述符号与打开对象联合索引。弱引用保持对象地址的唯一性，关闭后复用同一个号码不会替换尚有别名的旧监听。扫描和扩容时回收失效项，等待时按通知对象去重。交付仍需扫描监听表，未引入独立就绪队列。
 - [文件表](../../crates/trames-kernel-files/src/lib.rs)增加逐项复制，保留共享打开对象、独立关闭标志及未发布预留的原有规则。Guest 复制前预估元数据开销，close_range 和 exec 逐项释放，避免为回收分配整张表大小的数组。pidfd 和 SCM_RIGHTS 安装也检查剩余空间。
 
