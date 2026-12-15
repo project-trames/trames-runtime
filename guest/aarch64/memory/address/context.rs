@@ -122,6 +122,13 @@ fn switch(ttbr: u64) {
 pub(super) fn select(id: usize) {
     let tag = &RESIDENT[id % TAGS];
     if tag.load(Relaxed) != id {
+        // A direct handoff between owners of the same ASID must stop
+        // walks against the old root *before* TLBI. Otherwise speculation
+        // between TLBI and the TTBR write can repopulate the old tag,
+        // including a read-only translation for EL1 rseq copyout.
+        if owner_id() % TAGS == id % TAGS {
+            detach();
+        }
         recycle(id);
         tag.store(id, Relaxed);
     }

@@ -328,6 +328,39 @@ static int spaces(int guest){
     }
     return 0;
 }
+// Optional Guest-only physical exhaustion test. Avoid a PID array and
+// wait for EOF after the parent's last writer closes. Each child drops
+// its own writer before sleeping, even if the parent has already failed.
+static int exhaust(void){
+    check(pid()==1);
+    int previous=0;
+    for(int wave=0;wave<2;wave++){
+        int gate[2],count=0;
+        check(!call(59,gate,0,0));
+        for(;;){
+            long p=fork();
+            if(p<0){
+                check(p==-12 && count>270);
+                break;
+            }
+            if(!p){
+                char c;
+                closefd(gate[1]);
+                die(call(63,gate[0],&c,1)!=0);
+            }
+            count++;
+        }
+        closefd(gate[0]);
+        closefd(gate[1]);
+        for(int i=0;i<count;i++){
+            int status=-1;
+            check(waitfor(-1,&status,0)>0 && !status);
+        }
+        check(waitfor(-1,0,1)==-10 && (!wave || previous==count));
+        previous=count;
+    }
+    return 0;
+}
 static int zombies(void){
     long ids[160];
     for(int i=0;i<160;i++){
@@ -347,6 +380,7 @@ int main(int argc,char **argv) {
     parent=pid();
     switch(argv[1][0]) {
     case 'a':return spaces(argv[1][4]=='-');
+    case 'x':return exhaust();
     case 'z':return zombies();
     case 'g':return terminate_many();
     case 'n':return nproc();
