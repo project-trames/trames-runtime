@@ -6,6 +6,7 @@ use trames_kernel::files::{keyrings, Errno};
 
 impl keyrings::Domain for Initial {
     type Lock<T> = core::cell::RefCell<T>;
+    type Watch = crate::files::KeySink;
     fn key_namespace_id(&self) -> u64 {
         1
     }
@@ -31,7 +32,12 @@ impl keyrings::Input for Import {
         Ok(bytes)
     }
 }
-pub(crate) fn invoke(registry: &Registry, number: u32, args: [u64; 6]) -> Result<Answer, u32> {
+pub(crate) fn invoke(
+    registry: &Registry,
+    number: u32,
+    args: [u64; 6],
+    lookup: impl FnOnce(u32) -> Option<crate::files::KeySink>,
+) -> Result<Answer, u32> {
     // Reserve space for the imported payload and transient graph traversal.
     if crate::arena::metadata_room() < 128 * 1024
         && !(number == 219 && matches!(args[0] as u32, 3 | 7 | 9 | 21))
@@ -41,9 +47,17 @@ pub(crate) fn invoke(registry: &Registry, number: u32, args: [u64; 6]) -> Result
             return Err(12);
         }
     }
+    let watching = number == 219 && args[0] as u32 == 32;
+    let limit = if watching { super::nofile() } else { 0 };
     schedule::with_state(|task| {
         let selection = task.keys.get_or_insert_with(Default::default);
         let ids = task.ids.get_or_insert_with(Default::default);
+        if watching {
+            return selection
+                .watch(registry, ids, args, limit, lookup)
+                .map(Answer::number)
+                .map_err(|e| e.0);
+        }
         selection
             .syscall(registry, ids, number, args, &Import)
             .map_err(|e| e.0)

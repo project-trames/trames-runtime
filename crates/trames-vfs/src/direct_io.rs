@@ -136,6 +136,7 @@ const _: () = assert!(trames_memory::PAGE_SIZE as usize == trames_kernel_files::
 // Every legacy, splice and native-relay path also uses this guard. Notifications
 // happen after unlock, so a wake callback can safely retry the same pipe.
 pub(super) struct PipeResource {
+    pub(super) notification: bool,
     data: Mutex<PipeData>,
     pub(super) readiness: Arc<Readiness>,
 }
@@ -154,9 +155,24 @@ impl PipeResource {
     }
     pub(super) fn with_data(data: PipeData) -> Self {
         Self {
+            notification: data.notification(),
             data: Mutex::new(data),
             readiness: Arc::default(),
         }
+    }
+    pub(super) fn key_event<T>(&self, call: impl FnOnce(&mut PipeData) -> T) -> Option<T> {
+        let mut data = self.data.lock().unwrap();
+        if !data.notification() {
+            return None;
+        }
+        let before = data.io_epoch[0];
+        let result = call(&mut data);
+        let changed = before != data.io_epoch[0];
+        drop(data);
+        if changed {
+            crate::keyrings::wake_after_graph(&self.readiness);
+        }
+        Some(result)
     }
     pub fn lock<'a>(&'a self) -> LockResult<PipeGuard<'a>> {
         let wrap = |guard: MutexGuard<'a, PipeData>| {
@@ -1302,7 +1318,7 @@ impl DirectFd {
         match &self.resource {
             ByteResource::Unix { data, side } => data.readable_bytes(*side),
             ByteResource::UnixDatagram(data) => data.readable_bytes(0),
-            ByteResource::Pipe { data, .. } => data.lock().unwrap().buffered(),
+            ByteResource::Pipe { data, .. } => data.lock().unwrap().available(),
             ByteResource::Pty { data, master } => data.readable_bytes(*master),
             ByteResource::Inotify(queue) => queue.available(),
             _ => unreachable!("readable byte resource"),

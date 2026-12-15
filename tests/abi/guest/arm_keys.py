@@ -9,14 +9,18 @@ import tempfile
 from arm_debian import LD, LIB, bundle, run, userspace
 
 CASES = dict(a='session', b='errors', l='logon', u='user', g='graph', p='permissions',
-             v='revoke', n='invalidate', f='fork', e='exec', q='release', m='move', z='large-ring', w='save',
+             v='revoke', n='invalidate', f='fork', e='exec', q='release', m='move', z='large-ring', I='watch-quota', w='save',
              i='cold-input', o='cold-output', d='denied-cold')
+WATCH = 'ABCDEFGH'
+CASES.update(zip(WATCH, ('watch-abi', 'watch-read', 'watch-ring', 'watch-filter',
+                         'watch-loss', 'watch-wake', 'watch-full', 'watch-alias')))
 NATIVE = 'ablugpvnfm'
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native', action='store_true', help='Linux arm64 with private session keys')
+    parser.add_argument('--native-watch', action='store_true', help='Linux with CONFIG_KEY_NOTIFICATIONS')
     parser.add_argument('runner', type=Path)
     parser.add_argument('root', type=Path)
     parser.add_argument('probe', type=Path)
@@ -24,7 +28,7 @@ def main():
     args = parser.parse_args()
     if args.native:
         lib = args.root.resolve() / LIB
-        for k in NATIVE:
+        for k in NATIVE + (WATCH if args.native_watch else ''):
             with tempfile.TemporaryDirectory(dir='/dev/shm') as tmp:
                 command = [lib / LD, '--inhibit-cache', '--library-path', lib, args.probe.resolve(), k]
                 p = subprocess.run(command, cwd=tmp, capture_output=True, timeout=8)
@@ -36,7 +40,7 @@ def main():
     archive = userspace(args.root, (), (LD, 'libc.so.6'), {'usr/bin/probe': args.probe.read_bytes()})
     for image in args.images:
         print(image, flush=True)
-        for scenario in (*NATIVE, 'e', 'q', 'z', 'wiod'):
+        for scenario in (*NATIVE, *WATCH, 'I', 'e', 'q', 'z', 'wiod'):
             with tempfile.TemporaryDirectory() as tmp:
                 folder = Path(tmp)
                 for k in scenario:

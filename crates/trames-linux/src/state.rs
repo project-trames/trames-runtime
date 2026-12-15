@@ -1800,7 +1800,9 @@ impl Linux {
             return SyscallReturn::Exit(a[0] as u8);
         }
         let old_ids = matches!(number, 143..=147 | 149 | 151 | 152).then(|| self.vfs.fs_identity());
-        let result = if self.task_copies.contains_key(&task)
+        let result = if number == 219 && a[0] as u32 == 32 {
+            self.vfs.watch_key(&self.session_keys, a)
+        } else if self.task_copies.contains_key(&task)
             || memory.async_faults_possible()
                 && (matches!(number, 217..=219) || number == 167 && matches!(a[0], 15 | 16))
         {

@@ -50,5 +50,8 @@ pub(crate) fn prepare(
     if let Some((at, bytes)) = reply.output {
         output.push(at, bytes);
     }
+    if let Some((at, len)) = reply.zero {
+        output.push_zero(at, len);
+    }
     Ok((reply.value, reply.lease))
 }

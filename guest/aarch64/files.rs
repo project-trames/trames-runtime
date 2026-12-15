@@ -69,6 +69,7 @@ mod mount_fd;
 mod namespace;
 pub mod pidfd;
 mod pipe;
+pub(crate) use pipe::KeySink;
 mod poll;
 pub(crate) mod pty;
 mod quota;
@@ -1388,6 +1389,7 @@ pub(crate) fn ioctl_buffer(fd: u32, cmd: u32) -> Option<(usize, bool)> {
         Object::Watch(w) => w.ioctl_buffer(cmd),
         Object::Socket(_) if matches!(cmd, 0x5411 | 0x541b) => Some((4, true)),
         _ if cmd == 0x541b && open.pipe_end().is_some() => Some((4, true)),
+        _ if cmd == 0x5761 && open.pipe_end()?.notification() => Some((8, false)),
         _ if open.pty().is_some() => open.pty()?.ioctl_buffer(cmd),
         _ if files.is_tty(open) => files.tty.as_ref()?.ioctl_buffer(cmd),
         _ => None,

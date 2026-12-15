@@ -17,7 +17,13 @@ impl ReadLease {
         Ok((Self { pipe }, bytes))
     }
     pub(super) fn take(pipe: Arc<PipeResource>, count: usize) -> Result<(Self, Vec<u8>)> {
-        let bytes = pipe.lock().unwrap().reserve_read(count)?;
+        let bytes = {
+            let mut data = pipe.lock().unwrap();
+            if data.notification() {
+                return Err(Errno(22));
+            }
+            data.reserve_read(count)?
+        };
         Ok((Self { pipe }, bytes))
     }
     pub(super) fn commit(&self, count: usize) {
@@ -426,6 +432,13 @@ impl StreamTransfer {
         }
         let source_pipe = source.pipe.as_ref().map(|p| p.data.clone());
         let dest_pipe = dest.pipe.as_ref().map(|p| p.data.clone());
+        if source_pipe
+            .iter()
+            .chain(dest_pipe.iter())
+            .any(|pipe| pipe.notification)
+        {
+            return Err(Errno(22));
+        }
         let from_seekable = transfer_io::Io::regular(&self.input);
         let to_seekable = transfer_io::Io::regular(&self.output);
         if !self.validated

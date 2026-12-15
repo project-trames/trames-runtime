@@ -5,17 +5,59 @@ pub use keyrings::{KeyOperation, KeyResult};
 use std::sync::{Arc, Mutex, MutexGuard};
 use trames_kernel_files::keyrings::{self, Cell, Domain};
 
+// One mutation may unlink the last key while holding several graph
+// guards. Publish bytes immediately, but allow reentrant readiness callbacks
+// only after the outermost guard on this worker has been released.
+thread_local! {
+    static DEPTH: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    static PENDING: std::cell::RefCell<Vec<Arc<crate::Readiness>>> = const {std::cell::RefCell::new(Vec::new())};
+}
+pub(super) fn wake_after_graph(ready: &Arc<crate::Readiness>) {
+    if DEPTH.get() == 0 {
+        ready.notify_locked();
+    } else {
+        PENDING.with_borrow_mut(|pending| pending.push(ready.clone()));
+    }
+}
+struct Flush;
+impl Drop for Flush {
+    fn drop(&mut self) {
+        let left = DEPTH.get() - 1;
+        DEPTH.set(left);
+        if left == 0 {
+            let pending = PENDING.take();
+            for ready in pending {
+                ready.notify_locked();
+            }
+        }
+    }
+}
+// Field order releases the mutex before Flush can run a callback.
+pub struct Guard<'a, T>(MutexGuard<'a, T>, Flush);
+impl<T> std::ops::Deref for Guard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+impl<T> std::ops::DerefMut for Guard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
 pub struct Hosted<T>(Mutex<T>);
 impl<T> Cell<T> for Hosted<T> {
     type Guard<'a>
-        = MutexGuard<'a, T>
+        = Guard<'a, T>
     where
         T: 'a;
     fn new(value: T) -> Self {
         Self(Mutex::new(value))
     }
     fn guard(&self) -> Self::Guard<'_> {
-        self.0.lock().unwrap()
+        let guard = self.0.lock().unwrap();
+        DEPTH.set(DEPTH.get() + 1);
+        Guard(guard, Flush)
     }
 }
 impl<T: Default> Default for Hosted<T> {
@@ -25,6 +67,7 @@ impl<T: Default> Default for Hosted<T> {
 }
 impl Domain for UserNamespace {
     type Lock<T> = Hosted<T>;
+    type Watch = crate::pipe::KeySink;
     fn key_namespace_id(&self) -> u64 {
         self.id()
     }

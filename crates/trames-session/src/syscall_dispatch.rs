@@ -1097,6 +1097,7 @@ fn execute_user<C: Cpu>(
                     break 'entry None;
                 }
                 if memory.async_faults_possible()
+                    && !(number == 219 && crate::profile::argument(&work.cpu, 0) as u32 == 32)
                     && (matches!(number, 217..=219)
                         || number == 167
                             && matches!(

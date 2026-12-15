@@ -10,6 +10,7 @@
 static const char name[]="trames-private-probe";
 static const char data[128]="abcdefghi";
 static unsigned char out[128];
+#include "arm_watch.h"
 static int service(void) {
     long ring=session(),uid=key(0,-4,0,0,0);
     check(ring>0 && uid>0 && ring!=key(0,-5,0,0,0));
@@ -79,6 +80,7 @@ int main(int argc,char **argv){
     }
     long id=add("user",name,data,9,r);
     check(id>0);
+    if(k>='A' && k<='I')return watches(k,r,id);
     switch(k){
     case 'm':{
         long a=add("keyring","src",0,0,r), b=add("keyring","dst",0,0,r);

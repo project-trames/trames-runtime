@@ -62,12 +62,13 @@ struct Write {
 enum Bytes {
     Inline { bytes: [u8; 64], len: usize },
     Owned(Vec<u8>),
+    Zero(usize),
 }
 impl Bytes {
-    fn as_slice(&self) -> &[u8] {
+    fn len(&self) -> usize {
         match self {
-            Self::Inline { bytes, len } => &bytes[..*len],
-            Self::Owned(bytes) => bytes,
+            Self::Inline { len, .. } | Self::Zero(len) => *len,
+            Self::Owned(bytes) => bytes.len(),
         }
     }
 }
@@ -83,6 +84,15 @@ impl CopiedOutput {
         self.append(Write {
             address,
             bytes: Bytes::Owned(bytes),
+            copied: 0,
+            scalar: false,
+        });
+    }
+    /// Record zero-fill without allocating a user-sized intermediate buffer.
+    pub fn push_zero(&mut self, address: u64, len: usize) {
+        self.append(Write {
+            address,
+            bytes: Bytes::Zero(len),
             copied: 0,
             scalar: false,
         });
@@ -118,7 +128,7 @@ impl CopiedOutput {
     }
     pub fn progress(&mut self, memory: &mut impl CpuMemory) -> Result<(), MemoryError> {
         while let Some(write) = &mut self.first {
-            let bytes = write.bytes.as_slice();
+            let bytes = &write.bytes;
             while write.copied < bytes.len() {
                 let at = write
                     .address
@@ -129,7 +139,13 @@ impl CopiedOutput {
                 } else {
                     (bytes.len() - write.copied).min((PAGE_SIZE - at % PAGE_SIZE) as usize)
                 };
-                memory.write(at, &bytes[write.copied..write.copied + count])?;
+                let range = write.copied..write.copied + count;
+                let data = match bytes {
+                    Bytes::Inline { bytes, .. } => &bytes[range],
+                    Bytes::Owned(bytes) => &bytes[range],
+                    Bytes::Zero(_) => &[0; PAGE_SIZE as usize][..count],
+                };
+                memory.write(at, data)?;
                 write.copied += count;
             }
             self.first = self.rest.pop_front();

@@ -278,6 +278,9 @@ impl TaskNamespaces {
         let dumpable = view.dumpable.clone();
         call(&mut view.credentials, &dumpable)
     }
+    pub fn watch_key(&self, keys: &SessionKeys, args: [u64; 6]) -> Result<u64> {
+        self.view.view.borrow().watch_key(keys, args)
+    }
     pub fn key_resources(&self) -> (Arc<KeyRegistry>, Credentials) {
         let view = self.view.view.borrow();
         (view.key_registry(), view.credentials.clone())

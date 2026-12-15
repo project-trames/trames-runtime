@@ -129,8 +129,9 @@ impl<N: Domain> SessionKeys<N> {
         } else {
             source.live()?;
             check_cycle(&source, &destination)?;
-            destination.insert(registry, source)?;
+            destination.insert(registry, source.clone())?;
         }
+        destination.notify(if unlink { 3 } else { 2 }, source.id as u32);
         Ok(0)
     }
     pub(super) fn move_key(
@@ -189,7 +190,12 @@ impl<N: Domain> SessionKeys<N> {
         let mut new = to.links.guard();
         old.remove(&label);
         from.charge.refund(quota::LINK_BYTES);
-        new.insert(label, key);
+        let serial = key.id as u32;
+        let replaced = new.insert(label, key);
+        drop((old, new));
+        from.notify(3, serial);
+        to.notify(2, serial);
+        drop(replaced);
         Ok(0)
     }
     pub fn clear(&self, registry: &KeyRegistry<N>, c: &Identity<N>, id: i32) -> Result<u64> {
@@ -199,6 +205,7 @@ impl<N: Domain> SessionKeys<N> {
         let _graph = registry.index.guard();
         ring.live()?;
         ring.clear_members();
+        ring.notify(4, 0);
         Ok(0)
     }
 }

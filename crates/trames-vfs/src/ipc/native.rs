@@ -748,6 +748,7 @@ impl Connection {
                                     &importer.ids,
                                     self.owner.0,
                                     Default::default(),
+                                    0,
                                 )?;
                                 let open = SharedOpenDescription::pipe_description(
                                     importer.open_id(),

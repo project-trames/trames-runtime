@@ -1099,6 +1099,12 @@ impl Snapshot {
                 crate::profile::argument(cpu, 1),
                 memory,
             ),
+            219 if crate::profile::argument(cpu, 0) as u32 == 32 => {
+                self.namespaces.as_ref()?.watch_key(
+                    &self.session_keys,
+                    std::array::from_fn(|i| crate::profile::argument(cpu, i)),
+                )
+            }
             number @ 217..=219 => {
                 self.namespaces
                     .as_ref()?

@@ -9,6 +9,7 @@ use crate::{
 use alloc::{collections::VecDeque, vec::Vec};
 
 pub mod quota;
+pub mod watch;
 use alloc::sync::Arc;
 use quota::{Charge, Privileges, User};
 
@@ -23,6 +24,8 @@ enum Kind {
     Stream,
     Packet,
     Imported,
+    Whole,
+    Loss,
 }
 #[derive(Clone, Copy)]
 pub struct Segment {
@@ -42,13 +45,8 @@ impl Segment {
 
 pub fn validate_flags(flags: u32) -> Result<()> {
     use crate::{open::O_CLOEXEC, status::O_DIRECT};
-    const O_NOTIFICATION_PIPE: u32 = 0x80;
-    if flags & !(O_NONBLOCK | O_CLOEXEC | O_DIRECT | O_NOTIFICATION_PIPE) != 0 {
+    if flags & !(O_NONBLOCK | O_CLOEXEC | O_DIRECT | watch::FLAG) != 0 {
         return Err(Errno(22));
-    }
-    // CONFIG_WATCH_QUEUE is not enabled in this kernel.
-    if flags & O_NOTIFICATION_PIPE != 0 {
-        return Err(Errno(65));
     }
     Ok(())
 }
@@ -70,6 +68,7 @@ pub struct PipeData {
     reserved_pages: usize,
     capacity: usize,
     charge: Option<Charge>,
+    watch: Option<alloc::boxed::Box<watch::Queue>>,
     pub readers: u32,
     pub writers: u32,
     read_epoch: u64,
@@ -86,6 +85,7 @@ impl PipeData {
             reserved_pages: 0,
             capacity: PIPE_CAPACITY,
             charge: None,
+            watch: None,
             readers: 0,
             writers: 0,
             read_epoch: 0,
@@ -143,7 +143,8 @@ impl PipeData {
         a + b
     }
     pub fn write_room(&self) -> usize {
-        self.capacity - (self.pages.len() + self.reserved_pages) * PAGE_BYTES
+        self.capacity
+            .saturating_sub((self.notes() + self.reserved_pages) * PAGE_BYTES)
     }
     fn merge(&self, requested: usize) -> usize {
         let prefix = requested % PAGE_BYTES;
@@ -161,6 +162,14 @@ impl PipeData {
     pub fn read_limit(&self, count: usize) -> usize {
         let mut next = 0;
         for page in &self.pages {
+            // After the last real note Linux returns the bytes already
+            // copied. A pending loss is then reported by the next read.
+            if page.kind == Kind::Loss && next != 0 && next + 8 == self.bytes.len() {
+                break;
+            }
+            if matches!(page.kind, Kind::Whole | Kind::Loss) && next + page.len as usize > count {
+                break;
+            }
             next += page.len as usize;
             if next >= count || page.kind == Kind::Packet {
                 break;
@@ -174,6 +183,10 @@ impl PipeData {
             .map(|p| (p.len as usize, p.kind == Kind::Packet))
     }
     pub fn consume_read(&mut self, count: usize) {
+        if self.notification() {
+            self.consume(self.read_limit(count));
+            return;
+        }
         let mut left = count;
         let mut discard = 0;
         for page in &self.pages {
@@ -197,7 +210,7 @@ impl PipeData {
     pub fn poll(&self, read: bool, write: bool, initial_write_epoch: u64, events: u16) -> u16 {
         let mut ready = 0;
         if read {
-            if self.readable() {
+            if self.readable() && self.available() != 0 {
                 ready |= events & poll_mask::READ_NORMAL;
             }
             if self.writers == 0 && self.write_epoch != initial_write_epoch {
@@ -223,6 +236,9 @@ impl PipeData {
             return Err(Errno(11));
         }
         let n = self.read_limit(count);
+        if n == 0 && self.readable() {
+            return Err(Errno(105));
+        }
         let bytes = self.prefix(n);
         self.consume_read(n);
         Ok(bytes)
@@ -230,6 +246,9 @@ impl PipeData {
     /// Decide on the whole remaining request before copying a page.
     /// Small writes must fit in one transaction, including writev.
     pub fn write_count(&self, requested: usize) -> Result<usize> {
+        if self.notification() {
+            return Err(Errno(18));
+        }
         if requested == 0 {
             return Ok(0);
         }
@@ -366,9 +385,13 @@ impl PipeData {
             self.pages = VecDeque::new();
             self.capacity = PIPE_CAPACITY;
             self.charge = None;
+            self.watch = None;
         }
     }
     pub fn resize(&mut self, argument: u64, caps: Privileges) -> Result<()> {
+        if self.notification() {
+            return Err(Errno(16));
+        }
         let size = quota::rounded(argument as u32)? as usize;
         if size < (self.pages.len() + self.reserved_pages) * PAGE_BYTES {
             return Err(Errno(16));
@@ -415,7 +438,9 @@ impl PipeData {
                 break;
             }
             left -= front.len as usize;
-            self.pages.pop_front();
+            if self.pages.pop_front().unwrap().kind == Kind::Loss {
+                self.release_loss();
+            }
         }
         if count != 0 {
             self.consumed();
@@ -424,6 +449,9 @@ impl PipeData {
     pub fn reserve_read(&mut self, maximum: usize) -> Result<Vec<u8>> {
         if !self.can_read() {
             return Err(Errno(11));
+        }
+        if self.notification() && self.readable() && maximum == 0 {
+            return Err(Errno(105));
         }
         let bytes = self.prefix(maximum);
         self.read_reserved = true;
@@ -435,6 +463,9 @@ impl PipeData {
         self.io_epoch[0] = self.io_epoch[0].wrapping_add(1);
     }
     pub fn reserve_write(&mut self, maximum: usize) -> Result<usize> {
+        if self.notification() {
+            return Err(Errno(22));
+        }
         if self.readers == 0 {
             return Err(Errno(32));
         }

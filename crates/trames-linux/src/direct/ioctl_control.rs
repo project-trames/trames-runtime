@@ -18,6 +18,7 @@ enum Backend {
     },
     Status(trames_vfs::StatusControl),
     General,
+    Watch,
     Perf(Arc<trames_vfs::perf::Event>),
     Fuse(Arc<trames_vfs::fuse::Device>),
     Dxg {
@@ -137,6 +138,11 @@ impl IoctlControl {
                 request,
                 self.args[2],
             )));
+        } else if matches!(request, 0x5760 | 0x5761)
+            && self.file.is_some()
+            && self.factory.is_some()
+        {
+            self.backend = Some(Backend::Watch);
         } else if let Some(file) = self.file.as_ref().and_then(SharedFd::binder_file) {
             let Some(factory) = &self.factory else {
                 return Ok(false);
@@ -372,6 +378,12 @@ impl IoctlControl {
                         device.attach_clone(original.as_ref())?;
                         Ok(0)
                     })(),
+                    Backend::Watch => self.file.as_ref().unwrap().watch_ioctl(
+                        self.args[1] as u32,
+                        self.args[2],
+                        self.factory.as_ref().unwrap().local_credentials(),
+                        &view.reader,
+                    ),
                     Backend::General => self.paths.as_ref().unwrap().retained_control(
                         self.file.clone().unwrap(),
                         |vfs, fd| {

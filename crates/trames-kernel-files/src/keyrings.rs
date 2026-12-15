@@ -44,6 +44,7 @@ impl<T> Cell<T> for RefCell<T> {
 
 pub trait Domain: Namespace + Default {
     type Lock<T>: Cell<T>;
+    type Watch: crate::pipe::watch::Sink;
     fn key_namespace_id(&self) -> u64;
     fn key_sessions<'a>(&'a self, initial: &'a UserSessions<Self>) -> &'a UserSessions<Self> {
         initial
@@ -54,6 +55,7 @@ mod objects;
 mod quota;
 pub use quota::Setting;
 mod syscall;
+mod watch;
 use objects::Type;
 pub use syscall::{Input, Reply};
 const VIEW: u32 = 1;
@@ -73,6 +75,7 @@ pub struct Ring<N: Domain> {
     namespace: u64,
     user_session: bool,
     charge: quota::Charge,
+    subscriptions: N::Lock<Vec<watch::Subscription<N>>>,
     permissions: N::Lock<u32>,
     links: N::Lock<Members<N>>,
     kind: Type,
@@ -116,14 +119,24 @@ impl<N: Domain> Ring<N> {
 struct Index<N: Domain> {
     last_id: i32,
     sweep: usize,
+    watch_users: BTreeMap<u32, Weak<AtomicU32>>,
     accounts: BTreeMap<u32, Weak<quota::Usage>>,
     by_id: BTreeMap<i32, Weak<Ring<N>>>,
 }
 impl<N: Domain> Index<N> {
+    fn slots(&self) -> usize {
+        self.by_id.len() + self.accounts.len() + self.watch_users.len()
+    }
+    fn collect_if_needed(&mut self) {
+        if self.slots() >= self.sweep {
+            self.collect();
+        }
+    }
     fn collect(&mut self) {
         self.by_id.retain(|_, ring| ring.strong_count() != 0);
+        self.watch_users.retain(|_, user| user.strong_count() != 0);
         self.accounts.retain(|_, user| user.strong_count() != 0);
-        self.sweep = ((self.by_id.len() + self.accounts.len()) * 2).max(32);
+        self.sweep = self.slots().saturating_mul(2).max(32);
     }
     fn next_id(&self) -> Result<i32> {
         let mut id = self.last_id;
@@ -209,9 +222,7 @@ impl<N: Domain> KeyRegistry<N> {
         };
         // Drop stale weak references amortized over object churn. A fresh
         // serial or payload update must not walk every key in the instance.
-        if index.by_id.len() + index.accounts.len() >= index.sweep {
-            index.collect();
-        }
+        index.collect_if_needed();
         if let Kind::Named(name) = &kind {
             for ring in index.by_id.values().filter_map(Weak::upgrade) {
                 if ring.named
@@ -259,6 +270,7 @@ impl<N: Domain> KeyRegistry<N> {
         let charge = quota::Charge::new(self, index, uid, name.len() + 1 + payload.len(), overrun)?;
         let ring = Arc::new(Ring {
             charge,
+            subscriptions: N::Lock::new(Vec::new()),
             id,
             uid,
             gid,
@@ -362,7 +374,8 @@ impl<N: Domain> SessionKeys<N> {
                         (ring, possessed)
                     }
                 }
-                _ => return Err(Errno(126)),
+                -1 | -2 | -7 | -8 => return Err(Errno(126)),
+                _ => return Err(Errno(22)),
             }
         })
     }
@@ -394,8 +407,15 @@ impl<N: Domain> SessionKeys<N> {
         op: KeyOperation,
         capacity: usize,
     ) -> Result<(KeyResult, Option<KeyLease<N>>)> {
-        let (ring, possessed) =
-            self.resolve(registry, c, id, matches!(op, KeyOperation::Lookup(true)))?;
+        let (ring, possessed) = self
+            .resolve(registry, c, id, matches!(op, KeyOperation::Lookup(true)))
+            .map_err(|e| {
+                if e.0 == 22 && matches!(op, KeyOperation::Read) {
+                    Errno(126)
+                } else {
+                    e
+                }
+            })?;
         let mut mask = ring.permissions.guard();
         ring.live()?;
         let need = match op {
@@ -460,6 +480,7 @@ impl<N: Domain> SessionKeys<N> {
                     return Err(Errno(1));
                 }
                 *mask = value;
+                ring.notify(7, 0);
                 KeyResult::Number(0)
             }
         };

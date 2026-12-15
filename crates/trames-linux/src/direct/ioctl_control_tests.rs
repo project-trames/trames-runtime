@@ -390,6 +390,49 @@ fn readable_count_is_one_scalar_snapshot_on_original_ofd_after_close_and_reuse()
     assert_eq!(vfs.read(fd, 8).unwrap(), 99u64.to_le_bytes());
 }
 #[test]
+fn watch_filter_keeps_accepted_header_and_original_pipe_across_page_wait() {
+    for cancel in [true, false] {
+        let mut vfs = device_fs();
+        let [fd, writer] = vfs.pipe(0x80 | trames_vfs::O_NONBLOCK).unwrap();
+        let alias = vfs.dup(fd, 0, false).unwrap();
+        let source = source(&vfs);
+        let mut memory = Gate::new(true, false);
+        let wake: Arc<dyn IoWake> = Arc::new(Wake);
+        let file = vfs.descriptor_control(fd).unwrap().shared_file();
+        file.watch_ioctl(0x5760, 1, &vfs.credentials, &memory)
+            .unwrap();
+        let keys = trames_vfs::SessionKeys::default();
+        let id = keys
+            .join(&vfs.key_registry(), &vfs.credentials, None)
+            .unwrap();
+        vfs.watch_key(&keys, [32, id, writer as u64, 0, 0, 0])
+            .unwrap();
+        let mut filter = [0u8; 52];
+        filter[0] = 1;
+        filter[8] = 1;
+        filter[20] = 2; // updates only
+        memory.memory.write_array(0x2ff8, filter).unwrap();
+        let wait = start(&source, args(fd, 0x5761, 0x2ff8), &mut memory, &wake);
+        vfs.close(fd).unwrap();
+        assert_eq!(vfs.eventfd(0, 0).unwrap(), fd);
+        memory.memory.write_array(0x2ff8, [0; 8]).unwrap();
+        if cancel {
+            wait.cancel_copies();
+        }
+        memory.read_wait.finish();
+        assert_eq!(
+            value(source.resume(wait, &mut memory)),
+            if cancel { Err(Errno(4)) } else { Ok(0) }
+        );
+        keys.clear(&vfs.key_registry(), &vfs.credentials, id as i32)
+            .unwrap();
+        assert_eq!(
+            vfs.read(alias, 16).map(|b| b.len()),
+            if cancel { Ok(16) } else { Err(Errno(11)) }
+        );
+    }
+}
+#[test]
 fn fionbio_keeps_input_fragments_and_original_pipe_until_cancel_or_completion() {
     for cancel in [false, true] {
         let mut vfs = device_fs();

@@ -2600,6 +2600,7 @@ impl<C: Cpu> Kernel<C> {
             98 | 102 | 103 | 107..=111 | 449 | 454..=456 => self.event_call(pid, p, number, a),
             260 => self.wait(pid, p, a),
             95 => self.waitid(pid, p, a),
+            219 if a[0] as u32 == 32 => p.linux.vfs.watch_key(&p.linux.session_keys,a).map(Some),
             217..=219=>{
                 let call=trames_linux::TaskCopyCall::key_syscall(number,p.linux.session_keys.clone(),p.linux.vfs.key_registry(),p.linux.vfs.credentials.clone(),a);
                 self.begin_task_copy_call(pid,p,call)

@@ -21,6 +21,12 @@ pub(crate) fn call_accepted(
     a: [u64; 6],
     memory: &mut impl CpuMemory,
 ) -> Result<u64, Errno> {
+    if matches!(a[1] as u32, 0x5760 | 0x5761) {
+        return vfs
+            .descriptor_control(a[0] as u32)?
+            .shared_file()
+            .watch_ioctl(a[1] as u32, a[2], &vfs.credentials, memory);
+    }
     if let Some(file) = vfs
         .fd_flags_snapshot()
         .descriptor_control(a[0] as u32)?

@@ -256,7 +256,7 @@ impl Vfs {
             return socket.readable_bytes().map_err(|e| Errno(e.0));
         }
         if let Some(end) = &open.pipe {
-            return Ok(Some(end.data.lock().unwrap().buffered()));
+            return Ok(Some(end.data.lock().unwrap().available()));
         }
         Ok(match &open.anonymous {
             Some(events::Anonymous::Inotify(i)) => Some(i.queue.available()),

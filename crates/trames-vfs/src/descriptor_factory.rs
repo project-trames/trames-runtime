@@ -523,6 +523,7 @@ impl DescriptorFactory {
             &self.ids,
             self.credentials.uid,
             pipe::privileges(&self.credentials),
+            flags,
         )?;
         let reservation = self.files.reserve_pair()?;
         let inode = p.inode;

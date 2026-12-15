@@ -21,9 +21,13 @@ impl Pipe {
         ids: &descriptor_factory::OpenIds,
         uid: u32,
         caps: Privileges,
+        flags: u32,
     ) -> Result<Self> {
         let user = ids.pipe_users.lock().unwrap().get(uid);
-        let data = PipeData::charged(user, caps)?;
+        let mut data = PipeData::charged(user, caps)?;
+        if flags & trames_kernel_files::pipe::watch::FLAG != 0 {
+            data.enable_notifications();
+        }
         Ok(Self {
             inode,
             data: Arc::new(PipeResource::with_data(data)),
@@ -162,6 +166,58 @@ impl std::ops::Deref for PipeEnd {
     type Target = PipeEndpoint;
     fn deref(&self) -> &PipeEndpoint {
         &self.endpoint
+    }
+}
+
+pub struct KeySink(std::sync::Weak<PipeResource>);
+impl trames_kernel_files::pipe::watch::Sink for KeySink {
+    fn access<T>(&self, call: impl FnOnce(&mut PipeData) -> T) -> Option<T> {
+        self.0.upgrade()?.key_event(call)
+    }
+}
+impl Vfs {
+    pub fn watch_key(&self, keys: &SessionKeys, args: [u64; 6]) -> Result<u64> {
+        keys.watch(
+            &self.key_registry(),
+            &self.credentials,
+            args,
+            self.descriptor_limit(),
+            |fd| {
+                let file = self.descriptor_control(fd).ok()?.shared_file();
+                let pipe = file.open.pipe.as_ref()?;
+                Some(KeySink(Arc::downgrade(&pipe.data)))
+            },
+        )
+    }
+}
+impl SharedFd {
+    pub fn watch_ioctl(
+        &self,
+        request: u32,
+        arg: u64,
+        caller: &Credentials,
+        memory: &impl trames_memory::CpuMemory,
+    ) -> Result<u64> {
+        use trames_kernel_files::pipe::watch;
+        let pipe = self.open.pipe.as_ref().ok_or(Errno(25))?;
+        match request {
+            watch::SET_SIZE => pipe
+                .data
+                .lock()
+                .unwrap()
+                .set_watch_size(arg as u32, privileges(caller))?,
+            watch::SET_FILTER => {
+                if !pipe.data.lock().unwrap().notification() {
+                    return Err(Errno(19));
+                }
+                let filters = watch::Filters::import(arg, |at, bytes| {
+                    memory.read(at, bytes).map_err(|_| Errno(14))
+                })?;
+                pipe.data.lock().unwrap().set_watch_filter(filters)?;
+            }
+            _ => return Err(Errno(25)),
+        }
+        Ok(0)
     }
 }
 
@@ -451,6 +507,107 @@ mod tests {
         assert_eq!(v.read(reader, 32).unwrap(), b"overlay pipe");
         v.close(writer).unwrap();
         assert!(v.read(reader, 1).unwrap().is_empty());
+    }
+
+    fn watch_pipe(v: &mut Vfs) -> [u32; 2] {
+        let fds = v.pipe(0x80 | O_NONBLOCK).unwrap();
+        let file = v.descriptor_control(fds[0]).unwrap().shared_file();
+        file.open
+            .pipe
+            .as_ref()
+            .unwrap()
+            .data
+            .lock()
+            .unwrap()
+            .set_watch_size(1, Privileges::default())
+            .unwrap();
+        fds
+    }
+
+    #[test]
+    fn key_watch_limit_follows_last_open_end_and_original_real_uid() {
+        let mut v = Vfs::default();
+        let [r, w] = watch_pipe(&mut v);
+        let [a, b] = watch_pipe(&mut v);
+        let alias = v.dup(r, 0, false).unwrap();
+        let keys = SessionKeys::default();
+        let id = keys.join(&v.key_registry(), &v.credentials, None).unwrap();
+        let add = |v: &Vfs, fd: u32| v.watch_key(&keys, [32, id, fd.into(), 9, 0, 0]);
+        v.set_descriptor_limit(1);
+        assert_eq!(add(&v, r), Ok(0));
+        assert_eq!(add(&v, w), Err(Errno(16)));
+        assert_eq!(add(&v, b), Err(Errno(11)));
+        v.close(r).unwrap();
+        v.close(w).unwrap();
+        assert_eq!(add(&v, b), Err(Errno(11)));
+        v.close(alias).unwrap();
+        assert_eq!(add(&v, b), Ok(0));
+        keys.retire();
+        assert_eq!(v.read(a, 16).unwrap(), [0, 0, 0, 0, 8, 9, 0, 0]);
+        let next = keys.join(&v.key_registry(), &v.credentials, None).unwrap();
+        assert_eq!(v.watch_key(&keys, [32, next, a.into(), 1, 0, 0]), Ok(0));
+    }
+
+    #[test]
+    fn key_watch_does_not_splice_or_consume_partial_records() {
+        let mut v = Vfs::default();
+        let [r, w] = watch_pipe(&mut v);
+        let [a, b] = v.pipe(O_NONBLOCK).unwrap();
+        let keys = SessionKeys::default();
+        let id = keys.join(&v.key_registry(), &v.credentials, None).unwrap();
+        v.watch_key(&keys, [32, id, w.into(), 3, 0, 0]).unwrap();
+        keys.clear(&v.key_registry(), &v.credentials, id as i32)
+            .unwrap();
+        assert_eq!(v.splice(r, b, 16, None, None), Err(Errno(22)));
+        v.write(b, b"normal").unwrap();
+        assert_eq!(v.splice(a, w, 16, None, None), Err(Errno(22)));
+        assert_eq!(v.read(a, 6).unwrap(), b"normal");
+        let reader = v.direct_descriptors().get(r).unwrap().clone();
+        let reply = reader.read_reply(16).unwrap().unwrap();
+        let (_, mut pos) = reply.into_parts();
+        pos.record(7);
+        drop(pos);
+        assert_eq!(v.read(r, 15), Err(Errno(105)));
+        assert_eq!(v.read(r, 16).unwrap().len(), 16);
+    }
+
+    #[test]
+    fn key_watch_callback_can_reenter_key_graph_and_read_pipe() {
+        struct Reenter {
+            reader: DirectFd,
+            registry: Arc<KeyRegistry>,
+            keys: SessionKeys,
+            creds: Credentials,
+            count: AtomicUsize,
+        }
+        impl IoWake for Reenter {
+            fn wake_io(&self, _: &Arc<IoSignal>) {
+                self.keys
+                    .access(&self.registry, &self.creds, -3, KeyOperation::Read)
+                    .unwrap();
+                assert_eq!(self.reader.read(16).unwrap().len(), 16);
+                self.count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let mut v = Vfs::default();
+        let [r, w] = watch_pipe(&mut v);
+        let keys = SessionKeys::default();
+        let id = keys.join(&v.key_registry(), &v.credentials, None).unwrap();
+        v.watch_key(&keys, [32, id, w.into(), 3, 0, 0]).unwrap();
+        let target = Arc::new(Reenter {
+            reader: v.direct_descriptors().get(r).unwrap().clone(),
+            registry: v.key_registry(),
+            keys: keys.clone(),
+            creds: v.credentials.clone(),
+            count: AtomicUsize::new(0),
+        });
+        let erased: Arc<dyn IoWake> = target.clone();
+        let signal = IoSignal::new(1, Arc::downgrade(&erased));
+        let subscriptions = target.reader.subscribe(&signal);
+        keys.clear(&v.key_registry(), &v.credentials, id as i32)
+            .unwrap();
+        assert_eq!(target.count.load(Ordering::Relaxed), 1);
+        drop(subscriptions);
     }
 
     struct Wake {

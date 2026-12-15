@@ -65,7 +65,12 @@ impl Files {
             return Some(locks::Request::new(self, n, a).map(Call::Lock));
         }
         if matches!(n, 217..=219) {
-            return Some(process::keys::invoke(&self.keys, n, a).map(Call::Keys));
+            return Some(
+                process::keys::invoke(&self.keys, n, a, |fd| {
+                    Some(self.slot(fd).ok()?.open.pipe_end()?.key_sink())
+                })
+                .map(Call::Keys),
+            );
         }
         if n == 285 || n == 71 && self.regular_target(a[0] as u32) {
             return Some(copy::Copy::new(self, n, a).map(Call::Copy));
@@ -236,10 +241,24 @@ impl Files {
                             return self.handoff(call, Step::Page(page));
                         }
                     }
-                    Progress::Ready(memory::store(*at, bytes).map(|_| reply.value))
-                } else {
-                    Progress::Ready(Ok(reply.value))
+                    if let Err(e) = memory::store(*at, bytes) {
+                        return Outcome::Ready(Err(e));
+                    }
+                    reply.output = None;
                 }
+                while let Some((at, left)) = reply.zero {
+                    let n = left.min(4096 - (at as usize & 4095));
+                    if memory::has_cold() {
+                        if let Some(page) = vectors::pending_range(&self.root, at, n, true) {
+                            return self.handoff(call, Step::Page(page));
+                        }
+                    }
+                    if let Err(e) = memory::store(at, &[0; 4096][..n]) {
+                        return Outcome::Ready(Err(e));
+                    }
+                    reply.zero = (n < left).then(|| (at.wrapping_add(n as u64), left - n));
+                }
+                Progress::Ready(Ok(reply.value))
             }
             Call::Handle(export) => export.copy(&self.root),
             Call::Xattr(reply) => {

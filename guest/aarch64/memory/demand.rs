@@ -168,8 +168,17 @@ impl Probe {
                 }
             }
             29 => {
+                if b as u32 == 0x5761 && c == 0 {
+                    return Ok(());
+                }
                 if let Some((len, write)) = files::ioctl_buffer(a as u32, b as u32) {
                     self.range(c, len as u64, if write { Write } else { Read })?;
+                    if b as u32 == 0x5761 {
+                        let [header] = self.words(c)?;
+                        if let Ok(n) = trames_kernel::files::pipe::watch::filter_size(header) {
+                            self.input(c.saturating_add(8), n as u64)?;
+                        }
+                    }
                     if b as u32 == files::random::ADD_ENTROPY {
                         let [header] = self.words(c)?;
                         if let Ok(n) = files::random::length(header) {

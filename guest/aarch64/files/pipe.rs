@@ -9,7 +9,7 @@ use super::{
 use crate::schedule;
 use crate::schedule::TaskSet;
 use trames_kernel::files::{
-    pipe::{quota::Privileges, validate_flags, PipeData, PAGE_BYTES},
+    pipe::{quota::Privileges, validate_flags, watch, PipeData, PAGE_BYTES},
     status::{O_ASYNC, O_DIRECT, O_NONBLOCK},
 };
 
@@ -36,6 +36,23 @@ impl Pipe {
             &self.writers
         };
         schedule::wake_files(self.poll.iter().chain(side.iter()));
+    }
+}
+
+pub(crate) struct KeySink(alloc::rc::Weak<RefCell<Pipe>>);
+impl watch::Sink for KeySink {
+    fn access<T>(&self, call: impl FnOnce(&mut PipeData) -> T) -> Option<T> {
+        let pipe = self.0.upgrade()?;
+        let mut pipe = pipe.borrow_mut();
+        if !pipe.data.notification() {
+            return None;
+        }
+        let before = pipe.data.io_epoch[0];
+        let result = call(&mut pipe.data);
+        if pipe.data.io_epoch[0] != before {
+            pipe.wake(true);
+        }
+        Some(result)
     }
 }
 
@@ -69,11 +86,41 @@ impl End {
             .data
             .poll(self.reader, self.writer, self.epoch, requested)
     }
+    pub fn notification(&self) -> bool {
+        self.pipe.borrow().data.notification()
+    }
+    pub fn key_sink(&self) -> KeySink {
+        KeySink(Rc::downgrade(&self.pipe))
+    }
     pub fn ioctl(&self, cmd: u32, at: u64) -> ResultCode {
         match cmd {
             0x541b => {
-                let n = self.pipe.borrow().data.buffered() as u32;
+                let n = self.pipe.borrow().data.available() as u32;
                 memory::store(at, &n.to_le_bytes())?;
+                Ok(0)
+            }
+            watch::SET_SIZE => {
+                let caps = Privileges::from_caps(process::has_cap);
+                self.pipe
+                    .borrow_mut()
+                    .data
+                    .set_watch_size(at as u32, caps)
+                    .map_err(|e| e.0)?;
+                Ok(0)
+            }
+            watch::SET_FILTER => {
+                if !self.notification() {
+                    return Err(19);
+                }
+                let filters = watch::Filters::import(at, |p, buf| {
+                    memory::read(p, buf).map_err(trames_kernel::files::Errno)
+                })
+                .map_err(|e| e.0)?;
+                self.pipe
+                    .borrow_mut()
+                    .data
+                    .set_watch_filter(filters)
+                    .map_err(|e| e.0)?;
                 Ok(0)
             }
             _ => Err(25),
@@ -238,8 +285,12 @@ impl Files {
         validate_flags(flags).map_err(|e| e.0)?;
         crate::files::sysctl::admit(2)?;
         let user = self.pipe_users.get(process::ids()[0]);
-        let data =
+        let mut data =
             PipeData::charged(user, Privileges::from_caps(process::has_cap)).map_err(|e| e.0)?;
+        if flags & watch::FLAG != 0 {
+            data.enable_notifications();
+        }
+        let flags = flags & !watch::FLAG;
         let ticket = self.table.reserve::<2>(process::nofile())?;
         let pipe = Pipe {
             data,
@@ -347,6 +398,9 @@ fn transfer(
     packet: bool,
     done: &mut usize,
 ) -> ResultCode {
+    if write && data.notification() {
+        return Err(18);
+    }
     let mut scratch = [0; PAGE_BYTES];
     while buffers.remaining > 0 {
         if write {
@@ -361,7 +415,13 @@ fn transfer(
                 }
                 break;
             }
+            if *done != 0 && data.available() == 0 {
+                break;
+            }
             let (len, packet) = data.front().unwrap();
+            if data.notification() && buffers.remaining < len {
+                return Err(105);
+            }
             let n = data.peek(&mut scratch[..buffers.remaining.min(len)]);
             buffers.copy(false, &mut scratch[..n])?;
             data.consume_read(n);

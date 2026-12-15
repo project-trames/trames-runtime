@@ -83,12 +83,14 @@ impl<N: Domain> SessionKeys<N> {
             if let Some(key) = old.filter(|k| k.live().is_ok()) {
                 links::check(&key, c, have, WRITE)?;
                 key.replace(registry, bytes)?;
+                key.notify(1, 0);
                 return Ok(key.id as u64);
             }
         }
         let key = registry.allocate(&mut index, c, Kind::Child(kind, name, bytes), false)?;
         let id = key.id;
         parent.insert(registry, key)?;
+        parent.notify(2, id as u32);
         Ok(id as u64)
     }
 
@@ -110,6 +112,7 @@ impl<N: Domain> SessionKeys<N> {
         }
         key.kind.validate(&key.name, &data)?;
         key.replace(registry, data)?;
+        key.notify(1, 0);
         Ok(0)
     }
 
@@ -127,8 +130,10 @@ impl<N: Domain> SessionKeys<N> {
         if !key.allows(c, *mask, have, required) {
             return Err(Errno(13));
         }
-        key.state
-            .store(if invalidate { 126 } else { 128 }, Ordering::Relaxed);
+        let code = if invalidate { 126 } else { 128 };
+        if key.state.swap(code, Ordering::Relaxed) != code {
+            key.notify(if invalidate { 6 } else { 5 }, 0);
+        }
         key.clear_members();
         key.replace(registry, Vec::new())?;
         if invalidate {

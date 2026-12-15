@@ -12,13 +12,15 @@ pub struct Reply<N: Domain> {
     pub value: u64,
     pub output: Option<(u64, Vec<u8>)>,
     pub lease: Option<KeyLease<N>>,
+    pub zero: Option<(u64, usize)>,
 }
 impl<N: Domain> Reply<N> {
-    fn number(value: u64) -> Self {
+    pub fn number(value: u64) -> Self {
         Self {
             value,
             output: None,
             lease: None,
+            zero: None,
         }
     }
 }
@@ -108,6 +110,21 @@ impl<N: Domain> SessionKeys<N> {
                     .map(Reply::number)
             }
             11 => KeyOperation::Read,
+            31 => {
+                // CAPABILITIES, INVALIDATE, MOVE, namespace-local keyring
+                // names and NOTIFICATIONS. Do not advertise optional types.
+                let caps = [0xa1u8, 0x05];
+                let count = (d as usize).min(caps.len());
+                let mut reply = Reply::number(caps.len() as u64);
+                if count != 0 {
+                    let tail = b.checked_add(count as u64).ok_or(Errno(14))?;
+                    reply.output = Some((b, caps[..count].to_vec()));
+                    if d as usize > count {
+                        reply.zero = Some((tail, d as usize - count));
+                    }
+                }
+                return Ok(reply);
+            }
             30 => {
                 return self
                     .move_key(registry, c, id, d as i32, e as i32, f as u32)
@@ -130,6 +147,7 @@ impl<N: Domain> SessionKeys<N> {
             value,
             output,
             lease,
+            zero: None,
         })
     }
 }

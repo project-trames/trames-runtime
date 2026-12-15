@@ -152,12 +152,18 @@ impl Charge {
         self.pages as usize * PAGE_BYTES
     }
     pub(super) fn resize(&mut self, bytes: usize, caps: Privileges) -> Result<()> {
+        if bytes > self.capacity()
+            && !caps.resource
+            && bytes as u64 > self.user.limits.read(Setting::MaxSize)
+        {
+            return Err(Errno(1));
+        }
+        self.resize_queue(bytes, caps)
+    }
+    pub(super) fn resize_queue(&mut self, bytes: usize, caps: Privileges) -> Result<()> {
         let pages = (bytes / PAGE_BYTES) as u64;
         if pages > self.pages {
             let limits = &self.user.limits;
-            if !caps.resource && bytes as u64 > limits.read(Setting::MaxSize) {
-                return Err(Errno(1));
-            }
             let delta = pages - self.pages;
             let total = self.user.pages.fetch_add(delta, Relaxed) + delta;
             if caps.limited()
