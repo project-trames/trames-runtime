@@ -420,12 +420,17 @@ impl Probe {
             }
             163 => self.output(b, 16)?,
             164 => self.input(b, 16)?,
-            167 if a as u32 == 2 => self.output(b, 4)?,
+            167 if matches!(a, 2 | 37) => self.output(b, 4)?,
             167 if a as u32 == 15 => {
                 self.bounded_string(b, trames_kernel::task::name::LEN as u64 - 1)?
             }
             167 if a as u32 == 16 => self.output(b, trames_kernel::task::name::LEN as u64)?,
 
+            167 if a == 40 => self.output(b, 8)?,
+            167 if a == 0x4155_5856 && d | e == 0 => {
+                self.output(b, c.min(super::AUX_BYTES as u64))?
+            }
+            167 if a == 0x5356_4d41 && b == 0 => self.bounded_string(e, 80)?,
             169 => {
                 self.output(a, 16)?;
                 self.output(b, 8)?;

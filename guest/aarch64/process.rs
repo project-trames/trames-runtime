@@ -3,7 +3,9 @@
 //! Threads share dispositions. Task state follows the saved thread slot.
 use super::{memory, schedule, smp};
 use core::convert::Infallible;
+mod prctl;
 mod scheduling;
+pub use prctl::prctl;
 pub use scheduling::placement;
 mod credentials;
 pub(crate) mod keys;
@@ -127,6 +129,7 @@ pub struct State {
     // absent until a per-CPU allocator can own credential lifetimes.
     pub(crate) parent_signal: u32,
     name: Name,
+    controls: prctl::Thread,
     personality: trames_kernel::task::personality::Personality,
     scheduling: trames_kernel::scheduling::Policy,
     ids: Option<Identity<Initial>>,
@@ -152,6 +155,7 @@ impl State {
             scheduling,
             parent_signal: 0,
             name: self.name,
+            controls: self.controls,
             personality: self.personality.fork(),
             keys: self.keys.as_ref().map(|k| k.fork()),
             ids: self.ids.as_ref().map(|parent| {

@@ -6,6 +6,7 @@ use crate::{files, process};
 use alloc::{rc::Rc, sync::Arc};
 mod groups;
 use groups::recipient;
+pub(crate) use groups::subreaper;
 pub(super) use groups::{exit_status, hold, join, leave, pid, task_pid};
 pub use groups::{member, terminate, visit_siblings};
 pub(super) mod pidfd;
@@ -312,6 +313,40 @@ pub fn create(
     Ok((task.tid.into(), plan.vfork))
 }
 
+impl Family {
+    // Walk only when the last thread leaves children. Use the live chain
+    // so toggling a subreaper also affects existing descendants.
+    fn adopter(&self, mut pid: u32) -> u32 {
+        while let Some(parent) = self.children.iter().flatten().find(|c| c.record.id == pid) {
+            pid = parent.parent;
+            if pid == 1 || groups::adopts(pid) {
+                return pid;
+            }
+        }
+        1
+    }
+}
+
+fn notify(child: &Child, status: i32) -> bool {
+    let parent = recipient(child.parent, 17).unwrap();
+    let (value, code) = if status & 127 == 0 {
+        (status >> 8, 1)
+    } else {
+        (status & 127, 2)
+    };
+    let (auto, wake) = owned(parent.slot)
+        .0
+        .borrow_mut()
+        .state
+        .as_mut()
+        .unwrap()
+        .notice(child.record.id, child.uid, value as u8, code);
+    if wake {
+        send::interrupt(parent);
+    }
+    auto
+}
+
 pub(super) fn exit(pid: u32, status: u64, failure: bool, usage: Accounts) {
     // PID 1 may translate a worker's fatal signal into a clean exit.
     // Record the first abnormal termination even when the bank is reused.
@@ -326,33 +361,27 @@ pub(super) fn exit(pid: u32, status: u64, failure: bool, usage: Accounts) {
     }
     let mut family = FAMILY.0.borrow_mut();
 
+    // Auto-reaping may unlink the exiting process during this pass.
+    let adopter = if family.children.iter().flatten().any(|c| c.parent == pid) {
+        family.adopter(pid)
+    } else {
+        1
+    };
     for item in &mut family.children {
         let Some(child) = item else { continue };
         if child.record.id == pid {
-            let parent = recipient(child.parent, 17).unwrap();
             if let Some((_, caller)) = child.borrowed.take() {
                 wake_parent(caller);
             }
             child.uid = process::ids()[0];
-            let (auto, wake) = owned(parent.slot)
-                .0
-                .borrow_mut()
-                .state
-                .as_mut()
-                .unwrap()
-                .notice(pid, child.uid, status as u8, if failure { 2 } else { 1 });
-            child.record.finish(
-                if failure {
-                    status as i32
-                } else {
-                    ((status & 255) as i32) << 8
-                },
-                Some((auto, 0)),
-            );
+            let code = if failure {
+                status as i32
+            } else {
+                ((status & 255) as i32) << 8
+            };
+            let auto = notify(child, code);
+            child.record.finish(code, Some((auto, 0)));
             child.publish();
-            if wake {
-                send::interrupt(parent);
-            }
             if child.record.reaped {
                 files::proc_reap(pid);
                 *item = None
@@ -365,9 +394,20 @@ pub(super) fn exit(pid: u32, status: u64, failure: bool, usage: Accounts) {
             }
         } else if child.parent == pid {
             if let Some(owner) = &child.record.owner {
-                owner.set_parent_thread(recipient(1, 0).unwrap().tid);
+                owner.set_parent_thread(recipient(adopter, 0).unwrap().tid);
             }
-            child.parent = 1;
+            child.parent = adopter;
+            child.record.exit_signal = Default::default();
+            if child.record.exited {
+                let code = child.record.event.unwrap();
+                let auto = notify(child, code);
+                child.record.finish(code, Some((auto, 0)));
+                if child.record.reaped {
+                    child.publish();
+                    files::proc_reap(child.record.id);
+                    *item = None;
+                }
+            }
         }
     }
     family.wake_waiters();

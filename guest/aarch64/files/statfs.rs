@@ -36,6 +36,7 @@ impl Root {
                     | b"/proc/self/fd"
                     | b"/proc/self/exe"
                     | b"/proc/self/maps"
+                    | b"/proc/self/auxv"
                     | b"/proc/self/stat"
                     | b"/proc/self/status"
                     | b"/proc/self/comm"

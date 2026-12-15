@@ -10,7 +10,7 @@ use alloc::{boxed::Box, format, rc::Rc};
 use trames_kernel::files::oom::Adjustment;
 
 const FIXED: usize = PROC.len();
-const NAMES: [&[u8]; 11] = [
+const NAMES: [&[u8]; 12] = [
     b"",
     b"comm",
     b"stat",
@@ -22,6 +22,7 @@ const NAMES: [&[u8]; 11] = [
     b"oom_score_adj",
     b"exe",
     b"maps",
+    b"auxv",
 ];
 // A mounted tree and the built-in proc tree each own WIDTH inode IDs.
 // Directory cookies and pinned descriptions refer to stable row indices.
@@ -195,7 +196,9 @@ impl Root {
     }
 
     pub fn open_maps(&self, id: usize, writing: bool) -> Result<Option<crate::memory::Maps>, u32> {
-        let Some((pid, b"maps")) = self.proc_target(id, crate::schedule::current().tgid) else {
+        let Some((pid, kind @ (b"maps" | b"auxv"))) =
+            self.proc_target(id, crate::schedule::current().tgid)
+        else {
             return Ok(None);
         };
         if writing {
@@ -214,6 +217,7 @@ impl Root {
         Ok(Some(crate::memory::Maps::open(
             space,
             index,
+            kind == b"auxv",
             Rc::downgrade(&row.pin),
         )))
     }
@@ -267,6 +271,7 @@ impl Root {
             mode: match NAMES[k] {
                 b"" => DIR | 0o555,
                 b"exe" => LINK | 0o777,
+                b"auxv" => FILE | 0o400,
                 b"oom_score_adj" => FILE | 0o644,
                 _ => FILE | 0o444,
             },
@@ -350,6 +355,7 @@ impl Root {
     pub fn task_node(&self, id: usize, opener: Option<u32>) -> Node<'_> {
         let mut node = self.node(id);
         if !node.name.ends_with(b"/maps")
+            && !node.name.ends_with(b"/auxv")
             && !node.name.ends_with(b"/exe")
             && !node.name.ends_with(b"/oom_score_adj")
             && !node.name.ends_with(b"/oom_score")

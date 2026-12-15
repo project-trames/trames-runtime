@@ -24,7 +24,9 @@ pub(crate) fn audit_frames() {
 }
 pub(super) use context::{invalidate, low_entry};
 mod pages;
-pub(crate) use pages::{bind_image, footprint, membarrier, Maps};
+pub(crate) use pages::{
+    bind_image, footprint, get_auxv, membarrier, name_area, save_auxv, thp, Maps, AUX_BYTES,
+};
 mod sparse;
 pub(crate) use sparse::{page_table_kb, peak, prepare_stack, STACK_TOP, STREAMS};
 // Initial threads-max policy budgets one eighth of the frame grants
@@ -209,7 +211,7 @@ pub fn activate(id: usize, owner: usize) {
 pub fn replace(heap: u64) {
     crate::interval::exec_peak();
     let id = bank();
-    let inherited = pages::policy().inherited();
+    let inherited = pages::inherit();
     // Do not invalidate a vfork parent's borrowed address space.
     context::detach();
     context::recycle(id);

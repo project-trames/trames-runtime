@@ -13,15 +13,26 @@ pub(crate) fn bind_image(files: crate::files::ExecFiles) {
 pub(crate) struct Maps {
     space: Option<(usize, u64)>,
     row: usize,
+    auxv: bool,
     pin: alloc::rc::Weak<()>,
 }
 
 impl Maps {
-    pub(crate) fn open(bank: Option<usize>, row: usize, pin: alloc::rc::Weak<()>) -> Self {
+    pub(crate) fn open(
+        bank: Option<usize>,
+        row: usize,
+        auxv: bool,
+        pin: alloc::rc::Weak<()>,
+    ) -> Self {
         // SAFETY: the scheduler selected a live address space on the only
         // dynamic CPU. No reference is kept across the return to userspace.
         let space = bank.map(|id| (id, unsafe { (*metadata(id)).generation }));
-        Self { space, row, pin }
+        Self {
+            space,
+            row,
+            auxv,
+            pin,
+        }
     }
 
     pub(crate) fn read(&self, root: &Root) -> Result<Vec<u8>, u32> {
@@ -43,6 +54,11 @@ impl Maps {
         let map = unsafe { &*metadata(bank) };
         let mut out = Vec::new();
         if map.generation != generation || map.image.is_none() {
+            return Ok(out);
+        }
+        if self.auxv {
+            out.try_reserve(map.aux_len).map_err(|_| 12u32)?;
+            out.extend_from_slice(&map.aux[..map.aux_len]);
             return Ok(out);
         }
         let mut anonymous = |start, end, rights, label: &[u8]| {
@@ -117,7 +133,7 @@ impl Maps {
                 label = root.file_label(id)?;
                 row.label = label.as_ref();
             }
-            row.append(&mut out).map_err(|_| 12u32)?;
+            map.append(row, &mut out)?;
         }
         sparse::visit(bank, |range, rights, backing, stack| {
             let mut row = Record {
@@ -144,9 +160,30 @@ impl Maps {
                 label = root.file_label(id)?;
                 row.label = label.as_ref();
             }
-            row.append(&mut out).map_err(|_| 12u32)
+            map.append(row, &mut out)
         })?;
         Ok(out)
+    }
+}
+
+impl Map {
+    fn append<'a>(&'a self, mut row: Record<'a>, out: &mut Vec<u8>) -> Result<(), u32> {
+        let Some(names) = &self.names else {
+            return row.append(out).map_err(|_| 12);
+        };
+        let end = row.end;
+        let original = row.label;
+        while row.start < end {
+            (row.end, row.anon_name) = names.piece(row.start, end);
+            row.label = if row.anon_name.is_some() {
+                b"[anon:"
+            } else {
+                original
+            };
+            row.append(out).map_err(|_| 12u32)?;
+            row.start = row.end;
+        }
+        Ok(())
     }
 }
 

@@ -376,6 +376,15 @@ fn spawn_thread(
     Ok(u64::from(task.tid))
 }
 
+pub(crate) fn clear_tid() -> u64 {
+    owned(active().slot)
+        .0
+        .borrow()
+        .addresses
+        .as_ref()
+        .map_or(0, ThreadAddresses::clear_tid)
+}
+
 pub fn set_tid_address(address: u64) -> u64 {
     let task = active();
     owned(task.slot)

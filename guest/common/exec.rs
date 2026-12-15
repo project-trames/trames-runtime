@@ -340,6 +340,7 @@ impl Image<'_> {
             loader.install::<A>(true, &page)
         }
         super::memory::prepare_stack(sp);
+        super::memory::save_auxv(aux);
         // SAFETY: checked strings fit one page and the bounded argc, envp
         // and auxiliary vector end below the private 16-byte entropy sample.
         unsafe {

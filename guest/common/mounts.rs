@@ -93,6 +93,7 @@ pub(super) const PROC: &[Node] = &[
     entry(b"/proc/self/status", FILE | 0o444, b""),
     dir(b"/proc/self"),
     entry(b"/proc/self/maps", FILE | 0o444, b""),
+    entry(b"/proc/self/auxv", FILE | 0o400, b""),
     entry(b"/proc/self/exe", super::LINK | 0o777, b""),
     dir(b"/proc/self/fd"),
     dir(b"/proc/self/fdinfo"),

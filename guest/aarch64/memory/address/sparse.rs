@@ -89,6 +89,12 @@ fn effective(p: Permissions) -> Permissions {
     }
 }
 
+// prctl normally labels one fully mapped anonymous range. Use binary
+// searches here and only walk the VMAs for partial edits and holes.
+pub(super) fn anonymous(range: core::ops::Range<u64>) -> bool {
+    active(|s| s.ranges.covers(range.clone()) && s.files.overlaps(range).is_empty())
+}
+
 pub(super) fn visit(
     id: usize,
     mut f: impl FnMut(
@@ -581,10 +587,12 @@ pub(super) fn map(
             read: args[2] & 1 != 0,
             ..Aarch64Abi::permissions(args[2])
         };
-        s.ranges.replace(start..end, Some(rights))?;
         if req.fixed {
+            pages::names::changing(start..end, || s.ranges.replace(start..end, Some(rights)))?;
             s.cut_stack(end);
             s.update(start, end, None);
+        } else {
+            s.ranges.replace(start..end, Some(rights))?;
         }
         s.files.apply(change);
         Ok(start)
@@ -614,7 +622,7 @@ pub(super) fn edit(
             AnonymousEdit::Discard => None,
             AnonymousEdit::Unmap => {
                 change = s.files.prepare(start..end, None)?;
-                s.ranges.replace(start..end, None)?;
+                pages::names::changing(start..end, || s.ranges.replace(start..end, None))?;
                 s.cut_stack(end);
                 None
             }

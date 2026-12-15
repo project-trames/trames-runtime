@@ -49,17 +49,15 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         for image in args.images:
             ram = bundle(image, archive, [binary, '--version'], b'', env)
-            # ESR still probes unsupported prctl options. A missing
-            # readahead now fails both startup paths.
+            # Anonymous VMA naming must be handled on both startup paths.
             report = run(args.runner, Path(temp) / 'firefox.ram', ram, expected,
-                         0x4d350000, expected_missing=(167,))
+                         0x4d350000)
             print(image, expected.decode().strip(), *report, flush=True)
             del ram
             with tempfile.TemporaryDirectory(dir=temp) as store:
                 ram = bundle(image, archive, [binary, '--help'], b'', env)
                 report = run(args.runner, Path(temp) / 'firefox.ram', ram, usage,
-                             0x4d350000, (Path(store) / 'disk', str(128 << 20)),
-                             expected_missing=(167,))
+                             0x4d350000, (Path(store) / 'disk', str(128 << 20)))
                 print(image, 'help', *report, flush=True)
                 del ram
 

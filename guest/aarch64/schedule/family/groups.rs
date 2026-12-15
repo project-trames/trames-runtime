@@ -8,6 +8,7 @@ struct Group {
     members: TaskSet,
     held: TaskSet,
     stopped: bool,
+    subreaper: bool,
     exit: Option<(u64, bool)>,
 }
 
@@ -18,6 +19,7 @@ impl Group {
             members: TaskSet::new(members),
             held: TaskSet::new(0),
             stopped: false,
+            subreaper: false,
             exit: None,
         }
     }
@@ -43,6 +45,21 @@ fn groups() -> &'static Slots<Local> {
 }
 fn here() -> &'static RefCell<Group> {
     &groups()[memory::bank()]
+}
+
+pub(crate) fn subreaper(set: Option<bool>) -> bool {
+    let mut group = here().borrow_mut();
+    if let Some(value) = set {
+        group.subreaper = value;
+    }
+    group.subreaper
+}
+
+pub(super) fn adopts(pid: u32) -> bool {
+    groups().iter().any(|cell| {
+        let g = cell.borrow();
+        g.pid == pid && g.subreaper && g.exit.is_none() && !g.members.is_empty()
+    })
 }
 
 pub(crate) fn pid(bank: usize) -> u32 {

@@ -158,10 +158,14 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
     count(0);
     let entry = SyscallEntry::aarch64(frame);
     let number = entry.dispatch_number();
-    let args = entry.args;
+    let mut args = entry.args;
     if exec::enabled() {
         if let Some(action) = process::seccomp::enter(frame, number, args) {
             return action;
+        }
+        // Linux takes an int option. BPF above sees the original register.
+        if number == 167 {
+            args[0] = args[0] as u32 as u64;
         }
         match memory::prepare(number, args, frame.sp) {
             Ok(true) => {
@@ -194,9 +198,7 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
         n if trames_kernel::credentials::credential_entry(n, args) && exec::enabled() => {
             process::credential(number, args)
         }
-        167 if exec::enabled() && matches!(args[0] as u32, 65 | 66) => memory::mdwe(args),
-        167 if exec::enabled() && matches!(args[0] as u32, 1 | 2) => process::parent_signal(args),
-        167 if exec::enabled() && matches!(args[0] as u32, 15 | 16) => process::task_name(args),
+        167 if exec::enabled() => process::prctl(args),
         129..=131 | 138 | 240 if exec::enabled() => schedule::family::send(number, args),
         133 | 137 if exec::enabled() => match process::wait_signal(number, args) {
             Ok(None) => {

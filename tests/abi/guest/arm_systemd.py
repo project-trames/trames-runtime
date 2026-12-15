@@ -488,7 +488,7 @@ def launch(runner, folder, ram, pid1=False, console=False, service=False, powero
                 raise ValueError('missing systemd poweroff action')
         if not re.search(rf'^POWER 1 {int(shutdown)} $', out, re.M) or data:
             raise ValueError(out)
-    allowed = {167, 220, 280} if manager else {280} if poweroff else set()
+    allowed = {220, 280} if manager else {280} if poweroff else set()
     if shutdown:
         allowed.add(230)  # mlockall
     if (status != (0x4d350101 if poweroff else 0x4d350000) or 'FAULT 0 0 0\n' not in out or not 0 < stack < 65536

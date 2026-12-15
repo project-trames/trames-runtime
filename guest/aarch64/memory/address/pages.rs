@@ -6,6 +6,44 @@ use super::*;
 use crate::exec::{ImagePage, PageData};
 
 mod maps;
+pub(super) mod names;
+pub(crate) use names::name_area;
+pub(crate) const AUX_BYTES: usize = 54 * 8;
+
+pub(crate) fn save_auxv<const N: usize>(aux: [u64; N]) {
+    // Linux arm64 AT_VECTOR_SIZE includes unused entries and AT_NULL.
+    const {
+        assert!(N * 8 <= AUX_BYTES);
+    }
+    with_map(|m| {
+        m.aux.fill(0);
+        for (slot, word) in m.aux.chunks_exact_mut(8).zip(aux) {
+            slot.copy_from_slice(&word.to_le_bytes());
+        }
+        m.aux_len = N * 8;
+    })
+}
+
+pub(crate) fn get_auxv(at: u64, length: u64) -> Result<u64, u32> {
+    let size = length.min(AUX_BYTES as u64) as usize;
+    if size != 0 {
+        // A user write may fault and reborrow the map.
+        let saved = with_map(|m| m.aux);
+        crate::memory::store(at, &saved[..size])?;
+    }
+    Ok(AUX_BYTES as u64)
+}
+
+pub(crate) fn thp(op: u64, value: u64, flags: u64) -> Result<u64, u32> {
+    with_map(|m| match op {
+        41 if flags == 0 || (value != 0 && flags == 2) => {
+            m.thp = (value != 0) as u8 | flags as u8;
+            Ok(0)
+        }
+        42 if value | flags == 0 => Ok(m.thp.into()),
+        _ => Err(22),
+    })
+}
 use crate::{
     files::Description,
     memory::{publish, USER, ZERO},
@@ -106,6 +144,10 @@ pub(super) struct Map {
     barriers: trames_kernel::barrier::SingleCpu,
     image: Option<crate::files::ExecFiles>,
     mdwe: Mdwe,
+    thp: u8,
+    aux: [u8; AUX_BYTES],
+    aux_len: usize,
+    names: Option<alloc::boxed::Box<names::Names>>,
     touched: Touched,
     files: usize,
     volume: usize,
@@ -195,6 +237,8 @@ impl Map {
         SERIAL.store(generation.wrapping_add(1), Relaxed);
         self.generation = generation as u64;
         self.image = None;
+        self.names = None;
+        self.aux_len = 0;
         self.barriers = Default::default();
         for range in self.touched.ranges() {
             self.mapped[range.clone()].fill(false);
@@ -332,10 +376,14 @@ pub(super) fn policy() -> Mdwe {
     with_map(|m| m.mdwe)
 }
 
-pub(super) fn reset(heap: u64, inherited: Mdwe) {
+pub(super) fn inherit() -> (Mdwe, u8) {
+    with_map(|m| (m.mdwe.inherited(), m.thp))
+}
+
+pub(super) fn reset(heap: u64, inherited: (Mdwe, u8)) {
     with_map(|m| {
         m.clear(owner_id());
-        m.mdwe = inherited;
+        (m.mdwe, m.thp) = inherited;
     });
     init_heap(heap);
 }
@@ -351,6 +399,10 @@ pub(super) fn fork(id: usize) {
         child.image = src.image.clone();
         child.barriers = src.barriers.fork();
         child.mdwe = src.mdwe.inherited();
+        child.thp = src.thp;
+        child.aux = src.aux;
+        child.aux_len = src.aux_len;
+        child.names = src.names.clone();
         child.touched = src.touched;
         child.heap = src.heap;
         child.current = src.current;
@@ -586,6 +638,9 @@ pub fn brk(addr: u64) -> Result<u64, u32> {
                 },
             );
         }
+        if new < old && m.forget(address(new)..address(old)).is_err() {
+            return Ok(m.current);
+        }
         for i in new..old {
             m.mapped[i] = false;
             m.set(i, EMPTY);
@@ -738,6 +793,9 @@ impl Mapping {
             Location::Dense(range, rights) => (range, rights),
         };
         with_map(|m| {
+            if req.fixed {
+                m.forget(address(range.start)..address(range.end))?;
+            }
             let first = range.start;
             let open = match &self.source {
                 Source::Volume(_, file, ..) | Source::Archive(_, file, _) => Some(file),
@@ -811,6 +869,9 @@ pub fn mapping(number: u32, a: [u64; 6]) -> Result<u64, u32> {
         }
         if number == 233 && a[2] != 4 {
             return Ok(0);
+        }
+        if edit == AnonymousEdit::Unmap {
+            m.forget(addr..addr + len)?;
         }
         for i in range {
             if edit == AnonymousEdit::Unmap {
