@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Identity page only until the high, supervisor-only TTBR1 mapping is live.
+.section .text.boot,"ax"
+.global _start
+_start:
+    msr daifset, #15
+    msr tpidr_el1, xzr
+    mov x0, #0x300000
+    msr cpacr_el1, x0
+    mov x0, #2
+    msr cntkctl_el1, x0
+    mov x0, #0x1000
+    msr ttbr0_el1, x0
+    mov x0, #0x2000
+    msr ttbr1_el1, x0
+    mov x0, #0x3510
+    movk x0, #0xb510, lsl #16
+    movk x0, #0x21, lsl #32
+    msr tcr_el1, x0
+    mov x0, #0x4ff
+    msr mair_el1, x0
+    isb
+    tlbi vmalle1
+    dsb sy
+    isb
+    movz x1, #:abs_g3:high_entry
+    movk x1, #:abs_g2_nc:high_entry
+    movk x1, #:abs_g1_nc:high_entry
+    movk x1, #:abs_g0_nc:high_entry
+    mov x0, #0xd805
+    movk x0, #0x34d4, lsl #16
+    msr sctlr_el1, x0
+    isb
+    br x1
+
+.section .text.entry,"ax"
+high_entry:
+    adr x0, vectors
+    msr vbar_el1, x0
+    msr ttbr0_el1, xzr
+    isb
+    tlbi vmalle1
+    dsb ish
+    isb
+    mov x0, #0xffff000000000000
+    movk x0, #0x10, lsl #16
+    ldr x1, [x0]
+    mov sp, x1
+    bl initial_fp
+    bl start_session
+
+.p2align 11
+vectors:
+    .rept 8
+        b unexpected
+        .balign 128
+    .endr
+    b sync_entry
+    .balign 128
+    .rept 7
+        b unexpected
+        .balign 128
+    .endr
+
+unexpected:
+    mrs x0, esr_el1
+    mrs x1, elr_el1
+    mrs x2, far_el1
+    mov x3, #0xbad1
+    b leave_vm
+.global leave_vm
+leave_vm:
+    mov x4, #0xffff000000000000
+    movk x4, #0x1000, lsl #16
+    mov x5, #0xffff000000000000
+    movk x5, #0x10, lsl #16
+    movk x5, #0x200
+    stp x0, x1, [x5]
+    stp x2, x3, [x5,#16]
+    mov x0, x3
+    dsb sy
+    str w0, [x4]
+    b .
+
+// x0 = Aarch64State, x1 = 528-byte vector scratch, x2 = ESR/FAR.
+// Return to the original Rust caller before selecting or parking any task.
+.global enter_el0
+enter_el0:
+    sub sp, sp, #128
+    stp x19, x20, [sp]
+    stp x21, x22, [sp,#16]
+    stp x23, x24, [sp,#32]
+    stp x25, x26, [sp,#48]
+    stp x27, x28, [sp,#64]
+    stp x29, x30, [sp,#80]
+    stp x0, x1, [sp,#96]
+    str x2, [sp,#112]
+    mov x0, x1
+    bl resume_fp
+    ldr x30, [sp,#96]
+    ldr x9, [x30,#248]
+    msr sp_el0, x9
+    ldr x9, [x30,#256]
+    msr elr_el1, x9
+    ldr w9, [x30,#264]
+    and x9, x9, #0xf0000000
+    orr x9, x9, #0x3c0
+    msr spsr_el1, x9
+    ldr x9, [x30,#272]
+    msr tpidr_el0, x9
+    xpairs ldp, x30
+    ldr x30, [x30,#240]
+    eret
+
+sync_entry:
+    sub sp, sp, #256
+    xpairs stp
+    str x30, [sp,#240]
+    ldr x0, [sp,#360]
+    bl snapshot_fp
+    ldr x30, [sp,#352]
+    xpairs ldp
+    xpairs stp, x30
+    ldr x9, [sp,#240]
+    mrs x10, sp_el0
+    stp x9, x10, [x30,#240]
+    mrs x9, elr_el1
+    str x9, [x30,#256]
+    mrs x9, spsr_el1
+    and x9, x9, #0xf0000000
+    str w9, [x30,#264]
+    mrs x9, tpidr_el0
+    str x9, [x30,#272]
+    add sp, sp, #256
+    ldr x9, [sp,#112]
+    mrs x10, esr_el1
+    mrs x11, far_el1
+    stp x10, x11, [x9]
+    clrex
+    ldp x19, x20, [sp]
+    ldp x21, x22, [sp,#16]
+    ldp x23, x24, [sp,#32]
+    ldp x25, x26, [sp,#48]
+    ldp x27, x28, [sp,#64]
+    ldp x29, x30, [sp,#80]
+    add sp, sp, #128
+    ret

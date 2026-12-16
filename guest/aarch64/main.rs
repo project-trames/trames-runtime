@@ -33,6 +33,7 @@ mod time;
 mod window;
 
 // EL1 device aliases live above the entire dynamic user window.
+const BOOT_ARENA: usize = 0x190000;
 const ENDPOINT: u64 = 512 << 20;
 static PREEMPT: Preemption = Preemption::new();
 // The same privileged CPU identity as scheduler and preemption state.
@@ -52,6 +53,7 @@ global_asm!(
     ".set kernel_simd, {simd}",
     ".set lose_q31, {negative}",
     ".set clobber_q, {clobber}",
+    include_str!("registers.S"),
     include_str!("entry.S"),
     endpoint = const ENDPOINT,
     clobber = const cfg!(clobber_q) as u8,

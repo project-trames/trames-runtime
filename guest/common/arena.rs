@@ -240,7 +240,7 @@ impl Arena {
         #[cfg(all(not(test), target_arch = "aarch64"))]
         {
             const _: () = assert!(CAPACITY == 0x20000);
-            0x190000 as *mut u8
+            super::BOOT_ARENA as *mut u8
         }
         #[cfg(any(test, not(target_arch = "aarch64")))]
         self.bytes.get().cast()

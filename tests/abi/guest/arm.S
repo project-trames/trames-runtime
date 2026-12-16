@@ -62,6 +62,17 @@ _start:
     str x2, [x19,#8192]
     adr x21, selector
     ldr w21, [x21]
+#ifdef SESSION_BOOT
+    // TTBR1 kernel text and the writable boot header are EL1-only.
+    mov x24, #0xffff000000000000
+    add x24, x24, #0x200000
+    cmp w21, #16
+    b.eq high_read
+    cmp w21, #17
+    b.eq high_write
+    cmp w21, #18
+    b.eq high_execute
+#endif
     cmp w21, #1
     b.eq privileged
     cmp w21, #7
@@ -279,6 +290,17 @@ stack_guard:
     mov x19, #0xef
     lsl x19, x19, #12
     b denied
+#ifdef SESSION_BOOT
+high_read:
+    ldr x0, [x24]
+    b fail
+high_write:
+    sub x24, x24, #0x100000
+    str xzr, [x24]
+    b fail
+high_execute:
+    br x24
+#endif
 privileged:
     mov x19, #0x400000
 denied:

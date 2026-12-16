@@ -31,7 +31,12 @@
 #endif
 
 enum { TEXT_IPA = 4 << 20, TEXT_VA = 260 << 20, TEXT_BYTES = 2 << 20,
-       RAM = TEXT_IPA + TEXT_BYTES, ENDPOINT = 6 << 20, CAPACITY = 10 << 20, BLOCK_BYTES = 2 << 20 };
+#ifdef SESSION_BOOT
+       RAM = 128 << 20, ENDPOINT = 256 << 20,
+#else
+       RAM = TEXT_IPA + TEXT_BYTES, ENDPOINT = 6 << 20,
+#endif
+       CAPACITY = 10 << 20, BLOCK_BYTES = 2 << 20 };
 static size_t volume_bytes = CAPACITY, index_bytes;
 
 // Optional diagnostics for a frozen PID 1. The single-vCPU launch leaves
@@ -599,7 +604,65 @@ static bool snapshot(int fd, unsigned char *ram, off_t start, off_t end) {
     return true;
 }
 
+#ifdef SESSION_BOOT
+// Same single-CPU HVF/KVM monitor, no launch devices or syscall handling.
+// A fresh page of entropy and wall clock are supplied at boot, never saved.
+static int session_boot(const char *path, unsigned scenario) {
+    unsigned char *memory = allocate_ram(false);
+    FILE *image = fopen(path, "rb");
+    if (!image || memory == MAP_FAILED) return 2;
+    size_t n = fread(memory, 1, RAM, image);
+    if (n < 0x200000 || ferror(image) || fgetc(image) != EOF) return 2;
+    fclose(image);
+    uint64_t *header = (uint64_t *)(memory + 0x100000);
+    struct timespec t;
+    if (header[2] != RAM || clock_gettime(CLOCK_REALTIME, &t)) return 2;
+    if (scenario) {
+        if (header[3] >= n || header[4] > n - header[3]) return 2;
+        unsigned char *user = memory + header[3];
+        size_t i = 0;
+        for (; i + 12 <= header[4]; ++i)
+            if (!memcmp(user + i, "M5armEL0", 8)) break;
+        if (i + 12 > header[4]) return 2;
+        memcpy(user + i + 8, &scenario, 4);
+    }
+    header[1] = t.tv_sec * UINT64_C(1000000000) + t.tv_nsec;
+    for (unsigned i = 0; i < 4096; i += 256)
+        if (getentropy(memory + 0x101000 + i, 256)) return 2;
+    uint64_t elapsed;
+    alarm(20);
+    uint32_t code = run(memory, &elapsed);
+    alarm(0);
+    uint64_t *report = header + 64;
+    printf("Session exit=%u a=%#llx b=%#llx c=%#llx bytes=%llu ns=%llu\n",
+           code, (unsigned long long)report[0], (unsigned long long)report[1],
+           (unsigned long long)report[2], (unsigned long long)header[7],
+           (unsigned long long)elapsed);
+    if (code >= 0xbad0) fprintf(stderr, "%.*s\n", 3072, memory + 0x100400);
+    if (code == 0xbad2) {
+        uint64_t off = report[0] - UINT64_C(0xffff000000000000);
+        if (off < RAM && report[1] <= RAM - off && report[1] < 4096)
+            fprintf(stderr, "panic at %.*s:%llu\n", (int)report[1], memory + off,
+                    (unsigned long long)report[2]);
+    }
+    if (report[3] != code || !report[0]) return 1;
+    if (scenario) return code == 139 && !header[7] ? 0 : 1;
+    // No new translation fault per getpid in the 4096-call loop.
+    return code == 37 && report[0] < 4096 && header[7] == 12 &&
+           !memcmp(memory + 0x100040, "Trames init\n", 12) ? 0 : 1;
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef SESSION_BOOT
+    if (argc == 2) return session_boot(argv[1], 0);
+    if (argc != 3) return 2;
+    const char *cases[] = { [2]="none", [3]="unmapped", [4]="nx", [5]="ro",
+                            [16]="kernel-read", [17]="kernel-write", [18]="kernel-exec" };
+    for (unsigned i = 0; i < sizeof(cases)/sizeof(*cases); ++i)
+        if (cases[i] && !strcmp(cases[i], argv[2])) return session_boot(argv[1], i);
+    return 2;
+#endif
     tty = argc == 3 && !strcmp(argv[2], "--tty");
 #ifdef GUEST_STORE
     if (argc == 7 && !strcmp(argv[2], "--forward-store")) authorized(argv[5], argv[6]);

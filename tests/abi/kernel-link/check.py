@@ -155,7 +155,7 @@ def inspect_locals(image, nm, cpus):
     raise RuntimeError(f'CPU-local storage must be zero-filled, writable and non-executable: {image}')
 
 
-def inspect_code(image, arch, *, guest=False, simd=False, avx=False):
+def inspect_code(image, arch, *, guest=False, simd=False, avx=False, cpus=None):
     libdir = subprocess.check_output(['rustc', '--print', 'target-libdir'], text=True).strip()
     tools = Path(libdir).parent / 'bin'
     suffix = '.exe' if sys.platform == 'win32' else ''
@@ -163,7 +163,7 @@ def inspect_code(image, arch, *, guest=False, simd=False, avx=False):
     dump = tools / ('llvm-objdump' + suffix)
     if not nm.exists() or not dump.exists():
         raise RuntimeError('install rustup component llvm-tools-preview for instruction checks')
-    inspect_locals(image, nm, 2 if guest else 3)
+    inspect_locals(image, nm, cpus if cpus is not None else (2 if guest else 3))
     if subprocess.check_output([nm, '-u', image], text=True).strip():
         raise RuntimeError(f'unresolved symbols in {image}')
     listing = subprocess.check_output([dump, '-d', '--no-show-raw-insn', image], text=True)

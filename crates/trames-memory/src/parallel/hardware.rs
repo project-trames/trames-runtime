@@ -301,21 +301,8 @@ impl View {
         if !self.hardware_mode {
             return;
         }
-        let token = self
-            .snapshot
-            .pages
-            .get(&address)
-            .copied()
-            .unwrap_or_else(|| {
-                let pointer = frame as *const Frame as usize;
-                debug_assert_eq!(pointer & crate::anonymous::TOKEN, 0);
-                pointer | crate::anonymous::TOKEN
-            });
-        self.remember_hardware_token(address, frame, token);
-    }
-    fn remember_hardware_token(&self, address: u64, frame: &Frame, token: usize) {
         let permissions = frame.permissions.admitted(frame.write_error.is_none());
-        let mut entry = Translation::new(address, token, permissions, false, 0);
+        let mut entry = Translation::new(address, frame, permissions, false, 0);
         if frame.charge.write_ready() {
             entry.tag |= Translation::RESIDENT;
         }
@@ -397,7 +384,7 @@ impl View {
                     let Some((owner, info)) = Self::retained_frame(frame) else {
                         return;
                     };
-                    self.remember_hardware_token(base, frame, index);
+                    self.remember_hardware_frame(base, frame);
                     if !visit(base, &owner, info) {
                         return;
                     }
@@ -433,8 +420,7 @@ impl View {
                         let Some((owner, info)) = Self::retained_frame(frame) else {
                             return false;
                         };
-                        let token = frame as *const Frame as usize | crate::anonymous::TOKEN;
-                        self.remember_hardware_token(base, frame, token);
+                        self.remember_hardware_frame(base, frame);
                         visit(base, &owner, info)
                     },
                 ) {

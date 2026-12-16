@@ -327,11 +327,9 @@ impl View {
                 if let Some(faults) = &self.snapshot.userfaults {
                     faults.check(address, access)?;
                 }
-                let pointer = frame as *const Frame as usize;
-                assert_eq!(pointer & crate::anonymous::TOKEN, 0);
                 let mut entry = Translation::new(
                     base,
-                    pointer | crate::anonymous::TOKEN,
+                    frame,
                     frame.permissions,
                     false,
                     frame.lazy_cpu_address(),
@@ -380,11 +378,9 @@ impl View {
         let permissions = frame.permissions.admitted(frame.write_error.is_none());
         // Slots reserve fixed 256-element chunks; a live Snapshot never moves
         // this Frame. Existing pointer tokens already cover anonymous Frames.
-        let pointer = frame as *const Frame as usize;
-        assert_eq!(pointer & crate::anonymous::TOKEN, 0);
         let mut entry = Translation::new(
             base,
-            pointer | crate::anonymous::TOKEN,
+            frame,
             permissions,
             false,
             if self.hardware_mode {

@@ -29,12 +29,20 @@ impl Entry {
     };
     pub(super) fn new(
         base: u64,
-        frame: usize,
+        frame: &Frame,
         permissions: Permissions,
         backed: bool,
         cpu: usize,
     ) -> Self {
-        let old = crate::Translation::new(base, frame, permissions, backed, cpu);
+        // Both explicit slots and pinned anonymous frames have stable
+        // addresses. Keep all bits, including EL1 high VAs and TBI tags.
+        let old = crate::Translation::new(
+            base,
+            frame as *const Frame as usize,
+            permissions,
+            backed,
+            cpu,
+        );
         Self {
             tag: old.tag,
             frame: old.frame,
@@ -186,14 +194,7 @@ impl View {
         let row = self.translations.entry(base);
         let old = row.get();
         if old.frame != entry.frame || old.tag & Translation::VALID == 0 {
-            let owner = (entry.frame & crate::anonymous::TOKEN != 0)
-                .then(|| {
-                    self.scoped_frames
-                        .borrow()
-                        .get(&(entry.frame & !crate::anonymous::TOKEN))
-                        .cloned()
-                })
-                .flatten();
+            let owner = self.scoped_frames.borrow().get(&entry.frame).cloned();
             if let Some(previous) = self.translations.replace_owner(base, owner) {
                 self.pin_frame(previous);
             }

@@ -874,14 +874,11 @@ impl Anonymous {
 impl Snapshot {
     #[inline]
     pub(super) fn frame_token(&self, token: usize) -> &Frame {
-        if token & crate::anonymous::TOKEN != 0 {
-            // SAFETY: pointers name this Snapshot's fixed-capacity explicit Frame
-            // chunks or the anonymous cache. Live mapping retirement pins
-            // withdrawn Frames until every View has invalidated old tokens.
-            unsafe { &*((token & !crate::anonymous::TOKEN) as *const Frame) }
-        } else {
-            &self.frames[token]
-        }
+        // SAFETY: only valid parallel Entries reach this point. Entry::new
+        // takes a Frame from this Snapshot's stable explicit chunks or a
+        // pinned anonymous allocation. Eviction moves its row owner to the
+        // current borrow scope before releasing the row.
+        unsafe { &*(token as *const Frame) }
     }
 }
 impl Memory {
