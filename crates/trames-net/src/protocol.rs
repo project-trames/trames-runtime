@@ -35,7 +35,7 @@ impl Driver {
         self.group.upgrade()?.borrow().clone()
     }
 }
-impl trames_shared::HostProtocol for Driver {
+impl trames_shared::Protocol for Driver {
     fn identity(&self) -> usize {
         self.group.as_ptr() as usize
     }
@@ -56,19 +56,20 @@ impl trames_shared::HostProtocol for Driver {
             return Ok((vec![], None));
         };
         let mut sources = Vec::new();
-        if let Some(link) = fabric.external_waiter() {
-            for source in link.sources() {
-                let source = WaitSource::Wire(source);
-                sources.push((source.identity(), source.open()?));
+        match fabric.external_waiter() {
+            Some(LinkWait::Local(s)) => {
+                sources.push(trames_shared::ProtocolSource::Local(s.ready.clone()))
             }
-        }
-        for (socket, _) in fabric.native_waiters() {
-            for source in socket.wait_interests() {
-                sources.push((source.identity(), source.open()?));
+            #[cfg(not(target_os = "none"))]
+            Some(LinkWait::Wire(w)) => {
+                for source in w.sources() {
+                    sources.push(WaitSource::Wire(source).protocol_source()?);
+                }
             }
+            None => (),
         }
-        sources.sort_unstable_by_key(|s| s.0);
-        sources.dedup_by_key(|s| s.0);
+        #[cfg(not(target_os = "none"))]
+        fabric.native_sources(&mut sources)?;
         Ok((
             sources,
             fabric

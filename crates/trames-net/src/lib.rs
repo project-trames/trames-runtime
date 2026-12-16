@@ -12,6 +12,12 @@ mod conntrack;
 mod direct_dns;
 mod dns;
 mod ethernet;
+#[cfg(not(target_os = "none"))]
+mod host_wait;
+#[cfg(not(target_os = "none"))]
+pub use host_wait::{wait, wait_with_fds, WaitSource};
+#[cfg(not(target_os = "none"))]
+pub use virtualnet::{WireSource, WireWait};
 mod hybrid;
 mod interfaces;
 mod native;
@@ -62,7 +68,7 @@ pub use native::{
     MSG_TRUNC,
 };
 pub use virtualnet::{
-    ExternalLink, Fabric, LinkStats, NetworkInfo, NetworkStats, WireSource, WireWait,
+    ExternalLink, Fabric, LinkSignal, LinkStats, LinkWait, NetworkInfo, NetworkStats,
 };
 type Result<T> = core::result::Result<T, NetError>;
 use trames_kernel_net::{linger_bytes, parse_linger};
@@ -250,7 +256,7 @@ impl Network {
     }
     /// A new Linux network namespace starts with an unconfigured, down lo and
     /// no external devices. Its stack never binds a host listener.
-    pub fn protocol(&self) -> Arc<dyn trames_shared::HostProtocol> {
+    pub fn protocol(&self) -> Arc<dyn trames_shared::Protocol> {
         self.1.driver.clone()
     }
     pub fn isolated(&self) -> Result<Self> {
@@ -597,58 +603,6 @@ macro_rules! delegate {
         }
     }
 }
-/// One original native observer, with stable identity across repeated waits.
-/// The handle keeps that identity allocated until its registration is retired.
-#[derive(Clone)]
-pub enum WaitSource {
-    Native(Arc<native::Socket>),
-    Link(Arc<trames_platform::NotifyReceiver>),
-    Wire(Arc<WireSource>),
-}
-impl WaitSource {
-    pub fn identity(&self) -> usize {
-        match self {
-            Self::Native(s) => Arc::as_ptr(s) as usize,
-            Self::Link(s) => Arc::as_ptr(s) as usize,
-            Self::Wire(s) => Arc::as_ptr(s) as usize,
-        }
-    }
-    pub fn drain(&self) {
-        match self {
-            Self::Native(s) => {
-                let _ = s.poll_epoch();
-            }
-            Self::Wire(s) => s.drain(),
-            Self::Link(_) => (),
-        }
-    }
-    fn fd(&self) -> trames_shared::io::Result<trames_platform::fd::OwnedFd> {
-        match self {
-            Self::Native(s) => s.wait_event_fd(),
-            Self::Link(s) => {
-                use trames_platform::fd::AsFd;
-                s.as_fd().try_clone_to_owned()
-            }
-            Self::Wire(s) => {
-                #[cfg(unix)]
-                {
-                    use trames_platform::fd::AsFd;
-                    s.as_fd().try_clone_to_owned()
-                }
-                #[cfg(windows)]
-                s.fd()
-            }
-        }
-    }
-    pub fn open(&self) -> trames_shared::io::Result<trames_shared::HostFd> {
-        let keep: Arc<dyn core::any::Any + Send + Sync> = match self {
-            Self::Native(s) => Arc::new(Arc::downgrade(s)),
-            Self::Link(s) => s.clone(),
-            Self::Wire(s) => s.clone(),
-        };
-        Ok(trames_shared::HostFd::retained(self.fd()?, keep))
-    }
-}
 impl Drop for Socket {
     fn drop(&mut self) {
         if let Some(inode) = self.proc_inode.get() {
@@ -890,46 +844,6 @@ impl Socket {
             SocketBackend::Hybrid(s) => s.poll_epoch(),
             SocketBackend::Virtual(s) => Some(s.poll_epoch()),
         }
-    }
-    /// Existing native edge observers and packet-stack timer for one retained
-    /// operation. Drain old edges before the deciding retry; no service thread.
-    pub fn wait_interests(&self) -> (Vec<WaitSource>, Option<Duration>) {
-        let _operation = self.operation.read_recursive();
-        let (mut native, fabric) = match &self.backend {
-            SocketBackend::Native(s) => (vec![s.clone()], None),
-            SocketBackend::Hybrid(s) => {
-                let (native, fabric) = s.waiters(5);
-                (native.into_iter().map(|(s, _)| s).collect(), fabric)
-            }
-            SocketBackend::Virtual(s) => (Vec::new(), Some(s.fabric())),
-            SocketBackend::Packet(_) | SocketBackend::Netlink(_) => (Vec::new(), None),
-        };
-        let delay = fabric.as_ref().map(|f| f.next_wait());
-        let external = fabric.as_ref().and_then(|f| f.external_waiter());
-        if let Some(fabric) = fabric {
-            native.extend(fabric.native_waiters().into_iter().map(|(s, _)| s));
-        }
-        let mut sources: Vec<_> = native
-            .into_iter()
-            .flat_map(|socket| socket.wait_interests())
-            .collect();
-        if let Some(link) = external {
-            sources.extend(link.sources().into_iter().map(WaitSource::Wire));
-        }
-        (sources, delay)
-    }
-    pub fn wait_sources(
-        &self,
-    ) -> trames_shared::io::Result<(Vec<trames_platform::fd::OwnedFd>, Option<Duration>)> {
-        let (sources, delay) = self.wait_interests();
-        let fds = sources
-            .into_iter()
-            .map(|source| {
-                source.drain();
-                source.fd()
-            })
-            .collect::<trames_shared::io::Result<Vec<_>>>()?;
-        Ok((fds, delay))
     }
     /// Timer of the original packet stack without duplicating native FDs.
     pub fn wait_delay(&self) -> Option<Duration> {
@@ -1557,71 +1471,6 @@ impl Socket {
         Ok((accepted, peer))
     }
 }
-pub fn wait(sockets: &[(Arc<Socket>, u16)], timeout: Duration) -> Result<()> {
-    wait_with_fds(sockets, &[], timeout)
-}
-/// Wait on native resources and network transports in the same idle executor.
-pub fn wait_with_fds(
-    sockets: &[(Arc<Socket>, u16)],
-    fds: &[trames_platform::fd::BorrowedFd<'_>],
-    timeout: Duration,
-) -> Result<()> {
-    let mut native = Vec::new();
-    let mut fabrics: Vec<Fabric> = Vec::new();
-    for (s, events) in sockets {
-        match &s.backend {
-            SocketBackend::Hybrid(s) => {
-                let (n, f) = s.waiters(*events);
-                if let Some(n) = n {
-                    native.push(n);
-                }
-                if let Some(f) = f {
-                    if !fabrics.iter().any(|other| other.same(&f)) {
-                        fabrics.push(f);
-                    }
-                }
-            }
-            SocketBackend::Packet(_) | SocketBackend::Netlink(_) => {}
-            SocketBackend::Native(s) => native.push((s.clone(), *events)),
-            SocketBackend::Virtual(s) => {
-                let f = s.fabric();
-                if !fabrics.iter().any(|other| other.same(&f)) {
-                    fabrics.push(f);
-                }
-            }
-        }
-    }
-    let mut duration = timeout;
-    for f in &fabrics {
-        f.tick();
-        duration = duration.min(f.next_wait());
-        native.extend(f.native_waiters());
-    }
-    use trames_platform::fd::AsFd;
-    let links: Vec<_> = fabrics.iter().filter_map(Fabric::external_waiter).collect();
-    let mut fds = fds.to_vec();
-    #[cfg(unix)]
-    fds.extend(links.iter().map(|link| link.as_fd()));
-    #[cfg(windows)]
-    let link_fds = links
-        .iter()
-        .flat_map(|link| link.sources())
-        .map(|source| WaitSource::Wire(source).fd())
-        .collect::<trames_shared::io::Result<Vec<_>>>()
-        .map_err(|_| NetError(5))?;
-    #[cfg(windows)]
-    fds.extend(link_fds.iter().map(AsFd::as_fd));
-    if native.is_empty() && fds.is_empty() {
-        std::thread::sleep(duration);
-    } else {
-        native::wait_with_fds(&native, &fds, duration)?;
-    }
-    for f in &fabrics {
-        f.tick();
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod routing_tests;
 

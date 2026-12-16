@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Private framed streams. Real backpressure and stable event readiness, no pump thread.
+use super::{ExternalLink, LinkWait, NetError};
 use crate::ethernet::Frame;
 use alloc::{collections::BTreeMap, collections::VecDeque, sync::Arc};
 use std::{path::Path, path::PathBuf};
@@ -15,6 +16,85 @@ use trames_shared::{io::IoSlice, io::Read};
 #[cfg(unix)]
 use trames_shared::{HostEvents, HostSubscription};
 use trames_shared::{HostFd, IoSignal, IoWake};
+impl ExternalLink for Wire {
+    fn local_id(&self) -> u8 {
+        self.id
+    }
+    fn send(&mut self, peer: Option<u8>, frame: Frame) -> usize {
+        if let Some(peer) = peer {
+            return usize::from(!self.enqueue(peer, frame));
+        }
+        let Ok(entries) = std::fs::read_dir(self.path.parent().unwrap()) else {
+            return 0;
+        };
+        let mut dropped = 0;
+        for entry in entries.flatten() {
+            if let Some(peer) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.strip_prefix('p'))
+                .and_then(|n| n.parse::<u8>().ok())
+                .filter(|p| *p != self.id && (2..=254).contains(p))
+            {
+                dropped += usize::from(!self.enqueue(peer, frame.clone()));
+            }
+        }
+        dropped
+    }
+    fn receive(&mut self, limit: usize, out: &mut Vec<(u8, Frame)>) {
+        self.receive_into(limit, out);
+    }
+    fn flush(&mut self) -> usize {
+        Wire::flush(self)
+    }
+    fn has_pending(&self) -> bool {
+        self.runnable()
+    }
+    fn waiter(&self) -> LinkWait {
+        LinkWait::Wire(self.wait.clone())
+    }
+    fn close(&mut self) {
+        self.close();
+    }
+}
+
+impl super::Fabric {
+    /// Attach a host-authorized private Trames network. The product owns its
+    /// directory/lease; bind is exclusive and never replaces a live endpoint.
+    pub fn attach(&self, directory: &std::path::Path, id: u8, nat: bool) -> super::Result<()> {
+        self.attach_named(directory, id, nat, None)
+    }
+    /// Host-owned DNS identity. Leases belong to the endpoint, including crash cleanup.
+    pub fn attach_named(
+        &self,
+        directory: &std::path::Path,
+        id: u8,
+        nat: bool,
+        name: Option<&str>,
+    ) -> super::Result<()> {
+        if !(2..=254).contains(&id) {
+            return Err(NetError(22));
+        }
+        let mut inner = self.0.borrow_mut();
+        if inner.external.is_some() {
+            return Err(NetError(16));
+        }
+        let path = directory.join(format!("p{id}"));
+        inner.external = Some(super::link::External {
+            link: Box::new(
+                Wire::bind_named(path, id, name)
+                    .map_err(|e| NetError(e.raw_os_error().unwrap_or(5) as u32))?,
+            ),
+            nat,
+        });
+        let directory = directory.to_owned();
+        inner.gateway.discovery = Some(Box::new(move |name| {
+            super::discovery::resolve(&directory, name)
+        }));
+        inner.uplink_changed();
+        Ok(())
+    }
+}
 const MAX_FRAME: usize = 65597;
 const QUEUE_BYTES: usize = 2 * crate::MAX_TRANSFER;
 const HELLO: [u8; 4] = *b"TL2\x01";

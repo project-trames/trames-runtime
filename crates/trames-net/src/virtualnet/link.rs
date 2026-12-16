@@ -3,6 +3,39 @@
 use super::*;
 use crate::ethernet::Frame;
 
+/// A resident producer signals the existing executor after publishing its
+/// frames. Only a standalone hosted FD wait needs a native notification pair.
+#[derive(Default)]
+pub struct LinkSignal {
+    pub(crate) ready: Arc<trames_shared::Readiness>,
+    #[cfg(not(target_os = "none"))]
+    pub(crate) mirror: std::sync::OnceLock<crate::host_wait::Mirror>,
+}
+impl LinkSignal {
+    pub fn wake(&self) {
+        self.ready.notify_atomic();
+        #[cfg(not(target_os = "none"))]
+        if let Some(mirror) = self.mirror.get() {
+            mirror.wake();
+        }
+    }
+}
+#[derive(Clone)]
+pub enum LinkWait {
+    Local(Arc<LinkSignal>),
+    #[cfg(not(target_os = "none"))]
+    Wire(Arc<WireWait>),
+}
+impl LinkWait {
+    pub fn wake(&self) {
+        match self {
+            Self::Local(s) => s.wake(),
+            #[cfg(not(target_os = "none"))]
+            Self::Wire(w) => w.wake(),
+        }
+    }
+}
+
 /// An owned uplink. Frames retain their existing shared storage. `None` floods
 /// to peers; a learned peer targets that endpoint. Methods never block or spawn
 /// workers. `has_pending` means runnable work, not a blocked transmit queue.
@@ -12,7 +45,7 @@ pub trait ExternalLink: Send {
     fn receive(&mut self, limit: usize, out: &mut Vec<(u8, Frame)>);
     fn flush(&mut self) -> usize;
     fn has_pending(&self) -> bool;
-    fn waiter(&self) -> Arc<WireWait>;
+    fn waiter(&self) -> LinkWait;
     fn close(&mut self);
 }
 pub(super) struct External {
@@ -35,48 +68,6 @@ impl Drop for External {
         self.link.close();
     }
 }
-impl ExternalLink for wire::Wire {
-    fn local_id(&self) -> u8 {
-        self.id
-    }
-    fn send(&mut self, peer: Option<u8>, frame: Frame) -> usize {
-        if let Some(peer) = peer {
-            return usize::from(!self.enqueue(peer, frame));
-        }
-        let Ok(entries) = std::fs::read_dir(self.path.parent().unwrap()) else {
-            return 0;
-        };
-        let mut dropped = 0;
-        for entry in entries.flatten() {
-            if let Some(peer) = entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.strip_prefix('p'))
-                .and_then(|n| n.parse::<u8>().ok())
-                .filter(|p| *p != self.id && (2..=254).contains(p))
-            {
-                dropped += usize::from(!self.enqueue(peer, frame.clone()));
-            }
-        }
-        dropped
-    }
-    fn receive(&mut self, limit: usize, out: &mut Vec<(u8, Frame)>) {
-        self.receive_into(limit, out);
-    }
-    fn flush(&mut self) -> usize {
-        wire::Wire::flush(self)
-    }
-    fn has_pending(&self) -> bool {
-        self.runnable()
-    }
-    fn waiter(&self) -> Arc<WireWait> {
-        self.wait.clone()
-    }
-    fn close(&mut self) {
-        self.close();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,7 +79,7 @@ mod tests {
     }
     struct MemoryLink {
         state: Arc<parking_lot::Mutex<State>>,
-        wait: Arc<WireWait>,
+        wait: Arc<LinkSignal>,
     }
     impl ExternalLink for MemoryLink {
         fn local_id(&self) -> u8 {
@@ -109,8 +100,8 @@ mod tests {
         fn has_pending(&self) -> bool {
             !self.state.lock().incoming.is_empty()
         }
-        fn waiter(&self) -> Arc<WireWait> {
-            self.wait.clone()
+        fn waiter(&self) -> LinkWait {
+            LinkWait::Local(self.wait.clone())
         }
         fn close(&mut self) {
             self.state.lock().closed = true;
@@ -119,8 +110,27 @@ mod tests {
     #[test]
     fn memory_uplink_preserves_raw_l2_broadcast_learning_and_teardown_without_paths() {
         let state = Arc::new(parking_lot::Mutex::new(State::default()));
-        let wait = WireWait::new().unwrap();
+        let wait = Arc::<LinkSignal>::default();
         let fabric = Fabric::new().unwrap();
+        let n = crate::Network::virtual_network(&fabric, 2, NetworkMode::Outbound).unwrap();
+        use trames_shared::{HostProtocols, IoSignal, IoWake};
+        #[derive(Default)]
+        struct Task(HostProtocols);
+        impl IoWake for Task {
+            fn wake_io(&self, signal: &Arc<IoSignal>) {
+                assert!(self.0.wake(signal));
+            }
+        }
+        let task = Arc::<Task>::default();
+        let target: Arc<dyn IoWake> = task.clone();
+        task.0.register(n.protocol(), Arc::downgrade(&target));
+        let progress = || {
+            task.0
+                .progress(&|| panic!("resident uplink opened a native descriptor"))
+                .unwrap()
+        };
+        progress();
+        assert!(!task.0.due());
         fabric
             .attach_link(
                 Box::new(MemoryLink {
@@ -130,6 +140,12 @@ mod tests {
                 false,
             )
             .unwrap();
+        assert!(task.0.due());
+        progress();
+        assert!(task.0.due());
+        progress();
+        assert!(!task.0.due());
+        assert!(task.0.external());
         let rejected = Arc::new(parking_lot::Mutex::new(State::default()));
         assert_eq!(
             fabric.attach_link(
@@ -142,7 +158,7 @@ mod tests {
             Err(NetError(16))
         );
         assert!(rejected.lock().closed);
-        let n = crate::Network::virtual_network(&fabric, 2, NetworkMode::Outbound).unwrap();
+
         let raw = n.socket(17, 3, 3u16.to_be() as u32).unwrap();
         raw.bind_bytes(&crate::packet_socket::address(2, 3, 0, [0; 6]))
             .unwrap();
@@ -161,12 +177,17 @@ mod tests {
         };
         send(peer, b"unknown");
         assert_eq!(state.lock().sent.last().unwrap().0, None);
+        progress();
+        assert!(!task.0.due());
         state
             .lock()
             .incoming
             .push((3, Frame::build(peer, ours, 0x88b5, b"learn")));
         wait.wake();
-        fabric.tick();
+        assert!(task.0.due());
+        progress();
+        assert!(state.lock().incoming.is_empty());
+        assert!(wait.mirror.get().is_none());
         let mut received = false;
         while let Ok(packet) = raw.recv(2048, 0) {
             received |= &packet.data[14..] == b"learn";

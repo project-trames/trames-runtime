@@ -99,7 +99,7 @@ impl DescriptorFactory {
     pub fn task_resource_context(&self, tid: u32) -> Option<CgroupResourceContext> {
         CgroupTask::context_for(&self.cgroups, tid)
     }
-    pub fn network_protocol(&self) -> Arc<dyn trames_shared::HostProtocol> {
+    pub fn network_protocol(&self) -> Arc<dyn trames_shared::Protocol> {
         self.network.protocol()
     }
     pub fn files(&self) -> &SharedFiles {

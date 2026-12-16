@@ -3,28 +3,13 @@
 use crate::io;
 use crate::prelude::*;
 use crate::time::Instant;
-use crate::{HostEvents, HostFd, HostSubscription, IoSignal, IoSubscription, IoWake, Readiness};
+use crate::{HostEvents, IoSignal, IoWake};
+use crate::{Protocol as HostProtocol, ProtocolEntry as Entry};
+#[cfg(test)]
+use crate::{ProtocolInterests, ProtocolSource, Readiness};
 use alloc::{collections::BTreeMap, collections::BTreeSet, sync::Arc, sync::Weak};
 use core::{sync::atomic::AtomicBool, sync::atomic::Ordering::Relaxed};
 use std::sync::Mutex;
-pub type ProtocolInterests = (Vec<(usize, HostFd)>, Option<Instant>);
-
-/// Owns transport state only. Never add task, CPU, memory or syscall authority.
-pub trait HostProtocol: Send + Sync {
-    fn identity(&self) -> usize;
-    fn alive(&self) -> bool;
-    fn changed(&self) -> Arc<Readiness>;
-    fn progress(&self, signal: &Arc<IoSignal>) -> io::Result<()>;
-    fn interests(&self) -> io::Result<ProtocolInterests>;
-}
-struct Entry {
-    protocol: Arc<dyn HostProtocol>,
-    signal: Arc<IoSignal>,
-    _changed: IoSubscription,
-    sources: BTreeMap<usize, HostSubscription>,
-    deadline: Option<Instant>,
-    armed: bool,
-}
 #[derive(Default)]
 pub struct HostProtocols {
     entries: Mutex<BTreeMap<usize, Arc<Mutex<Entry>>>>,
@@ -42,23 +27,12 @@ impl HostProtocols {
         if entries.contains_key(&id) {
             return;
         }
-        let signal = IoSignal::new(0, target);
-        let changed = protocol.changed().subscribe(&signal);
+        let entry = Entry::new(protocol, target);
         self.signals
             .lock()
             .unwrap()
-            .insert(Arc::as_ptr(&signal) as usize);
-        entries.insert(
-            id,
-            Arc::new(Mutex::new(Entry {
-                protocol,
-                signal,
-                _changed: changed,
-                sources: BTreeMap::new(),
-                deadline: None,
-                armed: false,
-            })),
-        );
+            .insert(Arc::as_ptr(entry.signal()) as usize);
+        entries.insert(id, Arc::new(Mutex::new(entry)));
         self.dirty.store(true, Relaxed);
     }
     pub fn wake(&self, signal: &Arc<IoSignal>) -> bool {
@@ -115,33 +89,20 @@ impl HostProtocols {
         let mut external = false;
         for (id, entry) in entries {
             let mut e = entry.lock().unwrap();
-            if !e.protocol.alive() {
+            if !e.alive() {
                 self.signals
                     .lock()
                     .unwrap()
-                    .remove(&(Arc::as_ptr(&e.signal) as usize));
+                    .remove(&(Arc::as_ptr(e.signal()) as usize));
                 retired.push(id);
                 continue;
             }
-            if !e.armed || e.signal.ready() || e.deadline.is_some_and(|d| d <= Instant::now()) {
-                e.signal.reset();
-                e.protocol.progress(&e.signal)?;
-                let (sources, next) = e.protocol.interests()?;
-                let ids: BTreeSet<_> = sources.iter().map(|(id, _)| *id).collect();
-                e.sources.retain(|id, _| ids.contains(id));
-                for (id, fd) in sources {
-                    if let Some(s) = e.sources.get(&id) {
-                        s.rearm()?;
-                    } else {
-                        let s = events()?.subscribe(fd, false, &e.signal)?;
-                        e.sources.insert(id, s);
-                    }
-                }
-                e.deadline = next;
-                e.armed = true;
+            if let Err(error) = e.progress(events) {
+                self.dirty.store(true, Relaxed);
+                return Err(error);
             }
-            external |= !e.sources.is_empty();
-            deadline = match (deadline, e.deadline) {
+            external |= e.has_sources();
+            deadline = match (deadline, e.deadline()) {
                 (Some(a), Some(b)) => Some(core::cmp::min(a, b)),
                 (a, b) => a.or(b),
             };
@@ -217,7 +178,7 @@ mod tests {
                     .map(|s| {
                         s.as_fd()
                             .try_clone_to_owned()
-                            .map(|fd| vec![(1, fd.into())])
+                            .map(|fd| vec![ProtocolSource::Native(1, fd.into())])
                     })
                     .transpose()?
                     .unwrap_or_default(),

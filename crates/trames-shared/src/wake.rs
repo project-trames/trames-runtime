@@ -10,8 +10,7 @@ use alloc::{
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 pub trait IoWake: Send + Sync {
-    #[cfg(feature = "hosted")]
-    fn register_protocol(&self, _protocol: Arc<dyn crate::HostProtocol>) -> crate::io::Result<()> {
+    fn register_protocol(&self, _protocol: Arc<dyn crate::Protocol>) -> crate::io::Result<()> {
         Ok(())
     }
     fn wake_io(&self, signal: &Arc<IoSignal>);

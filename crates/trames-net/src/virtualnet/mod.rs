@@ -6,15 +6,18 @@ use crate::shared_state::{Cell, State as SharedState};
 use crate::socket_quota::{Quota, Reservation};
 use core::ops::Deref;
 use trames_shared::prelude::*;
+#[cfg(not(target_os = "none"))]
 mod discovery;
 mod ethernet;
 mod multicast;
+#[cfg(not(target_os = "none"))]
 mod wire;
 use trames_shared::flows;
+#[cfg(not(target_os = "none"))]
 pub use wire::{WireSource, WireWait};
 mod gateway;
 mod link;
-pub use link::ExternalLink;
+pub use link::{ExternalLink, LinkSignal, LinkWait};
 #[cfg(test)]
 mod icmp_tests;
 pub(crate) mod packet;
@@ -692,37 +695,6 @@ impl Fabric {
             revision: 0,
         }))))
     }
-    /// Attach a host-authorized private Trames network. The product owns its
-    /// directory/lease; bind is exclusive and never replaces a live endpoint.
-    pub fn attach(&self, directory: &std::path::Path, id: u8, nat: bool) -> Result<()> {
-        self.attach_named(directory, id, nat, None)
-    }
-    /// Host-owned DNS identity. Leases belong to the endpoint, including crash cleanup.
-    pub fn attach_named(
-        &self,
-        directory: &std::path::Path,
-        id: u8,
-        nat: bool,
-        name: Option<&str>,
-    ) -> Result<()> {
-        if !(2..=254).contains(&id) {
-            return Err(NetError(22));
-        }
-        let mut inner = self.0.borrow_mut();
-        if inner.external.is_some() {
-            return Err(NetError(16));
-        }
-        let path = directory.join(format!("p{id}"));
-        inner.external = Some(link::External {
-            link: Box::new(
-                wire::Wire::bind_named(path, id, name)
-                    .map_err(|e| NetError(e.raw_os_error().unwrap_or(5) as u32))?,
-            ),
-            nat,
-        });
-        inner.gateway.discovery = Some(directory.to_owned());
-        Ok(())
-    }
     /// Attach a trusted host-provided uplink without filesystem discovery.
     /// NAT policy belongs to the attachment, independent of L2 transport.
     pub fn attach_link(&self, uplink: Box<dyn ExternalLink>, nat: bool) -> Result<()> {
@@ -735,6 +707,7 @@ impl Fabric {
             return Err(NetError(16));
         }
         inner.external = Some(uplink);
+        inner.uplink_changed();
         Ok(())
     }
     pub(crate) fn bind_driver(&self, changed: &Arc<trames_shared::Readiness>) {
@@ -748,13 +721,11 @@ impl Fabric {
         }
     }
     pub(crate) fn protocol_tick(&self) {
-        for (socket, _) in self.native_waiters() {
-            for source in socket.wait_interests() {
-                source.drain();
-            }
-        }
+        #[cfg(not(target_os = "none"))]
+        self.drain_native();
         let mut inner = self.0.borrow_mut();
         inner.driver_maintenance = true;
+        #[cfg(not(target_os = "none"))]
         if let Some(wire) = &inner.external {
             wire.waiter().drain();
         }
@@ -815,24 +786,28 @@ impl Fabric {
         }
         next
     }
-    pub(super) fn external_waiter(&self) -> Option<Arc<WireWait>> {
+    pub(super) fn external_waiter(&self) -> Option<LinkWait> {
         self.0.borrow().external.as_ref().map(|e| e.waiter())
     }
     pub fn publish(&self, host: SocketAddr, guest: SocketAddr, kind: u32) -> Result<()> {
         let mut i = self.0.borrow_mut();
         i.gateway.publish(host, guest, kind)?;
-        i.revision = i.revision.wrapping_add(1);
-        if let Some(link) = &i.external {
-            link.waiter().wake();
+        i.uplink_changed();
+        let wake = i.external.as_ref().map(|link| link.waiter());
+        drop(i);
+        if let Some(wait) = wake {
+            wait.wake();
         }
         Ok(())
     }
     pub fn unpublish(&self, host: SocketAddr, kind: u32) -> Result<()> {
         let mut i = self.0.borrow_mut();
         i.gateway.unpublish(host, kind)?;
-        i.revision = i.revision.wrapping_add(1);
-        if let Some(link) = &i.external {
-            link.waiter().wake();
+        i.uplink_changed();
+        let wake = i.external.as_ref().map(|link| link.waiter());
+        drop(i);
+        if let Some(wait) = wake {
+            wait.wake();
         }
         Ok(())
     }
@@ -966,6 +941,7 @@ impl Fabric {
     }
     pub(super) fn tick(&self) {
         let mut inner = self.0.borrow_mut();
+        #[cfg(not(target_os = "none"))]
         if let Some(wire) = &inner.external {
             wire.waiter().drain();
         }
@@ -1028,6 +1004,10 @@ impl crate::shared_state::AfterUnlock for Inner {
     }
 }
 impl Inner {
+    fn uplink_changed(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.driver_dirty = true;
+    }
     fn now(&self) -> smoltcp::time::Instant {
         smoltcp::time::Instant::from_millis(
             self.started.elapsed().as_millis().min(i64::MAX as u128) as i64,

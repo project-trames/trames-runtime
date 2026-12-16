@@ -92,8 +92,9 @@ struct Published {
     kind: u32,
     peers: BTreeMap<SocketAddr, SocketHandle>,
 }
+type NameResolver = Box<dyn Fn(&str) -> Option<u8> + Send + Sync>;
 pub(super) struct Gateway {
-    pub discovery: Option<std::path::PathBuf>,
+    pub discovery: Option<NameResolver>,
     pub node: Box<Node>,
     published: Vec<Published>,
     next_port: u16,
@@ -1068,7 +1069,7 @@ impl Gateway {
                     || self
                         .discovery
                         .as_ref()
-                        .is_some_and(|dir| super::discovery::resolve(dir, &q.name) == Some(id))
+                        .is_some_and(|resolve| resolve(&q.name) == Some(id))
                 {
                     vec![v4(id).into(), v6(id).into()]
                 } else {
@@ -1080,7 +1081,7 @@ impl Gateway {
             // domains. An unknown short name retains the native DNS fallback.
             self.discovery
                 .as_ref()
-                .and_then(|dir| super::discovery::resolve(dir, &q.name))
+                .and_then(|resolve| resolve(&q.name))
                 .map(|id| vec![v4(id).into(), v6(id).into()])
                 .or_else(|| q.name.ends_with(".trames").then(Vec::new))
         } else {
