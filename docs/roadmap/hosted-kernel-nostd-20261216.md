@@ -105,6 +105,8 @@
 
 [第 327 批](../validation/common-kernel-hosted-net-admission-20261216.md)统一 socket 创建规则、网络策略、连接和错误状态。仍需迁移原生 I/O、同步及外部设备接线。
 
+[第 328 批](../validation/common-kernel-hosted-entropy-20261216.md)统一随机源、UUID 和 getrandom 跨页进度，取消 Hosted 的固定 1 MiB 上限。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
