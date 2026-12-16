@@ -99,6 +99,8 @@
 
 [第 324 批](../validation/common-kernel-hosted-elf-loads-20261216.md)两种部署共用 ELF 映射计划，按程序头顺序处理页覆盖和 BSS。网络继续移植现有 Native、Virtual 和 Hybrid 后端及网络命名空间、路由和过滤功能。网络栈 v2 留待后续迭代。
 
+[第 325 批](../validation/common-kernel-hosted-net-events-20261216.md)网络协议等待支持本地队列与原生描述符，完整网络栈还需迁移原生 I/O、DNS 和同步设施。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
