@@ -121,6 +121,8 @@
 
 [第 335 批](../validation/common-kernel-hosted-tun-queues-20261216.md)TUN/TAP 发送队列采用通用发布和短临界区，Netlink 与 ioctl 共用动态队列长度，移除独立的字节上限。
 
+[第 336 批](../validation/common-kernel-hosted-net-records-20261216.md)直接 DNS 与双栈 UDP 错误队列复用常驻队列，解析器截止时间接入等待路径。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
