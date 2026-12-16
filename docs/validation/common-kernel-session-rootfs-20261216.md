@@ -37,12 +37,19 @@
 
 ## 复现和边界
 
-在 Runtime 根目录按[上批步骤](common-kernel-session-el1-20261216.md)生成 Release 内核和监控器。Debian 使用[原引导目录及探针](common-kernel-guest-arm-debian-20261214.md)和 [memfd 探针](common-kernel-guest-arm-memfd-20261216.md)。Linux 可另加 `--native`。
+在 Runtime 根目录按[上批步骤](common-kernel-session-el1-20261216.md)生成 Release 内核和监控器。Debian 使用[原引导目录及探针](common-kernel-guest-arm-debian-20261214.md)和 [memfd 探针](common-kernel-guest-arm-memfd-20261215.md)。Linux 可另加 `--native`。
 
 ```sh
 python3 -B tests/abi/guest/arm_session_check.py "$alpine" --kernel target/session/kernel --monitor ./session-monitor
 python3 -B tests/abi/guest/arm_session_check.py "$debian" --debian-probe "$probe" --memfd "$memfd" --kernel target/session/kernel --monitor ./session-monitor
 ./session-monitor target/session/session.ram preempt-fp
+```
+
+单独运行自选的动态程序时，传入 tar 根目录镜像、环境变量和参数。监控器在 `CAPTURE` 行报告退出码、标准输出和标准错误的字节数，随后按顺序输出两段原始数据。
+
+```sh
+python3 -B tests/abi/guest/arm_session.py target/session-alpine --rootfs "$alpine" --env PATH=/bin:/usr/bin --argv /bin/sh -c 'cat /etc/alpine-release'
+./session-monitor target/session-alpine/session.ram --capture
 ```
 
 当前是可信单 vCPU 启动环境，测试板内存 128 MiB。启动档案与导入后的可写 VFS 都占用 RAM。无截止时间的外部唤醒、多核、持久卷、网络设备、图形与 amd64 特权部署仍待接入。原入口仍有存储、设备和多核调用方。这里没有验证完整 Debian 桌面、Windows WHPX 或产品性能。
