@@ -265,6 +265,13 @@ impl Network {
         self.1.driver.clone()
     }
     pub fn isolated(&self) -> Result<Self> {
+        self.new_isolated(None)
+    }
+    /// Retain the creator's accounting receipt through final socket teardown.
+    pub fn isolated_with_owner(&self, owner: Arc<dyn Send + Sync>) -> Result<Self> {
+        self.new_isolated(Some(owner))
+    }
+    fn new_isolated(&self, owner: Option<Arc<dyn Send + Sync>>) -> Result<Self> {
         let mode = match &self.0 {
             Backend::Native(n) => n.mode(),
             Backend::Virtual(n) => n.mode(),
@@ -277,7 +284,7 @@ impl Network {
             shared.as_ref().unwrap().clone()
         };
         let loopback = alloc::sync::Arc::new(netdev::Loopback::new(false));
-        let namespace = Arc::new(self.1.isolated(loopback.clone())?);
+        let namespace = Arc::new(self.1.isolated(loopback.clone(), owner));
         let view = netdev::View {
             graph: namespace.graph.clone(),
             namespace: namespace.id(),

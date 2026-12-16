@@ -126,3 +126,30 @@ fn last_release_and_new_creator_can_race_on_secondary_accounts() {
     });
     assert!(limits.charge(1, None).is_ok());
 }
+
+#[test]
+fn resource_kinds_account_each_creator_up_the_user_namespace_chain() {
+    use trames_kernel_files::credentials::namespace::quota::Kind;
+    let root = Arc::new(Limits::<Directory>::new(2));
+    let child = Arc::new(Limits::<Directory>::new(2));
+    let parent = root.charge(41, None).unwrap();
+    let sibling = root.charge(41, None).unwrap();
+    for kind in Kind::ALL.into_iter().filter(|k| *k != Kind::User) {
+        root.set_for(kind, 1);
+        let first = child.charge_for(kind, 10, Some(&parent)).unwrap();
+        assert!(matches!(
+            child.charge_for(kind, 11, Some(&sibling)),
+            Err(28)
+        ));
+        let other = root.charge_for(kind, 42, None).unwrap();
+        root.set_for(kind, 0);
+        drop(first);
+        assert!(matches!(root.charge_for(kind, 41, None), Err(28)));
+        root.set_for(kind, 1);
+        child.set_for(kind, 1);
+        let second = child.charge_for(kind, 11, Some(&sibling)).unwrap();
+        assert!(matches!(root.charge_for(kind, 42, None), Err(28)));
+        drop((other, second));
+        assert!(root.charge_for(kind, 41, None).is_ok());
+    }
+}

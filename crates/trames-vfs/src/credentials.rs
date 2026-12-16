@@ -896,7 +896,9 @@ impl Vfs {
         {
             return Err(Errno(13));
         }
-        if mode & 2 != 0 && path.as_ref() == sysctl::MAX_USER_NAMESPACES && self.uses_pseudo(&path)
+        if mode & 2 != 0
+            && user_namespace::NamespaceKind::at(&path).is_some()
+            && self.uses_pseudo(&path)
         {
             if mode & 1 == 0 && self.credentials.has_local_cap(capabilities::SYS_RESOURCE) {
                 return Ok(());

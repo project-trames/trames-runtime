@@ -145,3 +145,28 @@ fn unchanged_native_refresh_does_not_wait_for_topology_readers() {
     assert_eq!(graph.read().unwrap().device(1, 2).unwrap().mtu, 1400);
     assert_ne!(graph.read().unwrap().revision(), revision);
 }
+
+#[test]
+fn namespace_topology_and_automatic_names_grow_past_legacy_slots() {
+    let root = crate::Network::new(crate::NetworkMode::Loopback);
+    let children: Vec<_> = (0..270).map(|_| root.isolated().unwrap()).collect();
+    let graph = &root.1.graph;
+    let id = children.last().unwrap().namespace_id();
+    let peer = children[0].namespace_id();
+    {
+        let mut g = graph.write().unwrap();
+        for i in 0..270 {
+            g.create_dummy(id, format!("test{i}").as_bytes()).unwrap();
+        }
+        assert_eq!(
+            g.automatic_name(id, "test", Some(b"test270")).unwrap(),
+            b"test271"
+        );
+        assert_eq!(g.automatic_name(peer, "test", None).unwrap(), b"test0");
+        g.create_veth(id, b"a", peer, b"b").unwrap();
+        assert_eq!(g.devices(id).len(), 272);
+    }
+    drop(children);
+    assert!(graph.read().unwrap().devices(id).is_empty());
+    assert!(graph.read().unwrap().devices(peer).is_empty());
+}

@@ -583,6 +583,7 @@ impl MountData {
     }
 }
 pub(super) struct Table {
+    charge: Option<user_namespace::NamespaceCharge>,
     pub(super) user_namespace: UserNamespace,
     pub id: u64,
     // The guest volume (/dev/vda1 at boot) is mounted at this namespace's
@@ -601,6 +602,7 @@ pub(super) struct Table {
 impl Table {
     fn new(root: Arc<Mount>, mounts: Vec<Arc<Mount>>) -> Result<Self> {
         Ok(Self {
+            charge: None,
             root_parent_id: new_mount_id()?,
             user_namespace: UserNamespace::default(),
             id: NEXT_NAMESPACE.fetch_add(1, Ordering::Relaxed),
@@ -620,6 +622,7 @@ impl Table {
         Self {
             user_namespace: table.user_namespace.clone(),
             id: table.id,
+            charge: None,
             root_parent_id: table.root_parent_id,
             root: project(&table.root),
             mounts: table.mounts.iter().map(&mut project).collect(),
@@ -1493,6 +1496,7 @@ impl Vfs {
         self.unshare_mounts_locked()
     }
     pub(super) fn unshare_mounts_locked(&mut self) -> Result<()> {
+        let charge = self.charge_namespace(user_namespace::NamespaceKind::Mount)?;
         let old = self.mounts.as_ref().ok_or(Errno(22))?.0.borrow();
         // Linux copy_mnt_ns omits mount-namespace nsfs bindings and everything
         // mounted on them. Retaining an older namespace here would defeat the
@@ -1550,6 +1554,7 @@ impl Vfs {
         let original_admin = old.admin.clone();
         drop(old);
         let mut table = Table::new(root, mounts)?;
+        table.charge = Some(charge);
         let _publication = self
             .mount_registry
             .publishing(&original_admin, &table.mounts);

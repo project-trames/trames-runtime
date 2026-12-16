@@ -55,6 +55,8 @@ pub(super) struct UserSpace {
     limits: Arc<UserNamespaceLimits>,
     charges: quota::Charges<CreatorAccounts>,
 }
+pub(super) use quota::Kind as NamespaceKind;
+pub(super) type NamespaceCharge = quota::Charges<CreatorAccounts>;
 pub(super) type UserNamespaceLimits = quota::Limits<CreatorAccounts>;
 
 #[derive(Default)]
@@ -245,6 +247,19 @@ impl Vfs {
             .user_namespace_limits
             .get_or_init(|| Arc::new(UserNamespaceLimits::new((MAX_TASKS / 2) as u32)))
             .clone()
+    }
+
+    pub(super) fn charge_namespace(
+        &self,
+        kind: user_namespace::NamespaceKind,
+    ) -> Result<NamespaceCharge> {
+        self.user_namespace_limits()
+            .charge_for(
+                kind,
+                self.credentials.euid,
+                self.credentials.user_namespace.child().map(|n| &n.charges),
+            )
+            .map_err(Errno)
     }
 
     pub fn unshare_user(&mut self) -> Result<()> {

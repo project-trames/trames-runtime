@@ -51,7 +51,6 @@ fn tcp_errno(failure: tcp::Failure) -> u32 {
 }
 pub use trames_kernel_net::transport::{LinkStats, NetworkInfo, NetworkStats};
 const BUFFER: usize = 65536;
-const MAX_ENVIRONMENTS: usize = 256;
 #[derive(Clone)]
 pub struct Fabric(Arc<FabricState<Inner>>);
 struct InjectedPacket {
@@ -824,9 +823,6 @@ impl Fabric {
         if i.nodes.values().any(|n| n.id == id) {
             return Err(NetError(98));
         }
-        if i.nodes.len() >= MAX_ENVIRONMENTS {
-            return Err(NetError(105));
-        }
         let key = i.next_node;
         i.next_node = i.next_node.checked_add(1).ok_or(NetError(105))?;
         let info = NetworkInfo {
@@ -868,9 +864,6 @@ impl Fabric {
         loopback_up: alloc::sync::Arc<crate::netdev::Loopback>,
     ) -> Result<Network> {
         let mut i = self.0.borrow_mut();
-        if i.nodes.len() >= MAX_ENVIRONMENTS {
-            return Err(NetError(28));
-        }
         let key = i.next_node;
         i.next_node = i.next_node.checked_add(1).ok_or(NetError(28))?;
         let mut node = make_node(2, i.now())?;

@@ -45,7 +45,6 @@ mod ipv6;
 #[path = "netdev_policy.rs"]
 mod policy;
 pub(crate) use policy::{Context as RouteContext, Entry as PolicyRoute, Rule};
-const MAX_LINKS: usize = 256;
 // Each veth additionally has one link-local address slot on its interface.
 const MAX_ADDRESSES: usize = 8;
 const MAX_ROUTES: usize = 64;
@@ -442,9 +441,6 @@ impl Topology {
         }
         out
     }
-    pub fn can_add_space(&self) -> bool {
-        self.devices.len() < MAX_LINKS
-    }
     pub fn add_space(&mut self, id: u64, lo: Option<Arc<Loopback>>, info: Option<NetworkInfo>) {
         self.changed();
         self.next = self.next.max(3);
@@ -760,9 +756,23 @@ impl Topology {
             .ok_or(NetError(19))
     }
     pub fn automatic_name(&self, id: u64, kind: &str, reserved: Option<&[u8]>) -> Result<Vec<u8>> {
-        for i in 0..=MAX_LINKS {
+        // Only names in this namespace can conflict. Include the peer
+        // being prepared, plus the reserved name of a direct interface.
+        let mut used: BTreeSet<&[u8]> = self
+            .devices
+            .range((id, 0)..=(id, u32::MAX))
+            .map(|(_, link)| link.name.as_slice())
+            .collect();
+        used.extend(reserved);
+        if self.spaces.get(&id).is_some_and(|space| space.direct) {
+            used.insert(b"eth0");
+        }
+        for i in 0..=used.len() {
             let name = format!("{kind}{i}").into_bytes();
-            if Some(name.as_slice()) != reserved && self.name_available(id, &name, None).is_ok() {
+            if name.len() > 15 {
+                break;
+            }
+            if !used.contains(name.as_slice()) && self.name_available(id, &name, None).is_ok() {
                 return Ok(name);
             }
         }
@@ -783,18 +793,15 @@ impl Topology {
             return Err(NetError(22));
         }
         if self
-            .devices(id)
-            .iter()
-            .any(|d| d.name == name && Some(d.index) != except)
+            .devices
+            .range((id, 0)..=(id, u32::MAX))
+            .any(|(_, d)| d.name == name && Some(d.index) != except)
         {
             return Err(NetError(17));
         }
         Ok(())
     }
     fn allocate(&mut self) -> Result<u32> {
-        if self.devices.len() >= MAX_LINKS {
-            return Err(NetError(28));
-        }
         let i = self.next;
         self.next = self.next.checked_add(1).ok_or(NetError(28))?;
         Ok(i)
@@ -850,7 +857,7 @@ impl Topology {
         peer_ns: u64,
         peer_name: &[u8],
     ) -> Result<(u32, u32)> {
-        // Validate both ends and quota before either is published.
+        // Validate both endpoints and reserve index space before publishing either.
         self.name_available(id, name, None)?;
         self.name_available(peer_ns, peer_name, None)?;
         if id == peer_ns && name == peer_name {
@@ -859,7 +866,7 @@ impl Topology {
         if !self.spaces.contains_key(&peer_ns) {
             return Err(NetError(2));
         }
-        if self.devices.len() + 2 > MAX_LINKS || self.next.checked_add(2).is_none() {
+        if self.next.checked_add(2).is_none() {
             return Err(NetError(28));
         }
         let a = self.new_device(id, name, DeviceKind::Veth { peer: 0 })?;

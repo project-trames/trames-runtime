@@ -2323,7 +2323,11 @@ impl Vfs {
                 return Ok(Some((file(format!("{}\n", self.perf_settings().get(setting)).into_bytes()), 0o100644)));
             }
             sysctl::PTRACE_SCOPE => return Ok(Some((file(format!("{}\n", self.pid_namespace().ptrace_scope()).into_bytes()), 0o100644))),
-            sysctl::MAX_USER_NAMESPACES => return Ok(Some((file(format!("{}\n", self.user_namespace_limits().max()).into_bytes()), 0o100644))),
+            name if name.starts_with(b"/proc/sys/user/") => {
+                if let Some(kind) = user_namespace::NamespaceKind::at(name) {
+                    return Ok(Some((file(format!("{}\n", self.user_namespace_limits().max_for(kind)).into_bytes()), 0o100644)));
+                }
+            }
             name if name.starts_with(b"/proc/sys/fs/protected_") => {
                 return Ok(sysctl::Protection::at(name).map(|kind| (file(format!("{}\n", self.namei_policy.get(kind)).into_bytes()), 0o100644)));
             }
@@ -3201,7 +3205,7 @@ impl Vfs {
                 b"file-nr".to_vec(),
                 b"suid_dumpable".to_vec(),
             ],
-            b"/proc/sys/user" => vec![b"max_user_namespaces".to_vec()],
+            b"/proc/sys/user" => user_namespace::NamespaceKind::ALL.map(|kind| kind.name().to_vec()).into(),
             b"/proc/sys/vm" => vec![
                 b"overcommit_memory".to_vec(),
                 b"mmap_min_addr".to_vec(),

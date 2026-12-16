@@ -14,6 +14,7 @@ pub(super) struct PidSpace {
     pub(super) proc_super: std::sync::OnceLock<Arc<fs_data::PseudoSuper>>,
     inode: u64,
     parent: Option<PidNamespace>,
+    _charge: Option<user_namespace::NamespaceCharge>,
     depth: usize,
     ptrace_scope: Arc<core::sync::atomic::AtomicU32>,
     state: State,
@@ -51,19 +52,21 @@ impl Default for PidNamespace {
 }
 impl PidNamespace {
     fn new(parent: Option<Self>, registry: Arc<Mutex<Vec<Weak<PidSpace>>>>) -> Result<Self> {
-        Self::with_owner(parent, registry, UserNamespace::default())
+        Self::with_owner(parent, registry, UserNamespace::default(), None)
     }
     fn with_owner(
         parent: Option<Self>,
         registry: Arc<Mutex<Vec<Weak<PidSpace>>>>,
         user_namespace: UserNamespace,
+        charge: Option<user_namespace::NamespaceCharge>,
     ) -> Result<Self> {
         let depth = parent.as_ref().map_or(0, |p| p.0.depth + 1);
         let mut all = registry.lock().unwrap();
         all.retain(|p| p.strong_count() != 0);
-        if depth > 32 || all.len() >= 128 {
+        if depth > 32 {
             return Err(Errno(28));
         }
+        all.try_reserve(1).map_err(|_| Errno(12))?;
         let inode = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| Errno(28))?;
@@ -79,6 +82,7 @@ impl PidNamespace {
             state: State::default(),
             maps: Mutex::default(),
             registry: registry.clone(),
+            _charge: charge,
         }));
         all.push(Arc::downgrade(&n.0));
         Ok(n)
@@ -303,6 +307,7 @@ impl Vfs {
             Some(self.pid_ns.clone()),
             self.pid_ns.0.registry.clone(),
             self.credentials.user_namespace.clone(),
+            Some(self.charge_namespace(user_namespace::NamespaceKind::Pid)?),
         )?;
         Ok(())
     }
@@ -675,7 +680,7 @@ mod tests {
         assert!(b.is_dead());
     }
     #[test]
-    fn depth_and_live_namespace_quotas_release_without_unbounded_registry_growth() {
+    fn depth_is_bounded_but_siblings_grow_and_registry_reclaims_dead_entries() {
         let root = PidNamespace::default();
         let mut at = root.clone();
         for _ in 0..32 {
@@ -687,13 +692,10 @@ mod tests {
         ));
         drop(at);
         let mut held = Vec::new();
-        for _ in 0..127 {
+        for _ in 0..300 {
             held.push(PidNamespace::new(Some(root.clone()), root.0.registry.clone()).unwrap());
         }
-        assert!(matches!(
-            PidNamespace::new(Some(root.clone()), root.0.registry.clone()),
-            Err(Errno(28))
-        ));
+        assert_eq!(root.0.registry.lock().unwrap().len(), 301);
         held.clear();
         for _ in 0..256 {
             let n = PidNamespace::new(Some(root.clone()), root.0.registry.clone()).unwrap();

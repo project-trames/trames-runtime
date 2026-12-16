@@ -8,20 +8,13 @@ pub use task_credentials::namespace::transition::CLONE_NEWCGROUP;
 pub use task_credentials::namespace::transition::CLONE_NEWIPC;
 pub use task_credentials::namespace::transition::CLONE_NEWNET;
 pub use task_credentials::namespace::transition::CLONE_NEWUTS;
-const MAX_NAMESPACES: usize = 128;
+use user_namespace::{NamespaceCharge, NamespaceKind};
 static NEXT_INODE: AtomicU64 = AtomicU64::new(0xf000_0000);
 
-fn reserve_namespace(live: &core::sync::atomic::AtomicUsize) -> Result<u64> {
-    live.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-        (n < MAX_NAMESPACES).then_some(n + 1)
-    })
-    .map_err(|_| Errno(28))?;
+fn next_inode() -> Result<u64> {
     NEXT_INODE
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .map_err(|_| {
-            live.fetch_sub(1, Ordering::Relaxed);
-            Errno(28)
-        })
+        .map_err(|_| Errno(28))
 }
 
 /// A network identity owns both its IP stack and abstract Unix address space.
@@ -32,7 +25,7 @@ pub(super) struct RootNetwork {
     inode: u64,
     pub network: SharedCell<trames_net::Network>,
     pub local: Arc<SharedCell<ipc::LocalNamespace>>,
-    live: Arc<core::sync::atomic::AtomicUsize>,
+    _charge: Option<Arc<NamespaceCharge>>,
 }
 impl Default for RootNetwork {
     fn default() -> Self {
@@ -42,13 +35,8 @@ impl Default for RootNetwork {
             inode: NEXT_INODE.fetch_add(1, Ordering::Relaxed),
             network: SharedCell::default(),
             local: Arc::default(),
-            live: Arc::new(core::sync::atomic::AtomicUsize::new(1)),
+            _charge: None,
         }
-    }
-}
-impl Drop for RootNetwork {
-    fn drop(&mut self) {
-        self.live.fetch_sub(1, Ordering::Relaxed);
     }
 }
 pub(super) struct IpcNamespace {
@@ -59,7 +47,7 @@ pub(super) struct IpcNamespace {
     inode: u64,
     pub mqueue: std::sync::OnceLock<FsHandle>,
     pub queue_accounts: Arc<posix_mq::Accounts>,
-    live: Arc<core::sync::atomic::AtomicUsize>,
+    _charge: Option<NamespaceCharge>,
 }
 impl Default for IpcNamespace {
     fn default() -> Self {
@@ -71,13 +59,8 @@ impl Default for IpcNamespace {
             inode: NEXT_INODE.fetch_add(1, Ordering::Relaxed),
             mqueue: Default::default(),
             queue_accounts: Default::default(),
-            live: Arc::new(core::sync::atomic::AtomicUsize::new(1)),
+            _charge: None,
         }
-    }
-}
-impl Drop for IpcNamespace {
-    fn drop(&mut self) {
-        self.live.fetch_sub(1, Ordering::Relaxed);
     }
 }
 pub(super) struct CgroupNamespace {
@@ -85,7 +68,7 @@ pub(super) struct CgroupNamespace {
     inode: u64,
     pub root: Option<NodeRef>,
     pub path: Vec<u8>,
-    live: Arc<core::sync::atomic::AtomicUsize>,
+    _charge: Option<NamespaceCharge>,
 }
 pub(super) fn relative_cgroup_path(root: &[u8], path: &[u8]) -> Vec<u8> {
     if root == b"/" {
@@ -113,19 +96,13 @@ impl Default for CgroupNamespace {
             inode: NEXT_INODE.fetch_add(1, Ordering::Relaxed),
             root: None,
             path: b"/".to_vec(),
-            live: Arc::new(core::sync::atomic::AtomicUsize::new(1)),
+            _charge: None,
         }
-    }
-}
-impl Drop for CgroupNamespace {
-    fn drop(&mut self) {
-        self.live.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 #[derive(Default)]
 struct UtsFamily {
-    live: core::sync::atomic::AtomicUsize,
     // The kernel has one poll counter per sysctl table entry. Names themselves
     // belong to each UTS namespace, notifications span this guest kernel.
     changes: [std::sync::OnceLock<Arc<readiness::ProcEvents>>; 2],
@@ -134,12 +111,8 @@ struct Uts {
     pub(super) user_namespace: UserNamespace,
     inode: u64,
     names: std::sync::Mutex<[Vec<u8>; 2]>,
+    _charge: Option<NamespaceCharge>,
     family: Arc<UtsFamily>,
-}
-impl Drop for Uts {
-    fn drop(&mut self) {
-        self.family.live.fetch_sub(1, Ordering::Relaxed);
-    }
 }
 #[derive(Clone)]
 pub struct UtsNamespace(Arc<Uts>);
@@ -151,29 +124,20 @@ impl Default for UtsNamespace {
 }
 impl UtsNamespace {
     fn new(names: [Vec<u8>; 2], family: Arc<UtsFamily>) -> Result<Self> {
-        Self::with_owner(names, family, UserNamespace::default())
+        Self::with_owner(names, family, UserNamespace::default(), None)
     }
     fn with_owner(
         names: [Vec<u8>; 2],
         family: Arc<UtsFamily>,
         user_namespace: UserNamespace,
+        charge: Option<NamespaceCharge>,
     ) -> Result<Self> {
-        family
-            .live
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < MAX_NAMESPACES).then_some(n + 1)
-            })
-            .map_err(|_| Errno(28))?;
-        let inode = NEXT_INODE
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| {
-                family.live.fetch_sub(1, Ordering::Relaxed);
-                Errno(28)
-            })?;
+        let inode = next_inode()?;
         Ok(Self(Arc::new(Uts {
             user_namespace,
             inode,
             names: std::sync::Mutex::new(names),
+            _charge: charge,
             family,
         })))
     }
@@ -210,11 +174,12 @@ impl UtsNamespace {
             *offset += bytes.len() as u64;
         }
     }
-    fn copy(&self, owner: UserNamespace) -> Result<Self> {
+    fn copy(&self, owner: UserNamespace, charge: NamespaceCharge) -> Result<Self> {
         Self::with_owner(
             self.0.names.lock().unwrap().clone(),
             self.0.family.clone(),
             owner,
+            Some(charge),
         )
     }
     pub(super) fn label(&self) -> Vec<u8> {
@@ -544,22 +509,20 @@ impl Vfs {
         if !self.credentials.has_local_cap(capabilities::SYS_ADMIN) {
             return Err(Errno(1));
         }
-        let live = self.root_network.live.clone();
-        let inode = reserve_namespace(&live)?;
-        let network = match self.network.isolated() {
-            Ok(network) => network,
-            Err(error) => {
-                live.fetch_sub(1, Ordering::Relaxed);
-                return Err(Errno(error.0));
-            }
-        };
+        let charge = Arc::new(self.charge_namespace(NamespaceKind::Network)?);
+        let inode = next_inode()?;
+        // Sockets can keep the stack alive after the last nsfs handle closes.
+        let network = self
+            .network
+            .isolated_with_owner(charge.clone())
+            .map_err(|e| Errno(e.0))?;
         self.root_network = Arc::new(RootNetwork {
             user_namespace: self.credentials.user_namespace.clone(),
             sys_super: Default::default(),
             inode,
             network: SharedCell::new(network.clone()),
             local: Arc::default(),
-            live,
+            _charge: Some(charge),
         });
         self.network = network;
         Ok(())
@@ -568,8 +531,8 @@ impl Vfs {
         if !self.credentials.has_local_cap(capabilities::SYS_ADMIN) {
             return Err(Errno(1));
         }
-        let live = self.ipc_namespace.live.clone();
-        let inode = reserve_namespace(&live)?;
+        let charge = self.charge_namespace(NamespaceKind::Ipc)?;
+        let inode = next_inode()?;
         self.ipc_namespace = Arc::new(IpcNamespace {
             messages: Default::default(),
             semaphores: Default::default(),
@@ -578,7 +541,7 @@ impl Vfs {
             inode,
             mqueue: Default::default(),
             queue_accounts: self.ipc_namespace.queue_accounts.clone(),
-            live,
+            _charge: Some(charge),
         });
         Ok(())
     }
@@ -589,18 +552,15 @@ impl Vfs {
         if !self.credentials.has_local_cap(capabilities::SYS_ADMIN) {
             return Err(Errno(1));
         }
-        let live = self.cgroup_namespace.live.clone();
-        if live.load(Ordering::Relaxed) >= MAX_NAMESPACES {
-            return Err(Errno(28));
-        }
+        let charge = self.charge_namespace(NamespaceKind::Cgroup)?;
         let (path, root) = self.cgroup_root_for_namespace(target)?;
-        let inode = reserve_namespace(&live)?;
+        let inode = next_inode()?;
         self.cgroup_namespace = Arc::new(CgroupNamespace {
             user_namespace: self.credentials.user_namespace.clone(),
             inode,
             root: Some(root),
             path,
-            live,
+            _charge: Some(charge),
         });
         Ok(())
     }
@@ -611,7 +571,10 @@ impl Vfs {
         if !self.credentials.has_local_cap(capabilities::SYS_ADMIN) {
             return Err(Errno(1));
         }
-        self.uts = self.uts.copy(self.credentials.user_namespace.clone())?;
+        self.uts = self.uts.copy(
+            self.credentials.user_namespace.clone(),
+            self.charge_namespace(NamespaceKind::Uts)?,
+        )?;
         Ok(())
     }
     pub fn set_uts_name(&mut self, domain: bool, name: &[u8]) -> Result<()> {
@@ -1176,7 +1139,8 @@ mod tests {
         let mut v = Vfs::default();
         let root = v.uts_capability();
         let old = v.namespace_snapshot().uts;
-        let quota = v.uts.0.family.clone();
+        let quota = v.user_namespace_limits();
+        quota.set_for(NamespaceKind::Uts, 1);
         v.unshare_uts().unwrap();
         let isolated = v.uts_capability();
         std::thread::scope(|scope| {
@@ -1185,7 +1149,7 @@ mod tests {
         });
         assert_eq!(v.uts_name(false), b"private-worker");
         assert_eq!(root.names()[0], b"original-worker");
-        assert_eq!(quota.live.load(Ordering::Relaxed), 2);
+        assert!(old.upgrade().is_some());
         v.credentials = Credentials::user(1000, 1000);
         let denied = v.uts_capability();
         std::thread::spawn(move || {
@@ -1195,27 +1159,31 @@ mod tests {
         .join()
         .unwrap();
         assert!(old.upgrade().is_none());
-        assert_eq!(quota.live.load(Ordering::Relaxed), 1);
         drop(v);
+        assert!(matches!(
+            quota.charge_for(NamespaceKind::Uts, 0, None),
+            Err(28)
+        ));
         std::thread::spawn(move || drop(isolated)).join().unwrap();
-        assert_eq!(quota.live.load(Ordering::Relaxed), 0);
+        assert!(quota.charge_for(NamespaceKind::Uts, 0, None).is_ok());
     }
     #[test]
     fn concurrent_namespace_reservations_do_not_exceed_quota() {
         let ns = UtsNamespace::default();
-        let mut retained = Vec::new();
-        for _ in 1..MAX_NAMESPACES - 1 {
-            retained.push(ns.copy(ns.0.user_namespace.clone()).unwrap());
-        }
+        let limits = Arc::new(user_namespace::UserNamespaceLimits::new(1));
         let gate = Arc::new(std::sync::Barrier::new(8));
         let results = std::thread::scope(|scope| {
             let mut threads = Vec::new();
             for _ in 0..8 {
                 let ns = ns.clone();
+                let limits = limits.clone();
                 let gate = gate.clone();
                 threads.push(scope.spawn(move || {
                     gate.wait();
-                    ns.copy(ns.0.user_namespace.clone())
+                    let charge = limits
+                        .charge_for(NamespaceKind::Uts, 0, None)
+                        .map_err(Errno)?;
+                    ns.copy(ns.0.user_namespace.clone(), charge)
                 }));
             }
             threads
@@ -1228,9 +1196,8 @@ mod tests {
             .iter()
             .filter_map(|r| r.as_ref().err())
             .all(|e| *e == Errno(28)));
-        assert_eq!(ns.0.family.live.load(Ordering::Relaxed), MAX_NAMESPACES);
         std::thread::spawn(move || drop(results)).join().unwrap();
-        assert!(ns.copy(ns.0.user_namespace.clone()).is_ok());
+        assert!(limits.charge_for(NamespaceKind::Uts, 0, None).is_ok());
     }
     #[test]
     fn namespace_fd_pins_identity_across_unshare_and_setns() {
@@ -1283,10 +1250,82 @@ mod tests {
         v.close(fd).unwrap();
     }
     #[test]
+    fn namespace_sysctls_set_independent_live_limits() {
+        for kind in NamespaceKind::ALL {
+            let mut v = Vfs::default();
+            snapshot(&mut v);
+            let mut path = b"/proc/sys/user/".to_vec();
+            path.extend_from_slice(kind.name());
+            let fd = v.open_at(AT_FDCWD, &path, 2, 0).unwrap();
+            assert_eq!(
+                v.read(fd, 32).unwrap(),
+                format!("{}\n", MAX_TASKS / 2).as_bytes()
+            );
+            v.seek(fd, 0, 0).unwrap();
+            assert_eq!(v.write(fd, b"2147483648\n"), Err(Errno(22)));
+            v.write(fd, b"0\n").unwrap();
+            for other in NamespaceKind::ALL {
+                assert_eq!(
+                    v.user_namespace_limits().max_for(other),
+                    if other == kind {
+                        0
+                    } else {
+                        (MAX_TASKS / 2) as u32
+                    }
+                );
+            }
+            let create = match kind {
+                NamespaceKind::Network => Vfs::unshare_net,
+                NamespaceKind::Mount => Vfs::unshare_mounts,
+                NamespaceKind::Ipc => Vfs::unshare_ipc,
+                NamespaceKind::Cgroup => Vfs::unshare_cgroup,
+                NamespaceKind::Uts => Vfs::unshare_uts,
+                NamespaceKind::Pid => Vfs::unshare_pid,
+                NamespaceKind::User => Vfs::unshare_user,
+            };
+            assert_eq!(create(&mut v), Err(Errno(28)), "{kind:?}");
+            v.seek(fd, 0, 0).unwrap();
+            v.write(fd, b"1\n").unwrap();
+            assert_eq!(create(&mut v), Ok(()), "{kind:?}");
+        }
+    }
+    #[test]
+    fn namespace_sysctls_are_scoped_to_the_opening_user_namespace() {
+        let mut v = Vfs::default();
+        snapshot(&mut v);
+        let path = b"/proc/sys/user/max_uts_namespaces";
+        let root = v.open_at(AT_FDCWD, path, 2, 0).unwrap();
+        v.write(root, b"1\n").unwrap();
+        v.unshare_user().unwrap();
+        let child = v.open_at(AT_FDCWD, path, 2, 0).unwrap();
+        assert_eq!(v.read(child, 32).unwrap(), b"2147483647\n");
+        v.seek(root, 0, 0).unwrap();
+        assert_eq!(v.read(root, 32).unwrap(), b"1\n");
+        v.seek(root, 0, 0).unwrap();
+        assert_eq!(v.write(root, b"2\n"), Err(Errno(13)));
+        v.unshare_uts().unwrap();
+        assert_eq!(v.unshare_uts(), Err(Errno(28)));
+    }
+    #[test]
+    fn network_namespace_charge_survives_setns_until_last_socket_closes() {
+        let mut v = Vfs::default();
+        v.configure_network(NetworkMode::Loopback).unwrap();
+        snapshot(&mut v);
+        let root = v.open_at(AT_FDCWD, b"/proc/self/ns/net", 0, 0).unwrap();
+        v.user_namespace_limits().set_for(NamespaceKind::Network, 1);
+        v.unshare_net().unwrap();
+        let socket = v.socket(2, 2, 0).unwrap();
+        v.setns(root, CLONE_NEWNET).unwrap();
+        assert_eq!(v.unshare_net(), Err(Errno(28)));
+        v.close(socket).unwrap();
+        v.unshare_net().unwrap();
+    }
+    #[test]
     fn namespace_quota_is_released_with_last_object_reference() {
         let mut v = Vfs::default();
         let mut retained = Vec::new();
-        for _ in 1..MAX_NAMESPACES {
+        v.user_namespace_limits().set_for(NamespaceKind::Uts, 300);
+        for _ in 0..300 {
             retained.push(v.uts.clone());
             v.unshare_uts().unwrap();
         }

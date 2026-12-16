@@ -23,7 +23,49 @@ impl Registry for RefCell<Accounts> {
     }
 }
 
+/// Separate Linux ucounts resources. Only namespaces with a creation path
+/// are listed. UIDs are kernel identities, never remapped on release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    User,
+    Mount,
+    Pid,
+    Uts,
+    Ipc,
+    Network,
+    Cgroup,
+}
+impl Kind {
+    pub const ALL: [Self; 7] = [
+        Self::User,
+        Self::Mount,
+        Self::Pid,
+        Self::Uts,
+        Self::Ipc,
+        Self::Network,
+        Self::Cgroup,
+    ];
+    pub const fn name(self) -> &'static [u8] {
+        match self {
+            Self::User => b"max_user_namespaces",
+            Self::Mount => b"max_mnt_namespaces",
+            Self::Pid => b"max_pid_namespaces",
+            Self::Uts => b"max_uts_namespaces",
+            Self::Ipc => b"max_ipc_namespaces",
+            Self::Network => b"max_net_namespaces",
+            Self::Cgroup => b"max_cgroup_namespaces",
+        }
+    }
+    pub fn at(path: &[u8]) -> Option<Self> {
+        let name = path.strip_prefix(b"/proc/sys/user/")?;
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+}
+
 pub struct Limits<R> {
+    buckets: [Bucket<R>; Kind::ALL.len()],
+}
+struct Bucket<R> {
     maximum: AtomicU32,
     // The first valid UID owns an inline counter for this namespace's life.
     // Never recycle it: a returning UID must not acquire two counters.
@@ -35,49 +77,55 @@ pub struct Limits<R> {
 impl<R: Registry> Limits<R> {
     pub fn new(max: u32) -> Self {
         Self {
-            maximum: AtomicU32::new(max),
-            first: AtomicU32::new(u32::MAX),
-            used: AtomicU32::new(0),
-            others: R::default(),
+            buckets: Kind::ALL.map(|_| Bucket {
+                maximum: AtomicU32::new(max),
+                first: AtomicU32::new(u32::MAX),
+                used: AtomicU32::new(0),
+                others: R::default(),
+            }),
         }
     }
+    fn bucket(&self, kind: Kind) -> &Bucket<R> {
+        &self.buckets[kind as usize]
+    }
+    pub fn max_for(&self, kind: Kind) -> u32 {
+        self.bucket(kind).maximum.load(Relaxed)
+    }
+    pub fn set_for(&self, kind: Kind, max: u32) {
+        self.bucket(kind).maximum.store(max, Relaxed);
+    }
     pub fn max(&self) -> u32 {
-        self.maximum.load(Relaxed)
+        self.max_for(Kind::User)
     }
     pub fn set(&self, max: u32) {
-        self.maximum.store(max, Relaxed);
+        self.set_for(Kind::User, max)
     }
 
-    fn increment(&self, used: &AtomicU32) -> Result<()> {
-        used.try_update(Relaxed, Relaxed, |n| (n < self.max()).then(|| n + 1))
-            .map(|_| ())
-            .map_err(|_| 28)
-    }
-
-    fn acquire(self: &Arc<Self>, uid: u32) -> Result<Charge<R>> {
+    fn acquire(self: &Arc<Self>, kind: Kind, uid: u32) -> Result<Charge<R>> {
+        let bucket = self.bucket(kind);
         if uid == u32::MAX {
             return Err(1);
         }
-        let first = match self.first.load(Relaxed) {
-            u32::MAX => self
+        let first = match bucket.first.load(Relaxed) {
+            u32::MAX => bucket
                 .first
                 .compare_exchange(u32::MAX, uid, Relaxed, Relaxed)
                 .map_or_else(|old| old, |_| uid),
             id => id,
         };
         let other = if first == uid {
-            self.increment(&self.used)?;
+            bucket.increment(&bucket.used)?;
             None
         } else {
-            Some(self.others.with(|users| {
+            Some(bucket.others.with(|users| {
                 let count = match users.0.get(&uid) {
                     Some(count) => {
-                        self.increment(count)?;
+                        bucket.increment(count)?;
                         count.clone()
                     }
                     None => {
                         let count = Arc::new(AtomicU32::new(0));
-                        self.increment(&count)?;
+                        bucket.increment(&count)?;
                         users.0.insert(uid, count.clone());
                         count
                     }
@@ -87,6 +135,8 @@ impl<R: Registry> Limits<R> {
         };
         Ok(Charge {
             limits: self.clone(),
+            kind,
+            uid,
             other,
         })
     }
@@ -94,17 +144,47 @@ impl<R: Registry> Limits<R> {
     /// Charge the immediate parent under the new creator, then each
     /// ancestor under its original creator. A failed prefix unwinds via Drop.
     pub fn charge(self: &Arc<Self>, uid: u32, parent: Option<&Charges<R>>) -> Result<Charges<R>> {
+        self.charge_for(Kind::User, uid, parent)
+    }
+
+    /// Each ancestor's creator is taken from the immutable user-namespace
+    /// chain. Other resource types have independent counters for that UID.
+    pub fn charge_for(
+        self: &Arc<Self>,
+        kind: Kind,
+        uid: u32,
+        parent: Option<&Charges<R>>,
+    ) -> Result<Charges<R>> {
         let ancestors = parent.map_or(&[][..], |p| p.0.as_slice());
-        let mut charges = Vec::with_capacity(1 + ancestors.len());
-        charges.push(self.acquire(uid)?);
+        let mut charges = Vec::new();
+        charges
+            .try_reserve_exact(1 + ancestors.len())
+            .map_err(|_| 12u32)?;
+        charges.push(self.acquire(kind, uid)?);
         for ancestor in ancestors {
-            ancestor.limits.increment(ancestor.counter())?;
+            if kind != ancestor.kind {
+                charges.push(ancestor.limits.acquire(kind, ancestor.uid)?);
+                continue;
+            }
+            ancestor.limits.bucket(kind).increment(ancestor.counter())?;
             charges.push(Charge {
                 limits: ancestor.limits.clone(),
+                kind,
+                uid: ancestor.uid,
                 other: ancestor.other.clone(),
             });
         }
         Ok(Charges(charges))
+    }
+}
+
+impl<R> Bucket<R> {
+    fn increment(&self, used: &AtomicU32) -> Result<()> {
+        used.try_update(Relaxed, Relaxed, |n| {
+            (n < self.maximum.load(Relaxed)).then(|| n + 1)
+        })
+        .map(|_| ())
+        .map_err(|_| 28)
     }
 }
 
@@ -113,13 +193,15 @@ pub struct Charges<R: Registry>(Vec<Charge<R>>);
 
 struct Charge<R: Registry> {
     limits: Arc<Limits<R>>,
+    kind: Kind,
+    uid: u32,
     other: Option<(u32, Arc<AtomicU32>)>,
 }
 impl<R: Registry> Charge<R> {
     fn counter(&self) -> &AtomicU32 {
         self.other
             .as_ref()
-            .map_or(&self.limits.used, |(_, count)| count)
+            .map_or(&self.limits.bucket(self.kind).used, |(_, count)| count)
     }
 }
 impl<R: Registry> Drop for Charge<R> {
@@ -128,7 +210,7 @@ impl<R: Registry> Drop for Charge<R> {
             return;
         }
         if let Some((uid, count)) = &self.other {
-            self.limits.others.with(|users| {
+            self.limits.bucket(self.kind).others.with(|users| {
                 // An immediate creator can reuse this UID between decrement
                 // and removal. An ancestor receipt always pins a live count.
                 if users

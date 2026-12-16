@@ -3,7 +3,7 @@
 use super::*;
 use trames_kernel_files::{keyrings::Setting as KeySetting, pipe::quota as pipe_quota};
 pub(super) const PTRACE_SCOPE: &[u8] = b"/proc/sys/kernel/yama/ptrace_scope";
-pub(super) const MAX_USER_NAMESPACES: &[u8] = b"/proc/sys/user/max_user_namespaces";
+use user_namespace::NamespaceKind;
 pub(super) const THREADS_MAX: &[u8] = b"/proc/sys/kernel/threads-max";
 
 #[derive(Clone, Copy)]
@@ -65,7 +65,11 @@ pub(super) enum Control {
         task: Arc<dyn ProcTask>,
         thread_entry: bool,
     },
-    UserNamespaces(UserNamespace, Arc<user_namespace::UserNamespaceLimits>),
+    UserNamespaces(
+        UserNamespace,
+        Arc<user_namespace::UserNamespaceLimits>,
+        NamespaceKind,
+    ),
     UserMap(Arc<user_namespace::MapFile>),
 }
 impl Control {
@@ -86,7 +90,7 @@ impl Control {
             Self::UtsName(..) => credentials.euid == 0,
             Self::UserMap(control) => control.authorized(credentials),
             Self::Network(control) => control.authorized(credentials),
-            Self::UserNamespaces(owner, _) => {
+            Self::UserNamespaces(owner, ..) => {
                 owner.capable(credentials, capabilities::SYS_RESOURCE)
             }
             Self::Pipe(..)
@@ -176,7 +180,7 @@ impl Control {
                 }
                 limit.get() as u32
             }
-            Self::UserNamespaces(_, limit) => limit.max(),
+            Self::UserNamespaces(_, limit, kind) => limit.max_for(*kind),
         };
         let bytes = format!("{value}\n").into_bytes();
         Ok(slice(&bytes, offset, count))
@@ -277,7 +281,7 @@ impl Control {
             | Self::Namei(..)
             | Self::MountMax(_)
             | Self::NrOpen(_)
-            | Self::UserNamespaces(_, _) => {
+            | Self::UserNamespaces(..) => {
                 if !self.authorized(credentials, tgid) {
                     return Err(Errno(13));
                 }
@@ -306,7 +310,9 @@ impl Control {
                     {
                         limit.set(value)
                     }
-                    Self::UserNamespaces(_, limit) if value <= i32::MAX as u32 => limit.set(value),
+                    Self::UserNamespaces(_, limit, kind) if value <= i32::MAX as u32 => {
+                        limit.set_for(*kind, value)
+                    }
                     _ => return Err(Errno(22)),
                 }
                 Ok(bytes.len())
@@ -435,10 +441,11 @@ impl Vfs {
             Some(Control::PtraceScope(self.pid_namespace().clone()))
         } else if path.as_ref() == THREADS_MAX && self.uses_pseudo(path) {
             Some(Control::ThreadsMax(self.task_limit.clone()))
-        } else if path.as_ref() == MAX_USER_NAMESPACES && self.uses_pseudo(path) {
+        } else if let Some(kind) = NamespaceKind::at(path).filter(|_| self.uses_pseudo(path)) {
             Some(Control::UserNamespaces(
                 self.credentials.user_namespace.clone(),
                 self.user_namespace_limits(),
+                kind,
             ))
         } else if let Some(kind) = Protection::at(path).filter(|_| self.uses_pseudo(path)) {
             Some(Control::Namei(kind, self.namei_policy.clone()))

@@ -25,8 +25,9 @@ pub(super) struct Namespace {
     pub(super) unprivileged_port: Cell<u16>,
     pub(super) ip_settings: Arc<crate::IpSettings>,
     pub(super) port_config: parking_lot::Mutex<()>,
-    quota: Arc<crate::socket_quota::Quota<128>>,
-    _reservation: crate::socket_quota::Reservation<128>,
+    // Held by every live socket via its namespace. The VFS owns ucounts
+    // policy; standalone networks have no synthetic namespace quota.
+    _owner: Option<Arc<dyn Send + Sync>>,
     stack_init: parking_lot::Mutex<()>,
     live: Cell<usize>,
     next: Cell<u32>,
@@ -38,8 +39,6 @@ impl Default for Namespace {
         let graph =
             alloc::sync::Arc::new(std::sync::RwLock::new(crate::netdev::Topology::default()));
         graph.write().unwrap().add_space(id, None, None);
-        let quota = Arc::new(crate::socket_quota::Quota::default());
-        let reservation = quota.reserve().expect("initial namespace reservation");
         let fabric = Arc::new(crate::protocol::Group::default());
         let driver = Arc::new(crate::protocol::Driver::new(&fabric));
         Self {
@@ -58,8 +57,7 @@ impl Default for Namespace {
             unprivileged_port: Cell::new(1024),
             ip_settings: Arc::default(),
             port_config: Default::default(),
-            quota,
-            _reservation: reservation,
+            _owner: None,
             stack_init: parking_lot::Mutex::new(()),
             live: Cell::new(0),
             next: Cell::new(0),
@@ -86,25 +84,24 @@ impl Namespace {
             }
         }
     }
-    pub fn isolated(&self, loopback: alloc::sync::Arc<crate::netdev::Loopback>) -> Result<Self> {
-        let reservation = self.quota.reserve().map_err(|_| NetError(28))?;
+    pub fn isolated(
+        &self,
+        loopback: Arc<crate::netdev::Loopback>,
+        owner: Option<Arc<dyn Send + Sync>>,
+    ) -> Self {
         let mut namespace = Self::default();
-        namespace.quota = self.quota.clone();
-        namespace._reservation = reservation;
+        namespace._owner = owner;
         namespace.fabric = self.fabric.clone();
         namespace.driver = self.driver.clone();
         namespace.listeners = self.listeners.clone();
         {
             let mut graph = self.graph.write().unwrap();
-            if !graph.can_add_space() {
-                return Err(NetError(28));
-            }
             graph.add_space(namespace.id(), Some(loopback.clone()), None);
         }
         namespace.graph = self.graph.clone();
         namespace.loopback = Some(loopback);
         namespace.ping_range.set([1, 0]);
-        Ok(namespace)
+        namespace
     }
     pub fn refresh_native(&self) {
         if let Some(n) = self.native.get() {
