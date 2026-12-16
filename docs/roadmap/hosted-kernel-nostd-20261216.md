@@ -101,6 +101,8 @@
 
 [第 325 批](../validation/common-kernel-hosted-net-events-20261216.md)网络协议等待支持本地队列与原生描述符，完整网络栈还需迁移原生 I/O、DNS 和同步设施。
 
+[第 326 批](../validation/common-kernel-hosted-net-dns-20261216.md)DNS 共用可取消的请求和事件，虚拟网关按连接分配 TCP 资源。后续继续移植原生 socket 和同步，完成外部设备接线。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
