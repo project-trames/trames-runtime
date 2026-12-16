@@ -690,6 +690,8 @@
 
 **第三百八十五批进度**见 [Guest 内核堆的跨 vCPU 分配、扩缩与回收](../validation/common-kernel-resident-allocator-20261216.md)。四个后端验证了双 vCPU 交叉分配与回收，原 Session 单核回归通过 178 次。原 Session 的多核调度和跨核页表失效尚未接入。
 
+**第三百八十六批进度**见 [原 Session 的 ARM64 多核执行与跨核同步](../validation/common-kernel-session-smp-20261216.md)。原 Session 在 ARM64 HVF 与嵌套 KVM 进入双核和四核运行。amd64 仍为单核，映射变更仍需执行线程会合。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
