@@ -217,6 +217,8 @@
 
 [第 383 批](../validation/common-kernel-session-amd64-20261216.md)原 Session 在 amd64 KVM、WHPX 各通过 33 项，ARM64 HVF 与嵌套 KVM 各通过 46 项。两种架构共用执行层和页表生命周期，仍为单 vCPU 内存根目录。
 
+[第 384 批](../validation/common-kernel-session-memory-20261216.md)原 Session 按启动授予的内存管理页框与内核堆，原 VFS 移除内存根目录固定容量限制。四个后端通过 178 项，跨核和运行时增减 RAM 待接入。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
