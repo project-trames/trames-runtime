@@ -177,6 +177,8 @@
 
 [第 363 批](../validation/common-kernel-hosted-fuse-inode-20261216.md)FUSE 共用 inode 读写准入、版本化属性和 ACL 缓存，修复晚到的属性回复和写回确认覆盖新状态的问题。两架构 VFS 裸目标诊断各从 88 条降到 81 条。
 
+[第 364 批](../validation/common-kernel-hosted-fuse-identity-20261216.md)FUSE 文件和目录共用 inode 身份表。新代际提交时才标记旧对象失效，过期引用释放不会移除新对象。两架构 VFS 裸目标各剩 80 条诊断。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
