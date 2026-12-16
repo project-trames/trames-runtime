@@ -760,6 +760,7 @@ pub enum Resumed {
     Ready,
     Parked,
     Exec(crate::exec::Start),
+    Unmappable,
 }
 
 // Called after the task's address space has been restored. Losing a
@@ -787,8 +788,9 @@ pub fn resume(frame: &mut crate::Frame) -> Resumed {
     }
     let result = if let Call::Exec(pending) = call {
         match pending.advance(files) {
-            Ok(Some(start)) => return Resumed::Exec(start),
-            Ok(None) => return Resumed::Parked,
+            Ok(Launch::Started(start)) => return Resumed::Exec(start),
+            Ok(Launch::Parked) => return Resumed::Parked,
+            Ok(Launch::Unmappable) => return Resumed::Unmappable,
             Err(e) => Outcome::Ready(Err(e)),
         }
     } else {

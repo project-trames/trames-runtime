@@ -262,7 +262,8 @@ pub fn load<A: GuestAbi>(
     };
     let (start, heap) = image
         .launch::<A>(page, check, |_| Err(2), None)
-        .unwrap_or_else(|e| finish(e));
+        .unwrap_or_else(|e| finish(e))
+        .expect("boot image has no inherited address ceiling");
     (
         start,
         heap,
@@ -285,6 +286,8 @@ pub struct Image<'a> {
 }
 
 impl Image<'_> {
+    /// None denotes a mapping failure past the Linux exec commit point.
+    /// No old instruction may resume, even though we can preflight the VMAs.
     #[inline(never)]
     pub fn launch<A: GuestAbi>(
         self,
@@ -292,7 +295,7 @@ impl Image<'_> {
         check: impl Fn(Inode) -> Result<u32, u32> + Copy,
         descriptor: impl Fn(&[u8]) -> Result<usize, u32>,
         replace: Option<(fn(u64), [u8; 16])>,
-    ) -> Result<(Start, u64), u32> {
+    ) -> Result<Option<(Start, u64)>, u32> {
         let Self {
             root,
             cwd,
@@ -342,6 +345,21 @@ impl Image<'_> {
             trames_kernel::image::Error::Allocation => 12,
         })?;
         let sp = plan.sp;
+        if replace.is_some()
+            && !trames_kernel::image::fits_space(crate::memory::address_limit(), || {
+                // The segment plan rejects overlapping loads and places the
+                // interpreter above the program. Holes between loads are free.
+                let top = super::memory::STACK_TOP;
+                let stack = trames_kernel::regions::initial_stack(top, sp, soft);
+                let loads = app
+                    .segments
+                    .iter()
+                    .chain(ld.iter().flat_map(|plan| plan.segments.iter()));
+                top - stack.start + loads.map(|segment| segment.size).sum::<u64>()
+            })
+        {
+            return Ok(None);
+        }
         // Reserve every data and table frame before retiring the old mappings.
         if plan.auxv().len() > super::memory::AUX_BYTES || !crate::memory::stack_room(sp) {
             return Err(12);
@@ -359,6 +377,6 @@ impl Image<'_> {
         // SAFETY: every page from sp through STACK_TOP is private and writable.
         // The prepared kernel buffer does not overlap the new user stack.
         unsafe { ptr::copy_nonoverlapping(plan.bytes.as_ptr(), sp as *mut u8, plan.bytes.len()) }
-        Ok((Start { entry, sp }, app.layout.end))
+        Ok(Some((Start { entry, sp }, app.layout.end)))
     }
 }

@@ -593,7 +593,7 @@ pub(super) struct Users {
 }
 /// Send, with worker-local translations and read leases; never Sync.
 pub struct View {
-    stack_limits: Option<Arc<dyn regions::StackLimits>>,
+    stack_limits: Option<Arc<regions::MemoryPolicy>>,
     nodes: vma_policy::NodePolicies,
     snapshot: Arc<Snapshot>,
     publication: Option<Arc<layout::Publication>>,
@@ -642,7 +642,7 @@ impl Drop for View {
     }
 }
 impl View {
-    pub fn bind_stack_limits(&mut self, limits: Arc<dyn regions::StackLimits>) {
+    pub fn bind_stack_limits(&mut self, limits: Arc<regions::MemoryPolicy>) {
         self.stack_limits = Some(limits);
     }
     /// Cold scheduler metadata, with no guest byte access or provider callback.

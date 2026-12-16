@@ -1,22 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use std::sync::{
-    atomic::{AtomicU64, Ordering::Relaxed},
-    Arc,
-};
+use std::sync::Arc;
 use trames_memory::{
     parallel::Registry,
-    regions::{initial_stack, Change, RegionLayout, StackLimits, GUARD},
+    regions::{initial_stack, Change, MemoryPolicy, RegionLayout, GUARD},
     Access, CpuMemory, Memory, MemoryError, PageFault, Permissions, PAGE_SIZE as P,
 };
 const TOP: u64 = 1 << 30;
-struct Limits(AtomicU64, AtomicU64);
-impl StackLimits for Limits {
-    fn bounds(&self) -> (u64, u64) {
-        (self.0.load(Relaxed), self.1.load(Relaxed))
-    }
-}
-fn limits() -> Arc<Limits> {
-    Arc::new(Limits((8 << 20).into(), u64::MAX.into()))
+fn limits() -> Arc<MemoryPolicy> {
+    Arc::new(MemoryPolicy::new(8 << 20, 0, 0))
 }
 fn pending(e: MemoryError) -> PageFault {
     match e {
@@ -74,7 +65,7 @@ fn same_mm_faults_follow_the_issuers_live_policy_and_coalesce() {
     let mut other = v.clone();
     other.bind_stack_limits(limits());
     assert_eq!(v.read_array::<1>(a), Err(MemoryError::Unmapped(a)));
-    policy.0.store(u64::MAX, Relaxed);
+    policy.set(3, u64::MAX);
     let fault = pending(v.write_array(a, [42]).unwrap_err());
     let read = pending(v.read_array::<1>(a + 1).unwrap_err());
     assert!(Arc::ptr_eq(&fault.wait, &read.wait));
@@ -82,7 +73,7 @@ fn same_mm_faults_follow_the_issuers_live_policy_and_coalesce() {
     assert_eq!(report.vm_sizes().stack, P);
     drop((v, other));
     mm.commit_parallel().unwrap();
-    policy.1.store(48 << 20, Relaxed);
+    policy.set(9, 48 << 20);
     assert!(mm.activate_proc_reads() && fault.wait.ready());
     assert_eq!(report.vm_sizes().stack, 48 << 20);
     assert_eq!(report.resident_bytes(), 0);
@@ -125,7 +116,7 @@ fn hardware_fault_revalidates_limits_and_unmaps_before_publication() {
         if unmap {
             mm.unmap(TOP - P, P).unwrap();
         } else {
-            policy.0.store(P, Relaxed);
+            policy.set(3, P);
         }
         assert!(mm.activate_proc_reads() && fault.wait.ready());
         let mut v = mm.parallel_view(&mut registry).unwrap();

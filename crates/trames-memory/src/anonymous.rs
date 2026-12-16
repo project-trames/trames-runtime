@@ -16,7 +16,7 @@ impl MemoryReport {
         &self,
         address: u64,
         identity: u64,
-        policy: Option<&Arc<dyn regions::StackLimits>>,
+        policy: Option<&Arc<regions::MemoryPolicy>>,
     ) -> MemoryError {
         let requests = self.0.demands.get_or_publish(Default::default);
         if !self.alive() {

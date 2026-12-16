@@ -380,7 +380,7 @@ fn path(at: u64, out: &mut [u8]) -> Result<&[u8], u32> {
 }
 
 mod launch;
-pub use launch::execve;
+pub use launch::{execve, Launch};
 
 impl Files {
     fn slot(&self, fd: u32) -> Result<&Slot, u32> {

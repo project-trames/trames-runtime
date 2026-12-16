@@ -17,7 +17,7 @@ use trames_execution::{
     },
     Aarch64Abi,
 };
-use trames_kernel::regions::{initial_stack, Change, RegionLayout, GUARD};
+use trames_kernel::regions::{initial_stack, Change, MemoryPolicy, RegionLayout, GUARD};
 
 pub(super) const GRANT: u64 = 20 << 30;
 pub(super) const STRIDE: u64 = 512 << 20;
@@ -52,9 +52,7 @@ const START: u64 = 4 << 30;
 const HIGH: u64 = 1 << 36;
 const END: u64 = 1 << 48;
 const WINDOWS: [core::ops::Range<u64>; 2] = [START..FIRST, HIGH..END];
-pub(crate) const SIZE: u64 = FIRST - START + END - HIGH;
 pub(crate) const STACK_TOP: u64 = END;
-#[derive(Default)]
 pub(super) struct Space {
     layout: RegionLayout,
     files: Files,
@@ -66,7 +64,7 @@ pub(super) struct Space {
     high: usize,
     tables: usize,
     volume: usize,
-    stack_limit: u64,
+    limits: MemoryPolicy,
 }
 
 const _: () = assert!(
@@ -222,11 +220,30 @@ fn state(id: usize) -> *mut Space {
     }) as *mut Space
 }
 
+pub(crate) const fn initial_policy() -> MemoryPolicy {
+    MemoryPolicy::new(super::STACK_SIZE as u64, 0, 0)
+}
 pub(super) fn initialize(id: usize) {
+    // A vfork child borrows translations, never the parent's limits.
+    // SAFETY: the issuing bank is live and distinct from the new one.
+    let limits = if id == 0 {
+        initial_policy()
+    } else {
+        unsafe { (*state(super::bank())).limits.fork() }
+    };
     // SAFETY: a fresh, aligned supervisor record, before its first use.
     // Recycled records drop both indexes and backing handles in reset.
     unsafe {
-        state(id).write(Space::default());
+        state(id).write(Space {
+            layout: RegionLayout::default(),
+            files: Files::default(),
+            count: 0,
+            dense: 0,
+            high: 0,
+            tables: 0,
+            volume: 0,
+            limits,
+        });
     }
 }
 
@@ -287,7 +304,6 @@ pub(super) fn fork(child: usize) {
         let src = &*state(parent);
         let dst = &mut *state(child);
         dst.layout = src.layout.clone();
-        dst.stack_limit = src.stack_limit;
         assert_eq!((dst.count, dst.volume, dst.tables), (0, 0, 0));
         dst.files = src.files.clone();
         dst.count = src.count;
@@ -390,13 +406,16 @@ impl Space {
     }
 }
 
-// Keep one scalar per process bank. A fault can occur inside an active task
-// borrow, so growth must never reenter the task or resource policy.
-pub(crate) fn set_stack_limit(bank: usize, soft: u64) {
+// Read the live mirror without borrowing the task or its resource gate.
+pub(crate) fn address_limit() -> u64 {
+    active(|s| s.policy().address_space())
+}
+
+pub(crate) fn set_memory_limit(bank: usize, resource: u64, soft: u64) {
     // SAFETY: the target is live on this single-CPU profile. Limit exchange
     // runs outside map edits, and cannot schedule or call an external service.
     unsafe {
-        (*state(bank)).stack_limit = soft;
+        (*state(bank)).limits.set(resource, soft);
     }
 }
 
@@ -405,7 +424,8 @@ pub(crate) fn set_stack_limit(bank: usize, soft: u64) {
 // subsequent growth and COW go through normal sparse faults.
 pub(crate) fn prepare_stack(sp: u64, soft: u64) {
     active(|s| {
-        s.stack_limit = soft;
+        // Exec snapshots the stack budget before reading the vectors.
+        // Keep any later prlimit change live for subsequent growth.
         let range = initial_stack(STACK_TOP, sp, soft);
         assert!(s.layout.regions().vacant(range.clone()));
         s.layout.install_stack(range);
@@ -415,7 +435,26 @@ pub(crate) fn prepare_stack(sp: u64, soft: u64) {
     }
 }
 impl Space {
+    fn policy(&self) -> &MemoryPolicy {
+        let bank = super::bank();
+        if bank == owner_id() {
+            &self.limits
+        } else {
+            // SAFETY: vfork keeps the borrower's own bank alive and
+            // distinct from the owner until exec or exit.
+            unsafe { &(*state(bank)).limits }
+        }
+    }
     fn change(&mut self, range: core::ops::Range<u64>, change: Change) -> Result<(), u32> {
+        if matches!(change, Change::Anonymous(_) | Change::Backed(_))
+            && !self.layout.admits_growth(
+                self.policy().address_space(),
+                range.end - range.start,
+                Some(range.start),
+            )
+        {
+            return Err(12);
+        }
         // Fork shares the persistent index. Leave space for split nodes
         // and copied paths in the permissions and origins trees.
         if crate::arena::metadata_room() < 32768 {
@@ -428,15 +467,8 @@ impl Space {
         if va < HIGH || crate::arena::metadata_room() < 32768 {
             return None;
         }
-        let bank = super::bank();
-        let soft = if bank == owner_id() {
-            self.stack_limit
-        } else {
-            // SAFETY: vfork borrows the parent's tables, but its own bank
-            // is distinct and retains its independent limit.
-            unsafe { (*state(bank)).stack_limit }
-        };
-        self.layout.grow_stack(va, soft, u64::MAX)
+        let (soft, space) = self.policy().bounds();
+        self.layout.grow_stack(va, soft, space)
     }
 }
 
@@ -666,9 +698,6 @@ pub(super) fn fault_signal(va: u64, access: Access) -> (u32, i32) {
 }
 
 pub(super) fn placement(args: [u64; 6], req: Request) -> Result<u64, u32> {
-    if req.len > SIZE {
-        return Err(12);
-    }
     active(|s| {
         let hint = args[0] & !(PAGE_SIZE - 1);
         let fits = contains(hint) && req.len <= window_end(hint) - hint;
@@ -685,7 +714,8 @@ pub(super) fn placement(args: [u64; 6], req: Request) -> Result<u64, u32> {
         } else {
             let ceiling = s.layout.stack_at(STACK_TOP - 1).map_or(END, |stack| {
                 let gap = s
-                    .stack_limit
+                    .policy()
+                    .stack()
                     .saturating_add(GUARD)
                     .clamp(128 << 20, (END - HIGH) / 6 * 5);
                 stack

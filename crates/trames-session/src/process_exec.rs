@@ -117,6 +117,14 @@ impl<C: Cpu> Kernel<C> {
             )?;
             Self::prepare_exec_strings(p, dirfd, path, argv, envp, flags, budget, clock_origin)
         };
+        // A remote prlimit may have changed the issuing task's policy
+        // while image I/O was pending. The loader's VFS is a snapshot.
+        let limit = p.linux.vfs.memory_resource_limits().address_space();
+        let image = image.and_then(|image| {
+            trames_kernel::image::fits_space(limit, || image.memory.virtual_bytes())
+                .then_some(image)
+                .ok_or(ImageError::Unmappable)
+        });
         match image {
             Ok(mut image) => {
                 image
@@ -503,6 +511,40 @@ mod tests {
         ) -> Result<Arc<dyn trames_memory::PageBacking>, trames_memory::MemoryError> {
             Err(trames_memory::MemoryError::InvalidRange)
         }
+    }
+    #[test]
+    fn exec_address_limit_uses_live_policy_after_image_io() {
+        let k = super::super::tests::kernel();
+        let mut p = super::super::tests::process();
+        p.linux
+            .vfs
+            .import_executable(b"/image", elf(&[0x14000000]))
+            .unwrap();
+        let budget = 32 << 20;
+        let image = Kernel::prepare_exec_strings(
+            &p,
+            AT_FDCWD,
+            b"/image".to_vec(),
+            vec![b"/image".to_vec()],
+            vec![],
+            0,
+            budget,
+            k.started,
+        )
+        .unwrap();
+        let pending = Arc::new(Pending::new());
+        pending.complete(Ok(image));
+        p.exec_pending = Some(Preparation::Disk(pending));
+        p.linux.vfs.memory_resource_limits().set(9, 1);
+        assert!(
+            Kernel::prepare_exec_request(&mut p, 221, [0; 6], budget, k.started)
+                .unwrap()
+                .is_none()
+        );
+        // The executor observes the termination request before releasing
+        // resources. Final wait status is published only after cleanup.
+        assert_eq!(p.signals.io.lifecycle().termination(), Some(11));
+        assert_eq!(p.signals.io.lifecycle().exit_status(), None);
     }
     #[test]
     fn prepared_exec_rechecks_late_tsync_privileges_and_initial_auxv_without_file_relookup() {

@@ -33,6 +33,29 @@ pub struct Policy<P: ShortLocks> {
     nproc: AtomicU64,
 }
 impl<P: ShortLocks> Policy<P> {
+    /// Initial Linux limits, with launch-specific resource backing.
+    /// The implicit NPROC pair follows threads-max until explicitly set.
+    pub fn initial(
+        file_size: u64,
+        descriptors: Pair,
+        vm: &trames_memory::regions::MemoryPolicy,
+        queue_ceiling: u64,
+    ) -> Self {
+        let unlimited = (u64::MAX, u64::MAX);
+        Self::new(MutableLimits([
+            (file_size, u64::MAX),
+            (0, u64::MAX), // CORE
+            descriptors,
+            (0, 0), // NICE
+            (vm.data(), u64::MAX),
+            (vm.address_space(), u64::MAX),
+            (vm.locked(), vm.locked()),
+            (vm.message_queue(), queue_ceiling),
+            unlimited, // CPU
+            (vm.stack(), u64::MAX),
+            unlimited, // NPROC
+        ]))
+    }
     pub fn new(values: MutableLimits) -> Self {
         Self {
             next_cpu_second: AtomicU64::new(values.get(0).unwrap().0),

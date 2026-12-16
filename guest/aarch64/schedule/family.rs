@@ -262,8 +262,6 @@ pub fn create(
     let borrowed = plan.vfork.then(|| (memory::owner_id(), active()));
     if !plan.share_vm {
         memory::fork(bank);
-    } else {
-        memory::set_stack_limit(bank, process::stack_limit());
     }
     if let Some(address) = plan.parent_tid {
         memory::store_tid(address, task.tid);

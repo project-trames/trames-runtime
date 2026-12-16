@@ -12,6 +12,63 @@
 #define byte(at) (*(volatile unsigned char *)(at))
 #define fork() six(220,17,0,0,0,0,0)
 
+// vfork uses the caller's mm with the child's own process limits.
+static __attribute__((noinline)) int borrower(void){
+    word pair[2]={1,~0UL},old[2];
+    check(!four(261,0,9,pair,old) && old[0]==64*M);
+    check(map(0,P,0,0)==-12);
+    return 0;
+}
+static int address(void){
+    word old[2],limit[2]={64*M,~0UL},tiny[2]={1,~0UL},cur[2];
+    check(!four(261,0,9,limit,old) && old[0]==~0UL && old[1]==~0UL);
+    long p=map(0,36*M,0,0);
+    check(p>0 && map(0,32*M,0,0)==-12);
+    check(map(p,36*M,3,0x10)==p);
+    byte(p)=71;
+    long id=fork();
+    check(id>=0);
+    if(!id){
+        check(!call(163,9,cur,0) && cur[0]==limit[0] && cur[1]==limit[1]);
+        check(map(0,32*M,0,0)==-12);
+        check(!call(164,9,old,0) && map(0,32*M,0,0)>0);
+        return 0;
+    }
+    check(reap(id) && map(0,32*M,0,0)==-12);
+    id=call(220,0x4111,0,0);
+    if(!id){
+        call(93,borrower(),0,0);
+        __builtin_unreachable();
+    }
+    check(reap(id) && !call(163,9,cur,0) && cur[0]==limit[0]);
+    long q=map(0,P,0,0);
+    check(q>0 && !unmap(q,P));
+    long heap=call(214,0,0,0);
+    check(!call(164,9,tiny,0));
+    check(call(214,heap+P,0,0)==heap && map(0,P,0,0)==-12);
+    check(call(179,(word)&heap-M,0,0)==-14);
+    check(!protect(p,P,1) && byte(p)==71 && !unmap(p,36*M));
+    check(!call(164,9,old,0) && !call(179,(word)&heap-M,0,0));
+    return 0;
+}
+
+static int unmappable(char **env){
+    long id=fork();
+    check(id>=0);
+    if(!id){
+        word tiny[2]={1,~0UL};
+        char *next[]={"/proc/self/exe","verify",0};
+        check(!call(164,9,tiny,0));
+        // Once the kernel is loading PT_LOADs there is no return to
+        // this executable, even if a signal handler was installed.
+        call(221,next[0],next,env);
+        return 210;
+    }
+    int status=-1;
+    check(call(260,id,&status,0)==id && (status&127)==11);
+    return 0;
+}
+
 static int range(void){
     long p=map(0,3*G,0,0);
     check(p>0 && (word)p>=4*G);
@@ -125,7 +182,10 @@ static int cycle(void){
 }
 
 // Cross the old bank ceiling and verify accounting, discard and reuse.
-static int resident(void){
+// Keep each exact free-RAM measurement on one code page. An instruction
+// fault between samples would also charge the address space.
+#define ONE_PAGE __attribute__((noinline,aligned(4096)))
+static ONE_PAGE int resident(void){
     static word info[32];
     // An untouched 512 GiB slot makes the exact table charge predictable.
     const word base=4UL<<40,tables=(1+1+128)*P;
@@ -144,7 +204,7 @@ static int resident(void){
     return 0;
 }
 
-static int usage(void){
+static ONE_PAGE int usage(void){
     static word info[32];
     check(!call(179,info,0,0));
     word before=info[5];
@@ -202,6 +262,8 @@ static int fragments(void) {
 int main(int argc,char **argv,char **env){
     check(argc==2);
     switch(argv[1][0]){
+        case 'a':return address();
+        case 'l':return unmappable(env);
         case 'f':return fragments();
         case 'r':return range();
         case 'i':return inherit();
@@ -212,11 +274,16 @@ int main(int argc,char **argv,char **env){
         case 'e':{
             check(map(6*G,2*G,3,0x100000)==6*G);
             byte(6*G)=1;
+            word limit[2]={3*G,~0UL};
+            check(!call(164,9,limit,0));
             char *next[]={"/bin/probe","verify",0};
             call(221,next[0],next,env);
             return 200;
         }
         case 'v':{
+            word pair[2];
+            check(!call(163,9,pair,0) && pair[0]==3*G && pair[1]==~0UL);
+            check(map(0,3*G,0,0)==-12);
             check(map(6*G,2*G,3,0x100000)==6*G && !byte(6*G));
             return 0;
         }

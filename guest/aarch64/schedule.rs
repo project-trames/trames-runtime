@@ -737,6 +737,14 @@ fn record(index: usize) {
     }
 }
 
+pub(super) fn exec_failed() {
+    // Both the immediate and the storage-resume path have dropped Files.
+    if memory::bank() == 0 {
+        finish_group(128 + 11)
+    }
+    family::terminate(11, true);
+}
+
 pub(super) fn exec_frame(frame: &mut Frame, start: super::exec::Start) {
     family::exec();
     *frame = Frame {
@@ -828,6 +836,7 @@ fn signals(frame: &mut Frame, image: *mut Vectors, mut restore: bool) {
         }
         match super::files::resume(frame) {
             Resumed::Ready => (),
+            Resumed::Unmappable => exec_failed(),
             Resumed::Exec(start) => {
                 exec_frame(frame, start);
                 clear_vectors(image);

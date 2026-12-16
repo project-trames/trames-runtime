@@ -21,28 +21,15 @@ pub struct Limits {
 impl Limits {
     pub fn new(vfs: &Vfs) -> Arc<Self> {
         Arc::new(Self {
-            policy: Policy::new(MutableLimits([
-                (vfs.file_size_limit_handle().get(), u64::MAX),
-                (0, u64::MAX),
+            policy: Policy::initial(
+                vfs.file_size_limit_handle().get(),
                 (
                     vfs.descriptor_limit() as u64,
                     vfs.descriptor_ceiling().get() as u64,
                 ),
-                (0, 0),
-                (vfs.memory_resource_limits().data(), u64::MAX),
-                (vfs.memory_resource_limits().address_space(), u64::MAX),
-                (
-                    vfs.memory_resource_limits().locked(),
-                    vfs.memory_resource_limits().locked(),
-                ),
-                (
-                    vfs.memory_resource_limits().message_queue(),
-                    trames_vfs::posix_mq::DEFAULT_BYTES,
-                ),
-                (u64::MAX, u64::MAX),
-                (vfs.memory_resource_limits().stack(), u64::MAX),
-                (u64::MAX, u64::MAX),
-            ])),
+                vfs.memory_resource_limits(),
+                trames_vfs::posix_mq::DEFAULT_BYTES,
+            ),
             file_size: vfs.file_size_limit_handle(),
             nofile: vfs.descriptor_limit_handle(),
             nr_open: vfs.descriptor_ceiling(),

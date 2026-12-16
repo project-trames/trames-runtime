@@ -245,11 +245,15 @@ extern "C" fn dispatch(frame: &mut Frame, esr: u64, far: u64, image: *const Vect
                 Err(11)
             } else {
                 match files::execve(args) {
-                    Ok(Some(start)) => {
+                    Ok(files::Launch::Started(start)) => {
                         schedule::exec_frame(frame, start);
                         return Action::Exec;
                     }
-                    Ok(None) => return Action::Park,
+                    Ok(files::Launch::Parked) => return Action::Park,
+                    Ok(files::Launch::Unmappable) => {
+                        schedule::exec_failed();
+                        return Action::Deliver;
+                    }
                     Err(e) => Err(e),
                 }
             }

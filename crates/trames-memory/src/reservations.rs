@@ -37,11 +37,14 @@ impl Memory {
     pub(super) fn reservation_overlaps(&self, start: u64, end: u64) -> bool {
         self.reservation_collision_end(start, end).is_some()
     }
-    pub fn mapped_in(&self, start: u64, end: u64) -> u64 {
-        if let Some(shared) = &self.shared {
-            return shared.borrow().mapped_in(start, end);
+    pub fn admits_growth(&self, limit: u64, len: u64, replace: Option<u64>) -> bool {
+        if limit == u64::MAX || len == 0 {
+            return true;
         }
-        self.region_layout.read().index.covered(start, end)
+        if let Some(shared) = &self.shared {
+            return shared.borrow().admits_growth(limit, len, replace);
+        }
+        self.region_layout.read().admits_growth(limit, len, replace)
     }
     pub(super) fn remove_reservations(&mut self, start: u64, end: u64) {
         if self.reservation_overlaps(start, end) {

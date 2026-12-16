@@ -7,7 +7,7 @@ use super::*;
 use alloc::rc::Rc;
 use trames_kernel::{
     credentials::capabilities,
-    limits::{self, FixedLimits, MutableLimits, Policy, Transfer},
+    limits::{self, FixedLimits, Policy, Transfer},
 };
 
 pub(super) type Limits = Rc<Policy<Local<Active>>>;
@@ -21,32 +21,19 @@ fn fixed() -> FixedLimits {
     FixedLimits {
         stack: memory::STACK_SIZE as u64,
         tasks: crate::files::sysctl::threads_max(),
-        address_space: memory::ADDRESS_BYTES,
+        address_space: u64::MAX,
     }
 }
 
 impl State {
     pub(super) fn policy(&mut self) -> &Limits {
         self.limits.get_or_insert_with(|| {
-            let mut values = MutableLimits([(0, 0); 11]);
-            for resource in 0..=15 {
-                if let Some(idx) = MutableLimits::index(resource) {
-                    let max = match resource {
-                        6 => u64::MAX,
-                        7 => crate::files::DEFAULT_NR_OPEN.into(),
-                        8 | 12 | 13 => 0,
-                        _ => fixed().value(resource).unwrap(),
-                    };
-                    values.0[idx] = if resource == 7 {
-                        (soft(), max)
-                    } else if resource == 3 {
-                        (max, u64::MAX)
-                    } else {
-                        (max, max)
-                    };
-                }
-            }
-            Rc::new(Policy::new(values))
+            Rc::new(Policy::initial(
+                u64::MAX,
+                (soft(), crate::files::DEFAULT_NR_OPEN.into()),
+                &memory::initial_policy(),
+                0,
+            ))
         })
     }
 }
@@ -100,7 +87,7 @@ pub fn limits(number: u32, args: [u64; 6]) -> Result<u64, u32> {
             }
             let privileged = caller.has_cap(capabilities::SYS_RESOURCE);
             let p = t.policy();
-            if !matches!(resource, 3 | 4 | 6 | 7 | 8) && next.is_some() {
+            if !matches!(resource, 3 | 4 | 6 | 7 | 8 | 9) && next.is_some() {
                 let old = p.exchange(resource, None, fixed(), ceiling(), |_| {}, privileged)?;
                 if next != Some(old) {
                     // Keep common validation and privilege errors, without
@@ -123,8 +110,8 @@ pub fn limits(number: u32, args: [u64; 6]) -> Result<u64, u32> {
                 fixed(),
                 ceiling(),
                 |soft| {
-                    if resource == 3 {
-                        memory::set_stack_limit(bank, soft);
+                    if matches!(resource, 3 | 8 | 9) {
+                        memory::set_memory_limit(bank, resource, soft);
                     }
                 },
                 privileged,

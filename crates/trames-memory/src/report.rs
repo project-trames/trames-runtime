@@ -256,7 +256,7 @@ impl MemoryReport {
     pub(super) fn stack_fault(
         &self,
         address: u64,
-        limits: &Arc<dyn regions::StackLimits>,
+        limits: &Arc<regions::MemoryPolicy>,
     ) -> MemoryError {
         let (soft, space) = limits.bounds();
         if self
@@ -270,11 +270,7 @@ impl MemoryReport {
         {
             return MemoryError::Unmapped(address);
         }
-        self.request_page(
-            address,
-            Arc::as_ptr(limits) as *const () as u64,
-            Some(limits),
-        )
+        self.request_page(address, Arc::as_ptr(limits) as u64, Some(limits))
     }
     pub fn virtual_bytes(&self) -> u64 {
         self.0.state.load().regions.read().index.bytes()

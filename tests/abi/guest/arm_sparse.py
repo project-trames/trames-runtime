@@ -18,7 +18,7 @@ def main():
     parser.add_argument('images', type=Path, nargs='+')
     args = parser.parse_args()
     common, extra = (('affinity parameters sched-attr nice', 'group') if args.scheduling else
-                     ('range inherit cycle split', 'usage exec budget fragments'))
+                     ('range inherit cycle split address limit-exec', 'usage exec budget fragments'))
     volume = userspace(args.root, (), (LD, 'libc.so.6'), {'usr/bin/probe': args.probe.read_bytes()})
 
     def cases(names):

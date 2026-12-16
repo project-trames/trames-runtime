@@ -1077,8 +1077,11 @@ impl Linux {
         }
         let old_end = (current + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         if new_end > old_end
-            && memory.virtual_bytes().saturating_add(new_end - old_end)
-                > self.vfs.memory_resource_limits().address_space()
+            && !memory.admits_growth(
+                self.vfs.memory_resource_limits().address_space(),
+                new_end - old_end,
+                None,
+            )
         {
             return current;
         }
@@ -1308,21 +1311,10 @@ impl Linux {
     // Inspect only the replaced span, never allocate a complete /proc map.
     fn admit_virtual_growth(&self, memory: &Memory, len: u64, replace: Option<u64>) -> Result<()> {
         let limit = self.vfs.memory_resource_limits().address_space();
-        if limit == u64::MAX || len == 0 {
-            return Ok(());
-        }
-        let removed = replace.map_or(0, |start| {
-            memory.mapped_in(start, start.saturating_add(len))
-        });
-        if memory
-            .virtual_bytes()
-            .saturating_sub(removed)
-            .saturating_add(len)
-            > limit
-        {
-            return Err(Errno(12));
-        }
-        Ok(())
+        memory
+            .admits_growth(limit, len, replace)
+            .then_some(())
+            .ok_or(Errno(12))
     }
     fn revalidate_mmap_for<A: LinuxMemoryAbi>(
         &self,

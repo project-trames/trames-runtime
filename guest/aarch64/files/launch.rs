@@ -5,6 +5,12 @@ use crate::exec::{Image, Stage, Start};
 use alloc::{boxed::Box, vec, vec::Vec};
 use trames_execution::Aarch64Abi;
 
+pub enum Launch {
+    Parked,
+    Started(Start),
+    Unmappable,
+}
+
 pub(super) struct Pending {
     name: Vec<u8>,
     strings: Vec<u8>,
@@ -16,7 +22,7 @@ pub(super) struct Pending {
 }
 
 #[inline(never)]
-pub fn execve(args: [u64; 6]) -> Result<Option<Start>, u32> {
+pub fn execve(args: [u64; 6]) -> Result<Launch, u32> {
     let mut name = vec![0; MAX_PATH];
     let len = path(args[0], &mut name)?.len();
     if len == 0 {
@@ -55,10 +61,10 @@ pub fn execve(args: [u64; 6]) -> Result<Option<Start>, u32> {
 
 impl Pending {
     #[inline(never)]
-    pub(super) fn advance(mut self: Box<Self>, files: &mut Files) -> Result<Option<Start>, u32> {
+    pub(super) fn advance(mut self: Box<Self>, files: &mut Files) -> Result<Launch, u32> {
         if files.root.pending() {
             files.defer_exec(self, true);
-            return Ok(None);
+            return Ok(Launch::Parked);
         }
         let identity = process::ExecIdentity::new()?;
         let readable = core::cell::Cell::new(true);
@@ -97,18 +103,20 @@ impl Pending {
         if files.root.query_needed() {
             let wait = files.root.submit_query()?;
             files.defer_exec(self, wait);
-            return Ok(None);
+            return Ok(Launch::Parked);
         }
         if let Some((id, pos)) = self.stage.missing.take() {
             files.root.fetch(id, pos)?;
             files.defer_exec(self, false);
-            return Ok(None);
+            return Ok(Launch::Parked);
         }
-        let (start, _) = launched?;
+        let Some((start, _)) = launched? else {
+            return Ok(Launch::Unmappable);
+        };
         files.install_image(crate::schedule::current().tgid, self.stage.inputs);
         memory::sync_code();
         files.close_exec();
         process::exec(identity, readable.get(), &self.name);
-        Ok(Some(start))
+        Ok(Launch::Started(start))
     }
 }

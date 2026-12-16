@@ -39,12 +39,14 @@ pub(crate) use pages::{
     AUX_BYTES,
 };
 mod sparse;
-pub(crate) use sparse::{page_table_kb, peak, prepare_stack, set_stack_limit, STACK_TOP, STREAMS};
+pub(crate) use sparse::{
+    address_limit, initial_policy, page_table_kb, peak, prepare_stack, set_memory_limit, STACK_TOP,
+    STREAMS,
+};
 // Initial threads-max policy budgets one eighth of the frame grants
 // at a nominal 16 KiB per task. Actual allocation stays demand-driven.
 pub(crate) const DEFAULT_THREADS: u32 =
     (SEGMENTS * (SIZE as usize + sparse::CAPACITY) / (8 * 16384)) as u32;
-pub(crate) const ADDRESS_BYTES: u64 = SIZE + sparse::SIZE;
 pub(crate) use backing::{changed, Frame as FileFrame};
 pub(crate) use pages::fault_signal;
 pub(super) use pages::{admit, resolve};

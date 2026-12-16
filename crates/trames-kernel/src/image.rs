@@ -4,6 +4,13 @@ use alloc::vec::Vec;
 pub use trames_kernel_files::limits::DEFAULT_STACK;
 use trames_memory::PAGE_SIZE;
 
+/// A new mm replaces the entire old one. Count virtual bytes, including
+/// the initial stack, only for a finite RLIMIT_AS. A mapping failure after
+/// the executable was accepted is fatal to the issuing thread group.
+pub fn fits_space(limit: u64, bytes: impl FnOnce() -> u64) -> bool {
+    limit == u64::MAX || bytes() <= limit
+}
+
 pub const EXEC_STRING_BYTES: usize = 32 * PAGE_SIZE as usize;
 pub const fn argument_bytes(soft: u64) -> usize {
     let quarter = soft / 4;

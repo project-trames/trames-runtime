@@ -9,10 +9,8 @@ use crate::{
 use core::ops::Range;
 use trames_shared::intervals::Regions;
 
-/// Task-owned policy. CLONE_VM sharers can have different live limits.
-pub trait StackLimits: Send + Sync {
-    fn bounds(&self) -> (u64, u64);
-}
+mod limits;
+pub use limits::MemoryPolicy;
 
 pub const GUARD: u64 = 256 * PAGE_SIZE;
 
@@ -48,6 +46,20 @@ impl Mapping {
 impl RegionLayout {
     pub fn regions(&self) -> &Regions<Permissions> {
         &self.index
+    }
+    /// RLIMIT_AS counts all owned pages, even PROT_NONE. A fixed mapping
+    /// replaces only the covered portion of its destination. Check and count
+    /// against a single layout snapshot without building a complete map.
+    pub fn admits_growth(&self, limit: u64, len: u64, replace: Option<u64>) -> bool {
+        if limit == u64::MAX || len == 0 {
+            return true;
+        }
+        let removed = replace.map_or(0, |start| {
+            self.index.covered(start, start.saturating_add(len))
+        });
+        (self.index.bytes() - removed)
+            .checked_add(len)
+            .is_some_and(|bytes| bytes <= limit)
     }
     pub fn change(&mut self, range: Range<u64>, change: Change, limit: usize) -> Result<(), u32> {
         if range.is_empty() {
@@ -106,9 +118,7 @@ impl RegionLayout {
             return None;
         }
         let stack = self.stack_at(base)?;
-        if stop.min(stack.end) - start > soft
-            || self.index.bytes().checked_add(base - start)? > space
-        {
+        if stop.min(stack.end) - start > soft || !self.admits_growth(space, base - start, None) {
             return None;
         }
         if let Some((_, end, prior)) = self.index.preceding(start) {
