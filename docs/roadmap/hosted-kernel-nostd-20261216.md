@@ -201,6 +201,8 @@
 
 [第 375 批](../validation/common-kernel-hosted-linux-tasks-20261216.md)两个裸目标均通过完整 Linux 层检查并执行静态系统调用测试。完整 Session 仍有 18 个宿主依赖构建失败，特权入口和多 vCPU 竞争待接入。
 
+[第 376 批](../validation/common-kernel-hosted-media-20261216.md)原音视频库和图像存储已在两个裸目标构建，静态程序通过原 Session 设备入口及 VFS 验证。设备端使用测试实现，完整 Session 仍有 16 个失败依赖包，硬件桥和特权入口尚未接通。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
