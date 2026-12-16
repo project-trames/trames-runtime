@@ -13,7 +13,11 @@ use host_windows::{libc, poll, HostErrno, PollFd, PollFlags, PollTimeout};
 use trames_platform::fd::{AsFd, BorrowedFd};
 mod control;
 mod direct;
+#[cfg(not(target_os = "none"))]
+mod host_wait;
 mod state;
+#[cfg(not(target_os = "none"))]
+pub(crate) use host_wait::wait_with_fds;
 #[cfg(target_vendor = "apple")]
 mod urgent;
 pub use control::DirectControl;
@@ -108,78 +112,6 @@ pub(crate) fn ready_many(sockets: &[(&Arc<Socket>, u16)]) -> Vec<u16> {
 pub use trames_kernel_net::{decode_address, encode_address, NetError};
 type Result<T> = core::result::Result<T, NetError>;
 
-/// The scheduler waits on a bounded, deduplicated set of opaque socket handles.
-/// No guest descriptor number is used as a host descriptor.
-pub fn wait_with_fds(
-    sockets: &[(Arc<Socket>, u16)],
-    extra: &[trames_platform::fd::BorrowedFd<'_>],
-    timeout: Duration,
-) -> Result<()> {
-    let notifications: Vec<_> = sockets
-        .iter()
-        .flat_map(|(socket, _)| {
-            socket
-                .dns
-                .borrow()
-                .values()
-                .map(|endpoint| endpoint.waiter())
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    let mut unique: Vec<(Arc<Socket>, u16)> = Vec::new();
-    let mut positions = trames_shared::collections::HashMap::default();
-    for (socket, events) in sockets {
-        if socket.dns_peer.get() {
-            continue;
-        }
-        if let Some(&index) = positions.get(&Arc::as_ptr(socket)) {
-            let (_, interest): &mut (Arc<Socket>, u16) = &mut unique[index];
-            *interest |= events;
-        } else {
-            if unique.len() == 16384 {
-                return Err(NetError(22));
-            }
-            positions.insert(Arc::as_ptr(socket), unique.len());
-            unique.push((socket.clone(), *events));
-        }
-    }
-    let mut fds: Vec<_> = unique
-        .iter()
-        .map(|(socket, events)| {
-            let mut flags = PollFlags::empty();
-            if events & 1 != 0 {
-                flags |= PollFlags::POLLIN;
-            }
-            if events & 2 != 0 {
-                flags |= PollFlags::POLLPRI;
-            }
-            if events & 4 != 0 {
-                flags |= PollFlags::POLLOUT;
-            }
-            PollFd::new(socket.native.as_fd(), flags)
-        })
-        .collect();
-    #[cfg(target_vendor = "apple")]
-    for (socket, events) in &unique {
-        if events & 2 != 0 && socket.kind == 1 {
-            fds.push(PollFd::new(
-                socket.native.urgent_fd().map_err(from_io)?,
-                PollFlags::POLLIN,
-            ));
-        }
-    }
-    fds.extend(extra.iter().map(|fd| PollFd::new(*fd, PollFlags::POLLIN)));
-    fds.extend(
-        notifications
-            .iter()
-            .map(|fd| PollFd::new(fd.as_fd(), PollFlags::POLLIN)),
-    );
-    let timeout = PollTimeout::try_from(timeout).map_err(|_| NetError(22))?;
-    match poll(&mut fds, timeout) {
-        Ok(_) | Err(HostErrno::EINTR) => Ok(()),
-        Err(error) => Err(from_errno(error)),
-    }
-}
 struct Namespace {
     mode: NetworkMode,
     sockets: Arc<Quota>,
@@ -412,9 +344,6 @@ pub struct Received {
     pub truncated: bool,
 }
 impl Socket {
-    pub(crate) fn wait_event_fd(&self) -> trames_shared::io::Result<trames_platform::fd::OwnedFd> {
-        self.native.poll_event_fd()
-    }
     pub fn poll_epoch(&self) -> Option<[u64; 2]> {
         let mut epoch = self.native.poll_epoch()?;
         for dns in self.dns.borrow().values() {
@@ -575,33 +504,17 @@ impl Socket {
                     )
                     .map_err(from_io)?;
             }
-            entry.insert(
-                direct_dns::Endpoint::with_capacity(
-                    self.network.0.dns.clone(),
-                    self.kind == 1,
-                    self.native.control()?.recv_buffer_size().map_err(from_io)?,
-                )
-                .map_err(from_io)?,
-            );
+            entry.insert(direct_dns::Endpoint::with_capacity(
+                self.network.0.dns.clone(),
+                self.kind == 1,
+                self.native.control()?.recv_buffer_size().map_err(from_io)?,
+            ));
             self.dns_revision.set(self.dns_revision.get() + 1);
         }
         Ok(endpoints[&address].clone())
     }
     pub(crate) fn wait_revision(&self) -> u64 {
         self.dns_revision.get()
-    }
-    pub(crate) fn wait_interests(self: &Arc<Self>) -> Vec<crate::WaitSource> {
-        let mut sources = Vec::new();
-        if !self.dns_peer.get() {
-            sources.push(crate::WaitSource::Native(self.clone()));
-        }
-        sources.extend(
-            self.dns
-                .borrow()
-                .values()
-                .map(|dns| crate::WaitSource::Link(dns.waiter())),
-        );
-        sources
     }
     pub fn datagram_readable_bytes(&self) -> Result<usize> {
         if self.kind != 2 {

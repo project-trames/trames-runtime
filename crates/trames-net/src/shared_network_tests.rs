@@ -21,8 +21,10 @@ fn dns_reply_wakes_the_retained_native_wait_without_polling_or_a_guest_tick() {
         wait.begin();
         let mut notifications = 0;
         for source in sources {
-            if matches!(source, WaitSource::Link(_)) {
-                wait.watch_owned(source.open().unwrap(), false).unwrap();
+            if matches!(source, WaitSource::Local(_)) {
+                let observer = source.open().unwrap();
+                source.drain();
+                wait.watch_owned(observer, false).unwrap();
                 notifications += 1;
             }
         }
@@ -106,6 +108,36 @@ fn complete_network_graph_is_shared_and_concurrent_creation_has_one_quota() {
     assert_eq!(fabric.stats().environments, 0);
 }
 
+#[test]
+fn connected_dns_wait_is_local_and_subsequent_reply_is_observable() {
+    struct Wake;
+    impl trames_shared::IoWake for Wake {
+        fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {}
+    }
+    let target: Arc<dyn trames_shared::IoWake> = Arc::new(Wake);
+    let signal = trames_shared::IoSignal::new(1, Arc::downgrade(&target));
+    for kind in [1, 2] {
+        let network = Network::new(NetworkMode::Loopback);
+        let socket = network.socket(2, kind, 0).unwrap();
+        socket.connect("127.0.0.53:53".parse().unwrap()).unwrap();
+        let mut subscriptions = Vec::new();
+        let (fds, delay) = socket
+            .subscribe_sources(&signal, &mut subscriptions)
+            .unwrap();
+        assert!(fds.is_empty() && delay.is_none());
+        assert_eq!(subscriptions.len(), 1);
+        for _ in 0..2 {
+            signal.reset();
+            let bytes = if kind == 1 { &[0, 11][..] } else { b"xx" };
+            socket.send(bytes, 0, None).unwrap();
+            assert!(signal.ready());
+            if kind == 1 {
+                break;
+            }
+            socket.recv(512, 0).unwrap();
+        }
+    }
+}
 #[test]
 fn competing_virtual_binds_publish_one_port_and_close_on_the_worker() {
     let fabric = Fabric::new().unwrap();

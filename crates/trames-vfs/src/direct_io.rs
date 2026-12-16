@@ -823,7 +823,7 @@ impl DirectFd {
                 // their original live native set and existing fabric timer.
                 let mut subscriptions = vec![socket.subscribe_changes(signal)];
                 subscriptions.extend(socket.subscribe_io_ready(signal, true));
-                match socket.wait_sources() {
+                match socket.subscribe_sources(signal, &mut subscriptions) {
                     Ok((fds, _)) => subscriptions.extend(
                         fds.into_iter()
                             .map(|fd| IoSubscription::native(Ok(fd.into()), signal)),

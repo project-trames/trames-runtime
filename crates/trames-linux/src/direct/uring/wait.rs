@@ -8,6 +8,7 @@ enum LocalSource {
     Ring(usize),
     Byte(usize, u64),
     Socket(usize),
+    Transport(usize, usize),
     Control(usize, u64),
 }
 struct Subscription<T> {
@@ -131,6 +132,13 @@ impl WaitSources {
             self.deadline = [self.deadline, Some(deadline)].into_iter().flatten().min();
         }
         for source in sources {
+            if let Some(ready) = source.local() {
+                self.local(
+                    LocalSource::Transport(identity, Arc::as_ptr(ready) as usize),
+                    || vec![ready.subscribe(signal)],
+                );
+                continue;
+            }
             source.drain();
             self.host((identity, false), source.identity(), signal, || {
                 source.open()

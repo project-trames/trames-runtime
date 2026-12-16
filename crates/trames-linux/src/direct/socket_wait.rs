@@ -866,18 +866,22 @@ impl DirectSyscalls {
             pending._subscriptions = vec![subscription];
             return Ok(true);
         }
-        let Some(events) = pending.signal.host_events()? else {
-            return Ok(false);
-        };
         pending._subscriptions = vec![socket.subscribe_changes(&pending.signal)];
         pending
             ._subscriptions
             .extend(socket.subscribe_io_ready(&pending.signal, call.events() != 4));
-        let (fds, delay) = socket.wait_sources()?;
+        let (fds, delay) =
+            socket.subscribe_sources(&pending.signal, &mut pending._subscriptions)?;
         let mut subscriptions = Vec::new();
-        for fd in fds {
-            let subscription = events.subscribe(fd, false, &pending.signal)?;
-            subscriptions.push(subscription);
+        // The packet stack still needs a reactor for retransmission deadlines
+        // even in a namespace with no native descriptors.
+        if !fds.is_empty() || delay.is_some() {
+            let Some(events) = pending.signal.host_events()? else {
+                return Ok(false);
+            };
+            for fd in fds {
+                subscriptions.push(events.subscribe(fd, false, &pending.signal)?);
+            }
         }
         pending.socket_subscriptions = subscriptions;
         pending.resource_deadline = delay.and_then(|d| Instant::now().checked_add(d));
@@ -1070,6 +1074,38 @@ mod tests {
             IoAttempt::Blocked(wait) => wait,
             _ => panic!("expected retained socket wait"),
         }
+    }
+    #[test]
+    fn direct_dns_receive_parks_and_resumes_without_host_events() {
+        struct Local;
+        impl IoWake for Local {
+            fn wake_io(&self, _: &Arc<IoSignal>) {}
+            fn host_events(
+                &self,
+            ) -> trames_shared::io::Result<Option<Arc<trames_vfs::HostEvents>>> {
+                panic!("local DNS attempted native registration");
+            }
+        }
+        let mut v = Vfs::default();
+        v.configure_network(trames_net::NetworkMode::Loopback)
+            .unwrap();
+        let fd = v.socket(2, 2, 0).unwrap();
+        let socket = v.socket_fd(fd).unwrap();
+        socket.connect("127.0.0.53:53".parse().unwrap()).unwrap();
+        let direct = DirectSyscalls::default().with_resources(v.descriptor_factory());
+        let target: Arc<dyn IoWake> = Arc::new(Local);
+        let mut m = memory();
+        let args = [fd as u64, 0x1100, 512, 0, 0, 0];
+        let wait = blocked(
+            direct
+                .start_socket_control(207, args, &mut m, 1, &Arc::downgrade(&target))
+                .unwrap(),
+        );
+        assert!(wait.socket_subscriptions.is_empty());
+        assert!(!wait.signal.ready());
+        socket.send(b"xx", 0, None).unwrap();
+        assert!(wait.signal.ready());
+        assert!(matches!(direct.resume_socket(wait,&mut m),IoAttempt::Complete(Ok(n)) if n>=12));
     }
     #[test]
     fn packet_receive_parks_until_an_incoming_frame_and_preserves_nonblocking_reads() {

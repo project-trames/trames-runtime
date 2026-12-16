@@ -401,7 +401,7 @@ impl StreamTransfer {
             } else {
                 wait.subscriptions
                     .extend(socket.subscribe_io_ready(signal, !write));
-                let (fds, delay) = socket.wait_sources()?;
+                let (fds, delay) = socket.subscribe_sources(signal, &mut wait.subscriptions)?;
                 wait.native = fds.into_iter().map(|fd| (fd.into(), false)).collect();
                 if let Some(delay) = delay {
                     let deadline = Instant::now() + delay;

@@ -14,7 +14,7 @@ impl Mirror {
     }
 }
 impl LinkSignal {
-    fn receiver(&self) -> io::Result<&trames_platform::NotifyReceiver> {
+    pub(crate) fn receiver(&self) -> io::Result<&trames_platform::NotifyReceiver> {
         if let Some(m) = self.mirror.get() {
             return Ok(&m.0);
         }
@@ -48,7 +48,6 @@ impl LinkWait {
 #[derive(Clone)]
 pub enum WaitSource {
     Native(Arc<native::Socket>),
-    Link(Arc<trames_platform::NotifyReceiver>),
     Wire(Arc<WireSource>),
     Local(Arc<LinkSignal>),
 }
@@ -56,7 +55,6 @@ impl WaitSource {
     pub fn identity(&self) -> usize {
         match self {
             Self::Native(s) => Arc::as_ptr(s) as usize,
-            Self::Link(s) => Arc::as_ptr(s) as usize,
             Self::Wire(s) => Arc::as_ptr(s) as usize,
             Self::Local(s) => Arc::as_ptr(s) as usize,
         }
@@ -68,7 +66,6 @@ impl WaitSource {
             }
             Self::Wire(s) => s.drain(),
             Self::Local(s) => s.drain(),
-            Self::Link(_) => (),
         }
     }
     fn fd(&self) -> trames_shared::io::Result<trames_platform::fd::OwnedFd> {
@@ -77,10 +74,6 @@ impl WaitSource {
             Self::Local(s) => {
                 use trames_platform::fd::AsFd;
                 s.receiver()?.as_fd().try_clone_to_owned()
-            }
-            Self::Link(s) => {
-                use trames_platform::fd::AsFd;
-                s.as_fd().try_clone_to_owned()
             }
             Self::Wire(s) => {
                 #[cfg(unix)]
@@ -93,6 +86,12 @@ impl WaitSource {
             }
         }
     }
+    pub fn local(&self) -> Option<&Arc<trames_shared::Readiness>> {
+        match self {
+            Self::Local(s) => Some(&s.ready),
+            _ => None,
+        }
+    }
     pub(crate) fn protocol_source(&self) -> io::Result<ProtocolSource> {
         match self {
             Self::Local(s) => Ok(ProtocolSource::Local(s.ready.clone())),
@@ -102,7 +101,6 @@ impl WaitSource {
     pub fn open(&self) -> trames_shared::io::Result<trames_shared::HostFd> {
         let keep: Arc<dyn core::any::Any + Send + Sync> = match self {
             Self::Native(s) => Arc::new(Arc::downgrade(s)),
-            Self::Link(s) => s.clone(),
             Self::Wire(s) => s.clone(),
             Self::Local(s) => s.clone(),
         };
@@ -143,6 +141,25 @@ impl Socket {
             sources.push(WaitSource::Local(queue));
         }
         (sources, delay)
+    }
+    /// Subscribe before the deciding retry. Local queues and wire events
+    /// belong to the same wait but only native observers need descriptors.
+    pub fn subscribe_sources(
+        &self,
+        signal: &Arc<trames_shared::IoSignal>,
+        subscriptions: &mut Vec<trames_shared::IoSubscription>,
+    ) -> io::Result<(Vec<trames_platform::fd::OwnedFd>, Option<Duration>)> {
+        let (sources, delay) = self.wait_interests();
+        let mut fds = Vec::new();
+        for source in sources {
+            if let Some(local) = source.local() {
+                subscriptions.push(local.subscribe(signal));
+            } else {
+                source.drain();
+                fds.push(source.fd()?);
+            }
+        }
+        Ok((fds, delay))
     }
     pub fn wait_sources(
         &self,
