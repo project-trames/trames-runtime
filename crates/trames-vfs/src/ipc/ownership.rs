@@ -125,14 +125,16 @@ impl Ownership {
                     Node::Socket(weak) => {
                         if let Some(socket) = weak.upgrade() {
                             if socket.kind != 2 && !socket.connected() {
-                                let listener = socket.listener.borrow();
-                                if let Some(listener) = listener.as_ref() {
-                                    pending.extend(
-                                        listener
-                                            .pending
-                                            .iter()
-                                            .map(|s| Node::Socket(Arc::downgrade(s))),
-                                    );
+                                if let Some(listener) = socket.listener.get() {
+                                    // A simultaneous dequeue may leave this traversal
+                                    // holding the last strong reference to a child.
+                                    for child in listener.children() {
+                                        pending.push(Node::Socket(Arc::downgrade(&child)));
+                                        retained.push(Retained {
+                                            _socket: Some(child),
+                                            _ring: None,
+                                        });
+                                    }
                                 }
                             }
                             retained.push(Retained {

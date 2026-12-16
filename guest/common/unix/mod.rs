@@ -66,8 +66,7 @@ pub(super) struct Namespace {
 }
 
 struct Listener {
-    pending: VecDeque<Rc<Socket>>,
-    backlog: usize,
+    pending: trames_kernel::Backlog<Rc<Socket>>,
     identity: [u32; 3],
 }
 #[derive(Clone)]
@@ -255,7 +254,7 @@ impl Socket {
     pub(super) fn events(&self, mask: u16) -> (u16, [u64; 2]) {
         if let Some(l) = self.listener.borrow().as_ref() {
             return (
-                if l.pending.is_empty() { 0 } else { mask & 0x41 },
+                if l.pending.ready() { mask & 0x41 } else { 0 },
                 [self.notify.epoch(), 0],
             );
         }

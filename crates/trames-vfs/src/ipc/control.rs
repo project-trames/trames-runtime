@@ -27,7 +27,7 @@ impl LocalConnection {
         })
     }
     pub fn attempt(&self) -> Result<()> {
-        let transition = self.client.transition.lock().unwrap();
+        let transition = self.client.enter_transition()?;
         self.client.check_connect()?;
         let peer = self.peer.upgrade().ok_or(Errno(111))?;
         if self.client.kind == 2 {
@@ -37,9 +37,8 @@ impl LocalConnection {
                 .store(true, Ordering::Release);
             return Ok(());
         }
-        let mut listener = peer.listener.borrow_mut();
-        let l = listener.as_mut().ok_or(Errno(111))?;
-        if l.pending.len() > l.backlog {
+        let listener = peer.listener.get().ok_or(Errno(111))?;
+        if !listener.room() {
             return Err(Errno(11));
         }
         let accepted = LocalResource::allocate(
@@ -49,7 +48,6 @@ impl LocalConnection {
             peer.ownership.clone(),
             peer.domain.clone(),
         )?;
-        self.client.credentials.replace(self.identity.clone());
         accepted.publish_bound_name(peer.bound_address().to_vec());
         accepted.timeouts.replace(peer.timeouts.get());
         accepted.linger.replace(peer.linger.get());
@@ -58,12 +56,15 @@ impl LocalConnection {
         if timestamp != 0 {
             accepted.set_reuse(timestamp, 1)?;
         }
-        LocalResource::pair(&self.client, &accepted);
-        // This client was already published before connect.
-        FD_FLAGS_REVISION.fetch_add(1, Ordering::Relaxed);
-        l.pending.push_back(accepted);
+        if !listener.connect(accepted.clone(), || {
+            self.client.credentials.replace(self.identity.clone());
+            LocalResource::pair(&self.client, &accepted);
+            // This client was already published before connect.
+            FD_FLAGS_REVISION.fetch_add(1, Ordering::Relaxed);
+        }) {
+            return Err(Errno(11));
+        }
         peer.listen_epoch.fetch_add(1, Ordering::Relaxed);
-        drop(listener);
         drop(transition);
         peer.notify();
         self.client.notify();
@@ -71,6 +72,9 @@ impl LocalConnection {
     }
 }
 impl LocalResource {
+    pub(super) fn enter_transition(&self) -> Result<operation::Claim<'_>> {
+        self.transition.for_request().map_err(|gate| gate.pending())
+    }
     fn check_connect(&self) -> Result<()> {
         if self.connected() && !self.addressed_datagram() {
             return Err(Errno(106));
@@ -84,6 +88,24 @@ impl LocalResource {
 impl LocalOperation {
     pub(crate) fn core(&self) -> &Arc<LocalResource> {
         self.0.local.as_ref().expect("Unix OFD")
+    }
+    /// Run one retained control attempt. A competing transition parks on
+    /// its original owner even for O_NONBLOCK. EAGAIN from the actual
+    /// operation still means socket backpressure and follows Linux flags.
+    pub fn try_control<T>(
+        &self,
+        run: impl FnOnce(&LocalResource) -> T,
+    ) -> core::result::Result<T, trames_memory::PageFault> {
+        let scope = resource_io::Scope::enter();
+        let result = run(self.core());
+        if let Some(pending) = scope.finish() {
+            debug_assert_eq!(pending.progress, 0);
+            return Err(trames_memory::PageFault {
+                address: 0,
+                wait: pending.wait,
+            });
+        }
+        Ok(result)
     }
     pub fn flags(&self) -> u32 {
         self.0.flags.get()
@@ -121,7 +143,7 @@ impl Vfs {
         socket: &Arc<LocalResource>,
         bytes: &[u8],
     ) -> Result<()> {
-        let _transition = socket.transition.lock().unwrap();
+        let _transition = socket.enter_transition()?;
         if socket.name.get().is_some() {
             return Err(Errno(22));
         }
@@ -165,7 +187,7 @@ impl Vfs {
         path: ResolvedPath,
         trailing: bool,
     ) -> Result<()> {
-        let _transition = socket.transition.lock().unwrap();
+        let _transition = socket.enter_transition()?;
         if socket.name.get().is_some() {
             return Err(Errno(22));
         }
@@ -261,7 +283,7 @@ impl Vfs {
         bytes: &[u8],
         identity: [u32; 3],
     ) -> Result<LocalConnection> {
-        let _transition = socket.transition.lock().unwrap();
+        let _transition = socket.enter_transition()?;
         socket.check_connect()?;
         let peer = self.local_destination_core(socket, bytes)?;
         let readiness = peer.channel.borrow().resource.readiness.clone();
@@ -320,15 +342,22 @@ impl DescriptorFactory {
         if socket.kind == 2 {
             return Err(Errno(95));
         }
-        let mut listener = socket.listener.borrow_mut();
-        let pending = &mut listener.as_mut().ok_or(Errno(22))?.pending;
-        let front = pending.front().ok_or(Errno(11))?;
-        let name = front.peer_address();
-        let prepared = prepare(context, name.len())?;
-        let reserved = self.files.reserve()?;
-        let accepted = pending.pop_front().expect("selected accepted endpoint");
+        let listener = socket.listener.get().ok_or(Errno(22))?;
+        let (accepted, (name, prepared, reserved)) = listener
+            .accept(
+                |front| {
+                    let name = front.peer_address();
+                    let prepared = prepare(context, name.len())?;
+                    let reserved = self.files.reserve()?;
+                    Ok::<_, Errno>((name, prepared, reserved))
+                },
+                || {
+                    socket.listen_epoch.fetch_add(1, Ordering::Relaxed);
+                    socket.notify();
+                },
+            )
+            .ok_or(Errno(11))??;
         socket.listen_epoch.fetch_add(1, Ordering::Relaxed);
-        drop(listener);
         socket.notify();
         let credentials = self.local_credentials();
         let descriptor = Vfs::local_description(

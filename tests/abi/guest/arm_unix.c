@@ -169,6 +169,31 @@ static int backlog(void){
     check(c>=0 && !(call(25,c,3,0)&NB));
     check(!call(203,b,name,sizeof name) && call(202,s,0,0)>=0);
     check(call(203,a,name,sizeof name)==-106);
+    check(!call(201,s,2,0));
+    long clients[4];
+    for(int i=0;i<4;i++){
+        clients[i]=create(1|NB);
+        check(clients[i]>=0);
+        if(i<3){
+            char tag='0'+i;
+            check(!call(203,clients[i],name,sizeof name));
+            check(send(clients[i],&tag,1,0)==1);
+        }
+    }
+    check(call(203,clients[3],name,sizeof name)==-11);
+    check(!call(201,s,0,0));
+    struct pollfd event={s,0x41,0};
+    word zero[2]={0};
+    for(int i=0;i<3;i++){
+        check(six(73,&event,1,zero,0,8,0)==1 && (event.ready&0x41)==0x41);
+        check(call(203,clients[3],name,sizeof name)==-11);
+        long accepted=call(202,s,0,0);
+        check(accepted>=0 && receive(accepted,out,1,64)==1 && out[0]=='0'+i);
+        closefd(accepted);
+    }
+    check(!six(73,&event,1,zero,0,8,0));
+    check(!call(203,clients[3],name,sizeof name));
+    check(call(202,s,0,0)>=0);
     return 0;
 }
 

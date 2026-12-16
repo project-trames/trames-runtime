@@ -38,17 +38,12 @@ impl LocalResource {
     }
     /// Transfer queued clients and release the listener before waking senders.
     pub fn take_display_clients(&self) -> VecDeque<Arc<Self>> {
-        let pending = self
-            .listener
-            .borrow_mut()
-            .as_mut()
-            .map(|l| core::mem::take(&mut l.pending))
-            .unwrap_or_default();
+        let pending = self.listener.get().map(|l| l.drain()).unwrap_or_default();
         if !pending.is_empty() {
             self.listen_epoch.fetch_add(1, Ordering::Relaxed);
             self.notify();
         }
-        pending
+        pending.into()
     }
 }
 

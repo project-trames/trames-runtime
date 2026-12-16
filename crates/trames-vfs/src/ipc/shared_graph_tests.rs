@@ -29,16 +29,7 @@ fn owning_rights_include_unaccepted_listener_children_without_a_connect_graph_lo
     let client = v.local_create(1, 0).unwrap();
     v.local_connect(&v.local_socket(client).unwrap().unwrap(), address)
         .unwrap();
-    let pending = Arc::downgrade(
-        server
-            .listener
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .pending
-            .front()
-            .unwrap(),
-    );
+    let pending = Arc::downgrade(&server.listener.get().unwrap().front().unwrap());
     assert_eq!(
         v.local_socket(client).unwrap().unwrap().send_rights(
             b"cycle",
@@ -801,4 +792,76 @@ fn opaque_ring_ownership_rejects_cycles_and_final_close_needs_no_owner_reap() {
         "last complete projection closes on the releasing worker"
     );
     assert_eq!(v.read(fd, 8).unwrap(), 99u64.to_le_bytes());
+}
+
+#[test]
+fn a_contended_transition_waits_on_its_owner_even_when_nonblocking() {
+    let mut v = Vfs::default();
+    let fd = v.local_create(1 | O_NONBLOCK, 0).unwrap();
+    let socket = v.local_socket(fd).unwrap().unwrap();
+    v.local_bind(&socket, b"\x01\0\0transition").unwrap();
+    let factory = v.descriptor_factory();
+    let op = factory.local_operation(fd).unwrap().unwrap();
+    let owner = socket.transition.try_enter().unwrap();
+    let wait = op
+        .try_control(|s| factory.local_listen(s, 0))
+        .err()
+        .unwrap()
+        .wait;
+    assert!(!wait.ready() && !socket.listening());
+    v.close(fd).unwrap();
+    let replacement = v.local_create(1, 0).unwrap();
+    assert_eq!(replacement, fd);
+    drop(owner);
+    assert!(wait.ready());
+    assert_eq!(
+        op.try_control(|s| factory.local_listen(s, 0)).ok(),
+        Some(Ok(()))
+    );
+    assert!(socket.listening());
+    assert!(!v.local_socket(fd).unwrap().unwrap().listening());
+}
+
+#[test]
+fn accept_preflight_can_reenter_a_listener_without_losing_order_or_rights_edges() {
+    let mut v = Vfs::default();
+    let listener = v.local_create(1, 0).unwrap();
+    let server = v.local_socket(listener).unwrap().unwrap();
+    let address = b"\x01\0\0preflight";
+    v.local_bind(&server, address).unwrap();
+    server.listen(1).unwrap();
+    let first = v.new_local(1).unwrap();
+    let second = v.new_local(1).unwrap();
+    let third = v.new_local(1).unwrap();
+    v.local_bind(&first, b"\x01\0\0first").unwrap();
+    v.local_bind(&second, b"\x01\0\0second").unwrap();
+    v.local_connect(&first, address).unwrap();
+    let factory = v.descriptor_factory();
+    let result = factory.accept_local_output(
+        &server,
+        0,
+        &mut (),
+        |_, _| {
+            assert_eq!(server.poll(0x41), 0);
+            assert_eq!(
+                first.send_rights(b"cycle", 0, v.send_rights(&[listener]).unwrap()),
+                Err(Errno(95))
+            );
+            v.local_connect(&second, address).unwrap();
+            assert_eq!(server.poll(0x41), 0x41);
+            assert_eq!(v.local_connect(&third, address), Err(Errno(11)));
+            Err::<(), _>(Errno(14))
+        },
+        |_, _, _| unreachable!(),
+    );
+    assert_eq!(result, Err(Errno(14)));
+    for peer in [first, second] {
+        let (fd, name) = factory
+            .accept_local_output(&server, 0, &mut (), |_, _| Ok(()), |_, _, _| Ok(()))
+            .unwrap();
+        assert_eq!(name, peer.name(false).unwrap());
+        v.close(fd).unwrap();
+    }
+    assert_eq!(server.poll(0x41), 0);
+    v.local_connect(&third, address).unwrap();
 }

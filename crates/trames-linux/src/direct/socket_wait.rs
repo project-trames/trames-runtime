@@ -24,6 +24,7 @@ pub struct RetainedSocket {
     post_sync: Option<(trames_vfs::SharedFd, bool)>,
     pathname: Option<Arc<trames_shared::state::Slot<Option<trames_vfs::FileWork>>>>,
     preparing: Option<Arc<std::sync::Mutex<SocketInput>>>,
+    transition: Option<Arc<trames_shared::state::Slot<Option<trames_memory::PageFault>>>>,
 }
 #[derive(Default)]
 struct SocketInput {
@@ -83,9 +84,14 @@ impl RetainedSocket {
         }
     }
     pub(super) fn take_fault(&self) -> Option<trames_memory::PageFault> {
-        self.preparing
+        self.transition
             .as_ref()
-            .and_then(|input| input.lock().unwrap().fault.take())
+            .and_then(|wait| wait.take())
+            .or_else(|| {
+                self.preparing
+                    .as_ref()
+                    .and_then(|input| input.lock().unwrap().fault.take())
+            })
             .or_else(|| self.message.as_ref()?.take_fault())
     }
     pub(super) fn uring(
@@ -133,6 +139,7 @@ impl RetainedSocket {
                 message,
                 post_sync: None,
                 pathname: None,
+                transition: None,
                 preparing: (memory.async_faults_possible()
                     && matches!(number, 202 | 242 | 206 | 207))
                 .then(Arc::default),
@@ -256,13 +263,23 @@ impl RetainedSocket {
                                 .unwrap()
                             }
                         }
-                        Control::Unix { socket, .. } => crate::network::unix::control(
-                            &self.factory,
-                            socket,
-                            self.number,
-                            self.args,
-                            &mut capture,
-                        )?,
+                        Control::Unix { socket, .. } => match socket.try_control(|core| {
+                            crate::network::unix::control(
+                                &self.factory,
+                                core,
+                                self.number,
+                                self.args,
+                                &mut capture,
+                            )
+                        }) {
+                            Ok(result) => result?,
+                            Err(fault) => {
+                                // Preserve captured option bytes; an internal
+                                // contention receipt is not a syscall result.
+                                input.fault = Some(fault);
+                                return Some(Err(Errno(11)));
+                            }
+                        },
                     };
                     if let Some(fault) = capture.reader.fault() {
                         input.fault = Some(fault);
@@ -510,10 +527,30 @@ impl RetainedSocket {
                 if self.number == 200 {
                     return Some(Ok(0));
                 }
-                if self.number == 203 {
-                    return Some(connection.as_ref().unwrap().attempt().map(|()| 0));
+                if matches!(self.number, 201 | 203) {
+                    let result = socket.try_control(|core| {
+                        if self.number == 203 {
+                            Some(connection.as_ref().unwrap().attempt().map(|()| 0))
+                        } else {
+                            crate::network::unix::control(
+                                &self.factory,
+                                core,
+                                self.number,
+                                self.args,
+                                memory,
+                            )
+                        }
+                    });
+                    return match result {
+                        Ok(value) => value,
+                        Err(fault) => {
+                            self.transition =
+                                Some(Arc::new(trames_shared::state::Slot::new(Some(fault))));
+                            Some(Err(Errno(11)))
+                        }
+                    };
                 }
-                if matches!(self.number, 201 | 210) {
+                if self.number == 210 {
                     return crate::network::unix::control(
                         &self.factory,
                         socket,
@@ -590,6 +627,7 @@ impl DirectSyscalls {
                 message,
                 post_sync: None,
                 pathname: None,
+                transition: None,
                 preparing: memory.async_faults_possible().then(|| {
                     Arc::new(std::sync::Mutex::new(SocketInput {
                         raw: true,
@@ -636,6 +674,7 @@ impl DirectSyscalls {
                 message,
                 post_sync: (number == 287 && args[5] & 6 != 0).then_some((file, args[5] & 4 == 0)),
                 pathname: None,
+                transition: None,
                 preparing: memory.async_faults_possible().then(|| {
                     Arc::new(std::sync::Mutex::new(SocketInput {
                         raw: true,
@@ -689,7 +728,7 @@ impl DirectSyscalls {
         args: [u64; 6],
         memory: &impl CpuMemory,
     ) -> Option<Result<RetainedSocket, Errno>> {
-        if !(matches!(number, 200 | 202 | 203 | 242)
+        if !(matches!(number, 200..=203 | 208 | 242)
             || ip_message::number(number)
             || memory.async_faults_possible() && matches!(number, 204 | 205 | 208 | 209))
             || !self.supports_socket_control(number)
@@ -704,6 +743,11 @@ impl DirectSyscalls {
         let factory = self.resources.as_ref()?;
         let accepted = factory.socket_control_operation(args[0] as u32)?;
         let accepted = match accepted {
+            Ok(trames_vfs::SocketControlOperation::Network(_))
+                if number == 201 || number == 208 && !memory.async_faults_possible() =>
+            {
+                return None
+            }
             Ok(trames_vfs::SocketControlOperation::Unix(_)) if ip_message::number(number) => {
                 return None
             }
@@ -761,7 +805,8 @@ impl DirectSyscalls {
                 message,
                 post_sync: None,
                 pathname: None,
-                preparing: memory.async_faults_possible().then(Arc::default),
+                transition: None,
+                preparing: (memory.async_faults_possible() || number == 208).then(Arc::default),
             })
         })())
     }
@@ -1407,6 +1452,45 @@ mod unix_tests {
     }
     fn target() -> Arc<dyn IoWake> {
         Arc::new(Wake)
+    }
+    #[test]
+    fn retained_listen_and_options_use_the_original_nonblocking_socket() {
+        let mut v = Vfs::default();
+        let address = b"\x01\0\0retained-control";
+        let fd = v.local_create(1 | trames_vfs::O_NONBLOCK, 0).unwrap();
+        let socket = v.local_socket(fd).unwrap().unwrap();
+        v.local_bind(&socket, address).unwrap();
+        let d = direct(&v);
+        let mut m = memory(&1u32.to_ne_bytes());
+        let target = target();
+        let wake = Arc::downgrade(&target);
+        let option = |addr| [fd as u64, 1, 16, addr, 4, 0];
+        assert!(matches!(
+            d.start_socket_control(208, option(0x3000), &mut m, 1, &wake),
+            Some(IoAttempt::Complete(Err(Errno(14))))
+        ));
+        assert_eq!(socket.reuse(16), 0);
+        let set = d
+            .prepare_socket_call(208, option(0x1000), &m)
+            .unwrap()
+            .unwrap();
+        let listen = d
+            .prepare_socket_call(201, [fd as u64, 0, 0, 0, 0, 0], &m)
+            .unwrap()
+            .unwrap();
+        v.close(fd).unwrap();
+        assert_eq!(v.local_create(1, 0).unwrap(), fd);
+        for call in [set, listen] {
+            assert!(matches!(
+                d.start_retained_socket(call, &mut m, 1, &wake),
+                IoAttempt::Complete(Ok(0))
+            ));
+        }
+        assert!(socket.listening());
+        assert_eq!(socket.reuse(16), 1);
+        let replacement = v.local_socket(fd).unwrap().unwrap();
+        assert!(!replacement.listening());
+        assert_eq!(replacement.reuse(16), 0);
     }
     #[test]
     fn full_backlog_connect_parks_then_uses_original_client_and_resolved_target() {

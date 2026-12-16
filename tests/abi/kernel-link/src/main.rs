@@ -161,6 +161,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(memory::task_copies);
     arena::isolated(memory::query_resume);
     arena::isolated(unix_registry);
+    arena::isolated(listen_queue);
     arena::isolated(packet::dns);
     arena::isolated(packet::udp);
     arena::isolated(packet::tcp);
@@ -360,6 +361,33 @@ fn driver_handover() {
     drop(sub);
     drop(trigger);
     assert!(!domain.monitored() && !PREEMPT.disabled());
+}
+
+fn listen_queue() {
+    let queue = trames_kernel::Backlog::new(1);
+    let first = Arc::new(17);
+    assert!(queue.connect(first.clone(), || {
+        assert!(!PREEMPT.disabled() && !queue.ready());
+        assert!(Arc::ptr_eq(&queue.children()[0], &first));
+    }));
+    let failed = queue.accept(
+        |item| {
+            assert!(!PREEMPT.disabled() && Arc::ptr_eq(item, &first));
+            assert!(queue.push(Arc::new(23)) && !queue.room());
+            assert!(!queue.connect(Arc::new(42), || unreachable!()));
+            queue.resize(0);
+            Err::<(), _>(14)
+        },
+        || assert!(!PREEMPT.disabled() && Arc::ptr_eq(&queue.front().unwrap(), &first)),
+    );
+    assert_eq!(failed, Some(Err(14)));
+    let (item, value) = queue
+        .accept(|item| Ok::<_, ()>(**item), || unreachable!())
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&item, &first) && value == 17 && !queue.room());
+    assert_eq!(*queue.pop().unwrap(), 23);
+    assert!(queue.room() && queue.drain().is_empty());
 }
 
 fn unix_registry() {

@@ -695,7 +695,7 @@ impl Socket {
                     seen.push(s.id);
                     todo.extend(s.incoming.borrow().iter().filter_map(Weak::upgrade));
                     if let Some(l) = s.listener.borrow().as_ref() {
-                        for pending in &l.pending {
+                        for pending in &l.pending.children() {
                             if Rc::ptr_eq(pending, self) {
                                 return Err(95);
                             }

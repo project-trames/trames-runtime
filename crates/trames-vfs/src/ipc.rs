@@ -182,7 +182,7 @@ pub struct LocalResource {
     pathname_binding: trames_shared::Published<binding::OwnedBinding>,
     pub(crate) bind_lock: Arc<binding::BindLock>,
     channel: LocalChannel,
-    transition: std::sync::Mutex<()>,
+    transition: operation::Exclusive,
     datagram_connected: core::sync::atomic::AtomicBool,
     // Peers observe a later bind but do not retain the endpoint or rights.
     name: Address,
@@ -190,7 +190,7 @@ pub struct LocalResource {
     pub(super) inode_permissions: core::sync::atomic::AtomicU32,
     credentials: Slot<LocalIdentity>,
     peer_credentials: Slot<LocalIdentity>,
-    listener: SharedCell<Option<Listener>>,
+    listener: Published<Box<trames_shared::queue::Backlog<Arc<LocalResource>>>>,
     listen_epoch: AtomicU64,
     kind: u32,
     reuse: [core::sync::atomic::AtomicU32; 5],
@@ -232,10 +232,6 @@ impl DescriptorFactory {
             )),
         )
     }
-}
-struct Listener {
-    backlog: usize,
-    pending: VecDeque<Arc<LocalResource>>,
 }
 #[derive(Default)]
 pub(super) struct LocalNamespace {
@@ -344,7 +340,7 @@ impl LocalResource {
             pathname_binding: trames_shared::Published::new(),
             bind_lock: Arc::default(),
             channel: LocalChannel::new(kind),
-            transition: std::sync::Mutex::new(()),
+            transition: Default::default(),
             datagram_connected: core::sync::atomic::AtomicBool::new(false),
             name: Arc::default(),
             peer: Default::default(),
@@ -354,7 +350,7 @@ impl LocalResource {
                 ids: [0, u32::MAX, u32::MAX],
                 _pid: None,
             }),
-            listener: SharedCell::new(None),
+            listener: Default::default(),
             listen_epoch: AtomicU64::new(0),
             kind,
             reuse: Default::default(),
@@ -437,44 +433,38 @@ impl LocalResource {
     pub fn accept_address_size(&self) -> Result<usize> {
         Ok(self
             .listener
-            .borrow()
-            .as_ref()
+            .get()
             .ok_or(Errno(22))?
-            .pending
             .front()
             .ok_or(Errno(11))?
             .peer_address()
             .len())
     }
     pub fn listening(&self) -> bool {
-        self.listener.borrow().is_some()
+        self.listener.get().is_some()
     }
     pub fn listen(&self, backlog: u32) -> Result<()> {
         self.listen_as(backlog, None)
     }
     fn listen_as(&self, backlog: u32, identity: Option<LocalIdentity>) -> Result<()> {
         let backlog = self.network.stack().listen_backlog(backlog) as usize;
-        let transition = self.transition.lock().unwrap();
+        let transition = self.enter_transition()?;
         if self.kind == 2 {
             return Err(Errno(95));
         }
         if self.connected() || self.name.get().is_none() {
             return Err(Errno(22));
         }
-        let mut listener = self.listener.borrow_mut();
-        if let Some(l) = listener.as_mut() {
-            l.backlog = backlog;
+        if let Some(listener) = self.listener.get() {
+            listener.resize(backlog);
         } else {
             if let Some(identity) = identity {
                 self.credentials.replace(identity.clone());
                 self.peer_credentials.replace(identity);
             }
-            *listener = Some(Listener {
-                backlog,
-                pending: VecDeque::new(),
-            });
+            let queue = Box::new(trames_shared::queue::Backlog::new(backlog));
+            assert!(self.listener.set(queue).is_ok());
         }
-        drop(listener);
         drop(transition);
         self.notify();
         Ok(())
@@ -487,7 +477,7 @@ impl LocalResource {
     }
 
     pub fn set_reuse(&self, option: u32, value: u32) -> Result<()> {
-        let transition = self.transition.lock().unwrap();
+        let transition = self.enter_transition()?;
         if matches!(option, 29 | 35 | 63 | 64) {
             self.timestamp
                 .store(if value == 0 { 0 } else { option }, Ordering::Relaxed);
@@ -705,12 +695,8 @@ impl LocalSocket {
 }
 impl LocalResource {
     pub fn poll(&self, events: u16) -> u16 {
-        if let Some(listener) = self.listener.borrow().as_ref() {
-            return if listener.pending.is_empty() {
-                0
-            } else {
-                events & 1
-            };
+        if let Some(listener) = self.listener.get() {
+            return if listener.ready() { events & 0x41 } else { 0 };
         }
         if !self.connected() && self.kind != 2 {
             return (events & 4) | if self.kind == 2 { 0 } else { 16 };
@@ -723,11 +709,11 @@ impl Drop for LocalResource {
         drop(self.abstract_binding.take());
         drop(self.membership.take());
         drop(self.pathname_binding.take());
-        let listener = self.listener.borrow_mut().take();
+        let listener = self.listener.take();
         if let Some(listener) = listener {
             // Only unaccepted connections are reset. The accepted endpoint and
             // all queued rights leave the listener before final-close callbacks.
-            for pending in &listener.pending {
+            for pending in listener.drain() {
                 pending.channel.borrow().resource.abort(pending.side());
             }
             drop(listener);

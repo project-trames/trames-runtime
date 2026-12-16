@@ -269,8 +269,8 @@ impl Socket {
         server.local(dest);
         files.unix.tcp.sockets.retain(|w| w.strong_count() != 0);
         files.unix.tcp.sockets.push(Rc::downgrade(&server));
-        let mut owner = self.listener.borrow_mut();
-        let l = owner.as_mut().unwrap();
+        let owner = self.listener.borrow();
+        let l = owner.as_ref().unwrap();
         Self::pair(client, &server, l.identity);
         // A mapped address has a different representation at each end.
         for (socket, peer) in [(client, &server), (&server, client)] {
@@ -282,7 +282,8 @@ impl Socket {
             ip.state.set(State::Connected);
         }
         server.pending_accept.set(true);
-        l.pending.push_back(server);
+        assert!(l.pending.push(server));
+        drop(owner);
         self.notify.wake();
         Ok(())
     }
@@ -290,7 +291,7 @@ impl Socket {
         self.listener
             .borrow()
             .as_ref()
-            .is_some_and(|l| l.pending.len() <= l.backlog)
+            .is_some_and(|l| l.pending.room())
     }
     pub(super) fn promote(self: &Rc<Self>, files: &mut Files) {
         let Some(ep) = &self.tcp else { return };

@@ -244,14 +244,7 @@ mod tests {
         assert_eq!(child.local_connect(&client, abstract_name), Err(Errno(111)));
         child.local_bind(&client, abstract_name).unwrap();
         child.local_connect(&client, &address(b"/socket")).unwrap();
-        let accepted = server
-            .listener
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .pending
-            .pop_front()
-            .unwrap();
+        let accepted = server.listener.get().unwrap().pop().unwrap();
         assert!(Arc::ptr_eq(&accepted.network, &v.root_network));
         assert!(!Arc::ptr_eq(&client.network, &v.root_network));
         let unrelated = Vfs::default();
@@ -277,8 +270,8 @@ mod tests {
         let c2 = v.new_local(1).unwrap();
         v.local_connect(&c1, &address(b"/alias")).unwrap();
         v.local_connect(&c2, &address(b"/socket")).unwrap();
-        assert_eq!(old.listener.borrow().as_ref().unwrap().pending.len(), 1);
-        assert_eq!(new.listener.borrow().as_ref().unwrap().pending.len(), 1);
+        assert_eq!(old.listener.get().unwrap().children().len(), 1);
+        assert_eq!(new.listener.get().unwrap().children().len(), 1);
         drop(old);
         assert!(v.path_bindings.resolve(&old_binding).is_none());
         assert!(Arc::ptr_eq(
@@ -324,7 +317,7 @@ mod tests {
             let client = child.new_local(1).unwrap();
             child.local_connect(&client, &address(name)).unwrap();
         }
-        assert_eq!(server.listener.borrow().as_ref().unwrap().pending.len(), 3);
+        assert_eq!(server.listener.get().unwrap().children().len(), 3);
         drop(server);
         let client = child.new_local(1).unwrap();
         assert_eq!(

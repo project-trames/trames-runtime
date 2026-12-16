@@ -172,13 +172,18 @@ impl Socket {
         if self.link.borrow().peer.is_some() || self.name.borrow().len() == 2 {
             return Err(22);
         }
-        let mut state = self.listener.borrow_mut();
-        let l = state.get_or_insert_with(|| Listener {
-            pending: VecDeque::new(),
-            backlog: 0,
-            identity: identity(),
-        });
-        l.backlog = sysctl::listen_backlog(backlog) as usize;
+        let backlog = sysctl::listen_backlog(backlog) as usize;
+        {
+            let mut state = self.listener.borrow_mut();
+            if let Some(l) = state.as_ref() {
+                l.pending.resize(backlog);
+            } else {
+                *state = Some(Listener {
+                    pending: trames_kernel::Backlog::new(backlog),
+                    identity: identity(),
+                });
+            }
+        }
         self.notify.wake();
         Ok(0)
     }
@@ -222,9 +227,9 @@ impl Socket {
             link.peer = Some(Peer::new(&remote, [0, u32::MAX, u32::MAX]));
             return Ok(0);
         }
-        let mut owner = remote.listener.borrow_mut();
-        let l = owner.as_mut().ok_or(111u32)?;
-        if l.pending.len() > l.backlog {
+        let owner = remote.listener.borrow();
+        let l = owner.as_ref().ok_or(111u32)?;
+        if !l.pending.room() {
             *wait = Some(remote.notify.clone());
             return Err(11);
         }
@@ -233,7 +238,8 @@ impl Socket {
         accepted.inherit(&remote);
         Self::pair(self, &accepted, l.identity);
         accepted.pending_accept.set(true);
-        l.pending.push_back(accepted);
+        assert!(l.pending.push(accepted));
+        drop(owner);
         remote.notify.wake();
         Ok(0)
     }
@@ -260,9 +266,9 @@ impl Socket {
         if self.kind == 2 || self.route.is_some() {
             return Err(95);
         }
-        let mut owner = self.listener.borrow_mut();
-        let l = owner.as_mut().ok_or(22u32)?;
-        let next = l.pending.pop_front().ok_or(11u32)?;
+        let owner = self.listener.borrow();
+        let l = owner.as_ref().ok_or(22u32)?;
+        let next = l.pending.pop().ok_or(11u32)?;
         drop(owner);
         self.promote(files);
         self.notify.wake();
