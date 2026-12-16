@@ -6,7 +6,7 @@ pub(crate) struct File {
     pub(super) _usage: Option<Arc<ConnectionUse>>,
     pub(super) fh: Option<u64>,
     pub(super) flags: u32,
-    pub(super) status: OnceLock<fd_status::StatusFlags>,
+    pub(super) status: Published<fd_status::StatusFlags>,
     pub(super) open_flags: u32,
     pub(super) directory: bool,
     pub(super) attr: Arc<inode::Attr>,

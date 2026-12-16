@@ -495,7 +495,7 @@ pub(super) struct MappedData {
     state: Arc<MappingState>,
     data: Arc<SharedCell<Box<FileData>>>,
     pages: Arc<SharedCell<BTreeMap<u64, alloc::sync::Weak<FilePage>>>>,
-    pressure: std::sync::OnceLock<Arc<pressure::Provider>>,
+    pressure: trames_shared::Published<Arc<pressure::Provider>>,
     writers: Arc<Writers>,
 }
 impl MappedData {
@@ -511,7 +511,7 @@ impl MappedData {
             state: MappingState::new(&data, stable, inode),
             data: Arc::new(SharedCell::new(Box::new(data))),
             pages: Arc::new(SharedCell::new(BTreeMap::new())),
-            pressure: std::sync::OnceLock::new(),
+            pressure: trames_shared::Published::new(),
             writers: Arc::default(),
         }
     }
@@ -1119,7 +1119,7 @@ impl FileMapping {
             if let Content::File(FileData::Mapped(data)) = &node.borrow().content {
                 let pressure = data
                     .pressure
-                    .get_or_init(|| pressure::Provider::new(data, &node));
+                    .get_or_publish(|| pressure::Provider::new(data, &node));
                 pressure.observe(&open);
                 (
                     data.page(offset)?,
@@ -1216,7 +1216,7 @@ impl PageBacking for FileMapping {
         })
     }
     fn layout(&self) -> Option<Arc<trames_memory::layout::Layout>> {
-        Some(self.node.layout.get_or_init(Default::default).clone())
+        Some(self.node.layout.get_or_publish(Default::default).clone())
     }
     fn parallel_versioned(&self) -> bool {
         true
@@ -1537,7 +1537,7 @@ impl MappingFile {
     }
     pub fn layout(&self) -> Option<Arc<trames_memory::layout::Layout>> {
         let node = self.0.open.borrow().data_node()?;
-        Some(node.layout.get_or_init(Default::default).clone())
+        Some(node.layout.get_or_publish(Default::default).clone())
     }
     pub fn executable(&self) -> bool {
         let open = self.0.open.borrow();
@@ -1738,7 +1738,7 @@ impl MappingFile {
                 data.state.clone(),
                 data.writers.clone(),
                 data.pressure
-                    .get_or_init(|| pressure::Provider::new(data, &node))
+                    .get_or_publish(|| pressure::Provider::new(data, &node))
                     .clone(),
             )
         } else {

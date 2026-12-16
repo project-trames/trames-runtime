@@ -478,7 +478,7 @@ impl Vfs {
                     #[cfg(all(feature = "hostfs", unix))]
                     host_file: None,
                     native_image: None,
-                    mount_resource: std::sync::OnceLock::new(),
+                    mount_resource: trames_shared::Published::new(),
                     mount_use: Default::default(),
                     directory_mount: Default::default(),
                     namespace_resource: None,
@@ -494,7 +494,7 @@ impl Vfs {
                     kind: FdKind::Socket,
                     flags: (2 | (flags & O_NONBLOCK)).into(),
                     file_position: Arc::default(),
-                    flock: std::sync::OnceLock::new(),
+                    flock: trames_shared::Published::new(),
                     ofd_records: Default::default(),
                     node: None,
                     pipe: None,

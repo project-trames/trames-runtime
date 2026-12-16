@@ -75,7 +75,7 @@ impl Registry {
 #[derive(Default)]
 pub(super) struct Records(
     Mutex<Ranges>,
-    std::sync::OnceLock<Arc<readiness::Readiness>>,
+    trames_shared::Published<Arc<readiness::Readiness>>,
 );
 impl Records {
     fn notify(&self) {
@@ -117,20 +117,26 @@ pub(super) fn normalize(
     RecordLock::normalize(kind, start, length, base, owner).map_err(errno)
 }
 
-pub(super) struct OfdOwner {
+// Releasing ranges is a last-close operation. A competing initializer
+// can discard the same records and OFD id without closing the description.
+#[derive(Default)]
+pub(super) struct OfdRecords(trames_shared::Published<OfdOwner>);
+struct OfdOwner {
     records: Arc<Records>,
     owner: u64,
 }
-impl Drop for OfdOwner {
+impl Drop for OfdRecords {
     fn drop(&mut self) {
-        self.records.release(self.owner);
+        if let Some(active) = self.0.get() {
+            active.records.release(active.owner);
+        }
     }
 }
 impl SharedOpenDescription {
     fn existing_record_locks(&self) -> Option<Arc<Records>> {
         self.metadata_node()
             .and_then(|node| node.borrow().record_locks.get().cloned())
-            .or_else(|| self.ofd_records.get().map(|owner| owner.records.clone()))
+            .or_else(|| self.ofd_records.0.get().map(|owner| owner.records.clone()))
     }
     fn record_locks(&self, registry: &Registry) -> Result<Arc<Records>> {
         if self.flags.get() & O_PATH != 0 {
@@ -140,7 +146,7 @@ impl SharedOpenDescription {
             return Ok(node
                 .borrow()
                 .record_locks
-                .get_or_init(|| registry.create())
+                .get_or_publish(|| registry.create())
                 .clone());
         }
         if self.kind != FdKind::Socket {
@@ -150,7 +156,8 @@ impl SharedOpenDescription {
         // retain it. POSIX and OFD ranges still use distinct owner identities.
         Ok(self
             .ofd_records
-            .get_or_init(|| OfdOwner {
+            .0
+            .get_or_publish(|| OfdOwner {
                 records: registry.create(),
                 owner: OFD_LOCK_OWNER | self.id,
             })
@@ -159,7 +166,8 @@ impl SharedOpenDescription {
     }
     pub(super) fn ofd_record_owner(&self, records: &Arc<Records>) -> u64 {
         self.ofd_records
-            .get_or_init(|| OfdOwner {
+            .0
+            .get_or_publish(|| OfdOwner {
                 records: records.clone(),
                 owner: OFD_LOCK_OWNER | self.id,
             })
@@ -221,7 +229,7 @@ impl RecordWait {
             .edge
             .resource
             .1
-            .get_or_init(Arc::default)
+            .get_or_publish(Arc::default)
             .subscribe(signal)
     }
 }
@@ -400,7 +408,7 @@ impl Vfs {
     }
     pub(super) fn inode_record_locks(&self, node: &Node) -> Arc<Records> {
         node.record_locks
-            .get_or_init(|| self.record_locks.create())
+            .get_or_publish(|| self.record_locks.create())
             .clone()
     }
     pub fn set_lock_owner(&mut self, owner: u32) {
@@ -531,6 +539,25 @@ mod tests {
         v.process_record_locks(1).release();
         assert_eq!(v.record_lock_conflict(fd, requested).unwrap(), Some(other));
     }
+    #[test]
+    fn rejected_owner_does_not_release_published_ofd_ranges() {
+        let records = Arc::new(Records::default());
+        let owner = OFD_LOCK_OWNER | 9;
+        let candidate = || OfdOwner {
+            records: records.clone(),
+            owner,
+        };
+        let live = OfdRecords::default();
+        assert!(live.0.set(candidate()).is_ok());
+        let query = normalize(1, 0, 8, 0, 7).unwrap();
+        let lock = RecordLock { owner, ..query };
+        records.set(lock).unwrap();
+        drop(live.0.set(candidate()).unwrap_err());
+        assert_eq!(records.conflict(query), Some(lock));
+        drop(live);
+        assert_eq!(records.conflict(query), None);
+    }
+
     #[test]
     fn ofd_ranges_share_dup_fork_and_retained_lifetime_but_conflict_with_posix() {
         let mut v = Vfs::default();

@@ -8,7 +8,7 @@ pub const PIDFD_THREAD: u32 = 0x80; // O_EXCL
 pub struct PidFd {
     target: Target,
     changed: Arc<Readiness>,
-    namespace: std::sync::OnceLock<(PidNamespace, Option<PidReference>)>,
+    namespace: trames_shared::Published<(PidNamespace, Option<PidReference>)>,
 }
 
 impl PidFd {
@@ -39,7 +39,7 @@ impl PidFd {
     /// CLONE_PIDFD binds after successful birth; pidfd_open binds the live target.
     pub fn bind_namespace(&self, namespace: &PidNamespace) {
         self.namespace
-            .get_or_init(|| (namespace.clone(), namespace.retain(self.target.pid)));
+            .get_or_publish(|| (namespace.clone(), namespace.retain(self.target.pid)));
     }
 
     pub(super) fn proc_ids(&self, observer: &PidNamespace) -> Vec<i64> {

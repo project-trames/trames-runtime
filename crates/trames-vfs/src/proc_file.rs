@@ -10,7 +10,7 @@ pub(super) struct ProcFile {
     source: Arc<dyn ProcSource>,
     target: Option<Arc<dyn ProcTask>>,
     memory: Option<trames_memory::MemoryReport>,
-    memory_target: std::sync::OnceLock<trames_memory::TransferTarget>,
+    memory_target: trames_shared::Published<trames_memory::TransferTarget>,
     saved: Option<Vec<u8>>,
     map_root: Option<trames_memory::MappingRoot>,
     payload: Option<Payload>,

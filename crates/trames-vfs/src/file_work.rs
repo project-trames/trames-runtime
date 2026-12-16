@@ -242,7 +242,7 @@ impl FileTarget {
             .open
             .node
             .as_ref()
-            .map(|node| node.layout.get_or_init(Default::default).clone())
+            .map(|node| node.layout.get_or_publish(Default::default).clone())
     }
     pub fn host_work_owned(&self, command: &FileCommand) -> bool {
         if let Some(console) = self.0.open.console.get() {

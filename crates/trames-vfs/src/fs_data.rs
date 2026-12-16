@@ -47,8 +47,8 @@ pub(super) struct PseudoSuper {
 }
 #[derive(Default)]
 pub(super) struct SpecialSupers {
-    devpts: std::sync::OnceLock<Arc<PseudoSuper>>,
-    nsfs: std::sync::OnceLock<Arc<PseudoSuper>>,
+    devpts: trames_shared::Published<Arc<PseudoSuper>>,
+    nsfs: trames_shared::Published<Arc<PseudoSuper>>,
 }
 #[derive(Default)]
 pub(super) struct SuperSlot(std::sync::Mutex<alloc::sync::Weak<PseudoSuper>>);
@@ -91,7 +91,7 @@ impl PidNamespace {
     pub(super) fn proc_filesystem(&self, backing: &FsHandle, readonly: bool) -> FsHandle {
         self.0
             .proc_super
-            .get_or_init(|| Arc::new(PseudoSuper::new(readonly)))
+            .get_or_publish(|| Arc::new(PseudoSuper::new(readonly)))
             .project(
                 backing,
                 Some(linux_namespace::SharedNamespace::Pid(self.clone())),
@@ -126,7 +126,7 @@ impl Vfs {
                 } else {
                     &resources.nsfs
                 };
-                slot.get_or_init(|| Arc::new(PseudoSuper::new(false)))
+                slot.get_or_publish(|| Arc::new(PseudoSuper::new(false)))
                     .project(
                         backing,
                         namespace.and_then(linux_namespace::SharedNamespace::capture),

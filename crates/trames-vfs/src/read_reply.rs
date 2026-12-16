@@ -11,9 +11,14 @@ pub struct ReadBuffer(Vec<u8>);
 trames_shared::thread_local! {
     static SCRATCH: core::cell::RefCell<Vec<u8>> = const { core::cell::RefCell::new(Vec::new()) };
 }
+#[cfg(target_os = "none")]
+const fn reuse_buffers() -> bool {
+    true
+}
+#[cfg(not(target_os = "none"))]
 fn reuse_buffers() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
+    static ENABLED: trames_shared::Published<bool> = trames_shared::Published::new();
+    *ENABLED.get_or_publish(|| {
         std::env::var_os("TRAMES_VFS_FAST_PATHS")
             .is_none_or(|v| v != "0" && v != "off" && v != "false")
     })

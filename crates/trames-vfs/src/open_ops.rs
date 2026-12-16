@@ -813,7 +813,7 @@ impl Vfs {
                     #[cfg(all(feature = "hostfs", unix))]
                     host_file,
                     native_image: None,
-                    mount_resource: std::sync::OnceLock::new(),
+                    mount_resource: trames_shared::Published::new(),
                     mount_use: Default::default(),
                     directory_mount: Default::default(),
                     namespace_resource: None,
@@ -839,7 +839,7 @@ impl Vfs {
                     },
                     flags: (flags & !(O_CLOEXEC | OPEN_ONLY_FLAGS)).into(),
                     file_position: Arc::default(),
-                    flock: std::sync::OnceLock::new(),
+                    flock: trames_shared::Published::new(),
                     ofd_records: Default::default(),
                     node: Some(node),
                     pipe,

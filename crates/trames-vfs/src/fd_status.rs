@@ -30,7 +30,7 @@ pub(super) struct StatusFlags {
 struct MutableStatus {
     bits: Status,
     update: std::sync::Mutex<()>,
-    asynchronous: std::sync::OnceLock<Arc<async_io::AsyncState>>,
+    asynchronous: trames_shared::Published<Arc<async_io::AsyncState>>,
 }
 /// One accepted original descriptor for controls needing inode/credential data.
 /// This has no Files root and never resolves a numeric FD after acceptance.
@@ -374,7 +374,10 @@ impl StatusFlags {
         self.mutable.bits.get()
     }
     pub(super) fn async_state(&self) -> Arc<async_io::AsyncState> {
-        self.mutable.asynchronous.get_or_init(Arc::default).clone()
+        self.mutable
+            .asynchronous
+            .get_or_publish(Arc::default)
+            .clone()
     }
     pub(super) fn set_async(&self, enabled: bool) {
         self.mutable.bits.set_async(enabled);

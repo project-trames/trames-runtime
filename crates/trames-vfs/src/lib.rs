@@ -307,7 +307,7 @@ struct OpenDescription {
 // Legacy ancillary, task and mount control projections retain owner ownership.
 struct SharedOpenDescription {
     _write_access: Option<executable::WriteAccess>,
-    console: std::sync::OnceLock<console::ConsoleEndpoint>,
+    console: trames_shared::Published<console::ConsoleEndpoint>,
     oom: Option<alloc::sync::Weak<OomTask>>,
     sysctl_control: Option<sysctl::Control>,
     mount_file: Option<Arc<mounts::watch::MountFile>>,
@@ -317,13 +317,13 @@ struct SharedOpenDescription {
     #[cfg(all(feature = "hostfs", unix))]
     host_file: Option<Arc<hostfs::OpenFile>>,
     native_image: Option<Arc<native_images::ImageFile>>,
-    mount_resource: std::sync::OnceLock<Arc<mounts::MountData>>,
-    mount_use: std::sync::OnceLock<mounts::MountUse>,
-    directory_mount: std::sync::OnceLock<mounts::DirectoryPin>,
+    mount_resource: trames_shared::Published<Arc<mounts::MountData>>,
+    mount_use: trames_shared::Published<mounts::MountUse>,
+    directory_mount: trames_shared::Published<mounts::DirectoryPin>,
     namespace_resource: Option<linux_namespace::SharedNamespace>,
     link_credentials: Option<(u64, UserNamespace)>,
     landlock_denied: u64,
-    file_authority: std::sync::OnceLock<file_io::PublishedFile>,
+    file_authority: trames_shared::Published<file_io::PublishedFile>,
     tcp_publication: std::sync::Mutex<Option<DirectTcpFd>>,
     socket_control: Option<network_io::SocketControl>,
     control: Option<events::SharedControl>,
@@ -332,8 +332,8 @@ struct SharedOpenDescription {
     kind: FdKind,
     flags: StatusFlags,
     file_position: Arc<file_data::FilePosition>,
-    flock: std::sync::OnceLock<Arc<flock::Owner>>,
-    ofd_records: std::sync::OnceLock<locks::OfdOwner>,
+    flock: trames_shared::Published<Arc<flock::Owner>>,
+    ofd_records: locks::OfdRecords,
     node: Option<NodeRef>,
     // Overlay read descriptions retain the real lower file selected at open.
     read_node: Option<NodeRef>,
@@ -459,27 +459,27 @@ type NodeRef = Arc<Inode>;
 struct Inode {
     text_users: core::sync::atomic::AtomicIsize,
     tmpfile: core::sync::atomic::AtomicU8,
-    proc_node: std::sync::OnceLock<proc_source::ProcNode>,
-    removed_directory_parent: std::sync::OnceLock<NodeRef>,
-    fuse_abort: std::sync::OnceLock<fuse::Abort>,
-    fuse_directory: std::sync::OnceLock<Arc<fuse::Directory>>,
-    fuse_leaf: std::sync::OnceLock<Arc<fuse::Leaf>>,
+    proc_node: trames_shared::Published<proc_source::ProcNode>,
+    removed_directory_parent: trames_shared::Published<NodeRef>,
+    fuse_abort: trames_shared::Published<fuse::Abort>,
+    fuse_directory: trames_shared::Published<Arc<fuse::Directory>>,
+    fuse_leaf: trames_shared::Published<Arc<fuse::Leaf>>,
     seq_file: bool,
     regular_file: bool,
     directory: bool,
     active_file_work: core::sync::atomic::AtomicUsize,
-    layout: std::sync::OnceLock<Arc<trames_memory::layout::Layout>>,
+    layout: trames_shared::Published<Arc<trames_memory::layout::Layout>>,
     metadata: std::sync::Mutex<()>,
     // Immutable device behavior belongs to inode identity, not its pathname.
     simple_device: Option<simple_device::Kind>,
     mount_target: core::sync::atomic::AtomicBool,
     #[cfg(all(feature = "hostfs", unix))]
-    host: std::sync::OnceLock<Arc<hostfs::HostFile>>,
+    host: trames_shared::Published<Arc<hostfs::HostFile>>,
     identity: u64,
     state: SharedCell<Node>,
-    length: std::sync::OnceLock<trames_shared::LogicalSize>,
-    quota: std::sync::OnceLock<Arc<file_accounting::FileQuota>>,
-    symlink_page: std::sync::OnceLock<Arc<file_accounting::FileCharge>>,
+    length: trames_shared::Published<trames_shared::LogicalSize>,
+    quota: trames_shared::Published<Arc<file_accounting::FileQuota>>,
+    symlink_page: trames_shared::Published<Arc<file_accounting::FileCharge>>,
 }
 impl Inode {
     fn new(mut node: Node) -> Self {
@@ -509,16 +509,16 @@ impl Inode {
             simple_device: simple_device::Kind::content(&node.content),
             mount_target: core::sync::atomic::AtomicBool::new(false),
             #[cfg(all(feature = "hostfs", unix))]
-            host: std::sync::OnceLock::new(),
+            host: trames_shared::Published::new(),
             identity: node.identity,
             state: SharedCell::new(node),
-            length: std::sync::OnceLock::new(),
-            quota: std::sync::OnceLock::new(),
+            length: trames_shared::Published::new(),
+            quota: trames_shared::Published::new(),
             symlink_page: Default::default(),
         }
     }
     fn bind_quota(&self, quota: &Arc<file_accounting::FileQuota>) -> Result<()> {
-        let quota = self.quota.get_or_init(|| quota.clone());
+        let quota = self.quota.get_or_publish(|| quota.clone());
         let node = self.borrow();
         if node.seals.is_none() && !node.volatile {
             if let Content::File(data) = &node.content {
@@ -547,7 +547,7 @@ impl Inode {
     }
     fn length_for(&self, node: &Node) -> trames_shared::LogicalSize {
         self.length
-            .get_or_init(|| {
+            .get_or_publish(|| {
                 let size = trames_shared::LogicalSize::new(0);
                 if let Content::File(data) = &node.content {
                     size.follow(&data.logical_size())
@@ -612,8 +612,8 @@ impl Drop for InodeWrite<'_> {
 }
 struct Node {
     identity: u64,
-    record_locks: std::sync::OnceLock<Arc<locks::Records>>,
-    whole_locks: std::sync::OnceLock<Arc<flock::Whole>>,
+    record_locks: trames_shared::Published<Arc<locks::Records>>,
+    whole_locks: trames_shared::Published<Arc<flock::Whole>>,
     notifications: inotify::Marks,
     // A validated name hint, not an authorization or lifetime cache. It follows
     // the inode and is not serialized; rename/unlink/bind-root changes miss.
@@ -982,7 +982,7 @@ pub struct Vfs {
     // Compatibility embedders retain their source at the original task root.
     // Resolver/control projections and forks get a fresh empty slot: copying
     // this into a resolver would close an actor -> Files -> VFS lifetime cycle.
-    compat_uring_source: std::sync::OnceLock<Arc<dyn UringSource>>,
+    compat_uring_source: trames_shared::Published<Arc<dyn UringSource>>,
     signal_reader: RefCell<Option<Arc<dyn SignalReader>>>,
     task_namespace_publication: OnceCell<Arc<task_namespace::Publication>>,
     query: Option<path_queries::Authority>,
@@ -1023,9 +1023,9 @@ pub struct Vfs {
     proc_refresh: Cell<ProcRefresh>,
     source_observed: Cell<Option<proc_source::Observation>>,
     ptys: Arc<std::sync::Mutex<BTreeMap<u32, alloc::sync::Weak<Pty>>>>,
-    embedding_terminal: Arc<std::sync::OnceLock<Arc<Pty>>>,
-    controlling: std::sync::OnceLock<Arc<pty::ControllingTerminal>>,
-    terminal_task: std::sync::OnceLock<Arc<dyn pty::TerminalTask>>,
+    embedding_terminal: Arc<trames_shared::Published<Arc<Pty>>>,
+    controlling: trames_shared::Published<Arc<pty::ControllingTerminal>>,
+    terminal_task: trames_shared::Published<Arc<dyn pty::TerminalTask>>,
     bridge: Option<Arc<dyn trames_bridge::Device>>,
 }
 impl Clone for Vfs {
@@ -1129,7 +1129,7 @@ impl Vfs {
             ptys: self.ptys.clone(),
             embedding_terminal: self.embedding_terminal.clone(),
             controlling: self.controlling.get().map_or_else(Default::default, |s| {
-                std::sync::OnceLock::from(Arc::new(s.fork()))
+                trames_shared::Published::from(Arc::new(s.fork()))
             }),
             terminal_task: Default::default(),
             bridge: self.bridge.clone(),
@@ -1235,7 +1235,7 @@ impl Default for Vfs {
                             #[cfg(all(feature = "hostfs", unix))]
                             host_file: None,
                             native_image: None,
-                            mount_resource: std::sync::OnceLock::new(),
+                            mount_resource: trames_shared::Published::new(),
                             mount_use: Default::default(),
                             directory_mount: Default::default(),
                             namespace_resource: None,
@@ -1251,7 +1251,7 @@ impl Default for Vfs {
                             kind,
                             flags: flags.into(),
                             file_position: Arc::default(),
-                            flock: std::sync::OnceLock::new(),
+                            flock: trames_shared::Published::new(),
                             ofd_records: Default::default(),
                             node: None,
                             pipe: None,

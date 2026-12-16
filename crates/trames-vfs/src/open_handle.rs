@@ -114,7 +114,7 @@ impl OpenDescription {
             // A bound nsfs open retains its original owner control. Numeric
             // nsfs/mount metadata alone does not grant a complete description.
             if let Some(mount) = &self.mount {
-                self.mount_resource.get_or_init(|| match mount {
+                self.mount_resource.get_or_publish(|| match mount {
                     OpenMount::Owner(mount) => mount.shared.clone(),
                     OpenMount::Shared(mount) => mount.clone(),
                 });
@@ -133,7 +133,7 @@ impl OpenDescription {
         }
         if let Some(mount) = &self.mount {
             let resource = mount.shared_resources()?;
-            let published = self.mount_resource.get_or_init(|| resource.clone());
+            let published = self.mount_resource.get_or_publish(|| resource.clone());
             debug_assert!(Arc::ptr_eq(published, &resource));
         }
         Some(Arc::downgrade(&self.shared))
@@ -158,7 +158,7 @@ impl OpenHandle {
     pub(super) fn new(open: OpenDescription) -> Self {
         if let Some(mount) = &open.mount {
             open.mount_use
-                .get_or_init(|| mounts::MountUse::new(mount.identity.clone()));
+                .get_or_publish(|| mounts::MountUse::new(mount.identity.clone()));
         }
         if open.shareable() {
             let mount = match &open.mount {
@@ -173,9 +173,9 @@ impl OpenHandle {
                         .is_some_and(|node| matches!(node.borrow().content, Content::Directory))
                     {
                         open.directory_mount
-                            .get_or_init(|| mounts::DirectoryPin::new(mount.clone()));
+                            .get_or_publish(|| mounts::DirectoryPin::new(mount.clone()));
                     }
-                    let published = open.shared.mount_resource.get_or_init(|| mount.clone());
+                    let published = open.shared.mount_resource.get_or_publish(|| mount.clone());
                     debug_assert!(Arc::ptr_eq(published, &mount));
                 }
                 return Self::Shared(open.shared.clone());

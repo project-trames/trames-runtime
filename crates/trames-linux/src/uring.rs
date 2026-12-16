@@ -90,7 +90,7 @@ impl Linux {
     }
     pub fn uring_actor_root(
         &self,
-    ) -> alloc::sync::Arc<std::sync::OnceLock<Arc<crate::UringActor>>> {
+    ) -> alloc::sync::Arc<trames_shared::Published<Arc<crate::UringActor>>> {
         self.uring_actor.clone()
     }
     pub fn track_uring(&mut self, ring: &Arc<Uring>) {
@@ -102,7 +102,7 @@ impl Linux {
             .iter()
             .map(|request| (request.owner, request.task))
             .collect();
-        let actor = self.uring_actor.get_or_init(Arc::default);
+        let actor = self.uring_actor.get_or_publish(Arc::default);
         for (owner, task) in sources {
             actor.track(ring, owner, task);
         }
@@ -146,7 +146,9 @@ impl Linux {
                 memory.write(a[1], &output).map_err(|_| Errno(14))
             })
             .map(|(fd, _)| {
-                self.uring_actor.get_or_init(Arc::default).initialized(task);
+                self.uring_actor
+                    .get_or_publish(Arc::default)
+                    .initialized(task);
                 fd as u64
             })
     }
@@ -163,7 +165,7 @@ impl Linux {
         memory: &mut impl trames_memory::CpuMemory,
         task: u32,
     ) -> Result<u64> {
-        let actor = self.uring_actor.get_or_init(Arc::default);
+        let actor = self.uring_actor.get_or_publish(Arc::default);
         let ring = if uring::registered::registered_target(a[0] as u32, a[1])? {
             actor.registered_ring(task, a[0] as u32)?
         } else {

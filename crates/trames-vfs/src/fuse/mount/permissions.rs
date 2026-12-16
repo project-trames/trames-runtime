@@ -5,9 +5,9 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Validity(core::sync::atomic::AtomicU64);
 fn now() -> u64 {
-    static START: OnceLock<trames_shared::time::Instant> = OnceLock::new();
+    static START: Published<trames_shared::time::Instant> = Published::new();
     START
-        .get_or_init(trames_shared::time::Instant::now)
+        .get_or_publish(trames_shared::time::Instant::now)
         .elapsed()
         .as_nanos()
         .min(u64::MAX as u128) as u64

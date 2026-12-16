@@ -11,7 +11,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0xd000_0000);
 
 pub(super) struct PidSpace {
     pub(super) user_namespace: UserNamespace,
-    pub(super) proc_super: std::sync::OnceLock<Arc<fs_data::PseudoSuper>>,
+    pub(super) proc_super: trames_shared::Published<Arc<fs_data::PseudoSuper>>,
     inode: u64,
     parent: Option<PidNamespace>,
     _charge: Option<user_namespace::NamespaceCharge>,

@@ -45,7 +45,7 @@ pub(super) struct IpcNamespace {
     pub semaphores: crate::sysv_semaphore::Semaphores,
     pub(super) user_namespace: UserNamespace,
     inode: u64,
-    pub mqueue: std::sync::OnceLock<FsHandle>,
+    pub mqueue: trames_shared::Published<FsHandle>,
     pub queue_accounts: Arc<posix_mq::Accounts>,
     _charge: Option<NamespaceCharge>,
 }
@@ -105,7 +105,7 @@ impl Default for CgroupNamespace {
 struct UtsFamily {
     // The kernel has one poll counter per sysctl table entry. Names themselves
     // belong to each UTS namespace, notifications span this guest kernel.
-    changes: [std::sync::OnceLock<Arc<readiness::ProcEvents>>; 2],
+    changes: [trames_shared::Published<Arc<readiness::ProcEvents>>; 2],
 }
 struct Uts {
     pub(super) user_namespace: UserNamespace,
@@ -149,7 +149,7 @@ impl UtsNamespace {
     }
     pub(super) fn watch_name(&self, domain: bool) -> Arc<readiness::ProcWatch> {
         self.0.family.changes[usize::from(domain)]
-            .get_or_init(Default::default)
+            .get_or_publish(Default::default)
             .watch(poll_mask::READ_NORMAL | poll_mask::WRITE_NORMAL)
     }
     pub(super) fn notify_name(&self, domain: bool) {
@@ -770,7 +770,7 @@ impl Vfs {
                 #[cfg(all(feature = "hostfs", unix))]
                 host_file: None,
                 native_image: None,
-                mount_resource: std::sync::OnceLock::new(),
+                mount_resource: trames_shared::Published::new(),
                 mount_use: Default::default(),
                 directory_mount: Default::default(),
                 namespace_resource: SharedNamespace::capture(&ns),
@@ -786,7 +786,7 @@ impl Vfs {
                 kind: FdKind::Anonymous,
                 flags: (0).into(),
                 file_position: Arc::default(),
-                flock: std::sync::OnceLock::new(),
+                flock: trames_shared::Published::new(),
                 ofd_records: Default::default(),
                 node: None,
                 pipe: None,

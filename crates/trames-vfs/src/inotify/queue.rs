@@ -21,7 +21,7 @@ pub(crate) struct Queue {
     state: Mutex<State>,
     pub(crate) readiness: Arc<Readiness>,
     #[cfg(all(feature = "hostfs", unix))]
-    native: std::sync::OnceLock<Arc<hostfs::notify::Native>>,
+    native: trames_shared::Published<Arc<hostfs::notify::Native>>,
     #[cfg(all(feature = "hostfs", unix))]
     native_revision: AtomicU64,
 }

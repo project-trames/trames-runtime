@@ -367,7 +367,7 @@ pub(super) struct PathInput {
     pub(super) paths: trames_vfs::PathQueries,
     pub(super) files: trames_vfs::DirectFiles,
     pub(super) bytes: Bytes,
-    mount_idmap: std::sync::OnceLock<Result<Arc<trames_vfs::MountIdmap>, Errno>>,
+    mount_idmap: trames_shared::Published<Result<Arc<trames_vfs::MountIdmap>, Errno>>,
 }
 pub(super) enum Step {
     Pending(PageFault),
@@ -417,7 +417,7 @@ impl PathInput {
                 || self.paths.check_mount_admin(),
                 |fd| {
                     self.mount_idmap
-                        .get_or_init(|| self.paths.capture_mount_idmap(fd))
+                        .get_or_publish(|| self.paths.capture_mount_idmap(fd))
                         .clone()
                 },
             )?;

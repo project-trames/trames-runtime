@@ -852,7 +852,7 @@ pub(super) fn mounted_resource_descriptor_with_link_credentials(
                 #[cfg(all(feature = "hostfs", unix))]
                 host_file: None,
                 native_image: None,
-                mount_resource: std::sync::OnceLock::new(),
+                mount_resource: trames_shared::Published::new(),
                 mount_use: Default::default(),
                 directory_mount: Default::default(),
                 namespace_resource: None,
@@ -868,7 +868,7 @@ pub(super) fn mounted_resource_descriptor_with_link_credentials(
                 kind,
                 flags: (flags & !O_CLOEXEC).into(),
                 file_position: Arc::default(),
-                flock: std::sync::OnceLock::new(),
+                flock: trames_shared::Published::new(),
                 ofd_records: Default::default(),
                 node,
                 pipe: None,

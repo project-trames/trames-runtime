@@ -73,7 +73,7 @@ struct Binding {
 /// mutable control graph; the unconnected initial resource is released once.
 struct LocalChannel {
     initial: std::sync::Mutex<Option<Arc<Channel>>>,
-    paired: std::sync::OnceLock<Binding>,
+    paired: trames_shared::Published<Binding>,
 }
 enum ChannelRead<'a> {
     Connected(&'a Arc<Channel>),
@@ -158,7 +158,7 @@ pub struct LocalResource {
     domain: landlock::Domain,
     namespace: Arc<SharedCell<LocalNamespace>>,
     network: Arc<linux_namespace::RootNetwork>,
-    pathname_binding: std::sync::OnceLock<binding::OwnedBinding>,
+    pathname_binding: trames_shared::Published<binding::OwnedBinding>,
     pub(crate) bind_lock: Arc<binding::BindLock>,
     channel: LocalChannel,
     transition: std::sync::Mutex<()>,
@@ -323,7 +323,7 @@ impl LocalResource {
             domain,
             namespace: network.local.clone(),
             network,
-            pathname_binding: std::sync::OnceLock::new(),
+            pathname_binding: trames_shared::Published::new(),
             bind_lock: Arc::default(),
             channel: LocalChannel::new(kind),
             transition: std::sync::Mutex::new(()),
@@ -768,7 +768,7 @@ impl Vfs {
                     #[cfg(all(feature = "hostfs", unix))]
                     host_file: None,
                     native_image: None,
-                    mount_resource: std::sync::OnceLock::new(),
+                    mount_resource: trames_shared::Published::new(),
                     mount_use: Default::default(),
                     directory_mount: Default::default(),
                     namespace_resource: None,
@@ -783,7 +783,7 @@ impl Vfs {
                     kind: FdKind::Socket,
                     flags: (2 | (flags & O_NONBLOCK)).into(),
                     file_position: Arc::default(),
-                    flock: std::sync::OnceLock::new(),
+                    flock: trames_shared::Published::new(),
                     ofd_records: Default::default(),
                     node: None,
                     pipe: None,

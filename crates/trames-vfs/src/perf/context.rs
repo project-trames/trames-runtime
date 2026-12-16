@@ -17,7 +17,7 @@ pub struct Domain {
     used: Arc<core::sync::atomic::AtomicBool>,
     pub(super) cpus: Arc<parking_lot::Mutex<BTreeMap<u32, CpuContext>>>,
     quota: Arc<[Arc<quota::Quota>; 32]>,
-    origin: Arc<std::sync::OnceLock<Instant>>,
+    origin: Arc<trames_shared::Published<Instant>>,
 }
 impl Domain {
     /// A cold, monotonic hint. Before the first observer, a worker needs only
@@ -45,11 +45,11 @@ impl Domain {
             })
     }
     pub fn bind_origin(&self, origin: Instant) {
-        self.origin.get_or_init(|| origin);
+        self.origin.get_or_publish(|| origin);
     }
     pub fn time(&self) -> u64 {
         self.origin
-            .get_or_init(Instant::now)
+            .get_or_publish(Instant::now)
             .elapsed()
             .as_nanos()
             .min(u64::MAX as u128) as u64

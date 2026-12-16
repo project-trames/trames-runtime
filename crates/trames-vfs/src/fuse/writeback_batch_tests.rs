@@ -39,6 +39,46 @@ fn wire(c: &Connection, expected: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn concurrent_sync_publishes_one_job_and_wakes_all_callers_on_retirement() {
+    let (_v, _dev, original, file, executor) = setup(2, 0);
+    let resource = writeback::Sync::with_options(
+        file,
+        original,
+        Caller::default(),
+        false,
+        false,
+        None,
+        Some(executor.clone()),
+    );
+    let barrier = std::sync::Barrier::new(8);
+    let waits = std::thread::scope(|scope| {
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let Err(MemoryError::Pending(fault)) = resource.sync() else {
+                        panic!("queued writeback must wait");
+                    };
+                    fault.wait
+                })
+            })
+            .collect();
+        tasks
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(executor.jobs.lock().unwrap().len(), 1);
+    assert!(waits
+        .iter()
+        .all(|w| Arc::ptr_eq(w, &waits[0]) && !w.ready()));
+    executor.close();
+    assert!(waits.iter().all(|w| w.ready()));
+    assert_eq!(resource.sync(), Err(MemoryError::BackingIo(5)));
+    assert!(executor.jobs.lock().unwrap().is_empty());
+}
+
+#[test]
 fn aborting_large_writeback_defers_each_failure_and_releases_the_original_inode_queue() {
     let (mut v, dev, original, file, executor) = setup(2, 0);
     let c = dev.connection().unwrap();

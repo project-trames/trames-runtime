@@ -825,8 +825,8 @@ impl Overlay {
                 backing.next_inode = inode.checked_add(1).ok_or(Errno(28))?;
                 let n = Arc::new(Inode::new(Node {
                     identity: 0,
-                    record_locks: std::sync::OnceLock::new(),
-                    whole_locks: std::sync::OnceLock::new(),
+                    record_locks: trames_shared::Published::new(),
+                    whole_locks: trames_shared::Published::new(),
                     notifications: inotify::Marks::default(),
                     path_hint: SharedCell::default(),
                     device: upper.fs_device(),
@@ -1174,8 +1174,8 @@ impl Vfs {
         };
         let copy = Arc::new(Inode::new(Node {
             identity: 0,
-            record_locks: std::sync::OnceLock::new(),
-            whole_locks: std::sync::OnceLock::new(),
+            record_locks: trames_shared::Published::new(),
+            whole_locks: trames_shared::Published::new(),
             notifications: inotify::Marks::default(),
             path_hint: SharedCell::default(),
             device: n.device,

@@ -143,7 +143,7 @@ struct Context {
     slots: u32,
     state: Mutex<State>,
     readiness: Arc<trames_vfs::Readiness>,
-    mapping_close: std::sync::OnceLock<Arc<FileResult>>,
+    mapping_close: trames_shared::Published<Arc<FileResult>>,
 }
 struct State {
     capacity: usize,

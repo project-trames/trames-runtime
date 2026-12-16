@@ -73,7 +73,7 @@ pub(super) fn prepare(
             .next
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(2))
             .map_err(|_| Errno(24))?;
-        let mapping = Arc::new(OnceLock::new());
+        let mapping = Arc::new(Published::new());
         {
             let mut objects = file.objects.lock().unwrap();
             if !matches!(objects.get(&parent), Some(Object::Context { native, .. }) if Arc::ptr_eq(native, &original))

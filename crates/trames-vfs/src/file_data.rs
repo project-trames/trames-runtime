@@ -24,12 +24,12 @@ pub(super) struct PlainFile {
     bytes: RwLock<Bytes>,
     pub tmpfs: bool,
     length: AtomicU64,
-    charge: std::sync::OnceLock<Arc<file_accounting::FileCharge>>,
-    logical_size: std::sync::OnceLock<trames_shared::LogicalSize>,
+    charge: trames_shared::Published<Arc<file_accounting::FileCharge>>,
+    logical_size: trames_shared::Published<trames_shared::LogicalSize>,
     backing: Option<Arc<storage::DiskBacking>>,
     cache: Option<Arc<file_cache::Cache>>,
-    transaction: std::sync::OnceLock<Arc<trames_shared::FileTransaction>>,
-    projection_caps: std::sync::OnceLock<projection_caps::Cache>,
+    transaction: trames_shared::Published<Arc<trames_shared::FileTransaction>>,
+    projection_caps: trames_shared::Published<projection_caps::Cache>,
     pending: AtomicUsize,
     mapped: AtomicBool,
     meta: Mutex<Option<FileMeta>>,
@@ -49,7 +49,7 @@ pub(super) struct FileMeta {
 pub(super) struct FilePosition {
     state: Mutex<PositionState>,
     committed: AtomicU64,
-    pending_ready: std::sync::OnceLock<Arc<Readiness>>,
+    pending_ready: trames_shared::Published<Arc<Readiness>>,
 }
 pub(super) use trames_kernel_files::{PositionState, Seek};
 impl PositionGuard<'_> {
@@ -119,7 +119,7 @@ impl FilePosition {
     }
     pub fn subscribe_pending(&self, signal: &Arc<IoSignal>) -> IoSubscription {
         self.pending_ready
-            .get_or_init(Default::default)
+            .get_or_publish(Default::default)
             .subscribe(signal)
     }
     pub fn finish(&self, end: Option<u64>) {
@@ -276,8 +276,8 @@ impl PlainFile {
             tmpfs: matches!(bytes, Bytes::Tmpfs(_)),
             bytes: RwLock::new(bytes),
             length: AtomicU64::new(length),
-            charge: std::sync::OnceLock::new(),
-            logical_size: std::sync::OnceLock::new(),
+            charge: trames_shared::Published::new(),
+            logical_size: trames_shared::Published::new(),
             backing,
             cache,
             transaction: Default::default(),
@@ -302,7 +302,7 @@ impl PlainFile {
         Arc<dyn trames_shared::ResourceWait>,
     > {
         let _data = self.bytes.write().unwrap();
-        self.transaction.get_or_init(Arc::default).try_acquire()
+        self.transaction.get_or_publish(Arc::default).try_acquire()
     }
     fn check_transaction(&self) -> Result<()> {
         if let Some(transaction) = self.transaction.get() {
@@ -373,7 +373,7 @@ impl PlainFile {
         }
         let _bytes = self.bytes.read().unwrap();
         self.logical_size
-            .get_or_init(|| trames_shared::LogicalSize::new(self.len()))
+            .get_or_publish(|| trames_shared::LogicalSize::new(self.len()))
             .clone()
     }
     fn publish_length(&self, length: u64) {

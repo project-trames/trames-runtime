@@ -252,7 +252,7 @@ pub struct Connection {
     options: core::sync::atomic::AtomicU32,
     minor: core::sync::atomic::AtomicU32,
     attr_version: core::sync::atomic::AtomicU64,
-    pub(super) mounted: OnceLock<alloc::sync::Weak<Mounted>>,
+    pub(super) mounted: Published<alloc::sync::Weak<Mounted>>,
 }
 /// An accepted operation. Dropping the last guest wait withdraws an unread
 /// request. A delivered request keeps its ID until reply or disconnect.
@@ -430,7 +430,7 @@ impl Connection {
             options: Default::default(),
             minor: Default::default(),
             attr_version: core::sync::atomic::AtomicU64::new(1),
-            mounted: OnceLock::new(),
+            mounted: Published::new(),
         })
     }
     pub(crate) fn initialized(&self) -> bool {

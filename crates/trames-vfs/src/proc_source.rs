@@ -771,20 +771,21 @@ pub trait SeccompView: Send + Sync {
 /// Stable original process-view identity. It contains no owner-local weak Rc,
 /// and swapping an image cannot redirect a retained view to a reused PID.
 pub struct ProcessView {
-    pressure: std::sync::OnceLock<Arc<trames_memory::PressureTask>>,
-    seccomp: std::sync::OnceLock<Arc<dyn SeccompView>>,
+    pressure: trames_shared::Published<Arc<trames_memory::PressureTask>>,
+    seccomp: trames_shared::Published<Arc<dyn SeccompView>>,
     image: Arc<std::sync::RwLock<Option<Arc<ProcessImage>>>>,
     identity: u64,
     cpu: AtomicU32,
     time: Arc<Time>,
-    perf: std::sync::OnceLock<crate::perf::Clock>,
-    perf_domain: std::sync::OnceLock<crate::perf::Domain>,
-    perf_cgroup: std::sync::OnceLock<CgroupTask>,
+    perf: trames_shared::Published<crate::perf::Clock>,
+    perf_domain: trames_shared::Published<crate::perf::Domain>,
+    perf_cgroup: trames_shared::Published<CgroupTask>,
     perf_retired: parking_lot::Mutex<bool>,
-    perf_owned: std::sync::OnceLock<parking_lot::Mutex<Vec<alloc::sync::Weak<crate::perf::Event>>>>,
+    perf_owned:
+        trames_shared::Published<parking_lot::Mutex<Vec<alloc::sync::Weak<crate::perf::Event>>>>,
     perf_exec: Arc<core::sync::atomic::AtomicU64>,
     state: AtomicU32,
-    counters: std::sync::OnceLock<Arc<ProcCounters>>,
+    counters: trames_shared::Published<Arc<ProcCounters>>,
 }
 impl Default for ProcessView {
     fn default() -> Self {
@@ -808,7 +809,7 @@ impl Default for ProcessView {
 }
 impl ProcessView {
     pub fn bind_pressure(&self, pressure: Arc<trames_memory::PressureTask>) {
-        self.pressure.get_or_init(|| pressure);
+        self.pressure.get_or_publish(|| pressure);
     }
 
     /// The counting resource retains neither the process image nor its Files.
@@ -827,7 +828,7 @@ impl ProcessView {
         }
         let clock = self
             .perf
-            .get_or_init(|| crate::perf::Clock::new(&self.time))
+            .get_or_publish(|| crate::perf::Clock::new(&self.time))
             .clone();
         if *self.perf_retired.lock() {
             clock.retire();
@@ -838,10 +839,10 @@ impl ProcessView {
         if self.perf.get().is_some() {
             domain.observe_events();
         }
-        self.perf_domain.get_or_init(|| domain);
+        self.perf_domain.get_or_publish(|| domain);
     }
     pub fn bind_perf_cgroup(&self, group: CgroupTask) {
-        self.perf_cgroup.get_or_init(|| group);
+        self.perf_cgroup.get_or_publish(|| group);
     }
     pub fn perf_fork(&self, pid: u32, tid: u32, parent: u32, parent_tid: u32, cpu: u32, time: u64) {
         let context = crate::perf::Sample {
@@ -922,7 +923,7 @@ impl ProcessView {
         self.perf.get().is_some_and(crate::perf::Clock::observing)
     }
     pub fn own_perf_event(&self, event: &Arc<crate::perf::Event>) {
-        let mut owned = self.perf_owned.get_or_init(Default::default).lock();
+        let mut owned = self.perf_owned.get_or_publish(Default::default).lock();
         owned.retain(|event| event.strong_count() != 0);
         owned.push(Arc::downgrade(event));
     }
@@ -956,7 +957,7 @@ impl ProcessView {
         self.identity
     }
     pub fn bind_counters(&self, counters: &Arc<ProcCounters>) {
-        self.counters.get_or_init(|| counters.clone());
+        self.counters.get_or_publish(|| counters.clone());
     }
     /// Begin/finish one original execution assignment. The timestamp already
     /// belongs to that assignment; normal syscalls/native calls add no clocks.

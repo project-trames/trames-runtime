@@ -85,7 +85,7 @@ pub struct PtyIo {
     pub(super) slave_opened: AtomicBool,
     pub packet: AtomicBool,
     pub packet_status: AtomicU8,
-    route: std::sync::OnceLock<Arc<dyn TerminalSignals>>,
+    route: trames_shared::Published<Arc<dyn TerminalSignals>>,
     job_references: Mutex<[Option<crate::PidReference>; 2]>,
 }
 
@@ -199,7 +199,7 @@ impl PtyIo {
         Ok((count, signals))
     }
     pub fn bind_signal_route(&self, route: Arc<dyn TerminalSignals>) {
-        self.route.get_or_init(|| route);
+        self.route.get_or_publish(|| route);
     }
     pub fn has_signal_route(&self) -> bool {
         self.route.get().is_some()

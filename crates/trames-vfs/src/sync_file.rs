@@ -4,8 +4,9 @@
 //! loop or guest memory borrow is retained; accepted OFDs replace FD relookup.
 use super::*;
 use alloc::sync::Weak;
-use std::{sync::Mutex, sync::OnceLock};
+use std::sync::Mutex;
 use trames_memory::{CopiedOutput, CpuMemory};
+use trames_shared::Published;
 #[path = "sync_file_dxg.rs"]
 mod dxg;
 pub(super) use dxg::DxgFence;
@@ -25,7 +26,7 @@ struct Point {
     context: u64,
     origin: trames_shared::time::Instant,
     value: u32,
-    finished: OnceLock<(i32, u64)>,
+    finished: Published<(i32, u64)>,
     ready: Arc<Readiness>,
     native: Option<Arc<dxg::NativePoint>>,
 }
@@ -61,7 +62,7 @@ pub struct File {
     name: [u8; 32],
     kind: Kind,
     ready: Arc<Readiness>,
-    links: OnceLock<(Arc<IoSignal>, Vec<IoSubscription>)>,
+    links: Published<(Arc<IoSignal>, Vec<IoSubscription>)>,
 }
 /// An original unused slot and unpublished fence, retained across actual copyout.
 pub struct Control {
@@ -110,7 +111,7 @@ impl File {
             name: [0; 32],
             kind: Kind::Timeline(Mutex::default()),
             ready: Arc::default(),
-            links: OnceLock::new(),
+            links: Published::new(),
         })
     }
     fn fence(name: [u8; 32], points: Vec<Arc<Point>>) -> Arc<Self> {
@@ -120,7 +121,7 @@ impl File {
             name,
             kind: Kind::Fence(points),
             ready: Arc::default(),
-            links: OnceLock::new(),
+            links: Published::new(),
         });
         let target: Arc<dyn IoWake> = file.clone();
         let signal = IoSignal::new(0, Arc::downgrade(&target));
@@ -154,7 +155,7 @@ impl File {
             context: self.identity,
             origin: self.origin,
             value,
-            finished: OnceLock::new(),
+            finished: Published::new(),
             ready: Arc::default(),
             native: None,
         });
@@ -360,7 +361,7 @@ impl File {
             context: trames_memory::new_backing_identity(),
             origin: self.origin,
             value: 0,
-            finished: OnceLock::new(),
+            finished: Published::new(),
             ready: Arc::default(),
             native: None,
         });

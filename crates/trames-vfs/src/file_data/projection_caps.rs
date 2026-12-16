@@ -26,7 +26,7 @@ impl PlainFile {
         let data = self.bytes.read().unwrap();
         let mut cache = self
             .projection_caps
-            .get_or_init(Default::default)
+            .get_or_publish(Default::default)
             .lock()
             .unwrap();
         if let Some(prepared) = cache.get(&caps).and_then(Weak::upgrade) {

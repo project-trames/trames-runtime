@@ -75,14 +75,14 @@ impl Unlock {
 pub(crate) struct Flock {
     file: Arc<OpenFile>,
     used: AtomicBool,
-    wait: std::sync::OnceLock<Unlock>,
+    wait: trames_shared::Published<Unlock>,
 }
 impl Flock {
     pub fn new(file: Arc<OpenFile>) -> Self {
         Self {
             file,
             used: AtomicBool::new(false),
-            wait: std::sync::OnceLock::new(),
+            wait: trames_shared::Published::new(),
         }
     }
     pub fn apply(&self, requested: u32) -> Result<()> {

@@ -111,7 +111,7 @@ impl Vfs {
 }
 impl HostEdit {
     pub fn layout(&self) -> Arc<trames_memory::layout::Layout> {
-        self.node.layout.get_or_init(Default::default).clone()
+        self.node.layout.get_or_publish(Default::default).clone()
     }
     /// Stage outside the transaction. The original namespace, inode and plain
     /// byte locks then protect validation through the path swap. Mapped bytes
@@ -316,7 +316,7 @@ impl HostEdit {
 }
 impl HostExport {
     pub fn layout(&self) -> Arc<trames_memory::layout::Layout> {
-        self.node.layout.get_or_init(Default::default).clone()
+        self.node.layout.get_or_publish(Default::default).clone()
     }
     pub fn len(&self) -> u64 {
         self.node.logical_size().load(Ordering::Relaxed)

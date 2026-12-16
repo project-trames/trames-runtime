@@ -1077,14 +1077,15 @@ pub(super) struct PseudoFs {
     pub(super) special_supers: Arc<fs_data::SpecialSupers>,
     pub(super) debug_fs: Arc<std::sync::Mutex<Option<FsHandle>>>,
     pub(super) fuse_control: Arc<fuse::Controller>,
-    pub(super) user_namespace_limits: std::sync::OnceLock<Arc<user_namespace::UserNamespaceLimits>>,
+    pub(super) user_namespace_limits:
+        trames_shared::Published<Arc<user_namespace::UserNamespaceLimits>>,
     pub(super) keys: Arc<KeyRegistry>,
     pub(super) mount_policy: Arc<mounts::MountPolicy>,
     pub(super) nr_open: DescriptorCeiling,
     pub(super) map_count: trames_memory::MapCount,
-    pub(super) boot_id: Arc<std::sync::OnceLock<Result<Vec<u8>>>>,
+    pub(super) boot_id: Arc<trames_shared::Published<Result<Vec<u8>>>>,
     pub(super) video_device: Arc<core::sync::atomic::AtomicBool>,
-    pub(super) dxg: Arc<std::sync::OnceLock<Arc<dxg::Devices>>>,
+    pub(super) dxg: Arc<trames_shared::Published<Arc<dxg::Devices>>>,
     pub(super) enabled: bool,
     pub(super) runtime: RuntimeInfo,
     pub(super) source: Option<Arc<dyn proc_source::ProcSource>>,
@@ -1244,8 +1245,8 @@ impl PseudoFs {
         nodes.next_inode = nodes.next_inode.checked_add(1).ok_or(Errno(28))?;
         let mut inode = Inode::new(Node {
             identity: 0,
-            record_locks: std::sync::OnceLock::new(),
-            whole_locks: std::sync::OnceLock::new(),
+            record_locks: trames_shared::Published::new(),
+            whole_locks: trames_shared::Published::new(),
             notifications: inotify::Marks::default(),
             path_hint: SharedCell::default(),
             content,
@@ -2048,7 +2049,7 @@ impl Vfs {
                     .and_then(|rest| rest.split(|b| *b == b'/').next())
                     .is_some_and(|part| part.first().is_some_and(u8::is_ascii_digit));
                 if !numeric || binding.is_some() {
-                    node.proc_node.get_or_init(|| proc_source::ProcNode {
+                    node.proc_node.get_or_publish(|| proc_source::ProcNode {
                         path: path.to_vec(),
                         binding,
                     });
@@ -2313,7 +2314,7 @@ impl Vfs {
                 return Ok(regular(trames_shared::load::loadavg(r.load, running, r.processes.len(), r.processes_created).into_bytes()));
             }
             b"/proc/sys/kernel/random/uuid" => return Ok(regular(proc_uuid()?)),
-            b"/proc/sys/kernel/random/boot_id" => return Ok(regular(pseudo.boot_id.get_or_init(proc_uuid).clone()?)),
+            b"/proc/sys/kernel/random/boot_id" => return Ok(regular(pseudo.boot_id.get_or_publish(proc_uuid).clone()?)),
             b"/proc/sys/kernel/ostype" => return Ok(regular(b"Linux\n".to_vec())),
             b"/proc/sys/kernel/osrelease" => return Ok(regular(b"6.0.0-trames\n".to_vec())),
             b"/proc/sys/kernel/version" => return Ok(regular(b"Trames userspace runtime\n".to_vec())),
@@ -3228,13 +3229,20 @@ impl Vfs {
                 b"file-nr".to_vec(),
                 b"suid_dumpable".to_vec(),
             ],
-            b"/proc/sys/user" => user_namespace::NamespaceKind::ALL.map(|kind| kind.name().to_vec()).into(),
+            b"/proc/sys/user" => user_namespace::NamespaceKind::ALL
+                .map(|kind| kind.name().to_vec())
+                .into(),
             b"/proc/sys/vm" => vec![
                 b"overcommit_memory".to_vec(),
                 b"mmap_min_addr".to_vec(),
                 b"max_map_count".to_vec(),
             ],
-            b"/proc/sys/net" => vec![b"core".to_vec(), b"ipv4".to_vec(), b"ipv6".to_vec(), b"bridge".to_vec()],
+            b"/proc/sys/net" => vec![
+                b"core".to_vec(),
+                b"ipv4".to_vec(),
+                b"ipv6".to_vec(),
+                b"bridge".to_vec(),
+            ],
             b"/proc/sys/net/core" => vec![b"somaxconn".to_vec()],
             b"/proc/sys/net/bridge" => vec![
                 b"bridge-nf-call-iptables".to_vec(),

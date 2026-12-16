@@ -9,7 +9,7 @@ enum Base {
 
 pub(super) struct Position {
     base: Base,
-    selected: std::sync::OnceLock<NodeRef>,
+    selected: trames_shared::Published<NodeRef>,
     original: Option<Arc<ResolvedInode>>,
 }
 impl Position {

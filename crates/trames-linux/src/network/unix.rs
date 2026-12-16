@@ -9,7 +9,7 @@ pub(crate) fn prepare_transfer_cached<I: MessageIo>(
     args: [u64; 6],
     memory: &impl CpuMemory,
     io: &mut I,
-    sent: &std::sync::OnceLock<Result<I::Rights>>,
+    sent: &trames_shared::Published<Result<I::Rights>>,
 ) -> Option<Result<PreparedTransfer<I::Rights>>> {
     let mut received = None;
     let mut rights = None;

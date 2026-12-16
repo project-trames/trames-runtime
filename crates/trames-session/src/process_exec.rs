@@ -2025,7 +2025,7 @@ struct ExecInputs {
     envp: Vec<Vec<u8>>,
 }
 fn exec_inputs(memory: &mut Memory, a: [u64; 6], soft: u64) -> Result<ExecInputs, Errno> {
-    use trames_memory::UserAbi;
+    use trames_memory::{CpuMemory, UserAbi};
     crate::profile::GuestAbi::with_user(memory, |memory| {
         let path = Linux::path(memory, a[0])?;
         let (mut argv, mut envp) = (Vec::new(), Vec::new());
@@ -2033,9 +2033,9 @@ fn exec_inputs(memory: &mut Memory, a: [u64; 6], soft: u64) -> Result<ExecInputs
             [a[1], a[2]],
             soft,
             &path,
-            |at| memory.read_u64(at).map_err(|_| Errno(14)),
+            |at| CpuMemory::read_u64(memory, at).map_err(|_| Errno(14)),
             |at, limit| {
-                memory.read_c_string(at, limit).map_err(|e| match e {
+                CpuMemory::read_c_string(memory, at, limit).map_err(|e| match e {
                     trames_memory::MemoryError::Limit => Errno(7),
                     _ => Errno(14),
                 })

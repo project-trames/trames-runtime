@@ -274,7 +274,7 @@ impl ResourceWait for Victims {
             .map(|member| {
                 member
                     .exit_readiness
-                    .get_or_init(Default::default)
+                    .get_or_publish(Default::default)
                     .subscribe(signal)
             })
             .collect();

@@ -8,7 +8,7 @@ pub(super) struct Fsync {
     executor: Weak<dyn FileExecutor>,
     layouts: Weak<crate::FileLayouts>,
     actor: Option<Arc<trames_vfs::FileActorSnapshot>>,
-    signal: std::sync::OnceLock<Arc<IoSignal>>,
+    signal: trames_shared::Published<Arc<IoSignal>>,
     me: Weak<Self>,
 }
 struct Inner {

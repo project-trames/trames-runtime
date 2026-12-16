@@ -54,7 +54,7 @@ pub(super) struct Page {
     allocation: RwLock<Arc<Allocation>>,
     source_generation: AtomicU64,
     pub(super) invalidation_generation: AtomicU64,
-    owner: OnceLock<Weak<inode::Attr>>,
+    owner: trames_shared::Published<Weak<inode::Attr>>,
     // The physical cache charge lives with this page, including accepted
     // sources which survive removal from the inode's current cache map.
     pub(super) owners: MappedResidents,
@@ -65,23 +65,21 @@ pub(super) struct Page {
 }
 #[derive(Default)]
 struct Allocation {
-    bytes: OnceLock<Arc<SharedPage>>,
+    bytes: trames_shared::Published<Arc<SharedPage>>,
     charge: Mutex<Option<trames_memory::CgroupPageCharge>>,
 }
 impl Allocation {
     fn bytes(&self) -> Arc<SharedPage> {
-        let bytes = self.bytes.get_or_init(|| Arc::new(SharedPage::zero()));
+        let bytes = self.bytes.get_or_publish(|| Arc::new(SharedPage::zero()));
         if let Some(charge) = &*self.charge.lock().unwrap() {
             charge.bind(bytes);
         }
         bytes.clone()
     }
     fn fill(&self, content: &[u8; PAGE_SIZE as usize]) -> Arc<SharedPage> {
-        let mut installed = false;
-        let bytes = self.bytes.get_or_init(|| {
-            installed = true;
-            Arc::new(SharedPage::new(*content))
-        });
+        let (bytes, installed) = self
+            .bytes
+            .get_or_publish_with_status(|| Arc::new(SharedPage::new(*content)));
         if !installed {
             bytes.copy_write(0, content);
         }
@@ -303,7 +301,7 @@ impl Cache {
         page: &Page,
         owner: &Arc<inode::Attr>,
     ) -> core::result::Result<Arc<Allocation>, MemoryError> {
-        page.owner.get_or_init(|| Arc::downgrade(owner));
+        page.owner.get_or_publish(|| Arc::downgrade(owner));
         let charge = page.owners.cache_charge()?;
         let allocation = page.allocation.read().unwrap().clone();
         allocation.charge.lock().unwrap().get_or_insert(charge);

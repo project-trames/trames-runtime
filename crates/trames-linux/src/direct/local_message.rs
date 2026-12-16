@@ -10,8 +10,8 @@ pub(super) struct Preparing {
     identity: [u32; 3],
     standalone: bool,
     input: std::sync::Mutex<file_input::Bytes>,
-    rights: std::sync::OnceLock<Result<trames_vfs::SharedRights, Errno>>,
-    pub(super) ready: std::sync::OnceLock<RetainedByte>,
+    rights: trames_shared::Published<Result<trames_vfs::SharedRights, Errno>>,
+    pub(super) ready: trames_shared::Published<RetainedByte>,
     pub(super) fault: std::sync::Mutex<Option<trames_memory::PageFault>>,
     pub(super) deadline: Option<Instant>,
 }
@@ -345,7 +345,7 @@ impl DirectSyscalls {
         memory: &impl CpuMemory,
         (factory, identity): (&trames_vfs::DescriptorFactory, [u32; 3]),
         standalone: bool,
-        rights: Option<&std::sync::OnceLock<Result<trames_vfs::SharedRights, Errno>>>,
+        rights: Option<&trames_shared::Published<Result<trames_vfs::SharedRights, Errno>>>,
     ) -> Option<Result<RetainedByte, Errno>> {
         if StreamWrite::accepts(fd, number, args) {
             return Some(

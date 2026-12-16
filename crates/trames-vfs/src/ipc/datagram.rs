@@ -222,7 +222,7 @@ impl LocalOperation {
     }
     fn datagram_admit<'a>(
         &self,
-        target: &'a std::sync::OnceLock<LocalDatagram>,
+        target: &'a trames_shared::Published<LocalDatagram>,
         length: usize,
         flags: u32,
         resolve: impl FnOnce() -> Option<Result<LocalDatagram>>,
@@ -243,7 +243,7 @@ impl LocalOperation {
     #[allow(clippy::too_many_arguments)]
     pub fn send_datagram(
         &self,
-        target: &std::sync::OnceLock<LocalDatagram>,
+        target: &trames_shared::Published<LocalDatagram>,
         bytes: &[u8],
         flags: u32,
         rights: SharedRights,
@@ -292,7 +292,7 @@ impl Vfs {
     pub fn send_datagram_owned(
         &self,
         socket: &LocalOperation,
-        target: &std::sync::OnceLock<LocalDatagram>,
+        target: &trames_shared::Published<LocalDatagram>,
         bytes: &[u8],
         flags: u32,
         destination: Option<&[u8]>,
@@ -543,7 +543,7 @@ mod tests {
             let paths = v.path_queries();
             jobs.push(std::thread::spawn(move || {
                 for j in 0..8u8 {
-                    let target = std::sync::OnceLock::new();
+                    let target = trames_shared::Published::new();
                     assert_eq!(
                         op.send_datagram(
                             &target,

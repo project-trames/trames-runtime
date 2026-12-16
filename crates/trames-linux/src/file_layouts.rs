@@ -16,8 +16,8 @@ pub struct FileLayouts {
     state: Mutex<State>,
     executor: Arc<dyn FileExecutor>,
     driver: Mutex<Option<Weak<IoSignal>>>,
-    owner: std::sync::OnceLock<Arc<IoSignal>>,
-    sync_executor: std::sync::OnceLock<Arc<dyn trames_memory::SyncExecutor>>,
+    owner: trames_shared::Published<Arc<IoSignal>>,
+    sync_executor: trames_shared::Published<Arc<dyn trames_memory::SyncExecutor>>,
 }
 struct WritebackExecutor(Weak<FileLayouts>);
 struct BackgroundSync {
@@ -298,7 +298,7 @@ impl FileLayouts {
     }
     pub fn sync_executor(self: &Arc<Self>) -> Arc<dyn trames_memory::SyncExecutor> {
         self.sync_executor
-            .get_or_init(|| Arc::new(WritebackExecutor(Arc::downgrade(self))))
+            .get_or_publish(|| Arc::new(WritebackExecutor(Arc::downgrade(self))))
             .clone()
     }
     pub fn bind_reader(self: &Arc<Self>, signal: Arc<IoSignal>) -> FileLayoutDriver {

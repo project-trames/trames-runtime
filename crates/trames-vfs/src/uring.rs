@@ -292,7 +292,7 @@ impl Vfs {
         &self,
         create: impl FnOnce() -> Arc<dyn UringSource>,
     ) -> Arc<dyn UringSource> {
-        self.compat_uring_source.get_or_init(create).clone()
+        self.compat_uring_source.get_or_publish(create).clone()
     }
 }
 #[derive(Clone)]
@@ -463,7 +463,7 @@ pub struct Uring {
     pub sqe_bytes: u64,
     pages: Vec<Arc<trames_memory::SharedPage>>,
     file_pages: Vec<Arc<mapped::FilePage>>,
-    regions: [std::sync::OnceLock<Arc<provided::Region>>; 2],
+    regions: [trames_shared::Published<Arc<provided::Region>>; 2],
     pub state: std::sync::Mutex<UringState>,
     pub readiness: Arc<Readiness>,
     pub(crate) ownership: alloc::sync::Weak<ipc::ownership::Ownership>,

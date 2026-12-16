@@ -156,9 +156,9 @@ struct Member {
     pid: AtomicU32,
     tgid: AtomicU32,
     group: AtomicU64,
-    exited: std::sync::OnceLock<Arc<GroupLocation>>,
-    exit_readiness: std::sync::OnceLock<Arc<Readiness>>,
-    oom: std::sync::OnceLock<Weak<OomTask>>,
+    exited: trames_shared::Published<Arc<GroupLocation>>,
+    exit_readiness: trames_shared::Published<Arc<Readiness>>,
+    oom: trames_shared::Published<Weak<OomTask>>,
     cpu_base: AtomicU64,
     cpus: AtomicU64,
     cpu_limited: AtomicBool,
@@ -482,7 +482,7 @@ impl CgroupTask {
             let before = cg.event_states(cg.ancestors(id));
             self.member
                 .exited
-                .get_or_init(|| cg.groups[&id].location.clone());
+                .get_or_publish(|| cg.groups[&id].location.clone());
             cg.settle_cpu(&self.member);
             cg.tasks.remove(&pid);
             cg.kill.remove(&pid);
@@ -802,8 +802,8 @@ impl Cgroups {
         fs.next_inode += 1;
         let node = Arc::new(Inode::new(Node {
             identity: 0,
-            record_locks: std::sync::OnceLock::new(),
-            whole_locks: std::sync::OnceLock::new(),
+            record_locks: trames_shared::Published::new(),
+            whole_locks: trames_shared::Published::new(),
             notifications: inotify::Marks::default(),
             path_hint: SharedCell::default(),
             device: 5,

@@ -74,8 +74,8 @@ impl VdsoAbi for Aarch64Abi {
         bytes[PAGE_SIZE as usize + 96..PAGE_SIZE as usize + 104].copy_from_slice(&MAGIC);
     }
     fn cached_image() -> &'static [u8] {
-        static IMAGE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-        IMAGE.get_or_init(image_for::<Self>)
+        static IMAGE: trames_shared::Published<Vec<u8>> = trames_shared::Published::new();
+        IMAGE.get_or_publish(image_for::<Self>)
     }
 }
 impl VdsoAbi for X86_64Abi {
@@ -88,8 +88,8 @@ impl VdsoAbi for X86_64Abi {
         bytes[PAGE_SIZE as usize + 96..PAGE_SIZE as usize + 104].copy_from_slice(&MAGIC);
     }
     fn cached_image() -> &'static [u8] {
-        static IMAGE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-        IMAGE.get_or_init(image_for::<Self>)
+        static IMAGE: trames_shared::Published<Vec<u8>> = trames_shared::Published::new();
+        IMAGE.get_or_publish(image_for::<Self>)
     }
 }
 pub fn image() -> Vec<u8> {

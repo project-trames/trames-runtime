@@ -68,7 +68,7 @@ pub struct Linux {
     pub(crate) uring_clock: trames_shared::time::Instant,
     pub(crate) boot_clock: trames_shared::boottime::Boottime,
     pub(crate) uring_actor:
-        alloc::sync::Arc<std::sync::OnceLock<alloc::sync::Arc<crate::UringActor>>>,
+        alloc::sync::Arc<trames_shared::Published<alloc::sync::Arc<crate::UringActor>>>,
     pub(crate) uring_enters: alloc::collections::BTreeMap<u32, crate::uring::SoloEnter>,
     task_copies: alloc::collections::BTreeMap<u32, crate::TaskCopyCall>,
     pub(crate) ioctl_calls: alloc::collections::BTreeMap<u32, crate::direct::ioctl_control::Solo>,

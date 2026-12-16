@@ -73,7 +73,7 @@ impl LoadDomain {
 struct Source {
     file: Arc<OpenFile>,
     offset: u64,
-    bytes: std::sync::OnceLock<Arc<SharedPage>>,
+    bytes: trames_shared::Published<Arc<SharedPage>>,
     domain: Arc<LoadDomain>,
 }
 impl PageSource for Source {
@@ -123,7 +123,7 @@ impl PrivatePage {
             source: Arc::new(Source {
                 file,
                 offset,
-                bytes: std::sync::OnceLock::new(),
+                bytes: trames_shared::Published::new(),
                 domain,
             }),
             identity: trames_memory::new_backing_identity(),

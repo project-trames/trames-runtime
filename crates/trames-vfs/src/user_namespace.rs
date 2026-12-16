@@ -3,9 +3,10 @@
 //! translate them. The initial namespace requires no map lookup.
 use super::*;
 pub(super) use mapping::{IdMapping, MapKind};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 pub use task_credentials::namespace::transition::CLONE_NEWUSER;
 use task_credentials::namespace::{self as mapping, quota};
+use trames_shared::Published;
 const INITIAL: u64 = 0xefff_fffd;
 static NEXT: AtomicU64 = AtomicU64::new(0xb000_0000);
 #[derive(Clone)]
@@ -48,7 +49,7 @@ impl Default for UserNamespace {
     }
 }
 pub(super) struct UserSpace {
-    key_sessions: OnceLock<crate::keyrings::UserSessions>,
+    key_sessions: Published<crate::keyrings::UserSessions>,
     overflow: Arc<OverflowIds>,
     id: u64,
     layer: mapping::Layer<UserNamespace>,
@@ -106,8 +107,9 @@ impl UserNamespace {
         &'a self,
         initial: &'a crate::keyrings::UserSessions,
     ) -> &'a crate::keyrings::UserSessions {
-        self.child()
-            .map_or(initial, |ns| ns.key_sessions.get_or_init(Default::default))
+        self.child().map_or(initial, |ns| {
+            ns.key_sessions.get_or_publish(Default::default)
+        })
     }
     pub fn is_initial(&self) -> bool {
         matches!(self.0, Namespace::Initial(_))
@@ -134,7 +136,7 @@ impl UserNamespace {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| Errno(28))?;
         Ok(Self(Namespace::Child(Arc::new(UserSpace {
-            key_sessions: OnceLock::new(),
+            key_sessions: Published::new(),
             overflow: parent.overflow().clone(),
             id,
             layer,
@@ -245,7 +247,7 @@ impl Vfs {
         };
         owner
             .user_namespace_limits
-            .get_or_init(|| Arc::new(UserNamespaceLimits::new((MAX_TASKS / 2) as u32)))
+            .get_or_publish(|| Arc::new(UserNamespaceLimits::new((MAX_TASKS / 2) as u32)))
             .clone()
     }
 

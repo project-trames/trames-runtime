@@ -81,7 +81,7 @@ pub(super) fn inspect(
 pub(super) struct LiveEpoll {
     pub(super) gate: Arc<Gate>,
     pub(super) graph: Arc<epoll_graph::Graph>,
-    open: std::sync::OnceLock<alloc::sync::Weak<SharedOpenDescription>>,
+    open: trames_shared::Published<alloc::sync::Weak<SharedOpenDescription>>,
     watches: RwLock<Arc<Vec<DirectWatch>>>,
     pub(super) cursor: Arc<Mutex<Option<(u32, u64)>>>,
     parents: RwLock<Vec<Parent>>,

@@ -190,7 +190,7 @@ struct Accepted {
     _writer: Option<Arc<OpenWriter>>,
     executor: Option<Arc<dyn SyncExecutor>>,
     wave: Mutex<Option<Arc<Wave>>>,
-    outcome: OnceLock<Arc<Outcome>>,
+    outcome: Published<Arc<Outcome>>,
 }
 #[derive(Default)]
 struct Outcome {
@@ -272,7 +272,7 @@ impl Sync {
             _writer: writer,
             executor,
             wave: Mutex::default(),
-            outcome: OnceLock::new(),
+            outcome: Published::new(),
         }))
     }
 }
@@ -321,8 +321,10 @@ impl SyncResource for Sync {
     }
     fn sync(&self) -> core::result::Result<(), MemoryError> {
         let _actor = self.0.actor.as_ref().map(crate::FileActorSnapshot::enter);
-        let outcome = self.0.outcome.get_or_init(|| {
-            let outcome = Arc::new(Outcome::default());
+        // Publish the wait object before submitting. Only its installer may
+        // enqueue work, even if another CPU enters before submit returns.
+        let (outcome, submit) = self.0.outcome.get_or_publish_with_status(Arc::default);
+        if submit {
             if let Some(executor) = &self.0.executor {
                 executor.submit(
                     Arc::new(self.clone()),
@@ -332,8 +334,7 @@ impl SyncResource for Sync {
                 *outcome.result.lock().unwrap() = Some(Err(Errno(95)));
                 outcome.wait.finish();
             }
-            outcome
-        });
+        }
         match *outcome.result.lock().unwrap() {
             Some(result) => result.map_err(|e| MemoryError::BackingIo(e.0)),
             None => Err(outcome.wait.fault(0)),
@@ -360,7 +361,7 @@ impl SyncResource for Sync {
                     write: self.0.write,
                     accepted: Arc::downgrade(&self.0),
                     state: Mutex::default(),
-                    signal: OnceLock::new(),
+                    signal: Published::new(),
                 });
                 *slot = Some(wave.clone());
                 (wave, true)
@@ -459,7 +460,7 @@ struct Wave {
     write: bool,
     accepted: Weak<Accepted>,
     state: Mutex<State>,
-    signal: OnceLock<Arc<IoSignal>>,
+    signal: Published<Arc<IoSignal>>,
 }
 #[derive(Default)]
 struct State {
@@ -599,7 +600,7 @@ impl Wave {
             {
                 return Action::Finish(Err(error));
             }
-            let signal = self.signal.get_or_init(|| {
+            let signal = self.signal.get_or_publish(|| {
                 let target: Arc<dyn IoWake> = self.clone();
                 IoSignal::new(0, Arc::downgrade(&target))
             });

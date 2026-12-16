@@ -116,7 +116,7 @@ fn socket_bind_retains_original_ofd_inode_and_exclusion_across_daemon_wait() {
             let FileValue::LocalDatagram(target) = finish(send).unwrap() else {
                 panic!("accepted datagram");
             };
-            let selected = std::sync::OnceLock::from(target);
+            let selected = trames_shared::Published::from(target);
             assert_eq!(
                 client.send_datagram(
                     &selected,

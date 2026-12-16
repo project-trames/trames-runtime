@@ -195,7 +195,7 @@ impl Vfs {
     pub fn path_queries(&self) -> PathQueries {
         let mut view = Vfs::empty(self.fs.clone());
         view.context.share_paths(&self.context);
-        view.controlling = std::sync::OnceLock::from(self.controlling_state());
+        view.controlling = trames_shared::Published::from(self.controlling_state());
         view.terminal_task = self.terminal_task.clone();
         // Namespace topology is the original synchronized resource. Taking a
         // static graph here would hide mounts made by another live executor.

@@ -3,7 +3,7 @@
 //! independently from stale whole-filesystem size scans. Only growth reserves;
 //! ordinary bytes and metadata do not acquire a filesystem-wide algorithm lock.
 use super::*;
-use std::sync::OnceLock;
+use trames_shared::Published;
 
 pub(super) struct FileQuota {
     pub used: Arc<AtomicU64>,
@@ -41,7 +41,7 @@ pub(super) struct FileCharge {
     used: Arc<AtomicU64>,
     size: AtomicU64,
     preallocated: AtomicU64,
-    quota: OnceLock<Arc<FileQuota>>,
+    quota: Published<Arc<FileQuota>>,
 }
 impl FileCharge {
     pub fn register(used: Arc<AtomicU64>, length: u64) -> Arc<Self> {
@@ -50,7 +50,7 @@ impl FileCharge {
             used,
             size: AtomicU64::new(length),
             preallocated: AtomicU64::new(0),
-            quota: OnceLock::new(),
+            quota: Published::new(),
         })
     }
     pub fn bind(&self, quota: &Arc<FileQuota>) {

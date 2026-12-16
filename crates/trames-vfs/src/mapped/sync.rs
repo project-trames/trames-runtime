@@ -427,7 +427,7 @@ impl Resource {
             done: false,
             retired: Vec::new(),
         };
-        let layout = Some(node.layout.get_or_init(Default::default).clone());
+        let layout = Some(node.layout.get_or_publish(Default::default).clone());
         Some(Self {
             node,
             _open: open,

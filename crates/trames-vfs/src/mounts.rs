@@ -192,9 +192,9 @@ pub(super) struct MountInit {
 // Resource identity is independent of parent topology. Overlay layers must
 // retain this identity rather than the old root's parent chain after pivot.
 pub(super) struct MountIdentity {
-    pub idmap: std::sync::OnceLock<Arc<user_namespace::IdMapping>>,
+    pub idmap: trames_shared::Published<Arc<user_namespace::IdMapping>>,
     inherited: AtomicU64,
-    anonymous_tree: std::sync::OnceLock<fd::TreeOrigin>,
+    anonymous_tree: trames_shared::Published<fd::TreeOrigin>,
     users: core::sync::atomic::AtomicUsize,
     has_children: core::sync::atomic::AtomicBool,
     pub id: u64,
@@ -391,7 +391,7 @@ impl Mount {
         let identity = Arc::new(MountIdentity {
             idmap: init
                 .idmap
-                .map_or_else(Default::default, std::sync::OnceLock::from),
+                .map_or_else(Default::default, trames_shared::Published::from),
             inherited: AtomicU64::new(0),
             anonymous_tree: Default::default(),
             users: Default::default(),
@@ -1893,8 +1893,8 @@ impl Vfs {
             }
             let root = Arc::new(Inode::new(Node {
                 identity: 0,
-                record_locks: std::sync::OnceLock::new(),
-                whole_locks: std::sync::OnceLock::new(),
+                record_locks: trames_shared::Published::new(),
+                whole_locks: trames_shared::Published::new(),
                 notifications: inotify::Marks::default(),
                 path_hint: SharedCell::default(),
                 device: 17,
@@ -2520,8 +2520,8 @@ pub(super) fn ram_filesystem(
     let inode = id << 32;
     let root = Arc::new(Inode::new(Node {
         identity: 0,
-        record_locks: std::sync::OnceLock::new(),
-        whole_locks: std::sync::OnceLock::new(),
+        record_locks: trames_shared::Published::new(),
+        whole_locks: trames_shared::Published::new(),
         notifications: inotify::Marks::default(),
         path_hint: SharedCell::default(),
         device: id,

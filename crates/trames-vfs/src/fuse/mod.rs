@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Guest FUSE device endpoints and their daemon transport.
 use super::*;
-use std::sync::OnceLock;
+use trames_shared::Published;
 
 mod mount;
 pub(crate) use mount::ConnectionUse;
@@ -32,18 +32,18 @@ impl Drop for Daemon {
 }
 pub struct Device {
     namespace: UserNamespace,
-    daemon: OnceLock<Arc<Daemon>>,
+    daemon: Published<Arc<Daemon>>,
     attached: Arc<Readiness>,
-    relay: OnceLock<(Arc<IoSignal>, IoSubscription)>,
+    relay: Published<(Arc<IoSignal>, IoSubscription)>,
     reserved: core::sync::atomic::AtomicBool,
 }
 impl Device {
     pub(super) fn new(namespace: UserNamespace) -> Arc<Self> {
         Arc::new(Self {
             namespace,
-            daemon: OnceLock::new(),
+            daemon: Published::new(),
             attached: Arc::default(),
-            relay: OnceLock::new(),
+            relay: Published::new(),
             reserved: Default::default(),
         })
     }

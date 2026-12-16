@@ -28,7 +28,7 @@ impl NativeEvent {
             .0
             .counter
             .native_sources
-            .get_or_init(|| Box::new(Mutex::new(Vec::new())));
+            .get_or_publish(|| Box::new(Mutex::new(Vec::new())));
         let mut sources = sources.lock().unwrap();
         sources.retain(|s| s.strong_count() != 0);
         sources.push(source);
@@ -48,7 +48,7 @@ impl NativeEvent {
 type NativeSources = Mutex<Vec<alloc::sync::Weak<dyn trames_shared::ReadinessDriver>>>;
 pub(super) struct EventCounter {
     // No allocation for ordinary eventfds, GPU or callback-only producers.
-    native_sources: std::sync::OnceLock<Box<NativeSources>>,
+    native_sources: trames_shared::Published<Box<NativeSources>>,
     counter: trames_kernel_files::eventfd::Counter,
     native_writers: AtomicU64,
     readiness: Arc<Readiness>,

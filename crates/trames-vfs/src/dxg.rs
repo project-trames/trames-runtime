@@ -5,7 +5,7 @@
 use super::*;
 use alloc::sync::Weak;
 use core::{sync::atomic::AtomicU32, sync::atomic::Ordering};
-use std::{sync::Mutex, sync::OnceLock};
+use std::sync::Mutex;
 use trames_memory::{CopiedOutput, CpuMemory, MappingLease, Memory, SharedMapping, PAGE_SIZE};
 use trames_platform::dxg::abi::Operation;
 pub use trames_platform::dxg::{
@@ -13,6 +13,7 @@ pub use trames_platform::dxg::{
     MappedMemory, PagingQueue, PagingQueueInfo, Resource, SyncArgs, SyncCall, SyncInfo,
     Synchronization,
 };
+use trames_shared::Published;
 #[path = "dxg_allocations.rs"]
 mod allocations;
 #[path = "dxg_gpuva.rs"]
@@ -27,7 +28,7 @@ mod submission;
 mod sync_interop;
 pub use allocations::NativeProgress;
 type StorageMaps = Arc<Mutex<BTreeMap<usize, Weak<SharedMapping>>>>;
-static STORAGE_MAPS: OnceLock<StorageMaps> = OnceLock::new();
+static STORAGE_MAPS: Published<StorageMaps> = Published::new();
 
 const OPEN: u32 = 0xc00c4701;
 const CREATE_DEVICE: u32 = 0xc0404702;
@@ -50,7 +51,7 @@ impl Devices {
         Arc::new(Self {
             backend,
             processes: Mutex::default(),
-            mappings: STORAGE_MAPS.get_or_init(Default::default).clone(),
+            mappings: STORAGE_MAPS.get_or_publish(Default::default).clone(),
         })
     }
     pub(super) fn open(&self, tgid: u32) -> Arc<File> {
@@ -102,18 +103,18 @@ enum Object {
     PagingQueue {
         device: u32,
         native: Arc<dyn PagingQueue>,
-        mapping: Arc<OnceLock<Vec<MappingLease>>>,
+        mapping: Arc<Published<Vec<MappingLease>>>,
     },
     HwQueue {
         context: u32,
         device: u32,
         native: Arc<dyn trames_platform::dxg::HwQueue>,
-        mapping: Arc<OnceLock<Vec<MappingLease>>>,
+        mapping: Arc<Published<Vec<MappingLease>>>,
     },
     Synchronization {
         parent: u32,
         native: Arc<dyn Synchronization>,
-        mapping: Option<Arc<OnceLock<Vec<MappingLease>>>>,
+        mapping: Option<Arc<Published<Vec<MappingLease>>>>,
         notification: Option<NativeEvent>,
     },
 }
@@ -132,7 +133,7 @@ impl Object {
 }
 struct MappingImport {
     native: Arc<dyn MappedMemory>,
-    owner: Arc<OnceLock<Vec<MappingLease>>>,
+    owner: Arc<Published<Vec<MappingLease>>>,
     output: u64,
     after: Vec<(u64, Vec<u8>)>,
     whole: Option<(u64, Vec<u8>, usize)>,
@@ -350,7 +351,7 @@ impl Control {
         };
         let queue = reserve()?;
         let fence = reserve()?;
-        let mapping = Arc::new(OnceLock::new());
+        let mapping = Arc::new(Published::new());
         {
             let mut objects = self.file.objects.lock().unwrap();
             if !matches!(objects.get(&parent), Some(Object::Device(device)) if Arc::ptr_eq(device, original))
@@ -398,7 +399,7 @@ impl Control {
             .next
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| Errno(24))?;
-        let mapping = info.memory.as_ref().map(|_| Arc::new(OnceLock::new()));
+        let mapping = info.memory.as_ref().map(|_| Arc::new(Published::new()));
         {
             let mut objects = self.file.objects.lock().unwrap();
             if !matches!(objects.get(&parent), Some(Object::Device(device)) if Arc::ptr_eq(device, original))

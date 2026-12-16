@@ -232,7 +232,7 @@ impl linux_namespace::IpcNamespace {
             false,
         )?;
         fs.owner = owner.clone();
-        Ok(cell.get_or_init(|| fs).clone())
+        Ok(cell.get_or_publish(|| fs).clone())
     }
 }
 impl Vfs {

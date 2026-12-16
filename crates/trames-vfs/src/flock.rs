@@ -10,7 +10,6 @@ pub(super) struct Whole {
     readiness: Arc<readiness::Readiness>,
 }
 pub(super) struct Owner {
-    id: u64,
     whole: Arc<Whole>,
     #[cfg(all(feature = "hostfs", unix))]
     native: Option<hostfs::native_wait::Flock>,
@@ -77,7 +76,12 @@ impl RetainedFd {
     }
 }
 impl Owner {
-    pub(super) fn apply(&self, operation: u32) -> Result<()> {
+    // The lease stays in its Arc for every operation including last close.
+    // A rejected candidate must never release a published lease on this OFD.
+    fn key(&self) -> u64 {
+        core::ptr::from_ref(self).addr() as u64
+    }
+    pub(super) fn apply(self: &Arc<Self>, operation: u32) -> Result<()> {
         let kind = validate(operation)?;
         #[cfg(all(feature = "hostfs", unix))]
         if let Some(native) = &self.native {
@@ -87,7 +91,7 @@ impl Owner {
             }
             return result;
         }
-        let (result, removed) = self.whole.owners.lock().unwrap().apply(self.id, kind);
+        let (result, removed) = self.whole.owners.lock().unwrap().apply(self.key(), kind);
         if removed {
             self.whole.readiness.notify_locked();
         }
@@ -102,7 +106,7 @@ impl Drop for Owner {
             self.whole.readiness.notify_locked();
             return;
         }
-        let removed = self.whole.owners.lock().unwrap().release(self.id);
+        let removed = self.whole.owners.lock().unwrap().release(self.key());
         // Last-close can run on any worker. Wake after releasing the inode lock;
         // no owner map scan or acknowledgement is needed to unlock the file.
         if removed {
@@ -119,13 +123,15 @@ impl SharedOpenDescription {
         if node.is_none() && self.kind != FdKind::Socket {
             return Err(Errno(9));
         }
-        Ok(self.flock.get_or_init(|| {
+        Ok(self.flock.get_or_publish(|| {
             Arc::new(Owner {
-                id: self.id,
                 // Anonymous pipe ends share their existing metadata inode.
                 // Socket inode aliases all retain this original OFD.
                 whole: node.as_ref().map_or_else(Arc::default, |node| {
-                    node.borrow().whole_locks.get_or_init(Arc::default).clone()
+                    node.borrow()
+                        .whole_locks
+                        .get_or_publish(Arc::default)
+                        .clone()
                 }),
                 #[cfg(all(feature = "hostfs", unix))]
                 native: self.host_file.clone().map(hostfs::native_wait::Flock::new),
@@ -187,6 +193,26 @@ mod tests {
     use super::*;
     use core::sync::atomic::AtomicUsize;
     use std::sync::Barrier;
+
+    #[test]
+    fn rejected_lease_does_not_close_the_published_flock() {
+        let whole = Arc::new(Whole::default());
+        let candidate = || {
+            Arc::new(Owner {
+                whole: whole.clone(),
+                #[cfg(all(feature = "hostfs", unix))]
+                native: None,
+            })
+        };
+        let live = trames_shared::Published::from(candidate());
+        let rejected = candidate();
+        live.get().unwrap().apply(6).unwrap();
+        drop(live.set(rejected).unwrap_err());
+        let other = candidate();
+        assert_eq!(other.apply(6), Err(Errno(11)));
+        drop(live);
+        other.apply(6).unwrap();
+    }
 
     #[test]
     fn anonymous_pipe_locks_share_the_inode_and_socket_locks_follow_the_original_ofd() {

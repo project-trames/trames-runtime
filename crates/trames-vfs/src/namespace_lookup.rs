@@ -116,8 +116,8 @@ impl Vfs {
         let now = storage::Timestamp::now();
         let node = Arc::new(Inode::new(Node {
             identity: 0,
-            record_locks: std::sync::OnceLock::new(),
-            whole_locks: std::sync::OnceLock::new(),
+            record_locks: trames_shared::Published::new(),
+            whole_locks: trames_shared::Published::new(),
             notifications: inotify::Marks::default(),
             path_hint: SharedCell::default(),
             device: path

@@ -377,7 +377,7 @@ impl Vfs {
                 node.gid = 5;
             }
             let pair = Pty::embedding(slave);
-            self.embedding_terminal.get_or_init(|| pair).clone()
+            self.embedding_terminal.get_or_publish(|| pair).clone()
         };
         self.ptys.lock().unwrap().insert(0, Arc::downgrade(&pair));
         self.set_controlling_terminal(Some(0))
@@ -402,7 +402,7 @@ impl Vfs {
                             #[cfg(all(feature = "hostfs", unix))]
                             host_file: None,
                             native_image: None,
-                            mount_resource: std::sync::OnceLock::new(),
+                            mount_resource: trames_shared::Published::new(),
                             mount_use: Default::default(),
                             directory_mount: Default::default(),
                             namespace_resource: None,
@@ -418,7 +418,7 @@ impl Vfs {
                             kind: FdKind::Terminal,
                             flags: (2).into(),
                             file_position: Arc::default(),
-                            flock: std::sync::OnceLock::new(),
+                            flock: trames_shared::Published::new(),
                             ofd_records: Default::default(),
                             node: None,
                             pipe: None,

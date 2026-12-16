@@ -23,7 +23,7 @@ pub trait FileExecutor: Send + Sync {
 pub struct FileResult {
     result: Mutex<FileResultState>,
     readiness: Arc<trames_vfs::Readiness>,
-    owner: std::sync::OnceLock<std::thread::Thread>,
+    owner: trames_shared::Published<std::thread::Thread>,
     finished: core::sync::atomic::AtomicBool,
 }
 #[derive(Default)]
@@ -39,7 +39,7 @@ struct FileResultState {
 impl FileResult {
     pub fn wake_joined() -> Self {
         Self {
-            owner: std::sync::OnceLock::from(std::thread::current()),
+            owner: trames_shared::Published::from(std::thread::current()),
             ..Default::default()
         }
     }

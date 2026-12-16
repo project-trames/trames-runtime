@@ -41,7 +41,7 @@ impl Uring {
         } else {
             split..self.pages.len()
         };
-        let region = self.regions[usize::from(base != 0)].get_or_init(|| {
+        let region = self.regions[usize::from(base != 0)].get_or_publish(|| {
             Arc::new(Region {
                 identity: trames_memory::new_backing_identity(),
                 pages: self.pages[range.clone()].to_vec(),

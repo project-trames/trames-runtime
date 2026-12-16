@@ -8,7 +8,7 @@ type Identity = (u64, u32);
 pub(super) struct Scopes {
     // Production Linux clones have separate actors. Their ordinary one-origin
     // case needs no registry lock or BTree lookup on pending publication/query.
-    first: std::sync::OnceLock<Arc<Scope>>,
+    first: trames_shared::Published<Arc<Scope>>,
     other: Mutex<BTreeMap<Identity, Entry>>,
 }
 struct Entry {
@@ -74,7 +74,7 @@ impl UringActor {
                 status: AtomicU64::new(0),
             })
         };
-        let first = self.scopes.first.get_or_init(make);
+        let first = self.scopes.first.get_or_publish(make);
         if first.identity == (owner, task) {
             first.activate();
             return;

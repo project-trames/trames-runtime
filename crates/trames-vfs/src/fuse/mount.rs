@@ -11,7 +11,7 @@ pub(super) fn notification_needs_executor(node: &NodeRef) -> bool {
 
 pub(crate) struct Mounted {
     pub connection: Arc<Connection>,
-    active: OnceLock<alloc::sync::Weak<ConnectionUse>>,
+    active: Published<alloc::sync::Weak<ConnectionUse>>,
     filesystem: FsHandle,
     controller: Arc<Controller>,
     minor: u64,

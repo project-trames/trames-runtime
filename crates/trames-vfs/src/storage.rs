@@ -148,7 +148,7 @@ pub(super) struct DiskBacking {
     pub(super) inode: u64,
     // Open descriptions own strong leases; closed cached inodes own no FDs.
     pub(super) files: std::sync::Mutex<FileHandles>,
-    pub(super) charge: std::sync::OnceLock<Arc<file_accounting::FileCharge>>,
+    pub(super) charge: trames_shared::Published<Arc<file_accounting::FileCharge>>,
     pub(super) preallocated_on_load: u64,
     // Updated under the original PlainFile byte guard; no per-byte counter.
     pub(super) dirty: core::sync::atomic::AtomicU8,
@@ -332,7 +332,7 @@ impl DiskBacking {
     // update this store-local scalar; ordinary reads and overwrites do not.
     pub(super) fn register_size(&self, length: u64) {
         if let Some(store) = &self._store {
-            self.charge.get_or_init(|| {
+            self.charge.get_or_publish(|| {
                 let charge = file_accounting::FileCharge::register(
                     store.used.clone(),
                     length.max(self.preallocated_on_load),
@@ -983,7 +983,7 @@ impl DiskStore {
                     entries: [Default::default(), Arc::downgrade(&file)],
                     newborn: true,
                 }),
-                charge: std::sync::OnceLock::new(),
+                charge: trames_shared::Published::new(),
                 preallocated_on_load: 0,
                 dirty: Default::default(),
                 path,
@@ -1018,7 +1018,7 @@ impl DiskStore {
             length,
             backing: Arc::new(DiskBacking {
                 files: std::sync::Mutex::default(),
-                charge: std::sync::OnceLock::new(),
+                charge: trames_shared::Published::new(),
                 preallocated_on_load,
                 dirty: Default::default(),
                 path,
@@ -1428,8 +1428,8 @@ fn decode(disk: &Arc<DiskStore>, data: &[u8]) -> Result<Filesystem> {
             ino,
             Arc::new(Inode::new(Node {
                 identity: 0,
-                record_locks: std::sync::OnceLock::new(),
-                whole_locks: std::sync::OnceLock::new(),
+                record_locks: trames_shared::Published::new(),
+                whole_locks: trames_shared::Published::new(),
                 notifications: inotify::Marks::default(),
                 path_hint: SharedCell::default(),
                 device: 0xfd01,
@@ -1650,8 +1650,8 @@ impl Vfs {
             let links = old.borrow().links;
             let new = Arc::new(Inode::new(Node {
                 identity: 0,
-                record_locks: std::sync::OnceLock::new(),
-                whole_locks: std::sync::OnceLock::new(),
+                record_locks: trames_shared::Published::new(),
+                whole_locks: trames_shared::Published::new(),
                 notifications: inotify::Marks::default(),
                 path_hint: SharedCell::default(),
                 device: 0xfd01,

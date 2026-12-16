@@ -873,7 +873,7 @@ impl HostFs {
                         length: meta.st_size.max(0) as u64,
                         backing: Arc::new(storage::DiskBacking {
                             files: std::sync::Mutex::default(),
-                            charge: std::sync::OnceLock::new(),
+                            charge: trames_shared::Published::new(),
                             preallocated_on_load: 0,
                             dirty: Default::default(),
                             path: Default::default(),
@@ -886,8 +886,8 @@ impl HostFs {
                 };
                 let node = Arc::new(Inode::new(Node {
                     identity: 0,
-                    record_locks: std::sync::OnceLock::new(),
-                    whole_locks: std::sync::OnceLock::new(),
+                    record_locks: trames_shared::Published::new(),
+                    whole_locks: trames_shared::Published::new(),
                     notifications: inotify::Marks::default(),
                     path_hint: SharedCell::default(),
                     device: identity.0,

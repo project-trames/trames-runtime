@@ -88,7 +88,7 @@ impl File {
             context: trames_memory::new_backing_identity(),
             origin,
             value: 0, // Native points have distinct dma_fence contexts, as dxgkrnl does.
-            finished: OnceLock::new(),
+            finished: Published::new(),
             ready: Arc::default(),
             native: Some(Arc::new_cyclic(|native: &Weak<NativePoint>| {
                 let target: Weak<dyn IoWake> = native.clone();

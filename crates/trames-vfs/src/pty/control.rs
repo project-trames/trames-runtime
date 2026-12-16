@@ -116,16 +116,16 @@ impl Vfs {
         self.terminal_task.get().cloned()
     }
     pub fn bind_terminal_task(&self, make: impl FnOnce() -> Arc<dyn TerminalTask>) {
-        self.terminal_task.get_or_init(make);
+        self.terminal_task.get_or_publish(make);
     }
     pub fn controlling_terminal(&self) -> Option<u32> {
         self.controlling.get()?.id()
     }
     pub fn controlling_state(&self) -> Arc<ControllingTerminal> {
-        self.controlling.get_or_init(Arc::default).clone()
+        self.controlling.get_or_publish(Arc::default).clone()
     }
     pub fn share_controlling(&mut self, original: &Vfs) {
-        self.controlling = std::sync::OnceLock::from(original.controlling_state());
+        self.controlling = trames_shared::Published::from(original.controlling_state());
     }
     pub fn inherit_controlling(&mut self, original: Option<&ControllingTerminal>) {
         let binding = original.and_then(|s| s.state.lock().unwrap().clone());

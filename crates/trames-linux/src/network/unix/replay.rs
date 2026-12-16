@@ -21,7 +21,7 @@ pub(super) struct Io<'a, I: MessageIo> {
     pub(super) original: &'a mut I,
     pub(super) received: &'a mut Option<trames_vfs::LocalReceived<I::Rights>>,
     pub(super) rights: &'a mut Option<(Vec<u32>, bool)>,
-    pub(super) sent: Option<&'a std::sync::OnceLock<Result<I::Rights>>>,
+    pub(super) sent: Option<&'a trames_shared::Published<Result<I::Rights>>>,
 }
 impl<I: MessageIo> MessageIo for Io<'_, I> {
     type Rights = I::Rights;

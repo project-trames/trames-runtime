@@ -15,18 +15,18 @@ use trames_kernel_files::inotify::{ALL, IGNORED, MAX_EVENTS};
 pub(super) struct Marks {
     // Allocate shared event identity only when watched, opened or used as a
     // link's parent; untouched inode metadata keeps its allocation-free default.
-    source: std::sync::OnceLock<Arc<Source>>,
+    source: trames_shared::Published<Arc<Source>>,
     links: Vec<Arc<Link>>,
 }
 #[derive(Default)]
 pub(super) struct Source {
     watchers: std::sync::Mutex<Vec<(alloc::sync::Weak<Queue>, i32)>>,
     deleted: core::sync::atomic::AtomicBool,
-    interest: std::sync::OnceLock<Arc<core::sync::atomic::AtomicBool>>,
+    interest: trames_shared::Published<Arc<core::sync::atomic::AtomicBool>>,
 }
 impl Source {
     fn interest(&self) -> &Arc<core::sync::atomic::AtomicBool> {
-        self.interest.get_or_init(Default::default)
+        self.interest.get_or_publish(Default::default)
     }
     fn interested(&self) -> bool {
         self.interest
@@ -140,7 +140,7 @@ pub(super) struct LiveNotifications {
 impl LiveNotifications {
     pub(super) fn capture(node: &Node) -> Self {
         Self {
-            source: Arc::downgrade(node.notifications.source.get_or_init(Default::default)),
+            source: Arc::downgrade(node.notifications.source.get_or_publish(Default::default)),
             links: node
                 .notifications
                 .links
@@ -279,7 +279,7 @@ impl Drop for Node {
 }
 impl Marks {
     fn source(&self) -> &Arc<Source> {
-        self.source.get_or_init(Arc::default)
+        self.source.get_or_publish(Arc::default)
     }
     pub(super) fn send(&self, mask: u32, cookie: u32, name: &[u8], unlinked: bool) {
         if let Some(source) = self.source.get() {

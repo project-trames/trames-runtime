@@ -451,10 +451,10 @@ pub struct UringSnapshot {
     completed: Cell<u64>,
     pub(super) clock: Option<Instant>,
     pub(super) descriptors: Option<trames_vfs::DirectFds>,
-    actor: Option<Arc<std::sync::OnceLock<Arc<UringActor>>>>,
+    actor: Option<Arc<trames_shared::Published<Arc<UringActor>>>>,
     compat_actor: Option<Arc<UringActor>>,
-    local_actor: std::sync::OnceLock<Arc<UringActor>>,
-    context: std::sync::OnceLock<Arc<actor::Execution>>,
+    local_actor: trames_shared::Published<Arc<UringActor>>,
+    context: trames_shared::Published<Arc<actor::Execution>>,
     staged_files: Cell<bool>,
     // Compatibility capture retains the same original resources. Production
     // worker capture already supplies these bindings and allocates no second
@@ -548,7 +548,7 @@ impl UringSnapshot {
             self.actor().execute(ring, r, memory, selected)
         })
     }
-    pub fn with_actor(mut self, actor: Arc<std::sync::OnceLock<Arc<UringActor>>>) -> Self {
+    pub fn with_actor(mut self, actor: Arc<trames_shared::Published<Arc<UringActor>>>) -> Self {
         if let Some(actor) = actor.get() {
             self.prepare_rings(actor.rings());
         }
@@ -558,11 +558,11 @@ impl UringSnapshot {
     }
     fn actor(&self) -> &Arc<UringActor> {
         if let Some(root) = &self.actor {
-            root.get_or_init(Arc::default)
+            root.get_or_publish(Arc::default)
         } else if let Some(actor) = &self.compat_actor {
             actor
         } else {
-            self.local_actor.get_or_init(Arc::default)
+            self.local_actor.get_or_publish(Arc::default)
         }
     }
     fn prepare_rings(&self, rings: impl IntoIterator<Item = Arc<Uring>>) {
@@ -1035,7 +1035,7 @@ impl UringSnapshot {
                     owner: self.owner,
                     task: pid,
                     sources: wait::WaitSources::default(),
-                    control: control.map_or_else(Default::default, std::sync::OnceLock::from),
+                    control: control.map_or_else(Default::default, trames_shared::Published::from),
                 })),
             },
             memory,
@@ -1179,10 +1179,13 @@ impl UringEnter {
 impl PendingIo {
     pub fn uring_enter(&self) -> Option<UringEnter> {
         let wait = self.uring.as_ref()?;
-        let original = wait
-            .control
-            .get_or_init(|| {
-                let state = wait.ring.state.lock().unwrap();
+        let original = if let Some(control) = wait.control.get() {
+            control
+        } else {
+            // Dropping a second EnterControl would cancel the original task.
+            // Serialize first publication with the ring's existing wait map.
+            let state = wait.ring.state.lock().unwrap();
+            wait.control.get_or_publish(|| {
                 let (submitted, deadline) = state
                     .waits
                     .get(&wait.task)
@@ -1197,8 +1200,10 @@ impl PendingIo {
                     state.queue.timeout_completions,
                 )
             })
-            .clone();
-        Some(UringEnter { original })
+        };
+        Some(UringEnter {
+            original: original.clone(),
+        })
     }
 }
 impl DirectSyscalls {
@@ -1258,7 +1263,7 @@ pub(super) struct Wait {
     owner: u64,
     task: u32,
     sources: wait::WaitSources,
-    control: std::sync::OnceLock<Arc<EnterControl>>,
+    control: trames_shared::Published<Arc<EnterControl>>,
 }
 impl Wait {
     pub fn external(&self) -> bool {

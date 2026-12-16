@@ -85,7 +85,7 @@ pub(super) fn clear_all(set: &Set, s: &mut State) {
 pub struct UndoMember(Arc<Member>);
 #[derive(Default)]
 struct Member {
-    binding: std::sync::OnceLock<Mutex<Option<Arc<Group>>>>,
+    binding: trames_shared::Published<Mutex<Option<Arc<Group>>>>,
 }
 impl Drop for Member {
     fn drop(&mut self) {
@@ -103,18 +103,23 @@ impl UndoMember {
     pub(super) fn group(&self) -> Arc<Group> {
         self.0
             .binding
-            .get_or_init(Default::default)
+            .get_or_publish(Default::default)
             .lock()
             .unwrap()
             .get_or_insert_with(Default::default)
             .clone()
     }
     pub(crate) fn fork_shared(&self) -> Self {
-        let mut binding = self.0.binding.get_or_init(Default::default).lock().unwrap();
+        let mut binding = self
+            .0
+            .binding
+            .get_or_publish(Default::default)
+            .lock()
+            .unwrap();
         let g = binding.get_or_insert_with(Default::default);
         g.members.fetch_add(1, Ordering::Relaxed);
         Self(Arc::new(Member {
-            binding: std::sync::OnceLock::from(Mutex::new(Some(g.clone()))),
+            binding: trames_shared::Published::from(Mutex::new(Some(g.clone()))),
         }))
     }
     pub fn retire(&self, pid: u32, ns: &PidNamespace) {

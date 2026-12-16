@@ -13,6 +13,12 @@ use std::sync::OnceLock as Storage;
 #[repr(transparent)]
 pub struct Published<T>(Storage<T>);
 
+impl<T: Clone> Clone for Published<T> {
+    fn clone(&self) -> Self {
+        self.get().cloned().map_or_else(Self::new, Self::from)
+    }
+}
+
 impl<T> From<T> for Published<T> {
     fn from(value: T) -> Self {
         Self(Storage::from(value))
@@ -46,18 +52,35 @@ impl<T> Published<T> {
     /// Hosted retains the original standard library initialization path.
     #[inline]
     pub fn get_or_publish(&self, prepare: impl FnOnce() -> T) -> &T {
+        self.get_or_publish_with_status(prepare).0
+    }
+
+    /// Returns the shared value and whether this caller installed it.
+    /// Only the winner may start work. Other callers can already observe
+    /// the value, so put completion state in the value before publication.
+    #[inline]
+    pub fn get_or_publish_with_status(&self, prepare: impl FnOnce() -> T) -> (&T, bool) {
         #[cfg(feature = "hosted")]
         {
-            self.0.get_or_init(prepare)
+            let mut installed = false;
+            let value = self.0.get_or_init(|| {
+                installed = true;
+                prepare()
+            });
+            (value, installed)
         }
         #[cfg(not(feature = "hosted"))]
         {
             if let Some(value) = self.get() {
-                return value;
+                return (value, false);
             }
-            drop(self.set(prepare()));
-            self.get().expect("publication precedes return")
+            let installed = self.set(prepare()).is_ok();
+            (self.get().expect("publication precedes return"), installed)
         }
+    }
+
+    pub fn get_mut(&mut self) -> Option<&mut T> {
+        self.0.get_mut()
     }
 
     pub fn take(&mut self) -> Option<T> {
@@ -139,6 +162,10 @@ mod resident {
             Err(value)
         }
 
+        pub(super) fn get_mut(&mut self) -> Option<&mut T> {
+            self.value.get_mut()
+        }
+
         pub(super) fn take(&mut self) -> Option<T> {
             *self.state.get_mut() = EMPTY;
             self.value.take()
@@ -204,6 +231,41 @@ mod tests {
         assert_eq!(cell.get_or_publish(|| unreachable!()).0, 10);
         drop(cell);
         assert_eq!(drops.load(Relaxed), count + 2);
+    }
+
+    #[test]
+    fn only_the_publisher_can_start_work() {
+        let mut slot = Published::new();
+        let starts = AtomicUsize::new(0);
+        let contenders = std::sync::Barrier::new(8);
+        thread::scope(|scope| {
+            for id in 0..8 {
+                let (slot, starts, contenders) = (&slot, &starts, &contenders);
+                scope.spawn(move || {
+                    #[cfg(feature = "hosted")]
+                    contenders.wait();
+                    let (owner, installed) = slot.get_or_publish_with_status(|| {
+                        #[cfg(not(feature = "hosted"))]
+                        contenders.wait();
+                        id
+                    });
+                    assert_eq!(*owner == id, installed);
+                    if installed {
+                        starts.fetch_add(1, Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(starts.load(Relaxed), 1);
+        *slot.get_mut().unwrap() = 42;
+        assert_eq!(slot.get_or_publish_with_status(|| panic!()), (&42, false));
+        assert_eq!(slot.take(), Some(42));
+        assert_eq!(slot.get_mut(), None);
+        assert!(slot.clone().get().is_none());
+        slot.set(31).unwrap();
+        let snapshot = slot.clone();
+        assert_eq!(slot.take(), Some(31));
+        assert_eq!(snapshot.get(), Some(&31));
     }
 
     #[test]

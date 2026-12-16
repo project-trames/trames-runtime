@@ -318,7 +318,7 @@ pub(super) fn peer_descriptor(
                 #[cfg(all(feature = "hostfs", unix))]
                 host_file: None,
                 native_image: None,
-                mount_resource: std::sync::OnceLock::new(),
+                mount_resource: trames_shared::Published::new(),
                 mount_use: Default::default(),
                 directory_mount: Default::default(),
                 namespace_resource: None,
@@ -334,7 +334,7 @@ pub(super) fn peer_descriptor(
                 kind: FdKind::Terminal,
                 flags: (flags & !(O_CLOEXEC | OPEN_ONLY_FLAGS)).into(),
                 file_position: Arc::default(),
-                flock: std::sync::OnceLock::new(),
+                flock: trames_shared::Published::new(),
                 ofd_records: Default::default(),
                 node: Some(node),
                 pipe: None,
@@ -447,8 +447,8 @@ impl Devpts {
         };
         let node = Arc::new(Inode::new(Node {
             identity: 0,
-            record_locks: std::sync::OnceLock::new(),
-            whole_locks: std::sync::OnceLock::new(),
+            record_locks: trames_shared::Published::new(),
+            whole_locks: trames_shared::Published::new(),
             notifications: inotify::Marks::default(),
             path_hint: SharedCell::default(),
             inode,

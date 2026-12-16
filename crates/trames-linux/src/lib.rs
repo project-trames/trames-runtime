@@ -134,9 +134,9 @@ pub const HOST_RUNNING: i32 = i32::MIN;
 pub struct HostProcess {
     state: core::sync::atomic::AtomicU32,
     status: alloc::sync::Arc<core::sync::atomic::AtomicI32>,
-    cancellation: std::sync::OnceLock<alloc::sync::Arc<trames_shared::Readiness>>,
+    cancellation: trames_shared::Published<alloc::sync::Arc<trames_shared::Readiness>>,
     completion: alloc::sync::Arc<trames_shared::Readiness>,
-    control: std::sync::OnceLock<alloc::sync::Arc<dyn Fn(u32, u32) + Send + Sync>>,
+    control: trames_shared::Published<alloc::sync::Arc<dyn Fn(u32, u32) + Send + Sync>>,
 }
 impl Default for HostProcess {
     fn default() -> Self {
@@ -192,7 +192,7 @@ impl HostProcess {
         (pid != 0 && old & Self::CANCELLED == 0).then_some(pid)
     }
     pub fn bind_control(&self, control: alloc::sync::Arc<dyn Fn(u32, u32) + Send + Sync>) {
-        self.control.get_or_init(|| control);
+        self.control.get_or_publish(|| control);
     }
     pub fn signal(&self, signal: u32) {
         let pid = self.pid();
@@ -215,7 +215,7 @@ impl HostProcess {
         signal: &alloc::sync::Arc<trames_shared::IoSignal>,
     ) -> trames_shared::IoSubscription {
         self.cancellation
-            .get_or_init(Default::default)
+            .get_or_publish(Default::default)
             .subscribe(signal)
     }
 }

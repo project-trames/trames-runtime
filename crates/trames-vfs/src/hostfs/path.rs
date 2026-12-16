@@ -12,7 +12,7 @@ enum Base {
 }
 pub(crate) struct Position {
     base: Base,
-    pinned: std::sync::OnceLock<Arc<Pinned>>,
+    pinned: trames_shared::Published<Arc<Pinned>>,
     // A real accepted magic target, not a persistent inode/name cache user.
     original: Option<Arc<ResolvedInode>>,
 }
@@ -29,7 +29,7 @@ impl Position {
         })
     }
     pub(crate) fn magic(file: ResolvedInode) -> Arc<Self> {
-        let pinned = std::sync::OnceLock::new();
+        let pinned = trames_shared::Published::new();
         if let Some(host) = file
             .host_file
             .clone()
