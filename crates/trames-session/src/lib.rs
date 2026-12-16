@@ -4,7 +4,7 @@
 #![recursion_limit = "512"]
 #![no_std]
 extern crate alloc;
-// Hosted adapters still depend on std explicitly. No implicit std prelude.
+#[cfg(not(target_os = "none"))]
 extern crate std;
 use crate::profile::LoadedElf;
 use crate::profile::{Cpu, CpuFault};

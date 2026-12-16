@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 trames-platform = { path = "../trames-platform" }
-trames-shared = { path = "../trames-shared" }
+trames-shared = { path = "../trames-shared", default-features = false }
 trames-graphics = { path = "../trames-graphics" }
 wayland-server = "=0.31.14"
 wayland-scanner = "=0.31.11"
@@ -16,6 +16,9 @@ wayland-protocols = { version = "=0.32.13", features = ["server", "unstable", "s
 libc = "0.2"
 x11rb = { version = "=0.13.2", default-features = false, features = ["composite", "xfixes", "xtest", "xinput", "xkb"] }
 xim = { version = "=0.5.0", default-features = false, features = ["x11rb-server"] }
+
+[target.'cfg(not(target_os = "none"))'.dependencies]
+trames-shared = { path = "../trames-shared", default-features = false, features = ["hosted"] }
 
 [lints]
 workspace = true

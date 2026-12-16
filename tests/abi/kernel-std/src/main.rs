@@ -233,7 +233,12 @@ impl Scan<'_> {
                     | "to_string" => "prelude",
                     "last_os_error" => "ambient-errno",
                     "HashMap" | "HashSet" | "RandomState" | "DefaultHasher" => "hash",
-                    "libc" | "trames_platform" | "parking_lot" | "rustix" => "adapter",
+                    "libc" | "parking_lot" | "rustix" | "HostWait" => "adapter",
+                    name if name.starts_with("trames_")
+                        && graph::adapter(&name.replace('_', "-")) =>
+                    {
+                        "adapter"
+                    }
                     "format" | "vec" | "thread_local" | "eprintln" | "println" | "eprint"
                     | "print" | "dbg"
                         if matches!(tokens.get(i+1),Some(TokenTree::Punct(p)) if p.as_char()=='!') =>
@@ -323,11 +328,17 @@ fn main() {
     let mode = env::args().nth(1).unwrap_or_default();
     assert!(matches!(
         mode.as_str(),
-        "" | "--write" | "--check" | "--indirect" | "--scope" | "--graph" | "--adapters"
+        "" | "--write"
+            | "--check"
+            | "--indirect"
+            | "--deployment"
+            | "--scope"
+            | "--graph"
+            | "--adapters"
     ));
     let mut files = vec![];
     if mode == "--check" {
-        graph::check_memory();
+        graph::check_freestanding();
     }
     let crates = graph::resolve(mode == "--graph");
     if mode == "--graph" {
@@ -367,7 +378,27 @@ fn main() {
             );
             remaining += 1;
         }
-        if mode == "--indirect" {
+        if mode == "--deployment" {
+            let mut rows = result
+                .entries
+                .into_iter()
+                .map(|(start, class, path)| (start, class, format!("std::{path}")))
+                .chain(
+                    result
+                        .indirect
+                        .into_iter()
+                        .filter(|(_, class, _)| matches!(*class, "adapter" | "ambient-errno")),
+                )
+                .collect::<Vec<_>>();
+            rows.sort_unstable();
+            for (start, class, path) in rows {
+                if result.test_ranges.iter().any(|r| r.contains(&start)) {
+                    continue;
+                }
+                let line = source[..start].bytes().filter(|&b| b == b'\n').count() + 1;
+                println!("{class}\t{}:{line}\t{path}", file.display());
+            }
+        } else if mode == "--indirect" {
             for (start, kind, name) in result.indirect {
                 let line = source[..start].bytes().filter(|&b| b == b'\n').count() + 1;
                 println!("{kind}\t{}:{line}\t{name}", file.display());
@@ -434,6 +465,19 @@ fn f(){assert_eq!(std::mem::size_of::<u32>(),4,"std::time::Instant");}"#;
             scan(input, None).rewritten(),
             input.replace("std::mem::size_of::<", "core::mem::size_of::<")
         );
+    }
+    #[test]
+    fn deployment_reports_device_edges_and_waits_without_rewriting() {
+        let input = "use trames_audio::Output; use trames_shared::HostWait; use parking_lot::Mutex; use trames_kernel::files;";
+        let mut audit = scan(input, None);
+        let names = audit
+            .indirect
+            .iter()
+            .filter(|row| row.1 == "adapter")
+            .map(|row| row.2.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["trames_audio", "HostWait", "parking_lot"]);
+        assert_eq!(audit.rewritten(), input);
     }
     #[test]
     fn adapters_and_lock_protocols_are_not_guessed() {

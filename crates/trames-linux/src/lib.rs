@@ -5,7 +5,7 @@
 #![recursion_limit = "512"]
 #![no_std]
 extern crate alloc;
-// Hosted adapters still depend on std explicitly. No implicit std prelude.
+#[cfg(not(target_os = "none"))]
 extern crate std;
 use trames_execution::Registers;
 pub use trames_execution::{Aarch64Abi, SyscallAbi, SyscallEntry, X86_64Abi};

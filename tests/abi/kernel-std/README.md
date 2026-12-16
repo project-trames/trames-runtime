@@ -10,7 +10,9 @@ target/std-audit/debug/kernel-std --graph >target/std-graph.tsv
 target/std-audit/debug/kernel-std --adapters >target/std-adapters.tsv
 target/std-audit/debug/kernel-std >target/std-explicit.tsv
 target/std-audit/debug/kernel-std --indirect >target/std-candidates.tsv
+target/std-audit/debug/kernel-std --deployment >target/std-deployment.tsv
 target/std-audit/debug/kernel-std --check
+python3 tests/abi/kernel-std/check.py
 ```
 
 The scanner resolves normal dependencies of trames-session for each selected
@@ -23,11 +25,28 @@ alongside actual build and link results. The explicit adapter list in
 automatic rewriting. Their explicit references are reported by --adapters.
 New local trames-* dependencies enter the kernel check by default.
 
-The check also resolves the production trames-elf graph on both bare targets.
-It requires the original trames-memory and trames-shared implementations and
-rejects host adapters, libc, parking_lot and activated std, hosted or std-locks
-features on this path. Verify compilation separately with cargo check for the
-same target. This check only constrains dependency selection.
+The check independently resolves ELF, engine, network, VFS and Linux on both
+bare targets. It requires the original kernel dependencies and rejects host
+adapters, libc, parking_lot and activated std, hosted or std-locks features.
+Only VFS and Linux may import the featureless trames-platform DXG ABI.
+The complete Session graph must retain the core crates and the selected ABI.
+Hosted targets must keep hosted kernel and shared features. Bare targets must
+keep those features off even when a device shares the same dependency.
+External services remain visible and can still prevent a Session build.
+
+Use --deployment to locate explicit std references and adapter candidates
+even when upstream build errors prevent type checking a crate. This excludes
+syntactically test-only scopes, but includes platform-specific code and may
+include separate test files referenced by an outer cfg. Review each lock and
+wait protocol at the object boundary before replacing it.
+
+check.py runs production cargo check for the engine, VFS with Linux, and
+Session in separate invocations on both bare targets. External features of
+Session cannot hide a VFS failure in this arrangement. It always attempts
+all selected groups, preserves complete logs under target/kernel-std, and
+returns failure if any build fails. Use --target and --group to repeat an
+affected subset, e.g. --target x86_64-unknown-none --group linux. Unlike
+the source and feature audit this is expected to fail until the port builds.
 
 Each source row contains a category, file and line, and path or identifier.
 The audit visits all Rust sources under the selected crate source directories,
@@ -60,7 +79,9 @@ target/std-audit/debug/kernel-std --write >target/std-edits.txt
 if test -s target/std-edits.txt; then
     xargs rustfmt --edition 2021 --config skip_children=true <target/std-edits.txt
 fi
+target/std-audit/debug/kernel-std --deployment >target/std-deployment.tsv
 target/std-audit/debug/kernel-std --check
+python3 tests/abi/kernel-std/check.py
 python3 scripts/check-execution-boundaries.py --freestanding --instructions
 ```
 

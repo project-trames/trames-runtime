@@ -58,7 +58,9 @@ fn dependencies(root: &str, target: &str) -> String {
         "--format",
         "{p}\t{f}",
     ]);
-    if root == "trames-session" && target.starts_with("x86_64-") {
+    if matches!(root, "trames-session" | "trames-linux" | "trames-vfs")
+        && target.starts_with("x86_64-")
+    {
         tree.args(["--features", "guest-amd64"]);
     }
     let out = tree.output().expect("invoke cargo tree");
@@ -80,20 +82,80 @@ fn host_dependency(name: &str, features: &str) -> bool {
 
 // Session still brings external services into its full graph. Audit these
 // roots separately to catch regressions before Session itself is freestanding.
-pub fn check_memory() {
+pub fn check_freestanding() {
+    let roots: &[(&str, &[&str])] = &[
+        ("trames-elf", &["trames-memory", "trames-execution"]),
+        ("trames-engine", &["trames-memory", "trames-execution"]),
+        ("trames-net", &["trames-kernel-net", "trames-memory"]),
+        (
+            "trames-vfs",
+            &["trames-kernel-files", "trames-net", "trames-memory"],
+        ),
+        (
+            "trames-linux",
+            &["trames-elf", "trames-kernel", "trames-vfs", "trames-net"],
+        ),
+    ];
     for target in TARGETS.iter().filter(|t| t.contains("-none")) {
-        let graph = dependencies("trames-elf", target);
-        let rows: BTreeSet<_> = graph.lines().map(package).collect();
-        for required in ["trames-elf", "trames-memory", "trames-shared"] {
-            assert!(
-                rows.iter().any(|row| row.0 == required),
-                "{target} lost {required}"
-            );
+        for &(root, required) in roots {
+            let graph = dependencies(root, target);
+            let rows: BTreeSet<_> = graph.lines().map(package).collect();
+            for name in [root, "trames-shared"].iter().chain(required) {
+                assert!(
+                    rows.iter().any(|row| row.0 == *name),
+                    "{target} {root} lost {name}"
+                );
+            }
+            for (name, _, features) in rows {
+                // VFS consumes the no_std DXG ABI from trames-platform.
+                // No host features or transitive dependencies are exempt.
+                let dxg = matches!(root, "trames-vfs" | "trames-linux")
+                    && name == "trames-platform"
+                    && features.is_empty();
+                assert!(
+                    dxg || !host_dependency(name, features),
+                    "{target} {root} depends on {name} [{features}]"
+                );
+            }
         }
-        for (name, _, features) in rows {
+    }
+}
+
+fn check_session(target: &str, rows: &BTreeSet<(&str, &str, &str)>) {
+    let hosted = !target.contains("-none");
+    for name in [
+        "trames-session",
+        "trames-engine",
+        "trames-kernel",
+        "trames-shared",
+        "trames-linux",
+        "trames-vfs",
+        "trames-net",
+        "trames-elf",
+        "trames-memory",
+    ] {
+        let features = rows
+            .iter()
+            .find(|row| row.0 == name)
+            .unwrap_or_else(|| panic!("{target} Session lost {name}"))
+            .2;
+        let has = |f| features.split(',').any(|feature| feature == f);
+        if !hosted {
             assert!(
                 !host_dependency(name, features),
-                "{target} ELF/memory graph depends on {name} [{features}]"
+                "{target} Session enabled {name} [{features}]"
+            );
+        } else if matches!(name, "trames-kernel" | "trames-shared") {
+            assert!(has("hosted"), "{target} Session lost Hosted {name}");
+        }
+        if matches!(
+            name,
+            "trames-session" | "trames-linux" | "trames-vfs" | "trames-kernel"
+        ) {
+            assert_eq!(
+                has("guest-amd64"),
+                target.starts_with("x86_64-"),
+                "{target} {name} ABI"
             );
         }
     }
@@ -104,7 +166,7 @@ pub fn resolve(report: bool) -> BTreeSet<String> {
     for target in TARGETS {
         let stdout = dependencies("trames-session", target);
         let rows: BTreeSet<_> = stdout.lines().map(package).collect();
-        assert!(rows.iter().any(|row| row.0 == "trames-session"));
+        check_session(target, &rows);
         for (name, version, features) in rows {
             let role = if name.starts_with("trames-") {
                 assert!(
