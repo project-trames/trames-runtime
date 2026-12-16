@@ -191,6 +191,8 @@
 
 [第 370 批](../validation/common-kernel-hosted-unix-registry-20261216.md)启动树与 VFS 共用 Unix 地址键、自动命名和弱引用索引。删除启动路径线性查找和 VFS 每次创建套接字时的全表清理。
 
+[第 371 批](../validation/common-kernel-hosted-listen-queue-20261216.md)VFS 与启动树共用监听队列，删除 Unix 和本地 TCP 的重复容量判断。接收预检失败恢复原顺序，内部竞争按原对象等待。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
