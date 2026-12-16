@@ -9,7 +9,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[3]
 TARGETS = ('aarch64-unknown-none-softfloat', 'x86_64-unknown-none')
-GROUPS = {'engine': ('engine',), 'linux': ('vfs', 'linux'), 'session': ('session',)}
+GROUPS = {'engine': ('engine',), 'media': ('audio', 'video', 'graphics'), 'linux': ('vfs', 'linux'), 'session': ('session',)}
 
 
 def check(target, group, output):
@@ -17,7 +17,7 @@ def check(target, group, output):
                '--target', target, '--message-format=short']
     for name in GROUPS[group]:
         command.extend(['-p', 'trames-' + name])
-    if target.startswith('x86_64') and group != 'engine':
+    if target.startswith('x86_64') and group in ('linux', 'session'):
         command.extend(['--features', f'trames-{group}/guest-amd64'])
     path = output / f'{target}-{group}.log'
     with path.open('w') as log:

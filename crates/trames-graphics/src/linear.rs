@@ -5,6 +5,7 @@ use super::*;
 pub struct Context;
 struct Plane {
     info: ImageInfo,
+    #[cfg(target_os = "linux")]
     mapping: trames_memory::SharedMapping,
     cpu: Arc<crate::cpu::Plane>,
 }
@@ -21,12 +22,16 @@ impl Context {
             .checked_mul(height as u64)
             .filter(|&n| n <= usize::MAX as u64)
             .ok_or_else(|| io::Error::from_raw_os_error(75))?;
+        #[cfg(target_os = "linux")]
         let mapping = trames_memory::SharedMapping::anonymous_file(
             size as usize,
             trames_memory::host_mapping_granule(),
         )?;
+        #[cfg(target_os = "linux")]
         let cpu =
             Arc::new(unsafe { crate::cpu::Plane::from_mapping(mapping.clone(), size as usize) });
+        #[cfg(target_os = "none")]
+        let cpu = Arc::new(crate::cpu::Plane::resident(size as usize)?);
         Ok(Arc::new(Plane {
             info: ImageInfo {
                 width,
@@ -35,25 +40,29 @@ impl Context {
                 pitch,
                 size,
             },
+            #[cfg(target_os = "linux")]
             mapping,
             cpu,
         }))
     }
+    #[cfg(target_os = "linux")]
     pub fn display_texture(_: &dyn Image) -> io::Result<Arc<Texture>> {
         Err(io::Error::from_raw_os_error(95))
     }
+    #[cfg(target_os = "linux")]
     /// # Safety
     /// Unsupported on Linux; the Apple value is never dereferenced.
     pub unsafe fn pixel_buffer_plane(&self, _: usize, _: u32) -> io::Result<Arc<dyn Image>> {
         Err(io::Error::from_raw_os_error(95))
     }
 }
-// SAFETY: retained sealed file storage, original canonical page cache and byte
-// guards. Importers receive an explicit FD geometry, never an opaque GPU pointer.
+// SAFETY: both storage providers retain the canonical pages and their byte
+// guards. Only a real platform mapping supplies a native FD export.
 unsafe impl Image for Plane {
     fn info(&self) -> ImageInfo {
         self.info
     }
+    #[cfg(target_os = "linux")]
     fn shared_mapping(&self) -> Option<trames_memory::SharedMapping> {
         Some(self.mapping.clone())
     }
@@ -69,7 +78,7 @@ unsafe impl Image for Plane {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     #[test]

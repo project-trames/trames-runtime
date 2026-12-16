@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use std::{
-    path::PathBuf,
-    process::Command,
-    sync::atomic::AtomicUsize,
-    time::{Duration, Instant},
-};
+use alloc::format;
+use core::{sync::atomic::AtomicUsize, time::Duration};
+use std::{path::PathBuf, process::Command};
 use trames_memory::{Memory, Permissions, PAGE_SIZE};
+use trames_shared::time::Instant;
 use trames_shared::{HostEvents, IoSignal, IoWake, ReadinessDriver};
 use trames_vfs::{Vfs, O_NONBLOCK};
 struct Endpoint(trames_vfs::NativeEvent);
@@ -14,7 +12,7 @@ impl Notification for Endpoint {
     fn notify(&self) {
         self.0.notify();
     }
-    fn register(&self, source: std::sync::Weak<dyn ReadinessDriver>) -> std::io::Result<()> {
+    fn register(&self, source: Weak<dyn ReadinessDriver>) -> io::Result<()> {
         self.0.attach_source(source);
         Ok(())
     }
@@ -27,7 +25,7 @@ impl IoWake for Waiter {
     fn wake_io(&self, _: &Arc<IoSignal>) {
         self.wakes.fetch_add(1, Ordering::Relaxed);
     }
-    fn host_events(&self) -> std::io::Result<Option<Arc<HostEvents>>> {
+    fn host_events(&self) -> io::Result<Option<Arc<HostEvents>>> {
         Ok(Some(self.hub.clone()))
     }
 }

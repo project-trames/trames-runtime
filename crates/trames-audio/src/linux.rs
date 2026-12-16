@@ -2,14 +2,18 @@
 //! ALSA PCM on the calling worker. The existing idle executor drives native
 //! poll descriptors; there is no Trames audio thread, timer or sample queue.
 use super::Notify;
+use alloc::{
+    ffi::CString,
+    sync::{Arc, Weak},
+};
+use alloc::{vec, vec::Vec};
+use core::ptr::NonNull;
 use libc::{c_char, c_int, c_long, c_uint, c_ulong, c_void, pollfd};
 use std::{
-    ffi::CString,
-    io,
     os::fd::{AsFd, BorrowedFd},
-    ptr::NonNull,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{Mutex, OnceLock},
 };
+use trames_shared::io;
 use trames_shared::{HostEvents, HostSubscription, IoSignal, IoWake, ReadinessDriver};
 
 #[repr(C)]
@@ -165,7 +169,7 @@ impl Stream {
         };
         let device = CString::new(std::env::var(key).unwrap_or_else(|_| "default".into()))
             .map_err(|_| -22i64)?;
-        let mut pcm = std::ptr::null_mut();
+        let mut pcm = core::ptr::null_mut();
         // SAFETY: initialized out pointer and a NUL-terminated device name.
         checked(unsafe { (api.open)(&mut pcm, device.as_ptr(), c_uint::from(capture), 1) })?;
         let source = Arc::new_cyclic(|weak: &Weak<Source>| {
@@ -202,7 +206,7 @@ impl Stream {
         // SAFETY: ALSA owns these opaque parameter objects; every early return
         // below frees them, and Stream::drop closes the partially configured PCM.
         unsafe {
-            let mut hw = std::ptr::null_mut();
+            let mut hw = core::ptr::null_mut();
             checked((api.hw_params_malloc)(&mut hw))?;
             let result: Result<(), i64> = (|| {
                 checked((api.hw_params_any)(p, hw))?;
@@ -258,7 +262,7 @@ impl Stream {
             })();
             (api.hw_params_free)(hw);
             result?;
-            let mut sw = std::ptr::null_mut();
+            let mut sw = core::ptr::null_mut();
             checked((api.sw_params_malloc)(&mut sw))?;
             let result: Result<(), i64> = (|| {
                 checked((api.sw_params_current)(p, sw))?;
@@ -270,7 +274,7 @@ impl Stream {
             })();
             (api.sw_params_free)(sw);
             result?;
-            let mut stats = std::ptr::null_mut();
+            let mut stats = core::ptr::null_mut();
             checked((api.status_malloc)(&mut stats))?;
             self.stats = Some(NonNull::new(stats).ok_or(-5i64)?);
         }

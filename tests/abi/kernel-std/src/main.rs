@@ -468,7 +468,7 @@ fn f(){assert_eq!(std::mem::size_of::<u32>(),4,"std::time::Instant");}"#;
     }
     #[test]
     fn deployment_reports_device_edges_and_waits_without_rewriting() {
-        let input = "use trames_audio::Output; use trames_shared::HostWait; use parking_lot::Mutex; use trames_kernel::files;";
+        let input = "use trames_audio::Context; use trames_vulkan::Context as Gpu; use trames_shared::HostWait; use parking_lot::Mutex; use trames_kernel::files;";
         let mut audit = scan(input, None);
         let names = audit
             .indirect
@@ -476,7 +476,7 @@ fn f(){assert_eq!(std::mem::size_of::<u32>(),4,"std::time::Instant");}"#;
             .filter(|row| row.1 == "adapter")
             .map(|row| row.2.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(names, ["trames_audio", "HostWait", "parking_lot"]);
+        assert_eq!(names, ["trames_vulkan", "HostWait", "parking_lot"]);
         assert_eq!(audit.rewritten(), input);
     }
     #[test]

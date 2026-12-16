@@ -1,14 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Asynchronous native video resources. Guest waits use ordinary event descriptors.
-use std::{
+#![no_std]
+extern crate alloc;
+#[cfg(not(target_os = "none"))]
+extern crate std;
+use alloc::{
     collections::BTreeMap,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Weak},
+    vec::Vec,
 };
+use core::sync::atomic::{AtomicU64, Ordering};
 use trames_memory::{CpuMemory, MemoryError};
+#[cfg(not(target_os = "none"))]
+use trames_shared::sync::Mutex;
+use trames_shared::{
+    io,
+    state::{Catalog, Slot},
+};
+#[cfg(not(target_os = "none"))]
 mod native;
+#[cfg(target_os = "none")]
+mod resident;
+#[cfg(target_os = "none")]
+use resident as native;
+#[cfg(target_os = "none")]
+pub use resident::{Completion, Decoder, Device, Submission};
 pub const PROFILE: u64 = 0x0001_0007;
 pub const AUXV_KEY: u64 = 0x5452_0009;
 pub const CREATE_SURFACE: u64 = 3;
@@ -21,10 +37,21 @@ const PENDING: i64 = -11;
 const IO_ERROR: i64 = -5;
 pub struct Frame {
     native: native::Frame,
+    #[cfg(not(target_os = "none"))]
     graphics: trames_graphics::Context,
+    #[cfg(not(target_os = "none"))]
     planes: std::sync::OnceLock<Result<[Arc<dyn trames_graphics::Image>; 2], i64>>,
 }
 impl Frame {
+    #[cfg(target_os = "none")]
+    pub fn plane(&self, plane: u32) -> Result<Arc<dyn trames_graphics::Image>, i64> {
+        self.native
+            .planes
+            .get(plane as usize)
+            .cloned()
+            .ok_or(INVALID)
+    }
+    #[cfg(not(target_os = "none"))]
     pub fn plane(&self, plane: u32) -> Result<Arc<dyn trames_graphics::Image>, i64> {
         let planes = self.planes.get_or_init(|| {
             let buffer = self.native.pixel_buffer();
@@ -56,7 +83,9 @@ impl Frame {
 #[cfg(all(test, target_vendor = "apple"))]
 mod tests {
     use super::*;
-    use std::{sync::mpsc, time::Duration};
+    use alloc::vec;
+    use core::time::Duration;
+    use std::sync::mpsc;
     // Generated from a single 32x32 gray frame with the stock libx264 encoder.
     const SPS: &[u8] = &[
         103, 66, 192, 10, 217, 9, 108, 4, 64, 0, 0, 3, 0, 64, 0, 0, 15, 3, 196, 137, 146,
@@ -171,12 +200,48 @@ mod tests {
     }
 }
 struct Job {
+    #[cfg(target_os = "none")]
+    result: trames_shared::Published<Result<Arc<Frame>, i64>>,
+    #[cfg(target_os = "none")]
+    notified: core::sync::atomic::AtomicBool,
+    #[cfg(not(target_os = "none"))]
     result: Mutex<Option<Result<Arc<Frame>, i64>>>,
     notify: Notify,
+    #[cfg(not(target_os = "none"))]
     #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
     graphics: trames_graphics::Context,
 }
 impl Job {
+    fn completed(&self) -> Option<Result<Arc<Frame>, i64>> {
+        #[cfg(target_os = "none")]
+        {
+            self.result.get().cloned()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            self.result.lock().unwrap().clone()
+        }
+    }
+    fn reusable(&self) -> bool {
+        #[cfg(target_os = "none")]
+        {
+            self.notified.load(Ordering::Acquire)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            self.result.lock().unwrap().is_some()
+        }
+    }
+    #[cfg(target_os = "none")]
+    fn finish(&self, result: Result<Arc<Frame>, i64>) {
+        // A waiter can consume the event as soon as notify starts. Publish
+        // first, but prevent replacement until the original event is posted.
+        if self.result.set(result).is_ok() {
+            (self.notify)();
+            self.notified.store(true, Ordering::Release);
+        }
+    }
+    #[cfg(not(target_os = "none"))]
     fn finish(&self, result: Result<Arc<Frame>, i64>) {
         let mut completed = self.result.lock().unwrap();
         *completed = Some(result);
@@ -190,28 +255,50 @@ struct Surface {
     width: u32,
     height: u32,
     notify: Notify,
-    job: Mutex<Option<Arc<Job>>>,
+    job: Slot<Option<Arc<Job>>>,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Objects {
+    #[cfg(target_os = "none")]
+    decoders: BTreeMap<u64, Arc<dyn Decoder>>,
+    #[cfg(not(target_os = "none"))]
     decoders: BTreeMap<u64, Arc<Mutex<native::Decoder>>>,
     surfaces: BTreeMap<u64, Arc<Surface>>,
 }
 #[derive(Default)]
 struct Inner {
     graphics: trames_graphics::Context,
+    #[cfg(target_os = "none")]
+    device: Option<Arc<dyn Device>>,
     ids: AtomicU64,
-    objects: Mutex<Objects>,
+    objects: Catalog<Objects>,
 }
 #[derive(Clone, Default)]
 pub struct Context(Arc<Inner>);
-pub struct WeakContext(std::sync::Weak<Inner>);
+pub struct WeakContext(Weak<Inner>);
 impl WeakContext {
     pub fn upgrade(&self) -> Option<Context> {
         self.0.upgrade().map(Context)
     }
 }
 impl Context {
+    #[cfg(target_os = "none")]
+    pub fn with_device(device: Arc<dyn Device>) -> Self {
+        Self(Arc::new(Inner {
+            device: Some(device),
+            ..Default::default()
+        }))
+    }
+    fn capabilities(&self) -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            self.0.device.as_ref().map_or(0, |d| d.capabilities() & 7)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            native::capabilities()
+        }
+    }
     pub fn downgrade(&self) -> WeakContext {
         WeakContext(Arc::downgrade(&self.0))
     }
@@ -220,7 +307,7 @@ impl Context {
         format: trames_graphics::Format,
         width: u32,
         height: u32,
-    ) -> std::io::Result<Arc<dyn trames_graphics::Image>> {
+    ) -> io::Result<Arc<dyn trames_graphics::Image>> {
         self.0.graphics.allocate(format, width, height)
     }
     fn id(&self) -> u64 {
@@ -230,14 +317,10 @@ impl Context {
         let surface = self
             .0
             .objects
-            .lock()
-            .unwrap()
-            .surfaces
-            .get(&surface)
-            .cloned()
+            .inspect(|objects| objects.surfaces.get(&surface).cloned())
             .ok_or(MISSING)?;
-        let job = surface.job.lock().unwrap().clone().ok_or(INVALID)?;
-        let result = job.result.lock().unwrap().clone().ok_or(PENDING)?;
+        let job = surface.job.with(|j| j.clone()).ok_or(INVALID)?;
+        let result = job.completed().ok_or(PENDING)?;
         if let Ok(frame) = &result {
             let (width, height) = frame.dimensions();
             if width > surface.width || height > surface.height {
@@ -260,11 +343,11 @@ impl Context {
             return Ok(INVALID as u64);
         }
         let record = memory.read_array::<128>(at)?;
-        let a: [u64; 16] = std::array::from_fn(|i| {
+        let a: [u64; 16] = core::array::from_fn(|i| {
             u64::from_le_bytes(record[i * 8..i * 8 + 8].try_into().unwrap())
         });
         let value = match op {
-            0 => native::capabilities() as i64,
+            0 => self.capabilities() as i64,
             1 => {
                 if a[0] == 0 || a[1] == 0 || a[0] > u32::MAX as u64 || a[1] > u32::MAX as u64 {
                     return Ok(INVALID as u64);
@@ -272,22 +355,31 @@ impl Context {
                 if a[2] > 2 {
                     return Ok(INVALID as u64);
                 }
-                match native::Decoder::with_codec(a[0] as u32, a[1] as u32, a[2] as u32) {
+                let (width, height, codec) = (a[0] as u32, a[1] as u32, a[2] as u32);
+                #[cfg(not(target_os = "none"))]
+                let opened = native::Decoder::with_codec(width, height, codec)
+                    .map(|decoder| Arc::new(Mutex::new(decoder)));
+                #[cfg(target_os = "none")]
+                let opened = self
+                    .0
+                    .device
+                    .as_ref()
+                    .filter(|d| d.capabilities() & (1 << codec) != 0)
+                    .ok_or(-95i64)
+                    .and_then(|d| d.open(width, height, codec));
+                match opened {
                     Ok(decoder) => {
                         let id = self.id();
                         self.0
                             .objects
-                            .lock()
-                            .unwrap()
-                            .decoders
-                            .insert(id, Arc::new(Mutex::new(decoder)));
+                            .edit(|o| o.decoders.insert(id, decoder.clone()));
                         id as i64
                     }
                     Err(e) => e,
                 }
             }
             2 => {
-                let decoder = self.0.objects.lock().unwrap().decoders.remove(&a[0]);
+                let decoder = self.0.objects.edit(|o| o.decoders.remove(&a[0]));
                 if decoder.is_some() {
                     drop(decoder);
                     0
@@ -303,40 +395,32 @@ impl Context {
                     return Ok(INVALID as u64);
                 }
                 let id = self.id();
-                self.0.objects.lock().unwrap().surfaces.insert(
-                    id,
-                    Arc::new(Surface {
-                        width: a[1] as u32,
-                        height: a[2] as u32,
-                        notify,
-                        job: Mutex::new(None),
-                    }),
-                );
+                let surface = Arc::new(Surface {
+                    width: a[1] as u32,
+                    height: a[2] as u32,
+                    notify,
+                    job: Slot::new(None),
+                });
+                self.0
+                    .objects
+                    .edit(|o| o.surfaces.insert(id, surface.clone()));
                 id as i64
             }
             4 => {
-                if self
-                    .0
-                    .objects
-                    .lock()
-                    .unwrap()
-                    .surfaces
-                    .remove(&a[0])
-                    .is_some()
-                {
+                let removed = self.0.objects.edit(|o| o.surfaces.remove(&a[0]));
+                if removed.is_some() {
                     0
                 } else {
                     MISSING
                 }
             }
             5 | 9 => {
-                let (decoder, surface) = {
-                    let objects = self.0.objects.lock().unwrap();
+                let (decoder, surface) = self.0.objects.inspect(|objects| {
                     (
                         objects.decoders.get(&a[0]).cloned(),
                         objects.surfaces.get(&a[1]).cloned(),
                     )
-                };
+                });
                 let (Some(decoder), Some(surface)) = (decoder, surface) else {
                     return Ok(MISSING as u64);
                 };
@@ -367,20 +451,32 @@ impl Context {
                     (read(a[2], a[3])?, Vec::new(), read(a[4], a[5])?)
                 };
                 let job = Arc::new(Job {
-                    result: Mutex::new(None),
+                    result: Default::default(),
+                    #[cfg(target_os = "none")]
+                    notified: Default::default(),
                     notify: surface.notify.clone(),
+                    #[cfg(not(target_os = "none"))]
                     graphics: self.0.graphics.clone(),
                 });
-                {
-                    let mut slot = surface.job.lock().unwrap();
-                    if slot
-                        .as_ref()
-                        .is_some_and(|old| old.result.lock().unwrap().is_none())
-                    {
-                        return Ok(PENDING as u64);
+                let Ok(previous) = surface.job.with(|slot| {
+                    if slot.as_ref().is_some_and(|old| !old.reusable()) {
+                        return Err(());
                     }
-                    *slot = Some(job.clone());
-                }
+                    Ok(slot.replace(job.clone()))
+                }) else {
+                    return Ok(PENDING as u64);
+                };
+                drop(previous);
+                #[cfg(target_os = "none")]
+                decoder.submit(
+                    Submission {
+                        configuration,
+                        pps,
+                        data,
+                    },
+                    Completion(Some(job)),
+                );
+                #[cfg(not(target_os = "none"))]
                 if op == 5 {
                     decoder
                         .lock()
@@ -395,17 +491,20 @@ impl Context {
                 0
             }
             6 => {
-                let surface = self.0.objects.lock().unwrap().surfaces.get(&a[0]).cloned();
+                let surface = self
+                    .0
+                    .objects
+                    .inspect(|objects| objects.surfaces.get(&a[0]).cloned());
                 match surface {
                     None => MISSING,
                     Some(surface) => {
-                        let job = surface.job.lock().unwrap().clone();
+                        let job = surface.job.with(|j| j.clone());
                         match job {
                             None => 0,
-                            Some(job) => match &*job.result.lock().unwrap() {
+                            Some(job) => match job.completed() {
                                 None => PENDING,
                                 Some(Ok(_)) => 0,
-                                Some(Err(e)) => *e,
+                                Some(Err(e)) => e,
                             },
                         }
                     }

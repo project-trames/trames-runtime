@@ -3,7 +3,8 @@ use super::Notify;
 #[cfg(target_vendor = "apple")]
 mod apple {
     use super::*;
-    use std::ffi::c_void;
+    use alloc::boxed::Box;
+    use core::ffi::c_void;
     unsafe extern "C" {
         fn trames_audio_new(
             args: *const u64,
@@ -74,7 +75,7 @@ mod apple {
         fn drop(&mut self) {
             // This diagnostic runs only at stream teardown, never per sample.
             if std::env::var_os("TRAMES_AUDIO_STATS").is_some() {
-                eprintln!(
+                trames_shared::eprintln!(
                     "trames audio: capture={} status={:?}",
                     self.capture,
                     self.status()

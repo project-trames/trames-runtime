@@ -1,14 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Native PCM streams. Guest eventfd/poll waits release the calling CPU slot.
-use std::{
+#![no_std]
+extern crate alloc;
+#[cfg(not(target_os = "none"))]
+extern crate std;
+use alloc::{
     collections::BTreeMap,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Weak},
+    vec::Vec,
 };
+use core::sync::atomic::{AtomicU64, Ordering};
 use trames_memory::{Access, CpuMemory, MemoryError};
+use trames_shared::{io, state::Catalog, sync::Mutex};
+#[cfg(not(target_os = "none"))]
 mod native;
+#[cfg(target_os = "none")]
+mod resident;
+use alloc::vec;
+#[cfg(target_os = "none")]
+use resident as native;
+#[cfg(target_os = "none")]
+pub use resident::{Device, Parameters, Pcm, Samples};
 pub const PROFILE: u64 = 0x0001_0008;
 pub const AUXV_KEY: u64 = 0x5452_000a;
 pub const CAPS_KEY: u64 = 0x5452_000b;
@@ -17,11 +29,8 @@ pub const OPEN: u64 = 1;
 pub trait Notification: Send + Sync {
     fn notify(&self);
     /// FD-driven producers attach only when the consumer actually waits.
-    fn register(
-        &self,
-        _source: std::sync::Weak<dyn trames_shared::ReadinessDriver>,
-    ) -> std::io::Result<()> {
-        Err(std::io::Error::from_raw_os_error(95))
+    fn register(&self, _source: Weak<dyn trames_shared::ReadinessDriver>) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(95))
     }
 }
 impl<F: Fn() + Send + Sync> Notification for F {
@@ -36,14 +45,16 @@ struct Stream {
     frame_bytes: usize,
 }
 struct Inner {
+    #[cfg(target_os = "none")]
+    device: Option<Arc<dyn Device>>,
     capabilities: u64,
     ids: AtomicU64,
-    streams: Mutex<BTreeMap<u64, Arc<Mutex<Stream>>>>,
+    streams: Catalog<BTreeMap<u64, Arc<Mutex<Stream>>>>,
 }
 
 #[derive(Clone)]
 pub struct Context(Arc<Inner>);
-pub struct WeakContext(std::sync::Weak<Inner>);
+pub struct WeakContext(Weak<Inner>);
 impl WeakContext {
     pub fn upgrade(&self) -> Option<Context> {
         self.0.upgrade().map(Context)
@@ -59,10 +70,28 @@ impl Context {
         WeakContext(Arc::downgrade(&self.0))
     }
     pub fn new(capabilities: u64) -> Self {
+        let capabilities = if cfg!(target_os = "none") {
+            0
+        } else {
+            capabilities
+        };
         Self(Arc::new(Inner {
+            #[cfg(target_os = "none")]
+            device: None,
             capabilities,
             ids: AtomicU64::new(0),
-            streams: Mutex::default(),
+            streams: Catalog::default(),
+        }))
+    }
+    /// Bind the device to this address space, intersecting the granted
+    /// directions with those actually available from this provider.
+    #[cfg(target_os = "none")]
+    pub fn with_device(granted: u64, device: Arc<dyn Device>) -> Self {
+        Self(Arc::new(Inner {
+            capabilities: granted & device.capabilities() & 3,
+            device: Some(device),
+            ids: AtomicU64::new(0),
+            streams: Catalog::default(),
         }))
     }
     /// The caller supplies the accepted original notification resource. Open,
@@ -79,7 +108,7 @@ impl Context {
             return Ok((-22i64) as u64);
         }
         let record = memory.read_array::<128>(at)?;
-        let a: [u64; 16] = std::array::from_fn(|i| {
+        let a: [u64; 16] = core::array::from_fn(|i| {
             u64::from_le_bytes(record[i * 8..i * 8 + 8].try_into().unwrap())
         });
         if op == 0 {
@@ -104,8 +133,17 @@ impl Context {
             let Some(notify) = notify else {
                 return Ok((-22i64) as u64);
             };
+            #[cfg(not(target_os = "none"))]
+            let opened = native::Stream::new(&a, notify);
+            #[cfg(target_os = "none")]
+            let opened = self
+                .0
+                .device
+                .as_ref()
+                .ok_or(-19i64)
+                .and_then(|device| native::Stream::open(&**device, &a, notify));
             #[allow(unused_mut)]
-            let mut native = match native::Stream::new(&a, notify) {
+            let mut native = match opened {
                 Ok(s) => s,
                 Err(e) => return Ok(e as u64),
             };
@@ -123,17 +161,29 @@ impl Context {
             if let Err(error) = stream.lock().unwrap().native.register() {
                 return Ok(error as u64);
             }
-            self.0.streams.lock().unwrap().insert(id, stream);
+            self.0
+                .streams
+                .edit(|streams| streams.insert(id, stream.clone()));
             return Ok(id);
         }
         if op == 2 {
-            let stream = self.0.streams.lock().unwrap().remove(&a[0]);
+            let stream = self.0.streams.edit(|streams| streams.remove(&a[0]));
             return Ok(if stream.is_some() { 0 } else { (-2i64) as u64 });
         }
-        let stream = self.0.streams.lock().unwrap().get(&a[0]).cloned();
+        let stream = self
+            .0
+            .streams
+            .inspect(|streams| streams.get(&a[0]).cloned());
         let Some(stream) = stream else {
             return Ok((-2i64) as u64);
         };
+        // A competing transfer parks before consuming any frames. Retain
+        // the original object for the wait, not a guard or a user buffer.
+        #[cfg(target_os = "none")]
+        let mut stream = stream
+            .try_lock()
+            .map_err(|_| trames_memory::PageWait::resource(stream.clone()).fault(at))?;
+        #[cfg(not(target_os = "none"))]
         let mut stream = stream.lock().unwrap();
         let value = match op {
             3..=5 => stream.native.control(op), // start, stop, prepare
@@ -142,27 +192,26 @@ impl Context {
                 let frames = a[2].min((stream.scratch.len() / stream.frame_bytes) as u64) as usize;
                 let bytes = frames * stream.frame_bytes;
                 let Stream {
-                    native, scratch, ..
+                    native,
+                    scratch,
+                    frame_bytes,
                 } = &mut *stream;
-                if native.capture() {
+                let capture = native.capture();
+                if capture {
                     memory.check(a[1], bytes, Access::Write)?;
-                    let done = native.transfer(&mut scratch[..bytes]);
-                    if done > 0 {
-                        memory.write(a[1], &scratch[..done as usize])?;
-                    }
-                    if done < 0 {
-                        done
-                    } else {
-                        done / stream.frame_bytes as i64
-                    }
                 } else {
                     memory.read(a[1], &mut scratch[..bytes])?;
-                    let done = native.transfer(&mut scratch[..bytes]);
-                    if done < 0 {
-                        done
-                    } else {
-                        done / stream.frame_bytes as i64
+                }
+                let done = native.transfer(&mut scratch[..bytes]);
+                if done < 0 {
+                    done
+                } else if done as usize > bytes || !(done as usize).is_multiple_of(*frame_bytes) {
+                    -5
+                } else {
+                    if capture && done != 0 {
+                        memory.write(a[1], &scratch[..done as usize])?;
                     }
+                    done / *frame_bytes as i64
                 }
             }
             7 => {

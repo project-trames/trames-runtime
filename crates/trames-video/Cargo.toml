@@ -6,8 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-trames-memory = { path = "../trames-memory" }
+trames-memory = { path = "../trames-memory", default-features = false }
 trames-graphics = { path = "../trames-graphics" }
+trames-shared = { path = "../trames-shared", default-features = false }
+
+[target.'cfg(not(target_os = "none"))'.dependencies]
+trames-shared = { path = "../trames-shared", default-features = false, features = ["hosted"] }
 
 [build-dependencies]
 cc = "1"

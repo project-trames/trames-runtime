@@ -15,6 +15,8 @@ use trames_shared::prelude::*;
 mod barrier;
 mod clock;
 mod clock_sleep;
+#[cfg(target_os = "none")]
+pub use devices::Media;
 mod devices;
 mod executable_input;
 mod execution_control;
@@ -224,6 +226,9 @@ impl From<MemoryError> for RuntimeError {
 
 pub use trames_vulkan::Display as VulkanDisplay;
 pub struct Runtime<C: Cpu> {
+    /// Configure before the first run. Existing spaces retain their endpoints.
+    #[cfg(target_os = "none")]
+    pub media: Media,
     continuation: Option<process::Continuation>,
     pub memory_limits: MemoryLimits,
     pub vulkan_display: VulkanDisplay,
@@ -733,6 +738,8 @@ impl<C: Cpu> Runtime<C> {
         cpu.set_video_calls(options.video_accelerator);
         cpu.set_audio_calls(options.audio_output || options.audio_input);
         Ok(Self {
+            #[cfg(target_os = "none")]
+            media: Default::default(),
             continuation: None,
             memory_limits: options.memory_limits,
             vulkan_display: VulkanDisplay::default(),

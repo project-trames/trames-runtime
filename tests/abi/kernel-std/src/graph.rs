@@ -22,8 +22,6 @@ pub fn adapter(name: &str) -> bool {
         "trames-platform"
             | "trames-native"
             | "trames-accel"
-            | "trames-audio"
-            | "trames-video"
             | "trames-wayland"
             | "trames-vulkan"
             | "trames-x86_64"
@@ -84,6 +82,9 @@ fn host_dependency(name: &str, features: &str) -> bool {
 // roots separately to catch regressions before Session itself is freestanding.
 pub fn check_freestanding() {
     let roots: &[(&str, &[&str])] = &[
+        ("trames-audio", &["trames-memory"]),
+        ("trames-video", &["trames-memory", "trames-graphics"]),
+        ("trames-graphics", &["trames-memory"]),
         ("trames-elf", &["trames-memory", "trames-execution"]),
         ("trames-engine", &["trames-memory", "trames-execution"]),
         ("trames-net", &["trames-kernel-net", "trames-memory"]),

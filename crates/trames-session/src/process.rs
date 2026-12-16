@@ -704,7 +704,7 @@ impl<C: Cpu> Process<C> {
             space: if shared_vm {
                 self.space.share(shared_actions)
             } else {
-                Default::default()
+                self.space.fresh()
             },
             #[cfg(all(test, trames_interpreter_conformance))]
             rekey: None,
@@ -732,6 +732,11 @@ impl<C: Cpu> Process<C> {
                             .then(|| u64::from_le_bytes(pair[8..].try_into().unwrap()))
                     })
                     .unwrap_or(0);
+                #[cfg(target_os = "none")]
+                {
+                    self.space.media.audio_context(caps)
+                }
+                #[cfg(not(target_os = "none"))]
                 trames_audio::Context::new(caps)
             })
             .expect("live native address space")
@@ -5249,6 +5254,9 @@ pub(super) fn run<C: Cpu>(
         started: Instant::now(),
         cpu_time: Duration::ZERO,
         vm_id: 1,
+        #[cfg(target_os = "none")]
+        space: crate::space::Native::with_media(runtime.media.clone()),
+        #[cfg(not(target_os = "none"))]
         space: Default::default(),
         #[cfg(all(test, trames_interpreter_conformance))]
         rekey: None,

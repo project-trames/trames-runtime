@@ -1,23 +1,35 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Canonical guest pages alias the retained native plane, including across mms.
+use alloc::sync::Arc;
+#[cfg(not(target_os = "none"))]
+use alloc::sync::Weak;
 use alloc::vec::Vec;
-use alloc::{sync::Arc, sync::Weak};
 use core::{sync::atomic::AtomicU64, sync::atomic::Ordering};
+#[cfg(not(target_os = "none"))]
 use std::sync::Mutex;
 use trames_memory::{MemoryError, PageBacking, SharedPage, PAGE_SIZE};
 use trames_shared::io;
 pub(super) struct Plane {
+    #[cfg(not(target_os = "none"))]
     address: usize,
+    #[cfg(not(target_os = "none"))]
     length: usize,
+    #[cfg(not(target_os = "none"))]
     offset: usize,
+    #[cfg(target_os = "none")]
+    file: trames_shared::SharedFile,
     size: usize,
+    #[cfg(not(target_os = "none"))]
     owner: Arc<dyn Send + Sync>,
+    #[cfg(not(target_os = "none"))]
     mapping: Option<trames_memory::SharedMapping>,
     identity: u64,
     epoch: Arc<AtomicU64>,
+    #[cfg(not(target_os = "none"))]
     pages: Mutex<Vec<Weak<SharedPage>>>,
 }
 impl Plane {
+    #[cfg(not(target_os = "none"))]
     /// # Safety
     /// The retained owner keeps the page-aligned native allocation live and
     /// stationary. Its initialized bytes include every exposed guest page.
@@ -61,6 +73,21 @@ impl Plane {
         plane.mapping = Some(mapping);
         plane
     }
+    #[cfg(target_os = "none")]
+    pub(super) fn resident(size: usize) -> io::Result<Self> {
+        let length = size
+            .checked_next_multiple_of(PAGE_SIZE as usize)
+            .filter(|len| *len <= isize::MAX as usize)
+            .ok_or_else(|| io::Error::from_raw_os_error(75))?;
+        let file = trames_memory::anonymous_file(Default::default())?;
+        file.set_len(length)?;
+        Ok(Self {
+            file,
+            size,
+            identity: trames_memory::new_backing_identity(),
+            epoch: Arc::default(),
+        })
+    }
     pub(super) fn pages(
         self: &Arc<Self>,
         offset: u64,
@@ -75,31 +102,46 @@ impl Plane {
         {
             return Err(io::Error::from_raw_os_error(22));
         }
-        let mut cache = self.pages.lock().unwrap();
         let mut result = Vec::new();
+        result
+            .try_reserve_exact((length / PAGE_SIZE) as usize)
+            .map_err(|_| io::Error::from_raw_os_error(12))?;
+        #[cfg(not(target_os = "none"))]
+        let mut cache = self.pages.lock().unwrap();
         for offset in (offset..end).step_by(PAGE_SIZE as usize) {
-            let slot = &mut cache[(offset / PAGE_SIZE) as usize];
-            let page = slot.upgrade().unwrap_or_else(|| {
-                // SAFETY: the native allocation and plane geometry were checked
-                // at adoption; all aliases use this one canonical page cache.
-                let page = if let Some(mapping) = &self.mapping {
-                    mapping
-                        .with_offset(self.offset + offset as usize)
-                        .unwrap()
-                        .shared_page()
-                } else {
-                    Arc::new(unsafe {
-                        SharedPage::from_shared_mapping(
-                            self.address as *mut u8,
-                            self.length,
-                            self.offset + offset as usize,
-                            self.owner.clone(),
-                        )
-                    })
-                };
-                *slot = Arc::downgrade(&page);
+            #[cfg(target_os = "none")]
+            let page = {
+                let mapping = self.file.map(offset as usize, PAGE_SIZE as usize)?;
+                // SAFETY: a private, fixed-length memory inode owns the whole
+                // aligned page. Every alias resolves the same resident page.
+                unsafe { SharedPage::from_file_mapping(mapping) }
+            };
+            #[cfg(not(target_os = "none"))]
+            let page = {
+                let slot = &mut cache[(offset / PAGE_SIZE) as usize];
+                let page = slot.upgrade().unwrap_or_else(|| {
+                    // SAFETY: the native allocation and plane geometry were checked
+                    // at adoption; all aliases use this one canonical page cache.
+                    let page = if let Some(mapping) = &self.mapping {
+                        mapping
+                            .with_offset(self.offset + offset as usize)
+                            .unwrap()
+                            .shared_page()
+                    } else {
+                        Arc::new(unsafe {
+                            SharedPage::from_shared_mapping(
+                                self.address as *mut u8,
+                                self.length,
+                                self.offset + offset as usize,
+                                self.owner.clone(),
+                            )
+                        })
+                    };
+                    *slot = Arc::downgrade(&page);
+                    page
+                });
                 page
-            });
+            };
             result.push(Arc::new(Page {
                 plane: self.clone(),
                 page,
@@ -194,9 +236,13 @@ impl PageBacking for Page {
         false
     }
     fn next_page(&self, pages: u64) -> Result<Arc<dyn PageBacking>, MemoryError> {
+        let offset = pages
+            .checked_mul(PAGE_SIZE)
+            .and_then(|n| self.offset.checked_add(n))
+            .ok_or(MemoryError::BackingIo(22))?;
         self.plane
-            .pages(self.offset + pages * PAGE_SIZE, PAGE_SIZE)
-            .map_err(|_| MemoryError::BackingIo(22))?
+            .pages(offset, PAGE_SIZE)
+            .map_err(|e| MemoryError::BackingIo(e.raw_os_error().unwrap_or(5) as u32))?
             .pop()
             .ok_or(MemoryError::BackingIo(22))
     }

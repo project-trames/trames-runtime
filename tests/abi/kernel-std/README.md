@@ -25,8 +25,8 @@ alongside actual build and link results. The explicit adapter list in
 automatic rewriting. Their explicit references are reported by --adapters.
 New local trames-* dependencies enter the kernel check by default.
 
-The check independently resolves ELF, engine, network, VFS and Linux on both
-bare targets. It requires the original kernel dependencies and rejects host
+The check independently resolves ELF, engine, network, VFS, Linux, graphics,
+audio and video on both bare targets. It requires the original kernel dependencies and rejects host
 adapters, libc, parking_lot and activated std, hosted or std-locks features.
 Only VFS and Linux may import the featureless trames-platform DXG ABI.
 Both Linux and Session must retain the kernel's `tasks` feature. This
@@ -42,8 +42,8 @@ syntactically test-only scopes, but includes platform-specific code and may
 include separate test files referenced by an outer cfg. Review each lock and
 wait protocol at the object boundary before replacing it.
 
-check.py runs production cargo check for the engine, VFS with Linux, and
-Session in separate invocations on both bare targets. External features of
+check.py runs production cargo check for the engine, VFS with Linux,
+media (audio, video and graphics), and Session in separate invocations on both bare targets. External features of
 Session cannot hide a VFS failure in this arrangement. It always attempts
 all selected groups, preserves complete logs under target/kernel-std, and
 returns failure if any build fails. Use --target and --group to repeat an
@@ -119,6 +119,13 @@ python3 tests/abi/kernel-link/check.py --instructions
 The unit tests still use a host test runner. Check the final link inputs
 separately, then execute each probe on its matching ISA.
 
+The full link transaction includes the original Session device and image
+handlers. Its test providers submit PCM buffers and NV12 planes through the
+production request ABI. It checks cancellation, late event delivery, sparse
+page identity, alias lifetime and FD reuse. Neither hardware transport nor
+the full Session executor is exercised by this transaction. The privileged
+bootstrap continues to select its own minimal kernel inputs.
+
 ## Separate library inputs from tests
 
 Run the following in Bash from the Runtime root, using a single target and
@@ -126,7 +133,7 @@ feature selection per Cargo output file. Keep the build directory available.
 
 ```sh
 cargo check --locked --lib --tests --message-format=json-render-diagnostics \
-    -ptrames-{execution,shared,kernel,kernel-files,kernel-net,memory,elf,net,vfs,linux,session,engine,graphics,bridge} \
+    -ptrames-{execution,shared,kernel,kernel-files,kernel-net,memory,elf,net,vfs,linux,session,engine,graphics,audio,video,bridge} \
     >target/kernel-inputs.jsonl
 target/std-audit/debug/kernel-std --scope >target/kernel-scope.tsv
 python3 tests/abi/kernel-std/scope.py target/kernel-inputs.jsonl \

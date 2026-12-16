@@ -260,4 +260,4 @@ mod tests {
 }
 
 #[cfg(target_os = "linux")]
-pub use crate::linux::Context;
+pub use crate::linear::Context;

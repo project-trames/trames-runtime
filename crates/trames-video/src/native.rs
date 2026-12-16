@@ -2,11 +2,14 @@
 use super::Job;
 #[cfg(target_vendor = "apple")]
 use super::{INVALID, IO_ERROR};
-use std::sync::Arc;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+#[cfg(target_vendor = "apple")]
+use alloc::{boxed::Box, vec};
 #[cfg(target_vendor = "apple")]
 mod apple {
     use super::*;
-    use std::ffi::c_void;
+    use core::ffi::c_void;
     unsafe extern "C" {
         fn trames_video_caps() -> u64;
         fn trames_video_decoder_new(width: u32, height: u32, codec: u32) -> *mut c_void;

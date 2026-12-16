@@ -206,7 +206,7 @@ impl<C: Cpu> Kernel<C> {
         runtime.cpu.inherit_exec(&p.cpu);
         p.cpu = runtime.cpu;
         p.space.retire();
-        p.space = Default::default();
+        p.space = p.space.fresh();
         p.signals
             .io
             .lifecycle()

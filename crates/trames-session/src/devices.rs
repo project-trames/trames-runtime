@@ -3,6 +3,30 @@
 use trames_memory::{CpuMemory, MemoryError};
 use trames_vfs::NativeEvents;
 
+/// Per-deployment device endpoints. Fork and exec retain access to the
+/// providers, while the handles themselves belong to the original mm.
+#[cfg(target_os = "none")]
+#[derive(Clone, Default)]
+pub struct Media {
+    pub audio: Option<alloc::sync::Arc<dyn trames_audio::Device>>,
+    pub video: Option<alloc::sync::Arc<dyn trames_video::Device>>,
+}
+#[cfg(target_os = "none")]
+impl Media {
+    pub(super) fn audio_context(&self, granted: u64) -> trames_audio::Context {
+        self.audio
+            .as_ref()
+            .map(|d| trames_audio::Context::with_device(granted, d.clone()))
+            .unwrap_or_default()
+    }
+    pub(super) fn video_context(&self) -> trames_video::Context {
+        self.video
+            .as_ref()
+            .map(|d| trames_video::Context::with_device(d.clone()))
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Audio {
     pub context: trames_audio::Context,
@@ -65,16 +89,10 @@ pub(super) fn audio_for_guest(
     address: u64,
     size: u64,
 ) -> Result<u64, MemoryError> {
-    #[cfg(not(feature = "guest-amd64"))]
-    {
+    use trames_memory::UserAbi;
+    trames_kernel::GuestAbi::with_user(memory, |memory| {
         audio(context, events, memory, op, address, size)
-    }
-    #[cfg(feature = "guest-amd64")]
-    {
-        crate::profile::user(memory, |memory| {
-            audio(context, events, memory, op, address, size)
-        })
-    }
+    })
 }
 pub(super) fn video(
     context: &trames_video::Context,

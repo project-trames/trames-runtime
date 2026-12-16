@@ -18,7 +18,8 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
     # lockfile, and building this as an example would add hosted dev dependencies.
     extra = ['-Zbuild-std=core,alloc', '-Zbuild-std-features=compiler-builtins-mem',
              '-Zjson-target-spec'] if rebuild_core else []
-    products = ['-p', 'trames-elf', '-p', 'trames-net', '-p', 'trames-linux'] if full else []
+    products = ['-p', 'trames-elf', '-p', 'trames-net', '-p', 'trames-linux',
+                '-p', 'trames-audio', '-p', 'trames-video'] if full else []
     stream = subprocess.check_output([
         'cargo', 'build', '--locked', '--release', '--lib', '-p', 'trames-kernel', *products,
         '--no-default-features', '--target', target, *features, *extra,
@@ -39,7 +40,8 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
         # Build-script executables are host tools on either target.
         if message['target']['kind'] == ['custom-build']:
             continue
-        if name in ('trames_kernel', 'trames_shared', 'trames_memory', 'trames_elf', 'trames_net', 'trames_linux', 'trames_vfs', 'smoltcp') and set(message['features']) & {
+        if name in ('trames_kernel', 'trames_shared', 'trames_memory', 'trames_elf', 'trames_net', 'trames_linux', 'trames_vfs', 'smoltcp',
+                    'trames_graphics', 'trames_audio', 'trames_video') and set(message['features']) & {
             'default', 'hosted', 'std-locks', 'std',
         }:
             raise RuntimeError(f"host feature in {name} for {target}: {message['features']}")
@@ -58,7 +60,8 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
                 raise RuntimeError(f'host build dependency in {target}: {paths}')
             continue
         libs.add(name)
-        if name in ('trames_kernel', 'trames_memory', 'trames_elf', 'trames_net', 'trames_linux', 'trames_vfs', 'smoltcp'):
+        if name in ('trames_kernel', 'trames_memory', 'trames_elf', 'trames_net', 'trames_linux', 'trames_vfs', 'smoltcp',
+                    'trames_graphics', 'trames_audio', 'trames_video'):
             # Cargo republishes release/libtrames_kernel.rlib on every
             # feature switch. rustc runs after Cargo releases its build lock.
             # Use the exact sibling of this build's hashed metadata so a
@@ -77,14 +80,15 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
             args.extend(['-L', f'dependency={path.parent}'])
             if rebuild_core and name in ('core', 'alloc', 'compiler_builtins'):
                 args.extend(['--extern', f'noprelude:{name}={path}'])
-            if name in ('trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_shared', 'trames_memory', 'trames_elf', 'trames_net', 'trames_linux', 'trames_vfs', 'smoltcp'):
+            if name in ('trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_shared', 'trames_memory', 'trames_elf', 'trames_net', 'trames_linux', 'trames_vfs', 'smoltcp',
+                    'trames_graphics', 'trames_audio', 'trames_video'):
                 args.extend(['--extern', f'{name}={path}'])
     expected = {'hashbrown', 'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net', 'trames_memory', 'trames_shared'}
     if full:
         expected.update(('trames_elf', 'trames_net', 'smoltcp', 'bitflags', 'byteorder',
                          'cfg_if', 'heapless', 'hash32', 'stable_deref_trait', 'managed',
                          'trames_linux', 'trames_vfs', 'trames_platform', 'trames_bridge',
-                         'trames_graphics'))
+                         'trames_graphics', 'trames_audio', 'trames_video'))
     if full or 'guest-entropy' in features:
         # SHA-256 for VFS and the optional guest entropy provider.
         expected.update(('sha2', 'cfg_if', 'cpufeatures', 'digest', 'block_buffer',

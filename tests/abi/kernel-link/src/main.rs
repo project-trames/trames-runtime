@@ -32,11 +32,14 @@ use trames_kernel::files::terminal::devpts;
 mod cgroup;
 #[path = "../../../../crates/trames-vfs/src/cgroup/io.rs"]
 mod cgroup_io;
+#[path = "../../../../crates/trames-session/src/devices.rs"]
+mod devices;
 mod fuse_inode;
 mod identity;
 mod inotify;
 mod linux;
 mod locals;
+mod media;
 mod memory;
 #[path = "../../../../crates/trames-vfs/src/mounts/groups.rs"]
 mod mount_groups;
@@ -62,6 +65,8 @@ mod resource_io;
 mod shared_account;
 mod status;
 mod stream;
+#[path = "../../../../crates/trames-session/src/video.rs"]
+mod video;
 #[path = "../../../../crates/trames-memory/src/hardware_writes/writers.rs"]
 mod writers;
 use alloc::{sync::Arc, vec::Vec};
@@ -183,6 +188,7 @@ pub extern "C" fn kernel_probe() -> u32 {
             arena::begin_network();
             network::probe();
             linux::probe();
+            media::probe();
             locals::probe();
             if arena::UNDER_GATE.load(Relaxed) {
                 182

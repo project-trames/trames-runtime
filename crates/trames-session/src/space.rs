@@ -29,12 +29,33 @@ struct Cache {
 }
 #[derive(Clone, Default)]
 pub(super) struct Native {
+    #[cfg(target_os = "none")]
+    pub media: crate::devices::Media,
     owner: Owner<Devices>,
     cache: Arc<Cache>,
 }
 impl Native {
+    pub fn fresh(&self) -> Self {
+        #[cfg(target_os = "none")]
+        {
+            Self::with_media(self.media.clone())
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            Self::default()
+        }
+    }
+    #[cfg(target_os = "none")]
+    pub fn with_media(media: crate::devices::Media) -> Self {
+        Self {
+            media,
+            ..Self::default()
+        }
+    }
     pub fn share(&self, shared_actions: bool) -> Self {
         Self {
+            #[cfg(target_os = "none")]
+            media: self.media.clone(),
             owner: self.owner.share(shared_actions),
             cache: self.cache.clone(),
         }
@@ -79,9 +100,13 @@ impl Native {
         if let Some(context) = self.cache.video.get().and_then(|c| c.upgrade()) {
             return Some(context);
         }
+        #[cfg(target_os = "none")]
+        let create = || self.media.video_context();
+        #[cfg(not(target_os = "none"))]
+        let create = Default::default;
         let context = self
             .owner
-            .with(|r| r.video.get_or_insert_with(Default::default).clone())?;
+            .with(|r| r.video.get_or_insert_with(create).clone())?;
         self.cache.video.get_or_publish(|| context.downgrade());
         Some(context)
     }
