@@ -127,6 +127,31 @@ static int share(void){
     check(rd>=0 && get(rd,buf,6,0)==6 && buf[0]=='o' && buf[3]=='t');
     return 0;
 }
+static int large(void){
+    check(!mount("/run",0,"nr_inodes=4102"));
+    char path[]="/run/f0000";
+    for(int i=0;i<4100;i++){
+        for(int j=9,n=i;j>=6;j--,n/=10) path[j]='0'+n%10;
+        check(!mkdir(path));
+    }
+    check(!cap("/run") && fs[6]==1);
+    long fd=open("/run",0x404002);
+    check(fd>=0 && !cap("/run") && !fs[6] && mkdir("/run/end")==-28);
+    closefd(fd);
+    check(!mkdir("/run/end") && !cap("/run") && !fs[6]);
+    return 0;
+}
+static int defaults(void){
+    check(!mount("/run",0,0));
+    check(!cap("/run") && fs[2]>4096 && fs[2]==fs[5] && fs[6]+1==fs[5]);
+    word blocks=fs[2];
+    check(!mount("/run",32,"nr_inodes=0") && !cap("/run"));
+    check(fs[2]==blocks && !fs[5] && !fs[6]);
+    check(mount("/run",32,"nr_inodes=100")==-22);
+    check(!mount("/run",32,"size=0") && !cap("/run") && !fs[2] && !fs[3]);
+    check(mount("/run",32,"size=16m")==-22);
+    return 0;
+}
 static int quota(void){
     check(!mount("/run",2,"size=8k,nr_inodes=3,mode=0755"));
     check(!cap("/run") && fs[2]==2 && fs[3]==2 && fs[5]==3 && fs[6]==2);
@@ -217,6 +242,8 @@ int main(int argc,char **argv,char **env){
     check(argc>=2);
     switch(argv[1][0]){
         case 'r':return reservations();
+        case 'd':return defaults();
+        case 'l':return large();
         case 'q':return quota();
         case 'n':return nested();
         case 'p':return policy();

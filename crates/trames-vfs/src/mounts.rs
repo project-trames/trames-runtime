@@ -126,7 +126,7 @@ impl Kind {
     fn statfs_magic(self) -> u64 {
         match self {
             Kind::Root => trames_kernel_files::statfs::TRAMES,
-            Kind::Tmpfs => 0x01021994,
+            Kind::Tmpfs => trames_kernel_files::statfs::TMPFS,
             Kind::Ramfs => 0x858458f6,
             Kind::Debugfs => 0x64626720,
             Kind::Fuse => 0x65735546,
@@ -2612,14 +2612,8 @@ pub(super) fn below(path: &[u8], root: &[u8]) -> bool {
 }
 type TmpfsOptions = (u64, usize, u32, Option<u32>, Option<u32>);
 fn tmpfs_options(data: &[u8], memory: u64) -> Result<TmpfsOptions> {
-    let o = trames_kernel_files::tmpfs::Options::parse(
-        data,
-        memory,
-        MAX_FILE_BYTES as u64,
-        MAX_NODES,
-        0o1777,
-    )
-    .map_err(|e| Errno(e.0))?;
+    let o =
+        trames_kernel_files::tmpfs::Options::mount(data, memory, 0o1777).map_err(|e| Errno(e.0))?;
     Ok((o.bytes, o.nodes, o.mode, o.uid, o.gid))
 }
 
@@ -2859,6 +2853,12 @@ impl Vfs {
         inode: Option<NodeRef>,
     ) -> Result<[u8; 120]> {
         let Some(m) = mount else {
+            if let Some(inode) = inode {
+                let node = inode.borrow();
+                if node.seals.is_some() {
+                    return Ok(trames_kernel_files::statfs::shmem(node.device));
+                }
+            }
             return Ok(self.storage_stat());
         };
         let stat_flags = m.flags.statfs();

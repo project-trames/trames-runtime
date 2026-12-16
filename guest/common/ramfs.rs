@@ -4,14 +4,14 @@
 use super::{Edit, Entry, Node, DIR, LINK};
 use crate::memory::FileFrame;
 use alloc::{collections::BTreeMap, rc::Rc, vec::Vec};
-use core::cell::Cell;
+use core::cell::RefCell;
 use trames_kernel::files::{
     memfd,
     open::tmpfile,
     permission::Inode,
     statfs::Capacity,
     times::{Stamp, Times},
-    tmpfs::{Options, Sparse, PAGE},
+    tmpfs::{Options, Releases, Sparse, PAGE},
 };
 
 struct Name {
@@ -99,31 +99,14 @@ impl Object {
 // Closing an anonymous OFD can happen under the descriptor or page
 // table borrow. Queue the final release without allocating, reaching
 // back into Root, or scanning all live memfds on every write.
-const WORDS: usize = super::mounts::RAM_WIDTH.div_ceil(64);
-const _: () = assert!(WORDS <= 64);
-pub(crate) struct Retired {
-    pending: Cell<u64>,
-    slots: [Cell<u64>; WORDS],
-}
+#[derive(Default)]
+pub(crate) struct Retired(RefCell<Releases>);
 impl Retired {
     pub(crate) fn mark(&self, id: usize) {
-        let i = super::mounts::index(id);
-        let bits = &self.slots[i / 64];
-        bits.set(bits.get() | 1 << (i % 64));
-        self.pending.set(self.pending.get() | 1 << (i / 64));
+        self.0.borrow_mut().mark(super::mounts::index(id))
     }
     fn pop(&self) -> Option<usize> {
-        let pending = self.pending.get();
-        if pending == 0 {
-            return None;
-        }
-        let i = pending.trailing_zeros() as usize;
-        let word = self.slots[i].get();
-        self.slots[i].set(word & (word - 1));
-        if word.is_power_of_two() {
-            self.pending.set(pending & (pending - 1));
-        }
-        Some(i * 64 + word.trailing_zeros() as usize)
+        self.0.borrow_mut().pop()
     }
 }
 pub struct Ram {
@@ -168,29 +151,18 @@ impl Ram {
             readonly: false,
             bytes: options.bytes,
             used: 0,
-            limit: options
-                .nodes
-                .min(super::mounts::RAM_WIDTH - super::mounts::FIXED + 1),
+            limit: options.nodes,
         }
     }
     pub(super) fn reconfigure(&mut self, data: &[u8]) -> Result<(), u32> {
-        let o = Options::parse(
+        self.reap();
+        (self.bytes, self.limit) = Options::reconfigure(
             data,
             crate::memory::usage().0 as u64,
-            self.bytes,
-            self.limit,
-            0,
+            (self.bytes, self.limit),
+            (self.used, self.objects.len()),
         )
         .map_err(|e| e.0)?;
-        self.reap();
-        let nodes = o
-            .nodes
-            .min(super::mounts::RAM_WIDTH - super::mounts::FIXED + 1);
-        if o.bytes < self.used || nodes < self.objects.len() {
-            return Err(22);
-        }
-        self.bytes = o.bytes;
-        self.limit = nodes;
         Ok(())
     }
     pub fn capacity(&self) -> Capacity {
@@ -370,6 +342,14 @@ impl Ram {
     }
     fn release_name(&mut self, id: usize) {
         let n = self.names.remove(&id).unwrap();
+        if n.anonymous_parent.is_some() {
+            self.retired
+                .as_ref()
+                .unwrap()
+                .0
+                .borrow_mut()
+                .unregister(super::mounts::index(id));
+        }
         self.hint = self.hint.min(id);
         let o = self.objects.get_mut(&n.ino).unwrap();
         o.refs -= 1;
@@ -434,7 +414,7 @@ impl Ram {
         while self.names.contains_key(&self.hint) {
             self.hint += 1;
         }
-        if self.hint >= self.root + super::mounts::RAM_WIDTH {
+        if self.hint >= self.root + super::mounts::WIDTH {
             return Err(28);
         }
         Ok(self.hint)
@@ -499,12 +479,11 @@ impl Ram {
                 anonymous_parent: Some(self.pin(dir)),
             },
         );
-        self.retired.get_or_insert_with(|| {
-            Rc::new(Retired {
-                pending: Cell::new(0),
-                slots: [const { Cell::new(0) }; WORDS],
-            })
-        });
+        self.retired
+            .get_or_insert_with(Rc::default)
+            .0
+            .borrow_mut()
+            .register(super::mounts::index(id));
         Ok(self.view(dir, id))
     }
     pub fn memfd_target(&self, id: usize) -> Option<&[u8]> {

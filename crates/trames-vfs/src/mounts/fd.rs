@@ -543,29 +543,16 @@ impl Vfs {
                 return Err(Errno(95));
             }
         } else if kind == Kind::Tmpfs {
-            let (limit, nodes, _, _, _) =
-                tmpfs_options(&options, self.pseudo.borrow().runtime.memory_limit as u64)?;
+            let memory = self.pseudo.borrow().runtime.memory_limit as u64;
             let mut data = fs.borrow_mut();
-            let limit = if parameters.contains_key(b"size".as_slice())
-                || parameters.contains_key(b"nr_blocks".as_slice())
-            {
-                limit
-            } else {
-                data.limits.file_bytes
-            };
-            let nodes = if parameters.contains_key(b"nr_inodes".as_slice()) {
-                nodes
-            } else {
-                data.limits.nodes
-            };
             let capacity = Vfs::filesystem_capacity(&data);
-            if capacity.nodes_used > nodes
-                || capacity.used_bytes > limit
-                || data.limits.file_bytes == u64::MAX && limit != u64::MAX
-                || data.limits.nodes == usize::MAX && nodes != usize::MAX
-            {
-                return Err(Errno(22));
-            }
+            let (limit, nodes) = trames_kernel_files::tmpfs::Options::reconfigure(
+                &options,
+                memory,
+                (data.limits.file_bytes, data.limits.nodes),
+                (capacity.used_bytes, capacity.nodes_used),
+            )
+            .map_err(|e| Errno(e.0))?;
             data.limits = StorageLimits {
                 file_bytes: limit,
                 nodes,
@@ -1406,6 +1393,39 @@ mod tests {
         assert_eq!(v.stat_at(AT_FDCWD, b"/tree/sub/hidden"), Err(Errno(2)));
     }
     #[test]
+    fn tmpfs_default_quotas_match_for_mount_and_fsopen_and_survive_remount() {
+        let mut v = Vfs::default();
+        v.pseudo.borrow_mut().runtime.memory_limit = (2 << 30) + 4096;
+        for dir in [b"/legacy".as_slice(), b"/detached"] {
+            v.mkdir_at(AT_FDCWD, dir, 0o755).unwrap();
+        }
+        v.mount(None, b"/legacy", Some(b"tmpfs"), 0, None).unwrap();
+        let context = v.fsopen(b"tmpfs", 1).unwrap();
+        v.fsconfigure(context, 6, None, None).unwrap();
+        let root = v.fsmount(context, 1, 0).unwrap();
+        v.move_mount_fd(root as i32, b"", AT_FDCWD, b"/detached", 4)
+            .unwrap();
+        let counts = |v: &Vfs, path: &[u8]| {
+            let data = v.statfs_at(path).unwrap();
+            let get = |offset| u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
+            (get(16), get(40), get(48))
+        };
+        let pages = 1u64 << 18;
+        for path in [b"/legacy".as_slice(), b"/detached"] {
+            assert_eq!(counts(&v, path), (pages, pages, pages - 1));
+            let picked = v.fspick(AT_FDCWD, path, 0).unwrap();
+            v.fsconfigure(picked, 1, Some(b"nr_inodes"), Some(b"0"))
+                .unwrap();
+            v.fsconfigure(picked, 7, None, None).unwrap();
+            assert_eq!(counts(&v, path), (pages, 0, 0));
+            let retry = v.fspick(AT_FDCWD, path, 0).unwrap();
+            v.fsconfigure(retry, 1, Some(b"nr_inodes"), Some(b"10"))
+                .unwrap();
+            assert_eq!(v.fsconfigure(retry, 7, None, None), Err(Errno(22)));
+            assert_eq!(counts(&v, path), (pages, 0, 0));
+        }
+    }
+    #[test]
     fn picked_tmpfs_context_retains_original_filesystem_limits_across_aliases() {
         let mut v = Vfs::default();
         for path in [b"/mnt".as_slice(), b"/alias"] {
@@ -1545,6 +1565,8 @@ mod tests {
     #[test]
     fn descriptor_exhaustion_consumes_creation_and_reconfiguration_reaches_bind_aliases() {
         let mut v = Vfs::default();
+        // Reconfiguring a finite mount requires an initial RAM budget.
+        v.pseudo.borrow_mut().runtime.memory_limit = 256 << 20;
         let ctx = v.fsopen(b"tmpfs", 1).unwrap();
         let alias = v.dup(ctx, 0, false).unwrap();
         v.close(ctx).unwrap();

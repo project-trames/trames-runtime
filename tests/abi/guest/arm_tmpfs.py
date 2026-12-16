@@ -22,7 +22,7 @@ def main():
               'metadata': 'pes', 'inotify': 'eldmxvrbapthgi'}
     files = {'usr/bin/probe': args.probe.read_bytes(), 'sample': SAMPLE}
     cases = [(n, ['g', n]) for n in names]
-    cases.extend((n, [n]) for n in ('quota', 'nested', 'policy', 'reservations', 'zero-provider'))
+    cases.extend((n, [n]) for n in ('defaults', 'large', 'quota', 'nested', 'policy', 'reservations', 'zero-provider'))
     for suite, keys in suites.items():
         files['usr/bin/' + suite] = args.probe.with_name(suite + '-probe').read_bytes()
         for key in keys:

@@ -27,7 +27,6 @@ use propagation::Change;
 // demand. No slot index or traversal bitmap defines namespace policy.
 const SHMEM: usize = 0;
 pub(super) const FIXED: usize = 32;
-pub(super) const RAM_WIDTH: usize = 4096;
 // ID stride, not an allocation. Leave room for devpts and numeric proc
 // leaves without shrinking the number of pinned process records.
 pub(super) const WIDTH: usize = MAX;
@@ -183,11 +182,9 @@ impl Tree {
             // tmpfs quotas are logical limits against MemTotal. The
             // allocator independently admits each actual resident page.
             let memory = crate::memory::usage().0 as u64;
-            let mut o = trames_kernel::files::tmpfs::Options::parse(
+            let mut o = trames_kernel::files::tmpfs::Options::mount(
                 data,
                 memory,
-                memory / 2,
-                RAM_WIDTH - FIXED + 1,
                 if kind == b"tmpfs" { 0o1777 } else { 0o755 },
             )
             .map_err(|e| e.0)?;
@@ -724,16 +721,18 @@ impl Root {
         self.publish_tree(id, target, guard)
     }
     // One internal shmem instance for the lifetime of the Guest.
+    pub fn internal_shmem(&self, id: usize) -> bool {
+        slot(id) == Some(SHMEM)
+    }
     pub fn shmem(&mut self, owner: trames_kernel::files::permission::Inode) -> Result<usize, u32> {
         let id = base(SHMEM);
         if self.mounted(id).is_some() {
             return Ok(id);
         }
-        let mut tree = Tree::new(b"tmpfs", b"", owner)?;
+        // No per-mount quota on internal shmem. Allocations still require
+        // the same physical grants as pages of a user-visible tmpfs.
+        let mut tree = Tree::new(b"tmpfs", b"size=0,nr_inodes=0", owner)?;
         tree.device = 16;
-        // Internal shmem is limited by the instance's physical grants,
-        // independently of a mounted tmpfs or Hosted storage policy.
-        tree.options.as_mut().unwrap().bytes = crate::memory::usage().0 as u64;
         self.new_tree(tree, None, MS_NOSUID | MS_NODEV, true)
     }
 

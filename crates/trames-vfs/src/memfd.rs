@@ -574,6 +574,21 @@ impl Vfs {
 mod allocation_tests {
     use super::*;
     #[test]
+    fn memfd_statfs_is_independent_of_root_and_shared_usage() {
+        let mut v = Vfs::default();
+        let fd = v.memfd_create(b"anon", 2).unwrap();
+        let alias = v.dup(fd, 0, false).unwrap();
+        for f in [fd, alias] {
+            let data = v.statfs_fd(f).unwrap();
+            let words: [u64; 15] = core::array::from_fn(|i| {
+                u64::from_le_bytes(data[8 * i..8 * i + 8].try_into().unwrap())
+            });
+            assert_eq!(&words[..7], &[0x01021994, 4096, 0, 0, 0, 0, 0]);
+            assert_eq!(words[10], 32);
+            v.write(f, b"x").unwrap();
+        }
+    }
+    #[test]
     fn allocation_preserves_bytes_position_and_shared_quota() {
         let mut v = Vfs::default();
         let quota = 128 * 1024 * 1024;

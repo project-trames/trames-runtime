@@ -236,7 +236,9 @@ static int recycle(void){
     for(int i=5;i<150;i++)check(mem("x",2)==i&&put(i,"!",1,0)==1);
     closefd(first);
     check(!call(436,5,149,0));
-    check(!call(44,ro,st,0)&&st[2]-st[3]==1);
+    check(!call(80,ro,st,0)&&st[8]==8);
+    check(!call(44,ro,st,0)&&st[0]==0x01021994&&st[10]==32);
+    check(!(st[2]|st[3]|st[4]|st[5]|st[6]));
     for(int i=0;i<4200;i++){
         long fresh=mem("0",2);
         check(fresh==3&&get(fresh)==0&&call(62,fresh,0,2)==0);

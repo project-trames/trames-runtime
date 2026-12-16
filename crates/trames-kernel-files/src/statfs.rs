@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Linux LP64 statfs for the common filesystem implementations. Capacity
 //! is measured in bytes by the backing store, in whole blocks by Linux.
+pub const TMPFS: u64 = 0x0102_1994;
 pub const TRAMES: u64 = 0x5452414d4553;
 pub const PIPE: u64 = 0x50495045;
 pub const SOCKET: u64 = 0x534f434b;
@@ -17,16 +18,29 @@ pub struct Capacity {
 }
 impl Capacity {
     pub fn encode(self, magic: u64, device: u64, flags: u64) -> [u8; SIZE] {
-        let free = self.available / BLOCK;
+        // shmem reports zero counts for each unbounded dimension. The
+        // internal bounds must never leak as huge fictitious capacity.
+        let mut capacity = self;
+        if magic == TMPFS {
+            if capacity.bytes == crate::tmpfs::UNLIMITED_BYTES {
+                capacity.bytes = 0;
+                capacity.available = 0;
+            }
+            if capacity.nodes == crate::tmpfs::UNLIMITED_NODES as u64 {
+                capacity.nodes = 0;
+                capacity.free_nodes = 0;
+            }
+        }
+        let free = capacity.available / BLOCK;
         let mut out = [0; SIZE];
         for (dest, value) in out.chunks_exact_mut(8).zip([
             magic,
             BLOCK,
-            self.bytes / BLOCK,
+            capacity.bytes / BLOCK,
             free,
             free,
-            self.nodes,
-            self.free_nodes,
+            capacity.nodes,
+            capacity.free_nodes,
             device,
             255,
             BLOCK,
@@ -36,6 +50,12 @@ impl Capacity {
         }
         out
     }
+}
+
+/// Internal shmem has no user mount quotas. Physical memory is charged
+/// independently. As on Linux, expose only ST_VALID for its kernel mount.
+pub fn shmem(device: u64) -> [u8; SIZE] {
+    Capacity::default().encode(TMPFS, device, 32)
 }
 
 #[cfg(test)]

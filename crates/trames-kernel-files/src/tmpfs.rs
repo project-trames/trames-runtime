@@ -28,8 +28,44 @@ pub struct Options {
     pub uid: Option<u32>,
     pub gid: Option<u32>,
 }
+/// Zero in a user option disables accounting for that dimension. Keep
+/// internal bounds representable by the sparse file and the host ABI.
+pub const UNLIMITED_BYTES: u64 = i64::MAX as u64;
+pub const UNLIMITED_NODES: usize = usize::MAX;
+
 impl Options {
-    pub fn parse(
+    /// Both supported LP64 ABIs have no highmem zone. As in shmem, take
+    /// half of total RAM *pages*, independently for blocks and inodes.
+    /// Standalone VFS clients without a capacity source get no artificial
+    /// quota. An explicit size or nr_inodes overrides only its own dimension.
+    pub fn mount(data: &[u8], memory: u64, mode: u32) -> Result<Self> {
+        let pages = memory / PAGE as u64 / 2;
+        let (bytes, nodes) = if pages == 0 {
+            (UNLIMITED_BYTES, UNLIMITED_NODES)
+        } else {
+            (pages * PAGE as u64, pages as usize)
+        };
+        Self::parse(data, memory, bytes, nodes, mode)
+    }
+    /// Unspecified parameters keep their original values on remount.
+    /// A previously unlimited dimension cannot be accounted retroactively.
+    pub fn reconfigure(
+        data: &[u8],
+        memory: u64,
+        current: (u64, usize),
+        used: (u64, usize),
+    ) -> Result<(u64, usize)> {
+        let next = Self::parse(data, memory, current.0, current.1, 0)?;
+        if next.bytes < used.0
+            || next.nodes < used.1
+            || (current.0 >= UNLIMITED_BYTES && next.bytes < UNLIMITED_BYTES)
+            || (current.1 == UNLIMITED_NODES && next.nodes != UNLIMITED_NODES)
+        {
+            return Err(Errno(22));
+        }
+        Ok((next.bytes, next.nodes))
+    }
+    fn parse(
         data: &[u8],
         memory: u64,
         mut size: u64,
@@ -65,13 +101,15 @@ impl Options {
                         let percent = percent.parse::<u64>().map_err(|_| Errno(22))?;
                         // Use the same session capacity reported by /proc/meminfo.
                         // The mount records a ceiling; it does not reserve memory.
-                        u64::try_from((memory as u128 * percent as u128) / 100)
-                            .map_err(|_| Errno(22))?
+                        u64::try_from(
+                            ((memory / PAGE as u64 * PAGE as u64) as u128 * percent as u128) / 100,
+                        )
+                        .map_err(|_| Errno(22))?
                     } else {
                         tmpfs_quantity(value)?
                     };
                     size = if bytes == 0 {
-                        i64::MAX as u64
+                        UNLIMITED_BYTES
                     } else {
                         bytes.checked_add(4095).ok_or(Errno(22))? & !4095
                     };
@@ -82,7 +120,7 @@ impl Options {
                 b"nr_blocks" => {
                     let blocks = tmpfs_quantity(value)?;
                     size = if blocks == 0 {
-                        i64::MAX as u64
+                        UNLIMITED_BYTES
                     } else {
                         blocks
                             .checked_mul(PAGE as u64)
@@ -93,7 +131,7 @@ impl Options {
                 b"nr_inodes" => {
                     let quantity = tmpfs_quantity(value)?;
                     nodes = if quantity == 0 {
-                        usize::MAX
+                        UNLIMITED_NODES
                     } else {
                         usize::try_from(quantity).map_err(|_| Errno(22))?
                     };
@@ -108,6 +146,53 @@ impl Options {
             uid,
             gid,
         })
+    }
+}
+
+/// Anonymous descriptions can close while their filesystem is borrowed.
+/// Prepare sparse bitmap words on creation. Closing only links a previously
+/// empty word into the ready list, even when the slot number is very large.
+#[derive(Default)]
+pub struct Releases {
+    words: BTreeMap<usize, ReleaseWord>,
+    head: Option<usize>,
+}
+#[derive(Default)]
+struct ReleaseWord {
+    live: usize,
+    pending: u64,
+    next: Option<usize>,
+}
+impl Releases {
+    pub fn register(&mut self, index: usize) {
+        self.words.entry(index / 64).or_default().live += 1;
+    }
+    pub fn mark(&mut self, index: usize) {
+        let key = index / 64;
+        let word = self.words.get_mut(&key).expect("registered tmpfs slot");
+        if word.pending == 0 {
+            word.next = self.head.replace(key);
+        }
+        word.pending |= 1 << (index % 64);
+    }
+    pub fn pop(&mut self) -> Option<usize> {
+        let key = self.head?;
+        let word = self.words.get_mut(&key).unwrap();
+        let bit = word.pending.trailing_zeros() as usize;
+        word.pending &= word.pending - 1;
+        if word.pending == 0 {
+            self.head = word.next.take();
+        }
+        Some(key * 64 + bit)
+    }
+    pub fn unregister(&mut self, index: usize) {
+        let key = index / 64;
+        let word = self.words.get_mut(&key).unwrap();
+        debug_assert_eq!(word.pending & (1 << (index % 64)), 0);
+        word.live -= 1;
+        if word.live == 0 {
+            self.words.remove(&key);
+        }
     }
 }
 
@@ -275,8 +360,37 @@ mod tests {
     }
 
     #[test]
+    fn sparse_retirement_coalesces_aliases_and_reuses_reaped_slots() {
+        let mut pending = Releases::default();
+        let high = usize::MAX - 64;
+        for i in [32, 4096, 4097, high] {
+            pending.register(i);
+        }
+        assert_eq!(pending.words.len(), 3);
+        for i in [high, 4096, 32, 4097, 4097, 32] {
+            pending.mark(i);
+        }
+        let mut all = Vec::new();
+        while let Some(i) = pending.pop() {
+            all.push(i);
+        }
+        all.sort_unstable();
+        assert_eq!(all, [32, 4096, 4097, high]);
+        for i in all {
+            pending.mark(i);
+            assert_eq!(pending.pop(), Some(i));
+            pending.unregister(i);
+            pending.register(i);
+            pending.mark(i);
+            assert_eq!(pending.pop(), Some(i));
+            pending.unregister(i);
+        }
+        assert!(pending.words.is_empty());
+        assert_eq!(pending.pop(), None);
+    }
+    #[test]
     fn boot_options_and_limits() {
-        let parse = |s: &[u8]| Options::parse(s, 1 << 20, 0, 0, 0o1777);
+        let parse = |s: &[u8]| Options::mount(s, 1 << 20, 0o1777);
         let o = parse(b"size=20%,mode=0755,nr_inodes=800k,uid=12,gid=13").unwrap();
         assert_eq!(
             (o.bytes, o.mode, o.nodes, o.uid, o.gid),
@@ -291,6 +405,26 @@ mod tests {
         ] {
             assert_eq!(parse(s), Err(Errno(22)));
         }
+    }
+    #[test]
+    fn defaults_follow_ram_pages_and_quota_changes_are_independent() {
+        let memory = 513 * PAGE as u64 + 4095;
+        let parse = |data: &[u8]| Options::mount(data, memory, 0o1777).unwrap();
+        assert_eq!((parse(b"").bytes, parse(b"").nodes), (256 * 4096, 256));
+        assert_eq!(parse(b"size=50%").bytes, 257 * 4096);
+        assert_eq!(parse(b"size=0").nodes, 256);
+        assert_eq!(parse(b"nr_inodes=0").bytes, 256 * 4096);
+        let old = (8 * 4096, 6);
+        let resize = |args: &[u8], from| Options::reconfigure(args, memory, from, (4096, 4));
+        assert_eq!(resize(b"mode=700", old), Ok(old));
+        assert_eq!(resize(b"nr_blocks=1", old), Ok((4096, 6)));
+        assert_eq!(resize(b"nr_inodes=3", old), Err(Errno(22)));
+        assert_eq!(resize(b"size=0,nr_inodes=4", old), Ok((UNLIMITED_BYTES, 4)));
+        assert_eq!(resize(b"size=8k", (UNLIMITED_BYTES, 4)), Err(Errno(22)));
+        assert_eq!(
+            resize(b"nr_inodes=6", (4096, UNLIMITED_NODES)),
+            Err(Errno(22))
+        );
     }
     #[test]
     fn sparse_overwrite_and_partial_quota() {

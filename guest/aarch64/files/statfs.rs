@@ -103,6 +103,10 @@ impl Query {
     }
     fn node(mut self, files: &Files, id: usize) -> Self {
         if let Some(m) = files.root.mounted(id).filter(|m| !m.tree.launch()) {
+            if files.root.internal_shmem(id) {
+                self.result = Some(statfs::shmem(m.tree.device));
+                return self;
+            }
             self.result = Some(
                 files
                     .root
