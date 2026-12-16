@@ -131,13 +131,6 @@ pub(super) fn control(
                 {
                     return Err(Errno(1));
                 }
-                if socket.is_netlink() && a[1] as u32 == 1 && matches!(a[2] as u32, 32 | 33) {
-                    // These affect the guest queue only. Never grant a native
-                    // host socket a force-buffer option using guest authority.
-                    return socket
-                        .set_option_bytes(1, a[2] as u32 - 25, value)
-                        .map_err(net);
-                }
                 socket
                     .set_option_bytes(a[1] as u32, a[2] as u32, value)
                     .map_err(net)
@@ -948,6 +941,46 @@ mod tests {
         assert_eq!(socket.get_option(1, 4), Ok(0));
         assert_eq!(socket.connect_complete(), Err(NetError(111)));
         assert!(v.direct_tcp_fd(fd).is_none());
+    }
+    #[test]
+    fn netlink_force_buffer_keeps_the_authorized_option_number() {
+        let mut v = trames_vfs::Vfs::default();
+        let fd = v.socket(16, 3, 0).unwrap();
+        let mut memory = Memory::default();
+        memory.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+        let value = 16i32 << 20;
+        memory.write(0x1000, &value.to_le_bytes()).unwrap();
+        for option in [7u64, 8] {
+            for name in [option, option + 25] {
+                let set = [fd as u64, 1, name, 0x1000, 4, 0];
+                Linux::network_vfs(&mut v, 208, set, &mut memory).unwrap();
+                memory.write(0x1010, &4u32.to_le_bytes()).unwrap();
+                Linux::network_vfs(
+                    &mut v,
+                    209,
+                    [fd as u64, 1, option, 0x1020, 0x1010, 0],
+                    &mut memory,
+                )
+                .unwrap();
+                let actual = u32_at(&memory, 0x1020).unwrap();
+                if name == option {
+                    assert!(actual < value as u32);
+                } else {
+                    assert_eq!(actual, 2 * value as u32);
+                }
+            }
+        }
+        v.credentials = trames_vfs::Credentials::user(1000, 1000);
+        for name in [32, 33] {
+            let set = [fd as u64, 1, name, 0x1000, 4, 0];
+            assert_eq!(
+                Linux::network_vfs(&mut v, 208, set, &mut memory),
+                Err(Errno(1))
+            );
+            let get = [fd as u64, 1, name - 25, 0x1020, 0x1010, 0];
+            Linux::network_vfs(&mut v, 209, get, &mut memory).unwrap();
+            assert_eq!(u32_at(&memory, 0x1020).unwrap(), 2 * value as u32);
+        }
     }
     #[test]
     fn ipv4_scalar_options_touch_only_the_abi_value() {

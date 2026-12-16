@@ -992,8 +992,14 @@ pub(crate) fn address_changes(
     changes: &mut Vec<(u64, u16, u32, Vec<u8>)>,
 ) {
     for (source, other, add) in [(before, after, false), (after, before, true)] {
-        for (index, a) in source.addresses.iter().enumerate() {
-            if !other.addresses.contains(a) {
+        use alloc::collections::BTreeSet;
+        let retained: BTreeSet<_> = other.addresses.iter().copied().collect();
+        let mut prefixes = BTreeSet::new();
+        if source.up && other.up {
+            prefixes.extend(other.addresses.iter().map(|a| a.network()));
+        }
+        for a in &source.addresses {
+            if !retained.contains(a) {
                 changes.push((
                     source.namespace,
                     if add { 20 } else { 21 },
@@ -1003,12 +1009,7 @@ pub(crate) fn address_changes(
             }
             // A connected route belongs to the whole prefix. Removing just
             // one alias or replacing an address on the same subnet keeps it.
-            if source.up
-                && !(other.up && other.addresses.iter().any(|b| b.network() == a.network()))
-                && !source.addresses[..index]
-                    .iter()
-                    .any(|b| b.network() == a.network())
-            {
+            if source.up && prefixes.insert(a.network()) {
                 changes.push(prefix_change(source.namespace, source.index, *a, add));
             }
         }

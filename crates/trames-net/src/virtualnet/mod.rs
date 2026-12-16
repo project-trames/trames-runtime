@@ -896,7 +896,7 @@ impl Fabric {
         });
         node.owner = Arc::downgrade(&ns.data);
         node.iface.set_any_ip(true);
-        node.configure_dynamic();
+        node.configure_dynamic()?;
         i.nodes.insert(key, node);
         Ok(Network(ns))
     }
@@ -994,7 +994,11 @@ impl Inner {
         let now = self.now();
         let time = Instant::now();
         for node in self.nodes.values_mut() {
-            node.configure_dynamic();
+            // Keep the last complete interface image on allocation failure.
+            // The revision stays pending and the next fabric transaction retries.
+            if node.configure_dynamic().is_err() {
+                node.dirty = true;
+            }
             node.registry.retain(|s| s.strong_count() != 0);
         }
         self.gateway.sample_native();
@@ -1580,24 +1584,25 @@ impl Node {
             }
         }
     }
-    fn configure_dynamic(&mut self) {
+    fn configure_dynamic(&mut self) -> Result<()> {
         let Some(owner) = self.owner.upgrade() else {
-            return;
+            return Ok(());
         };
         let Some(view) = owner.routing.get() else {
-            return;
+            return Ok(());
         };
-        let revision = view.graph.read().unwrap().revision();
-        if self.configuration_revision == revision
-            && self.configuration_lo == owner.loopback_up.get()
-        {
-            return;
-        }
+        let (revision, loopback, mut addresses, expected) = {
+            let graph = view.graph.read().unwrap();
+            let revision = graph.revision();
+            let loopback = owner.loopback_up.get();
+            if self.configuration_revision == revision && self.configuration_lo == loopback {
+                return Ok(());
+            }
+            let (addresses, expected) = graph.interface_addresses(view.namespace)?;
+            (revision, loopback, addresses, expected)
+        };
         self.dirty = true;
         self.iface.set_any_ip(true);
-        self.configuration_revision = revision;
-        self.configuration_lo = owner.loopback_up.get();
-        let mut addresses = view.addresses(true);
         // The IP-medium ICMPv4 socket uses the interface's primary address.
         // Preserve the real link address before loopback when installing a view.
         addresses.sort_by_key(|a| a.ip.is_loopback());
@@ -1608,15 +1613,24 @@ impl Node {
                 .zip(&addresses)
                 .all(|(old, new)| old.address() == ip(new.ip) && old.prefix_len() == new.prefix)
         {
-            return;
+            self.configuration_revision = revision;
+            self.configuration_lo = loopback;
+            return Ok(());
         }
+        let mut reserved = false;
         self.iface.update_ip_addrs(|out| {
-            out.clear();
-            for a in &addresses {
-                out.push(IpCidr::new(ip(a.ip), a.prefix))
-                    .expect("topology address budget");
+            let additional = addresses.len().saturating_sub(out.len());
+            if out.try_reserve(additional).is_ok() {
+                out.clear();
+                out.extend(addresses.iter().map(|a| IpCidr::new(ip(a.ip), a.prefix)));
+                reserved = true;
             }
         });
+        if !reserved {
+            return Err(NetError(12));
+        }
+        self.configuration_revision = revision;
+        self.configuration_lo = loopback;
         self.iface.routes_mut().remove_default_ipv4_route();
         self.iface.routes_mut().remove_default_ipv6_route();
         // Actual egress selection is performed by the topology. Give smoltcp
@@ -1642,8 +1656,6 @@ impl Node {
         }
         // Wildcard listeners/bindings must acquire addresses configured after
         // bind(). Keep established TCP handles intact during address changes.
-        let all = view.addresses(false);
-        let expected: Vec<_> = all.iter().map(|a| a.ip).collect();
         for weak in &self.registry {
             let Some(socket) = weak.upgrade() else {
                 continue;
@@ -1658,11 +1670,12 @@ impl Node {
             }
             let ipv4 = socket.family == 2;
             let dual = socket.family == 10 && !state.v6_only;
-            let desired: Vec<_> = expected
+            let desired: alloc::collections::BTreeSet<_> = expected
                 .iter()
                 .copied()
                 .filter(|a| a.is_ipv4() == ipv4 || dual)
                 .collect();
+            let mut present = alloc::collections::BTreeSet::new();
             state.handles.retain(|&h| {
                 let endpoint = if socket.kind == 2 {
                     self.sockets.get::<udp::Socket>(h).endpoint().addr
@@ -1681,23 +1694,15 @@ impl Node {
                         false
                     }
                 } else {
+                    if let Some(address) = endpoint {
+                        present.insert(addr(address));
+                    }
                     true
                 }
             });
-            for a in &desired {
-                let count = state
-                    .handles
-                    .iter()
-                    .filter(|&&h| {
-                        if socket.kind == 2 {
-                            self.sockets.get::<udp::Socket>(h).endpoint().addr == Some(ip(*a))
-                        } else {
-                            self.sockets.get::<tcp::Socket>(h).listen_endpoint().addr
-                                == Some(ip(*a))
-                        }
-                    })
-                    .count();
-                if count == 0 {
+            // Retain device/address order even though membership uses sets.
+            for a in &expected {
+                if desired.contains(a) && present.insert(*a) {
                     let ep = SocketAddr::new(*a, bound.port());
                     if socket.kind == 2 {
                         let Ok(u) = state.bound_udp_handle(ep, false) else {
@@ -1714,6 +1719,7 @@ impl Node {
                 }
             }
         }
+        Ok(())
     }
 }
 impl NamespaceData {
@@ -2898,7 +2904,7 @@ mod shared_lifetime_tests {
     }
 
     #[test]
-    fn forced_udp_buffers_admit_more_than_the_regular_maximum_and_shrink_losslessly() {
+    fn forced_udp_buffers_grow_beyond_eager_storage_and_shrink_losslessly() {
         let fabric = Fabric::new().unwrap();
         let net = fabric.environment(2, NetworkMode::Full).unwrap();
         let rx = net.socket(2, 2, 0).unwrap();

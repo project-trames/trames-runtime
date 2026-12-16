@@ -45,9 +45,6 @@ mod ipv6;
 #[path = "netdev_policy.rs"]
 mod policy;
 pub(crate) use policy::{Context as RouteContext, Entry as PolicyRoute, Rule};
-// Each veth additionally has one link-local address slot on its interface.
-const MAX_ADDRESSES: usize = 8;
-const MAX_ROUTES: usize = 64;
 #[path = "ethernet_neighbor.rs"]
 mod ethernet_neighbor;
 #[path = "ethernet_switch.rs"]
@@ -181,7 +178,7 @@ impl Link {
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Address {
     pub ip: IpAddr,
     pub prefix: u8,
@@ -364,13 +361,10 @@ impl Topology {
             } else {
                 24
             });
-        if previous.is_none()
-            && !address.is_unspecified()
-            && !self.address_slot_available(id, index, address.into())
-        {
-            return Err(NetError(28));
-        }
         let d = self.devices.get_mut(&(id, index)).unwrap();
+        if previous.is_none() && !address.is_unspecified() {
+            d.addresses.try_reserve(1).map_err(|_| NetError(12))?;
+        }
         if let Some(old) = previous {
             d.addresses.retain(|a| *a != old);
         }
@@ -723,6 +717,33 @@ impl Topology {
         self.spaces.remove(&id);
         self.changed();
     }
+    fn device_up(&self, d: &Link) -> bool {
+        if d.kind == DeviceKind::Loopback {
+            self.spaces[&d.namespace]
+                .lo
+                .as_ref()
+                .is_none_or(|lo| lo.get())
+        } else {
+            d.up
+        }
+    }
+    // A single graph read provides the live interface and all wildcard binds.
+    // No cloning device names or link state for every address change.
+    pub(super) fn interface_addresses(&self, id: u64) -> Result<(Vec<Address>, Vec<IpAddr>)> {
+        let mut live = Vec::new();
+        let mut all = Vec::new();
+        for (_, device) in self.devices.range((id, 0)..=(id, u32::MAX)) {
+            all.try_reserve(device.addresses.len())
+                .map_err(|_| NetError(12))?;
+            all.extend(device.addresses.iter().map(|a| a.ip));
+            if self.device_up(device) {
+                live.try_reserve(device.addresses.len())
+                    .map_err(|_| NetError(12))?;
+                live.extend_from_slice(&device.addresses);
+            }
+        }
+        Ok((live, all))
+    }
     pub fn devices(&self, id: u64) -> Vec<Device> {
         self.devices
             .range((id, 0)..=(id, u32::MAX))
@@ -943,12 +964,16 @@ impl Topology {
                         let dev = self.devices.get_mut(&(id, index)).unwrap();
                         if old.up != up {
                             if up {
-                                if !dev.addresses.iter().any(|a| a.ip.is_ipv4()) {
+                                let v4 = !dev.addresses.iter().any(|a| a.ip.is_ipv4());
+                                let v6 = dev.ipv6[2] == 0
+                                    && !dev.addresses.iter().any(|a| a.ip == LOOPBACK_V6.ip);
+                                dev.addresses
+                                    .try_reserve(usize::from(v4) + usize::from(v6))
+                                    .map_err(|_| NetError(12))?;
+                                if v4 {
                                     dev.addresses.push(LOOPBACK_V4);
                                 }
-                                if dev.ipv6[2] == 0
-                                    && !dev.addresses.iter().any(|a| a.ip == LOOPBACK_V6.ip)
-                                {
+                                if v6 {
                                     dev.addresses.push(LOOPBACK_V6);
                                 }
                             } else {
@@ -1015,6 +1040,23 @@ impl Topology {
         if let Some(master) = master.filter(|m| *m != 0) {
             self.check_bridge_loop(id, index, master)?;
         }
+        // Reserve before detaching either end or publishing the new flags.
+        let activate_peer = match old.kind {
+            DeviceKind::Veth { peer } if up == Some(true) && (!old.up || target != id) => {
+                self.peer_device(peer).filter(|link| link.up)
+            }
+            _ => None,
+        };
+        if let Some(peer) = &activate_peer {
+            for key in [(id, index), (peer.namespace, peer.index)] {
+                self.devices
+                    .get_mut(&key)
+                    .unwrap()
+                    .addresses
+                    .try_reserve(1)
+                    .map_err(|_| NetError(12))?;
+            }
+        }
         if target != id || master.is_some_and(|m| Some(m).filter(|m| *m != 0) != old.master) {
             self.forget_l2_port(id, index);
         }
@@ -1080,18 +1122,14 @@ impl Topology {
             d.mtu = value;
         }
         self.devices.insert((target, index), d);
-        if let DeviceKind::Veth { peer } = old.kind {
-            if up == Some(true) && (!old.up || target != id) {
-                if let Some(peer) = self.peer_device(peer).filter(|link| link.up) {
-                    self.assign_veth_link_local(target, index);
-                    self.assign_veth_link_local(peer.namespace, peer.index);
-                    crate::rtnetlink::address_changes(
-                        &peer,
-                        &self.device(peer.namespace, peer.index)?,
-                        &mut changes,
-                    );
-                }
-            }
+        if let Some(peer) = activate_peer {
+            self.assign_veth_link_local(target, index);
+            self.assign_veth_link_local(peer.namespace, peer.index);
+            crate::rtnetlink::address_changes(
+                &peer,
+                &self.device(peer.namespace, peer.index)?,
+                &mut changes,
+            );
         }
         if id == target {
             crate::rtnetlink::address_changes(&old, &self.device(target, index)?, &mut changes);
@@ -1130,13 +1168,11 @@ impl Topology {
             f,
         ])
         .into();
-        if self.address_slot_available(ns, index, ip) {
-            self.devices
-                .get_mut(&(ns, index))
-                .unwrap()
-                .addresses
-                .push(Address { ip, prefix: 64 });
-        }
+        self.devices
+            .get_mut(&(ns, index))
+            .unwrap()
+            .addresses
+            .push(Address { ip, prefix: 64 });
     }
 
     pub fn remove_link(&mut self, id: u64, index: u32) -> Result<()> {
@@ -1188,36 +1224,6 @@ impl Topology {
             }
         }
     }
-    fn address_slot_available(&self, id: u64, index: u32, ip: IpAddr) -> bool {
-        // The kernel restores ::1 on loopback-up. Reserve its slot while it
-        // is absent, including when aliases arrive through SIOCSIFADDR.
-        let link_local = |ip| matches!(ip, IpAddr::V6(v) if v.is_unicast_link_local());
-        let used: usize = self
-            .devices
-            .range((id, 0)..=(id, u32::MAX))
-            .map(|(_, d)| {
-                let has_link_local = matches!(d.kind, DeviceKind::Veth { .. })
-                    && d.addresses.iter().any(|a| link_local(a.ip));
-                d.addresses.len() - usize::from(has_link_local)
-                    + usize::from(
-                        d.kind == DeviceKind::Loopback
-                            && !(index == d.index && ip.is_ipv4())
-                            && !d.addresses.iter().any(|a| a.ip.is_ipv4()),
-                    )
-                    + usize::from(
-                        d.kind == DeviceKind::Loopback
-                            && !(index == d.index && ip == Ipv6Addr::LOCALHOST)
-                            && !d.addresses.iter().any(|a| a.ip == Ipv6Addr::LOCALHOST),
-                    )
-            })
-            .sum();
-        used < MAX_ADDRESSES
-            || (link_local(ip)
-                && self.devices.get(&(id, index)).is_some_and(|d| {
-                    matches!(d.kind, DeviceKind::Veth { .. })
-                        && !d.addresses.iter().any(|a| link_local(a.ip))
-                }))
-    }
     pub fn address(
         &mut self,
         id: u64,
@@ -1248,11 +1254,9 @@ impl Topology {
         if add && d.addresses.contains(&address) {
             return if replace { Ok(()) } else { Err(NetError(17)) };
         }
-        if add && !self.address_slot_available(id, index, address.ip) {
-            return Err(NetError(28));
-        }
         let d = self.devices.get_mut(&(id, index)).unwrap();
         if add {
+            d.addresses.try_reserve(1).map_err(|_| NetError(12))?;
             d.addresses.push(address);
         } else {
             d.addresses.retain(|a| *a != address);
@@ -1266,17 +1270,10 @@ impl Topology {
             .get(&id)
             .map_or_else(Vec::new, |s| s.routes.clone());
         for (_, d) in self.devices.range((id, 0)..=(id, u32::MAX)) {
-            let up = if d.kind == DeviceKind::Loopback {
-                self.spaces[&id].lo.as_ref().is_none_or(|lo| lo.get())
-            } else {
-                d.up
-            };
-            if up {
-                for (i, a) in d.addresses.iter().enumerate() {
-                    if d.addresses[..i]
-                        .iter()
-                        .any(|other| other.network() == a.network())
-                    {
+            if self.device_up(d) {
+                let mut prefixes = BTreeSet::new();
+                for a in &d.addresses {
+                    if !prefixes.insert(a.network()) {
                         continue;
                     }
                     routes.push(Route {
@@ -1316,7 +1313,8 @@ impl Topology {
         replace: bool,
         exclusive: bool,
     ) -> Result<()> {
-        let d = self.device(id, route.device)?;
+        let d = self.devices.get(&(id, route.device)).ok_or(NetError(19))?;
+        let up = self.device_up(d);
         if d.kind == DeviceKind::Direct && !self.spaces[&id].managed_uplink
             || route.destination != route.destination.network()
         {
@@ -1326,8 +1324,8 @@ impl Topology {
             if g.is_ipv4() != route.destination.ip.is_ipv4()
                 || g.is_unspecified()
                 || g.is_multicast()
-                || !(route.onlink && d.up
-                    || matches!(g, IpAddr::V6(ip) if ip.is_unicast_link_local()) && d.up
+                || !(route.onlink && up
+                    || matches!(g, IpAddr::V6(ip) if ip.is_unicast_link_local()) && up
                     || self.gateway_device(id, g, Some(d.index)).is_some())
             {
                 return Err(NetError(101));
@@ -1348,9 +1346,7 @@ impl Topology {
                 }
                 routes[at] = route;
             } else {
-                if routes.len() >= MAX_ROUTES {
-                    return Err(NetError(28));
-                }
+                routes.try_reserve(1).map_err(|_| NetError(12))?;
                 routes.push(route);
             }
         } else {

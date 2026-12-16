@@ -195,7 +195,7 @@ pub(super) struct Socket {
     groups: Cell<u32>,
     membership_allocated: Cell<bool>,
     overrun: Cell<bool>,
-    replies: SharedState<VecDeque<Datagram>>,
+    replies: SharedState<Replies>,
     read_epoch: Cell<u64>,
     readiness: Arc<trames_shared::Readiness>,
     send_buffer: Cell<i32>,
@@ -212,6 +212,42 @@ struct Datagram {
     source: [u8; 12],
     sender: [u32; 3],
 }
+/// Byte credit belongs to the receiving socket, shared by ACKs, unicast
+/// replies and group notifications. One multipart dump can retain its
+/// immutable snapshot while the reader drains the active receive window.
+#[derive(Default)]
+struct Replies {
+    ready: VecDeque<Datagram>,
+    bytes: usize,
+    dump: VecDeque<Datagram>,
+}
+impl Replies {
+    fn available(&self, capacity: usize) -> usize {
+        capacity.saturating_sub(self.bytes)
+    }
+    fn push(&mut self, packet: Datagram) {
+        self.bytes += packet.data.len();
+        self.ready.push_back(packet);
+    }
+    fn refill(&mut self, capacity: usize) {
+        while let Some(next) = self.dump.front() {
+            // A single indivisible record must still make forward progress.
+            if !self.ready.is_empty() && next.data.len() > self.available(capacity) {
+                break;
+            }
+            let packet = self.dump.pop_front().unwrap();
+            self.push(packet);
+        }
+        if self.dump.is_empty() && self.dump.capacity() != 0 {
+            self.dump = VecDeque::new();
+        }
+    }
+    fn consume(&mut self, capacity: usize) {
+        let packet = self.ready.pop_front().unwrap();
+        self.bytes -= packet.data.len();
+        self.refill(capacity);
+    }
+}
 pub(crate) use trames_kernel_net::netlink::{address, attr, message, KERNEL_ADDRESS};
 use trames_kernel_net::netlink::{decode, source};
 fn enqueue(
@@ -227,13 +263,12 @@ fn enqueue(
     let data = &data[..len];
     wakes.0.push(listener.readiness.clone());
     let mut q = listener.replies.borrow_mut();
-    if q.len() >= 128
-        || q.iter().map(|p| p.data.len()).sum::<usize>() + data.len()
-            > listener.receive_buffer.get() as usize
+    if data.len() > q.available(listener.receive_buffer.get() as usize)
+        || q.ready.try_reserve(1).is_err()
     {
         listener.overrun.set(true);
     } else {
-        q.push_back(Datagram {
+        q.push(Datagram {
             data: data.to_vec(),
             source,
             sender,
@@ -327,11 +362,11 @@ impl Socket {
             groups: Cell::new(0),
             membership_allocated: Cell::new(false),
             overrun: Cell::new(false),
-            replies: SharedState::new(VecDeque::new()),
+            replies: SharedState::default(),
             read_epoch: Cell::new(0),
             readiness: Arc::default(),
-            send_buffer: Cell::new(65536),
-            receive_buffer: Cell::new(65536),
+            send_buffer: Cell::new(trames_kernel_net::DEFAULT_SOCKET_BUFFER),
+            receive_buffer: Cell::new(trames_kernel_net::DEFAULT_SOCKET_BUFFER),
             filter: Default::default(),
             ext_ack: Cell::new(false),
             cap_ack: Cell::new(false),
@@ -522,7 +557,7 @@ impl Socket {
         if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
             return Err(NetError(95));
         }
-        if bytes.len() > MAX_TRANSFER {
+        if bytes.len() > (self.send_buffer.get() as usize).saturating_sub(32) {
             return Err(NetError(90));
         }
         if self.protocol == 15 {
@@ -559,10 +594,8 @@ impl Socket {
                 }
                 return Err(NetError(22));
             }
+            requests.try_reserve(1).map_err(|_| NetError(105))?;
             requests.push(&bytes[offset..offset + length]);
-            if requests.len() > 128 {
-                return Err(NetError(105));
-            }
             if offset + length == bytes.len() {
                 break;
             }
@@ -582,22 +615,23 @@ impl Socket {
             // Admission and commit share this reply-queue transaction. Never commit
             // a batch whose replies cannot fit, even when the reader stalls.
             let mut queue = self.replies.borrow_mut();
-            let available = MAX_BUFFER - queue.iter().map(|p| p.data.len()).sum::<usize>();
+            let available = queue.available(self.receive_buffer.get() as usize);
             let generated = crate::nftables::request(
                 &self.namespace,
                 &requests,
                 self.port.get(),
                 net_admin,
-                128 - queue.len(),
+                available / 16, // each encoded reply contains at least one nlmsghdr
                 available,
             )?;
-            let previous = queue.len();
-            queue.extend(
-                generated
-                    .into_iter()
-                    .filter_map(|data| self.kernel_reply(data)),
-            );
-            if previous != queue.len() {
+            let previous = queue.ready.len();
+            for packet in generated
+                .into_iter()
+                .filter_map(|data| self.kernel_reply(data))
+            {
+                queue.push(packet);
+            }
+            if previous != queue.ready.len() {
                 self.read_epoch.update(|n| n.wrapping_add(1));
                 wakes.0.push(self.readiness.clone());
             }
@@ -634,25 +668,30 @@ impl Socket {
                 }
             }
         }
+        let dump = requests.len() == 1 && {
+            let request = requests[0];
+            let kind = u16::from_le_bytes(request[4..6].try_into().unwrap());
+            let flags = u16::from_le_bytes(request[6..8].try_into().unwrap());
+            kind >= 16 && kind & 3 == 2 && flags & 1 != 0 && flags & 0x300 != 0
+        };
+        if dump && !self.replies.borrow().dump.is_empty() {
+            return Err(NetError(16));
+        }
         let mut replies = Vec::new();
+        let mut bytes_pending = 0usize;
         for request in requests {
-            // Bound response storage before a mutating request. Dumps remain
-            // side-effect free and are checked against the exact response size.
-            if matches!(
-                u16::from_le_bytes(request[4..6].try_into().unwrap()),
-                16 | 17 | 19 | 20 | 21 | 24 | 25 | 28 | 29 | 32 | 33
-            ) && (self.replies.borrow().len() + replies.len() >= 128
-                || self
+            let kind = u16::from_le_bytes(request[4..6].try_into().unwrap());
+            let flags = u16::from_le_bytes(request[6..8].try_into().unwrap());
+            // A successful mutation with NLM_F_ACK returns a header, errno
+            // and the original request header. No fixed per-message reserve.
+            if matches!(kind, 16 | 17 | 19 | 20 | 21 | 24 | 25 | 28 | 29 | 32 | 33)
+                && flags & 4 != 0
+                && self
                     .replies
                     .borrow()
-                    .iter()
-                    .map(|p| p.data.len())
-                    .sum::<usize>()
-                    + replies
-                        .iter()
-                        .map(|r: &Datagram| r.data.len())
-                        .sum::<usize>()
-                    > MAX_BUFFER - 512)
+                    .available(self.receive_buffer.get() as usize)
+                    .saturating_sub(bytes_pending)
+                    < 36
             {
                 return Err(NetError(105));
             }
@@ -676,32 +715,48 @@ impl Socket {
                     r.route_flags,
                 )),
             );
-            let generated = r.messages;
-            if replies.len() + generated.len() > 128 {
+            replies
+                .try_reserve(r.messages.len())
+                .map_err(|_| NetError(105))?;
+            for reply in r
+                .messages
+                .into_iter()
+                .filter_map(|data| self.kernel_reply(data))
+            {
+                bytes_pending = bytes_pending
+                    .checked_add(reply.data.len())
+                    .ok_or(NetError(105))?;
+                replies.push(reply);
+            }
+            if !dump && bytes_pending > self.receive_buffer.get() as usize {
                 return Err(NetError(105));
             }
-            replies.extend(
-                generated
-                    .into_iter()
-                    .filter_map(|reply| self.kernel_reply(reply)),
-            );
+        }
+        if replies.is_empty() {
+            return Ok(bytes.len());
         }
         let mut queued = self.replies.borrow_mut();
-        if queued.len() + replies.len() > 128
-            || queued.iter().map(|p| p.data.len()).sum::<usize>()
-                + replies
-                    .iter()
-                    .map(|r: &Datagram| r.data.len())
-                    .sum::<usize>()
-                > MAX_BUFFER
-        {
-            return Err(NetError(105));
+        let capacity = self.receive_buffer.get() as usize;
+        if dump && !queued.dump.is_empty() {
+            return Err(NetError(16));
         }
-        if !replies.is_empty() {
-            self.read_epoch.update(|n| n.wrapping_add(1));
-            wakes.0.push(self.readiness.clone());
+        if bytes_pending > queued.available(capacity) {
+            if !dump {
+                return Err(NetError(105));
+            }
+            queued.dump = replies.into();
+            queued.refill(capacity);
+        } else {
+            queued
+                .ready
+                .try_reserve(replies.len())
+                .map_err(|_| NetError(105))?;
+            for packet in replies {
+                queued.push(packet);
+            }
         }
-        queued.extend(replies);
+        self.read_epoch.update(|n| n.wrapping_add(1));
+        wakes.0.push(self.readiness.clone());
         Ok(bytes.len())
     }
     pub fn subscribe(
@@ -745,7 +800,7 @@ impl Socket {
             return Err(NetError(105));
         }
         let mut queue = self.replies.borrow_mut();
-        let packet = queue.front().ok_or(NetError(11))?;
+        let packet = queue.ready.front().ok_or(NetError(11))?;
         let bytes = &packet.data;
         let result = Received {
             ip: Default::default(),
@@ -760,7 +815,7 @@ impl Socket {
             address: None,
         };
         if flags & MSG_PEEK == 0 {
-            queue.pop_front();
+            queue.consume(self.receive_buffer.get() as usize);
         }
         Ok(result)
     }
@@ -769,7 +824,7 @@ impl Socket {
     }
     pub fn poll(&self, events: u16) -> Result<u16> {
         Ok((if self.overrun.get() { 8 } else { 0 })
-            | (if self.replies.borrow().is_empty() {
+            | (if self.replies.borrow().ready.is_empty() {
                 0
             } else {
                 events & 1
@@ -780,10 +835,12 @@ impl Socket {
         match (level, name) {
             (1, 16) => self.pass_credentials.set(value != 0),
             (1, 29 | 35 | 63 | 64) => self.timestamp.set(if value != 0 { name } else { 0 }),
-            (1, 7) if value > 0 => self.send_buffer.set(value.clamp(4096, MAX_BUFFER as i32)),
-            (1, 8) if value > 0 => self
+            (1, 7 | 32) => self
+                .send_buffer
+                .set(crate::socket_buffer_size(name, value) as i32),
+            (1, 8 | 33) => self
                 .receive_buffer
-                .set(value.clamp(4096, MAX_BUFFER as i32)),
+                .set(crate::socket_buffer_size(name, value) as i32),
             (270, 1 | 2) if (1..=32).contains(&value) => {
                 let group = 1u32 << (value - 1);
                 if group & !self.supported_groups() != 0 {
@@ -1097,19 +1154,74 @@ mod tests {
         assert_eq!(s.poll(1), Ok(0));
     }
     #[test]
-    fn reply_and_request_limits_fail_without_appending_partial_results() {
+    fn packed_requests_and_replies_use_byte_credit_without_a_record_limit() {
         let s = Socket::new(Arc::new(Namespace::default()), None, 3, 0).unwrap();
-        let request = message(18, 0x301, 1, 0, &[0; 16]);
+        let request = message(1, 5, 77, 0, &[]);
+        let packed = request.repeat(257);
+        assert_eq!(s.send_bytes(&packed, 0, None), Ok(packed.len()));
+        assert_eq!(s.replies.borrow().ready.len(), 257);
+        assert_eq!(s.replies.borrow().bytes, 257 * 36);
+        s.set_option(1, 8, 1024).unwrap();
+        assert_eq!(s.get_option(1, 8), Ok(2304));
+        assert_eq!(s.send_bytes(&request, 0, None), Err(NetError(105)));
+        for _ in 0..257 {
+            assert_eq!(s.recv(0, MSG_PEEK).unwrap().length, 36);
+            assert_eq!(s.recv(4, 0).unwrap().length, 36);
+        }
+        assert_eq!(s.replies.borrow().bytes, 0);
         assert_eq!(
-            s.send_bytes(&request.repeat(129), 0, None),
+            s.send_bytes(&request.repeat(65), 0, None),
             Err(NetError(105))
         );
         assert_eq!(s.poll(1), Ok(0));
-        for _ in 0..64 {
-            s.send_bytes(&request, 0, None).unwrap();
+        s.send_bytes(&request.repeat(64), 0, None).unwrap();
+        assert_eq!(s.replies.borrow().bytes, 2304);
+        s.set_option(1, 7, 1).unwrap();
+        assert_eq!(
+            s.send_bytes(&request.repeat(287), 0, None),
+            Err(NetError(90))
+        );
+    }
+    #[test]
+    fn netlink_send_bound_follows_the_socket_buffer_and_native_header_allowance() {
+        for kind in [2, 3] {
+            let s = Socket::new(Arc::new(Namespace::default()), None, kind, 0).unwrap();
+            for option in [7, 8] {
+                assert_eq!(s.get_option(1, option), Ok(212_992));
+                s.set_option(1, option, 1 << 20).unwrap();
+                assert_eq!(s.get_option(1, option), Ok(2 << 20));
+            }
+            s.set_option(1, 7, 1).unwrap();
+            for length in [4575usize, 4576, 4577] {
+                let mut request = vec![0; length];
+                request[..4].copy_from_slice(&(length as u32).to_le_bytes());
+                request[4..6].copy_from_slice(&1u16.to_le_bytes());
+                request[6..8].copy_from_slice(&1u16.to_le_bytes());
+                let expected = if length <= 4576 {
+                    Ok(length)
+                } else {
+                    Err(NetError(90))
+                };
+                assert_eq!(s.send_bytes(&request, 0, None), expected);
+            }
         }
-        assert_eq!(s.replies.borrow().len(), 128);
-        assert_eq!(s.send_bytes(&request, 0, None), Err(NetError(105)));
-        assert_eq!(s.replies.borrow().len(), 128);
+    }
+    #[test]
+    fn multicast_charges_bytes_and_releases_them_only_on_consumption() {
+        let s = Socket::new(Arc::new(Namespace::default()), None, 3, 0).unwrap();
+        s.set_option(1, 8, 1200).unwrap();
+        let mut wakes = Notifications::default();
+        for _ in 0..151 {
+            enqueue(&s, &[0; 16], source(0, 1), [0; 3], &mut wakes);
+        }
+        assert_eq!(s.replies.borrow().ready.len(), 150);
+        assert_eq!(s.poll(1), Ok(9));
+        assert_eq!(s.get_option(1, 4), Ok(105));
+        s.recv(10, MSG_PEEK).unwrap();
+        assert_eq!(s.replies.borrow().bytes, 2400);
+        s.recv(0, 0).unwrap();
+        enqueue(&s, &[0; 16], source(0, 1), [0; 3], &mut wakes);
+        assert_eq!(s.replies.borrow().bytes, 2400);
+        assert_eq!(s.get_option(1, 4), Ok(0));
     }
 }

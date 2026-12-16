@@ -5,14 +5,19 @@ use crate::{NetError, Result};
 /// Linux listen(2) compares the signed syscall argument as an unsigned int.
 /// A namespace may adjust this without resizing any established queue.
 pub const SOMAXCONN: i32 = 4096;
+/// Threshold for eager protocol storage. Larger queues grow with live bytes.
 pub const MAX_BUFFER: usize = 256 * 1024;
+/// Default sk_sndbuf/sk_rcvbuf and ordinary wmem_max/rmem_max profile.
+/// The latter bounds the request, before Linux doubles the advertised value.
+pub const DEFAULT_SOCKET_BUFFER: i32 = 212_992;
+pub const SOCKET_BUFFER_MAX: usize = 4 * 1024 * 1024;
 pub const MAX_TRANSFER: usize = 1024 * 1024;
 // Linux treats the requested int as unsigned, clamps it, then doubles it.
 pub fn socket_buffer_size(option: u32, value: i32) -> usize {
     let requested = if matches!(option, 32 | 33) {
         value.clamp(0, i32::MAX / 2) as usize
     } else {
-        (value as u32 as usize).min(MAX_BUFFER / 2)
+        (value as u32 as usize).min(SOCKET_BUFFER_MAX)
     };
     (2 * requested).max(if matches!(option, 8 | 33) { 2304 } else { 4608 })
 }
@@ -72,7 +77,8 @@ mod tests {
     fn forced_buffers_use_signed_limits_and_distinct_minima() {
         for (option, minimum) in [(7, 4608), (8, 2304)] {
             let force = option + 25;
-            assert_eq!(socket_buffer_size(option, -1), MAX_BUFFER);
+            assert_eq!(socket_buffer_size(option, -1), 2 * SOCKET_BUFFER_MAX);
+            assert_eq!(socket_buffer_size(option, 1 << 20), 2 << 20);
             assert_eq!(socket_buffer_size(force, -1), minimum);
             assert_eq!(socket_buffer_size(option, 0), minimum);
             assert_eq!(socket_buffer_size(option, 5000), 10_000);

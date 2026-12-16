@@ -491,7 +491,7 @@ fn managed_marked_tcp_delivers_original_stream_and_live_prohibit_blocks_writes()
 }
 
 #[test]
-fn loopback_aliases_share_a_prefix_route_and_leave_room_to_restore_ipv6() {
+fn loopback_aliases_share_a_prefix_route_and_restore_ipv6_after_growth() {
     let n = Network::virtual_network(&Fabric::new().unwrap(), 2, NetworkMode::Full).unwrap();
     let ns = n.namespace_id();
     let mut g = n.1.graph.write().unwrap();
@@ -525,7 +525,9 @@ fn loopback_aliases_share_a_prefix_route_and_leave_room_to_restore_ipv6() {
             .unwrap();
     }
     let extra = address(ip("203.0.113.1"), 32);
-    assert_eq!(g.address(ns, 1, extra, true, false), Err(NetError(28)));
+    g.address(ns, 1, extra, true, false).unwrap();
+    assert_eq!(g.address(ns, 1, extra, true, false), Err(NetError(17)));
+    g.address(ns, 1, extra, true, true).unwrap();
     g.address(ns, 1, localhost, true, false).unwrap();
     drop(g);
     n.set_loopback_up(false).unwrap();
@@ -769,4 +771,137 @@ fn ipv6_hdrincl_delivers_guest_transport_and_rejects_short_headers() {
     transport.set_option(41, 36, 1).unwrap();
     assert_eq!(transport.send(&packet, 0, route), Ok(packet.len()));
     assert_eq!(udp.recv(16, 0).unwrap().data, b"ipv6");
+}
+
+#[test]
+fn topology_growth_reaches_wildcard_sockets_and_large_multipart_dumps() {
+    let n = Network::managed_uplink(NetworkMode::Full).unwrap();
+    let ns = n.namespace_id();
+    let wildcard = n.socket(2, 2, 0).unwrap();
+    wildcard.bind("0.0.0.0:32100".parse().unwrap()).unwrap();
+    let alias = |host: u8| Address {
+        ip: [192, 0, 2, host].into(),
+        prefix: 32,
+    };
+    let route = |host: u8| PolicyRoute {
+        route: Route {
+            onlink: false,
+            destination: Address {
+                ip: [203, 0, 113, host].into(),
+                prefix: 32,
+            },
+            device: 1,
+            gateway: None,
+            metric: 0,
+            protocol: 3,
+        },
+        kind: 1,
+    };
+    let selector = |mark: u32| Rule {
+        family: 2,
+        destination: None,
+        priority: mark,
+        table: 1160,
+        action: 1,
+        mark,
+        mask: u32::MAX,
+        input: None,
+        output: None,
+        uid: None,
+        invert: false,
+    };
+    let counts = {
+        let mut g = n.1.graph.write().unwrap();
+        for host in 1..=160u8 {
+            g.address(ns, 1, alias(host), true, false).unwrap();
+            g.policy_route(ns, 254, route(host), true, false, true)
+                .unwrap();
+            g.policy_route(ns, 1000 + host as u32, route(host), true, false, true)
+                .unwrap();
+        }
+        for host in 1..160 {
+            g.policy_route(ns, 1160, route(host), true, false, true)
+                .unwrap();
+        }
+        for mark in (1..=640).rev() {
+            g.policy_rule(ns, selector(mark), true, true, true).unwrap();
+        }
+        let rules = g.policy_rules(ns, 2);
+        assert!(rules.windows(2).all(|r| r[0].priority <= r[1].priority));
+        assert_eq!(
+            g.policy_rule(ns, selector(640), true, true, true),
+            Err(NetError(17))
+        );
+        assert_eq!(
+            g.policy_route(ns, 1160, route(160), true, false, true),
+            Err(NetError(17))
+        );
+        let mut prohibit = route(160);
+        prohibit.kind = 8;
+        g.policy_route(ns, 1160, prohibit, true, true, false)
+            .unwrap();
+        let context = crate::netdev::RouteContext {
+            mark: 640,
+            ..Default::default()
+        };
+        assert_eq!(
+            g.source_for(ns, route(160).route.destination.ip, context),
+            Err(NetError(13))
+        );
+        let addresses = g
+            .devices(ns)
+            .iter()
+            .map(|d| d.addresses.iter().filter(|a| a.ip.is_ipv4()).count())
+            .sum::<usize>();
+        let routes = g
+            .policy_routes(ns)
+            .iter()
+            .filter(|(_, e)| e.route.destination.ip.is_ipv4())
+            .count();
+        [(22, addresses), (26, routes), (34, rules.len())]
+    };
+    let tx = n.socket(2, 2, 0).unwrap();
+    let target = SocketAddr::new(alias(160).ip, 32100);
+    assert_eq!(tx.send(b"last-alias", 0, Some(target)), Ok(10));
+    assert_eq!(wildcard.recv(64, 0).unwrap().data, b"last-alias");
+    let nl = n.socket(16, 3, 0).unwrap();
+    nl.set_option(1, 8, 1).unwrap();
+    for (kind, expected) in counts {
+        let request = netlink::message(kind, 0x301, 123, 0, &[2]);
+        nl.send_bytes(&request, 0, None).unwrap();
+        assert_eq!(nl.send_bytes(&request, 0, None), Err(NetError(16)));
+        let mut seen = 0;
+        loop {
+            let peek = nl.recv(16, MSG_PEEK).unwrap();
+            let r = nl.recv(4096, 0).unwrap();
+            assert_eq!(peek.data, r.data[..16]);
+            assert_eq!(&r.data[8..12], &123u32.to_le_bytes());
+            let record = u16::from_le_bytes(r.data[4..6].try_into().unwrap());
+            if record == 3 {
+                break;
+            }
+            assert_eq!(record, kind - 2);
+            seen += 1;
+        }
+        assert_eq!(seen, expected);
+        assert_eq!(nl.poll(1), Ok(0));
+    }
+    let mut g = n.1.graph.write().unwrap();
+    g.policy_rule(ns, selector(640), false, false, true)
+        .unwrap();
+    let mut removed = route(160);
+    removed.kind = 8;
+    g.policy_route(ns, 1160, removed, false, false, false)
+        .unwrap();
+    assert_eq!(
+        g.policy_route(ns, 1160, removed, false, false, false),
+        Err(NetError(3))
+    );
+    g.policy_route(ns, 254, route(160), false, false, false)
+        .unwrap();
+    g.address(ns, 1, alias(160), false, false).unwrap();
+    assert_eq!(
+        g.address(ns, 1, alias(160), false, false),
+        Err(NetError(99))
+    );
 }

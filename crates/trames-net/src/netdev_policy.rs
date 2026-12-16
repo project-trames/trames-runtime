@@ -146,11 +146,10 @@ impl Topology {
             if exclusive && rules.contains(&rule) {
                 return Err(NetError(17));
             }
-            if rules.len() >= 512 {
-                return Err(NetError(28));
-            }
-            rules.push(rule);
-            rules.sort_by_key(|r| r.priority);
+            rules.try_reserve(1).map_err(|_| NetError(12))?;
+            let at =
+                rules.partition_point(|r| (r.family, r.priority) <= (rule.family, rule.priority));
+            rules.insert(at, rule);
         } else {
             let i = rules
                 .iter()
@@ -242,13 +241,14 @@ impl Topology {
             return Err(NetError(22));
         }
         if !matches!(entry.kind, 6..=9) {
-            let d = self.device(id, route.device)?;
+            let d = self.devices.get(&(id, route.device)).ok_or(NetError(19))?;
+            let up = self.device_up(d);
             if let Some(g) = route.gateway.filter(|_| add) {
                 if g.is_multicast()
                     || g.is_unspecified()
-                    || !(route.onlink && d.up
+                    || !(route.onlink && up
                         || self.gateway_device(id, g, Some(d.index)).is_some()
-                        || matches!(g, IpAddr::V6(ip) if ip.is_unicast_link_local()) && d.up)
+                        || matches!(g, IpAddr::V6(ip) if ip.is_unicast_link_local()) && up)
                 {
                     return Err(NetError(101));
                 }
@@ -256,13 +256,17 @@ impl Topology {
         }
         let policy = &mut self.spaces.get_mut(&id).unwrap().policy;
         let tables = &mut policy.tables;
-        if !add && !tables.contains_key(&table) {
-            return Err(NetError(3));
-        }
-        if add && !tables.contains_key(&table) && tables.len() >= 128 {
-            return Err(NetError(28));
-        }
-        let routes = tables.entry(table).or_default();
+        let routes = match tables.entry(table) {
+            alloc::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            alloc::collections::btree_map::Entry::Vacant(e) => {
+                if !add {
+                    return Err(NetError(3));
+                }
+                let mut first = Vec::new();
+                first.try_reserve(1).map_err(|_| NetError(12))?;
+                e.insert(first)
+            }
+        };
         let at = routes.iter().position(|r| {
             r.route.destination == route.destination && r.route.metric == route.metric
         });
@@ -273,9 +277,7 @@ impl Topology {
                 }
                 routes[i] = entry;
             } else {
-                if routes.len() >= MAX_ROUTES {
-                    return Err(NetError(28));
-                }
+                routes.try_reserve(1).map_err(|_| NetError(12))?;
                 routes.push(entry);
             }
         } else {
