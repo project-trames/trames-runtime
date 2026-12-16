@@ -8,17 +8,22 @@ use core::{
     sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Accounts(BTreeMap<u32, Arc<AtomicU32>>);
 
 /// Per-namespace directory for additional creator UIDs only. This is an
 /// allocation-capable object transaction, never a short spin critical section.
 /// Neither acquisition nor rollback holds two directories at once.
 pub trait Registry: Default {
-    fn with<T>(&self, f: impl FnOnce(&mut Accounts) -> T) -> T;
+    /// Directory edits can replay on contention. Never charge a published
+    /// counter or perform other externally visible work inside the edit.
+    fn with<T>(&self, f: impl Fn(&mut Accounts) -> T) -> T;
+    fn inspect<T>(&self, f: impl Fn(&Accounts) -> T) -> T {
+        self.with(|accounts| f(accounts))
+    }
 }
 impl Registry for RefCell<Accounts> {
-    fn with<T>(&self, f: impl FnOnce(&mut Accounts) -> T) -> T {
+    fn with<T>(&self, f: impl Fn(&mut Accounts) -> T) -> T {
         f(&mut self.borrow_mut())
     }
 }
@@ -117,21 +122,7 @@ impl<R: Registry> Limits<R> {
             bucket.increment(&bucket.used)?;
             None
         } else {
-            Some(bucket.others.with(|users| {
-                let count = match users.0.get(&uid) {
-                    Some(count) => {
-                        bucket.increment(count)?;
-                        count.clone()
-                    }
-                    None => {
-                        let count = Arc::new(AtomicU32::new(0));
-                        bucket.increment(&count)?;
-                        users.0.insert(uid, count.clone());
-                        count
-                    }
-                };
-                Ok::<_, u32>((uid, count))
-            })?)
+            Some((uid, bucket.acquire_other(uid)?))
         };
         Ok(Charge {
             limits: self.clone(),
@@ -175,6 +166,41 @@ impl<R: Registry> Limits<R> {
             });
         }
         Ok(Charges(charges))
+    }
+}
+
+impl<R: Registry> Bucket<R> {
+    fn acquire_other(&self, uid: u32) -> Result<Arc<AtomicU32>> {
+        let mut found = self.others.inspect(|users| users.0.get(&uid).cloned());
+        loop {
+            if let Some(count) = found {
+                // Zero retires this exact counter. If the last release won
+                // the race, the UID needs a new entry, never a resurrection.
+                match count.try_update(Relaxed, Relaxed, |n| {
+                    (n != 0 && n < self.maximum.load(Relaxed)).then(|| n + 1)
+                }) {
+                    Ok(_) => return Ok(count),
+                    Err(0) => {}
+                    Err(_) => return Err(28),
+                }
+            }
+            // Publish the first receipt with its entry. Discarded directory
+            // versions only hold a private candidate, so no rollback is due.
+            let candidate = Arc::new(AtomicU32::new(1));
+            found = self.others.with(|users| {
+                if let Some(live) = users.0.get(&uid).filter(|n| n.load(Relaxed) != 0) {
+                    return Ok(Some(live.clone()));
+                }
+                if self.maximum.load(Relaxed) == 0 {
+                    return Err(28u32);
+                }
+                users.0.insert(uid, candidate.clone());
+                Ok(None)
+            })?;
+            if found.is_none() {
+                return Ok(candidate);
+            }
+        }
     }
 }
 

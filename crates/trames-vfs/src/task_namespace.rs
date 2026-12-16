@@ -4,16 +4,17 @@
 use super::*;
 use core::sync::atomic::AtomicBool;
 use linux_namespace::NamespaceHandle;
-use std::sync::Mutex;
 use task_credentials::namespace::transition::{Join, Sharing, FILES, FS, SYSVSEM};
+use trames_shared::state::Slot;
 
 /// Cold original task binding. Only actual membership commits publish here;
 /// normal worker operations use their retained handles without a version check.
 #[derive(Default)]
 pub(super) struct Publication {
-    pending: Mutex<Option<Bindings>>,
+    pending: Slot<Option<Arc<Bindings>>>,
     dirty: AtomicBool,
 }
+#[derive(Clone)]
 struct Bindings {
     credentials: Credentials,
     files: SharedFiles,
@@ -72,21 +73,24 @@ impl Bindings {
 }
 impl Publication {
     fn publish(&self, bindings: Bindings) {
-        let old = {
-            let mut pending = self.pending.lock().unwrap();
-            let old = pending.replace(bindings);
+        let next = Arc::new(bindings);
+        let old = self.pending.with(|pending| {
+            let old = pending.replace(next);
             self.dirty.store(true, Ordering::Release);
             old
-        };
+        });
         drop(old);
     }
     fn take(&self) -> Option<Bindings> {
         if !self.dirty.load(Ordering::Acquire) {
             return None;
         }
-        let mut pending = self.pending.lock().unwrap();
-        self.dirty.store(false, Ordering::Relaxed);
-        pending.take()
+        self.pending
+            .with(|pending| {
+                self.dirty.store(false, Ordering::Relaxed);
+                pending.take()
+            })
+            .map(Arc::unwrap_or_clone)
     }
 }
 
@@ -158,7 +162,7 @@ impl Vfs {
     pub fn host_files_context(&self) -> Self {
         let mut view = self.clone_with_resources(true, true);
         if let Some(publication) = self.task_namespace_publication.get() {
-            if let Some(bindings) = publication.pending.lock().unwrap().as_ref() {
+            if let Some(bindings) = publication.pending.load() {
                 bindings.install_shared(&mut view);
                 view.fds = DescriptorTable::observe(bindings.files.clone());
                 view.context = bindings.context.observe(view.mount_registry.clone());

@@ -2,25 +2,27 @@
 //! Guest identities only. They never change the containing app's host identity.
 use super::*;
 use task_credentials::inspection::{Inspection, Mode};
+use trames_shared::state::Slot;
 
 /// One original task's objective credentials. Observers take one coherent
 /// record; ordinary caller-side file/network checks use their retained value.
 #[derive(Default)]
 pub struct CredentialState {
-    current: std::sync::RwLock<Published>,
+    current: Slot<Arc<Published>>,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Published {
     credentials: Credentials,
     pidfd: Option<PidfdResources>,
 }
-pub struct CredentialRead<'a>(std::sync::RwLockReadGuard<'a, Published>);
-impl core::ops::Deref for CredentialRead<'_> {
+pub struct CredentialRead(Arc<Published>);
+impl core::ops::Deref for CredentialRead {
     type Target = Credentials;
     fn deref(&self) -> &Credentials {
         &self.0.credentials
     }
 }
+#[derive(Clone)]
 struct PidfdResources {
     memory: Option<trames_memory::TransferTarget>,
     namespaces: SharedNamespaceSnapshot,
@@ -42,18 +44,20 @@ impl PidfdResources {
 impl CredentialState {
     pub fn new(credentials: Credentials) -> Self {
         Self {
-            current: std::sync::RwLock::new(Published {
+            current: Slot::new(Arc::new(Published {
                 credentials,
                 pidfd: None,
-            }),
+            })),
         }
     }
-    pub fn read(&self) -> CredentialRead<'_> {
-        CredentialRead(self.current.read().unwrap())
+    pub fn read(&self) -> CredentialRead {
+        CredentialRead(self.current.load())
     }
     pub fn publish(&self, credentials: &Credentials) {
         let next = credentials.clone();
-        let old = core::mem::replace(&mut self.current.write().unwrap().credentials, next);
+        let old = self
+            .current
+            .edit(|current| core::mem::replace(&mut current.credentials, next));
         drop(old);
     }
     /// Publish Files, namespace membership and mm at the same credential boundary as
@@ -92,24 +96,23 @@ impl CredentialState {
             dumpable,
         };
         let credentials = credentials.clone();
-        let mut current = self.current.write().unwrap();
-        // Namespace/Files-only updates retain the image only if the mm is
-        // unchanged. Publish the new tuple under a single object guard.
-        if next.memory.is_none() {
-            next.memory = current
-                .pidfd
-                .as_mut()
-                .filter(|old| Arc::ptr_eq(&old.dumpable.0, &next.dumpable.0))
-                .and_then(|old| old.memory.take());
-        }
-        let old = core::mem::replace(
-            &mut *current,
-            Published {
-                credentials,
-                pidfd: Some(next),
-            },
-        );
-        drop(current);
+        let old = self.current.edit(|current| {
+            // A Files-only update retains the image of this exact mm.
+            if next.memory.is_none() {
+                next.memory = current
+                    .pidfd
+                    .as_mut()
+                    .filter(|old| Arc::ptr_eq(&old.dumpable.0, &next.dumpable.0))
+                    .and_then(|old| old.memory.take());
+            }
+            core::mem::replace(
+                current,
+                Published {
+                    credentials,
+                    pidfd: Some(next),
+                },
+            )
+        });
         drop(old);
     }
     pub fn admit_process_memory(
@@ -155,10 +158,14 @@ impl CredentialState {
         into: &SharedFiles,
         require_cap: bool,
     ) -> Result<u32> {
-        self.with_resources(caller, same_group, require_cap, Mode::Real, |resources| {
-            let files = resources.table.upgrade().ok_or(Errno(3))?;
-            into.receive_pidfd_slot(&files, fd)
-        })
+        // Only the source lookup can be repeated. Never install a descriptor
+        // until the permission and Files observation has been validated.
+        let slot =
+            self.with_resources(caller, same_group, require_cap, Mode::Real, |resources| {
+                let files = resources.table.upgrade().ok_or(Errno(3))?;
+                SharedFiles::capture_pidfd_slot(&files, fd)
+            })?;
+        into.install_slot(slot)
     }
     pub fn pidfd_namespaces(
         &self,
@@ -190,42 +197,54 @@ impl CredentialState {
         same_group: bool,
         require_cap: bool,
         mode: Mode,
-        accept: impl FnOnce(&PidfdResources) -> Result<T>,
+        accept: impl Fn(&PidfdResources) -> Result<T>,
     ) -> Result<T> {
-        let current = self.current.read().unwrap();
-        let target = &current.credentials;
-        let resources = current.pidfd.as_ref().ok_or(Errno(3))?;
-        let access = Inspection {
-            mode,
-            same_group,
-            require_cap,
-            dumpable: resources.dumpable.get(),
-            mm_namespace: Some(&resources.dumpable.0.namespace),
-        };
-        if !caller.may_inspect(target, access, || {
-            caller.landlock.contains(&target.landlock)
-        }) {
-            return Err(match mode {
-                Mode::Filesystem => Errno(13),
-                Mode::Real => Errno(1),
-            });
+        // The pinned publication cannot be modified in place. If exec or
+        // unshare wins during capture, release the uncommitted handles and
+        // repeat the check against the new identity and original resources.
+        loop {
+            let current = self.current.load();
+            let result = (|| {
+                let target = &current.credentials;
+                let resources = current.pidfd.as_ref().ok_or(Errno(3))?;
+                let access = Inspection {
+                    mode,
+                    same_group,
+                    require_cap,
+                    dumpable: resources.dumpable.get(),
+                    mm_namespace: Some(&resources.dumpable.0.namespace),
+                };
+                if !caller.may_inspect(target, access, || {
+                    caller.landlock.contains(&target.landlock)
+                }) {
+                    return Err(match mode {
+                        Mode::Filesystem => Errno(13),
+                        Mode::Real => Errno(1),
+                    });
+                }
+                accept(resources)
+            })();
+            if self.current.with(|now| Arc::ptr_eq(now, &current)) {
+                return result;
+            }
         }
-        accept(resources)
     }
     /// Directory/bootstrap compatibility; both signal target IDs change together.
     pub fn publish_signal_ids(&self, uid: u32, suid: u32) {
-        let credentials = &mut self.current.write().unwrap().credentials;
-        credentials.uid = uid;
-        credentials.suid = suid;
+        self.current.edit(|current| {
+            current.credentials.uid = uid;
+            current.credentials.suid = suid;
+        });
     }
     pub fn publish_kill_permission(&self, allowed: bool) {
-        let credentials = &mut self.current.write().unwrap().credentials;
         let bit = 1 << capabilities::KILL;
-        if allowed {
-            credentials.caps.effective |= bit;
-        } else {
-            credentials.caps.effective &= !bit;
-        }
+        self.current.edit(|current| {
+            if allowed {
+                current.credentials.caps.effective |= bit;
+            } else {
+                current.credentials.caps.effective &= !bit;
+            }
+        });
     }
 }
 
@@ -1109,6 +1128,30 @@ impl Vfs {
 
 #[cfg(test)]
 mod process_transfer_tests {
+    #[test]
+    fn pidfd_capture_rechecks_replaced_credentials_before_install() {
+        let vfs = Vfs::default();
+        let user = Credentials::user(1000, 1000);
+        let state = CredentialState::new(user.clone());
+        state.publish_pidfd_resources(
+            &user,
+            &vfs.shared_files(),
+            Dumpable::default(),
+            vfs.pidfd_namespace_source(),
+        );
+        let pinned = state.read();
+        let attempts = core::cell::Cell::new(0);
+        let captured = state.with_resources(&user, false, false, Mode::Real, |_| {
+            attempts.set(attempts.get() + 1);
+            state.publish_signal_ids(2222, 2222);
+            Ok(42)
+        });
+        assert_eq!(captured, Err(Errno(1)));
+        assert_eq!(attempts.get(), 1);
+        assert_eq!((pinned.uid, pinned.suid), (1000, 1000));
+        let after = state.read();
+        assert_eq!((after.uid, after.suid), (2222, 2222));
+    }
     use super::*;
     #[test]
     fn nondumpable_proc_fd_search_keeps_the_same_thread_group_exception() {

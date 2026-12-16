@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Sideband records describe actual guest identities, names and mapped bytes.
 use super::*;
-use std::sync::RwLock;
 
 #[derive(Clone)]
 pub(crate) struct ImageSource(
-    pub(crate) Arc<RwLock<Option<Arc<crate::proc_source::ProcessImage>>>>,
+    pub(crate) crate::proc_source::Images,
     pub(crate) Arc<AtomicU64>,
 );
 #[derive(Clone)]
@@ -26,7 +25,7 @@ pub(super) struct Seen {
 }
 impl ImageSource {
     pub fn current(&self) -> Option<Image> {
-        let image = self.0.read().unwrap().clone()?;
+        let image = self.0.load()?;
         Some(Image {
             identity: image.identity,
             exec: self.1.load(Ordering::Relaxed),

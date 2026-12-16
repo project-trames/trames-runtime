@@ -2,8 +2,8 @@
 //! Guest Landlock ruleset descriptions and immutable per-thread policy layers.
 use super::*;
 use core::fmt;
-use std::sync::Mutex;
 use trames_memory::CpuMemory;
+use trames_shared::{collections::CatalogMap, state::Catalog};
 
 pub(super) const EXECUTE: u64 = 1 << 0;
 pub(super) const WRITE_FILE: u64 = 1 << 1;
@@ -34,13 +34,13 @@ pub(super) struct Ruleset {
     fs: u64,
     net: u64,
     scopes: u64,
-    rules: Mutex<Rules>,
+    rules: Catalog<Rules>,
 }
 
 #[derive(Clone, Default)]
 struct Rules {
-    paths: BTreeMap<u64, u64>,
-    ports: BTreeMap<u16, u64>,
+    paths: CatalogMap<u64, u64>,
+    ports: CatalogMap<u16, u64>,
 }
 
 struct Layer {
@@ -96,7 +96,7 @@ impl Domain {
             handled_fs: ruleset.fs | previous.map_or(0, |layer| layer.handled_fs),
             handled_net: ruleset.net | previous.map_or(0, |layer| layer.handled_net),
             handled_scopes: ruleset.scopes | previous.map_or(0, |layer| layer.handled_scopes),
-            rules: ruleset.rules.lock().unwrap().clone(),
+            rules: ruleset.rules.inspect(Clone::clone),
         };
         Ok(Self(Some(Arc::new(layer))))
     }
@@ -442,20 +442,21 @@ impl Vfs {
                         {
                             return Err(Errno(22));
                         }
-                        *ruleset
-                            .rules
-                            .lock()
-                            .unwrap()
-                            .paths
-                            .entry(node.identity)
-                            .or_default() |= access;
+                        let identity = node.identity;
+                        ruleset.rules.edit(|rules| {
+                            let previous = rules.paths.get(&identity).copied().unwrap_or(0);
+                            rules.paths.insert(identity, previous | access);
+                        });
                     }
                     2 => {
                         let raw = memory.read_array::<16>(args[2]).map_err(|_| Errno(14))?;
                         let access = word(&raw);
                         Self::landlock_validate_rule(access, ruleset.net)?;
                         let port = u16::try_from(word(&raw[8..])).map_err(|_| Errno(22))?;
-                        *ruleset.rules.lock().unwrap().ports.entry(port).or_default() |= access;
+                        ruleset.rules.edit(|rules| {
+                            let previous = rules.ports.get(&port).copied().unwrap_or(0);
+                            rules.ports.insert(port, previous | access);
+                        });
                     }
                     _ => return Err(Errno(22)),
                 }
@@ -659,7 +660,7 @@ mod tests {
                     fs: TRUNCATE,
                     net: 0,
                     scopes: 0,
-                    rules: Mutex::default(),
+                    rules: Catalog::default(),
                 })
                 .unwrap();
         };

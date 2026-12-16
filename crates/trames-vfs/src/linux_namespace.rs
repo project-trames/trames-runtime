@@ -107,10 +107,30 @@ struct UtsFamily {
     // belong to each UTS namespace, notifications span this guest kernel.
     changes: [trames_shared::Published<Arc<readiness::ProcEvents>>; 2],
 }
+// Linux __NEW_UTS_LEN. The explicit length preserves embedded NULs
+// supplied to sethostname/setdomainname until a sysctl string write.
+#[derive(Clone, Copy)]
+struct UtsName {
+    bytes: [u8; 64],
+    len: u8,
+}
+impl UtsName {
+    fn new(input: &[u8]) -> Self {
+        let mut bytes = [0; 64];
+        bytes[..input.len()].copy_from_slice(input);
+        Self {
+            bytes,
+            len: input.len() as u8,
+        }
+    }
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+}
 struct Uts {
     pub(super) user_namespace: UserNamespace,
     inode: u64,
-    names: std::sync::Mutex<[Vec<u8>; 2]>,
+    names: trames_shared::state::Slot<[UtsName; 2]>,
     _charge: Option<NamespaceCharge>,
     family: Arc<UtsFamily>,
 }
@@ -118,16 +138,19 @@ struct Uts {
 pub struct UtsNamespace(Arc<Uts>);
 impl Default for UtsNamespace {
     fn default() -> Self {
-        Self::new([b"trames".to_vec(), b"(none)".to_vec()], Arc::default())
-            .expect("initial UTS namespace")
+        Self::new(
+            [UtsName::new(b"trames"), UtsName::new(b"(none)")],
+            Arc::default(),
+        )
+        .expect("initial UTS namespace")
     }
 }
 impl UtsNamespace {
-    fn new(names: [Vec<u8>; 2], family: Arc<UtsFamily>) -> Result<Self> {
+    fn new(names: [UtsName; 2], family: Arc<UtsFamily>) -> Result<Self> {
         Self::with_owner(names, family, UserNamespace::default(), None)
     }
     fn with_owner(
-        names: [Vec<u8>; 2],
+        names: [UtsName; 2],
         family: Arc<UtsFamily>,
         user_namespace: UserNamespace,
         charge: Option<NamespaceCharge>,
@@ -136,7 +159,7 @@ impl UtsNamespace {
         Ok(Self(Arc::new(Uts {
             user_namespace,
             inode,
-            names: std::sync::Mutex::new(names),
+            names: trames_shared::state::Slot::new(names),
             _charge: charge,
             family,
         })))
@@ -145,7 +168,11 @@ impl UtsNamespace {
         self.0.inode
     }
     pub fn name(&self, domain: bool) -> Vec<u8> {
-        self.0.names.lock().unwrap()[usize::from(domain)].clone()
+        self.0
+            .names
+            .with(|names| names[usize::from(domain)])
+            .as_bytes()
+            .to_vec()
     }
     pub(super) fn watch_name(&self, domain: bool) -> Arc<readiness::ProcWatch> {
         self.0.family.changes[usize::from(domain)]
@@ -158,25 +185,32 @@ impl UtsNamespace {
         }
     }
     pub(super) fn write_sysctl(&self, domain: bool, bytes: &[u8], offset: &mut u64) {
-        let mut names = self.0.names.lock().unwrap();
-        let name = &mut names[usize::from(domain)];
-        let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-        if !bytes.is_empty() && *offset <= len as u64 {
-            name.truncate(*offset as usize);
-            let room = 64 - name.len();
-            name.extend(
-                bytes
-                    .iter()
-                    .copied()
-                    .take(room)
-                    .take_while(|&b| b != 0 && b != b'\n'),
-            );
+        if bytes.is_empty() || *offset > 64 {
+            return;
+        }
+        let start = *offset as usize;
+        let input = &bytes[..bytes.len().min(64 - start)];
+        let end = input
+            .iter()
+            .position(|&b| b == 0 || b == b'\n')
+            .unwrap_or(input.len());
+        let suffix = UtsName::new(&input[..end]);
+        let written = self.0.names.with(|names| {
+            let name = &mut names[usize::from(domain)];
+            if start > name.len as usize || name.bytes[..start].contains(&0) {
+                return false;
+            }
+            name.bytes[start..start + end].copy_from_slice(suffix.as_bytes());
+            name.len = (start + end) as u8;
+            true
+        });
+        if written {
             *offset += bytes.len() as u64;
         }
     }
     fn copy(&self, owner: UserNamespace, charge: NamespaceCharge) -> Result<Self> {
         Self::with_owner(
-            self.0.names.lock().unwrap().clone(),
+            self.0.names.get(),
             self.0.family.clone(),
             owner,
             Some(charge),
@@ -202,14 +236,22 @@ impl UtsAccess {
         }
     }
     pub fn names(&self) -> [Vec<u8>; 2] {
-        self.namespace.0.names.lock().unwrap().clone()
+        self.namespace
+            .0
+            .names
+            .get()
+            .map(|name| name.as_bytes().to_vec())
     }
     pub fn set(&self, domain: bool, name: &[u8]) -> Result<()> {
         self.writable()?;
         if name.len() > 64 {
             return Err(Errno(22));
         }
-        self.namespace.0.names.lock().unwrap()[usize::from(domain)] = name.to_vec();
+        let value = UtsName::new(name);
+        self.namespace
+            .0
+            .names
+            .with(|names| names[usize::from(domain)] = value);
         self.namespace.notify_name(domain);
         Ok(())
     }
@@ -1131,6 +1173,29 @@ mod tests {
         v.setns(root, CLONE_NEWCGROUP).unwrap();
         assert_eq!(roots(&mut v), ["/", "/outer"]);
         assert_eq!(v.cgroup_view_path(b"/outer"), b"/outer");
+    }
+    #[test]
+    fn uts_writes_preserve_linux_length_and_string_boundaries() {
+        let v = Vfs::default();
+        let access = v.uts_capability();
+        access.set(false, b"abc\0def").unwrap();
+        assert_eq!(access.names()[0], b"abc\0def");
+        let mut offset = 4;
+        v.uts.write_sysctl(false, b"tail", &mut offset);
+        assert_eq!(offset, 4);
+        assert_eq!(v.uts_name(false), b"abc\0def");
+        offset = 3;
+        v.uts.write_sysctl(false, b"xyz\nskip", &mut offset);
+        assert_eq!(offset, 11);
+        assert_eq!(v.uts_name(false), b"abcxyz");
+        access.set(true, &[b'a'; 64]).unwrap();
+        assert_eq!(access.set(true, &[b'b'; 65]), Err(Errno(22)));
+        offset = 63;
+        v.uts.write_sysctl(true, b"xy", &mut offset);
+        assert_eq!(offset, 65);
+        assert_eq!(v.uts_name(true).len(), 64);
+        assert_eq!(v.uts_name(true)[63], b'x');
+        assert_eq!(v.uts_name(false), b"abcxyz");
     }
     #[test]
     fn worker_uts_names_and_last_namespace_reference_share_real_state() {

@@ -297,7 +297,7 @@ pub(super) enum PollOpen {
     Epoll(Arc<SharedOpenDescription>),
 }
 impl SharedFiles {
-    pub(super) fn receive_pidfd_slot(&self, source: &Membership, fd: u32) -> Result<u32> {
+    pub(super) fn capture_pidfd_slot(source: &Membership, fd: u32) -> Result<Slot> {
         let mut slot = {
             let entries = source.entries.lock().unwrap();
             if source.owners.load(Ordering::Relaxed) == 0 {
@@ -312,7 +312,7 @@ impl SharedFiles {
         // Keep the complete original OFD, including cold control bindings.
         // Source and destination may be the same table or be used reciprocally.
         slot.cloexec = true.into();
-        self.install_slot(slot)
+        Ok(slot)
     }
     pub(super) fn install_slot(&self, slot: Slot) -> Result<u32> {
         let mut entries = self.0.entries.lock().unwrap();

@@ -12,6 +12,7 @@ mod bytes;
 #[path = "../../../../crates/trames-memory/src/parallel/mapping/domain.rs"]
 mod domain;
 mod epoll;
+mod identity;
 mod locals;
 mod memory;
 mod packet;
@@ -108,6 +109,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(memory::alias);
     arena::isolated(memory::shared_file);
     arena::isolated(epoll::admission);
+    arena::isolated(identity::publication);
     arena::isolated(memory::task_copies);
     arena::isolated(memory::query_resume);
     arena::isolated(packet::dns);

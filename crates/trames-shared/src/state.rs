@@ -5,6 +5,7 @@
 //! a provider, wait for a byte guard or allocate under this lock.
 #[cfg(not(feature = "hosted"))]
 use crate::{queue::Gate, Lock};
+use alloc::sync::Arc;
 #[cfg(feature = "hosted")]
 use parking_lot::Mutex as Gate;
 
@@ -52,6 +53,59 @@ impl<T: ?Sized> Slot<Option<alloc::sync::Arc<T>>> {
     #[inline]
     pub fn load(&self) -> Option<alloc::sync::Arc<T>> {
         self.with(|slot| slot.clone())
+    }
+}
+
+impl<S> Slot<S> {
+    // A reader keeps an immutable Arc. Usually there is no reader, so edit
+    // the unique object in place. Otherwise prepare a private copy outside
+    // the short gate. A racing publisher invalidates only the preparation,
+    // never the caller's one-shot mutation or its return value.
+    fn edit_arc<T: Clone, R>(
+        &self,
+        locate: fn(&mut S) -> Option<&mut Arc<T>>,
+        change: impl FnOnce(&mut T) -> R,
+    ) -> Option<R> {
+        let mut change = Some(change);
+        let mut prepared: Option<(Arc<T>, Arc<T>)> = None;
+        loop {
+            let previous = self.with(|state| {
+                let Some(current) = locate(state) else {
+                    return Ok(None);
+                };
+                if let Some((old, next)) = &mut prepared {
+                    if Arc::ptr_eq(current, old) {
+                        core::mem::swap(current, next);
+                    }
+                }
+                if let Some(value) = Arc::get_mut(current) {
+                    Ok(Some(change.take().unwrap()(value)))
+                } else {
+                    Err(current.clone())
+                }
+            });
+            match previous {
+                Ok(result) => return result,
+                Err(pin) => {
+                    let private = Arc::new((*pin).clone());
+                    prepared = Some((pin, private));
+                }
+            }
+        }
+    }
+}
+impl<T: Clone> Slot<Arc<T>> {
+    /// Exchange scalars or prepared handles once. Clone, allocation and
+    /// destruction of retired versions run outside the slot. Return displaced
+    /// resources from the callback so their destructors also run outside.
+    pub fn edit<R>(&self, change: impl FnOnce(&mut T) -> R) -> R {
+        self.edit_arc(|value| Some(value), change).unwrap()
+    }
+}
+impl<T: Clone> Slot<Option<Arc<T>>> {
+    /// Like Slot::edit, but leave an absent object absent.
+    pub fn edit_present<R>(&self, change: impl FnOnce(&mut T) -> R) -> Option<R> {
+        self.edit_arc(Option::as_mut, change)
     }
 }
 
@@ -232,6 +286,56 @@ mod tests {
     use super::*;
     use crate::intervals::Regions;
     use alloc::sync::Arc;
+    #[test]
+    fn a_publish_during_clone_supersedes_the_private_copy() {
+        struct Value(u32, alloc::sync::Weak<Slot<Arc<Value>>>);
+        impl Clone for Value {
+            fn clone(&self) -> Self {
+                if let Some(slot) = self.1.upgrade() {
+                    slot.replace(Arc::new(Value(7, Default::default())));
+                }
+                Self(self.0, self.1.clone())
+            }
+        }
+        let slot = Arc::new_cyclic(|weak| Slot::new(Arc::new(Value(3, weak.clone()))));
+        let pinned = slot.load();
+        slot.edit(|value| value.0 += 1);
+        assert_eq!(pinned.0, 3);
+        assert_eq!(slot.load().0, 8);
+    }
+    #[test]
+    fn pinned_edits_clone_outside_the_gate_and_do_not_replay_commits() {
+        use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let edits = AtomicUsize::new(0);
+        let versions = Slot::new(Arc::new(0usize));
+        let initial = versions.load();
+        let start = std::sync::Barrier::new(6);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..256 {
+                        let pinned = versions.load();
+                        let before = *pinned;
+                        versions.edit(|counter| {
+                            assert_eq!(*counter, edits.fetch_add(1, Relaxed));
+                            *counter += 1;
+                        });
+                        assert_eq!(*pinned, before);
+                    }
+                });
+            }
+        });
+        assert_eq!(*initial, 0);
+        assert_eq!(*versions.load(), 6 * 256);
+        let absent: Slot<Option<Arc<u32>>> = Slot::default();
+        assert_eq!(absent.edit_present(|_| panic!()), None::<()>);
+        absent.replace(Some(Arc::new(4)));
+        let pin = absent.load().unwrap();
+        assert_eq!(absent.edit_present(|v| core::mem::replace(v, 8)), Some(4));
+        assert_eq!(*pin, 4);
+        assert_eq!(*absent.load().unwrap(), 8);
+    }
     #[test]
     fn snapshot_callbacks_can_edit_the_same_catalog_without_replay() {
         let table = Catalog::new(3u64);

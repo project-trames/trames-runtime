@@ -770,21 +770,22 @@ pub(crate) struct ProcessImage {
 pub trait SeccompView: Send + Sync {
     fn seccomp(&self) -> (u32, usize);
 }
+pub(crate) type Images = Arc<trames_shared::state::Slot<Option<Arc<ProcessImage>>>>;
+
 /// Stable original process-view identity. It contains no owner-local weak Rc,
 /// and swapping an image cannot redirect a retained view to a reused PID.
 pub struct ProcessView {
     pressure: trames_shared::Published<Arc<trames_memory::PressureTask>>,
     seccomp: trames_shared::Published<Arc<dyn SeccompView>>,
-    image: Arc<std::sync::RwLock<Option<Arc<ProcessImage>>>>,
+    image: Images,
     identity: u64,
     cpu: AtomicU32,
     time: Arc<Time>,
     perf: trames_shared::Published<crate::perf::Clock>,
     perf_domain: trames_shared::Published<crate::perf::Domain>,
     perf_cgroup: trames_shared::Published<CgroupTask>,
-    perf_retired: parking_lot::Mutex<bool>,
-    perf_owned:
-        trames_shared::Published<parking_lot::Mutex<Vec<alloc::sync::Weak<crate::perf::Event>>>>,
+    perf_retired: trames_shared::state::Slot<bool>,
+    perf_owned: trames_shared::state::Catalog<Vec<alloc::sync::Weak<crate::perf::Event>>>,
     perf_exec: Arc<core::sync::atomic::AtomicU64>,
     state: AtomicU32,
     counters: trames_shared::Published<Arc<ProcCounters>>,
@@ -832,7 +833,7 @@ impl ProcessView {
             .perf
             .get_or_publish(|| crate::perf::Clock::new(&self.time))
             .clone();
-        if *self.perf_retired.lock() {
+        if self.perf_retired.get() {
             clock.retire();
         }
         clock
@@ -896,7 +897,7 @@ impl ProcessView {
         if let Some(pressure) = self.pressure.get() {
             pressure.retire();
         }
-        *self.perf_retired.lock() = true;
+        self.perf_retired.replace(true);
         if let Some(clock) = self.perf.get() {
             clock.retire();
         }
@@ -925,21 +926,20 @@ impl ProcessView {
         self.perf.get().is_some_and(crate::perf::Clock::observing)
     }
     pub fn own_perf_event(&self, event: &Arc<crate::perf::Event>) {
-        let mut owned = self.perf_owned.get_or_publish(Default::default).lock();
-        owned.retain(|event| event.strong_count() != 0);
-        owned.push(Arc::downgrade(event));
+        self.perf_owned.edit(|owned| {
+            owned.retain(|event| event.strong_count() != 0);
+            owned.push(Arc::downgrade(event));
+        });
     }
     pub fn task_perf_events(&self, enabled: bool) {
         // Linux selects events opened by this thread, including remote/CPU
         // targets and inherited branches, not all events observing this task.
-        let Some(owned) = self.perf_owned.get() else {
-            return;
-        };
-        let events: Vec<_> = owned
-            .lock()
-            .iter()
-            .filter_map(alloc::sync::Weak::upgrade)
-            .collect();
+        let events: Vec<_> = self.perf_owned.inspect(|owned| {
+            owned
+                .iter()
+                .filter_map(alloc::sync::Weak::upgrade)
+                .collect()
+        });
         for event in events {
             event.task_control(enabled);
         }
@@ -987,9 +987,7 @@ impl ProcessView {
         match self.state.load(Ordering::Relaxed) {
             0 => self
                 .image
-                .read()
-                .unwrap()
-                .as_ref()
+                .load()
                 .is_some_and(|image| image.metadata.state == 'R'),
             state => state == b'R' as u32,
         }
@@ -1022,21 +1020,13 @@ impl ProcessView {
             .store(if waiting { b'S' } else { b'R' } as u32, Ordering::Relaxed);
     }
     pub fn dump_policy(&self) -> Option<Dumpable> {
-        Some(
-            self.image
-                .read()
-                .unwrap()
-                .as_ref()?
-                .resources
-                .dumpable
-                .clone(),
-        )
+        Some(self.image.load()?.resources.dumpable.clone())
     }
     pub fn task_name(&self) -> Option<TaskName> {
-        self.image.read().unwrap().as_ref()?.resources.name.clone()
+        self.image.load()?.resources.name.clone()
     }
     pub fn memory_report(&self) -> Option<trames_memory::MemoryReport> {
-        self.image.read().unwrap().as_ref()?.memory.clone()
+        self.image.load()?.memory.clone()
     }
     pub fn publish(&self, info: &ProcessInfo, resources: ProcResources) {
         self.publish_with_memory(info, resources, None);
@@ -1048,10 +1038,11 @@ impl ProcessView {
     /// Only an overlapping observer requires a cold copy; ordinary reads keep
     /// their existing single image observation and no extra synchronization.
     pub fn replace_resources(&self, mut resources: ProcResources) {
-        if let Some(image) = self.image.write().unwrap().as_mut() {
-            resources.name = image.resources.name.clone();
-            Arc::make_mut(image).resources = resources;
-        }
+        let displaced = self.image.edit_present(|image| {
+            core::mem::swap(&mut resources.name, &mut image.resources.name);
+            core::mem::replace(&mut image.resources, resources)
+        });
+        drop(displaced);
     }
     pub fn publish_with_memory(
         &self,
@@ -1074,7 +1065,7 @@ impl ProcessView {
             maps: info.maps.clone(),
             memory,
         });
-        *self.image.write().unwrap() = Some(image);
+        drop(self.image.replace(Some(image)));
     }
     pub fn observe(&self, demand: ProcRefresh) -> Option<ProcessInfo> {
         self.observe_with_residency(demand, None)
@@ -1084,7 +1075,7 @@ impl ProcessView {
         demand: ProcRefresh,
         residency: Option<usize>,
     ) -> Option<ProcessInfo> {
-        let image = self.image.read().unwrap().clone()?;
+        let image = self.image.load()?;
         let mut info = image.metadata.project();
         info.command = image.legacy_command.clone();
         if let Some(policy) = self.seccomp.get() {
@@ -1499,6 +1490,35 @@ mod tests {
                 .path_queries()
                 .stat_at(AT_FDCWD, b"/remote/inside", false),
             Some(Err(Errno(13)))
+        );
+    }
+    #[test]
+    fn pinned_images_survive_files_replacement_and_exec() {
+        let owner = Vfs::default();
+        let view = ProcessView::default();
+        let mut resources = owner.proc_resources();
+        let name = TaskName::default();
+        name.set(b"worker");
+        resources.name = Some(name.clone());
+        let mut info = ProcessInfo {
+            pid: 7,
+            arguments: vec![b"old".to_vec()],
+            ..Default::default()
+        };
+        view.publish(&info, resources);
+        let before = view.image.load().unwrap();
+        view.replace_resources(owner.proc_resources());
+        let replaced = view.image.load().unwrap();
+        assert!(!Arc::ptr_eq(&before, &replaced));
+        name.set(b"renamed");
+        assert_eq!(view.task_name().unwrap().get(), b"renamed");
+        info.arguments[0] = b"new".to_vec();
+        view.publish(&info, owner.proc_resources());
+        assert_eq!(before.arguments[0], b"old");
+        assert_eq!(replaced.arguments[0], b"old");
+        assert_eq!(
+            view.observe(ProcRefresh::Arguments).unwrap().arguments[0],
+            b"new"
         );
     }
     #[test]

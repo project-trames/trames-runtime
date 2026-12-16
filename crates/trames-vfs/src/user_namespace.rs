@@ -3,7 +3,8 @@
 //! translate them. The initial namespace requires no map lookup.
 use super::*;
 pub(super) use mapping::{IdMapping, MapKind};
-use std::sync::Mutex;
+mod accounts;
+pub(super) use accounts::CreatorAccounts;
 pub use task_credentials::namespace::transition::CLONE_NEWUSER;
 use task_credentials::namespace::{self as mapping, quota};
 use trames_shared::Published;
@@ -60,13 +61,6 @@ pub(super) use quota::Kind as NamespaceKind;
 pub(super) type NamespaceCharge = quota::Charges<CreatorAccounts>;
 pub(super) type UserNamespaceLimits = quota::Limits<CreatorAccounts>;
 
-#[derive(Default)]
-pub(super) struct CreatorAccounts(Mutex<quota::Accounts>);
-impl quota::Registry for CreatorAccounts {
-    fn with<T>(&self, f: impl FnOnce(&mut quota::Accounts) -> T) -> T {
-        f(&mut self.0.lock().unwrap())
-    }
-}
 impl mapping::Hierarchy for UserNamespace {
     fn layer(&self) -> Option<&mapping::Layer<Self>> {
         self.child().map(|ns| &ns.layer)

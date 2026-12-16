@@ -5,7 +5,7 @@ use trames_kernel_files::credentials::namespace::quota::{Accounts, Limits, Regis
 #[derive(Default)]
 struct NoDirectory;
 impl Registry for NoDirectory {
-    fn with<T>(&self, _: impl FnOnce(&mut Accounts) -> T) -> T {
+    fn with<T>(&self, _: impl Fn(&mut Accounts) -> T) -> T {
         panic!("single-creator path unexpectedly opened an account directory");
     }
 }
@@ -13,7 +13,7 @@ impl Registry for NoDirectory {
 #[derive(Default)]
 struct Directory(Mutex<Accounts>);
 impl Registry for Directory {
-    fn with<T>(&self, f: impl FnOnce(&mut Accounts) -> T) -> T {
+    fn with<T>(&self, f: impl Fn(&mut Accounts) -> T) -> T {
         f(&mut self.0.lock().unwrap())
     }
 }
