@@ -721,7 +721,7 @@ mod tests {
         let peer = owner.clone_with_resources(true, true);
         let original = owner.mounts.as_ref().unwrap().id();
         let admin = owner.mount_admin().unwrap();
-        let lease = admin.enter();
+        let lease = admin.for_caller().unwrap();
         let TaskNamespaceOwnerAttempt::Waiting(work) = owner
             .task_namespaces()
             .unshare(FILES | CLONE_NEWNS, Sharing::default())
@@ -970,7 +970,7 @@ mod tests {
         let pid = owner.pid_children.id();
         let source = target.pidfd_namespace_source();
         let admin = target.mount_admin().unwrap();
-        let _lease = admin.enter();
+        let _lease = admin.for_caller().unwrap();
         let fd = owner
             .descriptor_factory()
             .reserve_pidfd(Arc::new(PidFd::new(2, false, false)), 0)
@@ -1005,7 +1005,7 @@ mod tests {
         let original = target.mounts.clone().unwrap();
         let uts = target.uts.id();
         let admin = target.mount_admin().unwrap();
-        let lease = admin.enter();
+        let lease = admin.for_caller().unwrap();
         let source = target.pidfd_namespace_source();
         let pidfd = Arc::new(PidFd::new(2, false, false));
         let fd = owner
@@ -1042,7 +1042,7 @@ mod tests {
         owner.unshare_mounts().unwrap();
         let state = owner.task_namespaces();
         let admin = original.0.borrow().admin.clone();
-        let lease = admin.enter();
+        let lease = admin.for_caller().unwrap();
         let TaskNamespaceAttempt::Waiting(work) = state.setns(40, CLONE_NEWNS).run() else {
             panic!("busy original target must park");
         };
@@ -1198,7 +1198,7 @@ mod tests {
         );
         assert_eq!(result, Ok(0));
         let admin = state.view.view.borrow().mount_admin().unwrap();
-        let lease = admin.enter();
+        let lease = admin.for_caller().unwrap();
         let TaskNamespaceAttempt::Waiting(work) =
             state.unshare(CLONE_NEWNS, Sharing::default()).run()
         else {

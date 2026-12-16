@@ -165,7 +165,7 @@ fn busy_namespace_waits_on_original_resource_and_cancellation_has_no_effects() {
     other.unshare_mounts().unwrap();
     let worker = owner.path_queries();
     let admin = owner.mount_admin().unwrap();
-    let lease = admin.enter();
+    let lease = admin.for_caller().unwrap();
     let NamespaceAttempt::Retained(work) = worker.namespace_attempt(mount(b"/a", None, 0)) else {
         panic!("busy original namespace must return its execution slot")
     };
@@ -185,7 +185,7 @@ fn busy_namespace_waits_on_original_resource_and_cancellation_has_no_effects() {
     };
     assert!(matches!(reply.result, Ok(FileValue::Count(0))));
     drop(subscription);
-    let lease = admin.enter();
+    let lease = admin.for_caller().unwrap();
     let NamespaceAttempt::Retained(cancelled) = worker.namespace_attempt(unmount(b"/a", 0)) else {
         panic!("busy original namespace")
     };
@@ -196,4 +196,32 @@ fn busy_namespace_waits_on_original_resource_and_cancellation_has_no_effects() {
         owner.stat_at(AT_FDCWD, b"/").unwrap()[..8]
     );
     assert_eq!(finish(&worker, unmount(b"/a", 0)), Ok(0));
+}
+
+#[test]
+fn invalidation_scan_restarts_even_if_the_concurrent_draft_already_retired() {
+    let owner = setup();
+    let registry = owner.mount_registry.clone();
+    let before = registry.borrow().len();
+    let old = registry.resources();
+    let snapshot = registry.snapshot();
+    let rounds = Cell::new(0);
+    let worker = RefCell::new(Some(owner.path_queries()));
+    let observed = snapshot.observe(|_| {
+        let mounts = snapshot.mounts();
+        rounds.set(rounds.get() + 1);
+        if let Some(paths) = worker.borrow_mut().take() {
+            std::thread::spawn(move || {
+                assert_eq!(finish(&paths, mount(b"/a", None, 0)), Ok(0));
+            })
+            .join()
+            .unwrap();
+        }
+        mounts.len()
+    });
+    assert_eq!(rounds.get(), 2);
+    assert_eq!(observed, before + 1);
+    assert_eq!(registry.borrow().len(), observed);
+    assert_eq!(old.len(), before);
+    assert_eq!(registry.resources().len(), observed);
 }

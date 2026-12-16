@@ -2,54 +2,12 @@
 //! Shared/slave topology updates execute under the original related-namespace
 //! structural lease. Ordinary file IO never consults this state. No service
 //! thread, guest-wide pause, host mount or polling bus participates.
+pub(super) use super::groups::{Group, Groups};
 use super::*;
 use alloc::collections::BTreeSet;
-use std::sync::Mutex;
-
-// A detached tree and a slave's ancestry keep their IDs alive. Each guest
-// recycles its own numbers after the last reference to a group disappears.
-#[derive(Debug)]
-pub(super) struct Group {
-    pub(super) id: u64,
-    pool: alloc::sync::Weak<Mutex<GroupIds>>,
-}
-impl PartialEq for Group {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.pool.ptr_eq(&other.pool)
-    }
-}
-impl Eq for Group {}
-impl Drop for Group {
-    fn drop(&mut self) {
-        if let Some(pool) = self.pool.upgrade() {
-            pool.lock().unwrap().unused.insert(self.id);
-        }
-    }
-}
 use trames_kernel_files::mount::propagation::{Change, REC};
-#[derive(Default, Debug)]
-struct GroupIds {
-    last: u64,
-    unused: BTreeSet<u64>,
-}
-#[derive(Default)]
-pub(super) struct Groups(Arc<Mutex<GroupIds>>);
-impl Groups {
-    fn allocate(&self) -> Result<Arc<Group>> {
-        let mut pool = self.0.lock().unwrap();
-        let id = match pool.unused.pop_first() {
-            Some(id) => id,
-            None => {
-                pool.last = pool.last.checked_add(1).ok_or(Errno(28))?;
-                pool.last
-            }
-        };
-        Ok(Arc::new(Group {
-            id,
-            pool: Arc::downgrade(&self.0),
-        }))
-    }
-}
+use trames_shared::state::Slot;
+
 pub(super) type State = trames_kernel_files::mount::propagation::State<Arc<Group>>;
 fn members(namespaces: &[MountNamespace]) -> Vec<Arc<Mount>> {
     namespaces
@@ -78,24 +36,35 @@ pub(super) fn normalize(mounts: &[Arc<Mount>]) {
 }
 impl Mount {
     pub(super) fn propagation(&self) -> State {
-        self.propagation.lock().unwrap().clone()
+        self.propagation
+            .load()
+            .as_deref()
+            .cloned()
+            .unwrap_or_default()
     }
     pub(super) fn set_propagation(&self, state: State) {
-        *self.propagation.lock().unwrap() = state;
+        let next = (state != State::default()).then(|| Arc::new(state));
+        drop(self.propagation.replace(next));
     }
 }
-pub(super) type Metadata = Mutex<State>;
+pub(super) type Metadata = Slot<Option<Arc<State>>>;
 
 impl MountNamespace {
-    pub(super) fn create(mut table: Table, policy: &Arc<MountPolicy>) -> Self {
+    pub(super) fn create(
+        table: Table,
+        charge: Option<user_namespace::NamespaceCharge>,
+        policy: &Arc<MountPolicy>,
+    ) -> Self {
         let id = table.id;
-        table.registry = Some(Arc::downgrade(policy));
-        let table = Arc::new(SharedCell::new(table));
+        let table = Arc::new(MountTable {
+            current: trames_shared::state::SingleWriter::new(table),
+            _charge: charge,
+            registry: Some(Arc::downgrade(policy)),
+        });
         table.borrow().admin.register(&table);
         policy
             .namespaces
-            .borrow_mut()
-            .insert(id, Arc::downgrade(&table));
+            .edit(|entries| entries.insert(id, Arc::downgrade(&table)));
         Self(table)
     }
 }
@@ -246,7 +215,7 @@ impl Vfs {
         apply_options: impl FnOnce(),
     ) -> Result<()> {
         let root = added.first().ok_or(Errno(22))?;
-        let attachment = root.parent.borrow().clone().ok_or(Errno(22))?;
+        let attachment = root.parent.snapshot().ok_or(Errno(22))?;
         self.publish_mounts_at(namespace, added, attachment, apply_options)
     }
     pub(super) fn publish_mounts_at(
@@ -334,12 +303,12 @@ impl Vfs {
             if let Some(existing) = child_at(&ns, &parent, &attachment.node) {
                 covered.push((existing, copy.clone()));
             }
-            *copy.parent.borrow_mut() = Some(Attachment {
+            copy.parent.set(Some(Attachment {
                 parent: parent.clone(),
                 node: attachment.node.clone(),
                 fuse_entry: attachment.fuse_entry.clone(),
                 fallback: key,
-            });
+            }));
             let peer = parent.propagation().shared.map_or(0, |g| g.id);
             copy.set_propagation(if upstream == 0 {
                 state.clone()
@@ -365,13 +334,13 @@ impl Vfs {
                 }
             });
             for mount in added.iter().skip(1) {
-                let a = mount.parent.borrow().clone().ok_or(Errno(22))?;
-                *copies[&mount.id].parent.borrow_mut() = Some(Attachment {
+                let a = mount.parent.snapshot().ok_or(Errno(22))?;
+                copies[&mount.id].parent.set(Some(Attachment {
                     parent: copies[&a.parent.id].clone(),
                     node: a.node,
                     fuse_entry: a.fuse_entry.clone(),
                     fallback: a.fallback,
-                });
+                }));
             }
             plans.push((ns, added.iter().map(|m| copies[&m.id].clone()).collect()));
         }
@@ -385,7 +354,7 @@ impl Vfs {
         self.reap_detached_mounts();
         let events = fuse::Entry::attach(entry.as_ref(), || {
             root.set_propagation(state);
-            *root.parent.borrow_mut() = Some(attachment);
+            root.parent.set(Some(attachment));
             for (_, mounts) in &plans {
                 self.register_mounts_unreaped(mounts)?;
             }
@@ -395,7 +364,7 @@ impl Vfs {
             // that dentry. Keeping a single parent edge per mountpoint also lets
             // unmount uncover the original tree without losing its descendants.
             for (previous, below) in covered {
-                *previous.parent.borrow_mut() = Some(Attachment {
+                previous.parent.set(Some(Attachment {
                     node: below.root.clone(),
                     fuse_entry: below
                         .root_entry
@@ -403,15 +372,14 @@ impl Vfs {
                         .or_else(|| fuse::Entry::directory(&below.root)),
                     fallback: below.root_path(),
                     parent: below,
-                });
+                }));
             }
             let mut changed = Vec::new();
             for (ns, mounts) in plans {
-                let mut table = ns.0.borrow_mut();
-                table.mounts.extend(mounts);
-                let events = table.events.clone();
-                drop(table);
-                changed.push(events);
+                ns.0.current.edit(|table| {
+                    table.mounts.extend(mounts);
+                    changed.push(table.events.clone());
+                });
             }
             Ok(changed)
         })?;
@@ -462,7 +430,7 @@ impl Vfs {
         // independently, including events crossing a nested shared mount.
         let mut candidates = BTreeMap::new();
         for source in &subtree {
-            let a = source.parent.borrow().clone().ok_or(Errno(22))?;
+            let a = source.parent.snapshot().ok_or(Errno(22))?;
             for (peer_ns, parent, _) in self.propagation_parents(&a.parent)?.into_iter().skip(1) {
                 if let Some(peer) = child_at(&peer_ns, &parent, &a.node) {
                     if !removed.contains_key(&peer.id) {
@@ -522,32 +490,32 @@ impl Vfs {
                 .push(m.clone());
         }
         for (ns, detached) in affected.into_values() {
-            let mut table = ns.0.borrow_mut();
-            for child in &table.mounts {
-                if removed.contains_key(&child.id) {
-                    continue;
-                }
-                let mut link = child.parent.borrow().clone();
-                if !link
-                    .as_ref()
-                    .is_some_and(|a| removed.contains_key(&a.parent.id))
-                {
-                    continue;
-                }
-                // Restore the bottom of the surviving stack to the original
-                // mountpoint before clearing the removed layers' parent edges.
-                while let Some(a) = &link {
-                    if !removed.contains_key(&a.parent.id) {
-                        break;
+            ns.0.current.edit(|table| {
+                for child in &table.mounts {
+                    if removed.contains_key(&child.id) {
+                        continue;
                     }
-                    let next = a.parent.parent.borrow().clone();
-                    link = next;
+                    let mut link = child.parent.snapshot();
+                    if !link
+                        .as_ref()
+                        .is_some_and(|a| removed.contains_key(&a.parent.id))
+                    {
+                        continue;
+                    }
+                    // Restore the bottom of the surviving stack to the original
+                    // mountpoint before clearing the removed layers' parent edges.
+                    while let Some(a) = &link {
+                        if !removed.contains_key(&a.parent.id) {
+                            break;
+                        }
+                        let next = a.parent.parent.snapshot();
+                        link = next;
+                    }
+                    child.parent.set(link);
                 }
-                *child.parent.borrow_mut() = link;
-            }
-            table.mounts.retain(|m| !removed.contains_key(&m.id));
-            let events = table.events.clone();
-            drop(table);
+                table.mounts.retain(|m| !removed.contains_key(&m.id));
+            });
+            let events = ns.0.borrow().events.clone();
             for m in &detached {
                 let boundary = m
                     .parent
@@ -555,12 +523,12 @@ impl Vfs {
                     .as_ref()
                     .is_some_and(|a| !removed.contains_key(&a.parent.id));
                 if boundary {
-                    *m.parent.borrow_mut() = None;
+                    m.parent.set(None);
                 }
                 m.set_propagation(State::default());
             }
             if lazy {
-                self.detached_mounts.borrow_mut().push(detached);
+                self.detached_mounts.retire(detached);
             }
             events.changed();
         }

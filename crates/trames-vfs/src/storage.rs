@@ -1417,7 +1417,7 @@ fn decode(disk: &Arc<DiskStore>, data: &[u8]) -> Result<Filesystem> {
                 record_locks: trames_shared::Published::new(),
                 whole_locks: trames_shared::Published::new(),
                 notifications: inotify::Marks::default(),
-                path_hint: SharedCell::default(),
+                path_hint: Default::default(),
                 device: 0xfd01,
                 content,
                 mode,
@@ -1639,7 +1639,7 @@ impl Vfs {
                 record_locks: trames_shared::Published::new(),
                 whole_locks: trames_shared::Published::new(),
                 notifications: inotify::Marks::default(),
-                path_hint: SharedCell::default(),
+                path_hint: Default::default(),
                 device: 0xfd01,
                 content: Content::File(FileData::Plain(data.clone())),
                 mode: 0o100755,
@@ -1905,8 +1905,8 @@ impl Vfs {
             let mut filesystems = Vec::new();
             let mut seen = alloc::collections::BTreeSet::new();
             for mount in self
-                .mount_resources
-                .borrow()
+                .mount_registry
+                .resources()
                 .iter()
                 .filter_map(alloc::sync::Weak::upgrade)
             {
@@ -1928,8 +1928,8 @@ impl Vfs {
         }
         let mut seen = alloc::collections::BTreeSet::new();
         for mount in self
-            .mount_resources
-            .borrow()
+            .mount_registry
+            .resources()
             .iter()
             .filter_map(alloc::sync::Weak::upgrade)
         {
@@ -1948,8 +1948,8 @@ impl Vfs {
         let mut filesystems = BTreeMap::new();
         filesystems.insert(self.fs.identity(), self.fs.clone());
         for mount in self
-            .mount_resources
-            .borrow()
+            .mount_registry
+            .resources()
             .iter()
             .filter_map(alloc::sync::Weak::upgrade)
         {
@@ -1970,8 +1970,8 @@ impl Vfs {
         filesystems.insert(self.fs.identity(), self.fs.clone());
         if all {
             for mount in self
-                .mount_resources
-                .borrow()
+                .mount_registry
+                .resources()
                 .iter()
                 .filter_map(alloc::sync::Weak::upgrade)
             {
@@ -2356,8 +2356,8 @@ pub(super) fn force_checkpoint_for_test(v: &Vfs, root: &Path) {
     };
     set(&v.fs);
     for mount in v
-        .mount_resources
-        .borrow()
+        .mount_registry
+        .resources()
         .iter()
         .filter_map(alloc::sync::Weak::upgrade)
     {

@@ -20,7 +20,9 @@ impl PathKey {
         Self(operand, fd, path.to_vec(), follow, retain, policy, stop)
     }
 }
-#[derive(Default)]
+// One namespace call owns its accepted operands. Install them only while
+// resolving that call; restore the outer view before parking or dispatch.
+#[derive(Clone, Default)]
 pub(super) struct AcceptedPaths {
     pub accepted: BTreeMap<PathKey, Result<ResolvedEntry>>,
     pub pending: Option<PathKey>,
@@ -401,14 +403,14 @@ impl NamespaceCall {
             Self::MountFd(call) => {
                 if call.topology() {
                     let admin = v.mount_admin()?;
-                    let _guard = admin.enter();
+                    let _guard = admin.for_caller()?;
                     return call.run(v).map(FileValue::Count);
                 }
                 return call.run(v).map(FileValue::Count);
             }
             Self::MountQuery(query) => {
                 let admin = self.admin(v)?;
-                let _lease = admin.enter();
+                let _lease = admin.for_caller()?;
                 return v.mount_query(query).map(FileValue::Bytes);
             }
             Self::Mount {
@@ -539,7 +541,7 @@ pub(super) struct NamespaceWork {
     waiting: Option<Arc<mounts::admin::Admin>>,
     fuse: Option<Box<fuse::Metadata>>,
     parents: Option<Box<fuse::PendingNamespace>>,
-    paths: Option<Arc<SharedCell<AcceptedPaths>>>,
+    paths: Option<Box<RefCell<AcceptedPaths>>>,
     capabilities: Option<Box<xattr::CapabilitiesWork>>,
     resource_wait: Option<Arc<trames_memory::PageWait>>,
     resource_metadata: Option<Box<MetadataTarget>>,
@@ -585,8 +587,8 @@ impl Vfs {
         };
         native(&self.fs)
             || self
-                .mount_resources
-                .borrow()
+                .mount_registry
+                .resources()
                 .iter()
                 .filter_map(alloc::sync::Weak::upgrade)
                 .any(|m| native(&m.fs))
@@ -734,9 +736,7 @@ impl PathQueries {
                 accepted,
             };
             let host_work = prepare_namespace(scope.view, &call);
-            let paths = call
-                .retains_paths()
-                .then(|| Arc::new(SharedCell::default()));
+            let paths = call.retains_paths().then(Box::default);
             let mut work = NamespaceWork {
                 bind: None,
                 call,
@@ -777,9 +777,7 @@ impl PathQueries {
         let paths = self.retain_context();
         let host_work = prepare_namespace(&mut paths.view.borrow_mut(), &call);
         paths.view.borrow().query.as_ref().unwrap().clear_deferred();
-        let accepted_paths = call
-            .retains_paths()
-            .then(|| Arc::new(SharedCell::default()));
+        let accepted_paths = call.retains_paths().then(Box::default);
         FileWork::namespace(
             paths,
             NamespaceWork {
@@ -1101,18 +1099,26 @@ impl NamespaceWork {
         let result = {
             struct Restore<'a> {
                 view: &'a mut Vfs,
-                previous: Option<Arc<SharedCell<AcceptedPaths>>>,
+                paths: &'a mut Option<Box<RefCell<AcceptedPaths>>>,
                 metadata: bool,
             }
             impl Drop for Restore<'_> {
                 fn drop(&mut self) {
                     self.view.query.as_mut().unwrap().metadata_call = self.metadata;
-                    self.view.query.as_mut().unwrap().topology_paths = self.previous.take();
+                    core::mem::swap(
+                        &mut self.view.query.as_mut().unwrap().topology_paths,
+                        self.paths,
+                    );
                 }
             }
-            let previous = core::mem::replace(
+            if let Some(paths) = &mut self.paths {
+                let paths = paths.get_mut();
+                paths.cursor = 0;
+                paths.native = native;
+            }
+            core::mem::swap(
                 &mut view.query.as_mut().unwrap().topology_paths,
-                self.paths.clone(),
+                &mut self.paths,
             );
             let previous_metadata = core::mem::replace(
                 &mut view.query.as_mut().unwrap().metadata_call,
@@ -1120,14 +1126,9 @@ impl NamespaceWork {
             );
             let scope = Restore {
                 view,
-                previous,
+                paths: &mut self.paths,
                 metadata: previous_metadata,
             };
-            if let Some(paths) = &self.paths {
-                let mut paths = paths.borrow_mut();
-                paths.cursor = 0;
-                paths.native = native;
-            }
             self.call.execute_locked(scope.view)
         };
         let resource_pending = resource_scope.finish();

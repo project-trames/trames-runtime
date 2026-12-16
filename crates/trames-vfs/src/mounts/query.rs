@@ -75,9 +75,7 @@ impl Vfs {
         let policy = self.pseudo.borrow().mount_policy.clone();
         let target = policy
             .namespaces
-            .borrow()
-            .get(&id)
-            .and_then(alloc::sync::Weak::upgrade)
+            .inspect(|entries| entries.get(&id).and_then(alloc::sync::Weak::upgrade))
             .ok_or(Errno(2))?;
         if !self
             .credentials

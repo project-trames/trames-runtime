@@ -191,7 +191,7 @@ fn worker_directory_open_and_detached_submount_keep_original_membership() {
     drop(q);
     owner.file_table_owner().retire(1);
     owner.collect_retired_descriptors();
-    assert!(owner.detached_mounts.borrow().is_empty());
+    assert!(owner.detached_mounts.is_empty());
     epoch.finish();
 }
 #[cfg(all(feature = "hostfs", unix))]

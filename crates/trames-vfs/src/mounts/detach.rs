@@ -7,7 +7,7 @@ use alloc::collections::{BTreeSet, VecDeque};
 pub(crate) struct Invalidate {
     registry: registry::Snapshot,
     policy: Arc<MountPolicy>,
-    detached: Arc<SharedCell<Vec<Vec<Arc<Mount>>>>>,
+    detached: Arc<Retired>,
 }
 struct Plan {
     mounts: Vec<Arc<Mount>>,
@@ -26,14 +26,14 @@ impl Invalidate {
         }
     }
     fn plan(&self, entry: &Arc<fuse::Entry>) -> Plan {
-        // Read draft ownership before registry/namespace observation, retaining
-        // this short index read through weak namespace upgrades. A publisher
-        // registers its original admission before it can retire source trees.
-        let publishing = self.registry.publishing();
+        self.registry
+            .observe(|publishing| self.scan(entry, publishing))
+    }
+    fn scan(&self, entry: &Arc<fuse::Entry>, publishing: &registry::Publications) -> Plan {
         let mounts = self.registry.mounts();
         let parents: BTreeMap<_, _> = mounts
             .iter()
-            .map(|mount| (mount.id, mount.parent.borrow().clone()))
+            .map(|mount| (mount.id, mount.parent.snapshot()))
             .collect();
         let mut children = BTreeMap::<u64, Vec<u64>>::new();
         let mut queue = VecDeque::new();
@@ -60,7 +60,10 @@ impl Invalidate {
             .filter(|mount| removed.contains(&mount.id))
             .filter_map(|mount| fd::detached_namespace(mount, &parents))
             .collect();
-        let weak_namespaces: Vec<_> = self.policy.namespaces.borrow().values().cloned().collect();
+        let weak_namespaces: Vec<_> = self
+            .policy
+            .namespaces
+            .inspect(|entries| entries.iter().map(|(_, ns)| ns.clone()).collect());
         let namespaces: Vec<_> = weak_namespaces
             .iter()
             .filter_map(alloc::sync::Weak::upgrade)
@@ -125,14 +128,15 @@ impl Invalidate {
         fd::remove_detached_members(&plan.mounts, &plan.removed);
         let mut events = Vec::new();
         for namespace in &plan.namespaces {
-            let mut table = namespace.0.borrow_mut();
-            let before = table.mounts.len();
-            table
-                .mounts
-                .retain(|mount| !plan.removed.contains(&mount.id));
-            if table.mounts.len() != before {
-                events.push(table.events.clone());
-            }
+            namespace.0.current.edit(|table| {
+                let before = table.mounts.len();
+                table
+                    .mounts
+                    .retain(|mount| !plan.removed.contains(&mount.id));
+                if table.mounts.len() != before {
+                    events.push(table.events.clone());
+                }
+            });
         }
         let mut detached = Vec::new();
         for mount in &plan.mounts {
@@ -143,7 +147,7 @@ impl Invalidate {
                 .as_ref()
                 .is_some_and(|parent| !plan.removed.contains(&parent.parent.id))
             {
-                *mount.parent.borrow_mut() = None;
+                mount.parent.set(None);
             }
             mount.set_propagation(propagation::State::default());
             detached.push(mount.clone());
@@ -170,16 +174,7 @@ impl Invalidate {
                     .collect(),
             );
         }
-        if !detached.is_empty() {
-            let mut retired = self.detached.borrow_mut();
-            let known: BTreeSet<_> = retired.iter().flatten().map(|mount| mount.id).collect();
-            // A lazy unmount can already own this exact forest. Two retirement
-            // vectors retaining the same mount would pin each other forever.
-            detached.retain(|mount| !known.contains(&mount.id));
-            if !detached.is_empty() {
-                retired.push(detached);
-            }
-        }
+        self.detached.retire(detached);
         let related: BTreeMap<_, _> = initial
             .admins
             .iter()
@@ -198,25 +193,73 @@ impl Invalidate {
         Ok(())
     }
     pub(crate) fn reap(&self) {
-        reap(&self.detached);
+        self.detached.reap();
     }
 }
 
-pub(super) fn reap(detached: &SharedCell<Vec<Vec<Arc<Mount>>>>) {
-    detached.borrow_mut().retain(|tree| {
-        tree.iter().any(|mount| {
-            let internal = 1 + tree
+// Pin a whole retired tree as one handle. Copying the catalog must not
+// inflate each mount's reference count during the last-user test.
+#[derive(Default)]
+pub(crate) struct Retired(trames_shared::state::Catalog<Vec<Arc<Vec<Arc<Mount>>>>>);
+impl Retired {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.inspect(Vec::is_empty)
+    }
+    pub(super) fn retire(&self, mounts: Vec<Arc<Mount>>) {
+        if mounts.is_empty() {
+            return;
+        }
+        let tree = Arc::new(mounts);
+        self.0.edit(|trees| {
+            // Lazy unmount and a later FUSE invalidation can name the same
+            // forest. Two retirement entries would pin one another forever.
+            if trees.is_empty() {
+                trees.push(tree.clone());
+                return;
+            }
+            let known: BTreeSet<_> = trees
                 .iter()
-                .filter(|child| {
-                    child
-                        .parent
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|parent| Arc::ptr_eq(&parent.parent, mount))
-                })
-                .count();
-            Arc::strong_count(mount) > internal
-                || mount.directory_users.load(Ordering::Relaxed) != 0
-        })
-    });
+                .flat_map(|old| old.iter().map(|m| m.id))
+                .collect();
+            let fresh: Vec<_> = tree
+                .iter()
+                .filter(|mount| !known.contains(&mount.id))
+                .cloned()
+                .collect();
+            if !fresh.is_empty() {
+                trees.push(Arc::new(fresh));
+            }
+        });
+    }
+    pub(super) fn reap(&self) {
+        if self.is_empty() {
+            return;
+        }
+        self.0.with_snapshot(|snapshot| {
+            let mut done = BTreeSet::new();
+            for tree in snapshot {
+                // Only child edges inside this tree are internal references.
+                let mut children = BTreeMap::<u64, usize>::new();
+                for mount in tree.iter() {
+                    if let Some(parent) = mount.parent.borrow() {
+                        *children.entry(parent.parent.id).or_default() += 1;
+                    }
+                }
+                let pinned = tree.iter().any(|mount| {
+                    let internal = 1 + children.get(&mount.id).copied().unwrap_or(0);
+                    Arc::strong_count(mount) > internal
+                        || mount.directory_users.load(Ordering::Relaxed) != 0
+                });
+                if !pinned {
+                    done.insert(Arc::as_ptr(tree));
+                }
+            }
+            if !done.is_empty() {
+                // The snapshot still owns every removed version. Destructors
+                // run after publication, outside the catalog and parent slots.
+                self.0
+                    .edit(|trees| trees.retain(|tree| !done.contains(&Arc::as_ptr(tree))));
+            }
+        });
+    }
 }

@@ -1324,8 +1324,8 @@ impl FileWork {
                     filesystems.insert(view.fs.identity(), fs.clone());
                 }
                 for mount in view
-                    .mount_resources
-                    .borrow()
+                    .mount_registry
+                    .resources()
                     .iter()
                     .filter_map(alloc::sync::Weak::upgrade)
                 {

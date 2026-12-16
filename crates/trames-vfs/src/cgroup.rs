@@ -805,7 +805,7 @@ impl Cgroups {
             record_locks: trames_shared::Published::new(),
             whole_locks: trames_shared::Published::new(),
             notifications: inotify::Marks::default(),
-            path_hint: SharedCell::default(),
+            path_hint: Default::default(),
             device: 5,
             content: if directory {
                 Content::Directory

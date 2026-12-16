@@ -403,7 +403,7 @@ fn contended_entry_invalidation_parks_on_original_namespace_and_keeps_fd_reuse_o
     let tree = tmpfs(&mut v);
     attach(&v, tree, dir);
     let admin = v.mount_admin().unwrap();
-    let held = admin.enter();
+    let held = admin.for_caller().unwrap();
     let packet = reply(0, 3, &named(1, None, b"directory", 0));
     let mut pending = prepare(&v, c, &packet).unwrap().unwrap();
     assert!(pending.take(&mut v).is_none());
@@ -466,7 +466,7 @@ fn executor_failure_releases_the_original_namespace_retry_and_does_not_replay_ac
     let tree = tmpfs(&mut v);
     attach(&v, tree, dir);
     let admin = v.mount_admin().unwrap();
-    let held = admin.enter();
+    let held = admin.for_caller().unwrap();
     let body = named(1, None, b"directory", 0);
     let pending = prepare(&v, c, &reply(0, 3, &body)).unwrap().unwrap();
     let ResultKind::Notification(resource, _) = &pending.kind else {
@@ -975,7 +975,7 @@ fn entry_invalidation_replans_namespace_copies_created_after_the_original_unhash
     attach(&v, tree, dir);
     let mut sibling = v.clone_with_resources(false, false);
     let admin = v.mount_admin().unwrap();
-    let held = admin.enter();
+    let held = admin.for_caller().unwrap();
     let packet = reply(0, 3, &named(1, None, b"directory", 0));
     let mut pending = prepare(&v, c, &packet).unwrap().unwrap();
     assert!(pending.take(&mut v).is_none() && !pending.ready());

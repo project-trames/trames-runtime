@@ -517,7 +517,7 @@ impl DescriptorFactory {
             record_locks: trames_shared::Published::new(),
             whole_locks: trames_shared::Published::new(),
             notifications: inotify::Marks::default(),
-            path_hint: SharedCell::default(),
+            path_hint: Default::default(),
             device: 6,
             content: Content::Null,
             mode: 0o10600,

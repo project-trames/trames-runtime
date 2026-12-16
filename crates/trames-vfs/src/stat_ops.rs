@@ -355,7 +355,7 @@ impl Vfs {
                 record_locks: trames_shared::Published::new(),
                 whole_locks: trames_shared::Published::new(),
                 notifications: inotify::Marks::default(),
-                path_hint: SharedCell::default(),
+                path_hint: Default::default(),
                 device: if o.namespace.is_some() {
                     17
                 } else if o.anonymous.is_some() {

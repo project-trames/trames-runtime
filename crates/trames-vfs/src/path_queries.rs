@@ -33,7 +33,7 @@ pub(super) struct Authority {
     pub(super) file_layout_exclusive: bool,
     pub(super) prepared: Arc<SharedCell<PreparedPath>>,
     pub(super) namespace_uses: ActiveMounts,
-    pub(super) topology_paths: Option<Arc<SharedCell<namespace_work::AcceptedPaths>>>,
+    pub(super) topology_paths: Option<Box<RefCell<namespace_work::AcceptedPaths>>>,
 }
 #[derive(Default)]
 pub(super) struct ActiveMounts {
@@ -201,7 +201,6 @@ impl Vfs {
         // static graph here would hide mounts made by another live executor.
         view.mounts = self.mounts.clone();
         view.mount_registry = self.mount_registry.clone();
-        view.mount_resources = self.mount_resources.clone();
         view.detached_mounts = self.detached_mounts.clone();
         view.context.paths.registry = view.mount_registry.clone();
         view.credentials = self.credentials.clone();

@@ -889,7 +889,7 @@ impl HostFs {
                     record_locks: trames_shared::Published::new(),
                     whole_locks: trames_shared::Published::new(),
                     notifications: inotify::Marks::default(),
-                    path_hint: SharedCell::default(),
+                    path_hint: Default::default(),
                     device: identity.0,
                     content,
                     mode: meta.st_mode as u32,
@@ -1357,7 +1357,7 @@ impl Vfs {
             self.initialize_mounts()?;
         }
         let admin = self.mount_admin()?;
-        let _lease = admin.enter();
+        let _lease = admin.for_caller()?;
         let target = self.mount_location(target, true)?;
         let node = self.node(&target)?;
         if !matches!(node.borrow().content, Content::Directory) {

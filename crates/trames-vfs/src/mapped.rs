@@ -2360,7 +2360,7 @@ mod tests {
             assert_eq!(v.umount(b"/pinned-mount", 0), Err(Errno(16)));
             if lazy {
                 v.umount(b"/pinned-mount", 2).unwrap();
-                assert!(v.detached_mounts.borrow().is_empty());
+                assert!(v.detached_mounts.is_empty());
                 assert!(weak.upgrade().is_none());
                 assert!(resource.upgrade().is_some());
             }
@@ -2409,7 +2409,7 @@ mod tests {
         v.close(fd).unwrap();
         drop(mapping);
         v.umount(b"/writer-lifetime", 2).unwrap();
-        assert!(v.detached_mounts.borrow().is_empty());
+        assert!(v.detached_mounts.is_empty());
         drop(v);
         assert!(resource.upgrade().is_some());
         assert!(filesystem.upgrade().is_some());

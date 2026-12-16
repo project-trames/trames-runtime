@@ -859,7 +859,7 @@ impl Importer {
             record_locks: trames_shared::Published::new(),
             whole_locks: trames_shared::Published::new(),
             notifications: inotify::Marks::default(),
-            path_hint: SharedCell::default(),
+            path_hint: Default::default(),
             device: 16,
             content: Content::File(storage::FileData::Shared(file)),
             mode: 0o100400,

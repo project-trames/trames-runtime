@@ -5,12 +5,14 @@ use alloc::borrow::Cow;
 pub(super) mod admin;
 mod detach;
 pub(crate) mod fd;
+mod groups;
 pub(super) mod idmap;
 mod propagation;
+mod publication;
 pub(crate) mod query;
 mod registry;
 mod special;
-pub(super) use detach::Invalidate;
+pub(super) use detach::{Invalidate, Retired};
 pub(super) use registry::Registry;
 #[cfg(test)]
 mod propagation_tests;
@@ -43,7 +45,9 @@ pub(super) struct MountPolicy {
     limit: core::sync::atomic::AtomicU32,
     groups: propagation::Groups,
     path_changes: AtomicU64,
-    namespaces: SharedCell<BTreeMap<u64, alloc::sync::Weak<SharedCell<Table>>>>,
+    namespaces: trames_shared::state::Catalog<
+        trames_shared::collections::CatalogMap<u64, alloc::sync::Weak<MountTable>>,
+    >,
 }
 impl Default for MountPolicy {
     fn default() -> Self {
@@ -218,7 +222,7 @@ pub(super) struct MountIdentity {
 pub(super) struct MountData {
     directory_users: core::sync::atomic::AtomicUsize,
     pub identity: Arc<MountIdentity>,
-    parent: Arc<SharedCell<Option<SharedAttachment>>>,
+    parent: Arc<SharedParent>,
     // Complete original namespace authority; metadata projections normalize
     // this handle before a namespace descriptor is opened.
     namespace: Option<linux_namespace::NamespaceHandle>,
@@ -300,34 +304,34 @@ impl MountFlags {
         self.0.store(flags, Ordering::Relaxed);
     }
 }
+type SharedParent = trames_shared::state::Slot<Option<Arc<SharedAttachment>>>;
 pub(super) struct MountParent {
-    owner: SharedCell<Option<Attachment>>,
-    shared: Arc<SharedCell<Option<SharedAttachment>>>,
-}
-pub(super) struct ParentWrite<'a> {
-    owner: std::sync::RwLockWriteGuard<'a, Option<Attachment>>,
-    shared: &'a SharedCell<Option<SharedAttachment>>,
+    owner: trames_shared::state::Slot<Option<Arc<Attachment>>>,
+    shared: Arc<SharedParent>,
 }
 impl MountParent {
-    pub fn borrow(&self) -> std::sync::RwLockReadGuard<'_, Option<Attachment>> {
-        self.owner.borrow()
+    pub fn borrow(&self) -> Option<Arc<Attachment>> {
+        self.owner.load()
     }
-    pub fn borrow_mut(&self) -> ParentWrite<'_> {
-        ParentWrite {
-            owner: self.owner.borrow_mut(),
-            shared: &self.shared,
+    fn snapshot(&self) -> Option<Attachment> {
+        self.borrow().as_deref().cloned()
+    }
+    fn set(&self, attachment: Option<Attachment>) {
+        if let Some(a) = &attachment {
+            a.node.mount_target.store(true, Ordering::Relaxed);
+            a.parent.has_children.store(true, Ordering::Relaxed);
         }
-    }
-}
-impl core::ops::Deref for ParentWrite<'_> {
-    type Target = Option<Attachment>;
-    fn deref(&self) -> &Self::Target {
-        &self.owner
-    }
-}
-impl core::ops::DerefMut for ParentWrite<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.owner
+        let shared = attachment
+            .as_ref()
+            .map(|a| Arc::new(SharedAttachment::from_owner(a)));
+        let owner = attachment.map(Arc::new);
+        // Publish both views under the original parent order. Neither copying
+        // the fallback path nor retiring the last mount runs under a short lock.
+        let old = self.owner.with(|current| {
+            let old = core::mem::replace(current, owner);
+            (old, self.shared.replace(shared))
+        });
+        drop(old);
     }
 }
 impl SharedAttachment {
@@ -338,20 +342,6 @@ impl SharedAttachment {
             _fallback: a.fallback.clone(),
             _fuse_entry: a.fuse_entry.clone(),
         }
-    }
-}
-impl Drop for ParentWrite<'_> {
-    fn drop(&mut self) {
-        if let Some(attachment) = &*self.owner {
-            attachment.node.mount_target.store(true, Ordering::Relaxed);
-            attachment
-                .parent
-                .has_children
-                .store(true, Ordering::Relaxed);
-        }
-        let parent = self.owner.as_ref().map(SharedAttachment::from_owner);
-        let old = core::mem::replace(&mut *self.shared.borrow_mut(), parent);
-        drop(old);
     }
 }
 pub(super) struct Mount {
@@ -381,11 +371,11 @@ impl Mount {
                 .has_children
                 .store(true, Ordering::Relaxed);
         }
-        let parent = Arc::new(SharedCell::new(
+        let parent = Arc::new(SharedParent::new(
             init.parent
                 .borrow()
                 .as_ref()
-                .map(SharedAttachment::from_owner),
+                .map(|a| Arc::new(SharedAttachment::from_owner(a))),
         ));
         let namespace = init.namespace.clone();
         let identity = Arc::new(MountIdentity {
@@ -432,7 +422,7 @@ impl Mount {
             shared,
             namespace: init.namespace,
             parent: MountParent {
-                owner: SharedCell::new(init.parent.into_inner()),
+                owner: init.parent.into_inner().map(Arc::new).into(),
                 shared: parent,
             },
         }
@@ -440,7 +430,7 @@ impl Mount {
     // Overlay layers retain validated directory capabilities. Their
     // byte/storage identity is independent of the current namespace ancestry.
     pub(super) fn layer_projection(identity: Arc<MountIdentity>) -> Arc<Self> {
-        let parent = Arc::new(SharedCell::new(None));
+        let parent = Arc::new(SharedParent::new(None));
         Arc::new(Self {
             _layers: None,
             _fuse: None,
@@ -452,7 +442,7 @@ impl Mount {
             }),
             namespace: None,
             parent: MountParent {
-                owner: SharedCell::new(None),
+                owner: Default::default(),
                 shared: parent,
             },
         })
@@ -466,7 +456,7 @@ impl Mount {
         if let Some(mount) = cache.get(&key) {
             return mount.clone();
         }
-        let parent = shared.parent.borrow().as_ref().map(|a| Attachment {
+        let parent = shared.parent.load().as_ref().map(|a| Attachment {
             parent: Self::query_projection(a._parent.clone(), cache),
             node: a._node.clone(),
             fallback: a._fallback.clone(),
@@ -476,7 +466,7 @@ impl Mount {
             _layers: None,
             _fuse: None,
             parent: MountParent {
-                owner: SharedCell::new(parent),
+                owner: parent.map(Arc::new).into(),
                 shared: shared.parent.clone(),
             },
             namespace: shared.namespace.clone(),
@@ -486,7 +476,7 @@ impl Mount {
         mount
     }
     pub(super) fn resource_projection(shared: Arc<MountData>) -> Arc<Self> {
-        let parent = shared.parent.borrow().as_ref().map(|a| Attachment {
+        let parent = shared.parent.load().as_ref().map(|a| Attachment {
             parent: Self::resource_projection(a._parent.clone()),
             node: a._node.clone(),
             fallback: a._fallback.clone(),
@@ -496,7 +486,7 @@ impl Mount {
             _layers: None,
             _fuse: None,
             parent: MountParent {
-                owner: SharedCell::new(parent),
+                owner: parent.map(Arc::new).into(),
                 shared: shared.parent.clone(),
             },
             namespace: shared.namespace.clone(),
@@ -582,8 +572,28 @@ impl MountData {
             .map_or(Cow::Borrowed(&self.root_key), Cow::Owned)
     }
 }
+// The namespace owns the charge and weak registration exactly once. Read
+// versions retain topology only. All edits are admitted by the original
+// namespace admin (including shared propagation and FUSE invalidation).
+pub(super) struct MountTable {
+    current: trames_shared::state::SingleWriter<Table>,
+    _charge: Option<user_namespace::NamespaceCharge>,
+    registry: Option<alloc::sync::Weak<MountPolicy>>,
+}
+impl MountTable {
+    pub(super) fn borrow(&self) -> impl core::ops::Deref<Target = Table> + '_ {
+        self.current.read()
+    }
+    pub(super) fn projection(source: &Arc<Self>) -> Arc<Self> {
+        Arc::new(Self {
+            current: trames_shared::state::SingleWriter::new(Table::project(source)),
+            _charge: None,
+            registry: None,
+        })
+    }
+}
+#[derive(Clone)]
 pub(super) struct Table {
-    charge: Option<user_namespace::NamespaceCharge>,
     pub(super) user_namespace: UserNamespace,
     pub id: u64,
     // The guest volume (/dev/vda1 at boot) is mounted at this namespace's
@@ -596,13 +606,11 @@ pub(super) struct Table {
     pub(super) admin: Arc<admin::Admin>,
     // A query-local topology snapshot is observation, never mutable authority.
     // Accepted nsfs opens upgrade this original resource instead.
-    original: Option<alloc::sync::Weak<SharedCell<Table>>>,
-    registry: Option<alloc::sync::Weak<MountPolicy>>,
+    original: Option<alloc::sync::Weak<MountTable>>,
 }
 impl Table {
     fn new(root: Arc<Mount>, mounts: Vec<Arc<Mount>>) -> Result<Self> {
         Ok(Self {
-            charge: None,
             root_parent_id: new_mount_id()?,
             user_namespace: UserNamespace::default(),
             id: NEXT_NAMESPACE.fetch_add(1, Ordering::Relaxed),
@@ -611,10 +619,9 @@ impl Table {
             events: Arc::default(),
             admin: Arc::default(),
             original: None,
-            registry: None,
         })
     }
-    pub(super) fn project(source: &Arc<SharedCell<Self>>) -> Self {
+    pub(super) fn project(source: &Arc<MountTable>) -> Self {
         let table = source.borrow();
         let mut cache = BTreeMap::new();
         let mut project =
@@ -622,7 +629,6 @@ impl Table {
         Self {
             user_namespace: table.user_namespace.clone(),
             id: table.id,
-            charge: None,
             root_parent_id: table.root_parent_id,
             root: project(&table.root),
             mounts: table.mounts.iter().map(&mut project).collect(),
@@ -634,19 +640,19 @@ impl Table {
                     .clone()
                     .unwrap_or_else(|| Arc::downgrade(source)),
             ),
-            registry: None,
         }
     }
 }
-impl Drop for Table {
+impl Drop for MountTable {
     fn drop(&mut self) {
         if let Some(policy) = self.registry.as_ref().and_then(alloc::sync::Weak::upgrade) {
-            policy.namespaces.borrow_mut().remove(&self.id);
+            let id = self.borrow().id;
+            policy.namespaces.edit(|entries| entries.remove(&id));
         }
     }
 }
 #[derive(Clone)]
-pub struct MountNamespace(pub(super) Arc<SharedCell<Table>>);
+pub struct MountNamespace(pub(super) Arc<MountTable>);
 impl MountNamespace {
     pub(super) fn original(&self) -> Option<Self> {
         let original = self.0.borrow().original.clone();
@@ -973,6 +979,7 @@ impl Vfs {
         }
         self.mounts = Some(MountNamespace::create(
             table,
+            None,
             &self.pseudo.borrow().mount_policy,
         ));
         Ok(())
@@ -1347,7 +1354,7 @@ impl Vfs {
                 }
                 return Ok(at.parent());
             }
-            let attachment = m.parent.borrow().clone();
+            let attachment = m.parent.snapshot();
             let Some(a) = attachment else {
                 return Ok(at);
             };
@@ -1386,7 +1393,7 @@ impl Vfs {
         }
         if let Some(mount) = &path.mount {
             if path.key.as_slice() == mount.root_path_view().as_ref() {
-                let attachment = mount.parent.borrow().clone()?;
+                let attachment = mount.parent.snapshot()?;
                 return Some(ResolvedPath {
                     directory_inode: None,
                     fuse_entry: None,
@@ -1460,7 +1467,7 @@ impl Vfs {
             let mut tail = at.key[cut..].to_vec();
             tail.extend(suffix);
             suffix = tail;
-            let Some(a) = m.parent.borrow().clone() else {
+            let Some(a) = m.parent.snapshot() else {
                 if GETCWD {
                     // Linux getcwd labels a still-linked cwd outside fs.root.
                     let mut out = b"(unreachable)".to_vec();
@@ -1492,7 +1499,7 @@ impl Vfs {
             return Err(Errno(1));
         }
         let admin = self.mount_admin()?;
-        let _lease = admin.enter();
+        let _lease = admin.for_caller()?;
         self.unshare_mounts_locked()
     }
     pub(super) fn unshare_mounts_locked(&mut self) -> Result<()> {
@@ -1536,12 +1543,12 @@ impl Vfs {
             .then(|| old.admin.clone());
         for m in &mounts {
             if let Some(a) = m.parent.borrow().as_ref() {
-                *copies[&m.id].parent.borrow_mut() = Some(Attachment {
+                copies[&m.id].parent.set(Some(Attachment {
                     parent: copies[&a.parent.id].clone(),
                     node: a.node.clone(),
                     fuse_entry: a.fuse_entry.clone(),
                     fallback: a.fallback.clone(),
-                });
+                }));
             }
         }
         let remap = |mount: &mut Option<Arc<Mount>>| {
@@ -1554,7 +1561,6 @@ impl Vfs {
         let original_admin = old.admin.clone();
         drop(old);
         let mut table = Table::new(root, mounts)?;
-        table.charge = Some(charge);
         let _publication = self
             .mount_registry
             .publishing(&original_admin, &table.mounts);
@@ -1575,6 +1581,7 @@ impl Vfs {
         }
         self.mounts = Some(MountNamespace::create(
             table,
+            Some(charge),
             &self.pseudo.borrow().mount_policy,
         ));
         Ok(())
@@ -1742,7 +1749,7 @@ impl Vfs {
         data: Option<&[u8]>,
     ) -> Result<()> {
         let admin = self.mount_admin()?;
-        let _lease = admin.enter();
+        let _lease = admin.for_caller()?;
         self.mount_locked(source, target, kind, flags, data)
     }
     pub(super) fn mount_locked(
@@ -1896,7 +1903,7 @@ impl Vfs {
                 record_locks: trames_shared::Published::new(),
                 whole_locks: trames_shared::Published::new(),
                 notifications: inotify::Marks::default(),
-                path_hint: SharedCell::default(),
+                path_hint: Default::default(),
                 device: 17,
                 inode: handle.id(),
                 content: Content::Null,
@@ -1965,7 +1972,7 @@ impl Vfs {
                             }
                             break;
                         }
-                        let Some(a) = at.parent.borrow().clone() else {
+                        let Some(a) = at.parent.snapshot() else {
                             break;
                         };
                         if Arc::ptr_eq(&a.parent, m) {
@@ -2215,13 +2222,13 @@ impl Vfs {
                 copies.insert(m.id, copy_mount(m)?);
             }
             for m in &additions {
-                let a = m.parent.borrow().clone().ok_or(Errno(22))?;
-                *copies[&m.id].parent.borrow_mut() = Some(Attachment {
+                let a = m.parent.snapshot().ok_or(Errno(22))?;
+                copies[&m.id].parent.set(Some(Attachment {
                     parent: copies.get(&a.parent.id).ok_or(Errno(22))?.clone(),
                     node: a.node,
                     fuse_entry: a.fuse_entry.clone(),
                     fallback: a.fallback,
-                });
+                }));
             }
         }
         let mut added = vec![root];
@@ -2305,7 +2312,7 @@ impl Vfs {
             return Err(Errno(95));
         }
 
-        let table = self.mounts.as_ref().ok_or(Errno(22))?.0.borrow_mut();
+        let table = self.mounts.as_ref().ok_or(Errno(22))?.0.borrow();
         if !self.is_mount_root(source)
             || Arc::ptr_eq(moved, &table.root)
             || !table.mounts.iter().any(|mount| Arc::ptr_eq(mount, moved))
@@ -2325,12 +2332,12 @@ impl Vfs {
             ancestor = mount.parent.borrow().as_ref().map(|a| a.parent.clone());
         }
         let events = fuse::Entry::attach(target.fuse_entry.as_ref(), || {
-            *moved.parent.borrow_mut() = Some(Attachment {
+            moved.parent.set(Some(Attachment {
                 parent,
                 node: target_node,
                 fuse_entry: target.fuse_entry.clone(),
                 fallback: target.key.clone(),
-            });
+            }));
             let events = table.events.clone();
             drop(table);
             Ok(events)
@@ -2340,7 +2347,7 @@ impl Vfs {
     }
     pub fn umount(&mut self, target: &[u8], flags: u64) -> Result<()> {
         let admin = self.mount_admin()?;
-        let _lease = admin.enter();
+        let _lease = admin.for_caller()?;
         self.umount_locked(target, flags)
     }
     pub(super) fn umount_locked(&mut self, target: &[u8], flags: u64) -> Result<()> {
@@ -2372,7 +2379,7 @@ impl Vfs {
     }
     pub fn pivot_root(&mut self, new_root: &[u8], put_old: &[u8]) -> Result<()> {
         let admin = self.mount_admin()?;
-        let _lease = admin.enter();
+        let _lease = admin.for_caller()?;
         self.pivot_root_locked(new_root, put_old)
     }
     pub(super) fn pivot_root_locked(&mut self, new_root: &[u8], put_old: &[u8]) -> Result<()> {
@@ -2397,11 +2404,11 @@ impl Vfs {
         let previous = current.mount.as_ref().ok_or(Errno(22))?;
         let new_mount = new.mount.as_ref().ok_or(Errno(22))?;
         let old_mount = old.mount.as_ref().ok_or(Errno(22))?;
-        let original_link = previous.parent.borrow().clone();
-        let source_link = new_mount.parent.borrow().clone();
+        let original_link = previous.parent.snapshot();
+        let source_link = new_mount.parent.snapshot();
         let shared_parent = |link: &Attachment| link.parent.propagation().shared.is_some();
         let _change = self.path_change();
-        let mut table = ns.0.borrow_mut();
+        let table = ns.0.borrow();
         if old_mount.propagation().shared.is_some()
             || original_link.as_ref().is_some_and(shared_parent)
             || source_link.as_ref().is_some_and(shared_parent)
@@ -2427,15 +2434,17 @@ impl Vfs {
         // Replace the caller's root at its original attachment. Other roots
         // in this namespace keep their own mount and see the exchanged subtree.
         // Check both ancestry chains before moving either edge.
-        let events =
-            fuse::Entry::attach_pair(new.fuse_entry.as_ref(), old.fuse_entry.as_ref(), || {
-                *new_mount.parent.borrow_mut() = original_link;
-                *previous.parent.borrow_mut() = Some(Attachment {
+        let events = table.events.clone();
+        drop(table);
+        fuse::Entry::attach_pair(new.fuse_entry.as_ref(), old.fuse_entry.as_ref(), || {
+            ns.0.current.edit(|table| {
+                new_mount.parent.set(original_link);
+                previous.parent.set(Some(Attachment {
                     parent: old_mount.clone(),
                     node: old_node,
                     fuse_entry: old.fuse_entry.clone(),
                     fallback: old.key,
-                });
+                }));
                 if previous
                     .inherited
                     .fetch_and(!LOCK_ATTACHMENT, Ordering::Relaxed)
@@ -2449,10 +2458,9 @@ impl Vfs {
                 if Arc::ptr_eq(&table.root, previous) {
                     table.root = new_mount.clone();
                 }
-                let events = table.events.clone();
-                drop(table);
-                Ok(events)
-            })?;
+            });
+            Ok(())
+        })?;
         events.changed();
         self.context
             .paths
@@ -2523,7 +2531,7 @@ pub(super) fn ram_filesystem(
         record_locks: trames_shared::Published::new(),
         whole_locks: trames_shared::Published::new(),
         notifications: inotify::Marks::default(),
-        path_hint: SharedCell::default(),
+        path_hint: Default::default(),
         device: id,
         content: Content::Directory,
         mode: 0o40000 | mode,
@@ -2941,7 +2949,7 @@ mod tests {
         let mount = at.mount.as_ref().unwrap();
         let shared = mount.shared.clone();
         assert!(shared.namespace.is_none());
-        assert_eq!(shared.parent.borrow().as_ref().unwrap()._parent.id, 1);
+        assert_eq!(shared.parent.load().as_ref().unwrap()._parent.id, 1);
         let filesystem = Arc::downgrade(&shared.fs.shared);
         let root = Arc::downgrade(&shared.root);
         v.mount(None, b"/dst", None, 32 | MS_RDONLY, None).unwrap();
@@ -2955,7 +2963,7 @@ mod tests {
         v.close(fd).unwrap();
         drop(at);
         v.umount(b"/dst", 2).unwrap();
-        assert!(shared.parent.borrow().is_none());
+        assert!(shared.parent.load().is_none());
         v.reap_detached_mounts();
         assert!(filesystem.upgrade().is_some());
         std::thread::spawn(move || drop(shared)).join().unwrap();
@@ -3238,36 +3246,22 @@ impl Vfs {
         self.register_mounts_unreaped(mounts)
     }
     pub(super) fn register_mounts_unreaped(&self, mounts: &[Arc<Mount>]) -> Result<()> {
-        let mut resources = self.mount_resources.borrow_mut();
-        resources.retain(|m| m.strong_count() != 0);
-        // This is a weak lookup/retirement index shared by every namespace,
-        // not a mount table. Applying the per-namespace bound here couples
-        // unrelated containers and can make unshare fail before init starts.
-        let mut registry = self.mount_registry.borrow_mut();
-        registry.retain(|m| m.strong_count() != 0);
-        for mount in mounts {
-            let resource = Arc::downgrade(&mount.identity);
-            if !resources.iter().any(|old| old.ptr_eq(&resource)) {
-                resources.push(resource);
-            }
-            let mount = Arc::downgrade(mount);
-            if !registry.iter().any(|old| old.ptr_eq(&mount)) {
-                registry.push(mount);
-            }
-        }
+        // The weak lookup index spans namespaces. Limits apply to individual
+        // mount tables, never to the combined retirement index.
+        self.mount_registry.register(mounts);
         Ok(())
     }
     pub(super) fn reap_detached_mounts(&self) {
         // The retained tree owns one reference per mount. Attachment edges
         // own their parents; anything else is an fd/cwd/root/exec/mapping pin.
-        detach::reap(&self.detached_mounts);
+        self.detached_mounts.reap();
     }
 }
 
 // Map labels are captured once per VMA. Give both the backing file and
 // the proc reader's chroot a common namespace-relative coordinate system.
 pub(super) fn mapping_path(shared: &Arc<MountData>, key: &[u8]) -> Option<(u64, Vec<u8>)> {
-    if shared.parent.borrow().is_none() {
+    if shared.parent.load().is_none() {
         return None;
     }
     let mut cache = BTreeMap::new();
@@ -3313,7 +3307,7 @@ pub(super) fn mount_absolute(
                 suffix
             });
         }
-        let attachment = at.parent.borrow().clone()?;
+        let attachment = at.parent.snapshot()?;
         key = attachment.key();
         at = attachment.parent;
     }
@@ -3381,7 +3375,7 @@ mod boundary_tests {
                 .unwrap();
             let dir = v.open_at(-100, b"/b", O_DIRECTORY | O_CLOEXEC, 0).unwrap();
             v.umount(b"/b", 2).unwrap();
-            assert!(!v.detached_mounts.borrow().is_empty());
+            assert!(!v.detached_mounts.is_empty());
             let fd = v.open_at(dir as i32, b"sub/data", 0, 0).unwrap();
             assert_eq!(v.read(fd, 4).unwrap(), b"live");
             v.close(fd).unwrap();
@@ -3394,7 +3388,7 @@ mod boundary_tests {
                 2 => v.close_all(),
                 _ => v.close_exec(),
             }
-            assert!(v.detached_mounts.borrow().is_empty());
+            assert!(v.detached_mounts.is_empty());
         }
     }
     #[test]
@@ -3403,8 +3397,8 @@ mod boundary_tests {
         parent.pseudo.borrow().mount_policy.set(128);
         parent.mount(None, b"/a", Some(b"tmpfs"), 0, None).unwrap();
         let initial = parent
-            .mount_resources
-            .borrow()
+            .mount_registry
+            .resources()
             .iter()
             .filter(|w| w.strong_count() != 0)
             .count();
@@ -3415,7 +3409,7 @@ mod boundary_tests {
             child.mount(None, b"/b", Some(b"tmpfs"), 0, None).unwrap();
             siblings.push(child);
         }
-        assert!(parent.mount_resources.borrow().len() > parent.mount_limit());
+        assert!(parent.mount_registry.resources().len() > parent.mount_limit());
         for child in &siblings {
             assert_eq!(
                 child.mounts.as_ref().unwrap().0.borrow().mounts.len(),
@@ -3424,7 +3418,7 @@ mod boundary_tests {
         }
         drop(siblings);
         parent.register_mounts(&[]).unwrap();
-        assert_eq!(parent.mount_resources.borrow().len(), initial);
+        assert_eq!(parent.mount_registry.resources().len(), initial);
     }
     #[test]
     fn mount_max_tracks_live_sysctl_across_namespaces_and_existing_trees() {
@@ -3705,7 +3699,7 @@ fn relatime_due(node: &Node, now: storage::Timestamp) -> bool {
 
 pub(super) fn link_accessed(
     node: &NodeRef,
-    state: std::sync::RwLockReadGuard<'_, Node>,
+    state: impl core::ops::Deref<Target = Node>,
     mount: Option<&MountData>,
 ) {
     let flags = mount.map_or(0, |m| m.flags.get());

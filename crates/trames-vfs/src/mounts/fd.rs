@@ -174,7 +174,7 @@ pub(crate) struct FsContext {
     ipc: Arc<linux_namespace::IpcNamespace>,
     cgroup: Arc<linux_namespace::CgroupNamespace>,
     cgroup_fs: FsHandle,
-    state: std::sync::Mutex<ContextState>,
+    state: resource_io::Data<ContextState>,
 }
 enum Phase {
     Failed,
@@ -200,7 +200,7 @@ pub(crate) struct TreeOrigin {
 pub(crate) struct DetachedTree {
     root: Arc<Mount>,
     namespace: u64,
-    members: SharedCell<Vec<Arc<Mount>>>,
+    members: trames_shared::state::Catalog<Arc<Vec<Arc<Mount>>>>,
 }
 impl Vfs {
     pub fn check_mount_admin(&self) -> Result<()> {
@@ -246,8 +246,7 @@ impl Vfs {
             if !Arc::ptr_eq(root, &tree.root) {
                 return Err(Errno(22));
             }
-            let members = tree.members.borrow().clone();
-            members
+            tree.members.inspect(|list| list.as_ref().clone())
         };
         let mut selected = vec![root.clone()];
         if flags & RECURSIVE != 0 {
@@ -372,7 +371,7 @@ impl Vfs {
                 ipc: self.ipc_namespace.clone(),
                 cgroup: self.cgroup_namespace.clone(),
                 cgroup_fs,
-                state: std::sync::Mutex::new(ContextState {
+                state: resource_io::Data::new(ContextState {
                     source: None,
                     parameters: BTreeMap::new(),
                     readonly: None,
@@ -417,7 +416,7 @@ impl Vfs {
                 ipc: self.ipc_namespace.clone(),
                 cgroup: self.cgroup_namespace.clone(),
                 cgroup_fs,
-                state: std::sync::Mutex::new(ContextState {
+                state: resource_io::Data::new(ContextState {
                     source: None,
                     parameters: BTreeMap::new(),
                     readonly: None,
@@ -648,7 +647,7 @@ impl Vfs {
         value: Option<&[u8]>,
     ) -> Result<()> {
         let ctx = self.fs_context(fd)?;
-        let mut state = ctx.state.lock().unwrap();
+        let mut state = ctx.state.write()?;
         if matches!(state.phase, Phase::Created(_) | Phase::Failed)
             || matches!(state.phase, Phase::Mounted(_) | Phase::Reconfigure(_))
                 && matches!(cmd, 6 | 8)
@@ -662,7 +661,9 @@ impl Vfs {
                 return Err(Errno(22));
             }
             let result = self.reconfigure_context(&ctx, &mut state);
-            if result.is_err() {
+            // A parked reconfiguration has not returned a Linux error. Keep
+            // the original phase and parameters for its resource retry.
+            if result.is_err() && !resource_io::waiting() {
                 state.phase = Phase::Failed;
             }
             return result;
@@ -949,7 +950,7 @@ impl Vfs {
         let attrs =
             trames_kernel_files::mount::fsmount_flags(flags, attrs).map_err(|e| Errno(e.0))?;
         let ctx = self.fs_context(fd)?;
-        let mut state = ctx.state.lock().unwrap();
+        let mut state = ctx.state.write()?;
         let root = match &state.phase {
             Phase::Parameters => return Err(Errno(22)),
             Phase::Mounted(_) | Phase::Reconfigure(_) | Phase::Failed => return Err(Errno(16)),
@@ -1037,13 +1038,13 @@ impl Vfs {
         let tree = Arc::new(DetachedTree {
             root: root.clone(),
             namespace: self.mounts.as_ref().ok_or(Errno(22))?.id(),
-            members: SharedCell::new(members),
+            members: trames_shared::state::Catalog::new(Arc::new(members)),
         });
         let admin = self.mount_admin()?;
         let _publication = self
             .mount_registry
-            .publishing(&admin, &tree.members.borrow());
-        self.register_mounts(&tree.members.borrow())?;
+            .publishing(&admin, &tree.members.inspect(Arc::clone));
+        self.register_mounts(&tree.members.inspect(Arc::clone))?;
         root.anonymous_tree
             .set(TreeOrigin {
                 owner: self.credentials.user_namespace.clone(),
@@ -1093,7 +1094,7 @@ impl Vfs {
         if flags & RECURSIVE == 0
             && tree.as_ref().map_or_else(
                 || hides_locked_child(&ns.0.borrow().mounts, m, &p.key),
-                |tree| hides_locked_child(&tree.members.borrow(), m, &p.key),
+                |tree| hides_locked_child(&tree.members.inspect(Arc::clone), m, &p.key),
             )
         {
             return Err(Errno(22));
@@ -1105,14 +1106,14 @@ impl Vfs {
         if flags & RECURSIVE != 0 {
             let source = tree.as_ref().map_or_else(
                 || ns.0.borrow().mounts.clone(),
-                |t| t.members.borrow().clone(),
+                |t| t.members.inspect(|list| list.as_ref().clone()),
             );
             let mut index = 0;
             let mut originals = vec![m.clone()];
             while index < originals.len() {
                 let old = originals[index].clone();
                 for child in &source {
-                    let Some(link) = child.parent.borrow().clone() else {
+                    let Some(link) = child.parent.snapshot() else {
                         continue;
                     };
                     if !Arc::ptr_eq(&link.parent, &old) || index == 0 && !below(&link.key(), &p.key)
@@ -1126,12 +1127,12 @@ impl Vfs {
                         continue;
                     }
                     let copy = copy_mount(child)?;
-                    *copy.parent.borrow_mut() = Some(Attachment {
+                    copy.parent.set(Some(Attachment {
                         parent: members[index].clone(),
                         node: link.node,
                         fuse_entry: link.fuse_entry.clone(),
                         fallback: link.fallback,
-                    });
+                    }));
                     originals.push(child.clone());
                     members.push(copy);
                 }
@@ -1183,13 +1184,18 @@ impl Vfs {
             if Arc::ptr_eq(t, &tree) {
                 return Err(Errno(40));
             }
-            if t.members.borrow().len() + tree.members.borrow().len() > self.mount_limit() {
+            if t.members.inspect(|list| list.len()) + tree.members.inspect(|list| list.len())
+                > self.mount_limit()
+            {
                 return Err(Errno(28));
             }
         } else if !attached(&parent) {
             return Err(Errno(22));
         }
-        let mut members = tree.members.borrow_mut();
+        // The original namespace admission serializes structural edits.
+        // Keep a pinned version across validation and publish membership
+        // only on success, without retaining a borrow across FUSE work.
+        let members = tree.members.inspect(Arc::clone);
         let admin = self.mount_admin()?;
         let _publication = self.mount_registry.publishing(&admin, &members);
         let link = Attachment {
@@ -1201,18 +1207,20 @@ impl Vfs {
         if let Some(parent_tree) = parent_tree {
             let entry = link.fuse_entry.clone();
             fuse::Entry::attach(entry.as_ref(), || {
-                *moved.parent.borrow_mut() = Some(link);
-                parent_tree.members.borrow_mut().append(&mut members);
+                moved.parent.set(Some(link));
+                parent_tree
+                    .members
+                    .edit(|list| Arc::make_mut(list).extend(members.iter().cloned()));
                 Ok(())
             })?;
         } else {
             let old = moved.propagation();
-            if let Err(e) = self.publish_mounts_at(&ns, members.clone(), link, || {}) {
+            if let Err(e) = self.publish_mounts_at(&ns, members.as_ref().clone(), link, || {}) {
                 moved.set_propagation(old);
                 return Err(e);
             }
-            members.clear();
         }
+        tree.members.edit(|list| *list = Arc::default());
         Ok(())
     }
 }
@@ -1245,7 +1253,7 @@ pub(crate) fn check_overlay_layer(vfs: &Vfs, at: &ResolvedPath) -> Result<()> {
     let root = topology_root(mount);
     if let Some(origin) = root.anonymous_tree.get() {
         if let Some(tree) = origin.tree.upgrade() {
-            if hides_locked_child(&tree.members.borrow(), mount, &at.key) {
+            if hides_locked_child(&tree.members.inspect(Arc::clone), mount, &at.key) {
                 return Err(Errno(22));
             }
         }
@@ -1292,8 +1300,7 @@ pub(super) fn remove_detached_members(
         .collect();
     for tree in trees.into_values() {
         tree.members
-            .borrow_mut()
-            .retain(|mount| !removed.contains(&mount.id));
+            .edit(|list| Arc::make_mut(list).retain(|mount| !removed.contains(&mount.id)));
     }
 }
 
@@ -1304,10 +1311,12 @@ pub(super) fn restore_detached_members(root: &Arc<Mount>, members: Vec<Arc<Mount
         .and_then(|origin| origin.tree.upgrade())
     {
         if Arc::ptr_eq(root, &tree.root) {
-            let mut original = tree.members.borrow_mut();
-            if original.is_empty() {
-                *original = members;
-            }
+            let members = Arc::new(members);
+            tree.members.edit(|original| {
+                if original.is_empty() {
+                    *original = members.clone();
+                }
+            });
         }
     }
 }
@@ -1318,7 +1327,7 @@ fn detached(mount: &Arc<Mount>, namespace: u64) -> Option<Arc<DetachedTree>> {
         .get()?
         .tree
         .upgrade()
-        .filter(|tree| tree.namespace == namespace && !tree.members.borrow().is_empty())
+        .filter(|tree| tree.namespace == namespace && !tree.members.inspect(|list| list.is_empty()))
 }
 
 #[cfg(test)]

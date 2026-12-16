@@ -225,8 +225,8 @@ impl Vfs {
         };
         if external(&self.fs)
             || self
-                .mount_resources
-                .borrow()
+                .mount_registry
+                .resources()
                 .iter()
                 .filter_map(alloc::sync::Weak::upgrade)
                 .any(|mount| external(&mount.fs))

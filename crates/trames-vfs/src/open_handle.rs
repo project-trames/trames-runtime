@@ -293,7 +293,7 @@ mod tests {
         let accepted = v.shared_files().lookup(fd).unwrap().unwrap();
         assert_eq!(v.umount(b"/retained", 0), Err(Errno(16)));
         v.umount(b"/retained", 2).unwrap();
-        assert!(v.detached_mounts.borrow().is_empty());
+        assert!(v.detached_mounts.is_empty());
         assert!(owner.upgrade().is_none());
         assert_eq!(v.pread(fd, 14, 0).unwrap(), b"retained bytes");
         drop(v);

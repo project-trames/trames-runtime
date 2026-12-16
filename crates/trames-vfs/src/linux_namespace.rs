@@ -373,7 +373,7 @@ pub struct NamespaceSnapshot {
     cgroup: alloc::sync::Weak<CgroupNamespace>,
     pub(super) pid: alloc::sync::Weak<pid_namespace::PidSpace>,
     pub(super) pid_children: alloc::sync::Weak<pid_namespace::PidSpace>,
-    pub(super) mount: alloc::sync::Weak<SharedCell<mounts::Table>>,
+    pub(super) mount: alloc::sync::Weak<mounts::MountTable>,
     pub(super) root: Option<(alloc::sync::Weak<Mount>, alloc::sync::Weak<Inode>)>,
 }
 
@@ -388,7 +388,7 @@ pub struct SharedNamespaceSnapshot {
     cgroup: alloc::sync::Weak<CgroupNamespace>,
     pid: alloc::sync::Weak<pid_namespace::PidSpace>,
     pid_children: alloc::sync::Weak<pid_namespace::PidSpace>,
-    mount: alloc::sync::Weak<SharedCell<mounts::Table>>,
+    mount: alloc::sync::Weak<mounts::MountTable>,
     root: Option<(
         alloc::sync::Weak<mounts::MountData>,
         alloc::sync::Weak<Inode>,
@@ -470,7 +470,7 @@ impl SharedNamespaceSnapshot {
         let mount = self
             .mount
             .upgrade()
-            .map(|table| MountNamespace(Arc::new(SharedCell::new(mounts::Table::project(&table)))));
+            .map(|table| MountNamespace(mounts::MountTable::projection(&table)));
         let mut cache = BTreeMap::new();
         if let Some(namespace) = &mount {
             for m in &namespace.0.borrow().mounts {

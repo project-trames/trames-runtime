@@ -522,13 +522,7 @@ impl ProcResources {
         self.paths.install(&mut view.context);
         view.mounts = lease._mount.clone();
         if let Some(namespace) = &view.mounts {
-            *view.mount_registry.borrow_mut() = namespace
-                .0
-                .borrow()
-                .mounts
-                .iter()
-                .map(Arc::downgrade)
-                .collect();
+            view.mount_registry.register(&namespace.0.borrow().mounts);
         }
         if let Some(nodes) = self.nodes.upgrade() {
             let mut pseudo = view.pseudo.borrow_mut();

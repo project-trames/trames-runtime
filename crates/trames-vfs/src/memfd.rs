@@ -398,7 +398,7 @@ impl Vfs {
             record_locks: trames_shared::Published::new(),
             whole_locks: trames_shared::Published::new(),
             notifications: inotify::Marks::default(),
-            path_hint: SharedCell::default(),
+            path_hint: Default::default(),
             device: 16,
             // This unpublished inode reserves its actual original quota while
             // the native backing is created without the filesystem lock.

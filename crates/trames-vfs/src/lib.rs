@@ -626,7 +626,7 @@ struct Node {
     notifications: inotify::Marks,
     // A validated name hint, not an authorization or lifetime cache. It follows
     // the inode and is not serialized; rename/unlink/bind-root changes miss.
-    path_hint: SharedCell<Option<Vec<u8>>>,
+    path_hint: trames_shared::state::Slot<Option<Arc<[u8]>>>,
     device: u64,
     content: Content,
     mode: u32,
@@ -669,9 +669,9 @@ impl Node {
             return None;
         }
         let matches = |node: &NodeRef| node.identity == self.identity;
-        if let Some(path) = self.path_hint.borrow().as_ref() {
+        if let Some(path) = self.path_hint.load().as_deref() {
             if mounts::below(path, root) && paths.get(path).is_some_and(matches) {
-                return Some(path.clone());
+                return Some(path.to_vec());
             }
         }
         #[cfg(test)]
@@ -680,7 +680,7 @@ impl Node {
             .iter()
             .find(|(path, node)| mounts::below(path, root) && matches(node))
             .map(|(path, _)| path.clone());
-        *self.path_hint.borrow_mut() = path.clone();
+        drop(self.path_hint.replace(path.as_deref().map(Arc::from)));
         path
     }
 }
@@ -1011,8 +1011,7 @@ pub struct Vfs {
     pid_children: PidNamespace,
     mounts: Option<MountNamespace>,
     mount_registry: mounts::Registry,
-    mount_resources: Arc<SharedCell<Vec<alloc::sync::Weak<mounts::MountIdentity>>>>,
-    detached_mounts: Arc<SharedCell<Vec<Vec<Arc<Mount>>>>>,
+    detached_mounts: Arc<mounts::Retired>,
     pub credentials: Credentials,
     namei_policy: Arc<sysctl::NameiPolicy>,
     task_limit: TaskLimit,
@@ -1114,7 +1113,6 @@ impl Vfs {
             pid_children: self.pid_children.clone(),
             mounts: self.mounts.clone(),
             mount_registry: self.mount_registry.clone(),
-            mount_resources: self.mount_resources.clone(),
             detached_mounts: self.detached_mounts.clone(),
             credentials: self.credentials.clone(),
             namei_policy: self.namei_policy.clone(),
@@ -1175,7 +1173,6 @@ impl Vfs {
             pid_children: pid_ns,
             mounts: None,
             mount_registry,
-            mount_resources: Arc::default(),
             detached_mounts: Arc::default(),
             credentials: Credentials::default(),
             namei_policy: Arc::default(),

@@ -23,6 +23,10 @@ mod file_cache;
 mod identity;
 mod locals;
 mod memory;
+#[path = "../../../../crates/trames-vfs/src/mounts/groups.rs"]
+mod mount_groups;
+#[path = "../../../../crates/trames-vfs/src/mounts/publication.rs"]
+mod mount_publication;
 #[path = "../../../../crates/trames-vfs/src/storage/objects.rs"]
 mod objects;
 mod packet;
@@ -127,6 +131,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(file_position);
     arena::isolated(file_bytes);
     arena::isolated(store_transactions);
+    arena::isolated(mount_publication);
     arena::isolated(cache::file);
     arena::isolated(cache::shmem);
     arena::isolated(epoll::admission);
@@ -2932,6 +2937,42 @@ fn file_position() {
     assert_eq!(state.value, 42);
     assert!(file.written(state, 43, false).is_none());
     assert_eq!(file.snapshot(), 43);
+}
+
+fn mount_publication() {
+    let pool = mount_groups::Groups::default();
+    let peer = pool.allocate().unwrap();
+    let slave = peer.clone();
+    let id = peer.id;
+    drop(peer);
+    let another = pool.allocate().unwrap();
+    assert_ne!(another.id, id);
+    drop(slave);
+    let reused = pool.allocate().unwrap();
+    assert_eq!(reused.id, id);
+    assert_ne!(reused, mount_groups::Groups::default().allocate().unwrap());
+
+    let drafts = mount_publication::Drafts::default();
+    let admin = Arc::new(operation::Gate::default());
+    let key = (7, Arc::as_ptr(&admin) as usize);
+    let first = drafts.begin(&admin, alloc::vec![7, 8]);
+    let second = drafts.begin(&admin, alloc::vec![7]);
+    assert_eq!(drafts.observe(|v| v.get(&key).unwrap().1), 2);
+    drop(first);
+    let scans = core::cell::Cell::new(0);
+    drafts.observe(|version| {
+        assert!(!PREEMPT.disabled());
+        assert_eq!(version.len(), 1);
+        assert_eq!(version.get(&key).unwrap().1, 1);
+        if scans.replace(scans.get() + 1) == 0 {
+            drop(drafts.begin(&admin, alloc::vec![9]));
+        }
+    });
+    assert_eq!(scans.get(), 2);
+    drop(admin);
+    assert!(drafts.observe(|v| v.get(&key).unwrap().0.upgrade().is_none()));
+    drop(second);
+    assert!(drafts.observe(|v| v.is_empty()));
 }
 
 fn store_transactions() {

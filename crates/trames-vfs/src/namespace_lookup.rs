@@ -119,7 +119,7 @@ impl Vfs {
             record_locks: trames_shared::Published::new(),
             whole_locks: trames_shared::Published::new(),
             notifications: inotify::Marks::default(),
-            path_hint: SharedCell::default(),
+            path_hint: Default::default(),
             device: path
                 .mount
                 .as_ref()
@@ -507,7 +507,7 @@ impl Vfs {
         let paths = if operation.is_none() {
             self.query
                 .as_ref()
-                .and_then(|query| query.topology_paths.clone())
+                .and_then(|query| query.topology_paths.as_deref())
         } else {
             None
         };

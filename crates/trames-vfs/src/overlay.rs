@@ -832,7 +832,7 @@ impl Overlay {
                     record_locks: trames_shared::Published::new(),
                     whole_locks: trames_shared::Published::new(),
                     notifications: inotify::Marks::default(),
-                    path_hint: SharedCell::default(),
+                    path_hint: Default::default(),
                     device: upper.fs_device(),
                     content: pseudo::Device::node(0, false),
                     mode: 0o20000,
@@ -1181,7 +1181,7 @@ impl Vfs {
             record_locks: trames_shared::Published::new(),
             whole_locks: trames_shared::Published::new(),
             notifications: inotify::Marks::default(),
-            path_hint: SharedCell::default(),
+            path_hint: Default::default(),
             device: n.device,
             content,
             mode: n.file_metadata().mode,
@@ -1331,8 +1331,8 @@ impl Vfs {
                 return Err(Errno(39));
             }
             for m in self
-                .mount_resources
-                .borrow()
+                .mount_registry
+                .resources()
                 .iter()
                 .filter_map(alloc::sync::Weak::upgrade)
             {
@@ -1759,8 +1759,8 @@ mod tests {
         assert!(owner.upgrade().is_none());
         assert!(resource.upgrade().is_some());
         assert!(v
-            .mount_resources
-            .borrow()
+            .mount_registry
+            .resources()
             .iter()
             .filter_map(alloc::sync::Weak::upgrade)
             .any(|m| m.id == id));

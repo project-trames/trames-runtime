@@ -1248,7 +1248,7 @@ impl PseudoFs {
             record_locks: trames_shared::Published::new(),
             whole_locks: trames_shared::Published::new(),
             notifications: inotify::Marks::default(),
-            path_hint: SharedCell::default(),
+            path_hint: Default::default(),
             content,
             mode,
             uid: 0,

@@ -4,7 +4,7 @@ use super::*;
 impl Vfs {
     pub fn close(&mut self, fd: u32) -> Result<()> {
         if let Some(result) = self.fds.membership().close(fd, self.lock_owner) {
-            if !self.detached_mounts.borrow().is_empty() {
+            if !self.detached_mounts.is_empty() {
                 self.reap_detached_mounts();
             }
 
@@ -79,7 +79,7 @@ impl Vfs {
             .membership()
             .duplicate_to(old, new, flags, self.lock_owner)
         {
-            if !self.detached_mounts.borrow().is_empty() {
+            if !self.detached_mounts.is_empty() {
                 self.reap_detached_mounts();
             }
             return result;

@@ -3,42 +3,41 @@
 //! index, never topology or owning mount references. Existing mounts expose
 //! moves/detachment through their original parent resources without a refresh.
 use super::*;
+use alloc::sync::Weak;
+use trames_shared::state::Catalog;
+
+// Publish both indexes together. A cached path lookup pins only the weak
+// topology list. A resource scan never extends a namespace's lifetime.
+#[derive(Clone, Default)]
+struct Index {
+    mounts: Arc<Vec<Weak<Mount>>>,
+    resources: Arc<Vec<Weak<MountIdentity>>>,
+}
+fn extend<T>(entries: &mut Arc<Vec<Weak<T>>>, added: impl Iterator<Item = Weak<T>>) {
+    let entries = Arc::make_mut(entries);
+    entries.retain(|entry| entry.strong_count() != 0);
+    for new in added {
+        if !entries.iter().any(|old| old.ptr_eq(&new)) {
+            entries.push(new);
+        }
+    }
+}
 
 struct Source {
-    entries: SharedCell<Arc<Vec<alloc::sync::Weak<Mount>>>>,
-    publishing: SharedCell<Publications>,
+    entries: Catalog<Index>,
+    publishing: publication::Drafts<admin::Admin>,
     revision: AtomicU64,
 }
 impl Default for Source {
     fn default() -> Self {
         Self {
-            entries: SharedCell::default(),
-            publishing: SharedCell::default(),
+            entries: Catalog::default(),
+            publishing: Default::default(),
             revision: AtomicU64::new(1),
         }
     }
 }
-pub(super) type Publications = BTreeMap<(u64, usize), (alloc::sync::Weak<admin::Admin>, usize)>;
-pub(super) struct Publication {
-    source: Arc<Source>,
-    owner: usize,
-    mounts: Vec<u64>,
-}
-impl Drop for Publication {
-    fn drop(&mut self) {
-        let mut publishing = self.source.publishing.borrow_mut();
-        for mount in &self.mounts {
-            let key = (*mount, self.owner);
-            let Some((_, count)) = publishing.get_mut(&key) else {
-                continue;
-            };
-            *count -= 1;
-            if *count == 0 {
-                publishing.remove(&key);
-            }
-        }
-    }
-}
+pub(super) type Publications = publication::Publications<admin::Admin>;
 #[derive(Default)]
 pub(crate) struct Registry {
     source: Arc<Source>,
@@ -48,11 +47,11 @@ pub(crate) struct Registry {
 #[derive(Clone)]
 pub(super) struct Snapshot(Arc<Source>);
 impl Snapshot {
-    pub(super) fn publishing(&self) -> std::sync::RwLockReadGuard<'_, Publications> {
-        self.0.publishing.borrow()
+    pub(super) fn observe<R>(&self, plan: impl Fn(&Publications) -> R) -> R {
+        self.0.publishing.observe(plan)
     }
     pub(super) fn mounts(&self) -> Vec<Arc<Mount>> {
-        let entries = self.0.entries.borrow().clone();
+        let entries = self.0.entries.inspect(|index| index.mounts.clone());
         entries
             .iter()
             .filter_map(alloc::sync::Weak::upgrade)
@@ -76,23 +75,10 @@ impl Registry {
         &self,
         admin: &Arc<admin::Admin>,
         mounts: &[Arc<Mount>],
-    ) -> Publication {
-        let owner = Arc::as_ptr(admin) as usize;
-        let mounts: Vec<_> = mounts.iter().map(|mount| mount.id).collect();
-        {
-            let mut publishing = self.source.publishing.borrow_mut();
-            for mount in &mounts {
-                publishing
-                    .entry((*mount, owner))
-                    .or_insert_with(|| (Arc::downgrade(admin), 0))
-                    .1 += 1;
-            }
-        }
-        Publication {
-            source: self.source.clone(),
-            owner,
-            mounts,
-        }
+    ) -> publication::Publication<admin::Admin> {
+        self.source
+            .publishing
+            .begin(admin, mounts.iter().map(|mount| mount.id).collect())
     }
     pub(super) fn snapshot(&self) -> Snapshot {
         Snapshot(self.source.clone())
@@ -102,41 +88,35 @@ impl Registry {
         // and the parent topology do not use this cache's publication protocol.
         let revision = self.source.revision.load(Ordering::Acquire);
         if self.observed.get() != revision {
-            let entries = self.source.entries.borrow();
-            *self.cache.borrow_mut() = Some(entries.clone());
-            self.observed
-                .set(self.source.revision.load(Ordering::Relaxed));
+            let (entries, observed) = self.source.entries.inspect(|index| {
+                (
+                    index.mounts.clone(),
+                    self.source.revision.load(Ordering::Relaxed),
+                )
+            });
+            *self.cache.borrow_mut() = Some(entries);
+            self.observed.set(observed);
         }
         core::cell::Ref::map(self.cache.borrow(), |cache| cache.as_deref().unwrap())
     }
-    pub(crate) fn borrow_mut(&self) -> Write<'_> {
-        // Drop this writer's observation before COW. Without other readers a
-        // serial mutator edits the existing weak index without copying it.
+    pub(crate) fn resources(&self) -> Arc<Vec<Weak<MountIdentity>>> {
+        self.source.entries.inspect(|index| index.resources.clone())
+    }
+    pub(crate) fn register(&self, mounts: &[Arc<Mount>]) {
+        // Discard the local pin so a sole Hosted writer edits in place.
         *self.cache.borrow_mut() = None;
         self.observed.set(0);
-        Write {
-            entries: self.source.entries.borrow_mut(),
-            revision: &self.source.revision,
-        }
-    }
-}
-pub(crate) struct Write<'a> {
-    entries: std::sync::RwLockWriteGuard<'a, Arc<Vec<alloc::sync::Weak<Mount>>>>,
-    revision: &'a AtomicU64,
-}
-impl core::ops::Deref for Write<'_> {
-    type Target = Vec<alloc::sync::Weak<Mount>>;
-    fn deref(&self) -> &Self::Target {
-        &self.entries
-    }
-}
-impl core::ops::DerefMut for Write<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        Arc::make_mut(&mut self.entries)
-    }
-}
-impl Drop for Write<'_> {
-    fn drop(&mut self) {
-        self.revision.fetch_add(1, Ordering::Release);
+        self.source.entries.edit_and_publish(
+            |index| {
+                extend(
+                    &mut index.resources,
+                    mounts.iter().map(|m| Arc::downgrade(&m.identity)),
+                );
+                extend(&mut index.mounts, mounts.iter().map(Arc::downgrade));
+            },
+            |_| {
+                self.source.revision.fetch_add(1, Ordering::Release);
+            },
+        );
     }
 }

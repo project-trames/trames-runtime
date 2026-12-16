@@ -8,7 +8,7 @@ pub(crate) struct MountFile {
     snapshot: SharedNamespaceSnapshot,
     info: bool,
     // Open proc mount files pin their original namespace and process root.
-    _namespace: Arc<SharedCell<Table>>,
+    _namespace: Arc<MountTable>,
     _root: Option<(Arc<Mount>, NodeRef)>,
     _root_use: Option<MountUse>,
 }
