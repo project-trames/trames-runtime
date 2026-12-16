@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
+mod directory;
+pub(super) use directory::Directory;
+
+#[derive(Clone, Default)]
 pub(super) struct Permissions {
     pub(super) uid: u32,
     pub(super) gid: u32,

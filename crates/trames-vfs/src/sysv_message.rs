@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! System V message queues owned by the original IPC namespace. The directory
-//! protects identity publication only; transfer and waits use one queue's lock.
+//! protects identity publication only. Transfers and waits use the original queue.
+use super::sysv_ipc::Directory;
 use super::*;
 use crate::sysv_ipc::{now, Permissions};
-use alloc::collections::VecDeque;
-use std::sync::Mutex;
+use trames_shared::{intervals::Index, state::Catalog};
 #[cfg(test)]
 #[path = "sysv_message_tests.rs"]
 mod tests;
@@ -13,24 +13,21 @@ pub const MSGMAX: usize = 8192;
 pub const MSGMNB: usize = 16384;
 pub const MSGMNI: usize = 32000;
 #[derive(Default)]
-pub(super) struct Messages(Mutex<Directory>);
-#[derive(Default)]
-struct Directory {
-    next: u32,
-    queues: BTreeMap<u32, Arc<Queue>>,
-    keys: BTreeMap<i32, u32>,
-}
+pub(super) struct Messages(Catalog<Directory<Queue>>);
 struct Queue {
+    id: u32,
     key: i32,
     owner: UserNamespace,
-    state: Mutex<State>,
+    state: Catalog<State>,
     ready: Arc<Readiness>,
 }
+#[derive(Clone, Default)]
 struct State {
     permissions: Permissions,
     limit: usize,
     bytes: usize,
-    messages: VecDeque<Message>,
+    messages: Index<Message>,
+    next: u64,
     sent: u64,
     received: u64,
     changed: u64,
@@ -43,7 +40,7 @@ struct State {
 #[derive(Clone)]
 struct Message {
     kind: i64,
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
 }
 /// Accepted operation retains its original queue even if the ID is removed.
 /// No directory lookup, guest pointer import or message copy is replayed.
@@ -66,166 +63,145 @@ pub enum Reply {
     Sent,
     Received { kind: i64, data: Vec<u8> },
 }
+impl State {
+    fn select(&self, kind: i64, flags: u32) -> Result<(u64, &Message)> {
+        let selected = if flags & 0x4000 != 0 {
+            usize::try_from(kind)
+                .ok()
+                .and_then(|n| self.messages.iter().nth(n))
+        } else if kind < 0 {
+            self.messages
+                .iter()
+                .filter(|(_, m)| m.kind <= kind.saturating_neg())
+                .min_by_key(|(_, m)| m.kind)
+        } else if kind == 0 {
+            self.messages.first_key_value()
+        } else {
+            self.messages
+                .iter()
+                .find(|(_, m)| (m.kind == kind) != (flags & 0x2000 != 0))
+        };
+        selected.map(|(&id, m)| (id, m)).ok_or(Errno(42))
+    }
+}
 impl Request {
     pub fn subscribe(&self, signal: &Arc<IoSignal>) -> IoSubscription {
         self.queue.ready.subscribe(signal)
     }
     pub fn attempt(&self) -> Result<Reply> {
-        let mut state = self.queue.state.lock().unwrap();
-        if state.dead {
-            return Err(Errno(43));
-        }
-        let result = match &self.operation {
-            Operation::Send(message) => {
-                if !state
-                    .permissions
-                    .allowed(&self.credentials, 2, &self.queue.owner)
-                {
-                    return Err(Errno(13));
-                }
-                if message.data.len() > state.limit.saturating_sub(state.bytes)
-                    || state.messages.len() >= state.limit
-                {
-                    return Err(Errno(11));
-                }
-                state.bytes += message.data.len();
-                state.messages.push_back(message.clone());
-                state.sent = now();
-                state.sender = self.pid;
-                state.sender_reference = self.reference.clone();
-                Reply::Sent
+        let selected = self.queue.state.edit(|state| {
+            if state.dead {
+                return Err(Errno(43));
             }
-            Operation::Receive {
-                kind,
-                length,
-                flags,
-            } => {
-                if !state
-                    .permissions
-                    .allowed(&self.credentials, 4, &self.queue.owner)
-                {
-                    return Err(Errno(13));
+            let result = match &self.operation {
+                Operation::Send(message) => {
+                    if !state
+                        .permissions
+                        .allowed(&self.credentials, 2, &self.queue.owner)
+                    {
+                        return Err(Errno(13));
+                    }
+                    if state.bytes > state.limit
+                        || message.data.len() > state.limit - state.bytes
+                        || state.messages.len() >= state.limit
+                    {
+                        return Err(Errno(11));
+                    }
+                    state.bytes += message.data.len();
+                    if state.messages.is_empty() {
+                        state.next = 0;
+                    }
+                    state.messages.insert(state.next, message.clone());
+                    state.next += 1;
+                    state.sent = now();
+                    state.sender = self.pid;
+                    state.sender_reference = self.reference.clone();
+                    None
                 }
-                let index = if flags & 0x4000 != 0 {
-                    usize::try_from(*kind)
-                        .ok()
-                        .filter(|i| *i < state.messages.len())
-                } else if *kind < 0 {
-                    state
-                        .messages
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, m)| m.kind <= kind.saturating_neg())
-                        .min_by_key(|(_, m)| m.kind)
-                        .map(|(i, _)| i)
-                } else {
-                    state.messages.iter().position(|m| {
-                        *kind == 0
-                            || if flags & 0x2000 != 0 {
-                                m.kind != *kind
-                            } else {
-                                m.kind == *kind
-                            }
-                    })
-                };
-                let Some(index) = index else {
-                    return Err(Errno(42));
-                };
-                if state.messages[index].data.len() > *length && flags & 0x1000 == 0 {
-                    return Err(Errno(7));
+                Operation::Receive {
+                    kind,
+                    length,
+                    flags,
+                } => {
+                    if !state
+                        .permissions
+                        .allowed(&self.credentials, 4, &self.queue.owner)
+                    {
+                        return Err(Errno(13));
+                    }
+                    let (index, message) = state.select(*kind, *flags)?;
+                    if message.data.len() > *length {
+                        if flags & 0x1000 == 0 {
+                            return Err(Errno(7));
+                        }
+                        if flags & 0x4000 != 0 {
+                            return Err(Errno(22));
+                        }
+                    }
+                    let message = if flags & 0x4000 != 0 {
+                        message.clone()
+                    } else {
+                        let message = state.messages.remove(&index).unwrap();
+                        state.bytes -= message.data.len();
+                        state.received = now();
+                        state.receiver = self.pid;
+                        state.receiver_reference = self.reference.clone();
+                        message
+                    };
+                    Some((message, *length))
                 }
-                if state.messages[index].data.len() > *length && flags & 0x4000 != 0 {
-                    // Linux's checkpoint copy cannot truncate its source.
-                    return Err(Errno(22));
-                }
-                let mut message = if flags & 0x4000 != 0 {
-                    state.messages[index].clone()
-                } else {
-                    let message = state.messages.remove(index).unwrap();
-                    state.bytes -= message.data.len();
-                    state.received = now();
-                    state.receiver = self.pid;
-                    state.receiver_reference = self.reference.clone();
-                    message
-                };
-                message.data.truncate(*length);
-                Reply::Received {
-                    kind: message.kind,
-                    data: message.data,
-                }
-            }
-        };
-        drop(state);
+            };
+            Ok(result)
+        })?;
         if !matches!(self.operation, Operation::Receive { flags, .. } if flags & 0x4000 != 0) {
             self.queue.ready.notify_locked();
         }
-        Ok(result)
+        Ok(match selected {
+            None => Reply::Sent,
+            Some((message, length)) => {
+                let mut data = Arc::unwrap_or_clone(message.data);
+                data.truncate(length);
+                Reply::Received {
+                    kind: message.kind,
+                    data,
+                }
+            }
+        })
     }
 }
 impl DescriptorFactory {
     pub fn message_get(&self, key: i32, flags: u32) -> Result<u32> {
-        let mut directory = self.ipc_namespace.messages.0.lock().unwrap();
-        if key != 0 {
-            if let Some(id) = directory.keys.get(&key).copied() {
-                if flags & 0x600 == 0x600 {
-                    return Err(Errno(17));
-                }
-                let queue = &directory.queues[&id];
+        self.ipc_namespace.messages.0.edit(|directory| {
+            if let Some((id, queue)) = directory.find(key, flags)? {
                 let bits = ((flags >> 6) | (flags >> 3) | flags) & 7;
-                if !queue.state.lock().unwrap().permissions.allowed(
-                    &self.credentials,
-                    bits,
-                    &queue.owner,
-                ) {
+                if !queue.state.inspect(|state| {
+                    state
+                        .permissions
+                        .allowed(&self.credentials, bits, &queue.owner)
+                }) {
                     return Err(Errno(13));
                 }
                 return Ok(id);
             }
-            if flags & 0x200 == 0 {
-                return Err(Errno(2));
-            }
-        }
-        if directory.queues.len() >= MSGMNI || directory.next > i32::MAX as u32 {
-            return Err(Errno(28));
-        }
-        let id = directory.next;
-        directory.next += 1;
-        let c = &self.credentials;
-        let queue = Arc::new(Queue {
-            key,
-            owner: self.ipc_namespace.user_namespace.clone(),
-            ready: Arc::default(),
-            state: Mutex::new(State {
-                permissions: Permissions::new(c, flags),
-                limit: MSGMNB,
-                bytes: 0,
-                messages: VecDeque::new(),
-                sent: 0,
-                received: 0,
-                changed: now(),
-                sender: 0,
-                receiver: 0,
-                sender_reference: None,
-                receiver_reference: None,
-                dead: false,
-            }),
-        });
-        directory.queues.insert(id, queue);
-        if key != 0 {
-            directory.keys.insert(key, id);
-        }
-        Ok(id)
+            directory.create(key, MSGMNI, |id| Queue {
+                id,
+                key,
+                owner: self.ipc_namespace.user_namespace.clone(),
+                ready: Arc::default(),
+                state: Catalog::new(State {
+                    permissions: Permissions::new(&self.credentials, flags),
+                    limit: MSGMNB,
+                    changed: now(),
+                    ..Default::default()
+                }),
+            })
+        })
     }
     fn message_queue(&self, id: u32) -> Result<Arc<Queue>> {
         self.ipc_namespace
             .messages
             .0
-            .lock()
-            .unwrap()
-            .queues
-            .get(&id)
-            .cloned()
-            .ok_or(Errno(22))
+            .inspect(|d| d.lookup(id, false).cloned())
     }
     pub fn message_send(&self, id: u32, kind: i64, data: Vec<u8>, pid: u32) -> Result<Request> {
         if data.len() > MSGMAX || kind <= 0 {
@@ -236,7 +212,10 @@ impl DescriptorFactory {
             credentials: self.credentials.clone(),
             pid,
             reference: self.pid_namespace.retain(pid),
-            operation: Operation::Send(Message { kind, data }),
+            operation: Operation::Send(Message {
+                kind,
+                data: Arc::new(data),
+            }),
         })
     }
     pub fn message_receive(
@@ -274,67 +253,65 @@ impl DescriptorFactory {
     ) -> Result<(u64, Vec<u8>)> {
         let command = command & !0x100;
         if matches!(command, 3 | 12) {
-            let directory = self.ipc_namespace.messages.0.lock().unwrap();
-            let mut fields = [
-                512000i32,
-                16384,
-                MSGMAX as i32,
-                MSGMNB as i32,
-                MSGMNI as i32,
-                16,
-                16384,
-                65535,
-            ];
-            if command == 12 {
-                fields[0] = directory.queues.len() as i32;
-                fields[1] = 0;
-                fields[6] = 0;
-                for queue in directory.queues.values() {
-                    let state = queue.state.lock().unwrap();
-                    fields[1] += state.messages.len() as i32;
-                    fields[6] += state.bytes as i32;
+            return self.ipc_namespace.messages.0.with_snapshot(|directory| {
+                let mut fields = [
+                    512000i32,
+                    16384,
+                    MSGMAX as i32,
+                    MSGMNB as i32,
+                    MSGMNI as i32,
+                    16,
+                    16384,
+                    65535,
+                ];
+                if command == 12 {
+                    fields[0] = directory.len() as i32;
+                    fields[1] = 0;
+                    fields[6] = 0;
+                    for queue in directory.entries() {
+                        let (count, bytes) = queue.state.inspect(|s| (s.messages.len(), s.bytes));
+                        fields[1] = fields[1].wrapping_add(count as i32);
+                        fields[6] = fields[6].wrapping_add(bytes as i32);
+                    }
                 }
-            }
-            return Ok((
-                directory.queues.keys().next_back().copied().unwrap_or(0) as u64,
-                fields.into_iter().flat_map(i32::to_le_bytes).collect(),
-            ));
+                Ok((
+                    directory.last(),
+                    fields.into_iter().flat_map(i32::to_le_bytes).collect(),
+                ))
+            });
         }
-        let queue = self.message_queue(id)?;
-        let mut state = queue.state.lock().unwrap();
-        if state.dead {
-            return Err(Errno(43));
-        }
+        let directory = &self.ipc_namespace.messages.0;
+        let queue = directory.inspect(|d| d.lookup(id, matches!(command, 11 | 13)).cloned())?;
         let c = &self.credentials;
-        if matches!(command, 0 | 1) && !state.permissions.controls(c, &queue.owner) {
-            return Err(Errno(1));
+        if command == 0 {
+            let discarded = directory.edit_pair(
+                &queue.state,
+                |d, state| {
+                    if state.dead {
+                        return Err(Errno(43));
+                    }
+                    if !state.permissions.controls(c, &queue.owner) {
+                        return Err(Errno(1));
+                    }
+                    d.remove(queue.key, queue.id);
+                    state.dead = true;
+                    state.bytes = 0;
+                    Ok(core::mem::take(&mut state.messages))
+                },
+                |_| {},
+            )?;
+            queue.ready.notify_locked();
+            drop(discarded);
+            return Ok((0, Vec::new()));
         }
-        match command {
-            0 => {
-                // Directory -> queue is the only nested order. Release the
-                // object before removing its directory entry, then revalidate.
-                drop(state);
-                let mut directory = self.ipc_namespace.messages.0.lock().unwrap();
-                let mut state = queue.state.lock().unwrap();
+        if command == 1 {
+            queue.state.edit(|state| {
                 if state.dead {
                     return Err(Errno(43));
                 }
                 if !state.permissions.controls(c, &queue.owner) {
                     return Err(Errno(1));
                 }
-                state.dead = true;
-                state.messages.clear();
-                state.bytes = 0;
-                directory.queues.remove(&id);
-                if queue.key != 0 {
-                    directory.keys.remove(&queue.key);
-                }
-                drop(state);
-                drop(directory);
-                queue.ready.notify_locked();
-                Ok((0, Vec::new()))
-            }
-            1 => {
                 let bytes = input.ok_or(Errno(14))?;
                 let word = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
                 let limit = u64::from_le_bytes(bytes[88..96].try_into().unwrap());
@@ -349,40 +326,48 @@ impl DescriptorFactory {
                 state.permissions.mode = word(20) & 0o777;
                 state.limit = usize::try_from(limit).map_err(|_| Errno(22))?;
                 state.changed = now();
-                drop(state);
-                queue.ready.notify_locked();
-                Ok((0, Vec::new()))
-            }
-            2 | 11 | 13 => {
-                if command != 13 && !state.permissions.allowed(c, 4, &queue.owner) {
-                    return Err(Errno(13));
-                }
-                let mut bytes = vec![0; 120];
-                for (i, value) in [
-                    (0, queue.key as u32),
-                    (4, c.local_id(false, state.permissions.uid)),
-                    (8, c.local_id(true, state.permissions.gid)),
-                    (12, c.local_id(false, state.permissions.cuid)),
-                    (16, c.local_id(true, state.permissions.cgid)),
-                    (20, state.permissions.mode),
-                    (96, self.pid_namespace.local(state.sender)),
-                    (100, self.pid_namespace.local(state.receiver)),
-                ] {
-                    bytes[i..i + 4].copy_from_slice(&value.to_le_bytes());
-                }
-                for (i, value) in [
-                    (48, state.sent),
-                    (56, state.received),
-                    (64, state.changed),
-                    (72, state.bytes as u64),
-                    (80, state.messages.len() as u64),
-                    (88, state.limit as u64),
-                ] {
-                    bytes[i..i + 8].copy_from_slice(&value.to_le_bytes());
-                }
-                Ok((if command == 2 { 0 } else { id as u64 }, bytes))
-            }
-            _ => Err(Errno(22)),
+                Ok(())
+            })?;
+            queue.ready.notify_locked();
+            return Ok((0, Vec::new()));
         }
+        queue.state.with_snapshot(|state| {
+            if state.dead {
+                return Err(Errno(43));
+            }
+            match command {
+                2 | 11 | 13 => {
+                    if command != 13 && !state.permissions.allowed(c, 4, &queue.owner) {
+                        return Err(Errno(13));
+                    }
+                    let mut bytes = vec![0; 120];
+                    for (i, value) in [
+                        (0, queue.key as u32),
+                        (4, c.local_id(false, state.permissions.uid)),
+                        (8, c.local_id(true, state.permissions.gid)),
+                        (12, c.local_id(false, state.permissions.cuid)),
+                        (16, c.local_id(true, state.permissions.cgid)),
+                        (20, state.permissions.mode),
+                        (24, queue.id >> 15),
+                        (96, self.pid_namespace.local(state.sender)),
+                        (100, self.pid_namespace.local(state.receiver)),
+                    ] {
+                        bytes[i..i + 4].copy_from_slice(&value.to_le_bytes());
+                    }
+                    for (i, value) in [
+                        (48, state.sent),
+                        (56, state.received),
+                        (64, state.changed),
+                        (72, state.bytes as u64),
+                        (80, state.messages.len() as u64),
+                        (88, state.limit as u64),
+                    ] {
+                        bytes[i..i + 8].copy_from_slice(&value.to_le_bytes());
+                    }
+                    Ok((if command == 2 { 0 } else { queue.id as u64 }, bytes))
+                }
+                _ => Err(Errno(22)),
+            }
+        })
     }
 }

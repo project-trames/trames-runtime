@@ -349,6 +349,62 @@ impl<T: Clone + Default> Catalog<T> {
         self.edit_and_publish(apply, |_| {})
     }
 
+    /// Commit related state on two distinct objects in caller-defined order.
+    /// Use the same order for all nested access (e.g. directory before object).
+    /// Like edit_with_commit, apply may replay and must not change anything
+    /// outside the supplied versions. Publish only a scalar from the winner.
+    pub fn edit_pair<U: Clone + Default, R>(
+        &self,
+        second: &Catalog<U>,
+        apply: impl Fn(&mut T, &mut U) -> R,
+        publish: impl FnOnce(&R),
+    ) -> R {
+        #[cfg(feature = "hosted")]
+        {
+            let mut first = self.0.write();
+            let mut other = second.0.write();
+            let result = apply(&mut first, &mut other);
+            publish(&result);
+            result
+        }
+        #[cfg(not(feature = "hosted"))]
+        {
+            let mut publish = Some(publish);
+            loop {
+                // The edit may rely on invariants spanning both inputs, even
+                // in a losing attempt. Pin the pair at one point in time.
+                let Some((a, b)) = self
+                    .0
+                    .with(|first| second.0.try_with(|other| (first.clone(), other.clone())))
+                else {
+                    continue;
+                };
+                let mut left = a.as_deref().cloned().unwrap_or_default();
+                let mut right = b.as_deref().cloned().unwrap_or_default();
+                let result = apply(&mut left, &mut right);
+                let mut left = Some(Arc::new(left));
+                let mut right = Some(Arc::new(right));
+                // Never spin on a second gate while preemption is disabled.
+                // Stale versions and all destructors stay outside both gates.
+                let done = self.0.with(|first| {
+                    Self::same(first, &a)
+                        && second.0.try_with(|other| {
+                            if !Catalog::same(other, &b) {
+                                return false;
+                            }
+                            core::mem::swap(first, &mut left);
+                            core::mem::swap(other, &mut right);
+                            publish.take().unwrap()(&result);
+                            true
+                        }) == Some(true)
+                });
+                if done {
+                    return result;
+                }
+            }
+        }
+    }
+
     /// Only a scalar mirror of the committed value may be written by
     /// `publish`. It runs exactly once, under the same short publication gate.
     pub fn edit_and_publish<R>(&self, apply: impl Fn(&mut T) -> R, publish: impl FnOnce(&T)) -> R {
@@ -536,6 +592,39 @@ mod tests {
         });
         assert_eq!(commits.into_inner(), 4096);
         assert_eq!(table.inspect(|n| *n), 4096);
+    }
+    #[test]
+    fn paired_publication_preserves_independent_writes_and_commits_once() {
+        use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let left = Catalog::new(0usize);
+        let right = Catalog::new((0usize, 0usize));
+        let commits = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..256 {
+                        left.edit_pair(
+                            &right,
+                            |a, b| {
+                                assert_eq!(*a, b.0);
+                                *a += 1;
+                                b.0 += 1;
+                                *a
+                            },
+                            |n| assert_eq!(commits.fetch_add(1, Relaxed) + 1, *n),
+                        );
+                    }
+                });
+            }
+            scope.spawn(|| {
+                for _ in 0..512 {
+                    right.edit(|b| b.1 += 1);
+                }
+            });
+        });
+        assert_eq!(commits.into_inner(), 1024);
+        assert_eq!(left.inspect(|a| *a), 1024);
+        assert_eq!(right.inspect(|b| *b), (1024, 512));
     }
     #[test]
     fn publication_never_tears_index_and_generation() {

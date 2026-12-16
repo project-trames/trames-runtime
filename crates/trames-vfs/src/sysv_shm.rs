@@ -1,23 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The IPC namespace owns keys and IDs. IPC_RMID unlinks the key immediately;
 //! attachments keep the original ID and sparse bytes until the last mm detaches.
+use super::sysv_ipc::Directory;
 use super::*;
 use crate::sysv_ipc::{now, Permissions};
-use std::sync::Mutex;
 use trames_memory::{MemoryError, PageBacking, SegmentAttachment, SharedAnonymousPages, PAGE_SIZE};
+use trames_shared::state::Catalog;
 
 pub(super) const MAX_SEGMENTS: u64 = 4096;
 pub(super) const MAX_SIZE: u64 = u64::MAX - (1 << 24);
-const SLOT_MASK: u32 = 32767;
 #[derive(Default)]
-pub(super) struct Segments(Mutex<Directory>);
-#[derive(Default)]
-struct Directory {
-    next: u32,
-    slots: BTreeMap<u32, Arc<Segment>>,
-    keys: BTreeMap<i32, u32>,
-    pages: u64,
-}
+pub(super) struct Segments(Catalog<Directory<Segment>>);
 struct Segment {
     id: u32,
     key: i32,
@@ -25,8 +18,9 @@ struct Segment {
     creator: u32,
     _creator_ref: Option<PidReference>,
     pages: SharedAnonymousPages,
-    state: Mutex<State>,
+    state: Catalog<State>,
 }
+#[derive(Default, Clone)]
 struct State {
     perm: Permissions,
     removed: bool,
@@ -38,17 +32,11 @@ struct State {
     last: u32,
     last_ref: Option<PidReference>,
 }
-impl Directory {
-    fn by_id(&self, id: u32) -> Result<&Arc<Segment>> {
-        self.slots
-            .get(&(id & SLOT_MASK))
-            .filter(|s| s.id == id)
-            .ok_or(Errno(22))
-    }
+impl Directory<Segment> {
     fn reap(&mut self, s: &Segment, state: &State) {
         if state.removed && state.attached == 0 && state.pending == 0 {
-            self.slots.remove(&(s.id & SLOT_MASK));
-            self.pages -= s.size.div_ceil(PAGE_SIZE);
+            self.remove(s.key, s.id);
+            self.units -= s.size.div_ceil(PAGE_SIZE);
         }
     }
 }
@@ -72,13 +60,14 @@ impl Attachment {
     /// attach releases its pin without changing the guest-visible timestamps.
     pub fn commit(mut self) -> Arc<Self> {
         let pid = self.pid.load(Ordering::Relaxed);
-        let mut st = self.segment.state.lock().unwrap();
-        st.pending -= 1;
-        st.attached += 1;
-        st.atime = now();
-        st.last = pid;
-        st.last_ref = self.pid_ns.retain(pid);
-        drop(st);
+        let reference = self.pid_ns.retain(pid);
+        self.segment.state.edit(|st| {
+            st.pending -= 1;
+            st.attached += 1;
+            st.atime = now();
+            st.last = pid;
+            st.last_ref = reference.clone();
+        });
         self.active = true;
         Arc::new(self)
     }
@@ -93,11 +82,13 @@ impl SegmentAttachment for Attachment {
         } else {
             pid
         };
-        let mut st = self.segment.state.lock().unwrap();
-        st.attached += 1;
-        st.atime = now();
-        st.last = pid;
-        st.last_ref = self.pid_ns.retain(pid);
+        let reference = self.pid_ns.retain(pid);
+        self.segment.state.edit(|st| {
+            st.attached += 1;
+            st.atime = now();
+            st.last = pid;
+            st.last_ref = reference.clone();
+        });
         Arc::new(Self {
             ns: self.ns.clone(),
             segment: self.segment.clone(),
@@ -119,103 +110,89 @@ impl SegmentAttachment for Attachment {
 }
 impl Drop for Attachment {
     fn drop(&mut self) {
-        let mut dir = self.ns.shm.0.lock().unwrap();
-        let mut st = self.segment.state.lock().unwrap();
-        if self.active {
-            st.attached -= 1;
-            st.dtime = now();
-            st.last = *self.pid.get_mut();
-            st.last_ref = self.pid_ns.retain(st.last);
+        let pid = *self.pid.get_mut();
+        let reference = if self.active {
+            self.pid_ns.retain(pid)
         } else {
-            st.pending -= 1
-        }
-        dir.reap(&self.segment, &st);
+            None
+        };
+        self.ns.shm.0.edit_pair(
+            &self.segment.state,
+            |dir, st| {
+                if self.active {
+                    st.attached -= 1;
+                    st.dtime = now();
+                    st.last = pid;
+                    st.last_ref = reference.clone();
+                } else {
+                    st.pending -= 1;
+                }
+                dir.reap(&self.segment, st);
+            },
+            |_| {},
+        );
     }
 }
 impl DescriptorFactory {
     pub fn shm_get(&self, key: i32, size: u64, flags: u32, pid: u32) -> Result<u32> {
         let ns = &self.ipc_namespace;
-        let mut dir = ns.shm.0.lock().unwrap();
-        if key != 0 {
-            if let Some(&id) = dir.keys.get(&key) {
-                if flags & 0x600 == 0x600 {
-                    return Err(Errno(17));
-                }
-                let s = dir.by_id(id)?;
+        ns.shm.0.edit(|dir| {
+            if let Some((id, s)) = dir.find(key, flags)? {
                 if size > s.size {
                     return Err(Errno(22));
                 }
                 let bits = (flags | flags >> 3 | flags >> 6) & 7;
-                if !s.state.lock().unwrap().perm.allowed(
-                    &self.credentials,
-                    bits,
-                    &ns.user_namespace,
-                ) {
+                if !s
+                    .state
+                    .inspect(|st| st.perm.allowed(&self.credentials, bits, &ns.user_namespace))
+                {
                     return Err(Errno(13));
                 }
                 return Ok(id);
             }
-            if flags & 0x200 == 0 {
-                return Err(Errno(2));
+            if !(1..=MAX_SIZE).contains(&size) {
+                return Err(Errno(22));
             }
-        }
-        if !(1..=MAX_SIZE).contains(&size) {
-            return Err(Errno(22));
-        }
-        if flags & 0o4000 != 0 {
-            return Err(Errno(95));
-        }
-        let total = dir
-            .pages
-            .checked_add(size.div_ceil(PAGE_SIZE))
-            .filter(|n| *n <= MAX_SIZE)
-            .ok_or(Errno(28))?;
-        if dir.slots.len() >= MAX_SEGMENTS as usize {
-            return Err(Errno(28));
-        }
-        let id = loop {
-            let id = dir.next;
-            dir.next = (id + 1) & 0x7fff_ffff;
-            if !dir.slots.contains_key(&(id & SLOT_MASK)) {
-                break id;
+            if flags & 0o4000 != 0 {
+                return Err(Errno(95));
             }
-        };
-        let s = Segment {
-            id,
-            key,
-            size,
-            creator: pid,
-            _creator_ref: self.pid_namespace.retain(pid),
-            pages: Default::default(),
-            state: Mutex::new(State {
-                perm: Permissions::new(&self.credentials, flags),
-                removed: false,
-                attached: 0,
-                pending: 0,
-                changed: now(),
-                atime: 0,
-                dtime: 0,
-                last: 0,
-                last_ref: None,
-            }),
-        };
-        dir.slots.insert(id & SLOT_MASK, Arc::new(s));
-        if key != 0 {
-            dir.keys.insert(key, id);
-        }
-        dir.pages = total;
-        Ok(id)
+            let total = dir
+                .units
+                .checked_add(size.div_ceil(PAGE_SIZE))
+                .filter(|n| *n <= MAX_SIZE)
+                .ok_or(Errno(28))?;
+            let id = dir.create(key, MAX_SEGMENTS as usize, |id| Segment {
+                id,
+                key,
+                size,
+                creator: pid,
+                _creator_ref: self.pid_namespace.retain(pid),
+                pages: Default::default(),
+                state: Catalog::new(State {
+                    perm: Permissions::new(&self.credentials, flags),
+                    changed: now(),
+                    ..Default::default()
+                }),
+            })?;
+            dir.units = total;
+            Ok(id)
+        })
     }
     pub fn shm_attach(&self, id: u32, bits: u32, pid: u32) -> Result<Attachment> {
         let ns = &self.ipc_namespace;
-        let dir = ns.shm.0.lock().unwrap();
-        let segment = dir.by_id(id)?.clone();
-        let mut st = segment.state.lock().unwrap();
-        if !st.perm.allowed(&self.credentials, bits, &ns.user_namespace) {
-            return Err(Errno(13));
-        }
-        st.pending += 1;
-        drop(st);
+        let segment = ns.shm.0.inspect(|dir| dir.lookup(id, false).cloned())?;
+        segment.state.edit(|st| {
+            // IPC_RMID may have reaped this exact handle since the lookup.
+            // A still attached (or in-progress) segment remains attachable.
+            if st.removed && st.attached == 0 && st.pending == 0 {
+                return Err(Errno(22));
+            }
+            if !st.perm.allowed(&self.credentials, bits, &ns.user_namespace) {
+                return Err(Errno(13));
+            }
+            st.pending += 1;
+            Ok(())
+        })?;
         Ok(Attachment {
             ns: ns.clone(),
             segment,
@@ -231,91 +208,154 @@ impl DescriptorFactory {
         input: Option<&[u8; 112]>,
     ) -> Result<(u64, Vec<u8>)> {
         let ns = &self.ipc_namespace;
-        let mut dir = ns.shm.0.lock().unwrap();
         if matches!(cmd, 3 | 14) {
-            let last = dir.slots.keys().next_back().copied().unwrap_or(0);
-            let fields = if cmd == 3 {
-                vec![
-                    MAX_SIZE,
-                    1,
-                    MAX_SEGMENTS,
-                    MAX_SEGMENTS,
-                    MAX_SIZE,
-                    0,
-                    0,
-                    0,
-                    0,
-                ]
-            } else {
-                let rss = dir.slots.values().map(|s| s.pages.resident_pages()).sum();
-                vec![dir.slots.len() as u64, dir.pages, rss, 0, 0, 0]
-            };
-            return Ok((
-                last.into(),
-                fields.into_iter().flat_map(u64::to_le_bytes).collect(),
-            ));
+            return ns.shm.0.with_snapshot(|dir| {
+                let last = dir.last();
+                let fields = if cmd == 3 {
+                    vec![
+                        MAX_SIZE,
+                        1,
+                        MAX_SEGMENTS,
+                        MAX_SEGMENTS,
+                        MAX_SIZE,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ]
+                } else {
+                    let rss = dir.entries().map(|s| s.pages.resident_pages()).sum();
+                    vec![dir.len() as u64, dir.units, rss, 0, 0, 0]
+                };
+                Ok((
+                    last,
+                    fields.into_iter().flat_map(u64::to_le_bytes).collect(),
+                ))
+            });
         }
-        let s = if matches!(cmd, 13 | 15) {
-            dir.slots.get(&id).ok_or(Errno(22))?
-        } else {
-            dir.by_id(id)?
-        }
-        .clone();
+        let s = ns
+            .shm
+            .0
+            .inspect(|dir| dir.lookup(id, matches!(cmd, 13 | 15)).cloned())?;
         let c = &self.credentials;
-        let mut st = s.state.lock().unwrap();
-        match cmd {
-            0 | 1 => {
+        if cmd == 0 {
+            return ns.shm.0.edit_pair(
+                &s.state,
+                |dir, st| {
+                    if !Arc::ptr_eq(dir.lookup(id, false)?, &s) {
+                        return Err(Errno(22));
+                    }
+                    if !st.perm.controls(c, &ns.user_namespace) {
+                        return Err(Errno(1));
+                    }
+                    if !st.removed {
+                        dir.unlink(s.key, id);
+                    }
+                    st.removed = true;
+                    dir.reap(&s, st);
+                    Ok((0, vec![]))
+                },
+                |_| {},
+            );
+        }
+        if cmd == 1 {
+            return s.state.edit(|st| {
+                if st.removed && st.attached == 0 && st.pending == 0 {
+                    return Err(Errno(22));
+                }
                 if !st.perm.controls(c, &ns.user_namespace) {
                     return Err(Errno(1));
                 }
-                if cmd == 0 {
-                    if !st.removed && s.key != 0 {
-                        dir.keys.remove(&s.key);
-                    }
-                    st.removed = true;
-                    dir.reap(&s, &st);
-                } else {
-                    let b = input.ok_or(Errno(14))?;
-                    let word = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
-                    let uid = c.mapped_id(false, word(4))?;
-                    let gid = c.mapped_id(true, word(8))?;
-                    st.perm.uid = uid;
-                    st.perm.gid = gid;
-                    st.perm.mode = word(20) & 0o777;
-                    st.changed = now();
-                }
+                let b = input.ok_or(Errno(14))?;
+                let word = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+                let uid = c.mapped_id(false, word(4))?;
+                let gid = c.mapped_id(true, word(8))?;
+                st.perm.uid = uid;
+                st.perm.gid = gid;
+                st.perm.mode = word(20) & 0o777;
+                st.changed = now();
                 Ok((0, vec![]))
-            }
-            2 | 13 | 15 => {
-                if cmd != 15 && !st.perm.allowed(c, 4, &ns.user_namespace) {
-                    return Err(Errno(13));
-                }
-                let mut out = vec![0; 112];
-                for (i, val) in [
-                    (0, if st.removed { 0 } else { s.key as u32 }),
-                    (4, c.local_id(false, st.perm.uid)),
-                    (8, c.local_id(true, st.perm.gid)),
-                    (12, c.local_id(false, st.perm.cuid)),
-                    (16, c.local_id(true, st.perm.cgid)),
-                    (20, st.perm.mode | if st.removed { 0o1000 } else { 0 }),
-                    (24, s.id >> 15),
-                    (80, self.local_pid(s.creator)),
-                    (84, self.local_pid(st.last)),
-                ] {
-                    out[i..i + 4].copy_from_slice(&val.to_le_bytes())
-                }
-                for (i, val) in [
-                    (48, s.size),
-                    (56, st.atime),
-                    (64, st.dtime),
-                    (72, st.changed),
-                    (88, st.attached),
-                ] {
-                    out[i..i + 8].copy_from_slice(&val.to_le_bytes())
-                }
-                Ok((if cmd == 2 { 0 } else { s.id.into() }, out))
-            }
-            _ => Err(Errno(22)),
+            });
         }
+        s.state.with_snapshot(|st| {
+            if st.removed && st.attached == 0 && st.pending == 0 {
+                return Err(Errno(22));
+            }
+            match cmd {
+                2 | 13 | 15 => {
+                    if cmd != 15 && !st.perm.allowed(c, 4, &ns.user_namespace) {
+                        return Err(Errno(13));
+                    }
+                    let mut out = vec![0; 112];
+                    for (i, val) in [
+                        (0, if st.removed { 0 } else { s.key as u32 }),
+                        (4, c.local_id(false, st.perm.uid)),
+                        (8, c.local_id(true, st.perm.gid)),
+                        (12, c.local_id(false, st.perm.cuid)),
+                        (16, c.local_id(true, st.perm.cgid)),
+                        (20, st.perm.mode | if st.removed { 0o1000 } else { 0 }),
+                        (24, s.id >> 15),
+                        (80, self.local_pid(s.creator)),
+                        (84, self.local_pid(st.last)),
+                    ] {
+                        out[i..i + 4].copy_from_slice(&val.to_le_bytes())
+                    }
+                    for (i, val) in [
+                        (48, s.size),
+                        (56, st.atime),
+                        (64, st.dtime),
+                        (72, st.changed),
+                        (88, st.attached),
+                    ] {
+                        out[i..i + 8].copy_from_slice(&val.to_le_bytes())
+                    }
+                    Ok((if cmd == 2 { 0 } else { s.id.into() }, out))
+                }
+                _ => Err(Errno(22)),
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn removal_while_attaching_preserves_original_pages_and_replacement_key() {
+        let f = Vfs::default().descriptor_factory();
+        let id = f.shm_get(52, 4097, 0o1600, 9).unwrap();
+        let pending = f.shm_attach(id, 6, 9).unwrap();
+        f.shm_control(id, 0, None).unwrap();
+        assert_eq!(f.shm_get(52, 0, 0, 9), Err(Errno(2)));
+        let new = f.shm_get(52, 4096, 0o1600, 9).unwrap();
+        let pages = pending.pages();
+        assert_eq!(pages.len(), 2);
+        let active = pending.commit();
+        let inherited = active.fork(10);
+        let late = f.shm_attach(id, 4, 11).unwrap();
+        assert!(Arc::ptr_eq(&late.pages()[1], &pages[1]));
+        let late = late.commit();
+        let count = || {
+            let stat = f.shm_control(id, 2, None).unwrap().1;
+            u64::from_le_bytes(stat[88..96].try_into().unwrap())
+        };
+        assert_eq!(count(), 3);
+        let a = active.page(4096).unwrap();
+        let b = late.page(4096).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        f.shm_control(id, 0, None).unwrap();
+        drop((active, inherited));
+        assert_eq!(count(), 1);
+        drop(late);
+        assert_eq!(f.shm_control(id, 2, None), Err(Errno(22)));
+        assert_eq!(f.shm_get(52, 0, 0, 9).unwrap(), new);
+        assert_eq!(f.ipc_namespace.shm.0.inspect(|d| d.units), 1);
+        let cancelled = f.shm_attach(new, 4, 9).unwrap();
+        f.shm_control(new, 0, None).unwrap();
+        drop(cancelled);
+        assert_eq!(
+            f.ipc_namespace.shm.0.inspect(|d| (d.len(), d.units)),
+            (0, 0)
+        );
     }
 }

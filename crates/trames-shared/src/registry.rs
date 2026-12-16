@@ -85,6 +85,7 @@ impl<K: Copy + Ord, W: WeakHandle> Drop for Registration<K, W> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     #[test]
     fn delayed_release_does_not_unbind_the_replacement() {

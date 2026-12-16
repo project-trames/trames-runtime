@@ -22,6 +22,10 @@ mod epoll;
 mod file_cache;
 #[path = "../../../../crates/trames-vfs/src/fs_context/registry.rs"]
 mod fs_registry;
+#[path = "../../../../crates/trames-vfs/src/sysv_ipc/directory.rs"]
+mod ipc_directory;
+#[path = "../../../../crates/trames-vfs/src/posix_mq/messages.rs"]
+mod mq_messages;
 #[path = "../../../../crates/trames-vfs/src/overlay/copies.rs"]
 mod overlay_copies;
 use trames_kernel::files::terminal::devpts;
@@ -162,6 +166,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(memory::query_resume);
     arena::isolated(unix_registry);
     arena::isolated(listen_queue);
+    arena::isolated(ipc_queues);
     arena::isolated(packet::dns);
     arena::isolated(packet::udp);
     arena::isolated(packet::tcp);
@@ -361,6 +366,40 @@ fn driver_handover() {
     drop(sub);
     drop(trigger);
     assert!(!domain.monitored() && !PREEMPT.disabled());
+}
+
+fn ipc_queues() {
+    use trames_shared::state::Catalog;
+    let queues = Catalog::<ipc_directory::Directory<Catalog<mq_messages::State>>>::default();
+    let id = queues
+        .edit(|d| d.create(71, 32000, |_| Catalog::default()))
+        .unwrap();
+    let owner = queues.inspect(|d| d.lookup(id, false).unwrap().clone());
+    let data: Arc<[u8]> = Arc::from(&b"abc"[..]);
+    for prio in [3, 7, 3] {
+        owner.edit(|s| s.push(3, prio, &data)).unwrap();
+    }
+    assert_eq!(owner.inspect(|s| s.poll(3, 0x145)), (0x41, [1, 0]));
+    assert_eq!(owner.edit(|s| s.push(3, 1, &data)), Err(Errno(11)));
+    let picked = queues.edit_pair(
+        &owner,
+        |d, s| {
+            assert!(!PREEMPT.disabled());
+            assert_eq!(d.find(71, 0).unwrap().unwrap().0, id);
+            assert_eq!(d.entries().count(), 1);
+            assert_eq!(d.last(), u64::from(id));
+            assert_eq!(s.len(), 3);
+            d.units += s.bytes() as u64;
+            d.remove(71, id);
+            s.pop(3).unwrap()
+        },
+        |_| assert!(PREEMPT.disabled()),
+    );
+    assert_eq!(picked.0, 7);
+    assert!(Arc::ptr_eq(&picked.1, &data));
+    assert_eq!(owner.inspect(|s| s.poll(3, 0x145)), (0x145, [1, 1]));
+    assert!(queues.inspect(|d| d.units == 9 && d.lookup(id, false).is_err()));
+    assert!(!PREEMPT.disabled());
 }
 
 fn listen_queue() {

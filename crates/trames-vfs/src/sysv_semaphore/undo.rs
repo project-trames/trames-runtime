@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 
+// SETVAL/SETALL may race a new adjustment after the set was published.
+// A weak registration names exactly one incarnation of that adjustment.
+pub(super) struct Registration(Weak<Set>);
+pub(super) type Sets = Ordered<usize, Weak<Registration>>;
+#[derive(Clone)]
 pub(super) struct Adjustments {
     group: Weak<Group>,
-    pub(super) values: BTreeMap<u16, i32>,
+    registration: Arc<Registration>,
+    pub(super) values: Ordered<u16, i32>,
 }
 pub(super) struct Group {
     members: AtomicUsize,
-    sets: Mutex<BTreeMap<usize, Weak<Set>>>,
+    pub(super) sets: Catalog<Sets>,
 }
 impl Default for Group {
     fn default() -> Self {
@@ -22,19 +28,28 @@ impl Group {
         self: &Arc<Self>,
         set: &Arc<Set>,
         s: &mut State,
+        sets: &mut Sets,
         updates: BTreeMap<u16, i32>,
     ) -> Result<()> {
         let key = Arc::as_ptr(self) as usize;
         let set_key = Arc::as_ptr(set) as usize;
         // The last departure drains this registry before taking any set lock.
-        let mut sets = self.sets.lock().unwrap();
         if self.members.load(Ordering::Relaxed) == 0 {
             return Err(Errno(4));
         }
-        let r = s.undo.entry(key).or_insert_with(|| Adjustments {
-            group: Arc::downgrade(self),
-            values: Default::default(),
-        });
+        if !s.undo.contains_key(&key) {
+            let registration = Arc::new(Registration(Arc::downgrade(set)));
+            sets.insert(set_key, Arc::downgrade(&registration));
+            s.undo.insert(
+                key,
+                Adjustments {
+                    group: Arc::downgrade(self),
+                    registration,
+                    values: Default::default(),
+                },
+            );
+        }
+        let r = s.undo.get_mut(&key).unwrap();
         for (index, adj) in updates {
             if adj == 0 {
                 r.values.remove(&index);
@@ -45,8 +60,6 @@ impl Group {
         if r.values.is_empty() {
             s.undo.remove(&key);
             sets.remove(&set_key);
-        } else {
-            sets.insert(set_key, Arc::downgrade(set));
         }
         Ok(())
     }
@@ -54,28 +67,45 @@ impl Group {
         if self.members.fetch_sub(1, Ordering::AcqRel) != 1 {
             return;
         }
-        let sets = core::mem::take(&mut *self.sets.lock().unwrap());
-        for set in sets.into_values().filter_map(|s| s.upgrade()) {
-            let mut s = set.state.lock().unwrap();
-            if let Some(r) = s.undo.remove(&(self as *const Self as usize)) {
-                if !r.values.is_empty() {
-                    for (idx, adj) in r.values {
-                        let sem = s.values.entry(idx).or_default();
-                        sem.val = (sem.val + adj).clamp(0, MAX_VALUE);
-                        sem.actor = actor.clone();
-                    }
-                    s.operated = crate::sysv_ipc::now();
-                    drop(s);
-                    set.ready.notify_locked();
+        let sets = self.sets.edit(core::mem::take);
+        for (_, weak) in sets.iter() {
+            let Some(reg) = weak.upgrade() else { continue };
+            let Some(set) = reg.0.upgrade() else { continue };
+            let changed = set.state.edit(|s| {
+                let Some(r) = s.undo.remove(&(self as *const Self as usize)) else {
+                    return false;
+                };
+                for (&idx, &adj) in r.values.iter() {
+                    let old = s.values.get(&idx).map_or(0, |v| v.val);
+                    s.values.insert(
+                        idx,
+                        Value {
+                            val: (old + adj).clamp(0, MAX_VALUE),
+                            actor: actor.clone(),
+                        },
+                    );
                 }
+                s.operated = crate::sysv_ipc::now();
+                true
+            });
+            if changed {
+                set.ready.notify_locked();
             }
         }
     }
 }
-pub(super) fn clear_all(set: &Set, s: &mut State) {
-    for r in core::mem::take(&mut s.undo).into_values() {
-        if let Some(g) = r.group.upgrade() {
-            g.sets.lock().unwrap().remove(&(set as *const Set as usize));
+pub(super) fn retire(set: &Set, cleared: Ordered<usize, Adjustments>) {
+    let key = set as *const Set as usize;
+    for (_, r) in cleared.iter() {
+        if let Some(group) = r.group.upgrade() {
+            group.sets.edit(|sets| {
+                if sets
+                    .get(&key)
+                    .is_some_and(|current| current.as_ptr() == Arc::as_ptr(&r.registration))
+                {
+                    sets.remove(&key);
+                }
+            });
         }
     }
 }
@@ -85,50 +115,47 @@ pub(super) fn clear_all(set: &Set, s: &mut State) {
 pub struct UndoMember(Arc<Member>);
 #[derive(Default)]
 struct Member {
-    binding: trames_shared::Published<Mutex<Option<Arc<Group>>>>,
+    binding: trames_shared::state::Slot<Option<Arc<Group>>>,
 }
 impl Drop for Member {
     fn drop(&mut self) {
-        // A failed birth may drop its provisional member before publication.
-        if let Some(group) = self
-            .binding
-            .get_mut()
-            .and_then(|slot| slot.get_mut().unwrap().take())
-        {
+        if let Some(group) = self.binding.take() {
             group.leave(Actor::default());
         }
     }
 }
 impl UndoMember {
+    fn acquire(&self, fork: bool) -> Arc<Group> {
+        // Construct outside the gate. Fork pins the member before retirement
+        // can consume this binding and start draining the last adjustments.
+        let mut fresh = None;
+        loop {
+            let pinned = self.0.binding.with(|slot| {
+                if slot.is_none() {
+                    *slot = fresh.take();
+                }
+                let group = slot.as_ref()?;
+                if fork {
+                    group.members.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(group.clone())
+            });
+            if let Some(group) = pinned {
+                return group;
+            }
+            fresh = Some(Arc::default());
+        }
+    }
     pub(super) fn group(&self) -> Arc<Group> {
-        self.0
-            .binding
-            .get_or_publish(Default::default)
-            .lock()
-            .unwrap()
-            .get_or_insert_with(Default::default)
-            .clone()
+        self.acquire(false)
     }
     pub(crate) fn fork_shared(&self) -> Self {
-        let mut binding = self
-            .0
-            .binding
-            .get_or_publish(Default::default)
-            .lock()
-            .unwrap();
-        let g = binding.get_or_insert_with(Default::default);
-        g.members.fetch_add(1, Ordering::Relaxed);
         Self(Arc::new(Member {
-            binding: trames_shared::Published::from(Mutex::new(Some(g.clone()))),
+            binding: Some(self.acquire(true)).into(),
         }))
     }
     pub fn retire(&self, pid: u32, ns: &PidNamespace) {
-        let g = self
-            .0
-            .binding
-            .get()
-            .and_then(|slot| slot.lock().unwrap().take());
-        if let Some(group) = g {
+        if let Some(group) = self.0.binding.take() {
             group.leave(Actor::new(pid, ns));
         }
     }

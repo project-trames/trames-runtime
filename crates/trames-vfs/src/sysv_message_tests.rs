@@ -132,3 +132,35 @@ fn existing_executors_can_fill_drain_and_remove_without_a_service_thread() {
         Err(Errno(42))
     ));
 }
+
+#[test]
+fn shrinking_byte_limit_preserves_payload_and_zero_length_backpressure() {
+    let f = Vfs::default().descriptor_factory();
+    let id = f.message_get(9, 0o1600).unwrap();
+    f.message_send(id, 4, vec![7; 32], 1)
+        .unwrap()
+        .attempt()
+        .unwrap();
+    let mut stat: [u8; 120] = f
+        .message_control(id, 2, None)
+        .unwrap()
+        .1
+        .try_into()
+        .unwrap();
+    stat[88..96].copy_from_slice(&4u64.to_le_bytes());
+    f.message_control(id, 1, Some(&stat)).unwrap();
+    let zero = f.message_send(id, 5, Vec::new(), 1).unwrap();
+    assert!(matches!(zero.attempt(), Err(Errno(11))));
+    assert_eq!(
+        received(&f.message_receive(id, 0, 32, 0, 1).unwrap()).1,
+        vec![7; 32]
+    );
+    for _ in 0..4 {
+        zero.attempt().unwrap();
+    }
+    assert!(matches!(zero.attempt(), Err(Errno(11))));
+    f.message_control(id, 0, None).unwrap();
+    let new = f.message_get(9, 0o1600).unwrap();
+    assert_ne!(new, id);
+    assert!(matches!(zero.attempt(), Err(Errno(43))));
+}

@@ -177,6 +177,7 @@ impl<T: Clone, F: FnOnce()> Drop for Change<'_, T, F> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     #[test]
     fn unwind_and_nested_selection_restore_order_and_capacity() {

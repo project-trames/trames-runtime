@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Namespace-owned System V sets. Arrays commit under their original set lock.
+//! Namespace-owned System V sets. A complete operation array commits at once.
 //! Sleepers retain the set and use normal source-executor readiness.
+use super::sysv_ipc::Directory;
 use super::*;
 use alloc::sync::Weak;
 use core::sync::atomic::AtomicUsize;
-use std::sync::Mutex;
+use trames_shared::{intervals::Ordered, state::Catalog};
 
 mod undo;
 use undo::Group;
@@ -14,22 +15,14 @@ pub(super) const MAX_SETS: u32 = 32000;
 pub(super) const MAX_SEMS: u32 = 32000;
 const MAX_VALUE: i32 = 32767;
 pub const MAX_OPS: usize = 500;
-const INDEX_MASK: u32 = 32767;
 #[derive(Default)]
-pub(super) struct Semaphores(Mutex<Directory>);
-#[derive(Default)]
-struct Directory {
-    next: u32,
-    slots: BTreeMap<u32, Arc<Set>>,
-    keys: BTreeMap<i32, u32>,
-    count: u32,
-}
+pub(super) struct Semaphores(Catalog<Directory<Set>>);
 pub struct Set {
     id: u32,
     key: i32,
     size: u32,
     namespace: UserNamespace,
-    state: Mutex<State>,
+    state: Catalog<State>,
     ready: Arc<Readiness>,
 }
 #[derive(Clone, Default)]
@@ -45,21 +38,22 @@ impl Actor {
         }
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Value {
     val: i32,
     actor: Actor,
 }
+#[derive(Clone, Default)]
 struct State {
     mode: crate::sysv_ipc::Permissions,
     changed: u64,
     operated: u64,
     dead: bool,
     // Large untouched sets have no per-semaphore allocation.
-    values: BTreeMap<u16, Value>,
-    waiters: BTreeMap<u64, (u16, bool)>,
+    values: Ordered<u16, Value>,
+    waiters: Ordered<u64, (u16, bool)>,
     next_waiter: u64,
-    undo: BTreeMap<usize, undo::Adjustments>,
+    undo: Ordered<usize, undo::Adjustments>,
 }
 #[derive(Clone, Copy)]
 pub struct Operation {
@@ -73,7 +67,7 @@ pub struct Request {
     credentials: Credentials,
     operations: Vec<Operation>,
     undo: Option<Arc<Group>>,
-    // Only modified while holding the set lock. Zero denotes no wait registration.
+    // Published with the winning set version. Zero means no registration.
     waiter: AtomicU64,
 }
 impl Request {
@@ -83,15 +77,32 @@ impl Request {
     pub fn waiting(&self) -> bool {
         self.waiter.load(Ordering::Relaxed) != 0
     }
-    fn clear_wait(&self, s: &mut State) {
-        let id = self.waiter.swap(0, Ordering::Relaxed);
-        if id != 0 {
-            s.waiters.remove(&id);
-        }
-    }
     pub fn attempt(&self) -> Result<()> {
-        let mut s = self.set.state.lock().unwrap();
-        self.clear_wait(&mut s);
+        let apply = |s: &mut State, sets: Option<&mut undo::Sets>| {
+            let previous = self.waiter.load(Ordering::Relaxed);
+            if previous != 0 {
+                s.waiters.remove(&previous);
+            }
+            let mut waiter = 0;
+            let result = self.stage(s, sets, &mut waiter);
+            (result, waiter)
+        };
+        let publish = |r: &(Result<()>, u64)| self.waiter.store(r.1, Ordering::Relaxed);
+        let (result, _) = if let Some(group) = &self.undo {
+            self.set
+                .state
+                .edit_pair(&group.sets, |s, sets| apply(s, Some(sets)), publish)
+        } else {
+            self.set
+                .state
+                .edit_with_commit(|s| apply(s, None), |_, r| publish(r))
+        };
+        if result.is_ok() && self.operations.iter().any(|op| op.change != 0) {
+            self.set.ready.notify_locked();
+        }
+        result
+    }
+    fn stage(&self, s: &mut State, sets: Option<&mut undo::Sets>, waiter: &mut u64) -> Result<()> {
         if s.dead {
             return Err(Errno(43));
         }
@@ -115,7 +126,7 @@ impl Request {
                     s.next_waiter += 1;
                     let id = s.next_waiter;
                     s.waiters.insert(id, (op.index, op.change == 0));
-                    self.waiter.store(id, Ordering::Relaxed);
+                    *waiter = id;
                 }
                 return Err(Errno(11));
             }
@@ -139,7 +150,7 @@ impl Request {
             }
         }
         if let Some(group) = &self.undo {
-            group.commit(&self.set, &mut s, undo)?;
+            group.commit(&self.set, s, sets.unwrap(), undo)?;
         }
         for (idx, val) in staged {
             s.values.insert(
@@ -151,17 +162,16 @@ impl Request {
             );
         }
         s.operated = crate::sysv_ipc::now();
-        drop(s);
-        if write {
-            self.set.ready.notify_locked();
-        }
         Ok(())
     }
 }
 impl Drop for Request {
     fn drop(&mut self) {
-        if self.waiting() {
-            self.clear_wait(&mut self.set.state.lock().unwrap());
+        let id = *self.waiter.get_mut();
+        if id != 0 {
+            self.set.state.edit(|s| {
+                s.waiters.remove(&id);
+            });
         }
     }
 }
@@ -170,82 +180,44 @@ impl DescriptorFactory {
         if size > MAX_SEMS {
             return Err(Errno(22));
         }
-        let mut dir = self.ipc_namespace.semaphores.0.lock().unwrap();
-        if key != 0 {
-            if let Some(id) = dir.keys.get(&key) {
-                if flags & 0x600 == 0x600 {
-                    return Err(Errno(17));
-                }
-                let set = &dir.slots[&(id & INDEX_MASK)];
+        self.ipc_namespace.semaphores.0.edit(|dir| {
+            if let Some((id, set)) = dir.find(key, flags)? {
                 if size > set.size {
                     return Err(Errno(22));
                 }
                 let bits = ((flags >> 6) | (flags >> 3) | flags) & 7;
                 if !set
                     .state
-                    .lock()
-                    .unwrap()
-                    .mode
-                    .allowed(&self.credentials, bits, &set.namespace)
+                    .inspect(|s| s.mode.allowed(&self.credentials, bits, &set.namespace))
                 {
                     return Err(Errno(13));
                 }
-                return Ok(*id);
+                return Ok(id);
             }
-            if flags & 0x200 == 0 {
-                return Err(Errno(2));
+            if size == 0 {
+                return Err(Errno(22));
             }
-        }
-        if size == 0 {
-            return Err(Errno(22));
-        }
-        if dir.slots.len() >= MAX_SETS as usize {
-            return Err(Errno(28));
-        }
-        let id = loop {
-            let id = dir.next;
-            dir.next = (id + 1) & 0x7fffffff;
-            if !dir.slots.contains_key(&(id & INDEX_MASK)) {
-                break id;
-            }
-        };
-        let set = Arc::new(Set {
-            id,
-            key,
-            size,
-            namespace: self.ipc_namespace.user_namespace.clone(),
-            ready: Arc::default(),
-            state: Mutex::new(State {
-                mode: crate::sysv_ipc::Permissions::new(&self.credentials, flags),
-                changed: crate::sysv_ipc::now(),
-                operated: 0,
-                dead: false,
-                values: Default::default(),
-                waiters: Default::default(),
-                next_waiter: 0,
-                undo: Default::default(),
-            }),
-        });
-        dir.slots.insert(id & INDEX_MASK, set);
-        if key != 0 {
-            dir.keys.insert(key, id);
-        }
-        dir.count += size;
-        Ok(id)
+            let id = dir.create(key, MAX_SETS as usize, |id| Set {
+                id,
+                key,
+                size,
+                namespace: self.ipc_namespace.user_namespace.clone(),
+                ready: Arc::default(),
+                state: Catalog::new(State {
+                    mode: crate::sysv_ipc::Permissions::new(&self.credentials, flags),
+                    changed: crate::sysv_ipc::now(),
+                    ..Default::default()
+                }),
+            })?;
+            dir.units += u64::from(size);
+            Ok(id)
+        })
     }
     pub fn semaphore_set(&self, id: u32, by_index: bool) -> Result<Arc<Set>> {
-        let d = self.ipc_namespace.semaphores.0.lock().unwrap();
-        d.slots
-            .get(&(id & INDEX_MASK))
-            .filter(|s| {
-                if by_index {
-                    id <= INDEX_MASK
-                } else {
-                    s.id == id
-                }
-            })
-            .cloned()
-            .ok_or(Errno(22))
+        self.ipc_namespace
+            .semaphores
+            .0
+            .inspect(|d| d.lookup(id, by_index).cloned())
     }
     pub fn semaphore_request(&self, id: u32, ops: Vec<Operation>, pid: u32) -> Result<Request> {
         if ops.is_empty() {
@@ -272,7 +244,11 @@ impl DescriptorFactory {
         })
     }
     pub fn semaphore_info(&self, dynamic: bool) -> (u64, Vec<u8>) {
-        let dir = self.ipc_namespace.semaphores.0.lock().unwrap();
+        let (last, sets, count) = self
+            .ipc_namespace
+            .semaphores
+            .0
+            .inspect(|d| (d.last(), d.len() as u32, d.units as u32));
         let max = MAX_SEMS * MAX_SETS;
         let fields = [
             max,
@@ -282,36 +258,34 @@ impl DescriptorFactory {
             MAX_SEMS,
             MAX_OPS as u32,
             MAX_OPS as u32,
-            if dynamic { dir.slots.len() as u32 } else { 20 },
+            if dynamic { sets } else { 20 },
             MAX_VALUE as u32,
-            if dynamic { dir.count } else { MAX_VALUE as u32 },
+            if dynamic { count } else { MAX_VALUE as u32 },
         ];
         (
-            u64::from(dir.slots.keys().next_back().copied().unwrap_or(0)),
+            last,
             fields.into_iter().flat_map(u32::to_le_bytes).collect(),
         )
     }
     pub fn semaphore_remove(&self, id: u32) -> Result<()> {
-        let mut d = self.ipc_namespace.semaphores.0.lock().unwrap();
-        let set = d
-            .slots
-            .get(&(id & INDEX_MASK))
-            .filter(|s| s.id == id)
-            .cloned()
-            .ok_or(Errno(22))?;
-        let mut s = set.state.lock().unwrap();
-        if !s.mode.controls(&self.credentials, &set.namespace) {
-            return Err(Errno(1));
-        }
-        s.dead = true;
-        undo::clear_all(&set, &mut s);
-        d.slots.remove(&(id & INDEX_MASK));
-        d.count -= set.size;
-        if set.key != 0 {
-            d.keys.remove(&set.key);
-        }
-        drop(s);
-        drop(d);
+        let set = self.semaphore_set(id, false)?;
+        let cleared = self.ipc_namespace.semaphores.0.edit_pair(
+            &set.state,
+            |d, s| {
+                if !Arc::ptr_eq(d.lookup(id, false)?, &set) {
+                    return Err(Errno(22));
+                }
+                if !s.mode.controls(&self.credentials, &set.namespace) {
+                    return Err(Errno(1));
+                }
+                s.dead = true;
+                d.remove(set.key, id);
+                d.units -= u64::from(set.size);
+                Ok(core::mem::take(&mut s.undo))
+            },
+            |_| {},
+        )?;
+        undo::retire(&set, cleared);
         set.ready.notify_locked();
         Ok(())
     }
@@ -329,131 +303,156 @@ impl Set {
         bytes: &[u8],
         pid: u32,
     ) -> Result<(u64, Vec<u8>)> {
-        let mut s = self.state.lock().unwrap();
-        if s.dead {
-            return Err(Errno(43));
-        }
         let c = &f.credentials;
-        let bits = match cmd {
-            1 => {
-                if !s.mode.controls(c, &self.namespace) {
-                    return Err(Errno(1));
-                }
-                0
+        let validate = |s: &State| -> Result<()> {
+            if s.dead {
+                return Err(Errno(43));
             }
-            2 | 11..=15 | 18 => 4,
-            16 | 17 => 2,
-            20 => 0,
-            _ => return Err(Errno(22)),
+            let bits = match cmd {
+                1 => {
+                    if !s.mode.controls(c, &self.namespace) {
+                        return Err(Errno(1));
+                    }
+                    0
+                }
+                2 | 11..=15 | 18 => 4,
+                16 | 17 => 2,
+                20 => 0,
+                _ => return Err(Errno(22)),
+            };
+            if !s.mode.allowed(c, bits, &self.namespace) {
+                return Err(Errno(13));
+            }
+            if matches!(cmd, 11 | 12 | 14..=16) && index >= self.size {
+                return Err(Errno(22));
+            }
+            Ok(())
         };
-        if !s.mode.allowed(c, bits, &self.namespace) {
-            return Err(Errno(13));
-        }
-        if matches!(cmd, 11 | 12 | 14..=16) && index >= self.size {
-            return Err(Errno(22));
-        }
         let idx = index as u16;
-        let mut out = Vec::new();
-        let mut result = 0;
-        match cmd {
-            1 => {
-                let word = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
-                if bytes.len() != 88 {
-                    return Err(Errno(14));
-                }
-                let uid = c.mapped_id(false, word(4))?;
-                let gid = c.mapped_id(true, word(8))?;
-                s.mode.uid = uid;
-                s.mode.gid = gid;
-                s.mode.mode = word(20) & 0o777;
-            }
-            2 | 18 | 20 => {
-                out.resize(88, 0);
-                for (offset, v) in [
-                    (0, self.key as u32),
-                    (4, c.local_id(false, s.mode.uid)),
-                    (8, c.local_id(true, s.mode.gid)),
-                    (12, c.local_id(false, s.mode.cuid)),
-                    (16, c.local_id(true, s.mode.cgid)),
-                    (20, s.mode.mode),
-                    (24, self.id >> 15),
-                ] {
-                    out[offset..offset + 4].copy_from_slice(&v.to_le_bytes());
-                }
-                for (offset, v) in [(48, s.operated), (56, s.changed), (64, self.size as u64)] {
-                    out[offset..offset + 8].copy_from_slice(&v.to_le_bytes());
-                }
-                if cmd != 2 {
-                    result = self.id as u64;
-                }
-            }
-            11 => {
-                result = s
-                    .values
-                    .get(&idx)
-                    .map_or(0, |v| f.pid_namespace.local(v.actor.pid) as u64)
-            }
-            12 => result = s.values.get(&idx).map_or(0, |v| v.val as u64),
-            13 => {
-                out.resize(self.size() * 2, 0);
-                for (index, v) in &s.values {
-                    let i = usize::from(*index) * 2;
-                    out[i..i + 2].copy_from_slice(&(v.val as u16).to_le_bytes());
-                }
-            }
-            14 | 15 => {
-                result = s
-                    .waiters
-                    .values()
-                    .filter(|w| **w == (idx, cmd == 15))
-                    .count() as u64
-            }
-            16 => {
-                let val = arg as i32;
-                if !(0..=MAX_VALUE).contains(&val) {
-                    return Err(Errno(34));
-                }
-                s.values.insert(
-                    idx,
-                    Value {
-                        val,
-                        actor: Actor::new(pid, &f.pid_namespace),
-                    },
-                );
-                for r in s.undo.values_mut() {
-                    r.values.remove(&idx);
-                }
-            }
-            17 => {
-                if bytes.len() != self.size() * 2 {
-                    return Err(Errno(14));
-                }
-                let vals = bytes
-                    .chunks_exact(2)
-                    .map(|b| i32::from(u16::from_le_bytes([b[0], b[1]])));
-                if vals.clone().any(|v| v > MAX_VALUE) {
-                    return Err(Errno(34));
-                }
-                let actor = Actor::new(pid, &f.pid_namespace);
-                for (idx, val) in vals.enumerate() {
-                    s.values.insert(
-                        idx as u16,
-                        Value {
-                            val,
-                            actor: actor.clone(),
-                        },
-                    );
-                }
-                undo::clear_all(self, &mut s);
-            }
-            _ => unreachable!(),
-        }
         if matches!(cmd, 1 | 16 | 17) {
-            s.changed = crate::sysv_ipc::now();
-            drop(s);
+            let cleared = self.state.edit(|s| {
+                validate(s)?;
+                let mut cleared = Ordered::default();
+                match cmd {
+                    1 => {
+                        let word = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+                        if bytes.len() != 88 {
+                            return Err(Errno(14));
+                        }
+                        let uid = c.mapped_id(false, word(4))?;
+                        let gid = c.mapped_id(true, word(8))?;
+                        s.mode.uid = uid;
+                        s.mode.gid = gid;
+                        s.mode.mode = word(20) & 0o777;
+                    }
+                    16 => {
+                        let val = arg as i32;
+                        if !(0..=MAX_VALUE).contains(&val) {
+                            return Err(Errno(34));
+                        }
+                        s.values.insert(
+                            idx,
+                            Value {
+                                val,
+                                actor: Actor::new(pid, &f.pid_namespace),
+                            },
+                        );
+                        let affected: Vec<_> = s
+                            .undo
+                            .iter()
+                            .filter(|(_, r)| r.values.contains_key(&idx))
+                            .map(|(&key, _)| key)
+                            .collect();
+                        for key in affected {
+                            let r = s.undo.get_mut(&key).unwrap();
+                            r.values.remove(&idx);
+                            if r.values.is_empty() {
+                                cleared.insert(key, s.undo.remove(&key).unwrap());
+                            }
+                        }
+                    }
+                    17 => {
+                        if bytes.len() != self.size() * 2 {
+                            return Err(Errno(14));
+                        }
+                        let vals = bytes
+                            .chunks_exact(2)
+                            .map(|b| i32::from(u16::from_le_bytes([b[0], b[1]])));
+                        if vals.clone().any(|v| v > MAX_VALUE) {
+                            return Err(Errno(34));
+                        }
+                        let actor = Actor::new(pid, &f.pid_namespace);
+                        for (idx, val) in vals.enumerate() {
+                            s.values.insert(
+                                idx as u16,
+                                Value {
+                                    val,
+                                    actor: actor.clone(),
+                                },
+                            );
+                        }
+                        cleared = core::mem::take(&mut s.undo);
+                    }
+                    _ => unreachable!(),
+                }
+                s.changed = crate::sysv_ipc::now();
+                Ok(cleared)
+            })?;
+            undo::retire(self, cleared);
             self.ready.notify_locked();
+            return Ok((0, Vec::new()));
         }
-        Ok((result, out))
+        self.state.with_snapshot(|s| {
+            validate(s)?;
+            let mut out = Vec::new();
+            let mut result = 0;
+            match cmd {
+                2 | 18 | 20 => {
+                    out.resize(88, 0);
+                    for (offset, v) in [
+                        (0, self.key as u32),
+                        (4, c.local_id(false, s.mode.uid)),
+                        (8, c.local_id(true, s.mode.gid)),
+                        (12, c.local_id(false, s.mode.cuid)),
+                        (16, c.local_id(true, s.mode.cgid)),
+                        (20, s.mode.mode),
+                        (24, self.id >> 15),
+                    ] {
+                        out[offset..offset + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                    for (offset, v) in [(48, s.operated), (56, s.changed), (64, self.size as u64)] {
+                        out[offset..offset + 8].copy_from_slice(&v.to_le_bytes());
+                    }
+                    if cmd != 2 {
+                        result = self.id as u64;
+                    }
+                }
+                11 => {
+                    result = s
+                        .values
+                        .get(&idx)
+                        .map_or(0, |v| f.pid_namespace.local(v.actor.pid) as u64)
+                }
+                12 => result = s.values.get(&idx).map_or(0, |v| v.val as u64),
+                13 => {
+                    out.resize(self.size() * 2, 0);
+                    for (index, v) in s.values.iter() {
+                        let i = usize::from(*index) * 2;
+                        out[i..i + 2].copy_from_slice(&(v.val as u16).to_le_bytes());
+                    }
+                }
+                14 | 15 => {
+                    result = s
+                        .waiters
+                        .iter()
+                        .map(|(_, w)| w)
+                        .filter(|w| **w == (idx, cmd == 15))
+                        .count() as u64
+                }
+                _ => unreachable!(),
+            }
+            Ok((result, out))
+        })
     }
 }
 
@@ -471,6 +470,69 @@ mod tests {
             9,
         )
         .unwrap()
+    }
+    #[test]
+    fn last_exit_racing_undo_never_leaves_a_committed_increment() {
+        let f = Vfs::default().descriptor_factory();
+        let id = f.semaphore_get(0, 1, 0o600).unwrap();
+        let set = f.semaphore_set(id, false).unwrap();
+        for _ in 0..32 {
+            let request = op(&f, id, 0, 1);
+            let gate = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let run = scope.spawn(|| {
+                    gate.wait();
+                    request.attempt()
+                });
+                gate.wait();
+                f.retire_sem_undo(3);
+                assert!(matches!(run.join().unwrap(), Ok(()) | Err(Errno(4))));
+            });
+            assert_eq!(set.control(&f, 0, 12, 0, &[], 0).unwrap().0, 0);
+            assert!(set.state.inspect(|s| s.undo.is_empty()));
+        }
+    }
+    #[test]
+    fn setval_replaces_only_the_selected_history_before_final_exit() {
+        let f = Vfs::default().descriptor_factory();
+        let id = f.semaphore_get(0, 2, 0o600).unwrap();
+        let set = f.semaphore_set(id, false).unwrap();
+        f.semaphore_request(
+            id,
+            vec![
+                Operation {
+                    index: 0,
+                    change: 4,
+                    flags: 0x1000,
+                },
+                Operation {
+                    index: 1,
+                    change: 3,
+                    flags: 0x1000,
+                },
+            ],
+            9,
+        )
+        .unwrap()
+        .attempt()
+        .unwrap();
+        set.control(&f, 0, 16, 8, &[], 0).unwrap();
+        op(&f, id, 0, 1).attempt().unwrap();
+        f.retire_sem_undo(9);
+        assert_eq!(set.control(&f, 0, 12, 0, &[], 0).unwrap().0, 8);
+        assert_eq!(set.control(&f, 1, 12, 0, &[], 0).unwrap().0, 0);
+    }
+    #[test]
+    fn late_reset_cleanup_cannot_unlink_the_replacement_adjustment() {
+        let f = Vfs::default().descriptor_factory();
+        let id = f.semaphore_get(0, 1, 0o600).unwrap();
+        let set = f.semaphore_set(id, false).unwrap();
+        op(&f, id, 0, 2).attempt().unwrap();
+        let old = set.state.edit(|s| core::mem::take(&mut s.undo));
+        op(&f, id, 0, 3).attempt().unwrap();
+        undo::retire(&set, old);
+        f.retire_sem_undo(9);
+        assert_eq!(set.control(&f, 0, 12, 0, &[], 0).unwrap().0, 2);
     }
     #[test]
     fn undo_is_applied_at_last_member_exit_even_with_retained_observers() {
