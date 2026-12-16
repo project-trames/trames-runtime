@@ -189,6 +189,8 @@
 
 [第 369 批](../validation/common-kernel-hosted-cgroup-admission-20261216.md)移除 cgroup 的 128 组和 32 层额外上限。原 VFS 分层 I/O 控制器在两种裸目标执行，竞争时释放祖先并等待原对象。
 
+[第 370 批](../validation/common-kernel-hosted-unix-registry-20261216.md)启动树与 VFS 共用 Unix 地址键、自动命名和弱引用索引。删除启动路径线性查找和 VFS 每次创建套接字时的全表清理。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
