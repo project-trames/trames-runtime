@@ -183,12 +183,7 @@ impl Socket {
         {
             return false;
         }
-        let peer = match peer.ip() {
-            IpAddr::V6(v) => v
-                .to_ipv4_mapped()
-                .map_or(peer, |v| SocketAddr::new(v.into(), peer.port())),
-            _ => peer,
-        };
+        let peer = trames_kernel_net::transport::unmapped(peer);
         let mark = self
             .native
             .borrow()

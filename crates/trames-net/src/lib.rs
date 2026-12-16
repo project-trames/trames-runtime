@@ -59,8 +59,8 @@ mod test_wait {
     }
 }
 pub use trames_kernel_net::{
-    batch, channel as local_channel, local_control, local_input, SocketCall, LOCAL_CONTROL_INLINE,
-    MAX_RIGHTS,
+    admission, batch, channel as local_channel, local_control, local_input, SocketCall,
+    LOCAL_CONTROL_INLINE, MAX_RIGHTS,
 };
 pub mod tun;
 pub use netdev::{Address as DeviceAddress, Device, DeviceKind, Ipv4Ingress, Route as DeviceRoute};
@@ -528,10 +528,9 @@ impl Network {
             // In particular, Darwin's datagram ICMP framing and lack of Linux
             // RECVERR options must not leak into Debian's ping socket.
             Backend::Native(_)
-                if matches!(
-                    (family, kind, protocol),
-                    (2 | 10, 3, 6 | 17) | (2, 2 | 3, 1) | (10, 2 | 3, 58)
-                ) =>
+                if admission::Internet::new(family, kind, protocol)?
+                    .transport
+                    .packet_stack() =>
             {
                 SocketBackend::Virtual(self.1.root_stack()?.socket(family, kind, protocol)?)
             }

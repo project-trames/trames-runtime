@@ -21,11 +21,12 @@ pub(crate) use control::SavedOptions;
 mod endpoint;
 use crate::socket_quota::{Quota, Reservation};
 use alloc::sync::Arc;
-use direct::Links;
 pub use direct::{DirectTcp, TcpPoll};
 use endpoint::Endpoint;
 pub use endpoint::TcpLease;
 use std::sync::Mutex;
+pub use trames_kernel_net::transport::NetworkMode;
+use trames_kernel_net::transport::{native_ingress, unmapped, Connection, Links};
 #[cfg(unix)]
 #[path = "native_events.rs"]
 mod edge;
@@ -107,14 +108,6 @@ pub(crate) fn ready_many(sockets: &[(&Arc<Socket>, u16)]) -> Vec<u16> {
 pub use trames_kernel_net::{decode_address, encode_address, NetError};
 type Result<T> = core::result::Result<T, NetError>;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum NetworkMode {
-    #[default]
-    Off,
-    Loopback,
-    Outbound,
-    Full,
-}
 /// The scheduler waits on a bounded, deduplicated set of opaque socket handles.
 /// No guest descriptor number is used as a host descriptor.
 pub fn wait_with_fds(
@@ -185,23 +178,6 @@ pub fn wait_with_fds(
     match poll(&mut fds, timeout) {
         Ok(_) | Err(HostErrno::EINTR) => Ok(()),
         Err(error) => Err(from_errno(error)),
-    }
-}
-fn unmapped(a: SocketAddr) -> SocketAddr {
-    match a.ip() {
-        IpAddr::V6(v) => v
-            .to_ipv4_mapped()
-            .map_or(a, |v| SocketAddr::new(v.into(), a.port())),
-        _ => a,
-    }
-}
-// Policy sees normalized addresses. Only a local pair may enter on lo:
-// a remote peer targeting a loopback address must still face uplink rules.
-fn native_ingress(peer: IpAddr, local: IpAddr) -> u32 {
-    if peer.is_loopback() && local.is_loopback() {
-        1
-    } else {
-        2
     }
 }
 struct Namespace {
@@ -291,58 +267,14 @@ impl Network {
         Ok(self.prepare_socket(family, kind, protocol)?.finish())
     }
     fn prepare_socket(&self, family: u32, kind: u32, protocol: u32) -> Result<PreparedSocket> {
-        let domain = match family {
-            2 => Domain::IPV4,
-            10 => Domain::IPV6,
-            _ => return Err(NetError(97)),
-        };
-        let (ty, native_protocol) = match (kind, protocol) {
-            (1, 0 | 6) => (Type::STREAM, Protocol::TCP),
-            (2, 0 | 17) => (Type::DGRAM, Protocol::UDP),
-            (2 | 3, 1) if family == 2 => (Type::DGRAM, Protocol::ICMPV4),
-            (2 | 3, 58) if family == 10 => (Type::DGRAM, Protocol::ICMPV6),
-            (1 | 2, _) => return Err(NetError(93)),
-            _ => return Err(NetError(94)),
-        };
+        use crate::admission::Internet;
+        let request = Internet::new(family, kind, protocol)?;
         let reservation = self.reserve()?;
-        #[cfg(windows)]
-        if matches!(native_protocol, Protocol::ICMPV4 | Protocol::ICMPV6) {
-            return Ok(PreparedSocket {
-                native: Endpoint::transport(
-                    NativeSocket::Echo(icmp::Transport::new(family)?),
-                    reservation,
-                    Connection::Idle,
-                ),
-                network: self.clone(),
-                family,
-                kind: if kind == 3 { 4 } else { 3 },
-            });
-        }
-        let native = RawNativeSocket::new(domain, ty, Some(native_protocol)).map_err(from_io)?;
-        configure(&native)?;
-        #[cfg(unix)]
-        if kind == 3 {
-            icmp::configure(&native, family)?;
-        }
-        if family == 10 {
-            // Linux TCP/UDP default to dual stack, including on Apple hosts
-            // whose system default may differ. ICMP sockets stay v6-only.
-            native
-                .set_only_v6(native_protocol == Protocol::ICMPV6)
-                .map_err(from_io)?;
-        }
-        let kind = if kind == 3 {
-            4
-        } else if kind == 2 && matches!(protocol, 1 | 58) {
-            3
-        } else {
-            kind
-        };
         Ok(PreparedSocket {
-            native: Endpoint::new(native, kind, reservation, Connection::Idle),
+            native: Endpoint::open(family, request, reservation)?,
             network: self.clone(),
             family,
-            kind,
+            kind: request.transport.tag(),
         })
     }
     fn reserve(&self) -> Result<Reservation> {
@@ -368,42 +300,13 @@ impl Network {
         }
         .finish()
     }
+
     fn destination(&self, address: SocketAddr) -> Result<()> {
-        let ip = address.ip();
-        if self.0.mode == NetworkMode::Off
-            || self.0.mode == NetworkMode::Loopback && !loopback(ip)
-            || ip.is_unspecified()
-            || ip.is_multicast()
-            || matches!(ip, IpAddr::V4(v) if v.is_broadcast())
-        {
-            Err(NetError(13))
-        } else {
-            Ok(())
-        }
+        self.0.mode.destination(address)
     }
     fn binding(&self, address: SocketAddr, kind: u32) -> Result<()> {
-        if self.0.mode != NetworkMode::Full && address.port() != 0 && address.port() < 1024 {
-            return Err(NetError(13));
-        }
-        if self.0.mode == NetworkMode::Full || loopback(address.ip()) {
-            return Ok(());
-        }
-        // DNS clients commonly explicitly bind INADDR_ANY:0. This allows an
-        // ephemeral UDP endpoint, not a guest-selected public service port.
-        if self.0.mode == NetworkMode::Outbound
-            && matches!(kind, 2 | 3)
-            && address.ip().is_unspecified()
-            && address.port() == 0
-        {
-            Ok(())
-        } else {
-            Err(NetError(13))
-        }
+        self.0.mode.binding(address, kind)
     }
-}
-fn loopback(ip: IpAddr) -> bool {
-    ip.is_loopback()
-        || matches!(ip, IpAddr::V6(v) if v.to_ipv4_mapped().is_some_and(|v| v.is_loopback()))
 }
 fn configure(socket: &RawNativeSocket) -> Result<()> {
     socket.set_nonblocking(true).map_err(from_io)?;
@@ -421,14 +324,6 @@ fn configure(socket: &RawNativeSocket) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Connection {
-    Idle,
-    Connecting,
-    Connected,
-    Listening,
-    Failed(u32),
-}
 #[cfg(unix)]
 type HostUdp = UdpSocket;
 #[cfg(windows)]
@@ -955,14 +850,7 @@ impl Socket {
 
     pub fn resume_connect(&self) -> Result<bool> {
         let result = self.connect_complete();
-        if matches!(self.native.state.connection(), Connection::Failed(_)) {
-            // Blocking connect itself consumes the pending connection error.
-            self.native.state.take_error();
-            self.native
-                .state
-                .blocking_failed
-                .store(true, core::sync::atomic::Ordering::Relaxed);
-        }
+        self.native.state.consume_blocking_error();
         result
     }
     fn before_io(&self) -> Result<()> {
@@ -1331,12 +1219,7 @@ impl Socket {
         if self.kind == 1 {
             self.before_io()?;
             if matches!(self.native.state.connection(), Connection::Failed(_)) {
-                if self
-                    .native
-                    .state
-                    .blocking_failed
-                    .load(core::sync::atomic::Ordering::Relaxed)
-                {
+                if self.native.state.blocking_failed() {
                     return Err(NetError(107));
                 }
                 return Ok(Received {

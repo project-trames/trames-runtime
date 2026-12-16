@@ -10,6 +10,7 @@ use core::{
     time::Duration,
 };
 
+pub mod admission;
 pub mod batch;
 pub mod channel;
 mod control;
@@ -20,6 +21,7 @@ pub mod netlink;
 mod progress;
 mod send;
 mod settings;
+pub mod transport;
 mod wait;
 pub use control::*;
 pub use progress::*;

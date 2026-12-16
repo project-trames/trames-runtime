@@ -319,12 +319,7 @@ impl Socket {
         kind: u32,
         protocol: u32,
     ) -> Result<Arc<Self>> {
-        if !matches!(protocol, 0 | 12 | 15) {
-            return Err(NetError(93));
-        }
-        if !matches!(kind, 2 | 3) {
-            return Err(NetError(94));
-        }
+        crate::admission::netlink(kind, protocol)?;
         namespace.live.update(|n| n + 1);
         let s = Arc::new(Self {
             namespace: namespace.clone(),

@@ -25,6 +25,51 @@ pub(super) struct Endpoint {
     _reservation: Reservation,
 }
 impl Endpoint {
+    pub(super) fn open(
+        family: u32,
+        request: crate::admission::Internet,
+        reservation: Reservation,
+    ) -> Result<Arc<Self>> {
+        use crate::admission::Transport;
+        let domain = if family == 2 {
+            Domain::IPV4
+        } else {
+            Domain::IPV6
+        };
+        let (ty, native_protocol) = match request.transport {
+            Transport::Tcp => (Type::STREAM, Protocol::TCP),
+            Transport::Udp => (Type::DGRAM, Protocol::UDP),
+            Transport::Ping | Transport::Raw => match request.protocol {
+                1 => (Type::DGRAM, Protocol::ICMPV4),
+                58 => (Type::DGRAM, Protocol::ICMPV6),
+                _ => return Err(NetError(93)),
+            },
+        };
+        let kind = request.transport.tag();
+        #[cfg(windows)]
+        if matches!(native_protocol, Protocol::ICMPV4 | Protocol::ICMPV6) {
+            return Ok(Self::transport(
+                NativeSocket::Echo(icmp::Transport::new(family)?),
+                reservation,
+                Connection::Idle,
+            ));
+        }
+        let native = RawNativeSocket::new(domain, ty, Some(native_protocol)).map_err(from_io)?;
+        configure(&native)?;
+        #[cfg(unix)]
+        if kind == 4 {
+            icmp::configure(&native, family)?;
+        }
+        if family == 10 {
+            // Linux TCP/UDP default to dual stack, including on Apple hosts
+            // whose system default may differ. ICMP sockets stay v6-only.
+            native
+                .set_only_v6(native_protocol == Protocol::ICMPV6)
+                .map_err(from_io)?;
+        }
+        Ok(Self::new(native, kind, reservation, Connection::Idle))
+    }
+
     #[cfg(windows)]
     pub(super) fn set_only_v6(&self, enabled: bool) -> Result<()> {
         self.control()?.set_only_v6(enabled).map_err(from_io)?;

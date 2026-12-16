@@ -2,46 +2,9 @@
 //! Established BSD TCP bytes over a weak native endpoint capability.
 use super::*;
 use alloc::sync::Weak;
-use core::{sync::atomic::AtomicU64, sync::atomic::Ordering};
+
 use trames_shared::io::Read;
 
-#[derive(Default)]
-struct Link {
-    rx_bytes: AtomicU64,
-    rx_packets: AtomicU64,
-    tx_bytes: AtomicU64,
-    tx_packets: AtomicU64,
-}
-#[derive(Default)]
-pub(super) struct Links([Link; 2]);
-fn add(value: &AtomicU64, n: u64) {
-    // Counters do not publish packet or guest bytes. Keep the original
-    // saturation rule while allowing independent sockets to account in parallel.
-    let _ = value.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-        Some(v.saturating_add(n))
-    });
-}
-impl Links {
-    pub(super) fn snapshot(&self) -> [crate::LinkStats; 2] {
-        self.0.each_ref().map(|s| crate::LinkStats {
-            rx_bytes: s.rx_bytes.load(Ordering::Relaxed),
-            rx_packets: s.rx_packets.load(Ordering::Relaxed),
-            tx_bytes: s.tx_bytes.load(Ordering::Relaxed),
-            tx_packets: s.tx_packets.load(Ordering::Relaxed),
-            ..Default::default()
-        })
-    }
-    pub(super) fn account(&self, ip: Option<IpAddr>, count: usize, transmit: bool) {
-        let link = &self.0[usize::from(!ip.is_some_and(loopback))];
-        if transmit {
-            add(&link.tx_packets, 1);
-            add(&link.tx_bytes, count as u64);
-        } else {
-            add(&link.rx_packets, 1);
-            add(&link.rx_bytes, count as u64);
-        }
-    }
-}
 pub(super) fn send_flags() -> i32 {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -480,7 +443,7 @@ mod tests {
         );
     }
     #[test]
-    fn idle_connecting_dns_udp_and_saturated_stats_keep_their_boundaries() {
+    fn idle_connecting_dns_and_udp_keep_their_boundaries() {
         let n = Network::new(NetworkMode::Loopback);
         for kind in [1, 2] {
             assert!(n.socket(2, kind, 0).unwrap().direct_tcp().is_none());
@@ -491,8 +454,5 @@ mod tests {
         socket.native.state.set_connection(Connection::Connected);
         socket.dns_peer.set(true);
         assert!(socket.direct_tcp().is_none());
-        let count = AtomicU64::new(u64::MAX - 1);
-        add(&count, 3);
-        assert_eq!(count.load(Ordering::Relaxed), u64::MAX);
     }
 }

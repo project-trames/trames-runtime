@@ -49,39 +49,9 @@ fn tcp_errno(failure: tcp::Failure) -> u32 {
         tcp::Failure::TimedOut => 110,
     }
 }
+pub use trames_kernel_net::transport::{LinkStats, NetworkInfo, NetworkStats};
 const BUFFER: usize = 65536;
 const MAX_ENVIRONMENTS: usize = 256;
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NetworkInfo {
-    pub id: u8,
-    pub ipv4: Ipv4Addr,
-    pub ipv6: Ipv6Addr,
-    pub gateway4: Ipv4Addr,
-    pub gateway6: Ipv6Addr,
-    pub mtu: u32,
-    pub prefix4: u8,
-    pub prefix6: u8,
-}
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NetworkStats {
-    pub packets: u64,
-    pub dropped: u64,
-    pub corrupted: u64,
-    pub native_flows: usize,
-    /// Flow/route/peer admissions rejected by the gateway resource bounds.
-    pub gateway_rejected: u64,
-    pub stack_sockets: usize,
-    pub environments: usize,
-}
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LinkStats {
-    pub rx_bytes: u64,
-    pub rx_packets: u64,
-    pub rx_dropped: u64,
-    pub tx_bytes: u64,
-    pub tx_packets: u64,
-    pub tx_dropped: u64,
-}
 #[derive(Clone)]
 pub struct Fabric(Arc<FabricState<Inner>>);
 struct InjectedPacket {
@@ -253,14 +223,7 @@ struct NamespaceData {
 }
 #[derive(Clone)]
 pub(super) struct Network(Arc<Namespace>);
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Connection {
-    Idle,
-    Connecting,
-    Connected,
-    Listening,
-    Failed(u32),
-}
+use trames_kernel_net::transport::Connection;
 #[derive(Clone, Copy, Default)]
 struct UdpOptions {
     fields: crate::IpFields,
@@ -1983,36 +1946,10 @@ impl Network {
         }
     }
     pub fn socket(&self, family: u32, kind: u32, protocol: u32) -> Result<Arc<Socket>> {
-        if !matches!(family, 2 | 10) {
-            return Err(NetError(97));
-        }
-        if kind == 4 {
-            return Err(NetError(94));
-        }
-        if kind == 3 && !matches!((family, protocol), (_, 6 | 17 | 255) | (2, 1) | (10, 58)) {
-            return Err(NetError(93));
-        }
-        let kind = if kind == 3 {
-            4
-        } else if kind == 2 && ((family == 2 && protocol == 1) || (family == 10 && protocol == 58))
-        {
-            3
-        } else {
-            kind
-        };
-        match (kind, protocol) {
-            (1, 0 | 6) | (2, 0 | 17) | (3 | 4, 1 | 58) | (4, 6 | 17 | 255) => {}
-            (1 | 2, _) => return Err(NetError(93)),
-            _ => return Err(NetError(94)),
-        };
+        let request = crate::admission::Internet::new(family, kind, protocol)?;
+        let kind = request.transport.tag();
+        let protocol = request.protocol;
         let reservation = self.reserve()?;
-        let protocol = if protocol != 0 {
-            protocol as u8
-        } else if kind == 1 {
-            6
-        } else {
-            17
-        };
         let socket = self.wrap(
             family,
             kind,

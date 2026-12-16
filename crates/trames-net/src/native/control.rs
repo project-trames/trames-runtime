@@ -8,7 +8,7 @@ pub(crate) type SavedOptions = Arc<Mutex<Vec<(u32, u32, Vec<u8>)>>>;
 pub struct DirectControl {
     socket: Weak<Socket>,
     family: u32,
-    links: Arc<direct::Links>,
+    links: Arc<Links>,
     pub(crate) timeouts: [Option<Duration>; 2],
     pub(crate) options: Option<SavedOptions>,
 }

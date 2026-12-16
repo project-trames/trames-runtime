@@ -272,12 +272,7 @@ fn decode(a: &[u8]) -> Result<(u32, u16)> {
 }
 impl Socket {
     pub fn new(namespace: Arc<netlink::Namespace>, kind: u32, protocol: u32) -> Result<Arc<Self>> {
-        if !matches!(kind, 2 | 3) {
-            return Err(NetError(94));
-        }
-        if protocol > 65535 {
-            return Err(NetError(22));
-        }
+        let protocol = crate::admission::packet(kind, protocol)?;
         namespace.root_stack()?;
         let hub = namespace.graph.read().unwrap().packet_hub(namespace.id());
         let protocol_changed = namespace.fabric.changed.clone();
@@ -290,7 +285,7 @@ impl Socket {
                 state: Mutex::new(State {
                     memberships: Default::default(),
                     index: 0,
-                    protocol: (protocol as u16).swap_bytes(),
+                    protocol,
                     queue: VecDeque::new(),
                     last_packet_ns: None,
                     bytes: 0,

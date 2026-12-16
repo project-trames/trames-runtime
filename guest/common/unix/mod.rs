@@ -337,33 +337,29 @@ impl Files {
         protocol: u32,
         pair: bool,
     ) -> Result<(Rc<Socket>, u32), u32> {
-        if !matches!(family, 1 | 2 | 10 | 16) {
-            return Err(97);
-        }
-        let kind = raw & 15;
+        let mut kind = net::admission::kind(family, raw).map_err(|e| e.0)?;
         let status = flags(raw & !15)?;
-        if matches!(family, 2 | 10) {
-            if kind != 1 || !matches!(protocol, 0 | 6) {
-                return Err(93);
+        match family {
+            1 => kind = net::admission::unix(raw, protocol).map_err(|e| e.0)?,
+            2 | 10 => {
+                let request =
+                    net::admission::Internet::new(family, kind, protocol).map_err(|e| e.0)?;
+                // This launch transport carries only streams until the
+                // namespace driver owns the full original network stack.
+                if !pair && request.transport != net::admission::Transport::Tcp {
+                    return Err(93);
+                }
             }
-            if pair {
-                return Err(95);
+            16 => {
+                net::admission::netlink(kind, protocol).map_err(|e| e.0)?;
+                if !pair && protocol == 12 {
+                    return Err(93);
+                }
             }
-        } else if family == 16 {
-            if !matches!(kind, 2 | 3) {
-                return Err(94);
-            }
-            if !matches!(protocol, 0 | 15) {
-                return Err(93);
-            }
-            if pair {
-                return Err(95);
-            }
-        } else if !matches!(kind, 1 | 2 | 5) {
-            return Err(94);
+            _ => return Err(97),
         }
-        if family == 1 && protocol > 1 {
-            return Err(93);
+        if family != 1 && pair {
+            return Err(95);
         }
         crate::files::sysctl::admit(if pair { 2 } else { 1 })?;
         let first = self.unix.allocate(kind, family, protocol)?;
@@ -385,8 +381,7 @@ impl Files {
             return self.install_slot(slot);
         }
         let (first, status) = self.prepare_socket(family, raw, protocol, true)?;
-        let kind = raw & 15;
-        let second = self.unix.allocate(kind, 1, 0)?;
+        let second = self.unix.allocate(first.kind, 1, 0)?;
         let ticket = self.table.reserve::<2>(process::nofile())?;
         let [r, w] = ticket.numbers();
         if let Err(e) = memory::store(a[3], &(u64::from(r) | (u64::from(w) << 32)).to_le_bytes()) {

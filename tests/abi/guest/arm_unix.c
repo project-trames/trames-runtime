@@ -15,6 +15,22 @@ static char data[24576],out[24576];
 static int basics(void){
     int p[2],v=-1,len=4;
     check(call(198,1,1,42)==-93);
+    check(call(198,1,4,42)==-93);
+    check(call(198,1,4,0)==-94);
+    check(call(198,1,11,0)==-22);
+    check(call(198,999,16,0)==-22);
+    check(call(198,2,1,-1)==-22);
+    check(four(199,2,2,0,p)==-95);
+    check(four(199,16,2,0,p)==-95);
+    pair(3|NB|CE,p);
+    for(int i=0;i<2;i++){
+        check(get(p[i],3,&v,&len)==0 && v==2);
+        check(call(25,p[i],1,0)==1 && (call(25,p[i],3,0)&NB));
+        check(send(p[i],"raw",3,0)==3 && receive(p[1-i],out,1,0)==1 && out[0]=='r');
+        check(receive(p[1-i],out,8,0)==-11);
+    }
+    closefd(p[0]);
+    closefd(p[1]);
     check(four(199,1,1,0,-1)==-14);
     pair(1|NB|CE,p);
     check(p[0]==3 && p[1]==4 && call(25,3,1,0)==1 && (call(25,3,3,0)&NB));

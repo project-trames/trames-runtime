@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Real Files publication for shared anonymous resources and network sockets.
 use super::*;
+use trames_net::admission;
 pub struct PreparedDescriptor {
     pub(crate) reservation: fd_table::ReservedFd,
     pub(crate) descriptor: Descriptor,
@@ -106,18 +107,7 @@ impl DescriptorFactory {
         &self.files
     }
     fn local_parameters(kind: u32, protocol: u32) -> Result<u32> {
-        if kind & !(0xf | O_CLOEXEC | O_NONBLOCK) != 0 {
-            return Err(Errno(22));
-        }
-        if !matches!(kind & 0xf, 1 | 2 | 3 | 5) {
-            return Err(Errno(94));
-        }
-        if protocol > 1 {
-            return Err(Errno(93));
-        }
-        // Linux unix_create normalizes SOCK_RAW to SOCK_DGRAM once, before
-        // publishing the endpoint. There is no extra dispatch on packet I/O.
-        Ok(if kind & 0xf == 3 { 2 } else { kind & 0xf })
+        admission::unix(kind, protocol).map_err(|e| Errno(e.0))
     }
     fn new_local(&self, kind: u32) -> Result<Arc<ipc::LocalResource>> {
         ipc::LocalResource::allocate(
@@ -152,17 +142,14 @@ impl DescriptorFactory {
         kind: u32,
         protocol: u32,
     ) -> Result<PreparedPair> {
-        if matches!(family, 2 | 10) {
-            // Linux creates the first Internet socket before discovering that
+        if family != 1 {
+            // Linux creates the first network socket before discovering that
             // the protocol has no socketpair operation. Never publish that FD.
             self.check_network_socket(family, kind, protocol)?;
             self.network
                 .socket(family, kind & 0xf, protocol)
                 .map_err(|e| Errno(e.0))?;
             return Err(Errno(95));
-        }
-        if family != 1 {
-            return Err(Errno(97));
         }
         let socket_type = Self::local_parameters(kind, protocol)?;
         let reserved = self.files.reserve_pair()?;
@@ -275,7 +262,8 @@ impl DescriptorFactory {
         next_id(&self.ids)
     }
     fn check_network_socket(&self, family: u32, kind: u32, protocol: u32) -> Result<()> {
-        if matches!((family, kind & 0xf, protocol), (2, 2, 1) | (10, 2, 58)) {
+        let authority = admission::authority(family, kind, protocol).map_err(|e| Errno(e.0))?;
+        if authority == admission::Authority::Ping {
             let [low, high] = self.network.ping_range();
             if !core::iter::once(self.credentials.egid)
                 .chain(self.credentials.groups.iter().copied())
@@ -284,15 +272,12 @@ impl DescriptorFactory {
                 return Err(Errno(13));
             }
         }
-        if (family == 17 || matches!(family, 2 | 10) && kind & 0xf == 3)
+        if authority == admission::Authority::Raw
             && !self
                 .credentials
                 .has_ns_cap(&self.local_network.user_namespace, capabilities::NET_RAW)
         {
             return Err(Errno(1));
-        }
-        if kind & !(O_CLOEXEC | O_NONBLOCK | 0xf) != 0 {
-            return Err(Errno(22));
         }
         Ok(())
     }
@@ -742,6 +727,9 @@ mod tests {
         owner.unshare_net().unwrap();
         let fds = std::thread::spawn(move || {
             assert_eq!(factory.socket(2, 2, 1), Err(Errno(13)));
+            assert_eq!(factory.socket(2, 10, 0), Err(Errno(1)));
+            assert_eq!(factory.socket(2, 3, 0), Err(Errno(93)));
+            assert_eq!(factory.socket(17, 11, 0), Err(Errno(22)));
             assert_eq!(factory.socket(2, 3, 1), Err(Errno(1)));
             [
                 factory.socket(2, 1 | O_NONBLOCK | O_CLOEXEC, 0).unwrap(),

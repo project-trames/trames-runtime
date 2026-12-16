@@ -432,6 +432,12 @@ mod tests {
         assert_eq!(direct.get(b).unwrap().read(9), Err(Errno(11)));
         assert_eq!(v.socket(1, flags, 2), Err(Errno(93)));
         assert_eq!(v.socket(1, 4, 0), Err(Errno(94)));
+        assert_eq!(v.socket(1, 4, 2), Err(Errno(93)));
+        assert_eq!(v.socketpair(1, 11, 2), Err(Errno(22)));
+        assert_eq!(v.socketpair(16, 2, 0), Err(Errno(95)));
+        assert_eq!(v.socketpair(16, 1, 1), Err(Errno(94)));
+        assert_eq!(v.socketpair(999, 16, 0), Err(Errno(22)));
+        assert_eq!(v.socket(2, 1, u32::MAX), Err(Errno(22)));
     }
     #[test]
     fn addressed_datagrams_can_reconnect_to_the_same_or_a_new_peer_but_cannot_accept() {
