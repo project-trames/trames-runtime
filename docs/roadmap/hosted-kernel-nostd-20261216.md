@@ -111,6 +111,8 @@
 
 [第 330 批](../validation/common-kernel-hosted-net-observers-20261216.md)网络和 DNS 复用内核本地就绪队列，独立宿主等待按需创建观察器。
 
+[第 331 批](../validation/common-kernel-hosted-net-transport-20261216.md)原生套接字分离宿主传输操作，普通与直接路径共用选项记录，移除重复的 128 项上限。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
