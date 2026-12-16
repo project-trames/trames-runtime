@@ -204,7 +204,7 @@ impl Network {
             kind: request.transport.tag(),
         })
     }
-    fn reserve(&self) -> Result<Reservation> {
+    pub(crate) fn reserve(&self) -> Result<Reservation> {
         if self.0.mode == NetworkMode::Off {
             Err(NetError(13))
         } else {

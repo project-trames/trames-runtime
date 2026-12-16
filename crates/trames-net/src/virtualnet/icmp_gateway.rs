@@ -75,7 +75,7 @@ impl Gateway {
         {
             i
         } else {
-            if self.flow_count() >= FLOWS {
+            if self.icmp.try_reserve(1).is_err() {
                 self.rejected += 1;
                 owner.state.borrow_mut().error = Some(105);
                 return false;

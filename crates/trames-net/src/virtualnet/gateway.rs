@@ -6,7 +6,8 @@ use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{
     IpProtocol, IpRepr, Ipv4Repr, Ipv6Repr, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber,
 };
-const FLOWS: usize = 4096;
+use trames_shared::collections::{HashMap, HashSet};
+const UDP_IDLE: Duration = Duration::from_secs(60);
 const GATEWAY_BUFFER: usize = 256 * 1024;
 fn gateway_tcp_socket(#[cfg(test)] buffer: usize) -> tcp::Socket<'static> {
     #[cfg(not(test))]
@@ -88,20 +89,24 @@ struct RoutedFlow {
     input: u32,
     last: Instant,
 }
+#[path = "gateway_ports.rs"]
+mod ports;
+use ports::{GatewayPorts, Peer};
+
 struct Published {
     native: Arc<native::Socket>,
     guest: SocketAddr,
     kind: u32,
-    peers: BTreeMap<SocketAddr, SocketHandle>,
+    peers: HashMap<SocketAddr, Peer>,
 }
 type NameResolver = Box<dyn Fn(&str) -> Option<u8> + Send + Sync>;
 pub(super) struct Gateway {
     pub discovery: Option<NameResolver>,
     pub node: Box<Node>,
     published: Vec<Published>,
-    next_port: u16,
+    ports: GatewayPorts,
     pub mappings: BTreeMap<IpAddr, IpAddr>,
-    routed: BTreeMap<crate::conntrack::Key, RoutedFlow>,
+    routed: HashMap<crate::conntrack::Key, RoutedFlow>,
     native: native::Network,
     tcp: flows::Flows<TcpFlow>,
     udp: flows::Flows<UdpFlow>,
@@ -109,7 +114,7 @@ pub(super) struct Gateway {
     pub rejected: u64,
     #[cfg(test)]
     pub(super) benchmark_tcp_buffer: usize,
-    udp_handles: BTreeMap<SocketAddr, SocketHandle>,
+    udp_handles: HashMap<SocketAddr, SocketHandle>,
     dns_udp: Vec<SocketHandle>,
     dns_bytes: BTreeMap<SocketHandle, usize>,
     dns_tcp: Vec<DnsTcp>,
@@ -135,18 +140,18 @@ impl Gateway {
         Ok(Self {
             discovery: None,
             published: Vec::new(),
-            next_port: 40000,
+            ports: GatewayPorts::default(),
             node,
             mappings: BTreeMap::new(),
-            routed: BTreeMap::new(),
-            native: native::Network::with_socket_limit(NetworkMode::Outbound, FLOWS),
-            published_native: native::Network::with_socket_limit(NetworkMode::Full, FLOWS),
+            routed: HashMap::default(),
+            native: native::Network::new(NetworkMode::Outbound),
+            published_native: native::Network::new(NetworkMode::Full),
             rejected: 0,
             #[cfg(test)]
             benchmark_tcp_buffer: GATEWAY_BUFFER,
             tcp: flows::Flows::default(),
             udp: flows::Flows::default(),
-            udp_handles: BTreeMap::new(),
+            udp_handles: HashMap::default(),
             dns_udp,
             dns_bytes: BTreeMap::new(),
             dns_tcp: Vec::new(),
@@ -165,7 +170,7 @@ impl Gateway {
         view: crate::netdev::View,
         input: u32,
     ) -> bool {
-        if self.routed.len() >= FLOWS && !self.routed.contains_key(&wire) {
+        if !self.routed.contains_key(&wire) && self.routed.try_reserve(1).is_err() {
             self.rejected += 1;
             return false;
         }
@@ -246,6 +251,9 @@ impl Gateway {
         if local_gateway
             && (matches!(h.protocol, 1 | 58)
                 || ns.managed_uplink && dest.port() == 53
+                // A published UDP reply may also have a managed route.
+                // Deliver it to its existing binding before outbound NAT.
+                || h.protocol == 17 && self.ports.bound(dest)
                 || !crate::conntrack::key(&p).is_some_and(|k| self.routed.contains_key(&k)))
         {
             let before = self.node.port.rx.len();
@@ -292,7 +300,7 @@ impl Gateway {
                 return false;
             }
             if self.tcp.find(key, tuple).is_none() && t.syn() && !t.ack() {
-                if self.flow_count() >= FLOWS {
+                if !self.tcp.try_reserve_one() {
                     self.rejected += 1;
                     return false;
                 }
@@ -362,7 +370,7 @@ impl Gateway {
             self.node.port.receive_packet(p)
         } else if h.protocol == 17 {
             if h.first && !self.udp_handles.contains_key(&dest) {
-                if self.udp_handles.len() >= FLOWS {
+                if self.udp_handles.try_reserve(1).is_err() {
                     self.rejected += 1;
                     return false;
                 }
@@ -450,13 +458,14 @@ impl Gateway {
         } // SO_REUSEADDR: restart after accepted TCP flows.
         native.bind(host)?;
         if kind == 1 {
-            native.listen(128)?;
+            native.listen(self.ports.settings.listen_backlog(u32::MAX))?;
         }
+        self.published.try_reserve(1).map_err(|_| NetError(105))?;
         self.published.push(Published {
             native,
             guest,
             kind,
-            peers: BTreeMap::new(),
+            peers: HashMap::default(),
         });
         Ok(())
     }
@@ -467,13 +476,12 @@ impl Gateway {
             .position(|p| p.kind == kind && p.native.local_addr() == Ok(host))
             .ok_or(NetError(2))?;
         let port = self.published.remove(index);
-        for handle in port.peers.values() {
-            self.node.sockets.remove(*handle);
+        for peer in port.peers.into_values() {
+            self.ports.release(&mut self.node.sockets, &peer);
         }
         Ok(())
     }
-    fn service_published(&mut self, now: smoltcp::time::Instant, nodes: &BTreeMap<u64, Box<Node>>) {
-        let mut flow_count = self.flow_count();
+    fn service_published(&mut self, nodes: &BTreeMap<u64, Box<Node>>) {
         for port in &mut self.published {
             let Some((&key, node)) = nodes.iter().find(|(_, n)| {
                 port.guest.ip() == IpAddr::V4(v4(n.id)) || port.guest.ip() == IpAddr::V6(v6(n.id))
@@ -482,7 +490,7 @@ impl Gateway {
             };
             for _ in 0..8 {
                 if port.kind == 1 {
-                    if flow_count >= FLOWS {
+                    if !self.tcp.try_reserve_one() {
                         self.rejected += 1;
                         break;
                     }
@@ -493,24 +501,8 @@ impl Gateway {
                     if native.set_option(1, 10, 1).is_err() {
                         continue;
                     }
-                    // A long-lived publication may survive the ephemeral
-                    // counter wrapping. Never reuse an active tuple/flow slot.
-                    let local = loop {
-                        let local = SocketAddr::new(
-                            if port.guest.is_ipv4() {
-                                v4(1).into()
-                            } else {
-                                v6(1).into()
-                            },
-                            self.next_port,
-                        );
-                        self.next_port = if self.next_port == 60000 {
-                            40000
-                        } else {
-                            self.next_port + 1
-                        };
-                        if self
-                            .tcp
+                    let Ok(local) = self.ports.select(port.guest, |local| {
+                        self.tcp
                             .find(
                                 key,
                                 Tuple {
@@ -519,9 +511,9 @@ impl Gateway {
                                 },
                             )
                             .is_none()
-                        {
-                            break local;
-                        }
+                    }) else {
+                        self.rejected += 1;
+                        break;
                     };
                     let mut t = gateway_tcp_socket(
                         #[cfg(test)]
@@ -575,7 +567,6 @@ impl Gateway {
                             last: Instant::now(),
                         },
                     );
-                    flow_count += 1;
                 } else {
                     let received = match port.native.recv(65535, 0) {
                         Ok(r) => r,
@@ -584,33 +575,15 @@ impl Gateway {
                     let Some(peer) = received.address else {
                         continue;
                     };
-                    let handle = if let Some(h) = port.peers.get(&peer) {
-                        *h
-                    } else {
-                        if port.peers.len() >= 1024 {
-                            self.rejected += 1;
-                            continue;
-                        }
-                        let local = SocketAddr::new(
-                            if port.guest.is_ipv4() {
-                                v4(1).into()
-                            } else {
-                                v6(1).into()
-                            },
-                            self.next_port,
-                        );
-                        self.next_port = if self.next_port == 60000 {
-                            40000
-                        } else {
-                            self.next_port + 1
-                        };
-                        let mut u = udp_socket();
-                        if u.bind(endpoint(local)).is_err() {
-                            continue;
-                        }
-                        let h = self.node.sockets.add(u);
-                        port.peers.insert(peer, h);
-                        h
+                    let Ok(handle) = port.peer(
+                        key,
+                        peer,
+                        &mut self.ports,
+                        &mut self.node.sockets,
+                        &self.udp_handles,
+                    ) else {
+                        self.rejected += 1;
+                        continue;
                     };
                     let _ = self
                         .node
@@ -619,19 +592,21 @@ impl Gateway {
                         .send_slice(&received.data, endpoint(port.guest));
                 }
             }
-            for (&peer, &handle) in &port.peers {
-                let u = self.node.sockets.get_mut::<udp::Socket>(handle);
+            for (&peer, binding) in &mut port.peers {
+                let u = self.node.sockets.get_mut::<udp::Socket>(binding.handle);
                 for _ in 0..8 {
                     match u.recv() {
-                        Ok((data, _)) => {
-                            let _ = port.native.send(data, 0, Some(peer));
+                        Ok((data, meta)) => {
+                            if meta.endpoint == endpoint(port.guest) {
+                                binding.last = Instant::now();
+                                let _ = port.native.send(data, 0, Some(peer));
+                            }
                         }
                         Err(_) => break,
                     }
                 }
             }
         }
-        let _ = now;
     }
     pub fn sample_native(&mut self) {
         let sockets: Vec<_> = self
@@ -658,7 +633,8 @@ impl Gateway {
         self.routed.retain(|_, r| {
             nodes.contains_key(&r.node) && r.last.elapsed() < Duration::from_secs(600)
         });
-        self.service_published(now, nodes);
+        self.reap_peers(None);
+        self.service_published(nodes);
         self.icmp_service(nodes);
         let mut gone = Vec::new();
         let mut failures = Vec::new();
@@ -859,7 +835,7 @@ impl Gateway {
                 let position = if let Some(index) = self.udp.find(node, tuple) {
                     index
                 } else {
-                    if self.flow_count() >= FLOWS {
+                    if !self.udp.try_reserve_one() {
                         self.rejected += 1;
                         continue;
                     }
@@ -917,7 +893,7 @@ impl Gateway {
         self.udp.retain_mut(|f| {
             if !nodes.contains_key(&f.node)
                 || f.owner.strong_count() == 0
-                || f.last.elapsed() > Duration::from_secs(60)
+                || f.last.elapsed() >= UDP_IDLE
             {
                 return false;
             }
@@ -975,11 +951,18 @@ impl Gateway {
                         .sockets
                         .get::<udp::Socket>(self.udp_handles[*a])
                         .can_recv()
+                    && self
+                        .node
+                        .sockets
+                        .get::<udp::Socket>(self.udp_handles[*a])
+                        .send_queue()
+                        == 0
             })
             .copied()
             .collect();
-        // Keep endpoints briefly for in-flight fragment reassembly; reclaim when near the cap.
-        if self.udp_handles.len() > 32 {
+        // The first fragment selected the destination socket. Keep that
+        // selection until reassembly completes or its existing timer fires.
+        if self.node.fragment_deadline().is_none() {
             for a in unused {
                 let h = self.udp_handles.remove(&a).unwrap();
                 self.node.sockets.remove(h);
@@ -1029,6 +1012,7 @@ impl Gateway {
         waiters
     }
     pub fn close_node(&mut self, key: u64) {
+        self.reap_peers(Some(key));
         self.routed.retain(|_, r| r.node != key);
         self.tcp.retain_mut(|f| {
             if f.node == key {

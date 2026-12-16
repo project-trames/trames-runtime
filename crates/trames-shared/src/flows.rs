@@ -72,6 +72,14 @@ impl<T> Default for Flows<T> {
     }
 }
 impl<T> Flows<T> {
+    /// Reserve both lookup and lifetime bookkeeping before accepting a
+    /// transport. Returning a slot must never need another allocation.
+    pub fn try_reserve_one(&mut self) -> bool {
+        self.index.try_reserve(1).is_ok()
+            && (!self.free.is_empty()
+                || (self.slots.try_reserve(1).is_ok()
+                    && self.free.try_reserve(self.slots.len() + 1).is_ok()))
+    }
     pub fn insert(&mut self, node: u64, tuple: Tuple, value: T) -> usize {
         let key = (node, tuple);
         debug_assert!(!self.index.contains_key(&key));

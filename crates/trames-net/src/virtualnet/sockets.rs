@@ -441,35 +441,17 @@ impl Socket {
         Some(slot)
     }
     fn choose_port(&self, n: &Node, ip: IpAddr, usage: PortUse) -> Result<(u16, PortSlot)> {
-        // Randomize once per original namespace, then visit the range before
-        // reuse. A fresh random choice per connection collides with a remote
-        // peer's TIME_WAIT even after our local endpoint has fully closed.
-        // The namespace binding lock already serializes port selection.
-        let cursor = self.network.0.ephemeral_port.get();
         // Ping identifiers use their full nonzero 16-bit space, independently
         // of the TCP/UDP ip_local_port_range sysctl.
-        let [low, high] = if self.kind == 3 {
+        let range = if self.kind == 3 {
             [1, u16::MAX]
         } else {
             self.network.port_range()
         };
-        let span = u32::from(high) - u32::from(low) + 1;
-        let first = if (low..=high).contains(&cursor) {
-            u32::from(cursor - low)
-        } else {
-            let mut seed = [0; 2];
-            trames_shared::entropy::fill(&mut seed).map_err(|_| NetError(5))?;
-            u32::from(u16::from_ne_bytes(seed)) % span
-        };
-        for offset in 0..span {
-            let p = low + ((first + offset) % span) as u16;
-            if let Some(slot) = self.port_slot(n, SocketAddr::new(ip, p), usage) {
-                self.network
-                    .0
-                    .ephemeral_port
-                    .set(if p == high { low } else { p + 1 });
-                return Ok((p, slot));
-            }
+        if let Some(slot) = choose_ephemeral(&self.network.0.ephemeral_port, range, |p| {
+            self.port_slot(n, SocketAddr::new(ip, p), usage)
+        })? {
+            return Ok(slot);
         }
         Err(NetError(if matches!(usage, PortUse::Connect(..)) {
             99

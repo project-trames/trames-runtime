@@ -433,8 +433,42 @@ fn tcp_socket_with_buffers(receive: usize, send: usize) -> tcp::Socket<'static> 
 fn packet_slots(bytes: usize) -> usize {
     (bytes / 64).max(1)
 }
+
+// Randomize once per namespace and visit each candidate at most once.
+// The caller holds the node or gateway for selection and publication.
+fn choose_ephemeral<T>(
+    cursor: &Cell<u16>,
+    [low, high]: [u16; 2],
+    mut available: impl FnMut(u16) -> Option<T>,
+) -> Result<Option<(u16, T)>> {
+    let current = cursor.get();
+    let span = u32::from(high) - u32::from(low) + 1;
+    let first = if (low..=high).contains(&current) {
+        u32::from(current - low)
+    } else {
+        let mut seed = [0; 2];
+        trames_shared::entropy::fill(&mut seed).map_err(|_| NetError(5))?;
+        u32::from(u16::from_ne_bytes(seed)) % span
+    };
+
+    for offset in 0..span {
+        let port = low + ((first + offset) % span) as u16;
+        if let Some(slot) = available(port) {
+            cursor.set(if port == high { low } else { port + 1 });
+            return Ok(Some((port, slot)));
+        }
+    }
+    Ok(None)
+}
+
 fn udp_socket() -> udp::Socket<'static> {
-    udp_socket_with_buffers(BUFFER, BUFFER)
+    // The gateway has one socket per active destination or published
+    // peer. Grow payload and metadata on actual datagrams in each direction.
+    let mut socket = udp_socket_with_buffers(1, 1);
+    for receive in [true, false] {
+        socket.set_owned_buffer_budget(receive, packet_slots(BUFFER), BUFFER);
+    }
+    socket
 }
 impl State {
     /// A pending nonblocking result is consumed once by a repeated connect.
@@ -759,6 +793,7 @@ impl Fabric {
             .flat_map(|n| &n.detached)
             .map(|e| e.deadline)
             .chain(inner.gateway.dns_session_deadline())
+            .chain(inner.gateway.flow_deadline())
             .chain(
                 inner
                     .nodes

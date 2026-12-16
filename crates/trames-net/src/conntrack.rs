@@ -7,7 +7,7 @@ use crate::virtualnet::packet::{self, Tuple};
 use alloc::collections::BTreeMap;
 use core::{net::IpAddr, net::SocketAddr, time::Duration};
 use trames_shared::time::Instant;
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Key {
     pub protocol: u8,
     pub tuple: Tuple,
