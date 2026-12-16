@@ -47,12 +47,12 @@ impl Write {
 }
 type Reply = (ConsoleOutput, Result<(), Errno>);
 struct Pending(
-    std::sync::Mutex<Option<Reply>>,
+    trames_shared::state::Slot<Option<Reply>>,
     Option<Arc<trames_linux::HostWake>>,
 );
 impl Pending {
     fn complete(&self, output: ConsoleOutput, result: Result<(), Errno>) {
-        *self.0.lock().unwrap() = Some((output, result));
+        drop(self.0.replace(Some((output, result))));
         if let Some(wake) = &self.1 {
             wake.notify();
         }
@@ -85,7 +85,7 @@ impl<'a, T: GuestOutput> Adapter<'a, T> {
         let Some(pending) = &self.pending else {
             return Ok(true);
         };
-        let result = pending.0.lock().unwrap().take();
+        let result = pending.0.take();
         let Some((output, result)) = result else {
             return Ok(false);
         };

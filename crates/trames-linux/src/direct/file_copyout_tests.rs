@@ -4,6 +4,36 @@ use trames_memory::{
     Memory, MemoryError, PageBacking, PageSource, PageWait, Permissions, SharedPage, PAGE_SIZE,
 };
 
+#[test]
+fn completion_detaches_callbacks_and_abandoned_credit_before_reentry() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    let result = Arc::new(FileResult::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    struct Release(Arc<FileResult>, Arc<AtomicUsize>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            assert!(self.0.cancelled() && self.0.finished());
+            assert_eq!(self.1.fetch_add(1, Ordering::Relaxed), 0);
+        }
+    }
+    for i in 1..=8 {
+        let owner = result.clone();
+        let count = calls.clone();
+        result.on_finished(Box::new(move || {
+            assert!(owner.ready() && owner.finished());
+            assert_eq!(count.fetch_add(1, Ordering::Relaxed), i);
+            owner.on_finished(Box::new(move || {
+                assert_eq!(count.load(Ordering::Relaxed), i + 1)
+            }));
+        }));
+    }
+    result.abandon(Some(Box::new(Release(result.clone(), calls.clone()))), true);
+    result.abandon(None, false);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    result.fail(5);
+    assert!(result.take().is_none());
+    assert_eq!(calls.load(Ordering::Relaxed), 9);
+}
 pub(crate) struct Deferred {
     wait: Arc<PageWait>,
     bytes: Mutex<Option<Arc<SharedPage>>>,

@@ -65,10 +65,10 @@ struct RetryWait {
     _signal: Arc<IoSignal>,
     _subscription: IoSubscription,
 }
-struct Retry(Mutex<Option<Box<dyn SyncCompletion>>>);
+struct Retry(trames_shared::state::Slot<Option<Box<dyn SyncCompletion>>>);
 impl IoWake for Retry {
     fn wake_io(&self, _: &Arc<IoSignal>) {
-        let completion = self.0.lock().unwrap().take();
+        let completion = self.0.take();
         if let Some(completion) = completion {
             completion.retry();
         }
@@ -114,7 +114,7 @@ impl SyncResource for Notification {
             )
         };
         if let Some(retry) = retry {
-            let completion = retry.retry.0.lock().unwrap().take();
+            let completion = retry.retry.0.take();
             if let Some(completion) = completion {
                 completion.complete(Err(error));
             }
@@ -202,7 +202,7 @@ impl Notification {
             .as_ref()
             .expect("original inode or namespace admission")
             .clone();
-        let retry = Arc::new(Retry(Mutex::new(Some(completion))));
+        let retry = Arc::new(Retry(trames_shared::state::Slot::new(Some(completion))));
         let target: Arc<dyn IoWake> = retry.clone();
         let signal = IoSignal::new(0, Arc::downgrade(&target));
         let subscription = waiting.subscribe(&signal);

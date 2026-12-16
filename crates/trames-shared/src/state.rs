@@ -54,6 +54,48 @@ impl<T: ?Sized> WeakTarget<T> {
 }
 
 pub struct Slot<T>(Gate<T>);
+
+/// One retry owned by an operation. Checking readiness may enter an external
+/// provider, so only pin its wait object while holding the local gate. A
+/// resubmission may use the very same wait object for a different request.
+pub struct RetrySlot<T>(Slot<(u64, Option<T>)>);
+impl<T> Default for RetrySlot<T> {
+    fn default() -> Self {
+        Self(Slot::default())
+    }
+}
+impl<T> RetrySlot<T> {
+    pub fn replace(&self, next: T) -> Option<T> {
+        self.0.with(|(generation, current)| {
+            *generation = generation.wrapping_add(1);
+            current.replace(next)
+        })
+    }
+    /// Only clone existing handles or read scalars in the snapshot callback.
+    pub fn snapshot<W>(&self, pin: impl FnOnce(&T) -> W) -> Option<W> {
+        self.0.with(|(_, current)| current.as_ref().map(pin))
+    }
+    pub fn take_ready<W>(
+        &self,
+        pin: impl FnOnce(&T) -> W,
+        ready: impl FnOnce(W) -> bool,
+    ) -> Option<T> {
+        let (selected, wait) = self
+            .0
+            .with(|(generation, current)| Some((*generation, pin(current.as_ref()?))))?;
+        if !ready(wait) {
+            return None;
+        }
+        self.0.with(|(generation, current)| {
+            if *generation == selected {
+                current.take()
+            } else {
+                None
+            }
+        })
+    }
+}
+
 impl<T> From<T> for Slot<T> {
     fn from(value: T) -> Self {
         Self::new(value)
@@ -87,6 +129,14 @@ impl<T> Slot<T> {
     #[inline]
     pub fn replace(&self, value: T) -> T {
         self.with(|slot| core::mem::replace(slot, value))
+    }
+}
+impl<T> Slot<Option<T>> {
+    /// Transfer the original value to a single consumer. Cancellation and
+    /// completion can race without running its destructor under the gate.
+    #[inline]
+    pub fn take(&self) -> Option<T> {
+        self.with(Option::take)
     }
 }
 impl<T: Copy> Slot<T> {
@@ -349,6 +399,43 @@ mod tests {
     use super::*;
     use crate::intervals::Regions;
     use alloc::sync::Arc;
+    #[test]
+    fn retry_probe_reentry_and_competing_consumers_keep_the_new_request() {
+        let retries = RetrySlot::default();
+        let wait = Arc::new(1);
+        assert!(retries.replace((wait.clone(), 1)).is_none());
+        let lost = retries.take_ready(
+            |r| r.0.clone(),
+            |probe| {
+                assert!(Arc::ptr_eq(&probe, &wait));
+                assert_eq!(retries.replace((wait.clone(), 2)).unwrap().1, 1);
+                true
+            },
+        );
+        assert!(lost.is_none());
+        assert!(retries.take_ready(|r| r.1, |_| false).is_none());
+        assert_eq!(retries.snapshot(|r| r.1), Some(2));
+        let both = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let claim = || {
+                retries
+                    .take_ready(
+                        |r| r.1,
+                        |_| {
+                            both.wait();
+                            true
+                        },
+                    )
+                    .map(|r| r.1)
+            };
+            let other = scope.spawn(claim);
+            let here = claim();
+            let there = other.join().unwrap();
+            assert_ne!(here, there);
+            assert_eq!(here.or(there), Some(2));
+        });
+        assert!(retries.snapshot(|r| r.1).is_none());
+    }
     #[test]
     fn weak_targets_rebind_after_expiry_and_reclaim_skips_an_active_slot() {
         let slot = WeakTarget::default();

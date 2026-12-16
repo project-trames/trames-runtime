@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use alloc::sync::Weak;
-use std::sync::Mutex;
 
 #[derive(Default)]
-pub(crate) struct Controller(Mutex<Option<FsHandle>>);
+pub(crate) struct Controller(mounts::SharedRamFs);
 
 #[derive(Clone)]
 pub(crate) struct Abort {
@@ -27,13 +26,17 @@ impl Abort {
 
 impl Controller {
     pub(crate) fn filesystem(&self) -> Result<FsHandle> {
-        let mut state = self.0.lock().unwrap();
-        if let Some(fs) = &*state {
-            return Ok(fs.clone());
-        }
-        let fs = mounts::ram_filesystem(0, usize::MAX, 0o555, 0, 0, false)?;
-        *state = Some(fs.clone());
-        Ok(fs)
+        self.0.get_or_create(|id| {
+            Ok(mounts::ram_filesystem_at(
+                id,
+                0,
+                usize::MAX,
+                0o555,
+                0,
+                0,
+                false,
+            ))
+        })
     }
     pub(super) fn add(
         &self,
@@ -86,8 +89,7 @@ impl Controller {
         Ok(())
     }
     pub(super) fn remove(&self, id: u64) {
-        let state = self.0.lock().unwrap();
-        if let Some(files) = &*state {
+        if let Some(files) = self.0.get() {
             let mut fs = files.borrow_mut();
             fs.paths.remove(format!("/{id}/abort").as_bytes());
             fs.paths.remove(format!("/{id}").as_bytes());

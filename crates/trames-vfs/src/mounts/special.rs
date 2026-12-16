@@ -55,15 +55,16 @@ impl Vfs {
         let resource = self.pseudo.borrow().debug_fs.clone();
         // Prepare an unpublished tree. Only the winner's root and device
         // escape. Attributes on later mounts still update that same inode.
-        if resource.get().is_none() {
-            let fs = ram_filesystem(
+        let fs = resource.get_or_create(|id| {
+            let fs = ram_filesystem_at(
+                id,
                 0,
                 usize::MAX,
                 mode,
                 uid.unwrap_or(0),
                 gid.unwrap_or(0),
                 false,
-            )?;
+            );
             fs.super_readonly
                 .as_ref()
                 .unwrap()
@@ -104,9 +105,8 @@ impl Vfs {
                 files.paths.insert(b"/sync".to_vec(), sync);
                 files.paths.insert(b"/sync/sw_sync".to_vec(), sw);
             }
-            let _ = resource.set(fs);
-        }
-        let fs = resource.get().expect("debugfs root published").clone();
+            Ok(fs)
+        })?;
         let root = fs.borrow().paths[b"/".as_slice()].clone();
         let mut root = root.borrow_mut();
         root.mode = 0o40000 | mode;
@@ -123,6 +123,38 @@ impl Vfs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn concurrent_shared_roots_reserve_one_device_even_after_failed_initialization() {
+        let root = SharedRamFs::default();
+        let mut id = None;
+        let failed = root.get_or_create(|device| {
+            id = Some(device);
+            Err(Errno(12))
+        });
+        assert!(matches!(failed, Err(Errno(12))) && root.get().is_none());
+        let reserved = id.unwrap();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let fs = root
+                        .get_or_create(|device| {
+                            start.wait();
+                            assert_eq!(device, reserved);
+                            Ok(ram_filesystem_at(device, 0, usize::MAX, 0o555, 0, 0, false))
+                        })
+                        .unwrap();
+                    let original = root.get().unwrap();
+                    assert!(fs.same_data(original));
+                    assert_eq!(
+                        original.borrow().paths[b"/".as_slice()].borrow().device,
+                        reserved
+                    );
+                });
+            }
+        });
+        assert!(root.get_or_create(|_| panic!("already published")).is_ok());
+    }
     #[test]
     fn ramfs_is_private_memory_without_tmpfs_size_limits_and_retains_unlinked_files() {
         let mut vfs = Vfs::default();

@@ -72,7 +72,7 @@ struct Binding {
 /// One authoritative connection publication. Connected I/O never locks the
 /// mutable control graph; the unconnected initial resource is released once.
 struct LocalChannel {
-    initial: std::sync::Mutex<Option<Arc<Channel>>>,
+    initial: trames_shared::state::Slot<Option<Arc<Channel>>>,
     paired: trames_shared::Published<Binding>,
 }
 enum ChannelRead<'a> {
@@ -91,7 +91,7 @@ impl core::ops::Deref for ChannelRead<'_> {
 impl LocalChannel {
     fn new(kind: u32) -> Self {
         Self {
-            initial: std::sync::Mutex::new(Some(Arc::new(Channel {
+            initial: trames_shared::state::Slot::new(Some(Arc::new(Channel {
                 resource: channel::Resource::new(kind, false),
             }))),
             paired: Default::default(),
@@ -101,10 +101,10 @@ impl LocalChannel {
         if let Some(binding) = self.paired.get() {
             return ChannelRead::Connected(&binding.channel);
         }
-        let initial = self.initial.lock().unwrap();
+        let initial = self.initial.load();
         // Connection publication can complete between the first test and lock.
-        match initial.as_ref() {
-            Some(channel) => ChannelRead::Initial(channel.clone()),
+        match initial {
+            Some(channel) => ChannelRead::Initial(channel),
             None => {
                 ChannelRead::Connected(&self.paired.get().expect("connection publication").channel)
             }
@@ -115,7 +115,7 @@ impl LocalChannel {
             self.paired.set(Binding { channel, side }).is_ok(),
             "Unix connection installed once"
         );
-        let unused = self.initial.lock().unwrap().take();
+        let unused = self.initial.take();
         drop(unused);
     }
     fn side(&self) -> usize {

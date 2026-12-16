@@ -171,8 +171,6 @@ impl RetainedByte {
         if let ByteOperation::Preparing(preparing) = &self.operation {
             return preparing
                 .fault
-                .lock()
-                .unwrap()
                 .take()
                 .or_else(|| preparing.ready.get()?.take_input_fault());
         }

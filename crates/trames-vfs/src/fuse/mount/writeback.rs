@@ -160,8 +160,7 @@ pub(super) fn submit(resource: Arc<dyn SyncResource>, executor: &Arc<dyn SyncExe
 impl Pending {
     pub(super) fn completed(result: Result<()>) -> Self {
         let outcome = Arc::new(Outcome::default());
-        *outcome.result.lock().unwrap() = Some(result);
-        outcome.wait.finish();
+        outcome.complete(result);
         Self(outcome)
     }
     pub(crate) fn ready(&self) -> bool {
@@ -171,7 +170,7 @@ impl Pending {
         self.0.wait.subscribe_completion(signal)
     }
     pub(crate) fn result(&self) -> Option<Result<()>> {
-        *self.0.result.lock().unwrap()
+        self.0.result.get().copied()
     }
 }
 #[derive(Clone)]
@@ -194,8 +193,14 @@ struct Accepted {
 }
 #[derive(Default)]
 struct Outcome {
-    result: Mutex<Option<Result<()>>>,
+    result: Published<Result<()>>,
     wait: Arc<PageWait>,
+}
+impl Outcome {
+    fn complete(&self, result: Result<()>) {
+        self.result.set(result).expect("one writeback completion");
+        self.wait.finish();
+    }
 }
 struct OutcomeCompletion(Arc<Outcome>);
 impl SyncCompletion for OutcomeCompletion {
@@ -204,8 +209,7 @@ impl SyncCompletion for OutcomeCompletion {
             MemoryError::BackingIo(code) => Errno(code),
             _ => Errno(5),
         });
-        *self.0.result.lock().unwrap() = Some(result);
-        self.0.wait.finish();
+        self.0.complete(result);
     }
 }
 struct Discard;
@@ -331,11 +335,10 @@ impl SyncResource for Sync {
                     Box::new(OutcomeCompletion(outcome.clone())),
                 );
             } else {
-                *outcome.result.lock().unwrap() = Some(Err(Errno(95)));
-                outcome.wait.finish();
+                outcome.complete(Err(Errno(95)));
             }
         }
-        match *outcome.result.lock().unwrap() {
+        match outcome.result.get().copied() {
             Some(result) => result.map_err(|e| MemoryError::BackingIo(e.0)),
             None => Err(outcome.wait.fault(0)),
         }

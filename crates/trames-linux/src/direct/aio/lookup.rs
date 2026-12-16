@@ -110,15 +110,13 @@ pub(super) struct User {
     destroy: bool,
     // Old syscall snapshots share logical completion. They must not keep a
     // deleted controller alive after this one user has actually retired.
-    resources: Mutex<Option<trames_vfs::CgroupResourceContext>>,
+    resources: trames_shared::state::Slot<Option<trames_vfs::CgroupResourceContext>>,
 }
 impl User {
     pub(super) fn resource_scope(&self) -> Option<trames_vfs::CgroupResourceScope> {
-        self.resources
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|resources| resources.enter())
+        // Pin the original owners, then enter the task context outside the gate.
+        let resources = self.resources.with(|current| current.clone());
+        resources.map(|resources| resources.enter())
     }
     pub(super) fn active(&self) -> bool {
         self.active.load(core::sync::atomic::Ordering::Relaxed)
@@ -137,7 +135,9 @@ impl User {
             active: true.into(),
             exiting: false.into(),
             destroy: false,
-            resources: Mutex::new(Some(trames_vfs::CgroupResourceContext::capture())),
+            resources: trames_shared::state::Slot::new(Some(
+                trames_vfs::CgroupResourceContext::capture(),
+            )),
         })
     }
     pub(super) fn release(&self) {
@@ -154,7 +154,7 @@ impl User {
                 state.users -= 1;
             }
             drop(state);
-            let resources = self.resources.lock().unwrap().take();
+            let resources = self.resources.take();
             drop(resources);
             self.context.notify();
         }
@@ -189,7 +189,7 @@ impl RetainedAio {
                 active: true.into(),
                 exiting: false.into(),
                 destroy: number == 1,
-                resources: Mutex::new(Some(resources)),
+                resources: trames_shared::state::Slot::new(Some(resources)),
             }))
         };
         Ok(Self {

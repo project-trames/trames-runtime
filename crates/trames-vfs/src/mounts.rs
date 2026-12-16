@@ -2532,7 +2532,56 @@ pub(super) fn ram_filesystem(
     gid: u32,
     tmpfs: bool,
 ) -> Result<FsHandle> {
-    let id = new_mount_id()?;
+    Ok(ram_filesystem_at(
+        new_mount_id()?,
+        limit,
+        nodes,
+        mode,
+        uid,
+        gid,
+        tmpfs,
+    ))
+}
+
+/// One device per shared superblock. Preparing competing private trees is
+/// harmless, consuming another device number for each candidate is not.
+#[derive(Default)]
+pub(super) struct SharedRamFs {
+    device: trames_shared::state::Slot<Option<u64>>,
+    root: trames_shared::Published<FsHandle>,
+}
+impl SharedRamFs {
+    pub(super) fn get(&self) -> Option<&FsHandle> {
+        self.root.get()
+    }
+    pub(super) fn get_or_create(
+        &self,
+        build: impl FnOnce(u64) -> Result<FsHandle>,
+    ) -> Result<FsHandle> {
+        if let Some(fs) = self.get() {
+            return Ok(fs.clone());
+        }
+        let id = self.device.with(|id| {
+            if let Some(id) = *id {
+                return Ok(id);
+            }
+            let device = new_mount_id()?;
+            *id = Some(device);
+            Ok::<_, Errno>(device)
+        })?;
+        let fs = build(id)?;
+        Ok(self.root.get_or_publish(|| fs).clone())
+    }
+}
+pub(super) fn ram_filesystem_at(
+    id: u64,
+    limit: u64,
+    nodes: usize,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    tmpfs: bool,
+) -> FsHandle {
     let inode = id << 32;
     let root = Arc::new(Inode::new(Node {
         identity: 0,
@@ -2552,7 +2601,7 @@ pub(super) fn ram_filesystem(
         xattrs: BTreeMap::new(),
         seals: None,
     }));
-    let fs = FsHandle::with_page_accounting(
+    FsHandle::with_page_accounting(
         Filesystem {
             shared_budget: trames_shared::SharedBudget::default(),
             paths: BTreeMap::from([(b"/".to_vec(), root.clone())]).into(),
@@ -2566,8 +2615,7 @@ pub(super) fn ram_filesystem(
             volume: None,
         },
         tmpfs,
-    );
-    Ok(fs)
+    )
 }
 
 pub(super) fn new_mount_id() -> Result<u64> {

@@ -1108,7 +1108,7 @@ pub(super) struct PseudoFs {
     pub(super) memory_pressure:
         Arc<trames_shared::state::Slot<Option<Arc<trames_memory::MemoryPressure>>>>,
     pub(super) special_supers: Arc<fs_data::SpecialSupers>,
-    pub(super) debug_fs: Arc<trames_shared::Published<FsHandle>>,
+    pub(super) debug_fs: Arc<mounts::SharedRamFs>,
     pub(super) fuse_control: Arc<fuse::Controller>,
     pub(super) keys: Arc<KeyRegistry>,
     pub(super) mount_policy: Arc<mounts::MountPolicy>,

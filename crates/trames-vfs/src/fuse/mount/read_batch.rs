@@ -197,14 +197,14 @@ impl Drop for Batch {
 }
 struct Publish {
     batch: Arc<Batch>,
-    result: Mutex<Option<Result<Vec<u8>>>>,
+    result: trames_shared::state::Slot<Option<Result<Vec<u8>>>>,
 }
 impl trames_memory::SyncResource for Publish {
     fn layout(&self) -> Option<Arc<trames_memory::layout::Layout>> {
         Some(self.batch.file.attr.layout.clone())
     }
     fn sync(&self) -> core::result::Result<(), MemoryError> {
-        if let Some(result) = self.result.lock().unwrap().take() {
+        if let Some(result) = self.result.take() {
             self.batch.publish(result);
         }
         Ok(())
@@ -229,7 +229,7 @@ impl transport::ReplyReceiver for Batch {
                 executor.submit(
                     Arc::new(Publish {
                         batch: batch.clone(),
-                        result: Mutex::new(Some(result)),
+                        result: trames_shared::state::Slot::new(Some(result)),
                     }),
                     Box::new(Published(batch)),
                 );

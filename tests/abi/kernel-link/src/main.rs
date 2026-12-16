@@ -287,6 +287,28 @@ fn checkpoint_requests() {
     assert!(queue.is_empty() && !PREEMPT.disabled());
 }
 
+fn retry_handover() {
+    use trames_shared::state::{RetrySlot, Slot};
+    let retry = RetrySlot::default();
+    assert_eq!(retry.replace(1u64), None);
+    assert_eq!(
+        retry.take_ready(
+            |n| *n,
+            |old| {
+                assert!(!PREEMPT.disabled());
+                assert_eq!(retry.replace(2), Some(old));
+                true
+            }
+        ),
+        None
+    );
+    assert_eq!(retry.snapshot(|n| *n), Some(2));
+    assert_eq!(retry.take_ready(|n| *n, |_| false), None);
+    let reply = Slot::new(retry.take_ready(|n| *n, |_| !PREEMPT.disabled()));
+    assert_eq!(reply.take(), Some(2));
+    assert_eq!(reply.take(), None);
+    assert_eq!(retry.snapshot(|n| *n), None);
+}
 fn driver_handover() {
     use trames_memory::{pressure::MonitorSlot, MemoryPressure};
     use trames_shared::{state::WeakTarget, DriverSlot, IoSignal, IoWake};
@@ -336,6 +358,7 @@ fn driver_handover() {
 }
 
 fn transaction() -> Result<(), u32> {
+    retry_handover();
     driver_handover();
     page_index();
     checkpoint_requests();

@@ -22,7 +22,7 @@ pub struct RetainedSocket {
     accepted_address: Option<Vec<u8>>,
     message: Option<Arc<ip_message::Message>>,
     post_sync: Option<(trames_vfs::SharedFd, bool)>,
-    pathname: Option<Arc<std::sync::Mutex<Option<trames_vfs::FileWork>>>>,
+    pathname: Option<Arc<trames_shared::state::Slot<Option<trames_vfs::FileWork>>>>,
     preparing: Option<Arc<std::sync::Mutex<SocketInput>>>,
 }
 #[derive(Default)]
@@ -52,7 +52,7 @@ impl RetainedSocket {
             )
     }
     pub(super) fn path_work(&self) -> Option<trames_vfs::FileWork> {
-        self.pathname.as_ref()?.lock().unwrap().take()
+        self.pathname.as_ref()?.take()
     }
     pub(super) fn accept_path(
         &mut self,
@@ -501,7 +501,8 @@ impl RetainedSocket {
                             _ => unreachable!("accepted Unix namespace reply"),
                         },
                         trames_vfs::NamespaceAttempt::Retained(work) => {
-                            self.pathname = Some(Arc::new(std::sync::Mutex::new(Some(work))));
+                            self.pathname =
+                                Some(Arc::new(trames_shared::state::Slot::new(Some(work))));
                             return None;
                         }
                     }

@@ -12,7 +12,7 @@ pub(super) struct Preparing {
     input: std::sync::Mutex<file_input::Bytes>,
     rights: trames_shared::Published<Result<trames_vfs::SharedRights, Errno>>,
     pub(super) ready: trames_shared::Published<RetainedByte>,
-    pub(super) fault: std::sync::Mutex<Option<trames_memory::PageFault>>,
+    pub(super) fault: trames_shared::state::Slot<Option<trames_memory::PageFault>>,
     pub(super) deadline: Option<Instant>,
 }
 impl Preparing {
@@ -37,7 +37,7 @@ impl Preparing {
                 Some(&self.rights),
             );
             if let Some(fault) = reader.fault() {
-                *self.fault.lock().unwrap() = Some(fault);
+                drop(self.fault.replace(Some(fault)));
                 return Some(Err(Errno(14)));
             }
             let result = match result? {

@@ -950,7 +950,7 @@ impl Connection {
         let pool = Pool::new(address, length)?;
         state.pool = Arc::downgrade(&pool);
         let mapping = Arc::new(Mapping {
-            process: Mutex::new(Some(self.clone())),
+            process: trames_shared::state::Slot::new(Some(self.clone())),
             pool: pool.clone(),
         });
         // Backings retain the OFD's process resource, exactly like a file mmap;
@@ -1437,7 +1437,7 @@ impl DirectPoll for PollConnection {
 // Only a mapping retains process lifetime. Its bytes still use the exact same
 // canonical SharedPage providers; this wrapper adds no per-byte policy.
 struct Mapping {
-    process: Mutex<Option<Arc<Connection>>>,
+    process: trames_shared::state::Slot<Option<Arc<Connection>>>,
     pool: Arc<Pool>,
 }
 impl Mapping {
@@ -1445,7 +1445,7 @@ impl Mapping {
         self.pool.live.store(false, Ordering::Relaxed);
         // Physical byte snapshots may outlive the VMA. They must not postpone
         // filp release/death notifications until a whole CPU cohort finishes.
-        let process = self.process.lock().unwrap().take();
+        let process = self.process.take();
         drop(process);
     }
 }

@@ -215,21 +215,20 @@ fn key(name: &[u8], unlink: bool) -> Result<Vec<u8>> {
 }
 impl linux_namespace::IpcNamespace {
     pub(super) fn mqueue_filesystem(&self) -> Result<FsHandle> {
-        let cell = &self.mqueue;
-        if let Some(fs) = cell.get() {
-            return Ok(fs.clone());
-        }
-        let owner = &self.user_namespace;
-        let mut fs = mounts::ram_filesystem(
-            0,
-            257,
-            0o1777,
-            owner.to_global(false, 0).unwrap_or(0),
-            owner.to_global(true, 0).unwrap_or(0),
-            false,
-        )?;
-        fs.owner = owner.clone();
-        Ok(cell.get_or_publish(|| fs).clone())
+        self.mqueue.get_or_create(|id| {
+            let owner = &self.user_namespace;
+            let mut fs = mounts::ram_filesystem_at(
+                id,
+                0,
+                257,
+                0o1777,
+                owner.to_global(false, 0).unwrap_or(0),
+                owner.to_global(true, 0).unwrap_or(0),
+                false,
+            );
+            fs.owner = owner.clone();
+            Ok(fs)
+        })
     }
 }
 impl Vfs {

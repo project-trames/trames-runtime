@@ -1949,8 +1949,8 @@ impl<C: Cpu> Preparation<C> {
     }
 }
 pub(crate) struct Pending<C: Cpu> {
-    result: std::sync::Mutex<Option<Result<Image<C>, ImageError>>>,
-    waiting: std::sync::Mutex<Option<Box<Retry>>>,
+    result: trames_shared::state::Slot<Option<Box<Result<Image<C>, ImageError>>>>,
+    waiting: trames_shared::state::RetrySlot<Box<Retry>>,
     completion: trames_kernel::completion::Completion,
 }
 impl<C: Cpu> Pending<C> {
@@ -1964,24 +1964,20 @@ impl<C: Cpu> Pending<C> {
     pub(crate) fn complete(&self, result: Result<Image<C>, ImageError>) {
         match result {
             Err(ImageError::Pending(retry)) => {
-                *self.waiting.lock().unwrap() = Some(retry);
+                drop(self.waiting.replace(retry));
                 self.completion.retry_available();
             }
             result => {
-                *self.result.lock().unwrap() = Some(result);
+                // The CPU image can be large. Move only its handle under the gate.
+                drop(self.result.replace(Some(Box::new(result))));
                 self.completion.finish();
             }
         }
     }
     fn resume(self: &Arc<Self>, executor: &dyn Executor<C>) {
-        let retry = {
-            let mut waiting = self.waiting.lock().unwrap();
-            if waiting.as_ref().is_some_and(|retry| retry.wait.ready()) {
-                waiting.take()
-            } else {
-                None
-            }
-        };
+        let retry = self
+            .waiting
+            .take_ready(|retry| retry.wait.clone(), |wait| wait.ready());
         if let Some(retry) = retry {
             let Retry { request, wait } = *retry;
             drop(wait);
@@ -1992,7 +1988,7 @@ impl<C: Cpu> Pending<C> {
         self.completion.finished()
     }
     fn take(&self) -> Option<Result<Image<C>, ImageError>> {
-        self.result.lock().unwrap().take()
+        self.result.take().map(|result| *result)
     }
     pub(super) fn subscribe(
         &self,
@@ -2002,12 +1998,7 @@ impl<C: Cpu> Pending<C> {
             return Vec::new();
         };
         let mut subscriptions = vec![done];
-        let wait = self
-            .waiting
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|retry| retry.wait.clone());
+        let wait = self.waiting.snapshot(|retry| retry.wait.clone());
         if let Some(wait) = wait {
             subscriptions.extend(wait.subscribe(signal));
             if wait.ready() {

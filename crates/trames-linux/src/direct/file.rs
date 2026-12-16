@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Source-worker file calls and direct completion from the existing disk pool.
 use super::*;
+use alloc::collections::LinkedList;
 use std::sync::Mutex;
+use trames_shared::state::Slot;
 #[path = "file_copyout.rs"]
 mod copyout;
 pub(super) use copyout::FileCopyout;
@@ -21,8 +23,9 @@ pub trait FileExecutor: Send + Sync {
 }
 #[derive(Default)]
 pub struct FileResult {
-    result: Mutex<FileResultState>,
+    result: Slot<FileResultState>,
     readiness: Arc<trames_vfs::Readiness>,
+    #[cfg(not(target_os = "none"))]
     owner: trames_shared::Published<std::thread::Thread>,
     finished: core::sync::atomic::AtomicBool,
 }
@@ -34,36 +37,41 @@ struct FileResultState {
     // Only abandoned native work needs a completion-held release. It owns no
     // guest pointer and runs its cleanup on the existing completing thread.
     release: Option<Box<dyn Send>>,
-    notifiers: Vec<Box<dyn FnOnce() + Send>>,
+    notifiers: LinkedList<Box<dyn FnOnce() + Send>>,
 }
 impl FileResult {
+    /// Retained calls subscribe before checking the result in both deployments.
+    /// Joined Hosted callers also need to unpark their original host thread.
     pub fn wake_joined() -> Self {
         Self {
+            #[cfg(not(target_os = "none"))]
             owner: trames_shared::Published::from(std::thread::current()),
             ..Default::default()
         }
     }
     pub fn complete(&self, result: trames_vfs::FileOutcome) {
-        let mut state = self.result.lock().unwrap();
-        let discarded = if state.cancelled {
-            Some(result)
-        } else {
-            state.outcome.replace(result)
-        };
-        let release = state.release.take();
-        let notifiers = core::mem::take(&mut state.notifiers);
-        self.finished
-            .store(true, core::sync::atomic::Ordering::Release);
-        drop(state);
+        let (discarded, release, notifiers) = self.result.with(|state| {
+            let discarded = if state.cancelled {
+                Some(result)
+            } else {
+                state.outcome.replace(result)
+            };
+            let release = state.release.take();
+            let notifiers = core::mem::take(&mut state.notifiers);
+            self.finished
+                .store(true, core::sync::atomic::Ordering::Release);
+            (discarded, release, notifiers)
+        });
         let release = Self::defer_fuse_release(&discarded, release);
         // Replies can own original positions, FUSE requests and AIO credits.
-        // Their readiness callbacks must run outside this completion mutex.
+        // Their readiness callbacks must run after leaving the completion gate.
         drop(discarded);
         drop(release);
         for notify in notifiers {
             notify();
         }
         self.readiness.notify_locked();
+        #[cfg(not(target_os = "none"))]
         if let Some(owner) = self.owner.get() {
             owner.unpark();
         }
@@ -84,64 +92,62 @@ impl FileResult {
         self.finished.load(core::sync::atomic::Ordering::Acquire)
     }
     pub(crate) fn on_finished(&self, notify: Box<dyn FnOnce() + Send>) {
-        let notify = {
-            let mut state = self.result.lock().unwrap();
-            if self.finished.load(core::sync::atomic::Ordering::Relaxed) {
-                Some(notify)
-            } else {
-                state.notifiers.push(notify);
-                None
+        // Prepare the node before admission. Append and detach are constant
+        // time even when many accepted requests share a completion.
+        let mut pending = LinkedList::from([notify]);
+        self.result.with(|state| {
+            if !self.finished.load(core::sync::atomic::Ordering::Relaxed) {
+                state.notifiers.append(&mut pending);
             }
-        };
-        if let Some(notify) = notify {
+        });
+        for notify in pending {
             notify();
         }
     }
+    #[cfg(not(target_os = "none"))]
     pub fn wake_owner(&self) {
         let _ = self.owner.set(std::thread::current());
     }
     pub fn ready(&self) -> bool {
-        let state = self.result.lock().unwrap();
-        state.cancelled || state.outcome.is_some()
+        self.result
+            .with(|state| state.cancelled || state.outcome.is_some())
     }
     pub(super) fn take(&self) -> Option<trames_vfs::FileOutcome> {
-        let (outcome, target) = {
-            let mut state = self.result.lock().unwrap();
+        let (outcome, target) = self.result.with(|state| {
             let outcome = state.outcome.take();
             let target = outcome.as_ref().and_then(|_| state.target.take());
             (outcome, target)
-        };
+        });
         drop(target);
         outcome
     }
     pub fn cancelled(&self) -> bool {
-        self.result.lock().unwrap().cancelled
+        self.result.with(|state| state.cancelled)
     }
     pub(super) fn abandon(&self, release: Option<Box<dyn Send>>, native_pending: bool) {
-        let mut state = self.result.lock().unwrap();
-        state.cancelled = true;
-        let outcome = state.outcome.take();
-        let target = state.target.take();
-        let deferred = native_pending
-            && outcome.is_none()
-            && !self.finished.load(core::sync::atomic::Ordering::Relaxed);
-        let release = if deferred {
-            // A batch drains each original request once, even when its caller
-            // kept snapshots. A later generic cancel cannot take this credit.
-            debug_assert!(release.is_none() || state.release.is_none());
-            if release.is_some() {
-                state.release = release;
-            }
-            None
-        } else {
-            release
-        };
-        drop(state);
+        let (outcome, target, release) = self.result.with(|state| {
+            state.cancelled = true;
+            let outcome = state.outcome.take();
+            let target = state.target.take();
+            let deferred = native_pending
+                && outcome.is_none()
+                && !self.finished.load(core::sync::atomic::Ordering::Relaxed);
+            let release = if deferred {
+                // A batch drains each original request once, even when its caller
+                // kept snapshots. A later generic cancel cannot take this credit.
+                debug_assert!(release.is_none() || state.release.is_none());
+                release.and_then(|credit| state.release.replace(credit))
+            } else {
+                release
+            };
+            (outcome, target, release)
+        });
         let release = Self::defer_fuse_release(&outcome, release);
         drop(outcome);
         drop(target);
         drop(release);
         self.readiness.notify_locked();
+        #[cfg(not(target_os = "none"))]
         if let Some(owner) = self.owner.get() {
             owner.unpark();
         }
@@ -211,21 +217,17 @@ pub struct FilePending {
     pub output: FileOutput,
     waiting: Option<Arc<Mutex<Option<trames_vfs::FileWork>>>>,
     copyout: Option<Arc<Mutex<Option<FileCopyout>>>>,
-    input: Option<Arc<Mutex<Option<super::file_input::Accepted>>>>,
+    input: Option<Arc<Slot<Option<super::file_input::Accepted>>>>,
 }
 impl FilePending {
     pub(crate) fn uring_input_submitted(&self) -> Option<u32> {
-        let slot = self.input.as_ref()?.lock().unwrap();
-        match slot.as_ref()? {
+        self.input.as_ref()?.with(|slot| match slot.as_ref()? {
             super::file_input::Accepted::UringEnter(call) => Some(call.submitted()),
             _ => None,
-        }
+        })
     }
     pub fn cancel_import(&self) {
-        let accepted = self
-            .input
-            .as_ref()
-            .and_then(|input| input.lock().unwrap().take());
+        let accepted = self.input.as_ref().and_then(|input| input.take());
         let work = self
             .waiting
             .as_ref()
@@ -270,8 +272,10 @@ impl FilePending {
     }
     pub fn interruptible(&self) -> bool {
         if self.input.as_ref().is_some_and(|input| {
-            input.lock().unwrap().as_ref().is_some_and(|input|
+            input.with(|slot| {
+                slot.as_ref().is_some_and(|input|
             matches!(input,super::file_input::Accepted::Ioctl(call) if call.interruptible()))
+            })
         }) {
             return true;
         }
@@ -310,7 +314,12 @@ impl FilePending {
         output: FileOutput,
         target: impl Into<Option<trames_vfs::FileTarget>>,
     ) -> Self {
-        result.result.lock().unwrap().target = target.into();
+        let target = target.into();
+        drop(
+            result
+                .result
+                .with(|state| core::mem::replace(&mut state.target, target)),
+        );
         Self {
             result,
             output,
@@ -1315,7 +1324,7 @@ impl DirectSyscalls {
             return IoAttempt::Complete(Err(Errno(4)));
         }
         if let Some(input) = &pending.input {
-            let Some(input) = input.lock().unwrap().take() else {
+            let Some(input) = input.take() else {
                 return IoAttempt::Complete(Err(Errno(4)));
             };
             let input = match input {
@@ -1708,7 +1717,7 @@ impl DirectSyscalls {
         target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
         let mut pending = FilePending::new(Arc::default(), FileOutput::None, input.file());
-        pending.input = Some(Arc::new(Mutex::new(Some(input))));
+        pending.input = Some(Arc::new(Slot::new(Some(input))));
         let signal = IoSignal::new(pid, target.clone());
         Self::park_copyout(pending, fault, number, args, signal, target)
     }
@@ -1753,7 +1762,7 @@ impl DirectSyscalls {
         target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
         let mut pending = FilePending::new(Arc::default(), FileOutput::None, input.file());
-        pending.input = Some(Arc::new(Mutex::new(Some(input))));
+        pending.input = Some(Arc::new(Slot::new(Some(input))));
         Self::wait_file(pending, number, args, signal, subscriptions, target)
     }
     pub(super) fn invoke_path_input(

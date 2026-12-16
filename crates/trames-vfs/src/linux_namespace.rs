@@ -45,7 +45,7 @@ pub(super) struct IpcNamespace {
     pub semaphores: crate::sysv_semaphore::Semaphores,
     pub(super) user_namespace: UserNamespace,
     inode: u64,
-    pub mqueue: trames_shared::Published<FsHandle>,
+    pub mqueue: mounts::SharedRamFs,
     pub queue_accounts: Arc<posix_mq::Accounts>,
     _charge: Option<NamespaceCharge>,
 }
