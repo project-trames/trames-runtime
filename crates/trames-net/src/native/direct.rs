@@ -20,6 +20,11 @@ pub struct DirectTcp {
 #[derive(Clone)]
 pub struct TcpPoll(Weak<Socket>);
 impl TcpPoll {
+    /// Both weak pointers keep their allocation identities reserved, even
+    /// after FIN. This ordering is internal to one runtime instance.
+    pub fn compare_socket(&self, other: &Self) -> core::cmp::Ordering {
+        self.0.as_ptr().cmp(&other.0.as_ptr())
+    }
     pub fn shares_socket(&self, other: &Self) -> bool {
         Weak::ptr_eq(&self.0, &other.0)
     }
@@ -31,7 +36,8 @@ impl Socket {
         self.kind == 1
             && self.native.state.connection() == Connection::Connected
             && !self.dns_peer.get()
-            && self.dns.borrow().is_empty()
+            // DNS aliases are only added over this socket's lifetime.
+            && self.wait_revision() == 0
             && self.native.state.pending_error().is_none()
     }
     pub(crate) fn direct_tcp(self: &Arc<Self>) -> Option<DirectTcp> {
@@ -41,7 +47,7 @@ impl Socket {
         Some(DirectTcp {
             socket: Arc::downgrade(self),
             links: self.network.0.links.clone(),
-            peer: self.peer_addr().ok()?,
+            peer: *self.tcp_peer.get()?,
         })
     }
 }
@@ -176,6 +182,7 @@ mod tests {
             kind: 1,
         }
         .finish();
+        socket.tcp_peer.set(listener.local_addr().unwrap()).unwrap();
         (network, socket, peer)
     }
     #[test]

@@ -117,6 +117,16 @@ impl<T> State<T> {
     ) -> Result<trames_shared::sync::Reservation<'_>, IoSubscription> {
         self.0.reserve_on(signal)
     }
+    pub fn try_borrow(&self) -> Option<RwLockReadGuard<'_, T>> {
+        #[cfg(not(target_os = "none"))]
+        {
+            self.0.try_read_recursive()
+        }
+        #[cfg(target_os = "none")]
+        {
+            self.0.try_read().ok()
+        }
+    }
     pub fn borrow(&self) -> RwLockReadGuard<'_, T> {
         #[cfg(not(target_os = "none"))]
         {

@@ -317,10 +317,9 @@ impl Message {
                         .unwrap()
                         .progress(socket, memory, true, &project, &mut send)
                 };
-                // Preserve the existing per-message publication boundary, not
-                // a batch-wide socket lock. No Files lookup enters this guard.
+                // Rearm after each message that changes the event source.
                 let sent = if matches!(number, 206 | 211 | 269) && !socket.is_netlink() {
-                    socket.with_tcp_publication(transfer)
+                    socket.with_socket_changes(transfer)
                 } else {
                     transfer()
                 }?;

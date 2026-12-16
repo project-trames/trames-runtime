@@ -241,8 +241,8 @@ impl RetainedSocket {
                     };
                     let result = match &self.socket {
                         Control::Network(socket) => {
-                            if crate::network::control_publishes(self.number, self.args) {
-                                socket.with_tcp_publication(|| {
+                            if crate::network::control_changes_source(self.number, self.args) {
+                                socket.with_socket_changes(|| {
                                     crate::network::control(
                                         &self.factory,
                                         socket,
@@ -431,7 +431,7 @@ impl RetainedSocket {
                     ));
                 }
                 let result = if let Some(address) = &self.accepted_address {
-                    socket.with_tcp_publication(|| {
+                    socket.with_socket_changes(|| {
                         let result = if self.number == 200 {
                             self.factory.bind_socket(socket, address)
                         } else if self.connecting {
@@ -450,14 +450,14 @@ impl RetainedSocket {
                             .map_err(|e| Errno(if e.0 == 115 { 11 } else { e.0 }))
                     })
                 } else if self.number == 203 && self.connecting {
-                    socket.with_tcp_publication(|| {
+                    socket.with_socket_changes(|| {
                         socket
                             .resume_connect()
                             .map_err(|e| Errno(e.0))
                             .and_then(|ready| if ready { Ok(0) } else { Err(Errno(11)) })
                     })
-                } else if crate::network::control_publishes(self.number, self.args) {
-                    socket.with_tcp_publication(|| {
+                } else if crate::network::control_changes_source(self.number, self.args) {
+                    socket.with_socket_changes(|| {
                         crate::network::control(
                             &self.factory,
                             socket,

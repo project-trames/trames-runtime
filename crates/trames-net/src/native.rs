@@ -113,6 +113,7 @@ impl PreparedSocket {
     fn finish(self) -> Arc<Socket> {
         Arc::new(Socket {
             native: self.native,
+            tcp_peer: Default::default(),
             network: self.network,
             family: self.family,
             kind: self.kind,
@@ -247,6 +248,10 @@ fn empty_dns() -> Arc<DnsMap> {
 }
 pub struct Socket {
     native: Arc<Endpoint>,
+    // An established stream never changes peers. Publish its actual remote
+    // address before Connected or before handing an accepted socket to Files.
+    // getpeername itself still consults the live endpoint.
+    tcp_peer: trames_shared::Published<SocketAddr>,
     network: Network,
     family: u32,
     kind: u32,
@@ -593,6 +598,7 @@ impl Socket {
             kind: 1,
         }
         .finish();
+        let _ = accepted.tcp_peer.set(peer);
         accepted.mark.set(self.mark.get());
         if let Some(policy) = &self.policy {
             accepted.attach_policy(policy.namespace.clone());
@@ -630,6 +636,12 @@ impl Socket {
         self.dns_peer.set(false);
         match self.native.connect(address) {
             Ok(()) => {
+                if self.kind == 1 {
+                    // The kernel may normalize a wildcard destination.
+                    if let Ok(peer) = self.native.peer_addr() {
+                        let _ = self.tcp_peer.set(peer);
+                    }
+                }
                 self.native.state.set_connection(Connection::Connected);
                 Ok(())
             }
@@ -642,8 +654,13 @@ impl Socket {
     }
     /// A blocked guest connect resumes without issuing connect a second time.
     pub fn connect_complete(&self) -> Result<bool> {
-        self.native
-            .complete_connect(|peer| self.policy_check(true, peer, &[], 18))
+        self.native.complete_connect(|peer| {
+            self.policy_check(true, peer, &[], 18)?;
+            if self.kind == 1 {
+                let _ = self.tcp_peer.set(peer);
+            }
+            Ok(())
+        })
     }
 
     pub fn resume_connect(&self) -> Result<bool> {

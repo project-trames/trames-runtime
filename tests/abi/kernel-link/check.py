@@ -3,6 +3,8 @@
 """Link the freestanding kernel with a one-shot transaction and inspect the final ELF."""
 import argparse
 import json
+import os
+import tempfile
 from pathlib import Path
 import platform
 import re
@@ -16,19 +18,12 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
     # lockfile, and building this as an example would add hosted dev dependencies.
     extra = ['-Zbuild-std=core,alloc', '-Zbuild-std-features=compiler-builtins-mem',
              '-Zjson-target-spec'] if rebuild_core else []
-    products = ['-p', 'trames-elf'] if full else []
+    products = ['-p', 'trames-elf', '-p', 'trames-net'] if full else []
     stream = subprocess.check_output([
         'cargo', 'build', '--locked', '--release', '--lib', '-p', 'trames-kernel', *products,
         '--no-default-features', '--target', target, *features, *extra,
         '--message-format=json-render-diagnostics',
     ], text=True)
-    if full:
-        # Cargo resolves this vendored dependency through trames-net. It is
-        # outside the workspace member list selected by --no-default-features.
-        stream += subprocess.check_output([
-            'cargo', 'build', '--locked', '--release', '--lib', '-p', 'smoltcp',
-            '--target', target, '--message-format=json-render-diagnostics',
-        ], text=True)
     args = [
         'rustc', '--edition=2021', '--target', target, '-Cpanic=abort',
         f'-Copt-level={opt_level}', '-Clto=thin', '-Crelocation-model=static', '-Dwarnings',
@@ -44,7 +39,7 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
         # Build-script executables are host tools on either target.
         if message['target']['kind'] == ['custom-build']:
             continue
-        if name in ('trames_kernel', 'trames_shared', 'trames_memory', 'trames_elf', 'smoltcp') and set(message['features']) & {
+        if name in ('trames_kernel', 'trames_shared', 'trames_memory', 'trames_elf', 'trames_net', 'smoltcp') and set(message['features']) & {
             'default', 'hosted', 'std-locks', 'std',
         }:
             raise RuntimeError(f"host feature in {name} for {target}: {message['features']}")
@@ -53,9 +48,15 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
             raise RuntimeError(f"incomplete packet stack for {target}: {message['features']}")
         if name == 'hashbrown' and message['features']:
             raise RuntimeError(f"unexpected table features for {target}: {message['features']}")
-        libs.add(name)
         paths = list(map(Path, message['filenames']))
-        if name in ('trames_kernel', 'trames_memory', 'trames_elf', 'smoltcp'):
+        # trames-net's build script uses cc on the build machine. Never add
+        # its host libraries to the target dependency search path or allowlist.
+        if full and name in ('cc', 'find_msvc_tools', 'shlex'):
+            if not paths or any(target in p.parts for p in paths):
+                raise RuntimeError(f'host build dependency in {target}: {paths}')
+            continue
+        libs.add(name)
+        if name in ('trames_kernel', 'trames_memory', 'trames_elf', 'trames_net', 'smoltcp'):
             # Cargo republishes release/libtrames_kernel.rlib on every
             # feature switch. rustc runs after Cargo releases its build lock.
             # Use the exact sibling of this build's hashed metadata so a
@@ -74,11 +75,11 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
             args.extend(['-L', f'dependency={path.parent}'])
             if rebuild_core and name in ('core', 'alloc', 'compiler_builtins'):
                 args.extend(['--extern', f'noprelude:{name}={path}'])
-            if name in ('trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_shared', 'trames_memory', 'trames_elf', 'smoltcp'):
+            if name in ('trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_shared', 'trames_memory', 'trames_elf', 'trames_net', 'smoltcp'):
                 args.extend(['--extern', f'{name}={path}'])
     expected = {'hashbrown', 'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net', 'trames_memory', 'trames_shared'}
     if full:
-        expected.update(('trames_elf', 'smoltcp', 'bitflags', 'byteorder',
+        expected.update(('trames_elf', 'trames_net', 'smoltcp', 'bitflags', 'byteorder',
                          'cfg_if', 'heapless', 'hash32', 'stable_deref_trait', 'managed'))
     if 'guest-entropy' in features:
         # RustCrypto SHA-256, no std or CPU feature dispatch in EL1.
@@ -95,7 +96,13 @@ def build(target, features):
     args, directory = kernel_inputs(target, features, full=True)
     image = directory / 'trames-kernel-link'
     source = Path(__file__).parent / 'src' / 'main.rs'
-    subprocess.run([*args, '-Clink-arg=-Ttests/abi/kernel-link/locals.ld', source, '-o', image], check=True)
+    # This one-shot test has no runtime provider or host syscall. Inject an
+    # independent page per build, only into the standalone transaction.
+    with tempfile.TemporaryDirectory() as tmp:
+        entropy = Path(tmp).resolve() / 'entropy'
+        entropy.write_bytes(os.urandom(4096))
+        subprocess.run([*args, '-Clink-arg=-Ttests/abi/kernel-link/locals.ld', source, '-o', image],
+                       env={**os.environ, 'TRAMES_LINK_ENTROPY': str(entropy)}, check=True)
     return image
 
 

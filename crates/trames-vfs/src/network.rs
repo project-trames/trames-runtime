@@ -38,12 +38,10 @@ impl SharedFd {
 }
 impl SocketOperation {
     pub fn user_namespace(&self) -> &UserNamespace {
-        &self
-            .0
-            .socket_control
+        self.0
+            .socket_namespace
             .as_ref()
-            .expect("original socket control")
-            .1
+            .expect("original socket namespace")
     }
 
     pub fn shares_resources(&self, fds: &DirectFds) -> bool {
@@ -64,23 +62,15 @@ impl SocketOperation {
     pub fn flags(&self) -> u32 {
         self.0.flags.get()
     }
-    /// The existing admission/publication mutex covers the control transition
-    /// and its resulting TCP view. Callers must not enter Files membership in
-    /// this callback; accept prepares its new OFD separately before publication.
-    pub fn with_tcp_publication<T>(&self, operation: impl FnOnce() -> T) -> T {
-        let mut publication = self.0.tcp_publication.lock().unwrap();
+    /// Only an event source change requires rearming. The actual socket
+    /// already synchronizes transport operations and owns the live timeouts.
+    pub fn with_socket_changes<T>(&self, operation: impl FnOnce() -> T) -> T {
         let previous = self.wait_revision();
         let result = operation();
-        *publication = Vfs::direct_tcp_shared(&self.0);
-        let changed = self.wait_revision() != previous;
-        drop(publication);
-        if changed {
+        if self.wait_revision() != previous {
             self.publish_changes();
         }
         result
-    }
-    pub fn refresh_tcp(&self) {
-        self.with_tcp_publication(|| ());
     }
 }
 #[derive(Clone, Copy)]
@@ -470,7 +460,7 @@ impl Vfs {
                     sysctl_control: None,
                     mount_file: None,
                     runtime_file: None,
-                    socket: Some(socket.clone()),
+                    socket: Some(socket),
                     _disk_file: None,
                     #[cfg(all(feature = "hostfs", unix))]
                     host_file: None,
@@ -483,8 +473,7 @@ impl Vfs {
                     link_credentials: None,
                     file_authority: Default::default(),
                     epoll_parents: Default::default(),
-                    tcp_publication: Default::default(),
-                    socket_control: Some(network_io::SocketControl::new(&socket, namespace)),
+                    socket_namespace: Some(namespace),
                     control: None,
                     read_node: None,
                     id,
@@ -625,7 +614,6 @@ mod tests {
             replacement.accept(),
             Err(trames_net::NetError(11))
         ));
-        original.refresh_tcp();
         v.close(accepted).unwrap();
         v.close(reused).unwrap();
         drop(replacement);

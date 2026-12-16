@@ -462,12 +462,6 @@ impl DescriptorFactory {
         let (socket, address) = socket.accept().map_err(|e| Errno(e.0))?;
         let descriptor =
             Vfs::socket_descriptor(self.open_id(), self.owner, socket, flags, namespace);
-        {
-            // Prepare the accepted original OFD before its number is visible.
-            // A concurrent close/reuse must not redirect this publication.
-            let open = descriptor.open.borrow();
-            *open.tcp_publication.lock().unwrap() = Vfs::direct_tcp_shared(&open.shared);
-        }
         Ok((
             PreparedDescriptor {
                 reservation: reserved,
@@ -598,8 +592,7 @@ impl DescriptorFactory {
                         link_credentials: None,
                         file_authority: Default::default(),
                         epoll_parents: Default::default(),
-                        tcp_publication: Default::default(),
-                        socket_control: None,
+                        socket_namespace: None,
                         control: None,
                         read_node: None,
                         id: self.open_id(),

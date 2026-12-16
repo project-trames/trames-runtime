@@ -599,7 +599,7 @@ pub struct Socket {
     operation: trames_shared::access::Operations,
     backend: SocketBackend,
     namespace: Arc<netlink::Namespace>,
-    timeouts: [Cell<Option<Duration>>; 2],
+    timeouts: trames_shared::state::Slot<[Option<Duration>; 2]>,
     // Drop after the backend and namespace; the lease itself contains no Arc.
     _reservation: socket_quota::Reservation,
     changed: Arc<trames_shared::Readiness>,
@@ -882,7 +882,7 @@ impl Socket {
             operation: Default::default(),
             backend,
             namespace,
-            timeouts: [Cell::new(None), Cell::new(None)],
+            timeouts: Default::default(),
             _reservation: reservation,
             changed: Arc::default(),
         })
@@ -940,7 +940,7 @@ impl Socket {
             SocketBackend::Hybrid(s) => s.direct_control(),
             _ => None,
         }?;
-        control.timeouts = [false, true].map(|receive| self.io_timeout(receive));
+        control.timeouts = self.io_timeouts();
         Some(control)
     }
     /// Native control stays on the same endpoint while the operation runs.
@@ -951,8 +951,10 @@ impl Socket {
         let _lease = control.retain().ok()?;
         Some(operation(&control))
     }
+    /// Weak byte capability from original stream metadata. Files may hold
+    /// membership during admission, so never query the host or wait on a
+    /// control turn here. An unselected hybrid path stays on full socket I/O.
     pub fn direct_tcp(&self) -> Option<DirectTcp> {
-        let _operation = self.operation.read_recursive();
         match &self.backend {
             SocketBackend::Native(s) => s.direct_tcp(),
             SocketBackend::Hybrid(s) => s.direct_tcp(),
@@ -963,10 +965,14 @@ impl Socket {
     /// sockets remain nonblocking. The shared socket owns them across dup/fork.
     pub fn set_io_timeout(&self, receive: bool, timeout: Option<Duration>) {
         let _operation = self.operation.write();
-        self.timeouts[usize::from(receive)].set(timeout);
+        self.timeouts
+            .with(|values| values[usize::from(receive)] = timeout);
     }
     pub fn io_timeout(&self, receive: bool) -> Option<Duration> {
-        self.timeouts[usize::from(receive)].get()
+        self.io_timeouts()[usize::from(receive)]
+    }
+    pub fn io_timeouts(&self) -> [Option<Duration>; 2] {
+        self.timeouts.get()
     }
     pub fn poll_epoch(&self) -> Option<[u64; 2]> {
         let _operation = self.operation.read_recursive();
@@ -1042,7 +1048,7 @@ impl Socket {
             _ => 0,
         }
     }
-    /// The VFS publishes control changes after releasing its admission lock.
+    /// Rearm event observers after the transport operation has returned.
     pub fn publish_changes(&self) {
         self.changed.notify_atomic();
     }

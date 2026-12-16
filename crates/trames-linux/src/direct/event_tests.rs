@@ -146,7 +146,7 @@ fn generic_native_udp_poll_and_nested_epoll_share_original_observers_and_close_l
         let fd = v.socket(2, 2, 0).unwrap();
         let socket = v.socket_operation(fd).unwrap();
         socket
-            .with_tcp_publication(|| socket.bind("127.0.0.1:0".parse().unwrap()))
+            .with_socket_changes(|| socket.bind("127.0.0.1:0".parse().unwrap()))
             .unwrap();
         let address = socket.local_addr().unwrap();
         let child = v.epoll_create(0).unwrap();
@@ -353,7 +353,7 @@ fn current_position_v2_native_tcp_and_udp_retain_transport_timeout_and_post_writ
         } else {
             udp.local_addr().unwrap()
         };
-        let result = socket.with_tcp_publication(|| socket.connect(address));
+        let result = socket.with_socket_changes(|| socket.connect(address));
         assert!(matches!(result, Ok(()) | Err(trames_net::NetError(115))));
         let mut peer = if tcp {
             Some(listener.accept().unwrap().0)
@@ -362,10 +362,8 @@ fn current_position_v2_native_tcp_and_udp_retain_transport_timeout_and_post_writ
         };
         if tcp {
             assert_eq!(socket.connect_complete(), Ok(true));
-            socket.refresh_tcp();
         }
         socket.set_io_timeout(true, Some(Duration::from_secs(30)));
-        socket.refresh_tcp();
         let direct = DirectSyscalls::new(v.direct_descriptors())
             .with_paths(v.path_queries())
             .with_resources(v.descriptor_factory())
@@ -415,7 +413,7 @@ fn current_position_v2_native_tcp_and_udp_retain_transport_timeout_and_post_writ
         // exactly one real transport write, independently of the reused FD.
         let second = v.socket(2, if tcp { 1 } else { 2 }, 0).unwrap();
         let outgoing = v.socket_operation(second).unwrap();
-        let result = outgoing.with_tcp_publication(|| outgoing.connect(address));
+        let result = outgoing.with_socket_changes(|| outgoing.connect(address));
         assert!(matches!(result, Ok(()) | Err(trames_net::NetError(115))));
         let mut second_peer = if tcp {
             Some(listener.accept().unwrap().0)
@@ -424,7 +422,6 @@ fn current_position_v2_native_tcp_and_udp_retain_transport_timeout_and_post_writ
         };
         if tcp {
             assert_eq!(outgoing.connect_complete(), Ok(true));
-            outgoing.refresh_tcp();
         }
         let direct = DirectSyscalls::new(v.direct_descriptors())
             .with_paths(v.path_queries())
@@ -460,7 +457,7 @@ fn v2_socket_sync_checkpoint_keeps_terminal_byte_effect_and_original_ofd() {
     let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     socket
-        .with_tcp_publication(|| socket.connect(peer.local_addr().unwrap()))
+        .with_socket_changes(|| socket.connect(peer.local_addr().unwrap()))
         .unwrap();
     let direct = DirectSyscalls::new(v.direct_descriptors()).with_resources(v.descriptor_factory());
     let mut memory = vector_memory(4);
@@ -505,10 +502,10 @@ fn nested_virtual_udp_wait_uses_original_stack_deadline_without_owner_or_service
         let socket = a.socket_operation(fd).unwrap();
         let sender = b.socket_operation(peer).unwrap();
         socket
-            .with_tcp_publication(|| socket.bind("10.0.0.2:18002".parse().unwrap()))
+            .with_socket_changes(|| socket.bind("10.0.0.2:18002".parse().unwrap()))
             .unwrap();
         sender
-            .with_tcp_publication(|| sender.bind("10.0.0.3:18003".parse().unwrap()))
+            .with_socket_changes(|| sender.bind("10.0.0.3:18003".parse().unwrap()))
             .unwrap();
         let child = a.epoll_create(0).unwrap();
         let root = a.epoll_create(0).unwrap();
@@ -559,7 +556,7 @@ fn stable_socket_data_and_would_block_do_not_self_wake_topology_waiters() {
     let signal = IoSignal::new(1, Arc::downgrade(&target));
     let _subscription = socket.subscribe_changes(&signal);
     socket
-        .with_tcp_publication(|| socket.bind("127.0.0.1:0".parse().unwrap()))
+        .with_socket_changes(|| socket.bind("127.0.0.1:0".parse().unwrap()))
         .unwrap();
     assert!(
         signal.ready(),
@@ -570,14 +567,14 @@ fn stable_socket_data_and_would_block_do_not_self_wake_topology_waiters() {
     for _ in 0..32 {
         assert_eq!(
             socket
-                .with_tcp_publication(|| socket.recv(1, 0))
+                .with_socket_changes(|| socket.recv(1, 0))
                 .err()
                 .unwrap()
                 .0,
             11
         );
         assert_eq!(
-            socket.with_tcp_publication(|| socket.send(
+            socket.with_socket_changes(|| socket.send(
                 b"data",
                 0,
                 Some(peer.local_addr().unwrap())

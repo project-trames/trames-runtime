@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Shared socket OFDs, live TCP publication and original shared namespace policy.
+//! Shared socket OFDs, live TCP capabilities and original shared namespace policy.
 use super::*;
 #[derive(Clone)]
 pub struct DirectTcpFd {
@@ -14,52 +14,18 @@ impl DirectTcpFd {
         self.status.get() & O_NONBLOCK != 0
     }
 }
-/// Weak full-socket control admission. The socket owns the sole control gate;
-/// no separate VFS publication lock or Files lock covers a native operation.
-#[derive(Clone)]
-pub(super) struct SocketControl(alloc::sync::Weak<NetSocket>, pub(super) UserNamespace);
-impl SocketControl {
-    pub(super) fn new(socket: &Arc<NetSocket>, owner: UserNamespace) -> Self {
-        Self(Arc::downgrade(socket), owner)
-    }
-    fn with_native<T>(&self, operation: impl FnOnce(&trames_net::DirectControl) -> T) -> Option<T> {
-        self.0.upgrade()?.with_direct_control(operation)
-    }
-}
+/// A stopped cohort needs only transport identity. Live lookup always
+/// consults the original membership, even for descriptors created later.
 #[derive(Clone, Default)]
-pub struct DirectNetwork(Arc<[Option<DirectTcpFd>]>, Option<SharedFiles>);
+pub struct DirectNetwork(Arc<[trames_net::TcpPoll]>, Option<SharedFiles>);
 impl DirectNetwork {
     pub fn with_control<T>(
         &self,
         fd: u32,
         operation: impl FnOnce(&trames_net::DirectControl) -> T,
     ) -> Option<T> {
-        self.with_control_refresh(fd, false, operation)
-    }
-    pub fn with_control_refresh<T>(
-        &self,
-        fd: u32,
-        refresh: bool,
-        operation: impl FnOnce(&trames_net::DirectControl) -> T,
-    ) -> Option<T> {
-        let open = self.1.as_ref()?.socket_control(fd)?;
-        let mut publication = refresh.then(|| open.tcp_publication.lock().unwrap());
-        let result = open.socket_control.as_ref()?.with_native(|control| {
-            let result = operation(control);
-            if let Some(publication) = publication.as_mut() {
-                **publication = control.direct_tcp().map(|tcp| DirectTcpFd {
-                    tcp,
-                    lease: None,
-                    flags: open.flags.get(),
-                    status: open.flags.clone(),
-                    timeouts: [false, true].map(|receive| control.io_timeout(receive)),
-                });
-            }
-            result
-        });
-        drop(publication);
-        // Direct native control does not replace the original event sources.
-        result
+        let open = self.1.as_ref()?.control_open(fd)?;
+        open.socket.as_ref()?.with_direct_control(operation)
     }
 
     pub fn is_socket(&self, fd: u32) -> bool {
@@ -69,13 +35,16 @@ impl DirectNetwork {
         self.1.as_ref()?.tcp_lookup(fd)
     }
     pub fn shares_resources(&self, other: &Self) -> bool {
-        self.0.iter().flatten().any(|a| {
-            other
-                .0
-                .iter()
-                .flatten()
-                .any(|b| a.tcp.shares_socket(&b.tcp))
-        })
+        use core::cmp::Ordering;
+        let (mut left, mut right) = (&*self.0, &*other.0);
+        while let ([a, rest_a @ ..], [b, rest_b @ ..]) = (left, right) {
+            match a.compare_socket(b) {
+                Ordering::Less => left = rest_a,
+                Ordering::Greater => right = rest_b,
+                Ordering::Equal => return true,
+            }
+        }
+        false
     }
 }
 /// Reuse TCP capabilities while preparing one stopped execution cohort.
@@ -115,57 +84,31 @@ impl Vfs {
             lease: None,
             flags: open.flags.get(),
             status: open.flags.clone(),
-            timeouts: [false, true].map(|receive| socket.io_timeout(receive)),
+            timeouts: socket.io_timeouts(),
         })
     }
-    /// Publish this original socket's current connected transport authority.
-    /// Firewall policy is live in its shared rules object, not this capture.
-    pub fn refresh_tcp(&self, fd: u32) {
-        if let Some(descriptor) = self.fds.get(&fd) {
-            let open = descriptor.open.borrow();
-            let mut publication = open.shared.tcp_publication.lock().unwrap();
-            *publication = Self::direct_tcp_open(&open);
-        }
-    }
-    /// The original OFD, rather than a possibly reused number, owns publication.
-    /// Retain its owner projection only for this synchronous control operation.
-    /// This also preserves aliases when the addressed FD is closed.
+    /// Track changes on the original socket across close or numeric reuse.
+    /// A callback may itself need Files. Retain no table guard across it.
     pub fn with_socket_control<T>(&mut self, fd: u32, operation: impl FnOnce(&mut Self) -> T) -> T {
-        let descriptor = self.fds.get(&fd);
-        let previous = descriptor
-            .as_ref()
-            .and_then(|descriptor| descriptor.open.borrow().socket.clone())
-            .map(|socket| socket.wait_revision());
-        let result = operation(self);
-        if let Some(descriptor) = descriptor {
-            let open = descriptor.open.borrow();
-            let mut publication = open.shared.tcp_publication.lock().unwrap();
-            *publication = Self::direct_tcp_open(&open);
-            let socket = open.socket.clone();
-            drop(publication);
-            drop(open);
-            if let Some(socket) = socket {
-                if previous != Some(socket.wait_revision()) {
-                    socket.publish_changes();
-                }
-            }
+        match self.socket_operation(fd) {
+            Ok(socket) => socket.with_socket_changes(|| operation(self)),
+            Err(_) => operation(self),
         }
-        result
     }
     pub fn direct_network(&self) -> DirectNetwork {
-        let mut entries = Vec::new();
-        for (&fd, descriptor) in self.fds.entries().iter() {
-            let open = descriptor.open.borrow();
-            let tcp = {
-                let mut publication = open.shared.tcp_publication.lock().unwrap();
-                let tcp = Self::direct_tcp_open(&open);
-                *publication = tcp.clone();
-                tcp
-            };
-            let Some(tcp) = tcp else { continue };
-            entries.resize_with(fd as usize + 1, || None);
-            entries[fd as usize] = Some(tcp);
-        }
+        // Never allocate an fd-indexed array up to the highest descriptor.
+        let mut entries: Vec<_> = self
+            .fds
+            .entries()
+            .values()
+            .filter_map(|descriptor| {
+                let open = descriptor.open.borrow();
+                Some(open.socket.as_ref()?.direct_tcp()?.poll_only())
+            })
+            .collect();
+        // Membership has been released. Count one transport per alias set.
+        entries.sort_unstable_by(trames_net::TcpPoll::compare_socket);
+        entries.dedup_by(|a, b| a.shares_socket(b));
         DirectNetwork(entries.into(), Some(self.fds.worker_membership()))
     }
 }
@@ -244,7 +187,7 @@ mod tests {
         wait.retain(reader.subscribe(wait.signal()));
         assert!(!wait.signal().ready());
         let revision = socket.wait_revision();
-        socket.with_tcp_publication(|| {
+        socket.with_socket_changes(|| {
             socket
                 .send(b"xx", 0, Some("169.254.0.53:53".parse().unwrap()))
                 .unwrap();
@@ -260,7 +203,7 @@ mod tests {
     use std::net::TcpListener;
     use trames_shared::io::Read;
     #[test]
-    fn control_and_timeout_publication_share_the_existing_admission_transaction() {
+    fn socket_control_excludes_timeout_mutation_but_never_blocks_files_or_accepted_io() {
         let mut v = Vfs::default();
         v.configure_network(NetworkMode::Loopback).unwrap();
         let fd = v.socket(2, 1, 0).unwrap();
@@ -272,44 +215,45 @@ mod tests {
         ));
         let _peer = listener.accept().unwrap().0;
         assert_eq!(original.connect_complete(), Ok(true));
-        v.refresh_tcp(fd);
-        let open = v.descriptor(fd).unwrap().open.borrow().shared.clone();
-        let publication = open.tcp_publication.lock().unwrap();
+        let network = v.direct_network();
+        let accepted = network.get(fd).unwrap();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (changed_tx, changed_rx) = std::sync::mpsc::channel();
         let control = original.clone();
-        let worker = std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            control.with_tcp_publication(|| {
-                control.set_io_timeout(true, Some(Duration::from_millis(7)));
-                changed_tx.send(()).unwrap();
-            });
-        });
-        started_rx.recv().unwrap();
-        assert_eq!(
-            changed_rx.recv_timeout(Duration::from_millis(20)),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-        );
-        assert_eq!(
-            original.io_timeout(true),
-            None,
-            "mutation must wait too, not just its cache write"
-        );
-        // Holding this object's publication never holds the Files table.
-        let other = v.eventfd(0, 0).unwrap();
-        drop(publication);
+        let mut wait = trames_shared::HostWait::new().unwrap();
+        wait.begin();
+        let worker = original
+            .with_control(wait.signal(), |_| {
+                let worker = std::thread::spawn(move || {
+                    started_tx.send(()).unwrap();
+                    control.set_io_timeout(true, Some(Duration::from_millis(7)));
+                    changed_tx.send(()).unwrap();
+                });
+                started_rx.recv().unwrap();
+                assert_eq!(
+                    changed_rx.recv_timeout(Duration::from_millis(20)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                );
+                assert_eq!(original.io_timeout(true), None);
+                let other = v.eventfd(0, 0).unwrap();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let reader = network.clone();
+                let lookup =
+                    std::thread::spawn(move || tx.send(reader.get(fd).unwrap().timeouts).unwrap());
+                assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), [None; 2]);
+                lookup.join().unwrap();
+                v.close(other).unwrap();
+                worker
+            })
+            .ok()
+            .unwrap();
         changed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         worker.join().unwrap();
         assert_eq!(
-            open.tcp_publication
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .timeouts[1],
+            network.get(fd).unwrap().timeouts[1],
             Some(Duration::from_millis(7))
         );
-        v.close(other).unwrap();
+        assert_eq!(accepted.timeouts, [None; 2]);
         v.close(fd).unwrap();
     }
     #[test]
@@ -395,7 +339,7 @@ mod tests {
         let worker = network.clone();
         std::thread::spawn(move || {
             assert_eq!(
-                worker.with_control_refresh(alias, true, |control| control.get_option(1, 4)),
+                worker.with_control(alias, |control| control.get_option(1, 4)),
                 Some(Ok(0))
             );
             let tcp = worker
@@ -561,7 +505,25 @@ mod tests {
         ));
         let (mut peer, _) = listener.accept().unwrap();
         assert_eq!(socket.connect_complete(), Ok(true));
-        v.refresh_tcp(fd);
+        // No refresh or new epoch after connection, dup or timeout changes.
+        v.set_descriptor_limit(1 << 19);
+        let high = v.dup(fd, 1 << 18, false).unwrap();
+        assert_eq!(high, 1 << 18);
+        let late = v.direct_network();
+        assert_eq!(late.0.len(), 1);
+        assert!(late.shares_resources(&late));
+        let send_timeout = Some(Duration::from_millis(72));
+        socket.set_io_timeout(false, send_timeout);
+        assert_eq!(capture.get(high).unwrap().timeouts, [send_timeout, None]);
+        assert_eq!(
+            v.retain_uring_fd(high)
+                .unwrap()
+                .direct_tcp()
+                .unwrap()
+                .timeouts,
+            [send_timeout, None]
+        );
+        v.close(high).unwrap();
         let accepted = capture.get(fd).unwrap();
         assert_eq!(
             std::thread::spawn(move || {
@@ -676,6 +638,39 @@ mod tests {
         assert!(capability.get(fd).is_none());
         assert!(v.direct_network().get(fd).is_none());
         assert!(NetworkEpoch::default().capture(&v).get(fd).is_none());
+    }
+    #[test]
+    fn network_captures_compare_transport_sets_across_fork_close_and_number_reuse() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let connect = |v: &mut Vfs| {
+            let fd = v.socket(2, 1, 0).unwrap();
+            let socket = v.socket_fd(fd).unwrap();
+            assert!(matches!(
+                socket.connect(listener.local_addr().unwrap()),
+                Ok(()) | Err(trames_net::NetError(115))
+            ));
+            let (peer, _) = listener.accept().unwrap();
+            assert_eq!(socket.connect_complete(), Ok(true));
+            (fd, peer)
+        };
+        let mut v = Vfs::default();
+        v.configure_network(NetworkMode::Loopback).unwrap();
+        let (common, _first) = connect(&mut v);
+        let mut child = v.clone();
+        let (parent_only, _second) = connect(&mut v);
+        let (child_only, _third) = connect(&mut child);
+        assert_eq!(parent_only, child_only);
+        let parent = v.direct_network();
+        let shared = child.direct_network();
+        assert!(parent.shares_resources(&shared));
+        assert!(shared.shares_resources(&parent));
+        child.close(common).unwrap();
+        let (reused, _fourth) = connect(&mut child);
+        assert_eq!(reused, common);
+        let separate = child.direct_network();
+        assert!(!parent.shares_resources(&separate));
+        assert!(!separate.shares_resources(&parent));
+        assert!(shared.shares_resources(&separate));
     }
     #[test]
     fn accepted_tcp_lease_survives_alias_close_and_fd_reuse_until_worker_release() {

@@ -72,14 +72,7 @@ impl RetainedFd {
     }
     pub fn direct_tcp(&self) -> Option<DirectTcpFd> {
         let open = self.0.open.borrow();
-        Some(DirectTcpFd {
-            lease: None,
-            tcp: open.socket.as_ref()?.direct_tcp()?,
-            flags: open.flags.get(),
-            status: open.flags.clone(),
-            timeouts: [false, true]
-                .map(|receive| open.socket.as_ref().unwrap().io_timeout(receive)),
-        })
+        Vfs::direct_tcp_shared(&open.shared)
     }
     pub fn kind(&self) -> FdKind {
         self.0.open.borrow().kind.clone()

@@ -51,7 +51,6 @@ impl OptionHistory {
 pub struct DirectControl {
     socket: Weak<Socket>,
     family: u32,
-    links: Arc<Links>,
     pub(crate) timeouts: [Option<Duration>; 2],
     pub(crate) options: Option<SavedOptions>,
 }
@@ -61,7 +60,6 @@ impl Socket {
             DirectControl {
                 socket: Arc::downgrade(self),
                 family: self.family,
-                links: self.network.0.links.clone(),
                 timeouts: [None; 2],
                 options: None,
             }
@@ -121,17 +119,7 @@ impl DirectControl {
     /// Publish original connected native byte authority with live policy.
     /// A pending/failed connection never becomes a worker TCP capability.
     pub fn direct_tcp(&self) -> Option<DirectTcp> {
-        let socket = self.socket.upgrade()?;
-        if socket.native.state.connection() != Connection::Connected
-            || socket.native.state.pending_error().is_some()
-        {
-            return None;
-        }
-        Some(DirectTcp {
-            socket: self.socket.clone(),
-            links: self.links.clone(),
-            peer: self.address(true).ok()?,
-        })
+        self.socket.upgrade()?.direct_tcp()
     }
     pub fn shutdown(&self, how: u32) -> Result<()> {
         if how > 2 {

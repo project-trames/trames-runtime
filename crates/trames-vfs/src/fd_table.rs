@@ -498,11 +498,10 @@ impl SharedFiles {
             && !open.socket.as_ref().is_some_and(|s| s.is_netlink())
         {
             let tcp = open
-                .tcp_publication
-                .lock()
-                .unwrap()
+                .socket
                 .as_ref()
-                .map(|publication| publication.tcp.poll_only());
+                .and_then(|socket| socket.direct_tcp())
+                .map(|tcp| tcp.poll_only());
             return Some(Ok(if let Some(tcp) = tcp {
                 PollOpen::Tcp(open, tcp)
             } else {
@@ -520,11 +519,6 @@ impl SharedFiles {
         }
     }
 
-    pub(super) fn socket_control(&self, fd: u32) -> Option<Arc<SharedOpenDescription>> {
-        let open = self.control_open(fd)?;
-        open.socket_control.as_ref()?;
-        Some(open)
-    }
     pub(super) fn is_socket(&self, fd: u32) -> bool {
         self.control_open(fd)
             .is_some_and(|open| open.kind == FdKind::Socket && open.local.is_none())
@@ -535,7 +529,7 @@ impl SharedFiles {
             SlotOpen::Shared(open) => open.clone(),
             SlotOpen::Owner(_, _, open) => open.as_ref()?.upgrade()?,
         };
-        let mut tcp = open.tcp_publication.lock().unwrap().clone()?;
+        let mut tcp = Vfs::direct_tcp_shared(&open)?;
         // Accepted I/O retains its transport while membership is locked. The
         // stored capability remains weak, so snapshots do not delay FIN.
         tcp.lease = Some(tcp.tcp.retain().ok()?);
@@ -757,7 +751,7 @@ impl SharedFd {
     }
     /// Accepted native I/O owns a real transport lease; poll snapshots stay weak.
     pub fn direct_tcp(&self) -> Option<DirectTcpFd> {
-        let mut tcp = self.open.tcp_publication.lock().unwrap().clone()?;
+        let mut tcp = Vfs::direct_tcp_shared(&self.open)?;
         tcp.lease = Some(tcp.tcp.retain().ok()?);
         Some(tcp)
     }
@@ -776,11 +770,10 @@ impl SharedFd {
         if self.open.kind == FdKind::Socket && self.open.local.is_none() {
             let tcp = self
                 .open
-                .tcp_publication
-                .lock()
-                .unwrap()
+                .socket
                 .as_ref()
-                .map(|publication| publication.tcp.poll_only());
+                .and_then(|socket| socket.direct_tcp())
+                .map(|tcp| tcp.poll_only());
             let mut fd = if let Some(tcp) = tcp {
                 DirectFd::tcp_poll(&self.open, tcp)
             } else {

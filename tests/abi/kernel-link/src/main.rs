@@ -41,6 +41,7 @@ mod memory;
 mod mount_groups;
 #[path = "../../../../crates/trames-vfs/src/mounts/publication.rs"]
 mod mount_publication;
+mod network;
 #[path = "../../../../crates/trames-vfs/src/storage/objects.rs"]
 mod objects;
 mod packet;
@@ -178,8 +179,14 @@ pub extern "C" fn kernel_probe() -> u32 {
     match transaction().and_then(|()| stream::probe()) {
         Ok(()) if arena::UNDER_GATE.load(Relaxed) => 181,
         Ok(()) => {
+            arena::begin_network();
+            network::probe();
             locals::probe();
-            0
+            if arena::UNDER_GATE.load(Relaxed) {
+                182
+            } else {
+                0
+            }
         }
         Err(errno) => errno,
     }
@@ -1074,6 +1081,20 @@ fn signals() -> Result<(), u32> {
     {
         return Err(28);
     }
+    Ok(())
+}
+
+// Test-only boot input. Do not reuse bytes or fabricate a successful refill.
+#[unsafe(no_mangle)]
+pub fn trames_guest_entropy(bytes: &mut [u8]) -> Result<(), trames_shared::entropy::Unavailable> {
+    static BOOT: &[u8; 4096] = include_bytes!(env!("TRAMES_LINK_ENTROPY"));
+    static USED: AtomicUsize = AtomicUsize::new(0);
+    let start = USED
+        .try_update(Relaxed, Relaxed, |n| {
+            n.checked_add(bytes.len()).filter(|end| *end <= BOOT.len())
+        })
+        .map_err(|_| trames_shared::entropy::Unavailable)?;
+    bytes.copy_from_slice(&BOOT[start..start + bytes.len()]);
     Ok(())
 }
 

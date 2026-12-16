@@ -21,7 +21,7 @@ mod xtables;
 pub(super) fn control_number(number: u32) -> bool {
     matches!(number, 200..=205 | 208..=210 | 242)
 }
-pub(super) fn control_publishes(number: u32, a: [u64; 6]) -> bool {
+pub(super) fn control_changes_source(number: u32, a: [u64; 6]) -> bool {
     matches!(number, 200 | 201 | 203 | 210)
         || number == 208 && !xtables::handles(number, a)
         || number == 209 && (a[1] as u32, a[2] as u32) == (1, 4)
@@ -872,12 +872,11 @@ impl Linux {
             return Self::local_network_vfs(vfs, &socket, number, a, memory);
         }
         let socket = vfs.socket_operation(a[0] as u32)?;
-        // Non-netlink sends can finish an in-progress TCP connection. Their
-        // implementation never resolves namespace descriptors through Files.
-        if control_publishes(number as u32, a)
+        // Non-netlink sends may install DNS or change the selected transport.
+        if control_changes_source(number as u32, a)
             || matches!(number, 206 | 211) && socket.address_size() != 12
         {
-            socket.with_tcp_publication(|| Self::network_socket(vfs, &socket, number, a, memory))
+            socket.with_socket_changes(|| Self::network_socket(vfs, &socket, number, a, memory))
         } else {
             Self::network_socket(vfs, &socket, number, a, memory)
         }

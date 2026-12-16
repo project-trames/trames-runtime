@@ -1014,14 +1014,11 @@ impl DirectSyscalls {
             if !matches!(number, 204 | 205 | 208..=210) {
                 return None;
             }
-            let refresh = number == 209 && (a[1] as u32, a[2] as u32) == (1, 4);
-            let result = self
-                .network
-                .with_control_refresh(a[0] as u32, refresh, |control| {
-                    control
-                        .supports_operation(number, a[1] as u32, a[2] as u32)
-                        .then(|| crate::network::direct_control(control, number, a, memory))
-                })??;
+            let result = self.network.with_control(a[0] as u32, |control| {
+                control
+                    .supports_operation(number, a[1] as u32, a[2] as u32)
+                    .then(|| crate::network::direct_control(control, number, a, memory))
+            })??;
             self.completed.set(self.completed.get() + 1);
             self.socket_completed.set(self.socket_completed.get() + 1);
             return Some(result);
@@ -1047,8 +1044,8 @@ impl DirectSyscalls {
         {
             return None;
         }
-        let result = if crate::network::control_publishes(number, a) {
-            socket.with_tcp_publication(|| {
+        let result = if crate::network::control_changes_source(number, a) {
+            socket.with_socket_changes(|| {
                 crate::network::control(factory, &socket, number, a, memory)
                     .expect("socket control ABI")
             })

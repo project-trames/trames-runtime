@@ -6,10 +6,17 @@ use core::{
     ptr::null_mut,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
 };
-// Each transaction gets a fresh bump allocation span. The main transaction
-// includes one real VFS import buffer, which runs last.
+// Keep existing transactions within their original span. After those tests,
+// provide a separate lower range for the real network stack including TCP
+// send/receive buffers. The allocator never reuses still-live local storage.
 pub const IMPORT_BYTES: usize = 64 * 1024;
-const CAPACITY: usize = 128 * 1024 + IMPORT_BYTES;
+const NETWORK: usize = 16 * 1024 * 1024;
+const CAPACITY: usize = NETWORK + 128 * 1024 + IMPORT_BYTES;
+static FLOOR: AtomicUsize = AtomicUsize::new(NETWORK);
+
+pub fn begin_network() {
+    FLOOR.store(0, Relaxed);
+}
 #[repr(C, align(4096))]
 struct Arena(UnsafeCell<[u8; CAPACITY]>);
 pub static UNDER_GATE: AtomicBool = AtomicBool::new(false);
@@ -32,7 +39,7 @@ unsafe impl GlobalAlloc for Arena {
         let mut offset = 0;
         let result = REMAINING.try_update(Relaxed, Relaxed, |remaining| {
             offset = remaining.checked_sub(layout.size())? & !(layout.align() - 1);
-            Some(offset)
+            (offset >= FLOOR.load(Relaxed)).then_some(offset)
         });
         if result.is_err() {
             return null_mut();
@@ -51,7 +58,7 @@ unsafe impl GlobalAlloc for Arena {
 }
 
 pub fn remaining() -> usize {
-    REMAINING.load(Relaxed)
+    REMAINING.load(Relaxed) - FLOOR.load(Relaxed)
 }
 
 /// Standalone transactions must return every allocation before another probe
