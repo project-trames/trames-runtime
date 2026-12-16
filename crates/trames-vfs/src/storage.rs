@@ -13,6 +13,8 @@ mod io_write;
 mod journal;
 #[cfg(test)]
 mod journal_tests;
+#[cfg(not(target_os = "none"))]
+mod native_io;
 pub(super) mod projection_caps;
 #[cfg(test)]
 mod resource_tests;
@@ -114,8 +116,18 @@ pub(super) struct DiskObject {
 // This lease retains both the object and the store lock until the last job ends.
 #[derive(Default)]
 pub(super) struct FileHandles {
-    entries: [alloc::sync::Weak<File>; 2],
+    entries: [Option<alloc::sync::Weak<dyn disk_io::ObjectIo>>; 2],
     newborn: bool,
+}
+impl FileHandles {
+    fn cached(&self, write: bool) -> Option<DiskLease> {
+        let get = |index: usize| {
+            self.entries[index]
+                .as_ref()
+                .and_then(alloc::sync::Weak::upgrade)
+        };
+        get(1).or_else(|| (!write).then(|| get(0)).flatten())
+    }
 }
 pub(super) struct DiskBacking {
     pub(super) path: PathBuf,
@@ -126,7 +138,7 @@ pub(super) struct DiskBacking {
     pub(super) host: Option<Arc<hostfs::HostFile>>,
     pub(super) inode: u64,
     // Open descriptions own strong leases; closed cached inodes own no FDs.
-    pub(super) files: std::sync::Mutex<FileHandles>,
+    pub(super) files: resource_io::Data<FileHandles>,
     pub(super) charge: trames_shared::Published<Arc<file_accounting::FileCharge>>,
     pub(super) preallocated_on_load: u64,
     // Updated under the original PlainFile byte guard; no per-byte counter.
@@ -230,17 +242,14 @@ impl DiskObject {
     // Guest inode lifetime is independent of host descriptor lifetime. A store
     // with thousands of closed files must not consume thousands of iOS handles.
     // Orphans retain their private object path until the last guest reference dies.
-    pub(super) fn open(&self, write: bool) -> Result<Arc<File>> {
-        self.backing.file(write)
+    pub(super) fn open(&self, write: bool) -> Result<DiskLease> {
+        self.backing.handle(write)
+    }
+    pub(super) fn sync_range(&self, offset: u64, length: u64, flags: u32) -> Result<()> {
+        self.open(cfg!(windows))?.sync_range(offset, length, flags)
     }
     pub(super) fn sync_content(&self, data_only: bool) -> Result<()> {
-        let file = self.open(cfg!(windows))?;
-        if data_only {
-            file.sync_data()
-        } else {
-            file.sync_all()
-        }
-        .map_err(host_errno)?;
+        self.open(cfg!(windows))?.sync(data_only)?;
         self.backing.sync_caps()?;
         self.backing.dirty.store(0, Ordering::Relaxed);
         Ok(())
@@ -248,7 +257,7 @@ impl DiskObject {
 }
 // An open file description pins the provider handle, without borrowing
 // the provider or exposing a native descriptor to common mapping code.
-pub(super) type DiskLease = Arc<dyn Send + Sync>;
+pub(super) type DiskLease = Arc<dyn disk_io::ObjectIo>;
 
 impl DiskBacking {
     pub(super) fn sync_caps(&self) -> Result<()> {
@@ -277,64 +286,78 @@ impl DiskBacking {
         self.dirty
             .store(self.dirty.load(Ordering::Relaxed) | mask, Ordering::Relaxed);
     }
-    pub(super) fn cached_file(&self) -> Option<Arc<File>> {
-        let files = self.files.lock().unwrap();
-        files.entries[1]
-            .upgrade()
-            .or_else(|| files.entries[0].upgrade())
+    pub(super) fn blocks(&self) -> Result<u64> {
+        #[cfg(all(feature = "hostfs", unix))]
+        if let Some(host) = &self.host {
+            use std::os::unix::fs::MetadataExt;
+            return Ok(host.metadata()?.blocks());
+        }
+        let cached = self.files.read()?.cached(false);
+        if let Some(file) = cached {
+            return file.blocks();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(fs::symlink_metadata(&self.path)
+                .map_err(host_errno)?
+                .blocks())
+        }
+        #[cfg(not(unix))]
+        self.handle(false)?.blocks()
+    }
+    // Submitted durability jobs revalidate and open a fresh handle.
+    pub(super) fn sync_independent(&self, data_only: bool) -> Result<()> {
+        self.open(cfg!(windows))?.sync(data_only)
     }
     pub(super) fn private_lease(&self, write: bool) -> Result<Option<DiskLease>> {
         if self._store.is_none() {
             return Ok(None);
         }
-        self.file(write).map(|handle| Some(handle as DiskLease))
+        self.handle(write).map(Some)
     }
-    pub(super) fn file(&self, write: bool) -> Result<Arc<File>> {
+    pub(super) fn handle(&self, write: bool) -> Result<DiskLease> {
         if self._store.is_none() {
-            return self.open(write).map(Arc::new);
+            return self.open(write);
         }
-        let mut files = self.files.lock().unwrap();
-        let cached = files.entries[1]
-            .upgrade()
-            .or_else(|| (!write).then(|| files.entries[0].upgrade()).flatten());
+        let mut files = self.files.write()?;
+        let cached = files.cached(write);
         if files.newborn {
             files.newborn = false;
-            let mut birth = self._store.as_ref().unwrap().newborn.lock().unwrap();
-            if birth.as_ref().is_some_and(|(ino, _)| *ino == self.inode) {
-                birth.take();
-            }
+            let retired = self._store.as_ref().unwrap().newborn.with(|birth| {
+                if birth.as_ref().is_some_and(|(ino, _)| *ino == self.inode) {
+                    birth.take()
+                } else {
+                    None
+                }
+            });
+            drop(retired);
         }
         if let Some(file) = cached {
             return Ok(file);
         }
-        let file = Arc::new(self.open(write)?);
-        files.entries[usize::from(write)] = Arc::downgrade(&file);
+        let file = self.open(write)?;
+        files.entries[usize::from(write)] = Some(Arc::downgrade(&file));
         Ok(file)
     }
-    // Called under PlainFile's existing byte ownership. Only length changes
-    // update this store-local scalar; ordinary reads and overwrites do not.
-    pub(super) fn register_size(&self, length: u64) {
-        if let Some(store) = &self._store {
-            self.charge.get_or_publish(|| {
-                let charge = file_accounting::FileCharge::register(
-                    store.used.clone(),
-                    length.max(self.preallocated_on_load),
-                );
-                charge.set_preallocated(self.preallocated_on_load);
-                charge
-            });
-        }
-    }
-    pub(super) fn update_size(&self, length: u64) {
-        if let Some(charge) = self.charge.get() {
-            charge.publish(length);
-        }
+    /// Prepare a zero-cost account before publishing the first size.
+    /// The backing keeps it alive even after the final OFD closes if
+    /// a submitted job still retains the object.
+    pub(super) fn account(&self) -> Option<&Arc<file_accounting::FileCharge>> {
+        let store = self._store.as_ref()?;
+        Some(self.charge.get_or_publish(|| {
+            let charge = file_accounting::FileCharge::register(store.used.clone(), 0);
+            charge.set_preallocated(self.preallocated_on_load);
+            charge
+        }))
     }
 
-    pub(super) fn open(&self, write: bool) -> Result<File> {
+    fn open(&self, write: bool) -> Result<DiskLease> {
         #[cfg(all(feature = "hostfs", unix))]
         if let Some(host) = &self.host {
-            return host.file(write)?.file.try_clone().map_err(host_errno);
+            return Ok(Arc::new(
+                host.file(write)?.file.try_clone().map_err(host_errno)?,
+            ));
         }
         regular(&self.path)?;
         let mut options = OpenOptions::new();
@@ -352,7 +375,7 @@ impl DiskBacking {
         if !file.metadata().map_err(host_errno)?.is_file() {
             return Err(Errno(22));
         }
-        Ok(file)
+        Ok(Arc::new(file))
     }
 }
 impl Drop for DiskBacking {
@@ -724,15 +747,13 @@ impl FileData {
             _ => self.truncate(length),
         }
     }
-    pub(super) fn has_allocated_after(&self, length: u64) -> bool {
+    pub(super) fn has_allocated_after(&self, length: u64) -> Result<bool> {
         match self {
-            Self::Shared(file) => shared_account::has_allocated_after(file, length),
+            Self::Shared(file) => Ok(shared_account::has_allocated_after(file, length)),
             Self::Plain(data) => data.has_allocated_after(length),
             Self::Mapped(data) => data.has_allocated_after(length),
-            Self::Layer(file) => file
-                .read(|data| Ok(data.has_allocated_after(length)))
-                .unwrap_or(true),
-            _ => false,
+            Self::Layer(file) => file.read(|data| data.has_allocated_after(length)),
+            _ => Ok(false),
         }
     }
     pub fn sync(&self, data_only: bool) -> Result<()> {
@@ -825,7 +846,7 @@ pub(super) struct DiskStore {
     pub(super) canonical_files:
         std::sync::Mutex<BTreeMap<u64, alloc::sync::Weak<crate::file_data::PlainFile>>>,
     // One cold creation handoff slot, never an FD per closed cached inode.
-    newborn: std::sync::Mutex<Option<(u64, Arc<File>)>>,
+    newborn: trames_shared::state::Slot<Option<(u64, DiskLease)>>,
 }
 fn regular(path: &Path) -> Result<()> {
     if !fs::symlink_metadata(path)
@@ -955,15 +976,15 @@ impl DiskStore {
         };
         #[cfg(windows)]
         trames_platform::mark_sparse(&file).map_err(host_errno)?;
-        let file = Arc::new(file);
-        *self.newborn.lock().unwrap() = Some((inode, file.clone()));
+        let file: DiskLease = Arc::new(file);
+        drop(self.newborn.replace(Some((inode, file.clone()))));
         self.objects_generation.fetch_add(1, Ordering::Relaxed);
         Ok(FileData::disk(DiskObject {
             capabilities: None,
             length: 0,
             backing: Arc::new(DiskBacking {
-                files: std::sync::Mutex::new(FileHandles {
-                    entries: [Default::default(), Arc::downgrade(&file)],
+                files: resource_io::Data::new(FileHandles {
+                    entries: [None, Some(Arc::downgrade(&file))],
                     newborn: true,
                 }),
                 charge: trames_shared::Published::new(),
@@ -1000,7 +1021,7 @@ impl DiskStore {
             capabilities: None,
             length,
             backing: Arc::new(DiskBacking {
-                files: std::sync::Mutex::default(),
+                files: resource_io::Data::new(Default::default()),
                 charge: trames_shared::Published::new(),
                 preallocated_on_load,
                 dirty: Default::default(),

@@ -129,7 +129,7 @@ fn capability_admission_retains_the_original_inode_across_fd_reuse_and_path_repl
         assert!(!sources.subscriptions.is_empty());
         assert!(sources.native.is_empty());
         assert!(sources.deadline.is_none());
-        assert_eq!(node.borrow().file_caps(), None);
+        assert_eq!(node.borrow().file_caps().unwrap(), None);
         assert_eq!(node.borrow().times, old_times);
         assert_eq!(v.read(notify, 4096), Err(Errno(11)));
         // Neither the filesystem namespace mutex nor inode metadata mutex is
@@ -174,7 +174,7 @@ fn cancelling_a_capability_wait_publishes_no_attribute_or_timestamp() {
         .unwrap();
     let work = waiting(v.path_queries().namespace_work(command(fd, false, 1)));
     drop(work);
-    assert_eq!(node.borrow().file_caps(), None);
+    assert_eq!(node.borrow().file_caps().unwrap(), None);
     assert_eq!(node.borrow().times, old_times);
     assert_eq!(v.read(notify, 4096), Err(Errno(11)));
     drop(lease);
@@ -237,7 +237,7 @@ fn ownership_revocation_wait_preserves_its_accepted_path_without_poisoning_later
         assert!(work.waiting());
         assert!(!work.ready());
         assert_eq!(node.borrow().uid, 0);
-        assert!(node.borrow().file_caps().is_some());
+        assert!(node.borrow().file_caps().unwrap().is_some());
         v.rename_at(AT_FDCWD, b"/caps/file", AT_FDCWD, b"/caps/moved", 0)
             .unwrap();
         let new_fd = v.open_at(AT_FDCWD, b"/caps/file", 0x42, 0o600).unwrap();
@@ -248,7 +248,7 @@ fn ownership_revocation_wait_preserves_its_accepted_path_without_poisoning_later
             assert!(work.ready());
             assert_eq!(complete(work), Ok(0));
             assert_eq!(node.borrow().uid, 1000);
-            assert!(node.borrow().file_caps().is_none());
+            assert!(node.borrow().file_caps().unwrap().is_none());
         }
         // Reuse the original PathQueries after a suspended inline attempt.
         // Its next call must resolve the new file instead of retaining a stale
@@ -275,7 +275,7 @@ fn ownership_revocation_wait_preserves_its_accepted_path_without_poisoning_later
         if cancel {
             assert_eq!(node.borrow().uid, 0);
             assert_eq!(node.borrow().file_metadata().mode & 0o7777, 0o700);
-            assert!(node.borrow().file_caps().is_some());
+            assert!(node.borrow().file_caps().unwrap().is_some());
         }
     }
 }

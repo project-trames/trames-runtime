@@ -22,7 +22,7 @@ pub(crate) struct PublishedCaps {
 }
 pub(crate) struct CapabilityGuard<'a> {
     prepared: &'a PreparedCaps,
-    bytes: std::sync::RwLockWriteGuard<'a, Bytes>,
+    bytes: trames_shared::sync::RwLockWriteGuard<'a, Bytes>,
 }
 impl PlainFile {
     pub(crate) fn prepare_projected_caps(
@@ -31,7 +31,7 @@ impl PlainFile {
     ) -> Result<Arc<PreparedCaps>> {
         let cache = self.projection_caps.get_or_publish(Default::default);
         let _prepare = cache.prepare.for_caller()?;
-        let data = self.bytes.read().unwrap();
+        let data = self.bytes.read()?;
         if let Some(prepared) = cache.entries.read().get(&caps).and_then(Weak::upgrade) {
             return Ok(prepared);
         }
@@ -59,7 +59,7 @@ impl PreparedCaps {
     /// original byte guards only span the already-admitted native commit;
     /// background writeback cannot revoke a grant between rename and rollback.
     pub fn lock(&self, expected: Caps) -> Result<CapabilityGuard<'_>> {
-        let bytes = self.file.bytes.write().unwrap();
+        let bytes = self.file.bytes.write()?;
         self.file.check_transaction()?;
         let current = match &*bytes {
             Bytes::Tmpfs(file) => file.capabilities,

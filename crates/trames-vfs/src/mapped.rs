@@ -123,10 +123,10 @@ impl PageStorage {
     }
 }
 impl FilePage {
-    fn new(bytes: PageStorage) -> Arc<Self> {
+    fn new(bytes: PageStorage) -> Result<Arc<Self>> {
         let (owners, dirty) = match &bytes {
             PageStorage::Deferred { source, offset, .. } => source
-                .cache_page(*offset)
+                .cache_page(*offset)?
                 .map(|page| (page.owners.clone(), page.dirty.clone()))
                 .unwrap_or_default(),
             PageStorage::DeferredShared { cell, .. } => (cell.owners.clone(), cell.dirty.clone()),
@@ -148,7 +148,7 @@ impl FilePage {
         let loaded_generation = external_generation
             .as_ref()
             .map_or(0, |generation| generation.load(Ordering::Relaxed));
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             owners,
             identity: trames_memory::new_backing_identity(),
             bytes: Slot::new(Arc::new(bytes)),
@@ -164,7 +164,7 @@ impl FilePage {
             shared_reload,
             external_generation,
             loaded_generation: AtomicU64::new(loaded_generation),
-        })
+        }))
     }
     fn changed(&self) {
         self.version.fetch_add(1, Ordering::Relaxed);
@@ -552,12 +552,25 @@ pub(super) struct MappedData {
 impl MappedData {
     #[cfg(test)]
     pub(super) fn new(data: FileData, stable: bool) -> Self {
+        if let FileData::Plain(plain) = &data {
+            plain.mark_mapped().unwrap();
+        }
         Self::with_inode(data, stable, None)
     }
-    fn with_inode(data: FileData, stable: bool, inode: Option<trames_shared::LogicalSize>) -> Self {
-        if let FileData::Plain(plain) = &data {
-            plain.mark_mapped();
+    // Publish the loss of direct byte authority before replacing the inode
+    // contents. A parked admission leaves the original provider installed.
+    fn install(data: &mut FileData, stable: bool, inode: trames_shared::LogicalSize) -> Result<()> {
+        if matches!(data, FileData::Mapped(_)) {
+            return Ok(());
         }
+        if let FileData::Plain(plain) = data {
+            plain.mark_mapped()?;
+        }
+        let original = core::mem::replace(data, FileData::memory(Vec::new()));
+        *data = FileData::Mapped(Box::new(Self::with_inode(original, stable, Some(inode))));
+        Ok(())
+    }
+    fn with_inode(data: FileData, stable: bool, inode: Option<trames_shared::LogicalSize>) -> Self {
         Self {
             state: MappingState::new(&data, stable, inode),
             data: Arc::new(SharedCell::new(Box::new(data))),
@@ -575,7 +588,7 @@ impl MappedData {
     pub(super) fn layer_mount(&self) -> Option<Arc<mounts::MountIdentity>> {
         self.data.borrow().layer_mount()
     }
-    pub(super) fn capabilities(&self) -> Option<file_caps::FileCaps> {
+    pub(super) fn capabilities(&self) -> Result<Option<file_caps::FileCaps>> {
         self.data.borrow().capabilities()
     }
     pub(super) fn projection_caps(
@@ -767,7 +780,7 @@ impl MappedData {
                 PageStorage::heap(bytes)
             }
         };
-        let page = FilePage::new(bytes);
+        let page = FilePage::new(bytes)?;
         let mut pages = self.pages.borrow_mut();
         if let Some(existing) = pages.get(&offset).and_then(alloc::sync::Weak::upgrade) {
             return Ok(existing);
@@ -809,7 +822,7 @@ impl MappedData {
                     } else {
                         PageStorage::zero()
                     };
-                    let page = FilePage::new(storage);
+                    let page = FilePage::new(storage)?;
                     let mut pages = self.pages.borrow_mut();
                     if let Some(existing) = pages.get(&at).and_then(alloc::sync::Weak::upgrade) {
                         existing
@@ -996,14 +1009,14 @@ impl MappedData {
         Ok(())
     }
     pub(super) fn truncate(&self, length: u64) -> Result<()> {
-        if length == self.len() && !self.has_allocated_after(length) {
+        if length == self.len() && !self.has_allocated_after(length)? {
             return Ok(());
         }
         self.sync(false)?;
         self.truncate_after_sync(length)
     }
     pub(super) fn truncate_after_sync(&self, length: u64) -> Result<()> {
-        if length == self.len() && !self.has_allocated_after(length) {
+        if length == self.len() && !self.has_allocated_after(length)? {
             return Ok(());
         }
         let previous_length = self.len();
@@ -1049,7 +1062,7 @@ impl MappedData {
         }
         Ok(())
     }
-    pub(super) fn has_allocated_after(&self, length: u64) -> bool {
+    pub(super) fn has_allocated_after(&self, length: u64) -> Result<bool> {
         self.data.borrow().has_allocated_after(length)
     }
     pub(super) fn begin_transaction(
@@ -1530,14 +1543,7 @@ pub(super) fn uring_pages(node: &Arc<Inode>, length: u64) -> Result<UringPages> 
     let Content::File(data) = &mut n.content else {
         return Err(Errno(19));
     };
-    if !matches!(data, FileData::Mapped(_)) {
-        let original = core::mem::replace(data, FileData::memory(Vec::new()));
-        *data = FileData::Mapped(Box::new(MappedData::with_inode(
-            original,
-            true,
-            Some(logical),
-        )));
-    }
+    MappedData::install(data, true, logical)?;
     let FileData::Mapped(data) = data else {
         unreachable!()
     };
@@ -1786,14 +1792,7 @@ impl MappingFile {
         let Content::File(data) = &mut n.content else {
             return Err(Errno(19));
         };
-        if !matches!(data, FileData::Mapped(_)) {
-            let original = core::mem::replace(data, FileData::memory(Vec::new()));
-            *data = FileData::Mapped(Box::new(MappedData::with_inode(
-                original,
-                stable,
-                Some(length),
-            )));
-        }
+        MappedData::install(data, stable, length)?;
         offset.checked_add(len).ok_or(Errno(22))?;
         let (buffers, state, writers, pressure) = if let FileData::Mapped(data) = data {
             (
@@ -1907,7 +1906,7 @@ mod tests {
     fn page_storage_is_send_sync_and_last_worker_release_retires_the_allocation() {
         fn send_sync<T: Send + Sync>() {}
         send_sync::<FilePage>();
-        let page = FilePage::new(PageStorage::zero());
+        let page = FilePage::new(PageStorage::zero()).unwrap();
         let weak = Arc::downgrade(&page);
         let (release, wait) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {

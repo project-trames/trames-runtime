@@ -67,6 +67,60 @@ impl crate::operation::Exclusive {
         }
     }
 }
+/// Byte guards are preemptible. Only a failed admission can be retained by
+/// the executor, and callers must unwind all earlier loans before yielding.
+pub(crate) struct Data<T>(trames_shared::sync::RwLock<T>);
+use trames_shared::sync::{RwLockReadGuard, RwLockWriteGuard};
+impl<T> Data<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self(trames_shared::sync::RwLock::new(value))
+    }
+    pub(crate) fn admit_write(
+        &self,
+    ) -> Result<RwLockWriteGuard<'_, T>, Arc<dyn trames_shared::ResourceWait>> {
+        #[cfg(target_os = "none")]
+        {
+            self.0.write_or_wait()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            Ok(self.0.write().unwrap())
+        }
+    }
+    pub(crate) fn write(&self) -> crate::Result<RwLockWriteGuard<'_, T>> {
+        self.admit_write().map_err(blocked)
+    }
+    pub(crate) fn read(&self) -> crate::Result<RwLockReadGuard<'_, T>> {
+        #[cfg(target_os = "none")]
+        {
+            self.0.read_or_wait().map_err(blocked)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            Ok(self.0.read().unwrap())
+        }
+    }
+    pub(crate) fn try_read(&self) -> Option<RwLockReadGuard<'_, T>> {
+        match self.0.try_read() {
+            Ok(guard) => Some(guard),
+            #[cfg(not(target_os = "none"))]
+            Err(std::sync::TryLockError::Poisoned(error)) => panic!("{error}"),
+            Err(_) => None,
+        }
+    }
+    pub(crate) fn try_write(&self) -> Option<RwLockWriteGuard<'_, T>> {
+        match self.0.try_write() {
+            Ok(guard) => Some(guard),
+            #[cfg(not(target_os = "none"))]
+            Err(std::sync::TryLockError::Poisoned(error)) => panic!("{error}"),
+            Err(_) => None,
+        }
+    }
+}
+fn blocked(wait: Arc<dyn trames_shared::ResourceWait>) -> Errno {
+    memory_error(PageWait::resource(wait).fault(0))
+}
+
 pub(super) struct Pending {
     pub wait: Arc<PageWait>,
     pub progress: usize,

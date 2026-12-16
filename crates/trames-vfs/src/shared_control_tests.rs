@@ -205,21 +205,22 @@ fn complete_namespace_ofds_cross_workers_and_keep_original_setns_authority() {
 }
 #[test]
 fn ipc_and_cgroup_quota_reclaims_the_last_actual_worker_lease() {
-    for ipc in [true, false] {
+    use user_namespace::NamespaceKind;
+    const LIMIT: u32 = 137;
+    for (namespace, kind) in [
+        (NamespaceKind::Ipc, b"ipc".as_slice()),
+        (NamespaceKind::Cgroup, b"cgroup".as_slice()),
+    ] {
         let mut v = Vfs::default();
+        v.user_namespace_limits().set_for(namespace, LIMIT);
+        let unshare = |v: &mut Vfs| match namespace {
+            NamespaceKind::Ipc => v.unshare_ipc(),
+            NamespaceKind::Cgroup => v.unshare_cgroup(),
+            _ => unreachable!(),
+        };
         let mut leases = Vec::new();
-        let kind = if ipc { b"ipc".as_slice() } else { b"cgroup" };
-        loop {
-            let result = if ipc {
-                v.unshare_ipc()
-            } else {
-                v.unshare_cgroup()
-            };
-            if result == Err(Errno(28)) {
-                break;
-            }
-            result.unwrap();
-            assert!(leases.len() < 128);
+        for _ in 0..LIMIT {
+            unshare(&mut v).unwrap();
             snapshot(&mut v);
             let fd = v
                 .open_at(
@@ -232,14 +233,10 @@ fn ipc_and_cgroup_quota_reclaims_the_last_actual_worker_lease() {
             leases.push(v.shared_files().lookup(fd).unwrap().unwrap());
             v.close(fd).unwrap();
         }
-        assert_eq!(leases.len(), 128);
+        assert_eq!(unshare(&mut v), Err(Errno(28)));
         let first = leases.remove(0);
         std::thread::spawn(move || drop(first)).join().unwrap();
-        if ipc {
-            v.unshare_ipc().unwrap();
-        } else {
-            v.unshare_cgroup().unwrap();
-        }
+        unshare(&mut v).unwrap();
     }
 }
 #[test]

@@ -252,7 +252,7 @@ fn cancelling_before_sidecar_admission_changes_no_capability_or_timestamp() {
         caps(capabilities::SETUID),
         1,
     )));
-    assert_eq!(node.borrow().file_caps(), None);
+    assert_eq!(node.borrow().file_caps().unwrap(), None);
     let sidecar = store.0.join("objects").join(format!("{inode:016x}.cap"));
     assert!(!sidecar.exists());
     assert!(!sidecar.with_extension("new").exists());
@@ -317,4 +317,36 @@ fn a_capability_rollback_wait_retains_the_original_error_and_does_not_republish_
     assert_eq!(std::fs::read(&sidecar).unwrap(), old_sidecar);
     assert_eq!(stat(&mut v, "a", "wios="), 3);
     assert_eq!(stat(&mut v, "b", "wios="), 0);
+}
+
+#[test]
+fn first_disk_charge_is_shared_and_registration_cannot_cancel_growth() {
+    let dir = Store::new();
+    let disk = DiskStore::open(&dir.0, None).unwrap();
+    let FileData::Plain(file) = disk.create(73).unwrap() else {
+        unreachable!()
+    };
+    file.write_at(0, b"start").unwrap();
+    assert_eq!(disk.used.load(Ordering::Relaxed), 0);
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                barrier.wait();
+                file.register_storage();
+            });
+        }
+    });
+    let (backing, _) = file.disk_source().unwrap();
+    assert_eq!(disk.used.load(Ordering::Relaxed), 5);
+    let growth = backing.account().unwrap().grow(89).unwrap().unwrap();
+    file.register_storage();
+    assert_eq!(disk.used.load(Ordering::Relaxed), 89);
+    drop(growth);
+    assert_eq!(disk.used.load(Ordering::Relaxed), 5);
+    file.truncate(2).unwrap();
+    drop(file);
+    assert_eq!(disk.used.load(Ordering::Relaxed), 2);
+    drop(backing);
+    assert_eq!(disk.used.load(Ordering::Relaxed), 0);
 }

@@ -122,3 +122,53 @@ fn publication_racing_last_unlock_has_a_guard_or_a_live_notification() {
         }
     }
 }
+
+#[test]
+fn resource_wait_detaches_only_after_last_reader_and_survives_reacquisition() {
+    let lock = RwLock::new(7);
+    let a = lock.read_or_wait().ok().unwrap();
+    let b = lock.read_or_wait().ok().unwrap();
+    let first = lock.write_or_wait().err().unwrap();
+    let other = lock.write_or_wait().err().unwrap();
+    assert!(Arc::ptr_eq(&first, &other));
+    let (_task, signal) = waiter();
+    let (_task2, canceled) = waiter();
+    let _watch = first.subscribe(&signal);
+    drop(other.subscribe(&canceled));
+    drop(a);
+    assert!(!first.ready() && !signal.ready());
+    drop(b);
+    let mut writer = lock.write_or_wait().ok().unwrap();
+    assert!(first.ready() && signal.ready() && !canceled.ready());
+    let next = lock.read_or_wait().err().unwrap();
+    assert!(!Arc::ptr_eq(&first, &next));
+    assert!(!next.ready());
+    *writer += 1;
+    drop(writer);
+    let _late = next.subscribe(&canceled);
+    assert!(next.ready() && canceled.ready());
+    assert_eq!(*lock.read_or_wait().ok().unwrap(), 8);
+}
+
+#[test]
+fn resource_wait_subscribe_races_release_without_a_lost_notification() {
+    for _ in 0..128 {
+        let (_owner, signal) = waiter();
+        let lock = RwLock::new(0);
+        let mut writer = lock.write().unwrap();
+        let wait = lock.read_or_wait().err().unwrap();
+        let barrier = Barrier::new(2);
+        let _watch = thread::scope(|s| {
+            let subscribe = s.spawn(|| {
+                barrier.wait();
+                wait.subscribe(&signal)
+            });
+            *writer = 13;
+            barrier.wait();
+            drop(writer);
+            subscribe.join().unwrap()
+        });
+        assert!(wait.ready() && signal.ready());
+        assert_eq!(*lock.read().unwrap(), 13);
+    }
+}

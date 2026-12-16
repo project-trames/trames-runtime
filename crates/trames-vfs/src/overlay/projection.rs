@@ -217,7 +217,7 @@ mod tests {
         let node = v
             .node(&v.resolve(AT_FDCWD, b"/data/file").unwrap())
             .unwrap();
-        let caps = node.borrow().file_caps().unwrap();
+        let caps = node.borrow().file_caps().unwrap().unwrap();
         let file = {
             let n = node.borrow();
             let Content::File(data) = &n.content else {
@@ -234,22 +234,22 @@ mod tests {
         assert_eq!(
             run(|| {
                 set(&node, Some(original), Some(translated))?;
-                assert_eq!(node.borrow().file_caps(), Some(translated));
+                assert_eq!(node.borrow().file_caps().unwrap(), Some(translated));
                 let other = node.clone();
                 assert_eq!(
-                    std::thread::spawn(move || other.borrow().file_caps())
+                    std::thread::spawn(move || other.borrow().file_caps().unwrap())
                         .join()
                         .unwrap(),
                     Some(original)
                 );
                 prepare()?;
-                assert_eq!(file.capabilities(), Some(original));
+                assert_eq!(file.capabilities().unwrap(), Some(original));
                 Err(Errno(5))
             }),
             Err(Errno(5))
         );
-        assert_eq!(node.borrow().file_caps(), Some(original));
-        assert_eq!(file.capabilities(), Some(original));
+        assert_eq!(node.borrow().file_caps().unwrap(), Some(original));
+        assert_eq!(file.capabilities().unwrap(), Some(original));
     }
     #[test]
     fn a_revocation_after_projection_input_is_read_replans_before_any_publication() {
@@ -266,7 +266,7 @@ mod tests {
             Err(Errno(11))
         );
         assert!(scope.finish().unwrap().wait.ready());
-        assert_eq!(node.borrow().file_caps(), None);
-        assert_eq!(file.capabilities(), None);
+        assert_eq!(node.borrow().file_caps().unwrap(), None);
+        assert_eq!(file.capabilities().unwrap(), None);
     }
 }

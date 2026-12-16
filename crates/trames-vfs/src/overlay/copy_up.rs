@@ -58,13 +58,13 @@ impl Copy {
         ids.stored(true, node.gid)?;
         ids.creator(&overlay.creator)?;
         projected_attrs(&node.xattrs, ids, true)?;
-        if let Some(caps) = node.file_caps() {
+        let caps = node.file_caps()?;
+        if let Some(caps) = caps {
             caps.translate(|id| ids.stored(false, id))?;
         }
         let Content::File(data) = &node.content else {
             return Ok(None);
         };
-        let caps = node.file_caps();
         let length = if self.truncate { 0 } else { data.len() };
         if length != 0 {
             if let (Some(source), Some(mount)) = (data.source_node(), data.layer_mount()) {

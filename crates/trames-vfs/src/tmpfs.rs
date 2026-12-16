@@ -412,6 +412,7 @@ mod tests {
                 .unwrap()
                 .cache_page(0)
                 .unwrap()
+                .unwrap()
                 .contents()
                 .unwrap()
                 .bytes

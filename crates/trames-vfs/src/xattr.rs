@@ -44,7 +44,7 @@ impl CapabilitiesWork {
             let Content::File(data) = &mut node.content else {
                 return Err(Errno(95));
             };
-            self.lease = match data.begin_transaction()? {
+            let lease = match data.begin_transaction()? {
                 Ok(lease) => lease,
                 Err(wait) => {
                     return Err(resource_io::memory_error(
@@ -52,13 +52,14 @@ impl CapabilitiesWork {
                     ))
                 }
             };
-            let old = node.file_caps();
+            let old = node.file_caps()?;
             if old.is_some() && self.flags & 1 != 0 {
                 return Err(Errno(17));
             }
             if old.is_none() && (self.caps.is_none() || self.flags & 2 != 0) {
                 return Err(Errno(61));
             }
+            self.lease = lease;
             self.admitted = true;
         }
         let _transaction = self.lease.as_ref().map(|lease| lease.enter());
@@ -85,7 +86,7 @@ impl CapabilitiesWork {
                 }
                 self.synced = true;
             }
-            let old = node.file_caps();
+            let old = node.file_caps()?;
             let old_time = node.times[2];
             node.edit_caps_after_sync(self.caps, self.flags)?;
             drop(node);
@@ -402,7 +403,7 @@ impl Vfs {
         let bytes = if let Some(name) = name {
             self.xattr_allowed_mapped(&n, name, false, ids)?;
             if name == file_caps::NAME {
-                n.file_caps()
+                n.file_caps()?
                     .ok_or(Errno(61))?
                     .mapped(ids)
                     .ok_or(Errno(61))?
@@ -430,7 +431,7 @@ impl Vfs {
                 })
                 .flat_map(|k| k.iter().copied().chain([0]))
                 .collect();
-            if n.file_caps().is_some() {
+            if n.file_caps()?.is_some() {
                 names.extend(file_caps::NAME);
                 names.push(0);
             }
@@ -513,7 +514,7 @@ impl Vfs {
             let caps = value
                 .map(|bytes| file_caps::FileCaps::for_inode(bytes, &self.credentials, &n, ids))
                 .transpose()?;
-            let old = n.file_caps();
+            let old = n.file_caps()?;
             let old_time = n.times[2];
             if old.is_some() && flags & 1 != 0 {
                 return Err(Errno(17));

@@ -166,8 +166,12 @@ impl LayerFile {
     fn ids(&self) -> mounts::idmap::Ids<'_> {
         mounts::idmap::Ids::from_mount(&self.mount)
     }
-    pub(super) fn caps(&self) -> Option<file_caps::FileCaps> {
-        self.node.borrow().file_caps()?.mapped(self.ids())
+    pub(super) fn caps(&self) -> Result<Option<file_caps::FileCaps>> {
+        Ok(self
+            .node
+            .borrow()
+            .file_caps()?
+            .and_then(|caps| caps.mapped(self.ids())))
     }
     pub(super) fn edit_caps(&self, caps: Option<file_caps::FileCaps>, flags: u32) -> Result<()> {
         if !self.upper {
@@ -625,7 +629,7 @@ impl Overlay {
         let uid = ids.stored(false, n.uid)?;
         let gid = ids.stored(true, n.gid)?;
         let attrs = projected_attrs(&n.xattrs, ids, true)?;
-        let caps = n.file_caps();
+        let caps = n.file_caps()?;
         let stored_caps = caps
             .map(|c| c.translate(|id| ids.stored(false, id)))
             .transpose()?;
@@ -651,7 +655,7 @@ impl Overlay {
             n.gid = gid;
             n.times = metadata.times;
             n.xattrs = attrs;
-            let source_caps = n.file_caps();
+            let source_caps = n.file_caps()?;
             let project_caps = source_caps != stored_caps;
             drop(n);
             if project_caps {

@@ -62,7 +62,7 @@ fn record() -> Vec<u8> {
     bytes
 }
 fn cap_root(node: &NodeRef) -> Option<u32> {
-    node.borrow().file_caps().map(|caps| {
+    node.borrow().file_caps().unwrap().map(|caps| {
         let bytes = caps.encode(&UserNamespace::default()).unwrap();
         if bytes.len() == 20 {
             0

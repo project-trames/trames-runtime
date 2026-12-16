@@ -666,7 +666,7 @@ impl Vfs {
         let file_caps = if nosuid {
             None
         } else {
-            node.file_caps()
+            node.file_caps()?
                 .and_then(|caps| caps.mapped(ids))
                 .map(|caps| caps.0)
         };

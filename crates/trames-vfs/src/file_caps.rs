@@ -42,13 +42,13 @@ impl FileCaps {
 }
 
 impl storage::FileData {
-    pub(super) fn capabilities(&self) -> Option<FileCaps> {
+    pub(super) fn capabilities(&self) -> Result<Option<FileCaps>> {
         match self {
             Self::Plain(file) => file.capabilities(),
             Self::Mapped(data) => data.capabilities(),
             Self::Layer(file) => file.caps(),
             Self::Lower(node) => node.borrow().file_caps(),
-            Self::Shared(_) => None,
+            Self::Shared(_) => Ok(None),
         }
     }
     pub(super) fn edit_capabilities(&self, caps: Option<FileCaps>, flags: u32) -> Result<()> {
@@ -88,20 +88,20 @@ impl storage::FileData {
         if let Self::Plain(file) = self {
             return file.revoke_capabilities();
         }
-        if self.capabilities().is_none() {
+        if self.capabilities()?.is_none() {
             return Ok(());
         }
         self.edit_capabilities(None, 0)
     }
 }
 impl Node {
-    pub(super) fn file_caps(&self) -> Option<FileCaps> {
+    pub(super) fn file_caps(&self) -> Result<Option<FileCaps>> {
         if let Some(caps) = overlay::projection::caps(self.identity) {
-            return caps;
+            return Ok(caps);
         }
         match &self.content {
             Content::File(data) => data.capabilities(),
-            _ => None,
+            _ => Ok(None),
         }
     }
     pub(super) fn edit_caps(&self, caps: Option<FileCaps>, flags: u32) -> Result<()> {

@@ -32,6 +32,7 @@ struct State {
     depth: usize,
     readers: usize,
     writing: bool,
+    blocked: Option<Arc<Retry>>,
 }
 impl State {
     fn acquire(&mut self, kind: Kind) -> bool {
@@ -65,6 +66,26 @@ impl State {
         self.depth == 0 && !self.writing && (self.readers == 0 || matches!(kind, Kind::Reserve))
     }
 }
+// One sticky completion per contended ownership interval. A parked task
+// retains neither the protected bytes nor a guard. Releasing the last
+// conflicting loan detaches this generation before waking anyone.
+#[derive(Default)]
+struct Retry {
+    released: core::sync::atomic::AtomicBool,
+    changed: Arc<Readiness>,
+}
+impl crate::ResourceWait for Retry {
+    fn ready(&self) -> bool {
+        self.released.load(core::sync::atomic::Ordering::Relaxed)
+    }
+    fn subscribe(&self, signal: &Arc<IoSignal>) -> alloc::vec::Vec<IoSubscription> {
+        let sub = self.changed.subscribe(signal);
+        if self.ready() {
+            signal.notify();
+        }
+        alloc::vec![sub]
+    }
+}
 #[derive(Default)]
 struct Access {
     state: Slot<State>,
@@ -80,6 +101,30 @@ impl Access {
             kind,
             local: PhantomData,
         })
+    }
+    fn admitted(&self, kind: Kind) -> Result<Permit<'_>, Arc<dyn crate::ResourceWait>> {
+        // Allocate only on a real conflict and recheck after allocation.
+        let mut candidate = None;
+        loop {
+            let result = self.state.with(|state| {
+                if state.acquire(kind) {
+                    return Ok(Permit {
+                        access: self,
+                        kind,
+                        local: PhantomData,
+                    });
+                }
+                if state.blocked.is_none() {
+                    state.blocked = candidate.take();
+                }
+                Err(state.blocked.clone())
+            });
+            match result {
+                Ok(permit) => return Ok(permit),
+                Err(Some(wait)) => return Err(wait),
+                Err(None) => candidate = Some(Arc::new(Retry::default())),
+            }
+        }
     }
     fn on(&self, kind: Kind, signal: &Arc<IoSignal>) -> Result<Permit<'_>, IoSubscription> {
         try_or_wait(
@@ -100,7 +145,16 @@ struct Permit<'a> {
 }
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        if self.access.state.with(|s| s.release(self.kind)) {
+        let released = self
+            .access
+            .state
+            .with(|s| s.release(self.kind).then(|| s.blocked.take()));
+        if let Some(retry) = released {
+            if let Some(wait) = retry {
+                wait.released
+                    .store(true, core::sync::atomic::Ordering::Relaxed);
+                wait.changed.notify_atomic();
+            }
             if let Some(changed) = self.access.changed.get() {
                 changed.notify_mutex_unlock();
             }
@@ -159,6 +213,18 @@ impl<T> RwLock<T> {
         Ok(RwLockWriteGuard {
             cell: &self.value,
             _permit: permit,
+        })
+    }
+    pub fn read_or_wait(&self) -> Result<RwLockReadGuard<'_, T>, Arc<dyn crate::ResourceWait>> {
+        Ok(RwLockReadGuard {
+            cell: &self.value,
+            _permit: self.access.admitted(Kind::Read)?,
+        })
+    }
+    pub fn write_or_wait(&self) -> Result<RwLockWriteGuard<'_, T>, Arc<dyn crate::ResourceWait>> {
+        Ok(RwLockWriteGuard {
+            cell: &self.value,
+            _permit: self.access.admitted(Kind::Write)?,
         })
     }
     pub fn try_read(&self) -> LockResult<RwLockReadGuard<'_, T>> {

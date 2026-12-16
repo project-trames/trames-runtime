@@ -1,21 +1,36 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Coordinator capabilities and Send-only host work are deliberately distinct.
 use super::*;
-use std::fs::File;
-use trames_platform::fs::FileExt;
+use trames_shared::io;
+
+/// An already authorized object handle. The original backing chooses how
+/// to open it. Cache entries keep read and write authority distinct.
+pub(crate) trait ObjectIo: Send + Sync {
+    fn read_at(&self, bytes: &mut [u8], offset: u64) -> io::Result<usize>;
+    fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<usize>;
+    fn blocks(&self) -> Result<u64>;
+    fn set_len(&self, length: u64) -> io::Result<()>;
+    fn reserve(&self, offset: u64, end: u64) -> Result<()>;
+    fn sync_range(&self, offset: u64, length: u64, flags: u32) -> Result<()>;
+    fn sync(&self, data_only: bool) -> Result<()>;
+}
 
 /// Worker-local, bounded host handles. Weak identities neither retain an
 /// unlinked object nor keep a store locked after its last guest/job reference.
 #[derive(Default)]
 pub struct DiskReadCache {
-    entries: Vec<(alloc::sync::Weak<storage::DiskBacking>, bool, Arc<File>)>,
+    entries: Vec<(
+        alloc::sync::Weak<storage::DiskBacking>,
+        bool,
+        storage::DiskLease,
+    )>,
 }
 impl DiskReadCache {
     pub(super) fn file(
         &mut self,
         backing: &Arc<storage::DiskBacking>,
         write: bool,
-    ) -> Result<&File> {
+    ) -> Result<&dyn ObjectIo> {
         // Do not leave dead/orphan handles behind a frequently hit live entry.
         self.entries.retain(|(key, _, _)| key.strong_count() != 0);
         if let Some(index) = self.entries.iter().position(|(key, writable, _)| {
@@ -28,13 +43,13 @@ impl DiskReadCache {
             let entry = self.entries.remove(index);
             self.entries.push(entry);
         } else {
-            let file = backing.file(write)?;
+            let file = backing.handle(write)?;
             if self.entries.len() == 16 {
                 self.entries.remove(0);
             }
             self.entries.push((Arc::downgrade(backing), write, file));
         }
-        Ok(&self.entries.last().expect("opened disk handle").2)
+        Ok(self.entries.last().expect("opened disk handle").2.as_ref())
     }
 }
 
@@ -67,13 +82,7 @@ pub struct DiskSyncJob {
 }
 impl DiskSyncJob {
     pub fn run(self) -> Result<()> {
-        let file = self.backing.open(cfg!(windows))?;
-        if self.data_only {
-            file.sync_data()
-        } else {
-            file.sync_all()
-        }
-        .map_err(storage::host_errno)?;
+        self.backing.sync_independent(self.data_only)?;
         self.backing.sync_caps()?;
         if let Some(filesystem) = self.filesystem {
             let fs = filesystem.borrow();
@@ -231,6 +240,14 @@ impl Vfs {
         if size == 0 {
             return Ok(None);
         }
+        let lease = if let storage::FileData::Plain(data) = data {
+            let Some(lease) = data.register_read() else {
+                return Ok(None);
+            };
+            Some(lease)
+        } else {
+            None
+        };
         let position = if let Some(state) = guard.as_mut() {
             let Some(start) = state.reserve() else {
                 return Ok(None);
@@ -244,11 +261,6 @@ impl Vfs {
             backing: backing.clone(),
             offset: start,
             count: size,
-        };
-        let lease = if let Content::File(storage::FileData::Plain(data)) = &n.content {
-            Some(data.register_read())
-        } else {
-            None
         };
         let read = DiskRead {
             position,
@@ -287,7 +299,6 @@ mod tests {
     use super::*;
     #[test]
     fn host_write_only_cache_does_not_supply_a_read_capability() {
-        use std::os::{fd::AsRawFd, unix::fs::FileExt};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "trames-cache-access-{}-{}",
@@ -318,8 +329,8 @@ mod tests {
         for value in 0..64u8 {
             let output = cache.file(&backing, true).unwrap();
             assert_eq!(
-                unsafe { libc::fcntl(output.as_raw_fd(), libc::F_GETFL) } & libc::O_ACCMODE,
-                libc::O_WRONLY
+                output.read_at(&mut [0u8; 1], 0).unwrap_err().raw_os_error(),
+                Some(libc::EBADF)
             );
             output.write_at(&[value; 8], 0).unwrap();
             let input = cache.file(&backing, false).unwrap();

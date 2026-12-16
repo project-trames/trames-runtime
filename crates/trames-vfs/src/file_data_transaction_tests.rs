@@ -59,3 +59,22 @@ fn group_lookup_can_reenter_metadata_and_must_use_the_final_gid() {
     assert_eq!(calls.get(), 2);
     assert_eq!((result.gid, result.mode), (2, 0o640));
 }
+
+#[test]
+fn speculative_read_declines_a_writer_without_taking_the_file_position() {
+    let file = PlainFile::new(Bytes::Memory(b"abc".to_vec()));
+    let borrowed = file.bytes.write().unwrap();
+    assert!(file.register_read().is_none());
+    assert!(file
+        .epoch_read_at(0, 1, &mut DiskReadCache::default())
+        .is_none());
+    let length = file.logical_size();
+    assert_eq!(length.load(Ordering::Relaxed), 3);
+    drop(borrowed);
+    let lease = file.register_read().unwrap();
+    file.write_at(3, b"d").unwrap();
+    assert_eq!(length.load(Ordering::Relaxed), 4);
+    file.truncate(1).unwrap();
+    assert_eq!(length.load(Ordering::Relaxed), 1);
+    drop(lease);
+}

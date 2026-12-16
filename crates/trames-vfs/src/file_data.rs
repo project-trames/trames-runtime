@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Plain file bytes are shared independently of namespace and mapping owners.
 use super::*;
-use core::{sync::atomic::AtomicBool, sync::atomic::AtomicUsize};
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
-use std::sync::RwLock;
+use core::sync::atomic::AtomicBool;
+use resource_io::Data;
 use storage::{DiskObject, Timestamp};
-use trames_platform::fs::FileExt;
 use trames_shared::state::Slot;
 mod position;
 pub(crate) use position::{FilePosition, PositionGuard, Seek};
@@ -24,16 +21,15 @@ pub(super) enum Bytes {
 pub(super) struct PlainFile {
     #[cfg(all(feature = "hostfs", unix))]
     host: Option<Arc<hostfs::HostFile>>,
-    bytes: RwLock<Bytes>,
+    bytes: Data<Bytes>,
     pub tmpfs: bool,
     length: AtomicU64,
     charge: trames_shared::Published<Arc<file_accounting::FileCharge>>,
-    logical_size: trames_shared::Published<trames_shared::LogicalSize>,
+    logical_size: Slot<Option<trames_shared::LogicalSize>>,
     backing: Option<Arc<storage::DiskBacking>>,
     cache: Option<Arc<file_cache::Cache>>,
     transaction: trames_shared::Published<Arc<trames_shared::FileTransaction>>,
     projection_caps: trames_shared::Published<projection_caps::Cache>,
-    pending: AtomicUsize,
     mapped: AtomicBool,
     meta: Slot<Option<FileMeta>>,
 }
@@ -45,22 +41,18 @@ pub(super) struct FileMeta {
     pub mode: u32,
     pub times: [Timestamp; 3],
 }
+/// Keeps the original data owner alive through a submitted disk read.
 pub(super) struct ReadLease {
-    data: Arc<PlainFile>,
-}
-impl Drop for ReadLease {
-    fn drop(&mut self) {
-        self.data.pending.fetch_sub(1, Ordering::Release);
-    }
+    _data: Arc<PlainFile>,
 }
 impl PlainFile {
     /// Cold conditional host replacement uses the existing byte lock through
     /// its namespace commit. Ordinary writes gain no additional gate/check.
     pub(super) fn with_reader<T>(
         &self,
-        call: impl FnOnce(&mut dyn trames_shared::io::Read) -> T,
-    ) -> T {
-        let bytes = self.bytes.read().unwrap();
+        call: impl FnOnce(&mut dyn trames_shared::io::Read) -> Result<T>,
+    ) -> Result<T> {
+        let bytes = self.bytes.read()?;
         struct Reader<'a> {
             bytes: &'a Bytes,
             offset: u64,
@@ -102,36 +94,44 @@ impl PlainFile {
         }
         // The original data lock excludes another first publisher; no double
         // provisional charge or cached admission error can escape a failed bind.
-        let _data = self.bytes.write().unwrap();
-        if self.charge.get().is_none() {
-            let charge = if let Some(backing) = self.backing.as_ref().filter(|b| b._store.is_some())
-            {
-                backing.register_size(self.length.load(Ordering::Relaxed));
-                backing.charge.get().unwrap().clone()
-            } else {
-                file_accounting::FileCharge::admit(quota, self.length.load(Ordering::Relaxed))?
-            };
-            charge.bind(quota);
+        let _data = self.bytes.write()?;
+        if self.private_disk() {
+            self.register_storage();
+            self.charge
+                .get()
+                .expect("registered disk charge")
+                .bind(quota);
+        } else if self.charge.get().is_none() {
+            let charge =
+                file_accounting::FileCharge::admit(quota, self.length.load(Ordering::Relaxed))?;
             let _ = self.charge.set(charge);
         }
         Ok(())
     }
     pub(super) fn register_storage(&self) {
-        let Some(backing) = self.backing.as_ref().filter(|b| b._store.is_some()) else {
-            return;
-        };
-        if let Some(charge) = backing.charge.get() {
-            let _ = self.charge.set(charge.clone());
+        if self.charge.get().is_some() {
             return;
         }
-        let _data = self.bytes.read().unwrap();
-        backing.register_size(self.length.load(Ordering::Relaxed));
-        let _ = self.charge.set(backing.charge.get().unwrap().clone());
+        let Some(charge) = self.backing.as_ref().and_then(|backing| backing.account()) else {
+            return;
+        };
+        // Inode installation can run during Drop. Publish the first charge
+        // with length changes, before any writer can reserve growth on it.
+        // A later registration must never reset an outstanding reservation.
+        self.logical_size.with(|_| {
+            if self.charge.get().is_none() {
+                charge.publish(self.length.load(Ordering::Relaxed));
+                let _ = self.charge.set(charge.clone());
+            }
+        });
     }
     #[cfg(all(feature = "hostfs", unix))]
     pub(super) fn append_host(&self, bytes: &[u8]) -> Option<Result<(usize, u64)>> {
         let host = self.host.as_ref()?;
-        let _data = self.bytes.write().unwrap();
+        let _data = match self.bytes.write() {
+            Ok(data) => data,
+            Err(e) => return Some(Err(e)),
+        };
         let result = host.append(bytes);
         if let Ok((_, end)) = result {
             self.publish_length(end);
@@ -162,15 +162,14 @@ impl PlainFile {
             #[cfg(all(feature = "hostfs", unix))]
             host: backing.as_ref().and_then(|b| b.host.clone()),
             tmpfs: matches!(bytes, Bytes::Tmpfs(_)),
-            bytes: RwLock::new(bytes),
+            bytes: Data::new(bytes),
             length: AtomicU64::new(length),
             charge: trames_shared::Published::new(),
-            logical_size: trames_shared::Published::new(),
+            logical_size: Slot::default(),
             backing,
             cache,
             transaction: Default::default(),
             projection_caps: Default::default(),
-            pending: AtomicUsize::new(0),
             mapped: AtomicBool::new(false),
             meta: Slot::default(),
         })
@@ -190,7 +189,7 @@ impl PlainFile {
         Option<trames_shared::FileTransactionLease>,
         Arc<dyn trames_shared::ResourceWait>,
     > {
-        let _data = self.bytes.write().unwrap();
+        let _data = self.bytes.admit_write()?;
         self.transaction.get_or_publish(Arc::default).try_acquire()
     }
     fn check_transaction(&self) -> Result<()> {
@@ -282,16 +281,35 @@ impl PlainFile {
         self.length.load(Ordering::Relaxed)
     }
     pub fn logical_size(&self) -> trames_shared::LogicalSize {
-        if let Some(size) = self.logical_size.get() {
-            return size.clone();
+        if let Some(size) = self.logical_size.with(|size| size.clone()) {
+            return size;
         }
-        let _bytes = self.bytes.read().unwrap();
-        self.logical_size
-            .get_or_publish(|| trames_shared::LogicalSize::new(self.len()))
-            .clone()
+        // Prepare the observer outside the slot. Size publication either
+        // sees it or causes the stale candidate to be discarded.
+        loop {
+            let length = self.len();
+            let candidate = trames_shared::LogicalSize::new(length);
+            if let Some(size) = self.logical_size.with(|slot| {
+                if slot.is_none() && self.length.load(Ordering::Relaxed) == length {
+                    *slot = Some(candidate.clone());
+                }
+                slot.clone()
+            }) {
+                return size;
+            }
+        }
     }
     fn publish_length(&self, length: u64) {
-        self.length.store(length, Ordering::Relaxed);
+        // Overwrites never need the observer slot. Actual length changes
+        // are serialized by the same byte authority as the data mutation.
+        let size = if self.length.load(Ordering::Relaxed) != length {
+            self.logical_size.with(|slot| {
+                self.length.store(length, Ordering::Relaxed);
+                slot.clone()
+            })
+        } else {
+            None
+        };
         if let Some(charge) = self.charge.get() {
             charge.publish(length);
         }
@@ -299,14 +317,7 @@ impl PlainFile {
         if let Some(host) = &self.host {
             host.publish_length(length);
         }
-        if let Some(backing) = &self.backing {
-            backing.update_size(length);
-        }
-        if let Some(size) = self
-            .logical_size
-            .get()
-            .filter(|s| s.load(Ordering::Relaxed) != length)
-        {
+        if let Some(size) = size {
             size.store(length, Ordering::Relaxed);
         }
     }
@@ -324,30 +335,11 @@ impl PlainFile {
             .map(|backing| (backing.clone(), self.len()))
     }
     pub fn blocks(&self) -> Result<u64> {
-        #[cfg(all(feature = "hostfs", unix))]
-        if let Some(host) = &self.host {
-            return Ok(host.metadata()?.blocks());
-        }
-        #[cfg(unix)]
         if let Some(backing) = &self.backing {
-            let metadata = match backing.cached_file() {
-                Some(file) => file.metadata(),
-                None => std::fs::symlink_metadata(&backing.path),
-            };
-            return Ok(metadata.map_err(storage::host_errno)?.blocks());
-        }
-        #[cfg(windows)]
-        if let Some(backing) = &self.backing {
-            let file = match backing.cached_file() {
-                Some(file) => file,
-                None => backing.file(false)?,
-            };
-            return Ok(trames_platform::file_allocated_bytes(&file)
-                .map_err(storage::host_errno)?
-                .div_ceil(512));
+            return backing.blocks();
         }
         if self.tmpfs {
-            if let Bytes::Tmpfs(file) = &*self.bytes.read().unwrap() {
+            if let Bytes::Tmpfs(file) = &*self.bytes.read()? {
                 return Ok(file.charge.size() / 512);
             }
         }
@@ -362,7 +354,7 @@ impl PlainFile {
         count: usize,
         cache: Option<&mut DiskReadCache>,
     ) -> Result<Vec<u8>> {
-        self.read_bytes(&self.bytes.read().unwrap(), offset, count, cache)
+        self.read_bytes(&*self.bytes.read()?, offset, count, cache)
     }
     fn read_bytes(
         &self,
@@ -376,7 +368,7 @@ impl PlainFile {
         Ok(out)
     }
     pub(super) fn read_into(&self, offset: u64, count: usize, out: &mut Vec<u8>) -> Result<()> {
-        self.read_bytes_into(&self.bytes.read().unwrap(), offset, count, None, out)
+        self.read_bytes_into(&*self.bytes.read()?, offset, count, None, out)
     }
     fn read_bytes_into(
         &self,
@@ -413,16 +405,16 @@ impl PlainFile {
         }
         Ok(())
     }
-    pub(super) fn cache_page(&self, offset: u64) -> Option<Arc<file_cache::Page>> {
+    pub(super) fn cache_page(&self, offset: u64) -> Result<Option<Arc<file_cache::Page>>> {
         if let Some(cache) = &self.cache {
-            return Some(cache.page(offset));
+            return Ok(Some(cache.page(offset)));
         }
         if self.tmpfs {
-            if let Bytes::Tmpfs(file) = &mut *self.bytes.write().unwrap() {
-                return Some(file.page(offset / trames_memory::PAGE_SIZE));
+            if let Bytes::Tmpfs(file) = &mut *self.bytes.write()? {
+                return Ok(Some(file.page(offset / trames_memory::PAGE_SIZE)));
             }
         }
-        None
+        Ok(None)
     }
     pub(super) fn discard_mapped_cache(
         &self,
@@ -446,14 +438,20 @@ impl PlainFile {
         offset: u64,
     ) -> Option<Result<Arc<trames_memory::SharedPage>>> {
         if self.tmpfs {
-            let mut data = self.bytes.write().unwrap();
+            let mut data = match self.bytes.write() {
+                Ok(data) => data,
+                Err(e) => return Some(Err(e)),
+            };
             let Bytes::Tmpfs(file) = &mut *data else {
                 unreachable!()
             };
             return Some(file.fault_page(offset));
         }
         let cache = self.cache.as_ref()?;
-        let data = self.bytes.read().unwrap();
+        let data = match self.bytes.read() {
+            Ok(data) => data,
+            Err(e) => return Some(Err(e)),
+        };
         Some(
             cache
                 .load(offset, || {
@@ -463,7 +461,7 @@ impl PlainFile {
         )
     }
     pub(super) fn restore_disk_caps(&self, caps: file_caps::FileCaps) -> Result<()> {
-        let mut data = self.bytes.write().unwrap();
+        let mut data = self.bytes.write()?;
         let Bytes::Disk(d) = &mut *data else {
             return Err(Errno(22));
         };
@@ -471,21 +469,21 @@ impl PlainFile {
         Ok(())
     }
     pub(super) fn migrate_disk_caps(&self, caps: file_caps::FileCaps) -> Result<()> {
-        let mut data = self.bytes.write().unwrap();
+        let mut data = self.bytes.write()?;
         let Bytes::Disk(d) = &mut *data else {
             return Err(Errno(22));
         };
         d.set_caps(caps)
     }
-    pub(super) fn capabilities(&self) -> Option<file_caps::FileCaps> {
-        match &*self.bytes.read().unwrap() {
+    pub(super) fn capabilities(&self) -> Result<Option<file_caps::FileCaps>> {
+        Ok(match &*self.bytes.read()? {
             Bytes::Tmpfs(file) => file.capabilities,
             Bytes::Disk(d) => d.capabilities,
             _ => None,
-        }
+        })
     }
     pub(super) fn revoke_capabilities(&self) -> Result<()> {
-        match &mut *self.bytes.write().unwrap() {
+        match &mut *self.bytes.write()? {
             Bytes::Disk(d) => {
                 if d.capabilities.is_some() {
                     self.check_transaction()?;
@@ -507,7 +505,7 @@ impl PlainFile {
         caps: Option<file_caps::FileCaps>,
         flags: u32,
     ) -> Result<()> {
-        let mut data = self.bytes.write().unwrap();
+        let mut data = self.bytes.write()?;
         let old = match &*data {
             Bytes::Tmpfs(file) => file.capabilities,
             Bytes::Disk(d) if d.backing._store.is_some() => d.capabilities,
@@ -533,9 +531,10 @@ impl PlainFile {
         }
     }
     /// Publish the change of byte authority under the same lock as direct I/O.
-    pub fn mark_mapped(&self) {
-        let _bytes = self.bytes.write().unwrap();
+    pub fn mark_mapped(&self) -> Result<()> {
+        let _bytes = self.bytes.write()?;
         self.mapped.store(true, Ordering::Relaxed);
+        Ok(())
     }
     #[cfg(test)]
     pub fn epoch_read_at(
@@ -555,11 +554,7 @@ impl PlainFile {
         cache: &mut DiskReadCache,
         out: &mut Vec<u8>,
     ) -> Option<Result<()>> {
-        let data = match self.bytes.try_read() {
-            Ok(data) => data,
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-            Err(error) => panic!("{error}"),
-        };
+        let data = self.bytes.try_read()?;
         if self.mapped.load(Ordering::Relaxed) {
             return None;
         }
@@ -582,7 +577,7 @@ impl PlainFile {
         append: bool,
         cache: Option<&mut DiskReadCache>,
     ) -> Result<(usize, u64)> {
-        let mut data = self.bytes.write().unwrap();
+        let mut data = self.bytes.write()?;
         self.transfer(&mut data, offset, bytes, append, cache, u64::MAX, || ())
     }
     pub(super) fn write_limited(
@@ -593,7 +588,7 @@ impl PlainFile {
         limit: u64,
         signal: impl FnOnce(),
     ) -> Result<(usize, u64)> {
-        let mut data = self.bytes.write().unwrap();
+        let mut data = self.bytes.write()?;
         self.transfer(&mut data, offset, bytes, append, None, limit, signal)
     }
     #[allow(clippy::too_many_arguments)] // One original byte transaction plus cache and guest limit/signal policy.
@@ -652,11 +647,7 @@ impl PlainFile {
         append: bool,
         cache: &mut DiskReadCache,
     ) -> Option<Result<(usize, u64)>> {
-        let mut data = match self.bytes.try_write() {
-            Ok(data) => data,
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-            Err(error) => panic!("{error}"),
-        };
+        let mut data = self.bytes.try_write()?;
         if self
             .transaction
             .get()
@@ -679,18 +670,19 @@ impl PlainFile {
             || (),
         ))
     }
-    pub fn register_read(self: &Arc<Self>) -> ReadLease {
-        // Register after an in-progress writer releases the original byte
-        // lock. The lease tracks this read; later byte access uses that lock.
-        let _data = self.bytes.read().unwrap();
-        self.pending.fetch_add(1, Ordering::Acquire);
-        ReadLease { data: self.clone() }
+    pub fn register_read(self: &Arc<Self>) -> Option<ReadLease> {
+        // This is speculative batch admission. Decline before reserving the
+        // OFD if a writer owns the bytes and let normal read work take over.
+        let _data = self.bytes.try_read()?;
+        Some(ReadLease {
+            _data: self.clone(),
+        })
     }
     pub fn copy_up_tmpfs(
         &self,
         quota: &Arc<file_accounting::FileQuota>,
     ) -> Result<storage::FileData> {
-        let bytes = self.bytes.read().unwrap();
+        let bytes = self.bytes.read()?;
         let Bytes::Tmpfs(file) = &*bytes else {
             unreachable!()
         };
@@ -699,7 +691,7 @@ impl PlainFile {
         )))))
     }
     pub fn reserve_tmpfs(&self, offset: u64, end: u64) -> Result<()> {
-        let mut bytes = self.bytes.write().unwrap();
+        let mut bytes = self.bytes.write()?;
         self.check_transaction()?;
         let Bytes::Tmpfs(file) = &mut *bytes else {
             return Err(Errno(95));
@@ -710,7 +702,7 @@ impl PlainFile {
         self.charge.get().map_or(0, |c| c.preallocated())
     }
     pub fn reserve_keep_size(&self, offset: u64, end: u64) -> Result<()> {
-        let mut data = self.bytes.write().unwrap();
+        let mut data = self.bytes.write()?;
         self.check_transaction()?;
         let charge = self.charge.get();
         let growth = charge.map(|c| c.grow(end)).transpose()?.flatten();
@@ -724,7 +716,7 @@ impl PlainFile {
             Bytes::Disk(disk) => {
                 let backing = disk.open(true)?;
                 disk.backing.mark_dirty(1);
-                storage::reserve_backing_range(&backing, offset, end)?;
+                backing.reserve(offset, end)?;
             }
             Bytes::Tmpfs(file) => return file.allocate(offset, end),
         }
@@ -741,7 +733,7 @@ impl PlainFile {
         if !self.tmpfs {
             return self.read_at(offset, page as usize, None);
         }
-        let mut bytes = self.bytes.write().unwrap();
+        let mut bytes = self.bytes.write()?;
         let Bytes::Tmpfs(file) = &mut *bytes else {
             unreachable!()
         };
@@ -752,11 +744,12 @@ impl PlainFile {
         file.fault_page(offset)?;
         file.read(offset, (end - offset) as usize)
     }
-    pub(super) fn has_allocated_after(&self, length: u64) -> bool {
-        matches!(&*self.bytes.read().unwrap(), Bytes::Tmpfs(file) if file.has_allocated_after(length))
+    pub(super) fn has_allocated_after(&self, length: u64) -> Result<bool> {
+        Ok(self.tmpfs
+            && matches!(&*self.bytes.read()?, Bytes::Tmpfs(file) if file.has_allocated_after(length)))
     }
     pub fn truncate(&self, length: u64) -> Result<()> {
-        let mut data = self.bytes.write().unwrap();
+        let mut data = self.bytes.write()?;
         self.check_transaction()?;
         let before = data.len();
         let shrinks = length <= before;
@@ -803,19 +796,19 @@ impl PlainFile {
         Ok(())
     }
     pub(super) fn sync_range(&self, offset: u64, length: u64, flags: u32) -> Result<()> {
-        if let Bytes::Disk(d) = &*self.bytes.read().unwrap() {
-            storage::sync_backing_range(d.open(cfg!(windows))?.as_ref(), offset, length, flags)?;
+        if let Bytes::Disk(d) = &*self.bytes.read()? {
+            d.sync_range(offset, length, flags)?;
         }
         Ok(())
     }
     pub fn sync(&self, data_only: bool) -> Result<()> {
-        if let Bytes::Disk(d) = &*self.bytes.read().unwrap() {
+        if let Bytes::Disk(d) = &*self.bytes.read()? {
             d.sync_content(data_only)?;
         }
         Ok(())
     }
     pub(super) fn sync_dirty(&self) -> Result<()> {
-        let data = self.bytes.read().unwrap();
+        let data = self.bytes.read()?;
         if let Bytes::Disk(d) = &*data {
             if d.backing.dirty.load(Ordering::Relaxed) != 0 {
                 d.sync_content(false)?;
@@ -828,8 +821,8 @@ impl PlainFile {
         if self.host.is_some() {
             return;
         }
-        if let Bytes::Disk(d) = &*self.bytes.read().unwrap() {
-            d.backing.remove_on_drop.store(value, Ordering::Relaxed);
+        if let Some(backing) = &self.backing {
+            backing.remove_on_drop.store(value, Ordering::Relaxed);
         }
     }
 }

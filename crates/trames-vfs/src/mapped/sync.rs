@@ -217,7 +217,7 @@ impl DataSync {
     pub(crate) fn before_truncate(data: &FileData, length: u64) -> Result<Option<Self>> {
         match data {
             FileData::Mapped(mapped)
-                if length == mapped.len() && !mapped.has_allocated_after(length) =>
+                if length == mapped.len() && !mapped.has_allocated_after(length)? =>
             {
                 Ok(None)
             }
@@ -585,8 +585,8 @@ mod tests {
         // A controlled backend supplies deterministic suspension after real
         // writes. The pages exercise the ordinary copied-page writeback path.
         let pages = [
-            FilePage::new(PageStorage::heap(Box::new([1; PAGE_SIZE as usize]))),
-            FilePage::new(PageStorage::heap(Box::new([2; PAGE_SIZE as usize]))),
+            FilePage::new(PageStorage::heap(Box::new([1; PAGE_SIZE as usize]))).unwrap(),
+            FilePage::new(PageStorage::heap(Box::new([2; PAGE_SIZE as usize]))).unwrap(),
         ];
         for (index, page) in pages.iter().enumerate() {
             page.dirty.store(true, Ordering::Relaxed);

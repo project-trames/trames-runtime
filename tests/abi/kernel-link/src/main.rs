@@ -123,6 +123,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(memory::alias);
     arena::isolated(memory::shared_file);
     arena::isolated(file_position);
+    arena::isolated(file_bytes);
     arena::isolated(cache::file);
     arena::isolated(cache::shmem);
     arena::isolated(epoll::admission);
@@ -2928,4 +2929,46 @@ fn file_position() {
     assert_eq!(state.value, 42);
     assert!(file.written(state, 43, false).is_none());
     assert_eq!(file.snapshot(), 43);
+}
+
+fn file_bytes() {
+    use trames_shared::{IoSignal, IoWake};
+    struct Task;
+    impl IoWake for Task {
+        fn wake_io(&self, _: &Arc<IoSignal>) {
+            assert!(!PREEMPT.disabled());
+        }
+    }
+    let data = resource_io::Data::new(alloc::vec![41u8]);
+    let task: Arc<dyn IoWake> = Arc::new(Task);
+    let signal = IoSignal::new(71, Arc::downgrade(&task));
+    let before = arena::remaining();
+    let a = data.read().unwrap();
+    let b = data.try_read().unwrap();
+    assert!(data.try_write().is_none() && !PREEMPT.disabled());
+    assert_eq!(arena::remaining(), before);
+    let scope = resource_io::Scope::enter();
+    assert!(matches!(data.write(), Err(Errno(11))));
+    let pending = scope.finish().unwrap();
+    assert_eq!(pending.progress, 0);
+    let wait = pending.wait;
+    let _watch = wait.subscribe(&signal);
+    drop(a);
+    assert!(!signal.ready() && !wait.ready());
+    drop(b);
+    assert!(signal.ready() && wait.ready());
+    signal.reset();
+    let mut w = data.admit_write().ok().unwrap();
+    assert!(data.try_read().is_none());
+    w.push(42);
+    let scope = resource_io::Scope::enter();
+    assert!(matches!(data.read(), Err(Errno(11))));
+    let reader = scope.finish().unwrap().wait;
+    assert!(!reader.ready());
+    let blocked = data.admit_write().err().unwrap();
+    assert!(!blocked.ready());
+    drop(w);
+    let _late = reader.subscribe(&signal);
+    assert!(reader.ready() && signal.ready() && blocked.ready());
+    assert_eq!(&*data.read().unwrap(), &[41, 42]);
 }
