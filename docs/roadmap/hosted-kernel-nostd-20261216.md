@@ -167,6 +167,8 @@
 
 [第 358 批](../validation/common-kernel-hosted-pty-accounts-20261216.md)管道和 io_uring 共用原有 UID 计费逻辑，终端按全局策略和各挂载编号范围分配，最后一个端点释放时回收编号。
 
+[第 359 批](../validation/common-kernel-hosted-file-transfers-20261216.md)文件传输进度随原请求移动，路径操作用短锁交接，Overlay 并发首次写共享同一份进度，提交只确认本轮已处理的变更。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
