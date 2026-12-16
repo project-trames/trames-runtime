@@ -145,6 +145,8 @@
 
 [第 347 批](../validation/common-kernel-hosted-vfs-device-waits-20261216.md)通用 VFS 复用现有 socket 队列、eventfd 和同步点，分离宿主描述符与 Guest 本地订阅。两种裸目标的完整 VFS 仍未编译通过。
 
+[第 348 批](../validation/common-kernel-hosted-shared-storage-20261216.md)共享文件沿用 Hosted 事务、逻辑长度、稀疏配额和部分写入规则。驻留存储直接复用 CPU 物理页及等待对象，取消默认的 128 MiB 共享文件额度。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
