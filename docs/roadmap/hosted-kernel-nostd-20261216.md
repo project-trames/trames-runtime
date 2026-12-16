@@ -183,6 +183,8 @@
 
 [第 366 批](../validation/common-kernel-hosted-driver-handover-20261216.md)文件布局、进程信息读取和内存回收共用按注册代际选择执行器的逻辑。内存压力监控按原文件描述发布。两种裸目标的 VFS 各剩 76 条编译诊断。
 
+[第 367 批](../validation/common-kernel-hosted-request-handover-20261216.md)文件完成、AIO、FUSE 和进程映像重试共用对象级状态交接。fusectl、debugfs 与 mqueue 在并发建树时各自复用同一个设备编号。两个裸目标的 VFS 各剩 73 条编译诊断。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
