@@ -4,9 +4,12 @@ use super::*;
 use core::{sync::atomic::AtomicBool, sync::atomic::AtomicUsize};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-use std::{sync::Mutex, sync::RwLock};
+use std::sync::RwLock;
 use storage::{DiskObject, Timestamp};
 use trames_platform::fs::FileExt;
+use trames_shared::state::Slot;
+mod position;
+pub(crate) use position::{FilePosition, PositionGuard, Seek};
 mod projection_caps;
 pub(super) use projection_caps::{PreparedCaps, PublishedCaps};
 #[cfg(test)]
@@ -32,7 +35,7 @@ pub(super) struct PlainFile {
     projection_caps: trames_shared::Published<projection_caps::Cache>,
     pending: AtomicUsize,
     mapped: AtomicBool,
-    meta: Mutex<Option<FileMeta>>,
+    meta: Slot<Option<FileMeta>>,
 }
 #[derive(Clone, Copy)]
 pub(super) struct FileMeta {
@@ -41,121 +44,6 @@ pub(super) struct FileMeta {
     pub gid: u32,
     pub mode: u32,
     pub times: [Timestamp; 3],
-}
-/// Original offset/pending transaction, with a lock-free committed observation.
-/// Proc rendering can observe its own OFD while a read holds the transaction.
-/// A relaxed scalar snapshot needs no new guest ordering or mutation authority.
-#[derive(Default)]
-pub(super) struct FilePosition {
-    state: Mutex<PositionState>,
-    committed: AtomicU64,
-    pending_ready: trames_shared::Published<Arc<Readiness>>,
-}
-pub(super) use trames_kernel_files::{PositionState, Seek};
-impl PositionGuard<'_> {
-    pub fn seek(&mut self, kind: Seek, length: u64, offset: i64, whence: u32) -> Result<u64> {
-        use trames_kernel_files::SeekError::*;
-        self.state
-            .seek(kind, length, offset, whence)
-            .map_err(|error| {
-                Errno(match error {
-                    Busy => 11,
-                    Invalid => 22,
-                    NoExtent => 6,
-                })
-            })
-    }
-}
-pub(super) struct PositionGuard<'a> {
-    state: std::sync::MutexGuard<'a, PositionState>,
-    committed: &'a AtomicU64,
-}
-/// A synchronous write has changed data, but has not yet returned success.
-/// Keep dup/read/seek on the existing position readiness while sync runs with
-/// no position or inode lock held. Failure drops the candidate end unchanged.
-pub(super) struct WritePosition {
-    position: Arc<FilePosition>,
-    end: u64,
-    commit: bool,
-}
-impl WritePosition {
-    pub fn complete(mut self) {
-        self.commit = true;
-    }
-}
-impl Drop for WritePosition {
-    fn drop(&mut self) {
-        self.position.finish(self.commit.then_some(self.end));
-    }
-}
-impl core::ops::Deref for PositionGuard<'_> {
-    type Target = PositionState;
-    fn deref(&self) -> &Self::Target {
-        &self.state
-    }
-}
-impl core::ops::DerefMut for PositionGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.state
-    }
-}
-impl Drop for PositionGuard<'_> {
-    fn drop(&mut self) {
-        // Publish before the original mutex unlock. Observers may see the old
-        // committed offset during an operation, never wait on their own read.
-        self.committed.store(self.state.value, Ordering::Relaxed);
-    }
-}
-impl FilePosition {
-    pub fn defer_write(self: &Arc<Self>, state: &mut PositionGuard<'_>, end: u64) -> WritePosition {
-        state
-            .reserve()
-            .expect("write checked the position under this guard");
-        WritePosition {
-            position: self.clone(),
-            end,
-            commit: false,
-        }
-    }
-    pub fn subscribe_pending(&self, signal: &Arc<IoSignal>) -> IoSubscription {
-        self.pending_ready
-            .get_or_publish(Default::default)
-            .subscribe(signal)
-    }
-    pub fn finish(&self, end: Option<u64>) {
-        self.lock().unwrap().finish(end);
-
-        if let Some(ready) = self.pending_ready.get() {
-            ready.notify_locked();
-        }
-    }
-
-    pub fn snapshot(&self) -> u64 {
-        self.committed.load(Ordering::Relaxed)
-    }
-    fn guard<'a>(&'a self, state: std::sync::MutexGuard<'a, PositionState>) -> PositionGuard<'a> {
-        PositionGuard {
-            state,
-            committed: &self.committed,
-        }
-    }
-    pub fn lock(&self) -> std::sync::LockResult<PositionGuard<'_>> {
-        self.state
-            .lock()
-            .map(|state| self.guard(state))
-            .map_err(|error| std::sync::PoisonError::new(self.guard(error.into_inner())))
-    }
-    pub fn try_lock(&self) -> std::sync::TryLockResult<PositionGuard<'_>> {
-        match self.state.try_lock() {
-            Ok(state) => Ok(self.guard(state)),
-            Err(std::sync::TryLockError::WouldBlock) => Err(std::sync::TryLockError::WouldBlock),
-            Err(std::sync::TryLockError::Poisoned(error)) => {
-                Err(std::sync::TryLockError::Poisoned(
-                    std::sync::PoisonError::new(self.guard(error.into_inner())),
-                ))
-            }
-        }
-    }
 }
 pub(super) struct ReadLease {
     data: Arc<PlainFile>,
@@ -284,16 +172,17 @@ impl PlainFile {
             projection_caps: Default::default(),
             pending: AtomicUsize::new(0),
             mapped: AtomicBool::new(false),
-            meta: Mutex::new(None),
+            meta: Slot::default(),
         })
     }
     pub fn activate(&self, initial: FileMeta) {
-        let mut meta = self.meta.lock().unwrap();
-        // A live mirror may survive an aborted cohort; never overwrite its
-        // already-completed effects with stale coordinator fields.
-        if meta.is_none() {
-            *meta = Some(initial);
-        }
+        self.meta.with(|meta| {
+            // A live mirror may survive an aborted cohort; never overwrite its
+            // already-completed effects with stale coordinator fields.
+            if meta.is_none() {
+                *meta = Some(initial);
+            }
+        })
     }
     pub(super) fn begin_transaction(
         &self,
@@ -311,48 +200,73 @@ impl PlainFile {
         Ok(())
     }
     pub fn metadata(&self) -> Option<FileMeta> {
-        *self.meta.lock().unwrap()
+        self.meta.get()
     }
     pub(super) fn patch_metadata(&self, before: FileMeta, after: FileMeta) {
-        let mut meta = self.meta.lock().unwrap();
-        if let Some(meta) = meta.as_mut() {
-            if before.gid != after.gid {
-                meta.gid = after.gid;
-            }
-            if before.mode != after.mode {
-                meta.mode = after.mode;
-            }
-            for i in 0..3 {
-                if before.times[i] != after.times[i] {
-                    meta.times[i] = after.times[i];
+        self.meta.with(|meta| {
+            if let Some(meta) = meta.as_mut() {
+                if before.gid != after.gid {
+                    meta.gid = after.gid;
+                }
+                if before.mode != after.mode {
+                    meta.mode = after.mode;
+                }
+                for i in 0..3 {
+                    if before.times[i] != after.times[i] {
+                        meta.times[i] = after.times[i];
+                    }
                 }
             }
-        }
+        })
     }
     pub fn accessed(&self, relatime: bool) -> Option<FileMeta> {
-        let mut meta = self.meta.lock().unwrap();
-        if let Some(meta) = meta.as_mut() {
+        let now = Timestamp::now();
+        self.meta.with(|meta| {
+            if let Some(meta) = meta.as_mut() {
+                let atime = meta.times[0];
+                if !(relatime
+                    && meta.times[1..]
+                        .iter()
+                        .all(|t| (t.seconds, t.nanos) < (atime.seconds, atime.nanos))
+                    && now.seconds.saturating_sub(atime.seconds) < 86400)
+                {
+                    meta.times[0] = now;
+                }
+            }
+            *meta
+        })
+    }
+    pub fn modified(&self, fsetid: bool, in_group: impl Fn(u32) -> bool) -> Option<FileMeta> {
+        // Group lookup may walk the mount ID map or consult credentials.
+        // Revalidate its key against the live inode after leaving the slot.
+        let mut membership = None;
+        loop {
             let now = Timestamp::now();
-            let atime = meta.times[0];
-            if !(relatime
-                && meta.times[1..]
-                    .iter()
-                    .all(|t| (t.seconds, t.nanos) < (atime.seconds, atime.nanos))
-                && now.seconds.saturating_sub(atime.seconds) < 86400)
-            {
-                meta.times[0] = now;
+            let missing = self.meta.with(|slot| {
+                let Some(meta) = slot else { return Ok(None) };
+                let mut lookup = false;
+                let mask = dac::write_mask(meta.mode, fsetid, || {
+                    if let Some((gid, allowed)) = membership {
+                        if gid == meta.gid {
+                            return allowed;
+                        }
+                    }
+                    lookup = true;
+                    false
+                });
+                if lookup {
+                    return Err(meta.gid);
+                }
+                meta.mode &= !mask;
+                meta.times[1] = now;
+                meta.times[2] = now;
+                Ok(Some(*meta))
+            });
+            match missing {
+                Ok(result) => return result,
+                Err(gid) => membership = Some((gid, in_group(gid))),
             }
         }
-        *meta
-    }
-    pub fn modified(&self, fsetid: bool, in_group: impl FnOnce(u32) -> bool) -> Option<FileMeta> {
-        let mut meta = self.meta.lock().unwrap();
-        if let Some(meta) = meta.as_mut() {
-            meta.mode &= !dac::write_mask(meta.mode, fsetid, || in_group(meta.gid));
-            meta.times[1] = Timestamp::now();
-            meta.times[2] = meta.times[1];
-        }
-        *meta
     }
     // Metadata/quota scans need only a scalar, not a byte-data lock. Relaxed
     // length does not publish file bytes; their access still uses the RwLock.

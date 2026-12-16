@@ -2236,6 +2236,18 @@ mod tests {
         assert_eq!(v.seek(fd, 0, 1), Ok(1));
         v.seek(fd, 0, 0).unwrap();
         assert_eq!(v.read(fd, 1).unwrap(), b"2");
+        let cursor = v
+            .descriptor(fd)
+            .unwrap()
+            .open
+            .borrow()
+            .file_position
+            .clone();
+        assert_eq!(cursor.acquire().unwrap().reserve(), Some(1));
+        // A live reservation requests retry even on the synchronous adapter.
+        assert_eq!(direct.read_attempt(1), Some(Err(Errno(11))));
+        assert_eq!(direct.read(1), Err(Errno(11)));
+        cursor.finish(None);
         assert_eq!(direct.read(1).unwrap(), b"\n");
         assert_eq!(v.read(alias, 1).unwrap(), b"");
         direct.byte_seek(0, 0).unwrap();

@@ -154,10 +154,7 @@ impl Queue {
         line.as_bytes()[start..start + count.min(line.len() - start)].to_vec()
     }
     pub(super) fn read(&self, position: &file_data::FilePosition, count: usize) -> Result<Vec<u8>> {
-        let mut p = position.lock().unwrap();
-        if p.pending() {
-            return Err(Errno(11));
-        }
+        let mut p = position.acquire()?;
         let data = self.status(p.value, count);
         p.value += data.len() as u64;
         Ok(data)

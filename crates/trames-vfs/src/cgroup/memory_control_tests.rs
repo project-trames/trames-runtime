@@ -98,7 +98,7 @@ fn another_limit_writer_wakes_original_request_without_replaying_its_configurati
     let original = v.shared_files().lookup(fd).unwrap().unwrap();
     let pending = waiting(work(&v, fd, b"0"));
     assert!(!pending.ready());
-    assert!(original.open.file_position.lock().unwrap().pending());
+    assert!(original.open.file_position.busy());
     let alias = v
         .open_at(AT_FDCWD, b"/sys/fs/cgroup/a/memory.max", 2 | O_NONBLOCK, 0)
         .unwrap();
@@ -133,7 +133,7 @@ fn cancelling_a_tightening_keeps_its_applied_limit_and_releases_the_original_pos
     let pending = waiting(work(&v, fd, b"0"));
     drop(pending);
     assert_eq!(group.limit(), 0);
-    assert!(!original.open.file_position.lock().unwrap().pending());
+    assert!(!original.open.file_position.busy());
     assert_eq!(original.open.file_position.snapshot(), 0);
     held.wait.finish();
     let reclaim = v

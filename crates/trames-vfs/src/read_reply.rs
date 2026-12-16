@@ -73,7 +73,7 @@ pub(crate) struct FileRead {
 }
 impl FileRead {
     pub(crate) fn begin(file: SharedFd) -> Result<Self> {
-        let mut position = file.open.file_position.lock().unwrap();
+        let mut position = file.open.file_position.acquire()?;
         Self::begin_locked(&file, &mut position)
     }
     pub(crate) fn begin_locked(

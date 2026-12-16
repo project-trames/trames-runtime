@@ -114,7 +114,7 @@ pub(super) fn encode(
     if numbered {
         entries[2..].sort_unstable_by_key(|e| e.0);
     }
-    let mut cursor = position.lock().unwrap();
+    let mut cursor = position.acquire()?;
     let first = if numbered {
         entries.partition_point(|e| e.0 < cursor.value)
     } else {

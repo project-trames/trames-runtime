@@ -4,7 +4,13 @@ use super::*;
 use alloc::sync::Weak;
 
 type Caps = Option<file_caps::FileCaps>;
-pub(super) type Cache = Mutex<BTreeMap<Caps, Weak<PreparedCaps>>>;
+// Preparation is serialized before acquiring byte access. Invalidation
+// has exclusive byte access, so the table always has one structural writer.
+#[derive(Default)]
+pub(super) struct Cache {
+    prepare: operation::Exclusive,
+    entries: trames_shared::state::SingleWriter<BTreeMap<Caps, Weak<PreparedCaps>>>,
+}
 pub(crate) struct PreparedCaps {
     pub file: Arc<PlainFile>,
     caps: Caps,
@@ -23,16 +29,12 @@ impl PlainFile {
         self: &Arc<Self>,
         caps: Caps,
     ) -> Result<Arc<PreparedCaps>> {
+        let cache = self.projection_caps.get_or_publish(Default::default);
+        let _prepare = cache.prepare.for_caller()?;
         let data = self.bytes.read().unwrap();
-        let mut cache = self
-            .projection_caps
-            .get_or_publish(Default::default)
-            .lock()
-            .unwrap();
-        if let Some(prepared) = cache.get(&caps).and_then(Weak::upgrade) {
+        if let Some(prepared) = cache.entries.read().get(&caps).and_then(Weak::upgrade) {
             return Ok(prepared);
         }
-        cache.retain(|_, prepared| prepared.strong_count() != 0);
         let staged = match &*data {
             Bytes::Disk(d) if d.backing._store.is_some() => caps
                 .map(|caps| storage::projection_caps::Staged::new(d.backing.clone(), caps))
@@ -45,7 +47,10 @@ impl PlainFile {
             caps,
             staged,
         });
-        cache.insert(caps, Arc::downgrade(&prepared));
+        cache.entries.edit(|entries| {
+            entries.retain(|_, prepared| prepared.strong_count() != 0);
+            entries.insert(caps, Arc::downgrade(&prepared));
+        });
         Ok(prepared)
     }
 }
@@ -64,7 +69,14 @@ impl PreparedCaps {
         if let Some(staged) = &self.staged {
             if !staged.matches()? {
                 if let Some(cache) = self.file.projection_caps.get() {
-                    cache.lock().unwrap().remove(&self.caps);
+                    cache.entries.edit(|entries| {
+                        if entries
+                            .get(&self.caps)
+                            .is_some_and(|entry| core::ptr::eq(entry.as_ptr(), self))
+                        {
+                            entries.remove(&self.caps);
+                        }
+                    });
                 }
                 return Err(overlay::projection::retry());
             }

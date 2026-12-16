@@ -74,7 +74,7 @@ def kernel_inputs(target, features, *, rebuild_core=False, opt_level=3, full=Fal
             args.extend(['-L', f'dependency={path.parent}'])
             if rebuild_core and name in ('core', 'alloc', 'compiler_builtins'):
                 args.extend(['--extern', f'noprelude:{name}={path}'])
-            if name in ('trames_kernel', 'trames_execution', 'trames_shared', 'trames_memory', 'trames_elf', 'smoltcp'):
+            if name in ('trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_shared', 'trames_memory', 'trames_elf', 'smoltcp'):
                 args.extend(['--extern', f'{name}={path}'])
     expected = {'hashbrown', 'trames_kernel', 'trames_execution', 'trames_kernel_files', 'trames_kernel_net', 'trames_memory', 'trames_shared'}
     if full:

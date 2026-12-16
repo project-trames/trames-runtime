@@ -13,6 +13,11 @@ pub(crate) struct Gate {
     changed: Arc<Readiness>,
 }
 pub(crate) struct Permit(Arc<Gate>);
+impl Permit {
+    pub(crate) fn gate(&self) -> Arc<Gate> {
+        self.0.clone()
+    }
+}
 impl Gate {
     pub(crate) fn try_enter(self: &Arc<Self>) -> Option<Permit> {
         self.state.enter().then(|| Permit(self.clone()))
@@ -108,7 +113,7 @@ impl Exclusive {
                 *state = Ownership::Active;
                 Some(Ok(Claim { owner: self }))
             }
-            Ownership::Contended(owner) => Some(Err(owner.0.clone())),
+            Ownership::Contended(owner) => Some(Err(owner.gate())),
             Ownership::Active => None,
         }) {
             return result;
@@ -120,7 +125,7 @@ impl Exclusive {
                 *state = Ownership::Active;
                 Ok(Claim { owner: self })
             }
-            Ownership::Contended(owner) => Err(owner.0.clone()),
+            Ownership::Contended(owner) => Err(owner.gate()),
             Ownership::Active => {
                 *state = Ownership::Contended(permit.take().unwrap());
                 Err(gate.clone())

@@ -394,11 +394,7 @@ impl DirectFile {
         resources
     }
     fn try_position(&self) -> Option<file_data::PositionGuard<'_>> {
-        match self.position.try_lock() {
-            Ok(position) => Some(position),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-            Err(error) => panic!("{error}"),
-        }
+        self.position.try_acquire()
     }
     pub fn target(&self) -> Option<FileTarget> {
         self.file.clone().map(FileTarget)
@@ -521,9 +517,6 @@ impl DirectFile {
             self.data.epoch_read_into(offset, count, cache, out)?
         } else {
             let mut position = self.try_position()?;
-            if position.pending() {
-                return None;
-            }
             if let Err(e) = Vfs::check_io_range(position.value, count as u64) {
                 return Some(Err(e));
             }
@@ -626,9 +619,6 @@ impl DirectFile {
                 .map(|(n, _)| n)
         } else {
             let mut position = self.try_position()?;
-            if position.pending() {
-                return None;
-            }
             if let Err(e) = Vfs::check_io_range(position.value, bytes.len() as u64) {
                 return Some(Err(e));
             }
@@ -663,9 +653,6 @@ impl DirectFile {
             return Some(Err(Errno(9)));
         }
         let mut position = self.try_position()?;
-        if position.pending() {
-            return None;
-        }
         let length = if matches!(whence, 2..=4) {
             self.data.len()
         } else {
@@ -746,6 +733,30 @@ mod tests {
         vfs.import_file(b"/data", bytes).unwrap();
         let fd = vfs.open_at(AT_FDCWD, b"/data", 2, 0).unwrap();
         (vfs, fd)
+    }
+    #[test]
+    fn explicit_io_bypasses_active_and_parked_duplicate_position() {
+        let (mut v, fd) = memory_file(b"abcdef".to_vec());
+        let dup = v.dup(fd, 0, false).unwrap();
+        let cursor = v
+            .descriptor(fd)
+            .unwrap()
+            .open
+            .borrow()
+            .file_position
+            .clone();
+        let mut current = cursor.acquire().unwrap();
+        current.value = 3;
+        assert_eq!(v.pwrite(dup, b"X", 1), Ok(1));
+        assert_eq!(v.pread(fd, 3, 0).unwrap(), b"aXc");
+        assert_eq!(cursor.snapshot(), 0);
+        let pending = cursor.written(current, 5, true).unwrap();
+        assert_eq!(v.pwrite(fd, b"Y", 2), Ok(1));
+        assert_eq!(v.pread(dup, 3, 0).unwrap(), b"aXY");
+        assert_eq!(cursor.snapshot(), 3);
+        drop(pending);
+        assert_eq!(v.read(dup, 2).unwrap(), b"de");
+        assert_eq!(v.seek(fd, 0, 1), Ok(5));
     }
     #[test]
     fn accepted_setgid_write_uses_caller_groups_and_live_inode_group() {

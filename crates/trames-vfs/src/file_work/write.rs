@@ -28,7 +28,7 @@ struct Position {
 }
 impl Position {
     fn begin(file: SharedFd) -> Result<Self> {
-        let mut position = file.open.file_position.lock().unwrap();
+        let mut position = file.open.file_position.acquire()?;
         let original = position.reserve().ok_or(Errno(11))?;
         drop(position);
         Ok(Self {
@@ -571,7 +571,7 @@ mod tests {
             );
             assert_eq!(file.read_at(0, 20).unwrap(), b"baseab");
             assert_eq!(original.0.open.file_position.snapshot(), 3);
-            assert!(original.0.open.file_position.lock().unwrap().pending());
+            assert!(original.0.open.file_position.busy());
             let next = target(&v, next_fd);
             let command = FileCommand::Write {
                 bytes: b"next".to_vec(),
@@ -624,7 +624,7 @@ mod tests {
             }
             assert_eq!(file.read_at(0, 20).unwrap(), b"baseab");
             assert_eq!(original.0.open.file_position.snapshot(), 6);
-            assert!(!original.0.open.file_position.lock().unwrap().pending());
+            assert!(!original.0.open.file_position.busy());
             assert!(
                 file.begin_transaction().unwrap().is_some(),
                 "cancellation releases only the original writer"
@@ -700,7 +700,7 @@ mod tests {
         assert!(matches!(reply.result, Err(Errno(5))));
         assert_eq!(file.read_at(0, 20).unwrap(), b"baseabcd");
         assert_eq!(original.0.open.file_position.snapshot(), 3);
-        assert!(!original.0.open.file_position.lock().unwrap().pending());
+        assert!(!original.0.open.file_position.busy());
         assert!(
             file.begin_transaction().unwrap().is_some(),
             "sync never retains the foreground data transaction"
@@ -777,7 +777,7 @@ mod tests {
         assert!(direct.read_reply(1, None, &mut cache).is_none());
         assert!(direct.write(b"XX", None, &mut cache).is_none());
         assert_eq!(original.0.open.file_position.snapshot(), 0);
-        assert!(!original.0.open.file_position.lock().unwrap().pending());
+        assert!(!original.0.open.file_position.busy());
         assert_eq!(v.pread(fd, 4, 0).unwrap(), b"base");
         group.set_high(usize::MAX);
         assert_eq!(direct.read(1, None, &mut cache), Some(Ok(b"b".to_vec())));
@@ -820,8 +820,8 @@ mod tests {
                 panic!("copy retains partial output");
             };
             assert_eq!(file.read_at(0, 4).unwrap(), b"abse");
-            assert!(!source.0.open.file_position.lock().unwrap().pending());
-            assert!(!dest.0.open.file_position.lock().unwrap().pending());
+            assert!(!source.0.open.file_position.busy());
+            assert!(!dest.0.open.file_position.busy());
             assert_eq!(v.seek(input, 3, 0), Ok(3));
             assert_eq!(v.seek(output, 3, 0), Ok(3));
             v.pwrite(input, b"wxyz", 0).unwrap();

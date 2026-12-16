@@ -26,6 +26,8 @@ mod memory;
 mod packet;
 #[path = "../../../../crates/trames-memory/src/userfault/pending.rs"]
 mod pending;
+#[path = "../../../../crates/trames-vfs/src/file_data/position.rs"]
+mod position;
 #[path = "../../../../crates/trames-memory/src/region_layout.rs"]
 mod region_layout;
 #[path = "../../../../crates/trames-vfs/src/resource_io.rs"]
@@ -120,6 +122,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(memory::fork);
     arena::isolated(memory::alias);
     arena::isolated(memory::shared_file);
+    arena::isolated(file_position);
     arena::isolated(cache::file);
     arena::isolated(cache::shmem);
     arena::isolated(epoll::admission);
@@ -2866,4 +2869,63 @@ fn diagnostics() -> Result<(), u32> {
         return Err(164);
     }
     Ok(())
+}
+
+fn file_position() {
+    use position::{FilePosition, Seek};
+    use trames_shared::{IoSignal, IoWake};
+    struct Task;
+    impl IoWake for Task {
+        fn wake_io(&self, _: &Arc<IoSignal>) {
+            assert!(!PREEMPT.disabled());
+        }
+    }
+    let file = Arc::new(FilePosition::default());
+    let duplicate = file.clone();
+    let task: Arc<dyn IoWake> = Arc::new(Task);
+    let signal = IoSignal::new(7, Arc::downgrade(&task));
+    let before = arena::remaining();
+    let mut guard = file.acquire().unwrap();
+    assert_eq!(guard.seek(Seek::File, 32, -4, 2), Ok(28));
+    assert_eq!(guard.seek(Seek::File, 32, 32, 4), Err(Errno(6)));
+    assert_eq!(guard.seek(Seek::Basic, 0, -1, 0), Err(Errno(22)));
+    assert_eq!(duplicate.snapshot(), 0);
+    assert!(duplicate.try_acquire().is_none());
+    assert!(duplicate.begin_write(Some(9)).unwrap().1.is_none());
+    assert_eq!(before, arena::remaining());
+    let scope = resource_io::Scope::enter();
+    assert!(matches!(duplicate.acquire(), Err(Errno(11))));
+    let wait = scope.finish().unwrap().wait;
+    assert!(!wait.ready());
+    let _sub = duplicate.subscribe_pending(&signal);
+    drop(guard);
+    assert!(wait.ready() && signal.ready());
+    assert_eq!(file.snapshot(), 28);
+    signal.reset();
+    let (at, state) = file.begin_write(None).unwrap();
+    let receipt = file.written(state.unwrap(), at + 3, true).unwrap();
+    assert!(duplicate.busy() && !signal.ready());
+    assert!(matches!(duplicate.acquire(), Err(Errno(11))));
+    drop(receipt);
+    assert!(signal.ready() && !file.busy());
+    assert_eq!(file.snapshot(), 28);
+    let state = file.acquire().unwrap();
+    file.written(state, 30, true).unwrap().complete();
+    assert_eq!(file.snapshot(), 30);
+    let mut state = file.try_acquire().unwrap();
+    assert_eq!(state.reserve(), Some(30));
+    drop(state);
+    duplicate.finish(Some(31));
+    assert_eq!(file.snapshot(), 31);
+    let mut state = file.acquire().unwrap();
+    state.value = 32;
+    duplicate.publish(36);
+    assert_eq!(file.snapshot(), 31);
+    drop(state);
+    assert_eq!(file.snapshot(), 36);
+    duplicate.publish(42);
+    let state = file.acquire().unwrap();
+    assert_eq!(state.value, 42);
+    assert!(file.written(state, 43, false).is_none());
+    assert_eq!(file.snapshot(), 43);
 }

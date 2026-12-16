@@ -45,10 +45,9 @@ impl Position {
         }
     }
     pub(super) fn try_record(&self, end: u64) -> bool {
-        let mut position = self.file.open.file_position.lock().unwrap();
-        if position.pending() {
+        let Some(mut position) = self.file.open.file_position.try_acquire() else {
             return false;
-        }
+        };
         position.value = end;
         self.end.set(None);
         true
@@ -60,7 +59,7 @@ impl Position {
 impl Drop for Position {
     fn drop(&mut self) {
         if let Some(end) = self.end.get() {
-            self.file.open.file_position.lock().unwrap().value = end;
+            self.file.open.file_position.publish(end);
         }
     }
 }
@@ -100,7 +99,7 @@ impl Io {
         }
         self.blocked.as_ref().is_none_or(|blocked| match blocked {
             Blocked::Fuse(file, command) => !file.waiting_for(command),
-            Blocked::Position(position) => !position.lock().unwrap().pending(),
+            Blocked::Position(position) => !position.busy(),
         })
     }
     pub(super) fn wait_sources(

@@ -35,3 +35,27 @@ fn suspended_plain_file_transaction_declines_direct_writes_and_retains_its_actua
     assert!(pending.wait.ready());
     assert_eq!(file.read_at(0, 4, None).unwrap(), b"page");
 }
+
+#[test]
+fn group_lookup_can_reenter_metadata_and_must_use_the_final_gid() {
+    let file = PlainFile::new(Bytes::Memory(Vec::new()));
+    let before = FileMeta {
+        mode: 0o2640,
+        gid: 1,
+        times: Default::default(),
+    };
+    file.activate(before);
+    let calls = core::cell::Cell::new(0);
+    let result = file
+        .modified(false, |gid| {
+            calls.set(calls.get() + 1);
+            assert_eq!(file.metadata().unwrap().gid, gid);
+            if gid == 1 {
+                file.patch_metadata(before, FileMeta { gid: 2, ..before });
+            }
+            gid == 1
+        })
+        .unwrap();
+    assert_eq!(calls.get(), 2);
+    assert_eq!((result.gid, result.mode), (2, 0o640));
+}

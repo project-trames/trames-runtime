@@ -217,7 +217,14 @@ impl Vfs {
         }
         // Explicit reads bypass f_pos. A duplicate can already own it even
         // when a caller did not use the optional batch conflict check.
-        let mut guard = offset.is_none().then(|| o.file_position.lock().unwrap());
+        let mut guard = if offset.is_none() {
+            let Some(state) = o.file_position.try_acquire() else {
+                return Ok(None);
+            };
+            Some(state)
+        } else {
+            None
+        };
         let start = offset.unwrap_or_else(|| guard.as_ref().unwrap().value);
         Self::check_io_range(start, count as u64)?;
         let size = count.min(usize::try_from(length.saturating_sub(start)).unwrap_or(usize::MAX));

@@ -1614,8 +1614,7 @@ impl DirectFd {
                     .ok_or(Errno(9))?
                     .open
                     .file_position
-                    .lock()
-                    .unwrap();
+                    .acquire()?;
                 let length = if matches!(self.resource, ByteResource::MessageQueue(_)) {
                     80
                 } else {
@@ -1682,31 +1681,30 @@ impl DirectFd {
         Some(match &self.resource {
             ByteResource::Console(console) => console.read(count),
             ByteResource::Pressure(file) => {
-                let mut position = self._file.as_ref()?.open.file_position.lock().unwrap();
-                let bytes = file.read(position.value, count);
-                position.value += bytes.len() as u64;
-                Ok(bytes)
-            }
-            ByteResource::Cgroup(file, Some(caller)) => {
-                let mut position = self
-                    ._file
-                    .as_ref()
-                    .ok_or(Errno(9))
-                    .ok()?
+                self._file
+                    .as_ref()?
                     .open
                     .file_position
-                    .lock()
-                    .unwrap();
-                if position.pending() {
-                    return Some(Err(Errno(11)));
-                }
-                file.cgroup_read(caller, position.value, count)
-                    .and_then(|bytes| {
-                        let bytes = bytes.ok_or(Errno(19))?;
+                    .acquire()
+                    .map(|mut position| {
+                        let bytes = file.read(position.value, count);
                         position.value += bytes.len() as u64;
-                        Ok(bytes)
+                        bytes
                     })
             }
+            ByteResource::Cgroup(file, Some(caller)) => self
+                ._file
+                .as_ref()?
+                .open
+                .file_position
+                .acquire()
+                .and_then(|mut position| {
+                    let bytes = file
+                        .cgroup_read(caller, position.value, count)?
+                        .ok_or(Errno(19))?;
+                    position.value += bytes.len() as u64;
+                    Ok(bytes)
+                }),
             ByteResource::Cgroup(_, None) => return None,
             ByteResource::MessageQueue(q) => {
                 q.read(&self._file.as_ref()?.open.file_position, count)
@@ -1846,11 +1844,7 @@ impl DirectFd {
                     .ok_or(Errno(9))?
                     .open
                     .file_position
-                    .lock()
-                    .unwrap();
-                if position.pending() {
-                    return Err(Errno(11));
-                }
+                    .acquire()?;
                 let count = file.cgroup_write(caller, bytes)?.ok_or(Errno(19))?;
                 position.value = position.value.saturating_add(count as u64);
                 Ok(count)
@@ -2428,13 +2422,16 @@ mod tests {
     #[test]
     fn live_shared_and_owner_interests_share_the_original_limit_and_cursor() {
         let mut v = Vfs::default();
-        // Exercise the 1024-watch limit independently of process EMFILE.
+        // Configure a per-UID budget above the former fixed cap and keep
+        // it separate from this process's descriptor limit.
+        const WATCHES: usize = 1027;
+        v.next_open.epoll_limits.set(WATCHES);
         v.set_descriptor_limit(2048);
         let ep = v.epoll_create(0).unwrap();
         let signal = v.signalfd(-1, 1 << 10, 0).unwrap();
         v.epoll_ctl(ep, 1, signal, 1, 100).unwrap();
         let mut events = Vec::new();
-        for i in 0..1023 {
+        for i in 0..(WATCHES - 1) as u64 {
             let fd = v.eventfd(u32::from(i == 0), 0).unwrap();
             v.epoll_ctl(ep, 1, fd, 1, i).unwrap();
             events.push(fd);

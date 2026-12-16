@@ -47,7 +47,8 @@ pub(super) struct Position {
 }
 impl crate::read_reply::CommitRead for Position {
     fn commit(&mut self, copied: usize) {
-        self.offset.lock().unwrap().value += copied as u64;
+        self.offset
+            .publish(self.offset.snapshot().wrapping_add(copied as u64));
     }
 }
 impl Drop for Position {
@@ -147,7 +148,7 @@ impl DirectoryReply {
         let input = &self.bytes[self.consumed..];
         let name_len = u32::from_le_bytes(input[16..20].try_into().unwrap()) as usize;
         let cookie = u64::from_le_bytes(input[8..16].try_into().unwrap());
-        self.position.offset.lock().unwrap().value = cookie;
+        self.position.offset.publish(cookie);
         self.consumed += (24 + name_len + 7) & !7;
         self.copied += (19 + name_len + 1 + 7) & !7;
     }
@@ -246,7 +247,7 @@ impl FileResult {
             if let Some(position) = position {
                 let end = core::mem::take(&mut position.pending);
                 if end != 0 {
-                    position.offset.lock().unwrap().value = end;
+                    position.offset.publish(end);
                 }
             }
             file.attr.cache.check_error(&file.writeback_seen)?;
@@ -330,7 +331,7 @@ impl FileResult {
                     if sync.is_some() && n != 0 {
                         pos.pending = end;
                     } else {
-                        pos.offset.lock().unwrap().value = end;
+                        pos.offset.publish(end);
                     }
                 }
                 Ok(FileValue::Count(n as u64))
@@ -1108,7 +1109,7 @@ impl File {
             return Ok(None);
         }
         let result = (|| {
-            let mut pos = position.lock().unwrap();
+            let mut pos = position.acquire()?;
             let length = if whence == 2 {
                 u64::from_le_bytes(self.attr.lock().unwrap()[8..16].try_into().unwrap())
             } else {

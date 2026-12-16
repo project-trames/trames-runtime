@@ -82,7 +82,7 @@ impl FileTarget {
         ) && self.positioned_read()
     }
     fn position_busy(&self, command: &FileCommand) -> bool {
-        self.position_command(command) && self.0.open.file_position.lock().unwrap().pending()
+        self.position_command(command) && self.0.open.file_position.busy()
     }
 
     pub fn read_zero_device(&self, copy: impl FnOnce() -> Result<u64>) -> Option<Result<u64>> {
@@ -184,10 +184,7 @@ impl FileTarget {
                         .map(FileValue::Count)
                 });
             }
-            let mut position = open.file_position.lock().unwrap();
-            if position.pending() {
-                return None;
-            }
+            let mut position = open.file_position.try_acquire()?;
             return Some(file.write_local(position.value, bytes, memory).map(|n| {
                 position.value += n;
                 FileValue::Count(n)
@@ -1603,7 +1600,11 @@ impl FileWork {
             let (address, position) = if let Some(address) = offset {
                 (address, None)
             } else {
-                let Some(address) = open.file_position.lock().unwrap().reserve() else {
+                let Some(address) = open
+                    .file_position
+                    .try_acquire()
+                    .and_then(|mut p| p.reserve())
+                else {
                     return Some(Ok(None));
                 };
                 (
@@ -3052,13 +3053,7 @@ impl FileCopy {
                 Ok(n) => n,
                 Err(Errno(11))
                     if !self.io.retained()
-                        && v.descriptor(output)?
-                            .open
-                            .borrow()
-                            .file_position
-                            .lock()
-                            .unwrap()
-                            .pending() =>
+                        && v.descriptor(output)?.open.borrow().file_position.busy() =>
                 {
                     return self.io.wait_position(
                         v,
