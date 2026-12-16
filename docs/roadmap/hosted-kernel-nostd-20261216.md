@@ -119,6 +119,8 @@
 
 [第 334 批](../validation/common-kernel-hosted-fabric-admission-20261216.md)虚拟网络协议推进遇到竞争时订阅原对象，释放执行槽，重试时重新采样事件和期限。
 
+[第 335 批](../validation/common-kernel-hosted-tun-queues-20261216.md)TUN/TAP 发送队列采用通用发布和短临界区，Netlink 与 ioctl 共用动态队列长度，移除独立的字节上限。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
