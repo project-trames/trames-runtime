@@ -55,6 +55,39 @@ fn managed_ip_link_can_roundtrip_netd_noarp_flags_on_both_dispatch_paths() {
     }
 }
 #[test]
+fn tx_queue_ioctl_uses_link_length_and_checks_capability_before_lookup() {
+    for kind in [1, 4] {
+        for direct in [false, true] {
+            let (mut linux, mut memory, fd) = setup(kind);
+            let mut ioctl = |linux: &mut Linux, cmd, name: &[u8], len: i32| {
+                let mut req = [0u8; 40];
+                req[..name.len()].copy_from_slice(name);
+                req[16..20].copy_from_slice(&len.to_le_bytes());
+                memory.write(0x1000, &req).unwrap();
+                let args = [fd as u64, cmd, 0x1000, 0, 0, 0];
+                let result = if direct {
+                    capture(linux).invoke(29, args, &mut memory).unwrap()
+                } else {
+                    linux.syscall(29, args, &mut memory, &mut crate::CapturedOutput::default())
+                };
+                result.map(|_| i32::from_le_bytes(memory.read_array(0x1010).unwrap()))
+            };
+            assert_eq!(ioctl(&mut linux, 0x8942, b"lo", 0), Ok(1000));
+            for size in [0, 321] {
+                assert_eq!(ioctl(&mut linux, 0x8943, b"lo", size), Ok(size));
+                assert_eq!(ioctl(&mut linux, 0x8942, b"lo", 0), Ok(size));
+            }
+            assert_eq!(ioctl(&mut linux, 0x8943, b"missing", -1), Err(Errno(19)));
+            assert_eq!(ioctl(&mut linux, 0x8943, b"lo", -1), Err(Errno(22)));
+            linux.vfs.credentials = trames_vfs::Credentials::user(1000, 1000);
+            assert_eq!(ioctl(&mut linux, 0x8943, b"lo", 1), Err(Errno(1)));
+            assert_eq!(ioctl(&mut linux, 0x8943, b"missing", -1), Err(Errno(1)));
+            assert_eq!(ioctl(&mut linux, 0x8942, b"missing", 0), Err(Errno(19)));
+            assert_eq!(ioctl(&mut linux, 0x8942, b"lo", 0), Ok(321));
+        }
+    }
+}
+#[test]
 fn loopback_rename_and_mtu_share_ioctl_state_and_permissions() {
     for direct in [false, true] {
         let (mut linux, mut memory, fd) = setup(1);

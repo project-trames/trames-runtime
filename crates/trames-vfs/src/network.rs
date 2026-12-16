@@ -357,6 +357,21 @@ impl Vfs {
     pub fn network_carrier(&self, d: &trames_net::Device) -> bool {
         self.network.device_carrier(d)
     }
+    fn require_network_admin(&self) -> Result<()> {
+        if !self
+            .credentials
+            .has_ns_cap(&self.root_network.user_namespace, capabilities::NET_ADMIN)
+        {
+            return Err(Errno(1));
+        }
+        Ok(())
+    }
+    pub fn set_network_tx_queue_len(&self, name: &[u8], length: i32) -> Result<()> {
+        self.require_network_admin()?;
+        self.network
+            .set_tx_queue_len(name, length)
+            .map_err(|e| Errno(e.0))
+    }
     pub fn set_network_device_up(&self, index: u32, up: bool) -> Result<()> {
         self.configure_network_device(index, None, Some(up), None)
     }
@@ -367,12 +382,7 @@ impl Vfs {
         up: Option<bool>,
         mtu: Option<u32>,
     ) -> Result<()> {
-        if !self
-            .credentials
-            .has_ns_cap(&self.root_network.user_namespace, capabilities::NET_ADMIN)
-        {
-            return Err(Errno(1));
-        }
+        self.require_network_admin()?;
         self.network
             .configure_device(index, name, up, mtu)
             .map_err(|e| Errno(e.0))
@@ -383,12 +393,7 @@ impl Vfs {
         address: Option<core::net::Ipv4Addr>,
         prefix: Option<u8>,
     ) -> Result<()> {
-        if !self
-            .credentials
-            .has_ns_cap(&self.root_network.user_namespace, capabilities::NET_ADMIN)
-        {
-            return Err(Errno(1));
-        }
+        self.require_network_admin()?;
         self.network
             .set_device_ipv4(index, address, prefix)
             .map_err(|e| Errno(e.0))
@@ -433,12 +438,7 @@ impl Vfs {
         self.network.loopback_up()
     }
     pub fn set_loopback_up(&self, up: bool) -> Result<()> {
-        if !self
-            .credentials
-            .has_ns_cap(&self.root_network.user_namespace, capabilities::NET_ADMIN)
-        {
-            return Err(Errno(1));
-        }
+        self.require_network_admin()?;
         self.network.set_loopback_up(up).map_err(|e| Errno(e.0))
     }
     pub fn network_links(&self) -> Option<[trames_net::LinkStats; 2]> {

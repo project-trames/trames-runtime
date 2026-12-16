@@ -475,7 +475,7 @@ impl Topology {
                 kind: DeviceKind::Loopback,
                 up: true,
                 mtu: 65536,
-                tx_queue_len: 0,
+                tx_queue_len: 1000,
                 mac: [0; 6],
                 master: None,
                 addresses: if loopback_up {
@@ -1055,6 +1055,13 @@ impl Topology {
                     .addresses
                     .try_reserve(1)
                     .map_err(|_| NetError(12))?;
+            }
+        }
+        // All fallible link checks precede queue replacement, including
+        // moves that carry the original descriptor into another namespace.
+        if let Some(len) = tx_queue_len.filter(|&len| len != old.tx_queue_len) {
+            if let Some(port) = self.tunnel(id, index) {
+                port.resize(len)?;
             }
         }
         if target != id || master.is_some_and(|m| Some(m).filter(|m| *m != 0) != old.master) {

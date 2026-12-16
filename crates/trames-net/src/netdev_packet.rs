@@ -22,8 +22,10 @@ impl Topology {
                 DeviceKind::Tun
             },
         )?;
+        let device = self.devices.get_mut(&(ns, index)).unwrap();
+        device.tx_queue_len = crate::tun::initial_len(tap);
         if !tap {
-            self.devices.get_mut(&(ns, index)).unwrap().mac = [0; 6];
+            device.mac = [0; 6];
         }
         Ok(index)
     }

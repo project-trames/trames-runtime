@@ -684,12 +684,29 @@ impl Linux {
                     | 0x8933
                     | 0x8946
                     | 0x8942
+                    | 0x8943
                     | 0x8927
             ) {
                 return Err(Errno(25));
             }
             let mut entry = [0; 40];
             memory.read(a[2], &mut entry).map_err(|_| Errno(14))?;
+            if matches!(request, 0x8942 | 0x8943) {
+                let name = entry[..15].split(|&c| c == 0 || c == b':').next().unwrap();
+                if request == 0x8943 {
+                    let length = i32::from_le_bytes(entry[16..20].try_into().unwrap());
+                    vfs.set_network_tx_queue_len(name, length)?;
+                } else {
+                    let device = vfs
+                        .network_devices()
+                        .into_iter()
+                        .find(|d| d.name == name)
+                        .ok_or(Errno(19))?;
+                    entry[16..20].copy_from_slice(&device.tx_queue_len.to_le_bytes());
+                    crate::time_read::copy_bytes(memory, a[2], &entry)?;
+                }
+                return Ok(0);
+            }
             let devices = vfs.network_devices();
             let device = if request == 0x8910 {
                 let index = u32::from_le_bytes(entry[16..20].try_into().unwrap());
@@ -748,7 +765,6 @@ impl Linux {
                     crate::time_read::copy_bytes(memory, pointer, &info)?;
                     return Ok(0);
                 }
-                0x8942 => entry[16..20].copy_from_slice(&device.master.unwrap_or(0).to_le_bytes()),
                 0x8927 => {
                     entry[16..32].fill(0);
                     entry[16..18].copy_from_slice(

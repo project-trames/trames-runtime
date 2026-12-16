@@ -307,15 +307,39 @@ impl Network {
         up: Option<bool>,
         mtu: Option<u32>,
     ) -> Result<()> {
+        self.update_link(|graph, ns| graph.device(ns, index), name, up, mtu, None)
+    }
+    pub fn set_tx_queue_len(&self, name: &[u8], length: i32) -> Result<()> {
+        self.update_link(
+            |graph, ns| graph.named(ns, name),
+            None,
+            None,
+            None,
+            Some(length),
+        )
+    }
+    fn update_link(
+        &self,
+        lookup: impl FnOnce(&netdev::Topology, u64) -> Result<Device>,
+        name: Option<&[u8]>,
+        up: Option<bool>,
+        mtu: Option<u32>,
+        queue: Option<i32>,
+    ) -> Result<()> {
         if self.1.native.get().is_some() {
             self.1.root_stack()?;
         }
         let changes = {
             let ns = self.namespace_id();
             let mut graph = self.1.graph.write().unwrap();
-            let before = graph.device(ns, index)?;
+            let before = lookup(&graph, ns)?;
+            let index = before.index;
+            let length = queue
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|_| NetError(22))?;
             let mut changes =
-                graph.change_link(ns, index, name, None, up, None, None, None, mtu)?;
+                graph.change_link(ns, index, name, None, up, None, None, length, mtu)?;
             let after = graph.device(ns, index)?;
             if before.same_link_configuration(&after) {
                 return Ok(());

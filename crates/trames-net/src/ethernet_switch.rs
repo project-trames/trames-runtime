@@ -32,7 +32,12 @@ impl Topology {
         self.spaces[&ns]
             .packets
             .observe_wire(&d.snapshot(), &frame, outgoing, wakes);
-        self.account(ns, index, frame.0.len(), outgoing, false);
+        let dropped = outgoing
+            && d.kind == DeviceKind::Tap
+            && !self
+                .tunnel(ns, index)
+                .is_some_and(|port| port.enqueue(frame.0.to_vec(), frame.outer_protocol(), wakes));
+        self.account(ns, index, frame.0.len(), outgoing, dropped);
         if outgoing {
             return match d.kind {
                 DeviceKind::Loopback => vec![Action::Receive(ns, index, frame)],
@@ -48,12 +53,7 @@ impl Topology {
                             vec![Action::Receive(p.namespace, p.index, frame)]
                         })
                 }
-                DeviceKind::Tap => {
-                    if let Some(p) = self.tunnel(ns, index) {
-                        p.enqueue(frame.0.to_vec(), frame.outer_protocol(), wakes);
-                    }
-                    vec![]
-                }
+                DeviceKind::Tap => vec![],
                 DeviceKind::Bridge => self.ethernet_bridge(ns, index, 0, frame, wakes),
                 DeviceKind::Ethernet => vec![Action::External(ns, index, frame)],
                 _ => vec![],

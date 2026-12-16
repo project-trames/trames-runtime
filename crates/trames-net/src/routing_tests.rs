@@ -904,6 +904,156 @@ fn established_tcp_child_keeps_its_filter_when_listener_changes() {
 }
 
 #[test]
+fn concurrent_tun_attach_publishes_one_device_and_detaches_once() {
+    let n = Network::new(NetworkMode::Full).isolated().unwrap();
+    let tun = n.open_tun();
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|s| {
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            tasks.push(s.spawn(|| {
+                barrier.wait();
+                tun.attach(b"tun%d", 1, true)
+            }));
+        }
+        let mut successes = 0;
+        for task in tasks {
+            match task.join().unwrap() {
+                Ok(name) => {
+                    assert_eq!(name, b"tun0");
+                    successes += 1;
+                }
+                Err(e) => assert_eq!(e, NetError(17)),
+            }
+        }
+        assert_eq!(successes, 1);
+    });
+    let count = || {
+        n.devices()
+            .iter()
+            .filter(|d| d.kind == DeviceKind::Tun)
+            .count()
+    };
+    assert_eq!(count(), 1);
+    drop(tun);
+    assert_eq!(count(), 0);
+}
+#[test]
+fn tun_and_tap_zero_and_short_reads_match_linux_packet_retirement() {
+    for flags in [1, 2, 0x1001, 0x1002] {
+        let n = Network::new(NetworkMode::Full).isolated().unwrap();
+        let tun = n.open_tun();
+        tun.attach(b"queue0", flags, true).unwrap();
+        let index = n
+            .devices()
+            .into_iter()
+            .find(|d| d.name == b"queue0")
+            .unwrap()
+            .index;
+        n.set_device_up(index, true).unwrap();
+        let sender = n.socket(17, 3, 0).unwrap();
+        let target = crate::packet_socket::address(index, 0x0800, 0, [0; 6]);
+        let mut packet = vec![0x45; 257];
+        if flags & 2 != 0 {
+            packet.splice(0..0, [2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 8, 0]);
+        }
+        assert_eq!(tun.read(0), Ok(vec![]));
+        for n in [0, 1, 3, 4, 5] {
+            sender.send_bytes(&packet, 0, Some(&target)).unwrap();
+            let pi = flags & 0x1000 == 0;
+            if n == 0 {
+                assert_eq!(tun.read(0), Ok(vec![]));
+                let mut full = if pi { vec![0, 0, 8, 0] } else { vec![] };
+                full.extend_from_slice(&packet);
+                assert_eq!(tun.read(2048), Ok(full));
+            } else if pi && n < 4 {
+                assert_eq!(tun.read(n), Err(NetError(22)));
+            } else {
+                let mut short = if pi { vec![1, 0, 8, 0] } else { vec![] };
+                short.extend_from_slice(&packet[..n - short.len()]);
+                assert_eq!(tun.read(n), Ok(short));
+            }
+            assert_eq!(tun.read(2048), Err(NetError(11)));
+        }
+    }
+}
+#[test]
+fn tun_and_tap_queue_length_follows_netlink_resize_and_persistent_reopen() {
+    for (flags, default) in [(0x1001, 500u32), (0x1002, 1000)] {
+        let n = Network::new(NetworkMode::Full).isolated().unwrap();
+        let tun = n.open_tun();
+        let name = b"queue0";
+        tun.attach(name, flags, true).unwrap();
+        let device = || n.devices().into_iter().find(|d| d.name == name).unwrap();
+        let index = device().index;
+        assert_eq!(device().tx_queue_len, default);
+        n.set_device_up(index, true).unwrap();
+        let control = n.socket(16, 3, 0).unwrap();
+        let resize = |length: u32, conflict: bool| {
+            let mut data = vec![0; 16];
+            data[4..8].copy_from_slice(&index.to_le_bytes());
+            attr(&mut data, 13, &length.to_le_bytes());
+            if conflict {
+                attr(&mut data, 3, b"lo\0");
+            }
+            wire(&control, 19, 0, &data, true, None)
+        };
+        let sender = n.socket(17, 3, 0).unwrap();
+        let target = crate::packet_socket::address(index, 0x0800, 0, [0; 6]);
+        let send = |i: u32| {
+            let mut packet = vec![0; 1300];
+            packet[0] = 0x45;
+            packet[1296..].copy_from_slice(&i.to_be_bytes());
+            if flags & 2 != 0 {
+                packet.splice(0..0, [2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 8, 0]);
+            }
+            assert_eq!(
+                sender.send_bytes(&packet, 0, Some(&target)),
+                Ok(packet.len())
+            );
+        };
+        for (limit, after) in [
+            (default, None),
+            (5, None),
+            (640, None),
+            (6, Some(2)),
+            (3, Some(8)),
+            (0, None),
+        ] {
+            if limit != default {
+                assert_eq!(resize(limit, false), 0);
+            }
+            assert_eq!(device().tx_queue_len, limit);
+            let drops = device().stats.tx_dropped;
+            for i in 0..limit + 2 {
+                send(i);
+            }
+            assert_eq!(device().stats.tx_dropped, drops + 2);
+            assert_eq!(resize(0, true), -17);
+            assert_eq!(device().tx_queue_len, limit);
+            if let Some(next) = after {
+                n.set_tx_queue_len(name, next as i32).unwrap();
+            }
+            assert_eq!(tun.poll(1).0, u16::from(limit != 0));
+            for i in 0..limit.min(after.unwrap_or(limit)) {
+                let bytes = tun.read(2000).unwrap();
+                assert_eq!(&bytes[bytes.len() - 4..], &i.to_be_bytes());
+            }
+            assert_eq!(tun.read(2000), Err(NetError(11)));
+        }
+        tun.set_persist(true).unwrap();
+        drop(tun);
+        n.set_tx_queue_len(name, 1).unwrap();
+        let reopened = n.open_tun();
+        reopened.attach(name, flags, true).unwrap();
+        send(7);
+        send(8);
+        let record = reopened.read(2000).unwrap();
+        assert_eq!(&record[record.len() - 4..], &7u32.to_be_bytes());
+        assert_eq!(reopened.read(2000), Err(NetError(11)));
+    }
+}
+#[test]
 fn moved_tun_queue_preserves_packets_and_delivers_udp_in_destination() {
     let root = Network::new(NetworkMode::Full);
     let source = root.isolated().unwrap();
