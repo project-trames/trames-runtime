@@ -185,6 +185,8 @@
 
 [第 367 批](../validation/common-kernel-hosted-request-handover-20261216.md)文件完成、AIO、FUSE 和进程映像重试共用对象级状态交接。fusectl、debugfs 与 mqueue 在并发建树时各自复用同一个设备编号。两个裸目标的 VFS 各剩 73 条编译诊断。
 
+[第 368 批](../validation/common-kernel-hosted-private-store-20261216.md)原 VFS 将宿主路径移入私有磁盘适配器，复用同一份清单、权限记录和日志恢复逻辑。两个裸目标的 VFS 各剩 69 条编译诊断。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
