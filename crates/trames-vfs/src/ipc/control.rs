@@ -31,8 +31,7 @@ impl LocalConnection {
         self.client.check_connect()?;
         let peer = self.peer.upgrade().ok_or(Errno(111))?;
         if self.client.kind == 2 {
-            *self.client.datagram_peer.borrow_mut() = Arc::downgrade(&peer);
-            *self.client.peer_name.borrow_mut() = Some(peer.name.clone());
+            self.client.peer.replace(Some(Peer::new(&peer)));
             self.client
                 .datagram_connected
                 .store(true, Ordering::Release);
@@ -45,15 +44,15 @@ impl LocalConnection {
         }
         let accepted = LocalResource::allocate(
             self.client.kind,
-            peer.credentials.borrow().clone(),
+            peer.credentials.with(|ids| ids.clone()),
             peer.network.clone(),
             peer.ownership.clone(),
             peer.domain.clone(),
         )?;
-        *self.client.credentials.borrow_mut() = self.identity.clone();
-        *accepted.name.borrow_mut() = peer.name.borrow().clone();
-        *accepted.timeouts.borrow_mut() = *peer.timeouts.borrow();
-        accepted.linger.set(peer.linger.get());
+        self.client.credentials.replace(self.identity.clone());
+        accepted.publish_bound_name(peer.bound_address().to_vec());
+        accepted.timeouts.replace(peer.timeouts.get());
+        accepted.linger.replace(peer.linger.get());
         accepted.set_reuse(16, peer.reuse(16))?;
         let timestamp = peer.timestamp.load(Ordering::Relaxed);
         if timestamp != 0 {
@@ -101,19 +100,6 @@ impl LocalOperation {
         })
     }
 }
-impl LocalNamespace {
-    fn bind_abstract(&mut self, name: &[u8], socket: &Arc<LocalResource>) -> bool {
-        let binding = self
-            .abstract_names
-            .entry((socket.kind, name.to_vec()))
-            .or_default();
-        if binding.strong_count() != 0 {
-            return false;
-        }
-        *binding = Arc::downgrade(socket);
-        true
-    }
-}
 impl Vfs {
     pub(crate) fn local_bind_core(
         &mut self,
@@ -136,26 +122,18 @@ impl Vfs {
         bytes: &[u8],
     ) -> Result<()> {
         let _transition = socket.transition.lock().unwrap();
-        if socket.name.borrow().len() != 2 {
+        if socket.name.get().is_some() {
             return Err(Errno(22));
         }
-        let name = if bytes == [1, 0] {
-            let mut ns = socket.namespace.borrow_mut();
-            (0..1 << 20)
-                .find_map(|_| {
-                    let id = ns.next_autobind;
-                    ns.next_autobind = (id + 1) & 0xfffff;
-                    let mut name = vec![1, 0, 0];
-                    name.extend_from_slice(format!("{id:05x}").as_bytes());
-                    ns.bind_abstract(&name, socket).then_some(name)
-                })
-                .ok_or(Errno(28))?
+        let ns = &socket.network.local;
+        let claim = |key| ns.abstract_names.claim(key, Arc::downgrade(socket));
+        let (name, entry) = if bytes == [1, 0] {
+            ns.auto.claim(socket.kind, claim).map_err(|e| Errno(e.0))?
         } else {
             let (name, abstract_) = Self::local_address(bytes)?;
             if abstract_ {
-                if !socket.namespace.borrow_mut().bind_abstract(&name, socket) {
-                    return Err(Errno(98));
-                }
+                let key = UnixKey::abstract_name(socket.kind, &name).map_err(|e| Errno(e.0))?;
+                (name, claim(key).ok_or(Errno(98))?)
             } else {
                 let (p, fuse) =
                     self.capture_fuse_path(AT_FDCWD, &name[2..name.len() - 1], false)?;
@@ -175,8 +153,8 @@ impl Vfs {
                 drop(_transition);
                 return self.local_bind_resolved(socket, name, p, trailing);
             }
-            name
         };
+        assert!(socket.abstract_binding.set(Box::new(entry)).is_ok());
         socket.publish_bound_name(name);
         Ok(())
     }
@@ -188,7 +166,7 @@ impl Vfs {
         trailing: bool,
     ) -> Result<()> {
         let _transition = socket.transition.lock().unwrap();
-        if socket.name.borrow().len() != 2 {
+        if socket.name.get().is_some() {
             return Err(Errno(22));
         }
         match self.node(&path) {
@@ -230,10 +208,7 @@ impl LocalResource {
         self.publish_bound_name(name);
     }
     pub(crate) fn publish_bound_name(&self, name: Vec<u8>) {
-        *self.name.borrow_mut() = name;
-        // Packets queued before bind retain their original unbound address.
-        // Future sends share a new immutable source snapshot.
-        *self.datagram_source.borrow_mut() = None;
+        assert!(self.name.set(name).is_ok(), "Unix bind published once");
     }
 }
 impl Vfs {
@@ -244,12 +219,12 @@ impl Vfs {
     ) -> Result<Arc<LocalResource>> {
         let (name, abstract_) = Self::local_address(bytes)?;
         let peer = if abstract_ {
+            let key = UnixKey::abstract_name(socket.kind, &name).map_err(|e| Errno(e.0))?;
             socket
-                .namespace
-                .borrow()
+                .network
+                .local
                 .abstract_names
-                .get(&(socket.kind, name))
-                .and_then(alloc::sync::Weak::upgrade)
+                .lookup(&key)
                 .ok_or(Errno(111))?
         } else {
             let p = self.resolve_final(-100, &name[2..name.len() - 1], true)?;
@@ -272,10 +247,9 @@ impl Vfs {
                 .landlock
                 .allows_scope(&peer.domain, landlock::ABSTRACT_UNIX_SOCKET)
             && !(socket.kind == 2
-                && alloc::sync::Weak::ptr_eq(
-                    &socket.datagram_peer.borrow(),
-                    &Arc::downgrade(&peer),
-                ))
+                && socket
+                    .datagram_peer()
+                    .is_some_and(|expected| Arc::ptr_eq(&expected, &peer)))
         {
             return Err(Errno(1));
         }

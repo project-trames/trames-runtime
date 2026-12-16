@@ -2736,11 +2736,7 @@ impl Vfs {
                     ));
                 }
                 if parts.len() == i + 2 && key == b"net" {
-                    let network = p
-                        .namespaces
-                        .net
-                        .upgrade()
-                        .map(|ns| ns.network.borrow().clone());
+                    let network = p.namespaces.net.upgrade().map(|ns| ns.stack());
                     let info = network.as_ref().and_then(|n| n.info());
                     return Ok(match parts[i + 1] {
                         name @ (b"ip_tables_names" | b"ip6_tables_names") => {
@@ -3513,7 +3509,7 @@ impl Vfs {
                         if p.namespaces
                             .net
                             .upgrade()
-                            .is_some_and(|ns| ns.network.borrow().has_guest_transport())
+                            .is_some_and(|ns| ns.stack().has_guest_transport())
                         {
                             names.extend([b"snmp".to_vec(), b"netstat".to_vec()]);
                         }

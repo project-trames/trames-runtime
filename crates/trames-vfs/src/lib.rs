@@ -1149,7 +1149,7 @@ impl Vfs {
     fn empty(fs: FsHandle) -> Self {
         let pid_ns = PidNamespace::default();
         let root_network = Arc::new(linux_namespace::RootNetwork::default());
-        let network = root_network.network.borrow().clone();
+        let network = root_network.stack();
         let mount_registry = mounts::Registry::default();
         let mut context = FsContext::default();
         context.paths.registry = mount_registry.clone();

@@ -3,7 +3,11 @@
 use super::*;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-struct Identity(AtomicBool);
+struct Identity {
+    live: AtomicBool,
+    domain: Arc<()>,
+    endpoint: WeakSocket,
+}
 
 pub(crate) use crate::operation::{Gate as BindLock, Permit as BindLease};
 
@@ -13,12 +17,7 @@ impl PathBinding {
     pub(super) fn is_live(&self) -> bool {
         self.0
             .upgrade()
-            .is_some_and(|id| id.0.load(Ordering::Relaxed))
-    }
-    fn key(&self) -> usize {
-        // Opaque routing key only; never dereferenced or exposed to the guest.
-        // A retained Weak keeps this allocation's address from being reused.
-        self.0.as_ptr() as usize
+            .is_some_and(|id| id.live.load(Ordering::Relaxed))
     }
 }
 
@@ -26,35 +25,30 @@ impl PathBinding {
 /// including after unshare/setns(CLONE_NEWNET):
 /// pathname sockets belong to the filesystem, unlike abstract socket names.
 #[derive(Clone, Default)]
-pub(crate) struct PathBindings(Arc<SharedCell<BTreeMap<usize, alloc::sync::Weak<LocalResource>>>>);
+pub(crate) struct PathBindings(Arc<()>);
 impl PathBindings {
     pub(super) fn bind(&self, socket: &Arc<LocalResource>) -> OwnedBinding {
-        let identity = Arc::new(Identity(AtomicBool::new(true)));
-        let binding = OwnedBinding {
-            identity,
-            routes: self.clone(),
+        OwnedBinding {
+            identity: Arc::new(Identity {
+                live: AtomicBool::new(true),
+                domain: self.0.clone(),
+                endpoint: Arc::downgrade(socket),
+            }),
             inode: None,
             usage: None,
-        };
-        self.0
-            .borrow_mut()
-            .insert(binding.path().key(), Arc::downgrade(socket));
-        binding
+        }
     }
     pub(super) fn resolve(&self, path: &PathBinding) -> Option<Arc<LocalResource>> {
-        if !path.is_live() {
+        let binding = path.0.upgrade()?;
+        if !Arc::ptr_eq(&binding.domain, &self.0) || !binding.live.load(Ordering::Relaxed) {
             return None;
         }
-        self.0
-            .borrow()
-            .get(&path.key())
-            .and_then(alloc::sync::Weak::upgrade)
+        binding.endpoint.upgrade()
     }
 }
 
 pub(super) struct OwnedBinding {
     identity: Arc<Identity>,
-    routes: PathBindings,
     // FUSE's inode cache is weak. A live socket retains its original inode so
     // later LOOKUPs and hard links recover this binding, rather than an empty
     // socket inode with the same daemon nodeid.
@@ -75,10 +69,9 @@ impl OwnedBinding {
 impl Drop for OwnedBinding {
     fn drop(&mut self) {
         // A concurrent liveness reader may temporarily retain the identity.
-        // Its Arc must not keep a closed binding alive. This flag is not a
-        // byte-publication barrier; routing is protected by its object lock.
-        self.identity.0.store(false, Ordering::Relaxed);
-        self.routes.0.borrow_mut().remove(&self.path().key());
+        // Its Arc must not keep a closed binding alive. The domain and
+        // weak endpoint are immutable and never redirected during rebind.
+        self.identity.live.store(false, Ordering::Relaxed);
     }
 }
 
@@ -105,6 +98,32 @@ mod tests {
     }
 
     #[test]
+    fn abstract_binding_and_proc_membership_end_at_the_original_close() {
+        let mut v = Vfs::default();
+        let name = b"\x01\0\0abc\0";
+        let key = UnixKey::abstract_name(2, name).unwrap();
+        let first = v.new_local(2).unwrap();
+        let other = v.new_local(2).unwrap();
+        let stream = v.new_local(1).unwrap();
+        let ns = first.network.clone();
+        let names = &ns.local.abstract_names;
+        v.local_bind(&first, name).unwrap();
+        v.local_bind(&stream, name).unwrap();
+        assert_eq!(v.local_bind(&other, name), Err(Errno(98)));
+        assert!(Arc::ptr_eq(&names.lookup(&key).unwrap(), &first.core));
+        assert_eq!(ns.local.sockets.snapshot().len(), 3);
+        let old_name = first.name.clone();
+        drop(first);
+        assert!(names.lookup(&key).is_none());
+        assert_eq!(ns.local.sockets.snapshot().len(), 2);
+        v.local_bind(&other, name).unwrap();
+        assert!(Arc::ptr_eq(&names.lookup(&key).unwrap(), &other.core));
+        assert_eq!(old_name.get().unwrap(), name);
+        drop((other, stream));
+        assert!(names.snapshot().is_empty() && ns.local.sockets.snapshot().is_empty());
+    }
+
+    #[test]
     fn shared_identity_readers_do_not_extend_closed_socket_lifetime() {
         fn send_sync<T: Send + Sync>() {}
         send_sync::<PathBinding>();
@@ -121,7 +140,7 @@ mod tests {
             ready_tx.send(()).unwrap();
             closed_rx.recv().unwrap();
             assert!(!reader.is_live());
-            assert!(!retained_identity.0.load(Ordering::Relaxed));
+            assert!(!retained_identity.live.load(Ordering::Relaxed));
         });
         ready_rx.recv().unwrap();
         assert!(Arc::ptr_eq(
@@ -132,7 +151,7 @@ mod tests {
         assert!(weak.upgrade().is_none());
         assert!(!binding.is_live());
         assert!(v.path_bindings.resolve(&binding).is_none());
-        assert!(v.path_bindings.0.borrow().is_empty());
+        assert!(PathBindings::default().resolve(&binding).is_none());
         closed_tx.send(()).unwrap();
         thread.join().unwrap();
         // The stale inode still exists; the pathname is not implicitly unlinked.
@@ -149,15 +168,21 @@ mod tests {
         let mut v = Vfs::default();
         let socket = v.new_local(1).unwrap();
         let limits = v.fs.borrow().limits;
+        let domains = Arc::strong_count(&v.path_bindings.0);
         v.fs.borrow_mut().limits.nodes = 0;
         assert_eq!(v.local_bind(&socket, &address(b"/socket")), Err(Errno(28)));
-        assert!(v.path_bindings.0.borrow().is_empty());
+        assert_eq!(Arc::strong_count(&v.path_bindings.0), domains);
         assert!(socket.pathname_binding.get().is_none());
-        assert_eq!(*socket.name.borrow(), [1, 0]);
+        assert_eq!(socket.bound_address(), [1, 0]);
         v.fs.borrow_mut().limits = limits;
         v.local_bind(&socket, &address(b"/socket")).unwrap();
         assert!(path(&v, b"/socket").is_live());
-        assert_eq!(v.path_bindings.0.borrow().len(), 1);
+        let binding = path(&v, b"/socket");
+        assert!(PathBindings::default().resolve(&binding).is_none());
+        assert!(Arc::ptr_eq(
+            &v.path_bindings.resolve(&binding).unwrap(),
+            &socket.core
+        ));
     }
 
     #[test]
@@ -247,7 +272,7 @@ mod tests {
         v.unlink_at(AT_FDCWD, b"/socket", false).unwrap();
         let new = listener(&mut v, b"/socket");
         let new_binding = path(&v, b"/socket");
-        assert_ne!(old_binding.key(), new_binding.key());
+        assert!(!old_binding.0.ptr_eq(&new_binding.0));
         let c1 = v.new_local(1).unwrap();
         let c2 = v.new_local(1).unwrap();
         v.local_connect(&c1, &address(b"/alias")).unwrap();

@@ -57,11 +57,11 @@ impl SenderWake for Wake {
 #[derive(Default)]
 pub(super) struct Namespace {
     next: u64,
-    auto: u32,
+    auto: channel::Autobind,
     tcp: tcp::Ports,
     flights: RefCell<alloc::collections::BTreeMap<u32, Weak<Cell<usize>>>>,
     pub(super) sequence: u64,
-    names: Vec<Weak<Socket>>,
+    names: trames_kernel::registry::Registry<channel::UnixKey, Weak<Socket>>,
     ports: Vec<Weak<Socket>>,
 }
 
@@ -100,7 +100,7 @@ pub(super) struct Socket {
     tcp: Option<tcp::Endpoint>,
     pub(super) attributes: metadata::Local,
     name: Rc<RefCell<Vec<u8>>>,
-    inode: Cell<Option<u64>>,
+    registration: RefCell<Option<alloc::boxed::Box<address::Registration>>>,
     binding: Cell<bool>,
     listener: RefCell<Option<Listener>>,
     pending_accept: Cell<bool>,
@@ -151,7 +151,7 @@ impl Namespace {
             } else {
                 vec![1, 0]
             })),
-            inode: Cell::new(None),
+            registration: Default::default(),
             binding: Cell::new(false),
             listener: Default::default(),
             pending_accept: Cell::new(false),

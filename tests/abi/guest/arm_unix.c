@@ -12,6 +12,74 @@ struct cred { word len; int level,type,pid,uid,gid; };
 static const char name[]={1,0,0,'t','r',0,'m',0};
 static char data[24576],out[24576];
 
+static int pathname(int store){
+    // Native runs in an empty private directory. The launch archive is
+    // read-only and supplies an empty tmp mountpoint. A store run uses it
+    // directly to exercise deferred publication after the inode commit.
+    if(!store){
+        long r=call(34,-100,"work",0700);
+        if(r==-30){
+            check(!six(40,"tmpfs","tmp","tmpfs",0,0,0));
+            check(!call(49,"tmp",0,0));
+        }else{
+            check(!r&&!call(49,"work",0,0));
+        }
+    }else check(!call(49,"tmp",0,0));
+    const char path[]={1,0,'s',0},alias[]={1,0,'h',0};
+    long first=create(2),second=create(2),client=create(2);
+    check(first>=0&&second>=0&&client>=0);
+    check(!call(200,first,path,sizeof path));
+    check(!six(37,-100,"s",-100,"h",0,0));
+    check(!call(35,-100,"s",0));
+    check(!call(200,second,path,sizeof path));
+    check(six(206,client,"a",1,0,alias,sizeof alias)==1);
+    check(six(206,client,"b",1,0,path,sizeof path)==1);
+    check(receive(first,out,1,64)==1&&out[0]=='a');
+    check(receive(second,out,1,64)==1&&out[0]=='b');
+    closefd(first);
+    check(six(206,client,"c",1,0,alias,sizeof alias)==-111);
+    check(six(206,client,"d",1,0,path,sizeof path)==1);
+    check(receive(second,out,1,64)==1&&out[0]=='d');
+    closefd(second);closefd(client);
+    return 0;
+}
+static int registry(void){
+    unsigned char exact[110]={1,0,0,'t','m','s',0,1};
+    int first=create(2),shorter=create(2),other=create(1),next=create(2);
+    check(first>=0&&shorter>=0&&other>=0&&next>=0);
+    check(!call(200,first,exact,sizeof exact));
+    check(!call(200,shorter,exact,sizeof exact-1));
+    check(!call(200,other,exact,sizeof exact));
+    check(call(200,next,exact,sizeof exact)==-98);
+    closefd(first);
+    check(!call(200,next,exact,sizeof exact));
+    int fds[96];
+    unsigned char names[96][8];
+    for(int i=0;i<96;i++){
+        fds[i]=create(2);
+        check(fds[i]>=0&&!call(200,fds[i],exact,2));
+        unsigned len=8;
+        check(!call(204,fds[i],names[i],&len)&&len==8);
+        check(names[i][0]==1&&!names[i][1]&&!names[i][2]);
+        for(int j=0;j<i;j++){
+            int k=3;
+            while(k<8&&names[i][k]==names[j][k])k++;
+            check(k<8);
+        }
+    }
+    for(int i=0;i<96;i+=2){
+        closefd(fds[i]);
+        fds[i]=create(2);
+        check(fds[i]>=0&&!call(200,fds[i],names[i],8));
+    }
+    for(int i=95;i>=0;i--){
+        check(six(206,next,"x",1,0,names[i],8)==1);
+        check(receive(fds[i],out,1,64)==1&&out[0]=='x');
+        closefd(fds[i]);
+    }
+    closefd(next);closefd(other);closefd(shorter);
+    return 0;
+}
 static int basics(void){
     int p[2],v=-1,len=4;
     check(call(198,1,1,42)==-93);
@@ -521,6 +589,9 @@ int main(int argc,char **argv){
         case 'A':return interrupt(2);
         case 'B':return reset_pending();
         case 'C':return socket_buffers();
+        case 'D':return registry();
+        case 'E':return pathname(0);
+        case 'F':return pathname(1);
         case 's':return errors();
         case 't':return pass_socket();
         case 'u':return signal_mask();

@@ -160,6 +160,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(identity::publication);
     arena::isolated(memory::task_copies);
     arena::isolated(memory::query_resume);
+    arena::isolated(unix_registry);
     arena::isolated(packet::dns);
     arena::isolated(packet::udp);
     arena::isolated(packet::tcp);
@@ -359,6 +360,29 @@ fn driver_handover() {
     drop(sub);
     drop(trigger);
     assert!(!domain.monitored() && !PREEMPT.disabled());
+}
+
+fn unix_registry() {
+    use trames_kernel::{
+        net::channel::{Autobind, UnixKey},
+        registry::Registry,
+    };
+    let names = Registry::default();
+    let a = Arc::new(7);
+    let key = UnixKey::abstract_name(2, b"\x01\0\x0000000").unwrap();
+    let binding = names.claim(key, Arc::downgrade(&a)).unwrap();
+    let b = Arc::new(8);
+    let auto = Autobind::default();
+    let (address, second) = auto
+        .claim(2, |candidate| names.claim(candidate, Arc::downgrade(&b)))
+        .unwrap();
+    assert_eq!(address, b"\x01\0\x0000001");
+    drop(a);
+    let next = names.claim(key, Arc::downgrade(&b)).unwrap();
+    drop(binding);
+    assert!(Arc::ptr_eq(&names.lookup(&key).unwrap(), &b));
+    drop((next, second));
+    assert!(names.snapshot().is_empty() && !PREEMPT.disabled());
 }
 
 fn transaction() -> Result<(), u32> {

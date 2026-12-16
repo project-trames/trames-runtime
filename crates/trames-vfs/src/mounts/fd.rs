@@ -460,7 +460,7 @@ impl Vfs {
         let pid =
             (ctx.kind == Kind::Proc).then(|| core::mem::replace(&mut self.pid_ns, ctx.pid.clone()));
         let net = if ctx.kind == Kind::Sysfs {
-            let network = ctx.net.network.borrow().clone();
+            let network = ctx.net.stack();
             Some((
                 core::mem::replace(&mut self.root_network, ctx.net.clone()),
                 core::mem::replace(&mut self.network, network),

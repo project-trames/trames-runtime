@@ -40,6 +40,7 @@ pub mod memory;
 mod publication;
 pub use publication::Published;
 pub mod queue;
+pub mod registry;
 pub mod spin;
 pub mod state;
 pub mod sync;

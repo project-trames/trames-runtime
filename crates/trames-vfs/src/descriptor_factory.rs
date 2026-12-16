@@ -418,7 +418,7 @@ impl DescriptorFactory {
                             {
                                 return Err(trames_net::NetError(1));
                             }
-                            Ok(ns.network.borrow().clone())
+                            Ok(ns.stack())
                         }
                         _ => Err(trames_net::NetError(22)),
                     }?;

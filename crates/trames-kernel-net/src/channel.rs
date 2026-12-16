@@ -55,10 +55,64 @@ pub struct Received<R> {
     pub options: [u32; 2],
 }
 
+const SUN_PATH: usize = 108;
+/// Abstract names include all bytes and their exact length. Pathname
+/// lookup uses the filesystem's inode identity after resolving aliases.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub enum UnixKey {
+    Inode(u64),
+    Abstract {
+        kind: u32,
+        len: u8,
+        path: [u8; SUN_PATH],
+    },
+}
+impl UnixKey {
+    pub fn abstract_name(kind: u32, name: &[u8]) -> Result<Self> {
+        if !name.starts_with(&[1, 0, 0]) || name.len() > SUN_PATH + 2 {
+            return Err(NetError(22));
+        }
+        let mut path = [0; SUN_PATH];
+        let len = name.len() - 2;
+        path[..len].copy_from_slice(&name[2..]);
+        Ok(Self::Abstract {
+            kind,
+            len: len as u8,
+            path,
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct Autobind(core::sync::atomic::AtomicU32);
+impl Autobind {
+    /// A complete pass over the Linux five-hex-digit namespace. Competing
+    /// callers can move the starting cursor but cannot skip a candidate.
+    pub fn claim<T>(
+        &self,
+        kind: u32,
+        mut reserve: impl FnMut(UnixKey) -> Option<T>,
+    ) -> Result<(Vec<u8>, T)> {
+        let first = self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let mut name = [1, 0, 0, 0, 0, 0, 0, 0];
+        for offset in 0..(1 << 20) {
+            let mut value = first.wrapping_add(offset);
+            for byte in name[3..].iter_mut().rev() {
+                *byte = b"0123456789abcdef"[(value & 15) as usize];
+                value >>= 4;
+            }
+            if let Some(binding) = reserve(UnixKey::abstract_name(kind, &name)?) {
+                return Ok((name.to_vec(), binding));
+            }
+        }
+        Err(NetError(28))
+    }
+}
+
 /// Normalize Linux sockaddr_un. Abstract names retain every byte, including
 /// embedded and trailing zeros. Pathnames retain just one terminating NUL.
 pub fn address(bytes: &[u8]) -> Result<(Vec<u8>, bool)> {
-    if !(3..=110).contains(&bytes.len()) || bytes[..2] != [1, 0] {
+    if !(3..=SUN_PATH + 2).contains(&bytes.len()) || bytes[..2] != [1, 0] {
         return Err(NetError(22));
     }
     if bytes[2] == 0 {
@@ -704,6 +758,30 @@ impl<R> Received<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn abstract_address_identity_and_autobind_wrap() {
+        let name = b"\x01\0\0a\0b";
+        let stream = UnixKey::abstract_name(1, name).unwrap();
+        assert!(stream != UnixKey::abstract_name(2, name).unwrap());
+        assert!(stream != UnixKey::abstract_name(1, b"\x01\0\0a\0b\0").unwrap());
+        let mut longest = [0; 110];
+        longest[0] = 1;
+        assert!(UnixKey::abstract_name(1, &longest).is_ok());
+        assert!(UnixKey::abstract_name(1, &[1; 111]).is_err());
+        let auto = Autobind(u32::MAX.into());
+        let last = UnixKey::abstract_name(1, b"\x01\0\0fffff").unwrap();
+        let (name, key) = auto.claim(1, |key| (key != last).then_some(key)).unwrap();
+        assert_eq!(name, b"\x01\0\x0000000");
+        assert!(key == UnixKey::abstract_name(1, &name).unwrap());
+        let mut visited = 0;
+        let result = auto.claim(1, |_| {
+            visited += 1;
+            None::<()>
+        });
+        assert_eq!(visited, 1 << 20);
+        assert_eq!(result.err().unwrap().0, 28);
+    }
+
     type Queue = Channel<u32, Vec<u8>>;
     fn send(q: &mut Queue, bytes: &[u8], rights: Option<&u32>) {
         assert_eq!(

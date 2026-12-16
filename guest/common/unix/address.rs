@@ -3,6 +3,8 @@
 //! persists only a socket inode. Resolve the current path before looking
 //! up its generation, never match live sockets by the spelling of a path.
 use super::*;
+use channel::UnixKey;
+pub(super) type Registration = trames_kernel::registry::Registration<UnixKey, Weak<Socket>>;
 
 pub(super) fn input(at: u64, len: u32) -> Result<Vec<u8>, u32> {
     if !(2..=128).contains(&len) {
@@ -37,32 +39,12 @@ impl Binding {
     ) -> ResultCode {
         self.socket.binding.set(false);
         result.map_err(|e| if e == 17 { 98 } else { e })?;
-        self.socket.inode.set(Some(files.root.number(self.id)));
-        self.socket.publish(files, self.name);
+        let key = UnixKey::Inode(files.root.number(self.id));
+        self.socket.publish(files, self.name, key)?;
         Ok(0)
     }
 }
 
-impl Namespace {
-    fn lookup(&self, kind: u32, name: &[u8]) -> Option<Rc<Socket>> {
-        self.names
-            .iter()
-            .filter_map(Weak::upgrade)
-            .find(|s| s.kind == kind && *s.name.borrow() == name)
-    }
-    fn automatic(&mut self, kind: u32) -> Vec<u8> {
-        loop {
-            self.auto = (self.auto + 1) & 0xfffff;
-            let mut name = vec![1, 0, 0, 0, 0, 0, 0, 0];
-            for i in 0..5 {
-                name[7 - i] = b"0123456789abcdef"[((self.auto >> (i * 4)) & 15) as usize]
-            }
-            if self.lookup(kind, &name).is_none() {
-                return name;
-            }
-        }
-    }
-}
 pub(in crate::files) enum Bind {
     Busy,
     Ready,
@@ -111,9 +93,7 @@ impl Files {
             let socket = self
                 .unix
                 .names
-                .iter()
-                .filter_map(Weak::upgrade)
-                .find(|s| s.inode.get() == Some(number))
+                .lookup(&UnixKey::Inode(number))
                 .ok_or(111u32)?;
             return if socket.kind == kind {
                 Ok(socket)
@@ -121,7 +101,10 @@ impl Files {
                 Err(91)
             };
         }
-        self.unix.lookup(kind, &name).ok_or(111)
+        self.unix
+            .names
+            .lookup(&UnixKey::abstract_name(kind, &name).map_err(|e| e.0)?)
+            .ok_or(111)
     }
 }
 impl Socket {
@@ -134,24 +117,29 @@ impl Socket {
         if self.binding.get() || self.name.borrow().len() != 2 {
             return Err(22);
         }
-        files.unix.names.retain(|w| w.strong_count() != 0);
-        let name = if bytes == [1, 0] {
-            files.unix.automatic(self.kind)
+        if bytes == [1, 0] {
+            let (name, entry) = files
+                .unix
+                .auto
+                .claim(self.kind, |key| {
+                    files.unix.names.claim(key, Rc::downgrade(self))
+                })
+                .map_err(|e| e.0)?;
+            self.install_name(name, entry);
+            return Ok(Bind::Ready);
+        }
+        let (name, abstract_name) = channel::address(bytes).map_err(|e| e.0)?;
+        let key = if abstract_name {
+            UnixKey::abstract_name(self.kind, &name).map_err(|e| e.0)?
         } else {
-            let (name, abstract_name) = channel::address(bytes).map_err(|e| e.0)?;
-            if !abstract_name {
-                let path = &name[2..name.len() - 1];
-                match files.resolve(cwd, path, false) {
-                    Ok(_) => return Err(98),
-                    Err(2) => (),
-                    Err(e) => return Err(e),
-                }
-                let id = files.create_leaf(cwd, path, 0o777, SOCK)?;
-                if files.root.ram(id).is_some() {
-                    self.inode.set(Some(files.root.number(id)));
-                    self.publish(files, name);
-                    return Ok(Bind::Ready);
-                }
+            let path = &name[2..name.len() - 1];
+            match files.resolve(cwd, path, false) {
+                Ok(_) => return Err(98),
+                Err(2) => (),
+                Err(e) => return Err(e),
+            }
+            let id = files.create_leaf(cwd, path, 0o777, SOCK)?;
+            if files.root.ram(id).is_none() {
                 self.binding.set(true);
                 return Ok(Bind::Store(Binding {
                     socket: self.clone(),
@@ -159,17 +147,23 @@ impl Socket {
                     id,
                 }));
             }
-            if files.unix.lookup(self.kind, &name).is_some() {
-                return Err(98);
-            }
-            name
+            UnixKey::Inode(files.root.number(id))
         };
-        self.publish(files, name);
+        self.publish(files, name, key)?;
         Ok(Bind::Ready)
     }
-    fn publish(self: &Rc<Self>, files: &mut Files, name: Vec<u8>) {
+    fn publish(self: &Rc<Self>, files: &Files, name: Vec<u8>, key: UnixKey) -> Result<(), u32> {
+        let entry = files
+            .unix
+            .names
+            .claim(key, Rc::downgrade(self))
+            .ok_or(98u32)?;
+        self.install_name(name, entry);
+        Ok(())
+    }
+    fn install_name(&self, name: Vec<u8>, entry: Registration) {
+        *self.registration.borrow_mut() = Some(alloc::boxed::Box::new(entry));
         *self.name.borrow_mut() = name;
-        files.unix.names.push(Rc::downgrade(self));
     }
     pub(super) fn listen(&self, backlog: u32) -> ResultCode {
         if self.kind == 2 {

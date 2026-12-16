@@ -182,7 +182,7 @@ impl Control {
             || credentials.has_ns_cap(&self.namespace.user_namespace, capabilities::NET_ADMIN)
     }
     pub fn read(&self, offset: u64, count: usize) -> Result<Vec<u8>> {
-        let n = self.namespace.network.borrow();
+        let n = self.namespace.stack();
         let data = match self.kind {
             Sysctl::PingRange => {
                 let [a, b] = n.ping_range();
@@ -227,8 +227,7 @@ impl Control {
         let text = core::str::from_utf8(bytes).map_err(|_| Errno(22))?;
         if let Sysctl::Ip(knob) = self.kind {
             self.namespace
-                .network
-                .borrow()
+                .stack()
                 .set_ip_sysctl(knob, text.trim().parse().map_err(|_| Errno(22))?)
                 .map_err(|e| Errno(e.0))?;
             return Ok(bytes.len());
@@ -236,8 +235,7 @@ impl Control {
         if let Sysctl::StableSecret(scope) = self.kind {
             let secret = text.trim().parse().map_err(|_| Errno(22))?;
             self.namespace
-                .network
-                .borrow()
+                .stack()
                 .set_stable_secret(scope, secret)
                 .map_err(|e| Errno(e.0))?;
             return Ok(bytes.len());
@@ -245,8 +243,7 @@ impl Control {
         if let Sysctl::Ipv6(scope, knob) = self.kind {
             let value = text.trim().parse::<i32>().map_err(|_| Errno(22))?;
             self.namespace
-                .network
-                .borrow()
+                .stack()
                 .set_ipv6_knob(scope, knob, value)
                 .map_err(|e| Errno(e.0))?;
             return Ok(bytes.len());
@@ -255,7 +252,7 @@ impl Control {
             .split_ascii_whitespace()
             .map(|v| v.parse::<u32>().map_err(|_| Errno(22)))
             .collect::<Result<Vec<_>>>()?;
-        let n = self.namespace.network.borrow();
+        let n = self.namespace.stack();
         match (self.kind, values.as_slice()) {
             (Sysctl::PingRange, [a, b]) if *a != u32::MAX && *b != u32::MAX => {
                 n.set_ping_range([*a, *b])
@@ -300,7 +297,7 @@ impl Vfs {
             return Err(Errno(16));
         }
         self.network = trames_net::Network::new(mode);
-        *self.root_network.network.borrow_mut() = self.network.clone();
+        self.root_network.publish_stack(self.network.clone());
         Ok(())
     }
     pub fn configure_virtual_network(
@@ -314,7 +311,7 @@ impl Vfs {
         }
         self.network =
             trames_net::Network::virtual_network(fabric, id, mode).map_err(|e| Errno(e.0))?;
-        *self.root_network.network.borrow_mut() = self.network.clone();
+        self.root_network.publish_stack(self.network.clone());
         Ok(())
     }
     pub fn configure_local_fabric(&mut self, mode: NetworkMode) -> Result<()> {
@@ -326,7 +323,7 @@ impl Vfs {
             return Err(Errno(16));
         }
         self.network = trames_net::Network::managed_uplink(mode).map_err(|e| Errno(e.0))?;
-        *self.root_network.network.borrow_mut() = self.network.clone();
+        self.root_network.publish_stack(self.network.clone());
         Ok(())
     }
     pub fn map_network_host_ip(

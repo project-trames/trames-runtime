@@ -304,15 +304,7 @@ fn concurrent_socket_creation_uses_the_original_complete_namespace_and_ofds() {
 fn pair_copyout_errors_and_panics_leave_no_fds_or_endpoint_quota() {
     let v = Vfs::default();
     let factory = v.descriptor_factory();
-    let live = || {
-        v.root_network
-            .local
-            .borrow()
-            .sockets
-            .iter()
-            .filter(|s| s.strong_count() != 0)
-            .count()
-    };
+    let live = || v.root_network.local.sockets.snapshot().len();
     assert_eq!(
         factory.local_pair_with_output(1, 1, 0, |_| Err(Errno(14))),
         Err(Errno(14))

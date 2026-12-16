@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Bounded guest AF_UNIX endpoints. No guest pathname reaches host sockets.
+//! Guest AF_UNIX endpoints. No guest pathname reaches host sockets.
 use super::*;
+use trames_net::local_channel::{Autobind, UnixKey};
+use trames_shared::{
+    registry::{Registration, Registry},
+    state::Slot,
+    Published,
+};
 mod binding;
 pub(crate) use binding::{BindLease, BindLock};
 pub(crate) use binding::{PathBinding, PathBindings};
@@ -151,34 +157,50 @@ impl LocalIdentity {
     }
 }
 
+type WeakSocket = alloc::sync::Weak<LocalResource>;
+type Address = Arc<Published<Vec<u8>>>;
+struct Peer {
+    endpoint: WeakSocket,
+    name: Address,
+}
+impl Peer {
+    fn new(remote: &Arc<LocalResource>) -> Self {
+        Self {
+            endpoint: Arc::downgrade(remote),
+            name: remote.name.clone(),
+        }
+    }
+}
 pub struct LocalResource {
     // Pending accepts have no file inode until installed as a description.
     inode: AtomicU64,
     ownership: alloc::sync::Weak<ownership::Ownership>,
     domain: landlock::Domain,
-    namespace: Arc<SharedCell<LocalNamespace>>,
+    membership: Published<Registration<u64, WeakSocket>>,
+    abstract_binding: Published<Box<Registration<UnixKey, WeakSocket>>>,
     network: Arc<linux_namespace::RootNetwork>,
     pathname_binding: trames_shared::Published<binding::OwnedBinding>,
     pub(crate) bind_lock: Arc<binding::BindLock>,
     channel: LocalChannel,
     transition: std::sync::Mutex<()>,
     datagram_connected: core::sync::atomic::AtomicBool,
-    // A peer retains the address cell, never the endpoint or its file rights.
-    name: Arc<SharedCell<Vec<u8>>>,
-    peer_name: SharedCell<Option<Arc<SharedCell<Vec<u8>>>>>,
+    // Peers observe a later bind but do not retain the endpoint or rights.
+    name: Address,
+    peer: Slot<Option<Peer>>,
     pub(super) inode_permissions: core::sync::atomic::AtomicU32,
-    credentials: SharedCell<LocalIdentity>,
-    peer_credentials: SharedCell<LocalIdentity>,
+    credentials: Slot<LocalIdentity>,
+    peer_credentials: Slot<LocalIdentity>,
     listener: SharedCell<Option<Listener>>,
     listen_epoch: AtomicU64,
     kind: u32,
     reuse: [core::sync::atomic::AtomicU32; 5],
     passcred: core::sync::atomic::AtomicBool,
     timestamp: core::sync::atomic::AtomicU32,
-    timeouts: SharedCell<[Option<core::time::Duration>; 2]>,
-    linger: SharedCell<[u32; 2]>,
-    datagram_peer: SharedCell<alloc::sync::Weak<LocalResource>>,
-    datagram_source: SharedCell<Option<Arc<channel::DatagramSource>>>,
+    timeouts: Slot<[Option<core::time::Duration>; 2]>,
+    linger: Slot<[u32; 2]>,
+    // Datagrams sent before and after the one successful bind have
+    // different immutable source addresses, but share a sender budget.
+    datagram_sources: [Published<Arc<channel::DatagramSource>>; 2],
 }
 /// One accepted complete Unix OFD, independent of later close/numeric reuse.
 #[derive(Clone)]
@@ -217,23 +239,16 @@ struct Listener {
 }
 #[derive(Default)]
 pub(super) struct LocalNamespace {
-    abstract_names: BTreeMap<(u32, Vec<u8>), alloc::sync::Weak<LocalResource>>,
-    sockets: Vec<alloc::sync::Weak<LocalResource>>,
-    next_autobind: u32,
+    abstract_names: Registry<UnixKey, WeakSocket>,
+    sockets: Registry<u64, WeakSocket>,
+    next_socket: AtomicU64,
+    auto: Autobind,
 }
 pub(super) fn proc_unix(namespace: Option<&linux_namespace::RootNetwork>) -> Vec<u8> {
     use trames_shared::io::Write;
     let mut bytes = b"Num       RefCount Protocol Flags    Type St Inode Path\n".to_vec();
     let Some(ns) = namespace else { return bytes };
-    // Do not take endpoint locks while holding the namespace binding lock.
-    let sockets: Vec<_> = ns
-        .local
-        .borrow()
-        .sockets
-        .iter()
-        .filter_map(alloc::sync::Weak::upgrade)
-        .collect();
-    for socket in sockets {
+    for socket in ns.local.sockets.snapshot() {
         let refs = Arc::strong_count(&socket);
         let flags = if socket.listening() { 0x10000 } else { 0 };
         let state = if socket.connected() { 3 } else { 1 };
@@ -244,7 +259,7 @@ pub(super) fn proc_unix(namespace: Option<&linux_namespace::RootNetwork>) -> Vec
             socket.kind
         )
         .unwrap();
-        let addr = socket.name.borrow();
+        let addr = socket.bound_address();
         let path = &addr[2..];
         if !path.is_empty() {
             bytes.push(b' ');
@@ -300,14 +315,16 @@ impl LocalResource {
         ownership: alloc::sync::Weak<ownership::Ownership>,
         domain: landlock::Domain,
     ) -> Result<Arc<Self>> {
-        let mut ns = network.local.borrow_mut();
-        ns.sockets.retain(|socket| socket.strong_count() != 0);
-        ns.abstract_names
-            .retain(|_, socket| socket.strong_count() != 0);
         // Original file-table reservations enforce RLIMIT_NOFILE. A network
         // namespace is shared by many processes and has no 1024-socket quota.
         let core = Self::new(kind, credentials, network.clone(), ownership, domain);
-        ns.sockets.push(Arc::downgrade(&core));
+        let id = network.local.next_socket.fetch_add(1, Ordering::Relaxed);
+        let member = network
+            .local
+            .sockets
+            .claim(id, Arc::downgrade(&core))
+            .ok_or(Errno(75))?;
+        assert!(core.membership.set(member).is_ok());
         Ok(core)
     }
     fn new(
@@ -321,18 +338,19 @@ impl LocalResource {
             inode: AtomicU64::new(0),
             ownership,
             domain,
-            namespace: network.local.clone(),
+            membership: Default::default(),
+            abstract_binding: Default::default(),
             network,
             pathname_binding: trames_shared::Published::new(),
             bind_lock: Arc::default(),
             channel: LocalChannel::new(kind),
             transition: std::sync::Mutex::new(()),
             datagram_connected: core::sync::atomic::AtomicBool::new(false),
-            name: Arc::new(SharedCell::new(vec![1, 0])),
-            peer_name: Default::default(),
+            name: Arc::default(),
+            peer: Default::default(),
             inode_permissions: 0o777.into(),
-            credentials: SharedCell::new(credentials),
-            peer_credentials: SharedCell::new(LocalIdentity {
+            credentials: Slot::new(credentials),
+            peer_credentials: Slot::new(LocalIdentity {
                 ids: [0, u32::MAX, u32::MAX],
                 _pid: None,
             }),
@@ -342,21 +360,21 @@ impl LocalResource {
             reuse: Default::default(),
             passcred: core::sync::atomic::AtomicBool::new(false),
             timestamp: core::sync::atomic::AtomicU32::new(0),
-            timeouts: SharedCell::new([None, None]),
-            linger: SharedCell::new([0; 2]),
-            datagram_peer: SharedCell::new(alloc::sync::Weak::new()),
-            datagram_source: SharedCell::default(),
+            timeouts: Slot::new([None, None]),
+            linger: Slot::new([0; 2]),
+            datagram_sources: Default::default(),
         })
     }
     pub fn set_io_timeout(&self, receive: bool, duration: Option<core::time::Duration>) {
-        self.timeouts.borrow_mut()[usize::from(receive)] = duration;
+        self.timeouts
+            .with(|timeouts| timeouts[usize::from(receive)] = duration);
     }
     pub fn io_timeout(&self, receive: bool) -> Option<core::time::Duration> {
-        self.timeouts.borrow()[usize::from(receive)]
+        self.timeouts.get()[usize::from(receive)]
     }
     pub fn set_linger(&self, mut value: [u32; 2]) {
         value[0] = u32::from(value[0] != 0);
-        self.linger.set(value);
+        self.linger.replace(value);
     }
     pub fn linger(&self) -> [u32; 2] {
         self.linger.get()
@@ -375,8 +393,9 @@ impl LocalResource {
             .ends = [Arc::downgrade(a), Arc::downgrade(b)];
         let channel = Arc::new(Channel { resource });
         for (side, (end, peer)) in [(a, b), (b, a)].into_iter().enumerate() {
-            *end.peer_name.borrow_mut() = Some(peer.name.clone());
-            *end.peer_credentials.borrow_mut() = peer.credentials.borrow().clone();
+            end.peer.replace(Some(Peer::new(peer)));
+            end.peer_credentials
+                .replace(peer.credentials.with(|ids| ids.clone()));
             channel
                 .resource
                 .inherit_options(side, &end.channel.borrow().resource, end.side());
@@ -393,20 +412,27 @@ impl LocalResource {
         Ok(if peer {
             self.peer_address()
         } else {
-            self.name.borrow().clone()
+            self.bound_address().to_vec()
         })
     }
+    fn bound_address(&self) -> &[u8] {
+        self.name.get().map_or(&[1, 0], Vec::as_slice)
+    }
     pub fn peer_address(&self) -> Vec<u8> {
-        self.peer_name
-            .borrow()
-            .as_ref()
-            .map_or_else(|| vec![1, 0], |addr| addr.borrow().clone())
+        let name = self.peer.with(|peer| peer.as_ref().map(|p| p.name.clone()));
+        name.as_ref()
+            .and_then(|n| n.get())
+            .cloned()
+            .unwrap_or_else(|| vec![1, 0])
+    }
+    fn datagram_peer(&self) -> Option<Arc<LocalResource>> {
+        self.peer.with(|peer| peer.as_ref()?.endpoint.upgrade())
     }
     fn sender_ids(&self) -> [u32; 3] {
-        self.credentials.borrow().ids
+        self.credentials.with(|ids| ids.ids)
     }
     pub fn peer_credentials(&self) -> [u32; 3] {
-        self.peer_credentials.borrow().ids
+        self.peer_credentials.with(|ids| ids.ids)
     }
     pub fn accept_address_size(&self) -> Result<usize> {
         Ok(self
@@ -427,12 +453,12 @@ impl LocalResource {
         self.listen_as(backlog, None)
     }
     fn listen_as(&self, backlog: u32, identity: Option<LocalIdentity>) -> Result<()> {
-        let backlog = self.network.network.borrow().listen_backlog(backlog) as usize;
+        let backlog = self.network.stack().listen_backlog(backlog) as usize;
         let transition = self.transition.lock().unwrap();
         if self.kind == 2 {
             return Err(Errno(95));
         }
-        if self.connected() || self.name.borrow().len() == 2 {
+        if self.connected() || self.name.get().is_none() {
             return Err(Errno(22));
         }
         let mut listener = self.listener.borrow_mut();
@@ -440,8 +466,8 @@ impl LocalResource {
             l.backlog = backlog;
         } else {
             if let Some(identity) = identity {
-                *self.credentials.borrow_mut() = identity.clone();
-                *self.peer_credentials.borrow_mut() = identity;
+                self.credentials.replace(identity.clone());
+                self.peer_credentials.replace(identity);
             }
             *listener = Some(Listener {
                 backlog,
@@ -694,6 +720,8 @@ impl LocalResource {
 }
 impl Drop for LocalResource {
     fn drop(&mut self) {
+        drop(self.abstract_binding.take());
+        drop(self.membership.take());
         drop(self.pathname_binding.take());
         let listener = self.listener.borrow_mut().take();
         if let Some(listener) = listener {

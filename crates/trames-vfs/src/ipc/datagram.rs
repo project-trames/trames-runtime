@@ -144,7 +144,7 @@ impl LocalSocket {
         if !self.connected() {
             return Err(Errno(89));
         }
-        let peer = self.datagram_peer.borrow().upgrade().ok_or(Errno(111))?;
+        let peer = self.datagram_peer().ok_or(Errno(111))?;
         let channel = peer.channel.borrow().clone();
         let target = LocalDatagram {
             source: self.core.clone(),
@@ -157,17 +157,17 @@ impl LocalSocket {
 
 impl LocalResource {
     fn datagram_source(&self) -> Arc<channel::DatagramSource> {
-        let mut source = self.datagram_source.borrow_mut();
-        source
-            .get_or_insert_with(|| {
+        let name = self.name.get();
+        self.datagram_sources[usize::from(name.is_some())]
+            .get_or_publish(|| {
                 self.datagram_resource()
-                    .datagram_source(self.name.borrow().clone())
+                    .datagram_source(name.cloned().unwrap_or_else(|| vec![1, 0]))
             })
             .clone()
     }
     fn check_datagram_sender(&self, source: &LocalResource) -> Result<()> {
         if self.connected() {
-            let expected = self.datagram_peer.borrow().upgrade();
+            let expected = self.datagram_peer();
             if !expected
                 .as_ref()
                 .is_some_and(|expected| core::ptr::eq(&**expected, source))
@@ -187,7 +187,7 @@ impl LocalResource {
         if !self.connected() {
             return Err(Errno(89));
         }
-        let peer = self.datagram_peer.borrow().upgrade().ok_or(Errno(111))?;
+        let peer = self.datagram_peer().ok_or(Errno(111))?;
         peer.check_datagram_sender(self)?;
         let source = self.datagram_source();
         let channel = peer.channel.borrow().clone();
@@ -277,7 +277,7 @@ impl Vfs {
         let peer = if let Some(name) = destination {
             self.local_destination_core(socket, name)?
         } else if socket.connected() {
-            socket.datagram_peer.borrow().upgrade().ok_or(Errno(111))?
+            socket.datagram_peer().ok_or(Errno(111))?
         } else {
             return Err(Errno(89));
         };

@@ -23,9 +23,19 @@ pub(super) struct RootNetwork {
     pub(super) user_namespace: UserNamespace,
     pub(super) sys_super: fs_data::SuperSlot,
     inode: u64,
-    pub network: SharedCell<trames_net::Network>,
-    pub local: Arc<SharedCell<ipc::LocalNamespace>>,
+    network: trames_shared::state::Slot<trames_net::Network>,
+    pub local: ipc::LocalNamespace,
     _charge: Option<Arc<NamespaceCharge>>,
+}
+impl RootNetwork {
+    // Both backends clone only their namespace handles. Never run transport
+    // controls or format sysctl output while holding the publication slot.
+    pub(super) fn stack(&self) -> trames_net::Network {
+        self.network.with(|network| network.clone())
+    }
+    pub(super) fn publish_stack(&self, stack: trames_net::Network) {
+        self.network.replace(stack);
+    }
 }
 impl Default for RootNetwork {
     fn default() -> Self {
@@ -33,8 +43,8 @@ impl Default for RootNetwork {
             user_namespace: UserNamespace::default(),
             sys_super: Default::default(),
             inode: NEXT_INODE.fetch_add(1, Ordering::Relaxed),
-            network: SharedCell::default(),
-            local: Arc::default(),
+            network: trames_shared::state::Slot::default(),
+            local: Default::default(),
             _charge: None,
         }
     }
@@ -562,8 +572,8 @@ impl Vfs {
             user_namespace: self.credentials.user_namespace.clone(),
             sys_super: Default::default(),
             inode,
-            network: SharedCell::new(network.clone()),
-            local: Arc::default(),
+            network: trames_shared::state::Slot::new(network.clone()),
+            local: Default::default(),
             _charge: Some(charge),
         });
         self.network = network;
@@ -689,7 +699,7 @@ impl Vfs {
         match ns {
             NamespaceHandle::User(ns) => self.credentials.enter_user_namespace(ns),
             NamespaceHandle::Net(ns) => {
-                self.network = ns.network.borrow().clone();
+                self.network = ns.stack();
                 self.root_network = ns;
             }
             NamespaceHandle::Ipc(ns) => self.ipc_namespace = ns,
