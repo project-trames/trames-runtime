@@ -26,16 +26,16 @@ automatic rewriting. Their explicit references are reported by --adapters.
 New local trames-* dependencies enter the kernel check by default.
 
 The check independently resolves ELF, engine, network, VFS, Linux, graphics,
-audio, video and the native call registry on both bare targets. It requires
+audio, video, Vulkan, the native call registry and Session on both bare targets. It requires
 the original kernel dependencies and rejects host
 adapters, libc, parking_lot and activated std, hosted or std-locks features.
-Only VFS and Linux may import the featureless trames-platform DXG ABI.
+VFS and its consumers Linux and Session may import the featureless trames-platform DXG ABI.
 Both Linux and Session must retain the kernel's `tasks` feature. This
 includes VFS-backed process groups, signal delivery, timers and child waits
 even on a freestanding target. Session must also retain the selected ABI.
 Hosted targets must keep hosted kernel and shared features. Bare targets must
 keep those features off even when a device shares the same dependency.
-External services remain visible and can still prevent a Session build.
+This checks the complete dependency closure. Compile Session itself separately to catch unresolved worker and scheduler APIs.
 
 Use --deployment to locate explicit std references and adapter candidates
 even when upstream build errors prevent type checking a crate. This excludes
@@ -44,7 +44,7 @@ include separate test files referenced by an outer cfg. Review each lock and
 wait protocol at the object boundary before replacing it.
 
 check.py runs production cargo check for the engine, VFS with Linux,
-media (audio, video and graphics), accel (including native routines), and
+media (audio, video and graphics), accel (including native routines), Vulkan, and
 Session in separate invocations on both bare targets. A Session dependency
 failure cannot hide a VFS failure. It always attempts
 all selected groups, preserves complete logs under target/kernel-std, and
@@ -54,7 +54,10 @@ the source and feature audit this is expected to fail until the port builds.
 
 Each source row contains a category, file and line, and path or identifier.
 The audit visits all Rust sources under the selected crate source directories,
-including tests and every cfg branch. It splits
+including tests and every cfg branch. In trames-vulkan only the native driver,
+display, task, acceleration control, and native retirement and driver tests
+are inventoried separately with --adapters. The wire protocol, Context,
+budget and resident device boundary are kernel inputs. It splits
 grouped standard library imports, keeps aliases, and reads explicit paths in
 macro token trees. It excludes strings and comments. Counts measure references,
 not runtime calls or the percentage of the kernel ported.
@@ -141,7 +144,7 @@ feature selection per Cargo output file. Keep the build directory available.
 
 ```sh
 cargo check --locked --lib --tests --message-format=json-render-diagnostics \
-    -ptrames-{execution,shared,kernel,kernel-files,kernel-net,memory,elf,net,vfs,linux,session,engine,graphics,audio,video,bridge,accel,native} \
+    -ptrames-{execution,shared,kernel,kernel-files,kernel-net,memory,elf,net,vfs,linux,session,engine,graphics,audio,video,vulkan,bridge,accel,native} \
     >target/kernel-inputs.jsonl
 target/std-audit/debug/kernel-std --scope >target/kernel-scope.tsv
 python3 tests/abi/kernel-std/scope.py target/kernel-inputs.jsonl \

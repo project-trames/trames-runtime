@@ -345,10 +345,29 @@ fn main() {
         return;
     }
     for name in crates {
-        if graph::adapter(&name) != (mode == "--adapters") {
-            continue;
+        let root = Path::new("crates").join(&name).join("src");
+        let mut sources = vec![];
+        collect(&root, &mut sources);
+        for file in sources {
+            let relative = file.strip_prefix(&root).unwrap();
+            // Vulkan's native driver still belongs in the adapter inventory.
+            // New files outside those explicitly hosted modules default to kernel.
+            let native = name == "trames-vulkan"
+                && (relative.starts_with("backend")
+                    || [
+                        "backend.rs",
+                        "display.rs",
+                        "task.rs",
+                        "acceleration.rs",
+                        "context/retirement.rs",
+                        "context/graphs.rs",
+                    ]
+                    .iter()
+                    .any(|s| relative == Path::new(s)));
+            if (graph::adapter(&name) || native) == (mode == "--adapters") {
+                files.push(file);
+            }
         }
-        collect(&Path::new("crates").join(name).join("src"), &mut files);
     }
     files.sort();
     let mut remaining = 0;
@@ -468,7 +487,7 @@ fn f(){assert_eq!(std::mem::size_of::<u32>(),4,"std::time::Instant");}"#;
     }
     #[test]
     fn deployment_reports_device_edges_and_waits_without_rewriting() {
-        let input = "use trames_audio::Context; use trames_vulkan::Context as Gpu; use trames_shared::HostWait; use parking_lot::Mutex; use trames_kernel::files;";
+        let input = "use trames_audio::Context; use trames_vulkan::Context as Gpu; use trames_wayland::Server; use trames_shared::HostWait; use parking_lot::Mutex; use trames_kernel::files;";
         let mut audit = scan(input, None);
         let names = audit
             .indirect
@@ -476,7 +495,7 @@ fn f(){assert_eq!(std::mem::size_of::<u32>(),4,"std::time::Instant");}"#;
             .filter(|row| row.1 == "adapter")
             .map(|row| row.2.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(names, ["trames_vulkan", "HostWait", "parking_lot"]);
+        assert_eq!(names, ["trames_wayland", "HostWait", "parking_lot"]);
         assert_eq!(audit.rewritten(), input);
     }
     #[test]

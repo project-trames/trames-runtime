@@ -2,6 +2,7 @@
 //! Recording-local membership, including A/B/A interleaving. Ordered structural
 //! dependencies keep their original positions; only retain() deduplicates.
 use super::Arc;
+use alloc::{boxed::Box, vec::Vec};
 const SMALL: usize = 8;
 struct Index {
     words: Vec<usize>,

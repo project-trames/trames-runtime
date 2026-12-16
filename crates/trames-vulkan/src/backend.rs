@@ -3,6 +3,7 @@
 // Arc supplies atomic dependency lifetime inside the private arena/pool leases.
 // Object and its cells deliberately remain !Send/!Sync as independent values.
 #![allow(clippy::arc_with_non_send_sync)]
+use alloc::{boxed::Box, vec::Vec};
 use ash::{vk, Entry};
 use std::{
     cell::{Cell, RefCell},
@@ -553,57 +554,7 @@ struct SubmitBatch {
     wait_values: Vec<u64>,
     signal_values: Vec<u64>,
 }
-#[derive(Debug, PartialEq, Eq)]
-pub enum Invocation {
-    Complete(u64),
-    Pending(u64),
-    Checkpoint,
-}
-#[derive(Clone, Copy, Debug, Default)]
-pub struct TransferMetrics {
-    pub shared_maps: u64,
-    pub shared_map_bytes: u64,
-    pub upload_bytes: u64,
-    pub download_bytes: u64,
-    pub direct_bytes: u64,
-    pub buffered_bytes: u64,
-    /// Synchronization boundaries, including those with no eligible ranges.
-    pub coherent_syncs: u64,
-    /// Coherent mapping ranges inspected, not bytes copied or unique pages.
-    pub coherent_ranges: u64,
-    pub coherent_upload_scanned_bytes: u64,
-    pub coherent_download_scanned_bytes: u64,
-}
-impl TransferMetrics {
-    pub fn merge(&mut self, other: Self) {
-        self.shared_maps += other.shared_maps;
-        self.shared_map_bytes += other.shared_map_bytes;
-        self.upload_bytes += other.upload_bytes;
-        self.download_bytes += other.download_bytes;
-        self.direct_bytes += other.direct_bytes;
-        self.buffered_bytes += other.buffered_bytes;
-        self.coherent_syncs += other.coherent_syncs;
-        self.coherent_ranges += other.coherent_ranges;
-        self.coherent_upload_scanned_bytes += other.coherent_upload_scanned_bytes;
-        self.coherent_download_scanned_bytes += other.coherent_download_scanned_bytes;
-    }
-    pub(crate) fn since(self, before: Self) -> Self {
-        Self {
-            shared_maps: self.shared_maps - before.shared_maps,
-            shared_map_bytes: self.shared_map_bytes - before.shared_map_bytes,
-            upload_bytes: self.upload_bytes - before.upload_bytes,
-            download_bytes: self.download_bytes - before.download_bytes,
-            direct_bytes: self.direct_bytes - before.direct_bytes,
-            buffered_bytes: self.buffered_bytes - before.buffered_bytes,
-            coherent_syncs: self.coherent_syncs - before.coherent_syncs,
-            coherent_ranges: self.coherent_ranges - before.coherent_ranges,
-            coherent_upload_scanned_bytes: self.coherent_upload_scanned_bytes
-                - before.coherent_upload_scanned_bytes,
-            coherent_download_scanned_bytes: self.coherent_download_scanned_bytes
-                - before.coherent_download_scanned_bytes,
-        }
-    }
-}
+pub use crate::protocol::{Invocation, TransferMetrics};
 struct CompiledPipeline {
     device: Arc<Device>,
     raw: vk::Pipeline,
@@ -772,9 +723,8 @@ impl Backend {
         id
     }
     fn room(&self, n: usize) -> Result<()> {
-        if self.budget.limit() == u64::MAX {
-            return Ok(());
-        }
+        // Even an unbounded budget must reject a byte count that cannot
+        // be represented. Keep the arithmetic shared with explicit quotas.
         // Bound the context's inline object metadata by its configured byte
         // ceiling, rather than a fixed total of 16K objects of every kind.
         // Real workloads can retain 16K views plus their images/memory, or
@@ -1339,22 +1289,6 @@ impl Backend {
                 let _ = self.finish_teardown(job.operation, job.target);
             }
         }
-    }
-    pub(crate) fn arguments(
-        memory: &impl CpuMemory,
-        address: u64,
-        size: u64,
-    ) -> std::result::Result<[u64; 16], MemoryError> {
-        let mut args = [0; 16];
-        if size != 0 {
-            descriptors::stack64(memory, address, &mut args[..size as usize / 8]).map_err(
-                |error| match error {
-                    Failure::Memory(error) => error,
-                    _ => unreachable!(),
-                },
-            )?;
-        }
-        Ok(args)
     }
     pub fn invoke(
         &mut self,
@@ -3610,9 +3544,11 @@ mod tests {
             host.room(LIMIT + 1).is_ok(),
             "host-managed native objects use the driver's actual capacity"
         );
-        let bounded = Backend::new();
-        assert!(bounded.room(2 * LIMIT + 1).is_ok());
-        assert!(bounded.room(usize::MAX).is_err());
+        let default = Backend::new();
+        assert!(default
+            .room((128 << 20) / core::mem::size_of::<Object>() + 1)
+            .is_ok());
+        assert!(default.room(usize::MAX).is_err());
         let small = Backend::with_budget(crate::Budget::for_guest_memory(
             3 * std::mem::size_of::<Object>(),
         ));

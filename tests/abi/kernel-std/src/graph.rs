@@ -17,10 +17,7 @@ const TARGETS: &[&str] = &[
 // These implement device or platform services. Moving a crate here requires
 // review. A new dependency enters the kernel check by default.
 pub fn adapter(name: &str) -> bool {
-    matches!(
-        name,
-        "trames-platform" | "trames-wayland" | "trames-vulkan" | "trames-x86_64"
-    )
+    matches!(name, "trames-platform" | "trames-wayland" | "trames-x86_64")
 }
 
 fn package(line: &str) -> (&str, &str, &str) {
@@ -69,20 +66,33 @@ fn dependencies(root: &str, target: &str) -> String {
 
 fn host_dependency(name: &str, features: &str) -> bool {
     adapter(name)
-        || matches!(name, "libc" | "parking_lot" | "parking_lot_core")
+        || matches!(
+            name,
+            "libc" | "parking_lot" | "parking_lot_core" | "ash" | "libloading"
+        )
         || features
             .split(',')
             .any(|f| matches!(f, "hosted" | "std-locks" | "std"))
 }
 
-// Session still brings external services into its full graph. Audit these
-// roots separately to catch regressions before Session itself is freestanding.
+// Check the entire Session dependency closure, then each independent root.
+// This tests feature selection even while porting Session's own worker code.
 pub fn check_freestanding() {
     let roots: &[(&str, &[&str])] = &[
         (
             "trames-accel",
             &["trames-native", "trames-memory", "trames-bridge"],
         ),
+        (
+            "trames-session",
+            &[
+                "trames-linux",
+                "trames-vulkan",
+                "trames-accel",
+                "trames-engine",
+            ],
+        ),
+        ("trames-vulkan", &["trames-memory", "trames-graphics"]),
         ("trames-audio", &["trames-memory"]),
         ("trames-video", &["trames-memory", "trames-graphics"]),
         ("trames-graphics", &["trames-memory"]),
@@ -109,6 +119,12 @@ pub fn check_freestanding() {
                 );
             }
             for (name, _, features) in rows {
+                if name == "trames-memory" {
+                    assert!(
+                        !features.split(',').any(|f| f == "default"),
+                        "{target} {root} uses default memory features"
+                    );
+                }
                 if root == "trames-linux" && name == "trames-kernel" {
                     assert!(
                         features.split(',').any(|f| f == "tasks"),
@@ -117,7 +133,7 @@ pub fn check_freestanding() {
                 }
                 // VFS consumes the no_std DXG ABI from trames-platform.
                 // No host features or transitive dependencies are exempt.
-                let dxg = matches!(root, "trames-vfs" | "trames-linux")
+                let dxg = matches!(root, "trames-vfs" | "trames-linux" | "trames-session")
                     && name == "trames-platform"
                     && features.is_empty();
                 assert!(
@@ -135,6 +151,7 @@ fn check_session(target: &str, rows: &BTreeSet<(&str, &str, &str)>) {
         "trames-session",
         "trames-accel",
         "trames-native",
+        "trames-vulkan",
         "trames-audio",
         "trames-video",
         "trames-graphics",

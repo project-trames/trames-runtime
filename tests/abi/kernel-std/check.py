@@ -9,7 +9,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[3]
 TARGETS = ('aarch64-unknown-none-softfloat', 'x86_64-unknown-none')
-GROUPS = {'engine': ('engine',), 'accel': ('accel',), 'media': ('audio', 'video', 'graphics'), 'linux': ('vfs', 'linux'), 'session': ('session',)}
+GROUPS = {'engine': ('engine',), 'accel': ('accel',), 'vulkan': ('vulkan',), 'media': ('audio', 'video', 'graphics'), 'linux': ('vfs', 'linux'), 'session': ('session',)}
 
 
 def check(target, group, output):

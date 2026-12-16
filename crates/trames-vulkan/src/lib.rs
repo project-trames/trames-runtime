@@ -1,17 +1,41 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![no_std]
 #![recursion_limit = "512"]
 //! Experimental Vulkan compute, graphics and native display over an independent NativeCall.
+extern crate alloc;
+#[cfg(not(target_os = "none"))]
+#[macro_use]
+extern crate std;
 pub const PROFILE: u64 = 0x0001_0006;
 pub const AUXV_KEY: u64 = 0x5452_0008;
+#[cfg(not(target_os = "none"))]
 mod acceleration;
+#[cfg(not(target_os = "none"))]
 mod backend;
-pub use backend::{Backend, Invocation, TransferMetrics};
+mod protocol;
+pub use protocol::{Invocation, TransferMetrics};
+#[cfg(target_os = "none")]
+#[path = "resident.rs"]
+mod backend;
+pub use backend::Backend;
+#[cfg(target_os = "none")]
+pub use backend::{
+    Buffers, Device, Display, DisplaySession, Graph, Job, Recording, Request, Submission,
+    SurfaceLease,
+};
+#[cfg(not(target_os = "none"))]
+pub type DisplaySession = trames_wayland::Server;
 mod context;
 pub use context::{Context, PreparedCall, RecordingAdmission, WeakContext};
 mod budget;
+#[cfg(not(target_os = "none"))]
 mod display;
+#[cfg(not(target_os = "none"))]
 mod task;
 pub use budget::Budget;
+#[cfg(target_os = "none")]
+pub use budget::Charge;
+#[cfg(not(target_os = "none"))]
 pub use display::Display;
 
 /// A GPU job may await both producer completion and its original image pool.

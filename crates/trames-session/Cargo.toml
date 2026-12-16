@@ -10,7 +10,6 @@ guest-amd64 = ["trames-kernel/guest-amd64", "trames-linux/guest-amd64", "trames-
 
 
 [dependencies]
-parking_lot = { version = "=0.12.5", features = ["arc_lock"] }
 trames-shared = { path = "../trames-shared", default-features = false }
 trames-execution = { path = "../trames-execution" }
 trames-kernel = { path = "../trames-kernel", default-features = false, features = ["tasks"] }
@@ -27,6 +26,7 @@ trames-video = { path = "../trames-video" }
 trames-graphics = { path = "../trames-graphics" }
 
 [target.'cfg(not(target_os = "none"))'.dependencies]
+parking_lot = { version = "=0.12.5", features = ["arc_lock"] }
 trames-shared = { path = "../trames-shared", default-features = false, features = ["hosted"] }
 trames-kernel = { path = "../trames-kernel", default-features = false, features = ["hosted"] }
 

@@ -489,15 +489,7 @@ impl Backend {
 }
 
 pub(super) fn stack64(m: &impl CpuMemory, address: u64, out: &mut [u64]) -> Result<()> {
-    // Owned initialized words: byte writes cannot create invalid u64 values;
-    // the temporary byte borrow ends before words are observed or passed on.
-    let bytes = unsafe {
-        std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), std::mem::size_of_val(out))
-    };
-    m.read(address, bytes)?;
-    for word in out {
-        *word = u64::from_le(*word);
-    }
+    crate::protocol::stack64(m, address, out)?;
     Ok(())
 }
 pub(super) fn stack32(m: &impl CpuMemory, address: u64, out: &mut [u32]) -> Result<()> {

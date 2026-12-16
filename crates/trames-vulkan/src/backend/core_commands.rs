@@ -8,12 +8,7 @@ use super::*;
 /// at control/lifetime boundaries, not between every bind/draw/state command.
 /// ExecuteCommands (219) still collects because it observes secondary buffers
 /// which may have finished their previous execution since primary recording began.
-pub(super) fn records_only(op: u64) -> bool {
-    matches!(op,
-        41..=47 | 71..=76 | 94..=97 | 114 | 123..=124 | 132 | 134..=136 |
-        140 | 142..=149 | 151 | 203..=205 | 210..=211 | 213 | 215 | 218 |
-        225..=227 | 235..=236 | 253..=255 | 266..=270)
-}
+pub(super) use crate::protocol::records_only;
 
 impl Backend {
     pub(super) fn core_command(

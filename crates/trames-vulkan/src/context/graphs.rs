@@ -60,7 +60,7 @@ fn hardware_same_instance_devices_have_independent_leases_and_snapshot_authority
     let c = Context::new(Backend::new());
     let mut m = memory();
     let (instance, [d0, d1, d2]) = devices(&c, &mut m);
-    assert_eq!(c.0.graphs.read().unwrap().len(), 2);
+    assert_eq!(c.0.graphs.inspect(|routes| routes.len()), 2);
     words(&mut m, &[d1, 1, OUT]);
     let call = c.prepare(&m, 48, AT, 24).unwrap();
     words(&mut m, &[d2, 1, OUT]);
@@ -98,7 +98,7 @@ fn hardware_same_instance_devices_have_independent_leases_and_snapshot_authority
     for d in [d2, d1, d0] {
         ok(&c, &mut m, 9, &[d]);
     }
-    assert!(c.0.graphs.read().unwrap().is_empty());
+    assert!(c.0.graphs.inspect(|routes| routes.is_empty()));
     ok(&c, &mut m, 2, &[instance]);
 }
 #[cfg(trames_moltenvk)]

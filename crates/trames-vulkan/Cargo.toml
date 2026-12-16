@@ -8,12 +8,12 @@ license.workspace = true
 [dependencies]
 trames-graphics = { path = "../trames-graphics" }
 trames-shared = { path = "../trames-shared", default-features = false }
-ash = { version = "=0.38.0", default-features = false, features = ["loaded", "debug", "std"] }
-trames-wayland = { path = "../trames-wayland" }
-trames-memory = { path = "../trames-memory" }
+trames-memory = { path = "../trames-memory", default-features = false }
 
 [target.'cfg(not(target_os = "none"))'.dependencies]
 trames-shared = { path = "../trames-shared", default-features = false, features = ["hosted"] }
+ash = { version = "=0.38.0", default-features = false, features = ["loaded", "debug", "std"] }
+trames-wayland = { path = "../trames-wayland" }
 
 [lints]
 workspace = true

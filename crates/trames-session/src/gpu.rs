@@ -210,7 +210,11 @@ impl Pending {
             let (value, transfers) = call.invoke(
                 &mut lease,
                 memory,
-                authenticated.as_ref().map(|grant| grant.connection()),
+                authenticated.as_ref().map(|grant| {
+                    let (session, token) = grant.connection();
+                    let session: trames_vulkan::DisplaySession = session;
+                    (session, token)
+                }),
                 authority.images.as_ref(),
             );
             stats.record(self.call.pc, self.call.operation, &value, transfers);

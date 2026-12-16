@@ -1,15 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Independent leases for complete original instance/device object graphs.
 use crate::{Backend, Invocation, TransferMetrics};
-use std::{
+use alloc::{
     borrow::Cow,
-    collections::BTreeMap,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, RwLock, Weak,
-    },
+    sync::{Arc, Weak},
+    vec,
+    vec::Vec,
 };
+use core::sync::atomic::{AtomicBool, Ordering};
 use trames_memory::{CpuMemory, MemoryError};
+#[cfg(not(target_os = "none"))]
+use trames_shared::sync::Mutex;
+use trames_shared::{
+    collections::CatalogMap,
+    state::Catalog,
+    sync::{RwLock, RwLockWriteGuard},
+    time::Instant,
+};
+#[cfg(not(target_os = "none"))]
 mod retirement;
 
 struct OwnedBackend(Backend);
@@ -19,6 +27,7 @@ struct OwnedBackend(Backend);
 // dependencies use Arc; mutable shared descriptor-pool membership has its own
 // mutex. Object borrows never escape either admission boundary. Guest View/page
 // borrows and native stack pointers never survive an invocation.
+#[cfg(not(target_os = "none"))]
 unsafe impl Send for OwnedBackend {}
 // SAFETY: shared access enters only Backend::try_recording. The arena and native
 // resource metadata cannot be changed while this read lease exists. Each mutable
@@ -26,6 +35,7 @@ unsafe impl Send for OwnedBackend {}
 // use atomic ownership and object-local borrowing. No Backend/Object reference
 // escapes the lease. Control, submit, reset, secondary observation and retirement
 // all require the write lease. This does not make Object independently Sync.
+#[cfg(not(target_os = "none"))]
 unsafe impl Sync for OwnedBackend {}
 
 struct Inner {
@@ -33,11 +43,14 @@ struct Inner {
     available: Arc<trames_shared::Readiness>,
     display: crate::Display,
     quiet_unlock: bool,
+    #[cfg(not(target_os = "none"))]
     retirement: Mutex<Option<Arc<retirement::Retirement>>>,
+    #[cfg(target_os = "none")]
+    jobs: Arc<crate::backend::Jobs>,
     domain: u64,
     // Only the original Context owns the routing table. Lookups clone a graph
     // capability and release this metadata lock before acquiring any device.
-    graphs: RwLock<BTreeMap<u64, Context>>,
+    graphs: Catalog<CatalogMap<u64, Context>>,
     parent: Weak<Inner>,
     closing: AtomicBool,
 }
@@ -75,7 +88,12 @@ impl PreparedCall<'_> {
         }
         let backend = match self.context.0.backend.try_read() {
             Ok(backend) if !self.context.0.display.suspended() => backend,
-            Ok(_) | Err(std::sync::TryLockError::WouldBlock) => return RecordingAdmission::Busy,
+            Ok(_) => return RecordingAdmission::Busy,
+            #[cfg(target_os = "none")]
+            Err(_) => return RecordingAdmission::Busy,
+            #[cfg(not(target_os = "none"))]
+            Err(std::sync::TryLockError::WouldBlock) => return RecordingAdmission::Busy,
+            #[cfg(not(target_os = "none"))]
             Err(std::sync::TryLockError::Poisoned(_)) => panic!("GPU context poisoned"),
         };
         let result = backend.0.try_recording(memory, self.operation, args);
@@ -113,6 +131,7 @@ impl PreparedCall<'_> {
         lease.surface = surface;
         Some(lease)
     }
+    #[cfg(not(target_os = "none"))]
     fn lock(&self) -> Lease<'_> {
         let surface = self.surface.as_ref().map(|parent| {
             parent
@@ -141,40 +160,53 @@ impl PreparedCall<'_> {
         &self,
         lease: &mut Lease<'_>,
         memory: &mut impl CpuMemory,
-        authenticated: Option<(trames_wayland::Server, u64)>,
+        authenticated: Option<(crate::DisplaySession, u64)>,
         images: Option<&Arc<dyn trames_graphics::ImageFds>>,
     ) -> Call {
         assert!(Arc::ptr_eq(&self.context.0, &lease.context.0));
         let Some(args) = self.arguments else {
             return (
                 Ok(Invocation::Complete(
-                    ash::vk::Result::ERROR_UNKNOWN.as_raw() as i64 as u64,
+                    -13i64 as u64, /* VK_ERROR_UNKNOWN */
                 )),
                 TransferMetrics::default(),
             );
         };
         let backend = &mut lease.backend.as_mut().unwrap().0;
-        if let Some(surface) = lease.surface.take() {
-            backend.install_surface(args[1], surface);
-        }
-        if matches!(self.operation, 110 | 111) {
-            backend.authenticate_wayland(authenticated);
-        }
-        let image_call = matches!(self.operation, 14 | 240..=242 | 272..=275);
-        if image_call {
-            backend.authenticate_images(images.cloned());
-        }
         let before = backend.transfers;
-        let result = backend.invoke_graph(memory, self.operation, args);
-        if image_call {
-            backend.authenticate_images(None);
-        }
-        if matches!(self.operation, 110 | 111) {
-            backend.authenticate_wayland(None);
-        }
-        if self.surface.is_some() {
-            backend.release_surface(args[1]);
-        }
+        #[cfg(not(target_os = "none"))]
+        let result = {
+            if let Some(surface) = lease.surface.take() {
+                backend.install_surface(args[1], surface);
+            }
+            if matches!(self.operation, 110 | 111) {
+                backend.authenticate_wayland(authenticated);
+            }
+            let image_call = matches!(self.operation, 14 | 240..=242 | 272..=275);
+            if image_call {
+                backend.authenticate_images(images.cloned());
+            }
+            let result = backend.invoke_graph(memory, self.operation, args);
+            if image_call {
+                backend.authenticate_images(None);
+            }
+            if matches!(self.operation, 110 | 111) {
+                backend.authenticate_wayland(None);
+            }
+            if self.surface.is_some() {
+                backend.release_surface(args[1]);
+            }
+            result
+        };
+        #[cfg(target_os = "none")]
+        let result = backend.invoke_graph(
+            memory,
+            self.operation,
+            args,
+            authenticated,
+            images,
+            lease.surface.take(),
+        );
         let transfers = backend.transfers.since(before);
         self.owner.publish(backend.take_graphs());
         (result, transfers)
@@ -182,19 +214,21 @@ impl PreparedCall<'_> {
 }
 /// One exclusive original graph. Other devices may run on their own workers.
 pub struct Lease<'a> {
-    backend: Option<std::sync::RwLockWriteGuard<'a, OwnedBackend>>,
+    backend: Option<RwLockWriteGuard<'a, OwnedBackend>>,
     context: &'a Context,
     surface: Option<crate::backend::SurfaceLease>,
 }
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
         let backend = &mut self.backend.as_mut().unwrap().0;
+        #[cfg(not(target_os = "none"))]
         let completion = backend.take_completion_notice();
         let finished = backend.graph_finished();
         drop(self.backend.take());
         if finished {
             self.context.0.prune();
         }
+        #[cfg(not(target_os = "none"))]
         if let Some(completion) = completion {
             completion.notify_atomic();
         }
@@ -206,7 +240,7 @@ impl Drop for Lease<'_> {
     }
 }
 impl Lease<'_> {
-    pub fn job_deadline(&self, job: u64) -> Option<std::time::Instant> {
+    pub fn job_deadline(&self, job: u64) -> Option<Instant> {
         self.backend.as_ref().unwrap().0.job_deadline(job)
     }
     pub fn is_compile(&self, job: u64) -> bool {
@@ -237,6 +271,7 @@ impl Lease<'_> {
         self.backend.as_ref().unwrap().0.subscribe_job(job, signal)
     }
 }
+#[cfg(not(target_os = "none"))]
 impl crate::display::SuspensionFence for Inner {
     fn quiesce(&self) {
         drop(self.backend.write().expect("GPU context poisoned"));
@@ -248,13 +283,14 @@ impl crate::display::SuspensionFence for Inner {
 impl Inner {
     fn prune(self: &Arc<Self>) {
         if let Some(parent) = self.parent.upgrade() {
-            let mut graphs = parent.graphs.write().unwrap();
-            if graphs
-                .get(&self.domain)
-                .is_some_and(|graph| Arc::ptr_eq(&graph.0, self))
-            {
-                graphs.remove(&self.domain);
-            }
+            parent.graphs.edit(|graphs| {
+                if graphs
+                    .get(&self.domain)
+                    .is_some_and(|graph| Arc::ptr_eq(&graph.0, self))
+                {
+                    graphs.remove(&self.domain);
+                }
+            });
         }
     }
     fn subscribe_available(
@@ -280,17 +316,26 @@ impl Context {
         let display = backend.host_display();
         let domain = backend.graph_domain();
         let inner = Arc::new(Inner {
+            #[cfg(target_os = "none")]
+            jobs: backend.jobs.clone(),
+            #[cfg(target_os = "none")]
+            quiet_unlock: true,
             backend: RwLock::new(OwnedBackend(backend)),
             available: Arc::default(),
             display: display.clone(),
+            #[cfg(not(target_os = "none"))]
             quiet_unlock: cfg!(target_arch = "aarch64") && crate::acceleration::enabled(),
+            #[cfg(not(target_os = "none"))]
             retirement: Mutex::default(),
             domain,
-            graphs: RwLock::default(),
+            graphs: Catalog::default(),
             parent,
             closing: AtomicBool::new(false),
         });
+        #[cfg(not(target_os = "none"))]
         display.register_context(&(inner.clone() as Arc<dyn crate::display::SuspensionFence>));
+        #[cfg(target_os = "none")]
+        display.register(&inner.available);
         let context = Self(inner);
         context.publish(children);
         context
@@ -307,11 +352,11 @@ impl Context {
             .unwrap_or_else(|| self.clone());
         for backend in graphs {
             let graph = Self::graph(backend, Arc::downgrade(&owner.0));
-            let closing = {
-                let mut routes = owner.0.graphs.write().unwrap();
-                routes.insert(graph.0.domain, graph.clone());
-                owner.0.closing.load(Ordering::Acquire)
-            };
+            owner
+                .0
+                .graphs
+                .edit(|routes| routes.insert(graph.0.domain, graph.clone()));
+            let closing = owner.0.closing.load(Ordering::Acquire);
             if closing {
                 graph.retire();
             }
@@ -323,10 +368,7 @@ impl Context {
         }
         self.0
             .graphs
-            .read()
-            .unwrap()
-            .get(&domain)
-            .cloned()
+            .inspect(|routes| routes.get(&domain).cloned())
             .map(Cow::Owned)
             .unwrap_or(Cow::Borrowed(self))
     }
@@ -374,10 +416,16 @@ impl Context {
                 context: self,
                 surface: None,
             }),
-            Ok(_) | Err(std::sync::TryLockError::WouldBlock) => None,
+            Ok(_) => None,
+            #[cfg(target_os = "none")]
+            Err(_) => None,
+            #[cfg(not(target_os = "none"))]
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            #[cfg(not(target_os = "none"))]
             Err(std::sync::TryLockError::Poisoned(_)) => panic!("GPU context poisoned"),
         }
     }
+    #[cfg(not(target_os = "none"))]
     fn lock(&self) -> Lease<'_> {
         Lease {
             backend: Some(self.0.backend.write().expect("GPU context poisoned")),
@@ -397,7 +445,7 @@ impl Context {
         operation: u64,
         address: u64,
         size: u64,
-        authenticated: Option<(trames_wayland::Server, u64)>,
+        authenticated: Option<(crate::DisplaySession, u64)>,
     ) -> Call {
         self.invoke_with_images(memory, operation, address, size, authenticated, None)
     }
@@ -407,7 +455,7 @@ impl Context {
         operation: u64,
         address: u64,
         size: u64,
-        authenticated: Option<(trames_wayland::Server, u64)>,
+        authenticated: Option<(crate::DisplaySession, u64)>,
         images: Option<&Arc<dyn trames_graphics::ImageFds>>,
     ) -> Call {
         let call = match self.prepare(memory, operation, address, size) {
@@ -417,12 +465,37 @@ impl Context {
         if let RecordingAdmission::Complete(result) = call.try_recording(memory) {
             return result;
         }
+        #[cfg(not(target_os = "none"))]
         let mut lease = call.lock();
+        #[cfg(target_os = "none")]
+        let Some(mut lease) = call.try_lock() else {
+            return (Ok(Invocation::Checkpoint), TransferMetrics::default());
+        };
         call.invoke(&mut lease, memory, authenticated, images)
     }
     pub fn poll(&self, memory: &mut impl CpuMemory, job: u64) -> Result<Option<u64>, MemoryError> {
-        self.prepare_job(job).lock().poll(memory, job)
+        #[cfg(not(target_os = "none"))]
+        {
+            self.prepare_job(job).lock().poll(memory, job)
+        }
+        #[cfg(target_os = "none")]
+        {
+            let call = self.prepare_job(job);
+            let Some(mut lease) = call.try_lock() else {
+                return Ok(None);
+            };
+            lease.poll(memory, job)
+        }
     }
+    #[cfg(target_os = "none")]
+    pub fn abandon(&self, job: u64) {
+        let call = self.prepare_job(job);
+        call.context.0.jobs.abandon(job);
+        // A pending job may have kept a destroyed device routable. If busy,
+        // the current lease will perform this check when it releases.
+        drop(call.try_lock());
+    }
+    #[cfg(not(target_os = "none"))]
     pub fn abandon(&self, job: u64) {
         let call = self.prepare_job(job);
         let mut lease = call.lock();
@@ -434,10 +507,16 @@ impl Context {
     }
     pub fn retire(&self) {
         self.0.closing.store(true, Ordering::Release);
-        let graphs: Vec<_> = self.0.graphs.read().unwrap().values().cloned().collect();
+        #[cfg(target_os = "none")]
+        self.0.jobs.close();
+        let graphs: Vec<_> = self
+            .0
+            .graphs
+            .inspect(|routes| routes.iter().map(|(_, g)| g.clone()).collect());
         for graph in graphs {
             graph.retire();
         }
+        #[cfg(not(target_os = "none"))]
         retirement::Retirement::close(&self.0);
     }
 }
@@ -448,7 +527,8 @@ mod graphs;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::mpsc, thread, time::Duration};
+    use core::time::Duration;
+    use std::{sync::mpsc, thread};
     use trames_memory::{Memory, Permissions, PAGE_SIZE};
     struct Unlocked(Context, mpsc::Sender<()>);
     impl trames_shared::IoWake for Unlocked {

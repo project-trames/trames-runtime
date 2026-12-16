@@ -751,13 +751,14 @@ impl<C: Cpu> Process<C> {
     ) -> trames_vulkan::Context {
         self.space
             .gpu(|| {
-                trames_vulkan::Context::new(
-                    trames_vulkan::Backend::with_budget(budget.clone())
-                        .with_native_pointer_imports(C::NATIVE_POINTER_IMPORTS)
-                        .with_native_images()
-                        .with_display(display.clone())
-                        .with_wayland(self.linux.vfs.wayland_server()),
-                )
+                let backend = trames_vulkan::Backend::with_budget(budget.clone())
+                    .with_display(display.clone());
+                #[cfg(not(target_os = "none"))]
+                let backend = backend
+                    .with_native_pointer_imports(C::NATIVE_POINTER_IMPORTS)
+                    .with_native_images()
+                    .with_wayland(self.linux.vfs.wayland_server());
+                trames_vulkan::Context::new(backend)
             })
             .expect("live native address space")
     }

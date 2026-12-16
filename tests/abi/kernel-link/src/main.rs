@@ -36,6 +36,7 @@ mod cgroup_io;
 #[path = "../../../../crates/trames-session/src/devices.rs"]
 mod devices;
 mod fuse_inode;
+mod gpu;
 mod identity;
 mod inotify;
 mod linux;
@@ -190,6 +191,7 @@ pub extern "C" fn kernel_probe() -> u32 {
             network::probe();
             linux::probe();
             accel::probe();
+            gpu::probe();
             media::probe();
             locals::probe();
             if arena::UNDER_GATE.load(Relaxed) {

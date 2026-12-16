@@ -2,6 +2,7 @@
 //! Owner-local generational handles. The ordinary bank is a single array probe;
 //! additional banks avoid imposing a million-object ceiling on host-managed use.
 use super::{Arc, BTreeMap, Ordering, DOMAIN};
+use alloc::vec::Vec;
 const INDEX_BITS: u32 = 20;
 const CAPACITY: usize = 1 << INDEX_BITS;
 const GENERATIONS: u32 = (1 << (32 - INDEX_BITS)) - 1;
