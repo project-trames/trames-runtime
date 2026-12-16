@@ -594,6 +594,8 @@
 
 **第三百三十七批进度**见 [映射和 socket 读写协调、Linux 端口设置](../validation/common-kernel-hosted-socket-admission-20261216.md)。内存映射和 socket 共用读写协调，端口配置按网络命名空间原子更新，对齐 Linux 默认范围。
 
+**第三百三十八批进度**见 [网桥、邻居队列与 IP 重组](../validation/common-kernel-hosted-ethernet-catalogs-20261216.md)。网桥转发表和永久邻居按需增长，ARP 与 NDP 按目的地址计费，网桥与虚拟端口共享分片重组和到期调度。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。

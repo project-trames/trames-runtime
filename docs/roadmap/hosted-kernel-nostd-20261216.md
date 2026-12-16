@@ -125,6 +125,8 @@
 
 [第 337 批](../validation/common-kernel-hosted-socket-admission-20261216.md)内存映射和 socket 共用读写协调，端口配置按网络命名空间原子更新，对齐 Linux 默认范围。
 
+[第 338 批](../validation/common-kernel-hosted-ethernet-catalogs-20261216.md)网桥转发表和永久邻居按需增长，ARP 与 NDP 按目的地址计费，网桥与虚拟端口共享分片重组和到期调度。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
