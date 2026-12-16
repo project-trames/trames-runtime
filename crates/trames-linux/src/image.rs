@@ -197,11 +197,8 @@ impl<A: ProcessAbi> InitialStackFor<A> {
             Error::Allocation => ImageError::Memory(MemoryError::Limit),
         })?;
         let sp = plan.sp;
-        // A high or unlimited soft limit must not eagerly reserve the entire VA space.
-        let stack_size = soft
-            .min(STACK_SIZE)
-            .next_multiple_of(PAGE_SIZE)
-            .max((stack_top - sp).next_multiple_of(PAGE_SIZE));
+        let stack_size =
+            stack_top - trames_memory::regions::initial_stack(stack_top, sp, soft).start;
         let ranges = trames_memory::ImageRanges {
             arguments: plan.arguments,
             environment: plan.environment,

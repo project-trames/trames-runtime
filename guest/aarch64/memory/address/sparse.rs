@@ -12,11 +12,12 @@ use backing::Frame;
 pub(super) use files::{Files, Region};
 use trames_execution::{
     memory::{
-        mapping::{ranges::Ranges, AnonymousEdit, MappingAbi, Request},
+        mapping::{AnonymousEdit, MappingAbi, Request},
         Access,
     },
     Aarch64Abi,
 };
+use trames_kernel::regions::{initial_stack, Change, RegionLayout, GUARD};
 
 pub(super) const GRANT: u64 = 20 << 30;
 pub(super) const STRIDE: u64 = 512 << 20;
@@ -53,10 +54,9 @@ const END: u64 = 1 << 48;
 const WINDOWS: [core::ops::Range<u64>; 2] = [START..FIRST, HIGH..END];
 pub(crate) const SIZE: u64 = FIRST - START + END - HIGH;
 pub(crate) const STACK_TOP: u64 = END;
-const STACK_LOW: u64 = STACK_TOP - STACK_SIZE as u64;
-const GUARD: u64 = 256 * PAGE_SIZE;
+#[derive(Default)]
 pub(super) struct Space {
-    ranges: Ranges<65536>,
+    layout: RegionLayout,
     files: Files,
     // Shared volume translations retain their clean frame in the file interval.
     count: usize,
@@ -66,7 +66,6 @@ pub(super) struct Space {
     high: usize,
     tables: usize,
     volume: usize,
-    stack: u64,
     stack_limit: u64,
 }
 
@@ -89,10 +88,48 @@ fn effective(p: Permissions) -> Permissions {
     }
 }
 
-// prctl normally labels one fully mapped anonymous range. Use binary
-// searches here and only walk the VMAs for partial edits and holes.
+pub(super) fn dense_placement(args: [u64; 6], req: Request) -> Result<u64, u32> {
+    if req.len > super::SIZE {
+        return Err(12);
+    }
+    let window = BASE..BASE + super::SIZE;
+    let hint = args[0] & !(PAGE_SIZE - 1);
+    let fits = hint >= BASE && hint <= window.end - req.len;
+    active(|s| {
+        let regions = s.layout.regions();
+        if req.fixed {
+            if !fits {
+                return Err(12);
+            }
+            if req.flags & 0x100000 != 0 && !regions.vacant(hint..hint + req.len) {
+                return Err(17);
+            }
+            return Ok(hint);
+        }
+        if fits && regions.vacant(hint..hint + req.len) {
+            return Ok(hint);
+        }
+        regions.top_down(window, req.len).ok_or(12)
+    })
+}
+
+pub(super) fn vacant(area: core::ops::Range<u64>) -> bool {
+    active(|s| s.layout.regions().vacant(area))
+}
+pub(super) fn covered(area: core::ops::Range<u64>) -> bool {
+    active(|s| s.layout.regions().covers(area))
+}
+pub(super) fn edit_dense(area: core::ops::Range<u64>, change: Change) -> Result<(), u32> {
+    active(|s| s.change(area, change))
+}
+pub(super) fn image(area: core::ops::Range<u64>, change: Change) {
+    // The ELF image has already been admitted. A later reduction of
+    // max_map_count restricts new VMAs, not publication of existing ones.
+    active(|s| s.layout.change(area, change, usize::MAX).unwrap());
+}
+
 pub(super) fn anonymous(range: core::ops::Range<u64>) -> bool {
-    active(|s| s.ranges.covers(range.clone()) && s.files.overlaps(range).is_empty())
+    active(|s| s.layout.regions().covers(range.clone()) && s.files.overlaps(range).is_empty())
 }
 
 pub(super) fn visit(
@@ -101,7 +138,8 @@ pub(super) fn visit(
 ) -> Result<(), u32> {
     // SAFETY: single dynamic CPU, no map edits during procfs formatting.
     let s = unsafe { &*state(id) };
-    for (range, rights) in s.ranges.iter() {
+    for (start, end, rights) in s.layout.regions().overlapping(START, END) {
+        let range = start..end;
         let mut at = range.start;
         for file in s.files.overlaps(range.clone()) {
             if at < file.range.start {
@@ -113,12 +151,17 @@ pub(super) fn visit(
             at = end;
         }
         if at < range.end {
-            let stack = s.stack != 0 && range.end == STACK_TOP;
-            if stack && at < s.stack {
-                f(at..s.stack, rights, None, false)?;
-                at = s.stack;
+            let stack = s
+                .layout
+                .stack_at(STACK_TOP - 1)
+                .filter(|stack| stack.start < range.end && stack.end > at);
+            if let Some(stack) = &stack {
+                if at < stack.start {
+                    f(at..stack.start, rights, None, false)?;
+                    at = stack.start;
+                }
             }
-            f(at..range.end, rights, None, stack)?;
+            f(at..range.end, rights, None, stack.is_some())?;
         }
     }
     Ok(())
@@ -143,7 +186,7 @@ pub(super) fn footprint(id: usize) -> (u64, usize) {
     // SAFETY: single dynamic CPU, outside a mapping operation.
     let space = unsafe { &*state(id) };
     (
-        space.ranges.mapped_bytes(),
+        space.layout.regions().bytes(),
         space.count + space.volume + space.dense,
     )
 }
@@ -179,9 +222,17 @@ fn state(id: usize) -> *mut Space {
     }) as *mut Space
 }
 
+pub(super) fn initialize(id: usize) {
+    // SAFETY: a fresh, aligned supervisor record, before its first use.
+    // Recycled records drop both indexes and backing handles in reset.
+    unsafe {
+        state(id).write(Space::default());
+    }
+}
+
 fn active<T>(f: impl FnOnce(&mut Space) -> T) -> T {
     // SAFETY: EL1 runs on one CPU with interrupts masked. No callback
-    // schedules or reenters the map. All-zero Space is valid and empty.
+    // schedules or reenters the map. Each record is initialized before use.
     unsafe { f(&mut *state(owner_id())) }
 }
 
@@ -194,8 +245,7 @@ pub(super) fn reset(id: usize) {
     let s = unsafe { &mut *state(id) };
     s.dense = 0;
     s.high = 0;
-    s.ranges.clear();
-    s.stack = 0;
+    s.layout = RegionLayout::default();
     if s.tables != 0 {
         for window in WINDOWS {
             let released = tables::walk(id, window, true, |_, ptr, pte| {
@@ -236,8 +286,7 @@ pub(super) fn fork(child: usize) {
     unsafe {
         let src = &*state(parent);
         let dst = &mut *state(child);
-        dst.ranges.copy_from(&src.ranges);
-        dst.stack = src.stack;
+        dst.layout = src.layout.clone();
         dst.stack_limit = src.stack_limit;
         assert_eq!((dst.count, dst.volume, dst.tables), (0, 0, 0));
         dst.files = src.files.clone();
@@ -356,26 +405,29 @@ pub(crate) fn set_stack_limit(bank: usize, soft: u64) {
 // subsequent growth and COW go through normal sparse faults.
 pub(crate) fn prepare_stack(sp: u64, soft: u64) {
     active(|s| {
-        assert_eq!(s.stack, 0);
         s.stack_limit = soft;
-        let first = sp & !(PAGE_SIZE - 1);
-        let initial = soft.min(32 * PAGE_SIZE).next_multiple_of(PAGE_SIZE);
-        s.stack = first.min(STACK_TOP - initial);
-        assert!(sp >= s.stack && sp < STACK_TOP);
-        s.ranges
-            .replace(s.stack..STACK_TOP, Some(Permissions::RW))
-            .unwrap();
+        let range = initial_stack(STACK_TOP, sp, soft);
+        assert!(s.layout.regions().vacant(range.clone()));
+        s.layout.install_stack(range);
     });
     for va in (sp & !(PAGE_SIZE - 1)..STACK_TOP).step_by(PAGE_SIZE as usize) {
         assert!(admit(va, Access::Write, false));
     }
 }
 impl Space {
-    fn grow_stack(&mut self, va: u64, access: Access) -> Option<Permissions> {
-        if va < HIGH + GUARD || va >= self.stack {
+    fn change(&mut self, range: core::ops::Range<u64>, change: Change) -> Result<(), u32> {
+        // Fork shares the persistent index. Leave space for split nodes
+        // and copied paths in the permissions and origins trees.
+        if crate::arena::metadata_room() < 32768 {
+            return Err(12);
+        }
+        self.layout
+            .change(range, change, crate::files::sysctl::max_map_count())
+    }
+    fn grow_stack(&mut self, va: u64) -> Option<Permissions> {
+        if va < HIGH || crate::arena::metadata_room() < 32768 {
             return None;
         }
-        let start = va & !(PAGE_SIZE - 1);
         let bank = super::bank();
         let soft = if bank == owner_id() {
             self.stack_limit
@@ -384,30 +436,17 @@ impl Space {
             // is distinct and retains its independent limit.
             unsafe { (*state(bank)).stack_limit }
         };
-        if STACK_TOP - start > soft {
-            return None;
-        }
-        let p = self.ranges.rights(self.stack)?;
-        if !effective(p).allows(access) || !self.ranges.vacant(start - GUARD..self.stack) {
-            return None;
-        }
-        self.ranges.replace(start..self.stack, Some(p)).ok()?;
-        self.stack = start;
-        Some(p)
-    }
-    fn cut_stack(&mut self, end: u64) {
-        if self.stack != 0 && end > self.stack {
-            self.stack = if end == STACK_TOP { 0 } else { end };
-        }
+        self.layout.grow_stack(va, soft, u64::MAX)
     }
 }
 
 pub(super) fn admit(va: u64, access: Access, major: bool) -> bool {
     active(|s| {
         let Some(rights) = s
-            .ranges
-            .rights(va)
-            .or_else(|| s.grow_stack(va, access))
+            .layout
+            .regions()
+            .at(va)
+            .or_else(|| s.grow_stack(va))
             .map(effective)
             .filter(|p| p.allows(access))
         else {
@@ -551,7 +590,8 @@ pub(super) fn missing(at: u64, len: u64, access: Access) -> Option<(u64, Frame)>
             let stop = end.min(file.range.end);
             if from < base
                 && !s
-                    .ranges
+                    .layout
+                    .regions()
                     .covers_with(from..base, |p| effective(p).allows(access))
             {
                 return None;
@@ -559,7 +599,8 @@ pub(super) fn missing(at: u64, len: u64, access: Access) -> Option<(u64, Frame)>
             if file.object().is_some() {
                 if file.beyond(stop - 1)
                     || !s
-                        .ranges
+                        .layout
+                        .regions()
                         .covers_with(base..stop, |p| effective(p).allows(access))
                 {
                     return None;
@@ -569,7 +610,7 @@ pub(super) fn missing(at: u64, len: u64, access: Access) -> Option<(u64, Frame)>
             }
             let mut va = base;
             while va < stop {
-                if !effective(s.ranges.rights(va)?).allows(access)
+                if !effective(s.layout.regions().at(va)?).allows(access)
                     || file.beyond(va & !(PAGE_SIZE - 1))
                 {
                     return None;
@@ -617,7 +658,7 @@ pub(super) fn revoke_eof(id: usize) {
 }
 
 pub(super) fn fault_signal(va: u64, access: Access) -> (u32, i32) {
-    active(|s| match s.ranges.rights(va).map(effective) {
+    active(|s| match s.layout.regions().at(va).map(effective) {
         None => (11, 1),
         Some(p) if !p.allows(access) => (11, 2),
         Some(_) => (7, 2),
@@ -635,17 +676,27 @@ pub(super) fn placement(args: [u64; 6], req: Request) -> Result<u64, u32> {
             if !fits {
                 return Err(12);
             }
-            if req.flags & 0x100000 != 0 && !s.ranges.vacant(hint..hint + req.len) {
+            if req.flags & 0x100000 != 0 && !s.layout.regions().vacant(hint..hint + req.len) {
                 return Err(17);
             }
             hint
-        } else if fits && s.ranges.vacant(hint..hint + req.len) {
+        } else if fits && s.layout.regions().vacant(hint..hint + req.len) {
             hint
         } else {
-            let ceiling = if s.stack == 0 { END } else { STACK_LOW - GUARD };
-            s.ranges
+            let ceiling = s.layout.stack_at(STACK_TOP - 1).map_or(END, |stack| {
+                let gap = s
+                    .stack_limit
+                    .saturating_add(GUARD)
+                    .clamp(128 << 20, (END - HIGH) / 6 * 5);
+                stack
+                    .start
+                    .saturating_sub(GUARD)
+                    .min(END - (gap & !(PAGE_SIZE - 1)))
+            });
+            s.layout
+                .regions()
                 .top_down(HIGH..ceiling, req.len)
-                .or_else(|| s.ranges.top_down(START..FIRST, req.len))
+                .or_else(|| s.layout.regions().top_down(START..FIRST, req.len))
                 .ok_or(12u32)?
         };
         Ok(start)
@@ -662,17 +713,22 @@ pub(super) fn map(
     active(|s| {
         let end = start + req.len;
         let next = Region::new(start..end, args[5], source, req.shared, frames);
+        let backed = next.is_some();
         let change = s.files.prepare(start..end, next)?;
         let rights = Permissions {
             read: args[2] & 1 != 0,
             ..Aarch64Abi::permissions(args[2])
         };
+        let edit = if backed {
+            Change::Backed(rights)
+        } else {
+            Change::Anonymous(rights)
+        };
         if req.fixed {
-            pages::names::changing(start..end, || s.ranges.replace(start..end, Some(rights)))?;
-            s.cut_stack(end);
+            pages::names::changing(start..end, || s.change(start..end, edit))?;
             s.update(start, end, None);
         } else {
-            s.ranges.replace(start..end, Some(rights))?;
+            s.change(start..end, edit)?;
         }
         s.files.apply(change);
         Ok(start)
@@ -691,7 +747,7 @@ pub(super) fn edit(
     }
     active(|s| {
         let end = start + len;
-        if op != AnonymousEdit::Unmap && !s.ranges.covers(start..end) {
+        if op != AnonymousEdit::Unmap && !s.layout.regions().covers(start..end) {
             return Err(12);
         }
         if advice {
@@ -705,8 +761,7 @@ pub(super) fn edit(
             }
             AnonymousEdit::Unmap => {
                 change = s.files.prepare(start..end, None)?;
-                pages::names::changing(start..end, || s.ranges.replace(start..end, None))?;
-                s.cut_stack(end);
+                pages::names::changing(start..end, || s.change(start..end, Change::Unmap))?;
                 None
             }
             AnonymousEdit::Protect(p) => {
@@ -717,14 +772,15 @@ pub(super) fn edit(
                 if gate.restricted()
                     && p.execute
                     && !s
-                        .ranges
+                        .layout
+                        .regions()
                         .covers_with(start..end, |old| gate.allows_change(effective(old), p))
                 {
                     return Err(13);
                 }
-                s.ranges.replace(
+                s.change(
                     start..end,
-                    Some(Permissions {
+                    Change::Protect(Permissions {
                         read: prot & 1 != 0,
                         ..p
                     }),

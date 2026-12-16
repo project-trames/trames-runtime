@@ -5,7 +5,19 @@ use super::*;
 use trames_execution::memory::maps::Record;
 
 pub(crate) fn bind_image(files: crate::files::ExecFiles) {
-    with_map(|m| m.image = Some(files));
+    with_map(|m| {
+        // Publish one interval per actual ELF run. Page descriptors retain
+        // only the data needed to resolve image faults and provenance.
+        for (first, end) in m.dense_runs() {
+            let page = &m.pages[first];
+            let change = match page.origin {
+                Origin::Program | Origin::Interpreter => Change::Backed(page.rights),
+                _ => Change::Anonymous(page.rights),
+            };
+            sparse::image(address(first)..address(end), change);
+        }
+        m.image = Some(files);
+    });
 }
 
 // proc_maps_open pins an address-space identity, never a reusable PID or
@@ -88,18 +100,8 @@ impl Maps {
             },
             b"",
         )?;
-        let mut pages = map.touched.indices().filter(|&i| map.mapped[i]).peekable();
-        while let Some(first) = pages.next() {
+        for (first, end) in map.dense_runs() {
             let p = &map.pages[first];
-            let mut end = first + 1;
-            while pages
-                .next_if(|&i| {
-                    i == end && p.continues(&map.pages[i], (i - first) as u64 * PAGE_SIZE)
-                })
-                .is_some()
-            {
-                end += 1;
-            }
             let mut row = Record {
                 start: address(first),
                 end: address(end),
@@ -116,6 +118,7 @@ impl Maps {
             };
             let image = map.image.as_ref().unwrap();
             let open = match p.origin {
+                Origin::Vacant => unreachable!(),
                 Origin::Program => Some(&image.0),
                 Origin::Interpreter => image.1.as_ref(),
                 Origin::File => p.open.as_ref(),
@@ -223,6 +226,30 @@ impl Map {
     }
 }
 
+impl Map {
+    fn dense_runs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let mut pages = self
+            .touched
+            .indices()
+            .filter(|&i| self.pages[i].origin != Origin::Vacant)
+            .peekable();
+        core::iter::from_fn(move || {
+            let first = pages.next()?;
+            let p = &self.pages[first];
+            let mut end = first + 1;
+            while pages
+                .next_if(|&i| {
+                    i == end && p.continues(&self.pages[i], (i - first) as u64 * PAGE_SIZE)
+                })
+                .is_some()
+            {
+                end += 1;
+            }
+            Some((first, end))
+        })
+    }
+}
+
 impl Page {
     fn continues(&self, next: &Self, delta: u64) -> bool {
         if self.rights != next.rights
@@ -233,6 +260,7 @@ impl Page {
             return false;
         }
         match self.origin {
+            Origin::Vacant => false,
             Origin::Ring => self.offset + delta == next.offset,
             Origin::Anonymous if self.sharing == Sharing::Writable => {
                 self.offset + delta == next.offset

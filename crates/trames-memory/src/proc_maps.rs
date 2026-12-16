@@ -86,17 +86,38 @@ impl Memory {
         if let Some(mm) = &self.shared {
             return mm.borrow_mut().map_initial_stack(start, length);
         }
-        self.map(start, length, Permissions::RW)?;
-        self.publish_layout(|layout| {
-            layout.origins.insert(
-                start,
-                Mapping {
-                    origin: Origin::Stack,
-                    ..Mapping::private(start + length)
-                },
-            )
+        let end = Self::mapping_end(start, length)?;
+        if !self.is_free(start, length) {
+            return Err(MemoryError::Overlap(start));
+        }
+        self.admit_region(
+            start,
+            end,
+            Some(Permissions::RW),
+            Some(&Mapping::stack(start, end)),
+        )?;
+        self.publish_anonymous(start, end, Permissions::RW, |layout| {
+            layout.origins.insert(start, Mapping::stack(start, end))
         });
         Ok(())
+    }
+
+    /// Revalidate under original-mm ownership. A concurrent unmap, protection
+    /// change, limit exchange or another worker's growth may have won.
+    pub fn expand_stack(&mut self, address: u64, soft: u64, space: u64) -> bool {
+        if let Some(mm) = &self.shared {
+            return mm.borrow_mut().expand_stack(address, soft, space);
+        }
+        let Some((range, rights)) = self.region_layout.read().expansion(address, soft, space)
+        else {
+            return false;
+        };
+        // An extension does not consume another VMA. New pages are demand
+        // zero and the faulting CPU still performs normal RSS admission.
+        self.publish_anonymous(range.start, range.end, rights, |layout| {
+            layout.extend_origin(range)
+        });
+        true
     }
     /// Records file provenance for private pages populated by the ELF loader.
     pub fn record_image_file(

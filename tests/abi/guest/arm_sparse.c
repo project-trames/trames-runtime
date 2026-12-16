@@ -167,9 +167,42 @@ static int usage(void){
     return 0;
 }
 
+// This instance has its own sysctl namespace. Never write the native host.
+static int fragments(void) {
+    const char *name="/proc/sys/vm/max_map_count";
+    long control=call(56,-100,name,2);
+    check(control>=0);
+    char value[32];
+    long n=call(63,control,value,sizeof value);
+    check(n>0 && n<32);
+    long p=map(0,512*M,0,0);
+    check(p>0);
+    long low=map(0,4*P,3,0);
+    check(low>0 && (word)low<4*G);
+    byte(low+P)=33;
+    check(!call(62,control,0,0) && call(64,control,"1",1)==1);
+    check(protect(low+P,P,0)==-12 && byte(low+P)==33);
+    check(!unmap(low,4*P));
+    check(protect(p+P,P,3)==-12 && call(179,p+P,0,0)==-14);
+    check(!call(62,control,0,0) && call(64,control,value,n)==n);
+    closefd(control);
+    for(word i=1;i<=65537;i+=2) check(!protect(p+i*P,P,3));
+    byte(p+65537*P)=97;
+    long id=fork();
+    check(id>=0);
+    if(!id){
+        check(!protect(p,512*M,3) && byte(p+65537*P)==97);
+        byte(p+65537*P)=91;
+        return 0;
+    }
+    check(reap(id) && byte(p+65537*P)==97 && call(179,p,0,0)==-14);
+    check(!unmap(p,512*M));
+    return 0;
+}
 int main(int argc,char **argv,char **env){
     check(argc==2);
     switch(argv[1][0]){
+        case 'f':return fragments();
         case 'r':return range();
         case 'i':return inherit();
         case 's':return split();

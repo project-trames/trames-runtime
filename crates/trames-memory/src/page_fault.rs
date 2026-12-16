@@ -9,11 +9,18 @@ use trames_shared::{IoSignal, IoSubscription, Readiness};
 /// subscribe independently; cancelling one actor removes only its subscription.
 #[derive(Default)]
 pub struct PageWait {
+    pub(super) stack: Option<Arc<dyn crate::regions::StackLimits>>,
     complete: AtomicBool,
     changed: Arc<Readiness>,
     resource: Option<Arc<dyn trames_shared::ResourceWait>>,
 }
 impl PageWait {
+    pub(super) fn stack(limits: Arc<dyn crate::regions::StackLimits>) -> Arc<Self> {
+        Arc::new(Self {
+            stack: Some(limits),
+            ..Default::default()
+        })
+    }
     pub fn resource(resource: Arc<dyn trames_shared::ResourceWait>) -> Arc<Self> {
         Arc::new(Self {
             resource: Some(resource),

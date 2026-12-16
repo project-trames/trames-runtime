@@ -281,6 +281,22 @@ __attribute__((noinline)) static int deep_stack(void){
     struct vma v;
     long m=open(MAPS);
     check(snapshot(m,911) && find((word)&data[0],&v,"[stack]")==1 && v.end-v.start>=sizeof data);
+    // Grow well past the usual 8 MiB only after raising RLIMIT_STACK.
+    // No native host policy changes. Both limits belong to this process.
+    word limit[2];
+    check(!four(261,0,3,0,limit));
+    if(limit[1]>=(64UL<<20)){
+        limit[0]=64UL<<20;
+        check(!four(261,0,3,limit,0));
+        word deep=v.end-(40UL<<20);
+        *(volatile unsigned char *)deep=93;
+        check(snapshot(m,911) && find(deep,&v,"[stack]")==1 && v.start==deep);
+        check(!call(179,deep-P,0,0));
+        check(snapshot(m,911) && find(deep-P,&v,"[stack]")==1 && v.start==deep-P);
+        limit[0]=8UL<<20;
+        check(!four(261,0,3,limit,0));
+        check(call(179,deep-2*P,0,0)==-14 && *(volatile unsigned char *)deep==93);
+    }
     closefd(m);
     return 0;
 }

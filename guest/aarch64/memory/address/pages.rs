@@ -4,6 +4,7 @@
 //! and discard. No translation holds a pointer into the eviction cache.
 use super::*;
 use crate::exec::{ImagePage, PageData};
+use trames_kernel::regions::Change;
 
 mod maps;
 pub(super) mod names;
@@ -42,7 +43,6 @@ use crate::{
     files::Description,
     memory::{publish, USER, ZERO},
     root::Root,
-    window,
 };
 pub(crate) use maps::{bind_image, Maps};
 use trames_execution::{
@@ -68,7 +68,8 @@ pub(super) enum Sharing {
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum Origin {
-    Anonymous = 0,
+    Vacant = 0,
+    Anonymous,
     Heap,
     Program,
     Interpreter,
@@ -96,7 +97,7 @@ struct Page {
     noexec: bool,
 }
 const EMPTY: Page = Page {
-    origin: Origin::Anonymous,
+    origin: Origin::Vacant,
     offset: 0,
     write_only: false,
     open: None,
@@ -150,7 +151,6 @@ pub(super) struct Map {
     volume: usize,
     heap: u64,
     current: u64,
-    mapped: [bool; ENTRIES],
     pages: [Page; ENTRIES],
 }
 use super::sparse::metadata;
@@ -231,10 +231,14 @@ impl Map {
         &mut self,
         area: core::ops::Range<u64>,
         next: Option<sparse::Region>,
+        edit: Change,
     ) -> Result<(), u32> {
         let change = self.shmem.prepare(area.clone(), next)?;
         if let Some(names) = &mut self.names {
             names.reserve(1)?;
+        }
+        sparse::edit_dense(area.clone(), edit)?;
+        if let Some(names) = &mut self.names {
             names.replace(area, None);
         }
         self.shmem.apply(change);
@@ -244,7 +248,6 @@ impl Map {
     fn mark(&mut self, i: usize) {
         let block = i / LEAVES;
         self.touched.0[block / 64] |= 1 << (block % 64);
-        self.mapped[i] = true;
     }
     // Owner is detached. Drop live descriptions and file frames before
     // restoring the zero-filled representation of each used block.
@@ -261,7 +264,6 @@ impl Map {
         self.aux_len = 0;
         self.barriers = Default::default();
         for range in self.touched.ranges() {
-            self.mapped[range.clone()].fill(false);
             let pages = &mut self.pages[range.clone()];
             // SAFETY: detached bank. Release frame references and file
             // descriptions before restoring the all-zero page metadata.
@@ -286,18 +288,10 @@ impl Map {
         self.pages[i] = next;
     }
 }
-// Charged once per mapping here, unlike sysinfo's physical frame count.
-// Only procfs needs the virtual size scan. Peak RSS queries are O(1).
+// The original VMA index counts reservations and inaccessible areas
+// in both windows, independent of which translations are resident.
 pub(crate) fn footprint(id: usize) -> (u64, usize) {
-    let (mut bytes, resident) = sparse::footprint(id);
-    // SAFETY: immutable snapshot in EL1, outside any map edit or switch.
-    let map = unsafe { &*metadata(id) };
-    for i in map.touched.indices() {
-        if map.mapped[i] {
-            bytes += PAGE_SIZE;
-        }
-    }
-    (bytes, resident)
+    sparse::footprint(id)
 }
 
 pub(super) fn init_heap(heap: u64) {
@@ -446,9 +440,6 @@ pub(super) fn fork(id: usize) {
         child.touched = src.touched;
         child.heap = src.heap;
         child.current = src.current;
-        for range in src.touched.ranges() {
-            child.mapped[range.clone()].copy_from_slice(&src.mapped[range]);
-        }
         child.files = src.files;
         child.volume = src.volume;
         for i in src.touched.indices() {
@@ -479,7 +470,7 @@ pub fn install(va: u64, rights: Permissions, page: ImagePage) {
     assert!(low(va) && va.is_multiple_of(PAGE_SIZE));
     let i = index(va);
     with_map(|m| {
-        assert!(!m.mapped[i]);
+        assert!(m.pages[i].origin == Origin::Vacant);
         m.mark(i);
         let (origin, offset) = match page.file {
             Some((false, offset)) => (Origin::Program, offset),
@@ -608,7 +599,7 @@ pub(crate) fn fault_signal(va: u64, access: Access) -> (u32, i32) {
     with_map(|m| {
         let i = index(va);
         let page = &m.pages[i];
-        if !m.mapped[i] {
+        if page.origin == Origin::Vacant {
             (11, 1)
         } else if page.rights.allows(access) && page.beyond() {
             (7, 2)
@@ -731,7 +722,14 @@ pub fn brk(addr: u64) -> Result<u64, u32> {
         }
         let old = index(m.current.next_multiple_of(PAGE_SIZE));
         let new = index(addr.next_multiple_of(PAGE_SIZE));
-        if old < new && m.mapped[old..new].contains(&true) {
+        if old < new
+            && (!sparse::vacant(address(old)..address(new))
+                || sparse::edit_dense(
+                    address(old)..address(new),
+                    Change::Anonymous(Permissions::RW),
+                )
+                .is_err())
+        {
             return Ok(m.current);
         }
         for i in old..new {
@@ -745,11 +743,13 @@ pub fn brk(addr: u64) -> Result<u64, u32> {
                 },
             );
         }
-        if new < old && m.replace_shared(address(new)..address(old), None).is_err() {
+        if new < old
+            && m.replace_shared(address(new)..address(old), None, Change::Unmap)
+                .is_err()
+        {
             return Ok(m.current);
         }
         for i in new..old {
-            m.mapped[i] = false;
             m.set(i, EMPTY);
         }
         m.current = addr;
@@ -794,8 +794,12 @@ enum Location {
 fn placement(a: [u64; 6], req: Request) -> Result<Location, u32> {
     let high = || sparse::placement(a, req).map(Location::Sparse);
     let dense = || {
-        with_map(|m| window::placement::<Aarch64Abi>(&m.mapped, BASE, a, req, true))
-            .map(|(range, p)| Location::Dense(range, p))
+        sparse::dense_placement(a, req).map(|base| {
+            Location::Dense(
+                index(base)..index(base + req.len),
+                Aarch64Abi::permissions(a[2]),
+            )
+        })
     };
     let prefer_high = sparse::contains(a[0]) || (!req.fixed && !low(a[0]) && req.len >= SIZE / 8);
     let first = if prefer_high { high() } else { dense() };
@@ -928,8 +932,17 @@ impl Mapping {
         };
         with_map(|m| {
             let ring = matches!(self.source, Source::Ring(..));
+            let area = address(range.start)..address(range.end);
+            let requested = Permissions {
+                read: a[2] & 1 != 0,
+                ..rights
+            };
+            let change = if anonymous && !req.shared {
+                Change::Anonymous(requested)
+            } else {
+                Change::Backed(requested)
+            };
             if req.fixed || (anonymous && req.shared) || ring {
-                let area = address(range.start)..address(range.end);
                 let next = if ring || anonymous {
                     sparse::Region::new(
                         area.clone(),
@@ -941,7 +954,9 @@ impl Mapping {
                 } else {
                     None
                 };
-                m.replace_shared(area, next)?;
+                m.replace_shared(area, next, change)?;
+            } else {
+                sparse::edit_dense(area, change)?;
             }
             let first = range.start;
             let open = match &self.source {
@@ -1013,7 +1028,7 @@ pub fn mapping(number: u32, a: [u64; 6]) -> Result<u64, u32> {
     }
     let range = index(addr)..index(addr + len);
     with_map(|m| {
-        if edit != AnonymousEdit::Unmap && m.mapped[range.clone()].contains(&false) {
+        if edit != AnonymousEdit::Unmap && !sparse::covered(addr..addr + len) {
             return Err(12);
         }
         if let AnonymousEdit::Protect(p) = edit {
@@ -1029,11 +1044,18 @@ pub fn mapping(number: u32, a: [u64; 6]) -> Result<u64, u32> {
             return Ok(0);
         }
         if edit == AnonymousEdit::Unmap {
-            m.replace_shared(addr..addr + len, None)?;
+            m.replace_shared(addr..addr + len, None, Change::Unmap)?;
+        } else if let AnonymousEdit::Protect(p) = edit {
+            sparse::edit_dense(
+                addr..addr + len,
+                Change::Protect(Permissions {
+                    read: a[2] & 1 != 0,
+                    ..p
+                }),
+            )?;
         }
         for i in range {
             if edit == AnonymousEdit::Unmap {
-                m.mapped[i] = false;
                 m.set(i, EMPTY);
             } else {
                 let p = &mut m.pages[i];

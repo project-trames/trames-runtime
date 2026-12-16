@@ -290,14 +290,18 @@ pub fn fault(va: u64, esr: u64, major: bool) -> bool {
 
 use trames_kernel::raw;
 
+// Dynamic EL1 owns the active mm until the next explicit task switch.
+// Its translation, including grow-down metadata, must be resolved outside
+// the separate SMP window lock. Only the fixed profile needs that guard.
+fn dynamic(at: u64) -> bool {
+    crate::exec::enabled() && address::contains(at)
+}
+
 fn pin_page(
     mut space: Guard<'static, Space>,
     at: u64,
     access: Access,
 ) -> Option<Guard<'static, Space>> {
-    if crate::exec::enabled() && address::contains(at) {
-        return address::admit(at, access).then_some(space);
-    }
     if at >= END {
         return None;
     }
@@ -310,6 +314,13 @@ fn pin_page(
     accessible(at, access == Access::Write).then_some(space)
 }
 
+fn pin_access(at: u64, access: Access) -> Result<Option<Guard<'static, Space>>, u32> {
+    if dynamic(at) {
+        return address::admit(at, access).then_some(None).ok_or(14);
+    }
+    pin_page(smp::lock(owner()), at, access).map(Some).ok_or(14)
+}
+
 fn transfer(
     va: u64,
     len: usize,
@@ -319,7 +330,7 @@ fn transfer(
     let mut done = 0;
     while done < len {
         let at = va.checked_add(done as u64).ok_or(14u32)?;
-        let _space = pin_page(smp::lock(owner()), at, access).ok_or(14u32)?;
+        let _space = pin_access(at, access)?;
         let n = (len - done).min(4096 - (at as usize & 4095));
         part(at as usize, done, n);
         done += n;
@@ -365,22 +376,12 @@ pub fn store(va: u64, bytes: &[u8]) -> Result<(), u32> {
     })
 }
 
-// Resolve zero-page promotion before taking a wait bucket.
-fn word(space: &mut Space, va: u64, write: bool) -> Option<*mut u32> {
-    if va & 3 == 0 && crate::exec::enabled() && address::contains(va) {
-        let access = if write { Access::Write } else { Access::Read };
-        return address::admit(va, access).then_some(va as *mut u32);
+// The aligned word cannot cross a page boundary.
+fn pin_word(va: u64, access: Access) -> Result<Option<Guard<'static, Space>>, u32> {
+    if va & 3 != 0 {
+        return Err(14);
     }
-    if va & 3 != 0 || va >= END {
-        return None;
-    }
-    if let Some(i) = window::start(va, 4) {
-        let access = if write { Access::Write } else { Access::Read };
-        if !space.admit(i, access) {
-            return None;
-        }
-    }
-    accessible(va, write).then_some(va as *mut u32)
+    pin_access(va, access)
 }
 
 fn accessible(va: u64, write: bool) -> bool {
@@ -390,15 +391,14 @@ fn accessible(va: u64, write: bool) -> bool {
 }
 
 pub fn with_word<T>(va: u64, f: impl FnOnce(*mut u32) -> Result<T, u32>) -> Result<T, u32> {
-    let mut space = smp::lock(owner());
-    let p = word(&mut space, va, false).ok_or(14u32)?;
-    f(p)
+    let _space = pin_word(va, Access::Read)?;
+    f(va as *mut u32)
 }
 
 pub fn compare_exchange(va: u64, expected: u32, next: u32) -> Result<u32, u32> {
     use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
-    let mut space = smp::lock(owner());
-    let p = word(&mut space, va, true).ok_or(14u32)?;
+    let _space = pin_word(va, Access::Write)?;
+    let p = va as *mut u32;
     // SAFETY: aligned writable word pinned until the exchange completes.
     let word = unsafe { AtomicU32::from_ptr(p) };
     Ok(word
@@ -406,18 +406,10 @@ pub fn compare_exchange(va: u64, expected: u32, next: u32) -> Result<u32, u32> {
         .unwrap_or_else(|v| v))
 }
 pub fn store_tid(va: u64, tid: u32) -> bool {
-    let mut space = smp::lock(owner());
-    if va & 3 == 0 {
-        if let Some(i) = window::start(va, 4) {
-            let Some(ready) = extent::prepare(space, i, Access::Write) else {
-                return false;
-            };
-            space = ready;
-        }
-    }
-    let Some(p) = word(&mut space, va, true) else {
+    let Ok(_space) = pin_word(va, Access::Write) else {
         return false;
     };
+    let p = va as *mut u32;
     // SAFETY: pinned aligned writable word. A concurrent user load or
     // store observes ordinary architectural word semantics.
     unsafe { raw::write_array(p.cast(), tid.to_le_bytes()) }

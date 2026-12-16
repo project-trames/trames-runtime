@@ -31,6 +31,45 @@ fn peer(root: &Process<trames_cpu::Cpu>) -> Box<Process<trames_cpu::Cpu>> {
 }
 
 #[test]
+fn stack_fault_restarts_the_actual_store_on_the_original_mm() {
+    const TOP: u64 = 0x1000_0000;
+    const ADDRESS: u64 = TOP - (40 << 20);
+    for (soft, status) in [(64 << 20, 0x77), (8 << 20, 139)] {
+        let mut k = kernel();
+        let mut root = super::tests::admitted_process(&k);
+        k.install_proc_source(&root, None);
+        root.memory
+            .map_initial_stack(TOP - PAGE_SIZE, PAGE_SIZE)
+            .unwrap();
+        let report = root.memory.memory_report();
+        root.cpu.set_x(9, ADDRESS);
+        root.cpu.set_x(7, 0x3377);
+        // str x7,[x9] / ldr x0,[x9] / exit(x0)
+        words(
+            &mut root,
+            0x4000,
+            &[0xf9000127, 0xf9400120, 0xd2800ba8, 0xd4000001],
+        );
+        k.publish_task(1, &root);
+        root.linux.vfs.memory_resource_limits().set(3, soft);
+        k.processes.insert(1, root);
+        let exit = k
+            .drive(&mut trames_linux::CapturedOutput::default(), 100_000)
+            .unwrap();
+        assert_eq!(exit.code, status);
+        assert!(k.source_completed);
+        assert_eq!(
+            report.vm_sizes().stack,
+            if status == 139 {
+                PAGE_SIZE
+            } else {
+                TOP - ADDRESS
+            }
+        );
+    }
+}
+
+#[test]
 fn caught_cpu_and_rejected_native_faults_restore_the_original_frame_on_source() {
     for (cpus, slots, filtered) in [(4, 4, false), (12, 12, false), (4, 1, false), (4, 1, true)] {
         for alternate in [false, true] {

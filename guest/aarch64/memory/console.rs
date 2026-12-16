@@ -15,7 +15,14 @@ pub fn input(args: [u64; 6]) -> Result<u64, u32> {
             break;
         }
         let at = args[1].wrapping_add(done);
-        let Some(mut space) = pin_page(space, at, Access::Write) else {
+        let pinned = if dynamic(at) {
+            // No task switch or competing consumer in the dynamic profile.
+            drop(space);
+            address::admit(at, Access::Write).then(|| smp::lock(owner()))
+        } else {
+            pin_page(space, at, Access::Write)
+        };
+        let Some(mut space) = pinned else {
             return if done == 0 { Err(14) } else { Ok(done) };
         };
         let n = space
@@ -121,8 +128,12 @@ fn output(fd: u64, parts: impl IntoIterator<Item = (u64, u64)>) -> Result<u64, u
         let mut offset = 0;
         while offset < len {
             let va = base.wrapping_add(offset as u64);
-            let readable = if crate::exec::enabled() && address::contains(va) {
-                address::admit(va, Access::Read)
+            let readable = if dynamic(va) {
+                // As in input, this vCPU is the sole dynamic console writer.
+                drop(space);
+                let ready = address::admit(va, Access::Read);
+                space = smp::lock(owner());
+                ready
             } else {
                 va < END
                     && window::start(va, 1).is_none_or(|i| space.admit(i, Access::Read))

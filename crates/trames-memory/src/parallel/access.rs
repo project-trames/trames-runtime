@@ -357,6 +357,9 @@ impl View {
             if self.snapshot.reservations.read().contains(address) {
                 return Err(MemoryError::Permission { address, access });
             }
+            if let Some(policy) = &self.stack_limits {
+                return Err(self.snapshot.anonymous.report.stack_fault(address, policy));
+            }
             return Err(MemoryError::Unmapped(address));
         };
         let frame = &self.snapshot.frames[index];

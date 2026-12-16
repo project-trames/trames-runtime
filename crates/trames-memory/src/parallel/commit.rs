@@ -434,7 +434,7 @@ impl Memory {
         }
         // Standalone View users may have no session read waker. A joined
         // retry services their pending descriptors through the same path.
-        if self.has_backings && !self.has_parallel_users() {
+        if !self.has_parallel_users() {
             let report = self
                 .report_cache
                 .borrow()

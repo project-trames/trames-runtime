@@ -130,6 +130,45 @@ impl<P: Copy + Eq> Regions<P> {
     pub fn iter(&self) -> impl Iterator<Item = (u64, u64, P)> + '_ {
         self.ranges.iter().map(|(&a, &(b, p))| (a, b, p))
     }
+    /// The nearest run beginning before the address, even across a hole.
+    pub fn preceding(&self, address: u64) -> Option<(u64, u64, P)> {
+        self.ranges
+            .range(..address)
+            .next_back()
+            .map(|(&a, &(b, p))| (a, b, p))
+    }
+    pub fn vacant(&self, range: core::ops::Range<u64>) -> bool {
+        self.preceding(range.end)
+            .is_none_or(|(_, end, _)| end <= range.start)
+    }
+    pub fn covers_with(&self, range: core::ops::Range<u64>, accept: impl Fn(P) -> bool) -> bool {
+        let mut cursor = range.start;
+        for (start, end, rights) in self.overlapping(range.start, range.end) {
+            if start > cursor || !accept(rights) {
+                return false;
+            }
+            cursor = end;
+        }
+        cursor >= range.end
+    }
+    pub fn covers(&self, range: core::ops::Range<u64>) -> bool {
+        self.covers_with(range, |_| true)
+    }
+    /// Find the highest complete gap inside the caller's address window.
+    pub fn top_down(&self, window: core::ops::Range<u64>, len: u64) -> Option<u64> {
+        let mut end = window.end;
+        for (&start, &(stop, _)) in self.ranges.range(..end).rev() {
+            if stop <= window.start {
+                break;
+            }
+            let base = end.checked_sub(len)?;
+            if base >= stop {
+                return Some(base);
+            }
+            end = start;
+        }
+        end.checked_sub(len).filter(|&base| base >= window.start)
+    }
     pub fn covered(&self, start: u64, end: u64) -> u64 {
         if start >= end {
             return 0;

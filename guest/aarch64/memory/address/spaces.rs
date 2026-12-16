@@ -66,6 +66,7 @@ pub(crate) fn reserve_space(id: usize, borrowed: bool) -> Result<Reservation, u3
             return Err(12);
         }
     }
+    sparse::initialize(id);
     context::create(id);
     Ok(reservation)
 }

@@ -136,15 +136,12 @@ pub(crate) fn name_area(start: u64, len: u64, ptr: u64) -> Result<u64, u32> {
             let mut i = index(start.max(BASE));
             let stop = index(end.min(BASE + SIZE));
             while i < stop {
-                if !m.mapped[i] {
+                if m.pages[i].origin == Origin::Vacant {
                     i += 1;
                     continue;
                 }
                 let first = i;
-                while i < stop
-                    && m.mapped[i]
-                    && matches!(m.pages[i].origin, Origin::Anonymous | Origin::Heap)
-                {
+                while i < stop && matches!(m.pages[i].origin, Origin::Anonymous | Origin::Heap) {
                     i += 1;
                 }
                 if i == first {

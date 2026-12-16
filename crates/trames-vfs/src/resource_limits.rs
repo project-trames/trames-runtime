@@ -53,54 +53,72 @@ impl FileSizeLimit {
 }
 /// Per-process Linux VM policy. Limits do not reserve or commit guest pages.
 #[derive(Clone)]
-pub struct MemoryResourceLimits(Arc<[AtomicU64; 5]>);
+pub struct MemoryResourceLimits(Arc<MemoryPolicy>);
+struct MemoryPolicy {
+    data: AtomicU64,
+    space: AtomicU64,
+    locked: AtomicU64,
+    message_queue: AtomicU64,
+    stack: AtomicU64,
+}
+impl trames_memory::regions::StackLimits for MemoryPolicy {
+    fn bounds(&self) -> (u64, u64) {
+        (
+            self.stack.load(Ordering::Relaxed),
+            self.space.load(Ordering::Relaxed),
+        )
+    }
+}
 impl Default for MemoryResourceLimits {
     fn default() -> Self {
-        Self(Arc::new([
-            AtomicU64::new(u64::MAX),
-            AtomicU64::new(u64::MAX),
-            AtomicU64::new(64 * 1024),
-            AtomicU64::new(super::posix_mq::DEFAULT_BYTES),
-            AtomicU64::new(Self::STACK_SIZE),
-        ]))
+        Self(Arc::new(MemoryPolicy {
+            data: u64::MAX.into(),
+            space: u64::MAX.into(),
+            locked: AtomicU64::new(64 * 1024),
+            message_queue: super::posix_mq::DEFAULT_BYTES.into(),
+            stack: Self::STACK_SIZE.into(),
+        }))
     }
 }
 impl MemoryResourceLimits {
     pub const STACK_SIZE: u64 = trames_kernel_files::limits::DEFAULT_STACK;
+    pub fn stack_policy(&self) -> Arc<dyn trames_memory::regions::StackLimits> {
+        self.0.clone()
+    }
     pub fn stack(&self) -> u64 {
-        self.0[4].load(Ordering::Relaxed)
+        self.0.stack.load(Ordering::Relaxed)
     }
     pub fn data(&self) -> u64 {
-        self.0[0].load(Ordering::Relaxed)
+        self.0.data.load(Ordering::Relaxed)
     }
     pub fn locked(&self) -> u64 {
-        self.0[2].load(Ordering::Relaxed)
+        self.0.locked.load(Ordering::Relaxed)
     }
     pub fn message_queue(&self) -> u64 {
-        self.0[3].load(Ordering::Relaxed)
+        self.0.message_queue.load(Ordering::Relaxed)
     }
     pub fn address_space(&self) -> u64 {
-        self.0[1].load(Ordering::Relaxed)
+        self.0.space.load(Ordering::Relaxed)
     }
     pub fn set(&self, resource: u64, value: u64) {
-        let index = match resource {
-            2 => 0,
-            9 => 1,
-            8 => 2,
-            12 => 3,
-            3 => 4,
+        let limit = match resource {
+            2 => &self.0.data,
+            9 => &self.0.space,
+            8 => &self.0.locked,
+            12 => &self.0.message_queue,
+            3 => &self.0.stack,
             _ => unreachable!("memory resource"),
         };
-        self.0[index].store(value, Ordering::Relaxed);
+        limit.store(value, Ordering::Relaxed);
     }
     pub(super) fn fork(&self) -> Self {
-        Self(Arc::new([
-            AtomicU64::new(self.data()),
-            AtomicU64::new(self.address_space()),
-            AtomicU64::new(self.locked()),
-            AtomicU64::new(self.message_queue()),
-            AtomicU64::new(self.stack()),
-        ]))
+        Self(Arc::new(MemoryPolicy {
+            data: self.data().into(),
+            space: self.address_space().into(),
+            locked: self.locked().into(),
+            message_queue: self.message_queue().into(),
+            stack: self.stack().into(),
+        }))
     }
 }
 #[derive(Clone)]

@@ -234,8 +234,11 @@ impl<A: VdsoAbi> InstallFor<A> {
         // Keep the stack/signal trampoline independent and randomize the free slot.
         let mut entropy = [0; 2];
         crate::fill_entropy(&mut entropy).map_err(|e| MemoryError::BackingIo(e.0))?;
-        let start = 0x0000_7fff_fe00_0000.min(memory.va_limit() - 0x200_0000)
-            + ((u16::from_le_bytes(entropy) as u64 & 255) * 0x10000);
+        // Keep both vvar and vDSO above the trampoline. A stack limit
+        // raised after exec must not run into a randomized VMA below it.
+        let start = trames_execution::signal_trampoline_address(memory.va_limit())
+            + PAGE_SIZE
+            + ((u16::from_le_bytes(entropy) as u64 & 511) * PAGE_SIZE);
         let base = memory
             .find_free(start, A::PAGES * PAGE_SIZE)
             .ok_or(MemoryError::Limit)?;

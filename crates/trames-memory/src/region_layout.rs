@@ -211,7 +211,7 @@ pub struct VmSizes {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct RegionLayout {
+pub struct RegionLayout {
     pub(super) origins: Mappings,
     pub(super) index: trames_shared::intervals::Regions<Permissions>,
     pub(super) revision: u64,

@@ -593,6 +593,7 @@ pub(super) struct Users {
 }
 /// Send, with worker-local translations and read leases; never Sync.
 pub struct View {
+    stack_limits: Option<Arc<dyn regions::StackLimits>>,
     nodes: vma_policy::NodePolicies,
     snapshot: Arc<Snapshot>,
     publication: Option<Arc<layout::Publication>>,
@@ -620,6 +621,7 @@ impl Clone for View {
             self.publication.clone(),
             self.nodes.clone(),
         );
+        view.stack_limits.clone_from(&self.stack_limits);
         if self.hardware_mode {
             view.enable_hardware();
         }
@@ -640,6 +642,9 @@ impl Drop for View {
     }
 }
 impl View {
+    pub fn bind_stack_limits(&mut self, limits: Arc<dyn regions::StackLimits>) {
+        self.stack_limits = Some(limits);
+    }
     /// Cold scheduler metadata, with no guest byte access or provider callback.
     /// VMs sharing a mapped backing must quiesce together before consuming its
     /// dirty publication. Private anonymous VMs remain independent.
@@ -656,6 +661,7 @@ impl View {
         let cached_tlb_epoch = mapping_actor.epoch();
         let translations = snapshot.take_tlb();
         Self {
+            stack_limits: None,
             snapshot,
             nodes,
             publication,

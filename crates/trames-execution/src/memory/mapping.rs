@@ -2,7 +2,6 @@
 //! Mapping syscall preflight shared by Hosted and the in-VM kernel.
 //! Storage owners supply address placement, accounting and publication.
 pub mod mdwe;
-pub mod ranges;
 use super::Permissions;
 use crate::{elf::PAGE_SIZE, Aarch64Abi, GuestAbi, X86_64Abi};
 

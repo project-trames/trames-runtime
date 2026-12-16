@@ -11,6 +11,10 @@ use trames_kernel::{
     files::{sysctl::unsigned, MAX_FDS, MIN_NR_OPEN},
 };
 
+static MAP_COUNT: AtomicU32 = AtomicU32::new(trames_kernel::regions::MapCount::DEFAULT);
+pub(crate) fn max_map_count() -> usize {
+    MAP_COUNT.load(Relaxed) as usize
+}
 static NR_OPEN: AtomicU32 = AtomicU32::new(super::DEFAULT_NR_OPEN);
 static MOUNT_MAX: AtomicU32 = AtomicU32::new(trames_kernel::files::mount::DEFAULT_MOUNT_MAX);
 pub(crate) fn mount_max() -> usize {
@@ -70,6 +74,7 @@ pub(crate) enum Setting {
     Threshold,
     MinReseed,
     MountMax,
+    MapCount,
     Pipe(quota::Setting),
     NrOpen,
     FileMax,
@@ -102,6 +107,7 @@ impl Setting {
             Self::Entropy | Self::Threshold => trames_kernel::entropy::BITS,
             Self::MinReseed => 60,
             Self::Pipe(setting) => return format!("{}\n", pipes.read(setting)).into_bytes(),
+            Self::MapCount => MAP_COUNT.load(Relaxed),
             Self::MountMax => MOUNT_MAX.load(Relaxed),
             Self::NrOpen => nr_open(),
             Self::FileMax => return format!("{}\n", FILE_MAX.load(Relaxed)).into_bytes(),
@@ -130,6 +136,7 @@ impl Setting {
             Self::Threshold | Self::MinReseed => return Ok(bytes.len()),
             Self::Identifier { .. } | Self::Entropy => return Err(13),
             Self::Pipe(setting) => return pipes.write(setting, bytes, pos).map_err(|e| e.0),
+            Self::MapCount => (0, i32::MAX as u64),
             Self::MountMax => (1, u32::MAX as u64),
             Self::NrOpen => (MIN_NR_OPEN as u64, MAX_FDS as u64),
             Self::FileMax => (0, i64::MAX as u64),
@@ -143,6 +150,7 @@ impl Setting {
         let (value, n) = unsigned(bytes, pos, min, max).map_err(|e| e.0)?;
         if let Some(value) = value {
             match self {
+                Self::MapCount => MAP_COUNT.store(value as u32, Relaxed),
                 Self::MountMax => MOUNT_MAX.store(value as u32, Relaxed),
                 Self::NrOpen => NR_OPEN.store(value as u32, Relaxed),
                 Self::FileMax => FILE_MAX.store(value, Relaxed),
@@ -170,6 +178,7 @@ impl Root {
     pub(crate) fn sysctl(&self, id: usize) -> Option<Setting> {
         let name = self.proc_sys_path(id)?;
         Some(match name {
+            b"/proc/sys/vm/max_map_count" => Setting::MapCount,
             b"/proc/sys/fs/mount-max" => Setting::MountMax,
             b"/proc/sys/fs/nr_open" => Setting::NrOpen,
             b"/proc/sys/fs/file-max" => Setting::FileMax,

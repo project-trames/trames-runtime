@@ -104,6 +104,8 @@ pub(super) const PROC: &[Node] = &[
     entry(b"/proc/self/oom_score_adj", FILE | 0o644, b""),
     entry(b"/proc/mounts", super::LINK | 0o777, b"self/mounts"),
     dir(b"/proc/sys"),
+    dir(b"/proc/sys/vm"),
+    entry(b"/proc/sys/vm/max_map_count", FILE | 0o644, b""),
     dir(b"/proc/sys/fs"),
     entry(b"/proc/sys/fs/file-max", FILE | 0o644, b""),
     entry(b"/proc/sys/fs/file-nr", FILE | 0o444, b""),

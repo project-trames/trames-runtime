@@ -469,7 +469,7 @@ pub(super) fn prepare_views<C: Cpu>(
         if !p.memory.admit_parallel_layouts() {
             return None;
         }
-        let view = if let Some(&index) = published.get(&identity) {
+        let mut view = if let Some(&index) = published.get(&identity) {
             // Freeze one VM once per epoch. Backing checks of another VM
             // may advance a global epoch between selected CPU preparations;
             // they must not give this VM's peers different snapshots.
@@ -494,6 +494,8 @@ pub(super) fn prepare_views<C: Cpu>(
             published.insert(identity, views.len());
             view
         };
+        // A shared address space does not imply a shared rlimit policy.
+        view.bind_stack_limits(p.linux.vfs.memory_resource_limits().stack_policy());
         views.push((id, slot, view));
     }
     Some(views)

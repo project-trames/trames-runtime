@@ -108,6 +108,7 @@ mod proc_maps;
 mod smaps;
 pub use backing::MappedResidents;
 mod region_layout;
+pub mod regions;
 pub use region_layout::{MappingFileInfo, MappingRoot, VmSizes};
 pub use smaps::{SmapsRead, SmapsResult};
 mod cgroup_memory;
@@ -1376,9 +1377,23 @@ impl Memory {
         end: u64,
         permissions: Permissions,
     ) -> Result<(), MemoryError> {
+        self.publish_anonymous(address, end, permissions, |_| {});
+        Ok(())
+    }
+    fn publish_anonymous(
+        &mut self,
+        address: u64,
+        end: u64,
+        permissions: Permissions,
+        origin: impl FnOnce(&mut region_layout::RegionLayout),
+    ) {
         let len = end - address;
         self.invalidate_proc_reads(address, end);
-        self.advance_mapping_revision(address, end, Some(permissions));
+        self.advance_code_revision();
+        self.publish_layout(|layout| {
+            layout.replace(address, end, Some(permissions));
+            origin(layout);
+        });
         self.anonymous.insert(
             address,
             end,
@@ -1394,7 +1409,6 @@ impl Memory {
         }
         self.revision = self.revision.wrapping_add(1);
         self.invalidate_translations();
-        Ok(())
     }
 
     /// Commit pure anonymous PROT_NONE reservations without revoking any live

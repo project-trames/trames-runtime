@@ -10,12 +10,30 @@ use trames_shared::{intervals::Index, state::Catalog};
 pub(super) type Demands = trames_shared::memory::WeakIndex<PageWait>;
 impl MemoryReport {
     pub(super) fn demand(&self, address: u64, mapping: u64) -> MemoryError {
+        self.request_page(address, mapping, None)
+    }
+    pub(super) fn request_page(
+        &self,
+        address: u64,
+        identity: u64,
+        policy: Option<&Arc<dyn regions::StackLimits>>,
+    ) -> MemoryError {
         let requests = self.0.demands.get_or_publish(Default::default);
         if !self.alive() {
             return MemoryError::Unmapped(address);
         }
-        let key = (u128::from(address & !(PAGE_SIZE - 1)) << 64) | u128::from(mapping);
-        let (wait, created) = requests.intern(key, |_| true, Arc::default);
+        // A page-aligned address leaves the low bit free for a separate
+        // request namespace. The wait retains the policy, never a task or mm.
+        let page = address & !(PAGE_SIZE - 1);
+        let key = (u128::from(page | u64::from(policy.is_some())) << 64) | u128::from(identity);
+        let (wait, created) = requests.intern(
+            key,
+            |_| true,
+            || match policy {
+                Some(policy) => PageWait::stack(policy.clone()),
+                None => Arc::default(),
+            },
+        );
         // Retirement may have detached its batch just before installation.
         // A second actor can already hold the same wait.
         if !self.alive() {
@@ -39,7 +57,13 @@ impl MemoryReport {
                 continue;
             };
             if let Some(mm) = memory.as_deref_mut() {
-                mm.activate_provider((key >> 64) as u64, key as u64);
+                let base = (key >> 64) as u64 & !(PAGE_SIZE - 1);
+                if let Some(limits) = &wait.stack {
+                    let (soft, space) = limits.bounds();
+                    mm.expand_stack(base, soft, space);
+                } else {
+                    mm.activate_provider(base, key as u64);
+                }
             }
             wait.finish();
         }

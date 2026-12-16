@@ -163,6 +163,7 @@ pub(super) fn init() {
         for addr in (TABLES..EXTENDED_END).step_by(BLOCK as usize) {
             directory(addr).write_volatile(addr | PXN | UXN | 0x701);
         }
+        sparse::initialize(0);
         context::init(archive);
         crate::arena::extend(
             SMALL_HEAP,

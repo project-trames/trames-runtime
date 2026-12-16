@@ -37,7 +37,7 @@ pub(crate) struct Anonymous {
     executable_ranges: usize,
     mmu: mmu::Pool,
     space: u64,
-    report: crate::MemoryReport,
+    pub(super) report: crate::MemoryReport,
     #[cfg(feature = "native-code")]
     cpu: mmu::Lazy,
 }
