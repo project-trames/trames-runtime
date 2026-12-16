@@ -205,6 +205,8 @@
 
 [第 377 批](../validation/common-kernel-hosted-native-calls-20261216.md)两端裸目标已链接并执行原调用校验、内存操作及旧库回退。amd64 指令定义已共用。完整 Session 还受 Vulkan、窗口系统和宿主锁影响，两端各有 9 个可见失败包。
 
+[第 378 批](../validation/common-kernel-hosted-vulkan-20261216.md)双架构静态程序通过 Vulkan 路由和任务生命周期检查，完整 Session 已能直接暴露自身的编译问题。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
