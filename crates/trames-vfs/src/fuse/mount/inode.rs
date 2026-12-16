@@ -356,11 +356,7 @@ impl Mounted {
         if id == 1 {
             return Some(self.root_directory());
         }
-        self.directories
-            .lock()
-            .unwrap()
-            .range((id, 0)..=(id, u64::MAX))
-            .find_map(|(_, node)| node.upgrade())
+        self.identities.current(id)
     }
     pub(in crate::fuse) fn abandoned_attributes(
         &self,
@@ -409,12 +405,7 @@ impl Mounted {
         }
         let id = u64::from_le_bytes(bytes[..8].try_into().unwrap());
         let generation = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-        let node = self
-            .directories
-            .lock()
-            .unwrap()
-            .get(&(id, generation))
-            .and_then(alloc::sync::Weak::upgrade);
+        let node = self.identities.known((id, generation), None);
         if let Some(node) = node {
             let attr = attr(&node);
             if attr.cache.mapped() {
@@ -448,14 +439,9 @@ impl Mounted {
             let _ = self.apply_root_lookup(&mut raw, version, valid);
         } else if transport::entry_id(bytes, kind).is_some() {
             let generation = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-            let mut inodes = self.directories.lock().unwrap();
-            let retired =
-                self.retire_inodes(&mut inodes, id, generation, word(&raw, 60) & 0o170000);
-            let node = inodes
-                .get(&(id, generation))
-                .and_then(alloc::sync::Weak::upgrade);
-            drop(inodes);
-            drop(retired);
+            let node = self
+                .identities
+                .reconcile((id, generation), word(&raw, 60) & 0o170000, None);
             if let Some(node) = node {
                 let _ = self.refresh_inode_at(&node, &mut raw, version, valid, Update::Lookup);
             }
@@ -515,26 +501,10 @@ impl Mounted {
         }
         Ok(())
     }
-    /// Retire stale identities while keeping upgraded references alive until the
-    /// identity-table guard has gone; their destructors may revisit that table.
-    pub(super) fn retire_inodes(
-        &self,
-        map: &mut BTreeMap<(u64, u64), alloc::sync::Weak<Inode>>,
-        id: u64,
-        generation: u64,
-        kind: u32,
-    ) -> Vec<NodeRef> {
-        let old: Vec<_> = map
-            .range((id, 0)..=(id, u64::MAX))
-            .filter_map(|(key, weak)| weak.upgrade().map(|node| (*key, node)))
-            .collect();
-        for (key, node) in &old {
-            if key.1 != generation || attr(node).kind != kind {
-                attr(node).make_bad();
-                map.remove(key);
-            }
-        }
-        old.into_iter().map(|(_, node)| node).collect()
+}
+impl identity::Identity for Inode {
+    fn invalidate(self: &Arc<Self>) {
+        attr(self).make_bad();
     }
 }
 #[derive(Clone, Copy)]

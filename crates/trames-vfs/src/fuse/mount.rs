@@ -30,7 +30,7 @@ pub(crate) struct Mounted {
     rename_unsupported: core::sync::atomic::AtomicBool,
     link_unsupported: core::sync::atomic::AtomicBool,
     xattr_unsupported: core::sync::atomic::AtomicU8,
-    directories: Arc<directory::Directories>,
+    identities: Arc<identity::Index<Inode>>,
     entries: Arc<entry::Entries>,
     rename: Arc<namespace::locks::Rename>,
 }
@@ -230,7 +230,7 @@ pub(crate) fn prepare(v: &Vfs, data: &[u8]) -> Result<(FsHandle, Option<Binding>
         rename_unsupported: Default::default(),
         link_unsupported: Default::default(),
         xattr_unsupported: Default::default(),
-        directories: Default::default(),
+        identities: Default::default(),
         entries: Default::default(),
         rename: Default::default(),
     });
@@ -1892,6 +1892,7 @@ mod notify;
 mod writeback;
 pub(crate) use notify::prepare as prepare_notification;
 mod acl_cache;
+mod identity;
 mod inode;
 mod inode_access;
 mod permissions;

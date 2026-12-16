@@ -7,18 +7,12 @@ pub(crate) struct Leaf {
     pub(super) _lookup: Arc<LookupLease>,
     pub(super) attr: Arc<inode::Attr>,
     pub(super) acl: posix::Cache,
-    cache: (alloc::sync::Weak<directory::Directories>, (u64, u64)),
+    cache: (alloc::sync::Weak<identity::Index<Inode>>, (u64, u64)),
 }
 impl Drop for Leaf {
     fn drop(&mut self) {
         if let Some(cache) = self.cache.0.upgrade() {
-            let mut cache = cache.lock().unwrap();
-            if cache
-                .get(&self.cache.1)
-                .is_some_and(|node| node.strong_count() == 0)
-            {
-                cache.remove(&self.cache.1);
-            }
+            cache.release(self.cache.1);
         }
     }
 }
@@ -33,23 +27,17 @@ impl Mounted {
         valid: (u64, u32),
     ) -> Result<NodeRef> {
         inode::validate(attr)?;
-        let retired;
-        let mut inodes = self.directories.lock().unwrap();
-        retired = self.retire_inodes(
-            &mut inodes,
-            reference.node,
-            generation,
-            u32::from_le_bytes(attr[60..64].try_into().unwrap()) & 0o170000,
-        );
         let key = (reference.node, generation);
-        if let Some(node) = inodes.get(&key).and_then(alloc::sync::Weak::upgrade) {
-            drop(inodes);
-            drop(retired);
+        let kind = u32::from_le_bytes(attr[60..64].try_into().unwrap()) & 0o170000;
+        let reuse = |node: NodeRef, attr: &mut [u8]| -> Result<NodeRef> {
             if node.fuse_leaf.get().is_none() {
                 return Err(Errno(5));
             }
             self.refresh_inode_at(&node, attr, version, valid, inode::Update::Lookup)?;
-            return Ok(node);
+            Ok(node)
+        };
+        if let Some(node) = self.identities.known(key, Some(kind)) {
+            return reuse(node, attr);
         }
         let cached_attr = self.fresh_attr(attr, valid)?;
         let word = |i| u32::from_le_bytes(attr[i..i + 4].try_into().unwrap());
@@ -89,11 +77,11 @@ impl Mounted {
             _lookup: reference.lease.clone(),
             attr: cached_attr,
             acl: Default::default(),
-            cache: (Arc::downgrade(&self.directories), key),
+            cache: (Arc::downgrade(&self.identities), key),
         }));
-        inodes.insert(key, Arc::downgrade(&node));
-        drop(inodes);
-        drop(retired);
+        if let Some(winner) = self.identities.reconcile(key, kind, Some(&node)) {
+            return reuse(winner, attr);
+        }
         Ok(node)
     }
 }

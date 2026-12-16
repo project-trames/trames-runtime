@@ -6,27 +6,20 @@
 //! keep daemon lookup references alive after the last actual path user exits.
 use super::*;
 
-pub(super) type Directories = std::sync::Mutex<BTreeMap<(u64, u64), alloc::sync::Weak<Inode>>>;
-
 pub(crate) struct Directory {
     pub(super) node: u64,
     pub(super) attr: Arc<inode::Attr>,
     pub(super) acl: posix::Cache,
     pub(super) _lookup: Arc<LookupLease>,
     pub(super) linked: core::sync::atomic::AtomicBool,
-    pub(super) cache: Option<(alloc::sync::Weak<Directories>, (u64, u64))>,
+    pub(super) cache: Option<(alloc::sync::Weak<identity::Index<Inode>>, (u64, u64))>,
     pub(super) entry: Arc<entry::Entry>,
 }
 impl Drop for Directory {
     fn drop(&mut self) {
         if let Some((cache, key)) = &self.cache {
             if let Some(cache) = cache.upgrade() {
-                let mut cache = cache.lock().unwrap();
-                // A concurrent lookup may already have installed a new inode
-                // for this key after the old strong count reached zero.
-                if cache.get(key).is_some_and(|node| node.strong_count() == 0) {
-                    cache.remove(key);
-                }
+                cache.release(*key);
             }
         }
     }
@@ -104,19 +97,13 @@ impl Directory {
 }
 impl Mounted {
     pub(super) fn known_leaf(&self, node: u64, generation: u64) -> Option<NodeRef> {
-        self.directories
-            .lock()
-            .unwrap()
-            .get(&(node, generation))
-            .and_then(alloc::sync::Weak::upgrade)
+        self.identities
+            .known((node, generation), None)
             .filter(|node| !node.directory)
     }
     pub(super) fn known_directory(&self, node: u64, generation: u64) -> Option<NodeRef> {
-        self.directories
-            .lock()
-            .unwrap()
-            .get(&(node, generation))
-            .and_then(alloc::sync::Weak::upgrade)
+        self.identities
+            .known((node, generation), None)
             .filter(|node| node.directory)
     }
     pub(super) fn root_directory(&self) -> NodeRef {
@@ -138,21 +125,19 @@ impl Mounted {
             self.refresh_inode_at(&node, attr, version, valid, inode::Update::Lookup)?;
             return Ok(node);
         }
-        let retired;
-        let mut directories = self.directories.lock().unwrap();
-        retired = self.retire_inodes(&mut directories, reference.node, generation, 0o040000);
         let key = (reference.node, generation);
-        if let Some(node) = directories.get(&key).and_then(alloc::sync::Weak::upgrade) {
-            // One retained lookup is sufficient to keep a canonical directory
-            // live. The independently granted reference is forgotten normally.
-            drop(directories);
-            drop(retired);
+        // Each daemon lookup grants its own lease. Only the canonical inode
+        // keeps a lease. Prepare a candidate without borrowing the index.
+        let reuse = |node: NodeRef, attr: &mut [u8]| -> Result<NodeRef> {
             self.refresh_inode_at(&node, attr, version, valid, inode::Update::Lookup)?;
             node.fuse_directory
                 .get()
                 .unwrap()
                 .rename(self, parent.clone(), name.to_vec())?;
-            return Ok(node);
+            Ok(node)
+        };
+        if let Some(node) = self.identities.known(key, Some(0o040000)) {
+            return reuse(node, attr);
         }
         let cached_attr = self.fresh_attr(attr, valid)?;
         let word = |offset| u32::from_le_bytes(attr[offset..offset + 4].try_into().unwrap());
@@ -185,14 +170,14 @@ impl Mounted {
             acl: Default::default(),
             _lookup: reference.lease.clone(),
             linked: core::sync::atomic::AtomicBool::new(true),
-            cache: Some((Arc::downgrade(&self.directories), key)),
+            cache: Some((Arc::downgrade(&self.identities), key)),
             entry: self
                 .entries
                 .new_entry(&node, Some((parent.clone(), name.to_vec()))),
         }));
-        directories.insert(key, Arc::downgrade(&node));
-        drop(directories);
-        drop(retired);
+        if let Some(winner) = self.identities.reconcile(key, 0o040000, Some(&node)) {
+            return reuse(winner, attr);
+        }
         node.fuse_directory.get().unwrap().entry.publish();
         Ok(node)
     }

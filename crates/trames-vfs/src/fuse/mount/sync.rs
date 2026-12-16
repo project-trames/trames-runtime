@@ -85,14 +85,8 @@ impl Batch {
 }
 impl Mounted {
     fn writers(&self) -> Vec<Arc<writeback::OpenWriter>> {
-        let nodes: Vec<_> = self
-            .directories
-            .lock()
-            .unwrap()
-            .values()
-            .filter_map(alloc::sync::Weak::upgrade)
-            .collect();
-        nodes
+        self.identities
+            .live()
             .into_iter()
             .filter_map(|node| inode::attr(&node).cache.writer())
             .collect()

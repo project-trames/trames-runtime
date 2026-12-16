@@ -250,11 +250,22 @@ impl<T: Clone + Default> Catalog<T> {
     /// Only a scalar mirror of the committed value may be written by
     /// `publish`. It runs exactly once, under the same short publication gate.
     pub fn edit_and_publish<R>(&self, apply: impl Fn(&mut T) -> R, publish: impl FnOnce(&T)) -> R {
+        self.edit_with_commit(apply, |value, _| publish(value))
+    }
+
+    /// Publish a scalar from the winning edit, including a bit on a displaced
+    /// object. Failed preparations must never invalidate an object. Return the
+    /// original handle in R so its destruction runs after the publication gate.
+    pub fn edit_with_commit<R>(
+        &self,
+        apply: impl Fn(&mut T) -> R,
+        publish: impl FnOnce(&T, &R),
+    ) -> R {
         #[cfg(feature = "hosted")]
         {
             let mut value = self.0.write();
             let result = apply(&mut value);
-            publish(&value);
+            publish(&value, &result);
             result
         }
         #[cfg(not(feature = "hosted"))]
@@ -270,7 +281,7 @@ impl<T: Clone + Default> Catalog<T> {
                         return false;
                     }
                     core::mem::swap(current, &mut prepared);
-                    publish.take().unwrap()(current.as_deref().unwrap());
+                    publish.take().unwrap()(current.as_deref().unwrap(), &result);
                     true
                 }) {
                     return result;
