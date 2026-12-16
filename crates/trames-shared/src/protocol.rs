@@ -39,18 +39,25 @@ enum Subscription {
 
 pub type ProtocolInterests = (Vec<ProtocolSource>, Option<Instant>);
 
+/// An observer either captured a complete set of interests or subscribed to
+/// the owner that prevented the turn. No partial snapshot can be installed.
+pub enum ProtocolTurn {
+    Observed(ProtocolInterests),
+    Contended(IoSubscription),
+}
+
 /// Owns transport state only. Never add task, CPU, memory or syscall authority.
 pub trait Protocol: Send + Sync {
     fn identity(&self) -> usize;
     fn alive(&self) -> bool;
     fn changed(&self) -> Arc<Readiness>;
-    fn progress(&self, signal: &Arc<IoSignal>) -> io::Result<()>;
-    fn interests(&self) -> io::Result<ProtocolInterests>;
+    fn progress(&self, signal: &Arc<IoSignal>) -> io::Result<ProtocolTurn>;
 }
 pub struct ProtocolEntry {
     protocol: Arc<dyn Protocol>,
     signal: Arc<IoSignal>,
     _changed: IoSubscription,
+    admission: Option<IoSubscription>,
     sources: BTreeMap<Key, Subscription>,
     deadline: Option<Instant>,
     armed: bool,
@@ -64,6 +71,7 @@ impl ProtocolEntry {
             protocol,
             signal,
             _changed: changed,
+            admission: None,
             sources: BTreeMap::new(),
             deadline: None,
             armed: false,
@@ -79,7 +87,7 @@ impl ProtocolEntry {
         self.deadline
     }
     pub fn has_sources(&self) -> bool {
-        !self.sources.is_empty()
+        self.admission.is_some() || !self.sources.is_empty()
     }
     pub fn due(&self) -> bool {
         !self.armed || self.signal.ready() || self.deadline.is_some_and(|d| d <= Instant::now())
@@ -93,9 +101,21 @@ impl ProtocolEntry {
         }
         // Errors must leave the operation eligible for a later retry.
         self.armed = false;
+        // Retire admission before retrying. Otherwise our own unlock wakes us.
+        self.admission = None;
         self.signal.reset();
-        self.protocol.progress(&self.signal)?;
-        let (mut sources, next) = self.protocol.interests()?;
+        let (mut sources, next) = match self.protocol.progress(&self.signal)? {
+            ProtocolTurn::Observed(interests) => interests,
+            ProtocolTurn::Contended(binding) => {
+                // The owner may already have released and latched the signal.
+                // Its release forces a complete resample, including any expired
+                // timer. Do not repeatedly dispatch an old deadline while busy.
+                self.admission = Some(binding);
+                self.deadline = None;
+                self.armed = true;
+                return Ok(());
+            }
+        };
         sources.sort_unstable_by_key(ProtocolSource::key);
         sources.dedup_by_key(|s| s.key());
         self.sources.retain(|key, _| {
@@ -174,13 +194,10 @@ mod tests {
         fn changed(&self) -> Arc<Readiness> {
             self.changed.clone()
         }
-        fn progress(&self, _: &Arc<IoSignal>) -> io::Result<()> {
+        fn progress(&self, _: &Arc<IoSignal>) -> io::Result<crate::ProtocolTurn> {
             if self.pending.swap(false, Relaxed) {
                 self.delivered.fetch_add(1, Relaxed);
             }
-            Ok(())
-        }
-        fn interests(&self) -> io::Result<ProtocolInterests> {
             if self.fail.swap(false, Relaxed) {
                 return Err(io::Error::from_raw_os_error(5));
             }
@@ -189,13 +206,13 @@ mod tests {
                 self.pending.store(true, Relaxed);
                 q.notify_atomic();
             }
-            Ok((
+            Ok(crate::ProtocolTurn::Observed((
                 vec![
                     ProtocolSource::Local(q.clone()),
                     ProtocolSource::Local(q.clone()),
                 ],
                 None,
-            ))
+            )))
         }
     }
     fn run(e: &mut ProtocolEntry) -> io::Result<()> {
@@ -204,6 +221,53 @@ mod tests {
         #[cfg(not(feature = "hosted"))]
         e.progress()
     }
+    #[test]
+    fn release_before_park_survives_expired_deadline_and_does_not_self_wake() {
+        struct Busy {
+            owner: crate::Custody<usize>,
+            changed: Arc<Readiness>,
+        }
+        impl Protocol for Busy {
+            fn identity(&self) -> usize {
+                self as *const _ as usize
+            }
+            fn alive(&self) -> bool {
+                true
+            }
+            fn changed(&self) -> Arc<Readiness> {
+                self.changed.clone()
+            }
+            fn progress(&self, signal: &Arc<IoSignal>) -> io::Result<ProtocolTurn> {
+                if *self.owner.borrow() == 0 {
+                    let mut held = self.owner.borrow_mut();
+                    let wait = self.owner.borrow_mut_on(signal).err().unwrap();
+                    *held = 1;
+                    // Release between the final failed acquisition and the
+                    // executor publishing its subscription.
+                    drop(held);
+                    return Ok(ProtocolTurn::Contended(wait));
+                }
+                let mut state = self.owner.borrow_mut_on(signal).ok().unwrap();
+                *state += 1;
+                Ok(ProtocolTurn::Observed((vec![], None)))
+            }
+        }
+        let device = Arc::new(Busy {
+            owner: crate::Custody::new(0),
+            changed: Arc::default(),
+        });
+        let task = Arc::<Task>::default();
+        let target: Arc<dyn IoWake> = task.clone();
+        let mut entry = ProtocolEntry::new(device.clone(), Arc::downgrade(&target));
+        entry.deadline = Some(Instant::now());
+        run(&mut entry).unwrap();
+        assert!(entry.has_sources() && entry.deadline().is_none() && entry.signal().ready());
+        run(&mut entry).unwrap();
+        assert_eq!(*device.owner.borrow(), 2);
+        assert_eq!(task.0.load(Relaxed), 1);
+        assert!(!entry.due() && !entry.has_sources());
+    }
+
     #[test]
     fn registration_race_retry_replacement_and_cancellation() {
         let device = Arc::<Device>::default();

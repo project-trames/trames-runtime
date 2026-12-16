@@ -22,17 +22,17 @@ impl trames_shared::HostProtocol for ProtocolGate {
     fn changed(&self) -> Arc<trames_shared::Readiness> {
         self.changed.clone()
     }
-    fn progress(&self, _: &Arc<trames_vfs::IoSignal>) -> trames_shared::io::Result<()> {
+    fn progress(
+        &self,
+        _: &Arc<trames_vfs::IoSignal>,
+    ) -> trames_shared::io::Result<trames_shared::ProtocolTurn> {
         self.entered.send(()).unwrap();
         self.release.lock().unwrap().recv().unwrap();
         if self.fail {
             Err(trames_shared::io::Error::other("protocol failure"))
         } else {
-            Ok(())
+            Ok(trames_shared::ProtocolTurn::Observed((Vec::new(), None)))
         }
-    }
-    fn interests(&self) -> trames_shared::io::Result<trames_shared::ProtocolInterests> {
-        Ok((Vec::new(), None))
     }
 }
 impl trames_vfs::IoWake for ProtocolGate {

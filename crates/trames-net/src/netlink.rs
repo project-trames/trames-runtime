@@ -123,13 +123,7 @@ impl Namespace {
             return Ok(stack.clone());
         }
         let n = self.native.get().ok_or(NetError(95))?;
-        let fabric = {
-            let mut shared = self.fabric.borrow_mut();
-            if shared.is_none() {
-                *shared = Some(Fabric::new()?);
-            }
-            shared.as_ref().unwrap().clone()
-        };
+        let fabric = self.fabric.fabric()?;
         let view = crate::netdev::View {
             graph: self.graph.clone(),
             namespace: self.id(),

@@ -82,6 +82,30 @@ impl<T> Custody<T> {
             },
         }
     }
+    /// Try a single borrowed transaction, including any enclosing admission.
+    /// A recursive borrow conflict still has an outer guard to publish release.
+    /// No allocation or reference to the value survives a failed attempt.
+    pub fn borrow_mut_on(
+        &self,
+        signal: &Arc<IoSignal>,
+    ) -> Result<CustodyWrite<'_, T>, IoSubscription> {
+        try_or_wait(
+            || {
+                let guard = self.0.value.try_lock()?;
+                // SAFETY: the lock pins the same cell for the returned borrow.
+                // As in borrow_mut, the RefMut is retired before the unlock.
+                let value = unsafe { &*self.0.value.data_ptr() }.try_borrow_mut().ok()?;
+                Some(CustodyWrite {
+                    value,
+                    _unlock: BorrowedUnlock {
+                        guard: Some(guard),
+                        ready: &self.0.ready,
+                    },
+                })
+            },
+            || self.subscribe(signal),
+        )
+    }
     pub fn borrow_mut(&self) -> CustodyWrite<'_, T> {
         let guard = self.0.value.lock();
         // SAFETY: same lock/RefCell/drop ordering as borrow().
@@ -399,6 +423,31 @@ mod tests {
         signal.reset();
         drop(object.admit_on(&signal).ok().unwrap());
         assert!(!signal.ready() && event.try_recv().is_err());
+    }
+
+    #[test]
+    fn borrowed_transaction_retries_on_final_unlock_and_cancels_without_a_wake() {
+        let object = Custody::new(3);
+        let (_wake, signal, event) = signal();
+        let remote = object.clone();
+        let held = object.borrow();
+        let nested = object.borrow_mut_on(&signal).err().unwrap();
+        drop(nested);
+        drop(held);
+        assert!(event.try_recv().is_err());
+        let held = object.borrow_mut();
+        let retry = signal.clone();
+        let subscription = std::thread::spawn(move || remote.borrow_mut_on(&retry).err().unwrap())
+            .join()
+            .unwrap();
+        assert!(event.try_recv().is_err());
+        drop(held);
+        event.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(subscription);
+        signal.reset();
+        *object.borrow_mut_on(&signal).ok().unwrap() += 5;
+        assert_eq!(*object.borrow(), 8);
+        assert!(!signal.ready());
     }
 
     #[test]

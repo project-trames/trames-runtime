@@ -6,7 +6,7 @@ use crate::time::Instant;
 use crate::{HostEvents, IoSignal, IoWake};
 use crate::{Protocol as HostProtocol, ProtocolEntry as Entry};
 #[cfg(test)]
-use crate::{ProtocolInterests, ProtocolSource, Readiness};
+use crate::{ProtocolSource, Readiness};
 use alloc::{collections::BTreeMap, collections::BTreeSet, sync::Arc, sync::Weak};
 use core::{sync::atomic::AtomicBool, sync::atomic::Ordering::Relaxed};
 use std::sync::Mutex;
@@ -157,7 +157,7 @@ mod tests {
         fn changed(&self) -> Arc<Readiness> {
             self.changed.clone()
         }
-        fn progress(&self, _: &Arc<IoSignal>) -> io::Result<()> {
+        fn progress(&self, _: &Arc<IoSignal>) -> io::Result<crate::ProtocolTurn> {
             self.turns.fetch_add(1, Relaxed);
             if let Some(input) = &self.input {
                 let mut input = input;
@@ -169,10 +169,7 @@ mod tests {
                     self.bytes.fetch_add(n, Relaxed);
                 }
             }
-            Ok(())
-        }
-        fn interests(&self) -> io::Result<ProtocolInterests> {
-            Ok((
+            Ok(crate::ProtocolTurn::Observed((
                 self.input
                     .as_ref()
                     .map(|s| {
@@ -183,7 +180,7 @@ mod tests {
                     .transpose()?
                     .unwrap_or_default(),
                 self.deadline,
-            ))
+            )))
         }
     }
     fn resource(input: Option<UnixStream>) -> Arc<Resource> {

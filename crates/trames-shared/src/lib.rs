@@ -115,4 +115,4 @@ pub use host_protocol::HostProtocols;
 mod protocol;
 #[cfg(feature = "hosted")]
 pub use protocol::Protocol as HostProtocol;
-pub use protocol::{Protocol, ProtocolEntry, ProtocolInterests, ProtocolSource};
+pub use protocol::{Protocol, ProtocolEntry, ProtocolInterests, ProtocolSource, ProtocolTurn};

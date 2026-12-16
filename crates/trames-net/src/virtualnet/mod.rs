@@ -52,7 +52,14 @@ fn tcp_errno(failure: tcp::Failure) -> u32 {
 pub use trames_kernel_net::transport::{LinkStats, NetworkInfo, NetworkStats};
 const BUFFER: usize = 65536;
 #[derive(Clone)]
-pub struct Fabric(Arc<FabricState<Inner>>);
+pub struct Fabric(FabricState<Inner>);
+pub(crate) struct ProtocolSnapshot {
+    pub external: Option<LinkWait>,
+    pub deadline: Option<Instant>,
+    pub dns: Option<(Arc<LinkSignal>, Instant)>,
+    #[cfg(not(target_os = "none"))]
+    pub native: Vec<(Arc<native::Socket>, u16)>,
+}
 struct InjectedPacket {
     mark: u32,
     node: u64,
@@ -638,7 +645,7 @@ fn make_node(id: u8, now: smoltcp::time::Instant) -> Result<Box<Node>> {
 }
 impl Fabric {
     pub fn new() -> Result<Self> {
-        Ok(Self(Arc::new(FabricState::new(Inner {
+        Ok(Self(FabricState::new(Inner {
             drivers: Vec::new(),
             driver_dirty: false,
             driver_maintenance: false,
@@ -656,7 +663,7 @@ impl Fabric {
             corrupt_every: 0,
             external: None,
             revision: 0,
-        }))))
+        })))
     }
     /// Attach a trusted host-provided uplink without filesystem discovery.
     /// NAT policy belongs to the attachment, independent of L2 transport.
@@ -683,19 +690,49 @@ impl Fabric {
             inner.drivers.push(Arc::downgrade(changed));
         }
     }
-    pub(crate) fn protocol_tick(&self) {
+    /// Admit one synchronous operation on the original fabric. On contention
+    /// retain only the subscription and retry the whole operation when woken.
+    /// The closure must return before parking or handing off its execution slot.
+    pub fn with_admission<R>(
+        &self,
+        signal: &Arc<trames_shared::IoSignal>,
+        f: impl FnOnce() -> R,
+    ) -> core::result::Result<R, trames_shared::IoSubscription> {
+        self.0.with_admission(signal, f)
+    }
+    pub(crate) fn protocol_turn(
+        &self,
+        signal: &Arc<trames_shared::IoSignal>,
+    ) -> core::result::Result<ProtocolSnapshot, trames_shared::IoSubscription> {
         #[cfg(not(target_os = "none"))]
-        self.drain_native();
-        let mut inner = self.0.borrow_mut();
+        {
+            // Draining native observers may enter the OS. Keep only the
+            // original sockets alive, and retry admission before mutating.
+            let previous = self.0.borrow_on(signal)?.gateway.waiters();
+            for (socket, _) in previous {
+                for source in socket.wait_interests() {
+                    source.drain();
+                }
+            }
+        }
+        let mut inner = self.0.borrow_on(signal)?;
         inner.driver_maintenance = true;
         #[cfg(not(target_os = "none"))]
         if let Some(wire) = &inner.external {
             wire.waiter().drain();
         }
         inner.tick();
+        let deadline =
+            Self::protocol_delay(&mut inner).and_then(|delay| Instant::now().checked_add(delay));
+        Ok(ProtocolSnapshot {
+            deadline,
+            dns: inner.gateway.dns_wait(),
+            external: inner.external.as_ref().map(|e| e.waiter()),
+            #[cfg(not(target_os = "none"))]
+            native: inner.gateway.waiters(),
+        })
     }
-    pub(crate) fn protocol_delay(&self) -> Option<Duration> {
-        let mut inner = self.0.borrow_mut();
+    fn protocol_delay(inner: &mut Inner) -> Option<Duration> {
         let now = inner.now();
         if !inner.ethernet.is_empty()
             || !inner.injected.is_empty()
@@ -750,6 +787,7 @@ impl Fabric {
         }
         next
     }
+    #[cfg(not(target_os = "none"))]
     pub(crate) fn dns_wait(&self) -> Option<(Arc<LinkSignal>, Instant)> {
         self.0.borrow().gateway.dns_wait()
     }
@@ -813,7 +851,7 @@ impl Fabric {
         s
     }
     pub(super) fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        self.0.same(&other.0)
     }
     pub(super) fn environment(&self, id: u8, mode: NetworkMode) -> Result<Network> {
         let mut i = self.0.borrow_mut();

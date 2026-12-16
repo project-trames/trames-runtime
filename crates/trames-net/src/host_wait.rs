@@ -253,24 +253,6 @@ pub fn wait_with_fds(
     Ok(())
 }
 
-impl Fabric {
-    pub(crate) fn drain_native(&self) {
-        for (socket, _) in self.native_waiters() {
-            for source in socket.wait_interests() {
-                source.drain();
-            }
-        }
-    }
-    pub(crate) fn native_sources(&self, sources: &mut Vec<ProtocolSource>) -> io::Result<()> {
-        for (socket, _) in self.native_waiters() {
-            for source in socket.wait_interests() {
-                sources.push(source.protocol_source()?);
-            }
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Object state only. Scalar metadata uses relaxed atomics; owned compound
 //! values use their own mutex. These cells never publish guest memory.
+use alloc::sync::Arc;
 use core::{net::SocketAddr, sync::atomic::*, time::Duration};
-use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use trames_shared::prelude::*;
 use trames_shared::state::Slot;
+use trames_shared::{Custody, CustodyWrite, IoSignal, IoSubscription};
 
 pub(crate) trait Value: Copy {
     type Storage: Send + Sync;
@@ -120,42 +122,155 @@ pub(crate) trait AfterUnlock {
     }
     fn take_notifications(&mut self) -> Vec<alloc::sync::Arc<trames_shared::Readiness>>;
 }
-pub(crate) struct FabricState<T: AfterUnlock>(Mutex<T>);
-pub(crate) struct FabricGuard<'a, T: AfterUnlock>(Option<parking_lot::MutexGuard<'a, T>>);
+struct Body<T> {
+    value: T,
+    scoped: bool,
+}
+pub(crate) struct FabricState<T: AfterUnlock>(Custody<Body<T>>);
+impl<T: AfterUnlock> Clone for FabricState<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+pub(crate) struct FabricGuard<'a, T: AfterUnlock>(Option<CustodyWrite<'a, Body<T>>>);
 impl<T: AfterUnlock> core::ops::Deref for FabricGuard<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
-        self.0.as_ref().unwrap()
+        &self.0.as_ref().unwrap().value
     }
 }
 impl<T: AfterUnlock> core::ops::DerefMut for FabricGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        self.0.as_mut().unwrap()
+        &mut self.0.as_mut().unwrap().value
     }
 }
 impl<T: AfterUnlock> Drop for FabricGuard<'_, T> {
     fn drop(&mut self) {
-        let mut wakes = self.0.as_mut().unwrap().take_notifications();
-        let callbacks = self.0.as_mut().unwrap().take_callbacks();
-        drop(self.0.take());
-        for callback in callbacks {
-            callback();
-        }
-        wakes.sort_unstable_by_key(alloc::sync::Arc::as_ptr);
-        wakes.dedup_by(|a, b| alloc::sync::Arc::ptr_eq(a, b));
-        for source in wakes {
-            source.notify_locked();
-        }
+        finish(self.0.take().unwrap());
+    }
+}
+
+// Delay all callbacks until the last enclosing operation has released custody.
+// This also covers a synchronous error, unwinding, and nested helper calls.
+fn finish<T: AfterUnlock>(mut body: impl core::ops::DerefMut<Target = Body<T>>) {
+    if body.scoped {
+        return;
+    }
+    let mut wakes = body.value.take_notifications();
+    let callbacks = body.value.take_callbacks();
+    drop(body);
+    for callback in callbacks {
+        callback();
+    }
+    wakes.sort_unstable_by_key(Arc::as_ptr);
+    wakes.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    for source in wakes {
+        source.notify_locked();
+    }
+}
+struct Scope<T: AfterUnlock + 'static> {
+    permit: Option<trames_shared::Admission<Body<T>>>,
+    outer: bool,
+}
+impl<T: AfterUnlock> Drop for Scope<T> {
+    fn drop(&mut self) {
+        let mut body = self.permit.take().unwrap().write();
+        body.scoped = self.outer;
+        finish(body);
     }
 }
 impl<T: AfterUnlock> FabricState<T> {
     pub fn new(value: T) -> Self {
-        Self(Mutex::new(value))
+        Self(Custody::new(Body {
+            value,
+            scoped: false,
+        }))
+    }
+    pub fn same(&self, other: &Self) -> bool {
+        self.0.same(&other.0)
+    }
+    pub fn borrow_on(&self, signal: &Arc<IoSignal>) -> Result<FabricGuard<'_, T>, IoSubscription> {
+        self.0
+            .borrow_mut_on(signal)
+            .map(|guard| FabricGuard(Some(guard)))
+    }
+    pub fn with_admission<R>(
+        &self,
+        signal: &Arc<IoSignal>,
+        f: impl FnOnce() -> R,
+    ) -> Result<R, IoSubscription>
+    where
+        T: 'static,
+    {
+        let mut body = self.0.admit_on(signal)?.write();
+        let outer = core::mem::replace(&mut body.scoped, true);
+        let _scope = Scope {
+            permit: Some(body.into_admission()),
+            outer,
+        };
+        Ok(f())
     }
     pub fn borrow(&self) -> FabricGuard<'_, T> {
-        FabricGuard(Some(self.0.lock()))
+        FabricGuard(Some(self.0.borrow_mut()))
     }
     pub fn borrow_mut(&self) -> FabricGuard<'_, T> {
-        FabricGuard(Some(self.0.lock()))
+        FabricGuard(Some(self.0.borrow_mut()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trames_shared::{IoWake, Readiness};
+    #[derive(Default)]
+    struct StateUnderTest(Vec<Box<dyn FnOnce() + Send>>);
+    impl AfterUnlock for StateUnderTest {
+        fn take_callbacks(&mut self) -> Vec<Box<dyn FnOnce() + Send>> {
+            core::mem::take(&mut self.0)
+        }
+        fn take_notifications(&mut self) -> Vec<Arc<Readiness>> {
+            vec![]
+        }
+    }
+    struct Wake;
+    impl IoWake for Wake {
+        fn wake_io(&self, _: &Arc<IoSignal>) {
+            panic!("uncontended transaction woke its own task")
+        }
+    }
+    #[test]
+    fn callbacks_follow_outermost_unlock_even_on_error() {
+        let state = FabricState::new(StateUnderTest::default());
+        let completed = Arc::new(AtomicBool::new(false));
+        let target: Arc<dyn IoWake> = Arc::new(Wake);
+        let signal = IoSignal::new(1, Arc::downgrade(&target));
+        let other = state.clone();
+        let remote = signal.clone();
+        let done = completed.clone();
+        let result = state
+            .with_admission(&signal, || {
+                state
+                    .with_admission(&signal, || {
+                        (*state.borrow_mut()).0.push(Box::new(move || {
+                            std::thread::spawn(move || {
+                                let _guard = other
+                                    .borrow_on(&remote)
+                                    .ok()
+                                    .expect("callback retained original transaction");
+                                done.store(true, Ordering::Relaxed);
+                            })
+                            .join()
+                            .unwrap();
+                        }));
+                    })
+                    .ok()
+                    .unwrap();
+                assert!(!completed.load(Ordering::Relaxed));
+                Err::<(), _>(5)
+            })
+            .ok()
+            .unwrap();
+        assert_eq!(result, Err(5));
+        assert!(completed.load(Ordering::Relaxed));
     }
 }

@@ -166,13 +166,7 @@ impl Network {
         virtual_ip: core::net::IpAddr,
         host_ip: core::net::IpAddr,
     ) -> Result<()> {
-        let fabric = {
-            let mut shared = self.1.fabric.borrow_mut();
-            if shared.is_none() {
-                *shared = Some(Fabric::new()?);
-            }
-            shared.as_ref().unwrap().clone()
-        };
+        let fabric = self.1.fabric.fabric()?;
         fabric.map_host_ip(virtual_ip, host_ip)
     }
     /// Host-authorized mapping on an existing private network, never a syscall.
@@ -276,13 +270,7 @@ impl Network {
             Backend::Native(n) => n.mode(),
             Backend::Virtual(n) => n.mode(),
         };
-        let fabric = {
-            let mut shared = self.1.fabric.borrow_mut();
-            if shared.is_none() {
-                *shared = Some(Fabric::new()?);
-            }
-            shared.as_ref().unwrap().clone()
-        };
+        let fabric = self.1.fabric.fabric()?;
         let loopback = alloc::sync::Arc::new(netdev::Loopback::new(false));
         let namespace = Arc::new(self.1.isolated(loopback.clone(), owner));
         let view = netdev::View {
@@ -402,7 +390,7 @@ impl Network {
         let mut namespace = netlink::Namespace::default();
         namespace.loopback = Some(stack.loopback());
         let namespace = Arc::new(namespace);
-        *namespace.fabric.borrow_mut() = Some(fabric.clone());
+        namespace.fabric.install(fabric.clone());
         fabric.bind_driver(&namespace.fabric.changed);
         namespace.nft_packet_hooks.set(false);
         namespace.graph.write().unwrap().add_space(
