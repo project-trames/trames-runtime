@@ -123,6 +123,8 @@
 
 [第 336 批](../validation/common-kernel-hosted-net-records-20261216.md)直接 DNS 与双栈 UDP 错误队列复用常驻队列，解析器截止时间接入等待路径。
 
+[第 337 批](../validation/common-kernel-hosted-socket-admission-20261216.md)内存映射和 socket 共用读写协调，端口配置按网络命名空间原子更新，对齐 Linux 默认范围。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
