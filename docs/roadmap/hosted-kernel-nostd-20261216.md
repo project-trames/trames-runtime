@@ -147,6 +147,8 @@
 
 [第 348 批](../validation/common-kernel-hosted-shared-storage-20261216.md)共享文件沿用 Hosted 事务、逻辑长度、稀疏配额和部分写入规则。驻留存储直接复用 CPU 物理页及等待对象，取消默认的 128 MiB 共享文件额度。
 
+[第 349 批](../validation/common-kernel-hosted-epoll-admission-20261216.md)epoll 和 Unix bind 共享可恢复的操作许可，嵌套修改按实际争用对象唤醒。监视项按创建者 UID 计费并在最后关闭时回收，移除每实例 1,024 项限制。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
