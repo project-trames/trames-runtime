@@ -3,6 +3,7 @@
 use super::*;
 use core::ops::{Deref, DerefMut};
 use trames_kernel::sync::try_or_wait;
+use trames_shared::{collections::CatalogMap, state::Catalog};
 use trames_shared::{Custody, OwnedRead, OwnedWrite};
 
 type Slot<C> = Option<Box<Process<C>>>;
@@ -234,24 +235,35 @@ impl<C: Cpu> From<Write<C>> for Handle<C> {
 // guest operation, callback or final resource destructor runs under this lock.
 type Entries<C> = Arc<[(u32, Handle<C>)]>;
 struct Members<C: Cpu> {
-    tasks: BTreeMap<u32, Handle<C>>,
+    tasks: CatalogMap<u32, Handle<C>>,
     snapshot: Option<Entries<C>>,
-    groups: BTreeMap<usize, alloc::collections::BTreeSet<u32>>,
+    groups: CatalogMap<usize, CatalogMap<u32, ()>>,
+}
+impl<C: Cpu> Clone for Members<C> {
+    fn clone(&self) -> Self {
+        Self {
+            tasks: self.tasks.clone(),
+            snapshot: self.snapshot.clone(),
+            groups: self.groups.clone(),
+        }
+    }
+}
+impl<C: Cpu> Default for Members<C> {
+    fn default() -> Self {
+        Self {
+            tasks: Default::default(),
+            snapshot: None,
+            groups: Default::default(),
+        }
+    }
 }
 pub(super) struct Directory<C: Cpu>(
-    Arc<parking_lot::Mutex<Members<C>>>,
+    Arc<Catalog<Members<C>>>,
     Arc<crate::exit_groups::ExitGroups>,
 );
 impl<C: Cpu> Default for Directory<C> {
     fn default() -> Self {
-        Self(
-            Arc::new(parking_lot::Mutex::new(Members {
-                tasks: BTreeMap::new(),
-                snapshot: None,
-                groups: BTreeMap::new(),
-            })),
-            Arc::default(),
-        )
+        Self(Arc::default(), Arc::default())
     }
 }
 impl<C: Cpu> Clone for Directory<C> {
@@ -264,23 +276,27 @@ impl<C: Cpu> Directory<C> {
         self.1.clone()
     }
     pub fn handle(&self, id: &u32) -> Option<Handle<C>> {
-        self.0.lock().tasks.get(id).cloned()
+        self.0.inspect(|members| members.tasks.get(id).cloned())
     }
     pub fn all(&self) -> Vec<(u32, Handle<C>)> {
         self.entries().iter().cloned().collect()
     }
     fn entries(&self) -> Entries<C> {
-        let mut members = self.0.lock();
-        if let Some(snapshot) = &members.snapshot {
-            return snapshot.clone();
+        if let Some(entries) = self.0.inspect(|members| members.snapshot.clone()) {
+            return entries;
         }
-        let snapshot: Entries<C> = members
-            .tasks
-            .iter()
-            .map(|(&id, task)| (id, task.clone()))
-            .collect();
-        members.snapshot = Some(snapshot.clone());
-        snapshot
+        self.0.edit(|members| {
+            members
+                .snapshot
+                .get_or_insert_with(|| {
+                    members
+                        .tasks
+                        .iter()
+                        .map(|(&id, task)| (id, task.clone()))
+                        .collect()
+                })
+                .clone()
+        })
     }
     /// Cold lookup uses original mm identity without taking unrelated task or
     /// memory custody. The selected body is revalidated after its admission.
@@ -294,14 +310,14 @@ impl<C: Cpu> Directory<C> {
     /// Original group membership includes cold/retiring tasks until their
     /// identity is actually removed. No unrelated task bodies are inspected.
     pub fn group(&self, group: &Arc<trames_kernel::task_control::Group>) -> Vec<(u32, Handle<C>)> {
-        let members = self.0.lock();
-        members
-            .groups
-            .get(&(Arc::as_ptr(group) as usize))
-            .into_iter()
-            .flatten()
-            .map(|id| (*id, members.tasks[id].clone()))
-            .collect()
+        self.0.inspect(|members| {
+            let Some(ids) = members.groups.get(&(Arc::as_ptr(group) as usize)) else {
+                return Vec::new();
+            };
+            ids.iter()
+                .map(|(&id, _)| (id, members.tasks.get(&id).expect("group member").clone()))
+                .collect()
+        })
     }
     // Cold projections are lookup hints, not accepted source capabilities.
     // Resolve the original body first, then validate its current PID while
@@ -317,25 +333,15 @@ impl<C: Cpu> Directory<C> {
     }
     pub fn contains_original(&self, id: u32, task: &Handle<C>) -> bool {
         self.0
-            .lock()
-            .tasks
-            .get(&id)
-            .is_some_and(|old| old.0.same(&task.0))
+            .inspect(|members| members.tasks.get(&id).is_some_and(|old| old.same(task)))
     }
     pub fn publish(&self, id: u32, task: Handle<C>) -> Option<Handle<C>> {
         let memory = task.2.clone();
         let group = task.1.clone();
-        let (old, snapshot) = {
-            let mut members = self.0.lock();
-            let old = members.remove(id);
-            members
-                .groups
-                .entry(Arc::as_ptr(&task.1) as usize)
-                .or_default()
-                .insert(id);
-            members.tasks.insert(id, task);
+        let (old, snapshot) = self.0.edit(|members| {
+            let old = members.replace(id, task.clone());
             (old, members.snapshot.take())
-        };
+        });
         drop(snapshot);
         self.1.watch(&group);
         // A proc observer can request this image after its public identity but
@@ -345,24 +351,29 @@ impl<C: Cpu> Directory<C> {
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     fn remove(&self, id: &u32) -> Option<Handle<C>> {
-        let (old, snapshot) = {
-            let mut members = self.0.lock();
-            (members.remove(*id), members.snapshot.take())
-        };
+        let (old, snapshot) = self
+            .0
+            .edit(|members| (members.remove(*id), members.snapshot.take()));
         drop(snapshot);
         old
     }
-    fn remove_original(&self, id: u32, task: &Cell<C>) -> bool {
-        let (old, snapshot) = {
-            let mut members = self.0.lock();
-            if !members.tasks.get(&id).is_some_and(|old| old.0.same(task)) {
-                return false;
+    fn remove_if(
+        members: &Catalog<Members<C>>,
+        id: u32,
+        original: impl Fn(&Cell<C>) -> bool,
+    ) -> bool {
+        // Compare and unpublish together on every retry so a stale waiter
+        // cannot detach a replacement which reused its PID or group.
+        let removed = members.edit(|m| {
+            if !m.tasks.get(&id).is_some_and(|task| original(&task.0)) {
+                return None;
             }
-            (members.remove(id), members.snapshot.take())
-        };
-        drop(snapshot);
-        drop(old);
-        true
+            Some((m.remove(id), m.snapshot.take()))
+        });
+        removed.is_some()
+    }
+    fn remove_original(&self, id: u32, task: &Cell<C>) -> bool {
+        Self::remove_if(&self.0, id, |cell| cell.same(task))
     }
     pub fn retire(&self, id: u32, task: &Handle<C>) {
         self.remove_original(id, &task.0);
@@ -389,52 +400,43 @@ impl<C: Cpu> Directory<C> {
                 }
             }
             if let Some(members) = members.upgrade() {
-                let removed = {
-                    let mut members = members.lock();
-                    if !members
-                        .tasks
-                        .get(&id)
-                        .is_some_and(|t| original.matches(&t.0))
-                    {
-                        return;
-                    }
-                    (members.remove(id), members.snapshot.take())
-                };
-                drop(removed);
+                Self::remove_if(&members, id, |cell| original.matches(cell));
             }
         }));
     }
     pub fn restore(&self, from: u32, id: u32, task: &Write<C>) -> Option<Handle<C>> {
         let memory = task.memory.memory_report();
-        let (replaced, snapshot) = {
-            let mut members = self.0.lock();
-            if !members
-                .tasks
-                .get(&from)
-                .is_some_and(|old| old.0.same(task.value.custody()))
+        let (replaced, snapshot) = self.0.edit(|members| {
+            let current = members.tasks.get(&from)?;
+            if !current.0.same(task.value.custody())
+                || (from == id && current.2.same_resource(&memory))
             {
-                return None;
-            }
-            if from == id && members.tasks[&id].2.same_resource(&memory) {
                 return None;
             }
             let mut task = members.remove(from).expect("original member");
             task.2 = memory.clone();
-            let replaced = members.remove(id);
-            members
-                .groups
-                .entry(Arc::as_ptr(&task.1) as usize)
-                .or_default()
-                .insert(id);
-            members.tasks.insert(id, task);
-            (replaced, members.snapshot.take())
-        };
+            let replaced = members.replace(id, task);
+            Some((replaced, members.snapshot.take()))
+        })?;
         drop(snapshot);
         memory.wake_requested_reads();
         replaced
     }
 }
 impl<C: Cpu> Members<C> {
+    fn replace(&mut self, id: u32, task: Handle<C>) -> Option<Handle<C>> {
+        let old = self.remove(id);
+        let group = Arc::as_ptr(&task.1) as usize;
+        if let Some(ids) = self.groups.get_mut(&group) {
+            ids.insert(id, ());
+        } else {
+            let mut ids = CatalogMap::default();
+            ids.insert(id, ());
+            self.groups.insert(group, ids);
+        }
+        self.tasks.insert(id, task);
+        old
+    }
     fn remove(&mut self, id: u32) -> Option<Handle<C>> {
         let old = self.tasks.remove(&id)?;
         let group = Arc::as_ptr(&old.1) as usize;
@@ -442,7 +444,7 @@ impl<C: Cpu> Members<C> {
             .groups
             .get_mut(&group)
             .expect("original group membership");
-        assert!(members.remove(&id));
+        assert!(members.remove(&id).is_some());
         if members.is_empty() {
             self.groups.remove(&group);
         }
@@ -517,14 +519,15 @@ impl<C: Cpu> Table<C> {
     }
     #[cfg(all(test, trames_interpreter_conformance))]
     pub fn len(&self) -> usize {
-        let members = self.directory.0.lock();
-        members.tasks.len()
-            - self
-                .excluded
-                .borrow()
-                .iter()
-                .filter(|id| members.tasks.contains_key(id))
-                .count()
+        self.directory.0.inspect(|members| {
+            members.tasks.len()
+                - self
+                    .excluded
+                    .borrow()
+                    .iter()
+                    .filter(|id| members.tasks.contains_key(id))
+                    .count()
+        })
     }
     fn entries(&self) -> impl Iterator<Item = (u32, Handle<C>)> {
         let entries = self.directory.entries();

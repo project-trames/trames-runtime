@@ -9,6 +9,9 @@ pub type DisplaySession = trames_wayland::Server;
 pub type DisplaySession = Arc<dyn DisplayService>;
 
 pub trait DisplayService: Send + Sync {
+    /// One monotonic origin per original display, stable across launches.
+    #[cfg(target_os = "none")]
+    fn guest_clock_origin(&self) -> trames_shared::time::Instant;
     fn bound(&self, path: &[u8]) -> bool;
     fn bind(&self, path: Vec<u8>, listener: Arc<LocalResource>, xwm: bool) -> Result<()>;
     fn local_token(&self, socket: &LocalResource) -> Result<u64>;

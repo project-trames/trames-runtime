@@ -2,51 +2,75 @@
 //! Same-worker mapping rendezvous. Only View custody crosses this boundary;
 //! the Job, CPU state, execution lease and hardware processor stay in place.
 use super::*;
-use trames_kernel::execution::handoff::{Handoff, Step};
+use trames_kernel::execution::handoff::Handoff;
+#[cfg(not(target_os = "none"))]
+use trames_kernel::execution::handoff::Step;
 use trames_memory::parallel::View;
 
 pub(crate) struct Paused {
     pub pid: u32,
     pub slot: usize,
     pub returned: AtomicBool,
+    #[cfg(not(target_os = "none"))]
     state: Mutex<Handoff<Box<View>>>,
+    #[cfg(target_os = "none")]
+    state: ControlLock<Handoff<Box<View>>>,
+    #[cfg(not(target_os = "none"))]
     changed: Condvar,
 }
 impl Paused {
+    #[cfg(not(target_os = "none"))]
     pub fn new(pid: u32, slot: usize, view: Box<View>) -> Arc<Self> {
         Arc::new(Self {
             pid,
             slot,
             returned: AtomicBool::new(false),
+            #[cfg(not(target_os = "none"))]
             state: Mutex::new(Handoff::new(view)),
+            #[cfg(target_os = "none")]
+            state: ControlLock::new(Handoff::new(view)),
+            #[cfg(not(target_os = "none"))]
             changed: Condvar::new(),
         })
     }
+    fn state(&self) -> impl core::ops::DerefMut<Target = Handoff<Box<View>>> + '_ {
+        #[cfg(not(target_os = "none"))]
+        {
+            self.state.lock().unwrap()
+        }
+        #[cfg(target_os = "none")]
+        {
+            self.state.lock()
+        }
+    }
     /// Safe under the queue/domain locks: notification never drops a View.
     pub fn abort(&self) {
-        self.state.lock().unwrap().abort();
+        self.state().abort();
+        #[cfg(not(target_os = "none"))]
         self.changed.notify_one();
     }
     pub fn aborted(&self) -> bool {
-        self.state.lock().unwrap().aborted()
+        self.state().aborted()
     }
     /// Called outside scheduler locks, just like ordinary checkpoint View drop.
     pub fn retire_view(&self) {
-        let old = self.state.lock().unwrap().retire();
+        let old = self.state().retire();
         drop(old);
     }
     pub fn prepare(&self, view: Box<View>) {
-        self.state.lock().unwrap().prepare(view);
+        self.state().prepare(view);
     }
     pub fn take_prepared(&self) -> Option<Box<View>> {
-        self.state.lock().unwrap().returned()
+        self.state().returned()
     }
     /// Scope custody and the queue mutex have already been released.
     pub fn resume(&self) {
-        let old = self.state.lock().unwrap().release();
+        let old = self.state().release();
+        #[cfg(not(target_os = "none"))]
         self.changed.notify_one();
         drop(old);
     }
+    #[cfg(not(target_os = "none"))]
     pub fn wait(&self) -> Option<Box<View>> {
         let mut state = self.state.lock().unwrap();
         loop {
@@ -67,6 +91,7 @@ impl Paused {
 pub(crate) struct Pause<'a, C: Cpu> {
     pub epoch: Option<&'a Epoch<C>>,
     pub domain: Option<&'a Arc<Domain>>,
+    #[cfg(not(target_os = "none"))]
     pub pid: u32,
     pub slot: usize,
     pub continuation: &'a dyn Fn() -> bool,
@@ -81,6 +106,13 @@ impl<C: Cpu> trames_engine::MemoryPause for Pause<'_, C> {
             && !domain.interrupted()
             && (self.continuation)()
     }
+    #[cfg(target_os = "none")]
+    fn pause(&mut self, _: &mut Option<Box<View>>) -> bool {
+        // A resident CPU cannot park its native engine frame. Decline the
+        // same-thread shortcut and use the ordinary owned mapping checkpoint.
+        false
+    }
+    #[cfg(not(target_os = "none"))]
     fn pause(&mut self, view: &mut Option<Box<View>>) -> bool {
         let (Some(epoch), Some(domain)) = (self.epoch, self.domain) else {
             return false;

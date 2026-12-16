@@ -21,7 +21,7 @@ impl Write {
         self.result.complete(self.output, Err(Errno(5)));
     }
     pub(crate) fn run(mut self) {
-        let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| self.flush()))
+        let result = crate::catch_unwind(core::panic::AssertUnwindSafe(|| self.flush()))
             .unwrap_or(Err(Errno(5)));
         self.result.complete(self.output, result);
     }
@@ -231,6 +231,7 @@ impl<T: GuestOutput> GuestOutput for Adapter<'_, T> {
                     if console.poll(trames_vfs::ConsoleStream::Input, 1).0 != 0 {
                         wait.wake().notify();
                     } else {
+                        #[cfg(not(target_os = "none"))]
                         for fd in console.native_wait_fds(trames_vfs::ConsoleStream::Input) {
                             wait.watch_owned(fd, false)?;
                         }
@@ -240,6 +241,7 @@ impl<T: GuestOutput> GuestOutput for Adapter<'_, T> {
                     if console.poll(trames_vfs::ConsoleStream::Output, 4).0 != 0 {
                         wait.wake().notify();
                     } else {
+                        #[cfg(not(target_os = "none"))]
                         for fd in console.native_wait_fds(trames_vfs::ConsoleStream::Output) {
                             wait.watch_owned(fd, true)?;
                         }

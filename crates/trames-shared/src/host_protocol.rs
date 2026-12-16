@@ -3,45 +3,60 @@
 use crate::io;
 use crate::prelude::*;
 use crate::time::Instant;
-use crate::{HostEvents, IoSignal, IoWake};
+#[cfg(feature = "hosted")]
+use crate::HostEvents;
+use crate::{
+    collections::CatalogMap,
+    state::{Catalog, Slot},
+    sync::Mutex,
+    IoSignal, IoWake,
+};
 use crate::{Protocol as HostProtocol, ProtocolEntry as Entry};
-#[cfg(test)]
+#[cfg(all(test, feature = "hosted"))]
 use crate::{ProtocolSource, Readiness};
-use alloc::{collections::BTreeMap, collections::BTreeSet, sync::Arc, sync::Weak};
+use alloc::{sync::Arc, sync::Weak};
 use core::{sync::atomic::AtomicBool, sync::atomic::Ordering::Relaxed};
-use std::sync::Mutex;
+// Both indexes refer to the original subscription. Publish them together;
+// the protocol itself runs outside the catalog and may reenter wake().
+#[derive(Clone, Default)]
+struct Registry {
+    entries: CatalogMap<usize, Arc<Mutex<Entry>>>,
+    signals: CatalogMap<usize, ()>,
+}
 #[derive(Default)]
-pub struct HostProtocols {
-    entries: Mutex<BTreeMap<usize, Arc<Mutex<Entry>>>>,
+pub struct Protocols {
+    registry: Catalog<Registry>,
     progressing: Mutex<()>,
-    signals: Mutex<BTreeSet<usize>>,
     dirty: AtomicBool,
     external: AtomicBool,
     has_deadline: AtomicBool,
-    deadline: Mutex<Option<Instant>>,
+    deadline: Slot<Option<Instant>>,
 }
-impl HostProtocols {
+impl Protocols {
     pub fn register(&self, protocol: Arc<dyn HostProtocol>, target: Weak<dyn IoWake>) {
         let id = protocol.identity();
-        let mut entries = self.entries.lock().unwrap();
-        if entries.contains_key(&id) {
+        if self.registry.inspect(|r| r.entries.contains_key(&id)) {
             return;
         }
         let entry = Entry::new(protocol, target);
-        self.signals
-            .lock()
-            .unwrap()
-            .insert(Arc::as_ptr(entry.signal()) as usize);
-        entries.insert(id, Arc::new(Mutex::new(entry)));
-        self.dirty.store(true, Relaxed);
+        let signal = Arc::as_ptr(entry.signal()) as usize;
+        let entry = Arc::new(Mutex::new(entry));
+        if self.registry.edit(|r| {
+            if r.entries.contains_key(&id) {
+                return false;
+            }
+            r.signals.insert(signal, ());
+            r.entries.insert(id, entry.clone());
+            true
+        }) {
+            self.dirty.store(true, Relaxed);
+        }
     }
     pub fn wake(&self, signal: &Arc<IoSignal>) -> bool {
         if signal.pid != 0
             || !self
-                .signals
-                .lock()
-                .unwrap()
-                .contains(&(Arc::as_ptr(signal) as usize))
+                .registry
+                .inspect(|r| r.signals.contains_key(&(Arc::as_ptr(signal) as usize)))
         {
             return false;
         }
@@ -56,48 +71,42 @@ impl HostProtocols {
     pub fn due(&self) -> bool {
         self.dirty.load(Relaxed)
             || self.has_deadline.load(Relaxed)
-                && self
-                    .deadline
-                    .lock()
-                    .unwrap()
-                    .is_some_and(|d| d <= Instant::now())
+                && self.deadline.get().is_some_and(|d| d <= Instant::now())
     }
     pub fn external(&self) -> bool {
         self.external.load(Relaxed)
     }
     pub fn deadline(&self) -> Option<Instant> {
         if self.has_deadline.load(Relaxed) {
-            *self.deadline.lock().unwrap()
+            self.deadline.get()
         } else {
             None
         }
     }
-    pub fn progress(&self, events: &impl Fn() -> io::Result<Arc<HostEvents>>) -> io::Result<()> {
+    pub fn progress(
+        &self,
+        #[cfg(feature = "hosted")] events: &impl Fn() -> io::Result<Arc<HostEvents>>,
+    ) -> io::Result<()> {
         let Ok(_turn) = self.progressing.try_lock() else {
             return Ok(());
         };
         self.dirty.store(false, Relaxed);
         let entries: Vec<_> = self
-            .entries
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(&id, e)| (id, e.clone()))
-            .collect();
+            .registry
+            .inspect(|r| r.entries.iter().map(|(&id, e)| (id, e.clone())).collect());
         let mut retired = Vec::new();
         let mut deadline = None;
         let mut external = false;
         for (id, entry) in entries {
             let mut e = entry.lock().unwrap();
             if !e.alive() {
-                self.signals
-                    .lock()
-                    .unwrap()
-                    .remove(&(Arc::as_ptr(e.signal()) as usize));
-                retired.push(id);
+                retired.push((id, Arc::as_ptr(e.signal()) as usize));
                 continue;
             }
-            if let Err(error) = e.progress(events) {
+            if let Err(error) = e.progress(
+                #[cfg(feature = "hosted")]
+                events,
+            ) {
                 self.dirty.store(true, Relaxed);
                 return Err(error);
             }
@@ -108,21 +117,31 @@ impl HostProtocols {
             };
         }
         if !retired.is_empty() {
-            let mut entries = self.entries.lock().unwrap();
-            for id in retired {
-                entries.remove(&id);
-            }
+            // A single progress owner can retire entries. Concurrent
+            // registrations only add absent identities. Drop subscriptions
+            // after publishing both index changes and releasing the catalog.
+            let removed = self.registry.edit(|r| {
+                retired
+                    .iter()
+                    .map(|(id, signal)| {
+                        r.signals.remove(signal);
+                        r.entries.remove(id)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            drop(removed);
         }
-        *self.deadline.lock().unwrap() = deadline;
+        self.deadline.replace(deadline);
         self.has_deadline.store(deadline.is_some(), Relaxed);
         self.external.store(external, Relaxed);
         Ok(())
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "hosted"))]
 mod tests {
     use super::*;
+    use crate::HostProtocols;
     use crate::{io::Read, io::Write};
     use core::{sync::atomic::AtomicUsize, time::Duration};
     use trames_platform::{fd::AsFd, unix_net::UnixStream};
@@ -220,8 +239,8 @@ mod tests {
         wake.registry
             .progress(&|| panic!("retired protocol allocated a host poller"))
             .unwrap();
-        assert!(wake.registry.entries.lock().unwrap().is_empty());
-        assert!(wake.registry.signals.lock().unwrap().is_empty());
+        assert!(wake.registry.registry.inspect(|r| r.entries.is_empty()));
+        assert!(wake.registry.registry.inspect(|r| r.signals.is_empty()));
         assert!(!wake.registry.due());
     }
     #[test]

@@ -364,7 +364,7 @@ impl<C: Cpu> Lifecycle<C> {
         // Keep the original checkpoint available for drain even if a host
         // implementation panics; the CPU pool must still acknowledge stop.
         let mut pending_image = None;
-        let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+        let result = crate::catch_unwind(core::panic::AssertUnwindSafe(|| {
             self.execute(
                 epoch,
                 &mut checkpoint,

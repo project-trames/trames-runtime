@@ -9,7 +9,15 @@ use alloc::sync::Arc;
 use core::{
     sync::atomic::AtomicBool, sync::atomic::AtomicUsize, sync::atomic::Ordering, time::Duration,
 };
+#[cfg(not(target_os = "none"))]
 use std::{sync::mpsc, sync::Mutex, thread};
+#[cfg(target_os = "none")]
+#[path = "workers/mailbox.rs"]
+mod mpsc;
+pub(crate) use mpsc::Sender;
+#[cfg(target_os = "none")]
+#[path = "workers/resident.rs"]
+mod resident;
 use trames_engine::DecodeStats;
 use trames_memory::parallel::View;
 use trames_shared::prelude::*;
@@ -232,12 +240,17 @@ enum Command<C: Cpu> {
     Epoch(Arc<crate::run_queue::Epoch<C>>),
     Complete(Arc<crate::run_queue::Epoch<C>>, mpsc::Sender<()>),
 }
+#[cfg(not(target_os = "none"))]
 struct Worker<C: Cpu> {
     send: mpsc::Sender<Command<C>>,
     join: thread::JoinHandle<()>,
     control: Option<Arc<Control>>,
     epoch: Option<Arc<crate::run_queue::Epoch<C>>>,
 }
+#[cfg(target_os = "none")]
+#[path = "workers/resident_disk.rs"]
+mod disk_queue;
+#[cfg(not(target_os = "none"))]
 #[path = "workers/disk_queue.rs"]
 mod disk_queue;
 // Keep ordinary file jobs inline as before; only cold image requests allocate.
@@ -268,18 +281,17 @@ impl<C: Cpu> DiskJob<C> {
             Self::Host(work, exclusive) => {
                 // A panic drops the original response and admission. Preserve
                 // the disk worker for other accepted operations.
-                let _ =
-                    std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| work.run(exclusive)));
+                let _ = crate::catch_unwind(core::panic::AssertUnwindSafe(|| work.run(exclusive)));
             }
             Self::Console(work) => work.run(),
             Self::File(job, result) => {
-                match std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| job.run())) {
+                match crate::catch_unwind(core::panic::AssertUnwindSafe(|| job.run())) {
                     Ok(reply) => result.complete(reply),
                     Err(_) => result.fail(5),
                 }
             }
             Self::Image(request, result) => result.complete(
-                std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| request.load()))
+                crate::catch_unwind(core::panic::AssertUnwindSafe(|| request.load()))
                     .unwrap_or(Err(trames_vfs::Errno(5).into())),
             ),
         }
@@ -337,7 +349,10 @@ impl<C: Cpu> crate::process::exec::Executor<C> for DiskPool<C> {
 pub(super) struct Starter<C: Cpu> {
     #[cfg(not(target_os = "none"))]
     streams: trames_accel::streams::Shared,
+    #[cfg(not(target_os = "none"))]
     workers: Arc<Vec<Mutex<Option<Worker<C>>>>>,
+    #[cfg(target_os = "none")]
+    workers: Arc<resident::Slots<C>>,
     send: mpsc::Sender<Event<C>>,
     active: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
@@ -349,7 +364,10 @@ pub(super) struct Starter<C: Cpu> {
 pub(super) struct Pool<C: Cpu> {
     #[cfg(not(target_os = "none"))]
     streams: trames_accel::streams::Shared,
+    #[cfg(not(target_os = "none"))]
     workers: Arc<Vec<Mutex<Option<Worker<C>>>>>,
+    #[cfg(target_os = "none")]
+    workers: Arc<resident::Slots<C>>,
     closed: Arc<AtomicBool>,
     send: mpsc::Sender<Event<C>>,
     receive: mpsc::Receiver<Event<C>>,
@@ -373,17 +391,23 @@ impl<C: Cpu> Pool<C> {
         Self {
             #[cfg(not(target_os = "none"))]
             streams: trames_accel::streams::Shared::default(),
+            #[cfg(target_os = "none")]
+            workers: Arc::new(resident::Slots::new(count)),
+            #[cfg(not(target_os = "none"))]
             workers: Arc::new((0..count).map(|_| Mutex::new(None)).collect()),
             closed: Arc::new(AtomicBool::new(false)),
             // At most three synchronous Windows standard-handle operations
             // can wait independently. Keep the original two file-work slots
             // available in this same lazy pool; never create a console pump.
             // Workers start only for actual outstanding operations.
+            #[cfg(not(target_os = "none"))]
             disk: Arc::new(DiskPool(disk_queue::Queue::new(if cfg!(windows) {
                 5
             } else {
                 count.clamp(1, 2)
             }))),
+            #[cfg(target_os = "none")]
+            disk: Arc::new(DiskPool(disk_queue::Queue::new())),
             send,
             receive,
             active: Arc::new(AtomicUsize::new(0)),
@@ -440,6 +464,7 @@ impl<C: Cpu> Pool<C> {
     pub(crate) fn image_executor(&self) -> Arc<dyn crate::process::exec::Executor<C>> {
         self.disk.clone()
     }
+    #[cfg(not(target_os = "none"))]
     fn received(&mut self, event: Event<C>) -> Event<C> {
         if let Event::<C>::EpochStopped(slot) = &event {
             let mut entry = self.workers[*slot].lock().unwrap();
@@ -457,6 +482,7 @@ impl<C: Cpu> Pool<C> {
         }
         event
     }
+    #[cfg(not(target_os = "none"))]
     /// Reuse a returned CPU executor; the reply has no guest-operation payload.
     pub(crate) fn finish_closed(
         &mut self,
@@ -509,9 +535,11 @@ impl<C: Cpu> Pool<C> {
     }
 }
 
+#[cfg(not(target_os = "none"))]
 /// The pool slot is prepared before entering the epoch queue. Publication
 /// keeps the slot locked so shutdown cannot detach a newly assigned worker.
 pub(super) struct Prepared<'a, C: Cpu>(std::sync::MutexGuard<'a, Option<Worker<C>>>);
+#[cfg(not(target_os = "none"))]
 impl<C: Cpu> Prepared<'_, C> {
     pub fn start(
         mut self,
@@ -540,6 +568,7 @@ impl<C: Cpu> Starter<C> {
     pub fn ensure(&self, index: usize) -> trames_shared::io::Result<()> {
         self.prepare(index).map(drop)
     }
+#[cfg(not(target_os = "none"))]
     #[rustfmt::skip]
     pub fn prepare(&self, index: usize) -> trames_shared::io::Result<Prepared<'_, C>> {
         let mut slot = self.workers[index].lock().unwrap();
@@ -548,6 +577,22 @@ impl<C: Cpu> Starter<C> {
             return Ok(Prepared(slot));
         }
         let (send, receive) = mpsc::channel::<Command<C>>();
+        let run=self.runner(index, move || receive.recv().ok());
+        let join = thread::Builder::new()
+            .name(format!("trames-cpu-{index}"))
+            .spawn(run)?;
+        *slot = Some(Worker::<C> {
+            send,
+            join,
+            control: None,
+            epoch: None,
+        });
+        Ok(Prepared(slot))
+    }
+    // The CPU engine, execution loop, syscall paths and checkpoint handoff
+    // are shared. Only the source of work and executor activation differ.
+    #[rustfmt::skip]
+    fn runner(&self,index:usize, mut next:impl FnMut()->Option<Command<C>>+Send+'static)->impl FnOnce()+Send+'static{
         let done = self.send.clone();
         let active = self.active.clone();
         let peak = self.peak.clone();
@@ -556,9 +601,7 @@ impl<C: Cpu> Starter<C> {
         let profile_native_overlap = self.profile_native_overlap;
         #[cfg(not(target_os="none"))]
         let streams=self.streams.clone();
-        let join = thread::Builder::new()
-            .name(format!("trames-cpu-{index}"))
-            .spawn(move || {
+        move || {
                 let mut engine = C::Engine::default();
                 let mut perf_pacing = PerfPacing::default();
                 #[cfg(target_os="none")]
@@ -568,7 +611,7 @@ impl<C: Cpu> Starter<C> {
                 let mut direct_scratch = Vec::new();
                 let mut file_cache = trames_vfs::DiskReadCache::default();
                 let barrier_pending = Arc::new(AtomicBool::new(false));
-                while let Ok(command) = receive.recv() {
+                while let Some(command) = next() {
                     let (epoch, mut single) = match command {
                         #[cfg(all(test, trames_interpreter_conformance))]
                         Command::<C>::One(work) => (None, Some(crate::run_queue::Job::<C>::new(*work, u64::MAX, index, None))),
@@ -620,7 +663,7 @@ impl<C: Cpu> Starter<C> {
                     let mut syscalls = 0;
                     let mut syscall_time = Duration::ZERO;
                     let mut resource_start = began;
-                    let mut outcome = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                    let mut outcome = crate::catch_unwind(core::panic::AssertUnwindSafe(|| {
                         loop {
                             if let Some(perf)=&perf_execution {
                                 perf.kernel(job.io.is_some() || job.retry.is_some()
@@ -632,6 +675,18 @@ impl<C: Cpu> Starter<C> {
                             let work = &mut job.work;
                             if work.control.stopped() {
                                 break SliceOutcome::Yield { instructions: 0 };
+                            }
+                            // A committed mapping cannot reenter userspace, trace
+                            // return or deliver a signal until old access loans drain.
+                            if let Some(crate::run_queue::WaitState::Page(wait,_))=&job.waiting {
+                                if let Some(value)=wait.mapping_result {
+                                    if !wait.ready(){
+                                        parked=job.waiting.take();
+                                        break SliceOutcome::Yield{instructions:0};
+                                    }
+                                    job.waiting=None;
+                                    work.trace.finish(&mut work.cpu,value);
+                                }
                             }
                             if execution_guard.as_ref().map_or_else(|| domain.as_ref().is_some_and(|domain|domain.interrupted()), |guard|guard.pending()) {
                                 yielded = true;
@@ -1212,7 +1267,9 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                                             })
                                     };
                                     let mut pause = crate::run_queue::mm_pause::Pause {
-                                        epoch: epoch.as_deref(), domain: domain.as_ref(), pid: work.pid, slot: index,
+                                        epoch: epoch.as_deref(), domain: domain.as_ref(), slot: index,
+                                        #[cfg(not(target_os="none"))]
+                                        pid: work.pid,
                                         continuation: &continuation,
                                     };
                                     work.cpu.run_scheduled_memory_pause(&mut engine, &mut work.memory, budget,
@@ -1594,17 +1651,11 @@ trames_linux::IoAttempt::SocketCheckpoint(socket) => {
                     file_cache = trames_vfs::DiskReadCache::default();
                     if epoch.is_some() && done.send(Event::<C>::EpochStopped(index)).is_err() { return; }
                 }
-            })?;
-        *slot = Some(Worker::<C> {
-            send,
-            join,
-            control: None,
-            epoch: None,
-        });
-        Ok(Prepared(slot))
+            }
     }
 }
 
+#[cfg(not(target_os = "none"))]
 impl<C: Cpu> Drop for Pool<C> {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Relaxed);

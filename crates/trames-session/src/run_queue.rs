@@ -12,7 +12,10 @@ use alloc::{
 use core::{
     sync::atomic::AtomicBool, sync::atomic::AtomicU64, sync::atomic::Ordering, time::Duration,
 };
-use std::{sync::Condvar, sync::Mutex, sync::OnceLock};
+#[cfg(not(target_os = "none"))]
+use parking_lot::{Condvar as IdleSlot, Mutex as ControlLock, MutexGuard as Guard};
+#[cfg(not(target_os = "none"))]
+use std::sync::{Condvar, OnceLock};
 use trames_engine::DecodeStats;
 use trames_kernel::parked::Review;
 use trames_kernel::placement::{Claim, Reservations};
@@ -20,6 +23,12 @@ use trames_kernel::sync::binding::Binding;
 use trames_kernel::wake::idle::{Decision, Idle, Service};
 use trames_kernel::{clock::deadline::Deadline, sync::batch::Batch};
 use trames_shared::prelude::*;
+#[cfg(not(target_os = "none"))]
+use trames_shared::sync::Mutex;
+#[cfg(target_os = "none")]
+mod resident;
+#[cfg(target_os = "none")]
+use resident::{ControlLock, Guard, IdleSlot};
 use trames_shared::time::Instant;
 use trames_shared::{queue::Gate, Published};
 mod accepted;
@@ -98,13 +107,21 @@ pub(super) enum WaitState {
     },
 }
 pub(super) struct PageWait {
+    pub(super) mapping_result: Option<u64>,
     pending: Arc<trames_memory::PageWait>,
     subscription: Gate<Binding<(Arc<trames_vfs::IoSignal>, Vec<trames_vfs::IoSubscription>)>>,
 }
 impl PageWait {
     pub fn new(pending: Arc<trames_memory::PageWait>) -> Arc<Self> {
+        Self::with_result(pending, None)
+    }
+    pub fn with_result(
+        pending: Arc<trames_memory::PageWait>,
+        mapping_result: Option<u64>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             pending,
+            mapping_result,
             subscription: Default::default(),
         })
     }
@@ -976,6 +993,7 @@ struct Queues<C: Cpu> {
     gpu_peak_pending: usize,
     host_waiting: bool,
     host_wait_deadline: Option<Instant>,
+    #[cfg(not(target_os = "none"))]
     last_host_poll: Option<Instant>,
     domains: domains::Domains<C>,
     custody_waits: Vec<CustodyWait<C>>,
@@ -1028,20 +1046,21 @@ impl<C: Cpu> CustodyWait<C> {
 pub(super) struct Epoch<C: Cpu> {
     pub control: Arc<Control>,
     host_pause: Arc<core::sync::atomic::AtomicBool>,
-    queues: parking_lot::Mutex<Queues<C>>,
+    queues: ControlLock<Queues<C>>,
     #[cfg(all(test, trames_interpreter_conformance))]
     changed: parking_lot::Condvar,
-    slot_changed: [parking_lot::Condvar; 32],
-    preemption_slots: parking_lot::Mutex<preemption::Slots>,
+    slot_changed: [IdleSlot; 32],
+    preemption_slots: ControlLock<preemption::Slots>,
     #[cfg(test)]
     wake_traffic: [AtomicU64; 2],
     #[cfg(all(test, trames_interpreter_conformance))]
     host_waits: AtomicU64,
     #[cfg(all(test, trames_interpreter_conformance))]
     idle_wakes: AtomicU64,
+    #[cfg(not(target_os = "none"))]
     host_events: OnceLock<Result<Arc<trames_vfs::HostEvents>, Arc<trames_shared::io::Error>>>,
     host_error: Published<Arc<trames_shared::io::Error>>,
-    protocols: trames_shared::HostProtocols,
+    protocols: trames_shared::Protocols,
     pub io_target: Weak<dyn trames_vfs::IoWake>,
     me: Weak<Self>,
     timers: Published<Arc<trames_kernel::timers::Timers>>,
@@ -1083,7 +1102,7 @@ impl<C: Cpu> Epoch<C> {
     }
     fn configured(
         control: Arc<Control>,
-        events: Option<std::sync::mpsc::Sender<crate::workers::Event<C>>>,
+        events: Option<crate::workers::Sender<crate::workers::Event<C>>>,
         persistent: bool,
     ) -> Arc<Self> {
         let domains = domains::Domains::<C>::new(events.clone());
@@ -1091,20 +1110,21 @@ impl<C: Cpu> Epoch<C> {
         Arc::new_cyclic(|me: &Weak<Self>| Self {
             control,
             host_pause,
-            queues: parking_lot::Mutex::new(Queues::<C> {
+            queues: ControlLock::new(Queues::<C> {
                 domains,
                 ..Default::default()
             }),
             #[cfg(all(test, trames_interpreter_conformance))]
             changed: parking_lot::Condvar::new(),
-            slot_changed: core::array::from_fn(|_| parking_lot::Condvar::new()),
-            preemption_slots: parking_lot::Mutex::new(preemption::Slots::default()),
+            slot_changed: core::array::from_fn(|_| IdleSlot::default()),
+            preemption_slots: ControlLock::new(preemption::Slots::default()),
             #[cfg(test)]
             wake_traffic: core::array::from_fn(|_| AtomicU64::new(0)),
             #[cfg(all(test, trames_interpreter_conformance))]
             host_waits: AtomicU64::new(0),
             #[cfg(all(test, trames_interpreter_conformance))]
             idle_wakes: AtomicU64::new(0),
+            #[cfg(not(target_os = "none"))]
             host_events: OnceLock::new(),
             host_error: Published::new(),
             protocols: Default::default(),
@@ -1131,7 +1151,7 @@ impl<C: Cpu> Epoch<C> {
     }
     pub fn with_events(
         control: Arc<Control>,
-        events: std::sync::mpsc::Sender<crate::workers::Event<C>>,
+        events: crate::workers::Sender<crate::workers::Event<C>>,
         persistent: bool,
     ) -> Arc<Self> {
         Self::configured(control, Some(events), persistent)
@@ -1201,7 +1221,7 @@ impl<C: Cpu> Epoch<C> {
     pub(crate) fn finish_closed(&self) {
         assert!(self.control.closing());
         let lifecycle = self.lifecycle.get().expect("source completion lifecycle");
-        let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+        let result = crate::catch_unwind(core::panic::AssertUnwindSafe(|| {
             lifecycle.finish_closed(
                 self,
                 self.control.end() != Some(crate::execution_control::End::Budget),
@@ -1356,6 +1376,7 @@ impl<C: Cpu> Epoch<C> {
         self.wake_preemption(q);
         #[cfg(all(test, trames_interpreter_conformance))]
         self.changed.notify_all();
+        #[cfg(not(target_os = "none"))]
         if plan.interrupt_wait {
             if let Some(Ok(events)) = self.host_events.get() {
                 #[cfg(test)]
@@ -1975,7 +1996,7 @@ impl<C: Cpu> Epoch<C> {
     /// Dynamic resources can acquire their own locks and notify this
     /// queue. Copy only probe handles while locked. Registrations stay
     /// with the checkpoint and can still be claimed by a concurrent wake.
-    fn refresh_custody(&self, q: &mut parking_lot::MutexGuard<'_, Queues<C>>) {
+    fn refresh_custody<'a>(&'a self, mut q: Guard<'a, Queues<C>>) -> Guard<'a, Queues<C>> {
         let mut probes = Batch::Empty;
         for wait in &q.custody_waits {
             if let Some((_, clock)) = &wait.registration.clock {
@@ -1986,16 +2007,16 @@ impl<C: Cpu> Epoch<C> {
                 }
             }
         }
-        if probes.is_empty() {
-            return;
-        }
-        q.completing += 1;
-        parking_lot::MutexGuard::unlocked(q, || {
+        if !probes.is_empty() {
+            q.completing += 1;
+            drop(q);
             probes.drain(|probe| {
                 probe.refresh(|sources| self.resource_deadline(sources));
             });
-        });
-        q.completing -= 1;
+            q = self.queues.lock();
+            q.completing -= 1;
+        }
+        q
     }
 
     fn resource_deadline(&self, sources: &Resources) -> Option<u64> {
@@ -2037,7 +2058,7 @@ impl<C: Cpu> Epoch<C> {
     #[cfg(all(test, trames_interpreter_conformance))]
     pub fn take_checkpoint(&self) -> Option<Checkpoint<C>> {
         let mut q = self.queues.lock();
-        self.refresh_custody(&mut q);
+        q = self.refresh_custody(q);
         let claimed = Self::claim_checkpoint(&mut q, false);
         drop(q);
         // Subscription destruction stays outside the queue mutex.
@@ -2323,13 +2344,14 @@ impl<C: Cpu> Epoch<C> {
     pub fn take_with_engine(&self, slot: usize, engine: &mut C::Engine) -> Option<Box<Job<C>>> {
         let mut exits = ExitRequests::default();
         let mut q = self.queues.lock();
+        #[cfg(not(target_os = "none"))]
         let mut dispatched = false;
         loop {
             if self.dispatch_finished(&mut q) {
                 return None;
             }
             if !q.custody_waits.is_empty() {
-                self.refresh_custody(&mut q);
+                q = self.refresh_custody(q);
                 if self.dispatch_finished(&mut q) {
                     return None;
                 }
@@ -2358,10 +2380,13 @@ impl<C: Cpu> Epoch<C> {
                 // the resulting readiness through the original queue callback.
                 q.completing += 1;
                 drop(q);
-                let result = self.protocols.progress(&|| {
-                    trames_vfs::IoWake::host_events(self)?
-                        .ok_or_else(|| trames_shared::io::Error::other("missing host events"))
-                });
+                let result = self.protocols.progress(
+                    #[cfg(not(target_os = "none"))]
+                    &|| {
+                        trames_vfs::IoWake::host_events(self)?
+                            .ok_or_else(|| trames_shared::io::Error::other("missing host events"))
+                    },
+                );
                 q = self.queues.lock();
                 q.completing -= 1;
                 if let Err(error) = result {
@@ -2475,10 +2500,12 @@ impl<C: Cpu> Epoch<C> {
             let external = q.parked.external() || self.protocols.external();
             // Runnable work drains host events at most once per 500 us;
             // an idle executor still enters the original blocking wait now.
+            #[cfg(not(target_os = "none"))]
             let poll_due = !dispatched
                 && q.last_host_poll.is_none_or(|last| {
                     now.saturating_duration_since(last) >= Duration::from_micros(500)
                 });
+            #[cfg(not(target_os = "none"))]
             if external && !q.host_waiting && (available.is_none() || poll_due) {
                 // A parked eventfd can acquire its first native producer on
                 // another worker. Its resource metadata wakes us; initialize
@@ -2609,10 +2636,31 @@ impl<C: Cpu> Epoch<C> {
             #[cfg(all(test, trames_interpreter_conformance))]
             self.changed.notify_all();
             q.sleep_deadlines[slot] = deadline;
+            #[cfg(not(target_os = "none"))]
             if let Some(deadline) = deadline {
                 self.slot_changed[slot].wait_until(&mut q, deadline);
             } else {
                 self.slot_changed[slot].wait(&mut q);
+            }
+            #[cfg(target_os = "none")]
+            {
+                // No selected job, CPU View or queue guard crosses idle.
+                let result = trames_shared::EmbeddingWait::new().and_then(|mut wait| {
+                    wait.begin();
+                    if let Some(at) = deadline {
+                        wait.until(at);
+                    }
+                    self.slot_changed[slot].arm(wait.signal().clone());
+                    drop(q);
+                    wait.wait()
+                });
+                q = self.queues.lock();
+                self.slot_changed[slot].disarm();
+                if let Err(error) = result {
+                    let _ = self.host_error.set(Arc::new(error));
+                    self.control.close(crate::execution_control::End::Failed);
+                    self.notify(&mut q);
+                }
             }
             q.sleep_deadlines[slot] = None;
             #[cfg(all(test, trames_interpreter_conformance))]
@@ -3044,7 +3092,7 @@ impl<C: Cpu> trames_kernel::timers::TimerWake for Epoch<C> {
 impl<C: Cpu> trames_vfs::IoWake for Epoch<C> {
     fn register_protocol(
         &self,
-        protocol: Arc<dyn trames_shared::HostProtocol>,
+        protocol: Arc<dyn trames_shared::Protocol>,
     ) -> trames_shared::io::Result<()> {
         self.protocols.register(protocol, self.io_target.clone());
         self.next_deadline.store(0, Ordering::Relaxed);
@@ -3053,6 +3101,7 @@ impl<C: Cpu> trames_vfs::IoWake for Epoch<C> {
         self.notify(&mut q);
         Ok(())
     }
+    #[cfg(not(target_os = "none"))]
     fn host_events(&self) -> trames_shared::io::Result<Option<Arc<trames_vfs::HostEvents>>> {
         match self
             .host_events

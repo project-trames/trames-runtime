@@ -75,10 +75,17 @@ mod host_wait;
 pub use host_wait::{HostWait, HostWake};
 #[cfg(feature = "hosted")]
 pub use host_wait::{HostWait as EmbeddingWait, HostWake as EmbeddingWake};
+#[cfg(feature = "hosted")]
+pub fn execution_slots() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
 #[cfg(not(feature = "hosted"))]
 mod embedding;
 #[cfg(not(feature = "hosted"))]
-pub use embedding::{with_embedding, EmbeddingDriver, EmbeddingWait, EmbeddingWake};
+pub use embedding::{
+    execution_slots, executors, with_embedding, EmbeddingDriver, EmbeddingWait, EmbeddingWake,
+    Executors,
+};
 #[cfg(unix)]
 #[cfg(feature = "hosted")]
 mod peer_close;
@@ -110,10 +117,10 @@ pub use socket::{NativeSocket, MAX_BYTES_OUT, MAX_FDS_OUT};
 pub mod boottime;
 pub mod monotonic;
 
-#[cfg(feature = "hosted")]
 mod host_protocol;
+pub use host_protocol::Protocols;
 #[cfg(feature = "hosted")]
-pub use host_protocol::HostProtocols;
+pub use host_protocol::Protocols as HostProtocols;
 mod protocol;
 #[cfg(feature = "hosted")]
 pub use protocol::Protocol as HostProtocol;

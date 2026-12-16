@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Synchronous launch adapter. Worker and Guest callers keep ImageLoader
+//! Synchronous embedding launch adapter. Scheduled workers keep ImageLoader
 //! across resource waits, including the accepted interpreter and source.
 use super::*;
 
@@ -125,9 +125,9 @@ pub fn wait_for<T>(mut operation: impl FnMut() -> Result<T, ElfError>) -> Result
         };
         let wait = match &mut wait {
             Some(wait) => wait,
-            slot @ None => {
-                slot.insert(trames_shared::HostWait::new().map_err(|_| MemoryError::BackingIo(5))?)
-            }
+            slot @ None => slot.insert(
+                trames_shared::EmbeddingWait::new().map_err(|_| MemoryError::BackingIo(5))?,
+            ),
         };
         wait.begin();
         wait.retain(page.subscribe(wait.signal()));

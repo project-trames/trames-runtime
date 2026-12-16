@@ -777,15 +777,11 @@ impl<C: Cpu> Lifecycle<C> {
         }
     }
     pub(super) fn finish_retirements(&self, epoch: &Epoch<C>) -> Result<(), RuntimeError> {
-        struct Wake(std::thread::Thread);
-        impl trames_shared::IoWake for Wake {
-            fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {
-                self.0.unpark();
-            }
-        }
-        let target: Arc<dyn trames_shared::IoWake> = Arc::new(Wake(std::thread::current()));
-        let signal = trames_shared::IoSignal::new(0, Arc::downgrade(&target));
-        let _subscription = self.exit_groups.subscribe(&signal);
+        // Final drain runs only on the embedding after all execution slots
+        // have returned. Scheduled retirements keep their normal subscriptions.
+        let mut wait =
+            trames_shared::EmbeddingWait::new().map_err(|e| RuntimeError::HostIo(Arc::new(e)))?;
+        let _subscription = self.exit_groups.subscribe(wait.signal());
         let owned = self
             .tasks
             .all()
@@ -793,7 +789,7 @@ impl<C: Cpu> Lifecycle<C> {
             .map(|(_, task)| task.read().memory.coordinator_ownership().0)
             .collect();
         loop {
-            signal.reset();
+            wait.begin();
             let mut work = self.take_retirements(|_| true);
             work.extend(self.terminal_tasks(epoch));
             let mut pending = Vec::new();
@@ -809,9 +805,7 @@ impl<C: Cpu> Lifecycle<C> {
                 return Ok(());
             }
             self.publish_retirements(pending);
-            if !signal.ready() {
-                std::thread::park();
-            }
+            wait.wait().map_err(|e| RuntimeError::HostIo(Arc::new(e)))?;
         }
     }
     pub(super) fn retain_final_exit(&self, done: Done<C>) {

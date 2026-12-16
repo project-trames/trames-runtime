@@ -84,9 +84,7 @@ pub struct LoadedElfFor<A: GuestAbi> {
 #[cfg(test)]
 mod load_tests;
 
-#[cfg(not(target_os = "none"))]
 mod blocking;
-#[cfg(not(target_os = "none"))]
 pub use blocking::*;
 
 pub fn interpreter(bytes: &[u8]) -> Result<Option<&[u8]>, ElfError> {

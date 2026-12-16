@@ -66,8 +66,7 @@ impl<J: Work> Queue<J> {
                         let job = queued.job.take().unwrap();
                         // No queue mutex spans host I/O. A panic in an embedding
                         // also must not strand the remaining accepted queue.
-                        let _ =
-                            std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| job.run()));
+                        let _ = crate::catch_unwind(core::panic::AssertUnwindSafe(|| job.run()));
                     }
                 })
             {

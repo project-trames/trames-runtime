@@ -44,7 +44,7 @@ impl<C: Cpu> Lifecycle<C> {
         }
         let mut wait: Option<tasks::AdmissionWait> = None;
         let mut seen = alloc::collections::BTreeSet::new();
-        let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+        let result = crate::catch_unwind(core::panic::AssertUnwindSafe(|| {
             let mut pending = false;
             for job in &checkpoint.jobs {
                 let p = &mut *job.work.task.as_ref().unwrap().write();

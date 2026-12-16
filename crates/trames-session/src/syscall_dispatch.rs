@@ -1654,6 +1654,9 @@ fn execute_user<C: Cpu>(
                         // Keep this assignment and its timer. The next worker
                         // iteration still checks signals and memory policy before
                         // reentering the CPU; no queue lock or task move is needed.
+                        // No runnable peer on this slot. Hosted may still
+                        // donate the remainder of its host thread quantum.
+                        #[cfg(not(target_os = "none"))]
                         std::thread::yield_now();
                         break 'entry None;
                     }
@@ -1917,15 +1920,23 @@ fn execute_user<C: Cpu>(
                     ) {
                         Ok(None) => {}
                         Ok(Some(value)) => {
-                            memory.finish_mapping_edit();
+                            // The mutation already committed. End this issuer's
+                            // scope before waiting for older mapping users.
+                            let completion = memory.request_mapping_completion();
                             let elapsed = began.elapsed();
                             job.stats.live_mapping_edits += 1;
                             job.stats.live_mapping_time += elapsed;
                             if snapshot.profile {
                                 syscall_time += elapsed;
                             }
-                            work.trace.finish(&mut work.cpu, value);
                             syscalls += 1;
+                            if let Some(wait) = completion {
+                                parked = Some(crate::run_queue::WaitState::page(
+                                    crate::run_queue::PageWait::with_result(wait, Some(value)),
+                                ));
+                                break 'entry Some(SliceOutcome::Yield { instructions: 0 });
+                            }
+                            work.trace.finish(&mut work.cpu, value);
                             break 'entry None;
                         }
                         Err(wait) => {

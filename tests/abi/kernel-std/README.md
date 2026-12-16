@@ -48,7 +48,9 @@ media (audio, video and graphics), accel (including native routines), Vulkan, an
 Session in separate invocations on both bare targets. A Session dependency
 failure cannot hide a VFS failure. It always attempts
 all selected groups, preserves complete logs under target/kernel-std, and
-returns failure if any build fails. Use --target and --group to repeat an
+returns failure if any build fails. diagnostics.tsv groups errors by file and
+location across this invocation, retaining the target and group for each
+diagnostic. Use --target and --group to repeat an
 affected subset, e.g. --target x86_64-unknown-none --group linux. Unlike
 the source and feature audit this is expected to fail until the port builds.
 

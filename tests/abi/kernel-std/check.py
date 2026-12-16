@@ -3,6 +3,7 @@
 """Compile actual kernel roots independently so device errors cannot mask VFS errors."""
 import argparse
 from pathlib import Path
+import csv
 import re
 import subprocess
 import sys
@@ -31,6 +32,30 @@ def check(target, group, output):
     return result.returncode
 
 
+def diagnostics(paths, destination):
+    """Merge repeated diagnostics without dropping target-specific failures."""
+    rows = {}
+    located = re.compile(r'^(.+?):(\d+):(\d+): error(?:\[(\w+)\])?: (.*)$')
+    for target, group, path in paths:
+        for line in path.read_text(errors='replace').splitlines():
+            match = located.match(line)
+            if match:
+                source, number, column, code, message = match.groups()
+                key = source, int(number), int(column), code or '', message
+            elif line.startswith(('error:', 'error[')) and not line.startswith('error: could not compile '):
+                key = '', 0, 0, '', line
+            else:
+                continue
+            rows.setdefault(key, set()).add(f'{target}/{group}')
+    with destination.open('w', newline='') as report:
+        writer = csv.writer(report, delimiter='\t', lineterminator='\n')
+        writer.writerow(('source', 'line', 'column', 'code', 'diagnostic', 'checks'))
+        for key, checks in sorted(rows.items()):
+            writer.writerow((*key, ','.join(sorted(checks))))
+    if rows:
+        print(f'{len(rows)} distinct errors, grouped by file in {destination}')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, default=ROOT / 'target/kernel-std')
@@ -38,7 +63,10 @@ def main():
     parser.add_argument('--group', action='append', choices=GROUPS)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    results = [check(t, g, args.output) for t in args.target or TARGETS for g in args.group or GROUPS]
+    selected = [(t, g) for t in args.target or TARGETS for g in args.group or GROUPS]
+    results = [check(t, g, args.output) for t, g in selected]
+    diagnostics(((t, g, args.output / f'{t}-{g}.log') for t, g in selected),
+                args.output / 'diagnostics.tsv')
     return int(any(results))
 
 

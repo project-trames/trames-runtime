@@ -82,7 +82,7 @@ pub fn regions() {
         (17, 42)
     );
 }
-pub fn load() {
+pub fn executable() -> alloc::vec::Vec<u8> {
     let mut b = alloc::vec![0u8;124];
     b[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     for (offset, value) in [
@@ -107,6 +107,13 @@ pub fn load() {
     ] {
         b[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     }
+    b
+}
+pub fn load() {
+    let b = executable();
+    let initial = trames_elf::load_for::<Abi>(&b, ADDRESS_LIMIT as usize).unwrap();
+    assert_eq!(initial.start_entry, 0x1078);
+    drop(initial);
     let mut loader = LoaderFor::<Abi>::new(b, ADDRESS_LIMIT as usize, None, None).unwrap();
     let mut image = loader.run().unwrap().unwrap();
     assert_eq!(image.phdr, Some(0x1040));

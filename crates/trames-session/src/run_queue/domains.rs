@@ -6,8 +6,8 @@
 #![allow(clippy::vec_box)]
 use super::mm_pause::Paused;
 use super::*;
+use crate::workers::Sender;
 use core::sync::atomic::AtomicBool;
-use std::sync::mpsc::Sender;
 use trames_kernel::execution::{
     checkpoint::{Publication, Ready},
     dependencies::Dependencies,
@@ -18,7 +18,7 @@ pub(crate) struct Domain {
     paused: AtomicBool,
     memory_pause: AtomicBool,
     host_pause: Arc<AtomicBool>,
-    interrupts: Mutex<BTreeMap<usize, Active>>,
+    interrupts: ControlLock<BTreeMap<usize, Active>>,
     membarrier_registered: Option<Arc<core::sync::atomic::AtomicU32>>,
 }
 type Active = trames_kernel::execution::Lease<
@@ -41,7 +41,6 @@ impl Drop for ExecutionGuard {
             .domain
             .interrupts
             .lock()
-            .unwrap()
             .remove(&self.slot)
             .expect("original execution lease");
         active.retire();
@@ -52,7 +51,7 @@ impl ExecutionGuard {
         self.pending.load(Ordering::Relaxed)
     }
     pub fn bind_interrupt(&self, interrupt: Arc<dyn trames_engine::ExecutionInterrupt>) -> bool {
-        let mut active = self.domain.interrupts.lock().unwrap();
+        let mut active = self.domain.interrupts.lock();
         let running = active
             .get_mut(&self.slot)
             .expect("original execution lease");
@@ -89,7 +88,7 @@ impl Domain {
         pending: Arc<AtomicBool>,
         scoped: bool,
     ) -> Option<ExecutionGuard> {
-        let mut active = self.interrupts.lock().unwrap();
+        let mut active = self.interrupts.lock();
         let host_paused = self.host_pause.load(Ordering::Relaxed);
         let lease = Active::enter(&pending, scoped, self.paused(), host_paused)?;
         assert!(
@@ -104,7 +103,7 @@ impl Domain {
     }
     pub fn barrier(&self, request: &crate::barrier::Dispatch, caller: usize) {
         let mut exits = ExitRequests::default();
-        let mut active = self.interrupts.lock().unwrap();
+        let mut active = self.interrupts.lock();
         for (&slot, running) in active.iter_mut() {
             if let Some(interrupt) = running.barrier(request, slot, caller) {
                 exits.append(ExecutionRequest::Control(interrupt.clone()));
@@ -124,7 +123,7 @@ impl Domain {
         self.memory_pause.store(false, Ordering::Relaxed);
         // A CPU published before pause is kicked, including a not-yet-entered
         // CPU (the backend must latch the request). A later binder cannot enter.
-        for active in self.interrupts.lock().unwrap().values() {
+        for active in self.interrupts.lock().values() {
             let (target, parked) = active.interrupt();
             if let Some(parked) = parked {
                 parked.abort();
@@ -143,7 +142,7 @@ impl Domain {
     fn pause_mappings(&self, exits: &mut ExitRequests) {
         self.memory_pause.store(true, Ordering::Relaxed);
         self.paused.store(true, Ordering::Relaxed);
-        for active in self.interrupts.lock().unwrap().values() {
+        for active in self.interrupts.lock().values() {
             if let (Some(interrupt), _) = active.interrupt() {
                 exits.append(ExecutionRequest::Memory(interrupt.clone()));
             }
@@ -312,7 +311,7 @@ impl<C: Cpu> Domains<C> {
                     paused: AtomicBool::new(false),
                     memory_pause: AtomicBool::new(false),
                     host_pause: self.host_pause.clone(),
-                    interrupts: Mutex::new(BTreeMap::new()),
+                    interrupts: ControlLock::new(BTreeMap::new()),
                     membarrier_registered: job
                         .work
                         .syscalls
@@ -462,6 +461,7 @@ impl<C: Cpu> Domains<C> {
         }
         true
     }
+    #[cfg(not(target_os = "none"))]
     pub fn pause_memory_worker(
         &mut self,
         pid: u32,
@@ -482,7 +482,6 @@ impl<C: Cpu> Domains<C> {
             .domain
             .interrupts
             .lock()
-            .unwrap()
             .get_mut(&slot)?
             .park(|| Paused::new(pid, slot, view.take().expect("running View")))?;
         assert!(entry.parked.insert(pid, paused.clone()).is_none());
@@ -800,7 +799,7 @@ impl<C: Cpu> Domains<C> {
                 // Cancellation and a control upgrade require a cold return.
                 let entry = self.entry(peer.pid);
                 entry.parked.remove(&peer.pid);
-                if let Some(active) = entry.domain.interrupts.lock().unwrap().get_mut(&peer.slot) {
+                if let Some(active) = entry.domain.interrupts.lock().get_mut(&peer.slot) {
                     active.resume(peer, entry.domain.host_pause.load(Ordering::Relaxed));
                 }
             }
@@ -870,7 +869,7 @@ mod tests {
             paused: AtomicBool::new(false),
             memory_pause: AtomicBool::new(false),
             host_pause: Arc::default(),
-            interrupts: Mutex::default(),
+            interrupts: ControlLock::default(),
         })
     }
     #[test]
@@ -1034,7 +1033,7 @@ mod tests {
             paused: AtomicBool::new(false),
             memory_pause: AtomicBool::new(false),
             host_pause: Arc::default(),
-            interrupts: Mutex::new(BTreeMap::new()),
+            interrupts: ControlLock::new(BTreeMap::new()),
         });
         let interrupt = Arc::new(Interrupt(Default::default()));
         let guard = domain.enter(0, Arc::new(AtomicBool::new(false))).unwrap();

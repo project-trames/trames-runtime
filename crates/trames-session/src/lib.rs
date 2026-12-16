@@ -12,6 +12,18 @@ use core::fmt;
 use trames_elf::ElfError;
 use trames_linux::{GuestOutput, Linux};
 use trames_shared::prelude::*;
+// Preserve Hosted unwind containment at worker boundaries. Freestanding
+// images abort on panic and have no unwinder or catch personality.
+#[cfg(not(target_os = "none"))]
+use std::panic::catch_unwind;
+#[cfg(target_os = "none")]
+#[inline(always)]
+fn catch_unwind<F: FnOnce() -> R + core::panic::UnwindSafe, R>(
+    run: F,
+) -> Result<R, core::convert::Infallible> {
+    Ok(run())
+}
+
 mod barrier;
 mod clock;
 mod clock_sleep;
@@ -379,7 +391,7 @@ fn initial_stack_bytes<C: Cpu>(
                 let wait = match &mut wait {
                     Some(wait) => wait,
                     slot @ None => slot.insert(
-                        trames_shared::HostWait::new()
+                        trames_shared::EmbeddingWait::new()
                             .map_err(|_| trames_memory::MemoryError::BackingIo(5))?,
                     ),
                 };
@@ -751,9 +763,7 @@ impl<C: Cpu> Runtime<C> {
             terminal: None,
             metrics: RuntimeMetrics::default(),
             profile_syscalls: false,
-            cpu_count: std::thread::available_parallelism()
-                .map_or(1, |n| n.get())
-                .min(32),
+            cpu_count: trames_shared::execution_slots(),
         })
     }
     pub fn load(bytes: &[u8], argv: &[String], envp: &[String]) -> Result<Self, RuntimeError> {

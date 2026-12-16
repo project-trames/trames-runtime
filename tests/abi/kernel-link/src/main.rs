@@ -35,6 +35,7 @@ mod cgroup;
 mod cgroup_io;
 #[path = "../../../../crates/trames-session/src/devices.rs"]
 mod devices;
+mod executor;
 mod fuse_inode;
 mod gpu;
 mod identity;
@@ -63,6 +64,7 @@ mod pty_registry;
 mod region_layout;
 #[path = "../../../../crates/trames-vfs/src/resource_io.rs"]
 mod resource_io;
+mod session;
 #[path = "../../../../crates/trames-vfs/src/shared_account.rs"]
 mod shared_account;
 mod status;
@@ -111,14 +113,16 @@ core::arch::global_asm!(
 );
 
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    // Preserve a source location for a debugger without requiring any I/O.
+    let (file, line) = info.location().map_or(("", 0), |l| (l.file(), l.line()));
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        core::arch::asm!("brk #0", options(noreturn, nostack))
+        core::arch::asm!("brk #0", in("x0") file.as_ptr(), in("x1") file.len(), in("x2") line, options(noreturn, nostack))
     }
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        core::arch::asm!("ud2", options(noreturn, nostack))
+        core::arch::asm!("ud2", in("rdi") file.as_ptr(), in("rsi") file.len(), in("edx") line, options(noreturn, nostack))
     }
 }
 
@@ -191,8 +195,10 @@ pub extern "C" fn kernel_probe() -> u32 {
             network::probe();
             linux::probe();
             accel::probe();
+            executor::probe();
             gpu::probe();
             media::probe();
+            executor::session(&memory::executable());
             locals::probe();
             if arena::UNDER_GATE.load(Relaxed) {
                 182

@@ -5,15 +5,52 @@ use crate::{io, time::Instant, IoSignal, IoSubscription, IoWake, Protocol, Resou
 use alloc::{sync::Arc, vec::Vec};
 use core::cell::RefCell;
 
+/// Installed by the resident scheduler. dispatch queues an owned turn on
+/// the requested CPU and returns without running it inline. Each turn enters
+/// with its own embedding driver and remains on that CPU until return.
+/// submit queues cold I/O on an existing executor. Accepted CPU turns run exactly
+/// once. Unstarted I/O may be dropped on shutdown. Neither path creates a host thread.
+pub trait Executors: Send + Sync {
+    /// Hardware event wait for contended scheduler metadata only. Neither
+    /// operation dispatches another task or enters a scheduler lock. Observe
+    /// ready before sleeping, latch an earlier wake and tolerate spurious
+    /// returns. The owner must be able to make progress on its original CPU.
+    fn wait_control(&self, signal: &Arc<IoSignal>);
+    fn wake_control(&self, signal: &Arc<IoSignal>);
+    fn dispatch(&self, slot: usize, turn: alloc::boxed::Box<dyn FnOnce() + Send>)
+        -> io::Result<()>;
+    fn submit(&self, work: alloc::boxed::Box<dyn FnOnce() + Send>) -> io::Result<()>;
+}
+
+pub fn executors() -> Option<Arc<dyn Executors>> {
+    CURRENT
+        .with(|state| state.borrow().clone())
+        .and_then(|driver| driver.executors())
+}
+
 /// The embedding owns the event loop on this CPU. A notification racing the
 /// last readiness check must either prevent idle or wake the armed CPU.
 /// No guest task, object guard, or host descriptor is owned by this driver.
 pub trait EmbeddingDriver: IoWake {
+    fn executors(&self) -> Option<Arc<dyn Executors>> {
+        None
+    }
+    /// The bootstrap CPU is the only known slot until the platform
+    /// advertises the rest of its online set.
+    fn execution_slots(&self) -> core::num::NonZeroUsize {
+        core::num::NonZeroUsize::MIN
+    }
     fn wait(&self, signal: &Arc<IoSignal>, deadline: Option<Instant>) -> io::Result<()>;
 }
 
 crate::thread_local! {
     static CURRENT: RefCell<Option<Arc<dyn EmbeddingDriver>>> = const { RefCell::new(None) };
+}
+
+pub fn execution_slots() -> usize {
+    CURRENT
+        .with(|state| state.borrow().clone())
+        .map_or(1, |driver| driver.execution_slots().get())
 }
 
 /// Install only during the caller's synchronous turn. Nested embeddings
