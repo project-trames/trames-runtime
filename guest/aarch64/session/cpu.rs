@@ -18,6 +18,25 @@ use trames_memory::{
 };
 use trames_shared::spin::SpinLock;
 
+use super::{session::deadline_ticks, time};
+use trames_shared::time::Instant;
+#[derive(Default)]
+pub struct Timer {
+    assigned: bool,
+    quantum: Option<Instant>,
+    deadline: Option<Instant>,
+}
+impl Timer {
+    fn arm(&mut self) {
+        let quantum = *self.quantum.get_or_insert_with(|| {
+            Instant::now()
+                + core::time::Duration::from_nanos(trames_kernel::placement::FAIR_QUANTUM_NS)
+        });
+        time::arm(deadline_ticks(
+            self.deadline.map_or(quantum, |at| at.min(quantum)),
+        ));
+    }
+}
 #[derive(Default, Clone)]
 pub struct User(State);
 impl Registers for User {
@@ -108,12 +127,8 @@ impl Tables {
     }
     fn fault(&mut self, view: &View, va: u64, access: Access) -> Result<(), MemoryError> {
         // SAFETY: try_with_mapping_read covers installation and execution.
-        // This bootstrap has no foreign file mapping provider.
-        let grant = unsafe {
-            view.admit_hardware_page(va, access, Page::export, |_| {
-                Err(MemoryError::BackingIo(95))
-            })
-        }?;
+        // Imported leases retain the same resident bytes and byte domain.
+        let grant = unsafe { view.admit_hardware_page(va, access, Page::export, Page::import) }?;
         let p = grant.info.permissions;
         if (!p.read && !p.execute) || (access == Access::Write && !grant.info.writable) {
             return Err(MemoryError::Permission {
@@ -204,6 +219,12 @@ impl User {
             // this call. All registers are restored before resuming Rust.
             unsafe { enter_el0(&mut self.0, &mut fp, &mut trap) }
             let [esr, far] = trap;
+            if esr == u64::MAX {
+                time::wake();
+                super::session::preempted();
+                self.save(&fp);
+                return Ok(SliceOutcome::Yield { instructions: 0 });
+            }
             let access = match esr >> 26 {
                 0x20 => Access::Execute,
                 0x24 if esr & 64 != 0 => Access::Write,
@@ -233,6 +254,10 @@ impl User {
                 _ => Err(MemoryError::Unmapped(va)),
             };
             if let Err(error) = result {
+                super::session::diagnostic(format_args!(
+                    "pc={:#x} esr={esr:#x} va={va:#x} {error:?}",
+                    self.0.pc
+                ));
                 self.save(&fp);
                 return Err(error);
             }
@@ -251,7 +276,32 @@ impl User {
     }
 }
 impl Cpu for User {
-    type Engine = ();
+    type Engine = Timer;
+    fn begin_execution(
+        engine: &mut Timer,
+    ) -> Result<Option<Arc<dyn trames_engine::ExecutionInterrupt>>, CpuFault> {
+        engine.assigned = true;
+        Ok(None)
+    }
+    fn finish_execution(engine: &mut Timer) {
+        time::arm(0);
+        *engine = Timer::default();
+    }
+    fn set_execution_deadline(engine: &mut Timer, at: Option<Instant>) {
+        engine.deadline = at;
+    }
+    fn clock_sample() -> Option<trames_engine::ClockSample> {
+        // Session's wall, monotonic and boot samples use this same CNTVCT
+        // epoch, with no independent host suspend adjustments.
+        Some(trames_engine::ClockSample {
+            ticks: time::counter(),
+            frequency: time::frequency(),
+            includes_suspend: true,
+        })
+    }
+    fn counter_frequency() -> u64 {
+        time::frequency()
+    }
     const FEATURES: Features = Features {
         hwcap: 3,
         hwcap2: 0,
@@ -302,7 +352,7 @@ impl Cpu for User {
     fn prepare_hardware_view(view: &mut View) {
         view.enable_hardware()
     }
-    fn run(&mut self, engine: &mut (), memory: &mut Memory, budget: u64) -> SliceOutcome {
+    fn run(&mut self, engine: &mut Timer, memory: &mut Memory, budget: u64) -> SliceOutcome {
         let mut registry = Registry::default();
         if let Err(error) = Self::prepare_hardware_memory(memory, &mut registry) {
             return self.failed(error);
@@ -318,8 +368,13 @@ impl Cpu for User {
             Err(e) => self.failed(e),
         }
     }
-    fn run_parallel(&mut self, _: &mut (), view: &mut View, _: u64) -> SliceOutcome {
-        match view.try_with_mapping_read(|view| self.enter(view)) {
+    fn run_parallel(&mut self, engine: &mut Timer, view: &mut View, _: u64) -> SliceOutcome {
+        engine.arm();
+        let result = view.try_with_mapping_read(|view| self.enter(view));
+        if !engine.assigned {
+            Self::finish_execution(engine);
+        }
+        match result {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(error)) => self.failed(error),
             Err(_) => SliceOutcome::Fault(CpuFault::Host(

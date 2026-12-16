@@ -57,7 +57,9 @@ vectors:
     .endr
     b sync_entry
     .balign 128
-    .rept 7
+    b irq_entry
+    .balign 128
+    .rept 6
         b unexpected
         .balign 128
     .endr
@@ -104,7 +106,8 @@ enter_el0:
     msr elr_el1, x9
     ldr w9, [x30,#264]
     and x9, x9, #0xf0000000
-    orr x9, x9, #0x3c0
+    orr x9, x9, #0x300
+    orr x9, x9, #0x40
     msr spsr_el1, x9
     ldr x9, [x30,#272]
     msr tpidr_el0, x9
@@ -112,10 +115,17 @@ enter_el0:
     ldr x30, [x30,#240]
     eret
 
+irq_entry:
+    sub sp, sp, #256
+    xpairs stp
+    mov x9, #-1
+    b save_user
 sync_entry:
     sub sp, sp, #256
     xpairs stp
-    str x30, [sp,#240]
+    mrs x9, esr_el1
+save_user:
+    stp x30, x9, [sp,#240]
     ldr x0, [sp,#360]
     bl snapshot_fp
     ldr x30, [sp,#352]
@@ -131,9 +141,9 @@ sync_entry:
     str w9, [x30,#264]
     mrs x9, tpidr_el0
     str x9, [x30,#272]
+    ldr x10, [sp,#248]
     add sp, sp, #256
     ldr x9, [sp,#112]
-    mrs x10, esr_el1
     mrs x11, far_el1
     stp x10, x11, [x9]
     clrex

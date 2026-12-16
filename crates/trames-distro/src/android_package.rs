@@ -253,7 +253,7 @@ pub fn install_with_progress(
     }
     for (name, bytes) in payload {
         let path = format!("/{name}");
-        crate::rootfs::mkdirs(vfs, &path.as_bytes()[..path.rfind('/').unwrap()])?;
+        trames_vfs::rootfs::mkdirs(vfs, &path.as_bytes()[..path.rfind('/').unwrap()])?;
         if vfs.stat_at_flags(AT_FDCWD, path.as_bytes(), true).is_ok() {
             vfs.unlink_at(AT_FDCWD, path.as_bytes(), false)?;
         }
@@ -290,7 +290,7 @@ fn import_ext4(
     let available = vfs.capacity().available_bytes;
     while let Some(path) = pending.pop() {
         let guest = [prefix.as_bytes(), path.as_ref()].concat();
-        crate::rootfs::mkdirs(vfs, &guest)?;
+        trames_vfs::rootfs::mkdirs(vfs, &guest)?;
         directories.push((guest.clone(), fs.symlink_metadata(&path)?));
         for entry in fs.read_dir(&path)? {
             let entry = entry?;

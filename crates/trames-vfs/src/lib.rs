@@ -210,6 +210,7 @@ pub use pty::{
 };
 pub use trames_kernel_files::terminal;
 pub use trames_kernel_files::timerfd;
+pub mod rootfs;
 mod storage;
 pub use storage::provider as disk_provider;
 #[cfg(test)]

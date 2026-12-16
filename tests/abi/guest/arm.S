@@ -172,6 +172,22 @@ _start:
     b.ne fail
     subs x22, x22, #1
     b.ne 1b
+#ifdef SESSION_BOOT
+    // No SVC in this interval. Exercise asynchronous restore with all 32
+    // vector registers live, then run the same scalar, TLS and FP checks.
+    cmp w21, #19
+    b.ne 4f
+    mrs x19, cntfrq_el0
+    lsr x19, x19, #6
+    mrs x22, cntvct_el0
+3:
+    isb
+    mrs x23, cntvct_el0
+    sub x23, x23, x22
+    cmp x23, x19
+    b.lo 3b
+4:
+#endif
     mrs x0, tpidr_el0
     mov x1, #0x4321
     cmp x0, x1

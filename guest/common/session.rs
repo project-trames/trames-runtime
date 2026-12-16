@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Trusted single-CPU Session boot. No EL0 mappings or syscall services
-//! are supplied by the monitor. The only MMIO is the terminal result.
+//! are supplied by the monitor. The board provides a physical entropy page.
 use super::{cpu, time, DIRECT};
 use alloc::sync::Arc;
 use core::{
     num::NonZeroUsize,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
-use trames_session::{MemoryLimits, Runtime, RuntimeOptions};
+use trames_session::{MemoryLimits, RuntimeOptions};
+#[path = "launch.rs"]
+mod launch;
 use trames_shared::{spin::Preemption, time::Instant, CpuEvents, Resident};
 #[path = "arena.rs"]
 #[allow(dead_code)]
@@ -18,6 +20,11 @@ mod counter;
 const BOOT_ARENA: usize = DIRECT as usize + 0x190000;
 const HEADER: usize = DIRECT as usize + 0x100000;
 pub(super) static PREEMPT: Preemption = Preemption::new();
+static WAITS: AtomicUsize = AtomicUsize::new(0);
+static PREEMPTIONS: AtomicUsize = AtomicUsize::new(0);
+pub(super) fn preempted() {
+    PREEMPTIONS.fetch_add(1, Relaxed);
+}
 static FAULTS: AtomicUsize = AtomicUsize::new(0);
 pub(super) fn faulted() {
     FAULTS.fetch_add(1, Relaxed);
@@ -36,11 +43,18 @@ pub fn trames_guest_preemption() -> &'static Preemption {
 unsafe extern "C" {
     fn leave_vm(a: u64, b: u64, c: u64, code: u64) -> !;
 }
-fn finish(code: u64) -> ! {
+pub(super) fn finish(code: u64) -> ! {
     // SAFETY: terminal MMIO. The monitor destroys the CPU on this exit.
-    unsafe { leave_vm(FAULTS.load(Relaxed) as u64, 0, 0, code) }
+    unsafe {
+        leave_vm(
+            FAULTS.load(Relaxed) as u64,
+            PREEMPTIONS.load(Relaxed) as u64,
+            WAITS.load(Relaxed) as u64,
+            code,
+        )
+    }
 }
-fn diagnostic(message: core::fmt::Arguments<'_>) {
+pub(super) fn diagnostic(message: core::fmt::Arguments<'_>) {
     use core::fmt::Write;
     struct Text(usize);
     impl Write for Text {
@@ -74,6 +88,12 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     }
     finish(0xbad3)
 }
+pub(super) fn deadline_ticks(at: Instant) -> u64 {
+    let epoch = counter::epoch();
+    epoch
+        .checked_after(epoch.origin(), at.since_boot())
+        .unwrap_or(u64::MAX)
+}
 struct Events;
 impl CpuEvents for Events {
     fn current(&self) -> usize {
@@ -82,25 +102,14 @@ impl CpuEvents for Events {
     fn interrupt(&self, _: usize) {
         finish(0xbad4)
     }
-    fn sleep(&self, _: Option<Instant>) {
-        finish(0xbad5)
+    fn sleep(&self, deadline: Option<Instant>) {
+        let Some(at) = deadline else {
+            // No external event source in the single-CPU RAM launch.
+            finish(0xbad5)
+        };
+        WAITS.fetch_add(1, Relaxed);
+        time::sleep(deadline_ticks(at));
     }
-}
-#[unsafe(no_mangle)]
-pub fn trames_guest_entropy(bytes: &mut [u8]) -> Result<(), trames_shared::entropy::Unavailable> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let at = NEXT
-        .try_update(Relaxed, Relaxed, |pos| {
-            pos.checked_add(bytes.len()).filter(|end| *end <= 4096)
-        })
-        .map_err(|_| trames_shared::entropy::Unavailable)?;
-    // SAFETY: monitor initializes a fresh private entropy page for each VM.
-    unsafe {
-        bytes
-            .as_mut_ptr()
-            .copy_from_nonoverlapping((HEADER + 4096 + at) as *const u8, bytes.len())
-    }
-    Ok(())
 }
 fn word(index: usize) -> u64 {
     // SAFETY: validated launch header in permanently mapped supervisor RAM.
@@ -108,6 +117,7 @@ fn word(index: usize) -> u64 {
 }
 #[unsafe(no_mangle)]
 extern "C" fn start_session() -> ! {
+    time::init();
     counter::init(time::frequency(), time::counter(), word(1));
     let memory = word(2);
     let base = (DIRECT + word(5)) as usize;
@@ -117,10 +127,10 @@ extern "C" fn start_session() -> ! {
     // three intervals are exclusive, aligned and initially zero filled.
     unsafe { arena::extend(base, base + (2 << 20), base + (2 << 20)..large, large..end) }
     let mut key = [0; 16];
-    trames_guest_entropy(&mut key).unwrap();
+    trames_shared::entropy::fill(&mut key).unwrap();
     assert!(trames_kernel::hash::initialize(key));
-    // SAFETY: trusted launcher places one immutable ELF before the heap.
-    let elf =
+    // SAFETY: trusted launcher places one immutable input before the heap.
+    let image =
         unsafe { core::slice::from_raw_parts((DIRECT + word(3)) as *const u8, word(4) as usize) };
     let board = Resident::new(NonZeroUsize::MIN, Arc::new(Events));
     let status = board
@@ -129,39 +139,42 @@ extern "C" fn start_session() -> ! {
                 memory_limits: MemoryLimits::configured(None, Some(memory as _)).unwrap(),
                 ..Default::default()
             };
-            let mut session = Runtime::<cpu::User>::load_with_options(
-                elf,
-                &["init".into()],
-                &[],
-                trames_vfs::Vfs::default(),
-                options,
-            )
-            .unwrap_or_else(|err| {
+            let mut output = trames_linux::CapturedOutput::default();
+            let mut session = launch::load(image, options, &output).unwrap_or_else(|err| {
                 diagnostic(format_args!("{err}"));
                 finish(0xbad6)
             });
-            let mut output = trames_linux::CapturedOutput::default();
             let exit = session.run(&mut output, u64::MAX).unwrap_or_else(|err| {
                 diagnostic(format_args!("{err}"));
                 finish(0xbad7)
             });
-            let bytes = output.stdout.snapshot();
-            // SAFETY: only this boot CPU writes the bounded result window.
-            unsafe {
-                (HEADER as *mut u64).add(7).write(bytes.len() as u64);
-                (HEADER as *mut u8)
-                    .add(64)
-                    .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len().min(512 - 64));
-            }
-            exit.code
+            (
+                exit.code,
+                output.stdout.snapshot(),
+                output.stderr.snapshot(),
+            )
         })
         .unwrap();
-    finish(status as u64)
+    let (code, stdout, stderr) = status;
+    // SAFETY: immutable output allocations remain live through the terminal
+    // MMIO. Their physical ranges are validated before the monitor reads them.
+    for (slot, bytes) in [(7, &stdout), (9, &stderr)] {
+        let address = if bytes.is_empty() {
+            0
+        } else {
+            bytes.as_ptr() as u64 - DIRECT
+        };
+        unsafe {
+            (HEADER as *mut u64).add(slot).write(bytes.len() as u64);
+            (HEADER as *mut u64).add(slot + 1).write(address);
+        }
+    }
+    finish(code as u64)
 }
 
 use alloc::alloc::{alloc_zeroed, dealloc};
 use core::{alloc::Layout, ptr::NonNull};
-use trames_memory::{HardwareStorage, MemoryError};
+use trames_memory::{HardwareStorage, MemoryError, SharedMapping};
 #[repr(C, align(4096))]
 struct Frame([u8; 4096]);
 const PAGE: Layout = Layout::new::<Frame>();
@@ -172,6 +185,28 @@ impl Page {
         NonNull::new(unsafe { alloc_zeroed(PAGE) })
             .map(Self)
             .ok_or(MemoryError::Limit)
+    }
+    pub(super) fn import(mapping: SharedMapping) -> Result<Arc<dyn HardwareStorage>, MemoryError> {
+        let ptr = mapping.pointer() as usize;
+        let len = PAGE.size();
+        let offset = mapping.allocation_offset();
+        if !ptr.is_multiple_of(len)
+            || offset
+                .checked_add(len)
+                .is_none_or(|n| n > mapping.allocation_len())
+            || (mapping.allocation_pointer() as usize).checked_add(offset) != Some(ptr)
+        {
+            return Err(MemoryError::InvalidRange);
+        }
+        let in_pool = |start: usize, end: usize| {
+            ptr >= start && ptr.checked_add(len).is_some_and(|last| last <= end)
+        };
+        if !in_pool(BOOT_ARENA, BOOT_ARENA + 0x20000)
+            && !in_pool((DIRECT + word(5)) as usize, (DIRECT + word(2)) as usize)
+        {
+            return Err(MemoryError::BackingIo(95));
+        }
+        Ok(Arc::new(Imported(mapping)))
     }
     pub(super) fn export(data: Option<&[u8]>) -> Result<Arc<dyn HardwareStorage>, MemoryError> {
         let page = Self::new()?;
@@ -204,6 +239,26 @@ unsafe impl HardwareStorage for Page {
     }
     fn physical_address(&self) -> u64 {
         self.pointer() as u64 - DIRECT
+    }
+    fn begin_host_access(&self) {}
+    fn end_host_access(&self) {}
+}
+
+/// Keep the original resident page (including its quota and any external
+/// publication token) for as long as a hardware entry can refer to it.
+struct Imported(SharedMapping);
+// SAFETY: same stopped-EL0 exclusion as Page. Import accepts only complete
+// aligned resident pages from our RAM pools. Permissions remain with the
+// original SharedPage and the fault admission, including read-only storage.
+unsafe impl HardwareStorage for Imported {
+    fn pointer(&self) -> *mut u8 {
+        self.0.pointer()
+    }
+    fn physical_address(&self) -> u64 {
+        self.pointer() as u64 - DIRECT
+    }
+    fn shared_mapping(&self) -> Option<SharedMapping> {
+        Some(self.0.clone())
     }
     fn begin_host_access(&self) {}
     fn end_host_access(&self) {}

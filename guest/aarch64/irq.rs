@@ -12,8 +12,7 @@ const RECALL: u64 = 32;
 const STORE: u64 = 35;
 const TTY: u64 = 36;
 const NETWORK: u64 = 37;
-const TIMER: u64 = 27;
-const SGI: u64 = 1;
+use super::gic::{self, wait_clear, write, SGI, TIMER};
 
 fn cores() -> usize {
     // SAFETY: immutable supervisor-only boot record.
@@ -30,26 +29,6 @@ fn record(index: usize) {
     unsafe { p.write_volatile(p.read_volatile() + 1) }
 }
 
-fn write(addr: usize, value: u32) {
-    // SAFETY: fixed GIC device windows, 32-bit aligned register.
-    unsafe { (addr as *mut u32).write_volatile(value) }
-}
-
-fn read(addr: usize) -> u32 {
-    // SAFETY: fixed GIC device windows, 32-bit aligned register.
-    unsafe { (addr as *const u32).read_volatile() }
-}
-
-fn wait_clear(addr: usize, mask: u32) {
-    for _ in 0..10000 {
-        if read(addr) & mask == 0 {
-            return;
-        }
-        core::hint::spin_loop();
-    }
-    finish(0xbad7)
-}
-
 #[no_mangle]
 extern "C" fn init_irq() {
     let n = cores();
@@ -57,13 +36,7 @@ extern "C" fn init_irq() {
         return;
     }
     assert!(n <= 2 && smp::cpu() < n);
-    // SAFETY: initial EL1 setup. Disable the local source before enabling
-    // Group 1 delivery. CPU IDs use only Aff0 in this boot topology.
-    let hz: u64;
-    unsafe {
-        asm!("msr cntv_ctl_el0, xzr", "msr ICC_SRE_EL1, {one}", "isb",
-             "mrs {hz}, cntfrq_el0", one=in(reg) 1u64, hz=out(reg) hz, options(nostack));
-    }
+    let hz = gic::enable();
     let ticks = (hz * FAIR_QUANTUM_NS).div_ceil(1_000_000_000);
     assert!(ticks != 0 && ticks <= i32::MAX as u64);
     // SAFETY: per-CPU clock values, immutable after this point.
@@ -74,8 +47,7 @@ extern "C" fn init_irq() {
         report(1).write(hz);
     }
     if smp::cpu() == 0 {
-        write(DIST, 0x12);
-        wait_clear(DIST, 1 << 31);
+        gic::distributor(DIST);
         // SAFETY: optional edge-triggered SPI, routed by Aff0. The
         // provider sends only after both CPUs have entered the guest.
         unsafe {
@@ -116,29 +88,7 @@ extern "C" fn init_irq() {
             }
         }
     }
-    let redist = (0..n)
-        .map(|i| REDIST + i * 0x20000)
-        .find(|r| {
-            // SAFETY: GICR_TYPER is an aligned 64-bit device register.
-            let ty = unsafe { ((*r + 8) as *const u64).read_volatile() };
-            ty >> 32 == smp::cpu() as u64
-        })
-        .unwrap_or_else(|| finish(0xbad8));
-    write(redist + 0x14, 0);
-    wait_clear(redist + 0x14, 4);
-    let local = redist + 0x10000;
-    let lines = (1 << TIMER) | (1 << SGI);
-    write(local + 0x80, lines);
-    write(local + 0x400, 0x80808080);
-    write(local + 0x418, 0x80808080);
-    write(local + 0x100, lines);
-    wait_clear(redist, 8);
-    // SAFETY: EL1 owns PMR, EOI mode and the Group 1 enable.
-    unsafe {
-        asm!("dsb sy", "msr ICC_PMR_EL1, {mask}", "msr ICC_CTLR_EL1, xzr",
-             "msr ICC_IGRPEN1_EL1, {one}", "isb",
-             mask=in(reg) 255u64, one=in(reg) 1u64, options(nostack));
-    }
+    gic::local(REDIST, n, smp::cpu());
 }
 
 // Only the local CPU updates its deadlines. IRQs are masked at EL1.
@@ -159,13 +109,7 @@ static CLOCK: [Deadlines; 2] = [const {
     }
 }; 2];
 
-pub fn ticks() -> u64 {
-    let value;
-    // SAFETY: synchronized read of the Guest virtual counter.
-    unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) value, options(nostack)) }
-    value
-}
-
+pub use super::gic::ticks;
 pub fn hz() -> u64 {
     // SAFETY: constant after local GIC initialization.
     unsafe { report(1).read() }
@@ -180,16 +124,7 @@ fn program(cpu: usize) {
         .filter(|&at| at != 0)
         .min()
         .unwrap_or(0);
-    // SAFETY: this CPU owns CNTV. An overdue absolute deadline raises
-    // the PPI immediately on return to EL0 or on entry to WFI.
-    unsafe {
-        if next == 0 {
-            asm!("msr cntv_ctl_el0, xzr", "isb", options(nostack));
-        } else {
-            asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
-                 in(reg) next, in(reg) 1u64, options(nostack));
-        }
-    }
+    gic::program(next);
 }
 
 pub fn interval_deadline(due: u64) {
@@ -289,7 +224,7 @@ fn wait(idle: bool) {
     // SAFETY: PSTATE.I stays set. A pending enabled interrupt wakes WFI
     // even if sent between publishing idle and entering this instruction.
     // A stale PPI or unrelated wake simply rechecks the run queue.
-    unsafe { asm!("dsb sy", "wfi", "isb", options(nostack)) }
+    gic::idle();
     if acknowledge(false, idle) == Action::Freeze {
         assert!(idle);
         super::schedule::freeze_idle();
@@ -338,9 +273,7 @@ extern "C" fn dispatch_irq() -> Action {
 
 fn acknowledge(user: bool, idle: bool) -> Action {
     assert!(cores() != 0 && !smp::pin().disabled());
-    let id: u64;
-    // SAFETY: read the Group 1 acknowledge register exactly once.
-    unsafe { asm!("mrs {}, ICC_IAR1_EL1", out(reg) id, options(nostack)) }
+    let id = gic::acknowledge();
     let mut expired = false;
     let mut task_due = false;
     let mut interval_due = false;
@@ -396,8 +329,7 @@ fn acknowledge(user: bool, idle: bool) -> Action {
         }
         _ => finish(0xbada),
     };
-    // SAFETY: source is inactive; EOImode=0 also deactivates the PPI.
-    unsafe { asm!("msr ICC_EOIR1_EL1, {}", "isb", in(reg) id, options(nostack)) }
+    gic::complete(id);
     // No active GIC interrupt, preemption pin or scheduler guard may
     // span an external return. The memory owner rechecks under SPACE.
     if id == TTY || id == NETWORK {

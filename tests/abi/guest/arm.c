@@ -247,9 +247,17 @@ static void *interrupt(void *unused) {
 // One read-only supervisor page per single-vCPU dynamic launch.
 // The provider only replaces it while that vCPU is stopped.
 static bool launch_device(unsigned char *ram, uint64_t address) {
-    if (ram_size > RAM && address == ENDPOINT + 48) {
+#ifdef SESSION_BOOT
+    const size_t entropy = 0x101000;
+#else
+    const size_t entropy = 0x132000;
+#endif
+    if (address == ENDPOINT + 48) {
+#ifndef SESSION_BOOT
+        if (ram_size <= RAM) return false;
+#endif
         for (int i = 0; i < 4096; i += 256)
-            if (getentropy(ram + 0x132000 + i, 256)) exit(2);
+            if (getentropy(ram + entropy + i, 256)) exit(2);
         return true;
     }
     if (listener >= 0 && address == ENDPOINT + 64) {
@@ -605,9 +613,10 @@ static bool snapshot(int fd, unsigned char *ram, off_t start, off_t end) {
 }
 
 #ifdef SESSION_BOOT
-// Same single-CPU HVF/KVM monitor, no launch devices or syscall handling.
-// A fresh page of entropy and wall clock are supplied at boot, never saved.
-static int session_boot(const char *path, unsigned scenario) {
+// Single-CPU HVF/KVM monitor. Linux syscalls stay inside Session.
+// The private entropy device also serves page refills after boot.
+static int session_boot(const char *path, unsigned scenario, bool capture) {
+    gic = true;
     unsigned char *memory = allocate_ram(false);
     FILE *image = fopen(path, "rb");
     if (!image || memory == MAP_FAILED) return 2;
@@ -627,40 +636,53 @@ static int session_boot(const char *path, unsigned scenario) {
         memcpy(user + i + 8, &scenario, 4);
     }
     header[1] = t.tv_sec * UINT64_C(1000000000) + t.tv_nsec;
-    for (unsigned i = 0; i < 4096; i += 256)
-        if (getentropy(memory + 0x101000 + i, 256)) return 2;
+    if (!launch_device(memory, ENDPOINT + 48)) return 2;
     uint64_t elapsed;
     alarm(20);
     uint32_t code = run(memory, &elapsed);
     alarm(0);
     uint64_t *report = header + 64;
-    printf("Session exit=%u a=%#llx b=%#llx c=%#llx bytes=%llu ns=%llu\n",
+    printf("Session exit=%u faults=%llu preempt=%llu idle=%llu bytes=%llu ns=%llu\n",
            code, (unsigned long long)report[0], (unsigned long long)report[1],
            (unsigned long long)report[2], (unsigned long long)header[7],
            (unsigned long long)elapsed);
-    if (code >= 0xbad0) fprintf(stderr, "%.*s\n", 3072, memory + 0x100400);
+    if (code >= 128 && memory[0x100400]) fprintf(stderr, "%.*s\n", 3072, memory + 0x100400);
     if (code == 0xbad2) {
         uint64_t off = report[0] - UINT64_C(0xffff000000000000);
         if (off < RAM && report[1] <= RAM - off && report[1] < 4096)
             fprintf(stderr, "panic at %.*s:%llu\n", (int)report[1], memory + off,
                     (unsigned long long)report[2]);
     }
-    if (report[3] != code || !report[0]) return 1;
-    if (scenario) return code == 139 && !header[7] ? 0 : 1;
+    if (report[3] != code || code > 255) return 1;
+    for (unsigned i = 7; i <= 9; i += 2)
+        if (header[i+1] > RAM || header[i] > RAM - header[i+1]) return 2;
+    if (capture) {
+        printf("CAPTURE %u %llu %llu\n", code, (unsigned long long)header[7],
+               (unsigned long long)header[9]);
+        for (unsigned i = 7; i <= 9; i += 2)
+            if (fwrite(memory + header[i+1], 1, header[i], stdout) != header[i]) return 2;
+        return fflush(stdout) ? 2 : 0;
+    }
+    if (!report[0] || header[9]) return 1;
+    if (scenario == 19) {
+        if (report[1] < 2) return 1;
+    } else if (scenario) return code == 139 && !header[7] ? 0 : 1;
     // No new translation fault per getpid in the 4096-call loop.
     return code == 37 && report[0] < 4096 && header[7] == 12 &&
-           !memcmp(memory + 0x100040, "Trames init\n", 12) ? 0 : 1;
+           !memcmp(memory + header[8], "Trames init\n", 12) ? 0 : 1;
 }
 #endif
 
 int main(int argc, char **argv) {
 #ifdef SESSION_BOOT
-    if (argc == 2) return session_boot(argv[1], 0);
+    if (argc == 2) return session_boot(argv[1], 0, false);
     if (argc != 3) return 2;
+    if (!strcmp(argv[2], "--capture")) return session_boot(argv[1], 0, true);
     const char *cases[] = { [2]="none", [3]="unmapped", [4]="nx", [5]="ro",
-                            [16]="kernel-read", [17]="kernel-write", [18]="kernel-exec" };
+                            [16]="kernel-read", [17]="kernel-write", [18]="kernel-exec",
+                            [19]="preempt-fp" };
     for (unsigned i = 0; i < sizeof(cases)/sizeof(*cases); ++i)
-        if (cases[i] && !strcmp(cases[i], argv[2])) return session_boot(argv[1], i);
+        if (cases[i] && !strcmp(cases[i], argv[2])) return session_boot(argv[1], i, false);
     return 2;
 #endif
     tty = argc == 3 && !strcmp(argv[2], "--tty");

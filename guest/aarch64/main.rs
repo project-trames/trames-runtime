@@ -13,9 +13,13 @@ use trames_kernel::sync::guest::Preemption;
 mod arena;
 #[path = "../common/image.rs"]
 mod boot;
+#[path = "../common/counter.rs"]
+mod counter;
+mod entropy;
 #[path = "../common/exec.rs"]
 mod exec;
 mod files;
+mod gic;
 mod interval;
 mod irq;
 mod memory;
@@ -26,13 +30,12 @@ mod root;
 mod schedule;
 mod smp;
 mod system_info;
-#[path = "../common/counter.rs"]
-mod counter;
 mod time;
 #[path = "../common/window.rs"]
 mod window;
 
 // EL1 device aliases live above the entire dynamic user window.
+const ENTROPY: usize = 0x132000;
 const BOOT_ARENA: usize = 0x190000;
 const ENDPOINT: u64 = 512 << 20;
 static PREEMPT: Preemption = Preemption::new();
