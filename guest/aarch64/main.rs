@@ -37,7 +37,9 @@ mod window;
 
 // EL1 device aliases live above the entire dynamic user window.
 const ENTROPY: usize = 0x132000;
-const BOOT_ARENA: usize = 0x190000;
+fn boot_memory() -> core::ops::Range<usize> {
+    0x190000..0x1b0000
+}
 const ENDPOINT: u64 = 512 << 20;
 static PREEMPT: Preemption = Preemption::new();
 // The same privileged CPU identity as scheduler and preemption state.

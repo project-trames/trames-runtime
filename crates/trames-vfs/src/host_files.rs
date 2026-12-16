@@ -189,7 +189,6 @@ impl HostEdit {
             return Err(Errno(21));
         }
         let previous_next = fs.next_inode;
-        let previous_inodes = fs.inodes.len();
         let mut old = self.node.borrow_mut();
         let Content::File(data) = &old.content else {
             return Err(Errno(21));
@@ -288,7 +287,7 @@ impl HostEdit {
                 fs.paths.remove(&self.path.key);
             }
             fs.next_inode = previous_next;
-            fs.inodes.truncate(previous_inodes);
+            fs.inodes.pop(); // Discard the staged registration after any admission sweep.
             return Err(error);
         }
         let inode = staged.borrow().inode;

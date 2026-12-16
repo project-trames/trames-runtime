@@ -254,8 +254,9 @@ pub fn kernel_log_capacity() -> usize {
 pub const MAX_FILE_WRITE: usize = 8 * 1024 * 1024;
 use trames_kernel_files::open::{self, Resolve};
 pub use trames_kernel_files::open::{OpenHow, MAX_PATH};
-pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
-pub const MAX_NODES: usize = 1024;
+/// Representation limits for memory stores without a platform RAM size.
+pub const MAX_FILE_BYTES: usize = isize::MAX as usize;
+pub const MAX_NODES: usize = MAX_FILE_BYTES / core::mem::size_of::<Inode>();
 /// Initial RLIMIT_NOFILE soft limit (Linux INR_OPEN_CUR). Applications can
 /// raise it to their hard limit without changing the system-wide ceiling.
 pub const DEFAULT_NOFILE_SOFT: u32 = 1024;
@@ -816,8 +817,12 @@ impl Filesystem {
     fn admit_inode(&mut self) -> Result<()> {
         // Dead weak registrations cannot exhaust the live inode quota. Collect
         // only at the allocation boundary, never scan the whole image per memfd.
-        if self.inodes.len() >= self.limits.nodes {
+        if self.inodes.len() >= self.limits.nodes || self.inodes.len() == self.inodes.capacity() {
             self.inodes.retain(|node| node.strong_count() != 0);
+            // With high turnover, leave room for the next group of admissions.
+            let live = self.inodes.len();
+            let spare = live.min(self.limits.nodes.saturating_sub(live));
+            self.inodes.try_reserve(spare).map_err(|_| Errno(12))?;
         }
         if self.inodes.len() >= self.limits.nodes {
             return Err(Errno(28));
@@ -1393,15 +1398,20 @@ mod tests {
     #[test]
     fn append_null_and_storage_limit() {
         let mut v = Vfs::default();
+        v.set_storage_limits(StorageLimits {
+            file_bytes: 16 << 20,
+            ..StorageLimits::memory()
+        })
+        .unwrap();
         let fd = v.open_at(AT_FDCWD, b"/new", 0x441, 0o644).unwrap();
         v.write(fd, b"a").unwrap();
         v.seek(fd, 0, 0).unwrap();
         v.write(fd, b"b").unwrap();
         let read = v.open_at(AT_FDCWD, b"/new", 0, 0).unwrap();
         assert_eq!(v.read(read, 9).unwrap(), b"ab");
-        v.seek(fd, MAX_FILE_BYTES as i64, 0).unwrap(); // append resets position, so test a separate descriptor.
+        v.seek(fd, 16 << 20, 0).unwrap(); // append resets position, so test a separate descriptor.
         let plain = v.open_at(AT_FDCWD, b"/new", 1, 0).unwrap();
-        v.seek(plain, MAX_FILE_BYTES as i64, 0).unwrap();
+        v.seek(plain, 16 << 20, 0).unwrap();
         assert_eq!(v.write(plain, b"x"), Err(Errno(28)));
         assert_eq!(v.allocated_bytes(), 2);
         let null = v.open_at(AT_FDCWD, b"/dev/null", 2, 0).unwrap();
@@ -1412,7 +1422,12 @@ mod tests {
     #[test]
     fn imports_do_not_leave_partial_directories_at_the_node_limit() {
         let mut v = Vfs::default();
-        for index in 0..MAX_NODES - 3 {
+        v.set_storage_limits(StorageLimits {
+            nodes: 1024,
+            ..StorageLimits::memory()
+        })
+        .unwrap();
+        for index in 0..1024 - 3 {
             v.import_file(format!("/f{index}").as_bytes(), Vec::new())
                 .unwrap();
         }

@@ -67,7 +67,7 @@ pub fn install_in(
     let capacity = vfs.capacity();
     let limit = capacity
         .budget_bytes
-        .saturating_add(capacity.node_limit as u64 * (MAX_PATH as u64 + 1024));
+        .saturating_add((capacity.node_limit as u64).saturating_mul(MAX_PATH as u64 + 1024));
     let mut snapshot = temporary_in(temporary_directory)?;
     if source.is_dir() {
         if expected.is_some() {

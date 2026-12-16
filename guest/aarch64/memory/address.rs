@@ -80,8 +80,7 @@ fn index_bytes(bytes: usize) -> usize {
 const ARCHIVE: usize = (sparse::GRANT + sparse::BYTES) as usize;
 const ARCHIVE_MAX: usize = (1usize << 36) - ARCHIVE;
 const TABLES: u64 = 400 << 20;
-const SMALL_HEAP: usize = 412 << 20;
-const HEAP: usize = 414 << 20;
+const HEAP: usize = 412 << 20;
 const EXTENDED_END: u64 = 510 << 20;
 pub(crate) fn usage() -> (usize, usize, usize, usize, usize, usize) {
     let (shared, indices) = frames::shmem_bytes();
@@ -130,7 +129,7 @@ pub const STACK_SIZE: usize = trames_kernel::image::DEFAULT_STACK as usize;
 const _: () = assert!(
     BASE + SIZE <= KERNEL_TEXT
         && KERNEL_TEXT + BLOCK <= TABLES
-        && TABLES + ENTRIES as u64 * 8 <= SMALL_HEAP as u64
+        && TABLES + ENTRIES as u64 * 8 <= HEAP as u64
         && EXTENDED_END <= crate::ENDPOINT
         && crate::irq::REDIST as u64 + BLOCK <= INDEX as u64
         && ARCHIVE.is_multiple_of(1 << 30)
@@ -167,12 +166,7 @@ pub(super) fn init() {
         }
         sparse::initialize(0);
         context::init(archive);
-        crate::arena::extend(
-            SMALL_HEAP,
-            HEAP,
-            HEAP..HEAP + (56 << 20),
-            HEAP + (56 << 20)..EXTENDED_END as usize,
-        );
+        crate::arena::extend(HEAP..EXTENDED_END as usize);
     }
 }
 pub fn bank() -> usize {

@@ -26,6 +26,14 @@ pub fn trames_guest_cpu() -> usize {
 pub fn trames_guest_preemption() -> &'static Preemption {
     smp::pin()
 }
+fn boot_memory() -> core::ops::Range<usize> {
+    #[repr(align(4096))]
+    struct Boot([u8; 128 << 10]);
+    static mut AREA: Boot = Boot([0; 128 << 10]);
+    // SAFETY: only the boot allocator uses this static. No references escape.
+    let base = unsafe { (&raw mut AREA.0) as usize };
+    base..base + (128 << 10)
+}
 fn boot_cpu() -> bool {
     !smp::secondary()
 }

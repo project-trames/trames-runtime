@@ -105,5 +105,44 @@ fn failed_install_restores_umask() {
         index.push(entry(b"loop", kind)).unwrap();
         assert!(index.install(&mut Cursor::new(b"short"), &mut vfs).is_err());
         assert_eq!(vfs.set_umask(0), 0o127);
+        assert_eq!(vfs.stat_at(AT_FDCWD, b"/loop"), Err(trames_vfs::Errno(2)));
     }
+}
+
+#[test]
+fn memory_root_grows_past_small_images_and_honors_live_quotas() {
+    use trames_vfs::{Errno, StorageLimits};
+    let mut vfs = Vfs::default();
+    let bytes = (16 << 20) + 1;
+    vfs.import_file(b"/large", vec![7; bytes]).unwrap();
+    for i in 0..1100 {
+        vfs.import_file(format!("/f{i}").as_bytes(), Vec::new())
+            .unwrap();
+    }
+    let used = vfs.capacity();
+    assert_eq!(used.used_bytes, bytes as u64);
+    let limits = StorageLimits {
+        file_bytes: used.used_bytes,
+        nodes: used.nodes_used,
+    };
+    vfs.set_storage_limits(StorageLimits {
+        nodes: 300_000,
+        ..limits
+    })
+    .unwrap();
+    assert_eq!(
+        vfs.set_storage_limits(StorageLimits {
+            file_bytes: 1,
+            ..limits
+        }),
+        Err(Errno(28))
+    );
+    vfs.set_storage_limits(limits).unwrap();
+    let held = vfs.open_at(AT_FDCWD, b"/f0", 0, 0).unwrap();
+    vfs.unlink_at(AT_FDCWD, b"/f0", false).unwrap();
+    assert_eq!(vfs.import_file(b"/other", Vec::new()), Err(Errno(28)));
+    vfs.close(held).unwrap();
+    assert_eq!(vfs.import_file(b"/other", vec![1]), Err(Errno(28)));
+    vfs.import_file(b"/other", Vec::new()).unwrap();
+    assert_eq!(vfs.capacity().nodes_used, limits.nodes);
 }

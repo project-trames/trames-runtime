@@ -4,8 +4,7 @@
 //! address-space activation and the user register/exception boundary.
 use super::{
     arch,
-    session::{Page, PREEMPT},
-    DIRECT,
+    session::{direct, Page, PREEMPT},
 };
 use trames_execution::{ArchitecturalState, ExecutionArchitecture};
 use trames_kernel::GuestAbi as Abi;
@@ -110,7 +109,7 @@ impl Tables {
                     self.pages.push(page);
                     slot.write_volatile(descriptor);
                 }
-                table = (DIRECT + (descriptor & !4095)) as *mut u64;
+                table = direct(descriptor & !4095) as *mut u64;
             }
             let slot = table.add(((va >> 12) & 511) as usize);
             self.writes.replace(va & !4095, grant.write);

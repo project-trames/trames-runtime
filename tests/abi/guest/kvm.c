@@ -121,12 +121,13 @@ static uint32_t result_of(struct processor *p);
 int main(int argc, char **argv) {
     int session = argc == 3 && strcmp(argv[2], "--capture") == 0;
     if (!session && argc != 2) return 2;
-    unsigned size = session ? SESSION_RAM : RAM;
     alarm(session ? 25 : 5);
     FILE *image = fopen(argv[1], "rb");
+    size_t size = session ? session_size(image, DIRECT_LIMIT) : RAM;
+    if (!size) return 2;
     void *ram = mmap(NULL, size, PROT_READ | PROT_WRITE,
                      MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
-    if (!image || ram == MAP_FAILED || (session ? !load_session(ram, image) :
+    if (!image || ram == MAP_FAILED || (session ? !read_session(ram, image, size) || !replenish(ram) :
         fread(ram, 1, RAM, image) != RAM || fgetc(image) != EOF || ferror(image))) return 2;
     fclose(image);
 
@@ -140,12 +141,19 @@ int main(int argc, char **argv) {
     struct provider provider = {.vm = vm};
     provider.session = session;
     provider.ram = ram;
-    unsigned initial = session ? size : initial_size(&provider, ram);
+    size_t initial = session ? low_bytes(size) : initial_size(&provider, ram);
     if (!initial) return 2;
     struct kvm_userspace_memory_region region = {
         .memory_size = initial, .userspace_addr = (uintptr_t)ram,
     };
     call(vm, KVM_SET_USER_MEMORY_REGION, &region);
+    if (session && size > initial) {
+        region.slot = 1;
+        region.guest_phys_addr = HIGH_IPA;
+        region.memory_size = size - initial;
+        region.userspace_addr += initial;
+        call(vm, KVM_SET_USER_MEMORY_REGION, &region);
+    }
     int dual = ((uint64_t *)ram)[0x11f048 / 8] != 0;
     struct processor first = create_cpu(kvm, vm, ram, 0, session);
     first.provider = &provider;
@@ -168,7 +176,7 @@ int main(int argc, char **argv) {
     }
     if (dual && !report_smp(ram, result_of(&second))) return 1;
     uint32_t result = result_of(&first);
-    if (session) return capture_session(ram, result, end.wall-start.wall);
+    if (session) return capture_session(ram, size, result, end.wall-start.wall);
     if ((result >> 8) == 0x4d3500) return (int)(result & 255);
     return result != 0x4d340001;
 }

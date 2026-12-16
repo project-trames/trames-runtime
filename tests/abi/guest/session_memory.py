@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Run the same RAM grant, frame and allocator checks on all Session boards."""
+import argparse
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+
+from arm_session import (AMD64_BASE, AMD64_DIRECT, ARM_BASE, BLOCK, GAP, LOW,
+                         PAGE, filesystem, launch, pack, sized)
+from arm_session_check import check
+
+
+def cases(rootfs, selected=None):
+    root = filesystem(rootfs)
+    env = ['PATH=/bin:/usr/bin']
+    for name, mib in [('small', 48), ('odd', 173), ('high', 3136)]:
+        if selected and name not in selected:
+            continue
+        # Hardware frames come from the high end of a free run. With
+        # 3136 MiB this puts CR3/TTBR0 and ordinary leaves above 4 GiB.
+        cmd = ('set -e; test "$(ulimit -v)" = unlimited; '
+               'read label total unit < /proc/meminfo; test "$label" = MemTotal:; '
+               f'test "$total" -gt {mib * 1024 // 4}; test "$total" -lt {mib * 1024}; '
+               'cat /etc/alpine-release')
+        yield name, mib << 20, launch(root, ['/bin/sh', '-c', cmd], env, b''), b'3.22.6\n'
+
+    # Cross the old 8 MiB single allocation and 40 MiB partition limits.
+    if not selected or 'large' in selected:
+        stream = bytes(range(256)) * (48 << 12)
+        yield 'large', 512 << 20, launch(root, ['/bin/cat'], env, stream), stream
+        del stream
+
+    if selected and 'archive' not in selected:
+        return
+
+    # Larger than the former board, boot with automatic sizing. Verify
+    # that the imported file is writable and both ends remain intact.
+    content = b'begin' + bytes(129 << 20) + b'end'
+    record = sized(b'large') + struct.pack('<QQQqQ', 0o644, 0, 0, 0, 1) + sized(content)
+    del content
+    # Exercise inode growth on the very same root, with no synthetic quota.
+    directories = b''.join(sized(f'd{i}'.encode()) + struct.pack('<QQQqQ', 0o755, 0, 0, 0, 0)
+                           for i in range(1100))
+    cmd = 'set -e; test -d /d1099; head -c 5 /large; echo ok >> /large; tail -c 6 /large'
+    image = launch(root + record + directories, ['/bin/sh', '-c', cmd], env, b'')
+    del record
+    yield 'archive', None, image, b'beginendok\n'
+
+
+def layout(kernel):
+    # Walk the image without allocating a guest-sized host buffer. The amd64
+    # case also crosses a PML4 boundary and exhausts low table scratch space.
+    with kernel.open('rb') as elf:
+        elf.seek(18)
+        x86 = elf.read(2) == b'\x3e\x00'
+    direct = AMD64_DIRECT if x86 else ARM_BASE
+    size = ((513 if x86 else 63) << 30) - PAGE
+    image = pack(kernel, b'input', size)
+    stack, _, _, start, _, heap = struct.unpack_from('<6Q', image, 0x100000)
+
+    def lookup(va):
+        table = 0x1000 if x86 else 0x2000
+        for shift in (39, 30, 21, 12):
+            at = table + ((va >> shift) & 511) * 8
+            value, = struct.unpack_from('<Q', image, at)
+            if not value & 1:
+                return None
+            assert not value & (4 if x86 else 64)  # supervisor only
+            address = value & 0x000ffffffffff000
+            if shift == 12 or (shift == 21 and (value & 128 if x86 else not value & 2)):
+                return address + (va & ((1 << shift) - 1))
+            table = address if address < LOW else address - GAP
+
+    assert heap == len(image) < LOW
+    assert lookup(stack) is None and lookup(stack - BLOCK - PAGE) is None
+    assert lookup((AMD64_BASE if x86 else ARM_BASE) + BLOCK) == BLOCK
+    if x86:
+        assert lookup(direct + BLOCK) is None
+    for offset in (start, heap, LOW - PAGE, LOW, LOW + PAGE, size - PAGE):
+        assert lookup(direct + offset) == offset + (GAP if offset >= LOW else 0)
+    assert lookup(direct + size) is None
+
+
+def rejected(kernel, monitor, ram):
+    layout(kernel)
+    for size in (0, 1 << 20, (48 << 20) + 1, 1 << 48):
+        try:
+            pack(kernel, b'', size)
+        except ValueError:
+            continue
+        raise AssertionError(f'accepted invalid grant {size}')
+    image = pack(kernel, b'input', 48 << 20)
+    # Corrupt the marker, grant alignment, input extent or heap boundary.
+    # The monitor must reject each image before starting a CPU.
+    for index, value in ((6, 0), (2, (48 << 20) + 1), (4, 2**64 - 1), (5, 4096)):
+        field = 0x100000 + 8 * index
+        original = bytes(image[field:field+8])
+        struct.pack_into('<Q', image, field, value)
+        ram.write_bytes(image)
+        image[field:field+8] = original
+        reject(monitor, ram)
+    ram.write_bytes(image[:-1])
+    reject(monitor, ram)
+    ram.write_bytes(image)
+    with ram.open('ab') as out:
+        out.write(b'x')
+    reject(monitor, ram)
+
+
+def reject(monitor, ram):
+    run = subprocess.run([monitor, ram, '--capture'], capture_output=True, timeout=5)
+    if run.returncode != 2 or run.stdout:
+        raise AssertionError((run.returncode, run.stdout[:256], run.stderr[:256]))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('rootfs', type=Path)
+    parser.add_argument('--kernel', type=Path, required=True)
+    parser.add_argument('--monitor', type=Path, required=True)
+    parser.add_argument('--case', action='append', choices=['invalid', 'small', 'odd', 'high', 'large', 'archive'])
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as directory:
+        ram = Path(directory) / 'session.ram'
+        if not args.case or 'invalid' in args.case:
+            rejected(args.kernel, args.monitor.resolve(), ram)
+            print('invalid grants and malformed prefixes rejected', flush=True)
+        for name, grant, image, expected in cases(args.rootfs, args.case):
+            ram.write_bytes(pack(args.kernel, image, grant))
+            print(name, check(args.monitor.resolve(), ram, (expected, b'', 0)), flush=True)
+            del image, expected

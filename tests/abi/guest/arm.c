@@ -32,7 +32,7 @@
 
 enum { TEXT_IPA = 4 << 20, TEXT_VA = 260 << 20, TEXT_BYTES = 2 << 20,
 #ifdef SESSION_BOOT
-       RAM = 128 << 20, ENDPOINT = 256 << 20,
+       RAM = TEXT_IPA + TEXT_BYTES, ENDPOINT = 0xd0000000u,
 #else
        RAM = TEXT_IPA + TEXT_BYTES, ENDPOINT = 6 << 20,
 #endif
@@ -216,7 +216,12 @@ static bool inject, gic, elastic, refuse, revoke_grant;
 static bool recall, recall_idle, retain, delay_return;
 static const char *save_path;
 static bool restoring, damage;
+#ifdef SESSION_BOOT
+#include "session_memory.h"
+enum { DIST = 0xc8000000u, REDIST = 0xca000000u };
+#else
 enum { DIST = 0x8000000, REDIST = 0xa000000 };
+#endif
 static pthread_t timer_thread;
 static atomic_bool running;
 static unsigned stops[2], pending;
@@ -355,9 +360,20 @@ static void affinity(hv_vcpu_t cpu, unsigned index) {
 }
 
 static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
+#ifdef SESSION_BOOT
+    sys_icache_invalidate(ram, ((uint64_t *)(ram + 0x100000))[3]);
+#else
     sys_icache_invalidate(ram, RAM);
+#endif
     CHECK(hv_vm_create(NULL));
     create_gic();
+#ifdef SESSION_BOOT
+    size_t low = low_bytes(ram_size);
+    CHECK(hv_vm_map(ram, 0, low, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+    if (ram_size > low)
+        CHECK(hv_vm_map(ram + low, HIGH_IPA, ram_size - low,
+                        HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+#else
     CHECK(hv_vm_map(ram, 0, RAM, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
     if (ram_size > RAM) {
         CHECK(hv_vm_map(ram + RAM, VOLUME, volume_bytes, HV_MEMORY_READ));
@@ -374,6 +390,7 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
                             HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
         }
     }
+#endif
     hv_vcpu_t cpu;
     hv_vcpu_exit_t *stop;
     CHECK(hv_vcpu_create(&cpu, &stop, NULL));
@@ -486,10 +503,28 @@ static uint64_t read_core(int cpu, uint64_t offset) {
 }
 
 static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
+#ifdef SESSION_BOOT
+    __builtin___clear_cache((char *)ram, (char *)ram + ((uint64_t *)(ram + 0x100000))[3]);
+#else
     __builtin___clear_cache((char *)ram, (char *)ram + RAM);
+#endif
     int kvm = checked(open("/dev/kvm", O_RDWR | O_CLOEXEC), "open kvm");
     if (CALL(kvm, KVM_GET_API_VERSION, 0) != KVM_API_VERSION) exit(2);
     int vm = CALL(kvm, KVM_CREATE_VM, 0);
+#ifdef SESSION_BOOT
+    size_t low = low_bytes(ram_size);
+    struct kvm_userspace_memory_region region = {
+        .memory_size = low, .userspace_addr = (uintptr_t)ram,
+    };
+    CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
+    if (ram_size > low) {
+        region.slot = 1;
+        region.guest_phys_addr = HIGH_IPA;
+        region.memory_size = ram_size - low;
+        region.userspace_addr += low;
+        CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
+    }
+#else
     struct kvm_userspace_memory_region region = {
         .memory_size = RAM, .userspace_addr = (uintptr_t)ram,
     };
@@ -528,6 +563,7 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
             CALL(vm, KVM_SET_USER_MEMORY_REGION, &region);
         }
     }
+#endif
     int cpu = CALL(vm, KVM_CREATE_VCPU, 0);
     struct kvm_vcpu_init init = {0};
     CALL(vm, KVM_ARM_PREFERRED_TARGET, &init);
@@ -617,17 +653,16 @@ static bool snapshot(int fd, unsigned char *ram, off_t start, off_t end) {
 // The private entropy device also serves page refills after boot.
 static int session_boot(const char *path, unsigned scenario, bool capture) {
     gic = true;
-    unsigned char *memory = allocate_ram(false);
     FILE *image = fopen(path, "rb");
-    if (!image || memory == MAP_FAILED) return 2;
-    size_t n = fread(memory, 1, RAM, image);
-    if (n < 0x200000 || ferror(image) || fgetc(image) != EOF) return 2;
+    ram_size = session_size(image, (UINT64_C(1) << 36) - (HIGH_IPA - LOW_RAM));
+    if (!ram_size || ram_size % (size_t)getpagesize()) return 2;
+    unsigned char *memory = allocate_ram(false);
+    if (memory == MAP_FAILED || !read_session(memory, image, ram_size)) return 2;
     fclose(image);
     uint64_t *header = (uint64_t *)(memory + 0x100000);
     struct timespec t;
-    if (header[2] != RAM || clock_gettime(CLOCK_REALTIME, &t)) return 2;
+    if (clock_gettime(CLOCK_REALTIME, &t)) return 2;
     if (scenario) {
-        if (header[3] >= n || header[4] > n - header[3]) return 2;
         unsigned char *user = memory + header[3];
         size_t i = 0;
         for (; i + 12 <= header[4]; ++i)
@@ -642,6 +677,7 @@ static int session_boot(const char *path, unsigned scenario, bool capture) {
     uint32_t code = run(memory, &elapsed);
     alarm(0);
     uint64_t *report = header + 64;
+    report_memory(header, ram_size);
     printf("Session exit=%u faults=%llu preempt=%llu idle=%llu bytes=%llu ns=%llu\n",
            code, (unsigned long long)report[0], (unsigned long long)report[1],
            (unsigned long long)report[2], (unsigned long long)header[7],
@@ -649,13 +685,12 @@ static int session_boot(const char *path, unsigned scenario, bool capture) {
     if (code >= 128 && memory[0x100400]) fprintf(stderr, "%.*s\n", 3072, memory + 0x100400);
     if (code == 0xbad2) {
         uint64_t off = report[0] - UINT64_C(0xffff000000000000);
-        if (off < RAM && report[1] <= RAM - off && report[1] < 4096)
+        if (off < ram_size && report[1] <= ram_size - off && report[1] < 4096)
             fprintf(stderr, "panic at %.*s:%llu\n", (int)report[1], memory + off,
                     (unsigned long long)report[2]);
     }
     if (report[3] != code || code > 255) return 1;
-    for (unsigned i = 7; i <= 9; i += 2)
-        if (header[i+1] > RAM || header[i] > RAM - header[i+1]) return 2;
+    if (!valid_output(header, ram_size)) return 2;
     if (capture) {
         printf("CAPTURE %u %llu %llu\n", code, (unsigned long long)header[7],
                (unsigned long long)header[9]);

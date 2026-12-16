@@ -16,7 +16,7 @@ pub fn trames_guest_entropy(bytes: &mut [u8]) -> Result<(), trames_shared::entro
     entropy::fill(trames_kernel::entropy::Supplement::EMPTY, bytes)
 }
 
-const DIRECT: u64 = 0xffff_ffff_8000_0000;
+const DIRECT: u64 = 0xffff_8000_0000_0000;
 #[path = "cpu.rs"]
 mod arch;
 #[path = "../../common/cpu.rs"]

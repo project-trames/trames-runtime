@@ -9,7 +9,7 @@ use core::arch::global_asm;
 
 #[path = "../../common/entropy.rs"]
 mod entropy;
-const ENDPOINT: u64 = DIRECT + 0x10000000;
+const ENDPOINT: u64 = DIRECT + 0x140000;
 const ENTROPY: usize = DIRECT as usize + 0x101000;
 #[unsafe(no_mangle)]
 pub fn trames_guest_entropy(bytes: &mut [u8]) -> Result<(), trames_shared::entropy::Unavailable> {
@@ -37,8 +37,8 @@ mod time {
     pub use gic::ticks as counter;
     pub fn init() {
         gic::enable();
-        gic::distributor((DIRECT + 0x8000000) as usize);
-        gic::local((DIRECT + 0xa000000) as usize, 1, 0);
+        gic::distributor((DIRECT + 0x110000) as usize);
+        gic::local((DIRECT + 0x120000) as usize, 1, 0);
     }
     // IRQs are masked throughout the single EL1 execution slot. Retain
     // one absolute deadline across short calls on the same assignment.

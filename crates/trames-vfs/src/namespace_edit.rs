@@ -214,11 +214,15 @@ impl Vfs {
             }
         }
         let fs = self.fs.borrow();
-        let live = fs.inodes.iter().filter(|n| n.strong_count() != 0).count();
-        if live
-            .checked_add(parents.len() + 1)
-            .is_none_or(|n| n > fs.limits.nodes)
-            || fs.paths.len().saturating_add(parents.len() + 1) > fs.limits.nodes
+        let required = parents.len() + 1;
+        let Some(room) = fs.limits.nodes.checked_sub(required) else {
+            return Err(Errno(28));
+        };
+        // Weak registrations overestimate usage. Count live inodes only
+        // when the upper bound cannot prove the whole import fits.
+        if fs.paths.len() > room
+            || (fs.inodes.len() > room
+                && fs.inodes.iter().filter(|n| n.strong_count() != 0).count() > room)
         {
             return Err(Errno(28));
         }

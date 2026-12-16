@@ -53,6 +53,9 @@ impl Vfs {
     }
 }
 impl<R: Read> HostImport<R> {
+    pub(super) fn expect_length(&mut self, size: Option<u64>) {
+        self.stage.as_mut().unwrap().expected = size;
+    }
     pub fn wait(&self) -> Option<&Arc<trames_memory::PageWait>> {
         self.wait
             .as_ref()

@@ -224,14 +224,13 @@ impl Index {
                 match &e.kind {
                     Kind::File { offset, size } => {
                         input.seek(SeekFrom::Start(*offset))?;
-                        if vfs.import_reader(
+                        vfs.import_reader_sync(
                             &e.path,
                             &mut (&mut *input).take(*size),
+                            false,
                             e.mode & 0o111 != 0,
-                        )? != *size
-                        {
-                            return Err("truncated rootfs file".into());
-                        }
+                            Some(*size),
+                        )?;
                     }
                     Kind::Symlink(target) => vfs.symlink_at(target, AT_FDCWD, &e.path)?,
                     Kind::Device(kind, dev) => {

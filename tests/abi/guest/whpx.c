@@ -108,11 +108,13 @@ static UINT32 result_of(const struct processor *p) {
 int main(int argc, char **argv) {
     int session = argc == 3 && strcmp(argv[2], "--capture") == 0;
     if (!session && argc != 2) return 2;
-    unsigned size = session ? SESSION_RAM : RAM;
     if (session && _setmode(_fileno(stdout), _O_BINARY) == -1) return 2;
     FILE *image = NULL;
+    if (fopen_s(&image, argv[1], "rb")) return 2;
+    size_t size = session ? session_size(image, DIRECT_LIMIT) : RAM;
+    if (!size) return 2;
     void *ram = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!ram || fopen_s(&image, argv[1], "rb") || (session ? !load_session(ram, image) :
+    if (!ram || (session ? !read_session(ram, image, size) || !replenish(ram) :
         fread(ram, 1, RAM, image) != RAM || fgetc(image) != EOF || ferror(image))) return 2;
     fclose(image);
 
@@ -151,10 +153,14 @@ int main(int argc, char **argv) {
     provider.vm = vm;
     provider.session = session;
     provider.ram = ram;
-    unsigned initial = session ? size : initial_size(&provider, ram);
+    size_t initial = session ? low_bytes(size) : initial_size(&provider, ram);
     if (!initial) return 2;
     CHECK(WHvMapGpaRange(vm, ram, 0, initial, WHvMapGpaRangeFlagRead |
                          WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute));
+    if (session && size > initial) {
+        CHECK(WHvMapGpaRange(vm, (unsigned char *)ram + initial, HIGH_IPA, size - initial,
+                            WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute));
+    }
     struct processor cpus[2] = {0};
     for (UINT32 i = 0; i < count; ++i) {
         if (create_cpu(vm, i, avx)) return 2;
@@ -189,7 +195,7 @@ int main(int argc, char **argv) {
     CHECK(WHvDeletePartition(vm));
     if (count == 2 && !report_smp(ram, result_of(&cpus[1]))) return 1;
     UINT32 result = result_of(&cpus[0]);
-    int status = session ? capture_session(ram, result, end.wall-start.wall) : 0;
+    int status = session ? capture_session(ram, size, result, end.wall-start.wall) : 0;
     VirtualFree(ram, 0, MEM_RELEASE);
     if (session) return status;
     if ((result >> 8) == 0x4d3500) return (int)(result & 255);

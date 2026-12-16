@@ -10,7 +10,8 @@
 #include <sys/random.h>
 #endif
 
-enum { SESSION_RAM = 128 << 20 };
+#include "session_memory.h"
+#define DIRECT_LIMIT ((UINT64_C(1) << 47) - (UINT64_C(1) << 39))
 static int replenish(void *ram) {
     unsigned char *page = (unsigned char *)ram + 0x101000;
 #ifdef _WIN32
@@ -26,13 +27,6 @@ static int replenish(void *ram) {
     return 1;
 #endif
 }
-static int load_session(void *ram, FILE *image) {
-    size_t bytes = fread(ram, 1, SESSION_RAM, image);
-    const uint64_t *header = (const uint64_t *)ram + 0x100000 / 8;
-    return !ferror(image) && feof(image) && bytes >= 0x200000 && header[2] == SESSION_RAM &&
-        bytes == header[5] && header[3] <= bytes && header[4] <= bytes - header[3] &&
-        replenish(ram);
-}
 static void session_epoch(void *ram) {
     uint64_t *words = (uint64_t *)ram;
     uint64_t *header = words + 0x100000 / 8;
@@ -40,15 +34,14 @@ static void session_epoch(void *ram) {
     header[11] = words[0x11f038 / 8];
     header[12] = words[0x11f028 / 8];
 }
-static int capture_session(void *ram, uint32_t result, double seconds) {
+static int capture_session(void *ram, size_t size, uint32_t result, double seconds) {
     const unsigned char *p = (const unsigned char *)ram;
     const uint64_t *h = (const uint64_t *)(p + 0x100000);
     const uint64_t *report = h + 64;
     if (h[128]) fprintf(stderr, "diagnostic: %.3072s\n", (const char *)(h + 128));
     if (result > 255 || result != report[3]) return 1;
-    for (int i = 7; i <= 9; i += 2) {
-        if (h[i+1] > SESSION_RAM || h[i] > SESSION_RAM - h[i+1]) return 2;
-    }
+    if (!valid_output(h, size)) return 2;
+    report_memory(h, size);
     printf("Session exit=%u faults=%llu preempt=%llu idle=%llu bytes=%llu ns=%.0f\n",
            result, (unsigned long long)report[0], (unsigned long long)report[1],
            (unsigned long long)report[2], (unsigned long long)(h[7]+h[9]), seconds*1e9);

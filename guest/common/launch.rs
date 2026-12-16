@@ -73,6 +73,8 @@ pub(super) fn load(
     output: &trames_linux::CapturedOutput,
 ) -> Result<Runtime<cpu::User>> {
     let mut vfs = Vfs::default();
+    let (total, _) = super::arena::usage();
+    vfs.set_storage_limits(trames_vfs::StorageLimits::memory_capacity(total))?;
     if image.starts_with(b"\x7fELF") {
         return Ok(Runtime::load_with_options(
             image,

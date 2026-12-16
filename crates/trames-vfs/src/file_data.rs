@@ -18,6 +18,26 @@ pub(super) enum Bytes {
     Tmpfs(Box<tmpfs::SparseFile>),
     Disk(DiskObject),
 }
+// Large in-memory files share RAM with executable pages, page tables and
+// other inodes. Keep growth amortized without doubling a large file on
+// append. Speculative capacity must never make an otherwise valid write fail.
+fn reserve_memory(bytes: &mut Vec<u8>, end: usize) -> Result<()> {
+    let capacity = bytes.capacity();
+    if end <= capacity {
+        return Ok(());
+    }
+    let required = end - bytes.len();
+    let preferred = if capacity < trames_memory::PAGE_SIZE as usize {
+        capacity.saturating_mul(2).max(8)
+    } else {
+        capacity.saturating_add(capacity / 4)
+    };
+    if preferred > end && bytes.try_reserve_exact(preferred - bytes.len()).is_ok() {
+        return Ok(());
+    }
+    bytes.try_reserve_exact(required).map_err(|_| Errno(12))
+}
+
 pub(super) struct PlainFile {
     #[cfg(all(feature = "hostfs", unix))]
     host: Option<Arc<hostfs::HostFile>>,
@@ -701,6 +721,27 @@ impl PlainFile {
     pub(super) fn preallocated(&self) -> u64 {
         self.charge.get().map_or(0, |c| c.preallocated())
     }
+    /// An indexed import knows the final extent. Reserve its backing once
+    /// without publishing EOF or charging bytes before the original writes.
+    pub(super) fn prepare_import(&self, length: u64) -> Result<()> {
+        if self.tmpfs || self.backing.is_some() || length == 0 {
+            return Ok(());
+        }
+        if let Bytes::Memory(bytes) = &mut *self.bytes.write()? {
+            let len = usize::try_from(length).map_err(|_| Errno(27))?;
+            // The page allocator already rounds large allocations to pages.
+            let page = trames_memory::PAGE_SIZE as usize;
+            let capacity = if len < page {
+                len
+            } else {
+                len.checked_next_multiple_of(page).unwrap_or(len)
+            };
+            if reserve_memory(bytes, capacity).is_err() {
+                reserve_memory(bytes, len)?;
+            }
+        }
+        Ok(())
+    }
     pub fn reserve_keep_size(&self, offset: u64, end: u64) -> Result<()> {
         let mut data = self.bytes.write()?;
         self.check_transaction()?;
@@ -763,9 +804,7 @@ impl PlainFile {
             Bytes::Tmpfs(file) => file.resize(length),
             Bytes::Memory(b) => {
                 let n = usize::try_from(length).map_err(|_| Errno(27))?;
-                if n > b.len() {
-                    b.try_reserve(n - b.len()).map_err(|_| Errno(12))?;
-                }
+                reserve_memory(b, n)?;
                 b.resize(n, 0);
             }
             Bytes::Disk(d) => {
@@ -912,7 +951,7 @@ impl Bytes {
                     .and_then(|n| n.checked_add(bytes.len()))
                     .ok_or(Errno(27))?;
                 if end > b.len() {
-                    b.try_reserve(end - b.len()).map_err(|_| Errno(12))?;
+                    reserve_memory(b, end)?;
                     b.resize(end, 0);
                 }
                 b[offset as usize..end].copy_from_slice(bytes);

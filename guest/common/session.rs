@@ -7,7 +7,7 @@ use core::{
     num::NonZeroUsize,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
-use trames_session::{MemoryLimits, RuntimeOptions};
+use trames_session::RuntimeOptions;
 #[path = "launch.rs"]
 mod launch;
 use trames_shared::{spin::Preemption, time::Instant, CpuEvents, Resident};
@@ -17,8 +17,24 @@ mod arena;
 #[path = "counter.rs"]
 mod counter;
 
-#[cfg(target_arch = "aarch64")]
-const BOOT_ARENA: usize = DIRECT as usize + 0x190000;
+// The VM board reserves the fourth GiB for interrupt controllers and
+// devices. Offsets in launch records and the direct map remain contiguous.
+const LOW: u64 = 3 << 30;
+const GAP: u64 = 1 << 30;
+fn physical(pointer: *mut u8) -> u64 {
+    let offset = pointer as u64 - DIRECT;
+    if offset < LOW {
+        offset
+    } else {
+        offset + GAP
+    }
+}
+pub(super) fn direct(pa: u64) -> u64 {
+    DIRECT + if pa < LOW { pa } else { pa - GAP }
+}
+fn boot_memory() -> core::ops::Range<usize> {
+    (DIRECT + word(5)) as usize..(DIRECT + word(2)) as usize
+}
 const HEADER: usize = DIRECT as usize + 0x100000;
 pub(super) static PREEMPT: Preemption = Preemption::new();
 static WAITS: AtomicUsize = AtomicUsize::new(0);
@@ -116,17 +132,44 @@ pub(super) fn word(index: usize) -> u64 {
     // SAFETY: validated launch header in permanently mapped supervisor RAM.
     unsafe { (HEADER as *const u64).add(index).read() }
 }
+// Use the same unbounded address-space policy and live physical memory
+// source as Hosted. A RAM grant must not turn into RLIMIT_AS.
+#[derive(Default)]
+struct Console(trames_linux::CapturedOutput);
+impl trames_linux::GuestOutput for Console {
+    fn source_console(&mut self) -> Arc<dyn trames_vfs::ConsoleIo> {
+        self.0.source_console()
+    }
+    fn read_stdin(&mut self, bytes: &mut [u8]) -> trames_shared::io::Result<usize> {
+        self.0.read_stdin(bytes)
+    }
+    fn write(
+        &mut self,
+        fd: trames_linux::OutputFd,
+        bytes: &[u8],
+    ) -> trames_shared::io::Result<usize> {
+        self.0.write(fd, bytes)
+    }
+    fn host_memory_source(&self) -> Option<trames_memory::PressureSource> {
+        Some(Arc::new(|| {
+            let (total, reserved) = arena::usage();
+            let free = total - reserved;
+            trames_memory::PressureMemory {
+                total,
+                free,
+                available: free,
+            }
+        }))
+    }
+}
 #[unsafe(no_mangle)]
 extern "C" fn start_session() -> ! {
     time::init();
     counter::init(time::frequency(), time::counter(), word(1));
-    let memory = word(2);
-    let base = (DIRECT + word(5)) as usize;
-    let end = (DIRECT + memory) as usize;
-    let large = end - (40 << 20);
-    // SAFETY: immutable packer grants after code, stack and input; all
-    // three intervals are exclusive, aligned and initially zero filled.
-    unsafe { arena::extend(base, base + (2 << 20), base + (2 << 20)..large, large..end) }
+    let range = boot_memory();
+    if range.len() < 8192 || !range.start.is_multiple_of(4096) || !range.end.is_multiple_of(4096) {
+        finish(0xbad0);
+    }
     let mut key = [0; 16];
     trames_shared::entropy::fill(&mut key).unwrap();
     assert!(trames_kernel::hash::initialize(key));
@@ -136,12 +179,9 @@ extern "C" fn start_session() -> ! {
     let board = Resident::new(NonZeroUsize::MIN, Arc::new(Events));
     let status = board
         .boot(|| {
-            let options = RuntimeOptions {
-                memory_limits: MemoryLimits::configured(None, Some(memory as _)).unwrap(),
-                ..Default::default()
-            };
-            let mut output = trames_linux::CapturedOutput::default();
-            let mut session = launch::load(image, options, &output).unwrap_or_else(|err| {
+            let options = RuntimeOptions::default();
+            let mut output = Console::default();
+            let mut session = launch::load(image, options, &output.0).unwrap_or_else(|err| {
                 diagnostic(format_args!("{err}"));
                 finish(0xbad6)
             });
@@ -151,14 +191,14 @@ extern "C" fn start_session() -> ! {
             });
             (
                 exit.code,
-                output.stdout.snapshot(),
-                output.stderr.snapshot(),
+                output.0.stdout.snapshot(),
+                output.0.stderr.snapshot(),
             )
         })
         .unwrap();
     let (code, stdout, stderr) = status;
     // SAFETY: immutable output allocations remain live through the terminal
-    // MMIO. Their physical ranges are validated before the monitor reads them.
+    // exit. The monitor validates offsets in its contiguous RAM buffer.
     for (slot, bytes) in [(7, &stdout), (9, &stderr)] {
         let address = if bytes.is_empty() {
             0
@@ -169,6 +209,13 @@ extern "C" fn start_session() -> ! {
             (HEADER as *mut u64).add(slot).write(bytes.len() as u64);
             (HEADER as *mut u64).add(slot + 1).write(address);
         }
+    }
+    let (capacity, reserved) = arena::usage();
+    // SAFETY: boot CPU owns the result page through the terminal exit.
+    unsafe {
+        (HEADER as *mut u64).add(13).write(capacity as u64);
+        (HEADER as *mut u64).add(14).write(reserved as u64);
+        (HEADER as *mut u64).add(15).write(arena::peak() as u64);
     }
     finish(code as u64)
 }
@@ -199,13 +246,8 @@ impl Page {
         {
             return Err(MemoryError::InvalidRange);
         }
-        let in_pool = |start: usize, end: usize| {
-            ptr >= start && ptr.checked_add(len).is_some_and(|last| last <= end)
-        };
-        let boot = arena::boot_range();
-        if !in_pool(boot.start, boot.end)
-            && !in_pool((DIRECT + word(5)) as usize, (DIRECT + word(2)) as usize)
-        {
+        let pool = boot_memory();
+        if ptr < pool.start || ptr.checked_add(len).is_none_or(|last| last > pool.end) {
             return Err(MemoryError::BackingIo(95));
         }
         Ok(Arc::new(Imported(mapping)))
@@ -240,7 +282,7 @@ unsafe impl HardwareStorage for Page {
         self.0.as_ptr()
     }
     fn physical_address(&self) -> u64 {
-        self.pointer() as u64 - DIRECT
+        physical(self.pointer())
     }
     fn begin_host_access(&self) {}
     fn end_host_access(&self) {}
@@ -257,7 +299,7 @@ unsafe impl HardwareStorage for Imported {
         self.0.pointer()
     }
     fn physical_address(&self) -> u64 {
-        self.pointer() as u64 - DIRECT
+        physical(self.pointer())
     }
     fn shared_mapping(&self) -> Option<SharedMapping> {
         Some(self.0.clone())

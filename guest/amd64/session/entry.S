@@ -20,9 +20,11 @@ _start:
 .endm
 .section .text.entry,"ax"
 high:
-    mov rsp, qword ptr [0xffffffff80100000]
+    mov rax, 0xffff800000100000
+    mov rsp, [rax]
     // Drop the bootstrap identity mapping before entering any Rust.
-    mov qword ptr [0xffffffff80001000], 0
+    mov rax, 0xffff800000001000
+    mov qword ptr [rax], 0
     mov eax, 0x1000
     mov cr3, rax
     lea rax, [rip + emergency_top]
@@ -212,7 +214,7 @@ resume_fp:
     ret
 .global leave_vm
 leave_vm:
-    mov rax, 0xffffffff80100200
+    mov rax, 0xffff800000100200
     mov [rax], rdi
     mov [rax+8], rsi
     mov [rax+16], rdx

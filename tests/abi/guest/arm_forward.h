@@ -8,8 +8,9 @@
 #include <sys/socket.h>
 
 enum { LANES = 8, RING = 65536, STRIDE = 3 * RING, HEADER = 4096,
-       FORWARD_BASE = 4 << 20, FORWARD_BELL = ENDPOINT + 56,
+       FORWARD_BASE = 4 << 20,
        FORWARD_IRQ = 37, OPEN = 1 << 8, STOP = 1 << 9, FIN = 1, RESET = 2 };
+enum { FORWARD_BELL = ENDPOINT + 56 };
 enum { GENERATION, STATUS, RX_TAIL, TX_HEAD, DONE, FLAGS, RX_HEAD, TX_TAIL, WANT_TX };
 _Static_assert(HEADER + LANES * STRIDE <= 2 << 20 && ATOMIC_INT_LOCK_FREE == 2, "stream layout");
 // Keep a bounded diagnostic prefix without stalling Guest stdout/stderr.

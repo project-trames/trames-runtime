@@ -42,9 +42,27 @@ pub struct StorageLimits {
 }
 impl StorageLimits {
     pub fn memory() -> Self {
+        #[cfg(not(target_os = "none"))]
+        let total = {
+            static RAM: trames_shared::Published<usize> = trames_shared::Published::new();
+            *RAM.get_or_publish(|| {
+                trames_shared::memory::native_source()
+                    .map(|source| source().total)
+                    .filter(|&bytes| bytes != 0)
+                    .unwrap_or(MAX_FILE_BYTES)
+            })
+        };
+        #[cfg(target_os = "none")]
+        let total = MAX_FILE_BYTES;
+        Self::memory_capacity(total)
+    }
+    /// Upper bounds from the backing RAM. Data and metadata are charged
+    /// on demand and still compete for the same physical memory.
+    pub fn memory_capacity(bytes: usize) -> Self {
+        let bytes = bytes.min(MAX_FILE_BYTES);
         Self {
-            file_bytes: MAX_FILE_BYTES as u64,
-            nodes: MAX_NODES,
+            file_bytes: bytes as u64,
+            nodes: bytes / core::mem::size_of::<Inode>(),
         }
     }
     pub fn disk() -> Self {
@@ -54,10 +72,14 @@ impl StorageLimits {
         }
     }
     fn validate(self) -> Result<()> {
-        if self.file_bytes == 0
-            || self.file_bytes > i64::MAX as u64
-            || !(3..=MAX_DISK_NODES).contains(&self.nodes)
-        {
+        self.validate_memory()?;
+        if self.nodes > MAX_DISK_NODES {
+            return Err(Errno(22));
+        }
+        Ok(())
+    }
+    fn validate_memory(self) -> Result<()> {
+        if self.file_bytes == 0 || self.file_bytes > i64::MAX as u64 || self.nodes < 3 {
             return Err(Errno(22));
         }
         Ok(())
@@ -1413,8 +1435,8 @@ impl Vfs {
                 return Err(Errno(116));
             }
             let previous_next = fs.next_inode;
-            let previous_inodes = fs.inodes.len();
             fs.admit_inode()?;
+            let previous_inodes = fs.inodes.len();
             let inode = FileData::Plain(data.clone())
                 .inode()
                 .unwrap_or(fs.next_inode);
@@ -1552,16 +1574,15 @@ impl Vfs {
         Ok(v)
     }
     pub fn set_storage_limits(&mut self, limits: StorageLimits) -> Result<()> {
-        limits.validate()?;
+        if self.fs.borrow().disk.is_some() {
+            limits.validate()?;
+        } else {
+            limits.validate_memory()?;
+        }
         if self.allocated_bytes() > limits.file_bytes || self.capacity().nodes_used > limits.nodes {
             return Err(Errno(28));
         }
         let mut fs = self.fs.borrow_mut();
-        if fs.disk.is_none()
-            && (limits.file_bytes > MAX_FILE_BYTES as u64 || limits.nodes > MAX_NODES)
-        {
-            return Err(Errno(22));
-        }
         let old = fs.limits;
         fs.limits = limits;
         if let Err(e) = fs.checkpoint() {
@@ -1911,16 +1932,18 @@ impl Vfs {
         reader: &mut impl Read,
         executable: bool,
     ) -> Result<u64> {
-        self.import_reader_sync(path, reader, false, executable)
+        self.import_reader_sync(path, reader, false, executable, None)
     }
-    fn import_reader_sync(
+    pub(super) fn import_reader_sync(
         &self,
         path: &[u8],
         reader: &mut impl Read,
         replace: bool,
         executable: bool,
+        length: Option<u64>,
     ) -> Result<u64> {
         let mut work = self.host_import(path, reader, replace, executable);
+        work.expect_length(length);
         let mut wait = host_sync::Wait::default();
         loop {
             if let Some(result) = work.run()? {
@@ -1942,7 +1965,7 @@ impl Vfs {
     /// Explicit host import replacement. Stage a complete inode before one
     /// namespace rename; cancellation/short reads never truncate the old file.
     pub fn import_reader_replace(&mut self, path: &[u8], reader: &mut impl Read) -> Result<u64> {
-        self.import_reader_sync(path, reader, true, false)
+        self.import_reader_sync(path, reader, true, false, None)
     }
     /// Export through an authorized platform writer; no guest-to-host path mapping.
     pub fn export_writer(&self, path: &[u8], writer: &mut impl Write) -> Result<u64> {

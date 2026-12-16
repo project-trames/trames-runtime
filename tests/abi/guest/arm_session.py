@@ -3,6 +3,7 @@
 """Pack a production Session image for HVF, KVM or WHPX."""
 from pathlib import Path
 import argparse
+import itertools
 import struct
 import subprocess
 import sys
@@ -12,7 +13,11 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / 'kernel-link'))
 from check import inspect_code, inspect_elf, kernel_inputs
 
-RAM = 128 << 20
+DEFAULT_RAM = 128 << 20
+LOW, GAP = 3 << 30, 1 << 30
+AMD64_DIRECT = 0xffff800000000000
+BLOCK = 2 << 20
+BOARD = 0x54524d534d454d32
 ARM_BASE = 0xffff000000000000
 AMD64_BASE = 0xffffffff80000000
 PAGE = 4096
@@ -28,7 +33,7 @@ def sized(data):
     return struct.pack('<Q', len(data)) + data
 
 
-def filesystem(rootfs):
+def filesystem(rootfs, memory=None):
     """Decode tar records without extracting paths on the build machine."""
     image = bytearray()
     with tarfile.open(rootfs) as archive:
@@ -50,7 +55,7 @@ def filesystem(rootfs):
             image += sized(entry.name.encode('utf-8', 'surrogateescape'))
             image += struct.pack('<QQQqQ', entry.mode, entry.uid, entry.gid, int(entry.mtime), kind)
             if kind == 1:
-                if entry.size > RAM - len(image):
+                if memory is not None and entry.size > memory - len(image):
                     raise ValueError('rootfs exceeds launch RAM')
                 image += sized(archive.extractfile(entry).read())
             elif kind in (2, 3):
@@ -62,7 +67,7 @@ def filesystem(rootfs):
                 mode = 0o10000 if entry.isfifo() else 0o20000 if entry.ischr() else 0o60000
                 dev = 0 if entry.isfifo() else (major << 8) | (minor & 255) | ((minor & ~255) << 12)
                 image += struct.pack('<QQ', mode, dev)
-            if len(image) > RAM:
+            if memory is not None and len(image) > memory:
                 raise ValueError('rootfs exceeds launch RAM')
     return bytes(image)
 
@@ -73,40 +78,23 @@ def launch(root, argv, environment, stdin):
     return b'TRAMESR1' + strings(argv) + strings(environment) + sized(stdin) + root
 
 
-def pack(kernel, user):
-    # Only the bootstrap trampoline uses an identity mapping.
-    # Session supplies every user translation on both architectures.
+def pack(kernel, user, memory=None):
+    # No allocation proportional to unused RAM. The output contains just
+    # boot tables, kernel, stack, and immutable input. The monitor supplies
+    # zero-filled, initially untouched backing for the rest of the grant.
     data = kernel.read_bytes()
     entry, ph = struct.unpack_from('<QQ', data, 24)
     stride, count = struct.unpack_from('<HH', data, 54)
-    if entry != 0x10000:
-        raise ValueError('unexpected boot PC')
     machine, = struct.unpack_from('<H', data, 18)
-    if machine not in (62, 183):
-        raise ValueError('unexpected ELF architecture')
+    if entry != 0x10000 or machine not in (62, 183):
+        raise ValueError('unexpected boot PC or ELF architecture')
     x86 = machine == 62
     base = AMD64_BASE if x86 else ARM_BASE
+    direct = AMD64_DIRECT if x86 else ARM_BASE
     rw = (1 << 63) | 3 if x86 else RW
     ro = rw & ~2 if x86 else RW | 128
     rx = 1 if x86 else UXN | 0x783
-    ram = bytearray(RAM)
-    tables = iter(i for i in range(0x3000, 0x100000, PAGE) if i != entry)
-
-    def page(ipa, flags, low=False, physical=None):
-        table = 0x1000 if low or x86 else 0x2000
-        va = ipa if low else base + ipa
-        for shift in (39, 30, 21):
-            at = table + ((va >> shift) & 511) * 8
-            value, = struct.unpack_from('<Q', ram, at)
-            if not value:
-                value = next(tables) | 3
-                struct.pack_into('<Q', ram, at, value)
-            table = value & -PAGE
-        at = table + ((va >> 12) & 511) * 8
-        if struct.unpack_from('<Q', ram, at)[0]:
-            raise ValueError(f'duplicate boot mapping {ipa:#x}')
-        struct.pack_into('<Q', ram, at, (ipa if physical is None else physical) | flags)
-
+    segments = []
     end = 0
     for i in range(count):
         kind, flags, off, va, _, size, mem = struct.unpack_from('<IIQQQQQ', data, ph + i * stride)
@@ -114,40 +102,88 @@ def pack(kernel, user):
             continue
         low = va == entry
         start = va if low else va - base
-        if (start % PAGE or size > mem or off + size > len(data) or start + mem > RAM
-                or (low and (mem > PAGE or flags != 5)) or (not low and start < 0x200000)):
+        if (start % PAGE or size > mem or off + size > len(data) or va + mem > 1 << 64
+                or (low and (mem > PAGE or flags != 5)) or (not low and start < BLOCK)):
             raise ValueError(f'invalid kernel region {va:#x}')
-        for addr in range(start, start + mem, PAGE):
-            page(addr, {4: ro, 5: rx, 6: rw}[flags], low)
-        ram[start:start + size] = data[off:off + size]
+        segments.append((start, off, size, mem, flags, low))
         end = max(end, align(start + mem))
 
-    page(0x100000, rw)
-    page(0x101000, ro)
-    if x86:
-        page(0x1000, rw)
-        page(0x110000, rw | 0x18, physical=0xfee00000)
-    else:
-        for addr in range(0x190000, 0x1b0000, PAGE):
-            page(addr, rw)
-        for ipa in (128 << 20, 160 << 20, (160 << 20) + 65536, 256 << 20):
-            page(ipa, PXN | UXN | 0x407)
-    # Non-executable kernel stack with guard pages on both sides.
-    top = end + PAGE + (2 << 20)
+    top = end + PAGE + BLOCK
     image = top + PAGE
-    payload_bytes = user if isinstance(user, bytes) else user.read_bytes()
-    heap = align(image + len(payload_bytes), 65536)
-    if heap + (43 << 20) > RAM:
-        raise ValueError('static test VM grant too small')
-    for addr in range(end + PAGE, top, PAGE):
-        page(addr, rw)
-    for addr in range(image, image + len(payload_bytes), PAGE):
-        page(addr, ro)
-    for addr in range(heap, RAM, PAGE):
-        page(addr, rw)
-    ram[image:image + len(payload_bytes)] = payload_bytes
-    struct.pack_into('<6Q', ram, 0x100000, base + top, 0, RAM, image, len(payload_bytes), heap)
-    return memoryview(ram)[:heap]
+    payload = user if isinstance(user, bytes) else user.read_bytes()
+    prefix = align(image + len(payload))
+    if memory is None:
+        memory = align(max(DEFAULT_RAM, prefix + len(payload) * 2 + BLOCK), BLOCK)
+    # AArch64 TCR_EL1.IPS is 36 bits. On amd64 the last PML4 slot
+    # contains the separately linked kernel, outside the direct map.
+    limit = ((1 << 47) - (1 << 39)) if x86 else (1 << 36) - GAP
+    if memory % PAGE or not 0 < memory <= limit:
+        raise ValueError('invalid RAM grant for the board address space')
+    # Reserve an upper bound for table pages. The dense direct map needs
+    # a directory per GiB and one parent per 512 GiB. Each contiguous
+    # interval needs at most two leaf tables for its unaligned ends.
+    # The low trampoline, the control/device area and the linked amd64
+    # kernel also need separate paths (at most three tables each).
+    scratch = [i for i in range(0x3000, 0x100000, PAGE) if i != entry]
+    directories = sum((memory + (1 << shift) - 1) >> shift for shift in (30, 39))
+    intervals = len(segments) + 3  # kernel segments, stack, image, free RAM
+    extra = max(0, directories + 2 * intervals + 3 * 3 - len(scratch))
+    heap = prefix + extra * PAGE
+    if heap + 2 * PAGE > memory:
+        raise ValueError('RAM grant cannot hold the boot image and heap metadata')
+    ram = bytearray(heap)
+    tables = itertools.chain(scratch, range(prefix, heap, PAGE))
+
+    def physical(offset):
+        return offset if offset < LOW else offset + GAP
+
+    def mapping(va, pa, flags, block=False, low=False):
+        table = 0x1000 if low or x86 else 0x2000
+        for shift in ((39, 30) if block else (39, 30, 21)):
+            at = table + ((va >> shift) & 511) * 8
+            value, = struct.unpack_from('<Q', ram, at)
+            if not value:
+                value = physical(next(tables)) | 3
+                struct.pack_into('<Q', ram, at, value)
+            elif (value & 0x83) != 3:
+                raise ValueError(f'conflicting boot table {va:#x}')
+            pa_table = value & -PAGE
+            table = pa_table if pa_table < LOW else pa_table - GAP
+        at = table + ((va >> (21 if block else 12)) & 511) * 8
+        if struct.unpack_from('<Q', ram, at)[0]:
+            raise ValueError(f'duplicate boot mapping {va:#x}')
+        if block:
+            flags = flags | 128 if x86 else flags & ~2
+        struct.pack_into('<Q', ram, at, pa | flags)
+
+    def interval(start, stop, flags, window=direct):
+        while start < stop:
+            block = start % BLOCK == 0 and start + BLOCK <= stop
+            mapping(window + start, physical(start), flags, block)
+            start += BLOCK if block else PAGE
+
+    for start, off, size, mem, flags, low in segments:
+        if low:
+            mapping(start, start, rx, low=True)
+        else:
+            interval(start, start + mem, {4: ro, 5: rx, 6: rw}[flags], base)
+        ram[start:start + size] = data[off:off + size]
+    mapping(direct + 0x100000, 0x100000, rw)
+    mapping(direct + 0x101000, 0x101000, ro)
+    if x86:
+        mapping(direct + 0x1000, 0x1000, rw)
+        mapping(direct + 0x110000, 0xfee00000, rw | 0x18)
+    else:
+        for offset, ipa in [(0x110000, 0xc8000000), (0x120000, 0xca000000),
+                            (0x130000, 0xca010000), (0x140000, 0xd0000000)]:
+            mapping(direct + offset, ipa, PXN | UXN | 0x407)
+    # Both guard pages stay unmapped. Page-table storage has no user alias.
+    interval(end + PAGE, top, rw)
+    interval(image, prefix, ro)
+    interval(heap, memory, rw)
+    ram[image:image + len(payload)] = payload
+    struct.pack_into('<7Q', ram, 0x100000, direct + top, 0, memory, image, len(payload), heap, BOARD)
+    return memoryview(ram)
 
 
 def build(directory, amd64=False):
@@ -184,6 +220,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
     parser.add_argument('--amd64', action='store_true')
+    parser.add_argument('--memory-mib', type=int, help='RAM grant, defaults to fit the launch image')
     parser.add_argument('--rootfs', type=Path)
     parser.add_argument('--env', action='append', default=[])
     parser.add_argument('--stdin', type=Path)
@@ -193,7 +230,8 @@ if __name__ == '__main__':
         parser.error('--rootfs and --argv must be provided together')
     out = args.output
     out.mkdir(parents=True, exist_ok=True)
-    user = (launch(filesystem(args.rootfs), args.argv, args.env,
+    memory = None if args.memory_mib is None else args.memory_mib << 20
+    user = (launch(filesystem(args.rootfs, memory), args.argv, args.env,
                    args.stdin.read_bytes() if args.stdin else b'')
             if args.rootfs else payload(out, args.amd64))
-    (out / 'session.ram').write_bytes(pack(build(out, args.amd64), user))
+    (out / 'session.ram').write_bytes(pack(build(out, args.amd64), user, memory))

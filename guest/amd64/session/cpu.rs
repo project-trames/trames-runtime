@@ -20,12 +20,13 @@ pub const BRANCH: u64 = 7;
 const BOOT: u64 = 0x1000;
 pub fn sync_code() {} // IRETQ serializes instruction fetch on every return.
 pub fn init_root(page: &Page) {
-    // SAFETY: only the final, supervisor-only PML4 slot is shared.
+    // SAFETY: only the upper, supervisor-only half is shared. This
+    // includes the direct map and the separately linked kernel image.
+    // The bootstrap root is permanent. User entries stay zero here.
     unsafe {
-        page.pointer()
-            .cast::<u64>()
-            .add(511)
-            .write(((DIRECT + BOOT) as *const u64).add(511).read_volatile())
+        ((DIRECT + BOOT) as *const u64)
+            .add(256)
+            .copy_to_nonoverlapping(page.pointer().cast::<u64>().add(256), 256);
     }
 }
 fn activate(pa: u64) {

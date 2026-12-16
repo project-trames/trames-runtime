@@ -73,7 +73,7 @@ unexpected:
 .global leave_vm
 leave_vm:
     mov x4, #0xffff000000000000
-    movk x4, #0x1000, lsl #16
+    movk x4, #0x14, lsl #16
     mov x5, #0xffff000000000000
     movk x5, #0x10, lsl #16
     movk x5, #0x200
