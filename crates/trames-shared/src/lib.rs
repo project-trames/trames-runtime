@@ -58,17 +58,13 @@ mod storage;
 #[cfg(feature = "hosted")]
 pub use storage::*;
 mod custody;
-#[cfg(feature = "hosted")]
 mod logical_size;
 pub use custody::{
     try_or_wait, Admission, Custody, CustodyRead, CustodyWrite, OwnedRead, OwnedWrite,
 };
-#[cfg(feature = "hosted")]
 pub use logical_size::{LogicalSize, SizeCycle};
-#[cfg(feature = "hosted")]
 mod file_transaction;
 mod readiness;
-#[cfg(feature = "hosted")]
 pub use file_transaction::{FileTransaction, FileTransactionLease, FileTransactionScope};
 #[cfg(feature = "hosted")]
 pub use readiness::{HostSource, ReadinessDriver};

@@ -165,6 +165,25 @@ impl<T: Default> Catalog<T> {
     }
 }
 impl<T: Clone + Default> Catalog<T> {
+    /// Consume one stable snapshot after releasing the object gate. Unlike
+    /// inspect, this callback is never replayed and may notify other objects.
+    /// Resident versions are already immutable, so pin the original snapshot.
+    pub(crate) fn with_snapshot<R>(&self, consume: impl FnOnce(&T) -> R) -> R {
+        #[cfg(feature = "hosted")]
+        {
+            let snapshot = self.0.read().clone();
+            consume(&snapshot)
+        }
+        #[cfg(not(feature = "hosted"))]
+        {
+            let snapshot = self.0.load();
+            match snapshot.as_deref() {
+                Some(value) => consume(value),
+                None => consume(&T::default()),
+            }
+        }
+    }
+
     pub fn edit<R>(&self, apply: impl Fn(&mut T) -> R) -> R {
         self.edit_and_publish(apply, |_| {})
     }
@@ -208,6 +227,15 @@ mod tests {
     use super::*;
     use crate::intervals::Regions;
     use alloc::sync::Arc;
+    #[test]
+    fn snapshot_callbacks_can_edit_the_same_catalog_without_replay() {
+        let table = Catalog::new(3u64);
+        table.with_snapshot(|snapshot| {
+            table.edit(|value| *value += 4);
+            assert_eq!(*snapshot, 3);
+        });
+        assert_eq!(table.inspect(|value| *value), 7);
+    }
     #[test]
     fn competing_edits_commit_once_and_publish_in_order() {
         use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};

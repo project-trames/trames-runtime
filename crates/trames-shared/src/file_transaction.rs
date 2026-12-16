@@ -120,7 +120,52 @@ impl ResourceWait for Wait {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
+    #[test]
+    fn a_migrated_lease_restores_the_previous_binding_and_wakes_its_waiter() {
+        let file = Arc::new(FileTransaction::default());
+        let other = Arc::new(FileTransaction::default());
+        let lease = file.try_acquire().unwrap().unwrap();
+        let independent = other.try_acquire().unwrap().unwrap();
+        let Err(wait) = file.try_acquire() else {
+            panic!()
+        };
+        let error = file.check().unwrap_err();
+        let pending = ResourcePending::from_io(&error).unwrap();
+        struct Task;
+        impl crate::IoWake for Task {
+            fn wake_io(&self, _: &Arc<IoSignal>) {}
+        }
+        let target: Arc<dyn crate::IoWake> = Arc::new(Task);
+        let signal = IoSignal::new(1, Arc::downgrade(&target));
+        let _keep = wait.subscribe(&signal);
+        assert!(!wait.ready() && !pending.ready() && !signal.ready());
+        std::thread::scope(|scope| {
+            let a = &file;
+            let b = &other;
+            scope.spawn(move || {
+                let _outer = independent.enter();
+                assert!(!a.available() && b.available());
+                {
+                    let _inner = lease.enter();
+                    assert!(a.available() && !b.available());
+                    assert!(a.try_acquire().unwrap().is_none());
+                    {
+                        let _background = FileTransactionScope::writeback();
+                        assert!(a.available() && b.available());
+                    }
+                    assert!(!b.available());
+                }
+                assert!(!a.available() && b.available());
+                drop(lease);
+            });
+        });
+        assert!(wait.ready() && pending.ready() && signal.ready());
+        assert!(file.try_acquire().unwrap().is_some());
+    }
+
+    #[cfg(feature = "hosted")]
     #[test]
     fn native_aliases_keep_transaction_ownership_across_threads_and_writeback_can_progress() {
         let file = crate::SharedFile::anonymous().unwrap();

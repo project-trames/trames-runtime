@@ -2,18 +2,21 @@
 //! Live scalar dependencies for retained inode/backing identities. Byte access
 //! never takes these binding/observer locks; only real size or source changes do.
 use crate::prelude::*;
+use crate::{
+    state::{Catalog, Slot},
+    Published,
+};
 use alloc::{sync::Arc, sync::Weak};
 use core::{sync::atomic::AtomicU64, sync::atomic::Ordering};
-use std::{sync::Mutex, sync::OnceLock};
 
 #[derive(Clone)]
 pub struct LogicalSize(Arc<Value>);
 struct Value {
     value: AtomicU64,
     revision: AtomicU64,
-    parent: Mutex<Option<Parent>>,
-    followers: Mutex<Vec<Weak<Value>>>,
-    changed: OnceLock<fn()>,
+    parent: Slot<Option<Parent>>,
+    followers: Catalog<Vec<Weak<Value>>>,
+    changed: Published<fn()>,
 }
 struct Parent {
     source: LogicalSize,
@@ -32,9 +35,9 @@ impl LogicalSize {
         Self(Arc::new(Value {
             value: AtomicU64::new(value),
             revision: AtomicU64::new(0),
-            parent: Mutex::default(),
-            followers: Mutex::default(),
-            changed: OnceLock::new(),
+            parent: Slot::default(),
+            followers: Catalog::default(),
+            changed: Published::new(),
         }))
     }
     pub fn load(&self, order: Ordering) -> u64 {
@@ -46,18 +49,19 @@ impl LogicalSize {
     /// The notification must be bounded, nonblocking, and must not reenter the
     /// owning file/inode. VFS uses only its existing backing-generation counter.
     pub fn on_change(&self, changed: fn()) {
-        self.0.changed.get_or_init(|| changed);
+        self.0.changed.get_or_publish(|| changed);
     }
     /// Publish under the resource's existing mutation ownership. Scalar values
     /// are not a second byte-publication or ordinary-load memory barrier.
     pub fn store(&self, value: u64, order: Ordering) {
-        let mut parent = self.0.parent.lock().unwrap();
-        let old = parent.take();
-        let changed = old.is_some() || self.load(Ordering::Relaxed) != value;
-        if changed {
-            self.0.value.store(value, order);
-        }
-        drop(parent);
+        let (old, changed) = self.0.parent.with(|parent| {
+            let old = parent.take();
+            let changed = old.is_some() || self.load(Ordering::Relaxed) != value;
+            if changed {
+                self.0.value.store(value, order);
+            }
+            (old, changed)
+        });
         if let Some(old) = old {
             old.source.remove(Arc::as_ptr(&self.0));
         }
@@ -72,14 +76,11 @@ impl LogicalSize {
         // Metadata-only inode writes retain the same source. Its synchronous
         // notifications already maintain this value; do not traverse/register
         // the dependency graph again for those writes.
-        if self
-            .0
-            .parent
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|p| Arc::ptr_eq(&p.source.0, &source.0))
-        {
+        if self.0.parent.with(|parent| {
+            parent
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(&p.source.0, &source.0))
+        }) {
             return Ok(());
         }
         let mut ancestor = Some(source.clone());
@@ -90,32 +91,26 @@ impl LogicalSize {
             ancestor = node
                 .0
                 .parent
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|p| p.source.clone());
+                .with(|parent| parent.as_ref().map(|p| p.source.clone()));
         }
-        // Registration precedes the deciding snapshot, excluding lost updates.
-        let mut followers = source.0.followers.lock().unwrap();
-        let mut parent = self.0.parent.lock().unwrap();
-        let revision = source.revision();
-        if parent
-            .as_ref()
-            .is_some_and(|p| Arc::ptr_eq(&p.source.0, &source.0) && p.revision == revision)
-        {
-            return Ok(());
-        }
-        followers.retain(|w| w.strong_count() != 0 && w.as_ptr() != Arc::as_ptr(&self.0));
-        followers.push(Arc::downgrade(&self.0));
-        let old = parent.replace(Parent {
-            source: source.clone(),
-            revision,
+        // Register before taking the deciding snapshot. If an update wins
+        // before binding it is included in the snapshot. A later refresh
+        // observes the new binding under the same parent slot.
+        source.0.followers.edit(|followers| {
+            followers.retain(|w| w.strong_count() != 0 && w.as_ptr() != Arc::as_ptr(&self.0));
+            followers.push(Arc::downgrade(&self.0));
         });
-        self.0
-            .value
-            .store(source.load(Ordering::Relaxed), Ordering::Relaxed);
-        drop(parent);
-        drop(followers);
+        let old = self.0.parent.with(|parent| {
+            let revision = source.0.revision.load(Ordering::Acquire);
+            let old = parent.replace(Parent {
+                source: source.clone(),
+                revision,
+            });
+            self.0
+                .value
+                .store(source.load(Ordering::Relaxed), Ordering::Relaxed);
+            old
+        });
         if let Some(old) = old.filter(|p| !Arc::ptr_eq(&p.source.0, &source.0)) {
             old.source.remove(Arc::as_ptr(&self.0));
         }
@@ -125,48 +120,48 @@ impl LogicalSize {
     fn remove(&self, target: *const Value) {
         self.0
             .followers
-            .lock()
-            .unwrap()
-            .retain(|w| w.as_ptr() != target && w.strong_count() != 0);
+            .edit(|followers| followers.retain(|w| w.as_ptr() != target && w.strong_count() != 0));
     }
     fn refresh(&self, source: &Self) {
-        let mut parent = self.0.parent.lock().unwrap();
-        let Some(bound) = parent
-            .as_mut()
-            .filter(|p| Arc::ptr_eq(&p.source.0, &source.0))
-        else {
-            return;
-        };
-        let revision = source.revision();
-        if revision == bound.revision {
-            return;
+        let changed = self.0.parent.with(|parent| {
+            let Some(bound) = parent
+                .as_mut()
+                .filter(|p| Arc::ptr_eq(&p.source.0, &source.0))
+            else {
+                return false;
+            };
+            let revision = source.0.revision.load(Ordering::Acquire);
+            if revision == bound.revision {
+                return false;
+            }
+            bound.revision = revision;
+            self.0
+                .value
+                .store(source.load(Ordering::Relaxed), Ordering::Relaxed);
+            true
+        });
+        if changed {
+            self.notify();
         }
-        bound.revision = revision;
-        self.0
-            .value
-            .store(source.load(Ordering::Relaxed), Ordering::Relaxed);
-        drop(parent);
-        self.notify();
     }
     fn notify(&self) {
-        self.0.revision.fetch_add(1, Ordering::Relaxed);
+        // A new follower sampling this revision must also see its length.
+        // Ordinary size reads and the external revision query stay relaxed.
+        self.0.revision.fetch_add(1, Ordering::Release);
         if let Some(changed) = self.0.changed.get() {
             changed();
         }
-        let followers = {
-            let mut followers = self.0.followers.lock().unwrap();
-            followers.retain(|w| w.strong_count() != 0);
-            followers.clone()
-        };
-        // No binding/observer lock spans another object's update or callback.
-        for follower in followers.into_iter().filter_map(|w| w.upgrade()) {
-            Self(follower).refresh(self);
-        }
+        // A refreshing child may publish its own change or remove itself.
+        self.0.followers.with_snapshot(|followers| {
+            for follower in followers.iter().filter_map(Weak::upgrade) {
+                Self(follower).refresh(self);
+            }
+        });
     }
 }
 impl Drop for Value {
     fn drop(&mut self) {
-        if let Some(parent) = self.parent.get_mut().unwrap().take() {
+        if let Some(parent) = self.parent.replace(None) {
             parent.source.remove(self as *const Self);
         }
     }
@@ -174,6 +169,7 @@ impl Drop for Value {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     use std::sync::Barrier;
 
@@ -205,10 +201,12 @@ mod tests {
         let source = LogicalSize::new(7);
         let inode = LogicalSize::new(0);
         inode.follow(&source).unwrap();
-        let _parent = inode.0.parent.lock().unwrap();
-        let _followers = inode.0.followers.lock().unwrap();
-        assert_eq!(inode.load(Ordering::Relaxed), 7);
-        assert_ne!(inode.revision(), 0);
+        inode.0.followers.inspect(|_| {
+            inode.0.parent.with(|_| {
+                assert_eq!(inode.load(Ordering::Relaxed), 7);
+                assert_ne!(inode.revision(), 0);
+            })
+        });
     }
 
     #[test]
@@ -217,15 +215,55 @@ mod tests {
         let weak = Arc::downgrade(&source.0);
         let inode = LogicalSize::new(0);
         inode.follow(&source).unwrap();
-        assert_eq!(source.0.followers.lock().unwrap().len(), 1);
+        assert_eq!(source.0.followers.inspect(Vec::len), 1);
         drop(inode);
-        assert!(source.0.followers.lock().unwrap().is_empty());
+        assert!(source.0.followers.inspect(Vec::is_empty));
         let inode = LogicalSize::new(0);
         inode.follow(&source).unwrap();
         drop(source);
         assert!(weak.upgrade().is_some());
         drop(inode);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn concurrent_observers_survive_registration_and_remove_only_their_own_binding() {
+        let source = LogicalSize::new(7);
+        let observers: Vec<_> = (0..32).map(|_| LogicalSize::new(0)).collect();
+        let barrier = Barrier::new(observers.len());
+        std::thread::scope(|scope| {
+            for observer in &observers {
+                scope.spawn(|| {
+                    barrier.wait();
+                    observer.follow(&source).unwrap();
+                    observer.follow(&source).unwrap();
+                });
+            }
+        });
+        assert_eq!(source.0.followers.inspect(Vec::len), observers.len());
+        source.store(61, Ordering::Relaxed);
+        assert!(observers.iter().all(|o| o.load(Ordering::Relaxed) == 61));
+        std::thread::scope(|scope| {
+            for (index, observer) in observers.iter().enumerate() {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    if index % 2 == 0 {
+                        observer.store(23, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(source.0.followers.inspect(Vec::len), observers.len() / 2);
+        source.store(83, Ordering::Relaxed);
+        for (index, observer) in observers.iter().enumerate() {
+            assert_eq!(
+                observer.load(Ordering::Relaxed),
+                if index % 2 == 0 { 23 } else { 83 }
+            );
+        }
+        drop(observers);
+        assert!(source.0.followers.inspect(Vec::is_empty));
     }
 
     #[test]
