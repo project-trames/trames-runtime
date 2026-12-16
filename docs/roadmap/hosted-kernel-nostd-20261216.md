@@ -199,6 +199,8 @@
 
 [第 374 批](../validation/common-kernel-hosted-live-tcp-20261216.md)VFS 移除独立 TCP 缓存和互斥锁。生产网络栈在两个裸目标通过 TCP 和 UDP 回环，完整构建各剩 58 条 VFS 诊断。
 
+[第 375 批](../validation/common-kernel-hosted-linux-tasks-20261216.md)两个裸目标均通过完整 Linux 层检查并执行静态系统调用测试。完整 Session 仍有 18 个宿主依赖构建失败，特权入口和多 vCPU 竞争待接入。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
