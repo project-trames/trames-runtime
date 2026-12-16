@@ -93,6 +93,8 @@
 
 [第 321 批](../validation/common-kernel-hosted-exec-stack-20261216.md)ARM 动态 Guest 和 Hosted 共用 exec 参数导入、预算和初始栈。旧 Guest 的独立栈构造已删除。ELF 映射、VFS 和运行中栈增长仍需继续迁移。
 
+[第 322 批](../validation/common-kernel-hosted-stack-growth-20261216.md)ARM 动态 Guest 高低地址区使用 Hosted 的 RegionLayout。删除 65,536 项数组和低地址区逐页占用表，统一初始栈、缺页扩栈、保护间距和映射计数检查。下一步继续把原内核的资源限额与 ELF 映射接到同一份地址空间，保留 Hosted 硬件执行。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则

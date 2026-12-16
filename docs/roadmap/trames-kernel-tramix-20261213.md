@@ -562,6 +562,8 @@
 
 **第三百二十一批进度**见 [共用 exec 参数导入和初始用户栈](../validation/common-kernel-hosted-exec-stack-20261216.md)。原 Hosted 初始栈进入通用内核，ARM 动态 Guest 的启动和 execve 已切换并删除独立栈构造。两种部署共用 Linux 参数预算。
 
+**第三百二十二批进度**见 [通用内核共用地址空间索引与按需扩栈](../validation/common-kernel-hosted-stack-growth-20261216.md)。ARM 动态 Guest 高低地址区迁入 Hosted 的 RegionLayout，删除固定区间数组和逐页占用表，接通映射限额和运行中扩栈。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。
