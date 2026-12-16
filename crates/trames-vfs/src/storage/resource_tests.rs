@@ -403,3 +403,43 @@ fn final_close_and_retry_do_not_double_remove_or_retain_live_files() {
     disk.objects.sweep(|ino| disk.remove_object(ino)).unwrap();
     assert!(!disk.objects.pending() && !disk.object_path(76).exists());
 }
+
+#[test]
+fn provider_and_path_open_share_the_original_volume_and_recovery_rules() {
+    let dir = Store::new();
+    let attach = || Vfs::open_store(native_store::attach(&dir.0)?, DiskOptions::default());
+    let mut v = attach().unwrap();
+    assert!(v.fs.borrow().disk.as_ref().unwrap().root.is_none());
+    v.import_reader(b"/one", &mut &b"provider bytes"[..], true)
+        .unwrap();
+    v.sync().unwrap();
+    assert!(matches!(
+        Vfs::open_disk(&dir.0, Default::default()),
+        Err(Errno(16))
+    ));
+    drop(v);
+
+    let mut native = Vfs::open_disk(&dir.0, Default::default()).unwrap();
+    assert_eq!(native.executable(b"/one").unwrap(), b"provider bytes");
+    native
+        .import_reader(b"/two", &mut &b"native bytes"[..], true)
+        .unwrap();
+    native.sync().unwrap();
+    drop(native);
+
+    // A bad directory entry must block *all* garbage collection, regardless
+    // of enumeration order. Only the exact staging grammar is reclaimable.
+    let entries = dir.0.join("objects");
+    let orphan = entries.join("0000000000000001.abcdef1234567890.old");
+    let invalid = entries.join("0000000000000002.ABCDEF1234567890.old");
+    fs::write(&orphan, b"abandoned").unwrap();
+    fs::write(&invalid, b"not a generated name").unwrap();
+    assert!(matches!(attach(), Err(Errno(22))));
+    assert_eq!(fs::read(&orphan).unwrap(), b"abandoned");
+    assert_eq!(fs::read(&invalid).unwrap(), b"not a generated name");
+    fs::remove_file(invalid).unwrap();
+    let restored = attach().unwrap();
+    assert!(!orphan.exists());
+    assert_eq!(restored.executable(b"/one").unwrap(), b"provider bytes");
+    assert_eq!(restored.executable(b"/two").unwrap(), b"native bytes");
+}

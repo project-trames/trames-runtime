@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Physical access to an exclusively owned private store. No guest path,
+//! address or Linux descriptor crosses this interface. The store lease
+//! remains live until the last open inode and its submitted work are gone.
+use crate::Errno;
+use alloc::{boxed::Box, format, string::String, sync::Arc};
+use trames_shared::io::{self, Read, Seek, Write};
+type Result<T> = core::result::Result<T, Errno>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stage {
+    New,
+    Old,
+    Publish,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Key {
+    Manifest,
+    PendingManifest,
+    Journal,
+    Data(u64),
+    Grant(u64),
+    PendingGrant(u64),
+    Staged(u64, u64, Stage),
+}
+
+impl Key {
+    /// Only canonical lower-case names are admissible. Check bytes before
+    /// splitting strings so malformed native names cannot split a code point.
+    pub fn parse_object(name: &[u8]) -> Result<Self> {
+        fn number(bytes: &[u8]) -> Result<u64> {
+            if bytes.len() != 16
+                || !bytes
+                    .iter()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                return Err(Errno(22));
+            }
+            let digits = core::str::from_utf8(bytes).map_err(|_| Errno(22))?;
+            u64::from_str_radix(digits, 16).map_err(|_| Errno(22))
+        }
+        if !matches!(name.len(), 20 | 37) || name[16] != b'.' {
+            return Err(Errno(22));
+        }
+        let inode = number(&name[..16])?;
+        match &name[17..] {
+            b"dat" => Ok(Self::Data(inode)),
+            b"cap" => Ok(Self::Grant(inode)),
+            b"new" => Ok(Self::PendingGrant(inode)),
+            rest if rest.len() == 20 => {
+                let id = number(&rest[..16])?;
+                let stage = match &rest[16..] {
+                    b".new" => Stage::New,
+                    b".old" => Stage::Old,
+                    b".pub" => Stage::Publish,
+                    _ => return Err(Errno(22)),
+                };
+                Ok(Self::Staged(inode, id, stage))
+            }
+            _ => Err(Errno(22)),
+        }
+    }
+    pub fn object_name(self) -> Option<String> {
+        Some(match self {
+            Self::Data(ino) => format!("{ino:016x}.dat"),
+            Self::Grant(ino) => format!("{ino:016x}.cap"),
+            Self::PendingGrant(ino) => format!("{ino:016x}.new"),
+            Self::Staged(ino, id, stage) => {
+                let suffix = match stage {
+                    Stage::New => "new",
+                    Stage::Old => "old",
+                    Stage::Publish => "pub",
+                };
+                format!("{ino:016x}.{id:016x}.{suffix}")
+            }
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Directory {
+    Root,
+    Objects,
+}
+#[derive(Clone, Copy)]
+pub struct Info {
+    pub length: u64,
+    /// None when file metadata cannot supply an allocation count.
+    pub blocks: Option<u64>,
+}
+
+pub trait RecordIo: Write + Seek + Send + Sync {
+    fn set_len(&self, length: u64) -> io::Result<()>;
+    fn sync_all(&self) -> io::Result<()>;
+}
+
+/// All methods refer to the same retained store. Commit, rollback, I/O
+/// admission and replay live in the VFS. An operation that must suspend
+/// must retain its progress at the executor boundary, never replay a
+/// successful rename or short write.
+pub trait Store: Send + Sync {
+    /// Missing names return None. Reject all non-regular objects.
+    fn info(&self, key: Key) -> Result<Option<Info>>;
+    /// Stream validated, regular object names. Do not hold a gate over
+    /// the callback, which can read other objects in this store.
+    fn visit(&self, visit: &mut dyn FnMut(Key) -> Result<()>) -> Result<()>;
+    fn create_object(&self, inode: u64) -> Result<Arc<dyn ObjectIo>>;
+    fn open_object(&self, inode: u64, write: bool) -> Result<Arc<dyn ObjectIo>>;
+    fn read(&self, key: Key) -> Result<Box<dyn Read + Send>>;
+    /// Journal opens preserve existing bytes. All temporary names require
+    /// exclusive creation. Reject all other keys.
+    fn record(&self, key: Key) -> Result<Box<dyn RecordIo>>;
+    fn remove(&self, key: Key) -> Result<()>;
+    fn link(&self, from: Key, to: Key) -> Result<()>;
+    fn rename(&self, from: Key, to: Key) -> Result<()>;
+    fn sync_file(&self, key: Key) -> Result<()>;
+    fn sync_directory(&self, directory: Directory) -> Result<()>;
+    fn sync_needs_write(&self) -> bool;
+}
+
+/// An already authorized object handle. The original backing chooses how
+/// to open it. Cache entries keep read and write authority distinct.
+pub trait ObjectIo: Send + Sync {
+    fn read_at(&self, bytes: &mut [u8], offset: u64) -> io::Result<usize>;
+    fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<usize>;
+    fn blocks(&self) -> Result<u64>;
+    fn set_len(&self, length: u64) -> io::Result<()>;
+    fn reserve(&self, offset: u64, end: u64) -> Result<()>;
+    fn sync_range(&self, offset: u64, length: u64, flags: u32) -> Result<()>;
+    fn sync(&self, data_only: bool) -> Result<()>;
+}

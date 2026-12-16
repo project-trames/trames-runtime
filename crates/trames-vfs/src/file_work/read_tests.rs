@@ -377,7 +377,7 @@ fn native_unlink_keeps_the_original_open_backend_and_read_prefix() {
     let (mut v, original, fd, target) = setup(&store);
     let notify = watch(&mut v);
     let backing = match &target.0.open.node.as_ref().unwrap().borrow().content {
-        Content::File(data) => data.disk_source().unwrap().0.path.clone(),
+        Content::File(data) => data.disk_source().unwrap().0.test_path(),
         _ => unreachable!(),
     };
     let task = v.cgroup_task(1).unwrap();

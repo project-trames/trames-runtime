@@ -42,6 +42,7 @@ mod pending;
 mod perf;
 #[path = "../../../../crates/trames-vfs/src/file_data/position.rs"]
 mod position;
+mod private_store;
 #[path = "../../../../crates/trames-vfs/src/pty/registry.rs"]
 mod pty_registry;
 #[path = "../../../../crates/trames-memory/src/region_layout.rs"]
@@ -358,6 +359,7 @@ fn driver_handover() {
 }
 
 fn transaction() -> Result<(), u32> {
+    private_store::check();
     retry_handover();
     driver_handover();
     page_index();

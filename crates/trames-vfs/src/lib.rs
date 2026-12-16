@@ -211,6 +211,7 @@ pub use pty::{
 pub use trames_kernel_files::terminal;
 pub use trames_kernel_files::timerfd;
 mod storage;
+pub use storage::provider as disk_provider;
 #[cfg(test)]
 mod storage_tests;
 pub use credentials::{CredentialState, Credentials, Dumpable, ExecCredentials};

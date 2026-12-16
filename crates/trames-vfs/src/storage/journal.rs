@@ -605,8 +605,6 @@ impl ManifestSnapshot {
         Self {
             image,
             wal_file: None,
-            wal_len: 0,
-            wal_dirty: false,
             scratch: Vec::with_capacity(512),
             operations: Vec::with_capacity(8),
         }
@@ -703,14 +701,13 @@ impl ManifestSnapshot {
 impl DiskStore {
     pub(super) fn remove_object(&self, ino: u64) -> Result<()> {
         // Keep the data name occupied until all old sidecars are gone.
-        let path = self.object_path(ino);
-        for file in [path.with_extension("cap"), path] {
-            match fs::remove_file(file) {
+        for file in [Key::Grant(ino), Key::Data(ino)] {
+            match self.io.remove(file) {
                 Ok(()) => {
                     self.objects_generation.fetch_add(1, Ordering::Relaxed);
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(host_errno(error)),
+                Err(Errno(2)) => {}
+                Err(error) => return Err(error),
             }
         }
         Ok(())
@@ -726,36 +723,23 @@ impl DiskStore {
         }
         Ok(())
     }
-    fn journal_file<'a>(&self, state: &'a mut ManifestSnapshot) -> Result<&'a mut File> {
+    fn journal_file<'a>(&self, state: &'a mut ManifestSnapshot) -> Result<&'a mut LogFile> {
         if state.wal_file.is_none() {
-            use trames_shared::io::{Seek, SeekFrom};
-            let path = self.root.join("manifest.wal");
-            let mut options = OpenOptions::new();
-            options.read(true).write(true).create(true).truncate(false);
-            #[cfg(unix)]
-            options
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-            let mut file = options.open(path).map_err(host_errno)?;
-            if !file.metadata().map_err(host_errno)?.is_file() {
-                return Err(Errno(22));
-            }
-            state.wal_len = file.seek(SeekFrom::End(0)).map_err(host_errno)?;
-            state.wal_file = Some(file);
+            state.wal_file = Some(LogFile::open(self.io.record(Key::Journal)?)?);
             self.directory_generation.fetch_add(1, Ordering::Relaxed);
         }
         Ok(state.wal_file.as_mut().unwrap())
     }
     pub(super) fn flush_journal(&self, state: &mut ManifestSnapshot) -> Result<()> {
-        if self.wal_failed.load(Ordering::Relaxed) {
+        if state.wal_file.as_ref().is_some_and(LogFile::failed) {
             return Err(Errno(5));
         }
         self.sync_objects()?;
-        if state.wal_dirty {
-            self.journal_file(state)?.sync_all().map_err(host_errno)?;
-            #[cfg(test)]
-            self.sync_trace.lock().unwrap().push("wal");
-            state.wal_dirty = false;
+        if let Some(log) = state.wal_file.as_mut() {
+            if log.flush()? {
+                #[cfg(test)]
+                self.sync_trace.lock().unwrap().push("wal");
+            }
         }
         self.sync_directory()?;
         self.reclaim_retired()
@@ -772,14 +756,21 @@ impl DiskStore {
         state: &mut Option<ManifestSnapshot>,
         bytes: Vec<u8>,
     ) -> Result<()> {
-        use trames_shared::io::{Seek, SeekFrom};
         // Test-only native path fault injection. Production retains its open
         // WAL descriptor and never re-stats it on ordinary transactions.
         #[cfg(test)]
-        if self.root.join("manifest.wal").is_dir() {
+        if self
+            .root
+            .as_ref()
+            .is_some_and(|root| root.join("manifest.wal").is_dir())
+        {
             return Err(Errno(5));
         }
-        if self.wal_failed.load(Ordering::Relaxed) {
+        if state
+            .as_ref()
+            .and_then(|s| s.wal_file.as_ref())
+            .is_some_and(LogFile::failed)
+        {
             return Err(Errno(5));
         }
         let image = Image::decode(&bytes)?;
@@ -795,22 +786,7 @@ impl DiskStore {
         }
         self.sync_directory()?;
         let state = state.as_mut().unwrap();
-        self.journal_file(state)?.set_len(0).map_err(host_errno)?;
-        state
-            .wal_file
-            .as_mut()
-            .unwrap()
-            .seek(SeekFrom::Start(0))
-            .map_err(host_errno)?;
-        state.wal_len = 0;
-        state.wal_dirty = true;
-        state
-            .wal_file
-            .as_ref()
-            .unwrap()
-            .sync_all()
-            .map_err(host_errno)?;
-        state.wal_dirty = false;
+        self.journal_file(state)?.clear()?;
         self.wal_bytes.store(0, Ordering::Relaxed);
         self.wal_records.store(0, Ordering::Relaxed);
         self.sync_directory()?;
@@ -822,12 +798,15 @@ impl DiskStore {
         next: u64,
         limits: StorageLimits,
     ) -> Result<()> {
-        use trames_shared::io::{Seek, SeekFrom};
         #[cfg(test)]
-        if self.root.join("manifest.wal").is_dir() {
+        if self
+            .root
+            .as_ref()
+            .is_some_and(|root| root.join("manifest.wal").is_dir())
+        {
             return Err(Errno(5));
         }
-        if self.wal_failed.load(Ordering::Relaxed) {
+        if state.wal_file.as_ref().is_some_and(LogFile::failed) {
             return Err(Errno(5));
         }
         let sequence = state.image.sequence.checked_add(1).ok_or(Errno(75))?;
@@ -838,52 +817,36 @@ impl DiskStore {
             &state.operations,
             &mut state.scratch,
         )?;
-        let end = state
-            .wal_len
-            .checked_add(state.scratch.len() as u64)
-            .ok_or(Errno(75))?;
         let permit = cgroup::admit_io(state.scratch.len() as u64, true).map_err(host_errno)?;
         self.journal_file(state)?;
         let undo = state
             .image
             .apply(state.operations.drain(..), sequence, next, limits)?;
-        let start = state.wal_len;
-        let result = (|| {
-            io_write::write_all(state.wal_file.as_mut().unwrap(), &state.scratch, permit)
-                .map_err(host_errno)?;
+        let result = state.wal_file.as_mut().unwrap().append(
+            state.scratch.len(),
+            |file| {
+                io_write::write_all(file, &state.scratch, permit).map_err(host_errno)?;
+                #[cfg(test)]
+                if self
+                    .wal_failures
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    return Err(Errno(5));
+                }
+                Ok(())
+            },
             #[cfg(test)]
-            if self
-                .wal_failures
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                .is_ok()
-            {
-                return Err(Errno(5));
+            &self.wal_rollback_failures,
+        );
+        let end = match result {
+            Ok(end) => end,
+            Err(error) => {
+                state.image.rollback(undo);
+                return Err(error);
             }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            state.image.rollback(undo);
-            let file = state.wal_file.as_mut().unwrap();
-            #[cfg(test)]
-            let forced = self
-                .wal_rollback_failures
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                .is_ok();
-            #[cfg(not(test))]
-            let forced = false;
-            if forced
-                || file
-                    .set_len(start)
-                    .and_then(|_| file.seek(SeekFrom::Start(start)).map(|_| ()))
-                    .is_err()
-            {
-                self.wal_failed.store(true, Ordering::Relaxed);
-            }
-            return Err(error);
-        }
-        state.wal_len = end;
-        state.wal_dirty = true;
-        self.wal_bytes.store(state.wal_len, Ordering::Relaxed);
+        };
+        self.wal_bytes.store(end, Ordering::Relaxed);
         self.wal_records.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }

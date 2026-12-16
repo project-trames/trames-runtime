@@ -1,0 +1,305 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Native private-store adapter. Only generated keys can address the
+//! exclusively locked directory. Guest names never enter the host filesystem.
+use super::*;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::{
+    fs,
+    fs::{File, OpenOptions},
+    path::{Path, PathBuf},
+};
+struct Native {
+    root: PathBuf,
+    _lock: File,
+}
+impl provider::RecordIo for File {
+    fn sync_all(&self) -> io::Result<()> {
+        File::sync_all(self)
+    }
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        File::set_len(self, len)
+    }
+}
+fn regular(path: &Path) -> Result<()> {
+    if !fs::symlink_metadata(path)
+        .map_err(host_errno)?
+        .file_type()
+        .is_file()
+    {
+        return Err(Errno(22));
+    }
+    Ok(())
+}
+fn sync_host_directory(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    return trames_platform::fs::sync_directory(path).map_err(host_errno);
+    #[cfg(unix)]
+    File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(host_errno)
+}
+impl Native {
+    fn open(path: &Path, owner_lock: Option<&Path>) -> Result<Self> {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(path).map_err(host_errno)?;
+        let root = path.canonicalize().map_err(host_errno)?;
+        // Refuse an ordinary host folder accidentally selected as a private store.
+        for entry in fs::read_dir(&root).map_err(host_errno)? {
+            let entry = entry.map_err(host_errno)?;
+            if ![
+                "objects",
+                "manifest",
+                "manifest.new",
+                "manifest.wal",
+                ".lock",
+            ]
+            .iter()
+            .any(|n| entry.file_name() == *n)
+            {
+                return Err(Errno(22));
+            }
+        }
+        let lock_path = owner_lock
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| root.join(".lock"));
+        if !lock_path.is_absolute() {
+            return Err(Errno(22));
+        }
+        match fs::symlink_metadata(&lock_path) {
+            Ok(_) => regular(&lock_path)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(host_errno(e)),
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let lock = options.open(&lock_path).map_err(host_errno)?;
+        lock.try_lock().map_err(|_| Errno(16))?;
+        let objects = root.join("objects");
+        if !objects.try_exists().map_err(host_errno)? {
+            builder.create(&objects).map_err(host_errno)?;
+        }
+        if !fs::symlink_metadata(&objects)
+            .map_err(host_errno)?
+            .file_type()
+            .is_dir()
+        {
+            return Err(Errno(22));
+        }
+
+        Ok(Self { root, _lock: lock })
+    }
+    fn path(&self, key: Key) -> PathBuf {
+        match key {
+            Key::Manifest => self.root.join("manifest"),
+            Key::PendingManifest => self.root.join("manifest.new"),
+            Key::Journal => self.root.join("manifest.wal"),
+            _ => self
+                .root
+                .join("objects")
+                .join(key.object_name().expect("object key")),
+        }
+    }
+    fn open_regular(&self, key: Key, write: bool) -> Result<File> {
+        let path = self.path(key);
+        regular(&path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(write);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+        }
+        let file = options.open(path).map_err(host_errno)?;
+        if !file.metadata().map_err(host_errno)?.is_file() {
+            return Err(Errno(22));
+        }
+        Ok(file)
+    }
+}
+
+impl StoreIo for Native {
+    fn info(&self, key: Key) -> Result<Option<provider::Info>> {
+        let meta = match fs::symlink_metadata(self.path(key)) {
+            Ok(meta) if meta.is_file() => meta,
+            Ok(_) => return Err(Errno(22)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(host_errno(e)),
+        };
+        #[cfg(unix)]
+        let blocks = {
+            use std::os::unix::fs::MetadataExt;
+            Some(meta.blocks())
+        };
+        #[cfg(not(unix))]
+        let blocks = None;
+        Ok(Some(provider::Info {
+            length: meta.len(),
+            blocks,
+        }))
+    }
+    fn visit(&self, visit: &mut dyn FnMut(Key) -> Result<()>) -> Result<()> {
+        for entry in fs::read_dir(self.root.join("objects")).map_err(host_errno)? {
+            let entry = entry.map_err(host_errno)?;
+            let name = entry.file_name();
+            let key = Key::parse_object(name.to_str().ok_or(Errno(22))?.as_bytes())?;
+            regular(&entry.path())?;
+            visit(key)?;
+        }
+        Ok(())
+    }
+    fn open_object(&self, inode: u64, write: bool) -> Result<DiskLease> {
+        Ok(Arc::new(self.open_regular(Key::Data(inode), write)?))
+    }
+    fn create_object(&self, inode: u64) -> Result<DiskLease> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options
+            .open(self.path(Key::Data(inode)))
+            .map_err(host_errno)?;
+        #[cfg(windows)]
+        trames_platform::mark_sparse(&file).map_err(host_errno)?;
+        Ok(Arc::new(file))
+    }
+    fn read(&self, key: Key) -> Result<Box<dyn Read + Send>> {
+        Ok(Box::new(self.open_regular(key, false)?))
+    }
+    fn record(&self, key: Key) -> Result<Box<dyn provider::RecordIo>> {
+        let mut options = OpenOptions::new();
+        options.write(true);
+        match key {
+            Key::Journal => {
+                options.read(true).create(true).truncate(false);
+                #[cfg(unix)]
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    options.custom_flags(0x00200000);
+                }
+            }
+            Key::PendingManifest
+            | Key::PendingGrant(_)
+            | Key::Staged(_, _, provider::Stage::New) => {
+                options.create_new(true);
+            }
+            _ => return Err(Errno(22)),
+        }
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options.open(self.path(key)).map_err(host_errno)?;
+        if key == Key::Journal && !file.metadata().map_err(host_errno)?.is_file() {
+            return Err(Errno(22));
+        }
+        Ok(Box::new(file))
+    }
+    fn remove(&self, key: Key) -> Result<()> {
+        fs::remove_file(self.path(key)).map_err(host_errno)
+    }
+    fn link(&self, from: Key, to: Key) -> Result<()> {
+        fs::hard_link(self.path(from), self.path(to)).map_err(host_errno)
+    }
+    fn rename(&self, from: Key, to: Key) -> Result<()> {
+        fs::rename(self.path(from), self.path(to)).map_err(host_errno)
+    }
+    fn sync_file(&self, key: Key) -> Result<()> {
+        self.open_regular(key, self.sync_needs_write())?
+            .sync_all()
+            .map_err(host_errno)
+    }
+    fn sync_directory(&self, directory: Directory) -> Result<()> {
+        match directory {
+            Directory::Root => sync_host_directory(&self.root),
+            Directory::Objects => sync_host_directory(&self.root.join("objects")),
+        }
+    }
+    fn sync_needs_write(&self) -> bool {
+        cfg!(windows)
+    }
+}
+
+#[cfg(test)]
+impl DiskBacking {
+    pub(crate) fn test_path(&self) -> PathBuf {
+        self._store.as_ref().unwrap().object_path(self.inode)
+    }
+}
+impl DiskStore {
+    pub(super) fn open(path: &Path, owner_lock: Option<&Path>) -> Result<Arc<Self>> {
+        let native = Native::open(path, owner_lock)?;
+        #[cfg(test)]
+        let root = native.root.clone();
+        let store = Self::from_provider(Box::new(native));
+        #[cfg(test)]
+        let store = {
+            let mut store = store;
+            Arc::get_mut(&mut store).unwrap().root = Some(root);
+            store
+        };
+        Ok(store)
+    }
+    #[cfg(test)]
+    pub(super) fn object_path(&self, inode: u64) -> PathBuf {
+        self.root
+            .as_ref()
+            .unwrap()
+            .join("objects")
+            .join(format!("{inode:016x}.dat"))
+    }
+}
+
+impl Vfs {
+    /// Native-only destructive reset of an app-owned private store. The caller
+    /// must serialize reset with new opens. A live worker/orphan keeps the lock
+    /// and returns EBUSY; unsupported/corrupt manifests need not be decoded.
+    pub fn reset_disk(path: impl AsRef<Path>) -> Result<()> {
+        Self::reset_disk_locked(path.as_ref(), None)
+    }
+    /// The native adapter must use the same owner lock for every open/reset.
+    /// iOS keeps it in the containing app's private container, outside the shared
+    /// data container whose file locks cannot survive application suspension.
+    pub fn reset_disk_with_owner_lock(path: impl AsRef<Path>, owner_lock: &Path) -> Result<()> {
+        Self::reset_disk_locked(path.as_ref(), Some(owner_lock))
+    }
+    fn reset_disk_locked(path: &Path, owner_lock: Option<&Path>) -> Result<()> {
+        let disk = Native::open(path, owner_lock)?;
+        fs::remove_dir_all(&disk.root).map_err(host_errno)
+    }
+    /// Open an app-owned store. Guest path bytes never become host file names.
+    pub fn open_disk(path: impl AsRef<Path>, options: DiskOptions) -> Result<Self> {
+        Self::open_disk_locked(path.as_ref(), options, None)
+    }
+    /// Native single-writer embedding with an app-private owner lock. All opens
+    /// and resets of this store must supply the same lock path. Read-only file
+    /// providers must read the manifest/objects without opening another VFS.
+    pub fn open_disk_with_owner_lock(
+        path: impl AsRef<Path>,
+        options: DiskOptions,
+        owner_lock: &Path,
+    ) -> Result<Self> {
+        Self::open_disk_locked(path.as_ref(), options, Some(owner_lock))
+    }
+    fn open_disk_locked(
+        path: &Path,
+        options: DiskOptions,
+        owner_lock: Option<&Path>,
+    ) -> Result<Self> {
+        Self::restore_disk(DiskStore::open(path, owner_lock)?, options)
+    }
+}
+
+/// A native attachment can be passed through the public provider boundary
+/// without giving a path to VFS, including in the test build.
+#[cfg(test)]
+pub(super) fn attach(path: &Path) -> Result<Box<dyn StoreIo>> {
+    Ok(Box::new(Native::open(path, None)?))
+}

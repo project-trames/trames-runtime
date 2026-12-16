@@ -5,8 +5,8 @@
 use super::*;
 use sha2::{Digest, Sha256};
 const MAGIC: &[u8; 8] = b"TRMCAP01";
-pub(super) fn digest(path: &Path) -> Result<[u8; 32]> {
-    let mut file = File::open(path).map_err(host_errno)?;
+pub(super) fn digest(store: &dyn StoreIo, inode: u64) -> Result<[u8; 32]> {
+    let mut file = store.read(Key::Data(inode))?;
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 16384];
     loop {
@@ -19,7 +19,7 @@ pub(super) fn digest(path: &Path) -> Result<[u8; 32]> {
     Ok(hash.finalize().into())
 }
 pub(super) fn encode(backing: &DiskBacking, caps: file_caps::FileCaps) -> Result<Vec<u8>> {
-    encode_digest(caps, digest(&backing.path)?)
+    encode_digest(caps, digest(backing.store()?, backing.inode)?)
 }
 pub(super) fn encode_digest(caps: file_caps::FileCaps, digest: [u8; 32]) -> Result<Vec<u8>> {
     let record = caps.encode(&UserNamespace::default())?;
@@ -29,7 +29,11 @@ pub(super) fn encode_digest(caps: file_caps::FileCaps, digest: [u8; 32]) -> Resu
     out.extend(digest);
     Ok(out)
 }
-pub(super) fn decode(path: &Path, bytes: &[u8]) -> Result<(Option<file_caps::FileCaps>, bool)> {
+pub(super) fn decode(
+    store: &dyn StoreIo,
+    inode: u64,
+    bytes: &[u8],
+) -> Result<(Option<file_caps::FileCaps>, bool)> {
     if matches!(bytes.len(), 20 | 24) {
         return file_caps::FileCaps::parse(bytes, &UserNamespace::default())
             .map(|c| (Some(c), true));
@@ -43,7 +47,7 @@ pub(super) fn decode(path: &Path, bytes: &[u8]) -> Result<(Option<file_caps::Fil
     }
     let caps = file_caps::FileCaps::parse(&bytes[12..12 + n], &UserNamespace::default())?;
     Ok((
-        (digest(path)?.as_slice() == &bytes[12 + n..]).then_some(caps),
+        (digest(store, inode)?.as_slice() == &bytes[12 + n..]).then_some(caps),
         false,
     ))
 }

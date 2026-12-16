@@ -83,7 +83,11 @@ fn sidecar(node: &NodeRef) -> std::path::PathBuf {
     let Content::File(data) = &n.content else {
         panic!("file")
     };
-    data.disk_source().unwrap().0.path.with_extension("cap")
+    data.disk_source()
+        .unwrap()
+        .0
+        .test_path()
+        .with_extension("cap")
 }
 fn temporary(store: &Store) -> Vec<std::path::PathBuf> {
     std::fs::read_dir(store.0.join("objects"))

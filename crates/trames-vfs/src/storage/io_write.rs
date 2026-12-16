@@ -12,7 +12,7 @@ use trames_shared::prelude::*;
 /// even if a later native write fails; failures before this helper refund the
 /// complete, still-unissued permit on drop.
 pub(super) fn write_all(
-    writer: &mut impl Write,
+    writer: &mut (impl Write + ?Sized),
     bytes: &[u8],
     permit: Option<IoPermit>,
 ) -> io::Result<()> {

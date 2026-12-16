@@ -876,7 +876,6 @@ impl HostFs {
                             charge: trames_shared::Published::new(),
                             preallocated_on_load: 0,
                             dirty: Default::default(),
-                            path: Default::default(),
                             remove_on_drop: AtomicBool::new(false),
                             _store: None,
                             host: Some(file.clone()),

@@ -1,19 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Coordinator capabilities and Send-only host work are deliberately distinct.
 use super::*;
-use trames_shared::io;
-
-/// An already authorized object handle. The original backing chooses how
-/// to open it. Cache entries keep read and write authority distinct.
-pub(crate) trait ObjectIo: Send + Sync {
-    fn read_at(&self, bytes: &mut [u8], offset: u64) -> io::Result<usize>;
-    fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<usize>;
-    fn blocks(&self) -> Result<u64>;
-    fn set_len(&self, length: u64) -> io::Result<()>;
-    fn reserve(&self, offset: u64, end: u64) -> Result<()>;
-    fn sync_range(&self, offset: u64, length: u64, flags: u32) -> Result<()>;
-    fn sync(&self, data_only: bool) -> Result<()>;
-}
+use crate::storage::provider::ObjectIo;
 
 /// Worker-local, bounded host handles. Weak identities neither retain an
 /// unlinked object nor keep a store locked after its last guest/job reference.

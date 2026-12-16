@@ -318,17 +318,15 @@ pub(super) fn replay(bytes: &mut Vec<u8>, wal: &[u8]) -> Result<usize> {
     Ok(at)
 }
 pub(super) fn recover(disk: &DiskStore, bytes: &mut Vec<u8>) -> Result<()> {
-    let path = disk.root.join("manifest.wal");
-    if !path.try_exists().map_err(host_errno)? {
+    if disk.io.info(Key::Journal)?.is_none() {
         *disk.checkpoint.acquire()? = Some(ManifestSnapshot::new(journal::Image::decode(bytes)?));
         return Ok(());
     }
-    regular(&path)?;
     let mut wal = Vec::new();
     // One large transaction can exceed the periodic threshold; bound recovery
     // by the maximum frame plus one checkpoint interval, before allocation.
-    File::open(&path)
-        .map_err(host_errno)?
+    disk.io
+        .read(Key::Journal)?
         .take(MAX_RECORD + CHECKPOINT_BYTES + 25)
         .read_to_end(&mut wal)
         .map_err(host_errno)?;
@@ -364,12 +362,8 @@ fn recover_missing_creations(
     let mut missing = alloc::collections::BTreeSet::new();
     for (ino, node) in &image.nodes {
         if *ino >= base_next && node.fixed[12] == 1 && node.references > 0 {
-            match fs::symlink_metadata(disk.object_path(*ino)) {
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    missing.insert(*ino);
-                }
-                Err(error) => return Err(host_errno(error)),
+            if disk.io.info(Key::Data(*ino))?.is_none() {
+                missing.insert(*ino);
             }
         }
     }

@@ -2,15 +2,23 @@
 //! Private inode objects and an atomic, versioned namespace manifest.
 use super::*;
 pub(super) use crate::resource_io::host_errno;
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::{fs, fs::File, fs::OpenOptions, path::Path, path::PathBuf};
+#[cfg(test)]
+use std::{fs, fs::OpenOptions, path::Path, path::PathBuf};
+pub mod provider;
+use provider::{Directory, Key, Store as StoreIo};
+#[cfg(not(target_os = "none"))]
+mod native_store;
+#[cfg(all(feature = "hostfs", unix))]
+pub(super) use native_io::sync_backing_range;
+#[cfg(not(target_os = "none"))]
 use trames_shared::io;
 use trames_shared::{io::Read, io::Write};
 use trames_shared::{time::SystemTime, time::UNIX_EPOCH};
 mod cap_record;
 mod io_write;
 mod journal;
+mod log_file;
+use log_file::LogFile;
 #[cfg(test)]
 mod journal_tests;
 #[cfg(not(target_os = "none"))]
@@ -117,7 +125,7 @@ pub(super) struct DiskObject {
 // This lease retains both the object and the store lock until the last job ends.
 #[derive(Default)]
 pub(super) struct FileHandles {
-    entries: [Option<alloc::sync::Weak<dyn disk_io::ObjectIo>>; 2],
+    entries: [Option<alloc::sync::Weak<dyn provider::ObjectIo>>; 2],
     newborn: bool,
 }
 impl FileHandles {
@@ -131,7 +139,6 @@ impl FileHandles {
     }
 }
 pub(super) struct DiskBacking {
-    pub(super) path: PathBuf,
     pub(super) remove_on_drop: core::sync::atomic::AtomicBool,
     // An open-unlinked file must keep the store's exclusive lock alive.
     pub(super) _store: Option<Arc<DiskStore>>,
@@ -145,59 +152,6 @@ pub(super) struct DiskBacking {
     // Updated under the original PlainFile byte guard; no per-byte counter.
     pub(super) dirty: core::sync::atomic::AtomicU8,
 }
-pub(super) fn reserve_backing_range(file: &File, offset: u64, end: u64) -> Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let result = {
-        use std::os::fd::AsRawFd;
-        // SAFETY: A retained writable FD and a validated, nonnegative range.
-        unsafe { libc::fallocate(file.as_raw_fd(), 1, offset as i64, (end - offset) as i64) }
-    };
-    #[cfg(target_vendor = "apple")]
-    let result = {
-        use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
-        let _ = offset;
-        let allocated = file
-            .metadata()
-            .map_err(host_errno)?
-            .blocks()
-            .saturating_mul(512);
-        if allocated >= end {
-            return Ok(());
-        }
-        let mut request = libc::fstore_t {
-            fst_flags: libc::F_ALLOCATEALL | libc::F_ALLOCATEPERSIST,
-            fst_posmode: libc::F_PEOFPOSMODE,
-            fst_offset: 0,
-            fst_length: (end - allocated) as i64,
-            fst_bytesalloc: 0,
-        };
-        // SAFETY: F_PREALLOCATE takes a mutable fstore_t on this retained FD.
-        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut request) }
-    };
-    #[cfg(windows)]
-    {
-        let _ = offset;
-        trames_platform::reserve_file(file, end).map_err(|error| {
-            if error.kind() == io::ErrorKind::Unsupported {
-                Errno(95)
-            } else {
-                host_errno(error)
-            }
-        })?;
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_vendor = "apple",
-        windows
-    )))]
-    return Err(Errno(95));
-    #[cfg(unix)]
-    if result < 0 {
-        return Err(host_errno(io::Error::last_os_error()));
-    }
-    Ok(())
-}
 impl DiskObject {
     // Held under the existing byte lock. Bound sidecars reject changed object
     // bytes even if deferred unlink persistence is lost on host power failure.
@@ -205,11 +159,9 @@ impl DiskObject {
         if self.capabilities.is_none() {
             return Ok(());
         }
-        let path = self.backing.path.with_extension("cap");
-        match fs::remove_file(&path) {
-            Ok(()) => (),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(host_errno(e)),
+        match self.backing.store()?.remove(Key::Grant(self.backing.inode)) {
+            Ok(()) | Err(Errno(2)) => (),
+            Err(error) => return Err(error),
         }
         self.capabilities = None;
         self.backing.mark_caps_dirty();
@@ -220,20 +172,16 @@ impl DiskObject {
         // Admission precedes the temporary file and the durability barrier.
         // A suspended metadata request can retry without repeating either.
         let permit = cgroup::admit_io(bytes.len() as u64, true).map_err(host_errno)?;
-        let path = self.backing.path.with_extension("cap");
-        let temp = path.with_extension("new");
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&temp).map_err(host_errno)?;
-        let commit = (|| -> io::Result<()> {
-            io_write::write_all(&mut file, &bytes, permit)?;
-            fs::rename(&temp, &path)
+        let store = self.backing.store()?;
+        let temp = Key::PendingGrant(self.backing.inode);
+        let mut file = store.record(temp)?;
+        let commit = (|| {
+            io_write::write_all(&mut file, &bytes, permit).map_err(host_errno)?;
+            store.rename(temp, Key::Grant(self.backing.inode))
         })();
         if let Err(error) = commit {
-            let _ = fs::remove_file(&temp);
-            return Err(host_errno(error));
+            let _ = store.remove(temp);
+            return Err(error);
         }
         self.capabilities = Some(caps);
         self.backing.mark_caps_dirty();
@@ -247,10 +195,12 @@ impl DiskObject {
         self.backing.handle(write)
     }
     pub(super) fn sync_range(&self, offset: u64, length: u64, flags: u32) -> Result<()> {
-        self.open(cfg!(windows))?.sync_range(offset, length, flags)
+        self.open(self.backing.sync_needs_write())?
+            .sync_range(offset, length, flags)
     }
     pub(super) fn sync_content(&self, data_only: bool) -> Result<()> {
-        self.open(cfg!(windows))?.sync(data_only)?;
+        self.open(self.backing.sync_needs_write())?
+            .sync(data_only)?;
         self.backing.sync_caps()?;
         self.backing.dirty.store(0, Ordering::Relaxed);
         Ok(())
@@ -258,19 +208,25 @@ impl DiskObject {
 }
 // An open file description pins the provider handle, without borrowing
 // the provider or exposing a native descriptor to common mapping code.
-pub(super) type DiskLease = Arc<dyn disk_io::ObjectIo>;
+pub(super) type DiskLease = Arc<dyn provider::ObjectIo>;
 
 impl DiskBacking {
+    fn store(&self) -> Result<&dyn StoreIo> {
+        self._store
+            .as_ref()
+            .map(|store| store.io.as_ref())
+            .ok_or(Errno(95))
+    }
+    fn sync_needs_write(&self) -> bool {
+        self._store
+            .as_ref()
+            .is_some_and(|store| store.io.sync_needs_write())
+    }
     pub(super) fn sync_caps(&self) -> Result<()> {
         if self.dirty.load(Ordering::Relaxed) & 2 != 0 {
-            match OpenOptions::new()
-                .read(true)
-                .write(cfg!(windows))
-                .open(self.path.with_extension("cap"))
-            {
-                Ok(file) => file.sync_all().map_err(host_errno)?,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(host_errno(error)),
+            match self.store()?.sync_file(Key::Grant(self.inode)) {
+                Ok(()) | Err(Errno(2)) => (),
+                Err(error) => return Err(error),
             }
         }
         Ok(())
@@ -297,19 +253,15 @@ impl DiskBacking {
         if let Some(file) = cached {
             return file.blocks();
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            Ok(fs::symlink_metadata(&self.path)
-                .map_err(host_errno)?
-                .blocks())
+        let info = self.store()?.info(Key::Data(self.inode))?.ok_or(Errno(2))?;
+        match info.blocks {
+            Some(blocks) => Ok(blocks),
+            None => self.handle(false)?.blocks(),
         }
-        #[cfg(not(unix))]
-        self.handle(false)?.blocks()
     }
     // Submitted durability jobs revalidate and open a fresh handle.
     pub(super) fn sync_independent(&self, data_only: bool) -> Result<()> {
-        self.open(cfg!(windows))?.sync(data_only)
+        self.open(self.sync_needs_write())?.sync(data_only)
     }
     pub(super) fn private_lease(&self, write: bool) -> Result<Option<DiskLease>> {
         if self._store.is_none() {
@@ -360,23 +312,7 @@ impl DiskBacking {
                 host.file(write)?.file.try_clone().map_err(host_errno)?,
             ));
         }
-        regular(&self.path)?;
-        let mut options = OpenOptions::new();
-        options.read(true).write(write);
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        options.custom_flags(0x20000); // O_NOFOLLOW
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        options.custom_flags(0x100); // O_NOFOLLOW
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
-        }
-        let file = options.open(&self.path).map_err(host_errno)?;
-        if !file.metadata().map_err(host_errno)?.is_file() {
-            return Err(Errno(22));
-        }
-        Ok(Arc::new(file))
+        self.store()?.open_object(self.inode, write)
     }
 }
 impl Drop for DiskBacking {
@@ -390,8 +326,6 @@ impl Drop for DiskBacking {
                 // A lost unsynced unlink frame must leave the prior checkpoint's
                 // object available. Reclaim only after namespace durability.
                 store.objects.retire(self.inode);
-            } else {
-                let _ = fs::remove_file(&self.path);
             }
         }
     }
@@ -782,47 +716,19 @@ impl FileData {
     }
 }
 
-// Apple filesystems expose a file-wide data flush. Keep the stronger wait
-// confined to this explicit syscall; guest mapped-page writeback is ranged.
-pub(super) fn sync_backing_range(
-    file: &std::fs::File,
-    offset: u64,
-    length: u64,
-    flags: u32,
-) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        let result =
-            unsafe { libc::sync_file_range(file.as_raw_fd(), offset as i64, length as i64, flags) };
-        if result < 0 {
-            return Err(host_errno(trames_shared::io::Error::last_os_error()));
-        }
-        Ok(())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (offset, length, flags);
-        file.sync_data().map_err(host_errno)
-    }
-}
-
 struct ManifestSnapshot {
     image: journal::Image,
-    wal_file: Option<File>,
-    wal_len: u64,
-    wal_dirty: bool,
+    wal_file: Option<LogFile>,
     scratch: Vec<u8>,
     operations: Vec<journal::Op>,
 }
 pub(super) struct DiskStore {
-    root: PathBuf,
-    _lock: File,
+    #[cfg(test)]
+    root: Option<PathBuf>,
     checkpoint: Arc<objects::Checkpoint<ManifestSnapshot>>,
     initializing: core::sync::atomic::AtomicBool,
     wal_bytes: AtomicU64,
     pub(super) wal_records: AtomicU64,
-    wal_failed: core::sync::atomic::AtomicBool,
     // Namespace publication only; normal byte reads/writes do not touch these.
     // A generation observed before a successful host flush is covered by it.
     // Concurrent later mutations remain pending; completion never regresses.
@@ -842,85 +748,19 @@ pub(super) struct DiskStore {
     objects: objects::Objects<crate::file_data::PlainFile>,
     // One cold creation handoff slot, never an FD per closed cached inode.
     newborn: trames_shared::state::Slot<Option<(u64, DiskLease)>>,
-}
-fn regular(path: &Path) -> Result<()> {
-    if !fs::symlink_metadata(path)
-        .map_err(host_errno)?
-        .file_type()
-        .is_file()
-    {
-        return Err(Errno(22));
-    }
-    Ok(())
-}
-fn sync_host_directory(path: &Path) -> Result<()> {
-    #[cfg(windows)]
-    return trames_platform::fs::sync_directory(path).map_err(host_errno);
-    #[cfg(unix)]
-    File::open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(host_errno)
+    // Dropped after the retained journal and newborn handle.
+    io: Box<dyn StoreIo>,
 }
 impl DiskStore {
-    fn open(path: &Path, owner_lock: Option<&Path>) -> Result<Arc<Self>> {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        builder.mode(0o700);
-        builder.create(path).map_err(host_errno)?;
-        let root = path.canonicalize().map_err(host_errno)?;
-        // Refuse an ordinary host folder accidentally selected as a private store.
-        for entry in fs::read_dir(&root).map_err(host_errno)? {
-            let entry = entry.map_err(host_errno)?;
-            if ![
-                "objects",
-                "manifest",
-                "manifest.new",
-                "manifest.wal",
-                ".lock",
-            ]
-            .iter()
-            .any(|n| entry.file_name() == *n)
-            {
-                return Err(Errno(22));
-            }
-        }
-        let lock_path = owner_lock
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| root.join(".lock"));
-        if !lock_path.is_absolute() {
-            return Err(Errno(22));
-        }
-        match fs::symlink_metadata(&lock_path) {
-            Ok(_) => regular(&lock_path)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(host_errno(e)),
-        }
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let lock = options.open(&lock_path).map_err(host_errno)?;
-        lock.try_lock().map_err(|_| Errno(16))?;
-        let objects = root.join("objects");
-        if !objects.try_exists().map_err(host_errno)? {
-            builder.create(&objects).map_err(host_errno)?;
-        }
-        if !fs::symlink_metadata(&objects)
-            .map_err(host_errno)?
-            .file_type()
-            .is_dir()
-        {
-            return Err(Errno(22));
-        }
-        Ok(Arc::new(Self {
-            root,
-            _lock: lock,
+    fn from_provider(io: Box<dyn StoreIo>) -> Arc<Self> {
+        Arc::new(Self {
+            io,
+            #[cfg(test)]
+            root: None,
             checkpoint: Default::default(),
             initializing: core::sync::atomic::AtomicBool::new(false),
             wal_bytes: AtomicU64::new(0),
             wal_records: AtomicU64::new(0),
-            wal_failed: core::sync::atomic::AtomicBool::new(false),
             objects_generation: AtomicU64::new(1),
             objects_synced: AtomicU64::new(0),
             directory_generation: AtomicU64::new(1),
@@ -936,17 +776,9 @@ impl DiskStore {
             used: Arc::new(AtomicU64::new(0)),
             objects: Default::default(),
             newborn: Default::default(),
-        }))
-    }
-    fn object_path(&self, inode: u64) -> PathBuf {
-        self.root.join("objects").join(format!("{inode:016x}.dat"))
+        })
     }
     pub fn create(self: &Arc<Self>, inode: u64) -> Result<FileData> {
-        let path = self.object_path(inode);
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
         // Only failed unpublished allocations can reuse an inode. Serialize
         // their removal with a durable sweep, rechecking after admission.
         // An unrelated or hostile path is always subject to create_new.
@@ -954,10 +786,7 @@ impl DiskStore {
             let _checkpoint = self.checkpoint.acquire()?;
             self.objects.reclaim(inode, |ino| self.remove_object(ino))?;
         }
-        let file = options.open(&path).map_err(host_errno)?;
-        #[cfg(windows)]
-        trames_platform::mark_sparse(&file).map_err(host_errno)?;
-        let file: DiskLease = Arc::new(file);
+        let file = self.io.create_object(inode)?;
         drop(self.newborn.replace(Some((inode, file.clone()))));
         self.objects_generation.fetch_add(1, Ordering::Relaxed);
         Ok(FileData::disk(DiskObject {
@@ -971,7 +800,6 @@ impl DiskStore {
                 charge: trames_shared::Published::new(),
                 preallocated_on_load: 0,
                 dirty: Default::default(),
-                path,
                 remove_on_drop: core::sync::atomic::AtomicBool::new(true),
                 _store: Some(self.clone()),
                 #[cfg(all(feature = "hostfs", unix))]
@@ -981,23 +809,14 @@ impl DiskStore {
         }))
     }
     fn load(self: &Arc<Self>, inode: u64) -> Result<FileData> {
-        let path = self.object_path(inode);
-        regular(&path)?;
-        let meta = fs::symlink_metadata(&path).map_err(host_errno)?;
-        let length = meta.len();
-        #[cfg(unix)]
-        let preallocated_on_load = {
-            use std::os::unix::fs::MetadataExt;
-            let allocated = meta.blocks().saturating_mul(512);
-            let block = 4096;
-            if allocated > length.div_ceil(block).saturating_mul(block) {
-                allocated
-            } else {
-                0
-            }
+        let info = self.io.info(Key::Data(inode))?.ok_or(Errno(2))?;
+        let length = info.length;
+        let allocated = info.blocks.unwrap_or_default().saturating_mul(512);
+        let preallocated_on_load = if allocated > length.div_ceil(4096).saturating_mul(4096) {
+            allocated
+        } else {
+            0
         };
-        #[cfg(not(unix))]
-        let preallocated_on_load = 0;
         Ok(FileData::disk(DiskObject {
             capabilities: None,
             length,
@@ -1006,7 +825,6 @@ impl DiskStore {
                 charge: trames_shared::Published::new(),
                 preallocated_on_load,
                 dirty: Default::default(),
-                path,
                 remove_on_drop: core::sync::atomic::AtomicBool::new(false),
                 _store: Some(self.clone()),
                 #[cfg(all(feature = "hostfs", unix))]
@@ -1021,27 +839,23 @@ impl DiskStore {
         if self.objects_synced.load(Ordering::Relaxed) < generation {
             #[cfg(test)]
             self.sync_trace.lock().unwrap().push("objects");
-            sync_host_directory(&self.root.join("objects"))?;
+            self.io.sync_directory(Directory::Objects)?;
             self.objects_synced.fetch_max(generation, Ordering::Relaxed);
         }
         Ok(())
     }
 
     fn commit_admitted(&self, bytes: &[u8], permit: Option<cgroup::IoPermit>) -> Result<()> {
-        let tmp = self.root.join("manifest.new");
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&tmp).map_err(host_errno)?;
+        let tmp = Key::PendingManifest;
+        let mut file = self.io.record(tmp)?;
         let before_rename = (|| {
             io_write::write_all(&mut file, bytes, permit).map_err(host_errno)?;
             file.sync_all().map_err(host_errno)?;
             self.sync_objects()?;
-            fs::rename(&tmp, self.root.join("manifest")).map_err(host_errno)
+            self.io.rename(tmp, Key::Manifest)
         })();
         if let Err(e) = before_rename {
-            let _ = fs::remove_file(tmp);
+            let _ = self.io.remove(tmp);
             return Err(e);
         }
         // The caller records the new sequence before reporting directory
@@ -1065,7 +879,7 @@ impl DiskStore {
                 return Err(Errno(5));
             }
         }
-        sync_host_directory(&self.root)?;
+        self.io.sync_directory(Directory::Root)?;
         self.directory_synced
             .fetch_max(generation, Ordering::Relaxed);
         Ok(())
@@ -1081,37 +895,21 @@ impl DiskStore {
     fn recover(&self, live: &BTreeMap<u64, NodeRef>) -> Result<()> {
         let mut garbage = Vec::new();
         let mut upgrades = Vec::new();
-        for entry in fs::read_dir(self.root.join("objects")).map_err(host_errno)? {
-            let e = entry.map_err(host_errno)?;
-            let name = e.file_name().into_string().map_err(|_| Errno(22))?;
-            if projection_caps::temporary_name(&name) {
-                regular(&e.path())?;
-                garbage.push(e.path());
-                if garbage.len() > MAX_DISK_NODES {
-                    return Err(Errno(28));
-                }
-                continue;
-            }
-            if name.len() != 20
-                || !matches!(name.as_bytes().get(16..), Some(b".dat" | b".cap" | b".new"))
-                || !name[..16]
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            {
-                return Err(Errno(22));
-            }
-            let ino = u64::from_str_radix(&name[..16], 16).map_err(|_| Errno(22))?;
-            regular(&e.path())?;
-            let node = live
-                .get(&ino)
-                .filter(|n| matches!(n.borrow().content, Content::File(_)));
-            match (node, &name[16..]) {
-                (Some(node), ".cap") => {
+        self.io.visit(&mut |key| {
+            match key {
+                Key::Grant(ino)
+                    if live
+                        .get(&ino)
+                        .is_some_and(|n| matches!(n.borrow().content, Content::File(_))) =>
+                {
+                    let node = &live[&ino];
                     let mut bytes = Vec::with_capacity(69);
-                    File::open(e.path())
-                        .and_then(|f| f.take(69).read_to_end(&mut bytes))
+                    self.io
+                        .read(key)?
+                        .take(69)
+                        .read_to_end(&mut bytes)
                         .map_err(host_errno)?;
-                    let (caps, legacy) = cap_record::decode(&self.object_path(ino), &bytes)?;
+                    let (caps, legacy) = cap_record::decode(self.io.as_ref(), ino, &bytes)?;
                     let n = node.borrow();
                     let Content::File(FileData::Plain(file)) = &n.content else {
                         return Err(Errno(22));
@@ -1122,16 +920,24 @@ impl DiskStore {
                             upgrades.push((file.clone(), caps));
                         }
                     } else {
-                        garbage.push(e.path());
+                        garbage.push(key);
                     }
                 }
-                (Some(_), ".dat") => (),
-                _ => garbage.push(e.path()),
+                Key::Data(ino)
+                    if live
+                        .get(&ino)
+                        .is_some_and(|n| matches!(n.borrow().content, Content::File(_))) =>
+                {
+                    ()
+                }
+                Key::Manifest | Key::PendingManifest | Key::Journal => return Err(Errno(22)),
+                _ => garbage.push(key),
             }
             if garbage.len() > MAX_DISK_NODES {
                 return Err(Errno(28));
             }
-        }
+            Ok(())
+        })?;
         // Upgrade legacy grants before this open's explicit checkpoint. No guest
         // can mutate bytes until bound sidecars have reached that boundary.
         for (file, caps) in upgrades {
@@ -1140,16 +946,14 @@ impl DiskStore {
         // Do not delete anything until the manifest and every directory entry validate.
         if !garbage.is_empty() {
             self.objects_generation.fetch_add(1, Ordering::Relaxed);
-            for path in garbage {
-                fs::remove_file(path).map_err(host_errno)?;
+            for key in garbage {
+                self.io.remove(key)?;
             }
             // Rollback may make old inode numbers available again.
-            sync_host_directory(&self.root.join("objects"))?;
+            self.io.sync_directory(Directory::Objects)?;
         }
-        let tmp = self.root.join("manifest.new");
-        if tmp.try_exists().map_err(host_errno)? {
-            regular(&tmp)?;
-            fs::remove_file(tmp).map_err(host_errno)?;
+        if self.io.info(Key::PendingManifest)?.is_some() {
+            self.io.remove(Key::PendingManifest)?;
         }
         Ok(())
     }
@@ -1570,22 +1374,6 @@ pub(super) fn checksum(data: &[u8]) -> u64 {
 }
 
 impl Vfs {
-    /// Native-only destructive reset of an app-owned private store. The caller
-    /// must serialize reset with new opens. A live worker/orphan keeps the lock
-    /// and returns EBUSY; unsupported/corrupt manifests need not be decoded.
-    pub fn reset_disk(path: impl AsRef<Path>) -> Result<()> {
-        Self::reset_disk_locked(path.as_ref(), None)
-    }
-    /// The native adapter must use the same owner lock for every open/reset.
-    /// iOS keeps it in the containing app's private container, outside the shared
-    /// data container whose file locks cannot survive application suspension.
-    pub fn reset_disk_with_owner_lock(path: impl AsRef<Path>, owner_lock: &Path) -> Result<()> {
-        Self::reset_disk_locked(path.as_ref(), Some(owner_lock))
-    }
-    fn reset_disk_locked(path: &Path, owner_lock: Option<&Path>) -> Result<()> {
-        let disk = DiskStore::open(path, owner_lock)?;
-        fs::remove_dir_all(&disk.root).map_err(host_errno)
-    }
     /// Explicit application installer: replace every alias of this executable in
     /// one namespace commit. Existing open descriptions retain the previous inode.
     pub fn install_executable(&mut self, path: &[u8], mut bytes: &[u8]) -> Result<()> {
@@ -1717,34 +1505,18 @@ impl Vfs {
             Err(error) => Err(error),
         }
     }
-    /// Open an app-owned store. Guest path bytes never become host file names.
-    pub fn open_disk(path: impl AsRef<Path>, options: DiskOptions) -> Result<Self> {
-        Self::open_disk_locked(path.as_ref(), options, None)
+    /// Attach a deployment-owned private volume. All providers run the same
+    /// manifest, write-ahead log, quota and recovery transactions.
+    pub fn open_store(provider: Box<dyn StoreIo>, options: DiskOptions) -> Result<Self> {
+        Self::restore_disk(DiskStore::from_provider(provider), options)
     }
-    /// Native single-writer embedding with an app-private owner lock. All opens
-    /// and resets of this store must supply the same lock path. Read-only file
-    /// providers must read the manifest/objects without opening another VFS.
-    pub fn open_disk_with_owner_lock(
-        path: impl AsRef<Path>,
-        options: DiskOptions,
-        owner_lock: &Path,
-    ) -> Result<Self> {
-        Self::open_disk_locked(path.as_ref(), options, Some(owner_lock))
-    }
-    fn open_disk_locked(
-        path: &Path,
-        options: DiskOptions,
-        owner_lock: Option<&Path>,
-    ) -> Result<Self> {
+    fn restore_disk(mut disk: Arc<DiskStore>, options: DiskOptions) -> Result<Self> {
         let mut v = Vfs::default();
-        let mut disk = DiskStore::open(path, owner_lock)?;
         Arc::get_mut(&mut disk).expect("unpublished store").used = v.fs.quota.used.clone();
-        let manifest = disk.root.join("manifest");
-        if manifest.try_exists().map_err(host_errno)? {
-            regular(&manifest)?;
+        if disk.io.info(Key::Manifest)?.is_some() {
             let mut bytes = Vec::new();
-            File::open(manifest)
-                .map_err(host_errno)?
+            disk.io
+                .read(Key::Manifest)?
                 .take(MAX_MANIFEST + 1)
                 .read_to_end(&mut bytes)
                 .map_err(host_errno)?;
@@ -2351,7 +2123,11 @@ pub(super) fn test_record_bytes(root: &Path) -> u64 {
 pub(super) fn force_checkpoint_for_test(v: &Vfs, root: &Path) {
     let set = |fs: &FsHandle| {
         if let Some(disk) = &fs.borrow().disk {
-            if root.canonicalize().ok().as_ref() == Some(&disk.root) {
+            if disk
+                .root
+                .as_ref()
+                .is_some_and(|path| root.canonicalize().ok().as_ref() == Some(path))
+            {
                 disk.wal_records
                     .store(journal::CHECKPOINT_RECORDS, Ordering::Relaxed);
             }
