@@ -875,7 +875,7 @@ pub(crate) struct Kernel<C: Cpu> {
     execution_epoch_for_test: Option<EpochObserver<C>>,
     profile_syscalls: bool,
     idle: Duration,
-    load: Arc<std::sync::Mutex<crate::proc_views::Load>>,
+    load: Arc<crate::proc_views::Load>,
     next_resource: Arc<core::sync::atomic::AtomicU64>,
     timers: Arc<trames_kernel::timers::Timers>,
     native: trames_accel::native::Registry,
@@ -1351,7 +1351,7 @@ impl<C: Cpu> Kernel<C> {
                 idle: self.idle,
                 memory_limit: memory.total,
                 available_memory: Some(memory.available),
-                load: self.load.lock().unwrap().sample(
+                load: self.load.sample(
                     Instant::now(),
                     self.processes
                         .values()
@@ -2660,7 +2660,7 @@ impl<C: Cpu> Kernel<C> {
                         self.proc_source.as_ref().and_then(|source| source.host.as_ref().map(|host| host())));
                     trames_linux::SystemInfo {
                         uptime: self.started.elapsed(),
-                        load: self.load.lock().unwrap().sample(Instant::now(), self.processes.values().filter(|task| task.runnable()).count() + usize::from(runnable)),
+                        load: self.load.sample(Instant::now(), self.processes.values().filter(|task| task.runnable()).count() + usize::from(runnable)),
                         total: memory.total,
                         free: memory.free,
                         tasks: self.processes.len() + 1,

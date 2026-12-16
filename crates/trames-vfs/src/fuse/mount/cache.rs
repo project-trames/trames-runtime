@@ -25,8 +25,8 @@ pub(super) struct Cache {
     // Conservative dirty-page pressure, not a completion or ownership count.
     // Repeated writes may overcount; close/sync inspect the original pages.
     pub(super) buffered_pressure: AtomicU64,
-    error: Mutex<(u64, Option<Errno>)>,
-    executor: Mutex<Option<Weak<dyn trames_memory::SyncExecutor>>>,
+    error: trames_shared::state::Slot<(u64, Option<Errno>)>,
+    executor: trames_shared::state::WeakTarget<dyn trames_memory::SyncExecutor>,
     pressure_writeback: trames_memory::CgroupWriteback,
 }
 impl Default for Cache {
@@ -43,8 +43,8 @@ impl Default for Cache {
             buffered_writers: Mutex::default(),
             pressure_originals: Mutex::default(),
             buffered_pressure: Default::default(),
-            error: Mutex::default(),
-            executor: Mutex::default(),
+            error: Default::default(),
+            executor: Default::default(),
             pressure_writeback: Default::default(),
         }
     }
@@ -61,7 +61,7 @@ pub(super) struct Page {
     pub(super) dirty: AtomicU64,
     mappings: core::sync::atomic::AtomicUsize,
     state: Mutex<PageState>,
-    reclaimed_owner: Mutex<Weak<trames_memory::MemoryCgroup>>,
+    reclaimed_owner: trames_shared::state::WeakTarget<trames_memory::MemoryCgroup>,
 }
 #[derive(Default)]
 struct Allocation {
@@ -92,8 +92,6 @@ impl Allocation {
 impl Page {
     pub(super) fn reclaimed_within(&self, group: &trames_memory::MemoryCgroup) -> bool {
         self.reclaimed_owner
-            .lock()
-            .unwrap()
             .upgrade()
             .is_some_and(|owner| owner.is_within(group))
     }
@@ -284,8 +282,8 @@ impl Cache {
             return None;
         };
         let file = file.clone();
-        let executor = crate::file_actor::sync_executor()
-            .or_else(|| self.executor.try_lock().ok()?.as_ref()?.upgrade())?;
+        let executor =
+            crate::file_actor::sync_executor().or_else(|| self.executor.try_upgrade())?;
         let resource =
             super::writeback::Sync::pressure(file, original, group.clone(), executor.clone());
         self.pressure_writeback.submit(
@@ -352,17 +350,10 @@ impl Cache {
         freed
     }
     pub(super) fn bind_executor(&self, executor: &Arc<dyn trames_memory::SyncExecutor>) {
-        let mut current = self.executor.lock().unwrap();
-        if current.as_ref().and_then(Weak::upgrade).is_none() {
-            *current = Some(Arc::downgrade(executor));
-        }
+        self.executor.bind_if_expired(executor);
     }
     pub(super) fn executor(&self) -> Option<Arc<dyn trames_memory::SyncExecutor>> {
-        self.executor
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(Weak::upgrade)
+        self.executor.upgrade()
     }
     pub(super) fn mapped(&self) -> bool {
         // The original Mapping objects own this count across VMA/view clones.
@@ -370,22 +361,26 @@ impl Cache {
         self.mappings.load(Ordering::Relaxed) != 0
     }
     pub(super) fn error_sequence(&self) -> u64 {
-        self.error.lock().unwrap().0
+        self.error.get().0
     }
     pub(super) fn record_error(&self, error: Errno) {
-        let mut state = self.error.lock().unwrap();
-        state.0 = state.0.wrapping_add(1);
-        state.1 = Some(error);
+        self.error.with(|state| {
+            state.0 = state.0.wrapping_add(1);
+            state.1 = Some(error);
+        });
     }
     pub(super) fn check_error(&self, seen: &AtomicU64) -> Result<()> {
-        let state = self.error.lock().unwrap();
-        let previous = seen.swap(state.0, Ordering::Relaxed);
-        if previous != state.0 {
-            if let Some(error) = state.1 {
-                return Err(error);
+        // Keep the observer exchange ordered with the error version so a
+        // delayed observer cannot move a shared descriptor's cursor backwards.
+        self.error.with(|(version, error)| {
+            let previous = seen.swap(*version, Ordering::Relaxed);
+            if previous != *version {
+                if let Some(error) = *error {
+                    return Err(error);
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
     pub(super) fn writer(&self) -> Option<Arc<super::writeback::OpenWriter>> {
         let mut writers = self.writers.lock().unwrap();
@@ -448,7 +443,7 @@ impl Cache {
             if !page.owners.mark_reclaimed() {
                 continue;
             }
-            *page.reclaimed_owner.lock().unwrap() = Arc::downgrade(&owner);
+            page.reclaimed_owner.bind(&owner);
             page.owners.invalidate_cache();
             *allocation = Arc::default();
             state.valid = false;
@@ -702,7 +697,7 @@ impl Cache {
                     dirty: Default::default(),
                     mappings: Default::default(),
                     state: Mutex::default(),
-                    reclaimed_owner: Mutex::default(),
+                    reclaimed_owner: Default::default(),
                 })
             })
             .clone()

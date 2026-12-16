@@ -287,7 +287,56 @@ fn checkpoint_requests() {
     assert!(queue.is_empty() && !PREEMPT.disabled());
 }
 
+fn driver_handover() {
+    use trames_memory::{pressure::MonitorSlot, MemoryPressure};
+    use trames_shared::{state::WeakTarget, DriverSlot, IoSignal, IoWake};
+    struct Target;
+    impl IoWake for Target {
+        fn wake_io(&self, _: &Arc<IoSignal>) {
+            assert!(!PREEMPT.disabled());
+        }
+    }
+    let first: Arc<dyn IoWake> = Arc::new(Target);
+    let next: Arc<dyn IoWake> = Arc::new(Target);
+    let weak = WeakTarget::default();
+    assert!(weak.bind(&first));
+    assert!(!weak.bind_if_expired(&next));
+    assert!(Arc::ptr_eq(&weak.try_upgrade().unwrap(), &first));
+    drop(first);
+    assert!(weak.upgrade().is_none() && weak.bind_if_expired(&next));
+
+    let driver = DriverSlot::default();
+    let signal = IoSignal::new(1, Arc::downgrade(&next));
+    let old = driver.bind(&signal);
+    let current = driver.bind(&signal);
+    driver.target().unwrap().notify();
+    assert!(!driver.select(Some((&old, &signal)), None));
+    assert!(!driver.current(&old, &signal));
+    assert!(driver.current(&current, &signal));
+    assert!(!driver.release(&old));
+    assert!(!driver.select(None, Some(&signal)));
+    assert!(signal.ready());
+    assert!(driver.select(Some((&current, &signal)), None));
+    assert!(!signal.ready() && driver.release(&current));
+    assert!(driver.target().is_none());
+    let domain = MemoryPressure::new(Arc::new(Default::default));
+    let trigger = MonitorSlot::default();
+    let sub = domain.subscribe(&signal);
+    assert_eq!(trigger.install(&domain, b"some 0 1000000", true), Err(22));
+    assert!(!domain.monitored() && trigger.get().is_none());
+    trigger.install(&domain, b"some 1 2000000", false).unwrap();
+    assert!(domain.monitored() && signal.ready());
+    assert_eq!(trigger.install(&domain, b"full 1 2000000", false), Err(16));
+    assert_eq!(trigger.get().unwrap().epoch(), [0; 2]);
+    assert!(driver.select(None, Some(&signal)));
+    assert!(!signal.ready());
+    drop(sub);
+    drop(trigger);
+    assert!(!domain.monitored() && !PREEMPT.disabled());
+}
+
 fn transaction() -> Result<(), u32> {
+    driver_handover();
     page_index();
     checkpoint_requests();
     structural_admission();

@@ -14,6 +14,13 @@ impl<T> From<T> for Gate<T> {
     }
 }
 
+impl<T> Gate<T> {
+    /// Opportunistic reclaim must not wait for a preempted owner.
+    pub(crate) fn try_guard(&self) -> Option<impl DerefMut<Target = T> + '_> {
+        self.0.try_lock(current(), 0)
+    }
+}
+
 impl<T> Lock<T> for Gate<T> {
     fn guard(&self) -> impl DerefMut<Target = T> {
         let cpu = current();

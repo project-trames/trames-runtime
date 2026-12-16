@@ -5,19 +5,16 @@ use super::*;
 
 impl<C: Cpu> Lifecycle<C> {
     pub(crate) fn proc_ready(&self) -> bool {
-        self.proc_driver
-            .get()
-            .is_some_and(|driver| driver.signal.ready())
+        self.proc_driver.get().is_some_and(|driver| driver.ready())
     }
     pub(crate) fn activate_reads(&self, epoch: &Epoch<C>) {
         let Some(driver) = self.proc_driver.get() else {
             return;
         };
-        driver.signal.reset();
         let source = self.proc_source.as_ref().expect("bound proc source");
         let target: Arc<dyn trames_shared::IoWake> = source.clone();
         let target = Arc::downgrade(&target);
-        for report in source.take_worker_reads(&driver.signal) {
+        for report in driver.take() {
             if !report.alive() || !report.has_requested_reads() {
                 continue;
             }
@@ -164,13 +161,15 @@ mod tests {
             let first =
                 source.bind_reader(trames_shared::IoSignal::new(0, Arc::downgrade(&target)));
             let read = report.request_read_page(0x2000).unwrap();
-            assert_eq!(source.take_worker_reads(&first.signal).len(), 1);
+            assert_eq!(first.take().len(), 1);
             let resource: Arc<dyn trames_shared::IoWake> = source.clone();
             let release = trames_shared::IoSignal::new(1, Arc::downgrade(&resource));
             source.defer_read(report, release.clone(), Vec::new());
-            let next = replace.then(|| {
-                source.bind_reader(trames_shared::IoSignal::new(0, Arc::downgrade(&target)))
-            });
+            let next = replace.then(|| source.bind_reader(first.signal.clone()));
+            if let Some(next) = &next {
+                assert!(first.take().is_empty());
+                assert!(!first.ready() && next.ready());
+            }
             if let Some(next) = &next {
                 next.signal.reset();
             }
@@ -183,7 +182,7 @@ mod tests {
                     "owner cannot take a source retry"
                 );
                 assert!(k.workers.event_timeout(Duration::ZERO).unwrap().is_none());
-                source.take_worker_reads(&next.signal)
+                next.take()
             } else {
                 assert!(matches!(
                     k.workers.event_timeout(Duration::ZERO).unwrap(),

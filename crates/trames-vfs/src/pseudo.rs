@@ -1105,9 +1105,10 @@ pub struct RuntimeInfo {
 }
 #[derive(Default)]
 pub(super) struct PseudoFs {
-    pub(super) memory_pressure: Arc<std::sync::RwLock<Option<Arc<trames_memory::MemoryPressure>>>>,
+    pub(super) memory_pressure:
+        Arc<trames_shared::state::Slot<Option<Arc<trames_memory::MemoryPressure>>>>,
     pub(super) special_supers: Arc<fs_data::SpecialSupers>,
-    pub(super) debug_fs: Arc<std::sync::Mutex<Option<FsHandle>>>,
+    pub(super) debug_fs: Arc<trames_shared::Published<FsHandle>>,
     pub(super) fuse_control: Arc<fuse::Controller>,
     pub(super) keys: Arc<KeyRegistry>,
     pub(super) mount_policy: Arc<mounts::MountPolicy>,
@@ -2320,9 +2321,9 @@ impl Vfs {
             b"/sys/dev/block/253:1" => return Ok(link(b"../../devices/virtual/block/vda/vda1".to_vec())),
             b"/dev/ptmx" => return Ok(Some((Content::Device(Device::Ptmx),0o20666))),
             b"/proc/uptime" => return Ok(regular(trames_shared::load::uptime(r.uptime, r.idle).into_bytes())),
-            b"/proc/pressure" if pseudo.memory_pressure.read().unwrap().is_some() => return Ok(Some((Content::Directory,0o40555))),
-            b"/proc/pressure/memory" if pseudo.memory_pressure.read().unwrap().is_some() => return Ok(Some((file(Vec::new()),0o100666))),
-            b"/proc/zoneinfo" | b"/proc/vmstat" if pseudo.memory_pressure.read().unwrap().is_some() => return Ok(regular(Vec::new())),
+            b"/proc/pressure" if pseudo.memory_pressure.with(|domain| domain.is_some()) => return Ok(Some((Content::Directory,0o40555))),
+            b"/proc/pressure/memory" if pseudo.memory_pressure.with(|domain| domain.is_some()) => return Ok(Some((file(Vec::new()),0o100666))),
+            b"/proc/zoneinfo" | b"/proc/vmstat" if pseudo.memory_pressure.with(|domain| domain.is_some()) => return Ok(regular(Vec::new())),
             b"/proc/meminfo" => {
                 let total = r.memory_limit as u64 / 1024;
                 let used: u64 = r.used_memory as u64 / 1024;

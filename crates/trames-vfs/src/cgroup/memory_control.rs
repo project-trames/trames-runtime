@@ -199,13 +199,7 @@ impl MemoryWrite {
                     && cg
                         .memory_at(member.group())
                         .is_some_and(|owner| owner.is_within(&self.group))
-                    && member
-                        .wake
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .and_then(Weak::upgrade)
-                        .is_some()
+                    && member.wake.upgrade().is_some()
             })?
             .clone();
         let origin = cg.memory_at(member.group())?;
@@ -233,10 +227,7 @@ impl MemoryWrite {
                 if !seen.insert(victim.tgid()) {
                     return None;
                 }
-                Some((
-                    cg.memory_at(victim.group())?,
-                    victim.wake.lock().unwrap().as_ref()?.upgrade()?,
-                ))
+                Some((cg.memory_at(victim.group())?, victim.wake.upgrade()?))
             })
             .collect();
         drop(cg);

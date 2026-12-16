@@ -98,6 +98,7 @@ impl<C: Cpu> Kernel<C> {
             limits: self.memory_limits,
             host,
             reads: Default::default(),
+            reader: Default::default(),
             #[cfg(all(test, trames_interpreter_conformance))]
             wake: Arc::new(move || {
                 let _ = events.send(crate::workers::Event::<C>::VmReady);

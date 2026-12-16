@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
+use trames_shared::state::Slot;
 
 pub(super) const PIDS: u8 = 1;
 pub(super) const CPU: u8 = 2;
@@ -41,7 +42,7 @@ pub(super) struct ControllerChange {
     pub io_retired: Vec<Arc<io::Group>>,
 }
 
-pub(super) struct CpuBandwidth(Mutex<Bandwidth>);
+pub(super) struct CpuBandwidth(Slot<Bandwidth>);
 struct Bandwidth {
     quota: core::time::Duration,
     period: core::time::Duration,
@@ -50,7 +51,7 @@ struct Bandwidth {
 }
 impl CpuBandwidth {
     fn new(quota: u64, period: u64) -> Arc<Self> {
-        Arc::new(Self(Mutex::new(Bandwidth {
+        Arc::new(Self(Slot::new(Bandwidth {
             quota: core::time::Duration::from_micros(quota),
             period: core::time::Duration::from_micros(period),
             expires: None,
@@ -62,23 +63,24 @@ impl CpuBandwidth {
         now: trames_shared::time::Instant,
         elapsed: core::time::Duration,
     ) -> Option<trames_shared::time::Instant> {
-        let mut policy = self.0.lock().unwrap();
         let start = now.checked_sub(elapsed).unwrap_or(now);
-        if policy.expires.is_none_or(|deadline| deadline <= now) {
-            let first = policy.expires.map_or(start, |deadline| deadline.max(start));
-            policy.used = now.saturating_duration_since(first).min(policy.period);
-            policy.expires = Some(first + policy.period);
-            if policy.expires.is_some_and(|deadline| deadline <= now) {
-                policy.expires = Some(now + policy.period);
+        self.0.with(|policy| {
+            if policy.expires.is_none_or(|deadline| deadline <= now) {
+                let first = policy.expires.map_or(start, |deadline| deadline.max(start));
+                policy.used = now.saturating_duration_since(first).min(policy.period);
+                policy.expires = Some(first + policy.period);
+                if policy.expires.is_some_and(|deadline| deadline <= now) {
+                    policy.expires = Some(now + policy.period);
+                }
+            } else {
+                policy.used = policy.used.saturating_add(elapsed);
             }
-        } else {
-            policy.used = policy.used.saturating_add(elapsed);
-        }
-        if policy.used >= policy.quota {
-            policy.expires
-        } else {
-            None
-        }
+            if policy.used >= policy.quota {
+                policy.expires
+            } else {
+                None
+            }
+        })
     }
 }
 

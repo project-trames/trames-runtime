@@ -186,9 +186,7 @@ impl<C: Cpu> Lifecycle<C> {
             .is_ok());
     }
     pub(crate) fn memory_ready(&self) -> bool {
-        self.memory_wake
-            .get()
-            .is_some_and(|wake| wake.signal.ready())
+        self.memory_wake.get().is_some_and(|wake| wake.ready())
     }
     pub(crate) fn memory_signal(&self, signal: &Arc<trames_shared::IoSignal>) -> bool {
         if self
@@ -219,11 +217,14 @@ impl<C: Cpu> Lifecycle<C> {
                 .is_some_and(|wake| Arc::ptr_eq(signal, &wake.signal))
     }
     pub(crate) fn reclaim(&self, epoch: &Epoch<C>) {
-        self.memory_wake
+        if !self
+            .memory_wake
             .get()
             .expect("bound retirement resource")
-            .signal
-            .reset();
+            .select()
+        {
+            return;
+        }
         if let Err(error) = self.memory.pump_with_pause(|id| {
             epoch.pause_memory(id);
         }) {

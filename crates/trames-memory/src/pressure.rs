@@ -75,6 +75,38 @@ pub struct PressureStall {
     task: Arc<PressureTask>,
     id: u64,
 }
+/// One successful trigger registration per open file. Parsing may race,
+/// but only a validated winner can add a monitor to a domain. Readers never
+/// hold a file lock while sampling the domain or delivering a wakeup.
+#[derive(Default)]
+pub struct MonitorSlot {
+    claimed: AtomicBool,
+    value: trames_shared::Published<Arc<PressureMonitor>>,
+}
+impl MonitorSlot {
+    pub fn get(&self) -> Option<&Arc<PressureMonitor>> {
+        self.value.get()
+    }
+    pub fn install(
+        &self,
+        domain: &Arc<MemoryPressure>,
+        bytes: &[u8],
+        privileged: bool,
+    ) -> Result<(), u32> {
+        if self.claimed.load(Ordering::Relaxed) {
+            return Err(16);
+        }
+        let trigger = Trigger::parse(bytes, privileged)?;
+        // Ownership only. Published supplies the acquire/release edge.
+        if self.claimed.swap(true, Ordering::Relaxed) {
+            return Err(16);
+        }
+        let monitor = domain.register_monitor(trigger);
+        assert!(self.value.set(monitor).is_ok());
+        domain.changed.notify_atomic();
+        Ok(())
+    }
+}
 pub struct PressureMonitor {
     domain: Arc<MemoryPressure>,
     id: u64,
@@ -89,6 +121,49 @@ struct Monitor {
     epoch: u64,
     pending: bool,
     next_poll: Option<Instant>,
+}
+struct Trigger {
+    kind: usize,
+    threshold: Duration,
+    window: Duration,
+}
+impl Trigger {
+    fn parse(bytes: &[u8], privileged: bool) -> Result<Self, u32> {
+        let text = core::str::from_utf8(bytes.split(|b| *b == 0).next().unwrap_or_default())
+            .map_err(|_| 22u32)?;
+        let mut parts = text.split_whitespace();
+        let kind = match parts.next() {
+            Some("some") => 0,
+            Some("full") => 1,
+            _ => return Err(22),
+        };
+        let threshold: u64 = parts.next().ok_or(22u32)?.parse().map_err(|_| 22u32)?;
+        let window: u64 = parts.next().ok_or(22u32)?.parse().map_err(|_| 22u32)?;
+        if threshold == 0
+            || threshold > window
+            || window > 10_000_000
+            || (!privileged && !window.is_multiple_of(2_000_000))
+        {
+            return Err(22);
+        }
+        Ok(Self {
+            kind,
+            threshold: Duration::from_micros(threshold),
+            window: Duration::from_micros(window),
+        })
+    }
+    fn activate(&self) -> Monitor {
+        Monitor {
+            kind: self.kind,
+            threshold: self.threshold,
+            window: self.window,
+            since: Instant::now(),
+            last_event: None,
+            epoch: 0,
+            pending: false,
+            next_poll: None,
+        }
+    }
 }
 impl Default for State {
     fn default() -> Self {
@@ -407,45 +482,22 @@ impl MemoryPressure {
         bytes: &[u8],
         privileged: bool,
     ) -> Result<Arc<PressureMonitor>, u32> {
-        let text = core::str::from_utf8(bytes.split(|b| *b == 0).next().unwrap_or_default())
-            .map_err(|_| 22u32)?;
-        let mut parts = text.split_whitespace();
-        let kind = match parts.next() {
-            Some("some") => 0,
-            Some("full") => 1,
-            _ => return Err(22),
-        };
-        let threshold: u64 = parts.next().ok_or(22u32)?.parse().map_err(|_| 22u32)?;
-        let window: u64 = parts.next().ok_or(22u32)?.parse().map_err(|_| 22u32)?;
-        if threshold == 0
-            || threshold > window
-            || window > 10_000_000
-            || (!privileged && !window.is_multiple_of(2_000_000))
-        {
-            return Err(22);
-        }
+        let monitor = self.register_monitor(Trigger::parse(bytes, privileged)?);
+        self.changed.notify_atomic();
+        Ok(monitor)
+    }
+    fn register_monitor(self: &Arc<Self>, trigger: Trigger) -> Arc<PressureMonitor> {
         let id = new_backing_identity();
         self.edit(|state| {
             state.track();
-            state.monitors.insert(
-                id,
-                Monitor {
-                    kind,
-                    threshold: Duration::from_micros(threshold),
-                    window: Duration::from_micros(window),
-                    since: Instant::now(),
-                    last_event: None,
-                    epoch: 0,
-                    pending: false,
-                    next_poll: None,
-                },
-            );
+            // Parsing can precede admission or be preempted. Do not charge
+            // pressure from before the monitor actually joins the domain.
+            state.monitors.insert(id, trigger.activate());
         });
-        self.changed.notify_atomic();
-        Ok(Arc::new(PressureMonitor {
+        Arc::new(PressureMonitor {
             domain: self.clone(),
             id,
-        }))
+        })
     }
     pub(super) fn allocation(self: &Arc<Self>, bytes: usize) -> Result<(), MemoryError> {
         if !self.bounded || !self.monitored() {
@@ -1494,6 +1546,16 @@ mod tests {
         );
         drop(monitor);
         assert!(!domain.monitored());
+    }
+    #[test]
+    fn trigger_window_begins_at_registration_after_validation() {
+        let domain = MemoryPressure::host(constant());
+        let trigger = Trigger::parse(b"some 1 2000000", false).unwrap();
+        let admitted = Instant::now();
+        let monitor = domain.register_monitor(trigger);
+        assert!(domain
+            .state
+            .inspect(|s| s.monitors[&monitor.id].since >= admitted));
     }
     #[test]
     fn trigger_credentials_windows_rate_limit_and_timed_stalls_follow_original_resources() {

@@ -232,7 +232,9 @@ fn resource_deadline_uses_the_existing_layout_driver_without_holding_publication
     let target: Arc<dyn IoWake> = Arc::new(Target);
     let queue = Arc::new(Queue::default());
     let layouts = FileLayouts::new(queue.clone());
-    let driver = layouts.bind_reader(IoSignal::new(0, Arc::downgrade(&target)));
+    let signal = IoSignal::new(0, Arc::downgrade(&target));
+    let old = layouts.bind_reader(signal.clone());
+    let driver = layouts.bind_reader(signal);
     let now = Instant::now();
     let wait = Arc::new(Resource {
         ready: AtomicBool::new(false),
@@ -249,6 +251,16 @@ fn resource_deadline_uses_the_existing_layout_driver_without_holding_publication
         .sync_executor()
         .submit(resource.clone(), Box::new(SyncDone(done.clone())));
     queue.run(&layouts);
+    assert!(driver.ready());
+    assert!(!old.ready());
+    assert!(old.deadline().is_none());
+    assert!(old.take_ready().is_empty());
+    assert!(
+        driver.ready(),
+        "a replaced reader must not clear a reused signal"
+    );
+    drop(old);
+    assert!(layouts.take_owner().is_empty());
     assert!(driver.ready());
     assert!(driver.take_ready().is_empty());
     assert!(!driver.ready());

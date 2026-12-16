@@ -2,7 +2,7 @@
 //! Detached original mms finish on existing executors after their last borrower.
 //! Membership never covers memory commits, notifications or final destruction.
 use alloc::collections::BTreeMap;
-use alloc::{sync::Arc, sync::Weak};
+use alloc::sync::Arc;
 use std::sync::Mutex;
 #[cfg(all(test, trames_interpreter_conformance))]
 use std::sync::OnceLock;
@@ -14,27 +14,30 @@ use trames_shared::{IoSignal, IoSubscription, IoWake};
 pub(crate) struct RetiredMemory {
     pending: Mutex<BTreeMap<u64, Pending>>,
     cleanup: Mutex<BTreeMap<u64, CleanupEntry>>,
-    layouts: Mutex<Option<Weak<trames_linux::FileLayouts>>>,
+    layouts: trames_shared::state::WeakTarget<trames_linux::FileLayouts>,
     #[cfg(all(test, trames_interpreter_conformance))]
     owner: OnceLock<(Arc<dyn IoWake>, Arc<IoSignal>)>,
-    executor: Mutex<Option<Weak<IoSignal>>>,
+    executor: trames_shared::DriverSlot,
 }
 pub(crate) struct Driver {
+    key: trames_shared::DriverKey,
     memory: Arc<RetiredMemory>,
     pub signal: Arc<IoSignal>,
 }
+impl Driver {
+    pub(crate) fn ready(&self) -> bool {
+        self.signal.ready() && self.memory.executor.current(&self.key, &self.signal)
+    }
+    pub(crate) fn select(&self) -> bool {
+        self.memory
+            .executor
+            .select(Some((&self.key, &self.signal)), None)
+    }
+}
 impl Drop for Driver {
     fn drop(&mut self) {
-        let mut executor = self.memory.executor.lock().unwrap();
-        if executor
-            .as_ref()
-            .is_some_and(|current| current.ptr_eq(&Arc::downgrade(&self.signal)))
-        {
-            *executor = None;
-            drop(executor);
-            if self.memory.has_ready() {
-                self.memory.notify();
-            }
+        if self.memory.executor.release(&self.key) && self.memory.has_ready() {
+            self.memory.notify();
         }
     }
 }
@@ -234,7 +237,11 @@ mod tests {
         assert!(first.signal.ready());
         assert!(events.try_recv().is_err());
         let (_next, next, _) = wake();
+        let reused = retired.bind_reader(next.clone());
         let next = retired.bind_reader(next);
+        assert!(!reused.ready() && !reused.select());
+        assert!(next.ready());
+        drop(reused);
         drop(first);
         assert!(
             events.try_recv().is_err(),
@@ -284,7 +291,7 @@ impl IoWake for RetiredMemory {
 }
 impl RetiredMemory {
     pub fn bind_layouts(&self, layouts: &Arc<trames_linux::FileLayouts>) {
-        *self.layouts.lock().unwrap() = Some(Arc::downgrade(layouts));
+        self.layouts.bind(layouts);
     }
     fn finish_closing(
         &self,
@@ -302,13 +309,7 @@ impl RetiredMemory {
         if closing.resources.is_empty() {
             return Ok(true);
         }
-        let layouts = self
-            .layouts
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .ok_or(MemoryError::BackingIo(95))?;
+        let layouts = self.layouts.upgrade().ok_or(MemoryError::BackingIo(95))?;
         let result = layouts.close_mappings(core::mem::take(&mut closing.resources), 0);
         closing.subscription = Some(result.subscribe(signal));
         let finished = result.ready();
@@ -339,12 +340,7 @@ impl RetiredMemory {
                 .any(|entry| !entry.running && entry.signal.ready())
     }
     fn notify(&self) {
-        let executor = self
-            .executor
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(Weak::upgrade);
+        let executor = self.executor.target();
         if let Some(executor) = executor {
             executor.notify();
         } else {
@@ -355,11 +351,12 @@ impl RetiredMemory {
         }
     }
     pub fn bind_reader(self: &Arc<Self>, signal: Arc<IoSignal>) -> Driver {
-        *self.executor.lock().unwrap() = Some(Arc::downgrade(&signal));
+        let key = self.executor.bind(&signal);
         if self.has_ready() {
             signal.notify();
         }
         Driver {
+            key,
             memory: self.clone(),
             signal,
         }

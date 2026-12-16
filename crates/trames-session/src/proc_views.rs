@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Read-only process directory over original task resources and live counters.
-use alloc::{collections::BTreeMap, sync::Arc, sync::Weak};
+use alloc::{collections::BTreeMap, sync::Arc};
 use core::{sync::atomic::AtomicU32, sync::atomic::Ordering, time::Duration};
 use std::sync::Mutex;
 use trames_shared::prelude::*;
@@ -11,7 +11,7 @@ pub(super) struct Source {
     pub directory: Arc<trames_kernel::signal::IoDirectory>,
     pub counters: Arc<trames_vfs::ProcCounters>,
     pub created: AtomicU32,
-    pub load: Arc<Mutex<Load>>,
+    pub load: Arc<Load>,
     pub started: Instant,
     pub boot_time: u64,
     pub cpus: usize,
@@ -21,13 +21,14 @@ pub(super) struct Source {
     pub limits: crate::MemoryLimits,
     pub host: Option<Arc<dyn Fn() -> trames_linux::HostMemoryInfo + Send + Sync>>,
     pub reads: Mutex<Reads>,
+    pub reader: trames_shared::DriverSlot,
     #[cfg(all(test, trames_interpreter_conformance))]
     pub wake: Arc<dyn Fn() + Send + Sync>,
 }
 /// Both Hosted entry paths share this epoch and one scheduler sample.
 pub(super) struct Load {
     origin: Instant,
-    averages: trames_shared::load::Load,
+    averages: trames_shared::state::Slot<trames_shared::load::Load>,
 }
 impl Default for Load {
     fn default() -> Self {
@@ -38,16 +39,16 @@ impl Default for Load {
     }
 }
 impl Load {
-    pub fn sample(&mut self, at: Instant, running: usize) -> [u64; 3] {
+    pub fn sample(&self, at: Instant, running: usize) -> [u64; 3] {
+        let seconds = at.saturating_duration_since(self.origin).as_secs();
         self.averages
-            .sample(at.saturating_duration_since(self.origin).as_secs(), running)
+            .with(|averages| averages.sample(seconds, running))
     }
 }
 #[derive(Default)]
 pub(super) struct Reads {
     pending: Vec<trames_memory::MemoryReport>,
     waiting: Vec<ReadWait>,
-    executor: Option<Weak<trames_vfs::IoSignal>>,
 }
 struct ReadWait {
     report: trames_memory::MemoryReport,
@@ -55,25 +56,29 @@ struct ReadWait {
     _subscriptions: Vec<trames_vfs::IoSubscription>,
 }
 pub(super) struct ReadDriver {
+    key: trames_shared::DriverKey,
     source: Arc<Source>,
     pub signal: Arc<trames_vfs::IoSignal>,
 }
+impl ReadDriver {
+    pub fn ready(&self) -> bool {
+        self.signal.ready() && self.source.reader.current(&self.key, &self.signal)
+    }
+    pub fn take(&self) -> Vec<trames_memory::MemoryReport> {
+        self.source.take_for(Some((&self.key, &self.signal)))
+    }
+}
 impl Drop for ReadDriver {
     fn drop(&mut self) {
-        let mut reads = self.source.reads.lock().unwrap();
-        if reads
-            .executor
-            .as_ref()
-            .is_some_and(|old| old.ptr_eq(&Arc::downgrade(&self.signal)))
-        {
-            reads.executor = None;
-            let pending =
-                !reads.pending.is_empty() || reads.waiting.iter().any(|wait| wait.signal.ready());
-            drop(reads);
-            if pending {
-                #[cfg(all(test, trames_interpreter_conformance))]
-                (self.source.wake)();
-            }
+        if !self.source.reader.release(&self.key) {
+            return;
+        }
+        let reads = self.source.reads.lock().unwrap();
+        let pending =
+            !reads.pending.is_empty() || reads.waiting.iter().any(|wait| wait.signal.ready());
+        drop(reads);
+        if pending {
+            self.source.notify_reads();
         }
     }
 }
@@ -92,9 +97,9 @@ impl Source {
     fn load(&self, at: Instant, sample: bool) -> [u64; 3] {
         if sample {
             let running = Self::running(&self.directory.proc_tasks());
-            self.load.lock().unwrap().sample(at, running)
+            self.load.sample(at, running)
         } else {
-            self.load.lock().unwrap().averages.values()
+            self.load.averages.with(|averages| averages.values())
         }
     }
     fn idle(&self, at: Instant, times: &[Duration]) -> Duration {
@@ -129,32 +134,22 @@ impl Source {
         self.take_for(None)
     }
     pub fn bind_reader(self: &Arc<Self>, signal: Arc<trames_vfs::IoSignal>) -> ReadDriver {
-        self.reads.lock().unwrap().executor = Some(Arc::downgrade(&signal));
+        let key = self.reader.bind(&signal);
         // Subscribe before the retry. Marking a ready request is harmless even
         // before the epoch begins; its first existing executor consumes it.
         signal.notify();
         ReadDriver {
+            key,
             source: self.clone(),
             signal,
         }
     }
-    pub fn take_worker_reads(
-        &self,
-        signal: &Arc<trames_vfs::IoSignal>,
-    ) -> Vec<trames_memory::MemoryReport> {
-        self.take_for(Some(signal))
-    }
     fn take_for(
         &self,
-        executor: Option<&Arc<trames_vfs::IoSignal>>,
+        executor: Option<(&trames_shared::DriverKey, &trames_vfs::IoSignal)>,
     ) -> Vec<trames_memory::MemoryReport> {
         let mut reads = self.reads.lock().unwrap();
-        let current = reads.executor.as_ref().and_then(Weak::upgrade);
-        if match (executor, current.as_ref()) {
-            (Some(requested), Some(current)) => !Arc::ptr_eq(requested, current),
-            (None, None) => false,
-            _ => true,
-        } {
+        if !self.reader.select(executor, None) {
             return Vec::new();
         }
         let mut reports = core::mem::take(&mut reads.pending);
@@ -189,13 +184,7 @@ impl Source {
         }
     }
     fn notify_reads(&self) {
-        let executor = self
-            .reads
-            .lock()
-            .unwrap()
-            .executor
-            .as_ref()
-            .and_then(Weak::upgrade);
+        let executor = self.reader.target();
         if let Some(signal) = executor {
             signal.notify();
         } else {
@@ -242,7 +231,7 @@ impl trames_linux::SystemStatistics for Source {
         let running = Self::running(&tasks);
         Some(trames_linux::SystemInfo {
             uptime: at.saturating_duration_since(self.started),
-            load: self.load.lock().unwrap().sample(at, running),
+            load: self.load.sample(at, running),
             total: memory.total,
             free: memory.free,
             tasks: tasks.len(),

@@ -53,8 +53,9 @@ impl Vfs {
         }
         let (mode, uid, gid) = options(data, 0o700, true)?;
         let resource = self.pseudo.borrow().debug_fs.clone();
-        let mut shared = resource.lock().unwrap();
-        if shared.is_none() {
+        // Prepare an unpublished tree. Only the winner's root and device
+        // escape. Attributes on later mounts still update that same inode.
+        if resource.get().is_none() {
             let fs = ram_filesystem(
                 0,
                 usize::MAX,
@@ -103,9 +104,9 @@ impl Vfs {
                 files.paths.insert(b"/sync".to_vec(), sync);
                 files.paths.insert(b"/sync/sw_sync".to_vec(), sw);
             }
-            *shared = Some(fs);
+            let _ = resource.set(fs);
         }
-        let fs = shared.as_ref().unwrap().clone();
+        let fs = resource.get().expect("debugfs root published").clone();
         let root = fs.borrow().paths[b"/".as_slice()].clone();
         let mut root = root.borrow_mut();
         root.mode = 0o40000 | mode;

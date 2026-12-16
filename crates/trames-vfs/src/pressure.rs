@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Pollable proc pressure OFDs retain their original session resource.
 use super::*;
-use std::sync::Mutex;
-use trames_memory::{pressure::PressureMonitor, MemoryPressure};
+use trames_memory::{pressure::MonitorSlot, MemoryPressure};
 #[derive(Clone, Copy)]
 enum Kind {
     Memory,
@@ -13,28 +12,22 @@ pub(super) struct PressureFile {
     domain: Arc<MemoryPressure>,
     kind: Kind,
     privileged: bool,
-    monitor: Mutex<Option<Arc<PressureMonitor>>>,
+    monitor: MonitorSlot,
 }
 impl PressureFile {
     pub(super) fn epoch(&self) -> [u64; 2] {
-        self.monitor
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map_or([0; 2], |monitor| monitor.epoch())
+        self.monitor.get().map_or([0; 2], |monitor| monitor.epoch())
     }
     pub(super) fn poll(&self, events: u16) -> (u16, [u64; 2]) {
         if !matches!(self.kind, Kind::Memory) {
             return (events & 0x145, [0; 2]);
         }
         self.monitor
-            .lock()
-            .unwrap()
-            .as_ref()
+            .get()
             .map_or((events & 0x147 | 8, [0; 2]), |monitor| monitor.poll(events))
     }
     pub(super) fn acknowledge(&self, epoch: [u64; 2]) {
-        if let Some(monitor) = self.monitor.lock().unwrap().as_ref() {
+        if let Some(monitor) = self.monitor.get() {
             monitor.acknowledge(epoch);
         }
     }
@@ -43,17 +36,11 @@ impl PressureFile {
             return (events & 0x145, [0; 2]);
         }
         self.monitor
-            .lock()
-            .unwrap()
-            .as_ref()
+            .get()
             .map_or((events & 0x147 | 8, [0; 2]), |monitor| monitor.peek(events))
     }
     pub(super) fn deadline(&self) -> Option<trames_shared::time::Instant> {
-        self.monitor
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|monitor| monitor.deadline())
+        self.monitor.get().and_then(|monitor| monitor.deadline())
     }
     pub(super) fn subscribe(
         &self,
@@ -84,27 +71,22 @@ impl PressureFile {
         if bytes.is_empty() {
             return Err(Errno(22));
         }
-        let mut monitor = self.monitor.lock().unwrap();
-        if monitor.is_some() {
-            return Err(Errno(16));
-        }
         // proc PSI imports at most 32 bytes and replaces the final imported
         // byte with NUL, including when the caller omitted a terminator.
         let imported = bytes.len().min(32);
-        *monitor = Some(
-            self.domain
-                .monitor(&bytes[..imported - 1], self.privileged)
-                .map_err(Errno)?,
-        );
+        self.monitor
+            .install(&self.domain, &bytes[..imported - 1], self.privileged)
+            .map_err(Errno)?;
         Ok(bytes.len())
     }
 }
 impl Vfs {
     pub fn bind_memory_pressure(&self, domain: Arc<MemoryPressure>) {
-        *self.pseudo.borrow().memory_pressure.write().unwrap() = Some(domain);
+        let binding = self.pseudo.borrow().memory_pressure.clone();
+        drop(binding.replace(Some(domain)));
     }
     pub fn memory_pressure(&self) -> Option<Arc<MemoryPressure>> {
-        self.pseudo.borrow().memory_pressure.read().unwrap().clone()
+        self.pseudo.borrow().memory_pressure.load()
     }
     pub(super) fn pressure_file(
         &self,
@@ -171,6 +153,52 @@ mod tests {
         for field in ["Tgid:\t1\n", "VmRSS:\t65536 kB\n", "VmSwap:\t0 kB\n"] {
             assert!(status.contains(field), "original lmkd requires {field}");
         }
+    }
+    #[test]
+    fn trigger_install_is_once_per_description_and_signal_observes_the_winner() {
+        use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        struct Probe(Arc<PressureFile>, AtomicUsize);
+        impl trames_shared::IoWake for Probe {
+            fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {
+                // Registration must be queryable from a synchronous wake.
+                assert!(self.0.monitor.get().is_some());
+                self.0.peek(2);
+                self.1.fetch_add(1, Relaxed);
+            }
+        }
+        let domain = MemoryPressure::host(Arc::new(Default::default));
+        let file = Arc::new(PressureFile {
+            kind: Kind::Memory,
+            privileged: true,
+            domain: domain.clone(),
+            monitor: Default::default(),
+        });
+        assert_eq!(file.write(b"invalid\n"), Err(Errno(22)));
+        assert!(!domain.monitored());
+        let probe = Arc::new(Probe(file.clone(), AtomicUsize::new(0)));
+        let target: Arc<dyn trames_shared::IoWake> = probe.clone();
+        let signal = trames_shared::IoSignal::new(1, Arc::downgrade(&target));
+        let subscription = file.subscribe(&signal);
+        let winners = AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    match file.write(b"some 1 2000000\n") {
+                        Ok(_) => {
+                            winners.fetch_add(1, Relaxed);
+                        }
+                        Err(e) => assert_eq!(e, Errno(16)),
+                    }
+                });
+            }
+        });
+        assert_eq!(winners.load(Relaxed), 1);
+        assert_eq!(probe.1.load(Relaxed), 1);
+        assert_eq!(file.write(b"invalid\n"), Err(Errno(16)));
+        drop((subscription, target, probe, file));
+        assert!(!domain.monitored());
     }
     #[test]
     fn concurrent_pollers_consume_one_original_psi_event() {

@@ -47,7 +47,7 @@ mod syscall_dispatch;
 pub use lock::Lock;
 pub mod time;
 mod wake;
-pub use wake::{IoSignal, IoWake, Listeners, WakeQueue};
+pub use wake::{DriverKey, DriverSlot, IoSignal, IoWake, Listeners, WakeQueue};
 pub mod allocation;
 pub use allocation::{
     read_buffer, SharedBudget, SharedFileAccess, SharedFileAccounting, SharedFileCharge,

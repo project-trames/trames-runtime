@@ -9,6 +9,50 @@ use alloc::sync::Arc;
 #[cfg(feature = "hosted")]
 use parking_lot::Mutex as Gate;
 
+/// An object-local callback or owner. Upgrade only pins the target. Never
+/// call it or release the displaced weak allocation under the resident gate.
+pub struct WeakTarget<T: ?Sized>(Slot<Option<alloc::sync::Weak<T>>>);
+impl<T: ?Sized> Default for WeakTarget<T> {
+    fn default() -> Self {
+        Self(Slot::default())
+    }
+}
+impl<T: ?Sized> WeakTarget<T> {
+    pub fn upgrade(&self) -> Option<Arc<T>> {
+        self.0
+            .with(|current| current.as_ref().and_then(alloc::sync::Weak::upgrade))
+    }
+    /// A reclaim pass may skip a contended target without blocking.
+    pub fn try_upgrade(&self) -> Option<Arc<T>> {
+        self.0
+            .try_with(|current| current.as_ref().and_then(alloc::sync::Weak::upgrade))
+            .flatten()
+    }
+    /// Returns true only when installing a different object.
+    pub fn bind(&self, target: &Arc<T>) -> bool {
+        self.install(target, false)
+    }
+    pub fn bind_if_expired(&self, target: &Arc<T>) -> bool {
+        self.install(target, true)
+    }
+    fn install(&self, target: &Arc<T>, preserve_live: bool) -> bool {
+        let mut next = Some(Arc::downgrade(target));
+        self.0.with(|current| {
+            if current.as_ref().is_some_and(|old| {
+                if preserve_live {
+                    old.strong_count() != 0
+                } else {
+                    old.ptr_eq(next.as_ref().unwrap())
+                }
+            }) {
+                return false;
+            }
+            core::mem::swap(current, &mut next);
+            true
+        })
+    }
+}
+
 pub struct Slot<T>(Gate<T>);
 impl<T> From<T> for Slot<T> {
     fn from(value: T) -> Self {
@@ -31,6 +75,14 @@ impl<T> Slot<T> {
         #[cfg(not(feature = "hosted"))]
         let mut state = self.0.guard();
         f(&mut *state)
+    }
+    #[inline]
+    fn try_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        #[cfg(feature = "hosted")]
+        let mut state = self.0.try_lock()?;
+        #[cfg(not(feature = "hosted"))]
+        let mut state = self.0.try_guard()?;
+        Some(f(&mut *state))
     }
     #[inline]
     pub fn replace(&self, value: T) -> T {
@@ -297,6 +349,22 @@ mod tests {
     use super::*;
     use crate::intervals::Regions;
     use alloc::sync::Arc;
+    #[test]
+    fn weak_targets_rebind_after_expiry_and_reclaim_skips_an_active_slot() {
+        let slot = WeakTarget::default();
+        let first = Arc::new(1);
+        let second = Arc::new(2);
+        assert!(slot.bind(&first));
+        assert!(!slot.bind(&first));
+        assert!(!slot.bind_if_expired(&second));
+        slot.0.with(|_| assert!(slot.try_upgrade().is_none()));
+        assert_eq!(*slot.try_upgrade().unwrap(), 1);
+        drop(first);
+        assert!(slot.upgrade().is_none());
+        assert!(slot.bind_if_expired(&second));
+        assert_eq!(*slot.upgrade().unwrap(), 2);
+        assert_eq!(Arc::strong_count(&second), 1);
+    }
     #[test]
     fn a_publish_during_clone_supersedes_the_private_copy() {
         struct Value(u32, alloc::sync::Weak<Slot<Arc<Value>>>);

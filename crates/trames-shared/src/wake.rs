@@ -19,6 +19,60 @@ pub trait IoWake: Send + Sync {
         Ok(None)
     }
 }
+/// Reader handover is keyed by registration, not by signal address. Two
+/// successive readers may deliberately reuse the same execution slot.
+#[derive(Default)]
+pub struct DriverSlot(crate::state::Slot<(u64, Weak<IoSignal>)>);
+pub struct DriverKey(u64);
+impl DriverSlot {
+    pub fn bind(&self, signal: &Arc<IoSignal>) -> DriverKey {
+        let mut next = Arc::downgrade(signal);
+        self.0.with(|(generation, current)| {
+            *generation = generation.wrapping_add(1);
+            core::mem::swap(current, &mut next);
+            DriverKey(*generation)
+        })
+    }
+    pub fn target(&self) -> Option<Arc<IoSignal>> {
+        self.0.with(|(_, current)| current.upgrade())
+    }
+    /// A readiness hint only. Selection rechecks identity before reset.
+    pub fn current(&self, key: &DriverKey, signal: &IoSignal) -> bool {
+        self.0.with(|(generation, target)| {
+            *generation == key.0 && core::ptr::eq(target.as_ptr(), signal)
+        })
+    }
+    pub fn release(&self, key: &DriverKey) -> bool {
+        self.0
+            .with(|(generation, current)| {
+                (*generation == key.0 && current.strong_count() != 0)
+                    .then(|| core::mem::take(current))
+            })
+            .is_some()
+    }
+    /// The work owner holds its own membership lock through selection and
+    /// removal. Only reset the selected signal. Never wake under either lock.
+    pub fn select(
+        &self,
+        reader: Option<(&DriverKey, &IoSignal)>,
+        owner: Option<&IoSignal>,
+    ) -> bool {
+        self.0.with(|(generation, current)| {
+            if let Some((key, signal)) = reader {
+                if *generation != key.0 || !core::ptr::eq(current.as_ptr(), signal) {
+                    return false;
+                }
+                signal.reset();
+            } else if current.strong_count() != 0 {
+                return false;
+            } else if let Some(signal) = owner {
+                signal.reset();
+            }
+            true
+        })
+    }
+}
+
 pub struct IoSignal {
     pub pid: u32,
     fired: AtomicBool,

@@ -4,7 +4,7 @@
 use super::*;
 use alloc::{collections::BTreeSet, sync::Weak};
 use core::{sync::atomic::AtomicBool, sync::atomic::AtomicU32};
-use std::sync::Mutex;
+use trames_shared::state::WeakTarget;
 
 mod controllers;
 mod io;
@@ -170,7 +170,7 @@ struct Member {
     frozen: AtomicBool,
     acknowledged: AtomicBool,
     kill_pending: AtomicBool,
-    wake: Mutex<Option<Weak<dyn TaskSignal>>>,
+    wake: WeakTarget<dyn TaskSignal>,
 }
 impl Member {
     fn oom_protected(&self) -> bool {
@@ -198,7 +198,7 @@ impl Member {
             frozen: AtomicBool::new(frozen),
             acknowledged: AtomicBool::new(frozen),
             kill_pending: AtomicBool::new(false),
-            wake: Mutex::default(),
+            wake: WeakTarget::default(),
         }
     }
     fn tgid(&self) -> u32 {
@@ -208,21 +208,16 @@ impl Member {
         self.group.load(Ordering::Relaxed)
     }
     fn cpu_clock(&self) -> u64 {
-        self.wake
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .map_or(0, |task| {
-                task.cpu_elapsed().as_nanos().min(u64::MAX as u128) as u64
-            })
+        self.wake.upgrade().map_or(0, |task| {
+            task.cpu_elapsed().as_nanos().min(u64::MAX as u128) as u64
+        })
     }
     fn cpu_delta(&self) -> u64 {
         self.cpu_clock()
             .saturating_sub(self.cpu_base.load(Ordering::Relaxed))
     }
     fn notify(&self) {
-        let target = self.wake.lock().unwrap().as_ref().and_then(Weak::upgrade);
+        let target = self.wake.upgrade();
         if let Some(target) = target {
             target.scheduling_changed();
         }
@@ -360,13 +355,7 @@ impl CgroupTask {
                     && cg
                         .memory_at(task.group())
                         .is_some_and(|memory| memory.is_within(&limit))
-                    && task
-                        .wake
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .and_then(Weak::upgrade)
-                        .is_some()
+                    && task.wake.upgrade().is_some()
             };
             let primary = cg
                 .tasks
@@ -394,7 +383,7 @@ impl CgroupTask {
                     {
                         return None;
                     }
-                    let victim = task.wake.lock().unwrap().as_ref().and_then(Weak::upgrade)?;
+                    let victim = task.wake.upgrade()?;
                     Some((victim, memory))
                 })
                 .collect::<Vec<_>>();
@@ -428,13 +417,8 @@ impl CgroupTask {
         self.member.frozen.load(Ordering::Relaxed)
     }
     pub fn bind(&self, target: &Arc<dyn TaskSignal>) {
-        let next = Arc::downgrade(target);
-        {
-            let mut wake = self.member.wake.lock().unwrap();
-            if wake.as_ref().is_some_and(|old| old.ptr_eq(&next)) {
-                return;
-            }
-            *wake = Some(next);
+        if !self.member.wake.bind(target) {
+            return;
         }
         let (events, pending, frozen) = {
             let mut cg = self.groups.borrow_mut();
@@ -515,13 +499,7 @@ impl CgroupTask {
             {
                 return;
             }
-            let target = self
-                .member
-                .wake
-                .lock()
-                .unwrap()
-                .as_ref()
-                .and_then(Weak::upgrade);
+            let target = self.member.wake.upgrade();
             if target.is_some_and(|t| !t.quiescent()) {
                 return;
             }
@@ -1887,7 +1865,7 @@ impl CgroupFile {
                     let group = task.group();
                     let frozen = cg.frozen(group);
                     if task.frozen.swap(frozen, Ordering::Relaxed) != frozen {
-                        let target = task.wake.lock().unwrap().as_ref().and_then(Weak::upgrade);
+                        let target = task.wake.upgrade();
                         let ack = frozen && target.is_none_or(|t| t.quiescent());
                         let old = task.acknowledged.swap(ack, Ordering::Relaxed);
                         cg.adjust(group, 0, i64::from(ack) - i64::from(old));
@@ -1922,7 +1900,7 @@ impl CgroupFile {
                 }
                 let mut signals = Vec::new();
                 for (pid, task) in targets {
-                    let signal = task.wake.lock().unwrap().as_ref().and_then(Weak::upgrade);
+                    let signal = task.wake.upgrade();
                     if let Some(signal) = signal {
                         signals.push(signal);
                     } else {
@@ -2095,7 +2073,7 @@ impl CgroupFile {
                     let moved_cpu = task.cpus.swap(cpus, Ordering::Relaxed) != cpus;
                     let moved = task.frozen.swap(frozen, Ordering::Relaxed) != frozen;
                     let ack = if moved {
-                        let target = task.wake.lock().unwrap().as_ref().and_then(Weak::upgrade);
+                        let target = task.wake.upgrade();
                         frozen && target.is_none_or(|t| t.quiescent())
                     } else {
                         old_ack

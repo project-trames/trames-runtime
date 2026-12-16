@@ -15,7 +15,7 @@ pub struct FileLayouts {
     this: Weak<Self>,
     state: Mutex<State>,
     executor: Arc<dyn FileExecutor>,
-    driver: Mutex<Option<Weak<IoSignal>>>,
+    driver: trames_shared::DriverSlot,
     owner: trames_shared::Published<Arc<IoSignal>>,
     sync_executor: trames_shared::Published<Arc<dyn trames_memory::SyncExecutor>>,
 }
@@ -218,48 +218,32 @@ impl FileLayoutRequest {
     }
 }
 pub struct FileLayoutDriver {
+    key: trames_shared::DriverKey,
     layouts: Arc<FileLayouts>,
     pub signal: Arc<IoSignal>,
 }
 impl FileLayoutDriver {
     pub fn ready(&self) -> bool {
-        self.signal.ready()
+        (self.signal.ready()
             || self
                 .layouts
                 .deadline()
-                .is_some_and(|deadline| deadline <= Instant::now())
+                .is_some_and(|deadline| deadline <= Instant::now()))
+            && self.layouts.driver.current(&self.key, &self.signal)
     }
     pub fn deadline(&self) -> Option<Instant> {
-        self.layouts.deadline()
+        self.layouts
+            .deadline()
+            .filter(|_| self.layouts.driver.current(&self.key, &self.signal))
     }
     pub fn take_ready(&self) -> Vec<FileLayoutRequest> {
-        let current = self.layouts.driver.lock().unwrap();
-        if !current
-            .as_ref()
-            .is_some_and(|weak| weak.ptr_eq(&Arc::downgrade(&self.signal)))
-        {
-            return Vec::new();
-        }
-        self.signal.reset();
-        let requests = self.layouts.take_ready();
-        let waiting = self.layouts.take_waiting();
-        drop(current);
-        self.layouts.resume_waiting(waiting);
-        requests
+        self.layouts.take_selected(Some((&self.key, &self.signal)))
     }
 }
 impl Drop for FileLayoutDriver {
     fn drop(&mut self) {
-        let mut driver = self.layouts.driver.lock().unwrap();
-        if driver
-            .as_ref()
-            .is_some_and(|weak| weak.ptr_eq(&Arc::downgrade(&self.signal)))
-        {
-            *driver = None;
-            drop(driver);
-            if self.layouts.has_ready() {
-                self.layouts.notify();
-            }
+        if self.layouts.driver.release(&self.key) && self.layouts.has_ready() {
+            self.layouts.notify();
         }
     }
 }
@@ -288,7 +272,7 @@ impl FileLayouts {
             this: this.clone(),
             state: Mutex::default(),
             executor,
-            driver: Mutex::default(),
+            driver: Default::default(),
             owner: Default::default(),
             sync_executor: Default::default(),
         })
@@ -302,17 +286,18 @@ impl FileLayouts {
             .clone()
     }
     pub fn bind_reader(self: &Arc<Self>, signal: Arc<IoSignal>) -> FileLayoutDriver {
-        *self.driver.lock().unwrap() = Some(Arc::downgrade(&signal));
+        let key = self.driver.bind(&signal);
         if self.has_ready() {
             signal.notify();
         }
         FileLayoutDriver {
+            key,
             layouts: self.clone(),
             signal,
         }
     }
     fn notify(&self) {
-        let driver = self.driver.lock().unwrap().as_ref().and_then(Weak::upgrade);
+        let driver = self.driver.target();
         if let Some(signal) = driver.or_else(|| self.owner.get().cloned()) {
             signal.notify();
         }
@@ -405,9 +390,8 @@ impl FileLayouts {
         drop(state);
         self.notify();
     }
-    fn take_waiting(&self) -> Vec<WaitingHost> {
+    fn take_waiting(state: &mut State) -> Vec<WaitingHost> {
         let now = Instant::now();
-        let mut state = self.state.lock().unwrap();
         let ids: Vec<_> = state
             .waiting
             .iter()
@@ -485,21 +469,22 @@ impl FileLayouts {
         self.notify();
     }
     pub fn take_owner(&self) -> Vec<FileLayoutRequest> {
-        let driver = self.driver.lock().unwrap();
-        if driver.as_ref().and_then(Weak::upgrade).is_some() {
+        self.take_selected(None)
+    }
+    fn take_selected(
+        &self,
+        reader: Option<(&trames_shared::DriverKey, &IoSignal)>,
+    ) -> Vec<FileLayoutRequest> {
+        // Claim both queues in a single membership transaction. A replacement
+        // rechecks readiness under this same lock. No driver guard spans the
+        // scans, cancellation of subscriptions or resumption of providers.
+        let mut state = self.state.lock().unwrap();
+        if !self
+            .driver
+            .select(reader, self.owner.get().map(Arc::as_ref))
+        {
             return Vec::new();
         }
-        if let Some(signal) = self.owner.get() {
-            signal.reset();
-        }
-        let requests = self.take_ready();
-        let waiting = self.take_waiting();
-        drop(driver);
-        self.resume_waiting(waiting);
-        requests
-    }
-    fn take_ready(&self) -> Vec<FileLayoutRequest> {
-        let mut state = self.state.lock().unwrap();
         let mut requests = Vec::new();
         for id in core::mem::take(&mut state.ready) {
             if let Some(request) = state.pending.remove(&id) {
@@ -509,10 +494,12 @@ impl FileLayouts {
                 state.ready.insert(id);
             }
         }
+        let waiting = Self::take_waiting(&mut state);
         drop(state);
         for request in &mut requests {
             request.waits.clear();
         }
+        self.resume_waiting(waiting);
         requests
     }
     pub fn restore(&self, request: FileLayoutRequest) {
