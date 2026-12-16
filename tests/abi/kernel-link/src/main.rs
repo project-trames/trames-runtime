@@ -8,6 +8,7 @@
 
 extern crate alloc;
 
+mod accel;
 mod arena;
 mod cache;
 use cache::mapped;
@@ -188,6 +189,7 @@ pub extern "C" fn kernel_probe() -> u32 {
             arena::begin_network();
             network::probe();
             linux::probe();
+            accel::probe();
             media::probe();
             locals::probe();
             if arena::UNDER_GATE.load(Relaxed) {

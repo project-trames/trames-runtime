@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Opt-in host SHA-256 service and accounting, independent of guest execution.
 use alloc::{format, string::String};
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 use trames_shared::time::Instant;
 pub const ABI_VERSION: u32 = 1;
 pub const MAX_INPUT: usize = 16 * 1024;
-#[derive(Default, Serialize)]
+#[derive(Default)]
+#[cfg_attr(not(target_os = "none"), derive(serde::Serialize))]
 pub struct Registry {
     pub enabled: bool,
     pub calls: u64,

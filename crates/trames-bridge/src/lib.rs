@@ -9,7 +9,6 @@ extern crate std;
 use alloc::{sync::Arc, vec::Vec};
 use trames_shared::{time::Instant, IoSignal, IoSubscription};
 
-#[cfg(not(target_os = "none"))]
 pub mod hash;
 #[cfg(not(target_os = "none"))]
 mod host;

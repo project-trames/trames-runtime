@@ -1,58 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Optional, evictable acceleration of original guest-owned compression state.
+use alloc::{vec, vec::Vec};
 mod codec;
 mod heap;
 mod image;
 mod projection;
 mod schema;
+pub use crate::catalog::streams::*;
 use crate::native::{Error, Metrics, Return};
+use alloc::sync::Arc;
 use codec::{Kind, Native};
 use heap::{Block, Budget};
 use projection::{External, Pair};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use trames_memory::NativeMemory;
-pub const PROFILE: u64 = 0x0001_000c;
-pub const AUXV_KEY: u64 = 0x5452_000d;
-pub const FUNCTION: u64 = 1;
-pub const ENABLED: bool = cfg!(all(target_arch = "aarch64", unix));
-pub const NAMES: &[(&[u8], u32)] = &[
-    (b"deflateInit2_", 1),
-    (b"inflateInit2_", 2),
-    (b"deflate", 3),
-    (b"inflate", 4),
-    (b"deflateReset", 5),
-    (b"inflateReset", 6),
-    (b"inflateReset2", 7),
-    (b"deflateEnd", 8),
-    (b"inflateEnd", 9),
-    (b"deflateSetDictionary", 10),
-    (b"inflateSetDictionary", 11),
-    (b"lzma_easy_encoder", 12),
-    (b"lzma_stream_decoder", 14),
-    (b"lzma_auto_decoder", 15),
-    (b"lzma_alone_decoder", 16),
-    (b"lzma_code", 17),
-    (b"lzma_end", 18),
-    (b"ZSTD_createCCtx", 19),
-    (b"ZSTD_createCStream", 19),
-    (b"ZSTD_createDCtx", 20),
-    (b"ZSTD_createDStream", 20),
-    (b"ZSTD_compressStream2", 21),
-    (b"ZSTD_decompressStream", 22),
-    (b"ZSTD_initCStream", 23),
-    (b"ZSTD_initDStream", 24),
-    (b"ZSTD_CCtx_reset", 25),
-    (b"ZSTD_DCtx_reset", 26),
-    (b"ZSTD_freeCCtx", 27),
-    (b"ZSTD_freeCStream", 27),
-    (b"ZSTD_freeDCtx", 28),
-    (b"ZSTD_freeDStream", 28),
-    (b"ZSTD_CCtx_setParameter", 29),
-    (b"ZSTD_DCtx_setParameter", 30),
-    (b"ZSTD_flushStream", 31),
-    (b"ZSTD_endStream", 32),
-    (b"ZSTD_compressStream", 33),
-];
 struct Ready {
     kind: Kind,
     root: u64,
@@ -75,8 +36,8 @@ struct Owner {
 }
 #[derive(Clone)]
 pub struct Shared(Arc<Owner>);
-impl std::fmt::Debug for Shared {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Shared {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("Stream acceleration cache")
     }
 }
@@ -203,28 +164,16 @@ pub(crate) fn execute(
     metrics: &mut Metrics,
 ) -> Result<Return, Error> {
     let Some(frame) = read(m, args[0], 72) else {
-        return Ok(if args[1] == 1 {
-            done(args[2])
-        } else {
-            fallback()
-        });
+        return Ok(uncached(args));
     };
-    let a: [u64; 9] = std::array::from_fn(|i| u64at(&frame, i * 8).unwrap());
+    let a: [u64; 9] = core::array::from_fn(|i| u64at(&frame, i * 8).unwrap());
     let op = a[8] & 65535;
     let abi = a[8] >> 16;
     let Some(kind) = codec::kind(op) else {
-        return Ok(if args[1] == 1 {
-            done(args[2])
-        } else {
-            fallback()
-        });
+        return Ok(uncached(args));
     };
     if !ENABLED {
-        return Ok(if args[1] == 1 {
-            done(args[2])
-        } else {
-            fallback()
-        });
+        return Ok(uncached(args));
     }
     if args[1] == 1 {
         let Some(mut p) = shared.complete(args[0], op) else {
@@ -429,7 +378,7 @@ fn external(shared: &Shared, pair: &mut Pair, guest: u64, len: usize) -> Option<
 }
 fn pointers(pair: &Pair, id: u64, guest: u64) -> Option<(*mut u8, *mut u8)> {
     if id == 0 {
-        return Some((std::ptr::null_mut(), std::ptr::null_mut()));
+        return Some((core::ptr::null_mut(), core::ptr::null_mut()));
     }
     let e = pair.external.iter().find(|e| e.id == id)?;
     let offset = usize::try_from(guest.checked_sub(e.guest)?).ok()?;
@@ -454,12 +403,12 @@ fn sync(m: &impl NativeMemory, pair: &mut Pair, id: u64, guest: u64, len: usize)
             if bytes.len() != n {
                 return false;
             }
-            std::ptr::copy_nonoverlapping(
+            core::ptr::copy_nonoverlapping(
                 bytes.as_ptr(),
                 e.a.pointer.add(offset + at),
                 bytes.len(),
             );
-            std::ptr::copy_nonoverlapping(
+            core::ptr::copy_nonoverlapping(
                 bytes.as_ptr(),
                 e.b.pointer.add(offset + at),
                 bytes.len(),
@@ -589,22 +538,22 @@ fn advance(
     io: &mut Option<Io>,
 ) -> Option<u64> {
     let mut ai = codec::Buffer {
-        data: std::ptr::null_mut(),
+        data: core::ptr::null_mut(),
         size: 0,
         pos: 0,
     };
     let mut bi = codec::Buffer {
-        data: std::ptr::null_mut(),
+        data: core::ptr::null_mut(),
         size: 0,
         pos: 0,
     };
     let mut ao = codec::Buffer {
-        data: std::ptr::null_mut(),
+        data: core::ptr::null_mut(),
         size: 0,
         pos: 0,
     };
     let mut bo = codec::Buffer {
-        data: std::ptr::null_mut(),
+        data: core::ptr::null_mut(),
         size: 0,
         pos: 0,
     };
@@ -637,7 +586,7 @@ fn advance(
             return None;
         }
     }
-    let (mut ad, mut bd) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let (mut ad, mut bd) = (core::ptr::null_mut(), core::ptr::null_mut());
     if matches!(op, 10 | 11) {
         let len = a[2] as u32 as usize;
         let id = external(shared, pair, a[1], len)?;
@@ -845,7 +794,7 @@ mod tests {
         assert_eq!(h.events, 1);
         h.free(a);
         assert_eq!(h.events, 2);
-        h.free(std::ptr::null_mut());
+        h.free(core::ptr::null_mut());
         assert_eq!(h.events, 3);
         let mut reservation = heap::Reservation::new(budget.clone());
         assert!(reservation.resize(heap::LIMIT));

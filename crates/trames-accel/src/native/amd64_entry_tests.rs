@@ -8,7 +8,10 @@ fn amd64_media_stub_checks_unaligned_cross_page_bytes_and_live_permissions() {
         memory.map(0x1000, 8192, Permissions::RW).unwrap();
         let start = 0x1000 + offset;
         memory
-            .write(start, &trames_x86_64::native::stub(AUDIO_PROFILE as u32, 1))
+            .write(
+                start,
+                &trames_execution::x86_64_native::stub(AUDIO_PROFILE as u32, 1),
+            )
             .unwrap();
         memory.protect(0x1000, 8192, Permissions::RX).unwrap();
         let mut registry = Registry::default();
@@ -63,7 +66,7 @@ fn architecture_cache_hits_never_authorize_the_other_instruction_layout() {
     memory
         .write(
             0x1000,
-            &trames_x86_64::native::stub(AUDIO_PROFILE as u32, 1),
+            &trames_execution::x86_64_native::stub(AUDIO_PROFILE as u32, 1),
         )
         .unwrap();
     memory.protect(0x1000, 4096, Permissions::RX).unwrap();

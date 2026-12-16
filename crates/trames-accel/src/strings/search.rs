@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Complete pure string algorithms shared by musl and Bionic adapters.
 use crate::native::{Error, Return};
+use alloc::vec::Vec;
 use trames_memory::{NativeMemory, PAGE_SIZE};
 fn done(value: u64) -> Result<Return, Error> {
     Ok(Return {
@@ -48,7 +49,7 @@ fn string(memory: &impl NativeMemory, at: u64) -> Result<Option<Vec<u8>>, Error>
 fn search(memory: &impl NativeMemory, function: u64, a: [u64; 3]) -> Result<Return, Error> {
     let (hay, needle, length, mut needle_len) = if function == 1 {
         let request = memory.native_read_array::<32>(a[0])?;
-        let words: [u64; 4] = std::array::from_fn(|i| {
+        let words: [u64; 4] = core::array::from_fn(|i| {
             u64::from_le_bytes(request[i * 8..i * 8 + 8].try_into().unwrap())
         });
         (words[0], words[2], words[1], words[3])

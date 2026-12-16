@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Complete musl floating conversion over reached guest pages.
+pub use crate::catalog::numeric::*;
 use crate::native::{Error, Metrics, Return};
+use alloc::vec::Vec;
 #[cfg(test)]
 use trames_memory::Memory;
 use trames_memory::{NativeMemory, PAGE_SIZE};
-pub const AUXV_KEY: u64 = 0x5452_0005;
-pub const PROFILE: u64 = 0x0001_0003;
 const OUTPUT_BYTES: usize = 16; // tagged end pointer, Linux errno (zero: unchanged)
 pub(crate) fn parse(
     memory: &mut impl NativeMemory,
@@ -169,6 +169,7 @@ fn record_read(metrics: &mut Metrics, count: usize, direct: bool) {
 }
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
     const MAX_BYTES: usize = 65536;
     use super::*;
     use trames_memory::Permissions;

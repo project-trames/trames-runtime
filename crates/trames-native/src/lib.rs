@@ -1,19 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Signed-in pure host routines. No guest addresses, runtime code or host state.
+#![no_std]
+#[cfg(test)]
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
+#[cfg(test)]
+use alloc::{vec, vec::Vec};
+
+#[cfg(not(target_os = "none"))]
 pub mod allocator;
+#[cfg(not(target_os = "none"))]
 pub mod glibc;
+#[cfg(not(target_os = "none"))]
 pub mod parse;
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(target_os = "none")))]
 core::arch::global_asm!(
     include_str!(concat!(env!("OUT_DIR"), "/memcpy.s")),
     options(raw)
 );
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(target_os = "none")))]
 core::arch::global_asm!(
     include_str!(concat!(env!("OUT_DIR"), "/memset.s")),
     options(raw)
 );
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(target_os = "none")))]
 unsafe extern "C" {
     fn trames_native_memcpy(dst: *mut u8, src: *const u8, len: usize) -> *mut u8;
     fn trames_native_memset(dst: *mut u8, value: i32, len: usize) -> *mut u8;
@@ -25,7 +36,7 @@ unsafe extern "C" {
 /// The caller supplies the CPU memory model's lifetime/concurrency authority;
 /// no pointer escapes and no Rust references may alias concurrent byte writes.
 pub unsafe fn copy_raw(dst: *mut u8, src: *const u8, len: usize) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(target_os = "none")))]
     {
         if dst.cast_const() == src || len == 0 {
             return;
@@ -43,12 +54,12 @@ pub unsafe fn copy_raw(dst: *mut u8, src: *const u8, len: usize) {
         // byte accesses, so LLVM's raw memmove can use the optimized host path.
         // No Rust byte reference, extra lock or ordering barrier is introduced.
         unsafe {
-            std::ptr::copy(src, dst, len);
+            core::ptr::copy(src, dst, len);
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", not(target_os = "none"))))]
     unsafe {
-        std::ptr::copy(src, dst, len);
+        core::ptr::copy(src, dst, len);
     }
 }
 /// Fill a complete raw range under the same authority as `copy_raw`.
@@ -56,39 +67,39 @@ pub unsafe fn copy_raw(dst: *mut u8, src: *const u8, len: usize) {
 /// # Safety
 /// The entire range is live/writable, with no conflicting Rust byte references.
 pub unsafe fn fill_raw(dst: *mut u8, value: u8, len: usize) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(target_os = "none")))]
     unsafe {
         trames_native_memset(dst, value.into(), len);
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", not(target_os = "none"))))]
     unsafe {
-        std::ptr::write_bytes(dst, value, len);
+        core::ptr::write_bytes(dst, value, len);
     }
 }
 pub fn copy(dst: &mut [u8], src: &[u8]) {
     assert_eq!(dst.len(), src.len());
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(target_os = "none")))]
     // SAFETY: Rust slices validate both complete allocations and enforce no alias.
     // The original Arm memcpy touches only this range and preserves the C ABI.
     unsafe {
         trames_native_memcpy(dst.as_mut_ptr(), src.as_ptr(), dst.len());
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", not(target_os = "none"))))]
     dst.copy_from_slice(src);
 }
 pub fn fill(dst: &mut [u8], value: u8) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(target_os = "none")))]
     // SAFETY: The complete exclusive slice is valid. Upstream checks DCZID before
     // its bounded zeroing path; writes remain within the supplied allocation.
     unsafe {
         trames_native_memset(dst.as_mut_ptr(), value.into(), dst.len());
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", not(target_os = "none"))))]
     dst.fill(value);
 }
 /// musl memchr's HASZERO scan, on a checked slice rather than a guest pointer.
 pub fn first_byte(bytes: &[u8], byte: u8) -> Option<usize> {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(target_os = "none")))]
     {
         let mut offset = 0;
         while offset + 16 <= bytes.len() {
@@ -114,9 +125,9 @@ pub fn first_byte(bytes: &[u8], byte: u8) -> Option<usize> {
             .position(|&b| b == byte)
             .map(|i| offset + i)
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", not(target_os = "none"))))]
     let repeated = u64::from_ne_bytes([byte; 8]);
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", not(target_os = "none"))))]
     {
         for (i, chunk) in bytes.chunks_exact(8).enumerate() {
             let value = u64::from_ne_bytes(chunk.try_into().unwrap()) ^ repeated;
@@ -134,11 +145,11 @@ pub fn first_byte(bytes: &[u8], byte: u8) -> Option<usize> {
 
 /// First byte outside a single-character acceptance set.
 pub fn first_not_byte(bytes: &[u8], byte: u8) -> Option<usize> {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(target_os = "none")))]
     let mut offset = 0;
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", not(target_os = "none"))))]
     let offset = 0;
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(target_os = "none")))]
     while offset + 16 <= bytes.len() {
         // SAFETY: baseline NEON, with the complete vector inside the supplied
         // scoped CPU-owned range; no reference or pointer survives the call.
@@ -162,7 +173,7 @@ pub fn first_not_byte(bytes: &[u8], byte: u8) -> Option<usize> {
 
 /// Reverse bounded search, with word skips and exact unsigned-byte matching.
 pub fn last_byte(bytes: &[u8], byte: u8) -> Option<usize> {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(target_os = "none")))]
     {
         let mut end = bytes.len();
         while end >= 16 {
@@ -184,7 +195,7 @@ pub fn last_byte(bytes: &[u8], byte: u8) -> Option<usize> {
         }
         bytes[..end].iter().rposition(|&b| b == byte)
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", not(target_os = "none"))))]
     {
         let repeated = u64::from_ne_bytes([byte; 8]);
         let mut end = bytes.len();
@@ -204,7 +215,7 @@ pub fn last_byte(bytes: &[u8], byte: u8) -> Option<usize> {
 pub fn compare_strings(left: &[u8], right: &[u8]) -> Option<i32> {
     assert_eq!(left.len(), right.len());
     let mut offset = 0;
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(target_os = "none")))]
     while offset + 16 <= left.len() {
         // SAFETY: Both equal-length slices contain the full unaligned vector;
         // equality and zero reductions return only values, retaining no pointer.
@@ -219,7 +230,7 @@ pub fn compare_strings(left: &[u8], right: &[u8]) -> Option<i32> {
         }
         offset += 16;
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", not(target_os = "none"))))]
     while offset + 8 <= left.len() {
         let a = u64::from_ne_bytes(left[offset..offset + 8].try_into().unwrap());
         let b = u64::from_ne_bytes(right[offset..offset + 8].try_into().unwrap());
@@ -240,7 +251,7 @@ pub fn compare_strings(left: &[u8], right: &[u8]) -> Option<i32> {
 pub fn compare(left: &[u8], right: &[u8]) -> i32 {
     assert_eq!(left.len(), right.len());
     let mut offset = 0;
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(target_os = "none")))]
     while offset + 16 <= left.len() {
         // SAFETY: Complete checked vectors on baseline AArch64 NEON.
         let equal = unsafe {
@@ -255,7 +266,7 @@ pub fn compare(left: &[u8], right: &[u8]) -> i32 {
         }
         offset += 16;
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", not(target_os = "none"))))]
     while offset + 8 <= left.len() && left[offset..offset + 8] == right[offset..offset + 8] {
         offset += 8;
     }
@@ -268,11 +279,11 @@ pub fn compare(left: &[u8], right: &[u8]) -> i32 {
 }
 /// Pinned musl strlen.c's HASZERO word algorithm on a validated bounded slice.
 pub fn first_zero(bytes: &[u8]) -> Option<usize> {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(target_os = "none")))]
     {
         first_byte(bytes, 0)
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", not(target_os = "none"))))]
     {
         const ONES: u64 = u64::MAX / 255;
         const HIGHS: u64 = ONES * 128;

@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Versioned original-mallocng hot paths over the authoritative guest heap.
 use crate::native::{Error, Metrics, Return};
-use std::sync::atomic::Ordering;
+use core::sync::atomic::Ordering;
 use trames_memory::{MemoryError, NativeAccessError, NativeMemory};
 use trames_native::allocator::{Access, AccessFailure, ReadPage, Write};
 
-pub const AUXV_KEY: u64 = 0x5452_0007;
-pub const PROFILE: u64 = 0x0001_0005;
-/// Original source/layout identity, shared with the checked guest adapter.
-pub const COOKIE: u64 = 0x1250_0040_03a0_0012;
+pub use crate::catalog::allocator::*;
 const MMAP_THRESHOLD: u64 = 131052;
 
 enum Failure {
@@ -280,6 +277,7 @@ pub(crate) fn step(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
     use trames_memory::{Access as MemoryAccess, CpuMemory, Transfer};
     use trames_memory::{Memory, Permissions, PAGE_SIZE};
     struct Conflict {
@@ -568,7 +566,7 @@ mod tests {
         let mut registry = trames_memory::parallel::Registry::default();
         let first = memory.parallel_view(&mut registry).unwrap();
         let second = first.clone();
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let barrier = alloc::sync::Arc::new(std::sync::Barrier::new(2));
         let handles = [(first, p, 0x2000), (second, q, 0x2100)]
             .into_iter()
             .map(|(mut view, pointer, frame)| {

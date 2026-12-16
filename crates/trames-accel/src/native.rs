@@ -2,19 +2,23 @@
 //! NativeCall v1 catalog: bounded guest-memory operations and versioned musl
 //! adapters. Matching guest code never grants host pointers or kernel authority.
 pub(crate) mod raw_reads;
-use serde::Serialize;
-use std::time::Instant;
 #[cfg(test)]
 use trames_memory::Memory;
 use trames_memory::{MemoryError, NativeAccessError, NativeMemory, Transfer, PAGE_SIZE};
+use trames_shared::time::Instant;
 pub const AUXV_KEY: u64 = 0x5452_0001;
 /// Optional function bitmap: bit (id - 1). Absent on old hosts.
 pub const FEATURES_AUXV_KEY: u64 = 0x5452_0002;
 pub const FUNCTION_COUNT: usize = 32;
-pub const FEATURES: u64 = (1 << FUNCTION_COUNT) - 1;
+// The last two optional entries require pinned C integer/float parsers.
+pub const FEATURES: u64 = if crate::HOST_LIBRARIES {
+    (1 << FUNCTION_COUNT) - 1
+} else {
+    (1 << 30) - 1
+};
 pub const PROFILE: u64 = 0x0001_0001; // protocol 1, pure module 1
 #[cfg(feature = "guest-amd64")]
-pub use trames_x86_64::native::INSTRUCTION as AMD64_INSTRUCTION;
+pub use trames_execution::x86_64_native::INSTRUCTION as AMD64_INSTRUCTION;
 pub const INSTRUCTION: u32 = 0xd44a8a40; // HLT #0x5452, opt-in virtual encoding
 pub const VULKAN_PROFILE: u64 = 0x0001_0006;
 pub const AUDIO_PROFILE: u64 = 0x0001_0008;
@@ -27,7 +31,8 @@ pub const MAX_BYTES: usize = 64 * 1024;
 const MAX_BULK_BYTES: usize = 1024 * 1024;
 #[cfg(test)]
 const MAX_STRING_BYTES: usize = 1024 * 1024;
-#[derive(Default, Debug, Serialize)]
+#[derive(Default, Debug)]
+#[cfg_attr(not(target_os = "none"), derive(serde::Serialize))]
 pub struct Metrics {
     pub calls: u64,
     pub worker_calls: u64,
@@ -261,6 +266,15 @@ pub struct Return {
     pub value: u64,
     pub fallback: bool,
 }
+/// Authenticated wrappers use this signal to resume the displaced original
+/// function. No return value is committed or input data touched on this path.
+#[cfg(target_os = "none")]
+fn original() -> Result<Return, Error> {
+    Ok(Return {
+        value: 0,
+        fallback: true,
+    })
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CheckedStub {
     pc: u64,
@@ -274,6 +288,7 @@ const VALIDATION_SLOTS: usize = 256;
 pub struct Registry {
     pub metrics: Metrics,
     checked: [Option<CheckedStub>; VALIDATION_SLOTS],
+    #[cfg(not(target_os = "none"))]
     streams: crate::streams::Shared,
     timing: bool,
 }
@@ -282,7 +297,11 @@ impl Default for Registry {
         Self {
             metrics: Metrics::default(),
             checked: [None; VALIDATION_SLOTS],
+            #[cfg(not(target_os = "none"))]
             streams: crate::streams::Shared::default(),
+            #[cfg(target_os = "none")]
+            timing: false,
+            #[cfg(not(target_os = "none"))]
             timing: {
                 static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 *ENABLED.get_or_init(|| {
@@ -303,6 +322,7 @@ impl Registry {
     pub fn set_timing(&mut self, enabled: bool) {
         self.timing = enabled;
     }
+    #[cfg(not(target_os = "none"))]
     pub fn with_stream_cache(streams: crate::streams::Shared) -> Self {
         Self {
             streams,
@@ -440,9 +460,9 @@ impl Registry {
             && (12..(1u64 << 47) - 4).contains(&pc);
         if !allowed
             || !self.valid_stub::<{ 1 << 63 }>(memory, pc, module, function, |start| {
-                trames_x86_64::native::matches_bytes(
+                trames_execution::x86_64_native::matches_bytes(
                     start,
-                    &trames_x86_64::native::stub(module as u32, function as u32),
+                    &trames_execution::x86_64_native::stub(module as u32, function as u32),
                     |at| memory.fetch_u32(at),
                 )
             })?
@@ -510,31 +530,22 @@ impl Registry {
             self.metrics.bionic_calls = self.metrics.bionic_calls.saturating_add(1);
             self.metrics.bionic_operations[function as usize - 1] += 1;
             crate::bionic::execute(memory, function, a, &mut self.metrics)
-        } else if module == crate::glibc::PROFILE {
-            self.metrics.glibc_calls += 1;
-            self.metrics.glibc_operations[function as usize - 1] += 1;
-            crate::glibc::execute(memory, function, a, &mut self.metrics)
-        } else if module == crate::compute::PROFILE {
-            self.metrics.compute_calls += 1;
-            self.metrics.compute_operations[function as usize - 1] += 1;
-            crate::compute::execute(memory, function, a, &mut self.metrics)
-        } else if module == crate::streams::PROFILE {
-            self.metrics.stream_calls += 1;
-            crate::streams::execute(&self.streams, memory, a, &mut self.metrics)
         } else if module == crate::callbacks::PROFILE {
             self.metrics.callback_calls = self.metrics.callback_calls.saturating_add(1);
             crate::callbacks::step(memory, a, &mut self.metrics)
-        } else if module == crate::allocator::PROFILE {
-            self.metrics.allocator_calls = self.metrics.allocator_calls.saturating_add(1);
-            crate::allocator::step(memory, function, a, &mut self.metrics)
-        } else if module == crate::integer::PROFILE {
-            self.metrics.integer_calls = self.metrics.integer_calls.saturating_add(1);
-            crate::integer::parse(memory, a, &mut self.metrics)
-        } else if module == crate::numeric::PROFILE {
-            self.metrics.numeric_calls = self.metrics.numeric_calls.saturating_add(1);
-            crate::numeric::parse(memory, a, &mut self.metrics)
         } else {
-            unreachable!("authorized native profile")
+            #[cfg(not(target_os = "none"))]
+            {
+                self.library_call(memory, module, function, a)
+            }
+            #[cfg(target_os = "none")]
+            {
+                if module == crate::streams::PROFILE {
+                    Ok(crate::streams::uncached(a))
+                } else {
+                    original()
+                }
+            }
         };
         if let Some(began) = began {
             let elapsed = began.elapsed().as_nanos().min(u64::MAX as u128) as u64;
@@ -568,6 +579,38 @@ impl Registry {
             _ => {}
         }
         result
+    }
+    #[cfg(not(target_os = "none"))]
+    fn library_call(
+        &mut self,
+        memory: &mut impl NativeMemory,
+        module: u64,
+        function: u64,
+        a: [u64; 3],
+    ) -> Result<Return, Error> {
+        if module == crate::glibc::PROFILE {
+            self.metrics.glibc_calls += 1;
+            self.metrics.glibc_operations[function as usize - 1] += 1;
+            crate::glibc::execute(memory, function, a, &mut self.metrics)
+        } else if module == crate::compute::PROFILE {
+            self.metrics.compute_calls += 1;
+            self.metrics.compute_operations[function as usize - 1] += 1;
+            crate::compute::execute(memory, function, a, &mut self.metrics)
+        } else if module == crate::streams::PROFILE {
+            self.metrics.stream_calls += 1;
+            crate::streams::execute(&self.streams, memory, a, &mut self.metrics)
+        } else if module == crate::allocator::PROFILE {
+            self.metrics.allocator_calls = self.metrics.allocator_calls.saturating_add(1);
+            crate::allocator::step(memory, function, a, &mut self.metrics)
+        } else if module == crate::integer::PROFILE {
+            self.metrics.integer_calls = self.metrics.integer_calls.saturating_add(1);
+            crate::integer::parse(memory, a, &mut self.metrics)
+        } else if module == crate::numeric::PROFILE {
+            self.metrics.numeric_calls = self.metrics.numeric_calls.saturating_add(1);
+            crate::numeric::parse(memory, a, &mut self.metrics)
+        } else {
+            unreachable!("authorized native profile")
+        }
     }
     pub(crate) fn record_transfer(&mut self, transfer: Transfer) {
         self.metrics.bytes_read = self
@@ -733,7 +776,11 @@ impl Registry {
                 self.record_transfer(transfer);
                 done(dst.wrapping_add(length))
             }
+            #[cfg(target_os = "none")]
+            31 | 32 => original(),
+            #[cfg(not(target_os = "none"))]
             31 => crate::integer::plain(memory, a),
+            #[cfg(not(target_os = "none"))]
             32 => crate::numeric::parse_complete(memory, a, &mut self.metrics),
             _ => unreachable!("signed-in pure profile"),
         }
@@ -743,6 +790,7 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::{vec, vec::Vec};
     use trames_memory::Permissions;
     fn memory(function: u64) -> Memory {
         let mut m = Memory::default();
@@ -1189,10 +1237,9 @@ mod tests {
     }
     #[test]
     fn cached_stub_tokens_follow_live_backing_aliases_and_eof_checks() {
-        use std::sync::{
-            atomic::{AtomicBool, AtomicU64, Ordering},
-            Arc, Mutex,
-        };
+        use alloc::sync::Arc;
+        use core::{sync::atomic::AtomicBool, sync::atomic::AtomicU64, sync::atomic::Ordering};
+        use std::sync::Mutex;
         use trames_memory::{backing_changed, PageBacking};
         struct Backing {
             bytes: Mutex<[u8; PAGE_SIZE as usize]>,

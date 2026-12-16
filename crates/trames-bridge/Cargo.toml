@@ -5,12 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 [dependencies]
+sha2 = {version = "0.10", default-features = false}
 trames-shared = { path = "../trames-shared", default-features = false }
 
 [target.'cfg(not(target_os = "none"))'.dependencies]
 trames-shared = { path = "../trames-shared", default-features = false, features = ["hosted"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha2 = "0.10"
 [lints]
 workspace = true

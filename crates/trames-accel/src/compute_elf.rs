@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Reversible cold AArch64 ELF adapters. Original algorithms and entry words
 //! remain available; unsupported ELF layouts are retained byte for byte.
+use alloc::{format, vec, vec::Vec};
 use sha2::{Digest, Sha256};
 const MARKER: &[u8; 8] = b"TRMCMP02";
 const LEGACY: &[u8; 8] = b"TRMCMP01";
@@ -392,6 +393,8 @@ fn restored(bytes: &[u8]) -> Option<Vec<u8>> {
 /// None means already selected or not safely adaptable. Disabling restores a
 /// derivative only after validating its embedded exact-original SHA256 recipe.
 pub fn adapt(bytes: &[u8], enabled: bool) -> Option<Vec<u8>> {
+    // Restoration of an existing wrapper must still run without a provider.
+    let enabled = enabled && crate::HOST_LIBRARIES;
     if bytes.ends_with(MARKER) {
         return if enabled { None } else { restored(bytes) };
     }

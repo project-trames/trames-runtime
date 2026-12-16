@@ -7,10 +7,9 @@ use super::{
     image,
     schema::Layout,
 };
-use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
-};
+use alloc::{collections::BTreeMap, collections::BTreeSet};
+use alloc::{vec, vec::Vec};
+use core::cell::RefCell;
 use trames_memory::NativeMemory;
 pub(super) const IO_ID: u64 = 1 << 63;
 pub(super) struct External {
@@ -94,7 +93,7 @@ pub(super) struct Pair {
 }
 unsafe impl Send for Pair {}
 fn word(p: *const u8, at: usize) -> u64 {
-    unsafe { u64::from_le(std::ptr::read_unaligned(p.add(at).cast::<u64>())) }
+    unsafe { u64::from_le(core::ptr::read_unaligned(p.add(at).cast::<u64>())) }
 }
 fn read(m: &impl NativeMemory, at: u64, len: usize) -> Option<Vec<u8>> {
     let mut b = Vec::new();
@@ -199,13 +198,13 @@ impl Pair {
                     .heap
                     .blocks
                     .iter()
-                    .any(|r| std::ptr::eq(r.pointer, coder_a) && r.length == 1504)
+                    .any(|r| core::ptr::eq(r.pointer, coder_a) && r.length == 1504)
                     && self
                         .b
                         .heap
                         .blocks
                         .iter()
-                        .any(|r| std::ptr::eq(r.pointer, coder_b) && r.length == 1504)
+                        .any(|r| core::ptr::eq(r.pointer, coder_b) && r.length == 1504)
                     && word(coder_a, 296) == 33
                     && word(coder_b, 296) == 33
                     && word(coder_a, 304) == a.pointer as u64
@@ -487,8 +486,8 @@ impl Pair {
                 Some(Snapshot {
                     id: r.id,
                     guest: r.guest?,
-                    a: unsafe { std::slice::from_raw_parts(r.a, r.nlen) }.to_vec(),
-                    b: unsafe { std::slice::from_raw_parts(r.b, r.nlen) }.to_vec(),
+                    a: unsafe { core::slice::from_raw_parts(r.a, r.nlen) }.to_vec(),
+                    b: unsafe { core::slice::from_raw_parts(r.b, r.nlen) }.to_vec(),
                     bytes: read(m, r.guest?, r.glen)?,
                 })
             })
@@ -595,18 +594,18 @@ impl Pair {
         a.heap.alignment = Some((workspace & 48) as usize);
         b.heap.alignment = a.heap.alignment;
         let mut input = super::codec::Buffer {
-            data: std::ptr::null_mut(),
+            data: core::ptr::null_mut(),
             size: 0,
             pos: 0,
         };
         let mut output = super::codec::Buffer {
-            data: std::ptr::null_mut(),
+            data: core::ptr::null_mut(),
             size: 0,
             pos: 0,
         };
         for (op, args) in &self.controls {
-            if !a.call(*op, *args, &mut input, &mut output, std::ptr::null())
-                || !b.call(*op, *args, &mut input, &mut output, std::ptr::null())
+            if !a.call(*op, *args, &mut input, &mut output, core::ptr::null())
+                || !b.call(*op, *args, &mut input, &mut output, core::ptr::null())
                 || a.result != b.result
             {
                 return None;
@@ -672,8 +671,8 @@ impl Pair {
                 .snapshots
                 .iter()
                 .find(|s| s.id == r.id && s.guest == base)?;
-            let a = unsafe { std::slice::from_raw_parts(r.a, r.nlen) };
-            let b = unsafe { std::slice::from_raw_parts(r.b, r.nlen) };
+            let a = unsafe { core::slice::from_raw_parts(r.a, r.nlen) };
+            let b = unsafe { core::slice::from_raw_parts(r.b, r.nlen) };
             let first_write = writes.len();
             let mut refreshed = Vec::new();
             let mut at = 0;

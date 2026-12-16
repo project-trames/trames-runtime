@@ -6,6 +6,7 @@
 #[cfg(any(test, feature = "elf-input"))]
 extern crate alloc;
 pub mod run_request;
+pub mod x86_64_native;
 
 pub mod elf;
 /// Page access and translation rights shared by the kernel and execution engines.

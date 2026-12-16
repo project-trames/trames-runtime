@@ -19,12 +19,7 @@ const TARGETS: &[&str] = &[
 pub fn adapter(name: &str) -> bool {
     matches!(
         name,
-        "trames-platform"
-            | "trames-native"
-            | "trames-accel"
-            | "trames-wayland"
-            | "trames-vulkan"
-            | "trames-x86_64"
+        "trames-platform" | "trames-wayland" | "trames-vulkan" | "trames-x86_64"
     )
 }
 
@@ -56,8 +51,10 @@ fn dependencies(root: &str, target: &str) -> String {
         "--format",
         "{p}\t{f}",
     ]);
-    if matches!(root, "trames-session" | "trames-linux" | "trames-vfs")
-        && target.starts_with("x86_64-")
+    if matches!(
+        root,
+        "trames-session" | "trames-linux" | "trames-vfs" | "trames-accel"
+    ) && target.starts_with("x86_64-")
     {
         tree.args(["--features", "guest-amd64"]);
     }
@@ -82,6 +79,10 @@ fn host_dependency(name: &str, features: &str) -> bool {
 // roots separately to catch regressions before Session itself is freestanding.
 pub fn check_freestanding() {
     let roots: &[(&str, &[&str])] = &[
+        (
+            "trames-accel",
+            &["trames-native", "trames-memory", "trames-bridge"],
+        ),
         ("trames-audio", &["trames-memory"]),
         ("trames-video", &["trames-memory", "trames-graphics"]),
         ("trames-graphics", &["trames-memory"]),
@@ -132,6 +133,11 @@ fn check_session(target: &str, rows: &BTreeSet<(&str, &str, &str)>) {
     let hosted = !target.contains("-none");
     for name in [
         "trames-session",
+        "trames-accel",
+        "trames-native",
+        "trames-audio",
+        "trames-video",
+        "trames-graphics",
         "trames-engine",
         "trames-kernel",
         "trames-shared",
@@ -160,7 +166,7 @@ fn check_session(target: &str, rows: &BTreeSet<(&str, &str, &str)>) {
         }
         if matches!(
             name,
-            "trames-session" | "trames-linux" | "trames-vfs" | "trames-kernel"
+            "trames-session" | "trames-linux" | "trames-vfs" | "trames-accel" | "trames-kernel"
         ) {
             assert_eq!(
                 has("guest-amd64"),

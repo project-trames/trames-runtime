@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Read only this process's already-loaded native codec image metadata.
-use std::ffi::c_void;
+#[cfg(target_vendor = "apple")]
+use alloc::vec::Vec;
+use core::ffi::c_void;
 #[cfg(not(windows))]
-use std::ffi::{c_char, c_int};
+use core::ffi::{c_char, c_int};
 #[cfg(not(windows))]
 #[repr(C)]
 struct DlInfo {
@@ -18,7 +20,7 @@ unsafe extern "C" {
 }
 #[cfg(not(windows))]
 pub(super) fn bounds(symbol: *const c_void) -> Option<(u64, u64)> {
-    let mut info = std::mem::MaybeUninit::<DlInfo>::uninit();
+    let mut info = core::mem::MaybeUninit::<DlInfo>::uninit();
     // dladdr does not dereference `symbol`. The returned image belongs to the
     // running host binary, never to guest memory or a guest-provided ELF.
     if unsafe { dladdr(symbol, info.as_mut_ptr()) } == 0 {
@@ -35,9 +37,9 @@ pub(super) fn bounds(symbol: *const c_void) -> Option<(u64, u64)> {
         return None;
     }
     let read32 =
-        |offset| unsafe { u32::from_le(std::ptr::read_unaligned(base.add(offset).cast::<u32>())) };
+        |offset| unsafe { u32::from_le(core::ptr::read_unaligned(base.add(offset).cast::<u32>())) };
     let read64 =
-        |offset| unsafe { u64::from_le(std::ptr::read_unaligned(base.add(offset).cast::<u64>())) };
+        |offset| unsafe { u64::from_le(core::ptr::read_unaligned(base.add(offset).cast::<u64>())) };
     #[cfg(target_vendor = "apple")]
     {
         if read32(0) != 0xfeedfacf {
@@ -81,7 +83,7 @@ pub(super) fn bounds(symbol: *const c_void) -> Option<(u64, u64)> {
             return None;
         }
         let u16at = |offset| unsafe {
-            u16::from_le(std::ptr::read_unaligned(base.add(offset).cast::<u16>()))
+            u16::from_le(core::ptr::read_unaligned(base.add(offset).cast::<u16>()))
         };
         let offset = usize::try_from(read64(32)).ok()?;
         let count = u16at(56) as usize;
@@ -116,7 +118,7 @@ pub(super) fn bounds(symbol: *const c_void) -> Option<(u64, u64)> {
     if symbol.is_null() {
         return None;
     }
-    let mut module = std::ptr::null_mut();
+    let mut module = core::ptr::null_mut();
     // Ask the native loader about an address; never parse a guest PE or
     // dereference an untrusted address. Retain the module during the query.
     if unsafe {
@@ -129,13 +131,13 @@ pub(super) fn bounds(symbol: *const c_void) -> Option<(u64, u64)> {
     {
         return None;
     }
-    let mut info = std::mem::MaybeUninit::<MODULEINFO>::uninit();
+    let mut info = core::mem::MaybeUninit::<MODULEINFO>::uninit();
     let ok = unsafe {
         K32GetModuleInformation(
             GetCurrentProcess(),
             module,
             info.as_mut_ptr(),
-            std::mem::size_of::<MODULEINFO>() as u32,
+            core::mem::size_of::<MODULEINFO>() as u32,
         )
     };
     unsafe { FreeLibrary(module) };
@@ -176,7 +178,7 @@ fn loaded_elf_bounds(symbol: *const c_void) -> Option<(u64, u64)> {
         bounds: Option<(u64, u64)>,
     }
     unsafe extern "C" fn visit(info: *mut Info, size: usize, data: *mut c_void) -> c_int {
-        if info.is_null() || size < std::mem::size_of::<Info>() {
+        if info.is_null() || size < core::mem::size_of::<Info>() {
             return 0;
         }
         // The loader owns these headers throughout this synchronous callback.
@@ -185,7 +187,7 @@ fn loaded_elf_bounds(symbol: *const c_void) -> Option<(u64, u64)> {
             return 0;
         }
         let search = unsafe { &mut *data.cast::<Search>() };
-        let headers = unsafe { std::slice::from_raw_parts(info.headers, info.count as usize) };
+        let headers = unsafe { core::slice::from_raw_parts(info.headers, info.count as usize) };
         let (mut low, mut high, mut contains) = (u64::MAX, 0, false);
         for header in headers {
             if header.kind != 1 || header.flags & 4 == 0 {
@@ -229,7 +231,7 @@ mod tests {
         let address = bounds as *const () as *const c_void;
         let (low, high) = loaded_elf_bounds(address).unwrap();
         assert!(low <= address as u64 && (address as u64) < high);
-        assert!(loaded_elf_bounds(std::ptr::null()).is_none());
+        assert!(loaded_elf_bounds(core::ptr::null()).is_none());
         assert!(loaded_elf_bounds(usize::MAX as *const c_void).is_none());
     }
 }
@@ -237,13 +239,14 @@ mod tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
+    use alloc::boxed::Box;
 
     #[test]
     fn native_loader_identifies_own_image_and_rejects_foreign_addresses() {
         let symbol = bounds as *const () as *const c_void;
         let (low, high) = bounds(symbol).unwrap();
         assert!(low <= symbol as u64 && (symbol as u64) < high);
-        assert!(bounds(std::ptr::null()).is_none());
+        assert!(bounds(core::ptr::null()).is_none());
         assert!(bounds(usize::MAX as *const c_void).is_none());
         let allocation = Box::new(0u64);
         assert!(bounds((&*allocation as *const u64).cast()).is_none());

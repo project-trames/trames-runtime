@@ -98,6 +98,15 @@ pub(crate) fn execute(
 ) -> Result<Return, Error> {
     match function {
         1..=8 | 10 | 13 => crate::strings::search::execute(memory, function, a),
+        #[cfg(target_os = "none")]
+        9 => {
+            let _ = metrics;
+            if a[2] > 1 {
+                return Err(Error::InvalidEntry);
+            }
+            fallback()
+        }
+        #[cfg(not(target_os = "none"))]
         9 => {
             if a[2] > 1 {
                 return Err(Error::InvalidEntry);

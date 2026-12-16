@@ -622,6 +622,7 @@ pub(crate) fn step(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::{vec, vec::Vec};
     use trames_memory::{Permissions, PAGE_SIZE};
     fn setup(kind: u64, count: u64, width: u64) -> (Memory, Metrics) {
         let mut m = Memory::default();
@@ -680,9 +681,9 @@ mod tests {
                 let a = u64::from_le_bytes(m.read_array(field(&m, LEFT)).unwrap());
                 let b = u64::from_le_bytes(m.read_array(field(&m, RIGHT)).unwrap());
                 sign = match a.cmp(&b) {
-                    std::cmp::Ordering::Less => -1,
-                    std::cmp::Ordering::Equal => 0,
-                    std::cmp::Ordering::Greater => 1,
+                    core::cmp::Ordering::Less => -1,
+                    core::cmp::Ordering::Equal => 0,
+                    core::cmp::Ordering::Greater => 1,
                 };
             }
         }

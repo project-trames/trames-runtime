@@ -143,6 +143,11 @@ fn compile_parser() {
 }
 fn main() {
     println!("cargo:rerun-if-env-changed=TRAMES_PYTHON");
+    // The resident kernel uses the scalar routines. The parser, allocator
+    // and Arm SIMD assembly require a hosted C ABI and floating-point state.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("none") {
+        return;
+    }
     compile_parser();
     compile_bionic();
     if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("aarch64") {

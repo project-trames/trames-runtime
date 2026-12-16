@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Stateless compression, checksum and crypto calls. All opaque stream state,
 //! allocator callbacks, TLS and provider selection remain in the guest library.
+pub use crate::catalog::compute::*;
 use crate::native::{Error, Metrics, Return};
+use alloc::{vec, vec::Vec};
 use trames_memory::NativeMemory;
-pub const PROFILE: u64 = 0x0001_000b;
-pub const AUXV_KEY: u64 = 0x5452_000c;
-pub const FUNCTION_COUNT: u64 = 30;
 fn fallback() -> Return {
     Return {
         value: 0,
@@ -18,7 +17,7 @@ fn done(value: u64) -> Return {
         fallback: false,
     }
 }
-struct Scratch(Vec<std::mem::MaybeUninit<u8>>);
+struct Scratch(Vec<core::mem::MaybeUninit<u8>>);
 impl Scratch {
     fn new(length: u64) -> Option<Self> {
         let length = usize::try_from(length).ok()?;
@@ -39,9 +38,9 @@ impl Scratch {
     }
     /// The caller supplies exactly a range reported initialized by the native
     /// library's successful/partial-output contract, always within its capacity.
-    unsafe fn written(&self, range: std::ops::Range<usize>) -> &[u8] {
+    unsafe fn written(&self, range: core::ops::Range<usize>) -> &[u8] {
         assert!(range.start <= range.end && range.end <= self.len());
-        unsafe { std::slice::from_raw_parts(self.0.as_ptr().add(range.start).cast(), range.len()) }
+        unsafe { core::slice::from_raw_parts(self.0.as_ptr().add(range.start).cast(), range.len()) }
     }
 }
 
@@ -102,7 +101,7 @@ pub(crate) fn execute(
     }
     let frame = memory.native_read_array::<72>(args[0])?;
     let a: [u64; 9] =
-        std::array::from_fn(|i| u64::from_le_bytes(frame[i * 8..i * 8 + 8].try_into().unwrap()));
+        core::array::from_fn(|i| u64::from_le_bytes(frame[i * 8..i * 8 + 8].try_into().unwrap()));
     macro_rules! input {
         ($p:expr,$n:expr) => {
             match read(memory, $p, $n, metrics)? {
@@ -209,7 +208,7 @@ pub(crate) fn execute(
                 liblzma_sys::lzma_easy_buffer_encode(
                     a[0] as _,
                     a[1] as _,
-                    std::ptr::null(),
+                    core::ptr::null(),
                     input.as_ptr(),
                     input.len(),
                     out.as_mut_ptr(),
@@ -251,7 +250,7 @@ pub(crate) fn execute(
                 liblzma_sys::lzma_stream_buffer_decode(
                     &mut limit,
                     a[1] as _,
-                    std::ptr::null(),
+                    core::ptr::null(),
                     input.as_ptr(),
                     &mut ip,
                     input.len(),
@@ -327,7 +326,7 @@ pub(crate) fn execute(
             unsafe {
                 match function {
                     11 => {
-                        let mut context = std::mem::MaybeUninit::<openssl_sys::SHA_CTX>::uninit();
+                        let mut context = core::mem::MaybeUninit::<openssl_sys::SHA_CTX>::uninit();
                         openssl_sys::SHA1_Init(context.as_mut_ptr());
                         openssl_sys::SHA1_Update(
                             context.as_mut_ptr(),
@@ -338,7 +337,7 @@ pub(crate) fn execute(
                     }
                     12 => {
                         let mut context =
-                            std::mem::MaybeUninit::<openssl_sys::SHA256_CTX>::uninit();
+                            core::mem::MaybeUninit::<openssl_sys::SHA256_CTX>::uninit();
                         openssl_sys::SHA256_Init(context.as_mut_ptr());
                         openssl_sys::SHA256_Update(
                             context.as_mut_ptr(),
@@ -349,7 +348,7 @@ pub(crate) fn execute(
                     }
                     _ => {
                         let mut context =
-                            std::mem::MaybeUninit::<openssl_sys::SHA512_CTX>::uninit();
+                            core::mem::MaybeUninit::<openssl_sys::SHA512_CTX>::uninit();
                         openssl_sys::SHA512_Init(context.as_mut_ptr());
                         openssl_sys::SHA512_Update(
                             context.as_mut_ptr(),
@@ -372,7 +371,7 @@ pub(crate) fn execute(
             let input = input!(a[0], (bits / 8) as u64);
             // OpenSSL's AArch64 AES_KEY is 60 native u32 words plus rounds.
             // Copy only initialized schedule words, preserving the unused tail.
-            let mut key = std::mem::MaybeUninit::<openssl_sys::AES_KEY>::zeroed();
+            let mut key = core::mem::MaybeUninit::<openssl_sys::AES_KEY>::zeroed();
             let result = unsafe {
                 if function == 14 {
                     openssl_sys::AES_set_encrypt_key(input.as_ptr(), bits, key.as_mut_ptr())
@@ -381,7 +380,7 @@ pub(crate) fn execute(
                 }
             };
             let words = 4 * (bits as usize / 32 + 7);
-            let bytes = unsafe { std::slice::from_raw_parts(key.as_ptr().cast::<u8>(), 244) };
+            let bytes = unsafe { core::slice::from_raw_parts(key.as_ptr().cast::<u8>(), 244) };
             write(memory, a[2], &bytes[..words * 4], metrics)?;
             write(memory, a[2].wrapping_add(240), &bytes[240..244], metrics)?;
             Ok(done(result as u64))
@@ -406,9 +405,9 @@ pub(crate) fn execute(
             if !matches!(rounds, 10 | 12 | 14) {
                 return Ok(fallback());
             }
-            let mut key = std::mem::MaybeUninit::<openssl_sys::AES_KEY>::zeroed();
+            let mut key = core::mem::MaybeUninit::<openssl_sys::AES_KEY>::zeroed();
             unsafe {
-                std::ptr::copy_nonoverlapping(
+                core::ptr::copy_nonoverlapping(
                     key_bytes.as_ptr(),
                     key.as_mut_ptr().cast::<u8>(),
                     244,
@@ -517,12 +516,12 @@ fn hash_context(
     let mut digest = [0u8; 64];
     macro_rules! run {
         ($type:ty,$init:path,$update:path,$final:path,$transform:path) => {{
-            assert_eq!(std::mem::size_of::<$type>(), size);
-            let mut c = std::mem::MaybeUninit::<$type>::uninit();
+            assert_eq!(core::mem::size_of::<$type>(), size);
+            let mut c = core::mem::MaybeUninit::<$type>::uninit();
             // Public SHA contexts contain integers and inline byte storage only.
             // num/md_len are validated before any native indexing or output.
             unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), c.as_mut_ptr().cast::<u8>(), size);
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), c.as_mut_ptr().cast::<u8>(), size);
                 let status = match operation {
                     0 => $init(c.as_mut_ptr()),
                     1 => $update(c.as_mut_ptr(), input.as_ptr().cast(), input.len()),
@@ -532,7 +531,7 @@ fn hash_context(
                         1
                     }
                 };
-                std::ptr::copy_nonoverlapping(c.as_ptr().cast::<u8>(), bytes.as_mut_ptr(), size);
+                core::ptr::copy_nonoverlapping(c.as_ptr().cast::<u8>(), bytes.as_mut_ptr(), size);
                 status
             }
         }};
@@ -633,8 +632,8 @@ mod tests {
     #[test]
     fn aes_known_vector_and_in_place_roundtrip_uses_the_admitted_host_abi() {
         let mut m = memory();
-        let key: [u8; 16] = std::array::from_fn(|i| i as u8);
-        let plain: [u8; 16] = std::array::from_fn(|i| (i * 17) as u8);
+        let key: [u8; 16] = core::array::from_fn(|i| i as u8);
+        let plain: [u8; 16] = core::array::from_fn(|i| (i * 17) as u8);
         m.write(0x3000, &key).unwrap();
         m.write(0x4000, &plain).unwrap();
         let result = call(&mut m, 14, &[0x3000, 128, 0x2200]);

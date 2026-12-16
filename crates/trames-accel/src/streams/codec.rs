@@ -2,11 +2,9 @@
 //! Every C context is initialized by its original native implementation. No
 //! guest opaque state, vtable, allocator or address is passed into C.
 use super::heap::{self, Budget, Heap, HeapCell};
-use std::{
-    cell::UnsafeCell,
-    ffi::{c_char, c_int, c_void},
-    sync::Arc,
-};
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use core::{cell::UnsafeCell, ffi::c_char, ffi::c_int, ffi::c_void};
 pub(super) const ROOT: u64 = u64::MAX;
 pub(super) const HEAP: u64 = u64::MAX - 1;
 pub(super) const ALLOCATOR: u64 = u64::MAX - 2;
@@ -169,7 +167,7 @@ impl Native {
         let version = unsafe {
             match kind {
                 Kind::Deflate | Kind::Inflate => {
-                    std::ffi::CStr::from_ptr(libz_sys::zlibVersion()).to_bytes() == b"1.4"
+                    core::ffi::CStr::from_ptr(libz_sys::zlibVersion()).to_bytes() == b"1.4"
                 }
                 Kind::Xz => liblzma_sys::lzma_version_number() == 50_080_042,
                 _ => zstd_sys::ZSTD_versionNumber() == 10600,
@@ -202,20 +200,20 @@ impl Native {
             z: None,
             x: None,
             allocator,
-            context: std::ptr::null_mut(),
+            context: core::ptr::null_mut(),
             result: 0,
         };
         match kind {
             Kind::Deflate | Kind::Inflate => {
                 n.z = Some(Box::new(UnsafeCell::new(libz_sys::z_stream {
-                    next_in: std::ptr::null_mut(),
+                    next_in: core::ptr::null_mut(),
                     avail_in: 0,
                     total_in: 0,
-                    next_out: std::ptr::null_mut(),
+                    next_out: core::ptr::null_mut(),
                     avail_out: 0,
                     total_out: 0,
-                    msg: std::ptr::null_mut(),
-                    state: std::ptr::null_mut(),
+                    msg: core::ptr::null_mut(),
+                    state: core::ptr::null_mut(),
                     zalloc: heap::zalloc,
                     zfree: heap::zfree,
                     opaque,
@@ -234,14 +232,14 @@ impl Native {
                             a[4] as _,
                             a[5] as _,
                             c"1.4".as_ptr(),
-                            std::mem::size_of::<libz_sys::z_stream>() as _,
+                            core::mem::size_of::<libz_sys::z_stream>() as _,
                         )
                     } else {
                         z_inflateInit2_(
                             z,
                             a[1] as _,
                             c"1.4".as_ptr(),
-                            std::mem::size_of::<libz_sys::z_stream>() as _,
+                            core::mem::size_of::<libz_sys::z_stream>() as _,
                         )
                     }
                 } as u32 as u64;
@@ -250,7 +248,7 @@ impl Native {
                 // All fields are pointers/integers; the upstream initializer is
                 // LZMA_STREAM_INIT (all zero), not an opaque Rust enum value.
                 let x = Box::new(UnsafeCell::<liblzma_sys::lzma_stream>::new(unsafe {
-                    std::mem::zeroed()
+                    core::mem::zeroed()
                 }));
                 unsafe {
                     (*x.get()).allocator = &*n.allocator;
@@ -299,19 +297,19 @@ impl Native {
             // `internal` is intentionally private in the public bindings. Its
             // stable LP64 public-stream slot is not private-coder layout.
             return unsafe {
-                std::ptr::read_unaligned((x.get().cast::<u8>()).add(56).cast::<*mut u8>())
+                core::ptr::read_unaligned((x.get().cast::<u8>()).add(56).cast::<*mut u8>())
             };
         }
         self.context.cast()
     }
     pub fn public(&self) -> Option<(*mut u8, usize)> {
         if let Some(z) = &self.z {
-            Some((z.get().cast(), std::mem::size_of::<libz_sys::z_stream>()))
+            Some((z.get().cast(), core::mem::size_of::<libz_sys::z_stream>()))
         } else {
             self.x.as_ref().map(|x| {
                 (
                     x.get().cast(),
-                    std::mem::size_of::<liblzma_sys::lzma_stream>(),
+                    core::mem::size_of::<liblzma_sys::lzma_stream>(),
                 )
             })
         }
@@ -324,7 +322,7 @@ impl Native {
             (
                 ALLOCATOR,
                 (&*self.allocator as *const liblzma_sys::lzma_allocator) as usize,
-                std::mem::size_of::<liblzma_sys::lzma_allocator>(),
+                core::mem::size_of::<liblzma_sys::lzma_allocator>(),
             ),
         ]
     }
@@ -372,13 +370,13 @@ impl Native {
             return Some(());
         }
         let state = unsafe { (*z).state.cast::<u8>() };
-        let pointer = |at| unsafe { std::ptr::read_unaligned(state.add(at).cast::<*mut u8>()) };
+        let pointer = |at| unsafe { core::ptr::read_unaligned(state.add(at).cast::<*mut u8>()) };
         // Reviewed zlib 1.4 deflate_state prefix: pending_buf 16,
         // pending_out 32, pending 40, gzhead 56 (LP64).
         if !pointer(56).is_null() {
             return None;
         }
-        let pending = unsafe { std::ptr::read_unaligned(state.add(40).cast::<u64>()) };
+        let pending = unsafe { core::ptr::read_unaligned(state.add(40).cast::<u64>()) };
         if pending == 0 {
             return Some(());
         }

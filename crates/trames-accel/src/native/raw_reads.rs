@@ -100,6 +100,7 @@ pub(crate) unsafe fn byte(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
     #[test]
     fn word_boundaries_and_early_nul_match_the_original_catalog_algorithms() {
         for len in 0..80 {

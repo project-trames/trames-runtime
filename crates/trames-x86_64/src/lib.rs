@@ -2,7 +2,7 @@
 //! x86-64 hardware control code and four-level page tables. No interpreter,
 //! hypervisor handles, Linux syscall implementation or runtime ISA selection.
 pub mod checkpoint;
-pub mod native;
+pub use trames_execution::x86_64_native as native;
 pub mod paging;
 pub mod shared_paging;
 pub mod monitor {

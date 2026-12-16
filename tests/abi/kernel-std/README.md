@@ -26,7 +26,8 @@ automatic rewriting. Their explicit references are reported by --adapters.
 New local trames-* dependencies enter the kernel check by default.
 
 The check independently resolves ELF, engine, network, VFS, Linux, graphics,
-audio and video on both bare targets. It requires the original kernel dependencies and rejects host
+audio, video and the native call registry on both bare targets. It requires
+the original kernel dependencies and rejects host
 adapters, libc, parking_lot and activated std, hosted or std-locks features.
 Only VFS and Linux may import the featureless trames-platform DXG ABI.
 Both Linux and Session must retain the kernel's `tasks` feature. This
@@ -43,8 +44,9 @@ include separate test files referenced by an outer cfg. Review each lock and
 wait protocol at the object boundary before replacing it.
 
 check.py runs production cargo check for the engine, VFS with Linux,
-media (audio, video and graphics), and Session in separate invocations on both bare targets. External features of
-Session cannot hide a VFS failure in this arrangement. It always attempts
+media (audio, video and graphics), accel (including native routines), and
+Session in separate invocations on both bare targets. A Session dependency
+failure cannot hide a VFS failure. It always attempts
 all selected groups, preserves complete logs under target/kernel-std, and
 returns failure if any build fails. Use --target and --group to repeat an
 affected subset, e.g. --target x86_64-unknown-none --group linux. Unlike
@@ -126,6 +128,12 @@ page identity, alias lifetime and FD reuse. Neither hardware transport nor
 the full Session executor is exercised by this transaction. The privileged
 bootstrap continues to select its own minimal kernel inputs.
 
+The registry probe authenticates real executable stubs, checks permission
+changes after a cache hit, performs bulk and string operations, and exercises
+the original-code fallback for C library profiles. Stream completion must
+preserve the return value of an already executed guest operation. No native
+C library, dynamic loader or hosted executor belongs in this link.
+
 ## Separate library inputs from tests
 
 Run the following in Bash from the Runtime root, using a single target and
@@ -133,7 +141,7 @@ feature selection per Cargo output file. Keep the build directory available.
 
 ```sh
 cargo check --locked --lib --tests --message-format=json-render-diagnostics \
-    -ptrames-{execution,shared,kernel,kernel-files,kernel-net,memory,elf,net,vfs,linux,session,engine,graphics,audio,video,bridge} \
+    -ptrames-{execution,shared,kernel,kernel-files,kernel-net,memory,elf,net,vfs,linux,session,engine,graphics,audio,video,bridge,accel,native} \
     >target/kernel-inputs.jsonl
 target/std-audit/debug/kernel-std --scope >target/kernel-scope.tsv
 python3 tests/abi/kernel-std/scope.py target/kernel-inputs.jsonl \

@@ -72,6 +72,7 @@ pub fn floating(bytes: &[u8], single: bool) -> ParsedFloat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
     #[test]
     fn original_integer_limits_prefixes_and_unsigned_negation() {
         for (input, base, signed, value, end, error) in [

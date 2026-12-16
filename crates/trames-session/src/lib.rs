@@ -499,7 +499,7 @@ fn stack_auxv(options: RuntimeOptions) -> Vec<(u64, u64)> {
     vec![
         (
             trames_accel::compute::AUXV_KEY,
-            if options.pure_accelerator {
+            if trames_accel::HOST_LIBRARIES && options.pure_accelerator {
                 trames_accel::compute::PROFILE
             } else {
                 0
@@ -571,7 +571,7 @@ fn stack_auxv(options: RuntimeOptions) -> Vec<(u64, u64)> {
         ),
         (
             trames_accel::numeric::AUXV_KEY,
-            if options.pure_accelerator {
+            if trames_accel::HOST_LIBRARIES && options.pure_accelerator {
                 trames_accel::numeric::PROFILE
             } else {
                 0
@@ -579,7 +579,7 @@ fn stack_auxv(options: RuntimeOptions) -> Vec<(u64, u64)> {
         ),
         (
             trames_accel::integer::AUXV_KEY,
-            if options.pure_accelerator {
+            if trames_accel::HOST_LIBRARIES && options.pure_accelerator {
                 trames_accel::integer::PROFILE
             } else {
                 0
@@ -587,7 +587,8 @@ fn stack_auxv(options: RuntimeOptions) -> Vec<(u64, u64)> {
         ),
         (
             trames_accel::allocator::AUXV_KEY,
-            if options.pure_accelerator && options.native_allocator {
+            if trames_accel::HOST_LIBRARIES && options.pure_accelerator && options.native_allocator
+            {
                 trames_accel::allocator::PROFILE
             } else {
                 0

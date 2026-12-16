@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Paired Debian 13 conversion ABI; byte access is the common CPU transport.
+pub use crate::catalog::glibc::*;
 use crate::native::{Error, Metrics, Return};
 use trames_memory::NativeMemory;
-pub const PROFILE: u64 = 0x0001_000a;
-pub const FUNCTION_COUNT: u64 = 2;
 pub(crate) fn execute(
     memory: &mut impl NativeMemory,
     function: u64,

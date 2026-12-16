@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Opt-in amd64 media call encoding. This describes guest bytes and registers,
 //! not resource authorization or a host calling convention.
-use trames_execution::X86_64Registers;
+use crate::X86_64Registers;
 pub const VULKAN: u64 = 0x0001_0006;
 pub const VIDEO: u64 = 0x0001_0007;
 pub const AUDIO: u64 = 0x0001_0008;

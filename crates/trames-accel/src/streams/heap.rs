@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Callbacks allocate host-owned bytes only. Guest callbacks are never invoked.
-use std::{
-    alloc::{alloc, dealloc, Layout},
-    ffi::c_void,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
-};
+use alloc::{alloc::alloc, alloc::dealloc, sync::Arc};
+use alloc::{boxed::Box, vec::Vec};
+use core::{alloc::Layout, ffi::c_void, sync::atomic::AtomicUsize, sync::atomic::Ordering};
 pub(super) const LIMIT: usize = 256 * 1024 * 1024;
 #[derive(Default, Debug)]
 pub(super) struct Budget(AtomicUsize);
@@ -80,7 +75,7 @@ impl Block {
         })
     }
     pub fn bytes(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.pointer, self.length) }
+        unsafe { core::slice::from_raw_parts(self.pointer, self.length) }
     }
 }
 impl Drop for Block {
@@ -114,7 +109,7 @@ impl Heap {
     pub fn allocate(&mut self, length: usize) -> *mut c_void {
         self.events = self.events.wrapping_add(1);
         if self.blocks.try_reserve(1).is_err() {
-            return std::ptr::null_mut();
+            return core::ptr::null_mut();
         }
         let Some(block) = Block::with_alignment(
             self.next,
@@ -123,7 +118,7 @@ impl Heap {
             self.budget.clone(),
             self.alignment,
         ) else {
-            return std::ptr::null_mut();
+            return core::ptr::null_mut();
         };
         self.next += 1;
         let pointer = block.pointer;
@@ -146,7 +141,7 @@ impl Heap {
 }
 pub(super) unsafe extern "C" fn zalloc(opaque: *mut c_void, count: u32, size: u32) -> *mut c_void {
     let Some(length) = (count as usize).checked_mul(size as usize) else {
-        return std::ptr::null_mut();
+        return core::ptr::null_mut();
     };
     unsafe { (&mut *opaque.cast::<Heap>()).allocate(length) }
 }
@@ -157,7 +152,7 @@ pub(super) unsafe extern "C" fn zfree(opaque: *mut c_void, pointer: *mut c_void)
 }
 pub(super) extern "C" fn xalloc(opaque: *mut c_void, count: usize, size: usize) -> *mut c_void {
     let Some(length) = count.checked_mul(size) else {
-        return std::ptr::null_mut();
+        return core::ptr::null_mut();
     };
     unsafe { (&mut *opaque.cast::<Heap>()).allocate(length) }
 }
@@ -197,22 +192,22 @@ impl Drop for Reservation {
 
 /// C retains the allocator opaque pointer. Keep its pointee behind UnsafeCell,
 /// so moving/borrowing the Rust owner never promises immutable callback data.
-pub(super) struct HeapCell(Box<std::cell::UnsafeCell<Heap>>);
+pub(super) struct HeapCell(Box<core::cell::UnsafeCell<Heap>>);
 impl HeapCell {
     pub fn new(heap: Heap) -> Self {
-        Self(Box::new(std::cell::UnsafeCell::new(heap)))
+        Self(Box::new(core::cell::UnsafeCell::new(heap)))
     }
     pub fn pointer(&self) -> *mut Heap {
         self.0.get()
     }
 }
-impl std::ops::Deref for HeapCell {
+impl core::ops::Deref for HeapCell {
     type Target = Heap;
     fn deref(&self) -> &Heap {
         unsafe { &*self.pointer() }
     }
 }
-impl std::ops::DerefMut for HeapCell {
+impl core::ops::DerefMut for HeapCell {
     fn deref_mut(&mut self) -> &mut Heap {
         unsafe { &mut *self.pointer() }
     }
