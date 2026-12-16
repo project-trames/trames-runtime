@@ -4,7 +4,7 @@ use alloc::{collections::BTreeMap, sync::Arc, sync::Weak};
 use trames_memory::CpuMemory;
 #[cfg(test)]
 use trames_shared::prelude::*;
-use trames_shared::sync::RwLock;
+use trames_shared::sync::ControlRwLock as RwLock;
 mod call;
 use super::{MutableLimits, Pair, Policy, Transfer};
 pub use call::Call;
@@ -114,6 +114,9 @@ struct Target {
     limits: Weak<Limits>,
     identity: Arc<trames_vfs::CredentialState>,
 }
+// The family transaction may enter this directory, never the reverse.
+// Resolve a stable identity and take a strong reference before exchange.
+// Concurrent retirements and births can belong to different families.
 #[derive(Default)]
 pub struct Directory(RwLock<BTreeMap<u32, Target>>);
 impl Directory {

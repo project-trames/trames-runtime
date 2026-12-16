@@ -14,7 +14,7 @@ use cpu::CpuClock;
 pub(crate) use cpu::CpuSchedule;
 pub use cpu::CpuSleep;
 use trames_memory::CpuMemory;
-use trames_shared::sync::{Mutex, MutexGuard, RwLock};
+use trames_shared::sync::{ControlMutex as Mutex, ControlRwLock as RwLock, MutexGuard};
 use trames_shared::{time::Instant, time::SystemTime, time::UNIX_EPOCH};
 type Output = crate::user_access::WriteBack<32>;
 use trames_vfs::{Errno, PidNamespace};

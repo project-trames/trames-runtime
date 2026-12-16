@@ -4,7 +4,7 @@
 .global _start
 _start:
     msr daifset, #15
-    msr tpidr_el1, xzr
+    msr tpidr_el1, x0
     mov x0, #0x300000
     msr cpacr_el1, x0
     mov x0, #2
@@ -45,6 +45,9 @@ high_entry:
     mov x0, #0xffff000000000000
     movk x0, #0x10, lsl #16
     ldr x1, [x0]
+    mrs x2, tpidr_el1
+    ldr x3, [x0, #136]
+    madd x1, x2, x3, x1
     mov sp, x1
     bl initial_fp
     bl start_session

@@ -7,7 +7,7 @@ use crate::signal::{Info, IoTask};
 use alloc::sync::Arc;
 #[cfg(test)]
 use trames_shared::prelude::*;
-use trames_shared::sync::Mutex;
+use trames_shared::sync::ControlMutex as Mutex;
 
 impl Task for IoTask {
     fn tid(&self) -> u32 {
@@ -24,6 +24,8 @@ impl Task for IoTask {
     }
 }
 
+// Parent graph -> thread group / child directory. Transfer only the
+// bookkeeping here. Notify observers after releasing the graph.
 #[derive(Default)]
 pub struct Parents(Mutex<Relationships<IoTask>>);
 impl Parents {

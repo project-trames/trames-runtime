@@ -8,3 +8,7 @@ pub use std::sync::{LockResult, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLo
 mod guest;
 #[cfg(not(feature = "hosted"))]
 pub use guest::*;
+
+// Hosted retains the standard lock and its poisoning semantics.
+#[cfg(feature = "hosted")]
+pub use std::sync::{Mutex as ControlMutex, RwLock as ControlRwLock};

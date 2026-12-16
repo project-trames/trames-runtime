@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Single resident CPU. The Memory execution state owns its page tables,
+//! One resident root per execution CPU and address space. The Memory execution state owns its page tables,
 //! leases and publication journal. ISA code only supplies descriptors,
 //! address-space activation and the user register/exception boundary.
 use super::{
     arch,
-    session::{direct, Page, PREEMPT},
+    session::{self, direct, Page, CPUS},
 };
 use trames_execution::{ArchitecturalState, ExecutionArchitecture};
 use trames_kernel::GuestAbi as Abi;
@@ -18,7 +18,7 @@ use trames_memory::{
     Access, ExecutionState, HardwarePublication, HardwareStorage, HardwareWrites, Memory,
     MemoryError,
 };
-use trames_shared::spin::SpinLock;
+use trames_shared::state::Slot;
 
 use super::{session::deadline_ticks, time};
 use trames_shared::time::Instant;
@@ -43,7 +43,10 @@ impl Timer {
 pub struct User(pub(crate) State);
 // Memory owns its table and hardware pins. Fork creates a new Space,
 // CLONE_VM reuses the original. Never carry a guard into user mode or allocation.
-struct Space(SpinLock<Option<Tables>>);
+// Only the corresponding CPU may install or activate a root. The mm
+// retains it while detached. Mapping changes still join all workers;
+// do not opt into live edits without a remote invalidation protocol.
+struct Space([Slot<Option<Tables>>; CPUS]);
 impl ExecutionState for Space {
     fn invalidate_instructions(&self) {
         arch::sync_code();
@@ -124,16 +127,18 @@ impl User {
         let space = view
             .execution_state::<Space>()
             .ok_or(MemoryError::InvalidRange)?;
-        let saved = space.0.try_lock(&PREEMPT, 0).unwrap().take();
+        let cache = &space.0[session::trames_guest_cpu()];
+        let saved = cache.take();
         let mut tables = match saved.filter(|old| old.current(view)) {
             Some(saved) => saved,
             None => Tables::new(view)?,
         };
         tables.writes.publish(view)?;
         tables.activate();
+        session::entered();
         let result = self.execute(view, &mut tables);
         arch::detach();
-        *space.0.try_lock(&PREEMPT, 0).unwrap() = Some(tables);
+        assert!(cache.replace(Some(tables)).is_none());
         result
     }
     fn failed(&self, error: MemoryError) -> SliceOutcome {
@@ -214,7 +219,7 @@ impl Cpu<Abi> for User {
         registry.use_hardware();
         memory.prepare_hardware()?;
         memory.get_or_init_execution_state(|| {
-            Ok::<_, MemoryError>(Arc::new(Space(SpinLock::new(None))))
+            Ok::<_, MemoryError>(Arc::new(Space(core::array::from_fn(|_| Slot::default()))))
         })?;
         Ok(())
     }
@@ -246,9 +251,10 @@ impl Cpu<Abi> for User {
         match result {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(error)) => self.failed(error),
-            Err(_) => SliceOutcome::Fault(CpuFault::Host(
-                "concurrent mapping in single CPU boot".into(),
-            )),
+            Err(wait) => self.failed(MemoryError::Pending(trames_memory::PageFault {
+                address: self.0.program_counter(),
+                wait,
+            })),
         }
     }
 }

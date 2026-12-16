@@ -3,7 +3,7 @@
 //! This authority has no Kernel, process-table projection or resource thread.
 use super::*;
 use crate::run_queue::{Checkpoint, Epoch, Job};
-use trames_shared::sync::Mutex;
+use trames_shared::sync::ControlMutex as Mutex;
 #[path = "process_lifecycle_completion.rs"]
 mod completion;
 #[path = "process_lifecycle_dispatch.rs"]

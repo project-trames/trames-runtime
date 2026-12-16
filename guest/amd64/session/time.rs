@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Absolute TSC deadlines with a one-shot, divisor-one xAPIC timer.
 use super::DIRECT;
-use core::{
-    arch::asm,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
-};
+use core::{arch::asm, sync::atomic::Ordering::Relaxed};
 
 const APIC: u64 = DIRECT + 0x110000;
-static PROGRAMMED: AtomicU64 = AtomicU64::new(0);
 
 fn write(reg: u64, n: u32) {
     // SAFETY: supervisor-only uncached local APIC page.
@@ -33,7 +29,7 @@ pub fn counter() -> u64 {
 }
 
 pub fn arm(at: u64) {
-    if PROGRAMMED.load(Relaxed) == at {
+    if super::session::local().timer.load(Relaxed) == at {
         return;
     }
     let ticks = if at == 0 {
@@ -45,10 +41,10 @@ pub fn arm(at: u64) {
             .clamp(1, u32::MAX.into()) as u32
     };
     write(0x380, ticks);
-    PROGRAMMED.store(at, Relaxed);
+    super::session::local().timer.store(at, Relaxed);
 }
 pub fn wake() {
-    PROGRAMMED.store(0, Relaxed);
+    super::session::local().timer.store(0, Relaxed);
     write(0xb0, 0);
 }
 pub fn sleep(at: u64) {

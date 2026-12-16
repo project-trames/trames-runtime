@@ -12,7 +12,7 @@ use trames_kernel::futex::ready::{Driver, Inbox};
 #[cfg(test)]
 use trames_kernel::futex::State;
 use trames_shared::prelude::*;
-use trames_shared::sync::Mutex;
+use trames_shared::sync::ControlMutex as Mutex;
 #[cfg(all(test, trames_interpreter_conformance))]
 use trames_vfs::Errno;
 
@@ -26,7 +26,7 @@ impl queue::Platform for Backend {
     type Target = dyn Wake;
     // Bucket access may allocate or access user words. Only ticket key
     // and wake-target swaps qualify for the non-preemptible gate.
-    type Mutex<T> = trames_shared::sync::Mutex<T>;
+    type Mutex<T> = trames_shared::sync::ControlMutex<T>;
     type TicketLock<T> = trames_shared::queue::Gate<T>;
 }
 pub(super) type Ticket = queue::Ticket<Backend>;

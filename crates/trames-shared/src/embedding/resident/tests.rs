@@ -268,3 +268,56 @@ fn a_completion_wakes_its_waiting_cpu_while_another_turn_is_queued() {
     });
     assert!(events.kicks.load(Relaxed) > 0);
 }
+
+#[test]
+fn control_contention_waits_for_owner_without_recursive_dispatch() {
+    use crate::sync::ControlMutex;
+    let (armed, sleeping) = mpsc::channel();
+    let events = Arc::new(Events {
+        armed: Some(armed),
+        ..Default::default()
+    });
+    let board = board(events);
+    let state = Arc::new(ControlMutex::new(0usize));
+    let (completed, done) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            INDEX.with(|c| c.set(72));
+            board.serve().unwrap();
+        });
+        sleeping.recv_timeout(Duration::from_secs(5)).unwrap();
+        board
+            .boot(|| {
+                let mut owner = state.lock().unwrap();
+                let sender = executors().unwrap();
+                let remote = state.clone();
+                sender
+                    .dispatch(
+                        72,
+                        Box::new(move || {
+                            let mut next = remote.lock().unwrap();
+                            assert_eq!(*next, 1);
+                            *next = 2;
+                        }),
+                    )
+                    .unwrap();
+                sleeping.recv_timeout(Duration::from_secs(5)).unwrap();
+                let later = state.clone();
+                sender
+                    .dispatch(
+                        72,
+                        Box::new(move || {
+                            completed.send(*later.lock().unwrap()).unwrap();
+                        }),
+                    )
+                    .unwrap();
+                // An unrelated queued turn wakes WFI, but the same control
+                // operation must rearm its wait before touching that turn.
+                sleeping.recv_timeout(Duration::from_secs(5)).unwrap();
+                *owner = 1;
+                drop(owner);
+                assert_eq!(done.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
+            })
+            .unwrap();
+    });
+}

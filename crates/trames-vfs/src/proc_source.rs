@@ -492,7 +492,7 @@ pub struct ProcResources {
     fs: FsHandle,
     paths: fs_context::PathSource,
     files: SharedFiles,
-    nodes: alloc::sync::Weak<SharedCell<pseudo::PseudoNodes>>,
+    nodes: alloc::sync::Weak<MetadataCell<pseudo::PseudoNodes>>,
     namespaces: SharedNamespaceSnapshot,
 }
 impl Vfs {

@@ -3,10 +3,12 @@
 //! and queue-discard effects on this original task group's resources.
 use super::{Action, ActionTable};
 use trames_memory::CpuMemory;
-use trames_shared::sync::Mutex;
 use trames_vfs::Errno;
 
-pub type Actions = super::Sighand<Mutex<ActionTable>>;
+// Concurrent child exit, sigaction and delivery share one disposition
+// transaction. Frame continuations retain the table, never its guard.
+pub(super) type ActionLock = trames_shared::sync::ControlMutex<ActionTable>;
+pub type Actions = super::Sighand<ActionLock>;
 impl Actions {
     /// Claim the actual handler and signal under their original sighand lock.
     /// A later installation survives this accepted handler's copy waits.

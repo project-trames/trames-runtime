@@ -74,7 +74,19 @@ def layout(kernel):
             table = address if address < LOW else address - GAP
 
     assert heap == len(image) < LOW
-    assert lookup(stack) is None and lookup(stack - BLOCK - PAGE) is None
+    cpus, stride = struct.unpack_from('<2Q', image, 0x100000 + 128)
+    assert cpus >= 1
+    for cpu in range(cpus):
+        sp = stack + cpu * stride
+        assert lookup(sp) is None and lookup(sp - BLOCK - PAGE) is None
+        for va in (sp - BLOCK, sp - PAGE):
+            assert lookup(va) == va - direct
+        if cpus > 1:
+            assert lookup(sp + PAGE) == sp + PAGE - direct
+            assert lookup(sp + 2 * PAGE) == sp + 2 * PAGE - direct
+            for part in range(2):
+                offset = (cpu * 2 + part) * 0x10000
+                assert lookup(direct + (1 << 46) + offset) == 0xca000000 + offset
     assert lookup((AMD64_BASE if x86 else ARM_BASE) + BLOCK) == BLOCK
     if x86:
         assert lookup(direct + BLOCK) is None
@@ -94,7 +106,10 @@ def rejected(kernel, monitor, ram):
     image = pack(kernel, b'input', 48 << 20)
     # Corrupt the marker, grant alignment, input extent or heap boundary.
     # The monitor must reject each image before starting a CPU.
-    for index, value in ((6, 0), (2, (48 << 20) + 1), (4, 2**64 - 1), (5, 4096)):
+    corrupt = [(6, 0), (2, (48 << 20) + 1), (4, 2**64 - 1), (5, 4096)]
+    if struct.unpack_from('<Q', image, 0x100000 + 128)[0] > 1:
+        corrupt += [(0, 0), (6, 0x54524d534d454d32), (16, 1), (16, 2**64 - 1), (17, 0)]
+    for index, value in corrupt:
         field = 0x100000 + 8 * index
         original = bytes(image[field:field+8])
         struct.pack_into('<Q', image, field, value)

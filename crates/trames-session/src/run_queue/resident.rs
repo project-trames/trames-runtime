@@ -5,42 +5,17 @@
 //! Lock order is epoch then domain / preemption metadata. Device interrupts
 //! must defer scheduler reentry until their current turn has released it.
 use alloc::sync::Arc;
-use trames_shared::{sync::Mutex, Executors, IoSignal, IoWake};
+use trames_shared::{sync::ControlMutex, IoSignal};
 
-struct Control(Arc<dyn Executors>);
-impl IoWake for Control {
-    fn wake_io(&self, signal: &Arc<IoSignal>) {
-        self.0.wake_control(signal);
-    }
-}
 pub(super) type Guard<'a, T> = trames_shared::sync::MutexGuard<'a, T>;
 #[derive(Default)]
-pub(super) struct ControlLock<T>(Mutex<T>);
+pub(super) struct ControlLock<T>(ControlMutex<T>);
 impl<T> ControlLock<T> {
     pub(super) fn new(value: T) -> Self {
-        Self(Mutex::new(value))
+        Self(ControlMutex::new(value))
     }
     pub(super) fn lock(&self) -> Guard<'_, T> {
-        if let Ok(guard) = self.0.try_lock() {
-            return guard;
-        }
-        self.contended()
-    }
-    #[cold]
-    fn contended(&self) -> Guard<'_, T> {
-        let driver = trames_shared::executors().expect("resident executor context");
-        let target: Arc<dyn IoWake> = Arc::new(Control(driver.clone()));
-        let signal = IoSignal::new(0, Arc::downgrade(&target));
-        loop {
-            signal.reset();
-            let _subscription = match self.0.lock_on(&signal) {
-                Ok(guard) => return guard,
-                Err(binding) => binding,
-            };
-            while !signal.ready() {
-                driver.wait_control(&signal);
-            }
-        }
+        self.0.lock().unwrap()
     }
 }
 

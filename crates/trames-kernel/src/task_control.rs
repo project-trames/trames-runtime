@@ -8,7 +8,7 @@ use crate::{
 use alloc::{sync::Arc, sync::Weak};
 use core::{sync::atomic::AtomicUsize, sync::atomic::Ordering};
 use trames_shared::prelude::*;
-use trames_shared::sync::Mutex;
+use trames_shared::sync::ControlMutex as Mutex;
 
 type InterruptTarget = Arc<dyn trames_execution::ExecutionInterrupt>;
 

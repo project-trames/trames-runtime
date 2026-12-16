@@ -2,7 +2,7 @@
 //! ARM64 register transfers, exception syndrome and TTBR0 descriptors.
 use super::{
     cpu::{Tables, User},
-    session::faulted,
+    session::{faulted, CPUS},
     time,
 };
 use core::{
@@ -24,6 +24,11 @@ pub fn init_root(_: &super::session::Page) {}
 pub fn detach() {
     // SAFETY: detach user translations before returning the mm to Session.
     unsafe { asm!("msr ttbr0_el1, xzr", "isb", options(nostack)) }
+    // A peer may drop or reuse the root after the mm join. Quiesce this
+    // ASID before releasing the mapping read scope, even on faults.
+    if CPUS > 1 {
+        invalidate_user();
+    }
 }
 impl Registers for User {
     fn pc(&self) -> u64 {
@@ -55,11 +60,17 @@ unsafe extern "C" {
 }
 
 pub fn sync_code() {
-    // SAFETY: only this CPU executes this mm.
-    unsafe { asm!("dsb ish", "ic iallu", "dsb ish", "isb", options(nostack)) }
+    // SAFETY: user code can migrate to any CPU in the inner-shareable domain.
+    unsafe {
+        if CPUS == 1 {
+            asm!("dsb ish", "ic iallu", "dsb ish", "isb", options(nostack))
+        } else {
+            asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack))
+        }
+    }
 }
 
-// The single CPU reserves ASID 0 for the empty root and 1 for the
+// Each CPU reserves ASID 0 for the empty root and 1 for the
 // current user mm. Flush that ASID before reuse, never the kernel TLB.
 const USER_ASID: u64 = 1 << 48;
 static CURRENT: AtomicU64 = AtomicU64::new(0);
@@ -73,7 +84,7 @@ fn invalidate_user() {
 impl Tables {
     pub(crate) fn activate(&self) {
         let ipa = self.pages[0].physical_address();
-        if CURRENT.load(Relaxed) != ipa {
+        if CPUS == 1 && CURRENT.load(Relaxed) != ipa {
             invalidate_user();
             CURRENT.store(ipa, Relaxed);
         }
@@ -115,7 +126,7 @@ impl Tables {
 }
 impl Drop for Tables {
     fn drop(&mut self) {
-        if CURRENT.load(Relaxed) == self.pages[0].physical_address() {
+        if CPUS == 1 && CURRENT.load(Relaxed) == self.pages[0].physical_address() {
             invalidate_user();
             CURRENT.store(0, Relaxed);
         }

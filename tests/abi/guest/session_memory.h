@@ -7,7 +7,14 @@
 static size_t low_bytes(size_t ram) { return ram < LOW_RAM ? ram : LOW_RAM; }
 
 static int valid_prefix(const uint64_t *h, size_t size) {
-    return h[6] == BOARD_LAYOUT && h[2] == size && size >= 0x200000 &&
+    if (h[6] != BOARD_LAYOUT) {
+#ifdef ARM_RESIDENT
+        if (h[6] != UINT64_C(0x54524d534d454d33)) return 0;
+#else
+        return 0;
+#endif
+    }
+    return h[2] == size && size >= 0x200000 &&
            !(size & 4095) && !(h[5] & 4095) && h[5] <= size - 8192 &&
            h[3] >= 0x200000 && h[3] <= h[5] && h[4] <= h[5] - h[3];
 }

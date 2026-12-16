@@ -7,7 +7,7 @@ use core::{
     sync::atomic::AtomicBool, sync::atomic::AtomicU32, sync::atomic::AtomicU64,
     sync::atomic::AtomicU8, sync::atomic::Ordering,
 };
-use trames_shared::sync::{Mutex, RwLock};
+use trames_shared::sync::{ControlMutex, ControlRwLock as RwLock, Mutex};
 use trames_vfs::{AsyncOwner, AsyncOwners, IoSignal, PidNamespace};
 #[path = "io_guest.rs"]
 mod guest;
@@ -32,7 +32,9 @@ pub use scheduling::Call as SchedulingCall;
 mod terminal;
 
 pub struct Inbox {
-    queue: Mailbox<trames_vfs::PidReference, Mutex<Pending>>,
+    // Sighand precedes the inbox. When both queues are needed, the
+    // thread precedes the process. Wakes follow the quiet insertion.
+    queue: Mailbox<trames_vfs::PidReference, ControlMutex<Pending>>,
     namespace: Arc<trames_shared::Published<PidNamespace>>,
     readiness: Arc<trames_vfs::Readiness>,
 }
@@ -158,7 +160,7 @@ pub struct IoTask {
     family: trames_shared::Published<Arc<crate::family::Family>>,
     terminal_task: trames_shared::Published<Weak<dyn trames_vfs::TerminalTask>>,
     published_session: AtomicU32,
-    pub context: Mutex<IoContext>,
+    pub context: ControlMutex<IoContext>,
     pub(super) frame: FrameSlot<crate::sync::TaskLocks, super::frame_entry::Entry>,
     mask: AtomicU64,
     live: AtomicBool,
@@ -167,7 +169,7 @@ pub struct IoTask {
     pid: AtomicU32,
     tgid: AtomicU32,
     published_group: AtomicU32,
-    pid_references: Mutex<[Option<trames_vfs::PidReference>; 4]>,
+    pid_references: ControlMutex<[Option<trames_vfs::PidReference>; 4]>,
     wake: crate::wake::Binding<crate::sync::TaskLocks, IoSignal>,
 }
 #[derive(Default)]
@@ -216,7 +218,7 @@ impl Default for IoTask {
             pid: AtomicU32::new(0),
             tgid: AtomicU32::new(0),
             published_group: AtomicU32::new(0),
-            pid_references: Mutex::new(Default::default()),
+            pid_references: ControlMutex::new(Default::default()),
             wake: Default::default(),
         }
     }
@@ -718,7 +720,7 @@ impl trames_vfs::TaskSignal for IoTask {
 pub struct IoDirectory {
     pub perf: trames_vfs::perf::Domain,
     pub parents: Arc<crate::task_parent::Parents>,
-    groups: Mutex<BTreeMap<(u32, u32), Arc<Group>>>,
+    groups: ControlMutex<BTreeMap<(u32, u32), Arc<Group>>>,
     updates: AtomicU32,
 }
 struct Group {
@@ -941,7 +943,7 @@ impl IoDirectory {
             }
             let group = groups.entry(key).or_insert_with(|| {
                 Arc::new(Group {
-                    members: RwLock::default(),
+                    members: Default::default(),
                 })
             });
             if key.0 == 1 {

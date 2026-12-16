@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// One host thread per secondary processor. The hardware GIC handles all
+// scheduling interrupts, including idle wake and shutdown. No host work
+// queue, task selection, register copying or per-syscall notifications.
+struct peer {
+    unsigned index;
+    unsigned char *ram;
+    pthread_t thread;
+#ifndef __APPLE__
+    int cpu, size;
+    struct kvm_run *stop;
+#endif
+};
+static struct peer *peers;
+static pthread_mutex_t startup = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ready = PTHREAD_COND_INITIALIZER;
+static unsigned created;
+static bool released;
+
+static void release_peers(void) {
+    if (count == 1) return;
+    pthread_mutex_lock(&startup);
+    while (created != count - 1) pthread_cond_wait(&ready, &startup);
+    released = true;
+    pthread_cond_broadcast(&ready);
+    pthread_mutex_unlock(&startup);
+}
+
+static void refill(struct peer *p) {
+    unsigned char *page = p->ram + entropy_page(p->index);
+    for (int i = 0; i < 4096; i += 256)
+        if (getentropy(page + i, 256)) exit(2);
+}
+static void *serve_peer(void *arg) {
+    struct peer *p = arg;
+#ifdef __APPLE__
+    hv_vcpu_t cpu;
+    hv_vcpu_exit_t *stop;
+    CHECK(hv_vcpu_create(&cpu, &stop, NULL));
+    affinity(cpu, p->index);
+    CHECK(hv_vcpu_set_reg(cpu, HV_REG_PC, 0x10000));
+    CHECK(hv_vcpu_set_reg(cpu, HV_REG_CPSR, 0x3c5));
+    CHECK(hv_vcpu_set_reg(cpu, HV_REG_X0, p->index));
+#endif
+    refill(p);
+    pthread_mutex_lock(&startup);
+    ++created;
+    pthread_cond_broadcast(&ready);
+    while (!released) pthread_cond_wait(&ready, &startup);
+    pthread_mutex_unlock(&startup);
+    for (;;) {
+        uint64_t address;
+#ifdef __APPLE__
+        CHECK(hv_vcpu_run(cpu));
+        uint64_t esr = stop->exception.syndrome;
+        if (stop->reason != HV_EXIT_REASON_EXCEPTION || (esr >> 26) != 0x24 ||
+            (esr & 0x1c00040) != 0x1800040) {
+            fprintf(stderr, "CPU %u reason=%u esr=%#llx\n", p->index, stop->reason, esr);
+            exit(2);
+        }
+        address = stop->exception.physical_address;
+#else
+        int result;
+        do { result = ioctl(p->cpu, KVM_RUN, 0); } while (result < 0 && errno == EINTR);
+        checked(result, "KVM_RUN");
+        if (p->stop->exit_reason != KVM_EXIT_MMIO || !p->stop->mmio.is_write ||
+            p->stop->mmio.len != 4) exit(2);
+        address = p->stop->mmio.phys_addr;
+#endif
+        if (address == ENDPOINT + 8) break;
+        if (address != ENDPOINT + 48) {
+            fprintf(stderr, "CPU %u failed at %#llx %.*s\n", p->index,
+                    (unsigned long long)address, 3072, p->ram + 0x100400);
+            exit(2);
+        }
+        refill(p);
+#ifdef __APPLE__
+        uint64_t pc;
+        CHECK(hv_vcpu_get_reg(cpu, HV_REG_PC, &pc));
+        CHECK(hv_vcpu_set_reg(cpu, HV_REG_PC, pc + 4));
+#endif
+    }
+#ifdef __APPLE__
+    CHECK(hv_vcpu_destroy(cpu));
+#endif
+    return NULL;
+}
+static void start_peers(unsigned char *ram, int vm, int size) {
+    if (count == 1) return;
+    peers = calloc(count - 1, sizeof(*peers));
+    if (!peers) exit(2);
+    for (unsigned i = 1; i < count; ++i) {
+        struct peer *p = &peers[i - 1];
+        p->index = i;
+        p->ram = ram;
+#ifdef __APPLE__
+        (void)vm;
+        (void)size;
+#else
+        p->size = size;
+        p->cpu = CALL(vm, KVM_CREATE_VCPU, i);
+        struct kvm_vcpu_init init = {0};
+        CALL(vm, KVM_ARM_PREFERRED_TARGET, &init);
+        CALL(p->cpu, KVM_ARM_VCPU_INIT, &init);
+        reg(p->cpu, KVM_REG_ARM_CORE_REG(regs.pc), 0x10000);
+        reg(p->cpu, KVM_REG_ARM_CORE_REG(regs.pstate), 0x3c5);
+        reg(p->cpu, KVM_REG_ARM_CORE_REG(regs.regs[0]), i);
+        p->stop = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, p->cpu, 0);
+        if (p->stop == MAP_FAILED) exit(2);
+#endif
+        if (pthread_create(&p->thread, NULL, serve_peer, p)) exit(2);
+    }
+#ifdef __APPLE__
+    release_peers();
+#endif
+}
+static void join_peers(unsigned char *ram, uint32_t code) {
+    if (count == 1) return;
+    if (code > 255) {
+        fprintf(stderr, "CPU0 failed %#x %.*s\n", code, 3072, ram + 0x100400);
+        exit(2);
+    }
+    for (unsigned i = 1; i < count; ++i) {
+        struct peer *p = &peers[i - 1];
+        if (pthread_join(p->thread, NULL)) exit(2);
+#ifndef __APPLE__
+        munmap(p->stop, p->size);
+        close(p->cpu);
+#endif
+    }
+    free(peers);
+    for (unsigned i = 0; i < count; ++i) {
+        const uint64_t *r = (const uint64_t *)(ram + cpu_top(i) + 8192);
+        if (r[0] != i) exit(2);
+        printf("CPU %u entries=%llu faults=%llu preempt=%llu idle=%llu\n", i,
+               (unsigned long long)r[1], (unsigned long long)r[2],
+               (unsigned long long)r[3], (unsigned long long)r[4]);
+    }
+}

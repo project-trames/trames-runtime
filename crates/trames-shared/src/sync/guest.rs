@@ -5,7 +5,7 @@
 use crate::{
     spin::{current, Preemption},
     state::Slot,
-    try_or_wait, IoSignal, IoSubscription, Published, Readiness,
+    try_or_wait, Executors, IoSignal, IoSubscription, IoWake, Published, Readiness,
 };
 use alloc::sync::Arc;
 use core::{
@@ -298,7 +298,8 @@ impl<T> From<T> for Mutex<T> {
 /// reserved it. Contended entry uses reserve_on before calling the body.
 impl<T> crate::Lock<T> for Mutex<T> {
     fn guard(&self) -> impl DerefMut<Target = T> {
-        self.lock().expect("unadmitted kernel object")
+        self.lock()
+            .unwrap_or_else(|_| panic!("unadmitted kernel object: {}", core::any::type_name::<T>()))
     }
 }
 impl<T> Mutex<T> {
@@ -322,6 +323,91 @@ impl<T> Mutex<T> {
     }
     pub fn into_inner(self) -> LockResult<T> {
         self.0.into_inner()
+    }
+}
+/// Synchronous executor bookkeeping only. A competing CPU may idle on
+/// the object's release signal, but cannot dispatch another task on this
+/// stack. Do not use this for a Linux wait, I/O or a task resource that
+/// needs a continuation. Owners must finish without scheduling a turn.
+/// Release all spin guards before entry. Never target a peer under a gate.
+pub struct ControlMutex<T>(Mutex<T>);
+impl<T: Default> Default for ControlMutex<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+impl<T> From<T> for ControlMutex<T> {
+    fn from(value: T) -> Self {
+        Self::new(value)
+    }
+}
+impl<T> crate::Lock<T> for ControlMutex<T> {
+    fn guard(&self) -> impl DerefMut<Target = T> {
+        self.lock().unwrap()
+    }
+}
+impl<T> ControlMutex<T> {
+    pub fn new(value: T) -> Self {
+        Self(Mutex::new(value))
+    }
+    pub fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
+        if let Ok(guard) = self.0.try_lock() {
+            return Ok(guard);
+        }
+        Ok(wait_control(|signal| self.0.lock_on(signal)))
+    }
+    pub fn try_lock(&self) -> LockResult<MutexGuard<'_, T>> {
+        self.0.try_lock()
+    }
+}
+
+// Same rules as ControlMutex. Reads remain concurrent. Subscription
+// rechecks the original access state before the CPU can enter idle.
+pub struct ControlRwLock<T>(RwLock<T>);
+impl<T: Default> Default for ControlRwLock<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+impl<T> ControlRwLock<T> {
+    pub fn new(value: T) -> Self {
+        Self(RwLock::new(value))
+    }
+    pub fn try_read(&self) -> LockResult<RwLockReadGuard<'_, T>> {
+        self.0.try_read()
+    }
+    pub fn read(&self) -> LockResult<RwLockReadGuard<'_, T>> {
+        self.0
+            .read()
+            .or_else(|_| Ok(wait_control(|signal| self.0.read_on(signal))))
+    }
+    pub fn write(&self) -> LockResult<RwLockWriteGuard<'_, T>> {
+        self.0
+            .write()
+            .or_else(|_| Ok(wait_control(|signal| self.0.write_on(signal))))
+    }
+}
+#[cold]
+fn wait_control<G>(acquire: impl Fn(&Arc<IoSignal>) -> Result<G, IoSubscription>) -> G {
+    assert!(!current().disabled());
+    let driver = crate::executors().expect("resident executor context");
+    let target: Arc<dyn IoWake> = Arc::new(Control(driver.clone()));
+    let signal = IoSignal::new(0, Arc::downgrade(&target));
+    loop {
+        signal.reset();
+        let _subscription = match acquire(&signal) {
+            Ok(guard) => return guard,
+            Err(binding) => binding,
+        };
+        while !signal.ready() {
+            driver.wait_control(&signal);
+        }
+    }
+}
+struct Control(Arc<dyn Executors>);
+impl IoWake for Control {
+    fn wake_io(&self, signal: &Arc<IoSignal>) {
+        self.0.wake_control(signal);
     }
 }
 // A failed exclusive admission can be retained by a resource operation.

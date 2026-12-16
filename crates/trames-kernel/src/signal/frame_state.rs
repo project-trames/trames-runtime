@@ -4,7 +4,7 @@ use super::*;
 #[cfg(feature = "tasks")]
 use trames_execution::ArchitecturalState;
 #[cfg(feature = "tasks")]
-pub type FrameState = SignalFrame<trames_shared::sync::Mutex<ActionTable>>;
+pub type FrameState = SignalFrame<super::actions::ActionLock>;
 
 pub struct SignalFrame<L> {
     pub actions: Sighand<L>,

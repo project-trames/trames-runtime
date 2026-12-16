@@ -13,7 +13,7 @@ use trames_execution::{GuestAbi, X86_64Abi, X86_64AvxState, X86_64FpState, X86_6
 #[cfg(feature = "tasks")]
 use trames_memory::MemoryError;
 #[cfg(feature = "tasks")]
-pub type PreparedFrame = Encoded<trames_shared::sync::Mutex<ActionTable>>;
+pub type PreparedFrame = Encoded<super::actions::ActionLock>;
 #[cfg(feature = "tasks")]
 pub type Return = Restore<MemoryError>;
 

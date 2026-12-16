@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Trusted single-CPU Session boot. No EL0 mappings or syscall services
+//! Trusted ARM64 Session boot. No EL0 mappings or syscall services
 //! are supplied by the monitor. The board provides a physical entropy page.
 #![recursion_limit = "1024"]
 #![no_std]
@@ -10,7 +10,6 @@ use core::arch::global_asm;
 #[path = "../../common/entropy.rs"]
 mod entropy;
 const ENDPOINT: u64 = DIRECT + 0x140000;
-const ENTROPY: usize = DIRECT as usize + 0x101000;
 #[unsafe(no_mangle)]
 pub fn trames_guest_entropy(bytes: &mut [u8]) -> Result<(), trames_shared::entropy::Unavailable> {
     entropy::fill(trames_kernel::entropy::Supplement::EMPTY, bytes)
@@ -33,21 +32,47 @@ global_asm!(
     include_str!("entry.S")
 );
 mod time {
-    use super::{finish, gic, DIRECT};
+    use super::{
+        finish, gic,
+        session::{self, CPUS},
+        DIRECT,
+    };
     pub use gic::ticks as counter;
     pub fn init() {
         gic::enable();
-        gic::distributor((DIRECT + 0x110000) as usize);
-        gic::local((DIRECT + 0x120000) as usize, 1, 0);
+        let cpu = session::trames_guest_cpu();
+        if cpu == 0 {
+            gic::distributor((DIRECT + 0x110000) as usize);
+        }
+        // The isolated redistributor window can grow independently
+        // of RAM, the kernel stacks and the monitor endpoint.
+        let base = if CPUS == 1 { 0x120000 } else { 1 << 46 };
+        gic::local(DIRECT as usize + base, CPUS, affinity(cpu));
     }
-    // IRQs are masked throughout the single EL1 execution slot. Retain
-    // one absolute deadline across short calls on the same assignment.
+    fn affinity(cpu: usize) -> usize {
+        // One 16-bit SGI target list per Aff1 cluster.
+        ((cpu / 16) << 8) | (cpu % 16)
+    }
+    pub fn interrupt(cpu: usize) {
+        let command = (gic::SGI << 24) | ((cpu as u64 / 16) << 16) | (1 << (cpu % 16));
+        // SAFETY: publish queued work before targeting the online CPU.
+        unsafe {
+            core::arch::asm!("dsb ishst", "msr ICC_SGI1R_EL1, {}", "isb", in(reg) command, options(nostack))
+        }
+    }
+    pub fn offline() -> ! {
+        // SAFETY: terminal device write after retiring this execution slot.
+        unsafe {
+            core::arch::asm!("dsb sy","str w0, [{port}]","b .", port=in(reg) super::ENDPOINT+8, in("w0") 1u32, options(noreturn))
+        }
+    }
+    // IRQs stay masked in EL1. Cache only this CPU's absolute deadline.
     pub fn arm(next: u64) {
-        use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
-        static PROGRAMMED: AtomicU64 = AtomicU64::new(0);
-        if PROGRAMMED.load(Relaxed) != next {
+        use core::sync::atomic::Ordering::Relaxed;
+        let programmed = &session::local().timer;
+        if programmed.load(Relaxed) != next {
             gic::program(next);
-            PROGRAMMED.store(next, Relaxed);
+            programmed.store(next, Relaxed);
         }
     }
     pub fn wake() {

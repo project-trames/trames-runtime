@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Trusted single-CPU Session boot. No user-mode mappings or syscall services
+//! One original Session, one resident execution slot per boot CPU. No user-mode mappings or syscall services
 //! are supplied by the monitor. The board provides a physical entropy page.
 use super::{cpu, time, DIRECT};
 use alloc::sync::Arc;
@@ -36,32 +36,104 @@ fn boot_memory() -> core::ops::Range<usize> {
     (DIRECT + word(5)) as usize..(DIRECT + word(2)) as usize
 }
 const HEADER: usize = DIRECT as usize + 0x100000;
-pub(super) static PREEMPT: Preemption = Preemption::new();
-static WAITS: AtomicUsize = AtomicUsize::new(0);
-static PREEMPTIONS: AtomicUsize = AtomicUsize::new(0);
-pub(super) fn preempted() {
-    PREEMPTIONS.fetch_add(1, Relaxed);
-}
-static FAULTS: AtomicUsize = AtomicUsize::new(0);
-pub(super) fn faulted() {
-    FAULTS.fetch_add(1, Relaxed);
-}
-// The allocator and executor must agree on the number of possible
-// simultaneous entries, including before Resident has been constructed.
-const BOOT_CPUS: NonZeroUsize = NonZeroUsize::MIN;
-const PARALLEL_HEAP: bool = BOOT_CPUS.get() > 1;
-// read_session loads exactly the prefix. The anonymous tail is demand-zero.
+// The linker reserves the matching number of execution-local banks.
+// Entry code binds the CPU before Rust can touch any local or allocator.
+pub(super) const CPUS: usize = {
+    let s = env!("TRAMES_BOOT_CPUS").as_bytes();
+    let mut n = 0;
+    let mut i = 0;
+    while i < s.len() {
+        assert!(s[i].is_ascii_digit());
+        n = n * 10 + (s[i] - b'0') as usize;
+        i += 1;
+    }
+    assert!(n > 0);
+    n
+};
+const BOOT_CPUS: NonZeroUsize = NonZeroUsize::new(CPUS).unwrap();
+const PARALLEL_HEAP: bool = CPUS > 1;
 const ZEROED_HEAP: bool = true;
-fn boot_cpu() -> bool {
-    true
+
+#[repr(align(128))]
+pub(super) struct Local {
+    pin: Preemption,
+    pub(super) timer: core::sync::atomic::AtomicU64,
+    entropy: AtomicUsize,
+    enters: AtomicUsize,
+    faults: AtomicUsize,
+    preemptions: AtomicUsize,
+    waits: AtomicUsize,
 }
+static LOCAL: [Local; CPUS] = [const {
+    Local {
+        pin: Preemption::new(),
+        timer: core::sync::atomic::AtomicU64::new(0),
+        entropy: AtomicUsize::new(0),
+        enters: AtomicUsize::new(0),
+        faults: AtomicUsize::new(0),
+        preemptions: AtomicUsize::new(0),
+        waits: AtomicUsize::new(0),
+    }
+}; CPUS];
+
 #[unsafe(no_mangle)]
 pub fn trames_guest_cpu() -> usize {
+    if CPUS == 1 {
+        return 0;
+    }
+    arch_id()
+}
+#[cfg(target_arch = "aarch64")]
+fn arch_id() -> usize {
+    let cpu;
+    // SAFETY: the monitor passes an immutable index to the EL1 trampoline.
+    unsafe {
+        core::arch::asm!("mrs {}, tpidr_el1", out(reg) cpu, options(nostack, nomem, preserves_flags))
+    };
+    cpu
+}
+#[cfg(target_arch = "x86_64")]
+fn arch_id() -> usize {
+    const _: () = assert!(CPUS == 1);
     0
+}
+fn boot_cpu() -> bool {
+    trames_guest_cpu() == 0
+}
+pub(super) fn local() -> &'static Local {
+    &LOCAL[trames_guest_cpu()]
 }
 #[unsafe(no_mangle)]
 pub fn trames_guest_preemption() -> &'static Preemption {
-    &PREEMPT
+    &local().pin
+}
+pub(super) fn entered() {
+    if CPUS > 1 {
+        local().enters.fetch_add(1, Relaxed);
+    }
+}
+pub(super) fn preempted() {
+    local().preemptions.fetch_add(1, Relaxed);
+}
+pub(super) fn faulted() {
+    local().faults.fetch_add(1, Relaxed);
+}
+fn total(field: fn(&Local) -> &AtomicUsize) -> u64 {
+    LOCAL
+        .iter()
+        .map(|cpu| field(cpu).load(Relaxed) as u64)
+        .sum()
+}
+fn stack_top() -> usize {
+    word(0) as usize + trames_guest_cpu() * word(17) as usize
+}
+pub(super) fn entropy_page() -> (usize, &'static AtomicUsize) {
+    let base = if CPUS == 1 {
+        HEADER + 4096
+    } else {
+        stack_top() + 4096
+    };
+    (base, &local().entropy)
 }
 unsafe extern "C" {
     fn leave_vm(a: u64, b: u64, c: u64, code: u64) -> !;
@@ -70,20 +142,24 @@ pub(super) fn finish(code: u64) -> ! {
     // SAFETY: terminal MMIO. The monitor destroys the CPU on this exit.
     unsafe {
         leave_vm(
-            FAULTS.load(Relaxed) as u64,
-            PREEMPTIONS.load(Relaxed) as u64,
-            WAITS.load(Relaxed) as u64,
+            total(|cpu| &cpu.faults),
+            total(|cpu| &cpu.preemptions),
+            total(|cpu| &cpu.waits),
             code,
         )
     }
 }
 pub(super) fn diagnostic(message: core::fmt::Arguments<'_>) {
     use core::fmt::Write;
+    static WRITING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if CPUS > 1 && WRITING.swap(true, core::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     struct Text(usize);
     impl Write for Text {
         fn write_str(&mut self, text: &str) -> core::fmt::Result {
             let n = text.len().min(3071 - self.0);
-            // SAFETY: single boot CPU, exclusive tail of its report page.
+            // SAFETY: exclusive diagnostic writer, tail of its report page.
             unsafe {
                 let ptr = (HEADER + 1024 + self.0) as *mut u8;
                 ptr.copy_from_nonoverlapping(text.as_ptr(), n);
@@ -94,6 +170,9 @@ pub(super) fn diagnostic(message: core::fmt::Arguments<'_>) {
         }
     }
     let _ = Text(0).write_fmt(message);
+    if CPUS > 1 {
+        WRITING.store(false, core::sync::atomic::Ordering::Release);
+    }
 }
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
@@ -120,19 +199,68 @@ pub(super) fn deadline_ticks(at: Instant) -> u64 {
 struct Events;
 impl CpuEvents for Events {
     fn current(&self) -> usize {
-        0
+        trames_guest_cpu()
     }
-    fn interrupt(&self, _: usize) {
-        finish(0xbad4)
+    fn interrupt(&self, cpu: usize) {
+        interrupt(cpu)
     }
     fn sleep(&self, deadline: Option<Instant>) {
-        let Some(at) = deadline else {
-            // No external event source in the single-CPU RAM launch.
+        if CPUS == 1 && deadline.is_none() {
             finish(0xbad5)
-        };
-        WAITS.fetch_add(1, Relaxed);
-        time::sleep(deadline_ticks(at));
+        }
+        local().waits.fetch_add(1, Relaxed);
+        time::sleep(deadline.map_or(0, deadline_ticks));
     }
+}
+#[cfg(target_arch = "aarch64")]
+fn interrupt(cpu: usize) {
+    time::interrupt(cpu);
+}
+#[cfg(target_arch = "x86_64")]
+fn interrupt(_: usize) {
+    finish(0xbad4)
+}
+
+// Only startup and retirement use this rendezvous. The executor owns
+// all subsequent idle transitions and wakes. A pending notification
+// before wait closes the check-to-WFI race.
+static BOARD: trames_shared::Published<Arc<Resident>> = trames_shared::Published::new();
+static ONLINE: AtomicUsize = AtomicUsize::new(1);
+static ARRIVAL: trames_shared::spin::Idle = trames_shared::spin::Idle::new();
+
+fn report_cpu() {
+    let cpu = local();
+    // SAFETY: one private report page above this stack's upper guard
+    // and read-only entropy page. The monitor only reads it after join.
+    unsafe {
+        ((stack_top() + 8192) as *mut [u64; 5]).write_volatile([
+            trames_guest_cpu() as u64,
+            cpu.enters.load(Relaxed) as u64,
+            cpu.faults.load(Relaxed) as u64,
+            cpu.preemptions.load(Relaxed) as u64,
+            cpu.waits.load(Relaxed) as u64,
+        ])
+    };
+}
+fn secondary() -> ! {
+    use core::sync::atomic::Ordering::AcqRel;
+    if ONLINE.fetch_add(1, AcqRel) + 1 == CPUS && ARRIVAL.notify() {
+        interrupt(0);
+    }
+    let board = loop {
+        if let Some(board) = BOARD.get() {
+            break board;
+        }
+        time::sleep(0);
+    };
+    board.serve().unwrap();
+    // SAFETY: serve has drained the lane. No further task will use this bank.
+    unsafe { trames_shared::local::retire() }
+    report_cpu();
+    #[cfg(target_arch = "aarch64")]
+    time::offline();
+    #[cfg(target_arch = "x86_64")]
+    finish(0xbad4)
 }
 pub(super) fn word(index: usize) -> u64 {
     // SAFETY: validated launch header in permanently mapped supervisor RAM.
@@ -171,6 +299,9 @@ impl trames_linux::GuestOutput for Console {
 #[unsafe(no_mangle)]
 extern "C" fn start_session() -> ! {
     time::init();
+    if !boot_cpu() {
+        secondary()
+    }
     counter::init(time::frequency(), time::counter(), word(1));
     let range = boot_memory();
     if range.len() < 8192 || !range.start.is_multiple_of(4096) || !range.end.is_multiple_of(4096) {
@@ -183,6 +314,15 @@ extern "C" fn start_session() -> ! {
     let image =
         unsafe { core::slice::from_raw_parts((DIRECT + word(3)) as *const u8, word(4) as usize) };
     let board = Resident::new(BOOT_CPUS, Arc::new(Events));
+    if CPUS > 1 {
+        while ONLINE.load(core::sync::atomic::Ordering::Acquire) != CPUS {
+            let _ = ARRIVAL.wait(|| time::sleep(0));
+        }
+        assert!(BOARD.set(board.clone()).is_ok());
+        for cpu in 1..CPUS {
+            interrupt(cpu);
+        }
+    }
     let status = board
         .boot(|| {
             let options = RuntimeOptions::default();
@@ -222,6 +362,9 @@ extern "C" fn start_session() -> ! {
         (HEADER as *mut u64).add(13).write(capacity as u64);
         (HEADER as *mut u64).add(14).write(reserved as u64);
         (HEADER as *mut u64).add(15).write(arena::peak() as u64);
+    }
+    if CPUS > 1 {
+        report_cpu();
     }
     finish(code as u64)
 }
@@ -279,8 +422,9 @@ impl Drop for Page {
         unsafe { dealloc(self.pointer(), PAGE) }
     }
 }
-// SAFETY: no references to the bytes. Single-CPU image, user-mode is stopped
-// throughout every kernel byte loan. No device accesses these frames.
+// SAFETY: ownership and lifetime only, no Rust byte references here.
+// The original parallel View governs byte loans and mm joins. Each
+// hardware translation holds a strong reference through local detach.
 unsafe impl Send for Page {}
 unsafe impl Sync for Page {}
 unsafe impl HardwareStorage for Page {
@@ -297,7 +441,7 @@ unsafe impl HardwareStorage for Page {
 /// Keep the original resident page (including its quota and any external
 /// publication token) for as long as a hardware entry can refer to it.
 struct Imported(SharedMapping);
-// SAFETY: same stopped-user-mode exclusion as Page. Import accepts only complete
+// SAFETY: same View byte domain and pins as Page. Import accepts only complete
 // aligned resident pages from our RAM pools. Permissions remain with the
 // original SharedPage and the fault admission, including read-only storage.
 unsafe impl HardwareStorage for Imported {

@@ -7,7 +7,7 @@ use alloc::sync::Arc;
 use std::sync::OnceLock;
 use trames_memory::{Memory, MemoryError};
 use trames_shared::prelude::*;
-use trames_shared::sync::Mutex;
+use trames_shared::sync::ControlMutex as Mutex;
 use trames_shared::{IoSignal, IoSubscription, IoWake};
 
 #[derive(Default)]

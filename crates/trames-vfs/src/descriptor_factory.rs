@@ -42,7 +42,7 @@ pub struct DescriptorFactory {
     proc_source: Option<Arc<dyn ProcSource>>,
     terminal_task: Option<Arc<dyn pty::TerminalTask>>,
     devices: cgroup::DeviceAuthority,
-    pub(super) cgroups: Arc<SharedCell<cgroup::Cgroups>>,
+    pub(super) cgroups: Arc<cgroup::Membership>,
     pub(super) binder: Arc<binder::Contexts>,
 }
 pub(super) struct OpenIds {

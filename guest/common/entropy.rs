@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! One provider page per single-CPU VM. Only an exhausted page rings
+//! One private provider page per execution CPU. Only an exhausted page rings
 //! the physical entropy device. No task-local cursor survives fork.
-use core::{
-    arch::asm,
-    sync::atomic::{AtomicUsize, Ordering::Relaxed},
-};
+use core::{arch::asm, sync::atomic::Ordering::Relaxed};
 use trames_kernel::entropy::{Supplement, BLOCK};
 
-pub(crate) static USED: AtomicUsize = AtomicUsize::new(0);
+#[cfg(not(session_boot))]
+pub(crate) static USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 pub(crate) fn fill(
     seed: Supplement,
@@ -24,7 +22,11 @@ pub(crate) fn fill(
 }
 
 pub(crate) fn take<T>(seed: Supplement, max: usize, copy: impl FnOnce(&[u8]) -> T) -> (usize, T) {
-    let mut offset = USED.load(Relaxed);
+    #[cfg(session_boot)]
+    let (page, used) = crate::session::entropy_page();
+    #[cfg(not(session_boot))]
+    let (page, used) = (crate::ENTROPY, &USED);
+    let mut offset = used.load(Relaxed);
     if offset == 4096 {
         // SAFETY: no live page borrow or guard. Synchronous device
         // store completes after the provider has replaced the page.
@@ -42,16 +44,15 @@ pub(crate) fn take<T>(seed: Supplement, max: usize, copy: impl FnOnce(&[u8]) -> 
         let count = max.min(BLOCK - start);
         // SAFETY: aligned block wholly within the current read-only
         // provider page. No page reference escapes the hash operation.
-        let fresh = unsafe { &*((crate::ENTROPY + offset - start) as *const [u8; BLOCK]) };
+        let fresh = unsafe { &*((page + offset - start) as *const [u8; BLOCK]) };
         let block = seed.combine(fresh);
-        USED.store(offset + count, Relaxed);
+        used.store(offset + count, Relaxed);
         return (count, copy(&block[start..start + count]));
     }
     let count = max.min(4096 - offset);
-    USED.store(offset + count, Relaxed);
+    used.store(offset + count, Relaxed);
     // SAFETY: private callbacks never re-enter the provider. No borrow
     // of a previous page can escape this copy.
-    let bytes =
-        unsafe { core::slice::from_raw_parts((crate::ENTROPY + offset) as *const u8, count) };
+    let bytes = unsafe { core::slice::from_raw_parts((page + offset) as *const u8, count) };
     (count, copy(bytes))
 }

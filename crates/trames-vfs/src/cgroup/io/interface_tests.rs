@@ -42,7 +42,7 @@ fn stat(group: &Arc<Group>, key: &str) -> u64 {
 }
 #[test]
 fn original_disk_io_is_counted_once_and_waits_survive_migration_fd_reuse_and_retirement() {
-    struct Wake(Arc<SharedCell<cgroup::Cgroups>>);
+    struct Wake(Arc<cgroup::Membership>);
     impl trames_shared::IoWake for Wake {
         fn wake_io(&self, _: &Arc<IoSignal>) {
             // Configuration and controller-retirement callbacks must not hold

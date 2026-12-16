@@ -4,6 +4,7 @@
 from pathlib import Path
 import argparse
 import itertools
+import os
 import struct
 import subprocess
 import sys
@@ -18,6 +19,8 @@ LOW, GAP = 3 << 30, 1 << 30
 AMD64_DIRECT = 0xffff800000000000
 BLOCK = 2 << 20
 BOARD = 0x54524d534d454d32
+MULTI = 0x54524d534d454d33
+STRIDE = BLOCK + 4 * 4096
 ARM_BASE = 0xffff000000000000
 AMD64_BASE = 0xffffffff80000000
 PAGE = 4096
@@ -108,8 +111,12 @@ def pack(kernel, user, memory=None):
         segments.append((start, off, size, mem, flags, low))
         end = max(end, align(start + mem))
 
+    boot, = [off for _, off, _, _, _, low in segments if low]
+    cpus, = struct.unpack_from('<Q', data, boot + PAGE - 8)
+    if cpus < 1 or (x86 and cpus != 1):
+        raise ValueError('unsupported CPU topology')
     top = end + PAGE + BLOCK
-    image = top + PAGE
+    image = top + PAGE if cpus == 1 else end + cpus * STRIDE
     payload = user if isinstance(user, bytes) else user.read_bytes()
     prefix = align(image + len(payload))
     if memory is None:
@@ -126,7 +133,7 @@ def pack(kernel, user, memory=None):
     # kernel also need separate paths (at most three tables each).
     scratch = [i for i in range(0x3000, 0x100000, PAGE) if i != entry]
     directories = sum((memory + (1 << shift) - 1) >> shift for shift in (30, 39))
-    intervals = len(segments) + 3  # kernel segments, stack, image, free RAM
+    intervals = len(segments) + 3 * cpus + 4  # stacks, entropy, reports, GIC and data
     extra = max(0, directories + 2 * intervals + 3 * 3 - len(scratch))
     heap = prefix + extra * PAGE
     if heap + 2 * PAGE > memory:
@@ -169,43 +176,59 @@ def pack(kernel, user, memory=None):
             interval(start, start + mem, {4: ro, 5: rx, 6: rw}[flags], base)
         ram[start:start + size] = data[off:off + size]
     mapping(direct + 0x100000, 0x100000, rw)
-    mapping(direct + 0x101000, 0x101000, ro)
+    if cpus == 1:
+        mapping(direct + 0x101000, 0x101000, ro)
     if x86:
         mapping(direct + 0x1000, 0x1000, rw)
         mapping(direct + 0x110000, 0xfee00000, rw | 0x18)
     else:
-        for offset, ipa in [(0x110000, 0xc8000000), (0x120000, 0xca000000),
-                            (0x130000, 0xca010000), (0x140000, 0xd0000000)]:
+        redist = 0x120000 if cpus == 1 else 1 << 46
+        for offset, ipa in [(0x110000, 0xc8000000), (0x140000, 0xd0000000)]:
             mapping(direct + offset, ipa, PXN | UXN | 0x407)
-    # Both guard pages stay unmapped. Page-table storage has no user alias.
-    interval(end + PAGE, top, rw)
+        for i in range(2 * cpus):
+            mapping(direct + redist + i * 0x10000, 0xca000000 + i * 0x10000, PXN | UXN | 0x407)
+    for cpu in range(cpus):
+        sp = top + cpu * STRIDE
+        interval(sp - BLOCK, sp, rw)
+        if cpus > 1:
+            interval(sp + PAGE, sp + 2 * PAGE, ro)
+            interval(sp + 2 * PAGE, sp + 3 * PAGE, rw)
     interval(image, prefix, ro)
     interval(heap, memory, rw)
     ram[image:image + len(payload)] = payload
-    struct.pack_into('<7Q', ram, 0x100000, direct + top, 0, memory, image, len(payload), heap, BOARD)
+    struct.pack_into('<7Q', ram, 0x100000, direct + top, 0, memory, image, len(payload), heap,
+                     BOARD if cpus == 1 else MULTI)
+    struct.pack_into('<2Q', ram, 0x100000 + 16 * 8, cpus, STRIDE)
     return memoryview(ram)
 
 
-def build(directory, amd64=False):
+def build(directory, amd64=False, cpus=1):
+    if cpus < 1 or (amd64 and cpus != 1):
+        raise ValueError("unsupported CPU topology")
+    # The original Session affinity and CPU-time arrays still support 32.
+    # Never silently truncate the requested topology.
+    if cpus > 32:
+        raise ValueError("original Session still has a 32 CPU affinity limit")
     arch = "amd64" if amd64 else "aarch64"
     isa = "x86_64" if amd64 else "aarch64"
     args, _ = kernel_inputs('x86_64-unknown-none' if amd64 else 'aarch64-unknown-none-softfloat',
                             ['--features', 'guest-amd64,guest-entropy' if amd64 else 'guest-entropy'], full=True)
     kernel = directory / 'kernel'
     base = AMD64_BASE if amd64 else ARM_BASE
-    subprocess.run([*args, '-Cno-redzone=yes', '-Clink-arg=--defsym=trames_boot_cpus=1',
+    subprocess.run([*args, '-Cno-redzone=yes', '--cfg', 'session_boot', f'-Clink-arg=--defsym=trames_boot_cpus={cpus}',
                     f'-Clink-arg=--defsym=trames_text={base + 0x200000:#x}',
                     '-Clink-arg=-Tguest/common/session.ld',
-                    f'guest/{arch}/session/main.rs', '-o', kernel], check=True)
+                    f'guest/{arch}/session/main.rs', '-o', kernel], check=True,
+                   env=dict(os.environ, TRAMES_BOOT_CPUS=str(cpus)))
     inspect_elf(kernel, isa)
-    inspect_code(kernel, isa, guest=True, cpus=1)
+    inspect_code(kernel, isa, guest=True, cpus=cpus)
     return kernel
 
 
-def payload(directory, amd64=False, *, probe=False):
+def payload(directory, amd64=False, *, probe=False, threads=False):
     tools = Path(subprocess.check_output(['rustc', '--print', 'target-libdir'],
                                          text=True).strip()).parent / 'bin'
-    name = ('amd64_session' if probe else 'init') if amd64 else 'arm'
+    name = ('amd64_session' if probe else 'init') if amd64 else ('arm_threads' if threads else 'arm')
     isa = 'x86_64' if amd64 else 'aarch64'
     obj = directory / (name + '.o')
     user = directory / name
@@ -220,6 +243,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
     parser.add_argument('--amd64', action='store_true')
+    parser.add_argument('--cpus', type=int, default=1)
     parser.add_argument('--memory-mib', type=int, help='RAM grant, defaults to fit the launch image')
     parser.add_argument('--rootfs', type=Path)
     parser.add_argument('--env', action='append', default=[])
@@ -234,4 +258,4 @@ if __name__ == '__main__':
     user = (launch(filesystem(args.rootfs, memory), args.argv, args.env,
                    args.stdin.read_bytes() if args.stdin else b'')
             if args.rootfs else payload(out, args.amd64))
-    (out / 'session.ram').write_bytes(pack(build(out, args.amd64), user, memory))
+    (out / 'session.ram').write_bytes(pack(build(out, args.amd64, args.cpus), user, memory))

@@ -76,7 +76,7 @@ pub use open_handle::OfdIdentity;
 use open_handle::{OpenHandle, OpenMount, OpenWeak};
 mod shared_cell;
 mod simple_device;
-use shared_cell::SharedCell;
+use shared_cell::{MetadataCell, SharedCell};
 mod flock;
 pub mod fuse;
 use fd_table::{Descriptor, DescriptorTable};
@@ -487,7 +487,7 @@ struct Inode {
     #[cfg(all(feature = "hostfs", unix))]
     host: trames_shared::Published<Arc<hostfs::HostFile>>,
     identity: u64,
-    state: SharedCell<Node>,
+    state: MetadataCell<Node>,
     length: trames_shared::Published<trames_shared::LogicalSize>,
     quota: trames_shared::Published<Arc<file_accounting::FileQuota>>,
     symlink_page: trames_shared::Published<Arc<file_accounting::FileCharge>>,
@@ -522,7 +522,7 @@ impl Inode {
             #[cfg(all(feature = "hostfs", unix))]
             host: trames_shared::Published::new(),
             identity: node.identity,
-            state: SharedCell::new(node),
+            state: MetadataCell::new(node),
             length: trames_shared::Published::new(),
             quota: trames_shared::Published::new(),
             symlink_page: Default::default(),
@@ -1024,7 +1024,7 @@ pub struct Vfs {
     pseudo: Arc<SharedCell<pseudo::PseudoFs>>,
     kernel_log: Arc<kernel_log::KernelLog>,
     binder: Arc<binder::Contexts>,
-    cgroups: Arc<SharedCell<cgroup::Cgroups>>,
+    cgroups: Arc<cgroup::Membership>,
     dumpable: Dumpable,
     pid: u32,
     lock_owner: u32,

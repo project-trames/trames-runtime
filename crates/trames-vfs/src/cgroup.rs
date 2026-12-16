@@ -21,6 +21,8 @@ pub(crate) use io::{
     Permit as IoPermit, Scope as IoScope,
 };
 
+pub(super) type Membership = MetadataCell<Cgroups>;
+
 const ROOT: u64 = 5 << 32;
 const UNLIMITED: u32 = i32::MAX as u32;
 use trames_kernel_files::cgroup::{pids_limit, PIDS_FILES};
@@ -240,7 +242,7 @@ impl CgroupBirth {
 /// allows a late exit to remove a replacement that reused the numeric TID.
 #[derive(Clone)]
 pub struct CgroupTask {
-    groups: Arc<SharedCell<Cgroups>>,
+    groups: Arc<Membership>,
     member: Arc<Member>,
 }
 /// Existing execution slots bind both resources of this actual task. Captured
@@ -278,10 +280,7 @@ impl CgroupTask {
     pub fn bind_oom(&self, oom: &Arc<OomTask>) {
         let _ = self.member.oom.set(Arc::downgrade(oom));
     }
-    pub(super) fn context_for(
-        groups: &Arc<SharedCell<Cgroups>>,
-        tid: u32,
-    ) -> Option<CgroupResourceContext> {
+    pub(super) fn context_for(groups: &Arc<Membership>, tid: u32) -> Option<CgroupResourceContext> {
         let groups = groups.borrow();
         let member = groups.tasks.get(&tid)?;
         let _memory = member.memory.scope();
@@ -569,7 +568,7 @@ pub(super) struct CgroupFile {
     namespace: Arc<linux_namespace::CgroupNamespace>,
     migration_credentials: Option<Credentials>,
     task_source: Option<Weak<dyn ProcSource>>,
-    groups: Arc<SharedCell<Cgroups>>,
+    groups: Arc<Membership>,
     node: NodeRef,
     id: u64,
     name: Vec<u8>,
@@ -2100,7 +2099,7 @@ impl CgroupFile {
 // Original directory identity and ancestry are independent of pathname and PID reuse.
 #[derive(Clone)]
 pub(crate) struct PerfGroup {
-    groups: Arc<SharedCell<Cgroups>>,
+    groups: Arc<Membership>,
     id: u64,
     _node: NodeRef,
 }
@@ -2122,10 +2121,7 @@ impl PerfGroup {
     }
 }
 impl DescriptorControl {
-    pub(crate) fn perf_cgroup(
-        &self,
-        groups: &Arc<SharedCell<Cgroups>>,
-    ) -> Result<crate::perf::Scope> {
+    pub(crate) fn perf_cgroup(&self, groups: &Arc<Membership>) -> Result<crate::perf::Scope> {
         let open = self.0.open.borrow();
         if !open
             .mount

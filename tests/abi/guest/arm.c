@@ -217,6 +217,7 @@ static bool recall, recall_idle, retain, delay_return;
 static const char *save_path;
 static bool restoring, damage;
 #ifdef SESSION_BOOT
+#define ARM_RESIDENT
 #include "session_memory.h"
 enum { DIST = 0xc8000000u, REDIST = 0xca000000u };
 #else
@@ -249,11 +250,17 @@ static void *interrupt(void *unused) {
 #include "arm_tty.h"
 #include "arm_forward.h"
 
-// One read-only supervisor page per single-vCPU dynamic launch.
+#ifdef SESSION_BOOT
+static unsigned count = 1;
+static size_t stack_base, stack_stride;
+static size_t cpu_top(unsigned cpu) { return stack_base + cpu * stack_stride; }
+static size_t entropy_page(unsigned cpu) { return count == 1 ? 0x101000 : cpu_top(cpu) + 4096; }
+#endif
+// Each CPU can refill its own page independently.
 // The provider only replaces it while that vCPU is stopped.
 static bool launch_device(unsigned char *ram, uint64_t address) {
 #ifdef SESSION_BOOT
-    const size_t entropy = 0x101000;
+    const size_t entropy = entropy_page(0);
 #else
     const size_t entropy = 0x132000;
 #endif
@@ -356,9 +363,15 @@ static void create_gic(void) {
 }
 
 static void affinity(hv_vcpu_t cpu, unsigned index) {
+#ifdef SESSION_BOOT
+    index = (index / 16) * 256 + index % 16;
+#endif
     if (gic) CHECK(hv_vcpu_set_sys_reg(cpu, HV_SYS_REG_MPIDR_EL1, 0x80000000u | index));
 }
 
+#ifdef SESSION_BOOT
+#include "arm_session_smp.h"
+#endif
 static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
 #ifdef SESSION_BOOT
     sys_icache_invalidate(ram, ((uint64_t *)(ram + 0x100000))[3]);
@@ -398,6 +411,9 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     CHECK(hv_vcpu_set_reg(cpu, HV_REG_PC, 0x10000));
     CHECK(hv_vcpu_set_reg(cpu, HV_REG_CPSR, 0x3c5));
     CHECK(hv_vcpu_set_reg(cpu, HV_REG_X0, 0));
+#ifdef SESSION_BOOT
+    start_peers(ram, 0, 0);
+#endif
     target = cpu;
     begin_interrupts(ram);
     uint64_t begin = now();
@@ -446,6 +462,9 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
         stop->exception.physical_address != ENDPOINT) exit(2);
 #ifdef GUEST_STORE
     drain();
+#endif
+#ifdef SESSION_BOOT
+    join_peers(ram, (uint32_t)value);
 #endif
     CHECK(hv_vcpu_destroy(cpu));
     CHECK(hv_vm_destroy());
@@ -502,6 +521,9 @@ static uint64_t read_core(int cpu, uint64_t offset) {
     return value;
 }
 
+#ifdef SESSION_BOOT
+#include "arm_session_smp.h"
+#endif
 static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
 #ifdef SESSION_BOOT
     __builtin___clear_cache((char *)ram, (char *)ram + ((uint64_t *)(ram + 0x100000))[3]);
@@ -568,8 +590,14 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     struct kvm_vcpu_init init = {0};
     CALL(vm, KVM_ARM_PREFERRED_TARGET, &init);
     CALL(cpu, KVM_ARM_VCPU_INIT, &init);
+#ifdef SESSION_BOOT
+    start_peers(ram, vm, CALL(kvm, KVM_GET_VCPU_MMAP_SIZE, 0));
+#endif
     create_gic(vm);
     provider = vm;
+#ifdef SESSION_BOOT
+    release_peers();
+#endif
     reg(cpu, KVM_REG_ARM_CORE_REG(regs.pc), 0x10000);
     reg(cpu, KVM_REG_ARM_CORE_REG(regs.pstate), 0x3c5);
     reg(cpu, KVM_REG_ARM_CORE_REG(regs.regs[0]), 0);
@@ -607,6 +635,9 @@ static uint32_t run(unsigned char *ram, uint64_t *elapsed) {
     memcpy(&value, stop->mmio.data, sizeof(value));
 #ifdef GUEST_STORE
     drain();
+#endif
+#ifdef SESSION_BOOT
+    join_peers(ram, value);
 #endif
     munmap(stop, size);
     close(cpu);
@@ -649,7 +680,7 @@ static bool snapshot(int fd, unsigned char *ram, off_t start, off_t end) {
 }
 
 #ifdef SESSION_BOOT
-// Single-CPU HVF/KVM monitor. Linux syscalls stay inside Session.
+// HVF/KVM monitor. Linux syscalls stay inside Session.
 // The private entropy device also serves page refills after boot.
 static int session_boot(const char *path, unsigned scenario, bool capture) {
     gic = true;
@@ -660,6 +691,20 @@ static int session_boot(const char *path, unsigned scenario, bool capture) {
     if (memory == MAP_FAILED || !read_session(memory, image, ram_size)) return 2;
     fclose(image);
     uint64_t *header = (uint64_t *)(memory + 0x100000);
+    uint64_t linked;
+    memcpy(&linked, memory + 0x10ff8, sizeof linked);
+    if (header[6] == BOARD_LAYOUT) {
+        // Original single-CPU images left both count fields zero.
+        if (linked > 1 || header[16] != linked) return 2;
+    } else {
+        stack_base = header[0] - UINT64_C(0xffff000000000000);
+        stack_stride = header[17];
+        if (header[16] < 2 || header[16] != linked || header[16] > UINT32_MAX ||
+            stack_stride != (2u << 20) + 4 * 4096 || stack_base < (4u << 20) ||
+            stack_base > header[3] || (stack_base & 4095) ||
+            header[3] - stack_base != (header[16] - 1) * stack_stride + 3 * 4096) return 2;
+        count = header[16];
+    }
     struct timespec t;
     if (clock_gettime(CLOCK_REALTIME, &t)) return 2;
     if (scenario) {
