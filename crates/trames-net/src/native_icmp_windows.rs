@@ -2,10 +2,10 @@
 //! External Echo gateway over the native Windows ICMP API. Guest ICMP sockets
 //! retain the existing Linux packet stack, identifiers, options and checksums.
 use super::icmp_common::checksum;
-pub(super) use super::icmp_common::Echo;
 use super::*;
 use alloc::collections::VecDeque;
 use core::{sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed};
+use std::sync::Mutex;
 use trames_platform::{
     icmp::{Icmp, Options},
     NotifyReceiver, NotifySender,

@@ -43,7 +43,7 @@ impl Cursor {
                 return Ok(0);
             }
             let at_mark = endpoint.host_at_mark()?;
-            let n = direct::host_read(socket, dst, flags)?;
+            let n = host_io::host_read(socket, dst, flags)?;
             if at_mark && n != 0 {
                 self.byte = Some(dst[0]);
                 self.consumed = !peek;
@@ -64,7 +64,7 @@ impl Cursor {
                 }
             }
         }
-        direct::host_read(socket, dst, flags)
+        host_io::host_read(socket, dst, flags)
     }
 }
 impl Endpoint {

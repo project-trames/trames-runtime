@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Bounded native sockets. All host operations are nonblocking; guest ABI
-//! addresses, flags and errno numbers are translated explicitly.
+//! Native network policy, lifecycle, DNS and accounting over nonblocking endpoints.
 use crate::direct_dns;
 use crate::shared_state::{Cell, State as SharedState};
 #[cfg(unix)]
@@ -10,6 +9,7 @@ use trames_shared::prelude::*;
 mod host_windows;
 #[cfg(windows)]
 use host_windows::{libc, poll, HostErrno, PollFd, PollFlags, PollTimeout};
+#[cfg(not(target_os = "none"))]
 use trames_platform::fd::{AsFd, BorrowedFd};
 mod control;
 mod direct;
@@ -22,15 +22,24 @@ pub(crate) use host_wait::wait_with_fds;
 mod urgent;
 pub use control::DirectControl;
 pub(crate) use control::SavedOptions;
+#[cfg(not(target_os = "none"))]
 mod endpoint;
+#[cfg(not(target_os = "none"))]
+mod host_io;
+#[cfg(not(target_os = "none"))]
+mod host_options;
 use crate::socket_quota::{Quota, Reservation};
 use alloc::sync::Arc;
 pub use direct::{DirectTcp, TcpPoll};
-use endpoint::Endpoint;
-pub use endpoint::TcpLease;
-use std::sync::Mutex;
+#[cfg(not(target_os = "none"))]
+use endpoint::{configure, Endpoint, NativeSocket};
+#[cfg(not(target_os = "none"))]
+pub(crate) use host_io::ready_many;
+#[cfg(not(target_os = "none"))]
+use host_io::{from_errno, from_io};
 pub use trames_kernel_net::transport::NetworkMode;
 use trames_kernel_net::transport::{native_ingress, unmapped, Connection, Links};
+use trames_shared::state::Slot;
 #[cfg(unix)]
 #[path = "native_events.rs"]
 mod edge;
@@ -46,6 +55,7 @@ mod pktinfo;
 #[cfg(target_os = "linux")]
 #[path = "native_udp_errors.rs"]
 mod udp_errors;
+#[cfg(not(target_os = "none"))]
 use trames_platform::fd::AsRawFd;
 #[cfg(unix)]
 #[path = "native_icmp.rs"]
@@ -61,53 +71,17 @@ use nix::{
     errno::Errno as HostErrno,
     poll::{poll, PollFd, PollFlags, PollTimeout},
 };
-use socket2::{Domain, Protocol, SockAddr, SockRef, Socket as RawNativeSocket, TcpKeepalive, Type};
+#[cfg(not(target_os = "none"))]
+use socket2::{Domain, Protocol, SockRef, Socket as RawNativeSocket, TcpKeepalive, Type};
+#[cfg(not(target_os = "none"))]
 use std::{net::Shutdown, net::TcpStream, net::UdpSocket};
+#[cfg(not(target_os = "none"))]
 use trames_shared::io;
 use trames_shared::time::Instant;
 
 pub use trames_kernel_net::{
     MAX_BUFFER, MAX_TRANSFER, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_OOB, MSG_PEEK, MSG_TRUNC,
 };
-
-/// One level sample per fabric transaction, rather than one poll/recv per idle
-/// gateway flow per packet round. Scheduler sleep/wakeup remains in HostEvents.
-pub(crate) fn ready_many(sockets: &[(&Arc<Socket>, u16)]) -> Vec<u16> {
-    if sockets.is_empty() {
-        return Vec::new();
-    }
-    let mut fds: Vec<_> = sockets
-        .iter()
-        .map(|(s, wanted)| {
-            let mut flags = PollFlags::empty();
-            if wanted & 1 != 0 {
-                flags |= PollFlags::POLLIN;
-            }
-            if wanted & 4 != 0 {
-                flags |= PollFlags::POLLOUT;
-            }
-            PollFd::new(s.native.as_fd(), flags)
-        })
-        .collect();
-    if poll(&mut fds, PollTimeout::ZERO).is_err() {
-        return vec![8; sockets.len()];
-    }
-    fds.iter()
-        .map(|fd| {
-            let flags = fd.revents().unwrap_or(PollFlags::empty());
-            [
-                (PollFlags::POLLIN, 1),
-                (PollFlags::POLLOUT, 4),
-                (PollFlags::POLLERR, 8),
-                (PollFlags::POLLHUP, 16),
-                (PollFlags::POLLNVAL, 32),
-            ]
-            .into_iter()
-            .filter(|(flag, _)| flags.contains(*flag))
-            .fold(0, |out, (_, bit)| out | bit)
-        })
-        .collect()
-}
 
 pub use trames_kernel_net::{decode_address, encode_address, NetError};
 type Result<T> = core::result::Result<T, NetError>;
@@ -116,7 +90,7 @@ struct Namespace {
     mode: NetworkMode,
     sockets: Arc<Quota>,
     dns: Arc<direct_dns::Service>,
-    interfaces: Mutex<Option<(Instant, Option<crate::NetworkInfo>)>>,
+    interfaces: Slot<Option<(Instant, Option<crate::NetworkInfo>)>>,
     links: Arc<Links>,
 }
 #[derive(Clone)]
@@ -146,7 +120,7 @@ impl PreparedSocket {
             policy: None,
             mark: Cell::new(0),
             receive_controls: Cell::new(0),
-            receive_control_update: Mutex::new(()),
+
             policy_forward: SharedState::default(),
         })
     }
@@ -168,7 +142,7 @@ impl Network {
             mode,
             sockets: Arc::new(Quota::with_limit(limit)),
             dns: direct_dns::Service::new(mode),
-            interfaces: Mutex::new(None),
+            interfaces: Slot::default(),
             links: Arc::default(),
         }))
     }
@@ -176,14 +150,30 @@ impl Network {
         if matches!(self.0.mode, NetworkMode::Off | NetworkMode::Loopback) {
             return None;
         }
-        let mut cached = self.0.interfaces.lock().unwrap();
-        if cached
-            .as_ref()
-            .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1))
-        {
-            *cached = Some((Instant::now(), crate::interfaces::primary()));
+        self.interface_snapshot(crate::interfaces::primary)
+    }
+    fn interface_snapshot(
+        &self,
+        sample: impl FnOnce() -> Option<crate::NetworkInfo>,
+    ) -> Option<crate::NetworkInfo> {
+        let now = Instant::now();
+        if let Some((at, info)) = self.0.interfaces.get() {
+            if now.saturating_duration_since(at) < Duration::from_secs(1) {
+                return info;
+            }
         }
-        cached.as_ref().and_then(|(_, info)| *info)
+        // Never enumerate interfaces under the cache gate. A slower refresh
+        // cannot overwrite a sample that started later, including a cached miss.
+        let info = sample();
+        self.0.interfaces.with(|slot| {
+            if let Some((at, current)) = *slot {
+                if at >= now {
+                    return current;
+                }
+            }
+            *slot = Some((now, info));
+            info
+        })
     }
     pub fn links(&self) -> [crate::LinkStats; 2] {
         self.0.links.snapshot()
@@ -216,23 +206,6 @@ impl Network {
             self.0.sockets.reserve()
         }
     }
-    fn wrap(
-        &self,
-        native: RawNativeSocket,
-        reservation: Reservation,
-        family: u32,
-        kind: u32,
-        connection: Connection,
-    ) -> Arc<Socket> {
-        PreparedSocket {
-            native: Endpoint::new(native, kind, reservation, connection),
-            network: self.clone(),
-            family,
-            kind,
-        }
-        .finish()
-    }
-
     fn destination(&self, address: SocketAddr) -> Result<()> {
         self.0.mode.destination(address)
     }
@@ -240,66 +213,24 @@ impl Network {
         self.0.mode.binding(address, kind)
     }
 }
-fn configure(socket: &RawNativeSocket) -> Result<()> {
-    socket.set_nonblocking(true).map_err(from_io)?;
-    socket.set_recv_buffer_size(64 * 1024).map_err(from_io)?;
-    socket.set_send_buffer_size(64 * 1024).map_err(from_io)?;
-    // Never let a guest socket deliver SIGPIPE to the host application.
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos"
-    ))]
-    socket.set_nosigpipe(true).map_err(from_io)?;
-    Ok(())
+
+/// An accepted connected-TCP operation retains its original shared socket,
+/// including live namespace policy, across close/reuse and parked retries.
+/// Capability/poll snapshots stay weak; no owner-only projection is retained.
+#[derive(Clone)]
+pub struct TcpLease(pub(super) Arc<Socket>);
+impl TcpLease {
+    /// Transfer the existing Arc to a host wait registry without allocating a
+    /// wrapper or granting the registry socket/namespace control.
+    pub fn into_keepalive(self) -> Arc<dyn Send + Sync> {
+        self.0
+    }
+    /// Compare actual transport lifetime, independently of numeric guest FDs.
+    pub fn shares_socket(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0.native, &other.0.native)
+    }
 }
 
-#[cfg(unix)]
-type HostUdp = UdpSocket;
-#[cfg(windows)]
-type HostUdp = Arc<UdpSocket>;
-enum NativeSocket {
-    Tcp(TcpStream),
-    Udp(HostUdp),
-    #[cfg(windows)]
-    Echo(icmp::Transport),
-}
-impl NativeSocket {
-    fn udp(native: RawNativeSocket) -> Self {
-        let socket: UdpSocket = native.into();
-        #[cfg(unix)]
-        {
-            Self::Udp(socket)
-        }
-        #[cfg(windows)]
-        {
-            Self::Udp(Arc::new(socket))
-        }
-    }
-    fn control(&self) -> Result<SockRef<'_>> {
-        Ok(match self {
-            Self::Tcp(socket) => SockRef::from(socket),
-            #[cfg(unix)]
-            Self::Udp(socket) => SockRef::from(socket),
-            #[cfg(windows)]
-            Self::Udp(socket) => SockRef::from(socket.as_ref()),
-            #[cfg(windows)]
-            Self::Echo(_) => return Err(NetError(95)),
-        })
-    }
-}
-impl AsFd for NativeSocket {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        match self {
-            Self::Tcp(socket) => socket.as_fd(),
-            Self::Udp(socket) => socket.as_fd(),
-            #[cfg(windows)]
-            Self::Echo(socket) => socket.as_fd(),
-        }
-    }
-}
 struct Policy {
     namespace: Arc<crate::netlink::Namespace>,
     firewall: Arc<crate::nftables::Firewall>,
@@ -314,9 +245,9 @@ pub struct Socket {
     dns_target: Cell<SocketAddr>,
     dns_peer: Cell<bool>,
     dns_receive_errors: Cell<bool>,
-    echo: SharedState<icmp::Echo>,
+    echo: SharedState<icmp_common::Echo>,
     receive_controls: Cell<u32>,
-    receive_control_update: Mutex<()>,
+
     // Attached while this socket is unique, before any capability/publication.
     policy: Option<Policy>,
     pub(super) mark: Cell<u32>,
@@ -391,20 +322,14 @@ impl Socket {
         let mut local = self.local_addr()?;
         let peer = unmapped(peer);
         if local.port() == 0 && matches!(self.kind, 1 | 2) {
-            self.native
-                .control()?
-                .bind(
-                    &SocketAddr::new(
-                        if self.family == 2 {
-                            Ipv4Addr::UNSPECIFIED.into()
-                        } else {
-                            Ipv6Addr::UNSPECIFIED.into()
-                        },
-                        0,
-                    )
-                    .into(),
-                )
-                .map_err(from_io)?;
+            self.native.bind(SocketAddr::new(
+                if self.family == 2 {
+                    Ipv4Addr::UNSPECIFIED.into()
+                } else {
+                    Ipv6Addr::UNSPECIFIED.into()
+                },
+                0,
+            ))?;
             local = self.local_addr()?;
         }
         local = unmapped(local);
@@ -489,25 +414,19 @@ impl Socket {
         let mut endpoints = self.dns.borrow_mut();
         if let alloc::collections::btree_map::Entry::Vacant(entry) = endpoints.entry(address) {
             if self.local_addr()?.port() == 0 {
-                self.native
-                    .control()?
-                    .bind(
-                        &SocketAddr::from((
-                            if self.kind == 1 {
-                                [127, 0, 0, 1]
-                            } else {
-                                [0; 4]
-                            },
-                            0,
-                        ))
-                        .into(),
-                    )
-                    .map_err(from_io)?;
+                self.native.bind(SocketAddr::from((
+                    if self.kind == 1 {
+                        [127, 0, 0, 1]
+                    } else {
+                        [0; 4]
+                    },
+                    0,
+                )))?;
             }
             entry.insert(direct_dns::Endpoint::with_capacity(
                 self.network.0.dns.clone(),
                 self.kind == 1,
-                self.native.control()?.recv_buffer_size().map_err(from_io)?,
+                self.native.recv_buffer_size()?,
             ));
             self.dns_revision.set(self.dns_revision.get() + 1);
         }
@@ -531,71 +450,16 @@ impl Socket {
         if self.dns_peer.get() {
             return Ok(0);
         }
-        #[cfg(windows)]
-        {
-            // Winsock FIONREAD returns the total record queue. Query one whole
-            // original datagram without consuming it, including an empty one.
-            let NativeSocket::Udp(socket) = &self.native.socket else {
-                return Err(NetError(25));
-            };
-            let mut bytes = vec![0; 65536];
-            match socket.peek_from(&mut bytes) {
-                Ok((length, _)) => Ok(length),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(0),
-                Err(error) => Err(from_io(error)),
-            }
-        }
-        #[cfg(unix)]
-        {
-            let fd = self.native.as_fd().as_raw_fd();
-            let mut bytes: libc::c_int = 0;
-            // Darwin FIONREAD includes the entire record queue and its overhead.
-            // SO_NREAD returns the first datagram length. Linux FIONREAD does too.
-            #[cfg(target_vendor = "apple")]
-            let result = {
-                let mut len = core::mem::size_of_val(&bytes) as libc::socklen_t;
-                unsafe {
-                    libc::getsockopt(
-                        fd,
-                        libc::SOL_SOCKET,
-                        libc::SO_NREAD,
-                        (&mut bytes as *mut libc::c_int).cast(),
-                        &mut len,
-                    )
-                }
-            };
-            #[cfg(not(target_vendor = "apple"))]
-            let result = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut bytes) };
-            if result == -1 {
-                return Err(from_io(trames_shared::io::Error::last_os_error()));
-            }
-            Ok(bytes.max(0) as usize)
-        }
+        self.native.datagram_readable_bytes()
     }
     pub fn at_mark(&self) -> Result<bool> {
-        #[cfg(target_vendor = "apple")]
-        if let Some(cursor) = self.native.urgent_cursor.get() {
-            if cursor.lock().unwrap().marked() && !self.native.native_urgent_pending()? {
-                return Ok(true);
-            }
-        }
-        self.native.host_at_mark()
+        self.native.at_mark()
     }
     pub fn tcp_readable_bytes(&self) -> Result<usize> {
-        #[cfg(windows)]
-        if let NativeSocket::Echo(echo) = &self.native.socket {
-            return Ok(echo.next_len());
-        }
         if self.native.state.connection() == Connection::Listening {
             return Err(NetError(22));
         }
-        let mut bytes: libc::c_int = 0;
-        // The kernel writes one integer while this endpoint owns the host FD.
-        if unsafe { libc::ioctl(self.native.as_fd().as_raw_fd(), libc::FIONREAD, &mut bytes) } == -1
-        {
-            return Err(from_io(trames_shared::io::Error::last_os_error()));
-        }
-        Ok(bytes.max(0) as usize)
+        self.native.tcp_readable_bytes()
     }
     pub fn info(&self) -> super::SocketInfo {
         super::SocketInfo {
@@ -644,7 +508,7 @@ impl Socket {
             28
         }
     }
-    fn address(&self, address: SocketAddr) -> Result<SockAddr> {
+    fn check_address(&self, address: SocketAddr) -> Result<()> {
         if address.is_ipv4() != (self.family == 2) {
             return Err(NetError(97));
         }
@@ -652,19 +516,15 @@ impl Socket {
         if matches!(address, SocketAddr::V6(v) if v.scope_id() != 0) {
             return Err(NetError(95));
         }
-        Ok(address.into())
+        Ok(())
     }
     pub fn bind(&self, address: SocketAddr) -> Result<()> {
         if direct_dns::system_address(address) {
             return Err(NetError(98));
         }
-        let native = self.address(address)?;
+        self.check_address(address)?;
         self.network.binding(address, self.kind)?;
-        #[cfg(windows)]
-        if let NativeSocket::Echo(echo) = &self.native.socket {
-            return echo.bind(address);
-        }
-        self.native.control()?.bind(&native).map_err(from_io)
+        self.native.bind(address)
     }
     pub fn listen(&self, backlog: u32) -> Result<()> {
         if self.kind != 1 {
@@ -679,10 +539,7 @@ impl Socket {
             return Err(NetError(22));
         }
         self.network.binding(local, self.kind)?;
-        self.native
-            .control()?
-            .listen(backlog.min(i32::MAX as u32) as i32)
-            .map_err(from_io)?;
+        self.native.listen(backlog.min(i32::MAX as u32) as i32)?;
         self.native.state.set_connection(Connection::Listening);
         Ok(())
     }
@@ -691,12 +548,14 @@ impl Socket {
             return Err(NetError(22));
         }
         let reservation = self.network.reserve()?;
-        let (native, peer) = self.native.control()?.accept().map_err(from_io)?;
-        configure(&native)?;
-        let peer = peer.as_socket().ok_or(NetError(5))?;
-        let mut accepted =
-            self.network
-                .wrap(native, reservation, self.family, 1, Connection::Connected);
+        let (native, peer) = self.native.accept(reservation)?;
+        let mut accepted = PreparedSocket {
+            native,
+            network: self.network.clone(),
+            family: self.family,
+            kind: 1,
+        }
+        .finish();
         accepted.mark.set(self.mark.get());
         if let Some(policy) = &self.policy {
             accepted.attach_policy(policy.namespace.clone());
@@ -710,14 +569,8 @@ impl Socket {
         Ok((accepted, peer))
     }
     pub fn connect(&self, address: SocketAddr) -> Result<()> {
-        let native = self.address(address)?;
+        self.check_address(address)?;
         self.network.destination(address)?;
-        #[cfg(windows)]
-        if let NativeSocket::Echo(echo) = &self.native.socket {
-            echo.connect(address);
-            self.native.state.set_connection(Connection::Connected);
-            return Ok(());
-        }
         if self.kind == 1 {
             match self.native.state.connection() {
                 Connection::Connecting => return Err(NetError(114)),
@@ -730,7 +583,7 @@ impl Socket {
         if matches!(self.kind, 1 | 2) {
             self.policy_check(false, address, &[], 2)?;
         }
-        if direct_dns::system_address(address) {
+        if direct_dns::system_address(address) && !self.native.dedicated_echo() {
             self.dns_endpoint(address)?;
             self.dns_target.set(address);
             self.dns_peer.set(true);
@@ -738,15 +591,10 @@ impl Socket {
             return Ok(());
         }
         self.dns_peer.set(false);
-        match self.native.control()?.connect(&native).map_err(from_io) {
+        match self.native.connect(address) {
             Ok(()) => {
                 self.native.state.set_connection(Connection::Connected);
                 Ok(())
-            }
-            #[cfg(windows)]
-            Err(NetError(11)) if self.kind == 1 => {
-                self.native.state.set_connection(Connection::Connecting);
-                Err(NetError(115))
             }
             Err(NetError(115 | 114)) if self.kind == 1 => {
                 self.native.state.set_connection(Connection::Connecting);
@@ -797,57 +645,22 @@ impl Socket {
             && self.dns.borrow().is_empty()
     }
     pub fn local_addr(&self) -> Result<SocketAddr> {
-        #[cfg(windows)]
-        if let NativeSocket::Echo(echo) = &self.native.socket {
-            return Ok(echo.local_addr());
-        }
-        let address = self.native.control()?.local_addr();
-        #[cfg(windows)]
-        if address.as_ref().is_err_and(|error| {
-            error.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEINVAL)
-        }) && self.native.state.connection() == Connection::Idle
-        {
-            return Ok(SocketAddr::new(
-                if self.family == 2 {
-                    Ipv4Addr::UNSPECIFIED.into()
-                } else {
-                    Ipv6Addr::UNSPECIFIED.into()
-                },
-                0,
-            ));
-        }
-        address.map_err(from_io)?.as_socket().ok_or(NetError(5))
+        self.native.local_addr(self.family)
     }
     pub fn peer_addr(&self) -> Result<SocketAddr> {
-        #[cfg(windows)]
-        if let NativeSocket::Echo(echo) = &self.native.socket {
-            return echo.peer_addr();
-        }
         if self.dns_peer.get() {
             return Ok(self.dns_target.get());
         }
-        self.native
-            .control()?
-            .peer_addr()
-            .map_err(from_io)?
-            .as_socket()
-            .ok_or(NetError(5))
+        self.native.peer_addr()
     }
     pub fn shutdown(&self, how: u32) -> Result<()> {
-        #[cfg(windows)]
-        if let NativeSocket::Echo(echo) = &self.native.socket {
-            return echo.shutdown(how);
-        }
         if self.dns_peer.get() {
             return self.dns_endpoint(self.dns_target.get())?.shutdown(how);
         }
-        let how = match how {
-            0 => Shutdown::Read,
-            1 => Shutdown::Write,
-            2 => Shutdown::Both,
-            _ => return Err(NetError(22)),
-        };
-        self.native.control()?.shutdown(how).map_err(from_io)
+        if how > 2 {
+            return Err(NetError(22));
+        }
+        self.native.shutdown(how)
     }
     pub fn send_datagram(
         &self,
@@ -895,7 +708,7 @@ impl Socket {
         let n = if direct_dns::system_address(peer) {
             self.send_inner(bytes, flags, address)?
         } else {
-            pktinfo::send(&self.native, bytes, peer, info.address)?
+            self.native.send_packet(bytes, peer, info.address)?
         };
         self.network.account(Some(peer.ip()), n, true);
         Ok(n)
@@ -949,57 +762,12 @@ impl Socket {
         } else {
             None
         };
-        #[cfg(windows)]
-        if let NativeSocket::Echo(echo) = &self.native.socket {
-            let peer = address
-                .or_else(|| echo.peer_addr().ok())
-                .ok_or(NetError(89))?;
-            self.address(peer)?;
+        let urgent = flags & MSG_OOB != 0;
+        if let Some(peer) = address.filter(|_| !urgent) {
+            self.check_address(peer)?;
             self.network.destination(peer)?;
-            let sent = echo.send(bytes, peer, self.native.clone())?;
-            if let Some(id) = echo_id {
-                self.echo.borrow_mut().identifier = Some(id);
-            }
-            return Ok(sent);
         }
-        #[cfg(windows)]
-        if self.kind == 2 {
-            let values = self
-                .native
-                .udp_ecn
-                .each_ref()
-                .map(|ecn| ecn.load(core::sync::atomic::Ordering::Relaxed));
-            if values != [0; 2] {
-                let peer = address
-                    .or_else(|| self.peer_addr().ok())
-                    .ok_or(NetError(89))?;
-                self.address(peer)?;
-                self.network.destination(peer)?;
-                let ecn = values[usize::from(unmapped(peer).is_ipv6())];
-                if ecn != 0 {
-                    return self
-                        .native
-                        .packet_io()?
-                        .send_with_options(bytes, peer, None, Some(ecn))
-                        .map_err(from_io);
-                }
-            }
-        }
-        let result = if flags & MSG_OOB != 0 {
-            self.native
-                .control()?
-                .send_with_flags(bytes, libc::MSG_OOB | direct::send_flags())
-                .map_err(from_io)
-        } else if let Some(address) = address {
-            let address_native = self.address(address)?;
-            self.network.destination(address)?;
-            self.native
-                .control()?
-                .send_to_with_flags(bytes, &address_native, direct::send_flags())
-                .map_err(from_io)
-        } else {
-            direct::send_connected(&self.native, bytes)
-        };
+        let result = self.native.send(bytes, urgent, address);
         if result.is_ok() {
             if let Some(id) = echo_id {
                 self.echo.borrow_mut().identifier = Some(id);
@@ -1065,12 +833,9 @@ impl Socket {
             }
             #[cfg(target_os = "linux")]
             if self.family == 2 && self.kind == 2 && !self.dns_peer.get() {
-                return udp_errors::receive(
-                    self.native.as_fd().as_raw_fd(),
-                    count,
-                    flags,
-                    self.receive_controls.get(),
-                );
+                return self
+                    .native
+                    .receive_error(count, flags, self.receive_controls.get());
             }
             if self.kind == 2
                 && (self.dns_peer.get()
@@ -1096,11 +861,7 @@ impl Socket {
         if count > MAX_TRANSFER {
             return Err(NetError(22));
         }
-        if self.kind == 4 {
-            return self.recv_echo(count, flags);
-        }
-        #[cfg(windows)]
-        if self.kind == 3 {
+        if self.kind == 4 || self.native.dedicated_echo() {
             return self.recv_echo(count, flags);
         }
         for (&address, dns) in self.dns.borrow().iter() {
@@ -1168,47 +929,32 @@ impl Socket {
         let mut data = vec![0; if self.kind != 1 { 65536 } else { count }];
         let mut packet_info = None;
         let mut original_destination = None;
-        let (length, address) = match &self.native.socket {
-            #[cfg(windows)]
-            NativeSocket::Echo(_) => return Err(NetError(95)),
-            NativeSocket::Tcp(socket) => {
-                let length = direct::read_tcp(&self.native, socket, &mut data, flags)?;
-                (length, None)
-            }
-            NativeSocket::Udp(socket) => {
-                let controls = self.receive_controls.get();
-                if controls != 0 {
-                    let destination_port = if controls & 2 != 0 {
-                        Some(self.local_addr()?.port())
+        let (length, address) = if self.kind == 1 {
+            (self.native.read_tcp(&mut data, flags)?, None)
+        } else {
+            let controls = self.receive_controls.get();
+            let destination_port = if controls & 2 != 0 {
+                Some(self.local_addr()?.port())
+            } else {
+                None
+            };
+            let (length, peer, dest) =
+                self.native
+                    .receive_datagram(&mut data, flags & MSG_PEEK != 0, controls != 0)?;
+            original_destination = dest
+                .zip(destination_port)
+                .map(|(ip, port)| SocketAddr::new(ip, port));
+            packet_info = dest
+                .filter(|_| controls & 1 != 0)
+                .map(|ip| crate::PacketInfo {
+                    address: ip,
+                    interface: if unmapped(SocketAddr::new(ip, 0)).ip().is_loopback() {
+                        1
                     } else {
-                        None
-                    };
-                    let (length, peer, dest) =
-                        pktinfo::receive(&self.native, &mut data, flags & MSG_PEEK != 0)?;
-                    original_destination = dest
-                        .zip(destination_port)
-                        .map(|(ip, port)| SocketAddr::new(ip, port));
-                    packet_info = dest
-                        .filter(|_| controls & 1 != 0)
-                        .map(|ip| crate::PacketInfo {
-                            address: ip,
-                            interface: if unmapped(SocketAddr::new(ip, 0)).ip().is_loopback() {
-                                1
-                            } else {
-                                2
-                            },
-                        });
-                    (length, Some(peer))
-                } else {
-                    let (length, address) = if flags & MSG_PEEK != 0 {
-                        socket.peek_from(&mut data)
-                    } else {
-                        socket.recv_from(&mut data)
-                    }
-                    .map_err(from_io)?;
-                    (length, Some(address))
-                }
-            }
+                        2
+                    },
+                });
+            (length, Some(peer))
         };
         data.truncate(length.min(count));
         Ok(Received {
@@ -1276,11 +1022,7 @@ impl Socket {
         })
     }
     pub fn linger(&self) -> Result<[u8; 8]> {
-        self.native
-            .control()?
-            .linger()
-            .map(crate::linger_bytes)
-            .map_err(from_io)
+        self.native.linger().map(crate::linger_bytes)
     }
     pub fn icmp6_filter(&self) -> Result<[u8; 32]> {
         if self.kind == 4 && self.family == 2 {
@@ -1294,11 +1036,7 @@ impl Socket {
     }
     pub fn set_option_bytes(&self, level: u32, name: u32, value: &[u8]) -> Result<()> {
         if (level, name) == (1, 13) {
-            return self
-                .native
-                .control()?
-                .set_linger(crate::parse_linger(value)?)
-                .map_err(from_io);
+            return self.native.set_linger(crate::parse_linger(value)?);
         }
         if (level, name) == (58, 1) && self.family == 10 && self.kind == 4 {
             let length = value.len().min(32);
@@ -1326,9 +1064,9 @@ impl Socket {
         if (level, name) == (0, 11) && self.family == 2 && self.kind == 2 {
             // Keep the native option and its shadow in one object-level update.
             #[cfg(target_os = "linux")]
-            let _update = self.receive_control_update.lock().unwrap();
+            let _update = self.native.receive_control_update.lock().unwrap();
             #[cfg(target_os = "linux")]
-            udp_errors::enable(self.native.as_fd().as_raw_fd(), value != 0)?;
+            self.native.enable_errors(value != 0)?;
             #[cfg(not(target_os = "linux"))]
             if value != 0
                 && self.native.state.connection() != Connection::Idle
@@ -1360,12 +1098,13 @@ impl Socket {
             if self.kind != 2 {
                 return Err(NetError(92));
             }
-            let _update = self.receive_control_update.lock().unwrap();
+            let _update = self.native.receive_control_update.lock().unwrap();
             let old = self.receive_controls.get();
             let bit = if matches!(name, 20 | 74) { 2 } else { 1 };
             let new = if value != 0 { old | bit } else { old & !bit };
             if (old == 0) != (new == 0) {
-                pktinfo::enable(&self.native, self.family == 10, new != 0)?;
+                self.native
+                    .enable_packet_info(self.family == 10, new != 0)?;
             }
             self.receive_controls.set(new);
             return Ok(());
@@ -1375,7 +1114,7 @@ impl Socket {
         if (level, name) == (1, 8) && self.family == 2 {
             let endpoints = self.dns.borrow();
             if !endpoints.is_empty() {
-                let capacity = self.native.control()?.recv_buffer_size().map_err(from_io)?;
+                let capacity = self.native.recv_buffer_size()?;
                 for endpoint in endpoints.values() {
                     endpoint.set_capacity(capacity);
                 }
@@ -1388,77 +1127,7 @@ impl Socket {
         if self.kind != 1 {
             return Err(NetError(95));
         }
-        #[cfg(windows)]
-        return host_windows::tcp_info(self.native.as_fd()).map_err(from_io);
-        #[cfg(unix)]
-        {
-            let mut out = [0; 104];
-            #[cfg(target_os = "linux")]
-            {
-                let mut length = out.len() as libc::socklen_t;
-                // SAFETY: initialized local ABI buffer and its exact writable length.
-                if unsafe {
-                    libc::getsockopt(
-                        self.native.as_fd().as_raw_fd(),
-                        libc::IPPROTO_TCP,
-                        libc::TCP_INFO,
-                        out.as_mut_ptr().cast(),
-                        &mut length,
-                    )
-                } != 0
-                {
-                    return Err(from_io(io::Error::last_os_error()));
-                }
-            }
-            #[cfg(target_vendor = "apple")]
-            {
-                let mut info: libc::tcp_connection_info = unsafe { core::mem::zeroed() };
-                let mut length = core::mem::size_of_val(&info) as libc::socklen_t;
-                // SAFETY: the host writes only into this initialized local struct.
-                if unsafe {
-                    libc::getsockopt(
-                        self.native.as_fd().as_raw_fd(),
-                        libc::IPPROTO_TCP,
-                        libc::TCP_CONNECTION_INFO,
-                        (&mut info as *mut libc::tcp_connection_info).cast(),
-                        &mut length,
-                    )
-                } != 0
-                {
-                    return Err(from_io(io::Error::last_os_error()));
-                }
-                out[0] = match info.tcpi_state {
-                    0 => 7,
-                    1 => 10,
-                    2 => 2,
-                    3 => 3,
-                    4 => 1,
-                    5 => 8,
-                    6 => 4,
-                    7 => 11,
-                    8 => 9,
-                    9 => 5,
-                    10 => 6,
-                    _ => 7,
-                };
-                out[6] =
-                    (info.tcpi_options & 3) as u8 | if info.tcpi_options & 4 != 0 { 4 } else { 0 };
-                out[7] = info.tcpi_snd_wscale.min(15) | (info.tcpi_rcv_wscale.min(15) << 4);
-                let mss = info.tcpi_maxseg.max(1);
-                for (offset, value) in [
-                    (8, info.tcpi_rto.saturating_mul(1000)),
-                    (16, info.tcpi_maxseg),
-                    (68, info.tcpi_srtt.saturating_mul(1000)),
-                    (72, info.tcpi_rttvar.saturating_mul(1000)),
-                    (76, info.tcpi_snd_ssthresh / mss),
-                    (80, info.tcpi_snd_cwnd / mss),
-                    (96, info.tcpi_rcv_wnd),
-                ] {
-                    out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-                }
-            }
-            Ok(out)
-        }
+        self.native.tcp_info()
     }
     pub fn get_option(&self, level: u32, name: u32) -> Result<i32> {
         if self.family == 2 && self.kind == 2 && level == 41 {
@@ -1498,91 +1167,43 @@ impl Socket {
                 self.native.state.connection() == Connection::Listening,
             )),
             (1, 4) => {
-                #[cfg(windows)]
-                if matches!(self.native.socket, NativeSocket::Echo(_)) {
-                    return Ok(0);
-                }
                 if self.native.state.connection() == Connection::Connecting {
                     let _ = self.connect_complete();
                 }
                 if let Some(error) = self.native.state.take_error() {
                     return Ok(error as i32);
                 }
-                Ok(self
-                    .native
-                    .control()?
-                    .take_error()
-                    .map_err(from_io)?
-                    .map_or(0, |e| from_io(e).0 as i32))
+                Ok(self.native.take_error()?.unwrap_or(0) as i32)
             }
             _ => self.native.get_option(self.family, self.kind, level, name),
         }
     }
 }
 
-#[cfg(unix)]
-fn from_io(error: io::Error) -> NetError {
-    error
-        .raw_os_error()
-        .map_or(NetError(5), |e| from_errno(HostErrno::from_raw(e)))
-}
-#[cfg(unix)]
-fn from_errno(error: HostErrno) -> NetError {
-    // Host errno numbers differ on Darwin. Only supported errors cross the ABI.
-    use HostErrno::*;
-    NetError(match error {
-        EPERM => 1,
-        EINTR => 4,
-        EIO => 5,
-        EBADF => 9,
-        EAGAIN => 11,
-        ENOMEM => 12,
-        EACCES => 13,
-        EFAULT => 14,
-        EINVAL => 22,
-        ENFILE => 23,
-        EMFILE => 24,
-        ENOSPC => 28,
-        EPIPE => 32,
-        EPROTO => 71,
-        ENOTSOCK => 88,
-        EDESTADDRREQ => 89,
-        EMSGSIZE => 90,
-        EPROTOTYPE => 91,
-        ENOPROTOOPT => 92,
-        EPROTONOSUPPORT => 93,
-        ESOCKTNOSUPPORT => 94,
-        EOPNOTSUPP => 95,
-        #[cfg(target_vendor = "apple")]
-        ENOTSUP => 95,
-        EPFNOSUPPORT => 96,
-        EAFNOSUPPORT => 97,
-        EADDRINUSE => 98,
-        EADDRNOTAVAIL => 99,
-        ENETDOWN => 100,
-        ENETUNREACH => 101,
-        ENETRESET => 102,
-        ECONNABORTED => 103,
-        ECONNRESET => 104,
-        ENOBUFS => 105,
-        EISCONN => 106,
-        ENOTCONN => 107,
-        ESHUTDOWN => 108,
-        ETOOMANYREFS => 109,
-        ETIMEDOUT => 110,
-        ECONNREFUSED => 111,
-        EHOSTDOWN => 112,
-        EHOSTUNREACH => 113,
-        EALREADY => 114,
-        EINPROGRESS => 115,
-        ECANCELED => 125,
-        _ => 5,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interface_refresh_retains_a_newer_negative_sample_without_locking_the_provider() {
+        let network = Network::new(NetworkMode::Outbound);
+        let old = crate::NetworkInfo {
+            id: 1,
+            ipv4: Ipv4Addr::LOCALHOST,
+            ipv6: Ipv6Addr::LOCALHOST,
+            gateway4: Ipv4Addr::UNSPECIFIED,
+            gateway6: Ipv6Addr::UNSPECIFIED,
+            mtu: 1500,
+            prefix4: 8,
+            prefix6: 128,
+        };
+        let sample = network.interface_snapshot(|| {
+            assert_eq!(network.interface_snapshot(|| None), None);
+            Some(old)
+        });
+        assert_eq!(sample, None);
+        assert_eq!(network.interface_snapshot(|| panic!("cached miss")), None);
+    }
+
     #[test]
     fn native_ingress_requires_two_loopback_endpoints() {
         for (peer, local, device) in [
@@ -1794,13 +1415,4 @@ mod dns_error_options {
         assert_eq!(socket.set_option(0, 11, 1), Err(NetError(92)));
         assert_eq!(socket.get_option(0, 11), Ok(0));
     }
-}
-
-#[cfg(windows)]
-fn from_io(error: io::Error) -> NetError {
-    host_windows::from_io(error)
-}
-#[cfg(windows)]
-fn from_errno(error: HostErrno) -> NetError {
-    from_io(io::Error::from_raw_os_error(error.0))
 }

@@ -21,6 +21,7 @@ pub(super) struct Endpoint {
     pub(super) socket: NativeSocket,
     pub(super) state: state::State,
     pub(super) completion: Mutex<()>,
+    pub(super) receive_control_update: Mutex<()>,
     pub(super) keepalive: Mutex<()>,
     _reservation: Reservation,
 }
@@ -204,6 +205,7 @@ impl Endpoint {
             udp_ecn: Default::default(),
             state: state::State::new(connection),
             completion: Mutex::default(),
+            receive_control_update: Mutex::default(),
             keepalive: Mutex::default(),
             socket,
             _reservation: reservation,
@@ -235,19 +237,63 @@ impl core::ops::Deref for Endpoint {
     }
 }
 
-/// An accepted connected-TCP operation retains its original shared socket,
-/// including live namespace policy, across close/reuse and parked retries.
-/// Capability/poll snapshots stay weak; no owner-only projection is retained.
-#[derive(Clone)]
-pub struct TcpLease(pub(super) Arc<Socket>);
-impl TcpLease {
-    /// Transfer the existing Arc to a host wait registry without allocating a
-    /// wrapper or granting the registry socket/namespace control.
-    pub fn into_keepalive(self) -> Arc<dyn Send + Sync> {
-        self.0
+pub(super) fn configure(socket: &RawNativeSocket) -> Result<()> {
+    socket.set_nonblocking(true).map_err(from_io)?;
+    socket.set_recv_buffer_size(64 * 1024).map_err(from_io)?;
+    socket.set_send_buffer_size(64 * 1024).map_err(from_io)?;
+    // Never let a guest socket deliver SIGPIPE to the host application.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    socket.set_nosigpipe(true).map_err(from_io)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+type HostUdp = UdpSocket;
+#[cfg(windows)]
+type HostUdp = Arc<UdpSocket>;
+pub(super) enum NativeSocket {
+    Tcp(TcpStream),
+    Udp(HostUdp),
+    #[cfg(windows)]
+    Echo(icmp::Transport),
+}
+impl NativeSocket {
+    fn udp(native: RawNativeSocket) -> Self {
+        let socket: UdpSocket = native.into();
+        #[cfg(unix)]
+        {
+            Self::Udp(socket)
+        }
+        #[cfg(windows)]
+        {
+            Self::Udp(Arc::new(socket))
+        }
     }
-    /// Compare actual transport lifetime, independently of numeric guest FDs.
-    pub fn shares_socket(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0.native, &other.0.native)
+    pub(super) fn control(&self) -> Result<SockRef<'_>> {
+        Ok(match self {
+            Self::Tcp(socket) => SockRef::from(socket),
+            #[cfg(unix)]
+            Self::Udp(socket) => SockRef::from(socket),
+            #[cfg(windows)]
+            Self::Udp(socket) => SockRef::from(socket.as_ref()),
+            #[cfg(windows)]
+            Self::Echo(_) => return Err(NetError(95)),
+        })
+    }
+}
+impl AsFd for NativeSocket {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Tcp(socket) => socket.as_fd(),
+            Self::Udp(socket) => socket.as_fd(),
+            #[cfg(windows)]
+            Self::Echo(socket) => socket.as_fd(),
+        }
     }
 }

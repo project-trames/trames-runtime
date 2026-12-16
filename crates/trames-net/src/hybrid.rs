@@ -96,9 +96,8 @@ impl Socket {
         }
         let mut s = self.network.socket(self.family, self.kind, self.protocol)?;
         s.attach_policy(self.namespace.clone());
-        for (level, name, value) in self.options.lock().unwrap().iter() {
-            s.set_option_bytes(*level, *name, value)?;
-        }
+        self.options
+            .replay(|level, name, value| s.set_option_bytes(level, name, value))?;
         *branch = Some(s.clone());
         self.poll_revision
             .update(|revision| revision.wrapping_add(1));
@@ -145,9 +144,8 @@ impl Socket {
         }
         let s = stack.socket(self.family, self.kind, self.protocol)?;
         s.set_owner_uid(self.uid.get());
-        for (level, name, value) in self.options.lock().unwrap().iter() {
-            s.set_option_bytes(*level, *name, value)?;
-        }
+        self.options
+            .replay(|level, name, value| s.set_option_bytes(level, name, value))?;
         if let Some(bound) = self.bound.get() {
             s.bind(bound)?;
         }
@@ -562,15 +560,10 @@ impl Socket {
         Ok(out)
     }
     pub fn set_option_bytes(&self, level: u32, name: u32, value: &[u8]) -> Result<()> {
-        {
-            let options = self.options.lock().unwrap();
-            if options.len() >= 128 && !options.iter().any(|(l, n, _)| *l == level && *n == name) {
-                return Err(NetError(105));
-            }
-        }
+        let path = self.path.get();
         // These controls belong to the guest network stack. A wildcard socket
         // also owns a BSD listener, so reject before changing either half.
-        if self.path.get() == Path::Both
+        if path == Path::Both
             && ((level == 6 && matches!(name, 2 | 3 | 7..=10 | 12 | 13 | 18 | 36))
                 || matches!(
                     (level, name),
@@ -579,16 +572,21 @@ impl Socket {
         {
             return Err(NetError(92));
         }
-        if matches!(self.path.get(), Path::Guest | Path::Both) {
-            self.guest()?.set_option_bytes(level, name, value)?;
-        }
-        if self.path.get() != Path::Guest {
-            self.native()?.set_option_bytes(level, name, value)?;
-        }
-        let mut options = self.options.lock().unwrap();
-        options.retain(|(l, n, _)| *l != level || *n != name);
-        options.push((level, name, value.to_vec()));
-        Ok(())
+        // Creating either branch replays these options. Resolve both before
+        // acquiring the option writer, including a lazy wildcard listener.
+        let guest = matches!(path, Path::Guest | Path::Both)
+            .then(|| self.guest())
+            .transpose()?;
+        let native = (path != Path::Guest).then(|| self.native()).transpose()?;
+        self.options.update(level, name, value, || {
+            if let Some(socket) = guest {
+                socket.set_option_bytes(level, name, value)?;
+            }
+            if let Some(socket) = native {
+                socket.set_option_bytes(level, name, value)?;
+            }
+            Ok(())
+        })
     }
     pub fn set_option(&self, level: u32, name: u32, value: i32) -> Result<()> {
         self.set_option_bytes(level, name, &value.to_le_bytes())

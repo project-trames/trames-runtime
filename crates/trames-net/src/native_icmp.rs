@@ -6,7 +6,6 @@ use nix::libc;
 use trames_platform::fd::AsRawFd;
 
 use super::icmp_common::checksum;
-pub(super) use super::icmp_common::Echo;
 pub(super) fn configure(socket: &RawNativeSocket, family: u32) -> Result<()> {
     let option = if family == 2 {
         libc::IP_RECVTTL

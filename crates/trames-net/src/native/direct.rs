@@ -3,85 +3,8 @@
 use super::*;
 use alloc::sync::Weak;
 
+#[cfg(test)]
 use trames_shared::io::Read;
-
-pub(super) fn send_flags() -> i32 {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        nix::libc::MSG_NOSIGNAL
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        0
-    } // Apple socket is configured with SO_NOSIGPIPE at creation.
-}
-pub(super) fn send_connected(socket: &NativeSocket, bytes: &[u8]) -> Result<usize> {
-    socket
-        .control()?
-        .send_with_flags(bytes, send_flags())
-        .map_err(from_io)
-}
-pub(super) fn read_tcp(
-    endpoint: &Endpoint,
-    socket: &TcpStream,
-    data: &mut [u8],
-    flags: u32,
-) -> Result<usize> {
-    #[cfg(windows)]
-    if endpoint.oob_inline()? {
-        if flags & MSG_OOB != 0 {
-            return Err(NetError(22));
-        }
-        if endpoint.native_urgent_pending()? {
-            return Err(NetError(95));
-        }
-    }
-    #[cfg(target_vendor = "apple")]
-    {
-        let cursor = if flags & MSG_OOB != 0 {
-            Some(endpoint.urgent_cursor.get_or_init(Default::default))
-        } else {
-            endpoint.urgent_cursor.get()
-        };
-        if let Some(cursor) = cursor {
-            return cursor.lock().unwrap().read(endpoint, socket, data, flags);
-        }
-    }
-    #[cfg(not(target_vendor = "apple"))]
-    let _ = endpoint;
-    host_read(socket, data, flags)
-}
-pub(super) fn host_read(socket: &TcpStream, data: &mut [u8], flags: u32) -> Result<usize> {
-    if flags & MSG_OOB != 0 {
-        let native_flags = libc::MSG_OOB
-            | if flags & MSG_PEEK != 0 {
-                libc::MSG_PEEK
-            } else {
-                0
-            };
-        // SAFETY: recv only fills the supplied mutable slice and retains no pointer.
-        let n = unsafe {
-            libc::recv(
-                socket.as_raw_fd(),
-                data.as_mut_ptr().cast(),
-                data.len(),
-                native_flags,
-            )
-        };
-        return if n < 0 {
-            Err(from_io(trames_shared::io::Error::last_os_error()))
-        } else {
-            Ok(n as usize)
-        };
-    }
-    if flags & MSG_PEEK != 0 {
-        socket.peek(data)
-    } else {
-        let mut socket = socket;
-        socket.read(data)
-    }
-    .map_err(from_io)
-}
 
 /// A cohort capability, not a new guest open description. Weak storage leaves
 /// the host FD with its actual socket owner; stale snapshots cannot delay FIN.
@@ -137,6 +60,7 @@ impl TcpPoll {
     /// Both read/write edges wake this queue; poll() drains it and tests only
     /// the guest's requested directions, so unrelated writable levels cannot
     /// cause a readable-only waiter to spin.
+    #[cfg(not(target_os = "none"))]
     pub fn poll_event_fd(&self) -> io::Result<trames_platform::fd::OwnedFd> {
         self.0
             .upgrade()
@@ -165,6 +89,7 @@ impl DirectTcp {
     }
     /// A wait-scoped lease, released before any joined FD/namespace mutation.
     /// Ordinary capability snapshots remain weak and never delay guest FIN.
+    #[cfg(not(target_os = "none"))]
     pub fn readiness_fd(&self) -> io::Result<(trames_platform::fd::OwnedFd, TcpLease)> {
         let lease = self
             .retain()
@@ -183,7 +108,7 @@ impl DirectTcp {
         if bytes.len() > MAX_TRANSFER {
             return Err(NetError(90));
         }
-        let n = send_connected(&socket.native, bytes)?;
+        let n = socket.native.send_connected(bytes)?;
         if n != 0 {
             self.links.account(Some(self.peer.ip()), n, true);
         }
@@ -201,14 +126,11 @@ impl DirectTcp {
         if count > MAX_TRANSFER {
             return Err(NetError(22));
         }
-        let NativeSocket::Tcp(tcp) = &socket.native.socket else {
-            unreachable!("TCP capability");
-        };
         if count == 0 {
             return Ok(Vec::new());
         }
         let mut data = vec![0; count];
-        let n = read_tcp(&socket.native, tcp, &mut data, flags)?;
+        let n = socket.native.read_tcp(&mut data, flags)?;
         data.truncate(n);
         if flags & MSG_PEEK == 0 && n != 0 {
             self.links.account(Some(self.peer.ip()), n, false);
@@ -229,13 +151,13 @@ mod tests {
         let native = RawNativeSocket::from(client);
         configure(&native).unwrap();
         let network = Network::with_socket_limit(NetworkMode::Loopback, 64);
-        let socket = network.wrap(
-            native,
-            network.reserve().unwrap(),
-            2,
-            1,
-            Connection::Connected,
-        );
+        let socket = PreparedSocket {
+            native: Endpoint::new(native, 1, network.reserve().unwrap(), Connection::Connected),
+            network: network.clone(),
+            family: 2,
+            kind: 1,
+        }
+        .finish();
         (network, socket, peer)
     }
     #[test]

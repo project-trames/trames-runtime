@@ -4,6 +4,7 @@
 use super::*;
 use core::mem;
 use nix::libc;
+use socket2::SockAddr;
 pub(super) fn enable(endpoint: &Endpoint, v6: bool, enabled: bool) -> Result<()> {
     let fd = endpoint.as_fd().as_raw_fd();
     let value = i32::from(enabled);
