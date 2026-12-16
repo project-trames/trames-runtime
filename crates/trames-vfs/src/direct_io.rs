@@ -330,7 +330,7 @@ impl WatchResource {
         Some(fd.bind_context(reader, None))
     }
 }
-pub(super) type DirectWatch = ((u32, u64), Arc<Mutex<events::WatchState>>, WatchResource);
+pub(super) type DirectWatch = ((u32, u64), Arc<epoll::Interest>, WatchResource);
 #[derive(Clone)]
 struct DirectEpoll {
     accepted_revision: Option<u64>,
@@ -667,7 +667,7 @@ impl DirectFd {
         }
         stack[depth] = id;
         epoll.snapshot().iter().all(|(_, state, resource)| {
-            if !state.lock().unwrap().armed {
+            if !state.state.get().armed {
                 return true;
             }
             match resource.resolve_with(epoll.signal_reader.as_ref()) {
@@ -783,7 +783,7 @@ impl DirectFd {
                 epoll
                     .snapshot()
                     .iter()
-                    .filter(|(_, state, _)| state.lock().unwrap().armed)
+                    .filter(|(_, state, _)| state.state.get().armed)
                     .filter_map(|(_, _, fd)| fd.resolve_with(epoll.signal_reader.as_ref()))
                     .flat_map(|fd| fd.native_wait_fds())
                     .collect()
@@ -878,18 +878,19 @@ impl DirectFd {
                     epoll
                         .snapshot()
                         .iter()
-                        .filter(|(_, state, _)| state.lock().unwrap().armed)
+                        .filter(|(_, state, _)| state.state.get().armed)
                         .flat_map(|(key, state, target)| {
                             let Some(fd) = target.resolve_with(epoll.signal_reader.as_ref()) else {
                                 return Vec::new();
                             };
-                            if state.lock().unwrap().events & epoll::EXCLUSIVE == 0 {
+                            if state.state.get().events & epoll::EXCLUSIVE == 0 {
                                 return fd.subscribe(signal);
                             }
                             let target = target.clone();
                             let reader = epoll.signal_reader.clone();
-                            let baseline =
-                                Mutex::new(fd.peek_poll(state.lock().unwrap().events as u16));
+                            let baseline = trames_shared::state::Slot::new(
+                                fd.peek_poll(state.state.get().events as u16),
+                            );
                             let state = Arc::downgrade(state);
                             let exclusive = IoSignal::exclusive(signal, key.1, move || {
                                 let (Some(state), Some(fd)) =
@@ -897,13 +898,12 @@ impl DirectFd {
                                 else {
                                     return false;
                                 };
-                                let state = state.lock().unwrap();
+                                let state = state.state.get();
                                 let (ready, epoch) = fd.peek_poll(state.events as u16);
-                                let mut previous = baseline.lock().unwrap();
+                                let previous = baseline.replace((ready, epoch));
                                 let changed =
                                     poll_mask::new_edges(ready, previous.0, epoch, previous.1) != 0
                                         || ready & (8 | 16) != 0;
-                                *previous = (ready, epoch);
                                 state.armed && ready != 0 && changed && state.ready(ready, epoch)
                             });
                             fd.subscribe(&exclusive)
@@ -1036,7 +1036,7 @@ impl DirectFd {
                 epoll
                     .snapshot()
                     .iter()
-                    .filter(|(_, state, _)| state.lock().unwrap().armed)
+                    .filter(|(_, state, _)| state.state.get().armed)
                     .flat_map(|(_, _, fd)| {
                         fd.resolve_with(epoll.signal_reader.as_ref())
                             .map(|fd| fd.poll_resources())
@@ -1057,7 +1057,7 @@ impl DirectFd {
                 epoll
                     .snapshot()
                     .iter()
-                    .filter(|(_, state, _)| state.lock().unwrap().armed)
+                    .filter(|(_, state, _)| state.state.get().armed)
                     .flat_map(|(_, _, fd)| {
                         fd.resolve_with(epoll.signal_reader.as_ref())
                             .map(|fd| fd.poll_identities())
@@ -1290,7 +1290,7 @@ impl DirectFd {
                     .filter_map(|(_, state, fd)| {
                         let fd = fd.resolve_with(epoll.signal_reader.as_ref())?;
                         let armed = {
-                            let state = state.lock().unwrap();
+                            let state = state.state.get();
                             state.armed.then_some(state.events as u16)
                         };
                         armed.and_then(|events| fd.poll_deadline(events))
@@ -2299,7 +2299,7 @@ fn native_wait_open(open: &OpenDescription) -> Vec<HostFd> {
             };
             live.snapshot()
                 .iter()
-                .filter(|w| w.1.lock().unwrap().armed)
+                .filter(|w| w.1.state.get().armed)
                 .filter_map(|w| w.2.original_open())
                 .flat_map(|open| native_wait_open(&open.borrow()))
                 .collect()
@@ -2331,7 +2331,7 @@ impl SharedFd {
                 return false;
             };
             live.snapshot().iter().any(|(_, state, resource)| {
-                state.lock().unwrap().armed
+                state.state.get().armed
                     && resource
                         .original_open()
                         .is_some_and(|open| original(&open.borrow()))

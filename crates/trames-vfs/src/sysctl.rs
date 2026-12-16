@@ -46,6 +46,7 @@ pub(super) enum Control {
     FuseAbort(fuse::Abort),
     Network(network::Control),
     NrOpen(DescriptorCeiling),
+    Epoll(Arc<epoll::quota::Limits>),
     MapCount(trames_memory::MapCount),
     ThreadsMax(TaskLimit),
     Perf(perf::Setting, Arc<perf::Settings>),
@@ -98,6 +99,7 @@ impl Control {
             | Self::OverflowId(..)
             | Self::MountMax(_)
             | Self::Namei(..)
+            | Self::Epoll(_)
             | Self::MapCount(_)
             | Self::ThreadsMax(_)
             | Self::Perf(..) => credentials.euid == 0 && credentials.user_namespace.is_initial(),
@@ -168,6 +170,16 @@ impl Control {
             Self::MountMax(policy) => policy.get(),
             Self::OverflowId(group, ids) => ids.get(*group),
             Self::NrOpen(limit) => limit.get(),
+            Self::Epoll(limit) => {
+                if offset != 0 {
+                    return Ok(Vec::new());
+                }
+                return Ok(slice(
+                    format!("{}\n", limit.get()).as_bytes(),
+                    offset,
+                    count,
+                ));
+            }
             Self::MapCount(limit) => {
                 if offset != 0 {
                     return Ok(Vec::new());
@@ -190,6 +202,17 @@ impl Control {
         let credentials = &caller.credentials;
         let tgid = caller.lock_owner;
         let n = match self {
+            Self::Epoll(limit) => {
+                if !self.authorized(credentials, tgid) {
+                    return Err(Errno(13));
+                }
+                let (value, n) =
+                    trames_kernel_files::sysctl::unsigned(bytes, offset, 0, isize::MAX as u64)?;
+                if let Some(value) = value {
+                    limit.set(value as usize);
+                }
+                Ok(n)
+            }
             Self::MapCount(limit) => {
                 if !self.authorized(credentials, tgid) {
                     return Err(Errno(13));
@@ -462,6 +485,8 @@ impl Vfs {
             ))
         } else if path.as_ref() == b"/proc/sys/fs/mount-max" && self.uses_pseudo(path) {
             Some(Control::MountMax(self.pseudo.borrow().mount_policy.clone()))
+        } else if self.uses_pseudo(path) && path.as_ref() == epoll::quota::PATH {
+            Some(Control::Epoll(self.next_open.epoll_limits.clone()))
         } else if self.uses_pseudo(path) && path.as_ref() == b"/proc/sys/fs/nr_open" {
             Some(Control::NrOpen(self.descriptor_ceiling()))
         } else if self.uses_pseudo(path) && path.as_ref() == b"/proc/sys/vm/max_map_count" {

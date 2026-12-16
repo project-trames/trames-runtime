@@ -12,6 +12,7 @@ pub mod cgroup;
 pub mod credentials;
 pub mod epoll;
 mod errno;
+pub mod operation;
 pub use errno::Errno;
 pub mod eventfd;
 pub mod handle;

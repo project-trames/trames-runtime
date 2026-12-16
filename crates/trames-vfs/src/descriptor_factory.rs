@@ -49,6 +49,7 @@ pub(super) struct OpenIds {
     pub(super) pipe_users: std::sync::Mutex<trames_kernel_files::pipe::quota::Users>,
     pub(super) uring_users: std::sync::Mutex<trames_kernel_files::uring::resources::Users>,
     next: AtomicU64,
+    pub(super) epoll_limits: Arc<epoll::quota::Limits>,
     pub(super) epolls: Arc<epoll_graph::Graph>,
 }
 impl Default for OpenIds {
@@ -57,6 +58,7 @@ impl Default for OpenIds {
             next: AtomicU64::new(1),
             uring_users: Default::default(),
             pipe_users: Default::default(),
+            epoll_limits: Arc::default(),
             epolls: Arc::default(),
         }
     }
@@ -468,7 +470,7 @@ impl DescriptorFactory {
         if flags & !O_CLOEXEC != 0 {
             return Err(Errno(22));
         }
-        let shared = epoll::LiveEpoll::new(self.ids.epolls.clone());
+        let shared = epoll::LiveEpoll::new(&self.ids, self.credentials.uid);
         self.anonymous(flags, events::Anonymous::Epoll(shared))
     }
     pub fn timerfd(&self, clock: u32, flags: u32) -> Result<u32> {
@@ -553,6 +555,7 @@ impl DescriptorFactory {
                         landlock_denied: 0,
                         link_credentials: None,
                         file_authority: Default::default(),
+                        epoll_parents: Default::default(),
                         tcp_publication: Default::default(),
                         socket_control: None,
                         control: None,

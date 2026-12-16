@@ -928,16 +928,18 @@ impl DirectSyscalls {
         target: &Weak<dyn IoWake>,
     ) -> IoAttempt {
         let signal = IoSignal::new(pid, target.clone());
-        let subscriptions = vec![call.subscribe(&signal)];
-        match call.attempt() {
-            Ok(false) => self.park_resource_input(
-                file_input::Accepted::EpollControlWait(call),
-                21,
-                args,
-                signal,
-                subscriptions,
-                target,
-            ),
+        match call.attempt_wait() {
+            Ok(Some(blocked)) => {
+                let subscriptions = vec![blocked.subscribe(&signal)];
+                self.park_resource_input(
+                    file_input::Accepted::EpollControlWait(call),
+                    21,
+                    args,
+                    signal,
+                    subscriptions,
+                    target,
+                )
+            }
             result => {
                 self.record_fd_control();
                 IoAttempt::Complete(result.map(|_| 0))

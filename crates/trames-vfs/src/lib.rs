@@ -121,6 +121,7 @@ pub use timer_io::TimerFd;
 pub use trames_shared::{HostEvents, HostFd, HostSubscription};
 pub use trames_shared::{Readiness, ReadinessDriver};
 mod epoll;
+mod operation;
 pub use epoll::{EpollBlocked, EpollControl, EpollDelivery, EpollObservations, EpollPrepareError};
 mod epoll_graph;
 mod events;
@@ -327,6 +328,7 @@ struct SharedOpenDescription {
     link_credentials: Option<(u64, UserNamespace)>,
     landlock_denied: u64,
     file_authority: trames_shared::Published<file_io::PublishedFile>,
+    epoll_parents: epoll::Reverse,
     tcp_publication: std::sync::Mutex<Option<DirectTcpFd>>,
     socket_control: Option<network_io::SocketControl>,
     control: Option<events::SharedControl>,
@@ -422,6 +424,10 @@ impl Drop for OpenDescription {
 }
 impl Drop for SharedOpenDescription {
     fn drop(&mut self) {
+        self.epoll_parents.close(self as *const _ as u64);
+        if let Some(events::SharedControl::Epoll(live)) = &self.control {
+            live.close();
+        }
         if self.pipe.is_some()
             || self.pty.is_some()
             || self.local.is_some()
@@ -1245,6 +1251,7 @@ impl Default for Vfs {
                             landlock_denied: 0,
                             link_credentials: None,
                             file_authority: Default::default(),
+                            epoll_parents: Default::default(),
                             tcp_publication: Default::default(),
                             socket_control: None,
                             control: None,

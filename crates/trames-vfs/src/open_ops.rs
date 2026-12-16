@@ -820,6 +820,7 @@ impl Vfs {
                     landlock_denied,
                     link_credentials: Some(self.credentials.open_identity()),
                     file_authority: Default::default(),
+                    epoll_parents: Default::default(),
                     tcp_publication: Default::default(),
                     socket_control: None,
                     control: binder_control.or(cgroup_control).or(pressure_control),

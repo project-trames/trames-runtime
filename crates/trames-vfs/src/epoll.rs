@@ -2,13 +2,16 @@
 //! One original interest index and topology for source and solo execution.
 use super::direct_io::{DirectWatch, WatchResource};
 use super::*;
-use std::sync::{Mutex, RwLock};
+use crate::operation::Gate;
+use trames_shared::state::Slot;
+mod index;
+pub(super) mod quota;
+use index::Watches;
+pub(super) use index::{Interest, Reverse};
 mod delivery;
-use delivery::Gate;
 pub use delivery::{EpollBlocked, EpollDelivery, EpollObservations, EpollPrepareError};
 
 type Observation = ((u32, u64), [u64; 2]);
-type Parent = (alloc::sync::Weak<LiveEpoll>, (u32, u64));
 
 use trames_kernel_files::epoll::Scan;
 pub(super) use trames_kernel_files::epoll::{validate, EXCLUSIVE};
@@ -37,77 +40,62 @@ impl Drop for Traversal {
         });
     }
 }
-/// Nested inspection never holds a parent watch lock while traversing a child.
-/// Flat inspection retains its original one-lock path. A concurrent MOD's mask
-/// is applied again when recording the nested observation.
+/// Only admitted deliveries can consume. Peek may run concurrently with
+/// MOD or DEL, so apply the latest mask and armed bit after the provider
+/// returns. No watch loan spans a provider call or a nested traversal.
 pub(super) fn inspect(
     scan: Scan,
-    state: &Mutex<events::WatchState>,
+    interest: &Interest,
     nested: bool,
     peek: impl FnOnce(u16) -> Result<Option<(u16, [u64; 2])>>,
 ) -> Result<Option<Observation>> {
-    let finish = |state: &mut events::WatchState, ready: u16, epoch| {
-        let ready = if nested {
+    let before = interest.state.get();
+    if !before.armed {
+        return Ok(None);
+    }
+    let Some((ready, epoch)) = peek(before.events as u16)? else {
+        return Ok(None);
+    };
+    Ok(interest.state.with(|state| {
+        let ready = if nested || state.events != before.events {
             ready & (state.events as u16 | 8 | 16 | 32)
         } else {
             ready
         };
-        let event = state.scan(scan, ready, epoch);
-        event.map(|event| (event, epoch))
-    };
-    if nested {
-        let requested = {
-            let state = state.lock().unwrap();
-            if !state.armed {
-                return Ok(None);
-            }
-            state.events as u16
-        };
-        let Some((ready, epoch)) = peek(requested)? else {
-            return Ok(None);
-        };
-        Ok(finish(&mut state.lock().unwrap(), ready, epoch))
-    } else {
-        let mut state = state.lock().unwrap();
-        if !state.armed {
-            return Ok(None);
-        }
-        let Some((ready, epoch)) = peek(state.events as u16)? else {
-            return Ok(None);
-        };
-        Ok(finish(&mut state, ready, epoch))
-    }
+        state.scan(scan, ready, epoch).map(|event| (event, epoch))
+    }))
 }
 pub(super) struct LiveEpoll {
     pub(super) gate: Arc<Gate>,
     pub(super) graph: Arc<epoll_graph::Graph>,
     open: trames_shared::Published<alloc::sync::Weak<SharedOpenDescription>>,
-    watches: RwLock<Arc<Vec<DirectWatch>>>,
-    pub(super) cursor: Arc<Mutex<Option<(u32, u64)>>>,
-    parents: RwLock<Vec<Parent>>,
+    watches: Watches,
+    user: Arc<quota::User>,
+    pub(super) cursor: Slot<Option<(u32, u64)>>,
     revision: AtomicU64,
     pub(super) changed: Arc<Readiness>,
 }
 impl LiveEpoll {
-    pub(super) fn new(graph: Arc<epoll_graph::Graph>) -> Arc<Self> {
+    pub(super) fn new(ids: &descriptor_factory::OpenIds, uid: u32) -> Arc<Self> {
         Arc::new(Self {
             gate: Arc::default(),
-            graph,
+            graph: ids.epolls.clone(),
+            user: ids.epoll_limits.user(uid),
             open: Default::default(),
             watches: Default::default(),
             cursor: Default::default(),
-            parents: Default::default(),
             revision: AtomicU64::new(0),
             changed: Arc::default(),
         })
     }
     pub(super) fn bind(self: &Arc<Self>, open: &Arc<SharedOpenDescription>) {
-        if self.open.set(Arc::downgrade(open)).is_ok() {
-            epoll_graph::Graph::register(&self.graph, self);
-        }
+        let _ = self.open.set(Arc::downgrade(open));
     }
-    pub(super) fn live(&self) -> bool {
-        self.open.get().is_some_and(|open| open.strong_count() != 0)
+    pub(super) fn parents(&self) -> Vec<Arc<Self>> {
+        self.open
+            .get()
+            .and_then(alloc::sync::Weak::upgrade)
+            .map_or_else(Vec::new, |open| open.epoll_parents.parents())
     }
     pub(super) fn children(&self) -> Vec<Arc<LiveEpoll>> {
         self.snapshot()
@@ -116,7 +104,7 @@ impl LiveEpoll {
             .collect()
     }
     pub(super) fn snapshot(&self) -> Arc<Vec<DirectWatch>> {
-        self.watches.read().unwrap().clone()
+        self.watches.snapshot()
     }
     pub(super) fn revision(&self) -> u64 {
         self.revision.load(Ordering::Relaxed)
@@ -125,13 +113,7 @@ impl LiveEpoll {
     /// notifications still follow the original leaf readiness subscriptions.
     fn publish(&self) {
         self.revision.fetch_add(1, Ordering::Relaxed);
-        let parents: Vec<_> = self
-            .parents
-            .read()
-            .unwrap()
-            .iter()
-            .filter_map(|(parent, _)| parent.upgrade())
-            .collect();
+        let parents = self.parents();
         self.changed.notify_atomic();
         if parents.is_empty() {
             return;
@@ -143,106 +125,41 @@ impl LiveEpoll {
                 continue;
             }
             parent.revision.fetch_add(1, Ordering::Relaxed);
-            pending.extend(
-                parent
-                    .parents
-                    .read()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|(parent, _)| parent.upgrade()),
-            );
+            pending.extend(parent.parents());
             parent.changed.notify_atomic();
         }
     }
-    pub(super) fn update(
-        self: &Arc<Self>,
-        key: (u32, u64),
-        op: u32,
-        events: u32,
-        data: u64,
-        target: WatchResource,
-    ) -> Result<()> {
-        let _permit = self.gate.enter().ok_or(Errno(11))?;
-        self.update_admitted(key, op, events, data, target)
-    }
-    fn update_admitted(
-        self: &Arc<Self>,
-        key: (u32, u64),
-        op: u32,
-        events: u32,
-        data: u64,
-        target: WatchResource,
-    ) -> Result<()> {
-        let nested = target.nested();
-        let change = || {
-            self.update_index(key, op, events, data, target, nested.is_some())?;
-            if let Some(child) = &nested {
-                let mut parents = child.parents.write().unwrap();
-                if op == 1 {
-                    parents
-                        .retain(|(parent, _)| parent.upgrade().is_some_and(|parent| parent.live()));
-                    parents.push((Arc::downgrade(self), key));
-                }
-                if op == 2 {
-                    parents.retain(|(parent, at)| {
-                        *at != key || !core::ptr::eq(parent.as_ptr(), Arc::as_ptr(self))
-                    });
-                }
-            }
-            Ok(())
-        };
-        if let Some(child) = &nested {
-            epoll_graph::Graph::change(self, child, op == 1, change)?;
-        } else {
-            change()?;
-        }
-        // No index, topology or watch-state lock spans a callback.
-        self.publish();
-        Ok(())
-    }
-    fn update_index(
-        &self,
-        key: (u32, u64),
-        op: u32,
-        events: u32,
-        data: u64,
-        target: WatchResource,
-        nested: bool,
-    ) -> Result<()> {
-        let mut index = self.watches.write().unwrap();
-        let at = index.binary_search_by_key(&key, |w| w.0);
+    fn update_index(self: &Arc<Self>, call: &EpollControl) -> Result<()> {
+        let key = call.key;
+        let previous = self.watches.get(key);
         validate(
-            op,
-            events,
-            at.ok().map(|i| index[i].1.lock().unwrap().events),
-            nested,
+            call.op,
+            call.events,
+            previous.as_ref().map(|w| w.state.get().events),
+            call.target.is_nested(),
         )?;
+        let target = &call._files[1].open;
         let new_state = || {
-            // A proc change carries EPOLLERR even with an empty interest mask.
-            let change_error = events & 0x80000000 != 0
-                && target
-                    .original_open()
-                    .is_some_and(|open| open.borrow().proc_watch().is_some());
-            events::WatchState::new(events, data, change_error)
+            let change_error = call.events & 0x80000000 != 0 && target.proc_watch().is_some();
+            events::WatchState::new(call.events, call.data, change_error)
         };
-        match (op, at) {
-            (1, Ok(_)) => return Err(Errno(17)),
-            (2 | 3, Err(_)) => return Err(Errno(2)),
-            (2, Ok(at)) => {
-                index[at].1.lock().unwrap().armed = false;
-                Arc::make_mut(&mut index).remove(at);
+        match (call.op, previous) {
+            (1, Some(_)) => return Err(Errno(17)),
+            (2 | 3, None) => return Err(Errno(2)),
+            (2, Some(_)) => {
+                self.watches.remove(key);
+                target
+                    .epoll_parents
+                    .remove(Arc::as_ptr(self) as usize, key.0);
             }
-            (3, Ok(at)) => *index[at].1.lock().unwrap() = new_state(),
-            (1, Err(_)) => {
-                if index.len() >= 1024 {
-                    Arc::make_mut(&mut index).retain(|w| w.2.live());
-                }
-                if index.len() >= 1024 {
-                    return Err(Errno(28));
-                }
-                let at = index.binary_search_by_key(&key, |w| w.0).unwrap_err();
-                Arc::make_mut(&mut index)
-                    .insert(at, (key, Arc::new(Mutex::new(new_state())), target));
+            (3, Some(watch)) => {
+                watch.state.replace(new_state());
+            }
+            (1, None) => {
+                let charge = self.user.charge()?;
+                self.watches
+                    .add(key, call.target.clone(), new_state(), charge);
+                target.epoll_parents.add(self, key.0);
             }
             _ => unreachable!(),
         }
@@ -253,11 +170,11 @@ impl LiveEpoll {
         max: usize,
         reader: Option<&Arc<dyn SignalReader>>,
     ) -> Result<Vec<(u32, u64)>> {
-        let _permit = self.gate.enter_blocking();
-        let mut cursor = self.cursor.lock().unwrap();
+        let _permit = self.gate.for_caller()?;
+        let cursor = self.cursor.get();
         let shared = self.snapshot();
         let mut result = Vec::new();
-        for (key, state, target) in ordered(&shared, *cursor) {
+        for (key, state, target) in ordered(&shared, cursor) {
             let mut accepted = None;
             if let Some((event, epoch)) =
                 inspect(Scan::Consume, state, target.is_nested(), |events| {
@@ -272,7 +189,7 @@ impl LiveEpoll {
                 if let Some(fd) = accepted {
                     fd.acknowledge(epoch);
                 }
-                *cursor = Some(*key);
+                self.cursor.replace(Some(*key));
                 result.push(event);
                 if result.len() == max {
                     break;
@@ -392,29 +309,38 @@ pub struct EpollControl {
 }
 impl EpollControl {
     pub fn run_blocking(&self) -> Result<()> {
-        let _permit = self.live.gate.enter_blocking();
-        self.live.update_admitted(
-            self.key,
-            self.op,
-            self.events,
-            self.data,
-            self.target.clone(),
-        )
+        while let Some(blocked) = self.attempt_wait()? {
+            #[cfg(not(target_os = "none"))]
+            drop(blocked.gate.enter_blocking());
+            #[cfg(target_os = "none")]
+            return Err(blocked.gate.pending());
+        }
+        Ok(())
     }
     pub fn attempt(&self) -> Result<bool> {
-        match self.live.update(
-            self.key,
-            self.op,
-            self.events,
-            self.data,
-            self.target.clone(),
-        ) {
-            Err(Errno(11)) => Ok(false),
-            result => result.map(|()| true),
-        }
+        self.attempt_wait().map(|blocked| blocked.is_none())
     }
-    pub fn subscribe(&self, signal: &Arc<IoSignal>) -> IoSubscription {
-        EpollBlocked::new(self.live.gate.clone(), Some(self._files[0].clone())).subscribe(signal)
+    /// A nested update may wait on a different graph after an FD transfer.
+    /// Return that exact object, retaining both original files on the call.
+    pub fn attempt_wait(&self) -> Result<Option<EpollBlocked>> {
+        let blocked = |gate| Ok(Some(EpollBlocked::new(gate, Some(self._files[0].clone()))));
+        let Some(_permit) = self.live.gate.try_enter() else {
+            return blocked(self.live.gate.clone());
+        };
+        if let Some(child) = self.target.nested() {
+            let joined = match epoll_graph::Graph::join(&self.live.graph, &child.graph) {
+                Ok(permit) => permit,
+                Err(gate) => return blocked(gate),
+            };
+            if self.op == 1 {
+                joined.validate(&self.live, &child)?;
+            }
+            self.live.update_index(self)?;
+        } else {
+            self.live.update_index(self)?;
+        }
+        self.live.publish();
+        Ok(None)
     }
 }
 impl SharedFd {

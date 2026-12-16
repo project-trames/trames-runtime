@@ -441,6 +441,7 @@ impl Vfs {
                 landlock_denied: 0,
                 link_credentials: None,
                 file_authority: Default::default(),
+                epoll_parents: Default::default(),
                 tcp_publication: Default::default(),
                 socket_control: None,
                 control: None,

@@ -670,7 +670,7 @@ impl Vfs {
                         return Some(());
                     };
                     for (_, state, target) in live.snapshot().iter() {
-                        if state.lock().unwrap().armed {
+                        if state.state.get().armed {
                             if let Some(target) = target.original_open() {
                                 visit(&target.borrow(), rings)?;
                             }

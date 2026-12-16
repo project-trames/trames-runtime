@@ -5,49 +5,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 struct Identity(AtomicBool);
 
-/// unix_bind's per-socket exclusion survives a FUSE daemon wait. Scheduler
-/// callers subscribe and release their execution slot; standalone embeddings
-/// retain the ordinary blocking API without a helper thread.
-#[derive(Default)]
-pub(crate) struct BindLock {
-    busy: AtomicBool,
-    changed: Arc<Readiness>,
-    wait: std::sync::Mutex<()>,
-    condition: std::sync::Condvar,
-}
-pub(crate) struct BindLease(Arc<BindLock>);
-impl BindLock {
-    pub(crate) fn try_enter(self: &Arc<Self>) -> Option<BindLease> {
-        self.busy
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .ok()
-            .map(|_| BindLease(self.clone()))
-    }
-    pub(super) fn enter(self: &Arc<Self>) -> BindLease {
-        let mut wait = self.wait.lock().unwrap();
-        loop {
-            if let Some(lease) = self.try_enter() {
-                return lease;
-            }
-            wait = self.condition.wait(wait).unwrap();
-        }
-    }
-    pub(crate) fn ready(&self) -> bool {
-        !self.busy.load(Ordering::Acquire)
-    }
-    pub(crate) fn subscribe(&self, signal: &Arc<IoSignal>) -> IoSubscription {
-        self.changed.subscribe(signal)
-    }
-}
-impl Drop for BindLease {
-    fn drop(&mut self) {
-        let wait = self.0.wait.lock().unwrap();
-        self.0.busy.store(false, Ordering::Release);
-        self.0.condition.notify_all();
-        drop(wait);
-        self.0.changed.notify_atomic();
-    }
-}
+pub(crate) use crate::operation::{Gate as BindLock, Permit as BindLease};
 
 #[derive(Clone, Default)]
 pub(crate) struct PathBinding(alloc::sync::Weak<Identity>);

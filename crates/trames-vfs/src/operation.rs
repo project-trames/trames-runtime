@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Operation ownership for epoll delivery, topology and Unix bind. A
+//! permit is transferable and contains neither a borrow nor a stack address.
+use super::*;
+
+#[derive(Default)]
+pub(crate) struct Gate {
+    state: trames_kernel_files::operation::Admission,
+    #[cfg(not(target_os = "none"))]
+    blocking: std::sync::Mutex<()>,
+    #[cfg(not(target_os = "none"))]
+    available: std::sync::Condvar,
+    changed: Arc<Readiness>,
+}
+pub(crate) struct Permit(Arc<Gate>);
+impl Gate {
+    pub(crate) fn try_enter(self: &Arc<Self>) -> Option<Permit> {
+        self.state.enter().then(|| Permit(self.clone()))
+    }
+    pub(crate) fn ready(&self) -> bool {
+        self.state.available()
+    }
+    pub(crate) fn subscribe(&self, signal: &Arc<IoSignal>) -> IoSubscription {
+        let subscription = self.changed.subscribe(signal);
+        if self.ready() {
+            signal.notify();
+        }
+        subscription
+    }
+    /// Synchronous embedders have no executor to receive a parked call. Wait
+    /// on this original object; source workers use enter/subscribe instead.
+    #[cfg(not(target_os = "none"))]
+    pub(crate) fn enter_blocking(self: &Arc<Self>) -> Permit {
+        if let Some(permit) = self.try_enter() {
+            return permit;
+        }
+        let mut lock = self.blocking.lock().unwrap();
+        while !self.state.enter_or_park() {
+            lock = self.available.wait(lock).unwrap();
+        }
+        Permit(self.clone())
+    }
+}
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let blocking = self.0.state.release();
+        #[cfg(target_os = "none")]
+        debug_assert!(!blocking);
+        #[cfg(not(target_os = "none"))]
+        if blocking {
+            // Complete the handshake with the synchronous caller's wait.
+            // An executor subscriber uses the separate readiness RMW below.
+            let _lock = self.0.blocking.lock().unwrap();
+            self.0.available.notify_one();
+        }
+        self.0.changed.notify_atomic();
+    }
+}
+#[cfg(target_os = "none")]
+impl trames_shared::ResourceWait for Gate {
+    fn ready(&self) -> bool {
+        Gate::ready(self)
+    }
+    fn subscribe(&self, signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
+        vec![Gate::subscribe(self, signal)]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    #[test]
+    fn executor_admission_does_not_enter_the_embedding_mutex() {
+        let gate = Arc::new(Gate::default());
+        let _locked = gate.blocking.lock().unwrap();
+        let permit = gate.try_enter().unwrap();
+        assert!(gate.try_enter().is_none());
+        drop(permit);
+        assert!(gate.try_enter().is_some());
+    }
+
+    #[test]
+    fn blocking_callers_and_executor_subscribers_share_one_original_gate() {
+        struct Wake;
+        impl IoWake for Wake {
+            fn wake_io(&self, _: &Arc<IoSignal>) {}
+        }
+        let gate = Arc::new(Gate::default());
+        let inside = AtomicBool::new(false);
+        let start = std::sync::Barrier::new(5);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let (gate, tx, inside, start) = (gate.clone(), tx.clone(), &inside, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..2048 {
+                        let _permit = gate.enter_blocking();
+                        assert!(!inside.swap(true, Relaxed));
+                        assert!(inside.swap(false, Relaxed));
+                    }
+                    tx.send(()).unwrap();
+                });
+            }
+            start.wait();
+            let target: Arc<dyn IoWake> = Arc::new(Wake);
+            for _ in 0..4096 {
+                if let Some(_permit) = gate.try_enter() {
+                    assert!(!inside.swap(true, Relaxed));
+                    assert!(inside.swap(false, Relaxed));
+                } else {
+                    let signal = IoSignal::new(1, Arc::downgrade(&target));
+                    let _sub = gate.subscribe(&signal);
+                    // A scheduler can also cancel and drop this registration.
+                }
+            }
+            for _ in 0..4 {
+                rx.recv_timeout(core::time::Duration::from_secs(10))
+                    .unwrap();
+            }
+        });
+        let permit = gate.try_enter().unwrap();
+        let target: Arc<dyn IoWake> = Arc::new(Wake);
+        let signal = IoSignal::new(1, Arc::downgrade(&target));
+        let _sub = gate.subscribe(&signal);
+        assert!(!signal.ready());
+        drop(permit);
+        assert!(signal.ready());
+    }
+}

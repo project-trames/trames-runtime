@@ -422,6 +422,7 @@ impl Vfs {
                 query.enumerate = enumerate;
                 query.content = false;
                 let runtime = proc_file::PublishedGlobal(original).observe(query);
+                self.next_open.epoll_limits.initialize(runtime.memory_limit);
                 self.pseudo.borrow_mut().runtime = runtime;
             }
             return Ok(());
@@ -471,6 +472,7 @@ impl Vfs {
         query.content = false;
         query.retained = binding.as_ref().map(|p| &p.target);
         let runtime = source.observe(query);
+        self.next_open.epoll_limits.initialize(runtime.memory_limit);
         self.pseudo.borrow_mut().runtime = runtime;
         self.source_observed.set(Some(Observation {
             fields: demand,

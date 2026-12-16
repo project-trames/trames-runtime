@@ -1517,6 +1517,7 @@ impl Vfs {
             identities.retain(|key, _| entries.contains_key(key));
         }
         pseudo.enabled = true;
+        self.next_open.epoll_limits.initialize(runtime.memory_limit);
         pseudo.runtime = runtime;
     }
     pub fn set_process_context(&mut self, pid: u32) {
@@ -1855,6 +1856,7 @@ impl Vfs {
                     landlock_denied: 0,
                     link_credentials: None,
                     file_authority: Default::default(),
+                    epoll_parents: Default::default(),
                     tcp_publication: Default::default(),
                     socket_control: None,
                     control: None,
@@ -2244,7 +2246,7 @@ impl Vfs {
             b"/sys/class/block" | b"/sys/devices/virtual/block" | b"/sys/devices/virtual/block/vda" |
             b"/sys/devices/virtual/block/vda/vda1" | b"/sys/devices/virtual/block/vda/queue" |
             b"/sys/dev" | b"/sys/dev/block" | b"/dev/block" | b"/proc/fs" | b"/proc/sys" |
-            b"/proc/sys/kernel" | b"/proc/sys/kernel/yama" | b"/proc/sys/kernel/keys" | b"/proc/sys/kernel/random" | b"/proc/sys/fs" | b"/proc/sys/vm" | b"/proc/sys/user" | b"/proc/sys/net" |
+            b"/proc/sys/kernel" | b"/proc/sys/kernel/yama" | b"/proc/sys/kernel/keys" | b"/proc/sys/kernel/random" | b"/proc/sys/fs" | b"/proc/sys/fs/epoll" | b"/proc/sys/vm" | b"/proc/sys/user" | b"/proc/sys/net" |
             b"/proc/sys/net/core" | b"/proc/sys/net/ipv4" | b"/dev/pts" => return Ok(directory()),
             b"/dev/tty" => return Ok(Some((Content::Terminal, 0o20666))),
             b"/sys/devices/system/cpu/online"|b"/sys/devices/system/cpu/possible"|b"/sys/devices/system/cpu/present"=>return Ok(regular(cpu_topology::list(r.cpu_count).into_bytes())),
@@ -2353,6 +2355,7 @@ impl Vfs {
                 return Ok(sysctl::Protection::at(name).map(|kind| (file(format!("{}\n", self.namei_policy.get(kind)).into_bytes()), 0o100644)));
             }
             b"/proc/sys/fs/mount-max" => return Ok(Some((file(format!("{}\n", self.mount_limit()).into_bytes()), 0o100644))),
+            epoll::quota::PATH => return Ok(Some((file(format!("{}\n", self.next_open.epoll_limits.get()).into_bytes()), 0o100644))),
             b"/proc/sys/fs/nr_open" => return Ok(Some((file(format!("{}\n", self.descriptor_ceiling().get()).into_bytes()), 0o100644))),
             b"/proc/sys/fs/suid_dumpable" => return Ok(regular(b"0\n".to_vec())),
             b"/proc/sys/fs/file-max" => return Ok(regular(format!("{}\n", task_limit * MAX_FDS as usize).into_bytes())),
@@ -3215,7 +3218,9 @@ impl Vfs {
             .map(|s| s.as_bytes().to_vec())
             .collect(),
             b"/proc/sys/kernel/random" => vec![b"uuid".to_vec(), b"boot_id".to_vec()],
+            b"/proc/sys/fs/epoll" => vec![b"max_user_watches".to_vec()],
             b"/proc/sys/fs" => vec![
+                b"epoll".to_vec(),
                 b"protected_hardlinks".to_vec(),
                 b"protected_symlinks".to_vec(),
                 b"protected_fifos".to_vec(),

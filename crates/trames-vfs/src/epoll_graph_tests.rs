@@ -155,14 +155,15 @@ fn nested_graph_churn_and_flat_mod_do_not_lock_recursive_watch_state() {
 }
 
 #[test]
-fn original_interest_index_has_one_capacity_for_nested_and_flat_watches() {
+fn explicit_per_user_limit_covers_nested_and_flat_interests_beyond_1024() {
     let mut v = Vfs::default();
     v.set_descriptor_limit(4096);
+    v.next_open.epoll_limits.set(1026);
     let root = v.epoll_create(0).unwrap();
     let child = v.epoll_create(0).unwrap();
     v.epoll_ctl(root, 1, child, 1, 1).unwrap();
     let mut events = Vec::new();
-    for i in 0..1023 {
+    for i in 0..1025 {
         let event = v.eventfd(0, 0).unwrap();
         v.epoll_ctl(root, 1, event, 1, i).unwrap();
         events.push(event);
@@ -172,7 +173,14 @@ fn original_interest_index_has_one_capacity_for_nested_and_flat_watches() {
         v.direct_descriptors().epoll_control(root, 1, extra, 1, 5),
         Some(Err(Errno(28)))
     );
-    v.close(events.pop().unwrap()).unwrap();
+    let event = events.pop().unwrap();
+    let other = v.epoll_create(0).unwrap();
+    assert_eq!(v.epoll_ctl(other, 1, event, 1, 0), Err(Errno(28)));
+    assert_eq!(v.epoll_ctl(root, 1, event, 1, 0), Err(Errno(17)));
+    let alias = v.dup(event, 0, false).unwrap();
+    v.close(event).unwrap();
+    assert_eq!(v.epoll_ctl(other, 1, alias, 1, 0), Err(Errno(28)));
+    v.close(alias).unwrap();
     assert_eq!(
         v.direct_descriptors().epoll_control(root, 1, extra, 1, 5),
         Some(Ok(()))
@@ -226,4 +234,125 @@ fn nested_signalfd_uses_waiting_callers_signal_reader_without_a_frozen_owner_tab
         .epoll_wait(1)
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn epoll_creator_quota_follows_original_files_and_ignores_stale_snapshots() {
+    let mut v = Vfs::default();
+    v.next_open.epoll_limits.set(1);
+    let first = v.epoll_create(0).unwrap();
+    let second = v.epoll_create(0).unwrap();
+    let event = v.eventfd(1, 0).unwrap();
+    let other = v.eventfd(1, 0).unwrap();
+    let mut receiver = v.clone();
+    receiver.credentials = Credentials::user(1001, 1001);
+    let foreign = receiver.epoll_create(0).unwrap();
+    receiver.epoll_ctl(first, 1, event, 1, 9).unwrap();
+    assert_eq!(v.epoll_ctl(second, 1, other, 1, 1), Err(Errno(28)));
+    receiver.epoll_ctl(foreign, 1, other, 1, 1).unwrap();
+    let ctl = v.prepare_epoll_control(first, 3, event, 1, 10).unwrap();
+    let snapshot = ctl.live.snapshot();
+    ctl.run_blocking().unwrap();
+    drop(ctl);
+    receiver.close(first).unwrap();
+    assert_eq!(v.epoll_ctl(second, 1, event, 1, 2), Err(Errno(28)));
+    v.close(first).unwrap();
+    assert!(!snapshot[0].1.state.get().armed);
+    v.epoll_ctl(second, 1, event, 1, 2).unwrap();
+    v.epoll_ctl(second, 2, event, 0, 0).unwrap();
+    v.epoll_ctl(second, 1, other, 1, 3).unwrap();
+    assert_eq!(
+        v.epoll_wait(second, 1, |_, _| Ok(None)).unwrap(),
+        vec![(1, 3)]
+    );
+}
+
+#[test]
+fn epoll_graph_wait_tracks_busy_resource_and_never_publishes_a_partial_edge() {
+    struct Wake;
+    impl IoWake for Wake {
+        fn wake_io(&self, _: &Arc<IoSignal>) {}
+    }
+    let mut v = Vfs::default();
+    v.next_open.epoll_limits.set(1);
+    let source = v.epoll_create(0).unwrap();
+    let child = v.epoll_create(0).unwrap();
+    let call = v.prepare_epoll_control(source, 1, child, 1, 42).unwrap();
+    let graph = &call.live.graph;
+    let held = epoll_graph::Graph::join(graph, graph).ok().unwrap();
+    let busy = call.attempt_wait().unwrap().unwrap();
+    assert!(call.live.gate.ready() && call.live.snapshot().is_empty());
+    let task: Arc<dyn IoWake> = Arc::new(Wake);
+    let signal = IoSignal::new(1, Arc::downgrade(&task));
+    let _listener = busy.subscribe(&signal);
+    assert!(!signal.ready());
+    drop(held);
+    assert!(signal.ready());
+    signal.reset();
+    let _late = busy.subscribe(&signal);
+    assert!(signal.ready());
+    assert!(call.attempt().unwrap());
+    assert_eq!(call.live.snapshot().len(), 1);
+}
+
+#[test]
+fn epoll_sysctl_is_shared_permission_checked_and_does_not_evict_existing_watches() {
+    let mut v = Vfs::default();
+    v.set_runtime_info(
+        1,
+        RuntimeInfo {
+            memory_limit: 25 * 4096 * 10,
+            ..Default::default()
+        },
+    );
+    let fd = v.open_at(AT_FDCWD, quota::PATH, 2, 0).unwrap();
+    assert_eq!(v.pread(fd, 64, 0).unwrap(), b"222\n");
+    let mut child = v.clone();
+    child.unshare_user().unwrap();
+    assert_eq!(child.pwrite(fd, b"9", 0), Err(Errno(13)));
+    assert_eq!(v.pwrite(fd, b"bogus", 0), Err(Errno(22)));
+    assert_eq!(v.write(fd, b"0x1\n"), Ok(4));
+    assert_eq!(v.write(fd, b"900"), Ok(3));
+    assert_eq!(child.pread(fd, 64, 0).unwrap(), b"1\n");
+    let ep = v.epoll_create(0).unwrap();
+    let a = v.eventfd(1, 0).unwrap();
+    let b = v.eventfd(1, 0).unwrap();
+    v.epoll_ctl(ep, 1, a, 1, 0).unwrap();
+    v.pwrite(fd, b"0", 0).unwrap();
+    v.epoll_ctl(ep, 3, a, 1, 99).unwrap();
+    assert_eq!(v.epoll_wait(ep, 2, |_, _| Ok(None)).unwrap(), vec![(1, 99)]);
+    assert_eq!(v.epoll_ctl(ep, 1, b, 1, 0), Err(Errno(28)));
+    v.epoll_ctl(ep, 2, a, 0, 0).unwrap();
+    assert_eq!(v.epoll_ctl(ep, 1, b, 1, 0), Err(Errno(28)));
+    v.pwrite(fd, b"2", 0).unwrap();
+    v.epoll_ctl(ep, 1, b, 1, 0).unwrap();
+}
+
+#[test]
+fn epoll_dup_watch_survives_number_reuse_until_the_last_original_close() {
+    let mut v = Vfs::default();
+    v.set_descriptor_limit(2048);
+    let ep = v.epoll_create(0).unwrap();
+    let fd = v.eventfd(0, 0).unwrap();
+    let mut copies: Vec<_> = (0..1100).map(|_| v.dup(fd, 0, false).unwrap()).collect();
+    for &copy in &copies {
+        v.epoll_ctl(ep, 1, copy, 1, copy as u64).unwrap();
+    }
+    let last = copies.pop().unwrap();
+    v.close(last).unwrap();
+    let fresh = v.eventfd(0, 0).unwrap();
+    assert_eq!(fresh, last);
+    v.epoll_ctl(ep, 1, fresh, 1, 9999).unwrap();
+    v.write(fd, &1u64.to_le_bytes()).unwrap();
+    assert_eq!(v.epoll_wait(ep, 1101, |_, _| Ok(None)).unwrap().len(), 1100);
+    for copy in copies {
+        v.close(copy).unwrap();
+    }
+    v.close(fd).unwrap();
+    assert!(v.epoll_wait(ep, 1101, |_, _| Ok(None)).unwrap().is_empty());
+    v.write(fresh, &1u64.to_le_bytes()).unwrap();
+    assert_eq!(
+        v.epoll_wait(ep, 1101, |_, _| Ok(None)).unwrap(),
+        vec![(1, 9999)]
+    );
 }

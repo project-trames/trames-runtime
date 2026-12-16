@@ -126,7 +126,7 @@ impl Vfs {
                 None => return query.defer(),
             }
         } else {
-            socket.bind_lock.enter()
+            socket.bind_lock.for_caller()?
         };
         self.local_bind_entered(socket, bytes)
     }

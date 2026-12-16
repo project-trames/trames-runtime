@@ -36,6 +36,24 @@ pub(super) fn holding<T: Send + Sync + 'static>(
     }))
 }
 
+impl crate::operation::Gate {
+    /// Synchronous VFS adapters use this only before their first effect.
+    /// Executor callers keep their captured operation and subscribe directly.
+    pub(crate) fn for_caller(self: &Arc<Self>) -> crate::Result<crate::operation::Permit> {
+        #[cfg(not(target_os = "none"))]
+        {
+            Ok(self.enter_blocking())
+        }
+        #[cfg(target_os = "none")]
+        {
+            self.try_enter().ok_or_else(|| self.pending())
+        }
+    }
+    #[cfg(target_os = "none")]
+    pub(crate) fn pending(self: &Arc<Self>) -> Errno {
+        memory_error(trames_memory::PageWait::resource(self.clone()).fault(0))
+    }
+}
 pub(super) struct Pending {
     pub wait: Arc<PageWait>,
     pub progress: usize,

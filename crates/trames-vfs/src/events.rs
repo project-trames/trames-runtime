@@ -323,7 +323,7 @@ impl Vfs {
         if flags & !O_CLOEXEC != 0 {
             return Err(Errno(22));
         }
-        let shared = epoll::LiveEpoll::new(self.next_open.epolls.clone());
+        let shared = epoll::LiveEpoll::new(&self.next_open, self.credentials.uid);
         self.anonymous(flags, Anonymous::Epoll(shared))
     }
     pub fn epoll_ctl(&self, fd: u32, op: u32, target: u32, events: u32, data: u64) -> Result<()> {
@@ -481,7 +481,7 @@ impl Vfs {
                 return false;
             };
             live.snapshot().iter().any(|(_, state, target)| {
-                if !state.lock().unwrap().armed {
+                if !state.state.get().armed {
                     return false;
                 }
                 let Some(open) = target.original_open() else {
@@ -616,11 +616,13 @@ impl Vfs {
         let Some(_traversal) = epoll::Traversal::enter(&live) else {
             return Ok(Vec::new());
         };
-        let _permit = live.gate.enter().ok_or(Errno(11))?;
-        let mut cursor = live.cursor.lock().unwrap();
+        // This immediate probe can be issued by the owner of a suspended
+        // copy. Waiting here would prevent that same caller cancelling it.
+        let _permit = live.gate.try_enter().ok_or(Errno(11))?;
+        let cursor = live.cursor.get();
         let watches = live.snapshot();
         let mut result = Vec::new();
-        for (key, state, target) in epoll::ordered(&watches, *cursor) {
+        for (key, state, target) in epoll::ordered(&watches, cursor) {
             if let Some((event, epoch)) = epoll::inspect(
                 trames_kernel_files::epoll::Scan::Consume,
                 state,
@@ -636,7 +638,7 @@ impl Vfs {
                     }
                 }
                 result.push(event);
-                *cursor = Some(*key);
+                live.cursor.replace(Some(*key));
                 if result.len() == max {
                     break;
                 }
@@ -859,6 +861,7 @@ pub(super) fn mounted_resource_descriptor_with_link_credentials(
                 landlock_denied: 0,
                 link_credentials,
                 file_authority: Default::default(),
+                epoll_parents: Default::default(),
                 tcp_publication: Default::default(),
                 socket_control: None,
                 control,

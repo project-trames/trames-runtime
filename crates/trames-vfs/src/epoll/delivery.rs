@@ -2,48 +2,13 @@
 //! Original epoll mutex custody across faultable event copies. These permits
 //! belong to an operation, not an OS thread, and never keep a CPU slot blocked.
 use super::*;
+use crate::operation::Permit;
 
-#[derive(Default)]
-pub(crate) struct Gate {
-    state: trames_kernel_files::epoll::Admission,
-    blocking: Mutex<()>,
-    available: std::sync::Condvar,
-    changed: Arc<Readiness>,
-}
-pub(crate) struct Permit(Arc<Gate>);
-impl Gate {
-    pub(crate) fn enter(self: &Arc<Self>) -> Option<Permit> {
-        self.state.enter().then(|| Permit(self.clone()))
-    }
-    /// Synchronous embedders have no executor to receive a parked call. Wait
-    /// on this original object; source workers use enter/subscribe instead.
-    pub(crate) fn enter_blocking(self: &Arc<Self>) -> Permit {
-        if let Some(permit) = self.enter() {
-            return permit;
-        }
-        let mut lock = self.blocking.lock().unwrap();
-        while !self.state.enter_or_park() {
-            lock = self.available.wait(lock).unwrap();
-        }
-        Permit(self.clone())
-    }
-}
-impl Drop for Permit {
-    fn drop(&mut self) {
-        if self.0.state.release() {
-            // Complete the handshake with the synchronous caller's wait.
-            // An executor subscriber uses the separate readiness RMW below.
-            let _lock = self.0.blocking.lock().unwrap();
-            self.0.available.notify_one();
-        }
-        self.0.changed.notify_atomic();
-    }
-}
 /// A mutex wait on an actual original epoll, including the original nested
 /// file reference. Subscription precedes the executor's deciding retry.
 #[derive(Clone)]
 pub struct EpollBlocked {
-    gate: Arc<Gate>,
+    pub(super) gate: Arc<Gate>,
     _file: Option<SharedFd>,
 }
 impl EpollBlocked {
@@ -51,11 +16,7 @@ impl EpollBlocked {
         Self { gate, _file: file }
     }
     pub fn subscribe(&self, signal: &Arc<IoSignal>) -> IoSubscription {
-        let subscription = self.gate.changed.subscribe(signal);
-        if self.gate.state.available() {
-            signal.notify();
-        }
-        subscription
+        self.gate.subscribe(signal)
     }
 }
 /// Scoped epoll observations for poll/select. All epoll mutexes are admitted
@@ -93,7 +54,7 @@ impl EpollObservations {
         for (live, file, _) in self.nodes.values() {
             let permit = live
                 .gate
-                .enter()
+                .try_enter()
                 .ok_or_else(|| EpollBlocked::new(live.gate.clone(), file.clone()))?;
             permits.push((permit, file.clone()));
         }
@@ -117,7 +78,7 @@ impl Drop for EpollObservations {
 
 struct Event {
     key: (u32, u64),
-    state: Arc<Mutex<events::WatchState>>,
+    state: Arc<Interest>,
     epoch: [u64; 2],
     ready: u16,
     data: u64,
@@ -180,7 +141,7 @@ impl EpollDelivery {
             return Ok(());
         }
         if self.permit.is_none() {
-            self.permit = Some(self.live.gate.enter().ok_or_else(|| {
+            self.permit = Some(self.live.gate.try_enter().ok_or_else(|| {
                 EpollBlocked::new(self.live.gate.clone(), self.original.shared_file())
             })?);
         }
@@ -195,7 +156,7 @@ impl EpollDelivery {
         if owner.is_none() && !self.original.epoll_has_providers() {
             return Err(EpollPrepareError::Owner);
         }
-        let cursor = *self.live.cursor.lock().unwrap();
+        let cursor = self.live.cursor.get();
         let snapshot = self.live.snapshot();
         let mut events = Vec::new();
         for (key, state, resource) in ordered(&snapshot, cursor) {
@@ -273,9 +234,8 @@ impl EpollDelivery {
         for event in &events[self.committed..count] {
             event
                 .state
-                .lock()
-                .unwrap()
-                .observe(event.ready, event.epoch);
+                .state
+                .with(|state| state.observe(event.ready, event.epoch));
             match &event.target {
                 Target::Direct(fd) => fd.acknowledge(event.epoch),
                 Target::Original(file) => {
@@ -287,7 +247,7 @@ impl EpollDelivery {
                     }
                 }
             }
-            *self.live.cursor.lock().unwrap() = Some(event.key);
+            self.live.cursor.replace(Some(event.key));
         }
         self.committed = count;
     }
@@ -295,70 +255,5 @@ impl EpollDelivery {
 impl Drop for EpollDelivery {
     fn drop(&mut self) {
         drop(self.permit.take());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
-
-    #[test]
-    fn executor_admission_does_not_enter_the_embedding_mutex() {
-        let gate = Arc::new(Gate::default());
-        let _locked = gate.blocking.lock().unwrap();
-        let permit = gate.enter().unwrap();
-        assert!(gate.enter().is_none());
-        drop(permit);
-        assert!(gate.enter().is_some());
-    }
-
-    #[test]
-    fn blocking_callers_and_executor_subscribers_share_one_original_gate() {
-        struct Wake;
-        impl IoWake for Wake {
-            fn wake_io(&self, _: &Arc<IoSignal>) {}
-        }
-        let gate = Arc::new(Gate::default());
-        let inside = AtomicBool::new(false);
-        let start = std::sync::Barrier::new(5);
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                let (gate, tx, inside, start) = (gate.clone(), tx.clone(), &inside, &start);
-                scope.spawn(move || {
-                    start.wait();
-                    for _ in 0..2048 {
-                        let _permit = gate.enter_blocking();
-                        assert!(!inside.swap(true, Relaxed));
-                        assert!(inside.swap(false, Relaxed));
-                    }
-                    tx.send(()).unwrap();
-                });
-            }
-            start.wait();
-            let target: Arc<dyn IoWake> = Arc::new(Wake);
-            for _ in 0..4096 {
-                if let Some(_permit) = gate.enter() {
-                    assert!(!inside.swap(true, Relaxed));
-                    assert!(inside.swap(false, Relaxed));
-                } else {
-                    let signal = IoSignal::new(1, Arc::downgrade(&target));
-                    let _sub = EpollBlocked::new(gate.clone(), None).subscribe(&signal);
-                    // A scheduler can also cancel and drop this registration.
-                }
-            }
-            for _ in 0..4 {
-                rx.recv_timeout(core::time::Duration::from_secs(10))
-                    .unwrap();
-            }
-        });
-        let permit = gate.enter().unwrap();
-        let target: Arc<dyn IoWake> = Arc::new(Wake);
-        let signal = IoSignal::new(1, Arc::downgrade(&target));
-        let _sub = EpollBlocked::new(gate.clone(), None).subscribe(&signal);
-        assert!(!signal.ready());
-        drop(permit);
-        assert!(signal.ready());
     }
 }

@@ -1,113 +1,93 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Original nested-interest topology. Only nested-edge transactions take this
-//! gate; flat controls, readiness, data I/O and CPU execution do not.
+//! Serialize only nested interest changes in connected epoll graphs.
+//! A failed join returns the precise wait source before editing either index.
 use super::*;
-use alloc::sync::Weak;
-use std::sync::Mutex;
+use crate::operation::{Gate, Permit};
 
 #[derive(Default)]
-pub(super) struct Graph(Mutex<State>);
-#[derive(Default)]
-struct State {
-    parent: Option<Arc<Graph>>,
-    nodes: Vec<Weak<epoll::LiveEpoll>>,
+pub(super) struct Graph {
+    parent: trames_shared::Published<Arc<Graph>>,
+    gate: Arc<Gate>,
+}
+pub(super) struct Joined {
+    _first: Permit,
+    _second: Option<Permit>,
 }
 impl Graph {
     fn root(graph: &Arc<Self>) -> Arc<Self> {
         let mut graph = graph.clone();
-        loop {
-            let parent = graph.0.lock().unwrap().parent.clone();
-            match parent {
-                Some(parent) => graph = parent,
-                None => return graph,
-            }
+        while let Some(parent) = graph.parent.get() {
+            graph = parent.clone();
         }
+        graph
     }
-    /// Foreign original descriptor graphs can meet through real FD transfers.
-    /// Join those topology resources, with ordered root locks and weak nodes;
-    /// no host-global registry, synthetic exclusion or lifetime cycle is added.
-    fn joined<T>(
-        a: &Arc<Self>,
-        b: &Arc<Self>,
-        operation: impl FnOnce(&mut Vec<Weak<epoll::LiveEpoll>>) -> T,
-    ) -> T {
+    pub(super) fn join(a: &Arc<Self>, b: &Arc<Self>) -> core::result::Result<Joined, Arc<Gate>> {
         loop {
             let mut a = Self::root(a);
             let mut b = Self::root(b);
-            if Arc::ptr_eq(&a, &b) {
-                let mut state = a.0.lock().unwrap();
-                if state.parent.is_some() {
-                    continue;
-                }
-                return operation(&mut state.nodes);
-            }
             if Arc::as_ptr(&a) > Arc::as_ptr(&b) {
                 core::mem::swap(&mut a, &mut b);
             }
-            let mut first = a.0.lock().unwrap();
-            let mut second = b.0.lock().unwrap();
-            if first.parent.is_some() || second.parent.is_some() {
+            let first = a.gate.try_enter().ok_or_else(|| a.gate.clone())?;
+            let second = if Arc::ptr_eq(&a, &b) {
+                None
+            } else {
+                Some(b.gate.try_enter().ok_or_else(|| b.gate.clone())?)
+            };
+            // A competing join completed while discovering the roots. Each
+            // retry follows a newly published parent and never spins on a holder.
+            if a.parent.get().is_some() || b.parent.get().is_some() {
                 continue;
             }
-            first.nodes.append(&mut second.nodes);
-            second.parent = Some(a.clone());
-            return operation(&mut first.nodes);
+            if second.is_some() {
+                assert!(b.parent.set(a.clone()).is_ok());
+            }
+            return Ok(Joined {
+                _first: first,
+                _second: second,
+            });
         }
     }
-    pub(super) fn register(graph: &Arc<Self>, node: &Arc<epoll::LiveEpoll>) {
-        Self::joined(graph, graph, |nodes| {
-            nodes.retain(|node| node.strong_count() != 0);
-            nodes.push(Arc::downgrade(node));
-        });
-    }
-    pub(super) fn change<T>(
+}
+impl Joined {
+    pub(super) fn validate(
+        &self,
         source: &Arc<epoll::LiveEpoll>,
         target: &Arc<epoll::LiveEpoll>,
-        add: bool,
-        operation: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
-        Self::joined(&source.graph, &target.graph, |nodes| {
-            if add {
-                fn height(
-                    node: &Arc<epoll::LiveEpoll>,
-                    source: &Arc<epoll::LiveEpoll>,
-                    target: &Arc<epoll::LiveEpoll>,
-                    active: &mut alloc::collections::BTreeSet<usize>,
-                    memo: &mut BTreeMap<usize, usize>,
-                ) -> Result<usize> {
-                    let id = Arc::as_ptr(node) as usize;
-                    if let Some(height) = memo.get(&id) {
-                        return Ok(*height);
-                    }
-                    if !active.insert(id) {
-                        return Err(Errno(40));
-                    }
-                    let mut depth = 1;
-                    for child in node
-                        .children()
-                        .into_iter()
-                        .chain(Arc::ptr_eq(node, source).then(|| target.clone()))
-                    {
-                        depth = depth.max(1 + height(&child, source, target, active, memo)?);
-                        if depth > 5 {
-                            return Err(Errno(40));
-                        }
-                    }
-                    active.remove(&id);
-                    memo.insert(id, depth);
-                    Ok(depth)
-                }
-                let mut memo = BTreeMap::new();
-                let mut active = alloc::collections::BTreeSet::new();
-                for node in nodes
-                    .iter()
-                    .filter_map(Weak::upgrade)
-                    .filter(|node| node.live())
-                {
-                    height(&node, source, target, &mut active, &mut memo)?;
-                }
+    ) -> Result<()> {
+        // Only paths through the new edge can become longer. Walk both
+        // directions from its endpoints, never unrelated epoll instances.
+        fn height(
+            node: &Arc<epoll::LiveEpoll>,
+            forbidden: &Arc<epoll::LiveEpoll>,
+            upwards: bool,
+            depth: usize,
+            memo: &mut BTreeMap<usize, usize>,
+        ) -> Result<usize> {
+            if Arc::ptr_eq(node, forbidden) || depth > 5 {
+                return Err(Errno(40));
             }
-            operation()
-        })
+            let id = Arc::as_ptr(node) as usize;
+            if let Some(saved) = memo.get(&id) {
+                return Ok(*saved);
+            }
+            let mut longest = 1;
+            let adjacent = if upwards {
+                node.parents()
+            } else {
+                node.children()
+            };
+            for next in adjacent {
+                longest = longest.max(1 + height(&next, forbidden, upwards, depth + 1, memo)?);
+            }
+            memo.insert(id, longest);
+            Ok(longest)
+        }
+        let above = height(source, target, true, 1, &mut BTreeMap::new())?;
+        let below = height(target, source, false, 1, &mut BTreeMap::new())?;
+        if above + below > 5 {
+            return Err(Errno(40));
+        }
+        Ok(())
     }
 }

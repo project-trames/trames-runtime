@@ -1,36 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Per-instance delivery admission and Linux epoll interest state. The
 //! executor owns the operation across copy faults, never a borrowed guard.
+pub use crate::operation::Admission;
 use crate::{poll_mask, Errno};
-use core::sync::atomic::{AtomicU8, Ordering};
-
-const OWNED: u8 = 1;
-const BLOCKING: u8 = 2;
-
-/// A delivery, control operation or nested observation can own the instance.
-/// Actual watch storage stays under its own object locks.
-#[derive(Default)]
-pub struct Admission(AtomicU8);
-impl Admission {
-    pub fn enter(&self) -> bool {
-        self.0
-            .compare_exchange(0, OWNED, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-    }
-    /// Called under the embedding wait mutex. Leave the blocking bit on
-    /// acquisition so a woken caller hands off to the next sleeper at release.
-    pub fn enter_or_park(&self) -> bool {
-        self.0.fetch_or(OWNED | BLOCKING, Ordering::Acquire) == 0
-    }
-    /// Readiness hint after registering. Only enter grants ownership.
-    pub fn available(&self) -> bool {
-        self.0.load(Ordering::Relaxed) == 0
-    }
-    #[must_use]
-    pub fn release(&self) -> bool {
-        self.0.swap(0, Ordering::Release) & BLOCKING != 0
-    }
-}
 pub const EXCLUSIVE: u32 = 0x10000000;
 pub fn validate(op: u32, events: u32, old: Option<u32>, nested: bool) -> Result<(), Errno> {
     if !matches!(op, 1..=3) {
@@ -59,6 +31,7 @@ pub enum Scan {
     /// An immediate delivery can acknowledge in place.
     Consume,
 }
+#[derive(Clone, Copy)]
 pub struct WatchState {
     pub events: u32,
     pub data: u64,
