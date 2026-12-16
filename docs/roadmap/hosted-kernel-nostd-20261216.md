@@ -169,6 +169,8 @@
 
 [第 359 批](../validation/common-kernel-hosted-file-transfers-20261216.md)文件传输进度随原请求移动，路径操作用短锁交接，Overlay 并发首次写共享同一份进度，提交只确认本轮已处理的变更。
 
+[第 360 批](../validation/common-kernel-hosted-ofd-status-20261216.md)打开文件的控制对象移除外层读写锁，F_SETFL 和 FIOASYNC 共用原文件上的订阅与状态更新。重复启用沿用首次登记的 fd，重新登记后旧回调不能选择新订阅。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
