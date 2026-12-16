@@ -135,6 +135,12 @@
 
 [第 342 批](../validation/common-kernel-hosted-gateway-ports-20261216.md)网关取消固定的 4096 流和每个发布端口 1024 个 UDP 对端上限，共用临时端口选择规则。
 
+[第 343 批](../validation/common-kernel-hosted-vfs-devices-20261216.md)VFS 共用显示连接、授权与设备接口，图形资源和宿主服务契约可脱离宿主编译，移除连接数硬上限。
+
+[第 344 批](../validation/common-kernel-hosted-vfs-publication-20261216.md)VFS 和 Linux 兼容层共用对象初始化，保证竞争时只由生效对象解锁和提交回写。
+
+[第 345 批](../validation/common-kernel-hosted-file-transaction-20261216.md)文件事务和逻辑长度可直接在两个裸目标构建，写入挂起和回写沿用原有的所有权及唤醒协议。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
