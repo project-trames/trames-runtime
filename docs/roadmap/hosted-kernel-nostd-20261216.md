@@ -141,6 +141,8 @@
 
 [第 345 批](../validation/common-kernel-hosted-file-transaction-20261216.md)文件事务和逻辑长度可直接在两个裸目标构建，写入挂起和回写沿用原有的所有权及唤醒协议。
 
+[第 346 批](../validation/common-kernel-hosted-timerfd-clocks-20261216.md)会话时钟和定时器共用到期计算，修正过去的绝对期限、恢复未读次数及回绕处理。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
