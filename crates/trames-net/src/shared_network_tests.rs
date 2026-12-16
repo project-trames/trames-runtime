@@ -20,7 +20,7 @@ fn dns_reply_wakes_the_retained_native_wait_without_polling_or_a_guest_tick() {
         let mut wait = trames_shared::HostWait::new().unwrap();
         wait.begin();
         let mut notifications = 0;
-        for source in sources {
+        for source in &sources {
             if matches!(source, WaitSource::Local(_)) {
                 let observer = source.open().unwrap();
                 source.drain();
@@ -48,6 +48,23 @@ fn dns_reply_wakes_the_retained_native_wait_without_polling_or_a_guest_tick() {
                 socket.send(bytes, 0, (!connected).then_some(peer)).unwrap();
             });
             wait.wait().unwrap();
+            // An idle observer also wakes to arm the first query deadline.
+            // If that won, drain and recheck before waiting for delivery.
+            if matches!(socket.recv(512, MSG_PEEK), Err(NetError(11))) {
+                // The first HostWait has its own self-wake pending after
+                // dispatching the observer. Use a fresh wait for the reply.
+                let mut wait = trames_shared::HostWait::new().unwrap();
+                wait.begin();
+                for source in &sources {
+                    if matches!(source, WaitSource::Local(_)) {
+                        wait.watch_owned(source.open().unwrap(), false).unwrap();
+                    }
+                }
+                wait.until(start + Duration::from_secs(2));
+                if matches!(socket.recv(512, MSG_PEEK), Err(NetError(11))) {
+                    wait.wait().unwrap();
+                }
+            }
         });
         assert!(
             start.elapsed() < Duration::from_secs(1),

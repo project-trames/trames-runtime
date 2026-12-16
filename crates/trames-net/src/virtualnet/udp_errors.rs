@@ -3,9 +3,14 @@
 use super::*;
 use crate::ExtendedError;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use trames_shared::{
+    queue::{Record as Node, Records},
+    state::Slot,
+};
 
 #[derive(Debug)]
 struct Record {
+    sequence: u64,
     peer: SocketAddr,
     error: ExtendedError,
     data: Vec<u8>,
@@ -16,28 +21,57 @@ impl Record {
     }
 }
 
-#[derive(Debug)]
-struct Queue {
-    enabled: [bool; 2],
-    records: VecDeque<Record>,
+#[derive(Default)]
+struct Family {
+    enabled: bool,
+    records: Records<Record>,
     used: usize,
+}
+struct Queue {
+    families: [Family; 2],
+    next: u64,
     budget: usize,
 }
-#[derive(Debug)]
+impl Queue {
+    // Both families share one receive budget and arrival order. A family can
+    // be detached without walking, filtering or copying the other queue.
+    fn head(&self) -> Option<usize> {
+        let [v4, v6] = &self.families;
+        match (v4.records.front(), v6.records.front()) {
+            (Some(a), Some(b)) => Some(usize::from(
+                a.target.sequence.wrapping_sub(b.target.sequence) as i64 > 0,
+            )),
+            (Some(_), None) => Some(0),
+            (None, Some(_)) => Some(1),
+            _ => None,
+        }
+    }
+    fn available(&self) -> usize {
+        self.budget
+            .saturating_sub(self.families[0].used + self.families[1].used)
+    }
+}
 pub(super) struct Errors {
     pending: AtomicU32,
     queued: AtomicBool,
-    queue: parking_lot::Mutex<Queue>,
+    queue: Slot<Queue>,
+}
+impl core::fmt::Debug for Errors {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Errors")
+            .field("pending", &self.pending)
+            .field("queued", &self.queued)
+            .finish_non_exhaustive()
+    }
 }
 impl Default for Errors {
     fn default() -> Self {
         Self {
             pending: AtomicU32::new(0),
             queued: AtomicBool::new(false),
-            queue: parking_lot::Mutex::new(Queue {
-                enabled: [false; 2],
-                records: VecDeque::new(),
-                used: 0,
+            queue: Slot::new(Queue {
+                families: Default::default(),
+                next: 0,
                 budget: BUFFER,
             }),
         }
@@ -63,19 +97,24 @@ impl Errors {
         }
     }
     pub fn set_budget(&self, bytes: usize) {
-        self.queue.lock().budget = bytes;
+        self.queue.with(|q| q.budget = bytes);
     }
     pub fn enabled(&self, v6: bool) -> bool {
-        self.queue.lock().enabled[usize::from(v6)]
+        self.queue.with(|q| q.families[usize::from(v6)].enabled)
     }
     pub fn enable(&self, v6: bool, enable: bool) {
-        let mut q = self.queue.lock();
-        q.enabled[usize::from(v6)] = enable;
-        if !enable {
-            q.records.retain(|r| r.peer.is_ipv6() != v6);
-            q.used = q.records.iter().map(|r| Record::charge(r.data.len())).sum();
-            self.queued.store(!q.records.is_empty(), Relaxed);
-        }
+        let retired = self.queue.with(|q| {
+            let family = &mut q.families[usize::from(v6)];
+            family.enabled = enable;
+            if enable {
+                return None;
+            }
+            family.used = 0;
+            let detached = core::mem::take(&mut family.records);
+            self.queued.store(q.head().is_some(), Relaxed);
+            Some(detached)
+        });
+        drop(retired);
     }
     fn report(
         &self,
@@ -84,25 +123,46 @@ impl Errors {
         data: &[u8],
         hard_connected: bool,
     ) -> bool {
-        let mut q = self.queue.lock();
+        let index = usize::from(peer.is_ipv6());
+        let charge = Record::charge(data.len());
         let errno = error.errno;
-        if q.enabled[usize::from(peer.is_ipv6())] {
-            let charge = Record::charge(data.len());
-            if charge > q.budget.saturating_sub(q.used) {
+        // Avoid allocating a quote for a disabled or already full queue.
+        let immediate = self.queue.with(|q| {
+            if !q.families[index].enabled {
+                if hard_connected {
+                    self.pending.store(errno, Relaxed);
+                }
+                return Some(hard_connected);
+            }
+            (charge > q.available()).then_some(false)
+        });
+        if let Some(result) = immediate {
+            return result;
+        }
+        let mut prepared = Some(Node::new(Record {
+            sequence: 0,
+            peer,
+            error,
+            data: data.to_vec(),
+        }));
+        self.queue.with(|q| {
+            if q.families[index].enabled {
+                if charge > q.available() {
+                    return false;
+                }
+                let mut node = prepared.take().unwrap();
+                Arc::get_mut(&mut node).unwrap().target.sequence = q.next;
+                q.next = q.next.wrapping_add(1);
+                let family = &mut q.families[index];
+                family.used += charge;
+                family.records.push(node);
+                self.queued.store(true, Relaxed);
+            } else if !hard_connected {
                 return false;
             }
-            q.records.push_back(Record {
-                peer,
-                error,
-                data: data.to_vec(),
-            });
-            q.used += charge;
-            self.queued.store(true, Relaxed);
-        } else if !hard_connected {
-            return false;
-        }
-        self.pending.store(errno, Relaxed);
-        true
+            self.pending.store(errno, Relaxed);
+            true
+        })
     }
     pub fn too_big(&self, peer: SocketAddr, mtu: u32) -> bool {
         self.report(
@@ -120,12 +180,25 @@ impl Errors {
         )
     }
     pub fn receive(&self, count: usize, v6_socket: bool) -> Result<Received> {
-        let mut q = self.queue.lock();
-        let mut record = q.records.pop_front().ok_or(NetError(11))?;
-        q.used -= Record::charge(record.data.len());
-        self.queued.store(!q.records.is_empty(), Relaxed);
-        self.pending
-            .store(q.records.front().map_or(0, |r| r.error.errno), Relaxed);
+        let node = self.queue.with(|q| {
+            let index = q.head().ok_or(NetError(11))?;
+            let family = &mut q.families[index];
+            let node = family.records.pop().unwrap();
+            family.used -= Record::charge(node.target.data.len());
+            let next = q.head();
+            self.queued.store(next.is_some(), Relaxed);
+            self.pending.store(
+                next.map_or(0, |i| {
+                    q.families[i].records.front().unwrap().target.error.errno
+                }),
+                Relaxed,
+            );
+            Ok(node)
+        })?;
+        let mut record = Arc::try_unwrap(node)
+            .ok()
+            .expect("private error record")
+            .target;
         let length = record.data.len();
         record.data.truncate(count);
         if v6_socket {
@@ -269,6 +342,51 @@ mod tests {
         assert!(chosen.iter().all(|&n| n > 0));
     }
 
+    #[test]
+    fn dual_stack_arrival_order_and_rearming_survive_wrap_and_resize() {
+        let errors = Errors::default();
+        errors.queue.with(|q| q.next = u64::MAX - 1);
+        let v4 = "192.0.2.1:1234".parse().unwrap();
+        let v6 = "[::1]:1234".parse().unwrap();
+        errors.enable(false, true);
+        errors.enable(true, true);
+        let send = |peer, errno| {
+            errors.report(
+                peer,
+                ExtendedError {
+                    errno,
+                    origin: 1,
+                    kind: 0,
+                    code: 0,
+                    info: 0,
+                    reporter: None,
+                },
+                &[errno as u8, 0],
+                false,
+            )
+        };
+        for (peer, errno) in [(v6, 111), (v4, 90), (v6, 101), (v4, 113)] {
+            assert!(send(peer, errno));
+        }
+        errors.set_budget(Record::charge(2));
+        assert!(!send(v6, 111));
+        assert_eq!(errors.take_pending(), 113);
+        for (peer, errno, next) in [(v6, 111, 90), (v4, 90, 101), (v6, 101, 113), (v4, 113, 0)] {
+            let item = errors.receive(1, true).unwrap();
+            assert_eq!(item.address, Some(peer));
+            assert_eq!(item.ip.error.unwrap().errno, errno);
+            assert_eq!(item.data, [errno as u8]);
+            assert!(item.truncated);
+            assert_eq!(errors.take_pending(), next);
+        }
+        assert!(!errors.ready());
+        assert!(send(v4, 111));
+        assert!(!send(v6, 90));
+        errors.enable(false, false);
+        assert!(send(v6, 90));
+        assert_eq!(errors.receive(2, true).unwrap().address, Some(v6));
+        assert!(!errors.ready());
+    }
     #[test]
     fn queue_budget_includes_empty_records_and_disabling_one_family_preserves_the_other() {
         let errors = Errors::default();

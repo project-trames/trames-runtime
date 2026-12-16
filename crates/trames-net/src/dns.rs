@@ -17,6 +17,7 @@ struct Work {
     id: u64,
     question: Question,
     complete: Slot<Option<Completion>>,
+    registration: trames_shared::Published<Registration<Work>>,
 }
 /// A consumed job has one completion. An abandoned I/O request fails the
 /// original query, unless its endpoint has already withdrawn the ticket.
@@ -51,7 +52,6 @@ impl Drop for Lookup {
 }
 pub(crate) struct Ticket {
     work: Arc<Work>,
-    _registration: Registration<Work>,
 }
 impl Ticket {
     pub fn id(&self) -> u64 {
@@ -116,11 +116,15 @@ impl Resolver {
             pool: None,
         }
     }
-    pub fn query_notify(
+    /// Prepare ownership before publishing work. The endpoint can link its
+    /// receipt first, so even a worker already draining the queue sees it.
+    pub fn prepare(
         &self,
         question: Question,
-        complete: Completion,
-    ) -> Option<(Ticket, Option<Kick>)> {
+    ) -> Option<(
+        Ticket,
+        impl FnOnce(Completion) -> Result<Option<Kick>, ()> + '_,
+    )> {
         use core::sync::atomic::Ordering::Relaxed;
         let id = self
             .next
@@ -129,25 +133,40 @@ impl Resolver {
         let work = Arc::new(Work {
             id,
             question,
-            complete: Slot::new(Some(complete)),
+            complete: Slot::default(),
+            registration: Default::default(),
         });
+        Some((Ticket { work: work.clone() }, move |complete| {
+            self.submit(work, complete)
+        }))
+    }
+    fn submit(&self, work: Arc<Work>, complete: Completion) -> Result<Option<Kick>, ()> {
+        drop(work.complete.replace(Some(complete)));
         let registration = self
             .queue
             .jobs
-            .submit_if(&mut Prepared::new(&work), || true)?;
-        let ticket = Ticket {
-            work,
-            _registration: registration,
-        };
+            .submit_if(&mut Prepared::new(&work), || true)
+            .ok_or(())?;
+        work.registration.set(registration).map_err(|_| ())?;
         #[cfg(not(target_os = "none"))]
         if let Some(pool) = &self.pool {
             return pool
                 .get_or_init(|| host::Pool::new(self.queue.clone()))
                 .wake()
-                .then_some((ticket, None));
+                .then_some(None)
+                .ok_or(());
         }
         let ready = self.queue.readiness();
-        Some((ticket, Some(Box::new(move || ready.notify_atomic()))))
+        Ok(Some(Box::new(move || ready.notify_atomic())))
+    }
+    pub fn query_notify(
+        &self,
+        question: Question,
+        complete: Completion,
+    ) -> Option<(Ticket, Option<Kick>)> {
+        let (ticket, submit) = self.prepare(question)?;
+        let kick = submit(complete).ok()?;
+        Some((ticket, kick))
     }
 }
 

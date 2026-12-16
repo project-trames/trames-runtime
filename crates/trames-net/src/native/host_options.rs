@@ -251,6 +251,9 @@ impl Endpoint {
     pub(super) fn set_linger(&self, value: Option<Duration>) -> Result<()> {
         self.control()?.set_linger(value).map_err(from_io)
     }
+    pub(super) fn send_buffer_size(&self) -> Result<usize> {
+        self.control()?.send_buffer_size().map_err(from_io)
+    }
     pub(super) fn recv_buffer_size(&self) -> Result<usize> {
         self.control()?.recv_buffer_size().map_err(from_io)
     }

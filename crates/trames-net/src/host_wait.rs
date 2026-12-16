@@ -127,6 +127,11 @@ impl Socket {
         if let Some(fabric) = fabric {
             native.extend(fabric.native_waiters().into_iter().map(|(s, _)| s));
         }
+        let delay = native
+            .iter()
+            .filter_map(|s| s.dns_delay())
+            .chain(delay)
+            .min();
         let mut sources: Vec<_> = native
             .into_iter()
             .flat_map(|socket| socket.wait_interests())

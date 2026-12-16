@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! DNS-only endpoint for native networking. Ordinary traffic never enters an IP fabric.
 use crate::{dns, NetError, NetworkMode, Received, MSG_PEEK};
-use alloc::{collections::BTreeMap, collections::VecDeque, sync::Arc};
+use alloc::sync::Arc;
 use core::{
     net::Ipv4Addr, net::SocketAddr, sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed,
     time::Duration,
 };
-use std::sync::Mutex;
 use trames_shared::prelude::*;
 use trames_shared::time::Instant;
+use trames_shared::{
+    queue::{Record, Records},
+    state::Slot,
+};
 
 pub(crate) const ADDRESS: SocketAddr =
     SocketAddr::new(core::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53)), 53);
@@ -17,7 +20,6 @@ pub(crate) const ROUTABLE_ADDRESS: SocketAddr =
 pub(crate) fn system_address(address: SocketAddr) -> bool {
     address == ADDRESS || address == ROUTABLE_ADDRESS
 }
-const BUFFER: usize = dns::MAX_FRAME;
 type Result<T> = core::result::Result<T, NetError>;
 struct Pending {
     ticket: dns::Ticket,
@@ -34,72 +36,90 @@ impl Service {
             resolver: dns::Resolver::new(),
         })
     }
-    fn submit(
-        self: &Arc<Self>,
-        endpoint: &Arc<Endpoint>,
-        packet: &[u8],
-        after: &mut Dispatch<'_>,
-    ) -> Result<()> {
-        // Reserve the original per-endpoint bound in the same transaction as
-        // all other pending/reply changes. Parallel malformed/local requests
-        // must not each pass an independent check and overflow the queue.
-        let admission = endpoint.reserve()?;
-        let question = match dns::parse(packet, endpoint.stream) {
-            Ok(q) => q,
-            Err(code) => {
-                admission.reply(after, dns::answer(packet, &[], code, 512));
-                return Ok(());
-            }
-        };
+    fn question(&self, packet: &[u8], stream: bool) -> core::result::Result<dns::Question, u8> {
+        let question = dns::parse(packet, stream)?;
         // localhost must not leak to an upstream public resolver.
         if question.name == "localhost" && !matches!(question.kind, 1 | 28) {
-            admission.reply(after, dns::answer(packet, &[], 0, 512));
-            return Ok(());
+            return Err(0);
         }
         if self.mode == NetworkMode::Loopback && question.name != "localhost" {
-            admission.reply(after, dns::answer(packet, &[], 5, 512));
-            return Ok(());
+            return Err(5);
         }
-        let target = Arc::downgrade(endpoint);
-        // Only this endpoint serializes registration with an early result.
-        // There is no namespace lock or scan of unrelated pending queries.
-        let mut outstanding = endpoint.outstanding.lock().unwrap();
-        if let Some((ticket, kick)) = self.resolver.query_notify(
-            question,
-            Box::new(move |token, response| {
-                if let Some(e) = target.upgrade() {
-                    e.deliver(token, response);
-                }
-            }),
-        ) {
-            outstanding.insert(
-                ticket.id(),
-                Pending {
-                    ticket,
-                    deadline: Instant::now() + Duration::from_secs(5),
-                },
-            );
-            admission.queued();
-            drop(outstanding);
-            after.kicks.extend(kick);
-        } else {
-            drop(outstanding);
+        Ok(question)
+    }
+    fn submit(
+        &self,
+        endpoint: &Arc<Endpoint>,
+        question: dns::Question,
+        packet: &[u8],
+        admission: Admission<'_>,
+        after: &mut Dispatch<'_>,
+    ) {
+        let Some((ticket, submit)) = self.resolver.prepare(question) else {
             admission.reply(after, dns::answer(packet, &[], 2, 512));
+            return;
+        };
+        // No endpoint lock spans submission or worker creation. Completion
+        // and expiration compete for the very same node, not a recycled ID.
+        let node = Record::new(Pending {
+            ticket,
+            deadline: Instant::now() + Duration::from_secs(5),
+        });
+        let target = Arc::downgrade(endpoint);
+        let pending = Arc::downgrade(&node);
+        endpoint.state.with(|s| {
+            if s.outstanding.is_empty() {
+                // A waiter that sampled an idle endpoint has no deadline.
+                after.changed |= core::mem::take(&mut s.waiting_idle);
+            }
+            s.outstanding.push(node.clone());
+        });
+        admission.queued();
+        match submit(Box::new(move |_, response| {
+            if let (Some(e), Some(node)) = (target.upgrade(), pending.upgrade()) {
+                e.deliver(&node, response);
+            }
+        })) {
+            Ok(kick) => after.kicks.extend(kick),
+            Err(()) => {
+                if endpoint.retire(&node) {
+                    endpoint.enqueue(dns::answer(packet, &[], 2, 512));
+                    after.changed = true;
+                }
+            }
         }
-        Ok(())
+    }
+}
+struct Input {
+    // One active parser takes the decoder. Producers append owned pieces
+    // and the reader returns or parks the decoder under the same gate.
+    decoder: Option<(Vec<u8>, usize)>,
+    pieces: Records<Vec<u8>>,
+    bytes: usize,
+    limit: usize,
+    failed: bool,
+}
+impl Default for Input {
+    fn default() -> Self {
+        Self {
+            decoder: Some((Vec::new(), 0)),
+            pieces: Records::default(),
+            bytes: 0,
+            limit: dns::MAX_FRAME,
+            failed: false,
+        }
     }
 }
 #[derive(Default)]
-struct Input {
-    bytes: Vec<u8>,
-    failed: bool,
-}
-#[derive(Default)]
 struct State {
-    replies: VecDeque<Vec<u8>>,
+    input: Input,
+    outstanding: Records<Pending>,
+    replies: Records<Vec<u8>>,
+    offset: usize,
     capacity: usize,
     buffered: usize,
     pending: usize,
+    waiting_idle: bool,
     read_closed: bool,
     write_closed: bool,
 }
@@ -120,19 +140,15 @@ impl State {
 pub(crate) struct Endpoint {
     service: Arc<Service>,
     stream: bool,
-    // Only this stream's input/framing transaction spans submit. Completion
-    // never takes input. Remove a ticket before publishing its reply and
-    // release the outstanding guard before locking endpoint state.
-    outstanding: Mutex<BTreeMap<u64, Pending>>,
-    input: Mutex<Input>,
-    state: Mutex<State>,
+    // Only resident queue links, counters, references and ownership moves.
+    // No provider call, parsing, payload copy, allocation, wake or final
+    // release of a packet or ticket runs under this gate.
+    state: Slot<State>,
     epoch: AtomicU64,
     write_epoch: AtomicU64,
     ready: Arc<crate::LinkSignal>,
 }
-/// Both a local wake and the resident resolver kick may reenter the
-/// endpoint. Declare this before the framing guard, so every early return
-/// releases the guard before dispatching callbacks.
+/// Wake and kick only after releasing ownership of the stream decoder.
 struct Dispatch<'a> {
     endpoint: &'a Endpoint,
     changed: bool,
@@ -165,7 +181,7 @@ impl Admission<'_> {
 impl Drop for Admission<'_> {
     fn drop(&mut self) {
         if self.pending {
-            self.endpoint.state.lock().unwrap().pending -= 1;
+            self.endpoint.state.with(|s| s.pending -= 1);
         }
     }
 }
@@ -178,9 +194,7 @@ impl Endpoint {
         Arc::new(Self {
             service,
             stream,
-            outstanding: Mutex::default(),
-            input: Mutex::default(),
-            state: Mutex::new(State {
+            state: Slot::new(State {
                 capacity: capacity.max(1),
                 ..State::default()
             }),
@@ -190,21 +204,48 @@ impl Endpoint {
         })
     }
     pub fn set_capacity(&self, capacity: usize) {
-        let mut s = self.state.lock().unwrap();
-        let before = s.writable(self.stream);
-        s.capacity = capacity.max(1);
-        if !before && s.writable(self.stream) {
+        let wake = self.state.with(|s| {
+            let before = s.writable(self.stream);
+            s.capacity = capacity.max(1);
+            !before && s.writable(self.stream)
+        });
+        if wake {
             self.write_epoch.fetch_add(1, Relaxed);
-            drop(s);
             self.notify();
         }
     }
-    pub fn next_datagram_len(&self) -> Option<usize> {
-        let state = self.state.lock().unwrap();
-        if state.read_closed {
-            return None;
+    pub fn set_send_capacity(&self, bytes: usize) {
+        // A split maximum-length frame must always be able to finish.
+        // Pipelined frames use the socket's actual send buffer.
+        let wake = self.state.with(|s| {
+            let blocked = s.input.bytes >= s.input.limit;
+            s.input.limit = bytes.max(dns::MAX_FRAME);
+            blocked && s.input.bytes < s.input.limit
+        });
+        if wake {
+            self.write_epoch.fetch_add(1, Relaxed);
+            self.notify();
         }
-        state.replies.front().map(Vec::len)
+    }
+    pub fn stream_readable_bytes(self: &Arc<Self>) -> usize {
+        self.pump();
+        self.state.with(|s| s.buffered)
+    }
+    pub fn wait_deadline(&self) -> Option<Instant> {
+        self.state.with(|s| {
+            let first = s.outstanding.front().map(|n| n.target.deadline);
+            s.waiting_idle = first.is_none();
+            first
+        })
+    }
+    pub fn next_datagram_len(self: &Arc<Self>) -> Option<usize> {
+        self.pump();
+        self.state.with(|s| {
+            if s.read_closed {
+                return None;
+            }
+            s.replies.front().map(|p| p.target.len() - s.offset)
+        })
     }
     pub fn waiter(&self) -> Arc<crate::LinkSignal> {
         self.ready.clone()
@@ -222,8 +263,7 @@ impl Endpoint {
     fn notify(&self) {
         self.ready.wake();
     }
-    fn reserve(&self) -> Result<Admission<'_>> {
-        let mut s = self.state.lock().unwrap();
+    fn reserve(&self, s: &mut State) -> Result<Admission<'_>> {
         if !self.stream && s.write_closed {
             return Err(NetError(32));
         }
@@ -236,10 +276,14 @@ impl Endpoint {
             pending: true,
         })
     }
-    fn deliver(&self, token: u64, response: dns::Response) {
-        let pending = self.outstanding.lock().unwrap().remove(&token);
-        if let Some(p) = pending {
-            self.complete(response.answer(p.ticket.packet(), dns::reply_limit(self.stream)));
+    fn retire(&self, node: &Arc<Record<Pending>>) -> bool {
+        self.state.with(|s| s.outstanding.unlink(node))
+    }
+    fn deliver(&self, node: &Arc<Record<Pending>>, response: dns::Response) {
+        if self.retire(node) {
+            self.complete(
+                response.answer(node.target.ticket.packet(), dns::reply_limit(self.stream)),
+            );
         }
     }
     fn complete(&self, packet: Vec<u8>) {
@@ -247,22 +291,26 @@ impl Endpoint {
         self.notify();
     }
     fn enqueue(&self, mut packet: Vec<u8>) {
-        let mut s = self.state.lock().unwrap();
-        let blocked = !s.writable(self.stream);
-        s.pending -= 1;
-        if s.read_closed {
-            self.write_epoch.fetch_add(1, Relaxed);
-            return;
-        }
         if self.stream {
             packet = dns::frame(&packet).expect("bounded DNS response");
         }
-        s.buffered += packet.len();
-        s.replies.push_back(packet);
-        if blocked && s.writable(self.stream) {
-            self.write_epoch.fetch_add(1, Relaxed);
-        }
-        self.epoch.fetch_add(1, Relaxed);
+        let reply = Record::new(packet);
+        let rejected = self.state.with(|s| {
+            let blocked = !s.writable(self.stream);
+            s.pending -= 1;
+            if s.read_closed {
+                self.write_epoch.fetch_add(1, Relaxed);
+                return Some(reply);
+            }
+            s.buffered += reply.target.len();
+            s.replies.push(reply);
+            if blocked && s.writable(self.stream) {
+                self.write_epoch.fetch_add(1, Relaxed);
+            }
+            self.epoch.fetch_add(1, Relaxed);
+            None
+        });
+        drop(rejected);
     }
     fn dispatch(&self) -> Dispatch<'_> {
         Dispatch {
@@ -271,106 +319,233 @@ impl Endpoint {
             kicks: Vec::new(),
         }
     }
-    fn pump(self: &Arc<Self>) {
+    fn expire(&self, now: Instant) {
         loop {
-            let expired = {
-                let mut outstanding = self.outstanding.lock().unwrap();
-                if outstanding
-                    .first_key_value()
-                    .is_some_and(|(_, p)| p.deadline <= Instant::now())
-                {
-                    outstanding.pop_first()
-                } else {
-                    None
+            let expired = self.state.with(|s| {
+                let first = s.outstanding.front()?;
+                if first.target.deadline > now {
+                    return None;
                 }
-            };
-            let Some((_, p)) = expired else { break };
+                s.outstanding.pop()
+            });
+            let Some(node) = expired else { break };
             self.complete(dns::answer(
-                p.ticket.packet(),
+                node.target.ticket.packet(),
                 &[],
                 2,
                 dns::reply_limit(self.stream),
             ));
         }
+    }
+    fn pump(self: &Arc<Self>) {
+        if self.state.with(|s| !s.outstanding.is_empty()) {
+            self.expire(Instant::now());
+        }
         if !self.stream {
             return;
         }
         let mut after = self.dispatch();
-        let mut input = self.input.lock().unwrap();
-        loop {
-            if input.failed {
-                return;
+        let Some((mut bytes, mut cursor)) = self.state.with(|s| {
+            if s.input.bytes == 0 || s.input.failed {
+                return None;
             }
-            let packet = match dns::stream_message(&input.bytes) {
-                Ok(Some(packet)) => packet,
-                Ok(None) => {
-                    // A half-close cannot supply the missing suffix. Queued
-                    // replies and complete blocked frames still drain first.
-                    if !input.bytes.is_empty() && self.state.lock().unwrap().write_closed {
-                        input.bytes.clear();
+            s.input.decoder.take()
+        }) else {
+            return;
+        };
+        loop {
+            match dns::stream_message(&bytes[cursor..]) {
+                Ok(Some(packet)) => {
+                    let size = packet.len() + 2;
+                    let reserved = self.state.with(|s| {
+                        // The same transaction that checks reply credit also
+                        // yields the decoder. A racing reader cannot miss it.
+                        let Ok(admission) = self.reserve(s) else {
+                            s.input.decoder = Some((core::mem::take(&mut bytes), cursor));
+                            return None;
+                        };
+                        if s.input.bytes >= s.input.limit && s.input.bytes - size < s.input.limit {
+                            self.write_epoch.fetch_add(1, Relaxed);
+                            after.changed = true;
+                        }
+                        s.input.bytes -= size;
+                        Some(admission)
+                    });
+                    let Some(admission) = reserved else {
+                        return;
+                    };
+                    let packet = &bytes[cursor + 2..cursor + size];
+                    match self.service.question(packet, true) {
+                        Ok(question) => self
+                            .service
+                            .submit(self, question, packet, admission, &mut after),
+                        Err(code) => {
+                            admission.reply(&mut after, dns::answer(packet, &[], code, 512))
+                        }
                     }
-                    return;
+                    cursor += size;
+                }
+                Ok(None) => {
+                    bytes.drain(..cursor);
+                    cursor = 0;
+                    let piece = self.state.with(|s| {
+                        if let Some(part) = s.input.pieces.pop() {
+                            return Some(part);
+                        }
+                        // No producer can append between checking the queue
+                        // and returning the decoder. Discard only an incomplete
+                        // suffix at EOF, after all complete frames were accepted.
+                        if s.write_closed && !bytes.is_empty() {
+                            s.input.bytes = 0;
+                            bytes.clear();
+                            after.changed = true;
+                        }
+                        s.input.decoder = Some((core::mem::take(&mut bytes), 0));
+                        None
+                    });
+                    let Some(piece) = piece else {
+                        return;
+                    };
+                    if bytes.is_empty() {
+                        bytes = Arc::try_unwrap(piece)
+                            .ok()
+                            .expect("private input piece")
+                            .target;
+                    } else {
+                        bytes.extend_from_slice(&piece.target);
+                    }
                 }
                 Err(_) => {
-                    input.failed = true;
-                    input.bytes.clear();
+                    let abandoned = self.state.with(|s| {
+                        s.input.failed = true;
+                        s.input.bytes = 0;
+                        core::mem::take(&mut s.input.pieces)
+                    });
+                    drop(abandoned);
                     self.epoch.fetch_add(1, Relaxed);
                     self.write_epoch.fetch_add(1, Relaxed);
                     after.changed = true;
                     return;
                 }
-            };
-            let size = packet.len();
-            if self.service.submit(self, packet, &mut after).is_err() {
-                return;
-            }
-            let full = input.bytes.len() == BUFFER;
-            input.bytes.drain(..size + 2);
-            if full {
-                self.write_epoch.fetch_add(1, Relaxed);
-                after.changed = true;
             }
         }
     }
     pub fn send(self: &Arc<Self>, bytes: &[u8]) -> Result<usize> {
         self.pump();
         if !self.stream {
-            if self.state.lock().unwrap().write_closed {
-                return Err(NetError(32));
+            self.state.with(|s| {
+                if s.write_closed {
+                    return Err(NetError(32));
+                }
+                if bytes.len() > u16::MAX as usize - 20 - 8 {
+                    return Err(NetError(90));
+                }
+                if !s.writable(false) {
+                    return Err(NetError(11));
+                }
+                Ok(())
+            })?;
+            match self.service.question(bytes, false) {
+                Ok(question) => {
+                    let admission = self.state.with(|s| self.reserve(s))?;
+                    self.service
+                        .submit(self, question, bytes, admission, &mut self.dispatch());
+                }
+                Err(code) => {
+                    // Admit immediate replies at their actual size. Other
+                    // producers never see a speculative full-size charge.
+                    let mut reply = Some(Record::new(dns::answer(bytes, &[], code, 512)));
+                    self.state.with(|s| {
+                        if s.write_closed {
+                            return Err(NetError(32));
+                        }
+                        if !s.writable(false) {
+                            return Err(NetError(11));
+                        }
+                        if !s.read_closed {
+                            let record = reply.take().unwrap();
+                            s.buffered += record.target.len();
+                            s.replies.push(record);
+                            self.epoch.fetch_add(1, Relaxed);
+                        }
+                        Ok(())
+                    })?;
+                    self.notify();
+                }
             }
-            if bytes.len() > u16::MAX as usize - 20 - 8 {
-                return Err(NetError(90));
-            }
-            self.service.submit(self, bytes, &mut self.dispatch())?;
             return Ok(bytes.len());
         }
-        let mut input = self.input.lock().unwrap();
-        let s = self.state.lock().unwrap();
-        if s.write_closed {
-            return Err(NetError(32));
+        let room = |s: &mut State| {
+            if s.write_closed {
+                return Err(NetError(32));
+            }
+            if s.input.failed {
+                return Err(NetError(71));
+            }
+            let size = bytes.len().min(s.input.limit.saturating_sub(s.input.bytes));
+            if size == 0 && !bytes.is_empty() {
+                return Err(NetError(11));
+            }
+            Ok(size)
+        };
+        let size = self.state.with(room)?;
+        if size == 0 {
+            return Ok(0);
         }
-        if input.failed {
-            return Err(NetError(71));
-        }
-        let size = bytes.len().min(BUFFER - input.bytes.len());
-        if size == 0 && !bytes.is_empty() {
-            return Err(NetError(11));
-        }
-        input.bytes.extend_from_slice(&bytes[..size]);
-        drop(s);
-        drop(input);
+        let mut piece = Some(Record::new(bytes[..size].to_vec()));
+        let size = self.state.with(|s| {
+            let size = room(s)?.min(size);
+            let mut part = piece.take().unwrap();
+            Arc::get_mut(&mut part).unwrap().target.truncate(size);
+            s.input.pieces.push(part);
+            s.input.bytes += size;
+            Ok(size)
+        })?;
         self.pump();
         Ok(size)
     }
     pub fn recv(self: &Arc<Self>, count: usize, flags: u32) -> Result<Received> {
         self.pump();
-        let input = self.stream.then(|| self.input.lock().unwrap());
-        let mut s = self.state.lock().unwrap();
         self.drain_notification();
-        if input.as_ref().is_some_and(|i| i.failed) {
-            return Err(NetError(71));
-        }
-        let empty = || Received {
+        let read = self.state.with(|s| {
+            if s.input.failed {
+                return Err(NetError(71));
+            }
+            if s.read_closed || self.stream && count == 0 {
+                return Ok(None);
+            }
+            let blocked = !s.writable(self.stream);
+            let Some(front) = s.replies.front() else {
+                return if self.stream && s.write_closed && s.pending == 0 && s.input.bytes == 0 {
+                    Ok(None)
+                } else {
+                    Err(NetError(11))
+                };
+            };
+            let start = s.offset;
+            let remaining = front.target.len() - start;
+            let size = count.min(remaining);
+            let released = flags & MSG_PEEK == 0 && (!self.stream || size == remaining);
+            let record = if released {
+                s.buffered -= remaining;
+                s.offset = 0;
+                s.replies.pop().unwrap()
+            } else {
+                if flags & MSG_PEEK == 0 {
+                    s.offset += size;
+                    s.buffered -= size;
+                }
+                front.clone()
+            };
+            Ok(Some((
+                record,
+                start,
+                size,
+                released,
+                blocked && s.writable(self.stream),
+            )))
+        })?;
+        let mut result = Received {
             stream_minimum: 0,
             packet_address: None,
             netlink_address: None,
@@ -382,96 +557,70 @@ impl Endpoint {
             length: 0,
             truncated: false,
         };
-        if s.read_closed || self.stream && count == 0 {
-            return Ok(empty());
-        }
-        let blocked = !s.writable(self.stream);
-        let Some(front) = s.replies.front_mut() else {
-            return if self.stream
-                && s.write_closed
-                && s.pending == 0
-                && input.as_ref().is_none_or(|i| i.bytes.is_empty())
-            {
-                Ok(empty())
+        if let Some((record, start, size, released, writable_changed)) = read {
+            result.length = if self.stream {
+                size
             } else {
-                Err(NetError(11))
+                record.target.len()
             };
-        };
-        let size = count.min(front.len());
-        let length = if self.stream { size } else { front.len() };
-        let data = front[..size].to_vec();
-        let mut released = false;
-        if flags & MSG_PEEK == 0 {
-            if self.stream && size != front.len() {
-                front.drain(..size);
-                s.buffered -= size;
-            } else {
-                let removed = s.replies.pop_front().unwrap();
-                s.buffered -= removed.len();
-                released = true;
-            }
-        }
-        let writable_changed = blocked && s.writable(self.stream);
-        drop(s);
-        drop(input);
-        if released || writable_changed {
+            result.truncated = result.length > size;
+            result.address = (!self.stream).then_some(ADDRESS);
+            result.data = match Arc::try_unwrap(record) {
+                Ok(mut item) => {
+                    item.target.truncate(start + size);
+                    item.target.drain(..start);
+                    item.target
+                }
+                Err(item) => item.target[start..start + size].to_vec(),
+            };
             if writable_changed {
                 self.write_epoch.fetch_add(1, Relaxed);
                 self.notify();
             }
-            self.pump();
+            if released || writable_changed {
+                self.pump();
+            }
         }
-        Ok(Received {
-            stream_minimum: 0,
-            packet_address: None,
-            netlink_address: None,
-            credentials: None,
-            ip: Default::default(),
-            packet_info: None,
-            data,
-            address: (!self.stream).then_some(ADDRESS),
-            length,
-            truncated: !self.stream && length > size,
-        })
+        Ok(result)
     }
     pub fn poll(self: &Arc<Self>, events: u16) -> u16 {
         self.pump();
-        let input = self.stream.then(|| self.input.lock().unwrap());
-        let s = self.state.lock().unwrap();
         self.drain_notification();
-        if input.as_ref().is_some_and(|i| i.failed) {
-            return 8 | 16;
-        }
-        let eof = s.read_closed
-            || self.stream
-                && s.write_closed
-                && s.pending == 0
-                && input.as_ref().is_none_or(|i| i.bytes.is_empty());
-        let readable = !s.replies.is_empty() || eof;
-        let writable = !s.write_closed
-            && if self.stream {
-                input.as_ref().unwrap().bytes.len() < BUFFER
-            } else {
-                s.writable(self.stream)
-            };
-        (if readable { events & 1 } else { 0 }) | (if writable { events & 4 } else { 0 })
+        self.state.with(|s| {
+            if s.input.failed {
+                return 8 | 16;
+            }
+            let eof = s.read_closed
+                || self.stream && s.write_closed && s.pending == 0 && s.input.bytes == 0;
+            let readable = !s.replies.is_empty() || eof;
+            let writable = !s.write_closed
+                && if self.stream {
+                    s.input.bytes < s.input.limit
+                } else {
+                    s.writable(false)
+                };
+            (if readable { events & 1 } else { 0 }) | (if writable { events & 4 } else { 0 })
+        })
     }
     pub fn shutdown(&self, how: u32) -> Result<()> {
         if how > 2 {
             return Err(NetError(22));
         }
-        let mut s = self.state.lock().unwrap();
-        if how != 1 {
+        let retired = self.state.with(|s| {
+            if how != 0 {
+                s.write_closed = true;
+            }
+            if how == 1 {
+                return None;
+            }
             s.read_closed = true;
-            s.replies.clear();
+            s.offset = 0;
             s.buffered = 0;
-        }
-        if how != 0 {
-            s.write_closed = true;
-        }
+            Some(core::mem::take(&mut s.replies))
+        });
+        drop(retired);
         self.epoch.fetch_add(1, Relaxed);
         self.write_epoch.fetch_add(1, Relaxed);
-        drop(s);
         self.notify();
         Ok(())
     }
@@ -552,7 +701,7 @@ mod tests {
             endpoint.send(&bytes).unwrap();
             // Wait for the real delivery after clearing the initial resample.
             assert_eq!(crate::test_wait::readable(&waiter, 2000), 1);
-            assert!(!endpoint.state.lock().unwrap().replies.is_empty());
+            assert!(endpoint.state.with(|s| !s.replies.is_empty()));
             assert_eq!(endpoint.poll(1), 1);
             assert!(!endpoint.recv(512, 0).unwrap().data.is_empty());
             assert_eq!(endpoint.poll(1), 0);
@@ -595,9 +744,8 @@ mod tests {
         struct Wake(Arc<Endpoint>);
         impl trames_shared::IoWake for Wake {
             fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {
-                assert!(self.0.input.try_lock().is_ok());
-                assert!(self.0.state.try_lock().is_ok());
-                assert!(self.0.outstanding.try_lock().is_ok());
+                assert!(self.0.state.with(|s| s.input.decoder.is_some()));
+                assert_ne!(self.0.poll(1), 0);
             }
         }
         for stream in [false, true] {
@@ -644,7 +792,7 @@ mod tests {
             }
             assert_eq!(accepted, 8);
         });
-        assert_eq!(e.state.lock().unwrap().pending, 0);
+        assert_eq!(e.state.with(|s| s.pending), 0);
         assert_eq!(e.epoch(), 8u64);
         for _ in 0..8 {
             assert_eq!(e.recv(512, 0).unwrap().data[3] & 15, 1);
@@ -722,6 +870,72 @@ mod tests {
         in_flight.complete(dns::Response::Addresses(Vec::new(), 0));
     }
     #[test]
+    fn dns_expiration_and_completion_retire_exactly_one_original_request() {
+        let queue = Arc::<dns::Queue>::default();
+        let service = Arc::new(Service {
+            mode: NetworkMode::Full,
+            resolver: dns::Resolver::resident(queue.clone()),
+        });
+        for stream in [false, true] {
+            let e = Endpoint::new(service.clone(), stream);
+            let waiter = standalone(&e);
+            for id in 0..32u16 {
+                let packet = query(id, b"localhost", 1);
+                let bytes = if stream {
+                    dns::frame(&packet).unwrap()
+                } else {
+                    packet
+                };
+                assert!(e.wait_deadline().is_none());
+                assert_eq!(e.send(&bytes), Ok(bytes.len()));
+                let at = e.wait_deadline().unwrap();
+                assert_eq!(crate::test_wait::readable(&waiter, 0), 1);
+                assert_eq!(e.poll(1), 0);
+                let job = queue.pop().unwrap();
+                let complete = || job.complete(dns::Response::Addresses(Vec::new(), 0));
+                match id {
+                    0 => {
+                        e.expire(at);
+                        complete();
+                    }
+                    1 => {
+                        complete();
+                        e.expire(at);
+                    }
+                    _ => {
+                        let gate = std::sync::Barrier::new(2);
+                        std::thread::scope(|workers| {
+                            workers.spawn(|| {
+                                gate.wait();
+                                complete();
+                            });
+                            gate.wait();
+                            e.expire(at);
+                        });
+                    }
+                }
+                assert!(e.wait_deadline().is_none());
+                assert_eq!(e.state.with(|s| s.pending), 0);
+                let peek = e.recv(512, MSG_PEEK).unwrap().data;
+                let data = if stream { &peek[2..] } else { &peek[..] };
+                assert_eq!(data[..2], id.to_be_bytes());
+                match id {
+                    0 => assert_eq!(data[3] & 15, 2),
+                    1 => assert_eq!(data[3] & 15, 0),
+                    _ => assert!(matches!(data[3] & 15, 0 | 2)),
+                }
+                if stream {
+                    assert_eq!(e.recv(1, 0).unwrap().data, peek[..1]);
+                    assert_eq!(e.recv(512, MSG_PEEK).unwrap().data, peek[1..]);
+                    assert_eq!(e.recv(512, 0).unwrap().data, peek[1..]);
+                } else {
+                    assert_eq!(e.recv(512, 0).unwrap().data, peek);
+                }
+                assert!(matches!(e.recv(512, 0), Err(NetError(11))));
+            }
+        }
+    }
+    #[test]
     fn dns_receive_budget_tracks_resize_peek_and_out_of_order_completion() {
         let queue = Arc::<dns::Queue>::default();
         let service = Arc::new(Service {
@@ -752,7 +966,31 @@ mod tests {
             assert_eq!(e.recv(512, 0).unwrap().data, peek.data);
         }
         assert_eq!(e.poll(4), 4);
-        assert_eq!(e.state.lock().unwrap().buffered, 0);
+        assert_eq!(e.state.with(|s| s.buffered), 0);
+    }
+    #[test]
+    fn stream_pipeline_survives_send_buffer_shrink_and_partial_read() {
+        let e = Endpoint::with_capacity(Service::new(NetworkMode::Loopback), true, 1);
+        let mut packet = query(7, b"localhost", 65);
+        packet.resize(dns::MAX_MESSAGE, 0);
+        let frame = dns::frame(&packet).unwrap();
+        e.send(&frame).unwrap();
+        e.set_send_capacity(2 * frame.len());
+        let pair = [frame.as_slice(), frame.as_slice()].concat();
+        assert_eq!(e.send(&pair), Ok(pair.len()));
+        assert_eq!(e.poll(4), 0);
+        e.set_send_capacity(1);
+        assert_eq!(e.send(&frame), Err(NetError(11)));
+        e.shutdown(1).unwrap();
+        for _ in 0..3 {
+            let len = e.stream_readable_bytes();
+            assert!(len > 2);
+            assert_eq!(e.recv(1, 0).unwrap().data.len(), 1);
+            assert_eq!(e.stream_readable_bytes(), len - 1);
+            assert_eq!(e.recv(len, 0).unwrap().data.len(), len - 1);
+        }
+        assert_eq!(e.stream_readable_bytes(), 0);
+        assert!(e.recv(1, 0).unwrap().data.is_empty());
     }
     #[test]
     fn stream_backpressure_preserves_buffered_frames_until_replies_drain() {

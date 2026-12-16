@@ -873,7 +873,15 @@ impl Socket {
         let _operation = self.operation.read_recursive();
         match &self.backend {
             SocketBackend::Packet(socket) => socket.wait_delay(),
-            SocketBackend::Hybrid(socket) => socket.waiters(5).1.map(|fabric| fabric.next_wait()),
+            SocketBackend::Native(socket) => socket.dns_delay(),
+            SocketBackend::Hybrid(socket) => {
+                let (native, fabric) = socket.waiters(5);
+                native
+                    .and_then(|(s, _)| s.dns_delay())
+                    .into_iter()
+                    .chain(fabric.map(|f| f.next_wait()))
+                    .min()
+            }
             SocketBackend::Virtual(socket) => Some(socket.fabric().next_wait()),
             _ => None,
         }

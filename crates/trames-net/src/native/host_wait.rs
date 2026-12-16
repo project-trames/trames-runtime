@@ -7,7 +7,7 @@ use super::*;
 pub fn wait_with_fds(
     sockets: &[(Arc<Socket>, u16)],
     extra: &[trames_platform::fd::BorrowedFd<'_>],
-    timeout: Duration,
+    mut timeout: Duration,
 ) -> Result<()> {
     let mut notifications = Vec::new();
     let mut unique: Vec<(&Socket, u16)> = Vec::new();
@@ -20,6 +20,9 @@ pub fn wait_with_fds(
                 *interest |= events;
             }
             continue;
+        }
+        if let Some(delay) = socket.dns_delay() {
+            timeout = timeout.min(delay);
         }
         notifications.extend(
             socket

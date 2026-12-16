@@ -5,6 +5,8 @@
 use crate::Lock;
 use alloc::sync::{Arc, Weak};
 
+mod records;
+pub use records::{Record, Records};
 mod requests;
 pub use requests::{Batch, Prepared, Registration, Requests};
 
@@ -16,7 +18,7 @@ mod resident;
 #[cfg(not(feature = "hosted"))]
 pub use resident::Gate;
 
-pub(crate) struct Resident;
+pub struct Resident;
 impl ShortLocks for Resident {
     type Gate<T> = Gate<T>;
 }

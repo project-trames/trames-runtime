@@ -111,7 +111,7 @@ impl PreparedSocket {
             network: self.network,
             family: self.family,
             kind: self.kind,
-            dns: SharedState::default(),
+            dns: SharedState::new(empty_dns()),
             dns_revision: Cell::new(0),
             dns_target: Cell::new(direct_dns::ADDRESS),
             dns_peer: Cell::new(false),
@@ -235,12 +235,17 @@ struct Policy {
     namespace: Arc<crate::netlink::Namespace>,
     firewall: Arc<crate::nftables::Firewall>,
 }
+type DnsMap = alloc::collections::BTreeMap<SocketAddr, Arc<direct_dns::Endpoint>>;
+fn empty_dns() -> Arc<DnsMap> {
+    static EMPTY: trames_shared::Published<Arc<DnsMap>> = trames_shared::Published::new();
+    EMPTY.get_or_publish(Arc::default).clone()
+}
 pub struct Socket {
     native: Arc<Endpoint>,
     network: Network,
     family: u32,
     kind: u32,
-    dns: SharedState<alloc::collections::BTreeMap<SocketAddr, Arc<direct_dns::Endpoint>>>,
+    dns: SharedState<Arc<DnsMap>>,
     dns_revision: Cell<u64>,
     dns_target: Cell<SocketAddr>,
     dns_peer: Cell<bool>,
@@ -406,13 +411,29 @@ impl Socket {
             Err(NetError(13))
         }
     }
+    // A receive, resize or timer turn can wake a consumer which opens
+    // another resolver alias. No map guard may span those callbacks.
+    fn dns_snapshot(&self) -> Arc<DnsMap> {
+        self.dns.borrow().clone()
+    }
+    pub(crate) fn dns_delay(&self) -> Option<Duration> {
+        self.dns_snapshot()
+            .iter()
+            .filter(|(address, _)| !self.dns_peer.get() || **address == self.dns_target.get())
+            .filter_map(|(_, dns)| dns.wait_deadline())
+            .min()
+            .map(|at| at.saturating_duration_since(Instant::now()))
+    }
     fn dns_endpoint(&self, address: SocketAddr) -> Result<Arc<direct_dns::Endpoint>> {
         self.network.destination(address)?;
         if self.family != 2 || !matches!(self.kind, 1 | 2) {
             return Err(NetError(97));
         }
+        if let Some(endpoint) = self.dns.borrow().get(&address) {
+            return Ok(endpoint.clone());
+        }
         let mut endpoints = self.dns.borrow_mut();
-        if let alloc::collections::btree_map::Entry::Vacant(entry) = endpoints.entry(address) {
+        if !endpoints.contains_key(&address) {
             if self.local_addr()?.port() == 0 {
                 self.native.bind(SocketAddr::from((
                     if self.kind == 1 {
@@ -423,11 +444,15 @@ impl Socket {
                     0,
                 )))?;
             }
-            entry.insert(direct_dns::Endpoint::with_capacity(
+            let endpoint = direct_dns::Endpoint::with_capacity(
                 self.network.0.dns.clone(),
                 self.kind == 1,
                 self.native.recv_buffer_size()?,
-            ));
+            );
+            if self.kind == 1 {
+                endpoint.set_send_capacity(self.native.send_buffer_size()?);
+            }
+            Arc::make_mut(&mut *endpoints).insert(address, endpoint);
             self.dns_revision.set(self.dns_revision.get() + 1);
         }
         Ok(endpoints[&address].clone())
@@ -439,7 +464,7 @@ impl Socket {
         if self.kind != 2 {
             return Err(NetError(25));
         }
-        for (&address, dns) in self.dns.borrow().iter() {
+        for (&address, dns) in self.dns_snapshot().iter() {
             if self.dns_peer.get() && address != self.dns_target.get() {
                 continue;
             }
@@ -458,6 +483,11 @@ impl Socket {
     pub fn tcp_readable_bytes(&self) -> Result<usize> {
         if self.native.state.connection() == Connection::Listening {
             return Err(NetError(22));
+        }
+        if self.dns_peer.get() && self.kind == 1 {
+            return Ok(self
+                .dns_endpoint(self.dns_target.get())?
+                .stream_readable_bytes());
         }
         self.native.tcp_readable_bytes()
     }
@@ -864,7 +894,7 @@ impl Socket {
         if self.kind == 4 || self.native.dedicated_echo() {
             return self.recv_echo(count, flags);
         }
-        for (&address, dns) in self.dns.borrow().iter() {
+        for (&address, dns) in self.dns_snapshot().iter() {
             if self.dns_peer.get() && address != self.dns_target.get() {
                 continue;
             }
@@ -996,8 +1026,7 @@ impl Socket {
         }
         if !self.dns.borrow().is_empty() {
             let ready = self
-                .dns
-                .borrow()
+                .dns_snapshot()
                 .iter()
                 .filter(|(a, _)| !self.dns_peer.get() || **a == self.dns_target.get())
                 .fold(0, |out, (_, dns)| out | dns.poll(events));
@@ -1111,12 +1140,20 @@ impl Socket {
         }
         self.native
             .set_option(self.family, self.kind, level, name, value)?;
-        if (level, name) == (1, 8) && self.family == 2 {
-            let endpoints = self.dns.borrow();
+        if level == 1 && (name == 8 || name == 7 && self.kind == 1) && self.family == 2 {
+            let endpoints = self.dns_snapshot();
             if !endpoints.is_empty() {
-                let capacity = self.native.recv_buffer_size()?;
+                let capacity = if name == 8 {
+                    self.native.recv_buffer_size()?
+                } else {
+                    self.native.send_buffer_size()?
+                };
                 for endpoint in endpoints.values() {
-                    endpoint.set_capacity(capacity);
+                    if name == 8 {
+                        endpoint.set_capacity(capacity);
+                    } else {
+                        endpoint.set_send_capacity(capacity);
+                    }
                 }
             }
         }
@@ -1290,6 +1327,22 @@ mod tests {
             Network::new(NetworkMode::Off).prepare_socket(2, 1, 0),
             Err(NetError(13))
         ));
+    }
+    #[test]
+    fn native_dns_stream_fionread_includes_length_prefix_and_unread_suffix() {
+        let network = Network::new(NetworkMode::Loopback);
+        let s = network.socket(2, 1, 0).unwrap();
+        s.connect(direct_dns::ADDRESS).unwrap();
+        s.set_option(1, 7, 128 * 1024).unwrap();
+        s.set_option(1, 8, 128 * 1024).unwrap();
+        let packet = b"\0\x0c\x12\x34\x01\0\0\0\0\0\0\0\0\0";
+        assert_eq!(s.send(packet, 0, None), Ok(packet.len()));
+        let len = s.recv(512, MSG_PEEK).unwrap().data.len();
+        assert_eq!(s.tcp_readable_bytes(), Ok(len));
+        assert_eq!(s.recv(2, 0).unwrap().data, (len as u16 - 2).to_be_bytes());
+        assert_eq!(s.tcp_readable_bytes(), Ok(len - 2));
+        assert_eq!(s.recv(512, 0).unwrap().data.len(), len - 2);
+        assert_eq!(s.tcp_readable_bytes(), Ok(0));
     }
     #[test]
     fn prepared_socket_attaches_original_namespace_and_can_outlive_its_creator() {
