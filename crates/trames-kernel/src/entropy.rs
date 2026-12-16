@@ -1,14 +1,94 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Supplemental input for a VM with an already seeded random provider.
+//! Linux random output and optional supplemental input for a seeded VM.
 //! Caller input never substitutes for provider bytes or earns entropy credit.
+#[cfg(feature = "guest-entropy")]
 use sha2::{Digest, Sha256};
+
+pub use trames_shared::entropy::{fill, uuid, Unavailable};
+
+use crate::user_access::Failure;
+use trames_execution::GuestAbi as _;
+use trames_memory::{CpuMemory, ADDRESS_LIMIT, PAGE_SIZE};
+
+/// getrandom(2) checks flags and the address extent before touching user
+/// memory. A later fault returns the completed prefix. Deployment transfers
+/// may also stop at a provider boundary or suspend on a backing page.
+pub struct Request {
+    address: u64,
+    length: usize,
+    copied: usize,
+}
+impl Request {
+    pub fn new(args: [u64; 6]) -> Result<Self, u32> {
+        Self::with_range(args, |address, len| {
+            let base = address & crate::GuestAbi::FAULT_ADDRESS_MASK;
+            let limit = crate::GuestAbi::ADDRESS_LIMIT;
+            (base < limit && len as u64 <= limit - base).then_some(base)
+        })
+    }
+
+    // A hosted caller can select a different ABI per memory view. Check the
+    // original pointer before stripping any bits, including on zero length.
+    pub fn from_user(args: [u64; 6], memory: &impl CpuMemory) -> Result<Self, u32> {
+        Self::with_range(args, |address, len| {
+            memory.check_user_range(address, len).ok()?;
+            Some(memory.user_pointer(address))
+        })
+    }
+
+    fn with_range(
+        [base, count, flags, ..]: [u64; 6],
+        range: impl FnOnce(u64, usize) -> Option<u64>,
+    ) -> Result<Self, u32> {
+        let flags = flags as u32;
+        if flags & !7 != 0 || flags & 6 == 6 {
+            return Err(22);
+        }
+        let length = count.min(crate::files::iovec::MAX_RW_COUNT as u64) as usize;
+        let base = range(base, length).ok_or(14u32)?;
+        if base >= ADDRESS_LIMIT || length as u64 > ADDRESS_LIMIT - base {
+            return Err(14);
+        }
+        Ok(Self {
+            address: base,
+            length,
+            copied: 0,
+        })
+    }
+
+    pub fn copied(&self) -> usize {
+        self.copied
+    }
+
+    pub fn progress<F>(
+        &mut self,
+        mut transfer: impl FnMut(u64, usize) -> Result<usize, Failure<F>>,
+    ) -> Result<Result<u64, u32>, F> {
+        while self.copied < self.length {
+            let address = self.address + self.copied as u64;
+            let max = (self.length - self.copied).min((PAGE_SIZE - address % PAGE_SIZE) as usize);
+            match transfer(address, max) {
+                Ok(n) => {
+                    assert!(n > 0 && n <= max);
+                    self.copied += n;
+                }
+                Err(Failure::Page(fault)) => return Err(fault),
+                Err(Failure::Error(e)) if self.copied == 0 => return Ok(Err(e)),
+                Err(Failure::Error(_)) => break,
+            }
+        }
+        Ok(Ok(self.copied as u64))
+    }
+}
 
 pub const BITS: u32 = 256;
 pub const BLOCK: usize = 32;
 
+#[cfg(feature = "guest-entropy")]
 #[derive(Clone, Copy, Default)]
 pub struct Supplement(Option<[u8; BLOCK]>);
 
+#[cfg(feature = "guest-entropy")]
 impl Supplement {
     pub const EMPTY: Self = Self(None);
     pub fn absorb(&mut self, bytes: &[u8]) {
@@ -38,33 +118,9 @@ impl Supplement {
     }
 }
 
-pub fn uuid(mut bytes: [u8; 16]) -> [u8; 37] {
-    const HEX: &[u8] = b"0123456789abcdef";
-    bytes[6] = (bytes[6] & 15) | 0x40;
-    bytes[8] = (bytes[8] & 63) | 0x80;
-    let mut line = [b'-'; 37];
-    let mut pos = 0;
-    for (i, byte) in bytes.into_iter().enumerate() {
-        if matches!(i, 4 | 6 | 8 | 10) {
-            pos += 1;
-        }
-        line[pos] = HEX[usize::from(byte >> 4)];
-        line[pos + 1] = HEX[usize::from(byte & 15)];
-        pos += 2;
-    }
-    line[36] = b'\n';
-    line
-}
-
-#[cfg(test)]
+#[cfg(all(test, feature = "guest-entropy"))]
 mod tests {
     use super::*;
-    #[test]
-    fn version_and_variant_preserve_remaining_bits() {
-        assert_eq!(&uuid([0xff; 16]), b"ffffffff-ffff-4fff-bfff-ffffffffffff\n");
-        assert_eq!(&uuid([0; 16]), b"00000000-0000-4000-8000-000000000000\n");
-    }
-
     #[test]
     fn user_seed_is_supplemental_and_cumulative() {
         let mut mix = Supplement::EMPTY;

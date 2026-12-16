@@ -25,23 +25,10 @@ fn proc_ipv4_route_row(
 }
 
 // Linux kernel/random/uuid is a fresh read-only UUID on each retrieval.
-// Use the same host CSPRNG as /dev/urandom; no guest/process metadata is needed.
 fn proc_uuid() -> Result<Vec<u8>> {
     let mut random = [0u8; 16];
-    getrandom::fill(&mut random).map_err(|_| Errno(5))?;
-    random[6] = (random[6] & 0x0f) | 0x40;
-    random[8] = (random[8] & 0x3f) | 0x80;
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut value = Vec::with_capacity(37);
-    for (i, byte) in random.into_iter().enumerate() {
-        if matches!(i, 4 | 6 | 8 | 10) {
-            value.push(b'-');
-        }
-        value.push(HEX[(byte >> 4) as usize]);
-        value.push(HEX[(byte & 15) as usize]);
-    }
-    value.push(b'\n');
-    Ok(value)
+    trames_shared::entropy::fill(&mut random).map_err(|_| Errno(5))?;
+    Ok(trames_shared::entropy::uuid(random).to_vec())
 }
 
 #[derive(Clone)]
@@ -1377,7 +1364,9 @@ impl Device {
             Self::Unregistered(_) => return Err(Errno(6)),
             Self::Render | Self::Dxg => return Err(Errno(22)),
             Self::Zero | Self::Full => {}
-            Self::Random | Self::Urandom => getrandom::fill(&mut data).map_err(|_| Errno(5))?,
+            Self::Random | Self::Urandom => {
+                trames_shared::entropy::fill(&mut data).map_err(|_| Errno(5))?
+            }
             Self::Kmsg => return Err(Errno(29)),
             Self::Pts(_, _) => return Err(Errno(11)),
             Self::Ptmx => return Err(Errno(95)),

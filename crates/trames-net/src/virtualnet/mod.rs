@@ -593,7 +593,7 @@ fn make_node(id: u8, now: smoltcp::time::Instant) -> Result<Box<Node>> {
     let mut config = Config::new(HardwareAddress::Ip);
     config.receive_clock = trames_shared::time::unix_nanos;
     let mut seed = [0; 8];
-    getrandom::fill(&mut seed).map_err(|_| NetError(5))?;
+    trames_shared::entropy::fill(&mut seed).map_err(|_| NetError(5))?;
     config.random_seed = u64::from_ne_bytes(seed);
     let mut iface = Interface::new(config, &mut port, now);
     iface.update_ip_addrs(|a| {

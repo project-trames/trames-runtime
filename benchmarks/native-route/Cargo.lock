@@ -643,7 +643,6 @@ version = "1.3.0"
 name = "trames-interpreter"
 version = "1.3.0"
 dependencies = [
- "getrandom 0.3.4",
  "trames-engine",
  "trames-execution",
  "trames-host-compute",
@@ -708,6 +707,7 @@ dependencies = [
 name = "trames-shared"
 version = "1.3.0"
 dependencies = [
+ "getrandom 0.3.4",
  "hashbrown",
  "libc",
  "parking_lot",

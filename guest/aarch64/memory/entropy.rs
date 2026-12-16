@@ -51,27 +51,24 @@ pub(crate) fn reseed() {
     USED.store(4096, Relaxed);
 }
 
-pub fn get([base, len, flags, ..]: [u64; 6]) -> Result<u64, u32> {
-    let flags = flags as u32;
-    if flags & !7 != 0 || flags & 6 == 6 {
-        return Err(22);
-    }
-    let len = len.min(0x7fff_f000);
-    let mut done = 0;
-    while done < len {
-        let address = base.wrapping_add(done);
-        let max = ((len - done) as usize).min(4096 - (address as usize & 4095));
-        let (count, result) = take(max, |bytes| super::store(address, bytes));
-        if let Err(e) = result {
-            return if done == 0 { Err(e) } else { Ok(done) };
-        }
-        done += count as u64;
-    }
-    Ok(done)
+pub fn get(args: [u64; 6]) -> Result<u64, u32> {
+    use trames_kernel::user_access::Failure;
+    trames_kernel::entropy::Request::new(args)?
+        .progress::<core::convert::Infallible>(|address, max| {
+            let (count, result) = take(max, |bytes| super::store(address, bytes));
+            result.map(|()| count).map_err(Failure::Error)
+        })
+        .unwrap_or_else(|never| match never {})
 }
 
 pub fn sample() -> [u8; 16] {
     let mut data = [0; 16];
+    trames_kernel::entropy::fill(&mut data).expect("boot entropy provider");
+    data
+}
+
+#[unsafe(no_mangle)]
+pub fn trames_guest_entropy(data: &mut [u8]) -> Result<(), trames_kernel::entropy::Unavailable> {
     let mut n = 0;
     while n < data.len() {
         let (count, ()) = take(data.len() - n, |bytes| {
@@ -79,7 +76,7 @@ pub fn sample() -> [u8; 16] {
         });
         n += count;
     }
-    data
+    Ok(())
 }
 
 pub(crate) fn take<T>(max: usize, copy: impl FnOnce(&[u8]) -> T) -> (usize, T) {

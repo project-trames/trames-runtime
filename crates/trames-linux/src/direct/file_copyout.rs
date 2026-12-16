@@ -32,6 +32,7 @@ impl Bytes {
 /// Count results allocate nothing. A scalar/stat result owns its one segment
 /// inline, and an owned read Vec moves here without another Arc allocation.
 enum Parts {
+    Entropy(crate::entropy::Output),
     Data {
         first: Option<Part>,
         rest: VecDeque<Part>,
@@ -67,7 +68,7 @@ impl Parts {
     fn front_mut(&mut self) -> Option<&mut Part> {
         match self {
             Self::Data { first, .. } => first.as_mut(),
-            Self::Stat { .. } => None,
+            Self::Stat { .. } | Self::Entropy(_) => None,
         }
     }
     fn pop_front(&mut self) {
@@ -98,6 +99,12 @@ pub(in crate::direct) struct FileCopyout {
     resources: trames_vfs::FileResources,
 }
 impl FileCopyout {
+    pub(in crate::direct) fn entropy(output: crate::entropy::Output) -> Self {
+        let mut copy = Self::new(&FileOutput::None, Ok(trames_vfs::FileValue::Count(0)));
+        copy.parts = Parts::Entropy(output);
+        copy.partial_read = true;
+        copy
+    }
     pub(in crate::direct) fn append(&mut self, address: u64, bytes: Vec<u8>) {
         self.push(address, bytes);
     }
@@ -349,6 +356,17 @@ impl FileCopyout {
             return Ok(result);
         }
         self.waiting = None;
+        if let Parts::Entropy(output) = &mut self.parts {
+            let result = output.progress(memory);
+            self.copied = output.copied();
+            return match result {
+                Ok(result) => self.finish(result),
+                Err(fault) => {
+                    self.waiting = Some(fault.wait.clone());
+                    Err(fault)
+                }
+            };
+        }
         while let Parts::Stat {
             address,
             bytes,

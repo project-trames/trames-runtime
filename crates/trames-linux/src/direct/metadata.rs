@@ -278,23 +278,10 @@ impl DirectSyscalls {
         if self.file_prepared(278, args) {
             return None;
         }
-        let count = match crate::entropy::parameters(args) {
-            Ok(count) => count,
+        let output = match crate::entropy::Output::new(args, memory) {
+            Ok(output) => output,
             Err(error) => return Some(Err(error)),
         };
-        // import_ubuf performs access_ok before generating data. This checks
-        // only the address extent, without touching a lazy backing or imposing
-        // an all-pages-present requirement on subsequent user copies.
-        let address = args[0] & 0x00ff_ffff_ffff_ffff;
-        if address >= trames_memory::ADDRESS_LIMIT
-            || count as u64 > trames_memory::ADDRESS_LIMIT - address
-        {
-            return Some(Err(Errno(14)));
-        }
-        let mut bytes = vec![0; count];
-        if let Err(error) = crate::fill_entropy(&mut bytes) {
-            return Some(Err(error));
-        }
-        self.finish_metadata_output(278, args, args[0], bytes, true, memory)
+        self.finish_file_copyout(278, args, file::FileCopyout::entropy(output), memory)
     }
 }

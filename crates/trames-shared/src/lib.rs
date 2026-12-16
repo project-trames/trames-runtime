@@ -24,6 +24,7 @@ pub mod collections;
 pub mod diagnostics;
 #[cfg(feature = "hosted")]
 pub use diagnostics::eprintln;
+pub mod entropy;
 pub mod fault_accounting;
 pub mod flows;
 pub mod hash;

@@ -107,11 +107,17 @@ static int api(void){
         check(get(out,4097,f)==4097 && memcmp(data,out,4097));
     }
     check(get(0,1,0)==-14 && get(0,0,0)==0);
+    check(get(-1,0,0)==-14 && get(-1,0,6)==-22 && get(out,16,1UL<<32)==16);
+    long size=(1<<20)+37;
+    long big=six(222,0,size+1,3,34,-1,0);
+    check(big>0 && get(big+1,size,0)==size && !call(215,big,size+1,0));
     long p=six(222,0,8192,3,34,-1,0);
     check(p>0 && !call(226,p+4096,4096,0));
     // ARM copy_to_user can stop at a short machine word before the fault.
     long got=get(p+3900,8192,0),n=read(open(random,0),p+4071,512);
     check(got>0 && got<=196 && n>0 && n<=25);
+    got=get(p+3900,-1,0);
+    check(got>0 && got<=196);
     return 0;
 }
 static int family(void){

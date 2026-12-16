@@ -94,7 +94,7 @@ pub use timer::{timerfd_control, timerfd_control_with_boot};
 pub use trames_shared::boottime::Boottime;
 
 pub fn fill_entropy(bytes: &mut [u8]) -> Result<(), trames_vfs::Errno> {
-    getrandom::fill(bytes).map_err(|_| trames_vfs::Errno(5))
+    trames_shared::entropy::fill(bytes).map_err(|_| trames_vfs::Errno(5))
 }
 
 pub const SYS_WRITE: u64 = 64;

@@ -458,7 +458,7 @@ impl Socket {
             u32::from(cursor - low)
         } else {
             let mut seed = [0; 2];
-            getrandom::fill(&mut seed).map_err(|_| NetError(5))?;
+            trames_shared::entropy::fill(&mut seed).map_err(|_| NetError(5))?;
             u32::from(u16::from_ne_bytes(seed)) % span
         };
         for offset in 0..span {
