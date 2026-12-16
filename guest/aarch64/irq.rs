@@ -32,10 +32,14 @@ fn record(index: usize) {
 #[no_mangle]
 extern "C" fn init_irq() {
     let n = cores();
+    #[cfg(arena_probe)]
+    assert_eq!(n, 2, "use --smp-gic with the allocator probe");
     if n == 0 {
         return;
     }
     assert!(n <= 2 && smp::cpu() < n);
+    #[cfg(arena_probe)]
+    super::arena::probe::run(smp::cpu());
     let hz = gic::enable();
     let ticks = (hz * FAIR_QUANTUM_NS).div_ceil(1_000_000_000);
     assert!(ticks != 0 && ticks <= i32::MAX as u64);

@@ -86,6 +86,7 @@ def pack(kernel, user, *, program=False, avx=False, memory=False, smp=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--arena-probe', action='store_true', help='test two-CPU resident allocation')
     parser.add_argument('--smp', action='store_true', help='boot a second vCPU for guest IPIs')
     parser.add_argument('--pause', action='store_true', help='test-only exit with a held futex bucket')
     parser.add_argument('--simd', action='store_true', help='enable SSE2 and save state on entry')
@@ -114,6 +115,8 @@ def main():
         parser.error('--deferred requires --smp')
     if options.pause and not (options.handoff and options.smp):
         parser.error('--pause requires --smp --handoff')
+    if options.arena_probe and not options.smp:
+        parser.error('--arena-probe requires --smp')
     if options.smp and (options.overflow or options.negative):
         parser.error('failure probes require one processor')
     if options.overflow and options.negative:
@@ -150,6 +153,10 @@ def main():
         directory.mkdir(exist_ok=True)
     if options.smp:
         directory = directory / 'smp'
+        directory.mkdir(exist_ok=True)
+    if options.arena_probe:
+        args.extend(['--cfg', 'arena_probe'])
+        directory = directory / 'arena'
         directory.mkdir(exist_ok=True)
     if elastic:
         args.extend(['--cfg', 'elastic'])

@@ -37,6 +37,9 @@ mod window;
 
 // EL1 device aliases live above the entire dynamic user window.
 const ENTROPY: usize = 0x132000;
+// The same image can start a secondary. Treat donated RAM as uninitialized.
+const PARALLEL_HEAP: bool = true;
+const ZEROED_HEAP: bool = false;
 fn boot_memory() -> core::ops::Range<usize> {
     0x190000..0x1b0000
 }

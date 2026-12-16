@@ -1,53 +1,97 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! One resident heap for supervisor allocations. Each donated range owns
-//! its page descriptors. Slabs and contiguous allocations compete for the
-//! same pages, and an empty slab immediately rejoins the free runs.
+//! One resident arena. A grant is published once and stays mapped until
+//! shutdown. A CPU may allocate, resize or return memory from any grant.
+//! No allocation waits for a CPU to unlock a free list. A suspended CPU
+//! can only retain the pages or slots it has already claimed.
 use core::{
     alloc::{GlobalAlloc, Layout},
-    cell::UnsafeCell,
     mem::size_of,
     ops::Range,
-    ptr::{null_mut, NonNull},
+    ptr::null_mut,
+    sync::atomic::{
+        AtomicPtr, AtomicU16, AtomicU64, AtomicUsize,
+        Ordering::{AcqRel, Acquire, Relaxed, Release},
+    },
 };
+
+// The single-CPU board runs with interrupts masked and never switches
+// execution slots inside GlobalAlloc. It can apply the same transitions
+// using plain loads and stores. Any board that can start a secondary,
+// including all concurrent unit tests, uses the shared operations.
+#[cfg(not(test))]
+use super::PARALLEL_HEAP;
+#[cfg(test)]
+const PARALLEL_HEAP: bool = true;
+
+macro_rules! replace {
+    ($word:expr, $old:expr, $new:expr, $order:expr) => {{
+        if PARALLEL_HEAP {
+            $word.compare_exchange_weak($old, $new, $order, Relaxed)
+        } else {
+            // No other actor can have changed this word since the load.
+            $word.store($new, Relaxed);
+            Ok($old)
+        }
+    }};
+}
+#[inline]
+fn clear_bits(word: &AtomicU64, bits: u64) -> u64 {
+    if PARALLEL_HEAP {
+        word.fetch_and(!bits, Release)
+    } else {
+        let old = word.load(Relaxed);
+        word.store(old & !bits, Relaxed);
+        old
+    }
+}
+
+#[inline]
+fn account(counter: &AtomicUsize, bytes: usize) -> usize {
+    let old = if PARALLEL_HEAP {
+        counter.fetch_add(bytes, Relaxed)
+    } else {
+        let old = counter.load(Relaxed);
+        counter.store(old.wrapping_add(bytes), Relaxed);
+        old
+    };
+    old.wrapping_add(bytes)
+}
 
 const PAGE: usize = 4096;
 const MIN: usize = 16;
 const CLASSES: usize = (PAGE / MIN).ilog2() as usize;
-const BINS: usize = usize::BITS as usize - PAGE.ilog2() as usize;
-const NONE: usize = usize::MAX;
+const WORD: usize = u64::BITS as usize;
+const COUNT: u16 = (PAGE / MIN * 2 - 1) as u16;
+type Slots = [AtomicU64; PAGE / MIN / WORD];
+type Available = [AtomicU64; CLASSES];
 
-#[derive(Clone, Copy)]
-struct Node {
-    next: usize,
-    prev: usize,
-    // Free runs store the length at both ends. Allocations store zero
-    // at both ends. Interior descriptors are never inspected.
-    free: usize,
-    slots: [u64; PAGE / MIN / 64],
-}
-impl Node {
-    const EMPTY: Self = Self {
-        next: NONE,
-        prev: NONE,
-        free: 0,
-        slots: [0; PAGE / MIN / 64],
-    };
+// The page bitmap is authoritative. Partial and summary bits are search
+// hints only. Never use them as proof that a slab is still present.
+#[repr(C)]
+struct Group {
+    pages: AtomicU64,
+    partial: Available,
+    state: [AtomicU16; WORD],
 }
 
 struct Pool {
-    next: Option<NonNull<Pool>>,
+    next: *mut Pool,
     start: usize,
     end: usize,
     base: usize,
     pages: usize,
-    nodes: NonNull<Node>,
-    heads: [usize; BINS + CLASSES],
-    reserved: usize,
-    used: usize,
+    groups: *mut Group,
+    summary: *mut Available,
+    slots: *mut Slots,
+    reserved: AtomicUsize,
+    low: AtomicUsize,
+    high: AtomicUsize,
+    extent: AtomicUsize,
 }
-fn bin(pages: usize) -> usize {
-    pages.ilog2() as usize
-}
+// SAFETY: links and layout stay immutable. Shared mutation is confined
+// to atomics within the grant. Slab bitmap lifetime is pinned by state.
+unsafe impl Sync for Pool {}
+
 fn charge(layout: Layout) -> usize {
     let n = layout.size().max(MIN);
     if n <= PAGE / 2 && layout.align() <= PAGE / 2 {
@@ -57,352 +101,512 @@ fn charge(layout: Layout) -> usize {
     }
 }
 
+fn mask(start: usize, end: usize) -> u64 {
+    (u64::MAX << (start % WORD)) & (u64::MAX >> (end.wrapping_neg() % WORD))
+}
+
+#[inline]
+fn refresh_hint(word: &AtomicU64, bit: u64, active: impl Fn() -> bool) {
+    loop {
+        let needed = active();
+        if !PARALLEL_HEAP {
+            let old = word.load(Relaxed);
+            word.store(if needed { old | bit } else { old & !bit }, Relaxed);
+            return;
+        }
+        if needed {
+            word.fetch_or(bit, AcqRel);
+        } else {
+            word.fetch_and(!bit, AcqRel);
+        }
+        if needed == active() {
+            return;
+        }
+    }
+}
+
 impl Pool {
-    // SAFETY: exclusive page-aligned resident memory. Metadata precedes all
-    // payloads and is never borrowed as part of a returned allocation.
-    unsafe fn attach(range: Range<usize>, next: Option<NonNull<Pool>>) -> Option<NonNull<Self>> {
+    // SAFETY: the caller owns a permanently mapped range. Only the boot
+    // owner donates grants, including while other CPUs use earlier grants.
+    unsafe fn attach(range: Range<usize>, next: *mut Pool, zeroed: bool) -> Option<*mut Self> {
         if range.start == 0 || !range.start.is_multiple_of(PAGE) || !range.end.is_multiple_of(PAGE)
         {
             return None;
         }
         let bytes = range.end.checked_sub(range.start)?;
-        let pages = bytes.checked_sub(size_of::<Self>())? / (PAGE + size_of::<Node>());
-        if pages == 0 || bytes > isize::MAX as usize {
+        if bytes > isize::MAX as usize {
             return None;
         }
-        let mut pool = NonNull::new(range.start as *mut Self)?;
-        let nodes = NonNull::new((range.start + size_of::<Self>()) as *mut Node)?;
-        const _: () = assert!(core::mem::align_of::<Pool>() >= core::mem::align_of::<Node>());
+        let mut pages = bytes.checked_sub(size_of::<Self>())? / (PAGE + size_of::<Slots>());
+        // Find the largest usable extent accounting for the final partial
+        // group. All metadata is in the grant, outside all payload pages.
+        let mut lo = 0;
+        while lo < pages {
+            let n = lo + (pages - lo).div_ceil(2);
+            let groups = n.div_ceil(WORD);
+            let need = size_of::<Self>()
+                + n * (PAGE + size_of::<Slots>())
+                + groups * size_of::<Group>()
+                + groups.div_ceil(WORD) * size_of::<Available>();
+            if need <= bytes {
+                lo = n;
+            } else {
+                pages = n - 1;
+            }
+        }
+        if pages == 0 {
+            return None;
+        }
+        let pool = range.start as *mut Self;
+        let n = pages.div_ceil(WORD);
+        // SAFETY: all three arrays are 8-byte aligned. All-zero is valid
+        // for the atomic indices. Initialize Slots lazily for slab pages
+        // only, to leave RAM for large runs demand-zero on the monitor.
+        const _: () = assert!(core::mem::align_of::<Pool>() >= 8);
         unsafe {
-            pool.as_ptr().write(Self {
+            let groups = pool.add(1).cast::<Group>();
+            let summary = groups.add(n).cast::<Available>();
+            let slots = summary.add(n.div_ceil(WORD)).cast::<Slots>();
+            if !zeroed {
+                groups.write_bytes(0, n);
+                summary.write_bytes(0, n.div_ceil(WORD));
+            }
+            pool.write(Self {
                 next,
                 start: range.start,
                 end: range.end,
                 base: range.end - pages * PAGE,
                 pages,
-                nodes,
-                heads: [NONE; BINS + CLASSES],
-                reserved: 0,
-                used: 0,
+                groups,
+                summary,
+                slots,
+                reserved: AtomicUsize::new(0),
+                low: AtomicUsize::new(0),
+                high: AtomicUsize::new(n - 1),
+                extent: AtomicUsize::new(0),
             });
-            pool.as_mut().insert_run(0, pages);
         }
         Some(pool)
     }
-    fn ptr(&self, i: usize) -> *mut Node {
-        debug_assert!(i < self.pages);
-        // SAFETY: one descriptor per page, allocated by attach.
-        unsafe { self.nodes.as_ptr().add(i) }
+    fn group(&self, group: usize) -> &Group {
+        debug_assert!(group < self.pages.div_ceil(WORD));
+        // SAFETY: initialized on attach, valid throughout the grant.
+        unsafe { &*self.groups.add(group) }
     }
-    fn node(&self, i: usize) -> &Node {
-        // SAFETY: only a live slab or an initialized boundary is read.
-        unsafe { &*self.ptr(i) }
+    fn summary(&self, chunk: usize, class: usize) -> &AtomicU64 {
+        debug_assert!(chunk < self.pages.div_ceil(WORD * WORD));
+        // SAFETY: every group is covered by one summary bit.
+        unsafe { &(*self.summary.add(chunk))[class] }
     }
-    fn node_mut(&mut self, i: usize) -> &mut Node {
-        // SAFETY: exclusive heap operation on a live descriptor.
-        unsafe { &mut *self.ptr(i) }
-    }
-    fn set(&mut self, i: usize, value: Node) {
-        // SAFETY: initialize before the descriptor becomes a boundary.
-        unsafe { self.ptr(i).write(value) }
-    }
-    fn link(&mut self, list: usize, i: usize) {
-        let head = self.heads[list];
-        self.node_mut(i).next = head;
-        self.node_mut(i).prev = NONE;
-        if head != NONE {
-            self.node_mut(head).prev = i;
-        }
-        self.heads[list] = i;
-    }
-    fn unlink(&mut self, list: usize, i: usize) {
-        let Node { next, prev, .. } = *self.node(i);
-        if prev == NONE {
-            self.heads[list] = next;
-        } else {
-            self.node_mut(prev).next = next;
-        }
-        if next != NONE {
-            self.node_mut(next).prev = prev;
-        }
-    }
-    fn insert_run(&mut self, i: usize, n: usize) {
-        let value = Node {
-            free: n,
-            ..Node::EMPTY
-        };
-        self.set(i, value);
-        if n > 1 {
-            self.set(i + n - 1, value);
-        }
-        self.link(bin(n), i);
-    }
-    fn carve(&mut self, i: usize, start: usize, n: usize) {
-        let length = self.node(i).free;
-        self.unlink(bin(length), i);
-        if start > i {
-            self.insert_run(i, start - i);
-        }
-        if start + n < i + length {
-            self.insert_run(start + n, i + length - start - n);
-        }
-        self.set(start, Node::EMPTY);
-        if n > 1 {
-            self.set(start + n - 1, Node::EMPTY);
-        }
-        self.reserved += n * PAGE;
-    }
-    fn take(&mut self, n: usize, align: usize, frame: bool) -> Option<usize> {
-        for list in bin(n)..BINS {
-            let mut i = self.heads[list];
-            while i != NONE {
-                // Keep hardware frames at the opposite edge from objects
-                // that grow via realloc. No pages are reserved for either.
-                if frame {
-                    let last = i + self.node(i).free - 1;
-                    self.carve(i, last, 1);
-                    return Some(last);
+
+    // Return the first conflicting page, rolling back just our prefix.
+    // No two reservations can strand each other: words are claimed in
+    // ascending order and contention never waits for the other claimant.
+    fn claim(&self, start: usize, end: usize) -> Result<(), usize> {
+        debug_assert!(start < end && end <= self.pages);
+        let mut at = start;
+        while at < end {
+            let word = &self.group(at / WORD).pages;
+            let stop = (at / WORD * WORD + WORD).min(end);
+            let bits = mask(at, stop);
+            let mut live = word.load(Relaxed);
+            loop {
+                let conflict = live & bits;
+                if conflict != 0 {
+                    self.clear(start, at);
+                    return Err(at / WORD * WORD + conflict.trailing_zeros() as usize);
                 }
-                let addr = (self.base + i * PAGE).checked_next_multiple_of(align)?;
-                let start = (addr - self.base) / PAGE;
-                let node = self.node(i);
-                if start + n <= i + node.free {
-                    self.carve(i, start, n);
-                    return Some(start);
+                match replace!(word, live, live | bits, Acquire) {
+                    Ok(_) => break,
+                    Err(new) => live = new,
                 }
-                i = node.next;
+            }
+            at = stop;
+        }
+        account(&self.reserved, (end - start) * PAGE);
+        Ok(())
+    }
+    fn clear(&self, mut at: usize, end: usize) {
+        while at < end {
+            let stop = (at / WORD * WORD + WORD).min(end);
+            let bits = mask(at, stop);
+            let old = clear_bits(&self.group(at / WORD).pages, bits);
+            debug_assert_eq!(old & bits, bits);
+            at = stop;
+        }
+    }
+    fn release(&self, start: usize, n: usize) {
+        account(&self.reserved, (n * PAGE).wrapping_neg());
+        self.clear(start, start + n);
+        // Reuse released multi-page buffers before extending the working set.
+        if n > 1 && start < self.extent.load(Relaxed) {
+            if PARALLEL_HEAP {
+                self.extent.fetch_min(start, Relaxed);
+            } else {
+                self.extent.store(start, Relaxed);
+            }
+        }
+    }
+    fn single(&self, frame: bool) -> Option<usize> {
+        // Take hardware frames from the opposite edge to growing objects.
+        let cursor = if frame { &self.high } else { &self.low };
+        let mut group = cursor.load(Relaxed);
+        let groups = self.pages.div_ceil(WORD);
+        for _ in 0..groups {
+            let word = &self.group(group).pages;
+            let valid = mask(0, (self.pages - group * WORD).min(WORD));
+            let mut live = word.load(Relaxed);
+            while live & valid != valid {
+                let free = !live & valid;
+                let slot = if frame {
+                    63 - free.leading_zeros()
+                } else {
+                    free.trailing_zeros()
+                };
+                match replace!(word, live, live | (1 << slot), Acquire) {
+                    Ok(_) => {
+                        if cursor.load(Relaxed) != group {
+                            cursor.store(group, Relaxed);
+                        }
+                        account(&self.reserved, PAGE);
+                        return Some(group * WORD + slot as usize);
+                    }
+                    Err(new) => live = new,
+                }
+            }
+            group = if frame {
+                group.checked_sub(1).unwrap_or(groups - 1)
+            } else if group + 1 == groups {
+                0
+            } else {
+                group + 1
+            };
+        }
+        None
+    }
+    fn run(&self, n: usize, align: usize) -> Option<usize> {
+        if n == 1 && align <= PAGE {
+            return self.single(align == PAGE);
+        }
+        let last = self.pages.checked_sub(n)?;
+        let hint = self.extent.load(Relaxed).min(last);
+        // Wrap by candidate start, never by extent end. In particular a
+        // large allocation can span the hint or reclaim the entire grant.
+        let start = self
+            .search(hint, last + 1, n, align)
+            .or_else(|| self.search(0, hint, n, align))?;
+        self.extent.store(start + n, Relaxed);
+        Some(start)
+    }
+    fn search(&self, mut at: usize, stop: usize, n: usize, align: usize) -> Option<usize> {
+        while at < stop {
+            let addr = (self.base + at * PAGE).checked_next_multiple_of(align.max(PAGE))?;
+            at = (addr - self.base) / PAGE;
+            if at >= stop {
+                break;
+            }
+            // Skip an occupied prefix without performing atomic writes.
+            let live = self.group(at / WORD).pages.load(Relaxed) >> (at % WORD);
+            if live & 1 != 0 {
+                at += live.trailing_ones() as usize;
+                continue;
+            }
+            match self.claim(at, at + n) {
+                Ok(()) => return Some(at),
+                Err(busy) => at = busy + 1,
             }
         }
         None
     }
-    fn release(&mut self, mut i: usize, mut n: usize) {
-        self.reserved -= n * PAGE;
-        if i != 0 {
-            let left = self.node(i - 1).free;
-            if left != 0 {
-                i -= left;
-                self.unlink(bin(left), i);
-                n += left;
-            }
-        }
-        if i + n < self.pages {
-            let right = self.node(i + n).free;
-            if right != 0 {
-                self.unlink(bin(right), i + n);
-                n += right;
-            }
-        }
-        self.insert_run(i, n);
-    }
-    fn slab(&mut self, bytes: usize) -> Option<usize> {
-        let list = BINS + bin(bytes / MIN);
-        let mut i = self.heads[list];
-        if i == NONE {
-            i = self.take(1, PAGE, false)?;
-            self.link(list, i);
-        }
-        let capacity = PAGE / bytes;
-        let slots = &mut self.node_mut(i).slots;
-        // Occupied bits. At most four words, independent of grant size.
-        let mut word = 0;
-        while slots[word] == u64::MAX {
-            word += 1;
-        }
-        let bit = slots[word].trailing_ones() as usize;
-        slots[word] |= 1 << bit;
-        let index = word * 64 + bit;
-        debug_assert!(index < capacity);
-        if slots.iter().map(|m| m.count_ones() as usize).sum::<usize>() == capacity {
-            self.unlink(list, i);
-        }
-        Some(i * PAGE + index * bytes)
-    }
-    fn alloc(&mut self, bytes: usize, align: usize) -> Option<usize> {
-        let offset = if bytes < PAGE {
-            self.slab(bytes)?
-        } else {
-            self.take(
-                bytes / PAGE,
-                align.max(PAGE),
-                bytes == PAGE && align == PAGE,
-            )? * PAGE
-        };
-        self.used += bytes;
-        Some(self.base + offset)
-    }
-    fn free(&mut self, addr: usize, bytes: usize) {
-        let i = (addr - self.base) / PAGE;
-        self.used -= bytes;
-        if bytes >= PAGE {
-            self.release(i, bytes / PAGE);
-            return;
-        }
-        let list = BINS + bin(bytes / MIN);
-        let index = addr % PAGE / bytes;
-        let slots = &mut self.node_mut(i).slots;
-        let bit = 1u64 << (index % 64);
-        debug_assert_ne!(slots[index / 64] & bit, 0);
-        slots[index / 64] &= !bit;
-        let left = slots.iter().map(|m| m.count_ones() as usize).sum::<usize>();
-        if left == 0 {
-            self.unlink(list, i);
-            self.release(i, 1);
-        } else if left + 1 == PAGE / bytes {
-            self.link(list, i);
-        }
-    }
-    fn resize(&mut self, addr: usize, old: usize, new: usize) -> bool {
+    fn resize(&self, addr: usize, old: usize, new: usize) -> bool {
         if old == new {
             return true;
         }
         if old < PAGE || new < PAGE {
             return false;
         }
-        let i = (addr - self.base) / PAGE;
-        let end = i + old / PAGE;
-        if new > old {
-            let extra = (new - old) / PAGE;
-            if end == self.pages || self.node(end).free < extra {
-                return false;
-            }
-            self.carve(end, end, extra);
-        } else {
-            self.set(i + new / PAGE - 1, Node::EMPTY);
-            self.release(i + new / PAGE, (old - new) / PAGE);
+        let start = (addr - self.base) / PAGE;
+        let end = start + old / PAGE;
+        let next = start + new / PAGE;
+        if next > self.pages {
+            return false;
         }
-        self.used = self.used - old + new;
-        true
+        if next > end {
+            self.claim(end, next).is_ok()
+        } else {
+            self.release(next, end - next);
+            true
+        }
+    }
+
+    fn tag(class: usize) -> u16 {
+        (class as u16 + 1) * (COUNT + 1)
+    }
+    fn partial(state: u16, class: usize) -> bool {
+        state & !COUNT == Self::tag(class) && (state & COUNT) < ((PAGE / MIN) >> class) as u16
+    }
+    // Only transitions between empty, partial and full change the index.
+    // A peer may have completed a later transition first. Recheck after
+    // each publication so no last free slot disappears from the index.
+    fn refresh(&self, page: usize, class: usize) {
+        let index = page / WORD;
+        let group = self.group(index);
+        let state = &group.state[page % WORD];
+        let pages = &group.partial[class];
+        refresh_hint(pages, 1 << (page % WORD), || {
+            Self::partial(state.load(Acquire), class)
+        });
+        let summary = self.summary(index / WORD, class);
+        refresh_hint(summary, 1 << (index % WORD), || pages.load(Acquire) != 0);
+    }
+    fn pin_slot(&self, page: usize, class: usize) -> Option<usize> {
+        let state = &self.group(page / WORD).state[page % WORD];
+        let mut seen = state.load(Relaxed);
+        // The count includes reservations which have not selected a slot.
+        // A stale hint may select a *new* slab of the same class, but only
+        // a successful acquire pins its current, initialized bitmap.
+        loop {
+            if !Self::partial(seen, class) {
+                return None;
+            }
+            match replace!(state, seen, seen + 1, Acquire) {
+                Ok(_) => break,
+                Err(now) => seen = now,
+            }
+        }
+        let bytes = MIN << class;
+        let capacity = PAGE / bytes;
+        if (seen & COUNT) as usize + 1 == capacity {
+            self.refresh(page, class);
+        }
+        // SAFETY: the pin prevents this page from being returned or retyped.
+        let slots = unsafe { &*self.slots.add(page) };
+        // Each reservation guarantees a vacancy. If concurrent frees move
+        // the vacancy across a word boundary, restart the bounded scan.
+        loop {
+            for (i, word) in slots[..capacity.div_ceil(WORD)].iter().enumerate() {
+                let mut live = word.load(Relaxed);
+                while live != u64::MAX {
+                    let bit = live.trailing_ones() as usize;
+                    match replace!(word, live, live | (1 << bit), Acquire) {
+                        Ok(_) => {
+                            debug_assert!(i * WORD + bit < capacity);
+                            return Some(self.base + page * PAGE + (i * WORD + bit) * bytes);
+                        }
+                        Err(new) => live = new,
+                    }
+                }
+            }
+        }
+    }
+    fn slab(&self, bytes: usize) -> Option<usize> {
+        let class = (bytes / MIN).ilog2() as usize;
+        for chunk in 0..self.pages.div_ceil(WORD * WORD) {
+            let mut groups = self.summary(chunk, class).load(Acquire);
+            while groups != 0 {
+                let index = chunk * WORD + groups.trailing_zeros() as usize;
+                let mut pages = self.group(index).partial[class].load(Acquire);
+                while pages != 0 {
+                    let page = index * WORD + pages.trailing_zeros() as usize;
+                    if let Some(addr) = self.pin_slot(page, class) {
+                        return Some(addr);
+                    }
+                    pages &= pages - 1;
+                }
+                groups &= groups - 1;
+            }
+        }
+        let page = self.single(false)?;
+        // SAFETY: exclusive page, before publication. Slot zero belongs
+        // to this allocation. No previous pin survives page release.
+        unsafe {
+            let slots = self.slots.add(page);
+            slots.write_bytes(0, 1);
+            let valid = mask(0, (PAGE / bytes).min(WORD));
+            (*slots)[0].store(!valid | 1, Relaxed);
+        }
+        let state = &self.group(page / WORD).state[page % WORD];
+        debug_assert_eq!(state.load(Relaxed), 0);
+        state.store(Self::tag(class) | 1, Release);
+        self.refresh(page, class);
+        Some(self.base + page * PAGE)
+    }
+    fn free(&self, addr: usize, bytes: usize) {
+        let page = (addr - self.base) / PAGE;
+        if bytes >= PAGE {
+            self.release(page, bytes / PAGE);
+            return;
+        }
+        let class = (bytes / MIN).ilog2() as usize;
+        let slot = addr % PAGE / bytes;
+        let bit = 1u64 << (slot % WORD);
+        // SAFETY: the caller owns one live slot and its pin until the
+        // decrement. Release its contents to the next slot claimant.
+        let old = unsafe { clear_bits(&(*self.slots.add(page))[slot / WORD], bit) };
+        debug_assert_ne!(old & bit, 0);
+        let state = &self.group(page / WORD).state[page % WORD];
+        let mut seen = state.load(Relaxed);
+        loop {
+            debug_assert_eq!(seen & !COUNT, Self::tag(class));
+            let count = seen & COUNT;
+            let next = if count == 1 { 0 } else { seen - 1 };
+            match replace!(state, seen, next, AcqRel) {
+                Ok(_) => {
+                    if count == 1 {
+                        self.refresh(page, class);
+                        self.release(page, 1);
+                    } else if count as usize == PAGE / bytes {
+                        self.refresh(page, class);
+                    }
+                    return;
+                }
+                Err(new) => seen = new,
+            }
+        }
     }
 }
 
-#[derive(Default)]
-struct Heap {
-    first: Option<NonNull<Pool>>,
-    used: usize,
-    peak: usize,
-    requests: u64,
-    releases: u64,
+struct Arena {
+    first: AtomicPtr<Pool>,
+    used: AtomicUsize,
+    peak: AtomicUsize,
+    requests: AtomicU64,
+    releases: AtomicU64,
 }
-impl Heap {
-    unsafe fn add(&mut self, range: Range<usize>) -> bool {
-        let mut entry = self.first;
-        while let Some(pool) = entry {
-            // SAFETY: linked metadata stays resident until removed.
-            let pool = unsafe { pool.as_ref() };
+impl Arena {
+    const fn new() -> Self {
+        Self {
+            first: AtomicPtr::new(null_mut()),
+            used: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            requests: AtomicU64::new(0),
+            releases: AtomicU64::new(0),
+        }
+    }
+    // SAFETY: the boot owner serializes donation, independently of all
+    // readers. The new grant is exclusive, and never unmapped or replaced.
+    unsafe fn add(&self, range: Range<usize>) -> bool {
+        unsafe { self.donate(range, false) }
+    }
+    // SAFETY: same lifetime as add. Only the pristine zero-filled board
+    // grant can omit initialization of the cold bitmap pages.
+    unsafe fn donate(&self, range: Range<usize>, zeroed: bool) -> bool {
+        let first = self.first.load(Acquire);
+        let mut next = first;
+        while let Some(pool) = unsafe { next.as_ref() } {
             if range.start < pool.end && pool.start < range.end {
                 return false;
             }
-            entry = pool.next;
+            next = pool.next;
         }
-        let Some(pool) = (unsafe { Pool::attach(range, self.first) }) else {
+        let Some(pool) = (unsafe { Pool::attach(range, first, zeroed) }) else {
             return false;
         };
-        self.first = Some(pool);
+        self.first.store(pool, Release);
         true
     }
-    fn find(&mut self, addr: usize) -> &mut Pool {
-        let mut entry = self.first;
-        while let Some(mut pool) = entry {
-            // SAFETY: the heap uniquely owns all linked allocation metadata.
-            let pool = unsafe { pool.as_mut() };
-            if (pool.base..pool.end).contains(&addr) {
-                return pool;
-            }
-            entry = pool.next;
-        }
-        panic!("allocation outside resident grants")
+    fn pools(&self) -> impl Iterator<Item = &Pool> {
+        let mut next = self.first.load(Acquire);
+        core::iter::from_fn(move || {
+            // SAFETY: every link was initialized before release publication.
+            let pool = unsafe { next.as_ref() }?;
+            next = pool.next;
+            Some(pool)
+        })
     }
-    fn alloc(&mut self, layout: Layout) -> *mut u8 {
+    fn find(&self, addr: usize) -> &Pool {
+        self.pools()
+            .find(|p| (p.base..p.end).contains(&addr))
+            .expect("outside resident grants")
+    }
+    fn usage(&self) -> (usize, usize) {
+        self.pools().fold((0, 0), |(total, reserved), p| {
+            (total + p.pages * PAGE, reserved + p.reserved.load(Relaxed))
+        })
+    }
+    fn increase(&self, bytes: usize) {
+        let used = account(&self.used, bytes);
+        if used > self.peak.load(Relaxed) {
+            if PARALLEL_HEAP {
+                self.peak.fetch_max(used, Relaxed);
+            } else {
+                self.peak.store(used, Relaxed);
+            }
+        }
+    }
+    fn prepare(&self) {
+        #[cfg(not(test))]
+        {
+            if super::trames_guest_preemption().disabled() {
+                super::finish(0xbad9)
+            }
+            if self.first.load(Acquire).is_null() {
+                // Only the boot CPU can run before publication of its
+                // initial grant. Secondary entry requires an online arena.
+                if !super::boot_cpu() {
+                    super::finish(0xbad9)
+                }
+                assert!(unsafe { self.donate(super::boot_memory(), super::ZEROED_HEAP) });
+            }
+        }
+    }
+}
+
+// SAFETY: all callers use the original layout, which distinguishes a
+// slab slot from a run. Ownership of the old allocation is exclusive
+// through resize. No operation waits on a host facility or another CPU.
+unsafe impl GlobalAlloc for Arena {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        self.prepare();
         let bytes = charge(layout);
-        let mut entry = self.first;
-        while let Some(mut pool) = entry {
-            // SAFETY: one allocator operation on the boot CPU.
-            let pool = unsafe { pool.as_mut() };
-            if let Some(addr) = pool.alloc(bytes, layout.align()) {
-                self.requests += 1;
-                self.used += bytes;
-                self.peak = self.peak.max(self.used);
+        for pool in self.pools() {
+            let addr = if bytes < PAGE {
+                pool.slab(bytes)
+            } else {
+                pool.run(bytes / PAGE, layout.align())
+                    .map(|page| pool.base + page * PAGE)
+            };
+            if let Some(addr) = addr {
+                if PARALLEL_HEAP {
+                    self.requests.fetch_add(1, Relaxed);
+                } else {
+                    self.requests
+                        .store(self.requests.load(Relaxed).wrapping_add(1), Relaxed);
+                }
+                self.increase(bytes);
                 return addr as *mut u8;
             }
-            entry = pool.next;
         }
         null_mut()
     }
-    fn free(&mut self, addr: usize, layout: Layout) {
-        let bytes = charge(layout);
-        self.find(addr).free(addr, bytes);
-        self.used -= bytes;
-        self.releases += 1;
-    }
-    fn usage(&self) -> (usize, usize) {
-        let mut capacity = 0;
-        let mut reserved = 0;
-        let mut entry = self.first;
-        while let Some(pool) = entry {
-            // SAFETY: stable metadata for the duration of this query.
-            let pool = unsafe { pool.as_ref() };
-            capacity += pool.pages * PAGE;
-            reserved += pool.reserved;
-            entry = pool.next;
-        }
-        (capacity, reserved)
-    }
-}
-
-struct Arena(UnsafeCell<Heap>);
-impl Arena {
-    const fn new() -> Self {
-        Self(UnsafeCell::new(Heap {
-            first: None,
-            used: 0,
-            peak: 0,
-            requests: 0,
-            releases: 0,
-        }))
-    }
-    fn with<T>(&self, f: impl FnOnce(&mut Heap) -> T) -> T {
-        #[cfg(not(test))]
-        if !super::boot_cpu() || super::PREEMPT.disabled() {
-            super::finish(0xbad9)
-        }
-        // SAFETY: interrupts masked. Operations never allocate, fault, call
-        // the host or schedule. Tests use independent, non-Sync instances.
-        let heap = unsafe { &mut *self.0.get() };
-        #[cfg(not(test))]
-        if heap.first.is_none() {
-            // SAFETY: board-supplied exclusive, writable supervisor interval.
-            assert!(unsafe { heap.add(super::boot_memory()) });
-        }
-        f(heap)
-    }
-}
-#[cfg(not(test))]
-unsafe impl Sync for Arena {}
-
-// SAFETY: each live run or slab slot is disjoint. Pool::take honors
-// alignment in absolute addresses, including alignments larger than a page.
-unsafe impl GlobalAlloc for Arena {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        self.with(|heap| heap.alloc(layout))
-    }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        self.with(|heap| heap.free(ptr as usize, layout))
+        self.prepare();
+        let bytes = charge(layout);
+        account(&self.used, bytes.wrapping_neg());
+        if PARALLEL_HEAP {
+            self.releases.fetch_add(1, Relaxed);
+        } else {
+            self.releases
+                .store(self.releases.load(Relaxed).wrapping_add(1), Relaxed);
+        }
+        self.find(ptr as usize).free(ptr as usize, bytes);
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        self.prepare();
         // SAFETY: GlobalAlloc requires a valid replacement layout.
         let next = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
         let (old, new) = (charge(layout), charge(next));
-        let replacement = self.with(|heap| {
-            if heap.find(ptr as usize).resize(ptr as usize, old, new) {
-                heap.used = heap.used - old + new;
-                heap.peak = heap.peak.max(heap.used);
-                ptr
-            } else {
-                heap.alloc(next)
+        if self.find(ptr as usize).resize(ptr as usize, old, new) {
+            if new > old {
+                self.increase(new - old);
+            } else if old > new {
+                account(&self.used, new.wrapping_sub(old));
             }
-        });
-        if replacement != ptr && !replacement.is_null() {
-            // SAFETY: both disjoint allocations stay live through the copy.
+            return ptr;
+        }
+        let replacement = unsafe { self.alloc(next) };
+        if !replacement.is_null() {
+            // SAFETY: disjoint allocations, both live for the whole copy.
             unsafe {
                 ptr.copy_to_nonoverlapping(replacement, layout.size().min(new_size));
                 self.dealloc(ptr, layout);
@@ -411,6 +615,7 @@ unsafe impl GlobalAlloc for Arena {
         replacement
     }
 }
+
 #[cfg(not(test))]
 #[global_allocator]
 #[cfg_attr(target_arch = "aarch64", link_section = ".arena")]
@@ -419,14 +624,15 @@ static HEAP: Arena = Arena::new();
 #[cfg(not(test))]
 #[allow(dead_code)]
 pub unsafe fn extend(range: Range<usize>) {
-    // SAFETY: caller donates fresh, permanent supervisor RAM.
-    HEAP.with(|heap| assert!(unsafe { heap.add(range) }))
+    HEAP.prepare();
+    // SAFETY: the platform serializes fresh donations.
+    assert!(unsafe { HEAP.add(range) });
 }
-
 #[cfg(not(test))]
 #[allow(dead_code)]
 pub fn usage() -> (usize, usize) {
-    HEAP.with(|heap| heap.usage())
+    HEAP.prepare();
+    HEAP.usage()
 }
 #[cfg(not(test))]
 #[allow(dead_code)]
@@ -437,27 +643,25 @@ pub fn metadata_room() -> usize {
 #[cfg(not(test))]
 #[allow(dead_code)]
 pub fn peak() -> usize {
-    HEAP.with(|heap| heap.peak)
+    HEAP.peak.load(Relaxed)
 }
 
 #[cfg(not(test))]
 #[allow(dead_code)]
 pub fn report() {
-    HEAP.with(|heap| {
-        if heap.used != 0 || heap.usage().1 != 0 || heap.requests != heap.releases {
-            super::finish(0xbadb)
-        }
-        // SAFETY: legacy monitor's permanently mapped result page.
-        unsafe {
-            (0xa000 as *mut [u64; 3]).write_volatile([
-                heap.requests,
-                heap.releases,
-                heap.peak as u64,
-            ]);
-        }
-    })
+    let requests = HEAP.requests.load(Relaxed);
+    let releases = HEAP.releases.load(Relaxed);
+    if HEAP.used.load(Relaxed) != 0 || HEAP.usage().1 != 0 || requests != releases {
+        super::finish(0xbadb)
+    }
+    // SAFETY: legacy monitor's permanently mapped result page, after join.
+    unsafe {
+        (0xa000 as *mut [u64; 3]).write_volatile([requests, releases, peak() as u64]);
+    }
 }
-
+#[cfg(arena_probe)]
+#[path = "arena_probe.rs"]
+pub(crate) mod probe;
 #[cfg(test)]
 #[path = "arena_tests.rs"]
 mod tests;

@@ -26,6 +26,9 @@ pub fn trames_guest_cpu() -> usize {
 pub fn trames_guest_preemption() -> &'static Preemption {
     smp::pin()
 }
+// The same image can start a secondary. Treat donated RAM as uninitialized.
+const PARALLEL_HEAP: bool = true;
+const ZEROED_HEAP: bool = false;
 fn boot_memory() -> core::ops::Range<usize> {
     #[repr(align(4096))]
     struct Boot([u8; 128 << 10]);

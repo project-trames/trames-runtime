@@ -46,6 +46,12 @@ static FAULTS: AtomicUsize = AtomicUsize::new(0);
 pub(super) fn faulted() {
     FAULTS.fetch_add(1, Relaxed);
 }
+// The allocator and executor must agree on the number of possible
+// simultaneous entries, including before Resident has been constructed.
+const BOOT_CPUS: NonZeroUsize = NonZeroUsize::MIN;
+const PARALLEL_HEAP: bool = BOOT_CPUS.get() > 1;
+// read_session loads exactly the prefix. The anonymous tail is demand-zero.
+const ZEROED_HEAP: bool = true;
 fn boot_cpu() -> bool {
     true
 }
@@ -176,7 +182,7 @@ extern "C" fn start_session() -> ! {
     // SAFETY: trusted launcher places one immutable input before the heap.
     let image =
         unsafe { core::slice::from_raw_parts((DIRECT + word(3)) as *const u8, word(4) as usize) };
-    let board = Resident::new(NonZeroUsize::MIN, Arc::new(Events));
+    let board = Resident::new(BOOT_CPUS, Arc::new(Events));
     let status = board
         .boot(|| {
             let options = RuntimeOptions::default();

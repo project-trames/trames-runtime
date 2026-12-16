@@ -127,6 +127,8 @@ extern "C" fn start_cpu(cpu: usize) {
         return;
     }
     assert!(cpu < 2 && n <= 65536);
+    #[cfg(arena_probe)]
+    super::arena::probe::run(cpu);
     // SAFETY: xAPIC enabled locally. Idle publication precedes the
     // sender's first use of this ID, even if the peer boots much later.
     let id = unsafe { (0x5020 as *const u32).read_volatile() } & 0xff00_0000;

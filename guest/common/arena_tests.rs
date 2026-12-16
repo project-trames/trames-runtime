@@ -22,27 +22,24 @@ impl Drop for Grant {
     }
 }
 fn attach(heap: &Arena, grant: &Grant) -> usize {
-    heap.with(|h| unsafe {
-        assert!(h.add(grant.range()));
-        h.usage().0
-    })
+    assert!(unsafe { heap.add(grant.range()) });
+    heap.usage().0
 }
 fn empty(heap: &Arena) {
-    heap.with(|h| {
-        assert_eq!(h.used, 0);
-        assert_eq!(h.requests, h.releases);
-        assert_eq!(h.usage().1, 0);
-        let mut p = h.first;
-        while let Some(current) = p {
-            let pool = unsafe { current.as_ref() };
-            assert_eq!(pool.used, 0);
-            assert_eq!(pool.heads[bin(pool.pages)], 0);
-            assert_eq!(pool.node(0).free, pool.pages);
-            assert_eq!(pool.node(pool.pages - 1).free, pool.pages);
-            assert_eq!(pool.heads.iter().filter(|&&i| i != NONE).count(), 1);
-            p = pool.next;
+    assert_eq!(heap.used.load(Relaxed), 0);
+    assert_eq!(heap.requests.load(Relaxed), heap.releases.load(Relaxed));
+    assert_eq!(heap.usage().1, 0);
+    for pool in heap.pools() {
+        for index in 0..pool.pages.div_ceil(WORD) {
+            let group = pool.group(index);
+            assert_eq!(group.pages.load(Relaxed), 0);
+            assert!(group.state.iter().all(|s| s.load(Relaxed) == 0));
+            for class in 0..CLASSES {
+                assert_eq!(group.partial[class].load(Relaxed), 0);
+                assert_eq!(pool.summary(index / WORD, class).load(Relaxed), 0);
+            }
         }
-    })
+    }
 }
 #[test]
 fn donated_ranges_and_invalid_grants() {
@@ -55,7 +52,7 @@ fn donated_ranges_and_invalid_grants() {
         assert!(!p.is_null());
         p.write_bytes(91, n);
         assert!(heap.alloc(big).is_null());
-        heap.with(|h| {
+        {
             for invalid in [
                 0..0,
                 a.range(),
@@ -63,9 +60,9 @@ fn donated_ranges_and_invalid_grants() {
                 b.range().start + 1..b.range().end,
                 b.range().start..b.range().start + PAGE,
             ] {
-                assert!(!h.add(invalid));
+                assert!(!heap.add(invalid));
             }
-        });
+        }
         attach(&heap, &b);
         let q = heap.alloc(big);
         assert!(!q.is_null());
@@ -223,5 +220,150 @@ fn mixed_alignment_reuse_keeps_live_bytes() {
             heap.dealloc(p, layout);
         }
     }
+    empty(&heap);
+}
+
+// Force an incomplete cross-word claim with a live frame in the middle.
+// The first words must be returned without releasing anyone else's page.
+#[test]
+fn rollback_cannot_release_other_owners_or_break_a_large_alignment() {
+    let grant = Grant::new(32 << 20);
+    let heap = Arena::new();
+    let total = attach(&heap, &grant);
+    let pool = heap.pools().next().unwrap();
+    for i in [63, 64, 65, 127, 128, 129, 4095, 4096, 4097] {
+        pool.claim(i, i + 1).unwrap();
+        assert_eq!(pool.claim(2, i + 2), Err(i));
+        assert_eq!(pool.reserved.load(Relaxed), PAGE);
+        assert_eq!(pool.group(i / WORD).pages.load(Relaxed), 1 << (i % WORD));
+        pool.release(i, 1);
+        empty(&heap);
+    }
+    let big = Layout::from_size_align(total, PAGE).unwrap();
+    unsafe {
+        let p = heap.alloc(big);
+        assert!(!p.is_null());
+        heap.dealloc(p, big);
+    }
+    empty(&heap);
+}
+
+#[test]
+fn remote_last_free_retypes_a_slab_without_a_stale_pin() {
+    let grant = Grant::new(PAGE * 2);
+    let heap = Arena::new();
+    assert_eq!(attach(&heap, &grant), PAGE);
+    let mut class = 0;
+    let pool = heap.pools().next().unwrap();
+    for _ in 0..128 {
+        let bytes = MIN << class;
+        let layout = Layout::from_size_align(bytes, bytes).unwrap();
+        unsafe {
+            let p = heap.alloc(layout);
+            let old = p as usize;
+            assert!(!p.is_null());
+            let index = pool.group(0).partial[class].load(Acquire);
+            assert_eq!(index, 1);
+            std::thread::scope(|scope| {
+                let heap = &heap;
+                scope.spawn(move || heap.dealloc(old as *mut u8, layout));
+            });
+            let next = (class + 1) % CLASSES;
+            let new = Layout::from_size_align(MIN << next, MIN << next).unwrap();
+            let q = heap.alloc(new);
+            assert_eq!(p, q);
+            assert_eq!(pool.pin_slot(0, class), None);
+            heap.dealloc(q, new);
+            class = next;
+        }
+    }
+    empty(&heap);
+}
+
+#[test]
+fn concurrent_reuse_cross_cpu_resize_and_grant_publication() {
+    const CPUS: usize = 8;
+    const ITEMS: usize = 96;
+    const ROUNDS: usize = 180;
+    let initial = Grant::new(8 << 20);
+    let extra = Grant::new(24 << 20);
+    let heap = Arena::new();
+    attach(&heap, &initial);
+    let donated = extra.range();
+    let slots: Vec<_> = (0..CPUS * ITEMS)
+        .map(|_| AtomicPtr::<u8>::new(null_mut()))
+        .collect();
+    let barrier = std::sync::Barrier::new(CPUS);
+    fn layout(cpu: usize, round: usize, item: usize) -> Layout {
+        let seed = cpu * 107 + round * 109 + item * 13;
+        let (bytes, align) = match item % 16 {
+            13 => (PAGE, PAGE),
+            14 => (PAGE * 2 + seed % 173, 1 << (seed % 17)),
+            15 => (PAGE * 5 + 100, 8),
+            _ => (1 + seed % ((MIN << (round % CLASSES)) - 1), 16),
+        };
+        Layout::from_size_align(bytes, align).unwrap()
+    }
+    std::thread::scope(|scope| {
+        for cpu in 0..CPUS {
+            let (heap, slots, barrier) = (&heap, &slots, &barrier);
+            let donated = donated.clone();
+            scope.spawn(move || unsafe {
+                for round in 0..ROUNDS {
+                    for item in 0..ITEMS {
+                        if cpu == 0 && round == 1 && item == ITEMS / 2 {
+                            assert!(heap.add(donated.clone()));
+                        }
+                        let l = layout(cpu, round, item);
+                        let p = heap.alloc(l);
+                        assert!(!p.is_null() && (p as usize).is_multiple_of(l.align()));
+                        p.write_bytes((cpu * 11 + item + round) as u8, l.size());
+                        slots[cpu * ITEMS + item].store(p, Relaxed);
+                    }
+                    barrier.wait();
+                    let src = (cpu + round % (CPUS - 1) + 1) % CPUS;
+                    for item in 0..ITEMS {
+                        let l = layout(src, round, item);
+                        let p = slots[src * ITEMS + item].swap(null_mut(), Relaxed);
+                        let tag = (src * 11 + item + round) as u8;
+                        assert!(core::slice::from_raw_parts(p, l.size())
+                            .iter()
+                            .all(|&v| v == tag));
+                        let len = if item % 2 == 0 {
+                            l.size() * 2 + 1
+                        } else {
+                            l.size().div_ceil(2)
+                        };
+                        let q = heap.realloc(p, l, len);
+                        assert!(!q.is_null() && (q as usize).is_multiple_of(l.align()));
+                        assert!(core::slice::from_raw_parts(q, len.min(l.size()))
+                            .iter()
+                            .all(|&v| v == tag));
+                        heap.dealloc(q, Layout::from_size_align(len, l.align()).unwrap());
+                    }
+                    barrier.wait();
+                }
+            });
+        }
+    });
+    empty(&heap);
+}
+
+#[test]
+fn unrelated_allocations_progress_while_a_peer_owns_an_unfinished_run() {
+    let grant = Grant::new(2 << 20);
+    let heap = Arena::new();
+    attach(&heap, &grant);
+    let pool = heap.pools().next().unwrap();
+    pool.claim(0, WORD * 2).unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| unsafe {
+            let layout = Layout::from_size_align(PAGE * 3, PAGE).unwrap();
+            let ptr = heap.alloc(layout);
+            assert!(ptr as usize >= pool.base + WORD * 2 * PAGE);
+            heap.dealloc(ptr, layout);
+        });
+    });
+    pool.release(0, WORD * 2);
     empty(&heap);
 }

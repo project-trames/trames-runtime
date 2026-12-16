@@ -101,7 +101,7 @@ def pack(kernel, user):
     return ram
 
 
-def build(simd, negative, clobber, pause, ring_probe=False):
+def build(simd, negative, clobber, pause, ring_probe=False, arena_probe=False):
     target = 'aarch64-unknown-none' if simd else 'aarch64-unknown-none-softfloat'
     # Bound EL1 code growth from inlining without borrowing either vCPU stack.
     args, directory = kernel_inputs(target, ['--features', 'guest-entropy'], rebuild_core=simd, opt_level=2)
@@ -124,6 +124,10 @@ def build(simd, negative, clobber, pause, ring_probe=False):
         directory = directory / 'ring-probe'
         directory.mkdir(exist_ok=True)
     src = Path('guest/aarch64')
+    if arena_probe:
+        args.extend(['--cfg', 'arena_probe'])
+        directory = directory / 'arena'
+        directory.mkdir(exist_ok=True)
     kernel = directory / 'guest-kernel'
     subprocess.run([*args, '-Cno-redzone=yes', f'-Clink-arg=--defsym=arm_stack_guard={STACK_GUARD}',
                     f'-Clink-arg=--defsym=arm_arena={ARENA}', f'-Clink-arg=--defsym=arm_input={INPUT}',
@@ -152,6 +156,7 @@ def build(simd, negative, clobber, pause, ring_probe=False):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--arena-probe', action='store_true', help='test two-CPU resident allocation')
     parser.add_argument('--simd', action='store_true')
     parser.add_argument('--pause', action='store_true', help='test-only stop during zero-page promotion')
     parser.add_argument('--negative', action='store_true', help='drop the upper half of Q31 on return')
@@ -166,4 +171,4 @@ if __name__ == '__main__':
         parser.error('--pause is a separate control image')
     if args.ring_probe and (args.pause or args.negative):
         parser.error('--ring-probe requires a normal dynamic image')
-    build(args.simd, args.negative, args.clobber, args.pause, args.ring_probe)
+    build(args.simd, args.negative, args.clobber, args.pause, args.ring_probe, args.arena_probe)
