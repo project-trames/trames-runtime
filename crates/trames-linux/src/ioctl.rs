@@ -21,6 +21,11 @@ pub(crate) fn call_accepted(
     a: [u64; 6],
     memory: &mut impl CpuMemory,
 ) -> Result<u64, Errno> {
+    if a[1] as u32 == trames_vfs::timerfd::TFD_IOC_SET_TICKS {
+        if let Ok(timer) = vfs.timerfd_resource(a[0] as u32) {
+            return crate::timer::restore_ticks(&timer, a[2], memory);
+        }
+    }
     if matches!(a[1] as u32, 0x5760 | 0x5761) {
         return vfs
             .descriptor_control(a[0] as u32)?

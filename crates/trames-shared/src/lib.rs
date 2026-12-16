@@ -101,9 +101,7 @@ mod socket;
 #[cfg(feature = "hosted")]
 pub use socket::{NativeSocket, MAX_BYTES_OUT, MAX_FDS_OUT};
 
-#[cfg(feature = "hosted")]
 pub mod boottime;
-#[cfg(feature = "hosted")]
 pub mod monotonic;
 
 #[cfg(feature = "hosted")]

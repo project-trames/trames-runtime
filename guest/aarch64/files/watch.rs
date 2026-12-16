@@ -27,16 +27,13 @@ impl Clock {
     // expiration is level-ready, but must not issue repeated ET wakes.
     fn sample(&mut self) -> (Duration, u64) {
         let (now, ticks) = time::sample(self.id);
-        if let Some(at) = self.next.filter(|&at| at <= now) {
-            self.next = self.timer.expire(now - at).map(|left| now + left);
-        }
+        self.timer
+            .advance(&mut self.next, now, Duration::checked_add);
         (now, ticks)
     }
     fn deadline(&self, now: Duration, ticks: u64) -> Option<u64> {
-        if self.timer.deferred() {
-            return None;
-        }
-        self.next
+        self.timer
+            .deadline(self.next)
             .map(|at| time::after(ticks, at.saturating_sub(now)))
     }
     fn update(&mut self, input: Option<TimerFdInput>, notify: &Notify) -> Result<[u8; 32], u32> {
@@ -45,16 +42,11 @@ impl Clock {
             .next
             .map_or(Duration::ZERO, |at| at.saturating_sub(now));
         let previous = timerfd::encode(self.timer.interval(), remaining);
-        if let Some(TimerFdInput {
-            value,
-            interval,
-            flags,
-        }) = input
-        {
-            self.next =
-                (!value.is_zero()).then(|| if flags & 1 != 0 { value } else { now + value });
-            let cancel = matches!(self.id, 0 | 8) && flags & 3 == 3;
-            let result = self.timer.replace(interval, cancel.then_some(value));
+        if let Some(input) = input {
+            let program = input
+                .resolve(self.id, || Ok(now), |delay| now.checked_add(delay))
+                .map_err(|e| e.0)?;
+            let result = self.timer.install(&mut self.next, program);
             notify.wake();
             result.map_err(|e| e.0)?;
         } else if self.timer.rearm() {
@@ -116,7 +108,7 @@ impl Watch {
 
     pub(super) fn ioctl_buffer(&self, cmd: u32) -> Option<(usize, bool)> {
         match (&self.kind, cmd) {
-            (Kind::Timer(_), 0x40085400) => Some((8, false)),
+            (Kind::Timer(_), timerfd::TFD_IOC_SET_TICKS) => Some((8, false)),
             (Kind::Inotify(_), 0x541b) => Some((4, true)),
             _ => None,
         }
@@ -127,7 +119,7 @@ impl Watch {
             return Ok(0);
         }
         // _IOW('T', 0, __u64)
-        let (Kind::Timer(clock), 0x40085400) = (&self.kind, cmd) else {
+        let (Kind::Timer(clock), timerfd::TFD_IOC_SET_TICKS) = (&self.kind, cmd) else {
             return Err(25);
         };
         let mut bytes = [0; 8];
@@ -279,11 +271,11 @@ impl Io {
                         return Progress::Page(page);
                     }
                 }
+                if c.timer.rearm() {
+                    w.notify.wake()
+                }
                 match c.timer.take_ticks() {
                     Ok(count) => {
-                        if c.timer.rearm() {
-                            w.notify.wake()
-                        }
                         return Progress::Ready(b.copy(false, &mut count.to_le_bytes()).map(|_| 8));
                     }
                     Err(e) if e.0 == 11 => deadline = c.deadline(now, ticks),

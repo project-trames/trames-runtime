@@ -117,11 +117,33 @@ static int restore_ticks(void){
     long fd=timer(1,NB);
     word n=0;
     check(call(29,fd,0x40085400,&n)==-22);
+    check(call(29,fd,0x40085400,-1)==-14);
     n=123456789;
     check(!call(29,fd,0x40085400,&n));
     n=0;
-    check(consume(fd,&n,8)==8 && n==123456789);
+    int alias=dupfd(fd);
+    check(alias>=0 && consume(alias,&n,8)==8 && n==123456789);
     check(consume(fd,&n,8)==-11);
+    int real=timer(0,NB);
+    struct spec at={{2,0},{0,0}};
+    check(real>=0 && !call(113,0,&at.value,0) && at.value.sec>9);
+    at.value.sec-=9;
+    check(!arm(real,1,&at,0));
+    check(consume(real,&n,8)==8 && n==5);
+    check(!query(real,&at) && !at.value.sec && at.value.sub>0);
+    for(int mode=0;mode<4;mode++){
+        check(!call(113,0,&at.value,0));
+        at.value.sec-=9;
+        check(!arm(real,1,&at,0));
+        struct pollfd p={real,1,0};
+        struct duration limit={1,0};
+        check(pollset(&p,1,&limit)==1 && p.ready==1);
+        if(mode==1)check(!query(real,&at));
+        n=mode==2?~0UL:mode==3?~0UL-3:73;
+        check(!call(29,real,0x40085400,&n));
+        if(mode==3)check(consume(real,&n,8)==-11);
+        else check(consume(real,&n,8)==8 && n==(mode==0?77:mode==1?73:3));
+    }
     return 0;
 }
 static int signals(void){

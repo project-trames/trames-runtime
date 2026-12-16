@@ -110,6 +110,7 @@ mod readiness;
 mod timer_io;
 pub use direct_io::{DirectFd, DirectFds, DirectPoll, PollBinding};
 pub use readiness::{IoSignal, IoSubscription, IoWake};
+#[cfg(not(target_os = "none"))]
 pub use timer_io::BootTimer;
 mod signal_reader;
 #[cfg(test)]

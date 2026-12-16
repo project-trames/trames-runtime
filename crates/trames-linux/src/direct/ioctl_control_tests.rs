@@ -1433,3 +1433,98 @@ fn dxg_cpu_wait_parks_on_original_native_event_without_repeating_effect_after_fd
     assert_eq!(state.calls.load(Relaxed), 1);
     assert_eq!(vfs.read(fd, 8).unwrap(), 99u64.to_le_bytes());
 }
+
+#[test]
+fn timerfd_restore_checks_input_and_wakes_the_same_description_on_all_entry_paths() {
+    let mut vfs = Vfs::default();
+    let fd = vfs.timerfd(1, trames_vfs::O_NONBLOCK).unwrap();
+    let alias = vfs.dup(fd, 0, false).unwrap();
+    let direct = DirectSyscalls::new(vfs.direct_descriptors());
+    let mut m = Memory::default();
+    m.map(0x1000, PAGE_SIZE, Permissions::RW).unwrap();
+    let request = trames_vfs::timerfd::TFD_IOC_SET_TICKS;
+    let mut a = args(fd, request, 0x1001);
+    a[1] |= 0xffff_ffff_0000_0000;
+    assert!(direct.supports_call(29, a));
+    assert_eq!(direct.invoke(29, a, &mut m), Some(Err(Errno(22))));
+    assert_eq!(
+        direct.invoke(29, args(fd, request, 0x1ffd), &mut m),
+        Some(Err(Errno(14)))
+    );
+    assert_eq!(vfs.read(alias, 8), Err(Errno(11)));
+    m.write_array(a[2], 73u64.to_le_bytes()).unwrap();
+    assert_eq!(direct.invoke(29, a, &mut m), Some(Ok(0)));
+    assert_eq!(vfs.read(alias, 8).unwrap(), 73u64.to_le_bytes());
+    assert_eq!(crate::ioctl::call(&mut vfs, a, &mut m), Ok(0));
+    assert_eq!(vfs.read(fd, 8).unwrap(), 73u64.to_le_bytes());
+    assert_eq!(vfs.read(fd, 8), Err(Errno(11)));
+    assert!(vfs.timerfd_get(fd).unwrap().1.is_zero());
+}
+
+#[test]
+fn timerfd_restore_preserves_accepted_input_and_original_file_on_fault_reuse_or_cancel() {
+    for cancel in [false, true] {
+        let mut vfs = Vfs::default();
+        let fd = vfs.timerfd(1, trames_vfs::O_NONBLOCK).unwrap();
+        let alias = vfs.dup(fd, 0, false).unwrap();
+        let source = source(&vfs);
+        let mut memory = Gate::new(true, false);
+        let count = 0x0102_0304_0506_0708u64.to_le_bytes();
+        memory.memory.write_array(0x2ffc, count).unwrap();
+        let wake: Arc<dyn IoWake> = Arc::new(Wake);
+        let wait = start(
+            &source,
+            args(fd, trames_vfs::timerfd::TFD_IOC_SET_TICKS, 0x2ffc),
+            &mut memory,
+            &wake,
+        );
+        vfs.close(fd).unwrap();
+        assert_eq!(vfs.timerfd(1, trames_vfs::O_NONBLOCK).unwrap(), fd);
+        memory.memory.write_array(0x2ffc, [0; 4]).unwrap();
+        assert_eq!(vfs.read(alias, 8), Err(Errno(11)));
+        if cancel {
+            wait.cancel_copies();
+        }
+        memory.read_wait.finish();
+        assert_eq!(
+            value(source.resume(wait, &mut memory)),
+            if cancel { Err(Errno(4)) } else { Ok(0) }
+        );
+        assert_eq!(
+            vfs.read(alias, 8),
+            if cancel {
+                Err(Errno(11))
+            } else {
+                Ok(count.to_vec())
+            }
+        );
+        assert_eq!(vfs.read(fd, 8), Err(Errno(11)));
+    }
+}
+
+#[test]
+fn timerfd_absolute_past_first_expiration_preserves_every_clock_phase() {
+    use core::time::Duration;
+    use trames_shared::time::{Instant, SystemTime, UNIX_EPOCH};
+    for clock in [0, 1, 7, 8, 9] {
+        let mut vfs = Vfs::default();
+        let fd = vfs.timerfd(clock, trames_vfs::O_NONBLOCK).unwrap();
+        let timer = vfs.timerfd_resource(fd).unwrap();
+        let start = Instant::now() - Duration::from_secs(12);
+        let now = if matches!(clock, 0 | 8) {
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap()
+        } else {
+            start.elapsed()
+        };
+        let input = crate::timer::TimerFdInput {
+            interval: Duration::from_secs(2),
+            value: now - Duration::from_secs(9),
+            flags: 1,
+        };
+        crate::timer::timerfd_update(&timer, Some(input), start, None).unwrap();
+        assert_eq!(vfs.read(fd, 8).unwrap(), 5u64.to_le_bytes());
+        let (interval, remaining) = vfs.timerfd_get(fd).unwrap();
+        assert_eq!(interval, Duration::from_secs(2));
+        assert!(remaining > Duration::ZERO && remaining <= Duration::from_secs(1));
+    }
+}

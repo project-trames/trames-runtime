@@ -768,6 +768,11 @@ fn direct(
     memory: &mut impl CpuMemory,
 ) -> Option<Result<u64, Errno>> {
     let request = args[1] as u32;
+    if request == trames_vfs::timerfd::TFD_IOC_SET_TICKS {
+        if let Some(timer) = fd.timer() {
+            return Some(crate::timer::restore_ticks(timer, args[2], memory));
+        }
+    }
     if fd.is_entropy_device() {
         return fd.entropy_control();
     }

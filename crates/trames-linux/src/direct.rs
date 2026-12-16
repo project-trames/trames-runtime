@@ -1391,6 +1391,12 @@ impl DirectSyscalls {
         }
     }
     fn supports_fd_call(number: u32, args: [u64; 6], fd: &trames_vfs::DirectFd) -> bool {
+        if number == 29
+            && args[1] as u32 == trames_vfs::timerfd::TFD_IOC_SET_TICKS
+            && fd.timer().is_some()
+        {
+            return true;
+        }
         if number == 29 && Self::terminal_probe(args, fd).is_some() {
             return true;
         }
@@ -1455,6 +1461,15 @@ impl DirectSyscalls {
         core::mem::swap(&mut *self.scratch.borrow_mut(), buffer);
     }
     pub fn supports_call(&self, number: u32, args: [u64; 6]) -> bool {
+        if number == 29
+            && args[1] as u32 == trames_vfs::timerfd::TFD_IOC_SET_TICKS
+            && self
+                .descriptors
+                .get(args[0] as u32)
+                .is_some_and(|fd| fd.timer().is_some())
+        {
+            return true;
+        }
         if self.supports_binder(number, args) {
             return true;
         }
@@ -1734,6 +1749,11 @@ impl DirectSyscalls {
         if let (Some(task), Some(end)) = (&self.terminal_task, fd.pty_endpoint()) {
             if !end.pair.has_signal_route() {
                 end.pair.bind_signal_route(task.clone());
+            }
+        }
+        if number == 29 && args[1] as u32 == trames_vfs::timerfd::TFD_IOC_SET_TICKS {
+            if let Some(timer) = fd.timer() {
+                return Some(crate::timer::restore_ticks(timer, args[2], memory));
             }
         }
         if number == 29 && fd.is_entropy_device() {

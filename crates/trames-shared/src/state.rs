@@ -9,6 +9,11 @@ use crate::{queue::Gate, Lock};
 use parking_lot::Mutex as Gate;
 
 pub struct Slot<T>(Gate<T>);
+impl<T> From<T> for Slot<T> {
+    fn from(value: T) -> Self {
+        Self::new(value)
+    }
+}
 impl<T: Default> Default for Slot<T> {
     fn default() -> Self {
         Self::new(T::default())

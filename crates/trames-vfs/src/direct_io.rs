@@ -778,6 +778,7 @@ impl DirectFd {
                 .map_or_else(Vec::new, |(fds, _)| {
                     fds.into_iter().map(Into::into).collect()
                 }),
+            #[cfg(not(target_os = "none"))]
             ByteResource::Timer(timer) => timer.native_fds(),
             #[cfg(all(feature = "hostfs", unix))]
             ByteResource::Inotify(queue) => queue.native_fd().map(Into::into).into_iter().collect(),
@@ -2280,6 +2281,7 @@ impl DescriptorFactory {
 
 fn native_wait_open(open: &OpenDescription) -> Vec<HostFd> {
     match &open.anonymous {
+        #[cfg(not(target_os = "none"))]
         Some(events::Anonymous::Timer(timer)) => timer.native_fds(),
         #[cfg(all(feature = "hostfs", unix))]
         Some(events::Anonymous::Inotify(instance)) => instance

@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One timerfd object, shared with workers; no host timer/service thread.
 use trames_shared::prelude::*;
+#[cfg(not(target_os = "none"))]
 mod boottime;
+#[cfg(not(target_os = "none"))]
 mod clock_watch;
 use crate::readiness::Readiness;
 use crate::{Errno, Result};
 use alloc::sync::Arc;
+#[cfg(not(target_os = "none"))]
 pub use boottime::BootTimer;
+#[cfg(not(target_os = "none"))]
 use clock_watch::ClockWatch;
 use core::time::Duration;
+#[cfg(not(target_os = "none"))]
 use std::sync::Mutex;
 use trames_shared::time::Instant;
 
@@ -16,14 +21,19 @@ use trames_kernel_files::timerfd::{self, Timer};
 
 struct State {
     deadline: Option<Instant>,
+    #[cfg(not(target_os = "none"))]
     boot: Option<BootTimer>,
     timer: Timer,
+    #[cfg(not(target_os = "none"))]
     cancel: Option<ClockWatch>,
 }
 pub struct TimerFd {
     pub monotonic: trames_shared::monotonic::Monotonic,
     pub clock: u32,
+    #[cfg(not(target_os = "none"))]
     state: Mutex<State>,
+    #[cfg(target_os = "none")]
+    state: trames_shared::state::Slot<State>,
     pub(crate) readiness: Arc<Readiness>,
 }
 impl TimerFd {
@@ -47,21 +57,40 @@ impl TimerFd {
                 Default::default()
             },
             clock,
-            state: Mutex::new(State {
+            state: State {
                 deadline: None,
+                #[cfg(not(target_os = "none"))]
                 boot: None,
                 timer: Timer::default(),
+                #[cfg(not(target_os = "none"))]
                 cancel: None,
-            }),
+            }
+            .into(),
             readiness: Arc::default(),
         })
     }
+    fn with_state<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        #[cfg(not(target_os = "none"))]
+        {
+            f(&mut self.state.lock().unwrap())
+        }
+        // The fixed guest epoch has no native alarm handles or external
+        // clock-setting service. Only counter samples and timer scalars
+        // are touched while pinned. Allocation and wakeups follow release.
+        #[cfg(target_os = "none")]
+        {
+            self.state.with(f)
+        }
+    }
     fn change<T>(&self, f: impl FnOnce(&mut State, Instant) -> T) -> T {
-        let mut state = self.state.lock().unwrap();
-        let before = (state.timer.epoch(), state.timer.deferred());
-        let result = f(&mut state, self.monotonic.now());
-        let changed = (state.timer.epoch(), state.timer.deferred()) != before;
-        drop(state);
+        let (result, changed) = self.with_state(|state| {
+            let before = (state.timer.epoch(), state.timer.deferred());
+            let result = f(state, self.monotonic.now());
+            (
+                result,
+                (state.timer.epoch(), state.timer.deferred()) != before,
+            )
+        });
         if changed {
             self.readiness.notify_locked();
         }
@@ -89,14 +118,28 @@ impl TimerFd {
         &self,
         new: Option<(Duration, Option<Instant>, Option<Duration>)>,
     ) -> Result<(Duration, Duration)> {
+        self.update_program(new.map(|(interval, deadline, cancel)| timerfd::Program {
+            interval,
+            deadline,
+            cancel,
+            overdue: Duration::ZERO,
+        }))
+    }
+    pub fn update_program(
+        &self,
+        new: Option<timerfd::Program<Instant>>,
+    ) -> Result<(Duration, Duration)> {
         // Native registration completes before changing any timer state.
-        let watcher = if new.is_some_and(|(_, _, cancel)| cancel.is_some()) {
+        #[cfg(not(target_os = "none"))]
+        let watcher = if new.as_ref().is_some_and(|p| p.cancel.is_some()) {
             Some(ClockWatch::new()?)
         } else {
             None
         };
+        #[cfg(not(target_os = "none"))]
         let boot = if matches!(self.clock, 7..=9) {
-            new.and_then(|(_, deadline, _)| deadline)
+            new.as_ref()
+                .and_then(|p| p.deadline)
                 .map(BootTimer::new)
                 .transpose()?
         } else {
@@ -104,31 +147,29 @@ impl TimerFd {
         };
         self.change(|state, now| {
             state.tick(now);
-            let old = (
-                state.timer.interval(),
-                state.boot.as_ref().map_or_else(
-                    || {
-                        state
-                            .deadline
-                            .map_or(Duration::ZERO, |d| d.saturating_duration_since(now))
-                    },
-                    |boot| {
-                        boot.deadline
-                            .saturating_sub(trames_shared::boottime::continuous())
-                    },
-                ),
-            );
-            if let Some((interval, deadline, absolute)) = new {
-                state.deadline = deadline;
-                state.boot = boot;
-                state.cancel = watcher;
-                state.timer.replace(interval, absolute)?;
+            let remaining = state
+                .deadline
+                .map_or(Duration::ZERO, |d| d.saturating_duration_since(now));
+            #[cfg(not(target_os = "none"))]
+            let remaining = state.boot.as_ref().map_or(remaining, |boot| {
+                boot.deadline
+                    .saturating_sub(trames_shared::boottime::continuous())
+            });
+            let old = (state.timer.interval(), remaining);
+            if let Some(program) = new {
+                #[cfg(not(target_os = "none"))]
+                {
+                    state.boot = boot;
+                    state.cancel = watcher;
+                }
+                state.timer.install(&mut state.deadline, program)?;
             } else {
                 state.rearm();
             }
             Ok(old)
         })
     }
+    #[cfg(not(target_os = "none"))]
     pub(crate) fn native_fds(&self) -> Vec<crate::HostFd> {
         let state = self.state.lock().unwrap();
         state
@@ -143,6 +184,7 @@ impl TimerFd {
     pub(crate) fn subscribe(&self, signal: &Arc<crate::IoSignal>) -> Vec<crate::IoSubscription> {
         let mut subscriptions = vec![self.readiness.subscribe(signal)];
         subscriptions.extend(self.monotonic.subscribe(signal));
+        #[cfg(not(target_os = "none"))]
         subscriptions.extend(
             self.native_fds()
                 .into_iter()
@@ -151,16 +193,14 @@ impl TimerFd {
         subscriptions
     }
     pub(crate) fn deadline(&self) -> Option<Instant> {
+        #[cfg(not(target_os = "none"))]
         if matches!(self.clock, 7..=9) {
             return self.change(|state, now| {
                 state.observe(now);
                 state.deadline_for_wait()
             });
         }
-        self.state
-            .lock()
-            .unwrap()
-            .deadline_for_wait()
+        self.with_state(|state| state.deadline_for_wait())
             .and_then(|d| self.monotonic.host_deadline(d))
     }
     pub(crate) fn poll(&self, events: u16) -> (u16, [u64; 2]) {
@@ -170,7 +210,14 @@ impl TimerFd {
         })
     }
     pub(crate) fn epoch(&self) -> [u64; 2] {
-        [self.state.lock().unwrap().timer.epoch(), 0]
+        [self.with_state(|state| state.timer.epoch()), 0]
+    }
+    pub fn set_ticks(&self, ticks: u64) -> Result<u64> {
+        self.change(|state, now| {
+            state.observe(now);
+            state.timer.set_ticks(ticks)?;
+            Ok(0)
+        })
     }
     pub(crate) fn read(&self, count: usize) -> Result<Vec<u8>> {
         if count < 8 {
@@ -186,17 +233,22 @@ impl TimerFd {
 }
 impl State {
     fn deadline_for_wait(&self) -> Option<Instant> {
-        self.deadline.filter(|_| !self.timer.deferred())
+        self.timer.deadline(self.deadline)
     }
     fn observe(&mut self, now: Instant) {
         // Only read/gettime/reset need to count missed periods. A clock
         // step is observable even when the previous ticks remain unread.
-        if !self.timer.deferred() || self.cancel.is_some() {
+        #[cfg(not(target_os = "none"))]
+        let watch = self.cancel.is_some();
+        #[cfg(target_os = "none")]
+        let watch = false;
+        if !self.timer.deferred() || watch {
             self.tick(now);
         }
     }
     fn rearm(&mut self) {
         if self.timer.rearm() {
+            #[cfg(not(target_os = "none"))]
             if let Some(boot) = self.boot.as_mut() {
                 boot.arm(
                     boot.deadline
@@ -206,6 +258,7 @@ impl State {
             }
         }
     }
+    #[cfg(not(target_os = "none"))]
     fn tick_boot(&mut self, now: Instant, continuous: Duration) {
         let Some(boot) = self.boot.as_mut() else {
             return;
@@ -231,6 +284,7 @@ impl State {
         }
     }
     fn tick(&mut self, now: Instant) {
+        #[cfg(not(target_os = "none"))]
         if self.cancel.as_ref().is_some_and(ClockWatch::changed) {
             // The absolute target remains in realtime coordinates after a
             // clock step. Cancellation is reported once; an unrearmed timer
@@ -248,16 +302,13 @@ impl State {
                     .expect("rearm original realtime alarm after clock step");
             }
         }
+        #[cfg(not(target_os = "none"))]
         if self.boot.is_some() {
             self.tick_boot(now, trames_shared::boottime::continuous());
             return;
         }
-        if let Some(d) = self.deadline.filter(|d| *d <= now) {
-            self.deadline = self
-                .timer
-                .expire(now - d)
-                .and_then(|left| now.checked_add(left));
-        }
+        self.timer
+            .advance(&mut self.deadline, now, |at, delay| at.checked_add(delay));
     }
 }
 

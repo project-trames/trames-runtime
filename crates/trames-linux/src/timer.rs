@@ -5,6 +5,17 @@ use trames_memory::CpuMemory;
 use trames_shared::{time::Instant, time::SystemTime, time::UNIX_EPOCH};
 use trames_vfs::{Errno, TimerFd};
 
+pub(crate) fn restore_ticks(
+    timer: &TimerFd,
+    address: u64,
+    memory: &impl CpuMemory,
+) -> Result<u64, Errno> {
+    // Import before taking the timer lock. The resumable reader owns any
+    // already accepted prefix and keeps the original descriptor on retry.
+    let bytes = memory.read_array::<8>(address).map_err(|_| Errno(14))?;
+    timer.set_ticks(u64::from_le_bytes(bytes))
+}
+
 pub(crate) fn duration(memory: &impl CpuMemory, address: u64) -> Result<Duration, Errno> {
     let sec = memory.read_u64(address).map_err(|_| Errno(14))?;
     let ns = memory
@@ -60,42 +71,27 @@ pub(crate) fn timerfd_update(
     started: Instant,
     boot: Option<trames_shared::boottime::Boottime>,
 ) -> Result<[u8; 32], Errno> {
-    let new = if let Some(TimerFdInput {
-        interval,
-        value,
-        flags,
-    }) = input
-    {
-        let delta = if flags & 1 == 0 {
-            value
-        } else {
-            let now = if matches!(timer.clock, 0 | 8) {
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|_| Errno(5))?
-            } else if matches!(timer.clock, 7 | 9) {
-                boot.map_or_else(|| started.elapsed(), |b| b.elapsed())
-            } else {
-                timer
-                    .monotonic
-                    .now()
-                    .saturating_duration_since(timer.monotonic.epoch(started))
+    let new = input
+        .map(|input| {
+            let sample = || {
+                if matches!(timer.clock, 0 | 8) {
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_err(|_| Errno(5))
+                } else if matches!(timer.clock, 7 | 9) {
+                    Ok(boot.map_or_else(|| started.elapsed(), |b| b.elapsed()))
+                } else {
+                    Ok(timer
+                        .monotonic
+                        .now()
+                        .saturating_duration_since(timer.monotonic.epoch(started)))
+                }
             };
-            value.saturating_sub(now)
-        };
-        let deadline = if value.is_zero() {
-            None
-        } else {
-            Some(timer.monotonic.now().checked_add(delta).ok_or(Errno(22))?)
-        };
-        Some((
-            interval,
-            deadline,
-            (matches!(timer.clock, 0 | 8) && flags & 3 == 3).then_some(value),
-        ))
-    } else {
-        None
-    };
-    let (interval, remaining) = timer.update_mode(new)?;
+            input.resolve(timer.clock, sample, |delay| {
+                timer.monotonic.now().checked_add(delay)
+            })
+        })
+        .transpose()?;
+    let (interval, remaining) = timer.update_program(new)?;
     Ok(trames_vfs::timerfd::encode(interval, remaining))
 }

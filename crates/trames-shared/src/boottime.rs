@@ -22,6 +22,14 @@ impl Boottime {
         continuous().saturating_sub(self.origin)
     }
 }
+/// The virtual counter runs independently of the session's MONOTONIC
+/// suspension adjustment. This is the raw elapsed epoch on both guest ISAs.
+#[cfg(not(feature = "hosted"))]
+pub fn continuous() -> Duration {
+    Instant::now().since_boot()
+}
+
+#[cfg(feature = "hosted")]
 pub fn continuous() -> Duration {
     #[cfg(target_vendor = "apple")]
     {
@@ -34,8 +42,8 @@ pub fn continuous() -> Duration {
             fn mach_continuous_time() -> u64;
             fn mach_timebase_info(info: *mut Timebase) -> i32;
         }
-        static SCALE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
-        let &(numer, denom) = SCALE.get_or_init(|| {
+        static SCALE: crate::Published<(u32, u32)> = crate::Published::new();
+        let &(numer, denom) = SCALE.get_or_publish(|| {
             let mut info = Timebase { numer: 0, denom: 0 };
             // Public host clock metadata; no guest memory or retained pointer.
             assert_eq!(unsafe { mach_timebase_info(&mut info) }, 0);
@@ -68,7 +76,7 @@ pub fn continuous() -> Duration {
         windows
     )))]
     {
-        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-        START.get_or_init(Instant::now).elapsed()
+        static START: crate::Published<Instant> = crate::Published::new();
+        START.get_or_publish(Instant::now).elapsed()
     }
 }
