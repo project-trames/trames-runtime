@@ -219,6 +219,8 @@
 
 [第 384 批](../validation/common-kernel-session-memory-20261216.md)原 Session 按启动授予的内存管理页框与内核堆，原 VFS 移除内存根目录固定容量限制。四个后端通过 178 项，跨核和运行时增减 RAM 待接入。
 
+[第 385 批](../validation/common-kernel-resident-allocator-20261216.md)四个后端验证了双 vCPU 交叉分配与回收，原 Session 单核回归通过 178 次。原 Session 的多核调度和跨核页表失效尚未接入。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
