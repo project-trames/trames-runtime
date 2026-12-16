@@ -168,22 +168,28 @@ impl Vfs {
                 .transpose()?
                 .flatten()
         };
-        let mut paths = self.context.paths.borrow_mut();
-        #[cfg(all(feature = "hostfs", unix))]
-        {
-            if root {
-                paths.host_root = host_cwd;
-            } else {
-                paths.host_cwd = host_cwd;
-            }
-        }
-        if root {
-            paths.root_mount = p.mount;
-            paths.root_node = Some(n);
+        let update = if root {
+            fs_context::Update::Root
         } else {
-            paths.cwd_mount = p.mount;
-            paths.cwd_node = Some(n);
-        }
+            fs_context::Update::Cwd
+        };
+        self.context.paths.edit(update, |paths| {
+            if root {
+                #[cfg(all(feature = "hostfs", unix))]
+                {
+                    paths.host_root = host_cwd.clone();
+                }
+                paths.root_mount = p.mount.clone();
+                paths.root_node = Some(n.clone());
+            } else {
+                #[cfg(all(feature = "hostfs", unix))]
+                {
+                    paths.host_cwd = host_cwd.clone();
+                }
+                paths.cwd_mount = p.mount.clone();
+                paths.cwd_node = Some(n.clone());
+            }
+        });
         Ok(())
     }
     pub fn getdents(&mut self, fd: u32, count: usize) -> Result<Vec<u8>> {

@@ -20,6 +20,8 @@ mod domain;
 mod epoll;
 #[path = "../../../../crates/trames-vfs/src/file_cache.rs"]
 mod file_cache;
+#[path = "../../../../crates/trames-vfs/src/fs_context/registry.rs"]
+mod fs_registry;
 mod identity;
 mod locals;
 mod memory;
@@ -132,6 +134,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(file_bytes);
     arena::isolated(store_transactions);
     arena::isolated(mount_publication);
+    arena::isolated(fs_registry);
     arena::isolated(cache::file);
     arena::isolated(cache::shmem);
     arena::isolated(epoll::admission);
@@ -2937,6 +2940,54 @@ fn file_position() {
     assert_eq!(state.value, 42);
     assert!(file.written(state, 43, false).is_none());
     assert_eq!(file.snapshot(), 43);
+}
+
+fn fs_registry() {
+    use core::cell::Cell;
+    use trames_shared::state::Slot;
+    type Context = fs_registry::Member<Slot<u64>, u64>;
+    fn copy(value: &Slot<u64>, pending: &[&u64]) -> Slot<u64> {
+        assert!(!PREEMPT.disabled());
+        Slot::new(pending.iter().fold(value.get(), |v, delta| v + **delta))
+    }
+    let root = Context::new(Slot::new(1));
+    let child = root.fork(copy);
+    let observed = Cell::new(0);
+    root.visit(4, |value, delta, mark| {
+        if observed.get() == 0 {
+            let late = child.fork(copy);
+            assert_eq!(late.value.get(), 5);
+            assert_eq!(late.fork(copy).value.get(), 5);
+            assert_eq!(child.value.get(), 1);
+        }
+        value.with(|x| {
+            *x += delta;
+            mark.complete();
+        });
+        observed.set(observed.get() + 1);
+        assert_eq!(root.fork(copy).value.get(), 5);
+    });
+    assert_eq!(observed.get(), 2);
+    drop(child);
+    // Finish an entire pivot between source capture and registration.
+    // Registration must reject this stale candidate and retry once.
+    let samples = Cell::new(0);
+    let fork = root.fork(|value, pending| {
+        let next = copy(value, pending);
+        if samples.replace(samples.get() + 1) == 0 {
+            root.visit(8, |current, delta, mark| {
+                observed.set(observed.get() + 1);
+                current.with(|v| {
+                    *v += delta;
+                    mark.complete();
+                });
+            });
+        }
+        next
+    });
+    assert_eq!(observed.get(), 3);
+    assert_eq!(samples.get(), 2);
+    assert_eq!(fork.value.get(), 13);
 }
 
 fn mount_publication() {

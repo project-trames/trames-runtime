@@ -1215,7 +1215,10 @@ impl Default for Vfs {
         }));
         v.insert(b"/".to_vec(), Content::Directory, 0o40755)
             .expect("root");
-        v.context.paths.borrow_mut().cwd_node = Some(v.node(b"/").expect("root inode"));
+        let root = v.node(b"/").expect("root inode");
+        v.context.paths.edit(fs_context::Update::Cwd, |paths| {
+            paths.cwd_node = Some(root.clone())
+        });
         v.insert(b"/dev".to_vec(), Content::Directory, 0o40755)
             .expect("dev");
         v.insert(b"/dev/null".to_vec(), Content::Null, 0o20666)

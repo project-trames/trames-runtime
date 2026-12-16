@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One Linux fs_struct per CLONE_FS domain; no per-syscall peer propagation.
 use super::*;
+mod registry;
+type SharedContext = registry::Member<Resources, Pivot>;
+struct Pivot {
+    previous: Arc<mounts::MountData>,
+    new: Arc<mounts::MountData>,
+}
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 
 /// One original task's fs_struct membership, independently of path observers.
@@ -9,7 +15,7 @@ pub struct FsOwner(Arc<TaskFs>);
 struct TaskFs {
     users: Arc<AtomicUsize>,
     active: AtomicBool,
-    paths: alloc::sync::Weak<SharedCell<SharedPaths>>,
+    paths: alloc::sync::Weak<SharedContext>,
 }
 impl FsOwner {
     fn new(paths: &PathStore) -> Self {
@@ -37,12 +43,7 @@ impl TaskFs {
             };
             // Observers retain inode/mount identity after the last original
             // fs_struct member exits, never directory use.
-            let paths = &mut *paths.borrow_mut();
-            paths.retired = true;
-            paths._cwd_pin = None;
-            paths._root_pin = None;
-            paths._cwd_use = None;
-            paths._root_use = None;
+            paths.value.retire();
         }
     }
 }
@@ -86,11 +87,8 @@ pub(super) struct Paths {
 // Canonical fs_struct path resources contain no owner Rc. A control view may
 // project mount topology locally, but cwd/root and their detached traversal pins
 // belong to the one original shared fs_struct.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SharedPaths {
-    // Last task retirement ends path use even when metadata observers remain.
-    // Later pivot/query writes must not recreate leases on this dead fs_struct.
-    retired: bool,
     #[cfg(all(feature = "hostfs", unix))]
     host_cwd: Option<Arc<hostfs::OpenFile>>,
     #[cfg(all(feature = "hostfs", unix))]
@@ -99,20 +97,119 @@ struct SharedPaths {
     root_node: Option<NodeRef>,
     cwd_mount: Option<Arc<mounts::MountData>>,
     root_mount: Option<Arc<mounts::MountData>>,
-    _cwd_pin: Option<mounts::DirectoryPin>,
-    _root_pin: Option<mounts::DirectoryPin>,
-    _cwd_use: Option<mounts::MountUse>,
-    _root_use: Option<mounts::MountUse>,
+}
+struct Pins {
+    _directory: mounts::DirectoryPin,
+    _usage: mounts::MountUse,
+}
+impl Pins {
+    fn new(mount: &Option<Arc<mounts::MountData>>) -> Option<Self> {
+        let mount = mount.as_ref()?;
+        Some(Self {
+            _directory: mounts::DirectoryPin::new(mount.clone()),
+            _usage: mounts::MountUse::new(mount.identity.clone()),
+        })
+    }
+}
+#[derive(Default)]
+struct State {
+    paths: SharedPaths,
+    cwd: Option<Pins>,
+    root: Option<Pins>,
+    revision: u64,
+    retired: bool,
+}
+#[derive(Default)]
+struct Resources(trames_shared::state::Slot<State>);
+#[derive(Clone, Copy)]
+pub(super) enum Update {
+    Cwd,
+    Root,
+    Both,
+}
+impl Resources {
+    fn snapshot(&self) -> SharedPaths {
+        self.0.with(|s| s.paths.clone())
+    }
+    fn new(paths: SharedPaths) -> Self {
+        Self(
+            State {
+                cwd: Pins::new(&paths.cwd_mount),
+                root: Pins::new(&paths.root_mount),
+                paths,
+                ..Default::default()
+            }
+            .into(),
+        )
+    }
+    fn retire(&self) {
+        // Observations may survive task exit. They never preserve or restore
+        // directory pins. Release overlay and daemon uses after the slot.
+        let old = self.0.with(|state| {
+            state.retired = true;
+            state.revision = state.revision.wrapping_add(1);
+            (state.cwd.take(), state.root.take())
+        });
+        drop(old);
+    }
+    fn edit(&self, change: impl Fn(&mut SharedPaths) -> Update) {
+        self.publish(|paths, _| Some(change(paths)), None);
+    }
+    // Re-evaluate only the pure path change if a concurrent operation won.
+    // Projection, allocation and the entire lifetime of discarded leases
+    // remain outside the short slot. Mark pivot progress with the commit.
+    fn publish(
+        &self,
+        change: impl Fn(&mut SharedPaths, bool) -> Option<Update>,
+        progress: Option<registry::Progress<'_>>,
+    ) {
+        loop {
+            let (mut paths, retired, revision) =
+                self.0.with(|s| (s.paths.clone(), s.retired, s.revision));
+            let update = change(&mut paths, retired);
+            let mut cwd = if !retired && matches!(update, Some(Update::Cwd | Update::Both)) {
+                Pins::new(&paths.cwd_mount)
+            } else {
+                None
+            };
+            let mut root = if !retired && matches!(update, Some(Update::Root | Update::Both)) {
+                Pins::new(&paths.root_mount)
+            } else {
+                None
+            };
+            if self.0.with(|state| {
+                if state.revision != revision {
+                    return false;
+                }
+                if let Some(update) = update {
+                    core::mem::swap(&mut state.paths, &mut paths);
+                    if matches!(update, Update::Cwd | Update::Both) {
+                        core::mem::swap(&mut state.cwd, &mut cwd);
+                    }
+                    if matches!(update, Update::Root | Update::Both) {
+                        core::mem::swap(&mut state.root, &mut root);
+                    }
+                    state.revision = state.revision.wrapping_add(1);
+                }
+                if let Some(progress) = progress {
+                    progress.complete();
+                }
+                true
+            }) {
+                return;
+            }
+        }
+    }
 }
 /// Read-only authority over the original fs_struct paths, with fresh private
 /// mount projections for each observer. It is not a task or namespace owner.
 #[derive(Clone)]
-pub(super) struct PathSource(alloc::sync::Weak<SharedCell<SharedPaths>>);
+pub(super) struct PathSource(alloc::sync::Weak<SharedContext>);
 impl PathSource {
     pub(super) fn directories(&self) -> (Option<ProcDirectory>, Option<ProcDirectory>) {
         self.0
             .upgrade()
-            .map_or((None, None), |paths| paths.borrow().directories())
+            .map_or((None, None), |paths| paths.value.snapshot().directories())
     }
     pub(super) fn install(&self, context: &mut FsContext) {
         if let Some(paths) = self.0.upgrade() {
@@ -121,6 +218,41 @@ impl PathSource {
     }
 }
 impl SharedPaths {
+    fn pivot(&mut self, pivot: &Pivot) -> Option<Update> {
+        let matches = |mount: &Option<Arc<mounts::MountData>>, node: &Option<NodeRef>| {
+            mount
+                .as_ref()
+                .is_some_and(|m| Arc::ptr_eq(m, &pivot.previous))
+                && node
+                    .as_ref()
+                    .is_none_or(|n| Arc::ptr_eq(n, &pivot.previous.root))
+        };
+        let cwd = matches(&self.cwd_mount, &self.cwd_node);
+        let root = matches(&self.root_mount, &self.root_node);
+        if cwd {
+            self.cwd_mount = Some(pivot.new.clone());
+            self.cwd_node = Some(pivot.new.root.clone());
+            #[cfg(all(feature = "hostfs", unix))]
+            {
+                self.host_cwd = None;
+            }
+        }
+        if root {
+            self.root_mount = Some(pivot.new.clone());
+            self.root_node = Some(pivot.new.root.clone());
+            #[cfg(all(feature = "hostfs", unix))]
+            {
+                self.host_root = None;
+            }
+        }
+        match (cwd, root) {
+            (true, true) => Some(Update::Both),
+            (true, false) => Some(Update::Cwd),
+            (false, true) => Some(Update::Root),
+            (false, false) => None,
+        }
+    }
+
     fn directories(&self) -> (Option<ProcDirectory>, Option<ProcDirectory>) {
         let directory = |mount: &Option<Arc<mounts::MountData>>, node: &Option<NodeRef>| {
             let mount = mount.as_ref()?;
@@ -145,72 +277,34 @@ impl SharedPaths {
         });
         (cwd, root)
     }
-    fn from_paths(paths: &Paths, retired: bool) -> Self {
+    fn from_paths(paths: &Paths) -> Self {
         let cwd_mount = paths.cwd_mount.as_ref().map(|m| m.shared.clone());
         let root_mount = paths.root_mount.as_ref().map(|m| m.shared.clone());
         Self {
-            retired,
             #[cfg(all(feature = "hostfs", unix))]
             host_cwd: paths.host_cwd.clone(),
             #[cfg(all(feature = "hostfs", unix))]
             host_root: paths.host_root.clone(),
             cwd_node: paths.cwd_node.clone(),
             root_node: paths.root_node.clone(),
-            _cwd_pin: cwd_mount
-                .clone()
-                .filter(|_| !retired)
-                .map(mounts::DirectoryPin::new),
-            _root_pin: root_mount
-                .clone()
-                .filter(|_| !retired)
-                .map(mounts::DirectoryPin::new),
-            _cwd_use: cwd_mount
-                .as_ref()
-                .filter(|_| !retired)
-                .map(|m| mounts::MountUse::new(m.identity.clone())),
-            _root_use: root_mount
-                .as_ref()
-                .filter(|_| !retired)
-                .map(|m| mounts::MountUse::new(m.identity.clone())),
             cwd_mount,
             root_mount,
         }
     }
 }
 pub(super) struct PathStore {
-    shared: Arc<SharedCell<SharedPaths>>,
+    shared: Arc<SharedContext>,
     // Cache only cwd/root projections. Real namespace, OFD and fs_struct
     // directory users retain topology; a stale observer must not keep an
     // unmounted filesystem (and its daemon connection) alive.
     projections: RefCell<Vec<alloc::sync::Weak<Mount>>>,
     pub(super) registry: mounts::Registry,
-    contexts: Arc<std::sync::Mutex<Contexts>>,
     users: Arc<AtomicUsize>,
-}
-struct Contexts {
-    paths: Vec<alloc::sync::Weak<SharedCell<SharedPaths>>>,
-    prune_at: usize,
-}
-impl Contexts {
-    fn insert(&mut self, paths: &Arc<SharedCell<SharedPaths>>) {
-        // Amortize weak-entry retirement; a live task population must not turn
-        // every fork into another all-task scan. This is not a task quota.
-        if self.paths.len() >= self.prune_at {
-            self.paths.retain(|context| context.strong_count() != 0);
-            self.prune_at = self.paths.len().saturating_mul(2).max(64);
-        }
-        self.paths.push(Arc::downgrade(paths));
-    }
 }
 impl Default for PathStore {
     fn default() -> Self {
-        let shared = Arc::new(SharedCell::default());
         Self {
-            contexts: Arc::new(std::sync::Mutex::new(Contexts {
-                paths: vec![Arc::downgrade(&shared)],
-                prune_at: 64,
-            })),
-            shared,
+            shared: SharedContext::new(Resources::default()),
             users: Arc::default(),
             projections: RefCell::default(),
             registry: mounts::Registry::default(),
@@ -219,9 +313,9 @@ impl Default for PathStore {
 }
 impl PathStore {
     pub(super) fn directories(&self) -> (Option<ProcDirectory>, Option<ProcDirectory>) {
-        self.shared.borrow().directories()
+        self.shared.value.snapshot().directories()
     }
-    fn project(&self, state: &SharedPaths) -> Paths {
+    fn project(&self, state: SharedPaths) -> Paths {
         // Most reads keep the same mount resources, even when cwd's inode has
         // changed. Reuse this view's projections instead of rebuilding a mount
         // graph or scanning its registry on every pathname lookup.
@@ -240,11 +334,11 @@ impl PathStore {
             {
                 return Paths {
                     #[cfg(all(feature = "hostfs", unix))]
-                    host_cwd: state.host_cwd.clone(),
+                    host_cwd: state.host_cwd,
                     #[cfg(all(feature = "hostfs", unix))]
-                    host_root: state.host_root.clone(),
-                    cwd_node: state.cwd_node.clone(),
-                    root_node: state.root_node.clone(),
+                    host_root: state.host_root,
+                    cwd_node: state.cwd_node,
+                    root_node: state.root_node,
                     cwd_mount,
                     root_mount,
                 };
@@ -275,11 +369,11 @@ impl PathStore {
             |mount: &Arc<mounts::MountData>| Mount::query_projection(mount.clone(), &mut cache);
         let paths = Paths {
             #[cfg(all(feature = "hostfs", unix))]
-            host_cwd: state.host_cwd.clone(),
+            host_cwd: state.host_cwd,
             #[cfg(all(feature = "hostfs", unix))]
-            host_root: state.host_root.clone(),
-            cwd_node: state.cwd_node.clone(),
-            root_node: state.root_node.clone(),
+            host_root: state.host_root,
+            cwd_node: state.cwd_node,
+            root_node: state.root_node,
             cwd_mount: state.cwd_mount.as_ref().map(&mut project),
             root_mount: state.root_mount.as_ref().map(&mut project),
         };
@@ -295,16 +389,16 @@ impl PathStore {
             .collect();
     }
     pub fn borrow(&self) -> Paths {
-        self.project(&self.shared.borrow())
+        self.project(self.shared.value.snapshot())
     }
-    pub fn borrow_mut(&self) -> PathsWrite<'_> {
-        let state = self.shared.borrow_mut();
-        let paths = self.project(&state);
-        PathsWrite {
-            store: self,
-            state,
-            paths,
-        }
+    pub(super) fn edit(&self, update: Update, change: impl Fn(&mut Paths)) {
+        self.shared.value.edit(|state| {
+            let mut paths = self.project(core::mem::take(state));
+            change(&mut paths);
+            self.remember(&paths);
+            *state = SharedPaths::from_paths(&paths);
+            update
+        });
     }
     fn shared(&self) -> Self {
         Self {
@@ -312,128 +406,77 @@ impl PathStore {
             users: self.users.clone(),
             projections: RefCell::default(),
             registry: self.registry.clone(),
-            contexts: self.contexts.clone(),
         }
     }
     fn fork(&self) -> Self {
-        // Serialize only fs_struct creation with pivot's reference replacement;
-        // a copied old root must not be registered after pivot has visited it.
-        let mut contexts = self.contexts.lock().unwrap();
-        let paths = self.borrow();
-        let result = Self {
-            shared: Arc::new(SharedCell::new(SharedPaths::from_paths(&paths, false))),
+        let shared = self.shared.fork(|source, pending| {
+            let mut paths = source.snapshot();
+            for pivot in pending {
+                paths.pivot(pivot);
+            }
+            Resources::new(paths)
+        });
+        Self {
+            shared,
             users: Arc::default(),
-            projections: RefCell::default(),
+            projections: RefCell::new(self.projections.borrow().clone()),
             registry: self.registry.clone(),
-            contexts: self.contexts.clone(),
-        };
-        result.remember(&paths);
-        contexts.insert(&result.shared);
-        result
+        }
     }
     pub(super) fn pivot(&self, previous: &Arc<mounts::MountData>, new: &Arc<mounts::MountData>) {
-        // Like Linux chroot_fs_refs: match the exact original mount+inode,
-        // including independent fs_structs, never rewrite an open directory FD.
-        let mut contexts = self.contexts.lock().unwrap();
-        contexts.paths.retain(|weak| {
-            let Some(context) = weak.upgrade() else {
-                return false;
-            };
-            let mut paths = context.borrow_mut();
-            if paths.retired {
-                return true;
-            }
-            let matches = |mount: &Option<Arc<mounts::MountData>>, node: &Option<NodeRef>| {
-                mount.as_ref().is_some_and(|m| Arc::ptr_eq(m, previous))
-                    && node.as_ref().is_none_or(|n| Arc::ptr_eq(n, &previous.root))
-            };
-            if matches(&paths.cwd_mount, &paths.cwd_node) {
-                paths.cwd_mount = Some(new.clone());
-                paths.cwd_node = Some(new.root.clone());
-                paths._cwd_pin = Some(mounts::DirectoryPin::new(new.clone()));
-                paths._cwd_use = Some(mounts::MountUse::new(new.identity.clone()));
-                #[cfg(all(feature = "hostfs", unix))]
-                {
-                    paths.host_cwd = None;
-                }
-            }
-            if matches(&paths.root_mount, &paths.root_node) {
-                paths.root_mount = Some(new.clone());
-                paths.root_node = Some(new.root.clone());
-                #[cfg(all(feature = "hostfs", unix))]
-                {
-                    paths.host_root = None;
-                }
-                paths._root_pin = Some(mounts::DirectoryPin::new(new.clone()));
-                paths._root_use = Some(mounts::MountUse::new(new.identity.clone()));
-            }
-            true
-        });
+        self.shared.visit(
+            Pivot {
+                previous: previous.clone(),
+                new: new.clone(),
+            },
+            |resources, pivot, mark| {
+                resources.publish(
+                    |paths, retired| if retired { None } else { paths.pivot(pivot) },
+                    Some(mark),
+                );
+            },
+        );
     }
     pub fn has_observers(&self) -> bool {
         Arc::strong_count(&self.shared) > 1
     }
 }
-pub(super) struct PathsWrite<'a> {
-    store: &'a PathStore,
-    state: std::sync::RwLockWriteGuard<'a, SharedPaths>,
-    paths: Paths,
-}
-impl core::ops::Deref for PathsWrite<'_> {
-    type Target = Paths;
-    fn deref(&self) -> &Paths {
-        &self.paths
-    }
-}
-impl core::ops::DerefMut for PathsWrite<'_> {
-    fn deref_mut(&mut self) -> &mut Paths {
-        &mut self.paths
-    }
-}
-impl Drop for PathsWrite<'_> {
-    fn drop(&mut self) {
-        *self.state = SharedPaths::from_paths(&self.paths, self.state.retired);
-        self.store.remember(&self.paths);
-    }
-}
 /// Original fs_struct resources only; private pathname caches do not cross.
 #[derive(Clone)]
 pub(super) struct ContextPublication {
-    shared: Arc<SharedCell<SharedPaths>>,
+    shared: Arc<SharedContext>,
     users: Arc<AtomicUsize>,
-    contexts: Arc<std::sync::Mutex<Contexts>>,
     mask: Umask,
     owner: Option<FsOwner>,
 }
 impl ContextPublication {
     pub(super) fn set_root(&self, node: NodeRef, mount: Arc<mounts::MountData>) {
-        let mut paths = self.shared.borrow_mut();
-        paths._root_pin = (!paths.retired).then(|| mounts::DirectoryPin::new(mount.clone()));
-        paths._root_use = (!paths.retired).then(|| mounts::MountUse::new(mount.identity.clone()));
-        paths.root_mount = Some(mount);
-        paths.root_node = Some(node);
-        #[cfg(all(feature = "hostfs", unix))]
-        {
-            paths.host_root = None;
-        }
+        self.shared.value.edit(|paths| {
+            paths.root_mount = Some(mount.clone());
+            paths.root_node = Some(node.clone());
+            #[cfg(all(feature = "hostfs", unix))]
+            {
+                paths.host_root = None;
+            }
+            Update::Root
+        });
     }
     pub(super) fn set_cwd(&self, node: NodeRef, mount: Arc<mounts::MountData>) {
-        let mut paths = self.shared.borrow_mut();
-        paths._cwd_pin = (!paths.retired).then(|| mounts::DirectoryPin::new(mount.clone()));
-        paths._cwd_use = (!paths.retired).then(|| mounts::MountUse::new(mount.identity.clone()));
-        paths.cwd_mount = Some(mount);
-        paths.cwd_node = Some(node);
-        #[cfg(all(feature = "hostfs", unix))]
-        {
-            paths.host_cwd = None;
-        }
+        self.shared.value.edit(|paths| {
+            paths.cwd_mount = Some(mount.clone());
+            paths.cwd_node = Some(node.clone());
+            #[cfg(all(feature = "hostfs", unix))]
+            {
+                paths.host_cwd = None;
+            }
+            Update::Cwd
+        });
     }
     pub(super) fn observe(&self, registry: mounts::Registry) -> FsContext {
         FsContext {
             paths: PathStore {
                 shared: self.shared.clone(),
                 users: self.users.clone(),
-                contexts: self.contexts.clone(),
                 projections: RefCell::default(),
                 registry,
             },
@@ -453,7 +496,6 @@ impl ContextPublication {
             paths: PathStore {
                 shared: self.shared.clone(),
                 users: self.users.clone(),
-                contexts: self.contexts.clone(),
                 projections: RefCell::default(),
                 registry,
             },
@@ -482,7 +524,6 @@ impl FsContext {
         ContextPublication {
             shared: self.paths.shared.clone(),
             users: self.paths.users.clone(),
-            contexts: self.paths.contexts.clone(),
             mask: self.mask.clone(),
             owner,
         }
@@ -503,7 +544,6 @@ impl FsContext {
             users: other.paths.users.clone(),
             projections: RefCell::default(),
             registry: self.paths.registry.clone(),
-            contexts: other.paths.contexts.clone(),
         };
         self.mask = other.mask.clone();
     }
@@ -650,7 +690,8 @@ mod tests {
                     .context
                     .paths
                     .shared
-                    .borrow()
+                    .value
+                    .snapshot()
                     .root_mount
                     .clone()
                     .unwrap(),
@@ -658,17 +699,28 @@ mod tests {
             ),
             "live fs_structs follow the pivot"
         );
-        let paths = retired.context.paths.shared.borrow();
-        assert!(paths.retired);
-        assert!(paths._root_use.is_none() && paths._cwd_use.is_none());
-        assert!(Arc::ptr_eq(paths.root_mount.as_ref().unwrap(), &old));
-        drop(paths);
+        let state = &retired.context.paths.shared.value;
+        let assert_retired = || {
+            let (retired, pinned) = state
+                .0
+                .with(|s| (s.retired, s.cwd.is_some() || s.root.is_some()));
+            assert!(retired && !pinned);
+        };
+        assert_retired();
+        assert!(Arc::ptr_eq(
+            state.snapshot().root_mount.as_ref().unwrap(),
+            &old
+        ));
         // A previously accepted resolver may still finish a path mutation.
-        observer.view.borrow().context.paths.borrow_mut().root_node = Some(old.root.clone());
-        let paths = retired.context.paths.shared.borrow();
-        assert!(paths.retired);
-        assert!(paths._root_use.is_none() && paths._cwd_use.is_none());
-        assert!(paths._root_pin.is_none() && paths._cwd_pin.is_none());
+        observer
+            .view
+            .borrow()
+            .context
+            .paths
+            .edit(Update::Root, |paths| {
+                paths.root_node = Some(old.root.clone())
+            });
+        assert_retired();
     }
 
     #[test]
@@ -690,7 +742,7 @@ mod tests {
     fn shared_paths_and_mask_are_live_while_fork_copies_the_context() {
         fn send_sync<T: Send + Sync>() {}
         send_sync::<SharedPaths>();
-        send_sync::<SharedCell<SharedPaths>>();
+        send_sync::<SharedContext>();
         let mut parent = Vfs::default();
         parent.mkdir_at(AT_FDCWD, b"/a", 0o755).unwrap();
         parent.mkdir_at(AT_FDCWD, b"/b", 0o755).unwrap();
@@ -757,6 +809,86 @@ mod tests {
         child.set_umask(0o077);
         assert_eq!(parent.umask(), 0o022);
         assert_eq!(child.cwd().unwrap(), b"/");
+    }
+
+    #[test]
+    fn concurrent_cwd_and_root_publications_merge_without_replaying_path_resolution() {
+        let mut v = Vfs::default();
+        v.mkdir_at(AT_FDCWD, b"/jail", 0o755).unwrap();
+        v.mkdir_at(AT_FDCWD, b"/jail/work", 0o755).unwrap();
+        let root = v.node(b"/jail").unwrap();
+        let cwd = v.node(b"/jail/work").unwrap();
+        let paths = v.context.paths.shared.clone();
+        let original = paths.value.snapshot().root_mount.unwrap();
+        let publication = v.context.publication(None);
+        let attempts = core::cell::Cell::new(0);
+        paths.value.edit(|candidate| {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                std::thread::scope(|scope| {
+                    scope.spawn(|| publication.set_root(root.clone(), original.clone()));
+                });
+            }
+            candidate.cwd_node = Some(cwd.clone());
+            Update::Cwd
+        });
+        let after = paths.value.snapshot();
+        assert_eq!(attempts.get(), 2);
+        assert!(Arc::ptr_eq(after.root_node.as_ref().unwrap(), &root));
+        assert!(Arc::ptr_eq(after.cwd_node.as_ref().unwrap(), &cwd));
+        assert_eq!(v.cwd().unwrap(), b"/work");
+    }
+
+    #[test]
+    fn fork_during_pivot_copies_both_references_and_preserves_a_later_chdir() {
+        let mut task = Vfs::default();
+        task.mkdir_at(AT_FDCWD, b"/next", 0o755).unwrap();
+        task.mount(None, b"/next", Some(b"tmpfs"), 0, None).unwrap();
+        let paths = &task.context.paths;
+        let old = paths.shared.value.snapshot().root_mount.unwrap();
+        let new = task
+            .resolve(AT_FDCWD, b"/next")
+            .unwrap()
+            .mount
+            .unwrap()
+            .shared
+            .clone();
+        let child = paths.fork();
+        let visited = core::cell::Cell::new(0);
+        paths.shared.visit(
+            Pivot {
+                previous: old.clone(),
+                new: new.clone(),
+            },
+            |state, pivot, progress| {
+                visited.set(visited.get() + 1);
+                if visited.get() == 1 {
+                    // The sweep has its snapshot, but this child has not been visited.
+                    let late = child.fork();
+                    let captured = late.shared.value.snapshot();
+                    assert!(Arc::ptr_eq(captured.cwd_mount.as_ref().unwrap(), &new));
+                    assert!(Arc::ptr_eq(captured.root_mount.as_ref().unwrap(), &new));
+                    assert!(Arc::ptr_eq(
+                        child.shared.value.snapshot().root_mount.as_ref().unwrap(),
+                        &old
+                    ));
+                }
+                state.publish(|pair, _| pair.pivot(pivot), Some(progress));
+                if visited.get() == 1 {
+                    task.context
+                        .publication(None)
+                        .set_cwd(old.root.clone(), old.clone());
+                    let explicit = paths.fork().shared.value.snapshot();
+                    assert!(Arc::ptr_eq(explicit.cwd_mount.as_ref().unwrap(), &old));
+                    assert!(Arc::ptr_eq(explicit.root_mount.as_ref().unwrap(), &new));
+                }
+            },
+        );
+        assert_eq!(visited.get(), 2);
+        assert!(Arc::ptr_eq(
+            child.shared.value.snapshot().root_mount.as_ref().unwrap(),
+            &new
+        ));
     }
 
     #[test]

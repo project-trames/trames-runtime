@@ -706,11 +706,17 @@ impl Vfs {
                 };
                 self.register_mounts(&mounts)?;
                 self.mounts = Some(ns);
-                let mut paths = self.context.paths.borrow_mut();
-                paths.root_node = Some(root.root.clone());
-                paths.cwd_node = Some(root.root.clone());
-                paths.root_mount = Some(root.clone());
-                paths.cwd_mount = Some(root);
+                self.context.paths.edit(fs_context::Update::Both, |paths| {
+                    // A previous host-directory lease cannot resolve a path
+                    // under the newly installed namespace's root.
+                    *paths = fs_context::Paths {
+                        root_node: Some(root.root.clone()),
+                        cwd_node: Some(root.root.clone()),
+                        root_mount: Some(root.clone()),
+                        cwd_mount: Some(root.clone()),
+                        ..Default::default()
+                    };
+                });
             }
         }
         Ok(())

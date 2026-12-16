@@ -3,6 +3,14 @@
 //! not copies of lower file contents. A single backing manifest replacement is
 //! the namespace commit point, including whiteouts and copied parent directories.
 use super::*;
+
+// A concurrent mount must see the layer reservation even while nested
+// layer uses are being acquired outside this overlay's local slot.
+#[derive(Default)]
+struct LayerState {
+    live: alloc::sync::Weak<LayerUses>,
+    preparing: usize,
+}
 use alloc::collections::BTreeSet;
 mod copy_up;
 #[cfg(test)]
@@ -319,7 +327,7 @@ pub(super) struct Overlay {
     pub(super) depth: usize,
     // Metadata/FsHandle observers retain no semantic layer use. Namespace
     // owners and real OFD/fs/image users share a lease only while needed.
-    layer_uses: std::sync::Mutex<alloc::sync::Weak<LayerUses>>,
+    layer_uses: trames_shared::state::Slot<LayerState>,
     pub(super) device: u64,
     // Retain backing mount capabilities across detach / mount namespace copies.
     lowers: Vec<Layer>,
@@ -440,8 +448,13 @@ impl Overlay {
         Ok(node)
     }
     pub(super) fn layer_uses(&self) -> Arc<LayerUses> {
-        let mut published = self.layer_uses.lock().unwrap();
-        if let Some(uses) = published.upgrade() {
+        if let Some(uses) = self.layer_uses.with(|state| {
+            let current = state.live.upgrade();
+            if current.is_none() {
+                state.preparing += 1;
+            }
+            current
+        }) {
             return uses;
         }
         let uses = Arc::new(LayerUses {
@@ -453,8 +466,16 @@ impl Overlay {
                 .map(|layer| mounts::MountUse::new(layer.at.identity.clone()))
                 .collect(),
         });
-        *published = Arc::downgrade(&uses);
-        uses
+        let mut weak = Arc::downgrade(&uses);
+        let winner = self.layer_uses.with(|state| {
+            state.preparing -= 1;
+            let current = state.live.upgrade();
+            if current.is_none() {
+                core::mem::swap(&mut state.live, &mut weak);
+            }
+            current
+        });
+        winner.unwrap_or(uses)
     }
 }
 fn below(path: &[u8], root: &[u8]) -> bool {
@@ -1340,7 +1361,9 @@ impl Vfs {
                     // Proc/query projections retain identity and bytes, not
                     // writable-layer ownership. Mounted topology and actual
                     // fd/fs/image users already publish the original lease.
-                    if o.layer_uses.lock().unwrap().strong_count() == 0 {
+                    if o.layer_uses
+                        .with(|state| state.preparing == 0 && state.live.strong_count() == 0)
+                    {
                         continue;
                     }
                     if [&o.upper, &o.work]

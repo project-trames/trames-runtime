@@ -972,11 +972,10 @@ impl Vfs {
         self.pseudo.borrow_mut().enabled = enabled;
         let table = Table::new(root.clone(), mounts)?;
         self.register_mounts(&table.mounts)?;
-        {
-            let mut paths = self.context.paths.borrow_mut();
+        self.context.paths.edit(fs_context::Update::Both, |paths| {
             paths.cwd_mount = Some(root.clone());
-            paths.root_mount = Some(root);
-        }
+            paths.root_mount = Some(root.clone());
+        });
         self.mounts = Some(MountNamespace::create(
             table,
             None,
@@ -1570,11 +1569,10 @@ impl Vfs {
         if self.context.paths.has_observers() {
             self.unshare_context();
         }
-        {
-            let mut paths = self.context.paths.borrow_mut();
+        self.context.paths.edit(fs_context::Update::Both, |paths| {
             remap(&mut paths.cwd_mount);
             remap(&mut paths.root_mount);
-        }
+        });
         table.user_namespace = self.credentials.user_namespace.clone();
         if let Some(admin) = shared_admin {
             table.admin = admin;

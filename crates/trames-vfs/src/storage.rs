@@ -1760,7 +1760,10 @@ impl Vfs {
             fs.limits = StorageLimits::disk();
             fs.quota.configure(fs.limits.file_bytes, fs.volume);
         }
-        v.context.paths.borrow_mut().cwd_node = Some(v.node(b"/")?);
+        let root = v.node(b"/")?;
+        v.context.paths.edit(fs_context::Update::Cwd, |paths| {
+            paths.cwd_node = Some(root.clone())
+        });
         v.initialize_mounts()?;
         if let Some(limits) = options.limits {
             v.set_storage_limits(limits)?;
