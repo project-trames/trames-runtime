@@ -3,6 +3,12 @@
 use super::*;
 pub(super) use trames_kernel_net::transport::ConnectionState as State;
 impl Endpoint {
+    pub(super) fn local_addr(&self, family: u32) -> Result<SocketAddr> {
+        self.address_for(family, self.state.connection() == Connection::Idle)
+    }
+    pub(super) fn poll(&self, events: u16) -> Result<u16> {
+        self.sample(events, self.state.connection() == Connection::Connected)
+    }
     // Only connection completion serializes its host readiness/error sampling
     // and state transition. Ordinary TCP byte calls never take this lock.
     pub(super) fn complete_connect(

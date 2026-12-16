@@ -77,7 +77,6 @@ impl trames_shared::Protocol for Driver {
             }
             None => (),
         }
-        #[cfg(not(target_os = "none"))]
         for (socket, _) in snapshot.native {
             for source in socket.wait_interests() {
                 sources.push(source.protocol_source()?);

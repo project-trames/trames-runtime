@@ -3,7 +3,13 @@
 //! getifaddrs owns the list and sockaddr allocations until freeifaddrs. Nothing
 //! from this list escapes as a pointer or changes host interface configuration.
 use crate::NetworkInfo;
+#[cfg(not(target_os = "none"))]
 use core::net::{Ipv4Addr, Ipv6Addr};
+
+#[cfg(target_os = "none")]
+pub(crate) fn primary() -> Option<NetworkInfo> {
+    crate::egress::device()?.primary()
+}
 #[cfg(unix)]
 use nix::libc;
 #[cfg(unix)]

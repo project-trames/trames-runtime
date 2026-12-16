@@ -13,9 +13,14 @@ use host_windows::{libc, poll, HostErrno, PollFd, PollFlags, PollTimeout};
 use trames_platform::fd::{AsFd, BorrowedFd};
 mod control;
 mod direct;
+pub mod egress;
 #[cfg(not(target_os = "none"))]
 mod host_wait;
 mod state;
+#[cfg(target_os = "none")]
+pub(crate) use egress::ready_many;
+#[cfg(target_os = "none")]
+use egress::Projected as Endpoint;
 #[cfg(not(target_os = "none"))]
 pub(crate) use host_wait::wait_with_fds;
 #[cfg(target_vendor = "apple")]
@@ -311,8 +316,10 @@ impl Socket {
         flags: u8,
         source: Option<IpAddr>,
     ) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
-        if self.dns_receive_errors.get() && !direct_dns::system_address(peer) {
+        if !self.native.error_queue()
+            && self.dns_receive_errors.get()
+            && !direct_dns::system_address(peer)
+        {
             return Err(NetError(92));
         }
 
@@ -861,8 +868,11 @@ impl Socket {
             if flags & !(0x2000 | MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC) != 0 {
                 return Err(NetError(95));
             }
-            #[cfg(target_os = "linux")]
-            if self.family == 2 && self.kind == 2 && !self.dns_peer.get() {
+            if self.native.error_queue()
+                && self.family == 2
+                && self.kind == 2
+                && !self.dns_peer.get()
+            {
                 return self
                     .native
                     .receive_error(count, flags, self.receive_controls.get());
@@ -910,14 +920,13 @@ impl Socket {
             }
         }
         if self.dns_peer.get()
-            || cfg!(not(target_os = "linux"))
+            || !self.native.error_queue()
                 && self.dns_receive_errors.get()
                 && !self.dns.borrow().is_empty()
         {
             return Err(NetError(11));
         }
-        #[cfg(not(target_os = "linux"))]
-        if self.dns_receive_errors.get() {
+        if !self.native.error_queue() && self.dns_receive_errors.get() {
             return Err(NetError(92));
         }
         if self.kind == 1 {
@@ -1092,12 +1101,10 @@ impl Socket {
         }
         if (level, name) == (0, 11) && self.family == 2 && self.kind == 2 {
             // Keep the native option and its shadow in one object-level update.
-            #[cfg(target_os = "linux")]
             let _update = self.native.receive_control_update.lock().unwrap();
-            #[cfg(target_os = "linux")]
-            self.native.enable_errors(value != 0)?;
-            #[cfg(not(target_os = "linux"))]
-            if value != 0
+            if self.native.error_queue() {
+                self.native.enable_errors(value != 0)?;
+            } else if value != 0
                 && self.native.state.connection() != Connection::Idle
                 && !self.dns_peer.get()
             {
@@ -1467,5 +1474,21 @@ mod dns_error_options {
         socket.connect(peer).unwrap();
         assert_eq!(socket.set_option(0, 11, 1), Err(NetError(92)));
         assert_eq!(socket.get_option(0, 11), Ok(0));
+    }
+}
+
+impl Socket {
+    pub(crate) fn wait_interests(self: &Arc<Self>) -> Vec<crate::WaitSource> {
+        let mut sources = Vec::new();
+        if !self.dns_peer.get() {
+            sources.push(crate::WaitSource::Native(self.clone()));
+        }
+        sources.extend(
+            self.dns
+                .borrow()
+                .values()
+                .map(|dns| crate::WaitSource::Local(dns.waiter())),
+        );
+        sources
     }
 }

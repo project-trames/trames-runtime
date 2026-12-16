@@ -72,6 +72,17 @@ pub(super) fn host_read(socket: &TcpStream, data: &mut [u8], flags: u32) -> Resu
 }
 
 impl Endpoint {
+    pub(super) fn error_queue(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn enable_errors(&self, _: bool) -> Result<()> {
+        Err(NetError(92))
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn receive_error(&self, _: usize, _: u32, _: u32) -> Result<Received> {
+        Err(NetError(95))
+    }
     pub(super) fn dedicated_echo(&self) -> bool {
         #[cfg(windows)]
         return matches!(self.socket, NativeSocket::Echo(_));
@@ -121,7 +132,7 @@ impl Endpoint {
             .map_err(from_io)?
             .map(|error| from_io(error).0))
     }
-    pub(super) fn local_addr(&self, _family: u32) -> Result<SocketAddr> {
+    pub(super) fn address_for(&self, _family: u32, _idle: bool) -> Result<SocketAddr> {
         #[cfg(windows)]
         if let NativeSocket::Echo(echo) = &self.socket {
             return Ok(echo.local_addr());
@@ -130,7 +141,7 @@ impl Endpoint {
         #[cfg(windows)]
         if address.as_ref().is_err_and(|error| {
             error.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEINVAL)
-        }) && self.state.connection() == Connection::Idle
+        }) && _idle
         {
             return Ok(SocketAddr::new(
                 if _family == 2 {
@@ -326,7 +337,7 @@ impl Endpoint {
     ) -> Result<Received> {
         udp_errors::receive(self.as_fd().as_raw_fd(), count, flags, controls)
     }
-    pub(super) fn poll(&self, events: u16) -> Result<u16> {
+    pub(super) fn sample(&self, events: u16, _connected: bool) -> Result<u16> {
         #[cfg(windows)]
         if let NativeSocket::Echo(echo) = &self.socket {
             return Ok(echo.poll(events));
@@ -402,7 +413,7 @@ impl Endpoint {
         if events & 0x2000 != 0
             && ready.contains(PollFlags::POLLIN)
             && matches!(self.socket, NativeSocket::Tcp(_))
-            && self.state.connection() == Connection::Connected
+            && _connected
         {
             // Darwin has no POLLRDHUP. Query the original TCP state only for
             // requested, readable half-close observations, including queued data.
@@ -427,7 +438,7 @@ impl Endpoint {
         if events & 0x2000 != 0
             && ready.contains(PollFlags::POLLIN)
             && matches!(self.socket, NativeSocket::Tcp(_))
-            && self.state.connection() == Connection::Connected
+            && _connected
             && host_windows::tcp_read_closed(self.as_fd()).map_err(from_io)?
         {
             result |= 0x2000;
@@ -438,11 +449,14 @@ impl Endpoint {
 /// One level sample per fabric transaction, rather than one poll/recv per idle
 /// gateway flow per packet round. Scheduler sleep/wakeup remains in HostEvents.
 pub(crate) fn ready_many(sockets: &[(&Arc<Socket>, u16)]) -> Vec<u16> {
-    if sockets.is_empty() {
-        return Vec::new();
-    }
+    sample_many(
+        sockets
+            .iter()
+            .map(|(s, wanted)| (s.native.as_ref(), *wanted)),
+    )
+}
+pub(super) fn sample_many<'a>(sockets: impl Iterator<Item = (&'a Endpoint, u16)>) -> Vec<u16> {
     let mut fds: Vec<_> = sockets
-        .iter()
         .map(|(s, wanted)| {
             let mut flags = PollFlags::empty();
             if wanted & 1 != 0 {
@@ -451,11 +465,14 @@ pub(crate) fn ready_many(sockets: &[(&Arc<Socket>, u16)]) -> Vec<u16> {
             if wanted & 4 != 0 {
                 flags |= PollFlags::POLLOUT;
             }
-            PollFd::new(s.native.as_fd(), flags)
+            PollFd::new(s.as_fd(), flags)
         })
         .collect();
+    if fds.is_empty() {
+        return Vec::new();
+    }
     if poll(&mut fds, PollTimeout::ZERO).is_err() {
-        return vec![8; sockets.len()];
+        return vec![8; fds.len()];
     }
     fds.iter()
         .map(|fd| {

@@ -81,17 +81,4 @@ impl Socket {
     pub(crate) fn wait_event_fd(&self) -> trames_shared::io::Result<trames_platform::fd::OwnedFd> {
         self.native.poll_event_fd()
     }
-    pub(crate) fn wait_interests(self: &Arc<Self>) -> Vec<crate::WaitSource> {
-        let mut sources = Vec::new();
-        if !self.dns_peer.get() {
-            sources.push(crate::WaitSource::Native(self.clone()));
-        }
-        sources.extend(
-            self.dns
-                .borrow()
-                .values()
-                .map(|dns| crate::WaitSource::Local(dns.waiter())),
-        );
-        sources
-    }
 }

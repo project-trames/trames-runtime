@@ -315,11 +315,9 @@ mod tests {
     #[test]
     fn admitted_parallel_deletes_commit_once_and_preserve_live_connections() {
         use alloc::sync::Arc;
-        use std::{
-            sync::Barrier,
-            thread,
-            time::{Duration, Instant},
-        };
+        use core::time::Duration;
+        use std::{sync::Barrier, thread};
+        use trames_shared::time::Instant;
         use trames_shared::{IoSignal, IoWake};
         struct Wake(thread::Thread);
         impl IoWake for Wake {

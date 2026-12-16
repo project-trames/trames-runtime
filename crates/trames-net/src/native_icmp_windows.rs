@@ -233,9 +233,9 @@ impl AsFd for Transport {
         self.0.ready.as_fd()
     }
 }
-impl Socket {
-    pub(super) fn recv_echo(&self, count: usize, flags: u32) -> Result<Received> {
-        let NativeSocket::Echo(transport) = &self.native.socket else {
+impl Endpoint {
+    pub(super) fn receive_echo(&self, _family: u32, peek: bool) -> Result<egress::EchoFrame> {
+        let NativeSocket::Echo(transport) = &self.socket else {
             return Err(NetError(95));
         };
         let mut queue = transport.0.queue.lock().unwrap();
@@ -244,10 +244,10 @@ impl Socket {
         let source = packet.reply.source;
         let hop = packet.reply.hop;
         let mut data = vec![0u8; 8];
-        data[0] = if self.family == 2 { 0 } else { 129 };
+        data[0] = if _family == 2 { 0 } else { 129 };
         data[4..8].copy_from_slice(&packet.identity);
         data.extend_from_slice(&packet.reply.data);
-        if self.family == 10 {
+        if _family == 10 {
             let mut pseudo = Vec::with_capacity(40 + data.len());
             let (IpAddr::V6(source), IpAddr::V6(destination)) =
                 (packet.reply.source, packet.reply.destination)
@@ -263,51 +263,33 @@ impl Socket {
         } else {
             let check = checksum(&data);
             data[2..4].copy_from_slice(&check.to_be_bytes());
-            if self.kind == 4 {
-                let (IpAddr::V4(source), IpAddr::V4(destination)) =
-                    (packet.reply.source, packet.reply.destination)
-                else {
-                    return Err(NetError(5));
-                };
-                let mut ip = vec![0u8; 20];
-                ip[0] = 0x45;
-                ip[8] = hop.ok_or(NetError(5))?;
-                ip[9] = 1;
-                ip[2..4].copy_from_slice(&((20 + data.len()) as u16).to_be_bytes());
-                ip[12..16].copy_from_slice(&source.octets());
-                ip[16..20].copy_from_slice(&destination.octets());
-                let check = checksum(&ip);
-                ip[10..12].copy_from_slice(&check.to_be_bytes());
-                ip.extend(data);
-                data = ip;
-            }
         }
-        let filtered = self.family == 10
-            && self.kind == 4
-            && self.echo.borrow().filter[129 / 32] & (1 << (129 % 32)) != 0;
-        if flags & MSG_PEEK == 0 || filtered {
-            queue.replies.pop_front();
-            transport.0.epochs[1].fetch_add(1, Relaxed);
-            let _ = transport.0.notify.notify();
+        let destination = match packet.reply.destination {
+            IpAddr::V4(v4) => v4,
+            IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
+        };
+        if !peek {
+            transport.consume(&mut queue);
         }
-        if filtered {
-            return Err(NetError(11));
-        }
-        self.echo.borrow_mut().hop = hop;
-        let length = data.len();
-        data.truncate(count);
-        Ok(Received {
-            stream_minimum: 0,
-            packet_address: None,
-            netlink_address: None,
-            credentials: None,
-            ip: Default::default(),
-            packet_info: None,
+        Ok(egress::EchoFrame {
             data,
-            address: Some(SocketAddr::new(source, 0)),
-            length,
-            truncated: length > count,
+            address: SocketAddr::new(source, 0),
+            hop,
+            destination,
         })
+    }
+    pub(super) fn discard_echo(&self) {
+        if let NativeSocket::Echo(transport) = &self.socket {
+            transport.consume(&mut transport.0.queue.lock().unwrap());
+        }
+    }
+}
+impl Transport {
+    fn consume(&self, queue: &mut Queue) {
+        if queue.replies.pop_front().is_some() {
+            self.0.epochs[1].fetch_add(1, Relaxed);
+            let _ = self.0.notify.notify();
+        }
     }
 }
 #[cfg(test)]

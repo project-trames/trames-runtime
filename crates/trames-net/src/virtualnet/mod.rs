@@ -57,7 +57,6 @@ pub(crate) struct ProtocolSnapshot {
     pub external: Option<LinkWait>,
     pub deadline: Option<Instant>,
     pub dns: Option<(Arc<LinkSignal>, Instant)>,
-    #[cfg(not(target_os = "none"))]
     pub native: Vec<(Arc<native::Socket>, u16)>,
 }
 struct InjectedPacket {
@@ -733,7 +732,6 @@ impl Fabric {
             deadline,
             dns: inner.gateway.dns_wait(),
             external: inner.external.as_ref().map(|e| e.waiter()),
-            #[cfg(not(target_os = "none"))]
             native: inner.gateway.waiters(),
         })
     }
@@ -799,7 +797,6 @@ impl Fabric {
         }
         next
     }
-    #[cfg(not(target_os = "none"))]
     pub(crate) fn dns_wait(&self) -> Option<(Arc<LinkSignal>, Instant)> {
         self.0.borrow().gateway.dns_wait()
     }

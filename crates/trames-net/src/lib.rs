@@ -20,12 +20,15 @@ mod ethernet;
 #[cfg(not(target_os = "none"))]
 mod host_wait;
 #[cfg(not(target_os = "none"))]
-pub use host_wait::{wait, wait_with_fds, WaitSource};
+pub use host_wait::{wait, wait_with_fds};
+mod wait;
 #[cfg(not(target_os = "none"))]
 pub use virtualnet::{WireSource, WireWait};
+pub use wait::WaitSource;
 mod hybrid;
 mod interfaces;
 mod native;
+pub use native::egress;
 mod netdev;
 mod netlink;
 mod nftables;
