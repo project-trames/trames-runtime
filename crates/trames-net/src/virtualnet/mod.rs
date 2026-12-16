@@ -194,6 +194,19 @@ struct Node {
     configuration_lo: bool,
 }
 impl Node {
+    fn fragment_deadline(&self) -> Option<Instant> {
+        [&self.port, &self.filter_rx, &self.gateway_rx]
+            .into_iter()
+            .filter_map(|p| p.fragments.deadline())
+            .min()
+    }
+    fn expire_fragments(&mut self, now: Instant) {
+        for p in [&mut self.port, &mut self.filter_rx, &mut self.gateway_rx] {
+            if p.fragments.active() {
+                p.fragments.expire(now);
+            }
+        }
+    }
     fn set_ip_settings(&mut self, settings: &Arc<crate::IpSettings>) {
         for port in [&mut self.port, &mut self.filter_rx, &mut self.gateway_rx] {
             port.ip_settings = Some(settings.clone());
@@ -756,6 +769,13 @@ impl Fabric {
             .flat_map(|n| &n.detached)
             .map(|e| e.deadline)
             .chain(inner.gateway.dns_session_deadline())
+            .chain(
+                inner
+                    .nodes
+                    .values()
+                    .chain(core::iter::once(&inner.gateway.node))
+                    .filter_map(|node| node.fragment_deadline()),
+            )
             .min()
         {
             let delay = deadline.saturating_duration_since(Instant::now());
@@ -781,7 +801,7 @@ impl Fabric {
             if let Some(delay) = graph.packet_block_delay(view.namespace) {
                 next = Some(next.map_or(delay, |d| d.min(delay)));
             }
-            if let Some(delay) = graph.neighbor_delay(view.namespace) {
+            if let Some(delay) = graph.ethernet_delay(view.namespace) {
                 next = Some(next.map_or(delay, |d| d.min(delay)));
             }
         }
@@ -1027,11 +1047,13 @@ impl Inner {
     fn tick(&mut self) {
         let dns_waiting = self.gateway.dns_active();
         self.driver_dirty = true;
-        self.ethernet_timers();
+        let time = Instant::now();
+        self.ethernet_timers(time);
         self.pump_ethernet();
         let now = self.now();
-        let time = Instant::now();
+        self.gateway.node.expire_fragments(time);
         for node in self.nodes.values_mut() {
+            node.expire_fragments(time);
             // Keep the last complete interface image on allocation failure.
             // The revision stays pending and the next fabric transaction retries.
             if node.configure_dynamic().is_err() {

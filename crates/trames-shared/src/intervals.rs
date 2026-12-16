@@ -3,7 +3,7 @@
 //! No per-page allocation, host locks or page access.
 mod index;
 use alloc::vec::Vec;
-pub use index::Index;
+pub use index::{Index, Ordered};
 #[cfg(feature = "hosted")]
 type Runs<T> = alloc::collections::BTreeMap<u64, T>;
 #[cfg(not(feature = "hosted"))]

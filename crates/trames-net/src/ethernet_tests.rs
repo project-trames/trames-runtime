@@ -885,3 +885,30 @@ fn ipv4_pmtu_policy_controls_wire_flags_fragmentation_and_size_errors() {
         assert!(saw);
     }
 }
+
+#[test]
+fn fdb_and_permanent_neighbors_avoid_private_capacity_limits() {
+    use crate::ethernet::Switch;
+    let switch = Switch::default();
+    for i in 0..9000u32 {
+        let mac = [2, 0, 0, 0, (i >> 8) as u8, i as u8];
+        switch.learn(1, mac, i % 2 + 1, 30000);
+    }
+    assert_eq!(switch.entries(30000).len(), 9000);
+    switch.forget(1);
+    assert_eq!(switch.entries(30000).len(), 4500);
+    let net = Network::new(NetworkMode::Loopback);
+    let br = bridge(&net, b"static-table");
+    let ns = net.namespace_id();
+    let mut graph = net.1.graph.write().unwrap();
+    for i in 1..=1100u32 {
+        let entry = crate::netdev::NeighborEntry {
+            address: core::net::Ipv4Addr::from(0xc0000000 + i).into(),
+            index: br,
+            mac: Some([2, 0, 0, 0, (i >> 8) as u8, i as u8]),
+            state: 128,
+        };
+        graph.neighbor(ns, entry, true, 0x400).unwrap();
+    }
+    assert_eq!(graph.neighbors(ns, br, 2).len(), 1100);
+}

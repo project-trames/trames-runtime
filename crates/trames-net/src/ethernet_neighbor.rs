@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Ethernet endpoint ARP/NDP and object-owned resolution queues.
 use super::*;
-use crate::ethernet::{Action, Frame, Mac, Neighbor};
+use crate::ethernet::{Action, Frame, Mac, NeighborEvent};
 use core::time::Duration;
 use trames_shared::time::Instant;
 impl Topology {
@@ -35,54 +35,15 @@ impl Topology {
                 return self.ethernet_datagrams(ns, index, mac, packet, mark);
             }
         }
-        let cache = &self.spaces[&ns].neighbor_cache;
-        {
-            let entries = cache.entries.read();
-            if let Some(e) = entries.get(&(index, target)) {
-                if let Some(mac) = e.mac {
-                    if e.updated.elapsed() < Duration::from_secs(30) {
-                        return self.ethernet_datagrams(ns, index, mac, packet, mark);
-                    }
-                }
-            }
-        }
-        let now = Instant::now();
-        let mut entries = cache.entries.write();
-        let total = entries
-            .values()
-            .flat_map(|e| &e.pending)
-            .map(|(p, _)| p.len())
-            .sum::<usize>();
-        if total + packet.len() > crate::MAX_BUFFER
-            || entries.values().map(|e| e.pending.len()).sum::<usize>() >= 96
-        {
-            return vec![];
-        }
-        if !entries.contains_key(&(index, target)) && entries.len() >= 1024 {
-            return vec![];
-        }
-        let e = entries.entry((index, target)).or_insert_with(|| Neighbor {
-            mac: None,
-            state: 1,
-            updated: now,
-            retry: now,
-            probes: 0,
-            pending: vec![],
+        let (ready, probe) = self.spaces[&ns].neighbor_cache.resolve(
+            (index, target),
+            (packet, mark),
+            Instant::now(),
+        );
+        let mut actions = ready.map_or_else(Vec::new, |(mac, (p, mark))| {
+            self.ethernet_datagrams(ns, index, mac, p, mark)
         });
-        if e.state == 32 && e.updated.elapsed() < Duration::from_secs(1) {
-            return vec![];
-        }
-        let mut actions = Vec::new();
-        if let Some(mac) = e.mac {
-            actions.extend(self.ethernet_datagrams(ns, index, mac, packet, mark));
-        } else {
-            e.pending.push((packet, mark));
-        }
-        cache.probing.store(true, Relaxed);
-        if e.probes == 0 {
-            e.probes = 1;
-            e.retry = now + Duration::from_secs(1);
-            e.state = if e.mac.is_some() { 16 } else { 1 };
+        if probe {
             if let Some(frame) = self.neighbor_probe(&d, target) {
                 actions.push(Action::Send(ns, index, frame));
             }
@@ -132,45 +93,23 @@ impl Topology {
             }
         }
     }
-    pub fn ethernet_timers(&self, ns: u64) -> Vec<Action> {
+    pub fn ethernet_timers(&self, ns: u64, now: Instant) -> Vec<Action> {
         let Some(space) = self.spaces.get(&ns) else {
             return vec![];
         };
-        if !space.neighbor_cache.probing.load(Relaxed) {
-            return vec![];
-        }
-        let now = Instant::now();
-        let mut entries = space.neighbor_cache.entries.write();
-        let mut actions = vec![];
-        for (&(index, target), e) in entries
-            .iter_mut()
-            .filter(|(_, e)| e.probes != 0 && e.retry <= now)
-        {
-            if e.probes >= 3 {
-                e.mac = None;
-                e.state = 32;
-                actions.extend(
-                    e.pending
-                        .drain(..)
-                        .map(|(p, _)| Action::NeighborFailed(ns, p)),
-                );
-                e.probes = 0;
-                e.updated = now;
-                continue;
-            }
-            if let Ok(d) = self.device(ns, index) {
-                if let Some(frame) = self.neighbor_probe(&d, target) {
-                    actions.push(Action::Send(ns, index, frame));
-                }
-            }
-            e.probes += 1;
-            e.retry = now + Duration::from_secs(1);
-        }
+        space.bridge_fragments.expire(now);
         space
             .neighbor_cache
-            .probing
-            .store(entries.values().any(|e| e.probes != 0), Relaxed);
-        actions
+            .due(now)
+            .filter_map(|event| match event {
+                NeighborEvent::Failed(packet) => Some(Action::NeighborFailed(ns, packet)),
+                NeighborEvent::Probe(index, target) => {
+                    let d = self.device(ns, index).ok()?;
+                    self.neighbor_probe(&d, target)
+                        .map(|frame| Action::Send(ns, index, frame))
+                }
+            })
+            .collect()
     }
     fn learn_neighbor(&self, ns: u64, index: u32, ip: IpAddr, mac: Mac) -> Vec<Action> {
         let Some(space) = self.spaces.get(&ns) else {
@@ -178,7 +117,6 @@ impl Topology {
         };
         let pending = space.neighbor_cache.learn(index, ip, mac);
         pending
-            .into_iter()
             .flat_map(|(packet, mark)| self.ethernet_datagrams(ns, index, mac, packet, mark))
             .collect()
     }
@@ -400,17 +338,16 @@ pub(crate) fn ethernet_gateway(f: &Frame, mac: Mac, v4: Ipv4Addr, v6: Ipv6Addr) 
     None
 }
 impl Topology {
-    pub fn neighbor_delay(&self, ns: u64) -> Option<Duration> {
+    pub fn ethernet_delay(&self, ns: u64) -> Option<Duration> {
         let s = self.spaces.get(&ns)?;
-        if !s.neighbor_cache.probing.load(Relaxed) {
-            return None;
-        }
         s.neighbor_cache
-            .entries
-            .read()
-            .values()
-            .filter(|e| e.probes != 0)
-            .map(|e| e.retry.saturating_duration_since(Instant::now()))
+            .delay()
+            .into_iter()
+            .chain(
+                s.bridge_fragments
+                    .deadline()
+                    .map(|at| at.saturating_duration_since(Instant::now())),
+            )
             .min()
     }
 }

@@ -30,9 +30,8 @@ pub(super) fn raw_v6_checksum(src: Ipv6Addr, dst: Ipv6Addr, protocol: u8, payloa
 }
 pub(super) const MTU: usize = 1500;
 const QUEUE: usize = 96;
-// Bound retained fragment memory, rather than letting a few lost datagrams
-// monopolize all reassembly slots until the IP timeout.
-const FRAGMENT_BYTES: usize = 512 * 1024;
+pub(crate) mod reassembly;
+use reassembly::{Fragment, Reassembly};
 #[derive(Default)]
 pub(crate) struct Port {
     pub rx: VecDeque<(Vec<u8>, u32, u32)>,
@@ -45,25 +44,8 @@ pub(crate) struct Port {
     delayed: VecDeque<(Instant, Vec<u8>, u32)>,
     next_raw_id: u16,
     serial: u32,
-    fragments: Vec<Fragments>,
+    pub(super) fragments: Reassembly,
     pub(super) ip_settings: Option<Arc<crate::IpSettings>>,
-}
-struct Fragments {
-    mark: u32,
-    key: (IpAddr, IpAddr, u32, u8, u32),
-    header: Vec<u8>,
-    data: Vec<u8>,
-    covered: Vec<bool>,
-    end: Option<usize>,
-    poisoned: bool,
-    expires: Instant,
-    updated: Instant,
-    received: usize,
-}
-impl Fragments {
-    fn bytes(&self) -> usize {
-        core::mem::size_of::<Self>() + self.header.len() + self.data.len() + self.covered.len()
-    }
 }
 impl Port {
     /// Linux fills IPv4 length and checksum, and supplies a zero source or ID.
@@ -122,170 +104,25 @@ impl Port {
         self.receive_marked(p, ingress, 0)
     }
     pub(crate) fn receive_marked(&mut self, p: Vec<u8>, ingress: u32, mark: u32) -> bool {
-        self.fragments.retain(|f| f.expires > Instant::now());
         if p.len() > 65575 || self.rx.len() == QUEUE {
             return false;
         }
-        let Some(h) = header(&p) else {
-            return false;
-        };
-        let version = p[0] >> 4;
-        let descriptor = if version == 6 && p[6] == 44 {
-            if p.len() < 48 || p[41] != 0 {
-                return false;
-            }
-            let bits = u16::from_be_bytes([p[42], p[43]]);
-            if bits & 6 != 0 {
-                return false;
-            }
-            Some((
-                u32::from_be_bytes(p[44..48].try_into().unwrap()),
-                p[40],
-                (bits & 0xfff8) as usize,
-                bits & 1 != 0,
-                40,
-                48,
-            ))
-        } else if version == 4 {
-            let bits = u16::from_be_bytes([p[6], p[7]]);
-            if bits & 0x3fff == 0 {
-                None
-            } else {
-                if bits & 0xc000 != 0 {
-                    return false;
+        let packet = match Fragment::parse(&p, ingress, mark) {
+            Err(()) => return false,
+            Ok(None) => (p, mark),
+            Ok(Some(fragment)) => {
+                let timeout = self
+                    .ip_settings
+                    .as_ref()
+                    .map_or(60, |s| s.get(crate::IpSysctl::Ipv6FragmentTime) as u64);
+                match self.fragments.push(&fragment, Instant::now(), timeout) {
+                    Err(()) => return false,
+                    Ok(None) => return true,
+                    Ok(Some(complete)) => complete.finish(),
                 }
-                Some((
-                    u16::from_be_bytes([p[4], p[5]]) as u32,
-                    p[9],
-                    ((bits & 0x1fff) as usize) * 8,
-                    bits & 0x2000 != 0,
-                    h.offset,
-                    h.offset,
-                ))
-            }
-        } else {
-            None
-        };
-        let Some((id, proto, offset, more, header_len, data_offset)) = descriptor else {
-            self.rx.push_back((p, ingress, mark));
-            return true;
-        };
-        let key = (
-            h.tuple.source.ip(),
-            h.tuple.destination.ip(),
-            id,
-            proto,
-            ingress,
-        );
-        let n = p.len() - data_offset;
-        let maximum = if version == 4 {
-            65535 - header_len
-        } else {
-            65535
-        };
-        if n == 0 || more && !n.is_multiple_of(8) || offset + n > maximum {
-            return false;
-        }
-        let now = Instant::now();
-        let extent = offset + n;
-        let extra = self.fragments.iter().find(|f| f.key == key).map_or(
-            core::mem::size_of::<Fragments>() + header_len + extent * 2,
-            |f| extent.saturating_sub(f.data.len()) * 2,
-        );
-        let mut retained: usize = self.fragments.iter().map(Fragments::bytes).sum();
-        while retained + extra > FRAGMENT_BYTES {
-            let Some(oldest) = self
-                .fragments
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| f.key != key)
-                .min_by_key(|(_, f)| f.updated)
-                .map(|(i, _)| i)
-            else {
-                return false;
-            };
-            retained -= self.fragments.remove(oldest).bytes();
-        }
-        let i = match self.fragments.iter().position(|f| f.key == key) {
-            Some(i) => i,
-            None => {
-                self.fragments.push(Fragments {
-                    mark,
-                    key,
-                    header: p[..header_len].to_vec(),
-                    data: Vec::new(),
-                    covered: Vec::new(),
-                    end: None,
-                    poisoned: false,
-                    expires: now
-                        + Duration::from_secs(
-                            self.ip_settings
-                                .as_ref()
-                                .filter(|_| version == 6)
-                                .map_or(60, |settings| {
-                                    settings.get(crate::IpSysctl::Ipv6FragmentTime) as u64
-                                }),
-                        ),
-                    updated: now,
-                    received: 0,
-                });
-                self.fragments.len() - 1
             }
         };
-        let f = &mut self.fragments[i];
-        if f.poisoned {
-            return false;
-        }
-        if f.header.len() != header_len
-            || f.covered
-                .get(offset..extent.min(f.covered.len()))
-                .is_some_and(|range| range.iter().any(|b| *b))
-            || f.end.is_some_and(|end| offset + n > end)
-            || !more && f.end.is_some_and(|end| end != offset + n)
-        {
-            f.poisoned = true;
-            return false;
-        }
-        if !more {
-            f.end = Some(offset + n);
-            if f.covered
-                .get(extent..)
-                .is_some_and(|range| range.iter().any(|b| *b))
-            {
-                f.poisoned = true;
-                return false;
-            }
-        }
-        if offset == 0 {
-            f.mark = mark;
-            f.header.copy_from_slice(&p[..header_len]);
-        }
-        if extent > f.data.len() {
-            let extra = extent - f.data.len();
-            f.data.reserve_exact(extra);
-            f.covered.reserve_exact(extra);
-            f.data.resize(extent, 0);
-            f.covered.resize(extent, false);
-        }
-        f.updated = now;
-        f.data[offset..extent].copy_from_slice(&p[data_offset..]);
-        f.covered[offset..extent].fill(true);
-        f.received += n;
-        if let Some(end) = f.end {
-            if f.received == end {
-                let mut f = self.fragments.remove(i);
-                if version == 4 {
-                    f.header[2..4].copy_from_slice(&((header_len + end) as u16).to_be_bytes());
-                    f.header[6..8].fill(0);
-                    smoltcp::wire::Ipv4Packet::new_unchecked(&mut f.header).fill_checksum();
-                } else {
-                    f.header[6] = key.3;
-                    f.header[4..6].copy_from_slice(&(end as u16).to_be_bytes());
-                }
-                f.header.extend_from_slice(&f.data[..end]);
-                self.rx.push_back((f.header, ingress, f.mark));
-            }
-        }
+        self.rx.push_back((packet.0, ingress, packet.1));
         true
     }
 }
@@ -587,6 +424,80 @@ mod tests {
         }
     }
     #[test]
+    fn fabric_tracks_idle_filter_and_gateway_reassembly() {
+        let fabric = Fabric::new().unwrap();
+        let network = fabric.environment(2, crate::NetworkMode::Full).unwrap();
+        let mut inner = fabric.0.borrow_mut();
+        let id = network.0.key;
+        let (_, frames) = fragments(false);
+        let node = inner.nodes.get_mut(&id).unwrap();
+        node.dirty = false;
+        assert!(node.filter_rx.receive_packet(frames[0].clone()));
+        let deadline = node.fragment_deadline().unwrap();
+        let (_, frames) = fragments(true);
+        assert!(node.gateway_rx.receive_packet(frames[0].clone()));
+        assert!(Fabric::protocol_delay(&mut inner).is_some_and(|d| d <= Duration::from_secs(30)));
+        let node = inner.nodes.get_mut(&id).unwrap();
+        node.expire_fragments(deadline);
+        let later = node.fragment_deadline().unwrap();
+        assert!(later > deadline);
+        node.expire_fragments(later);
+        assert!(node.fragment_deadline().is_none());
+    }
+    #[test]
+    fn bridge_deadline_uses_namespace_ipv6_timeout_and_retires_idle_fragments() {
+        let settings = Arc::new(crate::IpSettings::new());
+        let bridge = crate::ethernet::BridgeFragments::new(settings.clone());
+        settings.set(crate::IpSysctl::Ipv6FragmentTime, 3).unwrap();
+        let now = Instant::now();
+        for v6 in [true, false] {
+            let (_, frags) = fragments(v6);
+            let packet = crate::ethernet::Frame::build(
+                [2; 6],
+                [4; 6],
+                if v6 { 0x86dd } else { 0x0800 },
+                &frags[0],
+            );
+            assert!(bridge.defragment(1, packet).is_none());
+        }
+        let deadline = bridge.deadline().unwrap();
+        assert!(deadline >= now + Duration::from_secs(3));
+        assert!(deadline <= Instant::now() + Duration::from_secs(3));
+        bridge.expire(deadline);
+        let later = bridge.deadline().unwrap();
+        assert!(later >= now + Duration::from_secs(30));
+        bridge.expire(later);
+        assert!(bridge.deadline().is_none());
+    }
+    #[test]
+    fn bridge_reassembly_isolated_by_ingress_and_forgets_only_the_retired_link() {
+        use crate::ethernet::{BridgeFragments, Frame};
+        for v6 in [false, true] {
+            let (original, frames) = fragments(v6);
+            let switch = BridgeFragments::default();
+            let make = |i: usize| {
+                Frame::build([2; 6], [4; 6], if v6 { 0x86dd } else { 0x0800 }, &frames[i])
+                    .with_mark(i as u32 + 42)
+            };
+            assert!(switch.defragment(1, make(0)).is_none());
+            assert!(switch.defragment(2, make(0)).is_none());
+            switch.forget(1);
+            for i in (1..frames.len()).rev() {
+                assert!(switch.defragment(1, make(i)).is_none());
+                let result = switch.defragment(2, make(i));
+                if i == 1 {
+                    let (frame, was_fragmented) = result.unwrap();
+                    assert!(was_fragmented);
+                    assert_eq!(frame.1, 42);
+                    assert_eq!(frame.payload(), original);
+                } else {
+                    assert!(result.is_none());
+                }
+            }
+            assert_eq!(switch.defragment(1, make(0)).unwrap().0.payload(), original);
+        }
+    }
+    #[test]
     fn reordered_fragments_complete_and_overlap_poisons_datagram() {
         for v6 in [false, true] {
             let (original, frames) = fragments(v6);
@@ -595,7 +506,7 @@ mod tests {
                 assert!(port.receive_packet(f.clone()));
             }
             assert_eq!(port.rx.pop_front().unwrap().0, original);
-            assert!(port.fragments.is_empty());
+            assert_eq!(port.fragments.len(), 0);
             let mut port = Port::default();
             assert!(port.receive_packet(frames[0].clone()));
             assert!(!port.receive_packet(frames[0].clone()));
@@ -603,7 +514,7 @@ mod tests {
                 assert!(!port.receive_packet(f.clone()));
             }
             assert!(port.rx.is_empty());
-            assert!(port.fragments[0].poisoned);
+            assert!(port.fragments.poisoned());
         }
     }
     #[test]
@@ -622,20 +533,18 @@ mod tests {
             };
             // Lose the last fragment of many unrelated datagrams. Neither
             // pressure nor an overlap-poisoned entry may close admission.
-            for id in 0..512 {
+            for id in 0..4096 {
                 assert!(port.receive_packet(set_id(frames[0].clone(), id)));
                 assert!(!port.receive_packet(set_id(frames[0].clone(), id)));
-                assert!(
-                    port.fragments.iter().map(Fragments::bytes).sum::<usize>() <= FRAGMENT_BYTES
-                );
+                assert!(port.fragments.within_budget());
             }
-            assert!(port.fragments.len() < 512);
+            assert!(port.fragments.len() < 4096);
             for frame in &frames {
-                assert!(port.receive_packet(set_id(frame.clone(), 600)));
+                assert!(port.receive_packet(set_id(frame.clone(), 5000)));
             }
             let mut expected = original;
             if !v6 {
-                expected[4..6].copy_from_slice(&600u16.to_be_bytes());
+                expected[4..6].copy_from_slice(&5000u16.to_be_bytes());
                 smoltcp::wire::Ipv4Packet::new_unchecked(&mut expected).fill_checksum();
             }
             assert_eq!(port.rx.pop_front().unwrap().0, expected);
@@ -647,7 +556,11 @@ mod tests {
             let (_, frames) = fragments(v6);
             let mut port = Port::default();
             assert!(port.receive_packet(frames[0].clone()));
-            port.fragments[0].expires = Instant::now();
+            let now = Instant::now();
+            port.fragments.expire(now + Duration::from_secs(31));
+            assert_eq!(port.fragments.len(), usize::from(v6));
+            port.fragments.expire(now + Duration::from_secs(61));
+            assert_eq!(port.fragments.len(), 0);
             assert!(port.receive_packet(frames[1].clone()));
             assert!(port.rx.is_empty());
             assert_eq!(port.fragments.len(), 1);

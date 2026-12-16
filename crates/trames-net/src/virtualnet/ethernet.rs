@@ -24,7 +24,7 @@ impl Inner {
             })
         })
     }
-    pub(super) fn ethernet_timers(&mut self) {
+    pub(super) fn ethernet_timers(&mut self, now: Instant) {
         let views: Vec<_> = self
             .nodes
             .values()
@@ -34,7 +34,7 @@ impl Inner {
         for view in views {
             let graph = view.graph.read().unwrap();
             graph.retire_packet_blocks(view.namespace, &mut self.notifications);
-            let actions = graph.ethernet_timers(view.namespace);
+            let actions = graph.ethernet_timers(view.namespace, now);
             drop(graph);
             self.queue_frames(&view, actions);
         }

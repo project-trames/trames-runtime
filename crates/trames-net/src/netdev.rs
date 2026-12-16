@@ -199,6 +199,7 @@ struct Space {
     tunnels: BTreeMap<u32, crate::tun::Binding>,
     neighbors: BTreeMap<(u32, IpAddr), NeighborEntry>,
     neighbor_cache: Arc<crate::ethernet::NeighborCache>,
+    bridge_fragments: Arc<crate::ethernet::BridgeFragments>,
     ip_serial: Arc<AtomicU64>,
     routes: Vec<Route>,
     direct: bool,
@@ -435,7 +436,13 @@ impl Topology {
         }
         out
     }
-    pub fn add_space(&mut self, id: u64, lo: Option<Arc<Loopback>>, info: Option<NetworkInfo>) {
+    pub fn add_space(
+        &mut self,
+        id: u64,
+        lo: Option<Arc<Loopback>>,
+        info: Option<NetworkInfo>,
+        settings: Arc<crate::IpSettings>,
+    ) {
         self.changed();
         self.next = self.next.max(3);
         let loopback_up = lo.as_ref().is_none_or(|flag| flag.get());
@@ -447,6 +454,7 @@ impl Topology {
                 tunnels: BTreeMap::new(),
                 neighbors: BTreeMap::new(),
                 neighbor_cache: Arc::default(),
+                bridge_fragments: Arc::new(crate::ethernet::BridgeFragments::new(settings)),
                 ip_serial: Arc::default(),
                 routes: vec![],
                 direct: false,

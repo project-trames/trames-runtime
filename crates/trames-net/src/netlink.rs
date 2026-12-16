@@ -7,10 +7,10 @@ use alloc::sync::Weak;
 use alloc::{collections::BTreeSet, collections::VecDeque};
 use core::{sync::atomic::AtomicU64, sync::atomic::Ordering};
 static NEXT_NAMESPACE: AtomicU64 = AtomicU64::new(1);
-type InetInodes = alloc::collections::BTreeMap<(u64, usize), Weak<super::Socket>>;
+type InetInodes = trames_shared::collections::CatalogMap<(u64, usize), Weak<super::Socket>>;
 pub(super) struct Namespace {
     id: u64,
-    pub(super) inet_inodes: parking_lot::Mutex<InetInodes>,
+    pub(super) inet_inodes: trames_shared::state::Catalog<InetInodes>,
     pub(crate) native: trames_shared::Published<native::Network>,
     pub(crate) socket_count: alloc::sync::Arc<crate::socket_quota::Quota>,
     pub(crate) nft_packet_hooks: Cell<bool>,
@@ -36,7 +36,11 @@ impl Default for Namespace {
         let id = NEXT_NAMESPACE.fetch_add(1, Ordering::Relaxed);
         let graph =
             alloc::sync::Arc::new(std::sync::RwLock::new(crate::netdev::Topology::default()));
-        graph.write().unwrap().add_space(id, None, None);
+        let ip_settings = Arc::default();
+        graph
+            .write()
+            .unwrap()
+            .add_space(id, None, None, Arc::clone(&ip_settings));
         let fabric = Arc::new(crate::protocol::Group::default());
         let driver = Arc::new(crate::protocol::Driver::new(&fabric));
         Self {
@@ -52,7 +56,7 @@ impl Default for Namespace {
             listeners: Arc::default(),
             loopback: None,
             ping_range: Cell::new([0, i32::MAX as u32]),
-            ip_settings: Arc::default(),
+            ip_settings,
             _owner: None,
             stack_init: parking_lot::Mutex::new(()),
             live: Cell::new(0),
@@ -92,7 +96,12 @@ impl Namespace {
         namespace.listeners = self.listeners.clone();
         {
             let mut graph = self.graph.write().unwrap();
-            graph.add_space(namespace.id(), Some(loopback.clone()), None);
+            graph.add_space(
+                namespace.id(),
+                Some(loopback.clone()),
+                None,
+                namespace.ip_settings.clone(),
+            );
         }
         namespace.graph = self.graph.clone();
         namespace.loopback = Some(loopback);

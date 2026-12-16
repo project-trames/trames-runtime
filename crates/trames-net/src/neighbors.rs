@@ -12,18 +12,8 @@ pub(crate) struct Entry {
 impl Topology {
     pub fn neighbors(&self, ns: u64, index: u32, family: u8) -> Vec<Entry> {
         let mut entries = self.spaces[&ns].neighbors.clone();
-        for (&(index, address), e) in self.spaces[&ns].neighbor_cache.entries.read().iter() {
-            entries.entry((index, address)).or_insert(Entry {
-                index,
-                address,
-                mac: e.mac,
-                state: if e.state == 2 && e.updated.elapsed() > core::time::Duration::from_secs(30)
-                {
-                    4
-                } else {
-                    e.state
-                },
-            });
+        for e in self.spaces[&ns].neighbor_cache.entries() {
+            entries.entry((e.index, e.address)).or_insert(e);
         }
         entries
             .into_values()
@@ -52,15 +42,7 @@ impl Topology {
             }
             return self.spaces[&ns]
                 .neighbor_cache
-                .entries
-                .write()
-                .remove(&key)
-                .map(|e| Entry {
-                    index: entry.index,
-                    address: entry.address,
-                    mac: e.mac,
-                    state: e.state,
-                })
+                .remove(key)
                 .ok_or(NetError(2));
         }
         if !matches!(entry.state, 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128) {
@@ -79,9 +61,6 @@ impl Topology {
         } else {
             if flags & 0x400 == 0 {
                 return Err(NetError(2));
-            }
-            if table.len() >= 1024 {
-                return Err(NetError(105));
             }
         }
         table.insert(key, entry);

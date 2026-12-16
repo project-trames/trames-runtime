@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Ordered address index with retained roots. Keys and values live together
+//! Ordered index with retained roots. Keys and values live together
 //! in leaves. A branch stores the first key of each child. An edit copies
 //! only shared nodes along its search path and, on underflow, one sibling.
 //! All leaves have equal depth. Every non-root node holds 8..=16 entries,
-//! so even the entire u64 key space needs at most 22 levels.
+//! so a map of up to 2^64 entries needs at most 22 levels.
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::{
     fmt,
@@ -14,22 +14,24 @@ const MIN: usize = 8;
 const MAX: usize = 2 * MIN;
 
 #[derive(Clone)]
-enum Node<V> {
-    Leaf(Vec<(u64, V)>),
-    Branch(Vec<(u64, Arc<Node<V>>)>),
+enum Node<K, V> {
+    Leaf(Vec<(K, V)>),
+    Branch(Vec<(K, Arc<Node<K, V>>)>),
 }
+pub type Index<V> = Ordered<u64, V>;
+
 #[derive(Clone)]
-pub struct Index<V> {
-    root: Option<Arc<Node<V>>>,
+pub struct Ordered<K, V> {
+    root: Option<Arc<Node<K, V>>>,
     len: usize,
 }
-impl<V> Default for Index<V> {
+impl<K: Copy + Ord, V> Default for Ordered<K, V> {
     fn default() -> Self {
         Self { root: None, len: 0 }
     }
 }
-impl<V> Node<V> {
-    fn first(&self) -> u64 {
+impl<K: Copy + Ord, V> Node<K, V> {
+    fn first(&self) -> K {
         match self {
             Self::Leaf(v) => v[0].0,
             Self::Branch(v) => v[0].0,
@@ -41,7 +43,7 @@ impl<V> Node<V> {
             Self::Branch(v) => v.len(),
         }
     }
-    fn child(branch: &[(u64, Arc<Self>)], key: u64) -> usize {
+    fn child(branch: &[(K, Arc<Self>)], key: K) -> usize {
         if branch.last().unwrap().0 <= key {
             branch.len() - 1
         } else {
@@ -60,8 +62,8 @@ fn redistribute<T>(left: &mut Vec<T>, right: &mut Vec<T>) {
         right.extend(left.drain(left.len() / 2..));
     }
 }
-impl<V: Clone> Node<V> {
-    fn insert(&mut self, key: u64, value: V) -> (Option<V>, Option<Self>) {
+impl<K: Copy + Ord, V: Clone> Node<K, V> {
+    fn insert(&mut self, key: K, value: V) -> (Option<V>, Option<Self>) {
         let sibling = match self {
             Self::Leaf(items) => {
                 if key > items.last().unwrap().0 {
@@ -90,7 +92,7 @@ impl<V: Clone> Node<V> {
         };
         (None, sibling)
     }
-    fn remove(&mut self, key: u64) -> Option<V> {
+    fn remove(&mut self, key: K) -> Option<V> {
         match self {
             Self::Leaf(items) => {
                 let i = items.binary_search_by_key(&key, |p| p.0).ok()?;
@@ -123,8 +125,8 @@ impl<V: Clone> Node<V> {
         }
     }
 }
-impl<V: Clone> Index<V> {
-    pub fn insert(&mut self, key: u64, value: V) -> Option<V> {
+impl<K: Copy + Ord, V: Clone> Ordered<K, V> {
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         let Some(root) = &mut self.root else {
             self.root = Some(Arc::new(Node::Leaf(vec![(key, value)])));
             self.len = 1;
@@ -143,7 +145,22 @@ impl<V: Clone> Index<V> {
         }
         old
     }
-    pub fn remove(&mut self, key: &u64) -> Option<V> {
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let mut node = Arc::make_mut(self.root.as_mut()?);
+        loop {
+            match node {
+                Node::Leaf(items) => {
+                    let i = items.binary_search_by_key(key, |p| p.0).ok()?;
+                    return Some(&mut items[i].1);
+                }
+                Node::Branch(children) => {
+                    let i = Node::child(children, *key);
+                    node = Arc::make_mut(&mut children[i].1);
+                }
+            }
+        }
+    }
+    pub fn remove(&mut self, key: &K) -> Option<V> {
         let root = Arc::make_mut(self.root.as_mut()?);
         let old = root.remove(*key)?;
         self.len -= 1;
@@ -157,141 +174,161 @@ impl<V: Clone> Index<V> {
         Some(old)
     }
 }
-impl<V> Index<V> {
+impl<K: Copy + Ord, V> Ordered<K, V> {
     pub fn len(&self) -> usize {
         self.len
     }
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
-    // A gap can lie beyond the last item of the selected leaf. In that
-    // case the nearest right subtree contains the first possible successor.
-    fn leaf(&self, key: u64, forward: bool) -> &[(u64, V)] {
+
+    pub fn get(&self, key: &K) -> Option<&V> {
+        let mut node = self.root.as_deref()?;
+        loop {
+            match node {
+                Node::Leaf(items) => {
+                    let i = items.binary_search_by_key(key, |p| p.0).ok()?;
+                    return Some(&items[i].1);
+                }
+                Node::Branch(children) => node = &children[Node::child(children, *key)].1,
+            }
+        }
+    }
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.get(key).is_some()
+    }
+    pub fn first_key_value(&self) -> Option<(&K, &V)> {
+        self.iter().next()
+    }
+    pub fn last_key_value(&self) -> Option<(&K, &V)> {
+        self.iter().next_back()
+    }
+    pub fn iter(&self) -> Entries<'_, K, V> {
+        self.range(..)
+    }
+    pub fn range(&self, bounds: impl RangeBounds<K>) -> Entries<'_, K, V> {
+        Entries {
+            index: self,
+            lo: bounds.start_bound().cloned(),
+            hi: bounds.end_bound().cloned(),
+            front: &[],
+            back: &[],
+            done: false,
+        }
+    }
+    // Descend to the first (last) eligible child. A lower bound in a gap
+    // can exhaust a leaf, in which case descend the next subtree once.
+    fn seek(&self, bound: Bound<K>, forward: bool) -> &[(K, V)] {
         let Some(mut node) = self.root.as_deref() else {
             return &[];
         };
         let mut successor = None;
         loop {
             match node {
-                Node::Leaf(items) => {
-                    if forward && items.last().unwrap().0 < key {
-                        let Some(next) = successor.take() else {
-                            return &[];
-                        };
-                        node = next;
-                    } else {
-                        return items;
-                    }
-                }
                 Node::Branch(children) => {
-                    let i = Node::child(children, key);
+                    let i = match bound {
+                        Bound::Unbounded => {
+                            if forward {
+                                0
+                            } else {
+                                children.len() - 1
+                            }
+                        }
+                        Bound::Excluded(k) if !forward => {
+                            children.partition_point(|p| p.0 < k).saturating_sub(1)
+                        }
+                        Bound::Included(k) | Bound::Excluded(k) => Node::child(children, k),
+                    };
                     if forward && i + 1 < children.len() {
                         successor = Some(&*children[i + 1].1);
                     }
                     node = &children[i].1;
                 }
+                Node::Leaf(items) => {
+                    let cut = match bound {
+                        Bound::Unbounded => return items,
+                        Bound::Included(k) if forward => items.partition_point(|p| p.0 < k),
+                        Bound::Excluded(k) if !forward => items.partition_point(|p| p.0 < k),
+                        Bound::Included(k) | Bound::Excluded(k) => {
+                            items.partition_point(|p| p.0 <= k)
+                        }
+                    };
+                    if !forward {
+                        return &items[..cut];
+                    }
+                    if cut < items.len() {
+                        return &items[cut..];
+                    }
+                    let Some(next) = successor.take() else {
+                        return &[];
+                    };
+                    node = next;
+                }
             }
         }
     }
-    pub fn get(&self, key: &u64) -> Option<&V> {
-        let items = self.leaf(*key, false);
-        let i = items.binary_search_by_key(key, |p| p.0).ok()?;
-        Some(&items[i].1)
-    }
-    pub fn contains_key(&self, key: &u64) -> bool {
-        self.get(key).is_some()
-    }
-    pub fn first_key_value(&self) -> Option<(&u64, &V)> {
-        self.iter().next()
-    }
-    pub fn last_key_value(&self) -> Option<(&u64, &V)> {
-        let mut node = self.root.as_deref()?;
-        loop {
-            match node {
-                Node::Leaf(items) => return items.last().map(|(k, v)| (k, v)),
-                Node::Branch(children) => node = &children.last().unwrap().1,
-            }
-        }
-    }
-    pub fn iter(&self) -> Entries<'_, V> {
-        self.range(..)
-    }
-    pub fn range(&self, bounds: impl RangeBounds<u64>) -> Entries<'_, V> {
-        let lo = match bounds.start_bound() {
-            Bound::Unbounded => Some(0),
-            Bound::Included(k) => Some(*k),
-            Bound::Excluded(k) => k.checked_add(1),
-        };
-        let hi = match bounds.end_bound() {
-            Bound::Unbounded => Some(u64::MAX),
-            Bound::Included(k) => Some(*k),
-            Bound::Excluded(k) => k.checked_sub(1),
-        };
-        Entries {
-            index: self,
-            bounds: lo.zip(hi).filter(|(a, b)| a <= b),
-            front: &[],
-            back: &[],
-        }
-    }
 }
-pub struct Entries<'a, V> {
-    index: &'a Index<V>,
-    bounds: Option<(u64, u64)>,
-    front: &'a [(u64, V)],
-    back: &'a [(u64, V)],
+pub struct Entries<'a, K, V> {
+    index: &'a Ordered<K, V>,
+    lo: Bound<K>,
+    hi: Bound<K>,
+    front: &'a [(K, V)],
+    back: &'a [(K, V)],
+    done: bool,
 }
-impl<'a, V> Iterator for Entries<'a, V> {
-    type Item = (&'a u64, &'a V);
+impl<'a, K: Copy + Ord, V> Iterator for Entries<'a, K, V> {
+    type Item = (&'a K, &'a V);
     fn next(&mut self) -> Option<Self::Item> {
-        let (lo, hi) = self.bounds.take()?;
+        if self.done {
+            return None;
+        }
+        self.done = true;
         if self.front.is_empty() {
-            let items = self.index.leaf(lo, true);
-            self.front = &items[items.partition_point(|p| p.0 < lo)..];
+            self.front = self.index.seek(self.lo, true);
         }
         let ((key, value), rest) = self.front.split_first()?;
-        if *key > hi {
+        if !(Bound::Unbounded, self.hi).contains(key) {
             return None;
         }
         self.front = rest;
-        if *key < hi {
-            self.bounds = Some((key + 1, hi));
-        }
+        self.lo = Bound::Excluded(*key);
+        self.done = false;
         Some((key, value))
     }
 }
-impl<V> DoubleEndedIterator for Entries<'_, V> {
+impl<K: Copy + Ord, V> DoubleEndedIterator for Entries<'_, K, V> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        let (lo, hi) = self.bounds.take()?;
+        if self.done {
+            return None;
+        }
+        self.done = true;
         if self.back.is_empty() {
-            let items = self.index.leaf(hi, false);
-            self.back = &items[..items.partition_point(|p| p.0 <= hi)];
+            self.back = self.index.seek(self.hi, false);
         }
         let ((key, value), rest) = self.back.split_last()?;
-        if *key < lo {
+        if !(self.lo, Bound::Unbounded).contains(key) {
             return None;
         }
         self.back = rest;
-        if *key > lo {
-            self.bounds = Some((lo, key - 1));
-        }
+        self.hi = Bound::Excluded(*key);
+        self.done = false;
         Some((key, value))
     }
 }
-impl<'a, V> IntoIterator for &'a Index<V> {
-    type Item = (&'a u64, &'a V);
-    type IntoIter = Entries<'a, V>;
+impl<'a, K: Copy + Ord, V> IntoIterator for &'a Ordered<K, V> {
+    type Item = (&'a K, &'a V);
+    type IntoIter = Entries<'a, K, V>;
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
 }
-impl<V: PartialEq> PartialEq for Index<V> {
+impl<K: Copy + Ord, V: PartialEq> PartialEq for Ordered<K, V> {
     fn eq(&self, other: &Self) -> bool {
         self.len == other.len && self.iter().eq(other)
     }
 }
-impl<V: Eq> Eq for Index<V> {}
-impl<V: fmt::Debug> fmt::Debug for Index<V> {
+impl<K: Copy + Ord, V: Eq> Eq for Ordered<K, V> {}
+impl<K: Copy + Ord + fmt::Debug, V: fmt::Debug> fmt::Debug for Ordered<K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_map().entries(self).finish()
     }
@@ -302,7 +339,7 @@ mod tests {
     use super::*;
     use alloc::collections::BTreeMap;
     use core::ops::Bound::*;
-    fn validate(node: &Node<u64>, root: bool) -> usize {
+    fn validate(node: &Node<u64, u64>, root: bool) -> usize {
         assert!(node.len() <= MAX);
         assert!(
             node.len()
@@ -388,6 +425,30 @@ mod tests {
         }
         assert!(tree.root.is_none());
         assert!(snapshot.iter().eq(&oracle));
+    }
+    #[test]
+    fn composite_keys_cross_leaf_boundaries_without_arithmetic_successors() {
+        let mut tree = Ordered::default();
+        let mut oracle = BTreeMap::new();
+        for i in 0..4096u32 {
+            let key = (i / 64, (i % 64) * 2);
+            tree.insert(key, i);
+            oracle.insert(key, i);
+        }
+        let retained = tree.clone();
+        *tree.get_mut(&(3, 10)).unwrap() = 1;
+        assert_eq!(retained.get(&(3, 10)), oracle.get(&(3, 10)));
+        assert_eq!(tree.get(&(3, 10)), Some(&1));
+        for i in 0..4096u32 {
+            let key = (i / 64, (i % 64) * 2);
+            let mut range = retained.range((Excluded(key), Unbounded));
+            let mut other = oracle.range((Excluded(key), Unbounded));
+            assert_eq!(range.next(), other.next());
+            let mut range = retained.range((Unbounded, Excluded(key)));
+            let mut other = oracle.range((Unbounded, Excluded(key)));
+            assert_eq!(range.next_back(), other.next_back());
+        }
+        assert!(retained.iter().rev().eq(oracle.iter().rev()));
     }
     #[test]
     fn one_edit_keeps_unrelated_leaf_values_in_place() {

@@ -194,12 +194,12 @@ impl Network {
     /// Snapshot the live sockfs inodes in this network namespace. Endpoint
     /// locks are acquired by readers after releasing the membership lock.
     pub fn inet_inodes(&self) -> Vec<(u64, Arc<Socket>)> {
-        self.1
-            .inet_inodes
-            .lock()
-            .iter()
-            .filter_map(|(&(id, _), weak)| weak.upgrade().map(|socket| (id, socket)))
-            .collect()
+        self.1.inet_inodes.inspect(|table| {
+            table
+                .iter()
+                .filter_map(|(&(id, _), weak)| weak.upgrade().map(|socket| (id, socket)))
+                .collect()
+        })
     }
     pub fn namespace_id(&self) -> u64 {
         self.1.id()
@@ -356,6 +356,7 @@ impl Network {
             namespace.id(),
             namespace.loopback.clone(),
             native.info(),
+            namespace.ip_settings.clone(),
         );
         namespace
             .native
@@ -408,6 +409,7 @@ impl Network {
             namespace.id(),
             namespace.loopback.clone(),
             Some(stack.info()),
+            namespace.ip_settings.clone(),
         );
         namespace
             .stack
@@ -616,7 +618,7 @@ macro_rules! delegate {
 impl Drop for Socket {
     fn drop(&mut self) {
         if let Some(inode) = self.proc_inode.get() {
-            self.namespace.inet_inodes.lock().remove(inode);
+            self.namespace.inet_inodes.edit(|t| t.remove(inode));
         }
     }
 }
@@ -720,10 +722,10 @@ impl Socket {
         // Embedders may attach separate file-ID allocators to the same stack.
         let key = (id, Arc::as_ptr(self) as usize);
         self.proc_inode.set(key).expect("new socket inode");
+        let weak = Arc::downgrade(self);
         self.namespace
             .inet_inodes
-            .lock()
-            .insert(key, Arc::downgrade(self));
+            .edit(|t| t.insert(key, weak.clone()));
     }
     pub fn inode_owner(&self) -> [u32; 2] {
         let v = self.inode_owner.get();

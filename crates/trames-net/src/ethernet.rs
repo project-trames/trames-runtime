@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Internal Ethernet frames and object-owned switching state; never a host NIC.
+use crate::virtualnet::packet::reassembly::{Fragment, Reassembly};
 use crate::{NetError, Result};
 use alloc::{collections::BTreeMap, sync::Arc};
-use core::{sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed, time::Duration};
-use parking_lot::RwLock;
+use core::{sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed};
 use trames_shared::prelude::*;
 use trames_shared::time::Instant;
+use trames_shared::{collections::CatalogMap, state::Catalog};
 /// Linux ingress packet classes used by both AF_PACKET and Netfilter.
 #[derive(Clone, Copy, Default)]
 #[repr(u8)]
@@ -196,23 +197,78 @@ struct Learned {
     entry: FdbEntry,
     seen: AtomicU64,
 }
+#[derive(Default, Clone)]
+struct Forwarding {
+    entries: CatalogMap<(u16, Mac), Arc<Learned>>,
+    swept: u64,
+}
+impl Forwarding {
+    fn retain(&mut self, keep: impl Fn(&Learned) -> bool) {
+        let remove: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|(&key, e)| (!keep(e)).then_some(key))
+            .collect();
+        for key in remove {
+            self.entries.remove(&key);
+        }
+    }
+}
+impl Learned {
+    fn live(&self, now: u64, ageing: u32) -> bool {
+        self.entry.permanent
+            || ageing == 0
+            || now.saturating_sub(self.seen.load(Relaxed)) < u64::from(ageing)
+    }
+}
 pub(crate) struct Switch {
     started: Instant,
-    fragments: parking_lot::Mutex<BTreeMap<u32, crate::virtualnet::packet::Port>>,
-    entries: RwLock<BTreeMap<(u16, Mac), Learned>>,
+    table: Catalog<Forwarding>,
 }
 impl Default for Switch {
     fn default() -> Self {
         Self {
             started: Instant::now(),
-            fragments: Default::default(),
-            entries: RwLock::default(),
+            table: Default::default(),
         }
     }
 }
-impl Switch {
+#[derive(Default)]
+pub(crate) struct BridgeFragments {
+    settings: Arc<crate::IpSettings>,
+    active: core::sync::atomic::AtomicBool,
+    fragments: Catalog<Reassembly>,
+}
+impl BridgeFragments {
+    pub fn new(settings: Arc<crate::IpSettings>) -> Self {
+        Self {
+            settings,
+            active: Default::default(),
+            fragments: Default::default(),
+        }
+    }
+    fn edit<R>(&self, run: impl Fn(&mut Reassembly) -> R) -> R {
+        self.fragments
+            .edit_and_publish(run, |r| self.active.store(r.active(), Relaxed))
+    }
+    pub fn deadline(&self) -> Option<Instant> {
+        if !self.active.load(Relaxed) {
+            return None;
+        }
+        self.fragments.inspect(Reassembly::deadline)
+    }
+    pub fn expire(&self, now: Instant) {
+        if self.deadline().is_some_and(|at| at <= now) {
+            self.edit(|r| r.expire(now));
+        }
+    }
+    pub fn forget(&self, port: u32) {
+        if self.active.load(Relaxed) {
+            self.edit(|r| r.forget(port));
+        }
+    }
     // br_netfilter alone needs IP defragmentation. Ordinary L2 traffic never
-    // takes this lock. Caches are bounded by actual bridge input ports.
+    // enters this table. Flow keys include the original ingress port.
     pub fn defragment(&self, input: u32, frame: Frame) -> Option<(Frame, bool)> {
         let p = frame.payload();
         let fragmented = match p.first().map(|v| v >> 4) {
@@ -223,102 +279,112 @@ impl Switch {
         if !fragmented {
             return Some((frame, false));
         }
-        let mut fragments = self.fragments.lock();
-        let rx = fragments.entry(input).or_default();
-        if !rx.receive_marked(p.to_vec(), input, frame.1) {
-            return None;
-        }
-        rx.rx
-            .pop_front()
-            .map(|(p, _, mark)| (frame.with_payload(&p).with_mark(mark), true))
+        let fragment = Fragment::parse(p, input, frame.1).ok()??;
+        let now = Instant::now();
+        let timeout = self.settings.get(crate::IpSysctl::Ipv6FragmentTime) as u64;
+        let (p, mark) = self
+            .edit(|r| r.push(&fragment, now, timeout))
+            .ok()??
+            .finish();
+        Some((frame.with_payload(&p).with_mark(mark), true))
     }
+}
+impl Switch {
     fn ticks(&self) -> u64 {
         self.started.elapsed().as_millis().min(u64::MAX as u128) as u64 / 10
-    }
-    fn live(&self, e: &Learned, ageing: u32) -> bool {
-        e.entry.permanent
-            || ageing == 0
-            || self.ticks().saturating_sub(e.seen.load(Relaxed)) < u64::from(ageing)
     }
     pub fn lookup(&self, vlan: u16, mac: Mac, ageing: u32) -> Option<u32> {
         self.lookup_entry(vlan, mac, ageing).map(|e| e.port)
     }
     pub fn lookup_entry(&self, vlan: u16, mac: Mac, ageing: u32) -> Option<FdbEntry> {
-        self.entries
-            .read()
-            .get(&(vlan, mac))
-            .filter(|e| self.live(e, ageing))
-            .map(|e| e.entry)
+        let now = self.ticks();
+        self.table.inspect(|t| {
+            t.entries
+                .get(&(vlan, mac))
+                .filter(|e| e.live(now, ageing))
+                .map(|e| e.entry)
+        })
     }
     pub fn learn(&self, vlan: u16, mac: Mac, port: u32, ageing: u32) {
         if mac[0] & 1 != 0 || mac == [0; 6] {
             return;
         }
-        {
-            let entries = self.entries.read();
-            if let Some(e) = entries.get(&(vlan, mac)) {
-                if e.entry.permanent {
-                    return;
-                }
-                if e.entry.port == port {
-                    e.seen.store(self.ticks(), Relaxed);
-                    return;
-                }
+        let key = (vlan, mac);
+        let now = self.ticks();
+        if let Some(e) = self.table.inspect(|t| t.entries.get(&key).cloned()) {
+            if e.entry.permanent {
+                return;
+            }
+            if e.entry.port == port && e.live(now, ageing) {
+                e.seen.fetch_max(now, Relaxed);
+                return;
             }
         }
-        let mut entries = self.entries.write();
-        entries.retain(|_, e| self.live(e, ageing));
-        if entries.len() < 8192 || entries.contains_key(&(vlan, mac)) {
-            entries.insert(
-                (vlan, mac),
-                Learned {
-                    entry: FdbEntry {
-                        mac,
-                        vlan,
-                        port,
-                        permanent: false,
-                        local: false,
-                    },
-                    seen: AtomicU64::new(self.ticks()),
-                },
-            );
-        }
+        let entry = FdbEntry {
+            mac,
+            vlan,
+            port,
+            permanent: false,
+            local: false,
+        };
+        let learned = Arc::new(Learned {
+            entry,
+            seen: AtomicU64::new(now),
+        });
+        self.table.edit(|t| {
+            // An administrator can install a static entry between the
+            // optimistic observation and publication of this address move.
+            if t.entries.get(&key).is_some_and(|e| e.entry.permanent) {
+                return;
+            }
+            // Lookups enforce the exact age. Amortize storage reclamation
+            // across a burst of newly learned addresses.
+            if ageing != 0 && now.saturating_sub(t.swept) >= u64::from(ageing.min(100)) {
+                t.retain(|e| e.live(now, ageing));
+                t.swept = now;
+            }
+            t.entries.insert(key, learned.clone());
+        });
     }
     pub fn entries(&self, ageing: u32) -> Vec<FdbEntry> {
-        self.entries
-            .read()
-            .values()
-            .filter(|e| self.live(e, ageing))
-            .map(|e| e.entry)
-            .collect()
+        let now = self.ticks();
+        self.table.inspect(|t| {
+            t.entries
+                .iter()
+                .filter(|(_, e)| e.live(now, ageing))
+                .map(|(_, e)| e.entry)
+                .collect()
+        })
     }
     pub fn modify(&self, e: FdbEntry, add: bool, flags: u16) -> Result<FdbEntry> {
         if e.mac[0] & 1 != 0 || e.mac == [0; 6] || e.vlan >= 4095 {
             return Err(NetError(22));
         }
-        let mut entries = self.entries.write();
         let key = (e.vlan, e.mac);
-        if !add {
-            return entries.remove(&key).map(|e| e.entry).ok_or(NetError(2));
-        }
-        if entries.contains_key(&key) && flags & 0x200 != 0 {
-            return Err(NetError(17));
-        }
-        if !entries.contains_key(&key) && flags & 0x400 == 0 {
-            return Err(NetError(2));
-        }
-        entries.insert(
-            key,
-            Learned {
-                entry: e,
-                seen: AtomicU64::new(self.ticks()),
-            },
-        );
-        Ok(e)
+        let now = self.ticks();
+        self.table.edit(|t| {
+            if !add {
+                return t.entries.remove(&key).map(|v| v.entry).ok_or(NetError(2));
+            }
+            let exists = t.entries.contains_key(&key);
+            if exists && flags & 0x200 != 0 {
+                return Err(NetError(17));
+            }
+            if !exists && flags & 0x400 == 0 {
+                return Err(NetError(2));
+            }
+            t.entries.insert(
+                key,
+                Arc::new(Learned {
+                    entry: e,
+                    seen: AtomicU64::new(now),
+                }),
+            );
+            Ok(e)
+        })
     }
     pub fn forget(&self, port: u32) {
-        self.entries.write().retain(|_, e| e.entry.port != port);
-        self.fragments.lock().remove(&port);
+        self.table.edit(|t| t.retain(|e| e.entry.port != port));
     }
 }
 #[derive(Clone)]
@@ -329,55 +395,5 @@ pub(crate) enum Action {
     NeighborFailed(u64, Vec<u8>),
     External(u64, u32, Frame),
 }
-#[derive(Default)]
-pub(crate) struct NeighborCache {
-    pub probing: core::sync::atomic::AtomicBool,
-    pub entries: RwLock<BTreeMap<(u32, core::net::IpAddr), Neighbor>>,
-}
-pub(crate) struct Neighbor {
-    pub mac: Option<Mac>,
-    pub state: u16,
-    pub updated: Instant,
-    pub retry: Instant,
-    pub probes: u8,
-    pub pending: Vec<(Vec<u8>, u32)>,
-}
-impl NeighborCache {
-    pub fn forget(&self, index: u32) {
-        self.entries.write().retain(|(i, _), _| *i != index);
-    }
-    pub fn learn(&self, index: u32, ip: core::net::IpAddr, mac: Mac) -> Vec<(Vec<u8>, u32)> {
-        if ip.is_unspecified() || ip.is_multicast() || mac == [0; 6] {
-            return vec![];
-        }
-        let now = Instant::now();
-        let mut entries = self.entries.write();
-        // An IPv4 ARP reply can resolve an outstanding probe to a group MAC.
-        // Keep unsolicited group addresses and invalid IPv6 neighbors out.
-        if mac[0] & 1 != 0
-            && !(ip.is_ipv4()
-                && entries
-                    .get(&(index, ip))
-                    .is_some_and(|e| e.probes != 0 || e.mac == Some(mac)))
-        {
-            return vec![];
-        }
-        let pending = entries
-            .remove(&(index, ip))
-            .map_or_else(Vec::new, |e| e.pending);
-        if entries.len() < 1024 {
-            entries.insert(
-                (index, ip),
-                Neighbor {
-                    mac: Some(mac),
-                    state: 2,
-                    updated: now,
-                    retry: now + Duration::from_secs(30),
-                    probes: 0,
-                    pending: vec![],
-                },
-            );
-        }
-        pending
-    }
-}
+mod neighbor;
+pub(crate) use neighbor::{Event as NeighborEvent, NeighborCache};

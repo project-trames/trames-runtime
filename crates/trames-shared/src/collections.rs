@@ -14,3 +14,10 @@ pub type HashSet<K> = hashbrown::HashSet<K, crate::hash::RandomState>;
 pub mod hash_map {
     pub use crate::hash::DefaultHasher;
 }
+
+/// Ordered values inside a state::Catalog. Hosted edits in place, Guest
+/// retains the tree root and copies only the modified path on publication.
+#[cfg(feature = "hosted")]
+pub type CatalogMap<K, V> = alloc::collections::BTreeMap<K, V>;
+#[cfg(not(feature = "hosted"))]
+pub type CatalogMap<K, V> = crate::intervals::Ordered<K, V>;

@@ -160,7 +160,9 @@ impl Topology {
             && self.spaces[&ns].bridge_filter[usize::from(frame.protocol() == 0x86dd)]
             && self.spaces[&ns].firewall.has_rules()
         {
-            let Some((whole, was_fragmented)) = br.switch.defragment(input, frame) else {
+            let Some((whole, was_fragmented)) =
+                self.spaces[&ns].bridge_fragments.defragment(input, frame)
+            else {
                 return actions;
             };
             frame = whole;
@@ -233,6 +235,7 @@ impl Topology {
     pub fn forget_l2_port(&self, ns: u64, index: u32) {
         if let Some(s) = self.spaces.get(&ns) {
             s.neighbor_cache.forget(index);
+            s.bridge_fragments.forget(index);
         }
         for d in self
             .devices

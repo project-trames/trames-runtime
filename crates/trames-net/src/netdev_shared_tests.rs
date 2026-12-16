@@ -8,8 +8,8 @@ fn topology_readers_and_other_namespace_packets_progress_independently() {
     shared::<Topology>();
     shared::<View>();
     let mut topology = Topology::default();
-    topology.add_space(1, None, None);
-    topology.add_space(2, None, None);
+    topology.add_space(1, None, None, Arc::default());
+    topology.add_space(2, None, None, Arc::default());
     let graph = Arc::new(RwLock::new(topology));
     let namespace_one = graph.read().unwrap().connections(1);
     let held_state = namespace_one.lock().unwrap();
@@ -124,7 +124,7 @@ fn unchanged_native_refresh_does_not_wait_for_topology_readers() {
         prefix6: 0,
     };
     let mut topology = Topology::default();
-    topology.add_space(1, None, Some(info));
+    topology.add_space(1, None, Some(info), Arc::default());
     topology.refresh_direct(1, true, Some(info));
     let graph = Arc::new(RwLock::new(topology));
     let held = graph.read().unwrap();

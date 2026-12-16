@@ -545,3 +545,21 @@ fn socket_storage_reuses_lowest_holes_with_owned_and_borrowed_storage() {
     assert_eq!(borrowed.add(socket()), handles[2]);
     assert_eq!(borrowed.iter().count(), 4);
 }
+
+#[test]
+fn inet_inode_snapshots_retain_each_original_description_until_last_close() {
+    let net = Network::virtual_network(&Fabric::new().unwrap(), 2, NetworkMode::Full).unwrap();
+    let sockets: Vec<_> = (0..128)
+        .map(|i| {
+            let socket = net.socket(2, 2, 0).unwrap();
+            socket.publish_inode(1 + i % 2, (1000, 1000));
+            socket
+        })
+        .collect();
+    let pinned = net.inet_inodes();
+    assert_eq!(pinned.len(), 128);
+    std::thread::spawn(move || drop(sockets)).join().unwrap();
+    assert_eq!(net.inet_inodes().len(), 128);
+    drop(pinned);
+    assert!(net.inet_inodes().is_empty());
+}
