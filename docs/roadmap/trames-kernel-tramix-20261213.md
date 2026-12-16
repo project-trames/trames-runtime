@@ -684,6 +684,8 @@
 
 **第三百八十二批进度**见 [原 Session 启动 Alpine 和 Debian 动态程序](../validation/common-kernel-session-rootfs-20261216.md)。ARM64 HVF 与嵌套 KVM 通过 Alpine 和 Debian 动态程序、共享映射、抢占与定时等待。两种部署共用原发行版导入逻辑。测试仍为单 CPU 内存根文件系统。
 
+**第三百八十三批进度**见 [原 Session 在 amd64 KVM 与 WHPX 运行 Alpine](../validation/common-kernel-session-amd64-20261216.md)。原 Session 在 amd64 KVM、WHPX 各通过 33 项，ARM64 HVF 与嵌套 KVM 各通过 46 项。两种架构共用执行层和页表生命周期，仍为单 vCPU 内存根目录。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。

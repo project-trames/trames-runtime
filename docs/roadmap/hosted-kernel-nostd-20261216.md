@@ -215,6 +215,8 @@
 
 [第 382 批](../validation/common-kernel-session-rootfs-20261216.md)ARM64 HVF 与嵌套 KVM 通过 Alpine 和 Debian 动态程序、共享映射、抢占与定时等待。两种部署共用原发行版导入逻辑。测试仍为单 CPU 内存根文件系统。
 
+[第 383 批](../validation/common-kernel-session-amd64-20261216.md)原 Session 在 amd64 KVM、WHPX 各通过 33 项，ARM64 HVF 与嵌套 KVM 各通过 46 项。两种架构共用执行层和页表生命周期，仍为单 vCPU 内存根目录。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
