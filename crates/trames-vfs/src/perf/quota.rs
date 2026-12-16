@@ -8,10 +8,10 @@ struct Window {
     count: u64,
     spent: Duration,
 }
-pub(super) struct Quota(parking_lot::Mutex<Window>);
+pub(super) struct Quota(Slot<Window>);
 impl Default for Quota {
     fn default() -> Self {
-        Self(parking_lot::Mutex::new(Window {
+        Self(Slot::new(Window {
             at: Instant::now(),
             count: 0,
             spent: Duration::ZERO,
@@ -40,7 +40,8 @@ pub(super) struct Ticket {
 impl Drop for Ticket {
     fn drop(&mut self) {
         if let Some(quota) = &self.quota {
-            quota.0.lock().spent += self.at.elapsed();
+            let elapsed = self.at.elapsed();
+            quota.0.with(|window| window.spent += elapsed);
         }
     }
 }
@@ -54,25 +55,27 @@ pub(super) fn enter(settings: &Settings) -> Result<()> {
     let quota = CURRENT.with(|current| current.borrow().clone());
     let now = Instant::now();
     if let Some(quota) = &quota {
-        let mut window = quota.0.lock();
-        let elapsed = now.duration_since(window.at);
-        if elapsed >= Duration::from_millis(100) {
-            *window = Window {
-                at: now,
-                count: 0,
-                spent: Duration::ZERO,
-            };
-        }
         let percent = settings.get(Setting::CpuTimePercent);
         let rate = settings.get(Setting::MaxSampleRate).max(1) as u64;
-        if window.count >= rate.div_ceil(10)
-            || percent != 0
-                && percent != 100
-                && window.spent >= Duration::from_millis(percent as u64)
-        {
-            return Err(Errno(11));
-        }
-        window.count += 1;
+        return quota.0.with(|window| {
+            let elapsed = now.duration_since(window.at);
+            if elapsed >= Duration::from_millis(100) {
+                *window = Window {
+                    at: now,
+                    count: 0,
+                    spent: Duration::ZERO,
+                };
+            }
+            if window.count >= rate.div_ceil(10)
+                || percent != 0
+                    && percent != 100
+                    && window.spent >= Duration::from_millis(percent as u64)
+            {
+                return Err(Errno(11));
+            }
+            window.count += 1;
+            Ok(())
+        });
     }
     Ok(())
 }
@@ -94,11 +97,14 @@ mod tests {
         }
         settings.set(Setting::MaxSampleRate, 100).unwrap();
         settings.set(Setting::CpuTimePercent, 1).unwrap();
-        first.0.lock().spent = Duration::from_millis(1);
+        first
+            .0
+            .with(|window| window.spent = Duration::from_millis(1));
         assert_eq!(enter(&settings), Err(Errno(11)));
         settings.set(Setting::CpuTimePercent, 0).unwrap();
         assert_eq!(enter(&settings), Ok(()));
-        first.0.lock().at = Instant::now() - Duration::from_millis(100);
+        let at = Instant::now() - Duration::from_millis(100);
+        first.0.with(|window| window.at = at);
         settings.set(Setting::CpuTimePercent, 1).unwrap();
         assert_eq!(enter(&settings), Ok(()));
     }

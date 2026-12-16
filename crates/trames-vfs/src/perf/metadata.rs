@@ -121,7 +121,7 @@ fn nul(bytes: &[u8], out: &mut Vec<u8>) {
 impl Clock {
     pub(crate) fn family_record(&self, kind: u32, context: &Sample, parent: u32, parent_tid: u32) {
         self.task_record(kind, context, parent, parent_tid);
-        let filtered = self.0.filters.lock().get(&context.cpu).cloned();
+        let filtered = self.filter(context.cpu);
         if let Some(filtered) = filtered {
             filtered.task_record(kind, context, parent, parent_tid);
         }
@@ -132,8 +132,18 @@ impl Clock {
         }
         let epoch = image.exec;
         let (comm, maps, exec) = {
-            let mut history = self.0.history.lock();
-            let previous = history.get(&image.identity);
+            let current = Arc::new(Seen {
+                comm: image.comm.clone(),
+                maps: image.maps.clone(),
+                exec: epoch,
+                tid: image.tid,
+            });
+            let prior = self
+                .0
+                .history
+                .edit(|history| history.insert(image.identity, current.clone()));
+            // Diff only the version that was actually displaced.
+            let previous = prior.as_deref();
             let exec = previous.map_or(epoch != 0, |old| old.exec != epoch);
             let comm = previous.is_none_or(|old| old.comm != image.comm) || exec;
             let maps = if previous.is_some_and(|old| Arc::ptr_eq(&old.maps, &image.maps) && !exec) {
@@ -153,15 +163,6 @@ impl Clock {
                     .map(<[u8]>::to_vec)
                     .collect()
             };
-            history.insert(
-                image.identity,
-                Seen {
-                    comm: image.comm.clone(),
-                    maps: image.maps.clone(),
-                    exec: epoch,
-                    tid: image.tid,
-                },
-            );
             (comm, maps, exec)
         };
         let mut changed = Vec::new();
@@ -274,10 +275,15 @@ impl Clock {
     }
     pub(crate) fn task_record(&self, kind: u32, context: &Sample, parent: u32, parent_tid: u32) {
         if kind == 4 {
-            self.0
-                .history
-                .lock()
-                .retain(|_, seen| seen.tid != context.tid);
+            self.0.history.edit(|history| {
+                let retired: Vec<_> = history
+                    .iter()
+                    .filter_map(|(&id, seen)| (seen.tid == context.tid).then_some(id))
+                    .collect();
+                for id in retired {
+                    history.remove(&id);
+                }
+            });
         }
         if !self.0.metadata.load(Ordering::Relaxed) {
             return;
@@ -316,20 +322,10 @@ impl Domain {
         if self.active.load(Ordering::Relaxed) == 0 {
             return;
         }
-        let clocks = {
-            let cpus = self.cpus.lock();
-            let Some(cpu) = cpus.get(&context.cpu) else {
-                return;
-            };
-            core::iter::once(cpu.clock.clone())
-                .chain(
-                    cpu.groups
-                        .iter()
-                        .filter(|(scope, _)| group.is_some_and(|group| scope.0.contains(group)))
-                        .filter_map(|(_, clock)| clock.upgrade().map(Clock)),
-                )
-                .collect::<Vec<_>>()
+        let Some(cpu) = self.existing_cpu(context.cpu) else {
+            return;
         };
+        let clocks = core::iter::once(cpu.clock.clone()).chain(cpu.matching(group));
         for clock in clocks {
             clock.task_record(kind, context, parent, parent_tid);
         }

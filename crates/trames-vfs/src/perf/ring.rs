@@ -4,24 +4,18 @@ use super::*;
 use trames_memory::{MemoryError, PageBacking, SharedPage, PAGE_SIZE};
 
 const PAGE: usize = PAGE_SIZE as usize;
-struct Producer {
-    head: u64,
-    lost: u64,
-    samples: u64,
-    wakeup: u64,
-    paused: bool,
-}
+use super::producer::{Producer, Record};
 pub(super) struct Ring {
     pub(super) event: Arc<Event>,
     pages: Vec<Arc<SharedPage>>,
     owners: Vec<trames_memory::MappedResidents>,
     writable: bool,
     pub(super) identity: u64,
-    producer: parking_lot::Mutex<Producer>,
+    producer: Producer,
     pending: core::sync::atomic::AtomicU32,
     epoch: AtomicU64,
     maps: core::sync::atomic::AtomicUsize,
-    attached: parking_lot::Mutex<Vec<alloc::sync::Weak<output::Output>>>,
+    attached: Catalog<Vec<alloc::sync::Weak<output::Output>>>,
 }
 struct Mapping {
     ring: Arc<Ring>,
@@ -38,48 +32,42 @@ impl Ring {
     pub(super) fn mapped(&self) -> bool {
         self.maps.load(Ordering::Relaxed) != 0
     }
-    pub(super) fn attach(
-        self: &Arc<Self>,
-        output: &Arc<output::Output>,
-        state: &mut alloc::sync::Weak<Self>,
-    ) -> Result<()> {
-        let mut attached = self.attached.lock();
-        if !self.mapped() {
-            return Err(Errno(22));
-        }
-        attached.retain(|weak| weak.strong_count() != 0);
-        if !attached
-            .iter()
-            .any(|weak| weak.ptr_eq(&Arc::downgrade(output)))
-        {
-            attached.push(Arc::downgrade(output));
-        }
-        *state = Arc::downgrade(self);
-        output.buffer.store(self.identity, Ordering::Relaxed);
-        Ok(())
+    pub(super) fn subscribe(&self, output: &Arc<output::Output>) {
+        let weak = Arc::downgrade(output);
+        self.attached.edit(|attached| {
+            attached.retain(|other| other.strong_count() != 0);
+            if !attached.iter().any(|other| other.ptr_eq(&weak)) {
+                attached.push(weak.clone());
+            }
+        });
     }
     pub(super) fn waiters(&self) -> Vec<Arc<Readiness>> {
-        self.attached
-            .lock()
-            .iter()
-            .filter_map(alloc::sync::Weak::upgrade)
-            .filter(|output| output.buffer.load(Ordering::Relaxed) == self.identity)
-            .map(|output| output.changed.clone())
-            .collect()
+        self.attached.inspect(|attached| {
+            attached
+                .iter()
+                .filter_map(alloc::sync::Weak::upgrade)
+                .filter(|output| output.buffer.load(Ordering::Relaxed) == self.identity)
+                .map(|output| output.changed.clone())
+                .collect()
+        })
     }
     fn alias(&self, output: &output::Output, count: usize) -> Result<bool> {
-        let _mapping = self.attached.lock();
         if !self.mapped() {
             return Ok(false);
         }
         if self.pages.len() != count {
             return Err(Errno(22));
         }
-        if output.owned.load(Ordering::Relaxed) != self.identity {
+        if !core::ptr::eq(output, self.event.output.as_ref()) {
             return Err(Errno(16));
         }
-        self.maps.fetch_add(1, Ordering::Relaxed);
-        Ok(true)
+        // A zero count is terminal, even while a sampler pins the old ring.
+        Ok(self
+            .maps
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n != 0).then(|| n + 1)
+            })
+            .is_ok())
     }
     pub(super) fn size(&self) -> usize {
         (self.pages.len() - 1) * PAGE
@@ -110,7 +98,7 @@ impl Ring {
         }
     }
     pub(super) fn pause(&self, paused: bool) {
-        self.producer.lock().paused = paused;
+        self.producer.pause(paused);
     }
     pub(super) fn output(
         &self,
@@ -120,71 +108,57 @@ impl Ring {
         source: &sample::Identity<'_>,
         lost: &AtomicU64,
     ) -> bool {
-        let mut state = self.producer.lock();
-        if self.size() == 0 || !self.mapped() {
+        let size = self.size();
+        if size == 0 || !self.mapped() {
             return false;
-        }
-        if state.paused {
-            state.lost = state.lost.saturating_add(1);
-            lost.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        let mut prefix = Vec::new();
-        if state.lost != 0 {
-            prefix.extend([0; 8]);
-            prefix.extend(source.id.to_le_bytes());
-            prefix.extend(state.lost.to_le_bytes());
-            source.sample_id(context, &mut prefix);
-            sample::header(&mut prefix, 2, 0);
-        }
-        let needed = prefix.len() + record.len();
-        if self.writable {
-            // SAFETY: data_tail is the fixed aligned guest publication word;
-            // its value never chooses a host pointer or allocation geometry.
-            let tail = unsafe { self.pages[0].load_acquire_u64(1032) };
-            let room = tail.wrapping_sub(state.head).wrapping_sub(1) as usize & (self.size() - 1);
-            if needed > room {
-                state.lost = state.lost.saturating_add(1);
-                lost.fetch_add(1, Ordering::Relaxed);
-                return false;
-            }
-        }
-        if needed > self.size() {
-            state.lost = state.lost.saturating_add(1);
-            lost.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        self.write(state.head, &prefix);
-        state.head = state.head.wrapping_add(prefix.len() as u64);
-        self.write(state.head, record);
-        state.head = state.head.wrapping_add(record.len() as u64);
-        state.lost = 0;
-        // SAFETY: the control page's fixed publication word. Release orders
-        // preceding writes to every original data page before the new head.
-        unsafe {
-            self.pages[0].store_release_u64(1024, state.head);
         }
         let watermark = if self.event.attr.watermark && self.event.attr.wakeup != 0 {
-            u64::from(self.event.attr.wakeup).min(self.size() as u64)
+            u64::from(self.event.attr.wakeup).min(size as u64)
         } else {
-            self.size() as u64 / 2
+            size as u64 / 2
         };
-        let mut wake = state.head.wrapping_sub(state.wakeup) > watermark;
-        if wake {
-            state.wakeup = state.wakeup.wrapping_add(watermark);
-        }
-        if is_sample && !source.attr.watermark && source.attr.wakeup != 0 {
-            state.samples = state.samples.saturating_add(1);
-            if state.samples >= u64::from(source.attr.wakeup) {
-                state.samples -= u64::from(source.attr.wakeup);
-                wake = true;
-            }
-        }
-        if wake {
-            self.pending.store(1, Ordering::Relaxed);
-            self.epoch.fetch_add(1, Ordering::Relaxed);
-        }
-        wake
+        let samples = (is_sample && !source.attr.watermark && source.attr.wakeup != 0)
+            .then_some(u64::from(source.attr.wakeup));
+        self.producer
+            .submit(
+                Record {
+                    size,
+                    len: record.len(),
+                    watermark,
+                    samples,
+                },
+                // SAFETY: the aligned ABI word never selects an address or geometry.
+                || {
+                    self.writable
+                        .then(|| unsafe { self.pages[0].load_acquire_u64(1032) })
+                },
+                || {
+                    let mut prefix = vec![0; 24];
+                    prefix[8..16].copy_from_slice(&source.id.to_le_bytes());
+                    source.sample_id(context, &mut prefix);
+                    sample::header(&mut prefix, 2, 0);
+                    prefix
+                },
+                |head, prefix| {
+                    self.write(head, prefix);
+                    self.write(head.wrapping_add(prefix.len() as u64), record);
+                },
+                |head, wakes| {
+                    // SAFETY: release publishes all earlier data pages, including
+                    // copies handed off by the other completed producers.
+                    unsafe {
+                        self.pages[0].store_release_u64(1024, head);
+                    }
+                    if wakes != 0 {
+                        self.pending.store(1, Ordering::Relaxed);
+                        self.epoch.fetch_add(wakes, Ordering::Relaxed);
+                    }
+                },
+            )
+            .unwrap_or_else(|| {
+                lost.fetch_add(1, Ordering::Relaxed);
+                false
+            })
     }
     pub(super) fn poll(&self, events: u16, consume: bool) -> (u16, [u64; 2]) {
         let pending = if consume {
@@ -224,9 +198,9 @@ impl Event {
         if count != 1 && !(count - 1).is_power_of_two() {
             return Err(Errno(22));
         }
-        let mut destination = self.output.ring.lock();
+        let destination = self.output.mapping.write()?;
         // Linux charges aliases to user locked_vm without a fresh limit check.
-        let existing = match destination.upgrade() {
+        let existing = match self.output.capture() {
             Some(ring) if ring.alias(&self.output, count)? => Some(ring),
             _ => None,
         };
@@ -248,20 +222,13 @@ impl Event {
                 owners: (0..count).map(|_| Default::default()).collect(),
                 writable,
                 identity: trames_memory::new_backing_identity(),
-                producer: parking_lot::Mutex::new(Producer {
-                    head: 0,
-                    lost: 0,
-                    samples: 0,
-                    wakeup: 0,
-                    paused: false,
-                }),
+                producer: Producer::default(),
                 pending: Default::default(),
                 epoch: Default::default(),
                 maps: core::sync::atomic::AtomicUsize::new(1),
                 attached: Default::default(),
             });
-            ring.attach(&self.output, &mut destination)?;
-            self.output.owned.store(ring.identity, Ordering::Relaxed);
+            self.output.attach(&ring)?;
             (ring, charge)
         };
         let mapping = Arc::new(Mapping {
@@ -292,24 +259,14 @@ impl Event {
 }
 impl Drop for Mapping {
     fn drop(&mut self) {
+        if self.ring.maps.fetch_sub(1, Ordering::Relaxed) != 1 {
+            return;
+        }
+        let attached = self.ring.attached.edit(core::mem::take);
         let mut changes = Vec::new();
-        {
-            let mut attached = self.ring.attached.lock();
-            if self.ring.maps.fetch_sub(1, Ordering::Relaxed) != 1 {
-                return;
-            }
-            for output in attached.drain(..).filter_map(|weak| weak.upgrade()) {
-                output
-                    .owned
-                    .compare_exchange(self.ring.identity, 0, Ordering::Relaxed, Ordering::Relaxed)
-                    .ok();
-                if output
-                    .buffer
-                    .compare_exchange(self.ring.identity, 0, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    changes.push(output.changed.clone());
-                }
+        for output in attached.into_iter().filter_map(|weak| weak.upgrade()) {
+            if output.detach(self.ring.identity) {
+                changes.push(output.changed.clone());
             }
         }
         for changed in changes {

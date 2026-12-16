@@ -4,13 +4,8 @@ use super::*;
 
 #[derive(Default)]
 pub(crate) struct Accounts {
-    usage: parking_lot::Mutex<Usage>,
+    usage: Catalog<resources::Usage>,
     pub(super) settings: Arc<Settings>,
-}
-#[derive(Default)]
-struct Usage {
-    user: BTreeMap<u32, u64>,
-    pinned: BTreeMap<u64, u64>,
 }
 #[derive(Clone)]
 pub(crate) struct Policy {
@@ -36,8 +31,9 @@ impl Policy {
         }
     }
     pub(super) fn alias(&self, mm: u64, bytes: u64) -> Charge {
-        let mut state = self.accounts.usage.lock();
-        *state.user.entry(self.uid).or_default() += bytes;
+        self.accounts
+            .usage
+            .edit(|state| state.alias(self.uid, bytes));
         Charge {
             accounts: self.accounts.clone(),
             uid: self.uid,
@@ -47,25 +43,13 @@ impl Policy {
         }
     }
     pub(super) fn reserve(&self, mm: u64, bytes: u64, cpus: usize) -> Result<Charge> {
-        let mut state = self.accounts.usage.lock();
-        let used = state.user.get(&self.uid).copied().unwrap_or(0);
         let allowance = self.accounts.settings.allowance(cpus);
-        let user = bytes.min(allowance.saturating_sub(used));
-        let extra = bytes - user;
-        let pinned = state.pinned.get(&mm).copied().unwrap_or(0);
-        let next = pinned.checked_add(extra).ok_or(Errno(12))?;
-        if !self.privileged
-            && self.accounts.settings.get(Setting::Paranoid) >= 0
-            && next > self.limits.locked()
-        {
-            return Err(Errno(1));
-        }
-        if user != 0 {
-            state.user.insert(self.uid, used + user);
-        }
-        if extra != 0 {
-            state.pinned.insert(mm, next);
-        }
+        let limit = (!self.privileged && self.accounts.settings.get(Setting::Paranoid) >= 0)
+            .then(|| self.limits.locked());
+        let (user, extra) = self
+            .accounts
+            .usage
+            .edit(|state| state.reserve(self.uid, mm, bytes, allowance, limit))?;
         Ok(Charge {
             accounts: self.accounts.clone(),
             uid: self.uid,
@@ -77,20 +61,8 @@ impl Policy {
 }
 impl Drop for Charge {
     fn drop(&mut self) {
-        let mut state = self.accounts.usage.lock();
-        if self.user != 0 {
-            let used = state.user.get_mut(&self.uid).unwrap();
-            *used -= self.user;
-            if *used == 0 {
-                state.user.remove(&self.uid);
-            }
-        }
-        if self.pinned != 0 {
-            let pinned = state.pinned.get_mut(&self.mm).unwrap();
-            *pinned -= self.pinned;
-            if *pinned == 0 {
-                state.pinned.remove(&self.mm);
-            }
-        }
+        self.accounts
+            .usage
+            .edit(|state| state.release(self.uid, self.mm, self.user, self.pinned));
     }
 }

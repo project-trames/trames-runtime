@@ -38,6 +38,7 @@ mod objects;
 mod packet;
 #[path = "../../../../crates/trames-memory/src/userfault/pending.rs"]
 mod pending;
+mod perf;
 #[path = "../../../../crates/trames-vfs/src/file_data/position.rs"]
 mod position;
 #[path = "../../../../crates/trames-vfs/src/pty/registry.rs"]
@@ -139,6 +140,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(memory::shared_file);
     arena::isolated(status::probe);
     arena::isolated(inotify::probe);
+    arena::isolated(perf::probe);
     arena::isolated(file_position);
     arena::isolated(file_bytes);
     arena::isolated(store_transactions);

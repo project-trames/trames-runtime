@@ -9,15 +9,58 @@ use trames_shared::time::Instant;
 pub struct Scope(pub(crate) crate::cgroup::PerfGroup);
 pub(super) struct CpuContext {
     pub(super) clock: Clock,
-    pub(super) groups: Vec<(Scope, alloc::sync::Weak<ClockData>)>,
+    pub(super) groups: Catalog<Vec<(Scope, alloc::sync::Weak<ClockData>)>>,
+    quota: Arc<quota::Quota>,
 }
 #[derive(Clone, Default)]
 pub struct Domain {
     pub(super) active: Arc<core::sync::atomic::AtomicUsize>,
     used: Arc<core::sync::atomic::AtomicBool>,
-    pub(super) cpus: Arc<parking_lot::Mutex<BTreeMap<u32, CpuContext>>>,
-    quota: Arc<[Arc<quota::Quota>; 32]>,
+    cpus: Arc<resources::Cpus<CpuContext>>,
     origin: Arc<trames_shared::Published<Instant>>,
+}
+impl CpuContext {
+    // Resolve cgroup membership only after releasing the observer directory.
+    pub(super) fn matching(&self, task: Option<&CgroupTask>) -> Vec<Clock> {
+        let (clocks, stale) = self.groups.with_snapshot(|groups| {
+            let mut clocks = Vec::new();
+            let mut stale = false;
+            for (scope, clock) in groups {
+                if clock.strong_count() == 0 {
+                    stale = true;
+                } else if task.is_some_and(|task| scope.0.contains(task)) {
+                    if let Some(clock) = clock.upgrade() {
+                        clocks.push(Clock(clock));
+                    } else {
+                        stale = true;
+                    }
+                }
+            }
+            (clocks, stale)
+        });
+        if stale {
+            // A scope retains the original cgroup node. Reclaim it after
+            // publication and never remove a concurrent replacement.
+            let removed = self.groups.edit(|groups| {
+                groups
+                    .extract_if(.., |(_, clock)| clock.strong_count() == 0)
+                    .collect::<Vec<_>>()
+            });
+            drop(removed);
+        }
+        clocks
+    }
+    fn discover(&self, task: Option<&CgroupTask>, clocks: &mut Vec<(Clock, bool)>) {
+        if self.clock.0.active.load(Ordering::Relaxed) {
+            clocks.push((self.clock.clone(), false));
+        }
+        clocks.extend(
+            self.matching(task)
+                .into_iter()
+                .filter(|clock| clock.0.active.load(Ordering::Relaxed))
+                .map(|clock| (clock, true)),
+        );
+    }
 }
 impl Domain {
     /// A cold, monotonic hint. Before the first observer, a worker needs only
@@ -35,14 +78,26 @@ impl Domain {
             return true;
         }
         self.active.load(Ordering::Relaxed) != 0
-            && self.cpus.lock().get(&cpu).is_some_and(|context| {
+            && self.existing_cpu(cpu).is_some_and(|context| {
                 context.clock.observing()
-                    || context.groups.iter().any(|(_, clock)| {
-                        clock
-                            .upgrade()
-                            .is_some_and(|clock| Clock(clock).observing())
+                    || context.groups.inspect(|groups| {
+                        groups.iter().any(|(_, clock)| {
+                            clock
+                                .upgrade()
+                                .is_some_and(|clock| Clock(clock).observing())
+                        })
                     })
             })
+    }
+    pub(super) fn existing_cpu(&self, cpu: u32) -> Option<Arc<CpuContext>> {
+        self.cpus.get(cpu)
+    }
+    fn ensure_cpu(&self, cpu: u32) -> Arc<CpuContext> {
+        self.cpus.get_or_insert(cpu, || CpuContext {
+            clock: Clock::execution(Some(cpu), true, Some(self.active.clone())),
+            groups: Default::default(),
+            quota: Arc::default(),
+        })
     }
     pub fn bind_origin(&self, origin: Instant) {
         self.origin.get_or_publish(|| origin);
@@ -56,27 +111,27 @@ impl Domain {
     }
     pub fn cpu(&self, cpu: u32, scope: Option<Scope>) -> Clock {
         self.observe_events();
-        let mut cpus = self.cpus.lock();
-        let entry = cpus.entry(cpu).or_insert_with(|| CpuContext {
-            clock: Clock::execution(Some(cpu), true, Some(self.active.clone())),
-            groups: Vec::new(),
-        });
-        if let Some(scope) = scope {
-            entry.groups.retain(|(_, clock)| clock.strong_count() != 0);
-            if let Some(clock) = entry
-                .groups
+        let entry = self.ensure_cpu(cpu);
+        let Some(scope) = scope else {
+            return entry.clock.clone();
+        };
+        let (clock, retired) = entry.groups.edit(|groups| {
+            let retired = groups
+                .extract_if(.., |(_, clock)| clock.strong_count() == 0)
+                .collect::<Vec<_>>();
+            if let Some(clock) = groups
                 .iter()
                 .find(|(old, _)| old.0.same(&scope.0))
                 .and_then(|(_, clock)| clock.upgrade())
             {
-                return Clock(clock);
+                return (Clock(clock), retired);
             }
             let clock = Clock::execution(Some(cpu), false, Some(self.active.clone()));
-            entry.groups.push((scope, Arc::downgrade(&clock.0)));
-            clock
-        } else {
-            entry.clock.clone()
-        }
+            groups.push((scope.clone(), Arc::downgrade(&clock.0)));
+            (clock, retired)
+        });
+        drop(retired);
+        clock
     }
     pub fn enter(
         &self,
@@ -92,27 +147,12 @@ impl Domain {
         let previous = base.0.cpu.swap(context.cpu, Ordering::Relaxed);
         let migrated = previous != u32::MAX && previous != context.cpu;
         let mut clocks = vec![(base.clone(), false)];
-        if let Some(filtered) = base.0.filters.lock().get(&context.cpu) {
-            clocks.push((filtered.clone(), true));
+        if let Some(filtered) = base.filter(context.cpu) {
+            clocks.push((filtered, true));
         }
+        let cpu = self.ensure_cpu(context.cpu);
         if self.active.load(Ordering::Relaxed) != 0 {
-            let mut cpus = self.cpus.lock();
-            if let Some(cpu) = cpus.get_mut(&context.cpu) {
-                if cpu.clock.0.active.load(Ordering::Relaxed) {
-                    clocks.push((cpu.clock.clone(), false));
-                }
-                cpu.groups.retain(|(_, clock)| clock.strong_count() != 0);
-                for (scope, clock) in &cpu.groups {
-                    if let Some(clock) = clock
-                        .upgrade()
-                        .filter(|clock| clock.active.load(Ordering::Relaxed))
-                    {
-                        if group.is_some_and(|task| scope.0.contains(task)) {
-                            clocks.push((Clock(clock), true));
-                        }
-                    }
-                }
-            }
+            cpu.discover(group, &mut clocks);
         }
         let began = Instant::now();
         for (clock, own_time) in &clocks {
@@ -136,12 +176,14 @@ impl Domain {
             context,
             domain: self.clone(),
             group: group.cloned(),
-            _quota: quota::Guard::enter(self.quota[context.cpu as usize].clone()),
+            _quota: quota::Guard::enter(cpu.quota.clone()),
+            cpu,
             image: task.perf_image_source(),
         })
     }
 }
 pub struct Execution {
+    cpu: Arc<CpuContext>,
     clocks: Vec<(Clock, bool)>,
     began: Instant,
     faults: Option<Arc<trames_memory::FaultCounts>>,
@@ -160,30 +202,11 @@ impl Execution {
     }
     fn refresh(&mut self) {
         let mut discovered = Vec::new();
-        if let Some(clock) = self.clocks[0].0 .0.filters.lock().get(&self.context.cpu) {
-            discovered.push((clock.clone(), true));
+        if let Some(clock) = self.clocks[0].0.filter(self.context.cpu) {
+            discovered.push((clock, true));
         }
         if self.domain.active.load(Ordering::Relaxed) != 0 {
-            if let Some(cpu) = self.domain.cpus.lock().get_mut(&self.context.cpu) {
-                if cpu.clock.0.active.load(Ordering::Relaxed) {
-                    discovered.push((cpu.clock.clone(), false));
-                }
-                cpu.groups.retain(|(_, clock)| clock.strong_count() != 0);
-                for (scope, clock) in &cpu.groups {
-                    if self
-                        .group
-                        .as_ref()
-                        .is_some_and(|group| scope.0.contains(group))
-                    {
-                        if let Some(clock) = clock
-                            .upgrade()
-                            .filter(|clock| clock.active.load(Ordering::Relaxed))
-                        {
-                            discovered.push((Clock(clock), true));
-                        }
-                    }
-                }
-            }
+            self.cpu.discover(self.group.as_ref(), &mut discovered);
         }
         for (clock, own_time) in discovered {
             if !self.clocks.iter().any(|(old, _)| old.same(&clock)) {
@@ -282,7 +305,10 @@ impl Clock {
     }
     pub(crate) fn observing(&self) -> bool {
         self.0.active.load(Ordering::Relaxed)
-            || self.0.filters.lock().values().any(Clock::observing)
+            || self
+                .0
+                .filters
+                .inspect(|filters| filters.iter().any(|(_, clock)| clock.observing()))
     }
     fn execution(
         cpu: Option<u32>,
@@ -294,6 +320,7 @@ impl Clock {
             terminal: Default::default(),
             enabled_time: None,
             groups: Default::default(),
+            revision: Default::default(),
             sampling: Default::default(),
             active: Default::default(),
             metadata: Default::default(),
@@ -305,39 +332,64 @@ impl Clock {
             wake_domain,
         }))
     }
-    pub fn for_cpu(&self, cpu: u32) -> Self {
+    pub(super) fn filter(&self, cpu: u32) -> Option<Self> {
+        self.0.filters.inspect(|filters| filters.get(&cpu).cloned())
+    }
+    pub(super) fn filters(&self) -> Vec<Self> {
         self.0
             .filters
-            .lock()
-            .entry(cpu)
-            .or_insert_with(|| {
-                let mut clock = Self::execution(Some(cpu), false, None);
-                Arc::get_mut(&mut clock.0)
-                    .expect("new execution clock")
-                    .enabled_time = Some(self.0.time.clone());
-                if let Some(terminal) = *self.0.terminal.lock() {
-                    *clock.0.terminal.lock() = Some(Stamp {
-                        cpu: 0,
-                        enabled: terminal.enabled,
-                    });
-                }
-                // The last observed CPU can be stale while collection is off.
-                // Only that CPU's actual execution actor owns begin/finish.
-                clock
-            })
-            .clone()
+            .inspect(|filters| filters.iter().map(|(_, clock)| clock.clone()).collect())
+    }
+    pub fn for_cpu(&self, cpu: u32) -> Self {
+        if let Some(clock) = self.filter(cpu) {
+            return clock;
+        }
+        let clock = self.0.filters.edit(|filters| {
+            if let Some(clock) = filters.get(&cpu) {
+                return clock.clone();
+            }
+            let mut clock = Self::execution(Some(cpu), false, None);
+            Arc::get_mut(&mut clock.0).unwrap().enabled_time = Some(self.0.time.clone());
+            if let Some(terminal) = self.0.terminal.get() {
+                clock.0.terminal.replace(Some(Stamp {
+                    cpu: 0,
+                    enabled: terminal.enabled,
+                }));
+            }
+            filters.insert(cpu, clock.clone());
+            clock
+        });
+        // Publication must precede the second check: retirement either sees
+        // this filter, or the filter observes the frozen parent itself.
+        if let Some(terminal) = self.0.terminal.get() {
+            clock.0.terminal.with(|slot| {
+                slot.get_or_insert(Stamp {
+                    cpu: 0,
+                    enabled: terminal.enabled,
+                });
+            });
+        }
+        clock
     }
     pub(super) fn output_compatible(&self, other: &Self) -> bool {
         self.same(other) || self.0.filter.is_some() && self.0.filter == other.0.filter
     }
     pub(super) fn groups(&self) -> Vec<Arc<parking_lot::Mutex<Group>>> {
-        let mut registry = self.0.groups.lock();
-        registry.groups.retain(|group| group.strong_count() != 0);
-        registry
-            .groups
-            .iter()
-            .filter_map(alloc::sync::Weak::upgrade)
-            .collect()
+        let (groups, stale) = self.0.groups.inspect(|registry| {
+            let groups: Vec<_> = registry
+                .groups
+                .iter()
+                .filter_map(alloc::sync::Weak::upgrade)
+                .collect();
+            let stale = groups.len() != registry.groups.len();
+            (groups, stale)
+        });
+        if stale {
+            self.0
+                .groups
+                .edit(|registry| registry.groups.retain(|entry| entry.strong_count() != 0));
+        }
+        groups
     }
     pub(super) fn record(
         &self,
@@ -354,7 +406,7 @@ impl Clock {
             ip: if kernel { 0 } else { context.ip },
             ..*context
         };
-        let revision = self.0.groups.lock().revision;
+        let revision = self.0.revision.get();
         let source = self.read();
         let mut notifications = Vec::new();
         let mut active = false;
@@ -380,8 +432,8 @@ impl Clock {
             }
             notifications.extend(group.sample_mode(source, &context, kernel, address));
         }
-        if !active && self.0.groups.lock().revision == revision {
-            self.deactivate();
+        if !active {
+            self.if_current(revision, || self.deactivate());
         }
         for changed in notifications {
             changed.notify_atomic();
@@ -391,7 +443,7 @@ impl Clock {
         if !self.0.sampling.load(Ordering::Relaxed) {
             return;
         }
-        let revision = self.0.groups.lock().revision;
+        let revision = self.0.revision.get();
         let source = self.read();
         let mut notifications = Vec::new();
         let mut sampling = false;
@@ -403,9 +455,9 @@ impl Clock {
                 .values()
                 .any(|counter| counter.running && counter.attr.period != 0);
         }
-        if self.0.groups.lock().revision == revision {
-            self.0.sampling.store(sampling, Ordering::Relaxed);
-        }
+        self.if_current(revision, || {
+            self.0.sampling.store(sampling, Ordering::Relaxed)
+        });
         for changed in notifications {
             changed.notify_atomic();
         }

@@ -3,12 +3,18 @@
 //! process image, Files root, guest pointer or numeric target PID is retained.
 use super::*;
 use core::sync::atomic::AtomicU64;
+use trames_shared::{
+    collections::CatalogMap,
+    state::{Catalog, Slot},
+};
 mod accounting;
 mod context;
 mod inheritance;
 pub(crate) mod metadata;
 mod output;
+mod producer;
 mod quota;
+mod resources;
 mod ring;
 mod sample;
 mod settings;
@@ -36,22 +42,22 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 pub struct Clock(Arc<ClockData>);
 struct ClockData {
     time: Arc<crate::proc_time::Time>,
-    terminal: parking_lot::Mutex<Option<Stamp>>,
+    terminal: Slot<Option<Stamp>>,
     enabled_time: Option<Arc<crate::proc_time::Time>>,
-    groups: parking_lot::Mutex<Registry>,
+    groups: Catalog<Registry>,
+    revision: Slot<u64>,
     sampling: core::sync::atomic::AtomicBool,
     active: core::sync::atomic::AtomicBool,
     metadata: core::sync::atomic::AtomicBool,
-    history: parking_lot::Mutex<BTreeMap<u64, metadata::Seen>>,
+    history: Catalog<CatalogMap<u64, Arc<metadata::Seen>>>,
     cpu: core::sync::atomic::AtomicU32,
-    filters: parking_lot::Mutex<BTreeMap<u32, Clock>>,
+    filters: Catalog<CatalogMap<u32, Clock>>,
     wall: Option<trames_shared::time::Instant>,
     filter: Option<u32>,
     wake_domain: Option<Arc<core::sync::atomic::AtomicUsize>>,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Registry {
-    revision: u64,
     groups: Vec<alloc::sync::Weak<parking_lot::Mutex<Group>>>,
     inherited: Vec<Arc<parking_lot::Mutex<Group>>>,
 }
@@ -62,6 +68,7 @@ impl Clock {
             terminal: Default::default(),
             enabled_time: None,
             groups: Default::default(),
+            revision: Default::default(),
             sampling: Default::default(),
             active: Default::default(),
             metadata: Default::default(),
@@ -77,7 +84,7 @@ impl Clock {
         self.read_at(trames_shared::time::Instant::now())
     }
     fn read_at(&self, at: trames_shared::time::Instant) -> Stamp {
-        if let Some(terminal) = *self.0.terminal.lock() {
+        if let Some(terminal) = self.0.terminal.get() {
             return terminal;
         }
         let cpu = self.0.wall.map_or_else(
@@ -100,30 +107,21 @@ impl Clock {
     }
     pub(super) fn retire(&self) {
         let final_time = self.read();
-        let fresh = {
-            let mut terminal = self.0.terminal.lock();
+        let fresh = self.0.terminal.with(|terminal| {
             if terminal.is_some() {
-                false
-            } else {
-                *terminal = Some(final_time);
-                true
+                return false;
             }
-        };
+            *terminal = Some(final_time);
+            true
+        });
         // Freeze the parent before collecting children: a concurrent/new
         // filter inherits terminal state instead of reviving an exited task.
-        let filters: Vec<_> = self.0.filters.lock().values().cloned().collect();
+        let filters = self.filters();
         for clock in filters {
             clock.retire();
         }
         if fresh {
-            let groups: Vec<_> = self
-                .0
-                .groups
-                .lock()
-                .groups
-                .iter()
-                .filter_map(alloc::sync::Weak::upgrade)
-                .collect();
+            let groups = self.groups();
             let mut changes = Vec::new();
             for group in groups {
                 let mut group = group.lock();
@@ -143,21 +141,11 @@ impl Clock {
         }
     }
     pub(super) fn sample(&self, context: impl FnOnce(trames_shared::time::Instant) -> Sample) {
-        if !self.0.sampling.load(Ordering::Relaxed) || self.0.terminal.lock().is_some() {
+        if !self.0.sampling.load(Ordering::Relaxed) || self.0.terminal.get().is_some() {
             return;
         }
-        let (groups, revision): (Vec<_>, _) = {
-            let mut registry = self.0.groups.lock();
-            registry.groups.retain(|group| group.strong_count() != 0);
-            (
-                registry
-                    .groups
-                    .iter()
-                    .filter_map(alloc::sync::Weak::upgrade)
-                    .collect(),
-                registry.revision,
-            )
-        };
+        let revision = self.0.revision.get();
+        let groups = self.groups();
         let now = trames_shared::time::Instant::now();
         let context = context(now);
         let source = self.read_at(now);
@@ -172,10 +160,7 @@ impl Clock {
                 .any(|counter| counter.running && counter.config != 9 && counter.attr.period != 0);
         }
         if !active {
-            let registry = self.0.groups.lock();
-            if registry.revision == revision {
-                self.0.sampling.store(false, Ordering::Relaxed);
-            }
+            self.if_current(revision, || self.0.sampling.store(false, Ordering::Relaxed));
         }
         // Exclusive subscriptions may inspect the event synchronously. Never
         // notify while holding a group, mapping or ring producer transaction.
@@ -184,20 +169,36 @@ impl Clock {
         }
     }
     fn register(&self, group: &Arc<parking_lot::Mutex<Group>>, new: bool, sample: bool) {
-        let mut registry = self.0.groups.lock();
-        registry.revision = registry.revision.wrapping_add(1);
-        registry.groups.retain(|group| group.strong_count() != 0);
         if new {
-            registry.groups.push(Arc::downgrade(group));
+            let weak = Arc::downgrade(group);
+            self.0.groups.edit(|registry| {
+                registry.groups.retain(|group| group.strong_count() != 0);
+                registry.groups.push(weak.clone());
+            });
         }
-        if !self.0.active.swap(true, Ordering::Relaxed) {
-            if let Some(domain) = &self.0.wake_domain {
-                domain.fetch_add(1, Ordering::Relaxed);
+        self.activate(sample);
+    }
+    // Readers take the revision before collecting groups. A late decision
+    // to go idle must not overwrite a concurrent enable or registration.
+    fn activate(&self, sample: bool) {
+        self.0.revision.with(|revision| {
+            *revision = revision.wrapping_add(1);
+            if !self.0.active.swap(true, Ordering::Relaxed) {
+                if let Some(domain) = &self.0.wake_domain {
+                    domain.fetch_add(1, Ordering::Relaxed);
+                }
             }
-        }
-        if sample {
-            self.0.sampling.store(true, Ordering::Relaxed);
-        }
+            if sample {
+                self.0.sampling.store(true, Ordering::Relaxed);
+            }
+        });
+    }
+    fn if_current(&self, expected: u64, update: impl FnOnce()) {
+        self.0.revision.with(|revision| {
+            if *revision == expected {
+                update()
+            }
+        });
     }
 }
 
@@ -271,7 +272,7 @@ struct Counter {
     output: Arc<output::Output>,
     namespace: PidNamespace,
     changed: Arc<Readiness>,
-    closed_at: Arc<parking_lot::Mutex<Option<Stamp>>>,
+    closed_at: Arc<Slot<Option<Stamp>>>,
     connected: Arc<core::sync::atomic::AtomicBool>,
     family: Option<Arc<inheritance::Family>>,
     branch: Option<Arc<inheritance::Branch>>,
@@ -288,16 +289,15 @@ impl Group {
         // resource boundary, including leader detachment at the actual time.
         let mut events = Vec::new();
         for (&id, counter) in &self.members {
-            let at = *counter.closed_at.lock();
+            let at = counter.closed_at.get();
             if let Some(at) = at {
                 events.push((at, id, None));
             }
-            if let Some(branch) = &counter.branch {
+            if let (Some(branch), Some(family)) = (&counter.branch, &counter.family) {
                 events.extend(
-                    branch
-                        .commands
-                        .lock()
-                        .drain(..)
+                    family
+                        .take_commands(branch)
+                        .into_iter()
                         .map(|(at, request)| (at, id, Some(request))),
                 );
             }
@@ -413,7 +413,7 @@ pub struct Event {
     attr: Attr,
     changed: Arc<Readiness>,
     output: Arc<output::Output>,
-    closed_at: Arc<parking_lot::Mutex<Option<Stamp>>>,
+    closed_at: Arc<Slot<Option<Stamp>>>,
     connected: Arc<core::sync::atomic::AtomicBool>,
     family: Option<Arc<inheritance::Family>>,
 }
@@ -439,7 +439,7 @@ impl Event {
         cpus: usize,
         settings: Arc<Settings>,
     ) -> Result<Arc<Self>> {
-        if clock.0.terminal.lock().is_some() {
+        if clock.0.terminal.get().is_some() {
             return Err(Errno(3));
         }
         // Linux software clocks convert frequency once in PMU init and clear
@@ -452,7 +452,7 @@ impl Event {
         }
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let changed: Arc<Readiness> = Arc::default();
-        let closed_at = Arc::new(parking_lot::Mutex::new(None));
+        let closed_at = Arc::new(Slot::new(None));
         let connected = Arc::new(core::sync::atomic::AtomicBool::new(true));
         let family = attr.inherit.then(|| Arc::new(inheritance::Family::new(id)));
         let destination = output::Output::new(changed.clone());
@@ -548,7 +548,7 @@ impl Event {
             connected,
             family,
         });
-        if event.clock.0.terminal.lock().is_some() {
+        if event.clock.0.terminal.get().is_some() {
             return Err(Errno(3));
         }
         Ok(event)
@@ -664,7 +664,7 @@ impl Event {
 }
 impl Drop for Event {
     fn drop(&mut self) {
-        *self.closed_at.lock() = Some(self.clock.read());
+        self.closed_at.replace(Some(self.clock.read()));
         if let Some(family) = &self.family {
             family.close();
         }

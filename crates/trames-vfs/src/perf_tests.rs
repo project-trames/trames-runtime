@@ -966,7 +966,10 @@ fn prctl_perf_selects_event_creator_and_controls_inherited_branches() {
     other.own_perf_event(&independent);
     child.inherit_perf(&target, false);
     let clock = child.perf_clock();
-    let group = clock.0.groups.lock().inherited[0].clone();
+    let group = clock
+        .0
+        .groups
+        .inspect(|registry| registry.inherited[0].clone());
     for enabled in [false, true] {
         owner.task_perf_events(enabled);
         assert_eq!(event.group.lock().members[&event.id].enabled, enabled);
@@ -978,4 +981,176 @@ fn prctl_perf_selects_event_creator_and_controls_inherited_branches() {
     // An inherited FD is not owned by the child thread for prctl purposes.
     child.task_perf_events(false);
     assert!(event.group.lock().members[&event.id].enabled);
+}
+
+#[test]
+fn sparse_execution_cpus_share_only_their_own_sampling_window() {
+    let task = ProcessView::default();
+    let domain = Domain::default();
+    let attr = attr(1, 0, false);
+    let _event = Event::new(attr, task.perf_clock(), None).unwrap();
+    let settings = Settings::default();
+    settings.set(Setting::MaxSampleRate, 1).unwrap();
+    let sample = |cpu| Sample {
+        cpu,
+        ip: 0,
+        pid: 1,
+        tid: 1,
+        time: 0,
+    };
+    assert!(domain.existing_cpu(65536).is_none());
+    let first = domain.enter(&task, None, sample(65536)).unwrap();
+    assert_eq!(quota::enter(&settings), Ok(()));
+    assert_eq!(quota::enter(&settings), Err(Errno(11)));
+    drop(first);
+    let next = domain.enter(&task, None, sample(32)).unwrap();
+    assert_eq!(quota::enter(&settings), Ok(()));
+    drop(next);
+    assert!(domain.existing_cpu(33).is_none());
+    let cpu = domain.cpu(65536, None);
+    assert!(cpu.same(&domain.clone().cpu(65536, None)));
+    assert!(!cpu.same(&domain.cpu(32, None)));
+    let other = Domain::default();
+    assert!(!cpu.same(&other.cpu(65536, None)));
+}
+
+#[test]
+fn racing_filter_creation_and_clock_retirement_cannot_leave_a_live_clock() {
+    let original = ProcessView::default().perf_clock();
+    let gate = std::sync::Barrier::new(9);
+    let filters = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                s.spawn(|| {
+                    gate.wait();
+                    original.for_cpu(513)
+                })
+            })
+            .collect();
+        gate.wait();
+        original.retire();
+        workers
+            .into_iter()
+            .map(|w| w.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    for filter in filters {
+        assert!(filter.same(&original.for_cpu(513)));
+        assert!(matches!(
+            Event::new(attr(1, 0, false), filter, None),
+            Err(Errno(3))
+        ));
+    }
+}
+
+#[test]
+fn parallel_ring_writers_publish_only_after_the_earlier_copy_finishes() {
+    use producer::{Producer, Record};
+    let producer = Producer::default();
+    let gate = std::sync::Barrier::new(2);
+    let head = AtomicU64::new(0);
+    let record = || Record {
+        size: 128,
+        len: 64,
+        watermark: 64,
+        samples: Some(1),
+    };
+    std::thread::scope(|s| {
+        let writer = s.spawn(|| {
+            producer.submit(
+                record(),
+                || None,
+                || unreachable!(),
+                |at, _| {
+                    assert_eq!(at, 0);
+                    gate.wait();
+                    gate.wait();
+                },
+                |end, wakes| {
+                    assert_eq!(wakes, 2);
+                    head.store(end, Ordering::Relaxed);
+                },
+            )
+        });
+        gate.wait();
+        let second = producer.submit(
+            record(),
+            || None,
+            || unreachable!(),
+            |at, _| assert_eq!(at, 64),
+            |_, _| panic!("unwritten prefix"),
+        );
+        let third = producer.submit(
+            record(),
+            || None,
+            || unreachable!(),
+            |_, _| panic!("wrapped onto a live reservation"),
+            |_, _| unreachable!(),
+        );
+        let before = head.load(Ordering::Relaxed);
+        gate.wait();
+        assert_eq!(writer.join().unwrap(), Some(true));
+        assert_eq!(before, 0);
+        assert_eq!(second, Some(false));
+        assert_eq!(third, None);
+        assert_eq!(head.load(Ordering::Relaxed), 128);
+    });
+    let result = producer.submit(
+        record(),
+        || None,
+        || vec![0; 24],
+        |at, lost| {
+            assert_eq!(at, 128);
+            assert_eq!(lost[16..24], 1u64.to_le_bytes());
+        },
+        |head, _| assert_eq!(head, 216),
+    );
+    assert_eq!(result, Some(true));
+}
+
+#[test]
+fn retiring_an_old_ring_cannot_detach_a_newly_redirected_output() {
+    let v = Vfs::default();
+    let factory = v.descriptor_factory();
+    let task = ProcessView::default();
+    let event = || {
+        let fd = factory
+            .perf_event(attr(9, 0, false), task.perf_clock(), None, false)
+            .unwrap();
+        (fd, v.perf_event(fd).unwrap().unwrap())
+    };
+    let (a, first) = event();
+    let (b, second) = event();
+    let (_, source) = event();
+    let mut one = memory();
+    let mut two = memory();
+    map_ring(&v, a, &mut one, 1, true);
+    map_ring(&v, b, &mut two, 1, true);
+    source.set_output(Some(&first)).unwrap();
+    let old = source.output.capture().unwrap();
+    source.set_output(Some(&second)).unwrap();
+    one.unmap(MAP, 2 * PAGE_SIZE).unwrap();
+    assert!(!old.mapped());
+    assert!(Arc::ptr_eq(
+        &source.output.capture().unwrap(),
+        &second.output.capture().unwrap()
+    ));
+    assert_eq!(source.set_output(Some(&first)), Err(Errno(22)));
+    two.unmap(MAP, 2 * PAGE_SIZE).unwrap();
+    assert!(source.output.capture().is_none());
+}
+
+#[test]
+fn closing_groups_does_not_leave_a_dead_scan_on_each_sample() {
+    let clock = ProcessView::default().perf_clock();
+    let survivor = Event::new(attr(1, 0, false), clock.clone(), None).unwrap();
+    let temporary: Vec<_> = (0..64)
+        .map(|_| Event::new(attr(9, 0, false), clock.clone(), None).unwrap())
+        .collect();
+    assert_eq!(clock.groups().len(), 65);
+    drop(temporary);
+    let live = clock.groups();
+    assert_eq!(live.len(), 1);
+    assert!(Arc::ptr_eq(&live[0], &survivor.group));
+    assert_eq!(clock.0.groups.inspect(|registry| registry.groups.len()), 1);
 }

@@ -4,9 +4,11 @@ use super::*;
 use alloc::sync::Weak;
 
 pub(super) struct Output {
-    pub(super) ring: parking_lot::Mutex<Weak<ring::Ring>>,
+    // Only mapping and redirection need preemptible admission. Samplers
+    // retain the current ring without waiting on page allocation.
+    pub(super) mapping: resource_io::Data<()>,
+    ring: Slot<Weak<ring::Ring>>,
     pub(super) buffer: AtomicU64,
-    pub(super) owned: AtomicU64,
     pub(super) changed: Arc<Readiness>,
     pending_hup: core::sync::atomic::AtomicBool,
     epoch: AtomicU64,
@@ -16,7 +18,7 @@ impl Output {
         Arc::new(Self {
             ring: Default::default(),
             buffer: Default::default(),
-            owned: Default::default(),
+            mapping: resource_io::Data::new(()),
             changed,
             pending_hup: Default::default(),
             epoch: Default::default(),
@@ -26,14 +28,13 @@ impl Output {
         if self.buffer.load(Ordering::Relaxed) == 0 {
             return None;
         }
-        let state = self.ring.lock();
-        state
-            .upgrade()
+        self.ring
+            .with(|current| current.upgrade())
             .filter(|ring| self.buffer.load(Ordering::Relaxed) == ring.identity && ring.mapped())
     }
     pub(super) fn capture_owned(&self) -> Option<Arc<ring::Ring>> {
         let ring = self.capture()?;
-        (self.owned.load(Ordering::Relaxed) == ring.identity).then_some(ring)
+        (core::ptr::eq(self, ring.event.output.as_ref())).then_some(ring)
     }
     pub(super) fn hangup(&self) {
         self.pending_hup.store(true, Ordering::Relaxed);
@@ -54,38 +55,59 @@ impl Output {
         result.1[0] = result.1[0].wrapping_add(self.epoch.load(Ordering::Relaxed));
         result
     }
-    /// Pair only original output objects, ordered by their stable allocation.
-    /// The ring's mapping transaction serializes attachment with final unmap.
+    pub(super) fn attach(self: &Arc<Self>, ring: &Arc<ring::Ring>) -> Result<()> {
+        // Subscribe before testing liveness. Either unmap takes our weak
+        // route, or it has already zeroed maps and this install must fail.
+        ring.subscribe(self);
+        let weak = Arc::downgrade(ring);
+        let old = self.ring.with(|current| {
+            if !ring.mapped() {
+                return None;
+            }
+            self.buffer.store(ring.identity, Ordering::Relaxed);
+            Some(core::mem::replace(current, weak.clone()))
+        });
+        old.map(drop).ok_or(Errno(22))
+    }
+    pub(super) fn detach(&self, identity: u64) -> bool {
+        let retired = self.ring.with(|current| {
+            if self.buffer.load(Ordering::Relaxed) != identity {
+                return None;
+            }
+            self.buffer.store(0, Ordering::Relaxed);
+            Some(core::mem::take(current))
+        });
+        retired.is_some()
+    }
+    /// Order the two original outputs by stable identity. A failed second
+    /// admission unwinds the first before the requester yields.
     pub(super) fn redirect(self: &Arc<Self>, target: Option<&Arc<Self>>) -> Result<()> {
-        let assign = |own: &mut Weak<ring::Ring>, target: Option<&Weak<ring::Ring>>| {
-            if self.owned.load(Ordering::Relaxed) != 0 {
+        let Some(target) = target else {
+            let _own = self.mapping.write()?;
+            if self.capture_owned().is_some() {
                 return Err(Errno(22));
             }
-            if let Some(target) = target {
-                let ring = target.upgrade().ok_or(Errno(22))?;
-                ring.attach(self, own)
-            } else {
-                *own = Weak::new();
+            let retired = self.ring.with(|current| {
                 self.buffer.store(0, Ordering::Relaxed);
                 self.epoch.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            }
-        };
-        let Some(target) = target else {
-            return assign(&mut self.ring.lock(), None);
+                core::mem::take(current)
+            });
+            drop(retired);
+            return Ok(());
         };
         if Arc::ptr_eq(self, target) {
             return Err(Errno(22));
         }
-        if Arc::as_ptr(self) < Arc::as_ptr(target) {
-            let mut own = self.ring.lock();
-            let into = target.ring.lock();
-            assign(&mut own, Some(&into))
+        let (_own, _into) = if Arc::as_ptr(self) < Arc::as_ptr(target) {
+            (self.mapping.write()?, target.mapping.read()?)
         } else {
-            let into = target.ring.lock();
-            let mut own = self.ring.lock();
-            assign(&mut own, Some(&into))
+            let into = target.mapping.read()?;
+            (self.mapping.write()?, into)
+        };
+        if self.capture_owned().is_some() {
+            return Err(Errno(22));
         }
+        self.attach(&target.capture().ok_or(Errno(22))?)
     }
 }
 impl Event {

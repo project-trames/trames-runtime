@@ -21,21 +21,26 @@ impl Totals {
 }
 pub(super) struct Family {
     id: u64,
-    state: parking_lot::Mutex<FamilyState>,
+    state: Catalog<FamilyState>,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct FamilyState {
     closed: bool,
     retired: Totals,
-    branches: Vec<Arc<Branch>>,
+    branches: CatalogMap<u64, Member>,
+}
+#[derive(Clone)]
+struct Member {
+    branch: Arc<Branch>,
+    commands: Vec<(Stamp, u32)>,
 }
 pub(super) struct Branch {
+    id: u64,
     clock: Weak<ClockData>,
     group: Weak<parking_lot::Mutex<Group>>,
-    closed_at: Arc<parking_lot::Mutex<Option<Stamp>>>,
+    closed_at: Arc<Slot<Option<Stamp>>>,
     connected: Arc<AtomicBool>,
-    totals: parking_lot::Mutex<Totals>,
-    pub(super) commands: parking_lot::Mutex<Vec<(Stamp, u32)>>,
+    totals: Slot<Totals>,
 }
 impl Family {
     pub(super) fn new(id: u64) -> Self {
@@ -45,18 +50,25 @@ impl Family {
         }
     }
     pub(super) fn live(&self) -> bool {
-        !self.state.lock().branches.is_empty()
+        self.state.inspect(|state| !state.branches.is_empty())
     }
     fn totals(&self) -> Totals {
-        let state = self.state.lock();
-        let mut totals = state.retired;
-        for branch in &state.branches {
-            totals.add(*branch.totals.lock());
-        }
-        totals
+        self.state.inspect(|state| {
+            let mut totals = state.retired;
+            for (_, member) in state.branches.iter() {
+                totals.add(member.branch.totals.get());
+            }
+            totals
+        })
     }
     fn refresh(&self) {
-        let branches = self.state.lock().branches.clone();
+        let branches: Vec<_> = self.state.inspect(|state| {
+            state
+                .branches
+                .iter()
+                .map(|(_, m)| m.branch.clone())
+                .collect()
+        });
         for branch in branches {
             if let (Some(clock), Some(group)) = (branch.clock.upgrade(), branch.group.upgrade()) {
                 // No parent/family lock is held while entering a child group.
@@ -68,50 +80,93 @@ impl Family {
         }
     }
     pub(super) fn control(&self, request: u32) {
-        let mut clocks = Vec::new();
-        let state = self.state.lock();
-        for branch in &state.branches {
-            if branch.connected.load(Ordering::Relaxed) {
-                if let Some(clock) = branch.clock.upgrade() {
-                    clocks.push(Clock(clock));
-                    branch
-                        .commands
-                        .lock()
-                        .push((clocks.last().unwrap().read(), request));
+        // Branch admission and commands share one version. No timestamp from
+        // a losing edit reaches a child. Retain the clocks until after commit
+        // because dropping the last clock can retire a family member.
+        let clocks = self.state.edit(|state| {
+            let mut clocks = Vec::new();
+            let ids: Vec<_> = state.branches.iter().map(|(&id, _)| id).collect();
+            for id in ids {
+                let member = state.branches.get_mut(&id).unwrap();
+                if member.branch.connected.load(Ordering::Relaxed) {
+                    if let Some(clock) = member.branch.clock.upgrade() {
+                        clocks.push(Clock(clock));
+                        member
+                            .commands
+                            .push((clocks.last().unwrap().read(), request));
+                    }
                 }
             }
-        }
-        drop(state);
+            clocks
+        });
         if request == 0x2400 {
             for clock in &clocks {
-                clock.register_empty_sampling();
+                clock.activate(true);
             }
         }
     }
     pub(super) fn close(&self) {
-        let mut clocks = Vec::new();
-        let mut state = self.state.lock();
-        state.closed = true;
-        for branch in &state.branches {
+        let branches: Vec<_> = self.state.edit(|state| {
+            state.closed = true;
+            state
+                .branches
+                .iter()
+                .map(|(_, m)| m.branch.clone())
+                .collect()
+        });
+        for branch in branches {
             if let Some(clock) = branch.clock.upgrade() {
-                clocks.push(Clock(clock));
-                *branch.closed_at.lock() = Some(clocks.last().unwrap().read());
+                branch.closed_at.replace(Some(Clock(clock).read()));
             }
         }
-        // A retained clock's final release can aggregate its children. Release
-        // the family transaction first; destructors must not re-enter it.
-        drop(state);
+    }
+    // Take queued controls on the actual intermediate parent while inserting
+    // its child. Subsequent controls now reach both, including during fork.
+    fn join(&self, parent: Option<&Arc<Branch>>, child: &Arc<Branch>) -> Option<Vec<(Stamp, u32)>> {
+        self.state.edit(|state| {
+            if state.closed {
+                return None;
+            }
+            let commands = if let Some(parent) = parent {
+                core::mem::take(&mut state.branches.get_mut(&parent.id)?.commands)
+            } else {
+                Vec::new()
+            };
+            state.branches.insert(
+                child.id,
+                Member {
+                    branch: child.clone(),
+                    commands: Vec::new(),
+                },
+            );
+            Some(commands)
+        })
+    }
+    pub(super) fn take_commands(&self, branch: &Branch) -> Vec<(Stamp, u32)> {
+        if !self.state.inspect(|state| {
+            state
+                .branches
+                .get(&branch.id)
+                .is_some_and(|m| !m.commands.is_empty())
+        }) {
+            return Vec::new();
+        }
+        self.state.edit(|state| {
+            state
+                .branches
+                .get_mut(&branch.id)
+                .map(|member| core::mem::take(&mut member.commands))
+                .unwrap_or_default()
+        })
     }
     fn retire(&self, branch: &Arc<Branch>) {
-        let mut state = self.state.lock();
-        if let Some(index) = state
-            .branches
-            .iter()
-            .position(|item| Arc::ptr_eq(item, branch))
-        {
-            state.retired.add(*branch.totals.lock());
-            state.branches.swap_remove(index);
-        }
+        let totals = branch.totals.get();
+        let removed = self.state.edit(|state| {
+            let member = state.branches.remove(&branch.id)?;
+            state.retired.add(totals);
+            Some(member)
+        });
+        drop(removed);
     }
 }
 impl Counter {
@@ -148,12 +203,12 @@ impl Counter {
     }
     pub(super) fn publish_branch(&self) {
         if let Some(branch) = &self.branch {
-            *branch.totals.lock() = Totals {
+            branch.totals.replace(Totals {
                 value: self.value,
                 time: self.time,
                 enabled: self.enabled_time,
                 lost: self.lost.load(Ordering::Relaxed),
-            };
+            });
         }
     }
     pub(super) fn retire_branch(&self) {
@@ -201,7 +256,7 @@ impl Group {
 }
 impl Clock {
     pub(crate) fn revoke(&self) {
-        let filters: Vec<_> = self.0.filters.lock().values().cloned().collect();
+        let filters = self.filters();
         for clock in filters {
             clock.revoke();
         }
@@ -227,18 +282,11 @@ impl Clock {
         }
     }
     pub(crate) fn exec(&self) {
-        let filters: Vec<_> = self.0.filters.lock().values().cloned().collect();
+        let filters = self.filters();
         for clock in filters {
             clock.exec();
         }
-        let groups: Vec<_> = self
-            .0
-            .groups
-            .lock()
-            .groups
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let groups = self.groups();
         let source = self.read();
         let mut changes = Vec::new();
         let mut active = false;
@@ -269,35 +317,18 @@ impl Clock {
             active |= group.members.values().any(|counter| counter.running);
         }
         if active {
-            self.register_empty_sampling();
+            self.activate(true);
         }
         for changed in changes {
             changed.notify_atomic();
         }
     }
-    fn register_empty_sampling(&self) {
-        let mut registry = self.0.groups.lock();
-        registry.revision = registry.revision.wrapping_add(1);
-        if !self.0.active.swap(true, Ordering::Relaxed) {
-            if let Some(domain) = &self.0.wake_domain {
-                domain.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        self.0.sampling.store(true, Ordering::Relaxed);
-    }
     pub(crate) fn inherit(&self, parent: &Self, threaded: bool) {
-        let filters = parent.0.filters.lock().clone();
-        for (cpu, clock) in filters {
-            self.for_cpu(cpu).inherit(&clock, threaded);
+        for clock in parent.filters() {
+            self.for_cpu(clock.0.filter.expect("CPU-filtered clock"))
+                .inherit(&clock, threaded);
         }
-        let groups: Vec<_> = parent
-            .0
-            .groups
-            .lock()
-            .groups
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let groups = parent.groups();
         for source in groups {
             let mut source = source.lock();
             source.settle(parent.read());
@@ -335,42 +366,34 @@ impl Clock {
                     let Some(family) = source.members[&original].family.clone() else {
                         continue;
                     };
-                    let mut state = family.state.lock();
-                    if state.closed {
+                    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                    let closed_at = Arc::new(Slot::new(None));
+                    let connected = Arc::new(AtomicBool::new(true));
+                    let branch = Arc::new(Branch {
+                        id,
+                        clock: Arc::downgrade(&self.0),
+                        group: Arc::downgrade(&group),
+                        closed_at: closed_at.clone(),
+                        connected: connected.clone(),
+                        totals: Default::default(),
+                    });
+                    let Some(commands) =
+                        family.join(source.members[&original].branch.as_ref(), &branch)
+                    else {
                         continue;
-                    }
-                    // A concurrent original-parent ioctl can queue a command
-                    // while this intermediate task holds its group. Consume
-                    // it before copying this task's actual enabled state.
-                    let commands = source.members[&original]
-                        .branch
-                        .as_ref()
-                        .map(|branch| core::mem::take(&mut *branch.commands.lock()))
-                        .unwrap_or_default();
+                    };
                     for (at, request) in commands {
                         source.advance(at);
                         source.members.get_mut(&original).unwrap().control(request);
                         source.sync();
                     }
                     let counter = &source.members[&original];
-                    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
                     let inherited_leader = if original == leader {
                         new_leader = Some(id);
                         id
                     } else {
                         new_leader.unwrap_or(id)
                     };
-                    let closed_at = Arc::new(parking_lot::Mutex::new(None));
-                    let connected = Arc::new(AtomicBool::new(true));
-                    let branch = Arc::new(Branch {
-                        clock: Arc::downgrade(&self.0),
-                        group: Arc::downgrade(&group),
-                        closed_at: closed_at.clone(),
-                        connected: connected.clone(),
-                        totals: Default::default(),
-                        commands: Default::default(),
-                    });
-                    state.branches.push(branch.clone());
                     sampling |= counter.attr.period != 0 && counter.enabled;
                     metadata |= counter.attr.metadata != 0;
                     children.insert(
@@ -418,17 +441,14 @@ impl Clock {
                 }
                 // An unexposed child context owns inherited counters even
                 // though it has no additional descriptor for them.
-                let mut registry = self.0.groups.lock();
-                registry.revision = registry.revision.wrapping_add(1);
-                registry.groups.push(Arc::downgrade(&group));
-                registry.inherited.push(group);
-                self.0.active.store(true, Ordering::Relaxed);
+                self.0.groups.edit(|registry| {
+                    registry.groups.push(Arc::downgrade(&group));
+                    registry.inherited.push(group.clone());
+                });
                 if metadata {
                     self.0.metadata.store(true, Ordering::Relaxed);
                 }
-                if sampling {
-                    self.0.sampling.store(true, Ordering::Relaxed);
-                }
+                self.activate(sampling);
             }
         }
     }
@@ -461,11 +481,13 @@ impl Drop for ClockData {
                 .as_nanos()
                 .min((u64::MAX - 1) as u128) as u64,
         };
-        for group in &self.groups.get_mut().inherited {
-            let mut group = group.lock();
-            group.settle(source);
-            group.detach_all();
-        }
+        self.groups.with_snapshot(|registry| {
+            for group in &registry.inherited {
+                let mut group = group.lock();
+                group.settle(source);
+                group.detach_all();
+            }
+        });
         // Actual task exit notifies through Clock::retire. A weak observer can
         // be the last clock owner under another group's transaction; resource
         // destruction alone must not synchronously re-enter that caller.
