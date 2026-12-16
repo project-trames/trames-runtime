@@ -215,6 +215,38 @@ mod tests {
         out
     }
     #[test]
+    fn pty_high_minor_round_trips_in_statx_and_proc_stat() {
+        let mut v = Vfs::default();
+        for number in [255, 256, 4096, 4999, (1 << 20) - 1] {
+            let device = Device::Pts(17, number).rdev();
+            let mut stat = [0u8; 128];
+            stat[32..40].copy_from_slice(&device.to_le_bytes());
+            let extended = trames_kernel_files::statx::encode(&stat, 0, 0, None, false);
+            assert_eq!(&extended[128..132], &136u32.to_le_bytes());
+            assert_eq!(&extended[132..136], &number.to_le_bytes());
+            v.set_runtime_info(
+                1,
+                RuntimeInfo {
+                    processes: vec![ProcessInfo {
+                        pid: 1,
+                        tgid: 1,
+                        state: 'R',
+                        command: b"ash".to_vec(),
+                        terminal_stat: Some((number, 2)),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+            let data = read(&mut v, b"/proc/1/stat");
+            let fields = core::str::from_utf8(&data).unwrap();
+            assert_eq!(
+                fields.split_whitespace().nth(6).unwrap(),
+                (device as i32).to_string()
+            );
+        }
+    }
+    #[test]
     fn descriptor_limits_and_status_match_dynamic_membership() {
         let mut v = Vfs::default();
         for _ in 0..300 {
@@ -1371,7 +1403,11 @@ impl Device {
             Self::Full => 0x107,
             Self::Random => 0x108,
             Self::Urandom => 0x109,
-            Self::Pts(_, number) => ((136 + number / 256) as u64) << 8 | (number % 256) as u64,
+            // Linux new_encode_dev keeps the slave major fixed. High
+            // minor bits belong above the twelve major bits, also for statx.
+            Self::Pts(_, number) => {
+                0x8800 | u64::from(number & 255) | (u64::from(number & !255) << 12)
+            }
             Self::Ptmx => 0x502,
             Self::Bridge(channel) => 0xf000 + channel as u64,
             Self::Vda => 0xfd00,
@@ -2217,14 +2253,17 @@ impl Vfs {
                 return Ok(regular(value.into_bytes()));
             }
         }
+        if let Some(setting) = trames_kernel_files::terminal::devpts::Setting::at(path) {
+            let value = self.ptys.limits.read(setting);
+            let mode = if setting == trames_kernel_files::terminal::devpts::Setting::Count {
+                0o100444
+            } else {
+                0o100644
+            };
+            return Ok(Some((file(format!("{value}\n").into_bytes()), mode)));
+        }
         if let Some(setting) = trames_kernel_files::pipe::quota::Setting::at(path) {
-            let value = self
-                .next_open
-                .pipe_users
-                .lock()
-                .unwrap()
-                .limits
-                .read(setting);
+            let value = self.next_open.pipe_limits().read(setting);
             return Ok(Some((file(format!("{value}\n").into_bytes()), 0o100644)));
         }
         match path {
@@ -2246,7 +2285,7 @@ impl Vfs {
             b"/sys/class/block" | b"/sys/devices/virtual/block" | b"/sys/devices/virtual/block/vda" |
             b"/sys/devices/virtual/block/vda/vda1" | b"/sys/devices/virtual/block/vda/queue" |
             b"/sys/dev" | b"/sys/dev/block" | b"/dev/block" | b"/proc/fs" | b"/proc/sys" |
-            b"/proc/sys/kernel" | b"/proc/sys/kernel/yama" | b"/proc/sys/kernel/keys" | b"/proc/sys/kernel/random" | b"/proc/sys/fs" | b"/proc/sys/fs/epoll" | b"/proc/sys/vm" | b"/proc/sys/user" | b"/proc/sys/net" |
+            b"/proc/sys/kernel" | b"/proc/sys/kernel/pty" | b"/proc/sys/kernel/yama" | b"/proc/sys/kernel/keys" | b"/proc/sys/kernel/random" | b"/proc/sys/fs" | b"/proc/sys/fs/epoll" | b"/proc/sys/vm" | b"/proc/sys/user" | b"/proc/sys/net" |
             b"/proc/sys/net/core" | b"/proc/sys/net/ipv4" | b"/dev/pts" => return Ok(directory()),
             b"/dev/tty" => return Ok(Some((Content::Terminal, 0o20666))),
             b"/sys/devices/system/cpu/online"|b"/sys/devices/system/cpu/possible"|b"/sys/devices/system/cpu/present"=>return Ok(regular(cpu_topology::list(r.cpu_count).into_bytes())),
@@ -2535,7 +2574,7 @@ impl Vfs {
                             fields[2] = p.group.to_string();
                             fields[3] = p.session.to_string();
                             if let Some((number, foreground)) = p.terminal_stat {
-                                fields[4] = (34816 + number).to_string();
+                                fields[4] = (Device::Pts(0, number).rdev() as i32).to_string();
                                 fields[5] = foreground.to_string();
                             } else {
                                 fields[5] = "-1".into();
@@ -3187,7 +3226,9 @@ impl Vfs {
                 b"root_maxkeys".to_vec(),
                 b"root_maxbytes".to_vec(),
             ],
+            b"/proc/sys/kernel/pty" => vec![b"max".to_vec(), b"nr".to_vec(), b"reserve".to_vec()],
             b"/proc/sys/kernel" => [
+                "pty",
                 "keys",
                 "yama",
                 "ostype",

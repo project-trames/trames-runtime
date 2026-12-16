@@ -95,15 +95,18 @@ impl Limits {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Users {
     pub limits: Arc<Limits>,
     entries: BTreeMap<u32, Weak<User>>,
     sweep: usize,
 }
 impl Users {
+    pub fn find(&self, uid: u32) -> Option<Arc<User>> {
+        self.entries.get(&uid).and_then(Weak::upgrade)
+    }
     pub fn get(&mut self, uid: u32) -> Arc<User> {
-        if let Some(user) = self.entries.get(&uid).and_then(Weak::upgrade) {
+        if let Some(user) = self.find(uid) {
             return user;
         }
         // Amortize cleanup for short-lived UIDs without a fixed user limit.

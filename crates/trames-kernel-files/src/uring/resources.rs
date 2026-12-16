@@ -7,11 +7,14 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Only ring creation consults the uid index. A surviving pin keeps its
 /// original account alive even after the last ring for that user closes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Users(BTreeMap<u32, alloc::sync::Weak<Account>>);
 impl Users {
+    pub fn find(&self, uid: u32) -> Option<Arc<Account>> {
+        self.0.get(&uid).and_then(alloc::sync::Weak::upgrade)
+    }
     pub fn get(&mut self, uid: u32) -> Arc<Account> {
-        if let Some(account) = self.0.get(&uid).and_then(alloc::sync::Weak::upgrade) {
+        if let Some(account) = self.find(uid) {
             return account;
         }
         self.0.retain(|_, user| user.strong_count() != 0);

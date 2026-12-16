@@ -594,6 +594,7 @@ impl MountTable {
 }
 #[derive(Clone)]
 pub(super) struct Table {
+    initial: bool,
     pub(super) user_namespace: UserNamespace,
     pub id: u64,
     // The guest volume (/dev/vda1 at boot) is mounted at this namespace's
@@ -609,8 +610,9 @@ pub(super) struct Table {
     original: Option<alloc::sync::Weak<MountTable>>,
 }
 impl Table {
-    fn new(root: Arc<Mount>, mounts: Vec<Arc<Mount>>) -> Result<Self> {
+    fn new(root: Arc<Mount>, mounts: Vec<Arc<Mount>>, initial: bool) -> Result<Self> {
         Ok(Self {
+            initial,
             root_parent_id: new_mount_id()?,
             user_namespace: UserNamespace::default(),
             id: NEXT_NAMESPACE.fetch_add(1, Ordering::Relaxed),
@@ -627,6 +629,7 @@ impl Table {
         let mut project =
             |mount: &Arc<Mount>| Mount::query_projection(mount.shared.clone(), &mut cache);
         Self {
+            initial: table.initial,
             user_namespace: table.user_namespace.clone(),
             id: table.id,
             root_parent_id: table.root_parent_id,
@@ -887,6 +890,9 @@ impl PathArg for ResolvedPath {
 }
 
 impl Vfs {
+    fn initial_mount_namespace(&self) -> bool {
+        self.mounts.as_ref().is_none_or(|ns| ns.0.borrow().initial)
+    }
     pub(super) fn initialize_mounts(&mut self) -> Result<()> {
         let root = self
             .fs
@@ -970,7 +976,7 @@ impl Vfs {
             })),
         })));
         self.pseudo.borrow_mut().enabled = enabled;
-        let table = Table::new(root.clone(), mounts)?;
+        let table = Table::new(root.clone(), mounts, true)?;
         self.register_mounts(&table.mounts)?;
         self.context.paths.edit(fs_context::Update::Both, |paths| {
             paths.cwd_mount = Some(root.clone());
@@ -1559,7 +1565,7 @@ impl Vfs {
         let mounts: Vec<_> = mounts.iter().map(|m| copies[&m.id].clone()).collect();
         let original_admin = old.admin.clone();
         drop(old);
-        let mut table = Table::new(root, mounts)?;
+        let mut table = Table::new(root, mounts, false)?;
         let _publication = self
             .mount_registry
             .publishing(&original_admin, &table.mounts);
@@ -2113,7 +2119,11 @@ impl Vfs {
                     let parameters =
                         self.mount_parameters(Kind::Devpts, data.unwrap_or_default())?;
                     let options: Vec<_> = parameters.values().map(Vec::as_slice).collect();
-                    let pts = pty::Devpts::new(new_mount_id()?, &options.join(&b','))?;
+                    let pts = pty::Devpts::new(
+                        new_mount_id()?,
+                        &options.join(&b','),
+                        self.initial_mount_namespace(),
+                    )?;
                     let mut fs = pts.fs.clone();
                     fs.owner = self.credentials.user_namespace.clone();
                     fs.super_readonly

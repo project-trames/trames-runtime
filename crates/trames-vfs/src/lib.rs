@@ -1030,7 +1030,7 @@ pub struct Vfs {
     proc_accessed: Cell<bool>,
     proc_refresh: Cell<ProcRefresh>,
     source_observed: Cell<Option<proc_source::Observation>>,
-    ptys: Arc<std::sync::Mutex<BTreeMap<u32, alloc::sync::Weak<Pty>>>>,
+    ptys: Arc<pty::registry::Registry<Pty>>,
     embedding_terminal: Arc<trames_shared::Published<Arc<Pty>>>,
     controlling: trames_shared::Published<Arc<pty::ControllingTerminal>>,
     terminal_task: trames_shared::Published<Arc<dyn pty::TerminalTask>>,

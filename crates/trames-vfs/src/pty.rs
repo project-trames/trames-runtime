@@ -3,12 +3,16 @@
 use super::*;
 use terminal::Terminal;
 mod control;
+pub(crate) mod registry;
 pub use control::{ControllingTerminal, TerminalIo, TerminalSignals, TerminalTask};
+use trames_kernel_files::terminal::devpts;
 mod shared;
 pub use shared::{PtyIo, PtySlaveEndpoint, TerminalAccess};
 
 pub struct Pty {
     pub number: u32,
+    identity: Option<registry::Identity<Pty>>,
+    allocation: Option<alloc::sync::Weak<registry::Number>>,
     pub(super) mount: Option<Arc<mounts::MountData>>,
     pub(super) slave: NodeRef,
     pub(super) io: Arc<PtyIo>,
@@ -45,15 +49,25 @@ impl TerminalSignals for EmbeddingRoute {
 pub struct PtyEnd {
     pub pair: Arc<Pty>,
     pub master: bool,
+    allocation: Option<Arc<registry::Number>>,
     slave: Option<Arc<PtySlaveEndpoint>>,
 }
 impl PtyEnd {
-    pub(super) fn new(pair: Arc<Pty>, master: bool) -> Arc<Self> {
-        let slave = (!master).then(|| PtySlaveEndpoint::open(pair.io.clone()));
+    pub(super) fn open_slave(pair: Arc<Pty>) -> Result<Arc<Self>> {
+        let allocation = pair
+            .allocation
+            .as_ref()
+            .map(|weak| weak.upgrade().ok_or(Errno(5)))
+            .transpose()?;
+        Ok(Self::slave(pair, allocation))
+    }
+    fn slave(pair: Arc<Pty>, allocation: Option<Arc<registry::Number>>) -> Arc<Self> {
+        let slave = Some(PtySlaveEndpoint::open(pair.io.clone(), allocation));
         Arc::new(Self {
             pair,
-            master,
+            master: false,
             slave,
+            allocation: None,
         })
     }
     /// Capture only for an accepted operation. Prepared byte snapshots retain
@@ -72,7 +86,10 @@ impl Drop for PtyEnd {
                 let key = format!("/{}", self.pair.number).into_bytes();
                 let nodes = mount.fs.shared.clone();
                 let slave = self.pair.slave.clone();
+                // A queued unlink still owns its slot until it removes the entry.
+                let allocation = self.allocation.take();
                 mount.fs.namespace.finish(move || {
+                    let _allocation = allocation;
                     let mut fs = nodes.borrow_mut();
                     if fs
                         .paths
@@ -100,6 +117,8 @@ impl Pty {
     pub(crate) fn embedding(slave: NodeRef) -> Arc<Self> {
         Arc::new(Self {
             number: 0,
+            identity: None,
+            allocation: None,
             mount: None,
             slave,
             io: Arc::new(PtyIo::new(0, Terminal::default())),
@@ -190,19 +209,10 @@ impl Vfs {
         Ok(self.descriptor(fd)?.open.borrow().pty.clone())
     }
     pub fn pty_by_id(&self, id: u32) -> Option<Arc<Pty>> {
-        self.ptys
-            .lock()
-            .unwrap()
-            .get(&id)
-            .and_then(alloc::sync::Weak::upgrade)
+        self.ptys.get(id)
     }
     pub fn live_ptys(&self) -> Vec<Arc<Pty>> {
-        self.ptys
-            .lock()
-            .unwrap()
-            .values()
-            .filter_map(alloc::sync::Weak::upgrade)
-            .collect()
+        self.ptys.live()
     }
     pub(super) fn allocate_pty(&mut self, at: &ResolvedPath) -> Result<Arc<PtyEnd>> {
         // A /dev/ptmx device node refers to the devpts mounted beside it;
@@ -230,16 +240,16 @@ impl Vfs {
                 return query.defer();
             }
         }
-        let mut registry = self.ptys.lock().unwrap();
-        let id = (1..4096)
-            .find(|id| registry.get(id).is_none_or(|p| p.strong_count() == 0))
-            .ok_or(Errno(28))?;
+        let pts = mount.as_ref().and_then(|m| m.devpts.as_ref());
+        let charge = self.ptys.limits.acquire(pts.is_none_or(|p| p.initial))?;
+        let identity = self.ptys.reserve().ok_or(Errno(28))?;
+        let id = identity.id;
         let mut tty = Terminal::default();
         tty.window = [0; 8];
         tty.session = 0;
         tty.foreground = 0;
-        let (number, slave) = if let Some(pts) = mount.as_ref().and_then(|m| m.devpts.as_ref()) {
-            pts.allocate_slave(id, &self.credentials)?
+        let (allocation, slave) = if let Some(pts) = pts {
+            pts.allocate_slave(id, &self.credentials, charge)?
         } else {
             let path = format!("/dev/pts/{id}").into_bytes();
             let pseudo = self.pseudo.borrow();
@@ -254,10 +264,12 @@ impl Vfs {
             let node = cached.finish();
             node.borrow_mut().uid = self.credentials.fsuid;
             node.borrow_mut().gid = 5;
-            (id, node)
+            (registry::Number::compatibility(charge, id), node)
         };
         let pair = Arc::new(Pty {
-            number,
+            number: allocation.value,
+            identity: Some(identity),
+            allocation: Some(Arc::downgrade(&allocation)),
             mount: mount.map(|m| m.shared.clone()),
             slave,
             io: Arc::new(PtyIo::new(id, tty)),
@@ -267,11 +279,16 @@ impl Vfs {
             host_signals: AtomicU64::new(0),
             embedding_route: None,
         });
-        registry.insert(id, Arc::downgrade(&pair));
+        pair.identity.as_ref().unwrap().publish(&pair);
         if let Some(task) = self.terminal_task() {
             pair.bind_signal_route(task);
         }
-        Ok(PtyEnd::new(pair, true))
+        Ok(Arc::new(PtyEnd {
+            pair,
+            master: true,
+            slave: None,
+            allocation: Some(allocation),
+        }))
     }
     /// TIOCGPTPEER follows the master's devpts identity even after chroot or
     /// lazy unmount, rather than reopening a path in the caller's namespace.
@@ -342,7 +359,7 @@ pub(super) fn peer_descriptor(
                 ofd_records: Default::default(),
                 node: Some(node),
                 pipe: None,
-                pty: Some(PtyEnd::new(end.pair.clone(), false)),
+                pty: Some(PtyEnd::slave(end.pair.clone(), end.allocation.clone())),
                 local: None,
                 bridge: None,
                 kernel_log: None,
@@ -360,7 +377,10 @@ pub(super) fn peer_descriptor(
 /// remain guest-wide so controlling terminals cannot alias across containers.
 pub(super) struct Devpts {
     pub fs: FsHandle,
-    options: SharedCell<DevptsOptions>,
+    options: trames_shared::state::Slot<DevptsOptions>,
+    numbers: Arc<registry::Numbers>,
+    sweep: core::sync::atomic::AtomicUsize,
+    initial: bool,
     device: u64,
 }
 use trames_kernel_files::terminal::devpts::DevptsOptions;
@@ -383,10 +403,10 @@ impl Devpts {
             .ok_or(Errno(5))?;
         let _metadata = ptmx.metadata.for_caller()?;
         ptmx.borrow_mut().mode = 0o20000 | options.ptmxmode;
-        *self.options.borrow_mut() = options;
+        self.options.replace(options);
         Ok(())
     }
-    pub fn new(device: u64, data: &[u8]) -> Result<Self> {
+    pub fn new(device: u64, data: &[u8], initial: bool) -> Result<Self> {
         let options = Self::options(data)?;
         let ptmxmode = options.ptmxmode;
         let out = Self {
@@ -399,7 +419,10 @@ impl Devpts {
                 disk: None,
                 volume: None,
             }),
-            options: SharedCell::new(options),
+            options: trames_shared::state::Slot::new(options),
+            numbers: Arc::default(),
+            sweep: Default::default(),
+            initial,
             device,
         };
         out.node(b"/".to_vec(), Content::Directory, 0o40755, 0, 0);
@@ -412,13 +435,20 @@ impl Devpts {
         );
         Ok(out)
     }
-    fn allocate_slave(&self, id: u32, credentials: &Credentials) -> Result<(u32, NodeRef)> {
+    fn allocate_slave(
+        &self,
+        id: u32,
+        credentials: &Credentials,
+        charge: devpts::Charge,
+    ) -> Result<(Arc<registry::Number>, NodeRef)> {
         let _namespace = self.fs.namespace.for_caller()?;
-        let mut fs = self.fs.borrow_mut();
-        let options = self.options.borrow();
-        let number = (0..options.max)
-            .find(|number| !fs.paths.contains_key(format!("/{number}").as_bytes()))
+        let options = self.options.get();
+        let allocation = self
+            .numbers
+            .allocate(charge, options.max)
             .ok_or(Errno(28))?;
+        let number = allocation.value;
+        let mut fs = self.fs.borrow_mut();
         let node = self.insert_node(
             &mut fs,
             format!("/{number}").into_bytes(),
@@ -427,7 +457,7 @@ impl Devpts {
             options.uid.unwrap_or(credentials.fsuid),
             options.gid.unwrap_or(credentials.fsgid),
         );
-        Ok((number, node))
+        Ok((allocation, node))
     }
     fn node(&self, path: Vec<u8>, content: Content, mode: u32, uid: u32, gid: u32) -> NodeRef {
         self.insert_node(&mut self.fs.borrow_mut(), path, content, mode, uid, gid)
@@ -467,7 +497,13 @@ impl Devpts {
             xattrs: BTreeMap::new(),
             seals: None,
         }));
-        fs.inodes.retain(|n| n.strong_count() != 0);
+        // Amortize collection for large devpts instances and churn. The
+        // namespace writer serializes insertions and the sweep watermark.
+        if fs.inodes.len() >= self.sweep.load(Ordering::Relaxed) {
+            fs.inodes.retain(|n| n.strong_count() != 0);
+            self.sweep
+                .store(fs.inodes.len().saturating_mul(2).max(32), Ordering::Relaxed);
+        }
         fs.inodes.push(Arc::downgrade(&node));
         fs.paths.insert(path, node.clone());
         node
@@ -578,6 +614,84 @@ mod tests {
             Some(b"newinstance,mode=0620,ptmxmode=0666,gid=5,max=2"),
         )
         .unwrap();
+    }
+    #[test]
+    fn pty_sysctls_count_live_endpoints_and_honor_mount_origin() {
+        let mut v = Vfs::default();
+        v.set_runtime_info(1, RuntimeInfo::default());
+        mount(&mut v, b"/initial");
+        let max = v
+            .open_at(AT_FDCWD, b"/proc/sys/kernel/pty/max", 2, 0)
+            .unwrap();
+        let reserve = v
+            .open_at(AT_FDCWD, b"/proc/sys/kernel/pty/reserve", 2, 0)
+            .unwrap();
+        let nr = v
+            .open_at(AT_FDCWD, b"/proc/sys/kernel/pty/nr", 0, 0)
+            .unwrap();
+        assert_eq!(
+            v.open_at(AT_FDCWD, b"/proc/sys/kernel/pty/nr", 2, 0),
+            Err(Errno(13))
+        );
+        assert_eq!(v.pread(max, 32, 0).unwrap(), b"4096\n");
+        assert_eq!(v.pread(reserve, 32, 0).unwrap(), b"1024\n");
+        assert_eq!(v.pread(nr, 32, 0).unwrap(), b"0\n");
+        assert_eq!(v.pwrite(max, b"3", 0), Ok(1));
+        assert_eq!(v.pwrite(reserve, b"1", 0), Ok(1));
+        let mut child = v.clone();
+        child.unshare_mounts().unwrap();
+        mount(&mut child, b"/private");
+        let m = child.open_at(AT_FDCWD, b"/private/ptmx", 2, 0).unwrap();
+        assert_eq!(
+            child.open_at(AT_FDCWD, b"/private/ptmx", 2, 0),
+            Err(Errno(28))
+        );
+        let n = child.open_at(AT_FDCWD, b"/initial/ptmx", 2, 0).unwrap();
+        assert_eq!(v.pread(nr, 32, 0).unwrap(), b"2\n");
+        assert_eq!(v.open_at(AT_FDCWD, b"/initial/ptmx", 2, 0), Err(Errno(28)));
+        let pair = child.pty(m).unwrap().unwrap().pair.clone();
+        pair.locked.store(false, Ordering::Relaxed);
+        let peer = child.open_pty_peer(m, 2).unwrap();
+        let retained = child.pty(peer).unwrap().unwrap().slave_endpoint().unwrap();
+        for fd in [n, m, peer] {
+            child.close(fd).unwrap();
+        }
+        assert_eq!(v.pread(nr, 32, 0).unwrap(), b"1\n");
+        drop(retained);
+        assert_eq!(v.pread(nr, 32, 0).unwrap(), b"0\n");
+        assert!(!pair.master_alive.load(Ordering::Relaxed));
+        child.unshare_user().unwrap();
+        assert_eq!(child.pwrite(max, b"4", 0), Err(Errno(13)));
+    }
+    #[test]
+    fn pty_indices_can_exceed_default_policy_and_reuse_holes() {
+        let registry = Arc::new(registry::Registry::<usize>::default());
+        let numbers = Arc::new(registry::Numbers::default());
+        registry
+            .limits
+            .write(devpts::Setting::Max, b"6000", 0)
+            .unwrap();
+        let mut opens: Vec<_> = (0..5000)
+            .map(|i| {
+                let id = registry.reserve().unwrap();
+                let number = numbers
+                    .allocate(registry.limits.acquire(true).unwrap(), 5000)
+                    .unwrap();
+                assert_eq!((id.id, number.value), (i + 1, i));
+                (id, number)
+            })
+            .collect();
+        assert!(numbers
+            .allocate(registry.limits.acquire(true).unwrap(), 5000)
+            .is_none());
+        drop(opens.swap_remove(4444));
+        let n = numbers
+            .allocate(registry.limits.acquire(true).unwrap(), 5000)
+            .unwrap();
+        assert_eq!(n.value, 4444);
+        assert_eq!(registry.reserve().unwrap().id, 4445);
+        drop((n, opens));
+        assert_eq!(registry.limits.read(devpts::Setting::Count), 0);
     }
     #[test]
     fn worker_devpts_open_defers_task_transitions_and_rolls_back_failed_creation() {
@@ -1178,23 +1292,17 @@ mod tests {
         drop(pa);
         v.close(a).unwrap();
         assert_eq!(v.stat_at(AT_FDCWD, b"/pts-a/0"), Err(Errno(2)));
-        let again = v.open_at(AT_FDCWD, b"/pts-a/ptmx", 2, 0).unwrap();
-        assert_eq!(v.pty(again).unwrap().unwrap().pair.number, 0);
-        assert!(!v
-            .pty(sa)
-            .unwrap()
-            .unwrap()
-            .pair
-            .master_alive
-            .load(core::sync::atomic::Ordering::Relaxed));
-        // Linux reuses the slave inode with its local number. Retained FDs
-        // still refer to the old, unlinked object, never the replacement PTY.
+        // Closing the master unlinks the node. The open peer still owns
+        // the index until final release, unlike a retained metadata reference.
+        assert_eq!(v.open_at(AT_FDCWD, b"/pts-a/ptmx", 2, 0), Err(Errno(28)));
+        let old = v.pty(sa).unwrap().unwrap().pair.clone();
+        assert!(!old.master_alive.load(core::sync::atomic::Ordering::Relaxed));
         assert_eq!(v.stat_fd(sa).unwrap()[8..16], 3u64.to_le_bytes());
         assert_eq!(v.stat_fd(sa).unwrap()[20..24], 0u32.to_le_bytes());
-        assert!(!Arc::ptr_eq(
-            &v.pty(sa).unwrap().unwrap().pair,
-            &v.pty(again).unwrap().unwrap().pair
-        ));
+        v.close(sa).unwrap();
+        let again = v.open_at(AT_FDCWD, b"/pts-a/ptmx", 2, 0).unwrap();
+        assert_eq!(v.pty(again).unwrap().unwrap().pair.number, 0);
+        assert_ne!(old.id, v.pty(again).unwrap().unwrap().pair.id);
         v.close(other).unwrap();
     }
     #[test]

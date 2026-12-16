@@ -22,6 +22,7 @@ mod epoll;
 mod file_cache;
 #[path = "../../../../crates/trames-vfs/src/fs_context/registry.rs"]
 mod fs_registry;
+use trames_kernel::files::terminal::devpts;
 mod identity;
 mod locals;
 mod memory;
@@ -36,6 +37,8 @@ mod packet;
 mod pending;
 #[path = "../../../../crates/trames-vfs/src/file_data/position.rs"]
 mod position;
+#[path = "../../../../crates/trames-vfs/src/pty/registry.rs"]
+mod pty_registry;
 #[path = "../../../../crates/trames-memory/src/region_layout.rs"]
 mod region_layout;
 #[path = "../../../../crates/trames-vfs/src/resource_io.rs"]
@@ -135,6 +138,7 @@ pub extern "C" fn kernel_probe() -> u32 {
     arena::isolated(store_transactions);
     arena::isolated(mount_publication);
     arena::isolated(fs_registry);
+    arena::isolated(pty_registry);
     arena::isolated(cache::file);
     arena::isolated(cache::shmem);
     arena::isolated(epoll::admission);
@@ -2942,6 +2946,31 @@ fn file_position() {
     assert_eq!(file.snapshot(), 43);
 }
 
+fn pty_registry() {
+    use alloc::sync::Arc;
+    use devpts::Setting::*;
+    use pty_registry::{Number, Numbers, Registry};
+    let registry = Arc::new(Registry::<u32>::default());
+    let pair = Arc::new(13);
+    registry.embed(&pair);
+    let ticket = registry.reserve().unwrap();
+    assert!(registry.get(ticket.id).is_none());
+    ticket.publish(&pair);
+    assert_eq!(registry.live().len(), 2);
+    let limits = &registry.limits;
+    limits.write(Max, b"3", 0).unwrap();
+    let pool = Arc::new(Numbers::default());
+    let first = pool.allocate(limits.acquire(true).unwrap(), 1).unwrap();
+    assert_eq!(first.value, 0);
+    assert!(pool.allocate(limits.acquire(true).unwrap(), 1).is_none());
+    assert_eq!(limits.read(Count), 1);
+    let second = Number::compatibility(limits.acquire(true).unwrap(), ticket.id);
+    assert!(limits.acquire(true).is_err());
+    drop((first, second, ticket));
+    assert_eq!(limits.read(Count), 0);
+    assert_eq!(registry.live().len(), 1);
+    assert_eq!(registry.reserve().unwrap().id, 1);
+}
 fn fs_registry() {
     use core::cell::Cell;
     use trames_shared::state::Slot;

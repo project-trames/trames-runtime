@@ -46,18 +46,39 @@ pub struct DescriptorFactory {
     pub(super) binder: Arc<binder::Contexts>,
 }
 pub(super) struct OpenIds {
-    pub(super) pipe_users: std::sync::Mutex<trames_kernel_files::pipe::quota::Users>,
-    pub(super) uring_users: std::sync::Mutex<trames_kernel_files::uring::resources::Users>,
+    pub(super) pipe_users: trames_shared::state::Catalog<trames_kernel_files::pipe::quota::Users>,
+    pub(super) uring_users:
+        trames_shared::state::Catalog<trames_kernel_files::uring::resources::Users>,
     next: AtomicU64,
     pub(super) epoll_limits: Arc<epoll::quota::Limits>,
     pub(super) epolls: Arc<epoll_graph::Graph>,
+}
+impl OpenIds {
+    // Existing UIDs only need a read. On a miss the original index rechecks
+    // the weak reference before creating an account. No charges in a retry.
+    pub(super) fn pipe_user(&self, uid: u32) -> Arc<trames_kernel_files::pipe::quota::User> {
+        self.pipe_users
+            .inspect(|users| users.find(uid))
+            .unwrap_or_else(|| self.pipe_users.edit(|users| users.get(uid)))
+    }
+    pub(super) fn pipe_limits(&self) -> Arc<trames_kernel_files::pipe::quota::Limits> {
+        self.pipe_users.inspect(|users| users.limits.clone())
+    }
+    pub(super) fn uring_user(
+        &self,
+        uid: u32,
+    ) -> Arc<trames_kernel_files::uring::resources::Account> {
+        self.uring_users
+            .inspect(|users| users.find(uid))
+            .unwrap_or_else(|| self.uring_users.edit(|users| users.get(uid)))
+    }
 }
 impl Default for OpenIds {
     fn default() -> Self {
         Self {
             next: AtomicU64::new(1),
             uring_users: Default::default(),
-            pipe_users: Default::default(),
+            pipe_users: trames_shared::state::Catalog::new(Default::default()),
             epoll_limits: Arc::default(),
             epolls: Arc::default(),
         }
@@ -595,6 +616,36 @@ impl DescriptorFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn racing_first_open_shares_charges_and_keeps_original_limits() {
+        let ids = Arc::new(OpenIds::default());
+        let policy = ids.pipe_limits();
+        let gate = Arc::new(std::sync::Barrier::new(8));
+        let jobs: Vec<_> = (0..8)
+            .map(|_| {
+                let (ids, gate) = (ids.clone(), gate.clone());
+                std::thread::spawn(move || {
+                    gate.wait();
+                    (ids.pipe_user(55), ids.uring_user(55))
+                })
+            })
+            .collect();
+        let accounts: Vec<_> = jobs.into_iter().map(|j| j.join().unwrap()).collect();
+        for (p, r) in &accounts {
+            assert!(Arc::ptr_eq(p, &ids.pipe_user(55)));
+            assert!(Arc::ptr_eq(r, &ids.uring_user(55)));
+            assert!(!Arc::ptr_eq(p, &ids.pipe_user(56)));
+            assert!(!Arc::ptr_eq(r, &ids.uring_user(56)));
+        }
+        let pin = accounts[0].1.charge(0, 4096, 4096).unwrap();
+        let old = Arc::downgrade(&accounts[0].0);
+        drop(accounts);
+        assert!(old.upgrade().is_none());
+        assert!(ids.uring_user(55).charge(0, 1, 4096).is_err());
+        drop(pin);
+        assert!(ids.uring_user(55).charge(0, 1, 4096).is_ok());
+        assert!(Arc::ptr_eq(&policy, &ids.pipe_limits()));
+    }
     #[test]
     fn netlink_namespace_targets_use_actual_shared_namespace_ofds_and_original_credentials() {
         use linux_namespace::{NamespaceHandle, CLONE_NEWNET};

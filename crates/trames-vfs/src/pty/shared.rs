@@ -93,14 +93,18 @@ pub struct PtyIo {
 /// Aliases clone this Arc; independently opening a slave creates another end.
 /// Byte/poll snapshots keep only PtyIo and never count as slave opens.
 pub struct PtySlaveEndpoint {
+    _allocation: Option<Arc<registry::Number>>,
     io: Arc<PtyIo>,
 }
 impl PtySlaveEndpoint {
-    pub(super) fn open(io: Arc<PtyIo>) -> Arc<Self> {
+    pub(super) fn open(io: Arc<PtyIo>, allocation: Option<Arc<registry::Number>>) -> Arc<Self> {
         io.slaves.fetch_add(1, Ordering::Relaxed);
         io.slave_opened.store(true, Ordering::Relaxed);
         io.notify();
-        Arc::new(Self { io })
+        Arc::new(Self {
+            io,
+            _allocation: allocation,
+        })
     }
 }
 impl Drop for PtySlaveEndpoint {

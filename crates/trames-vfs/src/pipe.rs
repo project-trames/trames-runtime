@@ -23,7 +23,7 @@ impl Pipe {
         caps: Privileges,
         flags: u32,
     ) -> Result<Self> {
-        let user = ids.pipe_users.lock().unwrap().get(uid);
+        let user = ids.pipe_user(uid);
         let mut data = PipeData::charged(user, caps)?;
         if flags & trames_kernel_files::pipe::watch::FLAG != 0 {
             data.enable_notifications();
@@ -130,12 +130,7 @@ impl PipeEnd {
             return Ok(None);
         }
         let data = pipe.data.clone();
-        let user = vfs
-            .next_open
-            .pipe_users
-            .lock()
-            .unwrap()
-            .get(vfs.credentials.uid);
+        let user = vfs.next_open.pipe_user(vfs.credentials.uid);
         let admission =
             data.lock()
                 .unwrap()
@@ -298,7 +293,7 @@ mod tests {
         use trames_kernel_files::pipe::quota::Setting;
         let mut v = Vfs::default();
         v.credentials = Credentials::user(1001, 1001);
-        let policy = v.next_open.pipe_users.lock().unwrap().limits.clone();
+        let policy = v.next_open.pipe_limits();
         policy.write(Setting::Hard, b"16", 0).unwrap();
         v.set_descriptor_limit(4);
         assert_eq!(v.pipe(0), Err(Errno(24)));

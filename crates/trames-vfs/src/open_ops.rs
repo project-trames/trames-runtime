@@ -247,7 +247,8 @@ impl Vfs {
                     mount.writable_data(node)?;
                 }
                 if let Some(
-                    control @ (sysctl::Control::UserNamespaces(..)
+                    control @ (sysctl::Control::Pty(..)
+                    | sysctl::Control::UserNamespaces(..)
                     | sysctl::Control::UtsName(..)
                     | sysctl::Control::Namei(..)
                     | sysctl::Control::OverflowId(..)),
@@ -695,14 +696,18 @@ impl Vfs {
                 Content::Device(pseudo::Device::Ptmx) => Some(self.allocate_pty(&p)?),
                 Content::Device(pseudo::Device::Pts(id, _)) => {
                     let pair = self.pty_by_id(id).ok_or(Errno(5))?;
-                    if pair.locked.load(core::sync::atomic::Ordering::Relaxed)
+                    // A retained devpts inode must never reopen a new pair
+                    // that happens to have recycled the same scheduler ID.
+                    if ((pair.private() || p.mount.as_ref().is_some_and(|m| m.devpts.is_some()))
+                        && !Arc::ptr_eq(&node, &pair.slave))
+                        || pair.locked.load(core::sync::atomic::Ordering::Relaxed)
                         || !pair
                             .master_alive
                             .load(core::sync::atomic::Ordering::Relaxed)
                     {
                         return Err(Errno(5));
                     }
-                    Some(PtyEnd::new(pair, false))
+                    Some(PtyEnd::open_slave(pair)?)
                 }
                 Content::Terminal => match self.controlling_terminal() {
                     None => return Err(Errno(6)),
@@ -714,7 +719,7 @@ impl Vfs {
                         {
                             return Err(Errno(6));
                         }
-                        Some(PtyEnd::new(pair, false))
+                        Some(PtyEnd::open_slave(pair)?)
                     }
                 },
                 _ => None,

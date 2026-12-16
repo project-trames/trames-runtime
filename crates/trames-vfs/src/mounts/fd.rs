@@ -165,6 +165,7 @@ impl MountFdCall {
 }
 
 pub(crate) struct FsContext {
+    initial_mount: bool,
     creator: Credentials,
     owner: UserNamespace,
     kind: Kind,
@@ -362,6 +363,7 @@ impl Vfs {
         self.anonymous(
             if flags == 1 { O_CLOEXEC } else { 0 },
             events::Anonymous::FsContext(Arc::new(FsContext {
+                initial_mount: self.initial_mount_namespace(),
                 creator: self.credentials.clone(),
                 owner: self.credentials.user_namespace.clone(),
                 kind,
@@ -407,6 +409,7 @@ impl Vfs {
         self.anonymous(
             if flags & 1 != 0 { O_CLOEXEC } else { 0 },
             events::Anonymous::FsContext(Arc::new(FsContext {
+                initial_mount: self.initial_mount_namespace(),
                 creator: self.credentials.clone(),
                 owner: mount.fs.owner.clone(),
                 kind: mount.kind,
@@ -840,7 +843,8 @@ impl Vfs {
                         (fs, root, b"/".to_vec())
                     }
                     Kind::Devpts => {
-                        let pts = Arc::new(pty::Devpts::new(new_mount_id()?, &data)?);
+                        let pts =
+                            Arc::new(pty::Devpts::new(new_mount_id()?, &data, ctx.initial_mount)?);
                         let mut fs = pts.fs.clone();
                         fs.owner = ctx.owner.clone();
                         fs.super_readonly

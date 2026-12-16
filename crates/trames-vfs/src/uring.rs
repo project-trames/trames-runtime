@@ -760,8 +760,7 @@ impl Vfs {
         let account = if self.credentials.has_cap(capabilities::IPC_LOCK) {
             None
         } else {
-            let mut users = self.next_open.uring_users.lock().unwrap();
-            Some(users.get(self.credentials.uid))
+            Some(self.next_open.uring_user(self.credentials.uid))
         };
         Ok(UringPreparation {
             address_space: 0,

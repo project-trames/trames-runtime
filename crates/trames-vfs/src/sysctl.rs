@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original environment sysctl capabilities; no coordinator or service task.
 use super::*;
+use trames_kernel_files::terminal::devpts;
 use trames_kernel_files::{keyrings::Setting as KeySetting, pipe::quota as pipe_quota};
 pub(super) const PTRACE_SCOPE: &[u8] = b"/proc/sys/kernel/yama/ptrace_scope";
 use user_namespace::NamespaceKind;
@@ -56,6 +57,7 @@ pub(super) enum Control {
     Namei(Protection, Arc<NameiPolicy>),
     KeyLimit(KeySetting, Arc<KeyRegistry>),
     MountMax(Arc<mounts::MountPolicy>),
+    Pty(devpts::Setting, Arc<devpts::Limits>),
     Pipe(pipe_quota::Setting, Arc<pipe_quota::Limits>),
     TaskIo {
         task: Arc<dyn ProcTask>,
@@ -94,7 +96,9 @@ impl Control {
             Self::UserNamespaces(owner, ..) => {
                 owner.capable(credentials, capabilities::SYS_RESOURCE)
             }
-            Self::Pipe(..)
+            Self::Pty(devpts::Setting::Count, _) => false,
+            Self::Pty(..)
+            | Self::Pipe(..)
             | Self::KeyLimit(..)
             | Self::OverflowId(..)
             | Self::MountMax(_)
@@ -115,6 +119,12 @@ impl Control {
     }
     pub fn read(&self, offset: u64, count: usize, caller: &Vfs) -> Result<Vec<u8>> {
         let value = match self {
+            Self::Pty(setting, limits) => {
+                if offset != 0 {
+                    return Ok(Vec::new());
+                }
+                limits.read(*setting)
+            }
             Self::Pipe(setting, limits) => {
                 if offset != 0 {
                     return Ok(Vec::new());
@@ -202,6 +212,12 @@ impl Control {
         let credentials = &caller.credentials;
         let tgid = caller.lock_owner;
         let n = match self {
+            Self::Pty(setting, limits) => {
+                if !self.authorized(credentials, tgid) {
+                    return Err(Errno(13));
+                }
+                limits.write(*setting, bytes, offset)
+            }
             Self::Epoll(limit) => {
                 if !self.authorized(credentials, tgid) {
                     return Err(Errno(13));
@@ -477,12 +493,13 @@ impl Vfs {
         {
             Some(Control::KeyLimit(setting, self.key_registry()))
         } else if let Some(setting) =
+            devpts::Setting::at(path.as_ref()).filter(|_| self.uses_pseudo(path))
+        {
+            Some(Control::Pty(setting, self.ptys.limits.clone()))
+        } else if let Some(setting) =
             pipe_quota::Setting::at(path.as_ref()).filter(|_| self.uses_pseudo(path))
         {
-            Some(Control::Pipe(
-                setting,
-                self.next_open.pipe_users.lock().unwrap().limits.clone(),
-            ))
+            Some(Control::Pipe(setting, self.next_open.pipe_limits()))
         } else if path.as_ref() == b"/proc/sys/fs/mount-max" && self.uses_pseudo(path) {
             Some(Control::MountMax(self.pseudo.borrow().mount_policy.clone()))
         } else if self.uses_pseudo(path) && path.as_ref() == epoll::quota::PATH {

@@ -379,7 +379,7 @@ impl Vfs {
             let pair = Pty::embedding(slave);
             self.embedding_terminal.get_or_publish(|| pair).clone()
         };
-        self.ptys.lock().unwrap().insert(0, Arc::downgrade(&pair));
+        self.ptys.embed(&pair);
         self.set_controlling_terminal(Some(0))
             .expect("embedding terminal");
         if self.node(b"/dev/tty").is_err() {
@@ -423,7 +423,7 @@ impl Vfs {
                             ofd_records: Default::default(),
                             node: None,
                             pipe: None,
-                            pty: Some(pty::PtyEnd::new(pair.clone(), false)),
+                            pty: Some(pty::PtyEnd::open_slave(pair.clone())?),
                             local: None,
                             bridge: None,
                             kernel_log: None,
