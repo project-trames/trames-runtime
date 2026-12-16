@@ -197,6 +197,8 @@
 
 [第 373 批](../validation/common-kernel-hosted-advisory-locks-20261216.md)POSIX 与 OFD 文件锁共用授锁规则，移除每个 inode 1024 个区间的限制。两个裸目标各剩 59 条 VFS 诊断。
 
+[第 374 批](../validation/common-kernel-hosted-live-tcp-20261216.md)VFS 移除独立 TCP 缓存和互斥锁。生产网络栈在两个裸目标通过 TCP 和 UDP 回环，完整构建各剩 58 条 VFS 诊断。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
