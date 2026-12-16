@@ -566,6 +566,8 @@
 
 **第三百二十三批进度**见 [通用内核的进程资源策略与虚拟地址空间限额](../validation/common-kernel-hosted-vm-limits-20261216.md)。把原 VFS 的内存策略和 Hosted 的虚拟空间检查移进通用内核。ARM 动态 Guest 删除独立的限额初始化循环，支持跨 fork、vfork、exec 的 RLIMIT_AS。
 
+**第三百二十四批进度**见 [两种部署共用 ELF 映射计划](../validation/common-kernel-hosted-elf-loads-20261216.md)。原 Hosted 装载器与 ARM 动态 Guest 使用同一份 PT_LOAD 映射计划，处理页覆盖、文件偏移、隐含读权限和 BSS。
+
 **开发分支**为 `codex/common-kernel`，覆盖通用内核迁移和 Vulkan 接入。从 Runtime 最新 `main` 开始，涉及配套产品时在对应仓库沿用同名分支。每批验证通过后及时合回各自的 `main`，同步配套 Runtime 引用。后续批次从已合入的最新版本继续。
 
 **把所有现有产品迁移到一套通用内核。** 先在现有运行方式下统一实现，再将同一内核编译为虚拟机内的特权映像。在有硬件虚拟化的桌面上，目标是让普通缺页、短系统调用和线程唤醒在 VM 内完成。移动端继续直接在宿主进程里运行同一套内核逻辑。Hosted 和 Guest 只描述内核部署位置。迁移过程中不并行维护两套 Linux 语义。

@@ -97,6 +97,8 @@
 
 [第 323 批](../validation/common-kernel-hosted-vm-limits-20261216.md)由通用内核构造初始资源限额。Hosted 和 ARM 动态 Guest 共用 MemoryPolicy 和 RegionLayout 的虚拟空间计费，去掉 Guest 的独立限额表初始化和基于地址窗口的默认上限。继续拆分原内核的宿主依赖和 ELF 映射实现。
 
+[第 324 批](../validation/common-kernel-hosted-elf-loads-20261216.md)两种部署共用 ELF 映射计划，按程序头顺序处理页覆盖和 BSS。网络继续移植现有 Native、Virtual 和 Hybrid 后端及网络命名空间、路由和过滤功能。网络栈 v2 留待后续迭代。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
