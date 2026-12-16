@@ -109,6 +109,8 @@
 
 [第 329 批](../validation/common-kernel-hosted-namespace-accounting-20261216.md)七类命名空间按资源和祖先创建者计数，移除 VFS 与网络拓扑的重复固定额度。
 
+[第 330 批](../validation/common-kernel-hosted-net-observers-20261216.md)网络和 DNS 复用内核本地就绪队列，独立宿主等待按需创建观察器。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
