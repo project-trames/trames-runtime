@@ -8,76 +8,6 @@ use trames_shared::{io::Read, io::Write};
 use trames_shared::{NativeSocket, SharedFile, MAX_BYTES_OUT, MAX_FDS_OUT};
 use trames_wayland::Server;
 
-/// A live descriptor authority, not an epoch's copied grants. Resolving accepts
-/// one original OFD before native work; closed/reused slots cannot redirect it.
-#[derive(Clone, Default)]
-pub struct WaylandAuth {
-    source: Option<(SharedFiles, alloc::sync::Weak<Services>)>,
-}
-pub struct WaylandGrant {
-    server: Server,
-    token: u64,
-    _file: SharedFd,
-}
-impl WaylandGrant {
-    pub fn connection(&self) -> (Server, u64) {
-        (self.server.clone(), self.token)
-    }
-}
-impl WaylandAuth {
-    /// A namespace switch changes Files lookup, never the native service root.
-    pub fn with_files(&self, files: SharedFiles) -> Self {
-        Self {
-            source: self
-                .source
-                .as_ref()
-                .map(|(_, services)| (files, services.clone())),
-        }
-    }
-    pub fn resolve(&self, fd: u32) -> Result<WaylandGrant> {
-        let (files, services) = self.source.as_ref().ok_or(Errno(95))?;
-        let services = services.upgrade().ok_or(Errno(95))?;
-        let file = files.query_lookup(fd).unwrap_or(Err(Errno(95)))?;
-        let token = if let Some(socket) = &file.open.local {
-            services
-                .registry
-                .lock()
-                .unwrap()
-                .connections
-                .iter()
-                .find(|c| {
-                    !c.xwm && Arc::ptr_eq(&c.local.channel.borrow(), &socket.channel.borrow())
-                })
-                .map(|c| c.token)
-                .ok_or(Errno(9))?
-        } else {
-            let flags = file.open.flags.get();
-            if !fd_can_read(flags) {
-                return Err(Errno(9));
-            }
-            let node = file.open.node.as_ref().ok_or(Errno(19))?.borrow();
-            let Content::File(data) = &node.content else {
-                return Err(Errno(19));
-            };
-            let shared = data.shared_file().ok_or(Errno(95))?;
-            let key = shared.key();
-            drop(node);
-            services
-                .server
-                .snapshot()
-                .wsi_connections
-                .get(&key)
-                .ok_or(Errno(11))?
-                .connection
-        };
-        Ok(WaylandGrant {
-            server: services.server.clone(),
-            token,
-            _file: file,
-        })
-    }
-}
-
 struct Outgoing {
     bytes: Vec<u8>,
     fds: Vec<OwnedFd>,
@@ -375,18 +305,17 @@ impl Services {
                     .map(|b| (b.local.clone(), b.xwm))
                     .collect();
                 for (listener, xwm) in bindings {
-                    let pending: Vec<_> = listener
-                        .listener
-                        .borrow_mut()
-                        .as_mut()
-                        .map(|l| l.pending.drain(..).collect())
-                        .unwrap_or_default();
-                    if !pending.is_empty() {
-                        listener.listen_epoch.fetch_add(1, Ordering::Relaxed);
-                        listener.notify();
-                    }
-                    for local in pending {
-                        if self.registry.lock().unwrap().connections.len() >= 64 {
+                    for local in listener.take_display_clients() {
+                        // Only this elected acceptor can append connections.
+                        // Drop the registry guard before creating OS resources.
+                        if self
+                            .registry
+                            .lock()
+                            .unwrap()
+                            .connections
+                            .try_reserve(1)
+                            .is_err()
+                        {
                             continue;
                         }
                         let [pid, uid, gid] = local.peer_credentials();
@@ -612,9 +541,6 @@ impl Connection {
         self.exports.retain(|(lease, _)| !lease.claimed());
         for _ in 0..16 {
             if self.outgoing.is_none() {
-                if self.exports.len() >= 64 {
-                    break;
-                }
                 match self
                     .local
                     .channel
@@ -636,9 +562,7 @@ impl Connection {
                                     return Err(Errno(9));
                                 }
                                 if let Some(end) = &open.pipe {
-                                    if self.relays.len() >= 64 {
-                                        return Err(Errno(24));
-                                    }
+                                    self.relays.try_reserve(1).map_err(|_| Errno(12))?;
                                     if !end.write || end.read {
                                         return Err(Errno(95));
                                     }
@@ -689,6 +613,9 @@ impl Connection {
             let packet = self.outgoing.as_mut().unwrap();
             if !packet.registered {
                 if !packet.leases.is_empty() {
+                    self.exports
+                        .try_reserve(packet.leases.len())
+                        .map_err(|_| Errno(12))?;
                     match server.retain_exports(self.token, packet.leases.clone()) {
                         Ok(()) => self.exports.extend(packet.leases.drain(..).map(|lease| {
                             let subscription = lease.subscribe(signal);
@@ -734,9 +661,7 @@ impl Connection {
                         let mut rights = Vec::new();
                         for fd in fds {
                             if trames_shared::NativePipe::is_pipe(&fd).map_err(io_errno)? {
-                                if self.relays.len() >= 64 {
-                                    return Err(Errno(24));
-                                }
+                                self.relays.try_reserve(1).map_err(|_| Errno(12))?;
                                 let host =
                                     trames_shared::NativePipe::import(fd).map_err(io_errno)?;
                                 if !host.writable().map_err(io_errno)? {
@@ -833,150 +758,84 @@ impl Connection {
         Ok(())
     }
 }
-impl Vfs {
-    fn clear_stale_x11_endpoints(&mut self) {
-        let Ok(directory) = self.resolve_final(AT_FDCWD, b"/tmp/.X11-unix", false) else {
-            return;
-        };
-        let names =
-            {
-                let fs = directory.mount().map_or(&self.fs, |m| &m.fs).borrow();
-                crate::directory::children(&fs.paths,directory.key()).filter(|(name,node)| {
-                name.starts_with(b"X") && name.len()>1 && name[1..].iter().all(u8::is_ascii_digit)
-                 && matches!(&node.borrow().content,Content::Socket(peer) if !peer.is_live())
-            }).map(|(name,_)|name.to_vec()).collect::<Vec<_>>()
-            };
-        for name in names {
-            let mut socket = b"/tmp/.X11-unix/".to_vec();
-            socket.extend_from_slice(&name);
-            if self.unlink_at(AT_FDCWD, &socket, false).is_err() {
-                continue;
-            }
-            let mut lock = b"/tmp/.".to_vec();
-            lock.extend_from_slice(&name);
-            lock.extend_from_slice(b"-lock");
-            if let Ok(path) = self.resolve_final(AT_FDCWD, &lock, false) {
-                let regular = self
-                    .node(&path)
-                    .is_ok_and(|node| matches!(node.borrow().content, Content::File(_)));
-                if regular {
-                    let _ = self.unlink_at(AT_FDCWD, &lock, false);
-                }
-            }
-        }
+
+impl DisplayService for Services {
+    fn server(&self) -> Server {
+        self.server.clone()
     }
-    pub fn enable_wayland(&mut self, directory: &[u8]) -> Result<Server> {
-        if !directory.starts_with(b"/") || directory.contains(&0) {
-            return Err(Errno(22));
-        }
-        let mut path = Vec::new();
-        for part in directory.split(|c| *c == b'/').filter(|p| !p.is_empty()) {
-            path.push(b'/');
-            path.extend_from_slice(part);
-            match self.mkdir_at(AT_FDCWD, &path, 0o700) {
-                Ok(()) | Err(Errno(17)) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        let services = self.native_services.borrow().clone();
-        let services = match services {
-            Some(services) => services,
-            None => {
-                // A persisted X11 socket without a live endpoint proves its
-                // lock belongs to an earlier session. Linux PIDs restart at 1,
-                // so kill(old_pid,0) alone can mistake a reused PID for Xwayland.
-                self.clear_stale_x11_endpoints();
-                let server = Server::new().map_err(io_errno)?;
-                let services = Services::new(self, server)?;
-                *self.native_services.borrow_mut() = Some(services.clone());
-                services
-            }
-        };
-        // Register the XWM endpoint before the Wayland display: a launcher
-        // connects it first and then execs Xwayland without changing its PID.
-        for (name, xwm) in [
-            (b"/trames-xwm".as_slice(), true),
-            (b"/wayland-0".as_slice(), false),
-        ] {
-            let mut path = path.clone();
-            path.extend_from_slice(name);
-            if services
-                .registry
-                .lock()
-                .unwrap()
-                .bindings
-                .iter()
-                .any(|binding| binding.path == path)
-            {
-                continue;
-            }
-            // Persisted socket inodes have no live endpoint after a cold restart.
-            // Replace only such a stale socket; never replace an ordinary user file.
-            if let Ok(resolved) = self.resolve_final(AT_FDCWD, &path, false) {
-                if let Ok(node) = self.node(&resolved) {
-                    let stale =
-                        matches!(&node.borrow().content,Content::Socket(peer)if !peer.is_live());
-                    if stale {
-                        self.unlink_at(AT_FDCWD, &path, false)?;
-                    }
-                }
-            }
-            let listener = self.new_local(1)?;
-            let mut name = vec![1, 0];
-            name.extend_from_slice(&path);
-            name.push(0);
-            self.local_bind(&listener, &name)?;
-            self.local_listen(&listener, 32)?;
-            let subscription = listener.subscribe(&services.signal);
-            services.registry.lock().unwrap().bindings.push(Binding {
+    fn bound(&self, path: &[u8]) -> bool {
+        self.registry
+            .lock()
+            .unwrap()
+            .bindings
+            .iter()
+            .any(|binding| binding.path == path)
+    }
+    fn bind(&self, path: Vec<u8>, local: Arc<LocalResource>, xwm: bool) -> Result<()> {
+        let subscription = local.subscribe(&self.signal);
+        {
+            let mut registry = self.registry.lock().unwrap();
+            registry.bindings.try_reserve(1).map_err(|_| Errno(12))?;
+            registry.bindings.push(Binding {
                 path,
-                local: listener.core.clone(),
+                local,
                 xwm,
                 _subscription: subscription,
             });
         }
-        let server = services.server.clone();
-        Ok(server)
-    }
-    pub fn dispatch_native_events(&self) {
-        let services = self.native_services.borrow().clone();
-        if let Some(services) = services {
-            services.dispatch();
+        // A client may have arrived between listen and registration.
+        if let Some(owner) = self.me.upgrade() {
+            owner.accept();
         }
+        Ok(())
     }
-    pub fn wayland_server(&self) -> Option<Server> {
-        self.native_services
-            .borrow()
-            .as_ref()
-            .map(|s| s.server.clone())
+    fn local_token(&self, socket: &LocalResource) -> Result<u64> {
+        self.registry
+            .lock()
+            .unwrap()
+            .connections
+            .iter()
+            .find(|c| !c.xwm && c.local.same_display_channel(socket))
+            .map(|c| c.token)
+            .ok_or(Errno(9))
     }
-    pub fn has_native_services(&self) -> bool {
-        self.native_services
-            .borrow()
-            .as_ref()
-            .is_some_and(|services| !services.registry.lock().unwrap().connections.is_empty())
+    fn surface_token(&self, file: &SharedFd) -> Result<u64> {
+        let node = file.open.node.as_ref().ok_or(Errno(19))?.borrow();
+        let Content::File(data) = &node.content else {
+            return Err(Errno(19));
+        };
+        let shared = data.shared_file().ok_or(Errno(95))?;
+        let key = shared.key();
+        drop(node);
+        Ok(self
+            .server
+            .snapshot()
+            .wsi_connections
+            .get(&key)
+            .ok_or(Errno(11))?
+            .connection)
     }
-    /// Only the resource identity and live Files domain cross to a worker.
-    pub fn wayland_auth(&self) -> WaylandAuth {
-        WaylandAuth {
-            source: self
-                .native_services
-                .borrow()
-                .as_ref()
-                .map(|services| (self.shared_files(), Arc::downgrade(services))),
-        }
+    fn connected(&self) -> bool {
+        !self.registry.lock().unwrap().connections.is_empty()
     }
-    pub fn wayland_connection(&self, fd: u32) -> Result<WaylandGrant> {
-        self.wayland_auth().resolve(fd)
+    fn dispatch(&self) {
+        Services::dispatch(self);
+    }
+    #[cfg(unix)]
+    fn event_fd(&self) -> Option<HostFd> {
+        self.events.event_fd().ok()
+    }
+}
+impl Vfs {
+    pub fn enable_wayland(&mut self, directory: &[u8]) -> Result<Server> {
+        self.attach_display(directory, |vfs| {
+            let server = Server::new().map_err(io_errno)?;
+            Ok(Services::new(vfs, server)?)
+        })
     }
     #[cfg(unix)]
     pub fn native_service_event_fd(&self) -> Option<HostFd> {
-        self.native_services
-            .borrow()
-            .as_ref()?
-            .events
-            .event_fd()
-            .ok()
+        self.native_services.get()?.event_fd()
     }
 }
 impl Importer {
@@ -1509,6 +1368,31 @@ mod tests {
         assert!(!relay.pump());
         drop(relay);
         assert_eq!(reader.read(&mut bytes).unwrap(), 0);
+    }
+    #[test]
+    fn original_display_survives_repeated_setup_and_more_than_64_clients() {
+        let mut vfs = Vfs::default();
+        vfs.enable_wayland(b"/run/user/0").unwrap();
+        vfs.attach_display(b"/run/user/0", |_| panic!("duplicate native service"))
+            .unwrap();
+        let auth = vfs.wayland_auth();
+        let mut live = alloc::collections::BTreeSet::new();
+        let mut clients = Vec::new();
+        for _ in 0..72 {
+            let fd = vfs.local_create(1 | O_NONBLOCK, 0).unwrap();
+            let socket = vfs.local_socket(fd).unwrap().unwrap();
+            vfs.local_connect(&socket, b"\x01\x00/run/user/0/wayland-0\0")
+                .unwrap();
+            let id = auth.resolve(fd).unwrap().connection().1;
+            assert!(live.insert(id));
+            clients.push((fd, id));
+        }
+        assert!(vfs.has_native_services());
+        for (fd, id) in clients {
+            assert_eq!(auth.resolve(fd).unwrap().connection().1, id);
+            vfs.close(fd).unwrap();
+            assert!(auth.resolve(fd).is_err());
+        }
     }
     #[test]
     fn live_wayland_authority_resolves_new_connections_and_never_retargets_a_grant() {

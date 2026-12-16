@@ -2,11 +2,14 @@
 //! Owned native image planes shared by video, Vulkan and guest FD resources.
 #![no_std]
 extern crate alloc;
+#[cfg(not(target_os = "none"))]
 extern crate std;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use trames_shared::io;
+#[cfg(not(target_os = "none"))]
 mod resource;
+#[cfg(not(target_os = "none"))]
 pub use resource::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -50,10 +53,20 @@ pub struct ImageInfo {
     pub pitch: u64,
     pub size: u64,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaneLayout {
+    pub object: usize,
+    pub offset: u64,
+    pub pitch: u64,
+    pub width: u32,
+    pub height: u32,
+}
+#[cfg(not(target_os = "none"))]
 pub struct Texture {
     handle: NativeHandle,
     _owner: Arc<dyn Send + Sync>,
 }
+#[cfg(not(target_os = "none"))]
 impl Texture {
     /// # Safety
     /// `handle` is a live, correctly tagged native texture capability. `owner` retains its storage and device;
@@ -78,6 +91,7 @@ impl Texture {
 /// No guest pointer or descriptor-table borrow may be retained by an Image.
 pub unsafe trait Image: Send + Sync {
     fn info(&self) -> ImageInfo;
+    #[cfg(not(target_os = "none"))]
     /// # Safety
     /// `device` contains live platform handles retained by the caller throughout
     /// this call. A successful result independently retains its native resources.
@@ -115,7 +129,9 @@ pub trait ImageFds: Send + Sync {
 mod cpu;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(not(target_os = "none"))]
 mod native;
+#[cfg(not(target_os = "none"))]
 pub use native::Context;
 #[cfg(target_vendor = "apple")]
 pub mod completion;

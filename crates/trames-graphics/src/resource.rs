@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Native capabilities retain platform resources, layout and completion authority.
+#[cfg(unix)]
+use crate::PlaneLayout;
 use alloc::sync::Arc;
 #[cfg(unix)]
 use alloc::vec::Vec;
@@ -157,14 +159,6 @@ pub struct DmaObject {
     pub fd: std::os::fd::OwnedFd,
     pub size: u64,
     pub modifier: u64,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PlaneLayout {
-    pub object: usize,
-    pub offset: u64,
-    pub pitch: u64,
-    pub width: u32,
-    pub height: u32,
 }
 #[cfg(unix)]
 #[derive(Debug)]

@@ -19,15 +19,18 @@ required-features = ["hostfs"]
 
 [dependencies]
 trames-kernel-files = { path = "../trames-kernel-files" }
-trames-platform = { path = "../trames-platform" }
 trames-graphics = { path = "../trames-graphics" }
-trames-wayland = { path = "../trames-wayland" }
-trames-shared = { path = "../trames-shared" }
-trames-memory = { path = "../trames-memory" }
-parking_lot = "=0.12.5"
-sha2 = "=0.10.9"
+trames-shared = { path = "../trames-shared", default-features = false }
+trames-memory = { path = "../trames-memory", default-features = false }
+sha2 = { version = "=0.10.9", default-features = false }
 trames-net = { path = "../trames-net" }
 trames-bridge = { path = "../trames-bridge" }
+
+[target.'cfg(not(target_os = "none"))'.dependencies]
+trames-platform = { path = "../trames-platform" }
+trames-wayland = { path = "../trames-wayland" }
+trames-shared = { path = "../trames-shared", default-features = false, features = ["hosted"] }
+parking_lot = "=0.12.5"
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.190"

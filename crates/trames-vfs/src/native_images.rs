@@ -7,7 +7,8 @@ use trames_shared::io;
 static NEXT_IMAGE_OFD: AtomicU64 = AtomicU64::new(1u64 << 60);
 pub(super) struct ImageFile {
     image: Arc<dyn Image>,
-    export: std::sync::OnceLock<trames_shared::SharedFile>,
+    #[cfg(not(target_os = "none"))]
+    export: trames_shared::Published<trames_shared::SharedFile>,
 }
 impl core::ops::Deref for ImageFile {
     type Target = dyn Image;
@@ -19,6 +20,7 @@ impl ImageFile {
     pub(super) fn image(&self) -> Arc<dyn Image> {
         self.image.clone()
     }
+    #[cfg(not(target_os = "none"))]
     pub(super) fn export(
         &self,
     ) -> io::Result<(trames_platform::fd::OwnedFd, trames_shared::ExportLease)> {
@@ -66,7 +68,8 @@ impl ImageFds for Images {
             host_file: None,
             native_image: Some(Arc::new(ImageFile {
                 image,
-                export: std::sync::OnceLock::new(),
+                #[cfg(not(target_os = "none"))]
+                export: trames_shared::Published::new(),
             })),
             mount_resource: Default::default(),
             mount_use: Default::default(),

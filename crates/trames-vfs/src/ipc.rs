@@ -9,13 +9,14 @@ mod control;
 mod datagram;
 pub use control::LocalConnection;
 pub use datagram::LocalDatagram;
+mod display;
+#[cfg(not(target_os = "none"))]
 mod native;
 pub(super) mod ownership;
 #[cfg(test)]
 mod shared_graph_tests;
 mod shared_rights;
-pub(crate) use native::Services as NativeServices;
-pub use native::{WaylandAuth, WaylandGrant};
+pub use display::{DisplayService, DisplaySession, WaylandAuth, WaylandGrant};
 pub use shared_rights::SharedRights;
 
 #[derive(Clone, Default)]

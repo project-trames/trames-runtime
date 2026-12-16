@@ -2,8 +2,12 @@
 //! VFS descriptor ops; original resource and namespace boundaries.
 use super::*;
 impl Vfs {
+    #[cfg(not(target_os = "none"))]
     pub fn attach_bridge(&mut self, broker: trames_bridge::Broker) {
-        self.bridge = Some(broker);
+        self.attach_bridge_device(Arc::new(broker));
+    }
+    pub fn attach_bridge_device(&mut self, device: Arc<dyn trames_bridge::Device>) {
+        self.bridge = Some(device);
     }
     pub fn bridge_fd(&self, fd: u32) -> bool {
         self.descriptor(fd)

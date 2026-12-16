@@ -4,6 +4,7 @@
 #![no_std]
 extern crate alloc;
 // Hosted adapters still depend on std explicitly. No implicit std prelude.
+#[cfg(not(target_os = "none"))]
 extern crate std;
 use trames_shared::prelude::*;
 pub mod binder;
@@ -149,8 +150,8 @@ use mounts::{Mount, PathArg};
 pub use mounts::{MountNamespace, ResolvedPath, CLONE_NEWNS};
 mod syscall_names;
 pub use ipc::{
-    LocalConnection, LocalDatagram, LocalOperation, LocalReceived, LocalResource, LocalRights,
-    LocalSocket, SharedRights, WaylandAuth, WaylandGrant,
+    DisplayService, DisplaySession, LocalConnection, LocalDatagram, LocalOperation, LocalReceived,
+    LocalResource, LocalRights, LocalSocket, SharedRights, WaylandAuth, WaylandGrant,
 };
 pub use locks::{
     ProcessRecordLocks, RecordFile, RecordLock, RecordLockContext, RecordLockRequest, RecordWait,
@@ -339,7 +340,7 @@ struct SharedOpenDescription {
     pipe: Option<Arc<PipeEnd>>,
     pty: Option<Arc<PtyEnd>>,
     local: Option<Arc<ipc::LocalResource>>,
-    bridge: Option<alloc::sync::Arc<trames_bridge::Connection>>,
+    bridge: Option<alloc::sync::Arc<dyn trames_bridge::Endpoint>>,
     kernel_log: Option<Arc<kernel_log::Kmsg>>,
     notification: Option<Arc<FileClose>>,
 }
@@ -986,7 +987,7 @@ pub struct Vfs {
     task_namespace_publication: OnceCell<Arc<task_namespace::Publication>>,
     query: Option<path_queries::Authority>,
     network: trames_net::Network,
-    native_services: Arc<SharedCell<Option<Arc<ipc::NativeServices>>>>,
+    native_services: Arc<trames_shared::Published<Arc<dyn DisplayService>>>,
     fs: FsHandle,
     fds: DescriptorTable,
     context: FsContext,
@@ -1025,7 +1026,7 @@ pub struct Vfs {
     embedding_terminal: Arc<std::sync::OnceLock<Arc<Pty>>>,
     controlling: std::sync::OnceLock<Arc<pty::ControllingTerminal>>,
     terminal_task: std::sync::OnceLock<Arc<dyn pty::TerminalTask>>,
-    bridge: Option<trames_bridge::Broker>,
+    bridge: Option<Arc<dyn trames_bridge::Device>>,
 }
 impl Clone for Vfs {
     fn clone(&self) -> Self {

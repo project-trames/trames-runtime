@@ -320,6 +320,36 @@ fn native_device_namespace_opens_and_metadata_use_original_shared_nodes() {
 }
 
 #[test]
+fn bridge_opens_follow_files_limit_and_channel_policy_after_reuse() {
+    let mut v = Vfs::default();
+    snapshot(&mut v);
+    let broker = trames_bridge::Broker::default();
+    v.attach_bridge_device(Arc::new(broker.clone()));
+    let path = b"/dev/trames/info";
+    v.set_descriptor_limit(81);
+    let mut fds = Vec::new();
+    while let Ok(fd) = v.open_at(AT_FDCWD, path, 2, 0) {
+        fds.push(fd);
+        assert!(fds.len() <= 81);
+    }
+    assert!(fds.len() > 64);
+    assert_eq!(v.open_at(AT_FDCWD, path, 2, 0), Err(Errno(24)));
+    let recycled = fds.pop().unwrap();
+    v.close(recycled).unwrap();
+    assert_eq!(v.open_at(AT_FDCWD, path, 2, 0), Ok(recycled));
+    v.close(recycled).unwrap();
+    let clipboard = b"/dev/trames/clipboard";
+    assert_eq!(v.open_at(AT_FDCWD, clipboard, 2, 0), Err(Errno(2)));
+    broker
+        .configure(trames_bridge::Policy::default().with_clipboard(true))
+        .unwrap();
+    assert_eq!(v.open_at(AT_FDCWD, clipboard, 2, 0), Ok(recycled));
+    v.close(recycled).unwrap();
+    for fd in fds {
+        v.close(fd).unwrap();
+    }
+}
+#[test]
 fn bridge_source_waits_retain_accepted_ofd_but_snapshots_do_not_keep_connections_alive() {
     struct Wake;
     impl IoWake for Wake {

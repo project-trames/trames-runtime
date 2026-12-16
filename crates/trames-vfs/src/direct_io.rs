@@ -242,7 +242,7 @@ enum ByteResource {
     UnixControl(alloc::sync::Weak<ipc::LocalResource>),
     UnixDatagram(Arc<ipc::channel::Resource>),
     Kmsg(Arc<kernel_log::Kmsg>),
-    Bridge(alloc::sync::Weak<trames_bridge::Connection>),
+    Bridge(alloc::sync::Weak<dyn trames_bridge::Endpoint>),
     PollOnly(Arc<dyn DirectPoll>),
     Event(Arc<EventCounter>),
     Timer(Arc<TimerFd>),
