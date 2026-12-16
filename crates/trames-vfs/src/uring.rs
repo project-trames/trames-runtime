@@ -214,6 +214,7 @@ impl UringFile {
     pub fn readiness(&self, events: u16) -> (u16, [u64; 2]) {
         self.retained().readiness(events)
     }
+    #[cfg(not(target_os = "none"))]
     pub fn native_wait_fds(&self) -> Vec<HostFd> {
         self.retained().native_wait_fds()
     }
@@ -617,6 +618,7 @@ impl Uring {
             .filter_map(|r| r.deadline)
             .min()
     }
+    #[cfg(not(target_os = "none"))]
     pub fn native_wait_fds(&self) -> Vec<HostFd> {
         let state = self.state.lock().unwrap();
         state

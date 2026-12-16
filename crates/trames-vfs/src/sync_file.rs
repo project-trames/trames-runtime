@@ -4,8 +4,8 @@
 //! loop or guest memory borrow is retained; accepted OFDs replace FD relookup.
 use super::*;
 use alloc::sync::Weak;
-use std::sync::Mutex;
 use trames_memory::{CopiedOutput, CpuMemory};
+use trames_shared::state::Catalog;
 use trames_shared::Published;
 #[path = "sync_file_dxg.rs"]
 mod dxg;
@@ -47,13 +47,13 @@ impl Point {
         }
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Timeline {
     value: u32,
     points: Vec<Weak<Point>>,
 }
 enum Kind {
-    Timeline(Mutex<Timeline>),
+    Timeline(Catalog<Timeline>),
     Fence(Vec<Arc<Point>>),
 }
 pub struct File {
@@ -109,7 +109,7 @@ impl File {
             origin,
             identity: trames_memory::new_backing_identity(),
             name: [0; 32],
-            kind: Kind::Timeline(Mutex::default()),
+            kind: Kind::Timeline(Catalog::default()),
             ready: Arc::default(),
             links: Published::new(),
         })
@@ -141,29 +141,30 @@ impl File {
         let Kind::Timeline(state) = &self.kind else {
             unreachable!()
         };
-        let mut state = state.lock().unwrap();
-        state.points.retain(|p| p.strong_count() != 0);
-        if let Some(point) = state
-            .points
-            .iter()
-            .filter_map(Weak::upgrade)
-            .find(|p| p.value == value)
-        {
-            return point;
-        }
-        let point = Arc::new(Point {
-            context: self.identity,
-            origin: self.origin,
-            value,
-            finished: Published::new(),
-            ready: Arc::default(),
-            native: None,
+        let (point, signaled) = state.edit(|state| {
+            state.points.retain(|p| p.strong_count() != 0);
+            if let Some(point) = state
+                .points
+                .iter()
+                .filter_map(Weak::upgrade)
+                .find(|p| p.value == value)
+            {
+                return (point, false);
+            }
+            let point = Arc::new(Point {
+                context: self.identity,
+                origin: self.origin,
+                value,
+                finished: Published::new(),
+                ready: Arc::default(),
+                native: None,
+            });
+            let signaled = !later(value, state.value);
+            if !signaled {
+                state.points.push(Arc::downgrade(&point));
+            }
+            (point, signaled)
         });
-        let signaled = !later(value, state.value);
-        if !signaled {
-            state.points.push(Arc::downgrade(&point));
-        }
-        drop(state);
         if signaled {
             point.finish(1);
         }
@@ -175,22 +176,23 @@ impl File {
         };
         loop {
             let step = amount.min(i32::MAX as u32);
-            let mut state = state.lock().unwrap();
-            state.value = state.value.wrapping_add(step);
-            let value = state.value;
-            let mut finished = Vec::new();
-            state.points.retain(|p| {
-                let Some(point) = p.upgrade() else {
-                    return false;
-                };
-                if !later(point.value, value) {
-                    finished.push(point);
-                    false
-                } else {
-                    true
-                }
+            let finished = state.edit(|state| {
+                state.value = state.value.wrapping_add(step);
+                let value = state.value;
+                let mut finished = Vec::new();
+                state.points.retain(|p| {
+                    let Some(point) = p.upgrade() else {
+                        return false;
+                    };
+                    if !later(point.value, value) {
+                        finished.push(point);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                finished
             });
-            drop(state);
             for point in finished {
                 point.finish(1);
             }
@@ -372,15 +374,11 @@ impl File {
 impl Drop for File {
     fn drop(&mut self) {
         if let Kind::Timeline(state) = &mut self.kind {
-            for point in state
-                .get_mut()
-                .unwrap()
-                .points
-                .iter()
-                .filter_map(Weak::upgrade)
-            {
-                point.finish(-2);
-            }
+            state.with_snapshot(|state| {
+                for point in state.points.iter().filter_map(Weak::upgrade) {
+                    point.finish(-2);
+                }
+            });
         }
     }
 }

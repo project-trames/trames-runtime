@@ -55,6 +55,24 @@ impl TcpPoll {
             socket.native.poll_epoch().unwrap_or([0; 2]),
         ))
     }
+    /// Keep the weak poll capability independent of socket lifetime. A stale
+    /// resident token has no observer and the deciding poll reports POLLNVAL.
+    pub fn subscribe(
+        &self,
+        signal: &Arc<trames_shared::IoSignal>,
+    ) -> Option<trames_shared::IoSubscription> {
+        #[cfg(target_os = "none")]
+        {
+            Some(self.0.upgrade()?.native_readiness().subscribe(signal))
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            Some(trames_shared::IoSubscription::native(
+                self.poll_event_fd().map(Into::into),
+                signal,
+            ))
+        }
+    }
     /// Duplicate the persistent event queue, not the socket. Its registration
     /// does not retain Endpoint, delay FIN or consume socket quota after close.
     /// Both read/write edges wake this queue; poll() drains it and tests only

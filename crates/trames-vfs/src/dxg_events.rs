@@ -2,7 +2,6 @@
 //! Native completions use the existing event hub and retained guest eventfd.
 use super::*;
 use core::sync::atomic::AtomicBool;
-use trames_shared::{HostEvents, HostFd, HostSubscription, IoSignal, IoWake, ReadinessDriver};
 
 pub(super) struct Notification {
     id: usize,
@@ -11,7 +10,10 @@ pub(super) struct Notification {
     event: NativeEvent,
     delivered: AtomicBool,
     signal: Arc<IoSignal>,
+    #[cfg(not(target_os = "none"))]
     attached: Mutex<Vec<(Arc<HostEvents>, HostSubscription)>>,
+    #[cfg(target_os = "none")]
+    registration: Published<Box<dyn Send + Sync>>,
 }
 impl ReadinessDriver for Notification {
     fn refresh(&self) -> trames_shared::io::Result<()> {
@@ -28,11 +30,12 @@ impl ReadinessDriver for Notification {
             let removed = self
                 .owner
                 .upgrade()
-                .and_then(|owner| owner.notifications.lock().unwrap().remove(&self.id));
+                .and_then(|owner| owner.notifications.edit(|entries| entries.remove(&self.id)));
             drop(removed);
         }
         Ok(())
     }
+    #[cfg(not(target_os = "none"))]
     fn attach(&self, events: Arc<HostEvents>) -> trames_shared::io::Result<()> {
         self.refresh()?;
         if self.delivered.load(Ordering::Relaxed) {
@@ -70,15 +73,26 @@ pub(super) fn attach(
             event,
             delivered: AtomicBool::new(false),
             signal: IoSignal::new(0, target),
+            #[cfg(not(target_os = "none"))]
             attached: Mutex::default(),
+            #[cfg(target_os = "none")]
+            registration: Published::new(),
         }
     });
     owner
         .notifications
-        .lock()
-        .unwrap()
-        .insert(source.id, source.clone());
+        .edit(|entries| entries.insert(source.id, source.clone()));
+    #[cfg(target_os = "none")]
+    {
+        let registration = resident_subscription(&*source.completion, &source.signal);
+        let _ = source.registration.set(registration);
+    }
     let driver: Arc<dyn ReadinessDriver> = source.clone();
     source.event.attach_source(Arc::downgrade(&driver));
-    source.refresh().map_err(|_| Errno(5))
+    source.refresh().map_err(|_| {
+        owner
+            .notifications
+            .edit(|entries| entries.remove(&source.id));
+        Errno(5)
+    })
 }

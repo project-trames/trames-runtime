@@ -40,6 +40,7 @@ pub(crate) fn call_accepted(
     {
         return crate::direct::userfault::solo(file, a[1] as u32, a[2], memory);
     }
+    #[cfg(not(target_os = "none"))]
     if let Some(file) = vfs
         .fd_flags_snapshot()
         .descriptor_control(a[0] as u32)?

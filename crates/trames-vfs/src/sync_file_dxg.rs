@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Native GPU points use the existing idle executor's actual event hub.
 use super::*;
+#[cfg(not(target_os = "none"))]
+use std::sync::Mutex;
 use trames_platform::dxg::{Completion, SharedObject};
-use trames_shared::{HostEvents, HostFd, HostSubscription, ReadinessDriver};
 
 #[derive(Clone)]
 pub(crate) struct DxgFence {
@@ -14,7 +15,10 @@ pub(super) struct NativePoint {
     completion: Arc<dyn Completion>,
     pub fence: DxgFence,
     signal: Arc<IoSignal>,
+    #[cfg(not(target_os = "none"))]
     attached: Mutex<Vec<(Arc<HostEvents>, HostSubscription)>>,
+    #[cfg(target_os = "none")]
+    registration: Published<Box<dyn Send + Sync>>,
 }
 impl NativePoint {
     pub(super) fn refresh_status(&self) {
@@ -32,6 +36,7 @@ impl NativePoint {
     }
 }
 impl ReadinessDriver for NativePoint {
+    #[cfg(not(target_os = "none"))]
     fn attach(&self, events: Arc<HostEvents>) -> trames_shared::io::Result<()> {
         self.refresh_status();
         if self
@@ -66,6 +71,7 @@ impl ReadinessDriver for File {
         self.status();
         Ok(())
     }
+    #[cfg(not(target_os = "none"))]
     fn attach(&self, events: Arc<HostEvents>) -> trames_shared::io::Result<()> {
         if let Kind::Fence(points) = &self.kind {
             for point in points {
@@ -97,10 +103,22 @@ impl File {
                     completion,
                     fence: DxgFence { shared, value },
                     signal: IoSignal::new(0, target),
+                    #[cfg(not(target_os = "none"))]
                     attached: Mutex::default(),
+                    #[cfg(target_os = "none")]
+                    registration: Published::new(),
                 }
             })),
         });
+        #[cfg(target_os = "none")]
+        {
+            // Construct both cyclic owners before the provider can wake us.
+            let native = point.native.as_ref().unwrap();
+            let registration =
+                crate::dxg::resident_subscription(&*native.completion, &native.signal);
+            let _ = native.registration.set(registration);
+            native.refresh_status();
+        }
         Self::fence([0; 32], vec![point])
     }
     pub(crate) fn dxg_fence(&self) -> Option<DxgFence> {

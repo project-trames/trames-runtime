@@ -117,7 +117,9 @@ mod signal_reader;
 mod uring_context_tests;
 pub use signal_reader::SignalReader;
 pub use timer_io::TimerFd;
-pub use trames_shared::{HostEvents, HostFd, HostSubscription, Readiness, ReadinessDriver};
+#[cfg(not(target_os = "none"))]
+pub use trames_shared::{HostEvents, HostFd, HostSubscription};
+pub use trames_shared::{Readiness, ReadinessDriver};
 mod epoll;
 pub use epoll::{EpollBlocked, EpollControl, EpollDelivery, EpollObservations, EpollPrepareError};
 mod epoll_graph;

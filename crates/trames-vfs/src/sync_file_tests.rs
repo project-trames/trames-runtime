@@ -138,6 +138,37 @@ fn info(vfs: &Vfs, memory: &mut Memory, fd: u32, count: u32) -> (i32, u32) {
     )
 }
 #[test]
+fn concurrent_observers_share_a_point_and_each_receive_the_same_completion() {
+    let timeline = File::timeline(trames_shared::time::Instant::now());
+    let calls = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+    let observers = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    let point = timeline.point(1);
+                    let seen = calls.clone();
+                    let registration = point.ready.on_completion(Arc::new(move || {
+                        seen.fetch_add(1, Ordering::Relaxed);
+                    }));
+                    (point, registration)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(observers
+        .iter()
+        .all(|(p, _)| Arc::ptr_eq(p, &observers[0].0)));
+    timeline.increment(1);
+    timeline.increment(1);
+    assert_eq!(calls.load(Ordering::Relaxed), 8);
+    assert!(observers.iter().all(|(p, _)| p.status() == 1));
+}
+
+#[test]
 fn merged_points_notify_original_epoll_and_finish_without_a_service() {
     let (mut vfs, mut memory, timeline) = setup();
     let other = vfs.open_at(AT_FDCWD, b"/dev/sw_sync", 2, 0).unwrap();

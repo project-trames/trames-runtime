@@ -566,12 +566,8 @@ impl IoctlControl {
                 let Some(Backend::Dxg { control, .. }) = self.backend.as_mut() else {
                     unreachable!()
                 };
-                let completion = control.completion().unwrap();
                 let mut subscriptions = subscriptions;
-                let fd = completion
-                    .descriptor()
-                    .map(|fd| trames_vfs::HostFd::retained(fd, Arc::new(completion.clone())));
-                subscriptions.push(IoSubscription::native(fd, &signal));
+                control.subscribe_completion(&signal, &mut subscriptions);
                 if control.completion_ready().unwrap_or(true) {
                     signal.notify();
                 }

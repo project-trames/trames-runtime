@@ -7,10 +7,9 @@ use crate::IoSignal;
 #[cfg(test)]
 use crate::IoWake;
 use alloc::sync::Arc;
-#[cfg(feature = "hosted")]
 use alloc::sync::Weak;
 #[cfg(feature = "hosted")]
-use std::{sync::Mutex, sync::OnceLock};
+use std::sync::Mutex;
 
 /// One original resource continuation. Subscription precedes the ready check;
 /// no host thread is retained while waiting for IO credits or writeback.
@@ -78,14 +77,12 @@ type Interests = crate::wake::resident::Interests;
 #[derive(Default)]
 pub struct Readiness {
     queue: Queue<Interests>,
-    #[cfg(feature = "hosted")]
-    driver: OnceLock<Weak<dyn ReadinessDriver>>,
+    driver: crate::Published<Weak<dyn ReadinessDriver>>,
 }
 
-#[cfg(feature = "hosted")]
-/// A shared native adapter attaches its existing event queue to the caller's
-/// idle executor. The resource keeps only a weak reference, never a service
-/// thread or a cycle through the adapter's owned guest endpoint.
+/// External producers publish changes through the original queue. Hosted
+/// adapters can also attach a native event source to the idle executor.
+/// A weak reference avoids a cycle through the adapter's owned endpoint.
 pub trait ReadinessDriver: Send + Sync {
     /// Refresh an actual external source during its consumer's read/poll.
     /// This is never a background timer or a periodic executor scan.
@@ -98,6 +95,7 @@ pub trait ReadinessDriver: Send + Sync {
     fn notification_only(&self) -> bool {
         false
     }
+    #[cfg(feature = "hosted")]
     fn attach(&self, events: Arc<crate::HostEvents>) -> crate::io::Result<()>;
 }
 #[cfg(feature = "hosted")]
@@ -194,7 +192,6 @@ pub struct IoSubscription {
     dynamic: Option<Box<DynamicSource>>,
     retained_signal: Option<Arc<IoSignal>>,
 }
-#[cfg(feature = "hosted")]
 impl Readiness {
     pub fn set_driver(&self, driver: Weak<dyn ReadinessDriver>) {
         if let Some(current) = self.driver.get() {
@@ -237,6 +234,23 @@ impl Readiness {
             retained_signal: None,
         }
     }
+    /// A completion is terminal. Keep the forwarding target and its weak
+    /// registration together until the original operation is retired.
+    pub fn on_completion(
+        self: &Arc<Self>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Box<dyn Send + Sync> {
+        struct Forward(Arc<dyn Fn() + Send + Sync>);
+        impl crate::IoWake for Forward {
+            fn wake_io(&self, _: &Arc<IoSignal>) {
+                (self.0)();
+            }
+        }
+        let target: Arc<dyn crate::IoWake> = Arc::new(Forward(wake));
+        let signal = IoSignal::new(0, Arc::downgrade(&target));
+        Box::new((self.subscribe(&signal).retain_signal(signal), target))
+    }
+
     pub fn subscribe_mutex(self: &Arc<Self>, signal: &Arc<IoSignal>) -> IoSubscription {
         let subscription = self.subscribe(signal);
         self.queue.before_mutex_retry();
@@ -364,6 +378,8 @@ impl IoSubscription {
         self.dynamic = Some(Box::new(DynamicSource::Host(dynamic)));
         self
     }
+}
+impl IoSubscription {
     pub fn notification_external(&self) -> bool {
         self.source
             .as_ref()
@@ -381,11 +397,17 @@ impl IoSubscription {
         {
             return true;
         }
+        #[cfg(not(feature = "hosted"))]
+        {
+            false
+        }
+        #[cfg(feature = "hosted")]
         match self.dynamic.as_deref() {
             Some(DynamicSource::Host(dynamic)) => dynamic.state.lock().unwrap().external,
             _ => self.external,
         }
     }
+    #[cfg(feature = "hosted")]
     pub fn rearm_host(&self) -> crate::io::Result<()> {
         if let Some(error) = &self.host_error {
             return Err(error.raw_os_error().map_or_else(
@@ -617,6 +639,26 @@ mod resource_tests {
         fn wake_io(&self, _: &Arc<IoSignal>) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn terminal_callbacks_are_one_shot_reentrant_and_cancelled_with_their_owner() {
+        let queue = Arc::<Queue>::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let source = Arc::downgrade(&queue);
+        let registration = queue.on_completion(Arc::new(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            source.upgrade().unwrap().notify_atomic();
+        }));
+        let cancelled = queue.on_completion(Arc::new(|| panic!("retired completion")));
+        drop(cancelled);
+        queue.notify_atomic();
+        queue.notify_atomic();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        drop(registration);
+        assert_eq!(Arc::strong_count(&calls), 1);
+        assert_eq!(Arc::strong_count(&queue), 1);
     }
 
     #[test]

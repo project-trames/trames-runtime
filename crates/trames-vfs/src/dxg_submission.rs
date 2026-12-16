@@ -74,8 +74,7 @@ pub(super) fn prepare(
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(2))
             .map_err(|_| Errno(24))?;
         let mapping = Arc::new(Published::new());
-        {
-            let mut objects = file.objects.lock().unwrap();
+        file.objects.edit(|objects| {
             if !matches!(objects.get(&parent), Some(Object::Context { native, .. }) if Arc::ptr_eq(native, &original))
             {
                 return Err(Errno(22));
@@ -85,7 +84,7 @@ pub(super) fn prepare(
                 Object::HwQueue {
                     context: parent,
                     device,
-                    native: info.queue,
+                    native: info.queue.clone(),
                     mapping: mapping.clone(),
                 },
             );
@@ -93,12 +92,13 @@ pub(super) fn prepare(
                 first + 1,
                 Object::Synchronization {
                     parent: first,
-                    native: info.fence,
+                    native: info.fence.clone(),
                     mapping: None,
                     notification: None,
                 },
             );
-        }
+            Ok(())
+        })?;
         control.unpublished.extend([first, first + 1]);
         output.push_scalar(
             address.checked_add(24).ok_or(Errno(14))?,

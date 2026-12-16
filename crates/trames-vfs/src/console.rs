@@ -17,6 +17,7 @@ pub trait ConsoleIo: Send + Sync {
     fn subscribe(&self, _signal: &Arc<IoSignal>) -> Vec<IoSubscription> {
         Vec::new()
     }
+    #[cfg(not(target_os = "none"))]
     fn native_wait_fds(&self, _stream: ConsoleStream) -> Vec<HostFd> {
         Vec::new()
     }
@@ -76,61 +77,99 @@ impl ConsoleIo for ConsoleCallbacks {
     }
 }
 
-#[derive(Default)]
+// Captures can span an entire session. Keep an append-only page index so
+// publishing a short write never copies the accumulated console history.
+// Hosted edits the tail in place. Resident snapshots share all sealed pages.
+#[derive(Clone, Default)]
 struct Bytes {
-    bytes: Vec<u8>,
+    pages: trames_shared::collections::CatalogMap<usize, Arc<Vec<u8>>>,
+    length: usize,
     consumed: usize,
 }
+impl Bytes {
+    const PAGE: usize = trames_memory::PAGE_SIZE as usize;
+    fn append(&mut self, mut input: &[u8]) {
+        while !input.is_empty() {
+            let index = self.length / Self::PAGE;
+            let offset = self.length % Self::PAGE;
+            let count = input.len().min(Self::PAGE - offset);
+            if offset == 0 {
+                self.pages.insert(index, Arc::new(input[..count].to_vec()));
+            } else {
+                let tail = self.pages.get_mut(&index).expect("captured tail");
+                Arc::make_mut(tail).extend_from_slice(&input[..count]);
+            }
+            self.length += count;
+            input = &input[count..];
+        }
+    }
+    fn copy(&self, mut start: usize, end: usize) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(end - start);
+        while start < end {
+            let page = self
+                .pages
+                .get(&(start / Self::PAGE))
+                .expect("captured page");
+            let at = start % Self::PAGE;
+            let count = (end - start).min(page.len() - at);
+            bytes.extend_from_slice(&page[at..at + count]);
+            start += count;
+        }
+        bytes
+    }
+}
 #[derive(Clone, Default)]
-pub struct CapturedBytes(Arc<std::sync::Mutex<Bytes>>);
+pub struct CapturedBytes(Arc<trames_shared::state::Catalog<Bytes>>);
 impl CapturedBytes {
     pub fn snapshot(&self) -> Vec<u8> {
-        self.0.lock().unwrap().bytes.clone()
+        self.0.inspect(|state| state.copy(0, state.length))
     }
     pub fn len(&self) -> usize {
-        self.0.lock().unwrap().bytes.len()
+        self.0.inspect(|state| state.length)
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
     pub fn append(&self, bytes: &[u8]) {
-        self.0.lock().unwrap().bytes.extend_from_slice(bytes);
+        if !bytes.is_empty() {
+            self.0.edit(|state| state.append(bytes));
+        }
     }
     pub fn read(&self, count: usize) -> Vec<u8> {
-        let mut state = self.0.lock().unwrap();
-        let start = state.consumed.min(state.bytes.len());
-        let end = start + count.min(state.bytes.len() - start);
-        let bytes = state.bytes[start..end].to_vec();
-        state.consumed = end;
-        bytes
+        self.0.edit(|state| {
+            let start = state.consumed;
+            let end = start + count.min(state.length - start);
+            let bytes = state.copy(start, end);
+            state.consumed = end;
+            bytes
+        })
     }
 }
 impl From<Vec<u8>> for CapturedBytes {
     fn from(bytes: Vec<u8>) -> Self {
-        Self(Arc::new(std::sync::Mutex::new(Bytes {
-            bytes,
-            consumed: 0,
-        })))
+        let capture = Self::default();
+        capture.append(&bytes);
+        capture
     }
 }
 impl core::fmt::Debug for CapturedBytes {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        self.0.lock().unwrap().bytes.fmt(f)
+        self.snapshot().fmt(f)
     }
 }
 impl<const N: usize> PartialEq<[u8; N]> for CapturedBytes {
     fn eq(&self, other: &[u8; N]) -> bool {
-        self.0.lock().unwrap().bytes.as_slice() == other
+        self.snapshot() == *other
     }
 }
 impl<const N: usize> PartialEq<&[u8; N]> for CapturedBytes {
     fn eq(&self, other: &&[u8; N]) -> bool {
-        self.0.lock().unwrap().bytes.as_slice() == *other
+        self.snapshot() == *other
     }
 }
 impl PartialEq<Vec<u8>> for CapturedBytes {
     fn eq(&self, other: &Vec<u8>) -> bool {
-        self.0.lock().unwrap().bytes == *other
+        self.snapshot() == *other
     }
 }
 
@@ -302,6 +341,7 @@ impl ConsoleIo for NativeConsole {
         let ready = unsafe { libc::poll(&mut fd, 1, 0) };
         (if ready > 0 { fd.revents as u16 } else { 0 }, [epoch; 2])
     }
+    #[cfg(not(target_os = "none"))]
     fn native_wait_fds(&self, stream: ConsoleStream) -> Vec<HostFd> {
         self.file(stream)
             .ok()
@@ -321,6 +361,32 @@ impl ConsoleIo for NativeConsole {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capture_retains_history_and_shares_one_cursor_across_concurrent_writes() {
+        let bytes = CapturedBytes::from(vec![7; Bytes::PAGE - 3]);
+        let alias = bytes.clone();
+        assert_eq!(alias.read(Bytes::PAGE - 4), vec![7; Bytes::PAGE - 4]);
+        std::thread::scope(|scope| {
+            for id in 1..=4 {
+                let writer = &bytes;
+                scope.spawn(move || writer.append(&vec![id; Bytes::PAGE + 5]));
+            }
+        });
+        let mut seen = Vec::new();
+        assert_eq!(bytes.read(1), [7]);
+        for _ in 0..4 {
+            let part = alias.read(Bytes::PAGE + 5);
+            assert_eq!(part, vec![part[0]; Bytes::PAGE + 5]);
+            seen.push(part[0]);
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, [1, 2, 3, 4]);
+        assert!(bytes.read(usize::MAX).is_empty());
+        bytes.append(b"tail");
+        assert_eq!(alias.read(usize::MAX), b"tail");
+        assert_eq!(bytes.snapshot().len(), 5 * Bytes::PAGE + 21);
+    }
+
     #[test]
     fn source_epoll_alias_and_fork_retain_complete_legacy_and_nested_watch_graphs() {
         let mut v = Vfs::default();

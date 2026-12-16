@@ -5,6 +5,7 @@
 use super::*;
 use alloc::sync::Weak;
 use core::{sync::atomic::AtomicU32, sync::atomic::Ordering};
+#[cfg(not(target_os = "none"))]
 use std::sync::Mutex;
 use trames_memory::{CopiedOutput, CpuMemory, MappingLease, Memory, SharedMapping, PAGE_SIZE};
 use trames_platform::dxg::abi::Operation;
@@ -14,6 +15,7 @@ pub use trames_platform::dxg::{
     Synchronization,
 };
 use trames_shared::Published;
+use trames_shared::{collections::CatalogMap, state::Catalog};
 #[path = "dxg_allocations.rs"]
 mod allocations;
 #[path = "dxg_gpuva.rs"]
@@ -27,7 +29,21 @@ mod submission;
 #[path = "dxg_sync_file.rs"]
 mod sync_interop;
 pub use allocations::NativeProgress;
-type StorageMaps = Arc<Mutex<BTreeMap<usize, Weak<SharedMapping>>>>;
+
+#[cfg(target_os = "none")]
+pub(crate) fn resident_subscription(
+    completion: &dyn Completion,
+    signal: &Arc<IoSignal>,
+) -> Box<dyn Send + Sync> {
+    let signal = Arc::downgrade(signal);
+    completion.subscribe(Arc::new(move || {
+        if let Some(signal) = signal.upgrade() {
+            signal.notify();
+        }
+    }))
+}
+
+type StorageMaps = Arc<Catalog<BTreeMap<usize, Weak<SharedMapping>>>>;
 static STORAGE_MAPS: Published<StorageMaps> = Published::new();
 
 const OPEN: u32 = 0xc00c4701;
@@ -43,44 +59,45 @@ const FEATURE: u32 = 0xc00c4749;
 
 pub(super) struct Devices {
     backend: Arc<dyn Backend>,
-    processes: Mutex<BTreeMap<u32, Weak<File>>>,
+    processes: Catalog<BTreeMap<u32, Weak<File>>>,
     mappings: StorageMaps,
 }
 impl Devices {
     fn new(backend: Arc<dyn Backend>) -> Arc<Self> {
         Arc::new(Self {
             backend,
-            processes: Mutex::default(),
+            processes: Default::default(),
             mappings: STORAGE_MAPS.get_or_publish(Default::default).clone(),
         })
     }
     pub(super) fn open(&self, tgid: u32) -> Arc<File> {
-        let mut processes = self.processes.lock().unwrap();
-        if let Some(file) = processes.get(&tgid).and_then(Weak::upgrade) {
-            return file;
-        }
-        processes.retain(|_, process| process.strong_count() != 0);
-        let file = Arc::new(File {
-            tgid,
-            backend: self.backend.clone(),
-            next: AtomicU32::new(1),
-            objects: Mutex::default(),
-            mappings: self.mappings.clone(),
-            notifications: Mutex::default(),
-            gpu_ranges: Mutex::default(),
-        });
-        processes.insert(tgid, Arc::downgrade(&file));
-        file
+        self.processes.edit(|processes| {
+            if let Some(file) = processes.get(&tgid).and_then(Weak::upgrade) {
+                return file;
+            }
+            processes.retain(|_, process| process.strong_count() != 0);
+            let file = Arc::new(File {
+                tgid,
+                backend: self.backend.clone(),
+                next: AtomicU32::new(1),
+                objects: Default::default(),
+                mappings: self.mappings.clone(),
+                notifications: Default::default(),
+                gpu_ranges: Default::default(),
+            });
+            processes.insert(tgid, Arc::downgrade(&file));
+            file
+        })
     }
 }
 pub struct File {
     tgid: u32,
     backend: Arc<dyn Backend>,
     next: AtomicU32,
-    objects: Mutex<BTreeMap<u32, Object>>,
+    objects: Catalog<CatalogMap<u32, Object>>,
     mappings: StorageMaps,
-    notifications: Mutex<BTreeMap<usize, Arc<notifications::Notification>>>,
-    gpu_ranges: Mutex<Vec<Arc<dyn trames_platform::dxg::GpuRange>>>,
+    notifications: Catalog<CatalogMap<usize, Arc<notifications::Notification>>>,
+    gpu_ranges: Catalog<Vec<Arc<dyn trames_platform::dxg::GpuRange>>>,
 }
 #[derive(Clone)]
 enum Object {
@@ -145,6 +162,8 @@ pub struct Control {
     imports: Vec<MappingImport>,
     cleanup: bool,
     factory: Option<DescriptorFactory>,
+    #[cfg(target_os = "none")]
+    registration: Option<Box<dyn Send + Sync>>,
     completion: Option<Arc<dyn Completion>>,
     accepted: BTreeMap<u32, Object>,
     native_work: Option<allocations::CreateWork>,
@@ -160,6 +179,8 @@ impl Control {
             imports: Vec::new(),
             cleanup: false,
             factory: None,
+            #[cfg(target_os = "none")]
+            registration: None,
             completion: None,
             accepted: BTreeMap::new(),
             native_work: None,
@@ -189,11 +210,34 @@ impl Control {
     pub fn completion(&self) -> Option<Arc<dyn Completion>> {
         self.completion.clone()
     }
+    /// Arm the accepted completion before retrying ready. The original
+    /// control retains a resident registration until resume or cancellation.
+    pub fn subscribe_completion(
+        &mut self,
+        signal: &Arc<IoSignal>,
+        subscriptions: &mut Vec<IoSubscription>,
+    ) {
+        let completion = self.completion.as_ref().expect("pending device work");
+        #[cfg(not(target_os = "none"))]
+        {
+            let fd = completion
+                .descriptor()
+                .map(|fd| HostFd::retained(fd, Arc::new(completion.clone())));
+            subscriptions.push(IoSubscription::native(fd, signal));
+        }
+        #[cfg(target_os = "none")]
+        {
+            let _ = subscriptions;
+            self.registration = Some(resident_subscription(&**completion, signal));
+        }
+    }
     pub fn completion_ready(&mut self) -> Result<bool> {
         if let Some(completion) = &self.completion {
             if !completion.ready().map_err(Errno)? {
                 return Ok(false);
             }
+            #[cfg(target_os = "none")]
+            drop(self.registration.take());
             self.completion = None;
         }
         Ok(true)
@@ -202,14 +246,7 @@ impl Control {
         if let Some(object) = self.accepted.get(&handle) {
             return Ok(object.clone());
         }
-        let object = self
-            .file
-            .objects
-            .lock()
-            .unwrap()
-            .get(&handle)
-            .cloned()
-            .ok_or(Errno(22))?;
+        let object = self.file.lookup(handle).ok_or(Errno(22))?;
         self.accepted.insert(handle, object.clone());
         Ok(object)
     }
@@ -234,34 +271,34 @@ impl Control {
             {
                 return Err(Errno(22));
             }
-            let mapping = {
-                let mut mappings = self.file.mappings.lock().unwrap();
+            // Provider queries are outside the repeatable table edit. Only
+            // the winning alias escapes, and no guest mapping is installed here.
+            let key = native.storage_key();
+            let writable = native.writable();
+            let base = native.base();
+            let mapping = self.file.mappings.edit(|mappings| {
                 mappings.retain(|_, mapping| mapping.strong_count() != 0);
-                if let Some(mapping) = mappings.get(&native.storage_key()).and_then(Weak::upgrade) {
+                if let Some(mapping) = mappings.get(&key).and_then(Weak::upgrade) {
                     mapping
                 } else {
                     // SAFETY: MappedMemory retains complete stable native bytes,
                     // including their actual physical access and owner cohort.
                     let mapping = unsafe {
-                        if native.writable() {
-                            SharedMapping::from_allocation(
-                                native.base(),
-                                native.length(),
-                                native.clone(),
-                            )
+                        if writable {
+                            SharedMapping::from_allocation(base, length as usize, native.clone())
                         } else {
                             SharedMapping::from_readonly_allocation(
-                                native.base(),
-                                native.length(),
+                                base,
+                                length as usize,
                                 native.clone(),
                             )
                         }
                     };
                     let mapping = Arc::new(mapping);
-                    mappings.insert(native.storage_key(), Arc::downgrade(&mapping));
+                    mappings.insert(key, Arc::downgrade(&mapping));
                     mapping
                 }
-            };
+            });
             let start = 0x7fff_fc00_0000u64.min(memory.va_limit().saturating_sub(0x400_0000));
             let address = memory
                 .find_free(start, length)
@@ -304,7 +341,9 @@ impl Control {
             .next
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| Errno(24))?;
-        self.file.objects.lock().unwrap().insert(id, object);
+        self.file
+            .objects
+            .edit(|objects| objects.insert(id, object.clone()));
         self.unpublished.push(id);
         Ok(id)
     }
@@ -319,8 +358,7 @@ impl Control {
             .next
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| Errno(24))?;
-        {
-            let mut objects = self.file.objects.lock().unwrap();
+        self.file.objects.edit(|objects| {
             if !matches!(objects.get(&parent), Some(Object::Device(device)) if Arc::ptr_eq(device, original))
             {
                 return Err(Errno(22));
@@ -329,10 +367,11 @@ impl Control {
                 id,
                 Object::Context {
                     device: parent,
-                    native,
+                    native: native.clone(),
                 },
             );
-        }
+            Ok(())
+        })?;
         self.unpublished.push(id);
         Ok(id)
     }
@@ -352,8 +391,7 @@ impl Control {
         let queue = reserve()?;
         let fence = reserve()?;
         let mapping = Arc::new(Published::new());
-        {
-            let mut objects = self.file.objects.lock().unwrap();
+        self.file.objects.edit(|objects| {
             if !matches!(objects.get(&parent), Some(Object::Device(device)) if Arc::ptr_eq(device, original))
             {
                 return Err(Errno(22));
@@ -362,7 +400,7 @@ impl Control {
                 queue,
                 Object::PagingQueue {
                     device: parent,
-                    native: info.queue,
+                    native: info.queue.clone(),
                     mapping: mapping.clone(),
                 },
             );
@@ -370,12 +408,13 @@ impl Control {
                 fence,
                 Object::Synchronization {
                     parent: queue,
-                    native: info.fence,
+                    native: info.fence.clone(),
                     mapping: None,
                     notification: None,
                 },
             );
-        }
+            Ok(())
+        })?;
         self.unpublished.extend([queue, fence]);
         self.imports.push(MappingImport {
             native: info.memory,
@@ -400,8 +439,7 @@ impl Control {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| Errno(24))?;
         let mapping = info.memory.as_ref().map(|_| Arc::new(Published::new()));
-        {
-            let mut objects = self.file.objects.lock().unwrap();
+        self.file.objects.edit(|objects| {
             if !matches!(objects.get(&parent), Some(Object::Device(device)) if Arc::ptr_eq(device, original))
             {
                 return Err(Errno(22));
@@ -410,12 +448,13 @@ impl Control {
                 id,
                 Object::Synchronization {
                     parent,
-                    native: info.object,
+                    native: info.object.clone(),
                     mapping: mapping.clone(),
-                    notification,
+                    notification: notification.clone(),
                 },
             );
-        }
+            Ok(())
+        })?;
         self.unpublished.push(id);
         if let Some(native) = info.memory {
             self.imports.push(MappingImport {
@@ -432,13 +471,15 @@ impl Control {
 impl Drop for Control {
     fn drop(&mut self) {
         // Release native adapters after unlocking the small handle index.
-        let removed: Vec<_> = {
-            let mut table = self.file.objects.lock().unwrap();
+        if self.unpublished.is_empty() {
+            return;
+        }
+        let removed: Vec<_> = self.file.objects.edit(|table| {
             self.unpublished
-                .drain(..)
-                .filter_map(|id| table.remove(&id))
+                .iter()
+                .filter_map(|id| table.remove(id))
                 .collect()
-        };
+        });
         drop(removed);
     }
 }
@@ -465,14 +506,17 @@ fn u64_at(data: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(data[at..at + 8].try_into().unwrap())
 }
 impl File {
+    fn lookup(&self, handle: u32) -> Option<Object> {
+        self.objects
+            .inspect(|objects| objects.get(&handle).cloned())
+    }
     fn remove_tree(
         &self,
         control: &mut Control,
         handle: u32,
         class: fn(&Object) -> bool,
     ) -> Result<()> {
-        let removed = {
-            let mut objects = self.objects.lock().unwrap();
+        let removed = self.objects.edit(|objects| {
             if !objects.get(&handle).is_some_and(class) {
                 return Err(Errno(22));
             }
@@ -491,11 +535,12 @@ impl File {
                 }
                 cursor += 1;
             }
-            ids.into_iter()
+            Ok(ids
+                .into_iter()
                 .rev()
                 .filter_map(|id| objects.remove(&id))
-                .collect::<Vec<_>>()
-        };
+                .collect::<Vec<_>>())
+        })?;
         control.cleanup |= removed.iter().any(|object| matches!(object, Object::PagingQueue { mapping, .. } if mapping.get().is_some())
             || matches!(object, Object::HwQueue { mapping, .. } if mapping.get().is_some())
             || matches!(object, Object::Synchronization { mapping: Some(mapping), .. } if mapping.get().is_some()));
@@ -503,8 +548,8 @@ impl File {
         Ok(())
     }
     fn adapter(&self, handle: u32) -> Result<Arc<AdapterInfo>> {
-        match self.objects.lock().unwrap().get(&handle) {
-            Some(Object::Adapter(info)) => Ok(info.clone()),
+        match self.lookup(handle) {
+            Some(Object::Adapter(info)) => Ok(info),
             _ => Err(Errno(22)),
         }
     }
@@ -521,6 +566,7 @@ impl File {
             return Err(Errno(25));
         }
         let result = self.prepare(control, request, address, memory, output);
+        #[cfg(not(target_os = "none"))]
         if std::env::var_os("TRAMES_DXG_TRACE").is_some() {
             trames_shared::eprintln!("[dxg] tgid={tgid} ioctl={request:#010x} result={result:?}");
         }
@@ -734,13 +780,7 @@ impl File {
             let mut args = vec![0; size];
             memory.read(address, &mut args).map_err(|_| Errno(14))?;
             let handle = u32_at(&args, at);
-            let object = self
-                .objects
-                .lock()
-                .unwrap()
-                .get(&handle)
-                .cloned()
-                .ok_or(Errno(22))?;
+            let object = self.lookup(handle).ok_or(Errno(22))?;
             let status = match (class, object) {
                 (0, Object::Adapter(info)) => info.adapter.control(operation, &mut args),
                 (1, Object::Device(device)) => device.control(operation, &mut args),
@@ -815,13 +855,12 @@ impl File {
             CLOSE => {
                 let handle =
                     u32::from_le_bytes(memory.read_array::<4>(address).map_err(|_| Errno(14))?);
-                let info = {
-                    let mut objects = self.objects.lock().unwrap();
+                let info = self.objects.edit(|objects| {
                     if !matches!(objects.get(&handle), Some(Object::Adapter(_))) {
                         return Err(Errno(22));
                     }
-                    objects.remove(&handle)
-                };
+                    Ok(objects.remove(&handle))
+                })?;
                 drop(info);
                 Ok(0)
             }
@@ -932,8 +971,8 @@ impl File {
             value if value == Operation::CreatePagingQueue as u32 => {
                 let args = memory.read_array::<32>(address).map_err(|_| Errno(14))?;
                 let handle = u32_at(&args, 0);
-                let device = match self.objects.lock().unwrap().get(&handle) {
-                    Some(Object::Device(device)) => device.clone(),
+                let device = match self.lookup(handle) {
+                    Some(Object::Device(device)) => device,
                     _ => return Err(Errno(22)),
                 };
                 let info = device
@@ -974,8 +1013,8 @@ impl File {
                 }
                 let mut data = vec![0; size];
                 memory.read(pointer, &mut data).map_err(|_| Errno(14))?;
-                let device = match self.objects.lock().unwrap().get(&handle) {
-                    Some(Object::Device(device)) => device.clone(),
+                let device = match self.lookup(handle) {
+                    Some(Object::Device(device)) => device,
                     _ => return Err(Errno(22)),
                 };
                 let context = ContextArgs {
@@ -1010,6 +1049,7 @@ impl File {
                 let kind = u32_at(&args, 4);
                 let pointer = u64_at(&args, 8);
                 let size = u32_at(&args, 16) as usize;
+                #[cfg(not(target_os = "none"))]
                 if std::env::var_os("TRAMES_DXG_TRACE").is_some() {
                     trames_shared::eprintln!("[dxg] query type={kind} bytes={size}");
                 }
@@ -1039,6 +1079,7 @@ impl File {
             _ => Err(Errno(25)),
         }
     }
+    #[cfg(not(target_os = "none"))]
     pub fn ioctl(
         self: &Arc<Self>,
         tgid: u32,

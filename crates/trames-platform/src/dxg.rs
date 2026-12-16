@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Native D3DKMT capabilities. Guest CPU addresses and numeric host handles stay
 //! on their respective sides; live native storage uses retained mapping objects.
-use std::{any::Any, sync::Arc};
+use alloc::{sync::Arc, vec::Vec};
+use core::any::Any;
 #[path = "dxg_abi.rs"]
 pub mod abi;
 
-pub type Result<T> = std::result::Result<T, u32>;
+pub type Result<T> = core::result::Result<T, u32>;
 
 pub trait Adapter: Any + Send + Sync {
     /// Pointer-free public controls. Native identifiers are restored before return.
@@ -128,11 +129,17 @@ pub struct OpenedResource {
 /// Retained canonical CPU storage supplied to an actual native device.
 ///
 /// # Safety
-/// The complete range stays initialized and writable at pointer() while this
-/// object lives. Foreign raw access obeys the native API's synchronization;
-/// original guest byte owners and resident charges remain pinned with it.
+/// Retain the original writable bytes and residency charges for the entire
+/// object lifetime. Hosted exposes a stable contiguous alias governed by the
+/// native API's synchronization. A resident provider uses bounded pin access
+/// and must never interpret a guest address as a host pointer.
 pub unsafe trait Sysmem: Send + Sync {
+    #[cfg(not(target_os = "none"))]
     fn pointer(&self) -> *mut u8;
+    #[cfg(target_os = "none")]
+    fn read_into(&self, offset: usize, dst: &mut [u8]) -> Result<()>;
+    #[cfg(target_os = "none")]
+    fn write(&self, offset: usize, src: &[u8]) -> Result<()>;
     fn length(&self) -> usize;
 }
 pub struct StandardAllocation {
@@ -321,6 +328,12 @@ pub struct SyncCall {
 }
 pub trait Completion: Send + Sync {
     fn ready(&self) -> Result<bool>;
+    /// Resident providers retain the callback until completion or cancellation.
+    /// Dropping this registration disarms it. Callers check ready after subscribing
+    /// to cover completion before the registration became visible.
+    #[cfg(target_os = "none")]
+    fn subscribe(&self, wake: Arc<dyn Fn() + Send + Sync>) -> alloc::boxed::Box<dyn Send + Sync>;
+    #[cfg(not(target_os = "none"))]
     fn descriptor(&self) -> std::io::Result<crate::fd::OwnedFd>;
 }
 pub struct SyncResult {
@@ -415,7 +428,7 @@ fn inline_nvidia_context(data: &[u8]) -> bool {
             let Some(end) = data.iter().position(|b| *b == 0) else {
                 return false;
             };
-            data[end..].iter().all(|b| *b == 0) && std::str::from_utf8(&data[..end]).is_ok()
+            data[end..].iter().all(|b| *b == 0) && core::str::from_utf8(&data[..end]).is_ok()
         }
     }
     let header = [0x4e564441u32, 0x10000, 3200, 0x4e562a2a, 5, 0, 3, 12, 0, 0];

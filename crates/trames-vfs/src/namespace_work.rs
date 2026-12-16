@@ -935,14 +935,13 @@ impl NamespaceWork {
         if let Some(wait) = self.resource_wait.as_ref().filter(|wait| !wait.ready()) {
             return TransferWait {
                 subscriptions: wait.subscribe(signal),
-                native: Vec::new(),
                 deadline: wait.deadline(),
+                ..Default::default()
             };
         }
         TransferWait {
             subscriptions: self.subscribe(signal).into_iter().collect(),
-            native: Vec::new(),
-            deadline: None,
+            ..Default::default()
         }
     }
     pub(super) fn interruptible_wait(&self) -> bool {

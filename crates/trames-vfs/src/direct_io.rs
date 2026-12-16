@@ -11,6 +11,7 @@ use std::sync::{LockResult, Mutex, MutexGuard, PoisonError};
 pub struct NativeEvent(Arc<NativeWriter>);
 struct NativeWriter {
     counter: Arc<EventCounter>,
+    #[cfg(not(target_os = "none"))]
     owner: std::thread::Thread,
 }
 impl Drop for NativeWriter {
@@ -28,11 +29,11 @@ impl NativeEvent {
             .0
             .counter
             .native_sources
-            .get_or_publish(|| Box::new(Mutex::new(Vec::new())));
-        let mut sources = sources.lock().unwrap();
-        sources.retain(|s| s.strong_count() != 0);
-        sources.push(source);
-        drop(sources);
+            .get_or_publish(|| Box::new(NativeSources::default()));
+        sources.edit(|sources| {
+            sources.retain(|s| s.strong_count() != 0);
+            sources.push(source.clone());
+        });
         self.0.counter.readiness.notify_atomic();
     }
     pub fn notify(&self) {
@@ -41,11 +42,13 @@ impl NativeEvent {
         // Workers use ordinary resource subscriptions. The joined owner may
         // instead be parked with every guest task blocked; retain its wake
         // token even if completion wins the race with park_timeout().
+        #[cfg(not(target_os = "none"))]
         self.0.owner.unpark();
     }
 }
 
-type NativeSources = Mutex<Vec<alloc::sync::Weak<dyn trames_shared::ReadinessDriver>>>;
+type NativeSources =
+    trames_shared::state::Catalog<Vec<alloc::sync::Weak<dyn trames_shared::ReadinessDriver>>>;
 pub(super) struct EventCounter {
     // No allocation for ordinary eventfds, GPU or callback-only producers.
     native_sources: trames_shared::Published<Box<NativeSources>>,
@@ -59,43 +62,33 @@ impl trames_shared::ReadinessDriver for EventCounter {
     }
     fn notification_only(&self) -> bool {
         self.native_sources.get().is_none_or(|sources| {
-            sources
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|s| s.strong_count() == 0)
+            sources.inspect(|sources| sources.iter().all(|s| s.strong_count() == 0))
         })
     }
+    #[cfg(not(target_os = "none"))]
     fn attach(&self, events: Arc<HostEvents>) -> trames_shared::io::Result<()> {
-        if let Some(sources) = self.native_sources.get() {
-            let producers: Vec<_> = sources
-                .lock()
-                .unwrap()
-                .iter()
-                .filter_map(alloc::sync::Weak::upgrade)
-                .collect();
-            for producer in producers {
-                producer.attach(events.clone())?;
-            }
-        }
-        Ok(())
+        self.each_producer(|producer| producer.attach(events.clone()))
     }
 }
 impl EventCounter {
-    fn refresh_native(&self) -> trames_shared::io::Result<()> {
+    fn each_producer(
+        &self,
+        visit: impl Fn(&dyn ReadinessDriver) -> trames_shared::io::Result<()>,
+    ) -> trames_shared::io::Result<()> {
         let Some(sources) = self.native_sources.get() else {
             return Ok(());
         };
-        let sources: Vec<_> = sources
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(alloc::sync::Weak::upgrade)
-            .collect();
-        for source in sources {
-            source.refresh()?;
-        }
-        Ok(())
+        // A producer can attach another source or complete and remove itself.
+        // Visit one snapshot outside the registry and never replay a callback.
+        sources.with_snapshot(|sources| {
+            for source in sources.iter().filter_map(alloc::sync::Weak::upgrade) {
+                visit(&*source)?;
+            }
+            Ok(())
+        })
+    }
+    fn refresh_native(&self) -> trames_shared::io::Result<()> {
+        self.each_producer(|source| source.refresh())
     }
     pub(super) fn new(count: u32, semaphore: bool) -> Self {
         Self {
@@ -768,6 +761,7 @@ impl DirectFd {
         }
     }
     /// Native interests of this accepted resource, not every open watch.
+    #[cfg(not(target_os = "none"))]
     pub fn native_wait_fds(&self) -> Vec<HostFd> {
         match &self.resource {
             ByteResource::Console(console) => console.io.native_wait_fds(console.stream),
@@ -801,6 +795,7 @@ impl DirectFd {
         match &self.resource {
             ByteResource::Console(console) => {
                 let mut subscriptions = console.io.subscribe(signal);
+                #[cfg(not(target_os = "none"))]
                 subscriptions.extend(console.io.native_wait_fds(console.stream).into_iter().map(
                     |fd| {
                         IoSubscription::native_direction(
@@ -824,6 +819,7 @@ impl DirectFd {
                 // their original live native set and existing fabric timer.
                 let mut subscriptions = vec![socket.subscribe_changes(signal)];
                 subscriptions.extend(socket.subscribe_io_ready(signal, true));
+                #[cfg(not(target_os = "none"))]
                 match socket.subscribe_sources(signal, &mut subscriptions) {
                     Ok((fds, _)) => subscriptions.extend(
                         fds.into_iter()
@@ -831,12 +827,11 @@ impl DirectFd {
                     ),
                     Err(error) => subscriptions.push(IoSubscription::native(Err(error), signal)),
                 }
+                #[cfg(target_os = "none")]
+                socket.subscribe_sources(signal, &mut subscriptions);
                 subscriptions
             }
-            ByteResource::TcpPoll(tcp) => vec![IoSubscription::native(
-                tcp.poll_event_fd().map(Into::into),
-                signal,
-            )],
+            ByteResource::TcpPoll(tcp) => tcp.subscribe(signal).into_iter().collect(),
             ByteResource::Fuse(file) => vec![file.subscribe(signal)],
             ByteResource::Tun(file) => file.subscribe(signal).into_iter().collect(),
             ByteResource::ProcWatch(watch) => vec![watch.subscribe(signal)],
@@ -2138,6 +2133,7 @@ impl DirectFds {
 #[derive(Clone)]
 pub struct NativeEvents {
     files: SharedFiles,
+    #[cfg(not(target_os = "none"))]
     owner: std::thread::Thread,
 }
 impl NativeEvents {
@@ -2145,6 +2141,7 @@ impl NativeEvents {
     pub fn with_files(&self, files: SharedFiles) -> Self {
         Self {
             files,
+            #[cfg(not(target_os = "none"))]
             owner: self.owner.clone(),
         }
     }
@@ -2157,6 +2154,7 @@ impl NativeEvents {
                 counter.readiness.set_driver(driver);
                 let event = NativeEvent(Arc::new(NativeWriter {
                     counter: counter.clone(),
+                    #[cfg(not(target_os = "none"))]
                     owner: self.owner.clone(),
                 }));
                 counter.readiness.notify_atomic();
@@ -2170,6 +2168,7 @@ impl Vfs {
     pub fn native_events(&self) -> NativeEvents {
         NativeEvents {
             files: self.shared_files(),
+            #[cfg(not(target_os = "none"))]
             owner: std::thread::current(),
         }
     }
@@ -2178,10 +2177,12 @@ impl Vfs {
     }
     /// Live eventfds with retained native producers are external event sources,
     /// just like open native sockets. A plain guest eventfd is not one.
+    #[cfg(not(target_os = "none"))]
     pub fn native_wait_fds_for(&self, fd: u32) -> Vec<HostFd> {
         self.descriptor(fd)
             .map_or_else(|_| Vec::new(), |d| native_wait_open(&d.open.borrow()))
     }
+    #[cfg(not(target_os = "none"))]
     pub fn native_wait_fds(&self) -> Vec<HostFd> {
         #[cfg(all(feature = "hostfs", unix))]
         return self
@@ -2273,12 +2274,14 @@ impl DescriptorFactory {
     pub fn native_event(&self, fd: u32) -> Result<NativeEvent> {
         NativeEvents {
             files: self.files.clone(),
+            #[cfg(not(target_os = "none"))]
             owner: std::thread::current(),
         }
         .event(fd)
     }
 }
 
+#[cfg(not(target_os = "none"))]
 fn native_wait_open(open: &OpenDescription) -> Vec<HostFd> {
     match &open.anonymous {
         #[cfg(not(target_os = "none"))]
@@ -2305,6 +2308,7 @@ fn native_wait_open(open: &OpenDescription) -> Vec<HostFd> {
     }
 }
 impl RetainedFd {
+    #[cfg(not(target_os = "none"))]
     pub fn native_wait_fds(&self) -> Vec<HostFd> {
         native_wait_open(&self.0.open.borrow())
     }

@@ -43,6 +43,7 @@ impl FlockRequest {
     pub fn try_lock(&self) -> Result<()> {
         self.owner.apply(self.operation)
     }
+    #[cfg(not(target_os = "none"))]
     pub fn native_wait_fd(&self) -> Option<HostFd> {
         #[cfg(all(feature = "hostfs", unix))]
         if let Some(native) = &self.owner.native {

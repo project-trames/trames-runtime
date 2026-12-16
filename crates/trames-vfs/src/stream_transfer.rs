@@ -149,8 +149,10 @@ enum TransferMode {
     Splice,
     Tee,
 }
+#[derive(Default)]
 pub struct TransferWait {
     pub subscriptions: Vec<IoSubscription>,
+    #[cfg(not(target_os = "none"))]
     pub native: Vec<(HostFd, bool)>,
     pub deadline: Option<Instant>,
 }
@@ -368,6 +370,7 @@ impl StreamTransfer {
                 .is_none_or(|fd| fd.poll_ready(if write { 4 } else { 1 }).unwrap_or(8) != 0)
         }
     }
+    #[cfg(not(target_os = "none"))]
     pub(crate) fn native_wait_fds(&self) -> Vec<HostFd> {
         self.blocked
             .and_then(|write| {
@@ -390,8 +393,8 @@ impl StreamTransfer {
         let file = if write { &self.output } else { &self.input };
         let mut wait = TransferWait {
             subscriptions: vec![],
-            native: vec![],
             deadline: self.deadline,
+            ..Default::default()
         };
         if file.open.socket.is_some() {
             let socket = SocketOperation::from_shared(file.clone())
@@ -401,8 +404,14 @@ impl StreamTransfer {
             } else {
                 wait.subscriptions
                     .extend(socket.subscribe_io_ready(signal, !write));
-                let (fds, delay) = socket.subscribe_sources(signal, &mut wait.subscriptions)?;
-                wait.native = fds.into_iter().map(|fd| (fd.into(), false)).collect();
+                #[cfg(not(target_os = "none"))]
+                let delay = {
+                    let (fds, delay) = socket.subscribe_sources(signal, &mut wait.subscriptions)?;
+                    wait.native = fds.into_iter().map(|fd| (fd.into(), false)).collect();
+                    delay
+                };
+                #[cfg(target_os = "none")]
+                let delay = socket.subscribe_sources(signal, &mut wait.subscriptions);
                 if let Some(delay) = delay {
                     let deadline = Instant::now() + delay;
                     wait.deadline = Some(wait.deadline.map_or(deadline, |old| old.min(deadline)));

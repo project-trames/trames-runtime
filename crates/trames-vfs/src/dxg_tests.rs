@@ -33,7 +33,32 @@ fn asynchronous_native_completions_count_once_and_keep_the_original_eventfd_afte
     assert_eq!(vfs.read(original, 8).unwrap(), 2u64.to_le_bytes());
     assert_eq!(vfs.read(original, 8), Err(Errno(11)));
     assert_eq!(vfs.read(fd, 8), Err(Errno(11)));
-    assert!(file.notifications.lock().unwrap().is_empty());
+    assert!(file.notifications.inspect(|entries| entries.is_empty()));
+}
+
+#[test]
+fn failed_notification_registration_releases_the_event_and_its_original_source() {
+    struct Failed;
+    impl Completion for Failed {
+        fn ready(&self) -> trames_platform::dxg::Result<bool> {
+            Err(5)
+        }
+        fn descriptor(&self) -> trames_shared::io::Result<trames_platform::fd::OwnedFd> {
+            unreachable!("failed completion cannot be armed")
+        }
+    }
+    let (mut vfs, dxg, _, _) = setup();
+    let file = file(&vfs, dxg);
+    let fd = vfs.eventfd(0, O_NONBLOCK).unwrap();
+    let failed = Arc::new(Failed);
+    assert_eq!(
+        notifications::attach(&file, failed.clone(), vfs.native_event(fd).unwrap()),
+        Err(Errno(5))
+    );
+    assert_eq!(Arc::strong_count(&failed), 1);
+    assert!(file.notifications.inspect(|entries| entries.is_empty()));
+    assert!(!vfs.has_native_event_sources());
+    assert_eq!(vfs.read(fd, 8), Err(Errno(11)));
 }
 
 struct Mock(Arc<AtomicUsize>);
@@ -726,7 +751,7 @@ fn allocation_pins_original_input_once_and_cancels_unpublished_resource_graph() 
         file.ioctl(1, CREATE_DEVICE, 0x1100, &mut memory).unwrap();
         let device = memory.read_array::<4>(0x110c).unwrap();
         let device_id = u32::from_le_bytes(device);
-        let creates = match file.objects.lock().unwrap().get(&device_id).unwrap() {
+        let creates = match file.lookup(device_id).as_ref().unwrap() {
             Object::Device(native) => (&**native as &dyn core::any::Any)
                 .downcast_ref::<MockDevice>()
                 .unwrap()
@@ -808,12 +833,9 @@ fn allocation_pins_original_input_once_and_cancels_unpublished_resource_graph() 
         file.ioctl(1, CLOSE, 0x1008, &mut memory).unwrap();
         file.ioctl(1, DESTROY_DEVICE, 0x110c, &mut memory).unwrap();
         assert_eq!(count.load(Relaxed), 0);
-        assert!(!file
-            .objects
-            .lock()
-            .unwrap()
+        assert!(!file.objects.inspect(|objects| objects
             .values()
-            .any(|o| matches!(o, Object::Allocation { .. } | Object::Resource { .. })));
+            .any(|o| matches!(o, Object::Allocation { .. } | Object::Resource { .. }))));
     }
 }
 
@@ -1050,7 +1072,7 @@ fn nt_resource_import_preserves_original_pin_and_ordered_copyout_after_source_cl
         file.ioctl(1, Operation::CreateAllocation2 as u32, 0x1500, &mut memory)
             .unwrap();
         let resource = u32::from_le_bytes(memory.read_array::<4>(0x1504).unwrap());
-        let weak = match file.objects.lock().unwrap().get(&resource).unwrap() {
+        let weak = match file.lookup(resource).as_ref().unwrap() {
             Object::Resource { native, .. } => Arc::downgrade(
                 (&**native as &dyn core::any::Any)
                     .downcast_ref::<MockResource>()
@@ -1185,7 +1207,7 @@ fn hw_queue_copyout_fault_keeps_original_fence_and_retires_with_its_context() {
         let (vfs, fd, count, mut memory) = setup();
         let file = file(&vfs, fd);
         let (_, context) = prepare_test_context(&file, &mut memory);
-        let creates = match file.objects.lock().unwrap().get(&context).unwrap() {
+        let creates = match file.lookup(context).as_ref().unwrap() {
             Object::Context { native, .. } => (&**native as &dyn core::any::Any)
                 .downcast_ref::<MockContext>()
                 .unwrap()
@@ -1227,7 +1249,7 @@ fn hw_queue_copyout_fault_keeps_original_fence_and_retires_with_its_context() {
             0x88776655u64.to_le_bytes()
         );
         let handle = u32::from_le_bytes(memory.read_array::<4>(0x1418).unwrap());
-        let weak = match file.objects.lock().unwrap().get(&handle).unwrap() {
+        let weak = match file.lookup(handle).as_ref().unwrap() {
             Object::HwQueue { native, .. } => Arc::downgrade(native),
             _ => unreachable!(),
         };
@@ -1244,7 +1266,9 @@ fn hw_queue_copyout_fault_keeps_original_fence_and_retires_with_its_context() {
         memory.reap_mapping_cleanup().unwrap();
         assert!(memory.read_array::<8>(cpu).is_err());
         assert!(weak.upgrade().is_none());
-        assert!(!file.objects.lock().unwrap().contains_key(&handle));
+        assert!(!file
+            .objects
+            .inspect(|objects| objects.contains_key(&handle)));
         file.ioctl(1, CLOSE, 0x1008, &mut memory).unwrap();
         file.ioctl(1, DESTROY_DEVICE, 0x110c, &mut memory).unwrap();
         assert_eq!(count.load(Relaxed), 0);
@@ -1352,7 +1376,7 @@ fn submission_batch_captures_arrays_and_keeps_original_objects_after_close_and_f
         .unwrap();
     let queue = memory.read_array::<4>(0x1418).unwrap();
     let fence = memory.read_array::<4>(0x141c).unwrap();
-    let native_device = match file.objects.lock().unwrap().get(&device).unwrap() {
+    let native_device = match file.lookup(device).as_ref().unwrap() {
         Object::Device(native) => native.clone(),
         _ => unreachable!(),
     };

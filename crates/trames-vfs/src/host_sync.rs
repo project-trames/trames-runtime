@@ -85,6 +85,7 @@ impl Wait {
                             .wait_sources(wait.signal())
                             .map_err(storage::host_errno)?;
                         wait.retain(sources.subscriptions);
+                        #[cfg(not(target_os = "none"))]
                         for (fd, writing) in sources.native {
                             wait.watch_owned(fd, writing).map_err(storage::host_errno)?;
                         }

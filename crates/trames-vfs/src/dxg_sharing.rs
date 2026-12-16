@@ -185,17 +185,19 @@ pub(super) fn prepare(
             },
         ));
     }
-    {
-        let mut objects = file.objects.lock().unwrap();
+    file.objects.edit(|objects| {
         if !matches!(objects.get(&device_id), Some(Object::Device(original)) if Arc::ptr_eq(original, &device))
         {
             return Err(Errno(22));
         }
-        for (id, record) in records {
-            objects.insert(id, record);
-            control.unpublished.push(id);
+        for (id, record) in &records {
+            objects.insert(*id, record.clone());
         }
-    }
+        Ok(())
+    })?;
+    control
+        .unpublished
+        .extend(records.into_iter().map(|(id, _)| id));
     output.push_scalar(
         address.checked_add(80).ok_or(Errno(14))?,
         &first.to_le_bytes(),

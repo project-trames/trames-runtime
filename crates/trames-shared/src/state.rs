@@ -173,7 +173,7 @@ impl<T: Clone + Default> Catalog<T> {
     /// Consume one stable snapshot after releasing the object gate. Unlike
     /// inspect, this callback is never replayed and may notify other objects.
     /// Resident versions are already immutable, so pin the original snapshot.
-    pub(crate) fn with_snapshot<R>(&self, consume: impl FnOnce(&T) -> R) -> R {
+    pub fn with_snapshot<R>(&self, consume: impl FnOnce(&T) -> R) -> R {
         #[cfg(feature = "hosted")]
         {
             let snapshot = self.0.read().clone();

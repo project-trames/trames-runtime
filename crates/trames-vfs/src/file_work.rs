@@ -948,8 +948,8 @@ impl FileWork {
         if let Some(wait) = self.resource_wait.as_ref().filter(|wait| !wait.ready()) {
             return Ok(TransferWait {
                 subscriptions: wait.subscribe(signal),
-                native: Vec::new(),
                 deadline: wait.deadline(),
+                ..Default::default()
             });
         }
         if self
@@ -965,44 +965,50 @@ impl FileWork {
         if let Some(request) = self.proc_memory.as_ref().and_then(|io| io.request.as_ref()) {
             return Ok(TransferWait {
                 subscriptions: vec![request.subscribe(signal)],
-                native: Vec::new(),
-                deadline: None,
+                ..Default::default()
             });
         }
         if let Some(wait) = &self.linger {
             return Ok(TransferWait {
                 subscriptions: wait.subscribe(signal).into_iter().collect(),
-                native: vec![],
                 deadline: Some(wait.deadline()),
+                ..Default::default()
             });
         }
         if let Some(p) = &self.fuse_stat {
             return Ok(TransferWait {
                 subscriptions: p.subscribe(signal).into_iter().collect(),
-                native: vec![],
-                deadline: None,
+                ..Default::default()
             });
         }
         if let Some(file) = self.position_wait() {
             return Ok(TransferWait {
                 subscriptions: file.subscribe_operation(&self.command, signal),
-                native: vec![],
-                deadline: None,
+                ..Default::default()
             });
         }
         if let Some((console, writing)) = self.console_wait() {
             let subscriptions = console.io.subscribe(signal);
+            #[cfg(not(target_os = "none"))]
             let native: Vec<_> = console
                 .io
                 .native_wait_fds(console.stream)
                 .into_iter()
                 .map(|fd| (fd, writing))
                 .collect();
+            #[cfg(not(target_os = "none"))]
             if subscriptions.is_empty() && native.is_empty() {
                 return Err(trames_shared::io::Error::last_os_error());
             }
+            #[cfg(target_os = "none")]
+            if subscriptions.is_empty() {
+                return Err(trames_shared::io::Error::other(
+                    "missing console wait source",
+                ));
+            }
             return Ok(TransferWait {
                 subscriptions,
+                #[cfg(not(target_os = "none"))]
                 native,
                 deadline: None,
             });
@@ -1010,8 +1016,7 @@ impl FileWork {
         if let Some(device) = self.device_read_wait() {
             return Ok(TransferWait {
                 subscriptions: vec![device.subscribe(signal)],
-                native: Vec::new(),
-                deadline: None,
+                ..Default::default()
             });
         }
         if let Some(work) = &self.namespace {
@@ -1021,8 +1026,7 @@ impl FileWork {
             FileCommand::Transfer(t) => t.lock().unwrap().wait_sources(signal),
             _ => Ok(TransferWait {
                 subscriptions: self.proc_wait.iter().map(|p| p.subscribe(signal)).collect(),
-                native: Vec::new(),
-                deadline: None,
+                ..Default::default()
             }),
         }
     }
@@ -1041,6 +1045,7 @@ impl FileWork {
             }
         }
     }
+    #[cfg(not(target_os = "none"))]
     pub fn transfer_native_fds(&self) -> Vec<HostFd> {
         if let Some((console, _)) = self.console_wait() {
             return console.io.native_wait_fds(console.stream);

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[dependencies]
+[target.'cfg(not(target_os = "none"))'.dependencies]
 system-libc = { package = "libc", version = "=0.2.190" }
 
 [target.'cfg(windows)'.dependencies]

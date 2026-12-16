@@ -6,14 +6,19 @@ use core::sync::atomic::AtomicBool;
 use trames_platform::dxg::{
     GpuCall, GpuMap, GpuOwner, GpuReserve, GpuResult, GpuUpdate, GpuUpdateOp,
 };
+#[cfg(not(target_os = "none"))]
 use trames_platform::{fd::AsFd, NotifyReceiver, NotifySender};
 
 struct Job {
     backend: Arc<dyn Backend>,
-    input: Mutex<Option<Request>>,
-    result: Mutex<Option<Result<GpuResult>>>,
+    input: trames_shared::state::Slot<Option<Request>>,
+    result: trames_shared::state::Slot<Option<Result<GpuResult>>>,
     done: AtomicBool,
+    #[cfg(target_os = "none")]
+    ready: Arc<Readiness>,
+    #[cfg(not(target_os = "none"))]
     receiver: NotifyReceiver,
+    #[cfg(not(target_os = "none"))]
     sender: NotifySender,
 }
 enum Request {
@@ -22,20 +27,32 @@ enum Request {
 }
 impl Job {
     fn finish(&self, result: Result<GpuResult>) {
-        let mut slot = self.result.lock().unwrap();
-        if self.done.load(Ordering::Relaxed) {
+        let mut result = Some(result);
+        if !self.result.with(|slot| {
+            if self.done.load(Ordering::Relaxed) {
+                return false;
+            }
+            *slot = result.take();
+            self.done.store(true, Ordering::Release);
+            true
+        }) {
             return;
         }
-        *slot = Some(result);
-        self.done.store(true, Ordering::Release);
-        drop(slot);
+        #[cfg(not(target_os = "none"))]
         let _ = self.sender.notify();
+        #[cfg(target_os = "none")]
+        self.ready.notify_atomic();
     }
 }
 impl Completion for Job {
+    #[cfg(target_os = "none")]
+    fn subscribe(&self, wake: Arc<dyn Fn() + Send + Sync>) -> Box<dyn Send + Sync> {
+        self.ready.on_completion(wake)
+    }
     fn ready(&self) -> trames_platform::dxg::Result<bool> {
         Ok(self.done.load(Ordering::Acquire))
     }
+    #[cfg(not(target_os = "none"))]
     fn descriptor(&self) -> trames_shared::io::Result<trames_platform::fd::OwnedFd> {
         self.receiver.as_fd().try_clone_to_owned()
     }
@@ -48,7 +65,7 @@ impl trames_memory::SyncResource for Job {
         if self.done.load(Ordering::Acquire) {
             return Ok(());
         }
-        let input = self.input.lock().unwrap().take();
+        let input = self.input.replace(None);
         if let Some(input) = input {
             let result = match input {
                 Request::Gpu(input) => self.backend.gpu(input),
@@ -99,16 +116,15 @@ impl Control {
             return Ok(None);
         }
         let work = self.gpu_work.take().unwrap();
-        let result = work.job.result.lock().unwrap().take().ok_or(Errno(5))??;
-        {
-            let mut ranges = self.file.gpu_ranges.lock().unwrap();
+        let result = work.job.result.replace(None).ok_or(Errno(5))??;
+        self.file.gpu_ranges.edit(|ranges| {
             ranges.retain(|r| !r.empty());
-            if let Some(range) = result.range {
-                if !ranges.iter().any(|r| Arc::ptr_eq(r, &range)) {
-                    ranges.push(range);
+            if let Some(range) = &result.range {
+                if !ranges.iter().any(|r| Arc::ptr_eq(r, range)) {
+                    ranges.push(range.clone());
                 }
             }
-        }
+        });
         match work.plan {
             Plan::Reserve(at) => output.push_scalar(
                 at.checked_add(56).ok_or(Errno(14))?,
@@ -143,11 +159,12 @@ pub(super) fn handles(operation: Operation) -> bool {
     )
 }
 pub(super) fn ranges(file: &File) -> Vec<Arc<dyn trames_platform::dxg::GpuRange>> {
-    let mut ranges = file.gpu_ranges.lock().unwrap();
-    // Native empty() reads an atomic ownership flag; it never waits on a GPU
-    // transaction. Actual interval lookup happens on the existing blocking pool.
-    ranges.retain(|r| !r.empty());
-    ranges.clone()
+    file.gpu_ranges.edit(|ranges| {
+        // Native empty() reads an atomic ownership flag; it never waits on a GPU
+        // transaction. Actual interval lookup happens on the existing blocking pool.
+        ranges.retain(|r| !r.empty());
+        ranges.clone()
+    })
 }
 pub(super) fn prepare(
     file: &File,
@@ -316,13 +333,18 @@ fn submit_request(file: &File, control: &mut Control, call: Request, plan: Plan)
     if control.factory.is_some() && control.executor.is_none() {
         return Err(Errno(95));
     }
+    #[cfg(not(target_os = "none"))]
     let (receiver, sender) = trames_platform::notification().map_err(|_| Errno(12))?;
     let job = Arc::new(Job {
         backend: file.backend.clone(),
-        input: Mutex::new(Some(call)),
-        result: Mutex::default(),
+        input: trames_shared::state::Slot::new(Some(call)),
+        result: Default::default(),
         done: AtomicBool::new(false),
+        #[cfg(target_os = "none")]
+        ready: Arc::default(),
+        #[cfg(not(target_os = "none"))]
         receiver,
+        #[cfg(not(target_os = "none"))]
         sender,
     });
     control.completion = Some(job.clone());

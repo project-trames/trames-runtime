@@ -18,6 +18,7 @@ name = "vfs-hostfs-probe"
 required-features = ["hostfs"]
 
 [dependencies]
+trames-platform = { path = "../trames-platform" }
 trames-kernel-files = { path = "../trames-kernel-files" }
 trames-graphics = { path = "../trames-graphics" }
 trames-shared = { path = "../trames-shared", default-features = false }
@@ -27,7 +28,6 @@ trames-net = { path = "../trames-net" }
 trames-bridge = { path = "../trames-bridge" }
 
 [target.'cfg(not(target_os = "none"))'.dependencies]
-trames-platform = { path = "../trames-platform" }
 trames-wayland = { path = "../trames-wayland" }
 trames-shared = { path = "../trames-shared", default-features = false, features = ["hosted"] }
 parking_lot = "=0.12.5"

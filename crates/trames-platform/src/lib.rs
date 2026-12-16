@@ -2,6 +2,9 @@
 //! Native host resources behind the Runtime's existing POSIX-shaped interfaces.
 //! Unix reexports preserve the original ABI. Windows descriptors keep explicit
 //! HANDLE/SOCKET kinds and original ownership; no integer handle truncation.
+#![cfg_attr(target_os = "none", no_std)]
+extern crate alloc;
+
 #[cfg(unix)]
 pub use system_libc::*;
 #[cfg(unix)]
@@ -63,5 +66,7 @@ pub use file_alias::FileAliasMapping;
 #[cfg(windows)]
 pub use windows::Mapping as FileAliasMapping;
 
+#[cfg(not(target_os = "none"))]
 mod notify;
+#[cfg(not(target_os = "none"))]
 pub use notify::{notification, NotifyReceiver, NotifySender};

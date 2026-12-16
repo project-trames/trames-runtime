@@ -112,8 +112,7 @@ impl Io {
                 FileOutcome::Waiting(work) => work.wait_sources(signal),
                 _ => Ok(TransferWait {
                     subscriptions: vec![],
-                    native: vec![],
-                    deadline: None,
+                    ..Default::default()
                 }),
             };
         }
@@ -126,8 +125,7 @@ impl Io {
             });
         Ok(TransferWait {
             subscriptions,
-            native: vec![],
-            deadline: None,
+            ..Default::default()
         })
     }
     pub(super) fn retained(&self) -> bool {

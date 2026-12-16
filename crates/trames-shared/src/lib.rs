@@ -67,7 +67,8 @@ mod file_transaction;
 mod readiness;
 pub use file_transaction::{FileTransaction, FileTransactionLease, FileTransactionScope};
 #[cfg(feature = "hosted")]
-pub use readiness::{HostSource, ReadinessDriver};
+pub use readiness::HostSource;
+pub use readiness::ReadinessDriver;
 pub use readiness::{IoSubscription, Readiness, ResourcePending, ResourceWait};
 #[cfg(feature = "hosted")]
 mod host_wait;

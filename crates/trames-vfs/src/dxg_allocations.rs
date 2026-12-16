@@ -12,15 +12,33 @@ pub enum NativeProgress {
     Page(trames_memory::PageFault),
     Authority,
 }
+#[cfg(not(target_os = "none"))]
 struct NativePin(trames_memory::NativeBuffer);
 // SAFETY: NativeBuffer retains canonical pages, real contiguous aliases and
 // their resident charges. No guest VA or temporary byte slice is exported.
+#[cfg(not(target_os = "none"))]
 unsafe impl Sysmem for NativePin {
     fn pointer(&self) -> *mut u8 {
         self.0.pointer()
     }
     fn length(&self) -> usize {
         self.0.len()
+    }
+}
+#[cfg(target_os = "none")]
+struct NativePin(trames_memory::PinnedBuffer, usize);
+#[cfg(target_os = "none")]
+// SAFETY: pin_rw holds the writable pages and their charges across unmap.
+// Each access checks the requested range against that same retained pin.
+unsafe impl Sysmem for NativePin {
+    fn length(&self) -> usize {
+        self.1
+    }
+    fn read_into(&self, offset: usize, dst: &mut [u8]) -> trames_platform::dxg::Result<()> {
+        self.0.read_into(offset, dst).map_err(|_| 14)
+    }
+    fn write(&self, offset: usize, src: &[u8]) -> trames_platform::dxg::Result<()> {
+        self.0.write(offset, src).map_err(|_| 14)
     }
 }
 pub(super) struct CreateWork {
@@ -50,8 +68,14 @@ impl Control {
         let work = self.native_work.as_mut().ok_or(Errno(22))?;
         for (input, (address, length)) in work.request.inputs.iter_mut().zip(&work.sysmem) {
             if *address != 0 && input.sysmem.is_none() {
-                match memory.pin_native_rw(*address, *length) {
-                    Ok(pin) => input.sysmem = Some(Arc::new(NativePin(pin))),
+                #[cfg(not(target_os = "none"))]
+                let pin = memory.pin_native_rw(*address, *length).map(NativePin);
+                #[cfg(target_os = "none")]
+                let pin = memory
+                    .pin_rw(*address, *length)
+                    .map(|pin| NativePin(pin, *length));
+                match pin {
+                    Ok(pin) => input.sysmem = Some(Arc::new(pin)),
                     Err(trames_memory::MemoryError::Pending(fault)) => {
                         return Ok(NativeProgress::Page(fault))
                     }
@@ -131,8 +155,7 @@ impl Control {
                 output.push(work.private_outputs[i], allocation.private);
             }
         }
-        {
-            let mut objects = self.file.objects.lock().unwrap();
+        self.file.objects.edit(|objects| {
             if !matches!(objects.get(&work.device), Some(Object::Device(device)) if Arc::ptr_eq(device, &work.original))
             {
                 return Err(Errno(22));
@@ -143,11 +166,13 @@ impl Control {
                     return Err(Errno(22));
                 }
             }
-            for (id, object) in records {
-                objects.insert(id, object);
-                self.unpublished.push(id);
+            for (id, record) in &records {
+                objects.insert(*id, record.clone());
             }
-        }
+            Ok(())
+        })?;
+        self.unpublished
+            .extend(records.into_iter().map(|(id, _)| id));
         output.push_scalar(
             work.address.checked_add(8).ok_or(Errno(14))?,
             &work.global_share.to_le_bytes(),
@@ -360,16 +385,12 @@ pub(super) fn prepare(
                     return Err(Errno(22));
                 }
             }
-            let removed = {
-                let mut objects = file.objects.lock().unwrap();
+            let removed = file.objects.edit(|objects| {
                 if handles.iter().any(|h| !matches!(objects.get(h), Some(Object::Allocation { device, .. }) if *device == device_id)) {
                     return Err(Errno(22));
                 }
-                handles
-                    .iter()
-                    .filter_map(|h| objects.remove(h))
-                    .collect::<Vec<_>>()
-            };
+                Ok(handles.iter().filter_map(|h| objects.remove(h)).collect::<Vec<_>>())
+            })?;
             drop(removed);
         }
         return Ok(0);
