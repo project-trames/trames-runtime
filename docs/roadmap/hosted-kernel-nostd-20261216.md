@@ -181,6 +181,8 @@
 
 [第 365 批](../validation/common-kernel-hosted-deployment-graph-20261216.md)分开检查两个裸目标的引擎、VFS 与 Linux 组合及完整 Session。两端共用 tmpfs 默认配额、重挂载检查和内部共享内存统计。VFS 各剩 80 条编译诊断，完整 Session 仍有宿主依赖。
 
+[第 366 批](../validation/common-kernel-hosted-driver-handover-20261216.md)文件布局、进程信息读取和内存回收共用按注册代际选择执行器的逻辑。内存压力监控按原文件描述发布。两种裸目标的 VFS 各剩 76 条编译诊断。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
