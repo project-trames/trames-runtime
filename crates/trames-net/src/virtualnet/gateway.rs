@@ -55,6 +55,8 @@ struct UdpFlow {
     last: Instant,
 }
 struct DnsTcp {
+    node: u64,
+    tuple: Tuple,
     handle: SocketHandle,
     input: Vec<u8>,
     output: Vec<u8>,
@@ -73,8 +75,8 @@ enum ReplyTo {
     },
 }
 struct PendingDns {
-    token: u64,
-    question: Vec<u8>,
+    ticket: dns::Ticket,
+    _answer: Arc<dns::Answer>,
     to: ReplyTo,
     expires: Instant,
 }
@@ -109,16 +111,18 @@ pub(super) struct Gateway {
     pub(super) benchmark_tcp_buffer: usize,
     udp_handles: BTreeMap<SocketAddr, SocketHandle>,
     dns_udp: Vec<SocketHandle>,
+    dns_bytes: BTreeMap<SocketHandle, usize>,
     dns_tcp: Vec<DnsTcp>,
     resolver: dns::Resolver,
-    pending_dns: Vec<PendingDns>,
+    pending_dns: BTreeMap<u64, PendingDns>,
+    dns_results: Arc<dns::Results>,
+    pub(super) dns_kicks: Vec<dns::Kick>,
     icmp: Vec<icmp_gateway::Flow>,
 }
 impl Gateway {
     pub fn new() -> Result<Self> {
         let mut node = make_node(1, smoltcp::time::Instant::ZERO)?;
         let mut dns_udp = Vec::new();
-        let mut dns_tcp = Vec::new();
         for address in [
             SocketAddr::new(v4(1).into(), 53),
             SocketAddr::new(v6(1).into(), 53),
@@ -127,17 +131,6 @@ impl Gateway {
             let mut u = udp_socket();
             u.bind(endpoint(address)).unwrap();
             dns_udp.push(node.sockets.add(u));
-            for _ in 0..16 {
-                let mut t = tcp_socket();
-                t.listen(endpoint(address)).unwrap();
-                dns_tcp.push(DnsTcp {
-                    handle: node.sockets.add(t),
-                    input: Vec::new(),
-                    output: Vec::new(),
-                    token: None,
-                    last: Instant::now(),
-                });
-            }
         }
         Ok(Self {
             discovery: None,
@@ -155,9 +148,12 @@ impl Gateway {
             udp: flows::Flows::default(),
             udp_handles: BTreeMap::new(),
             dns_udp,
-            dns_tcp,
+            dns_bytes: BTreeMap::new(),
+            dns_tcp: Vec::new(),
             resolver: dns::Resolver::new(),
-            pending_dns: Vec::new(),
+            pending_dns: BTreeMap::new(),
+            dns_results: Arc::default(),
+            dns_kicks: Vec::new(),
             icmp: Vec::new(),
         })
     }
@@ -252,7 +248,36 @@ impl Gateway {
                 || ns.managed_uplink && dest.port() == 53
                 || !crate::conntrack::key(&p).is_some_and(|k| self.routed.contains_key(&k)))
         {
-            return self.node.port.receive_packet(p);
+            let before = self.node.port.rx.len();
+            if !self.node.port.receive_packet(p) {
+                return false;
+            }
+            // Examine only a newly queued complete segment, after any IP
+            // fragment reassembly. An ordinary ACK never allocates a socket.
+            if h.protocol == 6
+                && (dest.port() == 53 || !h.first)
+                && self.node.port.rx.len() > before
+            {
+                let segment = &self.node.port.rx.back().unwrap().0;
+                if let Some(header) = packet::header(segment) {
+                    let tuple = header.tuple;
+                    if tuple.destination.port() == 53
+                        && gateway_ip(tuple.destination.ip())
+                        && TcpPacket::new_checked(&segment[header.offset..]).is_ok_and(|tcp| {
+                            tcp.syn()
+                                && !tcp.ack()
+                                && !tcp.rst()
+                                && tcp.verify_checksum(
+                                    &ip(tuple.source.ip()),
+                                    &ip(tuple.destination.ip()),
+                                )
+                        })
+                    {
+                        self.listen_dns(key, tuple);
+                    }
+                }
+            }
+            return true;
         }
         if h.protocol == 6 && h.first {
             let traffic_class = if dest.is_ipv4() {
@@ -1018,8 +1043,96 @@ impl Gateway {
         });
         self.udp.retain_mut(|f| f.node != key);
         self.icmp.retain(|f| f.node != key);
+        self.reap_dns(Some(key));
+        self.pending_dns.retain(|_, p| {
+            if let ReplyTo::Udp { node, handle, .. } = p.to {
+                if node == key {
+                    *self.dns_bytes.get_mut(&handle).unwrap() -=
+                        p.ticket.packet().len().max(dns::reply_limit(false));
+                    return false;
+                }
+            }
+            true
+        });
+    }
+    // One smoltcp passive socket consumes one SYN. Keep the socket only
+    // while that connection exists, including its handshake and shutdown.
+    fn listen_dns(&mut self, node: u64, tuple: Tuple) {
+        if self.dns_tcp.iter().any(|s| {
+            s.tuple == tuple
+                && self.node.sockets.get::<tcp::Socket>(s.handle).state() != tcp::State::Closed
+        }) {
+            return;
+        }
+        let mut t = tcp_socket();
+        t.listen(endpoint(tuple.destination))
+            .expect("gateway DNS address");
+        self.dns_tcp.push(DnsTcp {
+            node,
+            tuple,
+            handle: self.node.sockets.add(t),
+            input: Vec::new(),
+            output: Vec::new(),
+            token: None,
+            last: Instant::now(),
+        });
+    }
+    fn reap_dns(&mut self, removed: Option<u64>) {
+        if self.dns_tcp.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        self.dns_tcp.retain(|session| {
+            let t = self.node.sockets.get_mut::<tcp::Socket>(session.handle);
+            if removed != Some(session.node)
+                && t.state() != tcp::State::Closed
+                && now.saturating_duration_since(session.last) < Duration::from_secs(30)
+            {
+                return true;
+            }
+            if let Some(token) = session.token {
+                self.pending_dns.remove(&token);
+            }
+            self.node.sockets.remove(session.handle);
+            false
+        });
+    }
+    pub(super) fn dns_session_deadline(&self) -> Option<Instant> {
+        let mut deadline = None;
+        if self
+            .dns_udp
+            .iter()
+            .any(|h| self.node.sockets.get::<udp::Socket>(*h).can_recv())
+        {
+            return Some(Instant::now());
+        }
+        for s in &self.dns_tcp {
+            let socket = self.node.sockets.get::<tcp::Socket>(s.handle);
+            let runnable = if s.token.is_some() {
+                false
+            } else if !s.output.is_empty() {
+                socket.can_send()
+            } else {
+                socket.can_recv()
+                    || !matches!(dns::stream_message(&s.input), Ok(None))
+                    || socket.state() == tcp::State::CloseWait
+            };
+            if runnable {
+                return Some(Instant::now());
+            }
+            let expiry = s.last + Duration::from_secs(30);
+            deadline = Some(deadline.map_or(expiry, |d: Instant| d.min(expiry)));
+        }
+        deadline
+    }
+    pub(super) fn dns_active(&self) -> bool {
+        !self.pending_dns.is_empty()
+    }
+    pub(super) fn dns_wait(&self) -> Option<(Arc<LinkSignal>, Instant)> {
+        // Token order is insertion order. All gateway requests use the same TTL.
         self.pending_dns
-            .retain(|p| !matches!(p.to,ReplyTo::Udp{node,..} if node==key));
+            .first_key_value()
+            .map(|(_, p)| (self.dns_results.ready.clone(), p.expires))
     }
     fn dns_reply(&mut self, to: &ReplyTo, data: Vec<u8>) {
         match *to {
@@ -1098,22 +1211,44 @@ impl Gateway {
             self.dns_reply(&to, dns::answer(&packet, &[], 5, limit));
             return;
         }
-        if self.pending_dns.len() >= 8 {
-            self.dns_reply(&to, dns::answer(&packet, &[], 2, limit));
-            return;
+        // The service has consumed the datagram, but the resolver still
+        // retains the question. Charge its socket until reply or cancellation.
+        let charge = packet.len().max(limit);
+        if let ReplyTo::Udp { handle, .. } = to {
+            let used = self.dns_bytes.get(&handle).copied().unwrap_or_default();
+            let budget = self
+                .node
+                .sockets
+                .get::<udp::Socket>(handle)
+                .payload_recv_capacity();
+            if used != 0 && used.saturating_add(charge) > budget {
+                self.dns_reply(&to, dns::answer(&packet, &[], 2, limit));
+                return;
+            }
         }
-        if let Some(token) = self.resolver.query(&q) {
+        let (answer, complete) = self.dns_results.prepare();
+        if let Some((ticket, kick)) = self.resolver.query_notify(q, complete) {
+            let token = ticket.id();
+            if let Some(kick) = kick {
+                self.dns_kicks.push(kick);
+            }
             if let ReplyTo::Tcp { handle } = to {
                 if let Some(s) = self.dns_tcp.iter_mut().find(|s| s.handle == handle) {
                     s.token = Some(token);
                 }
             }
-            self.pending_dns.push(PendingDns {
+            if let ReplyTo::Udp { handle, .. } = to {
+                *self.dns_bytes.entry(handle).or_default() += charge;
+            }
+            self.pending_dns.insert(
                 token,
-                question: packet,
-                to,
-                expires: Instant::now() + Duration::from_secs(10),
-            });
+                PendingDns {
+                    ticket,
+                    _answer: answer,
+                    to,
+                    expires: Instant::now() + Duration::from_secs(10),
+                },
+            );
         } else {
             self.dns_reply(&to, dns::answer(&packet, &[], 2, limit));
         }
@@ -1155,21 +1290,9 @@ impl Gateway {
                 }
             }
         }
+        self.reap_dns(None);
         for session in &mut self.dns_tcp {
             let t = self.node.sockets.get_mut::<tcp::Socket>(session.handle);
-            if t.state() == tcp::State::Closed || session.last.elapsed() > Duration::from_secs(30) {
-                let local = t
-                    .local_endpoint()
-                    .map(address)
-                    .unwrap_or(SocketAddr::new(v4(1).into(), 53));
-                t.abort();
-                let _ = t.listen(endpoint(local));
-                session.input.clear();
-                session.output.clear();
-                session.token = None;
-                session.last = Instant::now();
-                continue;
-            }
             if session.output.is_empty() && session.token.is_none() && t.can_recv() {
                 let room = dns::MAX_FRAME - session.input.len();
                 if room == 0 {
@@ -1232,42 +1355,41 @@ impl Gateway {
         for (q, to) in queries {
             self.dns_query(q, to, nodes, egress);
         }
-        while let Some((token, response)) = self.resolver.result() {
-            if let Some(index) = self.pending_dns.iter().position(|p| p.token == token) {
-                let p = self.pending_dns.remove(index);
-                if let ReplyTo::Tcp { handle } = p.to {
-                    if !self
-                        .dns_tcp
-                        .iter()
-                        .any(|s| s.handle == handle && s.token == Some(token))
-                    {
-                        continue;
-                    }
-                }
-                let limit = dns::reply_limit(matches!(p.to, ReplyTo::Tcp { .. }));
-                self.dns_reply(&p.to, response.answer(&p.question, limit));
+        #[cfg(not(target_os = "none"))]
+        self.dns_results.ready.drain();
+        while let Some((token, response)) = self.dns_results.pop() {
+            self.finish_dns(token, response);
+        }
+        if self.pending_dns.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        while let Some((&token, p)) = self.pending_dns.first_key_value() {
+            if p.expires > now {
+                break;
+            }
+            self.finish_dns(token, dns::Response::Addresses(Vec::new(), 2));
+        }
+    }
+    fn finish_dns(&mut self, token: u64, response: dns::Response) {
+        let Some(p) = self.pending_dns.remove(&token) else {
+            return;
+        };
+        if let ReplyTo::Udp { handle, .. } = p.to {
+            *self.dns_bytes.get_mut(&handle).unwrap() -=
+                p.ticket.packet().len().max(dns::reply_limit(false));
+        }
+        if let ReplyTo::Tcp { handle } = p.to {
+            if !self
+                .dns_tcp
+                .iter()
+                .any(|s| s.handle == handle && s.token == Some(token))
+            {
+                return;
             }
         }
-        let expired: Vec<_> = self
-            .pending_dns
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.expires <= Instant::now())
-            .map(|(i, _)| i)
-            .collect();
-        for i in expired.into_iter().rev() {
-            let p = self.pending_dns.remove(i);
-            if let ReplyTo::Tcp { handle } = p.to {
-                if !self
-                    .dns_tcp
-                    .iter()
-                    .any(|s| s.handle == handle && s.token == Some(p.token))
-                {
-                    continue;
-                }
-            }
-            self.dns_reply(&p.to, dns::answer(&p.question, &[], 2, 512));
-        }
+        let limit = dns::reply_limit(matches!(p.to, ReplyTo::Tcp { .. }));
+        self.dns_reply(&p.to, response.answer(p.ticket.packet(), limit));
     }
 }
 
@@ -1275,6 +1397,166 @@ impl Gateway {
 mod tests {
     use super::*;
     use trames_shared::io::Write;
+
+    fn dns_packet(id: u16) -> Vec<u8> {
+        let mut bytes = vec![0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        bytes[..2].copy_from_slice(&id.to_be_bytes());
+        bytes.extend_from_slice(b"\x04test\x07invalid\0\0\x01\0\x01");
+        bytes
+    }
+    #[test]
+    fn resident_dns_completion_wakes_original_gateway_without_native_waits() {
+        use trames_shared::{HostProtocols, IoSignal, IoWake};
+        #[derive(Default)]
+        struct Task(HostProtocols);
+        impl IoWake for Task {
+            fn wake_io(&self, signal: &Arc<IoSignal>) {
+                assert!(self.0.wake(signal));
+            }
+        }
+        let fabric = Fabric::new().unwrap();
+        let queue = dns::guest_queue().clone();
+        fabric.0.borrow_mut().gateway.resolver = dns::Resolver::resident(queue.clone());
+        let net = crate::Network::virtual_network(&fabric, 2, NetworkMode::Outbound).unwrap();
+        let s = net.socket(2, 2, 0).unwrap();
+        s.connect("10.0.0.1:53".parse().unwrap()).unwrap();
+        let task = Arc::<Task>::default();
+        let target: Arc<dyn IoWake> = task.clone();
+        task.0.register(net.protocol(), Arc::downgrade(&target));
+        let progress = || {
+            task.0
+                .progress(&|| panic!("DNS opened native event hub"))
+                .unwrap()
+        };
+        progress();
+        let q = dns_packet(4321);
+        s.send(&q, 0, None).unwrap();
+        progress();
+        progress();
+        let job = queue.pop().expect("resolver dispatched");
+        assert_eq!(job.question().packet, q);
+        assert!(task.0.deadline().unwrap() <= Instant::now() + Duration::from_secs(10));
+        assert!(!task.0.due());
+        job.complete(dns::Response::Addresses(
+            vec![Ipv4Addr::new(192, 0, 2, 4).into()],
+            0,
+        ));
+        assert!(task.0.due());
+        progress();
+        assert!(fabric.dns_wait().is_none());
+        let reply = s.recv(512, 0).unwrap().data;
+        assert_eq!(&reply[..2], &q[..2]);
+        assert_eq!(&reply[reply.len() - 4..], &[192, 0, 2, 4]);
+        assert!(queue.pop().is_none());
+    }
+    #[test]
+    fn dns_udp_budget_follows_payload_capacity_and_is_reclaimed_on_node_exit() {
+        let queue = Arc::<dns::Queue>::default();
+        let mut gateway = Gateway::new().unwrap();
+        gateway.resolver = dns::Resolver::resident(queue.clone());
+        let handle = gateway.dns_udp[0];
+        let capacity = gateway
+            .node
+            .sockets
+            .get::<udp::Socket>(handle)
+            .payload_recv_capacity()
+            / dns::reply_limit(false);
+        let to = ReplyTo::Udp {
+            handle,
+            node: 7,
+            peer: endpoint("10.0.0.2:44321".parse().unwrap()),
+        };
+        for id in 0..=capacity {
+            gateway.dns_query(dns_packet(id as u16), to.clone(), &BTreeMap::new(), true);
+        }
+        assert!(capacity > 8);
+        assert_eq!(gateway.pending_dns.len(), capacity);
+        gateway.close_node(7);
+        assert!(queue.pop().is_none());
+        assert_eq!(gateway.dns_bytes[&handle], 0);
+        assert!(!gateway.dns_active());
+    }
+    #[test]
+    fn dns_tcp_handles_follow_live_connections_past_the_old_listener_pool() {
+        let fabric = Fabric::new().unwrap();
+        let net = crate::Network::virtual_network(&fabric, 2, NetworkMode::Outbound).unwrap();
+        let before = fabric.0.borrow().gateway.node.sockets.iter().count();
+        assert!(fabric.0.borrow().gateway.dns_tcp.is_empty());
+        let mut clients = Vec::new();
+        for id in 0u16..40 {
+            let s = net.socket(2, 1, 0).unwrap();
+            let destination = match id % 2 {
+                0 => "10.0.0.1:53",
+                _ => "169.254.0.53:53",
+            };
+            assert_eq!(s.connect(destination.parse().unwrap()), Err(NetError(115)));
+            until(&s, || {
+                if s.connect_complete()? {
+                    Ok(())
+                } else {
+                    Err(NetError(11))
+                }
+            });
+            let mut q = dns_packet(id);
+            q.truncate(12);
+            q.extend_from_slice(b"\x07gateway\x06trames\0\0\x01\0\x01");
+            let frame = dns::frame(&q).unwrap();
+            assert_eq!(until(&s, || s.send(&frame, 0, None)), frame.len());
+            let reply = until(&s, || s.recv(512, 0)).data;
+            let reply = dns::stream_message(&reply).unwrap().unwrap();
+            assert_eq!(&reply[..2], &q[..2]);
+            assert_eq!(&reply[reply.len() - 4..], &[10, 0, 0, 1]);
+            clients.push(s);
+        }
+        let mut inner = fabric.0.borrow_mut();
+        let gateway = &mut inner.gateway;
+        assert_eq!(gateway.dns_tcp.len(), clients.len());
+        let node = gateway.dns_tcp[0].node;
+        gateway.close_node(node);
+        assert!(gateway.dns_tcp.is_empty());
+        assert_eq!(gateway.node.sockets.iter().count(), before);
+    }
+    #[test]
+    fn dns_timeout_and_reused_tcp_handle_reject_delayed_completions() {
+        let queue = Arc::<dns::Queue>::default();
+        let mut g = Gateway::new().unwrap();
+        g.resolver = dns::Resolver::resident(queue.clone());
+        g.listen_dns(
+            2,
+            Tuple {
+                source: "10.0.0.2:40001".parse().unwrap(),
+                destination: "10.0.0.1:53".parse().unwrap(),
+            },
+        );
+        let handle = g.dns_tcp[0].handle;
+        let ask = |g: &mut Gateway, id| {
+            g.dns_query(
+                dns_packet(id),
+                ReplyTo::Tcp { handle },
+                &BTreeMap::new(),
+                true,
+            );
+            queue.pop().unwrap()
+        };
+        let old = ask(&mut g, 1);
+        g.pending_dns.first_entry().unwrap().get_mut().expires = Instant::now();
+        g.dns_service(&BTreeMap::new(), true);
+        assert!(g.pending_dns.is_empty());
+        assert_eq!(g.dns_tcp[0].output[5] & 15, 2);
+        g.dns_tcp[0].output.clear();
+        let fresh = ask(&mut g, 2);
+        old.complete(dns::Response::Addresses(vec![], 0));
+        assert!(g.dns_results.pop().is_none());
+        fresh.complete(dns::Response::Wire(vec![0; 2]));
+        g.dns_service(&BTreeMap::new(), true);
+        assert_eq!(&g.dns_tcp[0].output[2..4], &2u16.to_be_bytes());
+        assert_eq!(g.dns_tcp[0].output[5] & 15, 2);
+        g.dns_tcp[0].output.clear();
+        drop(ask(&mut g, 3));
+        g.dns_service(&BTreeMap::new(), true);
+        assert_eq!(&g.dns_tcp[0].output[2..4], &3u16.to_be_bytes());
+        assert_eq!(g.dns_tcp[0].output[5] & 15, 2);
+    }
 
     pub(super) fn until<T>(
         socket: &Arc<crate::Socket>,

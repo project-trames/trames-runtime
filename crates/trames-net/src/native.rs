@@ -681,8 +681,12 @@ impl Socket {
                     .map_err(from_io)?;
             }
             entry.insert(
-                direct_dns::Endpoint::new(self.network.0.dns.clone(), self.kind == 1)
-                    .map_err(from_io)?,
+                direct_dns::Endpoint::with_capacity(
+                    self.network.0.dns.clone(),
+                    self.kind == 1,
+                    self.native.control()?.recv_buffer_size().map_err(from_io)?,
+                )
+                .map_err(from_io)?,
             );
             self.dns_revision.set(self.dns_revision.get() + 1);
         }
@@ -1571,7 +1575,17 @@ impl Socket {
             return Ok(());
         }
         self.native
-            .set_option(self.family, self.kind, level, name, value)
+            .set_option(self.family, self.kind, level, name, value)?;
+        if (level, name) == (1, 8) && self.family == 2 {
+            let endpoints = self.dns.borrow();
+            if !endpoints.is_empty() {
+                let capacity = self.native.control()?.recv_buffer_size().map_err(from_io)?;
+                for endpoint in endpoints.values() {
+                    endpoint.set_capacity(capacity);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn tcp_info(&self) -> Result<[u8; 104]> {

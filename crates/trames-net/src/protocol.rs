@@ -70,11 +70,13 @@ impl trames_shared::Protocol for Driver {
         }
         #[cfg(not(target_os = "none"))]
         fabric.native_sources(&mut sources)?;
-        Ok((
-            sources,
-            fabric
-                .protocol_delay()
-                .and_then(|d| trames_shared::time::Instant::now().checked_add(d)),
-        ))
+        let mut deadline = fabric
+            .protocol_delay()
+            .and_then(|d| trames_shared::time::Instant::now().checked_add(d));
+        if let Some((queue, expiry)) = fabric.dns_wait() {
+            sources.push(trames_shared::ProtocolSource::Local(queue.ready.clone()));
+            deadline = Some(deadline.map_or(expiry, |d| d.min(expiry)));
+        }
+        Ok((sources, deadline))
     }
 }

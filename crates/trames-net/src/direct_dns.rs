@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! DNS-only endpoint for native networking. Ordinary traffic never enters an IP fabric.
 use crate::{dns, NetError, NetworkMode, Received, MSG_PEEK};
-use alloc::{collections::BTreeMap, collections::VecDeque, sync::Arc, sync::Weak};
+use alloc::{collections::BTreeMap, collections::VecDeque, sync::Arc};
 use core::{
     net::Ipv4Addr, net::SocketAddr, sync::atomic::AtomicU64, sync::atomic::Ordering::Relaxed,
     time::Duration,
@@ -17,61 +17,24 @@ pub(crate) const ROUTABLE_ADDRESS: SocketAddr =
 pub(crate) fn system_address(address: SocketAddr) -> bool {
     address == ADDRESS || address == ROUTABLE_ADDRESS
 }
-const LIMIT: usize = 8;
 const BUFFER: usize = dns::MAX_FRAME;
 type Result<T> = core::result::Result<T, NetError>;
 struct Pending {
-    endpoint: Weak<Endpoint>,
-    question: Vec<u8>,
+    ticket: dns::Ticket,
     deadline: Instant,
-}
-struct Resolver {
-    worker: dns::Resolver,
-    pending: BTreeMap<u64, Pending>,
 }
 pub(crate) struct Service {
     mode: NetworkMode,
-    resolver: Mutex<Option<Resolver>>,
+    resolver: dns::Resolver,
 }
 impl Service {
     pub fn new(mode: NetworkMode) -> Arc<Self> {
         Arc::new(Self {
             mode,
-            resolver: Mutex::new(None),
+            resolver: dns::Resolver::new(),
         })
     }
-    fn tick(&self) {
-        let mut resolver = self.resolver.lock().unwrap();
-        let Some(r) = resolver.as_mut() else { return };
-        r.pending.retain(|_, p| {
-            let Some(e) = p.endpoint.upgrade() else {
-                return false;
-            };
-            if p.deadline <= Instant::now() {
-                e.complete(dns::answer(&p.question, &[], 2, 512));
-                false
-            } else {
-                true
-            }
-        });
-    }
-    fn complete(&self, token: u64, response: dns::Response) {
-        let pending = self
-            .resolver
-            .lock()
-            .unwrap()
-            .as_mut()
-            .and_then(|r| r.pending.remove(&token));
-        if let Some(pending) = pending {
-            if let Some(endpoint) = pending.endpoint.upgrade() {
-                endpoint.complete(
-                    response.answer(&pending.question, dns::reply_limit(endpoint.stream)),
-                );
-            }
-        }
-    }
     fn submit(self: &Arc<Self>, endpoint: &Arc<Endpoint>, packet: &[u8]) -> Result<()> {
-        self.tick();
         // Reserve the original per-endpoint bound in the same transaction as
         // all other pending/reply changes. Parallel malformed/local requests
         // must not each pass an independent check and overflow the queue.
@@ -92,33 +55,32 @@ impl Service {
             admission.reply(dns::answer(packet, &[], 5, 512));
             return Ok(());
         }
-        let mut resolver = self.resolver.lock().unwrap();
-        let r = resolver.get_or_insert_with(|| Resolver {
-            worker: dns::Resolver::new(),
-            pending: BTreeMap::new(),
-        });
-        if r.pending.len() >= LIMIT {
-            return Err(NetError(11));
-        }
-        let service = Arc::downgrade(self);
-        if let Some(token) = r.worker.query_notify(
-            &question,
+        let target = Arc::downgrade(endpoint);
+        // Only this endpoint serializes registration with an early result.
+        // There is no namespace lock or scan of unrelated pending queries.
+        let mut outstanding = endpoint.outstanding.lock().unwrap();
+        if let Some((ticket, kick)) = self.resolver.query_notify(
+            question,
             Box::new(move |token, response| {
-                if let Some(service) = service.upgrade() {
-                    service.complete(token, response);
+                if let Some(e) = target.upgrade() {
+                    e.deliver(token, response);
                 }
             }),
         ) {
-            r.pending.insert(
-                token,
+            outstanding.insert(
+                ticket.id(),
                 Pending {
-                    endpoint: Arc::downgrade(endpoint),
-                    question: question.packet,
+                    ticket,
                     deadline: Instant::now() + Duration::from_secs(5),
                 },
             );
             admission.queued();
+            drop(outstanding);
+            if let Some(kick) = kick {
+                kick();
+            }
         } else {
+            drop(outstanding);
             admission.reply(dns::answer(packet, &[], 2, 512));
         }
         Ok(())
@@ -132,16 +94,33 @@ struct Input {
 #[derive(Default)]
 struct State {
     replies: VecDeque<Vec<u8>>,
+    capacity: usize,
+    buffered: usize,
     pending: usize,
     read_closed: bool,
     write_closed: bool,
+}
+impl State {
+    // A pending query charges a maximum reply. Use actual bytes on
+    // completion. Allow one last indivisible message across the threshold.
+    fn writable(&self, stream: bool) -> bool {
+        let reserve = if stream {
+            dns::MAX_FRAME
+        } else {
+            dns::reply_limit(false)
+        };
+        self.buffered
+            .saturating_add(self.pending.saturating_mul(reserve))
+            < self.capacity
+    }
 }
 pub(crate) struct Endpoint {
     service: Arc<Service>,
     stream: bool,
     // Only this stream's input/framing transaction spans submit. Completion
-    // needs only state, never input. Lock order: input -> resolver -> state;
-    // no method calls the resolver or takes input while holding state.
+    // never takes input. Remove a ticket before publishing its reply and
+    // release the outstanding guard before locking endpoint state.
+    outstanding: Mutex<BTreeMap<u64, Pending>>,
     input: Mutex<Input>,
     state: Mutex<State>,
     epoch: AtomicU64,
@@ -170,18 +149,39 @@ impl Drop for Admission<'_> {
     }
 }
 impl Endpoint {
+    #[cfg(test)]
     pub fn new(service: Arc<Service>, stream: bool) -> trames_shared::io::Result<Arc<Self>> {
+        Self::with_capacity(service, stream, 64 * 1024)
+    }
+    pub fn with_capacity(
+        service: Arc<Service>,
+        stream: bool,
+        capacity: usize,
+    ) -> trames_shared::io::Result<Arc<Self>> {
         let (ready, notify) = trames_platform::notification()?;
         Ok(Arc::new(Self {
             service,
             stream,
+            outstanding: Mutex::default(),
             input: Mutex::default(),
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                capacity: capacity.max(1),
+                ..State::default()
+            }),
             epoch: AtomicU64::new(0),
             write_epoch: AtomicU64::new(0),
             ready: Arc::new(ready),
             notify,
         }))
+    }
+    pub fn set_capacity(&self, capacity: usize) {
+        let mut s = self.state.lock().unwrap();
+        let before = s.writable(self.stream);
+        s.capacity = capacity.max(1);
+        if !before && s.writable(self.stream) {
+            self.write_epoch.fetch_add(1, Relaxed);
+            self.notify();
+        }
     }
     pub fn next_datagram_len(&self) -> Option<usize> {
         let state = self.state.lock().unwrap();
@@ -210,7 +210,7 @@ impl Endpoint {
         if !self.stream && s.write_closed {
             return Err(NetError(32));
         }
-        if s.pending + s.replies.len() >= LIMIT {
+        if !s.writable(self.stream) {
             return Err(NetError(11));
         }
         s.pending += 1;
@@ -219,8 +219,15 @@ impl Endpoint {
             pending: true,
         })
     }
+    fn deliver(&self, token: u64, response: dns::Response) {
+        let pending = self.outstanding.lock().unwrap().remove(&token);
+        if let Some(p) = pending {
+            self.complete(response.answer(p.ticket.packet(), dns::reply_limit(self.stream)));
+        }
+    }
     fn complete(&self, mut packet: Vec<u8>) {
         let mut s = self.state.lock().unwrap();
+        let blocked = !s.writable(self.stream);
         s.pending -= 1;
         if s.read_closed {
             self.write_epoch.fetch_add(1, Relaxed);
@@ -230,7 +237,11 @@ impl Endpoint {
         if self.stream {
             packet = dns::frame(&packet).expect("bounded DNS response");
         }
+        s.buffered += packet.len();
         s.replies.push_back(packet);
+        if blocked && s.writable(self.stream) {
+            self.write_epoch.fetch_add(1, Relaxed);
+        }
         self.epoch.fetch_add(1, Relaxed);
         // This endpoint's queue lock covers publication and notification. A
         // waiter drains before its deciding readiness check under the same lock.
@@ -238,7 +249,26 @@ impl Endpoint {
         self.notify();
     }
     fn pump(self: &Arc<Self>) {
-        self.service.tick();
+        loop {
+            let expired = {
+                let mut outstanding = self.outstanding.lock().unwrap();
+                if outstanding
+                    .first_key_value()
+                    .is_some_and(|(_, p)| p.deadline <= Instant::now())
+                {
+                    outstanding.pop_first()
+                } else {
+                    None
+                }
+            };
+            let Some((_, p)) = expired else { break };
+            self.complete(dns::answer(
+                p.ticket.packet(),
+                &[],
+                2,
+                dns::reply_limit(self.stream),
+            ));
+        }
         if !self.stream {
             return;
         }
@@ -331,7 +361,7 @@ impl Endpoint {
         if s.read_closed || self.stream && count == 0 {
             return Ok(empty());
         }
-        let writable_changed = !self.stream && s.pending + s.replies.len() == LIMIT;
+        let blocked = !s.writable(self.stream);
         let Some(front) = s.replies.front_mut() else {
             return if self.stream
                 && s.write_closed
@@ -350,14 +380,17 @@ impl Endpoint {
         if flags & MSG_PEEK == 0 {
             if self.stream && size != front.len() {
                 front.drain(..size);
+                s.buffered -= size;
             } else {
-                s.replies.pop_front();
+                let removed = s.replies.pop_front().unwrap();
+                s.buffered -= removed.len();
                 released = true;
             }
         }
+        let writable_changed = blocked && s.writable(self.stream);
         drop(s);
         drop(input);
-        if released {
+        if released || writable_changed {
             if writable_changed {
                 self.write_epoch.fetch_add(1, Relaxed);
                 self.notify();
@@ -395,7 +428,7 @@ impl Endpoint {
             && if self.stream {
                 input.as_ref().unwrap().bytes.len() < BUFFER
             } else {
-                s.pending + s.replies.len() < LIMIT
+                s.writable(self.stream)
             };
         (if readable { events & 1 } else { 0 }) | (if writable { events & 4 } else { 0 })
     }
@@ -407,6 +440,7 @@ impl Endpoint {
         if how != 1 {
             s.read_closed = true;
             s.replies.clear();
+            s.buffered = 0;
         }
         if how != 0 {
             s.write_closed = true;
@@ -507,7 +541,8 @@ mod tests {
         assert_eq!(stream.poll(1), 24);
 
         let udp = Endpoint::new(service, false).unwrap();
-        for _ in 0..LIMIT {
+        udp.set_capacity(12 * 8);
+        for _ in 0..8 {
             udp.send(b"xx").unwrap();
         }
         assert_eq!(udp.poll(4), 0);
@@ -520,11 +555,12 @@ mod tests {
         assert_ne!(udp.write_epoch(), epoch);
     }
     #[test]
-    fn concurrent_datagram_admission_keeps_the_original_bound_and_returns_slots() {
+    fn concurrent_datagram_admission_respects_the_receive_budget_and_releases_bytes() {
         fn shared<T: Send + Sync>() {}
         shared::<Service>();
         shared::<Endpoint>();
         let e = Endpoint::new(Service::new(NetworkMode::Loopback), false).unwrap();
+        e.set_capacity(12 * 8);
         let start = std::sync::Barrier::new(33);
         std::thread::scope(|scope| {
             let jobs: Vec<_> = (0..32)
@@ -545,11 +581,11 @@ mod tests {
                     result => panic!("{result:?}"),
                 }
             }
-            assert_eq!(accepted, LIMIT);
+            assert_eq!(accepted, 8);
         });
         assert_eq!(e.state.lock().unwrap().pending, 0);
-        assert_eq!(e.epoch(), LIMIT as u64);
-        for _ in 0..LIMIT {
+        assert_eq!(e.epoch(), 8u64);
+        for _ in 0..8 {
             assert_eq!(e.recv(512, 0).unwrap().data[3] & 15, 1);
         }
         e.send(b"again").unwrap();
@@ -604,60 +640,84 @@ mod tests {
         assert_eq!(e.epoch(), 65, "64 replies and the final EOF transition");
     }
     #[test]
-    fn resolver_backpressure_rolls_back_admission_and_preserves_buffered_frames() {
-        for stream in [false, true] {
-            let service = Service::new(NetworkMode::Full);
-            let blocker = Endpoint::new(service.clone(), false).unwrap();
-            let q = query(17, b"localhost", 1);
-            // Keep the actual namespace resolver table full without relying
-            // on host DNS latency. These weak outstanding targets model jobs
-            // whose callers disappear while another socket is backpressured.
-            *service.resolver.lock().unwrap() = Some(Resolver {
-                worker: dns::Resolver::new(),
-                pending: (0..LIMIT as u64)
-                    .map(|token| {
-                        (
-                            token,
-                            Pending {
-                                endpoint: Arc::downgrade(&blocker),
-                                question: q.clone(),
-                                deadline: Instant::now() + Duration::from_secs(30),
-                            },
-                        )
-                    })
-                    .collect(),
-            });
-            let e = Endpoint::new(service.clone(), stream).unwrap();
-            if stream {
-                let frame = [&(q.len() as u16).to_be_bytes()[..], &q].concat();
-                assert_eq!(e.send(&frame), Ok(frame.len()));
-                e.shutdown(1).unwrap();
-                assert!(
-                    matches!(e.recv(512, 0), Err(NetError(11))),
-                    "buffered frame must not become EOF"
-                );
-            } else {
-                assert_eq!(e.send(&q), Err(NetError(11)));
-            }
-            assert_eq!(e.state.lock().unwrap().pending, 0);
-            assert!(e.state.lock().unwrap().replies.is_empty());
-            drop(blocker);
-            if !stream {
+    fn namespace_accepts_independent_queries_and_cancels_abandoned_tickets() {
+        let queue = Arc::<dns::Queue>::default();
+        let service = Arc::new(Service {
+            mode: NetworkMode::Full,
+            resolver: dns::Resolver::resident(queue.clone()),
+        });
+        let endpoints: Vec<_> = (0..64)
+            .map(|id| {
+                let e = Endpoint::new(service.clone(), false).unwrap();
+                let q = query(id, b"localhost", 1);
                 assert_eq!(e.send(&q), Ok(q.len()));
-            }
-            ready(&e);
-            let answer = e.recv(512, 0).unwrap().data;
-            let packet = if stream { &answer[2..] } else { &answer[..] };
-            assert_eq!(&packet[..2], &q[..2]);
-            assert_eq!(packet[3] & 15, 0);
-            if stream {
-                assert!(e.recv(512, 0).unwrap().data.is_empty());
-            }
-            assert_eq!(e.state.lock().unwrap().pending, 0);
-        }
+                e
+            })
+            .collect();
+        let in_flight = queue.pop().unwrap();
+        assert_eq!(&in_flight.question().packet[..2], &0u16.to_be_bytes());
+        drop(endpoints);
+        assert!(queue.pop().is_none());
+        in_flight.complete(dns::Response::Addresses(Vec::new(), 0));
     }
     #[test]
-    fn shared_resolver_dispatches_concurrent_endpoints_and_reclaims_dead_requests() {
+    fn dns_receive_budget_tracks_resize_peek_and_out_of_order_completion() {
+        let queue = Arc::<dns::Queue>::default();
+        let service = Arc::new(Service {
+            mode: NetworkMode::Full,
+            resolver: dns::Resolver::resident(queue.clone()),
+        });
+        let e = Endpoint::with_capacity(service, false, 512).unwrap();
+        let q = query(9, b"localhost", 1);
+        e.send(&q).unwrap();
+        assert_eq!(e.send(&q), Err(NetError(11)));
+        e.set_capacity(512 * 32);
+        for id in 10..41 {
+            e.send(&query(id, b"localhost", 1)).unwrap();
+        }
+        let mut jobs = Vec::new();
+        while let Some(job) = queue.pop() {
+            jobs.push(job);
+        }
+        assert_eq!(jobs.len(), 32);
+        e.set_capacity(1);
+        for job in jobs.into_iter().rev() {
+            job.complete(dns::Response::Addresses(Vec::new(), 0));
+        }
+        for id in (9u16..41).rev() {
+            assert_eq!(e.poll(4), 0);
+            let peek = e.recv(512, MSG_PEEK).unwrap();
+            assert_eq!(&peek.data[..2], &id.to_be_bytes());
+            assert_eq!(e.recv(512, 0).unwrap().data, peek.data);
+        }
+        assert_eq!(e.poll(4), 4);
+        assert_eq!(e.state.lock().unwrap().buffered, 0);
+    }
+    #[test]
+    fn stream_backpressure_preserves_buffered_frames_until_replies_drain() {
+        let queue = Arc::<dns::Queue>::default();
+        let service = Arc::new(Service {
+            mode: NetworkMode::Full,
+            resolver: dns::Resolver::resident(queue.clone()),
+        });
+        let e = Endpoint::with_capacity(service, true, 1).unwrap();
+        for id in 0..2 {
+            let frame = dns::frame(&query(id, b"localhost", 1)).unwrap();
+            assert_eq!(e.send(&frame), Ok(frame.len()));
+        }
+        e.shutdown(1).unwrap();
+        for id in 0u16..2 {
+            let request = queue.pop().unwrap();
+            assert!(queue.pop().is_none());
+            assert_eq!(&request.question().packet[..2], &id.to_be_bytes());
+            assert!(matches!(e.recv(512, 0), Err(NetError(11))));
+            request.complete(dns::Response::Addresses(Vec::new(), 0));
+            assert_eq!(&e.recv(512, 0).unwrap().data[2..4], &id.to_be_bytes());
+        }
+        assert!(e.recv(512, 0).unwrap().data.is_empty());
+    }
+    #[test]
+    fn shared_resolver_dispatches_concurrent_endpoints() {
         let native = [localhost_rcode(1), localhost_rcode(28)];
         let service = Service::new(NetworkMode::Full);
         std::thread::scope(|scope| {
@@ -679,53 +739,7 @@ mod tests {
                 });
             }
         });
-        assert!(service
-            .resolver
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .pending
-            .is_empty());
-        let e = Endpoint::new(service.clone(), false).unwrap();
-        let weak = Arc::downgrade(&e);
-        // Model a queued request whose endpoint dies before completion. Sending
-        // a real query races an already-running completion's temporary Arc;
-        // a delivered reply does not mean that callback has returned yet.
-        service
-            .resolver
-            .lock()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .pending
-            .insert(
-                u64::MAX,
-                Pending {
-                    endpoint: weak.clone(),
-                    question: query(99, b"localhost", 1),
-                    deadline: Instant::now() + Duration::from_secs(5),
-                },
-            );
-        drop(e);
-        assert!(weak.upgrade().is_none());
-        assert!(service
-            .resolver
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .pending
-            .contains_key(&u64::MAX));
-        service.tick();
-        assert!(service
-            .resolver
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .pending
-            .is_empty());
+
         std::thread::spawn(move || drop(service)).join().unwrap();
     }
     fn query(id: u16, name: &[u8], kind: u16) -> Vec<u8> {
@@ -820,11 +834,12 @@ mod tests {
         let q = query(1, b"external.invalid", 1);
         e.send(&q).unwrap();
         assert_eq!(e.recv(512, 0).unwrap().data[3] & 15, 5);
-        for _ in 0..LIMIT {
+        e.set_capacity(12 * 8);
+        for _ in 0..8 {
             assert_eq!(e.send(b"xx").unwrap(), 2);
         }
         assert!(matches!(e.send(b"xx"), Err(NetError(11))));
-        for _ in 0..LIMIT {
+        for _ in 0..8 {
             assert_eq!(e.recv(512, 0).unwrap().data[3] & 15, 1);
         }
         let tcp = Endpoint::new(e.service.clone(), true).unwrap();

@@ -28,7 +28,7 @@ impl LinkSignal {
         });
         Ok(&m.0)
     }
-    fn drain(&self) {
+    pub(crate) fn drain(&self) {
         if let Some(m) = self.mirror.get() {
             let _ = m.0.clear();
         }
@@ -125,6 +125,7 @@ impl Socket {
         };
         let delay = fabric.as_ref().map(|f| f.next_wait());
         let external = fabric.as_ref().and_then(|f| f.external_waiter());
+        let dns = fabric.as_ref().and_then(Fabric::dns_wait);
         if let Some(fabric) = fabric {
             native.extend(fabric.native_waiters().into_iter().map(|(s, _)| s));
         }
@@ -137,6 +138,9 @@ impl Socket {
                 LinkWait::Local(s) => sources.push(WaitSource::Local(s)),
                 LinkWait::Wire(w) => sources.extend(w.sources().into_iter().map(WaitSource::Wire)),
             }
+        }
+        if let Some((queue, _)) = dns {
+            sources.push(WaitSource::Local(queue));
         }
         (sources, delay)
     }
@@ -195,7 +199,14 @@ pub fn wait_with_fds(
         native.extend(f.native_waiters());
     }
     use trames_platform::fd::AsFd;
-    let links: Vec<_> = fabrics.iter().filter_map(Fabric::external_waiter).collect();
+    let links: Vec<_> = fabrics
+        .iter()
+        .flat_map(|f| {
+            f.external_waiter()
+                .into_iter()
+                .chain(f.dns_wait().map(|(q, _)| LinkWait::Local(q)))
+        })
+        .collect();
     let mut fds = fds.to_vec();
     #[cfg(windows)]
     let mut link_fds = Vec::new();

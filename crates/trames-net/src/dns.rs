@@ -1,216 +1,193 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Bounded DNS wire service, backed by the supported host system resolver.
+//! Resident requests shared by the gateway and direct DNS endpoints. The
+//! endpoint owns cancellation. Only a typed question crosses the I/O boundary.
 use alloc::sync::Arc;
-use core::net::IpAddr;
-use std::{sync::mpsc, sync::Mutex};
-pub(crate) use trames_kernel_net::dns::*;
+pub use trames_kernel_net::dns::*;
 use trames_shared::prelude::*;
-pub(crate) struct Resolver {
-    jobs: Option<mpsc::SyncSender<Job>>,
-    results: mpsc::Receiver<(u64, Response)>,
-    next: u64,
-}
+use trames_shared::{
+    queue::{Prepared, Registration, Requests},
+    state::Slot,
+    Readiness,
+};
+#[cfg(not(target_os = "none"))]
+mod host;
+
 type Completion = Box<dyn FnOnce(u64, Response) + Send>;
-struct Job {
+struct Work {
     id: u64,
     question: Question,
-    complete: Option<Completion>,
+    complete: Slot<Option<Completion>>,
 }
-#[cfg(unix)]
-unsafe extern "C" {
-    fn trames_dns_send(query: *const u8, query_len: i32, reply: *mut u8, reply_len: i32) -> i32;
-}
-#[cfg(unix)]
-fn resolve_records(question: &Question) -> Response {
-    let mut packet = vec![0; 65535];
-    // SAFETY: C receives only bounded, owned wire buffers on this DNS worker.
-    // It uses a per-call resolver context (or musl's stateless res_send), never
-    // guest memory or a shared mutable resolver object.
-    let size = unsafe {
-        trames_dns_send(
-            question.packet.as_ptr(),
-            question.packet.len() as i32,
-            packet.as_mut_ptr(),
-            packet.len() as i32,
-        )
-    };
-    if size < 12
-        || size as usize > packet.len()
-        || packet[..2] != question.packet[..2]
-        || packet[2] & 0x80 == 0
-    {
-        return Response::Addresses(vec![], 2);
+/// A consumed job has one completion. An abandoned I/O request fails the
+/// original query, unless its endpoint has already withdrawn the ticket.
+#[must_use]
+pub struct Lookup(Arc<Work>);
+impl Lookup {
+    pub fn question(&self) -> &Question {
+        &self.0.question
     }
-    packet.truncate(size as usize);
-    Response::Wire(packet)
-}
-// Resolve only the requested family. An A query must not wait for an unrelated
-// AAAA timeout in the host resolver (and vice versa). The blocking call remains
-// on the two bounded workers; guest memory/pointers never enter this API.
-#[cfg(unix)]
-fn resolve(name: &str, kind: u16) -> (Vec<IpAddr>, u8) {
-    use nix::libc;
-    let Ok(name) = alloc::ffi::CString::new(name) else {
-        return (vec![], 1);
-    };
-    // SAFETY: zero is a valid addrinfo hint, the CString is NUL terminated,
-    // result is written by libc. Each owned result is freed exactly once.
-    let mut hints: libc::addrinfo = unsafe { core::mem::zeroed() };
-    hints.ai_family = if kind == 1 {
-        libc::AF_INET
-    } else {
-        libc::AF_INET6
-    };
-    hints.ai_socktype = libc::SOCK_STREAM;
-    let mut list = core::ptr::null_mut();
-    let code = unsafe { libc::getaddrinfo(name.as_ptr(), core::ptr::null(), &hints, &mut list) };
-    if code != 0 {
-        return (vec![], if code == libc::EAI_NONAME { 3 } else { 2 });
-    }
-    struct Addresses(*mut libc::addrinfo);
-    impl Drop for Addresses {
-        fn drop(&mut self) {
-            unsafe { libc::freeaddrinfo(self.0) }
-        }
-    }
-    let owned = Addresses(list);
-    let mut out = vec![];
-    let mut cursor = owned.0;
-    while !cursor.is_null() {
-        // SAFETY: nodes/address storage belong to the live libc result list.
-        // Family and length are checked before copying either sockaddr type.
-        let node = unsafe { &*cursor };
-        if !node.ai_addr.is_null() {
-            if node.ai_family == libc::AF_INET
-                && (node.ai_addrlen as usize) >= core::mem::size_of::<libc::sockaddr_in>()
+    pub fn complete(self, response: Response) {
+        let response = match response {
+            Response::Wire(ref packet)
+                if !(12..=MAX_MESSAGE).contains(&packet.len())
+                    || packet[..2] != self.question().packet[..2]
+                    || packet[2] & 0x80 == 0 =>
             {
-                let a = unsafe { &*(node.ai_addr as *const libc::sockaddr_in) };
-                out.push(core::net::Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr)).into());
-            } else if node.ai_family == libc::AF_INET6
-                && (node.ai_addrlen as usize) >= core::mem::size_of::<libc::sockaddr_in6>()
-            {
-                let a = unsafe { &*(node.ai_addr as *const libc::sockaddr_in6) };
-                out.push(core::net::Ipv6Addr::from(a.sin6_addr.s6_addr).into());
+                Response::Addresses(Vec::new(), 2)
             }
+            other => other,
+        };
+        if let Some(send) = self.0.complete.replace(None) {
+            send(self.0.id, response);
         }
-        cursor = node.ai_next;
-    }
-    (out, 0)
-}
-#[cfg(windows)]
-fn resolve_records(question: &Question) -> Response {
-    match trames_platform::dns::query_wire(
-        &question.packet,
-        core::time::Duration::from_secs(3),
-        question.tcp,
-    ) {
-        Ok(packet)
-            if packet.len() >= 12
-                && packet[..2] == question.packet[..2]
-                && packet[2] & 0x80 != 0 =>
-        {
-            Response::Wire(packet)
-        }
-        Err(error) if error.raw_os_error() == Some(9501) => {
-            // DNS_INFO_NO_RECORDS is NODATA, not a nonexistent name.
-            Response::Addresses(Vec::new(), 0)
-        }
-        Err(error) if error.raw_os_error() == Some(9003) => Response::Addresses(Vec::new(), 3),
-        _ => Response::Addresses(Vec::new(), 2),
     }
 }
-#[cfg(windows)]
-fn resolve_addresses(question: &Question) -> Response {
-    match trames_platform::dns::resolve_host(&question.name, question.kind == 28) {
-        Ok(addresses) => address_response(addresses, 0),
-        Err(error) if error.raw_os_error() == Some(11004) => Response::Addresses(Vec::new(), 0),
-        Err(error) if error.raw_os_error() == Some(11001) => {
-            // WSAHOST_NOT_FOUND also means "no result for these parameters".
-            // An A-only host can produce it for AF_INET6. Only the original
-            // question's native DNS result can distinguish NODATA/NXDOMAIN;
-            // never query the unrelated family or invent a negative name.
-            resolve_records(question)
+impl Drop for Lookup {
+    fn drop(&mut self) {
+        if let Some(send) = self.0.complete.replace(None) {
+            send(self.0.id, Response::Addresses(Vec::new(), 2));
         }
-        Err(_) => Response::Addresses(Vec::new(), 2),
     }
 }
-#[cfg(unix)]
-fn resolve_addresses(question: &Question) -> Response {
-    let (addresses, code) = resolve(&question.name, question.kind);
-    address_response(addresses, code)
+pub(crate) struct Ticket {
+    work: Arc<Work>,
+    _registration: Registration<Work>,
 }
-fn address_response(mut addresses: Vec<IpAddr>, code: u8) -> Response {
-    addresses.sort();
-    addresses.dedup();
-    Response::Addresses(addresses, code)
+impl Ticket {
+    pub fn id(&self) -> u64 {
+        self.work.id
+    }
+    pub fn packet(&self) -> &[u8] {
+        &self.work.question.packet
+    }
 }
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        drop(self.work.complete.replace(None));
+    }
+}
+#[derive(Default)]
+pub struct Queue {
+    jobs: Requests<Work>,
+    ready: Arc<Readiness>,
+}
+impl Queue {
+    pub fn readiness(&self) -> Arc<Readiness> {
+        self.ready.clone()
+    }
+    pub fn pop(&self) -> Option<Lookup> {
+        self.jobs.pop().map(Lookup)
+    }
+}
+
+/// An executor can drain this queue into its existing device transport.
+/// There is no blocking call or dedicated worker in the Guest.
+#[cfg(any(target_os = "none", test))]
+pub fn guest_queue() -> &'static Arc<Queue> {
+    static QUEUE: trames_shared::Published<Arc<Queue>> = trames_shared::Published::new();
+    QUEUE.get_or_publish(Arc::default)
+}
+
+pub(crate) struct Resolver {
+    queue: Arc<Queue>,
+    next: core::sync::atomic::AtomicU64,
+    #[cfg(not(target_os = "none"))]
+    pool: Option<std::sync::OnceLock<host::Pool>>,
+}
+
+pub(crate) type Kick = Box<dyn FnOnce() + Send>;
 impl Resolver {
     pub fn new() -> Self {
-        let (jobs, rx) = mpsc::sync_channel::<Job>(8);
-        let rx = Arc::new(Mutex::new(rx));
-        let (tx, results) = mpsc::sync_channel(8);
-        let mut workers = 0;
-        for _ in 0..2 {
-            let rx = rx.clone();
-            let tx = tx.clone();
-            if std::thread::Builder::new()
-                .name("trames-dns".into())
-                .spawn(move || loop {
-                    let Ok(job) = rx.lock().unwrap().recv() else {
-                        break;
-                    };
-                    let Job {
-                        id,
-                        question,
-                        complete,
-                    } = job;
-                    let response = if matches!(question.kind, 1 | 28) {
-                        resolve_addresses(&question)
-                    } else {
-                        resolve_records(&question)
-                    };
-                    if let Some(complete) = complete {
-                        complete(id, response);
-                    } else if tx.send((id, response)).is_err() {
-                        break;
-                    }
-                })
-                .is_ok()
-            {
-                workers += 1;
-            }
-        }
+        #[cfg(target_os = "none")]
+        return Self::resident(guest_queue().clone());
+        #[cfg(not(target_os = "none"))]
         Self {
-            jobs: (workers != 0).then_some(jobs),
-            results,
-            next: 1,
+            queue: Arc::default(),
+            next: core::sync::atomic::AtomicU64::new(1),
+            pool: Some(std::sync::OnceLock::new()),
         }
     }
-    pub fn query(&mut self, q: &Question) -> Option<u64> {
-        self.submit(q, None)
+    #[cfg(any(target_os = "none", test))]
+    pub fn resident(queue: Arc<Queue>) -> Self {
+        Self {
+            queue,
+            next: core::sync::atomic::AtomicU64::new(1),
+            #[cfg(not(target_os = "none"))]
+            pool: None,
+        }
     }
-    /// Direct endpoints publish from the existing blocking resolver worker;
-    /// they must not depend on another guest syscall to drain the result queue.
-    pub fn query_notify(&mut self, q: &Question, complete: Completion) -> Option<u64> {
-        self.submit(q, Some(complete))
-    }
-    fn submit(&mut self, q: &Question, complete: Option<Completion>) -> Option<u64> {
-        let id = self.next;
-        self.next = self.next.checked_add(1)?;
-        self.jobs
-            .as_ref()?
-            .try_send(Job {
-                id,
-                question: q.clone(),
-                complete,
-            })
+    pub fn query_notify(
+        &self,
+        question: Question,
+        complete: Completion,
+    ) -> Option<(Ticket, Option<Kick>)> {
+        use core::sync::atomic::Ordering::Relaxed;
+        let id = self
+            .next
+            .try_update(Relaxed, Relaxed, |id| id.checked_add(1))
             .ok()?;
-        Some(id)
-    }
-    pub fn result(&self) -> Option<(u64, Response)> {
-        self.results.try_recv().ok()
+        let work = Arc::new(Work {
+            id,
+            question,
+            complete: Slot::new(Some(complete)),
+        });
+        let registration = self
+            .queue
+            .jobs
+            .submit_if(&mut Prepared::new(&work), || true)?;
+        let ticket = Ticket {
+            work,
+            _registration: registration,
+        };
+        #[cfg(not(target_os = "none"))]
+        if let Some(pool) = &self.pool {
+            return pool
+                .get_or_init(|| host::Pool::new(self.queue.clone()))
+                .wake()
+                .then_some((ticket, None));
+        }
+        let ready = self.queue.readiness();
+        Some((ticket, Some(Box::new(move || ready.notify_atomic()))))
     }
 }
+
+/// Completions remain owned by the submitting gateway until delivery,
+/// cancellation or expiry. No result channel can block a resolver worker.
+#[derive(Default)]
+pub(crate) struct Results {
+    finished: Requests<Answer>,
+    pub ready: Arc<crate::LinkSignal>,
+}
+#[derive(Default)]
+pub(crate) struct Answer {
+    value: Slot<Option<(u64, Response)>>,
+    registration: Slot<Option<Registration<Answer>>>,
+}
+impl Results {
+    pub fn prepare(self: &Arc<Self>) -> (Arc<Answer>, Completion) {
+        let answer = Arc::<Answer>::default();
+        let target = Arc::downgrade(&answer);
+        let results = self.clone();
+        (
+            answer,
+            Box::new(move |id, response| {
+                let Some(answer) = target.upgrade() else {
+                    return;
+                };
+                answer.value.replace(Some((id, response)));
+                let registration = results
+                    .finished
+                    .submit_if(&mut Prepared::new(&answer), || true);
+                answer.registration.replace(registration);
+                results.ready.wake();
+            }),
+        )
+    }
+    pub fn pop(&self) -> Option<(u64, Response)> {
+        self.finished.pop()?.value.replace(None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -17,7 +17,8 @@ use trames_shared::flows;
 pub use wire::{WireSource, WireWait};
 mod gateway;
 mod link;
-pub use link::{ExternalLink, LinkSignal, LinkWait};
+use crate::LinkSignal;
+pub use link::{ExternalLink, LinkWait};
 #[cfg(test)]
 mod icmp_tests;
 pub(crate) mod packet;
@@ -755,6 +756,7 @@ impl Fabric {
             .values()
             .flat_map(|n| &n.detached)
             .map(|e| e.deadline)
+            .chain(inner.gateway.dns_session_deadline())
             .min()
         {
             let delay = deadline.saturating_duration_since(Instant::now());
@@ -785,6 +787,9 @@ impl Fabric {
             }
         }
         next
+    }
+    pub(crate) fn dns_wait(&self) -> Option<(Arc<LinkSignal>, Instant)> {
+        self.0.borrow().gateway.dns_wait()
     }
     pub(super) fn external_waiter(&self) -> Option<LinkWait> {
         self.0.borrow().external.as_ref().map(|e| e.waiter())
@@ -983,21 +988,23 @@ fn private_ip(a: IpAddr) -> bool {
 }
 impl crate::shared_state::AfterUnlock for Inner {
     fn take_callbacks(&mut self) -> Vec<Box<dyn FnOnce() + Send>> {
+        let mut callbacks = core::mem::take(&mut self.gateway.dns_kicks);
         let dirty = core::mem::take(&mut self.driver_dirty);
         let maintenance = core::mem::take(&mut self.driver_maintenance);
         if !dirty || maintenance {
-            return vec![];
+            return callbacks;
         }
         self.drivers.retain(|d| d.strong_count() != 0);
         let changed: Vec<_> = self.drivers.iter().filter_map(Weak::upgrade).collect();
         if changed.is_empty() {
-            return vec![];
+            return callbacks;
         }
-        vec![Box::new(move || {
+        callbacks.push(Box::new(move || {
             for changed in changed {
                 changed.notify_atomic();
             }
-        })]
+        }));
+        callbacks
     }
     fn take_notifications(&mut self) -> Vec<Arc<trames_shared::Readiness>> {
         core::mem::take(&mut self.notifications)
@@ -1024,6 +1031,7 @@ impl Inner {
             + self.gateway.pending_handles()
     }
     fn tick(&mut self) {
+        let dns_waiting = self.gateway.dns_active();
         self.driver_dirty = true;
         self.ethernet_timers();
         self.pump_ethernet();
@@ -1505,6 +1513,9 @@ impl Inner {
                     );
                 }
             }
+        }
+        if dns_waiting != self.gateway.dns_active() {
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 }

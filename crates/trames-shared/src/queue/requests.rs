@@ -73,6 +73,16 @@ impl<T> Requests<T> {
     pub fn is_empty(&self) -> bool {
         self.0.guard().pending.0.is_empty()
     }
+    /// Select one live request for a consumer. The detached node and its
+    /// target are released outside the FIFO gate, including on cancellation.
+    pub fn pop(&self) -> Option<Arc<T>> {
+        loop {
+            let (node, _) = self.0.guard().pending.0.pop()?;
+            if let Some(request) = node.target.upgrade() {
+                return Some(request);
+            }
+        }
+    }
     pub fn drain(&self) -> Batch<T> {
         let mut state = self.0.guard();
         if !state.pending.0.is_empty() {
@@ -111,6 +121,29 @@ mod tests {
     use core::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Barrier;
 
+    #[test]
+    fn individual_selection_and_cancellation_can_interleave_with_drain() {
+        let queue = Requests::default();
+        let items: Vec<_> = (0..5).map(Arc::new).collect();
+        let add = |i: usize| {
+            queue
+                .submit_if(&mut Prepared::new(&items[i]), || true)
+                .unwrap()
+        };
+        let a = add(0);
+        let b = add(1);
+        let c = add(2);
+        assert_eq!(queue.pop().as_deref(), Some(&0));
+        drop((b, a));
+        let d = add(3);
+        assert_eq!(queue.pop().as_deref(), Some(&2));
+        let batch = queue.drain();
+        let _last = add(4);
+        drop((c, d));
+        assert_eq!(batch.map(|v| *v).collect::<Vec<_>>(), [3]);
+        assert_eq!(queue.pop().as_deref(), Some(&4));
+        assert!(queue.pop().is_none());
+    }
     #[test]
     fn cancellation_and_detached_cleanup_do_not_touch_the_next_fifo() {
         let queue = Requests::default();

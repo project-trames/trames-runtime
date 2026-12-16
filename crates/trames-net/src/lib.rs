@@ -11,6 +11,11 @@ use trames_shared::prelude::*;
 mod conntrack;
 mod direct_dns;
 mod dns;
+#[cfg(target_os = "none")]
+pub use dns::{
+    guest_queue as dns_queue, Lookup as DnsLookup, Question as DnsQuestion, Queue as DnsQueue,
+    Response as DnsResponse,
+};
 mod ethernet;
 #[cfg(not(target_os = "none"))]
 mod host_wait;
@@ -30,6 +35,8 @@ mod packet_socket;
 mod protocol;
 mod rtnetlink;
 mod shared_state;
+mod signal;
+pub use signal::LinkSignal;
 mod socket_filter;
 mod socket_quota;
 #[cfg(test)]
@@ -67,9 +74,7 @@ pub use native::{
     TcpLease, TcpPoll, MAX_BUFFER, MAX_TRANSFER, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_OOB, MSG_PEEK,
     MSG_TRUNC,
 };
-pub use virtualnet::{
-    ExternalLink, Fabric, LinkSignal, LinkStats, LinkWait, NetworkInfo, NetworkStats,
-};
+pub use virtualnet::{ExternalLink, Fabric, LinkStats, LinkWait, NetworkInfo, NetworkStats};
 type Result<T> = core::result::Result<T, NetError>;
 use trames_kernel_net::{linger_bytes, parse_linger};
 
