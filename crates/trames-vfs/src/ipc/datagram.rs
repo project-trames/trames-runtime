@@ -347,7 +347,7 @@ mod tests {
         for _ in 0..2 {
             v.local_send_to(
                 &sender,
-                &[1; 1024],
+                &[1; 4608 / 2],
                 0x40,
                 Some(b"\x01\x00\0a"),
                 Default::default(),

@@ -470,6 +470,32 @@ static int reset_pending(void){
     return 0;
 }
 
+static int socket_buffers(void){
+    static const int kinds[]={1,2,5};
+    for(int i=0;i<3;i++){
+        int p[2],kind=kinds[i];
+        pair(kind,p);
+        for(int key=7;key<=8;key++){
+            int got=-1,len=4,request=1<<20;
+            check(!get(p[0],key,&got,&len) && got==212992 && len==4);
+            check(!set(p[0],key,&request,4));
+            check(!get(p[0],key,&got,&len) && got==2*request);
+            request=1;
+            check(!set(p[0],key,&request,4));
+            check(!get(p[0],key,&got,&len) && got==(key==7?4608:2304));
+            check(!get(p[1],key,&got,&len) && got==212992);
+        }
+        if(kind!=1){
+            check(send(p[0],data,4577,64)==-90);
+            check(send(p[0],data,4576,64)==4576);
+            check(receive(p[1],out,sizeof out,64)==4576);
+        }
+        closefd(p[0]);
+        closefd(p[1]);
+    }
+    return 0;
+}
+
 int main(int argc,char **argv){
     if(argc!=2)return 125;
     const char *arg=argv[1];
@@ -494,6 +520,7 @@ int main(int argc,char **argv){
         case 'r':return interrupt(1);
         case 'A':return interrupt(2);
         case 'B':return reset_pending();
+        case 'C':return socket_buffers();
         case 's':return errors();
         case 't':return pass_socket();
         case 'u':return signal_mask();

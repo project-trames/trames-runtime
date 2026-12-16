@@ -148,12 +148,7 @@ impl Socket {
                     return Err(1);
                 }
                 let receive = matches!(key, 8 | 33);
-                let requested = if key >= 32 {
-                    (value as i32).max(0) as u32
-                } else {
-                    value.min(DEFAULT_BUFFER as u32)
-                };
-                let amount = channel::buffer_bytes(receive, requested);
+                let amount = net::socket_buffer_size(key, value as i32);
                 self.with_data(|d, s| d.set_buffer(s, receive, amount));
                 if !receive {
                     opt.send_configured.set(true);

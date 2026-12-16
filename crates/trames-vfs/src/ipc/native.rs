@@ -1272,6 +1272,7 @@ mod tests {
     fn native_bridge_rearms_real_backpressure_in_both_directions() {
         #[cfg(unix)]
         use std::os::fd::AsRawFd;
+        use trames_net::local_channel::DEFAULT_BUFFER;
         let mut vfs = Vfs::default();
         let services = Services::new(&vfs, Server::new().unwrap()).unwrap();
         let (fd, bridge, native) = test_bridge(&mut vfs, &services);
@@ -1312,7 +1313,7 @@ mod tests {
                 }
             }
         }
-        let payload: Vec<_> = (0..PIPE_CAPACITY).map(|i| i as u8).collect();
+        let payload: Vec<_> = (0..DEFAULT_BUFFER).map(|i| i as u8).collect();
         prefix.extend_from_slice(&payload);
         assert_eq!(io.write(&payload), Ok(payload.len()));
         assert!(bridge
@@ -1345,7 +1346,7 @@ mod tests {
         // A full guest queue suppresses native read interest. Draining it on a
         // guest worker resumes the retained original packet before reading more.
         let packet = [0x6d; MAX_BYTES_OUT];
-        for _ in 0..(PIPE_CAPACITY / MAX_BYTES_OUT + 1) {
+        for _ in 0..(DEFAULT_BUFFER / MAX_BYTES_OUT + 1) {
             assert_eq!(native.send_msg(&packet, &[]).unwrap(), packet.len());
             wait_executor(&executor);
         }
@@ -1356,14 +1357,14 @@ mod tests {
         let reader = io.clone();
         let received = std::thread::spawn(move || {
             let mut received = Vec::new();
-            while received.len() < PIPE_CAPACITY + MAX_BYTES_OUT {
+            while received.len() < DEFAULT_BUFFER + MAX_BYTES_OUT {
                 received.extend(reader.read(16384).unwrap());
             }
             received
         })
         .join()
         .unwrap();
-        assert_eq!(received, vec![0x6d; PIPE_CAPACITY + MAX_BYTES_OUT]);
+        assert_eq!(received, vec![0x6d; DEFAULT_BUFFER + MAX_BYTES_OUT]);
         let state = bridge.state.lock().unwrap();
         assert!(state.as_ref().unwrap().incoming.is_none());
         assert!(state.as_ref().unwrap().read.subscription.is_some());

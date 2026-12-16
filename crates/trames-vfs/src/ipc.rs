@@ -472,18 +472,9 @@ impl LocalResource {
         }
         if matches!(option, 7 | 8 | 32 | 33) {
             let binding = self.channel.borrow();
-            // Non-force hints have a common 4 MiB ceiling. Force requires
-            // NET_ADMIN and still uses the signed Linux integer ABI.
-            let requested = if matches!(option, 32 | 33) {
-                (value as i32).clamp(0, i32::MAX / 2) as u32
-            } else {
-                value.min(4 * 1024 * 1024)
-            };
-            binding.resource.set_buffer_unnotified(
-                self.side(),
-                matches!(option, 8 | 33),
-                requested,
-            );
+            binding
+                .resource
+                .set_buffer_unnotified(self.side(), option, value);
             drop(transition);
             binding.resource.readiness.notify_locked();
             return Ok(());

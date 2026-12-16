@@ -22,8 +22,7 @@ pub(super) mod tcp;
 pub(super) use address::{Bind, Binding};
 use message::Message;
 
-// Linux socket buffer defaults are byte budgets, with lazy allocation.
-const DEFAULT_BUFFER: usize = 212992;
+use channel::DEFAULT_BUFFER;
 // Count descriptors in transit by real uid, including references held
 // by blocked sends. Cloning a bundle for PEEK never charges twice.
 struct Bundle {

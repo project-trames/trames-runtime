@@ -1378,7 +1378,7 @@ mod tests {
             .unwrap()
             .set_reuse(7, 1024)
             .unwrap();
-        assert_eq!(v.write(tx, &[0x55; 2048]), Ok(2048));
+        assert_eq!(v.write(tx, &[0x55; 4608]), Ok(4608));
         let event = v.eventfd(19, 0).unwrap();
         let d = direct(&v);
         let mut m = memory();
@@ -1399,7 +1399,7 @@ mod tests {
         m.write(0x1000, &[0xff; 56]).unwrap();
         m.write(0x1200, b"evil").unwrap();
         m.write(0x1300, &[0xff; 24]).unwrap();
-        assert_eq!(v.read(rx, 2048).unwrap(), [0x55; 2048]);
+        assert_eq!(v.read(rx, 4608).unwrap(), [0x55; 4608]);
         assert!(matches!(
             d.start_retained_byte(file, 211, args, &mut m, 1, &Arc::downgrade(&target)),
             IoAttempt::Complete(Ok(4))
@@ -1931,7 +1931,7 @@ mod tests {
                 .unwrap()
                 .set_reuse(7, 1024)
                 .unwrap();
-            v.write(tx, &[0x55; 2046]).unwrap();
+            v.write(tx, &[0x55; 4606]).unwrap();
             let d = direct(&v);
             let mut m = memory();
             header(&mut m, 0);
@@ -1956,8 +1956,8 @@ mod tests {
                 assert!(matches!(attempt, IoAttempt::Complete(Ok(2))));
             }
             assert_eq!(
-                v.read(rx, 2048).unwrap(),
-                [vec![0x55; 2046], b"ab".to_vec()].concat()
+                v.read(rx, 4608).unwrap(),
+                [vec![0x55; 4606], b"ab".to_vec()].concat()
             );
             assert_eq!(v.read(rx, 4), Err(Errno(11)));
         }
@@ -1971,7 +1971,7 @@ mod tests {
             .unwrap()
             .set_reuse(7, 1024)
             .unwrap();
-        v.write(tx, &[0x55; 2016]).unwrap();
+        v.write(tx, &[0x55; 4576]).unwrap();
         v.write(tx, &[0x55; 28]).unwrap();
         let d = direct(&v);
         let mut m = memory();
@@ -1980,8 +1980,8 @@ mod tests {
             start_batch(&d, tx, 2, &mut m),
             IoAttempt::Complete(Ok(1))
         ));
-        assert_eq!(v.read(rx, 2048).unwrap(), [0x55; 2016]);
-        assert_eq!(v.read(rx, 2048).unwrap(), [0x55; 28]);
+        assert_eq!(v.read(rx, 4608).unwrap(), [0x55; 4576]);
+        assert_eq!(v.read(rx, 4608).unwrap(), [0x55; 28]);
         assert_eq!(v.read(rx, 4).unwrap(), b"abcd");
         assert_eq!(v.read(rx, 4), Err(Errno(11)));
         let [tx, rx] = v.socketpair(1, 1, 0).unwrap();
@@ -1990,7 +1990,7 @@ mod tests {
             .unwrap()
             .set_reuse(7, 1024)
             .unwrap();
-        v.write(tx, &[0x55; 2046]).unwrap();
+        v.write(tx, &[0x55; 4606]).unwrap();
         let d = direct(&v);
         batch_headers(&mut m, 2);
         assert!(matches!(
@@ -1999,8 +1999,8 @@ mod tests {
         ));
         assert_eq!(word(&m, 0x1838), 2);
         assert_eq!(
-            v.read(rx, 2048).unwrap(),
-            [vec![0x55; 2046], b"ab".to_vec()].concat()
+            v.read(rx, 4608).unwrap(),
+            [vec![0x55; 4606], b"ab".to_vec()].concat()
         );
         assert!(matches!(
             start_batch(&d, tx, 0, &mut m),

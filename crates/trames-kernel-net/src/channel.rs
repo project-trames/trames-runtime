@@ -73,11 +73,10 @@ pub fn address(bytes: &[u8]) -> Result<(Vec<u8>, bool)> {
     Ok((name, false))
 }
 
-pub fn buffer_bytes(receive: bool, requested: u32) -> usize {
-    // Linux clamps before doubling, including negative force requests.
-    // No backing allocation is reserved by this observable socket hint.
-    (u64::from(requested) * 2).clamp(if receive { 2304 } else { 2048 }, i32::MAX as u64) as usize
-}
+/// Same Linux socket budget for all local transports. The queue only
+/// allocates for bytes and records actually admitted.
+pub const DEFAULT_BUFFER: usize = crate::DEFAULT_SOCKET_BUFFER as usize;
+pub use crate::socket_buffer_size;
 pub fn check_send_flags(flags: u32) -> Result<()> {
     if flags & !(0x40 | 0x4000 | 0x40000000) != 0 {
         return Err(NetError(95));
@@ -139,7 +138,7 @@ impl<R: Clone, C: AsRef<[u8]>> Channel<R, C> {
         // Keep Linux's minimum send budget for metadata even in a
         // transport that chooses a smaller payload window.
         self.send_limit[side]
-            .max(buffer_bytes(false, 0))
+            .max(socket_buffer_size(7, 0))
             .div_ceil(core::mem::size_of::<Packet<R, C>>())
     }
     pub fn outgoing_bytes(&self, side: usize) -> usize {

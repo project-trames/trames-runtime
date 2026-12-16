@@ -5,7 +5,7 @@ use super::super::*;
 use super::shared_rights::{QueuedRights, SharedRights};
 use crate::readiness::Readiness;
 use std::sync::Mutex;
-use trames_net::local_channel;
+use trames_net::local_channel::{self, DEFAULT_BUFFER};
 
 pub(super) struct SenderReady(Arc<Readiness>);
 impl local_channel::SenderWake for SenderReady {
@@ -69,13 +69,13 @@ impl Resource {
         Arc::new(Self {
             datagram_budget: (kind == 2 && !connected).then(|| {
                 Arc::new(DatagramBudget::new(
-                    PIPE_CAPACITY,
+                    DEFAULT_BUFFER,
                     SenderReady(readiness.clone()),
                 ))
             }),
             ends: Default::default(),
             kind,
-            data: Mutex::new(Data::new(kind, connected, PIPE_CAPACITY)),
+            data: Mutex::new(Data::new(kind, connected, DEFAULT_BUFFER)),
             readiness,
         })
     }
@@ -113,8 +113,9 @@ impl Resource {
         let values = original.data.lock().unwrap().options(from);
         self.data.lock().unwrap().inherit_options(side, values);
     }
-    pub(super) fn set_buffer_unnotified(&self, side: usize, receive: bool, requested: u32) {
-        let bytes = local_channel::buffer_bytes(receive, requested);
+    pub(super) fn set_buffer_unnotified(&self, side: usize, option: u32, value: u32) {
+        let receive = matches!(option, 8 | 33);
+        let bytes = local_channel::socket_buffer_size(option, value as i32);
         if !receive {
             if let Some(budget) = &self.datagram_budget {
                 budget.set_limit_unnotified(bytes);
@@ -367,13 +368,35 @@ impl Resource {
 mod tests {
     use super::*;
     #[test]
+    fn local_socket_limits_follow_shared_linux_options_and_keep_peer_independence() {
+        for kind in [1, 2, 5] {
+            let mut v = Vfs::default();
+            let [a, b] = v.socketpair(1, kind, 0).unwrap();
+            let tx = v.local_socket(a).unwrap().unwrap();
+            let rx = v.local_socket(b).unwrap().unwrap();
+            for option in [7u32, 8] {
+                assert_eq!(tx.buffer_size(option == 8), 212992);
+                for (name, request, expected) in [
+                    (option, 1 << 20, 2 << 20),
+                    (option, u32::MAX, 8 << 20),
+                    (option + 25, 1 << 24, 2 << 24),
+                    (option + 25, u32::MAX, if option == 7 { 4608 } else { 2304 }),
+                ] {
+                    tx.set_reuse(name, request).unwrap();
+                    assert_eq!(tx.buffer_size(option == 8), expected);
+                    assert_eq!(rx.buffer_size(option == 8), 212992);
+                }
+            }
+        }
+    }
+    #[test]
     fn addressed_validation_preserves_error_priority_after_shutdown() {
         let socket = Resource::new(2, false);
-        socket.set_buffer_unnotified(0, false, 1024);
-        assert_eq!(socket.check_datagram_send(2016), Ok(()));
+        socket.set_buffer_unnotified(0, 7, 1024);
+        assert_eq!(socket.check_datagram_send(4576), Ok(()));
         socket.shutdown(0, 1).unwrap();
-        assert_eq!(socket.check_datagram_send(2017), Err(Errno(90)));
-        assert_eq!(socket.check_datagram_send(2016), Err(Errno(32)));
+        assert_eq!(socket.check_datagram_send(4577), Err(Errno(90)));
+        assert_eq!(socket.check_datagram_send(4576), Err(Errno(32)));
     }
     #[test]
     fn sender_retry_observes_retirement_or_a_wake_across_independent_channels() {
@@ -383,7 +406,7 @@ mod tests {
         }
         let sender = Resource::new(2, false);
         let receiver = Resource::new(2, false);
-        sender.set_buffer_unnotified(0, false, 1024);
+        sender.set_buffer_unnotified(0, 7, 1024);
         let source = sender.datagram_source(Vec::new());
         let (start, started) = std::sync::mpsc::sync_channel(0);
         let (finish, finished) = std::sync::mpsc::sync_channel(0);
@@ -401,7 +424,7 @@ mod tests {
             });
             for _ in 0..ROUNDS {
                 receiver
-                    .send_addressed(&[0; 2016], 0, None, [0; 3], source.clone(), false)
+                    .send_addressed(&[0; 4576], 0, None, [0; 3], source.clone(), false)
                     .unwrap();
                 assert_eq!(sender.poll(0, 4).0, 0);
                 let signal = IoSignal::new(1, alloc::sync::Weak::<Wake>::new());
@@ -556,8 +579,8 @@ mod tests {
     fn unix_sender_budget_ignores_receive_buffer_and_growing_it_unblocks_poll() {
         for kind in [1, 2, 5] {
             let data = Resource::new(kind, true);
-            data.set_buffer_unnotified(1, true, 128);
-            let bytes = vec![7; PIPE_CAPACITY / 4];
+            data.set_buffer_unnotified(1, 8, 128);
+            let bytes = vec![7; DEFAULT_BUFFER / 4];
             for _ in 0..4 {
                 assert_eq!(
                     data.send_credentials(0, &bytes, 0x40, None),
@@ -566,7 +589,7 @@ mod tests {
             }
             assert_eq!(data.poll(0, 4).0, 0);
             assert_eq!(data.send_credentials(0, &bytes, 0x40, None), Err(Errno(11)));
-            data.set_buffer_unnotified(0, false, PIPE_CAPACITY as u32);
+            data.set_buffer_unnotified(0, 7, DEFAULT_BUFFER as u32);
             assert_eq!(data.poll(0, 4).0, 4);
             assert_eq!(
                 data.send_credentials(0, &bytes, 0x40, None),
@@ -751,7 +774,7 @@ mod tests {
                 });
             }
         });
-        let bytes = vfs.read(b, PIPE_CAPACITY).unwrap();
+        let bytes = vfs.read(b, DEFAULT_BUFFER).unwrap();
         let mut records: Vec<_> = bytes
             .chunks_exact(8)
             .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
@@ -764,8 +787,8 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(
-            snapshot.get(a).unwrap().write(&vec![7; PIPE_CAPACITY + 1]),
-            Ok(PIPE_CAPACITY)
+            snapshot.get(a).unwrap().write(&vec![7; DEFAULT_BUFFER + 1]),
+            Ok(DEFAULT_BUFFER)
         );
         assert_eq!(snapshot.get(a).unwrap().write(b"x"), Err(Errno(11)));
         assert_eq!(vfs.read(b, 1).unwrap(), [7]);

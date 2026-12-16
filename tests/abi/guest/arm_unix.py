@@ -9,7 +9,8 @@ NAMES = ('basics', 'stream', 'seqpacket', 'backlog', 'addressed', 'datagram-pair
          'packet-pair', 'rights', 'credentials', 'flow', 'timeouts', 'counter',
          'edges', 'lifetime', 'pressure', 'poll', 'interrupt', 'restart', 'errors',
          'pass-socket', 'signal-mask', 'glibc', 'mmsg', 'mmsg-wait',
-         'wait-for-one', 'mmsg-errors', 'timed-interrupt', 'reset-pending')
+         'wait-for-one', 'mmsg-errors', 'timed-interrupt', 'reset-pending',
+         'socket-buffers')
 
 if __name__ == '__main__':
     cases = [(name, ['probe', string.ascii_letters[i]], b'', b'', 0)
