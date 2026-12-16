@@ -117,6 +117,8 @@
 
 [第 333 批](../validation/common-kernel-hosted-unix-buffers-20261216.md)本地套接字共用 Linux 缓冲区设置，补齐跨接收方和原生桥背压验证。
 
+[第 334 批](../validation/common-kernel-hosted-fabric-admission-20261216.md)虚拟网络协议推进遇到竞争时订阅原对象，释放执行槽，重试时重新采样事件和期限。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
