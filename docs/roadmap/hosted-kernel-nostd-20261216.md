@@ -115,6 +115,8 @@
 
 [第 332 批](../validation/common-kernel-hosted-net-topology-20261216.md)网络拓扑按需增长，Netlink 移除固定条数，按接收窗口交付大型路由查询。
 
+[第 333 批](../validation/common-kernel-hosted-unix-buffers-20261216.md)本地套接字共用 Linux 缓冲区设置，补齐跨接收方和原生桥背压验证。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
