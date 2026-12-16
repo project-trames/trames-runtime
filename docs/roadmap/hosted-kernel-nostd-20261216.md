@@ -143,6 +143,8 @@
 
 [第 346 批](../validation/common-kernel-hosted-timerfd-clocks-20261216.md)会话时钟和定时器共用到期计算，修正过去的绝对期限、恢复未读次数及回绕处理。
 
+[第 347 批](../validation/common-kernel-hosted-vfs-device-waits-20261216.md)通用 VFS 复用现有 socket 队列、eventfd 和同步点，分离宿主描述符与 Guest 本地订阅。两种裸目标的完整 VFS 仍未编译通过。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
