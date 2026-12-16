@@ -133,6 +133,8 @@
 
 [第 341 批](../validation/common-kernel-hosted-network-egress-20261216.md)原有 trames-net 已在 x86_64 和 AArch64 裸目标生成库，外部端点通过宿主回环验证，跨虚拟机联网仍待接入。
 
+[第 342 批](../validation/common-kernel-hosted-gateway-ports-20261216.md)网关取消固定的 4096 流和每个发布端口 1024 个 UDP 对端上限，共用临时端口选择规则。
+
 P0 还要查重导出、宏、别名、build.rs、目标依赖、默认特性合并、裸指针回调和间接宿主调用。按实际编译图分离测试、工具和生产代码。
 
 ## 3. 代码迁移规则
