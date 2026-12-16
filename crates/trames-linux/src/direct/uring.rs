@@ -283,6 +283,7 @@ pub(super) use poll::PollWait;
 use wait::RingWaitOps;
 
 impl Wait {
+    #[cfg(not(target_os = "none"))]
     pub(super) fn direct_wait_interests(
         &self,
     ) -> trames_shared::io::Result<Vec<(trames_vfs::HostFd, bool)>> {
@@ -1023,8 +1024,9 @@ impl UringSnapshot {
                 retained_poll: None,
                 terminal_job: false,
                 _subscriptions: Vec::new(),
+                #[cfg(not(target_os = "none"))]
                 socket_subscriptions: Vec::new(),
-                host_subscription: None,
+                tcp_interest: None,
                 poll_uring: None,
                 file: None,
                 fifo_open: None,

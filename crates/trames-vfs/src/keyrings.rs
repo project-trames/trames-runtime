@@ -3,9 +3,9 @@
 use crate::{UserNamespace, Vfs};
 use alloc::sync::Arc;
 pub use keyrings::{KeyOperation, KeyResult};
-use std::{sync::Mutex, sync::MutexGuard};
 use trames_kernel_files::keyrings::{self, Cell, Domain};
 use trames_shared::prelude::*;
+use trames_shared::sync::{Mutex, MutexGuard};
 
 // One mutation may unlink the last key while holding several graph
 // guards. Publish bytes immediately, but allow reentrant readiness callbacks

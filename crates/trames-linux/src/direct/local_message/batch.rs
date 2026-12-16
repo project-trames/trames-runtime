@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A single retained batch owns its progress, current message and resolved target.
 use super::*;
-use std::sync::Mutex;
 use trames_net::batch::{BatchProgress, Direction};
+use trames_shared::sync::Mutex;
 
 pub(super) struct Batch {
     state: Mutex<State>,

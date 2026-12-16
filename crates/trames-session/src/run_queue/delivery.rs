@@ -4,12 +4,12 @@
 use super::{IoCall, WaitState};
 use alloc::sync::Arc;
 use core::time::Duration;
-use std::sync::Mutex;
 use trames_kernel::signal::{Action, Interrupted, IoWait, RetainedInfo};
 use trames_kernel::sync::receipt::{Receipt, Source};
 use trames_kernel::{clock::sleep::Remainder, user_access::Failure};
 use trames_memory::{CpuMemory, MemoryError, PageFault};
 use trames_shared::prelude::*;
+use trames_shared::sync::Mutex;
 use trames_shared::time::Instant;
 use trames_vfs::{Errno, IoSignal, IoSubscription};
 

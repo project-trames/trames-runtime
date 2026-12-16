@@ -34,7 +34,7 @@ mod retire;
 #[path = "aio/submit_tests.rs"]
 mod submit_tests;
 use alloc::{collections::BTreeMap, collections::VecDeque};
-use std::sync::Mutex;
+use trames_shared::sync::Mutex;
 
 #[derive(Clone, Default)]
 pub struct Aio(Arc<Registry>);
@@ -1230,7 +1230,8 @@ impl DirectSyscalls {
             epoll_revision: None,
             terminal_job: false,
             _subscriptions: subscriptions,
-            host_subscription: None,
+            tcp_interest: None,
+            #[cfg(not(target_os = "none"))]
             socket_subscriptions: Vec::new(),
             uring: None,
             poll_uring: None,

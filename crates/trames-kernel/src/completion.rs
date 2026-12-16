@@ -7,9 +7,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 mod local;
 pub use local::{Local, Registration};
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 mod hosted;
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 pub use hosted::Completion;
 
 /// Registration must serialize with broadcast. Either the publisher sees

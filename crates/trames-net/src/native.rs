@@ -226,6 +226,14 @@ impl Network {
 #[derive(Clone)]
 pub struct TcpLease(pub(super) Arc<Socket>);
 impl TcpLease {
+    /// Keep readiness bound to the accepted endpoint across descriptor reuse.
+    #[cfg(target_os = "none")]
+    pub fn subscribe(
+        &self,
+        signal: &Arc<trames_shared::IoSignal>,
+    ) -> trames_shared::IoSubscription {
+        self.0.native_readiness().subscribe(signal)
+    }
     /// Transfer the existing Arc to a host wait registry without allocating a
     /// wrapper or granting the registry socket/namespace control.
     pub fn into_keepalive(self) -> Arc<dyn Send + Sync> {

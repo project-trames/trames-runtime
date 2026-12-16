@@ -12,7 +12,7 @@ impl Pending {
 #[derive(Default)]
 pub struct Signals {
     pub presence: alloc::sync::Arc<crate::task::Presence>,
-    pub reader: std::sync::OnceLock<alloc::sync::Arc<TaskReader>>,
+    pub reader: trames_shared::Published<alloc::sync::Arc<TaskReader>>,
     pub io: alloc::sync::Arc<IoTask>,
     pub io_directory: alloc::sync::Arc<IoDirectory>,
     pub actions: Actions,

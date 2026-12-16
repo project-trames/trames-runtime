@@ -8,9 +8,9 @@ pub use trames_kernel_files::limits::{FixedLimits, MutableLimits};
 pub type Pair = (u64, u64);
 mod transfer;
 pub use transfer::Transfer;
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 mod hosted;
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 pub use hosted::{Authority, Call, Directory, Fixed, Limits};
 #[cfg(test)]
 mod tests;

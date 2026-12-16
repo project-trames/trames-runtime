@@ -3,7 +3,7 @@
 //! The index is weak and never bypasses a fresh daemon LOOKUP.
 use super::*;
 use alloc::sync::Weak;
-use std::sync::Mutex;
+use trames_shared::sync::Mutex;
 
 type Key = (u64, Vec<u8>);
 #[derive(Default)]

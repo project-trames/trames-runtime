@@ -2,8 +2,8 @@
 //! Shared Linux sighand table. Disposition updates serialize only with sends
 //! and queue-discard effects on this original task group's resources.
 use super::{Action, ActionTable};
-use std::sync::Mutex;
 use trames_memory::CpuMemory;
+use trames_shared::sync::Mutex;
 use trames_vfs::Errno;
 
 pub type Actions = super::Sighand<Mutex<ActionTable>>;

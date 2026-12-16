@@ -8,7 +8,10 @@ license.workspace = true
 [features]
 # Keep the default composition unchanged while extracting the freestanding core.
 default = ["hosted"]
-hosted = ["trames-shared/hosted", "dep:trames-vfs"]
+hosted = ["trames-shared/hosted", "tasks"]
+# Full task resources, including pid namespaces and signal delivery, require
+# the original VFS. The minimal privileged bootstrap can still omit them.
+tasks = ["dep:trames-vfs"]
 # One task graph uses one guest ABI. Host target and execution backend are
 # selected independently; this flag never enables cross-ISA execution.
 guest-amd64 = ["trames-vfs?/guest-amd64"]

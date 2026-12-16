@@ -4,7 +4,7 @@
 use super::*;
 #[cfg(test)]
 use core::time::Duration;
-use std::sync::Mutex;
+use trames_shared::sync::Mutex;
 
 pub(super) use trames_kernel::files::uring::enter::normalize;
 use trames_kernel::files::uring::enter::{self as shared, Wait as Timing};

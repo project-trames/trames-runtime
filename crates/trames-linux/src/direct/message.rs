@@ -214,7 +214,8 @@ impl DirectSyscalls {
             retained_poll: None,
             epoll_revision: None,
             terminal_job: false,
-            host_subscription: None,
+            tcp_interest: None,
+            #[cfg(not(target_os = "none"))]
             socket_subscriptions: Vec::new(),
             uring: None,
             poll_uring: None,

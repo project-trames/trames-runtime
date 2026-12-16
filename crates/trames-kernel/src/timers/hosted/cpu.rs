@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use crate::{sync::Hosted, task_control::Group, timers::CpuWait};
-use std::sync::OnceLock;
+use crate::{sync::TaskLocks, task_control::Group, timers::CpuWait};
+use trames_shared::Published;
 
 enum Owner {
     Process(Weak<Group>),
@@ -20,8 +20,8 @@ impl CpuClock {
         caller: &IoTask,
         directory: &IoDirectory,
     ) -> Result<Self, Errno> {
-        let schedule = |slot: &OnceLock<Arc<CpuSchedule>>| {
-            notify.then(|| slot.get_or_init(Default::default).clone())
+        let schedule = |slot: &Published<Arc<CpuSchedule>>| {
+            notify.then(|| slot.get_or_publish(Default::default).clone())
         };
         let (owner, schedule) = if clock == 2 {
             let group = caller.lifecycle();
@@ -106,14 +106,14 @@ enum CpuEvent {
 pub struct CpuSleep {
     group: Weak<Group>,
     schedule: Arc<CpuSchedule>,
-    state: CpuWait<Hosted, trames_shared::IoSignal>,
+    state: CpuWait<TaskLocks, trames_shared::IoSignal>,
 }
 impl CpuSleep {
     pub fn new(task: &IoTask, value: Duration, absolute: bool) -> Result<Arc<Self>, Errno> {
         let group = task.lifecycle();
         let wait = CpuWait::new(group.cpu_time(), value, absolute).map_err(Errno)?;
         let deadline = wait.deadline();
-        let schedule = group.posix_timers.get_or_init(Default::default).clone();
+        let schedule = group.posix_timers.get_or_publish(Default::default).clone();
         let wait = Arc::new(Self {
             group: Arc::downgrade(group),
             schedule,

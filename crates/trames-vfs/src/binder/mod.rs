@@ -8,7 +8,7 @@
 use super::*;
 use alloc::sync::Weak;
 use core::sync::atomic::AtomicBool;
-use std::sync::Mutex;
+use trames_shared::sync::Mutex;
 pub mod abi;
 mod input;
 mod pool;

@@ -37,7 +37,7 @@ struct Member {
 pub(super) struct Branch {
     id: u64,
     clock: Weak<ClockData>,
-    group: Weak<parking_lot::Mutex<Group>>,
+    group: Weak<GroupLock>,
     closed_at: Arc<Slot<Option<Stamp>>>,
     connected: Arc<AtomicBool>,
     totals: Slot<Totals>,
@@ -344,7 +344,7 @@ impl Clock {
                 })
                 .collect();
             for leader in leaders {
-                let group = Arc::new(parking_lot::Mutex::new(Group {
+                let group = Arc::new(GroupLock::new(Group {
                     source: self.read(),
                     members: BTreeMap::new(),
                 }));

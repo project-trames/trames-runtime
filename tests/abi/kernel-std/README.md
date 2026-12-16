@@ -29,7 +29,9 @@ The check independently resolves ELF, engine, network, VFS and Linux on both
 bare targets. It requires the original kernel dependencies and rejects host
 adapters, libc, parking_lot and activated std, hosted or std-locks features.
 Only VFS and Linux may import the featureless trames-platform DXG ABI.
-The complete Session graph must retain the core crates and the selected ABI.
+Both Linux and Session must retain the kernel's `tasks` feature. This
+includes VFS-backed process groups, signal delivery, timers and child waits
+even on a freestanding target. Session must also retain the selected ABI.
 Hosted targets must keep hosted kernel and shared features. Bare targets must
 keep those features off even when a device shares the same dependency.
 External services remain visible and can still prevent a Session build.

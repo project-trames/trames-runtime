@@ -7,6 +7,22 @@ use trames_shared::{
     collections::CatalogMap,
     state::{Catalog, Slot},
 };
+// Keep the unpoisoned Hosted group lock. On a resident execution slot
+// only the ownership transition is nonpreemptible. Sampling, inheritance
+// and userpage updates operate on the original group outside that gate.
+#[cfg(not(target_os = "none"))]
+type GroupLock = parking_lot::Mutex<Group>;
+#[cfg(target_os = "none")]
+struct GroupLock(trames_shared::sync::Mutex<Group>);
+#[cfg(target_os = "none")]
+impl GroupLock {
+    fn new(group: Group) -> Self {
+        Self(trames_shared::sync::Mutex::new(group))
+    }
+    fn lock(&self) -> trames_shared::sync::MutexGuard<'_, Group> {
+        self.0.lock().expect("perf group requires admitted access")
+    }
+}
 mod accounting;
 mod context;
 mod inheritance;
@@ -58,8 +74,8 @@ struct ClockData {
 }
 #[derive(Clone, Default)]
 struct Registry {
-    groups: Vec<alloc::sync::Weak<parking_lot::Mutex<Group>>>,
-    inherited: Vec<Arc<parking_lot::Mutex<Group>>>,
+    groups: Vec<alloc::sync::Weak<GroupLock>>,
+    inherited: Vec<Arc<GroupLock>>,
 }
 impl Clock {
     pub(super) fn new(time: &Arc<crate::proc_time::Time>) -> Self {
@@ -168,7 +184,7 @@ impl Clock {
             changed.notify_atomic();
         }
     }
-    fn register(&self, group: &Arc<parking_lot::Mutex<Group>>, new: bool, sample: bool) {
+    fn register(&self, group: &Arc<GroupLock>, new: bool, sample: bool) {
         if new {
             let weak = Arc::downgrade(group);
             self.0.groups.edit(|registry| {
@@ -408,7 +424,7 @@ pub struct Event {
     id: u64,
     clock: Clock,
     format: u64,
-    group: Arc<parking_lot::Mutex<Group>>,
+    group: Arc<GroupLock>,
     cpus: usize,
     attr: Attr,
     changed: Arc<Readiness>,
@@ -467,7 +483,7 @@ impl Event {
             }
             leader.group.clone()
         } else {
-            Arc::new(parking_lot::Mutex::new(Group {
+            Arc::new(GroupLock::new(Group {
                 source: clock.read(),
                 members: BTreeMap::new(),
             }))

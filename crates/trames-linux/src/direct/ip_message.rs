@@ -3,8 +3,8 @@
 use super::*;
 use crate::network::data::Prepared;
 use core::{sync::atomic::AtomicBool, sync::atomic::Ordering};
-use std::sync::Mutex;
 use trames_net::batch::{BatchProgress, Direction};
+use trames_shared::sync::Mutex;
 
 pub(super) fn number(number: u32) -> bool {
     matches!(number, 206 | 207 | 211 | 212 | 243 | 269)

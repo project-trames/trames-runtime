@@ -23,7 +23,7 @@ pub struct RetainedSocket {
     message: Option<Arc<ip_message::Message>>,
     post_sync: Option<(trames_vfs::SharedFd, bool)>,
     pathname: Option<Arc<trames_shared::state::Slot<Option<trames_vfs::FileWork>>>>,
-    preparing: Option<Arc<std::sync::Mutex<SocketInput>>>,
+    preparing: Option<Arc<trames_shared::sync::Mutex<SocketInput>>>,
     transition: Option<Arc<trames_shared::state::Slot<Option<trames_memory::PageFault>>>>,
 }
 #[derive(Default)]
@@ -629,7 +629,7 @@ impl DirectSyscalls {
                 pathname: None,
                 transition: None,
                 preparing: memory.async_faults_possible().then(|| {
-                    Arc::new(std::sync::Mutex::new(SocketInput {
+                    Arc::new(trames_shared::sync::Mutex::new(SocketInput {
                         raw: true,
                         ..Default::default()
                     }))
@@ -676,7 +676,7 @@ impl DirectSyscalls {
                 pathname: None,
                 transition: None,
                 preparing: memory.async_faults_possible().then(|| {
-                    Arc::new(std::sync::Mutex::new(SocketInput {
+                    Arc::new(trames_shared::sync::Mutex::new(SocketInput {
                         raw: true,
                         ..Default::default()
                     }))
@@ -848,8 +848,9 @@ impl DirectSyscalls {
             epoll_revision: None,
             terminal_job: false,
             _subscriptions: Vec::new(),
+            #[cfg(not(target_os = "none"))]
             socket_subscriptions: Vec::new(),
-            host_subscription: None,
+            tcp_interest: None,
             uring: None,
             poll_uring: None,
             file: None,
@@ -916,20 +917,26 @@ impl DirectSyscalls {
         pending
             ._subscriptions
             .extend(socket.subscribe_io_ready(&pending.signal, call.events() != 4));
-        let (fds, delay) =
-            socket.subscribe_sources(&pending.signal, &mut pending._subscriptions)?;
-        let mut subscriptions = Vec::new();
-        // The packet stack still needs a reactor for retransmission deadlines
-        // even in a namespace with no native descriptors.
-        if !fds.is_empty() || delay.is_some() {
-            let Some(events) = pending.signal.host_events()? else {
-                return Ok(false);
-            };
-            for fd in fds {
-                subscriptions.push(events.subscribe(fd, false, &pending.signal)?);
+        #[cfg(target_os = "none")]
+        let delay = socket.subscribe_sources(&pending.signal, &mut pending._subscriptions);
+        #[cfg(not(target_os = "none"))]
+        let delay = {
+            let (fds, delay) =
+                socket.subscribe_sources(&pending.signal, &mut pending._subscriptions)?;
+            let mut subscriptions = Vec::new();
+            // The packet stack still needs a reactor for retransmission deadlines
+            // even in a namespace with no native descriptors.
+            if !fds.is_empty() || delay.is_some() {
+                let Some(events) = pending.signal.host_events()? else {
+                    return Ok(false);
+                };
+                for fd in fds {
+                    subscriptions.push(events.subscribe(fd, false, &pending.signal)?);
+                }
             }
-        }
-        pending.socket_subscriptions = subscriptions;
+            pending.socket_subscriptions = subscriptions;
+            delay
+        };
         pending.resource_deadline = delay.and_then(|d| Instant::now().checked_add(d));
         Ok(true)
     }

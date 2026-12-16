@@ -292,48 +292,47 @@ impl ByteInput {
     ) -> Option<Result<u64, Errno>> {
         let mut reader = Reader::new(memory, &self.bytes);
         let file = &mut self.original;
-        let prepared = (|| {
-            if matches!(file.operation, ByteOperation::Plain)
-                && StreamWrite::accepts(&file.fd, number, args)
-            {
-                file.operation = ByteOperation::Stream(Arc::new(StreamWrite::new(
-                    number,
-                    args,
-                    &reader,
-                    direct.local_identity,
-                )?));
-            }
-            if file.fd.is_pipe()
-                && !file.fd.nonblocking()
-                && matches!(file.operation, ByteOperation::Plain)
-            {
-                let mut bytes = Vec::new();
-                let count = if byte_number(number) == 64 {
-                    let count = args[2].min(crate::MAX_WRITE as u64) as usize;
-                    if count > 4096 {
-                        bytes.resize(count, 0);
-                        reader.read(args[1], &mut bytes).map_err(|_| Errno(14))?;
-                    }
-                    count
-                } else {
-                    let mut args = args;
-                    args[3] = 0;
-                    let (parts, count) = Linux::positioned_vector_parts(&reader, args, true)?;
-                    if count > 4096 {
-                        Linux::gather_parts(&reader, &parts, count, &mut bytes)?;
-                    }
-                    count
-                };
-                if count > 4096 {
-                    file.operation =
-                        ByteOperation::Pipe(Arc::new(std::sync::Mutex::new(PipeWrite {
-                            bytes,
-                            written: 0,
-                        })));
+        let prepared =
+            (|| {
+                if matches!(file.operation, ByteOperation::Plain)
+                    && StreamWrite::accepts(&file.fd, number, args)
+                {
+                    file.operation = ByteOperation::Stream(Arc::new(StreamWrite::new(
+                        number,
+                        args,
+                        &reader,
+                        direct.local_identity,
+                    )?));
                 }
-            }
-            Ok(())
-        })();
+                if file.fd.is_pipe()
+                    && !file.fd.nonblocking()
+                    && matches!(file.operation, ByteOperation::Plain)
+                {
+                    let mut bytes = Vec::new();
+                    let count = if byte_number(number) == 64 {
+                        let count = args[2].min(crate::MAX_WRITE as u64) as usize;
+                        if count > 4096 {
+                            bytes.resize(count, 0);
+                            reader.read(args[1], &mut bytes).map_err(|_| Errno(14))?;
+                        }
+                        count
+                    } else {
+                        let mut args = args;
+                        args[3] = 0;
+                        let (parts, count) = Linux::positioned_vector_parts(&reader, args, true)?;
+                        if count > 4096 {
+                            Linux::gather_parts(&reader, &parts, count, &mut bytes)?;
+                        }
+                        count
+                    };
+                    if count > 4096 {
+                        file.operation = ByteOperation::Pipe(Arc::new(
+                            trames_shared::sync::Mutex::new(PipeWrite { bytes, written: 0 }),
+                        ));
+                    }
+                }
+                Ok(())
+            })();
         let mut result = match prepared {
             Ok(()) => {
                 if let ByteOperation::Stream(write) = &file.operation {

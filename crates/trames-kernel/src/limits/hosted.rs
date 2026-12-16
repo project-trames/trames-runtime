@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original process limits, callable by any executor. No CPU/VFS owner crosses.
 use alloc::{collections::BTreeMap, sync::Arc, sync::Weak};
-use std::sync::RwLock;
 use trames_memory::CpuMemory;
 #[cfg(test)]
 use trames_shared::prelude::*;
+use trames_shared::sync::RwLock;
 mod call;
 use super::{MutableLimits, Pair, Policy, Transfer};
 pub use call::Call;
@@ -12,7 +12,7 @@ use trames_vfs::{
     capabilities, Credentials, DescriptorLimit, Errno, FileSizeLimit, PidNamespace, Vfs,
 };
 pub struct Limits {
-    policy: Policy<crate::sync::Hosted>,
+    policy: Policy<crate::sync::TaskLocks>,
     file_size: FileSizeLimit,
     nofile: DescriptorLimit,
     nr_open: trames_vfs::DescriptorCeiling,

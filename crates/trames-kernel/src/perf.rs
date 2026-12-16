@@ -101,18 +101,18 @@ impl Scope {
     }
 }
 
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 use crate::signal::{IoRoutes, IoTask};
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 use trames_memory::CpuMemory;
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 use trames_vfs::{perf::Attr, DescriptorFactory, Errno, FdFlags};
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 mod open;
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 pub use open::OpenCall;
 
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 impl IoRoutes {
     pub fn perf_event_open(
         &self,

@@ -2,8 +2,8 @@
 //! Source-worker file calls and direct completion from the existing disk pool.
 use super::*;
 use alloc::collections::LinkedList;
-use std::sync::Mutex;
 use trames_shared::state::Slot;
+use trames_shared::sync::Mutex;
 #[path = "file_copyout.rs"]
 mod copyout;
 pub(super) use copyout::FileCopyout;
@@ -301,6 +301,7 @@ impl FilePending {
         self.result.abandon(None, false);
         Some(self.output.apply(reply.result, memory))
     }
+    #[cfg(not(target_os = "none"))]
     pub(super) fn native_wait_fds(&self) -> Vec<trames_vfs::HostFd> {
         self.waiting.as_ref().map_or_else(Vec::new, |w| {
             w.lock()
@@ -639,7 +640,8 @@ impl DirectSyscalls {
             epoll_revision: None,
             terminal_job: false,
             _subscriptions: Vec::new(),
-            host_subscription: None,
+            tcp_interest: None,
+            #[cfg(not(target_os = "none"))]
             socket_subscriptions: Vec::new(),
             uring: None,
             poll_uring: None,
@@ -1879,7 +1881,8 @@ impl DirectSyscalls {
             epoll_revision: None,
             terminal_job: false,
             _subscriptions: subscriptions,
-            host_subscription: None,
+            tcp_interest: None,
+            #[cfg(not(target_os = "none"))]
             socket_subscriptions: Vec::new(),
             uring: None,
             poll_uring: None,
@@ -1907,18 +1910,22 @@ impl DirectSyscalls {
         };
         let mut subscriptions = vec![pending.result.subscribe(&signal)];
         subscriptions.extend(wait.subscriptions);
-        let mut native = Vec::new();
-        if let Some(events) = match signal.host_events() {
-            Ok(events) => events,
-            Err(error) => return IoAttempt::HostError(error),
-        } {
-            for (fd, write) in wait.native {
-                match events.subscribe(fd, write, &signal) {
-                    Ok(s) => native.push(s),
-                    Err(error) => return IoAttempt::HostError(error),
+        #[cfg(not(target_os = "none"))]
+        let native = {
+            let mut native = Vec::new();
+            if let Some(events) = match signal.host_events() {
+                Ok(events) => events,
+                Err(error) => return IoAttempt::HostError(error),
+            } {
+                for (fd, write) in wait.native {
+                    match events.subscribe(fd, write, &signal) {
+                        Ok(s) => native.push(s),
+                        Err(error) => return IoAttempt::HostError(error),
+                    }
                 }
             }
-        }
+            native
+        };
         if work.ready() {
             signal.notify();
         }
@@ -1947,7 +1954,8 @@ impl DirectSyscalls {
             epoll_revision: None,
             terminal_job: false,
             _subscriptions: subscriptions,
-            host_subscription: None,
+            tcp_interest: None,
+            #[cfg(not(target_os = "none"))]
             socket_subscriptions: native,
             uring: None,
             poll_uring: None,

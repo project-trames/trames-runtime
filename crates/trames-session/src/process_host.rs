@@ -4,7 +4,7 @@
 use super::*;
 use alloc::sync::Weak;
 use core::{sync::atomic::AtomicUsize, sync::atomic::Ordering};
-use std::sync::Mutex;
+use trames_shared::sync::Mutex;
 use trames_shared::{IoSignal, IoSubscription, IoWake};
 
 pub(super) enum Phase<C: Cpu> {

@@ -135,7 +135,7 @@ impl<D: Copy> Wait<D> {
     }
 }
 
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 mod hosted {
     use super::super::{CpuMemory, Errno, IoTask};
     use super::{Wait, WaitOutput};
@@ -193,5 +193,5 @@ mod hosted {
         }
     }
 }
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 pub use hosted::SignalWait;

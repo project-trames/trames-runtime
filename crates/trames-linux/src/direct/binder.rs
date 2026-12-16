@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The original caller owns Binder commands, input/output cursors and waits.
 use super::*;
-use std::sync::Mutex;
 use trames_memory::PageFault;
+use trames_shared::sync::Mutex;
 use trames_vfs::binder::{Ioctl, Started};
 
 #[derive(Clone)]
@@ -195,7 +195,8 @@ impl DirectSyscalls {
                 epoll_revision: None,
                 terminal_job: false,
                 _subscriptions: subscriptions,
-                host_subscription: None,
+                tcp_interest: None,
+                #[cfg(not(target_os = "none"))]
                 socket_subscriptions: Vec::new(),
                 uring: None,
                 poll_uring: None,

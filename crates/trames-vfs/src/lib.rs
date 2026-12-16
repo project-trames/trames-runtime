@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared virtual namespace; host IO is confined to an explicitly selected store.
-#![recursion_limit = "512"]
+#![recursion_limit = "1024"]
 #![no_std]
 extern crate alloc;
 // Hosted adapters still depend on std explicitly. No implicit std prelude.
@@ -536,10 +536,10 @@ impl Inode {
         }
         Ok(())
     }
-    fn borrow(&self) -> std::sync::RwLockReadGuard<'_, Node> {
+    fn borrow(&self) -> trames_shared::sync::RwLockReadGuard<'_, Node> {
         self.state.borrow()
     }
-    fn try_borrow(&self) -> Option<std::sync::RwLockReadGuard<'_, Node>> {
+    fn try_borrow(&self) -> Option<trames_shared::sync::RwLockReadGuard<'_, Node>> {
         self.state.try_borrow()
     }
     fn borrow_mut(&self) -> InodeWrite<'_> {
@@ -577,7 +577,7 @@ impl Inode {
 struct InodeWrite<'a> {
     before: file_data::FileMeta,
     owner_cell: &'a Inode,
-    state_guard: std::sync::RwLockWriteGuard<'a, Node>,
+    state_guard: trames_shared::sync::RwLockWriteGuard<'a, Node>,
 }
 impl core::ops::Deref for InodeWrite<'_> {
     type Target = Node;

@@ -2,7 +2,7 @@
 //! Link and execute a bounded kernel transaction with no libc, host runtime,
 //! event driver or external allocator. The test launcher supplies the stack.
 //! Only the final test verdict goes through the Linux process exit ABI.
-#![recursion_limit = "512"]
+#![recursion_limit = "1024"]
 #![no_std]
 #![no_main]
 
@@ -35,6 +35,7 @@ mod cgroup_io;
 mod fuse_inode;
 mod identity;
 mod inotify;
+mod linux;
 mod locals;
 mod memory;
 #[path = "../../../../crates/trames-vfs/src/mounts/groups.rs"]
@@ -181,6 +182,7 @@ pub extern "C" fn kernel_probe() -> u32 {
         Ok(()) => {
             arena::begin_network();
             network::probe();
+            linux::probe();
             locals::probe();
             if arena::UNDER_GATE.load(Relaxed) {
                 182

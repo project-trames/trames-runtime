@@ -21,7 +21,7 @@ pub(crate) enum End {
 }
 pub(crate) struct Control {
     phase: AtomicU8,
-    wake: std::sync::OnceLock<alloc::sync::Arc<trames_linux::HostWake>>,
+    wake: trames_shared::Published<alloc::sync::Arc<trames_linux::HostWake>>,
     pub(crate) budget: Budget,
     terminal_budget: bool,
 }

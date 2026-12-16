@@ -16,9 +16,9 @@ pub use state::{Arm, State};
 #[cfg(test)]
 mod tests;
 
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 mod hosted;
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 pub(crate) use hosted::CpuSchedule;
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 pub use hosted::{Call, CpuSleep, TimerWake, Timers};

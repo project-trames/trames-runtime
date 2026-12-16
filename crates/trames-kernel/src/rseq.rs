@@ -19,8 +19,8 @@ pub use call::Call;
 pub use resume::Resume;
 mod memory;
 pub use memory::{ResumeError, ResumeProgress};
-#[cfg(any(feature = "hosted", test))]
-pub type Rseq = RseqFor<crate::sync::Hosted>;
+#[cfg(any(feature = "tasks", test))]
+pub type Rseq = RseqFor<crate::sync::TaskLocks>;
 #[cfg(test)]
 mod tests;
 

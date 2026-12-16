@@ -36,6 +36,7 @@ struct Entry {
     source: Source,
 }
 impl Entry {
+    #[cfg(not(target_os = "none"))]
     fn native_wait_fds(&self, _vfs: &Vfs) -> Vec<trames_vfs::HostFd> {
         match &self.source {
             Source::Direct(fd) => fd.native_wait_fds(),
@@ -258,6 +259,7 @@ impl RetainedPoll {
             Source::Owner(_, _) => false,
         })
     }
+    #[cfg(not(target_os = "none"))]
     pub fn native_wait_fds(&self, vfs: &Vfs) -> Vec<trames_vfs::HostFd> {
         self.0
             .entries
@@ -394,6 +396,7 @@ impl RetainedSelect {
     pub(crate) fn same_capture(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.sets, &other.sets)
     }
+    #[cfg(not(target_os = "none"))]
     pub fn native_wait_fds(&self, vfs: &Vfs) -> Vec<trames_vfs::HostFd> {
         self.sets
             .iter()

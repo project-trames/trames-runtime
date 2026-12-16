@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Execution-independent Linux task state and scheduling policy.
 //! Backend transports, decoders and product integration belong to their callers.
-#![recursion_limit = "512"]
+#![recursion_limit = "1024"]
 #![no_std]
 extern crate alloc;
 #[cfg(feature = "hosted")]
@@ -57,14 +57,14 @@ pub type GuestState = <GuestAbi as trames_execution::ExecutionArchitecture>::Sta
 mod user_copy;
 
 // Still transitively dependent on VFS or host synchronization.
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 pub mod children;
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 pub mod family;
 
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 pub mod task_control;
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 pub mod task_parent;
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 pub mod vfork;

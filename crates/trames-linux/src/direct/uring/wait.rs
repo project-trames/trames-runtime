@@ -8,6 +8,8 @@ enum LocalSource {
     Ring(usize),
     Byte(usize, u64),
     Socket(usize),
+    #[cfg(target_os = "none")]
+    Tcp(usize),
     Transport(usize, usize),
     Control(usize, u64),
 }
@@ -22,6 +24,7 @@ struct Subscription<T> {
 #[derive(Default)]
 pub(super) struct WaitSources {
     local: BTreeMap<LocalSource, Subscription<Vec<trames_vfs::IoSubscription>>>,
+    #[cfg(not(target_os = "none"))]
     hosts: BTreeMap<(usize, bool, usize), Subscription<trames_vfs::IoSubscription>>,
     deadline: Option<Instant>,
     original: Option<trames_vfs::DirectFds>,
@@ -43,6 +46,7 @@ impl WaitSources {
             })
             .used = true;
     }
+    #[cfg(not(target_os = "none"))]
     fn host(
         &mut self,
         key: (usize, bool),
@@ -67,6 +71,7 @@ impl WaitSources {
         }
         Ok(true)
     }
+    #[cfg(not(target_os = "none"))]
     pub(super) fn direct_wait_interests(
         &self,
     ) -> trames_shared::io::Result<Vec<(trames_vfs::HostFd, bool)>> {
@@ -139,19 +144,24 @@ impl WaitSources {
                 );
                 continue;
             }
-            source.drain();
-            self.host((identity, false), source.identity(), signal, || {
-                source.open()
-            })?;
+            #[cfg(not(target_os = "none"))]
+            {
+                source.drain();
+                self.host((identity, false), source.identity(), signal, || {
+                    source.open()
+                })?;
+            }
         }
         Ok(true)
     }
     pub(super) fn external(&self) -> bool {
-        !self.hosts.is_empty()
-            || self
-                .local
-                .values()
-                .any(|entry| entry.value.iter().any(|s| s.external()))
+        #[cfg(not(target_os = "none"))]
+        if !self.hosts.is_empty() {
+            return true;
+        }
+        self.local
+            .values()
+            .any(|entry| entry.value.iter().any(|s| s.external()))
     }
     pub(super) fn next_deadline(&self) -> Option<Instant> {
         self.deadline
@@ -203,6 +213,7 @@ impl WaitSources {
         for subscription in self.local.values_mut() {
             subscription.used = false;
         }
+        #[cfg(not(target_os = "none"))]
         for subscription in self.hosts.values_mut() {
             subscription.used = false;
         }
@@ -214,7 +225,9 @@ impl WaitSources {
         // Cancellation, completion, dependency changes and CQ backpressure can
         // remove interests. Do not retain their duplicate FDs or stale wakes.
         self.local.retain(|_, s| s.used);
+        #[cfg(not(target_os = "none"))]
         self.hosts.retain(|_, s| s.used);
+        #[cfg(not(target_os = "none"))]
         for entry in self.local.values() {
             for subscription in &entry.value {
                 subscription.rearm_host()?;
@@ -282,6 +295,22 @@ impl RingWaitOps for Ring {
                         continue;
                     }
                     Object::Tcp(f) => {
+                        #[cfg(target_os = "none")]
+                        {
+                            // A request retains the original open description.
+                            // Subscribe to both edges and recheck its events.
+                            let _ = events;
+                            let key = LocalSource::Tcp(resource.identity);
+                            if let Some(entry) = sources.local.get_mut(&key) {
+                                entry.used = true;
+                            } else {
+                                let Some(interest) = f.tcp.poll_only().subscribe(signal) else {
+                                    return Ok(false);
+                                };
+                                sources.local(key, || vec![interest]);
+                            }
+                        }
+                        #[cfg(not(target_os = "none"))]
                         if !sources.host((resource.identity, events & 4 != 0), 0, signal, || {
                             tcp_wait_fd(&f.tcp)
                         })? {

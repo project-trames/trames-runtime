@@ -9,7 +9,7 @@ pub(super) struct Preparing {
     factory: trames_vfs::DescriptorFactory,
     identity: [u32; 3],
     standalone: bool,
-    input: std::sync::Mutex<file_input::Bytes>,
+    input: trames_shared::sync::Mutex<file_input::Bytes>,
     rights: trames_shared::Published<Result<trames_vfs::SharedRights, Errno>>,
     pub(super) ready: trames_shared::Published<RetainedByte>,
     pub(super) fault: trames_shared::state::Slot<Option<trames_memory::PageFault>>,
@@ -255,7 +255,7 @@ impl DirectSyscalls {
     pub(super) fn transfer_pipe_write(
         &self,
         fd: &trames_vfs::DirectFd,
-        write: &std::sync::Mutex<PipeWrite>,
+        write: &trames_shared::sync::Mutex<PipeWrite>,
     ) -> Result<u64, Errno> {
         let mut write = write.lock().unwrap();
         if write.written == write.bytes.len() {

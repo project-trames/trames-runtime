@@ -6,11 +6,11 @@ use core::{
     sync::atomic::{AtomicU64, Ordering::Relaxed},
     time::Duration,
 };
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 mod hosted;
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 pub(crate) use hosted::observe;
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 pub use hosted::{getrusage, times, times_since};
 
 #[derive(Default, Copy, Clone)]

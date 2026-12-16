@@ -107,6 +107,12 @@ pub fn check_freestanding() {
                 );
             }
             for (name, _, features) in rows {
+                if root == "trames-linux" && name == "trames-kernel" {
+                    assert!(
+                        features.split(',').any(|f| f == "tasks"),
+                        "{target} Linux lost the task graph"
+                    );
+                }
                 // VFS consumes the no_std DXG ABI from trames-platform.
                 // No host features or transitive dependencies are exempt.
                 let dxg = matches!(root, "trames-vfs" | "trames-linux")
@@ -140,6 +146,9 @@ fn check_session(target: &str, rows: &BTreeSet<(&str, &str, &str)>) {
             .unwrap_or_else(|| panic!("{target} Session lost {name}"))
             .2;
         let has = |f| features.split(',').any(|feature| feature == f);
+        if name == "trames-kernel" {
+            assert!(has("tasks"), "{target} Session lost the task graph");
+        }
         if !hosted {
             assert!(
                 !host_dependency(name, features),

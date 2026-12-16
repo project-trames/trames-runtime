@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Accepted reverse notifications, executed under the original inode layout.
 use super::*;
-use std::sync::Mutex;
 use trames_memory::{MemoryError, SyncCompletion, SyncResource};
+use trames_shared::sync::Mutex;
 #[cfg(test)]
 #[path = "../notification_tests.rs"]
 mod tests;

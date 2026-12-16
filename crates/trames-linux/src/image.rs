@@ -95,7 +95,8 @@ pub fn build_initial_stack_for<A: ProcessAbi>(
                 let wait = match &mut wait {
                     Some(wait) => wait,
                     slot @ None => slot.insert(
-                        trames_shared::HostWait::new().map_err(|_| MemoryError::BackingIo(5))?,
+                        trames_shared::EmbeddingWait::new()
+                            .map_err(|_| MemoryError::BackingIo(5))?,
                     ),
                 };
                 wait.begin();

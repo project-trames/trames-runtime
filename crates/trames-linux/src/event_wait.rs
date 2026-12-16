@@ -7,9 +7,9 @@ use crate::{
 };
 use alloc::sync::Arc;
 use core::time::Duration;
-use std::sync::Mutex;
 use trames_memory::CpuMemory;
 use trames_shared::prelude::*;
+use trames_shared::sync::Mutex;
 use trames_shared::time::Instant;
 use trames_vfs::{
     DirectFd, DirectFds, DirectPoll, Errno, IoSignal, IoSubscription, OfdIdentity, Vfs,
@@ -651,6 +651,7 @@ impl RetainedWait {
             Sources::Epoll(fd) => fd.next_deadline(),
         }
     }
+    #[cfg(not(target_os = "none"))]
     pub fn native_wait_fds(&self, vfs: &Vfs) -> Vec<trames_vfs::HostFd> {
         match &self.sources {
             Sources::Poll(p) => p.native_wait_fds(vfs),

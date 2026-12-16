@@ -442,7 +442,7 @@ pub(crate) struct PreparedMessage<R> {
     args: [u64; 6],
     receive: bool,
     send: Option<(Vec<u8>, R, [u32; 3], bool)>,
-    pending: Option<alloc::sync::Arc<std::sync::Mutex<replay::Receive<R>>>>,
+    pending: Option<alloc::sync::Arc<trames_shared::sync::Mutex<replay::Receive<R>>>>,
 }
 fn resolve_credentials(
     io: &impl MessageIo,

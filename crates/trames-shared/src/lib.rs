@@ -73,6 +73,12 @@ pub use readiness::{IoSubscription, Readiness, ResourcePending, ResourceWait};
 mod host_wait;
 #[cfg(feature = "hosted")]
 pub use host_wait::{HostWait, HostWake};
+#[cfg(feature = "hosted")]
+pub use host_wait::{HostWait as EmbeddingWait, HostWake as EmbeddingWake};
+#[cfg(not(feature = "hosted"))]
+mod embedding;
+#[cfg(not(feature = "hosted"))]
+pub use embedding::{with_embedding, EmbeddingDriver, EmbeddingWait, EmbeddingWake};
 #[cfg(unix)]
 #[cfg(feature = "hosted")]
 mod peer_close;

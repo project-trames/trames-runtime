@@ -185,7 +185,7 @@ impl IoTask {
         }
     }
     pub fn bind_proc_limits(&self, limits: &Arc<crate::limits::Limits>) {
-        let original = self.proc_limits.get_or_init(|| limits.clone());
+        let original = self.proc_limits.get_or_publish(|| limits.clone());
         debug_assert!(Arc::ptr_eq(original, limits));
     }
 }

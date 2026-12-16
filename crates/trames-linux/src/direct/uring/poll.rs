@@ -91,6 +91,7 @@ impl UringSnapshot {
     }
 }
 impl PollWait {
+    #[cfg(not(target_os = "none"))]
     pub(crate) fn direct_wait_interests(
         &self,
     ) -> trames_shared::io::Result<Vec<(trames_vfs::HostFd, bool)>> {

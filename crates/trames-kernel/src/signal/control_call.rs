@@ -84,7 +84,7 @@ struct Owner<'a, A> {
     abi: core::marker::PhantomData<A>,
 }
 impl<A: trames_memory::UserAbi> Controls for Owner<'_, A> {
-    type Locks = crate::sync::Hosted;
+    type Locks = crate::sync::TaskLocks;
     fn action(&self, signal: usize, next: Option<Action>) -> Action {
         let task = self.task;
         self.actions.exchange(signal, next, |action| {

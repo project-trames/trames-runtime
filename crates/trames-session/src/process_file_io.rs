@@ -181,7 +181,7 @@ impl<C: Cpu> Kernel<C> {
     }
     pub(super) fn file_layout_work(&self) -> Arc<trames_linux::FileLayouts> {
         self.layout_work
-            .get_or_init(|| {
+            .get_or_publish(|| {
                 let layouts = trames_linux::FileLayouts::new(self.workers.file_executor());
                 #[cfg(all(test, trames_interpreter_conformance))]
                 layouts.bind_owner(trames_shared::IoSignal::new(

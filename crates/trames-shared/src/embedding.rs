@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Synchronous boot and embedding calls only. Scheduled requests instead
+//! return their original work and subscriptions to the executor.
+use crate::{io, time::Instant, IoSignal, IoSubscription, IoWake, Protocol, ResourceWait};
+use alloc::{sync::Arc, vec::Vec};
+use core::cell::RefCell;
+
+/// The embedding owns the event loop on this CPU. A notification racing the
+/// last readiness check must either prevent idle or wake the armed CPU.
+/// No guest task, object guard, or host descriptor is owned by this driver.
+pub trait EmbeddingDriver: IoWake {
+    fn wait(&self, signal: &Arc<IoSignal>, deadline: Option<Instant>) -> io::Result<()>;
+}
+
+crate::thread_local! {
+    static CURRENT: RefCell<Option<Arc<dyn EmbeddingDriver>>> = const { RefCell::new(None) };
+}
+
+/// Install only during the caller's synchronous turn. Nested embeddings
+/// restore the previous driver, including on early return.
+pub fn with_embedding<T>(driver: Arc<dyn EmbeddingDriver>, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<dyn EmbeddingDriver>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            drop(CURRENT.with(|state| state.replace(self.0.take())));
+        }
+    }
+    let _restore = Restore(CURRENT.with(|state| state.replace(Some(driver))));
+    run()
+}
+
+pub struct EmbeddingWake {
+    driver: Arc<dyn EmbeddingDriver>,
+    signal: Arc<IoSignal>,
+}
+impl EmbeddingWake {
+    pub fn notify(&self) {
+        self.signal.notify();
+    }
+}
+impl IoWake for EmbeddingWake {
+    fn wake_io(&self, signal: &Arc<IoSignal>) {
+        self.driver.wake_io(signal);
+    }
+    fn register_protocol(&self, protocol: Arc<dyn Protocol>) -> io::Result<()> {
+        self.driver.register_protocol(protocol)
+    }
+}
+
+pub struct EmbeddingWait {
+    wake: Arc<EmbeddingWake>,
+    resources: Vec<IoSubscription>,
+    deadline: Option<Instant>,
+}
+impl EmbeddingWait {
+    pub fn new() -> io::Result<Self> {
+        let driver = CURRENT
+            .with(|state| state.borrow().clone())
+            .ok_or_else(|| io::Error::from_raw_os_error(19))?;
+        let wake = Arc::new_cyclic(|weak: &alloc::sync::Weak<EmbeddingWake>| {
+            let target: alloc::sync::Weak<dyn IoWake> = weak.clone();
+            EmbeddingWake {
+                driver,
+                signal: IoSignal::new(0, target),
+            }
+        });
+        Ok(Self {
+            wake,
+            resources: Vec::new(),
+            deadline: None,
+        })
+    }
+    pub fn wake(&self) -> Arc<EmbeddingWake> {
+        self.wake.clone()
+    }
+    pub fn signal(&self) -> &Arc<IoSignal> {
+        &self.wake.signal
+    }
+    pub fn begin(&mut self) {
+        self.resources.clear();
+        self.deadline = None;
+        self.signal().reset();
+    }
+    pub fn retain(&mut self, subscriptions: impl IntoIterator<Item = IoSubscription>) {
+        self.resources.extend(subscriptions);
+    }
+    pub fn until(&mut self, at: Instant) {
+        self.deadline = Some(self.deadline.map_or(at, |previous| previous.min(at)));
+    }
+    pub fn wait(&self) -> io::Result<()> {
+        if self.signal().ready() || self.deadline.is_some_and(|at| Instant::now() >= at) {
+            return Ok(());
+        }
+        self.wake.driver.wait(self.signal(), self.deadline)
+    }
+    pub fn resource(&mut self, resource: &dyn ResourceWait) -> io::Result<()> {
+        while !resource.ready() {
+            self.begin();
+            self.retain(resource.subscribe(self.signal()));
+            if let Some(at) = resource.deadline() {
+                self.until(at);
+            }
+            if !resource.ready() {
+                self.wait()?;
+            }
+        }
+        Ok(())
+    }
+}

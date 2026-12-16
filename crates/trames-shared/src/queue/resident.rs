@@ -8,6 +8,11 @@ use crate::{
 use core::ops::DerefMut;
 
 pub struct Gate<T>(SpinLock<T>);
+impl<T: Default> Default for Gate<T> {
+    fn default() -> Self {
+        Self::from(T::default())
+    }
+}
 impl<T> From<T> for Gate<T> {
     fn from(value: T) -> Self {
         Self(SpinLock::new(value))

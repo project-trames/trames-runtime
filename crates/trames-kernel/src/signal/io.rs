@@ -7,7 +7,7 @@ use core::{
     sync::atomic::AtomicBool, sync::atomic::AtomicU32, sync::atomic::AtomicU64,
     sync::atomic::AtomicU8, sync::atomic::Ordering,
 };
-use std::{sync::Mutex, sync::RwLock};
+use trames_shared::sync::{Mutex, RwLock};
 use trames_vfs::{AsyncOwner, AsyncOwners, IoSignal, PidNamespace};
 #[path = "io_guest.rs"]
 mod guest;
@@ -33,7 +33,7 @@ mod terminal;
 
 pub struct Inbox {
     queue: Mailbox<trames_vfs::PidReference, Mutex<Pending>>,
-    namespace: Arc<std::sync::OnceLock<PidNamespace>>,
+    namespace: Arc<trames_shared::Published<PidNamespace>>,
     readiness: Arc<trames_vfs::Readiness>,
 }
 impl Default for Inbox {
@@ -42,7 +42,7 @@ impl Default for Inbox {
     }
 }
 impl Inbox {
-    fn with_namespace(namespace: Arc<std::sync::OnceLock<PidNamespace>>) -> Self {
+    fn with_namespace(namespace: Arc<trames_shared::Published<PidNamespace>>) -> Self {
         Self {
             queue: Default::default(),
             namespace,
@@ -131,8 +131,8 @@ impl Inbox {
     }
 }
 pub struct IoTask {
-    pub(crate) posix_timers: std::sync::OnceLock<Arc<crate::timers::CpuSchedule>>,
-    trace: std::sync::OnceLock<Mutex<ptrace::TraceSlot>>,
+    pub(crate) posix_timers: trames_shared::Published<Arc<crate::timers::CpuSchedule>>,
+    trace: trames_shared::Published<Mutex<ptrace::TraceSlot>>,
     thread_wait: Mutex<ThreadWait>,
     tracees: Mutex<ptrace::Tracees>,
     trace_stop: AtomicU8,
@@ -140,35 +140,35 @@ pub struct IoTask {
     trace_update: AtomicBool,
     trace_step: AtomicBool,
     trace_run_generation: AtomicU64,
-    ptracer: std::sync::OnceLock<Mutex<Option<ptrace::Exception>>>,
-    parents: std::sync::OnceLock<Weak<crate::task_parent::Parents>>,
+    ptracer: trames_shared::Published<Mutex<Option<ptrace::Exception>>>,
+    parents: trames_shared::Published<Weak<crate::task_parent::Parents>>,
     pub io: crate::usage::TaskIo,
     pub proc_view: trames_vfs::ProcessView,
     proc_pid: RwLock<Option<Arc<proc_views::ProcPid>>>,
-    proc_limits: std::sync::OnceLock<Arc<crate::limits::Limits>>,
-    proc_group: std::sync::OnceLock<Arc<Group>>,
+    proc_limits: trames_shared::Published<Arc<crate::limits::Limits>>,
+    proc_group: trames_shared::Published<Arc<Group>>,
     pub scheduling: crate::scheduling::Attributes,
     pub inbox: Inbox,
-    process: std::sync::OnceLock<Arc<Inbox>>,
-    lifecycle: std::sync::OnceLock<Arc<crate::task_control::Group>>,
-    cgroup: std::sync::OnceLock<trames_vfs::CgroupTask>,
-    thread_addresses: std::sync::OnceLock<Arc<trames_execution::ThreadAddresses>>,
+    process: trames_shared::Published<Arc<Inbox>>,
+    lifecycle: trames_shared::Published<Arc<crate::task_control::Group>>,
+    cgroup: trames_shared::Published<trames_vfs::CgroupTask>,
+    thread_addresses: trames_shared::Published<Arc<trames_execution::ThreadAddresses>>,
     pub rseq: crate::rseq::Rseq,
-    parentage: std::sync::OnceLock<Arc<crate::task_parent::Parentage>>,
-    family: std::sync::OnceLock<Arc<crate::family::Family>>,
-    terminal_task: std::sync::OnceLock<Weak<dyn trames_vfs::TerminalTask>>,
+    parentage: trames_shared::Published<Arc<crate::task_parent::Parentage>>,
+    family: trames_shared::Published<Arc<crate::family::Family>>,
+    terminal_task: trames_shared::Published<Weak<dyn trames_vfs::TerminalTask>>,
     published_session: AtomicU32,
     pub context: Mutex<IoContext>,
-    pub(super) frame: FrameSlot<crate::sync::Hosted, super::frame_entry::Entry>,
+    pub(super) frame: FrameSlot<crate::sync::TaskLocks, super::frame_entry::Entry>,
     mask: AtomicU64,
     live: AtomicBool,
-    presence: std::sync::OnceLock<crate::task::Visibility>,
+    presence: trames_shared::Published<crate::task::Visibility>,
     policy: RwLock<Option<Policy>>,
     pid: AtomicU32,
     tgid: AtomicU32,
     published_group: AtomicU32,
     pid_references: Mutex<[Option<trames_vfs::PidReference>; 4]>,
-    wake: crate::wake::Binding<crate::sync::Hosted, IoSignal>,
+    wake: crate::wake::Binding<crate::sync::TaskLocks, IoSignal>,
 }
 #[derive(Default)]
 enum ThreadWait {
@@ -275,14 +275,14 @@ impl IoTask {
     }
     pub fn process(&self) -> &Arc<Inbox> {
         self.process
-            .get_or_init(|| Arc::new(Inbox::with_namespace(self.inbox.namespace.clone())))
+            .get_or_publish(|| Arc::new(Inbox::with_namespace(self.inbox.namespace.clone())))
     }
     pub fn share_process(&self, parent: &Self) {
         assert!(self.process.set(parent.process().clone()).is_ok());
         assert!(self.lifecycle.set(parent.lifecycle().clone()).is_ok());
     }
     pub fn lifecycle(&self) -> &Arc<crate::task_control::Group> {
-        self.lifecycle.get_or_init(Arc::default)
+        self.lifecycle.get_or_publish(Arc::default)
     }
     pub fn cpuset(&self) -> u64 {
         self.cgroup().map_or(u64::MAX, trames_vfs::CgroupTask::cpus)
@@ -303,7 +303,7 @@ impl IoTask {
         self.thread_addresses.get()
     }
     pub fn bind_thread_addresses(&self, addresses: &Arc<trames_execution::ThreadAddresses>) {
-        self.thread_addresses.get_or_init(|| addresses.clone());
+        self.thread_addresses.get_or_publish(|| addresses.clone());
     }
     pub fn parentage(&self) -> Option<&Arc<crate::task_parent::Parentage>> {
         self.parentage.get()
@@ -312,11 +312,11 @@ impl IoTask {
         self.family.get()
     }
     pub fn bind_family(&self, family: &Arc<crate::family::Family>) {
-        let original = self.family.get_or_init(|| family.clone());
+        let original = self.family.get_or_publish(|| family.clone());
         debug_assert!(Arc::ptr_eq(original, family));
     }
     pub fn bind_parentage(&self, parentage: &Arc<crate::task_parent::Parentage>) {
-        let original = self.parentage.get_or_init(|| parentage.clone());
+        let original = self.parentage.get_or_publish(|| parentage.clone());
         debug_assert!(Arc::ptr_eq(original, parentage));
     }
     pub fn bind_cgroup(self: &Arc<Self>, task: trames_vfs::CgroupTask) {
@@ -546,7 +546,7 @@ impl IoTask {
         status
     }
     pub fn bind_terminal_task(&self, task: &Arc<dyn trames_vfs::TerminalTask>) {
-        self.terminal_task.get_or_init(|| Arc::downgrade(task));
+        self.terminal_task.get_or_publish(|| Arc::downgrade(task));
     }
     pub fn reap_thread_presence(&self) {
         if self.pid.load(Ordering::Relaxed) != self.tgid() {
@@ -901,7 +901,8 @@ impl IoDirectory {
         euid: u32,
     ) {
         task.proc_view.bind_perf_domain(self.perf.clone());
-        task.parents.get_or_init(|| Arc::downgrade(&self.parents));
+        task.parents
+            .get_or_publish(|| Arc::downgrade(&self.parents));
         task.lifecycle().register(task, pid);
         task.credentials().publish_signal_ids(uid, euid);
         if task.pid.load(Ordering::Relaxed) == pid
@@ -944,7 +945,7 @@ impl IoDirectory {
                 })
             });
             if key.0 == 1 {
-                task.proc_group.get_or_init(|| group.clone());
+                task.proc_group.get_or_publish(|| group.clone());
             }
             let mut members = group.members.write().unwrap();
             members.retain(|t| t.upgrade().is_some_and(|t| t.identifies(key.0, key.1)));

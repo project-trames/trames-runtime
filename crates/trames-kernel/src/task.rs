@@ -61,7 +61,7 @@ struct Visible {
 #[derive(Clone, Default)]
 pub struct Visibility(Arc<Visible>);
 impl Visibility {
-    #[cfg(feature = "hosted")]
+    #[cfg(feature = "tasks")]
     pub(crate) fn identity(&self) -> usize {
         Arc::as_ptr(&self.0) as usize
     }

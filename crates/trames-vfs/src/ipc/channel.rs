@@ -4,8 +4,8 @@
 use super::super::*;
 use super::shared_rights::{QueuedRights, SharedRights};
 use crate::readiness::Readiness;
-use std::sync::Mutex;
 use trames_net::local_channel::{self, DEFAULT_BUFFER};
+use trames_shared::sync::Mutex;
 
 pub(super) struct SenderReady(Arc<Readiness>);
 impl local_channel::SenderWake for SenderReady {

@@ -2,8 +2,8 @@
 //! Read-only process directory over original task resources and live counters.
 use alloc::{collections::BTreeMap, sync::Arc};
 use core::{sync::atomic::AtomicU32, sync::atomic::Ordering, time::Duration};
-use std::sync::Mutex;
 use trames_shared::prelude::*;
+use trames_shared::sync::Mutex;
 use trames_shared::time::Instant;
 use trames_vfs::{PidNamespace, ProcQuery, ProcRefresh, ProcSource, ProcTask, RuntimeInfo};
 

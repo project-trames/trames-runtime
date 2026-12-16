@@ -791,7 +791,7 @@ pub(crate) struct Kernel<C: Cpu> {
     #[cfg(all(test, trames_interpreter_conformance))]
     byte_target: Arc<dyn trames_vfs::IoWake>,
     exits: exit::Retirements,
-    layout_work: std::sync::OnceLock<Arc<trames_linux::FileLayouts>>,
+    layout_work: trames_shared::Published<Arc<trames_linux::FileLayouts>>,
     families: Arc<trames_kernel::family::Families>,
     limit_directory: Arc<trames_kernel::limits::Directory>,
     memory_limits: super::MemoryLimits,
@@ -866,7 +866,7 @@ pub(crate) struct Kernel<C: Cpu> {
     syscalls: u64,
     proc_refreshes: u64,
     proc_source: Option<Arc<crate::proc_views::Source>>,
-    guest_shutdown: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    guest_shutdown: trames_shared::Published<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(all(test, trames_interpreter_conformance))]
     proc_owner_waits: Vec<proc::ProcReadWait<C>>,
     host_wait: Option<trames_linux::HostWait>,
@@ -927,7 +927,7 @@ impl<C: Cpu> Kernel<C> {
     fn publish_task(&self, id: u32, p: &Process<C>) {
         self.publish_task_core(id, p);
         if id == 1 {
-            self.guest_shutdown.get_or_init(|| {
+            self.guest_shutdown.get_or_publish(|| {
                 let group = p.signals.io.lifecycle().clone();
                 Arc::new(move || {
                     group.request_exit(0);

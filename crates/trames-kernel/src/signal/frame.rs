@@ -5,7 +5,7 @@ use trames_execution::{Aarch64State, SmeConfig, SmeState};
 #[cfg(test)]
 use super::aarch64::{EXTRA_MAGIC, FRAME_SIZE};
 
-pub type PreparedFrame = super::aarch64::Encoded<std::sync::Mutex<ActionTable>>;
+pub type PreparedFrame = super::aarch64::Encoded<trames_shared::sync::Mutex<ActionTable>>;
 impl PreparedFrame {
     pub fn progress(
         &mut self,

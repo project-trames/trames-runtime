@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Guest power controls validate Linux policy; they never call a host power API.
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 use trames_vfs::{capabilities, Credentials, Errno, PidNamespace};
 
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 pub fn prepare(
     credentials: &Credentials,
     namespace: &PidNamespace,

@@ -307,7 +307,11 @@ impl IoTask {
                 .ok_or(Errno(22))?;
             Some(Exception::Task(Arc::downgrade(&task)))
         };
-        *leader.ptracer.get_or_init(Default::default).lock().unwrap() = exception;
+        *leader
+            .ptracer
+            .get_or_publish(Default::default)
+            .lock()
+            .unwrap() = exception;
         Ok(0)
     }
     #[inline]
@@ -656,7 +660,7 @@ impl IoTask {
         if list.retired {
             return;
         }
-        let mut child_slot = child.trace.get_or_init(Default::default).lock().unwrap();
+        let mut child_slot = child.trace.get_or_publish(Default::default).lock().unwrap();
         if child_slot.relationship.is_some() {
             return;
         }
@@ -1028,7 +1032,7 @@ impl IoRoutes {
         if mode == Mode::Voluntary && parent_tid != tracer.tid() {
             return Err(Errno(3));
         }
-        let mut slot = task.trace.get_or_init(Default::default).lock().unwrap();
+        let mut slot = task.trace.get_or_publish(Default::default).lock().unwrap();
         if slot.relationship.is_some() {
             return Err(Errno(1));
         }

@@ -9,7 +9,7 @@ mod direct_files;
 #[path = "actor_file.rs"]
 mod file;
 use core::{sync::atomic::AtomicBool, sync::atomic::Ordering};
-use std::sync::Mutex;
+use trames_shared::sync::Mutex;
 #[path = "scope.rs"]
 mod scope;
 pub(crate) use scope::Scope;
@@ -439,18 +439,30 @@ impl UringActor {
             if ring.request_deadline(owner, task).is_some() {
                 return true;
             }
-            let files: Vec<_> = {
-                let state = ring.state.lock().unwrap();
-                state
-                    .pending
-                    .iter()
-                    .filter(|r| {
-                        r.owner == owner && r.task == task && r.started && ring.waitable(&state, r)
-                    })
-                    .filter_map(|r| r.file.clone())
-                    .collect()
-            };
-            files.iter().any(|file| !file.native_wait_fds().is_empty())
+            // Resident transports signal the actor directly. Only Hosted
+            // also needs to discover native descriptors for its poller.
+            #[cfg(target_os = "none")]
+            {
+                false
+            }
+            #[cfg(not(target_os = "none"))]
+            {
+                let files: Vec<_> = {
+                    let state = ring.state.lock().unwrap();
+                    state
+                        .pending
+                        .iter()
+                        .filter(|r| {
+                            r.owner == owner
+                                && r.task == task
+                                && r.started
+                                && ring.waitable(&state, r)
+                        })
+                        .filter_map(|r| r.file.clone())
+                        .collect()
+                };
+                files.iter().any(|file| !file.native_wait_fds().is_empty())
+            }
         })
     }
     pub(crate) fn track(self: &Arc<Self>, ring: &Arc<Uring>, owner: u64, task: u32) {

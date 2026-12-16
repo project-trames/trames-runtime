@@ -458,7 +458,7 @@ pub struct Uring {
     pages: Vec<Arc<trames_memory::SharedPage>>,
     file_pages: Vec<Arc<mapped::FilePage>>,
     regions: [trames_shared::Published<Arc<provided::Region>>; 2],
-    pub state: std::sync::Mutex<UringState>,
+    pub state: trames_shared::sync::Mutex<UringState>,
     pub readiness: Arc<Readiness>,
     pub(crate) ownership: alloc::sync::Weak<ipc::ownership::Ownership>,
 }

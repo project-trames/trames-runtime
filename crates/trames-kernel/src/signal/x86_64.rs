@@ -7,14 +7,14 @@ use crate::files::Errno;
 use crate::sync::Lock;
 use crate::user_access::{InputError, Inputs, Source};
 use alloc::{vec, vec::Vec};
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 use trames_execution::SyscallEntry;
 use trames_execution::{GuestAbi, X86_64Abi, X86_64AvxState, X86_64FpState, X86_64UserState};
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 use trames_memory::MemoryError;
-#[cfg(feature = "hosted")]
-pub type PreparedFrame = Encoded<std::sync::Mutex<ActionTable>>;
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
+pub type PreparedFrame = Encoded<trames_shared::sync::Mutex<ActionTable>>;
+#[cfg(feature = "tasks")]
 pub type Return = Restore<MemoryError>;
 
 pub const FRAME_SIZE: usize = 440;
@@ -107,7 +107,7 @@ pub fn classify_exception(state: &X86_64UserState, debug_status: u64) -> Option<
 
 /// These LP64 control layouts are shared; syscall numbers and minimum stack
 /// size are selected before entering the common retained-copy implementation.
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 pub fn control_call(
     entry: SyscallEntry<X86_64Abi>,
     sp: u64,
@@ -171,9 +171,9 @@ impl<L> Encoded<L> {
         *state = self.state;
     }
 }
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 impl PreparedFrame {
-    #[cfg(all(feature = "hosted", feature = "guest-amd64"))]
+    #[cfg(all(feature = "tasks", feature = "guest-amd64"))]
     pub(super) fn finish(self) -> super::FrameCommit {
         assert_eq!(
             self.copied,
@@ -191,7 +191,7 @@ impl PreparedFrame {
         self.copy_out(|at, bytes| memory.write(at, bytes))
     }
 }
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 impl Signals {
     /// Accept once, retain the returned operation across page waits, then commit
     /// its FrameState through commit_pending_frame. Do not re-select a signal.
@@ -489,7 +489,7 @@ fn restore_fp<E: InputError>(
     fp.sanitize();
     Ok((fp, initial_avx))
 }
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 impl Return {
     pub fn progress(
         &mut self,
@@ -516,5 +516,5 @@ impl Return {
     }
 }
 
-#[cfg(all(test, feature = "hosted"))]
+#[cfg(all(test, feature = "tasks"))]
 mod tests;

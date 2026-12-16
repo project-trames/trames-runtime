@@ -77,7 +77,7 @@ impl Output {
         result
     }
 
-    #[cfg(feature = "hosted")]
+    #[cfg(feature = "tasks")]
     pub(crate) fn synchronous<M: UserMemory>(
         &mut self,
         memory: &mut M,

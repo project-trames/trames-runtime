@@ -5,9 +5,9 @@ pub use crate::lifecycle::parents::Parentage;
 use crate::lifecycle::{parents::Relationships, Task};
 use crate::signal::{Info, IoTask};
 use alloc::sync::Arc;
-use std::sync::Mutex;
 #[cfg(test)]
 use trames_shared::prelude::*;
+use trames_shared::sync::Mutex;
 
 impl Task for IoTask {
     fn tid(&self) -> u32 {

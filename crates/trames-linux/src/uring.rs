@@ -451,6 +451,7 @@ impl Linux {
             .iter()
             .any(|r| !r.state.lock().unwrap().pending.is_empty())
     }
+    #[cfg(not(target_os = "none"))]
     pub fn uring_native_wait_fds(&self) -> Vec<trames_vfs::HostFd> {
         self.uring_rings()
             .iter()

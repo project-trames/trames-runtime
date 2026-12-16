@@ -1,23 +1,34 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Hosted futex adapter. Kernel tickets retain only scheduler targets, never
+//! Session futex adapter. Kernel tickets retain only scheduler targets, never
 //! Process, Memory or Rc. Notification follows the kernel queue transaction.
 use alloc::{sync::Arc, sync::Weak};
 use core::cell::Cell;
 #[cfg(all(test, trames_interpreter_conformance))]
 use core::sync::atomic::Ordering;
-use std::sync::Mutex;
 #[cfg(all(test, trames_interpreter_conformance))]
 use trames_kernel::futex::queue::shard;
-use trames_kernel::futex::queue::{self, Hosted, Selection, Table};
+use trames_kernel::futex::queue::{self, Selection, Table};
 use trames_kernel::futex::ready::{Driver, Inbox};
 #[cfg(test)]
 use trames_kernel::futex::State;
 use trames_shared::prelude::*;
+use trames_shared::sync::Mutex;
 #[cfg(all(test, trames_interpreter_conformance))]
 use trames_vfs::Errno;
 
 pub(super) use queue::{Effect, Key};
-type Backend = Hosted<dyn Wake>;
+#[cfg(not(target_os = "none"))]
+type Backend = queue::Hosted<dyn Wake>;
+#[cfg(target_os = "none")]
+pub(super) struct Backend;
+#[cfg(target_os = "none")]
+impl queue::Platform for Backend {
+    type Target = dyn Wake;
+    // Bucket access may allocate or access user words. Only ticket key
+    // and wake-target swaps qualify for the non-preemptible gate.
+    type Mutex<T> = trames_shared::sync::Mutex<T>;
+    type TicketLock<T> = trames_shared::queue::Gate<T>;
+}
 pub(super) type Ticket = queue::Ticket<Backend>;
 pub(super) type Wait = queue::Wait<Backend>;
 

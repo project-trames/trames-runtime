@@ -3,7 +3,7 @@
 //! and retained query contexts. Metadata does not borrow another tty object.
 use super::*;
 use core::sync::atomic::AtomicU32;
-use std::sync::Mutex;
+use trames_shared::sync::Mutex;
 
 /// Trusted terminal events address the original live process resources. The
 /// route outlives any individual caller; a PTY never retains a task CPU.
@@ -52,7 +52,7 @@ impl Default for ControllingTerminal {
 }
 pub struct ControllingGuard<'a> {
     source: &'a ControllingTerminal,
-    state: Option<std::sync::MutexGuard<'a, State>>,
+    state: Option<trames_shared::sync::MutexGuard<'a, State>>,
     retired: Vec<Binding>,
     changed: bool,
 }

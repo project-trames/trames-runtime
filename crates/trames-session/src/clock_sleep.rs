@@ -2,23 +2,27 @@
 //! Retained sleeps whose clocks can advance independently of host Instant.
 use alloc::sync::Arc;
 use core::time::Duration;
-use std::sync::Mutex;
 use trames_kernel::sync::binding::Binding;
 use trames_kernel::{signal::IoTask, timers::CpuSleep};
+use trames_shared::queue::Gate;
 use trames_shared::time::Instant;
-use trames_vfs::{BootTimer, Errno, IoSignal};
+#[cfg(not(target_os = "none"))]
+use trames_vfs::BootTimer;
+use trames_vfs::{Errno, IoSignal};
 
 enum Source {
     Monotonic {
         clock: trames_shared::monotonic::Monotonic,
         deadline: Instant,
-        subscription: Mutex<Binding<trames_vfs::IoSubscription>>,
+        subscription: Gate<Binding<trames_vfs::IoSubscription>>,
     },
     Process(Arc<CpuSleep>),
     Boot {
+        #[cfg(not(target_os = "none"))]
         timer: BootTimer,
         fallback: Instant,
-        subscription: Mutex<Binding<trames_shared::HostSubscription>>,
+        #[cfg(not(target_os = "none"))]
+        subscription: Gate<Binding<trames_shared::HostSubscription>>,
     },
 }
 pub(super) struct ClockSleep {
@@ -52,9 +56,11 @@ impl ClockSleep {
             let delay = request.delay(|| boot.elapsed());
             let fallback = Instant::now().checked_add(delay).ok_or(Errno(22))?;
             Source::Boot {
+                #[cfg(not(target_os = "none"))]
                 timer: BootTimer::new(fallback)?,
                 fallback,
-                subscription: Mutex::default(),
+                #[cfg(not(target_os = "none"))]
+                subscription: Gate::default(),
             }
         };
         Ok(Arc::new(Self { source, remainder }))
@@ -71,6 +77,10 @@ impl ClockSleep {
                 clock, deadline, ..
             } => deadline.saturating_duration_since(clock.now()),
             Source::Process(wait) => wait.remaining(),
+            // The resident raw clock already includes suspended time.
+            #[cfg(target_os = "none")]
+            Source::Boot { fallback } => fallback.saturating_duration_since(Instant::now()),
+            #[cfg(not(target_os = "none"))]
             Source::Boot { timer, .. } => timer
                 .deadline
                 .saturating_sub(trames_shared::boottime::continuous()),
@@ -95,6 +105,10 @@ impl ClockSleep {
                 Binding::bind(subscription, || clock.subscribe(signal));
             }
             Source::Process(wait) => wait.bind(signal),
+            // The scheduler consumes deadline() directly on this clock.
+            #[cfg(target_os = "none")]
+            Source::Boot { .. } => {}
+            #[cfg(not(target_os = "none"))]
             Source::Boot {
                 timer,
                 subscription,

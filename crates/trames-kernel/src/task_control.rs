@@ -7,24 +7,24 @@ use crate::{
 };
 use alloc::{sync::Arc, sync::Weak};
 use core::{sync::atomic::AtomicUsize, sync::atomic::Ordering};
-use std::sync::Mutex;
 use trames_shared::prelude::*;
+use trames_shared::sync::Mutex;
 
 type InterruptTarget = Arc<dyn trames_execution::ExecutionInterrupt>;
 
 #[derive(Default)]
 pub struct Group {
-    pub(crate) posix_timers: std::sync::OnceLock<Arc<crate::timers::CpuSchedule>>,
+    pub(crate) posix_timers: trames_shared::Published<Arc<crate::timers::CpuSchedule>>,
     pub(crate) cpu_intervals: crate::timers::CpuIntervals<Mutex<[crate::timers::State; 2]>>,
     job_ids: crate::lifecycle::job::Ids,
-    wait_children: std::sync::OnceLock<Weak<crate::children::Children>>,
+    wait_children: trames_shared::Published<Weak<crate::children::Children>>,
     image_peak: AtomicUsize,
-    controlling: std::sync::OnceLock<Weak<trames_vfs::ControllingTerminal>>,
+    controlling: trames_shared::Published<Weak<trames_vfs::ControllingTerminal>>,
     stops: crate::lifecycle::job::Stops,
     termination: crate::lifecycle::group::Termination,
     state: Mutex<State>,
     exit_ready: Arc<trames_shared::Readiness>,
-    job_ready: std::sync::OnceLock<Arc<trames_shared::Readiness>>,
+    job_ready: trames_shared::Published<Arc<trames_shared::Readiness>>,
 }
 #[derive(Default)]
 struct State {
@@ -96,7 +96,8 @@ impl Group {
         self.job_ids.set_session(session);
     }
     pub fn bind_controlling(&self, controlling: &Arc<trames_vfs::ControllingTerminal>) {
-        self.controlling.get_or_init(|| Arc::downgrade(controlling));
+        self.controlling
+            .get_or_publish(|| Arc::downgrade(controlling));
     }
     pub fn controlling(&self) -> Option<Arc<trames_vfs::ControllingTerminal>> {
         self.controlling.get()?.upgrade()
@@ -167,7 +168,9 @@ impl Group {
         &self,
         signal: &Arc<trames_shared::IoSignal>,
     ) -> trames_shared::IoSubscription {
-        self.job_ready.get_or_init(Arc::default).subscribe(signal)
+        self.job_ready
+            .get_or_publish(Arc::default)
+            .subscribe(signal)
     }
     pub fn termination(&self) -> Option<i32> {
         self.termination.pending()
@@ -445,7 +448,8 @@ impl Group {
             .is_some_and(|task| task.auto_reap_children())
     }
     pub(crate) fn bind_wait_children(&self, children: &Arc<crate::children::Children>) {
-        self.wait_children.get_or_init(|| Arc::downgrade(children));
+        self.wait_children
+            .get_or_publish(|| Arc::downgrade(children));
     }
     pub(crate) fn wait_children(&self) -> Option<Arc<crate::children::Children>> {
         self.wait_children.get()?.upgrade()

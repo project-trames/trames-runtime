@@ -2,7 +2,7 @@
 //! Shared owning Unix rights. Queue links never own this graph or an OFD.
 use super::*;
 use alloc::sync::Weak;
-use std::sync::Mutex;
+use trames_shared::sync::Mutex;
 
 type NodeKey = (u8, usize);
 #[derive(Clone)]

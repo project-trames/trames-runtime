@@ -3,8 +3,8 @@
 use super::*;
 use alloc::collections::VecDeque;
 use alloc::sync::Weak;
-use std::sync::Mutex;
 use trames_memory::{MemoryError, PageWait, SyncCompletion, SyncExecutor, SyncResource, PAGE_SIZE};
+use trames_shared::sync::Mutex;
 
 #[derive(Default)]
 pub(super) struct Queue {

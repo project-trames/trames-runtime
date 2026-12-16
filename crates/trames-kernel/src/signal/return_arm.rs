@@ -98,7 +98,7 @@ impl<F: Clone> Restore<F> {
     }
 }
 
-#[cfg(all(feature = "hosted", not(feature = "guest-amd64")))]
+#[cfg(all(feature = "tasks", not(feature = "guest-amd64")))]
 impl Restore<trames_memory::PageFault> {
     pub(super) fn progress(
         &mut self,

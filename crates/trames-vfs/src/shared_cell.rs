@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Object-local state; no lock spans unrelated CPU or native execution.
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use trames_shared::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 #[derive(Default)]
 pub(super) struct SharedCell<T>(RwLock<T>);
 impl<T> SharedCell<T> {
@@ -13,8 +13,9 @@ impl<T> SharedCell<T> {
     pub fn try_borrow(&self) -> Option<RwLockReadGuard<'_, T>> {
         match self.0.try_read() {
             Ok(guard) => Some(guard),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-            Err(error) => panic!("{error}"),
+            #[cfg(not(target_os = "none"))]
+            Err(std::sync::TryLockError::Poisoned(error)) => panic!("{error}"),
+            Err(_) => None,
         }
     }
     pub fn borrow_mut(&self) -> RwLockWriteGuard<'_, T> {

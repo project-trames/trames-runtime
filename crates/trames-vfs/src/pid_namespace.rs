@@ -4,9 +4,9 @@
 use super::*;
 use alloc::{sync::Arc, sync::Weak};
 use core::{sync::atomic::AtomicU64, sync::atomic::Ordering};
-use std::sync::Mutex;
 pub use task_credentials::namespace::transition::CLONE_NEWPID;
 use trames_kernel_files::pid::{self, Numbers, State};
+use trames_shared::sync::Mutex;
 static NEXT: AtomicU64 = AtomicU64::new(0xd000_0000);
 
 pub(super) struct PidSpace {

@@ -25,6 +25,11 @@ mod hosted {
 #[cfg(any(feature = "hosted", test))]
 pub use hosted::Hosted;
 
+#[cfg(not(feature = "hosted"))]
+pub use trames_shared::queue::Resident as TaskLocks;
+#[cfg(feature = "hosted")]
+pub use Hosted as TaskLocks;
+
 pub use trames_shared::{try_or_wait, Custody};
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 //! Linux syscall semantics with explicit guest ABI frontends.
 //! No host syscall is forwarded blindly.
 // Nested io_uring/resource subscriptions retain native readiness capabilities.
-#![recursion_limit = "512"]
+#![recursion_limit = "1024"]
 #![no_std]
 extern crate alloc;
 #[cfg(not(target_os = "none"))]
@@ -16,7 +16,7 @@ mod epoll_abi;
 mod stat_abi;
 pub use abi::{LinuxSyscallAbi, SessionCall, SessionSyscallAbi};
 pub const PR_SET_VMA: u64 = 0x5356_4d41;
-pub use trames_shared::{HostWait, HostWake};
+pub use trames_shared::{EmbeddingWait as HostWait, EmbeddingWake as HostWake};
 pub mod image;
 pub mod vdso;
 use trames_memory::{Access, Memory, ADDRESS_LIMIT};
@@ -113,11 +113,11 @@ pub enum TerminalEvent {
     Signal(u32),
 }
 
+#[cfg(not(target_os = "none"))]
+pub use trames_shared::memory::native_source as native_memory_source;
 /// Optional host memory snapshot for a host-managed session. Values are bytes;
 /// available may include reclaimable pages and is a hint, never a reservation.
-pub use trames_shared::memory::{
-    native_source as native_memory_source, MemoryInfo as HostMemoryInfo,
-};
+pub use trames_shared::memory::MemoryInfo as HostMemoryInfo;
 
 /// A host-authorized process launch over independent descriptors into the
 /// original shared byte resources. Image work can outlive its host transport.

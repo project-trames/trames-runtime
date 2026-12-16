@@ -204,7 +204,8 @@ pub fn install_for<A: VdsoAbi>(memory: &mut Memory) -> Result<u64, MemoryError> 
                 let wait = match &mut wait {
                     Some(wait) => wait,
                     slot @ None => slot.insert(
-                        trames_shared::HostWait::new().map_err(|_| MemoryError::BackingIo(5))?,
+                        trames_shared::EmbeddingWait::new()
+                            .map_err(|_| MemoryError::BackingIo(5))?,
                     ),
                 };
                 wait.begin();

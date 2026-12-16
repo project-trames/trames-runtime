@@ -25,7 +25,7 @@ struct Binding {
     pid: core::sync::atomic::AtomicU32,
 }
 pub(super) struct Policy {
-    binding: std::sync::OnceLock<Binding>,
+    binding: trames_shared::Published<Binding>,
     published: Published,
 }
 impl trames_vfs::SeccompView for Policy {
@@ -77,7 +77,7 @@ impl Seccomp {
         (policy, entry)
     }
     pub(super) fn bind(&self, task: &Arc<trames_kernel::signal::IoTask>, pid: u32) {
-        let binding = self.entries.owner().binding.get_or_init(|| Binding {
+        let binding = self.entries.owner().binding.get_or_publish(|| Binding {
             task: Arc::downgrade(task),
             pid: core::sync::atomic::AtomicU32::new(pid),
         });

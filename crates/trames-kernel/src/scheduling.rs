@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Guest affinity and ready-queue policy; no execution engine or host threads.
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -148,20 +148,20 @@ impl Policy {
 
 /// Hosted credentials remain on the original task. Every policy field
 /// and the fork inheritance rules above also work without a VFS.
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 #[derive(Default)]
 pub struct Attributes {
     policy: Policy,
     credentials: Arc<trames_vfs::CredentialState>,
 }
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 impl core::ops::Deref for Attributes {
     type Target = Policy;
     fn deref(&self) -> &Policy {
         &self.policy
     }
 }
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 impl Attributes {
     pub fn credentials(&self) -> &Arc<trames_vfs::CredentialState> {
         &self.credentials

@@ -3,8 +3,8 @@
 //! Mapping/writeback admission is deliberately separate from byte reception.
 use super::*;
 use alloc::sync::Weak;
-use std::{sync::Mutex, sync::RwLock};
 use trames_memory::{MappedResidents, MemoryError, PageSource, PageWait, SharedPage, PAGE_SIZE};
+use trames_shared::sync::{Mutex, RwLock};
 #[path = "read_batch.rs"]
 mod batch;
 #[cfg(test)]

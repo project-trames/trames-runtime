@@ -3,7 +3,7 @@
 //! Requests stay attached to their original connection across descriptor clones.
 use super::*;
 use alloc::collections::{BTreeMap, VecDeque};
-use std::sync::Mutex;
+use trames_shared::sync::Mutex;
 #[cfg(test)]
 #[path = "receiver_tests.rs"]
 mod receiver_tests;
@@ -861,7 +861,7 @@ impl Connection {
     pub fn abort(&self) {
         self.abort_locked(self.queue.lock().unwrap());
     }
-    fn abort_locked(&self, mut q: std::sync::MutexGuard<'_, Queue>) {
+    fn abort_locked(&self, mut q: trames_shared::sync::MutexGuard<'_, Queue>) {
         self.options.fetch_or(1 << 31, Ordering::Relaxed);
         if q.phase == Phase::Aborted {
             return;

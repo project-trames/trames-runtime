@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hosted bindings for accepted child, signal and control calls.
 use alloc::sync::Arc;
-use std::sync::Mutex;
 use trames_kernel::{
     children::{Children, WaitCall as ChildCall},
     completion::Completion,
@@ -10,6 +9,7 @@ use trames_kernel::{
 };
 use trames_memory::PageFault;
 use trames_shared::prelude::*;
+use trames_shared::sync::Mutex;
 use trames_shared::time::Instant;
 use trames_vfs::{Errno, IoSignal, IoSubscription, PidNamespace};
 

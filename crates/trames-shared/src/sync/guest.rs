@@ -289,6 +289,18 @@ pub type MutexGuard<'a, T> = RwLockWriteGuard<'a, T>;
 // SAFETY: only unique loans are exposed. Neither a reservation nor a
 // guard can give another thread access to the inner reader interface.
 unsafe impl<T: Send> Sync for Mutex<T> {}
+impl<T> From<T> for Mutex<T> {
+    fn from(value: T) -> Self {
+        Self::new(value)
+    }
+}
+/// Synchronous kernel algorithms must already own this object or have
+/// reserved it. Contended entry uses reserve_on before calling the body.
+impl<T> crate::Lock<T> for Mutex<T> {
+    fn guard(&self) -> impl DerefMut<Target = T> {
+        self.lock().expect("unadmitted kernel object")
+    }
+}
 impl<T> Mutex<T> {
     pub fn new(value: T) -> Self {
         Self(RwLock::new(value))

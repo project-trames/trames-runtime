@@ -2,7 +2,7 @@
 //! Shared filesystem and overlay resources, independent of namespace topology.
 use super::*;
 use core::ops::{Deref, DerefMut};
-use std::sync::{RwLockReadGuard, RwLockWriteGuard};
+use trames_shared::sync::{RwLockReadGuard, RwLockWriteGuard};
 
 #[derive(Clone)]
 pub(super) struct FsHandle(Arc<FsResources>);

@@ -2,7 +2,7 @@
 //! Accepted proc files retain original PID/mm resources, never a Files table.
 //! Rendering uses a private control island and the same pseudo-file algorithms.
 use super::*;
-use std::sync::Mutex;
+use trames_shared::sync::Mutex;
 
 pub(super) struct ProcFile {
     path: Vec<u8>,

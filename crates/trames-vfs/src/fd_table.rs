@@ -3,7 +3,7 @@
 use super::open_handle::OpenView;
 use super::*;
 use core::{sync::atomic::AtomicBool, sync::atomic::AtomicUsize};
-use std::sync::Mutex;
+use trames_shared::sync::Mutex;
 
 #[derive(Clone)]
 pub(super) enum SlotOpen {
@@ -1021,7 +1021,7 @@ impl Entry<'_> {
 /// A bounded metadata inspection, with no allocation or extra OFD ownership.
 /// Resource I/O and callbacks must use a separate retained lookup lease.
 pub(super) struct Entries<'a> {
-    membership: std::sync::MutexGuard<'a, MembershipEntries>,
+    membership: trames_shared::sync::MutexGuard<'a, MembershipEntries>,
 }
 impl Entries<'_> {
     fn entry<'a>(&'a self, slot: &'a Slot) -> Entry<'a> {

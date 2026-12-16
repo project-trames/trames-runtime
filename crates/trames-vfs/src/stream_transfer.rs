@@ -156,6 +156,17 @@ pub struct TransferWait {
     pub native: Vec<(HostFd, bool)>,
     pub deadline: Option<Instant>,
 }
+impl TransferWait {
+    /// Can a completion-only executor progress solely through the retained
+    /// notifications, without a timer or a separate native poller?
+    pub fn notifications_only(&self) -> bool {
+        #[cfg(not(target_os = "none"))]
+        if !self.native.is_empty() {
+            return false;
+        }
+        self.deadline.is_none()
+    }
+}
 impl StreamTransfer {
     fn cancel_pending(&mut self) -> CancelledTransfer {
         let prefix = if self.mode == TransferMode::Tee {

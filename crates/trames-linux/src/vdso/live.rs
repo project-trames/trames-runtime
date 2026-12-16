@@ -4,8 +4,8 @@ use super::*;
 use alloc::sync::Arc;
 use core::time::Duration;
 use core::{sync::atomic::AtomicU64, sync::atomic::Ordering};
-use std::sync::Mutex;
 use trames_memory::{PageBacking, SharedPage};
+use trames_shared::sync::Mutex;
 use trames_shared::time::Instant;
 
 pub struct Clock {

@@ -4,7 +4,7 @@ use super::*;
 pub(crate) struct DatagramState {
     pub source: trames_vfs::LocalOperation,
     pub target: trames_shared::Published<trames_vfs::LocalDatagram>,
-    pub path: std::sync::Mutex<Option<trames_vfs::FileWork>>,
+    pub path: trames_shared::sync::Mutex<Option<trames_vfs::FileWork>>,
     pub failure: trames_shared::Published<Errno>,
 }
 impl DatagramState {
@@ -31,7 +31,7 @@ pub(crate) struct PreparedPacket<R> {
     send: Option<Vec<u8>>,
     destination: Option<Vec<u8>>,
     identity: [u32; 3],
-    pending: Option<alloc::sync::Arc<std::sync::Mutex<replay::Receive<R>>>>,
+    pending: Option<alloc::sync::Arc<trames_shared::sync::Mutex<replay::Receive<R>>>>,
 }
 pub(crate) fn prepare_transfer<I: MessageIo>(
     number: u32,

@@ -3,7 +3,7 @@
 //! behind these handles. Admitted mutations use actual shared Files/OFD ownership.
 use super::*;
 use crate::readiness::Readiness;
-use std::sync::{LockResult, Mutex, MutexGuard, PoisonError};
+use trames_shared::sync::{LockResult, Mutex, MutexGuard};
 
 /// A retained event object for native asynchronous completions. It carries no
 /// guest descriptor-table borrow or guest pointer, and does not resolve a reused FD.
@@ -178,7 +178,10 @@ impl PipeResource {
         };
         match self.data.lock() {
             Ok(guard) => Ok(wrap(guard)),
-            Err(error) => Err(PoisonError::new(wrap(error.into_inner()))),
+            #[cfg(not(target_os = "none"))]
+            Err(error) => Err(std::sync::PoisonError::new(wrap(error.into_inner()))),
+            #[cfg(target_os = "none")]
+            Err(busy) => Err(busy),
         }
     }
 }
@@ -780,17 +783,25 @@ impl DirectFd {
     pub fn subscribe(&self, signal: &Arc<crate::IoSignal>) -> Vec<crate::IoSubscription> {
         match &self.resource {
             ByteResource::Console(console) => {
-                let mut subscriptions = console.io.subscribe(signal);
+                let subscriptions = console.io.subscribe(signal);
                 #[cfg(not(target_os = "none"))]
-                subscriptions.extend(console.io.native_wait_fds(console.stream).into_iter().map(
-                    |fd| {
-                        IoSubscription::native_direction(
-                            Ok(fd),
-                            console.stream != ConsoleStream::Input,
-                            signal,
-                        )
-                    },
-                ));
+                let subscriptions = {
+                    let mut subscriptions = subscriptions;
+                    subscriptions.extend(
+                        console
+                            .io
+                            .native_wait_fds(console.stream)
+                            .into_iter()
+                            .map(|fd| {
+                                IoSubscription::native_direction(
+                                    Ok(fd),
+                                    console.stream != ConsoleStream::Input,
+                                    signal,
+                                )
+                            }),
+                    );
+                    subscriptions
+                };
                 subscriptions
             }
             ByteResource::SocketPoll(socket) => {

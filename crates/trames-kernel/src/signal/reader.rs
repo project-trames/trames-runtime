@@ -37,7 +37,7 @@ impl Signals {
         namespace: &trames_vfs::PidNamespace,
     ) -> Arc<dyn trames_vfs::SignalReader> {
         self.reader
-            .get_or_init(|| {
+            .get_or_publish(|| {
                 Arc::new(TaskReader {
                     task: self.io.clone(),
                     namespace: namespace.clone(),

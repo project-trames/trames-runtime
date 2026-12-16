@@ -11,7 +11,7 @@ const RECORDS_PER_SECOND: u32 = 64;
 /// and executing workers. The mutex covers only this bounded log, not the VFS.
 #[derive(Default)]
 pub(super) struct KernelLog {
-    state: std::sync::Mutex<LogState>,
+    state: trames_shared::sync::Mutex<LogState>,
     readiness: Arc<readiness::Readiness>,
 }
 #[derive(Clone, Default)]

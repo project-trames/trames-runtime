@@ -175,7 +175,7 @@ impl Fsync {
         let signal = self.signal.get().unwrap();
         signal.reset();
         let sources = match work.wait_sources(signal) {
-            Ok(sources) if sources.native.is_empty() && sources.deadline.is_none() => sources,
+            Ok(sources) if sources.notifications_only() => sources,
             _ => {
                 drop(work);
                 self.finish(Err(Errno(5)), Default::default());

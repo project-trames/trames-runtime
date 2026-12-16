@@ -50,6 +50,9 @@ pub struct Operation<W: Work, L: Lock<State<W>>> {
 extern crate std;
 #[cfg(any(feature = "hosted", test))]
 pub type HostedOperation<W> = Operation<W, std::sync::Mutex<State<W>>>;
+/// Only the retained work slot and the identity of its watch are protected.
+/// Registration, notification and running the call happen after release.
+pub type TaskOperation<W> = Operation<W, trames_shared::queue::Gate<State<W>>>;
 impl<W: Work, L: Lock<State<W>>> Operation<W, L> {
     pub fn new(work: impl Into<W>) -> Arc<Self> {
         Arc::new(Self {

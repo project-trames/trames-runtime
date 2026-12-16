@@ -9,8 +9,8 @@ use crate::{
 };
 use alloc::{sync::Arc, sync::Weak};
 use core::{sync::atomic::AtomicU64, sync::atomic::AtomicUsize, sync::atomic::Ordering};
-use std::sync::Mutex;
 use trames_shared::prelude::*;
+use trames_shared::sync::Mutex;
 use trames_vfs::PidNamespace;
 
 use crate::lifecycle::family::{Displaced, Identity, Process};
@@ -19,9 +19,9 @@ pub struct Resources {
     metadata: AtomicU64,
     credential_identity: AtomicUsize,
     presence: AtomicUsize,
-    registry: std::sync::OnceLock<Weak<Families>>,
-    host_status: std::sync::OnceLock<Arc<core::sync::atomic::AtomicI32>>,
-    host_ready: std::sync::OnceLock<Arc<trames_shared::Readiness>>,
+    registry: trames_shared::Published<Weak<Families>>,
+    host_status: trames_shared::Published<Arc<core::sync::atomic::AtomicI32>>,
+    host_ready: trames_shared::Published<Arc<trames_shared::Readiness>>,
 }
 impl Default for Resources {
     fn default() -> Self {
@@ -40,10 +40,10 @@ impl Family {
         self.resources.registry.get()?.upgrade()
     }
     pub fn bind_host_ready(&self, ready: Arc<trames_shared::Readiness>) {
-        self.resources.host_ready.get_or_init(|| ready);
+        self.resources.host_ready.get_or_publish(|| ready);
     }
     pub fn bind_host_status(&self, status: Arc<core::sync::atomic::AtomicI32>) {
-        self.resources.host_status.get_or_init(|| status);
+        self.resources.host_status.get_or_publish(|| status);
     }
 }
 pub struct Binding {
@@ -164,7 +164,7 @@ impl Families {
         family
             .resources
             .registry
-            .get_or_init(|| Arc::downgrade(self));
+            .get_or_publish(|| Arc::downgrade(self));
         let metadata = binding.group as u64;
         if family.id() == binding.id
             && family.resources.metadata.load(Ordering::Relaxed) == metadata
@@ -189,7 +189,7 @@ impl Families {
         family
             .resources
             .registry
-            .get_or_init(|| Arc::downgrade(self));
+            .get_or_publish(|| Arc::downgrade(self));
         let (publication, value) = {
             let mut state = self.0.lock().unwrap();
             let (binding, value) = operation()?;

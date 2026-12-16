@@ -4,7 +4,7 @@
 use super::*;
 
 #[derive(Default)]
-pub(super) struct Wait(Option<trames_shared::HostWait>);
+pub(super) struct Wait(Option<trames_shared::EmbeddingWait>);
 impl Wait {
     pub fn operation<T>(&mut self, mut run: impl FnMut() -> Result<T>) -> Result<T> {
         let mut receipt = None;
@@ -20,9 +20,9 @@ impl Wait {
             }
         }
     }
-    fn armed(&mut self) -> Result<&mut trames_shared::HostWait> {
+    fn armed(&mut self) -> Result<&mut trames_shared::EmbeddingWait> {
         if self.0.is_none() {
-            self.0 = Some(trames_shared::HostWait::new().map_err(storage::host_errno)?);
+            self.0 = Some(trames_shared::EmbeddingWait::new().map_err(storage::host_errno)?);
         }
         let wait = self.0.as_mut().unwrap();
         wait.begin();

@@ -3,9 +3,9 @@
 //! creating another real CLONE_VM task increments the live-task count.
 use alloc::sync::Arc;
 use core::{sync::atomic::AtomicBool, sync::atomic::AtomicUsize, sync::atomic::Ordering};
-use std::{sync::Mutex, sync::OnceLock};
 #[cfg(all(test, trames_interpreter_conformance))]
 use trames_shared::prelude::*;
+use trames_shared::{sync::Mutex, Published};
 use trames_vfs::task_credentials::namespace::transition::Sharing;
 
 #[derive(Default)]
@@ -23,9 +23,9 @@ impl Drop for Devices {
 }
 #[derive(Default)]
 struct Cache {
-    gpu: OnceLock<trames_vulkan::WeakContext>,
-    video: OnceLock<trames_video::WeakContext>,
-    audio: OnceLock<trames_audio::WeakContext>,
+    gpu: Published<trames_vulkan::WeakContext>,
+    video: Published<trames_video::WeakContext>,
+    audio: Published<trames_audio::WeakContext>,
 }
 #[derive(Clone, Default)]
 pub(super) struct Native {
@@ -69,7 +69,7 @@ impl Native {
         let context = self
             .owner
             .with(|r| r.gpu.get_or_insert_with(create).clone())?;
-        self.cache.gpu.get_or_init(|| context.downgrade());
+        self.cache.gpu.get_or_publish(|| context.downgrade());
         Some(context)
     }
     pub fn existing_gpu(&self) -> Option<trames_vulkan::Context> {
@@ -82,7 +82,7 @@ impl Native {
         let context = self
             .owner
             .with(|r| r.video.get_or_insert_with(Default::default).clone())?;
-        self.cache.video.get_or_init(|| context.downgrade());
+        self.cache.video.get_or_publish(|| context.downgrade());
         Some(context)
     }
     pub fn audio(
@@ -95,7 +95,7 @@ impl Native {
         let context = self
             .owner
             .with(|r| r.audio.get_or_insert_with(create).clone())?;
-        self.cache.audio.get_or_init(|| context.downgrade());
+        self.cache.audio.get_or_publish(|| context.downgrade());
         Some(context)
     }
     #[cfg(all(test, trames_interpreter_conformance))]
@@ -109,7 +109,7 @@ struct Task<R> {
     space: Arc<Space<R>>,
     // CLONE_SIGHAND requires CLONE_VM. A subset of the tasks in this mm
     // may share dispositions. Allocate one counter only on the first share.
-    sighand: OnceLock<Arc<AtomicUsize>>,
+    sighand: Published<Arc<AtomicUsize>>,
 }
 struct Space<R> {
     tasks: AtomicUsize,
@@ -119,7 +119,7 @@ impl<R: Default> Default for Owner<R> {
     fn default() -> Self {
         Self(Arc::new(Task {
             live: AtomicBool::new(true),
-            sighand: OnceLock::new(),
+            sighand: Published::new(),
             space: Arc::new(Space {
                 tasks: AtomicUsize::new(1),
                 resources: Mutex::new(Some(R::default())),
@@ -159,11 +159,14 @@ impl<R> Owner<R> {
     pub fn share(&self, shared_actions: bool) -> Self {
         debug_assert!(self.0.live.load(Ordering::Relaxed));
         let sighand = if shared_actions {
-            let count = self.0.sighand.get_or_init(|| Arc::new(AtomicUsize::new(1)));
+            let count = self
+                .0
+                .sighand
+                .get_or_publish(|| Arc::new(AtomicUsize::new(1)));
             count.fetch_add(1, Ordering::Relaxed);
-            OnceLock::from(count.clone())
+            Published::from(count.clone())
         } else {
-            OnceLock::new()
+            Published::new()
         };
         let previous = self.0.space.tasks.fetch_add(1, Ordering::Relaxed);
         debug_assert!(previous != 0);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original metadata snapshots; only their user copies can wait or resume.
 use crate::files::Errno;
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 use crate::{
     children::Children,
     signal::{IoRoutes, IoTask},
@@ -9,7 +9,7 @@ use crate::{
 };
 use trames_memory::{CpuMemory, PageFault};
 use trames_shared::time::Instant;
-#[cfg(all(test, feature = "hosted"))]
+#[cfg(all(test, feature = "tasks"))]
 mod tests;
 use super::Snapshot;
 use crate::user_access::{Failure, View};
@@ -20,7 +20,7 @@ pub struct Call {
     fault: Option<PageFault>,
 }
 impl Call {
-    #[cfg(feature = "hosted")]
+    #[cfg(feature = "tasks")]
     pub fn new(
         number: u32,
         args: [u64; 6],

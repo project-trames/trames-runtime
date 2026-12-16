@@ -3,7 +3,7 @@
 //! This authority has no Kernel, process-table projection or resource thread.
 use super::*;
 use crate::run_queue::{Checkpoint, Epoch, Job};
-use std::sync::Mutex;
+use trames_shared::sync::Mutex;
 #[path = "process_lifecycle_completion.rs"]
 mod completion;
 #[path = "process_lifecycle_dispatch.rs"]
@@ -29,23 +29,23 @@ type Groups<C> = BTreeMap<usize, Vec<(u32, tasks::Handle<C>)>>;
 pub(crate) struct Lifecycle<C: Cpu> {
     birth: birth::Birth,
     host_launches: Arc<host::Launches<C>>,
-    host_driver: std::sync::OnceLock<host::Driver<C>>,
+    host_driver: trames_shared::Published<host::Driver<C>>,
     dispatch: dispatch::Dispatch,
     tasks: tasks::Directory<C>,
     registry: trames_memory::parallel::Registry,
     report: Mutex<Report>,
     memory: Arc<crate::retired_memory::RetiredMemory>,
-    memory_wake: std::sync::OnceLock<crate::retired_memory::Driver>,
+    memory_wake: trames_shared::Published<crate::retired_memory::Driver>,
     layouts: Arc<trames_linux::FileLayouts>,
-    layout_driver: std::sync::OnceLock<trames_linux::FileLayoutDriver>,
+    layout_driver: trames_shared::Published<trames_linux::FileLayoutDriver>,
     proc_source: Option<Arc<crate::proc_views::Source>>,
-    proc_driver: std::sync::OnceLock<crate::proc_views::ReadDriver>,
+    proc_driver: trames_shared::Published<crate::proc_views::ReadDriver>,
     exit_groups: Arc<crate::exit_groups::ExitGroups>,
-    exit_wake: std::sync::OnceLock<MemoryWake>,
+    exit_wake: trames_shared::Published<MemoryWake>,
     retiring: Mutex<Vec<retirement::Retiring<C>>>,
     timers: Arc<trames_kernel::timers::Timers>,
     futexes: crate::futex::Futexes,
-    futex_driver: std::sync::OnceLock<crate::futex::ReadyDriver>,
+    futex_driver: trames_shared::Published<crate::futex::ReadyDriver>,
     images: Arc<dyn exec::Executor<C>>,
 }
 struct MemoryWake {

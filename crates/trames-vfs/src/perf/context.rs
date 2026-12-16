@@ -374,7 +374,7 @@ impl Clock {
     pub(super) fn output_compatible(&self, other: &Self) -> bool {
         self.same(other) || self.0.filter.is_some() && self.0.filter == other.0.filter
     }
-    pub(super) fn groups(&self) -> Vec<Arc<parking_lot::Mutex<Group>>> {
+    pub(super) fn groups(&self) -> Vec<Arc<GroupLock>> {
         let (groups, stale) = self.0.groups.inspect(|registry| {
             let groups: Vec<_> = registry
                 .groups

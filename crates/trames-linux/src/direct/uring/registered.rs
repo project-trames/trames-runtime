@@ -2,13 +2,13 @@
 //! Registered rings belong to one task, even with CLONE_FILES. A parked
 //! control retains that task's table, not a lookup by a reusable TID.
 use super::*;
-use std::sync::Mutex;
 use trames_kernel::files::uring::registered::{indexed, CloneBuffers, RingFiles, TaskFiles};
 use trames_kernel::files::uring::{
     control,
     resources::{Failure, Import},
 };
 use trames_memory::PageFault;
+use trames_shared::sync::Mutex;
 use trames_vfs::{SharedFd, SharedFiles};
 
 type Slots = Arc<Mutex<RingFiles<SharedFd>>>;

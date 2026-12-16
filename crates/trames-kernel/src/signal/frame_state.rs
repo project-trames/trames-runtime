@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared signal ownership; the retained architectural state is selected at build time.
 use super::*;
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 use trames_execution::ArchitecturalState;
-#[cfg(feature = "hosted")]
-pub type FrameState = SignalFrame<std::sync::Mutex<ActionTable>>;
+#[cfg(feature = "tasks")]
+pub type FrameState = SignalFrame<trames_shared::sync::Mutex<ActionTable>>;
 
 pub struct SignalFrame<L> {
     pub actions: Sighand<L>,
@@ -12,7 +12,7 @@ pub struct SignalFrame<L> {
     pub frames: u32,
     pub alt_stack: AltStack,
 }
-#[cfg(feature = "hosted")]
+#[cfg(feature = "tasks")]
 impl Signals {
     pub fn pending_frame_state(&self) -> FrameState {
         self.frame_state()

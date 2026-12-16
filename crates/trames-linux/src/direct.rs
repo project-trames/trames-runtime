@@ -60,9 +60,43 @@ pub(crate) mod uring;
 pub use socket_wait::RetainedSocket;
 pub use uring::{EnterControl, UringActor, UringBackground, UringEnter, UringEpoch, UringSnapshot};
 
+#[cfg(not(target_os = "none"))]
 fn tcp_wait_fd(tcp: &trames_net::DirectTcp) -> trames_shared::io::Result<trames_vfs::HostFd> {
     let (fd, lease) = tcp.readiness_fd()?;
     Ok(trames_vfs::HostFd::retained(fd, lease.into_keepalive()))
+}
+
+#[cfg(not(target_os = "none"))]
+type TcpInterest = trames_vfs::HostSubscription;
+
+#[cfg(target_os = "none")]
+struct TcpInterest {
+    ready: IoSubscription,
+    _lease: trames_net::TcpLease,
+}
+
+fn subscribe_tcp(
+    signal: &Arc<IoSignal>,
+    tcp: &trames_net::DirectTcp,
+    write: bool,
+) -> trames_shared::io::Result<Option<TcpInterest>> {
+    #[cfg(not(target_os = "none"))]
+    {
+        signal.subscribe_host(|| tcp_wait_fd(tcp), write)
+    }
+    #[cfg(target_os = "none")]
+    {
+        // The endpoint publishes both edges. The deciding transfer checks
+        // the requested direction after registration and on each wake.
+        let _ = write;
+        let lease = tcp
+            .retain()
+            .map_err(|e| trames_shared::io::Error::from_raw_os_error(e.0 as i32))?;
+        Ok(Some(TcpInterest {
+            ready: lease.subscribe(signal),
+            _lease: lease,
+        }))
+    }
 }
 
 /// A stopped syscall, not a re-executed SVC. Subscriptions do not retain guest
@@ -88,7 +122,8 @@ pub struct PendingIo {
     epoll_revision: Option<u64>,
     terminal_job: bool,
     _subscriptions: Vec<IoSubscription>,
-    host_subscription: Option<trames_vfs::HostSubscription>,
+    tcp_interest: Option<TcpInterest>,
+    #[cfg(not(target_os = "none"))]
     socket_subscriptions: Vec<trames_vfs::HostSubscription>,
     uring: Option<Box<uring::Wait>>,
     poll_uring: Option<Box<uring::PollWait>>,
@@ -106,11 +141,11 @@ pub struct RetainedByte {
 #[derive(Clone)]
 enum ByteOperation {
     Preparing(Arc<local_message::Preparing>),
-    Read(Arc<std::sync::Mutex<byte_read::Read>>),
-    Input(Arc<std::sync::Mutex<file_input::ByteInput>>),
+    Read(Arc<trames_shared::sync::Mutex<byte_read::Read>>),
+    Input(Arc<trames_shared::sync::Mutex<file_input::ByteInput>>),
     Plain,
     Stream(Arc<StreamWrite>),
-    Pipe(Arc<std::sync::Mutex<PipeWrite>>),
+    Pipe(Arc<trames_shared::sync::Mutex<PipeWrite>>),
     Message(Arc<local_message::AcceptedMessage>),
     Signal(Arc<signal_read::SignalRead>),
     Tcp(Arc<trames_vfs::DirectTcpFd>),
@@ -278,6 +313,7 @@ impl PendingIo {
                     .map(|fd| fd.tcp.retain().expect("accepted TCP transport"))
             })
     }
+    #[cfg(not(target_os = "none"))]
     pub fn native_wait_fds(&self) -> Vec<trames_vfs::HostFd> {
         let mut fds = self
             .retained_byte
@@ -290,6 +326,7 @@ impl PendingIo {
     }
     /// Original interests for caller-driven native waiting, including direction.
     /// Hub-backed subscriptions need no duplicate. Descriptor errors propagate.
+    #[cfg(not(target_os = "none"))]
     pub fn native_wait_interests(
         &self,
     ) -> trames_shared::io::Result<Vec<(trames_vfs::HostFd, bool)>> {
@@ -369,15 +406,23 @@ impl PendingIo {
         {
             return true;
         }
-        self.retained_socket
-            .as_ref()
-            .is_some_and(RetainedSocket::external_wait)
-            || self.host_subscription.is_some()
+        #[cfg(not(target_os = "none"))]
+        let external = self.tcp_interest.is_some()
             || !self.socket_subscriptions.is_empty()
             || self
                 .file
                 .as_ref()
-                .is_some_and(|file| !file.native_wait_fds().is_empty())
+                .is_some_and(|file| !file.native_wait_fds().is_empty());
+        #[cfg(target_os = "none")]
+        let external = self
+            .tcp_interest
+            .as_ref()
+            .is_some_and(|tcp| tcp.ready.external());
+        external
+            || self
+                .retained_socket
+                .as_ref()
+                .is_some_and(RetainedSocket::external_wait)
             || self._subscriptions.iter().any(|s| s.external())
             || self.uring.as_ref().is_some_and(|w| w.external())
             || self.poll_uring.as_ref().is_some_and(|w| w.external())
@@ -1660,17 +1705,16 @@ impl DirectSyscalls {
                 .and_then(|d| Instant::now().checked_add(d))
         });
         let signal = IoSignal::new(pid, target.clone());
-        let subscription =
-            match signal.subscribe_host(|| tcp_wait_fd(&fd.tcp), matches!(number, 64 | 66)) {
-                Ok(Some(subscription)) => subscription,
-                Ok(None) => return IoAttempt::Checkpoint,
-                Err(error) => {
-                    return match self.transfer_tcp(&fd, number, args, memory) {
-                        Err(Errno(11)) => IoAttempt::HostError(error),
-                        result => self.complete_tcp(self.pipe_signal(number, args, result)),
-                    };
-                }
-            };
+        let subscription = match subscribe_tcp(&signal, &fd.tcp, matches!(number, 64 | 66)) {
+            Ok(Some(subscription)) => subscription,
+            Ok(None) => return IoAttempt::Checkpoint,
+            Err(error) => {
+                return match self.transfer_tcp(&fd, number, args, memory) {
+                    Err(Errno(11)) => IoAttempt::HostError(error),
+                    result => self.complete_tcp(self.pipe_signal(number, args, result)),
+                };
+            }
+        };
         self.resume(
             PendingIo {
                 process_vm: None,
@@ -1691,8 +1735,9 @@ impl DirectSyscalls {
                 retained_poll: None,
                 terminal_job: false,
                 _subscriptions: Vec::new(),
+                #[cfg(not(target_os = "none"))]
                 socket_subscriptions: Vec::new(),
-                host_subscription: Some(subscription),
+                tcp_interest: Some(subscription),
                 uring: None,
                 poll_uring: None,
                 file: None,
@@ -2229,7 +2274,7 @@ impl DirectSyscalls {
             }
         };
         let signal = IoSignal::new(pid, target.clone());
-        let mut host_subscription = None;
+        let mut tcp_interest = None;
         let subscriptions = if number == 116 {
             vec![self.kernel_log.as_ref().unwrap().subscribe(&signal)]
         } else if let Some(fd) = self
@@ -2237,18 +2282,17 @@ impl DirectSyscalls {
             .get(args[0] as u32)
             .filter(|_| matches!(number, 63..=66))
         {
-            let subscription =
-                match signal.subscribe_host(|| tcp_wait_fd(&fd.tcp), matches!(number, 64 | 66)) {
-                    Ok(Some(subscription)) => subscription,
-                    Ok(None) => return Some(IoAttempt::Checkpoint),
-                    Err(error) => {
-                        return Some(match self.transfer_tcp(&fd, number, args, memory) {
-                            Err(Errno(11)) => IoAttempt::HostError(error),
-                            result => self.complete_tcp(self.pipe_signal(number, args, result)),
-                        });
-                    }
-                };
-            host_subscription = Some(subscription);
+            let subscription = match subscribe_tcp(&signal, &fd.tcp, matches!(number, 64 | 66)) {
+                Ok(Some(subscription)) => subscription,
+                Ok(None) => return Some(IoAttempt::Checkpoint),
+                Err(error) => {
+                    return Some(match self.transfer_tcp(&fd, number, args, memory) {
+                        Err(Errno(11)) => IoAttempt::HostError(error),
+                        result => self.complete_tcp(self.pipe_signal(number, args, result)),
+                    });
+                }
+            };
+            tcp_interest = Some(subscription);
             Vec::new()
         } else {
             self.descriptors
@@ -2276,8 +2320,9 @@ impl DirectSyscalls {
                 native_tcp: None,
                 terminal_job: false,
                 _subscriptions: subscriptions,
+                #[cfg(not(target_os = "none"))]
                 socket_subscriptions: Vec::new(),
-                host_subscription,
+                tcp_interest,
                 uring: None,
                 poll_uring: None,
                 file: None,
@@ -2445,8 +2490,9 @@ impl DirectSyscalls {
             resource_deadline: None,
             terminal_job: false,
             _subscriptions: subscriptions,
+            #[cfg(not(target_os = "none"))]
             socket_subscriptions: Vec::new(),
-            host_subscription: None,
+            tcp_interest: None,
             uring: None,
             poll_uring: None,
             file: None,
@@ -2467,10 +2513,13 @@ impl DirectSyscalls {
         linux.progress_uring(memory, pid);
         let wait = wait.rearm(&linux.vfs.direct_descriptors()).unwrap_or(wait);
         let pending = self.event_pending(wait.clone(), pid, target);
+        #[cfg(not(target_os = "none"))]
         let host_error = pending
             ._subscriptions
             .iter()
             .find_map(|s| s.rearm_host().err());
+        #[cfg(target_os = "none")]
+        let host_error = None;
         linux.progress_uring(memory, pid);
         let result = wait.check_owned(memory, &linux.vfs, 0, |_, _| Ok(None));
         if wait.needs_owner() {
@@ -2642,7 +2691,7 @@ impl DirectSyscalls {
             && (!file.fd.is_unix() || file.fd.local_kind() == 1)
         {
             let original = file.clone();
-            file.operation = ByteOperation::Read(Arc::new(std::sync::Mutex::new(
+            file.operation = ByteOperation::Read(Arc::new(trames_shared::sync::Mutex::new(
                 byte_read::Read::new(original, number),
             )));
         }
@@ -2654,7 +2703,7 @@ impl DirectSyscalls {
             )
         {
             let original = file.clone();
-            file.operation = ByteOperation::Input(Arc::new(std::sync::Mutex::new(
+            file.operation = ByteOperation::Input(Arc::new(trames_shared::sync::Mutex::new(
                 file_input::ByteInput::new(original, number),
             )));
         }
@@ -2689,10 +2738,11 @@ impl DirectSyscalls {
                 None
             };
             if let Some(bytes) = bytes {
-                file.operation = ByteOperation::Pipe(Arc::new(std::sync::Mutex::new(PipeWrite {
-                    bytes,
-                    written: 0,
-                })));
+                file.operation =
+                    ByteOperation::Pipe(Arc::new(trames_shared::sync::Mutex::new(PipeWrite {
+                        bytes,
+                        written: 0,
+                    })));
             }
         }
         let result = if matches!(file.operation, ByteOperation::Plain)
@@ -2796,8 +2846,9 @@ impl DirectSyscalls {
                 retained_poll: None,
                 terminal_job: false,
                 _subscriptions: subscriptions,
+                #[cfg(not(target_os = "none"))]
                 socket_subscriptions: Vec::new(),
-                host_subscription: None,
+                tcp_interest: None,
                 uring: None,
                 poll_uring: None,
                 file: None,
@@ -2845,8 +2896,9 @@ impl DirectSyscalls {
                 retained_poll: None,
                 terminal_job: false,
                 _subscriptions: subscriptions,
+                #[cfg(not(target_os = "none"))]
                 socket_subscriptions: Vec::new(),
-                host_subscription: None,
+                tcp_interest: None,
                 uring: None,
                 poll_uring: None,
                 file: None,
@@ -2955,6 +3007,7 @@ impl DirectSyscalls {
             }
         }
         let mut host_error = None;
+        #[cfg(not(target_os = "none"))]
         for subscription in &pending._subscriptions {
             if let Err(error) = subscription.rearm_host() {
                 host_error.get_or_insert(error);
@@ -3000,7 +3053,8 @@ impl DirectSyscalls {
                 }
             }
         }
-        if let Some(subscription) = &pending.host_subscription {
+        #[cfg(not(target_os = "none"))]
+        if let Some(subscription) = &pending.tcp_interest {
             if let Err(error) = subscription.rearm() {
                 host_error.get_or_insert(error);
             }

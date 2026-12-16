@@ -4,7 +4,7 @@
 use super::*;
 use crate::readiness::Readiness;
 use core::{sync::atomic::AtomicBool, sync::atomic::AtomicU32, sync::atomic::AtomicU8};
-use std::{sync::Mutex, sync::MutexGuard};
+use trames_shared::sync::{Mutex, MutexGuard};
 
 /// Original caller authority captured for this byte/control attempt.
 #[derive(Clone, Copy)]

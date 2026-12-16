@@ -3,11 +3,11 @@
 //! Membership never covers memory commits, notifications or final destruction.
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use std::sync::Mutex;
 #[cfg(all(test, trames_interpreter_conformance))]
 use std::sync::OnceLock;
 use trames_memory::{Memory, MemoryError};
 use trames_shared::prelude::*;
+use trames_shared::sync::Mutex;
 use trames_shared::{IoSignal, IoSubscription, IoWake};
 
 #[derive(Default)]

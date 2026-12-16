@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! ELF, initial Linux stack, CPU slices, and syscall dispatch composition.
 // Retained OFDs expand the worker graph checked by Rust's auto-trait solver.
-#![recursion_limit = "512"]
+#![recursion_limit = "1024"]
 #![no_std]
 extern crate alloc;
 #[cfg(not(target_os = "none"))]
@@ -96,12 +96,12 @@ impl MemoryLimits {
         if !self.is_host_managed() {
             return Ok(None);
         }
-        io.host_memory_source()
-            .or_else(trames_linux::native_memory_source)
-            .map(Some)
-            .ok_or(RuntimeError::Configuration(
-                "host-managed memory requires a shared host memory source",
-            ))
+        let source = io.host_memory_source();
+        #[cfg(not(target_os = "none"))]
+        let source = source.or_else(trames_linux::native_memory_source);
+        source.map(Some).ok_or(RuntimeError::Configuration(
+            "host-managed memory requires a shared host memory source",
+        ))
     }
 
     fn gpu_budget(self) -> trames_vulkan::Budget {
@@ -1533,7 +1533,7 @@ mod host_memory_reporting_tests {
 mod shared_memory_policy_tests {
     use super::*;
     #[test]
-    fn host_managed_shared_memory_keeps_existing_inode_budget_and_removes_old_ceiling() {
+    fn resident_memory_policy_does_not_add_a_shared_inode_ceiling() {
         let mut vfs = trames_vfs::Vfs::default();
         let fd = vfs.memfd_create(b"wayland-pool", 0).unwrap();
         let file = vfs.shared_file(fd).unwrap();
@@ -1543,13 +1543,30 @@ mod shared_memory_policy_tests {
         MemoryLimits::configured(None, Some(1 << 30))
             .unwrap()
             .configure_shared_memory(&vfs);
-        assert_eq!(
-            file.map(old_limit, 65536).err().unwrap().kind(),
-            trames_shared::io::ErrorKind::StorageFull
-        );
-        MemoryLimits::default().configure_shared_memory(&vfs);
         let mapping = file.map(old_limit, 65536).unwrap();
         assert_eq!(file.allocated(), old_limit + 65536);
+        MemoryLimits::default().configure_shared_memory(&vfs);
+        let alias = vfs.shared_file(fd).unwrap();
+        let second = alias.map(old_limit, 65536).unwrap();
+        assert_eq!(alias.allocated(), old_limit + 65536);
+        assert_eq!(mapping.len(), second.len());
+        assert_eq!(mapping.len(), 65536);
+    }
+
+    #[test]
+    fn explicit_shared_budget_applies_to_the_retained_inode_until_released() {
+        let budget = trames_shared::SharedBudget::new(65536);
+        let file = trames_shared::SharedFile::anonymous_in(budget.clone()).unwrap();
+        file.set_len(131072).unwrap();
+        file.reserve_range(0, 65536).unwrap();
+        assert_eq!(
+            file.map(65536, 65536).err().unwrap().kind(),
+            trames_shared::io::ErrorKind::StorageFull
+        );
+        assert_eq!(file.allocated(), 65536);
+        budget.use_host_memory();
+        let mapping = file.map(65536, 65536).unwrap();
+        assert_eq!(file.allocated(), 131072);
         assert_eq!(mapping.len(), 65536);
     }
 }

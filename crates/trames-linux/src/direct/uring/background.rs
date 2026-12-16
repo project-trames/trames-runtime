@@ -16,6 +16,7 @@ pub struct UringBackground {
 }
 impl UringBackground {
     /// Direct native sources when the caller supplies its own wait loop.
+    #[cfg(not(target_os = "none"))]
     pub fn native_wait_interests(
         &self,
     ) -> trames_shared::io::Result<Vec<(trames_vfs::HostFd, bool)>> {
