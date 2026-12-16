@@ -22,9 +22,7 @@ pub(super) struct Namespace {
     listeners: Arc<SharedState<Vec<Weak<Socket>>>>,
     pub(super) loopback: Option<alloc::sync::Arc<crate::netdev::Loopback>>,
     pub(super) ping_range: Cell<[u32; 2]>,
-    pub(super) unprivileged_port: Cell<u16>,
     pub(super) ip_settings: Arc<crate::IpSettings>,
-    pub(super) port_config: parking_lot::Mutex<()>,
     // Held by every live socket via its namespace. The VFS owns ucounts
     // policy; standalone networks have no synthetic namespace quota.
     _owner: Option<Arc<dyn Send + Sync>>,
@@ -54,9 +52,7 @@ impl Default for Namespace {
             listeners: Arc::default(),
             loopback: None,
             ping_range: Cell::new([0, i32::MAX as u32]),
-            unprivileged_port: Cell::new(1024),
             ip_settings: Arc::default(),
-            port_config: Default::default(),
             _owner: None,
             stack_init: parking_lot::Mutex::new(()),
             live: Cell::new(0),

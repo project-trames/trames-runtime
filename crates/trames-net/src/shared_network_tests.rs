@@ -156,6 +156,67 @@ fn connected_dns_wait_is_local_and_subsequent_reply_is_observable() {
     }
 }
 #[test]
+fn socket_admission_defers_control_and_data_before_effects() {
+    struct Wake;
+    impl trames_shared::IoWake for Wake {
+        fn wake_io(&self, _: &Arc<trames_shared::IoSignal>) {}
+    }
+    let owner: Arc<dyn trames_shared::IoWake> = Arc::new(Wake);
+    let current = trames_shared::IoSignal::new(1, Arc::downgrade(&owner));
+    let next = trames_shared::IoSignal::new(2, Arc::downgrade(&owner));
+    let net = Network::virtual_network(&Fabric::new().unwrap(), 2, NetworkMode::Full).unwrap();
+    let socket = net.socket(2, 2, 0).unwrap();
+    let address = "127.0.0.1:38562".parse().unwrap();
+    let wait = socket
+        .with_data(&current, |s| {
+            let waiting = std::thread::scope(|threads| {
+                threads
+                    .spawn(|| s.with_control(&next, |s| s.bind(address)).err().unwrap())
+                    .join()
+                    .unwrap()
+            });
+            assert_eq!(s.local_addr().unwrap().port(), 0);
+            assert!(!next.ready());
+            waiting
+        })
+        .ok()
+        .unwrap();
+    assert!(next.ready());
+    drop(wait);
+    next.reset();
+    let wait = socket
+        .with_control(&next, |s| {
+            s.bind(address).unwrap();
+            s.set_io_timeout(true, Some(Duration::from_secs(1)));
+            assert_eq!(s.local_addr(), Ok(address));
+            let waiting = std::thread::scope(|threads| {
+                threads
+                    .spawn(|| {
+                        s.with_data(&current, |s| s.send(b"early", 0, Some(address)))
+                            .err()
+                            .unwrap()
+                    })
+                    .join()
+                    .unwrap()
+            });
+            assert!(!current.ready());
+            waiting
+        })
+        .ok()
+        .unwrap();
+    assert!(current.ready());
+    drop(wait);
+    current.reset();
+    socket
+        .with_data(&current, |s| {
+            assert!(matches!(s.recv(8, 0), Err(NetError(11))));
+            assert_eq!(s.send(b"retry", 0, Some(address)), Ok(5));
+            assert_eq!(s.recv(8, 0).unwrap().data, b"retry");
+        })
+        .ok()
+        .unwrap();
+}
+#[test]
 fn competing_virtual_binds_publish_one_port_and_close_on_the_worker() {
     let fabric = Fabric::new().unwrap();
     let network = Network::virtual_network(&fabric, 2, NetworkMode::Outbound).unwrap();

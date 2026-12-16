@@ -2,9 +2,8 @@
 //! Mapping publication and software capability retirement, shared by backends.
 use super::*;
 use core::ops::Range;
-mod admission;
 mod domain;
-pub(super) use admission::Gate;
+pub(super) type Gate = trames_shared::access::Gate<false>;
 pub(super) use domain::{Actor, Owner, Publication};
 
 /// Software engines share the publication protocol, not hardware page tables.

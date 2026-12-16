@@ -20,6 +20,7 @@ pub mod prelude {
         vec::Vec,
     };
 }
+pub mod access;
 pub mod collections;
 pub mod diagnostics;
 #[cfg(feature = "hosted")]

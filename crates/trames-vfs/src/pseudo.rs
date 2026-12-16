@@ -491,6 +491,26 @@ mod tests {
         assert_eq!(v.readlink_at(250, b""), Err(Errno(9)));
     }
     #[test]
+    fn proc_port_sysctls_match_new_linux_namespaces_and_share_updates() {
+        let mut v = Vfs::default();
+        v.configure_network(NetworkMode::Loopback).unwrap();
+        snapshot(&mut v);
+        let range = b"/proc/sys/net/ipv4/ip_local_port_range";
+        let floor = b"/proc/sys/net/ipv4/ip_unprivileged_port_start";
+        assert_eq!(read(&mut v, range), b"32768\t60999\n");
+        v.unshare_net().unwrap();
+        snapshot(&mut v);
+        assert_eq!(read(&mut v, range), b"32768\t60999\n");
+        assert_eq!(read(&mut v, floor), b"1024\n");
+        let fd = v.open_at(AT_FDCWD, range, 2, 0).unwrap();
+        assert_eq!(v.write(fd, b"1023 1099\n"), Err(Errno(22)));
+        assert_eq!(v.write(fd, b"1024 1099\n"), Ok(10));
+        assert_eq!(read(&mut v, range), b"1024\t1099\n");
+        let other = v.open_at(AT_FDCWD, floor, 2, 0).unwrap();
+        assert_eq!(v.write(other, b"1025\n"), Err(Errno(22)));
+        assert_eq!(read(&mut v, floor), b"1024\n");
+    }
+    #[test]
     fn proc_sysctl_path_fd_reopens_with_truncation_and_keeps_network_namespace() {
         let mut v = Vfs::default();
         v.configure_network(NetworkMode::Loopback).unwrap();
@@ -2345,7 +2365,10 @@ impl Vfs {
             b"/proc/sys/net/core/somaxconn" | b"/proc/sys/net/ipv4/tcp_recovery" | b"/proc/sys/net/ipv6/auto_flowlabels"
             | b"/proc/sys/net/ipv6/bindv6only" | b"/proc/sys/net/ipv6/ip6frag_time"
             | b"/proc/sys/net/ipv6/ip_nonlocal_bind" => return Ok(Some((file(Vec::new()),0o100644))),
-            b"/proc/sys/net/ipv4/ip_local_port_range" => return Ok(regular(b"49152\t65535\n".to_vec())),
+            b"/proc/sys/net/ipv4/ip_local_port_range" => {
+                let [low, high] = self.network.local_port_range();
+                return Ok(regular(format!("{low}\t{high}\n").into_bytes()));
+            }
             b"/proc/sys/net/ipv4/ip_default_ttl" => return Ok(regular(b"64\n".to_vec())),
             b"/proc/sys/net/ipv4/ping_group_range" | b"/proc/sys/net/ipv4/ip_unprivileged_port_start" => return Ok(Some((file(Vec::new()),0o100644))),
             p if p.starts_with(b"/proc/sys/net/ipv4/conf/") => {

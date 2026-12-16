@@ -31,7 +31,55 @@ pub enum IpSysctl {
     Ipv6FragmentTime,
     Ipv6NonlocalBind,
 }
-pub struct IpSettings([core::sync::atomic::AtomicI32; 6]);
+/// One namespace owns both sysctls. A concurrent write must validate against
+/// the other field as it stands at commit, not against an earlier sample.
+pub struct PortSettings(core::sync::atomic::AtomicU64);
+impl Default for PortSettings {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl PortSettings {
+    pub const fn new() -> Self {
+        Self(core::sync::atomic::AtomicU64::new(
+            32768 | (60999 << 16) | (1024 << 32),
+        ))
+    }
+    pub fn range(&self) -> [u16; 2] {
+        let value = self.0.load(core::sync::atomic::Ordering::Relaxed);
+        [value as u16, (value >> 16) as u16]
+    }
+    pub fn unprivileged(&self) -> u16 {
+        (self.0.load(core::sync::atomic::Ordering::Relaxed) >> 32) as u16
+    }
+    pub fn set_range(&self, low: u16, high: u16) -> Result<()> {
+        use core::sync::atomic::Ordering::Relaxed;
+        if low == 0 || low > high {
+            return Err(NetError(22));
+        }
+        let range = u64::from(low) | (u64::from(high) << 16);
+        self.0
+            .try_update(Relaxed, Relaxed, |old| {
+                (low >= (old >> 32) as u16).then_some((old & !u64::from(u32::MAX)) | range)
+            })
+            .map(|_| ())
+            .map_err(|_| NetError(22))
+    }
+    pub fn set_unprivileged(&self, port: u16) -> Result<()> {
+        use core::sync::atomic::Ordering::Relaxed;
+        self.0
+            .try_update(Relaxed, Relaxed, |old| {
+                (port <= old as u16)
+                    .then_some((old & u64::from(u32::MAX)) | (u64::from(port) << 32))
+            })
+            .map(|_| ())
+            .map_err(|_| NetError(22))
+    }
+}
+pub struct IpSettings {
+    knobs: [core::sync::atomic::AtomicI32; 6],
+    pub ports: PortSettings,
+}
 impl Default for IpSettings {
     fn default() -> Self {
         Self::new()
@@ -40,20 +88,23 @@ impl Default for IpSettings {
 impl IpSettings {
     pub const fn new() -> Self {
         use core::sync::atomic::AtomicI32;
-        Self([
-            AtomicI32::new(SOMAXCONN),
-            AtomicI32::new(1),
-            AtomicI32::new(1),
-            AtomicI32::new(0),
-            AtomicI32::new(60),
-            AtomicI32::new(0),
-        ])
+        Self {
+            ports: PortSettings::new(),
+            knobs: [
+                AtomicI32::new(SOMAXCONN),
+                AtomicI32::new(1),
+                AtomicI32::new(1),
+                AtomicI32::new(0),
+                AtomicI32::new(60),
+                AtomicI32::new(0),
+            ],
+        }
     }
     pub fn listen_backlog(&self, requested: u32) -> u32 {
         requested.min(self.get(IpSysctl::Somaxconn) as u32)
     }
     pub fn get(&self, knob: IpSysctl) -> i32 {
-        self.0[knob as usize].load(core::sync::atomic::Ordering::Relaxed)
+        self.knobs[knob as usize].load(core::sync::atomic::Ordering::Relaxed)
     }
     pub fn set(&self, knob: IpSysctl, value: i32) -> Result<()> {
         let valid = match knob {
@@ -66,13 +117,28 @@ impl IpSettings {
         if !valid {
             return Err(NetError(22));
         }
-        self.0[knob as usize].store(value, core::sync::atomic::Ordering::Relaxed);
+        self.knobs[knob as usize].store(value, core::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn port_sysctls_share_the_linux_namespace_invariant() {
+        let ports = PortSettings::new();
+        assert_eq!(ports.range(), [32768, 60999]);
+        assert_eq!(ports.unprivileged(), 1024);
+        assert_eq!(ports.set_range(1023, 1024), Err(NetError(22)));
+        ports.set_unprivileged(0).unwrap();
+        assert_eq!(ports.set_range(0, 1), Err(NetError(22)));
+        assert_eq!(ports.set_range(2, 1), Err(NetError(22)));
+        ports.set_range(1, 65535).unwrap();
+        ports.set_range(65535, 65535).unwrap();
+        ports.set_unprivileged(65535).unwrap();
+        assert_eq!(ports.range(), [65535, 65535]);
+        assert_eq!(ports.unprivileged(), 65535);
+    }
     #[test]
     fn forced_buffers_use_signed_limits_and_distinct_minima() {
         for (option, minimum) in [(7, 4608), (8, 2304)] {

@@ -219,7 +219,7 @@ struct NamespaceData {
     mode: NetworkMode,
     live: Arc<Quota>,
     ephemeral_port: Cell<u16>,
-    port_range: Cell<u32>,
+    standalone_ports: trames_kernel_net::PortSettings,
     binding: parking_lot::Mutex<()>,
     finished: Cell<bool>,
     isolated: Cell<bool>,
@@ -882,7 +882,7 @@ impl Fabric {
                 mode,
                 live: Arc::default(),
                 ephemeral_port: Cell::new(0),
-                port_range: Cell::new((65535 << 16) | 49152),
+                standalone_ports: Default::default(),
                 binding: parking_lot::Mutex::new(()),
                 finished: Cell::new(false),
                 isolated: Cell::new(false),
@@ -923,7 +923,7 @@ impl Fabric {
                 mode,
                 live: Arc::default(),
                 ephemeral_port: Cell::new(0),
-                port_range: Cell::new((65535 << 16) | 49152),
+                standalone_ports: Default::default(),
                 binding: parking_lot::Mutex::new(()),
                 finished: Cell::new(false),
                 isolated: Cell::new(true),
@@ -1924,14 +1924,14 @@ impl Network {
         Some((node.iface.transport_counters(), established))
     }
 
-    pub(super) fn port_range(&self) -> [u16; 2] {
-        let range = self.0.port_range.get();
-        [range as u16, (range >> 16) as u16]
-    }
-    pub(super) fn set_port_range(&self, low: u16, high: u16) {
+    fn ports(&self) -> &trames_kernel_net::PortSettings {
         self.0
-            .port_range
-            .set(u32::from(low) | (u32::from(high) << 16));
+            .routing
+            .get()
+            .map_or(&self.0.standalone_ports, |view| &view.ip_settings.ports)
+    }
+    pub(super) fn port_range(&self) -> [u16; 2] {
+        self.ports().range()
     }
     pub(super) fn tcp_sack(&self) -> Result<bool> {
         let fabric = self.0.fabric.0.borrow();
@@ -2425,9 +2425,9 @@ mod shared_lifetime_tests {
         let fabric = Fabric::new().unwrap();
         let network = fabric.environment(2, NetworkMode::Full).unwrap();
         let busy = network.socket(2, 2, 0).unwrap();
-        busy.bind("10.0.0.2:49152".parse().unwrap()).unwrap();
-        network.0.ephemeral_port.set(65535);
-        for expected in [65535, 49153, 49154] {
+        busy.bind("10.0.0.2:32768".parse().unwrap()).unwrap();
+        network.0.ephemeral_port.set(60999);
+        for expected in [60999, 32769, 32770] {
             let socket = network.socket(2, 2, 0).unwrap();
             socket.bind("10.0.0.2:0".parse().unwrap()).unwrap();
             assert_eq!(socket.local_addr().unwrap().port(), expected);
@@ -2809,7 +2809,7 @@ mod shared_lifetime_tests {
     fn ping_identifiers_ignore_udp_range_wrap_and_retire_the_original_binding() {
         let fabric = Fabric::new().unwrap();
         let net = fabric.environment(2, NetworkMode::Full).unwrap();
-        net.set_port_range(65534, 65535);
+        net.ports().set_range(65534, 65535).unwrap();
         net.0.ephemeral_port.set(65535);
         let first = net.socket(2, 2, 1).unwrap();
         first.ensure_bound().unwrap();
@@ -2839,13 +2839,38 @@ mod shared_lifetime_tests {
     }
 
     #[test]
+    fn concurrent_port_sysctls_cannot_commit_an_overlapping_range() {
+        let fabric = Fabric::new().unwrap();
+        let ns = crate::Network::virtual_network(&fabric, 2, NetworkMode::Full).unwrap();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            let other = threads.spawn(|| {
+                start.wait();
+                ns.set_unprivileged_port(30000)
+            });
+            start.wait();
+            let range = ns.set_local_port_range(20000, 20000);
+            let floor = other.join().unwrap();
+            assert!(matches!(
+                (range, floor),
+                (Ok(()), Err(NetError(22))) | (Err(NetError(22)), Ok(()))
+            ));
+            assert!(ns.unprivileged_port() <= ns.local_port_range()[0]);
+        });
+        ns.set_unprivileged_port(0).unwrap();
+        ns.set_local_port_range(32767, 32767).unwrap();
+        let s = ns.socket(2, 2, 0).unwrap();
+        s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        assert_eq!(s.local_addr().unwrap().port(), 32767);
+    }
+    #[test]
     fn ephemeral_range_and_privileged_floor_are_namespace_local() {
         let fabric = Fabric::new().unwrap();
         let first = crate::Network::virtual_network(&fabric, 2, NetworkMode::Full).unwrap();
         let second = crate::Network::virtual_network(&fabric, 3, NetworkMode::Full).unwrap();
         first.set_local_port_range(65534, 65535).unwrap();
         assert_eq!(first.local_port_range(), [65534, 65535]);
-        assert_eq!(second.local_port_range(), [49152, 65535]);
+        assert_eq!(second.local_port_range(), [32768, 60999]);
         assert_eq!(first.set_unprivileged_port(65535), Err(NetError(22)));
         first.set_unprivileged_port(65534).unwrap();
         assert_eq!(first.set_local_port_range(65533, 65535), Err(NetError(22)));
@@ -3238,7 +3263,7 @@ mod shared_lifetime_tests {
         for (family, local) in [(2, "127.0.0.1"), (10, "::1")] {
             let fabric = Fabric::new().unwrap();
             let net = fabric.environment(2, NetworkMode::Full).unwrap();
-            net.set_port_range(38000, 38000);
+            net.ports().set_range(38000, 38000).unwrap();
             let local: IpAddr = local.parse().unwrap();
             let listen = |port| {
                 let socket = net.socket(family, 1, 0).unwrap();

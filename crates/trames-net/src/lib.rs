@@ -211,35 +211,22 @@ impl Network {
         self.1.ping_range.set(range);
     }
     pub fn unprivileged_port(&self) -> u16 {
-        self.1.unprivileged_port.get()
+        self.1.ip_settings.ports.unprivileged()
     }
     pub fn set_unprivileged_port(&self, port: u16) -> Result<()> {
-        let _config = self.1.port_config.lock();
-        if port > self.local_port_range()[0] {
-            return Err(NetError(22));
-        }
-        self.1.unprivileged_port.set(port);
-        Ok(())
+        self.1.ip_settings.ports.set_unprivileged(port)
     }
     pub fn has_guest_transport(&self) -> bool {
         matches!(self.0, Backend::Virtual(_))
     }
     pub fn local_port_range(&self) -> [u16; 2] {
-        match &self.0 {
-            Backend::Virtual(stack) => stack.port_range(),
-            Backend::Native(_) => [49152, 65535],
-        }
+        self.1.ip_settings.ports.range()
     }
     pub fn set_local_port_range(&self, low: u16, high: u16) -> Result<()> {
-        let Backend::Virtual(stack) = &self.0 else {
+        if !self.has_guest_transport() {
             return Err(NetError(95));
-        };
-        let _config = self.1.port_config.lock();
-        if low == 0 || low > high || low < self.unprivileged_port() {
-            return Err(NetError(22));
         }
-        stack.set_port_range(low, high);
-        Ok(())
+        self.1.ip_settings.ports.set_range(low, high)
     }
     pub fn tcp_sack(&self) -> Result<bool> {
         let Backend::Virtual(stack) = &self.0 else {
@@ -603,7 +590,7 @@ pub struct Socket {
     ping: bool,
     // Serializes endpoint/control transitions, while ordinary data operations
     // can run concurrently. Cached native byte capabilities bypass this gate.
-    operation: parking_lot::RwLock<()>,
+    operation: trames_shared::access::Operations,
     backend: SocketBackend,
     namespace: Arc<netlink::Namespace>,
     timeouts: [Cell<Option<Duration>>; 2],
@@ -634,6 +621,24 @@ impl Drop for Socket {
     }
 }
 impl Socket {
+    /// Enter one synchronous data turn. Return the subscription to the
+    /// scheduler on contention, before invoking any transport method.
+    pub fn with_data<R>(
+        &self,
+        signal: &Arc<trames_shared::IoSignal>,
+        run: impl FnOnce(&Self) -> R,
+    ) -> core::result::Result<R, trames_shared::IoSubscription> {
+        self.operation.with_data(signal, || run(self))
+    }
+    /// Exclusive control turns include bind, connect, option and ownership
+    /// changes. The closure returns before a task can give up its stack.
+    pub fn with_control<R>(
+        &self,
+        signal: &Arc<trames_shared::IoSignal>,
+        run: impl FnOnce(&Self) -> R,
+    ) -> core::result::Result<R, trames_shared::IoSubscription> {
+        self.operation.with_control(signal, || run(self))
+    }
     fn firewall(&self) -> Arc<nftables::Firewall> {
         self.namespace
             .graph
@@ -769,7 +774,7 @@ impl Socket {
             inode_owner: Cell::new(0),
             kind: kind & 0xf,
             ping,
-            operation: parking_lot::RwLock::new(()),
+            operation: Default::default(),
             backend,
             namespace,
             timeouts: [Cell::new(None), Cell::new(None)],
@@ -1208,7 +1213,7 @@ impl Socket {
         let restricted = !can_bind_service
             && bytes.get(2..4).is_some_and(|p| {
                 let port = u16::from_be_bytes([p[0], p[1]]);
-                port != 0 && port < self.namespace.unprivileged_port.get()
+                port != 0 && port < self.namespace.ip_settings.ports.unprivileged()
             });
         if !restricted && !wildcard_family {
             return self.bind_bytes(bytes);
