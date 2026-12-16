@@ -267,6 +267,10 @@ impl DiskObject {
         Ok(())
     }
 }
+// An open file description pins the provider handle, without borrowing
+// the provider or exposing a native descriptor to common mapping code.
+pub(super) type DiskLease = Arc<dyn Send + Sync>;
+
 impl DiskBacking {
     pub(super) fn sync_caps(&self) -> Result<()> {
         if self.dirty.load(Ordering::Relaxed) & 2 != 0 {
@@ -300,11 +304,11 @@ impl DiskBacking {
             .upgrade()
             .or_else(|| files.entries[0].upgrade())
     }
-    pub(super) fn private_lease(&self, write: bool) -> Result<Option<Arc<File>>> {
+    pub(super) fn private_lease(&self, write: bool) -> Result<Option<DiskLease>> {
         if self._store.is_none() {
             return Ok(None);
         }
-        self.file(write).map(Some)
+        self.file(write).map(|handle| Some(handle as DiskLease))
     }
     pub(super) fn file(&self, write: bool) -> Result<Arc<File>> {
         if self._store.is_none() {
@@ -468,7 +472,7 @@ impl FileData {
             _ => Ok(()), // SharedFile has its original reservation account; Lower retains its own provider.
         }
     }
-    pub(super) fn private_lease(&self, write: bool) -> Result<Option<Arc<File>>> {
+    pub(super) fn private_lease(&self, write: bool) -> Result<Option<DiskLease>> {
         match self {
             Self::Plain(data) => data.private_lease(write),
             Self::Mapped(data) => data.private_lease(write),

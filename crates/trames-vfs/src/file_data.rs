@@ -194,7 +194,7 @@ impl PlainFile {
         };
         call(&mut reader)
     }
-    pub(super) fn private_lease(&self, write: bool) -> Result<Option<Arc<std::fs::File>>> {
+    pub(super) fn private_lease(&self, write: bool) -> Result<Option<storage::DiskLease>> {
         match &self.backing {
             Some(backing) => backing.private_lease(write),
             None => Ok(None),

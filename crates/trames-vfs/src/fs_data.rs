@@ -16,7 +16,7 @@ pub(super) struct FsResources {
     pub fuse: Option<Arc<fuse::Mounted>>,
     pub shared: Arc<SharedCell<Filesystem>>,
     pub super_readonly: Option<Arc<core::sync::atomic::AtomicBool>>,
-    pub write_admission: Arc<std::sync::Mutex<()>>,
+    pub write_admission: Arc<operation::Gate>,
     pub writers: Arc<mapped::Writers>,
     pub quota: Arc<file_accounting::FileQuota>,
     pub namespace: Arc<std::sync::Mutex<()>>,
@@ -42,7 +42,7 @@ pub(super) struct FsBorrow<'a, G> {
 }
 pub(super) struct PseudoSuper {
     readonly: Arc<core::sync::atomic::AtomicBool>,
-    admission: Arc<std::sync::Mutex<()>>,
+    admission: Arc<operation::Gate>,
     writers: Arc<mapped::Writers>,
 }
 #[derive(Default)]
@@ -51,16 +51,23 @@ pub(super) struct SpecialSupers {
     nsfs: trames_shared::Published<Arc<PseudoSuper>>,
 }
 #[derive(Default)]
-pub(super) struct SuperSlot(std::sync::Mutex<alloc::sync::Weak<PseudoSuper>>);
+pub(super) struct SuperSlot(trames_shared::state::Slot<alloc::sync::Weak<PseudoSuper>>);
 impl SuperSlot {
     fn get(&self, readonly: bool) -> Arc<PseudoSuper> {
-        let mut weak = self.0.lock().unwrap();
-        if let Some(state) = weak.upgrade() {
+        if let Some(state) = self.0.with(|weak| weak.upgrade()) {
             return state;
         }
-        let state = Arc::new(PseudoSuper::new(readonly));
-        *weak = Arc::downgrade(&state);
-        state
+        let candidate = Arc::new(PseudoSuper::new(readonly));
+        let retired = self.0.with(|weak| {
+            if let Some(state) = weak.upgrade() {
+                return Err(state);
+            }
+            Ok(core::mem::replace(weak, Arc::downgrade(&candidate)))
+        });
+        match retired {
+            Ok(_) => candidate,
+            Err(state) => state,
+        }
     }
 }
 impl PseudoSuper {

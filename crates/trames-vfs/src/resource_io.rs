@@ -54,6 +54,18 @@ impl crate::operation::Gate {
         memory_error(trames_memory::PageWait::resource(self.clone()).fault(0))
     }
 }
+impl crate::operation::Exclusive {
+    pub(crate) fn for_caller(&self) -> crate::Result<crate::operation::Claim<'_>> {
+        #[cfg(not(target_os = "none"))]
+        {
+            Ok(self.enter_blocking())
+        }
+        #[cfg(target_os = "none")]
+        {
+            self.enter().map_err(|gate| gate.pending())
+        }
+    }
+}
 pub(super) struct Pending {
     pub wait: Arc<PageWait>,
     pub progress: usize,

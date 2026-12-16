@@ -213,7 +213,7 @@ pub(super) struct MountIdentity {
     propagation: propagation::Metadata,
     pub writers: Arc<mapped::Writers>,
     // Serialize a read-only transition with admission of new shared writers.
-    pub(super) writer_admission: std::sync::Mutex<()>,
+    pub(super) writer_admission: Arc<operation::Gate>,
 }
 pub(super) struct MountData {
     directory_users: core::sync::atomic::AtomicUsize,

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Coherent mapped pages retained by mappings, not by the inode's weak cache.
 use super::*;
+use crate::operation::Exclusive;
 use alloc::{collections::VecDeque, sync::Arc};
 use core::{ops::Range, sync::atomic::AtomicBool};
-use std::sync::RwLock;
+use trames_shared::state::Slot;
 #[cfg(test)]
 mod concurrency;
 mod pressure;
@@ -21,10 +22,14 @@ pub(super) use writers::Writers;
 pub(super) struct FilePage {
     pub(super) owners: Arc<trames_memory::MappedResidents>,
     identity: u64,
-    bytes: RwLock<PageStorage>,
-    writeback: std::sync::Mutex<alloc::sync::Weak<sync::Ticket>>,
-    dirty_resources: std::sync::Mutex<Option<CgroupResourceContext>>,
-    reclaimed_owner: std::sync::Mutex<alloc::sync::Weak<trames_memory::MemoryCgroup>>,
+    // A pin keeps the selected version alive through byte access. Only
+    // first faults and pressure reclaim compete for load_admission.
+    bytes: Slot<Arc<PageStorage>>,
+    load_admission: Exclusive,
+    flush_admission: Exclusive,
+    writeback: Slot<alloc::sync::Weak<sync::Ticket>>,
+    dirty_resources: Slot<Option<CgroupResourceContext>>,
+    reclaimed_owner: Slot<alloc::sync::Weak<trames_memory::MemoryCgroup>>,
     dirty: Arc<AtomicBool>,
     version: AtomicU64,
     source_generation: AtomicU64,
@@ -146,10 +151,12 @@ impl FilePage {
         Arc::new(Self {
             owners,
             identity: trames_memory::new_backing_identity(),
-            bytes: RwLock::new(bytes),
-            writeback: std::sync::Mutex::default(),
-            dirty_resources: std::sync::Mutex::default(),
-            reclaimed_owner: std::sync::Mutex::default(),
+            bytes: Slot::new(Arc::new(bytes)),
+            load_admission: Default::default(),
+            flush_admission: Default::default(),
+            writeback: Slot::default(),
+            dirty_resources: Slot::default(),
+            reclaimed_owner: Slot::default(),
             dirty,
             version: AtomicU64::new(0),
             source_generation: AtomicU64::new(0),
@@ -163,44 +170,131 @@ impl FilePage {
         self.version.fetch_add(1, Ordering::Relaxed);
     }
     fn replace(&self, bytes: PageStorage) {
-        *self.bytes.write().unwrap() = bytes;
+        drop(self.bytes.replace(Arc::new(bytes)));
         self.source_generation.fetch_add(1, Ordering::Relaxed);
     }
     fn deferred(&self) -> bool {
-        self.external_version() != self.loaded_generation.load(Ordering::Relaxed)
-            || matches!(
-                *self.bytes.read().unwrap(),
-                PageStorage::Deferred { .. } | PageStorage::DeferredShared { .. }
-            )
+        self.bytes.with(|bytes| !self.current(bytes))
+    }
+    fn current(&self, bytes: &PageStorage) -> bool {
+        matches!(bytes, PageStorage::Published { .. })
+            && self.external_version() == self.loaded_generation.load(Ordering::Relaxed)
+    }
+    fn resident(&self) -> Option<Arc<PageStorage>> {
+        self.bytes
+            .with(|bytes| self.current(bytes).then(|| bytes.clone()))
+    }
+    fn resident_page(&self) -> Option<Arc<SharedPage>> {
+        self.bytes.with(|storage| match &**storage {
+            PageStorage::Published { bytes, .. } if self.current(storage) => Some(bytes.clone()),
+            _ => None,
+        })
     }
     fn external_version(&self) -> u64 {
         self.external_generation
             .as_ref()
             .map_or(0, |generation| generation.load(Ordering::Relaxed))
     }
+    #[cfg(test)]
     fn materialize(&self) -> core::result::Result<(), MemoryError> {
-        let scope = resource_io::Scope::enter();
-        let result = self.materialize_inner();
-        if let Some(pending) = scope.finish() {
-            Err(pending.wait.fault(0))
-        } else {
-            result
+        self.acquire_bytes().map(drop)
+    }
+    fn acquire_bytes(&self) -> core::result::Result<Arc<PageStorage>, MemoryError> {
+        if let Some(storage) = self.resident() {
+            if let PageStorage::Published { bytes, .. } = &*storage {
+                self.owners.publish_cache(bytes)?;
+            }
+            return Ok(storage);
+        }
+        self.load_cold()
+    }
+    #[cold]
+    fn load_cold(&self) -> core::result::Result<Arc<PageStorage>, MemoryError> {
+        self.load_from(|source| self.fetch(source))
+    }
+    fn load_from(
+        &self,
+        mut fetch: impl FnMut(&PageStorage) -> core::result::Result<PageStorage, MemoryError>,
+    ) -> core::result::Result<Arc<PageStorage>, MemoryError> {
+        #[cfg(not(target_os = "none"))]
+        let _permit = self.load_admission.enter_blocking();
+        #[cfg(target_os = "none")]
+        let _permit = self
+            .load_admission
+            .enter()
+            .map_err(|gate| trames_memory::PageWait::resource(gate).fault(0))?;
+        loop {
+            // A concurrent truncate can retire the original mapping. A file
+            // write can also commit while an unloaded page is being read.
+            // Never publish the earlier read in either case.
+            let (original, version, generation, loaded) = self.bytes.with(|bytes| {
+                (
+                    bytes.clone(),
+                    self.version.load(Ordering::Relaxed),
+                    self.external_version(),
+                    self.loaded_generation.load(Ordering::Relaxed),
+                )
+            });
+            let source = if generation != loaded {
+                self.shared_reload.as_ref().unwrap_or(&original)
+            } else {
+                &*original
+            };
+            if let PageStorage::Published { bytes, .. } = source {
+                self.owners.publish_cache(bytes)?;
+                return Ok(original);
+            }
+            let scope = resource_io::Scope::enter();
+            let result = fetch(source);
+            let result = match scope.finish() {
+                Some(pending) => Err(pending.wait.fault(0)),
+                None => result.map(Arc::new),
+            };
+            let mut retired = None;
+            let valid = self.bytes.with(|current| {
+                if !Arc::ptr_eq(current, &original) {
+                    return false;
+                }
+                // A failed shmem map may itself revoke provisional extents,
+                // advancing the generation. Preserve its wait/error rather
+                // than immediately replaying the same failed allocation.
+                let Ok(next) = &result else {
+                    return true;
+                };
+                if self.version.load(Ordering::Relaxed) != version
+                    || self.external_version() != generation
+                {
+                    return false;
+                }
+                self.loaded_generation.store(generation, Ordering::Relaxed);
+                if matches!(source, PageStorage::Deferred { .. }) {
+                    self.changed();
+                }
+                retired = Some(core::mem::replace(current, next.clone()));
+                true
+            });
+            drop(retired);
+            if !valid {
+                continue;
+            }
+            drop(_permit);
+            let next = result?;
+            match source {
+                PageStorage::Deferred { state, offset, .. }
+                | PageStorage::DeferredShared { state, offset, .. } => {
+                    if let Some(state) = state.upgrade() {
+                        state.admitted(*offset..offset.saturating_add(PAGE_SIZE));
+                    }
+                }
+                _ => unreachable!(),
+            }
+            return Ok(next);
         }
     }
-    fn materialize_inner(&self) -> core::result::Result<(), MemoryError> {
-        let mut storage = self.bytes.write().unwrap();
-        let generation = self.external_version();
-        if generation != self.loaded_generation.load(Ordering::Relaxed) {
-            if let Some(reload) = &self.shared_reload {
-                *storage = reload.clone();
-            }
-        }
+    fn fetch(&self, storage: &PageStorage) -> core::result::Result<PageStorage, MemoryError> {
         if let PageStorage::DeferredShared {
-            file,
-            cell,
-            offset,
-            state,
-        } = &*storage
+            file, cell, offset, ..
+        } = storage
         {
             if *offset / PAGE_SIZE >= (file.len() as u64).div_ceil(PAGE_SIZE) {
                 return Err(MemoryError::Bus(*offset));
@@ -212,31 +306,13 @@ impl FilePage {
                     MemoryError::BackingIo(error.0)
                 }
             })?;
-            let range = *offset..offset.saturating_add(PAGE_SIZE);
-            let state = state.upgrade();
-            *storage = PageStorage::Published {
+            return Ok(PageStorage::Published {
                 bytes,
                 shared: true,
-            };
-            self.loaded_generation
-                .store(self.external_version(), Ordering::Relaxed);
-            // Admission publishes the existing source bytes, not a content write.
-            drop(storage);
-            if let Some(state) = state {
-                state.admitted(range);
-            }
-            return Ok(());
+            });
         }
-        let PageStorage::Deferred {
-            source,
-            offset,
-            state,
-        } = &*storage
-        else {
-            if let PageStorage::Published { bytes, .. } = &*storage {
-                self.owners.publish_cache(bytes)?;
-            }
-            return Ok(());
+        let PageStorage::Deferred { source, offset, .. } = storage else {
+            unreachable!()
         };
         self.owners.reserve_cache()?;
         let page_error = |error: Errno| {
@@ -268,43 +344,19 @@ impl FilePage {
             self.owners.bind_cache(bytes);
             self.owners.publish_cache(bytes)?;
         }
-        let state = state.upgrade();
-        let range = *offset..offset.saturating_add(PAGE_SIZE);
-        *storage = published;
-        self.changed();
-        drop(storage);
-        if let Some(state) = state {
-            state.admitted(range);
-        }
-        Ok(())
+        Ok(published)
     }
-    fn shared_page(&self) -> Arc<SharedPage> {
-        match &*self.bytes.read().unwrap() {
-            PageStorage::Published { bytes, .. } => bytes.clone(),
-            PageStorage::Deferred { .. } | PageStorage::DeferredShared { .. } => {
-                unreachable!("page-in precedes publication")
-            }
+    fn load_page(&self) -> core::result::Result<Arc<SharedPage>, MemoryError> {
+        match &*self.acquire_bytes()? {
+            PageStorage::Published { bytes, .. } => Ok(bytes.clone()),
+            _ => unreachable!(),
         }
     }
     fn with_bytes<T>(
         &self,
         f: impl FnOnce(&PageStorage) -> T,
     ) -> core::result::Result<T, MemoryError> {
-        let storage = self.bytes.read().unwrap();
-        if self.external_version() == self.loaded_generation.load(Ordering::Relaxed)
-            && !matches!(
-                *storage,
-                PageStorage::Deferred { .. } | PageStorage::DeferredShared { .. }
-            )
-        {
-            if let PageStorage::Published { bytes, .. } = &*storage {
-                self.owners.publish_cache(bytes)?;
-            }
-            return Ok(f(&storage));
-        }
-        drop(storage);
-        self.materialize()?;
-        Ok(f(&self.bytes.read().unwrap()))
+        Ok(f(&*self.acquire_bytes()?))
     }
 }
 impl trames_memory::PageSource for FilePage {
@@ -314,11 +366,11 @@ impl trames_memory::PageSource for FilePage {
             .wrapping_add(self.external_version())
     }
     fn requires_io(&self) -> bool {
-        let bytes = self.bytes.read().unwrap();
+        let bytes = self.bytes.load();
         let source = if self.external_version() != self.loaded_generation.load(Ordering::Relaxed) {
             self.shared_reload.as_ref().unwrap_or(&bytes)
         } else {
-            &bytes
+            &*bytes
         };
         match source {
             PageStorage::Deferred { source, offset, .. } => source.fault_requires_io(*offset),
@@ -332,8 +384,7 @@ impl trames_memory::PageSource for FilePage {
             .wrapping_add(self.external_version())
     }
     fn load(&self) -> core::result::Result<Arc<SharedPage>, MemoryError> {
-        self.materialize()?;
-        Ok(self.shared_page())
+        self.load_page()
     }
 }
 // The live length is a capability to the actual storage, never a cached length
@@ -577,7 +628,7 @@ impl MappedData {
     pub(super) fn register_storage(&self) {
         self.data.borrow().register_storage();
     }
-    pub(super) fn private_lease(&self, write: bool) -> Result<Option<Arc<std::fs::File>>> {
+    pub(super) fn private_lease(&self, write: bool) -> Result<Option<storage::DiskLease>> {
         self.data.borrow().private_lease(write)
     }
     pub(super) fn len(&self) -> u64 {
@@ -657,7 +708,7 @@ impl MappedData {
         let mut replaced = false;
         for (&offset, page) in self.pages.borrow().iter() {
             let Some(page) = page.upgrade() else { continue };
-            if !page.dirty.load(Ordering::Relaxed) && !page.bytes.read().unwrap().is_shared() {
+            if !page.dirty.load(Ordering::Relaxed) && !page.bytes.load().is_shared() {
                 // This optional upgrade must not displace a newer dirty prefix
                 // or leak a failed mapping's wait into the enclosing mutation.
                 let scope = resource_io::Scope::enter();
@@ -666,7 +717,7 @@ impl MappedData {
                 if let Ok(map) = mapped {
                     page.owners.invalidate_cache();
                     page.replace(PageStorage::mapped(map));
-                    if let PageStorage::Published { bytes, .. } = &*page.bytes.read().unwrap() {
+                    if let PageStorage::Published { bytes, .. } = &*page.bytes.load() {
                         page.owners.bind_cache(bytes);
                     }
                     replaced = true;
@@ -782,10 +833,10 @@ impl MappedData {
         let result = self.data.borrow().read_into(offset, count, out);
         let end = offset + (out.len() - before) as u64;
         for (&base, p) in self.pages.borrow().range((offset & !(PAGE_SIZE - 1))..end) {
-            if let Some(p) = p.upgrade().filter(|page| !page.deferred()) {
+            if let Some(storage) = p.upgrade().and_then(|page| page.resident()) {
                 let start = base.max(offset);
                 let to = (base + PAGE_SIZE).min(end);
-                p.bytes.read().unwrap().copy_read(
+                storage.copy_read(
                     (start - base) as usize,
                     &mut out[before + (start - offset) as usize..before + (to - offset) as usize],
                 );
@@ -802,8 +853,21 @@ impl MappedData {
             if let Some(p) = p.upgrade() {
                 let start = base.max(offset);
                 let to = (base + PAGE_SIZE).min(end);
-                if !p.deferred() && !p.bytes.read().unwrap().is_shared() {
-                    p.bytes.write().unwrap().copy_write(
+                // Serialize an unloaded-page update with cold publication.
+                // A resident page already has its own physical byte guards.
+                let storage = p.bytes.with(|storage| {
+                    if p.current(storage) {
+                        Some(storage.clone())
+                    } else {
+                        p.changed();
+                        None
+                    }
+                });
+                let Some(storage) = storage else {
+                    continue;
+                };
+                if !storage.is_shared() {
+                    storage.copy_write(
                         (start - base) as usize,
                         &bytes[(start - offset) as usize..(to - offset) as usize],
                     );
@@ -822,8 +886,12 @@ impl MappedData {
         // Serialize persistence of this page, not guest byte access. Otherwise
         // two snapshots could reach disk in reverse order and lose the latest
         // write. Clear before copying so later publications keep the page dirty.
-        let _writeback = page.writeback.lock().unwrap();
-        if let Some(ticket) = _writeback.upgrade().filter(|ticket| !ticket.ready()) {
+        let _writeback = page.flush_admission.for_caller()?;
+        if let Some(ticket) = page
+            .writeback
+            .with(|owner| owner.upgrade())
+            .filter(|ticket| !ticket.ready())
+        {
             return Err(resource_io::memory_error(
                 trames_memory::PageWait::resource(ticket).fault(0),
             ));
@@ -831,15 +899,15 @@ impl MappedData {
         if !page.dirty.swap(false, Ordering::Relaxed) {
             return Ok(());
         }
-        if page.bytes.read().unwrap().is_shared() {
+        let Some(storage) = page.resident().filter(|bytes| !bytes.is_shared()) else {
             return Ok(());
-        }
+        };
         let count = self.len().saturating_sub(offset).min(PAGE_SIZE) as usize;
         if count != 0 {
             // The file syscall consumes owned host bytes, never a reference
             // into concurrently executable guest RAM or a held byte guard.
             let mut bytes = [0; PAGE_SIZE as usize];
-            page.bytes.read().unwrap().copy_read(0, &mut bytes[..count]);
+            storage.copy_read(0, &mut bytes[..count]);
             let written = match self.data.borrow_mut().write_at(offset, &bytes[..count]) {
                 Ok(written) => written,
                 Err(error) => {
@@ -892,12 +960,11 @@ impl MappedData {
                 if write && self.has_writers() && !page.deferred() {
                     page.dirty.store(true, Ordering::Relaxed);
                 }
-                let writing = page
-                    .writeback
-                    .lock()
-                    .unwrap()
-                    .upgrade()
-                    .is_some_and(|ticket| !ticket.ready());
+                let writing = page.flush_admission.busy()
+                    || page
+                        .writeback
+                        .with(|owner| owner.upgrade())
+                        .is_some_and(|ticket| !ticket.ready());
                 (write && page.dirty.load(Ordering::Relaxed) || writing).then_some((offset, page))
             })
             .collect()
@@ -963,11 +1030,9 @@ impl MappedData {
                         state: Arc::downgrade(&self.state),
                     });
                     page.dirty.store(false, Ordering::Relaxed);
-                } else if !page.deferred() && !page.bytes.read().unwrap().is_shared() {
-                    let mut content = page.bytes.write().unwrap();
+                } else if let Some(content) = page.resident().filter(|bytes| !bytes.is_shared()) {
                     if base >= length {
-                        *content = PageStorage::zero();
-                        page.source_generation.fetch_add(1, Ordering::Relaxed);
+                        page.replace(PageStorage::zero());
                     } else if length - base < PAGE_SIZE {
                         let keep = (length - base) as usize;
                         content.with_write(keep, PAGE_SIZE as usize - keep, |out| out.fill(0));
@@ -1019,11 +1084,12 @@ impl MappingWriter {
         writers: &Arc<Writers>,
         mount: Option<&MappingMount>,
     ) -> Result<Self> {
-        let _super_admission =
-            mount.map(|mount| mount.identity().fs.write_admission.lock().unwrap());
+        let _super_admission = mount
+            .map(|mount| mount.identity().fs.write_admission.for_caller())
+            .transpose()?;
         let _admission = if let Some(mount) = mount {
             let mount = mount.identity();
-            let guard = mount.writer_admission.lock().unwrap();
+            let guard = mount.writer_admission.for_caller()?;
             if mount.flags.get() & mounts::MS_RDONLY != 0 {
                 return Err(Errno(30));
             }
@@ -1078,16 +1144,15 @@ impl FileMapping {
         // and backing generations still change on EVERY write, for executable
         // aliases, exclusive monitors and incremental worker snapshots.
         if !self.page.dirty.load(Ordering::Relaxed) {
-            let resources = CgroupResourceContext::capture();
-            let mut origin = self.page.dirty_resources.lock().unwrap();
-            let first = !self.page.dirty.swap(true, Ordering::Relaxed);
-            let retired = if first {
-                origin.replace(resources)
-            } else {
-                None
-            };
-            drop(origin);
-            drop(retired);
+            let mut resources = Some(CgroupResourceContext::capture());
+            let first = self.page.dirty_resources.with(|origin| {
+                if self.page.dirty.swap(true, Ordering::Relaxed) {
+                    return false;
+                }
+                core::mem::swap(origin, &mut resources);
+                true
+            });
+            drop(resources);
             if first {
                 self.node.borrow_mut().times[1] = storage::Timestamp::now();
             }
@@ -1169,9 +1234,7 @@ impl PageBacking for FileMapping {
     fn reclaimed(&self, group: &trames_memory::MemoryCgroup) -> bool {
         self.page
             .reclaimed_owner
-            .lock()
-            .unwrap()
-            .upgrade()
+            .with(|owner| owner.upgrade())
             .is_some_and(|owner| owner.is_within(group))
     }
     fn invalidation_generation(&self) -> u64 {
@@ -1293,7 +1356,7 @@ impl PageBacking for FileMapping {
         Some((self.page.identity, 0))
     }
     fn shared_page(&self) -> Option<Arc<SharedPage>> {
-        (!self.page.deferred()).then(|| self.page.shared_page())
+        self.page.resident_page()
     }
     fn page_source(&self) -> Option<Arc<dyn trames_memory::PageSource>> {
         Some(self.page.clone() as Arc<dyn trames_memory::PageSource>)
@@ -1385,7 +1448,7 @@ impl PageBacking for FileMapping {
         self.page
             .version
             .load(Ordering::Relaxed)
-            .wrapping_add(self.page.bytes.read().unwrap().version())
+            .wrapping_add(self.page.bytes.load().version())
             .wrapping_add(self.page.external_version())
     }
     fn executable(&self) -> bool {
@@ -1446,8 +1509,8 @@ impl UringPages {
         let _resumed = self.wait.take();
         while self.bytes.len() < self.pages.len() {
             let page = &self.pages[self.bytes.len()];
-            match page.materialize() {
-                Ok(()) => self.bytes.push(page.shared_page()),
+            match page.load_page() {
+                Ok(bytes) => self.bytes.push(bytes),
                 Err(MemoryError::Pending(fault)) => {
                     self.wait = Some(fault.wait);
                     return Ok(false);
@@ -2798,31 +2861,29 @@ mod tests {
         pages[0].materialize().unwrap();
         assert!(!pages[0]
             .bytes
-            .read()
-            .unwrap()
+            .load()
             .with_read(0, 10, |bytes| bytes.iter().all(|&b| b == 0)));
         assert!(pages[1..]
             .iter()
-            .all(|p| p.deferred() || matches!(&*p.bytes.read().unwrap(), PageStorage::Published { bytes, .. } if bytes.unmaterialized_zero())));
+            .all(|p| p.deferred() || matches!(&*p.bytes.load(), PageStorage::Published { bytes, .. } if bytes.unmaterialized_zero())));
         data.truncate(4 * PAGE_SIZE).unwrap();
         data.write_at(3 * PAGE_SIZE + 8, b"grown").unwrap();
         pages[3].materialize().unwrap();
         assert_eq!(
             pages[3]
                 .bytes
-                .read()
-                .unwrap()
+                .load()
                 .with_read(8, 5, |bytes| bytes.to_vec()),
             b"grown"
         );
         assert!(
             pages[31].deferred()
-                || matches!(&*pages[31].bytes.read().unwrap(), PageStorage::Published { bytes, .. } if bytes.unmaterialized_zero())
+                || matches!(&*pages[31].bytes.load(), PageStorage::Published { bytes, .. } if bytes.unmaterialized_zero())
         );
         data.truncate(0).unwrap();
         assert!(pages
             .iter()
-            .all(|p| p.deferred() || matches!(&*p.bytes.read().unwrap(), PageStorage::Published { bytes, .. } if bytes.unmaterialized_zero())));
+            .all(|p| p.deferred() || matches!(&*p.bytes.load(), PageStorage::Published { bytes, .. } if bytes.unmaterialized_zero())));
 
         use trames_memory::{parallel::Registry, CpuMemory};
         let mut v = Vfs::default();

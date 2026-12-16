@@ -66,6 +66,78 @@ impl trames_shared::ResourceWait for Gate {
     }
 }
 
+/// Per-page admission. The common case stores only the ownership flag.
+/// Allocate a wake source only for actual contention and retire it when
+/// this owner leaves. No parked operation retains a stack borrow.
+#[derive(Default)]
+pub(crate) struct Exclusive(trames_shared::state::Slot<Ownership>);
+#[derive(Default)]
+enum Ownership {
+    #[default]
+    Free,
+    Active,
+    Contended(Permit),
+}
+pub(crate) struct Claim<'a> {
+    owner: &'a Exclusive,
+}
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        // Retire the permit after leaving the short slot. Wake callbacks may
+        // immediately admit another owner on this same object.
+        drop(self.owner.0.replace(Ownership::Free));
+    }
+}
+impl Exclusive {
+    pub(crate) fn busy(&self) -> bool {
+        self.0.with(|state| !matches!(state, Ownership::Free))
+    }
+    pub(crate) fn try_enter(&self) -> Option<Claim<'_>> {
+        self.0.with(|state| {
+            if matches!(state, Ownership::Free) {
+                *state = Ownership::Active;
+                Some(Claim { owner: self })
+            } else {
+                None
+            }
+        })
+    }
+    pub(crate) fn enter(&self) -> core::result::Result<Claim<'_>, Arc<Gate>> {
+        if let Some(result) = self.0.with(|state| match state {
+            Ownership::Free => {
+                *state = Ownership::Active;
+                Some(Ok(Claim { owner: self }))
+            }
+            Ownership::Contended(owner) => Some(Err(owner.0.clone())),
+            Ownership::Active => None,
+        }) {
+            return result;
+        }
+        let gate = Arc::new(Gate::default());
+        let mut permit = gate.try_enter();
+        self.0.with(|state| match state {
+            Ownership::Free => {
+                *state = Ownership::Active;
+                Ok(Claim { owner: self })
+            }
+            Ownership::Contended(owner) => Err(owner.0.clone()),
+            Ownership::Active => {
+                *state = Ownership::Contended(permit.take().unwrap());
+                Err(gate.clone())
+            }
+        })
+    }
+    #[cfg(not(target_os = "none"))]
+    pub(crate) fn enter_blocking(&self) -> Claim<'_> {
+        loop {
+            match self.enter() {
+                Ok(claim) => return claim,
+                Err(gate) => drop(gate.enter_blocking()),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

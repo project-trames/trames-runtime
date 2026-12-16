@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Accepted writeback keeps each page and backend phase across suspension.
 use super::*;
+#[cfg(test)]
 use std::sync::Mutex;
 use trames_memory::{CgroupMemoryContext, PageWait, SyncResource};
 use trames_shared::ResourceWait;
@@ -59,34 +60,33 @@ impl Page {
     fn step(&mut self, data: &SharedCell<Box<FileData>>, state: &MappingState) -> Result<()> {
         let _resources = self.resources.as_ref().map(CgroupResourceContext::enter);
         if self.ticket.is_none() {
-            let mut owner = self.page.writeback.lock().unwrap();
-            if let Some(ticket) = owner.upgrade().filter(|ticket| !ticket.ready()) {
+            let _admission = self.page.flush_admission.for_caller()?;
+            let owner = self.page.writeback.with(|owner| owner.upgrade());
+            if let Some(ticket) = owner.filter(|ticket| !ticket.ready()) {
                 return Err(resource_io::memory_error(
                     PageWait::resource(ticket).fault(0),
                 ));
             }
             if !self.write {
-                drop(owner);
+                drop(_admission);
                 self.complete();
                 return Ok(());
             }
             let dirty = self.page.dirty.swap(false, Ordering::Relaxed);
-            let skip =
-                !dirty || self.page.deferred() || self.page.bytes.read().unwrap().is_shared();
+            let skip = !dirty || self.page.deferred() || self.page.bytes.load().is_shared();
             if skip {
-                drop(owner);
+                drop(_admission);
                 self.complete();
                 return Ok(());
             }
             let ticket = Arc::new(Ticket::default());
-            *owner = Arc::downgrade(&ticket);
+            drop(self.page.writeback.replace(Arc::downgrade(&ticket)));
             self.ticket = Some(ticket);
             self.generation = self
                 .page
                 .invalidation_generation
                 .load(Ordering::Relaxed)
                 .wrapping_add(self.page.external_version());
-            drop(owner);
         }
         if self.generation
             != self
@@ -106,8 +106,7 @@ impl Page {
             let mut bytes = [0; PAGE_SIZE as usize];
             self.page
                 .bytes
-                .read()
-                .unwrap()
+                .load()
                 .copy_read(self.written, &mut bytes[self.written..count]);
             let scope = resource_io::Scope::enter();
             let result = data.borrow_mut().write_at(
@@ -144,10 +143,13 @@ impl Drop for Page {
             self.page.dirty.store(true, Ordering::Relaxed);
         }
         let retired = if self.done {
-            let mut origin = self.page.dirty_resources.lock().unwrap();
-            (!self.page.dirty.load(Ordering::Relaxed))
-                .then(|| origin.take())
-                .flatten()
+            self.page.dirty_resources.with(|origin| {
+                if !self.page.dirty.load(Ordering::Relaxed) {
+                    origin.take()
+                } else {
+                    None
+                }
+            })
         } else {
             None
         };
@@ -363,7 +365,7 @@ pub(super) struct Resource {
     actor: Option<crate::FileActorSnapshot>,
     memory: CgroupMemoryContext,
     io: cgroup::IoContext,
-    state: Mutex<State>,
+    state: Slot<State>,
     reclaim: Option<(Arc<trames_memory::MemoryCgroup>, Vec<Arc<FilePage>>)>,
 }
 enum State {
@@ -385,7 +387,7 @@ impl Resource {
             actor: crate::FileActorScope::frozen(),
             memory: CgroupMemoryContext::capture(),
             io: cgroup::IoContext::capture(),
-            state: Mutex::new(State::Ready(plan)),
+            state: Slot::new(State::Ready(plan)),
             reclaim: None,
         })
     }
@@ -401,15 +403,14 @@ impl Resource {
             FileData::Plain(file) if file.private_disk() => file.clone(),
             _ => return None,
         };
-        let pages: Option<VecDeque<_>> = selected
+        let pages: VecDeque<_> = selected
             .iter()
             .map(|(offset, page)| {
                 let mut work = Page::new(*offset, page.clone(), true);
-                work.resources = page.dirty_resources.try_lock().ok()?.clone();
-                Some(work)
+                work.resources = page.dirty_resources.with(|origin| origin.clone());
+                work
             })
             .collect();
-        let pages = pages?;
         let backing = DataSync {
             operation: Operation::File(false),
             step: Step::Plain(plain),
@@ -435,7 +436,7 @@ impl Resource {
             actor: None,
             memory: CgroupMemoryContext::default(),
             io: cgroup::IoContext::default(),
-            state: Mutex::new(State::Ready(plan)),
+            state: Slot::new(State::Ready(plan)),
             reclaim: Some((group, selected.into_iter().map(|(_, page)| page).collect())),
         })
     }
@@ -445,19 +446,23 @@ impl SyncResource for Resource {
         self.layout.clone()
     }
     fn sync(&self) -> core::result::Result<(), MemoryError> {
-        let (plan, wait) = {
-            let mut state = self.state.lock().unwrap();
-            match &*state {
-                State::Running(wait) => return Err(wait.fault(0)),
-                State::Complete(result) => return result.clone(),
-                State::Ready(_) => {}
+        // Prepare the wake source before the exchange. Neither the backend,
+        // completion callbacks nor destruction of retired work runs in it.
+        let wait = Arc::new(PageWait::default());
+        let plan = self.state.with(|state| match state {
+            State::Running(current) => Err(Err(current.fault(0))),
+            State::Complete(result) => Err(result.clone()),
+            State::Ready(_) => {
+                let State::Ready(plan) = core::mem::replace(state, State::Running(wait.clone()))
+                else {
+                    unreachable!()
+                };
+                Ok(plan)
             }
-            let wait = Arc::new(PageWait::default());
-            let State::Ready(plan) = core::mem::replace(&mut *state, State::Running(wait.clone()))
-            else {
-                unreachable!()
-            };
-            (plan, wait)
+        });
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(result) => return result,
         };
         let mut plan = Some(plan);
         let _memory = self.memory.enter();
@@ -478,39 +483,39 @@ impl SyncResource for Resource {
         }
         plan.as_mut().unwrap().notify();
         let result = resource_io::memory_result(scope.finish(), result);
-        let retired = {
-            let mut state = self.state.lock().unwrap();
-            if matches!(&*state, State::Running(current) if Arc::ptr_eq(current, &wait)) {
+        let retired = self.state.with(|state| {
+            if matches!(state, State::Running(current) if Arc::ptr_eq(current, &wait)) {
                 let next = if matches!(result, Err(MemoryError::Pending(_))) {
                     State::Ready(plan.take().unwrap())
                 } else {
                     State::Complete(result.clone())
                 };
-                Some(core::mem::replace(&mut *state, next))
+                Some(core::mem::replace(state, next))
             } else {
                 None
             }
-        };
+        });
         drop(retired);
         drop(plan);
         wait.finish();
-        match &*self.state.lock().unwrap() {
-            State::Complete(result) => result.clone(),
-            _ => result,
-        }
+        self.state
+            .with(|state| match state {
+                State::Complete(result) => Some(result.clone()),
+                _ => None,
+            })
+            .unwrap_or(result)
     }
     fn failed(&self, error: MemoryError) {
-        let old = {
-            let mut state = self.state.lock().unwrap();
-            if matches!(*state, State::Complete(_)) {
-                return;
+        let mut retired = State::Complete(Err(error));
+        self.state.with(|state| {
+            if !matches!(state, State::Complete(_)) {
+                core::mem::swap(state, &mut retired);
             }
-            core::mem::replace(&mut *state, State::Complete(Err(error)))
-        };
-        if let State::Running(wait) = &old {
+        });
+        if let State::Running(wait) = &retired {
             wait.finish();
         }
-        drop(old);
+        drop(retired);
     }
 }
 
@@ -622,12 +627,11 @@ mod tests {
             // These stores happened after the first page and the second-page
             // prefix were written. Only the unfinished suffix belongs to the
             // resumed wave; newly dirty data remains for the next one.
-            pages[0].bytes.read().unwrap().copy_write(0, &[3]);
+            pages[0].bytes.load().copy_write(0, &[3]);
             pages[0].dirty.store(true, Ordering::Relaxed);
             pages[1]
                 .bytes
-                .read()
-                .unwrap()
+                .load()
                 .copy_write(2, &vec![4; PAGE_SIZE as usize - 2]);
             pages[1].dirty.store(true, Ordering::Relaxed);
             account.wait.finish();
@@ -766,10 +770,10 @@ mod tests {
             memory: CgroupMemoryContext::default(),
             io: crate::cgroup::IoContext::default(),
             reclaim: None,
-            state: Mutex::new(State::Ready(plan)),
+            state: Slot::new(State::Ready(plan)),
         };
         assert!(matches!(resource.sync(), Err(MemoryError::Pending(_))));
-        let ticket = pages[1].writeback.lock().unwrap().upgrade().unwrap();
+        let ticket = pages[1].writeback.with(|owner| owner.upgrade()).unwrap();
         assert!(!ticket.ready());
         resource.failed(MemoryError::BackingIo(5));
         assert!(ticket.ready());
@@ -803,7 +807,7 @@ mod tests {
         assert_eq!(work.run(), Err(Errno(11)));
         assert!(scope.finish().is_some());
         let completed = first_account.commits.lock().unwrap().len();
-        pages[0].bytes.read().unwrap().copy_write(0, &[7]);
+        pages[0].bytes.load().copy_write(0, &[7]);
         pages[0].dirty.store(true, Ordering::Relaxed);
         second_account.wait.finish();
         let scope = resource_io::Scope::enter();
@@ -831,7 +835,7 @@ mod tests {
             assert!(!work.interruptible_wait());
             assert_eq!(file.len(), PAGE_SIZE as usize * 2);
             assert_eq!(original.open.file_position.snapshot(), 5);
-            pages[0].bytes.read().unwrap().copy_write(0, &[7]);
+            pages[0].bytes.load().copy_write(0, &[7]);
             pages[0].dirty.store(true, Ordering::Relaxed);
             v.close(fd).unwrap();
             assert_eq!(v.eventfd(11, 0).unwrap(), fd);
@@ -852,7 +856,7 @@ mod tests {
                 "a newer surviving prefix stays dirty"
             );
             let mut prefix = [0];
-            pages[0].bytes.read().unwrap().copy_read(0, &mut prefix);
+            pages[0].bytes.load().copy_read(0, &mut prefix);
             assert_eq!(prefix, [7]);
             assert_eq!(
                 account

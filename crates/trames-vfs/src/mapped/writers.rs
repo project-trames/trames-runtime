@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Real writable OFD/mapping references and mount transition admission.
 use super::super::{mounts::MountIdentity, NodeRef, SharedOpenDescription};
+use crate::operation::{Gate, Permit};
 use alloc::sync::Arc;
 use core::{sync::atomic::AtomicUsize, sync::atomic::Ordering};
 #[cfg(test)]
@@ -10,10 +11,10 @@ use trames_shared::prelude::*;
 pub(crate) struct Writers(AtomicUsize);
 const HOLD: usize = 1 << (usize::BITS - 1);
 
-/// The existing per-object mutex serializes transitions and their cold waiters.
+/// The original per-object admission gate serializes transitions and their cold waiters.
 /// Its counter bit prevents ordinary admissions without locking every open.
 pub(crate) struct Admission<'a> {
-    _guard: std::sync::MutexGuard<'a, ()>,
+    _guard: Permit,
     writers: &'a Writers,
 }
 impl Drop for Admission<'_> {
@@ -42,8 +43,8 @@ impl MountWrite {
     }
     #[cold]
     fn wait(mount: &Arc<MountIdentity>) -> super::super::Result<Self> {
-        let _super_admission = mount.fs.write_admission.lock().unwrap();
-        let _admission = mount.writer_admission.lock().unwrap();
+        let _super_admission = mount.fs.write_admission.for_caller()?;
+        let _admission = mount.writer_admission.for_caller()?;
         if mount.flags.get() & super::super::mounts::MS_RDONLY != 0 {
             return Err(super::super::Errno(30));
         }
@@ -72,11 +73,8 @@ impl Writers {
     fn unregister(&self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
-    pub(crate) fn hold<'a>(
-        &'a self,
-        gate: &'a std::sync::Mutex<()>,
-    ) -> super::super::Result<Admission<'a>> {
-        let guard = gate.lock().unwrap();
+    pub(crate) fn hold<'a>(&'a self, gate: &Arc<Gate>) -> super::super::Result<Admission<'a>> {
+        let guard = gate.for_caller()?;
         let old = self.0.fetch_or(HOLD, Ordering::Relaxed);
         debug_assert_eq!(old & HOLD, 0, "one transition per original object");
         if old & !HOLD != 0 {
@@ -147,8 +145,8 @@ mod tests {
     fn ordinary_admission_does_not_wait_on_inactive_transition_mutexes() {
         let v = crate::Vfs::default();
         let mount = v.mounts.as_ref().unwrap().0.borrow().root.identity.clone();
-        let super_guard = mount.fs.write_admission.lock().unwrap();
-        let mount_guard = mount.writer_admission.lock().unwrap();
+        let super_guard = mount.fs.write_admission.enter_blocking();
+        let mount_guard = mount.writer_admission.enter_blocking();
         let (done, result) = std::sync::mpsc::channel();
         let worker_mount = mount.clone();
         let worker = std::thread::spawn(move || {

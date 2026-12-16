@@ -2,16 +2,16 @@
 //! Original mapped providers use existing writeback and layout admission.
 use super::*;
 use alloc::sync::Weak;
-use std::sync::Mutex;
 use trames_memory::{CgroupReclaim, CgroupWriteback, MemoryCgroup, PageWait, SyncExecutor};
+use trames_shared::state::Catalog;
 
 pub(super) struct Provider {
     node: Weak<Inode>,
     data: Arc<SharedCell<Box<FileData>>>,
     state: Arc<MappingState>,
     pages: Arc<SharedCell<BTreeMap<u64, Weak<FilePage>>>>,
-    originals: Mutex<Vec<Weak<SharedOpenDescription>>>,
-    executor: Mutex<Option<Weak<dyn SyncExecutor>>>,
+    originals: Catalog<Vec<Weak<SharedOpenDescription>>>,
+    executor: Slot<Option<Weak<dyn SyncExecutor>>>,
     writeback: CgroupWriteback,
 }
 impl Provider {
@@ -21,23 +21,23 @@ impl Provider {
             data: data.data.clone(),
             state: data.state.clone(),
             pages: data.pages.clone(),
-            originals: Mutex::default(),
-            executor: Mutex::default(),
+            originals: Default::default(),
+            executor: Default::default(),
             writeback: CgroupWriteback::default(),
         })
     }
     pub(super) fn observe(&self, open: &Arc<SharedOpenDescription>) {
-        let mut originals = self.originals.lock().unwrap();
-        originals.retain(|open| open.strong_count() != 0);
-        if !originals
-            .iter()
-            .any(|old| old.as_ptr() == Arc::as_ptr(open))
-        {
-            originals.push(Arc::downgrade(open));
-        }
-        drop(originals);
+        self.originals.edit(|originals| {
+            originals.retain(|open| open.strong_count() != 0);
+            if !originals
+                .iter()
+                .any(|old| old.as_ptr() == Arc::as_ptr(open))
+            {
+                originals.push(Arc::downgrade(open));
+            }
+        });
         if let Some(executor) = crate::file_actor::sync_executor() {
-            *self.executor.lock().unwrap() = Some(Arc::downgrade(&executor));
+            drop(self.executor.replace(Some(Arc::downgrade(&executor))));
         }
     }
 }
@@ -72,12 +72,9 @@ impl CgroupReclaim for Provider {
         let node = self.node.upgrade()?;
         let open = self
             .originals
-            .try_lock()
-            .ok()?
-            .iter()
-            .find_map(Weak::upgrade)?;
+            .inspect(|all| all.iter().find_map(Weak::upgrade))?;
         let executor = crate::file_actor::sync_executor()
-            .or_else(|| self.executor.try_lock().ok()?.as_ref()?.upgrade())?;
+            .or_else(|| self.executor.with(|executor| executor.as_ref()?.upgrade()))?;
         let resource = sync::Resource::pressure(
             node,
             open,
@@ -99,11 +96,10 @@ impl FilePage {
     fn reconstructible(&self) -> bool {
         matches!(&self.shared_reload, Some(PageStorage::Deferred { source, .. })
             if source.private_disk())
-            && self.external_version() == self.loaded_generation.load(Ordering::Relaxed)
-            && self
-                .bytes
-                .try_read()
-                .is_ok_and(|bytes| matches!(&*bytes, PageStorage::Published { shared: false, .. }))
+            && self.bytes.with(|storage| {
+                self.current(storage)
+                    && matches!(&**storage, PageStorage::Published { shared: false, .. })
+            })
     }
     pub(super) fn discard_clean(&self, group: &MemoryCgroup) {
         if self.dirty.load(Ordering::Relaxed) || !self.owners.charged_within(group) {
@@ -117,26 +113,43 @@ impl FilePage {
         else {
             return;
         };
-        let Ok(mut storage) = self.bytes.try_write() else {
-            return;
-        };
-        let PageStorage::Published {
-            bytes,
-            shared: false,
-        } = &*storage
-        else {
+        let Some(_permit) = self.load_admission.try_enter() else {
             return;
         };
         let Some(owner) = self.owners.physical_owner() else {
             return;
         };
+        // The layout writer excludes mutations. Detach only an unpinned
+        // publication. A late fault observes deferred storage and waits on
+        // the fill permit until cache retirement (or rollback) completes.
+        let deferred = Arc::new(self.shared_reload.as_ref().unwrap().clone());
+        let original = self.bytes.with(|storage| {
+            if self.dirty.load(Ordering::Relaxed)
+                || !matches!(&**storage, PageStorage::Published { shared: false, .. })
+                || Arc::get_mut(storage).is_none()
+            {
+                return None;
+            }
+            Some(core::mem::replace(storage, deferred.clone()))
+        });
+        let Some(original) = original else {
+            return;
+        };
+        let PageStorage::Published { bytes, .. } = &*original else {
+            unreachable!()
+        };
         if !source.discard_mapped_cache(*offset, &self.owners, bytes) {
+            let mut retired = original;
+            self.bytes.with(|current| {
+                if Arc::ptr_eq(current, &deferred) {
+                    core::mem::swap(current, &mut retired);
+                }
+            });
             return;
         }
-        *self.reclaimed_owner.lock().unwrap() = Arc::downgrade(&owner);
-        *storage = self.shared_reload.as_ref().unwrap().clone();
+        drop(self.reclaimed_owner.replace(Arc::downgrade(&owner)));
         self.source_generation.fetch_add(1, Ordering::Relaxed);
-        drop(storage);
+        drop(_permit);
         if let Some(state) = state.upgrade() {
             state.changed(None);
         }

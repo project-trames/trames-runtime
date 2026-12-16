@@ -4,6 +4,63 @@ use super::*;
 use std::sync::{mpsc, Barrier};
 use trames_memory::{Memory, Permissions};
 
+#[test]
+fn first_fault_revalidates_after_a_write_or_replacement_even_on_error() {
+    for replace in [false, true] {
+        let data = MappedData::new(FileData::memory(vec![1; PAGE_SIZE as usize]), true);
+        let page = data.page(0).unwrap();
+        assert!(page.deferred());
+        let mut attempts = 0;
+        let bytes = page
+            .load_from(|source| {
+                attempts += 1;
+                let result = page.fetch(source);
+                if attempts == 1 {
+                    if replace {
+                        page.replace(PageStorage::zero());
+                        return Err(MemoryError::Bus(0));
+                    }
+                    data.write_at(0, &[77]).unwrap();
+                }
+                result
+            })
+            .unwrap();
+        let mut first = [0];
+        bytes.copy_read(0, &mut first);
+        assert_eq!(first[0], if replace { 0 } else { 77 });
+        assert_eq!(attempts, if replace { 1 } else { 2 });
+        assert!(Arc::ptr_eq(&bytes, &page.resident().unwrap()));
+    }
+}
+
+#[test]
+fn concurrent_first_fault_uses_one_physical_publication() {
+    let data = MappedData::new(FileData::memory(vec![19; PAGE_SIZE as usize]), true);
+    let page = data.page(0).unwrap();
+    let barrier = Barrier::new(8);
+    let count = core::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    page.load_from(|source| {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        page.fetch(source)
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        for worker in workers {
+            let pinned = worker.join().unwrap();
+            assert!(Arc::ptr_eq(&pinned, &page.resident().unwrap()));
+        }
+    });
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    assert!(!page.load_admission.busy());
+}
+
 fn truncation_file(kind: u8) -> (Vfs, u32) {
     let mut v = Vfs::default();
     let fd = match kind {
@@ -166,7 +223,10 @@ fn simultaneous_first_mappings_retain_one_physical_page_per_offset() {
         for mapping in &mappings[1..] {
             for (first, peer) in mappings[0].iter().zip(mapping) {
                 assert!(Arc::ptr_eq(first, peer));
-                assert!(Arc::ptr_eq(&first.shared_page(), &peer.shared_page()));
+                assert!(Arc::ptr_eq(
+                    &first.resident_page().unwrap(),
+                    &peer.resident_page().unwrap()
+                ));
             }
         }
     }
